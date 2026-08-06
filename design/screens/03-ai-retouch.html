@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>PixelMaster — 03 AI 精修 · 祛除瑕疵/皮肤</title>
+<link rel="stylesheet" href="../assets/pixelmaster.css">
+</head>
+<body>
+<div class="app">
+  <nav class="rail">
+    <div class="logo">P</div>
+    <button title="图库">▦</button>
+    <button title="调色">◐</button>
+    <button class="active ai" title="AI 精修">✦</button>
+    <button title="导出">⇪</button>
+    <div class="spacer"></div>
+    <button title="设置">⚙</button>
+  </nav>
+
+  <div class="main">
+    <header class="topbar">
+      <span class="mono">DSC08203.ARW</span>
+      <span class="chip on-ai" style="cursor:default">✦ AI 已就绪 · 0 ms 推理</span>
+      <div class="grow"></div>
+      <button class="icon-btn">↩</button><button class="icon-btn">↪</button>
+      <button class="chip">1:1</button>
+      <button class="chip on-ai">Mask</button>
+      <button class="chip on">对比</button>
+      <button class="btn primary">⇪ 导出</button>
+    </header>
+
+    <div class="work no-left" style="grid-template-columns:1fr 360px">
+      <section class="canvas">
+        <div class="photo ph ph-p1" style="width:40%;aspect-ratio:3/4">
+          <div style="position:absolute;left:24%;top:10%;width:52%;height:44%;border:1.5px solid var(--ai);border-radius:4px;box-shadow:0 0 12px rgba(155,123,255,.35)">
+            <span style="position:absolute;top:-18px;left:-1px;font-size:10px;font-family:var(--mono);color:var(--ai)">Face 1 · 女 · 478pt</span>
+            <i style="position:absolute;left:30%;top:34%;width:3px;height:3px;border-radius:50%;background:#fff;opacity:.8"></i>
+            <i style="position:absolute;left:64%;top:34%;width:3px;height:3px;border-radius:50%;background:#fff;opacity:.8"></i>
+            <i style="position:absolute;left:47%;top:52%;width:3px;height:3px;border-radius:50%;background:#fff;opacity:.8"></i>
+            <i style="position:absolute;left:42%;top:70%;width:3px;height:3px;border-radius:50%;background:#fff;opacity:.8"></i>
+          </div>
+          <div style="position:absolute;right:6%;top:18%;width:16%;height:20%;border:1.5px dashed var(--ai);border-radius:4px;opacity:.7">
+            <span style="position:absolute;top:-16px;left:-1px;font-size:9px;font-family:var(--mono);color:var(--ai)">F2</span>
+          </div>
+          <div style="position:absolute;left:8%;bottom:8%;padding:3px 8px;border-radius:999px;background:rgba(155,123,255,.2);border:1px solid var(--ai);font-size:10px">皮肤 Mask 叠加</div>
+        </div>
+        <div class="hud">
+          <button class="chip">◐ 原图</button>
+          <button class="chip on">对比</button>
+          <button class="chip on-ai">✦ Mask 叠加</button>
+          <button class="chip">关键点</button>
+          <button class="chip">人脸检测</button>
+        </div>
+      </section>
+
+      <aside class="inspector scroll" style="width:360px">
+        <!-- 预设 -->
+        <div class="preset-chips">
+          <span class="chip on-ai">✦ 婚礼新娘</span>
+          <span class="chip">伴娘自然</span>
+          <span class="chip">新郎英气</span>
+          <span class="chip">儿童柔和</span>
+          <span class="chip">＋存预设</span>
+        </div>
+
+        <!-- 人物属性栏 -->
+        <div class="attrs">
+          <div class="attr on">女</div>
+          <div class="attr">男</div>
+          <div class="attr">儿童</div>
+          <div class="attr">长辈女</div>
+          <div class="attr">男长辈</div>
+        </div>
+        <div class="scope">
+          <button class="on">单人</button><button>所有人</button><button>联动调整</button>
+        </div>
+        <div class="faces" style="margin-bottom:12px">
+          <div class="face ph ph-p1 sel"><span class="tag">F1</span></div>
+          <div class="face ph ph-w2"><span class="tag">F2</span></div>
+          <div style="display:grid;place-items:center;width:64px;color:var(--text-3);font-size:10px">检测到 2 人<br><u>修改属性</u></div>
+        </div>
+
+        <!-- 10 功能区 -->
+        <div class="zones">
+          <button class="ztab on"><i>✨</i>祛瑕疵</button>
+          <button class="ztab"><i>◍</i>皮肤</button>
+          <button class="ztab"><i>◈</i>重塑</button>
+          <button class="ztab"><i>☺</i>表情</button>
+          <button class="ztab"><i>🦷</i>牙齿</button>
+          <button class="ztab"><i>👁</i>眼睛</button>
+          <button class="ztab"><i>💄</i>妆容</button>
+          <button class="ztab"><i>💇</i>头发</button>
+          <button class="ztab"><i>🖐</i>手部</button>
+          <button class="ztab"><i>🧍</i>全身</button>
+        </div>
+
+        <!-- 祛除瑕疵 -->
+        <div class="section ai">
+          <h4><span class="dot" style="background:var(--ai)"></span>祛除瑕疵 · 面部</h4>
+          <div class="subgroup">
+            <div class="gt"><span>祛斑祛痘</span><span class="mono muted" style="font-size:10px">100</span></div>
+            <div id="qzd"></div>
+          </div>
+          <div id="blemish1"></div>
+          <div class="subgroup">
+            <div class="gt"><span>祛眼袋</span><span class="mono muted" style="font-size:10px">60</span></div>
+            <div id="yandai"></div>
+          </div>
+          <div id="blemish2"></div>
+        </div>
+
+        <div class="section ai">
+          <h4><span class="dot" style="background:var(--ai)"></span>面部祛纹</h4>
+          <div id="wrinkles"></div>
+          <div style="text-align:right"><button class="chip" style="height:22px;font-size:10px">展开全部 8 种 ▾</button></div>
+        </div>
+
+        <div class="section ai">
+          <h4><span class="dot" style="background:var(--ai)"></span>身体</h4>
+          <div id="body"></div>
+        </div>
+
+        <div class="section">
+          <h4>保护开关</h4>
+          <div style="display:flex;gap:16px">
+            <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-2)"><div class="toggle on"></div>妆容保护</div>
+            <div style="display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text-2)"><div class="toggle"></div>胡型保护</div>
+          </div>
+        </div>
+
+        <div style="display:grid;gap:8px;margin-top:4px;position:sticky;bottom:0;background:var(--panel);padding-top:8px">
+          <button class="btn ai" style="width:100%">✦ 同步到选中照片 (46)</button>
+          <button class="btn" style="width:100%">同步「此人」到其他照片</button>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="filmstrip" id="strip"></footer>
+  </div>
+</div>
+<script>
+const photos = ['ph-p1','ph-w2','ph-p3','ph-p4','ph-p2','ph-w1','ph-p5','ph-p6'];
+function sl(label, v, sub=false, centered=false) {
+  const pct = centered ? Math.abs(v) : v;
+  const fill = centered ? `left:${v>=0?'50%':50-pct/2+'%'};width:${pct/2}%` : `width:${v}%`;
+  return `<div class="srow ${sub?'sub':''}">
+    <label>${label}</label>
+    <div class="track ${centered?'center':''}">${centered?'<i class="zero"></i>':''}
+      <div class="fill ai" style="${fill}"></div><div class="knob" style="left:${centered?50+pct/2*(v>=0?1:-1):v}%"></div>
+    </div><span class="val">${centered&&v>0?'+':''}${v}</span></div>`;
+}
+function tg(label, on=true) {
+  return `<div style="display:flex;align-items:center;justify-content:space-between;height:28px">
+    <span style="font-size:12px;color:var(--text-2)">${label}</span><div class="toggle ${on?'on':''}"></div></div>`;
+}
+document.getElementById('qzd').innerHTML = sl('祛痘',100,true) + sl('祛斑',100,true) + sl('质感保留',70,true);
+document.getElementById('blemish1').innerHTML = sl('祛痣',80) + sl('祛油光',65) + sl('祛黑眼圈',55);
+document.getElementById('yandai').innerHTML = sl('保留卧蚕',90,true);
+document.getElementById('blemish2').innerHTML = sl('唇纹修整',40) + sl('祛双下巴',50) + sl('下颌线增强',35) + tg('祛胡须',false);
+document.getElementById('wrinkles').innerHTML = sl('祛抬头纹',30) + sl('祛法令纹',45) + sl('祛眼周纹',35);
+document.getElementById('body').innerHTML = sl('身体祛瑕疵',60) + sl('祛颈纹',25);
+const strip = document.getElementById('strip');
+for (let i = 0; i < 12; i++) {
+  strip.insertAdjacentHTML('beforeend',
+    `<div class="thumb ph ${photos[i%photos.length]} ${i===0?'sel':''}">${i<4?'<span class="badge">AI</span>':''}</div>`);
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,402 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
+import { useImageLoader } from "./hooks/useImageLoader";
+import { useRenderLoop } from "./hooks/useRenderLoop";
+import { useStore } from "./store";
+import { Section, Slider } from "./components/controls";
+import { Histogram } from "./components/Histogram";
+import { CurveEditor } from "./components/CurveEditor";
+import { WbPanel } from "./components/panels/WbPanel";
+import { HslPanel } from "./components/panels/HslPanel";
+import Filmstrip from "./components/Filmstrip";
+import AiPanel from "./components/AiPanel";
+import BeautyPanel from "./components/panels/BeautyPanel";
+import Home from "./components/Home";
+import { PANELS } from "./store/panels";
+
+const BTN =
+  "whitespace-nowrap rounded border border-[var(--hairline)] px-2 py-0.5 text-[11px] text-[var(--text-2)] hover:text-[var(--text)]";
+
+export default function App() {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const renderOnce = useRenderLoop(canvasRef);
+  const { openFiles, select, openProjectPath, createProject, backToHome, exportJpeg, removePhotoAt } =
+    useImageLoader(renderOnce);
+  const { fps, frameMs, source, loading, panelWidth, panelOpen, view, projectName } = useStore();
+  const togglePanel = useStore((s) => s.togglePanel);
+  const setPanelWidth = useStore((s) => s.setPanelWidth);
+  const zoom = useStore((s) => s.params.zoom);
+  const ai = useStore((s) => s.ai);
+  const rightTab = useStore((s) => s.rightTab);
+  const setRightTab = useStore((s) => s.setRightTab);
+  const currentIndex = useStore((s) => s.currentIndex);
+
+  const srcAspect = source ? source.width / source.height : 16 / 9;
+
+  // ---- infinite canvas: element grows with zoom, pan via CSS transform ----
+  const [mainSize, setMainSize] = useState({ w: 0, h: 0 });
+  const [panPx, setPanPx] = useState({ x: 0, y: 0 });
+  const geomRef = useRef({ dispW: 0, dispH: 0, mainW: 0, mainH: 0 });
+  const panRef = useRef(panPx);
+  panRef.current = panPx;
+
+  useEffect(() => {
+    const el = mainRef.current;
+    if (!el || view !== "editor") return;
+    const ro = new ResizeObserver(() => setMainSize({ w: el.clientWidth, h: el.clientHeight }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [view]);
+
+  /** fit size at zoom=1 (contain with 16px padding) */
+  const fit = useMemo(() => {
+    const aw = Math.max(0, mainSize.w - 32);
+    const ah = Math.max(0, mainSize.h - 32);
+    let w = ah * srcAspect;
+    let h = ah;
+    if (w > aw) {
+      w = aw;
+      h = aw / srcAspect;
+    }
+    return { w, h };
+  }, [mainSize, srcAspect]);
+
+  const dispW = Math.max(8, fit.w * zoom);
+  const dispH = Math.max(8, fit.h * zoom);
+  geomRef.current = { dispW, dispH, mainW: mainSize.w, mainH: mainSize.h };
+  /** backing resolution follows zoom — but only after zoom settles (250ms).
+   *  During wheeling the canvas is CSS-upscaled (slightly soft), then a crisp
+   *  re-render happens once at the final size. Quantized to 256px steps. */
+  const targetBackingW = Math.min(
+    4096,
+    Math.max(256, Math.round((dispW * Math.min(window.devicePixelRatio || 1, 2)) / 256) * 256),
+  );
+  const [backingW, setBackingW] = useState(targetBackingW);
+  useEffect(() => {
+    if (targetBackingW === backingW) return;
+    const id = setTimeout(() => setBackingW(targetBackingW), 250);
+    return () => clearTimeout(id);
+  }, [targetBackingW, backingW]);
+  const backingH = Math.max(16, Math.round(backingW / srcAspect));
+
+  const clampPan = (x: number, y: number) => {
+    const g = geomRef.current;
+    const mx = (g.dispW + g.mainW) / 2;
+    const my = (g.dispH + g.mainH) / 2;
+    return { x: Math.min(mx, Math.max(-mx, x)), y: Math.min(my, Math.max(-my, y)) };
+  };
+
+  // reset pan on photo switch
+  useEffect(() => setPanPx({ x: 0, y: 0 }), [currentIndex]);
+
+  // re-render after backing resolution changes
+  useEffect(() => {
+    renderOnce();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [backingW, backingH]);
+
+  // Ctrl + wheel: zoom anchored at cursor position
+  useEffect(() => {
+    const el = mainRef.current;
+    if (!el || view !== "editor") return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey) return;
+      e.preventDefault();
+      const st = useStore.getState();
+      const z = st.params.zoom;
+      const z2 = Math.min(64, Math.max(0.05, z * (e.deltaY < 0 ? 1.15 : 1 / 1.15)));
+      const rect = el.getBoundingClientRect();
+      const g = geomRef.current;
+      const pan = panRef.current;
+      // cursor position relative to canvas center (canvas center = main center + pan)
+      const vx = e.clientX - rect.left - g.mainW / 2 - pan.x;
+      const vy = e.clientY - rect.top - g.mainH / 2 - pan.y;
+      const k = 1 - z2 / z;
+      let next = { x: pan.x + vx * k, y: pan.y + vy * k };
+      if (z2 <= 1) next = { x: 0, y: 0 };
+      setPanPx(clampPan(next.x, next.y));
+      st.setParam("zoom", z2);
+    };
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [view]);
+
+  // drag to pan (any zoom level)
+  const onCanvasPointerDown = (e: ReactPointerEvent) => {
+    if (e.button !== 0) return;
+    const canvas = canvasRef.current!;
+    canvas.setPointerCapture(e.pointerId);
+    let lx = e.clientX;
+    let ly = e.clientY;
+    const move = (ev: PointerEvent) => {
+      const p = panRef.current;
+      setPanPx(clampPan(p.x + ev.clientX - lx, p.y + ev.clientY - ly));
+      lx = ev.clientX;
+      ly = ev.clientY;
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  // undo/redo shortcuts
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const k = e.key.toLowerCase();
+      if (k === "z" && !e.shiftKey) {
+        e.preventDefault();
+        useStore.getState().undo();
+      } else if ((k === "z" && e.shiftKey) || k === "y") {
+        e.preventDefault();
+        useStore.getState().redo();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+
+  if (view === "home") {
+    return (
+      <div className="grid h-full grid-rows-[44px_1fr]">
+        <header className="flex items-center gap-3 border-b border-[var(--hairline)] bg-[var(--panel)] px-4">
+          <span className="text-sm font-semibold">PixelMaster</span>
+        </header>
+        <Home onOpen={openProjectPath} onCreate={createProject} />
+      </div>
+    );
+  }
+
+  const onDividerDown = (e: ReactPointerEvent) => {
+    const el = e.target as Element;
+    el.setPointerCapture(e.pointerId);
+    const move = (ev: PointerEvent) => setPanelWidth(window.innerWidth - ev.clientX);
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+
+  return (
+    <div className="grid h-full grid-rows-[44px_minmax(0,1fr)_auto]">
+      <header className="flex items-center gap-3 border-b border-[var(--hairline)] bg-[var(--panel)] px-4">
+        <span className="text-sm font-semibold">PixelMaster</span>
+        <button onClick={backToHome} title="返回工程列表" className={BTN}>←</button>
+        {projectName && <span className="text-xs text-[var(--text-2)]">{projectName}</span>}
+        <button onClick={openFiles} className="whitespace-nowrap rounded bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white">
+          {loading ? "处理中…" : "导入照片"}
+        </button>
+        <button onClick={exportJpeg} className={BTN} disabled={!source}>导出</button>
+        {source && (
+          <span className="font-mono text-[11px] text-[var(--text-2)]">
+            {source.format} · {source.width}×{source.height} · mip×{source.mipLevels} · {Math.round(zoom * 100)}%
+          </span>
+        )}
+        <div className="flex-1" />
+        <button onClick={togglePanel} title={panelOpen ? "收起面板" : "展开面板"} className={BTN}>
+          {panelOpen ? "⇥" : "⇤"}
+        </button>
+        <span className="font-mono text-xs text-[var(--text-2)]">
+          {frameMs > 0 && (
+            <>
+              {frameMs.toFixed(1)} ms/帧 ·{" "}
+              <b className={fps >= 50 ? "text-green-400" : "text-amber-400"}>{fps.toFixed(0)} fps</b>
+            </>
+          )}
+        </span>
+      </header>
+
+      <div className="flex min-h-0">
+        <main
+          ref={mainRef}
+          className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[radial-gradient(ellipse_at_50%_40%,#1a1d24_0%,#16181d_70%)]"
+        >
+          {source ? (
+            <canvas
+              ref={canvasRef}
+              width={backingW}
+              height={backingH}
+              onPointerDown={onCanvasPointerDown}
+              onDoubleClick={() => {
+                setPanPx({ x: 0, y: 0 });
+                useStore.getState().setParam("zoom", 1);
+              }}
+              style={{
+                left: "50%",
+                top: "50%",
+                width: dispW,
+                height: dispH,
+                transform: `translate(calc(-50% + ${panPx.x}px), calc(-50% + ${panPx.y}px))`,
+              }}
+              className="absolute cursor-grab rounded shadow-2xl active:cursor-grabbing"
+            />
+          ) : null}
+          {source && ai && rightTab === "beauty" ? (
+            <FaceOverlay dispW={dispW} dispH={dispH} panPx={panPx} />
+          ) : null}
+          {source ? null : (
+            <div className="absolute inset-0 grid place-items-center">
+              {currentIndex >= 0 ? (
+                <div className="text-center text-[var(--text-2)]">
+                  <div className="mb-2 text-4xl">⚠</div>
+                  <div className="text-sm">该照片无法打开</div>
+                  <div className="mt-1 text-[11px]">文件已损坏或被移动 · 参数与历史仍保留在工程中</div>
+                </div>
+              ) : (
+                <div className="text-center text-[var(--text-2)]">
+                  <div className="mb-2 text-4xl">◐</div>
+                  <div className="text-sm">导入 RAW 或照片开始</div>
+                  <div className="mt-1 text-[11px]">LibRaw 解码 · wgpu 渲染 · 像素不走 JSON IPC</div>
+                </div>
+              )}
+            </div>
+          )}
+        </main>
+
+        {panelOpen && (
+          <>
+            <div
+              onPointerDown={onDividerDown}
+              className="w-1 shrink-0 cursor-col-resize bg-[var(--hairline)] hover:bg-[var(--accent)]"
+            />
+            <aside
+              style={{ width: panelWidth }}
+              className="flex shrink-0 flex-col gap-2 overflow-y-auto border-l border-[var(--hairline)] bg-[var(--panel)] p-3"
+            >
+          {source && (
+            <div className="rounded border border-[var(--hairline)] bg-[var(--bg)] p-2.5 text-[11px]">
+              <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono text-[var(--text-2)]">
+                <span>{source.exif.camera.replaceAll('"', "")}</span>
+                <span>{source.exif.focal}</span>
+                <span>{source.exif.lens.replaceAll('"', "")}</span>
+                <span>
+                  {source.exif.aperture} · {source.exif.shutter} · ISO {source.exif.iso}
+                </span>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 rounded border border-[var(--hairline)] bg-[var(--bg)] p-0.5 text-center text-[11px]">
+            {(["develop", "beauty"] as const).map((t) => (
+              <button
+                key={t}
+                onClick={() => setRightTab(t)}
+                className={`rounded py-1 transition ${
+                  rightTab === t
+                    ? "bg-[var(--panel)] font-semibold text-[var(--text)]"
+                    : "text-[var(--text-2)] hover:text-[var(--text)]"
+                }`}
+              >
+                {t === "develop" ? "影调调整" : "人像美化"}
+              </button>
+            ))}
+          </div>
+
+          {rightTab === "develop" ? (
+            <>
+          <Section title="直方图" open>
+            <Histogram />
+          </Section>
+
+          <Section title="白平衡" open>
+            <WbPanel />
+          </Section>
+
+          {PANELS.slice(0, 3).map((p, i) => (
+            <Section key={p.id} title={p.title} open={i === 0}>
+              {p.sliders.map((sl) => (
+                <Slider key={sl.key} k={sl.key} label={sl.label} min={sl.min} max={sl.max} step={sl.step} />
+              ))}
+            </Section>
+          ))}
+
+          <Section title="曲线" open>
+            <CurveEditor />
+          </Section>
+
+          <Section title="HSL 混色">
+            <HslPanel />
+          </Section>
+
+          {PANELS.slice(3).map((p) => (
+            <Section key={p.id} title={p.title}>
+              {p.sliders.map((sl) => (
+                <Slider key={sl.key} k={sl.key} label={sl.label} min={sl.min} max={sl.max} step={sl.step} />
+              ))}
+            </Section>
+          ))}
+            </>
+          ) : (
+            <>
+              <Section title="人物">
+                <AiPanel />
+              </Section>
+              <BeautyPanel />
+            </>
+          )}
+            </aside>
+          </>
+        )}
+      </div>
+
+      <Filmstrip onSelect={select} onRemove={removePhotoAt} />
+    </div>
+  );
+}
+
+/** 人脸框 overlay：与 canvas 同变换，框可点击选中单人 */
+function FaceOverlay({
+  dispW,
+  dispH,
+  panPx,
+}: {
+  dispW: number;
+  dispH: number;
+  panPx: { x: number; y: number };
+}) {
+  const ai = useStore((s) => s.ai);
+  const source = useStore((s) => s.source);
+  const activeFace = useStore((s) => s.activeFace);
+  const setActiveFace = useStore((s) => s.setActiveFace);
+  if (!ai || !source || ai.faces.length === 0) return null;
+  const sx = dispW / source.width;
+  const sy = dispH / source.height;
+  return (
+    <div
+      className="pointer-events-none absolute"
+      style={{
+        left: "50%",
+        top: "50%",
+        width: dispW,
+        height: dispH,
+        transform: `translate(calc(-50% + ${panPx.x}px), calc(-50% + ${panPx.y}px))`,
+      }}
+    >
+      {ai.faces.map((f, i) => (
+        <button
+          key={i}
+          onClick={() => setActiveFace(i)}
+          title={`人脸${i + 1}`}
+          className={`pointer-events-auto absolute rounded-sm border transition ${
+            activeFace === i
+              ? "border-2 border-[var(--accent)]"
+              : "border-white/40 hover:border-white/80"
+          }`}
+          style={{
+            left: f.bbox[0] * sx,
+            top: f.bbox[1] * sy,
+            width: (f.bbox[2] - f.bbox[0]) * sx,
+            height: (f.bbox[3] - f.bbox[1]) * sy,
+          }}
+        />
+      ))}
+    </div>
+  );
+}

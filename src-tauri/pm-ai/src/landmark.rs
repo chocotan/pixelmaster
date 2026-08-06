@@ -1,0 +1,148 @@
+//! 106-point facial landmarks (insightface landmark_106 / 2d106det).
+//! Pipeline: SCRFD 5 kps -> Umeyama similarity align to arcface template
+//! (scaled to 192x192) -> crop -> ONNX -> 106x2 in [-1,1] -> back-transform.
+
+use anyhow::Result;
+use ndarray::Array4;
+use ort::session::Session;
+
+const SIZE: u32 = 192;
+
+/// arcface reference 5-kps template (112x112) — same reference insightface uses.
+const ARCFACE_DST: [[f32; 2]; 5] = [
+    [38.2946, 51.6963],
+    [73.5318, 51.5014],
+    [56.0252, 71.7366],
+    [41.5493, 92.3655],
+    [70.7299, 92.2041],
+];
+
+/// Similarity transform params: dst = w * src + t, w = a + bi (complex).
+struct Sim {
+    a: f32,
+    b: f32,
+    tx: f32,
+    ty: f32,
+}
+
+impl Sim {
+    fn fwd(&self, p: [f32; 2]) -> [f32; 2] {
+        [self.a * p[0] - self.b * p[1] + self.tx, self.b * p[0] + self.a * p[1] + self.ty]
+    }
+    fn inv(&self, p: [f32; 2]) -> [f32; 2] {
+        // w^-1 = conj(w)/|w|^2 ; t' = -w^-1 t
+        let d = (self.a * self.a + self.b * self.b).max(1e-12);
+        let ia = self.a / d;
+        let ib = -self.b / d;
+        let q = [p[0] - self.tx, p[1] - self.ty];
+        [ia * q[0] - ib * q[1], ib * q[0] + ia * q[1]]
+    }
+}
+
+/// Umeyama similarity estimate src -> dst (no reflection).
+fn estimate(src: &[[f32; 2]; 5], dst: &[[f32; 2]; 5]) -> Sim {
+    let mean = |pts: &[[f32; 2]; 5]| {
+        let mut m = [0.0f32; 2];
+        for p in pts {
+            m[0] += p[0] / 5.0;
+            m[1] += p[1] / 5.0;
+        }
+        m
+    };
+    let ms = mean(src);
+    let md = mean(dst);
+    let (mut re, mut im, mut denom) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..5 {
+        let sx = src[i][0] - ms[0];
+        let sy = src[i][1] - ms[1];
+        let dx = dst[i][0] - md[0];
+        let dy = dst[i][1] - md[1];
+        // z_dst * conj(z_src) = (dx+idy)(sx-isy)
+        re += dx * sx + dy * sy;
+        im += dy * sx - dx * sy;
+        denom += sx * sx + sy * sy;
+    }
+    let a = re / denom.max(1e-12);
+    let b = im / denom.max(1e-12);
+    Sim { a, b, tx: md[0] - (a * ms[0] - b * ms[1]), ty: md[1] - (b * ms[0] + a * ms[1]) }
+}
+
+fn sample_bilinear(img: &image::RgbImage, x: f32, y: f32) -> [f32; 3] {
+    let x0 = x.floor().max(0.0) as u32;
+    let y0 = y.floor().max(0.0) as u32;
+    let x1 = (x0 + 1).min(img.width() - 1);
+    let y1 = (y0 + 1).min(img.height() - 1);
+    let fx = (x - x0 as f32).clamp(0.0, 1.0);
+    let fy = (y - y0 as f32).clamp(0.0, 1.0);
+    let p = |xx: u32, yy: u32| img.get_pixel(xx.min(img.width() - 1), yy.min(img.height() - 1)).0;
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let v = p(x0, y0)[c] as f32 * (1.0 - fx) * (1.0 - fy)
+            + p(x1, y0)[c] as f32 * fx * (1.0 - fy)
+            + p(x0, y1)[c] as f32 * (1.0 - fx) * fy
+            + p(x1, y1)[c] as f32 * fx * fy;
+        out[c] = v;
+    }
+    out
+}
+
+pub struct Landmark106 {
+    session: Session,
+}
+
+impl Landmark106 {
+    pub fn new(model_path: &str) -> Result<Self> {
+        let builder = Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let session = builder
+            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .with_intra_threads(2)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .commit_from_file(model_path)
+            .map_err(|e| anyhow::anyhow!("load landmark model {model_path}: {e:?}"))?;
+        Ok(Self { session })
+    }
+
+    /// Infer 106 landmarks in `img` pixel coordinates from SCRFD 5 kps.
+    pub fn infer(&mut self, img: &image::RgbImage, kps: &[[f32; 2]; 5]) -> Result<Vec<[f32; 2]>> {
+        let ratio = SIZE as f32 / 112.0;
+        let dst: [[f32; 2]; 5] = ARCFACE_DST.map(|p| [p[0] * ratio, p[1] * ratio]);
+        let m = estimate(kps, &dst);
+
+        // warp: aligned pixel p_a -> source pixel M^-1 p_a
+        let mut input = Array4::<f32>::zeros((1, 3, SIZE as usize, SIZE as usize));
+        for y in 0..SIZE {
+            for x in 0..SIZE {
+                let s = m.inv([x as f32, y as f32]);
+                let c = sample_bilinear(img, s[0], s[1]);
+                for ch in 0..3 {
+                    input[[0, ch, y as usize, x as usize]] = (c[ch] - 127.5) / 128.0;
+                }
+            }
+        }
+        let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let outputs = self
+            .session
+            .run(ort::inputs![value])
+            .map_err(|e| anyhow::anyhow!("landmark run: {e:?}"))?;
+        let (_, value) = outputs.iter().next().context("no output")?;
+        let (_, data) = value.try_extract_tensor::<f32>().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(data.len() >= 212, "unexpected landmark output {}", data.len());
+        let mut out = Vec::with_capacity(106);
+        for i in 0..106 {
+            let lx = (data[i * 2] + 1.0) * (SIZE as f32 / 2.0);
+            let ly = (data[i * 2 + 1] + 1.0) * (SIZE as f32 / 2.0);
+            out.push(m.fwd_inv_image([lx, ly]));
+        }
+        Ok(out)
+    }
+}
+
+impl Sim {
+    /// aligned-space point -> original image point
+    fn fwd_inv_image(&self, p: [f32; 2]) -> [f32; 2] {
+        self.inv(p)
+    }
+}
+
+use anyhow::Context;

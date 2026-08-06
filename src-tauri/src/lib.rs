@@ -1,0 +1,89 @@
+// PixelMaster app entry — Tauri commands bridge the React UI to pm-engine.
+// Hard constraint (docs/02 §1): pixel data never crosses JSON IPC; only
+// params go down and encoded frames come back as binary responses.
+
+mod commands;
+mod core;
+
+use std::sync::{Arc, Mutex};
+use tauri::Manager;
+
+pub struct PhotoEntry {
+    pub path: String,
+    pub name: String,
+    pub params: pm_engine::AdjustParams,
+    /// 0=master(RGB) 1=R 2=G 3=B
+    pub curves: [Vec<(f32, f32)>; 4],
+    /// AI 分析结果（选中时产出并缓存）
+    pub ai: Option<pm_ai::AIContext>,
+}
+
+pub fn linear_curves() -> [Vec<(f32, f32)>; 4] {
+    [
+        vec![(0.0, 0.0), (1.0, 1.0)],
+        vec![(0.0, 0.0), (1.0, 1.0)],
+        vec![(0.0, 0.0), (1.0, 1.0)],
+        vec![(0.0, 0.0), (1.0, 1.0)],
+    ]
+}
+
+#[derive(Default)]
+pub struct Library {
+    pub entries: Vec<PhotoEntry>,
+    pub current: Option<usize>,
+}
+
+pub struct AppState {
+    pub engine: Arc<pm_engine::Engine>,
+    pub library: Mutex<Library>,
+    /// lazily loaded SCRFD detector (models/ dir, PM_MODELS override)
+    pub scrfd: Mutex<Option<Arc<Mutex<pm_ai::scrfd::Scrfd>>>>,
+    pub landmark: Mutex<Option<Arc<Mutex<pm_ai::landmark::Landmark106>>>>,
+    pub parser: Mutex<Option<Arc<Mutex<pm_ai::parser::FaceParser>>>>,
+    pub body_parser: Mutex<Option<Arc<Mutex<pm_ai::body_parser::BodyParser>>>>,
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            // Engine creation is async; block once at startup (spike).
+            // M0 proper will show a splash with decode progress instead.
+            let engine = tauri::async_runtime::block_on(pm_engine::Engine::new())
+                .map_err(|e| format!("engine init failed: {e}"))?;
+            app.manage(AppState {
+                engine: Arc::new(engine),
+                library: Mutex::new(Library::default()),
+                scrfd: Mutex::new(None),
+                landmark: Mutex::new(None),
+                parser: Mutex::new(None),
+                body_parser: Mutex::new(None),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::import_files,
+            commands::select_photo,
+            commands::get_thumbnail,
+            commands::set_curve,
+            commands::set_curve_points,
+            commands::render_frame,
+            commands::startup_file,
+            commands::startup_set,
+            commands::startup_tab,
+            commands::startup_export,
+            commands::startup_save,
+            commands::save_project,
+            commands::load_project,
+            commands::list_projects,
+            commands::new_project,
+            commands::expand_paths,
+            commands::remove_photo,
+            commands::delete_face,
+            commands::set_face_data,
+            commands::export_current,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running PixelMaster");
+}

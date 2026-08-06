@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>PixelMaster — 01 图库 Library</title>
+<link rel="stylesheet" href="../assets/pixelmaster.css">
+</head>
+<body>
+<div class="app">
+  <nav class="rail">
+    <div class="logo">P</div>
+    <button class="active" title="图库">▦</button>
+    <button title="调色">◐</button>
+    <button class="ai" title="AI 精修" style="color:var(--ai)">✦</button>
+    <button title="导出">⇪</button>
+    <div class="spacer"></div>
+    <button title="设置">⚙</button>
+  </nav>
+
+  <div class="main" style="grid-template-rows:44px 1fr 96px">
+    <header class="topbar">
+      <span class="title">PixelMaster</span>
+      <span class="crumb">图库 / 婚礼_2026_0802 / 仪式</span>
+      <div class="grow"></div>
+      <input class="input" style="width:220px" placeholder="搜索文件名 / 相机 / 镜头…">
+      <button class="btn">筛选 ▾</button>
+      <button class="btn primary">＋ 导入照片</button>
+    </header>
+
+    <div class="work" style="grid-template-columns:200px 1fr 280px">
+      <aside class="side scroll">
+        <div class="section">
+          <h4>文件夹</h4>
+          <div class="tree">
+            <div>▸ 婚纱_林小姐 <span class="n">486</span></div>
+            <div class="on">▾ 婚礼_2026_0802 <span class="n">1,204</span></div>
+            <div class="l2">接亲 <span class="n">312</span></div>
+            <div class="l2 on">仪式 <span class="n">486</span></div>
+            <div class="l2">晚宴 <span class="n">406</span></div>
+            <div>▸ 棚拍_Studio_A <span class="n">158</span></div>
+          </div>
+        </div>
+        <div class="section">
+          <h4>快捷收藏</h4>
+          <div class="tree">
+            <div>★ 已标记精选 <span class="n">96</span></div>
+            <div>✦ 已完成 AI 精修 <span class="n">210</span></div>
+            <div>⏱ 最近导入 <span class="n">1,204</span></div>
+          </div>
+        </div>
+      </aside>
+
+      <section class="grid scroll" id="grid"></section>
+
+      <aside class="inspector scroll">
+        <div class="section">
+          <h4>元数据 EXIF</h4>
+          <dl class="kv">
+            <dt>相机</dt><dd>SONY ILCE-7RM5</dd>
+            <dt>镜头</dt><dd>FE 85mm F1.4 GM</dd>
+            <dt>ISO</dt><dd>400</dd>
+            <dt>光圈</dt><dd>f/2.0</dd>
+            <dt>快门</dt><dd>1/200 s</dd>
+            <dt>焦距</dt><dd>85 mm</dd>
+            <dt>ICC</dt><dd>Display P3</dd>
+            <dt>尺寸</dt><dd>9504 × 6336</dd>
+            <dt>格式</dt><dd>ARW (RAW)</dd>
+          </dl>
+        </div>
+        <div class="section">
+          <h4>直方图</h4>
+          <div class="histo">
+            <svg viewBox="0 0 260 88" preserveAspectRatio="none">
+              <path fill="rgba(224,92,92,.45)" d="M0,88 L0,70 Q30,40 60,55 T120,45 T180,60 T260,30 L260,88 Z"/>
+              <path fill="rgba(76,175,125,.4)" d="M0,88 L0,75 Q40,55 80,62 T150,50 T220,55 L260,40 L260,88 Z"/>
+              <path fill="rgba(92,141,224,.4)" d="M0,88 L0,80 Q50,65 100,70 T190,65 L260,55 L260,88 Z"/>
+            </svg>
+          </div>
+        </div>
+        <div class="section">
+          <h4>AI 状态</h4>
+          <dl class="kv">
+            <dt>人脸</dt><dd>2 张已识别</dd>
+            <dt>分析</dt><dd style="color:var(--ok)">✓ 已缓存</dd>
+            <dt>精修</dt><dd style="color:var(--ai)">✦ 已应用</dd>
+          </dl>
+          <button class="btn ai" style="width:100%;margin-top:10px">✦ 进入 AI 精修</button>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="filmstrip" id="strip"></footer>
+  </div>
+</div>
+<script>
+const photos = ['ph-p1','ph-p2','ph-p3','ph-p4','ph-p5','ph-p6','ph-w1','ph-w2'];
+const grid = document.getElementById('grid');
+for (let i = 0; i < 18; i++) {
+  const p = photos[i % photos.length];
+  grid.insertAdjacentHTML('beforeend', `
+    <div class="card ${i===3?'sel':''}">
+      <div class="img ph ${p}">
+        ${i%4===0?'<span class="badge" style="position:absolute;top:6px;right:6px;padding:1px 6px;border-radius:999px;font-size:9px;font-weight:700;color:#fff;background:var(--ai)">AI</span>':''}
+      </div>
+      <div class="meta">
+        <div class="name">DSC0${8200+i}.ARW</div>
+        <div class="sub"><span>85mm f/2.0</span><span>${'●'.repeat(i%5||1)}</span></div>
+      </div>
+    </div>`);
+}
+const strip = document.getElementById('strip');
+for (let i = 0; i < 12; i++) {
+  strip.insertAdjacentHTML('beforeend', `
+    <div class="thumb ph ${photos[i%photos.length]} ${i===3?'sel':''}">
+      ${i%3===0?'<span class="badge">AI</span>':''}
+      <span class="rate">${'<i></i>'.repeat(i%5||1)}</span>
+    </div>`);
+}
+</script>
+</body>
+</html>

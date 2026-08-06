@@ -1,0 +1,928 @@
+//! PixelMaster render engine — M0.
+//!
+//! Single-GPU-stack pipeline: wgpu renders the adjustment DAG offscreen
+//! (mipmap pyramid -> basic adjust -> HSL -> tone curve LUT), the finished
+//! frame is read back and encoded for transport to the WebView.
+//! The WebView never touches pixels; pixel data never crosses JSON IPC.
+
+use anyhow::{Context, Result};
+
+pub mod decode;
+pub mod raw;
+pub mod shader;
+
+pub use decode::{decode_file, thumbnail, DecodedImage, ExifInfo};
+
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AdjustParams {
+    pub exposure: f32,    // EV stops, -5..5
+    pub contrast: f32,    // -100..100
+    pub saturation: f32,  // -100..100
+    pub vibrance: f32,    // -100..100 (protects saturated pixels)
+    pub highlights: f32,  // -100..100
+    pub shadows: f32,     // -100..100
+    pub whites: f32,      // -100..100
+    pub blacks: f32,      // -100..100
+    pub kelvin: f32,      // 2000..12000, 0 = use relative temperature instead
+    pub temperature: f32, // -100..100 (raster WB)
+    pub tint: f32,        // -100..100 green/magenta
+    pub levels_in_black: f32,  // 0..1
+    pub levels_in_white: f32,  // 0..1
+    pub levels_gamma: f32,     // 0.2..5
+    pub levels_out_black: f32, // 0..1
+    pub levels_out_white: f32, // 0..1
+    pub sharpen: f32,          // 0..100
+    pub noise_reduction: f32,  // 0..100
+    pub grain_amount: f32,     // 0..100
+    pub grain_size: f32,       // 0.2..4
+    pub vignette: f32,         // -100..100
+    pub vignette_mid: f32,     // 0..100
+    pub distortion: f32,       // -100..100
+    pub chromatic_aberration: f32, // -100..100
+    pub keystone_v: f32,       // -100..100
+    pub keystone_h: f32,       // -100..100
+    pub rotate: f32,           // degrees
+    pub zoom: f32,             // >= 0.05
+    pub pan_x: f32,            // UV offset, source fraction (-0.5..0.5 useful)
+    pub pan_y: f32,
+    pub apply_curve: f32,      // 1=apply tone curves, 0=skip (reference underlay)
+    pub skin_smooth: f32,      // 0..100 磨皮（频分，脸区蒙版）
+    pub active_face: f32,      // -1 = all faces, else face index
+    pub blemish: f32,          // 0..100 祛斑祛痘（负向高频抑制）
+    pub keep_texture: f32,     // 0..100 质感保留（暗部保护）
+    pub deoil: f32,            // 0..100 祛油光（正向高频+高光收敛）
+    pub skin_texture: f32,     // -100..100 纹理度（高频增益）
+    pub skin_glow: f32,        // 0..100 光泽度
+    pub skin_whiten: f32,      // 0..100 美白
+    pub skin_ruddy: f32,       // 0..100 红润
+    pub face_bright: f32,      // 0..100 面部提亮（高光保护）
+    pub face_skin_uniform: f32, // 0..100 面部肤色统一
+    pub body_skin_uniform: f32, // 0..100 身体肤色统一
+    pub dark_circle: f32,      // 0..100 祛黑眼圈
+    pub teeth_white: f32,      // 0..100 牙齿美白
+    pub eye_bright: f32,       // 0..100 亮眼
+    pub eye_red: f32,          // 0..100 祛红血丝
+    pub face_slim: f32,        // -100..100 瘦脸
+    pub face_small: f32,       // -100..100 小脸
+    pub v_face: f32,           // -100..100 V脸
+    pub chin_len: f32,         // -100..100 下巴长短
+    pub chin_sharp: f32,       // -100..100 尖下巴
+    pub eye_size: f32,         // -100..100 大眼
+    pub eye_dist: f32,         // -100..100 眼距
+    pub nose_size: f32,        // -100..100 鼻子大小
+    pub mouth_size: f32,       // -100..100 嘴巴大小
+    pub mouth_width: f32,      // -100..100 嘴宽
+    /// 8 hue sectors (red, orange, yellow, green, aqua, blue, purple, magenta)
+    /// x: hue shift -100..100, y: saturation -100..100, z: luminance -100..100
+    pub hsl: [[f32; 3]; 8],
+}
+
+impl Default for AdjustParams {
+    fn default() -> Self {
+        Self {
+            exposure: 0.0, contrast: 0.0, saturation: 0.0, vibrance: 0.0,
+            highlights: 0.0, shadows: 0.0, whites: 0.0, blacks: 0.0,
+            kelvin: 0.0, temperature: 0.0, tint: 0.0,
+            levels_in_black: 0.0, levels_in_white: 1.0, levels_gamma: 1.0,
+            levels_out_black: 0.0, levels_out_white: 1.0,
+            sharpen: 0.0, noise_reduction: 0.0, grain_amount: 0.0, grain_size: 1.0,
+            vignette: 0.0, vignette_mid: 50.0, distortion: 0.0, chromatic_aberration: 0.0,
+            keystone_v: 0.0, keystone_h: 0.0, rotate: 0.0, zoom: 1.0, pan_x: 0.0, pan_y: 0.0,
+            apply_curve: 1.0,
+            skin_smooth: 0.0, active_face: -1.0,
+            blemish: 0.0, keep_texture: 50.0, deoil: 0.0,
+            skin_texture: 0.0, skin_glow: 0.0, skin_whiten: 0.0, skin_ruddy: 0.0,
+            face_bright: 0.0, face_skin_uniform: 0.0, body_skin_uniform: 0.0,
+            dark_circle: 0.0, teeth_white: 0.0, eye_bright: 0.0, eye_red: 0.0,
+            face_slim: 0.0, face_small: 0.0, v_face: 0.0, chin_len: 0.0, chin_sharp: 0.0,
+            eye_size: 0.0, eye_dist: 0.0, nose_size: 0.0, mouth_size: 0.0, mouth_width: 0.0,
+            hsl: [[0.0; 3]; 8],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub enum CurvePreset {
+    #[default]
+    Linear,
+    SCurve,
+    Fade,
+}
+
+impl CurvePreset {
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "s" | "scurve" => Self::SCurve,
+            "fade" => Self::Fade,
+            _ => Self::Linear,
+        }
+    }
+}
+
+pub struct Frame {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// wall time of GPU submit + readback wait, milliseconds
+    pub gpu_ms: f64,
+    /// mipmap level used for this render (0 = full resolution)
+    pub mip: u32,
+}
+
+struct Source {
+    texture: wgpu::Texture,
+    views: Vec<wgpu::TextureView>,
+    width: u32,
+    height: u32,
+}
+
+pub struct Engine {
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    adjust_pipeline: wgpu::RenderPipeline,
+    downsample_pipeline: wgpu::RenderPipeline,
+    adjust_bgl: wgpu::BindGroupLayout,
+    downsample_bgl: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    lut_texture: wgpu::Texture,
+    face_buffer: wgpu::Buffer,
+    /// semantic mask (R=skin G=teeth B=eyes A=lips), 1x1 zero when absent
+    mask_tex: std::sync::RwLock<(wgpu::Texture, wgpu::TextureView)>,
+    /// SCHP exposed body skin mask (R8), 1x1 zero when absent
+    body_mask_tex: std::sync::RwLock<(wgpu::Texture, wgpu::TextureView)>,
+    anchor_buffer: wgpu::Buffer,
+    anchor_active: std::sync::atomic::AtomicBool,
+    src: std::sync::RwLock<Option<Source>>,
+    /// curve control points: 0=master(RGB) 1=R 2=G 3=B
+    curve_points: std::sync::Mutex<[Vec<(f32, f32)>; 4]>,
+}
+
+const MAX_LEVELS: u32 = 4; // 1/1, 1/2, 1/4, 1/8
+
+impl Engine {
+    pub async fn new() -> Result<Self> {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..Default::default()
+        });
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+            })
+            .await
+            .context("no suitable GPU adapter")?;
+        let (device, queue) = adapter.request_device(&wgpu::DeviceDescriptor::default()).await?;
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        // curve LUT: 256x1 rgba16float
+        let lut_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("curve-lut"),
+            size: wgpu::Extent3d { width: 256, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        // --- adjust pipeline ---
+        let adjust_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("adjust"),
+            source: wgpu::ShaderSource::Wgsl(shader::ADJUST.into()),
+        });
+        let adjust_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("adjust-bgl"),
+            entries: &[
+                texture_entry(0),
+                sampler_entry(1),
+                uniform_entry(2),
+                texture_entry(3),
+                texture_entry(4),
+                texture_entry(5),
+                texture_entry(7),
+                texture_entry(9),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let adjust_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("adjust-pl"),
+            bind_group_layouts: &[&adjust_bgl],
+            push_constant_ranges: &[],
+        });
+        let adjust_pipeline = make_pipeline(&device, &adjust_pl, &adjust_shader, "adjust-pipe", wgpu::TextureFormat::Rgba8Unorm);
+
+        // --- downsample pipeline ---
+        let ds_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("downsample"),
+            source: wgpu::ShaderSource::Wgsl(shader::DOWNSAMPLE.into()),
+        });
+        let downsample_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ds-bgl"),
+            entries: &[texture_entry(0), sampler_entry(1)],
+        });
+        let ds_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ds-pl"),
+            bind_group_layouts: &[&downsample_bgl],
+            push_constant_ranges: &[],
+        });
+        let downsample_pipeline = make_pipeline(&device, &ds_pl, &ds_shader, "ds-pipe", wgpu::TextureFormat::Rgba16Float);
+
+        let mask_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mask"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &mask_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8; 4],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let mask_view = mask_texture.create_view(&Default::default());
+        let body_mask_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("body-mask"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &body_mask_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &[0u8],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(1), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+        );
+        let body_mask_view = body_mask_texture.create_view(&Default::default());
+        let face_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("faces"),
+            size: 8 * 32 * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let anchor_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("anchors"),
+            size: 8 * 64 * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let engine = Self {
+            device,
+            queue,
+            adjust_pipeline,
+            downsample_pipeline,
+            adjust_bgl,
+            downsample_bgl,
+            sampler,
+            lut_texture,
+            face_buffer,
+            mask_tex: std::sync::RwLock::new((mask_texture, mask_view)),
+            body_mask_tex: std::sync::RwLock::new((body_mask_texture, body_mask_view)),
+            anchor_buffer,
+            anchor_active: std::sync::atomic::AtomicBool::new(false),
+            src: std::sync::RwLock::new(None),
+            curve_points: std::sync::Mutex::new([
+                vec![(0.0, 0.0), (1.0, 1.0)],
+                vec![(0.0, 0.0), (1.0, 1.0)],
+                vec![(0.0, 0.0), (1.0, 1.0)],
+                vec![(0.0, 0.0), (1.0, 1.0)],
+            ]),
+        };
+        engine.set_curve(CurvePreset::Linear);
+        Ok(engine)
+    }
+
+    /// Spike helper: synthetic 16-bit source (skin-tone gradient).
+    pub async fn new_synthetic(w: u32, h: u32) -> Result<Self> {
+        let engine = Self::new().await?;
+        let mut pixels = Vec::with_capacity((w * h * 8) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let u = x as f32 / w as f32;
+                let v = y as f32 / h as f32;
+                let dx = u - 0.5;
+                let dy = v - 0.42;
+                let skin = ((dx * dx * 3.0 + dy * dy * 5.0) < 0.06) as u32 as f32;
+                let rgb = [
+                    (0.35 + 0.5 * u + skin * 0.35).min(1.0),
+                    (0.25 + 0.4 * v + skin * 0.22).min(1.0),
+                    (0.30 + 0.3 * (1.0 - v) + skin * 0.12).min(1.0),
+                    1.0f32,
+                ];
+                for c in rgb {
+                    pixels.extend_from_slice(&half::f16::from_f32(c).to_le_bytes());
+                }
+            }
+        }
+        engine.load_source_pixels(w, h, &pixels);
+        Ok(engine)
+    }
+
+    /// Load a decoded image as the new source, building the mipmap pyramid.
+    pub fn load_source(&self, img: &DecodedImage) {
+        self.load_source_pixels(img.width, img.height, &img.pixels_f16);
+    }
+
+    pub fn load_source_pixels(&self, width: u32, height: u32, pixels_f16: &[u8]) {
+        let levels = mip_levels(width, height);
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("src"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels_f16,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 8),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        let views: Vec<_> = (0..levels)
+            .map(|i| {
+                texture.create_view(&wgpu::TextureViewDescriptor {
+                    base_mip_level: i,
+                    mip_level_count: Some(1),
+                    ..Default::default()
+                })
+            })
+            .collect();
+
+        // build pyramid: level i <- level i-1
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        for i in 1..levels {
+            let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("ds-bg"),
+                layout: &self.downsample_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&views[(i - 1) as usize]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ds-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &views[i as usize],
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.downsample_pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([encoder.finish()]);
+
+        *self.src.write().unwrap() = Some(Source { texture, views, width, height });
+    }
+
+    /// Upload liquify anchors: per face 64 vec4 (ox,oy,tx,ty) in source uv.
+    /// Empty slice disables warping.
+    pub fn set_anchors(&self, faces: &[[[f32; 4]; 64]]) {
+        let mut buf = vec![0u8; 8 * 64 * 16];
+        for (i, fa) in faces.iter().take(8).enumerate() {
+            for (a, an) in fa.iter().enumerate() {
+                for (j, v) in an.iter().enumerate() {
+                    let off = ((i * 64 + a) * 4 + j) * 4;
+                    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        self.queue.write_buffer(&self.anchor_buffer, 0, &buf);
+        self.anchor_active
+            .store(!faces.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Upload semantic mask (R=skin G=teeth B=eyes A=lips) at any resolution;
+    /// sampled in source-uv space. Pass 1x1 zero to disable.
+    pub fn set_mask(&self, width: u32, height: u32, rgba: &[u8]) {
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("mask"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        let view = tex.create_view(&Default::default());
+        *self.mask_tex.write().unwrap() = (tex, view);
+    }
+
+    /// Upload SCHP exposed body skin mask (R8) at analysis resolution.
+    pub fn set_body_mask(&self, width: u32, height: u32, mask: &[u8]) {
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("body-mask"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            mask,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        let view = tex.create_view(&Default::default());
+        *self.body_mask_tex.write().unwrap() = (tex, view);
+    }
+
+    /// Upload face data: up to 8 faces, each 32 f32 =
+    /// [bbox 4][kps 10][pad 2][eye_l cx,cy,r,pad][eye_r][mouth cx,cy,rx,ry][pad 4].
+    pub fn set_faces(&self, faces: &[[f32; 32]]) {
+        let mut buf = vec![0u8; 8 * 32 * 4];
+        for (i, f) in faces.iter().take(8).enumerate() {
+            for (j, v) in f.iter().enumerate() {
+                buf[(i * 32 + j) * 4..(i * 32 + j) * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        self.queue.write_buffer(&self.face_buffer, 0, &buf);
+    }
+
+    pub fn source_size(&self) -> Option<(u32, u32)> {
+        self.src.read().unwrap().as_ref().map(|s| (s.width, s.height))
+    }
+
+    pub fn mip_count(&self) -> u32 {
+        self.src.read().unwrap().as_ref().map(|s| s.views.len() as u32).unwrap_or(0)
+    }
+
+    /// Upload a tone-curve preset as the 256-entry LUT.
+    pub fn set_curve(&self, preset: CurvePreset) {
+        let pts: &[(f32, f32)] = match preset {
+            CurvePreset::Linear => &[(0.0, 0.0), (1.0, 1.0)],
+            CurvePreset::SCurve => &[(0.0, 0.0), (0.25, 0.18), (0.5, 0.5), (0.75, 0.82), (1.0, 1.0)],
+            CurvePreset::Fade => &[(0.0, 0.06), (0.5, 0.52), (1.0, 0.94)],
+        };
+        self.set_curve_points(0, pts);
+    }
+
+    pub fn get_curve_points(&self, channel: u8) -> Vec<(f32, f32)> {
+        self.curve_points.lock().unwrap()[(channel as usize).min(3)].clone()
+    }
+
+    /// Upload custom control points for one curve channel (0=master, 1=R, 2=G, 3=B)
+    /// and rebuild the 256x1 RGBAf16 LUT: texel = (master, R, G, B).
+    /// Points are (x, y) in 0..1, natural cubic spline (RawTherapee DiagonalCurve).
+    pub fn set_curve_points(&self, channel: u8, points: &[(f32, f32)]) {
+        let mut pts: Vec<(f32, f32)> = points.to_vec();
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        if pts.len() < 2 {
+            pts = vec![(0.0, 0.0), (1.0, 1.0)];
+        }
+        let all = {
+            let mut guard = self.curve_points.lock().unwrap();
+            guard[(channel as usize).min(3)] = pts;
+            guard.clone()
+        };
+        let mut buf = Vec::with_capacity(256 * 8);
+        for i in 0..256u32 {
+            let x = i as f32 / 255.0;
+            for ch in 0..4 {
+                let y = natural_cubic_eval(&all[ch], x).clamp(0.0, 1.0);
+                buf.extend_from_slice(&half::f16::from_f32(y).to_le_bytes());
+            }
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.lut_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &buf,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256 * 8), rows_per_image: Some(1) },
+            wgpu::Extent3d { width: 256, height: 1, depth_or_array_layers: 1 },
+        );
+    }
+
+    /// Render one adjusted frame at output resolution and read it back as RGBA8.
+    pub fn render_rgba(&self, out_w: u32, out_h: u32, params: &AdjustParams) -> Result<Frame> {
+        let guard = self.src.read().unwrap();
+        let src = guard.as_ref().context("no source loaded")?;
+        let t0 = std::time::Instant::now();
+
+        // pick mip: largest downscale that still covers the output size
+        let mut mip = 0u32;
+        while (mip as usize) + 1 < src.views.len() && (src.width >> (mip + 1)) >= out_w {
+            mip += 1;
+        }
+
+        let target = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("target"),
+            size: wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target.create_view(&Default::default());
+
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("params"),
+            size: 384,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut packed = pack_params(params);
+        // 布局: b0..b6=7 vec4, b6b..b6e=4, b7=第12个(offset 176), b9=第14个(offset 208, .w 在 220)
+        const OFF_MASK_FLAG: usize = 16 * 11; // b7.x
+        const OFF_WARP_FLAG: usize = 16 * 13 + 12; // b9.w
+        const OFF_BODY_MASK_FLAG: usize = 16 * 14 + 12; // b10.w
+        let mask_on = self.mask_tex.read().unwrap().0.size().width > 1;
+        packed[OFF_MASK_FLAG..OFF_MASK_FLAG + 4]
+            .copy_from_slice(&(if mask_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+        let warp_on = self.anchor_active.load(std::sync::atomic::Ordering::Relaxed);
+        packed[OFF_WARP_FLAG..OFF_WARP_FLAG + 4]
+            .copy_from_slice(&(if warp_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+        let body_mask_on = self.body_mask_tex.read().unwrap().0.size().width > 1;
+        packed[OFF_BODY_MASK_FLAG..OFF_BODY_MASK_FLAG + 4]
+            .copy_from_slice(&(if body_mask_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+        self.queue.write_buffer(&uniform, 0, &packed);
+
+        let lut_view = self.lut_texture.create_view(&Default::default());
+        let blur_mip = ((mip as usize) + 1).min(src.views.len() - 1);
+        let blur2_mip = ((mip as usize) + 2).min(src.views.len() - 1);
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("adjust-bg"),
+            layout: &self.adjust_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&src.views[mip as usize]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(&src.views[blur_mip]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(&src.views[blur2_mip]),
+                },
+                wgpu::BindGroupEntry { binding: 6, resource: self.face_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&self.mask_tex.read().unwrap().1),
+                },
+                wgpu::BindGroupEntry { binding: 8, resource: self.anchor_buffer.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&self.body_mask_tex.read().unwrap().1),
+                },
+            ],
+        });
+
+        let bpr = padded_bytes_per_row(out_w);
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("readback"),
+            size: (bpr * out_h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("adjust-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.adjust_pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(out_h),
+                },
+            },
+            wgpu::Extent3d { width: out_w, height: out_h, depth_or_array_layers: 1 },
+        );
+        self.queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::Wait)?;
+        let data = slice.get_mapped_range();
+        let mut rgba = Vec::with_capacity((out_w * out_h * 4) as usize);
+        for row in 0..out_h as usize {
+            let start = row * bpr as usize;
+            rgba.extend_from_slice(&data[start..start + (out_w * 4) as usize]);
+        }
+        drop(data);
+        readback.unmap();
+
+        Ok(Frame { rgba, width: out_w, height: out_h, gpu_ms: t0.elapsed().as_secs_f64() * 1000.0, mip })
+    }
+}
+
+fn mip_levels(w: u32, h: u32) -> u32 {
+    let mut levels = 1;
+    while levels < MAX_LEVELS && (w >> levels) >= 256 && (h >> levels) >= 256 {
+        levels += 1;
+    }
+    levels
+}
+
+fn pack_params(p: &AdjustParams) -> Vec<u8> {
+    let mut out = Vec::with_capacity(384);
+    let mut push = |v: &[f32]| {
+        for f in v {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+    };
+    push(&[p.exposure, p.contrast, p.saturation, p.vibrance]);
+    push(&[p.highlights, p.shadows, p.whites, p.blacks]);
+    push(&[p.kelvin, p.temperature, p.tint, p.levels_in_black]);
+    push(&[p.levels_in_white, p.levels_gamma, p.levels_out_black, p.levels_out_white]);
+    push(&[p.sharpen, p.noise_reduction, p.grain_amount, p.grain_size]);
+    push(&[p.vignette, p.vignette_mid, p.distortion, p.chromatic_aberration]);
+    push(&[p.keystone_v, p.keystone_h, p.rotate, p.zoom]);
+    push(&[p.pan_x, p.pan_y, p.apply_curve, p.skin_smooth]);
+    push(&[p.active_face, p.blemish, p.keep_texture, p.deoil]);
+    push(&[p.skin_texture, p.skin_glow, p.skin_whiten, p.skin_ruddy]);
+    push(&[p.dark_circle, p.teeth_white, p.eye_bright, p.eye_red]);
+    push(&[0.0, p.face_slim, p.face_small, p.v_face]); // b7.x = mask flag (patched at render)
+    push(&[p.chin_len, p.chin_sharp, p.eye_size, p.eye_dist]);
+    push(&[p.nose_size, p.mouth_size, p.mouth_width, 0.0]); // b9.w = warp flag (patched)
+    push(&[p.face_bright, p.face_skin_uniform, p.body_skin_uniform, 0.0]); // b10.w = body mask flag
+    for sector in &p.hsl {
+        push(&[sector[0], sector[1], sector[2], 0.0]);
+    }
+    out.resize(384, 0);
+    out
+}
+
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn make_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    shader: &wgpu::ShaderModule,
+    label: &str,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(label),
+        layout: Some(layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some("fs_main"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview: None,
+        cache: None,
+    })
+}
+
+fn padded_bytes_per_row(width: u32) -> u32 {
+    let bpr = width * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    bpr.div_ceil(align) * align
+}
+
+/// Natural cubic spline through control points (second derivative = 0 at
+/// ends), evaluated at x (0..1). Matches RawTherapee's DiagonalCurve
+/// (spline_cubic_set) interpolation.
+fn natural_cubic_eval(pts: &[(f32, f32)], x: f32) -> f32 {
+    let n = pts.len();
+    if n == 0 {
+        return x;
+    }
+    if n == 1 {
+        return pts[0].1;
+    }
+    if n == 2 {
+        // linear segment between the two points
+        let (x0, y0) = pts[0];
+        let (x1, y1) = pts[1];
+        let t = ((x - x0) / (x1 - x0).max(1e-6)).clamp(0.0, 1.0);
+        return y0 + t * (y1 - y0);
+    }
+    // solve tridiagonal system for second derivatives (y2)
+    let mut y2 = vec![0.0f32; n];
+    let mut u = vec![0.0f32; n];
+    for i in 1..n - 1 {
+        let sig = (pts[i].0 - pts[i - 1].0) / (pts[i + 1].0 - pts[i - 1].0).max(1e-6);
+        let p = sig * y2[i - 1] + 2.0;
+        y2[i] = (sig - 1.0) / p;
+        let dd = (pts[i + 1].1 - pts[i].1) / (pts[i + 1].0 - pts[i].0).max(1e-6)
+            - (pts[i].1 - pts[i - 1].1) / (pts[i].0 - pts[i - 1].0).max(1e-6);
+        u[i] = (6.0 * dd / (pts[i + 1].0 - pts[i - 1].0).max(1e-6) - sig * u[i - 1]) / p;
+    }
+    for k in (0..n - 1).rev() {
+        y2[k] = y2[k] * y2[k + 1] + u[k];
+    }
+    // locate segment and evaluate
+    if x <= pts[0].0 {
+        return pts[0].1;
+    }
+    if x >= pts[n - 1].0 {
+        return pts[n - 1].1;
+    }
+    let i = pts.windows(2).position(|w| x >= w[0].0 && x <= w[1].0).unwrap_or(0);
+    let h = (pts[i + 1].0 - pts[i].0).max(1e-6);
+    let a = (pts[i + 1].0 - x) / h;
+    let b = (x - pts[i].0) / h;
+    a * pts[i].1
+        + b * pts[i + 1].1
+        + ((a * a * a - a) * y2[i] + (b * b * b - b) * y2[i + 1]) * (h * h) / 6.0
+}
+
+/// Pure-Rust JPEG encode (default). Adequate for M0; the SIMD turbo path
+/// stays available behind the `turbo` cargo feature if ever needed.
+pub fn encode_jpeg(frame: &Frame, quality: u8) -> Result<(Vec<u8>, f64)> {
+    let t0 = std::time::Instant::now();
+    let mut buf = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut buf, quality);
+    encoder.encode(&frame.rgba, frame.width as u16, frame.height as u16, jpeg_encoder::ColorType::Rgba)?;
+    Ok((buf, t0.elapsed().as_secs_f64() * 1000.0))
+}
+
+/// Optional SIMD encoder (feature `turbo`).
+#[cfg(feature = "turbo")]
+pub fn encode_jpeg_turbo(frame: &Frame, quality: i32) -> Result<(Vec<u8>, f64)> {
+    let t0 = std::time::Instant::now();
+    let image = turbojpeg::Image {
+        pixels: frame.rgba.as_slice(),
+        width: frame.width as usize,
+        pitch: frame.width as usize * 4,
+        height: frame.height as usize,
+        format: turbojpeg::PixelFormat::RGBA,
+    };
+    let buf = turbojpeg::compress(image, quality, turbojpeg::Subsamp::Sub2x2)?;
+    Ok((buf.to_vec(), t0.elapsed().as_secs_f64() * 1000.0))
+}

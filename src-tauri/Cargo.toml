@@ -1,0 +1,36 @@
+[package]
+name = "pixelmaster"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[workspace]
+members = ["engine", "pm-ai"]
+
+[lib]
+name = "pixelmaster_lib"
+path = "src/lib.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
+pm-engine = { path = "engine" }
+pm-ai = { path = "pm-ai" }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+tauri-plugin-dialog = "2"
+anyhow = "1"
+
+# 开发迭代优先编译速度（单机 16 核并行），发布时再换回 lto=true + codegen-units=1
+[profile.release]
+lto = "thin"
+codegen-units = 16
+
+[profile.release-dist]
+inherits = "release"
+lto = true
+codegen-units = 1

@@ -1,0 +1,39 @@
+[package]
+name = "pm-engine"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[lib]
+name = "pm_engine"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spike"
+path = "src/bin/spike.rs"
+
+[[bin]]
+name = "hslprobe"
+path = "src/bin/hslprobe.rs"
+
+[[bin]]
+name = "selftest"
+path = "src/bin/selftest.rs"
+
+[build-dependencies]
+bindgen = "0.72"
+
+[dependencies]
+wgpu = "25"
+pollster = "0.4"
+half = "2"
+jpeg-encoder = "0.6"
+turbojpeg = { version = "1", optional = true }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
+kamadak-exif = "0.6"
+
+[features]
+default = []
+turbo = ["turbojpeg"]

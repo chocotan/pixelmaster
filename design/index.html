@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>PixelMaster UI 设计稿索引</title>
+<link rel="stylesheet" href="assets/pixelmaster.css">
+<style>
+  body { overflow: auto; padding: 48px; }
+  h1 { font-size: 22px; margin-bottom: 6px; }
+  .sub { color: var(--text-2); margin-bottom: 28px; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 16px; max-width: 1200px; }
+  .card a { display: block; padding: 18px; color: var(--text); text-decoration: none; }
+  .card h3 { font-size: 15px; margin-bottom: 6px; }
+  .card p { font-size: 12px; color: var(--text-2); line-height: 1.6; }
+  .card .no { font-family: var(--mono); font-size: 11px; color: var(--accent); }
+  iframe { width: 100%; height: 150px; border: 0; border-radius: var(--r-ctl); margin-top: 12px; pointer-events: none; transform-origin: top left; }
+  .tok { display: flex; flex-wrap: wrap; gap: 8px; margin: 20px 0 32px; max-width: 1200px; }
+  .sw { display: flex; align-items: center; gap: 8px; font-family: var(--mono); font-size: 11px; color: var(--text-2); background: var(--panel); border: 1px solid var(--hairline); border-radius: 999px; padding: 5px 12px; }
+  .sw i { width: 14px; height: 14px; border-radius: 4px; }
+</style>
+</head>
+<body>
+  <h1>PixelMaster · UI 设计稿</h1>
+  <div class="sub">桌面端 AI 人像精修软件 · 设计系统见 <code>design/DESIGN.md</code> · 令牌实现见 <code>design/assets/pixelmaster.css</code></div>
+
+  <div class="tok">
+    <span class="sw"><i style="background:#16181D;border:1px solid #333"></i>bg #16181D</span>
+    <span class="sw"><i style="background:#1E2128"></i>panel #1E2128</span>
+    <span class="sw"><i style="background:#262A33"></i>raised #262A33</span>
+    <span class="sw"><i style="background:#6E8BFF"></i>accent #6E8BFF</span>
+    <span class="sw"><i style="background:#9B7BFF"></i>AI #9B7BFF</span>
+    <span class="sw"><i style="background:#4CAF7D"></i>ok #4CAF7D</span>
+    <span class="sw"><i style="background:#E0A44B"></i>warn #E0A44B</span>
+    <span class="sw">Inter / JetBrains Mono</span>
+    <span class="sw">radius 6/4px · 4px grid</span>
+  </div>
+
+  <div class="cards">
+    <div class="card"><a href="screens/01-library.html">
+      <span class="no">01</span><h3>图库 Library</h3>
+      <p>文件夹树 / 照片网格 / EXIF 检视器 / 直方图 / 胶片栏。批量导入与选片入口。</p>
+    </a></div>
+    <div class="card"><a href="screens/02-develop.html">
+      <span class="no">02</span><h3>调色工作区 Develop</h3>
+      <p>预设、基础滑杆、HSL、色调曲线、色彩管理、Before/After 对比拆分、历史记录。</p>
+    </a></div>
+    <div class="card"><a href="screens/03-ai-retouch.html">
+      <span class="no">03</span><h3>AI 精修 · 祛除瑕疵/皮肤</h3>
+      <p>人物属性栏（女/男/儿童/长辈×单人/所有人/联动）、10 功能区导航、祛斑痘子滑杆、祛纹、身体、保护开关。</p>
+    </a></div>
+    <div class="card"><a href="screens/05-ai-reshape.html">
+      <span class="no">05</span><h3>AI 精修 · 面部重塑/全身美型</h3>
+      <p>7 款脸型预设、脸型/眼/鼻/嘴双向液化滑杆（左右联动锁）、MLS 网格叠加、全身骨骼美型。</p>
+    </a></div>
+    <div class="card"><a href="screens/04-export.html">
+      <span class="no">04</span><h3>批量导出 Batch Export</h3>
+      <p>格式/色彩空间/命名模板，GPU 令牌池状态，逐文件进度队列与总体进度。</p>
+    </a></div>
+  </div>
+</body>
+</html>
