@@ -966,9 +966,14 @@ fn update_warp(state: &AppState, p: &pm_engine::AdjustParams) {
     };
     drop(lib);
     let mut faces: Vec<[[f32; 4]; 64]> = Vec::new();
-    for f in ai.faces.iter().take(8) {
-        let pairs = pm_ai::warp::build_anchors(f, &lp);
-        if std::env::var("PM_AI_DEBUG").is_ok() {
+    for (face_index, face) in ai.faces.iter().take(8).enumerate() {
+        let selected = p.active_face < -0.5 || face_index as f32 == p.active_face;
+        let pairs = if selected {
+            pm_ai::warp::build_anchors(face, &lp)
+        } else {
+            Vec::new()
+        };
+        if selected && std::env::var("PM_AI_DEBUG").is_ok() {
             let max_d = pairs
                 .iter()
                 .map(|(o, t)| (t[0] - o[0]).hypot(t[1] - o[1]))
@@ -988,9 +993,6 @@ fn update_warp(state: &AppState, p: &pm_engine::AdjustParams) {
                 t[0] / sw as f32,
                 t[1] / sh as f32,
             ];
-        }
-        if pairs.is_empty() {
-            break; // 第一张脸无关键点就整体跳过
         }
         faces.push(arr);
     }

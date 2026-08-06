@@ -528,29 +528,57 @@ fn main() -> Result<()> {
         engine.set_body_mask(1, 1, &[0]);
 
         println!("== liquify warp locality ==");
+        check(
+            "fragment consumes cached field without anchor storage",
+            pm_engine::shader::ADJUST.contains("warp_field_tex")
+                && !pm_engine::shader::ADJUST.contains("var<storage, read> anchors"),
+            "ADJUST binding contract".into(),
+        );
         engine.set_anchors(&[]);
         // Horizontal gradient exposes unintended far-field movement: a global
         // IDW shifts the whole face box, while a local warp must leave far pixels unchanged.
         let (w, h) = (512u32, 512u32);
         let mut px = Vec::with_capacity((w * h * 8) as usize);
-        for _y in 0..h {
+        for y in 0..h {
             for x in 0..w {
-                let v = x as f32 / (w - 1) as f32;
-                for c in [v, v, v, 1.0] {
+                let u = x as f32 / (w - 1) as f32;
+                let v = y as f32 / (h - 1) as f32;
+                for c in [u, v, 0.25, 1.0] {
                     px.extend_from_slice(&half::f16::from_f32(c).to_le_bytes());
                 }
             }
         }
         engine.load_source_pixels(w, h, &px);
         let mut face = [0.0f32; 32];
-        face[0..4].copy_from_slice(&[0.0, 0.0, 1.0, 1.0]);
+        face[0..4].copy_from_slice(&[0.2, 0.2, 0.8, 0.8]);
         engine.set_faces(&[face]);
         let baseline = engine.render_rgba(w, h, &d).unwrap();
         let mut anchors = [[0.0f32; 4]; 64];
         anchors[0] = [0.46, 0.5, 0.52, 0.5];
+        let generation_before = engine.warp_generation();
         engine.set_anchors(&[anchors]);
+        let generation_after = engine.warp_generation();
+        engine.set_anchors(&[anchors]);
+        let generation_cached = engine.warp_generation();
+        check(
+            "identical anchors reuse cached warp field",
+            generation_after == generation_before + 1 && generation_cached == generation_after,
+            format!("generation {generation_before}->{generation_after}->{generation_cached}"),
+        );
+        engine.load_source_pixels(w, h, &px);
+        engine.set_faces(&[face]);
+        engine.set_anchors(&[anchors]);
+        let generation_new_source = engine.warp_generation();
+        check(
+            "new source generation rebuilds warp field",
+            generation_new_source == generation_cached + 1,
+            format!("generation {generation_cached}->{generation_new_source}"),
+        );
         let f = engine.render_rgba(w, h, &d).unwrap();
-        let at = |frame: &pm_engine::Frame, x: u32| frame.rgba[((256 * w + x) * 4) as usize];
+        let channel_at = |frame: &pm_engine::Frame, x: u32, y: u32, channel: usize| {
+            frame.rgba[((y * w + x) * 4) as usize + channel]
+        };
+        let at = |frame: &pm_engine::Frame, x: u32| channel_at(frame, x, 256, 0);
         let source = at(&baseline, 235); // original source at 0.46
         let moved = at(&f, 266); // target at 0.52 should sample source 0.46
         let far_before = at(&baseline, 435);
@@ -565,9 +593,54 @@ fn main() -> Result<()> {
             (far_after as i32 - far_before as i32).abs() <= 1,
             format!("far {far_before}->{far_after}"),
         );
+        let mut outside_max_error = 0i32;
+        for y in 0..h {
+            for x in 0..w {
+                if x >= 102 && x <= 410 && y >= 102 && y <= 410 {
+                    continue;
+                }
+                for channel in 0..3 {
+                    let before = channel_at(&baseline, x, y, channel) as i32;
+                    let after = channel_at(&f, x, y, channel) as i32;
+                    outside_max_error = outside_max_error.max((after - before).abs());
+                }
+            }
+        }
+        check(
+            "warp leaves the complete face-box exterior unchanged",
+            outside_max_error <= 1,
+            format!("outside max error {outside_max_error}"),
+        );
+
+        let mut vertical = [[0.0f32; 4]; 64];
+        vertical[0] = [0.5, 0.46, 0.5, 0.52];
+        engine.set_anchors(&[vertical]);
+        let vertical_frame = engine.render_rgba(w, h, &d).unwrap();
+        let vertical_source = channel_at(&baseline, 256, 235, 1);
+        let vertical_moved = channel_at(&vertical_frame, 256, 266, 1);
+        check(
+            "warp moves vertical target near source",
+            (vertical_moved as i32 - vertical_source as i32).abs() < 8,
+            format!("source {vertical_source} moved {vertical_moved}"),
+        );
+        engine.set_anchors(&[anchors]);
 
         // Masks live in source-image coordinates and must follow the same
-        // inverse warp as pixels. The source stripe lands at the target anchor.
+        // inverse warp as pixels. Face-box pixels with no semantic class reject warp.
+        let zero_semantic = vec![0u8; (w * h * 4) as usize];
+        engine.set_mask(w, h, &zero_semantic);
+        let zero_semantic_frame = engine.render_rgba(w, h, &d).unwrap();
+        check(
+            "zero semantic class rejects liquify",
+            (at(&zero_semantic_frame, 266) as i32 - at(&baseline, 266) as i32).abs() <= 1,
+            format!(
+                "target {}->{}",
+                at(&baseline, 266),
+                at(&zero_semantic_frame, 266)
+            ),
+        );
+
+        // The source stripe lands at the target anchor.
         let mut warped_mask = vec![0u8; (w * h * 4) as usize];
         for y in 240..273u32 {
             for x in 228..244u32 {
@@ -621,7 +694,131 @@ fn main() -> Result<()> {
             (protected_target as i32 - original_target as i32).abs() <= 1,
             format!("target {original_target}->{protected_target}"),
         );
+
+        let mut lip_mask = vec![0u8; (w * h * 4) as usize];
+        for y in 240..273u32 {
+            for x in 252..281u32 {
+                lip_mask[((y * w + x) * 4 + 3) as usize] = 255;
+            }
+        }
+        engine.set_mask(w, h, &lip_mask);
+        let lip_warped = engine.render_rgba(w, h, &d).unwrap();
+        check(
+            "semantic lips permit liquify",
+            (at(&lip_warped, 266) as i32 - source as i32).abs() < 8,
+            format!("source {source} moved {}", at(&lip_warped, 266)),
+        );
+
         engine.set_mask(1, 1, &[0, 0, 0, 0]);
+        let mut regular = [[0.0f32; 4]; 64];
+        regular[0] = [0.34, 0.34, 0.38, 0.34];
+        regular[1] = [0.66, 0.34, 0.70, 0.34];
+        regular[2] = [0.34, 0.66, 0.38, 0.66];
+        regular[3] = [0.66, 0.66, 0.70, 0.66];
+        engine.set_anchors(&[regular]);
+        let regular_confidence = engine.warp_min_confidence().unwrap();
+        let regular_frame = engine.render_rgba(w, h, &d).unwrap();
+        let regular_delta =
+            at(&baseline, 256) as i32 - at(&regular_frame, 256) as i32;
+        check(
+            "regular multi-anchor MLS stays valid and moves pixels",
+            regular_confidence > 0.95 && regular_delta > 1,
+            format!(
+                "confidence {regular_confidence:.3}, center delta {regular_delta}"
+            ),
+        );
+
+        let mut crossing = [[0.0f32; 4]; 64];
+        crossing[0] = [0.28, 0.44, 0.68, 0.44];
+        crossing[1] = [0.72, 0.56, 0.32, 0.56];
+        crossing[2] = [0.42, 0.30, 0.42, 0.70];
+        crossing[3] = [0.58, 0.70, 0.58, 0.30];
+        engine.set_anchors(&[crossing]);
+        let minimum_confidence = engine.warp_min_confidence().unwrap();
+        let protected_crossing = engine.render_rgba(w, h, &d).unwrap();
+        let mut maximum_drop = 0i32;
+        for x in 1..w {
+            let previous = at(&protected_crossing, x - 1) as i32;
+            let current = at(&protected_crossing, x) as i32;
+            maximum_drop = maximum_drop.max(previous - current);
+        }
+        check(
+            "Jacobian validation attenuates crossing anchors",
+            minimum_confidence < 0.95 && maximum_drop <= 3,
+            format!("min confidence {minimum_confidence:.3}, max reverse step {maximum_drop}"),
+        );
+
+        let generation_before_clear = engine.warp_generation();
+        engine.set_anchors(&[]);
+        let cleared = engine.render_rgba(w, h, &d).unwrap();
+        let generation_after_clear = engine.warp_generation();
+        check(
+            "empty anchors disable warp without dispatch",
+            generation_after_clear == generation_before_clear
+                && engine.warp_min_confidence().unwrap() == 1.0
+                && (at(&cleared, 266) as i32 - at(&baseline, 266) as i32).abs() <= 1,
+            format!(
+                "generation {generation_before_clear}->{generation_after_clear}, target {}->{}",
+                at(&baseline, 266),
+                at(&cleared, 266)
+            ),
+        );
+        let zero_anchors = [[0.0f32; 4]; 64];
+        engine.set_anchors(&[zero_anchors]);
+        let zero_cleared = engine.render_rgba(w, h, &d).unwrap();
+        check(
+            "all-zero anchors remain disabled",
+            engine.warp_generation() == generation_after_clear
+                && (at(&zero_cleared, 266) as i32 - at(&baseline, 266) as i32).abs() <= 1,
+            format!("target {}", at(&zero_cleared, 266)),
+        );
+        engine.set_anchors(&[anchors]);
+        check(
+            "re-enabling anchors rebuilds once after clear",
+            engine.warp_generation() == generation_after_clear + 1,
+            format!(
+                "generation {}->{}",
+                generation_after_clear,
+                engine.warp_generation()
+            ),
+        );
+
+        let make_rect_source = |rw: u32, rh: u32| {
+            let mut pixels = Vec::with_capacity((rw * rh * 8) as usize);
+            for y in 0..rh {
+                for x in 0..rw {
+                    let u = x as f32 / (rw - 1) as f32;
+                    let v = y as f32 / (rh - 1) as f32;
+                    for channel in [u, v, 0.25, 1.0] {
+                        pixels.extend_from_slice(&half::f16::from_f32(channel).to_le_bytes());
+                    }
+                }
+            }
+            pixels
+        };
+        let before_aspect = engine.warp_generation();
+        let landscape = make_rect_source(512, 256);
+        engine.load_source_pixels(512, 256, &landscape);
+        engine.set_faces(&[face]);
+        engine.set_anchors(&[anchors]);
+        let landscape_generation = engine.warp_generation();
+        let landscape_field = engine.warp_field_size();
+        let portrait = make_rect_source(256, 512);
+        engine.load_source_pixels(256, 512, &portrait);
+        engine.set_faces(&[face]);
+        engine.set_anchors(&[anchors]);
+        let portrait_generation = engine.warp_generation();
+        let portrait_field = engine.warp_field_size();
+        check(
+            "aspect changes rebuild proportional warp fields",
+            landscape_generation == before_aspect + 1
+                && portrait_generation == landscape_generation + 1
+                && landscape_field == (512, 256)
+                && portrait_field == (256, 512),
+            format!(
+                "generation {before_aspect}->{landscape_generation}->{portrait_generation}, fields {landscape_field:?}/{portrait_field:?}"
+            ),
+        );
         engine.set_anchors(&[]);
 
         unsafe {

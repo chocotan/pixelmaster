@@ -1,5 +1,197 @@
 //! WGSL shaders for the PixelMaster pipeline.
 
+/// Cached target-to-source similarity MLS field. Eight fixed ROI controls pin
+/// the face-box boundary, so displacement is exactly zero outside the box.
+pub const WARP_MLS: &str = r#"
+struct FaceData {
+    bbox: vec4f,
+    k01: vec4f,
+    k23: vec4f,
+    k4: vec4f,
+    eye_l: vec4f,
+    eye_r: vec4f,
+    mouth: vec4f,
+    pad: vec4f,
+};
+@group(0) @binding(0) var<storage, read> faces: array<FaceData, 8>;
+@group(0) @binding(1) var<storage, read> anchors: array<vec4f, 512>;
+@group(0) @binding(2) var raw_out: texture_storage_2d<rgba16float, write>;
+
+fn boundary_point(i: u32, lo: vec2f, hi: vec2f) -> vec2f {
+    let mid = (lo + hi) * 0.5;
+    switch i {
+        case 0u: { return lo; }
+        case 1u: { return vec2f(mid.x, lo.y); }
+        case 2u: { return vec2f(hi.x, lo.y); }
+        case 3u: { return vec2f(hi.x, mid.y); }
+        case 4u: { return hi; }
+        case 5u: { return vec2f(mid.x, hi.y); }
+        case 6u: { return vec2f(lo.x, hi.y); }
+        default: { return vec2f(lo.x, mid.y); }
+    }
+}
+
+fn metric(p: vec2f, aspect: f32) -> vec2f {
+    return vec2f(p.x, p.y * aspect);
+}
+
+fn mls_weight(x: vec2f, p: vec2f, boost: f32) -> f32 {
+    return boost / (dot(x - p, x - p) + 1e-7);
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let dims = textureDimensions(raw_out);
+    if (gid.x >= dims.x || gid.y >= dims.y) { return; }
+    let uv = (vec2f(gid.xy) + 0.5) / vec2f(dims);
+    let aspect = f32(dims.y) / max(f32(dims.x), 1.0);
+    let x = metric(uv, aspect);
+    var best_disp = vec2f(0.0);
+    var best_fade = 0.0;
+    var best_face = 0.0;
+
+    for (var fi = 0u; fi < 8u; fi = fi + 1u) {
+        let fb = faces[fi].bbox;
+        let face_w = fb.z - fb.x;
+        if (face_w <= 0.001 || fb.w <= fb.y) { break; }
+        let first = anchors[fi * 64u];
+        if (length(first.zw - first.xy) < 1e-6) { continue; }
+        let lo = fb.xy;
+        let hi = fb.zw;
+        if (any(uv < lo) || any(uv > hi)) { continue; }
+
+        var sum_w = 0.0;
+        var p_bar = vec2f(0.0);
+        var q_bar = vec2f(0.0);
+        for (var ai = 0u; ai < 64u; ai = ai + 1u) {
+            let an = anchors[fi * 64u + ai];
+            if (length(an.zw - an.xy) < 1e-6) { break; }
+            let p = metric(an.zw, aspect);
+            let q = metric(an.xy, aspect);
+            let w = mls_weight(x, p, 1.0);
+            sum_w += w;
+            p_bar += w * p;
+            q_bar += w * q;
+        }
+        for (var bi = 0u; bi < 8u; bi = bi + 1u) {
+            let bp = metric(boundary_point(bi, lo, hi), aspect);
+            let w = mls_weight(x, bp, 4.0);
+            sum_w += w;
+            p_bar += w * bp;
+            q_bar += w * bp;
+        }
+        if (sum_w <= 1e-6) { continue; }
+        p_bar /= sum_w;
+        q_bar /= sum_w;
+
+        var a = 0.0;
+        var b = 0.0;
+        var mu = 0.0;
+        for (var ai = 0u; ai < 64u; ai = ai + 1u) {
+            let an = anchors[fi * 64u + ai];
+            if (length(an.zw - an.xy) < 1e-6) { break; }
+            let p = metric(an.zw, aspect);
+            let q = metric(an.xy, aspect);
+            let w = mls_weight(x, p, 1.0);
+            let ph = p - p_bar;
+            let qh = q - q_bar;
+            a += w * dot(ph, qh);
+            b += w * (ph.x * qh.y - ph.y * qh.x);
+            mu += w * dot(ph, ph);
+        }
+        for (var bi = 0u; bi < 8u; bi = bi + 1u) {
+            let bp = metric(boundary_point(bi, lo, hi), aspect);
+            let w = mls_weight(x, bp, 4.0);
+            let ph = bp - p_bar;
+            let qh = bp - q_bar;
+            a += w * dot(ph, qh);
+            b += w * (ph.x * qh.y - ph.y * qh.x);
+            mu += w * dot(ph, ph);
+        }
+        if (mu <= 1e-8) { continue; }
+        let v = x - p_bar;
+        let mapped_metric = q_bar + vec2f(a * v.x - b * v.y, b * v.x + a * v.y) / mu;
+        let mapped = vec2f(mapped_metric.x, mapped_metric.y / max(aspect, 1e-5));
+        let edge = min(min(uv.x - lo.x, hi.x - uv.x), min(uv.y - lo.y, hi.y - uv.y));
+        let feather = max(face_w * 0.04, 2.0 / f32(dims.x));
+        let fade = smoothstep(0.0, feather, edge);
+        let disp = clamp((mapped - uv) * fade, vec2f(-0.08), vec2f(0.08));
+        if (fade > best_fade) {
+            best_fade = fade;
+            best_disp = disp;
+            best_face = f32(fi + 1u);
+        }
+    }
+    textureStore(raw_out, vec2i(gid.xy), vec4f(best_disp, 1.0, best_face));
+}
+"#;
+
+/// Jacobian scan reduces per-pixel determinants to one conservative confidence
+/// per face. A separate apply pass prevents raw/final texture aliasing.
+pub const WARP_VALIDATE: &str = r#"
+@group(0) @binding(0) var raw_field: texture_2d<f32>;
+struct Minima { values: array<atomic<u32>, 8>, };
+@group(0) @binding(1) var<storage, read_write> minima: Minima;
+
+fn mapping_at(p: vec2i, dims: vec2i) -> vec2f {
+    let pc = clamp(p, vec2i(0), dims - vec2i(1));
+    let uv = (vec2f(pc) + 0.5) / vec2f(dims);
+    return uv + textureLoad(raw_field, pc, 0).xy;
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let udims = textureDimensions(raw_field);
+    if (gid.x >= udims.x || gid.y >= udims.y) { return; }
+    let p = vec2i(gid.xy);
+    let raw = textureLoad(raw_field, p, 0);
+    if (raw.w < 0.5) { return; }
+    let dims = vec2i(udims);
+    let m = mapping_at(p, dims);
+    var dx: vec2f;
+    var dy: vec2f;
+    if (p.x + 1 < dims.x) {
+        dx = (mapping_at(p + vec2i(1, 0), dims) - m) * f32(dims.x);
+    } else {
+        dx = (m - mapping_at(p - vec2i(1, 0), dims)) * f32(dims.x);
+    }
+    if (p.y + 1 < dims.y) {
+        dy = (mapping_at(p + vec2i(0, 1), dims) - m) * f32(dims.y);
+    } else {
+        dy = (m - mapping_at(p - vec2i(0, 1), dims)) * f32(dims.y);
+    }
+    let det = dx.x * dy.y - dx.y * dy.x;
+    var confidence = 1.0;
+    if (det < 0.2) {
+        confidence = clamp(det / 0.2, 0.0, 1.0);
+    }
+    let face_index = min(u32(round(raw.w)) - 1u, 7u);
+    atomicMin(&minima.values[face_index], u32(round(confidence * 1000000.0)));
+}
+"#;
+
+pub const WARP_APPLY: &str = r#"
+@group(0) @binding(0) var raw_field: texture_2d<f32>;
+struct Minima { values: array<atomic<u32>, 8>, };
+@group(0) @binding(1) var<storage, read_write> minima: Minima;
+@group(0) @binding(2) var final_out: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let dims = textureDimensions(final_out);
+    if (gid.x >= dims.x || gid.y >= dims.y) { return; }
+    let p = vec2i(gid.xy);
+    let raw = textureLoad(raw_field, p, 0);
+    if (raw.w < 0.5) {
+        textureStore(final_out, p, vec4f(0.0));
+        return;
+    }
+    let face_index = min(u32(round(raw.w)) - 1u, 7u);
+    let confidence = f32(atomicLoad(&minima.values[face_index])) / 1000000.0;
+    textureStore(final_out, p, vec4f(raw.xy * confidence, confidence, 1.0));
+}
+"#;
+
 /// Full grading pass:
 ///   UV transform (distortion/keystone/rotate/zoom) -> chromatic aberration ->
 ///   NR prefilter (mip+1 blur) -> exposure -> WB (Kelvin for RAW / relative for raster) ->
@@ -44,9 +236,9 @@ struct FaceData {
     pad: vec4f,
 };
 @group(0) @binding(6) var<storage, read> faces: array<FaceData, 8>;
-@group(0) @binding(7) var mask_tex: texture_2d<f32>; // semantic mask (R=skin G=teeth B=eyes A=lips)
-@group(0) @binding(8) var<storage, read> anchors: array<vec4f, 512>; // liquify (ox,oy,tx,ty) x64/face
+@group(0) @binding(7) var mask_tex: texture_2d<f32>; // semantic mask (R=skin G=teeth B=eyes A=lips/hair)
 @group(0) @binding(9) var body_mask_tex: texture_2d<f32>; // SCHP exposed body skin
+@group(0) @binding(10) var warp_field_tex: texture_2d<f32>; // cached source-uv offset, confidence, valid
 
 struct VsOut {
     @builtin(position) pos: vec4f,
@@ -213,53 +405,25 @@ fn bilateral_skin(uv: vec2f, center: vec3f, face_w: f32) -> vec3f {
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let uv0 = transform_uv(in.uv);
     var uv = uv0;
-    // --- compact-support inverse warp (target -> source, source-uv space) ---
-    // Unlike normalized global IDW, every anchor reaches exactly zero outside
-    // a face-relative radius, so hair/background far from the contour stay fixed.
+    // --- cached inverse warp field (target -> source, source-uv space) ---
+    // Similarity MLS and Jacobian validation run only when anchors change.
     if (params.b9.w > 0.5) {
-        var disp = vec2f(0.0);
-        var wsum = 0.0;
-        let tex_size = vec2f(textureDimensions(src_tex, 0));
-        let y_aspect = tex_size.y / max(tex_size.x, 1.0);
-        for (var i = 0u; i < 8u; i = i + 1u) {
-            let fb = faces[i].bbox;
-            let face_w = fb.z - fb.x;
-            if (face_w <= 0.001) { break; }
-            if (params.b6c.x >= -0.5 && f32(i) != params.b6c.x) { continue; }
-            if (uv0.x < fb.x - 0.04 || uv0.x > fb.z + 0.04 || uv0.y < fb.y - 0.04 || uv0.y > fb.w + 0.04) { continue; }
-            for (var a = 0u; a < 64u; a = a + 1u) {
-                let an = anchors[i * 64u + a];
-                let dd = an.zw - an.xy;
-                if (abs(dd.x) + abs(dd.y) < 1e-6) { break; }
-                let delta = vec2f(uv0.x - an.z, (uv0.y - an.w) * y_aspect);
-                let dd_metric = vec2f(dd.x, dd.y * y_aspect);
-                let support2 = max(face_w * face_w * 0.0324, dot(dd_metric, dd_metric) * 6.25);
-                let q2 = dot(delta, delta) / max(support2, 1e-10);
-                if (q2 >= 1.0) { continue; }
-                let q = sqrt(q2);
-                let t = 1.0 - q;
-                // Wendland C2: smooth value and derivative at the support edge.
-                let phi = t * t * t * t * (4.0 * q + 1.0);
-                let w = phi * 16.0;
-                disp += w * dd;
-                wsum += w;
-            }
+        let field = textureSampleLevel(warp_field_tex, src_sampler, uv0, 0.0);
+        var d = field.xy;
+        if (field.w > 0.5 && params.b7.x > 0.5) {
+            let semantic = textureSampleLevel(mask_tex, src_sampler, uv0, 0.0);
+            let mask_size = vec2f(textureDimensions(mask_tex, 0));
+            let mask_coord = vec2i(clamp(floor(uv0 * mask_size), vec2f(0.0), mask_size - 1.0));
+            let semantic_class = textureLoad(mask_tex, mask_coord, 0);
+            let lips_or_face_detail = step(0.75, semantic.a);
+            let face_content = max(max(semantic.r, semantic.g), max(semantic.b, lips_or_face_detail));
+            // Hair is a discrete class (A=128), so use nearest texel. Linear
+            // alpha would pass through 0.5 at every A=255 lip boundary.
+            let hair = 1.0 - smoothstep(0.02, 0.08, abs(semantic_class.a - 0.502));
+            d *= face_content * (1.0 - hair);
         }
-        if (wsum > 1e-6) {
-            var d = clamp(disp / (1.0 + wsum), vec2f(-0.08), vec2f(0.08));
-            if (params.b7.x > 0.5) {
-                let semantic = textureSampleLevel(mask_tex, src_sampler, uv0, 0.0);
-                let mask_size = vec2f(textureDimensions(mask_tex, 0));
-                let mask_coord = vec2i(clamp(floor(uv0 * mask_size), vec2f(0.0), mask_size - 1.0));
-                let semantic_class = textureLoad(mask_tex, mask_coord, 0);
-                let lips_or_face_detail = step(0.75, semantic.a);
-                let face_content = max(max(semantic.r, semantic.g), max(semantic.b, lips_or_face_detail));
-                // Hair is a discrete class (A=128), so use nearest texel. Linear
-                // alpha would pass through 0.5 at every A=255 lip boundary.
-                let hair = 1.0 - smoothstep(0.02, 0.08, abs(semantic_class.a - 0.502));
-                d *= face_content * (1.0 - hair);
-            }
-            uv = uv0 - d;
+        if (field.w > 0.5) {
+            uv = uv0 + d;
         }
     }
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
