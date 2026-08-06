@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   exportCurrent,
@@ -27,6 +27,7 @@ interface AiLike {
     bbox: number[];
     kps: number[][];
     regions?: { eyeL: number[]; eyeR: number[]; mouth: number[] } | null;
+    skinTone?: number[];
   }[];
 }
 
@@ -57,6 +58,17 @@ function pushFaceData(ai: AiLike | null, info: { width: number; height: number }
       out[27] = f.regions.mouth[3] / info.width;
       void put;
     }
+    const tone = f.skinTone;
+    if (
+      tone?.length === 3 &&
+      tone.every((v) => Number.isFinite(v) && v >= 0 && v <= 1) &&
+      tone[0] + tone[1] + tone[2] > 0.15
+    ) {
+      out[28] = tone[0];
+      out[29] = tone[1];
+      out[30] = tone[2];
+      out[31] = 1;
+    }
     return out;
   });
   setFaceData(faces).catch(() => {});
@@ -64,6 +76,7 @@ function pushFaceData(ai: AiLike | null, info: { width: number; height: number }
 
 /** Library + project flows: import, switch, open/create project, autosave, export. */
 export function useImageLoader(afterLoad: () => void) {
+  const selectRequest = useRef(0);
   /** fetch embedded-preview thumbnails lazily, one objectURL per photo */
   const fetchThumb = useCallback((index: number, path: string) => {
     getThumbnail(path)
@@ -76,10 +89,12 @@ export function useImageLoader(afterLoad: () => void) {
 
   const select = useCallback(
     async (index: number) => {
+      const request = ++selectRequest.current;
       const st = useStore.getState();
       st.setLoading(true);
       try {
         const r = await selectPhoto(index);
+        if (request !== selectRequest.current) return;
         st.setCurrentIndex(index);
         st.setSource(r.info);
         st.loadPhotoState(r.params, r.curves);
@@ -88,12 +103,15 @@ export function useImageLoader(afterLoad: () => void) {
         st.setPerf(0, 0);
         afterLoad();
       } catch {
+        if (request !== selectRequest.current) return;
         // 图片损坏/丢失：仍进入选中态，主视图与胶片带显示占位
         st.setCurrentIndex(index);
         st.setSource(null);
         st.markBroken(index);
       } finally {
-        useStore.getState().setLoading(false);
+        if (request === selectRequest.current) {
+          useStore.getState().setLoading(false);
+        }
       }
     },
     [afterLoad],

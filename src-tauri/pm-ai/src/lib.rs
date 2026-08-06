@@ -8,9 +8,9 @@ use serde::{Deserialize, Serialize};
 
 pub mod body_parser;
 pub mod landmark;
-pub mod warp;
 pub mod parser;
 pub mod scrfd;
+pub mod warp;
 
 /// One detected face, coordinates in source-image pixels.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +24,9 @@ pub struct Face {
     /// 106 dense landmarks (2d106det), same pixel space as bbox
     #[serde(default)]
     pub landmarks: Vec<[f32; 2]>,
+    /// robust per-face reference skin color in display RGB (0..1)
+    #[serde(default)]
+    pub skin_tone: [f32; 3],
     /// derived eye/mouth regions (same pixel space)
     #[serde(default)]
     pub regions: Option<FaceRegions>,
@@ -72,7 +75,10 @@ pub fn derive_regions(face: &Face) -> Option<FaceRegions> {
             c[0] += p[0] / pts.len() as f32;
             c[1] += p[1] / pts.len() as f32;
         }
-        let r = pts.iter().map(|p| (p[0] - c[0]).hypot(p[1] - c[1])).fold(0.0f32, f32::max);
+        let r = pts
+            .iter()
+            .map(|p| (p[0] - c[0]).hypot(p[1] - c[1]))
+            .fold(0.0f32, f32::max);
         (c, r)
     };
     let eye_r = bw * 0.22;

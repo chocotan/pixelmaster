@@ -5,6 +5,7 @@
 mod commands;
 mod core;
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
@@ -33,6 +34,13 @@ pub struct Library {
     pub current: Option<usize>,
 }
 
+pub struct RuntimeMasks {
+    pub width: u32,
+    pub height: u32,
+    pub face_rgba: Option<Vec<u8>>,
+    pub body_r8: Option<Vec<u8>>,
+}
+
 pub struct AppState {
     pub engine: Arc<pm_engine::Engine>,
     pub library: Mutex<Library>,
@@ -41,6 +49,10 @@ pub struct AppState {
     pub landmark: Mutex<Option<Arc<Mutex<pm_ai::landmark::Landmark106>>>>,
     pub parser: Mutex<Option<Arc<Mutex<pm_ai::parser::FaceParser>>>>,
     pub body_parser: Mutex<Option<Arc<Mutex<pm_ai::body_parser::BodyParser>>>>,
+    /// 最近照片的运行时像素 mask；有界且不进入工程 JSON。
+    pub mask_cache: Mutex<VecDeque<(String, Arc<RuntimeMasks>)>>,
+    /// 序列化共享 Engine 的解码/分析/上传事务，防止快速选图交叉污染。
+    pub selection_lock: tokio::sync::Mutex<()>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -59,6 +71,8 @@ pub fn run() {
                 landmark: Mutex::new(None),
                 parser: Mutex::new(None),
                 body_parser: Mutex::new(None),
+                mask_cache: Mutex::new(VecDeque::new()),
+                selection_lock: tokio::sync::Mutex::new(()),
             });
             Ok(())
         })

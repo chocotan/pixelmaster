@@ -8,12 +8,15 @@ use ndarray::Array4;
 use ort::session::Session;
 
 pub const CLS_SKIN: u8 = 1;
+pub const CLS_BROW_L: u8 = 2;
+pub const CLS_BROW_R: u8 = 3;
 pub const CLS_EYE_L: u8 = 4;
 pub const CLS_EYE_R: u8 = 5;
 pub const CLS_NOSE: u8 = 10;
 pub const CLS_TEETH: u8 = 11; // mouth interior (teeth/tongue)
 pub const CLS_LIP_U: u8 = 12;
 pub const CLS_LIP_L: u8 = 13;
+pub const CLS_HAIR: u8 = 17;
 
 const SIZE: u32 = 512;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
@@ -56,7 +59,8 @@ impl FaceParser {
         let side = side.min(iw - x0).min(ih - y0).max(8);
 
         let crop = image::imageops::crop_imm(img, x0, y0, side, side).to_image();
-        let resized = image::imageops::resize(&crop, SIZE, SIZE, image::imageops::FilterType::Triangle);
+        let resized =
+            image::imageops::resize(&crop, SIZE, SIZE, image::imageops::FilterType::Triangle);
 
         let mut input = Array4::<f32>::zeros((1, 3, SIZE as usize, SIZE as usize));
         for y in 0..SIZE {
@@ -79,7 +83,10 @@ impl FaceParser {
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
         // expect [1, 19, 512, 512]
-        anyhow::ensure!(dims.len() == 4 && dims[1] >= 13, "unexpected parsing output {dims:?}");
+        anyhow::ensure!(
+            dims.len() == 4 && dims[1] >= 13,
+            "unexpected parsing output {dims:?}"
+        );
         let (nc, sh, sw) = (dims[1], dims[2], dims[3]);
         let mut classes = vec![0u8; sh * sw];
         for i in 0..sh * sw {
@@ -94,7 +101,10 @@ impl FaceParser {
             }
             classes[i] = best as u8;
         }
-        Ok(FaceMask { rect: [x0, y0, side], classes })
+        Ok(FaceMask {
+            rect: [x0, y0, side],
+            classes,
+        })
     }
 }
 

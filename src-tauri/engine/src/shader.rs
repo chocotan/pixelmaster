@@ -166,31 +166,99 @@ fn hash12(p: vec2f) -> f32 {
     return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
 }
 
+fn skin_color_gate(c: vec3f) -> f32 {
+    let y = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+    let cb = 0.564 * (c.b - y) + 0.5;
+    let cr = 0.713 * (c.r - y) + 0.5;
+    return smoothstep(0.28, 0.34, cb) * (1.0 - smoothstep(0.46, 0.52, cb))
+        * smoothstep(0.50, 0.55, cr) * (1.0 - smoothstep(0.66, 0.72, cr));
+}
+
+/// Mask-aware joint bilateral low-frequency estimate. The sample spacing is
+/// face-relative, so the same control behaves consistently on preview/export.
+fn bilateral_skin(uv: vec2f, center: vec3f, face_w: f32) -> vec3f {
+    let tex_size = vec2f(textureDimensions(src_tex, 0));
+    let y_aspect = tex_size.y / max(tex_size.x, 1.0);
+    let step_uv = vec2f(face_w * 0.012, face_w * 0.012 / max(y_aspect, 1e-4));
+    var sum = center;
+    var wsum = 1.0;
+    for (var oy = -2; oy <= 2; oy = oy + 1) {
+        for (var ox = -2; ox <= 2; ox = ox + 1) {
+            if (ox == 0 && oy == 0) { continue; }
+            if (abs(ox) + abs(oy) > 2) { continue; }
+            let po = vec2f(f32(ox), f32(oy));
+            let suv = clamp(uv + po * step_uv, vec2f(0.0), vec2f(1.0));
+            let sample_c = textureSampleLevel(src_tex, src_sampler, suv, 0.0).rgb;
+            let delta = sample_c - center;
+            let dy = dot(delta, LUMA);
+            let chroma_delta = delta - vec3f(dy);
+            let range_d = abs(dy) * 1.15 + length(chroma_delta);
+            let range_w = exp(-(range_d * range_d) / (2.0 * 0.075 * 0.075));
+            let spatial_w = exp(-dot(po, po) / (2.0 * 1.15 * 1.15));
+            var mask_w = 0.0;
+            if (params.b7.x > 0.5) {
+                mask_w = textureSampleLevel(mask_tex, src_sampler, suv, 0.0).r;
+            } else {
+                mask_w = skin_color_gate(sample_c);
+            }
+            let w = spatial_w * range_w * mask_w;
+            sum += sample_c * w;
+            wsum += w;
+        }
+    }
+    return sum / max(wsum, 1e-5);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let uv0 = transform_uv(in.uv);
     var uv = uv0;
-    // --- liquify warp (IDW over per-face anchor pairs, source-uv space) ---
+    // --- compact-support inverse warp (target -> source, source-uv space) ---
+    // Unlike normalized global IDW, every anchor reaches exactly zero outside
+    // a face-relative radius, so hair/background far from the contour stay fixed.
     if (params.b9.w > 0.5) {
         var disp = vec2f(0.0);
         var wsum = 0.0;
+        let tex_size = vec2f(textureDimensions(src_tex, 0));
+        let y_aspect = tex_size.y / max(tex_size.x, 1.0);
         for (var i = 0u; i < 8u; i = i + 1u) {
             let fb = faces[i].bbox;
-            if (fb.z <= fb.x) { continue; }
+            let face_w = fb.z - fb.x;
+            if (face_w <= 0.001) { break; }
             if (params.b6c.x >= -0.5 && f32(i) != params.b6c.x) { continue; }
-            if (uv0.x < fb.x - 0.08 || uv0.x > fb.z + 0.08 || uv0.y < fb.y - 0.08 || uv0.y > fb.w + 0.08) { continue; }
+            if (uv0.x < fb.x - 0.04 || uv0.x > fb.z + 0.04 || uv0.y < fb.y - 0.04 || uv0.y > fb.w + 0.04) { continue; }
             for (var a = 0u; a < 64u; a = a + 1u) {
                 let an = anchors[i * 64u + a];
                 let dd = an.zw - an.xy;
-                if (abs(dd.x) + abs(dd.y) < 1e-6) { continue; }
-                let dist2 = dot(uv0 - an.xy, uv0 - an.xy);
-                let w = 1.0 / (dist2 * 800.0 + 0.0005);
+                if (abs(dd.x) + abs(dd.y) < 1e-6) { break; }
+                let delta = vec2f(uv0.x - an.z, (uv0.y - an.w) * y_aspect);
+                let dd_metric = vec2f(dd.x, dd.y * y_aspect);
+                let support2 = max(face_w * face_w * 0.0324, dot(dd_metric, dd_metric) * 6.25);
+                let q2 = dot(delta, delta) / max(support2, 1e-10);
+                if (q2 >= 1.0) { continue; }
+                let q = sqrt(q2);
+                let t = 1.0 - q;
+                // Wendland C2: smooth value and derivative at the support edge.
+                let phi = t * t * t * t * (4.0 * q + 1.0);
+                let w = phi * 16.0;
                 disp += w * dd;
                 wsum += w;
             }
         }
         if (wsum > 1e-6) {
-            let d = clamp(disp / wsum, vec2f(-0.08), vec2f(0.08));
+            var d = clamp(disp / (1.0 + wsum), vec2f(-0.08), vec2f(0.08));
+            if (params.b7.x > 0.5) {
+                let semantic = textureSampleLevel(mask_tex, src_sampler, uv0, 0.0);
+                let mask_size = vec2f(textureDimensions(mask_tex, 0));
+                let mask_coord = vec2i(clamp(floor(uv0 * mask_size), vec2f(0.0), mask_size - 1.0));
+                let semantic_class = textureLoad(mask_tex, mask_coord, 0);
+                let lips_or_face_detail = step(0.75, semantic.a);
+                let face_content = max(max(semantic.r, semantic.g), max(semantic.b, lips_or_face_detail));
+                // Hair is a discrete class (A=128), so use nearest texel. Linear
+                // alpha would pass through 0.5 at every A=255 lip boundary.
+                let hair = 1.0 - smoothstep(0.02, 0.08, abs(semantic_class.a - 0.502));
+                d *= face_content * (1.0 - hair);
+            }
             uv = uv0 - d;
         }
     }
@@ -221,6 +289,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     if (has_skin) {
         var smask = 0.0;
         var member = 0.0;
+        var filter_face_w = 0.20;
+        var skin_ref = vec3f(0.72, 0.54, 0.46);
         for (var i = 0u; i < 8u; i = i + 1u) {
             let f = faces[i];
             let bw = f.bbox.z - f.bbox.x;
@@ -233,108 +303,134 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
             let ey = bh * 0.72;
             let d = length(vec2f((uv.x - cx) / ex, (uv.y - cy) / ey));
             var m = 1.0 - smoothstep(0.72, 1.0, d);
-            member = max(member, m);
-            if (m <= 0.0) { continue; }
-            // 五官避让：眼/鼻/嘴角关键点圆形区域不磨
-            let r_eye = bw * 0.14;
-            let r_nose = bw * 0.10;
-            let r_mouth = bw * 0.12;
-            let pts = array<vec2f, 5>(f.k01.xy, f.k01.zw, f.k23.xy, f.k23.zw, f.k4.xy);
-            let rs = array<f32, 5>(r_eye, r_eye, r_nose, r_mouth, r_mouth);
-            for (var k = 0; k < 5; k = k + 1) {
-                let dd = distance(uv, pts[k]);
-                m = m * smoothstep(rs[k] * 0.6, rs[k] * 1.3, dd);
+            if (m > member) {
+                member = m;
+                filter_face_w = bw;
+                if (f.pad.w > 0.5) { skin_ref = f.pad.xyz; }
             }
-            // 肤色门控（YCbCr 范围，soft）
-            let yy = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
-            let cb = 0.564 * (c.b - yy) + 0.5;
-            let cr = 0.713 * (c.r - yy) + 0.5;
-            m = m * smoothstep(0.28, 0.34, cb) * (1.0 - smoothstep(0.46, 0.52, cb));
-            m = m * smoothstep(0.50, 0.55, cr) * (1.0 - smoothstep(0.66, 0.72, cr));
-            smask = max(smask, m);
+            if (m <= 0.0) { continue; }
+            if (params.b7.x <= 0.5) {
+                // 无分割模型时，五官几何避让并使用软肤色门控。
+                let r_eye = bw * 0.14;
+                let r_nose = bw * 0.10;
+                let r_mouth = bw * 0.12;
+                let pts = array<vec2f, 5>(f.k01.xy, f.k01.zw, f.k23.xy, f.k23.zw, f.k4.xy);
+                let rs = array<f32, 5>(r_eye, r_eye, r_nose, r_mouth, r_mouth);
+                for (var k = 0; k < 5; k = k + 1) {
+                    let dd = distance(uv, pts[k]);
+                    m *= smoothstep(rs[k] * 0.6, rs[k] * 1.3, dd);
+                }
+                m *= skin_color_gate(c);
+                smask = max(smask, m);
+            }
         }
         if (params.b7.x > 0.5) {
             // 语义分割皮肤（逐像素，已排除五官），椭圆 member 只负责人脸选择过滤
-            let ms = textureSampleLevel(mask_tex, src_sampler, uv0, 0.0).r;
+            let ms = textureSampleLevel(mask_tex, src_sampler, uv, 0.0).r;
             smask = ms * member;
         }
         if (smask > 0.001) {
-            let smoothed = textureSampleLevel(blur2_tex, src_sampler, uv, 0.0).rgb;
+            var low = c;
+            let needs_low = params.b6b.w > 0.01 || params.b6c.y > 0.01 || params.b6c.w > 0.01
+                || abs(params.b6d.x) > 0.01 || params.b10.x > 0.01 || params.b10.y > 0.01;
+            if (needs_low) { low = bilateral_skin(uv, c, filter_face_w); }
             let lum0 = dot(c, LUMA);
-            var dc = c - smoothed; // 高频细节
-            // 磨皮：整体压缩细节
-            dc = dc * (1.0 - min(params.b6b.w, 100.0) / 100.0 * 0.85);
-            // 祛斑祛痘：负向（暗）细节抑制；质感保留=暗部保护
-            let blem = min(params.b6c.y, 100.0) / 100.0;
-            let neg_protect = (params.b6c.z / 100.0) * smoothstep(0.45, 0.15, lum0);
-            let beff = blem * (1.0 - neg_protect);
-            dc = select(dc, dc * (1.0 - beff), dc < vec3f(0.0));
-            // 祛油光：正向细节抑制 + 高光收敛
-            let deo = min(params.b6c.w, 100.0) / 100.0;
-            dc = select(dc, dc * (1.0 - 0.7 * deo), dc > vec3f(0.0));
-            // 纹理度：高频增益
-            dc = dc * (1.0 + params.b6d.x / 100.0 * 0.8);
-            var ps = smoothed + dc;
-            // 祛油光：高光向邻域收敛（保立体感）
+            var detail = c - low;
+            // 磨皮：联合双边低频保住五官/轮廓边缘，高频保留设硬下限以保毛孔。
+            let smooth_amount = clamp(params.b6b.w / 100.0, 0.0, 1.0);
+            let texture_floor = mix(0.25, 0.65, clamp(params.b6c.z / 100.0, 0.0, 1.0));
+            detail *= mix(1.0, texture_floor, smooth_amount);
+            // 祛斑祛痘：仅抑制暗向细节，质感滑杆同时保护暗部。
+            let blem = clamp(params.b6c.y / 100.0, 0.0, 1.0);
+            let shadow_protect = clamp(params.b6c.z / 100.0, 0.0, 1.0)
+                * (1.0 - smoothstep(0.16, 0.48, lum0));
+            detail = select(detail, detail * (1.0 - blem * (1.0 - shadow_protect)), detail < vec3f(0.0));
+            // 祛油光：只压正向高频；纹理度作用于剩余高频。
+            let deo = clamp(params.b6c.w / 100.0, 0.0, 1.0);
+            detail = select(detail, detail * (1.0 - 0.70 * deo), detail > vec3f(0.0));
+            detail *= 1.0 + params.b6d.x / 100.0 * 0.8;
+            var ps = low + detail;
             let hl = smoothstep(0.70, 0.95, lum0);
-            ps = ps - hl * deo * 0.18;
-            // 光泽度：高光区提亮
-            ps = ps + params.b6d.y / 100.0 * smoothstep(0.60, 0.90, lum0) * 0.18;
-            // 面部肤色统一：色度较强、低频亮度较弱地向邻域肤色收敛，保留自然光影。
+            ps -= hl * deo * 0.18;
+            ps += params.b6d.y / 100.0 * smoothstep(0.60, 0.90, lum0) * 0.18;
+
+            // 肤色统一只修正联合双边低频的色度，并限制单次改变量；原始光影和纹理保持。
             let fu = clamp(params.b10.y / 100.0, 0.0, 1.0);
-            let py = dot(ps, LUMA);
-            let sy = dot(smoothed, LUMA);
-            let pch = ps - vec3f(py);
-            let sch = smoothed - vec3f(sy);
-            ps = vec3f(py + (sy - py) * fu * 0.20) + mix(pch, sch, fu * 0.62);
-            // 面部提亮：曝光式抬升，中高光滚降避免额头/鼻梁过曝。
+            let low_y = dot(low, LUMA);
+            let ref_y = dot(skin_ref, LUMA);
+            let low_chroma = low - vec3f(low_y);
+            let ref_chroma = skin_ref - vec3f(ref_y);
+            let chroma_fix = clamp(ref_chroma - low_chroma, vec3f(-0.12), vec3f(0.12));
+            ps += chroma_fix * fu * 0.55;
+            ps += clamp(ref_y - low_y, -0.12, 0.12) * fu * 0.08;
+
+            // 面部提亮作用于 log-luma 的低频照明，高光用幂曲线自然压缩，细节按比例重建。
             let fb = clamp(params.b10.x / 100.0, 0.0, 1.0);
-            let roll = 1.0 - smoothstep(0.68, 0.98, dot(ps, LUMA));
-            ps = ps * mix(1.0, exp2(fb * 0.55), roll);
-            // 美白：明度抬升 + 微冷（冷白皮方向）
+            if (fb > 1e-6) {
+                let py = max(dot(ps, LUMA), 1e-4);
+                let illum = max(low_y, 1e-4);
+                let detail_log = clamp(log2(py) - log2(illum), -0.45, 0.45);
+                let lifted_illum = 1.0 - pow(max(1.0 - illum, 1e-4), 1.0 + fb * 0.55);
+                let lifted_y = clamp(lifted_illum * exp2(detail_log * (1.0 - fb * 0.04)), 0.0, 0.985);
+                ps *= lifted_y / py;
+            }
+
             let wh = params.b6d.z / 100.0;
-            ps = ps + wh * vec3f(0.085, 0.09, 0.105) * (1.0 - lum0);
-            // 红润：中间调偏暖红
+            ps += wh * vec3f(0.085, 0.09, 0.105) * (1.0 - lum0);
             let ru = params.b6d.w / 100.0;
             let mid = smoothstep(0.15, 0.45, lum0) * (1.0 - smoothstep(0.75, 0.95, lum0));
-            ps = ps + ru * mid * vec3f(0.06, -0.005, -0.015);
+            ps += ru * mid * vec3f(0.06, -0.005, -0.015);
             c = mix(c, clamp(ps, vec3f(0.0), vec3f(1.0)), smask);
         }
     }
 
-    // 身体肤色统一：SCHP 裸露身体皮肤内，压低局部色差并轻收敛低频明暗。
+    // 身体肤色统一：多人“所有人”使用有效脸参考的均值；单人模式在多人图禁用，
+    // 直到 pose/PersonId 能将全局 SCHP mask 可靠关联到具体人物。
     if (params.b10.z > 0.01 && params.b10.w > 0.5) {
         var face_member = 0.0;
+        var face_count = 0.0;
+        var ref_sum = vec3f(0.0);
+        var ref_count = 0.0;
         for (var i = 0u; i < 8u; i = i + 1u) {
             let f = faces[i];
             let bw = f.bbox.z - f.bbox.x;
             let bh = f.bbox.w - f.bbox.y;
-            if (bw <= 0.001 || bh <= 0.001) { continue; }
+            if (bw <= 0.001 || bh <= 0.001) { break; }
+            face_count += 1.0;
+            let selected = params.b6c.x < -0.5 || f32(i) == params.b6c.x;
+            if (selected && f.pad.w > 0.5) {
+                ref_sum += f.pad.xyz;
+                ref_count += 1.0;
+            }
             let center = vec2f((f.bbox.x + f.bbox.z) * 0.5, (f.bbox.y + f.bbox.w) * 0.5);
-            let d = length(vec2f((uv0.x - center.x) / (bw * 0.68), (uv0.y - center.y) / (bh * 0.78)));
+            let d = length(vec2f((uv.x - center.x) / (bw * 0.68), (uv.y - center.y) / (bh * 0.78)));
             face_member = max(face_member, 1.0 - smoothstep(0.88, 1.08, d));
         }
-        let bm = textureSampleLevel(body_mask_tex, src_sampler, uv0, 0.0).r * (1.0 - face_member);
+        var body_ref = vec3f(0.72, 0.54, 0.46);
+        if (ref_count > 0.5) { body_ref = ref_sum / ref_count; }
+        let person_scope_ok = params.b6c.x < -0.5 || face_count < 1.5;
+        let bm = textureSampleLevel(body_mask_tex, src_sampler, uv, 0.0).r
+            * (1.0 - face_member) * select(0.0, 1.0, person_scope_ok);
         if (bm > 0.001) {
-            let lo = textureSampleLevel(blur2_tex, src_sampler, uv, 0.0).rgb;
             let u = clamp(params.b10.z / 100.0, 0.0, 1.0);
             let cy = dot(c, LUMA);
-            let ly = dot(lo, LUMA);
-            let cc = c - vec3f(cy);
-            let lc = lo - vec3f(ly);
-            let unified = vec3f(cy + (ly - cy) * u * 0.24) + mix(cc, lc, u * 0.65);
+            let ry = dot(body_ref, LUMA);
+            let chroma = c - vec3f(cy);
+            let ref_chroma = body_ref - vec3f(ry);
+            let chroma_fix = clamp(ref_chroma - chroma, vec3f(-0.12), vec3f(0.12));
+            let unified = c + chroma_fix * u * 0.48;
             c = mix(c, clamp(unified, vec3f(0.0), vec3f(1.0)), bm);
         }
     }
 
     // --- 祛黑眼圈 / 牙齿美白 / 亮眼（106 关键点聚类区域） ---
     if (params.b6e.x > 0.01 || params.b6e.y > 0.01 || params.b6e.z > 0.01 || params.b6e.w > 0.01) {
+        let m4 = textureSampleLevel(mask_tex, src_sampler, uv, 0.0);
         for (var i = 0u; i < 8u; i = i + 1u) {
             let f = faces[i];
             let bw = f.bbox.z - f.bbox.x;
             if (bw <= 0.001) { continue; }
             if (params.b6c.x >= -0.5 && f32(i) != params.b6c.x) { continue; }
-            let m4 = textureSampleLevel(mask_tex, src_sampler, uv0, 0.0);
             let use_mask = params.b7.x > 0.5;
             // 祛黑眼圈：眼下区（眼簇下缘延伸带）
             if (params.b6e.x > 0.01 && f.eye_l.z > 0.0) {

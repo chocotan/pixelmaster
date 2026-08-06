@@ -1,6 +1,6 @@
-//! Liquify anchor generation: landmark-derived control point pairs for the
-//! GPU IDW warp shader. No fixed index tables — jaw = convex hull of lower
-//! landmarks, features = kps-anchored clusters (same strategy as regions).
+//! Landmark-derived control points for the GPU face warp.
+//! No fixed 106-index table is required: the jaw comes from the lower convex
+//! hull and features come from SCRFD-keypoint-centered landmark clusters.
 
 use crate::Face;
 
@@ -21,24 +21,35 @@ pub struct LiquifyParams {
 impl LiquifyParams {
     pub fn any_active(&self) -> bool {
         [
-            self.face_slim, self.face_small, self.v_face, self.chin_len, self.chin_sharp,
-            self.eye_size, self.eye_dist, self.nose_size, self.mouth_size, self.mouth_width,
+            self.face_slim,
+            self.face_small,
+            self.v_face,
+            self.chin_len,
+            self.chin_sharp,
+            self.eye_size,
+            self.eye_dist,
+            self.nose_size,
+            self.mouth_size,
+            self.mouth_width,
         ]
         .iter()
         .any(|v| v.abs() > 0.01)
     }
 }
 
-/// convex hull (Andrew monotone chain), returns indices into pts
+/// Convex hull (Andrew monotone chain), returns indices into `pts`.
 fn convex_hull(pts: &[[f32; 2]]) -> Vec<usize> {
     let mut idx: Vec<usize> = (0..pts.len()).collect();
     idx.sort_by(|&a, &b| {
-        pts[a][0].partial_cmp(&pts[b][0]).unwrap().then(pts[a][1].partial_cmp(&pts[b][1]).unwrap())
+        pts[a][0]
+            .partial_cmp(&pts[b][0])
+            .unwrap()
+            .then(pts[a][1].partial_cmp(&pts[b][1]).unwrap())
     });
     let cross = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| {
         (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
     };
-    let mut hull: Vec<usize> = Vec::new();
+    let mut hull = Vec::new();
     for &i in &idx {
         while hull.len() >= 2
             && cross(pts[hull[hull.len() - 2]], pts[hull[hull.len() - 1]], pts[i]) <= 0.0
@@ -68,116 +79,247 @@ fn cluster(pts: &[[f32; 2]], c: [f32; 2], r: f32) -> Vec<usize> {
         .collect()
 }
 
-/// Build (orig, target) anchor pairs in source-image pixels for one face.
+fn add(disp: &mut [[f32; 2]], i: usize, dx: f32, dy: f32) {
+    disp[i][0] += dx;
+    disp[i][1] += dy;
+}
+
+fn moved(d: [f32; 2]) -> bool {
+    d[0].abs() + d[1].abs() > 0.01
+}
+
+/// Select an evenly distributed subset so every active semantic group retains
+/// controls when the fixed GPU budget is shared by several sliders.
+fn take_even(group: &[usize], count: usize) -> Vec<usize> {
+    if count >= group.len() {
+        return group.to_vec();
+    }
+    (0..count)
+        .map(|i| group[((i as f32 + 0.5) * group.len() as f32 / count as f32) as usize])
+        .collect()
+}
+
+/// Build unique `(original, target)` pairs in source-image pixels for one face.
 pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])> {
     let lm = &face.landmarks;
     if lm.len() < 100 || !p.any_active() {
         return Vec::new();
     }
-    let bw = (face.bbox[2] - face.bbox[0]).max(1.0);
-    let cx = face.kps[2][0]; // nose
-    let cy = face.kps[2][1];
-    let eye_y = (face.kps[0][1] + face.kps[1][1]) / 2.0;
 
-    let mut out: Vec<([f32; 2], [f32; 2])> = Vec::new();
-    // ---- 脸型：下颌凸包（只取眉眼以下） ----
+    let bw = (face.bbox[2] - face.bbox[0]).max(1.0);
+    let cx = face.kps[2][0];
+    let cy = face.kps[2][1];
+    let eye_y = (face.kps[0][1] + face.kps[1][1]) * 0.5;
+    let mut disp = vec![[0.0f32; 2]; lm.len()];
+
     let hull = convex_hull(lm);
     let jaw: Vec<usize> = hull
         .iter()
         .copied()
         .filter(|&i| lm[i][1] > eye_y + bw * 0.05)
         .collect();
+    let chin_i = jaw
+        .iter()
+        .copied()
+        .max_by(|&a, &b| lm[a][1].partial_cmp(&lm[b][1]).unwrap());
+
     let slim_k = p.face_slim / 100.0 * 0.14 * bw;
     let small_k = p.face_small / 100.0 * 0.12;
     let v_k = p.v_face / 100.0 * 0.12 * bw;
     let chin_len_k = p.chin_len / 100.0 * 0.12 * bw;
     let chin_sharp_k = p.chin_sharp / 100.0 * 0.10 * bw;
-
-    // 下巴最低点
-    let chin_i = jaw.iter().copied().max_by(|&a, &b| lm[a][1].partial_cmp(&lm[b][1]).unwrap());
-
     for &i in &jaw {
         let (x, y) = (lm[i][0], lm[i][1]);
         let side = (x - cx).signum();
-        let depth = ((y - eye_y) / bw).clamp(0.0, 1.0); // 越深越动
+        let depth = ((y - eye_y) / bw).clamp(0.0, 1.0);
         let mut dx = 0.0;
         let mut dy = 0.0;
-        // 瘦脸：侧脸内收（下巴尖除外）
         if (x - cx).abs() > bw * 0.18 {
             dx -= side * slim_k * depth;
         }
-        // V脸：鼻子以下内收
         if y > cy {
             dx -= side * v_k * (x - cx).abs() / bw;
         }
-        // 尖下巴：下巴两侧内收
+        if small_k.abs() > 0.001 {
+            dx += (cx - x) * small_k;
+            dy += (cy - y) * small_k * 0.7;
+        }
         if let Some(ci) = chin_i {
             let d_chin = (x - lm[ci][0]).abs();
             if y > cy + bw * 0.2 && d_chin < bw * 0.3 && d_chin > bw * 0.05 {
                 dx -= side * chin_sharp_k * (1.0 - d_chin / (bw * 0.3));
             }
-        }
-        // 下巴长短：下巴中部上下
-        if let Some(ci) = chin_i {
-            if (x - lm[ci][0]).abs() < bw * 0.18 && y > cy + bw * 0.25 {
-                dy += chin_len_k * (1.0 - (x - lm[ci][0]).abs() / (bw * 0.18));
+            if d_chin < bw * 0.18 && y > cy + bw * 0.25 {
+                dy += chin_len_k * (1.0 - d_chin / (bw * 0.18));
             }
         }
-        if dx.abs() > 0.01 || dy.abs() > 0.01 {
-            out.push(([x, y], [x + dx, y + dy]));
-        }
+        add(&mut disp, i, dx, dy);
     }
-    // 小脸：下颌整体向中心缩
-    if small_k.abs() > 0.001 {
-        for &i in &jaw {
-            let (x, y) = (lm[i][0], lm[i][1]);
-            out.push(([x, y], [x + (cx - x) * small_k, y + (cy - y) * small_k * 0.7]));
+
+    let eye_l = cluster(lm, face.kps[0], bw * 0.20);
+    let eye_r = cluster(lm, face.kps[1], bw * 0.20);
+    let eye_size = p.eye_size / 100.0 * 0.32;
+    let eye_dist = p.eye_dist / 100.0 * 0.09 * bw;
+    for (group, center, sign) in [
+        (&eye_l, face.kps[0], 1.0f32),
+        (&eye_r, face.kps[1], -1.0f32),
+    ] {
+        for &i in group {
+            add(
+                &mut disp,
+                i,
+                (lm[i][0] - center[0]) * eye_size + sign * eye_dist,
+                (lm[i][1] - center[1]) * eye_size,
+            );
         }
     }
 
-    // ---- 眼睛 ----
-    let eye_r = bw * 0.20;
-    for (ek, sign) in [(face.kps[0], 1.0f32), (face.kps[1], -1.0f32)] {
-        let cl = cluster(lm, ek, eye_r);
-        let k_size = p.eye_size / 100.0 * 0.32;
-        for &i in &cl {
-            let (x, y) = (lm[i][0], lm[i][1]);
-            // 大眼：绕眼心放大
-            if k_size.abs() > 0.001 {
-                out.push(([x, y], [ek[0] + (x - ek[0]) * (1.0 + k_size), ek[1] + (y - ek[1]) * (1.0 + k_size)]));
+    let nose = cluster(lm, face.kps[2], bw * 0.13);
+    let nose_size = p.nose_size / 100.0 * 0.24;
+    for &i in &nose {
+        add(
+            &mut disp,
+            i,
+            (lm[i][0] - face.kps[2][0]) * nose_size,
+            (lm[i][1] - face.kps[2][1]) * nose_size,
+        );
+    }
+
+    let mouth_center = [
+        (face.kps[3][0] + face.kps[4][0]) * 0.5,
+        (face.kps[3][1] + face.kps[4][1]) * 0.5,
+    ];
+    let mouth = cluster(lm, mouth_center, bw * 0.20);
+    let mouth_size = p.mouth_size / 100.0 * 0.24;
+    let mouth_width = p.mouth_width / 100.0 * 0.24;
+    for &i in &mouth {
+        add(
+            &mut disp,
+            i,
+            (lm[i][0] - mouth_center[0]) * ((1.0 + mouth_size) * (1.0 + mouth_width) - 1.0),
+            (lm[i][1] - mouth_center[1]) * mouth_size,
+        );
+    }
+
+    let mut groups = vec![jaw, eye_l, eye_r, nose, mouth];
+    for group in &mut groups {
+        group.retain(|&i| moved(disp[i]));
+        group.sort_unstable();
+        group.dedup();
+    }
+    let active = groups.iter().filter(|g| !g.is_empty()).count();
+    if active == 0 {
+        return Vec::new();
+    }
+
+    let mut selected = vec![false; lm.len()];
+    let mut indices = Vec::with_capacity(64);
+    let quota = (64 / active).max(1);
+    for group in &groups {
+        if group.is_empty() {
+            continue;
+        }
+        for i in take_even(group, quota.min(group.len())) {
+            if !selected[i] {
+                selected[i] = true;
+                indices.push(i);
             }
-            // 眼距：整簇平移（左眼 sign=+ 向左为远？ 以鼻为中线：sign 决定左右）
-            let k_dist = p.eye_dist / 100.0 * 0.09 * bw;
-            if k_dist.abs() > 0.01 {
-                out.push(([x, y], [x + sign * k_dist, y]));
-            }
+        }
+    }
+    // Spend remaining budget on the strongest unselected controls.
+    let mut remaining: Vec<usize> = (0..lm.len())
+        .filter(|&i| moved(disp[i]) && !selected[i])
+        .collect();
+    remaining.sort_by(|&a, &b| {
+        disp[b][0]
+            .hypot(disp[b][1])
+            .partial_cmp(&disp[a][0].hypot(disp[a][1]))
+            .unwrap()
+    });
+    indices.extend(remaining.into_iter().take(64 - indices.len()));
+
+    indices
+        .into_iter()
+        .map(|i| {
+            let origin = lm[i];
+            (origin, [origin[0] + disp[i][0], origin[1] + disp[i][1]])
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    fn synthetic_face(points: usize) -> Face {
+        let landmarks = (0..points)
+            .map(|i| {
+                let a = i as f32 / points.max(1) as f32 * std::f32::consts::TAU;
+                [500.0 + a.cos() * 280.0, 500.0 + a.sin() * 360.0]
+            })
+            .collect();
+        Face {
+            bbox: [180.0, 100.0, 820.0, 900.0],
+            score: 1.0,
+            kps: [
+                [390.0, 420.0],
+                [610.0, 420.0],
+                [500.0, 560.0],
+                [430.0, 690.0],
+                [570.0, 690.0],
+            ],
+            landmarks,
+            skin_tone: [0.72, 0.54, 0.46],
+            regions: None,
         }
     }
 
-    // ---- 鼻子：绕鼻尖缩放 ----
-    let k_nose = p.nose_size / 100.0 * 0.24;
-    if k_nose.abs() > 0.001 {
-        let cl = cluster(lm, face.kps[2], bw * 0.13);
-        for &i in &cl {
-            let (x, y) = (lm[i][0], lm[i][1]);
-            out.push(([x, y], [face.kps[2][0] + (x - face.kps[2][0]) * (1.0 + k_nose), face.kps[2][1] + (y - face.kps[2][1]) * (1.0 + k_nose)]));
-        }
+    #[test]
+    fn combined_controls_emit_unique_bounded_anchors() {
+        let face = synthetic_face(106);
+        let params = LiquifyParams {
+            face_slim: 60.0,
+            face_small: 30.0,
+            v_face: 40.0,
+            chin_len: 25.0,
+            chin_sharp: 35.0,
+            eye_size: 40.0,
+            eye_dist: 15.0,
+            nose_size: -20.0,
+            mouth_size: 25.0,
+            mouth_width: 20.0,
+        };
+        let anchors = build_anchors(&face, &params);
+        let unique: HashSet<(u32, u32)> = anchors
+            .iter()
+            .map(|(origin, _)| (origin[0].to_bits(), origin[1].to_bits()))
+            .collect();
+        assert!(!anchors.is_empty());
+        assert!(anchors.len() <= 64);
+        assert_eq!(unique.len(), anchors.len());
+        assert!(anchors.iter().all(|(origin, target)| origin != target));
     }
 
-    // ---- 嘴巴 ----
-    let mc = [(face.kps[3][0] + face.kps[4][0]) / 2.0, (face.kps[3][1] + face.kps[4][1]) / 2.0];
-    let cl = cluster(lm, mc, bw * 0.20);
-    let k_ms = p.mouth_size / 100.0 * 0.24;
-    let k_mw = p.mouth_width / 100.0 * 0.24;
-    for &i in &cl {
-        let (x, y) = (lm[i][0], lm[i][1]);
-        let sx = (1.0 + k_ms) * (1.0 + k_mw);
-        let sy = 1.0 + k_ms;
-        if k_ms.abs() > 0.001 || k_mw.abs() > 0.001 {
-            out.push(([x, y], [mc[0] + (x - mc[0]) * sx, mc[1] + (y - mc[1]) * sy]));
-        }
+    #[test]
+    fn inactive_or_incomplete_face_has_no_anchors() {
+        let zero = LiquifyParams {
+            face_slim: 0.0,
+            face_small: 0.0,
+            v_face: 0.0,
+            chin_len: 0.0,
+            chin_sharp: 0.0,
+            eye_size: 0.0,
+            eye_dist: 0.0,
+            nose_size: 0.0,
+            mouth_size: 0.0,
+            mouth_width: 0.0,
+        };
+        assert!(build_anchors(&synthetic_face(106), &zero).is_empty());
+        let active = LiquifyParams {
+            face_slim: 50.0,
+            ..zero
+        };
+        assert!(build_anchors(&synthetic_face(99), &active).is_empty());
     }
-
-    out.truncate(64);
-    out
 }

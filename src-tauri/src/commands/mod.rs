@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tauri::State;
 
-use crate::AppState;
+use crate::{AppState, RuntimeMasks};
 
 pub type RenderRequest = pm_engine::AdjustParams;
 
@@ -44,7 +44,10 @@ fn model_path(name: &str) -> Option<String> {
         }
     }
     let exe = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    for cand in [exe.join(format!("../../../models/{name}")), exe.join(format!("models/{name}"))] {
+    for cand in [
+        exe.join(format!("../../../models/{name}")),
+        exe.join(format!("models/{name}")),
+    ] {
         if cand.exists() {
             return Some(cand.to_string_lossy().into_owned());
         }
@@ -74,7 +77,9 @@ fn get_parser(state: &AppState) -> Option<std::sync::Arc<Mutex<pm_ai::parser::Fa
     guard.clone()
 }
 
-fn get_body_parser(state: &AppState) -> Option<std::sync::Arc<Mutex<pm_ai::body_parser::BodyParser>>> {
+fn get_body_parser(
+    state: &AppState,
+) -> Option<std::sync::Arc<Mutex<pm_ai::body_parser::BodyParser>>> {
     let mut guard = state.body_parser.lock().unwrap();
     if guard.is_none() {
         let path = model_path("schp_atr18_int8.onnx")?;
@@ -85,18 +90,16 @@ fn get_body_parser(state: &AppState) -> Option<std::sync::Arc<Mutex<pm_ai::body_
     guard.clone()
 }
 
-/// 合成 RGBA 语义 mask（R=皮肤 G=牙齿 B=眼 A=唇），分析图分辨率。
-fn build_mask(
-    state: &AppState,
-    img: &image::RgbImage,
-    faces: &[pm_ai::Face],
-) -> Option<Vec<u8>> {
+/// 合成 RGBA 语义 mask：R=皮肤/鼻，G=口腔，B=眼/眉，A=唇(255)/头发(128)。
+fn build_mask(state: &AppState, img: &image::RgbImage, faces: &[pm_ai::Face]) -> Option<Vec<u8>> {
     let parser = get_parser(state)?;
     let (aw, ah) = (img.width(), img.height());
     let mut mask = vec![0u8; (aw * ah * 4) as usize];
     let mut any = false;
     for f in faces {
-        let Ok(fm) = parser.lock().unwrap().parse(img, &f.bbox) else { continue };
+        let Ok(fm) = parser.lock().unwrap().parse(img, &f.bbox) else {
+            continue;
+        };
         any = true;
         let [rx, ry, side] = fm.rect;
         let n = (fm.classes.len() as f32).sqrt() as u32; // 512
@@ -108,14 +111,105 @@ fn build_mask(
                 match c {
                     pm_ai::parser::CLS_SKIN | pm_ai::parser::CLS_NOSE => mask[i] = 255,
                     pm_ai::parser::CLS_TEETH => mask[i + 1] = 255,
-                    pm_ai::parser::CLS_EYE_L | pm_ai::parser::CLS_EYE_R => mask[i + 2] = 255,
+                    pm_ai::parser::CLS_EYE_L
+                    | pm_ai::parser::CLS_EYE_R
+                    | pm_ai::parser::CLS_BROW_L
+                    | pm_ai::parser::CLS_BROW_R => mask[i + 2] = 255,
                     pm_ai::parser::CLS_LIP_U | pm_ai::parser::CLS_LIP_L => mask[i + 3] = 255,
+                    // Alpha 半值保留给液化 hair protection；与 lips=255 可区分。
+                    pm_ai::parser::CLS_HAIR => mask[i + 3] = 128,
                     _ => {}
                 }
             }
         }
     }
     any.then_some(mask)
+}
+
+/// Robust face reference from semantic skin pixels. A trimmed channel mean
+/// rejects specular highlights, deep shadows, eyes and lips while remaining
+/// stable enough to reuse for face/body chroma normalization.
+fn estimate_skin_tone(img: &image::RgbImage, mask: &[u8], bbox: &[f32; 4]) -> [f32; 3] {
+    let (w, h) = (img.width(), img.height());
+    let x0 = bbox[0].max(0.0) as u32;
+    let y0 = bbox[1].max(0.0) as u32;
+    let x1 = bbox[2].min(w as f32) as u32;
+    let y1 = bbox[3].min(h as f32) as u32;
+    let step = (((x1.saturating_sub(x0)) / 160).max(1)) as usize;
+    let mut channels = [Vec::new(), Vec::new(), Vec::new()];
+    for y in (y0..y1).step_by(step) {
+        for x in (x0..x1).step_by(step) {
+            let mi = ((y * w + x) * 4) as usize;
+            if mask.get(mi).copied().unwrap_or(0) < 192 {
+                continue;
+            }
+            let px = img.get_pixel(x, y).0;
+            let luma =
+                (0.2126 * px[0] as f32 + 0.7152 * px[1] as f32 + 0.0722 * px[2] as f32) / 255.0;
+            if !(0.16..=0.92).contains(&luma) {
+                continue;
+            }
+            for c in 0..3 {
+                channels[c].push(px[c] as f32 / 255.0);
+            }
+        }
+    }
+    if channels[0].len() < 32 {
+        return [0.0; 3];
+    }
+    let mut out = [0.0; 3];
+    for c in 0..3 {
+        channels[c].sort_by(f32::total_cmp);
+        let lo = channels[c].len() / 5;
+        let hi = channels[c].len() - lo;
+        out[c] = channels[c][lo..hi].iter().sum::<f32>() / (hi - lo) as f32;
+    }
+    out
+}
+
+#[cfg(test)]
+mod skin_tone_tests {
+    use super::estimate_skin_tone;
+
+    #[test]
+    fn trimmed_skin_tone_ignores_highlights_shadows_and_mask_outliers() {
+        let mut img = image::RgbImage::from_pixel(20, 20, image::Rgb([180, 130, 110]));
+        let mut mask = vec![0u8; 20 * 20 * 4];
+        for y in 0..20u32 {
+            for x in 0..20u32 {
+                let i = ((y * 20 + x) * 4) as usize;
+                mask[i] = 255;
+                if y == 0 {
+                    img.put_pixel(x, y, image::Rgb([255, 255, 255]));
+                } else if y == 1 {
+                    img.put_pixel(x, y, image::Rgb([0, 0, 0]));
+                }
+            }
+        }
+        // Bright green is inside bbox but outside the semantic skin mask.
+        img.put_pixel(10, 10, image::Rgb([0, 255, 0]));
+        mask[((10 * 20 + 10) * 4) as usize] = 0;
+        let tone = estimate_skin_tone(&img, &mask, &[0.0, 0.0, 20.0, 20.0]);
+        for (actual, expected) in tone
+            .iter()
+            .zip([180.0f32 / 255.0, 130.0 / 255.0, 110.0 / 255.0])
+        {
+            assert!((actual - expected).abs() < 0.01, "{tone:?}");
+        }
+    }
+
+    #[test]
+    fn too_few_skin_samples_returns_invalid_sentinel() {
+        let img = image::RgbImage::from_pixel(5, 5, image::Rgb([180, 130, 110]));
+        let mut mask = vec![0u8; 5 * 5 * 4];
+        for i in (0..mask.len()).step_by(4) {
+            mask[i] = 255;
+        }
+        assert_eq!(
+            estimate_skin_tone(&img, &mask, &[0.0, 0.0, 5.0, 5.0]),
+            [0.0; 3]
+        );
+    }
 }
 
 fn get_landmark(state: &AppState) -> Option<std::sync::Arc<Mutex<pm_ai::landmark::Landmark106>>> {
@@ -131,32 +225,47 @@ fn get_landmark(state: &AppState) -> Option<std::sync::Arc<Mutex<pm_ai::landmark
 
 /// SCRFD 人脸检测（选中照片时运行一次并缓存；编辑期零推理）。
 /// 输入为引擎当前源的 ≤1024 渲染图，输出坐标换算回源图像素。
-fn analyze_photo(state: &AppState) -> Option<pm_ai::AIContext> {
+fn analyze_photo(state: &AppState) -> Option<(pm_ai::AIContext, RuntimeMasks)> {
     let det = get_scrfd(state)?;
     let (sw, sh) = state.engine.source_size()?;
     let s = (sw.max(sh) + 1023) / 1024;
     let (aw, ah) = (sw / s, sh / s);
     let frame = state
         .engine
-        .render_rgba(aw, ah, &pm_engine::AdjustParams::default())
+        .render_rgba(
+            aw,
+            ah,
+            &pm_engine::AdjustParams {
+                apply_curve: 0.0,
+                ..Default::default()
+            },
+        )
         .ok()?;
     let mut img = image::RgbImage::new(aw, ah);
     for y in 0..ah {
         for x in 0..aw {
             let i = ((y * aw + x) * 4) as usize;
-            img.put_pixel(x, y, image::Rgb([frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]]));
+            img.put_pixel(
+                x,
+                y,
+                image::Rgb([frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]]),
+            );
         }
     }
     let scale = sw as f32 / aw as f32;
     let t0 = std::time::Instant::now();
     let mut faces = det.lock().unwrap().detect(&img).unwrap_or_default();
-    // 语义分割 mask（分析图坐标系，直接上传引擎）
-    if let Some(mask) = build_mask(state, &img, &faces) {
-        state.engine.set_mask(aw, ah, &mask);
+    // 语义分割 mask（分析图坐标系，直接上传引擎），同时提取每脸稳定肤色参考。
+    let semantic_mask = build_mask(state, &img, &faces);
+    if let Some(mask) = semantic_mask.as_ref() {
+        for face in &mut faces {
+            face.skin_tone = estimate_skin_tone(&img, mask, &face.bbox);
+        }
+        state.engine.set_mask(aw, ah, mask);
         if std::env::var("PM_AI_DEBUG").is_ok() {
             let _ = image::save_buffer(
                 "/tmp/pm_mask.png",
-                &mask,
+                mask,
                 aw,
                 ah,
                 image::ExtendedColorType::Rgba8,
@@ -166,20 +275,18 @@ fn analyze_photo(state: &AppState) -> Option<pm_ai::AIContext> {
         state.engine.set_mask(1, 1, &[0, 0, 0, 0]);
     }
     // SCHP 全图人体解析：face/arms/legs，shader 再减去 face mask 得到身体皮肤。
-    if let Some(parser) = get_body_parser(state) {
-        if let Ok(mask) = parser.lock().unwrap().parse(&img) {
-            state.engine.set_body_mask(aw, ah, &mask);
-            if std::env::var("PM_AI_DEBUG").is_ok() {
-                let _ = image::save_buffer(
-                    "/tmp/pm_body_mask.png",
-                    &mask,
-                    aw,
-                    ah,
-                    image::ExtendedColorType::L8,
-                );
-            }
-        } else {
-            state.engine.set_body_mask(1, 1, &[0]);
+    let body_mask =
+        get_body_parser(state).and_then(|parser| parser.lock().unwrap().parse(&img).ok());
+    if let Some(mask) = body_mask.as_ref() {
+        state.engine.set_body_mask(aw, ah, mask);
+        if std::env::var("PM_AI_DEBUG").is_ok() {
+            let _ = image::save_buffer(
+                "/tmp/pm_body_mask.png",
+                mask,
+                aw,
+                ah,
+                image::ExtendedColorType::L8,
+            );
         }
     } else {
         state.engine.set_body_mask(1, 1, &[0]);
@@ -205,15 +312,131 @@ fn analyze_photo(state: &AppState) -> Option<pm_ai::AIContext> {
             lp[1] *= scale;
         }
         if let Some(r) = f.regions.as_mut() {
-            for v in r.eye_l.iter_mut().chain(r.eye_r.iter_mut()).chain(r.mouth.iter_mut()) {
+            for v in r
+                .eye_l
+                .iter_mut()
+                .chain(r.eye_r.iter_mut())
+                .chain(r.mouth.iter_mut())
+            {
                 *v *= scale;
             }
         }
     }
     if std::env::var("PM_AI_DEBUG").is_ok() {
-        eprintln!("[ai] {} face(s) in {}ms", faces.len(), t0.elapsed().as_millis());
+        eprintln!(
+            "[ai] {} face(s) in {}ms",
+            faces.len(),
+            t0.elapsed().as_millis()
+        );
     }
-    Some(pm_ai::AIContext { faces, model: "scrfd_2.5g+lm106".into() })
+    Some((
+        pm_ai::AIContext {
+            faces,
+            model: "scrfd_2.5g+lm106+skinref-v2".into(),
+        },
+        RuntimeMasks {
+            width: aw,
+            height: ah,
+            face_rgba: semantic_mask,
+            body_r8: body_mask,
+        },
+    ))
+}
+
+/// Rebuild pixel masks for a cached geometry context after switching photos.
+/// Geometry stays cached; masks are uploaded through GPU textures and never JSON.
+fn refresh_cached_context(state: &AppState, ai: &mut pm_ai::AIContext) -> Option<RuntimeMasks> {
+    let Some((sw, sh)) = state.engine.source_size() else {
+        return None;
+    };
+    let s = (sw.max(sh) + 1023) / 1024;
+    let (aw, ah) = (sw / s, sh / s);
+    let Ok(frame) = state.engine.render_rgba(
+        aw,
+        ah,
+        &pm_engine::AdjustParams {
+            apply_curve: 0.0,
+            ..Default::default()
+        },
+    ) else {
+        return None;
+    };
+    let mut img = image::RgbImage::new(aw, ah);
+    for y in 0..ah {
+        for x in 0..aw {
+            let i = ((y * aw + x) * 4) as usize;
+            img.put_pixel(
+                x,
+                y,
+                image::Rgb([frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]]),
+            );
+        }
+    }
+    let scale = sw as f32 / aw as f32;
+    let mut analysis_faces = ai.faces.clone();
+    for face in &mut analysis_faces {
+        for v in &mut face.bbox {
+            *v /= scale;
+        }
+    }
+    let face_mask = build_mask(state, &img, &analysis_faces);
+    if let Some(mask) = face_mask.as_ref() {
+        for (face, analysis_face) in ai.faces.iter_mut().zip(&analysis_faces) {
+            face.skin_tone = estimate_skin_tone(&img, mask, &analysis_face.bbox);
+        }
+        state.engine.set_mask(aw, ah, mask);
+    } else {
+        state.engine.set_mask(1, 1, &[0, 0, 0, 0]);
+    }
+    let body_mask =
+        get_body_parser(state).and_then(|parser| parser.lock().unwrap().parse(&img).ok());
+    if let Some(mask) = body_mask.as_ref() {
+        state.engine.set_body_mask(aw, ah, mask);
+    } else {
+        state.engine.set_body_mask(1, 1, &[0]);
+    }
+    ai.model = "scrfd_2.5g+lm106+skinref-v2".into();
+    Some(RuntimeMasks {
+        width: aw,
+        height: ah,
+        face_rgba: face_mask,
+        body_r8: body_mask,
+    })
+}
+
+const MASK_CACHE_CAPACITY: usize = 4;
+
+fn upload_runtime_masks(state: &AppState, masks: &RuntimeMasks) {
+    if let Some(face) = masks.face_rgba.as_ref() {
+        state.engine.set_mask(masks.width, masks.height, face);
+    } else {
+        state.engine.set_mask(1, 1, &[0, 0, 0, 0]);
+    }
+    if let Some(body) = masks.body_r8.as_ref() {
+        state.engine.set_body_mask(masks.width, masks.height, body);
+    } else {
+        state.engine.set_body_mask(1, 1, &[0]);
+    }
+}
+
+fn cached_runtime_masks(state: &AppState, path: &str) -> Option<Arc<RuntimeMasks>> {
+    let mut cache = state.mask_cache.lock().unwrap();
+    let position = cache.iter().position(|(key, _)| key == path)?;
+    let entry = cache.remove(position)?;
+    let masks = entry.1.clone();
+    cache.push_back(entry);
+    Some(masks)
+}
+
+fn cache_runtime_masks(state: &AppState, path: String, masks: RuntimeMasks) {
+    let mut cache = state.mask_cache.lock().unwrap();
+    if let Some(position) = cache.iter().position(|(key, _)| key == &path) {
+        cache.remove(position);
+    }
+    cache.push_back((path, Arc::new(masks)));
+    while cache.len() > MASK_CACHE_CAPACITY {
+        cache.pop_front();
+    }
 }
 
 /// Import photos into the library (deduped by path). Does not decode —
@@ -224,7 +447,11 @@ pub fn import_files(paths: Vec<String>, state: State<'_, AppState>) -> Vec<Photo
     let mut out = Vec::new();
     for p in paths {
         if let Some(i) = lib.entries.iter().position(|e| e.path == p) {
-            out.push(PhotoMeta { index: i, path: lib.entries[i].path.clone(), name: lib.entries[i].name.clone() });
+            out.push(PhotoMeta {
+                index: i,
+                path: lib.entries[i].path.clone(),
+                name: lib.entries[i].name.clone(),
+            });
             continue;
         }
         let name = std::path::Path::new(&p)
@@ -238,19 +465,32 @@ pub fn import_files(paths: Vec<String>, state: State<'_, AppState>) -> Vec<Photo
             curves: crate::linear_curves(),
             ai: None,
         });
-        out.push(PhotoMeta { index: lib.entries.len() - 1, path: p, name });
+        out.push(PhotoMeta {
+            index: lib.entries.len() - 1,
+            path: p,
+            name,
+        });
     }
     out
 }
 
 /// Decode and select a library photo; returns its stored params + curve.
 #[tauri::command]
-pub async fn select_photo(index: usize, state: State<'_, AppState>) -> Result<SelectResult, String> {
+pub async fn select_photo(
+    index: usize,
+    state: State<'_, AppState>,
+) -> Result<SelectResult, String> {
+    let _selection_guard = state.selection_lock.lock().await;
     let (path, params, curves) = {
-        let lib = state.library.lock().unwrap();
+        let mut lib = state.library.lock().unwrap();
         let e = lib.entries.get(index).ok_or("no such photo")?;
-        (e.path.clone(), e.params, e.curves.clone())
+        let result = (e.path.clone(), e.params, e.curves.clone());
+        // 损坏/丢失照片仍是合法选择：即使解码失败，工程 current
+        // 也必须与前端占位项一致，自动保存不能回退到上一张。
+        lib.current = Some(index);
+        result
     };
+    let cache_key = path.clone();
     let img = tauri::async_runtime::spawn_blocking(move || {
         pm_engine::decode_file(std::path::Path::new(&path))
     })
@@ -265,14 +505,15 @@ pub async fn select_photo(index: usize, state: State<'_, AppState>) -> Result<Se
         mip_levels: 0,
     };
     state.engine.load_source(&img);
+    // GPU resources are shared across photos. Analysis must start from the raw
+    // current source, never previous-photo faces, anchors or masks.
+    state.engine.set_anchors(&[]);
+    state.engine.set_faces(&[]);
+    state.engine.set_mask(1, 1, &[0, 0, 0, 0]);
+    state.engine.set_body_mask(1, 1, &[0]);
     for ch in 0..4u8 {
         state.engine.set_curve_points(ch, &curves[ch as usize]);
     }
-    {
-        let mut lib = state.library.lock().unwrap();
-        lib.current = Some(index);
-    }
-    // AI 分析（每张缓存一次）
     let cached = state
         .library
         .lock()
@@ -280,21 +521,42 @@ pub async fn select_photo(index: usize, state: State<'_, AppState>) -> Result<Se
         .entries
         .get(index)
         .and_then(|e| e.ai.clone());
+    let runtime_masks = cached_runtime_masks(&state, &cache_key);
+    if let Some(masks) = runtime_masks.as_ref() {
+        upload_runtime_masks(&state, masks);
+    }
     let ai = match cached {
-        Some(a) => Some(a),
-        None => {
-            let a = analyze_photo(&state);
-            if a.is_some() {
-                if let Some(e) = state.library.lock().unwrap().entries.get_mut(index) {
-                    e.ai = a.clone();
+        Some(mut a) => {
+            let context_current = a.model == "scrfd_2.5g+lm106+skinref-v2";
+            if runtime_masks.is_none() || !context_current {
+                if let Some(masks) = refresh_cached_context(&state, &mut a) {
+                    cache_runtime_masks(&state, cache_key.clone(), masks);
                 }
             }
-            a
+            if let Some(e) = state.library.lock().unwrap().entries.get_mut(index) {
+                e.ai = Some(a.clone());
+            }
+            Some(a)
+        }
+        None => {
+            let result = analyze_photo(&state);
+            if let Some((a, masks)) = result {
+                cache_runtime_masks(&state, cache_key, masks);
+                if let Some(e) = state.library.lock().unwrap().entries.get_mut(index) {
+                    e.ai = Some(a.clone());
+                }
+                Some(a)
+            } else {
+                None
+            }
         }
     };
     Ok(SelectResult {
         index,
-        info: SourceInfo { mip_levels: state.engine.mip_count(), ..info },
+        info: SourceInfo {
+            mip_levels: state.engine.mip_count(),
+            ..info
+        },
         params,
         curves,
         ai,
@@ -326,7 +588,9 @@ fn sync_params(state: &AppState, params: &pm_engine::AdjustParams) {
 /// Switch tone curve preset: "linear" | "s" | "fade"
 #[tauri::command]
 pub fn set_curve(preset: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.engine.set_curve(pm_engine::CurvePreset::from_str(&preset));
+    state
+        .engine
+        .set_curve(pm_engine::CurvePreset::from_str(&preset));
     Ok(())
 }
 
@@ -396,7 +660,8 @@ pub fn render_frame(
         .render_rgba(w, h, &req)
         .map_err(|e| format!("render failed: {e}"))?;
     sync_params(&state, &req);
-    let (jpeg, _) = pm_engine::encode_jpeg(&frame, 90).map_err(|e| format!("encode failed: {e}"))?;
+    let (jpeg, _) =
+        pm_engine::encode_jpeg(&frame, 90).map_err(|e| format!("encode failed: {e}"))?;
     Ok(tauri::ipc::Response::new(jpeg))
 }
 
@@ -454,9 +719,13 @@ pub struct LoadProjectResult {
 }
 
 #[tauri::command]
-pub async fn load_project(path: String, state: State<'_, AppState>) -> Result<LoadProjectResult, String> {
+pub async fn load_project(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<LoadProjectResult, String> {
     let json = std::fs::read_to_string(&path).map_err(|e| format!("read failed: {e}"))?;
-    let proj: ProjectFile = serde_json::from_str(&json).map_err(|e| format!("bad project file: {e}"))?;
+    let proj: ProjectFile =
+        serde_json::from_str(&json).map_err(|e| format!("bad project file: {e}"))?;
     {
         let mut lib = state.library.lock().unwrap();
         lib.entries = proj
@@ -492,7 +761,11 @@ pub async fn load_project(path: String, state: State<'_, AppState>) -> Result<Lo
         lib.entries
             .iter()
             .enumerate()
-            .map(|(i, e)| PhotoMeta { index: i, path: e.path.clone(), name: e.name.clone() })
+            .map(|(i, e)| PhotoMeta {
+                index: i,
+                path: e.path.clone(),
+                name: e.name.clone(),
+            })
             .collect::<Vec<_>>()
     };
     let mut failed_index = None;
@@ -510,7 +783,11 @@ pub async fn load_project(path: String, state: State<'_, AppState>) -> Result<Lo
             }
         }
     };
-    Ok(LoadProjectResult { photos, select, failed_index })
+    Ok(LoadProjectResult {
+        photos,
+        select,
+        failed_index,
+    })
 }
 
 fn lib_len(state: &AppState) -> usize {
@@ -547,8 +824,12 @@ pub fn list_projects() -> Result<Vec<ProjectSummary>, String> {
         if p.extension().and_then(|s| s.to_str()) != Some("pmp") {
             continue;
         }
-        let Ok(json) = std::fs::read_to_string(&p) else { continue };
-        let Ok(proj) = serde_json::from_str::<ProjectFile>(&json) else { continue };
+        let Ok(json) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(proj) = serde_json::from_str::<ProjectFile>(&json) else {
+            continue;
+        };
         let mtime_ms = e
             .metadata()
             .and_then(|m| m.modified())
@@ -557,7 +838,10 @@ pub fn list_projects() -> Result<Vec<ProjectSummary>, String> {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
         out.push(ProjectSummary {
-            name: p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            name: p
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
             path: p.to_string_lossy().into_owned(),
             photo_count: proj.photos.len(),
             mtime_ms,
@@ -574,9 +858,19 @@ pub fn new_project(name: String, state: State<'_, AppState>) -> Result<String, S
     let dir = projects_dir()?;
     let base: String = name
         .chars()
-        .map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { '_' })
+        .map(|c| {
+            if c.is_alphanumeric() || " -_".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
-    let base = if base.trim().is_empty() { "未命名".into() } else { base.trim().to_string() };
+    let base = if base.trim().is_empty() {
+        "未命名".into()
+    } else {
+        base.trim().to_string()
+    };
     let mut path = dir.join(format!("{base}.pmp"));
     for i in 2..1000 {
         if !path.exists() {
@@ -596,7 +890,10 @@ pub fn new_project(name: String, state: State<'_, AppState>) -> Result<String, S
 /// Remove a photo from the project. Returns the updated list and the
 /// newly selected photo (nearest index), tolerating decode failures.
 #[tauri::command]
-pub async fn remove_photo(index: usize, state: State<'_, AppState>) -> Result<LoadProjectResult, String> {
+pub async fn remove_photo(
+    index: usize,
+    state: State<'_, AppState>,
+) -> Result<LoadProjectResult, String> {
     {
         let mut lib = state.library.lock().unwrap();
         if index >= lib.entries.len() {
@@ -610,7 +907,11 @@ pub async fn remove_photo(index: usize, state: State<'_, AppState>) -> Result<Lo
         lib.entries
             .iter()
             .enumerate()
-            .map(|(i, e)| PhotoMeta { index: i, path: e.path.clone(), name: e.name.clone() })
+            .map(|(i, e)| PhotoMeta {
+                index: i,
+                path: e.path.clone(),
+                name: e.name.clone(),
+            })
             .collect::<Vec<_>>()
     };
     let mut failed_index = None;
@@ -627,7 +928,11 @@ pub async fn remove_photo(index: usize, state: State<'_, AppState>) -> Result<Lo
             }
         }
     };
-    Ok(LoadProjectResult { photos, select, failed_index })
+    Ok(LoadProjectResult {
+        photos,
+        select,
+        failed_index,
+    })
 }
 
 /// 液化锚点：从当前照片的 landmarks + 液化参数构建，写入引擎 storage buffer。
@@ -648,9 +953,15 @@ fn update_warp(state: &AppState, p: &pm_engine::AdjustParams) {
         state.engine.set_anchors(&[]);
         return;
     }
-    let Some((sw, sh)) = state.engine.source_size() else { return };
+    let Some((sw, sh)) = state.engine.source_size() else {
+        return;
+    };
     let lib = state.library.lock().unwrap();
-    let Some(ai) = lib.current.and_then(|i| lib.entries.get(i)).and_then(|e| e.ai.clone()) else {
+    let Some(ai) = lib
+        .current
+        .and_then(|i| lib.entries.get(i))
+        .and_then(|e| e.ai.clone())
+    else {
         return;
     };
     drop(lib);
@@ -662,11 +973,21 @@ fn update_warp(state: &AppState, p: &pm_engine::AdjustParams) {
                 .iter()
                 .map(|(o, t)| (t[0] - o[0]).hypot(t[1] - o[1]))
                 .fold(0.0f32, f32::max);
-            eprintln!("[warp] face={} anchors={} max_disp={:.1}px", faces.len(), pairs.len(), max_d);
+            eprintln!(
+                "[warp] face={} anchors={} max_disp={:.1}px",
+                faces.len(),
+                pairs.len(),
+                max_d
+            );
         }
         let mut arr = [[0.0f32; 4]; 64];
         for (i, (o, t)) in pairs.iter().take(64).enumerate() {
-            arr[i] = [o[0] / sw as f32, o[1] / sh as f32, t[0] / sw as f32, t[1] / sh as f32];
+            arr[i] = [
+                o[0] / sw as f32,
+                o[1] / sh as f32,
+                t[0] / sw as f32,
+                t[1] / sh as f32,
+            ];
         }
         if pairs.is_empty() {
             break; // 第一张脸无关键点就整体跳过

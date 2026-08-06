@@ -50,7 +50,7 @@ impl Scrfd {
             }
         }
 
-                let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let outputs = self
             .session
             .run(ort::inputs![value])
@@ -60,7 +60,9 @@ impl Scrfd {
         let mut bboxes: Vec<Vec<f32>> = Vec::new();
         let mut kpss: Vec<Vec<f32>> = Vec::new();
         for (_, value) in outputs.iter() {
-            let (shape, data) = value.try_extract_tensor::<f32>().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            let (shape, data) = value
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
             let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
             let c = dims.last().copied().unwrap_or(0);
             let flat: Vec<f32> = data.to_vec();
@@ -71,7 +73,10 @@ impl Scrfd {
                 _ => {}
             }
         }
-        anyhow::ensure!(scores.len() == 3 && bboxes.len() == 3, "unexpected SCRFD outputs");
+        anyhow::ensure!(
+            scores.len() == 3 && bboxes.len() == 3,
+            "unexpected SCRFD outputs"
+        );
 
         // order strides by anchor count (stride 8 has most anchors)
         let mut order: Vec<usize> = (0..3).collect();
@@ -119,6 +124,7 @@ impl Scrfd {
                             score,
                             kps,
                             landmarks: Vec::new(),
+                            skin_tone: [0.0; 3],
                             regions: None,
                         });
                     }

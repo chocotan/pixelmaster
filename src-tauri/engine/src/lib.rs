@@ -462,7 +462,7 @@ impl Engine {
             .store(!faces.is_empty(), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Upload semantic mask (R=skin G=teeth B=eyes A=lips) at any resolution;
+    /// Upload semantic mask (R=skin/nose G=mouth B=eyes/brows A=lips255/hair128);
     /// sampled in source-uv space. Pass 1x1 zero to disable.
     pub fn set_mask(&self, width: u32, height: u32, rgba: &[u8]) {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
