@@ -273,6 +273,7 @@ mod tests {
             skin_tone: [0.72, 0.54, 0.46],
             regions: None,
             person_id: None,
+            instance_id: None,
         }
     }
 

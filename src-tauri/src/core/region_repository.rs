@@ -819,6 +819,8 @@ mod tests {
             faces: Vec::new(),
             poses: Vec::new(),
             model: "fixture-geometry".into(),
+            source_key: None,
+            identity_ledger: Vec::new(),
         }
     }
 

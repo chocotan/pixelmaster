@@ -12,6 +12,7 @@ pub mod landmark;
 pub mod model_manifest;
 pub mod parser;
 pub mod pose;
+pub mod reconcile;
 pub mod scrfd;
 pub mod warp;
 
@@ -33,9 +34,12 @@ pub struct Face {
     /// derived eye/mouth regions (same pixel space)
     #[serde(default)]
     pub regions: Option<FaceRegions>,
-    /// Stable per-photo person assignment from the pose estimator.
+    /// Runtime-only compatibility assignment from the current pose detector; never persistent.
     #[serde(default)]
     pub person_id: Option<u8>,
+    /// Persistent entity identity assigned only by single-photo reconciliation.
+    #[serde(default)]
+    pub instance_id: Option<pm_domain::InstanceId>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -56,6 +60,12 @@ pub struct AIContext {
     #[serde(default)]
     pub poses: Vec<pose::PoseInstance>,
     pub model: String,
+    /// Content identity boundary. Reconciliation never crosses source keys.
+    #[serde(default)]
+    pub source_key: Option<String>,
+    /// Geometry-independent observations retained even when model artifacts become stale.
+    #[serde(default)]
+    pub identity_ledger: Vec<reconcile::IdentityRecord>,
 }
 
 /// Derived facial regions (uv-normalized at upload time by caller):

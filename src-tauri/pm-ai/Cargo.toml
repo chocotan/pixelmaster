@@ -13,3 +13,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 pm-engine = { path = "../engine" }
+pm-domain = { path = "../pm-domain" }

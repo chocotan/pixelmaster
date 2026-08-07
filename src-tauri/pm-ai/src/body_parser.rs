@@ -427,6 +427,7 @@ mod tests {
             skin_tone: [0.7, 0.5, 0.4],
             regions: None,
             person_id: Some(person_id),
+            instance_id: None,
         }
     }
 
@@ -437,6 +438,7 @@ mod tests {
         }
         PoseInstance {
             person_id,
+            instance_id: None,
             bbox,
             score: 0.95,
             keypoints,

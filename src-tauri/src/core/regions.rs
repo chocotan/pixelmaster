@@ -502,6 +502,7 @@ pub fn describe_regions(masks: &RuntimeMasks) -> RegionGraph {
     }
     RegionGraph {
         schema_version: 1,
+        instances: Vec::new(),
         nodes,
     }
 }
@@ -542,6 +543,7 @@ fn region_node(
             schema_version: 1,
         },
         state,
+        owner: None,
         parents: Vec::new(),
     }
 }

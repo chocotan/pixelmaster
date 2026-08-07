@@ -816,6 +816,8 @@ fn analyze_photo(
             faces,
             poses,
             model: "scrfd_2.5g+lm106+pose17+person-mask-v3".into(),
+            source_key: None,
+            identity_ledger: Vec::new(),
         },
         masks,
     ))
@@ -2943,6 +2945,8 @@ mod analysis_contract_tests {
             faces: Vec::new(),
             poses: Vec::new(),
             model: model.into(),
+            source_key: None,
+            identity_ledger: Vec::new(),
         }
     }
 
@@ -2978,6 +2982,7 @@ mod analysis_contract_tests {
                 schema_version: 9,
             },
             state: RegionState::Empty,
+            owner: None,
             parents: vec![parent],
         }
     }
@@ -3184,12 +3189,14 @@ mod person_state_tests {
             skin_tone: [0.7, 0.5, 0.4],
             regions: None,
             person_id: Some(person_id),
+            instance_id: None,
         }
     }
 
     fn pose(person_id: u8, face_index: usize) -> pm_ai::pose::PoseInstance {
         pm_ai::pose::PoseInstance {
             person_id,
+            instance_id: None,
             bbox: [0.0, 0.0, 10.0, 20.0],
             score: 1.0,
             keypoints: [[0.0; 3]; 17],
@@ -3204,6 +3211,8 @@ mod person_state_tests {
             faces: Vec::new(),
             poses: Vec::new(),
             model: "scrfd_2.5g+lm106+pose17+person-mask-v3".into(),
+            source_key: None,
+            identity_ledger: Vec::new(),
         };
         let legacy = pm_ai::AIContext {
             model: "scrfd_2.5g+lm106+skinref-v2".into(),
@@ -3219,6 +3228,8 @@ mod person_state_tests {
             faces: vec![face(1), face(0)],
             poses: vec![pose(0, 1), pose(1, 0)],
             model: "pose17".into(),
+            source_key: None,
+            identity_ledger: Vec::new(),
         };
         let mut slots = [1, 0, -1, -1];
         assert!(remove_face_and_remap(&mut context, 0, &mut slots));
@@ -3234,6 +3245,8 @@ mod person_state_tests {
             faces: vec![face(0)],
             poses: vec![pose(0, 0)],
             model: "pose17".into(),
+            source_key: None,
+            identity_ledger: Vec::new(),
         };
         let before = context.clone();
         let mut slots = [0, -1, -1, -1];

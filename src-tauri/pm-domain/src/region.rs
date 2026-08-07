@@ -1,5 +1,6 @@
+use crate::{InstanceId, InstanceNode};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 /// Stable within one RegionGraph. Persistent entity identity is introduced in U5.
@@ -82,6 +83,8 @@ pub struct RegionNode {
     pub provenance: RegionProvenance,
     pub state: RegionState,
     #[serde(default)]
+    pub owner: Option<InstanceId>,
+    #[serde(default)]
     pub parents: Vec<RegionId>,
 }
 
@@ -90,12 +93,16 @@ pub struct RegionNode {
 pub struct RegionGraph {
     pub schema_version: u32,
     #[serde(default)]
+    pub instances: Vec<InstanceNode>,
+    #[serde(default)]
     pub nodes: Vec<RegionNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegionGraphError {
     DuplicateId(RegionId),
+    DuplicateInstanceId(InstanceId),
+    DanglingOwner { node: RegionId, owner: InstanceId },
     DanglingParent { node: RegionId, parent: RegionId },
     SelfParent(RegionId),
     Cycle(RegionId),
@@ -105,6 +112,14 @@ impl fmt::Display for RegionGraphError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicateId(id) => write!(formatter, "duplicate region id {}", id.0),
+            Self::DuplicateInstanceId(id) => write!(formatter, "duplicate instance id {id}"),
+            Self::DanglingOwner { node, owner } => {
+                write!(
+                    formatter,
+                    "region {} references missing owner {owner}",
+                    node.0
+                )
+            }
             Self::DanglingParent { node, parent } => {
                 write!(
                     formatter,
@@ -122,6 +137,12 @@ impl std::error::Error for RegionGraphError {}
 
 impl RegionGraph {
     pub fn validate(&self) -> Result<(), RegionGraphError> {
+        let mut instance_ids = HashSet::with_capacity(self.instances.len());
+        for instance in &self.instances {
+            if !instance_ids.insert(instance.id) {
+                return Err(RegionGraphError::DuplicateInstanceId(instance.id));
+            }
+        }
         let mut indexes = HashMap::with_capacity(self.nodes.len());
         for (index, node) in self.nodes.iter().enumerate() {
             if indexes.insert(node.id, index).is_some() {
@@ -130,6 +151,14 @@ impl RegionGraph {
         }
 
         for node in &self.nodes {
+            if let Some(owner) = node.owner {
+                if !instance_ids.contains(&owner) {
+                    return Err(RegionGraphError::DanglingOwner {
+                        node: node.id,
+                        owner,
+                    });
+                }
+            }
             for parent in &node.parents {
                 if *parent == node.id {
                     return Err(RegionGraphError::SelfParent(node.id));
@@ -199,6 +228,7 @@ mod tests {
             },
             provenance: provenance(),
             state,
+            owner: None,
             parents: parents.into_iter().map(RegionId).collect(),
         }
     }
@@ -207,6 +237,7 @@ mod tests {
     fn graph_roundtrip_preserves_hierarchy_state_and_provenance() {
         let graph = RegionGraph {
             schema_version: 1,
+            instances: Vec::new(),
             nodes: vec![
                 node(
                     1,
@@ -269,6 +300,7 @@ mod tests {
     fn validation_rejects_duplicate_ids() {
         let graph = RegionGraph {
             schema_version: 1,
+            instances: Vec::new(),
             nodes: vec![
                 node(1, vec![], RegionState::Empty),
                 node(1, vec![], RegionState::Empty),
@@ -284,6 +316,7 @@ mod tests {
     fn validation_rejects_dangling_parent_and_self_reference() {
         let dangling = RegionGraph {
             schema_version: 1,
+            instances: Vec::new(),
             nodes: vec![node(1, vec![9], RegionState::Empty)],
         };
         assert_eq!(
@@ -296,6 +329,7 @@ mod tests {
 
         let self_parent = RegionGraph {
             schema_version: 1,
+            instances: Vec::new(),
             nodes: vec![node(1, vec![1], RegionState::Empty)],
         };
         assert_eq!(
@@ -305,9 +339,69 @@ mod tests {
     }
 
     #[test]
+    fn old_graph_json_defaults_identity_collections() {
+        let graph: RegionGraph = serde_json::from_str(
+            r#"{"schemaVersion":1,"nodes":[{"id":1,"kind":"faceSkin","coordinateSpace":"sourcePixels","extent":{"x":0,"y":0,"width":1,"height":1},"provenance":{"producer":"legacy","revision":"v1","schemaVersion":1},"state":{"status":"empty"}}]}"#,
+        )
+        .unwrap();
+        assert!(graph.instances.is_empty());
+        assert_eq!(graph.nodes[0].owner, None);
+        graph.validate().unwrap();
+    }
+
+    #[test]
+    fn instance_table_rejects_duplicates_and_dangling_owner_but_allows_shared_owner() {
+        use crate::{InstanceRetirementReason, InstanceState};
+        let id = InstanceId::from_bytes([7; 16]).unwrap();
+        let instance = InstanceNode {
+            id,
+            state: InstanceState::Active,
+        };
+        let mut first = node(1, vec![], RegionState::Empty);
+        first.owner = Some(id);
+        let mut second = node(2, vec![], RegionState::Empty);
+        second.owner = Some(id);
+        let shared = RegionGraph {
+            schema_version: 1,
+            instances: vec![instance],
+            nodes: vec![first.clone(), second],
+        };
+        shared.validate().unwrap();
+
+        let duplicate = RegionGraph {
+            schema_version: 1,
+            instances: vec![instance, instance],
+            nodes: vec![],
+        };
+        assert_eq!(
+            duplicate.validate(),
+            Err(RegionGraphError::DuplicateInstanceId(id))
+        );
+
+        let dangling = RegionGraph {
+            schema_version: 1,
+            instances: vec![InstanceNode {
+                id: InstanceId::from_bytes([8; 16]).unwrap(),
+                state: InstanceState::Retired {
+                    reason: InstanceRetirementReason::UserDeleted,
+                },
+            }],
+            nodes: vec![first],
+        };
+        assert_eq!(
+            dangling.validate(),
+            Err(RegionGraphError::DanglingOwner {
+                node: RegionId(1),
+                owner: id,
+            })
+        );
+    }
+
+    #[test]
     fn validation_rejects_multi_node_cycle() {
         let graph = RegionGraph {
             schema_version: 1,
+            instances: Vec::new(),
             nodes: vec![
                 node(1, vec![2], RegionState::Empty),
                 node(2, vec![3], RegionState::Empty),

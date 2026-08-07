@@ -16,12 +16,17 @@ const MAX_PERSONS: usize = 4;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PoseInstance {
+    /// Runtime-only compatibility slot, reassigned from current bbox order.
     pub person_id: u8,
+    /// Persistent entity identity assigned only by single-photo reconciliation.
+    #[serde(default)]
+    pub instance_id: Option<pm_domain::InstanceId>,
     /// [x1, y1, x2, y2] in image pixels.
     pub bbox: [f32; 4],
     pub score: f32,
     /// COCO 17 keypoints, each [x, y, confidence].
     pub keypoints: [[f32; 3]; 17],
+    /// Runtime face-array link for body-slot compilation; never persistent identity authority.
     #[serde(default)]
     pub face_index: Option<usize>,
     /// Confidence used to attenuate person-scoped body edits.
@@ -169,6 +174,7 @@ fn decode_output(
         }
         poses.push(PoseInstance {
             person_id: 0,
+            instance_id: None,
             bbox,
             score,
             reliability: pose_reliability(&keypoints),
@@ -393,6 +399,7 @@ mod tests {
             skin_tone: [0.7, 0.5, 0.4],
             regions: None,
             person_id: None,
+            instance_id: None,
         }
     }
 
@@ -403,6 +410,7 @@ mod tests {
         }
         PoseInstance {
             person_id,
+            instance_id: None,
             bbox,
             score: 0.9,
             keypoints,
