@@ -38,11 +38,25 @@ export const newProject = (name: string) => invoke<string>("new_project", { name
 
 export const expandPaths = (paths: string[]) => invoke<string[]>("expand_paths", { paths });
 
-export const setFaceData = (faces: number[][], photoPath: string) =>
-  invoke("set_face_data", { faces, photoPath });
+export const confirmRegionAnalysisEvent = (
+  index: number,
+  photoPath: string,
+  sourceKey: string,
+  revision: number,
+) =>
+  invoke<boolean>("confirm_region_analysis_event", {
+    index,
+    photoPath,
+    sourceKey,
+    revision,
+  });
 
-export const deleteFace = (photo: number, face: number, photoPath: string) =>
-  invoke("delete_face", { photo, face, photoPath });
+export const deleteFace = (
+  photo: number,
+  face: number,
+  photoPath: string,
+  expectedRevision: number,
+) => invoke<number>("delete_face", { photo, face, photoPath, expectedRevision });
 
 export const removePhoto = (index: number) => invoke<LoadProjectResult>("remove_photo", { index });
 

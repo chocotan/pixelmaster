@@ -48,6 +48,8 @@ interface State {
   /** 右侧面板：影调调整 | 人像美化（像素蛋糕语义） */
   rightTab: "develop" | "beauty";
   ai: AIContext | null;
+  /** Backend mutation epoch; delayed analysis events must match before UI publication. */
+  regionRevision: number;
   /** -1 = 所有人（像素蛋糕语义）；>=0 单人 */
   activeFace: number;
   inpaintEnabled: boolean;
@@ -91,6 +93,9 @@ interface State {
   setProject: (path: string | null, name: string) => void;
   setRightTab: (t: "develop" | "beauty") => void;
   setAI: (ai: AIContext | null) => void;
+  setRegionRevision: (revision: number) => void;
+  /** Advance before an AIContext mutation so delayed completion events are rejected. */
+  beginRegionMutation: () => number;
   setActiveFace: (i: number) => void;
   setInpaintEnabled: (enabled: boolean) => void;
   setInpaintRadius: (radius: number) => void;
@@ -181,6 +186,7 @@ export const useStore = create<State>((set, get) => {
     currentIndex: -1,
     rightTab: "develop",
     ai: null,
+    regionRevision: 0,
     activeFace: -1,
     inpaintEnabled: false,
     inpaintRadius: 24,
@@ -266,6 +272,12 @@ export const useStore = create<State>((set, get) => {
     setProject: (projectPath, projectName) => set({ projectPath, projectName }),
     setRightTab: (rightTab) => set({ rightTab }),
     setAI: (ai) => set({ ai, activeFace: -1 }),
+    setRegionRevision: (regionRevision) => set({ regionRevision }),
+    beginRegionMutation: () => {
+      const previous = get().regionRevision;
+      set({ regionRevision: previous + 1 });
+      return previous;
+    },
     setActiveFace: (activeFace) => set({ activeFace }),
     setInpaintEnabled: (inpaintEnabled) => set({ inpaintEnabled, inpaintError: "" }),
     setInpaintRadius: (inpaintRadius) =>

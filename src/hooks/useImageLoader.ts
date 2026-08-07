@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   exportCurrent,
-  setFaceData,
+  confirmRegionAnalysisEvent,
   removePhoto,
   getThumbnail,
   IMAGE_FILTERS,
@@ -18,69 +18,60 @@ import {
   startupSet,
 } from "../api/ipc";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { listen } from "@tauri-apps/api/event";
 import { expandPaths } from "../api/ipc";
 import { useStore } from "../store";
+import type { AIContext } from "../types";
 
-/** normalize faces to uv space and upload to the engine skin mask */
-interface AiLike {
-  faces: {
-    bbox: number[];
-    kps: number[][];
-    regions?: { eyeL: number[]; eyeR: number[]; mouth: number[] } | null;
-    skinTone?: number[];
-  }[];
-}
-
-function pushFaceData(
-  ai: AiLike | null,
-  info: { width: number; height: number },
-  photoPath: string,
-) {
-  const faces = (ai?.faces ?? []).slice(0, 8).map((f) => {
-    const out = new Array<number>(32).fill(0);
-    out[0] = f.bbox[0] / info.width;
-    out[1] = f.bbox[1] / info.height;
-    out[2] = f.bbox[2] / info.width;
-    out[3] = f.bbox[3] / info.height;
-    f.kps.slice(0, 5).forEach((kp, i) => {
-      out[4 + i * 2] = kp[0] / info.width;
-      out[5 + i * 2] = kp[1] / info.height;
-    });
-    if (f.regions) {
-      const put = (off: number, vals: number[]) =>
-        vals.forEach((v, i) => (out[off + i] = v / (i % 2 === 0 || i < 2 ? info.width : info.height)));
-      // eye/嘴半径用宽度归一
-      out[16] = f.regions.eyeL[0] / info.width;
-      out[17] = f.regions.eyeL[1] / info.height;
-      out[18] = f.regions.eyeL[2] / info.width;
-      out[20] = f.regions.eyeR[0] / info.width;
-      out[21] = f.regions.eyeR[1] / info.height;
-      out[22] = f.regions.eyeR[2] / info.width;
-      out[24] = f.regions.mouth[0] / info.width;
-      out[25] = f.regions.mouth[1] / info.height;
-      out[26] = f.regions.mouth[2] / info.width;
-      out[27] = f.regions.mouth[3] / info.width;
-      void put;
-    }
-    const tone = f.skinTone;
-    if (
-      tone?.length === 3 &&
-      tone.every((v) => Number.isFinite(v) && v >= 0 && v <= 1) &&
-      tone[0] + tone[1] + tone[2] > 0.15
-    ) {
-      out[28] = tone[0];
-      out[29] = tone[1];
-      out[30] = tone[2];
-      out[31] = 1;
-    }
-    return out;
-  });
-  setFaceData(faces, photoPath).catch(() => {});
+interface AnalysisCompletedPayload {
+  index: number;
+  photoPath: string;
+  sourceKey: string;
+  revision: number;
+  ai: AIContext;
 }
 
 /** Library + project flows: import, switch, open/create project, autosave, export. */
 export function useImageLoader(afterLoad: () => void) {
   const selectRequest = useRef(0);
+  const pendingAnalysis = useRef<AnalysisCompletedPayload | null>(null);
+  const selectedSourceKey = useRef<string | null>(null);
+  const consumePendingAnalysis = useCallback(async () => {
+    const payload = pendingAnalysis.current;
+    if (!payload) return;
+    const matchesCurrentSelection = () => {
+      const state = useStore.getState();
+      return (
+        payload.index === state.currentIndex &&
+        state.photos[payload.index]?.path === payload.photoPath &&
+        payload.sourceKey === selectedSourceKey.current &&
+        payload.revision === state.regionRevision &&
+        state.source !== null
+      );
+    };
+    if (!matchesCurrentSelection()) return;
+    let confirmed = false;
+    try {
+      confirmed = await confirmRegionAnalysisEvent(
+        payload.index,
+        payload.photoPath,
+        payload.sourceKey,
+        payload.revision,
+      );
+    } catch {
+      confirmed = false;
+    }
+    if (pendingAnalysis.current !== payload) return;
+    if (!confirmed || !matchesCurrentSelection()) {
+      pendingAnalysis.current = null;
+      return;
+    }
+    pendingAnalysis.current = null;
+    const state = useStore.getState();
+    state.setAI(payload.ai);
+    state.bumpRenderRevision();
+  }, []);
+
   /** fetch embedded-preview thumbnails lazily, one objectURL per photo */
   const fetchThumb = useCallback((index: number, path: string) => {
     getThumbnail(path)
@@ -94,24 +85,30 @@ export function useImageLoader(afterLoad: () => void) {
   const select = useCallback(
     async (index: number) => {
       const request = ++selectRequest.current;
+      pendingAnalysis.current = null;
+      selectedSourceKey.current = null;
       const st = useStore.getState();
       st.setLoading(true);
       try {
         const r = await selectPhoto(index);
         if (request !== selectRequest.current) return;
+        selectedSourceKey.current = r.sourceKey;
         st.setCurrentIndex(index);
         st.setSource(r.info);
         st.loadPhotoState(r.params, r.curves);
+        st.setRegionRevision(r.regionRevision);
         st.setAI(r.ai);
-        const photoPath = useStore.getState().photos[index]?.path;
-        if (photoPath) pushFaceData(r.ai, r.info, photoPath);
         st.setPerf(0, 0);
         afterLoad();
+        void consumePendingAnalysis();
       } catch {
         if (request !== selectRequest.current) return;
+        selectedSourceKey.current = null;
+        pendingAnalysis.current = null;
         // 图片损坏/丢失：仍进入选中态，主视图与胶片带显示占位
         st.setCurrentIndex(index);
         st.setSource(null);
+        st.setRegionRevision(0);
         st.markBroken(index);
       } finally {
         if (request === selectRequest.current) {
@@ -119,7 +116,7 @@ export function useImageLoader(afterLoad: () => void) {
         }
       }
     },
-    [afterLoad],
+    [afterLoad, consumePendingAnalysis],
   );
 
   const importPaths = useCallback(
@@ -141,6 +138,8 @@ export function useImageLoader(afterLoad: () => void) {
   const openProjectPath = useCallback(
     async (path: string) => {
       ++selectRequest.current;
+      pendingAnalysis.current = null;
+      selectedSourceKey.current = null;
       const st = useStore.getState();
       st.setLoading(true);
       try {
@@ -156,21 +155,24 @@ export function useImageLoader(afterLoad: () => void) {
         st.setProject(path, name);
         st.setView("editor");
         if (r.select) {
+          selectedSourceKey.current = r.select.sourceKey;
           st.setCurrentIndex(r.select.index);
           st.setSource(r.select.info);
           st.loadPhotoState(r.select.params, r.select.curves);
+          st.setRegionRevision(r.select.regionRevision);
           st.setAI(r.select.ai);
-          const photoPath = r.photos[r.select.index]?.path;
-          if (photoPath) pushFaceData(r.select.ai, r.select.info, photoPath);
           afterLoad();
+          void consumePendingAnalysis();
         } else if (r.failedIndex !== null) {
           st.setCurrentIndex(r.failedIndex);
           st.setSource(null);
+          st.setRegionRevision(0);
           st.setAI(null);
           st.markBroken(r.failedIndex);
         } else {
           st.setCurrentIndex(-1);
           st.setSource(null);
+          st.setRegionRevision(0);
           st.setAI(null);
         }
       } catch (e) {
@@ -185,12 +187,15 @@ export function useImageLoader(afterLoad: () => void) {
   const createProject = useCallback(
     async (name: string) => {
       ++selectRequest.current;
+      pendingAnalysis.current = null;
+      selectedSourceKey.current = null;
       const path = await newProject(name);
       const st = useStore.getState();
       st.resetAll();
       st.setPhotos([]);
       st.setCurrentIndex(-1);
       st.setSource(null);
+      st.setRegionRevision(0);
       st.setProject(path, name);
       st.setView("editor");
     },
@@ -199,6 +204,8 @@ export function useImageLoader(afterLoad: () => void) {
 
   const backToHome = useCallback(() => {
     ++selectRequest.current;
+    pendingAnalysis.current = null;
+    selectedSourceKey.current = null;
     useStore.getState().setView("home");
   }, []);
 
@@ -206,6 +213,8 @@ export function useImageLoader(afterLoad: () => void) {
   const removePhotoAt = useCallback(
     async (index: number) => {
       ++selectRequest.current;
+      pendingAnalysis.current = null;
+      selectedSourceKey.current = null;
       const st = useStore.getState();
       st.setLoading(true);
       try {
@@ -213,20 +222,23 @@ export function useImageLoader(afterLoad: () => void) {
         st.setPhotos(r.photos.map((m) => ({ ...m })));
         for (const m of r.photos) fetchThumb(m.index, m.path);
         if (r.select) {
+          selectedSourceKey.current = r.select.sourceKey;
           st.setCurrentIndex(r.select.index);
           st.setSource(r.select.info);
           st.loadPhotoState(r.select.params, r.select.curves);
+          st.setRegionRevision(r.select.regionRevision);
           st.setAI(r.select.ai);
-          const photoPath = r.photos[r.select.index]?.path;
-          if (photoPath) pushFaceData(r.select.ai, r.select.info, photoPath);
           afterLoad();
+          void consumePendingAnalysis();
         } else if (r.failedIndex !== null) {
           st.setCurrentIndex(r.failedIndex);
           st.setSource(null);
+          st.setRegionRevision(0);
           st.markBroken(r.failedIndex);
         } else {
           st.setCurrentIndex(-1);
           st.setSource(null);
+          st.setRegionRevision(0);
         }
       } finally {
         useStore.getState().setLoading(false);
@@ -254,6 +266,25 @@ export function useImageLoader(afterLoad: () => void) {
       useStore.getState().setLoading(false);
     }
   }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<AnalysisCompletedPayload>("region-analysis-completed", (event) => {
+      pendingAnalysis.current = event.payload;
+      void consumePendingAnalysis();
+    })
+      .then((cleanup) => {
+        if (disposed) cleanup();
+        else unlisten = cleanup;
+      })
+      .catch((error) => console.error("region analysis listener failed", error));
+    return () => {
+      disposed = true;
+      unlisten?.();
+      pendingAnalysis.current = null;
+    };
+  }, [consumePendingAnalysis]);
 
   // ---- autosave: any params/curve/photos/selection change -> debounced write
   useEffect(() => {

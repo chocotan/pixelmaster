@@ -1,9 +1,19 @@
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{AppHandle, Emitter, Manager, State};
 
-use crate::core::regions::publish_runtime_masks;
-use crate::{AppState, RuntimeInpaintAsset, RuntimeInpaintAssets, RuntimeMasks};
+use crate::core::analysis_scheduler::{AnalysisJob, AnalysisPriority, AnalysisSeed};
+use crate::core::region_repository::{
+    recompute_source_fingerprint, snapshot_source, RegionLoadOutcome, RegionRepositoryCommit,
+    SourceFingerprintRevisions,
+};
+use crate::core::regions::{
+    describe_regions, publish_runtime_masks, validate_region_graph, validate_runtime_masks,
+};
+use crate::{
+    AppState, EngineSourceIdentity, RuntimeInpaintAsset, RuntimeInpaintAssets, RuntimeMasks,
+};
 
 pub type RenderRequest = pm_engine::AdjustParams;
 
@@ -33,6 +43,9 @@ pub struct SelectResult {
     pub params: pm_engine::AdjustParams,
     /// 0=master(RGB) 1=R 2=G 3=B
     pub curves: [Vec<(f32, f32)>; 4],
+    /// Content identity of the exact source loaded into the Engine.
+    pub source_key: String,
+    pub region_revision: u64,
     /// AI 分析结果（无模型时 None）
     pub ai: Option<pm_ai::AIContext>,
 }
@@ -70,7 +83,6 @@ type SharedModel<T> = Arc<Mutex<Option<Arc<Mutex<T>>>>>;
 
 #[derive(Clone)]
 struct AnalysisResources {
-    engine: Arc<pm_engine::Engine>,
     scrfd: SharedModel<pm_ai::scrfd::Scrfd>,
     landmark: SharedModel<pm_ai::landmark::Landmark106>,
     parser: SharedModel<pm_ai::parser::FaceParser>,
@@ -81,7 +93,6 @@ struct AnalysisResources {
 impl From<&AppState> for AnalysisResources {
     fn from(state: &AppState) -> Self {
         Self {
-            engine: state.engine.clone(),
             scrfd: state.scrfd.clone(),
             landmark: state.landmark.clone(),
             parser: state.parser.clone(),
@@ -89,6 +100,207 @@ impl From<&AppState> for AnalysisResources {
             pose: state.pose.clone(),
         }
     }
+}
+
+fn decoded_rgb_channel(decoded: &pm_engine::DecodedImage, x: u32, y: u32, channel: usize) -> f32 {
+    let offset = (y as usize * decoded.width as usize + x as usize) * 8 + channel * 2;
+    half::f16::from_le_bytes([decoded.pixels_f16[offset], decoded.pixels_f16[offset + 1]])
+        .to_f32()
+        .clamp(0.0, 1.0)
+}
+
+/// Build a bounded immutable proxy directly from the already-decoded source. Aligning the first
+/// and last sample centers covers the complete source extent instead of sampling each cell's
+/// upper-left pixel.
+fn analysis_proxy(decoded: &pm_engine::DecodedImage) -> anyhow::Result<image::RgbImage> {
+    let (source_width, source_height) = (decoded.width, decoded.height);
+    anyhow::ensure!(source_width > 0 && source_height > 0, "分析源图尺寸无效");
+    let longest = source_width.max(source_height);
+    let (width, height) = if longest <= 1024 {
+        (source_width, source_height)
+    } else {
+        (
+            ((source_width as u64 * 1024 + longest as u64 / 2) / longest as u64).max(1) as u32,
+            ((source_height as u64 * 1024 + longest as u64 / 2) / longest as u64).max(1) as u32,
+        )
+    };
+    let source_coordinate = |destination: u32, destination_len: u32, source_len: u32| {
+        if destination_len <= 1 {
+            (source_len.saturating_sub(1) as f32) * 0.5
+        } else {
+            destination as f32 * source_len.saturating_sub(1) as f32
+                / destination_len.saturating_sub(1) as f32
+        }
+    };
+    let mut rgb = image::RgbImage::new(width, height);
+    for y in 0..height {
+        let source_y = source_coordinate(y, height, source_height);
+        let y0 = source_y.floor() as u32;
+        let y1 = (y0 + 1).min(source_height - 1);
+        let ty = source_y - y0 as f32;
+        for x in 0..width {
+            let source_x = source_coordinate(x, width, source_width);
+            let x0 = source_x.floor() as u32;
+            let x1 = (x0 + 1).min(source_width - 1);
+            let tx = source_x - x0 as f32;
+            let mut pixel = [0u8; 3];
+            for (channel, output) in pixel.iter_mut().enumerate() {
+                let top = decoded_rgb_channel(decoded, x0, y0, channel) * (1.0 - tx)
+                    + decoded_rgb_channel(decoded, x1, y0, channel) * tx;
+                let bottom = decoded_rgb_channel(decoded, x0, y1, channel) * (1.0 - tx)
+                    + decoded_rgb_channel(decoded, x1, y1, channel) * tx;
+                *output = ((top * (1.0 - ty) + bottom * ty) * 255.0).round() as u8;
+            }
+            rgb.put_pixel(x, y, image::Rgb(pixel));
+        }
+    }
+    Ok(rgb)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProxyTransform {
+    scale_x: f32,
+    scale_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+}
+
+impl ProxyTransform {
+    fn new(source_width: u32, source_height: u32, proxy_width: u32, proxy_height: u32) -> Self {
+        let axis = |source: u32, proxy: u32| {
+            if proxy <= 1 {
+                (0.0, source.saturating_sub(1) as f32 * 0.5)
+            } else {
+                (
+                    source.saturating_sub(1) as f32 / proxy.saturating_sub(1) as f32,
+                    0.0,
+                )
+            }
+        };
+        let (scale_x, offset_x) = axis(source_width, proxy_width);
+        let (scale_y, offset_y) = axis(source_height, proxy_height);
+        Self {
+            scale_x,
+            scale_y,
+            offset_x,
+            offset_y,
+        }
+    }
+
+    fn source_x(self, value: f32) -> f32 {
+        value * self.scale_x + self.offset_x
+    }
+
+    fn source_y(self, value: f32) -> f32 {
+        value * self.scale_y + self.offset_y
+    }
+
+    fn proxy_x(self, value: f32) -> f32 {
+        if self.scale_x > 0.0 {
+            (value - self.offset_x) / self.scale_x
+        } else {
+            0.0
+        }
+    }
+
+    fn proxy_y(self, value: f32) -> f32 {
+        if self.scale_y > 0.0 {
+            (value - self.offset_y) / self.scale_y
+        } else {
+            0.0
+        }
+    }
+
+    fn face_to_source(self, face: &mut pm_ai::Face) {
+        transform_bbox(&mut face.bbox, |x| self.source_x(x), |y| self.source_y(y));
+        for point in &mut face.kps {
+            point[0] = self.source_x(point[0]);
+            point[1] = self.source_y(point[1]);
+        }
+        for point in &mut face.landmarks {
+            point[0] = self.source_x(point[0]);
+            point[1] = self.source_y(point[1]);
+        }
+        if let Some(regions) = face.regions.as_mut() {
+            regions.eye_l[0] = self.source_x(regions.eye_l[0]);
+            regions.eye_l[1] = self.source_y(regions.eye_l[1]);
+            regions.eye_l[2] *= self.scale_x;
+            regions.eye_r[0] = self.source_x(regions.eye_r[0]);
+            regions.eye_r[1] = self.source_y(regions.eye_r[1]);
+            regions.eye_r[2] *= self.scale_x;
+            regions.mouth[0] = self.source_x(regions.mouth[0]);
+            regions.mouth[1] = self.source_y(regions.mouth[1]);
+            regions.mouth[2] *= self.scale_x;
+            regions.mouth[3] *= self.scale_y;
+        }
+    }
+
+    fn face_to_proxy(self, face: &mut pm_ai::Face) {
+        transform_bbox(&mut face.bbox, |x| self.proxy_x(x), |y| self.proxy_y(y));
+        for point in &mut face.kps {
+            point[0] = self.proxy_x(point[0]);
+            point[1] = self.proxy_y(point[1]);
+        }
+        for point in &mut face.landmarks {
+            point[0] = self.proxy_x(point[0]);
+            point[1] = self.proxy_y(point[1]);
+        }
+        if let Some(regions) = face.regions.as_mut() {
+            regions.eye_l[0] = self.proxy_x(regions.eye_l[0]);
+            regions.eye_l[1] = self.proxy_y(regions.eye_l[1]);
+            regions.eye_l[2] = if self.scale_x > 0.0 {
+                regions.eye_l[2] / self.scale_x
+            } else {
+                0.0
+            };
+            regions.eye_r[0] = self.proxy_x(regions.eye_r[0]);
+            regions.eye_r[1] = self.proxy_y(regions.eye_r[1]);
+            regions.eye_r[2] = if self.scale_x > 0.0 {
+                regions.eye_r[2] / self.scale_x
+            } else {
+                0.0
+            };
+            regions.mouth[0] = self.proxy_x(regions.mouth[0]);
+            regions.mouth[1] = self.proxy_y(regions.mouth[1]);
+            regions.mouth[2] = if self.scale_x > 0.0 {
+                regions.mouth[2] / self.scale_x
+            } else {
+                0.0
+            };
+            regions.mouth[3] = if self.scale_y > 0.0 {
+                regions.mouth[3] / self.scale_y
+            } else {
+                0.0
+            };
+        }
+    }
+
+    fn pose_to_source(self, pose: &mut pm_ai::pose::PoseInstance) {
+        transform_bbox(&mut pose.bbox, |x| self.source_x(x), |y| self.source_y(y));
+        for point in &mut pose.keypoints {
+            point[0] = self.source_x(point[0]);
+            point[1] = self.source_y(point[1]);
+        }
+    }
+
+    fn pose_to_proxy(self, pose: &mut pm_ai::pose::PoseInstance) {
+        transform_bbox(&mut pose.bbox, |x| self.proxy_x(x), |y| self.proxy_y(y));
+        for point in &mut pose.keypoints {
+            point[0] = self.proxy_x(point[0]);
+            point[1] = self.proxy_y(point[1]);
+        }
+    }
+}
+
+fn transform_bbox(
+    bbox: &mut [f32; 4],
+    transform_x: impl Fn(f32) -> f32,
+    transform_y: impl Fn(f32) -> f32,
+) {
+    bbox[0] = transform_x(bbox[0]);
+    bbox[1] = transform_y(bbox[1]);
+    bbox[2] = transform_x(bbox[2]);
+    bbox[3] = transform_y(bbox[3]);
 }
 
 fn get_scrfd(resources: &AnalysisResources) -> Option<Arc<Mutex<pm_ai::scrfd::Scrfd>>> {
@@ -263,7 +475,9 @@ fn build_body_mask(
     }
 }
 
-fn runtime_masks_from_artifacts(
+fn runtime_masks_from_artifacts_with_source(
+    source_width: u32,
+    source_height: u32,
     width: u32,
     height: u32,
     face: ArtifactOutcome<Vec<u8>>,
@@ -282,7 +496,9 @@ fn runtime_masks_from_artifacts(
         }
         None => (None, 0, [-1; 4]),
     };
-    RuntimeMasks::from_analysis(
+    RuntimeMasks::from_analysis_with_source(
+        source_width,
+        source_height,
         width,
         height,
         face_rgba,
@@ -292,6 +508,16 @@ fn runtime_masks_from_artifacts(
         body_mode,
         body_slot_face_indices,
     )
+}
+
+#[cfg(test)]
+fn runtime_masks_from_artifacts(
+    width: u32,
+    height: u32,
+    face: ArtifactOutcome<Vec<u8>>,
+    body: ArtifactOutcome<pm_ai::body_parser::BodyInstances>,
+) -> RuntimeMasks {
+    runtime_masks_from_artifacts_with_source(width, height, width, height, face, body)
 }
 
 /// Robust face reference from semantic skin pixels. A trimmed channel mean
@@ -467,47 +693,39 @@ fn get_landmark(state: &AnalysisResources) -> Option<Arc<Mutex<pm_ai::landmark::
     guard.clone()
 }
 
-/// SCRFD 人脸检测（选中照片时运行一次并缓存；编辑期零推理）。
-/// 输入为引擎当前源的 ≤1024 渲染图，输出坐标换算回源图像素。
-fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, RuntimeMasks)> {
-    let det = get_scrfd(state)?;
-    let (sw, sh) = state.engine.source_size()?;
-    let s = (sw.max(sh) + 1023) / 1024;
-    let (aw, ah) = (sw / s, sh / s);
-    let frame = state
-        .engine
-        .render_rgba(
-            aw,
-            ah,
-            &pm_engine::AdjustParams {
-                apply_curve: 0.0,
-                ..Default::default()
-            },
-        )
-        .ok()?;
-    let mut img = image::RgbImage::new(aw, ah);
-    for y in 0..ah {
-        for x in 0..aw {
-            let i = ((y * aw + x) * 4) as usize;
-            img.put_pixel(
-                x,
-                y,
-                image::Rgb([frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]]),
-            );
-        }
+/// Analyze one immutable per-photo proxy. This function never reads or mutates the shared Engine.
+fn analyze_photo(
+    state: &AnalysisResources,
+    input: &AnalysisSeed,
+    job: &AnalysisJob,
+) -> Option<(pm_ai::AIContext, RuntimeMasks)> {
+    if job.is_cancelled() {
+        return None;
     }
-    let scale = sw as f32 / aw as f32;
+    let det = get_scrfd(state)?;
+    if job.is_cancelled() {
+        return None;
+    }
+    let img = &input.rgb;
+    let (aw, ah) = img.dimensions();
+    let transform = ProxyTransform::new(input.source_width, input.source_height, aw, ah);
     let t0 = std::time::Instant::now();
-    let mut faces = match det.lock().unwrap().detect(&img) {
+    let mut faces = match det.lock().unwrap().detect(img) {
         Ok(faces) => faces,
         Err(error) => {
             eprintln!("[ai] SCRFD execution failed: {error:#}");
             return None;
         }
     };
+    if job.is_cancelled() {
+        return None;
+    }
     let mut poses = get_pose(state)
-        .and_then(|pose| pose.lock().unwrap().detect(&img).ok())
+        .and_then(|pose| pose.lock().unwrap().detect(img).ok())
         .unwrap_or_default();
+    if job.is_cancelled() {
+        return None;
+    }
     pm_ai::pose::associate_faces(&mut faces, &mut poses);
     if std::env::var("PM_AI_DEBUG").is_ok() {
         for pose in &poses {
@@ -518,7 +736,10 @@ fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, Runtime
         }
     }
     // 语义分割 mask（分析图坐标系）；同时提取每脸稳定肤色参考。
-    let semantic_mask = build_mask(state, &img, &faces);
+    let semantic_mask = build_mask(state, img, &faces);
+    if job.is_cancelled() {
+        return None;
+    }
     if let Some(mask) = semantic_mask.as_ref() {
         for face in &mut faces {
             face.skin_tone = estimate_skin_tone(&img, mask, &face.bbox);
@@ -534,7 +755,7 @@ fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, Runtime
         }
     }
     // SCHP 先生成裸露皮肤 union，再由 pose 骨架拆成最多四个人物通道。
-    let body_instances = build_body_mask(state, &img).map(|mask| {
+    let body_instances = build_body_mask(state, img).map(|mask| {
         let instances = pm_ai::body_parser::split_body_mask(aw, ah, &mask, &poses, &faces);
         if std::env::var("PM_AI_DEBUG").is_ok() {
             let _ = image::save_buffer(
@@ -554,45 +775,25 @@ fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, Runtime
         }
         instances
     });
+    if job.is_cancelled() {
+        return None;
+    }
     // 106 关键点（分析图坐标系），随 bbox 一起换算回源图
     if let Some(lmk) = get_landmark(state) {
         let mut lmk = lmk.lock().unwrap();
         for f in faces.iter_mut() {
-            f.landmarks = lmk.infer(&img, &f.kps).unwrap_or_default();
+            if job.is_cancelled() {
+                return None;
+            }
+            f.landmarks = lmk.infer(img, &f.kps).unwrap_or_default();
             f.regions = pm_ai::derive_regions(f);
         }
     }
-    for f in faces.iter_mut() {
-        for v in f.bbox.iter_mut() {
-            *v *= scale;
-        }
-        for kp in f.kps.iter_mut() {
-            kp[0] *= scale;
-            kp[1] *= scale;
-        }
-        for lp in f.landmarks.iter_mut() {
-            lp[0] *= scale;
-            lp[1] *= scale;
-        }
-        if let Some(r) = f.regions.as_mut() {
-            for v in r
-                .eye_l
-                .iter_mut()
-                .chain(r.eye_r.iter_mut())
-                .chain(r.mouth.iter_mut())
-            {
-                *v *= scale;
-            }
-        }
+    for face in &mut faces {
+        transform.face_to_source(face);
     }
     for pose in &mut poses {
-        for value in &mut pose.bbox {
-            *value *= scale;
-        }
-        for keypoint in &mut pose.keypoints {
-            keypoint[0] *= scale;
-            keypoint[1] *= scale;
-        }
+        transform.pose_to_source(pose);
     }
     if std::env::var("PM_AI_DEBUG").is_ok() {
         eprintln!(
@@ -602,7 +803,14 @@ fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, Runtime
             t0.elapsed().as_millis()
         );
     }
-    let masks = runtime_masks_from_artifacts(aw, ah, semantic_mask, body_instances);
+    let masks = runtime_masks_from_artifacts_with_source(
+        input.source_width,
+        input.source_height,
+        aw,
+        ah,
+        semantic_mask,
+        body_instances,
+    );
     Some((
         pm_ai::AIContext {
             faces,
@@ -621,82 +829,70 @@ fn needs_pose_analysis(context: &pm_ai::AIContext) -> bool {
 
 fn refresh_cached_context(
     state: &AnalysisResources,
+    input: &AnalysisSeed,
     ai: &mut pm_ai::AIContext,
+    refresh_face: bool,
+    refresh_body: bool,
+    job: &AnalysisJob,
 ) -> Option<RuntimeMasks> {
-    let Some((sw, sh)) = state.engine.source_size() else {
+    if job.is_cancelled() {
         return None;
-    };
-    let s = (sw.max(sh) + 1023) / 1024;
-    let (aw, ah) = (sw / s, sh / s);
-    let Ok(frame) = state.engine.render_rgba(
-        aw,
-        ah,
-        &pm_engine::AdjustParams {
-            apply_curve: 0.0,
-            ..Default::default()
-        },
-    ) else {
-        return None;
-    };
-    let mut img = image::RgbImage::new(aw, ah);
-    for y in 0..ah {
-        for x in 0..aw {
-            let i = ((y * aw + x) * 4) as usize;
-            img.put_pixel(
-                x,
-                y,
-                image::Rgb([frame.rgba[i], frame.rgba[i + 1], frame.rgba[i + 2]]),
-            );
-        }
     }
-    let scale = sw as f32 / aw as f32;
+    let img = &input.rgb;
+    let (aw, ah) = img.dimensions();
+    let transform = ProxyTransform::new(input.source_width, input.source_height, aw, ah);
     let mut analysis_faces = ai.faces.clone();
     for face in &mut analysis_faces {
-        for value in &mut face.bbox {
-            *value /= scale;
-        }
+        transform.face_to_proxy(face);
     }
     let mut analysis_poses = ai.poses.clone();
-    if needs_pose_analysis(ai) {
+    if refresh_body && needs_pose_analysis(ai) {
         analysis_poses = get_pose(state)
-            .and_then(|pose| pose.lock().unwrap().detect(&img).ok())
+            .and_then(|pose| pose.lock().unwrap().detect(img).ok())
             .unwrap_or_default();
+        if job.is_cancelled() {
+            return None;
+        }
         pm_ai::pose::associate_faces(&mut analysis_faces, &mut analysis_poses);
         for (face, analysis_face) in ai.faces.iter_mut().zip(&analysis_faces) {
             face.person_id = analysis_face.person_id;
         }
         ai.poses = analysis_poses.clone();
         for pose in &mut ai.poses {
-            for value in &mut pose.bbox {
-                *value *= scale;
-            }
-            for keypoint in &mut pose.keypoints {
-                keypoint[0] *= scale;
-                keypoint[1] *= scale;
-            }
+            transform.pose_to_source(pose);
         }
     } else {
         for pose in &mut analysis_poses {
-            for value in &mut pose.bbox {
-                *value /= scale;
-            }
-            for keypoint in &mut pose.keypoints {
-                keypoint[0] /= scale;
-                keypoint[1] /= scale;
-            }
+            transform.pose_to_proxy(pose);
         }
     }
-    let face_mask = build_mask(state, &img, &analysis_faces);
+    let face_mask = if refresh_face {
+        build_mask(state, img, &analysis_faces)
+    } else {
+        ArtifactOutcome::Missing
+    };
+    if job.is_cancelled() {
+        return None;
+    }
     if let Some(mask) = face_mask.as_ref() {
         for (face, analysis_face) in ai.faces.iter_mut().zip(&analysis_faces) {
             face.skin_tone = estimate_skin_tone(&img, mask, &analysis_face.bbox);
         }
     }
-    let body_instances = build_body_mask(state, &img).map(|mask| {
-        pm_ai::body_parser::split_body_mask(aw, ah, &mask, &analysis_poses, &analysis_faces)
-    });
+    let body_instances = if refresh_body {
+        build_body_mask(state, img).map(|mask| {
+            pm_ai::body_parser::split_body_mask(aw, ah, &mask, &analysis_poses, &analysis_faces)
+        })
+    } else {
+        ArtifactOutcome::Missing
+    };
+    if job.is_cancelled() {
+        return None;
+    }
     ai.model = "scrfd_2.5g+lm106+pose17+person-mask-v3".into();
-    Some(runtime_masks_from_artifacts(
+    Some(runtime_masks_from_artifacts_with_source(
+        input.source_width,
+        input.source_height,
         aw,
         ah,
         face_mask,
@@ -1280,6 +1476,7 @@ pub fn import_files(paths: Vec<String>, state: State<'_, AppState>) -> Vec<Photo
             params: pm_engine::AdjustParams::default(),
             curves: crate::linear_curves(),
             ai: None,
+            region_revision: 0,
         });
         out.push(PhotoMeta {
             index: lib.entries.len() - 1,
@@ -1290,29 +1487,661 @@ pub fn import_files(paths: Vec<String>, state: State<'_, AppState>) -> Vec<Photo
     out
 }
 
+fn source_fingerprint_revisions() -> SourceFingerprintRevisions<'static> {
+    SourceFingerprintRevisions {
+        decoder_revision: pm_engine::SOURCE_DECODER_REVISION,
+        profile_revision: "pm-display-profile-v1",
+        crop_revision: "pm-source-crop-v1",
+    }
+}
+
+fn absolute_photo_path(path: &str) -> Result<PathBuf, String> {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        std::env::current_dir()
+            .map(|directory| directory.join(path))
+            .map_err(|error| format!("resolve absolute photo path failed: {error}"))
+    }
+}
+
+fn absolute_photo_path_string(path: &str) -> Result<String, String> {
+    Ok(absolute_photo_path(path)?.to_string_lossy().into_owned())
+}
+
+struct PreparedRegionAnalysis {
+    source: pm_domain::SourceFingerprint,
+    ai_context: Option<pm_ai::AIContext>,
+    masks: RuntimeMasks,
+    graph: pm_domain::RegionGraph,
+}
+
+fn geometry_success_state(context: &pm_ai::AIContext) -> pm_domain::RegionState {
+    if context.faces.is_empty() && context.poses.is_empty() {
+        pm_domain::RegionState::Empty
+    } else {
+        pm_domain::RegionState::Ready {
+            coverage: pm_domain::CoverageSummary::Unknown,
+        }
+    }
+}
+
+fn failed_analysis(
+    input: &AnalysisSeed,
+    code: &str,
+) -> (
+    pm_domain::RegionState,
+    Option<pm_ai::AIContext>,
+    RuntimeMasks,
+) {
+    let failed = pm_domain::RegionState::Failed { code: code.into() };
+    (
+        failed.clone(),
+        None,
+        RuntimeMasks::from_analysis_with_source(
+            input.source_width,
+            input.source_height,
+            input.rgb.width(),
+            input.rgb.height(),
+            None,
+            failed.clone(),
+            None,
+            failed,
+            0,
+            [-1; 4],
+        ),
+    )
+}
+
+fn merge_completed_artifacts(existing: RuntimeMasks, computed: RuntimeMasks) -> RuntimeMasks {
+    let keep_face = existing.face_state.is_completed_cache_hit();
+    let keep_body = existing.body_state.is_completed_cache_hit();
+    RuntimeMasks {
+        source_width: computed.source_width,
+        source_height: computed.source_height,
+        width: computed.width,
+        height: computed.height,
+        face_rgba: if keep_face {
+            existing.face_rgba
+        } else {
+            computed.face_rgba
+        },
+        face_state: if keep_face {
+            existing.face_state
+        } else {
+            computed.face_state
+        },
+        body_rgba: if keep_body {
+            existing.body_rgba
+        } else {
+            computed.body_rgba
+        },
+        body_state: if keep_body {
+            existing.body_state
+        } else {
+            computed.body_state
+        },
+        body_mode: if keep_body {
+            existing.body_mode
+        } else {
+            computed.body_mode
+        },
+        body_slot_face_indices: if keep_body {
+            existing.body_slot_face_indices
+        } else {
+            computed.body_slot_face_indices
+        },
+    }
+}
+
+fn merge_refreshed_graph(
+    mut canonical: pm_domain::RegionGraph,
+    refreshed: pm_domain::RegionGraph,
+    refresh_face: bool,
+    refresh_body: bool,
+) -> Result<pm_domain::RegionGraph, pm_domain::RegionGraphError> {
+    let refreshes = |node: &pm_domain::RegionNode| {
+        node.provenance.producer == crate::core::regions::LEGACY_RUNTIME_PRODUCER
+            && match node.kind {
+                pm_domain::RegionKind::BodySkin => refresh_body,
+                _ => refresh_face,
+            }
+    };
+    let refreshed_ids = refreshed
+        .nodes
+        .iter()
+        .filter(|node| refreshes(node))
+        .map(|node| node.id)
+        .collect::<std::collections::HashSet<_>>();
+    canonical
+        .nodes
+        .retain(|node| !refreshes(node) || refreshed_ids.contains(&node.id));
+    for fresh in refreshed.nodes.into_iter().filter(|node| refreshes(node)) {
+        if let Some(existing) = canonical.nodes.iter_mut().find(|node| node.id == fresh.id) {
+            if refreshes(existing) {
+                let parents = std::mem::take(&mut existing.parents);
+                *existing = fresh;
+                existing.parents = parents;
+            }
+        } else {
+            canonical.nodes.push(fresh);
+        }
+    }
+    canonical.validate()?;
+    Ok(canonical)
+}
+
+fn preferred_hydrated_context(
+    project: Option<pm_ai::AIContext>,
+    derived: Option<pm_ai::AIContext>,
+) -> Option<pm_ai::AIContext> {
+    project.or(derived)
+}
+
+fn prepare_region_analysis(
+    job: &AnalysisJob,
+    seed: Option<Arc<AnalysisSeed>>,
+    resources: &AnalysisResources,
+    repository: &crate::core::region_repository::RegionRepository,
+    dependencies: &crate::core::region_repository::RegionArtifactDependencies,
+    scheduler: &Mutex<crate::core::analysis_scheduler::AnalysisScheduler>,
+) -> anyhow::Result<Option<PreparedRegionAnalysis>> {
+    let is_latest = || {
+        !job.is_cancelled()
+            && scheduler
+                .lock()
+                .unwrap()
+                .is_latest(&job.absolute_path, job.generation)
+    };
+    if !is_latest() {
+        return Ok(None);
+    }
+    let path = Path::new(&job.absolute_path);
+    // Current jobs reuse selection's immutable fingerprint/proxy. Prefetch jobs first copy the
+    // source so their fingerprint and decoded pixels are guaranteed to name the same bytes.
+    let snapshot = if seed.is_none() {
+        Some(snapshot_source(path, source_fingerprint_revisions())?)
+    } else {
+        None
+    };
+    let source = seed
+        .as_ref()
+        .map(|seed| seed.source.clone())
+        .or_else(|| {
+            snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.fingerprint.clone())
+        })
+        .expect("analysis source identity must exist");
+    if !is_latest() {
+        return Ok(None);
+    }
+    let loaded = repository.load(&source, dependencies);
+
+    if let RegionLoadOutcome::Hit(snapshot) = loaded {
+        if !is_latest() {
+            return Ok(None);
+        }
+        let current = recompute_source_fingerprint(path, source_fingerprint_revisions())?;
+        if current != source || !is_latest() {
+            return Ok(None);
+        }
+        return Ok(Some(PreparedRegionAnalysis {
+            source,
+            ai_context: preferred_hydrated_context(
+                seed.as_ref().and_then(|seed| seed.project_ai.clone()),
+                snapshot.ai_context,
+            ),
+            masks: snapshot.masks,
+            graph: snapshot.graph,
+        }));
+    }
+
+    let stale = match loaded {
+        RegionLoadOutcome::Stale { snapshot, .. } => Some(snapshot),
+        RegionLoadOutcome::Miss { .. } => None,
+        RegionLoadOutcome::Hit(_) => unreachable!(),
+    };
+    if !is_latest() {
+        return Ok(None);
+    }
+    let input = match seed {
+        Some(seed) => seed,
+        None => {
+            let decoded = pm_engine::decode_file(
+                snapshot
+                    .as_ref()
+                    .expect("prefetch source snapshot must exist")
+                    .path(),
+            )?;
+            if !is_latest() {
+                return Ok(None);
+            }
+            Arc::new(AnalysisSeed {
+                source: source.clone(),
+                source_width: decoded.width,
+                source_height: decoded.height,
+                rgb: analysis_proxy(&decoded)?,
+                project_ai: None,
+            })
+        }
+    };
+    if !is_latest() {
+        return Ok(None);
+    }
+    // Artifact validity is independent: a geometry refresh must not discard a completed mask.
+    let refresh_face = stale.as_ref().map_or(true, |snapshot| {
+        !snapshot.masks.face_state.is_completed_cache_hit()
+    });
+    let refresh_body = stale.as_ref().map_or(true, |snapshot| {
+        !snapshot.masks.body_state.is_completed_cache_hit()
+    });
+    let project_context = input.project_ai.clone();
+    let reusable_context = preferred_hydrated_context(
+        project_context.clone(),
+        stale
+            .as_ref()
+            .and_then(|snapshot| snapshot.ai_context.clone()),
+    );
+    let reusable_geometry = project_context.is_some()
+        || stale
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.geometry_state.is_completed_cache_hit());
+    let (geometry_state, ai_context, masks) = if reusable_geometry {
+        if let Some(mut context) = reusable_context {
+            match refresh_cached_context(
+                resources,
+                &input,
+                &mut context,
+                refresh_face,
+                refresh_body,
+                job,
+            ) {
+                Some(computed) => {
+                    let masks = stale.as_ref().map_or(computed.clone(), |snapshot| {
+                        merge_completed_artifacts(snapshot.masks.clone(), computed)
+                    });
+                    (geometry_success_state(&context), Some(context), masks)
+                }
+                None if job.is_cancelled() => return Ok(None),
+                None => failed_analysis(&input, "region-refresh-failed"),
+            }
+        } else {
+            failed_analysis(&input, "geometry-context-missing")
+        }
+    } else if let Some(snapshot) = stale.as_ref() {
+        match analyze_photo(resources, &input, job) {
+            Some((context, computed)) => {
+                let state = geometry_success_state(&context);
+                (
+                    state,
+                    Some(context),
+                    merge_completed_artifacts(snapshot.masks.clone(), computed),
+                )
+            }
+            None if job.is_cancelled() => return Ok(None),
+            None => {
+                let (state, context, computed) =
+                    failed_analysis(&input, "geometry-analysis-failed");
+                (
+                    state,
+                    context,
+                    merge_completed_artifacts(snapshot.masks.clone(), computed),
+                )
+            }
+        }
+    } else {
+        match analyze_photo(resources, &input, job) {
+            Some((context, masks)) => {
+                let state = geometry_success_state(&context);
+                (state, Some(context), masks)
+            }
+            None if job.is_cancelled() => return Ok(None),
+            None => failed_analysis(&input, "geometry-analysis-failed"),
+        }
+    };
+    if !is_latest() {
+        return Ok(None);
+    }
+    let refreshed_graph = describe_regions(&masks);
+    let graph = match stale.as_ref() {
+        Some(snapshot) => merge_refreshed_graph(
+            snapshot.graph.clone(),
+            refreshed_graph,
+            refresh_face,
+            refresh_body,
+        )
+        .map_err(|error| {
+            anyhow::anyhow!(
+                "canonical region graph merge invalid; full recomputation required: {error}"
+            )
+        })?,
+        None => refreshed_graph,
+    };
+    if !is_latest() {
+        return Ok(None);
+    }
+    let current = recompute_source_fingerprint(path, source_fingerprint_revisions())?;
+    if current != source || !is_latest() {
+        return Ok(None);
+    }
+    // Project/library geometry may contain user edits. Publish it in-memory, but never write it
+    // into the global derived cache.
+    if project_context.is_none() {
+        if !is_latest() {
+            return Ok(None);
+        }
+        // Sidecar publication is content-addressed and remains valid if selection changes after
+        // this check. Do not hold the scheduler mutex across compression and filesystem I/O.
+        validate_runtime_masks(&masks).map_err(anyhow::Error::msg)?;
+        validate_region_graph(&graph, &masks).map_err(anyhow::Error::msg)?;
+        if let Err(error) = repository.commit(&RegionRepositoryCommit {
+            source: &source,
+            dependencies,
+            geometry_state: geometry_state.clone(),
+            ai_context: ai_context.as_ref(),
+            graph: &graph,
+            masks: &masks,
+        }) {
+            eprintln!(
+                "[region] sidecar commit failed for {}: {error:#}",
+                job.absolute_path
+            );
+        }
+    }
+    Ok(Some(PreparedRegionAnalysis {
+        source,
+        ai_context,
+        masks,
+        graph,
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnalysisCompletedPayload {
+    index: usize,
+    photo_path: String,
+    source_key: String,
+    revision: u64,
+    ai: pm_ai::AIContext,
+}
+
+fn engine_source_matches(
+    identity: Option<&EngineSourceIdentity>,
+    absolute_path: &str,
+    source_key: &str,
+) -> bool {
+    identity.is_some_and(|identity| {
+        identity.absolute_path == absolute_path && identity.source_key == source_key
+    })
+}
+
+fn selected_library_identity(state: &AppState, absolute_path: &str) -> Option<(usize, String)> {
+    let library = state.library.lock().unwrap();
+    let index = library.current?;
+    let original_path = library.entries.get(index)?.path.clone();
+    let current_absolute = absolute_photo_path_string(&original_path).ok()?;
+    (current_absolute == absolute_path).then_some((index, original_path))
+}
+
+#[tauri::command]
+pub async fn confirm_region_analysis_event(
+    index: usize,
+    photo_path: String,
+    source_key: String,
+    revision: u64,
+    state: State<'_, AppState>,
+) -> Result<bool, String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    let absolute_path = absolute_photo_path_string(&photo_path)?;
+    if !engine_source_matches(
+        state.engine_source.lock().unwrap().as_ref(),
+        &absolute_path,
+        &source_key,
+    ) {
+        return Ok(false);
+    }
+    let library = state.library.lock().unwrap();
+    Ok(library.current == Some(index)
+        && library
+            .entries
+            .get(index)
+            .is_some_and(|entry| entry.path == photo_path && entry.region_revision == revision))
+}
+
+async fn publish_region_analysis(
+    app: &AppHandle,
+    job: &AnalysisJob,
+    prepared: PreparedRegionAnalysis,
+) {
+    let state = app.state::<AppState>();
+    if !state
+        .analysis_scheduler
+        .lock()
+        .unwrap()
+        .is_latest(&job.absolute_path, job.generation)
+    {
+        return;
+    }
+    let _selection_guard = state.selection_lock.lock().await;
+    if !state
+        .analysis_scheduler
+        .lock()
+        .unwrap()
+        .is_latest(&job.absolute_path, job.generation)
+    {
+        return;
+    }
+    let source_key = prepared.source.cache_key();
+    if !engine_source_matches(
+        state.engine_source.lock().unwrap().as_ref(),
+        &job.absolute_path,
+        &source_key,
+    ) {
+        return;
+    }
+    let Some((index, library_path)) = selected_library_identity(&state, &job.absolute_path) else {
+        return;
+    };
+    let snapshot = match state.region_store.lock().unwrap().hydrate_persisted(
+        library_path.clone(),
+        Some(source_key.clone()),
+        prepared.masks,
+        prepared.graph,
+    ) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            eprintln!("[region] runtime hydration failed: {error}");
+            return;
+        }
+    };
+    if let Err(error) = publish_runtime_masks(state.engine.as_ref(), &snapshot.masks) {
+        eprintln!("[region] GPU publication failed: {error}");
+        return;
+    }
+    if let Some(context) = prepared.ai_context.as_ref() {
+        if let Some((width, height)) = state.engine.source_size() {
+            state
+                .engine
+                .set_faces(&pack_faces_for_engine(&context.faces, width, height));
+        }
+    } else {
+        state.engine.set_faces(&[]);
+    }
+    let revision = {
+        let mut library = state.library.lock().unwrap();
+        library.entries.get_mut(index).and_then(|entry| {
+            if entry.path == library_path {
+                entry.ai = prepared.ai_context.clone();
+                Some(entry.region_revision)
+            } else {
+                None
+            }
+        })
+    };
+    if let (Some(ai), Some(revision)) = (prepared.ai_context, revision) {
+        let payload = AnalysisCompletedPayload {
+            index,
+            photo_path: library_path,
+            source_key,
+            revision,
+            ai,
+        };
+        if let Err(error) = app.emit("region-analysis-completed", payload) {
+            eprintln!("[region] completion event failed: {error}");
+        }
+    }
+}
+
+fn start_analysis_worker(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let job = {
+                let state = app.state::<AppState>();
+                let job = state
+                    .analysis_scheduler
+                    .lock()
+                    .unwrap()
+                    .pop_or_release_worker();
+                job
+            };
+            let Some(job) = job else { break };
+            let (resources, repository, dependencies, scheduler, seed) = {
+                let state = app.state::<AppState>();
+                let scheduler = state.analysis_scheduler.clone();
+                let seed = job.seed();
+                (
+                    AnalysisResources::from(state.inner()),
+                    state.region_repository.clone(),
+                    state.region_dependencies.clone(),
+                    scheduler,
+                    seed,
+                )
+            };
+            let blocking_job = job.clone();
+            let outcome = tauri::async_runtime::spawn_blocking(move || {
+                prepare_region_analysis(
+                    &blocking_job,
+                    seed,
+                    &resources,
+                    repository.as_ref(),
+                    dependencies.as_ref(),
+                    scheduler.as_ref(),
+                )
+            })
+            .await;
+            match outcome {
+                Ok(Ok(Some(prepared))) => publish_region_analysis(&app, &job, prepared).await,
+                Ok(Ok(None)) => eprintln!(
+                    "[region] source changed during analysis: {}",
+                    job.absolute_path
+                ),
+                Ok(Err(error)) => eprintln!(
+                    "[region] analysis failed for {}: {error:#}",
+                    job.absolute_path
+                ),
+                Err(error) => eprintln!("[region] blocking worker failed: {error}"),
+            }
+            app.state::<AppState>()
+                .analysis_scheduler
+                .lock()
+                .unwrap()
+                .finish(&job);
+        }
+    });
+}
+
+fn schedule_selection_analysis(
+    app: &AppHandle,
+    state: &AppState,
+    current_path: &str,
+    current_index: usize,
+    current_needs_analysis: bool,
+    current_seed: Option<AnalysisSeed>,
+) {
+    let neighbors = {
+        let library = state.library.lock().unwrap();
+        [current_index.checked_sub(1), current_index.checked_add(1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|index| library.entries.get(index))
+            .filter_map(|entry| absolute_photo_path_string(&entry.path).ok())
+            .collect::<Vec<_>>()
+    };
+    let should_start = {
+        let mut scheduler = state.analysis_scheduler.lock().unwrap();
+        if current_needs_analysis {
+            scheduler.enqueue_with_seed(
+                current_path.into(),
+                AnalysisPriority::Current,
+                current_seed,
+            );
+        } else {
+            scheduler.supersede_without_enqueue(current_path);
+        }
+        for neighbor in neighbors {
+            if neighbor != current_path {
+                scheduler.enqueue(neighbor, AnalysisPriority::Neighbor);
+            }
+        }
+        scheduler.claim_worker()
+    };
+    if should_start {
+        start_analysis_worker(app.clone());
+    }
+}
+
 /// Decode and select a library photo; returns its stored params + curve.
 #[tauri::command]
 pub async fn select_photo(
     index: usize,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<SelectResult, String> {
     let _selection_guard = state.selection_lock.lock().await;
-    let (path, params, curves) = {
+    let (library_path, params, curves, project_ai, region_revision) = {
         let mut lib = state.library.lock().unwrap();
-        let e = lib.entries.get(index).ok_or("no such photo")?;
-        let result = (e.path.clone(), e.params, e.curves.clone());
+        let entry = lib.entries.get(index).ok_or("no such photo")?;
+        let result = (
+            entry.path.clone(),
+            entry.params,
+            entry.curves.clone(),
+            entry.ai.clone(),
+            entry.region_revision,
+        );
         // 损坏/丢失照片仍是合法选择：即使解码失败，工程 current
         // 也必须与前端占位项一致，自动保存不能回退到上一张。
         lib.current = Some(index);
         result
     };
-    let cache_key = path.clone();
-    let img = tauri::async_runtime::spawn_blocking(move || {
-        pm_engine::decode_file(std::path::Path::new(&path))
+    let absolute_path = absolute_photo_path_string(&library_path)?;
+    *state.engine_source.lock().unwrap() = None;
+    let cache_key = library_path.clone();
+    let decode_path = absolute_path.clone();
+    let repository = state.region_repository.clone();
+    let dependencies = state.region_dependencies.clone();
+    let (img, fingerprint, persisted, proxy) = tauri::async_runtime::spawn_blocking(move || {
+        let snapshot = snapshot_source(&decode_path, source_fingerprint_revisions())
+            .map_err(|error| format!("source snapshot failed: {error:#}"))?;
+        let before = snapshot.fingerprint.clone();
+        let image = pm_engine::decode_file(snapshot.path()).map_err(|error| error.to_string())?;
+        let after = recompute_source_fingerprint(&decode_path, source_fingerprint_revisions())
+            .map_err(|error| format!("fingerprint recheck failed: {error:#}"))?;
+        if before != after {
+            return Err("source changed while selecting photo".into());
+        }
+        let persisted = repository.load(&before, dependencies.as_ref());
+        let proxy = if matches!(&persisted, RegionLoadOutcome::Hit(_)) {
+            None
+        } else {
+            Some(analysis_proxy(&image).map_err(|error| format!("proxy failed: {error:#}"))?)
+        };
+        Ok::<_, String>((image, before, persisted, proxy))
     })
     .await
-    .map_err(|e| format!("decode task failed: {e}"))?
-    .map_err(|e| format!("{e}"))?;
+    .map_err(|e| format!("decode task failed: {e}"))??;
     let info = SourceInfo {
         width: img.width,
         height: img.height,
@@ -1320,9 +2149,12 @@ pub async fn select_photo(
         exif: img.exif.clone(),
         mip_levels: 0,
     };
+    let source_key = fingerprint.cache_key();
     state.engine.load_source(&img);
-    // GPU resources are shared across photos. Analysis must start from the raw
-    // current source, never previous-photo faces, anchors or masks.
+    *state.engine_source.lock().unwrap() = Some(EngineSourceIdentity {
+        absolute_path: absolute_path.clone(),
+        source_key: source_key.clone(),
+    });
     state.engine.set_anchors(&[]);
     state.engine.set_faces(&[]);
     publish_runtime_masks(state.engine.as_ref(), &RuntimeMasks::disabled())?;
@@ -1332,67 +2164,76 @@ pub async fn select_photo(
     for ch in 0..4u8 {
         state.engine.set_curve_points(ch, &curves[ch as usize]);
     }
-    let cached = state
-        .library
+
+    let source_key = fingerprint.cache_key();
+    let mut ai = project_ai.clone();
+    let mut needs_analysis = true;
+    let mut runtime_snapshot = state
+        .region_store
         .lock()
         .unwrap()
-        .entries
-        .get(index)
-        .and_then(|e| e.ai.clone());
-    let runtime_masks = state.region_store.lock().unwrap().get(&cache_key);
-    if let Some(masks) = runtime_masks.as_ref() {
-        publish_runtime_masks(state.engine.as_ref(), masks)?;
+        .get_for_source(&cache_key, &source_key);
+    if runtime_snapshot.is_some() {
+        needs_analysis = ai.is_none()
+            || !runtime_snapshot
+                .as_ref()
+                .unwrap()
+                .masks
+                .is_completed_cache_hit();
+    } else {
+        let loaded = match persisted {
+            RegionLoadOutcome::Hit(snapshot) => Some((snapshot, false)),
+            RegionLoadOutcome::Stale { snapshot, .. } => Some((snapshot, true)),
+            RegionLoadOutcome::Miss { .. } => None,
+        };
+        if let Some((loaded, stale)) = loaded {
+            ai = preferred_hydrated_context(ai, loaded.ai_context.clone());
+            needs_analysis = stale
+                || !loaded.geometry_state.is_completed_cache_hit()
+                || !loaded.masks.is_completed_cache_hit();
+            runtime_snapshot = Some(state.region_store.lock().unwrap().hydrate_persisted(
+                cache_key.clone(),
+                Some(source_key.clone()),
+                loaded.masks,
+                loaded.graph,
+            )?);
+        }
+        state.library.lock().unwrap().entries[index].ai = ai.clone();
     }
-    let runtime_masks_completed = runtime_masks
-        .as_deref()
-        .map_or(false, RuntimeMasks::is_completed_cache_hit);
-    let resources = AnalysisResources::from(state.inner());
-    let ai = match cached {
-        Some(mut context) => {
-            let context_current = context.model == "scrfd_2.5g+lm106+pose17+person-mask-v3";
-            if !runtime_masks_completed || !context_current {
-                let resources = resources.clone();
-                let (updated, masks) = tauri::async_runtime::spawn_blocking(move || {
-                    let masks = refresh_cached_context(&resources, &mut context);
-                    (context, masks)
-                })
-                .await
-                .map_err(|error| format!("AI refresh task failed: {error}"))?;
-                context = updated;
-                if let Some(masks) = masks {
-                    let masks = state
-                        .region_store
-                        .lock()
-                        .unwrap()
-                        .insert(cache_key.clone(), masks)?;
-                    publish_runtime_masks(state.engine.as_ref(), &masks)?;
-                }
-            }
-            if let Some(entry) = state.library.lock().unwrap().entries.get_mut(index) {
-                entry.ai = Some(context.clone());
-            }
-            Some(context)
-        }
-        None => {
-            let result = tauri::async_runtime::spawn_blocking(move || analyze_photo(&resources))
-                .await
-                .map_err(|error| format!("AI analysis task failed: {error}"))?;
-            if let Some((context, masks)) = result {
-                let masks = state
-                    .region_store
-                    .lock()
-                    .unwrap()
-                    .insert(cache_key, masks)?;
-                publish_runtime_masks(state.engine.as_ref(), &masks)?;
-                if let Some(entry) = state.library.lock().unwrap().entries.get_mut(index) {
-                    entry.ai = Some(context.clone());
-                }
-                Some(context)
-            } else {
-                None
-            }
-        }
+
+    if let Some(snapshot) = runtime_snapshot.as_ref() {
+        publish_runtime_masks(state.engine.as_ref(), &snapshot.masks)?;
+    }
+    if let Some(context) = ai.as_ref() {
+        state.engine.set_faces(&pack_faces_for_engine(
+            &context.faces,
+            img.width,
+            img.height,
+        ));
+    }
+    let current_seed = if needs_analysis {
+        Some(AnalysisSeed {
+            source: fingerprint,
+            source_width: img.width,
+            source_height: img.height,
+            rgb: match proxy {
+                Some(proxy) => proxy,
+                None => analysis_proxy(&img).map_err(|error| format!("proxy failed: {error:#}"))?,
+            },
+            project_ai,
+        })
+    } else {
+        None
     };
+    schedule_selection_analysis(
+        &app,
+        &state,
+        &absolute_path,
+        index,
+        needs_analysis,
+        current_seed,
+    );
+
     Ok(SelectResult {
         index,
         info: SourceInfo {
@@ -1401,6 +2242,8 @@ pub async fn select_photo(
         },
         params,
         curves,
+        source_key,
+        region_revision,
         ai,
     })
 }
@@ -1672,6 +2515,7 @@ pub struct LoadProjectResult {
 pub async fn load_project(
     path: String,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<LoadProjectResult, String> {
     let json = std::fs::read_to_string(&path).map_err(|e| format!("read failed: {e}"))?;
     let proj: ProjectFile =
@@ -1689,6 +2533,7 @@ pub async fn load_project(
                 path: p.path.clone(),
                 params: p.params,
                 ai: None,
+                region_revision: 0,
                 curves: project_photo_curves(p),
             })
             .collect();
@@ -1711,7 +2556,7 @@ pub async fn load_project(
         None
     } else {
         let idx = proj.current.min(photos.len() - 1);
-        match select_photo(idx, state.clone()).await {
+        match select_photo(idx, state.clone(), app.clone()).await {
             Ok(s) => Some(s),
             Err(_) => {
                 // 图片损坏/丢失不阻塞工程打开：占位展示，仍可切换其他照片
@@ -1831,6 +2676,7 @@ pub fn new_project(name: String, state: State<'_, AppState>) -> Result<String, S
 pub async fn remove_photo(
     index: usize,
     state: State<'_, AppState>,
+    app: AppHandle,
 ) -> Result<LoadProjectResult, String> {
     {
         let mut lib = state.library.lock().unwrap();
@@ -1857,7 +2703,7 @@ pub async fn remove_photo(
         None
     } else {
         let idx = index.min(photos.len() - 1);
-        match select_photo(idx, state.clone()).await {
+        match select_photo(idx, state.clone(), app.clone()).await {
             Ok(s) => Some(s),
             Err(_) => {
                 state.library.lock().unwrap().current = Some(idx);
@@ -2017,44 +2863,51 @@ fn remove_face_and_remap(
     true
 }
 
-/// Upload face geometry (normalized uv) for the shader skin mask.
-#[tauri::command]
-pub async fn set_face_data(
-    faces: Vec<[f32; 32]>,
-    photo_path: String,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    let _selection_guard = state.selection_lock.lock().await;
-    ensure_current_photo(&state, &photo_path)?;
-    state.engine.set_faces(&faces);
-    Ok(())
-}
-
 /// Delete a detected face from a photo's AIContext.
 #[tauri::command]
 pub async fn delete_face(
     photo: usize,
     face: usize,
     photo_path: String,
+    expected_revision: u64,
     state: State<'_, AppState>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let _selection_guard = state.selection_lock.lock().await;
     ensure_current_photo(&state, &photo_path)?;
-    let (path, current, faces, removed) = {
+    let absolute_path = absolute_photo_path_string(&photo_path)?;
+    let (path, current, faces, removed, revision) = {
         let mut library = state.library.lock().unwrap();
         let current = library.current == Some(photo);
         if !current {
             return Err("照片已切换，请重试".into());
         }
         let entry = library.entries.get_mut(photo).ok_or("no such photo")?;
+        if entry.region_revision != expected_revision {
+            return Err("人脸状态已更新，请重试".into());
+        }
         let context = entry.ai.as_mut().ok_or("no ai context")?;
         let mut unused_slots = [-1; 4];
         let removed = remove_face_and_remap(context, face, &mut unused_slots);
-        (entry.path.clone(), current, context.faces.clone(), removed)
+        let faces = context.faces.clone();
+        if removed {
+            entry.region_revision = entry.region_revision.wrapping_add(1).max(1);
+        }
+        (
+            entry.path.clone(),
+            current,
+            faces,
+            removed,
+            entry.region_revision,
+        )
     };
     if !removed {
-        return Ok(());
+        return Ok(revision);
     }
+    state
+        .analysis_scheduler
+        .lock()
+        .unwrap()
+        .invalidate_path(&absolute_path);
 
     let updated_masks = state
         .region_store
@@ -2069,10 +2922,253 @@ pub async fn delete_face(
             state.engine.set_faces(&[]);
         }
         if let Some(masks) = updated_masks.as_ref() {
-            publish_runtime_masks(state.engine.as_ref(), masks)?;
+            if let Err(error) = publish_runtime_masks(state.engine.as_ref(), masks) {
+                eprintln!("[region] deleted-face mask republication failed: {error}");
+            }
         }
     }
-    Ok(())
+    Ok(revision)
+}
+
+#[cfg(test)]
+mod analysis_contract_tests {
+    use super::*;
+    use pm_domain::{
+        CoordinateSpace, RegionExtent, RegionId, RegionKind, RegionNode, RegionProvenance,
+        RegionState,
+    };
+
+    fn context(model: &str) -> pm_ai::AIContext {
+        pm_ai::AIContext {
+            faces: Vec::new(),
+            poses: Vec::new(),
+            model: model.into(),
+        }
+    }
+
+    fn masks() -> RuntimeMasks {
+        RuntimeMasks::from_analysis_with_source(
+            6000,
+            4000,
+            2,
+            1,
+            Some(vec![1; 8]),
+            RegionState::Empty,
+            Some(vec![1; 8]),
+            RegionState::Empty,
+            1,
+            [-1; 4],
+        )
+    }
+
+    fn custom_node(id: u64, kind: RegionKind, parent: RegionId, producer: &str) -> RegionNode {
+        RegionNode {
+            id: RegionId(id),
+            kind,
+            coordinate_space: CoordinateSpace::SourcePixels,
+            extent: RegionExtent {
+                x: 0,
+                y: 0,
+                width: 6000,
+                height: 4000,
+            },
+            provenance: RegionProvenance {
+                producer: producer.into(),
+                revision: "stable-v9".into(),
+                schema_version: 9,
+            },
+            state: RegionState::Empty,
+            parents: vec![parent],
+        }
+    }
+
+    #[test]
+    fn engine_publication_gate_rejects_same_path_replacement_source_key() {
+        let identity = EngineSourceIdentity {
+            absolute_path: "/photos/a.jpg".into(),
+            source_key: "a1".into(),
+        };
+        assert!(engine_source_matches(
+            Some(&identity),
+            "/photos/a.jpg",
+            "a1"
+        ));
+        assert!(!engine_source_matches(
+            Some(&identity),
+            "/photos/a.jpg",
+            "a2"
+        ));
+        assert!(!engine_source_matches(
+            Some(&identity),
+            "/photos/b.jpg",
+            "a1"
+        ));
+    }
+
+    #[test]
+    fn project_context_wins_over_derived_sidecar_context() {
+        assert_eq!(
+            preferred_hydrated_context(Some(context("project")), Some(context("sidecar")))
+                .unwrap()
+                .model,
+            "project"
+        );
+        assert_eq!(
+            preferred_hydrated_context(None, Some(context("sidecar")))
+                .unwrap()
+                .model,
+            "sidecar"
+        );
+    }
+
+    #[test]
+    fn completion_payload_is_parameter_only() {
+        let value = serde_json::to_value(AnalysisCompletedPayload {
+            index: 3,
+            photo_path: "relative/a.jpg".into(),
+            source_key: "source-a".into(),
+            revision: 7,
+            ai: context("fixture"),
+        })
+        .unwrap();
+        let keys = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["ai", "index", "photoPath", "revision", "sourceKey"]);
+        let json = value.to_string();
+        assert!(!json.contains("rgba"));
+        assert!(!json.contains("pixels"));
+        assert!(!json.contains("mask"));
+    }
+
+    #[test]
+    fn bilinear_proxy_covers_source_endpoints_and_blends_interior() {
+        let mut pixels_f16 = Vec::with_capacity(1025 * 8);
+        for x in 0..1025u32 {
+            let red = if x == 513 { 1.0 } else { 0.0 };
+            for value in [red, 0.0, 0.0, 1.0] {
+                pixels_f16.extend_from_slice(&half::f16::from_f32(value).to_le_bytes());
+            }
+        }
+        let decoded = pm_engine::DecodedImage {
+            width: 1025,
+            height: 1,
+            pixels_f16,
+            format: "fixture".into(),
+            exif: Default::default(),
+        };
+        let proxy = analysis_proxy(&decoded).unwrap();
+        assert_eq!(proxy.dimensions(), (1024, 1));
+        assert_eq!(proxy.get_pixel(0, 0)[0], 0);
+        assert_eq!(proxy.get_pixel(1023, 0)[0], 0);
+        assert!((120..=136).contains(&proxy.get_pixel(512, 0)[0]));
+    }
+
+    #[test]
+    fn proxy_transform_uses_independent_endpoint_aligned_axes() {
+        let transform = ProxyTransform::new(6000, 4000, 1024, 683);
+        assert!((transform.source_x(1023.0) - 5999.0).abs() < 0.001);
+        assert!((transform.source_y(682.0) - 3999.0).abs() < 0.001);
+        assert_ne!(transform.scale_x, transform.scale_y);
+
+        let mut bbox = [0.0, 0.0, 1023.0, 682.0];
+        transform_bbox(
+            &mut bbox,
+            |value| transform.source_x(value),
+            |value| transform.source_y(value),
+        );
+        assert_eq!(bbox, [0.0, 0.0, 5999.0, 3999.0]);
+        transform_bbox(
+            &mut bbox,
+            |value| transform.proxy_x(value),
+            |value| transform.proxy_y(value),
+        );
+        for (actual, expected) in bbox.into_iter().zip([0.0, 0.0, 1023.0, 682.0]) {
+            assert!((actual - expected).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn refreshed_graph_preserves_custom_identity_relations_and_provenance() {
+        let base = masks();
+        let mut canonical = describe_regions(&base);
+        let face_custom = custom_node(100, RegionKind::FaceSkin, RegionId(1), "custom-face");
+        let body_custom = custom_node(101, RegionKind::BodySkin, RegionId(10), "custom-body");
+        canonical.nodes.push(face_custom.clone());
+        canonical.nodes.push(body_custom.clone());
+        canonical.validate().unwrap();
+
+        let face_merged =
+            merge_refreshed_graph(canonical.clone(), describe_regions(&base), true, false).unwrap();
+        assert_eq!(
+            face_merged.nodes.iter().find(|n| n.id == RegionId(100)),
+            Some(&face_custom)
+        );
+        assert_eq!(
+            face_merged.nodes.iter().find(|n| n.id == RegionId(101)),
+            Some(&body_custom)
+        );
+
+        let body_merged =
+            merge_refreshed_graph(canonical, describe_regions(&base), false, true).unwrap();
+        assert_eq!(
+            body_merged.nodes.iter().find(|n| n.id == RegionId(100)),
+            Some(&face_custom)
+        );
+        assert_eq!(
+            body_merged.nodes.iter().find(|n| n.id == RegionId(101)),
+            Some(&body_custom)
+        );
+    }
+
+    #[test]
+    fn invalid_partial_merge_is_explicit_instead_of_falling_back() {
+        let base = masks();
+        let mut canonical = describe_regions(&base);
+        canonical.nodes.push(custom_node(
+            200,
+            RegionKind::FaceSkin,
+            RegionId(2),
+            "custom-dependent",
+        ));
+        let refreshed = RuntimeMasks::from_analysis_with_source(
+            6000,
+            4000,
+            2,
+            1,
+            None,
+            RegionState::Empty,
+            Some(vec![1; 8]),
+            RegionState::Empty,
+            1,
+            [-1; 4],
+        );
+        assert!(
+            merge_refreshed_graph(canonical, describe_regions(&refreshed), true, false).is_err()
+        );
+    }
+
+    #[test]
+    fn relative_library_identity_does_not_split_runtime_store_key() {
+        let file = tempfile::Builder::new()
+            .prefix("pm-relative-")
+            .suffix(".jpg")
+            .tempfile_in(".")
+            .unwrap();
+        let name = file.path().file_name().unwrap().to_string_lossy();
+        let original = format!("./{name}");
+        let absolute = absolute_photo_path_string(&original).unwrap();
+        assert_ne!(original, absolute);
+        let mut store = crate::core::regions::RuntimeRegionStore::default();
+        store
+            .insert(original.clone(), RuntimeMasks::disabled())
+            .unwrap();
+        assert!(store.get(&original).is_some());
+        assert!(store.get(&absolute).is_none());
+    }
 }
 
 #[cfg(test)]

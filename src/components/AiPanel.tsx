@@ -1,5 +1,8 @@
+import { useState } from "react";
 import { useStore } from "../store";
 import { deleteFace } from "../api/ipc";
+
+const pendingFaceMutationPaths = new Set<string>();
 
 /** AI 精修面板：目标选择（所有人 / 单人，像素蛋糕语义）+ 人脸管理。 */
 export default function AiPanel() {
@@ -8,6 +11,7 @@ export default function AiPanel() {
   const setActiveFace = useStore((s) => s.setActiveFace);
   const currentIndex = useStore((s) => s.currentIndex);
   const photoPath = useStore((s) => s.photos[s.currentIndex]?.path);
+  const [deleting, setDeleting] = useState(false);
 
   if (!ai) {
     return <div className="text-[11px] text-[var(--text-3)]">分析中或无可用模型…</div>;
@@ -17,12 +21,36 @@ export default function AiPanel() {
   }
 
   const onDelete = async (i: number) => {
-    if (!photoPath) return;
-    await deleteFace(currentIndex, i, photoPath);
-    const faces = ai.faces.filter((_, j) => j !== i);
-    useStore.getState().setAI({ ...ai, faces });
-    if (activeFace === i) setActiveFace(-1);
-    else if (activeFace > i) setActiveFace(activeFace - 1);
+    if (!photoPath || pendingFaceMutationPaths.has(photoPath)) return;
+    pendingFaceMutationPaths.add(photoPath);
+    setDeleting(true);
+    const state = useStore.getState();
+    const previousRevision = state.beginRegionMutation();
+    try {
+      const revision = await deleteFace(
+        currentIndex,
+        i,
+        photoPath,
+        previousRevision,
+      );
+      useStore.getState().setRegionRevision(revision);
+      const faces = ai.faces.filter((_, j) => j !== i);
+      useStore.getState().setAI({ ...ai, faces });
+      if (activeFace === i) setActiveFace(-1);
+      else if (activeFace > i) setActiveFace(activeFace - 1);
+    } catch (error) {
+      const current = useStore.getState();
+      if (
+        current.photos[current.currentIndex]?.path === photoPath &&
+        current.regionRevision === previousRevision + 1
+      ) {
+        current.setRegionRevision(previousRevision);
+      }
+      console.error("delete face failed", error);
+    } finally {
+      pendingFaceMutationPaths.delete(photoPath);
+      setDeleting(false);
+    }
   };
 
   const chip = (active: boolean) =>
@@ -46,8 +74,9 @@ export default function AiPanel() {
             </button>
             <button
               title="删除该人脸"
+              disabled={deleting}
               onClick={() => onDelete(i)}
-              className="absolute -right-1.5 -top-1.5 hidden h-4 w-4 place-items-center rounded-full bg-red-500/90 text-[9px] text-white group-hover:grid"
+              className="absolute -right-1.5 -top-1.5 hidden h-4 w-4 place-items-center rounded-full bg-red-500/90 text-[9px] text-white group-hover:grid disabled:cursor-not-allowed disabled:opacity-40"
             >
               ×
             </button>

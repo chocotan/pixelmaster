@@ -1,4 +1,8 @@
-use crate::core::regions::{describe_regions, validate_runtime_masks, RuntimeMasks};
+#[cfg(test)]
+use crate::core::regions::describe_regions;
+use crate::core::regions::{
+    validate_region_graph, validate_runtime_masks, RuntimeMasks, LEGACY_RUNTIME_PRODUCER,
+};
 use anyhow::{Context, Result};
 use pm_domain::{
     RegionGraph, RegionKind, RegionState, SourceFingerprint, SOURCE_FINGERPRINT_SCHEMA_VERSION,
@@ -10,7 +14,7 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const REGION_MANIFEST_SCHEMA_VERSION: u32 = 1;
+const REGION_MANIFEST_SCHEMA_VERSION: u32 = 2;
 const ZSTD_LEVEL: i32 = 3;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -19,6 +23,83 @@ pub struct SourceFingerprintRevisions<'a> {
     pub decoder_revision: &'a str,
     pub profile_revision: &'a str,
     pub crop_revision: &'a str,
+}
+
+pub struct ImmutableSourceSnapshot {
+    file: tempfile::NamedTempFile,
+    pub fingerprint: SourceFingerprint,
+}
+
+impl ImmutableSourceSnapshot {
+    pub fn path(&self) -> &Path {
+        self.file.path()
+    }
+}
+
+/// Copy one source into an immutable private snapshot while computing its fingerprint. Decoding
+/// the returned path therefore consumes exactly the bytes named by `fingerprint`, even if the
+/// original path is atomically replaced during analysis.
+pub fn snapshot_source(
+    path: impl AsRef<Path>,
+    revisions: SourceFingerprintRevisions<'_>,
+) -> Result<ImmutableSourceSnapshot> {
+    let path = path.as_ref();
+    let suffix = path
+        .extension()
+        .map(|extension| format!(".{}", extension.to_string_lossy()))
+        .unwrap_or_else(|| ".img".into());
+    let mut snapshot = tempfile::Builder::new()
+        .prefix("pixelmaster-region-source-")
+        .suffix(&suffix)
+        .tempfile()
+        .context("创建区域分析源快照失败")?;
+    let mut source =
+        File::open(path).with_context(|| format!("打开源文件失败: {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut byte_len = 0u64;
+    let mut chunk = [0u8; 1024 * 1024];
+    loop {
+        let count = source
+            .read(&mut chunk)
+            .with_context(|| format!("读取源文件失败: {}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        snapshot
+            .write_all(&chunk[..count])
+            .context("写入区域分析源快照失败")?;
+        hasher.update(&chunk[..count]);
+        byte_len = byte_len
+            .checked_add(count as u64)
+            .context("源文件长度溢出")?;
+    }
+    snapshot.flush().context("刷新区域分析源快照失败")?;
+    snapshot
+        .as_file()
+        .sync_all()
+        .context("同步区域分析源快照失败")?;
+    let mut orientation_reader =
+        BufReader::new(snapshot.reopen().context("重新打开区域分析源快照失败")?);
+    let orientation = pm_engine::read_source_orientation(&mut orientation_reader);
+    let fingerprint = SourceFingerprint {
+        schema_version: SOURCE_FINGERPRINT_SCHEMA_VERSION,
+        content_sha256: format!("{:x}", hasher.finalize()),
+        byte_len,
+        orientation,
+        decoder_route: pm_engine::source_decoder_route(path).into(),
+        decoder_revision: revisions.decoder_revision.into(),
+        profile_revision: revisions.profile_revision.into(),
+        crop_revision: revisions.crop_revision.into(),
+    };
+    fingerprint.validate()?;
+    anyhow::ensure!(
+        pm_engine::source_decoder_route(snapshot.path()) == fingerprint.decoder_route,
+        "源快照扩展名改变了解码路由"
+    );
+    Ok(ImmutableSourceSnapshot {
+        file: snapshot,
+        fingerprint,
+    })
 }
 
 /// Compute content identity from one opened file stream. The scheduler can call
@@ -187,6 +268,23 @@ impl RegionRepository {
         Self { root: root.into() }
     }
 
+    pub fn open_global(home_dir: impl AsRef<Path>) -> Result<Self> {
+        let home_dir = home_dir.as_ref();
+        anyhow::ensure!(
+            home_dir.is_absolute(),
+            "PixelMaster home 目录必须是绝对路径"
+        );
+        let root = home_dir
+            .join("PixelMaster")
+            .join(".cache")
+            .join("regions-v1");
+        fs::create_dir_all(root.join("manifests"))
+            .with_context(|| format!("创建全局区域仓库失败: {}", root.display()))?;
+        fs::create_dir_all(root.join("objects"))
+            .with_context(|| format!("创建全局区域仓库失败: {}", root.display()))?;
+        Ok(Self::new(root))
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -207,7 +305,7 @@ impl RegionRepository {
         commit.dependencies.validate()?;
         validate_runtime_masks(commit.masks).map_err(anyhow::Error::msg)?;
         validate_geometry_payload(&commit.geometry_state, commit.ai_context)?;
-        commit.graph.validate()?;
+        validate_region_graph(commit.graph, commit.masks).map_err(anyhow::Error::msg)?;
         let (face, face_object) = encode_mask_artifact(
             &commit.masks.face_state,
             commit.masks.face_rgba.as_deref(),
@@ -221,6 +319,8 @@ impl RegionRepository {
         let manifest = StoredManifest {
             schema_version: REGION_MANIFEST_SCHEMA_VERSION,
             source: commit.source.clone(),
+            source_width: commit.masks.source_width,
+            source_height: commit.masks.source_height,
             width: commit.masks.width,
             height: commit.masks.height,
             body_mode: commit.masks.body_mode,
@@ -356,6 +456,8 @@ impl RegionRepository {
 
         let body_has_payload = body.payload.is_some();
         let masks = RuntimeMasks {
+            source_width: manifest.source_width,
+            source_height: manifest.source_height,
             width: manifest.width,
             height: manifest.height,
             face_rgba: face.payload,
@@ -374,7 +476,9 @@ impl RegionRepository {
             },
         };
         // This is intentionally the same validation gate used before runtime publication.
-        if validate_runtime_masks(&masks).is_err() {
+        if validate_runtime_masks(&masks).is_err()
+            || validate_region_graph(&manifest.region_graph, &masks).is_err()
+        {
             return RegionLoadOutcome::Miss {
                 reason: RepositoryMissReason::InvalidManifest,
             };
@@ -387,7 +491,7 @@ impl RegionRepository {
         if body.overridden {
             override_graph_state(&mut graph, RegionArtifact::Body, &body.state);
         }
-        if graph.validate().is_err() {
+        if validate_region_graph(&graph, &masks).is_err() {
             return RegionLoadOutcome::Miss {
                 reason: RepositoryMissReason::InvalidManifest,
             };
@@ -515,6 +619,8 @@ impl RegionRepository {
 struct StoredManifest {
     schema_version: u32,
     source: SourceFingerprint,
+    source_width: u32,
+    source_height: u32,
     width: u32,
     height: u32,
     body_mode: u8,
@@ -613,6 +719,9 @@ fn validate_geometry_payload(
 
 fn override_graph_state(graph: &mut RegionGraph, artifact: RegionArtifact, state: &RegionState) {
     for node in &mut graph.nodes {
+        if node.provenance.producer != LEGACY_RUNTIME_PRODUCER {
+            continue;
+        }
         let matches = match artifact {
             RegionArtifact::Geometry => false,
             RegionArtifact::Face => node.kind != RegionKind::BodySkin,
@@ -781,6 +890,36 @@ mod tests {
     }
 
     #[test]
+    fn immutable_source_snapshot_keeps_fingerprint_and_decode_bytes_together() {
+        let temp = TempDir::new().unwrap();
+        let source_path = temp.path().join("source.jpg");
+        fs::write(&source_path, b"source-version-A").unwrap();
+        let snapshot = snapshot_source(&source_path, revisions()).unwrap();
+        assert_eq!(fs::read(snapshot.path()).unwrap(), b"source-version-A");
+        assert_eq!(snapshot.fingerprint.byte_len, 16);
+
+        fs::write(&source_path, b"source-version-B").unwrap();
+        assert_eq!(fs::read(snapshot.path()).unwrap(), b"source-version-A");
+        assert_ne!(
+            recompute_source_fingerprint(&source_path, revisions()).unwrap(),
+            snapshot.fingerprint
+        );
+    }
+
+    #[test]
+    fn global_repository_uses_only_the_fixed_home_cache_root() {
+        let temp = TempDir::new().unwrap();
+        let repository = RegionRepository::open_global(temp.path()).unwrap();
+        assert_eq!(
+            repository.root(),
+            temp.path().join("PixelMaster/.cache/regions-v1")
+        );
+        assert!(repository.root().join("manifests").is_dir());
+        assert!(repository.root().join("objects").is_dir());
+        assert!(RegionRepository::open_global("relative-home").is_err());
+    }
+
+    #[test]
     fn commit_and_load_roundtrip_preserves_ready_zero_empty_context_and_graph() {
         let temp = TempDir::new().unwrap();
         let repository = RegionRepository::new(temp.path().join("cache"));
@@ -823,10 +962,126 @@ mod tests {
 
         let manifest_json =
             fs::read_to_string(repository.manifest_path(&source.cache_key())).unwrap();
-        assert!(manifest_json.contains("\"schemaVersion\": 1"));
+        assert!(manifest_json.contains("\"schemaVersion\": 2"));
+        assert!(manifest_json.contains("\"sourceWidth\": 2"));
+        assert!(manifest_json.contains("\"sourceHeight\": 1"));
         assert!(!manifest_json.contains("faceRgba"));
         assert!(!manifest_json.contains("bodyRgba"));
         assert!(!manifest_json.contains("[0,0,0,0,0,0,0,0]"));
+    }
+
+    #[test]
+    fn manifest_v2_roundtrip_preserves_source_extent_separate_from_proxy() {
+        let temp = TempDir::new().unwrap();
+        let repository = RegionRepository::new(temp.path().join("cache"));
+        let source = fingerprint(&temp);
+        let dependencies = dependencies();
+        let context = context();
+        let masks = RuntimeMasks::from_analysis_with_source(
+            6000,
+            4000,
+            1024,
+            683,
+            None,
+            RegionState::Empty,
+            None,
+            RegionState::Empty,
+            0,
+            [-1; 4],
+        );
+        commit_fixture(
+            &repository,
+            &source,
+            &dependencies,
+            RegionState::Empty,
+            Some(&context),
+            &masks,
+        );
+        let RegionLoadOutcome::Hit(snapshot) = repository.load(&source, &dependencies) else {
+            panic!("v2 source extent should roundtrip");
+        };
+        assert_eq!(snapshot.masks.source_width, 6000);
+        assert_eq!(snapshot.masks.source_height, 4000);
+        assert_eq!((snapshot.masks.width, snapshot.masks.height), (1024, 683));
+        assert!(snapshot
+            .graph
+            .nodes
+            .iter()
+            .all(|node| { node.extent.width == 6000 && node.extent.height == 4000 }));
+    }
+
+    #[test]
+    fn pre_v2_manifest_without_source_extent_is_a_safe_miss() {
+        let temp = TempDir::new().unwrap();
+        let repository = RegionRepository::new(temp.path().join("cache"));
+        let source = fingerprint(&temp);
+        let dependencies = dependencies();
+        let context = context();
+        let masks = masks(None, None, 0);
+        commit_fixture(
+            &repository,
+            &source,
+            &dependencies,
+            RegionState::Empty,
+            Some(&context),
+            &masks,
+        );
+        let path = repository.manifest_path(&source.cache_key());
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.insert("schemaVersion".into(), 1.into());
+        object.remove("sourceWidth");
+        object.remove("sourceHeight");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(
+            repository.load(&source, &dependencies),
+            RegionLoadOutcome::Miss {
+                reason: RepositoryMissReason::InvalidManifest
+            }
+        ));
+    }
+
+    #[test]
+    fn project_reopen_hydrates_the_single_runtime_store_without_rederiving_graph() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("cache");
+        let source = fingerprint(&temp);
+        let dependencies = dependencies();
+        let context = context();
+        let masks = masks(Some(vec![1; 8]), Some(vec![2; 8]), 1);
+        let mut graph = describe_regions(&masks);
+        graph.nodes[0].provenance.revision = "persisted-canonical-v9".into();
+        RegionRepository::new(&root)
+            .commit(&RegionRepositoryCommit {
+                source: &source,
+                dependencies: &dependencies,
+                geometry_state: RegionState::Ready {
+                    coverage: CoverageSummary::Unknown,
+                },
+                ai_context: Some(&context),
+                graph: &graph,
+                masks: &masks,
+            })
+            .unwrap();
+
+        let reopened = RegionRepository::new(&root);
+        let RegionLoadOutcome::Hit(snapshot) = reopened.load(&source, &dependencies) else {
+            panic!("reopened project should hit persistent regions");
+        };
+        let mut runtime = crate::core::regions::RuntimeRegionStore::default();
+        let hydrated = runtime
+            .hydrate_persisted(
+                "/moved/photo.jpg".into(),
+                Some(snapshot.source_key),
+                snapshot.masks,
+                snapshot.graph,
+            )
+            .unwrap();
+        assert_eq!(hydrated.graph.as_ref(), &graph);
+        assert!(runtime
+            .get_for_source("/moved/photo.jpg", &source.cache_key())
+            .is_some());
     }
 
     #[test]
@@ -1111,6 +1366,8 @@ mod tests {
         let dependencies = dependencies();
         let context = context();
         let invalid = RuntimeMasks {
+            source_width: 2,
+            source_height: 1,
             width: 2,
             height: 1,
             face_rgba: Some(vec![1; 7]),

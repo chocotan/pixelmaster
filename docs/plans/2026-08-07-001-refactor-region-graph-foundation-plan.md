@@ -322,7 +322,11 @@ flowchart TB
 **Verification:**
 - 所有 RuntimeMasks 缓存与上传从单一 RegionStore/adapter 进入 Engine；前端和 Engine 公共 API 无变化，现有 GPU selftest 保持全绿。
 
-- [ ] U4. **实现内容寻址 sidecar 与后台分析调度**
+- [x] U4. **实现内容寻址 sidecar 与后台分析调度**
+
+**Implementation record（2026-08-07，主线程验收完成）：** 全局仓库固定为 `~/PixelMaster/.cache/regions-v1`；SourceFingerprint 包含内容 SHA-256、orientation、decoder route/revision、profile 与 crop revision。选图和预取先复制私有不可变源快照，在复制时计算 fingerprint，decode 只读取该快照，发布前再复核原路径，关闭 hash/decode TOCTOU。sidecar 使用 zstd level 3 content-addressed RGBA objects、manifest-last 原子提交和逐 artifact dependency digest；manifest v2 分离完整 `SourcePixels` extent 与 proxy texture extent。`RuntimeRegionStore` 仍是唯一 128 MiB 像素 MRU/LRU，entry 同时拥有 canonical RegionGraph，持久 graph 原样 hydration；局部刷新只替换 legacy producer 节点，不删除未来 identity producer。ORT 已迁移到独立 immutable RGB proxy、单 worker、有界 32-job `Current > Neighbor > Demand > Background` 队列；generation/cancellation、absolute path、source key、Engine source identity、selection lock 和 mutation revision 共同约束发布。后台完成事件只携带 AIContext/identity 参数，Engine faces/masks 由 Rust 单一发布，前端经 source key + revision 二次确认后更新 UI。
+
+**Acceptance record：** `pixelmaster` 56/56、`pm-domain` 9/9、`pm-ai` 21/21、`pm-engine` 2/2、workspace check、前端 production build、定向 rustfmt、diff check 和 release GPU selftest 全部通过。真实 `/tmp/ref.jpg` cache-miss 在约 5.1s 完成 1 face/1 person 并写入 1 manifest + 2 zstd objects；同 HOME 重开无任何 pose/body/AI 推理日志；同 bytes 移动到 `/tmp/pm-u4-moved.jpg` 后仍为 1 个 manifest 且零重复推理。500/1000 job 确定性调度测试中队列深度上限均为 32，Current 会淘汰低优先级任务，generation/seed 元数据在完成、取消和淘汰后归零。
 
 **Goal:** 持久化 RegionGraph/RegionArtifact，并在批量导入后按优先级异步分析而不阻塞图库。
 
@@ -521,11 +525,11 @@ flowchart TB
 
 - 执行 U1–U3；直接用户收益为 0，价值是降低后续错人、重复推理和区域扩展风险。
 - 完成后做 stop/go：如果 adapter 未收口所有上传、出现视觉差异或维护面明显增加，停止并回退，不进入后续平台化。
-- **Stop/go（2026-08-07）：GO。** face/body 上传已全部收口到单一 adapter，旧 `mask_cache` 已由唯一 RegionStore 替换，64 项 release GPU selftest 无视觉回归，correctness/architecture 复审无 blocker。U4/U5 仍需按可量化指标单独排期；U6–U8 继续保持功能或性能需求触发。
+- **Stop/go（2026-08-07）：GO。** face/body 上传已全部收口到单一 adapter，旧 `mask_cache` 已由唯一 RegionStore 替换，release GPU selftest 无视觉回归，correctness/architecture 复审无 blocker。U4 已通过真实 cache miss、重开和移动复用验收；U5 进入下一独立提交，U6–U8 继续保持功能或性能需求触发。
 
 ### Phase B：可量化用户收益
 
-- U4 以工程重开可编辑时间、区域缓存命中率、邻近照片预就绪率和重复推理减少量验收。
+- U4 已以工程重开零重复推理、同内容移动复用、区域缓存对象数量和 500/1000 job 有界队列验收；更大真实图库的 p50/p95 与邻近预就绪率继续作为运行指标记录。
 - U5 以多人样本集错人应用次数为 0 验收。
 - U4/U5 后重新评估 M3 批量参数同步和 1000 张批量导出；它们优先于无具体功能消费者的 U6–U8。
 
@@ -543,8 +547,8 @@ flowchart TB
 |---|---|---|---|
 | stable ID 错配人物 | 中 | 高 | U5 一一匹配、歧义新建 ID、多人重排测试 |
 | GPU ABI/offset 漂移 | 中 | 高 | U1 布局断言、named constants、真实像素门禁 |
-| shadow descriptor 与 legacy payload 漂移 | 中 | 高 | U3 使用同一 RegionStore 和 Arc payload、descriptor 按需派生、单点 adapter 上传 |
-| path identity 与 content identity 混用 | 高 | 中 | U3 明确 path 仅为现有 runtime key；U4 一次性迁移到 fingerprint，不建立第二套缓存 |
+| canonical graph 与 legacy payload 漂移 | 中 | 高 | Store entry 共同拥有 graph 与 Arc payload、manifest hydration 原样恢复、单点 adapter 上传 |
+| path identity 与 content identity 混用 | 低 | 中 | runtime path 仅用于当前会话定位；持久仓库按 SourceFingerprint 寻址并用不可变 source snapshot 关闭 decode TOCTOU |
 | soft fields 显存/磁盘放大 | 中 | 中 | ROI-local fields、R8、边缘 patch、预算 LRU 和 micro-benchmark |
 | 后台分析污染当前 Engine | 中 | 高 | 独立 proxy、source revision/generation 条件发布 |
 | 工程 schema 漂移 | 中 | 中 | 显式版本、v1 fixture、原子 sidecar manifest |

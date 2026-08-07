@@ -201,6 +201,8 @@ export interface SelectResult {
   params: RenderParams;
   /** 0=master(RGB) 1=R 2=G 3=B */
   curves: CurvePoints[];
+  sourceKey: string;
+  regionRevision: number;
   ai: AIContext | null;
 }
 

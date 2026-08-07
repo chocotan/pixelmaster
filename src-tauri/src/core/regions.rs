@@ -6,10 +6,16 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub const REGION_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const LEGACY_RUNTIME_PRODUCER: &str = "legacy-runtime-masks";
+pub(crate) const LEGACY_RUNTIME_REVISION: &str = "face-rgba-body-slots-v1";
 const MAX_LEGACY_FACES: i32 = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeMasks {
+    /// Full decoded source extent used by SourcePixels region geometry.
+    pub source_width: u32,
+    pub source_height: u32,
+    /// Proxy texture extent used for GPU upload and RGBA byte validation.
     pub width: u32,
     pub height: u32,
     pub face_rgba: Option<Vec<u8>>,
@@ -32,6 +38,32 @@ impl RuntimeMasks {
         body_mode: u8,
         body_slot_face_indices: [i32; 4],
     ) -> Self {
+        Self::from_analysis_with_source(
+            width,
+            height,
+            width,
+            height,
+            face_rgba,
+            face_absent_state,
+            body_rgba,
+            body_absent_state,
+            body_mode,
+            body_slot_face_indices,
+        )
+    }
+
+    pub fn from_analysis_with_source(
+        source_width: u32,
+        source_height: u32,
+        width: u32,
+        height: u32,
+        face_rgba: Option<Vec<u8>>,
+        face_absent_state: RegionState,
+        body_rgba: Option<Vec<u8>>,
+        body_absent_state: RegionState,
+        body_mode: u8,
+        body_slot_face_indices: [i32; 4],
+    ) -> Self {
         let face_state = face_rgba
             .as_deref()
             .map(coverage_state)
@@ -41,6 +73,8 @@ impl RuntimeMasks {
             .map(coverage_state)
             .unwrap_or(body_absent_state);
         Self {
+            source_width,
+            source_height,
             width,
             height,
             face_rgba,
@@ -54,6 +88,8 @@ impl RuntimeMasks {
 
     pub fn disabled() -> Self {
         Self {
+            source_width: 1,
+            source_height: 1,
             width: 1,
             height: 1,
             face_rgba: None,
@@ -86,7 +122,7 @@ fn coverage_state(bytes: &[u8]) -> RegionState {
 
 #[derive(Debug)]
 pub struct RuntimeRegionStore {
-    entries: VecDeque<(String, Arc<RuntimeMasks>)>,
+    entries: VecDeque<(String, RuntimeRegionSnapshot)>,
     budget_bytes: usize,
 }
 
@@ -105,11 +141,32 @@ impl RuntimeRegionStore {
     }
 
     pub fn get(&mut self, path: &str) -> Option<Arc<RuntimeMasks>> {
-        let position = self.entries.iter().position(|(key, _)| key == path)?;
+        self.promote(path, None).map(|snapshot| snapshot.masks)
+    }
+
+    pub fn get_for_source(
+        &mut self,
+        path: &str,
+        source_key: &str,
+    ) -> Option<RuntimeRegionSnapshot> {
+        self.promote(path, Some(source_key))
+    }
+
+    fn promote(
+        &mut self,
+        path: &str,
+        required_source_key: Option<&str>,
+    ) -> Option<RuntimeRegionSnapshot> {
+        let position = self.entries.iter().position(|(key, snapshot)| {
+            key == path
+                && required_source_key.map_or(true, |required| {
+                    snapshot.source_key.as_deref() == Some(required)
+                })
+        })?;
         let entry = self.entries.remove(position)?;
-        let masks = entry.1.clone();
+        let snapshot = entry.1.clone();
         self.entries.push_back(entry);
-        Some(masks)
+        Some(snapshot)
     }
 
     pub fn insert(
@@ -117,16 +174,42 @@ impl RuntimeRegionStore {
         path: String,
         masks: RuntimeMasks,
     ) -> Result<Arc<RuntimeMasks>, String> {
+        let graph = describe_regions(&masks);
+        self.hydrate(path, masks, graph)
+            .map(|snapshot| snapshot.masks)
+    }
+
+    pub fn hydrate(
+        &mut self,
+        path: String,
+        masks: RuntimeMasks,
+        graph: RegionGraph,
+    ) -> Result<RuntimeRegionSnapshot, String> {
+        self.hydrate_persisted(path, None, masks, graph)
+    }
+
+    pub fn hydrate_persisted(
+        &mut self,
+        path: String,
+        source_key: impl Into<Option<String>>,
+        masks: RuntimeMasks,
+        graph: RegionGraph,
+    ) -> Result<RuntimeRegionSnapshot, String> {
         validate_runtime_masks(&masks)?;
+        validate_region_graph(&graph, &masks)?;
         if let Some(position) = self.entries.iter().position(|(key, _)| key == &path) {
             self.entries.remove(position);
         }
-        let masks = Arc::new(masks);
-        self.entries.push_back((path, masks.clone()));
+        let snapshot = RuntimeRegionSnapshot {
+            source_key: source_key.into(),
+            masks: Arc::new(masks),
+            graph: Arc::new(graph),
+        };
+        self.entries.push_back((path, snapshot.clone()));
         while self.entries.len() > 1 && self.total_bytes() > self.budget_bytes {
             self.entries.pop_front();
         }
-        Ok(masks)
+        Ok(snapshot)
     }
 
     pub fn remap_deleted_face(
@@ -136,7 +219,7 @@ impl RuntimeRegionStore {
     ) -> Option<Arc<RuntimeMasks>> {
         let position = self.entries.iter().position(|(key, _)| key == path)?;
         let mut entry = self.entries.remove(position)?;
-        let masks = Arc::make_mut(&mut entry.1);
+        let masks = Arc::make_mut(&mut entry.1.masks);
         for face_index in &mut masks.body_slot_face_indices {
             if *face_index == deleted_face as i32 {
                 *face_index = -1;
@@ -144,19 +227,41 @@ impl RuntimeRegionStore {
                 *face_index -= 1;
             }
         }
-        let updated = entry.1.clone();
+        let active_body_ids = masks
+            .body_slot_face_indices
+            .iter()
+            .enumerate()
+            .filter(|(_, face_index)| **face_index >= 0)
+            .map(|(slot, _)| RegionId(20 + slot as u64))
+            .collect::<std::collections::HashSet<_>>();
+        let graph = Arc::make_mut(&mut entry.1.graph);
+        graph.nodes.retain(|node| {
+            !(matches!(node.kind, RegionKind::BodySkin)
+                && (20..24).contains(&node.id.0)
+                && !active_body_ids.contains(&node.id))
+        });
+        let retained = graph
+            .nodes
+            .iter()
+            .map(|node| node.id)
+            .collect::<std::collections::HashSet<_>>();
+        for node in &mut graph.nodes {
+            node.parents.retain(|parent| retained.contains(parent));
+        }
+        let updated = entry.1.masks.clone();
         self.entries.push_back(entry);
         Some(updated)
     }
 
     pub fn snapshot(&mut self, path: &str) -> Option<RuntimeRegionSnapshot> {
-        let masks = self.get(path)?;
-        let graph = describe_regions(&masks);
-        Some(RuntimeRegionSnapshot { masks, graph })
+        self.promote(path, None)
     }
 
     fn total_bytes(&self) -> usize {
-        self.entries.iter().map(|(_, masks)| masks.byte_len()).sum()
+        self.entries
+            .iter()
+            .map(|(_, snapshot)| snapshot.masks.byte_len())
+            .sum()
     }
 
     #[cfg(test)]
@@ -167,8 +272,9 @@ impl RuntimeRegionStore {
 
 #[derive(Debug, Clone)]
 pub struct RuntimeRegionSnapshot {
+    pub source_key: Option<String>,
     pub masks: Arc<RuntimeMasks>,
-    pub graph: RegionGraph,
+    pub graph: Arc<RegionGraph>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,12 +533,12 @@ fn region_node(
         extent: RegionExtent {
             x: 0,
             y: 0,
-            width: masks.width,
-            height: masks.height,
+            width: masks.source_width,
+            height: masks.source_height,
         },
         provenance: RegionProvenance {
-            producer: "legacy-runtime-masks".into(),
-            revision: "face-rgba-body-slots-v1".into(),
+            producer: LEGACY_RUNTIME_PRODUCER.into(),
+            revision: LEGACY_RUNTIME_REVISION.into(),
             schema_version: 1,
         },
         state,
@@ -504,7 +610,42 @@ pub fn publish_runtime_masks(
     Ok(())
 }
 
+pub(crate) fn validate_region_graph(
+    graph: &RegionGraph,
+    masks: &RuntimeMasks,
+) -> Result<(), String> {
+    graph.validate().map_err(|error| error.to_string())?;
+    for node in &graph.nodes {
+        if node.extent.width == 0 || node.extent.height == 0 {
+            return Err(format!("区域 {} 的 SourcePixels extent 为空", node.id.0));
+        }
+        let right = node
+            .extent
+            .x
+            .checked_add(node.extent.width)
+            .ok_or_else(|| format!("区域 {} 的 SourcePixels x extent 溢出", node.id.0))?;
+        let bottom = node
+            .extent
+            .y
+            .checked_add(node.extent.height)
+            .ok_or_else(|| format!("区域 {} 的 SourcePixels y extent 溢出", node.id.0))?;
+        if right > masks.source_width || bottom > masks.source_height {
+            return Err(format!(
+                "区域 {} 的 SourcePixels extent 超出源图边界",
+                node.id.0
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
+    if masks.source_width == 0 || masks.source_height == 0 {
+        return Err("源图区域尺寸必须大于零".into());
+    }
+    if masks.width > masks.source_width || masks.height > masks.source_height {
+        return Err("区域纹理尺寸不能超过 SourcePixels extent".into());
+    }
     if masks.width == 0 || masks.height == 0 {
         return Err("区域纹理尺寸必须大于零".into());
     }
@@ -784,6 +925,38 @@ mod tests {
     }
 
     #[test]
+    fn source_pixel_graph_extent_is_independent_from_proxy_texture_extent() {
+        let masks = RuntimeMasks::from_analysis_with_source(
+            6000,
+            4000,
+            1024,
+            683,
+            Some(vec![0; 1024 * 683 * 4]),
+            RegionState::Empty,
+            None,
+            RegionState::Empty,
+            0,
+            [-1; 4],
+        );
+        validate_runtime_masks(&masks).unwrap();
+        let graph = describe_regions(&masks);
+        assert!(graph.nodes.iter().all(|node| {
+            node.coordinate_space == CoordinateSpace::SourcePixels
+                && node.extent
+                    == RegionExtent {
+                        x: 0,
+                        y: 0,
+                        width: 6000,
+                        height: 4000,
+                    }
+        }));
+
+        let sink = RecordingSink::default();
+        publish_runtime_masks(&sink, &masks).unwrap();
+        assert!(matches!(sink.calls.borrow()[0], Call::Face(1024, 683, _)));
+    }
+
+    #[test]
     fn invalid_bundle_performs_no_sink_calls() {
         let invalid_bundles = [
             RuntimeMasks::from_analysis(
@@ -850,6 +1023,49 @@ mod tests {
             body_incomplete.body_state = state;
             assert!(!body_incomplete.is_completed_cache_hit());
         }
+    }
+
+    #[test]
+    fn hydration_rejects_graph_extent_outside_source_pixels() {
+        let mut store = RuntimeRegionStore::with_budget(64);
+        let masks = RuntimeMasks::from_analysis_with_source(
+            8,
+            6,
+            2,
+            1,
+            Some(vec![1; 8]),
+            RegionState::Empty,
+            None,
+            RegionState::Empty,
+            0,
+            [-1; 4],
+        );
+        let mut graph = describe_regions(&masks);
+        graph.nodes[0].extent.x = 7;
+        graph.nodes[0].extent.width = 2;
+        assert!(store.hydrate("a".into(), masks, graph).is_err());
+        assert!(store.get("a").is_none());
+    }
+
+    #[test]
+    fn persisted_hydration_preserves_canonical_graph_and_source_identity() {
+        let mut store = RuntimeRegionStore::with_budget(64);
+        let masks = masks(Some(vec![1; 8]), None, 0, [-1; 4]);
+        let mut graph = describe_regions(&masks);
+        graph.nodes[0].provenance.revision = "sidecar-canonical-v7".into();
+        let inserted = store
+            .hydrate_persisted(
+                "/photos/a.jpg".into(),
+                Some("source-a".into()),
+                masks,
+                graph.clone(),
+            )
+            .unwrap();
+        assert_eq!(inserted.graph.as_ref(), &graph);
+        assert!(store.get_for_source("/photos/a.jpg", "source-b").is_none());
+        let hydrated = store.get_for_source("/photos/a.jpg", "source-a").unwrap();
+        assert!(Arc::ptr_eq(&inserted.graph, &hydrated.graph));
+        assert_eq!(hydrated.source_key.as_deref(), Some("source-a"));
     }
 
     #[test]

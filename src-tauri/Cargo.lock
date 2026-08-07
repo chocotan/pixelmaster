@@ -2824,6 +2824,7 @@ name = "pixelmaster"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "half",
  "image",
  "pm-ai",
  "pm-domain",
