@@ -12,6 +12,7 @@ struct FaceData {
     eye_r: vec4f,
     mouth: vec4f,
     pad: vec4f,
+    body: vec4f,
 };
 @group(0) @binding(0) var<storage, read> faces: array<FaceData, 8>;
 @group(0) @binding(1) var<storage, read> anchors: array<vec4f, 512>;
@@ -216,7 +217,7 @@ struct Params {
     b7: vec4f,  // mask_enabled, face_slim, face_small, v_face
     b8: vec4f,  // chin_len, chin_sharp, eye_size, eye_dist
     b9: vec4f,  // nose_size, mouth_size, mouth_width, warp_enabled
-    b10: vec4f, // face_bright, face_skin_uniform, body_skin_uniform, body_mask_enabled
+    b10: vec4f, // face_bright, face_skin_uniform, body_skin_uniform, body_mask_mode
     hsl: array<vec4f, 8>, // per hue sector: x=hue shift, y=saturation, z=luminance
 };
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
@@ -234,10 +235,11 @@ struct FaceData {
     eye_r: vec4f,
     mouth: vec4f,  // cx,cy,rx,ry
     pad: vec4f,
+    body: vec4f,  // x=body RGBA slot + 1, 0=unbound
 };
 @group(0) @binding(6) var<storage, read> faces: array<FaceData, 8>;
 @group(0) @binding(7) var mask_tex: texture_2d<f32>; // semantic mask (R=skin G=teeth B=eyes A=lips/hair)
-@group(0) @binding(9) var body_mask_tex: texture_2d<f32>; // SCHP exposed body skin
+@group(0) @binding(9) var body_mask_tex: texture_2d<f32>; // legacy union in R or four person slots in RGBA
 @group(0) @binding(10) var warp_field_tex: texture_2d<f32>; // cached source-uv offset, confidence, valid
 
 struct VsOut {
@@ -548,33 +550,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         }
     }
 
-    // 身体肤色统一：多人“所有人”使用有效脸参考的均值；单人模式在多人图禁用，
-    // 直到 pose/PersonId 能将全局 SCHP mask 可靠关联到具体人物。
+    // 身体肤色统一：legacy 模式保留全局均值与多人单人安全降级；instance
+    // 模式按 RGBA slot 找到绑定脸，只使用该人物的肤色参考。
     if (params.b10.z > 0.01 && params.b10.w > 0.5) {
+        let body_masks = textureSampleLevel(body_mask_tex, src_sampler, uv, 0.0);
         var face_member = 0.0;
-        var face_count = 0.0;
-        var ref_sum = vec3f(0.0);
-        var ref_count = 0.0;
-        for (var i = 0u; i < 8u; i = i + 1u) {
-            let f = faces[i];
-            let bw = f.bbox.z - f.bbox.x;
-            let bh = f.bbox.w - f.bbox.y;
-            if (bw <= 0.001 || bh <= 0.001) { break; }
-            face_count += 1.0;
-            let selected = params.b6c.x < -0.5 || f32(i) == params.b6c.x;
-            if (selected && f.pad.w > 0.5) {
-                ref_sum += f.pad.xyz;
-                ref_count += 1.0;
-            }
-            let center = vec2f((f.bbox.x + f.bbox.z) * 0.5, (f.bbox.y + f.bbox.w) * 0.5);
-            let d = length(vec2f((uv.x - center.x) / (bw * 0.68), (uv.y - center.y) / (bh * 0.78)));
-            face_member = max(face_member, 1.0 - smoothstep(0.88, 1.08, d));
-        }
+        var body_mask = 0.0;
         var body_ref = vec3f(0.72, 0.54, 0.46);
-        if (ref_count > 0.5) { body_ref = ref_sum / ref_count; }
-        let person_scope_ok = params.b6c.x < -0.5 || face_count < 1.5;
-        let bm = textureSampleLevel(body_mask_tex, src_sampler, uv, 0.0).r
-            * (1.0 - face_member) * select(0.0, 1.0, person_scope_ok);
+        if (params.b10.w < 1.5) {
+            var face_count = 0.0;
+            var ref_sum = vec3f(0.0);
+            var ref_count = 0.0;
+            for (var i = 0u; i < 8u; i = i + 1u) {
+                let f = faces[i];
+                let bw = f.bbox.z - f.bbox.x;
+                let bh = f.bbox.w - f.bbox.y;
+                if (bw <= 0.001 || bh <= 0.001) { break; }
+                face_count += 1.0;
+                let selected = params.b6c.x < -0.5 || f32(i) == params.b6c.x;
+                if (selected && f.pad.w > 0.5) {
+                    ref_sum += f.pad.xyz;
+                    ref_count += 1.0;
+                }
+                let center = vec2f((f.bbox.x + f.bbox.z) * 0.5, (f.bbox.y + f.bbox.w) * 0.5);
+                let d = length(vec2f((uv.x - center.x) / (bw * 0.68), (uv.y - center.y) / (bh * 0.78)));
+                face_member = max(face_member, 1.0 - smoothstep(0.88, 1.08, d));
+            }
+            if (ref_count > 0.5) { body_ref = ref_sum / ref_count; }
+            let person_scope_ok = params.b6c.x < -0.5 || face_count < 1.5;
+            body_mask = body_masks.r * select(0.0, 1.0, person_scope_ok);
+        } else {
+            for (var i = 0u; i < 8u; i = i + 1u) {
+                let f = faces[i];
+                let bw = f.bbox.z - f.bbox.x;
+                let bh = f.bbox.w - f.bbox.y;
+                if (bw <= 0.001 || bh <= 0.001) { break; }
+                let center = vec2f((f.bbox.x + f.bbox.z) * 0.5, (f.bbox.y + f.bbox.w) * 0.5);
+                let d = length(vec2f((uv.x - center.x) / (bw * 0.68), (uv.y - center.y) / (bh * 0.78)));
+                face_member = max(face_member, 1.0 - smoothstep(0.88, 1.08, d));
+                let selected = params.b6c.x < -0.5 || f32(i) == params.b6c.x;
+                if (!selected || f.pad.w <= 0.5 || f.body.x < 0.5) { continue; }
+                let slot = min(u32(f.body.x) - 1u, 3u);
+                let person_mask = body_masks[slot];
+                if (person_mask > body_mask) {
+                    body_mask = person_mask;
+                    body_ref = f.pad.xyz;
+                }
+            }
+        }
+        let bm = body_mask * (1.0 - face_member);
         if (bm > 0.001) {
             let u = clamp(params.b10.z / 100.0, 0.0, 1.0);
             let cy = dot(c, LUMA);

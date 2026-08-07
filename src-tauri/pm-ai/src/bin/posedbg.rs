@@ -1,0 +1,59 @@
+use anyhow::Result;
+use pm_ai::pose::PoseEstimator;
+
+fn main() -> Result<()> {
+    let arguments: Vec<String> = std::env::args().collect();
+    anyhow::ensure!(arguments.len() == 3, "用法: posedbg <model.onnx> <image>");
+    let mut image = image::open(&arguments[2])?.to_rgb8();
+    let mut estimator = PoseEstimator::new(&arguments[1])?;
+    let started = std::time::Instant::now();
+    let poses = estimator.detect(&image)?;
+    eprintln!(
+        "[pose] {} person(s), {}ms",
+        poses.len(),
+        started.elapsed().as_millis()
+    );
+    for pose in &poses {
+        eprintln!(
+            "[pose] id={} score={:.3} reliability={:.3} bbox={:?}",
+            pose.person_id, pose.score, pose.reliability, pose.bbox
+        );
+        draw_box(&mut image, pose.bbox, [255, 64, 32]);
+        for keypoint in pose.keypoints {
+            if keypoint[2] >= 0.35 {
+                draw_point(&mut image, keypoint[0], keypoint[1], [32, 255, 96]);
+            }
+        }
+    }
+    image.save("/tmp/pm_pose_debug.png")?;
+    Ok(())
+}
+
+fn draw_box(image: &mut image::RgbImage, bbox: [f32; 4], color: [u8; 3]) {
+    let x1 = bbox[0].round() as i32;
+    let y1 = bbox[1].round() as i32;
+    let x2 = bbox[2].round() as i32;
+    let y2 = bbox[3].round() as i32;
+    for x in x1..=x2 {
+        put(image, x, y1, color);
+        put(image, x, y2, color);
+    }
+    for y in y1..=y2 {
+        put(image, x1, y, color);
+        put(image, x2, y, color);
+    }
+}
+
+fn draw_point(image: &mut image::RgbImage, x: f32, y: f32, color: [u8; 3]) {
+    let (cx, cy) = (x.round() as i32, y.round() as i32);
+    for offset in -3..=3 {
+        put(image, cx + offset, cy, color);
+        put(image, cx, cy + offset, color);
+    }
+}
+
+fn put(image: &mut image::RgbImage, x: i32, y: i32, color: [u8; 3]) {
+    if x >= 0 && y >= 0 && x < image.width() as i32 && y < image.height() as i32 {
+        image.put_pixel(x as u32, y as u32, image::Rgb(color));
+    }
+}

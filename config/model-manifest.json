@@ -128,6 +128,37 @@
         ],
         "notes": "INT8 为第三方量化产物。正式发布前需确认原 checkpoint、ATR 数据集和量化权重的完整授权链。"
       }
+    },
+    {
+      "id": "yolov8n-pose",
+      "filename": "yolov8n_pose.onnx",
+      "task": "多人检测与 17 点人体姿态",
+      "required": true,
+      "source": {
+        "project": "Xenova/yolov8n-pose（Ultralytics 导出镜像）",
+        "revision": "da4224085e2f6ce4c9ff9b670e28765194619db2",
+        "url": "https://huggingface.co/Xenova/yolov8n-pose/resolve/da4224085e2f6ce4c9ff9b670e28765194619db2/onnx/model.onnx",
+        "upstream": "https://github.com/ultralytics/ultralytics"
+      },
+      "artifact": {
+        "bytes": 13484153,
+        "sha256": "04f6d2416266f2aba6c5ba8b26de33ed9eba3279f972ac02e33f9f1366547586"
+      },
+      "compliance": {
+        "codeLicense": "AGPL-3.0 或 Ultralytics Enterprise",
+        "modelLicense": "Ultralytics 权重条款；当前仅用于本地研发调试",
+        "trainingData": "COCO Keypoints",
+        "trainingDataLicense": "COCO 图片由各原作者授权，标注按 COCO 条款；商业发布待单独复核",
+        "commercialUse": "blocked",
+        "redistribution": "blocked",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "https://huggingface.co/Xenova/yolov8n-pose",
+          "https://github.com/ultralytics/ultralytics",
+          "https://cocodataset.org/#termsofuse"
+        ],
+        "notes": "用户已明确允许暂时忽略 license 进行功能调试；正式发布仍由 release-check 阻止。"
+      }
     }
   ]
 }

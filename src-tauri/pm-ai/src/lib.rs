@@ -10,6 +10,7 @@ pub mod body_parser;
 pub mod landmark;
 pub mod model_manifest;
 pub mod parser;
+pub mod pose;
 pub mod scrfd;
 pub mod warp;
 
@@ -31,6 +32,9 @@ pub struct Face {
     /// derived eye/mouth regions (same pixel space)
     #[serde(default)]
     pub regions: Option<FaceRegions>,
+    /// Stable per-photo person assignment from the pose estimator.
+    #[serde(default)]
+    pub person_id: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -48,6 +52,8 @@ pub struct FaceRegions {
 #[serde(rename_all = "camelCase")]
 pub struct AIContext {
     pub faces: Vec<Face>,
+    #[serde(default)]
+    pub poses: Vec<pose::PoseInstance>,
     pub model: String,
 }
 

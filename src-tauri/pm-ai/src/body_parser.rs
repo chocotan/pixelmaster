@@ -7,6 +7,8 @@ use ndarray::Array4;
 use ort::session::Session;
 use std::collections::VecDeque;
 
+use crate::{pose::PoseInstance, Face};
+
 const SIZE: u32 = 512;
 const MEAN: [f32; 3] = [0.406, 0.456, 0.485];
 const STD: [f32; 3] = [0.225, 0.224, 0.229];
@@ -33,7 +35,8 @@ impl BodyParser {
     /// Parse the full analysis image and return an 8-bit mask at image size.
     pub fn parse(&mut self, img: &image::RgbImage) -> Result<Vec<u8>> {
         let (iw, ih) = img.dimensions();
-        let resized = image::imageops::resize(img, SIZE, SIZE, image::imageops::FilterType::Triangle);
+        let resized =
+            image::imageops::resize(img, SIZE, SIZE, image::imageops::FilterType::Triangle);
         let mut input = Array4::<f32>::zeros((1, 3, SIZE as usize, SIZE as usize));
         for y in 0..SIZE {
             for x in 0..SIZE {
@@ -54,7 +57,10 @@ impl BodyParser {
             .try_extract_tensor::<f32>()
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
-        anyhow::ensure!(dims.len() == 4 && dims[1] >= 16, "unexpected body parsing output {dims:?}");
+        anyhow::ensure!(
+            dims.len() == 4 && dims[1] >= 16,
+            "unexpected body parsing output {dims:?}"
+        );
         if std::env::var("PM_AI_DEBUG").is_ok() {
             eprintln!("[body] output={dims:?}");
         }
@@ -141,8 +147,10 @@ impl BodyParser {
             let x = i % sw;
             let y = i / sw;
             for (nx, ny) in [
-                (x.wrapping_sub(1), y), (x + 1, y),
-                (x, y.wrapping_sub(1)), (x, y + 1),
+                (x.wrapping_sub(1), y),
+                (x + 1, y),
+                (x, y.wrapping_sub(1)),
+                (x, y + 1),
             ] {
                 if nx >= sw || ny >= sh {
                     continue;
@@ -172,6 +180,215 @@ impl BodyParser {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct BodyInstances {
+    /// Interleaved RGBA mask; each channel is one person slot.
+    pub rgba: Vec<u8>,
+    /// Face index associated with each channel, or -1 when unused.
+    pub slot_face_indices: [i32; 4],
+    /// True when no reliable pose association exists and R contains the legacy union.
+    pub legacy: bool,
+}
+
+/// Split the SCHP union mask by pose geometry. Connected components alone are
+/// insufficient because arms from two people can touch in group portraits.
+pub fn split_body_mask(
+    width: u32,
+    height: u32,
+    union: &[u8],
+    poses: &[PoseInstance],
+    faces: &[Face],
+) -> BodyInstances {
+    let pixel_count = width as usize * height as usize;
+    let mut rgba = vec![0u8; pixel_count * 4];
+    if union.len() != pixel_count {
+        return BodyInstances {
+            rgba,
+            slot_face_indices: [-1; 4],
+            legacy: true,
+        };
+    }
+
+    let mut selected: Vec<&PoseInstance> = poses
+        .iter()
+        .filter(|pose| {
+            pose.face_index.is_some_and(|index| {
+                index < faces.len() && faces[index].person_id == Some(pose.person_id)
+            })
+        })
+        .collect();
+    selected.sort_by_key(|pose| pose.person_id);
+    selected.truncate(4);
+    if selected.is_empty() {
+        for (index, value) in union.iter().copied().enumerate() {
+            rgba[index * 4] = value;
+        }
+        return BodyInstances {
+            rgba,
+            slot_face_indices: [-1; 4],
+            legacy: true,
+        };
+    }
+
+    let mut slot_face_indices = [-1; 4];
+    for (slot, pose) in selected.iter().enumerate() {
+        slot_face_indices[slot] = pose.face_index.unwrap() as i32;
+    }
+    let ownership_scale = width.max(height).div_ceil(512).max(1);
+    let ownership_width = width.div_ceil(ownership_scale) as usize;
+    let ownership_height = height.div_ceil(ownership_scale) as usize;
+    let mut occupied = vec![false; ownership_width * ownership_height];
+    for (index, value) in union.iter().copied().enumerate() {
+        if value == 0 {
+            continue;
+        }
+        let x = index % width as usize;
+        let y = index / width as usize;
+        occupied[(y / ownership_scale as usize) * ownership_width + x / ownership_scale as usize] =
+            true;
+    }
+    let mut owners = vec![-1i8; ownership_width * ownership_height];
+    for y in 0..ownership_height {
+        for x in 0..ownership_width {
+            let index = y * ownership_width + x;
+            if !occupied[index] {
+                continue;
+            }
+            let point = [
+                ((x as f32 + 0.5) * ownership_scale as f32).min(width as f32 - 0.5),
+                ((y as f32 + 0.5) * ownership_scale as f32).min(height as f32 - 0.5),
+            ];
+            if let Some(slot) = select_pose_slot(point, &selected) {
+                owners[index] = slot as i8;
+            }
+        }
+    }
+    for (index, union_value) in union.iter().copied().enumerate() {
+        if union_value == 0 {
+            continue;
+        }
+        let x = index % width as usize;
+        let y = index / width as usize;
+        let owner =
+            owners[(y / ownership_scale as usize) * ownership_width + x / ownership_scale as usize];
+        if owner < 0 {
+            continue;
+        }
+        let slot = owner as usize;
+        let reliability = selected[slot].reliability.clamp(0.20, 1.0);
+        rgba[index * 4 + slot] = (union_value as f32 * reliability).round() as u8;
+    }
+    BodyInstances {
+        rgba,
+        slot_face_indices,
+        legacy: false,
+    }
+}
+
+fn select_pose_slot(point: [f32; 2], poses: &[&PoseInstance]) -> Option<usize> {
+    let mut scores = [(0usize, f32::NEG_INFINITY); 4];
+    let mut count = 0usize;
+    for (slot, pose) in poses.iter().enumerate() {
+        if let Some(score) = pose_pixel_score(point, pose) {
+            scores[count] = (slot, score);
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    scores[..count].sort_by(|left, right| right.1.total_cmp(&left.1));
+    let (best_slot, best_score) = scores[0];
+    if best_score < 0.10 {
+        return None;
+    }
+    if count > 1 {
+        let second_score = scores[1].1;
+        if best_score - second_score < 0.12 || best_score < second_score * 1.18 {
+            return None;
+        }
+    }
+    Some(best_slot)
+}
+
+fn pose_pixel_score(point: [f32; 2], pose: &PoseInstance) -> Option<f32> {
+    let width = (pose.bbox[2] - pose.bbox[0]).max(1.0);
+    let height = (pose.bbox[3] - pose.bbox[1]).max(1.0);
+    let expanded = [
+        pose.bbox[0] - width * 0.06,
+        pose.bbox[1] - height * 0.03,
+        pose.bbox[2] + width * 0.06,
+        pose.bbox[3] + height * 0.03,
+    ];
+    if point[0] < expanded[0]
+        || point[0] > expanded[2]
+        || point[1] < expanded[1]
+        || point[1] > expanded[3]
+    {
+        return None;
+    }
+
+    const SEGMENTS: [(usize, usize); 16] = [
+        (0, 5),
+        (0, 6),
+        (5, 6),
+        (5, 7),
+        (7, 9),
+        (6, 8),
+        (8, 10),
+        (5, 11),
+        (6, 12),
+        (11, 12),
+        (11, 13),
+        (13, 15),
+        (12, 14),
+        (14, 16),
+        (5, 12),
+        (6, 11),
+    ];
+    let mut minimum = f32::INFINITY;
+    for &(start, end) in &SEGMENTS {
+        let a = pose.keypoints[start];
+        let b = pose.keypoints[end];
+        if a[2] >= 0.25 && b[2] >= 0.25 {
+            minimum = minimum.min(distance_to_segment(point, [a[0], a[1]], [b[0], b[1]]));
+        }
+    }
+    for keypoint in &pose.keypoints[5..] {
+        if keypoint[2] >= 0.25 {
+            minimum = minimum.min((point[0] - keypoint[0]).hypot(point[1] - keypoint[1]));
+        }
+    }
+    if !minimum.is_finite() {
+        let center = [
+            (pose.bbox[0] + pose.bbox[2]) * 0.5,
+            (pose.bbox[1] + pose.bbox[3]) * 0.5,
+        ];
+        minimum = (point[0] - center[0]).hypot(point[1] - center[1]);
+    }
+    let diagonal = width.hypot(height).max(1.0);
+    let skeleton = (1.0 - minimum / (diagonal * 0.26)).clamp(0.0, 1.0);
+    let center_x = (pose.bbox[0] + pose.bbox[2]) * 0.5;
+    let horizontal = (1.0 - (point[0] - center_x).abs() / (width * 0.65)).clamp(0.0, 1.0);
+    Some(skeleton * 0.82 + horizontal * 0.18)
+}
+
+fn distance_to_segment(point: [f32; 2], start: [f32; 2], end: [f32; 2]) -> f32 {
+    let delta = [end[0] - start[0], end[1] - start[1]];
+    let length_squared = delta[0] * delta[0] + delta[1] * delta[1];
+    if length_squared <= 1e-6 {
+        return (point[0] - start[0]).hypot(point[1] - start[1]);
+    }
+    let projection = (((point[0] - start[0]) * delta[0] + (point[1] - start[1]) * delta[1])
+        / length_squared)
+        .clamp(0.0, 1.0);
+    let closest = [
+        start[0] + delta[0] * projection,
+        start[1] + delta[1] * projection,
+    ];
+    (point[0] - closest[0]).hypot(point[1] - closest[1])
+}
+
 fn chroma(p: [u8; 3]) -> (f32, f32) {
     let [r, g, b] = p.map(|v| v as f32 / 255.0);
     let y = 0.299 * r + 0.587 * g + 0.114 * b;
@@ -195,4 +412,124 @@ fn skin_score(p: [u8; 3], ref_cb: f32, ref_cr: f32) -> f32 {
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn face(person_id: u8, center_x: f32) -> Face {
+        Face {
+            bbox: [center_x - 4.0, 2.0, center_x + 4.0, 10.0],
+            score: 1.0,
+            kps: [[0.0; 2]; 5],
+            landmarks: Vec::new(),
+            skin_tone: [0.7, 0.5, 0.4],
+            regions: None,
+            person_id: Some(person_id),
+        }
+    }
+
+    fn pose(person_id: u8, face_index: usize, bbox: [f32; 4], center_x: f32) -> PoseInstance {
+        let mut keypoints = [[0.0; 3]; 17];
+        for (index, keypoint) in keypoints.iter_mut().enumerate() {
+            *keypoint = [center_x, 5.0 + index as f32 * 1.7, 0.95];
+        }
+        PoseInstance {
+            person_id,
+            bbox,
+            score: 0.95,
+            keypoints,
+            face_index: Some(face_index),
+            reliability: 1.0,
+        }
+    }
+
+    #[test]
+    fn splits_left_and_right_people_into_separate_channels() {
+        let (width, height) = (100, 40);
+        let union = vec![255; width * height];
+        let faces = vec![face(0, 24.0), face(1, 76.0)];
+        let poses = vec![
+            pose(0, 0, [0.0, 0.0, 48.0, 40.0], 24.0),
+            pose(1, 1, [52.0, 0.0, 100.0, 40.0], 76.0),
+        ];
+        let split = split_body_mask(width as u32, height as u32, &union, &poses, &faces);
+        assert!(!split.legacy);
+        assert_eq!(split.slot_face_indices, [0, 1, -1, -1]);
+        assert!(split.rgba[(20 * width + 20) * 4] > 0);
+        assert_eq!(split.rgba[(20 * width + 20) * 4 + 1], 0);
+        assert!(split.rgba[(20 * width + 80) * 4 + 1] > 0);
+        assert_eq!(split.rgba[(20 * width + 80) * 4], 0);
+    }
+
+    #[test]
+    fn preserves_non_identity_person_to_face_mapping() {
+        let (width, height) = (100, 40);
+        let union = vec![255; width * height];
+        let faces = vec![face(1, 76.0), face(0, 24.0)];
+        let poses = vec![
+            pose(0, 1, [0.0, 0.0, 48.0, 40.0], 24.0),
+            pose(1, 0, [52.0, 0.0, 100.0, 40.0], 76.0),
+        ];
+        let split = split_body_mask(width as u32, height as u32, &union, &poses, &faces);
+        assert_eq!(split.slot_face_indices, [1, 0, -1, -1]);
+        assert!(split.rgba[(20 * width + 20) * 4] > 0);
+        assert!(split.rgba[(20 * width + 80) * 4 + 1] > 0);
+    }
+
+    #[test]
+    fn drops_ambiguous_touching_region() {
+        let (width, height) = (100, 40);
+        let union = vec![255; width * height];
+        let faces = vec![face(0, 42.0), face(1, 58.0)];
+        let poses = vec![
+            pose(0, 0, [0.0, 0.0, 70.0, 40.0], 42.0),
+            pose(1, 1, [30.0, 0.0, 100.0, 40.0], 58.0),
+        ];
+        let split = split_body_mask(width as u32, height as u32, &union, &poses, &faces);
+        let center = (20 * width + 50) * 4;
+        assert_eq!(&split.rgba[center..center + 4], &[0, 0, 0, 0]);
+        assert!(split.rgba[(20 * width + 32) * 4] > 0);
+        assert!(split.rgba[(20 * width + 68) * 4 + 1] > 0);
+    }
+
+    #[test]
+    fn truncates_to_four_pose_slots() {
+        let (width, height) = (100, 40);
+        let union = vec![255; width * height];
+        let faces: Vec<_> = (0..5)
+            .map(|index| face(index, 10.0 + index as f32 * 18.0))
+            .collect();
+        let poses: Vec<_> = (0..5)
+            .map(|index| {
+                let center = 10.0 + index as f32 * 18.0;
+                pose(
+                    index,
+                    index as usize,
+                    [center - 8.0, 0.0, center + 8.0, 40.0],
+                    center,
+                )
+            })
+            .collect();
+        let split = split_body_mask(width as u32, height as u32, &union, &poses, &faces);
+        assert_eq!(split.slot_face_indices, [0, 1, 2, 3]);
+        for (slot, x) in [10usize, 28, 46, 64].into_iter().enumerate() {
+            assert!(split.rgba[(20 * width + x) * 4 + slot] > 0);
+        }
+        let fifth = (20 * width + 82) * 4;
+        assert_eq!(&split.rgba[fifth..fifth + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn no_pose_preserves_legacy_union_in_red_channel() {
+        let union = vec![0, 64, 255, 7];
+        let split = split_body_mask(2, 2, &union, &[], &[]);
+        assert!(split.legacy);
+        assert_eq!(split.slot_face_indices, [-1; 4]);
+        assert_eq!(
+            split.rgba,
+            vec![0, 0, 0, 0, 64, 0, 0, 0, 255, 0, 0, 0, 7, 0, 0, 0]
+        );
+    }
 }

@@ -126,6 +126,7 @@ impl Scrfd {
                             landmarks: Vec::new(),
                             skin_tone: [0.0; 3],
                             regions: None,
+                            person_id: None,
                         });
                     }
                 }

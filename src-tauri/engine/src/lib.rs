@@ -11,7 +11,7 @@ pub mod decode;
 pub mod raw;
 pub mod shader;
 
-pub use decode::{DecodedImage, ExifInfo, decode_file, thumbnail};
+pub use decode::{decode_file, thumbnail, DecodedImage, ExifInfo};
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -220,8 +220,12 @@ pub struct Engine {
     face_buffer: wgpu::Buffer,
     /// semantic mask (R=skin G=teeth B=eyes A=lips), 1x1 zero when absent
     mask_tex: std::sync::RwLock<(wgpu::Texture, wgpu::TextureView)>,
-    /// SCHP exposed body skin mask (R8), 1x1 zero when absent
+    /// SCHP exposed body skin: RGBA contains up to four person instances.
     body_mask_tex: std::sync::RwLock<(wgpu::Texture, wgpu::TextureView)>,
+    /// 0=absent, 1=legacy union in R, 2=per-person RGBA instances.
+    body_mask_mode: std::sync::atomic::AtomicU8,
+    /// Face index associated with each RGBA body channel.
+    body_slot_faces: std::sync::Mutex<[i32; 4]>,
     anchor_buffer: wgpu::Buffer,
     anchor_active: std::sync::atomic::AtomicBool,
     face_bytes: std::sync::Mutex<Vec<u8>>,
@@ -499,7 +503,7 @@ impl Engine {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -510,10 +514,10 @@ impl Engine {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &[0u8],
+            &[0u8; 4],
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(1),
+                bytes_per_row: Some(4),
                 rows_per_image: Some(1),
             },
             wgpu::Extent3d {
@@ -525,7 +529,7 @@ impl Engine {
         let body_mask_view = body_mask_texture.create_view(&Default::default());
         let face_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("faces"),
-            size: 8 * 32 * 4,
+            size: 8 * 36 * 4,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -560,6 +564,8 @@ impl Engine {
             face_buffer,
             mask_tex: std::sync::RwLock::new((mask_texture, mask_view)),
             body_mask_tex: std::sync::RwLock::new((body_mask_texture, body_mask_view)),
+            body_mask_mode: std::sync::atomic::AtomicU8::new(0),
+            body_slot_faces: std::sync::Mutex::new([-1; 4]),
             anchor_buffer,
             anchor_active: std::sync::atomic::AtomicBool::new(false),
             face_bytes: std::sync::Mutex::new(vec![0u8; 8 * 32 * 4]),
@@ -971,8 +977,57 @@ impl Engine {
         *self.mask_tex.write().unwrap() = (tex, view);
     }
 
-    /// Upload SCHP exposed body skin mask (R8) at analysis resolution.
+    /// Upload the legacy SCHP union in R. The texture is RGBA so the binding
+    /// remains identical to per-person mode.
     pub fn set_body_mask(&self, width: u32, height: u32, mask: &[u8]) {
+        if width == 0 || height == 0 || mask.len() != (width * height) as usize {
+            return;
+        }
+        let mut rgba = vec![0u8; mask.len() * 4];
+        for (index, value) in mask.iter().copied().enumerate() {
+            rgba[index * 4] = value;
+        }
+        *self.body_slot_faces.lock().unwrap() = [-1; 4];
+        self.body_mask_mode.store(
+            if (width > 1 || height > 1) && mask.iter().any(|value| *value > 0) {
+                1
+            } else {
+                0
+            },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.upload_body_rgba(width, height, &rgba);
+        let stored = self.face_bytes.lock().unwrap().clone();
+        self.upload_faces_with_body_slots(&stored);
+    }
+
+    /// Upload up to four person-scoped body masks. Each RGBA channel maps to
+    /// the corresponding face index in `slot_face_indices`.
+    pub fn set_body_instances(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        slot_face_indices: [i32; 4],
+    ) {
+        if width == 0 || height == 0 || rgba.len() != (width * height * 4) as usize {
+            return;
+        }
+        let slots = slot_face_indices.map(|index| if (0..8).contains(&index) { index } else { -1 });
+        *self.body_slot_faces.lock().unwrap() = slots;
+        let enabled = (width > 1 || height > 1)
+            && slots.iter().any(|index| *index >= 0)
+            && rgba.iter().any(|value| *value > 0);
+        self.body_mask_mode.store(
+            if enabled { 2 } else { 0 },
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.upload_body_rgba(width, height, rgba);
+        let stored = self.face_bytes.lock().unwrap().clone();
+        self.upload_faces_with_body_slots(&stored);
+    }
+
+    fn upload_body_rgba(&self, width: u32, height: u32, rgba: &[u8]) {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("body-mask"),
             size: wgpu::Extent3d {
@@ -983,7 +1038,7 @@ impl Engine {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::R8Unorm,
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -994,10 +1049,10 @@ impl Engine {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            mask,
+            rgba,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(width),
+                bytes_per_row: Some(width * 4),
                 rows_per_image: Some(height),
             },
             wgpu::Extent3d {
@@ -1010,8 +1065,8 @@ impl Engine {
         *self.body_mask_tex.write().unwrap() = (tex, view);
     }
 
-    /// Upload face data: up to 8 faces, each 32 f32 =
-    /// [bbox 4][kps 10][pad 2][eye_l cx,cy,r,pad][eye_r][mouth cx,cy,rx,ry][pad 4].
+    /// Upload face data: the public contract remains 32 f32 per face. A ninth
+    /// internal vec4 stores body-slot metadata for the shader.
     pub fn set_faces(&self, faces: &[[f32; 32]]) {
         let mut buf = vec![0u8; 8 * 32 * 4];
         for (i, f) in faces.iter().take(8).enumerate() {
@@ -1019,7 +1074,7 @@ impl Engine {
                 buf[(i * 32 + j) * 4..(i * 32 + j) * 4 + 4].copy_from_slice(&v.to_le_bytes());
             }
         }
-        self.queue.write_buffer(&self.face_buffer, 0, &buf);
+        self.upload_faces_with_body_slots(&buf);
         let mut stored = self.face_bytes.lock().unwrap();
         if *stored != buf {
             *stored = buf;
@@ -1027,6 +1082,25 @@ impl Engine {
             self.anchor_active
                 .store(false, std::sync::atomic::Ordering::Relaxed);
         }
+    }
+
+    fn upload_faces_with_body_slots(&self, source: &[u8]) {
+        let slots = *self.body_slot_faces.lock().unwrap();
+        let mut gpu = vec![0u8; 8 * 36 * 4];
+        for face_index in 0..8 {
+            let source_start = face_index * 32 * 4;
+            let target_start = face_index * 36 * 4;
+            gpu[target_start..target_start + 32 * 4]
+                .copy_from_slice(&source[source_start..source_start + 32 * 4]);
+        }
+        for (slot, face_index) in slots.into_iter().enumerate() {
+            if face_index < 0 {
+                continue;
+            }
+            let offset = (face_index as usize * 36 + 32) * 4;
+            gpu[offset..offset + 4].copy_from_slice(&((slot + 1) as f32).to_le_bytes());
+        }
+        self.queue.write_buffer(&self.face_buffer, 0, &gpu);
     }
 
     pub fn source_size(&self) -> Option<(u32, u32)> {
@@ -1156,9 +1230,11 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed);
         packed[OFF_WARP_FLAG..OFF_WARP_FLAG + 4]
             .copy_from_slice(&(if warp_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
-        let body_mask_on = self.body_mask_tex.read().unwrap().0.size().width > 1;
+        let body_mask_mode = self
+            .body_mask_mode
+            .load(std::sync::atomic::Ordering::Relaxed) as f32;
         packed[OFF_BODY_MASK_FLAG..OFF_BODY_MASK_FLAG + 4]
-            .copy_from_slice(&(if body_mask_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+            .copy_from_slice(&body_mask_mode.to_le_bytes());
         self.queue.write_buffer(&uniform, 0, &packed);
 
         let lut_view = self.lut_texture.create_view(&Default::default());
@@ -1373,7 +1449,7 @@ fn pack_params(p: &AdjustParams) -> Vec<u8> {
     push(&[0.0, p.face_slim, p.face_small, p.v_face]); // b7.x = mask flag (patched at render)
     push(&[p.chin_len, p.chin_sharp, p.eye_size, p.eye_dist]);
     push(&[p.nose_size, p.mouth_size, p.mouth_width, 0.0]); // b9.w = warp flag (patched)
-    push(&[p.face_bright, p.face_skin_uniform, p.body_skin_uniform, 0.0]); // b10.w = body mask flag
+    push(&[p.face_bright, p.face_skin_uniform, p.body_skin_uniform, 0.0]); // b10.w = body mode
     for sector in &p.hsl {
         push(&[sector[0], sector[1], sector[2], 0.0]);
     }

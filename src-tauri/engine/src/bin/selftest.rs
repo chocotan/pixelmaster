@@ -523,6 +523,192 @@ fn main() -> Result<()> {
             (scoped_right - base_right).abs() < 1.0,
             format!("right {base_right:.1}->{scoped_right:.1}"),
         );
+
+        let mut instance_mask = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let channel = usize::from(x >= w / 2);
+                instance_mask[((y * w + x) * 4) as usize + channel] = 255;
+            }
+        }
+        face_a[28..32].copy_from_slice(&[0.85, 0.35, 0.25, 1.0]);
+        face_b[28..32].copy_from_slice(&[0.35, 0.65, 0.45, 1.0]);
+        engine.set_faces(&[face_a, face_b]);
+        engine.set_body_instances(w, h, &instance_mask, [0, 1, -1, -1]);
+        let per_person = engine
+            .render_rgba(
+                w,
+                h,
+                &AdjustParams {
+                    body_skin_uniform: 100.0,
+                    ..d
+                },
+            )
+            .unwrap();
+        let mean_rg = |frame: &pm_engine::Frame, x0: u32, x1: u32| {
+            let mut total = 0.0f32;
+            let mut count = 0.0f32;
+            for y in 160..352u32 {
+                for x in x0..x1 {
+                    let offset = ((y * w + x) * 4) as usize;
+                    total += frame.rgba[offset] as f32 - frame.rgba[offset + 1] as f32;
+                    count += 1.0;
+                }
+            }
+            total / count
+        };
+        let base_left_rg = mean_rg(&base, 64, 192);
+        let base_right_rg = mean_rg(&base, 320, 448);
+        let person_left_rg = mean_rg(&per_person, 64, 192);
+        let person_right_rg = mean_rg(&per_person, 320, 448);
+        check(
+            "per-person body slots use their own face references",
+            person_left_rg > base_left_rg + 4.0 && person_right_rg < base_right_rg - 4.0,
+            format!(
+                "left {base_left_rg:.1}->{person_left_rg:.1}, right {base_right_rg:.1}->{person_right_rg:.1}"
+            ),
+        );
+        let active_left = engine
+            .render_rgba(
+                w,
+                h,
+                &AdjustParams {
+                    active_face: 0.0,
+                    body_skin_uniform: 100.0,
+                    ..d
+                },
+            )
+            .unwrap();
+        let active_left_l = mean_rg(&active_left, 64, 192);
+        let active_left_r = mean_rg(&active_left, 320, 448);
+        check(
+            "activeFace edits only its body instance channel",
+            active_left_l > base_left_rg + 4.0 && (active_left_r - base_right_rg).abs() < 1.0,
+            format!(
+                "left {base_left_rg:.1}->{active_left_l:.1}, right {base_right_rg:.1}->{active_left_r:.1}"
+            ),
+        );
+
+        engine.set_body_instances(w, h, &instance_mask, [1, 0, -1, -1]);
+        let reverse_active = engine
+            .render_rgba(
+                w,
+                h,
+                &AdjustParams {
+                    active_face: 0.0,
+                    body_skin_uniform: 100.0,
+                    ..d
+                },
+            )
+            .unwrap();
+        let reverse_left = mean_rg(&reverse_active, 64, 192);
+        let reverse_right = mean_rg(&reverse_active, 320, 448);
+        check(
+            "non-identity body slots follow face mapping",
+            (reverse_left - base_left_rg).abs() < 1.0 && reverse_right > base_right_rg + 4.0,
+            format!(
+                "left {base_left_rg:.1}->{reverse_left:.1}, right {base_right_rg:.1}->{reverse_right:.1}"
+            ),
+        );
+
+        let mut face_c = [0.0f32; 32];
+        face_c[0..4].copy_from_slice(&[0.45, 0.05, 0.55, 0.15]);
+        face_c[28..32].copy_from_slice(&[0.90, 0.25, 0.20, 1.0]);
+        let mut three_person_mask = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let channel = ((x * 3 / w).min(2)) as usize;
+                three_person_mask[((y * w + x) * 4) as usize + channel] = 255;
+            }
+        }
+        engine.set_faces(&[face_a, face_b, face_c]);
+        engine.set_body_instances(w, h, &three_person_mask, [0, 1, 2, -1]);
+        let active_third = engine
+            .render_rgba(
+                w,
+                h,
+                &AdjustParams {
+                    active_face: 2.0,
+                    body_skin_uniform: 100.0,
+                    ..d
+                },
+            )
+            .unwrap();
+        let third_left = mean_rg(&active_third, 64, 128);
+        let third_right = mean_rg(&active_third, 384, 448);
+        check(
+            "third RGBA body channel binds to its face",
+            (third_left - mean_rg(&base, 64, 128)).abs() < 1.0
+                && third_right > mean_rg(&base, 384, 448) + 4.0,
+            format!("left {third_left:.1}, third {third_right:.1}"),
+        );
+
+        engine.set_body_instances(w, h, &instance_mask, [-1; 4]);
+        let unbound = engine
+            .render_rgba(
+                w,
+                h,
+                &AdjustParams {
+                    body_skin_uniform: 100.0,
+                    ..d
+                },
+            )
+            .unwrap();
+        check(
+            "unbound body instances remain unchanged",
+            (mean_rg(&unbound, 64, 192) - base_left_rg).abs() < 1.0
+                && (mean_rg(&unbound, 320, 448) - base_right_rg).abs() < 1.0,
+            "unbound slots produced no body edit".into(),
+        );
+
+        engine.set_body_instances(w, h, &instance_mask, [0, 1, -1, -1]);
+        engine.set_faces(&[]);
+        let cleared_faces = engine
+            .render_rgba(
+                w,
+                h,
+                &AdjustParams {
+                    body_skin_uniform: 100.0,
+                    ..d
+                },
+            )
+            .unwrap();
+        check(
+            "clearing faces disables person body slots",
+            (mean_rg(&cleared_faces, 64, 192) - base_left_rg).abs() < 1.0
+                && (mean_rg(&cleared_faces, 320, 448) - base_right_rg).abs() < 1.0,
+            "empty FaceData produced no body edit".into(),
+        );
+        engine.set_body_mask(1, 1, &[0]);
+        engine.set_faces(&[face_a, face_b]);
+        engine.set_body_mask(w, h, &body_mask);
+        let legacy_after_instances = engine
+            .render_rgba(
+                w,
+                h,
+                &AdjustParams {
+                    body_skin_uniform: 100.0,
+                    ..d
+                },
+            )
+            .unwrap();
+        let legacy_scoped_after_instances = engine
+            .render_rgba(
+                w,
+                h,
+                &AdjustParams {
+                    active_face: 0.0,
+                    body_skin_uniform: 100.0,
+                    ..d
+                },
+            )
+            .unwrap();
+        check(
+            "instance to legacy transition restores safe legacy behavior",
+            chroma_std(&legacy_after_instances, 320, 448) < base_right * 0.7
+                && (chroma_std(&legacy_scoped_after_instances, 320, 448) - base_right).abs() < 1.0,
+            "legacy mode and multi-face scope recovered".into(),
+        );
         engine.set_faces(&[]);
         engine.set_mask(1, 1, &[0, 0, 0, 0]);
         engine.set_body_mask(1, 1, &[0]);
@@ -718,14 +904,11 @@ fn main() -> Result<()> {
         engine.set_anchors(&[regular]);
         let regular_confidence = engine.warp_min_confidence().unwrap();
         let regular_frame = engine.render_rgba(w, h, &d).unwrap();
-        let regular_delta =
-            at(&baseline, 256) as i32 - at(&regular_frame, 256) as i32;
+        let regular_delta = at(&baseline, 256) as i32 - at(&regular_frame, 256) as i32;
         check(
             "regular multi-anchor MLS stays valid and moves pixels",
             regular_confidence > 0.95 && regular_delta > 1,
-            format!(
-                "confidence {regular_confidence:.3}, center delta {regular_delta}"
-            ),
+            format!("confidence {regular_confidence:.3}, center delta {regular_delta}"),
         );
 
         let mut crossing = [[0.0f32; 4]; 64];
