@@ -2814,6 +2814,7 @@ dependencies = [
  "anyhow",
  "image",
  "pm-ai",
+ "pm-domain",
  "pm-engine",
  "serde",
  "serde_json",
@@ -2855,6 +2856,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "pm-domain"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

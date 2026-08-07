@@ -1,0 +1,880 @@
+use pm_domain::{
+    CoordinateSpace, CoverageSummary, RegionExtent, RegionGraph, RegionId, RegionKind, RegionNode,
+    RegionProvenance, RegionState,
+};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+pub const REGION_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+const MAX_LEGACY_FACES: i32 = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeMasks {
+    pub width: u32,
+    pub height: u32,
+    pub face_rgba: Option<Vec<u8>>,
+    pub face_state: RegionState,
+    /// RGBA contains legacy union in R (mode=1) or four person instances (mode=2).
+    pub body_rgba: Option<Vec<u8>>,
+    pub body_state: RegionState,
+    pub body_mode: u8,
+    pub body_slot_face_indices: [i32; 4],
+}
+
+impl RuntimeMasks {
+    pub fn from_analysis(
+        width: u32,
+        height: u32,
+        face_rgba: Option<Vec<u8>>,
+        face_absent_state: RegionState,
+        body_rgba: Option<Vec<u8>>,
+        body_absent_state: RegionState,
+        body_mode: u8,
+        body_slot_face_indices: [i32; 4],
+    ) -> Self {
+        let face_state = face_rgba
+            .as_deref()
+            .map(coverage_state)
+            .unwrap_or(face_absent_state);
+        let body_state = body_rgba
+            .as_deref()
+            .map(coverage_state)
+            .unwrap_or(body_absent_state);
+        Self {
+            width,
+            height,
+            face_rgba,
+            face_state,
+            body_rgba,
+            body_state,
+            body_mode,
+            body_slot_face_indices,
+        }
+    }
+
+    pub fn disabled() -> Self {
+        Self {
+            width: 1,
+            height: 1,
+            face_rgba: None,
+            face_state: RegionState::Missing,
+            body_rgba: None,
+            body_state: RegionState::Missing,
+            body_mode: 0,
+            body_slot_face_indices: [-1; 4],
+        }
+    }
+
+    pub fn byte_len(&self) -> usize {
+        self.face_rgba.as_ref().map_or(0, Vec::len) + self.body_rgba.as_ref().map_or(0, Vec::len)
+    }
+
+    pub fn is_completed_cache_hit(&self) -> bool {
+        self.face_state.is_completed_cache_hit() && self.body_state.is_completed_cache_hit()
+    }
+}
+
+fn coverage_state(bytes: &[u8]) -> RegionState {
+    RegionState::Ready {
+        coverage: if bytes.iter().any(|value| *value != 0) {
+            CoverageSummary::NonZero
+        } else {
+            CoverageSummary::Zero
+        },
+    }
+}
+
+#[derive(Debug)]
+pub struct RuntimeRegionStore {
+    entries: VecDeque<(String, Arc<RuntimeMasks>)>,
+    budget_bytes: usize,
+}
+
+impl Default for RuntimeRegionStore {
+    fn default() -> Self {
+        Self::with_budget(REGION_CACHE_BUDGET_BYTES)
+    }
+}
+
+impl RuntimeRegionStore {
+    pub fn with_budget(budget_bytes: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            budget_bytes,
+        }
+    }
+
+    pub fn get(&mut self, path: &str) -> Option<Arc<RuntimeMasks>> {
+        let position = self.entries.iter().position(|(key, _)| key == path)?;
+        let entry = self.entries.remove(position)?;
+        let masks = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(masks)
+    }
+
+    pub fn insert(
+        &mut self,
+        path: String,
+        masks: RuntimeMasks,
+    ) -> Result<Arc<RuntimeMasks>, String> {
+        validate_runtime_masks(&masks)?;
+        if let Some(position) = self.entries.iter().position(|(key, _)| key == &path) {
+            self.entries.remove(position);
+        }
+        let masks = Arc::new(masks);
+        self.entries.push_back((path, masks.clone()));
+        while self.entries.len() > 1 && self.total_bytes() > self.budget_bytes {
+            self.entries.pop_front();
+        }
+        Ok(masks)
+    }
+
+    pub fn remap_deleted_face(
+        &mut self,
+        path: &str,
+        deleted_face: usize,
+    ) -> Option<Arc<RuntimeMasks>> {
+        let position = self.entries.iter().position(|(key, _)| key == path)?;
+        let mut entry = self.entries.remove(position)?;
+        let masks = Arc::make_mut(&mut entry.1);
+        for face_index in &mut masks.body_slot_face_indices {
+            if *face_index == deleted_face as i32 {
+                *face_index = -1;
+            } else if *face_index > deleted_face as i32 {
+                *face_index -= 1;
+            }
+        }
+        let updated = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(updated)
+    }
+
+    pub fn snapshot(&mut self, path: &str) -> Option<RuntimeRegionSnapshot> {
+        let masks = self.get(path)?;
+        let graph = describe_regions(&masks);
+        Some(RuntimeRegionSnapshot { masks, graph })
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.entries.iter().map(|(_, masks)| masks.byte_len()).sum()
+    }
+
+    #[cfg(test)]
+    fn paths(&self) -> Vec<String> {
+        self.entries.iter().map(|(path, _)| path.clone()).collect()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RuntimeRegionSnapshot {
+    pub masks: Arc<RuntimeMasks>,
+    pub graph: RegionGraph,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyTextureRole {
+    FaceSemantic,
+    BodyInstances,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyChannel {
+    Red,
+    Green,
+    Blue,
+    Alpha,
+}
+
+impl LegacyChannel {
+    fn index(self) -> usize {
+        match self {
+            Self::Red => 0,
+            Self::Green => 1,
+            Self::Blue => 2,
+            Self::Alpha => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyValuePredicate {
+    NonZero,
+    AtLeast(u8),
+    Exact(u8),
+}
+
+impl LegacyValuePredicate {
+    fn matches(self, value: u8) -> bool {
+        match self {
+            Self::NonZero => value != 0,
+            Self::AtLeast(minimum) => value >= minimum,
+            Self::Exact(expected) => value == expected,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyCoverageDecode {
+    Normalized,
+    Binary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacySampling {
+    Linear,
+    Nearest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyRegionScope {
+    Global,
+    BodySlot { slot: u8, legacy_face_index: u8 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LegacyRegionBinding {
+    pub region_id: RegionId,
+    pub kind: RegionKind,
+    pub texture_role: LegacyTextureRole,
+    pub channel: LegacyChannel,
+    pub predicate: LegacyValuePredicate,
+    pub coverage_decode: LegacyCoverageDecode,
+    pub sampling: LegacySampling,
+    pub scope: LegacyRegionScope,
+}
+
+pub fn legacy_region_bindings(masks: &RuntimeMasks) -> Vec<LegacyRegionBinding> {
+    let mut bindings = Vec::new();
+    if masks.face_rgba.is_some() {
+        bindings.extend([
+            binding(
+                1,
+                RegionKind::FaceSkin,
+                LegacyTextureRole::FaceSemantic,
+                LegacyChannel::Red,
+                LegacyValuePredicate::NonZero,
+                LegacyCoverageDecode::Normalized,
+                LegacySampling::Linear,
+                LegacyRegionScope::Global,
+            ),
+            binding(
+                2,
+                RegionKind::Teeth,
+                LegacyTextureRole::FaceSemantic,
+                LegacyChannel::Green,
+                LegacyValuePredicate::NonZero,
+                LegacyCoverageDecode::Normalized,
+                LegacySampling::Linear,
+                LegacyRegionScope::Global,
+            ),
+            binding(
+                3,
+                RegionKind::Eyes,
+                LegacyTextureRole::FaceSemantic,
+                LegacyChannel::Blue,
+                LegacyValuePredicate::NonZero,
+                LegacyCoverageDecode::Normalized,
+                LegacySampling::Linear,
+                LegacyRegionScope::Global,
+            ),
+            binding(
+                4,
+                RegionKind::Lips,
+                LegacyTextureRole::FaceSemantic,
+                LegacyChannel::Alpha,
+                LegacyValuePredicate::AtLeast(192),
+                LegacyCoverageDecode::Normalized,
+                LegacySampling::Linear,
+                LegacyRegionScope::Global,
+            ),
+            binding(
+                5,
+                RegionKind::Hair,
+                LegacyTextureRole::FaceSemantic,
+                LegacyChannel::Alpha,
+                LegacyValuePredicate::Exact(128),
+                LegacyCoverageDecode::Binary,
+                LegacySampling::Nearest,
+                LegacyRegionScope::Global,
+            ),
+        ]);
+    }
+    match masks.body_mode {
+        1 if masks.body_rgba.is_some() => bindings.push(binding(
+            10,
+            RegionKind::BodySkin,
+            LegacyTextureRole::BodyInstances,
+            LegacyChannel::Red,
+            LegacyValuePredicate::NonZero,
+            LegacyCoverageDecode::Normalized,
+            LegacySampling::Linear,
+            LegacyRegionScope::Global,
+        )),
+        2 if masks.body_rgba.is_some() => {
+            for (slot, face_index) in masks.body_slot_face_indices.into_iter().enumerate() {
+                if face_index < 0 {
+                    continue;
+                }
+                bindings.push(binding(
+                    20 + slot as u64,
+                    RegionKind::BodySkin,
+                    LegacyTextureRole::BodyInstances,
+                    [
+                        LegacyChannel::Red,
+                        LegacyChannel::Green,
+                        LegacyChannel::Blue,
+                        LegacyChannel::Alpha,
+                    ][slot],
+                    LegacyValuePredicate::NonZero,
+                    LegacyCoverageDecode::Normalized,
+                    LegacySampling::Linear,
+                    LegacyRegionScope::BodySlot {
+                        slot: slot as u8,
+                        legacy_face_index: face_index as u8,
+                    },
+                ));
+            }
+        }
+        _ => {}
+    }
+    bindings
+}
+
+fn binding(
+    id: u64,
+    kind: RegionKind,
+    texture_role: LegacyTextureRole,
+    channel: LegacyChannel,
+    predicate: LegacyValuePredicate,
+    coverage_decode: LegacyCoverageDecode,
+    sampling: LegacySampling,
+    scope: LegacyRegionScope,
+) -> LegacyRegionBinding {
+    LegacyRegionBinding {
+        region_id: RegionId(id),
+        kind,
+        texture_role,
+        channel,
+        predicate,
+        coverage_decode,
+        sampling,
+        scope,
+    }
+}
+
+pub fn describe_regions(masks: &RuntimeMasks) -> RegionGraph {
+    let bindings = legacy_region_bindings(masks);
+    let mut nodes = Vec::with_capacity(bindings.len().max(2));
+    for binding in bindings {
+        let payload = match binding.texture_role {
+            LegacyTextureRole::FaceSemantic => masks.face_rgba.as_deref(),
+            LegacyTextureRole::BodyInstances => masks.body_rgba.as_deref(),
+        };
+        let state = payload
+            .map(|bytes| binding_coverage_state(bytes, binding))
+            .unwrap_or_else(|| match binding.texture_role {
+                LegacyTextureRole::FaceSemantic => masks.face_state.clone(),
+                LegacyTextureRole::BodyInstances => masks.body_state.clone(),
+            });
+        nodes.push(region_node(binding.region_id, binding.kind, masks, state));
+    }
+    if masks.face_rgba.is_none() {
+        nodes.push(region_node(
+            RegionId(1),
+            RegionKind::FaceSkin,
+            masks,
+            masks.face_state.clone(),
+        ));
+    }
+    if masks.body_rgba.is_none() {
+        nodes.push(region_node(
+            RegionId(10),
+            RegionKind::BodySkin,
+            masks,
+            masks.body_state.clone(),
+        ));
+    }
+    RegionGraph {
+        schema_version: 1,
+        nodes,
+    }
+}
+
+fn binding_coverage_state(bytes: &[u8], binding: LegacyRegionBinding) -> RegionState {
+    let channel = binding.channel.index();
+    let has_coverage = bytes
+        .chunks_exact(4)
+        .any(|pixel| binding.predicate.matches(pixel[channel]));
+    RegionState::Ready {
+        coverage: if has_coverage {
+            CoverageSummary::NonZero
+        } else {
+            CoverageSummary::Zero
+        },
+    }
+}
+
+fn region_node(
+    id: RegionId,
+    kind: RegionKind,
+    masks: &RuntimeMasks,
+    state: RegionState,
+) -> RegionNode {
+    RegionNode {
+        id,
+        kind,
+        coordinate_space: CoordinateSpace::SourcePixels,
+        extent: RegionExtent {
+            x: 0,
+            y: 0,
+            width: masks.width,
+            height: masks.height,
+        },
+        provenance: RegionProvenance {
+            producer: "legacy-runtime-masks".into(),
+            revision: "face-rgba-body-slots-v1".into(),
+            schema_version: 1,
+        },
+        state,
+        parents: Vec::new(),
+    }
+}
+
+pub trait LegacyRegionSink {
+    fn set_face_semantic(&self, width: u32, height: u32, rgba: &[u8]);
+    fn disable_face_semantic(&self);
+    fn set_body_legacy(&self, width: u32, height: u32, mask: &[u8]);
+    fn set_body_instances(&self, width: u32, height: u32, rgba: &[u8], slot_face_indices: [i32; 4]);
+    fn disable_body(&self);
+}
+
+impl LegacyRegionSink for pm_engine::Engine {
+    fn set_face_semantic(&self, width: u32, height: u32, rgba: &[u8]) {
+        pm_engine::Engine::set_mask(self, width, height, rgba);
+    }
+
+    fn disable_face_semantic(&self) {
+        pm_engine::Engine::set_mask(self, 1, 1, &[0, 0, 0, 0]);
+    }
+
+    fn set_body_legacy(&self, width: u32, height: u32, mask: &[u8]) {
+        pm_engine::Engine::set_body_mask(self, width, height, mask);
+    }
+
+    fn set_body_instances(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        slot_face_indices: [i32; 4],
+    ) {
+        pm_engine::Engine::set_body_instances(self, width, height, rgba, slot_face_indices);
+    }
+
+    fn disable_body(&self) {
+        pm_engine::Engine::set_body_mask(self, 1, 1, &[0]);
+    }
+}
+
+pub fn publish_runtime_masks(
+    sink: &impl LegacyRegionSink,
+    masks: &RuntimeMasks,
+) -> Result<(), String> {
+    validate_runtime_masks(masks)?;
+    match masks.face_rgba.as_deref() {
+        Some(face) => sink.set_face_semantic(masks.width, masks.height, face),
+        None => sink.disable_face_semantic(),
+    }
+    match (masks.body_mode, masks.body_rgba.as_deref()) {
+        (1, Some(body)) => {
+            let union = body
+                .chunks_exact(4)
+                .map(|pixel| pixel[0])
+                .collect::<Vec<_>>();
+            sink.set_body_legacy(masks.width, masks.height, &union);
+        }
+        (2, Some(body)) => sink.set_body_instances(
+            masks.width,
+            masks.height,
+            body,
+            masks.body_slot_face_indices,
+        ),
+        _ => sink.disable_body(),
+    }
+    Ok(())
+}
+
+pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
+    if masks.width == 0 || masks.height == 0 {
+        return Err("区域纹理尺寸必须大于零".into());
+    }
+    let pixel_count = masks
+        .width
+        .checked_mul(masks.height)
+        .ok_or("区域纹理尺寸溢出")? as usize;
+    let rgba_len = pixel_count.checked_mul(4).ok_or("区域纹理长度溢出")?;
+
+    match masks.face_rgba.as_deref() {
+        Some(face) if face.len() != rgba_len => return Err("脸部区域 RGBA 长度不匹配".into()),
+        Some(_) if !matches!(masks.face_state, RegionState::Ready { .. }) => {
+            return Err("脸部区域 payload 必须处于 Ready".into())
+        }
+        None if matches!(masks.face_state, RegionState::Ready { .. }) => {
+            return Err("Ready 脸部区域缺少 payload".into())
+        }
+        _ => {}
+    }
+
+    match (masks.body_mode, masks.body_rgba.as_deref()) {
+        (0, None) => {
+            if matches!(masks.body_state, RegionState::Ready { .. }) {
+                return Err("Ready 身体区域缺少 payload".into());
+            }
+            if masks.body_slot_face_indices != [-1; 4] {
+                return Err("禁用身体区域不能保留人物 slot".into());
+            }
+        }
+        (1, Some(body)) => {
+            if body.len() != rgba_len {
+                return Err("legacy 身体区域 RGBA 长度不匹配".into());
+            }
+            if !matches!(masks.body_state, RegionState::Ready { .. }) {
+                return Err("legacy 身体区域 payload 必须处于 Ready".into());
+            }
+            if masks.body_slot_face_indices != [-1; 4] {
+                return Err("legacy 身体区域不能保留人物 slot".into());
+            }
+        }
+        (2, Some(body)) => {
+            if body.len() != rgba_len {
+                return Err("身体实例 RGBA 长度不匹配".into());
+            }
+            if !matches!(masks.body_state, RegionState::Ready { .. }) {
+                return Err("身体实例 payload 必须处于 Ready".into());
+            }
+            if masks
+                .body_slot_face_indices
+                .iter()
+                .any(|face| !(-1..MAX_LEGACY_FACES).contains(face))
+            {
+                return Err("身体实例 face slot 超出 -1..7".into());
+            }
+        }
+        (0, Some(_)) => return Err("禁用身体区域不能携带 payload".into()),
+        (1 | 2, None) => return Err("启用身体区域缺少 payload".into()),
+        _ => return Err("body_mode 只能为 0、1 或 2".into()),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        Face(u32, u32, Vec<u8>),
+        FaceDisabled,
+        BodyLegacy(u32, u32, Vec<u8>),
+        BodyInstances(u32, u32, Vec<u8>, [i32; 4]),
+        BodyDisabled,
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        calls: RefCell<Vec<Call>>,
+    }
+
+    impl LegacyRegionSink for RecordingSink {
+        fn set_face_semantic(&self, width: u32, height: u32, rgba: &[u8]) {
+            self.calls
+                .borrow_mut()
+                .push(Call::Face(width, height, rgba.to_vec()));
+        }
+
+        fn disable_face_semantic(&self) {
+            self.calls.borrow_mut().push(Call::FaceDisabled);
+        }
+
+        fn set_body_legacy(&self, width: u32, height: u32, mask: &[u8]) {
+            self.calls
+                .borrow_mut()
+                .push(Call::BodyLegacy(width, height, mask.to_vec()));
+        }
+
+        fn set_body_instances(
+            &self,
+            width: u32,
+            height: u32,
+            rgba: &[u8],
+            slot_face_indices: [i32; 4],
+        ) {
+            self.calls.borrow_mut().push(Call::BodyInstances(
+                width,
+                height,
+                rgba.to_vec(),
+                slot_face_indices,
+            ));
+        }
+
+        fn disable_body(&self) {
+            self.calls.borrow_mut().push(Call::BodyDisabled);
+        }
+    }
+
+    fn masks(
+        face: Option<Vec<u8>>,
+        body: Option<Vec<u8>>,
+        body_mode: u8,
+        slots: [i32; 4],
+    ) -> RuntimeMasks {
+        RuntimeMasks::from_analysis(
+            2,
+            1,
+            face,
+            RegionState::Empty,
+            body,
+            RegionState::Empty,
+            body_mode,
+            slots,
+        )
+    }
+
+    #[test]
+    fn bindings_keep_lips_and_hair_alpha_semantics_distinct() {
+        let face = vec![0, 0, 0, 128, 0, 0, 0, 255];
+        let masks = masks(Some(face), None, 0, [-1; 4]);
+        let bindings = legacy_region_bindings(&masks);
+        let lips = bindings
+            .iter()
+            .find(|binding| binding.kind == RegionKind::Lips)
+            .unwrap();
+        let hair = bindings
+            .iter()
+            .find(|binding| binding.kind == RegionKind::Hair)
+            .unwrap();
+        assert_eq!(lips.channel, LegacyChannel::Alpha);
+        assert_eq!(lips.predicate, LegacyValuePredicate::AtLeast(192));
+        assert_eq!(lips.coverage_decode, LegacyCoverageDecode::Normalized);
+        assert_eq!(lips.sampling, LegacySampling::Linear);
+        assert_eq!(hair.channel, LegacyChannel::Alpha);
+        assert_eq!(hair.predicate, LegacyValuePredicate::Exact(128));
+        assert_eq!(hair.coverage_decode, LegacyCoverageDecode::Binary);
+        assert_eq!(hair.sampling, LegacySampling::Nearest);
+
+        let graph = describe_regions(&masks);
+        let lips_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == RegionKind::Lips)
+            .unwrap();
+        let hair_node = graph
+            .nodes
+            .iter()
+            .find(|node| node.kind == RegionKind::Hair)
+            .unwrap();
+        assert!(matches!(
+            lips_node.state,
+            RegionState::Ready {
+                coverage: CoverageSummary::NonZero
+            }
+        ));
+        assert!(matches!(
+            hair_node.state,
+            RegionState::Ready {
+                coverage: CoverageSummary::NonZero
+            }
+        ));
+    }
+
+    #[test]
+    fn publishes_face_only_legacy_body_and_four_person_instances() {
+        let sink = RecordingSink::default();
+        let face_only = masks(Some(vec![0; 8]), None, 0, [-1; 4]);
+        assert_eq!(legacy_region_bindings(&face_only).len(), 5);
+        publish_runtime_masks(&sink, &face_only).unwrap();
+        assert_eq!(
+            sink.calls.borrow().as_slice(),
+            [Call::Face(2, 1, vec![0; 8]), Call::BodyDisabled]
+        );
+
+        sink.calls.borrow_mut().clear();
+        let legacy = masks(None, Some(vec![9, 1, 2, 3, 8, 4, 5, 6]), 1, [-1; 4]);
+        let legacy_bindings = legacy_region_bindings(&legacy);
+        assert_eq!(legacy_bindings.len(), 1);
+        assert_eq!(legacy_bindings[0].scope, LegacyRegionScope::Global);
+        assert_eq!(legacy_bindings[0].channel, LegacyChannel::Red);
+        publish_runtime_masks(&sink, &legacy).unwrap();
+        assert_eq!(
+            sink.calls.borrow().as_slice(),
+            [Call::FaceDisabled, Call::BodyLegacy(2, 1, vec![9, 8])]
+        );
+
+        sink.calls.borrow_mut().clear();
+        let instances = masks(None, Some(vec![1, 2, 3, 4, 5, 6, 7, 8]), 2, [0, 1, 2, 3]);
+        let instance_bindings = legacy_region_bindings(&instances);
+        assert_eq!(instance_bindings.len(), 4);
+        for (slot, binding) in instance_bindings.iter().enumerate() {
+            assert_eq!(
+                binding.scope,
+                LegacyRegionScope::BodySlot {
+                    slot: slot as u8,
+                    legacy_face_index: slot as u8,
+                }
+            );
+        }
+        publish_runtime_masks(&sink, &instances).unwrap();
+        assert_eq!(
+            sink.calls.borrow().as_slice(),
+            [
+                Call::FaceDisabled,
+                Call::BodyInstances(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8], [0, 1, 2, 3])
+            ]
+        );
+    }
+
+    #[test]
+    fn ready_zero_coverage_keeps_full_size_texture_while_empty_disables() {
+        let sink = RecordingSink::default();
+        let zero = masks(Some(vec![0; 8]), None, 0, [-1; 4]);
+        assert!(matches!(
+            zero.face_state,
+            RegionState::Ready {
+                coverage: CoverageSummary::Zero
+            }
+        ));
+        publish_runtime_masks(&sink, &zero).unwrap();
+        assert_eq!(sink.calls.borrow()[0], Call::Face(2, 1, vec![0; 8]));
+
+        sink.calls.borrow_mut().clear();
+        let empty = masks(None, None, 0, [-1; 4]);
+        let empty_graph = describe_regions(&empty);
+        assert!(empty_graph
+            .nodes
+            .iter()
+            .all(|node| matches!(node.state, RegionState::Empty)));
+        publish_runtime_masks(&sink, &empty).unwrap();
+        assert_eq!(
+            sink.calls.borrow().as_slice(),
+            [Call::FaceDisabled, Call::BodyDisabled]
+        );
+    }
+
+    #[test]
+    fn invalid_bundle_performs_no_sink_calls() {
+        let invalid_bundles = [
+            RuntimeMasks::from_analysis(
+                0,
+                1,
+                None,
+                RegionState::Empty,
+                None,
+                RegionState::Empty,
+                0,
+                [-1; 4],
+            ),
+            masks(Some(vec![0; 7]), None, 0, [-1; 4]),
+            masks(None, Some(vec![0; 7]), 1, [-1; 4]),
+            masks(None, Some(vec![0; 8]), 3, [-1; 4]),
+            masks(None, Some(vec![0; 8]), 2, [0, 8, -1, -1]),
+        ];
+        for invalid in invalid_bundles {
+            let sink = RecordingSink::default();
+            assert!(publish_runtime_masks(&sink, &invalid).is_err());
+            assert!(sink.calls.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn cache_completion_requires_both_artifacts_to_be_ready_or_empty() {
+        let ready_zero = masks(Some(vec![0; 8]), None, 0, [-1; 4]);
+        assert!(ready_zero.is_completed_cache_hit());
+        assert!(masks(None, None, 0, [-1; 4]).is_completed_cache_hit());
+
+        for state in [
+            RegionState::Missing,
+            RegionState::Failed {
+                code: "inference".into(),
+            },
+            RegionState::Stale,
+        ] {
+            let mut face_incomplete = masks(None, None, 0, [-1; 4]);
+            face_incomplete.face_state = state.clone();
+            assert!(!face_incomplete.is_completed_cache_hit());
+
+            let mut body_incomplete = masks(None, None, 0, [-1; 4]);
+            body_incomplete.body_state = state;
+            assert!(!body_incomplete.is_completed_cache_hit());
+        }
+    }
+
+    #[test]
+    fn store_preserves_mru_budget_and_arc_snapshots() {
+        let mut store = RuntimeRegionStore::with_budget(16);
+        let a = store
+            .insert("a".into(), masks(Some(vec![1; 8]), None, 0, [-1; 4]))
+            .unwrap();
+        store
+            .insert("b".into(), masks(Some(vec![2; 8]), None, 0, [-1; 4]))
+            .unwrap();
+        assert_eq!(store.paths(), vec!["a", "b"]);
+        assert!(Arc::ptr_eq(&a, &store.get("a").unwrap()));
+        assert_eq!(store.paths(), vec!["b", "a"]);
+
+        let held = store.get("a").unwrap();
+        store
+            .insert("c".into(), masks(Some(vec![3; 8]), None, 0, [-1; 4]))
+            .unwrap();
+        assert_eq!(store.paths(), vec!["a", "c"]);
+        store
+            .insert(
+                "d".into(),
+                masks(Some(vec![4; 8]), Some(vec![4; 8]), 1, [-1; 4]),
+            )
+            .unwrap();
+        assert_eq!(store.paths(), vec!["d"]);
+        assert_eq!(held.face_rgba.as_ref().unwrap()[0], 1);
+    }
+
+    #[test]
+    fn invalid_replacement_preserves_existing_entry_mru_and_used_bytes() {
+        let mut store = RuntimeRegionStore::with_budget(64);
+        let original = store
+            .insert("a".into(), masks(Some(vec![1; 8]), None, 0, [-1; 4]))
+            .unwrap();
+        store
+            .insert("b".into(), masks(Some(vec![2; 8]), None, 0, [-1; 4]))
+            .unwrap();
+        assert!(Arc::ptr_eq(&original, &store.get("a").unwrap()));
+        let paths_before = store.paths();
+        let used_bytes_before = store.total_bytes();
+
+        let invalid = masks(Some(vec![9; 7]), None, 0, [-1; 4]);
+        assert!(store.insert("a".into(), invalid).is_err());
+        assert_eq!(store.paths(), paths_before);
+        assert_eq!(store.total_bytes(), used_bytes_before);
+
+        let retained = store.get("a").unwrap();
+        assert!(Arc::ptr_eq(&retained, &original));
+        assert_eq!(retained.face_rgba.as_deref(), Some(&[1; 8][..]));
+    }
+
+    #[test]
+    fn deleting_face_remaps_cached_body_slots_and_snapshot_graph_shares_payload() {
+        let mut store = RuntimeRegionStore::default();
+        let inserted = store
+            .insert(
+                "photo".into(),
+                masks(None, Some(vec![1; 8]), 2, [1, 0, 3, -1]),
+            )
+            .unwrap();
+        let snapshot = store.snapshot("photo").unwrap();
+        assert!(Arc::ptr_eq(&inserted, &snapshot.masks));
+        assert!(!snapshot.graph.nodes.is_empty());
+
+        let updated = store.remap_deleted_face("photo", 0).unwrap();
+        assert_eq!(updated.body_slot_face_indices, [0, -1, 2, -1]);
+        assert_eq!(snapshot.masks.body_slot_face_indices, [1, 0, 3, -1]);
+    }
+}

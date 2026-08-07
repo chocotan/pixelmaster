@@ -5,7 +5,7 @@ edition = "2021"
 build = "build.rs"
 
 [workspace]
-members = ["engine", "pm-ai"]
+members = ["engine", "pm-ai", "pm-domain"]
 
 [lib]
 name = "pixelmaster_lib"
@@ -21,6 +21,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
 pm-engine = { path = "engine" }
 pm-ai = { path = "pm-ai" }
+pm-domain = { path = "pm-domain" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tauri-plugin-dialog = "2"
 anyhow = "1"

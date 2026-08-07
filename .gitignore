@@ -6,4 +6,5 @@ src-tauri/target/
 models/
 example-raw/
 .mcp.json
+.pi-subagents/
 .learnings/

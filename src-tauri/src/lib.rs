@@ -9,6 +9,9 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use tauri::Manager;
 
+pub use core::regions::RuntimeMasks;
+use core::regions::RuntimeRegionStore;
+
 pub struct PhotoEntry {
     pub path: String,
     pub name: String,
@@ -35,17 +38,6 @@ pub struct Library {
 }
 
 #[derive(Clone)]
-pub struct RuntimeMasks {
-    pub width: u32,
-    pub height: u32,
-    pub face_rgba: Option<Vec<u8>>,
-    /// RGBA contains legacy union in R (mode=1) or four person instances (mode=2).
-    pub body_rgba: Option<Vec<u8>>,
-    pub body_mode: u8,
-    pub body_slot_face_indices: [i32; 4],
-}
-
-#[derive(Clone)]
 pub struct RuntimeInpaintAsset {
     pub id: String,
     pub rect: [u32; 4],
@@ -68,8 +60,8 @@ pub struct AppState {
     pub body_parser: Arc<Mutex<Option<Arc<Mutex<pm_ai::body_parser::BodyParser>>>>>,
     pub pose: Arc<Mutex<Option<Arc<Mutex<pm_ai::pose::PoseEstimator>>>>>,
     pub lama: Arc<Mutex<Option<Arc<Mutex<pm_ai::inpaint::LamaInpaint>>>>>,
-    /// 最近照片的运行时像素 mask；按 128 MiB 字节预算淘汰且不进入工程 JSON。
-    pub mask_cache: Mutex<VecDeque<(String, Arc<RuntimeMasks>)>>,
+    /// 最近照片的运行时区域；唯一的 128 MiB MRU/LRU 所有者，不进入工程 JSON。
+    pub region_store: Mutex<RuntimeRegionStore>,
     /// LaMa patch 只在 Rust 运行时缓存；重启后需重新生成。
     pub inpaint_cache: Mutex<VecDeque<(String, Arc<RuntimeInpaintAssets>)>>,
     pub inpaint_sequence: std::sync::atomic::AtomicU64,
@@ -97,7 +89,7 @@ pub fn run() {
                 body_parser: Arc::new(Mutex::new(None)),
                 pose: Arc::new(Mutex::new(None)),
                 lama: Arc::new(Mutex::new(None)),
-                mask_cache: Mutex::new(VecDeque::new()),
+                region_store: Mutex::new(RuntimeRegionStore::default()),
                 inpaint_cache: Mutex::new(VecDeque::new()),
                 inpaint_sequence: std::sync::atomic::AtomicU64::new(1),
                 selection_lock: tokio::sync::Mutex::new(()),

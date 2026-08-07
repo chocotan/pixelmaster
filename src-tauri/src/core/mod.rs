@@ -1,5 +1,6 @@
-//! Core scheduling: task queue, project/DAG state, presets.
-//! Placeholder for M0 — see docs/02-技术方案.md §6.1.
+//! Core scheduling, region assets, project/DAG state and presets.
+
+pub mod regions;
 
 pub mod project {
     /// DAG node parameters + undo/redo history stack (M1).

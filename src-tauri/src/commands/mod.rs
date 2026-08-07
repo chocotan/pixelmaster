@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::State;
 
+use crate::core::regions::publish_runtime_masks;
 use crate::{AppState, RuntimeInpaintAsset, RuntimeInpaintAssets, RuntimeMasks};
 
 pub type RenderRequest = pm_engine::AdjustParams;
@@ -101,28 +102,42 @@ fn get_scrfd(resources: &AnalysisResources) -> Option<Arc<Mutex<pm_ai::scrfd::Sc
     guard.clone()
 }
 
-fn get_parser(resources: &AnalysisResources) -> Option<Arc<Mutex<pm_ai::parser::FaceParser>>> {
+fn get_parser(
+    resources: &AnalysisResources,
+) -> Result<Option<Arc<Mutex<pm_ai::parser::FaceParser>>>, &'static str> {
     let mut guard = resources.parser.lock().unwrap();
-    if guard.is_none() {
-        let path = model_path("face_parsing_resnet18.onnx")?;
-        *guard = pm_ai::parser::FaceParser::new(&path)
-            .ok()
-            .map(|parser| Arc::new(Mutex::new(parser)));
+    if let Some(parser) = guard.as_ref() {
+        return Ok(Some(parser.clone()));
     }
-    guard.clone()
+    let Some(path) = model_path("face_parsing_resnet18.onnx") else {
+        return Ok(None);
+    };
+    let parser = pm_ai::parser::FaceParser::new(&path).map_err(|error| {
+        eprintln!("[ai] face parser initialization failed: {error:#}");
+        "face-parser-init"
+    })?;
+    let parser = Arc::new(Mutex::new(parser));
+    *guard = Some(parser.clone());
+    Ok(Some(parser))
 }
 
 fn get_body_parser(
     resources: &AnalysisResources,
-) -> Option<Arc<Mutex<pm_ai::body_parser::BodyParser>>> {
+) -> Result<Option<Arc<Mutex<pm_ai::body_parser::BodyParser>>>, &'static str> {
     let mut guard = resources.body_parser.lock().unwrap();
-    if guard.is_none() {
-        let path = model_path("schp_atr18_int8.onnx")?;
-        *guard = pm_ai::body_parser::BodyParser::new(&path)
-            .ok()
-            .map(|parser| Arc::new(Mutex::new(parser)));
+    if let Some(parser) = guard.as_ref() {
+        return Ok(Some(parser.clone()));
     }
-    guard.clone()
+    let Some(path) = model_path("schp_atr18_int8.onnx") else {
+        return Ok(None);
+    };
+    let parser = pm_ai::body_parser::BodyParser::new(&path).map_err(|error| {
+        eprintln!("[ai] body parser initialization failed: {error:#}");
+        "body-parser-init"
+    })?;
+    let parser = Arc::new(Mutex::new(parser));
+    *guard = Some(parser.clone());
+    Ok(Some(parser))
 }
 
 fn get_pose(resources: &AnalysisResources) -> Option<Arc<Mutex<pm_ai::pose::PoseEstimator>>> {
@@ -136,21 +151,69 @@ fn get_pose(resources: &AnalysisResources) -> Option<Arc<Mutex<pm_ai::pose::Pose
     guard.clone()
 }
 
+#[derive(Debug)]
+enum ArtifactOutcome<T> {
+    Ready(T),
+    Empty,
+    Missing,
+    Failed { code: &'static str },
+}
+
+impl<T> ArtifactOutcome<T> {
+    fn as_ref(&self) -> Option<&T> {
+        match self {
+            Self::Ready(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn map<U>(self, map: impl FnOnce(T) -> U) -> ArtifactOutcome<U> {
+        match self {
+            Self::Ready(value) => ArtifactOutcome::Ready(map(value)),
+            Self::Empty => ArtifactOutcome::Empty,
+            Self::Missing => ArtifactOutcome::Missing,
+            Self::Failed { code } => ArtifactOutcome::Failed { code },
+        }
+    }
+
+    fn into_runtime_parts(self) -> (Option<T>, pm_domain::RegionState) {
+        match self {
+            // RuntimeMasks::from_analysis derives the Ready coverage state from this payload.
+            Self::Ready(value) => (Some(value), pm_domain::RegionState::Missing),
+            Self::Empty => (None, pm_domain::RegionState::Empty),
+            Self::Missing => (None, pm_domain::RegionState::Missing),
+            Self::Failed { code } => (None, pm_domain::RegionState::Failed { code: code.into() }),
+        }
+    }
+}
+
 /// 合成 RGBA 语义 mask：R=皮肤/鼻，G=口腔，B=眼/眉，A=唇(255)/头发(128)。
 fn build_mask(
     resources: &AnalysisResources,
     img: &image::RgbImage,
     faces: &[pm_ai::Face],
-) -> Option<Vec<u8>> {
-    let parser = get_parser(resources)?;
+) -> ArtifactOutcome<Vec<u8>> {
+    if faces.is_empty() {
+        return ArtifactOutcome::Empty;
+    }
+    let parser = match get_parser(resources) {
+        Ok(Some(parser)) => parser,
+        Ok(None) => return ArtifactOutcome::Missing,
+        Err(code) => return ArtifactOutcome::Failed { code },
+    };
     let (aw, ah) = (img.width(), img.height());
     let mut mask = vec![0u8; (aw * ah * 4) as usize];
-    let mut any = false;
+    let mut parser = parser.lock().unwrap();
     for f in faces {
-        let Ok(fm) = parser.lock().unwrap().parse(img, &f.bbox) else {
-            continue;
+        let fm = match parser.parse(img, &f.bbox) {
+            Ok(mask) => mask,
+            Err(error) => {
+                eprintln!("[ai] face parser execution failed: {error:#}");
+                return ArtifactOutcome::Failed {
+                    code: "face-parser-run",
+                };
+            }
         };
-        any = true;
         let [rx, ry, side] = fm.rect;
         let n = (fm.classes.len() as f32).sqrt() as u32; // 512
         for y in 0..side {
@@ -173,7 +236,62 @@ fn build_mask(
             }
         }
     }
-    any.then_some(mask)
+    ArtifactOutcome::Ready(mask)
+}
+
+fn build_body_mask(
+    resources: &AnalysisResources,
+    img: &image::RgbImage,
+) -> ArtifactOutcome<Vec<u8>> {
+    let parser = match get_body_parser(resources) {
+        Ok(Some(parser)) => parser,
+        Ok(None) => return ArtifactOutcome::Missing,
+        Err(code) => return ArtifactOutcome::Failed { code },
+    };
+    let result = {
+        let mut parser = parser.lock().unwrap();
+        parser.parse(img)
+    };
+    match result {
+        Ok(mask) => ArtifactOutcome::Ready(mask),
+        Err(error) => {
+            eprintln!("[ai] body parser execution failed: {error:#}");
+            ArtifactOutcome::Failed {
+                code: "body-parser-run",
+            }
+        }
+    }
+}
+
+fn runtime_masks_from_artifacts(
+    width: u32,
+    height: u32,
+    face: ArtifactOutcome<Vec<u8>>,
+    body: ArtifactOutcome<pm_ai::body_parser::BodyInstances>,
+) -> RuntimeMasks {
+    let (face_rgba, face_absent_state) = face.into_runtime_parts();
+    let (body_instances, body_absent_state) = body.into_runtime_parts();
+    let (body_rgba, body_mode, body_slot_face_indices) = match body_instances {
+        Some(instances) => {
+            let pm_ai::body_parser::BodyInstances {
+                rgba,
+                slot_face_indices,
+                legacy,
+            } = instances;
+            (Some(rgba), if legacy { 1 } else { 2 }, slot_face_indices)
+        }
+        None => (None, 0, [-1; 4]),
+    };
+    RuntimeMasks::from_analysis(
+        width,
+        height,
+        face_rgba,
+        face_absent_state,
+        body_rgba,
+        body_absent_state,
+        body_mode,
+        body_slot_face_indices,
+    )
 }
 
 /// Robust face reference from semantic skin pixels. A trimmed channel mean
@@ -262,6 +380,82 @@ mod skin_tone_tests {
     }
 }
 
+#[cfg(test)]
+mod artifact_outcome_tests {
+    use super::{runtime_masks_from_artifacts, ArtifactOutcome};
+    use pm_domain::{CoverageSummary, RegionState};
+
+    fn body(rgba: Vec<u8>) -> pm_ai::body_parser::BodyInstances {
+        pm_ai::body_parser::BodyInstances {
+            rgba,
+            slot_face_indices: [-1; 4],
+            legacy: true,
+        }
+    }
+
+    #[test]
+    fn artifact_outcomes_preserve_empty_missing_and_failed_states() {
+        let empty =
+            runtime_masks_from_artifacts(2, 1, ArtifactOutcome::Empty, ArtifactOutcome::Empty);
+        assert_eq!(empty.face_state, RegionState::Empty);
+        assert_eq!(empty.body_state, RegionState::Empty);
+        assert!(empty.is_completed_cache_hit());
+
+        let missing =
+            runtime_masks_from_artifacts(2, 1, ArtifactOutcome::Missing, ArtifactOutcome::Missing);
+        assert_eq!(missing.face_state, RegionState::Missing);
+        assert_eq!(missing.body_state, RegionState::Missing);
+        assert!(!missing.is_completed_cache_hit());
+
+        let failed = runtime_masks_from_artifacts(
+            2,
+            1,
+            ArtifactOutcome::Failed {
+                code: "face-parser-run",
+            },
+            ArtifactOutcome::Failed {
+                code: "body-parser-run",
+            },
+        );
+        assert_eq!(
+            failed.face_state,
+            RegionState::Failed {
+                code: "face-parser-run".into()
+            }
+        );
+        assert_eq!(
+            failed.body_state,
+            RegionState::Failed {
+                code: "body-parser-run".into()
+            }
+        );
+        assert!(!failed.is_completed_cache_hit());
+    }
+
+    #[test]
+    fn successful_zero_coverage_artifacts_remain_ready() {
+        let masks = runtime_masks_from_artifacts(
+            2,
+            1,
+            ArtifactOutcome::Ready(vec![0; 8]),
+            ArtifactOutcome::Ready(body(vec![0; 8])),
+        );
+        assert_eq!(
+            masks.face_state,
+            RegionState::Ready {
+                coverage: CoverageSummary::Zero
+            }
+        );
+        assert_eq!(
+            masks.body_state,
+            RegionState::Ready {
+                coverage: CoverageSummary::Zero
+            }
+        );
+        assert!(masks.is_completed_cache_hit());
+    }
+}
+
 fn get_landmark(state: &AnalysisResources) -> Option<Arc<Mutex<pm_ai::landmark::Landmark106>>> {
     let mut guard = state.landmark.lock().unwrap();
     if guard.is_none() {
@@ -304,7 +498,13 @@ fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, Runtime
     }
     let scale = sw as f32 / aw as f32;
     let t0 = std::time::Instant::now();
-    let mut faces = det.lock().unwrap().detect(&img).unwrap_or_default();
+    let mut faces = match det.lock().unwrap().detect(&img) {
+        Ok(faces) => faces,
+        Err(error) => {
+            eprintln!("[ai] SCRFD execution failed: {error:#}");
+            return None;
+        }
+    };
     let mut poses = get_pose(state)
         .and_then(|pose| pose.lock().unwrap().detect(&img).ok())
         .unwrap_or_default();
@@ -317,13 +517,12 @@ fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, Runtime
             );
         }
     }
-    // 语义分割 mask（分析图坐标系，直接上传引擎），同时提取每脸稳定肤色参考。
+    // 语义分割 mask（分析图坐标系）；同时提取每脸稳定肤色参考。
     let semantic_mask = build_mask(state, &img, &faces);
     if let Some(mask) = semantic_mask.as_ref() {
         for face in &mut faces {
             face.skin_tone = estimate_skin_tone(&img, mask, &face.bbox);
         }
-        state.engine.set_mask(aw, ah, mask);
         if std::env::var("PM_AI_DEBUG").is_ok() {
             let _ = image::save_buffer(
                 "/tmp/pm_mask.png",
@@ -333,29 +532,14 @@ fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, Runtime
                 image::ExtendedColorType::Rgba8,
             );
         }
-    } else {
-        state.engine.set_mask(1, 1, &[0, 0, 0, 0]);
     }
     // SCHP 先生成裸露皮肤 union，再由 pose 骨架拆成最多四个人物通道。
-    let body_union =
-        get_body_parser(state).and_then(|parser| parser.lock().unwrap().parse(&img).ok());
-    let body_instances = body_union
-        .as_ref()
-        .map(|mask| pm_ai::body_parser::split_body_mask(aw, ah, mask, &poses, &faces));
-    if let Some(instances) = body_instances.as_ref() {
-        if instances.legacy {
-            state
-                .engine
-                .set_body_mask(aw, ah, body_union.as_ref().unwrap());
-        } else {
-            state
-                .engine
-                .set_body_instances(aw, ah, &instances.rgba, instances.slot_face_indices);
-        }
+    let body_instances = build_body_mask(state, &img).map(|mask| {
+        let instances = pm_ai::body_parser::split_body_mask(aw, ah, &mask, &poses, &faces);
         if std::env::var("PM_AI_DEBUG").is_ok() {
             let _ = image::save_buffer(
                 "/tmp/pm_body_mask.png",
-                body_union.as_ref().unwrap(),
+                &mask,
                 aw,
                 ah,
                 image::ExtendedColorType::L8,
@@ -368,9 +552,8 @@ fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, Runtime
                 image::ExtendedColorType::Rgba8,
             );
         }
-    } else {
-        state.engine.set_body_mask(1, 1, &[0]);
-    }
+        instances
+    });
     // 106 关键点（分析图坐标系），随 bbox 一起换算回源图
     if let Some(lmk) = get_landmark(state) {
         let mut lmk = lmk.lock().unwrap();
@@ -419,26 +602,14 @@ fn analyze_photo(state: &AnalysisResources) -> Option<(pm_ai::AIContext, Runtime
             t0.elapsed().as_millis()
         );
     }
+    let masks = runtime_masks_from_artifacts(aw, ah, semantic_mask, body_instances);
     Some((
         pm_ai::AIContext {
             faces,
             poses,
             model: "scrfd_2.5g+lm106+pose17+person-mask-v3".into(),
         },
-        RuntimeMasks {
-            width: aw,
-            height: ah,
-            face_rgba: semantic_mask,
-            body_rgba: body_instances
-                .as_ref()
-                .map(|instances| instances.rgba.clone()),
-            body_mode: body_instances
-                .as_ref()
-                .map_or(0, |instances| if instances.legacy { 1 } else { 2 }),
-            body_slot_face_indices: body_instances
-                .as_ref()
-                .map_or([-1; 4], |instances| instances.slot_face_indices),
-        },
+        masks,
     ))
 }
 
@@ -520,98 +691,17 @@ fn refresh_cached_context(
         for (face, analysis_face) in ai.faces.iter_mut().zip(&analysis_faces) {
             face.skin_tone = estimate_skin_tone(&img, mask, &analysis_face.bbox);
         }
-        state.engine.set_mask(aw, ah, mask);
-    } else {
-        state.engine.set_mask(1, 1, &[0, 0, 0, 0]);
     }
-    let body_union =
-        get_body_parser(state).and_then(|parser| parser.lock().unwrap().parse(&img).ok());
-    let body_instances = body_union.as_ref().map(|mask| {
-        pm_ai::body_parser::split_body_mask(aw, ah, mask, &analysis_poses, &analysis_faces)
+    let body_instances = build_body_mask(state, &img).map(|mask| {
+        pm_ai::body_parser::split_body_mask(aw, ah, &mask, &analysis_poses, &analysis_faces)
     });
-    if let Some(instances) = body_instances.as_ref() {
-        if instances.legacy {
-            state
-                .engine
-                .set_body_mask(aw, ah, body_union.as_ref().unwrap());
-        } else {
-            state
-                .engine
-                .set_body_instances(aw, ah, &instances.rgba, instances.slot_face_indices);
-        }
-    } else {
-        state.engine.set_body_mask(1, 1, &[0]);
-    }
     ai.model = "scrfd_2.5g+lm106+pose17+person-mask-v3".into();
-    Some(RuntimeMasks {
-        width: aw,
-        height: ah,
-        face_rgba: face_mask,
-        body_rgba: body_instances
-            .as_ref()
-            .map(|instances| instances.rgba.clone()),
-        body_mode: body_instances
-            .as_ref()
-            .map_or(0, |instances| if instances.legacy { 1 } else { 2 }),
-        body_slot_face_indices: body_instances
-            .as_ref()
-            .map_or([-1; 4], |instances| instances.slot_face_indices),
-    })
-}
-
-const MASK_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
-
-fn runtime_masks_bytes(masks: &RuntimeMasks) -> usize {
-    masks.face_rgba.as_ref().map_or(0, Vec::len) + masks.body_rgba.as_ref().map_or(0, Vec::len)
-}
-
-fn upload_runtime_masks(state: &AppState, masks: &RuntimeMasks) {
-    if let Some(face) = masks.face_rgba.as_ref() {
-        state.engine.set_mask(masks.width, masks.height, face);
-    } else {
-        state.engine.set_mask(1, 1, &[0, 0, 0, 0]);
-    }
-    match (masks.body_mode, masks.body_rgba.as_ref()) {
-        (2, Some(body)) => state.engine.set_body_instances(
-            masks.width,
-            masks.height,
-            body,
-            masks.body_slot_face_indices,
-        ),
-        (1, Some(body)) => {
-            let union: Vec<u8> = body.chunks_exact(4).map(|pixel| pixel[0]).collect();
-            state
-                .engine
-                .set_body_mask(masks.width, masks.height, &union);
-        }
-        _ => state.engine.set_body_mask(1, 1, &[0]),
-    }
-}
-
-fn cached_runtime_masks(state: &AppState, path: &str) -> Option<Arc<RuntimeMasks>> {
-    let mut cache = state.mask_cache.lock().unwrap();
-    let position = cache.iter().position(|(key, _)| key == path)?;
-    let entry = cache.remove(position)?;
-    let masks = entry.1.clone();
-    cache.push_back(entry);
-    Some(masks)
-}
-
-fn cache_runtime_masks(state: &AppState, path: String, masks: RuntimeMasks) {
-    let mut cache = state.mask_cache.lock().unwrap();
-    if let Some(position) = cache.iter().position(|(key, _)| key == &path) {
-        cache.remove(position);
-    }
-    cache.push_back((path, Arc::new(masks)));
-    while cache.len() > 1
-        && cache
-            .iter()
-            .map(|(_, masks)| runtime_masks_bytes(masks))
-            .sum::<usize>()
-            > MASK_CACHE_BUDGET_BYTES
-    {
-        cache.pop_front();
-    }
+    Some(runtime_masks_from_artifacts(
+        aw,
+        ah,
+        face_mask,
+        body_instances,
+    ))
 }
 
 const INPAINT_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
@@ -1235,8 +1325,7 @@ pub async fn select_photo(
     // current source, never previous-photo faces, anchors or masks.
     state.engine.set_anchors(&[]);
     state.engine.set_faces(&[]);
-    state.engine.set_mask(1, 1, &[0, 0, 0, 0]);
-    state.engine.set_body_mask(1, 1, &[0]);
+    publish_runtime_masks(state.engine.as_ref(), &RuntimeMasks::disabled())?;
     if let Some(assets) = cached_inpaint_assets(&state, &cache_key) {
         upload_inpaint_assets(&state.engine, &assets)?;
     }
@@ -1250,15 +1339,18 @@ pub async fn select_photo(
         .entries
         .get(index)
         .and_then(|e| e.ai.clone());
-    let runtime_masks = cached_runtime_masks(&state, &cache_key);
+    let runtime_masks = state.region_store.lock().unwrap().get(&cache_key);
     if let Some(masks) = runtime_masks.as_ref() {
-        upload_runtime_masks(&state, masks);
+        publish_runtime_masks(state.engine.as_ref(), masks)?;
     }
+    let runtime_masks_completed = runtime_masks
+        .as_deref()
+        .map_or(false, RuntimeMasks::is_completed_cache_hit);
     let resources = AnalysisResources::from(state.inner());
     let ai = match cached {
         Some(mut context) => {
             let context_current = context.model == "scrfd_2.5g+lm106+pose17+person-mask-v3";
-            if runtime_masks.is_none() || !context_current {
+            if !runtime_masks_completed || !context_current {
                 let resources = resources.clone();
                 let (updated, masks) = tauri::async_runtime::spawn_blocking(move || {
                     let masks = refresh_cached_context(&resources, &mut context);
@@ -1268,7 +1360,12 @@ pub async fn select_photo(
                 .map_err(|error| format!("AI refresh task failed: {error}"))?;
                 context = updated;
                 if let Some(masks) = masks {
-                    cache_runtime_masks(&state, cache_key.clone(), masks);
+                    let masks = state
+                        .region_store
+                        .lock()
+                        .unwrap()
+                        .insert(cache_key.clone(), masks)?;
+                    publish_runtime_masks(state.engine.as_ref(), &masks)?;
                 }
             }
             if let Some(entry) = state.library.lock().unwrap().entries.get_mut(index) {
@@ -1281,7 +1378,12 @@ pub async fn select_photo(
                 .await
                 .map_err(|error| format!("AI analysis task failed: {error}"))?;
             if let Some((context, masks)) = result {
-                cache_runtime_masks(&state, cache_key, masks);
+                let masks = state
+                    .region_store
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, masks)?;
+                publish_runtime_masks(state.engine.as_ref(), &masks)?;
                 if let Some(entry) = state.library.lock().unwrap().entries.get_mut(index) {
                     entry.ai = Some(context.clone());
                 }
@@ -1444,6 +1546,98 @@ struct ProjectFile {
     photos: Vec<ProjectPhoto>,
 }
 
+#[cfg(test)]
+mod project_file_tests {
+    use super::{project_photo_curves, ProjectFile};
+
+    fn linear() -> Vec<(f32, f32)> {
+        vec![(0.0, 0.0), (1.0, 1.0)]
+    }
+
+    #[test]
+    fn v1_project_uses_legacy_master_curve_and_default_rgb_curves() {
+        let project: ProjectFile = serde_json::from_str(
+            r#"{
+                "version": 1,
+                "current": 0,
+                "photos": [{
+                    "path": "/tmp/legacy.jpg",
+                    "params": {},
+                    "curve": [[0.0, 0.1], [1.0, 0.9]]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(project.version, 1);
+        assert_eq!(project.photos[0].params.apply_curve, 1.0);
+        let curves = project_photo_curves(&project.photos[0]);
+        assert_eq!(curves[0], vec![(0.0, 0.1), (1.0, 0.9)]);
+        assert_eq!(curves[1], linear());
+        assert_eq!(curves[2], linear());
+        assert_eq!(curves[3], linear());
+    }
+
+    #[test]
+    fn missing_curve_fields_keep_all_channels_linear() {
+        let project: ProjectFile = serde_json::from_str(
+            r#"{
+                "version": 1,
+                "current": 0,
+                "photos": [{"path": "/tmp/default.jpg", "params": {}}]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_photo_curves(&project.photos[0]),
+            [linear(), linear(), linear(), linear(),]
+        );
+    }
+
+    #[test]
+    fn four_channel_curves_take_precedence_and_invalid_channels_stay_linear() {
+        let project: ProjectFile = serde_json::from_str(
+            r#"{
+                "version": 1,
+                "current": 0,
+                "photos": [{
+                    "path": "/tmp/rgb.jpg",
+                    "params": {},
+                    "curve": [[0.0, 0.2], [1.0, 0.8]],
+                    "curves": [
+                        [[0.0, 0.0], [1.0, 0.7]],
+                        [[0.0, 0.1]],
+                        [[0.0, 0.2], [1.0, 0.8]],
+                        [[0.0, 0.3], [1.0, 0.9]]
+                    ]
+                }]
+            }"#,
+        )
+        .unwrap();
+
+        let curves = project_photo_curves(&project.photos[0]);
+        assert_eq!(curves[0], vec![(0.0, 0.0), (1.0, 0.7)]);
+        assert_eq!(curves[1], linear());
+        assert_eq!(curves[2], vec![(0.0, 0.2), (1.0, 0.8)]);
+        assert_eq!(curves[3], vec![(0.0, 0.3), (1.0, 0.9)]);
+    }
+}
+
+fn project_photo_curves(photo: &ProjectPhoto) -> [Vec<(f32, f32)>; 4] {
+    let mut curves = crate::linear_curves();
+    if photo.curves.len() == 4 {
+        for (channel, points) in photo.curves.iter().enumerate() {
+            if points.len() >= 2 {
+                curves[channel] = points.clone();
+            }
+        }
+    } else if photo.curve.len() >= 2 {
+        curves[0] = photo.curve.clone();
+    }
+    curves
+}
+
 #[tauri::command]
 pub fn save_project(path: String, state: State<'_, AppState>) -> Result<(), String> {
     let lib = state.library.lock().unwrap();
@@ -1495,19 +1689,7 @@ pub async fn load_project(
                 path: p.path.clone(),
                 params: p.params,
                 ai: None,
-                curves: {
-                    let mut c = crate::linear_curves();
-                    if p.curves.len() == 4 {
-                        for i in 0..4 {
-                            if p.curves[i].len() >= 2 {
-                                c[i] = p.curves[i].clone();
-                            }
-                        }
-                    } else if p.curve.len() >= 2 {
-                        c[0] = p.curve.clone(); // legacy master curve
-                    }
-                    c
-                },
+                curves: project_photo_curves(p),
             })
             .collect();
         lib.current = None;
@@ -1874,17 +2056,11 @@ pub async fn delete_face(
         return Ok(());
     }
 
-    let updated_masks = {
-        let mut cache = state.mask_cache.lock().unwrap();
-        cache
-            .iter_mut()
-            .find(|(key, _)| key == &path)
-            .map(|(_, masks)| {
-                let masks = Arc::make_mut(masks);
-                remap_body_slots(&mut masks.body_slot_face_indices, face);
-                masks.clone()
-            })
-    };
+    let updated_masks = state
+        .region_store
+        .lock()
+        .unwrap()
+        .remap_deleted_face(&path, face);
     if current {
         if let Some((width, height)) = state.engine.source_size() {
             let packed = pack_faces_for_engine(&faces, width, height);
@@ -1893,7 +2069,7 @@ pub async fn delete_face(
             state.engine.set_faces(&[]);
         }
         if let Some(masks) = updated_masks.as_ref() {
-            upload_runtime_masks(&state, masks);
+            publish_runtime_masks(state.engine.as_ref(), masks)?;
         }
     }
     Ok(())

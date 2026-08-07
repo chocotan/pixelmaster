@@ -257,6 +257,14 @@ pub struct Engine {
 }
 
 const MAX_LEVELS: u32 = 4; // 1/1, 1/2, 1/4, 1/8
+const PARAMS_UNIFORM_BYTES: usize = 384;
+const MASK_FLAG_OFFSET: usize = 16 * 11; // b7.x
+const WARP_FLAG_OFFSET: usize = 16 * 13 + 12; // b9.w
+const BODY_MASK_FLAG_OFFSET: usize = 16 * 14 + 12; // b10.w
+const MAX_FACES: usize = 8;
+const FACE_PUBLIC_FLOATS: usize = 32;
+const FACE_GPU_FLOATS: usize = 36;
+const FACE_BODY_SLOT_FIELD: usize = 32;
 
 impl Engine {
     pub async fn new() -> Result<Self> {
@@ -584,7 +592,7 @@ impl Engine {
         );
         let face_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("faces"),
-            size: 8 * 36 * 4,
+            size: (MAX_FACES * FACE_GPU_FLOATS * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -628,7 +636,7 @@ impl Engine {
             }),
             anchor_buffer,
             anchor_active: std::sync::atomic::AtomicBool::new(false),
-            face_bytes: std::sync::Mutex::new(vec![0u8; 8 * 32 * 4]),
+            face_bytes: std::sync::Mutex::new(vec![0u8; MAX_FACES * FACE_PUBLIC_FLOATS * 4]),
             warp_field: std::sync::RwLock::new(warp_field),
             warp_confidence_buffer,
             warp_cache: std::sync::Mutex::new(WarpCache::default()),
@@ -1369,10 +1377,11 @@ impl Engine {
     /// Upload face data: the public contract remains 32 f32 per face. A ninth
     /// internal vec4 stores body-slot metadata for the shader.
     pub fn set_faces(&self, faces: &[[f32; 32]]) {
-        let mut buf = vec![0u8; 8 * 32 * 4];
-        for (i, f) in faces.iter().take(8).enumerate() {
+        let mut buf = vec![0u8; MAX_FACES * FACE_PUBLIC_FLOATS * 4];
+        for (i, f) in faces.iter().take(MAX_FACES).enumerate() {
             for (j, v) in f.iter().enumerate() {
-                buf[(i * 32 + j) * 4..(i * 32 + j) * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                buf[(i * FACE_PUBLIC_FLOATS + j) * 4..(i * FACE_PUBLIC_FLOATS + j + 1) * 4]
+                    .copy_from_slice(&v.to_le_bytes());
             }
         }
         self.upload_faces_with_body_slots(&buf);
@@ -1387,20 +1396,7 @@ impl Engine {
 
     fn upload_faces_with_body_slots(&self, source: &[u8]) {
         let slots = *self.body_slot_faces.lock().unwrap();
-        let mut gpu = vec![0u8; 8 * 36 * 4];
-        for face_index in 0..8 {
-            let source_start = face_index * 32 * 4;
-            let target_start = face_index * 36 * 4;
-            gpu[target_start..target_start + 32 * 4]
-                .copy_from_slice(&source[source_start..source_start + 32 * 4]);
-        }
-        for (slot, face_index) in slots.into_iter().enumerate() {
-            if face_index < 0 {
-                continue;
-            }
-            let offset = (face_index as usize * 36 + 32) * 4;
-            gpu[offset..offset + 4].copy_from_slice(&((slot + 1) as f32).to_le_bytes());
-        }
+        let gpu = pack_faces_with_body_slots(source, slots);
         self.queue.write_buffer(&self.face_buffer, 0, &gpu);
     }
 
@@ -1514,28 +1510,19 @@ impl Engine {
 
         let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("params"),
-            size: 384,
+            size: PARAMS_UNIFORM_BYTES as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let mut packed = pack_params(params);
-        // 布局: b0..b6=7 vec4, b6b..b6e=4, b7=第12个(offset 176), b9=第14个(offset 208, .w 在 220)
-        const OFF_MASK_FLAG: usize = 16 * 11; // b7.x
-        const OFF_WARP_FLAG: usize = 16 * 13 + 12; // b9.w
-        const OFF_BODY_MASK_FLAG: usize = 16 * 14 + 12; // b10.w
         let mask_on = self.mask_tex.read().unwrap().0.size().width > 1;
-        packed[OFF_MASK_FLAG..OFF_MASK_FLAG + 4]
-            .copy_from_slice(&(if mask_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
         let warp_on = self
             .anchor_active
             .load(std::sync::atomic::Ordering::Relaxed);
-        packed[OFF_WARP_FLAG..OFF_WARP_FLAG + 4]
-            .copy_from_slice(&(if warp_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
         let body_mask_mode = self
             .body_mask_mode
-            .load(std::sync::atomic::Ordering::Relaxed) as f32;
-        packed[OFF_BODY_MASK_FLAG..OFF_BODY_MASK_FLAG + 4]
-            .copy_from_slice(&body_mask_mode.to_le_bytes());
+            .load(std::sync::atomic::Ordering::Relaxed);
+        patch_runtime_flags(&mut packed, mask_on, warp_on, body_mask_mode);
         self.queue.write_buffer(&uniform, 0, &packed);
 
         let lut_view = self.lut_texture.create_view(&Default::default());
@@ -1729,7 +1716,7 @@ fn mip_levels(w: u32, h: u32) -> u32 {
 }
 
 fn pack_params(p: &AdjustParams) -> Vec<u8> {
-    let mut out = Vec::with_capacity(384);
+    let mut out = Vec::with_capacity(PARAMS_UNIFORM_BYTES);
     let mut push = |v: &[f32]| {
         for f in v {
             out.extend_from_slice(&f.to_le_bytes());
@@ -1763,8 +1750,37 @@ fn pack_params(p: &AdjustParams) -> Vec<u8> {
     for sector in &p.hsl {
         push(&[sector[0], sector[1], sector[2], 0.0]);
     }
-    out.resize(384, 0);
+    out.resize(PARAMS_UNIFORM_BYTES, 0);
     out
+}
+
+fn patch_runtime_flags(packed: &mut [u8], mask_on: bool, warp_on: bool, body_mask_mode: u8) {
+    assert!(packed.len() >= PARAMS_UNIFORM_BYTES);
+    packed[MASK_FLAG_OFFSET..MASK_FLAG_OFFSET + 4]
+        .copy_from_slice(&(if mask_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+    packed[WARP_FLAG_OFFSET..WARP_FLAG_OFFSET + 4]
+        .copy_from_slice(&(if warp_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+    packed[BODY_MASK_FLAG_OFFSET..BODY_MASK_FLAG_OFFSET + 4]
+        .copy_from_slice(&(body_mask_mode as f32).to_le_bytes());
+}
+
+fn pack_faces_with_body_slots(source: &[u8], slots: [i32; 4]) -> Vec<u8> {
+    assert_eq!(source.len(), MAX_FACES * FACE_PUBLIC_FLOATS * 4);
+    let mut gpu = vec![0u8; MAX_FACES * FACE_GPU_FLOATS * 4];
+    for face_index in 0..MAX_FACES {
+        let source_start = face_index * FACE_PUBLIC_FLOATS * 4;
+        let target_start = face_index * FACE_GPU_FLOATS * 4;
+        gpu[target_start..target_start + FACE_PUBLIC_FLOATS * 4]
+            .copy_from_slice(&source[source_start..source_start + FACE_PUBLIC_FLOATS * 4]);
+    }
+    for (slot, face_index) in slots.into_iter().enumerate() {
+        if !(0..MAX_FACES as i32).contains(&face_index) {
+            continue;
+        }
+        let offset = (face_index as usize * FACE_GPU_FLOATS + FACE_BODY_SLOT_FIELD) * 4;
+        gpu[offset..offset + 4].copy_from_slice(&((slot + 1) as f32).to_le_bytes());
+    }
+    gpu
 }
 
 fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
@@ -1921,4 +1937,83 @@ pub fn encode_jpeg_turbo(frame: &Frame, quality: i32) -> Result<(Vec<u8>, f64)> 
     };
     let buf = turbojpeg::compress(image, quality, turbojpeg::Subsamp::Sub2x2)?;
     Ok((buf.to_vec(), t0.elapsed().as_secs_f64() * 1000.0))
+}
+
+#[cfg(test)]
+mod abi_characterization_tests {
+    use super::*;
+
+    fn read_f32(bytes: &[u8], offset: usize) -> f32 {
+        f32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn params_uniform_layout_and_runtime_flag_offsets_are_stable() {
+        let params = AdjustParams {
+            face_slim: 11.0,
+            mouth_width: 22.0,
+            face_bright: 33.0,
+            ..Default::default()
+        };
+        let mut packed = pack_params(&params);
+
+        assert_eq!(PARAMS_UNIFORM_BYTES, 384);
+        assert_eq!(MASK_FLAG_OFFSET, 176);
+        assert_eq!(WARP_FLAG_OFFSET, 220);
+        assert_eq!(BODY_MASK_FLAG_OFFSET, 236);
+        assert_eq!(packed.len(), PARAMS_UNIFORM_BYTES);
+        assert_eq!(read_f32(&packed, MASK_FLAG_OFFSET), 0.0);
+        assert_eq!(read_f32(&packed, MASK_FLAG_OFFSET + 4), 11.0);
+        assert_eq!(read_f32(&packed, WARP_FLAG_OFFSET - 4), 22.0);
+        assert_eq!(read_f32(&packed, WARP_FLAG_OFFSET), 0.0);
+        assert_eq!(read_f32(&packed, BODY_MASK_FLAG_OFFSET - 12), 33.0);
+        assert_eq!(read_f32(&packed, BODY_MASK_FLAG_OFFSET), 0.0);
+
+        patch_runtime_flags(&mut packed, true, true, 2);
+        assert_eq!(read_f32(&packed, MASK_FLAG_OFFSET), 1.0);
+        assert_eq!(read_f32(&packed, WARP_FLAG_OFFSET), 1.0);
+        assert_eq!(read_f32(&packed, BODY_MASK_FLAG_OFFSET), 2.0);
+
+        patch_runtime_flags(&mut packed, false, false, 0);
+        assert_eq!(read_f32(&packed, MASK_FLAG_OFFSET), 0.0);
+        assert_eq!(read_f32(&packed, WARP_FLAG_OFFSET), 0.0);
+        assert_eq!(read_f32(&packed, BODY_MASK_FLAG_OFFSET), 0.0);
+    }
+
+    #[test]
+    fn public_face_payload_expands_to_internal_stride_and_remaps_body_slots() {
+        let mut source = Vec::with_capacity(MAX_FACES * FACE_PUBLIC_FLOATS * 4);
+        for index in 0..MAX_FACES * FACE_PUBLIC_FLOATS {
+            source.extend_from_slice(&(index as f32 + 0.25).to_le_bytes());
+        }
+
+        let gpu = pack_faces_with_body_slots(&source, [1, 0, -1, 7]);
+        assert_eq!(source.len(), MAX_FACES * FACE_PUBLIC_FLOATS * 4);
+        assert_eq!(gpu.len(), MAX_FACES * FACE_GPU_FLOATS * 4);
+
+        for face in 0..MAX_FACES {
+            for field in 0..FACE_PUBLIC_FLOATS {
+                let source_offset = (face * FACE_PUBLIC_FLOATS + field) * 4;
+                let gpu_offset = (face * FACE_GPU_FLOATS + field) * 4;
+                assert_eq!(
+                    read_f32(&gpu, gpu_offset),
+                    read_f32(&source, source_offset),
+                    "face {face} field {field}"
+                );
+            }
+            for field in FACE_PUBLIC_FLOATS..FACE_GPU_FLOATS {
+                let expected = match (face, field) {
+                    (1, FACE_BODY_SLOT_FIELD) => 1.0,
+                    (0, FACE_BODY_SLOT_FIELD) => 2.0,
+                    (7, FACE_BODY_SLOT_FIELD) => 4.0,
+                    _ => 0.0,
+                };
+                assert_eq!(
+                    read_f32(&gpu, (face * FACE_GPU_FLOATS + field) * 4),
+                    expected,
+                    "face {face} internal field {field}"
+                );
+            }
+        }
+    }
 }
