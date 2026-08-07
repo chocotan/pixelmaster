@@ -8,7 +8,10 @@
 
 use anyhow::{Context, Result};
 use serde::Serialize;
+use std::io::{BufRead, Seek};
 use std::path::Path;
+
+pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v1";
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -34,6 +37,20 @@ const RAW_EXTS: &[&str] = &[
     "arw", "cr2", "cr3", "nef", "nrw", "dng", "orf", "raf", "rw2", "pef", "srw", "x3f", "erf",
     "kdc", "mrw", "raw", "rwl", "iiq",
 ];
+
+/// Stable decoder branch used for source fingerprinting.
+pub fn source_decoder_route(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    if RAW_EXTS.contains(&ext.as_str()) {
+        "libraw"
+    } else {
+        "raster"
+    }
+}
 
 fn encode_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
@@ -80,17 +97,26 @@ pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
 }
 
 pub fn decode_file(path: &Path) -> Result<DecodedImage> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase())
-        .unwrap_or_default();
     let exif = read_exif(path);
-    if RAW_EXTS.contains(&ext.as_str()) {
+    if source_decoder_route(path) == "libraw" {
         decode_raw(path, exif).with_context(|| format!("RAW decode failed: {}", path.display()))
     } else {
         decode_raster(path, exif).with_context(|| format!("image decode failed: {}", path.display()))
     }
+}
+
+/// Read EXIF orientation without decoding pixels. Missing or invalid tags use normal orientation.
+pub fn read_source_orientation<R: BufRead + Seek>(reader: &mut R) -> u16 {
+    exif::Reader::new()
+        .read_from_container(reader)
+        .ok()
+        .and_then(|exif| {
+            exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+                .and_then(|field| field.value.get_uint(0))
+        })
+        .filter(|orientation| (1..=8).contains(orientation))
+        .map(|orientation| orientation as u16)
+        .unwrap_or(1)
 }
 
 fn read_exif(path: &Path) -> ExifInfo {

@@ -1,5 +1,6 @@
 //! Core scheduling, region assets, project/DAG state and presets.
 
+pub mod region_repository;
 pub mod regions;
 
 pub mod project {

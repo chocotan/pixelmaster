@@ -124,6 +124,75 @@ pub fn find_by_filename(filename: &str) -> Result<ModelRecord> {
         .with_context(|| format!("模型文件未登记: {filename}"))
 }
 
+/// Stable dependency identity for a produced artifact.
+///
+/// Model files are treated as a set and resolved through the embedded manifest, so the
+/// dependency follows reviewed artifact SHA-256 values rather than local paths or mtimes.
+pub fn artifact_dependency_digest(
+    model_filenames: &[&str],
+    postprocess_revision: &str,
+    schema_revision: &str,
+) -> Result<String> {
+    let manifest = manifest()?;
+    artifact_dependency_digest_from_manifest(
+        &manifest,
+        model_filenames,
+        postprocess_revision,
+        schema_revision,
+    )
+}
+
+fn artifact_dependency_digest_from_manifest(
+    manifest: &ModelManifest,
+    model_filenames: &[&str],
+    postprocess_revision: &str,
+    schema_revision: &str,
+) -> Result<String> {
+    anyhow::ensure!(!model_filenames.is_empty(), "artifact dependency 缺少模型");
+    anyhow::ensure!(
+        !postprocess_revision.is_empty(),
+        "artifact dependency 缺少 postprocess revision"
+    );
+    anyhow::ensure!(
+        !schema_revision.is_empty(),
+        "artifact dependency 缺少 schema revision"
+    );
+
+    let filenames = model_filenames
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut models = Vec::with_capacity(filenames.len());
+    for filename in filenames {
+        models.push(
+            manifest
+                .models
+                .iter()
+                .find(|model| model.filename == filename)
+                .with_context(|| format!("模型文件未登记: {filename}"))?,
+        );
+    }
+    models.sort_by(|left, right| left.id.cmp(&right.id));
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"pixelmaster-artifact-dependency\0");
+    hash_dependency_field(&mut hasher, postprocess_revision);
+    hash_dependency_field(&mut hasher, schema_revision);
+    hasher.update((models.len() as u32).to_be_bytes());
+    for model in models {
+        hash_dependency_field(&mut hasher, &model.id);
+        hash_dependency_field(&mut hasher, &model.filename);
+        hash_dependency_field(&mut hasher, &model.artifact.sha256);
+        hasher.update(model.artifact.bytes.to_be_bytes());
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn hash_dependency_field(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u32).to_be_bytes());
+    hasher.update(value.as_bytes());
+}
+
 pub fn verify_model_path(filename: &str, path: impl AsRef<Path>) -> Result<()> {
     let model = find_by_filename(filename)?;
     verify_file(&model, path)
@@ -204,6 +273,67 @@ mod tests {
             .models
             .iter()
             .any(|model| model.id == "lama-fp32-512" && !model.required));
+    }
+
+    #[test]
+    fn artifact_dependency_digest_is_order_independent_and_revision_sensitive() {
+        let models = ["scrfd_2.5g_bnkps.onnx", "landmark_2d106.onnx"];
+        let forward = artifact_dependency_digest(&models, "geometry-v1", "schema-v1").unwrap();
+        let reverse = artifact_dependency_digest(
+            &["landmark_2d106.onnx", "scrfd_2.5g_bnkps.onnx"],
+            "geometry-v1",
+            "schema-v1",
+        )
+        .unwrap();
+        let duplicate = artifact_dependency_digest(
+            &[
+                "scrfd_2.5g_bnkps.onnx",
+                "landmark_2d106.onnx",
+                "scrfd_2.5g_bnkps.onnx",
+            ],
+            "geometry-v1",
+            "schema-v1",
+        )
+        .unwrap();
+        assert_eq!(forward, reverse);
+        assert_eq!(forward, duplicate);
+        assert_eq!(forward.len(), 64);
+        assert_ne!(
+            forward,
+            artifact_dependency_digest(&models, "geometry-v2", "schema-v1").unwrap()
+        );
+        assert_ne!(
+            forward,
+            artifact_dependency_digest(&models, "geometry-v1", "schema-v2").unwrap()
+        );
+    }
+
+    #[test]
+    fn artifact_dependency_digest_tracks_embedded_model_sha() {
+        let manifest = manifest().unwrap();
+        let original = artifact_dependency_digest_from_manifest(
+            &manifest,
+            &["face_parsing_resnet18.onnx"],
+            "face-mask-v1",
+            "schema-v1",
+        )
+        .unwrap();
+        let mut changed = manifest.clone();
+        changed
+            .models
+            .iter_mut()
+            .find(|model| model.filename == "face_parsing_resnet18.onnx")
+            .unwrap()
+            .artifact
+            .sha256 = "0".repeat(64);
+        let changed = artifact_dependency_digest_from_manifest(
+            &changed,
+            &["face_parsing_resnet18.onnx"],
+            "face-mask-v1",
+            "schema-v1",
+        )
+        .unwrap();
+        assert_ne!(original, changed);
     }
 
     #[test]

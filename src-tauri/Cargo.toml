@@ -25,6 +25,11 @@ pm-domain = { path = "pm-domain" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tauri-plugin-dialog = "2"
 anyhow = "1"
+sha2 = "0.10"
+zstd = "0.13"
+
+[dev-dependencies]
+tempfile = "3"
 
 # 开发迭代优先编译速度（单机 16 核并行），发布时再换回 lto=true + codegen-units=1
 [profile.release]

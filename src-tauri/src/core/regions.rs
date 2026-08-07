@@ -516,6 +516,9 @@ pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
 
     match masks.face_rgba.as_deref() {
         Some(face) if face.len() != rgba_len => return Err("脸部区域 RGBA 长度不匹配".into()),
+        Some(face) if !ready_coverage_matches(&masks.face_state, face) => {
+            return Err("脸部区域 coverage 与 payload 不一致".into())
+        }
         Some(_) if !matches!(masks.face_state, RegionState::Ready { .. }) => {
             return Err("脸部区域 payload 必须处于 Ready".into())
         }
@@ -538,6 +541,9 @@ pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
             if body.len() != rgba_len {
                 return Err("legacy 身体区域 RGBA 长度不匹配".into());
             }
+            if !ready_coverage_matches(&masks.body_state, body) {
+                return Err("legacy 身体区域 coverage 与 payload 不一致".into());
+            }
             if !matches!(masks.body_state, RegionState::Ready { .. }) {
                 return Err("legacy 身体区域 payload 必须处于 Ready".into());
             }
@@ -548,6 +554,9 @@ pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
         (2, Some(body)) => {
             if body.len() != rgba_len {
                 return Err("身体实例 RGBA 长度不匹配".into());
+            }
+            if !ready_coverage_matches(&masks.body_state, body) {
+                return Err("身体实例 coverage 与 payload 不一致".into());
             }
             if !matches!(masks.body_state, RegionState::Ready { .. }) {
                 return Err("身体实例 payload 必须处于 Ready".into());
@@ -565,6 +574,19 @@ pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
         _ => return Err("body_mode 只能为 0、1 或 2".into()),
     }
     Ok(())
+}
+
+fn ready_coverage_matches(state: &RegionState, bytes: &[u8]) -> bool {
+    match state {
+        RegionState::Ready { coverage } => {
+            *coverage
+                == match bytes.iter().any(|value| *value != 0) {
+                    true => CoverageSummary::NonZero,
+                    false => CoverageSummary::Zero,
+                }
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -784,6 +806,27 @@ mod tests {
             assert!(publish_runtime_masks(&sink, &invalid).is_err());
             assert!(sink.calls.borrow().is_empty());
         }
+    }
+
+    #[test]
+    fn ready_coverage_must_match_full_size_payload() {
+        let mut zero_declared_nonzero = masks(Some(vec![0; 8]), None, 0, [-1; 4]);
+        zero_declared_nonzero.face_state = RegionState::Ready {
+            coverage: CoverageSummary::NonZero,
+        };
+        assert!(validate_runtime_masks(&zero_declared_nonzero).is_err());
+
+        let mut nonzero_declared_zero = masks(None, Some(vec![1; 8]), 1, [-1; 4]);
+        nonzero_declared_zero.body_state = RegionState::Ready {
+            coverage: CoverageSummary::Zero,
+        };
+        assert!(validate_runtime_masks(&nonzero_declared_zero).is_err());
+
+        let mut unknown = masks(Some(vec![0; 8]), None, 0, [-1; 4]);
+        unknown.face_state = RegionState::Ready {
+            coverage: CoverageSummary::Unknown,
+        };
+        assert!(validate_runtime_masks(&unknown).is_err());
     }
 
     #[test]

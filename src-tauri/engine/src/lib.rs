@@ -11,7 +11,10 @@ pub mod decode;
 pub mod raw;
 pub mod shader;
 
-pub use decode::{decode_file, thumbnail, DecodedImage, ExifInfo};
+pub use decode::{
+    decode_file, read_source_orientation, source_decoder_route, thumbnail, DecodedImage, ExifInfo,
+    SOURCE_DECODER_REVISION,
+};
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
