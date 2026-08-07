@@ -1,0 +1,133 @@
+{
+  "schemaVersion": 1,
+  "reviewedAt": "2026-08-07",
+  "policy": {
+    "productionApproval": "只有 approval=approved 且 commercialUse=allowed、redistribution=allowed 的模型可随正式安装包发布。",
+    "developmentApproval": "development_only 模型只允许本地研发和质量评估，不得进入公开或商业安装包。",
+    "integrity": "运行时在创建 ONNX Session 前校验文件大小和 SHA-256；下载使用临时文件，校验通过后原子替换。"
+  },
+  "models": [
+    {
+      "id": "scrfd-2.5g-bnkps",
+      "filename": "scrfd_2.5g_bnkps.onnx",
+      "task": "人脸检测与五点定位",
+      "required": true,
+      "source": {
+        "project": "InsightFace SCRFD（第三方固定镜像）",
+        "revision": "759114855cc22a3bc522164feb56647db934b9de",
+        "url": "https://huggingface.co/MonsterMMORPG/files1/resolve/759114855cc22a3bc522164feb56647db934b9de/scrfd_2.5g_bnkps.onnx",
+        "upstream": "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
+      },
+      "artifact": {
+        "bytes": 3290207,
+        "sha256": "bc24bb349491481c3ca793cf89306723162c280cb284c5a5e49df3760bf5c2ce"
+      },
+      "compliance": {
+        "codeLicense": "MIT",
+        "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
+        "trainingData": "InsightFace 未在该独立权重中提供可追溯训练集清单",
+        "trainingDataLicense": "按 InsightFace 总政策仅限非商业研究",
+        "commercialUse": "blocked",
+        "redistribution": "blocked",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "https://github.com/deepinsight/insightface#license",
+          "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
+        ],
+        "notes": "镜像仓库不是上游发布渠道；哈希与本地已验证文件一致。商业发布前必须取得 InsightFace 书面模型授权或替换为可商用自训权重。"
+      }
+    },
+    {
+      "id": "insightface-2d106",
+      "filename": "landmark_2d106.onnx",
+      "task": "106 点人脸关键点",
+      "required": true,
+      "source": {
+        "project": "InsightFace 2d106det（第三方固定镜像）",
+        "revision": "3afa7ed1e216412044ae91974dddf25dcb8f79d7",
+        "url": "https://huggingface.co/hayashiLin/deepfacelivemodels/resolve/3afa7ed1e216412044ae91974dddf25dcb8f79d7/InsightFace2D106.onnx",
+        "upstream": "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
+      },
+      "artifact": {
+        "bytes": 5030888,
+        "sha256": "f001b856447c413801ef5c42091ed0cd516fcd21f2d6b79635b1e733a7109dbf"
+      },
+      "compliance": {
+        "codeLicense": "MIT",
+        "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
+        "trainingData": "InsightFace 未在该独立权重中提供可追溯训练集清单",
+        "trainingDataLicense": "按 InsightFace 总政策仅限非商业研究",
+        "commercialUse": "blocked",
+        "redistribution": "blocked",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "https://github.com/deepinsight/insightface#license",
+          "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
+        ],
+        "notes": "第三方文件名为 InsightFace2D106.onnx，安装时规范化为 landmark_2d106.onnx。商业发布前必须取得书面授权或替换。"
+      }
+    },
+    {
+      "id": "bisenet-celebamaskhq-resnet18",
+      "filename": "face_parsing_resnet18.onnx",
+      "task": "19 类人脸语义解析",
+      "required": true,
+      "source": {
+        "project": "yakhyo/face-parsing",
+        "revision": "313d1f9c9dbcb98fae12babdfea327369722682a",
+        "url": "https://github.com/yakhyo/face-parsing/releases/download/weights/resnet18.onnx",
+        "upstream": "https://github.com/yakhyo/face-parsing"
+      },
+      "artifact": {
+        "bytes": 53205364,
+        "sha256": "0d9bd318e46987c3bdbfacae9e2c0f461cae1c6ac6ea6d43bbe541a91727e33f"
+      },
+      "compliance": {
+        "codeLicense": "MIT",
+        "modelLicense": "NOASSERTION（release 未附独立权重许可证）",
+        "trainingData": "CelebAMask-HQ 30,000 张，源自 CelebA",
+        "trainingDataLicense": "NOASSERTION；CelebAMask-HQ/CelebA 页面未给出允许商业再分发的明确条款",
+        "commercialUse": "blocked",
+        "redistribution": "blocked",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "https://github.com/yakhyo/face-parsing/releases/tag/weights",
+          "https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebAMask_HQ.html",
+          "https://mmlab.ie.cuhk.edu.hk/projects/CelebA.html"
+        ],
+        "notes": "代码许可证不能自动覆盖数据集和权重。正式发布前需取得模型与训练数据商业使用/再分发书面许可，或以权属清晰数据自训。"
+      }
+    },
+    {
+      "id": "schp-atr18-int8",
+      "filename": "schp_atr18_int8.onnx",
+      "task": "18 类人体与服饰语义解析",
+      "required": true,
+      "source": {
+        "project": "pirocheto/schp-atr-18",
+        "revision": "61f4ff3c508b899904e495cefbbaff9cacadeb45",
+        "url": "https://huggingface.co/pirocheto/schp-atr-18/resolve/61f4ff3c508b899904e495cefbbaff9cacadeb45/onnx/schp-atr-18-int8-static.onnx",
+        "upstream": "https://github.com/GoGoDuck912/Self-Correction-Human-Parsing"
+      },
+      "artifact": {
+        "bytes": 69141996,
+        "sha256": "4420d8db8c1f266967c89485786b01209f6d405f320fc0f87e8ced49392cefb5"
+      },
+      "compliance": {
+        "codeLicense": "MIT（SCHP 上游代码）",
+        "modelLicense": "NOASSERTION（模型仓库未声明独立权重许可证）",
+        "trainingData": "ATR human parsing，约 17,000 张时尚人物图",
+        "trainingDataLicense": "NOASSERTION（分发页未给出明确商业使用与再分发条款）",
+        "commercialUse": "blocked",
+        "redistribution": "blocked",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "https://github.com/pirocheto/schp-human-parsing",
+          "https://github.com/GoGoDuck912/Self-Correction-Human-Parsing",
+          "https://huggingface.co/pirocheto/schp-atr-18"
+        ],
+        "notes": "INT8 为第三方量化产物。正式发布前需确认原 checkpoint、ATR 数据集和量化权重的完整授权链。"
+      }
+    }
+  ]
+}

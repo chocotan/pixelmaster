@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "models:list": "cargo run --manifest-path src-tauri/Cargo.toml -p pm-ai --bin modelctl -- list",
+    "models:verify": "cargo run --manifest-path src-tauri/Cargo.toml -p pm-ai --bin modelctl -- verify",
+    "models:release-check": "cargo run --manifest-path src-tauri/Cargo.toml -p pm-ai --bin modelctl -- release-check",
     "tauri": "tauri"
   },
   "dependencies": {

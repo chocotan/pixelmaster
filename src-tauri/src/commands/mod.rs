@@ -37,19 +37,29 @@ pub struct SelectResult {
 }
 
 fn model_path(name: &str) -> Option<String> {
-    if let Ok(p) = std::env::var("PM_MODELS") {
-        let p = format!("{p}/{name}");
-        if std::path::Path::new(&p).exists() {
-            return Some(p);
+    let validate = |path: std::path::PathBuf| {
+        if !path.exists() {
+            return None;
+        }
+        if let Err(error) = pm_ai::model_manifest::verify_model_path(name, &path) {
+            eprintln!("[model] 拒绝加载 {}: {error:#}", path.display());
+            return None;
+        }
+        Some(path.to_string_lossy().into_owned())
+    };
+
+    if let Ok(directory) = std::env::var("PM_MODELS") {
+        if let Some(path) = validate(std::path::Path::new(&directory).join(name)) {
+            return Some(path);
         }
     }
     let exe = std::env::current_exe().ok()?.parent()?.to_path_buf();
-    for cand in [
+    for candidate in [
         exe.join(format!("../../../models/{name}")),
         exe.join(format!("models/{name}")),
     ] {
-        if cand.exists() {
-            return Some(cand.to_string_lossy().into_owned());
+        if let Some(path) = validate(candidate) {
+            return Some(path);
         }
     }
     None

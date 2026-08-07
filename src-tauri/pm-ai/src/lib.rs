@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod body_parser;
 pub mod landmark;
+pub mod model_manifest;
 pub mod parser;
 pub mod scrfd;
 pub mod warp;
