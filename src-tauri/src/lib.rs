@@ -22,6 +22,8 @@ pub struct PhotoEntry {
     pub curves: [Vec<(f32, f32)>; 4],
     /// AI 分析结果（选中时产出并缓存）
     pub ai: Option<pm_ai::AIContext>,
+    /// Stable face target. Runtime resolution maps it to the current legacy face index.
+    pub active_instance_id: Option<pm_domain::InstanceId>,
     /// User mutation epoch used to reject delayed background completion events.
     pub region_revision: u64,
 }
@@ -97,7 +99,7 @@ fn build_region_dependencies() -> anyhow::Result<RegionArtifactDependencies> {
                 "landmark_2d106.onnx",
                 "yolov8n_pose.onnx",
             ],
-            "geometry-person-association-v4",
+            "geometry-person-association-v5+geometry-bijection-v1",
             "region-geometry-schema-v2",
         )?,
         face_digest: artifact_dependency_digest(
@@ -111,7 +113,7 @@ fn build_region_dependencies() -> anyhow::Result<RegionArtifactDependencies> {
                 "scrfd_2.5g_bnkps.onnx",
                 "yolov8n_pose.onnx",
             ],
-            "body-instance-split-v3",
+            "body-instance-split-v4-identity-owner",
             "legacy-body-mask-schema-v1",
         )?,
     })

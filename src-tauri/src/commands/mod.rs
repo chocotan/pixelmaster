@@ -5,11 +5,16 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::core::analysis_scheduler::{AnalysisJob, AnalysisPriority, AnalysisSeed};
 use crate::core::region_repository::{
-    recompute_source_fingerprint, snapshot_source, RegionLoadOutcome, RegionRepositoryCommit,
-    SourceFingerprintRevisions,
+    recompute_source_fingerprint, snapshot_source, LoadedRegionSnapshot, RegionLoadOutcome,
+    RegionRepositoryCommit, SourceFingerprintRevisions,
 };
+#[cfg(test)]
+use crate::core::regions::describe_regions;
 use crate::core::regions::{
-    describe_regions, publish_runtime_masks, validate_region_graph, validate_runtime_masks,
+    describe_regions_with_context, identity_context_is_complete, identity_lineage_matches,
+    overlay_region_identity, publish_runtime_masks, remove_dangling_parents,
+    runtime_masks_for_context, validate_region_graph, validate_region_identity,
+    validate_runtime_masks,
 };
 use crate::{
     AppState, EngineSourceIdentity, RuntimeInpaintAsset, RuntimeInpaintAssets, RuntimeMasks,
@@ -46,6 +51,8 @@ pub struct SelectResult {
     /// Content identity of the exact source loaded into the Engine.
     pub source_key: String,
     pub region_revision: u64,
+    /// Stable selection target, independent of the current detector order.
+    pub active_instance_id: Option<pm_domain::InstanceId>,
     /// AI 分析结果（无模型时 None）
     pub ai: Option<pm_ai::AIContext>,
 }
@@ -1478,6 +1485,7 @@ pub fn import_files(paths: Vec<String>, state: State<'_, AppState>) -> Vec<Photo
             params: pm_engine::AdjustParams::default(),
             curves: crate::linear_curves(),
             ai: None,
+            active_instance_id: None,
             region_revision: 0,
         });
         out.push(PhotoMeta {
@@ -1556,9 +1564,14 @@ fn failed_analysis(
     )
 }
 
-fn merge_completed_artifacts(existing: RuntimeMasks, computed: RuntimeMasks) -> RuntimeMasks {
-    let keep_face = existing.face_state.is_completed_cache_hit();
-    let keep_body = existing.body_state.is_completed_cache_hit();
+fn merge_refreshed_artifacts(
+    existing: RuntimeMasks,
+    computed: RuntimeMasks,
+    refresh_face: bool,
+    refresh_body: bool,
+) -> RuntimeMasks {
+    let keep_face = !refresh_face && existing.face_state.is_completed_cache_hit();
+    let keep_body = !refresh_body && existing.body_state.is_completed_cache_hit();
     RuntimeMasks {
         source_width: computed.source_width,
         source_height: computed.source_height,
@@ -1597,12 +1610,89 @@ fn merge_completed_artifacts(existing: RuntimeMasks, computed: RuntimeMasks) -> 
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RegionAnalysisDecision {
+    analyze_photo: bool,
+    refresh_face: bool,
+    refresh_body: bool,
+}
+
+fn region_analysis_decision(
+    snapshot: Option<&LoadedRegionSnapshot>,
+    project_context: Option<&pm_ai::AIContext>,
+    source_key: &str,
+) -> RegionAnalysisDecision {
+    let Some(snapshot) = snapshot else {
+        return RegionAnalysisDecision {
+            analyze_photo: true,
+            refresh_face: true,
+            refresh_body: true,
+        };
+    };
+    if !snapshot.geometry_state.is_completed_cache_hit() {
+        return RegionAnalysisDecision {
+            analyze_photo: true,
+            refresh_face: true,
+            refresh_body: true,
+        };
+    }
+
+    let project_graph_mismatch = project_context.is_some_and(|context| {
+        !identity_context_is_complete(context, source_key)
+            || !identity_lineage_matches(&snapshot.graph, context)
+    });
+    RegionAnalysisDecision {
+        analyze_photo: false,
+        refresh_face: !snapshot.masks.face_state.is_completed_cache_hit(),
+        refresh_body: !snapshot.masks.body_state.is_completed_cache_hit() || project_graph_mismatch,
+    }
+}
+
+fn region_bundle_needs_analysis(
+    context: Option<&pm_ai::AIContext>,
+    masks: &RuntimeMasks,
+    graph: &pm_domain::RegionGraph,
+    source_key: &str,
+) -> bool {
+    let Some(context) = context else {
+        return true;
+    };
+    !identity_context_is_complete(context, source_key)
+        || !masks.is_completed_cache_hit()
+        || !identity_lineage_matches(graph, context)
+}
+
+fn project_display_region_bundle(
+    masks: &RuntimeMasks,
+    graph: &pm_domain::RegionGraph,
+    context: &pm_ai::AIContext,
+    source_key: &str,
+    lineage_matches: bool,
+) -> Result<(RuntimeMasks, pm_domain::RegionGraph), String> {
+    let overlaid = overlay_region_identity(graph, context);
+    let adapted = if lineage_matches && identity_context_is_complete(context, source_key) {
+        runtime_masks_for_context(masks, &overlaid, Some(context))
+    } else {
+        let mut disabled = masks.clone();
+        disabled.body_slot_face_indices = [-1; 4];
+        disabled
+    };
+    validate_runtime_masks(&adapted)?;
+    validate_region_graph(&overlaid, &adapted)?;
+    if lineage_matches && identity_context_is_complete(context, source_key) {
+        validate_region_identity(&overlaid, &adapted, Some(context), source_key)?;
+    }
+    Ok((adapted, overlaid))
+}
+
 fn merge_refreshed_graph(
     mut canonical: pm_domain::RegionGraph,
     refreshed: pm_domain::RegionGraph,
     refresh_face: bool,
     refresh_body: bool,
 ) -> Result<pm_domain::RegionGraph, pm_domain::RegionGraphError> {
+    canonical.schema_version = refreshed.schema_version;
+    canonical.instances = refreshed.instances.clone();
     let refreshes = |node: &pm_domain::RegionNode| {
         node.provenance.producer == crate::core::regions::LEGACY_RUNTIME_PRODUCER
             && match node.kind {
@@ -1630,6 +1720,17 @@ fn merge_refreshed_graph(
             canonical.nodes.push(fresh);
         }
     }
+    let active_instance_ids = canonical
+        .instances
+        .iter()
+        .filter(|instance| instance.state == pm_domain::InstanceState::Active)
+        .map(|instance| instance.id)
+        .collect::<std::collections::HashSet<_>>();
+    canonical.nodes.retain(|node| {
+        node.owner
+            .is_none_or(|owner| active_instance_ids.contains(&owner))
+    });
+    remove_dangling_parents(&mut canonical);
     canonical.validate()?;
     Ok(canonical)
 }
@@ -1639,6 +1740,13 @@ fn preferred_hydrated_context(
     derived: Option<pm_ai::AIContext>,
 ) -> Option<pm_ai::AIContext> {
     project.or(derived)
+}
+
+fn context_for_source(
+    context: Option<pm_ai::AIContext>,
+    source_key: &str,
+) -> Option<pm_ai::AIContext> {
+    context.filter(|context| context.source_key.as_deref() == Some(source_key))
 }
 
 fn prepare_region_analysis(
@@ -1679,9 +1787,25 @@ fn prepare_region_analysis(
     if !is_latest() {
         return Ok(None);
     }
+    let source_key = source.cache_key();
+    let seeded_project_context = context_for_source(
+        seed.as_ref().and_then(|seed| seed.project_ai.clone()),
+        &source_key,
+    );
     let loaded = repository.load(&source, dependencies);
+    let direct_identity_hit = seeded_project_context.is_none()
+        && matches!(
+            &loaded,
+            RegionLoadOutcome::Hit(snapshot)
+                if snapshot.ai_context.as_ref().is_some_and(|context| {
+                    identity_context_is_complete(context, &source_key)
+                })
+        );
 
-    if let RegionLoadOutcome::Hit(snapshot) = loaded {
+    if direct_identity_hit {
+        let RegionLoadOutcome::Hit(snapshot) = loaded else {
+            unreachable!()
+        };
         if !is_latest() {
             return Ok(None);
         }
@@ -1689,21 +1813,25 @@ fn prepare_region_analysis(
         if current != source || !is_latest() {
             return Ok(None);
         }
+        let context = snapshot
+            .ai_context
+            .expect("an identity-complete hit must contain geometry");
+        let masks = runtime_masks_for_context(&snapshot.masks, &snapshot.graph, Some(&context));
         return Ok(Some(PreparedRegionAnalysis {
             source,
-            ai_context: preferred_hydrated_context(
-                seed.as_ref().and_then(|seed| seed.project_ai.clone()),
-                snapshot.ai_context,
-            ),
-            masks: snapshot.masks,
+            ai_context: Some(context),
+            masks,
             graph: snapshot.graph,
         }));
     }
 
+    // Identity-incomplete hits deliberately take the refresh path. Their completed pixel artifacts
+    // remain reusable, while geometry is reconciled and the canonical graph is upgraded.
     let stale = match loaded {
-        RegionLoadOutcome::Stale { snapshot, .. } => Some(snapshot),
+        RegionLoadOutcome::Hit(snapshot) | RegionLoadOutcome::Stale { snapshot, .. } => {
+            Some(snapshot)
+        }
         RegionLoadOutcome::Miss { .. } => None,
-        RegionLoadOutcome::Hit(_) => unreachable!(),
     };
     if !is_latest() {
         return Ok(None);
@@ -1732,95 +1860,135 @@ fn prepare_region_analysis(
     if !is_latest() {
         return Ok(None);
     }
-    // Artifact validity is independent: a geometry refresh must not discard a completed mask.
-    let refresh_face = stale.as_ref().map_or(true, |snapshot| {
-        !snapshot.masks.face_state.is_completed_cache_hit()
-    });
-    let refresh_body = stale.as_ref().map_or(true, |snapshot| {
-        !snapshot.masks.body_state.is_completed_cache_hit()
-    });
-    let project_context = input.project_ai.clone();
-    let reusable_context = preferred_hydrated_context(
-        project_context.clone(),
-        stale
+    let project_context = context_for_source(input.project_ai.clone(), &source_key);
+    let project_matches_raw_lineage =
+        project_context
             .as_ref()
-            .and_then(|snapshot| snapshot.ai_context.clone()),
-    );
-    let reusable_geometry = project_context.is_some()
-        || stale
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.geometry_state.is_completed_cache_hit());
-    let (geometry_state, ai_context, masks) = if reusable_geometry {
-        if let Some(mut context) = reusable_context {
-            match refresh_cached_context(
-                resources,
-                &input,
-                &mut context,
-                refresh_face,
-                refresh_body,
-                job,
-            ) {
-                Some(computed) => {
-                    let masks = stale.as_ref().map_or(computed.clone(), |snapshot| {
-                        merge_completed_artifacts(snapshot.masks.clone(), computed)
-                    });
-                    (geometry_success_state(&context), Some(context), masks)
-                }
-                None if job.is_cancelled() => return Ok(None),
-                None => failed_analysis(&input, "region-refresh-failed"),
-            }
-        } else {
-            failed_analysis(&input, "geometry-context-missing")
-        }
-    } else if let Some(snapshot) = stale.as_ref() {
+            .zip(stale.as_ref())
+            .is_some_and(|(context, snapshot)| {
+                identity_context_is_complete(context, &source_key)
+                    && identity_lineage_matches(&snapshot.graph, context)
+            });
+    let decision = region_analysis_decision(stale.as_ref(), project_context.as_ref(), &source_key);
+    let refresh_face = decision.refresh_face;
+    let refresh_body = decision.refresh_body;
+    let previous_context = project_context.clone().or_else(|| {
+        stale.as_ref().and_then(|snapshot| {
+            context_for_source(snapshot.previous_identity_context.clone(), &source_key)
+        })
+    });
+    let sidecar_context = stale
+        .as_ref()
+        .and_then(|snapshot| context_for_source(snapshot.ai_context.clone(), &source_key));
+    let reusable_context = if project_matches_raw_lineage {
+        project_context.clone()
+    } else {
+        sidecar_context.or_else(|| project_context.clone())
+    };
+    let (geometry_state, mut ai_context, masks) = if decision.analyze_photo {
         match analyze_photo(resources, &input, job) {
             Some((context, computed)) => {
                 let state = geometry_success_state(&context);
-                (
-                    state,
-                    Some(context),
-                    merge_completed_artifacts(snapshot.masks.clone(), computed),
-                )
+                let masks = stale.as_ref().map_or(computed.clone(), |snapshot| {
+                    merge_refreshed_artifacts(
+                        snapshot.masks.clone(),
+                        computed,
+                        refresh_face,
+                        refresh_body,
+                    )
+                });
+                (state, Some(context), masks)
             }
             None if job.is_cancelled() => return Ok(None),
             None => {
                 let (state, context, computed) =
                     failed_analysis(&input, "geometry-analysis-failed");
-                (
-                    state,
-                    context,
-                    merge_completed_artifacts(snapshot.masks.clone(), computed),
-                )
+                let masks = stale.as_ref().map_or(computed.clone(), |snapshot| {
+                    merge_refreshed_artifacts(
+                        snapshot.masks.clone(),
+                        computed,
+                        refresh_face,
+                        refresh_body,
+                    )
+                });
+                (state, context, masks)
+            }
+        }
+    } else if let Some(mut context) = reusable_context {
+        match refresh_cached_context(
+            resources,
+            &input,
+            &mut context,
+            refresh_face,
+            refresh_body,
+            job,
+        ) {
+            Some(computed) => {
+                let masks = stale.as_ref().map_or(computed.clone(), |snapshot| {
+                    merge_refreshed_artifacts(
+                        snapshot.masks.clone(),
+                        computed,
+                        refresh_face,
+                        refresh_body,
+                    )
+                });
+                (geometry_success_state(&context), Some(context), masks)
+            }
+            None if job.is_cancelled() => return Ok(None),
+            None => {
+                let (state, failed_context, computed) =
+                    failed_analysis(&input, "region-refresh-failed");
+                let masks = stale.as_ref().map_or(computed.clone(), |snapshot| {
+                    merge_refreshed_artifacts(
+                        snapshot.masks.clone(),
+                        computed,
+                        refresh_face,
+                        refresh_body,
+                    )
+                });
+                (state, failed_context, masks)
             }
         }
     } else {
-        match analyze_photo(resources, &input, job) {
-            Some((context, masks)) => {
-                let state = geometry_success_state(&context);
-                (state, Some(context), masks)
-            }
-            None if job.is_cancelled() => return Ok(None),
-            None => failed_analysis(&input, "geometry-analysis-failed"),
-        }
+        failed_analysis(&input, "geometry-context-missing")
     };
+    if let Some(context) = ai_context.as_mut() {
+        pm_ai::reconcile::reconcile_context(previous_context.as_ref(), context, &source_key)?;
+    }
     if !is_latest() {
         return Ok(None);
     }
-    let refreshed_graph = describe_regions(&masks);
-    let graph = match stale.as_ref() {
-        Some(snapshot) => merge_refreshed_graph(
-            snapshot.graph.clone(),
-            refreshed_graph,
-            refresh_face,
-            refresh_body,
-        )
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "canonical region graph merge invalid; full recomputation required: {error}"
+    let refreshed_graph = describe_regions_with_context(&masks, ai_context.as_ref());
+    let mut graph = match stale.as_ref() {
+        Some(snapshot) => {
+            let identity_upgrade = snapshot.graph.schema_version < 2
+                && ai_context
+                    .as_ref()
+                    .is_some_and(|context| identity_context_is_complete(context, &source_key));
+            merge_refreshed_graph(
+                snapshot.graph.clone(),
+                refreshed_graph,
+                refresh_face || identity_upgrade,
+                refresh_body || identity_upgrade,
             )
-        })?,
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "canonical region graph merge invalid; full recomputation required: {error}"
+                )
+            })?
+        }
         None => refreshed_graph,
     };
+    if project_context.is_some() {
+        if let Some(context) = ai_context.as_ref() {
+            graph = overlay_region_identity(&graph, context);
+        }
+    }
+    let masks = runtime_masks_for_context(&masks, &graph, ai_context.as_ref());
+    if let Some(context) = ai_context.as_ref() {
+        validate_region_identity(&graph, &masks, Some(context), &source_key)
+            .map_err(anyhow::Error::msg)?;
+    }
     if !is_latest() {
         return Ok(None);
     }
@@ -1828,8 +1996,8 @@ fn prepare_region_analysis(
     if current != source || !is_latest() {
         return Ok(None);
     }
-    // Project/library geometry may contain user edits. Publish it in-memory, but never write it
-    // into the global derived cache.
+    // Project identity history may contain user edits. Publish the reconciled result in-memory,
+    // but never write a project-seeded analysis into the global derived cache.
     if project_context.is_none() {
         if !is_latest() {
             return Ok(None);
@@ -1947,10 +2115,16 @@ async fn publish_region_analysis(
     let Some((index, library_path)) = selected_library_identity(&state, &job.absolute_path) else {
         return;
     };
+    let display_context = prepared
+        .ai_context
+        .as_ref()
+        .filter(|context| context.source_key.as_deref() == Some(source_key.as_str()));
+    let runtime_masks =
+        runtime_masks_for_context(&prepared.masks, &prepared.graph, display_context);
     let snapshot = match state.region_store.lock().unwrap().hydrate_persisted(
         library_path.clone(),
         Some(source_key.clone()),
-        prepared.masks,
+        runtime_masks,
         prepared.graph,
     ) {
         Ok(snapshot) => snapshot,
@@ -1963,7 +2137,7 @@ async fn publish_region_analysis(
         eprintln!("[region] GPU publication failed: {error}");
         return;
     }
-    if let Some(context) = prepared.ai_context.as_ref() {
+    if let Some(context) = display_context {
         if let Some((width, height)) = state.engine.source_size() {
             state
                 .engine
@@ -1976,7 +2150,10 @@ async fn publish_region_analysis(
         let mut library = state.library.lock().unwrap();
         library.entries.get_mut(index).and_then(|entry| {
             if entry.path == library_path {
-                entry.ai = prepared.ai_context.clone();
+                entry.ai = prepared
+                    .ai_context
+                    .clone()
+                    .filter(|context| context.source_key.as_deref() == Some(source_key.as_str()));
                 Some(entry.region_revision)
             } else {
                 None
@@ -2103,7 +2280,7 @@ pub async fn select_photo(
     app: AppHandle,
 ) -> Result<SelectResult, String> {
     let _selection_guard = state.selection_lock.lock().await;
-    let (library_path, params, curves, project_ai, region_revision) = {
+    let (library_path, params, curves, project_ai, active_instance_id, region_revision) = {
         let mut lib = state.library.lock().unwrap();
         let entry = lib.entries.get(index).ok_or("no such photo")?;
         let result = (
@@ -2111,6 +2288,7 @@ pub async fn select_photo(
             entry.params,
             entry.curves.clone(),
             entry.ai.clone(),
+            entry.active_instance_id,
             entry.region_revision,
         );
         // 损坏/丢失照片仍是合法选择：即使解码失败，工程 current
@@ -2168,6 +2346,7 @@ pub async fn select_photo(
     }
 
     let source_key = fingerprint.cache_key();
+    let project_ai = context_for_source(project_ai, &source_key);
     let mut ai = project_ai.clone();
     let mut needs_analysis = true;
     let mut runtime_snapshot = state
@@ -2175,13 +2354,45 @@ pub async fn select_photo(
         .lock()
         .unwrap()
         .get_for_source(&cache_key, &source_key);
-    if runtime_snapshot.is_some() {
-        needs_analysis = ai.is_none()
-            || !runtime_snapshot
-                .as_ref()
-                .unwrap()
-                .masks
-                .is_completed_cache_hit();
+    if let Some(existing) = runtime_snapshot.take() {
+        needs_analysis = region_bundle_needs_analysis(
+            ai.as_ref(),
+            &existing.masks,
+            &existing.graph,
+            &source_key,
+        );
+        if let Some(context) = project_ai.as_ref() {
+            let lineage_matches = identity_lineage_matches(&existing.graph, context);
+            let (adapted, overlaid) = project_display_region_bundle(
+                &existing.masks,
+                &existing.graph,
+                context,
+                &source_key,
+                lineage_matches,
+            )?;
+            if lineage_matches && identity_context_is_complete(context, &source_key) {
+                runtime_snapshot = Some(state.region_store.lock().unwrap().hydrate_persisted(
+                    cache_key.clone(),
+                    Some(source_key.clone()),
+                    adapted,
+                    overlaid,
+                )?);
+            } else {
+                runtime_snapshot = Some(crate::core::regions::RuntimeRegionSnapshot {
+                    source_key: Some(source_key.clone()),
+                    masks: Arc::new(adapted),
+                    graph: Arc::new(overlaid),
+                });
+            }
+        } else {
+            let adapted = runtime_masks_for_context(&existing.masks, &existing.graph, ai.as_ref());
+            runtime_snapshot = Some(state.region_store.lock().unwrap().hydrate_persisted(
+                cache_key.clone(),
+                Some(source_key.clone()),
+                adapted,
+                existing.graph.as_ref().clone(),
+            )?);
+        }
     } else {
         let loaded = match persisted {
             RegionLoadOutcome::Hit(snapshot) => Some((snapshot, false)),
@@ -2189,19 +2400,59 @@ pub async fn select_photo(
             RegionLoadOutcome::Miss { .. } => None,
         };
         if let Some((loaded, stale)) = loaded {
-            ai = preferred_hydrated_context(ai, loaded.ai_context.clone());
+            let project_lineage_matches = project_ai
+                .as_ref()
+                .is_some_and(|context| identity_lineage_matches(&loaded.graph, context));
+            let derived = context_for_source(loaded.ai_context.clone(), &source_key);
+            ai = preferred_hydrated_context(ai, derived);
             needs_analysis = stale
                 || !loaded.geometry_state.is_completed_cache_hit()
-                || !loaded.masks.is_completed_cache_hit();
-            runtime_snapshot = Some(state.region_store.lock().unwrap().hydrate_persisted(
-                cache_key.clone(),
-                Some(source_key.clone()),
-                loaded.masks,
-                loaded.graph,
-            )?);
+                || region_bundle_needs_analysis(
+                    ai.as_ref(),
+                    &loaded.masks,
+                    &loaded.graph,
+                    &source_key,
+                );
+            if let Some(context) = project_ai.as_ref() {
+                let (adapted, overlaid) = project_display_region_bundle(
+                    &loaded.masks,
+                    &loaded.graph,
+                    context,
+                    &source_key,
+                    project_lineage_matches,
+                )?;
+                if project_lineage_matches && identity_context_is_complete(context, &source_key) {
+                    runtime_snapshot = Some(state.region_store.lock().unwrap().hydrate_persisted(
+                        cache_key.clone(),
+                        Some(source_key.clone()),
+                        adapted,
+                        overlaid,
+                    )?);
+                } else {
+                    state.region_store.lock().unwrap().hydrate_persisted(
+                        cache_key.clone(),
+                        Some(source_key.clone()),
+                        loaded.masks,
+                        loaded.graph,
+                    )?;
+                    runtime_snapshot = Some(crate::core::regions::RuntimeRegionSnapshot {
+                        source_key: Some(source_key.clone()),
+                        masks: Arc::new(adapted),
+                        graph: Arc::new(overlaid),
+                    });
+                }
+            } else {
+                let adapted = runtime_masks_for_context(&loaded.masks, &loaded.graph, ai.as_ref());
+                runtime_snapshot = Some(state.region_store.lock().unwrap().hydrate_persisted(
+                    cache_key.clone(),
+                    Some(source_key.clone()),
+                    adapted,
+                    loaded.graph,
+                )?);
+            }
         }
-        state.library.lock().unwrap().entries[index].ai = ai.clone();
     }
+    state.library.lock().unwrap().entries[index].ai = ai.clone();
 
     if let Some(snapshot) = runtime_snapshot.as_ref() {
         publish_runtime_masks(state.engine.as_ref(), &snapshot.masks)?;
@@ -2213,6 +2464,8 @@ pub async fn select_photo(
             img.height,
         ));
     }
+    let mut params = params;
+    params.active_face = resolve_active_face(active_instance_id, ai.as_ref(), params.active_face);
     let current_seed = if needs_analysis {
         Some(AnalysisSeed {
             source: fingerprint,
@@ -2222,7 +2475,7 @@ pub async fn select_photo(
                 Some(proxy) => proxy,
                 None => analysis_proxy(&img).map_err(|error| format!("proxy failed: {error:#}"))?,
             },
-            project_ai,
+            project_ai: project_ai.clone(),
         })
     } else {
         None
@@ -2246,6 +2499,7 @@ pub async fn select_photo(
         curves,
         source_key,
         region_revision,
+        active_instance_id,
         ai,
     })
 }
@@ -2262,12 +2516,43 @@ pub async fn get_thumbnail(path: String) -> Result<tauri::ipc::Response, String>
     Ok(tauri::ipc::Response::new(jpg))
 }
 
-/// Persist the current photo's params (called implicitly by render_frame).
-fn sync_params(state: &AppState, params: &pm_engine::AdjustParams) {
+fn resolve_active_face(
+    active_instance_id: Option<pm_domain::InstanceId>,
+    context: Option<&pm_ai::AIContext>,
+    legacy_active_face: f32,
+) -> f32 {
+    let Some(target) = active_instance_id else {
+        return legacy_active_face;
+    };
+    let Some(context) = context else {
+        return 255.0;
+    };
+    let active = context
+        .identity_ledger
+        .iter()
+        .any(|record| record.id == target && record.state == pm_domain::InstanceState::Active);
+    if !active {
+        return 255.0;
+    }
+    context
+        .faces
+        .iter()
+        .take(8)
+        .position(|face| face.instance_id == Some(target))
+        .map_or(255.0, |index| index as f32)
+}
+
+/// Atomically persist the current photo's request and stable target.
+fn sync_render_target(
+    state: &AppState,
+    params: &pm_engine::AdjustParams,
+    active_instance_id: Option<pm_domain::InstanceId>,
+) {
     let mut lib = state.library.lock().unwrap();
     if let Some(i) = lib.current {
-        if let Some(e) = lib.entries.get_mut(i) {
-            e.params = *params;
+        if let Some(entry) = lib.entries.get_mut(i) {
+            entry.params = *params;
+            entry.active_instance_id = active_instance_id;
         }
     }
 }
@@ -2346,22 +2631,33 @@ pub async fn render_frame(
     height: u32,
     photo_path: String,
     persist_params: bool,
+    active_instance_id: Option<pm_domain::InstanceId>,
     state: State<'_, AppState>,
 ) -> Result<tauri::ipc::Response, String> {
     let _selection_guard = state.selection_lock.lock().await;
     ensure_current_photo(&state, &photo_path)?;
+    let context = {
+        let library = state.library.lock().unwrap();
+        library
+            .current
+            .and_then(|index| library.entries.get(index))
+            .and_then(|entry| entry.ai.clone())
+    };
+    let mut effective = req;
+    effective.active_face =
+        resolve_active_face(active_instance_id, context.as_ref(), req.active_face);
     let (w, h) = (
         if width == 0 { 1920 } else { width },
         if height == 0 { 1080 } else { height },
     );
-    update_warp(&state, &req);
+    update_warp(&state, &effective);
     let frame = state
         .engine
-        .render_rgba(w, h, &req)
+        .render_rgba(w, h, &effective)
         .map_err(|e| format!("render failed: {e}"))?;
     ensure_current_photo(&state, &photo_path)?;
     if persist_params {
-        sync_params(&state, &req);
+        sync_render_target(&state, &req, active_instance_id);
     }
     let (jpeg, _) =
         pm_engine::encode_jpeg(&frame, 90).map_err(|e| format!("encode failed: {e}"))?;
@@ -2381,6 +2677,11 @@ struct ProjectPhoto {
     /// v2: [master, R, G, B]
     #[serde(default)]
     curves: Vec<Vec<(f32, f32)>>,
+    /// v2 geometry and identity only; pixel masks and region graphs remain runtime/sidecar data.
+    #[serde(default)]
+    ai: Option<pm_ai::AIContext>,
+    #[serde(default)]
+    active_instance_id: Option<pm_domain::InstanceId>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2393,7 +2694,10 @@ struct ProjectFile {
 
 #[cfg(test)]
 mod project_file_tests {
-    use super::{project_photo_curves, ProjectFile};
+    use super::{
+        atomic_write_project, project_photo_curves, sync_save_snapshot, validate_project_version,
+        ProjectFile, ProjectPhoto,
+    };
 
     fn linear() -> Vec<(f32, f32)> {
         vec![(0.0, 0.0), (1.0, 1.0)]
@@ -2415,12 +2719,168 @@ mod project_file_tests {
         .unwrap();
 
         assert_eq!(project.version, 1);
+        assert!(project.photos[0].ai.is_none());
+        assert!(project.photos[0].active_instance_id.is_none());
         assert_eq!(project.photos[0].params.apply_curve, 1.0);
         let curves = project_photo_curves(&project.photos[0]);
         assert_eq!(curves[0], vec![(0.0, 0.1), (1.0, 0.9)]);
         assert_eq!(curves[1], linear());
         assert_eq!(curves[2], linear());
         assert_eq!(curves[3], linear());
+    }
+
+    #[test]
+    fn v2_roundtrip_preserves_identity_ledger_and_stable_target_without_pixels() {
+        let id = pm_domain::InstanceId::from_bytes([4; 16]).unwrap();
+        let ai = pm_ai::AIContext {
+            faces: Vec::new(),
+            poses: Vec::new(),
+            model: "fixture".into(),
+            source_key: Some("source-a".into()),
+            identity_ledger: vec![pm_ai::reconcile::IdentityRecord {
+                id,
+                state: pm_domain::InstanceState::Retired {
+                    reason: pm_domain::InstanceRetirementReason::UserDeleted,
+                },
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: Some(pm_ai::reconcile::FaceIdentityObservation {
+                        bbox: [1.0, 2.0, 3.0, 4.0],
+                        keypoints: [[2.0, 3.0]; 5],
+                        landmarks: vec![[4.0, 5.0]],
+                    }),
+                    pose: None,
+                },
+            }],
+        };
+        let project = ProjectFile {
+            version: 2,
+            current: 0,
+            photos: vec![ProjectPhoto {
+                path: "/tmp/v2.jpg".into(),
+                params: pm_engine::AdjustParams::default(),
+                curve: Vec::new(),
+                curves: crate::linear_curves().to_vec(),
+                ai: Some(ai),
+                active_instance_id: Some(id),
+            }],
+        };
+        let json = serde_json::to_string(&project).unwrap();
+        for forbidden in ["faceRgba", "bodyRgba", "regionGraph", "masks"] {
+            assert!(!json.contains(forbidden), "{forbidden} leaked into project");
+        }
+        let restored: ProjectFile = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.version, 2);
+        assert_eq!(restored.photos[0].active_instance_id, Some(id));
+        let restored_ai = restored.photos[0].ai.as_ref().unwrap();
+        assert_eq!(restored_ai.source_key.as_deref(), Some("source-a"));
+        assert_eq!(restored_ai.identity_ledger[0].id, id);
+        assert_eq!(
+            restored_ai.identity_ledger[0].state,
+            pm_domain::InstanceState::Retired {
+                reason: pm_domain::InstanceRetirementReason::UserDeleted,
+            }
+        );
+    }
+
+    #[test]
+    fn project_version_gate_accepts_v1_v2_and_rejects_future_versions() {
+        assert!(validate_project_version(1).is_ok());
+        assert!(validate_project_version(2).is_ok());
+        assert_eq!(
+            validate_project_version(3),
+            Err("unsupported project version 3".into())
+        );
+    }
+
+    #[test]
+    fn atomic_project_write_replaces_only_complete_payloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("project.pmp");
+        atomic_write_project(&path, br#"{"version":1}"#).unwrap();
+        atomic_write_project(&path, br#"{"version":2,"photos":[]}"#).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            r#"{"version":2,"photos":[]}"#
+        );
+    }
+
+    #[test]
+    fn save_snapshot_only_updates_the_matching_current_photo_and_can_clear_target() {
+        let original = pm_domain::InstanceId::from_bytes([1; 16]).unwrap();
+        let replacement = pm_domain::InstanceId::from_bytes([2; 16]).unwrap();
+        let mut library = crate::Library {
+            current: Some(0),
+            entries: vec![crate::PhotoEntry {
+                path: "/tmp/current.jpg".into(),
+                name: "current.jpg".into(),
+                params: pm_engine::AdjustParams::default(),
+                curves: crate::linear_curves(),
+                ai: None,
+                active_instance_id: Some(original),
+                region_revision: 0,
+            }],
+        };
+
+        sync_save_snapshot(
+            &mut library,
+            Some(1),
+            Some("/tmp/current.jpg"),
+            Some(replacement),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(library.entries[0].active_instance_id, Some(original));
+
+        sync_save_snapshot(
+            &mut library,
+            Some(0),
+            Some("/tmp/other.jpg"),
+            Some(replacement),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(library.entries[0].active_instance_id, Some(original));
+
+        sync_save_snapshot(
+            &mut library,
+            Some(0),
+            Some("/tmp/current.jpg"),
+            Some(replacement),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(library.entries[0].active_instance_id, Some(replacement));
+
+        sync_save_snapshot(
+            &mut library,
+            Some(0),
+            Some("/tmp/current.jpg"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(library.entries[0].active_instance_id, None);
+
+        let mut params = pm_engine::AdjustParams::default();
+        params.exposure = 1.25;
+        let mut curves = crate::linear_curves();
+        curves[0] = vec![(0.0, 0.1), (1.0, 0.9)];
+        sync_save_snapshot(
+            &mut library,
+            Some(0),
+            Some("/tmp/current.jpg"),
+            Some(replacement),
+            Some(params),
+            Some(curves.to_vec()),
+        )
+        .unwrap();
+        assert_eq!(library.entries[0].params.exposure, 1.25);
+        assert_eq!(library.entries[0].curves, curves);
+        assert_eq!(library.entries[0].active_instance_id, Some(replacement));
     }
 
     #[test]
@@ -2469,6 +2929,14 @@ mod project_file_tests {
     }
 }
 
+fn validate_project_version(version: u32) -> Result<(), String> {
+    if matches!(version, 1 | 2) {
+        Ok(())
+    } else {
+        Err(format!("unsupported project version {version}"))
+    }
+}
+
 fn project_photo_curves(photo: &ProjectPhoto) -> [Vec<(f32, f32)>; 4] {
     let mut curves = crate::linear_curves();
     if photo.curves.len() == 4 {
@@ -2483,25 +2951,128 @@ fn project_photo_curves(photo: &ProjectPhoto) -> [Vec<(f32, f32)>; 4] {
     curves
 }
 
-#[tauri::command]
-pub fn save_project(path: String, state: State<'_, AppState>) -> Result<(), String> {
-    let lib = state.library.lock().unwrap();
-    let proj = ProjectFile {
-        version: 1,
-        current: lib.current.unwrap_or(0),
-        photos: lib
-            .entries
-            .iter()
-            .map(|e| ProjectPhoto {
-                path: e.path.clone(),
-                params: e.params,
-                curve: Vec::new(),
-                curves: e.curves.to_vec(),
-            })
-            .collect(),
+fn sync_save_snapshot(
+    library: &mut crate::Library,
+    current_index: Option<usize>,
+    photo_path: Option<&str>,
+    active_instance_id: Option<pm_domain::InstanceId>,
+    params: Option<pm_engine::AdjustParams>,
+    curves: Option<Vec<Vec<(f32, f32)>>>,
+) -> Result<(), String> {
+    let curves = match curves {
+        Some(curves) => {
+            if curves.len() != 4
+                || curves.iter().any(|points| {
+                    points.len() < 2 || points.iter().any(|(x, y)| !x.is_finite() || !y.is_finite())
+                })
+            {
+                return Err("save snapshot must contain four valid curves".into());
+            }
+            Some(
+                curves
+                    .try_into()
+                    .map_err(|_| "save snapshot must contain four curves")?,
+            )
+        }
+        None => None,
     };
-    let json = serde_json::to_string_pretty(&proj).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| format!("write failed: {e}"))
+    let (Some(current_index), Some(photo_path)) = (current_index, photo_path) else {
+        return Ok(());
+    };
+    if library.current != Some(current_index) {
+        return Ok(());
+    }
+    let Some(entry) = library
+        .entries
+        .get_mut(current_index)
+        .filter(|entry| entry.path == photo_path)
+    else {
+        return Ok(());
+    };
+    entry.active_instance_id = active_instance_id;
+    if let Some(params) = params {
+        entry.params = params;
+    }
+    if let Some(curves) = curves {
+        entry.curves = curves;
+    }
+    Ok(())
+}
+
+fn atomic_write_project(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|error| format!("mkdir failed: {error}"))?;
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("project.pmp");
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temporary = parent.join(format!(".{filename}.tmp-{}-{sequence}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        #[cfg(unix)]
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result.map_err(|error| format!("write failed: {error}"))
+}
+
+#[tauri::command]
+pub fn save_project(
+    path: String,
+    current_index: Option<usize>,
+    photo_path: Option<String>,
+    active_instance_id: Option<pm_domain::InstanceId>,
+    params: Option<pm_engine::AdjustParams>,
+    curves: Option<Vec<Vec<(f32, f32)>>>,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let proj = {
+        let mut lib = state.library.lock().unwrap();
+        sync_save_snapshot(
+            &mut lib,
+            current_index,
+            photo_path.as_deref(),
+            active_instance_id,
+            params,
+            curves,
+        )?;
+        ProjectFile {
+            version: 2,
+            current: lib.current.unwrap_or(0),
+            photos: lib
+                .entries
+                .iter()
+                .map(|e| ProjectPhoto {
+                    path: e.path.clone(),
+                    params: e.params,
+                    curve: Vec::new(),
+                    curves: e.curves.to_vec(),
+                    ai: e.ai.clone(),
+                    active_instance_id: e.active_instance_id,
+                })
+                .collect(),
+        }
+    };
+    let json = serde_json::to_vec_pretty(&proj).map_err(|e| e.to_string())?;
+    atomic_write_project(Path::new(&path), &json)
 }
 
 #[derive(Debug, Serialize)]
@@ -2513,6 +3084,12 @@ pub struct LoadProjectResult {
     pub failed_index: Option<usize>,
 }
 
+fn reset_project_runtime(state: &AppState) {
+    state.analysis_scheduler.lock().unwrap().invalidate_all();
+    state.region_store.lock().unwrap().clear();
+    *state.engine_source.lock().unwrap() = None;
+}
+
 #[tauri::command]
 pub async fn load_project(
     path: String,
@@ -2522,23 +3099,28 @@ pub async fn load_project(
     let json = std::fs::read_to_string(&path).map_err(|e| format!("read failed: {e}"))?;
     let proj: ProjectFile =
         serde_json::from_str(&json).map_err(|e| format!("bad project file: {e}"))?;
+    validate_project_version(proj.version)?;
+    let entries = proj
+        .photos
+        .iter()
+        .map(|p| crate::PhotoEntry {
+            name: std::path::Path::new(&p.path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.path.clone()),
+            path: p.path.clone(),
+            params: p.params,
+            ai: p.ai.clone(),
+            active_instance_id: p.active_instance_id,
+            region_revision: 0,
+            curves: project_photo_curves(p),
+        })
+        .collect();
     {
+        let _selection_guard = state.selection_lock.lock().await;
+        reset_project_runtime(&state);
         let mut lib = state.library.lock().unwrap();
-        lib.entries = proj
-            .photos
-            .iter()
-            .map(|p| crate::PhotoEntry {
-                name: std::path::Path::new(&p.path)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.path.clone()),
-                path: p.path.clone(),
-                params: p.params,
-                ai: None,
-                region_revision: 0,
-                curves: project_photo_curves(p),
-            })
-            .collect();
+        lib.entries = entries;
         lib.current = None;
     }
     let photos = {
@@ -2615,6 +3197,9 @@ pub fn list_projects() -> Result<Vec<ProjectSummary>, String> {
         let Ok(proj) = serde_json::from_str::<ProjectFile>(&json) else {
             continue;
         };
+        if validate_project_version(proj.version).is_err() {
+            continue;
+        }
         let mtime_ms = e
             .metadata()
             .and_then(|m| m.modified())
@@ -2639,7 +3224,7 @@ pub fn list_projects() -> Result<Vec<ProjectSummary>, String> {
 
 /// Create a new empty project under ~/PixelMaster/<name>.pmp (unique-ified).
 #[tauri::command]
-pub fn new_project(name: String, state: State<'_, AppState>) -> Result<String, String> {
+pub async fn new_project(name: String, state: State<'_, AppState>) -> Result<String, String> {
     let dir = projects_dir()?;
     let base: String = name
         .chars()
@@ -2664,12 +3249,15 @@ pub fn new_project(name: String, state: State<'_, AppState>) -> Result<String, S
         path = dir.join(format!("{base}-{i}.pmp"));
     }
     {
+        let _selection_guard = state.selection_lock.lock().await;
+        reset_project_runtime(&state);
         let mut lib = state.library.lock().unwrap();
         lib.entries.clear();
         lib.current = None;
     }
-    save_project(path.to_string_lossy().into_owned(), state)?;
-    Ok(path.to_string_lossy().into_owned())
+    let path = path.to_string_lossy().into_owned();
+    save_project(path.clone(), None, None, None, None, None, state)?;
+    Ok(path)
 }
 
 /// Remove a photo from the project. Returns the updated list and the
@@ -2677,14 +3265,24 @@ pub fn new_project(name: String, state: State<'_, AppState>) -> Result<String, S
 #[tauri::command]
 pub async fn remove_photo(
     index: usize,
+    expected_photo_path: String,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<LoadProjectResult, String> {
     {
-        let mut lib = state.library.lock().unwrap();
-        if index >= lib.entries.len() {
-            return Err("no such photo".into());
+        let _selection_guard = state.selection_lock.lock().await;
+        let matches_expected_photo = state
+            .library
+            .lock()
+            .unwrap()
+            .entries
+            .get(index)
+            .is_some_and(|entry| entry.path == expected_photo_path);
+        if !matches_expected_photo {
+            return Err("photo changed before removal".into());
         }
+        reset_project_runtime(&state);
+        let mut lib = state.library.lock().unwrap();
         lib.entries.remove(index);
         lib.current = None;
     }
@@ -2865,6 +3463,81 @@ fn remove_face_and_remap(
     true
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FaceDeleteMutation {
+    Unchanged,
+    Removed {
+        deleted_instance_id: Option<pm_domain::InstanceId>,
+    },
+}
+
+fn remove_stable_face_and_pose(
+    context: &mut pm_ai::AIContext,
+    face_index: usize,
+    deleted_instance_id: pm_domain::InstanceId,
+) {
+    context.faces.remove(face_index);
+    context.poses.retain_mut(|pose| {
+        if pose.instance_id == Some(deleted_instance_id) || pose.face_index == Some(face_index) {
+            return false;
+        }
+        if pose.face_index.is_some_and(|index| index > face_index) {
+            pose.face_index = pose.face_index.map(|index| index - 1);
+        }
+        true
+    });
+}
+
+fn delete_face_from_context(
+    context: &mut pm_ai::AIContext,
+    face_index: usize,
+    expected_instance_id: Option<pm_domain::InstanceId>,
+) -> Result<FaceDeleteMutation, String> {
+    let Some(expected_id) = expected_instance_id else {
+        let mut legacy_slots = [-1; 4];
+        return Ok(
+            if remove_face_and_remap(context, face_index, &mut legacy_slots) {
+                FaceDeleteMutation::Removed {
+                    deleted_instance_id: None,
+                }
+            } else {
+                FaceDeleteMutation::Unchanged
+            },
+        );
+    };
+
+    let face = context.faces.get(face_index).ok_or_else(|| {
+        format!("face index {face_index} is out of range for stable identity deletion")
+    })?;
+    if face.instance_id != Some(expected_id) {
+        return Err(format!(
+            "face identity mismatch at index {face_index}: expected {expected_id}, found {}",
+            face.instance_id
+                .map_or_else(|| "none".into(), |id| id.to_string())
+        ));
+    }
+
+    let mut next = context.clone();
+    remove_stable_face_and_pose(&mut next, face_index, expected_id);
+    let retired = pm_ai::reconcile::mark_user_deleted(&mut next, expected_id)
+        .map_err(|error| format!("identity ledger invalid: {error}"))?;
+    if !retired {
+        return Err("face identity is not active in the ledger".into());
+    }
+    *context = next;
+    Ok(FaceDeleteMutation::Removed {
+        deleted_instance_id: Some(expected_id),
+    })
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteFaceResult {
+    pub revision: u64,
+    pub ai: pm_ai::AIContext,
+    pub active_instance_id: Option<pm_domain::InstanceId>,
+}
+
 /// Delete a detected face from a photo's AIContext.
 #[tauri::command]
 pub async fn delete_face(
@@ -2872,64 +3545,75 @@ pub async fn delete_face(
     face: usize,
     photo_path: String,
     expected_revision: u64,
+    expected_instance_id: Option<pm_domain::InstanceId>,
     state: State<'_, AppState>,
-) -> Result<u64, String> {
+) -> Result<DeleteFaceResult, String> {
     let _selection_guard = state.selection_lock.lock().await;
     ensure_current_photo(&state, &photo_path)?;
     let absolute_path = absolute_photo_path_string(&photo_path)?;
-    let (path, current, faces, removed, revision) = {
+    let (path, faces, context, deleted_instance_id, result) = {
         let mut library = state.library.lock().unwrap();
-        let current = library.current == Some(photo);
-        if !current {
+        if library.current != Some(photo) {
             return Err("照片已切换，请重试".into());
         }
         let entry = library.entries.get_mut(photo).ok_or("no such photo")?;
+        if entry.path != photo_path {
+            return Err("照片已切换，请重试".into());
+        }
         if entry.region_revision != expected_revision {
             return Err("人脸状态已更新，请重试".into());
         }
         let context = entry.ai.as_mut().ok_or("no ai context")?;
-        let mut unused_slots = [-1; 4];
-        let removed = remove_face_and_remap(context, face, &mut unused_slots);
-        let faces = context.faces.clone();
-        if removed {
-            entry.region_revision = entry.region_revision.wrapping_add(1).max(1);
-        }
+        let mutation = delete_face_from_context(context, face, expected_instance_id)?;
+        let FaceDeleteMutation::Removed {
+            deleted_instance_id,
+        } = mutation
+        else {
+            return Ok(DeleteFaceResult {
+                revision: entry.region_revision,
+                ai: context.clone(),
+                active_instance_id: entry.active_instance_id,
+            });
+        };
+        entry.region_revision = entry.region_revision.wrapping_add(1).max(1);
+        let context = context.clone();
+        let result = DeleteFaceResult {
+            revision: entry.region_revision,
+            ai: context.clone(),
+            active_instance_id: entry.active_instance_id,
+        };
         (
             entry.path.clone(),
-            current,
-            faces,
-            removed,
-            entry.region_revision,
+            context.faces.clone(),
+            context,
+            deleted_instance_id,
+            result,
         )
     };
-    if !removed {
-        return Ok(revision);
-    }
     state
         .analysis_scheduler
         .lock()
         .unwrap()
         .invalidate_path(&absolute_path);
 
-    let updated_masks = state
-        .region_store
-        .lock()
-        .unwrap()
-        .remap_deleted_face(&path, face);
-    if current {
-        if let Some((width, height)) = state.engine.source_size() {
-            let packed = pack_faces_for_engine(&faces, width, height);
-            state.engine.set_faces(&packed);
-        } else {
-            state.engine.set_faces(&[]);
-        }
-        if let Some(masks) = updated_masks.as_ref() {
-            if let Err(error) = publish_runtime_masks(state.engine.as_ref(), masks) {
-                eprintln!("[region] deleted-face mask republication failed: {error}");
-            }
+    let updated = state.region_store.lock().unwrap().remap_deleted_face(
+        &path,
+        face,
+        deleted_instance_id,
+        Some(&context),
+    );
+    if let Some((width, height)) = state.engine.source_size() {
+        let packed = pack_faces_for_engine(&faces, width, height);
+        state.engine.set_faces(&packed);
+    } else {
+        state.engine.set_faces(&[]);
+    }
+    if let Some(snapshot) = updated.as_ref() {
+        if let Err(error) = publish_runtime_masks(state.engine.as_ref(), &snapshot.masks) {
+            eprintln!("[region] deleted-face mask republication failed: {error}");
         }
     }
-    Ok(revision)
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -2962,6 +3646,47 @@ mod analysis_contract_tests {
             RegionState::Empty,
             1,
             [-1; 4],
+        )
+    }
+
+    fn identity_context(id: pm_domain::InstanceId) -> pm_ai::AIContext {
+        pm_ai::AIContext {
+            faces: vec![pm_ai::Face {
+                bbox: [0.0, 0.0, 10.0, 10.0],
+                score: 1.0,
+                kps: [[0.0; 2]; 5],
+                landmarks: Vec::new(),
+                skin_tone: [0.5; 3],
+                regions: None,
+                person_id: Some(0),
+                instance_id: Some(id),
+            }],
+            poses: Vec::new(),
+            model: "identity-fixture".into(),
+            source_key: Some("source-a".into()),
+            identity_ledger: vec![pm_ai::reconcile::IdentityRecord {
+                id,
+                state: pm_domain::InstanceState::Active,
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: None,
+                    pose: None,
+                },
+            }],
+        }
+    }
+
+    fn identity_masks() -> RuntimeMasks {
+        RuntimeMasks::from_analysis_with_source(
+            6000,
+            4000,
+            2,
+            1,
+            Some(vec![1; 8]),
+            RegionState::Empty,
+            Some(vec![1; 8]),
+            RegionState::Empty,
+            2,
+            [0, -1, -1, -1],
         )
     }
 
@@ -3024,6 +3749,180 @@ mod analysis_contract_tests {
                 .model,
             "sidecar"
         );
+    }
+
+    #[test]
+    fn analysis_decision_forces_full_analysis_and_refresh_for_stale_or_missing_geometry() {
+        let masks = masks();
+        let snapshot = LoadedRegionSnapshot {
+            source_key: "source-a".into(),
+            geometry_state: RegionState::Stale,
+            ai_context: None,
+            previous_identity_context: None,
+            graph: describe_regions(&masks),
+            masks: masks.clone(),
+        };
+        let stale = region_analysis_decision(Some(&snapshot), None, "source-a");
+        assert_eq!(
+            stale,
+            RegionAnalysisDecision {
+                analyze_photo: true,
+                refresh_face: true,
+                refresh_body: true,
+            }
+        );
+        assert_eq!(
+            region_analysis_decision(None, Some(&context("project")), "source-a"),
+            RegionAnalysisDecision {
+                analyze_photo: true,
+                refresh_face: true,
+                refresh_body: true,
+            }
+        );
+
+        let replacement = RuntimeMasks::from_analysis_with_source(
+            6000,
+            4000,
+            2,
+            1,
+            Some(vec![9; 8]),
+            RegionState::Empty,
+            Some(vec![9; 8]),
+            RegionState::Empty,
+            1,
+            [-1; 4],
+        );
+        let merged = merge_refreshed_artifacts(masks, replacement.clone(), true, true);
+        assert_eq!(merged.face_rgba, replacement.face_rgba);
+        assert_eq!(merged.body_rgba, replacement.body_rgba);
+    }
+
+    #[test]
+    fn project_sidecar_identity_mismatch_refreshes_body_and_finishes_with_project_owner() {
+        let project_id = pm_domain::InstanceId::from_bytes([1; 16]).unwrap();
+        let sidecar_id = pm_domain::InstanceId::from_bytes([2; 16]).unwrap();
+        let project = identity_context(project_id);
+        let sidecar = identity_context(sidecar_id);
+        let masks = identity_masks();
+        let sidecar_graph = describe_regions_with_context(&masks, Some(&sidecar));
+        let snapshot = LoadedRegionSnapshot {
+            source_key: "source-a".into(),
+            geometry_state: RegionState::Ready {
+                coverage: pm_domain::CoverageSummary::Unknown,
+            },
+            ai_context: Some(sidecar),
+            previous_identity_context: None,
+            masks: masks.clone(),
+            graph: sidecar_graph.clone(),
+        };
+
+        let decision = region_analysis_decision(Some(&snapshot), Some(&project), "source-a");
+        assert!(!decision.analyze_photo);
+        assert!(!decision.refresh_face);
+        assert!(decision.refresh_body);
+        assert!(region_bundle_needs_analysis(
+            Some(&project),
+            &masks,
+            &sidecar_graph,
+            "source-a"
+        ));
+
+        let refreshed = describe_regions_with_context(&masks, Some(&project));
+        let merged = merge_refreshed_graph(sidecar_graph, refreshed, false, true).unwrap();
+        let adapted = runtime_masks_for_context(&masks, &merged, Some(&project));
+        assert_eq!(merged.instances.len(), 1);
+        assert_eq!(merged.instances[0].id, project_id);
+        assert_eq!(
+            merged
+                .nodes
+                .iter()
+                .find(|node| node.id == RegionId(20))
+                .and_then(|node| node.owner),
+            Some(project_id)
+        );
+        assert_eq!(adapted.body_slot_face_indices, [0, -1, -1, -1]);
+    }
+
+    #[test]
+    fn project_deletion_reopen_overlays_state_without_analysis_or_body_rewrite() {
+        let deleted = pm_domain::InstanceId::from_bytes([1; 16]).unwrap();
+        let survivor = pm_domain::InstanceId::from_bytes([2; 16]).unwrap();
+        let mut sidecar = identity_context(deleted);
+        let mut survivor_face = sidecar.faces[0].clone();
+        survivor_face.instance_id = Some(survivor);
+        sidecar.faces.push(survivor_face);
+        sidecar
+            .identity_ledger
+            .push(pm_ai::reconcile::IdentityRecord {
+                id: survivor,
+                state: pm_domain::InstanceState::Active,
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: None,
+                    pose: None,
+                },
+            });
+        sidecar.identity_ledger.sort_by_key(|record| record.id);
+
+        let mut project = sidecar.clone();
+        project.faces.remove(0);
+        project
+            .identity_ledger
+            .iter_mut()
+            .find(|record| record.id == deleted)
+            .unwrap()
+            .state = pm_domain::InstanceState::Retired {
+            reason: pm_domain::InstanceRetirementReason::UserDeleted,
+        };
+        assert!(identity_context_is_complete(&project, "source-a"));
+
+        let mut masks = identity_masks();
+        masks.body_slot_face_indices = [0, 1, -1, -1];
+        let graph = describe_regions_with_context(&masks, Some(&sidecar));
+        let snapshot = LoadedRegionSnapshot {
+            source_key: "source-a".into(),
+            geometry_state: RegionState::Ready {
+                coverage: pm_domain::CoverageSummary::Unknown,
+            },
+            ai_context: Some(sidecar),
+            previous_identity_context: None,
+            masks: masks.clone(),
+            graph: graph.clone(),
+        };
+
+        assert!(identity_lineage_matches(&graph, &project));
+        assert!(!region_bundle_needs_analysis(
+            Some(&project),
+            &masks,
+            &graph,
+            "source-a"
+        ));
+        let decision = region_analysis_decision(Some(&snapshot), Some(&project), "source-a");
+        assert_eq!(
+            decision,
+            RegionAnalysisDecision {
+                analyze_photo: false,
+                refresh_face: false,
+                refresh_body: false,
+            }
+        );
+
+        let (adapted, overlaid) =
+            project_display_region_bundle(&masks, &graph, &project, "source-a", true).unwrap();
+        assert_eq!(adapted.body_slot_face_indices, [-1, 0, -1, -1]);
+        assert_eq!(adapted.body_rgba, masks.body_rgba);
+        assert!(overlaid
+            .nodes
+            .iter()
+            .all(|node| node.owner != Some(deleted)));
+        assert_eq!(
+            overlaid
+                .nodes
+                .iter()
+                .find(|node| node.id == RegionId(21))
+                .and_then(|node| node.owner),
+            Some(survivor)
+        );
+        validate_region_identity(&overlaid, &adapted, Some(&project), "source-a").unwrap();
     }
 
     #[test]
@@ -3130,7 +4029,7 @@ mod analysis_contract_tests {
     }
 
     #[test]
-    fn invalid_partial_merge_is_explicit_instead_of_falling_back() {
+    fn partial_merge_removes_dangling_parent_links_without_dropping_valid_custom_nodes() {
         let base = masks();
         let mut canonical = describe_regions(&base);
         canonical.nodes.push(custom_node(
@@ -3151,9 +4050,61 @@ mod analysis_contract_tests {
             1,
             [-1; 4],
         );
-        assert!(
-            merge_refreshed_graph(canonical, describe_regions(&refreshed), true, false).is_err()
-        );
+        let merged =
+            merge_refreshed_graph(canonical, describe_regions(&refreshed), true, false).unwrap();
+        let custom = merged
+            .nodes
+            .iter()
+            .find(|node| node.id == RegionId(200))
+            .unwrap();
+        assert!(custom.parents.is_empty());
+    }
+
+    #[test]
+    fn refreshed_instances_replace_canonical_and_dangling_owner_nodes_are_pruned() {
+        let base = masks();
+        let old_id = pm_domain::InstanceId::from_bytes([1; 16]).unwrap();
+        let new_id = pm_domain::InstanceId::from_bytes([2; 16]).unwrap();
+        let mut canonical = describe_regions(&base);
+        canonical.schema_version = 2;
+        canonical.instances = vec![pm_domain::InstanceNode {
+            id: old_id,
+            state: pm_domain::InstanceState::Active,
+        }];
+        let mut owned = custom_node(201, RegionKind::BodySkin, RegionId(10), "owned-custom");
+        owned.owner = Some(old_id);
+        canonical.nodes.push(owned);
+        canonical.nodes.push(custom_node(
+            202,
+            RegionKind::BodySkin,
+            RegionId(201),
+            "valid-child",
+        ));
+        canonical.validate().unwrap();
+
+        let mut refreshed = describe_regions(&base);
+        refreshed.schema_version = 2;
+        refreshed.instances = vec![
+            pm_domain::InstanceNode {
+                id: new_id,
+                state: pm_domain::InstanceState::Active,
+            },
+            pm_domain::InstanceNode {
+                id: old_id,
+                state: pm_domain::InstanceState::Retired {
+                    reason: pm_domain::InstanceRetirementReason::NotDetected,
+                },
+            },
+        ];
+        let merged = merge_refreshed_graph(canonical, refreshed, false, false).unwrap();
+        assert_eq!(merged.instances[0].id, new_id);
+        assert!(merged.nodes.iter().all(|node| node.id != RegionId(201)));
+        let child = merged
+            .nodes
+            .iter()
+            .find(|node| node.id == RegionId(202))
+            .unwrap();
+        assert!(child.parents.is_empty());
     }
 
     #[test]
@@ -3178,7 +4129,10 @@ mod analysis_contract_tests {
 
 #[cfg(test)]
 mod person_state_tests {
-    use super::{needs_pose_analysis, remove_face_and_remap};
+    use super::{
+        delete_face_from_context, needs_pose_analysis, remove_face_and_remap, resolve_active_face,
+        FaceDeleteMutation,
+    };
 
     fn face(person_id: u8) -> pm_ai::Face {
         pm_ai::Face {
@@ -3203,6 +4157,155 @@ mod person_state_tests {
             face_index: Some(face_index),
             reliability: 1.0,
         }
+    }
+
+    fn id(value: u8) -> pm_domain::InstanceId {
+        pm_domain::InstanceId::from_bytes([value; 16]).unwrap()
+    }
+
+    fn identity_context(ids: &[pm_domain::InstanceId]) -> pm_ai::AIContext {
+        let mut faces = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let mut face = face(index as u8);
+                face.instance_id = Some(*id);
+                face
+            })
+            .collect::<Vec<_>>();
+        for (index, face) in faces.iter_mut().enumerate() {
+            face.bbox = [index as f32 * 20.0, 0.0, index as f32 * 20.0 + 10.0, 10.0];
+        }
+        let poses = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| {
+                let mut pose = pose(index as u8, index);
+                pose.instance_id = Some(*id);
+                pose
+            })
+            .collect();
+        pm_ai::AIContext {
+            faces,
+            poses,
+            model: "identity-fixture".into(),
+            source_key: Some("source-a".into()),
+            identity_ledger: ids
+                .iter()
+                .map(|id| pm_ai::reconcile::IdentityRecord {
+                    id: *id,
+                    state: pm_domain::InstanceState::Active,
+                    observation: pm_ai::reconcile::IdentityObservation {
+                        face: None,
+                        pose: None,
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn stable_target_resolves_after_reorder_and_missing_or_retired_to_all_disabled() {
+        let first = id(1);
+        let second = id(2);
+        let reordered = identity_context(&[second, first]);
+        assert_eq!(
+            resolve_active_face(Some(first), Some(&reordered), -1.0),
+            1.0
+        );
+        assert_eq!(
+            resolve_active_face(Some(id(9)), Some(&reordered), 0.0),
+            255.0
+        );
+        assert_eq!(resolve_active_face(Some(first), None, 0.0), 255.0);
+        assert_eq!(resolve_active_face(None, Some(&reordered), -1.0), -1.0);
+        assert_eq!(resolve_active_face(None, Some(&reordered), 1.0), 1.0);
+
+        let mut retired = reordered;
+        retired
+            .identity_ledger
+            .iter_mut()
+            .find(|record| record.id == first)
+            .unwrap()
+            .state = pm_domain::InstanceState::Retired {
+            reason: pm_domain::InstanceRetirementReason::UserDeleted,
+        };
+        assert_eq!(resolve_active_face(Some(first), Some(&retired), 0.0), 255.0);
+    }
+
+    #[test]
+    fn expected_identity_mismatch_and_out_of_range_are_transactional_errors() {
+        let mut context = identity_context(&[id(1), id(2)]);
+        let before = serde_json::to_value(&context).unwrap();
+        let mismatch = delete_face_from_context(&mut context, 0, Some(id(2))).unwrap_err();
+        assert!(mismatch.contains("identity mismatch"));
+        assert_eq!(serde_json::to_value(&context).unwrap(), before);
+
+        let out_of_range = delete_face_from_context(&mut context, 9, Some(id(1))).unwrap_err();
+        assert!(out_of_range.contains("out of range"));
+        assert_eq!(serde_json::to_value(&context).unwrap(), before);
+    }
+
+    #[test]
+    fn deleting_middle_identity_retires_only_it_and_clears_all_associated_poses() {
+        let ids = [id(1), id(2), id(3)];
+        let mut context = identity_context(&ids);
+        let mut pose_only = pose(9, 0);
+        pose_only.instance_id = Some(ids[1]);
+        pose_only.face_index = None;
+        context.poses.push(pose_only);
+        assert_eq!(
+            delete_face_from_context(&mut context, 1, Some(ids[1])).unwrap(),
+            FaceDeleteMutation::Removed {
+                deleted_instance_id: Some(ids[1]),
+            }
+        );
+        assert_eq!(
+            context
+                .faces
+                .iter()
+                .map(|face| face.instance_id.unwrap())
+                .collect::<Vec<_>>(),
+            vec![ids[0], ids[2]]
+        );
+        assert_eq!(context.poses.len(), 2);
+        assert_eq!(context.poses[0].instance_id, Some(ids[0]));
+        assert_eq!(context.poses[0].face_index, Some(0));
+        assert_eq!(context.poses[1].instance_id, Some(ids[2]));
+        assert_eq!(context.poses[1].face_index, Some(1));
+        assert_eq!(
+            context
+                .identity_ledger
+                .iter()
+                .find(|record| record.id == ids[1])
+                .unwrap()
+                .state,
+            pm_domain::InstanceState::Retired {
+                reason: pm_domain::InstanceRetirementReason::UserDeleted,
+            }
+        );
+    }
+
+    #[test]
+    fn legacy_delete_keeps_index_only_pose_and_ledger_semantics() {
+        let first = id(1);
+        let second = id(2);
+        let mut context = identity_context(&[first, second]);
+        assert_eq!(
+            delete_face_from_context(&mut context, 0, None).unwrap(),
+            FaceDeleteMutation::Removed {
+                deleted_instance_id: None,
+            }
+        );
+        assert_eq!(context.faces.len(), 1);
+        assert_eq!(context.poses.len(), 2);
+        assert_eq!(context.poses[0].face_index, None);
+        assert_eq!(context.poses[0].instance_id, Some(first));
+        assert_eq!(context.poses[1].face_index, Some(0));
+        assert!(context
+            .identity_ledger
+            .iter()
+            .all(|record| { record.state == pm_domain::InstanceState::Active }));
     }
 
     #[test]
@@ -3314,15 +4417,20 @@ pub async fn export_current(
     path: String,
     quality: u8,
     photo_path: String,
+    req: pm_engine::AdjustParams,
+    active_instance_id: Option<pm_domain::InstanceId>,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     let _selection_guard = state.selection_lock.lock().await;
     ensure_current_photo(&state, &photo_path)?;
-    let params = {
+    let context = {
         let lib = state.library.lock().unwrap();
         let i = lib.current.ok_or("nothing to export")?;
-        lib.entries.get(i).ok_or("no such photo")?.params
+        lib.entries.get(i).ok_or("no such photo")?.ai.clone()
     };
+    let mut params = req;
+    params.active_face =
+        resolve_active_face(active_instance_id, context.as_ref(), params.active_face);
     update_warp(&state, &params);
     let engine = state.engine.clone();
     tauri::async_runtime::spawn_blocking(move || {

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   CurvePoints,
+  DeleteFaceResult,
   InpaintRequest,
   InpaintSummary,
   LoadProjectResult,
@@ -25,12 +26,28 @@ export const renderFrame = (
   height: number,
   photoPath: string,
   persistParams: boolean,
-) => invoke<ArrayBuffer>("render_frame", { req, width, height, photoPath, persistParams });
+  activeInstanceId: string | null,
+) =>
+  invoke<ArrayBuffer>("render_frame", {
+    req,
+    width,
+    height,
+    photoPath,
+    persistParams,
+    activeInstanceId,
+  });
 
 export const setCurvePoints = (channel: number, points: CurvePoints, photoPath: string) =>
   invoke("set_curve_points", { channel, points, photoPath });
 
-export const saveProject = (path: string) => invoke("save_project", { path });
+export const saveProject = (
+  path: string,
+  currentIndex: number | null,
+  photoPath: string | null,
+  activeInstanceId: string | null,
+  params: RenderParams | null,
+  curves: CurvePoints[] | null,
+) => invoke("save_project", { path, currentIndex, photoPath, activeInstanceId, params, curves });
 
 export const listProjects = () => invoke<ProjectSummary[]>("list_projects");
 
@@ -56,9 +73,18 @@ export const deleteFace = (
   face: number,
   photoPath: string,
   expectedRevision: number,
-) => invoke<number>("delete_face", { photo, face, photoPath, expectedRevision });
+  expectedInstanceId: string | null,
+) =>
+  invoke<DeleteFaceResult>("delete_face", {
+    photo,
+    face,
+    photoPath,
+    expectedRevision,
+    expectedInstanceId,
+  });
 
-export const removePhoto = (index: number) => invoke<LoadProjectResult>("remove_photo", { index });
+export const removePhoto = (index: number, expectedPhotoPath: string) =>
+  invoke<LoadProjectResult>("remove_photo", { index, expectedPhotoPath });
 
 export const loadProject = (path: string) => invoke<LoadProjectResult>("load_project", { path });
 
@@ -73,8 +99,13 @@ export const inpaintRemove = (photoPath: string, id: string) =>
 
 export const inpaintClear = (photoPath: string) => invoke("inpaint_clear", { photoPath });
 
-export const exportCurrent = (path: string, quality: number, photoPath: string) =>
-  invoke("export_current", { path, quality, photoPath });
+export const exportCurrent = (
+  path: string,
+  quality: number,
+  photoPath: string,
+  req: RenderParams,
+  activeInstanceId: string | null,
+) => invoke("export_current", { path, quality, photoPath, req, activeInstanceId });
 
 export const startupFile = () => invoke<string | null>("startup_file");
 export const startupSet = () => invoke<string | null>("startup_set");

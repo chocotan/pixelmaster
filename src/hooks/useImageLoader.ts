@@ -21,7 +21,7 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { listen } from "@tauri-apps/api/event";
 import { expandPaths } from "../api/ipc";
 import { useStore } from "../store";
-import type { AIContext } from "../types";
+import type { AIContext, PhotoMeta } from "../types";
 
 interface AnalysisCompletedPayload {
   index: number;
@@ -31,11 +31,34 @@ interface AnalysisCompletedPayload {
   ai: AIContext;
 }
 
+function flushProject(path: string) {
+  const state = useStore.getState();
+  const hasLoadedSource = state.source !== null && state.currentIndex >= 0;
+  const currentIndex = hasLoadedSource ? state.currentIndex : null;
+  const photoPath = currentIndex === null ? null : (state.photos[currentIndex]?.path ?? null);
+  const params = hasLoadedSource ? { ...state.params, zoom: 1, panX: 0, panY: 0 } : null;
+  const curves = hasLoadedSource ? state.curves : null;
+  return saveProject(
+    path,
+    currentIndex,
+    photoPath,
+    state.activeInstanceId,
+    params,
+    curves,
+  );
+}
+
 /** Library + project flows: import, switch, open/create project, autosave, export. */
 export function useImageLoader(afterLoad: () => void) {
   const selectRequest = useRef(0);
+  const projectOperation = useRef<Promise<void>>(Promise.resolve());
   const pendingAnalysis = useRef<AnalysisCompletedPayload | null>(null);
   const selectedSourceKey = useRef<string | null>(null);
+  const enqueueProjectOperation = useCallback((operation: () => Promise<void>) => {
+    const queued = projectOperation.current.then(operation);
+    projectOperation.current = queued.catch(() => {});
+    return queued;
+  }, []);
   const consumePendingAnalysis = useCallback(async () => {
     const payload = pendingAnalysis.current;
     if (!payload) return;
@@ -68,7 +91,7 @@ export function useImageLoader(afterLoad: () => void) {
     }
     pendingAnalysis.current = null;
     const state = useStore.getState();
-    state.setAI(payload.ai);
+    state.replaceAIKeepingTarget(payload.ai);
     state.bumpRenderRevision();
   }, []);
 
@@ -77,7 +100,12 @@ export function useImageLoader(afterLoad: () => void) {
     getThumbnail(path)
       .then((buf) => {
         const url = URL.createObjectURL(new Blob([buf], { type: "image/jpeg" }));
-        useStore.getState().setThumb(index, url);
+        const state = useStore.getState();
+        if (state.photos[index]?.path !== path) {
+          URL.revokeObjectURL(url);
+          return;
+        }
+        state.setThumb(index, url);
       })
       .catch(() => {});
   }, []);
@@ -87,47 +115,70 @@ export function useImageLoader(afterLoad: () => void) {
       const request = ++selectRequest.current;
       pendingAnalysis.current = null;
       selectedSourceKey.current = null;
-      const st = useStore.getState();
-      st.setLoading(true);
-      try {
-        const r = await selectPhoto(index);
-        if (request !== selectRequest.current) return;
-        selectedSourceKey.current = r.sourceKey;
-        st.setCurrentIndex(index);
-        st.setSource(r.info);
-        st.loadPhotoState(r.params, r.curves);
-        st.setRegionRevision(r.regionRevision);
-        st.setAI(r.ai);
-        st.setPerf(0, 0);
-        afterLoad();
-        void consumePendingAnalysis();
-      } catch {
-        if (request !== selectRequest.current) return;
-        selectedSourceKey.current = null;
-        pendingAnalysis.current = null;
-        // 图片损坏/丢失：仍进入选中态，主视图与胶片带显示占位
-        st.setCurrentIndex(index);
-        st.setSource(null);
-        st.setRegionRevision(0);
-        st.markBroken(index);
-      } finally {
-        if (request === selectRequest.current) {
-          useStore.getState().setLoading(false);
+      useStore.getState().setLoading(true);
+      await enqueueProjectOperation(async () => {
+        const st = useStore.getState();
+        try {
+          if (request !== selectRequest.current) return;
+          const currentProjectPath = useStore.getState().projectPath;
+          if (currentProjectPath) {
+            await flushProject(currentProjectPath);
+            if (request !== selectRequest.current) return;
+          }
+          const r = await selectPhoto(index);
+          selectedSourceKey.current = r.sourceKey;
+          st.setCurrentIndex(index);
+          st.setSource(r.info);
+          st.loadPhotoState(r.params, r.curves);
+          st.setRegionRevision(r.regionRevision);
+          // 后端 select 原子恢复：ai + 稳定 target + legacy index
+          st.loadAIState(r.ai, r.activeInstanceId, r.params.activeFace);
+          st.setPerf(0, 0);
+          afterLoad();
+          void consumePendingAnalysis();
+        } catch {
+          if (request !== selectRequest.current) return;
+          selectedSourceKey.current = null;
+          pendingAnalysis.current = null;
+          // 图片损坏/丢失：仍进入选中态，主视图与胶片带显示占位；清空 target
+          st.setCurrentIndex(index);
+          st.setSource(null);
+          st.setRegionRevision(0);
+          st.loadAIState(null, null, -1);
+          st.markBroken(index);
+        } finally {
+          if (request === selectRequest.current) {
+            useStore.getState().setLoading(false);
+          }
         }
-      }
+      });
     },
-    [afterLoad, consumePendingAnalysis],
+    [afterLoad, consumePendingAnalysis, enqueueProjectOperation],
   );
 
   const importPaths = useCallback(
     async (paths: string[]) => {
       if (!paths.length) return;
-      const metas = await importFiles(paths);
-      useStore.getState().addPhotos(metas);
-      for (const m of metas) fetchThumb(m.index, m.path);
-      await select(metas[metas.length - 1].index);
+      const request = ++selectRequest.current;
+      pendingAnalysis.current = null;
+      selectedSourceKey.current = null;
+      useStore.getState().setLoading(true);
+      let metas: PhotoMeta[] = [];
+      try {
+        await enqueueProjectOperation(async () => {
+          if (request !== selectRequest.current) return;
+          metas = await importFiles(paths);
+          if (request !== selectRequest.current) return;
+          useStore.getState().addPhotos(metas);
+          for (const meta of metas) fetchThumb(meta.index, meta.path);
+        });
+        if (request !== selectRequest.current || !metas.length) return;
+        await select(metas[metas.length - 1].index);
+      } finally {
+        if (request === selectRequest.current) useStore.getState().setLoading(false);
+      }
     },
-    [fetchThumb, select],
+    [enqueueProjectOperation, fetchThumb, select],
   );
 
   const openFiles = useCallback(async () => {
@@ -137,114 +188,166 @@ export function useImageLoader(afterLoad: () => void) {
 
   const openProjectPath = useCallback(
     async (path: string) => {
-      ++selectRequest.current;
+      const request = ++selectRequest.current;
       pendingAnalysis.current = null;
       selectedSourceKey.current = null;
-      const st = useStore.getState();
-      st.setLoading(true);
-      try {
-        const r = await loadProject(path);
-        st.resetAll();
-        st.setPhotos(r.photos.map((m) => ({ ...m })));
-        for (const m of r.photos) fetchThumb(m.index, m.path);
-        const name =
-          path
-            .split("/")
-            .pop()
-            ?.replace(/\.pmp$/i, "") ?? path;
-        st.setProject(path, name);
-        st.setView("editor");
-        if (r.select) {
-          selectedSourceKey.current = r.select.sourceKey;
-          st.setCurrentIndex(r.select.index);
-          st.setSource(r.select.info);
-          st.loadPhotoState(r.select.params, r.select.curves);
-          st.setRegionRevision(r.select.regionRevision);
-          st.setAI(r.select.ai);
-          afterLoad();
-          void consumePendingAnalysis();
-        } else if (r.failedIndex !== null) {
-          st.setCurrentIndex(r.failedIndex);
-          st.setSource(null);
-          st.setRegionRevision(0);
-          st.setAI(null);
-          st.markBroken(r.failedIndex);
-        } else {
-          st.setCurrentIndex(-1);
-          st.setSource(null);
-          st.setRegionRevision(0);
-          st.setAI(null);
+      useStore.getState().setLoading(true);
+      await enqueueProjectOperation(async () => {
+        try {
+          if (request !== selectRequest.current) return;
+          const currentProjectPath = useStore.getState().projectPath;
+          if (currentProjectPath) {
+            await flushProject(currentProjectPath);
+            if (request !== selectRequest.current) return;
+          }
+          const r = await loadProject(path);
+          const st = useStore.getState();
+          st.resetAll();
+          st.setPhotos(r.photos.map((m) => ({ ...m })));
+          for (const m of r.photos) fetchThumb(m.index, m.path);
+          const name =
+            path
+              .split("/")
+              .pop()
+              ?.replace(/\.pmp$/i, "") ?? path;
+          st.setProject(path, name);
+          st.setView("editor");
+          if (r.select) {
+            selectedSourceKey.current = r.select.sourceKey;
+            st.setCurrentIndex(r.select.index);
+            st.setSource(r.select.info);
+            st.loadPhotoState(r.select.params, r.select.curves);
+            st.setRegionRevision(r.select.regionRevision);
+            st.loadAIState(r.select.ai, r.select.activeInstanceId, r.select.params.activeFace);
+            afterLoad();
+            void consumePendingAnalysis();
+          } else if (r.failedIndex !== null) {
+            st.setCurrentIndex(r.failedIndex);
+            st.setSource(null);
+            st.setRegionRevision(0);
+            st.loadAIState(null, null, -1);
+            st.markBroken(r.failedIndex);
+          } else {
+            st.setCurrentIndex(-1);
+            st.setSource(null);
+            st.setRegionRevision(0);
+            st.loadAIState(null, null, -1);
+          }
+        } catch (e) {
+          if (request === selectRequest.current) alert(`打开工程失败: ${e}`);
+        } finally {
+          if (request === selectRequest.current) useStore.getState().setLoading(false);
         }
-      } catch (e) {
-        alert(`打开工程失败: ${e}`);
-      } finally {
-        useStore.getState().setLoading(false);
-      }
+      });
     },
-    [afterLoad, fetchThumb],
+    [afterLoad, consumePendingAnalysis, enqueueProjectOperation, fetchThumb],
   );
 
   const createProject = useCallback(
     async (name: string) => {
-      ++selectRequest.current;
+      const request = ++selectRequest.current;
       pendingAnalysis.current = null;
       selectedSourceKey.current = null;
-      const path = await newProject(name);
-      const st = useStore.getState();
-      st.resetAll();
-      st.setPhotos([]);
-      st.setCurrentIndex(-1);
-      st.setSource(null);
-      st.setRegionRevision(0);
-      st.setProject(path, name);
-      st.setView("editor");
+      useStore.getState().setLoading(true);
+      await enqueueProjectOperation(async () => {
+        try {
+          if (request !== selectRequest.current) return;
+          const currentProjectPath = useStore.getState().projectPath;
+          if (currentProjectPath) {
+            await flushProject(currentProjectPath);
+            if (request !== selectRequest.current) return;
+          }
+          const path = await newProject(name);
+          const st = useStore.getState();
+          st.resetAll();
+          st.setPhotos([]);
+          st.setCurrentIndex(-1);
+          st.setSource(null);
+          st.setRegionRevision(0);
+          st.setProject(path, name);
+          st.setView("editor");
+        } finally {
+          if (request === selectRequest.current) useStore.getState().setLoading(false);
+        }
+      });
     },
-    [],
+    [enqueueProjectOperation],
   );
 
-  const backToHome = useCallback(() => {
-    ++selectRequest.current;
+  const backToHome = useCallback(async () => {
+    const request = ++selectRequest.current;
     pendingAnalysis.current = null;
     selectedSourceKey.current = null;
-    useStore.getState().setView("home");
-  }, []);
+    useStore.getState().setLoading(true);
+    try {
+      await enqueueProjectOperation(async () => {
+        if (request !== selectRequest.current) return;
+        try {
+          const currentProjectPath = useStore.getState().projectPath;
+          if (currentProjectPath) await flushProject(currentProjectPath);
+          if (request !== selectRequest.current) return;
+          pendingAnalysis.current = null;
+          selectedSourceKey.current = null;
+          useStore.getState().setView("home");
+        } catch (error) {
+          if (request === selectRequest.current) alert(`保存工程失败: ${error}`);
+        } finally {
+          if (request === selectRequest.current) useStore.getState().setLoading(false);
+        }
+      });
+    } catch {
+      // The queued operation owns user-visible error handling.
+    }
+  }, [enqueueProjectOperation]);
 
   /** remove photo from project; backend returns refreshed list + selection */
   const removePhotoAt = useCallback(
     async (index: number) => {
-      ++selectRequest.current;
+      const expectedPhotoPath = useStore.getState().photos[index]?.path;
+      if (!expectedPhotoPath) return;
+      const request = ++selectRequest.current;
       pendingAnalysis.current = null;
       selectedSourceKey.current = null;
-      const st = useStore.getState();
-      st.setLoading(true);
-      try {
-        const r = await removePhoto(index);
-        st.setPhotos(r.photos.map((m) => ({ ...m })));
-        for (const m of r.photos) fetchThumb(m.index, m.path);
-        if (r.select) {
-          selectedSourceKey.current = r.select.sourceKey;
-          st.setCurrentIndex(r.select.index);
-          st.setSource(r.select.info);
-          st.loadPhotoState(r.select.params, r.select.curves);
-          st.setRegionRevision(r.select.regionRevision);
-          st.setAI(r.select.ai);
-          afterLoad();
-          void consumePendingAnalysis();
-        } else if (r.failedIndex !== null) {
-          st.setCurrentIndex(r.failedIndex);
-          st.setSource(null);
-          st.setRegionRevision(0);
-          st.markBroken(r.failedIndex);
-        } else {
-          st.setCurrentIndex(-1);
-          st.setSource(null);
-          st.setRegionRevision(0);
+      useStore.getState().setLoading(true);
+      await enqueueProjectOperation(async () => {
+        try {
+          if (request !== selectRequest.current) return;
+          const currentProjectPath = useStore.getState().projectPath;
+          if (currentProjectPath) {
+            await flushProject(currentProjectPath);
+            if (request !== selectRequest.current) return;
+          }
+          const r = await removePhoto(index, expectedPhotoPath);
+          const st = useStore.getState();
+          st.setPhotos(r.photos.map((m) => ({ ...m })));
+          for (const m of r.photos) fetchThumb(m.index, m.path);
+          if (r.select) {
+            selectedSourceKey.current = r.select.sourceKey;
+            st.setCurrentIndex(r.select.index);
+            st.setSource(r.select.info);
+            st.loadPhotoState(r.select.params, r.select.curves);
+            st.setRegionRevision(r.select.regionRevision);
+            st.loadAIState(r.select.ai, r.select.activeInstanceId, r.select.params.activeFace);
+            afterLoad();
+            void consumePendingAnalysis();
+          } else if (r.failedIndex !== null) {
+            st.setCurrentIndex(r.failedIndex);
+            st.setSource(null);
+            st.setRegionRevision(0);
+            st.loadAIState(null, null, -1);
+            st.markBroken(r.failedIndex);
+          } else {
+            st.setCurrentIndex(-1);
+            st.setSource(null);
+            st.setRegionRevision(0);
+            st.loadAIState(null, null, -1);
+          }
+        } finally {
+          if (request === selectRequest.current) useStore.getState().setLoading(false);
         }
-      } finally {
-        useStore.getState().setLoading(false);
-      }
+      });
     },
-    [afterLoad, fetchThumb],
+    [afterLoad, consumePendingAnalysis, enqueueProjectOperation, fetchThumb],
   );
 
   const exportJpeg = useCallback(async () => {
@@ -259,7 +362,13 @@ export function useImageLoader(afterLoad: () => void) {
     if (!path) return;
     st.setLoading(true);
     try {
-      await exportCurrent(path, 92, cur.path);
+      await exportCurrent(
+        path,
+        92,
+        cur.path,
+        { ...st.params, zoom: 1, panX: 0, panY: 0 },
+        st.activeInstanceId,
+      );
     } catch (e) {
       alert(`导出失败: ${e}`);
     } finally {
@@ -294,32 +403,54 @@ export function useImageLoader(afterLoad: () => void) {
       curve: useStore.getState().curves,
       photos: useStore.getState().photos,
       current: useStore.getState().currentIndex,
+      regionRevision: useStore.getState().regionRevision,
+      ai: useStore.getState().ai,
+      activeFace: useStore.getState().activeFace,
+      activeInstanceId: useStore.getState().activeInstanceId,
     };
     const unsub = useStore.subscribe((s) => {
       const changed =
         s.params !== prev.params ||
         s.curves !== prev.curve ||
         s.photos !== prev.photos ||
-        s.currentIndex !== prev.current;
-      prev = { params: s.params, curve: s.curves, photos: s.photos, current: s.currentIndex };
+        s.currentIndex !== prev.current ||
+        s.regionRevision !== prev.regionRevision ||
+        s.ai !== prev.ai ||
+        s.activeFace !== prev.activeFace ||
+        s.activeInstanceId !== prev.activeInstanceId;
+      prev = {
+        params: s.params,
+        curve: s.curves,
+        photos: s.photos,
+        current: s.currentIndex,
+        regionRevision: s.regionRevision,
+        ai: s.ai,
+        activeFace: s.activeFace,
+        activeInstanceId: s.activeInstanceId,
+      };
       if (!changed || !s.projectPath) return;
       if (timer) clearTimeout(timer);
+      const projectPath = s.projectPath;
       timer = setTimeout(() => {
-        const p = useStore.getState().projectPath;
-        if (p) saveProject(p).catch(() => {});
+        void enqueueProjectOperation(async () => {
+          if (useStore.getState().projectPath === projectPath) {
+            await flushProject(projectPath);
+          }
+        }).catch(() => {});
       }, 1000);
     });
     return () => {
       unsub();
       if (timer) clearTimeout(timer);
     };
-  }, []);
+  }, [enqueueProjectOperation]);
 
   // ---- drag & drop (PixCake semantics):
   // home blank area -> new project named after first folder/photo;
   // home project card -> append to that project; editor -> append to current.
   const handleDrop = useCallback(
     async (rawPaths: string[], x: number, y: number) => {
+      if (useStore.getState().loading) return;
       const files = await expandPaths(rawPaths);
       if (!files.length) return;
       const st = useStore.getState();
@@ -391,7 +522,15 @@ export function useImageLoader(afterLoad: () => void) {
           const ep = await startupExport();
           const current = useStore.getState();
           const photoPath = current.photos[current.currentIndex]?.path;
-          if (ep && photoPath) await exportCurrent(ep, 92, photoPath);
+          if (ep && photoPath) {
+            await exportCurrent(
+              ep,
+              92,
+              photoPath,
+              { ...current.params, zoom: 1, panX: 0, panY: 0 },
+              current.activeInstanceId,
+            );
+          }
         }, 1500);
       }, 5000);
     });
@@ -403,11 +542,19 @@ export function useImageLoader(afterLoad: () => void) {
       } else {
         await importPaths(paths);
         const sp = await startupSave();
-        if (sp) await saveProject(sp);
+        if (sp) await flushProject(sp);
         const ep = await startupExport();
         const current = useStore.getState();
         const photoPath = current.photos[current.currentIndex]?.path;
-        if (ep && photoPath) await exportCurrent(ep, 92, photoPath);
+        if (ep && photoPath) {
+          await exportCurrent(
+            ep,
+            92,
+            photoPath,
+            { ...current.params, zoom: 1, panX: 0, panY: 0 },
+            current.activeInstanceId,
+          );
+        }
         useStore.getState().setView("editor");
       }
     });

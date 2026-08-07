@@ -575,7 +575,7 @@ function FaceOverlay({
     >
       {ai.faces.map((f, i) => (
         <button
-          key={i}
+          key={f.instanceId ?? i}
           onClick={() => setActiveFace(i)}
           title={`人脸${i + 1}`}
           className={`pointer-events-auto absolute rounded-sm border transition ${

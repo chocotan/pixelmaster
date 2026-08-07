@@ -25,20 +25,47 @@ export default function AiPanel() {
     pendingFaceMutationPaths.add(photoPath);
     setDeleting(true);
     const state = useStore.getState();
+    const targetAtStart = state.activeInstanceId;
+    const activeFaceAtStart = state.activeFace;
     const previousRevision = state.beginRegionMutation();
+    // 冻结期望身份：后端仅在该 instanceId 仍对位 face[i] 时删除
+    const expectedInstanceId = state.ai?.faces[i]?.instanceId ?? null;
     try {
-      const revision = await deleteFace(
+      const result = await deleteFace(
         currentIndex,
         i,
         photoPath,
         previousRevision,
+        expectedInstanceId,
       );
-      useStore.getState().setRegionRevision(revision);
-      const faces = ai.faces.filter((_, j) => j !== i);
-      useStore.getState().setAI({ ...ai, faces });
-      if (activeFace === i) setActiveFace(-1);
-      else if (activeFace > i) setActiveFace(activeFace - 1);
+      const current = useStore.getState();
+      // 应用前再次校验：仍是同一张照片，且 revision 仍是我们乐观推进的那一个
+      if (
+        current.photos[current.currentIndex]?.path !== photoPath ||
+        current.regionRevision !== previousRevision + 1
+      ) {
+        console.warn("delete face result ignored: context changed");
+        return;
+      }
+      current.setRegionRevision(result.revision);
+      if (
+        current.activeInstanceId !== targetAtStart ||
+        current.activeFace !== activeFaceAtStart
+      ) {
+        current.replaceAIKeepingTarget(result.ai);
+      } else if (result.activeInstanceId !== null) {
+        current.loadAIState(result.ai, result.activeInstanceId, activeFaceAtStart);
+      } else {
+        const remappedActiveFace =
+          activeFaceAtStart === i
+            ? -1
+            : activeFaceAtStart > i
+              ? activeFaceAtStart - 1
+              : activeFaceAtStart;
+        current.loadAIState(result.ai, null, remappedActiveFace);
+      }
     } catch (error) {
+      // 失败只回滚自己的乐观 revision，不动 target
       const current = useStore.getState();
       if (
         current.photos[current.currentIndex]?.path === photoPath &&
@@ -67,7 +94,7 @@ export default function AiPanel() {
           所有人
         </button>
         {ai.faces.map((f, i) => (
-          <span key={i} className="group relative">
+          <span key={f.instanceId ?? i} className="group relative">
             <button className={chip(activeFace === i)} onClick={() => setActiveFace(i)}>
               人脸{i + 1}
               <span className="ml-1 opacity-50">{(f.score * 100) | 0}%</span>

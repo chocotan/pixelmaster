@@ -35,6 +35,7 @@ export default function Filmstrip({
           onClick={() => p.index !== currentIndex && !loading && onSelect(p.index)}
           onContextMenu={(e) => {
             e.preventDefault();
+            if (loading) return;
             setMenu({ x: e.clientX, y: e.clientY, index: p.index });
           }}
           title={p.name}
@@ -66,7 +67,8 @@ export default function Filmstrip({
           onPointerDown={(e) => e.stopPropagation()}
         >
           <button
-            className="w-full px-3 py-1.5 text-left text-xs text-red-300 hover:bg-white/5"
+            disabled={loading}
+            className="w-full px-3 py-1.5 text-left text-xs text-red-300 hover:bg-white/5 disabled:cursor-not-allowed disabled:opacity-50"
             onClick={() => {
               const i = menu.index;
               setMenu(null);

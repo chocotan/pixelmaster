@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { getThumbnail, listProjects } from "../api/ipc";
 import type { ProjectSummary } from "../types";
+import { useStore } from "../store";
 
 /** Project home — grid of project cards, PixCake-style. */
 export default function Home({
@@ -16,6 +17,7 @@ export default function Home({
   const [name, setName] = useState("");
   const [dragActive, setDragActive] = useState(false);
   const [dragOverPath, setDragOverPath] = useState<string | null>(null);
+  const loading = useStore((state) => state.loading);
 
   // global drag state dispatched by useImageLoader's onDragDropEvent listener
   useEffect(() => {
@@ -57,6 +59,7 @@ export default function Home({
 
         <div className="grid grid-cols-[repeat(auto-fill,minmax(180px,1fr))] gap-4">
           <button
+            disabled={loading}
             onClick={() => {
               setCreating(true);
               setName("");
@@ -72,6 +75,7 @@ export default function Home({
               key={p.path}
               data-project-path={p.path}
               onClick={() => onOpen(p.path)}
+              disabled={loading}
               className={`group overflow-hidden rounded-lg border bg-[var(--panel)] text-left transition hover:border-[var(--accent)] ${
                 dragOverPath === p.path
                   ? "border-[var(--accent)] ring-2 ring-[var(--accent)]"
@@ -120,7 +124,7 @@ export default function Home({
               value={name}
               onChange={(e) => setName(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter" && name.trim()) onCreate(name.trim());
+                if (e.key === "Enter" && name.trim() && !loading) onCreate(name.trim());
                 if (e.key === "Escape") setCreating(false);
               }}
               placeholder="工程名称"
@@ -136,7 +140,7 @@ export default function Home({
               <button
                 onClick={() => name.trim() && onCreate(name.trim())}
                 className="rounded bg-[var(--accent)] px-3 py-1 text-xs font-semibold text-white disabled:opacity-40"
-                disabled={!name.trim()}
+                disabled={!name.trim() || loading}
               >
                 创建
               </button>

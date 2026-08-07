@@ -223,6 +223,22 @@ impl AnalysisScheduler {
         self.generations.remove(absolute_path);
     }
 
+    /// Cancel every known revision before replacing the project/library namespace. The active job
+    /// remains installed until its worker calls `finish`, so the sole worker claim is released by
+    /// the normal drain-loop path.
+    pub fn invalidate_all(&mut self) {
+        if let Some(active) = self.active.as_mut() {
+            active.cancel();
+            active.seed = None;
+        }
+        for queued in &mut self.queue {
+            queued.job.cancel();
+            queued.job.seed = None;
+        }
+        self.queue.clear();
+        self.generations.clear();
+    }
+
     fn cancel_active_for_current(&mut self) {
         let Some(active) = self.active.as_ref() else {
             return;
@@ -487,6 +503,32 @@ mod tests {
         assert_eq!(queue.len(), 0);
         assert_eq!(queue.seed_count(), 0);
         assert_eq!(queue.generation_count(), 0);
+    }
+
+    #[test]
+    fn invalidate_all_cancels_and_drops_all_seeds_until_worker_releases_normally() {
+        let mut queue = AnalysisScheduler::with_capacity(4);
+        let active = queue
+            .enqueue_with_seed("active".into(), AnalysisPriority::Current, Some(seed(1)))
+            .unwrap();
+        assert!(queue.claim_worker());
+        assert_eq!(queue.pop_or_release_worker().unwrap(), active);
+        let queued = queue
+            .enqueue_with_seed("queued".into(), AnalysisPriority::Neighbor, Some(seed(2)))
+            .unwrap();
+
+        queue.invalidate_all();
+        assert!(active.is_cancelled());
+        assert!(queued.is_cancelled());
+        assert_eq!(queue.len(), 0);
+        assert_eq!(queue.seed_count(), 0);
+        assert_eq!(queue.generation_count(), 0);
+        assert!(queue.worker_running);
+
+        queue.finish(&active);
+        assert!(queue.pop_or_release_worker().is_none());
+        assert!(!queue.worker_running);
+        assert!(queue.claim_worker());
     }
 
     #[test]

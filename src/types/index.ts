@@ -161,11 +161,56 @@ export interface Face {
   score: number;
   kps: [number, number][];
   regions?: FaceRegions | null;
+  /** Runtime-only compatibility slot from the current pose detector; never persistent. */
+  personId?: number | null;
+  /** Persistent entity identity assigned by single-photo reconciliation. */
+  instanceId?: string | null;
+}
+
+/** Mirrors pm_ai::pose::PoseInstance (serde camelCase); UI 只读。 */
+export interface PoseInstance {
+  personId: number;
+  instanceId?: string | null;
+  bbox: [number, number, number, number];
+  score: number;
+  keypoints: [number, number, number][];
+  faceIndex?: number | null;
+  reliability: number;
+}
+
+/** Mirrors pm_domain::InstanceState (serde tag=status, camelCase). */
+export type InstanceState =
+  | { status: "active" }
+  | { status: "retired"; reason: "notDetected" | "userDeleted" };
+
+/** Mirrors pm_ai::reconcile::IdentityObservation (serde camelCase); UI 只读。 */
+export interface IdentityObservation {
+  face?: {
+    bbox: [number, number, number, number];
+    keypoints: [number, number][];
+    landmarks?: [number, number][];
+  } | null;
+  pose?: {
+    bbox: [number, number, number, number];
+    keypoints: [number, number, number][];
+    reliability: number;
+  } | null;
+}
+
+/** Mirrors pm_ai::reconcile::IdentityRecord (serde camelCase); UI 只读。 */
+export interface IdentityRecord {
+  id: string;
+  state: InstanceState;
+  observation: IdentityObservation;
 }
 
 export interface AIContext {
   faces: Face[];
   model: string;
+  poses?: PoseInstance[];
+  /** Content identity boundary; reconciliation never crosses source keys. */
+  sourceKey?: string | null;
+  identityLedger?: IdentityRecord[];
 }
 
 export interface InpaintPoint {
@@ -203,7 +248,16 @@ export interface SelectResult {
   curves: CurvePoints[];
   sourceKey: string;
   regionRevision: number;
+  /** Stable selection target, independent of the current detector order. */
+  activeInstanceId: string | null;
   ai: AIContext | null;
+}
+
+/** Mirrors delete_face DeleteFaceResult (serde camelCase). */
+export interface DeleteFaceResult {
+  revision: number;
+  ai: AIContext;
+  activeInstanceId: string | null;
 }
 
 export interface LoadProjectResult {

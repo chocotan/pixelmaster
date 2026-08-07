@@ -1,7 +1,8 @@
 #[cfg(test)]
-use crate::core::regions::describe_regions;
+use crate::core::regions::{describe_regions, describe_regions_with_context};
 use crate::core::regions::{
-    validate_region_graph, validate_runtime_masks, RuntimeMasks, LEGACY_RUNTIME_PRODUCER,
+    validate_region_graph, validate_region_identity, validate_runtime_masks, RuntimeMasks,
+    LEGACY_RUNTIME_PRODUCER,
 };
 use anyhow::{Context, Result};
 use pm_domain::{
@@ -190,6 +191,9 @@ pub struct LoadedRegionSnapshot {
     pub source_key: String,
     pub geometry_state: RegionState,
     pub ai_context: Option<pm_ai::AIContext>,
+    /// Validated stored identity history, even when geometry dependencies are stale. Reconciliation
+    /// may consume it, but runtime rendering and geometry cache-hit decisions must not.
+    pub previous_identity_context: Option<pm_ai::AIContext>,
     /// Owned exactly once so callers can move it into the existing RuntimeRegionStore.
     pub masks: RuntimeMasks,
     pub graph: RegionGraph,
@@ -306,6 +310,13 @@ impl RegionRepository {
         validate_runtime_masks(commit.masks).map_err(anyhow::Error::msg)?;
         validate_geometry_payload(&commit.geometry_state, commit.ai_context)?;
         validate_region_graph(commit.graph, commit.masks).map_err(anyhow::Error::msg)?;
+        validate_region_identity(
+            commit.graph,
+            commit.masks,
+            commit.ai_context,
+            &commit.source.cache_key(),
+        )
+        .map_err(anyhow::Error::msg)?;
         let (face, face_object) = encode_mask_artifact(
             &commit.masks.face_state,
             commit.masks.face_rgba.as_deref(),
@@ -421,6 +432,7 @@ impl RegionRepository {
         };
 
         let mut issues = Vec::new();
+        let previous_identity_context = manifest.geometry.ai_context.clone();
         let (geometry_state, ai_context) =
             if manifest.geometry.dependency_digest == dependencies.geometry_digest {
                 (
@@ -478,6 +490,13 @@ impl RegionRepository {
         // This is intentionally the same validation gate used before runtime publication.
         if validate_runtime_masks(&masks).is_err()
             || validate_region_graph(&manifest.region_graph, &masks).is_err()
+            || validate_region_identity(
+                &manifest.region_graph,
+                &masks,
+                manifest.geometry.ai_context.as_ref(),
+                &source_key,
+            )
+            .is_err()
         {
             return RegionLoadOutcome::Miss {
                 reason: RepositoryMissReason::InvalidManifest,
@@ -503,6 +522,7 @@ impl RegionRepository {
             source_key,
             geometry_state,
             ai_context,
+            previous_identity_context,
             masks,
             graph,
         };
@@ -824,6 +844,32 @@ mod tests {
         }
     }
 
+    fn identity_context(source: &SourceFingerprint, id: pm_domain::InstanceId) -> pm_ai::AIContext {
+        pm_ai::AIContext {
+            faces: vec![pm_ai::Face {
+                bbox: [0.0, 0.0, 10.0, 10.0],
+                score: 1.0,
+                kps: [[0.0; 2]; 5],
+                landmarks: Vec::new(),
+                skin_tone: [0.5; 3],
+                regions: None,
+                person_id: Some(0),
+                instance_id: Some(id),
+            }],
+            poses: Vec::new(),
+            model: "identity-fixture".into(),
+            source_key: Some(source.cache_key()),
+            identity_ledger: vec![pm_ai::reconcile::IdentityRecord {
+                id,
+                state: pm_domain::InstanceState::Active,
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: None,
+                    pose: None,
+                },
+            }],
+        }
+    }
+
     fn masks(face: Option<Vec<u8>>, body: Option<Vec<u8>>, body_mode: u8) -> RuntimeMasks {
         RuntimeMasks::from_analysis(
             2,
@@ -951,6 +997,10 @@ mod tests {
         assert_eq!(snapshot.source_key, source.cache_key());
         assert!(matches!(snapshot.geometry_state, RegionState::Empty));
         assert_eq!(snapshot.ai_context.as_ref().unwrap().model, context.model);
+        assert_eq!(
+            snapshot.previous_identity_context.as_ref().unwrap().model,
+            context.model
+        );
         assert_eq!(snapshot.masks, masks);
         assert_eq!(snapshot.graph, expected_graph);
         assert!(matches!(
@@ -1147,7 +1197,22 @@ mod tests {
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
-        let context = context();
+        let mut context = context();
+        context.source_key = Some(source.cache_key());
+        context
+            .identity_ledger
+            .push(pm_ai::reconcile::IdentityRecord {
+                id: pm_domain::InstanceId::from_bytes([7; 16]).unwrap(),
+                state: pm_domain::InstanceState::Active,
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: Some(pm_ai::reconcile::FaceIdentityObservation {
+                        bbox: [1.0, 2.0, 30.0, 40.0],
+                        keypoints: [[3.0, 4.0]; 5],
+                        landmarks: vec![[5.0, 6.0]],
+                    }),
+                    pose: None,
+                },
+            });
         let masks = masks(Some(vec![1; 8]), None, 0);
         commit_fixture(
             &repository,
@@ -1169,6 +1234,13 @@ mod tests {
         assert_eq!(issues[0].artifact, RegionArtifact::Geometry);
         assert!(snapshot.ai_context.is_none());
         assert!(matches!(snapshot.geometry_state, RegionState::Stale));
+        let previous = snapshot.previous_identity_context.unwrap();
+        assert_eq!(previous.source_key, context.source_key);
+        assert_eq!(previous.identity_ledger, context.identity_ledger);
+        assert_eq!(
+            previous.identity_ledger[0].observation,
+            context.identity_ledger[0].observation
+        );
         assert_eq!(snapshot.masks, masks);
     }
 
@@ -1358,6 +1430,67 @@ mod tests {
             .join("objects")
             .join(&manifest.face.blob.as_ref().unwrap().sha256[..2]);
         assert_eq!(fs::read_dir(prefix_dir).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn repository_rejects_graph_context_identity_mismatch_on_commit_and_load() {
+        let temp = TempDir::new().unwrap();
+        let repository = RegionRepository::new(temp.path().join("cache"));
+        let source = fingerprint(&temp);
+        let dependencies = dependencies();
+        let project_id = pm_domain::InstanceId::from_bytes([1; 16]).unwrap();
+        let sidecar_id = pm_domain::InstanceId::from_bytes([2; 16]).unwrap();
+        let project = identity_context(&source, project_id);
+        let sidecar = identity_context(&source, sidecar_id);
+        let masks = RuntimeMasks::from_analysis(
+            2,
+            1,
+            None,
+            RegionState::Empty,
+            Some(vec![1; 8]),
+            RegionState::Empty,
+            2,
+            [0, -1, -1, -1],
+        );
+        let project_graph = describe_regions_with_context(&masks, Some(&project));
+        let sidecar_graph = describe_regions_with_context(&masks, Some(&sidecar));
+
+        let mismatched = repository.commit(&RegionRepositoryCommit {
+            source: &source,
+            dependencies: &dependencies,
+            geometry_state: RegionState::Ready {
+                coverage: CoverageSummary::Unknown,
+            },
+            ai_context: Some(&project),
+            graph: &sidecar_graph,
+            masks: &masks,
+        });
+        assert!(mismatched.is_err());
+        assert!(!repository.manifest_path(&source.cache_key()).exists());
+
+        repository
+            .commit(&RegionRepositoryCommit {
+                source: &source,
+                dependencies: &dependencies,
+                geometry_state: RegionState::Ready {
+                    coverage: CoverageSummary::Unknown,
+                },
+                ai_context: Some(&project),
+                graph: &project_graph,
+                masks: &masks,
+            })
+            .unwrap();
+        let manifest_path = repository.manifest_path(&source.cache_key());
+        let mut manifest: StoredManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest.region_graph = sidecar_graph;
+        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!(matches!(
+            repository.load(&source, &dependencies),
+            RegionLoadOutcome::Miss {
+                reason: RepositoryMissReason::InvalidManifest
+            }
+        ));
     }
 
     #[test]

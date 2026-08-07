@@ -1,8 +1,9 @@
 use pm_domain::{
-    CoordinateSpace, CoverageSummary, RegionExtent, RegionGraph, RegionId, RegionKind, RegionNode,
-    RegionProvenance, RegionState,
+    CoordinateSpace, CoverageSummary, InstanceId, InstanceNode, InstanceRetirementReason,
+    InstanceState, RegionExtent, RegionGraph, RegionId, RegionKind, RegionNode, RegionProvenance,
+    RegionState,
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 pub const REGION_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
@@ -140,6 +141,10 @@ impl RuntimeRegionStore {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
     pub fn get(&mut self, path: &str) -> Option<Arc<RuntimeMasks>> {
         self.promote(path, None).map(|snapshot| snapshot.masks)
     }
@@ -216,39 +221,71 @@ impl RuntimeRegionStore {
         &mut self,
         path: &str,
         deleted_face: usize,
-    ) -> Option<Arc<RuntimeMasks>> {
-        let position = self.entries.iter().position(|(key, _)| key == path)?;
-        let mut entry = self.entries.remove(position)?;
-        let masks = Arc::make_mut(&mut entry.1.masks);
-        for face_index in &mut masks.body_slot_face_indices {
-            if *face_index == deleted_face as i32 {
-                *face_index = -1;
-            } else if *face_index > deleted_face as i32 {
-                *face_index -= 1;
+        deleted_instance_id: Option<InstanceId>,
+        current_context: Option<&pm_ai::AIContext>,
+    ) -> Option<RuntimeRegionSnapshot> {
+        let position = self.entries.iter().position(|(key, snapshot)| {
+            if key != path {
+                return false;
             }
+            match (
+                snapshot.source_key.as_deref(),
+                current_context.and_then(|context| context.source_key.as_deref()),
+            ) {
+                (Some(stored), Some(current)) => stored == current,
+                _ => true,
+            }
+        })?;
+        let mut entry = self.entries.remove(position)?;
+
+        if let Some(deleted_id) = deleted_instance_id {
+            let graph = Arc::make_mut(&mut entry.1.graph);
+            if let Some(context) = current_context {
+                graph.schema_version = 2;
+                graph.instances = identity_nodes(context);
+            } else if let Some(instance) = graph
+                .instances
+                .iter_mut()
+                .find(|instance| instance.id == deleted_id)
+            {
+                instance.state = InstanceState::Retired {
+                    reason: InstanceRetirementReason::UserDeleted,
+                };
+            }
+            graph.nodes.retain(|node| node.owner != Some(deleted_id));
+            remove_dangling_parents(graph);
+
+            let indices =
+                compile_body_slot_face_indices(entry.1.masks.as_ref(), graph, current_context);
+            Arc::make_mut(&mut entry.1.masks).body_slot_face_indices = indices;
+        } else {
+            let masks = Arc::make_mut(&mut entry.1.masks);
+            for face_index in &mut masks.body_slot_face_indices {
+                if *face_index == deleted_face as i32 {
+                    *face_index = -1;
+                } else if *face_index > deleted_face as i32 {
+                    *face_index -= 1;
+                }
+            }
+            let active_body_ids = masks
+                .body_slot_face_indices
+                .iter()
+                .enumerate()
+                .filter(|(_, face_index)| **face_index >= 0)
+                .map(|(slot, _)| RegionId(20 + slot as u64))
+                .collect::<HashSet<_>>();
+            let graph = Arc::make_mut(&mut entry.1.graph);
+            graph.nodes.retain(|node| {
+                !(matches!(node.kind, RegionKind::BodySkin)
+                    && (20..24).contains(&node.id.0)
+                    && !active_body_ids.contains(&node.id))
+            });
+            remove_dangling_parents(graph);
         }
-        let active_body_ids = masks
-            .body_slot_face_indices
-            .iter()
-            .enumerate()
-            .filter(|(_, face_index)| **face_index >= 0)
-            .map(|(slot, _)| RegionId(20 + slot as u64))
-            .collect::<std::collections::HashSet<_>>();
-        let graph = Arc::make_mut(&mut entry.1.graph);
-        graph.nodes.retain(|node| {
-            !(matches!(node.kind, RegionKind::BodySkin)
-                && (20..24).contains(&node.id.0)
-                && !active_body_ids.contains(&node.id))
-        });
-        let retained = graph
-            .nodes
-            .iter()
-            .map(|node| node.id)
-            .collect::<std::collections::HashSet<_>>();
-        for node in &mut graph.nodes {
-            node.parents.retain(|parent| retained.contains(parent));
-        }
-        let updated = entry.1.masks.clone();
+
+        debug_assert!(validate_runtime_masks(&entry.1.masks).is_ok());
+        debug_assert!(validate_region_graph(&entry.1.graph, &entry.1.masks).is_ok());
+        let updated = entry.1.clone();
         self.entries.push_back(entry);
         Some(updated)
     }
@@ -469,7 +506,19 @@ fn binding(
 }
 
 pub fn describe_regions(masks: &RuntimeMasks) -> RegionGraph {
+    describe_regions_with_context(masks, None)
+}
+
+pub fn describe_regions_with_context(
+    masks: &RuntimeMasks,
+    context: Option<&pm_ai::AIContext>,
+) -> RegionGraph {
     let bindings = legacy_region_bindings(masks);
+    let instances = context.map(identity_nodes).unwrap_or_default();
+    let instance_ids = instances
+        .iter()
+        .map(|instance| instance.id)
+        .collect::<HashSet<_>>();
     let mut nodes = Vec::with_capacity(bindings.len().max(2));
     for binding in bindings {
         let payload = match binding.texture_role {
@@ -482,7 +531,17 @@ pub fn describe_regions(masks: &RuntimeMasks) -> RegionGraph {
                 LegacyTextureRole::FaceSemantic => masks.face_state.clone(),
                 LegacyTextureRole::BodyInstances => masks.body_state.clone(),
             });
-        nodes.push(region_node(binding.region_id, binding.kind, masks, state));
+        let mut node = region_node(binding.region_id, binding.kind, masks, state);
+        if let LegacyRegionScope::BodySlot {
+            legacy_face_index, ..
+        } = binding.scope
+        {
+            node.owner = context
+                .and_then(|context| context.faces.get(legacy_face_index as usize))
+                .and_then(|face| face.instance_id)
+                .filter(|owner| instance_ids.contains(owner));
+        }
+        nodes.push(node);
     }
     if masks.face_rgba.is_none() {
         nodes.push(region_node(
@@ -501,9 +560,283 @@ pub fn describe_regions(masks: &RuntimeMasks) -> RegionGraph {
         ));
     }
     RegionGraph {
-        schema_version: 1,
-        instances: Vec::new(),
+        schema_version: if context.is_some() { 2 } else { 1 },
+        instances,
         nodes,
+    }
+}
+
+fn identity_nodes(context: &pm_ai::AIContext) -> Vec<InstanceNode> {
+    let mut instances = context
+        .identity_ledger
+        .iter()
+        .map(|record| InstanceNode {
+            id: record.id,
+            state: record.state,
+        })
+        .collect::<Vec<_>>();
+    instances.sort_by_key(|instance| instance.id);
+    instances
+}
+
+fn graph_is_identity_aware(graph: &RegionGraph) -> bool {
+    graph.schema_version >= 2
+        || !graph.instances.is_empty()
+        || graph.nodes.iter().any(|node| node.owner.is_some())
+}
+
+pub(crate) fn identity_lineage_matches(graph: &RegionGraph, context: &pm_ai::AIContext) -> bool {
+    if !graph_is_identity_aware(graph) {
+        return false;
+    }
+
+    let graph_ids = graph
+        .instances
+        .iter()
+        .map(|instance| instance.id)
+        .collect::<HashSet<_>>();
+    let context_ids = context
+        .identity_ledger
+        .iter()
+        .map(|record| record.id)
+        .collect::<HashSet<_>>();
+    graph_ids.len() == graph.instances.len()
+        && context_ids.len() == context.identity_ledger.len()
+        && graph_ids == context_ids
+}
+
+pub(crate) fn overlay_region_identity(
+    graph: &RegionGraph,
+    context: &pm_ai::AIContext,
+) -> RegionGraph {
+    let mut overlaid = graph.clone();
+    overlaid.schema_version = 2;
+    overlaid.instances = identity_nodes(context);
+    let active_ids = context
+        .identity_ledger
+        .iter()
+        .filter(|record| record.state == InstanceState::Active)
+        .map(|record| record.id)
+        .collect::<HashSet<_>>();
+    overlaid
+        .nodes
+        .retain(|node| node.owner.is_none_or(|owner| active_ids.contains(&owner)));
+    remove_dangling_parents(&mut overlaid);
+    overlaid
+}
+
+pub(crate) fn identity_context_is_complete(context: &pm_ai::AIContext, source_key: &str) -> bool {
+    if context.source_key.as_deref() != Some(source_key) {
+        return false;
+    }
+
+    let mut ledger_ids = HashSet::with_capacity(context.identity_ledger.len());
+    let mut active_ids = HashSet::with_capacity(context.identity_ledger.len());
+    for record in &context.identity_ledger {
+        if !ledger_ids.insert(record.id) {
+            return false;
+        }
+        if record.state == InstanceState::Active {
+            active_ids.insert(record.id);
+        }
+    }
+
+    let mut face_ids = HashSet::with_capacity(context.faces.len());
+    for face in &context.faces {
+        let Some(id) = face.instance_id else {
+            return false;
+        };
+        if !face_ids.insert(id) || !active_ids.contains(&id) {
+            return false;
+        }
+    }
+
+    let mut pose_ids = HashSet::with_capacity(context.poses.len());
+    let mut claimed_faces = HashSet::with_capacity(context.poses.len());
+    let mut pose_only_ids = HashSet::with_capacity(context.poses.len());
+    for pose in &context.poses {
+        let Some(id) = pose.instance_id else {
+            return false;
+        };
+        if !pose_ids.insert(id) || !active_ids.contains(&id) {
+            return false;
+        }
+        match pose.face_index {
+            Some(face_index) => {
+                let Some(face) = context.faces.get(face_index) else {
+                    return false;
+                };
+                if !claimed_faces.insert(face_index) || face.instance_id != Some(id) {
+                    return false;
+                }
+            }
+            None => {
+                if face_ids.contains(&id) || !pose_only_ids.insert(id) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    let referenced_ids = face_ids
+        .union(&pose_only_ids)
+        .copied()
+        .collect::<HashSet<_>>();
+    active_ids == referenced_ids
+}
+
+pub(crate) fn validate_region_identity(
+    graph: &RegionGraph,
+    masks: &RuntimeMasks,
+    context: Option<&pm_ai::AIContext>,
+    source_key: &str,
+) -> Result<(), String> {
+    let identity_graph = graph_is_identity_aware(graph);
+    let Some(context) = context else {
+        return if identity_graph {
+            Err("identity-aware region graph requires AIContext".into())
+        } else {
+            Ok(())
+        };
+    };
+    if context
+        .source_key
+        .as_deref()
+        .is_some_and(|actual| actual != source_key)
+    {
+        return Err("AIContext source key does not match region source".into());
+    }
+
+    let complete = identity_context_is_complete(context, source_key);
+    if !identity_graph && !complete {
+        return Ok(());
+    }
+    if !complete {
+        return Err("identity-aware region graph requires a complete AIContext".into());
+    }
+    if graph.instances.len() != context.identity_ledger.len()
+        || context.identity_ledger.iter().any(|record| {
+            !graph
+                .instances
+                .iter()
+                .any(|instance| instance.id == record.id && instance.state == record.state)
+        })
+    {
+        return Err("region graph instances do not match the identity ledger".into());
+    }
+
+    let active_ids = context
+        .identity_ledger
+        .iter()
+        .filter(|record| record.state == InstanceState::Active)
+        .map(|record| record.id)
+        .collect::<HashSet<_>>();
+    if graph
+        .nodes
+        .iter()
+        .filter_map(|node| node.owner)
+        .any(|owner| !active_ids.contains(&owner))
+    {
+        return Err("region graph owner is not an active identity".into());
+    }
+    if graph.nodes.iter().any(|node| {
+        node.provenance.producer == LEGACY_RUNTIME_PRODUCER
+            && !matches!(node.kind, RegionKind::BodySkin)
+            && node.owner.is_some()
+    }) {
+        return Err("face-union regions cannot have an identity owner".into());
+    }
+
+    if masks.body_mode == 2 {
+        for (slot, face_index) in masks.body_slot_face_indices.iter().copied().enumerate() {
+            let slot_node = graph.nodes.iter().find(|node| {
+                node.id == RegionId(20 + slot as u64) && matches!(node.kind, RegionKind::BodySkin)
+            });
+            if face_index < 0 {
+                if slot_node.is_some_and(|node| node.owner.is_some()) {
+                    return Err(format!("unused body slot {slot} has an identity owner"));
+                }
+                continue;
+            }
+            let face = context
+                .faces
+                .get(face_index as usize)
+                .ok_or_else(|| format!("body slot {slot} references a missing face"))?;
+            let expected_owner = face
+                .instance_id
+                .ok_or_else(|| format!("body slot {slot} references an unidentified face"))?;
+            if slot_node.and_then(|node| node.owner) != Some(expected_owner) {
+                return Err(format!(
+                    "body slot {slot} owner does not match its referenced face"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn compile_body_slot_face_indices(
+    masks: &RuntimeMasks,
+    graph: &RegionGraph,
+    current_context: Option<&pm_ai::AIContext>,
+) -> [i32; 4] {
+    if masks.body_mode != 2 {
+        return masks.body_slot_face_indices;
+    }
+    if graph.instances.is_empty() {
+        return masks.body_slot_face_indices;
+    }
+    let Some(context) = current_context else {
+        return [-1; 4];
+    };
+    let active_ids = context
+        .identity_ledger
+        .iter()
+        .filter(|record| record.state == InstanceState::Active)
+        .map(|record| record.id)
+        .collect::<HashSet<_>>();
+    let mut compiled = [-1; 4];
+    for (slot, output) in compiled.iter_mut().enumerate() {
+        let owner = graph
+            .nodes
+            .iter()
+            .find(|node| {
+                node.id == RegionId(20 + slot as u64) && matches!(node.kind, RegionKind::BodySkin)
+            })
+            .and_then(|node| node.owner);
+        let Some(owner) = owner.filter(|owner| active_ids.contains(owner)) else {
+            continue;
+        };
+        if let Some(index) = context
+            .faces
+            .iter()
+            .take(MAX_LEGACY_FACES as usize)
+            .position(|face| face.instance_id == Some(owner))
+        {
+            *output = index as i32;
+        }
+    }
+    compiled
+}
+
+pub fn runtime_masks_for_context(
+    masks: &RuntimeMasks,
+    graph: &RegionGraph,
+    current_context: Option<&pm_ai::AIContext>,
+) -> RuntimeMasks {
+    let mut adapted = masks.clone();
+    adapted.body_slot_face_indices = compile_body_slot_face_indices(masks, graph, current_context);
+    adapted
+}
+
+pub(crate) fn remove_dangling_parents(graph: &mut RegionGraph) {
+    let retained = graph
+        .nodes
+        .iter()
+        .map(|node| node.id)
+        .collect::<HashSet<_>>();
+    for node in &mut graph.nodes {
+        node.parents.retain(|parent| retained.contains(parent));
     }
 }
 
@@ -806,6 +1139,385 @@ mod tests {
         )
     }
 
+    fn instance_id(value: u8) -> InstanceId {
+        InstanceId::from_bytes([value; 16]).unwrap()
+    }
+
+    fn identity_context(ids: &[InstanceId]) -> pm_ai::AIContext {
+        pm_ai::AIContext {
+            faces: ids
+                .iter()
+                .map(|id| pm_ai::Face {
+                    bbox: [0.0, 0.0, 10.0, 10.0],
+                    score: 1.0,
+                    kps: [[0.0; 2]; 5],
+                    landmarks: Vec::new(),
+                    skin_tone: [0.5; 3],
+                    regions: None,
+                    person_id: None,
+                    instance_id: Some(*id),
+                })
+                .collect(),
+            poses: Vec::new(),
+            model: "identity-fixture".into(),
+            source_key: Some("source-a".into()),
+            identity_ledger: ids
+                .iter()
+                .map(|id| pm_ai::reconcile::IdentityRecord {
+                    id: *id,
+                    state: InstanceState::Active,
+                    observation: pm_ai::reconcile::IdentityObservation {
+                        face: None,
+                        pose: None,
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    fn pose(id: Option<InstanceId>, face_index: Option<usize>) -> pm_ai::pose::PoseInstance {
+        pm_ai::pose::PoseInstance {
+            person_id: 0,
+            instance_id: id,
+            bbox: [0.0, 0.0, 10.0, 20.0],
+            score: 1.0,
+            keypoints: [[0.0; 3]; 17],
+            face_index,
+            reliability: 1.0,
+        }
+    }
+
+    #[test]
+    fn identity_completeness_requires_a_strict_entity_ledger_bijection() {
+        let first = instance_id(1);
+        let second = instance_id(2);
+        let mut valid = identity_context(&[first, second]);
+        valid.poses = vec![pose(Some(first), Some(0)), pose(Some(second), Some(1))];
+        assert!(identity_context_is_complete(&valid, "source-a"));
+
+        let mut empty = identity_context(&[]);
+        assert!(identity_context_is_complete(&empty, "source-a"));
+        empty
+            .identity_ledger
+            .push(pm_ai::reconcile::IdentityRecord {
+                id: first,
+                state: InstanceState::Retired {
+                    reason: InstanceRetirementReason::NotDetected,
+                },
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: None,
+                    pose: None,
+                },
+            });
+        assert!(identity_context_is_complete(&empty, "source-a"));
+
+        let mut pose_only = identity_context(&[]);
+        pose_only.poses.push(pose(Some(first), None));
+        pose_only
+            .identity_ledger
+            .push(pm_ai::reconcile::IdentityRecord {
+                id: first,
+                state: InstanceState::Active,
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: None,
+                    pose: None,
+                },
+            });
+        assert!(identity_context_is_complete(&pose_only, "source-a"));
+
+        assert!(!identity_context_is_complete(&valid, "other-source"));
+
+        let mut duplicate_ledger = valid.clone();
+        duplicate_ledger
+            .identity_ledger
+            .push(duplicate_ledger.identity_ledger[0].clone());
+        assert!(!identity_context_is_complete(&duplicate_ledger, "source-a"));
+
+        let mut missing_face_id = valid.clone();
+        missing_face_id.faces[0].instance_id = None;
+        assert!(!identity_context_is_complete(&missing_face_id, "source-a"));
+
+        let mut duplicate_face_id = valid.clone();
+        duplicate_face_id.faces[1].instance_id = Some(first);
+        assert!(!identity_context_is_complete(
+            &duplicate_face_id,
+            "source-a"
+        ));
+
+        let mut missing_pose_id = valid.clone();
+        missing_pose_id.poses[0].instance_id = None;
+        assert!(!identity_context_is_complete(&missing_pose_id, "source-a"));
+
+        let mut invalid_face_index = valid.clone();
+        invalid_face_index.poses[0].face_index = Some(9);
+        assert!(!identity_context_is_complete(
+            &invalid_face_index,
+            "source-a"
+        ));
+
+        let mut mismatched_face = valid.clone();
+        mismatched_face.poses[0].instance_id = Some(second);
+        assert!(!identity_context_is_complete(&mismatched_face, "source-a"));
+
+        let mut duplicate_face_claim = valid.clone();
+        duplicate_face_claim.poses[1].face_index = Some(0);
+        duplicate_face_claim.poses[1].instance_id = Some(first);
+        assert!(!identity_context_is_complete(
+            &duplicate_face_claim,
+            "source-a"
+        ));
+
+        let mut unreferenced_active = valid.clone();
+        unreferenced_active.faces.pop();
+        unreferenced_active.poses.pop();
+        assert!(!identity_context_is_complete(
+            &unreferenced_active,
+            "source-a"
+        ));
+
+        let mut retired_reference = valid;
+        retired_reference.identity_ledger[0].state = InstanceState::Retired {
+            reason: InstanceRetirementReason::UserDeleted,
+        };
+        assert!(!identity_context_is_complete(
+            &retired_reference,
+            "source-a"
+        ));
+    }
+
+    #[test]
+    fn graph_identity_validation_is_strict_but_legacy_incomplete_can_upgrade() {
+        let first = instance_id(1);
+        let second = instance_id(2);
+        let context = identity_context(&[first, second]);
+        let masks = masks(None, Some(vec![1; 8]), 2, [0, 1, -1, -1]);
+        let graph = describe_regions_with_context(&masks, Some(&context));
+        validate_region_identity(&graph, &masks, Some(&context), "source-a").unwrap();
+
+        let mut wrong_state = graph.clone();
+        wrong_state.instances[0].state = InstanceState::Retired {
+            reason: InstanceRetirementReason::NotDetected,
+        };
+        assert!(
+            validate_region_identity(&wrong_state, &masks, Some(&context), "source-a").is_err()
+        );
+
+        let mut wrong_slot_owner = graph.clone();
+        wrong_slot_owner
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == RegionId(20))
+            .unwrap()
+            .owner = Some(second);
+        assert!(
+            validate_region_identity(&wrong_slot_owner, &masks, Some(&context), "source-a")
+                .is_err()
+        );
+
+        let mut owned_face_union = graph.clone();
+        owned_face_union
+            .nodes
+            .iter_mut()
+            .find(|node| node.kind == RegionKind::FaceSkin)
+            .unwrap()
+            .owner = Some(first);
+        assert!(
+            validate_region_identity(&owned_face_union, &masks, Some(&context), "source-a")
+                .is_err()
+        );
+
+        let legacy = describe_regions(&masks);
+        let mut incomplete = identity_context(&[]);
+        incomplete.source_key = None;
+        incomplete.faces.push(pm_ai::Face {
+            bbox: [0.0, 0.0, 10.0, 10.0],
+            score: 1.0,
+            kps: [[0.0; 2]; 5],
+            landmarks: Vec::new(),
+            skin_tone: [0.5; 3],
+            regions: None,
+            person_id: None,
+            instance_id: None,
+        });
+        validate_region_identity(&legacy, &masks, Some(&incomplete), "source-a").unwrap();
+
+        let mut identity_graph = legacy;
+        identity_graph.schema_version = 2;
+        assert!(
+            validate_region_identity(&identity_graph, &masks, Some(&incomplete), "source-a")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn lineage_ignores_state_but_requires_an_identity_graph_and_exact_ids() {
+        let first = instance_id(1);
+        let second = instance_id(2);
+        let context = identity_context(&[first, second]);
+        let masks = masks(None, Some(vec![1; 8]), 2, [0, 1, -1, -1]);
+        let graph = describe_regions_with_context(&masks, Some(&context));
+
+        let mut state_override = context.clone();
+        state_override.identity_ledger[0].state = InstanceState::Retired {
+            reason: InstanceRetirementReason::UserDeleted,
+        };
+        state_override.faces.remove(0);
+        assert!(identity_lineage_matches(&graph, &state_override));
+
+        let different = identity_context(&[first]);
+        assert!(!identity_lineage_matches(&graph, &different));
+        assert!(!identity_lineage_matches(
+            &describe_regions(&masks),
+            &context
+        ));
+        assert!(!identity_lineage_matches(
+            &describe_regions(&masks),
+            &identity_context(&[])
+        ));
+    }
+
+    #[test]
+    fn identity_overlay_uses_project_states_and_prunes_inactive_owner_relations() {
+        let first = instance_id(1);
+        let second = instance_id(2);
+        let sidecar = identity_context(&[first, second]);
+        let masks = masks(None, Some(vec![1; 8]), 2, [0, 1, -1, -1]);
+        let mut graph = describe_regions_with_context(&masks, Some(&sidecar));
+        let mut dependent = graph
+            .nodes
+            .iter()
+            .find(|node| node.id == RegionId(21))
+            .unwrap()
+            .clone();
+        dependent.id = RegionId(99);
+        dependent.owner = None;
+        dependent.parents = vec![RegionId(20)];
+        graph.nodes.push(dependent);
+        graph.validate().unwrap();
+
+        let mut project = identity_context(&[second]);
+        project
+            .identity_ledger
+            .push(pm_ai::reconcile::IdentityRecord {
+                id: first,
+                state: InstanceState::Retired {
+                    reason: InstanceRetirementReason::UserDeleted,
+                },
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: None,
+                    pose: None,
+                },
+            });
+        project.identity_ledger.sort_by_key(|record| record.id);
+
+        let overlaid = overlay_region_identity(&graph, &project);
+        assert_eq!(overlaid.schema_version, 2);
+        assert_eq!(overlaid.instances, identity_nodes(&project));
+        assert!(overlaid.nodes.iter().all(|node| node.owner != Some(first)));
+        assert_eq!(
+            overlaid
+                .nodes
+                .iter()
+                .find(|node| node.id == RegionId(21))
+                .and_then(|node| node.owner),
+            Some(second)
+        );
+        assert!(overlaid
+            .nodes
+            .iter()
+            .find(|node| node.id == RegionId(99))
+            .unwrap()
+            .parents
+            .is_empty());
+        overlaid.validate().unwrap();
+    }
+
+    #[test]
+    fn canonical_graph_owners_compile_slots_by_current_identity_without_touching_rgba() {
+        let first = instance_id(1);
+        let second = instance_id(2);
+        let original = identity_context(&[first, second]);
+        let masks = masks(None, Some(vec![1, 2, 3, 4, 5, 6, 7, 8]), 2, [0, 1, -1, -1]);
+        let graph = describe_regions_with_context(&masks, Some(&original));
+        assert_eq!(graph.schema_version, 2);
+        assert_eq!(
+            graph
+                .instances
+                .iter()
+                .map(|node| node.id)
+                .collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert!(graph
+            .nodes
+            .iter()
+            .filter(|node| node.id.0 < 20)
+            .all(|node| node.owner.is_none()));
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == RegionId(20))
+                .unwrap()
+                .owner,
+            Some(first)
+        );
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .find(|node| node.id == RegionId(21))
+                .unwrap()
+                .owner,
+            Some(second)
+        );
+
+        let reordered = identity_context(&[second, first]);
+        let adapted = runtime_masks_for_context(&masks, &graph, Some(&reordered));
+        assert_eq!(adapted.body_slot_face_indices, [1, 0, -1, -1]);
+        assert_eq!(adapted.body_rgba, masks.body_rgba);
+        assert_eq!(adapted.face_rgba, masks.face_rgba);
+    }
+
+    #[test]
+    fn owner_aware_slots_do_not_fallback_for_missing_retired_or_pruned_owners() {
+        let first = instance_id(1);
+        let second = instance_id(2);
+        let original = identity_context(&[first, second]);
+        let masks = masks(None, Some(vec![1; 8]), 2, [0, 1, -1, -1]);
+        let mut graph = describe_regions_with_context(&masks, Some(&original));
+        graph.nodes.retain(|node| node.id != RegionId(21));
+
+        let mut current = identity_context(&[second]);
+        current
+            .identity_ledger
+            .push(pm_ai::reconcile::IdentityRecord {
+                id: first,
+                state: InstanceState::Retired {
+                    reason: InstanceRetirementReason::UserDeleted,
+                },
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: None,
+                    pose: None,
+                },
+            });
+        current.identity_ledger.sort_by_key(|record| record.id);
+        assert_eq!(
+            compile_body_slot_face_indices(&masks, &graph, Some(&current)),
+            [-1; 4]
+        );
+        assert_eq!(
+            compile_body_slot_face_indices(&masks, &graph, None),
+            [-1; 4]
+        );
+
+        let legacy = describe_regions(&masks);
+        assert_eq!(
+            compile_body_slot_face_indices(&masks, &legacy, Some(&current)),
+            masks.body_slot_face_indices
+        );
+    }
+
     #[test]
     fn bindings_keep_lips_and_hair_alpha_semantics_distinct() {
         let face = vec![0, 0, 0, 128, 0, 0, 0, 255];
@@ -1071,6 +1783,22 @@ mod tests {
     }
 
     #[test]
+    fn clear_drops_every_runtime_entry_without_invalidating_held_snapshots() {
+        let mut store = RuntimeRegionStore::with_budget(64);
+        let held = store
+            .insert("a".into(), masks(Some(vec![1; 8]), None, 0, [-1; 4]))
+            .unwrap();
+        store
+            .insert("b".into(), masks(Some(vec![2; 8]), None, 0, [-1; 4]))
+            .unwrap();
+
+        store.clear();
+        assert!(store.paths().is_empty());
+        assert!(store.get("a").is_none());
+        assert_eq!(held.face_rgba.as_deref(), Some(&[1; 8][..]));
+    }
+
+    #[test]
     fn store_preserves_mru_budget_and_arc_snapshots() {
         let mut store = RuntimeRegionStore::with_budget(16);
         let a = store
@@ -1134,8 +1862,54 @@ mod tests {
         assert!(Arc::ptr_eq(&inserted, &snapshot.masks));
         assert!(!snapshot.graph.nodes.is_empty());
 
-        let updated = store.remap_deleted_face("photo", 0).unwrap();
-        assert_eq!(updated.body_slot_face_indices, [0, -1, 2, -1]);
+        let updated = store.remap_deleted_face("photo", 0, None, None).unwrap();
+        assert_eq!(updated.masks.body_slot_face_indices, [0, -1, 2, -1]);
         assert_eq!(snapshot.masks.body_slot_face_indices, [1, 0, 3, -1]);
+    }
+
+    #[test]
+    fn identity_delete_prunes_owner_and_recompiles_slots_with_snapshot_cow() {
+        let first = instance_id(1);
+        let second = instance_id(2);
+        let original = identity_context(&[first, second]);
+        let masks = masks(None, Some(vec![9; 8]), 2, [0, 1, -1, -1]);
+        let graph = describe_regions_with_context(&masks, Some(&original));
+        let mut store = RuntimeRegionStore::default();
+        let inserted = store.hydrate("photo".into(), masks, graph).unwrap();
+        let held = inserted.clone();
+
+        let mut current = identity_context(&[second]);
+        current
+            .identity_ledger
+            .push(pm_ai::reconcile::IdentityRecord {
+                id: first,
+                state: InstanceState::Retired {
+                    reason: InstanceRetirementReason::UserDeleted,
+                },
+                observation: pm_ai::reconcile::IdentityObservation {
+                    face: None,
+                    pose: None,
+                },
+            });
+        current.identity_ledger.sort_by_key(|record| record.id);
+        let updated = store
+            .remap_deleted_face("photo", 0, Some(first), Some(&current))
+            .unwrap();
+
+        assert_eq!(updated.masks.body_slot_face_indices, [-1, 0, -1, -1]);
+        assert_eq!(updated.masks.body_rgba.as_deref(), Some(&[9; 8][..]));
+        assert_eq!(held.masks.body_slot_face_indices, [0, 1, -1, -1]);
+        assert!(updated
+            .graph
+            .nodes
+            .iter()
+            .all(|node| node.owner != Some(first)));
+        assert!(updated.graph.instances.iter().any(|instance| {
+            instance.id == first
+                && instance.state
+                    == InstanceState::Retired {
+                        reason: InstanceRetirementReason::UserDeleted,
+                    }
+        }));
     }
 }

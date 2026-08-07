@@ -10,13 +10,15 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
   const lastHistKey = useRef("");
   const renderGeneration = useRef(0);
   const underlayGeneration = useRef(0);
+  const requestRenderRef = useRef<() => void>(() => {});
+  const requestRender = useCallback(() => requestRenderRef.current(), []);
 
-  const renderOnce = useCallback(async () => {
+  const renderOnce = useCallback(async (intent?: number) => {
+    const generation = intent ?? ++renderGeneration.current;
     const canvas = canvasRef.current;
     const s = useStore.getState();
     const photoPath = s.photos[s.currentIndex]?.path;
     if (!canvas || !s.source || !photoPath) return;
-    const generation = ++renderGeneration.current;
     const isCurrent = () => {
       const current = useStore.getState();
       return (
@@ -29,7 +31,14 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
     // 视口缩放/平移全部在 CSS 层；引擎永远渲染全图，canvas 分辨率随 zoom 提升
     const req = { ...s.params, zoom: 1, panX: 0, panY: 0, activeFace: s.activeFace };
     try {
-      const buf = await renderFrame(req, canvas.width, canvas.height, photoPath, true);
+      const buf = await renderFrame(
+        req,
+        canvas.width,
+        canvas.height,
+        photoPath,
+        true,
+        s.activeInstanceId,
+      );
       if (!isCurrent()) return;
       const bmp = await createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
       if (!isCurrent()) {
@@ -45,7 +54,7 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
         JSON.stringify({ ...s.params, zoom: 0, panX: 0, panY: 0, applyCurve: 0 }) +
         JSON.stringify(s.curves) +
         `${photoPath}:${s.source.width}x${s.source.height}` +
-        `#${s.renderRevision}`;
+        `#${s.renderRevision}:face${s.activeFace}:${s.activeInstanceId ?? ""}`;
       if (histKey !== lastHistKey.current) {
         const hbmp = await createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
         if (!isCurrent()) {
@@ -69,19 +78,21 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
   useEffect(() => {
     let queued = false;
     let running = false;
-    let pending = false;
+    let pendingGeneration: number | null = null;
     let cancelled = false;
     const run = async () => {
       if (cancelled || running) return;
       running = true;
-      do {
-        pending = false;
-        await renderOnce();
-      } while (pending && !cancelled);
+      while (!cancelled && pendingGeneration !== null) {
+        const generation = pendingGeneration;
+        pendingGeneration = null;
+        if (generation === renderGeneration.current) await renderOnce(generation);
+      }
       running = false;
     };
     const schedule = () => {
-      pending = true;
+      pendingGeneration = ++renderGeneration.current;
+      ++underlayGeneration.current;
       if (queued || running) return;
       queued = true;
       requestAnimationFrame(() => {
@@ -89,16 +100,23 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
         void run();
       });
     };
+    requestRenderRef.current = schedule;
     const unsubscribe = useStore.subscribe((s, prev) => {
       if (
         s.params !== prev.params ||
         s.source !== prev.source ||
-        s.renderRevision !== prev.renderRevision
-      )
+        s.renderRevision !== prev.renderRevision ||
+        s.activeFace !== prev.activeFace ||
+        s.activeInstanceId !== prev.activeInstanceId
+      ) {
         schedule();
+      }
     });
     return () => {
       cancelled = true;
+      ++renderGeneration.current;
+      ++underlayGeneration.current;
+      requestRenderRef.current = () => {};
       unsubscribe();
     };
   }, [renderOnce]);
@@ -107,6 +125,8 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
   const params = useStore((s) => s.params);
   const source = useStore((s) => s.source);
   const renderRevision = useStore((s) => s.renderRevision);
+  const activeFace = useStore((s) => s.activeFace);
+  const activeInstanceId = useStore((s) => s.activeInstanceId);
   const lastUnderlayKey = useRef("");
   useEffect(() => {
     if (!source) return;
@@ -115,17 +135,18 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
     if (!photoPath) return;
     const key =
       JSON.stringify({ ...params, zoom: 0, panX: 0, panY: 0, applyCurve: 0 }) +
-      `${photoPath}:${source.width}x${source.height}#${renderRevision}`;
+      `${photoPath}:${source.width}x${source.height}#${renderRevision}` +
+      `:face${activeFace}:${activeInstanceId ?? ""}`;
     if (key === lastUnderlayKey.current) return;
     lastUnderlayKey.current = key;
     const generation = ++underlayGeneration.current;
     let cancelled = false;
     const id = setTimeout(async () => {
-      const req = { ...params, zoom: 1, panX: 0, panY: 0, applyCurve: 0 };
+      const req = { ...params, zoom: 1, panX: 0, panY: 0, applyCurve: 0, activeFace };
       const w = 384;
       const h = Math.max(16, Math.round((w * source.height) / source.width));
       try {
-        const buf = await renderFrame(req, w, h, photoPath, false);
+        const buf = await renderFrame(req, w, h, photoPath, false, activeInstanceId);
         if (cancelled || generation !== underlayGeneration.current) return;
         const bmp = await createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
         if (cancelled || generation !== underlayGeneration.current) {
@@ -144,7 +165,7 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
       cancelled = true;
       clearTimeout(id);
     };
-  }, [params, source, renderRevision]);
+  }, [params, source, renderRevision, activeFace, activeInstanceId]);
 
   // curve control points -> engine LUT (debounced, only changed channels) -> re-render
   const curves = useStore((s) => s.curves);
@@ -153,6 +174,7 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
     const state = useStore.getState();
     const photoPath = state.photos[state.currentIndex]?.path;
     if (!state.source || !photoPath) return;
+    ++renderGeneration.current;
     let cancelled = false;
     const id = setTimeout(() => {
       const pushes: Promise<unknown>[] = [];
@@ -165,7 +187,8 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
       }
       void Promise.all(pushes)
         .then(() => {
-          if (!cancelled) return renderOnce();
+          if (cancelled) return;
+          useStore.getState().bumpRenderRevision();
         })
         .catch((reason) => {
           if (!cancelled) console.warn("set_curve_points failed", reason);
@@ -175,7 +198,7 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
       cancelled = true;
       clearTimeout(id);
     };
-  }, [curves, source, renderOnce]);
+  }, [curves, source]);
 
-  return renderOnce;
+  return requestRender;
 }

@@ -146,6 +146,37 @@ pub fn reconcile_context(
     )
 }
 
+/// Retire exactly one reconciled identity after an explicit user deletion. This does not run
+/// geometry matching or alter unrelated records.
+pub fn mark_user_deleted(context: &mut AIContext, id: InstanceId) -> Result<bool, ReconcileError> {
+    validate_ledger(&context.identity_ledger)?;
+    let Some(index) = context
+        .identity_ledger
+        .iter()
+        .position(|record| record.id == id)
+    else {
+        return Ok(false);
+    };
+    if context.identity_ledger[index].state != InstanceState::Active {
+        return Ok(false);
+    }
+
+    context.identity_ledger[index].state = InstanceState::Retired {
+        reason: InstanceRetirementReason::UserDeleted,
+    };
+    for face in &mut context.faces {
+        if face.instance_id == Some(id) {
+            face.instance_id = None;
+        }
+    }
+    for pose in &mut context.poses {
+        if pose.instance_id == Some(id) {
+            pose.instance_id = None;
+        }
+    }
+    Ok(true)
+}
+
 /// Reconcile one photo revision. Retired records are never candidates and no identity crosses a
 /// source key boundary.
 pub fn reconcile_ledger<G: IdGenerator>(
@@ -1624,6 +1655,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![old[1], old[0]]
         );
+    }
+
+    #[test]
+    fn mark_user_deleted_is_narrow_and_transactional() {
+        let mut next = context(&[0.0, 100.0]);
+        reconcile(None, &mut next, &[1, 2]);
+        let deleted = next.faces[0].instance_id.unwrap();
+        let survivor = next.faces[1].instance_id.unwrap();
+        let observation = next
+            .identity_ledger
+            .iter()
+            .find(|record| record.id == deleted)
+            .unwrap()
+            .observation
+            .clone();
+
+        assert_eq!(mark_user_deleted(&mut next, deleted), Ok(true));
+        let record = next
+            .identity_ledger
+            .iter()
+            .find(|record| record.id == deleted)
+            .unwrap();
+        assert_eq!(
+            record.state,
+            InstanceState::Retired {
+                reason: InstanceRetirementReason::UserDeleted,
+            }
+        );
+        assert_eq!(record.observation, observation);
+        assert_eq!(next.faces[0].instance_id, None);
+        assert_eq!(next.poses[0].instance_id, None);
+        assert_eq!(next.faces[1].instance_id, Some(survivor));
+        assert_eq!(next.poses[1].instance_id, Some(survivor));
+        assert_eq!(mark_user_deleted(&mut next, deleted), Ok(false));
+
+        let mut invalid = context(&[0.0]);
+        reconcile(None, &mut invalid, &[3]);
+        let target = invalid.faces[0].instance_id.unwrap();
+        invalid
+            .identity_ledger
+            .push(invalid.identity_ledger[0].clone());
+        let before = snapshot(&invalid);
+        assert_eq!(
+            mark_user_deleted(&mut invalid, target),
+            Err(ReconcileError::DuplicateLedgerId(target))
+        );
+        assert_eq!(snapshot(&invalid), before);
     }
 
     #[test]
