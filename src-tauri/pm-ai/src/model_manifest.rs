@@ -191,8 +191,19 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 5);
-        assert!(manifest.models.iter().all(|model| model.required));
+        assert_eq!(manifest.models.len(), 6);
+        assert_eq!(
+            manifest
+                .models
+                .iter()
+                .filter(|model| model.required)
+                .count(),
+            5
+        );
+        assert!(manifest
+            .models
+            .iter()
+            .any(|model| model.id == "lama-fp32-512" && !model.required));
     }
 
     #[test]

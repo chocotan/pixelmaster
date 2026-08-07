@@ -31,7 +31,11 @@ interface AiLike {
   }[];
 }
 
-function pushFaceData(ai: AiLike | null, info: { width: number; height: number }) {
+function pushFaceData(
+  ai: AiLike | null,
+  info: { width: number; height: number },
+  photoPath: string,
+) {
   const faces = (ai?.faces ?? []).slice(0, 8).map((f) => {
     const out = new Array<number>(32).fill(0);
     out[0] = f.bbox[0] / info.width;
@@ -71,7 +75,7 @@ function pushFaceData(ai: AiLike | null, info: { width: number; height: number }
     }
     return out;
   });
-  setFaceData(faces).catch(() => {});
+  setFaceData(faces, photoPath).catch(() => {});
 }
 
 /** Library + project flows: import, switch, open/create project, autosave, export. */
@@ -99,7 +103,8 @@ export function useImageLoader(afterLoad: () => void) {
         st.setSource(r.info);
         st.loadPhotoState(r.params, r.curves);
         st.setAI(r.ai);
-        pushFaceData(r.ai, r.info);
+        const photoPath = useStore.getState().photos[index]?.path;
+        if (photoPath) pushFaceData(r.ai, r.info, photoPath);
         st.setPerf(0, 0);
         afterLoad();
       } catch {
@@ -135,6 +140,7 @@ export function useImageLoader(afterLoad: () => void) {
 
   const openProjectPath = useCallback(
     async (path: string) => {
+      ++selectRequest.current;
       const st = useStore.getState();
       st.setLoading(true);
       try {
@@ -154,7 +160,8 @@ export function useImageLoader(afterLoad: () => void) {
           st.setSource(r.select.info);
           st.loadPhotoState(r.select.params, r.select.curves);
           st.setAI(r.select.ai);
-          pushFaceData(r.select.ai, r.select.info);
+          const photoPath = r.photos[r.select.index]?.path;
+          if (photoPath) pushFaceData(r.select.ai, r.select.info, photoPath);
           afterLoad();
         } else if (r.failedIndex !== null) {
           st.setCurrentIndex(r.failedIndex);
@@ -177,6 +184,7 @@ export function useImageLoader(afterLoad: () => void) {
 
   const createProject = useCallback(
     async (name: string) => {
+      ++selectRequest.current;
       const path = await newProject(name);
       const st = useStore.getState();
       st.resetAll();
@@ -190,12 +198,14 @@ export function useImageLoader(afterLoad: () => void) {
   );
 
   const backToHome = useCallback(() => {
+    ++selectRequest.current;
     useStore.getState().setView("home");
   }, []);
 
   /** remove photo from project; backend returns refreshed list + selection */
   const removePhotoAt = useCallback(
     async (index: number) => {
+      ++selectRequest.current;
       const st = useStore.getState();
       st.setLoading(true);
       try {
@@ -207,7 +217,8 @@ export function useImageLoader(afterLoad: () => void) {
           st.setSource(r.select.info);
           st.loadPhotoState(r.select.params, r.select.curves);
           st.setAI(r.select.ai);
-          pushFaceData(r.select.ai, r.select.info);
+          const photoPath = r.photos[r.select.index]?.path;
+          if (photoPath) pushFaceData(r.select.ai, r.select.info, photoPath);
           afterLoad();
         } else if (r.failedIndex !== null) {
           st.setCurrentIndex(r.failedIndex);
@@ -236,7 +247,7 @@ export function useImageLoader(afterLoad: () => void) {
     if (!path) return;
     st.setLoading(true);
     try {
-      await exportCurrent(path, 92);
+      await exportCurrent(path, 92, cur.path);
     } catch (e) {
       alert(`导出失败: ${e}`);
     } finally {
@@ -347,7 +358,9 @@ export function useImageLoader(afterLoad: () => void) {
         // PM_SET + PM_EXPORT: 等参数重渲后覆盖导出，便于无头 A/B 回归
         setTimeout(async () => {
           const ep = await startupExport();
-          if (ep) await exportCurrent(ep, 92);
+          const current = useStore.getState();
+          const photoPath = current.photos[current.currentIndex]?.path;
+          if (ep && photoPath) await exportCurrent(ep, 92, photoPath);
         }, 1500);
       }, 5000);
     });
@@ -361,7 +374,9 @@ export function useImageLoader(afterLoad: () => void) {
         const sp = await startupSave();
         if (sp) await saveProject(sp);
         const ep = await startupExport();
-        if (ep) await exportCurrent(ep, 92);
+        const current = useStore.getState();
+        const photoPath = current.photos[current.currentIndex]?.path;
+        if (ep && photoPath) await exportCurrent(ep, 92, photoPath);
         useStore.getState().setView("editor");
       }
     });

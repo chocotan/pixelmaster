@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
+import type { InpaintStroke } from "./types";
 import { useImageLoader } from "./hooks/useImageLoader";
 import { useRenderLoop } from "./hooks/useRenderLoop";
 import { useStore } from "./store";
@@ -31,6 +32,13 @@ export default function App() {
   const rightTab = useStore((s) => s.rightTab);
   const setRightTab = useStore((s) => s.setRightTab);
   const currentIndex = useStore((s) => s.currentIndex);
+  const inpaintEnabled = useStore((s) => s.inpaintEnabled);
+  const inpaintStrokes = useStore((s) => s.inpaintStrokes);
+  const [draftStroke, setDraftStroke] = useState<InpaintStroke | null>(null);
+  const draftStrokeRef = useRef<InpaintStroke | null>(null);
+  const activeStrokePointerRef = useRef<number | null>(null);
+  const cancelActiveStrokeRef = useRef<(() => void) | null>(null);
+  draftStrokeRef.current = draftStroke;
 
   const srcAspect = source ? source.width / source.height : 16 / 9;
 
@@ -87,8 +95,36 @@ export default function App() {
     return { x: Math.min(mx, Math.max(-mx, x)), y: Math.min(my, Math.max(-my, y)) };
   };
 
-  // reset pan on photo switch
-  useEffect(() => setPanPx({ x: 0, y: 0 }), [currentIndex]);
+  // reset pan and unfinished repair stroke on photo switch
+  useEffect(() => {
+    cancelActiveStrokeRef.current?.();
+    setPanPx({ x: 0, y: 0 });
+    setDraftStroke(null);
+    draftStrokeRef.current = null;
+  }, [currentIndex]);
+
+  useEffect(() => {
+    if (!inpaintEnabled || view !== "editor") cancelActiveStrokeRef.current?.();
+  }, [inpaintEnabled, view]);
+
+  useEffect(() => {
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || !useStore.getState().inpaintEnabled) return;
+      event.preventDefault();
+      if (cancelActiveStrokeRef.current) {
+        cancelActiveStrokeRef.current();
+        return;
+      }
+      const store = useStore.getState();
+      store.clearInpaintStrokes();
+      store.setInpaintEnabled(false);
+    };
+    window.addEventListener("keydown", onEscape);
+    return () => {
+      window.removeEventListener("keydown", onEscape);
+      cancelActiveStrokeRef.current?.();
+    };
+  }, []);
 
   // re-render after backing resolution changes
   useEffect(() => {
@@ -123,10 +159,93 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view]);
 
-  // drag to pan (any zoom level)
+  const sourcePointAt = (clientX: number, clientY: number) => {
+    const canvas = canvasRef.current;
+    const currentSource = useStore.getState().source;
+    if (!canvas || !currentSource) return null;
+    const rect = canvas.getBoundingClientRect();
+    const nx = (clientX - rect.left) / rect.width;
+    const ny = (clientY - rect.top) / rect.height;
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return null;
+    return { x: nx * currentSource.width, y: ny * currentSource.height };
+  };
+
+  // Repair tool and canvas panning are mutually exclusive.
   const onCanvasPointerDown = (e: ReactPointerEvent) => {
     if (e.button !== 0) return;
     const canvas = canvasRef.current!;
+    const store = useStore.getState();
+    if (store.inpaintEnabled) {
+      if (store.inpaintBusy || activeStrokePointerRef.current !== null) return;
+      const committedPoints = store.inpaintStrokes.reduce(
+        (total, stroke) => total + stroke.points.length,
+        0,
+      );
+      if (committedPoints >= 4096) {
+        store.setInpaintError("单次生成最多记录 4096 个笔刷点");
+        return;
+      }
+      const point = sourcePointAt(e.clientX, e.clientY);
+      if (!point) return;
+      e.preventDefault();
+      const pointerId = e.pointerId;
+      activeStrokePointerRef.current = pointerId;
+      canvas.setPointerCapture(pointerId);
+      const stroke: InpaintStroke = {
+        mode: store.inpaintMode,
+        radius: store.inpaintRadius,
+        points: [point],
+      };
+      draftStrokeRef.current = stroke;
+      setDraftStroke(stroke);
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", finish);
+        window.removeEventListener("pointercancel", cancelEvent);
+        canvas.removeEventListener("lostpointercapture", lostCapture);
+        if (canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
+        if (activeStrokePointerRef.current === pointerId) activeStrokePointerRef.current = null;
+        if (cancelActiveStrokeRef.current === cancel) cancelActiveStrokeRef.current = null;
+      };
+      const cancel = () => {
+        draftStrokeRef.current = null;
+        setDraftStroke(null);
+        cleanup();
+      };
+      const move = (event: PointerEvent) => {
+        if (event.pointerId !== pointerId) return;
+        const nextPoint = sourcePointAt(event.clientX, event.clientY);
+        const current = draftStrokeRef.current;
+        if (!nextPoint || !current || committedPoints + current.points.length >= 4096) return;
+        const previous = current.points[current.points.length - 1];
+        if ((nextPoint.x - previous.x) ** 2 + (nextPoint.y - previous.y) ** 2 < 0.25) return;
+        const next = { ...current, points: [...current.points, nextPoint] };
+        draftStrokeRef.current = next;
+        setDraftStroke(next);
+      };
+      const finish = (event: PointerEvent) => {
+        if (event.pointerId !== pointerId) return;
+        const current = draftStrokeRef.current;
+        if (current && current.points.length > 0) useStore.getState().addInpaintStroke(current);
+        draftStrokeRef.current = null;
+        setDraftStroke(null);
+        cleanup();
+      };
+      const cancelEvent = (event: PointerEvent) => {
+        if (event.pointerId === pointerId) cancel();
+      };
+      const lostCapture = (event: PointerEvent) => {
+        if (event.pointerId === pointerId) cancel();
+      };
+      cancelActiveStrokeRef.current = cancel;
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", finish);
+      window.addEventListener("pointercancel", cancelEvent);
+      canvas.addEventListener("lostpointercapture", lostCapture);
+      return;
+    }
+
     canvas.setPointerCapture(e.pointerId);
     let lx = e.clientX;
     let ly = e.clientY;
@@ -225,6 +344,7 @@ export default function App() {
               height={backingH}
               onPointerDown={onCanvasPointerDown}
               onDoubleClick={() => {
+                if (inpaintEnabled) return;
                 setPanPx({ x: 0, y: 0 });
                 useStore.getState().setParam("zoom", 1);
               }}
@@ -234,11 +354,22 @@ export default function App() {
                 width: dispW,
                 height: dispH,
                 transform: `translate(calc(-50% + ${panPx.x}px), calc(-50% + ${panPx.y}px))`,
+                touchAction: inpaintEnabled ? "none" : "auto",
               }}
-              className="absolute cursor-grab rounded shadow-2xl active:cursor-grabbing"
+              className={`absolute rounded shadow-2xl ${
+                inpaintEnabled ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"
+              }`}
             />
           ) : null}
-          {source && ai && rightTab === "beauty" ? (
+          {source && inpaintEnabled ? (
+            <InpaintOverlay
+              dispW={dispW}
+              dispH={dispH}
+              panPx={panPx}
+              strokes={draftStroke ? [...inpaintStrokes, draftStroke] : inpaintStrokes}
+            />
+          ) : null}
+          {source && ai && rightTab === "beauty" && !inpaintEnabled ? (
             <FaceOverlay dispW={dispW} dispH={dispH} panPx={panPx} />
           ) : null}
           {source ? null : (
@@ -348,6 +479,69 @@ export default function App() {
 
       <Filmstrip onSelect={select} onRemove={removePhotoAt} />
     </div>
+  );
+}
+
+/** Source-coordinate repair stroke overlay. */
+function InpaintOverlay({
+  dispW,
+  dispH,
+  panPx,
+  strokes,
+}: {
+  dispW: number;
+  dispH: number;
+  panPx: { x: number; y: number };
+  strokes: InpaintStroke[];
+}) {
+  const source = useStore((state) => state.source);
+  if (!source) return null;
+  const scaleX = dispW / source.width;
+  const scaleY = dispH / source.height;
+  const radiusScale = (scaleX + scaleY) * 0.5;
+  return (
+    <svg
+      viewBox={`0 0 ${dispW} ${dispH}`}
+      className="pointer-events-none absolute overflow-visible"
+      style={{
+        left: "50%",
+        top: "50%",
+        width: dispW,
+        height: dispH,
+        transform: `translate(calc(-50% + ${panPx.x}px), calc(-50% + ${panPx.y}px))`,
+      }}
+    >
+      {strokes.map((stroke, index) => {
+        const points = stroke.points.map((point) => `${point.x * scaleX},${point.y * scaleY}`).join(" ");
+        const color = stroke.mode === "add" ? "rgba(255,62,62,0.48)" : "rgba(255,180,180,0.34)";
+        const width = Math.max(2, stroke.radius * 2 * radiusScale);
+        if (stroke.points.length === 1) {
+          return (
+            <circle
+              key={index}
+              cx={stroke.points[0].x * scaleX}
+              cy={stroke.points[0].y * scaleY}
+              r={width / 2}
+              fill={color}
+              stroke="rgba(255,80,80,0.8)"
+              strokeWidth={1}
+            />
+          );
+        }
+        return (
+          <polyline
+            key={index}
+            points={points}
+            fill="none"
+            stroke={color}
+            strokeWidth={width}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeDasharray={stroke.mode === "erase" ? `${width} ${width * 0.45}` : undefined}
+          />
+        );
+      })}
+    </svg>
   );
 }
 

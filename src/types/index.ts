@@ -168,6 +168,33 @@ export interface AIContext {
   model: string;
 }
 
+export interface InpaintPoint {
+  x: number;
+  y: number;
+}
+
+export interface InpaintStroke {
+  mode: "add" | "erase";
+  radius: number;
+  points: InpaintPoint[];
+}
+
+export interface InpaintRequest {
+  /** Absolute path captured when the operation was started. */
+  photoPath: string;
+  /** Source-image pixel coordinates: x, y, width, height. */
+  roi: [number, number, number, number];
+  strokes: InpaintStroke[];
+}
+
+export interface InpaintSummary {
+  id: string;
+  roi: [number, number, number, number];
+  strokeCount: number;
+  bytes: number;
+  elapsedMs: number;
+}
+
 export interface SelectResult {
   index: number;
   info: SourceInfo;

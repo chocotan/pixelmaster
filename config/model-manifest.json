@@ -159,6 +159,36 @@
         ],
         "notes": "用户已明确允许暂时忽略 license 进行功能调试；正式发布仍由 release-check 阻止。"
       }
+    },
+    {
+      "id": "lama-fp32-512",
+      "filename": "lama_fp32_512.onnx",
+      "task": "512×512 ROI 图像修复",
+      "required": false,
+      "source": {
+        "project": "Carve/LaMa-ONNX",
+        "revision": "c3c0c9e468934d62e79c329e35d82dd09ff8c444",
+        "url": "https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444/lama_fp32.onnx",
+        "upstream": "https://github.com/advimman/lama"
+      },
+      "artifact": {
+        "bytes": 208044816,
+        "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"
+      },
+      "compliance": {
+        "codeLicense": "Apache-2.0",
+        "modelLicense": "Carve 模型卡标注 Apache-2.0；当前仅用于本地研发调试",
+        "trainingData": "LaMa Places Challenge 训练权重，完整数据链待复核",
+        "trainingDataLicense": "development_only 阶段暂不作为功能调试阻塞项",
+        "commercialUse": "blocked",
+        "redistribution": "blocked",
+        "approval": "development_only",
+        "evidenceUrls": [
+          "https://huggingface.co/Carve/LaMa-ONNX",
+          "https://github.com/advimman/lama"
+        ],
+        "notes": "固定 512×512 双输入 image/mask，输出为 0..255 float；异步 ROI 使用，不进入编辑热路径。"
+      }
     }
   ]
 }

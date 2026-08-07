@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub mod body_parser;
+pub mod inpaint;
 pub mod landmark;
 pub mod model_manifest;
 pub mod parser;

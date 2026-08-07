@@ -7,7 +7,7 @@
 //! Usage: cargo run -p pm-engine --release --bin selftest
 
 use anyhow::Result;
-use pm_engine::{AdjustParams, Engine};
+use pm_engine::{AdjustParams, Engine, InpaintPatch};
 
 static mut FAILURES: usize = 0;
 
@@ -71,6 +71,205 @@ fn main() -> Result<()> {
             out[2].2 > 220 && out[2].0 < 60,
             format!("{:?}", out[2]),
         );
+
+        println!("== LaMa patch atlas ==");
+        let (pw, ph) = (128u32, 128u32);
+        let mut source_pixels = Vec::with_capacity((pw * ph * 8) as usize);
+        for y in 0..ph {
+            for x in 0..pw {
+                for value in [x as f32 / 127.0, y as f32 / 127.0, 0.2, 1.0] {
+                    source_pixels.extend_from_slice(&half::f16::from_f32(value).to_le_bytes());
+                }
+            }
+        }
+        engine.load_source_pixels(pw, ph, &source_pixels);
+        let patch_base = engine.render_rgba(pw, ph, &d).unwrap();
+        engine.set_inpaint_patches(&[]).unwrap();
+        let patch_empty = engine.render_rgba(pw, ph, &d).unwrap();
+        check(
+            "empty inpaint patch set is identity",
+            patch_empty.rgba == patch_base.rgba,
+            "empty atlas changed pixels".into(),
+        );
+        let readback_roi = engine.read_source_roi_rgb8(7, 9, 13, 11).unwrap();
+        let expected_red = (7.0f32 / 127.0 * 255.0).round() as i32;
+        check(
+            "source ROI readback handles padded rows",
+            readback_roi.dimensions() == (13, 11)
+                && (readback_roi.get_pixel(0, 0)[0] as i32 - expected_red).abs() <= 1,
+            format!("pixel {:?}", readback_roi.get_pixel(0, 0).0),
+        );
+        let solid_patch = |rect: [u32; 4], color: [u8; 3]| InpaintPatch {
+            rect,
+            rgba: (0..rect[2] * rect[3])
+                .flat_map(|_| [color[0], color[1], color[2], 255])
+                .collect(),
+        };
+        let red_patch = solid_patch([32, 32, 48, 48], [255, 0, 0]);
+        engine
+            .set_inpaint_patches(std::slice::from_ref(&red_patch))
+            .unwrap();
+        let patched = engine.render_rgba(pw, ph, &d).unwrap();
+        let pixel = |frame: &pm_engine::Frame, x: u32, y: u32| {
+            let index = ((y * pw + x) * 4) as usize;
+            [
+                frame.rgba[index],
+                frame.rgba[index + 1],
+                frame.rgba[index + 2],
+            ]
+        };
+        check(
+            "single inpaint patch only changes its ROI",
+            pixel(&patched, 45, 45)[0] > 245
+                && pixel(&patched, 45, 45)[1] < 5
+                && pixel(&patched, 8, 8) == pixel(&patch_base, 8, 8),
+            format!(
+                "inside {:?}, outside {:?}",
+                pixel(&patched, 45, 45),
+                pixel(&patched, 8, 8)
+            ),
+        );
+        let rejected_patch = InpaintPatch {
+            rect: [0, 0, 4, 4],
+            rgba: vec![0; 3],
+        };
+        let rejected = engine.set_inpaint_patches(&[rejected_patch]);
+        let after_rejected = engine.render_rgba(pw, ph, &d).unwrap();
+        check(
+            "invalid inpaint upload preserves previous atlas",
+            rejected.is_err() && after_rejected.rgba == patched.rgba,
+            "invalid update replaced the active atlas".into(),
+        );
+
+        let masked_rect = [8, 12, 32, 20];
+        let mut masked_rgba = vec![0u8; (masked_rect[2] * masked_rect[3] * 4) as usize];
+        for y in 0..masked_rect[3] {
+            for x in 0..masked_rect[2] {
+                let index = ((y * masked_rect[2] + x) * 4) as usize;
+                masked_rgba[index..index + 3].copy_from_slice(&[255, 0, 255]);
+                if (10..22).contains(&x) && (5..15).contains(&y) {
+                    masked_rgba[index + 3] = 255;
+                }
+            }
+        }
+        engine
+            .set_inpaint_patches(&[InpaintPatch {
+                rect: masked_rect,
+                rgba: masked_rgba,
+            }])
+            .unwrap();
+        let masked_frame = engine.render_rgba(pw, ph, &d).unwrap();
+        let mut outside_mask_identical = true;
+        let mut changed_inside_mask = 0usize;
+        for y in 0..ph {
+            for x in 0..pw {
+                let local_x = x as i32 - masked_rect[0] as i32;
+                let local_y = y as i32 - masked_rect[1] as i32;
+                let inside_mask = (10..22).contains(&local_x) && (5..15).contains(&local_y);
+                let index = ((y * pw + x) * 4) as usize;
+                let same = masked_frame.rgba[index..index + 4] == patch_base.rgba[index..index + 4];
+                if inside_mask {
+                    changed_inside_mask += usize::from(!same);
+                } else {
+                    outside_mask_identical &= same;
+                }
+            }
+        }
+        check(
+            "transparent inpaint pixels and ROI exterior are exact identity",
+            outside_mask_identical && changed_inside_mask == 120,
+            format!("outside={outside_mask_identical}, inside changed={changed_inside_mask}/120"),
+        );
+        engine.set_inpaint_patches(&[]).unwrap();
+        let cleared_patch = engine.render_rgba(pw, ph, &d).unwrap();
+        check(
+            "clearing non-empty inpaint atlas restores full-frame identity",
+            cleared_patch.rgba == patch_base.rgba,
+            "cleared atlas changed full frame".into(),
+        );
+
+        let midtone_patch = solid_patch([80, 32, 16, 16], [64, 128, 192]);
+        engine.set_inpaint_patches(&[midtone_patch]).unwrap();
+        let midtone = engine.render_rgba(pw, ph, &d).unwrap();
+        let midtone_pixel = pixel(&midtone, 86, 38);
+        check(
+            "inpaint atlas preserves display-sRGB midtones",
+            midtone_pixel
+                .iter()
+                .zip([64u8, 128, 192])
+                .all(|(actual, expected)| (*actual as i32 - expected as i32).abs() <= 2),
+            format!("midtone {:?}", midtone_pixel),
+        );
+        let green_patch = solid_patch([48, 48, 48, 48], [0, 255, 0]);
+        engine
+            .set_inpaint_patches(&[red_patch.clone(), green_patch])
+            .unwrap();
+        let overlap = engine.render_rgba(pw, ph, &d).unwrap();
+        check(
+            "later overlapping inpaint patch wins",
+            pixel(&overlap, 56, 56)[1] > 245
+                && pixel(&overlap, 56, 56)[0] < 5
+                && pixel(&overlap, 40, 40)[0] > 245,
+            format!(
+                "overlap {:?}, first {:?}",
+                pixel(&overlap, 56, 56),
+                pixel(&overlap, 40, 40)
+            ),
+        );
+        let blue_patch = solid_patch([54, 54, 12, 20], [0, 0, 255]);
+        engine.set_inpaint_patches(&[blue_patch]).unwrap();
+        let mut warp_face = [0.0f32; 32];
+        warp_face[0..4].copy_from_slice(&[0.1, 0.1, 0.9, 0.9]);
+        engine.set_faces(&[warp_face]);
+        engine.set_mask(pw, ph, &vec![255u8; (pw * ph * 4) as usize]);
+        let mut patch_anchor = [[0.0f32; 4]; 64];
+        patch_anchor[0] = [0.46, 0.5, 0.52, 0.5];
+        engine.set_anchors(&[patch_anchor]);
+        let warped_patch = engine.render_rgba(pw, ph, &d).unwrap();
+        check(
+            "inpaint patch follows inverse-warp source coordinates",
+            pixel(&warped_patch, 67, 64)[2] > 220,
+            format!("target {:?}", pixel(&warped_patch, 67, 64)),
+        );
+        engine.set_inpaint_patches(&[]).unwrap();
+        engine.set_anchors(&[]);
+        engine.set_faces(&[]);
+        engine.set_mask(1, 1, &[0, 0, 0, 0]);
+
+        let mut checker_source = Vec::with_capacity((pw * ph * 8) as usize);
+        for y in 0..ph {
+            for x in 0..pw {
+                let value = if (x + y) % 2 == 0 { 0.08 } else { 0.92 };
+                for channel in [value, value, value, 1.0] {
+                    checker_source.extend_from_slice(&half::f16::from_f32(channel).to_le_bytes());
+                }
+            }
+        }
+        engine.load_source_pixels(pw, ph, &checker_source);
+        engine
+            .set_inpaint_patches(&[solid_patch([32, 32, 64, 64], [128, 128, 128])])
+            .unwrap();
+        let sharpened_repair = engine
+            .render_rgba(
+                pw,
+                ph,
+                &AdjustParams {
+                    sharpen: 100.0,
+                    ..d
+                },
+            )
+            .unwrap();
+        let repair_a = pixel(&sharpened_repair, 60, 60);
+        let repair_b = pixel(&sharpened_repair, 61, 60);
+        check(
+            "sharpen does not reintroduce pre-inpaint source detail",
+            repair_a
+                .iter()
+                .chain(repair_b.iter())
+                .all(|value| (*value as i32 - 128).abs() <= 3),
+            format!("adjacent repaired pixels {repair_a:?} {repair_b:?}"),
+        );
+        engine.set_inpaint_patches(&[]).unwrap();
 
         println!("== white balance direction (Lightroom semantics) ==");
         let cool = probe(

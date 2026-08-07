@@ -3,6 +3,8 @@ import { defaultParams } from "../types";
 import type {
   AIContext,
   CurvePoints,
+  InpaintStroke,
+  InpaintSummary,
   PhotoMeta,
   RenderParams,
   SourceInfo,
@@ -48,6 +50,14 @@ interface State {
   ai: AIContext | null;
   /** -1 = 所有人（像素蛋糕语义）；>=0 单人 */
   activeFace: number;
+  inpaintEnabled: boolean;
+  inpaintRadius: number;
+  inpaintMode: "add" | "erase";
+  inpaintStrokes: InpaintStroke[];
+  inpaintBusy: boolean;
+  inpaintError: string;
+  inpaintAssets: InpaintSummary[];
+  renderRevision: number;
   view: "home" | "editor";
   projectPath: string | null;
   projectName: string;
@@ -82,6 +92,15 @@ interface State {
   setRightTab: (t: "develop" | "beauty") => void;
   setAI: (ai: AIContext | null) => void;
   setActiveFace: (i: number) => void;
+  setInpaintEnabled: (enabled: boolean) => void;
+  setInpaintRadius: (radius: number) => void;
+  setInpaintMode: (mode: "add" | "erase") => void;
+  addInpaintStroke: (stroke: InpaintStroke) => void;
+  clearInpaintStrokes: () => void;
+  setInpaintBusy: (busy: boolean) => void;
+  setInpaintError: (error: string) => void;
+  setInpaintAssets: (assets: InpaintSummary[]) => void;
+  bumpRenderRevision: () => void;
 
   undo: () => Promise<void>;
   redo: () => Promise<void>;
@@ -139,7 +158,10 @@ export const useStore = create<State>((set, get) => {
     const curvesChanged = JSON.stringify(snap.curves) !== JSON.stringify(get().curves);
     set({ params: cloneParams(snap.params), curves: cloneCurves(snap.curves) });
     if (curvesChanged) {
-      for (let ch = 0; ch < 4; ch++) await pushCurve(ch, snap.curves[ch]);
+      const current = get();
+      const photoPath = current.photos[current.currentIndex]?.path;
+      if (!photoPath) return;
+      for (let ch = 0; ch < 4; ch++) await pushCurve(ch, snap.curves[ch], photoPath);
     }
   };
 
@@ -160,6 +182,14 @@ export const useStore = create<State>((set, get) => {
     rightTab: "develop",
     ai: null,
     activeFace: -1,
+    inpaintEnabled: false,
+    inpaintRadius: 24,
+    inpaintMode: "add",
+    inpaintStrokes: [],
+    inpaintBusy: false,
+    inpaintError: "",
+    inpaintAssets: [],
+    renderRevision: 0,
     view: "home",
     projectPath: null,
     projectName: "",
@@ -190,7 +220,13 @@ export const useStore = create<State>((set, get) => {
       });
     },
     setActiveCurveChannel: (activeCurveChannel) => set({ activeCurveChannel }),
-    setSource: (source) => set({ source }),
+    setSource: (source) =>
+      set({
+        source,
+        inpaintStrokes: [],
+        inpaintError: "",
+        inpaintAssets: [],
+      }),
     setLoading: (loading) => set({ loading }),
     setPerf: (fps, frameMs) => set({ fps, frameMs }),
     setHistogram: (histogram) => set({ histogram }),
@@ -231,6 +267,17 @@ export const useStore = create<State>((set, get) => {
     setRightTab: (rightTab) => set({ rightTab }),
     setAI: (ai) => set({ ai, activeFace: -1 }),
     setActiveFace: (activeFace) => set({ activeFace }),
+    setInpaintEnabled: (inpaintEnabled) => set({ inpaintEnabled, inpaintError: "" }),
+    setInpaintRadius: (inpaintRadius) =>
+      set({ inpaintRadius: Math.min(256, Math.max(1, inpaintRadius)) }),
+    setInpaintMode: (inpaintMode) => set({ inpaintMode }),
+    addInpaintStroke: (stroke) =>
+      set((state) => ({ inpaintStrokes: [...state.inpaintStrokes, stroke] })),
+    clearInpaintStrokes: () => set({ inpaintStrokes: [], inpaintError: "" }),
+    setInpaintBusy: (inpaintBusy) => set({ inpaintBusy }),
+    setInpaintError: (inpaintError) => set({ inpaintError }),
+    setInpaintAssets: (inpaintAssets) => set({ inpaintAssets }),
+    bumpRenderRevision: () => set((state) => ({ renderRevision: state.renderRevision + 1 })),
 
     undo: async () => {
       const s = get();

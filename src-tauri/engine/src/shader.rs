@@ -241,6 +241,12 @@ struct FaceData {
 @group(0) @binding(7) var mask_tex: texture_2d<f32>; // semantic mask (R=skin G=teeth B=eyes A=lips/hair)
 @group(0) @binding(9) var body_mask_tex: texture_2d<f32>; // legacy union in R or four person slots in RGBA
 @group(0) @binding(10) var warp_field_tex: texture_2d<f32>; // cached source-uv offset, confidence, valid
+struct InpaintPatchData {
+    source_rect: vec4f, // source uv: x, y, width, height
+    atlas_rect: vec4f,  // atlas uv: x, y, width, height
+};
+@group(0) @binding(11) var<storage, read> inpaint_patches: array<InpaintPatchData, 16>;
+@group(0) @binding(12) var inpaint_atlas: texture_2d<f32>; // display-encoded sRGB bytes, matching source texture
 
 struct VsOut {
     @builtin(position) pos: vec4f,
@@ -403,6 +409,26 @@ fn bilateral_skin(uv: vec2f, center: vec3f, face_w: f32) -> vec3f {
     return sum / max(wsum, 1e-5);
 }
 
+fn apply_inpaint(source_uv: vec2f, base: vec3f) -> vec4f {
+    var color = base;
+    var coverage = 0.0;
+    let atlas_size = vec2f(textureDimensions(inpaint_atlas, 0));
+    let half_texel = 0.5 / max(atlas_size, vec2f(1.0));
+    for (var i = 0u; i < 16u; i = i + 1u) {
+        let repair_meta = inpaint_patches[i];
+        if (repair_meta.source_rect.z <= 0.0 || repair_meta.source_rect.w <= 0.0) { continue; }
+        let local = (source_uv - repair_meta.source_rect.xy) / repair_meta.source_rect.zw;
+        if (local.x < 0.0 || local.x > 1.0 || local.y < 0.0 || local.y > 1.0) { continue; }
+        let atlas_min = repair_meta.atlas_rect.xy + half_texel;
+        let atlas_max = repair_meta.atlas_rect.xy + repair_meta.atlas_rect.zw - half_texel;
+        let atlas_uv = clamp(repair_meta.atlas_rect.xy + local * repair_meta.atlas_rect.zw, atlas_min, atlas_max);
+        let repaired = textureSampleLevel(inpaint_atlas, src_sampler, atlas_uv, 0.0);
+        color = mix(color, repaired.rgb, repaired.a);
+        coverage = mix(coverage, 1.0, repaired.a);
+    }
+    return vec4f(color, coverage);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     let uv0 = transform_uv(in.uv);
@@ -443,8 +469,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 
     // noise reduction: prefilter toward blur (before tone ops)
     let nr = clamp(params.b4.y / 100.0, 0.0, 1.0) * 0.7;
-    let detail_keep = src_c - blur_c;
+    let source_detail = src_c - blur_c;
     src_c = mix(src_c, blur_c, nr);
+    // LaMa assets are source-coordinate overlays and therefore follow the same
+    // inverse warp as the source. Composite before all color/tone adjustments.
+    // Original-source unsharp detail is suppressed by repair alpha so removed
+    // objects and blemishes cannot be reintroduced later in the pipeline.
+    let inpainted = apply_inpaint(uv, src_c);
+    src_c = inpainted.rgb;
+    let detail_keep = source_detail * (1.0 - inpainted.a);
 
     var c = src_c;
 

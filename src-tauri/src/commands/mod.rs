@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tauri::State;
 
-use crate::{AppState, RuntimeMasks};
+use crate::{AppState, RuntimeInpaintAsset, RuntimeInpaintAssets, RuntimeMasks};
 
 pub type RenderRequest = pm_engine::AdjustParams;
 
@@ -614,6 +614,557 @@ fn cache_runtime_masks(state: &AppState, path: String, masks: RuntimeMasks) {
     }
 }
 
+const INPAINT_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InpaintStrokeMode {
+    Add,
+    Erase,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InpaintPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InpaintStroke {
+    pub mode: InpaintStrokeMode,
+    pub radius: f32,
+    pub points: Vec<InpaintPoint>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InpaintRequest {
+    /// Absolute photo path captured by the frontend when the operation starts.
+    pub photo_path: String,
+    /// Source-image pixel coordinates: x, y, width, height.
+    pub roi: [u32; 4],
+    pub strokes: Vec<InpaintStroke>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InpaintSummary {
+    pub id: String,
+    pub roi: [u32; 4],
+    pub stroke_count: usize,
+    pub bytes: usize,
+    pub elapsed_ms: u64,
+}
+
+fn validate_inpaint_request(
+    request: &InpaintRequest,
+    source_width: u32,
+    source_height: u32,
+) -> Result<(), String> {
+    let [x, y, width, height] = request.roi;
+    if !(32..=1024).contains(&width) || !(32..=1024).contains(&height) {
+        return Err("修复 ROI 宽高必须在 32..1024 像素".into());
+    }
+    if x > source_width
+        || y > source_height
+        || width > source_width - x
+        || height > source_height - y
+    {
+        return Err("修复 ROI 超出源图边界".into());
+    }
+    if request.strokes.is_empty() {
+        return Err("没有修复笔刷".into());
+    }
+    let point_count = request
+        .strokes
+        .iter()
+        .map(|stroke| stroke.points.len())
+        .sum::<usize>();
+    if point_count == 0 || point_count > 4096 {
+        return Err("笔刷点数量必须在 1..4096".into());
+    }
+    let x2 = (x + width) as f32;
+    let y2 = (y + height) as f32;
+    for stroke in &request.strokes {
+        if !(1.0..=256.0).contains(&stroke.radius) || !stroke.radius.is_finite() {
+            return Err("笔刷半径必须在 1..256 源图像素".into());
+        }
+        if stroke.points.is_empty() {
+            return Err("笔刷轨迹不能为空".into());
+        }
+        for point in &stroke.points {
+            if !point.x.is_finite()
+                || !point.y.is_finite()
+                || point.x < x as f32
+                || point.x > x2
+                || point.y < y as f32
+                || point.y > y2
+            {
+                return Err("笔刷点超出 ROI".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rasterize_inpaint_mask(request: &InpaintRequest) -> image::GrayImage {
+    let [roi_x, roi_y, width, height] = request.roi;
+    let mut mask = image::GrayImage::from_pixel(width, height, image::Luma([0]));
+    for stroke in &request.strokes {
+        let value = match stroke.mode {
+            InpaintStrokeMode::Add => 255,
+            InpaintStrokeMode::Erase => 0,
+        };
+        for segment in stroke.points.windows(2) {
+            let start = segment[0];
+            let end = segment[1];
+            let distance = (end.x - start.x).hypot(end.y - start.y);
+            let steps = (distance / (stroke.radius * 0.35).max(1.0)).ceil().max(1.0) as usize;
+            for step in 0..=steps {
+                let t = step as f32 / steps as f32;
+                draw_mask_circle(
+                    &mut mask,
+                    start.x + (end.x - start.x) * t - roi_x as f32,
+                    start.y + (end.y - start.y) * t - roi_y as f32,
+                    stroke.radius,
+                    value,
+                );
+            }
+        }
+        if stroke.points.len() == 1 {
+            let point = stroke.points[0];
+            draw_mask_circle(
+                &mut mask,
+                point.x - roi_x as f32,
+                point.y - roi_y as f32,
+                stroke.radius,
+                value,
+            );
+        }
+    }
+    mask
+}
+
+fn draw_mask_circle(
+    mask: &mut image::GrayImage,
+    center_x: f32,
+    center_y: f32,
+    radius: f32,
+    value: u8,
+) {
+    let x0 = (center_x - radius).floor().max(0.0) as u32;
+    let y0 = (center_y - radius).floor().max(0.0) as u32;
+    let x1 = (center_x + radius).ceil().min(mask.width() as f32 - 1.0) as u32;
+    let y1 = (center_y + radius).ceil().min(mask.height() as f32 - 1.0) as u32;
+    let radius_squared = radius * radius;
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = x as f32 + 0.5 - center_x;
+            let dy = y as f32 + 0.5 - center_y;
+            if dx * dx + dy * dy <= radius_squared {
+                mask.put_pixel(x, y, image::Luma([value]));
+            }
+        }
+    }
+}
+
+fn inpaint_summary(asset: &RuntimeInpaintAsset, elapsed_ms: u64) -> InpaintSummary {
+    InpaintSummary {
+        id: asset.id.clone(),
+        roi: asset.rect,
+        stroke_count: asset.stroke_count,
+        bytes: asset.rgba.len(),
+        elapsed_ms,
+    }
+}
+
+fn inpaint_assets_bytes(assets: &RuntimeInpaintAssets) -> usize {
+    assets.assets.iter().map(|asset| asset.rgba.len()).sum()
+}
+
+fn cached_inpaint_assets_in(
+    cache: &mut std::collections::VecDeque<(String, Arc<RuntimeInpaintAssets>)>,
+    path: &str,
+) -> Option<Arc<RuntimeInpaintAssets>> {
+    let position = cache.iter().position(|(key, _)| key == path)?;
+    let entry = cache.remove(position)?;
+    let assets = entry.1.clone();
+    cache.push_back(entry);
+    Some(assets)
+}
+
+fn cached_inpaint_assets(state: &AppState, path: &str) -> Option<Arc<RuntimeInpaintAssets>> {
+    cached_inpaint_assets_in(&mut state.inpaint_cache.lock().unwrap(), path)
+}
+
+fn upload_inpaint_assets(
+    engine: &pm_engine::Engine,
+    assets: &RuntimeInpaintAssets,
+) -> Result<(), String> {
+    let patches: Vec<_> = assets
+        .assets
+        .iter()
+        .map(|asset| pm_engine::InpaintPatch {
+            rect: asset.rect,
+            rgba: asset.rgba.clone(),
+        })
+        .collect();
+    engine
+        .set_inpaint_patches(&patches)
+        .map_err(|error| format!("上传修复 atlas 失败: {error}"))
+}
+
+fn inpaint_assets_fit_atlas(assets: &RuntimeInpaintAssets) -> bool {
+    let (mut cursor_x, mut cursor_y, mut row_height) = (0u32, 0u32, 0u32);
+    for asset in &assets.assets {
+        let width = asset.rect[2];
+        let height = asset.rect[3];
+        if width > 2048 || height > 2048 {
+            return false;
+        }
+        if cursor_x + width > 2048 {
+            cursor_x = 0;
+            cursor_y += row_height;
+            row_height = 0;
+        }
+        if cursor_y + height > 2048 {
+            return false;
+        }
+        cursor_x += width;
+        row_height = row_height.max(height);
+    }
+    true
+}
+
+fn cache_inpaint_asset_in(
+    cache: &mut std::collections::VecDeque<(String, Arc<RuntimeInpaintAssets>)>,
+    path: String,
+    asset: RuntimeInpaintAsset,
+    budget_bytes: usize,
+) -> Result<Arc<RuntimeInpaintAssets>, String> {
+    let previous = cache
+        .iter()
+        .position(|(key, _)| key == &path)
+        .and_then(|position| cache.remove(position));
+    let mut assets = previous
+        .as_ref()
+        .map(|(_, assets)| (**assets).clone())
+        .unwrap_or_default();
+    if assets.assets.len() >= 16 {
+        assets.assets.remove(0);
+    }
+    assets.assets.push(asset);
+    if !inpaint_assets_fit_atlas(&assets) {
+        if let Some(previous) = previous {
+            cache.push_back(previous);
+        }
+        return Err("修复 atlas 已满，请清除部分旧修复后重试".into());
+    }
+    let assets = Arc::new(assets);
+    cache.push_back((path, assets.clone()));
+    while cache.len() > 1
+        && cache
+            .iter()
+            .map(|(_, assets)| inpaint_assets_bytes(assets))
+            .sum::<usize>()
+            > budget_bytes
+    {
+        cache.pop_front();
+    }
+    Ok(assets)
+}
+
+fn cache_inpaint_asset(
+    state: &AppState,
+    path: String,
+    asset: RuntimeInpaintAsset,
+) -> Result<Arc<RuntimeInpaintAssets>, String> {
+    cache_inpaint_asset_in(
+        &mut state.inpaint_cache.lock().unwrap(),
+        path,
+        asset,
+        INPAINT_CACHE_BUDGET_BYTES,
+    )
+}
+
+fn current_photo_path(state: &AppState) -> Option<String> {
+    let library = state.library.lock().unwrap();
+    let index = library.current?;
+    library.entries.get(index).map(|entry| entry.path.clone())
+}
+
+fn ensure_current_photo(state: &AppState, photo_path: &str) -> Result<(), String> {
+    match current_photo_path(state) {
+        Some(current) if current == photo_path => Ok(()),
+        Some(_) => Err("照片已切换，请在当前照片上重试".into()),
+        None => Err("当前没有照片".into()),
+    }
+}
+
+fn get_lama(
+    cache: &Arc<Mutex<Option<Arc<Mutex<pm_ai::inpaint::LamaInpaint>>>>>,
+) -> Result<Arc<Mutex<pm_ai::inpaint::LamaInpaint>>, String> {
+    let mut guard = cache.lock().unwrap();
+    if let Some(model) = guard.as_ref() {
+        return Ok(model.clone());
+    }
+    let path = model_path("lama_fp32_512.onnx")
+        .ok_or("LaMa 模型缺失或校验失败，请运行 pnpm models:verify")?;
+    let model = pm_ai::inpaint::LamaInpaint::new(&path)
+        .map_err(|error| format!("加载 LaMa 模型失败: {error}"))?;
+    let model = Arc::new(Mutex::new(model));
+    *guard = Some(model.clone());
+    Ok(model)
+}
+
+#[tauri::command]
+pub async fn inpaint_prepare(
+    request: InpaintRequest,
+    state: State<'_, AppState>,
+) -> Result<InpaintSummary, String> {
+    let _inpaint_guard = state.inpaint_lock.lock().await;
+    let requested_photo_path = request.photo_path.clone();
+    let (photo_path, source_image) = {
+        let _selection_guard = state.selection_lock.lock().await;
+        ensure_current_photo(&state, &requested_photo_path)?;
+        let (source_width, source_height) = state.engine.source_size().ok_or("源图未加载")?;
+        validate_inpaint_request(&request, source_width, source_height)?;
+        let [x, y, width, height] = request.roi;
+        let source_image = state
+            .engine
+            .read_source_roi_rgb8(x, y, width, height)
+            .map_err(|error| format!("读取源图 ROI 失败: {error}"))?;
+        (requested_photo_path, source_image)
+    };
+    let mask = rasterize_inpaint_mask(&request);
+    if !mask.pixels().any(|pixel| pixel[0] > 0) {
+        return Err("擦除后修复蒙版为空".into());
+    }
+    let lama_cache = state.lama.clone();
+    let started = std::time::Instant::now();
+    let rgba = tauri::async_runtime::spawn_blocking(move || {
+        let lama = get_lama(&lama_cache)?;
+        let patch = lama
+            .lock()
+            .unwrap()
+            .infer(&source_image, &mask)
+            .map_err(|error| format!("LaMa 推理失败: {error}"))?;
+        Ok::<Vec<u8>, String>(patch.into_raw())
+    })
+    .await
+    .map_err(|error| format!("LaMa task failed: {error}"))??;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let id = format!(
+        "repair-{}",
+        state
+            .inpaint_sequence
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let asset = RuntimeInpaintAsset {
+        id: id.clone(),
+        rect: request.roi,
+        stroke_count: request.strokes.len(),
+        rgba,
+    };
+    let summary = inpaint_summary(&asset, elapsed_ms);
+    let assets = cache_inpaint_asset(&state, photo_path.clone(), asset)?;
+    {
+        let _selection_guard = state.selection_lock.lock().await;
+        if current_photo_path(&state).as_deref() == Some(photo_path.as_str()) {
+            upload_inpaint_assets(&state.engine, &assets)?;
+        }
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn inpaint_list(
+    photo_path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<InpaintSummary>, String> {
+    ensure_current_photo(&state, &photo_path)?;
+    Ok(cached_inpaint_assets(&state, &photo_path)
+        .map(|assets| {
+            assets
+                .assets
+                .iter()
+                .map(|asset| inpaint_summary(asset, 0))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn inpaint_remove(
+    photo_path: String,
+    id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<InpaintSummary>, String> {
+    let _inpaint_guard = state.inpaint_lock.lock().await;
+    let _selection_guard = state.selection_lock.lock().await;
+    ensure_current_photo(&state, &photo_path)?;
+    let assets = {
+        let mut cache = state.inpaint_cache.lock().unwrap();
+        let position = cache.iter().position(|(key, _)| key == &photo_path);
+        let mut assets = position
+            .and_then(|position| cache.remove(position))
+            .map(|(_, assets)| (*assets).clone())
+            .unwrap_or_default();
+        assets.assets.retain(|asset| asset.id != id);
+        let assets = Arc::new(assets);
+        cache.push_back((photo_path, assets.clone()));
+        assets
+    };
+    upload_inpaint_assets(&state.engine, &assets)?;
+    Ok(assets
+        .assets
+        .iter()
+        .map(|asset| inpaint_summary(asset, 0))
+        .collect())
+}
+
+#[tauri::command]
+pub async fn inpaint_clear(photo_path: String, state: State<'_, AppState>) -> Result<(), String> {
+    let _inpaint_guard = state.inpaint_lock.lock().await;
+    let _selection_guard = state.selection_lock.lock().await;
+    ensure_current_photo(&state, &photo_path)?;
+    state
+        .inpaint_cache
+        .lock()
+        .unwrap()
+        .retain(|(key, _)| key != &photo_path);
+    state
+        .engine
+        .set_inpaint_patches(&[])
+        .map_err(|error| format!("清空修复 atlas 失败: {error}"))
+}
+
+#[cfg(test)]
+mod inpaint_request_tests {
+    use super::*;
+
+    #[test]
+    fn rasterizer_respects_add_then_erase_order() {
+        let request = InpaintRequest {
+            photo_path: "/tmp/a.jpg".into(),
+            roi: [100, 200, 32, 32],
+            strokes: vec![
+                InpaintStroke {
+                    mode: InpaintStrokeMode::Add,
+                    radius: 6.0,
+                    points: vec![
+                        InpaintPoint { x: 108.0, y: 216.0 },
+                        InpaintPoint { x: 124.0, y: 216.0 },
+                    ],
+                },
+                InpaintStroke {
+                    mode: InpaintStrokeMode::Erase,
+                    radius: 2.0,
+                    points: vec![InpaintPoint { x: 116.0, y: 216.0 }],
+                },
+            ],
+        };
+        validate_inpaint_request(&request, 1000, 1000).unwrap();
+        let mask = rasterize_inpaint_mask(&request);
+        assert_eq!(mask.get_pixel(16, 16)[0], 0);
+        assert_eq!(mask.get_pixel(8, 16)[0], 255);
+        assert_eq!(mask.get_pixel(24, 16)[0], 255);
+        assert_eq!(mask.get_pixel(0, 0)[0], 0);
+    }
+
+    #[test]
+    fn atlas_budget_rejects_unrenderable_asset_set() {
+        let asset = |id: &str| RuntimeInpaintAsset {
+            id: id.into(),
+            rect: [0, 0, 1024, 1024],
+            stroke_count: 1,
+            rgba: Vec::new(),
+        };
+        let four = RuntimeInpaintAssets {
+            assets: (0..4).map(|index| asset(&index.to_string())).collect(),
+        };
+        let five = RuntimeInpaintAssets {
+            assets: (0..5).map(|index| asset(&index.to_string())).collect(),
+        };
+        assert!(inpaint_assets_fit_atlas(&four));
+        assert!(!inpaint_assets_fit_atlas(&five));
+    }
+
+    #[test]
+    fn runtime_cache_enforces_budget_mru_and_per_photo_limit() {
+        let asset = |id: usize, size: u32| RuntimeInpaintAsset {
+            id: format!("repair-{id}"),
+            rect: [0, 0, size, size],
+            stroke_count: 1,
+            rgba: vec![id as u8; (size * size * 4) as usize],
+        };
+        let mut cache = std::collections::VecDeque::new();
+        cache_inpaint_asset_in(&mut cache, "a".into(), asset(1, 4), 128).unwrap();
+        cache_inpaint_asset_in(&mut cache, "b".into(), asset(2, 4), 128).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(cached_inpaint_assets_in(&mut cache, "a").is_some());
+        assert_eq!(cache.back().unwrap().0, "a");
+
+        cache_inpaint_asset_in(&mut cache, "c".into(), asset(3, 4), 128).unwrap();
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.front().unwrap().0, "a");
+        assert_eq!(cache.back().unwrap().0, "c");
+
+        for id in 4..=20 {
+            cache_inpaint_asset_in(&mut cache, "c".into(), asset(id, 4), usize::MAX).unwrap();
+        }
+        let current = cached_inpaint_assets_in(&mut cache, "c").unwrap();
+        assert_eq!(current.assets.len(), 16);
+        assert_eq!(current.assets.first().unwrap().id, "repair-5");
+        assert_eq!(current.assets.last().unwrap().id, "repair-20");
+    }
+
+    #[test]
+    fn runtime_cache_restores_previous_assets_when_atlas_is_full() {
+        let mut cache = std::collections::VecDeque::new();
+        for id in 0..4 {
+            let asset = RuntimeInpaintAsset {
+                id: format!("repair-{id}"),
+                rect: [0, 0, 1024, 1024],
+                stroke_count: 1,
+                rgba: vec![0; 1024 * 1024 * 4],
+            };
+            cache_inpaint_asset_in(&mut cache, "a".into(), asset, usize::MAX).unwrap();
+        }
+        let rejected = RuntimeInpaintAsset {
+            id: "repair-4".into(),
+            rect: [0, 0, 1024, 1024],
+            stroke_count: 1,
+            rgba: vec![0; 1024 * 1024 * 4],
+        };
+        assert!(cache_inpaint_asset_in(&mut cache, "a".into(), rejected, usize::MAX).is_err());
+        let restored = cached_inpaint_assets_in(&mut cache, "a").unwrap();
+        assert_eq!(restored.assets.len(), 4);
+        assert_eq!(restored.assets.last().unwrap().id, "repair-3");
+    }
+
+    #[test]
+    fn validation_rejects_out_of_bounds_and_excess_points() {
+        let mut request = InpaintRequest {
+            photo_path: "/tmp/a.jpg".into(),
+            roi: [0, 0, 32, 32],
+            strokes: vec![InpaintStroke {
+                mode: InpaintStrokeMode::Add,
+                radius: 5.0,
+                points: vec![InpaintPoint { x: 16.0, y: 16.0 }],
+            }],
+        };
+        assert!(validate_inpaint_request(&request, 32, 32).is_ok());
+        request.strokes[0].points = vec![InpaintPoint { x: 16.0, y: 16.0 }; 4097];
+        assert!(validate_inpaint_request(&request, 32, 32).is_err());
+        request.roi = [16, 16, 32, 32];
+        request.strokes[0].points.truncate(1);
+        assert!(validate_inpaint_request(&request, 32, 32).is_err());
+    }
+}
+
 /// Import photos into the library (deduped by path). Does not decode —
 /// decoding happens lazily on select_photo.
 #[tauri::command]
@@ -686,6 +1237,9 @@ pub async fn select_photo(
     state.engine.set_faces(&[]);
     state.engine.set_mask(1, 1, &[0, 0, 0, 0]);
     state.engine.set_body_mask(1, 1, &[0]);
+    if let Some(assets) = cached_inpaint_assets(&state, &cache_key) {
+        upload_inpaint_assets(&state.engine, &assets)?;
+    }
     for ch in 0..4u8 {
         state.engine.set_curve_points(ch, &curves[ch as usize]);
     }
@@ -773,7 +1327,13 @@ fn sync_params(state: &AppState, params: &pm_engine::AdjustParams) {
 
 /// Switch tone curve preset: "linear" | "s" | "fade"
 #[tauri::command]
-pub fn set_curve(preset: String, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn set_curve(
+    preset: String,
+    photo_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    ensure_current_photo(&state, &photo_path)?;
     state
         .engine
         .set_curve(pm_engine::CurvePreset::from_str(&preset));
@@ -782,11 +1342,14 @@ pub fn set_curve(preset: String, state: State<'_, AppState>) -> Result<(), Strin
 
 /// Upload custom tone-curve control points for one channel (0=master,1=R,2=G,3=B).
 #[tauri::command]
-pub fn set_curve_points(
+pub async fn set_curve_points(
     channel: u8,
     points: Vec<(f32, f32)>,
+    photo_path: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    ensure_current_photo(&state, &photo_path)?;
     state.engine.set_curve_points(channel, &points);
     let mut lib = state.library.lock().unwrap();
     if let Some(i) = lib.current {
@@ -830,12 +1393,16 @@ pub fn startup_save() -> Option<String> {
 /// Render one adjusted frame. Returns JPEG bytes via Tauri's binary IPC
 /// channel (no JSON serialization of pixel data).
 #[tauri::command]
-pub fn render_frame(
+pub async fn render_frame(
     req: RenderRequest,
     width: u32,
     height: u32,
+    photo_path: String,
+    persist_params: bool,
     state: State<'_, AppState>,
 ) -> Result<tauri::ipc::Response, String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    ensure_current_photo(&state, &photo_path)?;
     let (w, h) = (
         if width == 0 { 1920 } else { width },
         if height == 0 { 1080 } else { height },
@@ -845,7 +1412,10 @@ pub fn render_frame(
         .engine
         .render_rgba(w, h, &req)
         .map_err(|e| format!("render failed: {e}"))?;
-    sync_params(&state, &req);
+    ensure_current_photo(&state, &photo_path)?;
+    if persist_params {
+        sync_params(&state, &req);
+    }
     let (jpeg, _) =
         pm_engine::encode_jpeg(&frame, 90).map_err(|e| format!("encode failed: {e}"))?;
     Ok(tauri::ipc::Response::new(jpeg))
@@ -1267,17 +1837,33 @@ fn remove_face_and_remap(
 
 /// Upload face geometry (normalized uv) for the shader skin mask.
 #[tauri::command]
-pub fn set_face_data(faces: Vec<[f32; 32]>, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn set_face_data(
+    faces: Vec<[f32; 32]>,
+    photo_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    ensure_current_photo(&state, &photo_path)?;
     state.engine.set_faces(&faces);
     Ok(())
 }
 
 /// Delete a detected face from a photo's AIContext.
 #[tauri::command]
-pub fn delete_face(photo: usize, face: usize, state: State<'_, AppState>) -> Result<(), String> {
+pub async fn delete_face(
+    photo: usize,
+    face: usize,
+    photo_path: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    ensure_current_photo(&state, &photo_path)?;
     let (path, current, faces, removed) = {
         let mut library = state.library.lock().unwrap();
         let current = library.current == Some(photo);
+        if !current {
+            return Err("照片已切换，请重试".into());
+        }
         let entry = library.entries.get_mut(photo).ok_or("no such photo")?;
         let context = entry.ai.as_mut().ok_or("no ai context")?;
         let mut unused_slots = [-1; 4];
@@ -1442,8 +2028,11 @@ pub fn expand_paths(paths: Vec<String>) -> Vec<String> {
 pub async fn export_current(
     path: String,
     quality: u8,
+    photo_path: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    ensure_current_photo(&state, &photo_path)?;
     let params = {
         let lib = state.library.lock().unwrap();
         let i = lib.current.ok_or("nothing to export")?;
@@ -1463,5 +2052,6 @@ pub async fn export_current(
     })
     .await
     .map_err(|e| format!("export task failed: {e}"))??;
+    ensure_current_photo(&state, &photo_path)?;
     Ok(())
 }

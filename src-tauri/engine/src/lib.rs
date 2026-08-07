@@ -171,11 +171,27 @@ pub struct Frame {
     pub mip: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct InpaintPatch {
+    /// Source-image pixel rect: x, y, width, height.
+    pub rect: [u32; 4],
+    pub rgba: Vec<u8>,
+}
+
+const MAX_INPAINT_PATCHES: usize = 16;
+const MAX_INPAINT_ATLAS: u32 = 2048;
+
 struct Source {
     texture: wgpu::Texture,
     views: Vec<wgpu::TextureView>,
     width: u32,
     height: u32,
+}
+
+struct InpaintGpu {
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    metadata: wgpu::Buffer,
 }
 
 struct WarpField {
@@ -226,6 +242,8 @@ pub struct Engine {
     body_mask_mode: std::sync::atomic::AtomicU8,
     /// Face index associated with each RGBA body channel.
     body_slot_faces: std::sync::Mutex<[i32; 4]>,
+    /// Source-coordinate LaMa patches packed into a bounded display-sRGB atlas.
+    inpaint_gpu: std::sync::RwLock<InpaintGpu>,
     anchor_buffer: wgpu::Buffer,
     anchor_active: std::sync::atomic::AtomicBool,
     face_bytes: std::sync::Mutex<Vec<u8>>,
@@ -297,8 +315,19 @@ impl Engine {
                 texture_entry(7),
                 texture_entry(9),
                 texture_entry(10),
+                texture_entry(12),
                 wgpu::BindGroupLayoutEntry {
                     binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -527,6 +556,32 @@ impl Engine {
             },
         );
         let body_mask_view = body_mask_texture.create_view(&Default::default());
+        let inpaint_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("inpaint-atlas-empty"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let inpaint_view = inpaint_texture.create_view(&Default::default());
+        let inpaint_patch_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inpaint-patches"),
+            size: (MAX_INPAINT_PATCHES * 8 * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(
+            &inpaint_patch_buffer,
+            0,
+            &vec![0u8; MAX_INPAINT_PATCHES * 8 * 4],
+        );
         let face_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("faces"),
             size: 8 * 36 * 4,
@@ -566,6 +621,11 @@ impl Engine {
             body_mask_tex: std::sync::RwLock::new((body_mask_texture, body_mask_view)),
             body_mask_mode: std::sync::atomic::AtomicU8::new(0),
             body_slot_faces: std::sync::Mutex::new([-1; 4]),
+            inpaint_gpu: std::sync::RwLock::new(InpaintGpu {
+                _texture: inpaint_texture,
+                view: inpaint_view,
+                metadata: inpaint_patch_buffer,
+            }),
             anchor_buffer,
             anchor_active: std::sync::atomic::AtomicBool::new(false),
             face_bytes: std::sync::Mutex::new(vec![0u8; 8 * 32 * 4]),
@@ -631,6 +691,7 @@ impl Engine {
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
@@ -709,6 +770,246 @@ impl Engine {
         self.anchor_active
             .store(false, std::sync::atomic::Ordering::Relaxed);
         self.warp_cache.lock().unwrap().key = None;
+        let _ = self.set_inpaint_patches(&[]);
+    }
+
+    /// Read an unadjusted source ROI directly from the Rgba16Float level-0
+    /// texture. The engine source already stores display-encoded sRGB, so the
+    /// returned RGB8 values are direct quantization for the LaMa model.
+    pub fn read_source_roi_rgb8(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<image::RgbImage> {
+        let source = self.src.read().unwrap();
+        let source = source.as_ref().context("no source loaded")?;
+        anyhow::ensure!(width > 0 && height > 0, "empty source ROI");
+        anyhow::ensure!(
+            x <= source.width
+                && y <= source.height
+                && width <= source.width - x
+                && height <= source.height - y,
+            "source ROI out of bounds"
+        );
+        let unpadded = width * 8;
+        let bytes_per_row = unpadded.div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("source-roi-readback"),
+            size: (bytes_per_row * height) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &source.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x, y, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        self.device.poll(wgpu::PollType::Wait)?;
+        let mapped = slice.get_mapped_range();
+        let mut output = image::RgbImage::new(width, height);
+        for row in 0..height as usize {
+            let start = row * bytes_per_row as usize;
+            for column in 0..width as usize {
+                let offset = start + column * 8;
+                let mut rgb = [0u8; 3];
+                for channel in 0..3 {
+                    let value = half::f16::from_le_bytes([
+                        mapped[offset + channel * 2],
+                        mapped[offset + channel * 2 + 1],
+                    ])
+                    .to_f32()
+                    .clamp(0.0, 1.0);
+                    rgb[channel] = (value * 255.0).round() as u8;
+                }
+                output.put_pixel(column as u32, row as u32, image::Rgb(rgb));
+            }
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(output)
+    }
+
+    /// Pack up to 16 source-coordinate patches into a bounded display-sRGB shelf atlas.
+    /// Input order is render order, so later overlapping patches win.
+    pub fn set_inpaint_patches(&self, patches: &[InpaintPatch]) -> Result<()> {
+        anyhow::ensure!(
+            patches.len() <= MAX_INPAINT_PATCHES,
+            "too many inpaint patches"
+        );
+        let mut metadata = vec![0u8; MAX_INPAINT_PATCHES * 8 * 4];
+        if patches.is_empty() {
+            let metadata_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("inpaint-patches-empty"),
+                size: metadata.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&metadata_buffer, 0, &metadata);
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("inpaint-atlas-empty"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            *self.inpaint_gpu.write().unwrap() = InpaintGpu {
+                _texture: texture,
+                view,
+                metadata: metadata_buffer,
+            };
+            return Ok(());
+        }
+
+        let (source_width, source_height) = self.source_size().context("no source loaded")?;
+        let mut placements = Vec::with_capacity(patches.len());
+        let (mut cursor_x, mut cursor_y, mut row_height) = (0u32, 0u32, 0u32);
+        let (mut used_width, mut used_height) = (1u32, 1u32);
+        for patch in patches {
+            let [x, y, width, height] = patch.rect;
+            anyhow::ensure!(width > 0 && height > 0, "empty inpaint patch");
+            anyhow::ensure!(
+                width <= 1024 && height <= 1024,
+                "inpaint patch exceeds ROI limit"
+            );
+            anyhow::ensure!(
+                x <= source_width
+                    && y <= source_height
+                    && width <= source_width - x
+                    && height <= source_height - y,
+                "inpaint patch outside source"
+            );
+            anyhow::ensure!(
+                patch.rgba.len() == (width * height * 4) as usize,
+                "inpaint patch byte length mismatch"
+            );
+            let packed_width = width;
+            let packed_height = height;
+            anyhow::ensure!(
+                packed_width <= MAX_INPAINT_ATLAS && packed_height <= MAX_INPAINT_ATLAS,
+                "inpaint patch exceeds atlas"
+            );
+            if cursor_x + packed_width > MAX_INPAINT_ATLAS {
+                cursor_x = 0;
+                cursor_y += row_height;
+                row_height = 0;
+            }
+            anyhow::ensure!(
+                cursor_y + packed_height <= MAX_INPAINT_ATLAS,
+                "inpaint atlas full"
+            );
+            let placement = [cursor_x, cursor_y];
+            placements.push(placement);
+            cursor_x += packed_width;
+            row_height = row_height.max(packed_height);
+            used_width = used_width.max(cursor_x);
+            used_height = used_height.max(cursor_y + packed_height);
+        }
+        let atlas_width = used_width.next_power_of_two().min(MAX_INPAINT_ATLAS);
+        let atlas_height = used_height.next_power_of_two().min(MAX_INPAINT_ATLAS);
+        let mut atlas = vec![0u8; (atlas_width * atlas_height * 4) as usize];
+        for (index, (patch, placement)) in patches.iter().zip(&placements).enumerate() {
+            let [source_x, source_y, width, height] = patch.rect;
+            for row in 0..height as usize {
+                let source_start = row * width as usize * 4;
+                let target_start = (((placement[1] as usize + row) * atlas_width as usize
+                    + placement[0] as usize)
+                    * 4) as usize;
+                atlas[target_start..target_start + width as usize * 4]
+                    .copy_from_slice(&patch.rgba[source_start..source_start + width as usize * 4]);
+            }
+            let values = [
+                source_x as f32 / source_width as f32,
+                source_y as f32 / source_height as f32,
+                width as f32 / source_width as f32,
+                height as f32 / source_height as f32,
+                placement[0] as f32 / atlas_width as f32,
+                placement[1] as f32 / atlas_height as f32,
+                width as f32 / atlas_width as f32,
+                height as f32 / atlas_height as f32,
+            ];
+            for (component, value) in values.into_iter().enumerate() {
+                let offset = (index * 8 + component) * 4;
+                metadata[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("inpaint-atlas"),
+            size: wgpu::Extent3d {
+                width: atlas_width,
+                height: atlas_height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &atlas,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(atlas_width * 4),
+                rows_per_image: Some(atlas_height),
+            },
+            wgpu::Extent3d {
+                width: atlas_width,
+                height: atlas_height,
+                depth_or_array_layers: 1,
+            },
+        );
+        let metadata_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inpaint-patches"),
+            size: metadata.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&metadata_buffer, 0, &metadata);
+        let view = texture.create_view(&Default::default());
+        *self.inpaint_gpu.write().unwrap() = InpaintGpu {
+            _texture: texture,
+            view,
+            metadata: metadata_buffer,
+        };
+        Ok(())
     }
 
     /// Generate and cache a target-to-source similarity-MLS displacement field.
@@ -1239,6 +1540,7 @@ impl Engine {
 
         let lut_view = self.lut_texture.create_view(&Default::default());
         let warp_field = self.warp_field.read().unwrap();
+        let inpaint_gpu = self.inpaint_gpu.read().unwrap();
         let blur_mip = ((mip as usize) + 1).min(src.views.len() - 1);
         let blur2_mip = ((mip as usize) + 2).min(src.views.len() - 1);
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1286,6 +1588,14 @@ impl Engine {
                 wgpu::BindGroupEntry {
                     binding: 10,
                     resource: wgpu::BindingResource::TextureView(&warp_field.final_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 11,
+                    resource: inpaint_gpu.metadata.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 12,
+                    resource: wgpu::BindingResource::TextureView(&inpaint_gpu.view),
                 },
             ],
         });

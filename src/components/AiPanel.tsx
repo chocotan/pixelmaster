@@ -7,6 +7,7 @@ export default function AiPanel() {
   const activeFace = useStore((s) => s.activeFace);
   const setActiveFace = useStore((s) => s.setActiveFace);
   const currentIndex = useStore((s) => s.currentIndex);
+  const photoPath = useStore((s) => s.photos[s.currentIndex]?.path);
 
   if (!ai) {
     return <div className="text-[11px] text-[var(--text-3)]">分析中或无可用模型…</div>;
@@ -16,7 +17,8 @@ export default function AiPanel() {
   }
 
   const onDelete = async (i: number) => {
-    await deleteFace(currentIndex, i);
+    if (!photoPath) return;
+    await deleteFace(currentIndex, i, photoPath);
     const faces = ai.faces.filter((_, j) => j !== i);
     useStore.getState().setAI({ ...ai, faces });
     if (activeFace === i) setActiveFace(-1);

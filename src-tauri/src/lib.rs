@@ -45,6 +45,19 @@ pub struct RuntimeMasks {
     pub body_slot_face_indices: [i32; 4],
 }
 
+#[derive(Clone)]
+pub struct RuntimeInpaintAsset {
+    pub id: String,
+    pub rect: [u32; 4],
+    pub stroke_count: usize,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Default)]
+pub struct RuntimeInpaintAssets {
+    pub assets: Vec<RuntimeInpaintAsset>,
+}
+
 pub struct AppState {
     pub engine: Arc<pm_engine::Engine>,
     pub library: Mutex<Library>,
@@ -54,10 +67,16 @@ pub struct AppState {
     pub parser: Arc<Mutex<Option<Arc<Mutex<pm_ai::parser::FaceParser>>>>>,
     pub body_parser: Arc<Mutex<Option<Arc<Mutex<pm_ai::body_parser::BodyParser>>>>>,
     pub pose: Arc<Mutex<Option<Arc<Mutex<pm_ai::pose::PoseEstimator>>>>>,
+    pub lama: Arc<Mutex<Option<Arc<Mutex<pm_ai::inpaint::LamaInpaint>>>>>,
     /// 最近照片的运行时像素 mask；按 128 MiB 字节预算淘汰且不进入工程 JSON。
     pub mask_cache: Mutex<VecDeque<(String, Arc<RuntimeMasks>)>>,
+    /// LaMa patch 只在 Rust 运行时缓存；重启后需重新生成。
+    pub inpaint_cache: Mutex<VecDeque<(String, Arc<RuntimeInpaintAssets>)>>,
+    pub inpaint_sequence: std::sync::atomic::AtomicU64,
     /// 序列化共享 Engine 的解码/分析/上传事务，防止快速选图交叉污染。
     pub selection_lock: tokio::sync::Mutex<()>,
+    /// LaMa session 单实例串行，不能阻塞选图事务。
+    pub inpaint_lock: tokio::sync::Mutex<()>,
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -77,8 +96,12 @@ pub fn run() {
                 parser: Arc::new(Mutex::new(None)),
                 body_parser: Arc::new(Mutex::new(None)),
                 pose: Arc::new(Mutex::new(None)),
+                lama: Arc::new(Mutex::new(None)),
                 mask_cache: Mutex::new(VecDeque::new()),
+                inpaint_cache: Mutex::new(VecDeque::new()),
+                inpaint_sequence: std::sync::atomic::AtomicU64::new(1),
                 selection_lock: tokio::sync::Mutex::new(()),
+                inpaint_lock: tokio::sync::Mutex::new(()),
             });
             Ok(())
         })
@@ -102,6 +125,10 @@ pub fn run() {
             commands::remove_photo,
             commands::delete_face,
             commands::set_face_data,
+            commands::inpaint_prepare,
+            commands::inpaint_list,
+            commands::inpaint_remove,
+            commands::inpaint_clear,
             commands::export_current,
         ])
         .run(tauri::generate_context!())
