@@ -11,6 +11,12 @@
 | `docs/03-AI精修功能矩阵.md` | 对标像素蛋糕 10 大功能区的功能分期 |
 | `docs/04-M0验证报告.md` | wgpu→WebView 帧回传验证 + M0 实测 |
 | `docs/05-M0任务拆解.md` | M0 实施单元拆解与验收 |
+| `docs/06-M1任务拆解.md` | 图库、工程、历史与导出基础实施记录 |
+| `docs/07-M2任务拆解.md` | AI 人像精修核心实施记录 |
+| `docs/08-模型来源与合规清单.md` | 模型来源、SHA-256、研发隔离与发布门禁 |
+| `docs/09-换机交接与后续开发指南.md` | Linux 换机恢复、U5 验收、M3/M4 与后续路线总入口 |
+| `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
+| `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |
 | `design/` | UI 设计系统 + 高保真设计稿（打开 `design/index.html`） |
 
 ## 开发
@@ -23,25 +29,29 @@ pnpm tauri dev                      # 开发模式（vite + cargo）
 ## 构建与运行
 
 ```bash
-pnpm build                          # 前端产物 -> dist/
-cd src-tauri && cargo build --release
-./target/release/pixelmaster        # 运行（内嵌 dist）
+pnpm build
+cargo build --manifest-path src-tauri/Cargo.toml --release
+PM_MODELS="$PWD/models" src-tauri/target/release/pixelmaster
 
 # 无头回归（免鼠标预载指定文件）
-PM_OPEN=example-raw/DSC08188.ARW ./target/release/pixelmaster
+PM_MODELS="$PWD/models" \
+PM_OPEN="$PWD/example-raw/DSC08188.ARW" \
+src-tauri/target/release/pixelmaster
 ```
 
 ## 引擎工具（src-tauri/engine）
 
 ```bash
-cargo run -p pm-engine --release --bin spike               # 渲染/回传基准
-cargo run -p pm-engine --release --bin spike -- --decode <文件>   # 解码验证
-cargo run -p pm-engine --release --bin hslprobe            # HSL 色彩探针
+cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin spike
+cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin spike -- --decode <文件>
+cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin hslprobe
 ```
 
 ## 系统依赖（Linux）
 
 `libraw` `clang`（bindgen）`webkit2gtk-4.1` `vulkan-icd-loader`
+
+Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验证步骤见 `docs/09-换机交接与后续开发指南.md`。
 
 ## 架构硬约束
 
@@ -71,6 +81,6 @@ App.tsx             # 纯组合，无业务逻辑
 ## 测试
 
 ```bash
-# 引擎功能自测（19 项色彩语义断言，改动 shader 后必跑）
-cargo run -p pm-engine --release --bin selftest
+# GPU 调色、人像区域、液化和修复的 release 像素门禁
+cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin selftest
 ```

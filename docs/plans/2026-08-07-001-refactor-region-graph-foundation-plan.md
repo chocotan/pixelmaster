@@ -394,6 +394,8 @@ flowchart TB
 **Verification:**
 - 单照片重分析、删脸和数组重排不会把调整应用到另一人物。
 
+**Implementation record（2026-08-09）：** `9aff33a` 已建立 opaque 128-bit `InstanceId`、同源全局一一对账、retired/UserDeleted ledger 和歧义保守新建策略；`6fe6ead` 已贯通 project v2、RegionGraph owner、runtime body slot adapter、stable preview/export target、后端权威删除事务和前端 latest-wins/projectOperation 流程。代码门禁通过 `pm-domain` 13、`pm-ai` 47、`pixelmaster` 78 tests、workspace check、TypeScript check/build 和 release GPU selftest。该 U-ID 保持未勾选，唯一剩余门槛是本计划 Phase B 定义的真实多人照片错人次数为 0 验收；验收步骤和换机恢复见 `docs/09-换机交接与后续开发指南.md`。
+
 - [ ] U6. **编译 RegionSelector 与 GPU RegionAtlas**
 
 **Goal:** 将 selector 解析为可缓存 mask/slot 绑定，逐步解除固定 RGBA 通道语义。
@@ -525,7 +527,7 @@ flowchart TB
 
 - 执行 U1–U3；直接用户收益为 0，价值是降低后续错人、重复推理和区域扩展风险。
 - 完成后做 stop/go：如果 adapter 未收口所有上传、出现视觉差异或维护面明显增加，停止并回退，不进入后续平台化。
-- **Stop/go（2026-08-07）：GO。** face/body 上传已全部收口到单一 adapter，旧 `mask_cache` 已由唯一 RegionStore 替换，release GPU selftest 无视觉回归，correctness/architecture 复审无 blocker。U4 已通过真实 cache miss、重开和移动复用验收；U5 进入下一独立提交，U6–U8 继续保持功能或性能需求触发。
+- **Stop/go（2026-08-09）：GO。** face/body 上传已全部收口到单一 adapter，旧 `mask_cache` 已由唯一 RegionStore 替换，release GPU selftest 无视觉回归，correctness/architecture 复审无 blocker。U4 已通过真实 cache miss、重开和移动复用验收；U5 的代码门禁已由 `9aff33a` 与 `6fe6ead` 完成，当前只剩真实多人照片验收。U6–U8 继续保持功能或性能需求触发。
 
 ### Phase B：可量化用户收益
 
@@ -578,8 +580,9 @@ flowchart TB
 
 ## Documentation / Operational Notes
 
-- ADR 为目标架构的决策来源；本计划的 U-ID 勾选记录实际迁移进度。
-- `docs/02-技术方案.md` 在 U3、U4、U7 完成时分别更新当前实现状态，避免提前宣称 sidecar/DAG 已落地。
+- ADR 为目标架构的决策来源；本计划的 U-ID 勾选记录实际迁移进度。U5 在真实多人验收完成前保持未勾选，即使代码门禁已经通过。
+- `docs/09-换机交接与后续开发指南.md` 是新机器恢复、U5 真实验收和后续 M3/M4 路线的总入口。
+- `docs/02-技术方案.md` 在 U3、U4、U5 验收和 U7 完成时更新当前实现状态，避免提前宣称 sidecar/DAG 已落地。
 - 模型新增仍需先更新 `config/model-manifest.json` 并通过 verify/release-check。
 - `.pi-subagents/`、sidecar 测试产物和模型文件保持 gitignored 或写入临时目录。
 
