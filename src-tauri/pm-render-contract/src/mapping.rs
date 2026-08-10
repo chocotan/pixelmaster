@@ -129,12 +129,22 @@ impl MappingDescriptor {
                         "source layout must be interleaved RGBA-f16".into(),
                     ));
                 }
+                if self.row_stride_bytes != minimum_stride {
+                    return Err(ProtocolError::InvalidMapping(
+                        "source layout must be contiguous interleaved RGBA-f16".into(),
+                    ));
+                }
                 validate_source_extent(self.width, self.height)?;
             }
             MappingRole::Frame => {
                 if self.element_type != ElementType::U8 || self.channels != 4 {
                     return Err(ProtocolError::InvalidMapping(
                         "frame layout must be packed RGBA8".into(),
+                    ));
+                }
+                if self.row_stride_bytes != minimum_stride {
+                    return Err(ProtocolError::InvalidMapping(
+                        "frame layout must be contiguous packed RGBA8".into(),
                     ));
                 }
                 RenderExtent::preview(self.width, self.height)

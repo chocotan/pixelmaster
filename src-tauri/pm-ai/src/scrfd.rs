@@ -2,15 +2,89 @@
 //! Post-process per insightface scrfd.py: strides 8/16/32, distance-decoded
 //! bboxes, optional 5-point landmarks, NMS 0.4.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
+use pm_engine::{HalideAiArtifact, HalideAiArtifactPayload};
+use pm_render_contract::{AiArtifactKind, TensorDirection, TensorModel};
 
-use crate::Face;
+use crate::{tensor_boundary::ModelTensorBundle, Face};
 
 const INPUT: u32 = 640;
 const SCORE_THRESH: f32 = 0.5;
 const NMS_THRESH: f32 = 0.4;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScrfdDecodeGeometry {
+    pub prepared_width: u32,
+    pub prepared_height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    /// Row-major affine from prepared-model pixel coordinates to source pixels.
+    pub source_from_prepared: [f32; 6],
+}
+
+impl ScrfdDecodeGeometry {
+    pub fn halide_letterbox(source_width: u32, source_height: u32) -> Result<Self> {
+        if source_width == 0 || source_height == 0 {
+            bail!("SCRFD source extent must be non-zero");
+        }
+        let scale = (INPUT as f32 / source_width as f32).min(INPUT as f32 / source_height as f32);
+        let scaled_width = ((source_width as f32 * scale + 0.5).floor() as u32).clamp(1, INPUT);
+        let scaled_height = ((source_height as f32 * scale + 0.5).floor() as u32).clamp(1, INPUT);
+        let offset_x = (INPUT - scaled_width) / 2;
+        let offset_y = (INPUT - scaled_height) / 2;
+        let scale_x = source_width as f32 / scaled_width as f32;
+        let scale_y = source_height as f32 / scaled_height as f32;
+        Ok(Self {
+            prepared_width: INPUT,
+            prepared_height: INPUT,
+            source_width,
+            source_height,
+            source_from_prepared: [
+                scale_x,
+                0.0,
+                -(offset_x as f32) * scale_x,
+                0.0,
+                scale_y,
+                -(offset_y as f32) * scale_y,
+            ],
+        })
+    }
+
+    fn validate(self) -> Result<Self> {
+        if self.prepared_width == 0
+            || self.prepared_height == 0
+            || self.source_width == 0
+            || self.source_height == 0
+            || !self.prepared_width.is_multiple_of(32)
+            || !self.prepared_height.is_multiple_of(32)
+            || self
+                .source_from_prepared
+                .iter()
+                .any(|value| !value.is_finite())
+        {
+            bail!("SCRFD decode geometry is invalid");
+        }
+        Ok(self)
+    }
+
+    fn source_point(self, x: f32, y: f32) -> [f32; 2] {
+        [
+            self.source_from_prepared[0] * x
+                + self.source_from_prepared[1] * y
+                + self.source_from_prepared[2],
+            self.source_from_prepared[3] * x
+                + self.source_from_prepared[4] * y
+                + self.source_from_prepared[5],
+        ]
+    }
+}
+
+struct ScrfdTensor {
+    shape: Vec<usize>,
+    values: Vec<f32>,
+}
 
 pub struct Scrfd {
     session: Session,
@@ -55,90 +129,193 @@ impl Scrfd {
             .session
             .run(ort::inputs![value])
             .map_err(|e| anyhow::anyhow!("run: {e:?}"))?;
-        // collect tensors: (scores, bboxes, kps) per stride; identify by channel dim
-        let mut scores: Vec<Vec<f32>> = Vec::new();
-        let mut bboxes: Vec<Vec<f32>> = Vec::new();
-        let mut kpss: Vec<Vec<f32>> = Vec::new();
-        for (_, value) in outputs.iter() {
-            let (shape, data) = value
-                .try_extract_tensor::<f32>()
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
-            let c = dims.last().copied().unwrap_or(0);
-            let flat: Vec<f32> = data.to_vec();
-            match c {
-                1 => scores.push(flat),
-                4 => bboxes.push(flat),
-                10 => kpss.push(flat),
-                _ => {}
-            }
+        let tensors = outputs
+            .iter()
+            .map(|(_, value)| {
+                let (shape, data) = value
+                    .try_extract_tensor::<f32>()
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                Ok(ScrfdTensor {
+                    shape: shape.iter().map(|dimension| *dimension as usize).collect(),
+                    values: data.to_vec(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let inverse_ratio = 1.0 / ratio;
+        decode_scrfd_outputs(
+            &tensors,
+            ScrfdDecodeGeometry {
+                prepared_width: pw,
+                prepared_height: ph,
+                source_width: w as u32,
+                source_height: h as u32,
+                source_from_prepared: [inverse_ratio, 0.0, 0.0, 0.0, inverse_ratio, 0.0],
+            },
+        )
+    }
+}
+
+pub fn decode_halide_artifact(
+    artifact: HalideAiArtifact,
+    geometry: ScrfdDecodeGeometry,
+) -> Result<Vec<Face>> {
+    if artifact.descriptor.kind != AiArtifactKind::DetectionTensors
+        || artifact.descriptor.transaction.model != TensorModel::Scrfd
+    {
+        bail!("Halide artifact is not an SCRFD tensor result");
+    }
+    let request_id = artifact.descriptor.transaction.request_id;
+    let mapping = match artifact.payload {
+        HalideAiArtifactPayload::Tensor(mapping) => mapping,
+        HalideAiArtifactPayload::Mapping(_) => {
+            bail!("SCRFD artifact payload is not a tensor bundle")
         }
+    };
+    let mut slots = mapping.descriptor().slots.clone();
+    slots.sort_by_key(|slot| slot.slot);
+    let bundle = ModelTensorBundle::from_mapping(mapping);
+    let tensors = slots
+        .iter()
+        .map(|slot| {
+            let view = bundle.f32(
+                TensorModel::Scrfd,
+                TensorDirection::Output,
+                request_id,
+                slot.slot,
+            )?;
+            Ok(ScrfdTensor {
+                shape: view.shape().to_vec(),
+                values: view.iter().copied().collect(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    decode_scrfd_outputs(&tensors, geometry)
+}
+
+fn decode_scrfd_outputs(
+    tensors: &[ScrfdTensor],
+    geometry: ScrfdDecodeGeometry,
+) -> Result<Vec<Face>> {
+    let geometry = geometry.validate()?;
+    let mut scores = Vec::new();
+    let mut bboxes = Vec::new();
+    let mut keypoints = Vec::new();
+    for tensor in tensors {
+        match tensor.shape.last().copied().unwrap_or(0) {
+            1 => scores.push(&tensor.values),
+            4 => bboxes.push(&tensor.values),
+            10 => keypoints.push(&tensor.values),
+            _ => {}
+        }
+    }
+    anyhow::ensure!(
+        scores.len() == 3 && bboxes.len() == 3,
+        "unexpected SCRFD outputs"
+    );
+
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(scores[index].len()));
+    let strides = [8u32, 16, 32];
+    let mut faces = Vec::new();
+    for (rank, &score_index) in order.iter().enumerate() {
+        let stride = strides[rank];
+        let feature_height = (geometry.prepared_height / stride) as usize;
+        let feature_width = (geometry.prepared_width / stride) as usize;
+        let score = scores[score_index];
         anyhow::ensure!(
-            scores.len() == 3 && bboxes.len() == 3,
-            "unexpected SCRFD outputs"
+            score.len() == feature_width * feature_height * 2,
+            "SCRFD score tensor does not match its stride geometry"
         );
-
-        // order strides by anchor count (stride 8 has most anchors)
-        let mut order: Vec<usize> = (0..3).collect();
-        order.sort_by_key(|&i| std::cmp::Reverse(scores[i].len()));
-        let strides = [8u32, 16, 32];
-
-        let mut faces: Vec<Face> = Vec::new();
-        for (rank, &si) in order.iter().enumerate() {
-            let stride = strides[rank];
-            let fh = (ph / stride) as usize;
-            let fw = (pw / stride) as usize;
-            let sc = &scores[si];
-            // find matching bbox/kps tensor by element count
-            let bb = bboxes
-                .iter()
-                .find(|b| b.len() == sc.len() * 4)
-                .context("bbox tensor mismatch")?;
-            let kp = kpss.iter().find(|k| k.len() == sc.len() * 10);
-            for ay in 0..fh {
-                for ax in 0..fw {
-                    for a in 0..2usize {
-                        let idx = (ay * fw + ax) * 2 + a;
-                        let score = sc[idx];
-                        if score < SCORE_THRESH {
-                            continue;
-                        }
-                        let cx = (ax as f32 + 0.5) * stride as f32;
-                        let cy = (ay as f32 + 0.5) * stride as f32;
-                        let d = &bb[idx * 4..idx * 4 + 4];
-                        let x1 = (cx - d[0] * stride as f32) / ratio;
-                        let y1 = (cy - d[1] * stride as f32) / ratio;
-                        let x2 = (cx + d[2] * stride as f32) / ratio;
-                        let y2 = (cy + d[3] * stride as f32) / ratio;
-                        let mut kps = [[0.0f32; 2]; 5];
-                        if let Some(kp) = kp {
-                            for k in 0..5 {
-                                kps[k] = [
-                                    (cx + kp[idx * 10 + k * 2] * stride as f32) / ratio,
-                                    (cy + kp[idx * 10 + k * 2 + 1] * stride as f32) / ratio,
-                                ];
-                            }
-                        }
-                        faces.push(Face {
-                            bbox: [x1.max(0.0), y1.max(0.0), x2.min(w), y2.min(h)],
-                            score,
-                            kps,
-                            landmarks: Vec::new(),
-                            skin_tone: [0.0; 3],
-                            regions: None,
-                            person_id: None,
-                            instance_id: None,
-                        });
+        let bbox = bboxes
+            .iter()
+            .find(|candidate| candidate.len() == score.len() * 4)
+            .context("bbox tensor mismatch")?;
+        let points = keypoints
+            .iter()
+            .find(|candidate| candidate.len() == score.len() * 10);
+        for anchor_y in 0..feature_height {
+            for anchor_x in 0..feature_width {
+                for anchor in 0..2usize {
+                    let index = (anchor_y * feature_width + anchor_x) * 2 + anchor;
+                    let confidence = score[index];
+                    if !confidence.is_finite() || confidence < SCORE_THRESH {
+                        continue;
                     }
+                    let center_x = (anchor_x as f32 + 0.5) * stride as f32;
+                    let center_y = (anchor_y as f32 + 0.5) * stride as f32;
+                    let distance = &bbox[index * 4..index * 4 + 4];
+                    let prepared_box = [
+                        center_x - distance[0] * stride as f32,
+                        center_y - distance[1] * stride as f32,
+                        center_x + distance[2] * stride as f32,
+                        center_y + distance[3] * stride as f32,
+                    ];
+                    let corners = [
+                        geometry.source_point(prepared_box[0], prepared_box[1]),
+                        geometry.source_point(prepared_box[2], prepared_box[1]),
+                        geometry.source_point(prepared_box[0], prepared_box[3]),
+                        geometry.source_point(prepared_box[2], prepared_box[3]),
+                    ];
+                    let mut x_min = f32::INFINITY;
+                    let mut y_min = f32::INFINITY;
+                    let mut x_max = f32::NEG_INFINITY;
+                    let mut y_max = f32::NEG_INFINITY;
+                    for [x, y] in corners {
+                        x_min = x_min.min(x);
+                        y_min = y_min.min(y);
+                        x_max = x_max.max(x);
+                        y_max = y_max.max(y);
+                    }
+                    let mut kps = [[0.0f32; 2]; 5];
+                    if let Some(points) = points {
+                        for point in 0..5 {
+                            kps[point] = geometry.source_point(
+                                center_x + points[index * 10 + point * 2] * stride as f32,
+                                center_y + points[index * 10 + point * 2 + 1] * stride as f32,
+                            );
+                        }
+                    }
+                    faces.push(Face {
+                        bbox: [
+                            x_min.clamp(0.0, geometry.source_width as f32),
+                            y_min.clamp(0.0, geometry.source_height as f32),
+                            x_max.clamp(0.0, geometry.source_width as f32),
+                            y_max.clamp(0.0, geometry.source_height as f32),
+                        ],
+                        score: confidence,
+                        kps,
+                        landmarks: Vec::new(),
+                        skin_tone: [0.0; 3],
+                        regions: None,
+                        person_id: None,
+                        instance_id: None,
+                    });
                 }
             }
         }
-        Ok(nms(faces, NMS_THRESH))
+    }
+    Ok(nms(faces, NMS_THRESH))
+}
+
+impl crate::tensor_boundary::PreparedModelExecutor for Scrfd {
+    fn model(&self) -> pm_render_contract::TensorModel {
+        pm_render_contract::TensorModel::Scrfd
+    }
+
+    fn execute_prepared(
+        &mut self,
+        prepared: pm_engine::PreparedAiInput,
+    ) -> Result<pm_render_contract::SealedTensorBundle> {
+        crate::tensor_boundary::execute_single_input_session(
+            &mut self.session,
+            pm_render_contract::TensorModel::Scrfd,
+            prepared,
+        )
     }
 }
 
 fn nms(mut faces: Vec<Face>, thresh: f32) -> Vec<Face> {
-    faces.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap());
+    faces.sort_by(|a, b| b.score.total_cmp(&a.score));
     let mut keep: Vec<Face> = Vec::new();
     'outer: for f in faces {
         for k in &keep {

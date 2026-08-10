@@ -1,4 +1,4 @@
-mod runtime;
+use pm_halide_worker::runtime;
 
 use anyhow::{bail, Context, Result};
 use pm_render_contract::{
@@ -98,7 +98,19 @@ fn serve_command(arguments: &[String]) -> Result<()> {
         return Err(std::io::Error::last_os_error()).context("--fd is not open");
     }
     let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
-    pm_halide_worker::service::serve(ProtocolSocket::from_owned_fd(fd))?;
+    let socket = ProtocolSocket::from_owned_fd(fd);
+    if cfg!(debug_assertions) {
+        if let Some(capacity) = env::var_os("PM_HALIDE_TEST_MAPPING_CAPACITY") {
+            let capacity = capacity
+                .to_str()
+                .context("PM_HALIDE_TEST_MAPPING_CAPACITY is not UTF-8")?
+                .parse::<usize>()
+                .context("invalid PM_HALIDE_TEST_MAPPING_CAPACITY")?;
+            pm_halide_worker::service::serve_with_mapping_capacity(socket, capacity)?;
+            return Ok(());
+        }
+    }
+    pm_halide_worker::service::serve(socket)?;
     Ok(())
 }
 

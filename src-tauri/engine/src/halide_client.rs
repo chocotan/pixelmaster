@@ -1,8 +1,10 @@
 use anyhow::{anyhow, bail, Context, Result};
 use pm_render_contract::{
-    ErrorCode, FailureAction, Lifecycle, Message, Packet, ProtocolError, ProtocolSocket,
-    ReadOnlyMapping, RenderExtent, RenderPurpose, RendererState, RevisionSnapshot, SealedMemfd,
-    SidecarKind, WireWorkerState,
+    AiArtifactDescriptor, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ErrorCode,
+    FailureAction, Lifecycle, Message, Packet, ProtocolError, ProtocolSocket, ReadOnlyMapping,
+    ReadOnlyTensorBundle, RenderExtent, RenderPurpose, RendererState, RevisionSnapshot,
+    SealedMemfd, SealedTensorBundle, SidecarKind, SourceEncoding, SourceMetadata, TensorModel,
+    WireWorkerState,
 };
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -25,15 +27,31 @@ enum ReplayKey {
     Sidecar(SidecarKind),
 }
 
+struct WorkerAttemptError {
+    code: ErrorCode,
+    detail: String,
+}
+
+impl WorkerAttemptError {
+    fn into_error(self) -> anyhow::Error {
+        anyhow!("worker error {:?}: {}", self.code, self.detail)
+    }
+}
+
 enum AttemptError {
-    Worker(anyhow::Error),
+    Worker(WorkerAttemptError),
     Transport(anyhow::Error),
 }
 
 impl AttemptError {
+    fn worker(code: ErrorCode, detail: String) -> Self {
+        Self::Worker(WorkerAttemptError { code, detail })
+    }
+
     fn into_error(self) -> anyhow::Error {
         match self {
-            Self::Worker(error) | Self::Transport(error) => error,
+            Self::Worker(error) => error.into_error(),
+            Self::Transport(error) => error,
         }
     }
 }
@@ -46,12 +64,46 @@ pub enum ShutdownOutcome {
     Forced,
 }
 
+pub struct PreparedAiInput {
+    pub transaction: AiTransaction,
+    pub bundle: ReadOnlyTensorBundle,
+}
+
+pub enum HalideAiArtifactPayload {
+    Mapping(ReadOnlyMapping),
+    Tensor(ReadOnlyTensorBundle),
+}
+
+pub struct HalideAiArtifact {
+    pub descriptor: AiArtifactDescriptor,
+    pub payload: HalideAiArtifactPayload,
+}
+
+#[derive(Debug)]
+pub struct HalideAiRetryRequired {
+    pub code: ErrorCode,
+    pub detail: String,
+}
+
+impl std::fmt::Display for HalideAiRetryRequired {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "worker error {:?} requires retrying the entire AI transaction: {}",
+            self.code, self.detail
+        )
+    }
+}
+
+impl std::error::Error for HalideAiRetryRequired {}
+
 pub struct HalideClient {
     worker_path: PathBuf,
     socket: ProtocolSocket,
     child: Child,
     next_request_id: u64,
     replay: BTreeMap<ReplayKey, SealedMemfd>,
+    source_contract: Option<(SourceEncoding, SourceMetadata, u64)>,
     lifecycle: Lifecycle,
     last_recovery_code: Option<ErrorCode>,
     closed: bool,
@@ -67,6 +119,7 @@ impl HalideClient {
             child,
             next_request_id: 1,
             replay: BTreeMap::new(),
+            source_contract: None,
             lifecycle: Lifecycle::default(),
             last_recovery_code: None,
             closed: false,
@@ -109,7 +162,7 @@ impl HalideClient {
             "worker health",
         ) {
             Ok(message) => message,
-            Err(AttemptError::Worker(error)) => return Err(error),
+            Err(AttemptError::Worker(error)) => return Err(error.into_error()),
             Err(AttemptError::Transport(error)) => {
                 self.last_recovery_code = Some(transport_error_code(&error));
                 if self.lifecycle.active_snapshot().is_none() {
@@ -126,7 +179,7 @@ impl HalideClient {
                     "worker health after restart",
                 ) {
                     Ok(message) => message,
-                    Err(AttemptError::Worker(error)) => return Err(error),
+                    Err(AttemptError::Worker(error)) => return Err(error.into_error()),
                     Err(AttemptError::Transport(second)) => {
                         let _ = self.record_failure_and_restart();
                         return Err(second)
@@ -141,8 +194,15 @@ impl HalideClient {
         }
     }
 
-    pub fn load_source(&mut self, mapping: SealedMemfd, snapshot: RevisionSnapshot) -> Result<()> {
+    pub fn load_source(
+        &mut self,
+        mapping: SealedMemfd,
+        snapshot: RevisionSnapshot,
+        encoding: SourceEncoding,
+        metadata: SourceMetadata,
+    ) -> Result<()> {
         self.last_recovery_code = None;
+        metadata.validate()?;
         let descriptor = mapping.descriptor();
         if descriptor.source_id != snapshot.source_id
             || descriptor.revision != snapshot.source_revision
@@ -156,20 +216,46 @@ impl HalideClient {
         }) {
             bail!("source revision is not newer than the active source");
         }
+        let source_message = Message::LoadSource {
+            descriptor,
+            encoding,
+            metadata,
+            source_analysis_revision: snapshot.source_analysis_revision,
+        };
         let initial_restart_used = match self.expect_ack_once(
-            &Message::LoadSource { descriptor },
+            &source_message,
             &[mapping.as_fd()],
             Instant::now() + CACHE_DEADLINE,
             "source load",
         ) {
             Ok(()) => false,
-            Err(AttemptError::Worker(error)) => return Err(error),
+            Err(AttemptError::Worker(error)) if error.code == ErrorCode::MappingCapacity => {
+                if self.lifecycle.active_snapshot().is_none() {
+                    return Err(error.into_error());
+                }
+                self.maintenance_restart_and_replay()?;
+                self.expect_ack_once(
+                    &source_message,
+                    &[mapping.as_fd()],
+                    Instant::now() + CACHE_DEADLINE,
+                    "source load after mapping-history restart",
+                )
+                .map_err(AttemptError::into_error)?;
+                false
+            }
+            Err(AttemptError::Worker(error)) => return Err(error.into_error()),
             Err(AttemptError::Transport(error)) => {
                 self.last_recovery_code = Some(transport_error_code(&error));
                 if self.lifecycle.active_snapshot().is_some() {
                     return Err(self.recover_after_ambiguous_update("source load", error));
                 }
-                match self.retry_initial_source(&mapping, descriptor) {
+                match self.retry_initial_source(
+                    &mapping,
+                    descriptor,
+                    encoding,
+                    metadata,
+                    snapshot.source_analysis_revision,
+                ) {
                     Ok(()) => true,
                     Err(second_error) => {
                         force_terminate_child(&mut self.child);
@@ -179,6 +265,8 @@ impl HalideClient {
                         debug_assert_eq!(terminal, FailureAction::BecomeUnavailable);
                         self.replay.clear();
                         self.replay.insert(ReplayKey::Source, mapping);
+                        self.source_contract =
+                            Some((encoding, metadata, snapshot.source_analysis_revision));
                         return Err(second_error.into_error())
                             .context("initial source load failed after one automatic restart");
                     }
@@ -191,6 +279,7 @@ impl HalideClient {
         }
         self.replay.clear();
         self.replay.insert(ReplayKey::Source, mapping);
+        self.source_contract = Some((encoding, metadata, snapshot.source_analysis_revision));
         self.lifecycle.worker_ready()?;
         Ok(())
     }
@@ -213,14 +302,25 @@ impl HalideClient {
         }) {
             bail!("sidecar revision is not newer than the active sidecar");
         }
+        let sidecar_message = Message::LoadSidecar { kind, descriptor };
         match self.expect_ack_once(
-            &Message::LoadSidecar { kind, descriptor },
+            &sidecar_message,
             &[mapping.as_fd()],
             Instant::now() + CACHE_DEADLINE,
             "sidecar load",
         ) {
             Ok(()) => {}
-            Err(AttemptError::Worker(error)) => return Err(error),
+            Err(AttemptError::Worker(error)) if error.code == ErrorCode::MappingCapacity => {
+                self.maintenance_restart_and_replay()?;
+                self.expect_ack_once(
+                    &sidecar_message,
+                    &[mapping.as_fd()],
+                    Instant::now() + CACHE_DEADLINE,
+                    "sidecar load after mapping-history restart",
+                )
+                .map_err(AttemptError::into_error)?;
+            }
+            Err(AttemptError::Worker(error)) => return Err(error.into_error()),
             Err(AttemptError::Transport(error)) => {
                 self.last_recovery_code = Some(transport_error_code(&error));
                 return Err(self.recover_after_ambiguous_update("sidecar load", error));
@@ -228,6 +328,198 @@ impl HalideClient {
         }
         self.replay.insert(key, mapping);
         Ok(())
+    }
+
+    /// Starts one development-only, non-replayable AI tensor transaction.
+    pub fn prepare_ai_input(
+        &mut self,
+        model: TensorModel,
+        source_analysis_revision: u64,
+        tensor_revision: u64,
+        ai_revision: u64,
+        auxiliary_revision: u64,
+        transform: AiTransform,
+    ) -> Result<PreparedAiInput> {
+        self.last_recovery_code = None;
+        let active = self
+            .lifecycle
+            .active_snapshot()
+            .context("cannot prepare AI input without an active source")?;
+        let request_id = next_request_id(&mut self.next_request_id)?;
+        let transaction = AiTransaction {
+            model,
+            request_id,
+            source_id: active.source_id,
+            source_revision: active.source_revision,
+            source_analysis_revision,
+            tensor_revision,
+            ai_revision,
+            auxiliary_revision,
+            transform,
+        };
+        transaction.validate()?;
+        let deadline = Instant::now() + CACHE_DEADLINE;
+        self.send_before(
+            request_id,
+            &Message::PrepareAiInput {
+                transaction: transaction.clone(),
+            },
+            &[],
+            deadline,
+            "AI input prepare",
+        )
+        .map_err(|error| self.ai_attempt_error("AI input prepare", error))?;
+        let mut packet = self
+            .recv_before(deadline, "AI input prepare")
+            .map_err(|error| self.ai_attempt_error("AI input prepare", error))?;
+        if packet.request_id != request_id {
+            bail!("worker AI prepare response correlation mismatch");
+        }
+        match packet.message {
+            Message::AiInputPrepared {
+                transaction: returned,
+                descriptor,
+            } if returned == transaction => {
+                let fd = packet
+                    .fds
+                    .pop()
+                    .context("worker AI prepare omitted its tensor memfd")?;
+                anyhow::ensure!(
+                    packet.fds.is_empty(),
+                    "worker AI prepare included extra memfds"
+                );
+                let bundle = ReadOnlyTensorBundle::from_received(fd, descriptor)?;
+                Ok(PreparedAiInput {
+                    transaction,
+                    bundle,
+                })
+            }
+            Message::Error { code, detail, .. } => bail!("worker error {code:?}: {detail}"),
+            other => bail!("worker returned the wrong AI prepare response: {other:?}"),
+        }
+    }
+
+    /// Completes one development-only AI transaction. The output bundle is ephemeral and is
+    /// deliberately absent from restart replay state.
+    pub fn postprocess_ai_output(
+        &mut self,
+        transaction: AiTransaction,
+        output: SealedTensorBundle,
+    ) -> Result<HalideAiArtifact> {
+        self.last_recovery_code = None;
+        transaction.validate_bundle(
+            output.descriptor(),
+            pm_render_contract::TensorDirection::Output,
+        )?;
+        let request_id = transaction.request_id;
+        let descriptor = output.descriptor().clone();
+        let deadline = Instant::now() + CACHE_DEADLINE;
+        self.send_before(
+            request_id,
+            &Message::PostprocessAiOutput {
+                transaction: transaction.clone(),
+                descriptor,
+            },
+            &[output.as_fd()],
+            deadline,
+            "AI output postprocess",
+        )
+        .map_err(|error| self.ai_attempt_error("AI output postprocess", error))?;
+        let mut packet = self
+            .recv_before(deadline, "AI output postprocess")
+            .map_err(|error| self.ai_attempt_error("AI output postprocess", error))?;
+        if packet.request_id != request_id {
+            bail!("worker AI artifact response correlation mismatch");
+        }
+        match packet.message {
+            Message::AiArtifact { descriptor } if descriptor.transaction == transaction => {
+                let fd = packet
+                    .fds
+                    .pop()
+                    .context("worker AI artifact omitted its memfd")?;
+                anyhow::ensure!(
+                    packet.fds.is_empty(),
+                    "worker AI artifact included extra memfds"
+                );
+                let payload = match &descriptor.payload {
+                    AiArtifactPayloadDescriptor::Mapping { mapping } => {
+                        HalideAiArtifactPayload::Mapping(ReadOnlyMapping::from_received(
+                            fd, *mapping,
+                        )?)
+                    }
+                    AiArtifactPayloadDescriptor::Tensor { bundle } => {
+                        HalideAiArtifactPayload::Tensor(ReadOnlyTensorBundle::from_received(
+                            fd,
+                            bundle.clone(),
+                        )?)
+                    }
+                };
+                Ok(HalideAiArtifact {
+                    descriptor,
+                    payload,
+                })
+            }
+            Message::Error {
+                code: ErrorCode::MappingCapacity,
+                detail,
+                ..
+            } => {
+                self.maintenance_restart_and_replay()?;
+                Err(HalideAiRetryRequired {
+                    code: ErrorCode::MappingCapacity,
+                    detail: format!(
+                        "worker mapping history was exhausted ({detail}); durable state was replayed"
+                    ),
+                }
+                .into())
+            }
+            Message::Error { code, detail, .. } => bail!("worker error {code:?}: {detail}"),
+            other => bail!("worker returned the wrong AI artifact response: {other:?}"),
+        }
+    }
+
+    pub fn cancel_ai_transaction(
+        &mut self,
+        transaction: AiTransaction,
+        reason: pm_render_contract::AiDiscardReason,
+    ) -> Result<()> {
+        let request_id = transaction.request_id;
+        let deadline = Instant::now() + CACHE_DEADLINE;
+        self.send_before(
+            request_id,
+            &Message::CancelAiTransaction {
+                transaction: transaction.clone(),
+                reason,
+            },
+            &[],
+            deadline,
+            "AI transaction cancel",
+        )
+        .map_err(|error| self.ai_attempt_error("AI transaction cancel", error))?;
+        let packet = self
+            .recv_before(deadline, "AI transaction cancel")
+            .map_err(|error| self.ai_attempt_error("AI transaction cancel", error))?;
+        if packet.request_id != request_id {
+            bail!("worker AI cancellation response correlation mismatch");
+        }
+        match packet.message {
+            Message::AiTransactionDiscarded {
+                transaction: returned,
+                reason: returned_reason,
+            } if returned == transaction && returned_reason == reason => Ok(()),
+            Message::Error { code, detail, .. } => bail!("worker error {code:?}: {detail}"),
+            other => bail!("worker returned the wrong AI cancellation response: {other:?}"),
+        }
+    }
+
+    fn ai_attempt_error(&mut self, operation: &str, error: AttemptError) -> anyhow::Error {
+        match error {
+            AttemptError::Worker(error) => error.into_error(),
+            AttemptError::Transport(error) => {
+                self.last_recovery_code = Some(transport_error_code(&error));
+                self.recover_after_ambiguous_update(operation, error)
+            }
+        }
     }
 
     pub fn request_frame(
@@ -278,7 +570,7 @@ impl HalideClient {
             Ok(mapping) => Ok(mapping),
             Err(AttemptError::Worker(error)) => {
                 self.lifecycle.render_rejected()?;
-                Err(error)
+                Err(error.into_error())
             }
             Err(AttemptError::Transport(first_error)) => {
                 self.last_recovery_code = Some(transport_error_code(&first_error));
@@ -298,7 +590,7 @@ impl HalideClient {
                     Ok(mapping) => Ok(mapping),
                     Err(AttemptError::Worker(error)) => {
                         self.lifecycle.render_rejected()?;
-                        Err(error)
+                        Err(error.into_error())
                     }
                     Err(AttemptError::Transport(second_error)) => {
                         let _ = self.record_failure_and_restart();
@@ -340,6 +632,9 @@ impl HalideClient {
         &mut self,
         mapping: &SealedMemfd,
         descriptor: pm_render_contract::MappingDescriptor,
+        encoding: SourceEncoding,
+        metadata: SourceMetadata,
+        source_analysis_revision: u64,
     ) -> AttemptResult<()> {
         force_terminate_child(&mut self.child);
         let (socket, child) =
@@ -347,7 +642,12 @@ impl HalideClient {
         self.socket = socket;
         self.child = child;
         self.expect_ack_once(
-            &Message::LoadSource { descriptor },
+            &Message::LoadSource {
+                descriptor,
+                encoding,
+                metadata,
+                source_analysis_revision,
+            },
             &[mapping.as_fd()],
             Instant::now() + CACHE_DEADLINE,
             "initial source load after restart",
@@ -375,14 +675,37 @@ impl HalideClient {
         }
     }
 
+    fn maintenance_restart_and_replay(&mut self) -> Result<()> {
+        self.last_recovery_code = Some(ErrorCode::MappingCapacity);
+        self.lifecycle.maintenance_restart()?;
+        if let Err(first_error) = self.restart_and_replay() {
+            return match self.record_failure_and_restart()? {
+                FailureAction::RestartAndReplay => Ok(()),
+                FailureAction::BecomeUnavailable => Err(first_error)
+                    .context("mapping-history maintenance restart failed terminally"),
+            };
+        }
+        Ok(())
+    }
+
     fn restart_and_replay(&mut self) -> Result<()> {
+        let source_contract = self.source_contract;
         let replay = self
             .replay
             .iter()
             .map(|(key, mapping)| {
                 let descriptor = mapping.descriptor();
                 let message = match key {
-                    ReplayKey::Source => Message::LoadSource { descriptor },
+                    ReplayKey::Source => {
+                        let (encoding, metadata, source_analysis_revision) = source_contract
+                            .context("source replay is missing its encoding/metadata contract")?;
+                        Message::LoadSource {
+                            descriptor,
+                            encoding,
+                            metadata,
+                            source_analysis_revision,
+                        }
+                    }
                     ReplayKey::Sidecar(kind) => Message::LoadSidecar {
                         kind: *kind,
                         descriptor,
@@ -449,9 +772,7 @@ impl HalideClient {
         }
         match packet.message {
             Message::Ack { acked_request_id } if acked_request_id == request_id => Ok(()),
-            Message::Error { code, detail, .. } => Err(AttemptError::Worker(anyhow!(
-                "worker error {code:?}: {detail}"
-            ))),
+            Message::Error { code, detail, .. } => Err(AttemptError::worker(code, detail)),
             other => Err(AttemptError::Transport(anyhow!(
                 "worker returned the wrong ACK response: {other:?}"
             ))),
@@ -476,9 +797,7 @@ impl HalideClient {
             )));
         }
         match packet.message {
-            Message::Error { code, detail, .. } => Err(AttemptError::Worker(anyhow!(
-                "worker error {code:?}: {detail}"
-            ))),
+            Message::Error { code, detail, .. } => Err(AttemptError::worker(code, detail)),
             message => Ok(message),
         }
     }
@@ -590,9 +909,7 @@ fn validate_frame_response(
             }
             Ok(mapping)
         }
-        Message::Error { code, detail, .. } => Err(AttemptError::Worker(anyhow!(
-            "worker error {code:?}: {detail}"
-        ))),
+        Message::Error { code, detail, .. } => Err(AttemptError::worker(code, detail)),
         other => Err(AttemptError::Transport(anyhow!(
             "worker returned the wrong frame response: {other:?}"
         ))),
@@ -713,6 +1030,11 @@ mod tests {
             params_revision: generation,
             generation,
         }
+    }
+
+    #[test]
+    fn ai_worker_round_trips_use_the_two_second_cache_deadline() {
+        assert_eq!(CACHE_DEADLINE, Duration::from_secs(2));
     }
 
     #[test]

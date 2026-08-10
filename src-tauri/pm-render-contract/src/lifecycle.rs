@@ -133,6 +133,16 @@ impl Lifecycle {
         true
     }
 
+    pub fn maintenance_restart(&mut self) -> ProtocolResult<()> {
+        if self.state != RendererState::Ready || self.active.is_none() {
+            return Err(ProtocolError::State(
+                "maintenance restart requires a ready worker with an active source".into(),
+            ));
+        }
+        self.state = RendererState::Restarting;
+        Ok(())
+    }
+
     pub fn record_failure(&mut self) -> FailureAction {
         if self.explicit_retry_active || self.automatic_restart_used {
             self.state = RendererState::Unavailable;

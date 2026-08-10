@@ -1,37 +1,96 @@
 cmake_minimum_required(VERSION 3.28)
-project(pixelmaster_halide_u1 LANGUAGES C CXX)
+project(pixelmaster_halide_u3 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-set(PM_HALIDE_TARGET "host-cuda-cuda_capability_86" CACHE STRING "Pinned Halide U1 target")
+set(PM_HALIDE_TARGET "host-cuda-cuda_capability_86" CACHE STRING "Pinned Halide target")
 
 if(NOT PM_HALIDE_TARGET STREQUAL "host-cuda-cuda_capability_86")
-  message(FATAL_ERROR "PixelMaster U1 only accepts host-cuda-cuda_capability_86")
+  message(FATAL_ERROR "PixelMaster only accepts host-cuda-cuda_capability_86")
 endif()
 
 find_package(Halide 21.0.0 EXACT REQUIRED)
 
-add_halide_generator(pm_u1_generators
-  SOURCES generator/pm_generators.cpp)
+add_halide_generator(pm_generators
+  SOURCES
+    generator/pm_generators.cpp
+    generator/source_cache.cpp
+    generator/ai_host.cpp)
 
-add_halide_runtime(pm_u1_runtime
-  TARGETS ${PM_HALIDE_TARGET})
+add_halide_runtime(pm_runtime TARGETS ${PM_HALIDE_TARGET})
+
+function(pm_add_aot target generator)
+  add_halide_library(${target}
+    FROM pm_generators
+    GENERATOR ${generator}
+    FUNCTION_NAME ${generator}
+    USE_RUNTIME pm_runtime
+    TARGETS ${PM_HALIDE_TARGET})
+endfunction()
 
 add_halide_library(pm_u1_candidate
-  FROM pm_u1_generators
+  FROM pm_generators
   GENERATOR pm_u1_candidate
   FUNCTION_NAME pm_u1_candidate
-  USE_RUNTIME pm_u1_runtime
+  USE_RUNTIME pm_runtime
   TARGETS ${PM_HALIDE_TARGET}
   HEADER PM_U1_HEADER
   STMT PM_U1_STMT
   DEVICE_CODE PM_U1_DEVICE_CODE)
 
+pm_add_aot(pm_u3_source_build pm_u3_source_build)
+pm_add_aot(pm_u3_source_mip pm_u3_source_mip)
+pm_add_aot(pm_u3_source_analysis pm_u3_source_analysis)
+pm_add_aot(pm_u3_source_preview pm_u3_source_preview)
+pm_add_aot(pm_u3_source_preview_affine pm_u3_source_preview_affine)
+pm_add_aot(pm_u3_ai_prepare pm_u3_ai_prepare)
+pm_add_aot(pm_u3_ai_prepare_affine pm_u3_ai_prepare_affine)
+pm_add_aot(pm_u3_ai_finite_copy pm_u3_ai_finite_copy)
+pm_add_aot(pm_u3_lama_mask_prepare pm_u3_lama_mask_prepare)
+pm_add_aot(pm_u3_ai_argmax pm_u3_ai_argmax)
+pm_add_aot(pm_u3_mask_resample pm_u3_mask_resample)
+pm_add_aot(pm_u3_skin_chroma_reference pm_u3_skin_chroma_reference)
+pm_add_aot(pm_u3_skin_morphology pm_u3_skin_morphology)
+pm_add_aot(pm_u3_stroke_raster pm_u3_stroke_raster)
+pm_add_aot(pm_u3_lama_compose pm_u3_lama_compose)
+pm_add_aot(pm_u3_lama_restore_compose pm_u3_lama_restore_compose)
+pm_add_aot(pm_u3_semantic_mask pm_u3_semantic_mask)
+
 add_library(pm_candidate_bridge STATIC runtime/candidate_bridge.cpp)
 target_link_libraries(pm_candidate_bridge PRIVATE pm_u1_candidate)
 target_compile_options(pm_candidate_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
+add_library(pm_source_bridge STATIC runtime/source_bridge.cpp)
+target_link_libraries(pm_source_bridge PRIVATE
+  pm_u3_source_build pm_u3_source_mip pm_u3_source_analysis pm_u3_source_preview
+  pm_u3_source_preview_affine)
+target_compile_options(pm_source_bridge PRIVATE -Wall -Wextra -Wpedantic)
+
+add_library(pm_ai_bridge STATIC runtime/ai_bridge.cpp)
+target_link_libraries(pm_ai_bridge PRIVATE
+  pm_u3_ai_prepare pm_u3_ai_prepare_affine pm_u3_ai_finite_copy pm_u3_lama_mask_prepare
+  pm_u3_ai_argmax pm_u3_mask_resample pm_u3_skin_chroma_reference pm_u3_skin_morphology
+  pm_u3_lama_restore_compose pm_u3_semantic_mask)
+target_compile_options(pm_ai_bridge PRIVATE -Wall -Wextra -Wpedantic)
+
+add_executable(pm_u3_generator_contract tests/generator_contract.cpp)
+target_link_libraries(pm_u3_generator_contract PRIVATE
+  pm_u3_ai_prepare pm_u3_ai_prepare_affine pm_u3_ai_finite_copy pm_u3_lama_mask_prepare
+  pm_u3_ai_argmax pm_u3_mask_resample pm_u3_skin_chroma_reference pm_u3_skin_morphology
+  pm_u3_stroke_raster pm_u3_lama_compose pm_u3_lama_restore_compose pm_u3_semantic_mask)
+target_compile_options(pm_u3_generator_contract PRIVATE -Wall -Wextra -Wpedantic)
+
+enable_testing()
+add_test(NAME pm_u3_generator_contract COMMAND pm_u3_generator_contract)
+
 add_custom_target(pm_u1_artifacts ALL
-  DEPENDS pm_u1_runtime pm_u1_candidate pm_candidate_bridge
+  DEPENDS pm_runtime pm_u1_candidate pm_candidate_bridge pm_source_bridge pm_ai_bridge
+          pm_u3_source_build pm_u3_source_mip pm_u3_source_analysis pm_u3_source_preview
+          pm_u3_source_preview_affine
+          pm_u3_ai_prepare pm_u3_ai_prepare_affine pm_u3_ai_finite_copy pm_u3_lama_mask_prepare
+          pm_u3_ai_argmax pm_u3_mask_resample pm_u3_skin_chroma_reference
+          pm_u3_skin_morphology pm_u3_stroke_raster pm_u3_lama_compose
+          pm_u3_lama_restore_compose pm_u3_semantic_mask
+          pm_u3_generator_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE})

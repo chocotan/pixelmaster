@@ -108,4 +108,21 @@ impl FaceParser {
     }
 }
 
+impl crate::tensor_boundary::PreparedModelExecutor for FaceParser {
+    fn model(&self) -> pm_render_contract::TensorModel {
+        pm_render_contract::TensorModel::FaceParser
+    }
+
+    fn execute_prepared(
+        &mut self,
+        prepared: pm_engine::PreparedAiInput,
+    ) -> Result<pm_render_contract::SealedTensorBundle> {
+        crate::tensor_boundary::execute_single_input_session(
+            &mut self.session,
+            pm_render_contract::TensorModel::FaceParser,
+            prepared,
+        )
+    }
+}
+
 use anyhow::Context;

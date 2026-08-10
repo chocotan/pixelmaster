@@ -1,0 +1,206 @@
+#include "Halide.h"
+
+using namespace Halide;
+
+namespace {
+
+Expr finite_or_zero(Expr value) {
+    return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);
+}
+
+Expr srgb_to_linear(Expr value) {
+    value = max(value, 0.0f);
+    return select(value <= 0.04045f,
+                  value / 12.92f,
+                  pow((value + 0.055f) / 1.055f, 2.4f));
+}
+
+Expr linear_to_srgb(Expr value) {
+    value = max(value, 0.0f);
+    return select(value <= 0.0031308f,
+                  value * 12.92f,
+                  1.055f * pow(value, 1.0f / 2.4f) - 0.055f);
+}
+
+class SourceBuild : public Generator<SourceBuild> {
+public:
+    Input<Buffer<uint16_t, 3>> source_bits{"source_bits"};
+    Input<int32_t> encoding{"encoding"};  // 0=linear-sRGB, 1=gamma-sRGB
+    Output<Buffer<float, 3>> linear_source{"linear_source"};
+
+    void generate() {
+        Var x{"x"}, y{"y"}, c{"c"};
+        Expr half_value = reinterpret(Float(16), source_bits(x, y, c));
+        Expr value = finite_or_zero(cast<float>(half_value));
+        Expr rgb = select(encoding == 1 && c < 3, srgb_to_linear(value), value);
+        linear_source(x, y, c) = select(c == 3, clamp(value, 0.0f, 1.0f), max(rgb, 0.0f));
+
+        source_bits.dim(2).set_bounds(0, 4).set_stride(1);
+        source_bits.dim(0).set_stride(4);
+        linear_source.dim(2).set_bounds(0, 4).set_stride(1);
+        linear_source.dim(0).set_stride(4);
+        source_bits.set_estimates({{0, 1024}, {0, 768}, {0, 4}});
+        linear_source.set_estimates({{0, 1024}, {0, 768}, {0, 4}});
+
+        if (get_target().has_gpu_feature()) {
+            Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
+            linear_source.gpu_tile(x, y, xo, yo, xi, yi, 16, 16,
+                                   TailStrategy::GuardWithIf).unroll(c);
+        } else {
+            linear_source.vectorize(x, 8).parallel(y).unroll(c);
+        }
+    }
+};
+
+class SourceMip : public Generator<SourceMip> {
+public:
+    Input<Buffer<float, 3>> input{"input"};
+    Output<Buffer<float, 3>> output{"output"};
+
+    void generate() {
+        Var x{"x"}, y{"y"}, c{"c"};
+        Func bounded = BoundaryConditions::repeat_edge(input);
+        output(x, y, c) = (bounded(x * 2, y * 2, c) + bounded(x * 2 + 1, y * 2, c) +
+                           bounded(x * 2, y * 2 + 1, c) + bounded(x * 2 + 1, y * 2 + 1, c)) *
+                          0.25f;
+        input.dim(2).set_bounds(0, 4).set_stride(1);
+        input.dim(0).set_stride(4);
+        output.dim(2).set_bounds(0, 4).set_stride(1);
+        output.dim(0).set_stride(4);
+        input.set_estimates({{0, 1024}, {0, 768}, {0, 4}});
+        output.set_estimates({{0, 512}, {0, 384}, {0, 4}});
+        if (get_target().has_gpu_feature()) {
+            Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
+            output.gpu_tile(x, y, xo, yo, xi, yi, 16, 16,
+                            TailStrategy::GuardWithIf).unroll(c);
+        } else {
+            output.vectorize(x, 8).parallel(y).unroll(c);
+        }
+    }
+};
+
+class SourceAnalysis : public Generator<SourceAnalysis> {
+public:
+    Input<Buffer<float, 3>> source{"source"};
+    Output<Buffer<float, 3>> proxy{"proxy"};
+
+    void generate() {
+        Var x{"x"}, y{"y"}, c{"c"};
+        Func bounded = BoundaryConditions::repeat_edge(source);
+        Expr sx = clamp(cast<int>((cast<float>(x) + 0.5f) *
+                                 cast<float>(source.dim(0).extent()) /
+                                 cast<float>(proxy.dim(0).extent())),
+                        0, source.dim(0).extent() - 1);
+        Expr sy = clamp(cast<int>((cast<float>(y) + 0.5f) *
+                                 cast<float>(source.dim(1).extent()) /
+                                 cast<float>(proxy.dim(1).extent())),
+                        0, source.dim(1).extent() - 1);
+        proxy(x, y, c) = finite_or_zero(bounded(sx, sy, c));
+        source.dim(2).set_bounds(0, 4).set_stride(1);
+        source.dim(0).set_stride(4);
+        proxy.dim(2).set_bounds(0, 3).set_stride(1);
+        proxy.dim(0).set_stride(3);
+        source.set_estimates({{0, 1024}, {0, 768}, {0, 4}});
+        proxy.set_estimates({{0, 64}, {0, 64}, {0, 3}});
+        if (get_target().has_gpu_feature()) {
+            Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
+            proxy.gpu_tile(x, y, xo, yo, xi, yi, 16, 16,
+                           TailStrategy::GuardWithIf).unroll(c);
+        } else {
+            proxy.vectorize(x, 8).parallel(y).unroll(c);
+        }
+    }
+};
+
+class SourcePreview : public Generator<SourcePreview> {
+public:
+    Input<Buffer<float, 3>> source{"source"};
+    Output<Buffer<uint32_t, 2>> frame{"frame"};
+
+    void generate() {
+        Var x{"x"}, y{"y"};
+        Func bounded = BoundaryConditions::repeat_edge(source);
+        Expr fx = (cast<float>(x) + 0.5f) * cast<float>(source.dim(0).extent()) /
+                      cast<float>(frame.dim(0).extent()) -
+                  0.5f;
+        Expr fy = (cast<float>(y) + 0.5f) * cast<float>(source.dim(1).extent()) /
+                      cast<float>(frame.dim(1).extent()) -
+                  0.5f;
+        Expr x0 = cast<int>(floor(fx));
+        Expr y0 = cast<int>(floor(fy));
+        Expr tx = fx - floor(fx);
+        Expr ty = fy - floor(fy);
+        auto sample = [&](int channel) {
+            Expr top = lerp(bounded(x0, y0, channel), bounded(x0 + 1, y0, channel), tx);
+            Expr bottom = lerp(bounded(x0, y0 + 1, channel),
+                               bounded(x0 + 1, y0 + 1, channel), tx);
+            return finite_or_zero(lerp(top, bottom, ty));
+        };
+        Expr r = cast<uint32_t>(clamp(linear_to_srgb(sample(0)), 0.0f, 1.0f) * 255.0f + 0.5f);
+        Expr g = cast<uint32_t>(clamp(linear_to_srgb(sample(1)), 0.0f, 1.0f) * 255.0f + 0.5f);
+        Expr b = cast<uint32_t>(clamp(linear_to_srgb(sample(2)), 0.0f, 1.0f) * 255.0f + 0.5f);
+        frame(x, y) = r | (g << 8) | (b << 16) | (cast<uint32_t>(255) << 24);
+
+        source.dim(2).set_bounds(0, 4).set_stride(1);
+        source.dim(0).set_stride(4);
+        source.set_estimates({{0, 1024}, {0, 768}, {0, 4}});
+        frame.set_estimates({{0, 1024}, {0, 768}});
+        if (get_target().has_gpu_feature()) {
+            Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
+            frame.gpu_tile(x, y, xo, yo, xi, yi, 16, 16,
+                           TailStrategy::GuardWithIf);
+        } else {
+            frame.vectorize(x, 16).parallel(y);
+        }
+    }
+};
+
+class SourcePreviewAffine : public Generator<SourcePreviewAffine> {
+public:
+    Input<Buffer<float, 3>> source{"source"};
+    Input<Buffer<float, 1>> source_from_output{"source_from_output"};
+    Output<Buffer<uint32_t, 2>> frame{"frame"};
+
+    void generate() {
+        Var x{"x"}, y{"y"};
+        Func bounded = BoundaryConditions::repeat_edge(source);
+        Expr fx = source_from_output(0) * (cast<float>(x) + 0.5f) +
+                  source_from_output(1) * (cast<float>(y) + 0.5f) + source_from_output(2);
+        Expr fy = source_from_output(3) * (cast<float>(x) + 0.5f) +
+                  source_from_output(4) * (cast<float>(y) + 0.5f) + source_from_output(5);
+        Expr x0 = cast<int>(floor(fx));
+        Expr y0 = cast<int>(floor(fy));
+        Expr tx = fx - floor(fx);
+        Expr ty = fy - floor(fy);
+        auto sample = [&](int channel) {
+            Expr top = lerp(bounded(x0, y0, channel), bounded(x0 + 1, y0, channel), tx);
+            Expr bottom = lerp(bounded(x0, y0 + 1, channel),
+                               bounded(x0 + 1, y0 + 1, channel), tx);
+            return finite_or_zero(lerp(top, bottom, ty));
+        };
+        Expr r = cast<uint32_t>(clamp(linear_to_srgb(sample(0)), 0.0f, 1.0f) * 255.0f + 0.5f);
+        Expr g = cast<uint32_t>(clamp(linear_to_srgb(sample(1)), 0.0f, 1.0f) * 255.0f + 0.5f);
+        Expr b = cast<uint32_t>(clamp(linear_to_srgb(sample(2)), 0.0f, 1.0f) * 255.0f + 0.5f);
+        frame(x, y) = r | (g << 8) | (b << 16) | (cast<uint32_t>(255) << 24);
+        source.dim(2).set_bounds(0, 4).set_stride(1);
+        source.dim(0).set_stride(4);
+        source_from_output.dim(0).set_bounds(0, 6);
+        source.set_estimates({{0, 1024}, {0, 768}, {0, 4}});
+        source_from_output.set_estimates({{0, 6}});
+        frame.set_estimates({{0, 512}, {0, 512}});
+        if (get_target().has_gpu_feature()) {
+            Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
+            frame.gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+        } else {
+            frame.vectorize(x, 16).parallel(y);
+        }
+    }
+};
+
+}  // namespace
+
+HALIDE_REGISTER_GENERATOR(SourceBuild, pm_u3_source_build)
+HALIDE_REGISTER_GENERATOR(SourceMip, pm_u3_source_mip)
+HALIDE_REGISTER_GENERATOR(SourceAnalysis, pm_u3_source_analysis)
+HALIDE_REGISTER_GENERATOR(SourcePreview, pm_u3_source_preview)
+HALIDE_REGISTER_GENERATOR(SourcePreviewAffine, pm_u3_source_preview_affine)

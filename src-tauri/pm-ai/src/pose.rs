@@ -76,6 +76,23 @@ impl PoseEstimator {
     }
 }
 
+impl crate::tensor_boundary::PreparedModelExecutor for PoseEstimator {
+    fn model(&self) -> pm_render_contract::TensorModel {
+        pm_render_contract::TensorModel::Pose
+    }
+
+    fn execute_prepared(
+        &mut self,
+        prepared: pm_engine::PreparedAiInput,
+    ) -> Result<pm_render_contract::SealedTensorBundle> {
+        crate::tensor_boundary::execute_single_input_session(
+            &mut self.session,
+            pm_render_contract::TensorModel::Pose,
+            prepared,
+        )
+    }
+}
+
 fn prepare_input(image: &image::RgbImage) -> (Array4<f32>, Letterbox) {
     let (width, height) = image.dimensions();
     let scale = (INPUT_SIZE as f32 / width as f32).min(INPUT_SIZE as f32 / height as f32);

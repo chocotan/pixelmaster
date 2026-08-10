@@ -7,18 +7,12 @@
 //! RawTherapee rtengine/amaze_demosaic_RT.cc / rcd_demosaic.cc.
 
 use anyhow::{Context, Result};
+pub use pm_render_contract::SourceEncoding;
 use serde::Serialize;
 use std::io::{BufRead, Seek};
 use std::path::Path;
 
 pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v3";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SourceEncoding {
-    #[default]
-    GammaSrgb,
-    LinearSrgb,
-}
 
 /// IEC 61966-2-1 sRGB encoding for a linear-light component.
 pub fn linear_to_srgb(value: f32) -> f32 {

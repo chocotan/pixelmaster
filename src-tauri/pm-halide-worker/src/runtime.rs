@@ -1,9 +1,12 @@
 #[cfg(feature = "halide-aot")]
 use anyhow::Context;
 use anyhow::{bail, Result};
-use pm_render_contract::{CandidateCase, GpuIdentity, RenderExtent, RenderMetrics};
+use pm_render_contract::{
+    AiTransform, CandidateCase, GpuIdentity, RenderExtent, RenderMetrics, SourceEncoding,
+    TensorModel,
+};
 #[cfg(feature = "halide-aot")]
-use std::ffi::{c_char, CStr};
+use std::ffi::{c_char, c_void, CStr};
 
 #[cfg(feature = "halide-aot")]
 const ERROR_CAPACITY: usize = 512;
@@ -73,6 +76,418 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn pm_u3_source_cache_create(
+        rgba_f16: *const u8,
+        byte_len: usize,
+        width: u32,
+        height: u32,
+        encoding: i32,
+        out_handle: *mut *mut c_void,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u3_source_cache_render(
+        handle: *mut c_void,
+        width: u32,
+        height: u32,
+        rgba8: *mut u8,
+        byte_len: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u3_source_cache_render_affine(
+        handle: *mut c_void,
+        width: u32,
+        height: u32,
+        source_from_output: *const f32,
+        rgba8: *mut u8,
+        byte_len: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u3_source_cache_rebuild_analysis(
+        handle: *mut c_void,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u3_source_cache_destroy(handle: *mut c_void);
+    fn pm_u3_ai_prepare_host(
+        rgba: *const u8,
+        rgba_len: usize,
+        width: u32,
+        height: u32,
+        model: i32,
+        source_from_output: *const f32,
+        mask: *const u8,
+        mask_len: usize,
+        output: *mut f32,
+        output_values: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u3_ai_finite_copy_host(
+        input: *const f32,
+        values: usize,
+        output: *mut f32,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u3_ai_parser_postprocess_host(
+        logits: *const f32,
+        logits_values: usize,
+        width: u32,
+        height: u32,
+        classes: u32,
+        model: i32,
+        rgba: *const u8,
+        rgba_len: usize,
+        output_width: u32,
+        output_height: u32,
+        artifact: *mut u8,
+        artifact_len: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u3_ai_lama_postprocess_host(
+        prediction: *const f32,
+        prediction_values: usize,
+        prediction_width: u32,
+        prediction_height: u32,
+        original: *const u8,
+        original_len: usize,
+        width: u32,
+        height: u32,
+        mask: *const u8,
+        mask_len: usize,
+        artifact: *mut u8,
+        artifact_len: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+}
+
+#[cfg(feature = "halide-aot")]
+pub struct NativeSourceCache {
+    handle: *mut c_void,
+}
+
+#[cfg(feature = "halide-aot")]
+unsafe impl Send for NativeSourceCache {}
+
+#[cfg(feature = "halide-aot")]
+impl NativeSourceCache {
+    pub fn build(
+        rgba_f16: &[u8],
+        width: u32,
+        height: u32,
+        encoding: SourceEncoding,
+    ) -> Result<Self> {
+        let mut handle = std::ptr::null_mut();
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let encoding = match encoding {
+            SourceEncoding::LinearSrgb => 0,
+            SourceEncoding::GammaSrgb => 1,
+        };
+        let status = unsafe {
+            pm_u3_source_cache_create(
+                rgba_f16.as_ptr(),
+                rgba_f16.len(),
+                width,
+                height,
+                encoding,
+                &mut handle,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U3 source-cache build")?;
+        if handle.is_null() {
+            bail!("Halide U3 source-cache build returned a null handle");
+        }
+        Ok(Self { handle })
+    }
+
+    pub fn rebuild_analysis(&mut self) -> Result<()> {
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u3_source_cache_rebuild_analysis(self.handle, error.as_mut_ptr(), error.len())
+        };
+        check_native(status, &error, "Halide U3 source-analysis rebuild")
+    }
+
+    pub fn render_affine(
+        &mut self,
+        extent: RenderExtent,
+        transform: &AiTransform,
+    ) -> Result<Vec<u8>> {
+        let mut rgba = vec![0; extent.rgba8_bytes()?];
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u3_source_cache_render_affine(
+                self.handle,
+                extent.width,
+                extent.height,
+                transform.source_from_output.as_ptr(),
+                rgba.as_mut_ptr(),
+                rgba.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U3 affine source preview")?;
+        Ok(rgba)
+    }
+
+    pub fn render(&mut self, extent: RenderExtent) -> Result<Vec<u8>> {
+        let mut rgba = vec![0; extent.rgba8_bytes()?];
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u3_source_cache_render(
+                self.handle,
+                extent.width,
+                extent.height,
+                rgba.as_mut_ptr(),
+                rgba.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U3 source preview")?;
+        Ok(rgba)
+    }
+}
+
+#[cfg(feature = "halide-aot")]
+impl Drop for NativeSourceCache {
+    fn drop(&mut self) {
+        unsafe { pm_u3_source_cache_destroy(self.handle) };
+    }
+}
+
+#[cfg(not(feature = "halide-aot"))]
+pub struct NativeSourceCache;
+
+#[cfg(not(feature = "halide-aot"))]
+impl NativeSourceCache {
+    pub fn build(
+        _rgba_f16: &[u8],
+        _width: u32,
+        _height: u32,
+        _encoding: SourceEncoding,
+    ) -> Result<Self> {
+        Ok(Self)
+    }
+
+    pub fn rebuild_analysis(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn render_affine(
+        &mut self,
+        _extent: RenderExtent,
+        _transform: &AiTransform,
+    ) -> Result<Vec<u8>> {
+        bail!("pm-halide-worker was built without the development-only halide-aot feature")
+    }
+
+    pub fn render(&mut self, _extent: RenderExtent) -> Result<Vec<u8>> {
+        bail!("pm-halide-worker was built without the development-only halide-aot feature")
+    }
+}
+
+pub fn prepare_ai_input(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    model: TensorModel,
+    transform: &AiTransform,
+    mask: Option<&[u8]>,
+) -> Result<Vec<f32>> {
+    #[cfg(feature = "halide-aot")]
+    {
+        let (model_width, model_height) = model.input_extent();
+        let image_values = usize::try_from(u64::from(model_width) * u64::from(model_height) * 3)?;
+        let values = image_values
+            + if model == TensorModel::Lama {
+                usize::try_from(u64::from(model_width) * u64::from(model_height))?
+            } else {
+                0
+            };
+        let mut output = vec![0.0f32; values];
+        let (mask_ptr, mask_len) =
+            mask.map_or((std::ptr::null(), 0), |value| (value.as_ptr(), value.len()));
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u3_ai_prepare_host(
+                rgba.as_ptr(),
+                rgba.len(),
+                width,
+                height,
+                model_index(model),
+                transform.source_from_output.as_ptr(),
+                mask_ptr,
+                mask_len,
+                output.as_mut_ptr(),
+                output.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U3 AI input preparation")?;
+        Ok(output)
+    }
+    #[cfg(not(feature = "halide-aot"))]
+    {
+        let _ = (rgba, width, height, model, transform, mask);
+        bail!("AI input preparation requires the development-only halide-aot feature")
+    }
+}
+
+pub fn finite_ai_output(input: &[f32]) -> Result<Vec<f32>> {
+    #[cfg(feature = "halide-aot")]
+    {
+        let mut output = vec![0.0; input.len()];
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u3_ai_finite_copy_host(
+                input.as_ptr(),
+                input.len(),
+                output.as_mut_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U3 finite AI output")?;
+        Ok(output)
+    }
+    #[cfg(not(feature = "halide-aot"))]
+    {
+        let _ = input;
+        bail!("AI output postprocessing requires the development-only halide-aot feature")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn postprocess_parser(
+    logits: &[f32],
+    width: u32,
+    height: u32,
+    classes: u32,
+    model: TensorModel,
+    rgba: &[u8],
+    output_width: u32,
+    output_height: u32,
+) -> Result<Vec<u8>> {
+    #[cfg(feature = "halide-aot")]
+    {
+        let (artifact_width, artifact_height, channels) = if model == TensorModel::FaceParser {
+            (width, height, 4)
+        } else {
+            (output_width, output_height, 1)
+        };
+        let mut artifact =
+            vec![
+                0u8;
+                usize::try_from(u64::from(artifact_width) * u64::from(artifact_height) * channels)?
+            ];
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u3_ai_parser_postprocess_host(
+                logits.as_ptr(),
+                logits.len(),
+                width,
+                height,
+                classes,
+                model_index(model),
+                rgba.as_ptr(),
+                rgba.len(),
+                output_width,
+                output_height,
+                artifact.as_mut_ptr(),
+                artifact.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U3 parser postprocess")?;
+        Ok(artifact)
+    }
+    #[cfg(not(feature = "halide-aot"))]
+    {
+        let _ = (
+            logits,
+            width,
+            height,
+            classes,
+            model,
+            rgba,
+            output_width,
+            output_height,
+        );
+        bail!("AI parser postprocessing requires the development-only halide-aot feature")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn postprocess_lama(
+    prediction: &[f32],
+    prediction_width: u32,
+    prediction_height: u32,
+    original: &[u8],
+    width: u32,
+    height: u32,
+    mask: &[u8],
+) -> Result<Vec<u8>> {
+    #[cfg(feature = "halide-aot")]
+    {
+        let mut artifact = vec![0u8; usize::try_from(u64::from(width) * u64::from(height) * 4)?];
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u3_ai_lama_postprocess_host(
+                prediction.as_ptr(),
+                prediction.len(),
+                prediction_width,
+                prediction_height,
+                original.as_ptr(),
+                original.len(),
+                width,
+                height,
+                mask.as_ptr(),
+                mask.len(),
+                artifact.as_mut_ptr(),
+                artifact.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U3 LaMa postprocess")?;
+        Ok(artifact)
+    }
+    #[cfg(not(feature = "halide-aot"))]
+    {
+        let _ = (
+            prediction,
+            prediction_width,
+            prediction_height,
+            original,
+            width,
+            height,
+            mask,
+        );
+        bail!("AI LaMa postprocessing requires the development-only halide-aot feature")
+    }
+}
+
+#[cfg(feature = "halide-aot")]
+const fn model_index(model: TensorModel) -> i32 {
+    match model {
+        TensorModel::Scrfd => 0,
+        TensorModel::Landmark => 1,
+        TensorModel::Pose => 2,
+        TensorModel::FaceParser => 3,
+        TensorModel::BodyParser => 4,
+        TensorModel::Lama => 5,
+    }
 }
 
 #[cfg(feature = "halide-aot")]

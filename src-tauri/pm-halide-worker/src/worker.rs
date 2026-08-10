@@ -1,0 +1,176 @@
+use crate::runtime::NativeSourceCache;
+use anyhow::{bail, Result};
+use pm_render_contract::{
+    ElementType, MappingDescriptor, MappingRole, ReadOnlyMapping, RenderExtent, RevisionSnapshot,
+    SealedMemfd, SourceEncoding, SourceMetadata,
+};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CacheCounters {
+    pub source_builds: u64,
+    pub source_analysis_builds: u64,
+    pub renders: u64,
+}
+
+struct CachedSource {
+    mapping: ReadOnlyMapping,
+    encoding: SourceEncoding,
+    metadata: SourceMetadata,
+    source_analysis_revision: u64,
+    native: NativeSourceCache,
+}
+
+#[derive(Default)]
+pub struct CacheManager {
+    active: Option<CachedSource>,
+    counters: CacheCounters,
+}
+
+impl CacheManager {
+    pub fn descriptor(&self) -> Option<MappingDescriptor> {
+        self.active
+            .as_ref()
+            .map(|source| source.mapping.descriptor())
+    }
+
+    pub fn source_id(&self) -> Option<u64> {
+        self.descriptor().map(|descriptor| descriptor.source_id)
+    }
+
+    pub fn source_analysis_revision(&self) -> Option<u64> {
+        self.active
+            .as_ref()
+            .map(|source| source.source_analysis_revision)
+    }
+
+    pub fn counters(&self) -> CacheCounters {
+        self.counters
+    }
+
+    pub fn source_contract(&self) -> Option<(SourceEncoding, SourceMetadata)> {
+        self.active
+            .as_ref()
+            .map(|source| (source.encoding, source.metadata))
+    }
+
+    pub fn replace_source(
+        &mut self,
+        mapping: ReadOnlyMapping,
+        encoding: SourceEncoding,
+        metadata: SourceMetadata,
+        source_analysis_revision: u64,
+    ) -> Result<()> {
+        metadata.validate()?;
+        if source_analysis_revision == 0 {
+            bail!("source analysis revision must be non-zero");
+        }
+        let descriptor = mapping.descriptor();
+        let native = NativeSourceCache::build(
+            mapping.as_slice(),
+            descriptor.width,
+            descriptor.height,
+            encoding,
+        )?;
+        let replacement = CachedSource {
+            mapping,
+            encoding,
+            metadata,
+            source_analysis_revision,
+            native,
+        };
+        self.active = Some(replacement);
+        self.counters.source_builds = self.counters.source_builds.saturating_add(1);
+        self.counters.source_analysis_builds =
+            self.counters.source_analysis_builds.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn rebuild_source_analysis(
+        &mut self,
+        source_id: u64,
+        source_revision: u64,
+        source_analysis_revision: u64,
+    ) -> Result<()> {
+        let source = self
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot rebuild analysis without a source cache"))?;
+        let descriptor = source.mapping.descriptor();
+        if descriptor.source_id != source_id || descriptor.revision != source_revision {
+            bail!("source-analysis rebuild belongs to another source revision");
+        }
+        if source_analysis_revision <= source.source_analysis_revision {
+            bail!("source-analysis revision is not newer than the active analysis");
+        }
+        source.native.rebuild_analysis()?;
+        source.source_analysis_revision = source_analysis_revision;
+        self.counters.source_analysis_builds =
+            self.counters.source_analysis_builds.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn render_ai_source(&mut self, width: u32, height: u32) -> Result<Vec<u8>> {
+        let source = self
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot prepare AI input without a source cache"))?;
+        let extent = RenderExtent::preview(width, height)?;
+        source.native.render(extent)
+    }
+
+    pub fn render_ai_region(
+        &mut self,
+        width: u32,
+        height: u32,
+        transform: &pm_render_contract::AiTransform,
+    ) -> Result<Vec<u8>> {
+        let source = self
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot prepare AI region without a source cache"))?;
+        let extent = RenderExtent::preview(width, height)?;
+        source.native.render_affine(extent, transform)
+    }
+
+    pub fn ai_source_proxy(&mut self, maximum_edge: u32) -> Result<(Vec<u8>, u32, u32)> {
+        let descriptor = self
+            .descriptor()
+            .ok_or_else(|| anyhow::anyhow!("cannot prepare AI input without a source cache"))?;
+        let scale =
+            (maximum_edge as f64 / f64::from(descriptor.width.max(descriptor.height))).min(1.0);
+        let width = (f64::from(descriptor.width) * scale).round().max(1.0) as u32;
+        let height = (f64::from(descriptor.height) * scale).round().max(1.0) as u32;
+        Ok((self.render_ai_source(width, height)?, width, height))
+    }
+
+    pub fn render(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        extent: RenderExtent,
+    ) -> Result<SealedMemfd> {
+        let source = self
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot render without a source cache"))?;
+        let descriptor = source.mapping.descriptor();
+        if descriptor.source_id != snapshot.source_id
+            || descriptor.revision != snapshot.source_revision
+            || source.source_analysis_revision != snapshot.source_analysis_revision
+        {
+            bail!("render snapshot does not match the active source cache");
+        }
+        let rgba = source.native.render(extent)?;
+        let frame_descriptor = MappingDescriptor::tight(
+            MappingRole::Frame,
+            ElementType::U8,
+            extent.width,
+            extent.height,
+            4,
+            snapshot.source_id,
+            snapshot.generation,
+        )?;
+        let frame = SealedMemfd::create("pm-halide-u3-frame", frame_descriptor, &rgba)?;
+        self.counters.renders = self.counters.renders.saturating_add(1);
+        Ok(frame)
+    }
+}

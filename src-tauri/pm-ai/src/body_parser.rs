@@ -123,8 +123,8 @@ impl BodyParser {
         for i in 0..sh * sw {
             let class = classes[i];
             let p = resized.get_pixel((i % sw) as u32, (i / sw) as u32).0;
-            candidate[i] = !matches!(class, 0 | 1 | 2 | 3) && skin_score(p, ref_cb, ref_cr) > 0.06;
-            if matches!(class, 12 | 13 | 14 | 15) {
+            candidate[i] = !matches!(class, 0..=3) && skin_score(p, ref_cb, ref_cr) > 0.06;
+            if matches!(class, 12..=15) {
                 let x = (i % sw) as i32;
                 let y = (i / sw) as i32;
                 for yy in (y - radius).max(0)..=(y + radius).min(sh as i32 - 1) {
@@ -387,6 +387,23 @@ fn distance_to_segment(point: [f32; 2], start: [f32; 2], end: [f32; 2]) -> f32 {
         start[1] + delta[1] * projection,
     ];
     (point[0] - closest[0]).hypot(point[1] - closest[1])
+}
+
+impl crate::tensor_boundary::PreparedModelExecutor for BodyParser {
+    fn model(&self) -> pm_render_contract::TensorModel {
+        pm_render_contract::TensorModel::BodyParser
+    }
+
+    fn execute_prepared(
+        &mut self,
+        prepared: pm_engine::PreparedAiInput,
+    ) -> Result<pm_render_contract::SealedTensorBundle> {
+        crate::tensor_boundary::execute_single_input_session(
+            &mut self.session,
+            pm_render_contract::TensorModel::BodyParser,
+            prepared,
+        )
+    }
 }
 
 fn chroma(p: [u8; 3]) -> (f32, f32) {

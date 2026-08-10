@@ -11,7 +11,12 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/aot-manifest.toml",
         "src-tauri/pm-halide-worker/halide/resource-budget.toml",
         "src-tauri/pm-halide-worker/halide/generator/pm_generators.cpp",
+        "src-tauri/pm-halide-worker/halide/generator/source_cache.cpp",
+        "src-tauri/pm-halide-worker/halide/generator/ai_host.cpp",
         "src-tauri/pm-halide-worker/halide/runtime/candidate_bridge.cpp",
+        "src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp",
+        "src-tauri/pm-halide-worker/halide/runtime/ai_bridge.cpp",
+        "src-tauri/pm-halide-worker/halide/tests/generator_contract.cpp",
     ] {
         println!("cargo:rerun-if-changed={}", repo_root.join(path).display());
     }
@@ -44,7 +49,7 @@ fn main() {
         return;
     }
 
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("halide-u1");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("halide-u3");
     let status = Command::new("bash")
         .arg(repo_root.join("scripts/build-halide-pipeline.sh"))
         .arg("--out")
@@ -53,7 +58,7 @@ fn main() {
         .status()
         .expect("failed to launch scripts/build-halide-pipeline.sh");
     if !status.success() {
-        panic!("Halide U1 AOT build failed with {status}");
+        panic!("Halide U3 AOT build failed with {status}");
     }
 
     let native_dir = out_dir.join("cmake");

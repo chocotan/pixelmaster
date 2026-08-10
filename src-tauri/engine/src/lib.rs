@@ -13,7 +13,10 @@ pub mod halide_engine;
 pub mod raw;
 pub mod shader;
 
-pub use halide_client::{HalideClient, ShutdownOutcome};
+pub use halide_client::{
+    HalideAiArtifact, HalideAiArtifactPayload, HalideAiRetryRequired, HalideClient,
+    PreparedAiInput, ShutdownOutcome,
+};
 pub use halide_engine::HalideEngine;
 
 pub use decode::{

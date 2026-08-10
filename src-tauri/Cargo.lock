@@ -2870,6 +2870,7 @@ dependencies = [
  "ort",
  "pm-domain",
  "pm-engine",
+ "pm-render-contract",
  "serde",
  "serde_json",
  "sha2",
@@ -2911,6 +2912,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libc",
+ "pm-ai",
+ "pm-engine",
  "pm-render-contract",
  "serde_json",
 ]

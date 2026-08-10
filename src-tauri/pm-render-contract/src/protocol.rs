@@ -1,5 +1,7 @@
 use crate::{
-    MappingDescriptor, MappingRole, ProtocolError, ProtocolResult, RenderExtent, CONTRACT_VERSION,
+    AiArtifactDescriptor, AiDiscardReason, AiTransaction, MappingDescriptor, MappingRole,
+    ProtocolError, ProtocolResult, RenderExtent, SourceEncoding, SourceMetadata,
+    TensorBundleDescriptor, TensorDirection, CONTRACT_VERSION,
 };
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::net::sockopt::{set_socket_timeout, Timeout};
@@ -97,7 +99,10 @@ impl SidecarKind {
             }
             Self::AiMask => {
                 descriptor.role == MappingRole::Sidecar
-                    && descriptor.element_type == crate::ElementType::F16
+                    && matches!(
+                        descriptor.element_type,
+                        crate::ElementType::U8 | crate::ElementType::F16
+                    )
                     && descriptor.channels == 1
             }
             Self::Geometry => {
@@ -161,10 +166,13 @@ pub enum ErrorCode {
     Deadline,
     RendererUnavailable,
     StaleRevision,
+    DuplicateRequest,
+    Capacity,
+    MappingCapacity,
     Unsupported,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Message {
     HealthCheck,
@@ -172,8 +180,47 @@ pub enum Message {
         state: WireWorkerState,
         source_id: Option<u64>,
     },
+    GetCacheStats,
+    CacheStats {
+        source_builds: u64,
+        source_analysis_builds: u64,
+        renders: u64,
+    },
     LoadSource {
         descriptor: MappingDescriptor,
+        encoding: SourceEncoding,
+        metadata: SourceMetadata,
+        source_analysis_revision: u64,
+    },
+    LoadTensorBundle {
+        descriptor: TensorBundleDescriptor,
+    },
+    PrepareAiInput {
+        transaction: AiTransaction,
+    },
+    AiInputPrepared {
+        transaction: AiTransaction,
+        descriptor: TensorBundleDescriptor,
+    },
+    PostprocessAiOutput {
+        transaction: AiTransaction,
+        descriptor: TensorBundleDescriptor,
+    },
+    AiArtifact {
+        descriptor: AiArtifactDescriptor,
+    },
+    CancelAiTransaction {
+        transaction: AiTransaction,
+        reason: AiDiscardReason,
+    },
+    AiTransactionDiscarded {
+        transaction: AiTransaction,
+        reason: AiDiscardReason,
+    },
+    RebuildSourceAnalysis {
+        source_id: u64,
+        source_revision: u64,
+        source_analysis_revision: u64,
     },
     LoadSidecar {
         kind: SidecarKind,
@@ -202,18 +249,71 @@ pub enum Message {
 impl Message {
     pub const fn expected_fds(&self) -> usize {
         match self {
-            Self::LoadSource { .. } | Self::LoadSidecar { .. } | Self::Frame { .. } => 1,
+            Self::LoadSource { .. }
+            | Self::LoadSidecar { .. }
+            | Self::LoadTensorBundle { .. }
+            | Self::AiInputPrepared { .. }
+            | Self::PostprocessAiOutput { .. }
+            | Self::AiArtifact { .. }
+            | Self::Frame { .. } => 1,
             _ => 0,
         }
     }
 
     pub fn validate(&self) -> ProtocolResult<()> {
         match self {
-            Self::LoadSource { descriptor } => {
+            Self::LoadSource {
+                descriptor,
+                metadata,
+                source_analysis_revision,
+                ..
+            } => {
                 descriptor.validate()?;
+                metadata.validate()?;
+                if *source_analysis_revision == 0 {
+                    return Err(ProtocolError::InvalidPacket(
+                        "source analysis revision must be non-zero".into(),
+                    ));
+                };
                 if descriptor.role != MappingRole::Source {
                     return Err(ProtocolError::InvalidPacket(
                         "LoadSource requires a source descriptor".into(),
+                    ));
+                }
+            }
+            Self::LoadTensorBundle { descriptor } => {
+                descriptor.validate()?;
+            }
+            Self::PrepareAiInput { transaction }
+            | Self::CancelAiTransaction { transaction, .. }
+            | Self::AiTransactionDiscarded { transaction, .. } => {
+                transaction.validate()?;
+            }
+            Self::AiInputPrepared {
+                transaction,
+                descriptor,
+            } => {
+                transaction.validate()?;
+                transaction.validate_bundle(descriptor, TensorDirection::Input)?;
+            }
+            Self::PostprocessAiOutput {
+                transaction,
+                descriptor,
+            } => {
+                transaction.validate()?;
+                transaction.validate_bundle(descriptor, TensorDirection::Output)?;
+            }
+            Self::AiArtifact { descriptor } => {
+                descriptor.validate()?;
+            }
+            Self::RebuildSourceAnalysis {
+                source_id,
+                source_revision,
+                source_analysis_revision,
+            } => {
+                if *source_id == 0 || *source_revision == 0 || *source_analysis_revision == 0 {
+                    return Err(ProtocolError::InvalidPacket(
+                        "source-analysis rebuild identity must be non-zero".into(),
                     ));
                 }
             }
@@ -520,7 +620,7 @@ mod tests {
         let payload = br#"{"type":"health-check"}"#;
         assert_eq!(payload.len(), 23);
         let mut golden = vec![
-            80, 77, 82, 50, 1, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            80, 77, 82, 50, 2, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
         golden.extend_from_slice(payload);
         assert_eq!(packet(CONTRACT_VERSION as u16, payload, 0), golden);
@@ -562,7 +662,13 @@ mod tests {
         let descriptor =
             MappingDescriptor::tight(MappingRole::Source, crate::ElementType::F16, 1, 1, 4, 1, 1)
                 .unwrap();
-        let load_payload = serde_json::to_vec(&Message::LoadSource { descriptor }).unwrap();
+        let load_payload = serde_json::to_vec(&Message::LoadSource {
+            descriptor,
+            encoding: crate::SourceEncoding::LinearSrgb,
+            metadata: crate::SourceMetadata::default(),
+            source_analysis_revision: 1,
+        })
+        .unwrap();
         let (sender, receiver) = ProtocolSocket::pair().unwrap();
         raw_send(
             &sender,

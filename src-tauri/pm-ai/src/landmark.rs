@@ -26,9 +26,6 @@ struct Sim {
 }
 
 impl Sim {
-    fn fwd(&self, p: [f32; 2]) -> [f32; 2] {
-        [self.a * p[0] - self.b * p[1] + self.tx, self.b * p[0] + self.a * p[1] + self.ty]
-    }
     fn inv(&self, p: [f32; 2]) -> [f32; 2] {
         // w^-1 = conj(w)/|w|^2 ; t' = -w^-1 t
         let d = (self.a * self.a + self.b * self.b).max(1e-12);
@@ -64,7 +61,12 @@ fn estimate(src: &[[f32; 2]; 5], dst: &[[f32; 2]; 5]) -> Sim {
     }
     let a = re / denom.max(1e-12);
     let b = im / denom.max(1e-12);
-    Sim { a, b, tx: md[0] - (a * ms[0] - b * ms[1]), ty: md[1] - (b * ms[0] + a * ms[1]) }
+    Sim {
+        a,
+        b,
+        tx: md[0] - (a * ms[0] - b * ms[1]),
+        ty: md[1] - (b * ms[0] + a * ms[1]),
+    }
 }
 
 fn sample_bilinear(img: &image::RgbImage, x: f32, y: f32) -> [f32; 3] {
@@ -74,14 +76,17 @@ fn sample_bilinear(img: &image::RgbImage, x: f32, y: f32) -> [f32; 3] {
     let y1 = (y0 + 1).min(img.height() - 1);
     let fx = (x - x0 as f32).clamp(0.0, 1.0);
     let fy = (y - y0 as f32).clamp(0.0, 1.0);
-    let p = |xx: u32, yy: u32| img.get_pixel(xx.min(img.width() - 1), yy.min(img.height() - 1)).0;
+    let p = |xx: u32, yy: u32| {
+        img.get_pixel(xx.min(img.width() - 1), yy.min(img.height() - 1))
+            .0
+    };
+    let [p00, p10, p01, p11] = [p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1)];
     let mut out = [0.0f32; 3];
-    for c in 0..3 {
-        let v = p(x0, y0)[c] as f32 * (1.0 - fx) * (1.0 - fy)
-            + p(x1, y0)[c] as f32 * fx * (1.0 - fy)
-            + p(x0, y1)[c] as f32 * (1.0 - fx) * fy
-            + p(x1, y1)[c] as f32 * fx * fy;
-        out[c] = v;
+    for (c, value) in out.iter_mut().enumerate() {
+        *value = p00[c] as f32 * (1.0 - fx) * (1.0 - fy)
+            + p10[c] as f32 * fx * (1.0 - fy)
+            + p01[c] as f32 * (1.0 - fx) * fy
+            + p11[c] as f32 * fx * fy;
     }
     out
 }
@@ -126,8 +131,14 @@ impl Landmark106 {
             .run(ort::inputs![value])
             .map_err(|e| anyhow::anyhow!("landmark run: {e:?}"))?;
         let (_, value) = outputs.iter().next().context("no output")?;
-        let (_, data) = value.try_extract_tensor::<f32>().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        anyhow::ensure!(data.len() >= 212, "unexpected landmark output {}", data.len());
+        let (_, data) = value
+            .try_extract_tensor::<f32>()
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(
+            data.len() >= 212,
+            "unexpected landmark output {}",
+            data.len()
+        );
         let mut out = Vec::with_capacity(106);
         for i in 0..106 {
             let lx = (data[i * 2] + 1.0) * (SIZE as f32 / 2.0);
@@ -135,6 +146,23 @@ impl Landmark106 {
             out.push(m.fwd_inv_image([lx, ly]));
         }
         Ok(out)
+    }
+}
+
+impl crate::tensor_boundary::PreparedModelExecutor for Landmark106 {
+    fn model(&self) -> pm_render_contract::TensorModel {
+        pm_render_contract::TensorModel::Landmark
+    }
+
+    fn execute_prepared(
+        &mut self,
+        prepared: pm_engine::PreparedAiInput,
+    ) -> Result<pm_render_contract::SealedTensorBundle> {
+        crate::tensor_boundary::execute_single_input_session(
+            &mut self.session,
+            pm_render_contract::TensorModel::Landmark,
+            prepared,
+        )
     }
 }
 

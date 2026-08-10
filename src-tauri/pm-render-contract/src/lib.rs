@@ -2,6 +2,8 @@ mod error;
 mod lifecycle;
 mod mapping;
 mod protocol;
+mod source;
+mod tensor;
 
 pub use error::{ProtocolError, ProtocolResult};
 pub use lifecycle::{FailureAction, Lifecycle, RendererState};
@@ -15,11 +17,18 @@ pub use protocol::{
     RENDER_SCHEMA_REVISION,
 };
 
+pub use source::{SourceEncoding, SourceMetadata};
+pub use tensor::{
+    AiArtifactDescriptor, AiArtifactKind, AiArtifactPayloadDescriptor, AiDiscardReason,
+    AiTransaction, AiTransform, ReadOnlyTensorBundle, SealedTensorBundle, TensorBundleDescriptor,
+    TensorDirection, TensorModel, TensorSlotDescriptor, MAX_TENSOR_SLOTS, TENSOR_ALIGNMENT,
+};
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-pub const CONTRACT_VERSION: u32 = 1;
+pub const CONTRACT_VERSION: u32 = 2;
 pub const MAX_SOURCE_PIXELS: u64 = 100_000_000;
 pub const MAX_SOURCE_DIMENSION: u32 = 16_384;
 pub const MAX_PREVIEW_WIDTH: u32 = 4_096;

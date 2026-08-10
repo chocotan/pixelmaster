@@ -3,7 +3,6 @@
 //! M2 models: SCRFD (face detect + 5 kps). All inference runs off the render
 //! path on downscaled mips; editing itself does zero inference (AIContext).
 
-use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 pub mod body_parser;
@@ -14,6 +13,7 @@ pub mod parser;
 pub mod pose;
 pub mod reconcile;
 pub mod scrfd;
+pub mod tensor_boundary;
 pub mod warp;
 
 /// One detected face, coordinates in source-image pixels.

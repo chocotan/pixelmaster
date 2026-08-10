@@ -1,10 +1,13 @@
 use std::time::{Duration, Instant};
 
 use pm_render_contract::{
-    validate_received_fd, CandidateCase, ElementType, FailureAction, GpuIdentity, Lifecycle,
-    MappingDescriptor, MappingRole, Message, ProtocolSocket, ReadOnlyMapping, RenderExtent,
-    RevisionSnapshot, SealedMemfd, SidecarKind, WorkerResponse, CONTRACT_VERSION,
-    MAX_PREVIEW_PIXELS, U1_EXTENTS,
+    validate_received_fd, AiArtifactDescriptor, AiArtifactKind, AiArtifactPayloadDescriptor,
+    AiDiscardReason, AiTransaction, AiTransform, CandidateCase, ElementType, FailureAction,
+    GpuIdentity, Lifecycle, MappingDescriptor, MappingRole, Message, ProtocolSocket,
+    ReadOnlyMapping, ReadOnlyTensorBundle, RenderExtent, RendererState, RevisionSnapshot,
+    SealedMemfd, SealedTensorBundle, SidecarKind, SourceEncoding, SourceMetadata,
+    TensorBundleDescriptor, TensorDirection, TensorModel, TensorSlotDescriptor, WorkerResponse,
+    CONTRACT_VERSION, MAX_PREVIEW_PIXELS, U1_EXTENTS,
 };
 
 #[test]
@@ -141,7 +144,16 @@ fn protocol_rejects_descriptor_count_mismatch_before_send() {
     let descriptor =
         MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 1, 1, 4, 7, 1).unwrap();
     assert!(sender
-        .send(1, &Message::LoadSource { descriptor }, &[])
+        .send(
+            1,
+            &Message::LoadSource {
+                descriptor,
+                encoding: SourceEncoding::LinearSrgb,
+                metadata: SourceMetadata::default(),
+                source_analysis_revision: 1,
+            },
+            &[],
+        )
         .is_err());
     let sealed = SealedMemfd::create("pm-extra-fd", descriptor, &[0; 8]).unwrap();
     assert!(sender
@@ -234,6 +246,9 @@ fn lifecycle_rejects_stale_frames_and_allows_only_one_automatic_restart() {
     lifecycle.resume_render(snapshot(3)).unwrap();
     lifecycle.render_rejected().unwrap();
 
+    lifecycle.maintenance_restart().unwrap();
+    assert_eq!(lifecycle.state(), RendererState::Restarting);
+    lifecycle.worker_ready().unwrap();
     assert_eq!(lifecycle.record_failure(), FailureAction::RestartAndReplay);
     lifecycle.worker_ready().unwrap();
     lifecycle
@@ -257,6 +272,253 @@ fn lifecycle_rejects_stale_frames_and_allows_only_one_automatic_restart() {
         })
         .unwrap();
     assert_eq!(lifecycle.record_failure(), FailureAction::RestartAndReplay);
+}
+
+#[test]
+fn source_encoding_and_metadata_are_explicit_and_bounded() {
+    assert_ne!(SourceEncoding::LinearSrgb, SourceEncoding::GammaSrgb);
+    assert!(SourceMetadata::default().validate().is_ok());
+    assert!(SourceMetadata {
+        as_shot_kelvin: Some(6500.0),
+        as_shot_tint: Some(-12.5),
+    }
+    .validate()
+    .is_ok());
+    assert!(SourceMetadata {
+        as_shot_kelvin: Some(f32::NAN),
+        as_shot_tint: Some(0.0),
+    }
+    .validate()
+    .is_err());
+    assert!(SourceMetadata {
+        as_shot_kelvin: Some(6500.0),
+        as_shot_tint: None,
+    }
+    .validate()
+    .is_err());
+}
+
+fn tensor_slot(slot: u16, offset: u64, shape: Vec<u32>) -> TensorSlotDescriptor {
+    TensorSlotDescriptor {
+        model: TensorModel::Scrfd,
+        direction: TensorDirection::Input,
+        request_id: 44,
+        slot,
+        element_type: ElementType::F32,
+        rank: shape.len() as u8,
+        shape,
+        offset,
+        length: 48,
+        source_id: 7,
+        source_revision: 3,
+        revision: 9,
+    }
+}
+
+#[test]
+fn tensor_bundle_validates_nchw_shape_offsets_and_non_overlap() {
+    let valid = TensorBundleDescriptor {
+        byte_len: 112,
+        source_id: 7,
+        source_revision: 3,
+        revision: 9,
+        slots: vec![
+            tensor_slot(0, 0, vec![1, 3, 2, 2]),
+            tensor_slot(1, 64, vec![1, 3, 2, 2]),
+        ],
+    };
+    valid.validate().unwrap();
+
+    let mut overlap = valid.clone();
+    overlap.slots[1].offset = 32;
+    assert!(overlap.validate().is_err());
+
+    let mut wrong_shape = valid.clone();
+    wrong_shape.slots[0].shape = vec![1, 2, 2, 2];
+    assert!(wrong_shape.validate().is_err());
+
+    let mut wrong_rank = valid.clone();
+    wrong_rank.slots[0].rank = 3;
+    assert!(wrong_rank.validate().is_err());
+}
+
+#[test]
+fn sealed_tensor_bundle_maps_read_only_and_preserves_slot_offsets() {
+    let descriptor = TensorBundleDescriptor {
+        byte_len: 112,
+        source_id: 7,
+        source_revision: 3,
+        revision: 9,
+        slots: vec![
+            tensor_slot(0, 0, vec![1, 3, 2, 2]),
+            tensor_slot(1, 64, vec![1, 3, 2, 2]),
+        ],
+    };
+    let payload: Vec<u8> = (0..112).collect();
+    let sealed =
+        SealedTensorBundle::create("pm-tensor-bundle", descriptor.clone(), &payload).unwrap();
+    assert!(rustix::fs::ftruncate(sealed.as_fd(), 1).is_err());
+    let mapped = ReadOnlyTensorBundle::from_received(sealed.into_fd(), descriptor).unwrap();
+    assert_eq!(mapped.as_slice(), payload);
+    assert_eq!(&mapped.as_slice()[64..112], &payload[64..112]);
+}
+
+#[test]
+fn load_source_v2_and_tensor_bundle_require_exactly_one_fd() {
+    let source =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 1, 1, 4, 7, 3).unwrap();
+    let load = Message::LoadSource {
+        descriptor: source,
+        encoding: SourceEncoding::LinearSrgb,
+        metadata: SourceMetadata::default(),
+        source_analysis_revision: 1,
+    };
+    assert_eq!(load.expected_fds(), 1);
+    load.validate().unwrap();
+
+    let bundle = TensorBundleDescriptor {
+        byte_len: 48,
+        source_id: 7,
+        source_revision: 3,
+        revision: 9,
+        slots: vec![tensor_slot(0, 0, vec![1, 3, 2, 2])],
+    };
+    let tensor = Message::LoadTensorBundle { descriptor: bundle };
+    assert_eq!(tensor.expected_fds(), 1);
+    tensor.validate().unwrap();
+}
+
+#[test]
+fn packed_frame_descriptor_rejects_row_padding() {
+    let packed =
+        MappingDescriptor::tight(MappingRole::Frame, ElementType::U8, 3, 2, 4, 7, 1).unwrap();
+    assert_eq!(packed.row_stride_bytes, 12);
+    let padded = MappingDescriptor {
+        row_stride_bytes: 16,
+        byte_len: 32,
+        ..packed
+    };
+    assert!(padded.validate().is_err());
+}
+
+#[test]
+fn ai_transaction_messages_have_strict_one_fd_contracts_and_identity() {
+    let transaction = AiTransaction {
+        model: TensorModel::Scrfd,
+        request_id: 44,
+        source_id: 7,
+        source_revision: 3,
+        source_analysis_revision: 5,
+        tensor_revision: 9,
+        ai_revision: 14,
+        auxiliary_revision: 8,
+        transform: AiTransform {
+            identity: 19,
+            output_width: 512,
+            output_height: 512,
+            source_from_output: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        },
+    };
+    let prepare = Message::PrepareAiInput {
+        transaction: transaction.clone(),
+    };
+    assert_eq!(prepare.expected_fds(), 0);
+    prepare.validate().unwrap();
+
+    let input = TensorBundleDescriptor {
+        byte_len: 48,
+        source_id: 7,
+        source_revision: 3,
+        revision: 9,
+        slots: vec![tensor_slot(0, 0, vec![1, 3, 2, 2])],
+    };
+    let prepared = Message::AiInputPrepared {
+        transaction: transaction.clone(),
+        descriptor: input,
+    };
+    assert_eq!(prepared.expected_fds(), 1);
+    prepared.validate().unwrap();
+
+    let output = TensorBundleDescriptor {
+        byte_len: 48,
+        source_id: 7,
+        source_revision: 3,
+        revision: 9,
+        slots: vec![TensorSlotDescriptor {
+            direction: TensorDirection::Output,
+            ..tensor_slot(0, 0, vec![1, 3, 2, 2])
+        }],
+    };
+    let postprocess = Message::PostprocessAiOutput {
+        transaction: transaction.clone(),
+        descriptor: output.clone(),
+    };
+    assert_eq!(postprocess.expected_fds(), 1);
+    postprocess.validate().unwrap();
+
+    let tensor_artifact = Message::AiArtifact {
+        descriptor: AiArtifactDescriptor {
+            kind: AiArtifactKind::DetectionTensors,
+            transaction: transaction.clone(),
+            payload: AiArtifactPayloadDescriptor::Tensor { bundle: output },
+        },
+    };
+    assert_eq!(tensor_artifact.expected_fds(), 1);
+    tensor_artifact.validate().unwrap();
+    let wrong_storage = Message::AiArtifact {
+        descriptor: AiArtifactDescriptor {
+            kind: AiArtifactKind::DetectionTensors,
+            transaction: transaction.clone(),
+            payload: AiArtifactPayloadDescriptor::Mapping {
+                mapping: MappingDescriptor::tight(
+                    MappingRole::Sidecar,
+                    ElementType::U8,
+                    1,
+                    1,
+                    1,
+                    transaction.source_id,
+                    transaction.ai_revision,
+                )
+                .unwrap(),
+            },
+        },
+    };
+    assert!(wrong_storage.validate().is_err());
+
+    let cancel = Message::CancelAiTransaction {
+        transaction,
+        reason: AiDiscardReason::Superseded,
+    };
+    assert_eq!(cancel.expected_fds(), 0);
+    cancel.validate().unwrap();
+    assert_ne!(
+        AiArtifactKind::FaceSemanticMask,
+        AiArtifactKind::BodySkinMask
+    );
+}
+
+#[test]
+fn ai_transaction_rejects_non_finite_transform_and_zero_identity() {
+    let mut transaction = AiTransaction {
+        model: TensorModel::Pose,
+        request_id: 91,
+        source_id: 7,
+        source_revision: 3,
+        source_analysis_revision: 5,
+        tensor_revision: 12,
+        ai_revision: 14,
+        auxiliary_revision: 8,
+        transform: AiTransform {
+            identity: 0,
+            output_width: 640,
+            output_height: 640,
+            source_from_output: [1.0, 0.0, 0.0, 0.0, 1.0, f32::NAN],
+        },
+    };
+    assert!(transaction.validate().is_err());
+    transaction.transform.identity = 1;
+    transaction.transform.source_from_output[5] = 0.0;
+    transaction.validate().unwrap();
 }
 
 #[test]

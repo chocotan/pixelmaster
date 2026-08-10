@@ -13,3 +13,7 @@ anyhow = "1"
 libc = "0.2"
 pm-render-contract = { path = "../pm-render-contract" }
 serde_json = "1"
+
+[dev-dependencies]
+pm-ai = { path = "../pm-ai" }
+pm-engine = { path = "../engine" }

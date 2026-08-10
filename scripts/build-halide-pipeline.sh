@@ -81,9 +81,25 @@ verify_hash "$halide_root/bin/gengen" "$(manifest_value gengen_sha256)"
 verify_hash "$halide_root/bin/get_host_target" "$(manifest_value host_target_tool_sha256)"
 
 verify_source "src-tauri/pm-halide-worker/halide/generator/pm_generators.cpp" generator_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/source_cache.cpp" source_cache_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/ai_host.cpp" ai_host_sha256
 verify_source "src-tauri/pm-halide-worker/halide/runtime/candidate_bridge.cpp" bridge_sha256
+verify_source "src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp" source_bridge_sha256
+verify_source "src-tauri/pm-halide-worker/halide/runtime/ai_bridge.cpp" ai_bridge_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/generator_contract.cpp" generator_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/resource-budget.toml" resource_budget_sha256
 verify_source "src-tauri/pm-halide-worker/halide/CMakeLists.txt" cmake_sha256
+
+if grep -Fq 'Buffer<uint16_t> source_bits;' \
+  src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp; then
+  echo "source cache must not retain the consumed RGBA-f16 input buffer" >&2
+  exit 3
+fi
+grep -Fq 'auto source_bits = Buffer<uint16_t>::make_interleaved' \
+  src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp || {
+  echo "source cache build is missing its scoped RGBA-f16 input" >&2
+  exit 3
+}
 
 build_dir="$out_dir/cmake"
 cmake -G Ninja -S "$source_dir" -B "$build_dir" \
@@ -91,16 +107,20 @@ cmake -G Ninja -S "$source_dir" -B "$build_dir" \
   -DHalide_DIR="$halide_root/lib/cmake/Halide" \
   -DPM_HALIDE_TARGET="$(manifest_value target_request)"
 cmake --build "$build_dir" --target pm_u1_artifacts -j "${PM_HALIDE_BUILD_JOBS:-4}"
+ctest --test-dir "$build_dir" --output-on-failure
 
 for artifact in \
   "$build_dir/libpm_candidate_bridge.a" \
+  "$build_dir/libpm_source_bridge.a" \
+  "$build_dir/libpm_ai_bridge.a" \
   "$build_dir/libpm_u1_candidate.a" \
-  "$build_dir/libpm_u1_runtime.a" \
+  "$build_dir/libpm_runtime.a" \
   "$build_dir/pm_u1_candidate.o" \
-  "$build_dir/pm_u1_runtime.o" \
+  "$build_dir/pm_runtime.o" \
   "$build_dir/pm_u1_candidate.h" \
   "$build_dir/pm_u1_candidate.device_code" \
-  "$build_dir/pm_u1_candidate.stmt"; do
+  "$build_dir/pm_u1_candidate.stmt" \
+  "$build_dir/pm_u3_generator_contract"; do
   [[ -f "$artifact" ]] || { echo "missing generated AOT artifact: $artifact" >&2; exit 4; }
 done
 
@@ -109,8 +129,27 @@ mri="$build_dir/pm_halide_u1.mri"
 cat >"$mri" <<EOF
 create $bundle
 addlib $build_dir/libpm_candidate_bridge.a
+addlib $build_dir/libpm_source_bridge.a
+addlib $build_dir/libpm_ai_bridge.a
 addlib $build_dir/libpm_u1_candidate.a
-addlib $build_dir/libpm_u1_runtime.a
+addlib $build_dir/libpm_u3_source_build.a
+addlib $build_dir/libpm_u3_source_mip.a
+addlib $build_dir/libpm_u3_source_analysis.a
+addlib $build_dir/libpm_u3_source_preview.a
+addlib $build_dir/libpm_u3_source_preview_affine.a
+addlib $build_dir/libpm_u3_ai_prepare.a
+addlib $build_dir/libpm_u3_ai_prepare_affine.a
+addlib $build_dir/libpm_u3_ai_finite_copy.a
+addlib $build_dir/libpm_u3_lama_mask_prepare.a
+addlib $build_dir/libpm_u3_ai_argmax.a
+addlib $build_dir/libpm_u3_mask_resample.a
+addlib $build_dir/libpm_u3_skin_chroma_reference.a
+addlib $build_dir/libpm_u3_skin_morphology.a
+addlib $build_dir/libpm_u3_stroke_raster.a
+addlib $build_dir/libpm_u3_lama_compose.a
+addlib $build_dir/libpm_u3_lama_restore_compose.a
+addlib $build_dir/libpm_u3_semantic_mask.a
+addlib $build_dir/libpm_runtime.a
 save
 end
 EOF
@@ -157,7 +196,7 @@ grep -aq "\.target $(manifest_value ptx_target)" "$build_dir/pm_u1_candidate.dev
 }
 
 candidate_sha="$(sha256sum "$build_dir/pm_u1_candidate.o" | awk '{print $1}')"
-runtime_sha="$(sha256sum "$build_dir/pm_u1_runtime.o" | awk '{print $1}')"
+runtime_sha="$(sha256sum "$build_dir/pm_runtime.o" | awk '{print $1}')"
 device_code_sha="$(sha256sum "$build_dir/pm_u1_candidate.device_code" | awk '{print $1}')"
 expected_candidate="$(manifest_value candidate_object_sha256)"
 expected_runtime="$(manifest_value runtime_object_sha256)"
@@ -168,9 +207,35 @@ if [[ "$expected_candidate" != "pending-u1-build" ]]; then
   [[ "$device_code_sha" == "$expected_device" ]] || { echo "device code identity mismatch" >&2; exit 4; }
 fi
 
+for identity in \
+  "pm_u3_source_build.o:source_build_object_sha256" \
+  "pm_u3_source_mip.o:source_mip_object_sha256" \
+  "pm_u3_source_analysis.o:source_analysis_object_sha256" \
+  "pm_u3_source_preview.o:source_preview_object_sha256" \
+  "pm_u3_source_preview_affine.o:source_preview_affine_object_sha256" \
+  "pm_u3_ai_prepare.o:ai_prepare_object_sha256" \
+  "pm_u3_ai_prepare_affine.o:ai_prepare_affine_object_sha256" \
+  "pm_u3_ai_finite_copy.o:ai_finite_copy_object_sha256" \
+  "pm_u3_lama_mask_prepare.o:lama_mask_prepare_object_sha256" \
+  "pm_u3_ai_argmax.o:ai_argmax_object_sha256" \
+  "pm_u3_mask_resample.o:mask_resample_object_sha256" \
+  "pm_u3_skin_chroma_reference.o:skin_chroma_reference_object_sha256" \
+  "pm_u3_skin_morphology.o:skin_morphology_object_sha256" \
+  "pm_u3_stroke_raster.o:stroke_raster_object_sha256" \
+  "pm_u3_lama_compose.o:lama_compose_object_sha256" \
+  "pm_u3_lama_restore_compose.o:lama_restore_compose_object_sha256" \
+  "pm_u3_semantic_mask.o:semantic_mask_object_sha256"; do
+  artifact="${identity%%:*}"
+  key="${identity#*:}"
+  expected_identity="$(manifest_value "$key")"
+  if [[ "$expected_identity" != "pending-u3-build" ]]; then
+    verify_hash "$build_dir/$artifact" "$expected_identity"
+  fi
+done
+
 cp "$halide_root/share/doc/Halide/LICENSE.txt" "$out_dir/Halide-LICENSE.txt"
 cat >"$out_dir/aot-build-manifest.txt" <<EOF
-schema_version=1
+schema_version=2
 halide_version=$(manifest_value halide_version)
 source_commit=$(manifest_value source_commit)
 archive_sha256=$(manifest_value archive_sha256)
@@ -192,6 +257,6 @@ maximum_halo_pixels=32
 static_shared_memory_bytes=0
 EOF
 
-printf 'Halide U1 AOT ready: %s\n' "$out_dir"
+printf 'Halide U3 AOT ready: %s\n' "$out_dir"
 printf 'candidate_object_sha256=%s\nruntime_object_sha256=%s\ndevice_code_sha256=%s\n' \
   "$candidate_sha" "$runtime_sha" "$device_code_sha"

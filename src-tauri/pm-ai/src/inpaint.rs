@@ -67,6 +67,19 @@ impl LamaInpaint {
     }
 }
 
+impl crate::tensor_boundary::PreparedModelExecutor for LamaInpaint {
+    fn model(&self) -> pm_render_contract::TensorModel {
+        pm_render_contract::TensorModel::Lama
+    }
+
+    fn execute_prepared(
+        &mut self,
+        prepared: pm_engine::PreparedAiInput,
+    ) -> Result<pm_render_contract::SealedTensorBundle> {
+        crate::tensor_boundary::execute_lama_session(&mut self.session, prepared)
+    }
+}
+
 fn model_transform(width: u32, height: u32) -> ModelTransform {
     let scale = SIZE as f32 / width.max(height) as f32;
     let scaled_width = ((width as f32 * scale).round() as u32).clamp(1, SIZE);

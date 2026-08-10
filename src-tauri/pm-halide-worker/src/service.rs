@@ -1,47 +1,158 @@
+#[cfg(feature = "halide-aot")]
+use crate::runtime;
+use crate::worker::CacheManager;
+#[cfg(feature = "halide-aot")]
+use anyhow::{Context, Result as AnyResult};
+#[cfg(feature = "halide-aot")]
+use pm_render_contract::AiArtifactPayloadDescriptor;
 use pm_render_contract::{
-    mapping_identity, ErrorCode, MappingDescriptor, MappingIdentity, Message, Packet,
-    ProtocolError, ProtocolResult, ProtocolSocket, ReadOnlyMapping, RevisionDomain,
-    RevisionSnapshot, SidecarKind, WireWorkerState, AOT_PIPELINE_REVISION, RENDER_SCHEMA_REVISION,
+    mapping_identity, AiArtifactDescriptor, AiArtifactKind, AiTransaction, ErrorCode,
+    MappingDescriptor, MappingIdentity, Message, Packet, ProtocolError, ProtocolResult,
+    ProtocolSocket, ReadOnlyMapping, ReadOnlyTensorBundle, RevisionDomain, RevisionSnapshot,
+    SidecarKind, TensorBundleDescriptor, WireWorkerState, AOT_PIPELINE_REVISION,
+    RENDER_SCHEMA_REVISION,
 };
-use std::collections::{HashMap, HashSet};
+#[cfg(feature = "halide-aot")]
+use pm_render_contract::{
+    ElementType, MappingRole, SealedMemfd, SealedTensorBundle, TensorDirection, TensorModel,
+    TensorSlotDescriptor, TENSOR_ALIGNMENT,
+};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, OwnedFd};
 
+const MAX_IN_FLIGHT_AI: usize = 8;
+const MAX_FINISHED_AI: usize = 64;
+const MAX_USED_MAPPINGS: usize = 65_536;
+
+#[derive(Debug)]
+struct MappingReceiveError {
+    code: ErrorCode,
+    detail: String,
+}
+
+impl MappingReceiveError {
+    fn bad_descriptor(detail: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::BadDescriptor,
+            detail: detail.into(),
+        }
+    }
+
+    #[cfg(feature = "halide-aot")]
+    fn stale_revision(detail: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::StaleRevision,
+            detail: detail.into(),
+        }
+    }
+
+    fn mapping_capacity(detail: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::MappingCapacity,
+            detail: detail.into(),
+        }
+    }
+
+    fn protocol(error: ProtocolError) -> Self {
+        Self::bad_descriptor(error.to_string())
+    }
+}
+
 #[derive(Default)]
+struct MappingHistory {
+    identities: HashSet<MappingIdentity>,
+    capacity: usize,
+}
+
+impl MappingHistory {
+    fn production() -> Self {
+        Self::with_capacity(MAX_USED_MAPPINGS)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            identities: HashSet::new(),
+            capacity,
+        }
+    }
+
+    fn remember(&mut self, identity: MappingIdentity) -> Result<(), MappingReceiveError> {
+        if self.identities.contains(&identity) {
+            return Err(MappingReceiveError::bad_descriptor(
+                "mapping descriptor was already consumed by this worker",
+            ));
+        }
+        if self.identities.len() >= self.capacity {
+            return Err(MappingReceiveError::mapping_capacity(
+                "worker consumed-mapping identity table is full",
+            ));
+        }
+        self.identities.insert(identity);
+        Ok(())
+    }
+}
+
 struct ServiceState {
-    source: Option<ReadOnlyMapping>,
+    cache: CacheManager,
     sidecars: HashMap<SidecarKind, ReadOnlyMapping>,
+    in_flight_ai: HashMap<u64, AiTransaction>,
+    finished_ai: VecDeque<u64>,
+    ai_artifacts: HashMap<AiArtifactKind, AiArtifactDescriptor>,
+    newest_accepted_ai_revision: Option<u64>,
     latest_snapshot: Option<RevisionSnapshot>,
-    used_mappings: HashSet<MappingIdentity>,
+    used_mappings: MappingHistory,
+}
+
+impl Default for ServiceState {
+    fn default() -> Self {
+        Self {
+            cache: CacheManager::default(),
+            sidecars: HashMap::new(),
+            in_flight_ai: HashMap::new(),
+            finished_ai: VecDeque::new(),
+            ai_artifacts: HashMap::new(),
+            newest_accepted_ai_revision: None,
+            latest_snapshot: None,
+            used_mappings: MappingHistory::production(),
+        }
+    }
 }
 
 impl ServiceState {
+    fn with_mapping_capacity(mapping_capacity: usize) -> Self {
+        Self {
+            cache: CacheManager::default(),
+            sidecars: HashMap::new(),
+            in_flight_ai: HashMap::new(),
+            finished_ai: VecDeque::new(),
+            ai_artifacts: HashMap::new(),
+            newest_accepted_ai_revision: None,
+            latest_snapshot: None,
+            used_mappings: MappingHistory::with_capacity(mapping_capacity),
+        }
+    }
+
     fn source_id(&self) -> Option<u64> {
-        self.source
-            .as_ref()
-            .map(|mapping| mapping.descriptor().source_id)
+        self.cache.source_id()
     }
 
     fn wire_state(&self) -> WireWorkerState {
-        if self.source.is_some() {
+        if self.cache.source_id().is_some() {
             WireWorkerState::Ready
         } else {
             WireWorkerState::Starting
         }
     }
 
-    fn accepts_snapshot(&mut self, snapshot: RevisionSnapshot) -> bool {
-        let source_matches = self.source.as_ref().is_some_and(|source| {
-            let descriptor = source.descriptor();
+    fn accepts_snapshot(&self, snapshot: RevisionSnapshot) -> bool {
+        let source_matches = self.cache.descriptor().is_some_and(|descriptor| {
             descriptor.source_id == snapshot.source_id
                 && descriptor.revision == snapshot.source_revision
         });
         if !source_matches
             || snapshot.schema_revision != RENDER_SCHEMA_REVISION
             || snapshot.aot_revision != AOT_PIPELINE_REVISION
-            || !self.domain_matches(
-                RevisionDomain::SourceAnalysis,
-                snapshot.source_analysis_revision,
-            )
+            || self.cache.source_analysis_revision() != Some(snapshot.source_analysis_revision)
             || !self.domain_matches(RevisionDomain::Ai, snapshot.ai_revision)
             || !self.domain_matches(RevisionDomain::Geometry, snapshot.geometry_revision)
             || !self.domain_matches(RevisionDomain::Curve, snapshot.curve_revision)
@@ -62,11 +173,66 @@ impl ServiceState {
         }) {
             return false;
         }
-        self.latest_snapshot = Some(snapshot);
         true
     }
 
+    fn finish_ai(&mut self, request_id: u64) {
+        self.in_flight_ai.remove(&request_id);
+        self.finished_ai.push_back(request_id);
+        while self.finished_ai.len() > MAX_FINISHED_AI {
+            self.finished_ai.pop_front();
+        }
+    }
+
+    fn remember_mapping(&mut self, identity: MappingIdentity) -> Result<(), MappingReceiveError> {
+        self.used_mappings.remember(identity)
+    }
+
+    #[cfg(feature = "halide-aot")]
+    fn accept_ai_revision(&mut self, ai_revision: u64) {
+        self.supersede_lower_ai_revisions(ai_revision);
+        self.newest_accepted_ai_revision = Some(
+            self.newest_accepted_ai_revision
+                .map_or(ai_revision, |current| current.max(ai_revision)),
+        );
+    }
+
+    #[cfg(feature = "halide-aot")]
+    fn supersede_lower_ai_revisions(&mut self, ai_revision: u64) {
+        let superseded = self
+            .in_flight_ai
+            .iter()
+            .filter_map(|(request_id, transaction)| {
+                (transaction.ai_revision < ai_revision).then_some(*request_id)
+            })
+            .collect::<Vec<_>>();
+        for request_id in superseded {
+            self.finish_ai(request_id);
+        }
+    }
+
+    fn accepts_ai_transaction(&self, transaction: &AiTransaction) -> bool {
+        let revision_is_current = self
+            .newest_accepted_ai_revision
+            .is_none_or(|revision| transaction.ai_revision >= revision);
+        revision_is_current
+            && self.cache.descriptor().is_some_and(|descriptor| {
+                descriptor.source_id == transaction.source_id
+                    && descriptor.revision == transaction.source_revision
+                    && self.cache.source_analysis_revision()
+                        == Some(transaction.source_analysis_revision)
+            })
+    }
+
     fn domain_matches(&self, domain: RevisionDomain, revision: u64) -> bool {
+        if domain == RevisionDomain::Ai
+            && self
+                .ai_artifacts
+                .values()
+                .any(|artifact| artifact.transaction.ai_revision == revision)
+        {
+            return true;
+        }
         let mut matching_domain_seen = false;
         for (kind, mapping) in &self.sidecars {
             if kind.revision_domain() != domain {
@@ -82,7 +248,20 @@ impl ServiceState {
 }
 
 pub fn serve(socket: ProtocolSocket) -> ProtocolResult<()> {
-    let mut state = ServiceState::default();
+    serve_with_mapping_capacity(socket, MAX_USED_MAPPINGS)
+}
+
+#[doc(hidden)]
+pub fn serve_with_mapping_capacity(
+    socket: ProtocolSocket,
+    mapping_capacity: usize,
+) -> ProtocolResult<()> {
+    if mapping_capacity == 0 || mapping_capacity > MAX_USED_MAPPINGS {
+        return Err(ProtocolError::InvalidPacket(
+            "worker mapping-history capacity is outside its bounded contract".into(),
+        ));
+    }
+    let mut state = ServiceState::with_mapping_capacity(mapping_capacity);
     loop {
         let Packet {
             request_id,
@@ -100,10 +279,26 @@ pub fn serve(socket: ProtocolSocket) -> ProtocolResult<()> {
                     &[],
                 )?;
             }
-            Message::LoadSource { descriptor } => {
+            Message::GetCacheStats => {
+                let counters = state.cache.counters();
+                socket.send(
+                    request_id,
+                    &Message::CacheStats {
+                        source_builds: counters.source_builds,
+                        source_analysis_builds: counters.source_analysis_builds,
+                        renders: counters.renders,
+                    },
+                    &[],
+                )?;
+            }
+            Message::LoadSource {
+                descriptor,
+                encoding,
+                metadata,
+                source_analysis_revision,
+            } => {
                 let fd = take_one_fd(&mut fds)?;
-                if state.source.as_ref().is_some_and(|current| {
-                    let active = current.descriptor();
+                if state.cache.descriptor().is_some_and(|active| {
                     active.source_id == descriptor.source_id
                         && descriptor.revision <= active.revision
                 }) {
@@ -118,19 +313,335 @@ pub fn serve(socket: ProtocolSocket) -> ProtocolResult<()> {
                 let mapping = match receive_unique_mapping(&mut state, fd, descriptor) {
                     Ok(mapping) => mapping,
                     Err(error) => {
-                        send_error(
-                            &socket,
-                            request_id,
-                            ErrorCode::BadDescriptor,
-                            &error.to_string(),
-                        )?;
+                        send_error(&socket, request_id, error.code, &error.detail)?;
                         continue;
                     }
                 };
-                state.source = Some(mapping);
+                if let Err(error) = state.cache.replace_source(
+                    mapping,
+                    encoding,
+                    metadata,
+                    source_analysis_revision,
+                ) {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::RendererUnavailable,
+                        &error.to_string(),
+                    )?;
+                    continue;
+                }
                 state.sidecars.clear();
+                state.in_flight_ai.clear();
+                state.finished_ai.clear();
+                state.ai_artifacts.clear();
+                state.newest_accepted_ai_revision = None;
                 state.latest_snapshot = None;
                 send_ack(&socket, request_id)?;
+            }
+            Message::RebuildSourceAnalysis {
+                source_id,
+                source_revision,
+                source_analysis_revision,
+            } => {
+                match state.cache.rebuild_source_analysis(
+                    source_id,
+                    source_revision,
+                    source_analysis_revision,
+                ) {
+                    Ok(()) => {
+                        state.in_flight_ai.clear();
+                        state.ai_artifacts.clear();
+                        state.newest_accepted_ai_revision = None;
+                        send_ack(&socket, request_id)?
+                    }
+                    Err(error) => send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::StaleRevision,
+                        &error.to_string(),
+                    )?,
+                }
+            }
+            Message::PrepareAiInput { transaction } => {
+                if request_id != transaction.request_id {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::BadMessage,
+                        "AI transaction request ID does not match its protocol correlation ID",
+                    )?;
+                    continue;
+                }
+                if !state.accepts_ai_transaction(&transaction) {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::StaleRevision,
+                        "AI transaction does not match the active source and analysis revisions",
+                    )?;
+                    continue;
+                }
+                if state.in_flight_ai.contains_key(&request_id)
+                    || state.finished_ai.contains(&request_id)
+                {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::DuplicateRequest,
+                        "AI transaction request ID was already used",
+                    )?;
+                    continue;
+                }
+                if state.in_flight_ai.len() >= MAX_IN_FLIGHT_AI {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::Capacity,
+                        "AI transaction in-flight table is full",
+                    )?;
+                    continue;
+                }
+                #[cfg(feature = "halide-aot")]
+                {
+                    let mask = match auxiliary_mask(&state, &transaction) {
+                        Ok(mask) => mask,
+                        Err(error) => {
+                            send_error(&socket, request_id, error.code, &error.detail)?;
+                            continue;
+                        }
+                    };
+                    let maximum_edge = transaction
+                        .model
+                        .input_extent()
+                        .0
+                        .max(transaction.model.input_extent().1);
+                    let source_result = match transaction.model {
+                        TensorModel::Landmark | TensorModel::FaceParser => {
+                            let (width, height) = transaction.model.input_extent();
+                            state
+                                .cache
+                                .render_ai_region(width, height, &transaction.transform)
+                                .map(|rgba| (rgba, width, height))
+                        }
+                        TensorModel::Lama => {
+                            let width = transaction.transform.output_width;
+                            let height = transaction.transform.output_height;
+                            state
+                                .cache
+                                .render_ai_region(width, height, &transaction.transform)
+                                .map(|rgba| (rgba, width, height))
+                        }
+                        _ => state.cache.ai_source_proxy(maximum_edge),
+                    };
+                    let (rgba, width, height) = match source_result {
+                        Ok(source) => source,
+                        Err(error) => {
+                            send_error(
+                                &socket,
+                                request_id,
+                                ErrorCode::RendererUnavailable,
+                                &error.to_string(),
+                            )?;
+                            continue;
+                        }
+                    };
+                    let values = match runtime::prepare_ai_input(
+                        &rgba,
+                        width,
+                        height,
+                        transaction.model,
+                        &transaction.transform,
+                        mask.as_deref(),
+                    ) {
+                        Ok(values) => values,
+                        Err(error) => {
+                            send_error(
+                                &socket,
+                                request_id,
+                                ErrorCode::RendererUnavailable,
+                                &error.to_string(),
+                            )?;
+                            continue;
+                        }
+                    };
+                    let bundle = match seal_prepared_input(&transaction, &values) {
+                        Ok(bundle) => bundle,
+                        Err(error) => {
+                            send_error(
+                                &socket,
+                                request_id,
+                                ErrorCode::BadDescriptor,
+                                &error.to_string(),
+                            )?;
+                            continue;
+                        }
+                    };
+                    let descriptor = bundle.descriptor().clone();
+                    state.accept_ai_revision(transaction.ai_revision);
+                    state.in_flight_ai.insert(request_id, transaction.clone());
+                    socket.send(
+                        request_id,
+                        &Message::AiInputPrepared {
+                            transaction,
+                            descriptor,
+                        },
+                        &[bundle.as_fd()],
+                    )?;
+                }
+                #[cfg(not(feature = "halide-aot"))]
+                {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::Unsupported,
+                        "AI preparation requires the development-only halide-aot feature",
+                    )?;
+                }
+            }
+            Message::PostprocessAiOutput {
+                transaction,
+                descriptor,
+            } => {
+                let fd = take_one_fd(&mut fds)?;
+                if request_id != transaction.request_id {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::BadMessage,
+                        "AI output correlation ID does not match its transaction",
+                    )?;
+                    continue;
+                }
+                let Some(active) = state.in_flight_ai.get(&request_id) else {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::StaleRevision,
+                        "AI output has no live worker transaction (it may have been restarted, superseded, or discarded)",
+                    )?;
+                    continue;
+                };
+                if active != &transaction {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::StaleRevision,
+                        "AI output identity does not exactly match the live transaction",
+                    )?;
+                    continue;
+                }
+                if !state.accepts_ai_transaction(&transaction) {
+                    state.finish_ai(request_id);
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::StaleRevision,
+                        "AI output transaction was superseded by newer state",
+                    )?;
+                    continue;
+                }
+                let output = match receive_unique_tensor(&mut state, fd, descriptor) {
+                    Ok(output) => output,
+                    Err(error) => {
+                        state.finish_ai(request_id);
+                        send_error(&socket, request_id, error.code, &error.detail)?;
+                        continue;
+                    }
+                };
+                #[cfg(feature = "halide-aot")]
+                {
+                    let auxiliary = match auxiliary_mask(&state, &transaction) {
+                        Ok(mask) => mask,
+                        Err(error) => {
+                            state.finish_ai(request_id);
+                            send_error(&socket, request_id, error.code, &error.detail)?;
+                            continue;
+                        }
+                    };
+                    let artifact = match postprocess_ai_artifact(
+                        &mut state,
+                        &transaction,
+                        &output,
+                        auxiliary.as_deref(),
+                    ) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            state.finish_ai(request_id);
+                            send_error(
+                                &socket,
+                                request_id,
+                                ErrorCode::BadDescriptor,
+                                &error.to_string(),
+                            )?;
+                            continue;
+                        }
+                    };
+                    let artifact_descriptor = artifact.descriptor().clone();
+                    socket.send(
+                        request_id,
+                        &Message::AiArtifact {
+                            descriptor: artifact_descriptor.clone(),
+                        },
+                        &[artifact.as_fd()],
+                    )?;
+                    state
+                        .ai_artifacts
+                        .insert(artifact_descriptor.kind, artifact_descriptor);
+                    state.finish_ai(request_id);
+                }
+                #[cfg(not(feature = "halide-aot"))]
+                {
+                    let _ = output;
+                    state.finish_ai(request_id);
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::Unsupported,
+                        "AI postprocessing requires the development-only halide-aot feature",
+                    )?;
+                }
+            }
+            Message::CancelAiTransaction {
+                transaction,
+                reason,
+            } => {
+                if request_id != transaction.request_id {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::BadMessage,
+                        "AI cancellation correlation ID does not match its transaction",
+                    )?;
+                    continue;
+                }
+                if state.in_flight_ai.get(&request_id) != Some(&transaction) {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::StaleRevision,
+                        "AI cancellation does not match a live transaction",
+                    )?;
+                    continue;
+                }
+                state.finish_ai(request_id);
+                socket.send(
+                    request_id,
+                    &Message::AiTransactionDiscarded {
+                        transaction,
+                        reason,
+                    },
+                    &[],
+                )?;
+            }
+            Message::LoadTensorBundle { .. } => {
+                let _fd = take_one_fd(&mut fds)?;
+                send_error(
+                    &socket,
+                    request_id,
+                    ErrorCode::Unsupported,
+                    "generic tensor retention is disabled; use an ephemeral AI transaction",
+                )?;
             }
             Message::LoadSidecar { kind, descriptor } => {
                 let fd = take_one_fd(&mut fds)?;
@@ -159,19 +670,18 @@ pub fn serve(socket: ProtocolSocket) -> ProtocolResult<()> {
                 let mapping = match receive_unique_mapping(&mut state, fd, descriptor) {
                     Ok(mapping) => mapping,
                     Err(error) => {
-                        send_error(
-                            &socket,
-                            request_id,
-                            ErrorCode::BadDescriptor,
-                            &error.to_string(),
-                        )?;
+                        send_error(&socket, request_id, error.code, &error.detail)?;
                         continue;
                     }
                 };
                 state.sidecars.insert(kind, mapping);
                 send_ack(&socket, request_id)?;
             }
-            Message::Render { snapshot, .. } => {
+            Message::Render {
+                snapshot,
+                extent,
+                purpose: _,
+            } => {
                 if !state.accepts_snapshot(snapshot) {
                     send_error(
                         &socket,
@@ -179,12 +689,41 @@ pub fn serve(socket: ProtocolSocket) -> ProtocolResult<()> {
                         ErrorCode::StaleRevision,
                         "render snapshot does not match active source/cache revisions or generation",
                     )?;
-                } else {
+                    continue;
+                }
+                #[cfg(feature = "halide-aot")]
+                {
+                    match state.cache.render(snapshot, extent) {
+                        Ok(frame) => {
+                            let descriptor = frame.descriptor();
+                            socket.send(
+                                request_id,
+                                &Message::Frame {
+                                    snapshot,
+                                    descriptor,
+                                },
+                                &[frame.as_fd()],
+                            )?;
+                            state.latest_snapshot = Some(snapshot);
+                        }
+                        Err(error) => {
+                            send_error(
+                                &socket,
+                                request_id,
+                                ErrorCode::RendererUnavailable,
+                                &error.to_string(),
+                            )?;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "halide-aot"))]
+                {
+                    let _ = extent;
                     send_error(
                         &socket,
                         request_id,
                         ErrorCode::Unsupported,
-                        "U2 establishes transport only; Halide source rendering begins in U3",
+                        "U3 source rendering requires the development-only halide-aot feature",
                     )?;
                 }
             }
@@ -193,7 +732,11 @@ pub fn serve(socket: ProtocolSocket) -> ProtocolResult<()> {
                 return Ok(());
             }
             Message::Health { .. }
+            | Message::CacheStats { .. }
             | Message::Frame { .. }
+            | Message::AiInputPrepared { .. }
+            | Message::AiArtifact { .. }
+            | Message::AiTransactionDiscarded { .. }
             | Message::Ack { .. }
             | Message::Error { .. } => {
                 send_error(
@@ -205,6 +748,322 @@ pub fn serve(socket: ProtocolSocket) -> ProtocolResult<()> {
             }
         }
     }
+}
+
+#[cfg(feature = "halide-aot")]
+fn auxiliary_mask(
+    state: &ServiceState,
+    transaction: &AiTransaction,
+) -> Result<Option<Vec<u8>>, MappingReceiveError> {
+    if transaction.model != TensorModel::Lama {
+        return Ok(None);
+    }
+    let mapping = state.sidecars.get(&SidecarKind::AiMask).ok_or_else(|| {
+        MappingReceiveError::stale_revision("LaMa transaction requires a loaded AI mask auxiliary")
+    })?;
+    let descriptor = mapping.descriptor();
+    if descriptor.source_id != transaction.source_id
+        || descriptor.revision != transaction.auxiliary_revision
+    {
+        return Err(MappingReceiveError::stale_revision(
+            "LaMa auxiliary mask source or revision does not match its transaction",
+        ));
+    }
+    if descriptor.element_type != ElementType::U8
+        || descriptor.channels != 1
+        || descriptor.width != transaction.transform.output_width
+        || descriptor.height != transaction.transform.output_height
+    {
+        return Err(MappingReceiveError::bad_descriptor(
+            "LaMa auxiliary mask type or extent does not match its transaction",
+        ));
+    }
+    Ok(Some(mapping.as_slice().to_vec()))
+}
+
+#[cfg(feature = "halide-aot")]
+fn seal_prepared_input(
+    transaction: &AiTransaction,
+    values: &[f32],
+) -> ProtocolResult<SealedTensorBundle> {
+    let (width, height) = transaction.model.input_extent();
+    let image_values = usize::try_from(u64::from(width) * u64::from(height) * 3)
+        .map_err(|_| ProtocolError::InvalidMapping("AI input extent does not fit usize".into()))?;
+    let expected = image_values
+        + if transaction.model == TensorModel::Lama {
+            usize::try_from(u64::from(width) * u64::from(height)).map_err(|_| {
+                ProtocolError::InvalidMapping("LaMa mask extent does not fit usize".into())
+            })?
+        } else {
+            0
+        };
+    if values.len() != expected {
+        return Err(ProtocolError::InvalidMapping(
+            "prepared AI input does not match the model shape".into(),
+        ));
+    }
+    let mut slots = vec![TensorSlotDescriptor {
+        model: transaction.model,
+        direction: TensorDirection::Input,
+        request_id: transaction.request_id,
+        slot: 0,
+        element_type: ElementType::F32,
+        rank: 4,
+        shape: vec![1, 3, height, width],
+        offset: 0,
+        length: u64::try_from(image_values * 4)
+            .map_err(|_| ProtocolError::InvalidMapping("AI input byte length overflow".into()))?,
+        source_id: transaction.source_id,
+        source_revision: transaction.source_revision,
+        revision: transaction.tensor_revision,
+    }];
+    if transaction.model == TensorModel::Lama {
+        let offset = align_up(slots[0].length, TENSOR_ALIGNMENT)?;
+        slots.push(TensorSlotDescriptor {
+            model: transaction.model,
+            direction: TensorDirection::Input,
+            request_id: transaction.request_id,
+            slot: 1,
+            element_type: ElementType::F32,
+            rank: 4,
+            shape: vec![1, 1, height, width],
+            offset,
+            length: u64::try_from((values.len() - image_values) * 4).map_err(|_| {
+                ProtocolError::InvalidMapping("LaMa mask byte length overflow".into())
+            })?,
+            source_id: transaction.source_id,
+            source_revision: transaction.source_revision,
+            revision: transaction.tensor_revision,
+        });
+    }
+    let payload = f32_bytes(values).to_vec();
+    let descriptor = TensorBundleDescriptor {
+        byte_len: u64::try_from(payload.len())
+            .map_err(|_| ProtocolError::InvalidMapping("AI bundle length overflow".into()))?,
+        source_id: transaction.source_id,
+        source_revision: transaction.source_revision,
+        revision: transaction.tensor_revision,
+        slots,
+    };
+    transaction.validate_bundle(&descriptor, TensorDirection::Input)?;
+    SealedTensorBundle::create("pm-u3-ai-input", descriptor, &payload)
+}
+
+fn receive_unique_tensor(
+    state: &mut ServiceState,
+    fd: OwnedFd,
+    descriptor: TensorBundleDescriptor,
+) -> Result<ReadOnlyTensorBundle, MappingReceiveError> {
+    let identity = mapping_identity(fd.as_fd()).map_err(MappingReceiveError::protocol)?;
+    let mapping = ReadOnlyTensorBundle::from_received(fd, descriptor)
+        .map_err(MappingReceiveError::protocol)?;
+    state.remember_mapping(identity)?;
+    Ok(mapping)
+}
+
+#[cfg(feature = "halide-aot")]
+enum BuiltAiArtifact {
+    Mapping {
+        sealed: SealedMemfd,
+        descriptor: AiArtifactDescriptor,
+    },
+    Tensor {
+        sealed: SealedTensorBundle,
+        descriptor: AiArtifactDescriptor,
+    },
+}
+
+#[cfg(feature = "halide-aot")]
+impl BuiltAiArtifact {
+    fn descriptor(&self) -> &AiArtifactDescriptor {
+        match self {
+            Self::Mapping { descriptor, .. } | Self::Tensor { descriptor, .. } => descriptor,
+        }
+    }
+
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        match self {
+            Self::Mapping { sealed, .. } => sealed.as_fd(),
+            Self::Tensor { sealed, .. } => sealed.as_fd(),
+        }
+    }
+}
+
+#[cfg(feature = "halide-aot")]
+fn postprocess_ai_artifact(
+    state: &mut ServiceState,
+    transaction: &AiTransaction,
+    output: &ReadOnlyTensorBundle,
+    auxiliary: Option<&[u8]>,
+) -> AnyResult<BuiltAiArtifact> {
+    transaction.validate_bundle(output.descriptor(), TensorDirection::Output)?;
+    let slots = &output.descriptor().slots;
+    match transaction.model {
+        TensorModel::FaceParser | TensorModel::BodyParser => {
+            anyhow::ensure!(
+                slots.len() == 1,
+                "parser output must contain exactly one logits tensor"
+            );
+            let slot = &slots[0];
+            anyhow::ensure!(
+                slot.rank == 4 && slot.shape.len() == 4 && slot.shape[0] == 1,
+                "parser output must be rank-4 NCHW"
+            );
+            let classes = slot.shape[1];
+            let height = slot.shape[2];
+            let width = slot.shape[3];
+            anyhow::ensure!(
+                (2..=256).contains(&classes),
+                "parser class count is outside bounds"
+            );
+            let logits = tensor_slot_f32(output, slot)?;
+            let rgba = state.cache.render_ai_source(width, height)?;
+            let output_width = if transaction.model == TensorModel::BodyParser {
+                transaction.transform.output_width
+            } else {
+                width
+            };
+            let output_height = if transaction.model == TensorModel::BodyParser {
+                transaction.transform.output_height
+            } else {
+                height
+            };
+            let payload = runtime::postprocess_parser(
+                logits,
+                width,
+                height,
+                classes,
+                transaction.model,
+                &rgba,
+                output_width,
+                output_height,
+            )?;
+            let channels = if transaction.model == TensorModel::FaceParser {
+                4
+            } else {
+                1
+            };
+            let mapping = MappingDescriptor::tight(
+                MappingRole::Sidecar,
+                ElementType::U8,
+                output_width,
+                output_height,
+                channels,
+                transaction.source_id,
+                transaction.ai_revision,
+            )?;
+            let descriptor = AiArtifactDescriptor {
+                kind: AiArtifactKind::for_model(transaction.model),
+                transaction: transaction.clone(),
+                payload: AiArtifactPayloadDescriptor::Mapping { mapping },
+            };
+            descriptor.validate()?;
+            let sealed = SealedMemfd::create("pm-u3-ai-artifact", mapping, &payload)?;
+            Ok(BuiltAiArtifact::Mapping { sealed, descriptor })
+        }
+        TensorModel::Lama => {
+            anyhow::ensure!(
+                slots.len() == 1,
+                "LaMa output must contain one prediction tensor"
+            );
+            let slot = &slots[0];
+            anyhow::ensure!(
+                slot.rank == 4 && slot.shape == vec![1, 3, 512, 512],
+                "LaMa output must be [1,3,512,512]"
+            );
+            let prediction = tensor_slot_f32(output, slot)?;
+            let width = transaction.transform.output_width;
+            let height = transaction.transform.output_height;
+            let original = state
+                .cache
+                .render_ai_region(width, height, &transaction.transform)?;
+            let mask = auxiliary.context("validated LaMa mask is missing")?;
+            let payload =
+                runtime::postprocess_lama(prediction, 512, 512, &original, width, height, mask)?;
+            let mapping = MappingDescriptor::tight(
+                MappingRole::Sidecar,
+                ElementType::U8,
+                width,
+                height,
+                4,
+                transaction.source_id,
+                transaction.ai_revision,
+            )?;
+            let descriptor = AiArtifactDescriptor {
+                kind: AiArtifactKind::for_model(transaction.model),
+                transaction: transaction.clone(),
+                payload: AiArtifactPayloadDescriptor::Mapping { mapping },
+            };
+            descriptor.validate()?;
+            let sealed = SealedMemfd::create("pm-u3-ai-artifact", mapping, &payload)?;
+            Ok(BuiltAiArtifact::Mapping { sealed, descriptor })
+        }
+        TensorModel::Scrfd | TensorModel::Landmark | TensorModel::Pose => {
+            let byte_len = output.descriptor().byte_len_usize()?;
+            anyhow::ensure!(
+                byte_len <= 100_000_000,
+                "raw AI artifact exceeds its mapping envelope"
+            );
+            let mut payload = vec![0u8; byte_len];
+            for slot in slots {
+                let input = tensor_slot_f32(output, slot)?;
+                let finite = runtime::finite_ai_output(input)?;
+                let start = usize::try_from(slot.offset)?;
+                let end = start + usize::try_from(slot.length)?;
+                payload[start..end].copy_from_slice(f32_bytes(&finite));
+            }
+            let bundle = output.descriptor().clone();
+            let descriptor = AiArtifactDescriptor {
+                kind: AiArtifactKind::for_model(transaction.model),
+                transaction: transaction.clone(),
+                payload: AiArtifactPayloadDescriptor::Tensor {
+                    bundle: bundle.clone(),
+                },
+            };
+            descriptor.validate()?;
+            let sealed = SealedTensorBundle::create("pm-u3-ai-tensor-artifact", bundle, &payload)?;
+            Ok(BuiltAiArtifact::Tensor { sealed, descriptor })
+        }
+    }
+}
+
+#[cfg(feature = "halide-aot")]
+fn tensor_slot_f32<'a>(
+    bundle: &'a ReadOnlyTensorBundle,
+    slot: &TensorSlotDescriptor,
+) -> AnyResult<&'a [f32]> {
+    anyhow::ensure!(
+        slot.element_type == ElementType::F32,
+        "AI output slot is not f32"
+    );
+    let start = usize::try_from(slot.offset)?;
+    let end = start
+        .checked_add(usize::try_from(slot.length)?)
+        .context("tensor slot overflow")?;
+    let bytes = bundle
+        .as_slice()
+        .get(start..end)
+        .context("tensor slot exceeds bundle")?;
+    anyhow::ensure!(
+        (bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>()),
+        "AI output slot is not naturally aligned"
+    );
+    Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), bytes.len() / 4) })
+}
+
+#[cfg(feature = "halide-aot")]
+fn f32_bytes(values: &[f32]) -> &[u8] {
+    unsafe {
+        std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values))
+    }
+}
+
+#[cfg(feature = "halide-aot")]
+fn align_up(value: u64, alignment: u64) -> ProtocolResult<u64> {
+    value
+        .checked_add(alignment - 1)
+        .map(|rounded| rounded / alignment * alignment)
+        .ok_or_else(|| ProtocolError::InvalidMapping("tensor alignment overflow".into()))
 }
 
 fn send_ack(socket: &ProtocolSocket, request_id: u64) -> ProtocolResult<()> {
@@ -228,7 +1087,10 @@ fn send_error(
         request_id,
         &Message::Error {
             code,
-            retryable: matches!(code, ErrorCode::Deadline | ErrorCode::RendererUnavailable),
+            retryable: matches!(
+                code,
+                ErrorCode::Deadline | ErrorCode::RendererUnavailable | ErrorCode::MappingCapacity
+            ),
             detail,
         },
         &[],
@@ -239,15 +1101,11 @@ fn receive_unique_mapping(
     state: &mut ServiceState,
     fd: OwnedFd,
     descriptor: MappingDescriptor,
-) -> ProtocolResult<ReadOnlyMapping> {
-    let identity = mapping_identity(fd.as_fd())?;
-    if state.used_mappings.contains(&identity) {
-        return Err(ProtocolError::InvalidMapping(
-            "mapping descriptor was already consumed by this worker".into(),
-        ));
-    }
-    let mapping = ReadOnlyMapping::from_received(fd, descriptor)?;
-    state.used_mappings.insert(identity);
+) -> Result<ReadOnlyMapping, MappingReceiveError> {
+    let identity = mapping_identity(fd.as_fd()).map_err(MappingReceiveError::protocol)?;
+    let mapping =
+        ReadOnlyMapping::from_received(fd, descriptor).map_err(MappingReceiveError::protocol)?;
+    state.remember_mapping(identity)?;
     Ok(mapping)
 }
 
@@ -256,4 +1114,40 @@ fn take_one_fd(fds: &mut Vec<std::os::fd::OwnedFd>) -> ProtocolResult<std::os::f
         expected: 1,
         actual: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_history_rejects_duplicates_and_fails_closed_without_eviction() {
+        let first = MappingIdentity {
+            device: 1,
+            inode: 10,
+        };
+        let second = MappingIdentity {
+            device: 1,
+            inode: 11,
+        };
+        let overflow = MappingIdentity {
+            device: 1,
+            inode: 12,
+        };
+        let mut history = MappingHistory::with_capacity(2);
+        history.remember(first).unwrap();
+        assert_eq!(
+            history.remember(first).unwrap_err().code,
+            ErrorCode::BadDescriptor
+        );
+        history.remember(second).unwrap();
+        assert_eq!(
+            history.remember(overflow).unwrap_err().code,
+            ErrorCode::MappingCapacity
+        );
+        assert_eq!(
+            history.remember(first).unwrap_err().code,
+            ErrorCode::BadDescriptor
+        );
+    }
 }
