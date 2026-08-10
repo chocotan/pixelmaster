@@ -5,7 +5,7 @@ edition = "2021"
 build = "build.rs"
 
 [workspace]
-members = ["engine", "pm-ai", "pm-domain"]
+members = ["engine", "pm-ai", "pm-domain", "pm-render-contract", "pm-halide-worker"]
 
 [lib]
 name = "pixelmaster_lib"

@@ -2895,12 +2895,34 @@ dependencies = [
  "image",
  "jpeg-encoder",
  "kamadak-exif",
+ "libc",
+ "pm-render-contract",
  "pollster",
  "serde",
  "serde_json",
  "sha2",
  "turbojpeg",
  "wgpu",
+]
+
+[[package]]
+name = "pm-halide-worker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "pm-render-contract",
+ "serde_json",
+]
+
+[[package]]
+name = "pm-render-contract"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.19",
 ]
 
 [[package]]

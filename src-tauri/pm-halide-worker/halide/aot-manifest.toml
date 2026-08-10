@@ -1,0 +1,31 @@
+schema_version = 1
+halide_version = "21.0.0"
+source_commit = "b629c80de18f1534ec71fddd8b567aa7027a0876"
+canonical_archive_name = "Halide-21.0.0-x86-64-linux-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz"
+archive_sha256 = "b56139ddc5d863486b9b339e1c9b7cc3f6aadd4dd8a2eff2202e79ca68706091"
+target_request = "host-cuda-cuda_capability_86"
+ptx_target = "sm_86"
+schedule_revision = "pm-halide-u1-schedule-v2"
+generator_name = "pm_u1_candidate"
+
+[official_bundle]
+lib_halide_a_sha256 = "460becac38e5b10d86d858e3943bf2f05aad63c4ce3496d8b4c8e78d2696c907"
+lib_halide_so_sha256 = "4bd7f53061c70d3217a2878d8f37cb052c57208a5c59e447eee81a018e112f4e"
+halide_h_sha256 = "8d8c464c0ff1d1ecd83a879f282f6f58cb4867405d7e35dcda9edcac85eb05aa"
+runtime_h_sha256 = "8d3b45bb4fb71972e1dd4e63ef97db9daa4b4b6c9245f962c0f70ca7a909cc20"
+buffer_h_sha256 = "52e4bd44ebc761a4c0f25d9935cfbe711615020c3815e3b024910a9ec1086aa7"
+cmake_config_sha256 = "a9772eb16930f705864686e5b46411cf49b78278746c89010a53116214e90964"
+license_sha256 = "ae33bdc767ac668fc2e41756471e713b00e3726b7f1c1c3290d51864041f92d2"
+gengen_sha256 = "40bccb4f283f92c16a981836f77c280636b89a36688329178918cc48453404cb"
+host_target_tool_sha256 = "02b775fe8f351e18695e5b165728c091e208b2f921e0fe220876851a0b4ff04b"
+
+[sources]
+generator_sha256 = "e045c77a8443882f805011a519b354e81954a2d94a1d37eeca4adec072d09e58"
+bridge_sha256 = "80d68e15b81582c762a21150e9351827dceac8690c1c75b4ebd8bb98022a47f2"
+resource_budget_sha256 = "06005b74aa41657d17aae5b3589a74245cf9aaa6db60a205247d570f4dc57009"
+cmake_sha256 = "93e735aba53a0490c83e451eeeb9c4886d9be8aeefa5aadd56675b108d93c16c"
+
+[expected_artifacts]
+candidate_object_sha256 = "165602169aac35e50ddba2cc602078d880e00cea7304e3ea75359c1b4854f38a"
+runtime_object_sha256 = "a3e93499e23e706edf1cb2201ffe07d9e485b0a9ce06bbe54629901a22e5ae96"
+device_code_sha256 = "5092ce8a2002bb3487659e3a7c9ccac7cfcbc76ddd9278e5433305d3697ebf39"

@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+EVIDENCE_DIR="${PM_HALIDE_U2_EVIDENCE_DIR:-/tmp/pixelmaster-halide-u2}"
+CARGO_MANIFEST="$ROOT/src-tauri/Cargo.toml"
+TARGET_DIR="$ROOT/src-tauri/target/debug"
+
+umask 077
+case "$EVIDENCE_DIR" in
+  /tmp/*) ;;
+  *) printf 'PM_HALIDE_U2_EVIDENCE_DIR must stay under /tmp\n' >&2; exit 1 ;;
+esac
+if [[ -L "$EVIDENCE_DIR" ]]; then
+  printf 'refusing symlinked evidence directory: %s\n' "$EVIDENCE_DIR" >&2
+  exit 1
+fi
+install -d -m 700 "$EVIDENCE_DIR"
+rm -f "$EVIDENCE_DIR/contract-tests.log" "$EVIDENCE_DIR/process-build.log"
+TEST_LOG="$(mktemp /tmp/pixelmaster-halide-u2-tests.XXXXXX)"
+BUILD_LOG="$(mktemp /tmp/pixelmaster-halide-u2-build.XXXXXX)"
+trap 'rm -f "$TEST_LOG" "$BUILD_LOG"' EXIT
+
+if ! cargo test --manifest-path "$CARGO_MANIFEST" \
+  -p pm-render-contract -p pm-halide-worker \
+  >"$TEST_LOG" 2>&1; then
+  tail -100 "$TEST_LOG" >&2
+  exit 1
+fi
+if ! cargo test --manifest-path "$CARGO_MANIFEST" \
+  -p pm-engine --lib \
+  >>"$TEST_LOG" 2>&1; then
+  tail -100 "$TEST_LOG" >&2
+  exit 1
+fi
+if ! cargo build --manifest-path "$CARGO_MANIFEST" \
+  -p pm-halide-worker --bin pm-halide-worker \
+  -p pm-engine --bin halideprotocol \
+  >"$BUILD_LOG" 2>&1; then
+  tail -100 "$BUILD_LOG" >&2
+  exit 1
+fi
+
+report="$($TARGET_DIR/halideprotocol "$TARGET_DIR/pm-halide-worker")"
+printf '%s\n' "$report" >"$EVIDENCE_DIR/report.json"
+printf '%s\n' \
+  'contract-tests=passed' \
+  'process-build=passed' \
+  'fault-smoke=passed' \
+  >"$EVIDENCE_DIR/gate-summary.txt"
+
+grep '^test .* \.\.\. ok$' "$TEST_LOG" \
+  | sed -e 's/^test //' -e 's/ \.\.\. ok$//' \
+  | sort -u \
+  >"$EVIDENCE_DIR/test-inventory.txt"
+if [[ ! -s "$EVIDENCE_DIR/test-inventory.txt" ]]; then
+  printf 'failed to extract the U2 test inventory\n' >&2
+  exit 1
+fi
+source_digest="$(
+  sha256sum \
+    "$ROOT/src-tauri/pm-render-contract/src/lib.rs" \
+    "$ROOT/src-tauri/pm-render-contract/src/error.rs" \
+    "$ROOT/src-tauri/pm-render-contract/src/lifecycle.rs" \
+    "$ROOT/src-tauri/pm-render-contract/src/mapping.rs" \
+    "$ROOT/src-tauri/pm-render-contract/src/protocol.rs" \
+    "$ROOT/src-tauri/pm-render-contract/tests/protocol_contract.rs" \
+    "$ROOT/src-tauri/pm-render-contract/Cargo.toml" \
+    "$ROOT/src-tauri/pm-halide-worker/src/lib.rs" \
+    "$ROOT/src-tauri/pm-halide-worker/src/main.rs" \
+    "$ROOT/src-tauri/pm-halide-worker/src/runtime.rs" \
+    "$ROOT/src-tauri/pm-halide-worker/src/service.rs" \
+    "$ROOT/src-tauri/pm-halide-worker/tests/worker_smoke.rs" \
+    "$ROOT/src-tauri/pm-halide-worker/build.rs" \
+    "$ROOT/src-tauri/pm-halide-worker/Cargo.toml" \
+    "$ROOT/src-tauri/engine/src/halide_client.rs" \
+    "$ROOT/src-tauri/engine/src/halide_engine.rs" \
+    "$ROOT/src-tauri/engine/src/lib.rs" \
+    "$ROOT/src-tauri/engine/src/bin/halideprotocol.rs" \
+    "$ROOT/src-tauri/engine/Cargo.toml" \
+    "$ROOT/src-tauri/Cargo.toml" \
+    "$ROOT/src-tauri/Cargo.lock" \
+    "$ROOT/package.json" \
+    "$ROOT/pnpm-lock.yaml" \
+    "$ROOT/scripts/verify-halide-protocol.sh" \
+    | awk '{print $1}' \
+    | sha256sum \
+    | awk '{print $1}'
+)"
+worker_digest="$(sha256sum "$TARGET_DIR/pm-halide-worker" | awk '{print $1}')"
+client_digest="$(sha256sum "$TARGET_DIR/halideprotocol" | awk '{print $1}')"
+report_digest="$(sha256sum "$EVIDENCE_DIR/report.json" | awk '{print $1}')"
+test_count="$(wc -l <"$EVIDENCE_DIR/test-inventory.txt")"
+printf '%s\n' \
+  "cargo_version=$(cargo --version)" \
+  "client_binary_sha256=$client_digest" \
+  'evidence_directory_mode=0700' \
+  'evidence_file_mode=0600' \
+  "protocol_source_set_sha256=$source_digest" \
+  "report_sha256=$report_digest" \
+  "rustc_version=$(rustc --version)" \
+  "test_count=$test_count" \
+  "worker_binary_sha256=$worker_digest" \
+  >"$EVIDENCE_DIR/evidence-manifest.txt"
+
+grep -q '"automatic_restart":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"deadline_classification":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"explicit_retry":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"export_contract":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"graceful_shutdown":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"initial_source_retry":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"live_terminal_kill":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"protocol":"sock-seqpacket-scm-rights-sealed-memfd"' "$EVIDENCE_DIR/report.json"
+grep -q '"render_rejection_state":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"restart_failure_terminal":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"sidecar_replay":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"stale_source_rejection":"passed"' "$EVIDENCE_DIR/report.json"
+grep -q '"state":"ready"' "$EVIDENCE_DIR/report.json"
+grep -q '"transactional_source_replacement":"passed"' "$EVIDENCE_DIR/report.json"
+
+find "$EVIDENCE_DIR" -type f -exec chmod 600 {} +
+if rg -n '/home/|Downloads|\.ARW|\.rgbf32' "$EVIDENCE_DIR" >/dev/null; then
+  printf 'private path or RAW artifact leaked into U2 evidence\n' >&2
+  exit 1
+fi
+printf 'Halide U2 protocol gate passed. Evidence: %s\n' "$EVIDENCE_DIR"

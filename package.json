@@ -12,6 +12,10 @@
     "test:example-raw": "bash scripts/verify-example-raw.sh",
     "test:tone-sweep": "cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin tonecheck -- example-arw/DSC08947.ARW /tmp/pixelmaster-tonecheck",
     "verify:example-raw": "bash scripts/verify-example-raw.sh --release",
+    "halide:build": "bash scripts/build-halide-pipeline.sh",
+    "halide:verify-aot": "bash scripts/verify-halide-aot.sh",
+    "halide:verify-candidate": "bash scripts/verify-halide-candidate.sh",
+    "halide:verify-protocol": "bash scripts/verify-halide-protocol.sh",
     "verify:release": "bash scripts/verify-release.sh",
     "tauri": "tauri"
   },

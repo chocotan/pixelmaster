@@ -1,0 +1,276 @@
+use std::time::{Duration, Instant};
+
+use pm_render_contract::{
+    validate_received_fd, CandidateCase, ElementType, FailureAction, GpuIdentity, Lifecycle,
+    MappingDescriptor, MappingRole, Message, ProtocolSocket, ReadOnlyMapping, RenderExtent,
+    RevisionSnapshot, SealedMemfd, SidecarKind, WorkerResponse, CONTRACT_VERSION,
+    MAX_PREVIEW_PIXELS, U1_EXTENTS,
+};
+
+#[test]
+fn declared_u1_extents_fit_the_preview_envelope() {
+    for extent in U1_EXTENTS {
+        assert!(RenderExtent::preview(extent.width, extent.height).is_ok());
+        assert!(extent.pixels() <= MAX_PREVIEW_PIXELS);
+        assert_eq!(extent.rgba8_bytes().unwrap() as u64, extent.pixels() * 4);
+    }
+}
+
+#[test]
+fn preview_rejects_each_out_of_bounds_axis() {
+    assert!(RenderExtent::preview(4_097, 1).is_err());
+    assert!(RenderExtent::preview(1, 8_193).is_err());
+    assert!(RenderExtent::preview(4_096, 6_145).is_err());
+    assert!(RenderExtent::preview(0, 1).is_err());
+}
+
+#[test]
+fn candidate_case_is_strict() {
+    assert_eq!("nan-injection".parse(), Ok(CandidateCase::NanInjection));
+    assert!("nan".parse::<CandidateCase>().is_err());
+}
+
+#[test]
+fn protocol_json_carries_a_version() {
+    let value = serde_json::to_value(WorkerResponse::Probe {
+        contract_version: CONTRACT_VERSION,
+        identity: GpuIdentity {
+            backend: "cuda".into(),
+            device_index: 0,
+            name: "test".into(),
+            uuid: "00".into(),
+            compute_capability_major: 12,
+            compute_capability_minor: 0,
+            cuda_driver_api_version: 13_000,
+            nvidia_kernel_driver: "test".into(),
+            halide_target: "host-cuda-cuda_capability_86".into(),
+            ptx_target: "sm_86".into(),
+        },
+    })
+    .unwrap();
+    assert_eq!(value["contract_version"], CONTRACT_VERSION);
+}
+
+fn snapshot(generation: u64) -> RevisionSnapshot {
+    RevisionSnapshot {
+        source_id: 7,
+        source_revision: 3,
+        source_analysis_revision: 1,
+        ai_revision: 1,
+        geometry_revision: 1,
+        curve_revision: 1,
+        schema_revision: 1,
+        aot_revision: 1,
+        params_revision: generation,
+        generation,
+    }
+}
+
+#[test]
+fn sealed_memfd_maps_read_only_with_exact_bounds() {
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Frame, ElementType::U8, 2, 2, 4, 7, 9).unwrap();
+    let payload: Vec<u8> = (0..16).collect();
+    let sealed = SealedMemfd::create("pm-contract-test", descriptor, &payload).unwrap();
+    assert!(rustix::fs::ftruncate(sealed.as_fd(), 1).is_err());
+    let mapping = ReadOnlyMapping::from_received(sealed.into_fd(), descriptor).unwrap();
+    assert_eq!(mapping.as_slice(), payload);
+    assert_eq!(mapping.descriptor(), descriptor);
+}
+
+#[test]
+fn unsealed_or_wrong_size_memfd_is_rejected() {
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Frame, ElementType::U8, 1, 1, 4, 7, 1).unwrap();
+    let fd = rustix::fs::memfd_create(
+        "pm-unsealed-test",
+        rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+    )
+    .unwrap();
+    rustix::fs::ftruncate(&fd, 4).unwrap();
+    assert!(validate_received_fd(fd, descriptor).is_err());
+
+    let wrong_size = rustix::fs::memfd_create(
+        "pm-wrong-size-test",
+        rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+    )
+    .unwrap();
+    rustix::fs::ftruncate(&wrong_size, 8).unwrap();
+    rustix::fs::fcntl_add_seals(
+        &wrong_size,
+        rustix::fs::SealFlags::GROW
+            | rustix::fs::SealFlags::SHRINK
+            | rustix::fs::SealFlags::WRITE
+            | rustix::fs::SealFlags::SEAL,
+    )
+    .unwrap();
+    assert!(validate_received_fd(wrong_size, descriptor).is_err());
+}
+
+#[test]
+fn seqpacket_preserves_message_and_fd_association() {
+    let (sender, receiver) = ProtocolSocket::pair().unwrap();
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Frame, ElementType::U8, 1, 1, 4, 7, 5).unwrap();
+    let sealed = SealedMemfd::create("pm-frame-test", descriptor, &[1, 2, 3, 255]).unwrap();
+    let revision = RevisionSnapshot {
+        generation: 5,
+        params_revision: 5,
+        ..snapshot(5)
+    };
+    sender
+        .send(
+            11,
+            &Message::Frame {
+                snapshot: revision,
+                descriptor,
+            },
+            &[sealed.as_fd()],
+        )
+        .unwrap();
+    let mut packet = receiver.recv().unwrap();
+    assert_eq!(packet.request_id, 11);
+    assert_eq!(packet.fds.len(), 1);
+    let mapping = ReadOnlyMapping::from_received(packet.fds.remove(0), descriptor).unwrap();
+    assert_eq!(mapping.as_slice(), &[1, 2, 3, 255]);
+}
+
+#[test]
+fn protocol_rejects_descriptor_count_mismatch_before_send() {
+    let (sender, _receiver) = ProtocolSocket::pair().unwrap();
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 1, 1, 4, 7, 1).unwrap();
+    assert!(sender
+        .send(1, &Message::LoadSource { descriptor }, &[])
+        .is_err());
+    let sealed = SealedMemfd::create("pm-extra-fd", descriptor, &[0; 8]).unwrap();
+    assert!(sender
+        .send(2, &Message::HealthCheck, &[sealed.as_fd()])
+        .is_err());
+    let tensor =
+        MappingDescriptor::tight(MappingRole::AiTensor, ElementType::F32, 1, 1, 1, 7, 1).unwrap();
+    assert!(Message::LoadSidecar {
+        kind: SidecarKind::AiMask,
+        descriptor: tensor,
+    }
+    .validate()
+    .is_err());
+}
+
+#[test]
+fn mapping_envelopes_fail_before_allocation_or_mapping() {
+    let maximum_source = MappingDescriptor::tight(
+        MappingRole::Source,
+        ElementType::F16,
+        10_000,
+        10_000,
+        4,
+        1,
+        1,
+    )
+    .unwrap();
+    assert_eq!(maximum_source.byte_len, 800_000_000);
+    assert!(MappingDescriptor::tight(
+        MappingRole::Source,
+        ElementType::F16,
+        10_001,
+        10_000,
+        4,
+        1,
+        1,
+    )
+    .is_err());
+    assert!(
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 16_385, 1, 4, 1, 1,)
+            .is_err()
+    );
+    assert!(
+        MappingDescriptor::tight(MappingRole::Frame, ElementType::U8, 4_097, 1, 4, 1, 1,).is_err()
+    );
+    let overflow = MappingDescriptor {
+        role: MappingRole::Source,
+        element_type: ElementType::F32,
+        width: u32::MAX,
+        height: u32::MAX,
+        channels: 256,
+        row_stride_bytes: u64::MAX,
+        byte_len: u64::MAX,
+        source_id: 1,
+        revision: 1,
+    };
+    assert!(overflow.validate().is_err());
+    let misaligned = MappingDescriptor {
+        role: MappingRole::Sidecar,
+        element_type: ElementType::F16,
+        width: 1,
+        height: 1,
+        channels: 1,
+        row_stride_bytes: 3,
+        byte_len: 3,
+        source_id: 1,
+        revision: 1,
+    };
+    assert!(misaligned.validate().is_err());
+}
+
+#[test]
+fn lifecycle_rejects_stale_frames_and_allows_only_one_automatic_restart() {
+    let mut lifecycle = Lifecycle::default();
+    lifecycle.open_source(snapshot(1)).unwrap();
+    lifecycle.worker_ready().unwrap();
+    lifecycle.begin_render(snapshot(2)).unwrap();
+    assert!(lifecycle
+        .begin_render(RevisionSnapshot {
+            schema_revision: 2,
+            generation: 3,
+            params_revision: 3,
+            ..snapshot(2)
+        })
+        .is_err());
+    assert!(!lifecycle.accepts_frame(snapshot(1)));
+    assert!(lifecycle.accepts_frame(snapshot(2)));
+    lifecycle.begin_render(snapshot(3)).unwrap();
+    lifecycle.render_rejected().unwrap();
+    lifecycle.resume_render(snapshot(3)).unwrap();
+    lifecycle.render_rejected().unwrap();
+
+    assert_eq!(lifecycle.record_failure(), FailureAction::RestartAndReplay);
+    lifecycle.worker_ready().unwrap();
+    lifecycle
+        .open_source(RevisionSnapshot {
+            source_revision: 4,
+            generation: 4,
+            params_revision: 4,
+            ..snapshot(3)
+        })
+        .unwrap();
+    lifecycle.worker_ready().unwrap();
+    assert_eq!(lifecycle.record_failure(), FailureAction::BecomeUnavailable);
+    lifecycle.explicit_retry().unwrap();
+    lifecycle.worker_ready().unwrap();
+    assert_eq!(lifecycle.record_failure(), FailureAction::BecomeUnavailable);
+
+    lifecycle
+        .open_source(RevisionSnapshot {
+            source_id: 8,
+            ..snapshot(1)
+        })
+        .unwrap();
+    assert_eq!(lifecycle.record_failure(), FailureAction::RestartAndReplay);
+}
+
+#[test]
+fn socket_deadline_and_peer_exit_are_bounded() {
+    let (waiting, peer) = ProtocolSocket::pair().unwrap();
+    waiting.set_timeout(Duration::from_millis(50)).unwrap();
+    let started = Instant::now();
+    assert!(waiting.recv().is_err());
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(25));
+    assert!(elapsed < Duration::from_millis(500));
+
+    drop(peer);
+    let started = Instant::now();
+    assert!(waiting.recv().is_err());
+    assert!(started.elapsed() < Duration::from_millis(100));
+}

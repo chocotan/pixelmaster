@@ -1,0 +1,176 @@
+mod runtime;
+
+use anyhow::{bail, Context, Result};
+use pm_render_contract::{
+    CandidateCase, ProtocolSocket, RenderExtent, WorkerResponse, CONTRACT_VERSION,
+};
+use std::env;
+use std::os::fd::FromRawFd;
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("pm-halide-worker: {error:#}");
+        std::process::exit(2);
+    }
+}
+
+fn run() -> Result<()> {
+    if env::var_os("HL_GPU_DEVICE").is_none() {
+        env::set_var("HL_GPU_DEVICE", "0");
+    }
+    let arguments: Vec<String> = env::args().skip(1).collect();
+    let command = arguments.first().map(String::as_str).unwrap_or("help");
+    match command {
+        "probe" => {
+            require_no_extra(&arguments, 1)?;
+            let identity = runtime::probe()?;
+            print_json(&WorkerResponse::Probe {
+                contract_version: CONTRACT_VERSION,
+                identity,
+            })
+        }
+        "render" => render_command(&arguments[1..]),
+        "render-source" => render_source_command(&arguments[1..]),
+        "serve" => serve_command(&arguments[1..]),
+        "hang" => {
+            let milliseconds = option(&arguments[1..], "--milliseconds")?
+                .unwrap_or("30000")
+                .parse::<u64>()
+                .context("invalid --milliseconds")?;
+            thread::sleep(Duration::from_millis(milliseconds));
+            Ok(())
+        }
+        "aot-build-dir" => aot_build_dir(),
+        "help" | "--help" | "-h" => {
+            println!(
+                "pm-halide-worker <probe|render|render-source|serve|hang|aot-build-dir>\n\
+                 render options: --width N --height N --case NAME --exposure F --samples N\n\
+                 render-source options: --width N --height N --source-rgb-f32 PATH --samples N\n\
+                 serve options: --fd N"
+            );
+            Ok(())
+        }
+        other => bail!("unknown command: {other}"),
+    }
+}
+
+fn render_command(arguments: &[String]) -> Result<()> {
+    let command_started = Instant::now();
+    let width = required_option(arguments, "--width")?
+        .parse::<u32>()
+        .context("invalid --width")?;
+    let height = required_option(arguments, "--height")?
+        .parse::<u32>()
+        .context("invalid --height")?;
+    let case = option(arguments, "--case")?
+        .unwrap_or("ramp")
+        .parse::<CandidateCase>()?;
+    let exposure = option(arguments, "--exposure")?
+        .unwrap_or("0")
+        .parse::<f32>()
+        .context("invalid --exposure")?;
+    let samples = option(arguments, "--samples")?
+        .unwrap_or("30")
+        .parse::<u32>()
+        .context("invalid --samples")?;
+    if !exposure.is_finite() {
+        bail!("--exposure must be finite");
+    }
+    let extent = RenderExtent::preview(width, height)?;
+    let mut metrics = runtime::render(extent, case, exposure, samples)?;
+    metrics.command_wall_ms = command_started.elapsed().as_secs_f64() * 1000.0;
+    print_json(&WorkerResponse::Render {
+        contract_version: CONTRACT_VERSION,
+        metrics,
+    })
+}
+
+fn serve_command(arguments: &[String]) -> Result<()> {
+    let raw_fd = required_option(arguments, "--fd")?
+        .parse::<i32>()
+        .context("invalid --fd")?;
+    if raw_fd < 3 {
+        bail!("protocol fd must be at least 3");
+    }
+    if unsafe { libc::fcntl(raw_fd, libc::F_GETFD) } < 0 {
+        return Err(std::io::Error::last_os_error()).context("--fd is not open");
+    }
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+    pm_halide_worker::service::serve(ProtocolSocket::from_owned_fd(fd))?;
+    Ok(())
+}
+
+fn render_source_command(arguments: &[String]) -> Result<()> {
+    let command_started = Instant::now();
+    let width = required_option(arguments, "--width")?
+        .parse::<u32>()
+        .context("invalid --width")?;
+    let height = required_option(arguments, "--height")?
+        .parse::<u32>()
+        .context("invalid --height")?;
+    let samples = option(arguments, "--samples")?
+        .unwrap_or("5")
+        .parse::<u32>()
+        .context("invalid --samples")?;
+    let source_path = required_option(arguments, "--source-rgb-f32")?;
+    let extent = RenderExtent::preview(width, height)?;
+    let bytes = std::fs::read(source_path).context("failed to read private RGB-f32 source")?;
+    if bytes.len() % std::mem::size_of::<f32>() != 0 {
+        bail!("private RGB-f32 source has a partial float");
+    }
+    let source_rgb: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|value| f32::from_le_bytes(value.try_into().unwrap()))
+        .collect();
+    drop(bytes);
+    let mut metrics = runtime::render_external(extent, &source_rgb, samples)?;
+    metrics.command_wall_ms = command_started.elapsed().as_secs_f64() * 1000.0;
+    print_json(&WorkerResponse::Render {
+        contract_version: CONTRACT_VERSION,
+        metrics,
+    })
+}
+
+fn required_option<'a>(arguments: &'a [String], name: &str) -> Result<&'a str> {
+    option(arguments, name)?.with_context(|| format!("missing {name}"))
+}
+
+fn option<'a>(arguments: &'a [String], name: &str) -> Result<Option<&'a str>> {
+    let mut values = arguments.iter();
+    while let Some(argument) = values.next() {
+        if argument == name {
+            return values
+                .next()
+                .map(String::as_str)
+                .map(Some)
+                .with_context(|| format!("missing value after {name}"));
+        }
+    }
+    Ok(None)
+}
+
+fn require_no_extra(arguments: &[String], expected: usize) -> Result<()> {
+    if arguments.len() == expected {
+        Ok(())
+    } else {
+        bail!("unexpected arguments after {}", arguments[0])
+    }
+}
+
+fn print_json(value: &WorkerResponse) -> Result<()> {
+    println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
+#[cfg(feature = "halide-aot")]
+fn aot_build_dir() -> Result<()> {
+    println!("{}", env!("PM_HALIDE_AOT_BUILD_DIR"));
+    Ok(())
+}
+
+#[cfg(not(feature = "halide-aot"))]
+fn aot_build_dir() -> Result<()> {
+    bail!("pm-halide-worker was built without the development-only halide-aot feature")
+}

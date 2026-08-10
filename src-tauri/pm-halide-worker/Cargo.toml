@@ -1,0 +1,15 @@
+[package]
+name = "pm-halide-worker"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[features]
+default = []
+halide-aot = []
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+pm-render-contract = { path = "../pm-render-contract" }
+serde_json = "1"

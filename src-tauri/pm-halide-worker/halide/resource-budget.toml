@@ -1,0 +1,30 @@
+schema_version = 1
+contract_revision = "pm-halide-u1-resource-v2"
+
+[preview_envelope]
+max_width = 4096
+max_height = 8192
+max_pixels = 25165824
+extents = [[512, 768], [4096, 2731], [4096, 6144], [2048, 8192]]
+
+[kernel]
+max_device_buffers = 16
+parameter_branches = 64
+samples_per_output = 96
+max_halo_pixels = 32
+max_shared_memory_bytes = 32768
+max_ptx_bytes = 8388608
+max_aot_object_bytes = 16777216
+
+[sidecars]
+metadata_bytes = 65536
+inpaint_atlas_width = 2048
+inpaint_atlas_height = 2048
+inpaint_atlas_channels = 4
+
+[latency_ms]
+small_total_p95 = 16.7
+small_total_p99 = 33.0
+standard_readback_p95 = 4.0
+maximum_readback_p95 = 12.0
+maximum_total_p95 = 50.0

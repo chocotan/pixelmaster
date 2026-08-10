@@ -1,0 +1,772 @@
+use anyhow::{anyhow, bail, Context, Result};
+use pm_render_contract::{
+    ErrorCode, FailureAction, Lifecycle, Message, Packet, ProtocolError, ProtocolSocket,
+    ReadOnlyMapping, RenderExtent, RenderPurpose, RendererState, RevisionSnapshot, SealedMemfd,
+    SidecarKind, WireWorkerState,
+};
+use std::collections::BTreeMap;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const CHILD_PROTOCOL_FD: i32 = 3;
+const STARTUP_DEADLINE: Duration = Duration::from_secs(2);
+const CACHE_DEADLINE: Duration = Duration::from_secs(2);
+const PREVIEW_DEADLINE: Duration = Duration::from_millis(250);
+const EXPORT_TILE_DEADLINE: Duration = Duration::from_secs(5);
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
+const FORCE_REAP_GRACE: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum ReplayKey {
+    Source,
+    Sidecar(SidecarKind),
+}
+
+enum AttemptError {
+    Worker(anyhow::Error),
+    Transport(anyhow::Error),
+}
+
+impl AttemptError {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Worker(error) | Self::Transport(error) => error,
+        }
+    }
+}
+
+type AttemptResult<T> = std::result::Result<T, AttemptError>;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ShutdownOutcome {
+    Graceful,
+    Forced,
+}
+
+pub struct HalideClient {
+    worker_path: PathBuf,
+    socket: ProtocolSocket,
+    child: Child,
+    next_request_id: u64,
+    replay: BTreeMap<ReplayKey, SealedMemfd>,
+    lifecycle: Lifecycle,
+    last_recovery_code: Option<ErrorCode>,
+    closed: bool,
+}
+
+impl HalideClient {
+    pub fn spawn(worker_path: impl AsRef<Path>) -> Result<Self> {
+        let worker_path = worker_path.as_ref().to_path_buf();
+        let (socket, child) = spawn_transport(&worker_path)?;
+        let mut client = Self {
+            worker_path,
+            socket,
+            child,
+            next_request_id: 1,
+            replay: BTreeMap::new(),
+            lifecycle: Lifecycle::default(),
+            last_recovery_code: None,
+            closed: false,
+        };
+        let (state, source_id) = client.health()?;
+        if state != WireWorkerState::Starting || source_id.is_some() {
+            bail!("new Halide worker returned an invalid initial health state");
+        }
+        Ok(client)
+    }
+
+    pub fn state(&self) -> RendererState {
+        self.lifecycle.state()
+    }
+
+    pub fn active_snapshot(&self) -> Option<RevisionSnapshot> {
+        self.lifecycle.active_snapshot()
+    }
+
+    pub fn worker_pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    pub fn last_recovery_code(&self) -> Option<ErrorCode> {
+        self.last_recovery_code
+    }
+
+    pub fn shutdown(mut self) -> ShutdownOutcome {
+        let outcome = self.shutdown_gracefully();
+        self.closed = true;
+        outcome
+    }
+
+    pub fn health(&mut self) -> Result<(WireWorkerState, Option<u64>)> {
+        self.last_recovery_code = None;
+        let message = match self.round_trip_once(
+            &Message::HealthCheck,
+            &[],
+            Instant::now() + STARTUP_DEADLINE,
+            "worker health",
+        ) {
+            Ok(message) => message,
+            Err(AttemptError::Worker(error)) => return Err(error),
+            Err(AttemptError::Transport(error)) => {
+                self.last_recovery_code = Some(transport_error_code(&error));
+                if self.lifecycle.active_snapshot().is_none() {
+                    return Err(error);
+                }
+                let action = self.record_failure_and_restart()?;
+                if action != FailureAction::RestartAndReplay {
+                    return Err(error).context("Halide worker health failed terminally");
+                }
+                match self.round_trip_once(
+                    &Message::HealthCheck,
+                    &[],
+                    Instant::now() + STARTUP_DEADLINE,
+                    "worker health after restart",
+                ) {
+                    Ok(message) => message,
+                    Err(AttemptError::Worker(error)) => return Err(error),
+                    Err(AttemptError::Transport(second)) => {
+                        let _ = self.record_failure_and_restart();
+                        return Err(second)
+                            .context("Halide worker failed again after automatic restart");
+                    }
+                }
+            }
+        };
+        match message {
+            Message::Health { state, source_id } => Ok((state, source_id)),
+            other => bail!("worker returned the wrong health response: {other:?}"),
+        }
+    }
+
+    pub fn load_source(&mut self, mapping: SealedMemfd, snapshot: RevisionSnapshot) -> Result<()> {
+        self.last_recovery_code = None;
+        let descriptor = mapping.descriptor();
+        if descriptor.source_id != snapshot.source_id
+            || descriptor.revision != snapshot.source_revision
+        {
+            bail!("source descriptor and revision snapshot do not match");
+        }
+        snapshot.validate()?;
+        if self.lifecycle.active_snapshot().is_some_and(|active| {
+            active.source_id == snapshot.source_id
+                && snapshot.source_revision <= active.source_revision
+        }) {
+            bail!("source revision is not newer than the active source");
+        }
+        let initial_restart_used = match self.expect_ack_once(
+            &Message::LoadSource { descriptor },
+            &[mapping.as_fd()],
+            Instant::now() + CACHE_DEADLINE,
+            "source load",
+        ) {
+            Ok(()) => false,
+            Err(AttemptError::Worker(error)) => return Err(error),
+            Err(AttemptError::Transport(error)) => {
+                self.last_recovery_code = Some(transport_error_code(&error));
+                if self.lifecycle.active_snapshot().is_some() {
+                    return Err(self.recover_after_ambiguous_update("source load", error));
+                }
+                match self.retry_initial_source(&mapping, descriptor) {
+                    Ok(()) => true,
+                    Err(second_error) => {
+                        force_terminate_child(&mut self.child);
+                        self.lifecycle.open_source(snapshot)?;
+                        self.lifecycle.mark_automatic_restart_used()?;
+                        let terminal = self.lifecycle.record_failure();
+                        debug_assert_eq!(terminal, FailureAction::BecomeUnavailable);
+                        self.replay.clear();
+                        self.replay.insert(ReplayKey::Source, mapping);
+                        return Err(second_error.into_error())
+                            .context("initial source load failed after one automatic restart");
+                    }
+                }
+            }
+        };
+        self.lifecycle.open_source(snapshot)?;
+        if initial_restart_used {
+            self.lifecycle.mark_automatic_restart_used()?;
+        }
+        self.replay.clear();
+        self.replay.insert(ReplayKey::Source, mapping);
+        self.lifecycle.worker_ready()?;
+        Ok(())
+    }
+
+    pub fn load_sidecar(&mut self, kind: SidecarKind, mapping: SealedMemfd) -> Result<()> {
+        self.last_recovery_code = None;
+        let descriptor = mapping.descriptor();
+        kind.validate_descriptor(descriptor)?;
+        let active = self
+            .lifecycle
+            .active_snapshot()
+            .context("cannot load a sidecar without an active source")?;
+        if descriptor.source_id != active.source_id {
+            bail!("sidecar descriptor belongs to another source");
+        }
+        let key = ReplayKey::Sidecar(kind);
+        if self.replay.get(&key).is_some_and(|current| {
+            let current = current.descriptor();
+            current.source_id == descriptor.source_id && descriptor.revision <= current.revision
+        }) {
+            bail!("sidecar revision is not newer than the active sidecar");
+        }
+        match self.expect_ack_once(
+            &Message::LoadSidecar { kind, descriptor },
+            &[mapping.as_fd()],
+            Instant::now() + CACHE_DEADLINE,
+            "sidecar load",
+        ) {
+            Ok(()) => {}
+            Err(AttemptError::Worker(error)) => return Err(error),
+            Err(AttemptError::Transport(error)) => {
+                self.last_recovery_code = Some(transport_error_code(&error));
+                return Err(self.recover_after_ambiguous_update("sidecar load", error));
+            }
+        }
+        self.replay.insert(key, mapping);
+        Ok(())
+    }
+
+    pub fn request_frame(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        extent: RenderExtent,
+    ) -> Result<ReadOnlyMapping> {
+        self.request_frame_with_policy(
+            snapshot,
+            extent,
+            RenderPurpose::Preview,
+            PREVIEW_DEADLINE,
+            "warmed preview",
+        )
+    }
+
+    pub fn request_export_tile(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        extent: RenderExtent,
+    ) -> Result<ReadOnlyMapping> {
+        self.request_frame_with_policy(
+            snapshot,
+            extent,
+            RenderPurpose::ExportTile,
+            EXPORT_TILE_DEADLINE,
+            "export tile",
+        )
+    }
+
+    fn request_frame_with_policy(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        extent: RenderExtent,
+        purpose: RenderPurpose,
+        timeout: Duration,
+        operation: &str,
+    ) -> Result<ReadOnlyMapping> {
+        self.last_recovery_code = None;
+        self.lifecycle.begin_render(snapshot)?;
+        match self.request_frame_once(
+            snapshot,
+            extent,
+            purpose,
+            Instant::now() + timeout,
+            operation,
+        ) {
+            Ok(mapping) => Ok(mapping),
+            Err(AttemptError::Worker(error)) => {
+                self.lifecycle.render_rejected()?;
+                Err(error)
+            }
+            Err(AttemptError::Transport(first_error)) => {
+                self.last_recovery_code = Some(transport_error_code(&first_error));
+                let action = self.record_failure_and_restart()?;
+                if action != FailureAction::RestartAndReplay {
+                    return Err(first_error).context(format!("{operation} failed terminally"));
+                }
+                self.lifecycle.resume_render(snapshot)?;
+                let retry_operation = format!("{operation} after restart");
+                match self.request_frame_once(
+                    snapshot,
+                    extent,
+                    purpose,
+                    Instant::now() + timeout,
+                    &retry_operation,
+                ) {
+                    Ok(mapping) => Ok(mapping),
+                    Err(AttemptError::Worker(error)) => {
+                        self.lifecycle.render_rejected()?;
+                        Err(error)
+                    }
+                    Err(AttemptError::Transport(second_error)) => {
+                        let _ = self.record_failure_and_restart();
+                        Err(second_error)
+                            .context(format!("{operation} failed again after automatic restart"))
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn record_failure_and_restart(&mut self) -> Result<FailureAction> {
+        let action = self.lifecycle.record_failure();
+        if action == FailureAction::RestartAndReplay {
+            if let Err(error) = self.restart_and_replay() {
+                let terminal = self.lifecycle.record_failure();
+                debug_assert_eq!(terminal, FailureAction::BecomeUnavailable);
+                force_terminate_child(&mut self.child);
+                return Err(error).context("Halide worker restart/replay failed");
+            }
+        } else {
+            force_terminate_child(&mut self.child);
+        }
+        Ok(action)
+    }
+
+    pub fn explicit_retry(&mut self) -> Result<()> {
+        self.lifecycle.explicit_retry()?;
+        if let Err(error) = self.restart_and_replay() {
+            let terminal = self.lifecycle.record_failure();
+            debug_assert_eq!(terminal, FailureAction::BecomeUnavailable);
+            force_terminate_child(&mut self.child);
+            return Err(error).context("explicit Halide worker retry failed");
+        }
+        Ok(())
+    }
+
+    fn retry_initial_source(
+        &mut self,
+        mapping: &SealedMemfd,
+        descriptor: pm_render_contract::MappingDescriptor,
+    ) -> AttemptResult<()> {
+        force_terminate_child(&mut self.child);
+        let (socket, child) =
+            spawn_transport(&self.worker_path).map_err(AttemptError::Transport)?;
+        self.socket = socket;
+        self.child = child;
+        self.expect_ack_once(
+            &Message::LoadSource { descriptor },
+            &[mapping.as_fd()],
+            Instant::now() + CACHE_DEADLINE,
+            "initial source load after restart",
+        )
+    }
+
+    fn recover_after_ambiguous_update(
+        &mut self,
+        operation: &str,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        if self.lifecycle.active_snapshot().is_none() {
+            return error.context(format!("initial Halide {operation} failed"));
+        }
+        match self.record_failure_and_restart() {
+            Ok(FailureAction::RestartAndReplay) => error.context(format!(
+                "Halide {operation} failed; prior state was replayed"
+            )),
+            Ok(FailureAction::BecomeUnavailable) => error.context(format!(
+                "Halide {operation} failed; renderer is unavailable"
+            )),
+            Err(restart_error) => error.context(format!(
+                "Halide {operation} failed and recovery failed: {restart_error:#}"
+            )),
+        }
+    }
+
+    fn restart_and_replay(&mut self) -> Result<()> {
+        let replay = self
+            .replay
+            .iter()
+            .map(|(key, mapping)| {
+                let descriptor = mapping.descriptor();
+                let message = match key {
+                    ReplayKey::Source => Message::LoadSource { descriptor },
+                    ReplayKey::Sidecar(kind) => Message::LoadSidecar {
+                        kind: *kind,
+                        descriptor,
+                    },
+                };
+                Ok((message, mapping.duplicate_fd()?))
+            })
+            .collect::<Result<Vec<(Message, OwnedFd)>>>()?;
+
+        force_terminate_child(&mut self.child);
+        let (socket, child) = spawn_transport(&self.worker_path)?;
+        self.socket = socket;
+        self.child = child;
+        let deadline = Instant::now() + CACHE_DEADLINE;
+        for (message, fd) in replay {
+            self.expect_ack_once(&message, &[fd.as_fd()], deadline, "restart replay")
+                .map_err(AttemptError::into_error)?;
+        }
+        self.lifecycle.worker_ready()?;
+        Ok(())
+    }
+
+    fn request_frame_once(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        extent: RenderExtent,
+        purpose: RenderPurpose,
+        deadline: Instant,
+        operation: &str,
+    ) -> AttemptResult<ReadOnlyMapping> {
+        let request_id =
+            next_request_id(&mut self.next_request_id).map_err(AttemptError::Transport)?;
+        self.send_before(
+            request_id,
+            &Message::Render {
+                snapshot,
+                extent,
+                purpose,
+            },
+            &[],
+            deadline,
+            operation,
+        )?;
+        let packet = self.recv_before(deadline, operation)?;
+        validate_frame_response(&mut self.lifecycle, request_id, snapshot, extent, packet)
+    }
+
+    fn expect_ack_once(
+        &mut self,
+        message: &Message,
+        fds: &[BorrowedFd<'_>],
+        deadline: Instant,
+        operation: &str,
+    ) -> AttemptResult<()> {
+        let request_id =
+            next_request_id(&mut self.next_request_id).map_err(AttemptError::Transport)?;
+        self.send_before(request_id, message, fds, deadline, operation)?;
+        let packet = self.recv_before(deadline, operation)?;
+        if packet.request_id != request_id {
+            return Err(AttemptError::Transport(anyhow!(
+                "worker ACK request mismatch: expected {request_id}, received {}",
+                packet.request_id
+            )));
+        }
+        match packet.message {
+            Message::Ack { acked_request_id } if acked_request_id == request_id => Ok(()),
+            Message::Error { code, detail, .. } => Err(AttemptError::Worker(anyhow!(
+                "worker error {code:?}: {detail}"
+            ))),
+            other => Err(AttemptError::Transport(anyhow!(
+                "worker returned the wrong ACK response: {other:?}"
+            ))),
+        }
+    }
+
+    fn round_trip_once(
+        &mut self,
+        message: &Message,
+        fds: &[BorrowedFd<'_>],
+        deadline: Instant,
+        operation: &str,
+    ) -> AttemptResult<Message> {
+        let request_id =
+            next_request_id(&mut self.next_request_id).map_err(AttemptError::Transport)?;
+        self.send_before(request_id, message, fds, deadline, operation)?;
+        let packet = self.recv_before(deadline, operation)?;
+        if packet.request_id != request_id {
+            return Err(AttemptError::Transport(anyhow!(
+                "worker response request mismatch: expected {request_id}, received {}",
+                packet.request_id
+            )));
+        }
+        match packet.message {
+            Message::Error { code, detail, .. } => Err(AttemptError::Worker(anyhow!(
+                "worker error {code:?}: {detail}"
+            ))),
+            message => Ok(message),
+        }
+    }
+
+    fn send_before(
+        &self,
+        request_id: u64,
+        message: &Message,
+        fds: &[BorrowedFd<'_>],
+        deadline: Instant,
+        operation: &str,
+    ) -> AttemptResult<()> {
+        self.prepare_socket(deadline, operation)?;
+        self.socket
+            .send(request_id, message, fds)
+            .map_err(|error| AttemptError::Transport(protocol_transport_error(operation, error)))
+    }
+
+    fn recv_before(&self, deadline: Instant, operation: &str) -> AttemptResult<Packet> {
+        self.prepare_socket(deadline, operation)?;
+        self.socket
+            .recv()
+            .map_err(|error| AttemptError::Transport(protocol_transport_error(operation, error)))
+    }
+
+    fn prepare_socket(&self, deadline: Instant, operation: &str) -> AttemptResult<()> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
+            .ok_or_else(|| {
+                AttemptError::Transport(
+                    ProtocolError::Deadline {
+                        operation: operation.into(),
+                    }
+                    .into(),
+                )
+            })?;
+        // Floor to microseconds so the Linux timeval never rounds up to tv_usec=1_000_000.
+        let timeout_micros = u64::try_from(remaining.as_micros())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let socket_timeout = Duration::from_micros(timeout_micros);
+        self.socket.set_timeout(socket_timeout).map_err(|error| {
+            AttemptError::Transport(anyhow!(
+                "failed to configure {operation} socket deadline ({remaining:?} remaining): {error}"
+            ))
+        })
+    }
+
+    fn shutdown_gracefully(&mut self) -> ShutdownOutcome {
+        let deadline = Instant::now() + SHUTDOWN_DEADLINE;
+        let result = self.expect_ack_once(&Message::Shutdown, &[], deadline, "graceful shutdown");
+        if result.is_ok() && wait_for_child_until(&mut self.child, deadline) {
+            return ShutdownOutcome::Graceful;
+        }
+        force_terminate_child(&mut self.child);
+        ShutdownOutcome::Forced
+    }
+}
+
+impl Drop for HalideClient {
+    fn drop(&mut self) {
+        if !self.closed {
+            let _ = self.shutdown_gracefully();
+        }
+    }
+}
+
+fn validate_frame_response(
+    lifecycle: &mut Lifecycle,
+    request_id: u64,
+    snapshot: RevisionSnapshot,
+    extent: RenderExtent,
+    mut packet: Packet,
+) -> AttemptResult<ReadOnlyMapping> {
+    if packet.request_id != request_id {
+        return Err(AttemptError::Transport(anyhow!(
+            "worker frame request mismatch: expected {request_id}, received {}",
+            packet.request_id
+        )));
+    }
+    match packet.message {
+        Message::Frame {
+            snapshot: returned,
+            descriptor,
+        } => {
+            if returned != snapshot
+                || descriptor.width != extent.width
+                || descriptor.height != extent.height
+            {
+                return Err(AttemptError::Transport(anyhow!(
+                    "worker returned a stale or wrong-sized frame"
+                )));
+            }
+            let fd = packet.fds.pop().ok_or_else(|| {
+                AttemptError::Transport(anyhow!("worker frame omitted its memfd"))
+            })?;
+            if !packet.fds.is_empty() {
+                return Err(AttemptError::Transport(anyhow!(
+                    "worker frame included extra memfds"
+                )));
+            }
+            let mapping = ReadOnlyMapping::from_received(fd, descriptor)
+                .map_err(|error| AttemptError::Transport(error.into()))?;
+            if !lifecycle.accepts_frame(returned) {
+                return Err(AttemptError::Transport(anyhow!(
+                    "worker frame no longer matches the latest generation"
+                )));
+            }
+            Ok(mapping)
+        }
+        Message::Error { code, detail, .. } => Err(AttemptError::Worker(anyhow!(
+            "worker error {code:?}: {detail}"
+        ))),
+        other => Err(AttemptError::Transport(anyhow!(
+            "worker returned the wrong frame response: {other:?}"
+        ))),
+    }
+}
+
+fn transport_error_code(error: &anyhow::Error) -> ErrorCode {
+    for cause in error.chain() {
+        if let Some(protocol) = cause.downcast_ref::<ProtocolError>() {
+            if protocol.is_timeout() {
+                return ErrorCode::Deadline;
+            }
+            if matches!(
+                protocol,
+                ProtocolError::DescriptorCount { .. }
+                    | ProtocolError::InvalidPacket(_)
+                    | ProtocolError::SchemaMismatch { .. }
+            ) {
+                return ErrorCode::BadMessage;
+            }
+        }
+    }
+    ErrorCode::RendererUnavailable
+}
+
+fn protocol_transport_error(operation: &str, error: ProtocolError) -> anyhow::Error {
+    if error.is_timeout() {
+        ProtocolError::Deadline {
+            operation: operation.into(),
+        }
+        .into()
+    } else {
+        anyhow!("Halide {operation} transport failure: {error}")
+    }
+}
+
+fn spawn_transport(worker_path: &Path) -> Result<(ProtocolSocket, Child)> {
+    if !worker_path.is_file() {
+        bail!("Halide worker binary is missing: {}", worker_path.display());
+    }
+    let (parent_socket, child_socket) = ProtocolSocket::pair()?;
+    let child_fd = child_socket.into_owned_fd();
+    let raw_child_fd = child_fd.as_raw_fd();
+    let mut command = Command::new(worker_path);
+    command
+        .arg("serve")
+        .arg("--fd")
+        .arg(CHILD_PROTOCOL_FD.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        command.pre_exec(move || {
+            if libc::dup2(raw_child_fd, CHILD_PROTOCOL_FD) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(CHILD_PROTOCOL_FD, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = command
+        .spawn()
+        .with_context(|| format!("failed to spawn {}", worker_path.display()))?;
+    drop(child_fd);
+    Ok((parent_socket, child))
+}
+
+fn next_request_id(next: &mut u64) -> Result<u64> {
+    let request_id = *next;
+    *next = next.checked_add(1).context("request ID overflow")?;
+    if request_id == 0 {
+        bail!("request ID wrapped to zero");
+    }
+    Ok(request_id)
+}
+
+fn wait_for_child_until(child: &mut Child, deadline: Instant) -> bool {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn force_terminate_child(child: &mut Child) {
+    let pid = child.id() as libc::pid_t;
+    let _ = child.kill();
+    if wait_for_child_until(child, Instant::now() + FORCE_REAP_GRACE) {
+        return;
+    }
+    std::thread::spawn(move || unsafe {
+        let mut status = 0;
+        let _ = libc::waitpid(pid, &mut status, 0);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_render_contract::{ElementType, MappingDescriptor, MappingRole};
+
+    fn snapshot(generation: u64) -> RevisionSnapshot {
+        RevisionSnapshot {
+            source_id: 9,
+            source_revision: 1,
+            source_analysis_revision: 1,
+            ai_revision: 0,
+            geometry_revision: 0,
+            curve_revision: 0,
+            schema_revision: 1,
+            aot_revision: 1,
+            params_revision: generation,
+            generation,
+        }
+    }
+
+    #[test]
+    fn frame_response_maps_exact_generation_and_rejects_stale_response() {
+        let mut lifecycle = Lifecycle::default();
+        lifecycle.open_source(snapshot(1)).unwrap();
+        lifecycle.worker_ready().unwrap();
+        lifecycle.begin_render(snapshot(2)).unwrap();
+        let descriptor =
+            MappingDescriptor::tight(MappingRole::Frame, ElementType::U8, 1, 1, 4, 9, 2).unwrap();
+        let frame = SealedMemfd::create("pm-client-frame", descriptor, &[1, 2, 3, 255]).unwrap();
+        let packet = Packet {
+            request_id: 7,
+            message: Message::Frame {
+                snapshot: snapshot(2),
+                descriptor,
+            },
+            fds: vec![frame.into_fd()],
+        };
+        let mapped = validate_frame_response(
+            &mut lifecycle,
+            7,
+            snapshot(2),
+            RenderExtent::preview(1, 1).unwrap(),
+            packet,
+        )
+        .map_err(AttemptError::into_error)
+        .unwrap();
+        assert_eq!(mapped.as_slice(), &[1, 2, 3, 255]);
+        assert_eq!(lifecycle.state(), RendererState::Ready);
+
+        lifecycle.begin_render(snapshot(3)).unwrap();
+        let stale_descriptor = MappingDescriptor {
+            revision: 2,
+            ..descriptor
+        };
+        let stale = SealedMemfd::create("pm-client-stale-frame", stale_descriptor, &[4, 5, 6, 255])
+            .unwrap();
+        let stale_packet = Packet {
+            request_id: 8,
+            message: Message::Frame {
+                snapshot: snapshot(2),
+                descriptor: stale_descriptor,
+            },
+            fds: vec![stale.into_fd()],
+        };
+        assert!(validate_frame_response(
+            &mut lifecycle,
+            8,
+            snapshot(3),
+            RenderExtent::preview(1, 1).unwrap(),
+            stale_packet,
+        )
+        .is_err());
+        assert_eq!(lifecycle.state(), RendererState::Rendering);
+    }
+}

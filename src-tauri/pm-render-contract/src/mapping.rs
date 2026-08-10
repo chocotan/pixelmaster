@@ -1,0 +1,299 @@
+use crate::{ProtocolError, ProtocolResult, RenderExtent, MAX_SOURCE_DIMENSION, MAX_SOURCE_PIXELS};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::fs::{fcntl_add_seals, fcntl_get_seals, fstat, memfd_create, MemfdFlags, SealFlags};
+use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
+use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
+use std::fs::File;
+use std::io::Write;
+use std::ptr::NonNull;
+
+pub const MAX_MAPPING_BYTES: u64 = 1_000_000_000;
+const REQUIRED_SEALS: SealFlags = SealFlags::GROW
+    .union(SealFlags::SHRINK)
+    .union(SealFlags::WRITE)
+    .union(SealFlags::SEAL);
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MappingRole {
+    Source,
+    Sidecar,
+    AiTensor,
+    Frame,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ElementType {
+    U8,
+    F16,
+    F32,
+}
+
+impl ElementType {
+    pub const fn bytes(self) -> u64 {
+        match self {
+            Self::U8 => 1,
+            Self::F16 => 2,
+            Self::F32 => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MappingDescriptor {
+    pub role: MappingRole,
+    pub element_type: ElementType,
+    pub width: u32,
+    pub height: u32,
+    pub channels: u16,
+    pub row_stride_bytes: u64,
+    pub byte_len: u64,
+    pub source_id: u64,
+    pub revision: u64,
+}
+
+impl MappingDescriptor {
+    pub fn tight(
+        role: MappingRole,
+        element_type: ElementType,
+        width: u32,
+        height: u32,
+        channels: u16,
+        source_id: u64,
+        revision: u64,
+    ) -> ProtocolResult<Self> {
+        let row_stride_bytes = u64::from(width)
+            .checked_mul(u64::from(channels))
+            .and_then(|value| value.checked_mul(element_type.bytes()))
+            .ok_or_else(|| ProtocolError::InvalidMapping("row stride overflow".into()))?;
+        let byte_len = row_stride_bytes
+            .checked_mul(u64::from(height))
+            .ok_or_else(|| ProtocolError::InvalidMapping("mapping byte length overflow".into()))?;
+        let descriptor = Self {
+            role,
+            element_type,
+            width,
+            height,
+            channels,
+            row_stride_bytes,
+            byte_len,
+            source_id,
+            revision,
+        };
+        descriptor.validate()?;
+        Ok(descriptor)
+    }
+
+    pub fn validate(self) -> ProtocolResult<()> {
+        if self.width == 0 || self.height == 0 || self.channels == 0 || self.channels > 256 {
+            return Err(ProtocolError::InvalidMapping(
+                "dimensions and channels must be bounded and non-zero".into(),
+            ));
+        }
+        if self.source_id == 0 || self.revision == 0 {
+            return Err(ProtocolError::InvalidMapping(
+                "source and revision identifiers must be non-zero".into(),
+            ));
+        }
+        let minimum_stride = u64::from(self.width)
+            .checked_mul(u64::from(self.channels))
+            .and_then(|value| value.checked_mul(self.element_type.bytes()))
+            .ok_or_else(|| ProtocolError::InvalidMapping("row stride overflow".into()))?;
+        if self.row_stride_bytes < minimum_stride
+            || !self
+                .row_stride_bytes
+                .is_multiple_of(self.element_type.bytes())
+        {
+            return Err(ProtocolError::InvalidMapping(
+                "row stride is too small or misaligned for the element type".into(),
+            ));
+        }
+        let expected_len = self
+            .row_stride_bytes
+            .checked_mul(u64::from(self.height))
+            .ok_or_else(|| ProtocolError::InvalidMapping("mapping byte length overflow".into()))?;
+        if self.byte_len != expected_len || self.byte_len == 0 || self.byte_len > MAX_MAPPING_BYTES
+        {
+            return Err(ProtocolError::InvalidMapping(
+                "declared mapping length is not exact or exceeds the envelope".into(),
+            ));
+        }
+
+        match self.role {
+            MappingRole::Source => {
+                if self.element_type != ElementType::F16 || self.channels != 4 {
+                    return Err(ProtocolError::InvalidMapping(
+                        "source layout must be interleaved RGBA-f16".into(),
+                    ));
+                }
+                validate_source_extent(self.width, self.height)?;
+            }
+            MappingRole::Frame => {
+                if self.element_type != ElementType::U8 || self.channels != 4 {
+                    return Err(ProtocolError::InvalidMapping(
+                        "frame layout must be packed RGBA8".into(),
+                    ));
+                }
+                RenderExtent::preview(self.width, self.height)
+                    .map_err(|error| ProtocolError::InvalidMapping(error.to_string()))?;
+            }
+            MappingRole::Sidecar | MappingRole::AiTensor => {
+                validate_source_extent(self.width, self.height)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn byte_len_usize(self) -> ProtocolResult<usize> {
+        usize::try_from(self.byte_len)
+            .map_err(|_| ProtocolError::InvalidMapping("mapping does not fit usize".into()))
+    }
+}
+
+fn validate_source_extent(width: u32, height: u32) -> ProtocolResult<()> {
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))
+        .ok_or_else(|| ProtocolError::InvalidMapping("source pixel count overflow".into()))?;
+    if width > MAX_SOURCE_DIMENSION || height > MAX_SOURCE_DIMENSION || pixels > MAX_SOURCE_PIXELS {
+        return Err(ProtocolError::InvalidMapping(
+            "mapping exceeds the source envelope".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct MappingIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+pub fn mapping_identity(fd: BorrowedFd<'_>) -> ProtocolResult<MappingIdentity> {
+    let stat = fstat(fd)?;
+    Ok(MappingIdentity {
+        device: stat.st_dev,
+        inode: stat.st_ino,
+    })
+}
+
+#[derive(Debug)]
+pub struct SealedMemfd {
+    descriptor: MappingDescriptor,
+    fd: OwnedFd,
+}
+
+impl SealedMemfd {
+    pub fn create(name: &str, descriptor: MappingDescriptor, data: &[u8]) -> ProtocolResult<Self> {
+        descriptor.validate()?;
+        if data.len() != descriptor.byte_len_usize()? {
+            return Err(ProtocolError::InvalidMapping(
+                "payload length does not match its descriptor".into(),
+            ));
+        }
+        let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
+        let mut file = File::from(fd);
+        file.write_all(data)?;
+        file.flush()?;
+        fcntl_add_seals(file.as_fd(), REQUIRED_SEALS)?;
+        let fd = OwnedFd::from(file);
+        validate_fd(&fd, descriptor)?;
+        Ok(Self { descriptor, fd })
+    }
+
+    pub fn descriptor(&self) -> MappingDescriptor {
+        self.descriptor
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+
+    pub fn duplicate_fd(&self) -> ProtocolResult<OwnedFd> {
+        Ok(rustix::io::dup(&self.fd)?)
+    }
+
+    pub fn into_fd(self) -> OwnedFd {
+        self.fd
+    }
+}
+
+pub fn validate_received_fd(fd: OwnedFd, descriptor: MappingDescriptor) -> ProtocolResult<OwnedFd> {
+    descriptor.validate()?;
+    validate_fd(&fd, descriptor)?;
+    Ok(fd)
+}
+
+fn validate_fd(fd: &OwnedFd, descriptor: MappingDescriptor) -> ProtocolResult<()> {
+    let seals = fcntl_get_seals(fd)?;
+    if !seals.contains(REQUIRED_SEALS) {
+        return Err(ProtocolError::InvalidMapping(format!(
+            "memfd lacks required immutable seals: {seals:?}"
+        )));
+    }
+    let stat = fstat(fd)?;
+    let actual_len = u64::try_from(stat.st_size)
+        .map_err(|_| ProtocolError::InvalidMapping("negative memfd size".into()))?;
+    if actual_len != descriptor.byte_len {
+        return Err(ProtocolError::InvalidMapping(format!(
+            "memfd size mismatch: expected {}, received {actual_len}",
+            descriptor.byte_len
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct ReadOnlyMapping {
+    descriptor: MappingDescriptor,
+    fd: OwnedFd,
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
+impl ReadOnlyMapping {
+    pub fn from_received(fd: OwnedFd, descriptor: MappingDescriptor) -> ProtocolResult<Self> {
+        let fd = validate_received_fd(fd, descriptor)?;
+        let len = descriptor.byte_len_usize()?;
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                ProtFlags::READ,
+                MapFlags::SHARED,
+                &fd,
+                0,
+            )?
+        };
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| ProtocolError::InvalidMapping("mmap returned null".into()))?;
+        Ok(Self {
+            descriptor,
+            fd,
+            ptr,
+            len,
+        })
+    }
+
+    pub fn descriptor(&self) -> MappingDescriptor {
+        self.descriptor
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    pub fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+impl Drop for ReadOnlyMapping {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = munmap(self.ptr.as_ptr().cast::<c_void>(), self.len);
+        }
+    }
+}
