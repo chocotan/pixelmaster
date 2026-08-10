@@ -5,7 +5,7 @@ use pm_render_contract::{
     AiDiscardReason, AiTransaction, AiTransform, CandidateCase, ElementType, FailureAction,
     GpuIdentity, Lifecycle, MappingDescriptor, MappingRole, Message, ProtocolSocket,
     ReadOnlyMapping, ReadOnlyTensorBundle, RenderExtent, RendererState, RevisionSnapshot,
-    SealedMemfd, SealedTensorBundle, SidecarKind, SourceEncoding, SourceMetadata,
+    SealedMemfd, SealedTensorBundle, SidecarKind, SidecarRevisions, SourceEncoding, SourceMetadata,
     TensorBundleDescriptor, TensorDirection, TensorModel, TensorSlotDescriptor, WorkerResponse,
     CONTRACT_VERSION, MAX_PREVIEW_PIXELS, U1_EXTENTS,
 };
@@ -62,6 +62,11 @@ fn snapshot(generation: u64) -> RevisionSnapshot {
         ai_revision: 1,
         geometry_revision: 1,
         curve_revision: 1,
+        sidecars: SidecarRevisions {
+            geometry: 1,
+            curve: 1,
+            ..SidecarRevisions::default()
+        },
         schema_revision: 1,
         aot_revision: 1,
         params_revision: generation,
@@ -223,6 +228,35 @@ fn mapping_envelopes_fail_before_allocation_or_mapping() {
         revision: 1,
     };
     assert!(misaligned.validate().is_err());
+}
+
+#[test]
+fn sidecar_contract_rejects_padded_rows_before_mapping() {
+    let tight =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::F32, 3, 1, 4, 7, 1).unwrap();
+    let padded = MappingDescriptor {
+        row_stride_bytes: tight.row_stride_bytes + 16,
+        byte_len: tight.byte_len + 16,
+        ..tight
+    };
+    assert!(padded.validate().is_ok());
+    assert!(Message::LoadSidecar {
+        kind: SidecarKind::Geometry,
+        descriptor: padded,
+    }
+    .validate()
+    .is_err());
+}
+
+#[test]
+fn lifecycle_allows_the_source_snapshot_only_for_the_first_frame() {
+    let baseline = snapshot(1);
+    let mut lifecycle = Lifecycle::default();
+    lifecycle.open_source(baseline).unwrap();
+    lifecycle.worker_ready().unwrap();
+    lifecycle.begin_render(baseline).unwrap();
+    assert!(lifecycle.accepts_frame(baseline));
+    assert!(lifecycle.begin_render(baseline).is_err());
 }
 
 #[test]

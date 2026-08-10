@@ -2,7 +2,8 @@ use anyhow::{bail, Context, Result};
 use pm_engine::{HalideClient, HalideEngine, ShutdownOutcome};
 use pm_render_contract::{
     ElementType, ErrorCode, FailureAction, MappingDescriptor, MappingRole, RendererState,
-    RevisionSnapshot, SealedMemfd, SidecarKind, WireWorkerState,
+    RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions, WireWorkerState,
+    AOT_PIPELINE_REVISION, RENDER_SCHEMA_REVISION,
 };
 use serde_json::json;
 use std::env;
@@ -25,8 +26,9 @@ fn main() -> Result<()> {
         ai_revision: 0,
         geometry_revision: 0,
         curve_revision: 0,
-        schema_revision: 1,
-        aot_revision: 1,
+        sidecars: SidecarRevisions::default(),
+        schema_revision: RENDER_SCHEMA_REVISION,
+        aot_revision: AOT_PIPELINE_REVISION,
         params_revision: 1,
         generation: 1,
     };
@@ -55,12 +57,6 @@ fn main() -> Result<()> {
         SidecarKind::AiMask,
         SealedMemfd::create("pm-halide-protocol-mask", mask_descriptor, &[0; 8])?,
     )?;
-    let curve_descriptor =
-        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::F32, 4, 1, 1, 77, 2)?;
-    engine.load_sidecar(
-        SidecarKind::Curve,
-        SealedMemfd::create("pm-halide-protocol-curve", curve_descriptor, &[0; 16])?,
-    )?;
     let tensor_descriptor =
         MappingDescriptor::tight(MappingRole::AiTensor, ElementType::F32, 1, 1, 3, 77, 5)?;
     engine.load_sidecar(
@@ -69,7 +65,10 @@ fn main() -> Result<()> {
     )?;
     let render_snapshot = RevisionSnapshot {
         ai_revision: 1,
-        curve_revision: 2,
+        sidecars: SidecarRevisions {
+            ai_mask: 1,
+            ..SidecarRevisions::default()
+        },
         params_revision: 2,
         generation: 2,
         ..snapshot
@@ -102,6 +101,10 @@ fn main() -> Result<()> {
     signal(stopped_pid, libc::SIGSTOP)?;
     let interrupted_snapshot = RevisionSnapshot {
         ai_revision: 2,
+        sidecars: SidecarRevisions {
+            ai_mask: 2,
+            ..render_snapshot.sidecars
+        },
         params_revision: 3,
         generation: 3,
         ..render_snapshot
@@ -226,8 +229,9 @@ fn verify_initial_source_retry(worker_path: &Path) -> Result<()> {
         ai_revision: 0,
         geometry_revision: 0,
         curve_revision: 0,
-        schema_revision: 1,
-        aot_revision: 1,
+        sidecars: SidecarRevisions::default(),
+        schema_revision: RENDER_SCHEMA_REVISION,
+        aot_revision: AOT_PIPELINE_REVISION,
         params_revision: 1,
         generation: 1,
     };
@@ -269,14 +273,25 @@ fn verify_transactional_source_replacement(worker_path: &Path) -> Result<()> {
         ai_revision: 0,
         geometry_revision: 0,
         curve_revision: 0,
-        schema_revision: 1,
-        aot_revision: 1,
+        sidecars: SidecarRevisions::default(),
+        schema_revision: RENDER_SCHEMA_REVISION,
+        aot_revision: AOT_PIPELINE_REVISION,
         params_revision: 1,
         generation: 1,
     };
     engine.load_source(
         SealedMemfd::create("pm-halide-transaction-a", descriptor_a, &[0; 8])?,
         snapshot_a,
+    )?;
+    let sidecar_a_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::F16, 1, 1, 1, 101, 2)?;
+    engine.load_sidecar(
+        SidecarKind::AiMask,
+        SealedMemfd::create(
+            "pm-halide-transaction-a-mask",
+            sidecar_a_descriptor,
+            &[0; 2],
+        )?,
     )?;
     let stopped_pid = engine.worker_pid()?;
     signal(stopped_pid, libc::SIGSTOP)?;
@@ -305,6 +320,44 @@ fn verify_transactional_source_replacement(worker_path: &Path) -> Result<()> {
     {
         bail!("failed source replacement did not transactionally restore source A");
     }
+    let restored_a = RevisionSnapshot {
+        ai_revision: 2,
+        sidecars: SidecarRevisions {
+            ai_mask: 2,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 2,
+        generation: 2,
+        ..snapshot_a
+    };
+    let restored_error = engine
+        .request_frame(restored_a, pm_render_contract::RenderExtent::preview(1, 1)?)
+        .expect_err("non-AOT worker must reject rendering after restoring source A");
+    if !format!("{restored_error:#}").contains("Unsupported") {
+        bail!("failed source replacement did not replay source A sidecars");
+    }
+
+    engine.load_source(
+        SealedMemfd::create("pm-halide-transaction-b-commit", descriptor_b, &[0; 8])?,
+        snapshot_b,
+    )?;
+    if engine
+        .load_sidecar(
+            SidecarKind::AiMask,
+            SealedMemfd::create("pm-halide-old-mask-after-b", sidecar_a_descriptor, &[0; 2])?,
+        )
+        .is_ok()
+    {
+        bail!("successful source replacement retained source A sidecars");
+    }
+    let cleared_error = engine
+        .request_frame(snapshot_b, pm_render_contract::RenderExtent::preview(1, 1)?)
+        .expect_err("non-AOT worker must reject rendering after source B commit");
+    if !format!("{cleared_error:#}").contains("Unsupported")
+        || engine.health()? != (WireWorkerState::Ready, Some(102))
+    {
+        bail!("successful source replacement did not clear source A sidecars");
+    }
     Ok(())
 }
 
@@ -321,8 +374,9 @@ fn verify_live_terminal_kill(worker_path: &Path) -> Result<()> {
             ai_revision: 0,
             geometry_revision: 0,
             curve_revision: 0,
-            schema_revision: 1,
-            aot_revision: 1,
+            sidecars: SidecarRevisions::default(),
+            schema_revision: RENDER_SCHEMA_REVISION,
+            aot_revision: AOT_PIPELINE_REVISION,
             params_revision: 1,
             generation: 1,
         },
@@ -361,8 +415,9 @@ fn verify_restart_spawn_failure(worker_path: &Path) -> Result<()> {
             ai_revision: 0,
             geometry_revision: 0,
             curve_revision: 0,
-            schema_revision: 1,
-            aot_revision: 1,
+            sidecars: SidecarRevisions::default(),
+            schema_revision: RENDER_SCHEMA_REVISION,
+            aot_revision: AOT_PIPELINE_REVISION,
             params_revision: 1,
             generation: 1,
         },

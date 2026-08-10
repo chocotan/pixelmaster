@@ -2,8 +2,8 @@
 use anyhow::Context;
 use anyhow::{bail, Result};
 use pm_render_contract::{
-    AiTransform, CandidateCase, GpuIdentity, RenderExtent, RenderMetrics, SourceEncoding,
-    TensorModel,
+    AiTransform, CandidateCase, GpuIdentity, RenderExtent, RenderMetrics, RenderRegion,
+    SourceEncoding, TensorModel,
 };
 #[cfg(feature = "halide-aot")]
 use std::ffi::{c_char, c_void, CStr};
@@ -107,6 +107,53 @@ unsafe extern "C" {
     ) -> i32;
     fn pm_u3_source_cache_rebuild_analysis(
         handle: *mut c_void,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u4_source_cache_load_byte_sidecar(
+        handle: *mut c_void,
+        slot: u32,
+        bytes: *const u8,
+        byte_len: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u4_source_cache_load_float_sidecar(
+        handle: *mut c_void,
+        slot: u32,
+        values: *const f32,
+        value_count: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u4_source_cache_load_geometry(
+        handle: *mut c_void,
+        anchors: *const f32,
+        anchor_values: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u4_source_cache_load_local_tone(
+        handle: *mut c_void,
+        slot: u32,
+        coverage: *const u8,
+        byte_len: usize,
+        width: u32,
+        height: u32,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u4_source_cache_render_region(
+        handle: *mut c_void,
+        width: u32,
+        height: u32,
+        origin_x: u32,
+        origin_y: u32,
+        canvas_width: u32,
+        canvas_height: u32,
+        halo: u32,
+        rgba8: *mut u8,
+        byte_len: usize,
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
@@ -215,6 +262,121 @@ impl NativeSourceCache {
         check_native(status, &error, "Halide U3 source-analysis rebuild")
     }
 
+    pub fn load_render_sidecar(
+        &mut self,
+        kind: pm_render_contract::SidecarKind,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let slot = match kind {
+            pm_render_contract::SidecarKind::FaceMask => 0,
+            pm_render_contract::SidecarKind::BodyMask => 2,
+            pm_render_contract::SidecarKind::Curve => 3,
+            pm_render_contract::SidecarKind::ColorEditor => 4,
+            pm_render_contract::SidecarKind::Inpaint => 5,
+            _ => bail!("{kind:?} does not use the generic U4 sidecar cache"),
+        };
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = if matches!(
+            kind,
+            pm_render_contract::SidecarKind::Curve | pm_render_contract::SidecarKind::ColorEditor
+        ) {
+            if !bytes.len().is_multiple_of(std::mem::size_of::<f32>()) {
+                bail!("float sidecar is not aligned to f32 elements");
+            }
+            unsafe {
+                pm_u4_source_cache_load_float_sidecar(
+                    self.handle,
+                    slot,
+                    bytes.as_ptr().cast::<f32>(),
+                    bytes.len() / std::mem::size_of::<f32>(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            }
+        } else {
+            unsafe {
+                pm_u4_source_cache_load_byte_sidecar(
+                    self.handle,
+                    slot,
+                    bytes.as_ptr(),
+                    bytes.len(),
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            }
+        };
+        check_native(status, &error, "Halide U4 sidecar cache build")
+    }
+
+    pub fn load_geometry(&mut self, anchors: &[u8]) -> Result<()> {
+        if anchors.is_empty() || !anchors.len().is_multiple_of(4) {
+            bail!("geometry sidecar is not an aligned f32 anchor table");
+        }
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u4_source_cache_load_geometry(
+                self.handle,
+                anchors.as_ptr().cast::<f32>(),
+                anchors.len() / 4,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U4 warp cache build")
+    }
+
+    pub fn load_local_tone(
+        &mut self,
+        kind: pm_render_contract::SidecarKind,
+        coverage: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<()> {
+        let slot = match kind {
+            pm_render_contract::SidecarKind::SubjectMask => 1,
+            pm_render_contract::SidecarKind::LocalTone => 3,
+            _ => bail!("{kind:?} does not use the complementary mask cache"),
+        };
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u4_source_cache_load_local_tone(
+                self.handle,
+                slot,
+                coverage.as_ptr(),
+                coverage.len(),
+                width,
+                height,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U4 local-tone cache build")
+    }
+
+    pub fn render_region(&mut self, region: RenderRegion) -> Result<Vec<u8>> {
+        region.validate()?;
+        let mut rgba = vec![0; region.extent.rgba8_bytes()?];
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u4_source_cache_render_region(
+                self.handle,
+                region.extent.width,
+                region.extent.height,
+                region.origin_x,
+                region.origin_y,
+                region.canvas_width,
+                region.canvas_height,
+                region.halo,
+                rgba.as_mut_ptr(),
+                rgba.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U4 global-coordinate render")?;
+        Ok(rgba)
+    }
+
     pub fn render_affine(
         &mut self,
         extent: RenderExtent,
@@ -280,6 +442,32 @@ impl NativeSourceCache {
 
     pub fn rebuild_analysis(&mut self) -> Result<()> {
         Ok(())
+    }
+
+    pub fn load_render_sidecar(
+        &mut self,
+        _kind: pm_render_contract::SidecarKind,
+        _bytes: &[u8],
+    ) -> Result<()> {
+        bail!("sidecar cache requires the development-only halide-aot feature")
+    }
+
+    pub fn load_geometry(&mut self, _anchors: &[u8]) -> Result<()> {
+        bail!("geometry cache requires the development-only halide-aot feature")
+    }
+
+    pub fn load_local_tone(
+        &mut self,
+        _kind: pm_render_contract::SidecarKind,
+        _coverage: &[u8],
+        _width: u32,
+        _height: u32,
+    ) -> Result<()> {
+        bail!("local-tone cache requires the development-only halide-aot feature")
+    }
+
+    pub fn render_region(&mut self, _region: RenderRegion) -> Result<Vec<u8>> {
+        bail!("global-coordinate rendering requires the development-only halide-aot feature")
     }
 
     pub fn render_affine(

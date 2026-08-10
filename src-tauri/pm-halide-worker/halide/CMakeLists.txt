@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(pixelmaster_halide_u3 LANGUAGES C CXX)
+project(pixelmaster_halide_u4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -16,7 +16,9 @@ add_halide_generator(pm_generators
   SOURCES
     generator/pm_generators.cpp
     generator/source_cache.cpp
-    generator/ai_host.cpp)
+    generator/ai_host.cpp
+    generator/warp_cache.cpp
+    generator/render.cpp)
 
 add_halide_runtime(pm_runtime TARGETS ${PM_HALIDE_TARGET})
 
@@ -56,6 +58,11 @@ pm_add_aot(pm_u3_stroke_raster pm_u3_stroke_raster)
 pm_add_aot(pm_u3_lama_compose pm_u3_lama_compose)
 pm_add_aot(pm_u3_lama_restore_compose pm_u3_lama_restore_compose)
 pm_add_aot(pm_u3_semantic_mask pm_u3_semantic_mask)
+pm_add_aot(pm_u4_warp_build pm_u4_warp_build)
+pm_add_aot(pm_u4_byte_sidecar_cache pm_u4_byte_sidecar_cache)
+pm_add_aot(pm_u4_float_sidecar_cache pm_u4_float_sidecar_cache)
+pm_add_aot(pm_u4_mask_cache pm_u4_mask_cache)
+pm_add_aot(pm_u4_render_geometry pm_u4_render_geometry)
 
 add_library(pm_candidate_bridge STATIC runtime/candidate_bridge.cpp)
 target_link_libraries(pm_candidate_bridge PRIVATE pm_u1_candidate)
@@ -64,7 +71,8 @@ target_compile_options(pm_candidate_bridge PRIVATE -Wall -Wextra -Wpedantic)
 add_library(pm_source_bridge STATIC runtime/source_bridge.cpp)
 target_link_libraries(pm_source_bridge PRIVATE
   pm_u3_source_build pm_u3_source_mip pm_u3_source_analysis pm_u3_source_preview
-  pm_u3_source_preview_affine)
+  pm_u3_source_preview_affine pm_u4_warp_build pm_u4_byte_sidecar_cache
+  pm_u4_float_sidecar_cache pm_u4_mask_cache pm_u4_render_geometry)
 target_compile_options(pm_source_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pm_ai_bridge STATIC runtime/ai_bridge.cpp)
@@ -78,7 +86,9 @@ add_executable(pm_u3_generator_contract tests/generator_contract.cpp)
 target_link_libraries(pm_u3_generator_contract PRIVATE
   pm_u3_ai_prepare pm_u3_ai_prepare_affine pm_u3_ai_finite_copy pm_u3_lama_mask_prepare
   pm_u3_ai_argmax pm_u3_mask_resample pm_u3_skin_chroma_reference pm_u3_skin_morphology
-  pm_u3_stroke_raster pm_u3_lama_compose pm_u3_lama_restore_compose pm_u3_semantic_mask)
+  pm_u3_stroke_raster pm_u3_lama_compose pm_u3_lama_restore_compose pm_u3_semantic_mask
+  pm_u4_warp_build pm_u4_byte_sidecar_cache pm_u4_float_sidecar_cache
+  pm_u4_mask_cache pm_u4_render_geometry)
 target_compile_options(pm_u3_generator_contract PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
@@ -92,5 +102,7 @@ add_custom_target(pm_u1_artifacts ALL
           pm_u3_ai_argmax pm_u3_mask_resample pm_u3_skin_chroma_reference
           pm_u3_skin_morphology pm_u3_stroke_raster pm_u3_lama_compose
           pm_u3_lama_restore_compose pm_u3_semantic_mask
+          pm_u4_warp_build pm_u4_byte_sidecar_cache pm_u4_float_sidecar_cache
+          pm_u4_mask_cache pm_u4_render_geometry
           pm_u3_generator_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE})

@@ -1,14 +1,17 @@
 use crate::runtime::NativeSourceCache;
 use anyhow::{bail, Result};
 use pm_render_contract::{
-    ElementType, MappingDescriptor, MappingRole, ReadOnlyMapping, RenderExtent, RevisionSnapshot,
-    SealedMemfd, SourceEncoding, SourceMetadata,
+    ElementType, MappingDescriptor, MappingRole, ReadOnlyMapping, RenderExtent, RenderRegion,
+    RevisionSnapshot, SealedMemfd, SidecarKind, SourceEncoding, SourceMetadata,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CacheCounters {
     pub source_builds: u64,
     pub source_analysis_builds: u64,
+    pub geometry_builds: u64,
+    pub mask_builds: u64,
+    pub curve_builds: u64,
     pub renders: u64,
 }
 
@@ -109,6 +112,46 @@ impl CacheManager {
         Ok(())
     }
 
+    pub fn load_sidecar(&mut self, kind: SidecarKind, mapping: &ReadOnlyMapping) -> Result<()> {
+        let source = self
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot build a sidecar without a source cache"))?;
+        let descriptor = mapping.descriptor();
+        match kind {
+            SidecarKind::Geometry => {
+                source.native.load_geometry(mapping.as_slice())?;
+                self.counters.geometry_builds = self.counters.geometry_builds.saturating_add(1);
+            }
+            SidecarKind::SubjectMask | SidecarKind::LocalTone => {
+                source.native.load_local_tone(
+                    kind,
+                    mapping.as_slice(),
+                    descriptor.width,
+                    descriptor.height,
+                )?;
+                self.counters.mask_builds = self.counters.mask_builds.saturating_add(1);
+            }
+            SidecarKind::FaceMask | SidecarKind::BodyMask | SidecarKind::Inpaint => {
+                source
+                    .native
+                    .load_render_sidecar(kind, mapping.as_slice())?;
+                self.counters.mask_builds = self.counters.mask_builds.saturating_add(1);
+            }
+            SidecarKind::Curve | SidecarKind::ColorEditor => {
+                source
+                    .native
+                    .load_render_sidecar(kind, mapping.as_slice())?;
+                self.counters.curve_builds = self.counters.curve_builds.saturating_add(1);
+            }
+            SidecarKind::SourceAnalysis
+            | SidecarKind::AiMask
+            | SidecarKind::TensorInput
+            | SidecarKind::TensorOutput => {}
+        }
+        Ok(())
+    }
+
     pub fn render_ai_source(&mut self, width: u32, height: u32) -> Result<Vec<u8>> {
         let source = self
             .active
@@ -146,7 +189,7 @@ impl CacheManager {
     pub fn render(
         &mut self,
         snapshot: RevisionSnapshot,
-        extent: RenderExtent,
+        region: RenderRegion,
     ) -> Result<SealedMemfd> {
         let source = self
             .active
@@ -159,17 +202,17 @@ impl CacheManager {
         {
             bail!("render snapshot does not match the active source cache");
         }
-        let rgba = source.native.render(extent)?;
+        let rgba = source.native.render_region(region)?;
         let frame_descriptor = MappingDescriptor::tight(
             MappingRole::Frame,
             ElementType::U8,
-            extent.width,
-            extent.height,
+            region.extent.width,
+            region.extent.height,
             4,
             snapshot.source_id,
             snapshot.generation,
         )?;
-        let frame = SealedMemfd::create("pm-halide-u3-frame", frame_descriptor, &rgba)?;
+        let frame = SealedMemfd::create("pm-halide-u4-frame", frame_descriptor, &rgba)?;
         self.counters.renders = self.counters.renders.saturating_add(1);
         Ok(frame)
     }

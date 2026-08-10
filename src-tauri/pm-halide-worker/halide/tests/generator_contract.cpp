@@ -8,6 +8,11 @@
 #include "pm_u3_skin_chroma_reference.h"
 #include "pm_u3_skin_morphology.h"
 #include "pm_u3_stroke_raster.h"
+#include "pm_u4_byte_sidecar_cache.h"
+#include "pm_u4_float_sidecar_cache.h"
+#include "pm_u4_mask_cache.h"
+#include "pm_u4_render_geometry.h"
+#include "pm_u4_warp_build.h"
 
 #include <cmath>
 #include <cstdio>
@@ -163,6 +168,115 @@ int main() {
     require(restored(4, 4, 0) == 0 && restored(4, 4, 1) == 128 &&
                 restored(4, 4, 2) == 255,
             "LaMa byte-domain restore clamps -20/128.4/300 without unit scaling");
+
+    Buffer<float> anchors(4, 512);
+    anchors.fill(0.0f);
+    for (int index = 0; index < 3; ++index) {
+        anchors(0, index) = 24.0f + index * 32.0f;
+        anchors(1, index) = 32.0f + index * 16.0f;
+        anchors(2, index) = anchors(0, index) + (index == 1 ? -10000.0f : 10000.0f);
+        anchors(3, index) = anchors(1, index) + (index == 1 ? 10000.0f : -10000.0f);
+    }
+    auto warp = Buffer<float>::make_interleaved(16, 16, 2);
+    require(pm_u4_warp_build(anchors.raw_buffer(), 2, 128, 128, warp.raw_buffer()) == 0,
+            "incomplete warp build executes");
+    require(warp.copy_to_host() == 0, "incomplete warp readback executes");
+    auto warp_value = [&](int x, int y, int c) {
+        return warp.data()[(y * warp.width() + x) * 2 + c];
+    };
+    for (int y = 0; y < 16; ++y) {
+        for (int x = 0; x < 16; ++x) {
+            require(warp_value(x, y, 0) == 0.0f && warp_value(x, y, 1) == 0.0f,
+                    "fewer than three anchors produce identity warp");
+        }
+    }
+    require(pm_u4_warp_build(anchors.raw_buffer(), 3, 128, 128, warp.raw_buffer()) == 0,
+            "extreme warp build executes");
+    require(warp.copy_to_host() == 0, "extreme warp readback executes");
+    for (int y = 1; y < 15; ++y) {
+        for (int x = 1; x < 15; ++x) {
+            const float dx = warp_value(x, y, 0);
+            const float dy = warp_value(x, y, 1);
+            require(std::isfinite(dx) && std::isfinite(dy) && std::hypot(dx, dy) <= 2.57f,
+                    "extreme warp remains finite and globally bounded");
+            const float dxx =
+                (warp_value(x + 1, y, 0) - warp_value(x - 1, y, 0)) / 16.0f;
+            const float dxy =
+                (warp_value(x, y + 1, 0) - warp_value(x, y - 1, 0)) / 16.0f;
+            const float dyx =
+                (warp_value(x + 1, y, 1) - warp_value(x - 1, y, 1)) / 16.0f;
+            const float dyy =
+                (warp_value(x, y + 1, 1) - warp_value(x, y - 1, 1)) / 16.0f;
+            const float determinant = (1.0f + dxx) * (1.0f + dyy) - dxy * dyx;
+            require(determinant >= 0.2f, "bounded warp does not fold over");
+        }
+    }
+
+    Buffer<uint8_t> byte_input(5), byte_output(5);
+    for (int index = 0; index < 5; ++index) byte_input(index) = static_cast<uint8_t>(index * 51);
+    require(pm_u4_byte_sidecar_cache(byte_input.raw_buffer(), byte_output.raw_buffer()) == 0,
+            "byte sidecar cache executes");
+    require(byte_output.copy_to_host() == 0, "byte sidecar readback executes");
+    for (int index = 0; index < 5; ++index) {
+        require(byte_output.data()[index] == index * 51, "byte sidecar cache preserves payload");
+    }
+    Buffer<float> float_input(3), float_output(3);
+    float_input(0) = 0.25f;
+    float_input(1) = NAN;
+    float_input(2) = -0.5f;
+    require(pm_u4_float_sidecar_cache(float_input.raw_buffer(), float_output.raw_buffer()) == 0,
+            "float sidecar cache executes");
+    require(float_output.copy_to_host() == 0, "float sidecar readback executes");
+    require(float_output.data()[0] == 0.25f && float_output.data()[1] == 0.0f &&
+                float_output.data()[2] == -0.5f,
+            "float sidecar cache sanitizes non-finite values");
+
+    Buffer<uint8_t> subject(2, 1);
+    subject(0, 0) = 0;
+    subject(1, 0) = 255;
+    auto local_tone = Buffer<float>::make_interleaved(17, 1, 2);
+    require(pm_u4_mask_cache(subject.raw_buffer(), local_tone.raw_buffer()) == 0,
+            "local-tone mask cache executes");
+    require(local_tone.copy_to_host() == 0, "local-tone cache readback executes");
+    auto local_value = [&](int x, int c) { return local_tone.data()[x * 2 + c]; };
+    for (int x = 0; x < 17; ++x) {
+        require(std::isfinite(local_value(x, 0)) &&
+                    std::abs(local_value(x, 0) + local_value(x, 1) - 1.0f) < 0.000001f,
+                "subject and background caches stay complementary");
+    }
+
+    auto render_source = Buffer<float>::make_interleaved(4, 2, 4);
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 4; ++x) {
+            render_source(x, y, 0) = x / 3.0f;
+            render_source(x, y, 1) = y;
+            render_source(x, y, 2) = 0.25f;
+            render_source(x, y, 3) = 1.0f;
+        }
+    }
+    auto identity_warp = Buffer<float>::make_interleaved(1, 1, 2);
+    identity_warp(0, 0, 0) = 0.3f;
+    identity_warp(0, 0, 1) = -0.2f;
+    Buffer<uint32_t> whole(4, 2), left(2, 2), right(2, 2);
+    require(pm_u4_render_geometry(render_source.raw_buffer(), identity_warp.raw_buffer(),
+                                  4, 2, 4, 2, 0, 0, whole.raw_buffer()) == 0,
+            "whole global-coordinate render executes");
+    require(pm_u4_render_geometry(render_source.raw_buffer(), identity_warp.raw_buffer(),
+                                  4, 2, 4, 2, 0, 0, left.raw_buffer()) == 0,
+            "left export tile executes");
+    require(pm_u4_render_geometry(render_source.raw_buffer(), identity_warp.raw_buffer(),
+                                  4, 2, 4, 2, 2, 0, right.raw_buffer()) == 0,
+            "right export tile executes");
+    require(whole.copy_to_host() == 0 && left.copy_to_host() == 0 &&
+                right.copy_to_host() == 0,
+            "global-coordinate frames read back");
+    for (int y = 0; y < 2; ++y) {
+        for (int x = 0; x < 2; ++x) {
+            require(left.data()[y * 2 + x] == whole.data()[y * 4 + x] &&
+                        right.data()[y * 2 + x] == whole.data()[y * 4 + x + 2],
+                    "preview and export tiles share global-coordinate sampling");
+        }
+    }
 
     return 0;
 }

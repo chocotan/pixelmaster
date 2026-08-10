@@ -3,6 +3,43 @@
 //! hull and features come from SCRFD-keypoint-centered landmark clusters.
 
 use crate::Face;
+use anyhow::{bail, Result};
+use pm_render_contract::MAX_WARP_ANCHORS;
+
+/// Fixed-layout metadata passed to the worker. `anchor_count` remains the actual
+/// number of rows; the native bridge pads this table to Halide's 4x512 input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WarpAnchorTable {
+    pub anchor_count: u32,
+    pub rgba_f32: Vec<u8>,
+}
+
+impl WarpAnchorTable {
+    pub fn from_anchors<I>(anchors: I) -> Result<Self>
+    where
+        I: IntoIterator<Item = ([f32; 2], [f32; 2])>,
+    {
+        let mut rgba_f32 = Vec::new();
+        let mut anchor_count = 0u32;
+        for (origin, target) in anchors {
+            if anchor_count >= MAX_WARP_ANCHORS {
+                bail!("warp anchor capacity exceeds {MAX_WARP_ANCHORS}");
+            }
+            let row = [origin[0], origin[1], target[0], target[1]];
+            if !row.into_iter().all(f32::is_finite) {
+                bail!("warp anchor metadata contains a non-finite coordinate");
+            }
+            for value in row {
+                rgba_f32.extend_from_slice(&value.to_le_bytes());
+            }
+            anchor_count += 1;
+        }
+        Ok(Self {
+            anchor_count,
+            rgba_f32,
+        })
+    }
+}
 
 /// Liquify params (all -100..100), subset of AdjustParams used here.
 pub struct LiquifyParams {
@@ -251,6 +288,34 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn anchor_table_preserves_actual_count_and_fixed_row_layout() {
+        let table = WarpAnchorTable::from_anchors([
+            ([1.0, 2.0], [3.0, 4.0]),
+            ([5.0, 6.0], [7.0, 8.0]),
+            ([9.0, 10.0], [11.0, 12.0]),
+        ])
+        .unwrap();
+        assert_eq!(table.anchor_count, 3);
+        assert_eq!(table.rgba_f32.len(), 3 * 4 * size_of::<f32>());
+        let decoded = table
+            .rgba_f32
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            decoded,
+            (1..=12).map(|value| value as f32).collect::<Vec<_>>()
+        );
+        assert!(WarpAnchorTable::from_anchors([([f32::NAN, 0.0], [0.0, 0.0])]).is_err());
+    }
+
+    #[test]
+    fn anchor_table_rejects_capacity_overflow() {
+        let anchors = std::iter::repeat_n(([0.0, 0.0], [0.0, 0.0]), MAX_WARP_ANCHORS as usize + 1);
+        assert!(WarpAnchorTable::from_anchors(anchors).is_err());
+    }
 
     fn synthetic_face(points: usize) -> Face {
         let landmarks = (0..points)

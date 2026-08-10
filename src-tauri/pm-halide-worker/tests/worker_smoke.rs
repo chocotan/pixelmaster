@@ -7,8 +7,9 @@ use pm_render_contract::{
 };
 use pm_render_contract::{
     ElementType, ErrorCode, MappingDescriptor, MappingRole, Message, ProtocolSocket,
-    ReadOnlyMapping, RenderExtent, RenderPurpose, RevisionSnapshot, SealedMemfd, SidecarKind,
-    SourceEncoding, SourceMetadata, WireWorkerState,
+    ReadOnlyMapping, RenderExtent, RenderPurpose, RenderRegion, RevisionSnapshot, SealedMemfd,
+    SidecarKind, SidecarRevisions, SourceEncoding, SourceMetadata, WireWorkerState,
+    AOT_PIPELINE_REVISION, RENDER_SCHEMA_REVISION,
 };
 use std::thread;
 use std::time::Duration;
@@ -30,8 +31,9 @@ fn snapshot(source_id: u64, source_revision: u64) -> RevisionSnapshot {
         ai_revision: 0,
         geometry_revision: 0,
         curve_revision: 0,
-        schema_revision: 1,
-        aot_revision: 1,
+        sidecars: SidecarRevisions::default(),
+        schema_revision: RENDER_SCHEMA_REVISION,
+        aot_revision: AOT_PIPELINE_REVISION,
         params_revision: 1,
         generation: 1,
     }
@@ -56,7 +58,11 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
 
     let descriptor =
         MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 2, 4, 42, 3).unwrap();
-    let source = SealedMemfd::create("pm-worker-source", descriptor, &[0; 32]).unwrap();
+    let mut source_bytes = vec![0; 32];
+    for pixel in source_bytes.chunks_exact_mut(8) {
+        pixel[6..8].copy_from_slice(&0x3c00u16.to_le_bytes());
+    }
+    let source = SealedMemfd::create("pm-worker-source", descriptor, &source_bytes).unwrap();
     client
         .send(2, &load_source(descriptor), &[source.as_fd()])
         .unwrap();
@@ -142,7 +148,7 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
             6,
             &Message::Render {
                 snapshot: snapshot(99, 1),
-                extent: RenderExtent::preview(2, 2).unwrap(),
+                region: RenderRegion::preview(RenderExtent::preview(2, 2).unwrap()),
                 purpose: RenderPurpose::Preview,
             },
             &[],
@@ -167,7 +173,7 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
             7,
             &Message::Render {
                 snapshot: missing_cache,
-                extent: RenderExtent::preview(2, 2).unwrap(),
+                region: RenderRegion::preview(RenderExtent::preview(2, 2).unwrap()),
                 purpose: RenderPurpose::Preview,
             },
             &[],
@@ -185,49 +191,19 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
         ai_revision: 1,
         params_revision: 2,
         generation: 2,
+        sidecars: SidecarRevisions {
+            ai_mask: 1,
+            ..SidecarRevisions::default()
+        },
         ..snapshot(42, 3)
     };
-    let stale_identities = [
-        RevisionSnapshot {
-            source_analysis_revision: 2,
-            ..current
-        },
-        RevisionSnapshot {
-            schema_revision: 2,
-            ..current
-        },
-        RevisionSnapshot {
-            aot_revision: 2,
-            ..current
-        },
-    ];
-    for (request_id, stale) in [31u64, 32, 33].into_iter().zip(stale_identities) {
-        client
-            .send(
-                request_id,
-                &Message::Render {
-                    snapshot: stale,
-                    extent: RenderExtent::preview(2, 2).unwrap(),
-                    purpose: RenderPurpose::Preview,
-                },
-                &[],
-            )
-            .unwrap();
-        assert!(matches!(
-            client.recv().unwrap().message,
-            Message::Error {
-                code: ErrorCode::StaleRevision,
-                ..
-            }
-        ));
-    }
 
     client
         .send(
             8,
             &Message::Render {
                 snapshot: current,
-                extent: RenderExtent::preview(2, 2).unwrap(),
+                region: RenderRegion::preview(RenderExtent::preview(2, 2).unwrap()),
                 purpose: RenderPurpose::Preview,
             },
             &[],
@@ -245,7 +221,7 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
                 assert_eq!(returned, current);
                 descriptor
             }
-            ref other => panic!("expected U3 frame, got {other:?}"),
+            ref other => panic!("expected U4 frame, got {other:?}"),
         };
         let mapping = ReadOnlyMapping::from_received(rendered.fds.remove(0), descriptor).unwrap();
         assert_eq!(mapping.as_slice().len(), 16);
@@ -263,12 +239,51 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
         }
     ));
 
+    let stale_identities = [
+        RevisionSnapshot {
+            source_analysis_revision: current.source_analysis_revision + 1,
+            ..current
+        },
+        RevisionSnapshot {
+            schema_revision: RENDER_SCHEMA_REVISION + 1,
+            ..current
+        },
+        RevisionSnapshot {
+            aot_revision: AOT_PIPELINE_REVISION + 1,
+            ..current
+        },
+    ];
+    for (request_id, stale) in [31u64, 32, 33].into_iter().zip(stale_identities) {
+        client
+            .send(
+                request_id,
+                &Message::Render {
+                    snapshot: stale,
+                    region: RenderRegion::preview(RenderExtent::preview(2, 2).unwrap()),
+                    purpose: RenderPurpose::Preview,
+                },
+                &[],
+            )
+            .unwrap();
+        let response = client.recv().unwrap().message;
+        assert!(
+            matches!(
+                response,
+                Message::Error {
+                    code: ErrorCode::StaleRevision,
+                    ..
+                }
+            ),
+            "expected stale revision for request {request_id}, got {response:?}"
+        );
+    }
+
     client
         .send(
             9,
             &Message::Render {
                 snapshot: current,
-                extent: RenderExtent::preview(2, 2).unwrap(),
+                region: RenderRegion::preview(RenderExtent::preview(2, 2).unwrap()),
                 purpose: RenderPurpose::Preview,
             },
             &[],
@@ -298,6 +313,9 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
         Message::CacheStats {
             source_builds: 1,
             source_analysis_builds: 1,
+            geometry_builds: 0,
+            mask_builds: 0,
+            curve_builds: 0,
             renders: if cfg!(feature = "halide-aot") { 1 } else { 0 },
         }
     );
@@ -348,6 +366,9 @@ fn worker_rebuilds_only_the_source_analysis_cache() {
         Message::CacheStats {
             source_builds: 1,
             source_analysis_builds: 2,
+            geometry_builds: 0,
+            mask_builds: 0,
+            curve_builds: 0,
             renders: 0,
         }
     );
@@ -421,6 +442,9 @@ fn worker_service_rejects_duplicate_source_revision() {
         Message::CacheStats {
             source_builds: 1,
             source_analysis_builds: 1,
+            geometry_builds: 0,
+            mask_builds: 0,
+            curve_builds: 0,
             renders: 0,
         }
     );
@@ -439,6 +463,128 @@ fn worker_service_rejects_duplicate_source_revision() {
     client.send(4, &Message::Shutdown, &[]).unwrap();
     client.recv().unwrap();
     worker_thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn worker_rejects_invalid_u4_sidecars_before_cache_execution() {
+    let (client, worker) = ProtocolSocket::pair().unwrap();
+    client.set_timeout(Duration::from_secs(2)).unwrap();
+    let worker_thread = thread::spawn(move || service::serve(worker));
+    let source_descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 1, 1, 4, 333, 1).unwrap();
+    let source = SealedMemfd::create("pm-u4-invalid-source", source_descriptor, &[0; 8]).unwrap();
+    client
+        .send(1, &load_source(source_descriptor), &[source.as_fd()])
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Ack { .. }
+    ));
+
+    let wrong_curve =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::F32, 4, 1, 1, 333, 1).unwrap();
+    let curve = SealedMemfd::create("pm-u4-wrong-curve", wrong_curve, &[0; 16]).unwrap();
+    assert!(client
+        .send(
+            2,
+            &Message::LoadSidecar {
+                kind: SidecarKind::Curve,
+                descriptor: wrong_curve,
+            },
+            &[curve.as_fd()],
+        )
+        .is_err());
+
+    let overflow = MappingDescriptor::tight(
+        MappingRole::Sidecar,
+        ElementType::F32,
+        pm_render_contract::MAX_WARP_ANCHORS + 1,
+        1,
+        4,
+        333,
+        1,
+    )
+    .unwrap();
+    let overflow_bytes = vec![0; overflow.byte_len_usize().unwrap()];
+    let geometry =
+        SealedMemfd::create("pm-u4-overflow-geometry", overflow, &overflow_bytes).unwrap();
+    assert!(client
+        .send(
+            3,
+            &Message::LoadSidecar {
+                kind: SidecarKind::Geometry,
+                descriptor: overflow,
+            },
+            &[geometry.as_fd()],
+        )
+        .is_err());
+
+    client.send(4, &Message::GetCacheStats, &[]).unwrap();
+    assert_eq!(
+        client.recv().unwrap().message,
+        Message::CacheStats {
+            source_builds: 1,
+            source_analysis_builds: 1,
+            geometry_builds: 0,
+            mask_builds: 0,
+            curve_builds: 0,
+            renders: 0,
+        }
+    );
+    client.send(5, &Message::Shutdown, &[]).unwrap();
+    client.recv().unwrap();
+    worker_thread.join().unwrap().unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn engine_discards_a_superseded_in_flight_frame_without_restarting() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let engine = std::sync::Arc::new(pm_engine::HalideEngine::spawn(worker).unwrap());
+    let baseline = snapshot(900, 1);
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 900, 1).unwrap();
+    let mut source_bytes = vec![0; 16];
+    for pixel in source_bytes.chunks_exact_mut(8) {
+        pixel[6..8].copy_from_slice(&0x3c00u16.to_le_bytes());
+    }
+    let source = SealedMemfd::create("pm-superseded-source", descriptor, &source_bytes).unwrap();
+    engine.load_source(source, baseline).unwrap();
+
+    let pid = engine.worker_pid().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
+    let old_engine = std::sync::Arc::clone(&engine);
+    let old = thread::spawn(move || {
+        old_engine
+            .request_frame(baseline, RenderExtent::preview(2, 1).unwrap())
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    });
+    thread::sleep(Duration::from_millis(20));
+
+    let newest = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..baseline
+    };
+    let new_engine = std::sync::Arc::clone(&engine);
+    let new = thread::spawn(move || {
+        new_engine
+            .request_frame(newest, RenderExtent::preview(2, 1).unwrap())
+            .map(|frame| frame.descriptor().revision)
+            .map_err(|error| error.to_string())
+    });
+    thread::sleep(Duration::from_millis(20));
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGCONT) }, 0);
+
+    let old_error = old
+        .join()
+        .unwrap()
+        .expect_err("the older frame must be discarded after a newer snapshot is desired");
+    assert!(old_error.contains("superseded"));
+    let newest_generation = new.join().unwrap().expect("the newest frame must publish");
+    assert_eq!(newest_generation, newest.generation);
+    assert_eq!(engine.worker_pid().unwrap(), pid);
 }
 
 #[cfg(feature = "halide-aot")]
@@ -486,7 +632,7 @@ fn source_aot_distinguishes_encoding_and_does_not_apply_as_shot_metadata() {
                 request_id + 1,
                 &Message::Render {
                     snapshot: current,
-                    extent: RenderExtent::preview(1, 1).unwrap(),
+                    region: RenderRegion::preview(RenderExtent::preview(1, 1).unwrap()),
                     purpose: RenderPurpose::Preview,
                 },
                 &[],
@@ -547,6 +693,9 @@ fn source_aot_distinguishes_encoding_and_does_not_apply_as_shot_metadata() {
         Message::CacheStats {
             source_builds: 3,
             source_analysis_builds: 3,
+            geometry_builds: 0,
+            mask_builds: 0,
+            curve_builds: 0,
             renders: 3,
         }
     );
@@ -556,6 +705,365 @@ fn source_aot_distinguishes_encoding_and_does_not_apply_as_shot_metadata() {
         Message::Ack { .. }
     ));
     worker_thread.join().unwrap().unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
+    let (client, worker) = ProtocolSocket::pair().unwrap();
+    client.set_timeout(Duration::from_secs(15)).unwrap();
+    let worker_thread = thread::spawn(move || service::serve(worker));
+    let source_descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 2, 4, 444, 1).unwrap();
+    let source = SealedMemfd::create("pm-u4-sidecar-source", source_descriptor, &[0; 32]).unwrap();
+    client
+        .send(1, &load_source(source_descriptor), &[source.as_fd()])
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Ack { .. }
+    ));
+
+    let ai_mask_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 2, 1, 444, 9).unwrap();
+    let ai_mask =
+        SealedMemfd::create("pm-u4-ai-mask", ai_mask_descriptor, &[0, 255, 255, 0]).unwrap();
+    client
+        .send(
+            2,
+            &Message::LoadSidecar {
+                kind: SidecarKind::AiMask,
+                descriptor: ai_mask_descriptor,
+            },
+            &[ai_mask.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Ack { .. }
+    ));
+
+    let geometry_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::F32, 3, 1, 4, 444, 2).unwrap();
+    let anchors = [
+        0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0,
+    ];
+    let anchor_bytes: Vec<u8> = anchors.into_iter().flat_map(f32::to_le_bytes).collect();
+    let geometry =
+        SealedMemfd::create("pm-u4-geometry", geometry_descriptor, &anchor_bytes).unwrap();
+    client
+        .send(
+            3,
+            &Message::LoadSidecar {
+                kind: SidecarKind::Geometry,
+                descriptor: geometry_descriptor,
+            },
+            &[geometry.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Ack { .. }
+    ));
+
+    let local_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 1, 444, 3).unwrap();
+    let local = SealedMemfd::create("pm-u4-local-tone", local_descriptor, &[0, 255]).unwrap();
+    client
+        .send(
+            4,
+            &Message::LoadSidecar {
+                kind: SidecarKind::LocalTone,
+                descriptor: local_descriptor,
+            },
+            &[local.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Ack { .. }
+    ));
+
+    let subject_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 1, 444, 4).unwrap();
+    let subject = SealedMemfd::create("pm-u4-subject", subject_descriptor, &[255, 0]).unwrap();
+    client
+        .send(
+            12,
+            &Message::LoadSidecar {
+                kind: SidecarKind::SubjectMask,
+                descriptor: subject_descriptor,
+            },
+            &[subject.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Ack { .. }
+    ));
+
+    let curve_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::F32, 4, 1, 4, 444, 5).unwrap();
+    let curve_bytes = vec![0; curve_descriptor.byte_len_usize().unwrap()];
+    let curve = SealedMemfd::create("pm-u4-curve", curve_descriptor, &curve_bytes).unwrap();
+    client
+        .send(
+            5,
+            &Message::LoadSidecar {
+                kind: SidecarKind::Curve,
+                descriptor: curve_descriptor,
+            },
+            &[curve.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Ack { .. }
+    ));
+
+    let ghost_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..snapshot(444, 1)
+    };
+    client
+        .send(
+            13,
+            &Message::Render {
+                snapshot: ghost_snapshot,
+                region: RenderRegion::preview(RenderExtent::preview(2, 2).unwrap()),
+                purpose: RenderPurpose::Preview,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Error {
+            code: ErrorCode::StaleRevision,
+            ..
+        }
+    ));
+
+    let first_snapshot = RevisionSnapshot {
+        ai_revision: 9,
+        geometry_revision: 2,
+        curve_revision: 5,
+        sidecars: SidecarRevisions {
+            ai_mask: 9,
+            geometry: 2,
+            subject_mask: 4,
+            local_tone: 3,
+            curve: 5,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 2,
+        generation: 2,
+        ..snapshot(444, 1)
+    };
+    client
+        .send(
+            6,
+            &Message::Render {
+                snapshot: first_snapshot,
+                region: RenderRegion::preview(RenderExtent::preview(2, 2).unwrap()),
+                purpose: RenderPurpose::Preview,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Frame { .. }
+    ));
+
+    let next_curve_descriptor = MappingDescriptor {
+        revision: 6,
+        ..curve_descriptor
+    };
+    let next_curve =
+        SealedMemfd::create("pm-u4-curve-next", next_curve_descriptor, &curve_bytes).unwrap();
+    client
+        .send(
+            7,
+            &Message::LoadSidecar {
+                kind: SidecarKind::Curve,
+                descriptor: next_curve_descriptor,
+            },
+            &[next_curve.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Ack { .. }
+    ));
+
+    let next_snapshot = RevisionSnapshot {
+        curve_revision: 6,
+        sidecars: SidecarRevisions {
+            curve: 6,
+            ..first_snapshot.sidecars
+        },
+        params_revision: 3,
+        generation: 3,
+        ..first_snapshot
+    };
+    client
+        .send(
+            8,
+            &Message::Render {
+                snapshot: next_snapshot,
+                region: RenderRegion::preview(RenderExtent::preview(2, 2).unwrap()),
+                purpose: RenderPurpose::Preview,
+            },
+            &[],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Frame { .. }
+    ));
+
+    let stale_curve =
+        SealedMemfd::create("pm-u4-curve-stale", curve_descriptor, &curve_bytes).unwrap();
+    client
+        .send(
+            9,
+            &Message::LoadSidecar {
+                kind: SidecarKind::Curve,
+                descriptor: curve_descriptor,
+            },
+            &[stale_curve.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Error {
+            code: ErrorCode::StaleRevision,
+            ..
+        }
+    ));
+
+    client.send(10, &Message::GetCacheStats, &[]).unwrap();
+    assert_eq!(
+        client.recv().unwrap().message,
+        Message::CacheStats {
+            source_builds: 1,
+            source_analysis_builds: 1,
+            geometry_builds: 1,
+            mask_builds: 2,
+            curve_builds: 2,
+            renders: 2,
+        }
+    );
+    client.send(11, &Message::Shutdown, &[]).unwrap();
+    client.recv().unwrap();
+    worker_thread.join().unwrap().unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn u4_engine_tiles_match_whole_canvas_through_ipc_and_native_bridge() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
+    let baseline = snapshot(445, 1);
+    let source_descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 8, 4, 4, 445, 1).unwrap();
+    let reds = [
+        0x0000u16, 0x3000, 0x3400, 0x3600, 0x3800, 0x3900, 0x3a00, 0x3b00,
+    ];
+    let greens = [0x0000u16, 0x3400, 0x3800, 0x3a00];
+    let mut source_bytes = Vec::with_capacity(source_descriptor.byte_len as usize);
+    for green in greens {
+        for red in reds {
+            for value in [red, green, 0x3400, 0x3c00] {
+                source_bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    let source =
+        SealedMemfd::create("pm-u4-tile-source", source_descriptor, &source_bytes).unwrap();
+    engine
+        .load_source_with_contract(
+            source,
+            baseline,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata::default(),
+        )
+        .unwrap();
+    let identity = engine
+        .request_frame(baseline, RenderExtent::preview(8, 4).unwrap())
+        .unwrap();
+
+    let geometry_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::F32, 3, 1, 4, 445, 2).unwrap();
+    let anchors = [
+        1.0f32, 1.0, 2.0, 1.0, 4.0, 1.0, 5.0, 1.0, 6.0, 2.0, 7.0, 2.0,
+    ];
+    let geometry_bytes = anchors
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect::<Vec<_>>();
+    engine
+        .load_sidecar(
+            SidecarKind::Geometry,
+            SealedMemfd::create("pm-u4-tile-geometry", geometry_descriptor, &geometry_bytes)
+                .unwrap(),
+        )
+        .unwrap();
+    let whole_snapshot = RevisionSnapshot {
+        geometry_revision: 2,
+        sidecars: SidecarRevisions {
+            geometry: 2,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 2,
+        generation: 2,
+        ..baseline
+    };
+    let whole = engine
+        .request_frame(whole_snapshot, RenderExtent::preview(8, 4).unwrap())
+        .unwrap();
+    assert_ne!(
+        identity.as_slice(),
+        whole.as_slice(),
+        "test warp must be non-identity"
+    );
+
+    let left_snapshot = RevisionSnapshot {
+        params_revision: 3,
+        generation: 3,
+        ..whole_snapshot
+    };
+    let left = engine
+        .request_export_region(
+            left_snapshot,
+            RenderRegion::export_tile(RenderExtent::preview(4, 4).unwrap(), 0, 0, 8, 4, 1).unwrap(),
+        )
+        .unwrap();
+    let right_snapshot = RevisionSnapshot {
+        params_revision: 4,
+        generation: 4,
+        ..whole_snapshot
+    };
+    let right = engine
+        .request_export_region(
+            right_snapshot,
+            RenderRegion::export_tile(RenderExtent::preview(4, 4).unwrap(), 4, 0, 8, 4, 1).unwrap(),
+        )
+        .unwrap();
+
+    for row in 0..4usize {
+        let whole_row = &whole.as_slice()[row * 8 * 4..(row + 1) * 8 * 4];
+        assert_eq!(
+            left.as_slice()[row * 4 * 4..(row + 1) * 4 * 4],
+            whole_row[..16]
+        );
+        assert_eq!(
+            right.as_slice()[row * 4 * 4..(row + 1) * 4 * 4],
+            whole_row[16..]
+        );
+    }
 }
 
 #[cfg(feature = "halide-aot")]
@@ -780,23 +1288,19 @@ fn ai_outputs_postprocess_to_typed_artifacts_and_reject_wrong_identity() {
     load_ai_source(&client, 1);
 
     let source_snapshot = RevisionSnapshot {
-        source_id: 500,
-        source_revision: 2,
-        source_analysis_revision: 1,
         ai_revision: 77,
-        geometry_revision: 0,
-        curve_revision: 0,
-        schema_revision: 1,
-        aot_revision: 1,
-        params_revision: 1,
-        generation: 1,
+        sidecars: SidecarRevisions {
+            ai_mask: 77,
+            ..SidecarRevisions::default()
+        },
+        ..snapshot(500, 2)
     };
     client
         .send(
             15,
             &Message::Render {
                 snapshot: source_snapshot,
-                extent: RenderExtent::preview(2, 1).unwrap(),
+                region: RenderRegion::preview(RenderExtent::preview(2, 1).unwrap()),
                 purpose: pm_render_contract::RenderPurpose::Preview,
             },
             &[],
@@ -1401,22 +1905,20 @@ fn ai_in_flight_table_is_bounded_and_stale_source_is_rejected() {
 fn halide_client_restart_replays_source_but_not_ai_transaction() {
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
     let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
-    let snapshot = RevisionSnapshot {
-        source_id: 500,
-        source_revision: 2,
-        source_analysis_revision: 1,
-        ai_revision: 0,
-        geometry_revision: 0,
-        curve_revision: 0,
-        schema_revision: 1,
-        aot_revision: 1,
-        params_revision: 1,
-        generation: 1,
-    };
+    let snapshot = snapshot(500, 2);
     let descriptor =
         MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 500, 2).unwrap();
     let source = SealedMemfd::create("pm-ai-restart-source", descriptor, &[0; 16]).unwrap();
     engine.load_source(source, snapshot).unwrap();
+    let curve_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::F32, 4, 1, 4, 500, 5).unwrap();
+    let curve = SealedMemfd::create(
+        "pm-u4-replay-curve",
+        curve_descriptor,
+        &vec![0; curve_descriptor.byte_len_usize().unwrap()],
+    )
+    .unwrap();
+    engine.load_sidecar(SidecarKind::Curve, curve).unwrap();
     let prepared = engine
         .prepare_ai_input(
             TensorModel::Scrfd,
@@ -1439,6 +1941,28 @@ fn halide_client_restart_replays_source_but_not_ai_transaction() {
     assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGKILL) }, 0);
     let health = engine.health().unwrap();
     assert_eq!(health.1, Some(500), "source must be replayed after restart");
+    let ghost_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..snapshot
+    };
+    let ghost_error = engine
+        .request_frame(ghost_snapshot, RenderExtent::preview(2, 1).unwrap())
+        .expect_err("replayed curve must not match an omitted sidecar revision");
+    assert!(ghost_error.to_string().contains("StaleRevision"));
+    let replay_snapshot = RevisionSnapshot {
+        curve_revision: 5,
+        sidecars: SidecarRevisions {
+            curve: 5,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 3,
+        generation: 3,
+        ..snapshot
+    };
+    engine
+        .request_frame(replay_snapshot, RenderExtent::preview(2, 1).unwrap())
+        .expect("durable curve sidecar must be replayed after restart");
     let error = engine
         .postprocess_ai_output(transaction, output)
         .err()
@@ -1509,18 +2033,7 @@ impl pm_ai::tensor_boundary::PreparedModelExecutor for FailingParserExecutor {
 fn engine_pm_ai_worker_transaction_is_callable_end_to_end() {
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
     let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
-    let snapshot = RevisionSnapshot {
-        source_id: 500,
-        source_revision: 2,
-        source_analysis_revision: 1,
-        ai_revision: 0,
-        geometry_revision: 0,
-        curve_revision: 0,
-        schema_revision: 1,
-        aot_revision: 1,
-        params_revision: 1,
-        generation: 1,
-    };
+    let snapshot = snapshot(500, 2);
     let mut bytes = Vec::new();
     for bits in [0x3c00u16, 0, 0, 0x3c00, 0, 0, 0x3c00, 0x3c00] {
         bytes.extend_from_slice(&bits.to_le_bytes());
@@ -1644,18 +2157,7 @@ fn mapping_history_exhaustion_restarts_durable_state_without_spending_fault_reco
     std::fs::set_permissions(&wrapper, permissions).unwrap();
 
     let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
-    let snapshot = RevisionSnapshot {
-        source_id: 500,
-        source_revision: 2,
-        source_analysis_revision: 1,
-        ai_revision: 0,
-        geometry_revision: 0,
-        curve_revision: 0,
-        schema_revision: 1,
-        aot_revision: 1,
-        params_revision: 1,
-        generation: 1,
-    };
+    let snapshot = snapshot(500, 2);
     let mut bytes = Vec::new();
     for bits in [0x3c00u16, 0, 0, 0x3c00, 0, 0, 0x3c00, 0x3c00] {
         bytes.extend_from_slice(&bits.to_le_bytes());
@@ -1764,8 +2266,9 @@ fn worker_endpoint_can_publish_a_sealed_frame() {
         ai_revision: 0,
         geometry_revision: 0,
         curve_revision: 0,
-        schema_revision: 1,
-        aot_revision: 1,
+        sidecars: SidecarRevisions::default(),
+        schema_revision: RENDER_SCHEMA_REVISION,
+        aot_revision: AOT_PIPELINE_REVISION,
         params_revision: 9,
         generation: 9,
     };

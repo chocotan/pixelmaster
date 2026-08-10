@@ -154,8 +154,7 @@ impl ServiceState {
             || snapshot.aot_revision != AOT_PIPELINE_REVISION
             || self.cache.source_analysis_revision() != Some(snapshot.source_analysis_revision)
             || !self.domain_matches(RevisionDomain::Ai, snapshot.ai_revision)
-            || !self.domain_matches(RevisionDomain::Geometry, snapshot.geometry_revision)
-            || !self.domain_matches(RevisionDomain::Curve, snapshot.curve_revision)
+            || !self.sidecars_match(snapshot.sidecars)
         {
             return false;
         }
@@ -224,6 +223,29 @@ impl ServiceState {
             })
     }
 
+    fn sidecars_match(&self, expected: pm_render_contract::SidecarRevisions) -> bool {
+        [
+            SidecarKind::AiMask,
+            SidecarKind::Geometry,
+            SidecarKind::FaceMask,
+            SidecarKind::SubjectMask,
+            SidecarKind::BodyMask,
+            SidecarKind::LocalTone,
+            SidecarKind::Curve,
+            SidecarKind::ColorEditor,
+            SidecarKind::Inpaint,
+        ]
+        .into_iter()
+        .all(|kind| {
+            let expected_revision = expected.get(kind);
+            let cached_revision = self
+                .sidecars
+                .get(&kind)
+                .map_or(0, |mapping| mapping.descriptor().revision);
+            cached_revision == expected_revision
+        })
+    }
+
     fn domain_matches(&self, domain: RevisionDomain, revision: u64) -> bool {
         if domain == RevisionDomain::Ai
             && self
@@ -233,17 +255,14 @@ impl ServiceState {
         {
             return true;
         }
-        let mut matching_domain_seen = false;
-        for (kind, mapping) in &self.sidecars {
-            if kind.revision_domain() != domain {
-                continue;
-            }
-            matching_domain_seen = true;
-            if mapping.descriptor().revision != revision {
-                return false;
-            }
+        if domain == RevisionDomain::Ai {
+            return revision == 0
+                || self
+                    .sidecars
+                    .get(&SidecarKind::AiMask)
+                    .is_some_and(|mapping| mapping.descriptor().revision == revision);
         }
-        revision == 0 || matching_domain_seen
+        revision == 0
     }
 }
 
@@ -286,6 +305,9 @@ pub fn serve_with_mapping_capacity(
                     &Message::CacheStats {
                         source_builds: counters.source_builds,
                         source_analysis_builds: counters.source_analysis_builds,
+                        geometry_builds: counters.geometry_builds,
+                        mask_builds: counters.mask_builds,
+                        curve_builds: counters.curve_builds,
                         renders: counters.renders,
                     },
                     &[],
@@ -645,6 +667,10 @@ pub fn serve_with_mapping_capacity(
             }
             Message::LoadSidecar { kind, descriptor } => {
                 let fd = take_one_fd(&mut fds)?;
+                if let Err(error) = kind.validate_capacity(descriptor) {
+                    send_error(&socket, request_id, error.code(), &error.to_string())?;
+                    continue;
+                }
                 if state.source_id() != Some(descriptor.source_id) {
                     send_error(
                         &socket,
@@ -674,12 +700,21 @@ pub fn serve_with_mapping_capacity(
                         continue;
                     }
                 };
+                if let Err(error) = state.cache.load_sidecar(kind, &mapping) {
+                    let code = if kind.is_render_sidecar() && !cfg!(feature = "halide-aot") {
+                        ErrorCode::Unsupported
+                    } else {
+                        ErrorCode::RendererUnavailable
+                    };
+                    send_error(&socket, request_id, code, &error.to_string())?;
+                    continue;
+                }
                 state.sidecars.insert(kind, mapping);
                 send_ack(&socket, request_id)?;
             }
             Message::Render {
                 snapshot,
-                extent,
+                region,
                 purpose: _,
             } => {
                 if !state.accepts_snapshot(snapshot) {
@@ -693,7 +728,7 @@ pub fn serve_with_mapping_capacity(
                 }
                 #[cfg(feature = "halide-aot")]
                 {
-                    match state.cache.render(snapshot, extent) {
+                    match state.cache.render(snapshot, region) {
                         Ok(frame) => {
                             let descriptor = frame.descriptor();
                             socket.send(
@@ -718,7 +753,7 @@ pub fn serve_with_mapping_capacity(
                 }
                 #[cfg(not(feature = "halide-aot"))]
                 {
-                    let _ = extent;
+                    let _ = region;
                     send_error(
                         &socket,
                         request_id,

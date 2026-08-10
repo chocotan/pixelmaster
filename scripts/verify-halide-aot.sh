@@ -15,28 +15,22 @@ trap 'rm -rf "$work"' EXIT
 scripts/build-halide-pipeline.sh --out "$work/first"
 scripts/build-halide-pipeline.sh --out "$work/second"
 
+mapfile -t first_objects < <(
+  find "$work/first/cmake" -maxdepth 1 -type f -name 'pm_u*.o' -printf '%f\n' | sort
+)
+mapfile -t second_objects < <(
+  find "$work/second/cmake" -maxdepth 1 -type f -name 'pm_u*.o' -printf '%f\n' | sort
+)
+if [[ "${first_objects[*]}" != "${second_objects[*]}" || ${#first_objects[@]} -eq 0 ]]; then
+  echo "Halide AOT reproducibility produced a different object set" >&2
+  exit 3
+fi
+
 for artifact in \
-  pm_u1_candidate.o \
+  "${first_objects[@]}" \
   pm_runtime.o \
   pm_u1_candidate.device_code \
   pm_u1_candidate.h \
-  pm_u3_source_build.o \
-  pm_u3_source_mip.o \
-  pm_u3_source_analysis.o \
-  pm_u3_source_preview.o \
-  pm_u3_source_preview_affine.o \
-  pm_u3_ai_prepare.o \
-  pm_u3_ai_prepare_affine.o \
-  pm_u3_ai_finite_copy.o \
-  pm_u3_lama_mask_prepare.o \
-  pm_u3_ai_argmax.o \
-  pm_u3_mask_resample.o \
-  pm_u3_skin_chroma_reference.o \
-  pm_u3_skin_morphology.o \
-  pm_u3_stroke_raster.o \
-  pm_u3_lama_compose.o \
-  pm_u3_lama_restore_compose.o \
-  pm_u3_semantic_mask.o \
   libpm_candidate_bridge.a \
   libpm_source_bridge.a \
   libpm_ai_bridge.a \
@@ -57,8 +51,8 @@ entry_count="$(grep -a -c '\.entry' "$work/first/cmake/pm_u1_candidate.device_co
 grep -aq '\.target sm_86' "$work/first/cmake/pm_u1_candidate.device_code"
 
 if nm -C -A "$work/first/cmake/libpm_halide_u1.a" | grep -E 'LLVMInitialize|llvm::|Halide::Internal::CodeGen|Halide::Internal::IRMutator' >/dev/null; then
-  echo "U3 worker bundle unexpectedly contains Halide compiler or LLVM symbols" >&2
+  echo "U4 worker bundle unexpectedly contains Halide compiler or LLVM symbols" >&2
   exit 3
 fi
 
-printf 'Halide U3 AOT identity and reproducibility passed: %s\n' "$work/first/aot-build-manifest.txt"
+printf 'Halide U4 AOT identity and reproducibility passed: %s\n' "$work/first/aot-build-manifest.txt"

@@ -21,6 +21,7 @@ pub enum FailureAction {
 pub struct Lifecycle {
     state: RendererState,
     active: Option<RevisionSnapshot>,
+    has_accepted_frame: bool,
     automatic_restart_used: bool,
     explicit_retry_active: bool,
 }
@@ -30,6 +31,7 @@ impl Default for Lifecycle {
         Self {
             state: RendererState::Starting,
             active: None,
+            has_accepted_frame: false,
             automatic_restart_used: false,
             explicit_retry_active: false,
         }
@@ -51,6 +53,7 @@ impl Lifecycle {
             .active
             .is_none_or(|active| active.source_id != snapshot.source_id);
         self.active = Some(snapshot);
+        self.has_accepted_frame = false;
         self.state = RendererState::Starting;
         if opens_another_source {
             self.automatic_restart_used = false;
@@ -98,7 +101,9 @@ impl Lifecycle {
             )));
         }
         if let Some(active) = self.active {
-            ensure_monotonic(active, snapshot)?;
+            if self.has_accepted_frame || snapshot != active {
+                snapshot.validate_successor_of(active)?;
+            }
         }
         self.active = Some(snapshot);
         self.state = RendererState::Rendering;
@@ -130,6 +135,7 @@ impl Lifecycle {
             return false;
         }
         self.state = RendererState::Ready;
+        self.has_accepted_frame = true;
         true
     }
 
@@ -170,23 +176,4 @@ impl Lifecycle {
         self.state = RendererState::Restarting;
         Ok(())
     }
-}
-
-fn ensure_monotonic(current: RevisionSnapshot, next: RevisionSnapshot) -> ProtocolResult<()> {
-    if current.source_id != next.source_id
-        || current.source_revision != next.source_revision
-        || next.source_analysis_revision < current.source_analysis_revision
-        || next.ai_revision < current.ai_revision
-        || next.geometry_revision < current.geometry_revision
-        || next.curve_revision < current.curve_revision
-        || next.schema_revision != current.schema_revision
-        || next.aot_revision != current.aot_revision
-        || next.params_revision < current.params_revision
-        || next.generation <= current.generation
-    {
-        return Err(ProtocolError::Stale(format!(
-            "current={current:?}, next={next:?}"
-        )));
-    }
-    Ok(())
 }

@@ -13,8 +13,8 @@ pub use mapping::{
 };
 pub use protocol::{
     ErrorCode, Message, Packet, ProtocolSocket, RenderPurpose, RevisionDomain, RevisionSnapshot,
-    SidecarKind, WireWorkerState, AOT_PIPELINE_REVISION, MAX_PROTOCOL_FDS, MAX_PROTOCOL_PAYLOAD,
-    RENDER_SCHEMA_REVISION,
+    SidecarDescriptorError, SidecarKind, SidecarRevisions, WireWorkerState, AOT_PIPELINE_REVISION,
+    MAX_PROTOCOL_FDS, MAX_PROTOCOL_PAYLOAD, RENDER_SCHEMA_REVISION,
 };
 
 pub use source::{SourceEncoding, SourceMetadata};
@@ -34,6 +34,12 @@ pub const MAX_SOURCE_DIMENSION: u32 = 16_384;
 pub const MAX_PREVIEW_WIDTH: u32 = 4_096;
 pub const MAX_PREVIEW_HEIGHT: u32 = 8_192;
 pub const MAX_PREVIEW_PIXELS: u64 = 25_165_824;
+pub const MAX_RENDER_HALO: u32 = 32;
+pub const MAX_WARP_ANCHORS: u32 = 512;
+pub const MAX_CURVE_SAMPLES: u32 = 4_096;
+pub const MAX_COLOR_EDITOR_SELECTIONS: u32 = 4;
+pub const MAX_INPAINT_ATLAS: u32 = 2_048;
+pub const MAX_RENDER_SIDECARS: usize = 8;
 pub const U1_EXTENTS: [RenderExtent; 4] = [
     RenderExtent::unchecked(512, 768),
     RenderExtent::unchecked(4_096, 2_731),
@@ -94,6 +100,85 @@ impl RenderExtent {
         } else {
             Ok(())
         }
+    }
+}
+
+/// Output region in one immutable global canvas. Preview is one zero-origin region;
+/// export uses bounded core tiles and a declared recomputation halo.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderRegion {
+    pub extent: RenderExtent,
+    pub origin_x: u32,
+    pub origin_y: u32,
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub halo: u32,
+}
+
+impl RenderRegion {
+    pub const fn preview(extent: RenderExtent) -> Self {
+        Self {
+            extent,
+            origin_x: 0,
+            origin_y: 0,
+            canvas_width: extent.width,
+            canvas_height: extent.height,
+            halo: 0,
+        }
+    }
+
+    pub fn export_tile(
+        extent: RenderExtent,
+        origin_x: u32,
+        origin_y: u32,
+        canvas_width: u32,
+        canvas_height: u32,
+        halo: u32,
+    ) -> Result<Self, ContractError> {
+        let region = Self {
+            extent,
+            origin_x,
+            origin_y,
+            canvas_width,
+            canvas_height,
+            halo,
+        };
+        region.validate()?;
+        Ok(region)
+    }
+
+    pub fn validate(self) -> Result<(), ContractError> {
+        RenderExtent::preview(self.extent.width, self.extent.height)?;
+        RenderExtent::source(self.canvas_width, self.canvas_height)?;
+        let end_x = self
+            .origin_x
+            .checked_add(self.extent.width)
+            .ok_or(ContractError::ByteSizeOverflow)?;
+        let end_y = self
+            .origin_y
+            .checked_add(self.extent.height)
+            .ok_or(ContractError::ByteSizeOverflow)?;
+        if end_x > self.canvas_width || end_y > self.canvas_height || self.halo > MAX_RENDER_HALO {
+            return Err(ContractError::RenderRegion {
+                origin_x: self.origin_x,
+                origin_y: self.origin_y,
+                width: self.extent.width,
+                height: self.extent.height,
+                canvas_width: self.canvas_width,
+                canvas_height: self.canvas_height,
+                halo: self.halo,
+            });
+        }
+        Ok(())
+    }
+
+    pub const fn global_x(self, local_x: u32) -> u32 {
+        self.origin_x + local_x
+    }
+
+    pub const fn global_y(self, local_y: u32) -> u32 {
+        self.origin_y + local_y
     }
 }
 
@@ -187,8 +272,23 @@ pub enum WorkerResponse {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ContractError {
     ByteSizeOverflow,
-    PreviewEnvelope { width: u32, height: u32 },
-    SourceEnvelope { width: u32, height: u32 },
+    PreviewEnvelope {
+        width: u32,
+        height: u32,
+    },
+    SourceEnvelope {
+        width: u32,
+        height: u32,
+    },
+    RenderRegion {
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        canvas_width: u32,
+        canvas_height: u32,
+        halo: u32,
+    },
     UnknownCase(String),
     ZeroExtent,
 }
@@ -209,6 +309,18 @@ impl fmt::Display for ContractError {
                     "source extent {width}x{height} exceeds the contract"
                 )
             }
+            Self::RenderRegion {
+                origin_x,
+                origin_y,
+                width,
+                height,
+                canvas_width,
+                canvas_height,
+                halo,
+            } => write!(
+                formatter,
+                "render region {width}x{height}+{origin_x}+{origin_y} with halo {halo} exceeds {canvas_width}x{canvas_height}"
+            ),
             Self::UnknownCase(value) => write!(formatter, "unknown candidate case: {value}"),
             Self::ZeroExtent => write!(formatter, "image extent must be non-zero"),
         }

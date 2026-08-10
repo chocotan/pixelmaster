@@ -2,9 +2,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use pm_render_contract::{
     AiArtifactDescriptor, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ErrorCode,
     FailureAction, Lifecycle, Message, Packet, ProtocolError, ProtocolSocket, ReadOnlyMapping,
-    ReadOnlyTensorBundle, RenderExtent, RenderPurpose, RendererState, RevisionSnapshot,
-    SealedMemfd, SealedTensorBundle, SidecarKind, SourceEncoding, SourceMetadata, TensorModel,
-    WireWorkerState,
+    ReadOnlyTensorBundle, RenderExtent, RenderPurpose, RenderRegion, RendererState,
+    RevisionSnapshot, SealedMemfd, SealedTensorBundle, SidecarKind, SourceEncoding, SourceMetadata,
+    TensorModel, WireWorkerState,
 };
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -287,7 +287,7 @@ impl HalideClient {
     pub fn load_sidecar(&mut self, kind: SidecarKind, mapping: SealedMemfd) -> Result<()> {
         self.last_recovery_code = None;
         let descriptor = mapping.descriptor();
-        kind.validate_descriptor(descriptor)?;
+        kind.validate_capacity(descriptor)?;
         let active = self
             .lifecycle
             .active_snapshot()
@@ -529,7 +529,7 @@ impl HalideClient {
     ) -> Result<ReadOnlyMapping> {
         self.request_frame_with_policy(
             snapshot,
-            extent,
+            RenderRegion::preview(extent),
             RenderPurpose::Preview,
             PREVIEW_DEADLINE,
             "warmed preview",
@@ -541,9 +541,18 @@ impl HalideClient {
         snapshot: RevisionSnapshot,
         extent: RenderExtent,
     ) -> Result<ReadOnlyMapping> {
+        let region = RenderRegion::export_tile(extent, 0, 0, extent.width, extent.height, 0)?;
+        self.request_export_region(snapshot, region)
+    }
+
+    pub fn request_export_region(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        region: RenderRegion,
+    ) -> Result<ReadOnlyMapping> {
         self.request_frame_with_policy(
             snapshot,
-            extent,
+            region,
             RenderPurpose::ExportTile,
             EXPORT_TILE_DEADLINE,
             "export tile",
@@ -553,7 +562,7 @@ impl HalideClient {
     fn request_frame_with_policy(
         &mut self,
         snapshot: RevisionSnapshot,
-        extent: RenderExtent,
+        region: RenderRegion,
         purpose: RenderPurpose,
         timeout: Duration,
         operation: &str,
@@ -562,7 +571,7 @@ impl HalideClient {
         self.lifecycle.begin_render(snapshot)?;
         match self.request_frame_once(
             snapshot,
-            extent,
+            region,
             purpose,
             Instant::now() + timeout,
             operation,
@@ -582,7 +591,7 @@ impl HalideClient {
                 let retry_operation = format!("{operation} after restart");
                 match self.request_frame_once(
                     snapshot,
-                    extent,
+                    region,
                     purpose,
                     Instant::now() + timeout,
                     &retry_operation,
@@ -719,10 +728,14 @@ impl HalideClient {
         let (socket, child) = spawn_transport(&self.worker_path)?;
         self.socket = socket;
         self.child = child;
-        let deadline = Instant::now() + CACHE_DEADLINE;
         for (message, fd) in replay {
-            self.expect_ack_once(&message, &[fd.as_fd()], deadline, "restart replay")
-                .map_err(AttemptError::into_error)?;
+            self.expect_ack_once(
+                &message,
+                &[fd.as_fd()],
+                Instant::now() + CACHE_DEADLINE,
+                "restart replay",
+            )
+            .map_err(AttemptError::into_error)?;
         }
         self.lifecycle.worker_ready()?;
         Ok(())
@@ -731,7 +744,7 @@ impl HalideClient {
     fn request_frame_once(
         &mut self,
         snapshot: RevisionSnapshot,
-        extent: RenderExtent,
+        region: RenderRegion,
         purpose: RenderPurpose,
         deadline: Instant,
         operation: &str,
@@ -742,7 +755,7 @@ impl HalideClient {
             request_id,
             &Message::Render {
                 snapshot,
-                extent,
+                region,
                 purpose,
             },
             &[],
@@ -750,7 +763,13 @@ impl HalideClient {
             operation,
         )?;
         let packet = self.recv_before(deadline, operation)?;
-        validate_frame_response(&mut self.lifecycle, request_id, snapshot, extent, packet)
+        validate_frame_response(
+            &mut self.lifecycle,
+            request_id,
+            snapshot,
+            region.extent,
+            packet,
+        )
     }
 
     fn expect_ack_once(
@@ -1025,6 +1044,7 @@ mod tests {
             ai_revision: 0,
             geometry_revision: 0,
             curve_revision: 0,
+            sidecars: Default::default(),
             schema_revision: 1,
             aot_revision: 1,
             params_revision: generation,

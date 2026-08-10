@@ -1,7 +1,8 @@
 use crate::{
     AiArtifactDescriptor, AiDiscardReason, AiTransaction, MappingDescriptor, MappingRole,
-    ProtocolError, ProtocolResult, RenderExtent, SourceEncoding, SourceMetadata,
-    TensorBundleDescriptor, TensorDirection, CONTRACT_VERSION,
+    ProtocolError, ProtocolResult, RenderRegion, SourceEncoding, SourceMetadata,
+    TensorBundleDescriptor, TensorDirection, CONTRACT_VERSION, MAX_COLOR_EDITOR_SELECTIONS,
+    MAX_CURVE_SAMPLES, MAX_INPAINT_ATLAS, MAX_PREVIEW_PIXELS, MAX_WARP_ANCHORS,
 };
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::net::sockopt::{set_socket_timeout, Timeout};
@@ -21,10 +22,74 @@ pub const MAX_PROTOCOL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
-pub const RENDER_SCHEMA_REVISION: u64 = 1;
-pub const AOT_PIPELINE_REVISION: u64 = 1;
+pub const RENDER_SCHEMA_REVISION: u64 = 2;
+pub const AOT_PIPELINE_REVISION: u64 = 2;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SidecarRevisions {
+    pub ai_mask: u64,
+    pub geometry: u64,
+    pub face_mask: u64,
+    pub subject_mask: u64,
+    pub body_mask: u64,
+    pub local_tone: u64,
+    pub curve: u64,
+    pub color_editor: u64,
+    pub inpaint: u64,
+}
+
+impl SidecarRevisions {
+    pub const fn get(self, kind: SidecarKind) -> u64 {
+        match kind {
+            SidecarKind::AiMask => self.ai_mask,
+            SidecarKind::Geometry => self.geometry,
+            SidecarKind::FaceMask => self.face_mask,
+            SidecarKind::SubjectMask => self.subject_mask,
+            SidecarKind::BodyMask => self.body_mask,
+            SidecarKind::LocalTone => self.local_tone,
+            SidecarKind::Curve => self.curve,
+            SidecarKind::ColorEditor => self.color_editor,
+            SidecarKind::Inpaint => self.inpaint,
+            SidecarKind::SourceAnalysis | SidecarKind::TensorInput | SidecarKind::TensorOutput => 0,
+        }
+    }
+
+    pub const fn max_curve_revision(self) -> u64 {
+        if self.curve > self.color_editor {
+            self.curve
+        } else {
+            self.color_editor
+        }
+    }
+
+    pub fn validate_domains(
+        self,
+        geometry_revision: u64,
+        curve_revision: u64,
+    ) -> ProtocolResult<()> {
+        if geometry_revision != self.geometry || curve_revision != self.max_curve_revision() {
+            return Err(ProtocolError::InvalidPacket(
+                "geometry/curve domain revisions do not match their sidecar revisions".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn monotonic_from(self, current: Self) -> bool {
+        self.ai_mask >= current.ai_mask
+            && self.geometry >= current.geometry
+            && self.face_mask >= current.face_mask
+            && self.subject_mask >= current.subject_mask
+            && self.body_mask >= current.body_mask
+            && self.local_tone >= current.local_tone
+            && self.curve >= current.curve
+            && self.color_editor >= current.color_editor
+            && self.inpaint >= current.inpaint
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RevisionSnapshot {
     pub source_id: u64,
@@ -33,6 +98,7 @@ pub struct RevisionSnapshot {
     pub ai_revision: u64,
     pub geometry_revision: u64,
     pub curve_revision: u64,
+    pub sidecars: SidecarRevisions,
     pub schema_revision: u64,
     pub aot_revision: u64,
     pub params_revision: u64,
@@ -53,6 +119,28 @@ impl RevisionSnapshot {
                 "source, parameter, and generation revisions must be non-zero".into(),
             ));
         }
+        self.sidecars
+            .validate_domains(self.geometry_revision, self.curve_revision)
+    }
+
+    pub fn validate_successor_of(self, current: Self) -> ProtocolResult<()> {
+        self.validate()?;
+        if current.source_id != self.source_id
+            || current.source_revision != self.source_revision
+            || self.source_analysis_revision < current.source_analysis_revision
+            || self.ai_revision < current.ai_revision
+            || self.geometry_revision < current.geometry_revision
+            || self.curve_revision < current.curve_revision
+            || !self.sidecars.monotonic_from(current.sidecars)
+            || self.schema_revision != current.schema_revision
+            || self.aot_revision != current.aot_revision
+            || self.params_revision < current.params_revision
+            || self.generation <= current.generation
+        {
+            return Err(ProtocolError::Stale(format!(
+                "current={current:?}, next={self:?}"
+            )));
+        }
         Ok(())
     }
 }
@@ -63,7 +151,12 @@ pub enum SidecarKind {
     SourceAnalysis,
     AiMask,
     Geometry,
+    FaceMask,
+    SubjectMask,
+    BodyMask,
+    LocalTone,
     Curve,
+    ColorEditor,
     Inpaint,
     TensorInput,
     TensorOutput,
@@ -78,19 +171,84 @@ pub enum RevisionDomain {
     Curve,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SidecarDescriptorError {
+    BadDescriptor(String),
+    Capacity(String),
+}
+
+impl SidecarDescriptorError {
+    pub const fn code(&self) -> ErrorCode {
+        match self {
+            Self::BadDescriptor(_) => ErrorCode::BadDescriptor,
+            Self::Capacity(_) => ErrorCode::Capacity,
+        }
+    }
+}
+
+impl std::fmt::Display for SidecarDescriptorError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadDescriptor(detail) | Self::Capacity(detail) => formatter.write_str(detail),
+        }
+    }
+}
+
+impl std::error::Error for SidecarDescriptorError {}
+
 impl SidecarKind {
     pub const fn revision_domain(self) -> RevisionDomain {
         match self {
             Self::SourceAnalysis => RevisionDomain::SourceAnalysis,
-            Self::AiMask | Self::Inpaint | Self::TensorOutput => RevisionDomain::Ai,
+            Self::AiMask
+            | Self::FaceMask
+            | Self::SubjectMask
+            | Self::BodyMask
+            | Self::LocalTone
+            | Self::Inpaint
+            | Self::TensorOutput => RevisionDomain::Ai,
             Self::Geometry => RevisionDomain::Geometry,
-            Self::Curve => RevisionDomain::Curve,
+            Self::Curve | Self::ColorEditor => RevisionDomain::Curve,
             Self::TensorInput => RevisionDomain::None,
         }
     }
 
-    pub fn validate_descriptor(self, descriptor: MappingDescriptor) -> ProtocolResult<()> {
-        descriptor.validate()?;
+    pub const fn is_render_sidecar(self) -> bool {
+        matches!(
+            self,
+            Self::Geometry
+                | Self::FaceMask
+                | Self::SubjectMask
+                | Self::BodyMask
+                | Self::LocalTone
+                | Self::Curve
+                | Self::ColorEditor
+                | Self::Inpaint
+        )
+    }
+
+    pub fn validate_descriptor(
+        self,
+        descriptor: MappingDescriptor,
+    ) -> Result<(), SidecarDescriptorError> {
+        descriptor
+            .validate()
+            .map_err(|error| SidecarDescriptorError::BadDescriptor(error.to_string()))?;
+        if descriptor.role == MappingRole::Sidecar {
+            let tight_row_stride = u64::from(descriptor.width)
+                .checked_mul(u64::from(descriptor.channels))
+                .and_then(|value| value.checked_mul(descriptor.element_type.bytes()))
+                .ok_or_else(|| {
+                    SidecarDescriptorError::BadDescriptor(
+                        "sidecar row stride overflows its element layout".into(),
+                    )
+                })?;
+            if descriptor.row_stride_bytes != tight_row_stride {
+                return Err(SidecarDescriptorError::BadDescriptor(
+                    "sidecar mappings must use a tight interleaved row layout".into(),
+                ));
+            }
+        }
         let valid = match self {
             Self::SourceAnalysis => {
                 descriptor.role == MappingRole::Sidecar
@@ -108,21 +266,35 @@ impl SidecarKind {
             Self::Geometry => {
                 descriptor.role == MappingRole::Sidecar
                     && descriptor.element_type == crate::ElementType::F32
-                    && descriptor.channels == 2
+                    && descriptor.channels == 4
+                    && descriptor.height == 1
+            }
+            Self::FaceMask | Self::BodyMask => {
+                descriptor.role == MappingRole::Sidecar
+                    && descriptor.element_type == crate::ElementType::U8
+                    && descriptor.channels == 4
+            }
+            Self::SubjectMask | Self::LocalTone => {
+                descriptor.role == MappingRole::Sidecar
+                    && descriptor.element_type == crate::ElementType::U8
+                    && descriptor.channels == 1
             }
             Self::Curve => {
                 descriptor.role == MappingRole::Sidecar
                     && descriptor.element_type == crate::ElementType::F32
-                    && descriptor.channels == 1
+                    && descriptor.channels == 4
                     && descriptor.height == 1
-                    && descriptor.width <= 4096
+            }
+            Self::ColorEditor => {
+                descriptor.role == MappingRole::Sidecar
+                    && descriptor.element_type == crate::ElementType::F32
+                    && descriptor.channels == 12
+                    && descriptor.height == 1
             }
             Self::Inpaint => {
                 descriptor.role == MappingRole::Sidecar
                     && descriptor.element_type == crate::ElementType::F16
                     && descriptor.channels == 4
-                    && descriptor.width <= 2048
-                    && descriptor.height <= 2048
             }
             Self::TensorInput | Self::TensorOutput => {
                 descriptor.role == MappingRole::AiTensor
@@ -133,8 +305,34 @@ impl SidecarKind {
             }
         };
         if !valid {
-            return Err(ProtocolError::InvalidPacket(format!(
+            return Err(SidecarDescriptorError::BadDescriptor(format!(
                 "descriptor layout is invalid for {self:?}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_capacity(
+        self,
+        descriptor: MappingDescriptor,
+    ) -> Result<(), SidecarDescriptorError> {
+        self.validate_descriptor(descriptor)?;
+        let pixels = u64::from(descriptor.width) * u64::from(descriptor.height);
+        let within = match self {
+            Self::Geometry => descriptor.width <= MAX_WARP_ANCHORS,
+            Self::FaceMask | Self::SubjectMask | Self::BodyMask | Self::LocalTone => {
+                pixels <= MAX_PREVIEW_PIXELS
+            }
+            Self::Curve => descriptor.width <= MAX_CURVE_SAMPLES,
+            Self::ColorEditor => descriptor.width <= MAX_COLOR_EDITOR_SELECTIONS,
+            Self::Inpaint => {
+                descriptor.width <= MAX_INPAINT_ATLAS && descriptor.height <= MAX_INPAINT_ATLAS
+            }
+            _ => true,
+        };
+        if !within {
+            return Err(SidecarDescriptorError::Capacity(format!(
+                "descriptor capacity is exceeded for {self:?}"
             )));
         }
         Ok(())
@@ -184,6 +382,9 @@ pub enum Message {
     CacheStats {
         source_builds: u64,
         source_analysis_builds: u64,
+        geometry_builds: u64,
+        mask_builds: u64,
+        curve_builds: u64,
         renders: u64,
     },
     LoadSource {
@@ -228,7 +429,7 @@ pub enum Message {
     },
     Render {
         snapshot: RevisionSnapshot,
-        extent: RenderExtent,
+        region: RenderRegion,
         purpose: RenderPurpose,
     },
     Frame {
@@ -318,14 +519,25 @@ impl Message {
                 }
             }
             Self::LoadSidecar { kind, descriptor } => {
-                kind.validate_descriptor(*descriptor)?;
+                kind.validate_capacity(*descriptor)
+                    .map_err(|error| ProtocolError::InvalidMapping(error.to_string()))?;
             }
             Self::Render {
-                snapshot, extent, ..
+                snapshot,
+                region,
+                purpose,
             } => {
                 snapshot.validate()?;
-                RenderExtent::preview(extent.width, extent.height)
+                region
+                    .validate()
                     .map_err(|error| ProtocolError::InvalidPacket(error.to_string()))?;
+                if *purpose == RenderPurpose::Preview
+                    && (*region != RenderRegion::preview(region.extent) || region.halo != 0)
+                {
+                    return Err(ProtocolError::InvalidPacket(
+                        "preview renders must use one zero-origin, zero-halo canvas".into(),
+                    ));
+                }
             }
             Self::Frame {
                 snapshot,

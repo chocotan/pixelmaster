@@ -10,6 +10,7 @@ use anyhow::{Context, Result};
 pub mod decode;
 pub mod halide_client;
 pub mod halide_engine;
+pub mod halide_params;
 pub mod raw;
 pub mod shader;
 
@@ -18,6 +19,9 @@ pub use halide_client::{
     PreparedAiInput, ShutdownOutcome,
 };
 pub use halide_engine::HalideEngine;
+pub use halide_params::{
+    HalideParameterSnapshot, HalideSidecarDescriptor, HALIDE_PARAMETER_SCHEMA_REVISION,
+};
 
 pub use decode::{
     decode_file, linear_to_srgb, read_source_orientation, source_decoder_route, srgb_to_linear,

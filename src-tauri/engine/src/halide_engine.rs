@@ -1,5 +1,5 @@
 use crate::HalideClient;
-use anyhow::Result;
+use anyhow::{bail, Result};
 use pm_render_contract::{
     RendererState, RevisionSnapshot, SealedMemfd, SidecarKind, SourceEncoding, SourceMetadata,
     WireWorkerState,
@@ -9,12 +9,14 @@ use std::sync::{Mutex, MutexGuard};
 
 pub struct HalideEngine {
     client: Mutex<HalideClient>,
+    latest_desired: Mutex<Option<RevisionSnapshot>>,
 }
 
 impl HalideEngine {
     pub fn spawn(worker_path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             client: Mutex::new(HalideClient::spawn(worker_path)?),
+            latest_desired: Mutex::new(None),
         })
     }
 
@@ -51,7 +53,9 @@ impl HalideEngine {
         metadata: SourceMetadata,
     ) -> Result<()> {
         self.client()?
-            .load_source(mapping, snapshot, encoding, metadata)
+            .load_source(mapping, snapshot, encoding, metadata)?;
+        *self.desired_snapshot()? = Some(snapshot);
+        Ok(())
     }
 
     /// Development-only U3 entry point. Product rendering remains on `Engine::render_rgba`
@@ -141,7 +145,7 @@ impl HalideEngine {
         snapshot: RevisionSnapshot,
         extent: pm_render_contract::RenderExtent,
     ) -> Result<pm_render_contract::ReadOnlyMapping> {
-        self.client()?.request_frame(snapshot, extent)
+        self.request_latest(snapshot, |client| client.request_frame(snapshot, extent))
     }
 
     pub fn request_export_tile(
@@ -149,7 +153,19 @@ impl HalideEngine {
         snapshot: RevisionSnapshot,
         extent: pm_render_contract::RenderExtent,
     ) -> Result<pm_render_contract::ReadOnlyMapping> {
-        self.client()?.request_export_tile(snapshot, extent)
+        self.request_latest(snapshot, |client| {
+            client.request_export_tile(snapshot, extent)
+        })
+    }
+
+    pub fn request_export_region(
+        &self,
+        snapshot: RevisionSnapshot,
+        region: pm_render_contract::RenderRegion,
+    ) -> Result<pm_render_contract::ReadOnlyMapping> {
+        self.request_latest(snapshot, |client| {
+            client.request_export_region(snapshot, region)
+        })
     }
 
     pub fn health(&self) -> Result<(WireWorkerState, Option<u64>)> {
@@ -162,6 +178,45 @@ impl HalideEngine {
 
     pub fn explicit_retry(&self) -> Result<()> {
         self.client()?.explicit_retry()
+    }
+
+    fn request_latest<F>(
+        &self,
+        snapshot: RevisionSnapshot,
+        request: F,
+    ) -> Result<pm_render_contract::ReadOnlyMapping>
+    where
+        F: FnOnce(&mut HalideClient) -> Result<pm_render_contract::ReadOnlyMapping>,
+    {
+        self.mark_desired(snapshot)?;
+        let mapping = {
+            let mut client = self.client()?;
+            request(&mut client)?
+        };
+        if *self.desired_snapshot()? != Some(snapshot) {
+            bail!("completed Halide frame was superseded by a newer desired snapshot");
+        }
+        Ok(mapping)
+    }
+
+    fn mark_desired(&self, snapshot: RevisionSnapshot) -> Result<()> {
+        snapshot.validate()?;
+        let mut desired = self.desired_snapshot()?;
+        if let Some(current) = *desired {
+            if snapshot != current {
+                snapshot.validate_successor_of(current)?;
+                *desired = Some(snapshot);
+            }
+        } else {
+            *desired = Some(snapshot);
+        }
+        Ok(())
+    }
+
+    fn desired_snapshot(&self) -> Result<MutexGuard<'_, Option<RevisionSnapshot>>> {
+        self.latest_desired
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Halide desired-snapshot lock is poisoned"))
     }
 
     fn client(&self) -> Result<MutexGuard<'_, HalideClient>> {

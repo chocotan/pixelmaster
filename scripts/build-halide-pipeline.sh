@@ -33,6 +33,23 @@ manifest_value() {
   awk -F' = ' -v key="$key" '$1 == key {gsub(/^"|"$/, "", $2); print $2; exit}' "$manifest"
 }
 
+budget_value() {
+  local key="$1"
+  awk -F' = ' -v key="$key" '$1 == key {print $2; exit}' "$source_dir/resource-budget.toml"
+}
+
+verify_rust_limit() {
+  local key="$1"
+  local expected="$2"
+  local actual
+  actual="$(awk -v key="$key:" '$3 == key {gsub(/[_;]/, "", $6); print $6; exit}' \
+    "$repo_root/src-tauri/pm-render-contract/src/lib.rs")"
+  [[ "$actual" == "$expected" ]] || {
+    echo "Rust limit $key=$actual differs from resource budget $expected" >&2
+    exit 3
+  }
+}
+
 verify_hash() {
   local path="$1"
   local expected="$2"
@@ -83,12 +100,118 @@ verify_hash "$halide_root/bin/get_host_target" "$(manifest_value host_target_too
 verify_source "src-tauri/pm-halide-worker/halide/generator/pm_generators.cpp" generator_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/source_cache.cpp" source_cache_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/ai_host.cpp" ai_host_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/warp_cache.cpp" warp_cache_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/render.cpp" render_sha256
 verify_source "src-tauri/pm-halide-worker/halide/runtime/candidate_bridge.cpp" bridge_sha256
 verify_source "src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp" source_bridge_sha256
 verify_source "src-tauri/pm-halide-worker/halide/runtime/ai_bridge.cpp" ai_bridge_sha256
 verify_source "src-tauri/pm-halide-worker/halide/tests/generator_contract.cpp" generator_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/resource-budget.toml" resource_budget_sha256
 verify_source "src-tauri/pm-halide-worker/halide/CMakeLists.txt" cmake_sha256
+
+max_preview_width="$(budget_value max_width)"
+max_preview_height="$(budget_value max_height)"
+max_preview_pixels="$(budget_value max_pixels)"
+max_device_buffers="$(budget_value max_device_buffers)"
+parameter_branches="$(budget_value parameter_branches)"
+samples_per_output="$(budget_value samples_per_output)"
+max_halo_pixels="$(budget_value max_halo_pixels)"
+max_shared_memory="$(budget_value max_shared_memory_bytes)"
+max_ptx="$(budget_value max_ptx_bytes)"
+max_object="$(budget_value max_aot_object_bytes)"
+metadata_bytes="$(budget_value metadata_bytes)"
+max_render_sidecars="$(budget_value max_render_sidecars)"
+max_warp_anchors="$(budget_value max_warp_anchors)"
+max_curve_samples="$(budget_value max_curve_samples)"
+max_color_selections="$(budget_value max_color_editor_selections)"
+mask_max_pixels="$(budget_value mask_max_pixels)"
+inpaint_width="$(budget_value inpaint_atlas_width)"
+inpaint_height="$(budget_value inpaint_atlas_height)"
+inpaint_channels="$(budget_value inpaint_atlas_channels)"
+[[ "$inpaint_width" == "$inpaint_height" ]] || {
+  echo "inpaint atlas width and height budgets must match the square protocol limit" >&2
+  exit 3
+}
+[[ "$inpaint_channels" == "4" ]] || {
+  echo "inpaint atlas channel budget must match the RGBA-f16 protocol contract" >&2
+  exit 3
+}
+verify_rust_limit MAX_PREVIEW_WIDTH "$max_preview_width"
+verify_rust_limit MAX_PREVIEW_HEIGHT "$max_preview_height"
+verify_rust_limit MAX_PREVIEW_PIXELS "$max_preview_pixels"
+verify_rust_limit MAX_RENDER_SIDECARS "$max_render_sidecars"
+verify_rust_limit MAX_WARP_ANCHORS "$max_warp_anchors"
+verify_rust_limit MAX_CURVE_SAMPLES "$max_curve_samples"
+verify_rust_limit MAX_COLOR_EDITOR_SELECTIONS "$max_color_selections"
+verify_rust_limit MAX_PREVIEW_PIXELS "$mask_max_pixels"
+verify_rust_limit MAX_INPAINT_ATLAS "$inpaint_width"
+verify_rust_limit MAX_RENDER_HALO "$max_halo_pixels"
+(( max_warp_anchors * 4 * 4 <= metadata_bytes )) || {
+  echo "warp-anchor budget exceeds the metadata-sidecar byte budget" >&2
+  exit 3
+}
+(( max_curve_samples * 4 * 4 <= metadata_bytes )) || {
+  echo "curve budget exceeds the metadata-sidecar byte budget" >&2
+  exit 3
+}
+(( max_color_selections * 12 * 4 <= metadata_bytes )) || {
+  echo "color-editor budget exceeds the metadata-sidecar byte budget" >&2
+  exit 3
+}
+(( metadata_bytes % 4 == 0 )) || {
+  echo "metadata-sidecar byte budget must contain a whole number of f32 values" >&2
+  exit 3
+}
+metadata_f32_elements=$((metadata_bytes / 4))
+grep -Fq "metadata.dim(0).set_bounds(0, $metadata_f32_elements);" \
+  "$source_dir/generator/pm_generators.cpp" || {
+  echo "native metadata extent differs from resource budget" >&2
+  exit 3
+}
+grep -Fq "metadata.set_estimates({{0, $metadata_f32_elements}});" \
+  "$source_dir/generator/pm_generators.cpp" || {
+  echo "native metadata estimate differs from resource budget" >&2
+  exit 3
+}
+grep -Fq "params.dim(0).set_bounds(0, $parameter_branches);" \
+  "$source_dir/generator/pm_generators.cpp" || {
+  echo "native parameter extent differs from resource budget" >&2
+  exit 3
+}
+grep -Fq "params.set_estimates({{0, $parameter_branches}});" \
+  "$source_dir/generator/pm_generators.cpp" || {
+  echo "native parameter estimate differs from resource budget" >&2
+  exit 3
+}
+grep -Fq "constexpr int kMaximumAnchors = $max_warp_anchors;" \
+  "$source_dir/generator/warp_cache.cpp" || {
+  echo "native warp-anchor limit differs from resource budget" >&2
+  exit 3
+}
+grep -Fq "slot >= $max_render_sidecars" "$source_dir/runtime/source_bridge.cpp" || {
+  echo "native sidecar-slot limit differs from resource budget" >&2
+  exit 3
+}
+grep -Fq "expected > $mask_max_pixels" "$source_dir/runtime/source_bridge.cpp" || {
+  echo "native mask-pixel limit differs from resource budget" >&2
+  exit 3
+}
+grep -Fq "halo > $max_halo_pixels" "$source_dir/runtime/source_bridge.cpp" || {
+  echo "native render-halo limit differs from resource budget" >&2
+  exit 3
+}
+for native_preview_limit in \
+  "width > $max_preview_width:3" \
+  "height > $max_preview_height:3" \
+  "static_cast<uint64_t>(width) * height > $max_preview_pixels:3"; do
+  declaration="${native_preview_limit%:*}"
+  expected_count="${native_preview_limit##*:}"
+  actual_count="$(grep -Foc "$declaration" "$source_dir/runtime/source_bridge.cpp")"
+  [[ "$actual_count" == "$expected_count" ]] || {
+    echo "native preview limit '$declaration' occurs $actual_count times; expected $expected_count" >&2
+    exit 3
+  }
+done
 
 if grep -Fq 'Buffer<uint16_t> source_bits;' \
   src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp; then
@@ -109,6 +232,31 @@ cmake -G Ninja -S "$source_dir" -B "$build_dir" \
 cmake --build "$build_dir" --target pm_u1_artifacts -j "${PM_HALIDE_BUILD_JOBS:-4}"
 ctest --test-dir "$build_dir" --output-on-failure
 
+aot_object_identities=(
+  "pm_u3_source_build.o:source_build_object_sha256"
+  "pm_u3_source_mip.o:source_mip_object_sha256"
+  "pm_u3_source_analysis.o:source_analysis_object_sha256"
+  "pm_u3_source_preview.o:source_preview_object_sha256"
+  "pm_u3_source_preview_affine.o:source_preview_affine_object_sha256"
+  "pm_u3_ai_prepare.o:ai_prepare_object_sha256"
+  "pm_u3_ai_prepare_affine.o:ai_prepare_affine_object_sha256"
+  "pm_u3_ai_finite_copy.o:ai_finite_copy_object_sha256"
+  "pm_u3_lama_mask_prepare.o:lama_mask_prepare_object_sha256"
+  "pm_u3_ai_argmax.o:ai_argmax_object_sha256"
+  "pm_u3_mask_resample.o:mask_resample_object_sha256"
+  "pm_u3_skin_chroma_reference.o:skin_chroma_reference_object_sha256"
+  "pm_u3_skin_morphology.o:skin_morphology_object_sha256"
+  "pm_u3_stroke_raster.o:stroke_raster_object_sha256"
+  "pm_u3_lama_compose.o:lama_compose_object_sha256"
+  "pm_u3_lama_restore_compose.o:lama_restore_compose_object_sha256"
+  "pm_u3_semantic_mask.o:semantic_mask_object_sha256"
+  "pm_u4_warp_build.o:warp_build_object_sha256"
+  "pm_u4_byte_sidecar_cache.o:byte_sidecar_cache_object_sha256"
+  "pm_u4_float_sidecar_cache.o:float_sidecar_cache_object_sha256"
+  "pm_u4_mask_cache.o:mask_cache_object_sha256"
+  "pm_u4_render_geometry.o:render_geometry_object_sha256"
+)
+
 for artifact in \
   "$build_dir/libpm_candidate_bridge.a" \
   "$build_dir/libpm_source_bridge.a" \
@@ -123,6 +271,19 @@ for artifact in \
   "$build_dir/pm_u3_generator_contract"; do
   [[ -f "$artifact" ]] || { echo "missing generated AOT artifact: $artifact" >&2; exit 4; }
 done
+for identity in "${aot_object_identities[@]}"; do
+  artifact="${identity%%:*}"
+  [[ -f "$build_dir/$artifact" ]] || {
+    echo "missing generated AOT artifact: $build_dir/$artifact" >&2
+    exit 4
+  }
+done
+if ! diff -u \
+  <(printf '%s\n' pm_u1_candidate.o "${aot_object_identities[@]%%:*}" | sort) \
+  <(find "$build_dir" -maxdepth 1 -type f -name 'pm_u*.o' -printf '%f\n' | sort); then
+  echo "generated AOT object set differs from the manifest-backed allowlist" >&2
+  exit 4
+fi
 
 bundle="$build_dir/libpm_halide_u1.a"
 mri="$build_dir/pm_halide_u1.mri"
@@ -132,23 +293,12 @@ addlib $build_dir/libpm_candidate_bridge.a
 addlib $build_dir/libpm_source_bridge.a
 addlib $build_dir/libpm_ai_bridge.a
 addlib $build_dir/libpm_u1_candidate.a
-addlib $build_dir/libpm_u3_source_build.a
-addlib $build_dir/libpm_u3_source_mip.a
-addlib $build_dir/libpm_u3_source_analysis.a
-addlib $build_dir/libpm_u3_source_preview.a
-addlib $build_dir/libpm_u3_source_preview_affine.a
-addlib $build_dir/libpm_u3_ai_prepare.a
-addlib $build_dir/libpm_u3_ai_prepare_affine.a
-addlib $build_dir/libpm_u3_ai_finite_copy.a
-addlib $build_dir/libpm_u3_lama_mask_prepare.a
-addlib $build_dir/libpm_u3_ai_argmax.a
-addlib $build_dir/libpm_u3_mask_resample.a
-addlib $build_dir/libpm_u3_skin_chroma_reference.a
-addlib $build_dir/libpm_u3_skin_morphology.a
-addlib $build_dir/libpm_u3_stroke_raster.a
-addlib $build_dir/libpm_u3_lama_compose.a
-addlib $build_dir/libpm_u3_lama_restore_compose.a
-addlib $build_dir/libpm_u3_semantic_mask.a
+EOF
+for identity in "${aot_object_identities[@]}"; do
+  artifact="${identity%%:*}"
+  printf 'addlib %s/lib%s.a\n' "$build_dir" "${artifact%.o}" >>"$mri"
+done
+cat >>"$mri" <<EOF
 addlib $build_dir/libpm_runtime.a
 save
 end
@@ -157,34 +307,70 @@ rm -f "$bundle"
 ar -M <"$mri"
 ranlib "$bundle"
 
+expected_bundle_members=(
+  candidate_bridge.cpp.o
+  source_bridge.cpp.o
+  ai_bridge.cpp.o
+  pm_u1_candidate.o
+  "${aot_object_identities[@]%%:*}"
+  pm_runtime.o
+)
+mapfile -t duplicate_bundle_members < <(ar t "$bundle" | sort | uniq -d)
+if (( ${#duplicate_bundle_members[@]} != 0 )); then
+  printf 'duplicate AOT bundle member: %s\n' "${duplicate_bundle_members[@]}" >&2
+  exit 4
+fi
+if ! diff -u \
+  <(printf '%s\n' "${expected_bundle_members[@]}" | sort) \
+  <(ar t "$bundle" | sort); then
+  echo "AOT bundle member set differs from the manifest-backed allowlist" >&2
+  exit 4
+fi
+
 ptx_bytes="$(wc -c <"$build_dir/pm_u1_candidate.device_code")"
 object_bytes="$(wc -c <"$build_dir/pm_u1_candidate.o")"
-max_ptx="$(awk -F' = ' '$1 == "max_ptx_bytes" {print $2}' "$source_dir/resource-budget.toml")"
-max_object="$(awk -F' = ' '$1 == "max_aot_object_bytes" {print $2}' "$source_dir/resource-budget.toml")"
 (( ptx_bytes <= max_ptx )) || { echo "PTX exceeds resource budget" >&2; exit 4; }
-(( object_bytes <= max_object )) || { echo "AOT object exceeds resource budget" >&2; exit 4; }
+for artifact in pm_u1_candidate.o "${aot_object_identities[@]%%:*}"; do
+  artifact_bytes="$(wc -c <"$build_dir/$artifact")"
+  (( artifact_bytes <= max_object )) || {
+    echo "AOT object $artifact exceeds resource budget: $artifact_bytes > $max_object" >&2
+    exit 4
+  }
+done
 entry_count="$(grep -a -c '\.entry' "$build_dir/pm_u1_candidate.device_code")"
 [[ "$entry_count" == "1" ]] || { echo "expected one CUDA entry point, found $entry_count" >&2; exit 4; }
 launch_call_sites="$(objdump -dr "$build_dir/pm_u1_candidate.o" | grep -c 'halide_cuda_run')"
 [[ "$launch_call_sites" == "1" ]] || { echo "expected one halide_cuda_run call site, found $launch_call_sites" >&2; exit 4; }
 header_buffer_args="$(grep -o 'struct halide_buffer_t \*' "$build_dir/pm_u1_candidate.h" | wc -l)"
 ptx_buffer_args="$(grep -a -c '\.param \.u64 \.ptr' "$build_dir/pm_u1_candidate.device_code")"
-[[ "$header_buffer_args" == "16" && "$ptx_buffer_args" == "16" ]] || {
-  echo "expected 16 generated/device buffer arguments, found header=$header_buffer_args PTX=$ptx_buffer_args" >&2
+[[ "$header_buffer_args" == "$ptx_buffer_args" ]] || {
+  echo "generated header/device buffer argument mismatch: header=$header_buffer_args PTX=$ptx_buffer_args" >&2
+  exit 4
+}
+(( ptx_buffer_args <= max_device_buffers )) || {
+  echo "device buffer arguments exceed resource budget: $ptx_buffer_args > $max_device_buffers" >&2
   exit 4
 }
 if grep -aq '\.shared' "$build_dir/pm_u1_candidate.device_code"; then
   echo "U1 candidate unexpectedly uses static CUDA shared memory; update the parser before changing this contract" >&2
   exit 4
 fi
+sample_offsets="$(awk '$1 == "constexpr" && $2 == "int" && $3 == "kSampleOffsets" {gsub(/;/, "", $5); print $5; exit}' "$source_dir/generator/pm_generators.cpp")"
+color_channels="$(awk '$1 == "constexpr" && $2 == "int" && $3 == "kColorChannels" {gsub(/;/, "", $5); print $5; exit}' "$source_dir/generator/pm_generators.cpp")"
+[[ "$sample_offsets" =~ ^[0-9]+$ && "$color_channels" =~ ^[0-9]+$ ]] || {
+  echo "failed to parse native sample-count declarations" >&2
+  exit 4
+}
+(( sample_offsets * color_channels == samples_per_output )) || {
+  echo "native samples per output differ from resource budget" >&2
+  exit 4
+}
 for declaration in \
-  'constexpr int kSampleOffsets = 32;' \
-  'constexpr int kColorChannels = 3;' \
-  'constexpr int kParameterBranches = 64;' \
+  "constexpr int kParameterBranches = $parameter_branches;" \
   'constexpr int kSampleSpacing = 7;' \
   'constexpr int kWarpRadius = 4;' \
-  'constexpr int kMaximumHalo = 32;' \
-  'constexpr int kInpaintAtlasExtent = 2048;'; do
+  "constexpr int kMaximumHalo = $max_halo_pixels;" \
+  "constexpr int kInpaintAtlasExtent = $inpaint_width;"; do
   grep -Fq "$declaration" "$source_dir/generator/pm_generators.cpp" || {
     echo "generator resource declaration is missing: $declaration" >&2
     exit 4
@@ -207,35 +393,18 @@ if [[ "$expected_candidate" != "pending-u1-build" ]]; then
   [[ "$device_code_sha" == "$expected_device" ]] || { echo "device code identity mismatch" >&2; exit 4; }
 fi
 
-for identity in \
-  "pm_u3_source_build.o:source_build_object_sha256" \
-  "pm_u3_source_mip.o:source_mip_object_sha256" \
-  "pm_u3_source_analysis.o:source_analysis_object_sha256" \
-  "pm_u3_source_preview.o:source_preview_object_sha256" \
-  "pm_u3_source_preview_affine.o:source_preview_affine_object_sha256" \
-  "pm_u3_ai_prepare.o:ai_prepare_object_sha256" \
-  "pm_u3_ai_prepare_affine.o:ai_prepare_affine_object_sha256" \
-  "pm_u3_ai_finite_copy.o:ai_finite_copy_object_sha256" \
-  "pm_u3_lama_mask_prepare.o:lama_mask_prepare_object_sha256" \
-  "pm_u3_ai_argmax.o:ai_argmax_object_sha256" \
-  "pm_u3_mask_resample.o:mask_resample_object_sha256" \
-  "pm_u3_skin_chroma_reference.o:skin_chroma_reference_object_sha256" \
-  "pm_u3_skin_morphology.o:skin_morphology_object_sha256" \
-  "pm_u3_stroke_raster.o:stroke_raster_object_sha256" \
-  "pm_u3_lama_compose.o:lama_compose_object_sha256" \
-  "pm_u3_lama_restore_compose.o:lama_restore_compose_object_sha256" \
-  "pm_u3_semantic_mask.o:semantic_mask_object_sha256"; do
+for identity in "${aot_object_identities[@]}"; do
   artifact="${identity%%:*}"
   key="${identity#*:}"
   expected_identity="$(manifest_value "$key")"
-  if [[ "$expected_identity" != "pending-u3-build" ]]; then
+  if [[ "$expected_identity" != "pending-u3-build" && "$expected_identity" != "pending-u4-build" ]]; then
     verify_hash "$build_dir/$artifact" "$expected_identity"
   fi
 done
 
 cp "$halide_root/share/doc/Halide/LICENSE.txt" "$out_dir/Halide-LICENSE.txt"
 cat >"$out_dir/aot-build-manifest.txt" <<EOF
-schema_version=2
+schema_version=3
 halide_version=$(manifest_value halide_version)
 source_commit=$(manifest_value source_commit)
 archive_sha256=$(manifest_value archive_sha256)
@@ -251,12 +420,22 @@ candidate_object_bytes=$object_bytes
 cuda_entry_points=$entry_count
 cuda_launch_call_sites=$launch_call_sites
 device_buffer_arguments=$ptx_buffer_args
-samples_per_output=96
-parameter_branches=64
-maximum_halo_pixels=32
+maximum_device_buffer_arguments=$max_device_buffers
+samples_per_output=$samples_per_output
+parameter_branches=$parameter_branches
+maximum_halo_pixels=$max_halo_pixels
 static_shared_memory_bytes=0
+maximum_shared_memory_bytes=$max_shared_memory
+maximum_ptx_bytes=$max_ptx
+maximum_aot_object_bytes=$max_object
 EOF
+for identity in "${aot_object_identities[@]}"; do
+  artifact="${identity%%:*}"
+  key="${identity#*:}"
+  printf '%s=%s\n' "$key" "$(sha256sum "$build_dir/$artifact" | awk '{print $1}')" \
+    >>"$out_dir/aot-build-manifest.txt"
+done
 
-printf 'Halide U3 AOT ready: %s\n' "$out_dir"
+printf 'Halide U4 AOT ready: %s\n' "$out_dir"
 printf 'candidate_object_sha256=%s\nruntime_object_sha256=%s\ndevice_code_sha256=%s\n' \
   "$candidate_sha" "$runtime_sha" "$device_code_sha"
