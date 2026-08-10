@@ -2,75 +2,64 @@ import { useState } from "react";
 import { useStore } from "../../store";
 import { HSL_SECTORS } from "../../store/panels";
 
-/** HSL 混色：8 色区切换；色相滑杆带目标色渐变（左/右相邻色区方向）。 */
+const MODES = ["色相", "饱和度", "明亮度"] as const;
+
+/** HSL 混色：模式页签（色相/饱和度/明亮度）× 8 色区滑杆，轨道渐变指示方向。 */
 export function HslPanel() {
-  const [sector, setSector] = useState(0);
+  const [mode, setMode] = useState<0 | 1 | 2>(0);
   const hsl = useStore((s) => s.params.hsl);
   const setHsl = useStore((s) => s.setHsl);
-  const center = HSL_SECTORS[sector].hue;
-  const left = (center - 45 + 360) % 360;
-  const right = (center + 45) % 360;
-  const hueGradient = `linear-gradient(to right, hsl(${left} 85% 55%), hsl(${center} 85% 55%), hsl(${right} 85% 55%))`;
+
+  const gradient = (sector: number): string => {
+    const center = HSL_SECTORS[sector].hue;
+    if (mode === 0) {
+      // 色相：左邻色区 → 本区 → 右邻色区
+      const left = (center - 45 + 360) % 360;
+      const right = (center + 45) % 360;
+      return `linear-gradient(to right, hsl(${left} 85% 55%), hsl(${center} 85% 55%), hsl(${right} 85% 55%))`;
+    }
+    if (mode === 1) {
+      // 饱和度：灰 → 纯色
+      return `linear-gradient(to right, hsl(${center} 0% 55%), hsl(${center} 85% 55%))`;
+    }
+    // 明亮度：暗 → 纯色 → 亮
+    return `linear-gradient(to right, hsl(${center} 60% 12%), hsl(${center} 70% 50%), hsl(${center} 55% 88%))`;
+  };
+
+  const fmt = (v: number) => (v > 0 ? `+${v}` : `${v}`);
 
   return (
     <div>
-      <div className="mb-2 flex gap-1">
-        {HSL_SECTORS.map((s) => (
+      <div className="mb-2 grid grid-cols-3 rounded border border-[var(--hairline)] bg-[var(--panel)] p-0.5 text-center text-[11px]">
+        {MODES.map((m, i) => (
           <button
-            key={s.key}
-            title={s.name}
-            onClick={() => setSector(s.key)}
-            className="h-5 w-5 rounded-full border-2"
-            style={{
-              background: s.color,
-              borderColor: sector === s.key ? "#fff" : "transparent",
-              opacity: sector === s.key ? 1 : 0.65,
-            }}
-          />
+            key={m}
+            onClick={() => setMode(i as 0 | 1 | 2)}
+            className={`rounded py-1 transition ${
+              mode === i
+                ? "bg-[var(--bg)] font-semibold text-[var(--text)] shadow-sm"
+                : "text-[var(--text-2)] hover:text-[var(--text)]"
+            }`}
+          >
+            {m}
+          </button>
         ))}
       </div>
 
-      <label className="grid grid-cols-[64px_1fr_44px] items-center gap-2 py-0.5">
-        <span className="text-xs text-[var(--text-2)]">{HSL_SECTORS[sector].name}·色相</span>
-        <span className="relative block h-4">
-          <span className="absolute inset-x-0 top-[6px] h-1 rounded" style={{ background: hueGradient }} />
+      {HSL_SECTORS.map((s) => (
+        <label key={s.key} className="grid grid-cols-[64px_1fr_44px] items-center gap-2 py-0.5">
+          <span className="text-xs text-[var(--text-2)]">{s.name}</span>
           <input
             type="range"
             min={-100}
             max={100}
             step={1}
-            value={hsl[sector][0]}
-            onChange={(e) => setHsl(sector, 0, parseFloat(e.target.value))}
-            onDoubleClick={() => setHsl(sector, 0, 0)}
-            className="absolute inset-0 w-full bg-transparent"
+            value={hsl[s.key][mode]}
+            onChange={(e) => setHsl(s.key, mode, parseFloat(e.target.value))}
+            onDoubleClick={() => setHsl(s.key, mode, 0)}
+            style={{ background: gradient(s.key) }}
           />
-        </span>
-        <span className="text-right font-mono text-[11px]">{hsl[sector][0]}</span>
-      </label>
-      <div className="grid grid-cols-[64px_1fr_44px] gap-2 pb-0.5 text-[9px] text-[var(--text-3)]">
-        <span />
-        <span className="flex justify-between">
-          <span style={{ color: `hsl(${left} 85% 60%)` }}>← {HSL_SECTORS[(sector + 7) % 8].name}方向</span>
-          <span style={{ color: `hsl(${right} 85% 60%)` }}>{HSL_SECTORS[(sector + 1) % 8].name}方向 →</span>
-        </span>
-        <span />
-      </div>
-
-      {([1, 2] as const).map((ch) => (
-        <label key={ch} className="grid grid-cols-[64px_1fr_44px] items-center gap-2 py-0.5">
-          <span className="text-xs text-[var(--text-2)]">
-            {HSL_SECTORS[sector].name}·{ch === 1 ? "饱和" : "明度"}
-          </span>
-          <input
-            type="range"
-            min={-100}
-            max={100}
-            step={1}
-            value={hsl[sector][ch]}
-            onChange={(e) => setHsl(sector, ch, parseFloat(e.target.value))}
-            onDoubleClick={() => setHsl(sector, ch, 0)}
-          />
-          <span className="text-right font-mono text-[11px]">{hsl[sector][ch]}</span>
+          <span className="text-right font-mono text-[11px]">{fmt(hsl[s.key][mode])}</span>
         </label>
       ))}
     </div>

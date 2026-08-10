@@ -1,19 +1,34 @@
 import { useStore } from "../store";
 import type { RenderParams } from "../types";
 
-/** Collapsible panel section. */
+/** Collapsible panel section. onReset 在头部右侧显示 ↺ 重置按钮（不触发展开/折叠） */
 export function Section({
   title,
   children,
   open = false,
+  onReset,
 }: {
   title: string;
   children: React.ReactNode;
   open?: boolean;
+  onReset?: () => void;
 }) {
   return (
-    <details open={open} className="rounded border border-[var(--hairline)] bg-[var(--bg)] px-2.5 py-1.5">
-      <summary className="cursor-pointer select-none text-xs font-semibold text-[var(--text-2)]">{title}</summary>
+    <details open={open} className="relative rounded border border-[var(--hairline)] bg-[var(--bg)] px-2.5 py-1.5">
+      <summary className="cursor-pointer select-none pr-5 text-xs font-semibold text-[var(--text-2)]">{title}</summary>
+      {onReset ? (
+        <button
+          title="重置本组"
+          onClick={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            onReset();
+          }}
+          className="absolute right-2 top-1.5 text-[13px] leading-none text-[var(--text-3)] transition hover:rotate-[-30deg] hover:text-[var(--text)]"
+        >
+          ↺
+        </button>
+      ) : null}
       <div className="pt-1">{children}</div>
     </details>
   );

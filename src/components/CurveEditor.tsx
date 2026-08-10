@@ -3,13 +3,13 @@ import { useStore } from "../store";
 import type { CurvePoints } from "../types";
 
 const W = 264;
-const H = 160;
+const H = 264; // 曲线编辑区为正方形（输入=横轴，输出=纵轴，等比才不扭曲手感）
 
 const CHANNELS = [
-  { name: "RGB", color: "#E8EAF0" },
-  { name: "R", color: "#FF4040" },
-  { name: "G", color: "#40FF60" },
-  { name: "B", color: "#508CFF" },
+  { name: "RGB", color: "#2f3540" },
+  { name: "R", color: "#d43a3a" },
+  { name: "G", color: "#2ea44f" },
+  { name: "B", color: "#3b6fd4" },
 ];
 
 /** Tone-curve editor: master + per-channel (R/G/B) curves.
@@ -60,9 +60,15 @@ export function CurveEditor() {
     if (hit > 0 && hit < pts.length - 1) setPts(pts.filter((_, i) => i !== hit));
   };
 
-  const histPath = hist
+  // 底纹随通道切换：master 用绿通道（亮度近似），R/G/B 各用本通道数据 + 通道色
+  const histArr = hist ? (channel === 0 ? hist.g : [hist.r, hist.g, hist.b][channel - 1]) : null;
+  const histFill =
+    channel === 0
+      ? "rgba(100,106,120,.18)"
+      : ["", "rgba(212,58,58,.22)", "rgba(46,164,79,.22)", "rgba(59,111,212,.22)"][channel];
+  const histPath = histArr
     ? `M0,${H} ` +
-      hist.g.map((v, i) => `L${((i + 0.5) * W) / hist.g.length},${H - v * (H - 12)}`).join(" ") +
+      histArr.map((v, i) => `L${((i + 0.5) * W) / histArr.length},${H - v * (H - 12)}`).join(" ") +
       ` L${W},${H} Z`
     : "";
 
@@ -74,7 +80,7 @@ export function CurveEditor() {
             key={c.name}
             onClick={() => setChannel(i)}
             className={`rounded px-1.5 py-0.5 text-[10px] font-semibold transition ${
-              i === channel ? "text-[#16181D]" : "text-[var(--text-2)] hover:text-[var(--text)]"
+              i === channel ? "text-white" : "text-[var(--text-2)] hover:text-[var(--text)]"
             }`}
             style={i === channel ? { background: c.color } : undefined}
           >
@@ -85,14 +91,14 @@ export function CurveEditor() {
       <svg
         ref={svgRef}
         viewBox={`0 0 ${W} ${H}`}
-        className="w-full touch-none rounded bg-[#121419]"
+        className="w-full touch-none rounded bg-[#f4f5f7]"
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={() => (dragIdx.current = -1)}
         onDoubleClick={onDoubleClick}
       >
-        {hist && <path d={histPath} fill="rgba(155,161,174,.18)" />}
-        <g stroke="#2B303B" strokeWidth="1">
+        {histArr && <path d={histPath} fill={histFill} />}
+        <g stroke="#d6d9e0" strokeWidth="1">
           {[0.25, 0.5, 0.75].map((t) => (
             <g key={t}>
               <line x1={t * W} y1={0} x2={t * W} y2={H} />
@@ -100,7 +106,7 @@ export function CurveEditor() {
             </g>
           ))}
         </g>
-        <line x1={0} y1={H} x2={W} y2={0} stroke="#3a3f4c" strokeDasharray="4 4" />
+        <line x1={0} y1={H} x2={W} y2={0} stroke="#b9bec8" strokeDasharray="4 4" />
         {/* 非活动通道曲线淡显作参考 */}
         {curves.map((c, i) =>
           i !== channel && JSON.stringify(c) !== JSON.stringify([[0, 0], [1, 1]]) ? (
@@ -122,7 +128,7 @@ export function CurveEditor() {
             cy={(1 - y) * H}
             r={5}
             fill={CHANNELS[channel].color}
-            stroke="#16181D"
+            stroke="#ffffff"
             strokeWidth="1.5"
             style={{ cursor: "grab" }}
           />

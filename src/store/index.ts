@@ -44,12 +44,14 @@ interface State {
   histogram: HistogramData | null;
   /** 曲线面板底纹：未应用曲线的图像直方图（调色生效、曲线跳过） */
   curveUnderlay: HistogramData | null;
+  /** 色阶编辑器底纹：色阶级输入（levels 恒等 + HSL 置零 + 无曲线），不随色阶拖动变化 */
+  levelsUnderlay: HistogramData | null;
   panelWidth: number;
   panelOpen: boolean;
   photos: PhotoItem[];
   currentIndex: number;
   /** 右侧面板：影调调整 | 人像美化（像素蛋糕语义） */
-  rightTab: "develop" | "beauty";
+  rightTab: "develop" | "local" | "beauty";
   ai: AIContext | null;
   /** Backend mutation epoch; delayed analysis events must match before UI publication. */
   regionRevision: number;
@@ -58,6 +60,12 @@ interface State {
   /** 稳定身份目标（InstanceId UUID）；null = 仅 legacy index 语义 */
   activeInstanceId: string | null;
   inpaintEnabled: boolean;
+  /** 白平衡吸管待取色状态 */
+  wbPicker: boolean;
+  /** 色彩编辑器吸管待取色状态 */
+  cePicker: boolean;
+  /** 自动白平衡请求计数（App 监听并执行整帧分析） */
+  autoWbTick: number;
   inpaintRadius: number;
   inpaintMode: "add" | "erase";
   inpaintStrokes: InpaintStroke[];
@@ -76,6 +84,12 @@ interface State {
   setPanelWidth: (w: number) => void;
   togglePanel: () => void;
   setParam: <K extends keyof RenderParams>(k: K, v: RenderParams[K]) => void;
+  /** 原子更新一组相关参数，只产生一条撤销记录。 */
+  setParams: (values: Partial<RenderParams>, label: string) => void;
+  /** 批量重置参数为默认值（单条撤销记录；数组值深拷贝） */
+  resetParams: (keys: (keyof RenderParams)[]) => void;
+  /** 重置四通道曲线（单条撤销记录） */
+  resetCurves: () => void;
   setHsl: (sector: number, channel: number, v: number) => void;
   setCurvePoints: (channel: number, p: CurvePoints) => void;
   setActiveCurveChannel: (c: number) => void;
@@ -84,6 +98,7 @@ interface State {
   setPerf: (fps: number, frameMs: number) => void;
   setHistogram: (h: HistogramData | null) => void;
   setCurveUnderlay: (h: HistogramData | null) => void;
+  setLevelsUnderlay: (h: HistogramData | null) => void;
   resetAll: () => void;
 
   setPhotos: (p: PhotoItem[]) => void;
@@ -96,7 +111,7 @@ interface State {
   setPhotoSwitcher: (fn: ((index: number) => Promise<void>) | null) => void;
   setView: (v: "home" | "editor") => void;
   setProject: (path: string | null, name: string) => void;
-  setRightTab: (t: "develop" | "beauty") => void;
+  setRightTab: (t: "develop" | "local" | "beauty") => void;
   setAI: (ai: AIContext | null) => void;
   /** 后端 select/open 原子恢复：ai + 稳定 target + legacy index 一次性落库。 */
   loadAIState: (ai: AIContext | null, target: string | null, legacyIndex: number) => void;
@@ -107,6 +122,18 @@ interface State {
   beginRegionMutation: () => number;
   setActiveFace: (i: number) => void;
   setInpaintEnabled: (enabled: boolean) => void;
+  setWbPicker: (v: boolean) => void;
+  setCePicker: (v: boolean) => void;
+  /** 色彩编辑器取色（单条撤销记录）：写入第一个空槽（无空槽覆盖当前槽），返回槽位 */
+  pickColorEditor: (h: number, s: number, l: number) => number;
+  /** 设置选区字段（field = 0..11） */
+  setCeSelection: (slot: number, field: number, v: number) => void;
+  /** 删除选区（清零整槽） */
+  deleteCeSelection: (slot: number) => void;
+  /** 当前编辑的选区槽（UI 状态，不入工程） */
+  ceSelected: number;
+  setCeSelected: (i: number) => void;
+  requestAutoWb: () => void;
   setInpaintRadius: (radius: number) => void;
   setInpaintMode: (mode: "add" | "erase") => void;
   addInpaintStroke: (stroke: InpaintStroke) => void;
@@ -203,6 +230,7 @@ export const useStore = create<State>((set, get) => {
     frameMs: 0,
     histogram: null,
     curveUnderlay: null,
+    levelsUnderlay: null,
     panelWidth: 320,
     panelOpen: true,
     photos: [],
@@ -213,6 +241,9 @@ export const useStore = create<State>((set, get) => {
     activeFace: -1,
     activeInstanceId: null,
     inpaintEnabled: false,
+    wbPicker: false,
+    cePicker: false,
+    autoWbTick: 0,
     inpaintRadius: 24,
     inpaintMode: "add",
     inpaintStrokes: [],
@@ -232,6 +263,28 @@ export const useStore = create<State>((set, get) => {
     setParam: (k, v) => {
       record(String(k));
       set((s) => ({ params: { ...s.params, [k]: v } }));
+    },
+    setParams: (values, label) => {
+      record(label);
+      set((s) => ({ params: { ...s.params, ...values } }));
+    },
+    resetParams: (keys) => {
+      record(`reset:${String(keys[0])}${keys.length > 1 ? "+" : ""}`);
+      const d = defaultParams();
+      set((s) => {
+        const next = { ...s.params };
+        for (const k of keys) {
+          const dv = d[k];
+          (next as Record<string, unknown>)[k] = Array.isArray(dv)
+            ? JSON.parse(JSON.stringify(dv))
+            : dv;
+        }
+        return { params: next };
+      });
+    },
+    resetCurves: () => {
+      record("resetCurves");
+      set({ curves: linearCurves() });
     },
     setHsl: (sector, channel, v) => {
       record(`hsl${sector}.${channel}`);
@@ -261,6 +314,7 @@ export const useStore = create<State>((set, get) => {
     setPerf: (fps, frameMs) => set({ fps, frameMs }),
     setHistogram: (histogram) => set({ histogram }),
     setCurveUnderlay: (curveUnderlay) => set({ curveUnderlay }),
+    setLevelsUnderlay: (levelsUnderlay) => set({ levelsUnderlay }),
     resetAll: () =>
       set({
         params: defaultParams(),
@@ -333,6 +387,40 @@ export const useStore = create<State>((set, get) => {
         return { activeFace: i, activeInstanceId: faceInstanceIdAt(s.ai, i) };
       }),
     setInpaintEnabled: (inpaintEnabled) => set({ inpaintEnabled, inpaintError: "" }),
+    setWbPicker: (wbPicker) => set({ wbPicker }),
+    setCePicker: (cePicker) => set({ cePicker }),
+    pickColorEditor: (h, s, l) => {
+      record("cePick");
+      const st = get();
+      let slot = st.params.ceSelections.findIndex((row) => row[0] < 0.5);
+      if (slot < 0) slot = st.ceSelected;
+      set((cur) => {
+        const ceSelections = cur.params.ceSelections.map((row) => [...row]);
+        // [active, hue, sat, light, hueWidth, hueSmooth, lightWidth, lightSmooth, shifts…, uniform]
+        ceSelections[slot] = [1, Math.round(h), Math.round(s), Math.round(l), 30, 50, 25, 50, 0, 0, 0, 0];
+        return { params: { ...cur.params, ceSelections }, ceSelected: slot };
+      });
+      return slot;
+    },
+    setCeSelection: (slot, field, v) => {
+      record(`ceSel${slot}.${field}`);
+      set((cur) => {
+        const ceSelections = cur.params.ceSelections.map((row) => [...row]);
+        ceSelections[slot][field] = v;
+        return { params: { ...cur.params, ceSelections } };
+      });
+    },
+    deleteCeSelection: (slot) => {
+      record("ceDelete");
+      set((cur) => {
+        const ceSelections = cur.params.ceSelections.map((row) => [...row]);
+        ceSelections[slot] = new Array(12).fill(0);
+        return { params: { ...cur.params, ceSelections } };
+      });
+    },
+    ceSelected: 0,
+    setCeSelected: (ceSelected) => set({ ceSelected }),
+    requestAutoWb: () => set((s) => ({ autoWbTick: s.autoWbTick + 1 })),
     setInpaintRadius: (inpaintRadius) =>
       set({ inpaintRadius: Math.min(256, Math.max(1, inpaintRadius)) }),
     setInpaintMode: (inpaintMode) => set({ inpaintMode }),

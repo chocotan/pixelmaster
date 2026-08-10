@@ -193,14 +193,101 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
 }
 "#;
 
+/// Source-relative coarse dark channel. R stores normalized dark ratio and G stores
+/// source linear luma for the edge-aware refinement and full-resolution upsampling.
+pub const DEHAZE_COARSE: &str = r#"
+struct Meta {
+    ambient_linear: vec3f,
+    source_linear: f32,
+};
+@group(0) @binding(0) var source_tex: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> config: Meta;
+@group(0) @binding(2) var output_tex: texture_storage_2d<rgba16float, write>;
+const LUMA: vec3f = vec3f(0.2126, 0.7152, 0.0722);
+
+fn srgb_decode_ch(c_in: f32) -> f32 {
+    let c = max(c_in, 0.0);
+    if (c <= 0.04045) { return c / 12.92; }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn source_linear_at(p: vec2i, dims: vec2i) -> vec3f {
+    let sample = textureLoad(source_tex, clamp(p, vec2i(0), dims - vec2i(1)), 0).rgb;
+    if (config.source_linear > 0.5) { return max(sample, vec3f(0.0)); }
+    return vec3f(srgb_decode_ch(sample.r), srgb_decode_ch(sample.g), srgb_decode_ch(sample.b));
+}
+
+@compute @workgroup_size(8, 8)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let udims = textureDimensions(output_tex);
+    if (gid.x >= udims.x || gid.y >= udims.y) { return; }
+    let dims = vec2i(udims);
+    let center = vec2i(gid.xy);
+    let center_linear = source_linear_at(center, dims);
+    let guide_luma = dot(center_linear, LUMA);
+    var dark = min(
+        center_linear.r / max(config.ambient_linear.r, 1e-4),
+        min(
+            center_linear.g / max(config.ambient_linear.g, 1e-4),
+            center_linear.b / max(config.ambient_linear.b, 1e-4),
+        ),
+    );
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let sample = source_linear_at(center + vec2i(ox, oy), dims);
+            if (abs(dot(sample, LUMA) - guide_luma) > 0.08) { continue; }
+            let normalized = sample / max(config.ambient_linear, vec3f(1e-4));
+            dark = min(dark, min(normalized.r, min(normalized.g, normalized.b)));
+        }
+    }
+    textureStore(output_tex, center, vec4f(clamp(dark, 0.0, 1.0), guide_luma, 0.0, 1.0));
+}
+"#;
+
+/// Edge-aware coarse refinement. This is the reduced-resolution counterpart of
+/// darktable/RawTherapee guided transmission smoothing, implemented as a bounded
+/// 13-tap joint bilateral filter to keep source-load cost predictable.
+pub const DEHAZE_REFINE: &str = r#"
+@group(0) @binding(0) var raw_tex: texture_2d<f32>;
+@group(0) @binding(1) var output_tex: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8)
+fn cs_main(@builtin(global_invocation_id) gid: vec3u) {
+    let udims = textureDimensions(output_tex);
+    if (gid.x >= udims.x || gid.y >= udims.y) { return; }
+    let dims = vec2i(udims);
+    let center_coord = vec2i(gid.xy);
+    let center = textureLoad(raw_tex, center_coord, 0);
+    var weighted_dark = 0.0;
+    var weight_sum = 0.0;
+    for (var oy = -2; oy <= 2; oy = oy + 1) {
+        for (var ox = -2; ox <= 2; ox = ox + 1) {
+            if (abs(ox) + abs(oy) > 2) { continue; }
+            let coord = clamp(center_coord + vec2i(ox, oy), vec2i(0), dims - vec2i(1));
+            let sample = textureLoad(raw_tex, coord, 0);
+            let distance2 = f32(ox * ox + oy * oy);
+            let guide_delta = sample.g - center.g;
+            let spatial = exp(-distance2 / (2.0 * 1.15 * 1.15));
+            let range = exp(-(guide_delta * guide_delta) / (2.0 * 0.08 * 0.08));
+            let weight = spatial * range;
+            weighted_dark += sample.r * weight;
+            weight_sum += weight;
+        }
+    }
+    textureStore(
+        output_tex,
+        center_coord,
+        vec4f(weighted_dark / max(weight_sum, 1e-5), center.g, 0.0, 1.0),
+    );
+}
+"#;
+
 /// Full grading pass:
-///   UV transform (distortion/keystone/rotate/zoom) -> chromatic aberration ->
-///   NR prefilter (mip+1 blur) -> exposure -> WB (Kelvin for RAW / relative for raster) ->
-///   4-zone tone (highlights/shadows/whites/blacks, overlapping masks) ->
-///   contrast -> vibrance -> saturation -> levels -> HSL -> curve LUT ->
-///   sharpen (unsharp via mip+1) -> vignette -> grain.
+///   source encoding boundary -> portrait/inpaint suite -> linear exposure/WB/calibration ->
+///   shared monotone luma-preserving tone -> levels -> HSL -> curve LUT -> detail output.
 ///
-/// Operates in display (gamma) space.
+/// Raster sources arrive as display sRGB. Linear RAW sources are encoded exactly once after
+/// sampling so the existing portrait and inpaint contracts remain display-referred.
 pub const ADJUST: &str = r#"
 struct Params {
     b0: vec4f, // exposure, contrast, saturation, vibrance
@@ -219,6 +306,25 @@ struct Params {
     b9: vec4f,  // nose_size, mouth_size, mouth_width, warp_enabled
     b10: vec4f, // face_bright, face_skin_uniform, body_skin_uniform, body_mask_mode
     hsl: array<vec4f, 8>, // per hue sector: x=hue shift, y=saturation, z=luminance
+    lv_in_b: vec4f,  // per-channel levels: input black (rgb)
+    lv_in_w: vec4f,  // input white
+    lv_gamma: vec4f, // mid gamma
+    lv_out_b: vec4f, // output black
+    lv_out_w: vec4f, // output white
+    b11: vec4f, // brightness, texture, clarity, dehaze
+    ce: array<vec4f, 12>, // 4 个选区 × 3 vec4：[active,hue,sat,light] [hueW,hueS,lightW,lightS] [shiftH,shiftS,shiftL,uniform]
+    ce_mask: vec4f, // show_mask, -, -, -
+    b16: vec4f, // cg_sh_h, cg_sh_s, cg_sh_l, cg_mid_h
+    b17: vec4f, // cg_mid_s, cg_mid_l, cg_hi_h, cg_hi_s
+    b18: vec4f, // cg_hi_l, cg_blend, cg_balance, preview_detail_scale
+    b19: vec4f, // sharpen_radius, sharpen_detail, color_noise, source_linear
+    b20: vec4f, // 校准矩阵行 0 (rgb)，w = 启用标志
+    b21: vec4f, // 校准矩阵行 1
+    b22: vec4f, // 校准矩阵行 2
+    b23: vec4f, // lt_mask(0/1/2), lt_exposure, lt_contrast, lt_brightness
+    b24: vec4f, // lt_highlights, lt_shadows, lt_whites, lt_blacks
+    b25: vec4f, // lt_texture, lt_clarity, lt_dehaze, lt_vibrance
+    b26: vec4f, // lt_saturation, ambient.r, ambient.g, ambient.b
 };
 @group(0) @binding(0) var src_tex: texture_2d<f32>;
 @group(0) @binding(1) var src_sampler: sampler;
@@ -239,6 +345,7 @@ struct FaceData {
 };
 @group(0) @binding(6) var<storage, read> faces: array<FaceData, 8>;
 @group(0) @binding(7) var mask_tex: texture_2d<f32>; // semantic mask (R=skin G=teeth B=eyes A=lips/hair)
+@group(0) @binding(8) var dehaze_tex: texture_2d<f32>; // cached source-relative refined dark ratio + guide luma
 @group(0) @binding(9) var body_mask_tex: texture_2d<f32>; // legacy union in R or four person slots in RGBA
 @group(0) @binding(10) var warp_field_tex: texture_2d<f32>; // cached source-uv offset, confidence, valid
 struct InpaintPatchData {
@@ -264,10 +371,9 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 
 const LUMA: vec3f = vec3f(0.2126, 0.7152, 0.0722);
 
-// Kelvin -> white-point RGB (linear sRGB), normalized to G=1.
-// Blackbody locus (Krystek polynomials) below 4000K, CIE D-illuminant
-// daylight locus above (polynomials per RawTherapee colortemp.cc).
-fn kelvin2rgb(k_in: f32) -> vec3f {
+// Kelvin -> xy 白点色度（Kim et al. 三次样条 / RawTherapee colortemp.cc）。
+// <4000K 普朗克轨迹，>=4000K CIE D 日光轨迹。
+fn kelvin2xy(k_in: f32) -> vec2f {
     let k = clamp(k_in, 1667.0, 25000.0);
     var x: f32; var y: f32;
     if (k < 4000.0) {
@@ -281,14 +387,30 @@ fn kelvin2rgb(k_in: f32) -> vec3f {
         }
         y = -3.0 * x*x + 2.87 * x - 0.275;
     }
-    let X = x / y;
-    let Z = (1.0 - x - y) / y;
-    // XYZ -> linear sRGB (D65 matrix)
-    let r =  3.2404542 * X - 1.5371385 - 0.4985314 * Z;
-    let g = -0.9692660 * X + 1.8760108 + 0.0415560 * Z;
-    let b =  0.0556434 * X - 0.2040259 + 1.0572252 * Z;
-    return vec3f(r, g, b) / g;
+    return vec2f(x, y);
 }
+
+// Bradford CAT 矩阵（WGSL mat3x3f 为列主序构造）
+const BRADFORD_M = mat3x3f(
+    vec3f(0.8951, -0.7502, 0.0389),
+    vec3f(0.2664, 1.7135, -0.0685),
+    vec3f(-0.1614, 0.0367, 1.0296),
+);
+const BRADFORD_MI = mat3x3f(
+    vec3f(0.9869929, 0.4323053, -0.0085287),
+    vec3f(-0.1470543, 0.5183603, 0.0400428),
+    vec3f(0.1599627, 0.0492912, 0.9684867),
+);
+const SRGB2XYZ = mat3x3f(
+    vec3f(0.4124564, 0.2126729, 0.0193339),
+    vec3f(0.3575761, 0.7151522, 0.1191920),
+    vec3f(0.1804375, 0.0721750, 0.9503041),
+);
+const XYZ2SRGB = mat3x3f(
+    vec3f(3.2404542, -0.9692660, 0.0556434),
+    vec3f(-1.5371385, 1.8760108, -0.2040259),
+    vec3f(-0.4985314, 0.0415560, 1.0572252),
+);
 
 fn transform_uv(uv: vec2f) -> vec2f {
     var p = uv - vec2f(0.5);
@@ -362,8 +484,279 @@ fn hsl2rgb(hsl: vec3f) -> vec3f {
     );
 }
 
+fn srgb_decode_ch(c_in: f32) -> f32 {
+    let c = max(c_in, 0.0);
+    if (c <= 0.04045) { return c / 12.92; }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_encode_ch(c_in: f32) -> f32 {
+    let c = max(c_in, 0.0);
+    if (c <= 0.0031308) { return 12.92 * c; }
+    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+}
+
+fn srgb_decode3(c: vec3f) -> vec3f {
+    return vec3f(srgb_decode_ch(c.r), srgb_decode_ch(c.g), srgb_decode_ch(c.b));
+}
+
+fn srgb_encode3(c: vec3f) -> vec3f {
+    return vec3f(srgb_encode_ch(c.r), srgb_encode_ch(c.g), srgb_encode_ch(c.b));
+}
+
+fn apply_luma_target(c: vec3f, y_new: f32) -> vec3f {
+    let y = dot(c, LUMA);
+    if (y <= 1e-5) { return vec3f(max(y_new, 0.0)); }
+    return c * clamp(y_new / y, 0.0, 64.0);
+}
+
+fn highlight_shoulder_y(y: f32) -> f32 {
+    if (y <= 1.0) { return y; }
+    return 1.0 + log2(max(y, 1.0)) * 0.35;
+}
+
+fn exposure_linear(c_display: vec3f, exposure: f32) -> vec3f {
+    var out = srgb_decode3(c_display) * exp2(exposure);
+    let y = dot(out, LUMA);
+    if (y > 1.0) { out = apply_luma_target(out, highlight_shoulder_y(y)); }
+    return out;
+}
+
+fn global_linear_color(c_display: vec3f) -> vec3f {
+    var out = exposure_linear(c_display, params.b0.x);
+    let tint = params.b2.z / 100.0;
+    let reference_kelvin = select(5250.0, 6500.0, params.b19.w > 0.5);
+    var source_kelvin = reference_kelvin;
+    if (params.b2.x > 0.0) {
+        source_kelvin = params.b2.x;
+    } else if (abs(params.b2.y) > 0.001) {
+        source_kelvin = 1000000.0
+            / (1000000.0 / reference_kelvin - 80.0 * params.b2.y / 100.0);
+    }
+    if (abs(source_kelvin - reference_kelvin) > 0.01 || abs(tint) > 0.001) {
+        var source_xy = kelvin2xy(source_kelvin);
+        source_xy.x -= tint * 0.02;
+        source_xy.y += tint * 0.05;
+        let destination_xy = kelvin2xy(reference_kelvin);
+        let source_white = vec3f(
+            source_xy.x / source_xy.y,
+            1.0,
+            (1.0 - source_xy.x - source_xy.y) / source_xy.y,
+        );
+        let destination_white = vec3f(
+            destination_xy.x / destination_xy.y,
+            1.0,
+            (1.0 - destination_xy.x - destination_xy.y) / destination_xy.y,
+        );
+        let ratio = (BRADFORD_M * destination_white) / (BRADFORD_M * source_white);
+        let xyz = SRGB2XYZ * out;
+        out = XYZ2SRGB * (BRADFORD_MI * ((BRADFORD_M * xyz) * ratio));
+        out = max(out, vec3f(0.0));
+    }
+    if (params.b20.w > 0.5) {
+        out = vec3f(
+            dot(params.b20.xyz, out),
+            dot(params.b21.xyz, out),
+            dot(params.b22.xyz, out),
+        );
+        out = max(out, vec3f(0.0));
+    }
+    return out;
+}
+
+fn monotone_tangent(left: f32, right: f32) -> f32 {
+    if (left <= 0.0 || right <= 0.0) { return 0.0; }
+    return 2.0 * left * right / (left + right);
+}
+
+fn monotone_segment(
+    x: f32,
+    x0: f32,
+    x1: f32,
+    y0: f32,
+    y1: f32,
+    m0: f32,
+    m1: f32,
+) -> f32 {
+    let width = x1 - x0;
+    let t = clamp((x - x0) / width, 0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    return (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+        + (t3 - 2.0 * t2 + t) * width * m0
+        + (-2.0 * t3 + 3.0 * t2) * y1
+        + (t3 - t2) * width * m1;
+}
+
+// Five display-luma knots with non-negative secants and harmonic-mean tangents.
+// The construction is monotone for every slider combination, including ±100 extremes.
+fn four_zone_y(y_in: f32, zones: vec4f) -> f32 {
+    let z = zones / 100.0; // highlights, shadows, whites, blacks
+    var y0 = max(0.0, z.w * 0.04);
+    var y1 = max(y0 + 0.002, 0.18 + z.w * 0.10 + z.y * 0.10);
+    var y2 = max(y1 + 0.002, 0.50 + z.y * 0.04 + z.x * 0.04);
+    var y3 = max(y2 + 0.002, 0.82 + z.x * 0.10 + z.z * 0.10);
+    var y4 = max(y3 + 0.002, 1.00 + z.z * 0.04);
+
+    let d0 = (y1 - y0) / 0.18;
+    let d1 = (y2 - y1) / 0.32;
+    let d2 = (y3 - y2) / 0.32;
+    let d3 = (y4 - y3) / 0.18;
+    let m1 = monotone_tangent(d0, d1);
+    let m2 = monotone_tangent(d1, d2);
+    let m3 = monotone_tangent(d2, d3);
+    let y = max(y_in, 0.0);
+    if (y < 0.18) { return monotone_segment(y, 0.0, 0.18, y0, y1, d0, m1); }
+    if (y < 0.50) { return monotone_segment(y, 0.18, 0.50, y1, y2, m1, m2); }
+    if (y < 0.82) { return monotone_segment(y, 0.50, 0.82, y2, y3, m2, m3); }
+    if (y <= 1.0) { return monotone_segment(y, 0.82, 1.0, y3, y4, m3, d3); }
+    return y4 + (y - 1.0) * d3;
+}
+
+fn detail_shape(detail: f32, edge_reference: f32) -> f32 {
+    let damp = 1.0 / (1.0 + edge_reference * 6.0);
+    return detail / (1.0 + abs(detail) * 3.0) * damp;
+}
+
+// Joint-bilateral upsampling of the cached source-relative refined dark map.
+fn dehaze_dark_ratio(uv: vec2f, full_guide_luma: f32) -> f32 {
+    let dimensions = vec2f(textureDimensions(dehaze_tex, 0));
+    let texel = 1.0 / max(dimensions, vec2f(1.0));
+    let offsets = array<vec2f, 5>(
+        vec2f(0.0),
+        vec2f(1.0, 0.0),
+        vec2f(-1.0, 0.0),
+        vec2f(0.0, 1.0),
+        vec2f(0.0, -1.0),
+    );
+    var weighted_dark = 0.0;
+    var weight_sum = 0.0;
+    for (var index = 0u; index < 5u; index = index + 1u) {
+        let sample_uv = clamp(uv + offsets[index] * texel, vec2f(0.0), vec2f(1.0));
+        let sample = textureSampleLevel(dehaze_tex, src_sampler, sample_uv, 0.0);
+        let guide_delta = sample.g - full_guide_luma;
+        let spatial = select(0.72, 1.0, index == 0u);
+        let range = exp(-(guide_delta * guide_delta) / (2.0 * 0.06 * 0.06));
+        let weight = spatial * range;
+        weighted_dark += sample.r * weight;
+        weight_sum += weight;
+    }
+    return clamp(weighted_dark / max(weight_sum, 1e-5), 0.0, 1.0);
+}
+
+struct ToneArgs {
+    contrast: f32,
+    brightness: f32,
+    zones: vec4f,
+    texture: f32,
+    clarity: f32,
+    dehaze: f32,
+    vibrance: f32,
+    saturation: f32,
+};
+
+fn apply_vibrance_saturation(c_in: vec3f, vibrance: f32, saturation: f32, dehaze: f32) -> vec3f {
+    var out = c_in;
+    let y = dot(out, LUMA);
+    let chroma = out - vec3f(y);
+    let delta = clamp(length(chroma), 0.0, 1.0);
+    let vib = vibrance / 100.0 / 1.4;
+    let vib_gain = select(vib * (1.0 - pow(delta, abs(vib))), 0.0, abs(vib) < 1e-6);
+    out = vec3f(y) + chroma * max(1.0 + vib_gain + dehaze / 100.0 * 0.25, 0.0);
+
+    let sat = clamp(saturation / 100.0, -1.0, 1.0);
+    let y2 = dot(out, LUMA);
+    if (sat < 0.0) {
+        return mix(out, vec3f(y2), -sat);
+    }
+    return vec3f(y2) + (out - vec3f(y2)) * (1.0 + sat);
+}
+
+fn apply_tone_after_exposure(
+    c_in: vec3f,
+    source: vec3f,
+    blur: vec3f,
+    blur2: vec3f,
+    uv: vec2f,
+    ambient_display: vec3f,
+    detail_scale: f32,
+    args: ToneArgs,
+) -> vec3f {
+    var out = c_in;
+    let dehaze = args.dehaze / 100.0;
+    if (abs(dehaze) > 0.001) {
+        let ambient = clamp(ambient_display, vec3f(0.05), vec3f(1.0));
+        let full_guide_luma = dot(srgb_decode3(clamp(source, vec3f(0.0), vec3f(1.0))), LUMA);
+        let dark = dehaze_dark_ratio(uv, full_guide_luma);
+        // RawTherapee maps strength linearly to a maximum DCP omega of 0.9.
+        let omega = 0.9 * abs(dehaze);
+        let input_linear = srgb_decode3(clamp(out, vec3f(0.0), vec3f(1.0)));
+        let ambient_linear = srgb_decode3(ambient);
+        var transmission = clamp(1.0 - omega * dark, 0.1, 1.0);
+        var recovered: vec3f;
+        if (dehaze > 0.0) {
+            // RT's `tl` bound prevents the inverse haze equation from creating
+            // negative channels without imposing an arbitrary high fixed floor.
+            let normalized = input_linear / max(ambient_linear, vec3f(1e-4));
+            let nonnegative_floor = 1.001 - min(normalized.r, min(normalized.g, normalized.b));
+            transmission = max(transmission, clamp(nonnegative_floor, 0.1, 1.0));
+            recovered = (input_linear - ambient_linear * (1.0 - transmission)) / transmission;
+        } else {
+            recovered = input_linear * transmission + ambient_linear * (1.0 - transmission);
+        }
+        out = srgb_encode3(max(recovered, vec3f(0.0)));
+    }
+    var y = dot(out, LUMA);
+    out = apply_luma_target(out, four_zone_y(y, args.zones));
+
+    let bright = args.brightness / 100.0;
+    if (abs(bright) > 0.001) {
+        let exponent = select(1.0 - bright, 1.0 / (1.0 + bright), bright >= 0.0);
+        y = dot(out, LUMA);
+        out = apply_luma_target(out, pow(max(y, 0.0), exponent));
+    }
+
+    let contrast_exponent = 1.0 + args.contrast / 100.0 * 0.45;
+    y = dot(out, LUMA);
+    // Exact IEC 61966-2-1 encoding of scene-linear 18% middle grey.
+    const CONTRAST_PIVOT: f32 = 0.46135613;
+    var contrast_y = pow(max(y, 1e-6) / CONTRAST_PIVOT, contrast_exponent) * CONTRAST_PIVOT;
+    if (contrast_exponent > 1.0) { contrast_y = highlight_shoulder_y(contrast_y); }
+    out = apply_luma_target(out, contrast_y);
+
+    let texture_amount = args.texture / 100.0;
+    if (abs(texture_amount) > 0.001) {
+        let fine = dot(source, LUMA) - dot(blur, LUMA);
+        let medium = dot(blur, LUMA) - dot(blur2, LUMA);
+        let shaped = detail_shape(fine * 0.9 + medium * 0.6, abs(medium));
+        out += vec3f(shaped * texture_amount * 1.35 * detail_scale);
+    }
+    let clarity_amount = args.clarity / 100.0;
+    if (abs(clarity_amount) > 0.001) {
+        let medium = dot(source, LUMA) - dot(blur2, LUMA);
+        let mid_weight = max(1.0 - abs(dot(out, LUMA) * 2.0 - 1.0), 0.0);
+        out += vec3f(
+            detail_shape(medium, abs(medium)) * clarity_amount * 0.75 * mid_weight * detail_scale,
+        );
+    }
+    return apply_vibrance_saturation(out, args.vibrance, args.saturation, args.dehaze);
+}
+
 fn hash12(p: vec2f) -> f32 {
     return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+}
+
+fn value_noise(p: vec2f) -> f32 {
+    let cell = floor(p);
+    var fraction = fract(p);
+    fraction = fraction * fraction * (vec2f(3.0) - 2.0 * fraction);
+    let top = mix(hash12(cell), hash12(cell + vec2f(1.0, 0.0)), fraction.x);
+    let bottom = mix(
+        hash12(cell + vec2f(0.0, 1.0)),
+        hash12(cell + vec2f(1.0, 1.0)),
+        fraction.x,
+    );
+    return mix(top, bottom, fraction.y);
 }
 
 fn skin_color_gate(c: vec3f) -> f32 {
@@ -388,7 +781,8 @@ fn bilateral_skin(uv: vec2f, center: vec3f, face_w: f32) -> vec3f {
             if (abs(ox) + abs(oy) > 2) { continue; }
             let po = vec2f(f32(ox), f32(oy));
             let suv = clamp(uv + po * step_uv, vec2f(0.0), vec2f(1.0));
-            let sample_c = textureSampleLevel(src_tex, src_sampler, suv, 0.0).rgb;
+            var sample_c = textureSampleLevel(src_tex, src_sampler, suv, 0.0).rgb;
+            if (params.b19.w > 0.5) { sample_c = srgb_encode3(sample_c); }
             let delta = sample_c - center;
             let dy = dot(delta, LUMA);
             let chroma_delta = delta - vec3f(dy);
@@ -465,19 +859,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         textureSample(src_tex, src_sampler, uv).g,
         textureSample(src_tex, src_sampler, uv - ca_off).b,
     );
-    let blur_c = textureSample(blur_tex, src_sampler, uv).rgb;
+    var blur_c = textureSample(blur_tex, src_sampler, uv).rgb;
+    var blur2_c = textureSample(blur2_tex, src_sampler, uv).rgb;
+    if (params.b19.w > 0.5) {
+        src_c = srgb_encode3(src_c);
+        blur_c = srgb_encode3(blur_c);
+        blur2_c = srgb_encode3(blur2_c);
+    }
 
-    // noise reduction: prefilter toward blur (before tone ops)
-    let nr = clamp(params.b4.y / 100.0, 0.0, 1.0) * 0.7;
-    let source_detail = src_c - blur_c;
-    src_c = mix(src_c, blur_c, nr);
+    // noise reduction: 多尺度预滤波（强度越大参考越粗的 mip 层——2x box 只去最高频噪，
+    // 压不住中频噪点；darktable denoise 类模块均为多尺度）
+    let nr = clamp(params.b4.y / 100.0, 0.0, 1.0);
+    let nr_target = mix(blur_c, blur2_c, nr);
+    src_c = mix(src_c, nr_target, nr * 0.85);
+    // 减少杂色（LR color NR）：色度替换为 mip+2 模糊层色度，亮度细节保留
+    let cnr = clamp(params.b19.z / 100.0, 0.0, 1.0);
+    if (cnr > 0.001) {
+        let lum_s = dot(src_c, LUMA);
+        let lum_b2 = dot(blur2_c, LUMA);
+        src_c = mix(src_c, vec3f(lum_s) + (blur2_c - vec3f(lum_b2)), cnr);
+    }
     // LaMa assets are source-coordinate overlays and therefore follow the same
     // inverse warp as the source. Composite before all color/tone adjustments.
     // Original-source unsharp detail is suppressed by repair alpha so removed
     // objects and blemishes cannot be reintroduced later in the pipeline.
     let inpainted = apply_inpaint(uv, src_c);
     src_c = inpainted.rgb;
-    let detail_keep = source_detail * (1.0 - inpainted.a);
 
     var c = src_c;
 
@@ -711,47 +1118,74 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
         }
     }
 
-    // exposure
-    c = c * exp2(params.b0.x);
+    // Transform the pixel and atmospheric light through the same exposure/WB/calibration domain.
+    // RAW uses LibRaw's fixed D65 daylight reference; raster retains the 5250K relative center.
+    c = global_linear_color(c);
+    let global_ambient = srgb_encode3(global_linear_color(clamp(params.b26.yzw, vec3f(0.0), vec3f(1.0))));
+    c = srgb_encode3(c);
 
-    // white balance: Kelvin (RAW, editing semantics — lower K = bluer,
-    // i.e. divide by the blackbody color, 5250K neutral) or relative (raster)
-    if (params.b2.x > 0.0) {
-        let krgb = kelvin2rgb(5250.0) / kelvin2rgb(params.b2.x);
-        c = c * krgb;
-        // tint: + = magenta (r+b up / g down), - = green（Lightroom 语义）
-        let m = params.b2.z / 100.0;
-        c = c * vec3f(1.0 + 0.025 * m, 1.0 - 0.05 * m, 1.0 + 0.025 * m);
-    } else {
-        let t = params.b2.y / 100.0;
-        let m = params.b2.z / 100.0;
-        c = c * vec3f(1.0 + 0.1 * t + 0.025 * m, 1.0 - 0.05 * m, 1.0 - 0.1 * t + 0.025 * m);
+    let global_tone = ToneArgs(
+        params.b0.y,
+        params.b11.x,
+        params.b1,
+        params.b11.y,
+        params.b11.z,
+        params.b11.w,
+        params.b0.w,
+        params.b0.z,
+    );
+    c = apply_tone_after_exposure(
+        c,
+        src_c,
+        blur_c,
+        blur2_c,
+        uv,
+        global_ambient,
+        1.0 - inpainted.a,
+        global_tone,
+    );
+
+    // 局部影调：主体/背景蒙版内的影调链（公式与全局一致，参数独立）
+    if (params.b23.x > 0.5) {
+        // 主体 = 人物并集：body slot 蒙版取最大（含衣物），脸部椭圆并入
+        let body_masks = textureSampleLevel(body_mask_tex, src_sampler, uv, 0.0);
+        var subject = max(max(body_masks.r, body_masks.g), max(body_masks.b, body_masks.a));
+        for (var i = 0u; i < 8u; i++) {
+            let f = faces[i];
+            let bw = f.bbox.z - f.bbox.x;
+            let bh = f.bbox.w - f.bbox.y;
+            if (bw <= 0.001 || bh <= 0.001) { break; }
+            let fcenter = vec2f((f.bbox.x + f.bbox.z) * 0.5, (f.bbox.y + f.bbox.w) * 0.5);
+            let dd = length(vec2f((uv.x - fcenter.x) / (bw * 0.68), (uv.y - fcenter.y) / (bh * 0.78)));
+            subject = max(subject, 1.0 - smoothstep(0.9, 1.1, dd));
+        }
+        var lm = select(1.0 - subject, subject, params.b23.x < 1.5);
+        if (lm > 0.001) {
+            let local_linear = exposure_linear(c, params.b23.y);
+            let local_ambient = srgb_encode3(exposure_linear(global_ambient, params.b23.y));
+            let local_tone = ToneArgs(
+                params.b23.z,
+                params.b23.w,
+                params.b24,
+                params.b25.x,
+                params.b25.y,
+                params.b25.z,
+                params.b25.w,
+                params.b26.x,
+            );
+            let lc = apply_tone_after_exposure(
+                srgb_encode3(local_linear),
+                src_c,
+                blur_c,
+                blur2_c,
+                uv,
+                local_ambient,
+                1.0 - inpainted.a,
+                local_tone,
+            );
+            c = mix(c, lc, lm);
+        }
     }
-
-    // 4-zone tone (overlapping smooth masks, Lightroom-style linkage)
-    let luma0 = dot(c, LUMA);
-    let blacks_m = 1.0 - smoothstep(0.0, 0.25, luma0);
-    let shadows_m = smoothstep(0.02, 0.18, luma0) * (1.0 - smoothstep(0.35, 0.65, luma0));
-    let hi_m = smoothstep(0.35, 0.62, luma0) * (1.0 - smoothstep(0.82, 0.98, luma0));
-    let whites_m = smoothstep(0.72, 1.0, luma0);
-    c = c * (1.0 + params.b1.w / 100.0 * blacks_m * 1.0);
-    c = c * (1.0 + params.b1.y / 100.0 * shadows_m * 0.55);
-    c = c * (1.0 + params.b1.x / 100.0 * hi_m * 0.55);
-    c = c * (1.0 + params.b1.z / 100.0 * whites_m * 1.0);
-
-    // contrast around mid grey
-    let k = 1.0 + params.b0.y / 100.0;
-    c = (c - 0.18) * k + 0.18;
-
-    // vibrance (protects already-saturated pixels), then global saturation
-    let luma1 = dot(c, LUMA);
-    let mx = max(c.r, max(c.g, c.b));
-    let mn = min(c.r, min(c.g, c.b));
-    let cur_sat = clamp((mx - mn) / max(mx, 0.001), 0.0, 1.0);
-    let vib = params.b0.w / 100.0 * (1.0 - cur_sat);
-    c = mix(vec3f(luma1), c, 1.0 + vib);
-    let luma2 = dot(c, LUMA);
-    c = mix(vec3f(luma2), c, 1.0 + params.b0.z / 100.0);
 
     // levels (input/output points + mid gamma)
     let in_b = params.b2.w;
@@ -761,23 +1195,93 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     c = pow(c, vec3f(inv_g));
     c = params.b3.z + c * (params.b3.w - params.b3.z);
 
+    // per-channel levels（master 之后按通道再映射；恒等值 0/1/1/0/1）
+    let li_b = params.lv_in_b.xyz;
+    let li_w = max(params.lv_in_w.xyz, li_b + vec3f(0.01));
+    c = clamp((c - li_b) / (li_w - li_b), vec3f(0.0), vec3f(1.0));
+    let ich_g = vec3f(1.0) / max(params.lv_gamma.xyz, vec3f(0.05));
+    c = pow(c, ich_g);
+    c = params.lv_out_b.xyz + c * (params.lv_out_w.xyz - params.lv_out_b.xyz);
+
     // HSL: 8 hue sectors
     var hsl = rgb2hsl(clamp(c, vec3f(0.0), vec3f(1.0)));
+    let hsl_src = hsl; // 色彩编辑器选区基于 HSL 调整前的颜色（避免反馈漂移）
     if (hsl.y > 0.001) {
         let hue_deg = hsl.x * 360.0;
+        let sector_centers = array<f32, 8>(0.0, 30.0, 60.0, 120.0, 180.0, 240.0, 275.0, 320.0);
         for (var i = 0u; i < 8u; i++) {
-            let center = f32(i) * 45.0;
+            let center = sector_centers[i];
             var dist = abs(hue_deg - center);
             dist = min(dist, 360.0 - dist);
-            let w = clamp(1.0 - dist / 45.0, 0.0, 1.0);
+            // 窄平台 + 平滑衰减：±8° 全权重，±32° 归零。
+            // 原 ±45° 线性三角窗会让暗棕发色（hue≈25-35°）吃红区 ~1/3 权重
+            let w = 1.0 - smoothstep(8.0, 32.0, dist);
             if (w > 0.0) {
                 // hue shift: ±100 maps to ±35° (Lightroom 语义，红拉满到橙而非绿)
                 hsl.x = fract(hsl.x + w * params.hsl[i].x * 0.35 / 360.0);
                 hsl.y = clamp(hsl.y * (1.0 + w * params.hsl[i].y / 100.0), 0.0, 1.0);
-                hsl.z = clamp(hsl.z + w * params.hsl[i].z / 200.0, 0.0, 1.0);
+                // 明亮度：中点加权（黑白端点不动）+ 幅度收敛，防止硬 clamp 出死黑/死白块
+                hsl.z = clamp(hsl.z + w * params.hsl[i].z / 100.0 * 0.3 * (1.0 - abs(hsl.z * 2.0 - 1.0)), 0.0, 1.0);
             }
         }
         c = hsl2rgb(hsl);
+    }
+
+    // 色彩编辑器：多选区（色相扇形 × 亮度带）+ 偏移 + 均匀度 + 蒙版并集预览
+    var ce_w_max = 0.0;
+    for (var si = 0u; si < 4u; si++) {
+        let s0 = params.ce[si * 3u];
+        let s1 = params.ce[si * 3u + 1u];
+        let s2 = params.ce[si * 3u + 2u];
+        if (s0.x < 0.5) { continue; }
+        let ce_hue = s0.y;
+        let ce_sat = s0.z / 100.0;
+        let ce_lit = s0.w / 100.0;
+        let ce_hs = s1.y / 100.0;
+        let ce_ls = s1.w / 100.0;
+        var dhue = abs(hsl_src.x * 360.0 - ce_hue);
+        dhue = min(dhue, 360.0 - dhue);
+        let hw = 1.0 - smoothstep(s1.x, s1.x + max(ce_hs * 60.0, 1.0), dhue);
+        let dlit = abs(hsl_src.z - ce_lit);
+        let lw = 1.0 - smoothstep(s1.z / 100.0, s1.z / 100.0 + max(ce_ls * 0.25, 0.005), dlit);
+        // 饱和度维度（色轮扇形是色相×饱和度二维的）：
+        // - 饱和差 >12% 开始衰减，>35% 不选中（防止高饱和选区带上低饱和像素）
+        // - 高饱和选区中，近灰像素（S<14%）强制衰减（灰地面 hue 落窗内也不选中）
+        // - 低饱和选区（编辑灰色本身）时，近灰像素只按亮度带选中
+        var w = hw * lw;
+        if (hsl_src.y < 0.04) {
+            w = lw * (1.0 - smoothstep(0.15, 0.25, ce_sat));
+        } else {
+            let dsat = abs(hsl_src.y - ce_sat);
+            var sw = 1.0 - smoothstep(0.12, 0.35, dsat);
+            if (ce_sat > 0.25) {
+                sw = min(sw, smoothstep(0.04, 0.14, hsl_src.y));
+            }
+            w = w * sw;
+        }
+        ce_w_max = max(ce_w_max, w);
+        if (params.ce_mask.x < 0.5 && w > 0.001) {
+            var ce = rgb2hsl(clamp(c, vec3f(0.0), vec3f(1.0)));
+            // 均匀度：选中区域的色相/饱和度拉向拾取中心（Capture One uniformity）
+            let uni = s2.w / 100.0 * w;
+            if (uni > 0.001) {
+                var dh2 = ce_hue / 360.0 - ce.x;
+                dh2 = dh2 - floor(dh2 + 0.5);
+                ce.x = fract(ce.x + dh2 * uni);
+                ce.y = mix(ce.y, ce_sat, uni);
+            }
+            // 偏移：色相 ±100=±35°（同 HSL 语义）；饱和倍增；明度中点加权防爆端点
+            ce.x = fract(ce.x + w * s2.x * 0.35 / 360.0);
+            ce.y = clamp(ce.y * (1.0 + w * s2.y / 100.0), 0.0, 1.0);
+            ce.z = clamp(ce.z + w * s2.z / 200.0 * (1.0 - abs(ce.z * 2.0 - 1.0)), 0.0, 1.0);
+            c = hsl2rgb(ce);
+        }
+    }
+    if (params.ce_mask.x > 0.5) {
+        // 蒙版预览（所有选区并集）：未选中区域压暗成灰。
+        // ce_w_max=0 也必须进入这里，否则完全未选中的像素会错误保留原色。
+        let lum = dot(c, LUMA);
+        c = mix(vec3f(lum) * 0.25, c, ce_w_max);
     }
 
     // tone curves: per-channel first (LUT .g/.b/.a = R/G/B), then master (.x)
@@ -794,9 +1298,42 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
     );
     }
 
-    // unsharp mask: re-add high-frequency detail (amount-scaled)
-    let sharp_amt = params.b4.x / 100.0;
-    c = c + detail_keep * sharp_amt * 1.5;
+    // 颜色分级（LR Color Grading）：阴影/中间调/高光三轮染色 + 明度偏移。
+    // 高斯权重分区（σ 由「混合」控制重叠度），「平衡」偏移中间调轴心。
+    let cg_on = abs(params.b16.y) + abs(params.b17.x) + abs(params.b17.w)
+        + abs(params.b16.z) + abs(params.b17.y) + abs(params.b18.x) > 0.01;
+    if (cg_on) {
+        let lumg = clamp(dot(c, LUMA), 0.0, 1.0);
+        let pivot = clamp(0.5 + params.b18.z / 100.0 * 0.25, 0.2, 0.8);
+        let blend = params.b18.y / 100.0;
+        let sig_e = 0.18 + blend * 0.25; // 阴影/高光 σ
+        let sig_m = 0.22 + blend * 0.30; // 中间调 σ
+        let sh_w = exp(-lumg * lumg / (2.0 * sig_e * sig_e));
+        let hi_w = exp(-(1.0 - lumg) * (1.0 - lumg) / (2.0 * sig_e * sig_e));
+        let mid_w = exp(-(lumg - pivot) * (lumg - pivot) / (2.0 * sig_m * sig_m));
+        // 染色向量 = 色轮颜色 − 中灰，按饱和度和区域权重缩放
+        var tint_v = (hsl2rgb(vec3f(params.b16.x / 360.0, 1.0, 0.5)) - vec3f(0.5)) * (params.b16.y / 100.0) * sh_w;
+        tint_v = tint_v + (hsl2rgb(vec3f(params.b16.w / 360.0, 1.0, 0.5)) - vec3f(0.5)) * (params.b17.x / 100.0) * mid_w;
+        tint_v = tint_v + (hsl2rgb(vec3f(params.b17.z / 360.0, 1.0, 0.5)) - vec3f(0.5)) * (params.b17.w / 100.0) * hi_w;
+        c = c + tint_v * 0.4;
+        // 明度偏移：中点加权，不推动黑白端点
+        let lumw = 1.0 - abs(lumg * 2.0 - 1.0);
+        let lshift = (params.b16.z * sh_w + params.b17.y * mid_w + params.b18.x * hi_w) / 100.0;
+        c = clamp(c + vec3f(lshift * 0.3 * lumw), vec3f(0.0), vec3f(1.0));
+    }
+
+    // unsharp mask（LR 语义）：半径选频段（mip+1 细 ↔ mip+2 粗），
+    // 细节阈值抑制弱纹理——低细节只锐化强边缘（抑光晕/噪点），高细节保留全频段
+    // unsharp mask（darktable sharpen / RT USM 语义）：只对亮度做，色度不动——
+    // 逐通道锐化会放大色度高频产生彩色镶边。高斯宽基底（mip+1/+2 混合）高通，
+    // amount 上限 2.0（darktable 同）；「细节」阈值抑制弱纹理防噪点放大。
+    let sharp_amt = params.b4.x / 150.0 * params.b18.w;
+    let rad_t = clamp((params.b19.x - 0.5) / 2.5, 0.0, 1.0);
+    let wide_blur = mix(blur_c, blur2_c, 0.35 + rad_t * 0.45);
+    let sharp_detail = (dot(src_c, LUMA) - dot(wide_blur, LUMA)) * (1.0 - inpainted.a);
+    let dthr = (1.0 - params.b19.y / 100.0) * 0.02;
+    let keep = smoothstep(dthr, dthr * 2.5 + 1e-4, abs(sharp_detail));
+    c = c + vec3f(sharp_detail * keep * sharp_amt * 2.0);
 
     // vignette (negative darkens corners, positive lightens)
     let vr = length((uv - vec2f(0.5)) * vec2f(1.2, 1.0)) * 2.0;
@@ -806,7 +1343,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4f {
 
     // film grain
     let gluma = dot(c, LUMA);
-    let g = (hash12(uv * (800.0 * max(params.b4.w, 0.2))) - 0.5) * (params.b4.z / 100.0) * 0.35 * (1.0 - gluma * 0.6);
+    // Film grain is generated in output-pixel space. UV-frequency noise aliases at
+    // preview mips and produces a visible grid/moire pattern. Size <= 1 is independent
+    // per-pixel noise; larger sizes use smoothly interpolated value noise.
+    let grain_size = max(params.b4.w, 0.2);
+    let grain_noise = select(
+        hash12(floor(in.pos.xy)),
+        value_noise(in.pos.xy / grain_size),
+        grain_size > 1.0,
+    );
+    let g = (grain_noise - 0.5) * (params.b4.z / 100.0) * 0.35 * (1.0 - gluma * 0.6);
     c = c + g;
 
     return vec4f(clamp(c, vec3f(0.0), vec3f(1.0)), 1.0);

@@ -12,31 +12,77 @@ pub mod raw;
 pub mod shader;
 
 pub use decode::{
-    decode_file, read_source_orientation, source_decoder_route, thumbnail, DecodedImage, ExifInfo,
-    SOURCE_DECODER_REVISION,
+    decode_file, linear_to_srgb, read_source_orientation, source_decoder_route, srgb_to_linear,
+    thumbnail, DecodedImage, ExifInfo, SourceEncoding, SOURCE_DECODER_REVISION,
 };
+pub use raw::AsShotWb;
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AdjustParams {
-    pub exposure: f32,             // EV stops, -5..5
-    pub contrast: f32,             // -100..100
-    pub saturation: f32,           // -100..100
-    pub vibrance: f32,             // -100..100 (protects saturated pixels)
-    pub highlights: f32,           // -100..100
-    pub shadows: f32,              // -100..100
-    pub whites: f32,               // -100..100
-    pub blacks: f32,               // -100..100
-    pub kelvin: f32,               // 2000..12000, 0 = use relative temperature instead
-    pub temperature: f32,          // -100..100 (raster WB)
-    pub tint: f32,                 // -100..100 green/magenta
-    pub levels_in_black: f32,      // 0..1
-    pub levels_in_white: f32,      // 0..1
-    pub levels_gamma: f32,         // 0.2..5
-    pub levels_out_black: f32,     // 0..1
-    pub levels_out_white: f32,     // 0..1
-    pub sharpen: f32,              // 0..100
-    pub noise_reduction: f32,      // 0..100
+    pub exposure: f32,         // EV stops, -5..5
+    pub contrast: f32,         // -100..100
+    pub saturation: f32,       // -100..100
+    pub vibrance: f32,         // -100..100 (protects saturated pixels)
+    pub highlights: f32,       // -100..100
+    pub shadows: f32,          // -100..100
+    pub whites: f32,           // -100..100
+    pub blacks: f32,           // -100..100
+    pub kelvin: f32,           // 2000..12000, 0 = use relative temperature instead
+    pub temperature: f32,      // -100..100 (raster WB)
+    pub tint: f32,             // -100..100 green/magenta
+    pub levels_in_black: f32,  // 0..1
+    pub levels_in_white: f32,  // 0..1
+    pub levels_gamma: f32,     // 0.2..5
+    pub levels_out_black: f32, // 0..1
+    pub levels_out_white: f32, // 0..1
+    pub brightness: f32,       // -100..100 亮度（gamma 枢轴，端点不动）
+    pub texture: f32,          // -100..100 纹理（细尺度细节）
+    pub clarity: f32,          // -100..100 清晰度（中尺度局部对比）
+    pub dehaze: f32,           // -100..100 祛雾（去灰纱+饱和联动）
+    // ---- 色彩编辑器（多选区，Capture One Color Editor 语义）----
+    /// 4 个选区槽 × [active, hue, sat, light, hueWidth, hueSmooth, lightWidth, lightSmooth,
+    ///               shiftH, shiftS, shiftL, uniform]
+    pub ce_selections: [[f32; 12]; 4],
+    pub ce_show_mask: f32, // 0/1 显示所选色彩范围（所有选区并集）
+    // ---- 颜色分级（LR Color Grading 三轮）----
+    pub cg_sh_h: f32,  // 阴影轮色相 0..360
+    pub cg_sh_s: f32,  // 阴影轮饱和 0..100
+    pub cg_sh_l: f32,  // 阴影明度 -100..100
+    pub cg_mid_h: f32, // 中间调轮色相
+    pub cg_mid_s: f32,
+    pub cg_mid_l: f32,
+    pub cg_hi_h: f32, // 高光轮色相
+    pub cg_hi_s: f32,
+    pub cg_hi_l: f32,
+    pub cg_blend: f32,   // 混合 0..100（区域重叠度）
+    pub cg_balance: f32, // 平衡 -100..100（中间调轴心偏移）
+    // ---- 校准（LR Calibration：三原色色度调整）----
+    pub calib_rh: f32, // 红原色色相 -100..100（绕白点旋转 ±30°）
+    pub calib_rs: f32, // 红原色饱和 -100..100
+    pub calib_gh: f32,
+    pub calib_gs: f32,
+    pub calib_bh: f32,
+    pub calib_bs: f32,
+    // ---- 局部影调（主体/背景蒙版内的影调链）----
+    pub lt_mask: f32,     // 0=off 1=主体 2=背景
+    pub lt_exposure: f32, // -5..5
+    pub lt_contrast: f32, // -100..100
+    pub lt_brightness: f32,
+    pub lt_highlights: f32,
+    pub lt_shadows: f32,
+    pub lt_whites: f32,
+    pub lt_blacks: f32,
+    pub lt_texture: f32,
+    pub lt_clarity: f32,
+    pub lt_dehaze: f32,
+    pub lt_vibrance: f32,
+    pub lt_saturation: f32,
+    pub sharpen: f32,              // 0..150 (LR 量程)
+    pub noise_reduction: f32,      // 0..100 噪点消除（亮度）
+    pub sharpen_radius: f32,       // 0.5..3 锐化半径
+    pub sharpen_detail: f32,       // 0..100 细节（低=只锐化强边缘）
+    pub color_noise: f32,          // 0..100 减少杂色（色度降噪）
     pub grain_amount: f32,         // 0..100
     pub grain_size: f32,           // 0.2..4
     pub vignette: f32,             // -100..100
@@ -79,6 +125,8 @@ pub struct AdjustParams {
     /// 8 hue sectors (red, orange, yellow, green, aqua, blue, purple, magenta)
     /// x: hue shift -100..100, y: saturation -100..100, z: luminance -100..100
     pub hsl: [[f32; 3]; 8],
+    /// per-channel levels (R,G,B): [in_black, in_white, gamma, out_black, out_white]
+    pub levels_rgb: [[f32; 5]; 3],
 }
 
 impl Default for AdjustParams {
@@ -100,8 +148,47 @@ impl Default for AdjustParams {
             levels_gamma: 1.0,
             levels_out_black: 0.0,
             levels_out_white: 1.0,
+            brightness: 0.0,
+            texture: 0.0,
+            clarity: 0.0,
+            dehaze: 0.0,
+            ce_selections: [[0.0; 12]; 4],
+            ce_show_mask: 0.0,
+            cg_sh_h: 220.0,
+            cg_sh_s: 0.0,
+            cg_sh_l: 0.0,
+            cg_mid_h: 0.0,
+            cg_mid_s: 0.0,
+            cg_mid_l: 0.0,
+            cg_hi_h: 40.0,
+            cg_hi_s: 0.0,
+            cg_hi_l: 0.0,
+            cg_blend: 50.0,
+            cg_balance: 0.0,
+            calib_rh: 0.0,
+            calib_rs: 0.0,
+            calib_gh: 0.0,
+            calib_gs: 0.0,
+            calib_bh: 0.0,
+            calib_bs: 0.0,
+            lt_mask: 0.0,
+            lt_exposure: 0.0,
+            lt_contrast: 0.0,
+            lt_brightness: 0.0,
+            lt_highlights: 0.0,
+            lt_shadows: 0.0,
+            lt_whites: 0.0,
+            lt_blacks: 0.0,
+            lt_texture: 0.0,
+            lt_clarity: 0.0,
+            lt_dehaze: 0.0,
+            lt_vibrance: 0.0,
+            lt_saturation: 0.0,
             sharpen: 0.0,
             noise_reduction: 0.0,
+            sharpen_radius: 1.0,
+            sharpen_detail: 25.0,
+            color_noise: 0.0,
             grain_amount: 0.0,
             grain_size: 1.0,
             vignette: 0.0,
@@ -142,6 +229,7 @@ impl Default for AdjustParams {
             mouth_size: 0.0,
             mouth_width: 0.0,
             hsl: [[0.0; 3]; 8],
+            levels_rgb: [[0.0, 1.0, 1.0, 0.0, 1.0]; 3],
         }
     }
 }
@@ -184,11 +272,24 @@ pub struct InpaintPatch {
 const MAX_INPAINT_PATCHES: usize = 16;
 const MAX_INPAINT_ATLAS: u32 = 2048;
 
+struct DehazeMap {
+    _raw_texture: wgpu::Texture,
+    raw_view: wgpu::TextureView,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+}
+
 struct Source {
     texture: wgpu::Texture,
     views: Vec<wgpu::TextureView>,
     width: u32,
     height: u32,
+    linear: bool,
+    ambient: [f32; 3],
+    as_shot_wb: Option<AsShotWb>,
+    dehaze_map: DehazeMap,
 }
 
 struct InpaintGpu {
@@ -229,11 +330,15 @@ pub struct Engine {
     warp_mls_pipeline: wgpu::ComputePipeline,
     warp_validate_pipeline: wgpu::ComputePipeline,
     warp_apply_pipeline: wgpu::ComputePipeline,
+    dehaze_coarse_pipeline: wgpu::ComputePipeline,
+    dehaze_refine_pipeline: wgpu::ComputePipeline,
     adjust_bgl: wgpu::BindGroupLayout,
     downsample_bgl: wgpu::BindGroupLayout,
     warp_mls_bgl: wgpu::BindGroupLayout,
     warp_validate_bgl: wgpu::BindGroupLayout,
     warp_apply_bgl: wgpu::BindGroupLayout,
+    dehaze_coarse_bgl: wgpu::BindGroupLayout,
+    dehaze_refine_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     lut_texture: wgpu::Texture,
     face_buffer: wgpu::Buffer,
@@ -254,16 +359,20 @@ pub struct Engine {
     warp_confidence_buffer: wgpu::Buffer,
     warp_cache: std::sync::Mutex<WarpCache>,
     source_generation: std::sync::atomic::AtomicU64,
+    dehaze_generation: std::sync::atomic::AtomicU64,
     src: std::sync::RwLock<Option<Source>>,
     /// curve control points: 0=master(RGB) 1=R 2=G 3=B
     curve_points: std::sync::Mutex<[Vec<(f32, f32)>; 4]>,
 }
 
-const MAX_LEVELS: u32 = 4; // 1/1, 1/2, 1/4, 1/8
-const PARAMS_UNIFORM_BYTES: usize = 384;
+const MAX_LEVELS: u32 = 6; // 1/1 through 1/32
+const PARAMS_UNIFORM_BYTES: usize = 848;
 const MASK_FLAG_OFFSET: usize = 16 * 11; // b7.x
 const WARP_FLAG_OFFSET: usize = 16 * 13 + 12; // b9.w
 const BODY_MASK_FLAG_OFFSET: usize = 16 * 14 + 12; // b10.w
+const SOURCE_LINEAR_FLAG_OFFSET: usize = 16 * 45 + 12; // b19.w
+const MIP_DETAIL_SCALE_OFFSET: usize = 16 * 44 + 12; // b18.w
+const AMBIENT_OFFSET: usize = 16 * 52 + 4; // b26.yzw
 const MAX_FACES: usize = 8;
 const FACE_PUBLIC_FLOATS: usize = 32;
 const FACE_GPU_FLOATS: usize = 36;
@@ -324,6 +433,7 @@ impl Engine {
                 texture_entry(4),
                 texture_entry(5),
                 texture_entry(7),
+                texture_entry(8),
                 texture_entry(9),
                 texture_entry(10),
                 texture_entry(12),
@@ -477,6 +587,66 @@ impl Engine {
                 cache: None,
             });
 
+        // --- source-relative dehaze analysis ---
+        let dehaze_coarse_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dehaze-coarse"),
+            source: wgpu::ShaderSource::Wgsl(shader::DEHAZE_COARSE.into()),
+        });
+        let dehaze_refine_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("dehaze-refine"),
+            source: wgpu::ShaderSource::Wgsl(shader::DEHAZE_REFINE.into()),
+        });
+        let compute_uniform_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let dehaze_coarse_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dehaze-coarse-bgl"),
+            entries: &[
+                texture_read_entry(0),
+                compute_uniform_entry(1),
+                storage_write_entry(2),
+            ],
+        });
+        let dehaze_coarse_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("dehaze-coarse-pl"),
+            bind_group_layouts: &[&dehaze_coarse_bgl],
+            push_constant_ranges: &[],
+        });
+        let dehaze_coarse_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("dehaze-coarse-pipeline"),
+                layout: Some(&dehaze_coarse_pl),
+                module: &dehaze_coarse_shader,
+                entry_point: Some("cs_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let dehaze_refine_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("dehaze-refine-bgl"),
+            entries: &[texture_read_entry(0), storage_write_entry(1)],
+        });
+        let dehaze_refine_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("dehaze-refine-pl"),
+            bind_group_layouts: &[&dehaze_refine_bgl],
+            push_constant_ranges: &[],
+        });
+        let dehaze_refine_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("dehaze-refine-pipeline"),
+                layout: Some(&dehaze_refine_pl),
+                module: &dehaze_refine_shader,
+                entry_point: Some("cs_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
         // --- downsample pipeline ---
         let ds_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("downsample"),
@@ -620,11 +790,15 @@ impl Engine {
             warp_mls_pipeline,
             warp_validate_pipeline,
             warp_apply_pipeline,
+            dehaze_coarse_pipeline,
+            dehaze_refine_pipeline,
             adjust_bgl,
             downsample_bgl,
             warp_mls_bgl,
             warp_validate_bgl,
             warp_apply_bgl,
+            dehaze_coarse_bgl,
+            dehaze_refine_bgl,
             sampler,
             lut_texture,
             face_buffer,
@@ -644,6 +818,7 @@ impl Engine {
             warp_confidence_buffer,
             warp_cache: std::sync::Mutex::new(WarpCache::default()),
             source_generation: std::sync::atomic::AtomicU64::new(0),
+            dehaze_generation: std::sync::atomic::AtomicU64::new(0),
             src: std::sync::RwLock::new(None),
             curve_points: std::sync::Mutex::new([
                 vec![(0.0, 0.0), (1.0, 1.0)],
@@ -684,11 +859,35 @@ impl Engine {
 
     /// Load a decoded image as the new source, building the mipmap pyramid.
     pub fn load_source(&self, img: &DecodedImage) {
-        self.load_source_pixels(img.width, img.height, &img.pixels_f16);
+        self.load_source_encoded(
+            img.width,
+            img.height,
+            &img.pixels_f16,
+            img.is_linear(),
+            img.as_shot_wb,
+        );
     }
 
+    /// Load display-encoded sRGB pixels. Existing synthetic/raster callers retain this contract.
     pub fn load_source_pixels(&self, width: u32, height: u32, pixels_f16: &[u8]) {
+        self.load_source_encoded(width, height, pixels_f16, false, None);
+    }
+
+    /// Load linear-light sRGB pixels, primarily for decoded RAW sources and tests.
+    pub fn load_source_pixels_linear(&self, width: u32, height: u32, pixels_f16: &[u8]) {
+        self.load_source_encoded(width, height, pixels_f16, true, None);
+    }
+
+    fn load_source_encoded(
+        &self,
+        width: u32,
+        height: u32,
+        pixels_f16: &[u8],
+        linear: bool,
+        as_shot_wb: Option<AsShotWb>,
+    ) {
         let levels = mip_levels(width, height);
+        let ambient = estimate_ambient(pixels_f16, width, height, linear);
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("src"),
             size: wgpu::Extent3d {
@@ -769,12 +968,17 @@ impl Engine {
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([encoder.finish()]);
+        let dehaze_map = self.build_dehaze_map(&views, width, height, ambient, linear);
 
         *self.src.write().unwrap() = Some(Source {
             texture,
             views,
             width,
             height,
+            linear,
+            ambient,
+            as_shot_wb,
+            dehaze_map,
         });
         self.source_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -784,9 +988,99 @@ impl Engine {
         let _ = self.set_inpaint_patches(&[]);
     }
 
+    fn build_dehaze_map(
+        &self,
+        views: &[wgpu::TextureView],
+        source_width: u32,
+        source_height: u32,
+        ambient: [f32; 3],
+        source_linear: bool,
+    ) -> DehazeMap {
+        let mip = dehaze_source_mip(source_width, source_height, views.len() as u32);
+        let width = (source_width >> mip).max(1);
+        let height = (source_height >> mip).max(1);
+        let map = create_dehaze_map(&self.device, width, height);
+        let meta = [
+            srgb_to_linear(ambient[0]),
+            srgb_to_linear(ambient[1]),
+            srgb_to_linear(ambient[2]),
+            if source_linear { 1.0 } else { 0.0 },
+        ];
+        let mut meta_bytes = Vec::with_capacity(16);
+        for value in meta {
+            meta_bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        let meta_buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dehaze-meta"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&meta_buffer, 0, &meta_bytes);
+        let coarse_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dehaze-coarse-bg"),
+            layout: &self.dehaze_coarse_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&views[mip as usize]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: meta_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&map.raw_view),
+                },
+            ],
+        });
+        let refine_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("dehaze-refine-bg"),
+            layout: &self.dehaze_refine_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&map.raw_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&map.view),
+                },
+            ],
+        });
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("dehaze-analysis-encoder"),
+            });
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("dehaze-coarse-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dehaze_coarse_pipeline);
+            pass.set_bind_group(0, &coarse_bg, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("dehaze-refine-pass"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dehaze_refine_pipeline);
+            pass.set_bind_group(0, &refine_bg, &[]);
+            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        self.queue.submit([encoder.finish()]);
+        self.dehaze_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        map
+    }
+
     /// Read an unadjusted source ROI directly from the Rgba16Float level-0
-    /// texture. The engine source already stores display-encoded sRGB, so the
-    /// returned RGB8 values are direct quantization for the LaMa model.
+    /// texture. Linear sources are encoded to display sRGB before RGB8 quantization
+    /// so the LaMa model keeps its existing input contract.
     pub fn read_source_roi_rgb8(
         &self,
         x: u32,
@@ -847,12 +1141,15 @@ impl Engine {
                 let offset = start + column * 8;
                 let mut rgb = [0u8; 3];
                 for channel in 0..3 {
-                    let value = half::f16::from_le_bytes([
+                    let mut value = half::f16::from_le_bytes([
                         mapped[offset + channel * 2],
                         mapped[offset + channel * 2 + 1],
                     ])
                     .to_f32()
                     .clamp(0.0, 1.0);
+                    if source.linear {
+                        value = linear_to_srgb(value);
+                    }
                     rgb[channel] = (value * 255.0).round() as u8;
                 }
                 output.put_pixel(column as u32, row as u32, image::Rgb(rgb));
@@ -1420,6 +1717,19 @@ impl Engine {
             .unwrap_or(0)
     }
 
+    pub fn dehaze_map_generation(&self) -> u64 {
+        self.dehaze_generation
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn dehaze_map_size(&self) -> Option<(u32, u32)> {
+        self.src
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|source| (source.dehaze_map.width, source.dehaze_map.height))
+    }
+
     /// Upload a tone-curve preset as the 256-entry LUT.
     pub fn set_curve(&self, preset: CurvePreset) {
         let pts: &[(f32, f32)] = match preset {
@@ -1491,7 +1801,10 @@ impl Engine {
 
         // pick mip: largest downscale that still covers the output size
         let mut mip = 0u32;
-        while (mip as usize) + 1 < src.views.len() && (src.width >> (mip + 1)) >= out_w {
+        while (mip as usize) + 1 < src.views.len()
+            && (src.width >> (mip + 1)).max(1) >= out_w
+            && (src.height >> (mip + 1)).max(1) >= out_h
+        {
             mip += 1;
         }
 
@@ -1517,7 +1830,8 @@ impl Engine {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let mut packed = pack_params(params);
+        let effective_params = effective_params_for_source(params, src.as_shot_wb);
+        let mut packed = pack_params(&effective_params);
         let mask_on = self.mask_tex.read().unwrap().0.size().width > 1;
         let warp_on = self
             .anchor_active
@@ -1525,7 +1839,15 @@ impl Engine {
         let body_mask_mode = self
             .body_mask_mode
             .load(std::sync::atomic::Ordering::Relaxed);
-        patch_runtime_flags(&mut packed, mask_on, warp_on, body_mask_mode);
+        patch_runtime_flags(
+            &mut packed,
+            mask_on,
+            warp_on,
+            body_mask_mode,
+            src.linear,
+            src.ambient,
+            mip,
+        );
         self.queue.write_buffer(&uniform, 0, &packed);
 
         let lut_view = self.lut_texture.create_view(&Default::default());
@@ -1568,6 +1890,10 @@ impl Engine {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(&self.mask_tex.read().unwrap().1),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&src.dehaze_map.view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 9,
@@ -1661,6 +1987,43 @@ impl Engine {
     }
 }
 
+fn dehaze_source_mip(width: u32, height: u32, levels: u32) -> u32 {
+    let mut mip = 0;
+    while mip + 1 < levels && (width >> mip).max(height >> mip) > 256 {
+        mip += 1;
+    }
+    mip
+}
+
+fn create_dehaze_map(device: &wgpu::Device, width: u32, height: u32) -> DehazeMap {
+    let descriptor = |label| wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+        view_formats: &[],
+    };
+    let raw_texture = device.create_texture(&descriptor("dehaze-map-raw"));
+    let raw_view = raw_texture.create_view(&Default::default());
+    let texture = device.create_texture(&descriptor("dehaze-map-refined"));
+    let view = texture.create_view(&Default::default());
+    DehazeMap {
+        _raw_texture: raw_texture,
+        raw_view,
+        _texture: texture,
+        view,
+        width,
+        height,
+    }
+}
+
 fn create_warp_field(device: &wgpu::Device, width: u32, height: u32) -> WarpField {
     let descriptor = |label| wgpu::TextureDescriptor {
         label: Some(label),
@@ -1712,10 +2075,159 @@ fn warp_field_dimensions(source_width: u32, source_height: u32) -> (u32, u32) {
 
 fn mip_levels(w: u32, h: u32) -> u32 {
     let mut levels = 1;
-    while levels < MAX_LEVELS && (w >> levels) >= 256 && (h >> levels) >= 256 {
+    while levels < MAX_LEVELS && (w >> levels) >= 64 && (h >> levels) >= 64 {
         levels += 1;
     }
     levels
+}
+
+fn estimate_ambient(pixels_f16: &[u8], width: u32, height: u32, linear: bool) -> [f32; 3] {
+    let pixel_count = width as usize * height as usize;
+    if pixel_count == 0 || pixels_f16.len() < pixel_count * 8 {
+        return [0.9; 3];
+    }
+    let stride = (((pixel_count as f64 / 65_536.0).sqrt().ceil()) as usize).max(1);
+    let mut candidates = Vec::with_capacity((pixel_count / (stride * stride)).max(1));
+    for y in (0..height as usize).step_by(stride) {
+        for x in (0..width as usize).step_by(stride) {
+            let offset = (y * width as usize + x) * 8;
+            let mut rgb = [0.0f32; 3];
+            for (channel, value) in rgb.iter_mut().enumerate() {
+                *value = half::f16::from_le_bytes([
+                    pixels_f16[offset + channel * 2],
+                    pixels_f16[offset + channel * 2 + 1],
+                ])
+                .to_f32()
+                .clamp(0.0, 1.0);
+                if linear {
+                    *value = linear_to_srgb(*value);
+                }
+            }
+            if rgb.iter().all(|value| value.is_finite()) {
+                candidates.push((rgb[0].min(rgb[1]).min(rgb[2]), rgb));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return [0.9; 3];
+    }
+    candidates.sort_unstable_by(|left, right| right.0.total_cmp(&left.0));
+    let top_count = (candidates.len() / 1000).max(8).min(candidates.len());
+    let mut ambient = [0.0f32; 3];
+    for (_, rgb) in candidates.iter().take(top_count) {
+        for channel in 0..3 {
+            ambient[channel] += rgb[channel];
+        }
+    }
+    for value in &mut ambient {
+        *value /= top_count as f32;
+    }
+    let ambient_luma = ambient[0] * 0.2126 + ambient[1] * 0.7152 + ambient[2] * 0.0722;
+    if ambient_luma < 0.05 || ambient.iter().any(|value| !value.is_finite()) {
+        [0.9; 3]
+    } else {
+        ambient
+    }
+}
+
+/// LR Calibration：三原色色度调整 → 线性 sRGB 3×3 变换矩阵。
+/// 原色 xy 绕 D65 白点旋转（色相）/ 沿径向缩放（饱和），重解列缩放保持白点不动。
+/// 返回 (行主序矩阵, 启用标志)。
+fn calibration_matrix(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
+    const PRIM: [[f32; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]]; // sRGB R/G/B xy
+    const W: [f32; 2] = [0.31271, 0.32902]; // D65
+    const XYZ2SRGB: [[f32; 3]; 3] = [
+        [3.2404542, -1.5371385, -0.4985314],
+        [-0.969266, 1.8760108, 0.041556],
+        [0.0556434, -0.2040259, 1.0572252],
+    ];
+    let hs = [p.calib_rh, p.calib_gh, p.calib_bh];
+    let ss = [p.calib_rs, p.calib_gs, p.calib_bs];
+    if hs.iter().chain(ss.iter()).all(|v| v.abs() < 1e-4) {
+        return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0);
+    }
+    // 修改后的原色 xy → XYZ（Y=1），作为矩阵列
+    let mut cols = [[0.0f32; 3]; 3]; // [primary][xyz]
+    for i in 0..3 {
+        let dx = PRIM[i][0] - W[0];
+        let dy = PRIM[i][1] - W[1];
+        let ang = hs[i] / 100.0 * 30.0f32.to_radians();
+        let (sin, cos) = ang.sin_cos();
+        let scale = (1.0 + ss[i] / 100.0 * 0.7).max(0.05);
+        let x = W[0] + (dx * cos - dy * sin) * scale;
+        let y = (W[1] + (dx * sin + dy * cos) * scale).max(0.001);
+        cols[i] = [x / y, 1.0, (1.0 - x - y) / y];
+    }
+    // P（列为原色 XYZ）
+    let pmat = [
+        [cols[0][0], cols[1][0], cols[2][0]],
+        [cols[0][1], cols[1][1], cols[2][1]],
+        [cols[0][2], cols[1][2], cols[2][2]],
+    ];
+    // 白点 XYZ
+    let wxyz = [W[0] / W[1], 1.0, (1.0 - W[0] - W[1]) / W[1]];
+    // 3x3 逆（伴随矩阵）
+    let inv = |m: [[f32; 3]; 3]| -> [[f32; 3]; 3] {
+        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+        let id = 1.0 / det;
+        [
+            [
+                (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * id,
+                (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * id,
+                (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * id,
+            ],
+            [
+                (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * id,
+                (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * id,
+                (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * id,
+            ],
+            [
+                (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * id,
+                (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * id,
+                (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * id,
+            ],
+        ]
+    };
+    let mul = |a: [[f32; 3]; 3], b: [[f32; 3]; 3]| -> [[f32; 3]; 3] {
+        let mut r = [[0.0f32; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                r[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            }
+        }
+        r
+    };
+    let pinv = inv(pmat);
+    let s = [
+        pinv[0][0] * wxyz[0] + pinv[0][1] * wxyz[1] + pinv[0][2] * wxyz[2],
+        pinv[1][0] * wxyz[0] + pinv[1][1] * wxyz[1] + pinv[1][2] * wxyz[2],
+        pinv[2][0] * wxyz[0] + pinv[2][1] * wxyz[1] + pinv[2][2] * wxyz[2],
+    ];
+    let scaled = [
+        [pmat[0][0] * s[0], pmat[0][1] * s[1], pmat[0][2] * s[2]],
+        [pmat[1][0] * s[0], pmat[1][1] * s[1], pmat[1][2] * s[2]],
+        [pmat[2][0] * s[0], pmat[2][1] * s[1], pmat[2][2] * s[2]],
+    ];
+    // `scaled` already maps RGB coefficients through the adjusted primaries into XYZ.
+    // Mapping it back to sRGB is sufficient; multiplying SRGB2XYZ again would apply the
+    // source color-space transform twice and move the neutral axis.
+    (mul(XYZ2SRGB, scaled), 1.0)
+}
+
+fn effective_params_for_source(
+    params: &AdjustParams,
+    as_shot_wb: Option<AsShotWb>,
+) -> AdjustParams {
+    let mut effective = *params;
+    if effective.kelvin == 0.0 {
+        if let Some(as_shot) = as_shot_wb {
+            effective.kelvin = as_shot.kelvin;
+            effective.tint = (as_shot.tint + effective.tint).clamp(-100.0, 100.0);
+        }
+    }
+    effective
 }
 
 fn pack_params(p: &AdjustParams) -> Vec<u8> {
@@ -1753,11 +2265,48 @@ fn pack_params(p: &AdjustParams) -> Vec<u8> {
     for sector in &p.hsl {
         push(&[sector[0], sector[1], sector[2], 0.0]);
     }
+    // per-channel levels: 5 个 vec4，按字段分组（in_black/in_white/gamma/out_black/out_white）
+    for field in 0..5 {
+        push(&[
+            p.levels_rgb[0][field],
+            p.levels_rgb[1][field],
+            p.levels_rgb[2][field],
+            0.0,
+        ]);
+    }
+    push(&[p.brightness, p.texture, p.clarity, p.dehaze]); // b11
+    for sel in &p.ce_selections {
+        push(&[sel[0], sel[1], sel[2], sel[3]]);
+        push(&[sel[4], sel[5], sel[6], sel[7]]);
+        push(&[sel[8], sel[9], sel[10], sel[11]]);
+    }
+    push(&[p.ce_show_mask, 0.0, 0.0, 0.0]);
+    push(&[p.cg_sh_h, p.cg_sh_s, p.cg_sh_l, p.cg_mid_h]); // b16
+    push(&[p.cg_mid_s, p.cg_mid_l, p.cg_hi_h, p.cg_hi_s]); // b17
+    push(&[p.cg_hi_l, p.cg_blend, p.cg_balance, 0.0]); // b18.w = mip detail scale (patched)
+    push(&[p.sharpen_radius, p.sharpen_detail, p.color_noise, 0.0]); // b19
+                                                                     // b20..b22: 校准矩阵（行主序打包；w 分量：b20.w = 启用标志）
+    let (cm, cm_on) = calibration_matrix(p);
+    push(&[cm[0][0], cm[0][1], cm[0][2], cm_on]);
+    push(&[cm[1][0], cm[1][1], cm[1][2], 0.0]);
+    push(&[cm[2][0], cm[2][1], cm[2][2], 0.0]);
+    push(&[p.lt_mask, p.lt_exposure, p.lt_contrast, p.lt_brightness]); // b23
+    push(&[p.lt_highlights, p.lt_shadows, p.lt_whites, p.lt_blacks]); // b24
+    push(&[p.lt_texture, p.lt_clarity, p.lt_dehaze, p.lt_vibrance]); // b25
+    push(&[p.lt_saturation, 0.0, 0.0, 0.0]); // b26.yzw = ambient RGB (patched at render)
     out.resize(PARAMS_UNIFORM_BYTES, 0);
     out
 }
 
-fn patch_runtime_flags(packed: &mut [u8], mask_on: bool, warp_on: bool, body_mask_mode: u8) {
+fn patch_runtime_flags(
+    packed: &mut [u8],
+    mask_on: bool,
+    warp_on: bool,
+    body_mask_mode: u8,
+    source_linear: bool,
+    ambient: [f32; 3],
+    mip: u32,
+) {
     assert!(packed.len() >= PARAMS_UNIFORM_BYTES);
     packed[MASK_FLAG_OFFSET..MASK_FLAG_OFFSET + 4]
         .copy_from_slice(&(if mask_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
@@ -1765,6 +2314,15 @@ fn patch_runtime_flags(packed: &mut [u8], mask_on: bool, warp_on: bool, body_mas
         .copy_from_slice(&(if warp_on { 1.0f32 } else { 0.0f32 }).to_le_bytes());
     packed[BODY_MASK_FLAG_OFFSET..BODY_MASK_FLAG_OFFSET + 4]
         .copy_from_slice(&(body_mask_mode as f32).to_le_bytes());
+    packed[SOURCE_LINEAR_FLAG_OFFSET..SOURCE_LINEAR_FLAG_OFFSET + 4]
+        .copy_from_slice(&(if source_linear { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+    let detail_scale = 1.0 / (1.0 + mip as f32 * 0.12);
+    packed[MIP_DETAIL_SCALE_OFFSET..MIP_DETAIL_SCALE_OFFSET + 4]
+        .copy_from_slice(&detail_scale.to_le_bytes());
+    for (channel, value) in ambient.into_iter().enumerate() {
+        let offset = AMBIENT_OFFSET + channel * 4;
+        packed[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
 }
 
 fn pack_faces_with_body_slots(source: &[u8], slots: [i32; 4]) -> Vec<u8> {
@@ -1960,10 +2518,13 @@ mod abi_characterization_tests {
         };
         let mut packed = pack_params(&params);
 
-        assert_eq!(PARAMS_UNIFORM_BYTES, 384);
+        assert_eq!(PARAMS_UNIFORM_BYTES, 848);
         assert_eq!(MASK_FLAG_OFFSET, 176);
         assert_eq!(WARP_FLAG_OFFSET, 220);
         assert_eq!(BODY_MASK_FLAG_OFFSET, 236);
+        assert_eq!(SOURCE_LINEAR_FLAG_OFFSET, 732);
+        assert_eq!(MIP_DETAIL_SCALE_OFFSET, 716);
+        assert_eq!(AMBIENT_OFFSET, 836);
         assert_eq!(packed.len(), PARAMS_UNIFORM_BYTES);
         assert_eq!(read_f32(&packed, MASK_FLAG_OFFSET), 0.0);
         assert_eq!(read_f32(&packed, MASK_FLAG_OFFSET + 4), 11.0);
@@ -1971,16 +2532,117 @@ mod abi_characterization_tests {
         assert_eq!(read_f32(&packed, WARP_FLAG_OFFSET), 0.0);
         assert_eq!(read_f32(&packed, BODY_MASK_FLAG_OFFSET - 12), 33.0);
         assert_eq!(read_f32(&packed, BODY_MASK_FLAG_OFFSET), 0.0);
+        assert_eq!(read_f32(&packed, SOURCE_LINEAR_FLAG_OFFSET), 0.0);
+        assert_eq!(read_f32(&packed, MIP_DETAIL_SCALE_OFFSET), 0.0);
+        assert_eq!(read_f32(&packed, AMBIENT_OFFSET), 0.0);
+        assert_eq!(read_f32(&packed, AMBIENT_OFFSET + 4), 0.0);
+        assert_eq!(read_f32(&packed, AMBIENT_OFFSET + 8), 0.0);
 
-        patch_runtime_flags(&mut packed, true, true, 2);
+        patch_runtime_flags(&mut packed, true, true, 2, true, [0.8, 0.82, 0.85], 0);
         assert_eq!(read_f32(&packed, MASK_FLAG_OFFSET), 1.0);
         assert_eq!(read_f32(&packed, WARP_FLAG_OFFSET), 1.0);
         assert_eq!(read_f32(&packed, BODY_MASK_FLAG_OFFSET), 2.0);
+        assert_eq!(read_f32(&packed, SOURCE_LINEAR_FLAG_OFFSET), 1.0);
+        assert_eq!(read_f32(&packed, MIP_DETAIL_SCALE_OFFSET), 1.0);
+        assert_eq!(read_f32(&packed, AMBIENT_OFFSET), 0.8);
+        assert_eq!(read_f32(&packed, AMBIENT_OFFSET + 4), 0.82);
+        assert_eq!(read_f32(&packed, AMBIENT_OFFSET + 8), 0.85);
 
-        patch_runtime_flags(&mut packed, false, false, 0);
+        patch_runtime_flags(&mut packed, false, false, 0, false, [0.9; 3], 2);
         assert_eq!(read_f32(&packed, MASK_FLAG_OFFSET), 0.0);
         assert_eq!(read_f32(&packed, WARP_FLAG_OFFSET), 0.0);
         assert_eq!(read_f32(&packed, BODY_MASK_FLAG_OFFSET), 0.0);
+        assert_eq!(read_f32(&packed, SOURCE_LINEAR_FLAG_OFFSET), 0.0);
+        assert!((read_f32(&packed, MIP_DETAIL_SCALE_OFFSET) - 1.0 / 1.24).abs() < 1e-6);
+        assert_eq!(read_f32(&packed, AMBIENT_OFFSET), 0.9);
+        assert_eq!(read_f32(&packed, AMBIENT_OFFSET + 8), 0.9);
+    }
+
+    #[test]
+    fn mip_and_ambient_analysis_contracts_are_stable() {
+        assert_eq!(mip_levels(6000, 4000), 6);
+        assert_eq!(mip_levels(384, 512), 3);
+        assert_eq!(mip_levels(63, 63), 1);
+        assert_eq!(dehaze_source_mip(6000, 4000, 6), 5);
+        assert_eq!(dehaze_source_mip(4096, 4096, 6), 4);
+        assert_eq!(dehaze_source_mip(1024, 512, 5), 2);
+
+        let mut pixels = Vec::with_capacity(16 * 16 * 8);
+        for index in 0..16 * 16 {
+            let rgb = if index < 8 {
+                [0.8, 0.82, 0.85]
+            } else {
+                [0.1, 0.12, 0.14]
+            };
+            for value in [rgb[0], rgb[1], rgb[2], 1.0] {
+                pixels.extend_from_slice(&half::f16::from_f32(value).to_le_bytes());
+            }
+        }
+        let ambient = estimate_ambient(&pixels, 16, 16, false);
+        assert!((ambient[0] - 0.8).abs() < 0.01);
+        assert!((ambient[1] - 0.82).abs() < 0.01);
+        assert!((ambient[2] - 0.85).abs() < 0.01);
+
+        let linear_pixels = (0..8)
+            .flat_map(|_| {
+                [0.25f32, 0.25, 0.25, 1.0]
+                    .into_iter()
+                    .flat_map(|value| half::f16::from_f32(value).to_le_bytes())
+            })
+            .collect::<Vec<_>>();
+        let linear_ambient = estimate_ambient(&linear_pixels, 4, 2, true);
+        let expected = linear_to_srgb(0.25);
+        assert!(linear_ambient
+            .iter()
+            .all(|value| (*value - expected).abs() < 0.001));
+    }
+
+    #[test]
+    fn calibration_matrix_preserves_the_neutral_axis() {
+        let params = AdjustParams {
+            calib_rh: 100.0,
+            calib_rs: 60.0,
+            calib_gh: -70.0,
+            calib_gs: 35.0,
+            calib_bh: 80.0,
+            calib_bs: -30.0,
+            ..Default::default()
+        };
+        let (matrix, enabled) = calibration_matrix(&params);
+        assert_eq!(enabled, 1.0);
+        for row in matrix {
+            assert!((row.into_iter().sum::<f32>() - 1.0).abs() < 5e-4, "{row:?}");
+        }
+        assert!(matrix
+            .into_iter()
+            .enumerate()
+            .any(|(row, values)| (values[row] - 1.0).abs() > 0.05));
+    }
+
+    #[test]
+    fn as_shot_wb_is_materialized_only_for_the_kelvin_sentinel() {
+        let sentinel = AdjustParams {
+            kelvin: 0.0,
+            tint: 5.0,
+            ..Default::default()
+        };
+        let as_shot = AsShotWb {
+            kelvin: 3400.0,
+            tint: 18.0,
+        };
+        let effective = effective_params_for_source(&sentinel, Some(as_shot));
+        assert_eq!(effective.kelvin, 3400.0);
+        assert_eq!(effective.tint, 23.0);
+
+        let explicit = AdjustParams {
+            kelvin: 5000.0,
+            tint: -7.0,
+            ..Default::default()
+        };
+        let untouched = effective_params_for_source(&explicit, Some(as_shot));
+        assert_eq!(untouched.kelvin, 5000.0);
+        assert_eq!(untouched.tint, -7.0);
+        assert_eq!(effective_params_for_source(&sentinel, None).kelvin, 0.0);
     }
 
     #[test]

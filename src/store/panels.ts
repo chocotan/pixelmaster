@@ -1,14 +1,14 @@
 import type { RenderParams } from "../types";
 
 export const HSL_SECTORS = [
-  { key: 0, name: "红", color: "#e05c5c", hue: 0 },
-  { key: 1, name: "橙", color: "#e0a44b", hue: 30 },
-  { key: 2, name: "黄", color: "#d9d24b", hue: 60 },
-  { key: 3, name: "绿", color: "#4caf7d", hue: 120 },
-  { key: 4, name: "青", color: "#4bc3d9", hue: 180 },
-  { key: 5, name: "蓝", color: "#5c8de0", hue: 240 },
-  { key: 6, name: "紫", color: "#9b7bff", hue: 275 },
-  { key: 7, name: "品红", color: "#d95cb8", hue: 320 },
+  { key: 0, name: "红色", color: "#e05c5c", hue: 0 },
+  { key: 1, name: "橙色", color: "#e0a44b", hue: 30 },
+  { key: 2, name: "黄色", color: "#d9d24b", hue: 60 },
+  { key: 3, name: "绿色", color: "#4caf7d", hue: 120 },
+  { key: 4, name: "浅绿色", color: "#4bc3d9", hue: 180 },
+  { key: 5, name: "蓝色", color: "#5c8de0", hue: 240 },
+  { key: 6, name: "紫色", color: "#9b7bff", hue: 275 },
+  { key: 7, name: "洋红色", color: "#d95cb8", hue: 320 },
 ] as const;
 
 export interface SliderDef {
@@ -32,37 +32,27 @@ export const PANELS: PanelDef[] = [
     sliders: [
       { key: "exposure", label: "曝光", min: -5, max: 5, step: 0.01 },
       { key: "contrast", label: "对比度", min: -100, max: 100, step: 1 },
+      { key: "brightness", label: "亮度", min: -100, max: 100, step: 1 },
       { key: "highlights", label: "高光", min: -100, max: 100, step: 1 },
       { key: "shadows", label: "阴影", min: -100, max: 100, step: 1 },
       { key: "whites", label: "白色", min: -100, max: 100, step: 1 },
       { key: "blacks", label: "黑色", min: -100, max: 100, step: 1 },
-    ],
-  },
-  {
-    id: "presence",
-    title: "偏好",
-    sliders: [
-      { key: "vibrance", label: "自然饱和度", min: -100, max: 100, step: 1 },
+      { key: "texture", label: "纹理", min: -100, max: 100, step: 1 },
+      { key: "clarity", label: "清晰度", min: -100, max: 100, step: 1 },
+      { key: "dehaze", label: "祛雾", min: -100, max: 100, step: 1 },
+      { key: "vibrance", label: "鲜艳度", min: -100, max: 100, step: 1 },
       { key: "saturation", label: "饱和度", min: -100, max: 100, step: 1 },
-    ],
-  },
-  {
-    id: "levels",
-    title: "色阶",
-    sliders: [
-      { key: "levelsInBlack", label: "输入黑场", min: 0, max: 0.5, step: 0.005 },
-      { key: "levelsInWhite", label: "输入白场", min: 0.5, max: 1, step: 0.005 },
-      { key: "levelsGamma", label: "中间调", min: 0.2, max: 5, step: 0.01 },
-      { key: "levelsOutBlack", label: "输出黑场", min: 0, max: 0.5, step: 0.005 },
-      { key: "levelsOutWhite", label: "输出白场", min: 0.5, max: 1, step: 0.005 },
     ],
   },
   {
     id: "detail",
     title: "细节",
     sliders: [
-      { key: "sharpen", label: "锐化", min: 0, max: 100, step: 1 },
-      { key: "noiseReduction", label: "降噪", min: 0, max: 100, step: 1 },
+      { key: "sharpen", label: "锐化", min: 0, max: 150, step: 1 },
+      { key: "sharpenRadius", label: "半径", min: 0.5, max: 3, step: 0.1 },
+      { key: "sharpenDetail", label: "细节", min: 0, max: 100, step: 1 },
+      { key: "noiseReduction", label: "噪点消除", min: 0, max: 100, step: 1 },
+      { key: "colorNoise", label: "减少杂色", min: 0, max: 100, step: 1 },
     ],
   },
   {

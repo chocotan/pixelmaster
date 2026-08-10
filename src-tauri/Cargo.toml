@@ -30,6 +30,12 @@ sha2 = "0.10"
 zstd = "0.13"
 tempfile = "3"
 
+# 生产构建必须启用 custom-protocol（pnpm tauri build 会自动打开；
+# 直接 cargo build 时需手动加 --features custom-protocol），
+# 否则 release 二进制仍走 devUrl，无 vite 时窗口黑屏。
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
 # 开发迭代优先编译速度（单机 16 核并行），发布时再换回 lto=true + codegen-units=1
 [profile.release]
 lto = "thin"

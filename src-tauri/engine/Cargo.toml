@@ -20,6 +20,10 @@ path = "src/bin/hslprobe.rs"
 name = "selftest"
 path = "src/bin/selftest.rs"
 
+[[bin]]
+name = "tonecheck"
+path = "src/bin/tonecheck.rs"
+
 [build-dependencies]
 bindgen = "0.72"
 
@@ -37,3 +41,7 @@ kamadak-exif = "0.6"
 [features]
 default = []
 turbo = ["turbojpeg"]
+
+[dev-dependencies]
+serde_json = "1"
+sha2 = "0.10"

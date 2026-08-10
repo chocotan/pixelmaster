@@ -1,6 +1,6 @@
-//! Image decode: RAW via LibRaw (decode + AHD demosaic + camera WB in one
+//! Image decode: RAW via LibRaw (decode + AHD demosaic + fixed daylight WB in one
 //! pass, same library RawTherapee uses) and raster via image crate.
-//! Output is always RGBA f16 (gamma-encoded, display space).
+//! Output is RGBA f16; RAW is linear sRGB and raster remains display-encoded sRGB.
 //!
 //! M0 note: AHD is LibRaw's mid-quality demosaic. Higher-quality algorithms
 //! (AMaZE/RCD, GPU port) are a planned optimization — reference:
@@ -11,7 +11,34 @@ use serde::Serialize;
 use std::io::{BufRead, Seek};
 use std::path::Path;
 
-pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v1";
+pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v3";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceEncoding {
+    #[default]
+    GammaSrgb,
+    LinearSrgb,
+}
+
+/// IEC 61966-2-1 sRGB encoding for a linear-light component.
+pub fn linear_to_srgb(value: f32) -> f32 {
+    let value = value.max(0.0);
+    if value <= 0.003_130_8 {
+        12.92 * value
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// IEC 61966-2-1 sRGB decoding for a display-encoded component.
+pub fn srgb_to_linear(value: f32) -> f32 {
+    let value = value.max(0.0);
+    if value <= 0.040_45 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -27,10 +54,18 @@ pub struct ExifInfo {
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
-    /// RGBA f16 little-endian, gamma-encoded
+    /// RGBA f16 little-endian. See `encoding` for the transfer function.
     pub pixels_f16: Vec<u8>,
+    pub encoding: SourceEncoding,
+    pub as_shot_wb: Option<crate::raw::AsShotWb>,
     pub format: String,
     pub exif: ExifInfo,
+}
+
+impl DecodedImage {
+    pub fn is_linear(&self) -> bool {
+        self.encoding == SourceEncoding::LinearSrgb
+    }
 }
 
 const RAW_EXTS: &[&str] = &[
@@ -84,7 +119,8 @@ pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
                 let di = ((y * tw + x) * 3) as usize;
                 for c in 0..3 {
                     let v = half::f16::from_le_bytes([px[si + c * 2], px[si + c * 2 + 1]]).to_f32();
-                    rgb[di + c] = (v.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0) as u8;
+                    // LibRaw fallback pixels are linear; JPEG previews are display sRGB.
+                    rgb[di + c] = (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
                 }
             }
         }
@@ -101,7 +137,8 @@ pub fn decode_file(path: &Path) -> Result<DecodedImage> {
     if source_decoder_route(path) == "libraw" {
         decode_raw(path, exif).with_context(|| format!("RAW decode failed: {}", path.display()))
     } else {
-        decode_raster(path, exif).with_context(|| format!("image decode failed: {}", path.display()))
+        decode_raster(path, exif)
+            .with_context(|| format!("image decode failed: {}", path.display()))
     }
 }
 
@@ -149,7 +186,7 @@ fn decode_raw(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
     // 只裁整行/整列都低于近黑阈值的部分，暗光照片的真实暗部不受影响。
     let (x0, y0, x1, y1) = crop_bounds(&raw.rgb16, w, h);
     let (cw, ch) = (x1 - x0, y1 - y0);
-    // RGB u16 (sRGB gamma) -> RGBA f16
+    // RGB u16 (linear sRGB) -> RGBA f16
     let mut out = vec![0u8; cw * ch * 8];
     for y in 0..ch {
         for x in 0..cw {
@@ -167,9 +204,15 @@ fn decode_raw(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
         width: cw as u32,
         height: ch as u32,
         pixels_f16: out,
+        encoding: SourceEncoding::LinearSrgb,
+        as_shot_wb: raw.as_shot_wb,
         format: format!("RAW · {camera}"),
         exif: ExifInfo {
-            camera: if exif.camera.is_empty() { camera } else { exif.camera },
+            camera: if exif.camera.is_empty() {
+                camera
+            } else {
+                exif.camera
+            },
             ..exif
         },
     })
@@ -178,19 +221,32 @@ fn decode_raw(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
 /// Find content bounds, cropping rows/cols that are entirely near-black
 /// (LibRaw rotation can leave masked-sensor bars inside the frame).
 fn crop_bounds(rgb: &[u16], w: usize, h: usize) -> (usize, usize, usize, usize) {
-    const BLACK: u16 = 600; // ~0.9% of 65535
-    let row_black = |y: usize| (0..w).step_by(2).all(|x| {
-        let i = (y * w + x) * 3;
-        rgb[i] < BLACK && rgb[i + 1] < BLACK && rgb[i + 2] < BLACK
-    });
-    let col_black = |x: usize| (0..h).step_by(2).all(|y| {
-        let i = (y * w + x) * 3;
-        rgb[i] < BLACK && rgb[i + 1] < BLACK && rgb[i + 2] < BLACK
-    });
+    // Exact linear-light equivalent of the former 600/65535 display-sRGB threshold.
+    const BLACK: u16 = 47;
+    let row_black = |y: usize| {
+        (0..w).step_by(2).all(|x| {
+            let i = (y * w + x) * 3;
+            rgb[i] < BLACK && rgb[i + 1] < BLACK && rgb[i + 2] < BLACK
+        })
+    };
+    let col_black = |x: usize| {
+        (0..h).step_by(2).all(|y| {
+            let i = (y * w + x) * 3;
+            rgb[i] < BLACK && rgb[i + 1] < BLACK && rgb[i + 2] < BLACK
+        })
+    };
     let x0 = (0..w / 4).find(|&x| !col_black(x)).unwrap_or(0);
-    let x1 = (3 * w / 4..w).rev().find(|&x| !col_black(x)).map(|x| x + 1).unwrap_or(w);
+    let x1 = (3 * w / 4..w)
+        .rev()
+        .find(|&x| !col_black(x))
+        .map(|x| x + 1)
+        .unwrap_or(w);
     let y0 = (0..h / 4).find(|&y| !row_black(y)).unwrap_or(0);
-    let y1 = (3 * h / 4..h).rev().find(|&y| !row_black(y)).map(|y| y + 1).unwrap_or(h);
+    let y1 = (3 * h / 4..h)
+        .rev()
+        .find(|&y| !row_black(y))
+        .map(|y| y + 1)
+        .unwrap_or(h);
     (x0, y0, x1.max(x0 + 256), y1.max(y0 + 256))
 }
 
@@ -209,7 +265,300 @@ fn decode_raster(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
         width: w,
         height: h,
         pixels_f16: out,
+        encoding: SourceEncoding::GammaSrgb,
+        as_shot_wb: None,
         format: "Raster".into(),
         exif,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+    use sha2::{Digest, Sha256};
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct RawGoldenManifest {
+        decoder_revision: String,
+        cases: Vec<RawGoldenCase>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct RawGoldenCase {
+        file: String,
+        sha256: String,
+        width: u32,
+        height: u32,
+        as_shot_kelvin: f32,
+        as_shot_kelvin_tolerance: f32,
+        as_shot_tint: f32,
+        as_shot_tint_tolerance: f32,
+        median_luma: f32,
+        median_luma_tolerance: f32,
+        max_clipped_fraction: f32,
+    }
+
+    fn raw_stats(decoded: &DecodedImage) -> (f32, f32) {
+        let pixel_count = decoded.width as usize * decoded.height as usize;
+        let stride = (pixel_count / 65_536).max(1);
+        let mut samples = Vec::with_capacity(pixel_count / stride + 1);
+        let mut clipped = 0usize;
+        for pixel in (0..pixel_count).step_by(stride) {
+            let offset = pixel * 8;
+            let mut rgb = [0.0f32; 3];
+            for channel in 0..3 {
+                rgb[channel] = half::f16::from_le_bytes([
+                    decoded.pixels_f16[offset + channel * 2],
+                    decoded.pixels_f16[offset + channel * 2 + 1],
+                ])
+                .to_f32();
+            }
+            clipped += usize::from(rgb.iter().any(|value| *value >= 0.999));
+            samples.push(rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722);
+        }
+        samples.sort_unstable_by(f32::total_cmp);
+        (
+            samples[samples.len() / 2],
+            clipped as f32 / samples.len() as f32,
+        )
+    }
+
+    #[test]
+    fn repository_arw_decodes_as_scene_linear_without_forced_clipping() {
+        let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example-arw/DSC08947.ARW");
+        let path = if let Some(configured) = std::env::var_os("PM_RAW_CORPUS") {
+            let configured = std::path::PathBuf::from(configured);
+            if configured.is_dir() {
+                eprintln!("PM_RAW_CORPUS directory is covered by the strict manifest test");
+                return;
+            }
+            assert!(
+                configured.is_file(),
+                "PM_RAW_CORPUS must point to a RAW file or manifested corpus directory: {}",
+                configured.display()
+            );
+            configured
+        } else if local.is_file() {
+            local
+        } else {
+            eprintln!("PM_RAW_CORPUS unset; real RAW integration test explicitly skipped");
+            return;
+        };
+        let decoded = decode_file(&path).expect("configured RAW should decode");
+        assert_eq!(decoded.encoding, SourceEncoding::LinearSrgb);
+        let as_shot = decoded
+            .as_shot_wb
+            .expect("ARW should expose camera WB metadata");
+        assert!((2000.0..=12000.0).contains(&as_shot.kelvin), "{as_shot:?}");
+        assert!((-100.0..=100.0).contains(&as_shot.tint), "{as_shot:?}");
+        assert!(decoded.width >= 4000 && decoded.height >= 6000);
+        assert_eq!(
+            decoded.pixels_f16.len(),
+            decoded.width as usize * decoded.height as usize * 8
+        );
+
+        let (median, clipped_fraction) = raw_stats(&decoded);
+        assert!(median < 0.35, "linear median unexpectedly bright: {median}");
+        assert!(
+            clipped_fraction < 0.01,
+            "no-auto-bright RAW has excessive clipping: {clipped_fraction}"
+        );
+    }
+
+    #[test]
+    fn configured_raw_golden_corpus_matches_manifest() {
+        let Some(configured) = std::env::var_os("PM_RAW_CORPUS") else {
+            eprintln!("PM_RAW_CORPUS unset; strict RAW golden corpus test explicitly skipped");
+            return;
+        };
+        let root = std::path::PathBuf::from(configured);
+        if !root.is_dir() {
+            eprintln!("PM_RAW_CORPUS is a single file; strict manifest test explicitly skipped");
+            return;
+        }
+        let root = root
+            .canonicalize()
+            .expect("RAW corpus directory must be readable");
+        let manifest_path = root.join("manifest.json");
+        let manifest_bytes = std::fs::read(&manifest_path).unwrap_or_else(|error| {
+            panic!(
+                "configured RAW corpus requires {}: {error}",
+                manifest_path.display()
+            )
+        });
+        let manifest: RawGoldenManifest = serde_json::from_slice(&manifest_bytes)
+            .expect("RAW corpus manifest must match the documented schema");
+        assert_eq!(
+            manifest.decoder_revision, SOURCE_DECODER_REVISION,
+            "RAW golden values must be regenerated after a decoder-contract revision"
+        );
+        assert!(
+            !manifest.cases.is_empty(),
+            "RAW corpus manifest has no cases"
+        );
+
+        for case in manifest.cases {
+            assert!(
+                case.sha256.len() == 64 && case.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "{} has an invalid SHA-256",
+                case.file
+            );
+            assert!(
+                case.width >= 256 && case.height >= 256,
+                "{} has implausible dimensions",
+                case.file
+            );
+            assert!(
+                case.as_shot_kelvin.is_finite()
+                    && (1500.0..=25000.0).contains(&case.as_shot_kelvin),
+                "{} has an invalid as-shot Kelvin",
+                case.file
+            );
+            assert!(
+                case.as_shot_kelvin_tolerance.is_finite()
+                    && (0.0..=250.0).contains(&case.as_shot_kelvin_tolerance),
+                "{} Kelvin tolerance must be within 0..=250K",
+                case.file
+            );
+            assert!(
+                case.as_shot_tint.is_finite() && (-100.0..=100.0).contains(&case.as_shot_tint),
+                "{} has an invalid as-shot tint",
+                case.file
+            );
+            assert!(
+                case.as_shot_tint_tolerance.is_finite()
+                    && (0.0..=5.0).contains(&case.as_shot_tint_tolerance),
+                "{} tint tolerance must be within 0..=5",
+                case.file
+            );
+            assert!(
+                case.median_luma.is_finite() && (0.0..=1.0).contains(&case.median_luma),
+                "{} has an invalid median luma",
+                case.file
+            );
+            assert!(
+                case.median_luma_tolerance.is_finite()
+                    && (0.0..=0.02).contains(&case.median_luma_tolerance),
+                "{} median-luma tolerance must be within 0..=0.02",
+                case.file
+            );
+            assert!(
+                case.max_clipped_fraction.is_finite()
+                    && (0.0..=0.05).contains(&case.max_clipped_fraction),
+                "{} clipped-fraction limit must be within 0..=0.05",
+                case.file
+            );
+            let candidate = root
+                .join(&case.file)
+                .canonicalize()
+                .unwrap_or_else(|error| {
+                    panic!("RAW golden file {} is unreadable: {error}", case.file)
+                });
+            assert!(
+                candidate.starts_with(&root),
+                "RAW golden file escapes corpus root: {}",
+                case.file
+            );
+            assert_eq!(
+                source_decoder_route(&candidate),
+                "libraw",
+                "RAW golden case must use a supported RAW extension: {}",
+                case.file
+            );
+            let bytes = std::fs::read(&candidate).expect("RAW golden file must be readable");
+            let digest = format!("{:x}", Sha256::digest(&bytes));
+            assert_eq!(
+                digest.to_ascii_lowercase(),
+                case.sha256.to_ascii_lowercase(),
+                "RAW golden asset hash changed: {}",
+                case.file
+            );
+            let decoded = decode_file(&candidate).unwrap_or_else(|error| {
+                panic!("RAW golden decode failed for {}: {error}", case.file)
+            });
+            assert_eq!(
+                decoded.encoding,
+                SourceEncoding::LinearSrgb,
+                "{}",
+                case.file
+            );
+            assert_eq!(
+                (decoded.width, decoded.height),
+                (case.width, case.height),
+                "{}",
+                case.file
+            );
+            assert_eq!(
+                decoded.pixels_f16.len(),
+                decoded.width as usize * decoded.height as usize * 8,
+                "{}",
+                case.file
+            );
+            let as_shot = decoded
+                .as_shot_wb
+                .unwrap_or_else(|| panic!("RAW golden lacks as-shot WB: {}", case.file));
+            assert!(
+                (as_shot.kelvin - case.as_shot_kelvin).abs() <= case.as_shot_kelvin_tolerance,
+                "{} as-shot Kelvin drifted: expected {} +/- {}, got {}",
+                case.file,
+                case.as_shot_kelvin,
+                case.as_shot_kelvin_tolerance,
+                as_shot.kelvin
+            );
+            assert!(
+                (as_shot.tint - case.as_shot_tint).abs() <= case.as_shot_tint_tolerance,
+                "{} as-shot tint drifted: expected {} +/- {}, got {}",
+                case.file,
+                case.as_shot_tint,
+                case.as_shot_tint_tolerance,
+                as_shot.tint
+            );
+            let (median, clipped_fraction) = raw_stats(&decoded);
+            assert!(
+                (median - case.median_luma).abs() <= case.median_luma_tolerance,
+                "{} median luma drifted: expected {} +/- {}, got {}",
+                case.file,
+                case.median_luma,
+                case.median_luma_tolerance,
+                median
+            );
+            assert!(
+                clipped_fraction <= case.max_clipped_fraction,
+                "{} clipped fraction {} exceeds {}",
+                case.file,
+                clipped_fraction,
+                case.max_clipped_fraction
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "developer utility: prints one manifest case for a licensed RAW file"]
+    fn print_raw_golden_manifest_case() {
+        let path = std::env::var_os("PM_RAW_CORPUS")
+            .map(std::path::PathBuf::from)
+            .expect("set PM_RAW_CORPUS to one RAW file");
+        assert!(path.is_file(), "PM_RAW_CORPUS must be one RAW file");
+        let bytes = std::fs::read(&path).expect("RAW file must be readable");
+        let decoded = decode_file(&path).expect("RAW file must decode");
+        let as_shot = decoded.as_shot_wb.expect("RAW file must expose as-shot WB");
+        let (median_luma, clipped_fraction) = raw_stats(&decoded);
+        let case = serde_json::json!({
+            "file": path.file_name().and_then(|name| name.to_str()).expect("UTF-8 file name"),
+            "sha256": format!("{:x}", Sha256::digest(&bytes)),
+            "width": decoded.width,
+            "height": decoded.height,
+            "asShotKelvin": as_shot.kelvin,
+            "asShotKelvinTolerance": 75.0,
+            "asShotTint": as_shot.tint,
+            "asShotTintTolerance": 1.0,
+            "medianLuma": median_luma,
+            "medianLumaTolerance": 0.005,
+            "maxClippedFraction": (clipped_fraction + 0.001).max(0.01),
+        });
+        println!("{}", serde_json::to_string_pretty(&case).unwrap());
+    }
 }

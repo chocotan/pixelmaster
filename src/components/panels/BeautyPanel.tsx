@@ -198,6 +198,7 @@ export default function BeautyPanel() {
   };
 
   const hasFaces = Boolean(ai && ai.faces.length > 0);
+  const resetParams = useStore((s) => s.resetParams);
   return (
     <>
       <Section title="AI 局部修复" open>
@@ -274,7 +275,7 @@ export default function BeautyPanel() {
 
       {hasFaces ? (
         <>
-          <Section title="皮肤" open>
+          <Section title="皮肤" open onReset={() => resetParams(["skinSmooth", "skinTexture", "skinGlow", "faceBright", "faceSkinUniform", "bodySkinUniform", "skinWhiten", "skinRuddy"])}>
             <Slider k="skinSmooth" label="磨皮" min={0} max={100} step={1} />
             <Slider k="skinTexture" label="纹理度" min={-100} max={100} step={1} />
             <Slider k="skinGlow" label="光泽度" min={0} max={100} step={1} />
@@ -284,20 +285,20 @@ export default function BeautyPanel() {
             <Slider k="skinWhiten" label="美白" min={0} max={100} step={1} />
             <Slider k="skinRuddy" label="红润" min={0} max={100} step={1} />
           </Section>
-          <Section title="祛除瑕疵" open>
+          <Section title="祛除瑕疵" open onReset={() => resetParams(["blemish", "keepTexture", "deoil", "darkCircle"])}>
             <Slider k="blemish" label="祛斑祛痘" min={0} max={100} step={1} />
             <Slider k="keepTexture" label="质感保留" min={0} max={100} step={1} />
             <Slider k="deoil" label="祛油光" min={0} max={100} step={1} />
             <Slider k="darkCircle" label="祛黑眼圈" min={0} max={100} step={1} />
           </Section>
-          <Section title="眼睛增强">
+          <Section title="眼睛增强" onReset={() => resetParams(["eyeBright", "eyeRed"])}>
             <Slider k="eyeBright" label="亮眼" min={0} max={100} step={1} />
             <Slider k="eyeRed" label="祛红血丝" min={0} max={100} step={1} />
           </Section>
-          <Section title="牙齿美化">
+          <Section title="牙齿美化" onReset={() => resetParams(["teethWhite"])}>
             <Slider k="teethWhite" label="牙齿美白" min={0} max={100} step={1} />
           </Section>
-          <Section title="面部重塑">
+          <Section title="面部重塑" onReset={() => resetParams(["faceSlim", "faceSmall", "vFace", "chinLen", "chinSharp", "eyeSize", "eyeDist", "noseSize", "mouthSize", "mouthWidth"])}>
             <Slider k="faceSlim" label="瘦脸" min={-100} max={100} step={1} />
             <Slider k="faceSmall" label="小脸" min={-100} max={100} step={1} />
             <Slider k="vFace" label="V脸" min={-100} max={100} step={1} />

@@ -58,7 +58,7 @@ pub fn snapshot_source(
         File::open(path).with_context(|| format!("打开源文件失败: {}", path.display()))?;
     let mut hasher = Sha256::new();
     let mut byte_len = 0u64;
-    let mut chunk = [0u8; 1024 * 1024];
+    let mut chunk = vec![0u8; 1024 * 1024]; // 堆分配：栈上 1 MiB 数组会在分析线程耗尽栈（栈探针 SIGSEGV）
     loop {
         let count = source
             .read(&mut chunk)
@@ -114,7 +114,7 @@ pub fn compute_source_fingerprint(
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut hasher = Sha256::new();
     let mut byte_len = 0u64;
-    let mut chunk = [0u8; 1024 * 1024];
+    let mut chunk = vec![0u8; 1024 * 1024]; // 堆分配：栈上 1 MiB 数组会在分析线程耗尽栈（栈探针 SIGSEGV）
     loop {
         let count = reader
             .read(&mut chunk)

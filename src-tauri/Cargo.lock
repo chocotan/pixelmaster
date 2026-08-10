@@ -2897,6 +2897,8 @@ dependencies = [
  "kamadak-exif",
  "pollster",
  "serde",
+ "serde_json",
+ "sha2",
  "turbojpeg",
  "wgpu",
 ]

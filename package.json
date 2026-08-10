@@ -9,6 +9,10 @@
     "models:list": "cargo run --manifest-path src-tauri/Cargo.toml -p pm-ai --bin modelctl -- list",
     "models:verify": "cargo run --manifest-path src-tauri/Cargo.toml -p pm-ai --bin modelctl -- verify",
     "models:release-check": "cargo run --manifest-path src-tauri/Cargo.toml -p pm-ai --bin modelctl -- release-check",
+    "test:example-raw": "bash scripts/verify-example-raw.sh",
+    "test:tone-sweep": "cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin tonecheck -- example-arw/DSC08947.ARW /tmp/pixelmaster-tonecheck",
+    "verify:example-raw": "bash scripts/verify-example-raw.sh --release",
+    "verify:release": "bash scripts/verify-release.sh",
     "tauri": "tauri"
   },
   "dependencies": {

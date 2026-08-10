@@ -37,6 +37,7 @@ pub struct SourceInfo {
     pub height: u32,
     pub format: String,
     pub exif: pm_engine::ExifInfo,
+    pub as_shot_wb: Option<pm_engine::AsShotWb>,
     pub mip_levels: u32,
 }
 
@@ -111,9 +112,14 @@ impl From<&AppState> for AnalysisResources {
 
 fn decoded_rgb_channel(decoded: &pm_engine::DecodedImage, x: u32, y: u32, channel: usize) -> f32 {
     let offset = (y as usize * decoded.width as usize + x as usize) * 8 + channel * 2;
-    half::f16::from_le_bytes([decoded.pixels_f16[offset], decoded.pixels_f16[offset + 1]])
-        .to_f32()
-        .clamp(0.0, 1.0)
+    let mut value =
+        half::f16::from_le_bytes([decoded.pixels_f16[offset], decoded.pixels_f16[offset + 1]])
+            .to_f32()
+            .clamp(0.0, 1.0);
+    if decoded.is_linear() {
+        value = pm_engine::linear_to_srgb(value);
+    }
+    value
 }
 
 /// Build a bounded immutable proxy directly from the already-decoded source. Aligning the first
@@ -2327,6 +2333,7 @@ pub async fn select_photo(
         height: img.height,
         format: img.format.clone(),
         exif: img.exif.clone(),
+        as_shot_wb: img.as_shot_wb,
         mip_levels: 0,
     };
     let source_key = fingerprint.cache_key();
@@ -2604,7 +2611,7 @@ pub fn startup_set() -> Option<String> {
     std::env::var("PM_SET").ok()
 }
 
-/// Headless regression: initial right tab ("beauty" | "develop").
+/// Headless regression: initial right tab ("develop" | "local" | "beauty").
 #[tauri::command]
 pub fn startup_tab() -> Option<String> {
     std::env::var("PM_TAB").ok()
@@ -2620,6 +2627,15 @@ pub fn startup_export() -> Option<String> {
 #[tauri::command]
 pub fn startup_save() -> Option<String> {
     std::env::var("PM_SAVE").ok()
+}
+
+fn perf_logging_enabled() -> bool {
+    std::env::var("PM_PERF_LOG").ok().is_some_and(|value| {
+        matches!(
+            value.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 /// Render one adjusted frame. Returns JPEG bytes via Tauri's binary IPC
@@ -2650,17 +2666,31 @@ pub async fn render_frame(
         if width == 0 { 1920 } else { width },
         if height == 0 { 1080 } else { height },
     );
+    let t_start = std::time::Instant::now();
     update_warp(&state, &effective);
+    let t_warp = t_start.elapsed();
     let frame = state
         .engine
         .render_rgba(w, h, &effective)
         .map_err(|e| format!("render failed: {e}"))?;
+    let t_render = t_start.elapsed();
     ensure_current_photo(&state, &photo_path)?;
     if persist_params {
         sync_render_target(&state, &req, active_instance_id);
     }
     let (jpeg, _) =
         pm_engine::encode_jpeg(&frame, 90).map_err(|e| format!("encode failed: {e}"))?;
+    let t_encode = t_start.elapsed();
+    if perf_logging_enabled() {
+        eprintln!(
+            "[perf] {w}x{h} warp={:.1}ms gpu={:.1}ms render_wait={:.1}ms encode={:.1}ms total={:.1}ms",
+            t_warp.as_secs_f64() * 1000.0,
+            frame.gpu_ms,
+            (t_render - t_warp).as_secs_f64() * 1000.0,
+            (t_encode - t_render).as_secs_f64() * 1000.0,
+            t_encode.as_secs_f64() * 1000.0,
+        );
+    }
     Ok(tauri::ipc::Response::new(jpeg))
 }
 
@@ -3961,6 +3991,8 @@ mod analysis_contract_tests {
             width: 1025,
             height: 1,
             pixels_f16,
+            encoding: pm_engine::SourceEncoding::GammaSrgb,
+            as_shot_wb: None,
             format: "fixture".into(),
             exif: Default::default(),
         };
@@ -3969,6 +4001,28 @@ mod analysis_contract_tests {
         assert_eq!(proxy.get_pixel(0, 0)[0], 0);
         assert_eq!(proxy.get_pixel(1023, 0)[0], 0);
         assert!((120..=136).contains(&proxy.get_pixel(512, 0)[0]));
+    }
+
+    #[test]
+    fn analysis_proxy_encodes_linear_sources_to_display_srgb() {
+        let mut pixels_f16 = Vec::with_capacity(8);
+        for value in [0.25, 0.25, 0.25, 1.0] {
+            pixels_f16.extend_from_slice(&half::f16::from_f32(value).to_le_bytes());
+        }
+        let decoded = pm_engine::DecodedImage {
+            width: 1,
+            height: 1,
+            pixels_f16,
+            encoding: pm_engine::SourceEncoding::LinearSrgb,
+            as_shot_wb: None,
+            format: "linear fixture".into(),
+            exif: Default::default(),
+        };
+        let proxy = analysis_proxy(&decoded).unwrap();
+        let expected = (pm_engine::linear_to_srgb(0.25) * 255.0).round() as i32;
+        for channel in proxy.get_pixel(0, 0).0 {
+            assert!((channel as i32 - expected).abs() <= 1);
+        }
     }
 
     #[test]

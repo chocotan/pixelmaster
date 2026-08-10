@@ -3,8 +3,8 @@
 //! One instance per decode call — LibRaw instances are not thread-safe,
 //! but independent instances decode concurrently without issue.
 //!
-//! Pipeline: open_file -> set params (camera WB, 16-bit sRGB, AHD) ->
-//! unpack -> dcraw_process -> make_mem_image (interleaved RGB u16).
+//! Pipeline: open_file -> set params (fixed daylight WB, camera matrix,
+//! 16-bit linear sRGB, AHD, no auto-bright) -> unpack -> dcraw_process -> make_mem_image.
 
 use anyhow::{bail, Context, Result};
 use std::ffi::CString;
@@ -50,13 +50,159 @@ pub fn extract_thumb_jpeg(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AsShotWb {
+    pub kelvin: f32,
+    pub tint: f32,
+}
+
 pub struct DevelopedRaw {
     pub width: u32,
     pub height: u32,
-    /// interleaved RGB, 16-bit, sRGB gamma
+    /// Interleaved RGB, 16-bit linear sRGB at LibRaw's fixed daylight reference.
     pub rgb16: Vec<u16>,
     pub make: String,
     pub model: String,
+    pub as_shot_wb: Option<AsShotWb>,
+}
+
+fn kelvin2xy(k_in: f32) -> [f32; 2] {
+    let k = k_in.clamp(1667.0, 25000.0);
+    let x = if k < 4000.0 {
+        -0.2661239e9 / (k * k * k) - 0.2343589e6 / (k * k) + 0.8776956e3 / k + 0.179910
+    } else if k <= 7000.0 {
+        -4.6070e9 / (k * k * k) + 2.9678e6 / (k * k) + 0.09911e3 / k + 0.244063
+    } else {
+        -2.0064e9 / (k * k * k) + 1.9018e6 / (k * k) + 0.24748e3 / k + 0.237040
+    };
+    let y = if k < 4000.0 {
+        -1.1063814 * x * x * x - 1.34811020 * x * x + 2.18555832 * x - 0.20219683
+    } else {
+        -3.0 * x * x + 2.87 * x - 0.275
+    };
+    [x, y]
+}
+
+fn solve_kelvin_tint(xy: [f32; 2]) -> Option<AsShotWb> {
+    if !xy[0].is_finite()
+        || !xy[1].is_finite()
+        || !(0.2..=0.5).contains(&xy[0])
+        || !(0.2..=0.5).contains(&xy[1])
+    {
+        return None;
+    }
+    const AXIS: [f32; 2] = [-0.02, 0.05];
+    const AXIS_NORM: f32 = AXIS[0] * AXIS[0] + AXIS[1] * AXIS[1];
+    let evaluate = |kelvin: f32| {
+        let base = kelvin2xy(kelvin);
+        let delta = [xy[0] - base[0], xy[1] - base[1]];
+        let tint_fraction =
+            ((delta[0] * AXIS[0] + delta[1] * AXIS[1]) / AXIS_NORM).clamp(-1.0, 1.0);
+        let predicted = [
+            base[0] + AXIS[0] * tint_fraction,
+            base[1] + AXIS[1] * tint_fraction,
+        ];
+        let error = (xy[0] - predicted[0]).powi(2) + (xy[1] - predicted[1]).powi(2);
+        (error, tint_fraction * 100.0)
+    };
+
+    let mut best = (f32::INFINITY, 6500.0, 0.0);
+    for kelvin in (2000..=12000).step_by(25) {
+        let (error, tint) = evaluate(kelvin as f32);
+        if error < best.0 {
+            best = (error, kelvin as f32, tint);
+        }
+    }
+    let start = (best.1 as i32 - 25).max(2000);
+    let end = (best.1 as i32 + 25).min(12000);
+    for kelvin in start..=end {
+        let (error, tint) = evaluate(kelvin as f32);
+        if error < best.0 {
+            best = (error, kelvin as f32, tint);
+        }
+    }
+    Some(AsShotWb {
+        kelvin: best.1,
+        tint: best.2.clamp(-100.0, 100.0),
+    })
+}
+
+fn xy_from_xyz(xyz: [f32; 3]) -> Option<[f32; 2]> {
+    let sum = xyz[0] + xyz[1] + xyz[2];
+    if !sum.is_finite() || sum <= 1e-6 || xyz.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    Some([xyz[0] / sum, xyz[1] / sum])
+}
+
+fn estimate_as_shot_wb(
+    cam_mul: [f32; 4],
+    pre_mul: [f32; 4],
+    rgb_cam: [[f32; 4]; 3],
+    cam_xyz: [[f32; 3]; 4],
+    as_shot_applied: bool,
+) -> Option<AsShotWb> {
+    if as_shot_applied
+        || cam_mul[..3]
+            .iter()
+            .any(|value| !value.is_finite() || *value <= 1e-4)
+    {
+        return None;
+    }
+
+    let primary = if pre_mul[..3]
+        .iter()
+        .all(|value| value.is_finite() && *value > 1e-4)
+    {
+        let ratio = [
+            pre_mul[0] / cam_mul[0],
+            pre_mul[1] / cam_mul[1],
+            pre_mul[2] / cam_mul[2],
+        ];
+        let multiplier = [
+            rgb_cam[0][0] * ratio[0] + rgb_cam[0][1] * ratio[1] + rgb_cam[0][2] * ratio[2],
+            rgb_cam[1][0] * ratio[0] + rgb_cam[1][1] * ratio[1] + rgb_cam[1][2] * ratio[2],
+            rgb_cam[2][0] * ratio[0] + rgb_cam[2][1] * ratio[1] + rgb_cam[2][2] * ratio[2],
+        ];
+        if multiplier
+            .iter()
+            .all(|value| value.is_finite() && *value > 1e-4)
+        {
+            let white_rgb = [
+                1.0 / multiplier[0],
+                1.0 / multiplier[1],
+                1.0 / multiplier[2],
+            ];
+            let xyz = [
+                0.4124564 * white_rgb[0] + 0.3575761 * white_rgb[1] + 0.1804375 * white_rgb[2],
+                0.2126729 * white_rgb[0] + 0.7151522 * white_rgb[1] + 0.0721750 * white_rgb[2],
+                0.0193339 * white_rgb[0] + 0.1191920 * white_rgb[1] + 0.9503041 * white_rgb[2],
+            ];
+            xy_from_xyz(xyz).and_then(solve_kelvin_tint)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if primary.is_some() {
+        return primary;
+    }
+
+    let camera_neutral = [1.0 / cam_mul[0], 1.0 / cam_mul[1], 1.0 / cam_mul[2]];
+    let xyz = [
+        cam_xyz[0][0] * camera_neutral[0]
+            + cam_xyz[1][0] * camera_neutral[1]
+            + cam_xyz[2][0] * camera_neutral[2],
+        cam_xyz[0][1] * camera_neutral[0]
+            + cam_xyz[1][1] * camera_neutral[1]
+            + cam_xyz[2][1] * camera_neutral[2],
+        cam_xyz[0][2] * camera_neutral[0]
+            + cam_xyz[1][2] * camera_neutral[1]
+            + cam_xyz[2][2] * camera_neutral[2],
+    ];
+    xy_from_xyz(xyz).and_then(solve_kelvin_tint)
 }
 
 fn err_str(ret: std::ffi::c_int) -> String {
@@ -66,7 +212,11 @@ fn err_str(ret: std::ffi::c_int) -> String {
 }
 
 fn c_str(bytes: &[std::ffi::c_char]) -> String {
-    let v: Vec<u8> = bytes.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    let v: Vec<u8> = bytes
+        .iter()
+        .take_while(|&&c| c != 0)
+        .map(|&c| c as u8)
+        .collect();
     String::from_utf8_lossy(&v).trim().to_string()
 }
 
@@ -78,17 +228,28 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
             bail!("libraw_init failed");
         }
         let result = (|| {
+            let params = &mut (*data).params;
+            params.use_camera_wb = 0; // fixed daylight reference; Kelvin is applied in the shader
+            params.use_camera_matrix = 3;
+            params.output_bps = 16;
+            params.output_color = 1; // sRGB primaries
+            params.user_qual = 3; // AHD demosaic
+            params.no_auto_bright = 1;
+            params.gamm[0] = 1.0;
+            params.gamm[1] = 1.0;
+
             let ret = ffi::libraw_open_file(data, cpath.as_ptr());
             if ret != 0 {
                 bail!("libraw_open_file: {}", err_str(ret));
             }
-
-            let params = &mut (*data).params;
-            params.use_camera_wb = 1;
-            params.output_bps = 16;
-            params.output_color = 1; // sRGB
-            params.user_qual = 3; // AHD demosaic
-            params.no_auto_bright = 0;
+            let color = &(*data).color;
+            let as_shot_wb = estimate_as_shot_wb(
+                color.cam_mul,
+                color.pre_mul,
+                color.rgb_cam,
+                color.cam_xyz,
+                color.as_shot_wb_applied != 0,
+            );
 
             let ret = ffi::libraw_unpack(data);
             if ret != 0 {
@@ -106,7 +267,11 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
             }
             let img = &*img;
             if img.bits != 16 || img.colors != 3 {
-                bail!("unexpected mem_image format: bits={} colors={}", img.bits, img.colors);
+                bail!(
+                    "unexpected mem_image format: bits={} colors={}",
+                    img.bits,
+                    img.colors
+                );
             }
             let n = img.data_size as usize / 2;
             let rgb16 = std::slice::from_raw_parts(img.data.as_ptr() as *const u16, n).to_vec();
@@ -118,10 +283,53 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
                 rgb16,
                 make,
                 model,
+                as_shot_wb,
             })
         })();
         ffi::libraw_close(data);
         result
     }
     .with_context(|| format!("LibRaw develop failed: {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity_rgb_cam() -> [[f32; 4]; 3] {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]
+    }
+
+    #[test]
+    fn kelvin_tint_solver_matches_shader_model() {
+        let base = kelvin2xy(3400.0);
+        let wb = solve_kelvin_tint([base[0] - 0.02 * 0.20, base[1] + 0.05 * 0.20])
+            .expect("valid white point");
+        assert!((wb.kelvin - 3400.0).abs() <= 30.0, "{wb:?}");
+        assert!((wb.tint - 20.0).abs() <= 3.0, "{wb:?}");
+    }
+
+    #[test]
+    fn daylight_camera_multipliers_resolve_to_d65() {
+        let wb = estimate_as_shot_wb([1.0; 4], [1.0; 4], identity_rgb_cam(), [[0.0; 3]; 4], false)
+            .expect("daylight WB");
+        assert!((wb.kelvin - 6500.0).abs() <= 80.0, "{wb:?}");
+        assert!(wb.tint.abs() <= 3.0, "{wb:?}");
+    }
+
+    #[test]
+    fn invalid_or_already_applied_camera_wb_is_rejected() {
+        assert!(
+            estimate_as_shot_wb([0.0; 4], [1.0; 4], identity_rgb_cam(), [[0.0; 3]; 4], false,)
+                .is_none()
+        );
+        assert!(
+            estimate_as_shot_wb([1.0; 4], [1.0; 4], identity_rgb_cam(), [[0.0; 3]; 4], true,)
+                .is_none()
+        );
+    }
 }

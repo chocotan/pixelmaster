@@ -214,7 +214,9 @@ pub fn verify_file(model: &ModelRecord, path: impl AsRef<Path>) -> Result<()> {
     let file = File::open(path).with_context(|| format!("打开模型失败: {}", path.display()))?;
     let mut reader = BufReader::with_capacity(1024 * 1024, file);
     let mut hasher = Sha256::new();
-    let mut chunk = [0u8; 1024 * 1024];
+    // 读缓冲放堆上：1 MiB 栈数组在分析工作线程（含大帧调用链）上会耗尽栈，
+    // 曾在 release+thin LTO 下内联进 model_path 闭包导致栈探针 SIGSEGV
+    let mut chunk = vec![0u8; 1024 * 1024];
     loop {
         let count = reader.read(&mut chunk)?;
         if count == 0 {

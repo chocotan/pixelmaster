@@ -1,13 +1,14 @@
 @import "tailwindcss";
 
 :root {
-  --bg: #16181d;
-  --panel: #1e2128;
-  --hairline: #2b303b;
-  --accent: #6e8bff;
-  --ai: #9b7bff;
-  --text: #e8eaf0;
-  --text-2: #9ba1ae;
+  --bg: #eef0f4;
+  --panel: #ffffff;
+  --hairline: #d6d9e0;
+  --accent: #3b5dd9;
+  --ai: #7c5ce0;
+  --text: #23262d;
+  --text-2: #5f6572;
+  --text-3: #9aa0ab;
 }
 
 html,
@@ -38,5 +39,14 @@ input[type="range"]::-webkit-slider-thumb {
   height: 12px;
   border-radius: 50%;
   background: #fff;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(0, 0, 0, 0.18);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+}
+
+/* 白平衡渐变滑杆（LR 语义：蓝↔琥珀、绿↔品红） */
+input[type="range"].wb-temp {
+  background: linear-gradient(to right, #3b5dd9, #9db3e8 28%, #cfcfcf 50%, #f0d98a 72%, #e8b93c);
+}
+input[type="range"].wb-tint {
+  background: linear-gradient(to right, #3fae5a, #9ecf9e 28%, #cfcfcf 50%, #e09ad0 72%, #c93f9e);
 }

@@ -5,6 +5,7 @@ src-tauri/target/
 *.tsbuildinfo
 models/
 example-raw/
+example-arw/
 .mcp.json
 .pi-subagents/
 .learnings/

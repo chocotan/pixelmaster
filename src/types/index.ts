@@ -14,6 +14,7 @@ export interface SourceInfo {
   height: number;
   format: string;
   exif: ExifInfo;
+  asShotWb: { kelvin: number; tint: number } | null;
   mipLevels: number;
 }
 
@@ -37,8 +38,56 @@ export interface RenderParams {
   levelsGamma: number;
   levelsOutBlack: number;
   levelsOutWhite: number;
+  brightness: number;
+  texture: number;
+  clarity: number;
+  dehaze: number;
+  /** 色彩编辑器：4 选区槽 × 12 字段 [active,hue,sat,light,hueWidth,hueSmooth,lightWidth,lightSmooth,shiftH,shiftS,shiftL,uniform] */
+  ceSelections: number[][];
+  ceShowMask: number;
+  /** 颜色分级三轮：阴影/中间调/高光 色相/饱和/明度 + 混合/平衡 */
+  cgShH: number;
+  cgShS: number;
+  cgShL: number;
+  cgMidH: number;
+  cgMidS: number;
+  cgMidL: number;
+  cgHiH: number;
+  cgHiS: number;
+  cgHiL: number;
+  cgBlend: number;
+  cgBalance: number;
+  /** 校准：红/绿/蓝原色 色相/饱和度（-100..100） */
+  calibRH: number;
+  calibRS: number;
+  calibGH: number;
+  calibGS: number;
+  calibBH: number;
+  calibBS: number;
+  /** 局部影调：蒙版 0=off 1=主体 2=背景 */
+  ltMask: number;
+  ltExposure: number;
+  ltContrast: number;
+  ltBrightness: number;
+  ltHighlights: number;
+  ltShadows: number;
+  ltWhites: number;
+  ltBlacks: number;
+  ltTexture: number;
+  ltClarity: number;
+  ltDehaze: number;
+  ltVibrance: number;
+  ltSaturation: number;
+  /** 分通道色阶 [R,G,B] × [inBlack, inWhite, gamma, outBlack, outWhite]，恒等值 0/1/1/0/1 */
+  levelsRgb: number[][];
   sharpen: number;
   noiseReduction: number;
+  /** 锐化半径 0.5-3 */
+  sharpenRadius: number;
+  /** 细节 0-100（低 = 只锐化强边缘） */
+  sharpenDetail: number;
+  /** 减少杂色（色度降噪）0-100 */
+  colorNoise: number;
   grainAmount: number;
   grainSize: number;
   vignette: number;
@@ -98,8 +147,57 @@ export const defaultParams = (): RenderParams => ({
   levelsGamma: 1,
   levelsOutBlack: 0,
   levelsOutWhite: 1,
+  brightness: 0,
+  texture: 0,
+  clarity: 0,
+  dehaze: 0,
+  ceSelections: [
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+  ],
+  ceShowMask: 0,
+  cgShH: 220,
+  cgShS: 0,
+  cgShL: 0,
+  cgMidH: 0,
+  cgMidS: 0,
+  cgMidL: 0,
+  cgHiH: 40,
+  cgHiS: 0,
+  cgHiL: 0,
+  cgBlend: 50,
+  cgBalance: 0,
+  calibRH: 0,
+  calibRS: 0,
+  calibGH: 0,
+  calibGS: 0,
+  calibBH: 0,
+  calibBS: 0,
+  ltMask: 0,
+  ltExposure: 0,
+  ltContrast: 0,
+  ltBrightness: 0,
+  ltHighlights: 0,
+  ltShadows: 0,
+  ltWhites: 0,
+  ltBlacks: 0,
+  ltTexture: 0,
+  ltClarity: 0,
+  ltDehaze: 0,
+  ltVibrance: 0,
+  ltSaturation: 0,
+  levelsRgb: [
+    [0, 1, 1, 0, 1],
+    [0, 1, 1, 0, 1],
+    [0, 1, 1, 0, 1],
+  ],
   sharpen: 0,
   noiseReduction: 0,
+  sharpenRadius: 1,
+  sharpenDetail: 25,
+  colorNoise: 0,
   grainAmount: 0,
   grainSize: 1,
   vignette: 0,

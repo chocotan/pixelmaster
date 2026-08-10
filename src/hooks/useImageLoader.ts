@@ -502,8 +502,10 @@ export function useImageLoader(afterLoad: () => void) {
   }, [select]);
 
   useEffect(() => {
-    startupTab().then((t) => {
-      if (t === "beauty") useStore.getState().setRightTab("beauty");
+    startupTab().then((tab) => {
+      if (tab === "develop" || tab === "local" || tab === "beauty") {
+        useStore.getState().setRightTab(tab);
+      }
     });
     startupSet().then((spec) => {
       if (!spec) return;

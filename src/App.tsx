@@ -1,6 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import type { InpaintStroke } from "./types";
+import { defaultParams, isRawSource } from "./types";
+import { kelvinToRasterTemp, rasterTempToKelvin, solveWb } from "./utils/wb";
+import { renderFrame } from "./api/ipc";
 import { useImageLoader } from "./hooks/useImageLoader";
 import { useRenderLoop } from "./hooks/useRenderLoop";
 import { useStore } from "./store";
@@ -9,6 +12,12 @@ import { Histogram } from "./components/Histogram";
 import { CurveEditor } from "./components/CurveEditor";
 import { WbPanel } from "./components/panels/WbPanel";
 import { HslPanel } from "./components/panels/HslPanel";
+import { LocalTonePanel } from "./components/panels/LocalTonePanel";
+import { CalibrationPanel } from "./components/panels/CalibrationPanel";
+import { LevelsEditor } from "./components/LevelsEditor";
+import { ColorEditor } from "./components/ColorEditor";
+import { ColorGrading } from "./components/ColorGrading";
+import { rgbToHsl255 } from "./utils/color";
 import Filmstrip from "./components/Filmstrip";
 import AiPanel from "./components/AiPanel";
 import BeautyPanel from "./components/panels/BeautyPanel";
@@ -26,6 +35,8 @@ export default function App() {
     useImageLoader(renderOnce);
   const { fps, frameMs, source, loading, panelWidth, panelOpen, view, projectName } = useStore();
   const togglePanel = useStore((s) => s.togglePanel);
+  const resetParams = useStore((s) => s.resetParams);
+  const resetCurves = useStore((s) => s.resetCurves);
   const setPanelWidth = useStore((s) => s.setPanelWidth);
   const zoom = useStore((s) => s.params.zoom);
   const ai = useStore((s) => s.ai);
@@ -33,8 +44,101 @@ export default function App() {
   const setRightTab = useStore((s) => s.setRightTab);
   const currentIndex = useStore((s) => s.currentIndex);
   const inpaintEnabled = useStore((s) => s.inpaintEnabled);
+  const wbPickerArmed = useStore((s) => s.wbPicker);
+  const cePickerArmed = useStore((s) => s.cePicker);
   const inpaintStrokes = useStore((s) => s.inpaintStrokes);
   const [draftStroke, setDraftStroke] = useState<InpaintStroke | null>(null);
+  // ---- 按住看原图：overlay 独立 <img>，不触碰主 canvas，避免与渲染循环竞争 ----
+  const [originalPreview, setOriginalPreview] = useState<string | null>(null);
+  const [holdingOriginal, setHoldingOriginal] = useState(false);
+  const holdingOriginalRef = useRef(false);
+  const originalCacheRef = useRef<Map<string, string>>(new Map());
+  const renderRevision = useStore((s) => s.renderRevision);
+
+  const showOriginal = async () => {
+    if (holdingOriginalRef.current) return;
+    const canvas = canvasRef.current;
+    const s = useStore.getState();
+    const photoPath = s.photos[s.currentIndex]?.path;
+    if (!canvas || !s.source || !photoPath) return;
+    holdingOriginalRef.current = true;
+    setHoldingOriginal(true);
+    const key = `${photoPath}:${canvas.width}x${canvas.height}:#${s.renderRevision}`;
+    const cached = originalCacheRef.current.get(key);
+    if (cached) {
+      setOriginalPreview(cached);
+      return;
+    }
+    try {
+      // 中性参数 + 关闭曲线；persistParams=false，不影响工程状态和渲染循环
+      const req = { ...defaultParams(), zoom: 1, panX: 0, panY: 0, applyCurve: 0 };
+      const buf = await renderFrame(req, canvas.width, canvas.height, photoPath, false, null);
+      if (!holdingOriginalRef.current) return;
+      const url = URL.createObjectURL(new Blob([buf], { type: "image/jpeg" }));
+      originalCacheRef.current.set(key, url);
+      setOriginalPreview(url);
+    } catch (reason) {
+      if (holdingOriginalRef.current) console.warn("original preview failed", reason);
+    }
+  };
+
+  const hideOriginal = () => {
+    holdingOriginalRef.current = false;
+    setHoldingOriginal(false);
+    setOriginalPreview(null);
+  };
+
+  // ---- 白平衡吸管/自动：从画布采样 RGB，求解 kelvin+tint 并写回参数 ----
+  const applyWbFromSample = (rgb: [number, number, number]) => {
+    const s = useStore.getState();
+    const src = s.source;
+    if (!src) return;
+    const raw = isRawSource(src);
+    const p = s.params;
+    const asShotKelvin = src.asShotWb?.kelvin ?? 6500;
+    const asShotTint = src.asShotWb?.tint ?? 0;
+    const curK = raw
+      ? p.kelvin === 0
+        ? asShotKelvin
+        : p.kelvin
+      : rasterTempToKelvin(p.temperature);
+    const currentTint = raw && p.kelvin === 0 ? asShotTint + p.tint : p.tint;
+    const { k, t } = solveWb(rgb, curK, currentTint / 100, raw ? 6500 : 5250);
+    const tintClamped = Math.round(Math.min(100, Math.max(-100, t * 100)));
+    if (raw) {
+      s.setParam("kelvin", Math.round(Math.min(12000, Math.max(2000, k))));
+      s.setParam("tint", tintClamped);
+    } else {
+      s.setParam("temperature", Math.min(100, Math.max(-100, kelvinToRasterTemp(k))));
+      s.setParam("tint", tintClamped);
+    }
+  };
+
+  // 自动白平衡：整帧均值（灰世界假设）
+  const autoWbTick = useStore((s) => s.autoWbTick);
+  useEffect(() => {
+    if (autoWbTick === 0) return;
+    const canvas = canvasRef.current;
+    if (!canvas || !useStore.getState().source) return;
+    const off = document.createElement("canvas");
+    off.width = 32;
+    off.height = Math.max(1, Math.round((32 * canvas.height) / canvas.width));
+    const ctx = off.getContext("2d");
+    if (!ctx) return;
+    ctx.drawImage(canvas, 0, 0, off.width, off.height);
+    const data = ctx.getImageData(0, 0, off.width, off.height).data;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    const n = data.length / 4;
+    for (let i = 0; i < data.length; i += 4) {
+      r += data[i];
+      g += data[i + 1];
+      b += data[i + 2];
+    }
+    applyWbFromSample([r / n, g / n, b / n]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoWbTick]);
   const draftStrokeRef = useRef<InpaintStroke | null>(null);
   const activeStrokePointerRef = useRef<number | null>(null);
   const cancelActiveStrokeRef = useRef<(() => void) | null>(null);
@@ -88,6 +192,23 @@ export default function App() {
   }, [targetBackingW, backingW]);
   const backingH = Math.max(16, Math.round(backingW / srcAspect));
 
+  // canvas 分辨率改为命令式管理：React 写 width/height 属性会清空位图造成闪白。
+  // backing 变化时先把旧帧缩放画回，渲染循环随后会输出清晰帧。
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    if (canvas.width === backingW && canvas.height === backingH) return;
+    const tmp = document.createElement("canvas");
+    tmp.width = canvas.width;
+    tmp.height = canvas.height;
+    if (tmp.width > 1 && tmp.height > 1) tmp.getContext("2d")?.drawImage(canvas, 0, 0);
+    canvas.width = backingW;
+    canvas.height = backingH;
+    if (tmp.width > 1 && tmp.height > 1) {
+      canvas.getContext("2d")?.drawImage(tmp, 0, 0, backingW, backingH);
+    }
+  }, [backingW, backingH, view]);
+
   const clampPan = (x: number, y: number) => {
     const g = geomRef.current;
     const mx = (g.dispW + g.mainW) / 2;
@@ -101,6 +222,10 @@ export default function App() {
     setPanPx({ x: 0, y: 0 });
     setDraftStroke(null);
     draftStrokeRef.current = null;
+    hideOriginal();
+    for (const url of originalCacheRef.current.values()) URL.revokeObjectURL(url);
+    originalCacheRef.current.clear();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [currentIndex]);
 
   useEffect(() => {
@@ -109,7 +234,18 @@ export default function App() {
 
   useEffect(() => {
     const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || !useStore.getState().inpaintEnabled) return;
+      if (event.key !== "Escape") return;
+      if (useStore.getState().wbPicker) {
+        event.preventDefault();
+        useStore.getState().setWbPicker(false);
+        return;
+      }
+      if (useStore.getState().cePicker) {
+        event.preventDefault();
+        useStore.getState().setCePicker(false);
+        return;
+      }
+      if (!useStore.getState().inpaintEnabled) return;
       event.preventDefault();
       if (cancelActiveStrokeRef.current) {
         cancelActiveStrokeRef.current();
@@ -159,6 +295,12 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [view]);
 
+  // 原图预览缓存随渲染版本失效（修复笔画等引擎级变化后重新取帧）
+  useEffect(() => {
+    for (const url of originalCacheRef.current.values()) URL.revokeObjectURL(url);
+    originalCacheRef.current.clear();
+  }, [renderRevision]);
+
   const sourcePointAt = (clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
     const currentSource = useStore.getState().source;
@@ -175,6 +317,82 @@ export default function App() {
     if (e.button !== 0) return;
     const canvas = canvasRef.current!;
     const store = useStore.getState();
+    // 白平衡吸管：采样 6×6 区域均值求解 WB
+    if (store.wbPicker) {
+      const pt = sourcePointAt(e.clientX, e.clientY);
+      const src = store.source;
+      if (pt && src) {
+        const cx = Math.min(
+          canvas.width - 1,
+          Math.max(0, Math.round((pt.x / src.width) * canvas.width)),
+        );
+        const cy = Math.min(
+          canvas.height - 1,
+          Math.max(0, Math.round((pt.y / src.height) * canvas.height)),
+        );
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          const half = 3;
+          const sx = Math.max(0, cx - half);
+          const sy = Math.max(0, cy - half);
+          const w = Math.min(canvas.width - sx, half * 2);
+          const h = Math.min(canvas.height - sy, half * 2);
+          const data = ctx.getImageData(sx, sy, w, h).data;
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          const n = data.length / 4;
+          for (let i = 0; i < data.length; i += 4) {
+            r += data[i];
+            g += data[i + 1];
+            b += data[i + 2];
+          }
+          applyWbFromSample([r / n, g / n, b / n]);
+        }
+      }
+      store.setWbPicker(false);
+      return;
+    }
+    // 色彩编辑器吸管：采样 6×6 均值 → HSL 选区中心
+    if (store.cePicker) {
+      const pt = sourcePointAt(e.clientX, e.clientY);
+      const src = store.source;
+      if (pt && src) {
+        const cx = Math.min(
+          canvas.width - 1,
+          Math.max(0, Math.round((pt.x / src.width) * canvas.width)),
+        );
+        const cy = Math.min(
+          canvas.height - 1,
+          Math.max(0, Math.round((pt.y / src.height) * canvas.height)),
+        );
+        const ctx = canvas.getContext("2d");
+        if (ctx) {
+          const half = 3;
+          const sx = Math.max(0, cx - half);
+          const sy = Math.max(0, cy - half);
+          const data = ctx.getImageData(
+            sx,
+            sy,
+            Math.min(canvas.width - sx, half * 2),
+            Math.min(canvas.height - sy, half * 2),
+          ).data;
+          let r = 0;
+          let g = 0;
+          let b = 0;
+          const n = data.length / 4;
+          for (let i = 0; i < data.length; i += 4) {
+            r += data[i];
+            g += data[i + 1];
+            b += data[i + 2];
+          }
+          const [h, s2, l] = rgbToHsl255(r / n, g / n, b / n);
+          store.pickColorEditor(h, s2, l);
+        }
+      }
+      store.setCePicker(false);
+      return;
+    }
     if (store.inpaintEnabled) {
       if (store.inpaintBusy || activeStrokePointerRef.current !== null) return;
       const committedPoints = store.inpaintStrokes.reduce(
@@ -335,13 +553,11 @@ export default function App() {
       <div className="flex min-h-0">
         <main
           ref={mainRef}
-          className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[radial-gradient(ellipse_at_50%_40%,#1a1d24_0%,#16181d_70%)]"
+          className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-[radial-gradient(ellipse_at_50%_40%,#ffffff_0%,#e7e9ee_70%)]"
         >
           {source ? (
             <canvas
               ref={canvasRef}
-              width={backingW}
-              height={backingH}
               onPointerDown={onCanvasPointerDown}
               onDoubleClick={() => {
                 if (inpaintEnabled) return;
@@ -357,8 +573,24 @@ export default function App() {
                 touchAction: inpaintEnabled ? "none" : "auto",
               }}
               className={`absolute rounded shadow-2xl ${
-                inpaintEnabled ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"
+                inpaintEnabled || wbPickerArmed || cePickerArmed ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"
               }`}
+            />
+          ) : null}
+          {source && originalPreview ? (
+            <img
+              src={originalPreview}
+              alt=""
+              draggable={false}
+              className="pointer-events-none absolute max-w-none rounded shadow-2xl"
+              style={{
+                left: "50%",
+                top: "50%",
+                width: dispW,
+                height: dispH,
+                maxWidth: "none",
+                transform: `translate(calc(-50% + ${panPx.x}px), calc(-50% + ${panPx.y}px))`,
+              }}
             />
           ) : null}
           {source && inpaintEnabled ? (
@@ -371,6 +603,29 @@ export default function App() {
           ) : null}
           {source && ai && rightTab === "beauty" && !inpaintEnabled ? (
             <FaceOverlay dispW={dispW} dispH={dispH} panPx={panPx} />
+          ) : null}
+          {source ? (
+            <button
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.preventDefault();
+                e.currentTarget.setPointerCapture(e.pointerId);
+                void showOriginal();
+              }}
+              onPointerUp={hideOriginal}
+              onPointerCancel={hideOriginal}
+              onContextMenu={(e) => e.preventDefault()}
+              title="按住查看未调整的原图，松开恢复"
+              className={`absolute bottom-3 right-3 select-none rounded border px-2.5 py-1 text-[11px] shadow-lg backdrop-blur transition ${
+                originalPreview
+                  ? "border-[var(--accent)] bg-[var(--accent)] font-semibold text-white"
+                  : holdingOriginal
+                    ? "border-[var(--accent)] bg-black/60 text-[var(--accent)]"
+                    : "border-[var(--hairline)] bg-black/50 text-[var(--text-2)] hover:text-[var(--text)]"
+              }`}
+            >
+              {originalPreview ? "原图（松开恢复）" : holdingOriginal ? "原图加载中…" : "按住看原图"}
+            </button>
           ) : null}
           {source ? null : (
             <div className="absolute inset-0 grid place-items-center">
@@ -399,8 +654,9 @@ export default function App() {
             />
             <aside
               style={{ width: panelWidth }}
-              className="flex shrink-0 flex-col gap-2 overflow-y-auto border-l border-[var(--hairline)] bg-[var(--panel)] p-3"
+              className="flex shrink-0 border-l border-[var(--hairline)] bg-[var(--panel)]"
             >
+            <div className="flex min-w-0 flex-1 flex-col gap-2 overflow-y-auto p-3">
           {source && (
             <div className="rounded border border-[var(--hairline)] bg-[var(--bg)] p-2.5 text-[11px]">
               <div className="grid grid-cols-2 gap-x-3 gap-y-0.5 font-mono text-[var(--text-2)]">
@@ -414,56 +670,70 @@ export default function App() {
             </div>
           )}
 
-          <div className="grid grid-cols-2 rounded border border-[var(--hairline)] bg-[var(--bg)] p-0.5 text-center text-[11px]">
-            {(["develop", "beauty"] as const).map((t) => (
-              <button
-                key={t}
-                onClick={() => setRightTab(t)}
-                className={`rounded py-1 transition ${
-                  rightTab === t
-                    ? "bg-[var(--panel)] font-semibold text-[var(--text)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text)]"
-                }`}
-              >
-                {t === "develop" ? "影调调整" : "人像美化"}
-              </button>
-            ))}
-          </div>
-
           {rightTab === "develop" ? (
             <>
           <Section title="直方图" open>
             <Histogram />
           </Section>
 
-          <Section title="白平衡" open>
+          <Section title="白平衡" open onReset={() => resetParams(["kelvin", "temperature", "tint"])}>
             <WbPanel />
           </Section>
 
-          {PANELS.slice(0, 3).map((p, i) => (
-            <Section key={p.id} title={p.title} open={i === 0}>
+          {PANELS.slice(0, 1).map((p, i) => (
+            <Section key={p.id} title={p.title} open={i === 0} onReset={() => resetParams(p.sliders.map((sl) => sl.key))}>
               {p.sliders.map((sl) => (
                 <Slider key={sl.key} k={sl.key} label={sl.label} min={sl.min} max={sl.max} step={sl.step} />
               ))}
             </Section>
           ))}
 
-          <Section title="曲线" open>
+          <Section title="色阶" open onReset={() => resetParams(["levelsInBlack", "levelsInWhite", "levelsGamma", "levelsOutBlack", "levelsOutWhite", "levelsRgb"])}>
+            <LevelsEditor />
+          </Section>
+
+          <Section title="曲线" open onReset={resetCurves}>
             <CurveEditor />
           </Section>
 
-          <Section title="HSL 混色">
+          <Section title="HSL 混色" onReset={() => resetParams(["hsl"])}>
             <HslPanel />
           </Section>
 
-          {PANELS.slice(3).map((p) => (
-            <Section key={p.id} title={p.title}>
+          <Section title="色彩编辑器" onReset={() => resetParams(["ceSelections", "ceShowMask"])}>
+            <ColorEditor />
+          </Section>
+
+          <Section title="颜色分级" onReset={() => resetParams(["cgShH", "cgShS", "cgShL", "cgMidH", "cgMidS", "cgMidL", "cgHiH", "cgHiS", "cgHiL", "cgBlend", "cgBalance"])}>
+            <ColorGrading />
+          </Section>
+
+          {PANELS.slice(1).map((p) => (
+            <Section key={p.id} title={p.title} onReset={() => resetParams(p.sliders.map((sl) => sl.key))}>
               {p.sliders.map((sl) => (
                 <Slider key={sl.key} k={sl.key} label={sl.label} min={sl.min} max={sl.max} step={sl.step} />
               ))}
             </Section>
           ))}
+
+          <Section title="校准" onReset={() => resetParams(["calibRH", "calibRS", "calibGH", "calibGS", "calibBH", "calibBS"])}>
+            <CalibrationPanel />
+          </Section>
             </>
+          ) : rightTab === "local" ? (
+            <Section
+              title="局部影调"
+              open
+              onReset={() =>
+                resetParams([
+                  "ltMask", "ltExposure", "ltContrast", "ltBrightness",
+                  "ltHighlights", "ltShadows", "ltWhites", "ltBlacks",
+                  "ltTexture", "ltClarity", "ltDehaze", "ltVibrance", "ltSaturation",
+                ])
+              }
+            >
+              <LocalTonePanel />
+            </Section>
           ) : (
             <>
               <Section title="人物">
@@ -472,6 +742,30 @@ export default function App() {
               <BeautyPanel />
             </>
           )}
+            </div>
+            {/* 竖排页签（右侧） */}
+            <div className="flex w-10 shrink-0 flex-col gap-1 border-l border-[var(--hairline)] py-2">
+              {(
+                [
+                  ["develop", "全局影调"],
+                  ["local", "局部影调"],
+                  ["beauty", "人像美化"],
+                ] as const
+              ).map(([t, label]) => (
+                <button
+                  key={t}
+                  onClick={() => setRightTab(t)}
+                  className={`mx-1 rounded py-3 text-[11px] tracking-widest transition ${
+                    rightTab === t
+                      ? "bg-[var(--bg)] font-semibold text-[var(--accent)]"
+                      : "text-[var(--text-2)] hover:text-[var(--text)]"
+                  }`}
+                  style={{ writingMode: "vertical-rl" }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
             </aside>
           </>
         )}

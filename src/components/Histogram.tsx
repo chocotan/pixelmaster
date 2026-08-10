@@ -34,12 +34,12 @@ export function Histogram({ height = 64 }: { height?: number }) {
     `M0,${height} ` +
     arr.map((v, i) => `L${((i + 0.5) * 256) / arr.length},${height - v * (height - 4)}`).join(" ") +
     ` L256,${height} Z`;
-  // 加色混合（Lightroom 语义）：R+G=黄、G+B=青、B+R=品红、RGB=白
+  // 亮色主题：乘色混合（R×G=暗、单通道纯色可见）
   return (
-    <svg viewBox={`0 0 256 ${height}`} className="w-full rounded bg-[#121419]" style={{ height }}>
-      <path d={path(h.r)} fill="rgba(255,0,0,.6)" style={{ mixBlendMode: "screen" }} />
-      <path d={path(h.g)} fill="rgba(0,255,0,.6)" style={{ mixBlendMode: "screen" }} />
-      <path d={path(h.b)} fill="rgba(0,0,255,.6)" style={{ mixBlendMode: "screen" }} />
+    <svg viewBox={`0 0 256 ${height}`} className="w-full rounded bg-[#f4f5f7]" style={{ height }}>
+      <path d={path(h.r)} fill="rgba(220,40,40,.55)" style={{ mixBlendMode: "multiply" }} />
+      <path d={path(h.g)} fill="rgba(40,170,60,.55)" style={{ mixBlendMode: "multiply" }} />
+      <path d={path(h.b)} fill="rgba(50,90,220,.55)" style={{ mixBlendMode: "multiply" }} />
     </svg>
   );
 }
