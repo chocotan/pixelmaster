@@ -3,6 +3,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 EVIDENCE_DIR="${PM_HALIDE_U2_EVIDENCE_DIR:-/tmp/pixelmaster-halide-u2}"
+AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required for the final feature-on protocol gate}"
+HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required for the final feature-on protocol gate}"
 CARGO_MANIFEST="$ROOT/src-tauri/Cargo.toml"
 TARGET_DIR="$ROOT/src-tauri/target/debug"
 
@@ -11,6 +13,32 @@ case "$EVIDENCE_DIR" in
   /tmp/*) ;;
   *) printf 'PM_HALIDE_U2_EVIDENCE_DIR must stay under /tmp\n' >&2; exit 1 ;;
 esac
+case "$AOT_BUILD_DIR" in
+  /tmp/*) ;;
+  *) printf 'PM_HALIDE_AOT_BUILD_DIR must stay under /tmp\n' >&2; exit 1 ;;
+esac
+case "$HALIDE_ROOT" in
+  /tmp/*) ;;
+  *) printf 'PM_HALIDE_ROOT must stay under /tmp\n' >&2; exit 1 ;;
+esac
+if [[ ! -d "$HALIDE_ROOT" || -L "$HALIDE_ROOT" ]]; then
+  printf 'PM_HALIDE_ROOT must be a real preserved directory: %s\n' "$HALIDE_ROOT" >&2
+  exit 1
+fi
+HALIDE_ROOT="$(realpath -e "$HALIDE_ROOT")"
+if [[ ! -x "$HALIDE_ROOT/bin/gengen" || ! -f "$HALIDE_ROOT/lib/libHalide.so.21.0.0" ]]; then
+  printf 'PM_HALIDE_ROOT is missing the verified Halide 21 toolchain\n' >&2
+  exit 1
+fi
+if [[ ! -d "$AOT_BUILD_DIR" || -L "$AOT_BUILD_DIR" ]]; then
+  printf 'PM_HALIDE_AOT_BUILD_DIR must be a real preserved directory: %s\n' "$AOT_BUILD_DIR" >&2
+  exit 1
+fi
+AOT_BUILD_DIR="$(realpath -e "$AOT_BUILD_DIR")"
+if [[ ! -f "$AOT_BUILD_DIR/aot-build-manifest.txt" || ! -f "$AOT_BUILD_DIR/cmake/libpm_halide_u1.a" ]]; then
+  printf 'PM_HALIDE_AOT_BUILD_DIR is missing the deterministic manifest or linked archive\n' >&2
+  exit 1
+fi
 if [[ -L "$EVIDENCE_DIR" ]]; then
   printf 'refusing symlinked evidence directory: %s\n' "$EVIDENCE_DIR" >&2
   exit 1
@@ -27,6 +55,12 @@ if ! cargo test --manifest-path "$CARGO_MANIFEST" \
   tail -100 "$TEST_LOG" >&2
   exit 1
 fi
+if ! PM_HALIDE_AOT_BUILD_DIR="$AOT_BUILD_DIR" cargo test --manifest-path "$CARGO_MANIFEST" \
+  -p pm-halide-worker --features halide-aot \
+  >>"$TEST_LOG" 2>&1; then
+  tail -100 "$TEST_LOG" >&2
+  exit 1
+fi
 if ! cargo test --manifest-path "$CARGO_MANIFEST" \
   -p pm-engine --lib \
   >>"$TEST_LOG" 2>&1; then
@@ -34,16 +68,36 @@ if ! cargo test --manifest-path "$CARGO_MANIFEST" \
   exit 1
 fi
 if ! cargo build --manifest-path "$CARGO_MANIFEST" \
-  -p pm-halide-worker --bin pm-halide-worker \
   -p pm-engine --bin halideprotocol \
   >"$BUILD_LOG" 2>&1; then
   tail -100 "$BUILD_LOG" >&2
   exit 1
 fi
+if ! PM_HALIDE_AOT_BUILD_DIR="$AOT_BUILD_DIR" cargo build --manifest-path "$CARGO_MANIFEST" \
+  -p pm-halide-worker --features halide-aot --bin pm-halide-worker \
+  >>"$BUILD_LOG" 2>&1; then
+  tail -100 "$BUILD_LOG" >&2
+  exit 1
+fi
+
+worker_identity="$($TARGET_DIR/pm-halide-worker aot-build-identity)"
+aot_manifest_digest="$(sha256sum "$AOT_BUILD_DIR/aot-build-manifest.txt" | awk '{print $1}')"
+linked_archive_digest="$(sha256sum "$AOT_BUILD_DIR/cmake/libpm_halide_u1.a" | awk '{print $1}')"
+jq -e --arg manifest "$aot_manifest_digest" --arg archive "$linked_archive_digest" '
+  .schema_version == 2 and
+  .deterministic_manifest_sha256 == $manifest and
+  .artifacts.linked_archive_sha256 == $archive
+' <<<"$worker_identity" >/dev/null
+sed "s|$ROOT|<WORKTREE>|g" <<<"$worker_identity" >"$EVIDENCE_DIR/worker-aot-identity.json"
+
+sed "s|$ROOT|<WORKTREE>|g" "$TEST_LOG" >"$EVIDENCE_DIR/contract-tests.log"
+sed "s|$ROOT|<WORKTREE>|g" "$BUILD_LOG" >"$EVIDENCE_DIR/process-build.log"
 
 report="$($TARGET_DIR/halideprotocol "$TARGET_DIR/pm-halide-worker")"
 printf '%s\n' "$report" >"$EVIDENCE_DIR/report.json"
 printf '%s\n' \
+  'aot-worker-tests=passed' \
+  'aot-process-render=passed' \
   'contract-tests=passed' \
   'process-build=passed' \
   'fault-smoke=passed' \
@@ -87,15 +141,20 @@ source_digest="$(
     | sha256sum \
     | awk '{print $1}'
 )"
+aot_identity_digest="$(sha256sum "$EVIDENCE_DIR/worker-aot-identity.json" | awk '{print $1}')"
 worker_digest="$(sha256sum "$TARGET_DIR/pm-halide-worker" | awk '{print $1}')"
 client_digest="$(sha256sum "$TARGET_DIR/halideprotocol" | awk '{print $1}')"
 report_digest="$(sha256sum "$EVIDENCE_DIR/report.json" | awk '{print $1}')"
 test_count="$(wc -l <"$EVIDENCE_DIR/test-inventory.txt")"
 printf '%s\n' \
+  "aot_build_manifest_sha256=$aot_manifest_digest" \
+  "aot_identity_sha256=$aot_identity_digest" \
+  'aot_worker_feature=halide-aot' \
   "cargo_version=$(cargo --version)" \
   "client_binary_sha256=$client_digest" \
   'evidence_directory_mode=0700' \
   'evidence_file_mode=0600' \
+  "linked_archive_sha256=$linked_archive_digest" \
   "protocol_source_set_sha256=$source_digest" \
   "report_sha256=$report_digest" \
   "rustc_version=$(rustc --version)" \
@@ -103,6 +162,7 @@ printf '%s\n' \
   "worker_binary_sha256=$worker_digest" \
   >"$EVIDENCE_DIR/evidence-manifest.txt"
 
+grep -q '"aot_render":"passed"' "$EVIDENCE_DIR/report.json"
 grep -q '"automatic_restart":"passed"' "$EVIDENCE_DIR/report.json"
 grep -q '"deadline_classification":"passed"' "$EVIDENCE_DIR/report.json"
 grep -q '"explicit_retry":"passed"' "$EVIDENCE_DIR/report.json"
@@ -123,4 +183,4 @@ if rg -n '/home/|Downloads|\.ARW|\.rgbf32' "$EVIDENCE_DIR" >/dev/null; then
   printf 'private path or RAW artifact leaked into U2 evidence\n' >&2
   exit 1
 fi
-printf 'Halide U2 protocol gate passed. Evidence: %s\n' "$EVIDENCE_DIR"
+printf 'Halide final protocol gate passed. Evidence: %s\n' "$EVIDENCE_DIR"

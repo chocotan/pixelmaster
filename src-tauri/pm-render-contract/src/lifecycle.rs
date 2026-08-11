@@ -21,6 +21,7 @@ pub enum FailureAction {
 pub struct Lifecycle {
     state: RendererState,
     active: Option<RevisionSnapshot>,
+    pending: Option<RevisionSnapshot>,
     has_accepted_frame: bool,
     automatic_restart_used: bool,
     explicit_retry_active: bool,
@@ -31,6 +32,7 @@ impl Default for Lifecycle {
         Self {
             state: RendererState::Starting,
             active: None,
+            pending: None,
             has_accepted_frame: false,
             automatic_restart_used: false,
             explicit_retry_active: false,
@@ -53,6 +55,7 @@ impl Lifecycle {
             .active
             .is_none_or(|active| active.source_id != snapshot.source_id);
         self.active = Some(snapshot);
+        self.pending = None;
         self.has_accepted_frame = false;
         self.state = RendererState::Starting;
         if opens_another_source {
@@ -100,18 +103,18 @@ impl Lifecycle {
                 self.state
             )));
         }
-        if let Some(active) = self.active {
-            if self.has_accepted_frame || snapshot != active {
-                snapshot.validate_successor_of(active)?;
+        if let Some(current) = self.pending.or(self.active) {
+            if self.has_accepted_frame || snapshot != current {
+                snapshot.validate_successor_of(current)?;
             }
         }
-        self.active = Some(snapshot);
+        self.pending = Some(snapshot);
         self.state = RendererState::Rendering;
         Ok(())
     }
 
     pub fn resume_render(&mut self, snapshot: RevisionSnapshot) -> ProtocolResult<()> {
-        if self.state != RendererState::Ready || self.active != Some(snapshot) {
+        if self.state != RendererState::Ready || self.pending != Some(snapshot) {
             return Err(ProtocolError::State(
                 "only the exact interrupted render can resume".into(),
             ));
@@ -120,20 +123,22 @@ impl Lifecycle {
         Ok(())
     }
 
-    pub fn render_rejected(&mut self) -> ProtocolResult<()> {
-        if self.state != RendererState::Rendering {
+    pub fn render_rejected(&mut self, snapshot: RevisionSnapshot) -> ProtocolResult<()> {
+        if self.state != RendererState::Rendering || self.pending != Some(snapshot) {
             return Err(ProtocolError::State(
-                "only an active render can be rejected".into(),
+                "only the exact pending render can be rejected".into(),
             ));
         }
+        self.pending = None;
         self.state = RendererState::Ready;
         Ok(())
     }
 
     pub fn accepts_frame(&mut self, snapshot: RevisionSnapshot) -> bool {
-        if self.state != RendererState::Rendering || self.active != Some(snapshot) {
+        if self.state != RendererState::Rendering || self.pending != Some(snapshot) {
             return false;
         }
+        self.active = self.pending.take();
         self.state = RendererState::Ready;
         self.has_accepted_frame = true;
         true
@@ -151,6 +156,7 @@ impl Lifecycle {
 
     pub fn record_failure(&mut self) -> FailureAction {
         if self.explicit_retry_active || self.automatic_restart_used {
+            self.pending = None;
             self.state = RendererState::Unavailable;
             self.explicit_retry_active = false;
             FailureAction::BecomeUnavailable

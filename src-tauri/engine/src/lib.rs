@@ -24,8 +24,9 @@ pub use halide_params::{
 };
 
 pub use decode::{
-    decode_file, linear_to_srgb, read_source_orientation, source_decoder_route, srgb_to_linear,
-    thumbnail, DecodedImage, ExifInfo, SourceEncoding, SOURCE_DECODER_REVISION,
+    decode_file, decode_file_with_route, linear_to_srgb, read_source_orientation,
+    source_decoder_route, srgb_to_linear, thumbnail, DecodedImage, ExifInfo, SourceEncoding,
+    SOURCE_DECODER_REVISION,
 };
 pub use raw::AsShotWb;
 
@@ -2145,7 +2146,7 @@ fn estimate_ambient(pixels_f16: &[u8], width: u32, height: u32, linear: bool) ->
 /// LR Calibration：三原色色度调整 → 线性 sRGB 3×3 变换矩阵。
 /// 原色 xy 绕 D65 白点旋转（色相）/ 沿径向缩放（饱和），重解列缩放保持白点不动。
 /// 返回 (行主序矩阵, 启用标志)。
-fn calibration_matrix(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
+pub(crate) fn calibration_matrix(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
     const PRIM: [[f32; 2]; 3] = [[0.64, 0.33], [0.30, 0.60], [0.15, 0.06]]; // sRGB R/G/B xy
     const W: [f32; 2] = [0.31271, 0.32902]; // D65
     const XYZ2SRGB: [[f32; 3]; 3] = [

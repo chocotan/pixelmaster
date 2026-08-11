@@ -9,14 +9,16 @@
 #include "pm_u4_mask_cache.h"
 #include "pm_u4_render_geometry.h"
 #include "pm_u4_warp_build.h"
+#include "pm_u5_render_export.h"
+#include "pm_u5_render_preview.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <memory>
 #include <map>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -25,316 +27,470 @@ using Halide::Runtime::Buffer;
 namespace {
 
 struct SourceCache {
-    Buffer<float> linear;
-    std::vector<Buffer<float>> mips;
-    Buffer<float> analysis;
-    Buffer<float> warp;
-    std::map<uint32_t, Buffer<float>> mask_sidecars;
-    std::map<uint32_t, Buffer<uint8_t>> byte_sidecars;
-    std::map<uint32_t, Buffer<float>> float_sidecars;
+  Buffer<float> linear;
+  std::vector<Buffer<float>> mips;
+  Buffer<float> analysis;
+  Buffer<float> warp;
+  std::map<uint32_t, Buffer<float>> mask_sidecars;
+  std::map<uint32_t, Buffer<uint8_t>> byte_sidecars;
+  std::map<uint32_t, Buffer<float>> float_sidecars;
 };
 
 void set_error(char *error, size_t capacity, const char *message) {
-    if (error != nullptr && capacity != 0) std::snprintf(error, capacity, "%s", message);
+  if (error != nullptr && capacity != 0)
+    std::snprintf(error, capacity, "%s", message);
 }
 
 int pipeline_error(int status, char *error, size_t capacity, const char *name) {
-    if (status == 0) return 0;
-    if (error != nullptr && capacity != 0) {
-        std::snprintf(error, capacity, "%s returned Halide error %d", name, status);
-    }
-    return status;
+  if (status == 0)
+    return 0;
+  if (error != nullptr && capacity != 0) {
+    std::snprintf(error, capacity, "%s returned Halide error %d", name, status);
+  }
+  return status;
 }
 
-}  // namespace
+} // namespace
 
-extern "C" int pm_u3_source_cache_create(const uint8_t *rgba_f16, size_t byte_len,
-                                           uint32_t width, uint32_t height, int32_t encoding,
-                                           void **out_handle, char *error,
-                                           size_t error_capacity) {
-    if (rgba_f16 == nullptr || out_handle == nullptr || width == 0 || height == 0 ||
-        (encoding != 0 && encoding != 1)) {
-        set_error(error, error_capacity, "invalid U3 source-cache arguments");
-        return 1;
-    }
-    const uint64_t expected = static_cast<uint64_t>(width) * height * 4 * sizeof(uint16_t);
-    if (expected != byte_len || width > 16384 || height > 16384 ||
-        static_cast<uint64_t>(width) * height > 100000000) {
-        set_error(error, error_capacity, "U3 source mapping violates its extent or byte contract");
-        return 2;
-    }
-    try {
-        auto cache = std::make_unique<SourceCache>();
-        auto source_bits = Buffer<uint16_t>::make_interleaved(static_cast<int>(width),
-                                                               static_cast<int>(height), 4);
-        std::memcpy(source_bits.data(), rgba_f16, byte_len);
-        source_bits.set_host_dirty();
-        cache->linear = Buffer<float>::make_interleaved(static_cast<int>(width),
-                                                         static_cast<int>(height), 4);
-        int status = pm_u3_source_build(source_bits.raw_buffer(), encoding,
-                                        cache->linear.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity, "source build");
+extern "C" int pm_u3_source_cache_create(const uint8_t *rgba_f16,
+                                         size_t byte_len, uint32_t width,
+                                         uint32_t height, int32_t encoding,
+                                         void **out_handle, char *error,
+                                         size_t error_capacity) {
+  if (rgba_f16 == nullptr || out_handle == nullptr || width == 0 ||
+      height == 0 || (encoding != 0 && encoding != 1)) {
+    set_error(error, error_capacity, "invalid U3 source-cache arguments");
+    return 1;
+  }
+  const uint64_t expected =
+      static_cast<uint64_t>(width) * height * 4 * sizeof(uint16_t);
+  if (expected != byte_len || width > 16384 || height > 16384 ||
+      static_cast<uint64_t>(width) * height > 100000000) {
+    set_error(error, error_capacity,
+              "U3 source mapping violates its extent or byte contract");
+    return 2;
+  }
+  try {
+    auto cache = std::make_unique<SourceCache>();
+    auto source_bits = Buffer<uint16_t>::make_interleaved(
+        static_cast<int>(width), static_cast<int>(height), 4);
+    std::memcpy(source_bits.data(), rgba_f16, byte_len);
+    source_bits.set_host_dirty();
+    cache->linear = Buffer<float>::make_interleaved(
+        static_cast<int>(width), static_cast<int>(height), 4);
+    int status = pm_u3_source_build(source_bits.raw_buffer(), encoding,
+                                    cache->linear.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "source build");
 
-        cache->mips.reserve(14);
-        int mip_width = static_cast<int>(width);
-        int mip_height = static_cast<int>(height);
-        Buffer<float> *previous = &cache->linear;
-        while ((mip_width > 1 || mip_height > 1) && cache->mips.size() < 14) {
-            mip_width = std::max(1, (mip_width + 1) / 2);
-            mip_height = std::max(1, (mip_height + 1) / 2);
-            cache->mips.push_back(Buffer<float>::make_interleaved(mip_width, mip_height, 4));
-            status = pm_u3_source_mip(previous->raw_buffer(), cache->mips.back().raw_buffer());
-            if (status != 0) return pipeline_error(status, error, error_capacity, "source mip");
-            previous = &cache->mips.back();
-        }
-        const int analysis_width = std::min<int>(64, width);
-        const int analysis_height = std::min<int>(64, height);
-        cache->analysis = Buffer<float>::make_interleaved(analysis_width, analysis_height, 3);
-        status = pm_u3_source_analysis(cache->linear.raw_buffer(), cache->analysis.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity, "source analysis");
-        cache->warp = Buffer<float>::make_interleaved(1, 1, 2);
-        cache->warp.fill(0.0f);
-        cache->warp.set_host_dirty();
-        *out_handle = cache.release();
-        return 0;
-    } catch (const std::exception &exception) {
-        set_error(error, error_capacity, exception.what());
-        return 3;
-    } catch (...) {
-        set_error(error, error_capacity, "unknown U3 source-cache failure");
-        return 3;
+    cache->mips.reserve(14);
+    int mip_width = static_cast<int>(width);
+    int mip_height = static_cast<int>(height);
+    Buffer<float> *previous = &cache->linear;
+    while ((mip_width > 1 || mip_height > 1) && cache->mips.size() < 14) {
+      mip_width = std::max(1, (mip_width + 1) / 2);
+      mip_height = std::max(1, (mip_height + 1) / 2);
+      cache->mips.push_back(
+          Buffer<float>::make_interleaved(mip_width, mip_height, 4));
+      status = pm_u3_source_mip(previous->raw_buffer(),
+                                cache->mips.back().raw_buffer());
+      if (status != 0)
+        return pipeline_error(status, error, error_capacity, "source mip");
+      previous = &cache->mips.back();
     }
+    const int analysis_width = std::min<int>(64, width);
+    const int analysis_height = std::min<int>(64, height);
+    cache->analysis =
+        Buffer<float>::make_interleaved(analysis_width, analysis_height, 3);
+    status = pm_u3_source_analysis(cache->linear.raw_buffer(),
+                                   cache->analysis.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "source analysis");
+    cache->warp = Buffer<float>::make_interleaved(1, 1, 2);
+    cache->warp.fill(0.0f);
+    cache->warp.set_host_dirty();
+    *out_handle = cache.release();
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 3;
+  } catch (...) {
+    set_error(error, error_capacity, "unknown U3 source-cache failure");
+    return 3;
+  }
 }
 
-extern "C" int pm_u3_source_cache_rebuild_analysis(void *opaque_handle, char *error,
-                                                     size_t error_capacity) {
-    auto *cache = static_cast<SourceCache *>(opaque_handle);
-    if (cache == nullptr) {
-        set_error(error, error_capacity, "source-analysis rebuild has no active cache");
-        return 6;
-    }
-    try {
-        Buffer<float> replacement = Buffer<float>::make_interleaved(
-            std::min(64, cache->linear.width()), std::min(64, cache->linear.height()), 3);
-        int status = pm_u3_source_analysis(cache->linear.raw_buffer(), replacement.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity, "source analysis");
-        cache->analysis = std::move(replacement);
-        return 0;
-    } catch (const std::exception &exception) {
-        set_error(error, error_capacity, exception.what());
-        return 7;
-    }
+extern "C" int pm_u3_source_cache_rebuild_analysis(void *opaque_handle,
+                                                   char *error,
+                                                   size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  if (cache == nullptr) {
+    set_error(error, error_capacity,
+              "source-analysis rebuild has no active cache");
+    return 6;
+  }
+  try {
+    Buffer<float> replacement = Buffer<float>::make_interleaved(
+        std::min(64, cache->linear.width()),
+        std::min(64, cache->linear.height()), 3);
+    int status = pm_u3_source_analysis(cache->linear.raw_buffer(),
+                                       replacement.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "source analysis");
+    cache->analysis = std::move(replacement);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 7;
+  }
 }
 
-extern "C" int pm_u4_source_cache_load_byte_sidecar(
-    void *opaque_handle, uint32_t slot, const uint8_t *bytes, size_t byte_len,
-    char *error, size_t error_capacity) {
-    auto *cache = static_cast<SourceCache *>(opaque_handle);
-    if (cache == nullptr || bytes == nullptr || byte_len == 0 || slot >= 8) {
-        set_error(error, error_capacity, "invalid U4 byte sidecar arguments");
-        return 16;
-    }
-    try {
-        Buffer<uint8_t> input(const_cast<uint8_t *>(bytes), static_cast<int>(byte_len));
-        input.set_host_dirty();
-        Buffer<uint8_t> replacement(static_cast<int>(byte_len));
-        int status = pm_u4_byte_sidecar_cache(input.raw_buffer(), replacement.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity, "byte sidecar cache");
-        cache->byte_sidecars[slot] = std::move(replacement);
-        return 0;
-    } catch (const std::exception &exception) {
-        set_error(error, error_capacity, exception.what());
-        return 17;
-    }
+extern "C" int
+pm_u4_source_cache_load_byte_sidecar(void *opaque_handle, uint32_t slot,
+                                     const uint8_t *bytes, size_t byte_len,
+                                     char *error, size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  if (cache == nullptr || bytes == nullptr || byte_len == 0 || slot >= 8) {
+    set_error(error, error_capacity, "invalid U4 byte sidecar arguments");
+    return 16;
+  }
+  try {
+    Buffer<uint8_t> input(const_cast<uint8_t *>(bytes),
+                          static_cast<int>(byte_len));
+    input.set_host_dirty();
+    Buffer<uint8_t> replacement(static_cast<int>(byte_len));
+    int status =
+        pm_u4_byte_sidecar_cache(input.raw_buffer(), replacement.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity,
+                            "byte sidecar cache");
+    cache->byte_sidecars[slot] = std::move(replacement);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 17;
+  }
 }
 
-extern "C" int pm_u4_source_cache_load_float_sidecar(
-    void *opaque_handle, uint32_t slot, const float *values, size_t value_count,
-    char *error, size_t error_capacity) {
-    auto *cache = static_cast<SourceCache *>(opaque_handle);
-    if (cache == nullptr || values == nullptr || value_count == 0 || slot >= 8) {
-        set_error(error, error_capacity, "invalid U4 float sidecar arguments");
-        return 18;
-    }
-    try {
-        Buffer<float> input(const_cast<float *>(values), static_cast<int>(value_count));
-        input.set_host_dirty();
-        Buffer<float> replacement(static_cast<int>(value_count));
-        int status = pm_u4_float_sidecar_cache(input.raw_buffer(), replacement.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity, "float sidecar cache");
-        cache->float_sidecars[slot] = std::move(replacement);
-        return 0;
-    } catch (const std::exception &exception) {
-        set_error(error, error_capacity, exception.what());
-        return 19;
-    }
+extern "C" int
+pm_u4_source_cache_load_float_sidecar(void *opaque_handle, uint32_t slot,
+                                      const float *values, size_t value_count,
+                                      char *error, size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  if (cache == nullptr || values == nullptr || value_count == 0 || slot >= 8) {
+    set_error(error, error_capacity, "invalid U4 float sidecar arguments");
+    return 18;
+  }
+  try {
+    Buffer<float> input(const_cast<float *>(values),
+                        static_cast<int>(value_count));
+    input.set_host_dirty();
+    Buffer<float> replacement(static_cast<int>(value_count));
+    int status =
+        pm_u4_float_sidecar_cache(input.raw_buffer(), replacement.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity,
+                            "float sidecar cache");
+    cache->float_sidecars[slot] = std::move(replacement);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 19;
+  }
 }
 
-extern "C" int pm_u4_source_cache_load_geometry(
-    void *opaque_handle, const float *anchors, size_t anchor_values,
-    char *error, size_t error_capacity) {
-    auto *cache = static_cast<SourceCache *>(opaque_handle);
-    if (cache == nullptr || anchors == nullptr || anchor_values == 0 ||
-        anchor_values % 4 != 0 || anchor_values / 4 > 512) {
-        set_error(error, error_capacity, "invalid U4 geometry sidecar arguments");
-        return 10;
-    }
-    try {
-        const int anchor_count = static_cast<int>(anchor_values / 4);
-        Buffer<float> anchor_buffer(4, 512);
-        anchor_buffer.fill(0.0f);
-        std::memcpy(anchor_buffer.data(), anchors, anchor_values * sizeof(float));
-        anchor_buffer.set_host_dirty();
-        const int field_width = std::max(1, (cache->linear.width() + 7) / 8);
-        const int field_height = std::max(1, (cache->linear.height() + 7) / 8);
-        Buffer<float> replacement = Buffer<float>::make_interleaved(field_width, field_height, 2);
-        int status = pm_u4_warp_build(anchor_buffer.raw_buffer(), anchor_count,
-                                      cache->linear.width(), cache->linear.height(),
-                                      replacement.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity, "warp build");
-        cache->warp = std::move(replacement);
-        return 0;
-    } catch (const std::exception &exception) {
-        set_error(error, error_capacity, exception.what());
-        return 11;
-    }
+extern "C" int pm_u4_source_cache_load_geometry(void *opaque_handle,
+                                                const float *anchors,
+                                                size_t anchor_values,
+                                                char *error,
+                                                size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  if (cache == nullptr || anchors == nullptr || anchor_values == 0 ||
+      anchor_values % 4 != 0 || anchor_values / 4 > 512) {
+    set_error(error, error_capacity, "invalid U4 geometry sidecar arguments");
+    return 10;
+  }
+  try {
+    const int anchor_count = static_cast<int>(anchor_values / 4);
+    Buffer<float> anchor_buffer(4, 512);
+    anchor_buffer.fill(0.0f);
+    std::memcpy(anchor_buffer.data(), anchors, anchor_values * sizeof(float));
+    anchor_buffer.set_host_dirty();
+    const int field_width = std::max(1, (cache->linear.width() + 7) / 8);
+    const int field_height = std::max(1, (cache->linear.height() + 7) / 8);
+    Buffer<float> replacement =
+        Buffer<float>::make_interleaved(field_width, field_height, 2);
+    int status = pm_u4_warp_build(anchor_buffer.raw_buffer(), anchor_count,
+                                  cache->linear.width(), cache->linear.height(),
+                                  replacement.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "warp build");
+    cache->warp = std::move(replacement);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 11;
+  }
 }
 
-extern "C" int pm_u4_source_cache_load_local_tone(
-    void *opaque_handle, uint32_t slot, const uint8_t *coverage, size_t byte_len,
-    uint32_t width, uint32_t height, char *error, size_t error_capacity) {
-    auto *cache = static_cast<SourceCache *>(opaque_handle);
-    const uint64_t expected = static_cast<uint64_t>(width) * height;
-    if (cache == nullptr || coverage == nullptr || width == 0 || height == 0 || slot >= 8 ||
-        expected != byte_len || expected > 25165824) {
-        set_error(error, error_capacity, "invalid U4 local-tone sidecar arguments");
-        return 12;
-    }
-    try {
-        Buffer<uint8_t> input(const_cast<uint8_t *>(coverage), static_cast<int>(width),
-                              static_cast<int>(height));
-        input.set_host_dirty();
-        Buffer<float> replacement = Buffer<float>::make_interleaved(
-            static_cast<int>(width), static_cast<int>(height), 2);
-        int status = pm_u4_mask_cache(input.raw_buffer(), replacement.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity, "mask cache");
-        cache->mask_sidecars[slot] = std::move(replacement);
-        return 0;
-    } catch (const std::exception &exception) {
-        set_error(error, error_capacity, exception.what());
-        return 13;
-    }
+extern "C" int
+pm_u4_source_cache_load_local_tone(void *opaque_handle, uint32_t slot,
+                                   const uint8_t *coverage, size_t byte_len,
+                                   uint32_t width, uint32_t height, char *error,
+                                   size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  const uint64_t expected = static_cast<uint64_t>(width) * height;
+  if (cache == nullptr || coverage == nullptr || width == 0 || height == 0 ||
+      slot >= 8 || expected != byte_len || expected > 25165824) {
+    set_error(error, error_capacity, "invalid U4 local-tone sidecar arguments");
+    return 12;
+  }
+  try {
+    Buffer<uint8_t> input(const_cast<uint8_t *>(coverage),
+                          static_cast<int>(width), static_cast<int>(height));
+    input.set_host_dirty();
+    Buffer<float> replacement = Buffer<float>::make_interleaved(
+        static_cast<int>(width), static_cast<int>(height), 2);
+    int status = pm_u4_mask_cache(input.raw_buffer(), replacement.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "mask cache");
+    cache->mask_sidecars[slot] = std::move(replacement);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 13;
+  }
 }
 
 extern "C" int pm_u4_source_cache_render_region(
-    void *opaque_handle, uint32_t width, uint32_t height,
-    uint32_t origin_x, uint32_t origin_y, uint32_t canvas_width,
-    uint32_t canvas_height, uint32_t halo, uint8_t *rgba8, size_t byte_len,
-    char *error, size_t error_capacity) {
-    auto *cache = static_cast<SourceCache *>(opaque_handle);
-    const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
-    if (cache == nullptr || rgba8 == nullptr || width == 0 || height == 0 ||
-        expected != byte_len || width > 4096 || height > 8192 ||
-        static_cast<uint64_t>(width) * height > 25165824 || halo > 32 ||
-        canvas_width == 0 || canvas_height == 0 ||
-        static_cast<uint64_t>(origin_x) + width > canvas_width ||
-        static_cast<uint64_t>(origin_y) + height > canvas_height) {
-        set_error(error, error_capacity, "invalid U4 render-region arguments");
-        return 14;
+    void *opaque_handle, uint32_t width, uint32_t height, uint32_t origin_x,
+    uint32_t origin_y, uint32_t canvas_width, uint32_t canvas_height,
+    uint32_t halo, uint8_t *rgba8, size_t byte_len, char *error,
+    size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
+  if (cache == nullptr || rgba8 == nullptr || width == 0 || height == 0 ||
+      expected != byte_len || width > 4096 || height > 8192 ||
+      static_cast<uint64_t>(width) * height > 25165824 || halo > 32 ||
+      canvas_width == 0 || canvas_height == 0 ||
+      static_cast<uint64_t>(origin_x) + width > canvas_width ||
+      static_cast<uint64_t>(origin_y) + height > canvas_height) {
+    set_error(error, error_capacity, "invalid U4 render-region arguments");
+    return 14;
+  }
+  try {
+    Buffer<float> *level = &cache->linear;
+    for (auto &mip : cache->mips) {
+      if (level->width() <= static_cast<int>(canvas_width) * 2 &&
+          level->height() <= static_cast<int>(canvas_height) * 2) {
+        break;
+      }
+      level = &mip;
     }
-    try {
-        Buffer<float> *level = &cache->linear;
-        for (auto &mip : cache->mips) {
-            if (level->width() <= static_cast<int>(canvas_width) * 2 &&
-                level->height() <= static_cast<int>(canvas_height) * 2) {
-                break;
-            }
-            level = &mip;
-        }
-        Buffer<uint32_t> frame(static_cast<int>(width), static_cast<int>(height));
-        int status = pm_u4_render_geometry(
-            level->raw_buffer(), cache->warp.raw_buffer(), cache->linear.width(),
-            cache->linear.height(), static_cast<int32_t>(canvas_width),
-            static_cast<int32_t>(canvas_height), static_cast<int32_t>(origin_x),
-            static_cast<int32_t>(origin_y), frame.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity, "U4 render region");
-        status = frame.copy_to_host();
-        if (status != 0) return pipeline_error(status, error, error_capacity, "U4 region readback");
-        std::memcpy(rgba8, frame.data(), byte_len);
-        return 0;
-    } catch (const std::exception &exception) {
-        set_error(error, error_capacity, exception.what());
-        return 15;
+    Buffer<uint32_t> frame(static_cast<int>(width), static_cast<int>(height));
+    int status = pm_u4_render_geometry(
+        level->raw_buffer(), cache->warp.raw_buffer(), cache->linear.width(),
+        cache->linear.height(), static_cast<int32_t>(canvas_width),
+        static_cast<int32_t>(canvas_height), static_cast<int32_t>(origin_x),
+        static_cast<int32_t>(origin_y), frame.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "U4 render region");
+    status = frame.copy_to_host();
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity,
+                            "U4 region readback");
+    std::memcpy(rgba8, frame.data(), byte_len);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 15;
+  }
+}
+
+extern "C" int pm_u5_source_cache_render_region(
+    void *opaque_handle, const float *parameters, size_t parameter_count,
+    int32_t purpose, uint32_t width, uint32_t height, uint32_t origin_x,
+    uint32_t origin_y, uint32_t canvas_width, uint32_t canvas_height,
+    uint32_t halo, uint8_t *rgba8, size_t byte_len, char *error,
+    size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
+  if (cache == nullptr || parameters == nullptr || parameter_count != 160 ||
+      (purpose != 0 && purpose != 1) || rgba8 == nullptr || width == 0 ||
+      height == 0 || expected != byte_len || width > 4096 || height > 8192 ||
+      static_cast<uint64_t>(width) * height > 25165824 || halo > 32 ||
+      canvas_width == 0 || canvas_height == 0 ||
+      static_cast<uint64_t>(origin_x) + width > canvas_width ||
+      static_cast<uint64_t>(origin_y) + height > canvas_height) {
+    set_error(error, error_capacity, "invalid U5 render-region arguments");
+    return 20;
+  }
+  try {
+    Buffer<float> *level = &cache->linear;
+    for (auto &mip : cache->mips) {
+      if (level->width() <= static_cast<int>(canvas_width) * 2 &&
+          level->height() <= static_cast<int>(canvas_height) * 2) {
+        break;
+      }
+      level = &mip;
     }
+
+    auto default_masks = Buffer<float>::make_interleaved(1, 1, 2);
+    default_masks(0, 0, 0) = 0.0f;
+    default_masks(0, 0, 1) = 1.0f;
+    default_masks.set_host_dirty();
+    Buffer<float> *masks = &default_masks;
+    auto subject = cache->mask_sidecars.find(1);
+    auto local = cache->mask_sidecars.find(3);
+    if (local != cache->mask_sidecars.end())
+      masks = &local->second;
+    else if (subject != cache->mask_sidecars.end())
+      masks = &subject->second;
+
+    Buffer<float> default_curves(8);
+    for (int sample = 0; sample < 2; ++sample) {
+      for (int channel = 0; channel < 4; ++channel) {
+        default_curves(sample * 4 + channel) = static_cast<float>(sample);
+      }
+    }
+    default_curves.set_host_dirty();
+    Buffer<float> *curve_buffer = &default_curves;
+    int curve_samples = 2;
+    auto curve = cache->float_sidecars.find(3);
+    if (curve != cache->float_sidecars.end()) {
+      curve_buffer = &curve->second;
+      curve_samples = curve_buffer->width() / 4;
+    }
+
+    Buffer<float> default_color_editor(48);
+    default_color_editor.fill(0.0f);
+    default_color_editor.set_host_dirty();
+    Buffer<float> *color_buffer = &default_color_editor;
+    int color_selection_count = 0;
+    auto color = cache->float_sidecars.find(4);
+    if (color != cache->float_sidecars.end()) {
+      color_buffer = &color->second;
+      color_selection_count = color_buffer->width() / 12;
+    }
+
+    Buffer<float> parameter_buffer(const_cast<float *>(parameters),
+                                   static_cast<int>(parameter_count));
+    parameter_buffer.set_host_dirty();
+    if (reinterpret_cast<uintptr_t>(rgba8) % alignof(uint32_t) != 0) {
+      set_error(error, error_capacity,
+                "U5 RGBA8 readback target is not uint32 aligned");
+      return 20;
+    }
+    Buffer<uint32_t> frame(reinterpret_cast<uint32_t *>(rgba8),
+                           static_cast<int>(width), static_cast<int>(height));
+    int status = purpose == 0
+                     ? pm_u5_render_preview(
+                           level->raw_buffer(), cache->warp.raw_buffer(),
+                           masks->raw_buffer(), curve_buffer->raw_buffer(),
+                           curve_samples, color_buffer->raw_buffer(),
+                           color_selection_count, parameter_buffer.raw_buffer(),
+                           cache->linear.width(), cache->linear.height(),
+                           static_cast<int32_t>(canvas_width),
+                           static_cast<int32_t>(canvas_height),
+                           static_cast<int32_t>(origin_x),
+                           static_cast<int32_t>(origin_y), frame.raw_buffer())
+                     : pm_u5_render_export(
+                           level->raw_buffer(), cache->warp.raw_buffer(),
+                           masks->raw_buffer(), curve_buffer->raw_buffer(),
+                           curve_samples, color_buffer->raw_buffer(),
+                           color_selection_count, parameter_buffer.raw_buffer(),
+                           cache->linear.width(), cache->linear.height(),
+                           static_cast<int32_t>(canvas_width),
+                           static_cast<int32_t>(canvas_height),
+                           static_cast<int32_t>(origin_x),
+                           static_cast<int32_t>(origin_y), frame.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "U5 render");
+    status = frame.copy_to_host();
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "U5 readback");
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 21;
+  }
 }
 
 extern "C" int pm_u3_source_cache_render(void *opaque_handle, uint32_t width,
-                                           uint32_t height, uint8_t *rgba8,
-                                           size_t byte_len, char *error,
-                                           size_t error_capacity) {
-    auto *cache = static_cast<SourceCache *>(opaque_handle);
-    const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
-    if (cache == nullptr || rgba8 == nullptr || width == 0 || height == 0 || expected != byte_len ||
-        width > 4096 || height > 8192 || static_cast<uint64_t>(width) * height > 25165824) {
-        set_error(error, error_capacity, "invalid U3 source-preview arguments");
-        return 4;
+                                         uint32_t height, uint8_t *rgba8,
+                                         size_t byte_len, char *error,
+                                         size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
+  if (cache == nullptr || rgba8 == nullptr || width == 0 || height == 0 ||
+      expected != byte_len || width > 4096 || height > 8192 ||
+      static_cast<uint64_t>(width) * height > 25165824) {
+    set_error(error, error_capacity, "invalid U3 source-preview arguments");
+    return 4;
+  }
+  try {
+    Buffer<float> *level = &cache->linear;
+    for (auto &mip : cache->mips) {
+      if (level->width() <= static_cast<int>(width) * 2 &&
+          level->height() <= static_cast<int>(height) * 2) {
+        break;
+      }
+      level = &mip;
     }
-    try {
-        Buffer<float> *level = &cache->linear;
-        for (auto &mip : cache->mips) {
-            if (level->width() <= static_cast<int>(width) * 2 &&
-                level->height() <= static_cast<int>(height) * 2) {
-                break;
-            }
-            level = &mip;
-        }
-        Buffer<uint32_t> frame(static_cast<int>(width), static_cast<int>(height));
-        int status = pm_u3_source_preview(level->raw_buffer(), frame.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity, "source preview");
-        status = frame.copy_to_host();
-        if (status != 0) {
-            return pipeline_error(status, error, error_capacity, "source preview readback");
-        }
-        std::memcpy(rgba8, frame.data(), byte_len);
-        return 0;
-    } catch (const std::exception &exception) {
-        set_error(error, error_capacity, exception.what());
-        return 5;
+    Buffer<uint32_t> frame(static_cast<int>(width), static_cast<int>(height));
+    int status = pm_u3_source_preview(level->raw_buffer(), frame.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "source preview");
+    status = frame.copy_to_host();
+    if (status != 0) {
+      return pipeline_error(status, error, error_capacity,
+                            "source preview readback");
     }
+    std::memcpy(rgba8, frame.data(), byte_len);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 5;
+  }
 }
 
-extern "C" int pm_u3_source_cache_render_affine(
-    void *opaque_handle, uint32_t width, uint32_t height,
-    const float *source_from_output, uint8_t *rgba8, size_t byte_len,
-    char *error, size_t error_capacity) {
-    auto *cache = static_cast<SourceCache *>(opaque_handle);
-    const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
-    if (cache == nullptr || source_from_output == nullptr || rgba8 == nullptr ||
-        width == 0 || height == 0 || expected != byte_len || width > 4096 ||
-        height > 8192 || static_cast<uint64_t>(width) * height > 25165824) {
-        set_error(error, error_capacity, "invalid U3 affine source-preview arguments");
-        return 8;
+extern "C" int pm_u3_source_cache_render_affine(void *opaque_handle,
+                                                uint32_t width, uint32_t height,
+                                                const float *source_from_output,
+                                                uint8_t *rgba8, size_t byte_len,
+                                                char *error,
+                                                size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
+  if (cache == nullptr || source_from_output == nullptr || rgba8 == nullptr ||
+      width == 0 || height == 0 || expected != byte_len || width > 4096 ||
+      height > 8192 || static_cast<uint64_t>(width) * height > 25165824) {
+    set_error(error, error_capacity,
+              "invalid U3 affine source-preview arguments");
+    return 8;
+  }
+  try {
+    Buffer<float> transform(const_cast<float *>(source_from_output), 6);
+    transform.set_host_dirty();
+    Buffer<uint32_t> frame(static_cast<int>(width), static_cast<int>(height));
+    int status = pm_u3_source_preview_affine(
+        cache->linear.raw_buffer(), transform.raw_buffer(), frame.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity,
+                            "affine source preview");
+    status = frame.copy_to_host();
+    if (status != 0) {
+      return pipeline_error(status, error, error_capacity,
+                            "affine source preview readback");
     }
-    try {
-        Buffer<float> transform(const_cast<float *>(source_from_output), 6);
-        transform.set_host_dirty();
-        Buffer<uint32_t> frame(static_cast<int>(width), static_cast<int>(height));
-        int status = pm_u3_source_preview_affine(cache->linear.raw_buffer(),
-                                                  transform.raw_buffer(), frame.raw_buffer());
-        if (status != 0) return pipeline_error(status, error, error_capacity,
-                                                "affine source preview");
-        status = frame.copy_to_host();
-        if (status != 0) {
-            return pipeline_error(status, error, error_capacity, "affine source preview readback");
-        }
-        std::memcpy(rgba8, frame.data(), byte_len);
-        return 0;
-    } catch (const std::exception &exception) {
-        set_error(error, error_capacity, exception.what());
-        return 9;
-    }
+    std::memcpy(rgba8, frame.data(), byte_len);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 9;
+  }
 }
 
 extern "C" void pm_u3_source_cache_destroy(void *opaque_handle) {
-    delete static_cast<SourceCache *>(opaque_handle);
+  delete static_cast<SourceCache *>(opaque_handle);
 }

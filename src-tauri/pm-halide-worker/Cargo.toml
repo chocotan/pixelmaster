@@ -8,6 +8,10 @@ build = "build.rs"
 default = []
 halide-aot = []
 
+[build-dependencies]
+libc = "0.2"
+sha2 = "0.10"
+
 [dependencies]
 anyhow = "1"
 libc = "0.2"

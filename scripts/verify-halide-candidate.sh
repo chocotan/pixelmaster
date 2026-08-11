@@ -41,6 +41,7 @@ HL_GPU_DEVICE=0 "$candidate" \
   --output "$output_dir/candidate-report.json"
 
 cp "$build_dir/aot-build-manifest.txt" "$output_dir/aot-build-manifest.txt"
+cp "$build_dir/aot-build-attestation.txt" "$output_dir/aot-build-attestation.txt"
 cp "$build_dir/Halide-LICENSE.txt" "$output_dir/Halide-LICENSE.txt"
 
 if ldd "$worker" | grep -E 'libHalide|LLVM' >/dev/null; then

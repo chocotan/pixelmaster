@@ -19,6 +19,7 @@ use pm_render_contract::{
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, OwnedFd};
+use std::time::Duration;
 
 const MAX_IN_FLIGHT_AI: usize = 8;
 const MAX_FINISHED_AI: usize = 64;
@@ -65,10 +66,6 @@ struct MappingHistory {
 }
 
 impl MappingHistory {
-    fn production() -> Self {
-        Self::with_capacity(MAX_USED_MAPPINGS)
-    }
-
     fn with_capacity(capacity: usize) -> Self {
         Self {
             identities: HashSet::new(),
@@ -101,25 +98,22 @@ struct ServiceState {
     newest_accepted_ai_revision: Option<u64>,
     latest_snapshot: Option<RevisionSnapshot>,
     used_mappings: MappingHistory,
+    test_render_failures_remaining: usize,
+    test_request_delay: Duration,
 }
 
 impl Default for ServiceState {
     fn default() -> Self {
-        Self {
-            cache: CacheManager::default(),
-            sidecars: HashMap::new(),
-            in_flight_ai: HashMap::new(),
-            finished_ai: VecDeque::new(),
-            ai_artifacts: HashMap::new(),
-            newest_accepted_ai_revision: None,
-            latest_snapshot: None,
-            used_mappings: MappingHistory::production(),
-        }
+        Self::with_test_configuration(MAX_USED_MAPPINGS, 0, Duration::ZERO)
     }
 }
 
 impl ServiceState {
-    fn with_mapping_capacity(mapping_capacity: usize) -> Self {
+    fn with_test_configuration(
+        mapping_capacity: usize,
+        test_render_failures_remaining: usize,
+        test_request_delay: Duration,
+    ) -> Self {
         Self {
             cache: CacheManager::default(),
             sidecars: HashMap::new(),
@@ -129,7 +123,17 @@ impl ServiceState {
             newest_accepted_ai_revision: None,
             latest_snapshot: None,
             used_mappings: MappingHistory::with_capacity(mapping_capacity),
+            test_render_failures_remaining,
+            test_request_delay,
         }
+    }
+
+    fn take_test_render_failure(&mut self) -> bool {
+        if self.test_render_failures_remaining == 0 {
+            return false;
+        }
+        self.test_render_failures_remaining -= 1;
+        true
     }
 
     fn source_id(&self) -> Option<u64> {
@@ -224,19 +228,7 @@ impl ServiceState {
     }
 
     fn sidecars_match(&self, expected: pm_render_contract::SidecarRevisions) -> bool {
-        [
-            SidecarKind::AiMask,
-            SidecarKind::Geometry,
-            SidecarKind::FaceMask,
-            SidecarKind::SubjectMask,
-            SidecarKind::BodyMask,
-            SidecarKind::LocalTone,
-            SidecarKind::Curve,
-            SidecarKind::ColorEditor,
-            SidecarKind::Inpaint,
-        ]
-        .into_iter()
-        .all(|kind| {
+        SidecarKind::RENDER_SIDECARS.into_iter().all(|kind| {
             let expected_revision = expected.get(kind);
             let cached_revision = self
                 .sidecars
@@ -247,27 +239,26 @@ impl ServiceState {
     }
 
     fn domain_matches(&self, domain: RevisionDomain, revision: u64) -> bool {
-        if domain == RevisionDomain::Ai
-            && self
-                .ai_artifacts
-                .values()
-                .any(|artifact| artifact.transaction.ai_revision == revision)
-        {
-            return true;
-        }
         if domain == RevisionDomain::Ai {
             return revision == 0
                 || self
-                    .sidecars
-                    .get(&SidecarKind::AiMask)
-                    .is_some_and(|mapping| mapping.descriptor().revision == revision);
+                    .ai_artifacts
+                    .values()
+                    .any(|artifact| artifact.transaction.ai_revision == revision)
+                || SidecarKind::RENDER_SIDECARS.into_iter().any(|kind| {
+                    kind.revision_domain() == RevisionDomain::Ai
+                        && self
+                            .sidecars
+                            .get(&kind)
+                            .is_some_and(|mapping| mapping.descriptor().revision == revision)
+                });
         }
         revision == 0
     }
 }
 
 pub fn serve(socket: ProtocolSocket) -> ProtocolResult<()> {
-    serve_with_mapping_capacity(socket, MAX_USED_MAPPINGS)
+    serve_with_test_configuration(socket, None, 0, Duration::ZERO)
 }
 
 #[doc(hidden)]
@@ -275,18 +266,38 @@ pub fn serve_with_mapping_capacity(
     socket: ProtocolSocket,
     mapping_capacity: usize,
 ) -> ProtocolResult<()> {
+    serve_with_test_configuration(socket, Some(mapping_capacity), 0, Duration::ZERO)
+}
+
+#[doc(hidden)]
+pub fn serve_with_test_configuration(
+    socket: ProtocolSocket,
+    mapping_capacity: Option<usize>,
+    render_failures: usize,
+    request_delay: Duration,
+) -> ProtocolResult<()> {
+    let mapping_capacity = mapping_capacity.unwrap_or(MAX_USED_MAPPINGS);
+    if (render_failures != 0 || !request_delay.is_zero()) && !cfg!(debug_assertions) {
+        return Err(ProtocolError::InvalidPacket(
+            "test render failures and delays are unavailable in release workers".into(),
+        ));
+    }
     if mapping_capacity == 0 || mapping_capacity > MAX_USED_MAPPINGS {
         return Err(ProtocolError::InvalidPacket(
             "worker mapping-history capacity is outside its bounded contract".into(),
         ));
     }
-    let mut state = ServiceState::with_mapping_capacity(mapping_capacity);
+    let mut state =
+        ServiceState::with_test_configuration(mapping_capacity, render_failures, request_delay);
     loop {
         let Packet {
             request_id,
             message,
             mut fds,
         } = socket.recv()?;
+        if !state.test_request_delay.is_zero() {
+            std::thread::sleep(state.test_request_delay);
+        }
         match message {
             Message::HealthCheck => {
                 socket.send(
@@ -715,7 +726,7 @@ pub fn serve_with_mapping_capacity(
             Message::Render {
                 snapshot,
                 region,
-                purpose: _,
+                purpose,
             } => {
                 if !state.accepts_snapshot(snapshot) {
                     send_error(
@@ -726,9 +737,18 @@ pub fn serve_with_mapping_capacity(
                     )?;
                     continue;
                 }
+                if state.take_test_render_failure() {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::RendererUnavailable,
+                        "intentional test render failure",
+                    )?;
+                    continue;
+                }
                 #[cfg(feature = "halide-aot")]
                 {
-                    match state.cache.render(snapshot, region) {
+                    match state.cache.render(snapshot, region, purpose) {
                         Ok(frame) => {
                             let descriptor = frame.descriptor();
                             socket.send(
@@ -753,12 +773,75 @@ pub fn serve_with_mapping_capacity(
                 }
                 #[cfg(not(feature = "halide-aot"))]
                 {
-                    let _ = region;
+                    let _ = (region, purpose);
                     send_error(
                         &socket,
                         request_id,
                         ErrorCode::Unsupported,
                         "U3 source rendering requires the development-only halide-aot feature",
+                    )?;
+                }
+            }
+            Message::RenderAdjusted {
+                snapshot,
+                region,
+                purpose,
+                parameters,
+            } => {
+                if !state.accepts_snapshot(snapshot) {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::StaleRevision,
+                        "render snapshot does not match active source/cache revisions or generation",
+                    )?;
+                    continue;
+                }
+                if state.take_test_render_failure() {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::RendererUnavailable,
+                        "intentional test render failure",
+                    )?;
+                    continue;
+                }
+                #[cfg(feature = "halide-aot")]
+                {
+                    match state
+                        .cache
+                        .render_adjusted(snapshot, region, purpose, &parameters)
+                    {
+                        Ok(frame) => {
+                            let descriptor = frame.descriptor();
+                            socket.send(
+                                request_id,
+                                &Message::Frame {
+                                    snapshot,
+                                    descriptor,
+                                },
+                                &[frame.as_fd()],
+                            )?;
+                            state.latest_snapshot = Some(snapshot);
+                        }
+                        Err(error) => {
+                            send_error(
+                                &socket,
+                                request_id,
+                                ErrorCode::RendererUnavailable,
+                                &error.to_string(),
+                            )?;
+                        }
+                    }
+                }
+                #[cfg(not(feature = "halide-aot"))]
+                {
+                    let _ = (region, purpose, parameters);
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::Unsupported,
+                        "U5 tone/color rendering requires the development-only halide-aot feature",
                     )?;
                 }
             }

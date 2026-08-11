@@ -2,9 +2,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use pm_render_contract::{
     AiArtifactDescriptor, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ErrorCode,
     FailureAction, Lifecycle, Message, Packet, ProtocolError, ProtocolSocket, ReadOnlyMapping,
-    ReadOnlyTensorBundle, RenderExtent, RenderPurpose, RenderRegion, RendererState,
-    RevisionSnapshot, SealedMemfd, SealedTensorBundle, SidecarKind, SourceEncoding, SourceMetadata,
-    TensorModel, WireWorkerState,
+    ReadOnlyTensorBundle, RenderExtent, RenderParameterBlock, RenderPurpose, RenderRegion,
+    RendererState, RevisionSnapshot, SealedMemfd, SealedTensorBundle, SidecarKind, SourceEncoding,
+    SourceMetadata, TensorModel, WireWorkerState,
 };
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
@@ -29,10 +29,19 @@ enum ReplayKey {
 
 struct WorkerAttemptError {
     code: ErrorCode,
+    retryable: bool,
     detail: String,
 }
 
 impl WorkerAttemptError {
+    fn requires_fault_restart(&self) -> bool {
+        self.retryable
+            && matches!(
+                self.code,
+                ErrorCode::Deadline | ErrorCode::RendererUnavailable
+            )
+    }
+
     fn into_error(self) -> anyhow::Error {
         anyhow!("worker error {:?}: {}", self.code, self.detail)
     }
@@ -44,8 +53,12 @@ enum AttemptError {
 }
 
 impl AttemptError {
-    fn worker(code: ErrorCode, detail: String) -> Self {
-        Self::Worker(WorkerAttemptError { code, detail })
+    fn worker(code: ErrorCode, retryable: bool, detail: String) -> Self {
+        Self::Worker(WorkerAttemptError {
+            code,
+            retryable,
+            detail,
+        })
     }
 
     fn into_error(self) -> anyhow::Error {
@@ -139,6 +152,18 @@ impl HalideClient {
         self.lifecycle.active_snapshot()
     }
 
+    pub(crate) fn active_source_metadata_contract(
+        &self,
+    ) -> Option<(RevisionSnapshot, SourceMetadata)> {
+        let active = self.lifecycle.active_snapshot()?;
+        let descriptor = self.replay.get(&ReplayKey::Source)?.descriptor();
+        let (_, metadata, source_analysis_revision) = self.source_contract?;
+        (descriptor.source_id == active.source_id
+            && descriptor.revision == active.source_revision
+            && source_analysis_revision == active.source_analysis_revision)
+            .then_some((active, metadata))
+    }
+
     pub fn worker_pid(&self) -> u32 {
         self.child.id()
     }
@@ -155,39 +180,36 @@ impl HalideClient {
 
     pub fn health(&mut self) -> Result<(WireWorkerState, Option<u64>)> {
         self.last_recovery_code = None;
-        let message = match self.round_trip_once(
-            &Message::HealthCheck,
-            &[],
-            Instant::now() + STARTUP_DEADLINE,
-            "worker health",
-        ) {
-            Ok(message) => message,
-            Err(AttemptError::Worker(error)) => return Err(error.into_error()),
-            Err(AttemptError::Transport(error)) => {
-                self.last_recovery_code = Some(transport_error_code(&error));
-                if self.lifecycle.active_snapshot().is_none() {
-                    return Err(error);
-                }
-                let action = self.record_failure_and_restart()?;
-                if action != FailureAction::RestartAndReplay {
-                    return Err(error).context("Halide worker health failed terminally");
-                }
-                match self.round_trip_once(
-                    &Message::HealthCheck,
-                    &[],
-                    Instant::now() + STARTUP_DEADLINE,
-                    "worker health after restart",
-                ) {
-                    Ok(message) => message,
-                    Err(AttemptError::Worker(error)) => return Err(error.into_error()),
-                    Err(AttemptError::Transport(second)) => {
-                        let _ = self.record_failure_and_restart();
-                        return Err(second)
-                            .context("Halide worker failed again after automatic restart");
+        let deadline = Instant::now() + STARTUP_DEADLINE;
+        let message =
+            match self.round_trip_once(&Message::HealthCheck, &[], deadline, "worker health") {
+                Ok(message) => message,
+                Err(AttemptError::Worker(error)) => return Err(error.into_error()),
+                Err(AttemptError::Transport(error)) => {
+                    self.last_recovery_code = Some(transport_error_code(&error));
+                    if self.lifecycle.active_snapshot().is_none() {
+                        return Err(error);
+                    }
+                    let action = self.record_failure_and_restart_before(deadline)?;
+                    if action != FailureAction::RestartAndReplay {
+                        return Err(error).context("Halide worker health failed terminally");
+                    }
+                    match self.round_trip_once(
+                        &Message::HealthCheck,
+                        &[],
+                        deadline,
+                        "worker health after restart",
+                    ) {
+                        Ok(message) => message,
+                        Err(AttemptError::Worker(error)) => return Err(error.into_error()),
+                        Err(AttemptError::Transport(second)) => {
+                            let _ = self.record_failure_and_restart_before(deadline);
+                            return Err(second)
+                                .context("Halide worker failed again after automatic restart");
+                        }
                     }
                 }
-            }
-        };
+            };
         match message {
             Message::Health { state, source_id } => Ok((state, source_id)),
             other => bail!("worker returned the wrong health response: {other:?}"),
@@ -222,10 +244,11 @@ impl HalideClient {
             metadata,
             source_analysis_revision: snapshot.source_analysis_revision,
         };
+        let deadline = Instant::now() + CACHE_DEADLINE;
         let initial_restart_used = match self.expect_ack_once(
             &source_message,
             &[mapping.as_fd()],
-            Instant::now() + CACHE_DEADLINE,
+            deadline,
             "source load",
         ) {
             Ok(()) => false,
@@ -233,11 +256,11 @@ impl HalideClient {
                 if self.lifecycle.active_snapshot().is_none() {
                     return Err(error.into_error());
                 }
-                self.maintenance_restart_and_replay()?;
+                self.maintenance_restart_and_replay_before(deadline)?;
                 self.expect_ack_once(
                     &source_message,
                     &[mapping.as_fd()],
-                    Instant::now() + CACHE_DEADLINE,
+                    deadline,
                     "source load after mapping-history restart",
                 )
                 .map_err(AttemptError::into_error)?;
@@ -247,7 +270,11 @@ impl HalideClient {
             Err(AttemptError::Transport(error)) => {
                 self.last_recovery_code = Some(transport_error_code(&error));
                 if self.lifecycle.active_snapshot().is_some() {
-                    return Err(self.recover_after_ambiguous_update("source load", error));
+                    return Err(self.recover_after_ambiguous_update_before(
+                        "source load",
+                        deadline,
+                        error,
+                    ));
                 }
                 match self.retry_initial_source(
                     &mapping,
@@ -255,10 +282,11 @@ impl HalideClient {
                     encoding,
                     metadata,
                     snapshot.source_analysis_revision,
+                    deadline,
                 ) {
                     Ok(()) => true,
                     Err(second_error) => {
-                        force_terminate_child(&mut self.child);
+                        force_terminate_child_before(&mut self.child, deadline);
                         self.lifecycle.open_source(snapshot)?;
                         self.lifecycle.mark_automatic_restart_used()?;
                         let terminal = self.lifecycle.record_failure();
@@ -303,19 +331,20 @@ impl HalideClient {
             bail!("sidecar revision is not newer than the active sidecar");
         }
         let sidecar_message = Message::LoadSidecar { kind, descriptor };
+        let deadline = Instant::now() + CACHE_DEADLINE;
         match self.expect_ack_once(
             &sidecar_message,
             &[mapping.as_fd()],
-            Instant::now() + CACHE_DEADLINE,
+            deadline,
             "sidecar load",
         ) {
             Ok(()) => {}
             Err(AttemptError::Worker(error)) if error.code == ErrorCode::MappingCapacity => {
-                self.maintenance_restart_and_replay()?;
+                self.maintenance_restart_and_replay_before(deadline)?;
                 self.expect_ack_once(
                     &sidecar_message,
                     &[mapping.as_fd()],
-                    Instant::now() + CACHE_DEADLINE,
+                    deadline,
                     "sidecar load after mapping-history restart",
                 )
                 .map_err(AttemptError::into_error)?;
@@ -323,7 +352,11 @@ impl HalideClient {
             Err(AttemptError::Worker(error)) => return Err(error.into_error()),
             Err(AttemptError::Transport(error)) => {
                 self.last_recovery_code = Some(transport_error_code(&error));
-                return Err(self.recover_after_ambiguous_update("sidecar load", error));
+                return Err(self.recover_after_ambiguous_update_before(
+                    "sidecar load",
+                    deadline,
+                    error,
+                ));
             }
         }
         self.replay.insert(key, mapping);
@@ -368,10 +401,10 @@ impl HalideClient {
             deadline,
             "AI input prepare",
         )
-        .map_err(|error| self.ai_attempt_error("AI input prepare", error))?;
+        .map_err(|error| self.ai_attempt_error("AI input prepare", deadline, error))?;
         let mut packet = self
             .recv_before(deadline, "AI input prepare")
-            .map_err(|error| self.ai_attempt_error("AI input prepare", error))?;
+            .map_err(|error| self.ai_attempt_error("AI input prepare", deadline, error))?;
         if packet.request_id != request_id {
             bail!("worker AI prepare response correlation mismatch");
         }
@@ -424,10 +457,10 @@ impl HalideClient {
             deadline,
             "AI output postprocess",
         )
-        .map_err(|error| self.ai_attempt_error("AI output postprocess", error))?;
+        .map_err(|error| self.ai_attempt_error("AI output postprocess", deadline, error))?;
         let mut packet = self
             .recv_before(deadline, "AI output postprocess")
-            .map_err(|error| self.ai_attempt_error("AI output postprocess", error))?;
+            .map_err(|error| self.ai_attempt_error("AI output postprocess", deadline, error))?;
         if packet.request_id != request_id {
             bail!("worker AI artifact response correlation mismatch");
         }
@@ -464,7 +497,7 @@ impl HalideClient {
                 detail,
                 ..
             } => {
-                self.maintenance_restart_and_replay()?;
+                self.maintenance_restart_and_replay_before(deadline)?;
                 Err(HalideAiRetryRequired {
                     code: ErrorCode::MappingCapacity,
                     detail: format!(
@@ -495,10 +528,10 @@ impl HalideClient {
             deadline,
             "AI transaction cancel",
         )
-        .map_err(|error| self.ai_attempt_error("AI transaction cancel", error))?;
+        .map_err(|error| self.ai_attempt_error("AI transaction cancel", deadline, error))?;
         let packet = self
             .recv_before(deadline, "AI transaction cancel")
-            .map_err(|error| self.ai_attempt_error("AI transaction cancel", error))?;
+            .map_err(|error| self.ai_attempt_error("AI transaction cancel", deadline, error))?;
         if packet.request_id != request_id {
             bail!("worker AI cancellation response correlation mismatch");
         }
@@ -512,12 +545,17 @@ impl HalideClient {
         }
     }
 
-    fn ai_attempt_error(&mut self, operation: &str, error: AttemptError) -> anyhow::Error {
+    fn ai_attempt_error(
+        &mut self,
+        operation: &str,
+        deadline: Instant,
+        error: AttemptError,
+    ) -> anyhow::Error {
         match error {
             AttemptError::Worker(error) => error.into_error(),
             AttemptError::Transport(error) => {
                 self.last_recovery_code = Some(transport_error_code(&error));
-                self.recover_after_ambiguous_update(operation, error)
+                self.recover_after_ambiguous_update_before(operation, deadline, error)
             }
         }
     }
@@ -533,6 +571,23 @@ impl HalideClient {
             RenderPurpose::Preview,
             PREVIEW_DEADLINE,
             "warmed preview",
+            None,
+        )
+    }
+
+    pub fn request_adjusted_frame(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        extent: RenderExtent,
+        parameters: RenderParameterBlock,
+    ) -> Result<ReadOnlyMapping> {
+        self.request_frame_with_policy(
+            snapshot,
+            RenderRegion::preview(extent),
+            RenderPurpose::Preview,
+            PREVIEW_DEADLINE,
+            "warmed adjusted preview",
+            Some(parameters),
         )
     }
 
@@ -556,6 +611,23 @@ impl HalideClient {
             RenderPurpose::ExportTile,
             EXPORT_TILE_DEADLINE,
             "export tile",
+            None,
+        )
+    }
+
+    pub fn request_adjusted_export_region(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        region: RenderRegion,
+        parameters: RenderParameterBlock,
+    ) -> Result<ReadOnlyMapping> {
+        self.request_frame_with_policy(
+            snapshot,
+            region,
+            RenderPurpose::ExportTile,
+            EXPORT_TILE_DEADLINE,
+            "adjusted export tile",
+            Some(parameters),
         )
     }
 
@@ -566,24 +638,41 @@ impl HalideClient {
         purpose: RenderPurpose,
         timeout: Duration,
         operation: &str,
+        parameters: Option<RenderParameterBlock>,
     ) -> Result<ReadOnlyMapping> {
         self.last_recovery_code = None;
+        snapshot.validate()?;
+        region.validate()?;
+        if purpose == RenderPurpose::Preview
+            && (region != RenderRegion::preview(region.extent) || region.halo != 0)
+        {
+            bail!("preview renders must use one zero-origin, zero-halo canvas");
+        }
+        if let Some(parameters) = parameters.as_ref() {
+            parameters.validate()?;
+        }
         self.lifecycle.begin_render(snapshot)?;
-        match self.request_frame_once(
-            snapshot,
-            region,
-            purpose,
-            Instant::now() + timeout,
-            operation,
-        ) {
+        let deadline = Instant::now() + timeout;
+        let first_attempt =
+            self.request_frame_once(snapshot, region, purpose, deadline, operation, parameters);
+        match first_attempt {
             Ok(mapping) => Ok(mapping),
-            Err(AttemptError::Worker(error)) => {
-                self.lifecycle.render_rejected()?;
+            Err(AttemptError::Worker(error)) if !error.requires_fault_restart() => {
+                self.lifecycle.render_rejected(snapshot)?;
                 Err(error.into_error())
             }
-            Err(AttemptError::Transport(first_error)) => {
-                self.last_recovery_code = Some(transport_error_code(&first_error));
-                let action = self.record_failure_and_restart()?;
+            Err(first_failure) => {
+                let first_error = match first_failure {
+                    AttemptError::Worker(error) => {
+                        self.last_recovery_code = Some(error.code);
+                        error.into_error()
+                    }
+                    AttemptError::Transport(error) => {
+                        self.last_recovery_code = Some(transport_error_code(&error));
+                        error
+                    }
+                };
+                let action = self.record_failure_and_restart_before(deadline)?;
                 if action != FailureAction::RestartAndReplay {
                     return Err(first_error).context(format!("{operation} failed terminally"));
                 }
@@ -593,18 +682,37 @@ impl HalideClient {
                     snapshot,
                     region,
                     purpose,
-                    Instant::now() + timeout,
+                    deadline,
                     &retry_operation,
+                    parameters,
                 ) {
                     Ok(mapping) => Ok(mapping),
-                    Err(AttemptError::Worker(error)) => {
-                        self.lifecycle.render_rejected()?;
+                    Err(AttemptError::Worker(error)) if !error.requires_fault_restart() => {
+                        self.lifecycle.render_rejected(snapshot)?;
                         Err(error.into_error())
                     }
-                    Err(AttemptError::Transport(second_error)) => {
-                        let _ = self.record_failure_and_restart();
-                        Err(second_error)
-                            .context(format!("{operation} failed again after automatic restart"))
+                    Err(second_failure) => {
+                        let second_error = match second_failure {
+                            AttemptError::Worker(error) => {
+                                self.last_recovery_code = Some(error.code);
+                                error.into_error()
+                            }
+                            AttemptError::Transport(error) => {
+                                self.last_recovery_code = Some(transport_error_code(&error));
+                                error
+                            }
+                        };
+                        match self.record_failure_and_restart_before(deadline) {
+                            Ok(action) => {
+                                debug_assert_eq!(action, FailureAction::BecomeUnavailable);
+                                Err(second_error).context(format!(
+                                    "{operation} failed again after automatic restart"
+                                ))
+                            }
+                            Err(recovery_error) => Err(second_error).context(format!(
+                                "{operation} failed again and terminal recovery failed: {recovery_error:#}"
+                            )),
+                        }
                     }
                 }
             }
@@ -612,26 +720,33 @@ impl HalideClient {
     }
 
     pub fn record_failure_and_restart(&mut self) -> Result<FailureAction> {
+        self.record_failure_and_restart_before(Instant::now() + CACHE_DEADLINE)
+    }
+
+    fn record_failure_and_restart_before(&mut self, deadline: Instant) -> Result<FailureAction> {
         let action = self.lifecycle.record_failure();
         if action == FailureAction::RestartAndReplay {
-            if let Err(error) = self.restart_and_replay() {
+            if let Err(error) = self.restart_and_replay_before(deadline) {
+                self.last_recovery_code = Some(transport_error_code(&error));
                 let terminal = self.lifecycle.record_failure();
                 debug_assert_eq!(terminal, FailureAction::BecomeUnavailable);
-                force_terminate_child(&mut self.child);
+                force_terminate_child_before(&mut self.child, deadline);
                 return Err(error).context("Halide worker restart/replay failed");
             }
         } else {
-            force_terminate_child(&mut self.child);
+            force_terminate_child_before(&mut self.child, deadline);
         }
         Ok(action)
     }
 
     pub fn explicit_retry(&mut self) -> Result<()> {
         self.lifecycle.explicit_retry()?;
-        if let Err(error) = self.restart_and_replay() {
+        let deadline = Instant::now() + CACHE_DEADLINE;
+        if let Err(error) = self.restart_and_replay_before(deadline) {
+            self.last_recovery_code = Some(transport_error_code(&error));
             let terminal = self.lifecycle.record_failure();
             debug_assert_eq!(terminal, FailureAction::BecomeUnavailable);
-            force_terminate_child(&mut self.child);
+            force_terminate_child_before(&mut self.child, deadline);
             return Err(error).context("explicit Halide worker retry failed");
         }
         Ok(())
@@ -644,8 +759,9 @@ impl HalideClient {
         encoding: SourceEncoding,
         metadata: SourceMetadata,
         source_analysis_revision: u64,
+        deadline: Instant,
     ) -> AttemptResult<()> {
-        force_terminate_child(&mut self.child);
+        force_terminate_child_before(&mut self.child, deadline);
         let (socket, child) =
             spawn_transport(&self.worker_path).map_err(AttemptError::Transport)?;
         self.socket = socket;
@@ -658,20 +774,21 @@ impl HalideClient {
                 source_analysis_revision,
             },
             &[mapping.as_fd()],
-            Instant::now() + CACHE_DEADLINE,
+            deadline,
             "initial source load after restart",
         )
     }
 
-    fn recover_after_ambiguous_update(
+    fn recover_after_ambiguous_update_before(
         &mut self,
         operation: &str,
+        deadline: Instant,
         error: anyhow::Error,
     ) -> anyhow::Error {
         if self.lifecycle.active_snapshot().is_none() {
             return error.context(format!("initial Halide {operation} failed"));
         }
-        match self.record_failure_and_restart() {
+        match self.record_failure_and_restart_before(deadline) {
             Ok(FailureAction::RestartAndReplay) => error.context(format!(
                 "Halide {operation} failed; prior state was replayed"
             )),
@@ -684,11 +801,11 @@ impl HalideClient {
         }
     }
 
-    fn maintenance_restart_and_replay(&mut self) -> Result<()> {
+    fn maintenance_restart_and_replay_before(&mut self, deadline: Instant) -> Result<()> {
         self.last_recovery_code = Some(ErrorCode::MappingCapacity);
         self.lifecycle.maintenance_restart()?;
-        if let Err(first_error) = self.restart_and_replay() {
-            return match self.record_failure_and_restart()? {
+        if let Err(first_error) = self.restart_and_replay_before(deadline) {
+            return match self.record_failure_and_restart_before(deadline)? {
                 FailureAction::RestartAndReplay => Ok(()),
                 FailureAction::BecomeUnavailable => Err(first_error)
                     .context("mapping-history maintenance restart failed terminally"),
@@ -697,7 +814,7 @@ impl HalideClient {
         Ok(())
     }
 
-    fn restart_and_replay(&mut self) -> Result<()> {
+    fn restart_and_replay_before(&mut self, deadline: Instant) -> Result<()> {
         let source_contract = self.source_contract;
         let replay = self
             .replay
@@ -724,18 +841,13 @@ impl HalideClient {
             })
             .collect::<Result<Vec<(Message, OwnedFd)>>>()?;
 
-        force_terminate_child(&mut self.child);
+        force_terminate_child_before(&mut self.child, deadline);
         let (socket, child) = spawn_transport(&self.worker_path)?;
         self.socket = socket;
         self.child = child;
         for (message, fd) in replay {
-            self.expect_ack_once(
-                &message,
-                &[fd.as_fd()],
-                Instant::now() + CACHE_DEADLINE,
-                "restart replay",
-            )
-            .map_err(AttemptError::into_error)?;
+            self.expect_ack_once(&message, &[fd.as_fd()], deadline, "restart replay")
+                .map_err(AttemptError::into_error)?;
         }
         self.lifecycle.worker_ready()?;
         Ok(())
@@ -748,20 +860,24 @@ impl HalideClient {
         purpose: RenderPurpose,
         deadline: Instant,
         operation: &str,
+        parameters: Option<RenderParameterBlock>,
     ) -> AttemptResult<ReadOnlyMapping> {
         let request_id =
             next_request_id(&mut self.next_request_id).map_err(AttemptError::Transport)?;
-        self.send_before(
-            request_id,
-            &Message::Render {
+        let message = parameters.map_or(
+            Message::Render {
                 snapshot,
                 region,
                 purpose,
             },
-            &[],
-            deadline,
-            operation,
-        )?;
+            |parameters| Message::RenderAdjusted {
+                snapshot,
+                region,
+                purpose,
+                parameters: Box::new(parameters),
+            },
+        );
+        self.send_before(request_id, &message, &[], deadline, operation)?;
         let packet = self.recv_before(deadline, operation)?;
         validate_frame_response(
             &mut self.lifecycle,
@@ -791,7 +907,11 @@ impl HalideClient {
         }
         match packet.message {
             Message::Ack { acked_request_id } if acked_request_id == request_id => Ok(()),
-            Message::Error { code, detail, .. } => Err(AttemptError::worker(code, detail)),
+            Message::Error {
+                code,
+                retryable,
+                detail,
+            } => Err(AttemptError::worker(code, retryable, detail)),
             other => Err(AttemptError::Transport(anyhow!(
                 "worker returned the wrong ACK response: {other:?}"
             ))),
@@ -816,7 +936,11 @@ impl HalideClient {
             )));
         }
         match packet.message {
-            Message::Error { code, detail, .. } => Err(AttemptError::worker(code, detail)),
+            Message::Error {
+                code,
+                retryable,
+                detail,
+            } => Err(AttemptError::worker(code, retryable, detail)),
             message => Ok(message),
         }
     }
@@ -872,7 +996,7 @@ impl HalideClient {
         if result.is_ok() && wait_for_child_until(&mut self.child, deadline) {
             return ShutdownOutcome::Graceful;
         }
-        force_terminate_child(&mut self.child);
+        force_terminate_child_before(&mut self.child, deadline);
         ShutdownOutcome::Forced
     }
 }
@@ -928,7 +1052,11 @@ fn validate_frame_response(
             }
             Ok(mapping)
         }
-        Message::Error { code, detail, .. } => Err(AttemptError::worker(code, detail)),
+        Message::Error {
+            code,
+            retryable,
+            detail,
+        } => Err(AttemptError::worker(code, retryable, detail)),
         other => Err(AttemptError::Transport(anyhow!(
             "worker returned the wrong frame response: {other:?}"
         ))),
@@ -1019,10 +1147,11 @@ fn wait_for_child_until(child: &mut Child, deadline: Instant) -> bool {
     }
 }
 
-fn force_terminate_child(child: &mut Child) {
+fn force_terminate_child_before(child: &mut Child, deadline: Instant) {
     let pid = child.id() as libc::pid_t;
     let _ = child.kill();
-    if wait_for_child_until(child, Instant::now() + FORCE_REAP_GRACE) {
+    let reap_deadline = (Instant::now() + FORCE_REAP_GRACE).min(deadline);
+    if wait_for_child_until(child, reap_deadline) {
         return;
     }
     std::thread::spawn(move || unsafe {
@@ -1049,6 +1178,31 @@ mod tests {
             aot_revision: 1,
             params_revision: generation,
             generation,
+        }
+    }
+
+    #[test]
+    fn only_explicit_retryable_renderer_failures_use_fault_restart() {
+        for code in [ErrorCode::Deadline, ErrorCode::RendererUnavailable] {
+            assert!(WorkerAttemptError {
+                code,
+                retryable: true,
+                detail: String::new(),
+            }
+            .requires_fault_restart());
+        }
+        for (code, retryable) in [
+            (ErrorCode::RendererUnavailable, false),
+            (ErrorCode::MappingCapacity, true),
+            (ErrorCode::BadDescriptor, true),
+            (ErrorCode::StaleRevision, true),
+        ] {
+            assert!(!WorkerAttemptError {
+                code,
+                retryable,
+                detail: String::new(),
+            }
+            .requires_fault_restart());
         }
     }
 

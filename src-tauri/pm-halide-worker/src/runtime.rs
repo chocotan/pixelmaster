@@ -2,8 +2,8 @@
 use anyhow::Context;
 use anyhow::{bail, Result};
 use pm_render_contract::{
-    AiTransform, CandidateCase, GpuIdentity, RenderExtent, RenderMetrics, RenderRegion,
-    SourceEncoding, TensorModel,
+    AiTransform, CandidateCase, GpuIdentity, RenderExtent, RenderMetrics, RenderParameterBlock,
+    RenderPurpose, RenderRegion, SourceEncoding, TensorModel,
 };
 #[cfg(feature = "halide-aot")]
 use std::ffi::{c_char, c_void, CStr};
@@ -145,6 +145,23 @@ unsafe extern "C" {
     ) -> i32;
     fn pm_u4_source_cache_render_region(
         handle: *mut c_void,
+        width: u32,
+        height: u32,
+        origin_x: u32,
+        origin_y: u32,
+        canvas_width: u32,
+        canvas_height: u32,
+        halo: u32,
+        rgba8: *mut u8,
+        byte_len: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u5_source_cache_render_region(
+        handle: *mut c_void,
+        parameters: *const f32,
+        parameter_count: usize,
+        purpose: i32,
         width: u32,
         height: u32,
         origin_x: u32,
@@ -377,6 +394,56 @@ impl NativeSourceCache {
         Ok(rgba)
     }
 
+    pub fn render_adjusted_region(
+        &mut self,
+        region: RenderRegion,
+        purpose: RenderPurpose,
+        parameters: &RenderParameterBlock,
+    ) -> Result<Vec<u8>> {
+        let mut rgba = vec![0; region.extent.rgba8_bytes()?];
+        self.render_adjusted_region_into(region, purpose, parameters, &mut rgba)?;
+        Ok(rgba)
+    }
+
+    pub fn render_adjusted_region_into(
+        &mut self,
+        region: RenderRegion,
+        purpose: RenderPurpose,
+        parameters: &RenderParameterBlock,
+        rgba: &mut [u8],
+    ) -> Result<()> {
+        region.validate()?;
+        parameters.validate()?;
+        if rgba.len() != region.extent.rgba8_bytes()? {
+            bail!("Halide U5 output mapping length does not match the render extent");
+        }
+        let values = parameters.as_flat_vec();
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u5_source_cache_render_region(
+                self.handle,
+                values.as_ptr(),
+                values.len(),
+                match purpose {
+                    RenderPurpose::Preview => 0,
+                    RenderPurpose::ExportTile => 1,
+                },
+                region.extent.width,
+                region.extent.height,
+                region.origin_x,
+                region.origin_y,
+                region.canvas_width,
+                region.canvas_height,
+                region.halo,
+                rgba.as_mut_ptr(),
+                rgba.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U5 fused tone/color render")
+    }
+
     pub fn render_affine(
         &mut self,
         extent: RenderExtent,
@@ -468,6 +535,25 @@ impl NativeSourceCache {
 
     pub fn render_region(&mut self, _region: RenderRegion) -> Result<Vec<u8>> {
         bail!("global-coordinate rendering requires the development-only halide-aot feature")
+    }
+
+    pub fn render_adjusted_region(
+        &mut self,
+        _region: RenderRegion,
+        _purpose: RenderPurpose,
+        _parameters: &RenderParameterBlock,
+    ) -> Result<Vec<u8>> {
+        bail!("fused tone/color rendering requires the development-only halide-aot feature")
+    }
+
+    pub fn render_adjusted_region_into(
+        &mut self,
+        _region: RenderRegion,
+        _purpose: RenderPurpose,
+        _parameters: &RenderParameterBlock,
+        _rgba: &mut [u8],
+    ) -> Result<()> {
+        bail!("fused tone/color rendering requires the development-only halide-aot feature")
     }
 
     pub fn render_affine(

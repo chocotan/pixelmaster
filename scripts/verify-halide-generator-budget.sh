@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source_dir="$repo_root/src-tauri/pm-halide-worker/halide"
+manifest="$source_dir/aot-manifest.toml"
+budget="$source_dir/resource-budget.toml"
+output_dir="${PM_HALIDE_GENERATOR_BUDGET_OUTPUT:-/tmp/pixelmaster-halide-generator-budget}"
+
+if [[ -n "${PM_HALIDE_ARCHIVE:-}" && -n "${PM_HALIDE_ROOT:-}" ]]; then
+  echo "set exactly one of PM_HALIDE_ARCHIVE or PM_HALIDE_ROOT" >&2
+  exit 2
+fi
+if [[ -z "${PM_HALIDE_ARCHIVE:-}" && -z "${PM_HALIDE_ROOT:-}" ]]; then
+  echo "verify-halide-generator-budget requires PM_HALIDE_ARCHIVE or PM_HALIDE_ROOT" >&2
+  exit 2
+fi
+if ! command -v systemd-run >/dev/null 2>&1 || ! systemctl --user show-environment >/dev/null 2>&1; then
+  echo "verify-halide-generator-budget requires an active systemd user manager" >&2
+  exit 2
+fi
+
+budget_value() {
+  local key="$1"
+  awk -F' = ' -v key="$key" '$1 == key {print $2; exit}' "$budget"
+}
+
+manifest_value() {
+  local key="$1"
+  awk -F' = ' -v key="$key" '$1 == key {gsub(/^"|"$/, "", $2); print $2; exit}' "$manifest"
+}
+
+verify_hash() {
+  local path="$1"
+  local expected="$2"
+  local actual
+  [[ -f "$path" ]] || { echo "required pinned input is missing: $path" >&2; exit 3; }
+  actual="$(sha256sum "$path" | awk '{print $1}')"
+  [[ "$actual" == "$expected" ]] || {
+    echo "pinned input hash mismatch for $path" >&2
+    exit 3
+  }
+}
+
+max_rss_bytes="$(budget_value max_generator_rss_bytes)"
+max_seconds="$(budget_value max_generator_seconds)"
+max_swap_bytes="$(budget_value max_generator_swap_bytes)"
+max_parallelism="$(budget_value max_generator_parallelism)"
+for value in "$max_rss_bytes" "$max_seconds" "$max_swap_bytes" "$max_parallelism"; do
+  [[ "$value" =~ ^[0-9]+$ ]] || {
+    echo "generator build budget contains a non-integer value: $value" >&2
+    exit 3
+  }
+done
+(( max_rss_bytes >= 268435456 )) || {
+  echo "generator RSS budget is too small to be a meaningful Halide build envelope" >&2
+  exit 3
+}
+(( max_seconds > 0 )) || { echo "generator time budget must be positive" >&2; exit 3; }
+[[ "$max_parallelism" == "1" ]] || {
+  echo "generator resource qualification must remain serial" >&2
+  exit 3
+}
+
+rm -rf "$output_dir"
+mkdir -m 700 -p "$output_dir"
+if [[ -n "${PM_HALIDE_ARCHIVE:-}" ]]; then
+  archive="$(realpath "$PM_HALIDE_ARCHIVE")"
+  expected_archive="$(awk -F' = ' '$1 == "archive_sha256" {gsub(/^"|"$/, "", $2); print $2; exit}' \
+    "$source_dir/aot-manifest.toml")"
+  actual_archive="$(sha256sum "$archive" | awk '{print $1}')"
+  [[ "$actual_archive" == "$expected_archive" ]] || {
+    echo "Halide archive SHA-256 differs from the pinned manifest" >&2
+    exit 3
+  }
+  mkdir -m 700 -p "$output_dir/toolchain"
+  tar -xzf "$archive" -C "$output_dir/toolchain"
+  mapfile -t roots < <(find "$output_dir/toolchain" -mindepth 1 -maxdepth 1 -type d -print)
+  (( ${#roots[@]} == 1 )) || {
+    echo "official Halide archive must contain exactly one top-level directory" >&2
+    exit 3
+  }
+  halide_root="${roots[0]}"
+else
+  halide_root="$(realpath "$PM_HALIDE_ROOT")"
+fi
+verify_hash "$halide_root/lib/libHalide.a" "$(manifest_value lib_halide_a_sha256)"
+verify_hash "$halide_root/lib/libHalide.so.21.0.0" "$(manifest_value lib_halide_so_sha256)"
+verify_hash "$halide_root/include/Halide.h" "$(manifest_value halide_h_sha256)"
+verify_hash "$halide_root/include/HalideRuntime.h" "$(manifest_value runtime_h_sha256)"
+verify_hash "$halide_root/include/HalideBuffer.h" "$(manifest_value buffer_h_sha256)"
+verify_hash "$halide_root/lib/cmake/Halide/HalideConfig.cmake" "$(manifest_value cmake_config_sha256)"
+verify_hash "$halide_root/bin/gengen" "$(manifest_value gengen_sha256)"
+verify_hash "$halide_root/bin/get_host_target" "$(manifest_value host_target_tool_sha256)"
+verify_hash "$source_dir/generator/tone_color.cpp" "$(manifest_value tone_color_sha256)"
+verify_hash "$source_dir/schedule/preview.h" "$(manifest_value preview_schedule_sha256)"
+verify_hash "$source_dir/schedule/export.h" "$(manifest_value export_schedule_sha256)"
+verify_hash "$source_dir/CMakeLists.txt" "$(manifest_value cmake_sha256)"
+verify_hash "$budget" "$(manifest_value resource_budget_sha256)"
+
+build_dir="$output_dir/cmake"
+cmake -G Ninja -S "$source_dir" -B "$build_dir" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DHalide_DIR="$halide_root/lib/cmake/Halide" \
+  -DPM_HALIDE_TARGET=host-cuda-cuda_capability_86
+
+mapfile -t targets < <(
+  ninja -C "$build_dir" -t targets all |
+    awk -F: '$1 ~ /^pm_u[0-9]+_[A-Za-z0-9_]+$/ && $1 !~ /(_artifacts|_generator_contract)$/ && $2 ~ /phony/ {print $1}' |
+    sort -u
+)
+(( ${#targets[@]} > 0 )) || {
+  echo "CMake exposed no Halide AOT generator targets" >&2
+  exit 3
+}
+
+memory_high_bytes=$((max_rss_bytes * 3 / 4))
+report="$output_dir/generator-budget-report.txt"
+{
+  printf 'schema_version=2\n'
+  printf 'target=host-cuda-cuda_capability_86\n'
+  printf 'halide_lib_sha256=%s\n' "$(sha256sum "$halide_root/lib/libHalide.a" | awk '{print $1}')"
+  printf 'tone_color_sha256=%s\n' "$(sha256sum "$source_dir/generator/tone_color.cpp" | awk '{print $1}')"
+  printf 'cmake_sha256=%s\n' "$(sha256sum "$source_dir/CMakeLists.txt" | awk '{print $1}')"
+  printf 'max_generator_rss_bytes=%s\n' "$max_rss_bytes"
+  printf 'max_generator_seconds=%s\n' "$max_seconds"
+  printf 'max_generator_swap_bytes=%s\n' "$max_swap_bytes"
+  printf 'max_generator_parallelism=%s\n' "$max_parallelism"
+  printf 'generator_count=%s\n' "${#targets[@]}"
+} >"$report"
+
+for target in "${targets[@]}"; do
+  unit="pixelmaster-${target//_/-}-budget"
+  log="$output_dir/$target.log"
+  printf 'qualifying %s under %s bytes / %ss / %s swap bytes\n' \
+    "$target" "$max_rss_bytes" "$max_seconds" "$max_swap_bytes"
+  systemd-run --user --wait --pipe --collect --unit="$unit" \
+    -p MemoryAccounting=yes \
+    -p MemoryHigh="$memory_high_bytes" \
+    -p MemoryMax="$max_rss_bytes" \
+    -p MemorySwapMax="$max_swap_bytes" \
+    -p OOMPolicy=stop \
+    -p RuntimeMaxSec="${max_seconds}s" \
+    /usr/bin/cmake --build "$build_dir" --target "$target" -j1 \
+    2>&1 | tee "$log"
+  grep -Fq 'Finished with result: success' "$log" || {
+    echo "systemd did not attest a successful bounded build for $target" >&2
+    exit 4
+  }
+  [[ -f "$build_dir/$target.o" && -f "$build_dir/lib$target.a" ]] || {
+    echo "bounded build did not produce the expected AOT artifacts for $target" >&2
+    exit 4
+  }
+  runtime="$(sed -n 's/^[[:space:]]*Service runtime: //p' "$log" | head -1)"
+  peak="$(sed -n 's/^[[:space:]]*Memory peak: //p' "$log" | head -1)"
+  [[ -n "$runtime" && -n "$peak" ]] || {
+    echo "bounded build report is missing runtime or memory evidence for $target" >&2
+    exit 4
+  }
+  printf 'generator=%s runtime=%s memory_peak=%s object_sha256=%s\n' \
+    "$target" "$runtime" "$peak" "$(sha256sum "$build_dir/$target.o" | awk '{print $1}')" \
+    >>"$report"
+done
+
+chmod 600 "$report" "$output_dir"/*.log
+printf 'Halide generator resource budget passed: %s\n' "$report"

@@ -127,12 +127,18 @@ pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
 }
 
 pub fn decode_file(path: &Path) -> Result<DecodedImage> {
+    decode_file_with_route(path, path)
+}
+
+/// Decode bytes exposed at `path` while selecting the decoder from `route_hint`.
+/// This lets qualification tools decode an immutable `/proc/.../fd/...` snapshot
+/// without losing the original filename's RAW/raster route.
+pub fn decode_file_with_route(path: &Path, route_hint: &Path) -> Result<DecodedImage> {
     let exif = read_exif(path);
-    if source_decoder_route(path) == "libraw" {
-        decode_raw(path, exif).with_context(|| format!("RAW decode failed: {}", path.display()))
+    if source_decoder_route(route_hint) == "libraw" {
+        decode_raw(path, exif).context("RAW decode failed for pinned input")
     } else {
-        decode_raster(path, exif)
-            .with_context(|| format!("image decode failed: {}", path.display()))
+        decode_raster(path, exif).context("image decode failed for pinned input")
     }
 }
 

@@ -1,8 +1,9 @@
 use crate::runtime::NativeSourceCache;
 use anyhow::{bail, Result};
 use pm_render_contract::{
-    ElementType, MappingDescriptor, MappingRole, ReadOnlyMapping, RenderExtent, RenderRegion,
-    RevisionSnapshot, SealedMemfd, SidecarKind, SourceEncoding, SourceMetadata,
+    ElementType, MappingDescriptor, MappingRole, ReadOnlyMapping, RenderExtent,
+    RenderParameterBlock, RenderPurpose, RenderRegion, RevisionSnapshot, SealedMemfd, SidecarKind,
+    SourceEncoding, SourceMetadata,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -190,6 +191,17 @@ impl CacheManager {
         &mut self,
         snapshot: RevisionSnapshot,
         region: RenderRegion,
+        purpose: RenderPurpose,
+    ) -> Result<SealedMemfd> {
+        self.render_adjusted(snapshot, region, purpose, &RenderParameterBlock::default())
+    }
+
+    pub fn render_adjusted(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        region: RenderRegion,
+        purpose: RenderPurpose,
+        parameters: &RenderParameterBlock,
     ) -> Result<SealedMemfd> {
         let source = self
             .active
@@ -202,7 +214,6 @@ impl CacheManager {
         {
             bail!("render snapshot does not match the active source cache");
         }
-        let rgba = source.native.render_region(region)?;
         let frame_descriptor = MappingDescriptor::tight(
             MappingRole::Frame,
             ElementType::U8,
@@ -212,7 +223,11 @@ impl CacheManager {
             snapshot.source_id,
             snapshot.generation,
         )?;
-        let frame = SealedMemfd::create("pm-halide-u4-frame", frame_descriptor, &rgba)?;
+        let frame = SealedMemfd::create_with("pm-halide-u5-frame", frame_descriptor, |rgba| {
+            source
+                .native
+                .render_adjusted_region_into(region, purpose, parameters, rgba)
+        })?;
         self.counters.renders = self.counters.renders.saturating_add(1);
         Ok(frame)
     }

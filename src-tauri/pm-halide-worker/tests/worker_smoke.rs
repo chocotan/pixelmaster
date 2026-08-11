@@ -2,8 +2,8 @@ use pm_halide_worker::service;
 #[cfg(feature = "halide-aot")]
 use pm_render_contract::{
     AiArtifactKind, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ReadOnlyTensorBundle,
-    SealedTensorBundle, TensorBundleDescriptor, TensorDirection, TensorModel, TensorSlotDescriptor,
-    TENSOR_ALIGNMENT,
+    RenderParameterBlock, SealedTensorBundle, TensorBundleDescriptor, TensorDirection, TensorModel,
+    TensorSlotDescriptor, TENSOR_ALIGNMENT,
 };
 use pm_render_contract::{
     ElementType, ErrorCode, MappingDescriptor, MappingRole, Message, ProtocolSocket,
@@ -13,6 +13,8 @@ use pm_render_contract::{
 };
 use std::thread;
 use std::time::Duration;
+#[cfg(feature = "halide-aot")]
+use std::time::Instant;
 
 fn load_source(descriptor: MappingDescriptor) -> Message {
     Message::LoadSource {
@@ -188,7 +190,7 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
     ));
 
     let current = RevisionSnapshot {
-        ai_revision: 1,
+        ai_revision: 0,
         params_revision: 2,
         generation: 2,
         sidecars: SidecarRevisions {
@@ -589,6 +591,139 @@ fn engine_discards_a_superseded_in_flight_frame_without_restarting() {
 
 #[cfg(feature = "halide-aot")]
 #[test]
+fn same_source_id_revision_replacement_publishes_metadata_atomically() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let engine = std::sync::Arc::new(pm_engine::HalideEngine::spawn(worker).unwrap());
+    let baseline = snapshot(901, 1);
+    let source_values = [
+        [0x3800u16, 0x3400, 0x3000, 0x3c00],
+        [0x3400, 0x3800, 0x3000, 0x3c00],
+    ];
+    let source_bytes = source_values
+        .into_iter()
+        .flatten()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let first_descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 901, 1).unwrap();
+    let first_source =
+        SealedMemfd::create("pm-source-contract-first", first_descriptor, &source_bytes).unwrap();
+    engine
+        .load_source_with_contract(
+            first_source,
+            baseline,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata {
+                as_shot_kelvin: Some(2_500.0),
+                as_shot_tint: Some(-100.0),
+            },
+        )
+        .unwrap();
+
+    let replacement = RevisionSnapshot {
+        source_revision: 2,
+        params_revision: 2,
+        generation: 2,
+        ..baseline
+    };
+    let replacement_descriptor = MappingDescriptor {
+        revision: 2,
+        ..first_descriptor
+    };
+    let replacement_source = SealedMemfd::create(
+        "pm-source-contract-replacement",
+        replacement_descriptor,
+        &source_bytes,
+    )
+    .unwrap();
+    let publication_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let parameter_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    engine
+        .set_source_publication_barrier(std::sync::Arc::clone(&publication_barrier))
+        .unwrap();
+    engine
+        .set_parameter_resolution_barrier(std::sync::Arc::clone(&parameter_barrier))
+        .unwrap();
+    let loader_engine = std::sync::Arc::clone(&engine);
+    let loader = thread::spawn(move || {
+        loader_engine.load_source_with_contract(
+            replacement_source,
+            replacement,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata {
+                as_shot_kelvin: Some(12_000.0),
+                as_shot_tint: Some(100.0),
+            },
+        )
+    });
+    publication_barrier.wait();
+
+    let (resolved_tx, resolved_rx) = std::sync::mpsc::channel();
+    let (continue_tx, continue_rx) = std::sync::mpsc::channel();
+    let parameter_coordinator = thread::spawn(move || {
+        parameter_barrier.wait();
+        resolved_tx.send(()).unwrap();
+        continue_rx.recv().unwrap();
+        parameter_barrier.wait();
+    });
+    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    let render_engine = std::sync::Arc::clone(&engine);
+    let renderer = thread::spawn(move || {
+        let parameters =
+            pm_engine::HalideParameterSnapshot::new(2, pm_engine::AdjustParams::default(), [])
+                .unwrap();
+        let result = render_engine
+            .request_adjusted_export_region(
+                replacement,
+                RenderRegion::export_tile(RenderExtent::preview(2, 1).unwrap(), 0, 0, 2, 1, 0)
+                    .unwrap(),
+                parameters,
+            )
+            .map(|frame| frame.as_slice().to_vec())
+            .map_err(|error| format!("{error:#}"));
+        result_tx.send(result).unwrap();
+    });
+    let resolved_before_publication = match resolved_rx.recv_timeout(Duration::from_millis(500)) {
+        Ok(()) => true,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
+        Err(error) => panic!("parameter-resolution channel failed: {error}"),
+    };
+    publication_barrier.wait();
+    loader.join().unwrap().unwrap();
+    if !resolved_before_publication {
+        resolved_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+    continue_tx.send(()).unwrap();
+    let raced = result_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    renderer.join().unwrap();
+    parameter_coordinator.join().unwrap();
+
+    let after_publication = RevisionSnapshot {
+        params_revision: 3,
+        generation: 3,
+        ..replacement
+    };
+    let final_parameters =
+        pm_engine::HalideParameterSnapshot::new(3, pm_engine::AdjustParams::default(), []).unwrap();
+    let expected = engine
+        .request_adjusted_export_region(
+            after_publication,
+            RenderRegion::export_tile(RenderExtent::preview(2, 1).unwrap(), 0, 0, 2, 1, 0).unwrap(),
+            final_parameters,
+        )
+        .unwrap();
+    assert_eq!(
+        raced,
+        expected.as_slice(),
+        "revision-2 pixels were rendered with revision-1 as-shot metadata"
+    );
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
 fn source_aot_distinguishes_encoding_and_does_not_apply_as_shot_metadata() {
     fn load_and_render(
         client: &ProtocolSocket,
@@ -846,7 +981,7 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
     ));
 
     let first_snapshot = RevisionSnapshot {
-        ai_revision: 9,
+        ai_revision: 4,
         geometry_revision: 2,
         curve_revision: 5,
         sidecars: SidecarRevisions {
@@ -959,6 +1094,379 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
     client.send(11, &Message::Shutdown, &[]).unwrap();
     client.recv().unwrap();
     worker_thread.join().unwrap().unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
+    let baseline = snapshot(446, 1);
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 4, 1, 4, 446, 1).unwrap();
+    let source_values = [
+        [0x3400u16, 0x3000, 0x2c00, 0x3c00],
+        [0x3800, 0x3400, 0x3000, 0x3c00],
+        [0x3a00, 0x3800, 0x3400, 0x3c00],
+        [0x3c00, 0x3a00, 0x3800, 0x3c00],
+    ];
+    let source_bytes = source_values
+        .into_iter()
+        .flatten()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let source = SealedMemfd::create("pm-u5-source", descriptor, &source_bytes).unwrap();
+    engine
+        .load_source_with_contract(
+            source,
+            baseline,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata {
+                as_shot_kelvin: Some(4000.0),
+                as_shot_tint: Some(12.0),
+            },
+        )
+        .unwrap();
+
+    let neutral_parameters =
+        pm_engine::HalideParameterSnapshot::new(1, pm_engine::AdjustParams::default(), []).unwrap();
+    let neutral = engine
+        .request_adjusted_frame(
+            baseline,
+            RenderExtent::preview(4, 1).unwrap(),
+            neutral_parameters,
+        )
+        .unwrap();
+
+    let explicit_wb_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..baseline
+    };
+    let explicit_wb = pm_engine::AdjustParams {
+        kelvin: 4000.0,
+        tint: 12.0,
+        ..Default::default()
+    };
+    let explicit_wb_parameters =
+        pm_engine::HalideParameterSnapshot::new(2, explicit_wb, []).unwrap();
+    let explicit_wb_frame = engine
+        .request_adjusted_frame(
+            explicit_wb_snapshot,
+            RenderExtent::preview(4, 1).unwrap(),
+            explicit_wb_parameters,
+        )
+        .unwrap();
+    assert_eq!(neutral.as_slice(), explicit_wb_frame.as_slice());
+
+    let exposed_snapshot = RevisionSnapshot {
+        params_revision: 3,
+        generation: 3,
+        ..baseline
+    };
+    let exposure = pm_engine::AdjustParams {
+        exposure: 1.0,
+        ..Default::default()
+    };
+    let exposed_parameters = pm_engine::HalideParameterSnapshot::new(3, exposure, []).unwrap();
+    let exposed = engine
+        .request_adjusted_frame(
+            exposed_snapshot,
+            RenderExtent::preview(4, 1).unwrap(),
+            exposed_parameters,
+        )
+        .unwrap();
+    assert!(exposed.as_slice()[0] > neutral.as_slice()[0]);
+
+    let local_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 4, 1, 1, 446, 5).unwrap();
+    let local = SealedMemfd::create("pm-u5-local", local_descriptor, &[255, 255, 0, 0]).unwrap();
+    engine.load_sidecar(SidecarKind::LocalTone, local).unwrap();
+    let local_snapshot = RevisionSnapshot {
+        sidecars: SidecarRevisions {
+            local_tone: 5,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 4,
+        generation: 4,
+        ..baseline
+    };
+    let local_adjustment = pm_engine::AdjustParams {
+        lt_mask: 1.0,
+        lt_exposure: 1.0,
+        ..Default::default()
+    };
+    let local_parameters = pm_engine::HalideParameterSnapshot::new(
+        4,
+        local_adjustment,
+        [(SidecarKind::LocalTone, local_descriptor)],
+    )
+    .unwrap();
+    let localized = engine
+        .request_adjusted_frame(
+            local_snapshot,
+            RenderExtent::preview(4, 1).unwrap(),
+            local_parameters,
+        )
+        .unwrap();
+    assert!(localized.as_slice()[0] > neutral.as_slice()[0]);
+    assert_eq!(&localized.as_slice()[8..16], &neutral.as_slice()[8..16]);
+
+    let foreign_descriptor = MappingDescriptor {
+        source_id: 999,
+        ..local_descriptor
+    };
+    let foreign_parameters = pm_engine::HalideParameterSnapshot::new(
+        5,
+        pm_engine::AdjustParams::default(),
+        [(SidecarKind::LocalTone, foreign_descriptor)],
+    )
+    .unwrap();
+    let foreign_snapshot = RevisionSnapshot {
+        params_revision: 5,
+        generation: 5,
+        ..local_snapshot
+    };
+    let foreign_error = engine
+        .request_adjusted_frame(
+            foreign_snapshot,
+            RenderExtent::preview(4, 1).unwrap(),
+            foreign_parameters,
+        )
+        .unwrap_err();
+    assert!(foreign_error
+        .to_string()
+        .contains("does not exactly match the render revision snapshot"));
+
+    let monochrome_snapshot = RevisionSnapshot {
+        params_revision: 5,
+        generation: 5,
+        ..local_snapshot
+    };
+    let mut monochrome_adjustment = pm_engine::AdjustParams {
+        saturation: -100.0,
+        vibrance: 100.0,
+        ..Default::default()
+    };
+    monochrome_adjustment.hsl[0] = [100.0, 100.0, 100.0];
+    let monochrome_parameters = pm_engine::HalideParameterSnapshot::new(
+        5,
+        monochrome_adjustment,
+        [(SidecarKind::LocalTone, local_descriptor)],
+    )
+    .unwrap();
+    let monochrome = engine
+        .request_adjusted_frame(
+            monochrome_snapshot,
+            RenderExtent::preview(4, 1).unwrap(),
+            monochrome_parameters,
+        )
+        .unwrap();
+    for pixel in monochrome.as_slice().chunks_exact(4) {
+        assert_eq!(pixel[0], pixel[1]);
+        assert_eq!(pixel[1], pixel[2]);
+        assert_eq!(pixel[3], 255);
+    }
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn ai_mask_auxiliary_does_not_block_or_change_adjusted_rendering() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
+    let baseline = snapshot(448, 1);
+    let source_descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 448, 1).unwrap();
+    let source = SealedMemfd::create(
+        "pm-u5-ai-mask-source",
+        source_descriptor,
+        &[
+            0x00, 0x38, 0x00, 0x34, 0x00, 0x30, 0x00, 0x3c, 0x00, 0x34, 0x00, 0x38, 0x00, 0x30,
+            0x00, 0x3c,
+        ],
+    )
+    .unwrap();
+    engine.load_source(source, baseline).unwrap();
+
+    let baseline_parameters =
+        pm_engine::HalideParameterSnapshot::new(1, pm_engine::AdjustParams::default(), []).unwrap();
+    let before_mask = engine
+        .request_adjusted_frame(
+            baseline,
+            RenderExtent::preview(2, 1).unwrap(),
+            baseline_parameters,
+        )
+        .unwrap();
+
+    let mask_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 1, 448, 9).unwrap();
+    let mask = SealedMemfd::create("pm-u5-ai-mask-auxiliary", mask_descriptor, &[255, 0]).unwrap();
+    engine.load_sidecar(SidecarKind::AiMask, mask).unwrap();
+
+    let after_mask_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..baseline
+    };
+    let after_mask_parameters =
+        pm_engine::HalideParameterSnapshot::new(2, pm_engine::AdjustParams::default(), []).unwrap();
+    let after_mask = engine
+        .request_adjusted_frame(
+            after_mask_snapshot,
+            RenderExtent::preview(2, 1).unwrap(),
+            after_mask_parameters,
+        )
+        .expect("an auxiliary AI mask must not become an implicit render dependency");
+    assert_eq!(
+        before_mask.as_slice(),
+        after_mask.as_slice(),
+        "AiMask is a LaMa transaction auxiliary and must not affect U5 composition"
+    );
+
+    let claimed_render_revision = RevisionSnapshot {
+        ai_revision: 9,
+        sidecars: SidecarRevisions {
+            ai_mask: 9,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 3,
+        generation: 3,
+        ..baseline
+    };
+    let claimed_parameters =
+        pm_engine::HalideParameterSnapshot::new(3, pm_engine::AdjustParams::default(), []).unwrap();
+    let claimed_error = engine
+        .request_adjusted_frame(
+            claimed_render_revision,
+            RenderExtent::preview(2, 1).unwrap(),
+            claimed_parameters,
+        )
+        .expect_err("AiMask must not prove a non-zero render AI revision");
+    assert!(format!("{claimed_error:#}").contains("StaleRevision"));
+    assert_eq!(
+        engine.state().unwrap(),
+        pm_render_contract::RendererState::Ready
+    );
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn worker_rejected_adjusted_snapshot_can_retry_after_render_sidecar_load() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
+    let baseline = snapshot(449, 1);
+    let source_descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 449, 1).unwrap();
+    let source = SealedMemfd::create(
+        "pm-u5-rejected-render-source",
+        source_descriptor,
+        &[
+            0x00, 0x38, 0x00, 0x34, 0x00, 0x30, 0x00, 0x3c, 0x00, 0x34, 0x00, 0x38, 0x00, 0x30,
+            0x00, 0x3c,
+        ],
+    )
+    .unwrap();
+    engine.load_source(source, baseline).unwrap();
+    let baseline_parameters =
+        pm_engine::HalideParameterSnapshot::new(1, pm_engine::AdjustParams::default(), []).unwrap();
+    engine
+        .request_adjusted_frame(
+            baseline,
+            RenderExtent::preview(2, 1).unwrap(),
+            baseline_parameters,
+        )
+        .unwrap();
+    assert_eq!(engine.active_snapshot().unwrap(), Some(baseline));
+
+    let subject_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 1, 449, 9).unwrap();
+    let candidate = RevisionSnapshot {
+        ai_revision: 9,
+        sidecars: SidecarRevisions {
+            subject_mask: 9,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 2,
+        generation: 2,
+        ..baseline
+    };
+    let rejected_parameters = pm_engine::HalideParameterSnapshot::new(
+        2,
+        pm_engine::AdjustParams::default(),
+        [(SidecarKind::SubjectMask, subject_descriptor)],
+    )
+    .unwrap();
+    let error = engine
+        .request_adjusted_frame(
+            candidate,
+            RenderExtent::preview(2, 1).unwrap(),
+            rejected_parameters,
+        )
+        .expect_err("missing render sidecar must be rejected by the worker");
+    assert!(format!("{error:#}").contains("StaleRevision"));
+    assert_eq!(engine.active_snapshot().unwrap(), Some(baseline));
+    assert_eq!(
+        engine.state().unwrap(),
+        pm_render_contract::RendererState::Ready
+    );
+
+    let subject = SealedMemfd::create(
+        "pm-u5-rejected-render-subject",
+        subject_descriptor,
+        &[255, 0],
+    )
+    .unwrap();
+    engine
+        .load_sidecar(SidecarKind::SubjectMask, subject)
+        .unwrap();
+    let retry_parameters = pm_engine::HalideParameterSnapshot::new(
+        2,
+        pm_engine::AdjustParams::default(),
+        [(SidecarKind::SubjectMask, subject_descriptor)],
+    )
+    .unwrap();
+    engine
+        .request_adjusted_frame(
+            candidate,
+            RenderExtent::preview(2, 1).unwrap(),
+            retry_parameters,
+        )
+        .expect("the exact corrected snapshot must publish after its sidecar is loaded");
+    assert_eq!(engine.active_snapshot().unwrap(), Some(candidate));
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn invalid_adjusted_parameters_do_not_restart_a_healthy_worker() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let mut client = pm_engine::HalideClient::spawn(worker).unwrap();
+    let baseline = snapshot(447, 1);
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 1, 1, 4, 447, 1).unwrap();
+    let source = SealedMemfd::create(
+        "pm-u5-invalid-parameter-source",
+        descriptor,
+        &[0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c],
+    )
+    .unwrap();
+    client
+        .load_source(
+            source,
+            baseline,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata::default(),
+        )
+        .unwrap();
+    let worker_pid = client.worker_pid();
+    let mut invalid = RenderParameterBlock::default();
+    invalid.set(0, f32::NAN);
+    let error = client
+        .request_adjusted_frame(baseline, RenderExtent::preview(1, 1).unwrap(), invalid)
+        .unwrap_err();
+    assert!(error.to_string().contains("non-finite"));
+    assert_eq!(client.worker_pid(), worker_pid);
+    assert_eq!(client.state(), pm_render_contract::RendererState::Ready);
+    assert_eq!(client.health().unwrap().0, WireWorkerState::Ready);
 }
 
 #[cfg(feature = "halide-aot")]
@@ -1287,14 +1795,7 @@ fn ai_outputs_postprocess_to_typed_artifacts_and_reject_wrong_identity() {
     let worker_thread = thread::spawn(move || service::serve(worker));
     load_ai_source(&client, 1);
 
-    let source_snapshot = RevisionSnapshot {
-        ai_revision: 77,
-        sidecars: SidecarRevisions {
-            ai_mask: 77,
-            ..SidecarRevisions::default()
-        },
-        ..snapshot(500, 2)
-    };
+    let source_snapshot = snapshot(500, 2);
     client
         .send(
             15,
@@ -2138,6 +2639,111 @@ fn engine_pm_ai_worker_transaction_is_callable_end_to_end() {
 
 #[cfg(feature = "halide-aot")]
 #[test]
+fn explicit_retry_publishes_initial_source_metadata_contract() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let temp = std::env::temp_dir();
+    let wrapper = temp.join(format!(
+        "pm-worker-initial-source-retry-{}.sh",
+        std::process::id()
+    ));
+    let launch_count = temp.join(format!(
+        "pm-worker-initial-source-retry-{}.count",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&launch_count);
+    let quoted_worker = worker.replace('\'', "'\\''");
+    let quoted_count = launch_count.display().to_string().replace('\'', "'\\''");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\ncount=0\nif [ -r '{quoted_count}' ]; then count=$(cat '{quoted_count}'); fi\ncount=$((count + 1))\n(umask 077; printf '%s\\n' \"$count\" > '{quoted_count}')\nif [ \"$count\" -eq 2 ]; then exit 1; fi\nexec '{quoted_worker}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&wrapper, permissions).unwrap();
+
+    let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
+    let initial_pid = engine.worker_pid().unwrap();
+    assert_eq!(unsafe { libc::kill(initial_pid as i32, libc::SIGKILL) }, 0);
+    let source_snapshot = snapshot(902, 1);
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 902, 1).unwrap();
+    let source = SealedMemfd::create(
+        "pm-initial-source-retry",
+        descriptor,
+        &[
+            0x00, 0x38, 0x00, 0x34, 0x00, 0x30, 0x00, 0x3c, 0x00, 0x34, 0x00, 0x38, 0x00, 0x30,
+            0x00, 0x3c,
+        ],
+    )
+    .unwrap();
+    let metadata = SourceMetadata {
+        as_shot_kelvin: Some(5_200.0),
+        as_shot_tint: Some(7.0),
+    };
+    engine
+        .load_source_with_contract(
+            source,
+            source_snapshot,
+            SourceEncoding::LinearSrgb,
+            metadata,
+        )
+        .expect_err("both automatic initial source-load attempts must fail");
+    assert_eq!(
+        engine.state().unwrap(),
+        pm_render_contract::RendererState::Unavailable
+    );
+
+    engine.explicit_retry().unwrap();
+    assert_eq!(
+        engine.state().unwrap(),
+        pm_render_contract::RendererState::Ready
+    );
+    let as_shot_parameters =
+        pm_engine::HalideParameterSnapshot::new(1, pm_engine::AdjustParams::default(), []).unwrap();
+    let as_shot = engine
+        .request_adjusted_frame(
+            source_snapshot,
+            RenderExtent::preview(2, 1).unwrap(),
+            as_shot_parameters,
+        )
+        .expect("explicit retry must publish the replayed source metadata contract");
+
+    let explicit_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..source_snapshot
+    };
+    let explicit_parameters = pm_engine::HalideParameterSnapshot::new(
+        2,
+        pm_engine::AdjustParams {
+            kelvin: metadata.as_shot_kelvin.unwrap(),
+            tint: metadata.as_shot_tint.unwrap(),
+            ..Default::default()
+        },
+        [],
+    )
+    .unwrap();
+    let explicit = engine
+        .request_adjusted_frame(
+            explicit_snapshot,
+            RenderExtent::preview(2, 1).unwrap(),
+            explicit_parameters,
+        )
+        .unwrap();
+    assert_eq!(as_shot.as_slice(), explicit.as_slice());
+
+    drop(engine);
+    std::fs::remove_file(wrapper).unwrap();
+    std::fs::remove_file(launch_count).unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
 fn mapping_history_exhaustion_restarts_durable_state_without_spending_fault_recovery() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -2251,6 +2857,211 @@ fn mapping_history_exhaustion_restarts_durable_state_without_spending_fault_reco
         .render_source_frame(next_snapshot, RenderExtent::preview(2, 1).unwrap())
         .unwrap();
     assert_ne!(engine.worker_pid().unwrap(), before_fault);
+
+    drop(engine);
+    std::fs::remove_file(wrapper).unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn retryable_renderer_failure_restarts_once_and_replays_ai_render_sidecar() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let temp = std::env::temp_dir();
+    let wrapper = temp.join(format!(
+        "pm-worker-render-failure-once-{}.sh",
+        std::process::id()
+    ));
+    let marker = temp.join(format!(
+        "pm-worker-render-failure-once-{}.marker",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let quoted_worker = worker.replace('\'', "'\\''");
+    let quoted_marker = marker.display().to_string().replace('\'', "'\\''");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -e '{quoted_marker}' ]; then\n  (umask 077; : > '{quoted_marker}')\n  PM_HALIDE_TEST_RENDER_FAILURES=1 exec '{quoted_worker}' \"$@\"\nfi\nexec '{quoted_worker}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&wrapper, permissions).unwrap();
+
+    let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
+    let source_snapshot = snapshot(610, 1);
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 610, 1).unwrap();
+    let source = SealedMemfd::create("pm-render-failure-source", descriptor, &[0; 16]).unwrap();
+    engine.load_source(source, source_snapshot).unwrap();
+    let subject_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 1, 610, 7).unwrap();
+    let subject =
+        SealedMemfd::create("pm-render-failure-subject", subject_descriptor, &[255, 0]).unwrap();
+    engine
+        .load_sidecar(SidecarKind::SubjectMask, subject)
+        .unwrap();
+    let first_pid = engine.worker_pid().unwrap();
+    let render_snapshot = RevisionSnapshot {
+        ai_revision: 7,
+        sidecars: SidecarRevisions {
+            subject_mask: 7,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 2,
+        generation: 2,
+        ..source_snapshot
+    };
+    let parameters = pm_engine::HalideParameterSnapshot::new(
+        2,
+        pm_engine::AdjustParams::default(),
+        [(SidecarKind::SubjectMask, subject_descriptor)],
+    )
+    .unwrap();
+
+    engine
+        .request_adjusted_export_region(
+            render_snapshot,
+            RenderRegion::export_tile(RenderExtent::preview(2, 1).unwrap(), 0, 0, 2, 1, 0).unwrap(),
+            parameters,
+        )
+        .expect(
+            "a retryable renderer failure must restart, replay the AI render sidecar, and retry",
+        );
+    assert_ne!(engine.worker_pid().unwrap(), first_pid);
+    assert_eq!(
+        engine.last_recovery_code().unwrap(),
+        Some(ErrorCode::RendererUnavailable)
+    );
+    assert_eq!(
+        engine.state().unwrap(),
+        pm_render_contract::RendererState::Ready
+    );
+
+    drop(engine);
+    std::fs::remove_file(wrapper).unwrap();
+    std::fs::remove_file(marker).unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn preview_recovery_does_not_renew_the_absolute_deadline() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let temp = std::env::temp_dir();
+    let wrapper = temp.join(format!(
+        "pm-worker-preview-deadline-{}.sh",
+        std::process::id()
+    ));
+    let marker = temp.join(format!(
+        "pm-worker-preview-deadline-{}.marker",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&marker);
+    let quoted_worker = worker.replace('\'', "'\\''");
+    let quoted_marker = marker.display().to_string().replace('\'', "'\\''");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nif [ ! -e '{quoted_marker}' ]; then\n  (umask 077; : > '{quoted_marker}')\n  PM_HALIDE_TEST_RENDER_FAILURES=1 exec '{quoted_worker}' \"$@\"\nfi\nPM_HALIDE_TEST_REQUEST_DELAY_MS=200 exec '{quoted_worker}' \"$@\"\n"
+        ),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&wrapper, permissions).unwrap();
+
+    let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
+    let source_snapshot = snapshot(612, 1);
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 612, 1).unwrap();
+    let source = SealedMemfd::create("pm-deadline-source", descriptor, &[0; 16]).unwrap();
+    engine.load_source(source, source_snapshot).unwrap();
+    let render_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..source_snapshot
+    };
+
+    let started = Instant::now();
+    let error = engine
+        .request_frame(render_snapshot, RenderExtent::preview(2, 1).unwrap())
+        .expect_err("recovery and retry must share the original preview deadline");
+    let elapsed = started.elapsed();
+    assert!(format!("{error:#}")
+        .to_ascii_lowercase()
+        .contains("deadline"));
+    assert_eq!(
+        engine.last_recovery_code().unwrap(),
+        Some(ErrorCode::Deadline)
+    );
+    assert_eq!(
+        engine.state().unwrap(),
+        pm_render_contract::RendererState::Unavailable
+    );
+    assert!(
+        elapsed < Duration::from_millis(450),
+        "preview recovery renewed its deadline and took {elapsed:?}"
+    );
+
+    drop(engine);
+    std::fs::remove_file(wrapper).unwrap();
+    std::fs::remove_file(marker).unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn repeated_retryable_renderer_failure_becomes_unavailable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let wrapper = std::env::temp_dir().join(format!(
+        "pm-worker-render-failure-repeat-{}.sh",
+        std::process::id()
+    ));
+    let quoted_worker = worker.replace('\'', "'\\''");
+    std::fs::write(
+        &wrapper,
+        format!("#!/bin/sh\nPM_HALIDE_TEST_RENDER_FAILURES=1 exec '{quoted_worker}' \"$@\"\n"),
+    )
+    .unwrap();
+    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&wrapper, permissions).unwrap();
+
+    let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
+    let source_snapshot = snapshot(611, 1);
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 611, 1).unwrap();
+    let source = SealedMemfd::create("pm-render-repeat-source", descriptor, &[0; 16]).unwrap();
+    engine.load_source(source, source_snapshot).unwrap();
+    let first_pid = engine.worker_pid().unwrap();
+    let render_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..source_snapshot
+    };
+
+    let error = engine
+        .request_export_region(
+            render_snapshot,
+            RenderRegion::export_tile(RenderExtent::preview(2, 1).unwrap(), 0, 0, 2, 1, 0).unwrap(),
+        )
+        .expect_err("a repeated retryable renderer failure must become terminal");
+    assert!(error.to_string().contains("failed again"));
+    assert_ne!(engine.worker_pid().unwrap(), first_pid);
+    assert_eq!(
+        engine.last_recovery_code().unwrap(),
+        Some(ErrorCode::RendererUnavailable)
+    );
+    assert_eq!(
+        engine.state().unwrap(),
+        pm_render_contract::RendererState::Unavailable
+    );
 
     drop(engine);
     std::fs::remove_file(wrapper).unwrap();

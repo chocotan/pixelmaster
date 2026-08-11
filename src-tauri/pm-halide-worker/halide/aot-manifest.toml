@@ -1,11 +1,11 @@
-schema_version = 3
+schema_version = 4
 halide_version = "21.0.0"
 source_commit = "b629c80de18f1534ec71fddd8b567aa7027a0876"
 canonical_archive_name = "Halide-21.0.0-x86-64-linux-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz"
 archive_sha256 = "b56139ddc5d863486b9b339e1c9b7cc3f6aadd4dd8a2eff2202e79ca68706091"
 target_request = "host-cuda-cuda_capability_86"
 ptx_target = "sm_86"
-schedule_revision = "pm-halide-u4-geometry-sidecars-v1"
+schedule_revision = "pm-halide-u5-tone-color-v2"
 generator_name = "pm_u1_candidate"
 
 [official_bundle]
@@ -25,12 +25,15 @@ source_cache_sha256 = "755948a5393a9d4b962c5727c6e7d152a58a99432913e7a258c01acb6
 ai_host_sha256 = "db2c77b7fda3b111207e10cb52b5881c6ccdbf01591bd420f095e2cdc95bdac9"
 warp_cache_sha256 = "3b082bf1e84f5cc8abcc6f2b3ff94080e7aacf60c9ae8cb05a51d9febc28952c"
 render_sha256 = "79f9b8c45fad27378e87ed6a107da0087d0ce6b15199b5df65e278fc406e0092"
+tone_color_sha256 = "347f45098f2f134812cafc9bc5d0b6c40c62faabfcdeada4eb9fa5a3fd383140"
+preview_schedule_sha256 = "310f0782bd52f526a7496683e2420013787db400ba6bb6751ec972a2c8cc41dd"
+export_schedule_sha256 = "9fee0899370d7b1f411716efea8b68d963ad1ec216610974540a1bb208b5bc6f"
 bridge_sha256 = "80d68e15b81582c762a21150e9351827dceac8690c1c75b4ebd8bb98022a47f2"
-source_bridge_sha256 = "cf280fa0ff1346ade19ee938c5817076121221f532491d519126900f0804bda0"
+source_bridge_sha256 = "7fd5f07163e3127a902c47ce7eea7fc823efadd94c431f5c9b51df2368c45962"
 ai_bridge_sha256 = "493c4294ba7a633596cb97d12cedfef754f0b9445d9207f2aa1cb9b94ae3badf"
-generator_contract_sha256 = "200baa2d1ed6767cdbfa25dd382f80c731820e886b290f2bf75313f36e41078b"
-resource_budget_sha256 = "9a31b628f2d5aa9a45357c88dab1ee35cb8133d31c7607093c597d353b3dc9af"
-cmake_sha256 = "5dbe45ddc2ea841438908f973a67db3a9c99b0886c4165575bbbfa984f243aab"
+generator_contract_sha256 = "b94d9adb1ae21427c944ad26549210dcef5a0c595fa516266677442d7bf87787"
+resource_budget_sha256 = "8e0c72c16df3de7859500fdf99a7ba65b1d257910a4eb4fef0fe97a426c2b02a"
+cmake_sha256 = "22036eaabc0368d9a165914f09de1feb0a9db859a1a1f57330681b326ab961f2"
 
 [expected_artifacts]
 candidate_object_sha256 = "165602169aac35e50ddba2cc602078d880e00cea7304e3ea75359c1b4854f38a"
@@ -58,3 +61,7 @@ byte_sidecar_cache_object_sha256 = "628afe27f09764e8bfc7b6f9e0bb45e600b387a814e8
 float_sidecar_cache_object_sha256 = "4d66343b8d0c658cbbe20fa1fb07ce05a227da466e09d5f2465795eeed275bf6"
 mask_cache_object_sha256 = "33f20fecd5691acbab92eca9dc7251a8a5e790d7c96a297cb58f120e3ab59780"
 render_geometry_object_sha256 = "7d385c9b3823aa5ded2684c681564211f87aa44c38d2386aa7d0ea212e44fced"
+tone_color_preview_object_sha256 = "66bb8ffbea290f70a86bf69f7986b84f9c958dc940281d8b68126b94232dfaf8"
+tone_color_export_object_sha256 = "2032e7aff62dd961a8abfcb33a385f76a9191b008e5dc8272afdf3c8a7cc307d"
+tone_color_preview_device_code_sha256 = "9eae2188640b382ff886aafbc0dbb2864922857463df9d6c30fbb5e85dabaadb"
+tone_color_export_device_code_sha256 = "af6ec17415564a309beeaf077af5b80130bf50e4be521857768125bcd32336e0"

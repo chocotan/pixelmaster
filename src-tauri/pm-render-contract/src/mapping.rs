@@ -1,6 +1,8 @@
 use crate::{ProtocolError, ProtocolResult, RenderExtent, MAX_SOURCE_DIMENSION, MAX_SOURCE_PIXELS};
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
-use rustix::fs::{fcntl_add_seals, fcntl_get_seals, fstat, memfd_create, MemfdFlags, SealFlags};
+use rustix::fs::{
+    fcntl_add_seals, fcntl_get_seals, fstat, ftruncate, memfd_create, MemfdFlags, SealFlags,
+};
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
@@ -213,6 +215,46 @@ impl SealedMemfd {
         Ok(Self { descriptor, fd })
     }
 
+    pub fn create_with<E, F>(name: &str, descriptor: MappingDescriptor, fill: F) -> Result<Self, E>
+    where
+        E: From<ProtocolError>,
+        F: FnOnce(&mut [u8]) -> Result<(), E>,
+    {
+        descriptor.validate().map_err(E::from)?;
+        let len = descriptor.byte_len_usize().map_err(E::from)?;
+        let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)
+            .map_err(ProtocolError::from)
+            .map_err(E::from)?;
+        ftruncate(&fd, descriptor.byte_len)
+            .map_err(ProtocolError::from)
+            .map_err(E::from)?;
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED,
+                &fd,
+                0,
+            )
+            .map_err(ProtocolError::from)
+            .map_err(E::from)?
+        };
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| E::from(ProtocolError::InvalidMapping("mmap returned null".into())))?;
+        let fill_result = fill(unsafe { std::slice::from_raw_parts_mut(ptr.as_ptr(), len) });
+        let unmap_result = unsafe { munmap(ptr.as_ptr().cast::<c_void>(), len) }
+            .map_err(ProtocolError::from)
+            .map_err(E::from);
+        fill_result?;
+        unmap_result?;
+        fcntl_add_seals(&fd, REQUIRED_SEALS)
+            .map_err(ProtocolError::from)
+            .map_err(E::from)?;
+        validate_fd(&fd, descriptor).map_err(E::from)?;
+        Ok(Self { descriptor, fd })
+    }
+
     pub fn descriptor(&self) -> MappingDescriptor {
         self.descriptor
     }
@@ -305,5 +347,26 @@ impl Drop for ReadOnlyMapping {
         unsafe {
             let _ = munmap(self.ptr.as_ptr().cast::<c_void>(), self.len);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_with_seals_exact_filled_bytes() {
+        let descriptor =
+            MappingDescriptor::tight(MappingRole::Frame, ElementType::U8, 2, 1, 4, 7, 9).unwrap();
+        let sealed =
+            SealedMemfd::create_with::<ProtocolError, _>("pm-filled-frame", descriptor, |bytes| {
+                bytes.copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                Ok(())
+            })
+            .unwrap();
+        let mapping =
+            ReadOnlyMapping::from_received(sealed.duplicate_fd().unwrap(), descriptor).unwrap();
+        assert_eq!(mapping.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(ftruncate(sealed.as_fd(), 1).is_err());
     }
 }

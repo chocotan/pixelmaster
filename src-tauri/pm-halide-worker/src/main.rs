@@ -43,9 +43,10 @@ fn run() -> Result<()> {
             Ok(())
         }
         "aot-build-dir" => aot_build_dir(),
+        "aot-build-identity" => aot_build_identity(),
         "help" | "--help" | "-h" => {
             println!(
-                "pm-halide-worker <probe|render|render-source|serve|hang|aot-build-dir>\n\
+                "pm-halide-worker <probe|render|render-source|serve|hang|aot-build-dir|aot-build-identity>\n\
                  render options: --width N --height N --case NAME --exposure F --samples N\n\
                  render-source options: --width N --height N --source-rgb-f32 PATH --samples N\n\
                  serve options: --fd N"
@@ -100,13 +101,41 @@ fn serve_command(arguments: &[String]) -> Result<()> {
     let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
     let socket = ProtocolSocket::from_owned_fd(fd);
     if cfg!(debug_assertions) {
-        if let Some(capacity) = env::var_os("PM_HALIDE_TEST_MAPPING_CAPACITY") {
-            let capacity = capacity
-                .to_str()
-                .context("PM_HALIDE_TEST_MAPPING_CAPACITY is not UTF-8")?
-                .parse::<usize>()
-                .context("invalid PM_HALIDE_TEST_MAPPING_CAPACITY")?;
-            pm_halide_worker::service::serve_with_mapping_capacity(socket, capacity)?;
+        let mapping_capacity = env::var_os("PM_HALIDE_TEST_MAPPING_CAPACITY")
+            .map(|capacity| {
+                capacity
+                    .to_str()
+                    .context("PM_HALIDE_TEST_MAPPING_CAPACITY is not UTF-8")?
+                    .parse::<usize>()
+                    .context("invalid PM_HALIDE_TEST_MAPPING_CAPACITY")
+            })
+            .transpose()?;
+        let render_failures = env::var_os("PM_HALIDE_TEST_RENDER_FAILURES")
+            .map(|failures| {
+                failures
+                    .to_str()
+                    .context("PM_HALIDE_TEST_RENDER_FAILURES is not UTF-8")?
+                    .parse::<usize>()
+                    .context("invalid PM_HALIDE_TEST_RENDER_FAILURES")
+            })
+            .transpose()?;
+        let request_delay = env::var_os("PM_HALIDE_TEST_REQUEST_DELAY_MS")
+            .map(|milliseconds| {
+                milliseconds
+                    .to_str()
+                    .context("PM_HALIDE_TEST_REQUEST_DELAY_MS is not UTF-8")?
+                    .parse::<u64>()
+                    .map(Duration::from_millis)
+                    .context("invalid PM_HALIDE_TEST_REQUEST_DELAY_MS")
+            })
+            .transpose()?;
+        if mapping_capacity.is_some() || render_failures.is_some() || request_delay.is_some() {
+            pm_halide_worker::service::serve_with_test_configuration(
+                socket,
+                mapping_capacity,
+                render_failures.unwrap_or(0),
+                request_delay.unwrap_or(Duration::ZERO),
+            )?;
             return Ok(());
         }
     }
@@ -174,6 +203,31 @@ fn require_no_extra(arguments: &[String], expected: usize) -> Result<()> {
 fn print_json(value: &WorkerResponse) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
     Ok(())
+}
+
+#[cfg(feature = "halide-aot")]
+fn aot_build_identity() -> Result<()> {
+    println!(
+        "{}",
+        serde_json::json!({
+            "schema_version": 2,
+            "aot_build_dir": env!("PM_HALIDE_AOT_BUILD_DIR"),
+            "deterministic_manifest_sha256": env!("PM_HALIDE_AOT_MANIFEST_SHA256"),
+            "artifacts": {
+                "tone_color_preview_object_sha256": env!("PM_HALIDE_U5_PREVIEW_OBJECT_SHA256"),
+                "tone_color_export_object_sha256": env!("PM_HALIDE_U5_EXPORT_OBJECT_SHA256"),
+                "tone_color_preview_device_code_sha256": env!("PM_HALIDE_U5_PREVIEW_DEVICE_CODE_SHA256"),
+                "tone_color_export_device_code_sha256": env!("PM_HALIDE_U5_EXPORT_DEVICE_CODE_SHA256"),
+                "linked_archive_sha256": env!("PM_HALIDE_LINKED_ARCHIVE_SHA256"),
+            }
+        })
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "halide-aot"))]
+fn aot_build_identity() -> Result<()> {
+    bail!("pm-halide-worker was built without the development-only halide-aot feature")
 }
 
 #[cfg(feature = "halide-aot")]

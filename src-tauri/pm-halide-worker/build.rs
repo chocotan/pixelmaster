@@ -1,12 +1,27 @@
+use sha2::{Digest, Sha256};
 use std::env;
+use std::fs::{self, File};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+const ARCHIVE_HOLDER_COMMAND: &str = "--hold-sealed-link-archive";
+const LINKED_ARCHIVE: &str = "libpm_halide_u1.a";
+const PREVIEW_OBJECT: &str = "pm_u5_render_preview.o";
+const EXPORT_OBJECT: &str = "pm_u5_render_export.o";
 
 fn main() {
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ARCHIVE_HOLDER_COMMAND)) {
+        hold_sealed_link_archive();
+        return;
+    }
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap());
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     for path in [
         "scripts/build-halide-pipeline.sh",
+        "scripts/verify-halide-generator-budget.sh",
         "src-tauri/pm-halide-worker/halide/CMakeLists.txt",
         "src-tauri/pm-halide-worker/halide/aot-manifest.toml",
         "src-tauri/pm-halide-worker/halide/resource-budget.toml",
@@ -15,6 +30,9 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/generator/ai_host.cpp",
         "src-tauri/pm-halide-worker/halide/generator/warp_cache.cpp",
         "src-tauri/pm-halide-worker/halide/generator/render.cpp",
+        "src-tauri/pm-halide-worker/halide/generator/tone_color.cpp",
+        "src-tauri/pm-halide-worker/halide/schedule/preview.h",
+        "src-tauri/pm-halide-worker/halide/schedule/export.h",
         "src-tauri/pm-halide-worker/halide/runtime/candidate_bridge.cpp",
         "src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp",
         "src-tauri/pm-halide-worker/halide/runtime/ai_bridge.cpp",
@@ -51,7 +69,7 @@ fn main() {
         return;
     }
 
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("halide-u4");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("halide-u5");
     let status = Command::new("bash")
         .arg(repo_root.join("scripts/build-halide-pipeline.sh"))
         .arg("--out")
@@ -60,13 +78,66 @@ fn main() {
         .status()
         .expect("failed to launch scripts/build-halide-pipeline.sh");
     if !status.success() {
-        panic!("Halide U4 AOT build failed with {status}");
+        panic!("Halide U5 AOT build failed with {status}");
     }
 
     let native_dir = out_dir.join("cmake");
-    require_file(&native_dir.join("libpm_halide_u1.a"));
-    println!("cargo:rustc-link-search=native={}", native_dir.display());
-    println!("cargo:rustc-link-lib=static=pm_halide_u1");
+    let archive_path = native_dir.join(LINKED_ARCHIVE);
+    let manifest = out_dir.join("aot-build-manifest.txt");
+    let preview_object = native_dir.join(PREVIEW_OBJECT);
+    let export_object = native_dir.join(EXPORT_OBJECT);
+    let preview_device_code = native_dir.join("pm_u5_render_preview.device_code");
+    let export_device_code = native_dir.join("pm_u5_render_export.device_code");
+    for path in [
+        &archive_path,
+        &manifest,
+        &preview_object,
+        &export_object,
+        &preview_device_code,
+        &export_device_code,
+    ] {
+        require_file(path);
+    }
+
+    let manifest_bytes = read_file(&manifest);
+    let preview_object_bytes = read_file(&preview_object);
+    let export_object_bytes = read_file(&export_object);
+    let preview_device_code_bytes = read_file(&preview_device_code);
+    let export_device_code_bytes = read_file(&export_device_code);
+    let archive_bytes = read_file(&archive_path);
+    let manifest_sha256 = sha256_bytes(&manifest_bytes);
+    let preview_object_sha256 = sha256_bytes(&preview_object_bytes);
+    let export_object_sha256 = sha256_bytes(&export_object_bytes);
+    let preview_device_code_sha256 = sha256_bytes(&preview_device_code_bytes);
+    let export_device_code_sha256 = sha256_bytes(&export_device_code_bytes);
+    let linked_archive_sha256 = sha256_bytes(&archive_bytes);
+    let manifest_text = std::str::from_utf8(&manifest_bytes)
+        .unwrap_or_else(|error| panic!("{} is not UTF-8: {error}", manifest.display()));
+    require_manifest_value(
+        manifest_text,
+        "tone_color_preview_object_sha256",
+        &preview_object_sha256,
+    );
+    require_manifest_value(
+        manifest_text,
+        "tone_color_export_object_sha256",
+        &export_object_sha256,
+    );
+    require_manifest_value(
+        manifest_text,
+        "u5_preview_device_code_sha256",
+        &preview_device_code_sha256,
+    );
+    require_manifest_value(
+        manifest_text,
+        "u5_export_device_code_sha256",
+        &export_device_code_sha256,
+    );
+
+    let sealed_archive = seal_archive_for_link(&archive_bytes, &out_dir);
+    require_archive_member(&sealed_archive.path, PREVIEW_OBJECT, &preview_object_bytes);
+    require_archive_member(&sealed_archive.path, EXPORT_OBJECT, &export_object_bytes);
+    println!("cargo:rustc-link-arg={}", sealed_archive.path.display());
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=dl");
     println!("cargo:rustc-link-lib=dylib=pthread");
@@ -76,6 +147,30 @@ fn main() {
         "cargo:rustc-env=PM_HALIDE_AOT_BUILD_DIR={}",
         out_dir.display()
     );
+    println!("cargo:rustc-env=PM_HALIDE_AOT_MANIFEST_SHA256={manifest_sha256}");
+    println!("cargo:rustc-env=PM_HALIDE_U5_PREVIEW_OBJECT_SHA256={preview_object_sha256}");
+    println!("cargo:rustc-env=PM_HALIDE_U5_EXPORT_OBJECT_SHA256={export_object_sha256}");
+    println!(
+        "cargo:rustc-env=PM_HALIDE_U5_PREVIEW_DEVICE_CODE_SHA256={preview_device_code_sha256}"
+    );
+    println!("cargo:rustc-env=PM_HALIDE_U5_EXPORT_DEVICE_CODE_SHA256={export_device_code_sha256}");
+    println!("cargo:rustc-env=PM_HALIDE_LINKED_ARCHIVE_SHA256={linked_archive_sha256}");
+    drop(sealed_archive);
+}
+
+fn read_file(path: &Path) -> Vec<u8> {
+    fs::read(path).unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
+}
+
+fn sha256_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn require_manifest_value(manifest: &str, key: &str, expected: &str) {
+    let entry = format!("{key}={expected}");
+    if !manifest.lines().any(|line| line == entry) {
+        panic!("Halide AOT manifest {key} does not match the built artifact");
+    }
 }
 
 fn require_file(path: &Path) {
@@ -84,5 +179,150 @@ fn require_file(path: &Path) {
             "required Halide AOT artifact is missing: {}",
             path.display()
         );
+    }
+}
+
+struct SealedLinkArchive {
+    _file: File,
+    path: PathBuf,
+}
+
+// The holder must outlive this build script and exits when Cargo's pidfd signals;
+// after reparenting, init reaps it.
+#[allow(clippy::zombie_processes)]
+fn seal_archive_for_link(bytes: &[u8], out_dir: &Path) -> SealedLinkArchive {
+    let name = b"pixelmaster-halide-link\0";
+    let raw_fd = unsafe {
+        libc::memfd_create(
+            name.as_ptr().cast(),
+            libc::MFD_ALLOW_SEALING as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        panic!(
+            "failed to create sealed Halide link archive: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let mut file = unsafe { File::from_raw_fd(raw_fd) };
+    file.write_all(bytes)
+        .expect("failed to write sealed Halide link archive");
+    file.seek(SeekFrom::Start(0))
+        .expect("failed to rewind sealed Halide link archive");
+    let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+    if unsafe { libc::fcntl(raw_fd, libc::F_ADD_SEALS, seals) } != 0 {
+        panic!(
+            "failed to seal Halide link archive: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let observed_seals = unsafe { libc::fcntl(raw_fd, libc::F_GET_SEALS) };
+    if observed_seals < 0 || observed_seals & seals != seals {
+        panic!("Halide link archive is missing required seals");
+    }
+    let fd_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+    if fd_flags < 0 {
+        panic!(
+            "failed to inspect Halide link archive descriptor: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    if fd_flags & libc::FD_CLOEXEC != 0
+        && unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fd_flags & !libc::FD_CLOEXEC) } != 0
+    {
+        panic!(
+            "failed to make Halide link archive inheritable: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    let marker = out_dir.join("sealed-link-holder-active");
+    fs::write(&marker, b"active\n")
+        .unwrap_or_else(|error| panic!("failed to create {}: {error}", marker.display()));
+    println!("cargo:rerun-if-changed={}", marker.display());
+    let cargo_pid = unsafe { libc::getppid() };
+    let holder = Command::new(env::current_exe().expect("build script path is unavailable"))
+        .arg(ARCHIVE_HOLDER_COMMAND)
+        .arg(raw_fd.to_string())
+        .arg(cargo_pid.to_string())
+        .arg(&marker)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap_or_else(|error| panic!("failed to retain sealed Halide link archive: {error}"));
+    let path = PathBuf::from(format!("/proc/{}/fd/{raw_fd}", holder.id()));
+    let retained = read_file(&path);
+    if retained != bytes {
+        panic!("retained sealed Halide link archive does not match its source bytes");
+    }
+    SealedLinkArchive { _file: file, path }
+}
+
+fn require_archive_member(archive: &Path, member: &str, expected: &[u8]) {
+    let output = Command::new("ar")
+        .arg("p")
+        .arg(archive)
+        .arg(member)
+        .output()
+        .unwrap_or_else(|error| {
+            panic!("failed to inspect sealed archive member {member}: {error}")
+        });
+    if !output.status.success() {
+        panic!(
+            "failed to inspect sealed archive member {member}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    if output.stdout != expected {
+        panic!("sealed archive member {member} does not match the manifest-backed object bytes");
+    }
+}
+
+fn hold_sealed_link_archive() {
+    let mut arguments = env::args_os().skip(2);
+    let raw_fd = arguments
+        .next()
+        .and_then(|value| value.to_str().and_then(|value| value.parse::<i32>().ok()))
+        .expect("sealed archive holder requires an inherited descriptor");
+    let cargo_pid = arguments
+        .next()
+        .and_then(|value| value.to_str().and_then(|value| value.parse::<i32>().ok()))
+        .expect("sealed archive holder requires the Cargo process ID");
+    let marker = PathBuf::from(
+        arguments
+            .next()
+            .expect("sealed archive holder requires a marker path"),
+    );
+    assert!(arguments.next().is_none(), "unexpected holder arguments");
+    let _archive = unsafe { File::from_raw_fd(raw_fd) };
+    wait_for_process_exit(cargo_pid);
+    let _ = fs::remove_file(marker);
+}
+
+fn wait_for_process_exit(pid: i32) {
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
+    if pidfd >= 0 {
+        let mut descriptor = libc::pollfd {
+            fd: pidfd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let result = unsafe { libc::poll(&mut descriptor, 1, -1) };
+            if result > 0 {
+                break;
+            }
+            if result < 0
+                && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+            {
+                break;
+            }
+        }
+        unsafe { libc::close(pidfd) };
+        return;
+    }
+    while unsafe { libc::kill(pid, 0) } == 0 {
+        std::thread::sleep(Duration::from_millis(100));
     }
 }

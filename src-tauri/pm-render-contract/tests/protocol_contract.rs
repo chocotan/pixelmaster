@@ -7,7 +7,7 @@ use pm_render_contract::{
     ReadOnlyMapping, ReadOnlyTensorBundle, RenderExtent, RendererState, RevisionSnapshot,
     SealedMemfd, SealedTensorBundle, SidecarKind, SidecarRevisions, SourceEncoding, SourceMetadata,
     TensorBundleDescriptor, TensorDirection, TensorModel, TensorSlotDescriptor, WorkerResponse,
-    CONTRACT_VERSION, MAX_PREVIEW_PIXELS, U1_EXTENTS,
+    CONTRACT_VERSION, MAX_PREVIEW_PIXELS, MAX_RENDER_SIDECARS, U1_EXTENTS,
 };
 
 #[test]
@@ -25,6 +25,41 @@ fn preview_rejects_each_out_of_bounds_axis() {
     assert!(RenderExtent::preview(1, 8_193).is_err());
     assert!(RenderExtent::preview(4_096, 6_145).is_err());
     assert!(RenderExtent::preview(0, 1).is_err());
+}
+
+#[test]
+fn render_sidecar_revision_matching_excludes_ai_transaction_auxiliaries() {
+    assert_eq!(
+        SidecarKind::RENDER_SIDECARS,
+        [
+            SidecarKind::Geometry,
+            SidecarKind::FaceMask,
+            SidecarKind::SubjectMask,
+            SidecarKind::BodyMask,
+            SidecarKind::LocalTone,
+            SidecarKind::Curve,
+            SidecarKind::ColorEditor,
+            SidecarKind::Inpaint,
+        ]
+    );
+    assert_eq!(SidecarKind::RENDER_SIDECARS.len(), MAX_RENDER_SIDECARS);
+    assert!(SidecarKind::RENDER_SIDECARS
+        .into_iter()
+        .all(SidecarKind::is_render_sidecar));
+    assert!(!SidecarKind::AiMask.is_render_sidecar());
+
+    let baseline = SidecarRevisions::default();
+    let auxiliary_changed = SidecarRevisions {
+        ai_mask: 9,
+        ..baseline
+    };
+    assert!(baseline.render_sidecars_match(auxiliary_changed));
+
+    let render_sidecar_changed = SidecarRevisions {
+        geometry: 9,
+        ..baseline
+    };
+    assert!(!baseline.render_sidecars_match(render_sidecar_changed));
 }
 
 #[test]
@@ -260,6 +295,93 @@ fn lifecycle_allows_the_source_snapshot_only_for_the_first_frame() {
 }
 
 #[test]
+fn lifecycle_rejection_keeps_last_accepted_snapshot_and_allows_exact_retry() {
+    let baseline = snapshot(1);
+    let candidate = snapshot(2);
+    let mut lifecycle = Lifecycle::default();
+    lifecycle.open_source(baseline).unwrap();
+    lifecycle.worker_ready().unwrap();
+    lifecycle.begin_render(baseline).unwrap();
+    assert!(lifecycle.accepts_frame(baseline));
+
+    lifecycle.begin_render(candidate).unwrap();
+    assert_eq!(lifecycle.active_snapshot(), Some(baseline));
+    lifecycle.render_rejected(candidate).unwrap();
+    assert_eq!(lifecycle.active_snapshot(), Some(baseline));
+    assert_eq!(lifecycle.state(), RendererState::Ready);
+    assert!(lifecycle.resume_render(candidate).is_err());
+
+    lifecycle.begin_render(candidate).unwrap();
+    assert!(lifecycle.accepts_frame(candidate));
+    assert_eq!(lifecycle.active_snapshot(), Some(candidate));
+}
+
+#[test]
+fn lifecycle_stale_completion_cannot_clear_a_superseding_pending_render() {
+    let baseline = snapshot(1);
+    let first = snapshot(2);
+    let second = snapshot(3);
+    let mut lifecycle = Lifecycle::default();
+    lifecycle.open_source(baseline).unwrap();
+    lifecycle.worker_ready().unwrap();
+    lifecycle.begin_render(baseline).unwrap();
+    assert!(lifecycle.accepts_frame(baseline));
+
+    lifecycle.begin_render(first).unwrap();
+    lifecycle.begin_render(second).unwrap();
+    assert_eq!(lifecycle.active_snapshot(), Some(baseline));
+    assert!(!lifecycle.accepts_frame(first));
+    assert!(lifecycle.render_rejected(first).is_err());
+    assert_eq!(lifecycle.state(), RendererState::Rendering);
+    assert_eq!(lifecycle.active_snapshot(), Some(baseline));
+    assert!(lifecycle.accepts_frame(second));
+    assert_eq!(lifecycle.active_snapshot(), Some(second));
+}
+
+#[test]
+fn lifecycle_fault_recovery_resumes_only_the_exact_pending_snapshot() {
+    let baseline = snapshot(1);
+    let candidate = snapshot(2);
+    let mut lifecycle = Lifecycle::default();
+    lifecycle.open_source(baseline).unwrap();
+    lifecycle.worker_ready().unwrap();
+    lifecycle.begin_render(baseline).unwrap();
+    assert!(lifecycle.accepts_frame(baseline));
+
+    lifecycle.begin_render(candidate).unwrap();
+    assert_eq!(lifecycle.active_snapshot(), Some(baseline));
+    assert_eq!(lifecycle.record_failure(), FailureAction::RestartAndReplay);
+    lifecycle.worker_ready().unwrap();
+    assert!(lifecycle.resume_render(snapshot(3)).is_err());
+    lifecycle.resume_render(candidate).unwrap();
+    assert!(lifecycle.accepts_frame(candidate));
+    assert_eq!(lifecycle.active_snapshot(), Some(candidate));
+}
+
+#[test]
+fn lifecycle_terminal_failure_discards_pending_before_explicit_retry() {
+    let baseline = snapshot(1);
+    let candidate = snapshot(2);
+    let mut lifecycle = Lifecycle::default();
+    lifecycle.open_source(baseline).unwrap();
+    lifecycle.worker_ready().unwrap();
+    lifecycle.begin_render(baseline).unwrap();
+    assert!(lifecycle.accepts_frame(baseline));
+
+    lifecycle.begin_render(candidate).unwrap();
+    assert_eq!(lifecycle.record_failure(), FailureAction::RestartAndReplay);
+    lifecycle.worker_ready().unwrap();
+    lifecycle.resume_render(candidate).unwrap();
+    assert_eq!(lifecycle.record_failure(), FailureAction::BecomeUnavailable);
+    assert_eq!(lifecycle.active_snapshot(), Some(baseline));
+
+    lifecycle.explicit_retry().unwrap();
+    lifecycle.worker_ready().unwrap();
+    lifecycle.begin_render(candidate).unwrap();
+    assert!(lifecycle.accepts_frame(candidate));
+}
+
+#[test]
 fn lifecycle_rejects_stale_frames_and_allows_only_one_automatic_restart() {
     let mut lifecycle = Lifecycle::default();
     lifecycle.open_source(snapshot(1)).unwrap();
@@ -276,9 +398,10 @@ fn lifecycle_rejects_stale_frames_and_allows_only_one_automatic_restart() {
     assert!(!lifecycle.accepts_frame(snapshot(1)));
     assert!(lifecycle.accepts_frame(snapshot(2)));
     lifecycle.begin_render(snapshot(3)).unwrap();
-    lifecycle.render_rejected().unwrap();
-    lifecycle.resume_render(snapshot(3)).unwrap();
-    lifecycle.render_rejected().unwrap();
+    lifecycle.render_rejected(snapshot(3)).unwrap();
+    assert!(lifecycle.resume_render(snapshot(3)).is_err());
+    lifecycle.begin_render(snapshot(3)).unwrap();
+    lifecycle.render_rejected(snapshot(3)).unwrap();
 
     lifecycle.maintenance_restart().unwrap();
     assert_eq!(lifecycle.state(), RendererState::Restarting);

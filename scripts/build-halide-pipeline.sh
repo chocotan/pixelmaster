@@ -102,6 +102,9 @@ verify_source "src-tauri/pm-halide-worker/halide/generator/source_cache.cpp" sou
 verify_source "src-tauri/pm-halide-worker/halide/generator/ai_host.cpp" ai_host_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/warp_cache.cpp" warp_cache_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/render.cpp" render_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/tone_color.cpp" tone_color_sha256
+verify_source "src-tauri/pm-halide-worker/halide/schedule/preview.h" preview_schedule_sha256
+verify_source "src-tauri/pm-halide-worker/halide/schedule/export.h" export_schedule_sha256
 verify_source "src-tauri/pm-halide-worker/halide/runtime/candidate_bridge.cpp" bridge_sha256
 verify_source "src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp" source_bridge_sha256
 verify_source "src-tauri/pm-halide-worker/halide/runtime/ai_bridge.cpp" ai_bridge_sha256
@@ -109,6 +112,10 @@ verify_source "src-tauri/pm-halide-worker/halide/tests/generator_contract.cpp" g
 verify_source "src-tauri/pm-halide-worker/halide/resource-budget.toml" resource_budget_sha256
 verify_source "src-tauri/pm-halide-worker/halide/CMakeLists.txt" cmake_sha256
 
+max_generator_rss="$(budget_value max_generator_rss_bytes)"
+max_generator_seconds="$(budget_value max_generator_seconds)"
+max_generator_swap="$(budget_value max_generator_swap_bytes)"
+max_generator_parallelism="$(budget_value max_generator_parallelism)"
 max_preview_width="$(budget_value max_width)"
 max_preview_height="$(budget_value max_height)"
 max_preview_pixels="$(budget_value max_pixels)"
@@ -201,9 +208,9 @@ grep -Fq "halo > $max_halo_pixels" "$source_dir/runtime/source_bridge.cpp" || {
   exit 3
 }
 for native_preview_limit in \
-  "width > $max_preview_width:3" \
-  "height > $max_preview_height:3" \
-  "static_cast<uint64_t>(width) * height > $max_preview_pixels:3"; do
+  "width > $max_preview_width:4" \
+  "height > $max_preview_height:4" \
+  "static_cast<uint64_t>(width) * height > $max_preview_pixels:4"; do
   declaration="${native_preview_limit%:*}"
   expected_count="${native_preview_limit##*:}"
   actual_count="$(grep -Foc "$declaration" "$source_dir/runtime/source_bridge.cpp")"
@@ -224,12 +231,44 @@ grep -Fq 'auto source_bits = Buffer<uint16_t>::make_interleaved' \
   exit 3
 }
 
+if [[ "${PM_HALIDE_GENERATOR_BUDGET_ATTESTED:-0}" != "1" ]]; then
+  env -u PM_HALIDE_ARCHIVE \
+    PM_HALIDE_ROOT="$halide_root" \
+    PM_HALIDE_GENERATOR_BUDGET_OUTPUT="$out_dir/generator-budget" \
+    "$repo_root/scripts/verify-halide-generator-budget.sh"
+fi
+
 build_dir="$out_dir/cmake"
 cmake -G Ninja -S "$source_dir" -B "$build_dir" \
   -DCMAKE_BUILD_TYPE=Release \
   -DHalide_DIR="$halide_root/lib/cmake/Halide" \
   -DPM_HALIDE_TARGET="$(manifest_value target_request)"
-cmake --build "$build_dir" --target pm_u1_artifacts -j "${PM_HALIDE_BUILD_JOBS:-4}"
+command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1 || {
+  echo "canonical Halide AOT build requires an active systemd user manager" >&2
+  exit 3
+}
+canonical_log="$out_dir/canonical-generator-build.log"
+canonical_unit="pixelmaster-halide-canonical-$$-${RANDOM}"
+memory_high_bytes=$((max_generator_rss * 3 / 4))
+systemd-run --user --wait --pipe --collect --unit="$canonical_unit" \
+  -p MemoryAccounting=yes \
+  -p MemoryHigh="$memory_high_bytes" \
+  -p MemoryMax="$max_generator_rss" \
+  -p MemorySwapMax="$max_generator_swap" \
+  -p OOMPolicy=stop \
+  -p RuntimeMaxSec="${max_generator_seconds}s" \
+  /usr/bin/cmake --build "$build_dir" --target pm_u1_artifacts \
+  -j "$max_generator_parallelism" 2>&1 | tee "$canonical_log"
+grep -Fq 'Finished with result: success' "$canonical_log" || {
+  echo "canonical Halide AOT build lacks a successful bounded cgroup attestation" >&2
+  exit 4
+}
+canonical_runtime="$(sed -n 's/^[[:space:]]*Service runtime: //p' "$canonical_log" | head -1)"
+canonical_memory_peak="$(sed -n 's/^[[:space:]]*Memory peak: //p' "$canonical_log" | head -1)"
+[[ -n "$canonical_runtime" && -n "$canonical_memory_peak" ]] || {
+  echo "canonical Halide AOT build report lacks runtime or memory evidence" >&2
+  exit 4
+}
 ctest --test-dir "$build_dir" --output-on-failure
 
 aot_object_identities=(
@@ -255,6 +294,8 @@ aot_object_identities=(
   "pm_u4_float_sidecar_cache.o:float_sidecar_cache_object_sha256"
   "pm_u4_mask_cache.o:mask_cache_object_sha256"
   "pm_u4_render_geometry.o:render_geometry_object_sha256"
+  "pm_u5_render_preview.o:tone_color_preview_object_sha256"
+  "pm_u5_render_export.o:tone_color_export_object_sha256"
 )
 
 for artifact in \
@@ -268,6 +309,10 @@ for artifact in \
   "$build_dir/pm_u1_candidate.h" \
   "$build_dir/pm_u1_candidate.device_code" \
   "$build_dir/pm_u1_candidate.stmt" \
+  "$build_dir/pm_u5_render_preview.h" \
+  "$build_dir/pm_u5_render_preview.device_code" \
+  "$build_dir/pm_u5_render_export.h" \
+  "$build_dir/pm_u5_render_export.device_code" \
   "$build_dir/pm_u3_generator_contract"; do
   [[ -f "$artifact" ]] || { echo "missing generated AOT artifact: $artifact" >&2; exit 4; }
 done
@@ -341,6 +386,51 @@ entry_count="$(grep -a -c '\.entry' "$build_dir/pm_u1_candidate.device_code")"
 [[ "$entry_count" == "1" ]] || { echo "expected one CUDA entry point, found $entry_count" >&2; exit 4; }
 launch_call_sites="$(objdump -dr "$build_dir/pm_u1_candidate.o" | grep -c 'halide_cuda_run')"
 [[ "$launch_call_sites" == "1" ]] || { echo "expected one halide_cuda_run call site, found $launch_call_sites" >&2; exit 4; }
+tone_color_launch_call_sites=0
+u5_max_ptx_bytes=0
+u5_max_device_buffer_arguments=0
+for mode in preview export; do
+  u5_object="$build_dir/pm_u5_render_${mode}.o"
+  u5_header="$build_dir/pm_u5_render_${mode}.h"
+  u5_device_code="$build_dir/pm_u5_render_${mode}.device_code"
+  u5_launch_calls="$(objdump -dr "$u5_object" | grep -c 'halide_cuda_run')"
+  [[ "$u5_launch_calls" == "1" ]] || {
+    echo "expected one U5 $mode launch call site, found $u5_launch_calls" >&2
+    exit 4
+  }
+  tone_color_launch_call_sites=$((tone_color_launch_call_sites + u5_launch_calls))
+  u5_entries="$(grep -a -c '\.entry' "$u5_device_code")"
+  [[ "$u5_entries" == "1" ]] || {
+    echo "expected one U5 $mode CUDA entry point, found $u5_entries" >&2
+    exit 4
+  }
+  u5_header_buffers="$(grep -o 'struct halide_buffer_t \*' "$u5_header" | wc -l)"
+  u5_ptx_buffers="$(grep -a -c '\.param \.u64 \.ptr' "$u5_device_code")"
+  [[ "$u5_header_buffers" == "$u5_ptx_buffers" ]] || {
+    echo "U5 $mode header/device buffer argument mismatch" >&2
+    exit 4
+  }
+  (( u5_ptx_buffers <= max_device_buffers )) || {
+    echo "U5 $mode device buffers exceed resource budget" >&2
+    exit 4
+  }
+  u5_ptx_size="$(wc -c <"$u5_device_code")"
+  (( u5_ptx_size <= max_ptx )) || {
+    echo "U5 $mode PTX exceeds resource budget" >&2
+    exit 4
+  }
+  if grep -aq '\.shared' "$u5_device_code"; then
+    echo "U5 $mode unexpectedly uses static CUDA shared memory" >&2
+    exit 4
+  fi
+  (( u5_ptx_size > u5_max_ptx_bytes )) && u5_max_ptx_bytes="$u5_ptx_size"
+  (( u5_ptx_buffers > u5_max_device_buffer_arguments )) && \
+    u5_max_device_buffer_arguments="$u5_ptx_buffers"
+done
+[[ "$tone_color_launch_call_sites" == "2" ]] || {
+  echo "expected exactly two U5 schedule variants" >&2
+  exit 4
+}
 header_buffer_args="$(grep -o 'struct halide_buffer_t \*' "$build_dir/pm_u1_candidate.h" | wc -l)"
 ptx_buffer_args="$(grep -a -c '\.param \.u64 \.ptr' "$build_dir/pm_u1_candidate.device_code")"
 [[ "$header_buffer_args" == "$ptx_buffer_args" ]] || {
@@ -384,6 +474,8 @@ grep -aq "\.target $(manifest_value ptx_target)" "$build_dir/pm_u1_candidate.dev
 candidate_sha="$(sha256sum "$build_dir/pm_u1_candidate.o" | awk '{print $1}')"
 runtime_sha="$(sha256sum "$build_dir/pm_runtime.o" | awk '{print $1}')"
 device_code_sha="$(sha256sum "$build_dir/pm_u1_candidate.device_code" | awk '{print $1}')"
+u5_preview_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_preview.device_code" | awk '{print $1}')
+u5_export_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_export.device_code" | awk '{print $1}')
 expected_candidate="$(manifest_value candidate_object_sha256)"
 expected_runtime="$(manifest_value runtime_object_sha256)"
 expected_device="$(manifest_value device_code_sha256)"
@@ -391,6 +483,12 @@ if [[ "$expected_candidate" != "pending-u1-build" ]]; then
   [[ "$candidate_sha" == "$expected_candidate" ]] || { echo "candidate object identity mismatch" >&2; exit 4; }
   [[ "$runtime_sha" == "$expected_runtime" ]] || { echo "runtime object identity mismatch" >&2; exit 4; }
   [[ "$device_code_sha" == "$expected_device" ]] || { echo "device code identity mismatch" >&2; exit 4; }
+  [[ "$u5_preview_device_code_sha256" == "$(manifest_value tone_color_preview_device_code_sha256)" ]] || {
+    echo "U5 preview device-code identity mismatch" >&2; exit 4;
+  }
+  [[ "$u5_export_device_code_sha256" == "$(manifest_value tone_color_export_device_code_sha256)" ]] || {
+    echo "U5 export device-code identity mismatch" >&2; exit 4;
+  }
 fi
 
 for identity in "${aot_object_identities[@]}"; do
@@ -404,7 +502,7 @@ done
 
 cp "$halide_root/share/doc/Halide/LICENSE.txt" "$out_dir/Halide-LICENSE.txt"
 cat >"$out_dir/aot-build-manifest.txt" <<EOF
-schema_version=3
+schema_version=5
 halide_version=$(manifest_value halide_version)
 source_commit=$(manifest_value source_commit)
 archive_sha256=$(manifest_value archive_sha256)
@@ -419,6 +517,18 @@ ptx_bytes=$ptx_bytes
 candidate_object_bytes=$object_bytes
 cuda_entry_points=$entry_count
 cuda_launch_call_sites=$launch_call_sites
+u5_schedule_variants=2
+u5_parameter_launch_call_sites_per_request=1
+u5_preview_launch_call_sites=1
+u5_export_launch_call_sites=1
+u5_max_ptx_bytes=$u5_max_ptx_bytes
+u5_max_device_buffer_arguments=$u5_max_device_buffer_arguments
+u5_preview_device_code_sha256=$u5_preview_device_code_sha256
+u5_export_device_code_sha256=$u5_export_device_code_sha256
+max_generator_rss_bytes=$max_generator_rss
+max_generator_seconds=$max_generator_seconds
+max_generator_swap_bytes=$max_generator_swap
+max_generator_parallelism=$max_generator_parallelism
 device_buffer_arguments=$ptx_buffer_args
 maximum_device_buffer_arguments=$max_device_buffers
 samples_per_output=$samples_per_output
@@ -429,6 +539,16 @@ maximum_shared_memory_bytes=$max_shared_memory
 maximum_ptx_bytes=$max_ptx
 maximum_aot_object_bytes=$max_object
 EOF
+cat >"$out_dir/aot-build-attestation.txt" <<EOF
+schema_version=1
+canonical_generator_runtime=$canonical_runtime
+canonical_generator_memory_peak=$canonical_memory_peak
+memory_high_bytes=$memory_high_bytes
+memory_max_bytes=$max_generator_rss
+memory_swap_max_bytes=$max_generator_swap
+runtime_max_seconds=$max_generator_seconds
+parallelism=$max_generator_parallelism
+EOF
 for identity in "${aot_object_identities[@]}"; do
   artifact="${identity%%:*}"
   key="${identity#*:}"
@@ -436,6 +556,6 @@ for identity in "${aot_object_identities[@]}"; do
     >>"$out_dir/aot-build-manifest.txt"
 done
 
-printf 'Halide U4 AOT ready: %s\n' "$out_dir"
+printf 'Halide U5 AOT ready: %s\n' "$out_dir"
 printf 'candidate_object_sha256=%s\nruntime_object_sha256=%s\ndevice_code_sha256=%s\n' \
   "$candidate_sha" "$runtime_sha" "$device_code_sha"

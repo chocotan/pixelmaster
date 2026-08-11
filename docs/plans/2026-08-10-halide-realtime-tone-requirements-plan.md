@@ -195,6 +195,7 @@ Changed by explicit user direction on 2026-08-10. The prior tone-only R1-R13 con
 - KTD11. **Migrate by ownership, then delete the old engine.** A development-only engine selector allows implementation to land in bounded units. It is not a runtime fallback or release feature. U7 switches the product to Halide, removes the selector, and deletes every retired wgpu/WGSL/Rust pixel owner. Governs R1 and R8.
 - KTD12. **Qualify the new renderer directly.** Existing tests may supply inputs and assertion patterns, but obsolete WGSL ABI and pixel goldens are replaced. New invariants, visual review, worker fault tests, memory accounting, and AOT identity are authoritative. Governs R15.
 - KTD13. **Allowlist exact runtime tuples.** The first release enables only measured Linux/NVIDIA CUDA GPU, driver, AOT, runtime, and source-envelope tuples. The worker sets an explicit `HL_GPU_DEVICE`, then U1 attests the selected NVIDIA device name, UUID, compute capability, driver, generated PTX target, and successful driver load before publication. Governs R9, R11, and R14.
+- KTD14. **Preserve the worker topology and modularize only the generator graph.** The `photo-manufactura` operation-stack architecture is study-only: its in-process JIT, OpenCV hybrid stages, CPU fallback, unpinned multi-backend selection, planar/interleaved copies, boolean cache, and untiled export conflict with KTD1-KTD6 and KTD9-KTD13. U6 keeps the current worker/protocol/runtime/build topology, but splits the growing render expression into stateless compile-time graph modules owned by one top-level fused generator. Parameter-independent neighborhood analysis becomes revisioned cache AOT; parameter-dependent composition stays one manually scheduled CUDA launch. Exact Halide v21 app sources may be adapted for bounded algorithms, CMake idioms, and tests only when their license/provenance is recorded, their API exists in stock v21, and the adaptation preserves the fixed target, resource contract, and no-JIT package. Autoscheduler, extra release targets, runtime fallback, and app driver layers remain out of scope. Governs R1, R5-R10, and R13-R15.
 
 ### High-Level Technical Design
 
@@ -262,6 +263,24 @@ sequenceDiagram
 | Final RGBA8 readback | Halide worker | CUDA to host | The one normal post-upload image transfer. |
 | JPEG encoding and IPC | Rust and Tauri | None | Compression and transport are not pixel adjustment owners. |
 
+#### Generator Composition
+
+```mermaid
+flowchart LR
+  SRC[revisioned source cache] --> GUIDES[parameter-independent guide caches]
+  AI[revisioned AI and sidecars] --> FUSED[one top-level render generator]
+  GUIDES --> FUSED
+  PARAMS[typed parameter block] --> FUSED
+  FUSED --> TONE[pointwise tone and color graph]
+  TONE --> DETAIL[bounded detail and denoise graph]
+  DETAIL --> PORTRAIT[portrait and patch composition graph]
+  PORTRAIT --> FINISH[grain, vignette, encode, packed RGBA8]
+  FINISH --> PREVIEW[manual preview schedule]
+  FINISH --> EXPORT[manual export schedule]
+```
+
+Graph modules contribute `Func` and `Expr` definitions at generator compile time; they are not standalone runtime pipelines. The top-level output remains the only parameter-dependent realization. Guide-cache AOT calls occur only when their owning source or sidecar revision changes.
+
 ### Output Structure
 
 ```text
@@ -287,9 +306,16 @@ src-tauri/
         ai_host.cpp
         warp_cache.cpp
         render.cpp
+        tone_color.cpp
+        graph/
+          common.h
+          detail.h
+          portrait.h
+          composition.h
       schedule/
         preview.h
         export.h
+      upstream-sources.toml
       runtime/
         generated/
       tests/
@@ -332,8 +358,9 @@ Generated object files and private benchmark output live under Cargo build outpu
 3. Move source and ONNX-bound pixel preparation before interactive feature groups so later stages consume one Halide-owned contract.
 4. Establish source, AI, geometry, curve, and warp caches before the fused render accumulates all features.
 5. Add pointwise color and tone before neighborhood and portrait features. Rerun launch-count and latency gates after every feature group.
-6. Add export tiling and fault recovery before removing the old renderer.
-7. Delete wgpu/WGSL and obsolete Rust pixel loops only after an ownership inventory has no unresolved owner.
+6. Before U6 algorithms expand the fused expression, extract stateless graph modules under the same top-level generator and add a structured upstream provenance ledger. Adapt only exact Halide v21 algorithms that survive the one-launch, halo, layout, and resource contracts; keep expensive parameter-independent analysis in revisioned cache generators.
+7. Add export tiling and fault recovery before removing the old renderer.
+8. Delete wgpu/WGSL and obsolete Rust pixel loops only after an ownership inventory has no unresolved owner.
 
 ### System-Wide Impact
 
@@ -357,6 +384,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 | Host AOT scope is incomplete | Rust pixel algorithms remain hidden | Maintain `docs/halide-pixel-ownership.md`, mapping each deterministic pixel loop to its Halide generator, revision key, owning unit, and deletion proof; U7 blocks deletion until every entry is resolved. |
 | Sony-only visual corpus misses vendor behavior | False cross-vendor confidence | Label the gate Sony-only and defer other vendors without claiming support. |
 | Official archive availability changes | Builds become irreproducible | Verify and cache by exact archive SHA; fail closed when the archive differs. |
+| Reference code imports incompatible runtime assumptions or unclear license obligations | JIT/fallback paths return or release provenance becomes ambiguous | Treat `photo-manufactura` as study-only; adapt only exact Halide v21 app code after recording source path, commit, license, source hash, transformation, and owning test in `upstream-sources.toml`. |
 | Device selection chooses an unintended GPU | Invalid benchmark and behavior | Set `HL_GPU_DEVICE`, attest the selected NVIDIA device name, UUID, compute capability, and driver, then allowlist the exact tuple before the worker becomes `Ready`. |
 
 ### Sources and Research
@@ -369,8 +397,13 @@ Generated object files and private benchmark output live under Cargo build outpu
 - Halide v21.0.0 README and generator documentation: https://github.com/halide/Halide/tree/v21.0.0
 - Halide v21 CUDA runtime header: https://github.com/halide/Halide/blob/v21.0.0/src/runtime/HalideRuntimeCuda.h
 - Halide v21 CUDA runtime implementation: https://github.com/halide/Halide/blob/v21.0.0/src/runtime/cuda.cpp
-- Halide local Laplacian reference: https://github.com/halide/Halide/tree/v21.0.0/apps/local_laplacian
-- Halide bilateral grid reference: https://github.com/halide/Halide/tree/v21.0.0/apps/bilateral_grid
+- Halide local Laplacian reference at exact v21 commit: https://github.com/halide/Halide/blob/b629c80de18f1534ec71fddd8b567aa7027a0876/apps/local_laplacian/local_laplacian_generator.cpp; source SHA-256 `595a379eea46ba4862caeb1ff86bc41769c6e53423e1904d00e6ed6947d8edc4`.
+- Halide bilateral grid reference at exact v21 commit: https://github.com/halide/Halide/blob/b629c80de18f1534ec71fddd8b567aa7027a0876/apps/bilateral_grid/bilateral_grid_generator.cpp; source SHA-256 `2911e77dcb65f95f5f5bc616934945a13aae42777b14b0e33fea9304b05849e0`.
+- Halide unsharp reference at exact v21 commit: https://github.com/halide/Halide/blob/b629c80de18f1534ec71fddd8b567aa7027a0876/apps/unsharp/unsharp_generator.cpp; source SHA-256 `324d2ceb70891b12e1c7aa09b19a8dba5b7e866723e543cdcd7ed60c400f562c`.
+- Halide compositing reference at exact v21 commit: https://github.com/halide/Halide/blob/b629c80de18f1534ec71fddd8b567aa7027a0876/apps/compositing/compositing_generator.cpp; source SHA-256 `4997e73ac3cc96c4d9e7b73c106d735c68c76d02d563e08a052bf563e757b8be`.
+- Halide resize reference at exact v21 commit: https://github.com/halide/Halide/blob/b629c80de18f1534ec71fddd8b567aa7027a0876/apps/resize/resize_generator.cpp; source SHA-256 `91a57da4d4d4f514276e3558eba2eb4b1a99f35a2a21ed5a18ebf510fb1a0f71`.
+- The fixed Halide v21 license text has SHA-256 `ae33bdc767ac668fc2e41756471e713b00e3726b7f1c1c3290d51864041f92d2`; every adapted source remains subject to that notice and the per-source provenance ledger.
+- `photo-manufactura` architecture at reviewed commit `73ad62137133dce613476c6640c5c20bf2ef5bd8`: https://github.com/blendezu/photo-manufactura/tree/73ad62137133dce613476c6640c5c20bf2ef5bd8. Its stateless graph organization informed KTD14; its runtime, build, cache, fallback, and data-transfer architecture is explicitly rejected. Its GPL-3.0 license text has SHA-256 `3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986`; no source is copied before PixelMaster adopts a compatible root license.
 
 ## Implementation Units
 
@@ -460,7 +493,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 - `src-tauri/engine/src/bin/halideprotocol.rs`
 - `scripts/verify-halide-protocol.sh`
 
-**Approach:** Define source, typed sidecar, AI-tensor, preview/export render, frame, error, health, and shutdown messages with a fixed versioned 24-byte header plus byte-canonical JSON bounded to 64 KiB. Use a private `SOCK_SEQPACKET` socketpair and sealed `memfd` descriptors according to KTD3. Validate message/FD count, descriptor schema, source/revision/generation, stride alignment, mapping identity, seals, exact size, and checked extent math before read-only mapping. Keep `Engine::render_rgba()` and `Frame` unchanged; the new client remains unselected until the later product cutover. The parent applies absolute 2s startup/cache/shutdown, 250ms preview, and 5s export-tile deadlines, one automatic restart with source-first latest-sidecar replay, terminal second failure, and one explicit retry.
+**Approach:** Define source, typed sidecar, AI-tensor, preview/export render, frame, error, health, and shutdown messages with a fixed versioned 24-byte header plus byte-canonical JSON bounded to 64 KiB. Use a private `SOCK_SEQPACKET` socketpair and sealed `memfd` descriptors according to KTD3. Validate message/FD count, descriptor schema, source/revision/generation, stride alignment, mapping identity, seals, exact size, and checked extent math before read-only mapping. Keep `Engine::render_rgba()` and `Frame` unchanged; the new client remains unselected until the later product cutover. The parent applies absolute 2s startup/cache/shutdown, 250ms preview, and 5s export-tile deadlines, one automatic restart with source-first latest-sidecar replay, terminal second failure, and one explicit retry. Lifecycle state keeps the last accepted/published snapshot separate from the exact pending render: `begin_render` updates only pending, a matching Frame atomically promotes it, a structured rejection clears only the exact matching pending snapshot, the first fault restart preserves pending only for exact resume, and terminal failure clears it before explicit retry.
 
 **Test Scenarios:**
 
@@ -531,7 +564,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 - `src-tauri/pm-ai/src/warp.rs`
 - `src-tauri/engine/tests/halide_sidecar_contract.rs`
 
-**Approach:** Keep point-anchor generation in Rust, then use Halide to generate, validate, and sample the warp field. Upload bounded face, subject, body, local-tone, curve, color-editor, and inpaint sidecars by independent revisions. Replace the WGSL uniform with the typed Halide parameter schema and fixed-capacity sidecar descriptors.
+**Approach:** Keep point-anchor generation in Rust, then use Halide to generate, validate, and sample the warp field. Upload bounded face, subject, body, local-tone, curve, color-editor, and inpaint sidecars by independent revisions. Replace the WGSL uniform with the typed Halide parameter schema and fixed-capacity sidecar descriptors. The canonical persistent render-sidecar set is geometry, face, subject, body, local-tone, curve, color-editor, and inpaint. `AiMask` is a LaMa input auxiliary checked through `AiTransaction.auxiliary_revision`; although its revision remains representable on the wire, it is excluded from adjusted-render parameter/cache equality and cannot become an implicit U5 composition dependency. A nonzero render `ai_revision` must be proven by a live AI artifact or by a replayed canonical AI-domain render sidecar with the same mapping revision; an auxiliary mask never satisfies that check.
 
 **Test Scenarios:**
 
@@ -563,7 +596,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 - `src-tauri/engine/tests/halide_color_contract.rs`
 - `src-tauri/engine/tests/halide_tone_contract.rs`
 
-**Approach:** Design new Halide algorithms for exposure, highlight rolloff, white balance, calibration, adaptive global/local tone, levels, curves, HSL, color editor, grading, saturation, vibrance, and local masked composition. Preserve control names and ranges where practical, but establish new formulas and goldens. Keep all parameter-dependent expressions in the fused render schedule.
+**Approach:** Design new Halide algorithms for exposure, highlight rolloff, white balance, calibration, adaptive global/local tone, levels, curves, HSL, color editor, grading, saturation, vibrance, and local masked composition. Preserve control names and ranges where practical, but establish new formulas and goldens. Keep all parameter-dependent expressions in the fused render schedule. As-shot metadata is identified by the exact `(source_id, source_revision)` pair. Same-ID source replacement acquires `latest_desired -> client -> source_metadata`, completes the worker source transition only after all guards are held, and publishes revisioned metadata plus desired snapshot within that transaction; adjusted parameter resolution occurs under the serialized client guard and fails closed on any identity mismatch. If both automatic attempts for the first source fail, the client retains one exact replay contract while the engine publishes nothing; a successful explicit retry uses the same lock order and atomically initializes the still-absent metadata/desired pair from the exact active replay contract. Explicit retry after an ordinary render fault validates but never overwrites an already published engine source contract.
 
 **Test Scenarios:**
 
@@ -581,14 +614,20 @@ Generated object files and private benchmark output live under Cargo build outpu
 
 **Goal:** Complete the renderer with all remaining deterministic pixel features while preserving one-launch steady-state rendering.
 
-**Requirements:** R1, R4-R8, R12-R15; F2-F4; AE4, AE7; KTD4-KTD9, KTD12.
+**Requirements:** R1, R4-R8, R12-R15; F2-F4; AE4, AE7; KTD4-KTD9, KTD12, KTD14.
 
 **Dependencies:** U5.
 
 **Files:**
 
 - `src-tauri/pm-halide-worker/halide/generator/source_cache.cpp`
-- `src-tauri/pm-halide-worker/halide/generator/render.cpp`
+- `src-tauri/pm-halide-worker/halide/generator/tone_color.cpp`
+- `src-tauri/pm-halide-worker/halide/generator/graph/common.h`
+- `src-tauri/pm-halide-worker/halide/generator/graph/detail.h`
+- `src-tauri/pm-halide-worker/halide/generator/graph/portrait.h`
+- `src-tauri/pm-halide-worker/halide/generator/graph/composition.h`
+- `src-tauri/pm-halide-worker/halide/upstream-sources.toml`
+- `src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp`
 - `src-tauri/pm-halide-worker/halide/schedule/preview.h`
 - `src-tauri/pm-halide-worker/halide/schedule/export.h`
 - `src-tauri/engine/src/halide_params.rs`
@@ -597,7 +636,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 - `src-tauri/engine/tests/halide_composition_contract.rs`
 - `src-tauri/engine/src/bin/halidebench.rs`
 
-**Approach:** Add dehaze analysis/cache, edge-aware texture and clarity, sharpening, luminance and chroma denoise, skin and portrait tools, LaMa patch composition, chromatic correction, grain, vignette, and final RGBA8 conversion. Define each neighborhood support radius and the pipeline maximum halo. Keep grain and geometry in full-image coordinates.
+**Approach:** First preserve the proven U5 expression while extracting color-domain helpers, bounded neighborhood definitions, portrait operations, and final composition into stateless compile-time graph modules. `tone_color.cpp` remains the one top-level generator and owns the single output schedule; module boundaries must not add AOT calls or runtime buffers. Add dehaze analysis/cache and other parameter-independent guides as independently revisioned cache generators. Adapt the exact Halide v21 unsharp, bilateral-grid, local-Laplacian, and compositing math only where it meets the declared support radius and one-launch contract; do not copy their `compute_root` multi-kernel schedules into steady-state rendering. Then add edge-aware texture and clarity, sharpening, luminance and chroma denoise, skin and portrait tools, LaMa patch composition, chromatic correction, grain, vignette, and final RGBA8 conversion. Define each neighborhood support radius and the pipeline maximum halo. Keep grain and geometry in full-image coordinates. Record every adapted upstream source's exact commit, path, license, hash, transformation, and owning tests; do not import `photo-manufactura` code, autoscheduler, JIT, OpenCV, or CPU fallback.
 
 **Test Scenarios:**
 
@@ -608,6 +647,8 @@ Generated object files and private benchmark output live under Cargo build outpu
 5. LaMa composition changes only the user region plus inward feather.
 6. Grain is stable across tiles and does not alias across preview extents.
 7. All features enabled stay within launch-count, latency, memory, and finite-output gates.
+8. Extracting graph modules preserves the accepted U5 synthetic invariants and 24-preset outputs before new U6 effects are enabled.
+9. The upstream provenance gate rejects an unknown commit, mismatched source hash, incompatible license record, post-v21-only API, autoscheduler dependency, or imported runtime driver layer.
 
 **Verification:** Focused tests, benchmark distributions, source-cache accounting, and visual crops prove each feature group and the combined pipeline.
 
@@ -615,7 +656,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 
 **Goal:** Make Halide the only product renderer, prove full-resolution tiled output, and delete every retired renderer owner.
 
-**Requirements:** R1, R7-R10, R12-R15; F1-F4; AE7, AE8; KTD1, KTD8-KTD12.
+**Requirements:** R1, R7-R10, R12-R15; F1-F4; AE7, AE8; KTD1, KTD8-KTD12, KTD14.
 
 **Dependencies:** U6.
 
@@ -639,7 +680,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 - `scripts/verify-release.sh`
 - `src-tauri/engine/tests/halide_export_contract.rs`
 
-**Approach:** Implement full-image-coordinate tile planning, halo overlap, atomic frame/export publication, and final JPEG flow. Switch `Engine` to the Halide client, remove the development selector, delete wgpu pipelines and WGSL shaders, remove obsolete Rust pixel loops, and remove wgpu/pollster dependencies. Preserve the frontend IPC and project-control vocabulary. Close every checked-in pixel-ownership entry before deleting its old owner.
+**Approach:** Implement full-image-coordinate tile planning, halo overlap, atomic frame/export publication, and final JPEG flow. Adapt the exact Halide v21 resize center-coordinate, normalized-kernel, and strict-float rules where they improve export scaling, while preserving PixelMaster's fixed packed RGBA8 and tile-origin contract rather than importing the app driver. Switch `Engine` to the Halide client, remove the development selector, delete wgpu pipelines and WGSL shaders, remove obsolete Rust pixel loops, and remove wgpu/pollster dependencies. Preserve the frontend IPC and project-control vocabulary. Close every checked-in pixel-ownership entry before deleting its old owner.
 
 **Test Scenarios:**
 
@@ -659,7 +700,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 
 **Goal:** Qualify the Halide-only product path under faults, long sessions, private Sony inputs, and release packaging constraints.
 
-**Requirements:** R9-R15; F1-F5; AE3-AE8; KTD1-KTD3, KTD5, KTD10, KTD12, KTD13.
+**Requirements:** R9-R15; F1-F5; AE3-AE8; KTD1-KTD3, KTD5, KTD10, KTD12-KTD14.
 
 **Dependencies:** U7.
 
@@ -677,7 +718,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 - `src/hooks/useRenderLoop.ts`
 - `src/styles.css`
 
-**Approach:** Exercise crash, timeout, malformed IPC, stale generation, open/close, source replacement, and one-restart behavior. Run the complete Sony-only visual matrix and performance/memory matrix. Package the worker, AOT manifest, minimal runtime, and MIT notice. Use the existing photo-loading surface during `Starting`; freeze the last valid frame during `Restarting`; disable export until replay; and show compact Chinese `Unavailable`, reason, and `重试渲染器` controls without adding an i18n framework.
+**Approach:** Exercise crash, timeout, malformed IPC, stale generation, open/close, source replacement, and one-restart behavior. Run the complete Sony-only visual matrix and performance/memory matrix. Package the worker, AOT manifest, minimal runtime, Halide MIT notice, and all notices required by recorded adapted upstream sources; do not package generators, RunGen, autoschedulers, app drivers, JIT, LLVM, or extra runtime targets. Use the existing photo-loading surface during `Starting`; freeze the last valid frame during `Restarting`; disable export until replay; and show compact Chinese `Unavailable`, reason, and `重试渲染器` controls without adding an i18n framework.
 
 **Test Scenarios:**
 

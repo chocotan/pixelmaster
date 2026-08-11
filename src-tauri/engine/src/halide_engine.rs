@@ -1,15 +1,29 @@
-use crate::HalideClient;
-use anyhow::{bail, Result};
+use crate::{HalideClient, HalideParameterSnapshot};
+use anyhow::{bail, Context, Result};
 use pm_render_contract::{
     RendererState, RevisionSnapshot, SealedMemfd, SidecarKind, SourceEncoding, SourceMetadata,
     WireWorkerState,
 };
 use std::path::Path;
+#[cfg(debug_assertions)]
+use std::sync::{Arc, Barrier};
 use std::sync::{Mutex, MutexGuard};
+
+#[derive(Clone, Copy, Debug)]
+struct RevisionedSourceMetadata {
+    source_id: u64,
+    source_revision: u64,
+    metadata: SourceMetadata,
+}
 
 pub struct HalideEngine {
     client: Mutex<HalideClient>,
     latest_desired: Mutex<Option<RevisionSnapshot>>,
+    source_metadata: Mutex<Option<RevisionedSourceMetadata>>,
+    #[cfg(debug_assertions)]
+    source_publication_barrier: Mutex<Option<Arc<Barrier>>>,
+    #[cfg(debug_assertions)]
+    parameter_resolution_barrier: Mutex<Option<Arc<Barrier>>>,
 }
 
 impl HalideEngine {
@@ -17,7 +31,32 @@ impl HalideEngine {
         Ok(Self {
             client: Mutex::new(HalideClient::spawn(worker_path)?),
             latest_desired: Mutex::new(None),
+            source_metadata: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            source_publication_barrier: Mutex::new(None),
+            #[cfg(debug_assertions)]
+            parameter_resolution_barrier: Mutex::new(None),
         })
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_source_publication_barrier(&self, barrier: Arc<Barrier>) -> Result<()> {
+        *self
+            .source_publication_barrier
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Halide source-publication barrier lock is poisoned"))? =
+            Some(barrier);
+        Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn set_parameter_resolution_barrier(&self, barrier: Arc<Barrier>) -> Result<()> {
+        *self.parameter_resolution_barrier.lock().map_err(|_| {
+            anyhow::anyhow!("Halide parameter-resolution barrier lock is poisoned")
+        })? = Some(barrier);
+        Ok(())
     }
 
     pub fn state(&self) -> Result<RendererState> {
@@ -52,9 +91,23 @@ impl HalideEngine {
         encoding: SourceEncoding,
         metadata: SourceMetadata,
     ) -> Result<()> {
-        self.client()?
-            .load_source(mapping, snapshot, encoding, metadata)?;
-        *self.desired_snapshot()? = Some(snapshot);
+        #[cfg(debug_assertions)]
+        let publication_barrier = self.take_source_publication_barrier()?;
+        let mut desired = self.desired_snapshot()?;
+        let mut client = self.client()?;
+        let mut source_metadata = self.source_metadata()?;
+        client.load_source(mapping, snapshot, encoding, metadata)?;
+        #[cfg(debug_assertions)]
+        if let Some(barrier) = publication_barrier {
+            barrier.wait();
+            barrier.wait();
+        }
+        *source_metadata = Some(RevisionedSourceMetadata {
+            source_id: snapshot.source_id,
+            source_revision: snapshot.source_revision,
+            metadata,
+        });
+        *desired = Some(snapshot);
         Ok(())
     }
 
@@ -148,6 +201,21 @@ impl HalideEngine {
         self.request_latest(snapshot, |client| client.request_frame(snapshot, extent))
     }
 
+    pub fn request_adjusted_frame(
+        &self,
+        snapshot: RevisionSnapshot,
+        extent: pm_render_contract::RenderExtent,
+        parameters: HalideParameterSnapshot,
+    ) -> Result<pm_render_contract::ReadOnlyMapping> {
+        validate_parameter_snapshot(snapshot, &parameters)?;
+        self.request_latest(snapshot, |client| {
+            let block = self.render_parameters_for_source(snapshot, parameters)?;
+            #[cfg(debug_assertions)]
+            self.await_parameter_resolution_barrier()?;
+            client.request_adjusted_frame(snapshot, extent, block)
+        })
+    }
+
     pub fn request_export_tile(
         &self,
         snapshot: RevisionSnapshot,
@@ -168,6 +236,21 @@ impl HalideEngine {
         })
     }
 
+    pub fn request_adjusted_export_region(
+        &self,
+        snapshot: RevisionSnapshot,
+        region: pm_render_contract::RenderRegion,
+        parameters: HalideParameterSnapshot,
+    ) -> Result<pm_render_contract::ReadOnlyMapping> {
+        validate_parameter_snapshot(snapshot, &parameters)?;
+        self.request_latest(snapshot, |client| {
+            let block = self.render_parameters_for_source(snapshot, parameters)?;
+            #[cfg(debug_assertions)]
+            self.await_parameter_resolution_barrier()?;
+            client.request_adjusted_export_region(snapshot, region, block)
+        })
+    }
+
     pub fn health(&self) -> Result<(WireWorkerState, Option<u64>)> {
         self.client()?.health()
     }
@@ -177,7 +260,39 @@ impl HalideEngine {
     }
 
     pub fn explicit_retry(&self) -> Result<()> {
-        self.client()?.explicit_retry()
+        let mut desired = self.desired_snapshot()?;
+        let mut client = self.client()?;
+        let mut source_metadata = self.source_metadata()?;
+        let (active, replay_metadata) = client
+            .active_source_metadata_contract()
+            .context("explicit Halide retry requires an exact replayable source contract")?;
+        let publish_initial_contract = match (*desired, *source_metadata) {
+            (None, None) => true,
+            (Some(desired), Some(source)) => {
+                if desired.source_id != active.source_id
+                    || desired.source_revision != active.source_revision
+                    || desired.source_analysis_revision != active.source_analysis_revision
+                    || source.source_id != active.source_id
+                    || source.source_revision != active.source_revision
+                    || source.metadata != replay_metadata
+                {
+                    bail!("explicit Halide retry source contracts do not exactly match");
+                }
+                false
+            }
+            _ => bail!("explicit Halide retry found a partially published source contract"),
+        };
+
+        client.explicit_retry()?;
+        if publish_initial_contract {
+            *source_metadata = Some(RevisionedSourceMetadata {
+                source_id: active.source_id,
+                source_revision: active.source_revision,
+                metadata: replay_metadata,
+            });
+            *desired = Some(active);
+        }
+        Ok(())
     }
 
     fn request_latest<F>(
@@ -213,6 +328,58 @@ impl HalideEngine {
         Ok(())
     }
 
+    fn render_parameters_for_source(
+        &self,
+        snapshot: RevisionSnapshot,
+        mut parameters: HalideParameterSnapshot,
+    ) -> Result<pm_render_contract::RenderParameterBlock> {
+        let source = (*self.source_metadata()?)
+            .context("Halide adjusted rendering requires an active source metadata contract")?;
+        if source.source_id != snapshot.source_id
+            || source.source_revision != snapshot.source_revision
+        {
+            bail!("Halide source metadata does not exactly match the render revision snapshot");
+        }
+        if parameters.params.kelvin == 0.0 {
+            if let (Some(kelvin), Some(tint)) =
+                (source.metadata.as_shot_kelvin, source.metadata.as_shot_tint)
+            {
+                parameters.params.kelvin = kelvin;
+                parameters.params.tint = (tint + parameters.params.tint).clamp(-100.0, 100.0);
+            }
+        }
+        Ok(parameters.render_parameters())
+    }
+
+    #[cfg(debug_assertions)]
+    fn take_source_publication_barrier(&self) -> Result<Option<Arc<Barrier>>> {
+        Ok(self
+            .source_publication_barrier
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Halide source-publication barrier lock is poisoned"))?
+            .take())
+    }
+
+    #[cfg(debug_assertions)]
+    fn await_parameter_resolution_barrier(&self) -> Result<()> {
+        let barrier = self
+            .parameter_resolution_barrier
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Halide parameter-resolution barrier lock is poisoned"))?
+            .take();
+        if let Some(barrier) = barrier {
+            barrier.wait();
+            barrier.wait();
+        }
+        Ok(())
+    }
+
+    fn source_metadata(&self) -> Result<MutexGuard<'_, Option<RevisionedSourceMetadata>>> {
+        self.source_metadata
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Halide source-metadata lock is poisoned"))
+    }
+
     fn desired_snapshot(&self) -> Result<MutexGuard<'_, Option<RevisionSnapshot>>> {
         self.latest_desired
             .lock()
@@ -224,4 +391,23 @@ impl HalideEngine {
             .lock()
             .map_err(|_| anyhow::anyhow!("Halide worker client lock is poisoned"))
     }
+}
+
+fn validate_parameter_snapshot(
+    snapshot: RevisionSnapshot,
+    parameters: &crate::HalideParameterSnapshot,
+) -> Result<()> {
+    if parameters.schema_revision != crate::HALIDE_PARAMETER_SCHEMA_REVISION
+        || parameters.params_revision != snapshot.params_revision
+        || !parameters
+            .sidecar_revisions()
+            .render_sidecars_match(snapshot.sidecars)
+        || parameters
+            .sidecars()
+            .any(|sidecar| sidecar.mapping.source_id != snapshot.source_id)
+    {
+        bail!("Halide parameter snapshot does not exactly match the render revision snapshot");
+    }
+    parameters.render_parameters().validate()?;
+    Ok(())
 }

@@ -22,8 +22,124 @@ pub const MAX_PROTOCOL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
-pub const RENDER_SCHEMA_REVISION: u64 = 2;
-pub const AOT_PIPELINE_REVISION: u64 = 2;
+pub const RENDER_SCHEMA_REVISION: u64 = 3;
+pub const AOT_PIPELINE_REVISION: u64 = 3;
+pub const RENDER_PARAMETER_FLOATS: usize = 160;
+
+pub mod render_parameter_index {
+    pub const EXPOSURE: usize = 0;
+    pub const CONTRAST: usize = 1;
+    pub const HIGHLIGHTS: usize = 2;
+    pub const SHADOWS: usize = 3;
+    pub const WHITES: usize = 4;
+    pub const BLACKS: usize = 5;
+    pub const KELVIN: usize = 6;
+    pub const TEMPERATURE: usize = 7;
+    pub const TINT: usize = 8;
+    pub const LEVELS_IN_BLACK: usize = 9;
+    pub const LEVELS_IN_WHITE: usize = 10;
+    pub const LEVELS_GAMMA: usize = 11;
+    pub const LEVELS_OUT_BLACK: usize = 12;
+    pub const LEVELS_OUT_WHITE: usize = 13;
+    pub const BRIGHTNESS: usize = 14;
+    pub const SATURATION: usize = 15;
+    pub const VIBRANCE: usize = 16;
+    pub const APPLY_CURVE: usize = 17;
+    pub const LOCAL_MASK: usize = 18;
+    pub const LOCAL_EXPOSURE: usize = 19;
+    pub const LOCAL_CONTRAST: usize = 20;
+    pub const LOCAL_HIGHLIGHTS: usize = 21;
+    pub const LOCAL_SHADOWS: usize = 22;
+    pub const LOCAL_WHITES: usize = 23;
+    pub const LOCAL_BLACKS: usize = 24;
+    pub const LOCAL_BRIGHTNESS: usize = 25;
+    pub const LOCAL_VIBRANCE: usize = 26;
+    pub const LOCAL_SATURATION: usize = 27;
+    pub const GRADING_BASE: usize = 28;
+    pub const CALIBRATION_BASE: usize = 39;
+    pub const HSL_BASE: usize = 45;
+    pub const COLOR_EDITOR_BASE: usize = 69;
+    pub const COLOR_EDITOR_SHOW_MASK: usize = 117;
+    pub const RGB_LEVELS_BASE: usize = 118;
+    pub const CALIBRATION_MATRIX_BASE: usize = 133;
+    pub const CALIBRATION_MATRIX_ENABLED: usize = 142;
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RenderParameterBlock {
+    pub lanes: [[f32; 4]; 32],
+    pub tail: [[f32; 4]; 8],
+}
+
+impl Default for RenderParameterBlock {
+    fn default() -> Self {
+        use render_parameter_index as index;
+        let mut block = Self {
+            lanes: [[0.0; 4]; 32],
+            tail: [[0.0; 4]; 8],
+        };
+        block.set(index::LEVELS_IN_WHITE, 1.0);
+        block.set(index::LEVELS_GAMMA, 1.0);
+        block.set(index::LEVELS_OUT_WHITE, 1.0);
+        block.set(index::APPLY_CURVE, 1.0);
+        block.set(index::GRADING_BASE, 220.0);
+        block.set(index::GRADING_BASE + 6, 40.0);
+        block.set(index::GRADING_BASE + 9, 50.0);
+        for channel in 0..3 {
+            let base = index::RGB_LEVELS_BASE + channel * 5;
+            block.set(base + 1, 1.0);
+            block.set(base + 2, 1.0);
+            block.set(base + 4, 1.0);
+        }
+        block
+    }
+}
+
+impl RenderParameterBlock {
+    pub fn get(&self, index: usize) -> f32 {
+        assert!(index < RENDER_PARAMETER_FLOATS);
+        if index < 128 {
+            self.lanes[index / 4][index % 4]
+        } else {
+            let tail = index - 128;
+            self.tail[tail / 4][tail % 4]
+        }
+    }
+
+    pub fn set(&mut self, index: usize, value: f32) {
+        assert!(index < RENDER_PARAMETER_FLOATS);
+        if index < 128 {
+            self.lanes[index / 4][index % 4] = value;
+        } else {
+            let tail = index - 128;
+            self.tail[tail / 4][tail % 4] = value;
+        }
+    }
+
+    pub fn as_flat_vec(&self) -> Vec<f32> {
+        self.lanes
+            .iter()
+            .chain(self.tail.iter())
+            .flat_map(|lane| lane.iter().copied())
+            .collect()
+    }
+
+    pub fn validate(&self) -> ProtocolResult<()> {
+        if self
+            .lanes
+            .iter()
+            .chain(self.tail.iter())
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(ProtocolError::InvalidPacket(
+                "render parameter block contains a non-finite value".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -53,6 +169,12 @@ impl SidecarRevisions {
             SidecarKind::Inpaint => self.inpaint,
             SidecarKind::SourceAnalysis | SidecarKind::TensorInput | SidecarKind::TensorOutput => 0,
         }
+    }
+
+    pub fn render_sidecars_match(self, other: Self) -> bool {
+        SidecarKind::RENDER_SIDECARS
+            .into_iter()
+            .all(|kind| self.get(kind) == other.get(kind))
     }
 
     pub const fn max_curve_revision(self) -> u64 {
@@ -197,6 +319,17 @@ impl std::fmt::Display for SidecarDescriptorError {
 impl std::error::Error for SidecarDescriptorError {}
 
 impl SidecarKind {
+    pub const RENDER_SIDECARS: [Self; crate::MAX_RENDER_SIDECARS] = [
+        Self::Geometry,
+        Self::FaceMask,
+        Self::SubjectMask,
+        Self::BodyMask,
+        Self::LocalTone,
+        Self::Curve,
+        Self::ColorEditor,
+        Self::Inpaint,
+    ];
+
     pub const fn revision_domain(self) -> RevisionDomain {
         match self {
             Self::SourceAnalysis => RevisionDomain::SourceAnalysis,
@@ -432,6 +565,12 @@ pub enum Message {
         region: RenderRegion,
         purpose: RenderPurpose,
     },
+    RenderAdjusted {
+        snapshot: RevisionSnapshot,
+        region: RenderRegion,
+        purpose: RenderPurpose,
+        parameters: Box<RenderParameterBlock>,
+    },
     Frame {
         snapshot: RevisionSnapshot,
         descriptor: MappingDescriptor,
@@ -528,6 +667,25 @@ impl Message {
                 purpose,
             } => {
                 snapshot.validate()?;
+                region
+                    .validate()
+                    .map_err(|error| ProtocolError::InvalidPacket(error.to_string()))?;
+                if *purpose == RenderPurpose::Preview
+                    && (*region != RenderRegion::preview(region.extent) || region.halo != 0)
+                {
+                    return Err(ProtocolError::InvalidPacket(
+                        "preview renders must use one zero-origin, zero-halo canvas".into(),
+                    ));
+                }
+            }
+            Self::RenderAdjusted {
+                snapshot,
+                region,
+                purpose,
+                parameters,
+            } => {
+                snapshot.validate()?;
+                parameters.validate()?;
                 region
                     .validate()
                     .map_err(|error| ProtocolError::InvalidPacket(error.to_string()))?;
@@ -832,7 +990,7 @@ mod tests {
         let payload = br#"{"type":"health-check"}"#;
         assert_eq!(payload.len(), 23);
         let mut golden = vec![
-            80, 77, 82, 50, 2, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            80, 77, 82, 50, 3, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
         golden.extend_from_slice(payload);
         assert_eq!(packet(CONTRACT_VERSION as u16, payload, 0), golden);
