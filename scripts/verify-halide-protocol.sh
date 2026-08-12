@@ -66,6 +66,7 @@ if ! cargo test --manifest-path "$CARGO_MANIFEST" \
 fi
 if ! PM_HALIDE_AOT_BUILD_DIR="$AOT_BUILD_DIR" cargo test --manifest-path "$CARGO_MANIFEST" \
   -p pm-halide-worker --features halide-aot \
+  -- --test-threads=1 \
   >>"$TEST_LOG" 2>&1; then
   tail -100 "$TEST_LOG" >&2
   exit 1
@@ -93,7 +94,9 @@ worker_identity="$($TARGET_DIR/pm-halide-worker aot-build-identity)"
 aot_manifest_digest="$(sha256sum "$AOT_BUILD_DIR/aot-build-manifest.txt" | awk '{print $1}')"
 linked_archive_digest="$(sha256sum "$AOT_BUILD_DIR/cmake/libpm_halide_u1.a" | awk '{print $1}')"
 jq -e --arg manifest "$aot_manifest_digest" --arg archive "$linked_archive_digest" '
-  .schema_version == 2 and
+  .schema_version == 3 and
+  .backend == "cuda" and
+  .target_request == "host-cuda-cuda_capability_86" and
   .deterministic_manifest_sha256 == $manifest and
   .artifacts.linked_archive_sha256 == $archive
 ' <<<"$worker_identity" >/dev/null

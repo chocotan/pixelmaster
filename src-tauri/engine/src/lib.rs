@@ -7,6 +7,7 @@
 
 use anyhow::Result;
 
+pub mod backend_selection;
 pub mod decode;
 pub mod halide_client;
 pub mod halide_engine;
@@ -14,6 +15,7 @@ pub mod halide_params;
 pub mod product_halide;
 pub mod raw;
 
+pub use backend_selection::{HalideBackend, PinnedWorkerExecutable, ResolvedHalideWorker};
 pub use halide_client::{
     HalideAiArtifact, HalideAiArtifactPayload, HalideAiRetryRequired, HalideClient,
     PreparedAiInput, ShutdownOutcome,

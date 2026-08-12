@@ -73,7 +73,7 @@ public:
                           TailStrategy::GuardWithIf).unroll(c);
             sums.compute_at(warp, xi);
         } else {
-            warp.vectorize(x, 8).parallel(y).unroll(c);
+            warp.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
         }
     }
 };

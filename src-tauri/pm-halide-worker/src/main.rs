@@ -17,7 +17,8 @@ fn main() {
 }
 
 fn run() -> Result<()> {
-    if env::var_os("HL_GPU_DEVICE").is_none() {
+    let backend = option_env!("PM_HALIDE_BACKEND").unwrap_or("stub");
+    if backend != "cpu" && backend != "stub" && env::var_os("HL_GPU_DEVICE").is_none() {
         env::set_var("HL_GPU_DEVICE", "0");
     }
     let arguments: Vec<String> = env::args().skip(1).collect();
@@ -210,7 +211,9 @@ fn aot_build_identity() -> Result<()> {
     println!(
         "{}",
         serde_json::json!({
-            "schema_version": 2,
+            "schema_version": 3,
+            "backend": env!("PM_HALIDE_BACKEND"),
+            "target_request": env!("PM_HALIDE_TARGET"),
             "aot_build_dir": env!("PM_HALIDE_AOT_BUILD_DIR"),
             "deterministic_manifest_sha256": env!("PM_HALIDE_AOT_MANIFEST_SHA256"),
             "artifacts": {

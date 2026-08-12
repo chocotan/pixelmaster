@@ -128,12 +128,15 @@ public:
 
         if (get_target().has_gpu_feature()) {
             Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
-            output.compute_root().gpu_tile(x, y, xo, yo, xi, yi, 16, 16);
+            output.compute_root().gpu_tile(x, y, xo, yo, xi, yi, 16, 16,
+                                           TailStrategy::GuardWithIf);
             neighborhood.compute_at(output, xi);
             branch_sum.compute_at(output, xi);
             filtered.compute_at(output, xi).unroll(c);
         } else {
-            output.compute_root().vectorize(x, 16).parallel(y);
+            output.compute_root()
+                .vectorize(x, 16, TailStrategy::GuardWithIf)
+                .parallel(y);
         }
     }
 };

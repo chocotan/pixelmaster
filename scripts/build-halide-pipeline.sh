@@ -5,12 +5,17 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 manifest="$repo_root/src-tauri/pm-halide-worker/halide/aot-manifest.toml"
 source_dir="$repo_root/src-tauri/pm-halide-worker/halide"
 out_dir="/tmp/pixelmaster-halide-u1"
+verify_inputs_only=false
 
 while (( $# > 0 )); do
   case "$1" in
     --out)
       out_dir="${2:?missing value after --out}"
       shift 2
+      ;;
+    --verify-inputs-only)
+      verify_inputs_only=true
+      shift
       ;;
     *)
       echo "unknown argument: $1" >&2
@@ -122,6 +127,10 @@ probe_generated_shared_memory() {
 
 mkdir -p "$out_dir"
 out_dir="$(realpath "$out_dir")"
+# Never let a failed rebuild leave a previous manifest/archive looking current.
+rm -f "$out_dir/aot-build-manifest.txt" "$out_dir/aot-build-attestation.txt" \
+  "$out_dir/Halide-LICENSE.txt" "$out_dir/canonical-generator-build.log"
+rm -rf "$out_dir/cmake" "$out_dir/generator-budget" "$out_dir/shared-memory-probe"
 
 if [[ -n "${PM_HALIDE_ARCHIVE:-}" ]]; then
   archive="$(realpath "$PM_HALIDE_ARCHIVE")"
@@ -185,6 +194,11 @@ if [[ -n "${PM_HALIDE_SOURCE_ROOT:-}" ]]; then
   provenance_source_tree_verified=true
 fi
 python3 "$repo_root/scripts/verify-halide-upstream-sources.py" "${provenance_args[@]}"
+
+if [[ "$verify_inputs_only" == true ]]; then
+  printf 'Halide build inputs verified: backend source graph and official toolchain\n'
+  exit 0
+fi
 
 max_generator_rss="$(budget_value max_generator_rss_bytes)"
 max_generator_seconds="$(budget_value max_generator_seconds)"
@@ -695,6 +709,7 @@ done
 cp "$halide_root/share/doc/Halide/LICENSE.txt" "$out_dir/Halide-LICENSE.txt"
 cat >"$out_dir/aot-build-manifest.txt" <<EOF
 schema_version=6
+backend=cuda
 halide_version=$(manifest_value halide_version)
 source_commit=$(manifest_value source_commit)
 archive_sha256=$(manifest_value archive_sha256)

@@ -5,11 +5,14 @@
 //! or the adjacent debug worker used by feature-on crates.
 
 use pm_engine::{
-    AdjustParams, DecodedImage, ExifInfo, PRODUCT_EXPORT_TILE_EDGE, ProductHalideEngine,
-    SourceEncoding,
+    AdjustParams, DecodedImage, ExifInfo, ProductHalideEngine, SourceEncoding,
+    PRODUCT_EXPORT_TILE_EDGE,
 };
 use pm_render_contract::{MAX_PREVIEW_PIXELS, MAX_SOURCE_PIXELS};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 fn worker_path() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PM_HALIDE_WORKER") {
@@ -111,16 +114,82 @@ fn product_halide_loads_sidecars_and_renders_adjusted_preview() {
         .read_source_roi_rgb8(8, 6, 4, 3)
         .expect("product ROI readback must succeed");
     assert_eq!(roi.dimensions(), (4, 3));
-    assert!(
-        roi.pixels()
-            .any(|pixel| pixel[0] > 0 || pixel[1] > 0 || pixel[2] > 0)
-    );
+    assert!(roi
+        .pixels()
+        .any(|pixel| pixel[0] > 0 || pixel[1] > 0 || pixel[2] > 0));
     assert!(engine.mip_count() >= 1);
     engine
         .set_curve(pm_engine::CurvePreset::SCurve)
         .expect("product curve preset");
     let points = engine.get_curve_points(0);
     assert!(points.len() >= 2);
+}
+
+#[test]
+fn product_restart_uses_the_sealed_worker_after_path_replacement() {
+    let Some(worker) = worker_path() else {
+        eprintln!("skipping sealed product worker smoke: worker binary not found");
+        return;
+    };
+    let root = std::env::temp_dir().join(format!(
+        "pixelmaster-product-worker-pin-{}-{}",
+        std::process::id(),
+        TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let candidate = root.join("pm-halide-worker");
+    std::fs::copy(&worker, &candidate).unwrap();
+    std::fs::set_permissions(
+        &candidate,
+        std::fs::metadata(&worker).unwrap().permissions(),
+    )
+    .unwrap();
+
+    let engine = ProductHalideEngine::spawn(&candidate).expect("spawn sealed product worker");
+    let source = synthetic_source(16, 12);
+    engine
+        .load_source(&source)
+        .expect("load pinned-worker source");
+    let first_pid = engine.worker_pid().expect("pinned worker PID");
+
+    let replacement = root.join("replacement");
+    std::fs::write(&replacement, b"not the attested worker\n").unwrap();
+    std::fs::rename(&replacement, &candidate).unwrap();
+    unsafe {
+        libc::kill(first_pid as libc::pid_t, libc::SIGKILL);
+    }
+
+    let frame = engine
+        .render_rgba(16, 12, &AdjustParams::default())
+        .expect("sealed worker restart must ignore the replaced pathname");
+    assert_eq!(frame.rgba.len(), 16 * 12 * 4);
+    assert_ne!(engine.worker_pid().unwrap(), first_pid);
+    drop(engine);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn product_halide_handles_cpu_vector_tail_widths() {
+    let Some(worker) = worker_path() else {
+        eprintln!("skipping product halide tail smoke: worker binary not found");
+        return;
+    };
+    for width in [2, 7, 63, 65] {
+        let engine = ProductHalideEngine::spawn(&worker).expect("spawn product halide engine");
+        let source = synthetic_source(width, 5);
+        engine.load_source(&source).expect("tail source load");
+        let mut params = AdjustParams::default();
+        params.exposure = 0.15;
+        params.contrast = 12.0;
+        let preview = engine
+            .render_rgba(width, 5, &params)
+            .expect("tail preview render");
+        let export = engine.export_rgba(&params).expect("tail export render");
+        assert_eq!(preview.rgba.len(), (width * 5 * 4) as usize);
+        assert_eq!(export.rgba.len(), preview.rgba.len());
+        assert!(preview.rgba.iter().any(|byte| *byte != 0));
+        assert!(export.rgba.iter().any(|byte| *byte != 0));
+    }
 }
 
 #[test]

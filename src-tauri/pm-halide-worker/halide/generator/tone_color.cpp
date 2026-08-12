@@ -666,7 +666,7 @@ public:
       finish_controls.compute_at(frame, xi).bound(c, 0, 2).unroll(c);
       composed_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
     } else {
-      frame.vectorize(x, 8).parallel(y);
+      frame.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
       sampled.compute_at(frame, y).bound(c, 0, 4).vectorize(x, 8).unroll(c);
       inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
       repair_coverage.compute_at(frame, y).vectorize(x, 8);

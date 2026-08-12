@@ -4,14 +4,16 @@
 //! sealed Halide worker. The retired wgpu/WGSL path has been deleted.
 
 use crate::{
-    linear_to_srgb, AdjustParams, CurvePreset, DecodedImage, Frame, HalideEngine,
-    HalideParameterSnapshot, SourceEncoding,
+    backend_selection::{resolve_explicit_worker, resolve_product_worker},
+    linear_to_srgb, AdjustParams, CurvePreset, DecodedImage, Frame, HalideBackend, HalideEngine,
+    HalideParameterSnapshot, ResolvedHalideWorker, SourceEncoding,
 };
 use anyhow::{bail, Context, Result};
 use pm_render_contract::{
-    build_inpaint_bundle, ElementType, MappingDescriptor, MappingRole, RenderExtent, RenderRegion,
-    RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions, AOT_PIPELINE_REVISION,
-    MAX_PREVIEW_HEIGHT, MAX_PREVIEW_PIXELS, MAX_PREVIEW_WIDTH, RENDER_SCHEMA_REVISION,
+    build_inpaint_bundle, ElementType, GpuIdentity, MappingDescriptor, MappingRole, RenderExtent,
+    RenderRegion, RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions,
+    AOT_PIPELINE_REVISION, MAX_PREVIEW_HEIGHT, MAX_PREVIEW_PIXELS, MAX_PREVIEW_WIDTH,
+    RENDER_SCHEMA_REVISION,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -57,6 +59,8 @@ struct PendingSource {
 /// Product Halide owner for preview/export after U7.
 pub struct ProductHalideEngine {
     engine: HalideEngine,
+    backend: HalideBackend,
+    backend_identity: GpuIdentity,
     source_transition: RwLock<()>,
     render_transaction: Mutex<()>,
     source: Mutex<Option<ActiveSource>>,
@@ -83,8 +87,30 @@ pub struct ProductHalideEngine {
 
 impl ProductHalideEngine {
     pub fn spawn(worker_path: impl AsRef<Path>) -> Result<Self> {
+        Self::spawn_resolved(resolve_explicit_worker(worker_path.as_ref(), None)?)
+    }
+
+    pub fn spawn_with_backend(
+        worker_path: impl AsRef<Path>,
+        backend: HalideBackend,
+    ) -> Result<Self> {
+        Self::spawn_resolved(resolve_explicit_worker(
+            worker_path.as_ref(),
+            Some(backend),
+        )?)
+    }
+
+    pub fn spawn_resolved(worker: ResolvedHalideWorker) -> Result<Self> {
+        let ResolvedHalideWorker {
+            backend,
+            identity,
+            executable,
+            ..
+        } = worker;
         Ok(Self {
-            engine: HalideEngine::spawn(worker_path)?,
+            engine: HalideEngine::spawn_pinned(executable)?,
+            backend,
+            backend_identity: identity,
             source_transition: RwLock::new(()),
             render_transaction: Mutex::new(()),
             source: Mutex::new(None),
@@ -110,32 +136,20 @@ impl ProductHalideEngine {
         })
     }
 
+    pub fn resolve_worker() -> Result<ResolvedHalideWorker> {
+        resolve_product_worker()
+    }
+
     pub fn resolve_worker_path() -> Result<PathBuf> {
-        if let Some(path) = std::env::var_os("PM_HALIDE_WORKER") {
-            let path = PathBuf::from(path);
-            if path.is_file() {
-                return Ok(path);
-            }
-            bail!(
-                "PM_HALIDE_WORKER is missing or not a file: {}",
-                path.display()
-            );
-        }
-        let exe = std::env::current_exe().context("resolve current executable path")?;
-        let candidates = [
-            exe.parent().map(|parent| parent.join("pm-halide-worker")),
-            exe.parent()
-                .and_then(|parent| parent.parent())
-                .map(|parent| parent.join("pm-halide-worker")),
-            Some(PathBuf::from("src-tauri/target/release/pm-halide-worker")),
-            Some(PathBuf::from("target/release/pm-halide-worker")),
-        ];
-        for candidate in candidates.into_iter().flatten() {
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-        bail!("pm-halide-worker binary was not found; set PM_HALIDE_WORKER")
+        Ok(Self::resolve_worker()?.path)
+    }
+
+    pub const fn backend(&self) -> HalideBackend {
+        self.backend
+    }
+
+    pub fn backend_identity(&self) -> &GpuIdentity {
+        &self.backend_identity
     }
 
     pub fn load_source(&self, decoded: &DecodedImage) -> Result<()> {

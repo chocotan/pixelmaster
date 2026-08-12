@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, anyhow, bail};
+use crate::backend_selection::PinnedWorkerExecutable;
+use anyhow::{anyhow, bail, Context, Result};
 use pm_render_contract::{
     AiArtifactDescriptor, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ErrorCode,
     FailureAction, Lifecycle, Message, Packet, ProtocolError, ProtocolSocket, ReadOnlyMapping,
@@ -124,6 +125,7 @@ impl std::error::Error for HalideAiRetryRequired {}
 
 pub struct HalideClient {
     worker_path: PathBuf,
+    pinned_worker: Option<PinnedWorkerExecutable>,
     socket: ProtocolSocket,
     child: Child,
     next_request_id: u64,
@@ -137,10 +139,28 @@ pub struct HalideClient {
 
 impl HalideClient {
     pub fn spawn(worker_path: impl AsRef<Path>) -> Result<Self> {
-        let worker_path = worker_path.as_ref().to_path_buf();
+        let worker_path = worker_path.as_ref().canonicalize().with_context(|| {
+            format!(
+                "canonicalize Halide worker {}",
+                worker_path.as_ref().display()
+            )
+        })?;
+        Self::spawn_with_source(worker_path, None)
+    }
+
+    pub(crate) fn spawn_pinned(executable: PinnedWorkerExecutable) -> Result<Self> {
+        let execution_path = executable.execution_path();
+        Self::spawn_with_source(execution_path, Some(executable))
+    }
+
+    fn spawn_with_source(
+        worker_path: PathBuf,
+        pinned_worker: Option<PinnedWorkerExecutable>,
+    ) -> Result<Self> {
         let (socket, child) = spawn_transport(&worker_path)?;
         let mut client = Self {
             worker_path,
+            pinned_worker,
             socket,
             child,
             next_request_id: 1,
@@ -156,6 +176,17 @@ impl HalideClient {
             bail!("new Halide worker returned an invalid initial health state");
         }
         Ok(client)
+    }
+
+    fn verify_pinned_worker(&self) -> Result<()> {
+        if let Some(pinned) = self.pinned_worker.as_ref() {
+            let path = pinned.execution_path();
+            if path != self.worker_path || !path.is_file() {
+                bail!("sealed product Halide worker is no longer executable");
+            }
+            pinned.verify()?;
+        }
+        Ok(())
     }
 
     pub fn state(&self) -> RendererState {
@@ -850,6 +881,8 @@ impl HalideClient {
         deadline: Instant,
     ) -> AttemptResult<()> {
         force_terminate_child_before(&mut self.child, deadline);
+        self.verify_pinned_worker()
+            .map_err(AttemptError::Transport)?;
         let (socket, child) =
             spawn_transport(&self.worker_path).map_err(AttemptError::Transport)?;
         self.socket = socket;
@@ -931,6 +964,7 @@ impl HalideClient {
             .collect::<Result<Vec<(Message, OwnedFd)>>>()?;
 
         force_terminate_child_before(&mut self.child, deadline);
+        self.verify_pinned_worker()?;
         let (socket, child) = spawn_transport(&self.worker_path)?;
         self.socket = socket;
         self.child = child;
@@ -1196,7 +1230,8 @@ fn spawn_transport(worker_path: &Path) -> Result<(ProtocolSocket, Child)> {
         .arg(CHILD_PROTOCOL_FD.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .process_group(0);
     unsafe {
         command.pre_exec(move || {
             if libc::dup2(raw_child_fd, CHILD_PROTOCOL_FD) < 0 {
@@ -1208,9 +1243,7 @@ fn spawn_transport(worker_path: &Path) -> Result<(ProtocolSocket, Child)> {
             Ok(())
         });
     }
-    let child = command
-        .spawn()
-        .with_context(|| format!("failed to spawn {}", worker_path.display()))?;
+    let child = command.spawn().context("failed to spawn Halide worker")?;
     drop(child_fd);
     Ok((parent_socket, child))
 }
@@ -1238,7 +1271,9 @@ fn wait_for_child_until(child: &mut Child, deadline: Instant) -> bool {
 
 fn force_terminate_child_before(child: &mut Child, deadline: Instant) {
     let pid = child.id() as libc::pid_t;
-    let _ = child.kill();
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL);
+    }
     let reap_deadline = (Instant::now() + FORCE_REAP_GRACE).min(deadline);
     if wait_for_child_until(child, reap_deadline) {
         return;
@@ -1253,6 +1288,10 @@ fn force_terminate_child_before(child: &mut Child, deadline: Instant) {
 mod tests {
     use super::*;
     use pm_render_contract::{ElementType, MappingDescriptor, MappingRole};
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
     fn snapshot(generation: u64) -> RevisionSnapshot {
         RevisionSnapshot {
@@ -1271,16 +1310,82 @@ mod tests {
     }
 
     #[test]
+    fn worker_spawn_errors_do_not_expose_internal_execution_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "pixelmaster-worker-spawn-error-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let worker = root.join("invalid-worker");
+        std::fs::write(&worker, b"#!/definitely/missing/pixelmaster-interpreter\n").unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = spawn_transport(&worker).unwrap_err();
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("failed to spawn Halide worker"));
+        assert!(!rendered.contains(worker.to_string_lossy().as_ref()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn forced_termination_kills_and_reaps_the_worker_process_group() {
+        let root = std::env::temp_dir().join(format!(
+            "pixelmaster-worker-group-{}-{}",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let descendant_pid_file = root.join("descendant-pid");
+        let script = format!(
+            "sleep 30 & printf '%s' $! > '{}'; wait",
+            descendant_pid_file.display()
+        );
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0);
+        let mut child = command.spawn().unwrap();
+        for _ in 0..100 {
+            if descendant_pid_file.is_file() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let descendant: libc::pid_t = std::fs::read_to_string(&descendant_pid_file)
+            .unwrap()
+            .parse()
+            .unwrap();
+        force_terminate_child_before(&mut child, Instant::now() + Duration::from_secs(1));
+        assert!(child.try_wait().unwrap().is_some());
+        for _ in 0..100 {
+            if unsafe { libc::kill(descendant, 0) } < 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(unsafe { libc::kill(descendant, 0) }, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ESRCH)
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn only_explicit_retryable_renderer_failures_use_fault_restart() {
         for code in [ErrorCode::Deadline, ErrorCode::RendererUnavailable] {
-            assert!(
-                WorkerAttemptError {
-                    code,
-                    retryable: true,
-                    detail: String::new(),
-                }
-                .requires_fault_restart()
-            );
+            assert!(WorkerAttemptError {
+                code,
+                retryable: true,
+                detail: String::new(),
+            }
+            .requires_fault_restart());
         }
         for (code, retryable) in [
             (ErrorCode::RendererUnavailable, false),
@@ -1288,14 +1393,12 @@ mod tests {
             (ErrorCode::BadDescriptor, true),
             (ErrorCode::StaleRevision, true),
         ] {
-            assert!(
-                !WorkerAttemptError {
-                    code,
-                    retryable,
-                    detail: String::new(),
-                }
-                .requires_fault_restart()
-            );
+            assert!(!WorkerAttemptError {
+                code,
+                retryable,
+                detail: String::new(),
+            }
+            .requires_fault_restart());
         }
     }
 
@@ -1348,16 +1451,14 @@ mod tests {
             },
             fds: vec![stale.into_fd()],
         };
-        assert!(
-            validate_frame_response(
-                &mut lifecycle,
-                8,
-                snapshot(3),
-                RenderExtent::preview(1, 1).unwrap(),
-                stale_packet,
-            )
-            .is_err()
-        );
+        assert!(validate_frame_response(
+            &mut lifecycle,
+            8,
+            snapshot(3),
+            RenderExtent::preview(1, 1).unwrap(),
+            stale_packet,
+        )
+        .is_err());
         assert_eq!(lifecycle.state(), RendererState::Rendering);
     }
 }

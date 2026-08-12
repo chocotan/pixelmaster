@@ -10,7 +10,10 @@ use tonecheck_provenance::{HalideProvenance, PerformanceMeasurement, PinnedInput
 
 use anyhow::{Context, Result};
 use image::{imageops, Rgba, RgbaImage};
-use pm_engine::{decode_file_with_route, AdjustParams, HalideEngine, HalideParameterSnapshot};
+use pm_engine::{
+    decode_file_with_route, AdjustParams, HalideEngine, HalideParameterSnapshot,
+    PinnedWorkerExecutable,
+};
 use pm_render_contract::{
     build_inpaint_bundle, ElementType, InpaintBundlePatch, MappingDescriptor, MappingRole,
     RenderExtent, RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions,
@@ -600,7 +603,7 @@ fn curve_lut(setup: CurveSetup, samples: usize) -> Vec<f32> {
 }
 
 fn halide_renderer(
-    worker: &Path,
+    worker: PinnedWorkerExecutable,
     decoded: &pm_engine::DecodedImage,
     width: u32,
     height: u32,
@@ -621,7 +624,7 @@ fn halide_renderer(
         params_revision: 1,
         generation: 1,
     };
-    let engine = HalideEngine::spawn(worker)?;
+    let engine = HalideEngine::spawn_pinned(worker)?;
     engine.load_decoded_source(decoded, baseline)?;
     let local_descriptor = MappingDescriptor::tight(
         MappingRole::Sidecar,
@@ -748,6 +751,33 @@ fn is_preview_qualification_extent(width: u32, height: u32) -> bool {
     width == 4096 && height == 6141 && u64::from(width) * u64::from(height) == 25_153_536
 }
 
+fn enforce_qualification_budget(p95: f32, budget: Option<f32>) -> Result<()> {
+    if let Some(budget) = budget {
+        anyhow::ensure!(
+            p95 <= budget,
+            "Halide warmed preview p95 {p95:.3}ms exceeds {budget:.3}ms resource budget"
+        );
+    }
+    Ok(())
+}
+
+fn publish_qualified_performance_report(
+    output_dir: &Path,
+    bytes: &[u8],
+    p95: f32,
+    budget: Option<f32>,
+) -> Result<()> {
+    enforce_qualification_budget(p95, budget)?;
+    let final_path = output_dir.join("performance-report.json");
+    let temporary_path = output_dir.join(format!(
+        ".performance-report.json.{}.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&temporary_path, bytes)?;
+    std::fs::rename(&temporary_path, &final_path)?;
+    Ok(())
+}
+
 fn halide_preview_total_budget_ms() -> Result<f32> {
     let mut preview_latency = false;
     for line in include_str!("../../../pm-halide-worker/halide/resource-budget.toml").lines() {
@@ -797,6 +827,28 @@ mod tests {
     fn nearest_rank_p95_uses_only_the_supplied_measurements() {
         let measured = (1..=24).map(|value| value as f32).collect();
         assert_eq!(nearest_rank_p95(measured).unwrap(), 23.0);
+    }
+
+    #[test]
+    fn qualifying_report_is_published_only_after_the_budget_passes() {
+        let root = std::env::temp_dir().join(format!(
+            "pixelmaster-tonecheck-report-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let report = root.join("performance-report.json");
+
+        assert!(publish_qualified_performance_report(&root, b"failure", 51.0, Some(50.0))
+            .is_err());
+        assert!(!report.exists());
+        assert!(std::fs::read_dir(&root)
+            .unwrap()
+            .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp")));
+
+        publish_qualified_performance_report(&root, b"pass", 49.0, Some(50.0)).unwrap();
+        assert_eq!(std::fs::read(&report).unwrap(), b"pass");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -848,19 +900,19 @@ fn main() -> Result<()> {
     let canonical_aot_dir = std::env::var_os("PM_HALIDE_CANONICAL_AOT_DIR")
     .map(PathBuf::from)
     .context("Halide tonecheck requires PM_HALIDE_CANONICAL_AOT_DIR for exact provenance")?;
-    let provenance = HalideProvenance::verify(&worker, &canonical_aot_dir)?;
+    let mut provenance = HalideProvenance::verify(&worker, &canonical_aot_dir)?;
     println!(
     "rendering through provenance-verified Halide worker sha256={}",
     provenance.worker_sha256()
     );
     let renderer = halide_renderer(
-    provenance.measured_worker_path(),
+    provenance.take_measured_worker()?,
     &decoded,
     out_width,
     out_height,
     &local_mask,
     )?;
-    provenance.verify_measured_process(renderer.halide_worker_pid()?)?;
+    provenance.verify_worker_process(renderer.halide_worker_pid()?)?;
     let halide_provenance = Some(provenance);
     let is_halide_export = renderer.uses_halide_export_schedule();
     let presets = presets();
@@ -965,10 +1017,9 @@ fn main() -> Result<()> {
         let budget = qualifies_preview
             .then(halide_preview_total_budget_ms)
             .transpose()?;
-        let measured_process_executable_sha256 =
-            provenance.verify_measured_process(renderer.halide_worker_pid()?)?;
+        let measured_process = provenance.verify_measured_process(renderer.halide_worker_pid()?)?;
         let report = provenance.performance_report(
-            measured_process_executable_sha256,
+            measured_process,
             PerformanceMeasurement {
                 schedule: renderer.schedule_name(),
                 width: out_width,
@@ -980,19 +1031,13 @@ fn main() -> Result<()> {
                 input_sha256: pinned_input.sha256().to_owned(),
             },
         )?;
-        std::fs::write(
-            output_dir.join("performance-report.json"),
-            serde_json::to_vec_pretty(&report)?,
-        )?;
+        let report_bytes = serde_json::to_vec_pretty(&report)?;
+        publish_qualified_performance_report(&output_dir, &report_bytes, p95, budget)?;
         if is_halide_export {
             println!("Halide warmed export diagnostic p95={p95:.3}ms warmups={warmup_count}");
         } else if let Some(budget) = budget {
             println!(
                 "Halide warmed preview p95={p95:.3}ms budget={budget:.3}ms warmups={warmup_count}"
-            );
-            anyhow::ensure!(
-                p95 <= budget,
-                "Halide warmed preview p95 {p95:.3}ms exceeds {budget:.3}ms resource budget"
             );
         } else {
             println!(

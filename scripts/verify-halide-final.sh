@@ -104,56 +104,140 @@ done
 [[ "$(kv "$protocol_manifest" head_commit)" == "$head_commit" ]] || fail "protocol evidence is from another commit"
 require_line "$REVIEW_FILE" "head_commit=$head_commit"
 
-release_worker="$repo_root/src-tauri/target/release/pm-halide-worker"
 release_tonecheck="$repo_root/src-tauri/target/release/tonecheck"
 release_app="$repo_root/src-tauri/target/release/pixelmaster"
 debug_worker="$repo_root/src-tauri/target/debug/pm-halide-worker"
 debug_app="$repo_root/src-tauri/target/debug/pixelmaster"
 protocol_client="$repo_root/src-tauri/target/debug/halideprotocol"
 aot_manifest="$AOT_BUILD_DIR/aot-build-manifest.txt"
-for file in "$release_worker" "$release_tonecheck" "$release_app" "$debug_worker" "$debug_app" "$protocol_client" "$aot_manifest" \
-  "$RELEASE_DIR/worker.sha256" "$RELEASE_DIR/tonecheck.sha256" "$RELEASE_DIR/app.sha256" \
+for file in "$release_tonecheck" "$release_app" "$debug_worker" "$debug_app" "$protocol_client" "$aot_manifest" \
+  "$RELEASE_DIR/worker.sha256" "$RELEASE_DIR/worker-opencl.sha256" "$RELEASE_DIR/worker-cpu.sha256" \
+  "$RELEASE_DIR/tonecheck.sha256" "$RELEASE_DIR/app.sha256" \
   "$RELEASE_DIR/bundle.sha256" "$RELEASE_DIR/pixelmaster.deb" \
-  "$RELEASE_DIR/bundle-launch-attestation.txt" "$RELEASE_DIR/aot-build-manifest.txt"; do
+  "$RELEASE_DIR/bundle-launch-attestation.txt" \
+  "$RELEASE_DIR/aot-build-manifest-cuda.txt" "$RELEASE_DIR/aot-build-manifest-opencl.txt" \
+  "$RELEASE_DIR/aot-build-manifest-cpu.txt"; do
   require_file "$file"
 done
 
-release_worker_sha="$(sha256sum "$release_worker" | awk '{print $1}')"
+release_worker_sha="$(tr -d '[:space:]' <"$RELEASE_DIR/worker.sha256")"
+release_opencl_worker_sha="$(tr -d '[:space:]' <"$RELEASE_DIR/worker-opencl.sha256")"
+release_cpu_worker_sha="$(tr -d '[:space:]' <"$RELEASE_DIR/worker-cpu.sha256")"
 release_tonecheck_sha="$(sha256sum "$release_tonecheck" | awk '{print $1}')"
 release_app_sha="$(sha256sum "$release_app" | awk '{print $1}')"
 release_bundle_sha="$(sha256sum "$RELEASE_DIR/pixelmaster.deb" | awk '{print $1}')"
 aot_manifest_sha="$(sha256sum "$aot_manifest" | awk '{print $1}')"
-[[ "$(tr -d '[:space:]' <"$RELEASE_DIR/worker.sha256")" == "$release_worker_sha" ]] || fail "release worker evidence mismatch"
+[[ "$release_worker_sha" =~ ^[0-9a-f]{64}$ ]] || fail "invalid CUDA worker evidence hash"
+[[ "$release_opencl_worker_sha" =~ ^[0-9a-f]{64}$ ]] || fail "invalid OpenCL worker evidence hash"
+[[ "$release_cpu_worker_sha" =~ ^[0-9a-f]{64}$ ]] || fail "invalid CPU worker evidence hash"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/tonecheck.sha256")" == "$release_tonecheck_sha" ]] || fail "release tonecheck evidence mismatch"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/app.sha256")" == "$release_app_sha" ]] || fail "release app evidence mismatch"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/bundle.sha256")" == "$release_bundle_sha" ]] || fail "release bundle evidence mismatch"
 [[ "$(kv "$release_summary" bundle_sha256)" == "$release_bundle_sha" ]] || fail "release summary bundle mismatch"
 require_line "$release_summary" bundle_format=deb
 require_line "$release_summary" bundle_launch=PASS
+require_line "$release_summary" 'gpu_index=0'
+require_line "$release_summary" 'gpu_name=NVIDIA GeForce RTX 5090'
+require_line "$release_summary" 'driver_version=610.57.04'
+require_line "$release_summary" 'compute_capability=12.0'
+release_gpu_uuid="$(kv "$release_summary" gpu_uuid)"
+release_cuda_probe_uuid="$(kv "$release_summary" cuda_probe_uuid)"
+[[ "$(printf '%s' "$release_gpu_uuid" | sed 's/^GPU-//;s/-//g' | tr '[:upper:]' '[:lower:]')" == "$release_cuda_probe_uuid" ]] \
+  || fail "release CUDA probe UUID differs from nvidia-smi ordinal zero"
+jq -e --arg uuid "$release_cuda_probe_uuid" '
+  .kind == "probe" and
+  .identity.backend == "cuda" and
+  .identity.device_index == 0 and
+  .identity.uuid == $uuid and
+  .identity.name == "NVIDIA GeForce RTX 5090" and
+  .identity.compute_capability_major == 12 and
+  .identity.compute_capability_minor == 0 and
+  .identity.nvidia_kernel_driver == "610.57.04" and
+  .identity.device_vendor == "NVIDIA" and
+  .identity.device_type == "gpu"
+' "$RELEASE_DIR/backend-workers/probe-cuda.json" >/dev/null \
+  || fail "release CUDA probe identity is not bound to the reference tuple"
 jq -e '
   .bundle.active == false
 ' "$repo_root/src-tauri/tauri.conf.json" >/dev/null || fail "base Tauri config must not require ignored release staging"
 jq -e '
   .bundle.active == true and
   .bundle.targets == ["deb"] and
-  .bundle.externalBin == ["binaries/pm-halide-worker"] and
-  .bundle.resources["bundle/halide/aot-build-manifest.txt"] == "halide/aot-build-manifest.txt" and
+  .bundle.externalBin == [
+    "binaries/pm-halide-worker-cuda",
+    "binaries/pm-halide-worker-opencl",
+    "binaries/pm-halide-worker-cpu"
+  ] and
+  .bundle.resources["bundle/halide/cuda/aot-build-manifest.txt"] == "halide/cuda/aot-build-manifest.txt" and
+  .bundle.resources["bundle/halide/opencl/aot-build-manifest.txt"] == "halide/opencl/aot-build-manifest.txt" and
+  .bundle.resources["bundle/halide/cpu/aot-build-manifest.txt"] == "halide/cpu/aot-build-manifest.txt" and
   .bundle.resources["bundle/halide/Halide-LICENSE.txt"] == "halide/Halide-LICENSE.txt"
 ' "$repo_root/src-tauri/tauri.release.conf.json" >/dev/null || fail "release Tauri bundle contract differs"
-for line in bundle_launch=PASS environment_worker_override=unset bundled_worker_process=PASS application_window=PASS; do
+for line in bundle_launch=PASS environment_worker_override=unset \
+  'selection_order=CUDA->OpenCL->CPU' full_backend=cuda cpu_only_backend=cpu \
+  application_window=PASS; do
   require_line "$RELEASE_DIR/bundle-launch-attestation.txt" "$line"
 done
 bundle_check_root="$(mktemp -d /tmp/pixelmaster-u8-final-bundle.XXXXXX)"
 trap 'rm -rf "$bundle_check_root"' EXIT
 dpkg-deb --extract "$RELEASE_DIR/pixelmaster.deb" "$bundle_check_root"
-[[ "$(sha256sum "$bundle_check_root/usr/bin/pm-halide-worker" | awk '{print $1}')" == "$release_worker_sha" ]] \
-  || fail "final bundle worker differs from release authority"
+printf '%s\n' \
+  'd usr' \
+  'd usr/bin' \
+  'd usr/lib' \
+  'd usr/lib/PixelMaster' \
+  'd usr/lib/PixelMaster/halide' \
+  'd usr/lib/PixelMaster/halide/cpu' \
+  'd usr/lib/PixelMaster/halide/cuda' \
+  'd usr/lib/PixelMaster/halide/opencl' \
+  'd usr/share' \
+  'd usr/share/applications' \
+  'f usr/bin/pixelmaster' \
+  'f usr/bin/pm-halide-worker-cpu' \
+  'f usr/bin/pm-halide-worker-cuda' \
+  'f usr/bin/pm-halide-worker-opencl' \
+  'f usr/lib/PixelMaster/halide/Halide-LICENSE.txt' \
+  'f usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt' \
+  'f usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt' \
+  'f usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt' \
+  'f usr/share/applications/PixelMaster.desktop' \
+  | sort >"$bundle_check_root/expected-entries.txt"
+find "$bundle_check_root" -mindepth 1 \
+  ! -name expected-entries.txt ! -name observed-entries.txt -printf '%y %P\n' \
+  | sort >"$bundle_check_root/observed-entries.txt"
+cmp -s "$bundle_check_root/expected-entries.txt" "$bundle_check_root/observed-entries.txt" \
+  || fail "final bundle contains an unexpected, missing, or non-regular entry"
+[[ "$(sha256sum "$bundle_check_root/usr/bin/pm-halide-worker-cuda" | awk '{print $1}')" == "$release_worker_sha" ]] \
+  || fail "final bundle CUDA worker differs from release authority"
+[[ "$(sha256sum "$bundle_check_root/usr/bin/pm-halide-worker-opencl" | awk '{print $1}')" == "$release_opencl_worker_sha" ]] \
+  || fail "final bundle OpenCL worker differs from release authority"
+[[ "$(sha256sum "$bundle_check_root/usr/bin/pm-halide-worker-cpu" | awk '{print $1}')" == "$release_cpu_worker_sha" ]] \
+  || fail "final bundle CPU worker differs from release authority"
 [[ "$(sha256sum "$bundle_check_root/usr/bin/pixelmaster" | awk '{print $1}')" == "$(kv "$release_summary" bundled_app_sha256)" ]] \
   || fail "final bundle app differs from release summary"
-cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/aot-build-manifest.txt" "$aot_manifest" \
-  || fail "final bundle AOT manifest differs"
+cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt" \
+  "$RELEASE_DIR/aot-build-manifest-cuda.txt" || fail "final bundle CUDA AOT manifest differs"
+cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt" \
+  "$RELEASE_DIR/aot-build-manifest-opencl.txt" || fail "final bundle OpenCL AOT manifest differs"
+cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt" \
+  "$RELEASE_DIR/aot-build-manifest-cpu.txt" || fail "final bundle CPU AOT manifest differs"
 cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/Halide-LICENSE.txt" "$AOT_BUILD_DIR/Halide-LICENSE.txt" \
   || fail "final bundle Halide license differs"
+grep -Fxq 'Exec=pixelmaster' "$bundle_check_root/usr/share/applications/PixelMaster.desktop" \
+  || fail "final bundle desktop entry does not launch the packaged app"
+for executable in \
+  "$bundle_check_root/usr/bin/pixelmaster" \
+  "$bundle_check_root/usr/bin/pm-halide-worker-cuda" \
+  "$bundle_check_root/usr/bin/pm-halide-worker-opencl" \
+  "$bundle_check_root/usr/bin/pm-halide-worker-cpu"; do
+  readelf -h "$executable" >/dev/null 2>&1 || fail "final bundle contains a non-ELF executable"
+  if ldd "$executable" 2>/dev/null | grep -E 'libHalide|LLVM|wgpu|pollster|vulkan' >/dev/null; then
+    fail "final bundled executable dynamically links a forbidden library"
+  fi
+  if nm -an "$executable" | grep -E 'LLVMInitialize|halide_compile|wgpu|pollster' >/dev/null; then
+    fail "final bundled executable contains forbidden compiler/JIT/wgpu symbols"
+  fi
+done
 rm -rf "$bundle_check_root"
 trap - EXIT
 [[ "$(kv "$release_summary" worker_sha256)" == "$release_worker_sha" ]] || fail "release summary worker mismatch"
@@ -162,7 +246,7 @@ trap - EXIT
 [[ "$(kv "$sony_summary" tonecheck_sha256)" == "$release_tonecheck_sha" ]] || fail "Sony summary tonecheck mismatch"
 [[ "$(kv "$sony_summary" worker_sha256)" == "$release_worker_sha" ]] || fail "Sony summary worker mismatch"
 [[ "$(kv "$long_summary" worker_sha256)" == "$release_worker_sha" ]] || fail "long-session summary worker mismatch"
-cmp -s "$aot_manifest" "$RELEASE_DIR/aot-build-manifest.txt" || fail "packaged AOT manifest bytes differ"
+cmp -s "$aot_manifest" "$RELEASE_DIR/aot-build-manifest-cuda.txt" || fail "packaged CUDA AOT manifest bytes differ"
 [[ "$(kv "$sony_summary" aot_manifest_sha256)" == "$aot_manifest_sha" ]] || fail "Sony AOT manifest mismatch"
 [[ "$(kv "$long_summary" aot_manifest_sha256)" == "$aot_manifest_sha" ]] || fail "long-session AOT manifest mismatch"
 
@@ -225,16 +309,26 @@ ui_existing_app_sha="$(kv "$ui_existing_summary" debug_app_sha256)"
 require_line "$protocol_manifest" evidence_directory_mode=0700
 require_line "$protocol_manifest" evidence_file_mode=0600
 
-if ldd "$release_worker" | grep -E 'libHalide|LLVM|wgpu|pollster' >/dev/null; then
-  fail "release worker dynamically links a forbidden library"
-fi
+for backend in cuda opencl cpu; do
+  release_backend_worker="$RELEASE_DIR/backend-workers/pm-halide-worker-$backend"
+  require_file "$release_backend_worker"
+  if ldd "$release_backend_worker" | grep -E 'libHalide|LLVM|wgpu|pollster|vulkan' >/dev/null; then
+    fail "release $backend worker dynamically links a forbidden library"
+  fi
+  if nm -an "$release_backend_worker" | grep -E 'LLVMInitialize|halide_compile|wgpu|pollster' >/dev/null; then
+    fail "release $backend worker contains forbidden compiler/JIT/wgpu symbols"
+  fi
+done
 if ldd "$release_app" | grep -E 'libHalide|LLVM|wgpu|pollster' >/dev/null; then
   fail "release app dynamically links a forbidden library"
 fi
-if nm -an "$release_worker" | grep -E 'LLVMInitialize|halide_compile|wgpu|pollster' >/dev/null; then
-  fail "release worker contains forbidden compiler/JIT/wgpu symbols"
+nm -an "$RELEASE_DIR/backend-workers/pm-halide-worker-cuda" | grep halide_cuda_run >/dev/null \
+  || fail "release CUDA worker lacks halide_cuda_run"
+nm -an "$RELEASE_DIR/backend-workers/pm-halide-worker-opencl" | grep halide_opencl_run >/dev/null \
+  || fail "release OpenCL worker lacks halide_opencl_run"
+if nm -an "$RELEASE_DIR/backend-workers/pm-halide-worker-cpu" | grep -E 'halide_(cuda|opencl)_run' >/dev/null; then
+  fail "release CPU worker unexpectedly contains a GPU runtime"
 fi
-nm -an "$release_worker" | grep halide_cuda_run >/dev/null || fail "release worker lacks halide_cuda_run"
 if rg -n '(^|[^[:alnum:]_-])(wgpu|wgpu-hal|pollster)([^[:alnum:]_-]|$)' \
   src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/*/Cargo.toml >/dev/null; then
   fail "retired renderer dependency remains in Cargo manifests/lock"
@@ -258,8 +352,8 @@ projects=(/tmp/*.pmp /tmp/*/*.pmp)
 ((${#projects[@]} == 0)) || fail "temporary .pmp projects remain"
 for proc in /proc/[0-9]*; do
   exe="$(readlink "$proc/exe" 2>/dev/null || true)"
-  case "${exe##*/}" in
-    pixelmaster|pm-halide-worker|pm-u8-ui-worker-wrapper) fail "product process remains: $proc $exe" ;;
+  case "$exe" in
+    /memfd:pm-halide-worker-*|*/pixelmaster|*/pm-halide-worker|*/pm-halide-worker-cuda|*/pm-halide-worker-opencl|*/pm-halide-worker-cpu|*/pm-u8-ui-worker-wrapper) fail "product process remains: $proc $exe" ;;
   esac
 done
 
@@ -270,6 +364,8 @@ summary_tmp="$OUTPUT_DIR/gate-summary.txt.tmp"
   printf 'schema_version=1\n'
   printf 'head_commit=%s\n' "$head_commit"
   printf 'release_worker_sha256=%s\n' "$release_worker_sha"
+  printf 'release_opencl_worker_sha256=%s\n' "$release_opencl_worker_sha"
+  printf 'release_cpu_worker_sha256=%s\n' "$release_cpu_worker_sha"
   printf 'release_tonecheck_sha256=%s\n' "$release_tonecheck_sha"
   printf 'release_app_sha256=%s\n' "$release_app_sha"
   printf 'release_bundle_sha256=%s\n' "$release_bundle_sha"

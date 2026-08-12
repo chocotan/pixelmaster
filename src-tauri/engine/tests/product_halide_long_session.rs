@@ -9,6 +9,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -74,6 +75,25 @@ fn worker_path() -> PathBuf {
         path.display()
     );
     path
+}
+
+fn publish_test_wrapper(temporary: &Path, path: &Path, body: &str, label: &str) {
+    let mut file = fs::File::create(temporary)
+        .unwrap_or_else(|error| panic!("create {label} wrapper: {error}"));
+    file.write_all(body.as_bytes())
+        .unwrap_or_else(|error| panic!("write {label} wrapper: {error}"));
+    file.sync_all()
+        .unwrap_or_else(|error| panic!("sync {label} wrapper: {error}"));
+    drop(file);
+    let mut permissions = fs::metadata(temporary)
+        .unwrap_or_else(|error| panic!("inspect {label} wrapper: {error}"))
+        .permissions();
+    permissions.set_mode(0o700);
+    fs::set_permissions(temporary, permissions)
+        .unwrap_or_else(|error| panic!("chmod {label} wrapper: {error}"));
+    fs::rename(temporary, path)
+        .unwrap_or_else(|error| panic!("publish {label} wrapper: {error}"));
+    std::thread::sleep(std::time::Duration::from_millis(5));
 }
 
 fn synthetic_source(photo: u32, width: u32, height: u32) -> DecodedImage {
@@ -188,19 +208,14 @@ fn verify_initial_source_transport_recovery(worker: &Path) {
     let count = temp.join(format!("pm-product-long-session-retry-{token}.count"));
     let quoted_worker = worker.display().to_string().replace('\'', "'\\''");
     let quoted_count = count.display().to_string().replace('\'', "'\\''");
-    fs::write(
+    publish_test_wrapper(
         &wrapper_tmp,
-        format!(
-            "#!/bin/sh\ncount=0\nif [ -r '{quoted_count}' ]; then count=$(cat '{quoted_count}'); fi\ncount=$((count + 1))\n(umask 077; printf '%s\\n' \"$count\" > '{quoted_count}')\nif [ \"$count\" -eq 2 ] || [ \"$count\" -eq 3 ]; then exit 1; fi\nexec '{quoted_worker}' \"$@\"\n"
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = probe ]; then exec '{quoted_worker}' \"$@\"; fi\ncount=0\nif [ -r '{quoted_count}' ]; then count=$(cat '{quoted_count}'); fi\ncount=$((count + 1))\n(umask 077; printf '%s\\n' \"$count\" > '{quoted_count}')\nif [ \"$count\" -eq 2 ] || [ \"$count\" -eq 3 ]; then exit 1; fi\nexec '{quoted_worker}' \"$@\"\n"
         ),
-    )
-    .expect("write recovery wrapper");
-    let mut permissions = fs::metadata(&wrapper_tmp)
-        .expect("recovery wrapper metadata")
-        .permissions();
-    permissions.set_mode(0o700);
-    fs::set_permissions(&wrapper_tmp, permissions).expect("chmod recovery wrapper");
-    fs::rename(&wrapper_tmp, &wrapper).expect("publish recovery wrapper");
+        "recovery",
+    );
 
     {
         let engine = ProductHalideEngine::spawn(&wrapper).expect("spawn recovery product engine");
@@ -281,19 +296,14 @@ fn rejected_sidecar_revision_does_not_poison_explicit_retry() {
     let count = temp.join(format!("pm-product-sidecar-retry-{token}.count"));
     let quoted_worker = worker.display().to_string().replace('\'', "'\\''");
     let quoted_count = count.display().to_string().replace('\'', "'\\''");
-    fs::write(
+    publish_test_wrapper(
         &wrapper_tmp,
-        format!(
-            "#!/bin/sh\ncount=0\nif [ -r '{quoted_count}' ]; then count=$(cat '{quoted_count}'); fi\ncount=$((count + 1))\ntmp='{quoted_count}.tmp.$$'\n(umask 077; printf '%s\\n' \"$count\" > \"$tmp\")\nmv -f \"$tmp\" '{quoted_count}'\nif [ \"$count\" -le 2 ]; then export PM_HALIDE_TEST_RENDER_FAILURES=1; else unset PM_HALIDE_TEST_RENDER_FAILURES; fi\nexec '{quoted_worker}' \"$@\"\n"
+        &wrapper,
+        &format!(
+            "#!/bin/sh\nif [ \"${{1:-}}\" = probe ]; then exec '{quoted_worker}' \"$@\"; fi\ncount=0\nif [ -r '{quoted_count}' ]; then count=$(cat '{quoted_count}'); fi\ncount=$((count + 1))\ntmp='{quoted_count}.tmp.$$'\n(umask 077; printf '%s\\n' \"$count\" > \"$tmp\")\nmv -f \"$tmp\" '{quoted_count}'\nif [ \"$count\" -le 2 ]; then export PM_HALIDE_TEST_RENDER_FAILURES=1; else unset PM_HALIDE_TEST_RENDER_FAILURES; fi\nexec '{quoted_worker}' \"$@\"\n"
         ),
-    )
-    .expect("write sidecar recovery wrapper");
-    let mut permissions = fs::metadata(&wrapper_tmp)
-        .expect("sidecar recovery wrapper metadata")
-        .permissions();
-    permissions.set_mode(0o700);
-    fs::set_permissions(&wrapper_tmp, permissions).expect("chmod sidecar recovery wrapper");
-    fs::rename(&wrapper_tmp, &wrapper).expect("publish sidecar recovery wrapper");
+        "sidecar recovery",
+    );
 
     {
         let engine = ProductHalideEngine::spawn(&wrapper).expect("spawn sidecar recovery engine");

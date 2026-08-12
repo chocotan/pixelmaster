@@ -48,7 +48,7 @@ public:
           .gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf)
           .unroll(c);
     } else {
-      linear_source.vectorize(x, 8).parallel(y).unroll(c);
+      linear_source.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
     }
   }
 };
@@ -76,7 +76,7 @@ public:
       output.gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf)
           .unroll(c);
     } else {
-      output.vectorize(x, 8).parallel(y).unroll(c);
+      output.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
     }
   }
 };
@@ -117,7 +117,7 @@ public:
       guide.gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf)
           .unroll(c);
     } else {
-      guide.vectorize(x, 8).parallel(y).unroll(c);
+      guide.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
     }
   }
 };
@@ -150,7 +150,7 @@ public:
       proxy.gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf)
           .unroll(c);
     } else {
-      proxy.vectorize(x, 8).parallel(y).unroll(c);
+      proxy.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
     }
   }
 };
@@ -196,7 +196,7 @@ public:
       Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
       frame.gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf);
     } else {
-      frame.vectorize(x, 16).parallel(y);
+      frame.vectorize(x, 16, TailStrategy::GuardWithIf).parallel(y);
     }
   }
 };
@@ -244,7 +244,7 @@ public:
       Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
       frame.gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf);
     } else {
-      frame.vectorize(x, 16).parallel(y);
+      frame.vectorize(x, 16, TailStrategy::GuardWithIf).parallel(y);
     }
   }
 };
@@ -279,7 +279,7 @@ public:
       Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
       lookup.gpu_tile(x, y, xo, yo, xi, yi, 32, 8, TailStrategy::GuardWithIf);
     } else {
-      lookup.vectorize(x, 16).parallel(y);
+      lookup.vectorize(x, 16, TailStrategy::GuardWithIf).parallel(y);
     }
   }
 };

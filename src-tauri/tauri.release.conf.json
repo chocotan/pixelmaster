@@ -2,9 +2,15 @@
   "bundle": {
     "active": true,
     "targets": ["deb"],
-    "externalBin": ["binaries/pm-halide-worker"],
+    "externalBin": [
+      "binaries/pm-halide-worker-cuda",
+      "binaries/pm-halide-worker-opencl",
+      "binaries/pm-halide-worker-cpu"
+    ],
     "resources": {
-      "bundle/halide/aot-build-manifest.txt": "halide/aot-build-manifest.txt",
+      "bundle/halide/cuda/aot-build-manifest.txt": "halide/cuda/aot-build-manifest.txt",
+      "bundle/halide/opencl/aot-build-manifest.txt": "halide/opencl/aot-build-manifest.txt",
+      "bundle/halide/cpu/aot-build-manifest.txt": "halide/cpu/aot-build-manifest.txt",
       "bundle/halide/Halide-LICENSE.txt": "halide/Halide-LICENSE.txt"
     }
   }

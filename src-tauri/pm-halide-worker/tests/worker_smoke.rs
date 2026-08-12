@@ -16,6 +16,30 @@ use std::time::Duration;
 #[cfg(feature = "halide-aot")]
 use std::time::Instant;
 
+#[cfg(feature = "halide-aot")]
+fn publish_test_wrapper(path: &std::path::Path, body: &str) {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temporary = path.with_extension(format!(
+        "tmp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut file = std::fs::File::create(&temporary).unwrap();
+    file.write_all(body.as_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let mut permissions = std::fs::metadata(&temporary).unwrap().permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(&temporary, permissions).unwrap();
+    std::fs::rename(&temporary, path).unwrap();
+    std::thread::sleep(Duration::from_millis(5));
+}
+
 fn load_source(descriptor: MappingDescriptor) -> Message {
     Message::LoadSource {
         descriptor,
@@ -2961,8 +2985,6 @@ fn engine_pm_ai_worker_transaction_is_callable_end_to_end() {
 #[cfg(feature = "halide-aot")]
 #[test]
 fn explicit_retry_publishes_initial_source_metadata_contract() {
-    use std::os::unix::fs::PermissionsExt;
-
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
     let temp = std::env::temp_dir();
     // Unique path plus write-then-rename avoids ETXTBSY under parallel test invocations.
@@ -2976,23 +2998,16 @@ fn explicit_retry_publishes_initial_source_metadata_contract() {
     );
     let wrapper = temp.join(format!("pm-worker-initial-source-retry-{token}.sh"));
     let launch_count = temp.join(format!("pm-worker-initial-source-retry-{token}.count"));
-    let wrapper_tmp = temp.join(format!("pm-worker-initial-source-retry-{token}.tmp"));
     let _ = std::fs::remove_file(&launch_count);
     let _ = std::fs::remove_file(&wrapper);
-    let _ = std::fs::remove_file(&wrapper_tmp);
     let quoted_worker = worker.replace('\'', "'\\''");
     let quoted_count = launch_count.display().to_string().replace('\'', "'\\''");
-    std::fs::write(
-        &wrapper_tmp,
-        format!(
+    publish_test_wrapper(
+        &wrapper,
+        &format!(
             "#!/bin/sh\ncount=0\nif [ -r '{quoted_count}' ]; then count=$(cat '{quoted_count}'); fi\ncount=$((count + 1))\n(umask 077; printf '%s\\n' \"$count\" > '{quoted_count}')\nif [ \"$count\" -eq 2 ]; then exit 1; fi\nexec '{quoted_worker}' \"$@\"\n"
         ),
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&wrapper_tmp).unwrap().permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&wrapper_tmp, permissions).unwrap();
-    std::fs::rename(&wrapper_tmp, &wrapper).unwrap();
+    );
 
     let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
     let initial_pid = engine.worker_pid().unwrap();
@@ -3073,22 +3088,16 @@ fn explicit_retry_publishes_initial_source_metadata_contract() {
 #[cfg(feature = "halide-aot")]
 #[test]
 fn mapping_history_exhaustion_restarts_durable_state_without_spending_fault_recovery() {
-    use std::os::unix::fs::PermissionsExt;
-
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
     let wrapper = std::env::temp_dir().join(format!(
         "pm-worker-mapping-capacity-{}.sh",
         std::process::id()
     ));
     let quoted_worker = worker.replace('\'', "'\\''");
-    std::fs::write(
+    publish_test_wrapper(
         &wrapper,
-        format!("#!/bin/sh\nPM_HALIDE_TEST_MAPPING_CAPACITY=3 exec '{quoted_worker}' \"$@\"\n"),
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&wrapper, permissions).unwrap();
+        &format!("#!/bin/sh\nPM_HALIDE_TEST_MAPPING_CAPACITY=3 exec '{quoted_worker}' \"$@\"\n"),
+    );
 
     let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
     let snapshot = snapshot(500, 2);
@@ -3195,8 +3204,6 @@ fn mapping_history_exhaustion_restarts_durable_state_without_spending_fault_reco
 #[cfg(feature = "halide-aot")]
 #[test]
 fn retryable_renderer_failure_restarts_once_and_replays_inpaint_sidecar() {
-    use std::os::unix::fs::PermissionsExt;
-
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
     let temp = std::env::temp_dir();
     let wrapper = temp.join(format!(
@@ -3210,16 +3217,12 @@ fn retryable_renderer_failure_restarts_once_and_replays_inpaint_sidecar() {
     let _ = std::fs::remove_file(&marker);
     let quoted_worker = worker.replace('\'', "'\\''");
     let quoted_marker = marker.display().to_string().replace('\'', "'\\''");
-    std::fs::write(
+    publish_test_wrapper(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nif [ ! -e '{quoted_marker}' ]; then\n  (umask 077; : > '{quoted_marker}')\n  PM_HALIDE_TEST_RENDER_FAILURES=1 exec '{quoted_worker}' \"$@\"\nfi\nexec '{quoted_worker}' \"$@\"\n"
         ),
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&wrapper, permissions).unwrap();
+    );
 
     let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
     let source_snapshot = snapshot(610, 1);
@@ -3290,8 +3293,6 @@ fn retryable_renderer_failure_restarts_once_and_replays_inpaint_sidecar() {
 #[cfg(feature = "halide-aot")]
 #[test]
 fn preview_recovery_does_not_renew_the_absolute_deadline() {
-    use std::os::unix::fs::PermissionsExt;
-
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
     let temp = std::env::temp_dir();
     let wrapper = temp.join(format!(
@@ -3305,16 +3306,12 @@ fn preview_recovery_does_not_renew_the_absolute_deadline() {
     let _ = std::fs::remove_file(&marker);
     let quoted_worker = worker.replace('\'', "'\\''");
     let quoted_marker = marker.display().to_string().replace('\'', "'\\''");
-    std::fs::write(
+    publish_test_wrapper(
         &wrapper,
-        format!(
+        &format!(
             "#!/bin/sh\nif [ ! -e '{quoted_marker}' ]; then\n  (umask 077; : > '{quoted_marker}')\n  PM_HALIDE_TEST_RENDER_FAILURES=1 exec '{quoted_worker}' \"$@\"\nfi\nPM_HALIDE_TEST_REQUEST_DELAY_MS=200 exec '{quoted_worker}' \"$@\"\n"
         ),
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&wrapper, permissions).unwrap();
+    );
 
     let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
     let source_snapshot = snapshot(612, 1);
@@ -3357,8 +3354,6 @@ fn preview_recovery_does_not_renew_the_absolute_deadline() {
 #[cfg(feature = "halide-aot")]
 #[test]
 fn repeated_retryable_renderer_failure_becomes_unavailable() {
-    use std::os::unix::fs::PermissionsExt;
-
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
     let temp = std::env::temp_dir();
     let token = format!(
@@ -3370,19 +3365,12 @@ fn repeated_retryable_renderer_failure_becomes_unavailable() {
             .as_nanos()
     );
     let wrapper = temp.join(format!("pm-worker-render-failure-repeat-{token}.sh"));
-    let wrapper_tmp = temp.join(format!("pm-worker-render-failure-repeat-{token}.tmp"));
     let _ = std::fs::remove_file(&wrapper);
-    let _ = std::fs::remove_file(&wrapper_tmp);
     let quoted_worker = worker.replace('\'', "'\\''");
-    std::fs::write(
-        &wrapper_tmp,
-        format!("#!/bin/sh\nPM_HALIDE_TEST_RENDER_FAILURES=1 exec '{quoted_worker}' \"$@\"\n"),
-    )
-    .unwrap();
-    let mut permissions = std::fs::metadata(&wrapper_tmp).unwrap().permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&wrapper_tmp, permissions).unwrap();
-    std::fs::rename(&wrapper_tmp, &wrapper).unwrap();
+    publish_test_wrapper(
+        &wrapper,
+        &format!("#!/bin/sh\nPM_HALIDE_TEST_RENDER_FAILURES=1 exec '{quoted_worker}' \"$@\"\n"),
+    );
 
     let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
     let source_snapshot = snapshot(611, 1);

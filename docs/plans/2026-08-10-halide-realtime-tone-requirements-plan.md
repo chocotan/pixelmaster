@@ -11,6 +11,8 @@ deepened: 2026-08-10
 
 # Halide-Owned Linux/NVIDIA CUDA Pixel Pipeline - Plan
 
+> **Current runtime note (2026-08-12):** This document preserves the original U1-U8 CUDA qualification plan and its CUDA-specific performance evidence. The shipped Linux runtime now builds three independent stock-Halide AOT workers and selects `CUDA -> OpenCL -> CPU` after a bounded product-level probe. Targets are `host-cuda-cuda_capability_86`, `host-opencl-cl_half`, and `host`. CPU functional product smoke is qualified locally. OpenCL artifacts and fallback selection are qualified locally, but AMD hardware qualification still requires a real AMD OpenCL machine; the CUDA 25MP/50ms SLA does not transfer to OpenCL or CPU.
+
 ## Goal Capsule
 
 | Field | Decision |

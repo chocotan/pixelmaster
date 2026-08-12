@@ -1,5 +1,5 @@
-use crate::{HalideClient, HalideParameterSnapshot};
-use anyhow::{Context, Result, bail};
+use crate::{backend_selection::PinnedWorkerExecutable, HalideClient, HalideParameterSnapshot};
+use anyhow::{bail, Context, Result};
 use pm_render_contract::{
     RendererState, RevisionSnapshot, SealedMemfd, SidecarKind, SourceEncoding, SourceMetadata,
     WireWorkerState,
@@ -28,8 +28,17 @@ pub struct HalideEngine {
 
 impl HalideEngine {
     pub fn spawn(worker_path: impl AsRef<Path>) -> Result<Self> {
+        Self::from_client(HalideClient::spawn(worker_path)?)
+    }
+
+    #[doc(hidden)]
+    pub fn spawn_pinned(executable: PinnedWorkerExecutable) -> Result<Self> {
+        Self::from_client(HalideClient::spawn_pinned(executable)?)
+    }
+
+    fn from_client(client: HalideClient) -> Result<Self> {
         Ok(Self {
-            client: Mutex::new(HalideClient::spawn(worker_path)?),
+            client: Mutex::new(client),
             latest_desired: Mutex::new(None),
             source_metadata: Mutex::new(None),
             #[cfg(debug_assertions)]

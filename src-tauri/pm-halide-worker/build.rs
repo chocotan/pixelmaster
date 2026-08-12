@@ -11,6 +11,7 @@ const ARCHIVE_HOLDER_COMMAND: &str = "--hold-sealed-link-archive";
 const LINKED_ARCHIVE: &str = "libpm_halide_u1.a";
 const PREVIEW_OBJECT: &str = "pm_u5_render_preview.o";
 const EXPORT_OBJECT: &str = "pm_u5_render_export.o";
+const PORTABLE_AUTHORITY: &str = "src-tauri/pm-halide-worker/halide/portable-aot-manifest.toml";
 
 fn main() {
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ARCHIVE_HOLDER_COMMAND)) {
@@ -21,10 +22,12 @@ fn main() {
     let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
     for path in [
         "scripts/build-halide-pipeline.sh",
+        "scripts/build-halide-portable.sh",
         "scripts/verify-halide-generator-budget.sh",
         "scripts/verify-halide-upstream-sources.py",
         "src-tauri/pm-halide-worker/halide/CMakeLists.txt",
         "src-tauri/pm-halide-worker/halide/aot-manifest.toml",
+        PORTABLE_AUTHORITY,
         "src-tauri/pm-halide-worker/halide/resource-budget.toml",
         "src-tauri/pm-halide-worker/halide/generator/pm_generators.cpp",
         "src-tauri/pm-halide-worker/halide/generator/source_cache.cpp",
@@ -49,6 +52,11 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ARCHIVE");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ROOT");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_SOURCE_ROOT");
+    let cpu = env::var_os("CARGO_FEATURE_HALIDE_CPU").is_some();
+    let opencl = env::var_os("CARGO_FEATURE_HALIDE_OPENCL").is_some();
+    if cpu && opencl {
+        panic!("halide-cpu and halide-opencl are mutually exclusive");
+    }
     if let Some(archive) = env::var_os("PM_HALIDE_ARCHIVE") {
         println!(
             "cargo:rerun-if-changed={}",
@@ -76,16 +84,31 @@ fn main() {
         return;
     }
 
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("halide-u5");
-    let status = Command::new("bash")
-        .arg(repo_root.join("scripts/build-halide-pipeline.sh"))
+    let (backend, target) = if cpu {
+        ("cpu", "host")
+    } else if opencl {
+        ("opencl", "host-opencl-cl_half")
+    } else {
+        ("cuda", "host-cuda-cuda_capability_86")
+    };
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("halide-{backend}"));
+    let mut build = Command::new("bash");
+    if backend == "cuda" {
+        build.arg(repo_root.join("scripts/build-halide-pipeline.sh"));
+    } else {
+        build
+            .arg(repo_root.join("scripts/build-halide-portable.sh"))
+            .arg("--backend")
+            .arg(backend);
+    }
+    let status = build
         .arg("--out")
         .arg(&out_dir)
         .current_dir(repo_root)
         .status()
-        .expect("failed to launch scripts/build-halide-pipeline.sh");
+        .expect("failed to launch Halide AOT build");
     if !status.success() {
-        panic!("Halide U5 AOT build failed with {status}");
+        panic!("Halide {backend} AOT build failed with {status}");
     }
 
     let native_dir = out_dir.join("cmake");
@@ -95,31 +118,36 @@ fn main() {
     let export_object = native_dir.join(EXPORT_OBJECT);
     let preview_device_code = native_dir.join("pm_u5_render_preview.device_code");
     let export_device_code = native_dir.join("pm_u5_render_export.device_code");
-    for path in [
-        &archive_path,
-        &manifest,
-        &preview_object,
-        &export_object,
-        &preview_device_code,
-        &export_device_code,
-    ] {
+    for path in [&archive_path, &manifest, &preview_object, &export_object] {
         require_file(path);
+    }
+    if backend != "cpu" {
+        require_file(&preview_device_code);
+        require_file(&export_device_code);
     }
 
     let manifest_bytes = read_file(&manifest);
     let preview_object_bytes = read_file(&preview_object);
     let export_object_bytes = read_file(&export_object);
-    let preview_device_code_bytes = read_file(&preview_device_code);
-    let export_device_code_bytes = read_file(&export_device_code);
+    let preview_device_code_bytes = (backend != "cpu").then(|| read_file(&preview_device_code));
+    let export_device_code_bytes = (backend != "cpu").then(|| read_file(&export_device_code));
     let archive_bytes = read_file(&archive_path);
     let manifest_sha256 = sha256_bytes(&manifest_bytes);
     let preview_object_sha256 = sha256_bytes(&preview_object_bytes);
     let export_object_sha256 = sha256_bytes(&export_object_bytes);
-    let preview_device_code_sha256 = sha256_bytes(&preview_device_code_bytes);
-    let export_device_code_sha256 = sha256_bytes(&export_device_code_bytes);
+    let preview_device_code_sha256 = preview_device_code_bytes
+        .as_deref()
+        .map(sha256_bytes)
+        .unwrap_or_else(|| "none".to_owned());
+    let export_device_code_sha256 = export_device_code_bytes
+        .as_deref()
+        .map(sha256_bytes)
+        .unwrap_or_else(|| "none".to_owned());
     let linked_archive_sha256 = sha256_bytes(&archive_bytes);
     let manifest_text = std::str::from_utf8(&manifest_bytes)
         .unwrap_or_else(|error| panic!("{} is not UTF-8: {error}", manifest.display()));
+    require_manifest_value(manifest_text, "backend", backend);
+    require_manifest_value(manifest_text, "target_request", target);
     require_manifest_value(
         manifest_text,
         "tone_color_preview_object_sha256",
@@ -145,6 +173,16 @@ fn main() {
         "linked_archive_sha256",
         &linked_archive_sha256,
     );
+    if backend != "cuda" {
+        verify_portable_authority(
+            repo_root,
+            backend,
+            target,
+            manifest_text,
+            &archive_path,
+            &linked_archive_sha256,
+        );
+    }
 
     let sealed_archive = seal_archive_for_link(&archive_bytes, &out_dir);
     require_archive_member(&sealed_archive.path, PREVIEW_OBJECT, &preview_object_bytes);
@@ -155,6 +193,8 @@ fn main() {
     println!("cargo:rustc-link-lib=dylib=pthread");
     println!("cargo:rustc-link-lib=dylib=m");
     println!("cargo:rustc-link-arg=-Wl,--exclude-libs,ALL");
+    println!("cargo:rustc-env=PM_HALIDE_BACKEND={backend}");
+    println!("cargo:rustc-env=PM_HALIDE_TARGET={target}");
     println!(
         "cargo:rustc-env=PM_HALIDE_AOT_BUILD_DIR={}",
         out_dir.display()
@@ -168,6 +208,93 @@ fn main() {
     println!("cargo:rustc-env=PM_HALIDE_U5_EXPORT_DEVICE_CODE_SHA256={export_device_code_sha256}");
     println!("cargo:rustc-env=PM_HALIDE_LINKED_ARCHIVE_SHA256={linked_archive_sha256}");
     drop(sealed_archive);
+}
+
+fn authority_value<'a>(text: &'a str, section: &str, key: &str) -> &'a str {
+    let mut active = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            active = line == format!("[{section}]");
+            continue;
+        }
+        if active {
+            if let Some(value) = line.strip_prefix(&format!("{key} = \"")) {
+                return value
+                    .strip_suffix('"')
+                    .unwrap_or_else(|| panic!("portable authority {section}.{key} is malformed"));
+            }
+        }
+    }
+    panic!("portable authority lacks {section}.{key}");
+}
+
+fn verify_portable_authority(
+    repo_root: &Path,
+    backend: &str,
+    target: &str,
+    manifest: &str,
+    archive: &Path,
+    linked_archive_sha256: &str,
+) {
+    let authority_path = repo_root.join(PORTABLE_AUTHORITY);
+    let authority_bytes = read_file(&authority_path);
+    let authority_text = std::str::from_utf8(&authority_bytes)
+        .unwrap_or_else(|error| panic!("{} is not UTF-8: {error}", authority_path.display()));
+    require_manifest_value(
+        manifest,
+        "portable_authority_sha256",
+        &sha256_bytes(&authority_bytes),
+    );
+    for (authority_key, manifest_key) in [
+        ("target_request", "target_request"),
+        ("object_set_sha256", "object_set_sha256"),
+        ("runtime_object_sha256", "runtime_object_sha256"),
+        (
+            "candidate_bridge_archive_sha256",
+            "candidate_bridge_archive_sha256",
+        ),
+        (
+            "source_bridge_archive_sha256",
+            "source_bridge_archive_sha256",
+        ),
+        ("ai_bridge_archive_sha256", "ai_bridge_archive_sha256"),
+        (
+            "candidate_device_code_sha256",
+            "candidate_device_code_sha256",
+        ),
+        (
+            "preview_device_code_sha256",
+            "u5_preview_device_code_sha256",
+        ),
+        ("export_device_code_sha256", "u5_export_device_code_sha256"),
+        ("linked_archive_sha256", "linked_archive_sha256"),
+    ] {
+        let expected = authority_value(authority_text, backend, authority_key);
+        require_manifest_value(manifest, manifest_key, expected);
+    }
+    if authority_value(authority_text, backend, "target_request") != target
+        || authority_value(authority_text, backend, "linked_archive_sha256")
+            != linked_archive_sha256
+    {
+        panic!("portable authority does not match the selected backend artifact");
+    }
+    let output = Command::new("ar")
+        .arg("t")
+        .arg(archive)
+        .output()
+        .expect("failed to inspect portable archive members");
+    if !output.status.success() {
+        panic!("failed to inspect portable archive members");
+    }
+    let observed = String::from_utf8(output.stdout)
+        .expect("portable archive member list is not UTF-8")
+        .lines()
+        .collect::<Vec<_>>()
+        .join(",");
+    if observed != authority_value(authority_text, "archive", "members") {
+        panic!("portable archive member set differs from checked-in authority");
+    }
 }
 
 fn read_file(path: &Path) -> Vec<u8> {
@@ -262,7 +389,10 @@ fn seal_archive_for_link(bytes: &[u8], out_dir: &Path) -> SealedLinkArchive {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .unwrap_or_else(|error| panic!("failed to retain sealed Halide link archive: {error}"));
+        .unwrap_or_else(|error| {
+            let _ = fs::remove_file(&marker);
+            panic!("failed to retain sealed Halide link archive: {error}")
+        });
     let path = PathBuf::from(format!("/proc/{}/fd/{raw_fd}", holder.id()));
     let retained = read_file(&path);
     if retained != bytes {

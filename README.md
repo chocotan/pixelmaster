@@ -1,6 +1,6 @@
 # PixelMaster
 
-桌面端 AI 人像精修软件（对标像素蛋糕/图灵精修）——Tauri v2 + Rust(wgpu) + React 19。
+桌面端 AI 人像精修软件（对标像素蛋糕/图灵精修）——Tauri v2 + stock Halide 21 AOT workers + React 19。
 
 ## 文档导航
 
@@ -23,41 +23,48 @@
 
 ```bash
 pnpm install
-pnpm tauri dev                      # 开发模式（vite + cargo）
+export PM_HALIDE_ROOT=/tmp/pixelmaster-halide-u3/toolchain/Halide-21.0.0-x86-64-linux
+export CARGO_TARGET_DIR=/tmp/pixelmaster-dev-cpu
+cargo build --manifest-path src-tauri/Cargo.toml -p pm-halide-worker \
+  --no-default-features --features halide-cpu --bin pm-halide-worker
+PM_HALIDE_WORKER="$CARGO_TARGET_DIR/debug/pm-halide-worker" pnpm tauri dev
 ```
+
+`PM_HALIDE_WORKER` 是严格单worker override；probe失败时不会改选其他backend。自动选择仅用于已staging/package的`pm-halide-worker-{cuda,opencl,cpu}`，顺序固定为CUDA、OpenCL、CPU。
 
 ## 构建与运行
 
 ```bash
 pnpm build
-cargo build --manifest-path src-tauri/Cargo.toml --release
-PM_MODELS="$PWD/models" src-tauri/target/release/pixelmaster
-
-# 无头回归（免鼠标预载指定文件）
-PM_MODELS="$PWD/models" \
-PM_OPEN="$PWD/example-raw/DSC08188.ARW" \
-src-tauri/target/release/pixelmaster
+PM_HALIDE_ROOT=/tmp/pixelmaster-halide-u3/toolchain/Halide-21.0.0-x86-64-linux \
+PM_HALIDE_AOT_BUILD_DIR=/tmp/pixelmaster-halide-cuda-authority \
+PM_HALIDE_U8_EVIDENCE_DIR=/tmp/pixelmaster-halide-release \
+scripts/verify-halide-release.sh
 ```
+
+该release入口构建CUDA/OpenCL/CPU三套独立worker、生成真实Debian包，并验证安装包自动选择和CPU fallback。不要用裸`cargo build --release`代替package authority。
 
 ## 引擎工具（src-tauri/engine）
 
 ```bash
-cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin spike
-cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin spike -- --decode <文件>
-cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin hslprobe
+cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --bin halideprotocol -- <worker>
+cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin halidecandidate -- <worker>
 ```
+
+`halidecandidate` 验证 CUDA render/algorithm/performance contract，但不是 25MP SLA 的独立签发工具。reference tuple 和 ordinal-0 UUID 只由 release + final aggregate gates 绑定。
 
 ## 系统依赖（Linux）
 
-`libraw` `clang`（bindgen）`webkit2gtk-4.1` `vulkan-icd-loader`
+`libraw` `clang`（bindgen）`webkit2gtk-4.1` `cmake` `ninja`。CUDA backend需要NVIDIA driver；OpenCL backend需要厂商ICD；CPU fallback不需要GPU runtime。
 
 Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验证步骤见 `docs/09-换机交接与后续开发指南.md`。
 
 ## 架构硬约束
 
-1. 单 GPU 栈：仅 Rust 侧 wgpu 触碰像素，WebView 只贴最终帧
-2. 像素永不走 JSON IPC：参数走 JSON，帧走二进制通道
-3. RAW 解码用系统 LibRaw（RawTherapee 同款）；项目将开源（GPL-3.0 兼容）
+1. 产品像素只由stock Halide 21 AOT graph执行；CUDA、OpenCL和CPU各自位于独立worker进程
+2. 自动选择严格为`CUDA -> OpenCL -> CPU`，每个候选必须通过2秒代表render、source-cache和真实fused adjusted product render probe
+3. 像素永不走JSON IPC：参数走JSON，帧和sidecar走sealed二进制映射
+4. RAW解码保留系统LibRaw；ONNX Runtime保留在明确AI边界
 
 ## 前端结构（src/）
 
@@ -81,6 +88,9 @@ App.tsx             # 纯组合，无业务逻辑
 ## 测试
 
 ```bash
-# GPU 调色、人像区域、液化和修复的 release 像素门禁
-cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin selftest
+# 三worker、真实Debian、自动选择/fallback、fault和产品smoke
+scripts/verify-halide-release.sh
+
+# 仅在真实AMD GPU机器签发功能门；不包含长会话或性能SLA
+scripts/verify-halide-amd.sh
 ```

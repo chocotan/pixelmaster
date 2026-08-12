@@ -93,7 +93,7 @@ public:
             local_tone.gpu_tile(x, y, xo, yo, xi, yi, 16, 16,
                                 TailStrategy::GuardWithIf).unroll(c);
         } else {
-            local_tone.vectorize(x, 8).parallel(y).unroll(c);
+            local_tone.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
         }
     }
 };
@@ -179,7 +179,10 @@ public:
             frame.gpu_tile(x, y, xo, yo, xi, yi, 16, 16,
                            TailStrategy::GuardWithIf);
         } else {
-            frame.vectorize(x, 16).parallel(y);
+            Var xo{"xo_cpu"}, xi{"xi_cpu"};
+            frame.split(x, xo, xi, 16, TailStrategy::GuardWithIf)
+                .parallel(y)
+                .vectorize(xi);
         }
     }
 };

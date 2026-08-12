@@ -241,6 +241,14 @@ pub struct GpuIdentity {
     pub nvidia_kernel_driver: String,
     pub halide_target: String,
     pub ptx_target: String,
+    #[serde(default)]
+    pub platform_name: String,
+    #[serde(default)]
+    pub platform_vendor: String,
+    #[serde(default)]
+    pub device_vendor: String,
+    #[serde(default)]
+    pub device_type: String,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

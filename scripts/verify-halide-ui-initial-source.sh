@@ -30,6 +30,15 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+require_app_alive() {
+  local app_pid
+  app_pid="$(cat "$root/app.pid")"
+  if ! kill -0 "$app_pid" 2>/dev/null; then
+    tail -80 "$root/app.log" >&2 || true
+    return 1
+  fi
+}
+
 magick -size 960x640 gradient:'#102040-#e07040' -colorspace sRGB "$root/source-a.png"
 magick -size 960x640 pattern:checkerboard -fill '#20a060' -colorize 45% -colorspace sRGB "$root/source-b.png"
 chmod 600 "$root/source-a.png" "$root/source-b.png"
@@ -47,6 +56,9 @@ set -euo pipefail
 : "${PM_U8_UI_REAL_WORKER:?}"
 : "${PM_U8_UI_LAUNCH_COUNTER:?}"
 : "${PM_U8_UI_WORKER_PID:?}"
+if [[ "${1:-}" == probe ]]; then
+  exec "$PM_U8_UI_REAL_WORKER" "$@"
+fi
 lock="${PM_U8_UI_LAUNCH_COUNTER}.lock"
 exec 9>"$lock"
 flock 9
@@ -85,6 +97,7 @@ chmod 600 "$root/app.log" "$root/app.pid"
 
 window=''
 for _ in $(seq 1 80); do
+  require_app_alive
   window=$(wmctrl -lx | awk 'tolower($0) ~ /pixelmaster/ && !found {print $1; found=1}')
   [[ -n "$window" ]] && [[ "$(cat "$root/launch-counter.txt" 2>/dev/null || true)" == 1 ]] && break
   sleep 0.25
@@ -105,19 +118,24 @@ kill -9 "$(cat "$root/worker.pid")"
 wmctrl -i -a "$window"
 DISPLAY="$display" "$root/x11-click" $((x + 640)) $((y + 360))
 for _ in $(seq 1 120); do
+  require_app_alive
   [[ "$(cat "$root/launch-counter.txt" 2>/dev/null || true)" == 2 ]] && break
   sleep 0.25
 done
 [[ "$(cat "$root/launch-counter.txt")" == 2 ]]
+unavailable_visible=false
 for _ in $(seq 1 120); do
+  require_app_alive
   import -window "$window" "$root/unavailable-current.png"
   magick "$root/unavailable-current.png" -crop 240x90+195+420 +repage \
     -format '%[fx:mean.r],%[fx:mean.g],%[fx:mean.b]\n' info: > "$root/unavailable-button-current.txt"
   if awk -F, '($3 - $1) > 0.25 && ($3 - $2) > 0.08 { ok=1 } END { exit !ok }' "$root/unavailable-button-current.txt"; then
+    unavailable_visible=true
     break
   fi
   sleep 0.25
 done
+[[ "$unavailable_visible" == true ]]
 cp "$root/unavailable-current.png" "$root/unavailable.png"
 cp "$root/unavailable-button-current.txt" "$root/unavailable-button-rgb.txt"
 
@@ -143,6 +161,7 @@ awk '($1 + 0) < 0.002 { ok=1 } END { exit !ok }' "$root/blocked-switch-differenc
 
 DISPLAY="$display" "$root/x11-click" $((x + 317)) $((y + 463))
 for _ in $(seq 1 120); do
+  require_app_alive
   [[ "$(cat "$root/launch-counter.txt" 2>/dev/null || true)" == 3 ]] && break
   sleep 0.25
 done
@@ -150,6 +169,7 @@ done
 
 frame_published=false
 for _ in $(seq 1 120); do
+  require_app_alive
   import -window "$window" "$root/recovered-current.png"
   magick "$root/recovered-current.png" -crop 500x333+67+185 +repage -colorspace gray \
     -format '%[fx:mean],%[fx:standard_deviation]\n' info: > "$root/recovered-canvas-current.txt"

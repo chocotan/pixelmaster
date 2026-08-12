@@ -127,9 +127,9 @@ pub fn run() {
         .setup(|app| {
             // Engine creation is async; block once at startup (spike).
             // M0 proper will show a splash with decode progress instead.
-            let worker = pm_engine::ProductHalideEngine::resolve_worker_path()
+            let worker = pm_engine::ProductHalideEngine::resolve_worker()
                 .map_err(|e| format!("halide worker resolve failed: {e:#}"))?;
-            let product = pm_engine::ProductHalideEngine::spawn(&worker)
+            let product = pm_engine::ProductHalideEngine::spawn_resolved(worker)
                 .map_err(|e| format!("halide product engine init failed: {e:#}"))?;
             let home = app
                 .path()

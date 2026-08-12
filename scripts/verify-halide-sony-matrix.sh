@@ -218,7 +218,7 @@ lines=[
   f"measured_sample_count={m.get('measured_sample_count')}",
 ]
 open(out,"w").write("\n".join(lines)+"\n")
-if (w, h) != (4096, 6141) and pixels != 25153536:
+if (w, h) != (4096, 6141) or pixels != 25153536 or pixels != w * h:
     raise SystemExit(f"unexpected qualification extent {w}x{h} pixels={pixels}")
 if budget is None:
     raise SystemExit("qualification budget missing")

@@ -1,14 +1,14 @@
 use anyhow::{bail, Context, Result};
+use pm_engine::PinnedWorkerExecutable;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 const AOT_SOURCE_MANIFEST: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/aot-manifest.toml");
@@ -125,6 +125,8 @@ impl EmbeddedAotArtifacts {
 #[serde(deny_unknown_fields)]
 struct EmbeddedAotIdentity {
     schema_version: u32,
+    backend: String,
+    target_request: String,
     aot_build_dir: PathBuf,
     deterministic_manifest_sha256: String,
     artifacts: EmbeddedAotArtifacts,
@@ -244,9 +246,25 @@ impl MeasuredHarness {
 
 struct PinnedExecutable {
     requested_path: PathBuf,
-    execution_path: PathBuf,
     sha256: String,
-    _file: File,
+    executable: Option<PinnedWorkerExecutable>,
+}
+
+impl PinnedExecutable {
+    fn query_aot_identity(&self) -> Result<EmbeddedAotIdentity> {
+        let executable = self
+            .executable
+            .as_ref()
+            .context("measured worker executable ownership was already transferred")?;
+        let output = executable.run_and_wait("aot-build-identity")?;
+        parse_worker_aot_identity(output)
+    }
+
+    fn take(&mut self) -> Result<PinnedWorkerExecutable> {
+        self.executable
+            .take()
+            .context("measured worker executable ownership was already transferred")
+    }
 }
 
 pub struct PinnedInput {
@@ -302,6 +320,11 @@ impl PinnedInput {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct VerifiedWorkerProcess {
+    executable_sha256: String,
+}
+
 pub struct HalideProvenance {
     harness: MeasuredHarness,
     worker: PinnedExecutable,
@@ -316,7 +339,7 @@ impl HalideProvenance {
     pub fn verify(worker: &Path, canonical_aot_build_dir: &Path) -> Result<Self> {
         let harness = MeasuredHarness::capture()?;
         let worker = pin_executable(worker)?;
-        let embedded_aot = query_worker_aot_identity(&worker.execution_path)?;
+        let embedded_aot = worker.query_aot_identity()?;
         let worker_aot_build_dir = embedded_aot.aot_build_dir.clone();
         let canonical_aot_build_dir =
             canonical_aot_build_dir.canonicalize().with_context(|| {
@@ -332,10 +355,8 @@ impl HalideProvenance {
         let build = parse_build_manifest(&canonical_manifest)?;
         let source = current_source_identity()?;
         validate_build_identity(&build, &source)?;
-        validate_artifact_bytes(&canonical_aot_build_dir, &build, &source)?;
         let linked_archive_sha256 =
-            sha256_file(&canonical_aot_build_dir.join("cmake").join(LINKED_ARCHIVE))
-                .context("hash canonical linked Halide archive")?;
+            validate_artifact_bytes(&canonical_aot_build_dir, &build, &source)?;
         require_embedded_aot_identity_matches(
             &embedded_aot,
             &deterministic_manifest_sha256,
@@ -354,15 +375,15 @@ impl HalideProvenance {
         })
     }
 
-    pub fn measured_worker_path(&self) -> &Path {
-        &self.worker.execution_path
+    pub fn take_measured_worker(&mut self) -> Result<PinnedWorkerExecutable> {
+        self.worker.take()
     }
 
     pub fn worker_sha256(&self) -> &str {
         &self.worker.sha256
     }
 
-    pub fn verify_measured_process(&self, pid: u32) -> Result<String> {
+    pub(super) fn verify_measured_process(&self, pid: u32) -> Result<VerifiedWorkerProcess> {
         let process_executable = PathBuf::from(format!("/proc/{pid}/exe"));
         let process_sha256 = sha256_file(&process_executable)
             .with_context(|| format!("hash measured worker process {pid} executable"))?;
@@ -370,12 +391,18 @@ impl HalideProvenance {
             process_sha256 == self.worker.sha256,
             "measured worker process executable does not match the provenance-checked binary"
         );
-        Ok(process_sha256)
+        Ok(VerifiedWorkerProcess {
+            executable_sha256: process_sha256,
+        })
+    }
+
+    pub fn verify_worker_process(&self, pid: u32) -> Result<()> {
+        self.verify_measured_process(pid).map(|_| ())
     }
 
     pub fn performance_report(
         &self,
-        measured_process_executable_sha256: String,
+        measured_process: VerifiedWorkerProcess,
         measurement: PerformanceMeasurement<'_>,
     ) -> Result<HalidePerformanceReport> {
         let gate_passed = measurement
@@ -389,7 +416,7 @@ impl HalideProvenance {
             worker: WorkerReport {
                 path: self.worker.requested_path.clone(),
                 sha256: self.worker.sha256.clone(),
-                measured_process_executable_sha256,
+                measured_process_executable_sha256: measured_process.executable_sha256,
                 aot_build_dir: self.worker_aot_build_dir.clone(),
             },
             aot: AotReport {
@@ -469,77 +496,20 @@ fn pin_executable(worker: &Path) -> Result<PinnedExecutable> {
     let requested_path = worker
         .canonicalize()
         .with_context(|| format!("canonicalize measured worker {}", worker.display()))?;
-    let mut source = File::open(&requested_path)
-        .with_context(|| format!("open measured worker {}", requested_path.display()))?;
-    let metadata = source
-        .metadata()
-        .context("inspect measured worker executable")?;
-    anyhow::ensure!(
-        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0,
-        "measured worker must be a regular executable file"
-    );
-    let mut bytes = Vec::with_capacity(metadata.len().try_into().unwrap_or(0));
-    source
-        .read_to_end(&mut bytes)
-        .context("snapshot measured worker executable")?;
-    let sha256 = sha256_bytes(&bytes);
-
-    const MFD_EXEC: libc::c_uint = 0x0010;
-    let name = CString::new("pm-tonecheck-worker").expect("static memfd name");
-    let base_flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING;
-    let mut raw_fd = unsafe { libc::memfd_create(name.as_ptr(), base_flags | MFD_EXEC) };
-    if raw_fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
-        // MFD_EXEC was added in Linux 6.3. Older kernels execute memfds by default.
-        raw_fd = unsafe { libc::memfd_create(name.as_ptr(), base_flags) };
-    }
-    if raw_fd < 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("create measured worker executable memfd");
-    }
-    let mut file = unsafe { File::from_raw_fd(raw_fd) };
-    file.write_all(&bytes)
-        .context("write measured worker executable memfd")?;
-    file.seek(SeekFrom::Start(0))
-        .context("rewind measured worker executable memfd")?;
-    let chmod_result = unsafe { libc::fchmod(file.as_raw_fd(), 0o500) };
-    if chmod_result < 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("make measured worker memfd executable");
-    }
-    let seal_result = unsafe {
-        libc::fcntl(
-            file.as_raw_fd(),
-            libc::F_ADD_SEALS,
-            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL,
-        )
-    };
-    if seal_result < 0 {
-        return Err(std::io::Error::last_os_error())
-            .context("seal measured worker executable memfd");
-    }
-    let execution_path = proc_fd_path(file.as_raw_fd());
-    anyhow::ensure!(
-        sha256_file(&execution_path)? == sha256,
-        "sealed measured worker bytes changed before execution"
-    );
+    let executable = PinnedWorkerExecutable::snapshot(&requested_path)?;
+    let sha256 = executable.sha256().to_owned();
     Ok(PinnedExecutable {
         requested_path,
-        execution_path,
         sha256,
-        _file: file,
+        executable: Some(executable),
     })
 }
 
-fn query_worker_aot_identity(worker: &Path) -> Result<EmbeddedAotIdentity> {
-    let output = Command::new(worker)
-        .arg("aot-build-identity")
-        .output()
-        .with_context(|| format!("query {} aot-build-identity", worker.display()))?;
+fn parse_worker_aot_identity(output: std::process::Output) -> Result<EmbeddedAotIdentity> {
     if !output.status.success() {
         bail!(
-            "measured worker rejected aot-build-identity: status={}, stderr={}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            "measured worker rejected aot-build-identity: status={}",
+            output.status
         );
     }
     anyhow::ensure!(
@@ -587,8 +557,12 @@ fn require_embedded_aot_identity_matches(
     linked_archive_sha256: &str,
 ) -> Result<()> {
     anyhow::ensure!(
-        embedded.schema_version == 2,
+        embedded.schema_version == 3,
         "measured worker embedded AOT identity has an unsupported schema"
+    );
+    anyhow::ensure!(
+        embedded.backend == "cuda" && embedded.target_request == "host-cuda-cuda_capability_86",
+        "measured worker is not the canonical CUDA backend"
     );
     anyhow::ensure!(
         embedded.aot_build_dir.is_absolute(),
@@ -773,7 +747,7 @@ fn validate_artifact_bytes(
     worker_build_dir: &Path,
     build: &BTreeMap<String, String>,
     source: &CurrentSourceIdentity,
-) -> Result<()> {
+) -> Result<String> {
     let cmake = worker_build_dir.join("cmake");
     for (artifact, build_key, expected) in [
         (
@@ -838,7 +812,7 @@ fn validate_artifact_bytes(
         linked_archive_sha256 == source.expected_artifacts.linked_archive_sha256,
         "measured worker linked archive does not match the current source manifest"
     );
-    Ok(())
+    Ok(linked_archive_sha256)
 }
 
 #[cfg(test)]
@@ -933,7 +907,6 @@ mod tests {
     #[test]
     fn performance_report_strictly_serializes_measured_harness_identity() {
         let worker = pin_executable(&std::env::current_exe().unwrap()).unwrap();
-        let measured_worker_sha256 = worker.sha256.clone();
         let provenance = HalideProvenance {
             harness: MeasuredHarness::capture().unwrap(),
             worker,
@@ -943,9 +916,12 @@ mod tests {
             linked_archive_sha256: sha256_bytes(b"archive"),
             source: current_source_identity().unwrap(),
         };
+        let measured_process = provenance
+            .verify_measured_process(std::process::id())
+            .unwrap();
         let report = provenance
             .performance_report(
-                measured_worker_sha256,
+                measured_process,
                 PerformanceMeasurement {
                     schedule: "preview",
                     width: 4096,
@@ -1060,7 +1036,9 @@ mod tests {
     fn stale_worker_manifest_is_not_canonical() {
         let source = current_source_identity().unwrap();
         let embedded = EmbeddedAotIdentity {
-            schema_version: 2,
+            schema_version: 3,
+            backend: "cuda".to_owned(),
+            target_request: "host-cuda-cuda_capability_86".to_owned(),
             aot_build_dir: PathBuf::from("/tmp/worker-aot"),
             deterministic_manifest_sha256: sha256_bytes(b"stale"),
             artifacts: EmbeddedAotArtifacts::from_expected(
@@ -1082,7 +1060,9 @@ mod tests {
     fn substituted_linked_archive_is_rejected() {
         let source = current_source_identity().unwrap();
         let embedded = EmbeddedAotIdentity {
-            schema_version: 2,
+            schema_version: 3,
+            backend: "cuda".to_owned(),
+            target_request: "host-cuda-cuda_capability_86".to_owned(),
             aot_build_dir: PathBuf::from("/tmp/worker-aot"),
             deterministic_manifest_sha256: sha256_bytes(b"canonical"),
             artifacts: EmbeddedAotArtifacts::from_expected(
@@ -1118,7 +1098,9 @@ mod tests {
 
         let source = current_source_identity().unwrap();
         let embedded = EmbeddedAotIdentity {
-            schema_version: 2,
+            schema_version: 3,
+            backend: "cuda".to_owned(),
+            target_request: "host-cuda-cuda_capability_86".to_owned(),
             aot_build_dir: reported.clone(),
             deterministic_manifest_sha256: sha256_bytes(b"compile-time"),
             artifacts: EmbeddedAotArtifacts::from_expected(
@@ -1174,6 +1156,31 @@ mod tests {
     }
 
     #[test]
+    fn failed_aot_identity_does_not_echo_worker_controlled_stderr() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "pixelmaster-tonecheck-aot-stderr-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let worker = root.join("stderr-worker");
+        fs::write(&worker, b"#!/bin/sh\nprintf '%s' \"$0\" >&2\nexit 9\n").unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let pinned = pin_executable(&worker).unwrap();
+        let error = match pinned.query_aot_identity() {
+            Ok(_) => panic!("failing aot identity unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        let rendered = format!("{error:#}");
+        assert!(rendered.contains("rejected aot-build-identity"));
+        assert!(!rendered.contains("/proc/"));
+        assert!(!rendered.contains("stderr-worker"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn executable_fd_survives_atomic_path_replacement() {
         let root = std::env::temp_dir().join(format!(
             "pixelmaster-tonecheck-provenance-executable-{}",
@@ -1191,7 +1198,12 @@ mod tests {
         fs::set_permissions(&replacement, fs::Permissions::from_mode(0o700)).unwrap();
         fs::rename(&replacement, &worker).unwrap();
 
-        let output = Command::new(&pinned.execution_path).output().unwrap();
+        let output = pinned
+            .executable
+            .as_ref()
+            .unwrap()
+            .run_and_wait("")
+            .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"old\n");
         drop(pinned);
@@ -1213,17 +1225,31 @@ mod tests {
         let pinned = pin_executable(&worker).unwrap();
 
         fs::write(&worker, b"#!/bin/sh\nprintf '%s\\n' new\n").unwrap();
-        let output = Command::new(&pinned.execution_path).output().unwrap();
+        let output = pinned
+            .executable
+            .as_ref()
+            .unwrap()
+            .run_and_wait("")
+            .unwrap();
         assert!(output.status.success());
         assert_eq!(output.stdout, b"old\n");
         assert_eq!(pinned.sha256, sha256_bytes(original));
-        let write_result = fs::OpenOptions::new()
-            .write(true)
-            .open(&pinned.execution_path)
-            .and_then(|mut writer| writer.write_all(b"substituted"));
-        assert!(write_result.is_err());
+        pinned.executable.as_ref().unwrap().verify_seals().unwrap();
         drop(pinned);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn executable_ownership_can_only_be_transferred_once() {
+        let mut pinned = pin_executable(&std::env::current_exe().unwrap()).unwrap();
+        let sha256 = pinned.sha256.clone();
+        let executable = pinned.take().unwrap();
+        assert_eq!(executable.sha256(), sha256);
+        assert!(pinned
+            .take()
+            .unwrap_err()
+            .to_string()
+            .contains("transferred"));
     }
 
     #[test]
@@ -1315,7 +1341,10 @@ mod tests {
         for (_, key, bytes) in fixtures {
             build.insert(key.to_owned(), sha256_bytes(bytes));
         }
-        validate_artifact_bytes(&root, &build, &source).unwrap();
+        assert_eq!(
+            validate_artifact_bytes(&root, &build, &source).unwrap(),
+            source.expected_artifacts.linked_archive_sha256
+        );
 
         for (name, _, original) in fixtures {
             fs::write(cmake.join(name), b"substituted").unwrap();

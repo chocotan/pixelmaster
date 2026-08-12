@@ -83,6 +83,10 @@ fn protocol_json_carries_a_version() {
             nvidia_kernel_driver: "test".into(),
             halide_target: "host-cuda-cuda_capability_86".into(),
             ptx_target: "sm_86".into(),
+            platform_name: String::new(),
+            platform_vendor: String::new(),
+            device_vendor: "NVIDIA Corporation".into(),
+            device_type: "gpu".into(),
         },
     })
     .unwrap();
@@ -695,7 +699,6 @@ fn socket_deadline_and_peer_exit_are_bounded() {
     assert!(waiting.recv().is_err());
     assert!(started.elapsed() < Duration::from_millis(100));
 }
-
 
 #[test]
 fn contract_version_is_four_after_u6_wire_break() {

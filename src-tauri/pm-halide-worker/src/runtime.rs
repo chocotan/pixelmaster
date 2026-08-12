@@ -20,6 +20,10 @@ struct NativeGpuIdentity {
     cuda_driver_api_version: i32,
     name: [c_char; 256],
     uuid: [c_char; 64],
+    platform_name: [c_char; 256],
+    platform_vendor: [c_char; 256],
+    device_vendor: [c_char; 256],
+    device_type: [c_char; 32],
 }
 
 #[cfg(feature = "halide-aot")]
@@ -41,9 +45,11 @@ struct NativeRenderMetrics {
 
 #[cfg(feature = "halide-aot")]
 const _: () = {
-    assert!(std::mem::size_of::<NativeGpuIdentity>() == 336);
+    assert!(std::mem::size_of::<NativeGpuIdentity>() == 1136);
     assert!(std::mem::offset_of!(NativeGpuIdentity, name) == 16);
     assert!(std::mem::offset_of!(NativeGpuIdentity, uuid) == 272);
+    assert!(std::mem::offset_of!(NativeGpuIdentity, platform_name) == 336);
+    assert!(std::mem::offset_of!(NativeGpuIdentity, device_type) == 1104);
     assert!(std::mem::size_of::<NativeRenderMetrics>() == 80);
     assert!(std::mem::offset_of!(NativeRenderMetrics, checksum) == 48);
     assert!(std::mem::offset_of!(NativeRenderMetrics, non_finite_inputs) == 72);
@@ -52,6 +58,11 @@ const _: () = {
 #[cfg(feature = "halide-aot")]
 unsafe extern "C" {
     fn pm_u1_probe(
+        identity: *mut NativeGpuIdentity,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u1_probe_opencl(
         identity: *mut NativeGpuIdentity,
         error: *mut c_char,
         error_capacity: usize,
@@ -827,6 +838,7 @@ const fn model_index(model: TensorModel) -> i32 {
 
 #[cfg(feature = "halide-aot")]
 pub fn probe() -> Result<GpuIdentity> {
+    let backend = env!("PM_HALIDE_BACKEND");
     let mut native = NativeGpuIdentity {
         device_index: -1,
         compute_capability_major: 0,
@@ -834,22 +846,124 @@ pub fn probe() -> Result<GpuIdentity> {
         cuda_driver_api_version: 0,
         name: [0; 256],
         uuid: [0; 64],
+        platform_name: [0; 256],
+        platform_vendor: [0; 256],
+        device_vendor: [0; 256],
+        device_type: [0; 32],
     };
-    let mut error = [0 as c_char; ERROR_CAPACITY];
-    let status = unsafe { pm_u1_probe(&mut native, error.as_mut_ptr(), error.len()) };
-    check_native(status, &error, "CUDA probe")?;
+    if backend == "cuda" {
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe { pm_u1_probe(&mut native, error.as_mut_ptr(), error.len()) };
+        check_native(status, &error, "CUDA identity probe")?;
+    } else if backend == "opencl" {
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe { pm_u1_probe_opencl(&mut native, error.as_mut_ptr(), error.len()) };
+        check_native(status, &error, "OpenCL identity probe")?;
+        // Pin stock Halide to the exact device selected and attested above before
+        // its OpenCL runtime performs its first lazy context initialization.
+        std::env::set_var("HL_GPU_DEVICE", native.device_index.to_string());
+    }
+
+    // Every selectable backend must execute both a representative render and
+    // the product's mandatory source-cache/preview path in this process.
+    let metrics = render(RenderExtent::preview(8, 8)?, CandidateCase::Neutral, 0.0, 1)
+        .with_context(|| format!("{backend} backend execution probe"))?;
+    if metrics.checksum == 0 {
+        bail!("{backend} backend execution probe returned an empty frame");
+    }
+    probe_source_cache(backend)?;
+
+    if backend == "cpu" {
+        return Ok(GpuIdentity {
+            backend: backend.to_owned(),
+            device_index: -1,
+            name: cpu_model_name().unwrap_or_else(|| "Host CPU".to_owned()),
+            uuid: String::new(),
+            compute_capability_major: 0,
+            compute_capability_minor: 0,
+            cuda_driver_api_version: 0,
+            nvidia_kernel_driver: String::new(),
+            halide_target: env!("PM_HALIDE_TARGET").to_owned(),
+            ptx_target: String::new(),
+            platform_name: String::new(),
+            platform_vendor: String::new(),
+            device_vendor: String::new(),
+            device_type: "cpu".to_owned(),
+        });
+    }
+
     Ok(GpuIdentity {
-        backend: "cuda".to_owned(),
+        backend: backend.to_owned(),
         device_index: native.device_index,
         name: char_array(&native.name)?,
         uuid: char_array(&native.uuid)?,
         compute_capability_major: native.compute_capability_major,
         compute_capability_minor: native.compute_capability_minor,
         cuda_driver_api_version: native.cuda_driver_api_version,
-        nvidia_kernel_driver: nvidia_kernel_driver().unwrap_or_else(|| "unknown".to_owned()),
-        halide_target: "host-cuda-cuda_capability_86".to_owned(),
-        ptx_target: "sm_86".to_owned(),
+        nvidia_kernel_driver: if backend == "cuda" {
+            nvidia_kernel_driver().unwrap_or_else(|| "unknown".to_owned())
+        } else {
+            String::new()
+        },
+        halide_target: env!("PM_HALIDE_TARGET").to_owned(),
+        ptx_target: if backend == "cuda" {
+            "sm_86".to_owned()
+        } else {
+            String::new()
+        },
+        platform_name: char_array(&native.platform_name)?,
+        platform_vendor: char_array(&native.platform_vendor)?,
+        device_vendor: if backend == "cuda" {
+            "NVIDIA".to_owned()
+        } else {
+            char_array(&native.device_vendor)?
+        },
+        device_type: if backend == "cuda" {
+            "gpu".to_owned()
+        } else {
+            char_array(&native.device_type)?
+        },
     })
+}
+
+#[cfg(feature = "halide-aot")]
+fn probe_source_cache(backend: &str) -> Result<()> {
+    let one = half::f16::from_f32(1.0).to_bits().to_ne_bytes();
+    let mid = half::f16::from_f32(0.25).to_bits().to_ne_bytes();
+    let mut rgba_f16 = Vec::with_capacity(2 * 2 * 4 * 2);
+    for _ in 0..4 {
+        for channel in 0..4 {
+            rgba_f16.extend_from_slice(if channel == 3 { &one } else { &mid });
+        }
+    }
+    let mut cache = NativeSourceCache::build(&rgba_f16, 2, 2, SourceEncoding::LinearSrgb)
+        .with_context(|| format!("{backend} product source-cache probe"))?;
+    let frame = cache
+        .render(RenderExtent::preview(2, 2)?)
+        .with_context(|| format!("{backend} product source-preview probe"))?;
+    if frame.len() != 16 || frame.iter().all(|byte| *byte == 0) {
+        bail!("{backend} product source probe returned an empty frame");
+    }
+    let extent = RenderExtent::preview(2, 2)?;
+    let adjusted = cache
+        .render_adjusted_region(
+            RenderRegion::preview(extent),
+            RenderPurpose::Preview,
+            &RenderParameterBlock::default(),
+        )
+        .with_context(|| format!("{backend} fused product render probe"))?;
+    if adjusted.len() != 16 || adjusted.iter().all(|byte| *byte == 0) {
+        bail!("{backend} fused product render probe returned an empty frame");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "halide-aot")]
+fn cpu_model_name() -> Option<String> {
+    std::fs::read_to_string("/proc/cpuinfo")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("model name\t: ").map(str::to_owned))
 }
 
 #[cfg(not(feature = "halide-aot"))]
