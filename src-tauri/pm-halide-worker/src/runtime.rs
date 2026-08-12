@@ -115,6 +115,20 @@ unsafe extern "C" {
         slot: u32,
         bytes: *const u8,
         byte_len: usize,
+        width: u32,
+        height: u32,
+        channels: u32,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn pm_u6_source_cache_load_inpaint(
+        handle: *mut c_void,
+        bytes: *const u8,
+        byte_len: usize,
+        width: u32,
+        height: u32,
+        channels: u32,
+        source_revision: u64,
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
@@ -279,17 +293,58 @@ impl NativeSourceCache {
         check_native(status, &error, "Halide U3 source-analysis rebuild")
     }
 
+    pub fn load_inpaint(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        channels: u16,
+        source_revision: u64,
+    ) -> Result<()> {
+        let descriptor = pm_render_contract::MappingDescriptor::tight(
+            pm_render_contract::MappingRole::Sidecar,
+            pm_render_contract::ElementType::U8,
+            width,
+            height,
+            channels,
+            1,
+            1,
+        )?;
+        let header = pm_render_contract::validate_inpaint_bundle(descriptor, bytes)?;
+        anyhow::ensure!(
+            header.source_revision == source_revision,
+            "inpaint bundle belongs to another source revision"
+        );
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u6_source_cache_load_inpaint(
+                self.handle,
+                bytes.as_ptr(),
+                bytes.len(),
+                width,
+                height,
+                u32::from(channels),
+                source_revision,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U6 inpaint cache build")
+    }
+
     pub fn load_render_sidecar(
         &mut self,
         kind: pm_render_contract::SidecarKind,
         bytes: &[u8],
+        width: u32,
+        height: u32,
+        channels: u16,
     ) -> Result<()> {
         let slot = match kind {
             pm_render_contract::SidecarKind::FaceMask => 0,
             pm_render_contract::SidecarKind::BodyMask => 2,
             pm_render_contract::SidecarKind::Curve => 3,
             pm_render_contract::SidecarKind::ColorEditor => 4,
-            pm_render_contract::SidecarKind::Inpaint => 5,
             _ => bail!("{kind:?} does not use the generic U4 sidecar cache"),
         };
         let mut error = [0 as c_char; ERROR_CAPACITY];
@@ -317,12 +372,15 @@ impl NativeSourceCache {
                     slot,
                     bytes.as_ptr(),
                     bytes.len(),
+                    width,
+                    height,
+                    u32::from(channels),
                     error.as_mut_ptr(),
                     error.len(),
                 )
             }
         };
-        check_native(status, &error, "Halide U4 sidecar cache build")
+        check_native(status, &error, "Halide render-sidecar cache build")
     }
 
     pub fn load_geometry(&mut self, anchors: &[u8]) -> Result<()> {
@@ -515,6 +573,9 @@ impl NativeSourceCache {
         &mut self,
         _kind: pm_render_contract::SidecarKind,
         _bytes: &[u8],
+        _width: u32,
+        _height: u32,
+        _channels: u16,
     ) -> Result<()> {
         bail!("sidecar cache requires the development-only halide-aot feature")
     }

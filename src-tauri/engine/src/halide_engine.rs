@@ -189,8 +189,13 @@ impl HalideEngine {
         self.client()?.cancel_ai_transaction(transaction, reason)
     }
 
-    pub fn load_sidecar(&self, kind: SidecarKind, mapping: SealedMemfd) -> Result<()> {
-        self.client()?.load_sidecar(kind, mapping)
+    pub fn load_sidecar(
+        &self,
+        kind: SidecarKind,
+        mapping: SealedMemfd,
+        source_revision: u64,
+    ) -> Result<()> {
+        self.client()?.load_sidecar(kind, mapping, source_revision)
     }
 
     pub fn request_frame(

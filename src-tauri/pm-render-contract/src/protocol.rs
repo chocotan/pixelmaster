@@ -22,9 +22,9 @@ pub const MAX_PROTOCOL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
-pub const RENDER_SCHEMA_REVISION: u64 = 3;
-pub const AOT_PIPELINE_REVISION: u64 = 3;
-pub const RENDER_PARAMETER_FLOATS: usize = 160;
+pub const RENDER_SCHEMA_REVISION: u64 = 7;
+pub const AOT_PIPELINE_REVISION: u64 = 7;
+pub const RENDER_PARAMETER_FLOATS: usize = 256;
 
 pub mod render_parameter_index {
     pub const EXPOSURE: usize = 0;
@@ -63,13 +63,38 @@ pub mod render_parameter_index {
     pub const RGB_LEVELS_BASE: usize = 118;
     pub const CALIBRATION_MATRIX_BASE: usize = 133;
     pub const CALIBRATION_MATRIX_ENABLED: usize = 142;
+    pub const TEXTURE: usize = 143;
+    pub const CLARITY: usize = 144;
+    pub const DEHAZE: usize = 145;
+    pub const SHARPEN: usize = 146;
+    pub const NOISE_REDUCTION: usize = 147;
+    pub const SHARPEN_RADIUS: usize = 148;
+    pub const SHARPEN_DETAIL: usize = 149;
+    pub const COLOR_NOISE: usize = 150;
+    pub const LOCAL_TEXTURE: usize = 151;
+    pub const LOCAL_CLARITY: usize = 152;
+    pub const LOCAL_DEHAZE: usize = 153;
+    pub const SKIN_SMOOTH: usize = 154;
+    pub const BLEMISH: usize = 155;
+    pub const KEEP_TEXTURE: usize = 156;
+    pub const DEOIL: usize = 157;
+    pub const SKIN_TEXTURE: usize = 158;
+    pub const SKIN_GLOW: usize = 159;
+    pub const SKIN_WHITEN: usize = 160;
+    pub const SKIN_RUDDY: usize = 161;
+    pub const FACE_BRIGHT: usize = 162;
+    pub const FACE_SKIN_UNIFORM: usize = 163;
+    pub const GRAIN_AMOUNT: usize = 164;
+    pub const GRAIN_SIZE: usize = 165;
+    pub const VIGNETTE: usize = 166;
+    pub const VIGNETTE_MID: usize = 167;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderParameterBlock {
     pub lanes: [[f32; 4]; 32],
-    pub tail: [[f32; 4]; 8],
+    pub tail: [[f32; 4]; 32],
 }
 
 impl Default for RenderParameterBlock {
@@ -77,7 +102,7 @@ impl Default for RenderParameterBlock {
         use render_parameter_index as index;
         let mut block = Self {
             lanes: [[0.0; 4]; 32],
-            tail: [[0.0; 4]; 8],
+            tail: [[0.0; 4]; 32],
         };
         block.set(index::LEVELS_IN_WHITE, 1.0);
         block.set(index::LEVELS_GAMMA, 1.0);
@@ -86,11 +111,17 @@ impl Default for RenderParameterBlock {
         block.set(index::GRADING_BASE, 220.0);
         block.set(index::GRADING_BASE + 6, 40.0);
         block.set(index::GRADING_BASE + 9, 50.0);
+        block.set(index::SHARPEN_RADIUS, 1.0);
+        block.set(index::SHARPEN_DETAIL, 25.0);
+        block.set(index::KEEP_TEXTURE, 50.0);
+        block.set(index::GRAIN_SIZE, 1.0);
+        block.set(index::VIGNETTE_MID, 50.0);
         for channel in 0..3 {
             let base = index::RGB_LEVELS_BASE + channel * 5;
             block.set(base + 1, 1.0);
             block.set(base + 2, 1.0);
             block.set(base + 4, 1.0);
+            block.set(index::CALIBRATION_MATRIX_BASE + channel * 3 + channel, 1.0);
         }
         block
     }
@@ -123,6 +154,18 @@ impl RenderParameterBlock {
             .chain(self.tail.iter())
             .flat_map(|lane| lane.iter().copied())
             .collect()
+    }
+
+    pub fn as_canonical_bytes(&self) -> [u8; RENDER_PARAMETER_FLOATS * 4] {
+        let mut bytes = [0u8; RENDER_PARAMETER_FLOATS * 4];
+        for (index, value) in self.as_flat_vec().into_iter().enumerate() {
+            bytes[index * 4..(index + 1) * 4].copy_from_slice(&value.to_bits().to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn bitwise_eq(&self, other: &Self) -> bool {
+        self.as_canonical_bytes() == other.as_canonical_bytes()
     }
 
     pub fn validate(&self) -> ProtocolResult<()> {
@@ -426,8 +469,9 @@ impl SidecarKind {
             }
             Self::Inpaint => {
                 descriptor.role == MappingRole::Sidecar
-                    && descriptor.element_type == crate::ElementType::F16
+                    && descriptor.element_type == crate::ElementType::U8
                     && descriptor.channels == 4
+                    && descriptor.row_stride_bytes == u64::from(descriptor.width) * 4
             }
             Self::TensorInput | Self::TensorOutput => {
                 descriptor.role == MappingRole::AiTensor
@@ -558,6 +602,7 @@ pub enum Message {
     },
     LoadSidecar {
         kind: SidecarKind,
+        source_revision: u64,
         descriptor: MappingDescriptor,
     },
     Render {
@@ -657,7 +702,16 @@ impl Message {
                     ));
                 }
             }
-            Self::LoadSidecar { kind, descriptor } => {
+            Self::LoadSidecar {
+                kind,
+                source_revision,
+                descriptor,
+            } => {
+                if *source_revision == 0 {
+                    return Err(ProtocolError::InvalidPacket(
+                        "sidecar source revision must be non-zero".into(),
+                    ));
+                }
                 kind.validate_capacity(*descriptor)
                     .map_err(|error| ProtocolError::InvalidMapping(error.to_string()))?;
             }
@@ -986,11 +1040,23 @@ mod tests {
     }
 
     #[test]
+    fn legacy_contract_version_three_is_rejected_with_schema_mismatch() {
+        let payload = br#"{"type":"health-check"}"#;
+        assert!(matches!(
+            parse_packet(&packet(3, payload, 0), 0),
+            Err(ProtocolError::SchemaMismatch {
+                expected: 4,
+                actual: 3
+            })
+        ));
+    }
+
+    #[test]
     fn fixed_header_rejects_schema_length_and_fd_corruption() {
         let payload = br#"{"type":"health-check"}"#;
         assert_eq!(payload.len(), 23);
         let mut golden = vec![
-            80, 77, 82, 50, 3, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            80, 77, 82, 50, 4, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
         golden.extend_from_slice(payload);
         assert_eq!(packet(CONTRACT_VERSION as u16, payload, 0), golden);

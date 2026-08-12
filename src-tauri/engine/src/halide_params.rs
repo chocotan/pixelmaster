@@ -6,7 +6,7 @@ use pm_render_contract::{
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 3;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 7;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HalideSidecarDescriptor {
@@ -185,6 +185,52 @@ impl HalideParameterSnapshot {
             }
         }
         block.set(index::CALIBRATION_MATRIX_ENABLED, calibration_enabled);
+        for (offset, value) in [
+            params.texture,
+            params.clarity,
+            params.dehaze,
+            params.sharpen,
+            params.noise_reduction,
+            params.sharpen_radius,
+            params.sharpen_detail,
+            params.color_noise,
+            params.lt_texture,
+            params.lt_clarity,
+            params.lt_dehaze,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            block.set(index::TEXTURE + offset, value);
+        }
+        for (offset, value) in [
+            params.skin_smooth,
+            params.blemish,
+            params.keep_texture,
+            params.deoil,
+            params.skin_texture,
+            params.skin_glow,
+            params.skin_whiten,
+            params.skin_ruddy,
+            params.face_bright,
+            params.face_skin_uniform,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            block.set(index::SKIN_SMOOTH + offset, value);
+        }
+        for (offset, value) in [
+            params.grain_amount,
+            params.grain_size,
+            params.vignette,
+            params.vignette_mid,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            block.set(index::GRAIN_AMOUNT + offset, value);
+        }
         block
     }
 }

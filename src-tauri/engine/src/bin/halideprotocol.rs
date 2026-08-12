@@ -50,12 +50,14 @@ fn main() -> Result<()> {
             analysis_descriptor,
             &[0; 4],
         )?,
+        snapshot.source_revision,
     )?;
     let mask_descriptor =
         MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 2, 1, 77, 1)?;
     engine.load_sidecar(
         SidecarKind::SubjectMask,
         SealedMemfd::create("pm-halide-protocol-mask", mask_descriptor, &[0; 4])?,
+        snapshot.source_revision,
     )?;
     let render_snapshot = RevisionSnapshot {
         ai_revision: 1,
@@ -231,6 +233,7 @@ fn verify_automatic_restart_and_sidecar_replay(worker_path: &Path) -> Result<(Du
         engine.load_sidecar(
             SidecarKind::SubjectMask,
             SealedMemfd::create("pm-halide-restart-mask", mask_descriptor, &[0; 4])?,
+            snapshot.source_revision,
         )?;
         let render_snapshot = RevisionSnapshot {
             ai_revision: 1,
@@ -408,6 +411,7 @@ fn verify_transactional_source_replacement(worker_path: &Path) -> Result<()> {
             sidecar_a_descriptor,
             &[0; 1],
         )?,
+        snapshot_a.source_revision,
     )?;
     let failed_pid = engine.worker_pid()?;
     signal(failed_pid, libc::SIGKILL)?;
@@ -459,6 +463,7 @@ fn verify_transactional_source_replacement(worker_path: &Path) -> Result<()> {
         .load_sidecar(
             SidecarKind::SubjectMask,
             SealedMemfd::create("pm-halide-old-mask-after-b", sidecar_a_descriptor, &[0; 1])?,
+            snapshot_b.source_revision,
         )
         .is_ok()
     {

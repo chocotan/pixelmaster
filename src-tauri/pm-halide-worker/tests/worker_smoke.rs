@@ -1,9 +1,9 @@
 use pm_halide_worker::service;
 #[cfg(feature = "halide-aot")]
 use pm_render_contract::{
-    AiArtifactKind, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ReadOnlyTensorBundle,
-    RenderParameterBlock, SealedTensorBundle, TensorBundleDescriptor, TensorDirection, TensorModel,
-    TensorSlotDescriptor, TENSOR_ALIGNMENT,
+    build_inpaint_bundle, AiArtifactKind, AiArtifactPayloadDescriptor, AiTransaction, AiTransform,
+    InpaintBundlePatch, ReadOnlyTensorBundle, RenderParameterBlock, SealedTensorBundle,
+    TensorBundleDescriptor, TensorDirection, TensorModel, TensorSlotDescriptor, TENSOR_ALIGNMENT,
 };
 use pm_render_contract::{
     ElementType, ErrorCode, MappingDescriptor, MappingRole, Message, ProtocolSocket,
@@ -90,9 +90,28 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
         SealedMemfd::create("pm-worker-source-analysis", analysis_descriptor, &[0; 4]).unwrap();
     client
         .send(
+            29,
+            &Message::LoadSidecar {
+                kind: SidecarKind::SourceAnalysis,
+                source_revision: 2,
+                descriptor: analysis_descriptor,
+            },
+            &[analysis.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Error {
+            code: ErrorCode::StaleRevision,
+            ..
+        }
+    ));
+    client
+        .send(
             30,
             &Message::LoadSidecar {
                 kind: SidecarKind::SourceAnalysis,
+                source_revision: 3,
                 descriptor: analysis_descriptor,
             },
             &[analysis.as_fd()],
@@ -113,6 +132,7 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
             4,
             &Message::LoadSidecar {
                 kind: SidecarKind::AiMask,
+                source_revision: 3,
                 descriptor: sidecar_descriptor,
             },
             &[sidecar.as_fd()],
@@ -133,6 +153,7 @@ fn worker_service_accepts_sealed_source_and_rejects_stale_render() {
             5,
             &Message::LoadSidecar {
                 kind: SidecarKind::TensorInput,
+                source_revision: 3,
                 descriptor: tensor_descriptor,
             },
             &[tensor.as_fd()],
@@ -491,6 +512,7 @@ fn worker_rejects_invalid_u4_sidecars_before_cache_execution() {
             2,
             &Message::LoadSidecar {
                 kind: SidecarKind::Curve,
+                source_revision: 1,
                 descriptor: wrong_curve,
             },
             &[curve.as_fd()],
@@ -515,6 +537,7 @@ fn worker_rejects_invalid_u4_sidecars_before_cache_execution() {
             3,
             &Message::LoadSidecar {
                 kind: SidecarKind::Geometry,
+                source_revision: 1,
                 descriptor: overflow,
             },
             &[geometry.as_fd()],
@@ -868,6 +891,7 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
             2,
             &Message::LoadSidecar {
                 kind: SidecarKind::AiMask,
+                source_revision: 1,
                 descriptor: ai_mask_descriptor,
             },
             &[ai_mask.as_fd()],
@@ -891,6 +915,7 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
             3,
             &Message::LoadSidecar {
                 kind: SidecarKind::Geometry,
+                source_revision: 1,
                 descriptor: geometry_descriptor,
             },
             &[geometry.as_fd()],
@@ -909,6 +934,7 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
             4,
             &Message::LoadSidecar {
                 kind: SidecarKind::LocalTone,
+                source_revision: 1,
                 descriptor: local_descriptor,
             },
             &[local.as_fd()],
@@ -927,9 +953,32 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
             12,
             &Message::LoadSidecar {
                 kind: SidecarKind::SubjectMask,
+                source_revision: 1,
                 descriptor: subject_descriptor,
             },
             &[subject.as_fd()],
+        )
+        .unwrap();
+    assert!(matches!(
+        client.recv().unwrap().message,
+        Message::Ack { .. }
+    ));
+
+    let face_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 2, 4, 444, 6).unwrap();
+    let mut face_bytes = vec![0u8; face_descriptor.byte_len_usize().unwrap()];
+    face_bytes[0] = 255;
+    face_bytes[4] = 255;
+    let face = SealedMemfd::create("pm-u6-face-mask", face_descriptor, &face_bytes).unwrap();
+    client
+        .send(
+            14,
+            &Message::LoadSidecar {
+                kind: SidecarKind::FaceMask,
+                source_revision: 1,
+                descriptor: face_descriptor,
+            },
+            &[face.as_fd()],
         )
         .unwrap();
     assert!(matches!(
@@ -946,6 +995,7 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
             5,
             &Message::LoadSidecar {
                 kind: SidecarKind::Curve,
+                source_revision: 1,
                 descriptor: curve_descriptor,
             },
             &[curve.as_fd()],
@@ -987,6 +1037,7 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
         sidecars: SidecarRevisions {
             ai_mask: 9,
             geometry: 2,
+            face_mask: 6,
             subject_mask: 4,
             local_tone: 3,
             curve: 5,
@@ -1023,6 +1074,7 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
             7,
             &Message::LoadSidecar {
                 kind: SidecarKind::Curve,
+                source_revision: 1,
                 descriptor: next_curve_descriptor,
             },
             &[next_curve.as_fd()],
@@ -1066,6 +1118,7 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
             9,
             &Message::LoadSidecar {
                 kind: SidecarKind::Curve,
+                source_revision: 1,
                 descriptor: curve_descriptor,
             },
             &[stale_curve.as_fd()],
@@ -1086,7 +1139,7 @@ fn u4_sidecar_caches_are_independent_transactional_and_revisioned() {
             source_builds: 1,
             source_analysis_builds: 1,
             geometry_builds: 1,
-            mask_builds: 2,
+            mask_builds: 3,
             curve_builds: 2,
             renders: 2,
         }
@@ -1181,7 +1234,7 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
     let local_descriptor =
         MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 4, 1, 1, 446, 5).unwrap();
     let local = SealedMemfd::create("pm-u5-local", local_descriptor, &[255, 255, 0, 0]).unwrap();
-    engine.load_sidecar(SidecarKind::LocalTone, local).unwrap();
+    engine.load_sidecar(SidecarKind::LocalTone, local, baseline.source_revision).unwrap();
     let local_snapshot = RevisionSnapshot {
         sidecars: SidecarRevisions {
             local_tone: 5,
@@ -1212,20 +1265,71 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
     assert!(localized.as_slice()[0] > neutral.as_slice()[0]);
     assert_eq!(&localized.as_slice()[8..16], &neutral.as_slice()[8..16]);
 
+    let face_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 4, 1, 4, 446, 6).unwrap();
+    let mut face_bytes = vec![0u8; face_descriptor.byte_len_usize().unwrap()];
+    face_bytes[0] = 255;
+    face_bytes[4] = 255;
+    let face = SealedMemfd::create("pm-u6-portrait-face", face_descriptor, &face_bytes).unwrap();
+    engine.load_sidecar(SidecarKind::FaceMask, face, baseline.source_revision).unwrap();
+    let portrait_snapshot = RevisionSnapshot {
+        ai_revision: 6,
+        sidecars: SidecarRevisions {
+            face_mask: 6,
+            local_tone: 5,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 5,
+        generation: 5,
+        ..baseline
+    };
+    let portrait_adjustment = pm_engine::AdjustParams {
+        skin_smooth: 70.0,
+        keep_texture: 25.0,
+        skin_whiten: 60.0,
+        face_bright: 40.0,
+        ..Default::default()
+    };
+    let portrait_parameters = pm_engine::HalideParameterSnapshot::new(
+        5,
+        portrait_adjustment,
+        [
+            (SidecarKind::FaceMask, face_descriptor),
+            (SidecarKind::LocalTone, local_descriptor),
+        ],
+    )
+    .unwrap();
+    let portrait = engine
+        .request_adjusted_frame(
+            portrait_snapshot,
+            RenderExtent::preview(4, 1).unwrap(),
+            portrait_parameters,
+        )
+        .unwrap();
+    assert_ne!(&portrait.as_slice()[..8], &neutral.as_slice()[..8]);
+    assert_eq!(&portrait.as_slice()[8..16], &neutral.as_slice()[8..16]);
+
     let foreign_descriptor = MappingDescriptor {
         source_id: 999,
         ..local_descriptor
     };
+    let foreign_face_descriptor = MappingDescriptor {
+        source_id: 999,
+        ..face_descriptor
+    };
     let foreign_parameters = pm_engine::HalideParameterSnapshot::new(
-        5,
+        6,
         pm_engine::AdjustParams::default(),
-        [(SidecarKind::LocalTone, foreign_descriptor)],
+        [
+            (SidecarKind::FaceMask, foreign_face_descriptor),
+            (SidecarKind::LocalTone, foreign_descriptor),
+        ],
     )
     .unwrap();
     let foreign_snapshot = RevisionSnapshot {
-        params_revision: 5,
-        generation: 5,
-        ..local_snapshot
+        params_revision: 6,
+        generation: 6,
+        ..portrait_snapshot
     };
     let foreign_error = engine
         .request_adjusted_frame(
@@ -1239,9 +1343,9 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
         .contains("does not exactly match the render revision snapshot"));
 
     let monochrome_snapshot = RevisionSnapshot {
-        params_revision: 5,
-        generation: 5,
-        ..local_snapshot
+        params_revision: 6,
+        generation: 6,
+        ..portrait_snapshot
     };
     let mut monochrome_adjustment = pm_engine::AdjustParams {
         saturation: -100.0,
@@ -1250,9 +1354,12 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
     };
     monochrome_adjustment.hsl[0] = [100.0, 100.0, 100.0];
     let monochrome_parameters = pm_engine::HalideParameterSnapshot::new(
-        5,
+        6,
         monochrome_adjustment,
-        [(SidecarKind::LocalTone, local_descriptor)],
+        [
+            (SidecarKind::FaceMask, face_descriptor),
+            (SidecarKind::LocalTone, local_descriptor),
+        ],
     )
     .unwrap();
     let monochrome = engine
@@ -1301,7 +1408,7 @@ fn ai_mask_auxiliary_does_not_block_or_change_adjusted_rendering() {
     let mask_descriptor =
         MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 1, 448, 9).unwrap();
     let mask = SealedMemfd::create("pm-u5-ai-mask-auxiliary", mask_descriptor, &[255, 0]).unwrap();
-    engine.load_sidecar(SidecarKind::AiMask, mask).unwrap();
+    engine.load_sidecar(SidecarKind::AiMask, mask, baseline.source_revision).unwrap();
 
     let after_mask_snapshot = RevisionSnapshot {
         params_revision: 2,
@@ -1417,7 +1524,7 @@ fn worker_rejected_adjusted_snapshot_can_retry_after_render_sidecar_load() {
     )
     .unwrap();
     engine
-        .load_sidecar(SidecarKind::SubjectMask, subject)
+        .load_sidecar(SidecarKind::SubjectMask, subject, baseline.source_revision)
         .unwrap();
     let retry_parameters = pm_engine::HalideParameterSnapshot::new(
         2,
@@ -1471,6 +1578,219 @@ fn invalid_adjusted_parameters_do_not_restart_a_healthy_worker() {
 
 #[cfg(feature = "halide-aot")]
 #[test]
+fn u6_inpaint_bundle_is_source_relative_confined_and_tile_deterministic() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
+    let baseline = snapshot(451, 1);
+    let source_descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 8, 1, 4, 451, 1).unwrap();
+    let mut source_bytes = Vec::with_capacity(source_descriptor.byte_len as usize);
+    for value in [
+        0x3000u16, 0x3200, 0x3400, 0x3600, 0x3800, 0x3900, 0x3a00, 0x3b00,
+    ] {
+        for channel in [value, value, value, 0x3c00] {
+            source_bytes.extend_from_slice(&channel.to_le_bytes());
+        }
+    }
+    engine
+        .load_source_with_contract(
+            SealedMemfd::create("pm-u6-inpaint-source", source_descriptor, &source_bytes).unwrap(),
+            baseline,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata::default(),
+        )
+        .unwrap();
+    let neutral = pm_engine::HalideParameterSnapshot::new(
+        baseline.params_revision,
+        pm_engine::AdjustParams::default(),
+        [],
+    )
+    .unwrap();
+    let before = engine
+        .request_adjusted_frame(baseline, RenderExtent::preview(8, 1).unwrap(), neutral)
+        .unwrap();
+
+    let patch = [
+        255, 0, 0, 255, // opaque replacement at source x=2
+        0, 255, 0, 0, // transparent pixel at source x=3
+        0, 0, 255, 255, // opaque replacement at source x=4
+    ];
+    let bundle = build_inpaint_bundle(
+        8,
+        1,
+        baseline.source_revision,
+        &[InpaintBundlePatch {
+            source_rect: [2, 0, 3, 1],
+            rgba: &patch,
+        }],
+    )
+    .unwrap();
+    let inpaint_descriptor = bundle.mapping_descriptor(451, 7).unwrap();
+    engine
+        .load_sidecar(SidecarKind::Inpaint, SealedMemfd::create("pm-u6-inpaint-bundle", inpaint_descriptor, &bundle.bytes).unwrap(), baseline.source_revision)
+        .unwrap();
+    let active = RevisionSnapshot {
+        ai_revision: 7,
+        sidecars: SidecarRevisions {
+            inpaint: 7,
+            ..SidecarRevisions::default()
+        },
+        params_revision: 2,
+        generation: 2,
+        ..baseline
+    };
+    let active_parameters = pm_engine::HalideParameterSnapshot::new(
+        2,
+        pm_engine::AdjustParams::default(),
+        [(SidecarKind::Inpaint, inpaint_descriptor)],
+    )
+    .unwrap();
+    let after = engine
+        .request_adjusted_frame(
+            active,
+            RenderExtent::preview(8, 1).unwrap(),
+            active_parameters,
+        )
+        .unwrap();
+    for x in [0usize, 1, 3, 5, 6, 7] {
+        assert_eq!(
+            &after.as_slice()[x * 4..x * 4 + 4],
+            &before.as_slice()[x * 4..x * 4 + 4],
+            "ROI exterior and transparent pixels must remain byte-identical at x={x}"
+        );
+    }
+    assert_ne!(&after.as_slice()[8..12], &before.as_slice()[8..12]);
+    assert_ne!(&after.as_slice()[16..20], &before.as_slice()[16..20]);
+    assert!(after.as_slice()[8] > after.as_slice()[9]);
+    assert!(after.as_slice()[18] > after.as_slice()[16]);
+
+    let whole_snapshot = RevisionSnapshot {
+        params_revision: 3,
+        generation: 3,
+        ..active
+    };
+    let whole = engine
+        .request_adjusted_export_region(
+            whole_snapshot,
+            RenderRegion::export_tile(RenderExtent::preview(8, 1).unwrap(), 0, 0, 8, 1, 0).unwrap(),
+            pm_engine::HalideParameterSnapshot::new(
+                3,
+                pm_engine::AdjustParams::default(),
+                [(SidecarKind::Inpaint, inpaint_descriptor)],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let left_snapshot = RevisionSnapshot {
+        params_revision: 4,
+        generation: 4,
+        ..active
+    };
+    let left = engine
+        .request_adjusted_export_region(
+            left_snapshot,
+            RenderRegion::export_tile(RenderExtent::preview(4, 1).unwrap(), 0, 0, 8, 1, 0).unwrap(),
+            pm_engine::HalideParameterSnapshot::new(
+                4,
+                pm_engine::AdjustParams::default(),
+                [(SidecarKind::Inpaint, inpaint_descriptor)],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let right_snapshot = RevisionSnapshot {
+        params_revision: 5,
+        generation: 5,
+        ..active
+    };
+    let right = engine
+        .request_adjusted_export_region(
+            right_snapshot,
+            RenderRegion::export_tile(RenderExtent::preview(4, 1).unwrap(), 4, 0, 8, 1, 0).unwrap(),
+            pm_engine::HalideParameterSnapshot::new(
+                5,
+                pm_engine::AdjustParams::default(),
+                [(SidecarKind::Inpaint, inpaint_descriptor)],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(left.as_slice(), &whole.as_slice()[..16]);
+    assert_eq!(right.as_slice(), &whole.as_slice()[16..]);
+
+    let mut malformed_bytes = bundle.bytes.clone();
+    malformed_bytes[0] ^= 0xff;
+    let malformed_descriptor = MappingDescriptor {
+        revision: 8,
+        ..inpaint_descriptor
+    };
+    let malformed_error = engine
+        .load_sidecar(SidecarKind::Inpaint, SealedMemfd::create(
+                "pm-u6-inpaint-malformed",
+                malformed_descriptor,
+                &malformed_bytes,
+            )
+            .unwrap(), baseline.source_revision)
+        .expect_err("malformed inpaint bundle must fail before publication");
+    assert!(format!("{malformed_error:#}").contains("inpaint bundle"));
+    let preserved_snapshot = RevisionSnapshot {
+        params_revision: 6,
+        generation: 6,
+        ..active
+    };
+    let preserved = engine
+        .request_adjusted_frame(
+            preserved_snapshot,
+            RenderExtent::preview(8, 1).unwrap(),
+            pm_engine::HalideParameterSnapshot::new(
+                6,
+                pm_engine::AdjustParams::default(),
+                [(SidecarKind::Inpaint, inpaint_descriptor)],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(preserved.as_slice(), after.as_slice());
+
+    let replacement_source_descriptor = MappingDescriptor {
+        revision: 2,
+        ..source_descriptor
+    };
+    let replacement_snapshot = snapshot(451, 2);
+    engine
+        .load_source_with_contract(
+            SealedMemfd::create(
+                "pm-u6-inpaint-replacement-source",
+                replacement_source_descriptor,
+                &source_bytes,
+            )
+            .unwrap(),
+            replacement_snapshot,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata::default(),
+        )
+        .unwrap();
+    let relabeled_descriptor = MappingDescriptor {
+        revision: 9,
+        ..inpaint_descriptor
+    };
+    let stale_error = engine
+        .load_sidecar(SidecarKind::Inpaint, SealedMemfd::create(
+                "pm-u6-inpaint-stale-relabel",
+                relabeled_descriptor,
+                &bundle.bytes,
+            )
+            .unwrap(), replacement_snapshot.source_revision)
+        .expect_err("an old bundle cannot be relabeled for a same-size source revision");
+    let stale_detail = format!("{stale_error:#}");
+    assert!(
+        stale_detail.contains("source") && stale_detail.contains("revision"),
+        "unexpected stale-bundle rejection: {stale_detail}"
+    );
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
 fn u4_engine_tiles_match_whole_canvas_through_ipc_and_native_bridge() {
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
     let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
@@ -1513,11 +1833,8 @@ fn u4_engine_tiles_match_whole_canvas_through_ipc_and_native_bridge() {
         .flat_map(f32::to_le_bytes)
         .collect::<Vec<_>>();
     engine
-        .load_sidecar(
-            SidecarKind::Geometry,
-            SealedMemfd::create("pm-u4-tile-geometry", geometry_descriptor, &geometry_bytes)
-                .unwrap(),
-        )
+        .load_sidecar(SidecarKind::Geometry, SealedMemfd::create("pm-u4-tile-geometry", geometry_descriptor, &geometry_bytes)
+                .unwrap(), baseline.source_revision)
         .unwrap();
     let whole_snapshot = RevisionSnapshot {
         geometry_revision: 2,
@@ -1624,6 +1941,7 @@ fn load_ai_source(client: &ProtocolSocket, request_id: u64) {
             request_id + 1,
             &Message::LoadSidecar {
                 kind: SidecarKind::AiMask,
+                source_revision: 2,
                 descriptor: mask_descriptor,
             },
             &[mask.as_fd()],
@@ -2263,6 +2581,7 @@ fn lama_auxiliary_revision_and_layout_fail_with_distinct_error_codes() {
             71,
             &Message::LoadSidecar {
                 kind: SidecarKind::AiMask,
+                source_revision: 2,
                 descriptor: malformed,
             },
             &[malformed_mask.as_fd()],
@@ -2419,7 +2738,9 @@ fn halide_client_restart_replays_source_but_not_ai_transaction() {
         &vec![0; curve_descriptor.byte_len_usize().unwrap()],
     )
     .unwrap();
-    engine.load_sidecar(SidecarKind::Curve, curve).unwrap();
+    engine
+        .load_sidecar(SidecarKind::Curve, curve, snapshot.source_revision)
+        .unwrap();
     let prepared = engine
         .prepare_ai_input(
             TensorModel::Scrfd,
@@ -2801,7 +3122,9 @@ fn mapping_history_exhaustion_restarts_durable_state_without_spending_fault_reco
     let mask_descriptor =
         MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 1, 500, 77).unwrap();
     let mask = SealedMemfd::create("pm-capacity-ai-mask", mask_descriptor, &[255, 0]).unwrap();
-    engine.load_sidecar(SidecarKind::AiMask, mask).unwrap();
+    engine
+        .load_sidecar(SidecarKind::AiMask, mask, snapshot.source_revision)
+        .unwrap();
     assert_ne!(engine.worker_pid().unwrap(), before_sidecar_maintenance);
     assert_eq!(
         engine.last_recovery_code().unwrap(),
@@ -2864,7 +3187,7 @@ fn mapping_history_exhaustion_restarts_durable_state_without_spending_fault_reco
 
 #[cfg(feature = "halide-aot")]
 #[test]
-fn retryable_renderer_failure_restarts_once_and_replays_ai_render_sidecar() {
+fn retryable_renderer_failure_restarts_once_and_replays_inpaint_sidecar() {
     use std::os::unix::fs::PermissionsExt;
 
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
@@ -2897,18 +3220,30 @@ fn retryable_renderer_failure_restarts_once_and_replays_ai_render_sidecar() {
         MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 610, 1).unwrap();
     let source = SealedMemfd::create("pm-render-failure-source", descriptor, &[0; 16]).unwrap();
     engine.load_source(source, source_snapshot).unwrap();
-    let subject_descriptor =
-        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 1, 610, 7).unwrap();
-    let subject =
-        SealedMemfd::create("pm-render-failure-subject", subject_descriptor, &[255, 0]).unwrap();
-    engine
-        .load_sidecar(SidecarKind::SubjectMask, subject)
-        .unwrap();
+    let inpaint_rgba = [255, 0, 0, 255];
+    let inpaint_bundle = build_inpaint_bundle(
+        2,
+        1,
+        source_snapshot.source_revision,
+        &[InpaintBundlePatch {
+            source_rect: [0, 0, 1, 1],
+            rgba: &inpaint_rgba,
+        }],
+    )
+    .unwrap();
+    let inpaint_descriptor = inpaint_bundle.mapping_descriptor(610, 7).unwrap();
+    let inpaint = SealedMemfd::create(
+        "pm-render-failure-inpaint",
+        inpaint_descriptor,
+        &inpaint_bundle.bytes,
+    )
+    .unwrap();
+    engine.load_sidecar(SidecarKind::Inpaint, inpaint, source_snapshot.source_revision).unwrap();
     let first_pid = engine.worker_pid().unwrap();
     let render_snapshot = RevisionSnapshot {
         ai_revision: 7,
         sidecars: SidecarRevisions {
-            subject_mask: 7,
+            inpaint: 7,
             ..SidecarRevisions::default()
         },
         params_revision: 2,
@@ -2918,19 +3253,18 @@ fn retryable_renderer_failure_restarts_once_and_replays_ai_render_sidecar() {
     let parameters = pm_engine::HalideParameterSnapshot::new(
         2,
         pm_engine::AdjustParams::default(),
-        [(SidecarKind::SubjectMask, subject_descriptor)],
+        [(SidecarKind::Inpaint, inpaint_descriptor)],
     )
     .unwrap();
 
-    engine
+    let recovered = engine
         .request_adjusted_export_region(
             render_snapshot,
             RenderRegion::export_tile(RenderExtent::preview(2, 1).unwrap(), 0, 0, 2, 1, 0).unwrap(),
             parameters,
         )
-        .expect(
-            "a retryable renderer failure must restart, replay the AI render sidecar, and retry",
-        );
+        .expect("a retryable renderer failure must restart, replay Inpaint, and retry");
+    assert!(recovered.as_slice()[0] > recovered.as_slice()[1]);
     assert_ne!(engine.worker_pid().unwrap(), first_pid);
     assert_eq!(
         engine.last_recovery_code().unwrap(),
@@ -3113,4 +3447,167 @@ fn worker_endpoint_can_publish_a_sealed_frame() {
     let output = ReadOnlyMapping::from_received(packet.fds.remove(0), descriptor).unwrap();
     assert_eq!(output.as_slice(), &[1, 2, 3, 255, 4, 5, 6, 255]);
     worker_thread.join().unwrap().unwrap();
+}
+
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn equal_parameter_revision_rejects_different_blocks() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
+    let baseline = snapshot(701, 1);
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 701, 1).unwrap();
+    let source = SealedMemfd::create(
+        "pm-u6-param-identity-source",
+        descriptor,
+        &[0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c, 0x00, 0x34, 0x00, 0x34, 0x00, 0x34, 0x00, 0x3c],
+    )
+    .unwrap();
+    engine
+        .load_source_with_contract(
+            source,
+            baseline,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata::default(),
+        )
+        .unwrap();
+
+    let first_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..baseline
+    };
+    let first = pm_engine::HalideParameterSnapshot::new(
+        2,
+        pm_engine::AdjustParams {
+            grain_amount: 40.0,
+            ..Default::default()
+        },
+        [],
+    )
+    .unwrap();
+    engine
+        .request_adjusted_frame(
+            first_snapshot,
+            RenderExtent::preview(2, 1).unwrap(),
+            first,
+        )
+        .unwrap();
+
+    let same_revision_different_block = pm_engine::HalideParameterSnapshot::new(
+        2,
+        pm_engine::AdjustParams {
+            grain_amount: 80.0,
+            ..Default::default()
+        },
+        [],
+    )
+    .unwrap();
+    let error = engine
+        .request_adjusted_frame(
+            first_snapshot,
+            RenderExtent::preview(2, 1).unwrap(),
+            same_revision_different_block,
+        )
+        .expect_err("equal params_revision must reject a different parameter block");
+    let detail = format!("{error:#}");
+    assert!(
+        detail.contains("parameter revision") || detail.contains("StaleRevision"),
+        "unexpected equal-revision rejection: {detail}"
+    );
+
+    let same_revision_same_block = pm_engine::HalideParameterSnapshot::new(
+        2,
+        pm_engine::AdjustParams {
+            grain_amount: 40.0,
+            ..Default::default()
+        },
+        [],
+    )
+    .unwrap();
+    // generation must advance for a new render, but params_revision may stay if content matches
+    let retry_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 3,
+        ..baseline
+    };
+    engine
+        .request_adjusted_frame(
+            retry_snapshot,
+            RenderExtent::preview(2, 1).unwrap(),
+            same_revision_same_block,
+        )
+        .expect("equal params_revision with identical block content remains accepted");
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn face_mask_rejects_stale_source_revision_after_same_id_replacement() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let engine = pm_engine::HalideEngine::spawn(worker).unwrap();
+    let baseline = snapshot(702, 1);
+    let descriptor =
+        MappingDescriptor::tight(MappingRole::Source, ElementType::F16, 2, 1, 4, 702, 1).unwrap();
+    let source_bytes = [
+        0x00u8, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c, 0x00, 0x34, 0x00, 0x34, 0x00, 0x34, 0x00,
+        0x3c,
+    ];
+    engine
+        .load_source_with_contract(
+            SealedMemfd::create("pm-u6-facemask-source", descriptor, &source_bytes).unwrap(),
+            baseline,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata::default(),
+        )
+        .unwrap();
+    let face_descriptor =
+        MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 4, 702, 5).unwrap();
+    let face = SealedMemfd::create(
+        "pm-u6-facemask-old",
+        face_descriptor,
+        &[255, 0, 0, 0, 255, 0, 0, 0],
+    )
+    .unwrap();
+    engine
+        .load_sidecar(SidecarKind::FaceMask, face, baseline.source_revision)
+        .unwrap();
+
+    let replacement = snapshot(702, 2);
+    let replacement_descriptor = MappingDescriptor {
+        revision: 2,
+        ..descriptor
+    };
+    engine
+        .load_source_with_contract(
+            SealedMemfd::create(
+                "pm-u6-facemask-replacement-source",
+                replacement_descriptor,
+                &source_bytes,
+            )
+            .unwrap(),
+            replacement,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata::default(),
+        )
+        .unwrap();
+
+    let relabeled = MappingDescriptor {
+        revision: 6,
+        ..face_descriptor
+    };
+    let stale = SealedMemfd::create(
+        "pm-u6-facemask-stale-relabel",
+        relabeled,
+        &[255, 0, 0, 0, 255, 0, 0, 0],
+    )
+    .unwrap();
+    let error = engine
+        .load_sidecar(SidecarKind::FaceMask, stale, baseline.source_revision)
+        .expect_err("FaceMask from an old source revision must fail closed");
+    let detail = format!("{error:#}");
+    assert!(
+        detail.contains("source") && detail.contains("revision"),
+        "unexpected FaceMask stale rejection: {detail}"
+    );
 }

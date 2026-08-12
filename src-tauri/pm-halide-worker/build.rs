@@ -22,6 +22,7 @@ fn main() {
     for path in [
         "scripts/build-halide-pipeline.sh",
         "scripts/verify-halide-generator-budget.sh",
+        "scripts/verify-halide-upstream-sources.py",
         "src-tauri/pm-halide-worker/halide/CMakeLists.txt",
         "src-tauri/pm-halide-worker/halide/aot-manifest.toml",
         "src-tauri/pm-halide-worker/halide/resource-budget.toml",
@@ -31,6 +32,11 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/generator/warp_cache.cpp",
         "src-tauri/pm-halide-worker/halide/generator/render.cpp",
         "src-tauri/pm-halide-worker/halide/generator/tone_color.cpp",
+        "src-tauri/pm-halide-worker/halide/generator/graph/common.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/detail.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/portrait.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/composition.h",
+        "src-tauri/pm-halide-worker/halide/upstream-sources.toml",
         "src-tauri/pm-halide-worker/halide/schedule/preview.h",
         "src-tauri/pm-halide-worker/halide/schedule/export.h",
         "src-tauri/pm-halide-worker/halide/runtime/candidate_bridge.cpp",
@@ -42,6 +48,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ARCHIVE");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ROOT");
+    println!("cargo:rerun-if-env-changed=PM_HALIDE_SOURCE_ROOT");
     if let Some(archive) = env::var_os("PM_HALIDE_ARCHIVE") {
         println!(
             "cargo:rerun-if-changed={}",
@@ -132,6 +139,11 @@ fn main() {
         manifest_text,
         "u5_export_device_code_sha256",
         &export_device_code_sha256,
+    );
+    require_manifest_value(
+        manifest_text,
+        "linked_archive_sha256",
+        &linked_archive_sha256,
     );
 
     let sealed_archive = seal_archive_for_link(&archive_bytes, &out_dir);

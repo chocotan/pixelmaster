@@ -1263,9 +1263,9 @@ impl Engine {
             let [source_x, source_y, width, height] = patch.rect;
             for row in 0..height as usize {
                 let source_start = row * width as usize * 4;
-                let target_start = (((placement[1] as usize + row) * atlas_width as usize
+                let target_start = ((placement[1] as usize + row) * atlas_width as usize
                     + placement[0] as usize)
-                    * 4) as usize;
+                    * 4;
                 atlas[target_start..target_start + width as usize * 4]
                     .copy_from_slice(&patch.rgba[source_start..source_start + width as usize * 4]);
             }

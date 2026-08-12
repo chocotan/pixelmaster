@@ -44,6 +44,8 @@ add_halide_library(pm_u1_candidate
 
 pm_add_aot(pm_u3_source_build pm_u3_source_build)
 pm_add_aot(pm_u3_source_mip pm_u3_source_mip)
+pm_add_aot(pm_u6_detail_guide pm_u6_detail_guide)
+pm_add_aot(pm_u6_inpaint_lookup pm_u6_inpaint_lookup)
 pm_add_aot(pm_u3_source_analysis pm_u3_source_analysis)
 pm_add_aot(pm_u3_source_preview pm_u3_source_preview)
 pm_add_aot(pm_u3_source_preview_affine pm_u3_source_preview_affine)
@@ -73,6 +75,7 @@ add_halide_library(pm_u5_render_preview
   TARGETS ${PM_HALIDE_TARGET}
   PARAMS export_schedule=false
   HEADER PM_U5_PREVIEW_HEADER
+  C_SOURCE PM_U5_PREVIEW_C_SOURCE
   DEVICE_CODE PM_U5_PREVIEW_DEVICE_CODE)
 add_halide_library(pm_u5_render_export
   FROM pm_generators
@@ -82,6 +85,7 @@ add_halide_library(pm_u5_render_export
   TARGETS ${PM_HALIDE_TARGET}
   PARAMS export_schedule=true
   HEADER PM_U5_EXPORT_HEADER
+  C_SOURCE PM_U5_EXPORT_C_SOURCE
   DEVICE_CODE PM_U5_EXPORT_DEVICE_CODE)
 
 add_library(pm_candidate_bridge STATIC runtime/candidate_bridge.cpp)
@@ -90,7 +94,9 @@ target_compile_options(pm_candidate_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pm_source_bridge STATIC runtime/source_bridge.cpp)
 target_link_libraries(pm_source_bridge PRIVATE
-  pm_u3_source_build pm_u3_source_mip pm_u3_source_analysis pm_u3_source_preview
+  pm_u3_source_build pm_u3_source_mip pm_u6_detail_guide pm_u6_inpaint_lookup
+  pm_u3_source_analysis
+  pm_u3_source_preview
   pm_u3_source_preview_affine pm_u4_warp_build pm_u4_byte_sidecar_cache
   pm_u4_float_sidecar_cache pm_u4_mask_cache pm_u4_render_geometry
   pm_u5_render_preview pm_u5_render_export)
@@ -105,6 +111,7 @@ target_compile_options(pm_ai_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(pm_u3_generator_contract tests/generator_contract.cpp)
 target_link_libraries(pm_u3_generator_contract PRIVATE
+  pm_u6_detail_guide pm_u6_inpaint_lookup
   pm_u3_ai_prepare pm_u3_ai_prepare_affine pm_u3_ai_finite_copy pm_u3_lama_mask_prepare
   pm_u3_ai_argmax pm_u3_mask_resample pm_u3_skin_chroma_reference pm_u3_skin_morphology
   pm_u3_stroke_raster pm_u3_lama_compose pm_u3_lama_restore_compose pm_u3_semantic_mask
@@ -117,8 +124,9 @@ add_test(NAME pm_u3_generator_contract COMMAND pm_u3_generator_contract)
 
 add_custom_target(pm_u1_artifacts ALL
   DEPENDS pm_runtime pm_u1_candidate pm_candidate_bridge pm_source_bridge pm_ai_bridge
-          pm_u3_source_build pm_u3_source_mip pm_u3_source_analysis pm_u3_source_preview
-          pm_u3_source_preview_affine
+          pm_u3_source_build pm_u3_source_mip pm_u6_detail_guide
+          pm_u6_inpaint_lookup pm_u3_source_analysis
+          pm_u3_source_preview pm_u3_source_preview_affine
           pm_u3_ai_prepare pm_u3_ai_prepare_affine pm_u3_ai_finite_copy pm_u3_lama_mask_prepare
           pm_u3_ai_argmax pm_u3_mask_resample pm_u3_skin_chroma_reference
           pm_u3_skin_morphology pm_u3_stroke_raster pm_u3_lama_compose
@@ -127,5 +135,7 @@ add_custom_target(pm_u1_artifacts ALL
           pm_u4_mask_cache pm_u4_render_geometry
           pm_u5_render_preview pm_u5_render_export pm_u3_generator_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE}
-          ${PM_U5_PREVIEW_HEADER} ${PM_U5_PREVIEW_DEVICE_CODE}
-          ${PM_U5_EXPORT_HEADER} ${PM_U5_EXPORT_DEVICE_CODE})
+          ${PM_U5_PREVIEW_HEADER} ${PM_U5_PREVIEW_C_SOURCE}
+          ${PM_U5_PREVIEW_DEVICE_CODE}
+          ${PM_U5_EXPORT_HEADER} ${PM_U5_EXPORT_C_SOURCE}
+          ${PM_U5_EXPORT_DEVICE_CODE})

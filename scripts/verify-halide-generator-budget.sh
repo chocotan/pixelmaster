@@ -20,6 +20,10 @@ if ! command -v systemd-run >/dev/null 2>&1 || ! systemctl --user show-environme
   echo "verify-halide-generator-budget requires an active systemd user manager" >&2
   exit 2
 fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "verify-halide-generator-budget requires python3 for upstream provenance" >&2
+  exit 2
+fi
 
 budget_value() {
   local key="$1"
@@ -94,10 +98,26 @@ verify_hash "$halide_root/lib/cmake/Halide/HalideConfig.cmake" "$(manifest_value
 verify_hash "$halide_root/bin/gengen" "$(manifest_value gengen_sha256)"
 verify_hash "$halide_root/bin/get_host_target" "$(manifest_value host_target_tool_sha256)"
 verify_hash "$source_dir/generator/tone_color.cpp" "$(manifest_value tone_color_sha256)"
+verify_hash "$source_dir/generator/graph/common.h" "$(manifest_value graph_common_sha256)"
+verify_hash "$source_dir/generator/graph/detail.h" "$(manifest_value graph_detail_sha256)"
+verify_hash "$source_dir/generator/graph/portrait.h" "$(manifest_value graph_portrait_sha256)"
+verify_hash "$source_dir/generator/graph/composition.h" "$(manifest_value graph_composition_sha256)"
+verify_hash "$source_dir/upstream-sources.toml" "$(manifest_value upstream_sources_sha256)"
+verify_hash "$repo_root/scripts/verify-halide-upstream-sources.py" "$(manifest_value upstream_verifier_sha256)"
 verify_hash "$source_dir/schedule/preview.h" "$(manifest_value preview_schedule_sha256)"
 verify_hash "$source_dir/schedule/export.h" "$(manifest_value export_schedule_sha256)"
 verify_hash "$source_dir/CMakeLists.txt" "$(manifest_value cmake_sha256)"
 verify_hash "$budget" "$(manifest_value resource_budget_sha256)"
+
+provenance_args=(
+  --ledger "$source_dir/upstream-sources.toml"
+  --manifest "$manifest"
+  --project-root "$repo_root"
+)
+if [[ -n "${PM_HALIDE_SOURCE_ROOT:-}" ]]; then
+  provenance_args+=(--source-root "$PM_HALIDE_SOURCE_ROOT")
+fi
+python3 "$repo_root/scripts/verify-halide-upstream-sources.py" "${provenance_args[@]}"
 
 build_dir="$output_dir/cmake"
 cmake -G Ninja -S "$source_dir" -B "$build_dir" \
@@ -122,6 +142,11 @@ report="$output_dir/generator-budget-report.txt"
   printf 'target=host-cuda-cuda_capability_86\n'
   printf 'halide_lib_sha256=%s\n' "$(sha256sum "$halide_root/lib/libHalide.a" | awk '{print $1}')"
   printf 'tone_color_sha256=%s\n' "$(sha256sum "$source_dir/generator/tone_color.cpp" | awk '{print $1}')"
+  printf 'graph_common_sha256=%s\n' "$(sha256sum "$source_dir/generator/graph/common.h" | awk '{print $1}')"
+  printf 'graph_detail_sha256=%s\n' "$(sha256sum "$source_dir/generator/graph/detail.h" | awk '{print $1}')"
+  printf 'graph_portrait_sha256=%s\n' "$(sha256sum "$source_dir/generator/graph/portrait.h" | awk '{print $1}')"
+  printf 'graph_composition_sha256=%s\n' "$(sha256sum "$source_dir/generator/graph/composition.h" | awk '{print $1}')"
+  printf 'upstream_sources_sha256=%s\n' "$(sha256sum "$source_dir/upstream-sources.toml" | awk '{print $1}')"
   printf 'cmake_sha256=%s\n' "$(sha256sum "$source_dir/CMakeLists.txt" | awk '{print $1}')"
   printf 'max_generator_rss_bytes=%s\n' "$max_rss_bytes"
   printf 'max_generator_seconds=%s\n' "$max_seconds"

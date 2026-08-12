@@ -15,8 +15,9 @@ use pm_engine::{
     HalideParameterSnapshot,
 };
 use pm_render_contract::{
-    ElementType, MappingDescriptor, MappingRole, RenderExtent, RevisionSnapshot, SealedMemfd,
-    SidecarKind, SidecarRevisions, AOT_PIPELINE_REVISION, RENDER_SCHEMA_REVISION,
+    build_inpaint_bundle, ElementType, InpaintBundlePatch, MappingDescriptor, MappingRole,
+    RenderExtent, RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions,
+    AOT_PIPELINE_REVISION, RENDER_SCHEMA_REVISION,
 };
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -262,12 +263,28 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "grain-vignette",
+            name: "u6-final-combined",
             params: AdjustParams {
-                grain_amount: 35.0,
-                grain_size: 1.2,
-                vignette: -35.0,
-                vignette_mid: 55.0,
+                texture: 20.0,
+                clarity: 18.0,
+                dehaze: 15.0,
+                sharpen: 30.0,
+                noise_reduction: 20.0,
+                color_noise: 20.0,
+                skin_smooth: 55.0,
+                blemish: 20.0,
+                keep_texture: 45.0,
+                deoil: 25.0,
+                skin_texture: 12.0,
+                skin_glow: 18.0,
+                skin_whiten: 12.0,
+                skin_ruddy: 10.0,
+                face_bright: 15.0,
+                face_skin_uniform: 30.0,
+                grain_amount: 45.0,
+                grain_size: 1.8,
+                vignette: -28.0,
+                vignette_mid: 48.0,
                 ..d
             },
             curve: CurveSetup::Linear,
@@ -416,6 +433,8 @@ enum SweepRenderer {
         source_id: u64,
         source_revision: u64,
         local_descriptor: MappingDescriptor,
+        face_descriptor: MappingDescriptor,
+        inpaint_descriptor: MappingDescriptor,
         export_schedule: bool,
     },
 }
@@ -516,6 +535,8 @@ impl SweepRenderer {
                 source_id,
                 source_revision,
                 local_descriptor,
+                face_descriptor,
+                inpaint_descriptor,
                 export_schedule,
             } => {
                 let curve_revision = 10 + sequence_index as u64;
@@ -538,17 +559,19 @@ impl SweepRenderer {
                     curve_descriptor,
                     &curve_bytes,
                 )?;
-                engine.load_sidecar(SidecarKind::Curve, curve)?;
+                engine.load_sidecar(SidecarKind::Curve, curve, *source_revision)?;
                 let snapshot = RevisionSnapshot {
                     source_id: *source_id,
                     source_revision: *source_revision,
                     source_analysis_revision: 1,
-                    ai_revision: 0,
+                    ai_revision: inpaint_descriptor.revision,
                     geometry_revision: 0,
                     curve_revision,
                     sidecars: SidecarRevisions {
+                        face_mask: face_descriptor.revision,
                         local_tone: local_descriptor.revision,
                         curve: curve_revision,
+                        inpaint: inpaint_descriptor.revision,
                         ..SidecarRevisions::default()
                     },
                     schema_revision: RENDER_SCHEMA_REVISION,
@@ -560,8 +583,10 @@ impl SweepRenderer {
                     snapshot.params_revision,
                     preset.params,
                     [
+                        (SidecarKind::FaceMask, *face_descriptor),
                         (SidecarKind::LocalTone, *local_descriptor),
                         (SidecarKind::Curve, curve_descriptor),
+                        (SidecarKind::Inpaint, *inpaint_descriptor),
                     ],
                 )?;
                 let started = Instant::now();
@@ -676,12 +701,69 @@ fn halide_renderer(
         local_descriptor,
         local_mask,
     )?;
-    engine.load_sidecar(SidecarKind::LocalTone, local)?;
+    engine.load_sidecar(SidecarKind::LocalTone, local, source_revision)?;
+    let face_descriptor = MappingDescriptor::tight(
+        MappingRole::Sidecar,
+        ElementType::U8,
+        width,
+        height,
+        4,
+        source_id,
+        6,
+    )?;
+    let face_bytes = local_mask
+        .iter()
+        .flat_map(|coverage| [*coverage, 0, 0, 0])
+        .collect::<Vec<_>>();
+    let face = SealedMemfd::create(
+        "pm-halide-tonecheck-face-mask",
+        face_descriptor,
+        &face_bytes,
+    )?;
+    engine.load_sidecar(SidecarKind::FaceMask, face, source_revision)?;
+
+    let patch_width = decoded.width.min(1_024);
+    let patch_height = decoded.height.min(1_024);
+    let patch_x = (decoded.width - patch_width) / 2;
+    let patch_y = (decoded.height - patch_height) / 2;
+    let mut patch_rgba =
+        vec![0u8; usize::try_from(u64::from(patch_width) * u64::from(patch_height) * 4)?];
+    for y in 0..patch_height {
+        for x in 0..patch_width {
+            let offset =
+                usize::try_from((u64::from(y) * u64::from(patch_width) + u64::from(x)) * 4)?;
+            let covered = x >= 16 && y >= 16 && x + 16 < patch_width && y + 16 < patch_height;
+            patch_rgba[offset..offset + 4].copy_from_slice(&[
+                220,
+                40,
+                160,
+                if covered { 255 } else { 0 },
+            ]);
+        }
+    }
+    let inpaint_bundle = build_inpaint_bundle(
+        decoded.width,
+        decoded.height,
+        source_revision,
+        &[InpaintBundlePatch {
+            source_rect: [patch_x, patch_y, patch_width, patch_height],
+            rgba: &patch_rgba,
+        }],
+    )?;
+    let inpaint_descriptor = inpaint_bundle.mapping_descriptor(source_id, 7)?;
+    let inpaint = SealedMemfd::create(
+        "pm-halide-tonecheck-inpaint",
+        inpaint_descriptor,
+        &inpaint_bundle.bytes,
+    )?;
+    engine.load_sidecar(SidecarKind::Inpaint, inpaint, source_revision)?;
     Ok(SweepRenderer::Halide {
         engine,
         source_id,
         source_revision,
         local_descriptor,
+        face_descriptor,
+        inpaint_descriptor,
         export_schedule: std::env::var_os("PM_TONECHECK_EXPORT_SCHEDULE")
             .is_some_and(|value| value == "1"),
     })

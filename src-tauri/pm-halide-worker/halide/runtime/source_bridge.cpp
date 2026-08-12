@@ -11,6 +11,8 @@
 #include "pm_u4_warp_build.h"
 #include "pm_u5_render_export.h"
 #include "pm_u5_render_preview.h"
+#include "pm_u6_detail_guide.h"
+#include "pm_u6_inpaint_lookup.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -26,14 +28,23 @@ using Halide::Runtime::Buffer;
 
 namespace {
 
+struct InpaintCache {
+  Buffer<uint8_t> atlas;
+  Buffer<uint32_t> patches;
+  Buffer<uint8_t> lookup;
+  int32_t patch_count = 0;
+};
+
 struct SourceCache {
   Buffer<float> linear;
   std::vector<Buffer<float>> mips;
+  Buffer<float> detail_guide;
   Buffer<float> analysis;
   Buffer<float> warp;
   std::map<uint32_t, Buffer<float>> mask_sidecars;
   std::map<uint32_t, Buffer<uint8_t>> byte_sidecars;
   std::map<uint32_t, Buffer<float>> float_sidecars;
+  std::unique_ptr<InpaintCache> inpaint;
 };
 
 void set_error(char *error, size_t capacity, const char *message) {
@@ -48,6 +59,37 @@ int pipeline_error(int status, char *error, size_t capacity, const char *name) {
     std::snprintf(error, capacity, "%s returned Halide error %d", name, status);
   }
   return status;
+}
+
+constexpr size_t kInpaintHeaderBytes = 552;
+constexpr size_t kInpaintDescriptorOffset = 40;
+constexpr uint32_t kInpaintMaximumPatches = 16;
+constexpr uint32_t kInpaintPatchWords = 8;
+constexpr uint8_t kInpaintMagic[8] = {'P', 'M', 'I', 'P', 'U', '6', 0, 0};
+
+uint32_t read_u32_le(const uint8_t *bytes, size_t offset) {
+  return static_cast<uint32_t>(bytes[offset]) |
+         (static_cast<uint32_t>(bytes[offset + 1]) << 8) |
+         (static_cast<uint32_t>(bytes[offset + 2]) << 16) |
+         (static_cast<uint32_t>(bytes[offset + 3]) << 24);
+}
+
+uint64_t read_u64_le(const uint8_t *bytes, size_t offset) {
+  return static_cast<uint64_t>(read_u32_le(bytes, offset)) |
+         (static_cast<uint64_t>(read_u32_le(bytes, offset + 4)) << 32);
+}
+
+bool rectangles_overlap(const uint32_t *left, const uint32_t *right) {
+  return left[0] < right[0] + right[2] && right[0] < left[0] + left[2] &&
+         left[1] < right[1] + right[3] && right[1] < left[1] + left[3];
+}
+
+bool valid_inpaint_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
+                        uint32_t bound_width, uint32_t bound_height,
+                        uint32_t maximum_edge) {
+  return width != 0 && height != 0 && width <= maximum_edge &&
+         height <= maximum_edge && x <= bound_width && y <= bound_height &&
+         width <= bound_width - x && height <= bound_height - y;
 }
 
 } // namespace
@@ -98,6 +140,20 @@ extern "C" int pm_u3_source_cache_create(const uint8_t *rgba_f16,
         return pipeline_error(status, error, error_capacity, "source mip");
       previous = &cache->mips.back();
     }
+    Buffer<float> *guide_source = &cache->linear;
+    if (guide_source->width() > 512 || guide_source->height() > 512) {
+      for (auto &mip : cache->mips) {
+        guide_source = &mip;
+        if (mip.width() <= 512 && mip.height() <= 512)
+          break;
+      }
+    }
+    cache->detail_guide = Buffer<float>::make_interleaved(
+        guide_source->width(), guide_source->height(), 2);
+    status = pm_u6_detail_guide(guide_source->raw_buffer(),
+                                cache->detail_guide.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "detail guide");
     const int analysis_width = std::min<int>(64, width);
     const int analysis_height = std::min<int>(64, height);
     cache->analysis =
@@ -145,12 +201,18 @@ extern "C" int pm_u3_source_cache_rebuild_analysis(void *opaque_handle,
   }
 }
 
-extern "C" int
-pm_u4_source_cache_load_byte_sidecar(void *opaque_handle, uint32_t slot,
-                                     const uint8_t *bytes, size_t byte_len,
-                                     char *error, size_t error_capacity) {
+extern "C" int pm_u4_source_cache_load_byte_sidecar(
+    void *opaque_handle, uint32_t slot, const uint8_t *bytes, size_t byte_len,
+    uint32_t width, uint32_t height, uint32_t channels, char *error,
+    size_t error_capacity) {
   auto *cache = static_cast<SourceCache *>(opaque_handle);
-  if (cache == nullptr || bytes == nullptr || byte_len == 0 || slot >= 8) {
+  const uint64_t pixels = static_cast<uint64_t>(width) * height;
+  const uint64_t expected_u8 = pixels * channels;
+  const bool shaped_mask = slot == 0 || slot == 2;
+  const bool valid_layout = channels == 4 && shaped_mask &&
+                            expected_u8 == byte_len && pixels <= 25165824ULL;
+  if (cache == nullptr || bytes == nullptr || byte_len == 0 || width == 0 ||
+      height == 0 || !valid_layout) {
     set_error(error, error_capacity, "invalid U4 byte sidecar arguments");
     return 16;
   }
@@ -158,17 +220,127 @@ pm_u4_source_cache_load_byte_sidecar(void *opaque_handle, uint32_t slot,
     Buffer<uint8_t> input(const_cast<uint8_t *>(bytes),
                           static_cast<int>(byte_len));
     input.set_host_dirty();
-    Buffer<uint8_t> replacement(static_cast<int>(byte_len));
+    Buffer<uint8_t> replacement = Buffer<uint8_t>::make_interleaved(
+        static_cast<int>(width), static_cast<int>(height),
+        static_cast<int>(channels));
+    Buffer<uint8_t> output(replacement.data(), static_cast<int>(byte_len));
     int status =
-        pm_u4_byte_sidecar_cache(input.raw_buffer(), replacement.raw_buffer());
+        pm_u4_byte_sidecar_cache(input.raw_buffer(), output.raw_buffer());
     if (status != 0)
       return pipeline_error(status, error, error_capacity,
                             "byte sidecar cache");
+    status = output.copy_to_host();
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity,
+                            "byte sidecar cache readback");
+    replacement.set_host_dirty();
     cache->byte_sidecars[slot] = std::move(replacement);
     return 0;
   } catch (const std::exception &exception) {
     set_error(error, error_capacity, exception.what());
     return 17;
+  }
+}
+
+extern "C" int pm_u6_source_cache_load_inpaint(
+    void *opaque_handle, const uint8_t *bytes, size_t byte_len, uint32_t width,
+    uint32_t height, uint32_t channels, uint64_t source_revision, char *error,
+    size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
+  if (cache == nullptr || bytes == nullptr || channels != 4 || width < 256 ||
+      width > 2048 || height == 0 || height > 2048 || source_revision == 0 ||
+      expected != byte_len || byte_len < kInpaintHeaderBytes ||
+      std::memcmp(bytes, kInpaintMagic, sizeof(kInpaintMagic)) != 0 ||
+      read_u32_le(bytes, 8) != 1 ||
+      read_u32_le(bytes, 12) != kInpaintHeaderBytes) {
+    set_error(error, error_capacity, "invalid U6 inpaint bundle header");
+    return 22;
+  }
+  try {
+    const uint32_t source_width = read_u32_le(bytes, 16);
+    const uint32_t source_height = read_u32_le(bytes, 20);
+    const uint32_t patch_count = read_u32_le(bytes, 24);
+    const uint64_t bundle_source_revision = read_u64_le(bytes, 32);
+    if (source_width != static_cast<uint32_t>(cache->linear.width()) ||
+        source_height != static_cast<uint32_t>(cache->linear.height()) ||
+        bundle_source_revision != source_revision ||
+        patch_count > kInpaintMaximumPatches || read_u32_le(bytes, 28) != 0) {
+      set_error(
+          error, error_capacity,
+          "U6 inpaint bundle belongs to another source extent or revision");
+      return 22;
+    }
+    const uint32_t header_rows = static_cast<uint32_t>(
+        (kInpaintHeaderBytes + static_cast<size_t>(width) * 4 - 1) /
+        (static_cast<size_t>(width) * 4));
+    auto replacement = std::make_unique<InpaintCache>();
+    replacement->patches = Buffer<uint32_t>(8, 16);
+    replacement->patches.fill(0);
+    replacement->patch_count = static_cast<int32_t>(patch_count);
+    uint32_t atlas_rectangles[kInpaintMaximumPatches][4] = {};
+    for (uint32_t patch = 0; patch < kInpaintMaximumPatches; ++patch) {
+      const size_t offset =
+          kInpaintDescriptorOffset +
+          static_cast<size_t>(patch) * kInpaintPatchWords * sizeof(uint32_t);
+      uint32_t words[kInpaintPatchWords] = {};
+      for (uint32_t word = 0; word < kInpaintPatchWords; ++word)
+        words[word] = read_u32_le(bytes, offset + word * sizeof(uint32_t));
+      if (patch >= patch_count) {
+        if (std::any_of(std::begin(words), std::end(words),
+                        [](uint32_t value) { return value != 0; })) {
+          set_error(error, error_capacity,
+                    "unused U6 inpaint descriptors must be zero");
+          return 22;
+        }
+        continue;
+      }
+      if (!valid_inpaint_rect(words[0], words[1], words[2], words[3],
+                              source_width, source_height, 1024) ||
+          words[6] != words[2] || words[7] != words[3] ||
+          words[5] < header_rows ||
+          !valid_inpaint_rect(words[4], words[5], words[6], words[7], width,
+                              height, 2048)) {
+        set_error(error, error_capacity, "invalid U6 inpaint patch rectangle");
+        return 22;
+      }
+      std::copy(words + 4, words + 8, atlas_rectangles[patch]);
+      for (uint32_t prior = 0; prior < patch; ++prior) {
+        if (rectangles_overlap(atlas_rectangles[prior],
+                               atlas_rectangles[patch])) {
+          set_error(error, error_capacity,
+                    "U6 inpaint atlas rectangles overlap");
+          return 22;
+        }
+      }
+      for (uint32_t word = 0; word < kInpaintPatchWords; ++word)
+        replacement->patches(static_cast<int>(word), static_cast<int>(patch)) =
+            words[word];
+    }
+    replacement->patches.set_host_dirty();
+    replacement->atlas = Buffer<uint8_t>::make_interleaved(
+        static_cast<int>(width), static_cast<int>(height), 4);
+    std::memcpy(replacement->atlas.data(), bytes, byte_len);
+    replacement->atlas.set_host_dirty();
+    if (patch_count == 0) {
+      replacement->lookup = Buffer<uint8_t>(1, 1);
+      replacement->lookup(0, 0) = 0;
+      replacement->lookup.set_host_dirty();
+    } else {
+      replacement->lookup =
+          Buffer<uint8_t>(cache->linear.width(), cache->linear.height());
+      int status = pm_u6_inpaint_lookup(replacement->patches.raw_buffer(),
+                                        replacement->patch_count,
+                                        replacement->lookup.raw_buffer());
+      if (status != 0)
+        return pipeline_error(status, error, error_capacity,
+                              "inpaint lookup cache");
+    }
+    cache->inpaint = std::move(replacement);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 23;
   }
 }
 
@@ -315,7 +487,7 @@ extern "C" int pm_u5_source_cache_render_region(
     size_t error_capacity) {
   auto *cache = static_cast<SourceCache *>(opaque_handle);
   const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
-  if (cache == nullptr || parameters == nullptr || parameter_count != 160 ||
+  if (cache == nullptr || parameters == nullptr || parameter_count != 256 ||
       (purpose != 0 && purpose != 1) || rgba8 == nullptr || width == 0 ||
       height == 0 || expected != byte_len || width > 4096 || height > 8192 ||
       static_cast<uint64_t>(width) * height > 25165824 || halo > 32 ||
@@ -333,6 +505,32 @@ extern "C" int pm_u5_source_cache_render_region(
         break;
       }
       level = &mip;
+    }
+
+    auto default_face_mask = Buffer<uint8_t>::make_interleaved(1, 1, 4);
+    default_face_mask.fill(0);
+    default_face_mask.set_host_dirty();
+    Buffer<uint8_t> *face_mask = &default_face_mask;
+    auto cached_face_mask = cache->byte_sidecars.find(0);
+    if (cached_face_mask != cache->byte_sidecars.end())
+      face_mask = &cached_face_mask->second;
+
+    auto default_inpaint_atlas = Buffer<uint8_t>::make_interleaved(1, 1, 4);
+    default_inpaint_atlas.fill(0);
+    default_inpaint_atlas.set_host_dirty();
+    Buffer<uint8_t> default_inpaint_lookup(1, 1);
+    default_inpaint_lookup(0, 0) = 0;
+    default_inpaint_lookup.set_host_dirty();
+    Buffer<uint32_t> default_inpaint_metadata(8, 16);
+    default_inpaint_metadata.fill(0);
+    default_inpaint_metadata.set_host_dirty();
+    Buffer<uint8_t> *inpaint_atlas = &default_inpaint_atlas;
+    Buffer<uint8_t> *inpaint_lookup = &default_inpaint_lookup;
+    Buffer<uint32_t> *inpaint_metadata = &default_inpaint_metadata;
+    if (cache->inpaint != nullptr) {
+      inpaint_atlas = &cache->inpaint->atlas;
+      inpaint_lookup = &cache->inpaint->lookup;
+      inpaint_metadata = &cache->inpaint->patches;
     }
 
     auto default_masks = Buffer<float>::make_interleaved(1, 1, 2);
@@ -383,27 +581,32 @@ extern "C" int pm_u5_source_cache_render_region(
     }
     Buffer<uint32_t> frame(reinterpret_cast<uint32_t *>(rgba8),
                            static_cast<int>(width), static_cast<int>(height));
-    int status = purpose == 0
-                     ? pm_u5_render_preview(
-                           level->raw_buffer(), cache->warp.raw_buffer(),
-                           masks->raw_buffer(), curve_buffer->raw_buffer(),
-                           curve_samples, color_buffer->raw_buffer(),
-                           color_selection_count, parameter_buffer.raw_buffer(),
-                           cache->linear.width(), cache->linear.height(),
-                           static_cast<int32_t>(canvas_width),
-                           static_cast<int32_t>(canvas_height),
-                           static_cast<int32_t>(origin_x),
-                           static_cast<int32_t>(origin_y), frame.raw_buffer())
-                     : pm_u5_render_export(
-                           level->raw_buffer(), cache->warp.raw_buffer(),
-                           masks->raw_buffer(), curve_buffer->raw_buffer(),
-                           curve_samples, color_buffer->raw_buffer(),
-                           color_selection_count, parameter_buffer.raw_buffer(),
-                           cache->linear.width(), cache->linear.height(),
-                           static_cast<int32_t>(canvas_width),
-                           static_cast<int32_t>(canvas_height),
-                           static_cast<int32_t>(origin_x),
-                           static_cast<int32_t>(origin_y), frame.raw_buffer());
+    int status =
+        purpose == 0
+            ? pm_u5_render_preview(
+                  level->raw_buffer(), cache->detail_guide.raw_buffer(),
+                  face_mask->raw_buffer(), inpaint_atlas->raw_buffer(),
+                  inpaint_lookup->raw_buffer(), inpaint_metadata->raw_buffer(),
+                  cache->warp.raw_buffer(), masks->raw_buffer(),
+                  curve_buffer->raw_buffer(), curve_samples,
+                  color_buffer->raw_buffer(), color_selection_count,
+                  parameter_buffer.raw_buffer(), cache->linear.width(),
+                  cache->linear.height(), static_cast<int32_t>(canvas_width),
+                  static_cast<int32_t>(canvas_height),
+                  static_cast<int32_t>(origin_x),
+                  static_cast<int32_t>(origin_y), frame.raw_buffer())
+            : pm_u5_render_export(
+                  level->raw_buffer(), cache->detail_guide.raw_buffer(),
+                  face_mask->raw_buffer(), inpaint_atlas->raw_buffer(),
+                  inpaint_lookup->raw_buffer(), inpaint_metadata->raw_buffer(),
+                  cache->warp.raw_buffer(), masks->raw_buffer(),
+                  curve_buffer->raw_buffer(), curve_samples,
+                  color_buffer->raw_buffer(), color_selection_count,
+                  parameter_buffer.raw_buffer(), cache->linear.width(),
+                  cache->linear.height(), static_cast<int32_t>(canvas_width),
+                  static_cast<int32_t>(canvas_height),
+                  static_cast<int32_t>(origin_x),
+                  static_cast<int32_t>(origin_y), frame.raw_buffer());
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "U5 render");
     status = frame.copy_to_host();

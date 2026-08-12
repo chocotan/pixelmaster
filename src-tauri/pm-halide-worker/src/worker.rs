@@ -133,16 +133,43 @@ impl CacheManager {
                 )?;
                 self.counters.mask_builds = self.counters.mask_builds.saturating_add(1);
             }
-            SidecarKind::FaceMask | SidecarKind::BodyMask | SidecarKind::Inpaint => {
-                source
-                    .native
-                    .load_render_sidecar(kind, mapping.as_slice())?;
+            SidecarKind::FaceMask | SidecarKind::BodyMask => {
+                source.native.load_render_sidecar(
+                    kind,
+                    mapping.as_slice(),
+                    descriptor.width,
+                    descriptor.height,
+                    descriptor.channels,
+                )?;
+                self.counters.mask_builds = self.counters.mask_builds.saturating_add(1);
+            }
+            SidecarKind::Inpaint => {
+                let header =
+                    pm_render_contract::validate_inpaint_bundle(descriptor, mapping.as_slice())?;
+                let source_descriptor = source.mapping.descriptor();
+                if header.source_width != source_descriptor.width
+                    || header.source_height != source_descriptor.height
+                    || header.source_revision != source_descriptor.revision
+                {
+                    bail!("inpaint bundle belongs to another source extent or revision");
+                }
+                source.native.load_inpaint(
+                    mapping.as_slice(),
+                    descriptor.width,
+                    descriptor.height,
+                    descriptor.channels,
+                    source_descriptor.revision,
+                )?;
                 self.counters.mask_builds = self.counters.mask_builds.saturating_add(1);
             }
             SidecarKind::Curve | SidecarKind::ColorEditor => {
-                source
-                    .native
-                    .load_render_sidecar(kind, mapping.as_slice())?;
+                source.native.load_render_sidecar(
+                    kind,
+                    mapping.as_slice(),
+                    descriptor.width,
+                    descriptor.height,
+                    descriptor.channels,
+                )?;
                 self.counters.curve_builds = self.counters.curve_builds.saturating_add(1);
             }
             SidecarKind::SourceAnalysis

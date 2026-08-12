@@ -68,6 +68,58 @@ verify_source() {
   verify_hash "$repo_root/$relative" "$(manifest_value "$key")"
 }
 
+validate_shared_memory_usage() {
+  local actual="$1"
+  local expected="$2"
+  local maximum="$3"
+  [[ "$actual" =~ ^[0-9]+$ ]] || return 1
+  (( actual == expected && actual <= maximum ))
+}
+
+probe_generated_shared_memory() {
+  local mode="$1"
+  local tile_width="$2"
+  local tile_height="$3"
+  local generated="$build_dir/pm_u5_render_${mode}.halide_generated.cpp"
+  local probe_dir="$out_dir/shared-memory-probe/$mode"
+  local compiler="${CXX:-c++}"
+  local function="pm_u5_render_${mode}"
+  local output
+  local actual
+
+  [[ -f "$generated" ]] || {
+    echo "missing generated U5 $mode C host stub" >&2
+    return 1
+  }
+  mkdir -p "$probe_dir"
+  cp "$generated" "$probe_dir/generated.cpp"
+  sed -i 's/halide_cuda_run/pm_probe_cuda_run/g' "$probe_dir/generated.cpp"
+  if grep -q 'halide_cuda_run' "$probe_dir/generated.cpp"; then
+    echo "failed to replace U5 $mode CUDA launch for shared-memory probe" >&2
+    return 1
+  fi
+
+  "$compiler" -std=c++17 -O2 -I"$halide_root/include" \
+    -c "$probe_dir/generated.cpp" -o "$probe_dir/generated.o"
+  "$compiler" -std=c++17 -O2 -I"$halide_root/include" \
+    -DPM_HALIDE_SHARED_MEMORY_PROBE \
+    -DPM_SHARED_PROBE_FUNCTION="$function" \
+    -DPM_SHARED_PROBE_TILE_WIDTH="$tile_width" \
+    -DPM_SHARED_PROBE_TILE_HEIGHT="$tile_height" \
+    -c "$source_dir/tests/generator_contract.cpp" -o "$probe_dir/probe.o"
+  "$compiler" "$probe_dir/generated.o" "$probe_dir/probe.o" \
+    "$build_dir/pm_runtime.o" -ldl -lpthread -lm -o "$probe_dir/probe"
+  output="$("$probe_dir/probe")"
+  printf '%s\n' "$output" >"$probe_dir/report.txt"
+  actual="$(awk -F= '$1 ~ /shared_mem_bytes$/ {print $2; exit}' \
+    "$probe_dir/report.txt")"
+  [[ "$actual" =~ ^[0-9]+$ ]] || {
+    echo "failed to parse generated U5 $mode shared-memory probe" >&2
+    return 1
+  }
+  printf '%s\n' "$actual"
+}
+
 mkdir -p "$out_dir"
 out_dir="$(realpath "$out_dir")"
 
@@ -103,6 +155,12 @@ verify_source "src-tauri/pm-halide-worker/halide/generator/ai_host.cpp" ai_host_
 verify_source "src-tauri/pm-halide-worker/halide/generator/warp_cache.cpp" warp_cache_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/render.cpp" render_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/tone_color.cpp" tone_color_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/common.h" graph_common_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/detail.h" graph_detail_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/portrait.h" graph_portrait_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/composition.h" graph_composition_sha256
+verify_source "src-tauri/pm-halide-worker/halide/upstream-sources.toml" upstream_sources_sha256
+verify_source "scripts/verify-halide-upstream-sources.py" upstream_verifier_sha256
 verify_source "src-tauri/pm-halide-worker/halide/schedule/preview.h" preview_schedule_sha256
 verify_source "src-tauri/pm-halide-worker/halide/schedule/export.h" export_schedule_sha256
 verify_source "src-tauri/pm-halide-worker/halide/runtime/candidate_bridge.cpp" bridge_sha256
@@ -111,6 +169,22 @@ verify_source "src-tauri/pm-halide-worker/halide/runtime/ai_bridge.cpp" ai_bridg
 verify_source "src-tauri/pm-halide-worker/halide/tests/generator_contract.cpp" generator_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/resource-budget.toml" resource_budget_sha256
 verify_source "src-tauri/pm-halide-worker/halide/CMakeLists.txt" cmake_sha256
+
+command -v python3 >/dev/null 2>&1 || {
+  echo "Halide upstream provenance validation requires python3" >&2
+  exit 3
+}
+provenance_args=(
+  --ledger "$source_dir/upstream-sources.toml"
+  --manifest "$manifest"
+  --project-root "$repo_root"
+)
+provenance_source_tree_verified=false
+if [[ -n "${PM_HALIDE_SOURCE_ROOT:-}" ]]; then
+  provenance_args+=(--source-root "$PM_HALIDE_SOURCE_ROOT")
+  provenance_source_tree_verified=true
+fi
+python3 "$repo_root/scripts/verify-halide-upstream-sources.py" "${provenance_args[@]}"
 
 max_generator_rss="$(budget_value max_generator_rss_bytes)"
 max_generator_seconds="$(budget_value max_generator_seconds)"
@@ -121,9 +195,25 @@ max_preview_height="$(budget_value max_height)"
 max_preview_pixels="$(budget_value max_pixels)"
 max_device_buffers="$(budget_value max_device_buffers)"
 parameter_branches="$(budget_value parameter_branches)"
+render_parameter_floats="$(budget_value render_parameter_floats)"
 samples_per_output="$(budget_value samples_per_output)"
 max_halo_pixels="$(budget_value max_halo_pixels)"
+guide_width="$(budget_value max_guide_width)"
+guide_height="$(budget_value max_guide_height)"
+guide_channels="$(budget_value guide_channels)"
+guide_support_radius="$(budget_value guide_support_radius)"
 max_shared_memory="$(budget_value max_shared_memory_bytes)"
+detail_shared_radius="$(awk -F'[{}, ]+' \
+  '/^inline constexpr NeighborhoodSupport kMediumSupport/ {print $5; exit}' \
+  "$source_dir/generator/graph/detail.h")"
+[[ "$detail_shared_radius" =~ ^[0-9]+$ ]] || {
+  echo "failed to parse the U6 detail shared-tile radius" >&2
+  exit 3
+}
+(( detail_shared_radius <= max_halo_pixels )) || {
+  echo "U6 detail shared-tile radius exceeds the pipeline halo budget" >&2
+  exit 3
+}
 max_ptx="$(budget_value max_ptx_bytes)"
 max_object="$(budget_value max_aot_object_bytes)"
 metadata_bytes="$(budget_value metadata_bytes)"
@@ -207,6 +297,44 @@ grep -Fq "halo > $max_halo_pixels" "$source_dir/runtime/source_bridge.cpp" || {
   echo "native render-halo limit differs from resource budget" >&2
   exit 3
 }
+grep -Fq "inline constexpr int kMaximumPipelineHalo = $max_halo_pixels;" \
+  "$source_dir/generator/graph/detail.h" || {
+  echo "detail graph maximum halo differs from the resource budget" >&2
+  exit 3
+}
+grep -Fq "inline constexpr int kRenderParameterFloats = $render_parameter_floats;" \
+  "$source_dir/generator/graph/common.h" || {
+  echo "render parameter extent differs from the resource budget" >&2
+  exit 3
+}
+grep -Fq "parameter_count != $render_parameter_floats" \
+  "$source_dir/runtime/source_bridge.cpp" || {
+  echo "native render parameter extent differs from the resource budget" >&2
+  exit 3
+}
+for declaration in \
+  "inline constexpr int kDetailGuideMaxExtent = $guide_width;" \
+  "inline constexpr int kDetailGuideChannels = $guide_channels;" \
+  "inline constexpr NeighborhoodSupport kDehazeGuideSupport{$guide_support_radius, $guide_support_radius, true};"; do
+  grep -Fq "$declaration" "$source_dir/generator/graph/detail.h" || {
+    echo "detail guide declaration differs from the resource budget: $declaration" >&2
+    exit 3
+  }
+done
+[[ "$guide_width" == "$guide_height" ]] || {
+  echo "detail guide width and height budgets must match" >&2
+  exit 3
+}
+grep -Fq "guide_source->width() > $guide_width ||" \
+  "$source_dir/runtime/source_bridge.cpp" || {
+  echo "source cache guide width differs from the resource budget" >&2
+  exit 3
+}
+grep -Fq "guide_source->height() > $guide_height" \
+  "$source_dir/runtime/source_bridge.cpp" || {
+  echo "source cache guide height differs from the resource budget" >&2
+  exit 3
+}
 for native_preview_limit in \
   "width > $max_preview_width:4" \
   "height > $max_preview_height:4" \
@@ -274,6 +402,8 @@ ctest --test-dir "$build_dir" --output-on-failure
 aot_object_identities=(
   "pm_u3_source_build.o:source_build_object_sha256"
   "pm_u3_source_mip.o:source_mip_object_sha256"
+  "pm_u6_detail_guide.o:detail_guide_object_sha256"
+  "pm_u6_inpaint_lookup.o:inpaint_lookup_object_sha256"
   "pm_u3_source_analysis.o:source_analysis_object_sha256"
   "pm_u3_source_preview.o:source_preview_object_sha256"
   "pm_u3_source_preview_affine.o:source_preview_affine_object_sha256"
@@ -310,8 +440,10 @@ for artifact in \
   "$build_dir/pm_u1_candidate.device_code" \
   "$build_dir/pm_u1_candidate.stmt" \
   "$build_dir/pm_u5_render_preview.h" \
+  "$build_dir/pm_u5_render_preview.halide_generated.cpp" \
   "$build_dir/pm_u5_render_preview.device_code" \
   "$build_dir/pm_u5_render_export.h" \
+  "$build_dir/pm_u5_render_export.halide_generated.cpp" \
   "$build_dir/pm_u5_render_export.device_code" \
   "$build_dir/pm_u3_generator_contract"; do
   [[ -f "$artifact" ]] || { echo "missing generated AOT artifact: $artifact" >&2; exit 4; }
@@ -371,6 +503,8 @@ if ! diff -u \
   echo "AOT bundle member set differs from the manifest-backed allowlist" >&2
   exit 4
 fi
+linked_archive_sha256="$(sha256sum "$bundle" | awk '{print $1}')"
+verify_hash "$bundle" "$(manifest_value linked_archive_sha256)"
 
 ptx_bytes="$(wc -c <"$build_dir/pm_u1_candidate.device_code")"
 object_bytes="$(wc -c <"$build_dir/pm_u1_candidate.o")"
@@ -389,6 +523,13 @@ launch_call_sites="$(objdump -dr "$build_dir/pm_u1_candidate.o" | grep -c 'halid
 tone_color_launch_call_sites=0
 u5_max_ptx_bytes=0
 u5_max_device_buffer_arguments=0
+u5_max_shared_memory_bytes=0
+shared_sampled_schedules="$(grep -c 'store_in(MemoryType::GPUShared)' \
+  "$source_dir/generator/tone_color.cpp")"
+[[ "$shared_sampled_schedules" == "1" ]] || {
+  echo "expected exactly one U6 block-shared sampled source schedule" >&2
+  exit 4
+}
 for mode in preview export; do
   u5_object="$build_dir/pm_u5_render_${mode}.o"
   u5_header="$build_dir/pm_u5_render_${mode}.h"
@@ -419,10 +560,53 @@ for mode in preview export; do
     echo "U5 $mode PTX exceeds resource budget" >&2
     exit 4
   }
-  if grep -aq '\.shared' "$u5_device_code"; then
-    echo "U5 $mode unexpectedly uses static CUDA shared memory" >&2
+  schedule_header="$source_dir/schedule/$mode.h"
+  tile_width="$(awk '$1 == "constexpr" && $2 == "int" && $3 ~ /TileWidth$/ {gsub(/;/, "", $5); print $5; exit}' "$schedule_header")"
+  tile_height="$(awk '$1 == "constexpr" && $2 == "int" && $3 ~ /TileHeight$/ {gsub(/;/, "", $5); print $5; exit}' "$schedule_header")"
+  [[ "$tile_width" =~ ^[0-9]+$ && "$tile_height" =~ ^[0-9]+$ ]] || {
+    echo "failed to parse U5 $mode tile dimensions" >&2
+    exit 4
+  }
+  expected_shared_memory_bytes=$((
+    (tile_width + 2 * detail_shared_radius) *
+    (tile_height + 2 * detail_shared_radius) *
+    4 * 4
+  ))
+  actual_shared_memory_bytes="$(
+    probe_generated_shared_memory "$mode" "$tile_width" "$tile_height"
+  )"
+  if ! validate_shared_memory_usage "$actual_shared_memory_bytes" \
+    "$expected_shared_memory_bytes" "$max_shared_memory"; then
+    echo "generated U5 $mode shared memory is not the expected budgeted extent: actual=$actual_shared_memory_bytes expected=$expected_shared_memory_bytes maximum=$max_shared_memory" >&2
     exit 4
   fi
+  if validate_shared_memory_usage "$((actual_shared_memory_bytes + 4))" \
+    "$expected_shared_memory_bytes" "$max_shared_memory"; then
+    echo "U5 $mode shared-memory validator accepted a widened generated footprint" >&2
+    exit 4
+  fi
+  if validate_shared_memory_usage "$((max_shared_memory + 4))" \
+    "$expected_shared_memory_bytes" "$max_shared_memory"; then
+    echo "U5 $mode shared-memory validator accepted an over-budget footprint" >&2
+    exit 4
+  fi
+  printf -v "u5_${mode}_shared_memory_bytes" '%s' \
+    "$actual_shared_memory_bytes"
+  if ! grep -aq '\.shared' "$u5_device_code"; then
+    echo "U5 $mode is missing the budgeted block-shared sampled tile" >&2
+    exit 4
+  fi
+  (( actual_shared_memory_bytes > u5_max_shared_memory_bytes )) && \
+    u5_max_shared_memory_bytes="$actual_shared_memory_bytes"
+  if grep -aq '\.local' "$u5_device_code"; then
+    echo "U5 $mode unexpectedly uses a CUDA local depot" >&2
+    exit 4
+  fi
+  u5_barriers="$(grep -a -c 'bar\.sync[[:space:]]\+0' "$u5_device_code")"
+  [[ "$u5_barriers" == "4" ]] || {
+    echo "expected one U5 $mode shared-tile barrier per RGBA channel, found $u5_barriers" >&2
+    exit 4
+  }
   (( u5_ptx_size > u5_max_ptx_bytes )) && u5_max_ptx_bytes="$u5_ptx_size"
   (( u5_ptx_buffers > u5_max_device_buffer_arguments )) && \
     u5_max_device_buffer_arguments="$u5_ptx_buffers"
@@ -483,26 +667,34 @@ if [[ "$expected_candidate" != "pending-u1-build" ]]; then
   [[ "$candidate_sha" == "$expected_candidate" ]] || { echo "candidate object identity mismatch" >&2; exit 4; }
   [[ "$runtime_sha" == "$expected_runtime" ]] || { echo "runtime object identity mismatch" >&2; exit 4; }
   [[ "$device_code_sha" == "$expected_device" ]] || { echo "device code identity mismatch" >&2; exit 4; }
-  [[ "$u5_preview_device_code_sha256" == "$(manifest_value tone_color_preview_device_code_sha256)" ]] || {
-    echo "U5 preview device-code identity mismatch" >&2; exit 4;
-  }
-  [[ "$u5_export_device_code_sha256" == "$(manifest_value tone_color_export_device_code_sha256)" ]] || {
-    echo "U5 export device-code identity mismatch" >&2; exit 4;
-  }
 fi
+
+for u5_device_identity in \
+  "tone_color_preview_device_code_sha256:$u5_preview_device_code_sha256" \
+  "tone_color_export_device_code_sha256:$u5_export_device_code_sha256"; do
+  key="${u5_device_identity%%:*}"
+  actual="${u5_device_identity#*:}"
+  expected="$(manifest_value "$key")"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "$key identity mismatch" >&2
+    exit 4
+  fi
+done
 
 for identity in "${aot_object_identities[@]}"; do
   artifact="${identity%%:*}"
   key="${identity#*:}"
   expected_identity="$(manifest_value "$key")"
-  if [[ "$expected_identity" != "pending-u3-build" && "$expected_identity" != "pending-u4-build" ]]; then
+  if [[ "$expected_identity" != "pending-u3-build" &&
+        "$expected_identity" != "pending-u4-build" &&
+        "$expected_identity" != "pending-u6-build" ]]; then
     verify_hash "$build_dir/$artifact" "$expected_identity"
   fi
 done
 
 cp "$halide_root/share/doc/Halide/LICENSE.txt" "$out_dir/Halide-LICENSE.txt"
 cat >"$out_dir/aot-build-manifest.txt" <<EOF
-schema_version=5
+schema_version=6
 halide_version=$(manifest_value halide_version)
 source_commit=$(manifest_value source_commit)
 archive_sha256=$(manifest_value archive_sha256)
@@ -510,6 +702,27 @@ target_request=$(manifest_value target_request)
 ptx_target=$(manifest_value ptx_target)
 schedule_revision=$(manifest_value schedule_revision)
 generator_sha256=$(manifest_value generator_sha256)
+source_cache_sha256=$(manifest_value source_cache_sha256)
+ai_host_sha256=$(manifest_value ai_host_sha256)
+warp_cache_sha256=$(manifest_value warp_cache_sha256)
+render_sha256=$(manifest_value render_sha256)
+tone_color_sha256=$(manifest_value tone_color_sha256)
+graph_common_sha256=$(manifest_value graph_common_sha256)
+graph_detail_sha256=$(manifest_value graph_detail_sha256)
+graph_portrait_sha256=$(manifest_value graph_portrait_sha256)
+graph_composition_sha256=$(manifest_value graph_composition_sha256)
+upstream_sources_sha256=$(manifest_value upstream_sources_sha256)
+upstream_verifier_sha256=$(manifest_value upstream_verifier_sha256)
+preview_schedule_sha256=$(manifest_value preview_schedule_sha256)
+export_schedule_sha256=$(manifest_value export_schedule_sha256)
+bridge_sha256=$(manifest_value bridge_sha256)
+source_bridge_sha256=$(manifest_value source_bridge_sha256)
+ai_bridge_sha256=$(manifest_value ai_bridge_sha256)
+generator_contract_sha256=$(manifest_value generator_contract_sha256)
+resource_budget_sha256=$(manifest_value resource_budget_sha256)
+cmake_sha256=$(manifest_value cmake_sha256)
+upstream_source_tree_verified=$provenance_source_tree_verified
+graph_module_count=4
 candidate_object_sha256=$candidate_sha
 runtime_object_sha256=$runtime_sha
 device_code_sha256=$device_code_sha
@@ -522,9 +735,15 @@ u5_parameter_launch_call_sites_per_request=1
 u5_preview_launch_call_sites=1
 u5_export_launch_call_sites=1
 u5_max_ptx_bytes=$u5_max_ptx_bytes
+u5_preview_shared_memory_bytes=$u5_preview_shared_memory_bytes
+u5_export_shared_memory_bytes=$u5_export_shared_memory_bytes
+u5_max_shared_memory_bytes=$u5_max_shared_memory_bytes
+shared_memory_probe_verified=true
+shared_memory_widening_negative_verified=true
 u5_max_device_buffer_arguments=$u5_max_device_buffer_arguments
 u5_preview_device_code_sha256=$u5_preview_device_code_sha256
 u5_export_device_code_sha256=$u5_export_device_code_sha256
+linked_archive_sha256=$linked_archive_sha256
 max_generator_rss_bytes=$max_generator_rss
 max_generator_seconds=$max_generator_seconds
 max_generator_swap_bytes=$max_generator_swap

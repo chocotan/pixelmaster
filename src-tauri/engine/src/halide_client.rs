@@ -33,6 +33,18 @@ struct WorkerAttemptError {
     detail: String,
 }
 
+#[derive(Debug)]
+struct ReplaySidecar {
+    mapping: SealedMemfd,
+    source_revision: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AcceptedParameters {
+    revision: u64,
+    block: RenderParameterBlock,
+}
+
 impl WorkerAttemptError {
     fn requires_fault_restart(&self) -> bool {
         self.retryable
@@ -115,8 +127,9 @@ pub struct HalideClient {
     socket: ProtocolSocket,
     child: Child,
     next_request_id: u64,
-    replay: BTreeMap<ReplayKey, SealedMemfd>,
+    replay: BTreeMap<ReplayKey, ReplaySidecar>,
     source_contract: Option<(SourceEncoding, SourceMetadata, u64)>,
+    accepted_parameters: Option<AcceptedParameters>,
     lifecycle: Lifecycle,
     last_recovery_code: Option<ErrorCode>,
     closed: bool,
@@ -133,6 +146,7 @@ impl HalideClient {
             next_request_id: 1,
             replay: BTreeMap::new(),
             source_contract: None,
+            accepted_parameters: None,
             lifecycle: Lifecycle::default(),
             last_recovery_code: None,
             closed: false,
@@ -156,7 +170,7 @@ impl HalideClient {
         &self,
     ) -> Option<(RevisionSnapshot, SourceMetadata)> {
         let active = self.lifecycle.active_snapshot()?;
-        let descriptor = self.replay.get(&ReplayKey::Source)?.descriptor();
+        let descriptor = self.replay.get(&ReplayKey::Source)?.mapping.descriptor();
         let (_, metadata, source_analysis_revision) = self.source_contract?;
         (descriptor.source_id == active.source_id
             && descriptor.revision == active.source_revision
@@ -292,9 +306,16 @@ impl HalideClient {
                         let terminal = self.lifecycle.record_failure();
                         debug_assert_eq!(terminal, FailureAction::BecomeUnavailable);
                         self.replay.clear();
-                        self.replay.insert(ReplayKey::Source, mapping);
+                        self.replay.insert(
+                            ReplayKey::Source,
+                            ReplaySidecar {
+                                mapping,
+                                source_revision: snapshot.source_revision,
+                            },
+                        );
                         self.source_contract =
                             Some((encoding, metadata, snapshot.source_analysis_revision));
+                        self.accepted_parameters = None;
                         return Err(second_error.into_error())
                             .context("initial source load failed after one automatic restart");
                     }
@@ -306,14 +327,29 @@ impl HalideClient {
             self.lifecycle.mark_automatic_restart_used()?;
         }
         self.replay.clear();
-        self.replay.insert(ReplayKey::Source, mapping);
+        self.replay.insert(
+            ReplayKey::Source,
+            ReplaySidecar {
+                mapping,
+                source_revision: snapshot.source_revision,
+            },
+        );
         self.source_contract = Some((encoding, metadata, snapshot.source_analysis_revision));
+        self.accepted_parameters = None;
         self.lifecycle.worker_ready()?;
         Ok(())
     }
 
-    pub fn load_sidecar(&mut self, kind: SidecarKind, mapping: SealedMemfd) -> Result<()> {
+    pub fn load_sidecar(
+        &mut self,
+        kind: SidecarKind,
+        mapping: SealedMemfd,
+        source_revision: u64,
+    ) -> Result<()> {
         self.last_recovery_code = None;
+        if source_revision == 0 {
+            bail!("sidecar source revision must be non-zero");
+        }
         let descriptor = mapping.descriptor();
         kind.validate_capacity(descriptor)?;
         let active = self
@@ -323,14 +359,24 @@ impl HalideClient {
         if descriptor.source_id != active.source_id {
             bail!("sidecar descriptor belongs to another source");
         }
+        if source_revision != active.source_revision {
+            bail!(
+                "sidecar producer source revision does not match the active source revision"
+            );
+        }
         let key = ReplayKey::Sidecar(kind);
         if self.replay.get(&key).is_some_and(|current| {
-            let current = current.descriptor();
-            current.source_id == descriptor.source_id && descriptor.revision <= current.revision
+            let current_descriptor = current.mapping.descriptor();
+            current_descriptor.source_id == descriptor.source_id
+                && descriptor.revision <= current_descriptor.revision
         }) {
             bail!("sidecar revision is not newer than the active sidecar");
         }
-        let sidecar_message = Message::LoadSidecar { kind, descriptor };
+        let sidecar_message = Message::LoadSidecar {
+            kind,
+            source_revision,
+            descriptor,
+        };
         let deadline = Instant::now() + CACHE_DEADLINE;
         match self.expect_ack_once(
             &sidecar_message,
@@ -359,7 +405,13 @@ impl HalideClient {
                 ));
             }
         }
-        self.replay.insert(key, mapping);
+        self.replay.insert(
+            key,
+            ReplaySidecar {
+                mapping,
+                source_revision,
+            },
+        );
         Ok(())
     }
 
@@ -650,13 +702,23 @@ impl HalideClient {
         }
         if let Some(parameters) = parameters.as_ref() {
             parameters.validate()?;
+            self.validate_parameter_identity(snapshot, parameters)?;
         }
         self.lifecycle.begin_render(snapshot)?;
         let deadline = Instant::now() + timeout;
-        let first_attempt =
-            self.request_frame_once(snapshot, region, purpose, deadline, operation, parameters);
+        let first_attempt = self.request_frame_once(
+            snapshot,
+            region,
+            purpose,
+            deadline,
+            operation,
+            parameters,
+        );
         match first_attempt {
-            Ok(mapping) => Ok(mapping),
+            Ok(mapping) => {
+                self.record_accepted_parameters(snapshot, parameters.as_ref());
+                Ok(mapping)
+            }
             Err(AttemptError::Worker(error)) if !error.requires_fault_restart() => {
                 self.lifecycle.render_rejected(snapshot)?;
                 Err(error.into_error())
@@ -686,7 +748,10 @@ impl HalideClient {
                     &retry_operation,
                     parameters,
                 ) {
-                    Ok(mapping) => Ok(mapping),
+                    Ok(mapping) => {
+                        self.record_accepted_parameters(snapshot, parameters.as_ref());
+                        Ok(mapping)
+                    }
                     Err(AttemptError::Worker(error)) if !error.requires_fault_restart() => {
                         self.lifecycle.render_rejected(snapshot)?;
                         Err(error.into_error())
@@ -716,6 +781,38 @@ impl HalideClient {
                     }
                 }
             }
+        }
+    }
+
+    fn validate_parameter_identity(
+        &self,
+        snapshot: RevisionSnapshot,
+        parameters: &RenderParameterBlock,
+    ) -> Result<()> {
+        if let Some(accepted) = self.accepted_parameters {
+            if snapshot.params_revision < accepted.revision {
+                bail!("parameter revision is older than the accepted parameter identity");
+            }
+            if snapshot.params_revision == accepted.revision && !parameters.bitwise_eq(&accepted.block)
+            {
+                bail!(
+                    "parameter revision is not bound to the previously accepted parameter block"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn record_accepted_parameters(
+        &mut self,
+        snapshot: RevisionSnapshot,
+        parameters: Option<&RenderParameterBlock>,
+    ) {
+        if let Some(parameters) = parameters {
+            self.accepted_parameters = Some(AcceptedParameters {
+                revision: snapshot.params_revision,
+                block: *parameters,
+            });
         }
     }
 
@@ -819,8 +916,8 @@ impl HalideClient {
         let replay = self
             .replay
             .iter()
-            .map(|(key, mapping)| {
-                let descriptor = mapping.descriptor();
+            .map(|(key, entry)| {
+                let descriptor = entry.mapping.descriptor();
                 let message = match key {
                     ReplayKey::Source => {
                         let (encoding, metadata, source_analysis_revision) = source_contract
@@ -834,10 +931,11 @@ impl HalideClient {
                     }
                     ReplayKey::Sidecar(kind) => Message::LoadSidecar {
                         kind: *kind,
+                        source_revision: entry.source_revision,
                         descriptor,
                     },
                 };
-                Ok((message, mapping.duplicate_fd()?))
+                Ok((message, entry.mapping.duplicate_fd()?))
             })
             .collect::<Result<Vec<(Message, OwnedFd)>>>()?;
 

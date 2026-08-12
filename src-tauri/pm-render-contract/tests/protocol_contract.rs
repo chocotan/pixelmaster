@@ -203,6 +203,7 @@ fn protocol_rejects_descriptor_count_mismatch_before_send() {
         MappingDescriptor::tight(MappingRole::AiTensor, ElementType::F32, 1, 1, 1, 7, 1).unwrap();
     assert!(Message::LoadSidecar {
         kind: SidecarKind::AiMask,
+        source_revision: 1,
         descriptor: tensor,
     }
     .validate()
@@ -277,6 +278,7 @@ fn sidecar_contract_rejects_padded_rows_before_mapping() {
     assert!(padded.validate().is_ok());
     assert!(Message::LoadSidecar {
         kind: SidecarKind::Geometry,
+        source_revision: 1,
         descriptor: padded,
     }
     .validate()
@@ -692,4 +694,25 @@ fn socket_deadline_and_peer_exit_are_bounded() {
     let started = Instant::now();
     assert!(waiting.recv().is_err());
     assert!(started.elapsed() < Duration::from_millis(100));
+}
+
+
+#[test]
+fn contract_version_is_four_after_u6_wire_break() {
+    assert_eq!(CONTRACT_VERSION, 4);
+}
+
+#[test]
+fn render_parameter_block_default_matches_public_neutral_slots() {
+    use pm_render_contract::render_parameter_index as index;
+    use pm_render_contract::RenderParameterBlock;
+    let block = RenderParameterBlock::default();
+    assert_eq!(block.get(index::SHARPEN_RADIUS), 1.0);
+    assert_eq!(block.get(index::SHARPEN_DETAIL), 25.0);
+    assert_eq!(block.get(index::KEEP_TEXTURE), 50.0);
+    assert_eq!(block.get(index::GRAIN_SIZE), 1.0);
+    assert_eq!(block.get(index::VIGNETTE_MID), 50.0);
+    assert_eq!(block.get(index::CALIBRATION_MATRIX_BASE), 1.0);
+    assert_eq!(block.get(index::CALIBRATION_MATRIX_BASE + 4), 1.0);
+    assert_eq!(block.get(index::CALIBRATION_MATRIX_BASE + 8), 1.0);
 }

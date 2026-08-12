@@ -85,8 +85,13 @@ fn sidecar_layouts_and_capacities_are_kind_specific() {
         let mask = sidecar(kind, ElementType::U8, 64, 32, 4, 9);
         kind.validate_descriptor(mask.1).unwrap();
     }
-    let inpaint = sidecar(SidecarKind::Inpaint, ElementType::F16, 2048, 2048, 4, 10);
+    let inpaint = sidecar(SidecarKind::Inpaint, ElementType::U8, 256, 1, 4, 10);
     inpaint.0.validate_descriptor(inpaint.1).unwrap();
+    let legacy_f16 = sidecar(SidecarKind::Inpaint, ElementType::F16, 2048, 2048, 4, 11);
+    assert!(matches!(
+        legacy_f16.0.validate_descriptor(legacy_f16.1),
+        Err(SidecarDescriptorError::BadDescriptor(_))
+    ));
 }
 
 #[test]

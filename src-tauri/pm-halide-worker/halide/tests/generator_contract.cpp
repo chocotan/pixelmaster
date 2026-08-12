@@ -1,3 +1,69 @@
+#ifdef PM_HALIDE_SHARED_MEMORY_PROBE
+
+#include "HalideBuffer.h"
+#include "HalideRuntime.h"
+
+#include <cstdint>
+#include <cstdio>
+
+using Halide::Runtime::Buffer;
+
+namespace {
+
+constexpr int kSharedProbeSentinel = -7777;
+int32_t observed_shared_memory_bytes = -1;
+
+} // namespace
+
+extern "C" int32_t pm_probe_cuda_run(void *, void *, const char *, int32_t,
+                                     int32_t, int32_t, int32_t, int32_t,
+                                     int32_t, int32_t shared_memory_bytes,
+                                     void *, void *, void *) {
+  observed_shared_memory_bytes = shared_memory_bytes;
+  return kSharedProbeSentinel;
+}
+
+extern "C" int PM_SHARED_PROBE_FUNCTION(
+    halide_buffer_t *, halide_buffer_t *, halide_buffer_t *, halide_buffer_t *,
+    halide_buffer_t *, halide_buffer_t *, halide_buffer_t *, halide_buffer_t *,
+    halide_buffer_t *, int32_t, halide_buffer_t *, int32_t, halide_buffer_t *,
+    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, halide_buffer_t *);
+
+int main() {
+  constexpr int source_width = PM_SHARED_PROBE_TILE_WIDTH + 4;
+  constexpr int source_height = PM_SHARED_PROBE_TILE_HEIGHT + 4;
+  auto source = Buffer<float>::make_interleaved(source_width, source_height, 4);
+  auto detail_guide = Buffer<float>::make_interleaved(4, 4, 2);
+  auto face_mask = Buffer<uint8_t>::make_interleaved(4, 4, 4);
+  auto inpaint_atlas = Buffer<uint8_t>::make_interleaved(1, 1, 4);
+  Buffer<uint8_t> inpaint_lookup(1, 1);
+  Buffer<uint32_t> inpaint_metadata(8, 16);
+  auto warp = Buffer<float>::make_interleaved(PM_SHARED_PROBE_TILE_WIDTH,
+                                              PM_SHARED_PROBE_TILE_HEIGHT, 2);
+  auto local_masks = Buffer<float>::make_interleaved(
+      PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT, 2);
+  Buffer<float> curves(8);
+  Buffer<float> color_editor(48);
+  Buffer<float> params(256);
+  Buffer<uint32_t> frame(PM_SHARED_PROBE_TILE_WIDTH,
+                         PM_SHARED_PROBE_TILE_HEIGHT);
+
+  int result = PM_SHARED_PROBE_FUNCTION(
+      source.raw_buffer(), detail_guide.raw_buffer(), face_mask.raw_buffer(),
+      inpaint_atlas.raw_buffer(), inpaint_lookup.raw_buffer(),
+      inpaint_metadata.raw_buffer(), warp.raw_buffer(),
+      local_masks.raw_buffer(), curves.raw_buffer(), 2,
+      color_editor.raw_buffer(), 0, params.raw_buffer(), source_width,
+      source_height, PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT, 0,
+      0, frame.raw_buffer());
+  std::printf("shared_mem_bytes=%d\n", observed_shared_memory_bytes);
+  return result == kSharedProbeSentinel && observed_shared_memory_bytes >= 0
+             ? 0
+             : 1;
+}
+
+#else
+
 #include "HalideBuffer.h"
 #include "pm_u3_ai_argmax.h"
 #include "pm_u3_ai_prepare.h"
@@ -15,11 +81,14 @@
 #include "pm_u4_warp_build.h"
 #include "pm_u5_render_export.h"
 #include "pm_u5_render_preview.h"
+#include "pm_u6_detail_guide.h"
+#include "pm_u6_inpaint_lookup.h"
 
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 
 using Halide::Runtime::Buffer;
 
@@ -345,6 +414,24 @@ int main() {
   }
   auto tone_warp = Buffer<float>::make_interleaved(1, 1, 2);
   tone_warp.fill(0.0f);
+  auto tone_guide = Buffer<float>::make_interleaved(8, 1, 2);
+  auto tone_face_mask = Buffer<uint8_t>::make_interleaved(8, 1, 4);
+  tone_face_mask.fill(0);
+  auto empty_inpaint_atlas = Buffer<uint8_t>::make_interleaved(1, 1, 4);
+  empty_inpaint_atlas.fill(0);
+  Buffer<uint8_t> empty_inpaint_lookup(1, 1);
+  empty_inpaint_lookup.fill(0);
+  Buffer<uint32_t> empty_inpaint_metadata(8, 16);
+  empty_inpaint_metadata.fill(0);
+  Buffer<uint8_t> *active_inpaint_atlas = &empty_inpaint_atlas;
+  Buffer<uint8_t> *active_inpaint_lookup = &empty_inpaint_lookup;
+  Buffer<uint32_t> *active_inpaint_metadata = &empty_inpaint_metadata;
+  auto refresh_tone_guide = [&]() {
+    tone_source.set_host_dirty();
+    return pm_u6_detail_guide(tone_source.raw_buffer(),
+                              tone_guide.raw_buffer());
+  };
+  require(refresh_tone_guide() == 0, "detail guide build executes");
   auto tone_masks = Buffer<float>::make_interleaved(8, 1, 2);
   for (int x = 0; x < 8; ++x) {
     tone_masks(x, 0, 0) = x < 4 ? 1.0f : 0.0f;
@@ -358,7 +445,7 @@ int main() {
   }
   Buffer<float> no_editor(48);
   no_editor.fill(0.0f);
-  Buffer<float> render_params(160);
+  Buffer<float> render_params(256);
   auto neutral_params = [&]() {
     render_params.fill(0.0f);
     render_params(10) = 1.0f;
@@ -368,6 +455,11 @@ int main() {
     render_params(28) = 220.0f;
     render_params(34) = 40.0f;
     render_params(37) = 50.0f;
+    render_params(148) = 1.0f;
+    render_params(149) = 25.0f;
+    render_params(156) = 50.0f;
+    render_params(165) = 1.0f;
+    render_params(167) = 50.0f;
     for (int channel = 0; channel < 3; ++channel) {
       const int base = 118 + channel * 5;
       render_params(base + 1) = 1.0f;
@@ -383,17 +475,28 @@ int main() {
   int active_editor_count = 0;
   auto run_tone = [&](Buffer<uint32_t> &output) {
     return pm_u5_render_preview(
-        tone_source.raw_buffer(), tone_warp.raw_buffer(),
+        tone_source.raw_buffer(), tone_guide.raw_buffer(),
+        tone_face_mask.raw_buffer(), active_inpaint_atlas->raw_buffer(),
+        active_inpaint_lookup->raw_buffer(),
+        active_inpaint_metadata->raw_buffer(), tone_warp.raw_buffer(),
         tone_masks.raw_buffer(), active_curves->raw_buffer(),
         active_curve_samples, active_editor->raw_buffer(), active_editor_count,
         render_params.raw_buffer(), 8, 1, 8, 1, 0, 0, output.raw_buffer());
   };
-  auto run_tone_export = [&](Buffer<uint32_t> &output) {
+  auto run_tone_export_region = [&](Buffer<uint32_t> &output,
+                                    int32_t origin_x) {
     return pm_u5_render_export(
-        tone_source.raw_buffer(), tone_warp.raw_buffer(),
+        tone_source.raw_buffer(), tone_guide.raw_buffer(),
+        tone_face_mask.raw_buffer(), active_inpaint_atlas->raw_buffer(),
+        active_inpaint_lookup->raw_buffer(),
+        active_inpaint_metadata->raw_buffer(), tone_warp.raw_buffer(),
         tone_masks.raw_buffer(), active_curves->raw_buffer(),
         active_curve_samples, active_editor->raw_buffer(), active_editor_count,
-        render_params.raw_buffer(), 8, 1, 8, 1, 0, 0, output.raw_buffer());
+        render_params.raw_buffer(), 8, 1, 8, 1, origin_x, 0,
+        output.raw_buffer());
+  };
+  auto run_tone_export = [&](Buffer<uint32_t> &output) {
+    return run_tone_export_region(output, 0);
   };
   auto red = [](uint32_t pixel) { return static_cast<int>(pixel & 0xffu); };
   auto green = [](uint32_t pixel) {
@@ -420,6 +523,76 @@ int main() {
               "neutral U5 ramp is monotone");
     }
   }
+
+  auto inpaint_atlas = Buffer<uint8_t>::make_interleaved(8, 1, 4);
+  inpaint_atlas.fill(0);
+  auto set_patch_pixel = [&](int x, uint8_t red_value, uint8_t green_value,
+                             uint8_t blue_value, uint8_t coverage) {
+    inpaint_atlas(x, 0, 0) = red_value;
+    inpaint_atlas(x, 0, 1) = green_value;
+    inpaint_atlas(x, 0, 2) = blue_value;
+    inpaint_atlas(x, 0, 3) = coverage;
+  };
+  set_patch_pixel(0, 255, 0, 0, 255);
+  set_patch_pixel(1, 0, 255, 0, 0);
+  set_patch_pixel(2, 0, 255, 0, 0);
+  set_patch_pixel(3, 0, 0, 255, 255);
+  Buffer<uint32_t> inpaint_metadata(8, 16);
+  inpaint_metadata.fill(0);
+  const std::array<uint32_t, 8> first_patch = {2, 0, 3, 1, 0, 0, 3, 1};
+  const std::array<uint32_t, 8> later_patch = {3, 0, 1, 1, 3, 0, 1, 1};
+  for (int word = 0; word < 8; ++word) {
+    inpaint_metadata(word, 0) = first_patch[word];
+    inpaint_metadata(word, 1) = later_patch[word];
+  }
+  Buffer<uint8_t> inpaint_lookup(8, 1);
+  require(pm_u6_inpaint_lookup(inpaint_metadata.raw_buffer(), 2,
+                               inpaint_lookup.raw_buffer()) == 0,
+          "inpaint source-relative lookup build executes");
+  active_inpaint_atlas = &inpaint_atlas;
+  active_inpaint_lookup = &inpaint_lookup;
+  active_inpaint_metadata = &inpaint_metadata;
+  Buffer<uint32_t> inpainted_tone(8, 1);
+  require(run_tone(inpainted_tone) == 0 && inpainted_tone.copy_to_host() == 0,
+          "active inpaint composition executes");
+  for (int x : {0, 1, 4, 5, 6, 7}) {
+    require(inpainted_tone(x, 0) == neutral_tone(x, 0),
+            "inpaint preserves ROI exterior and transparent pixels exactly");
+  }
+  require(inpainted_tone(2, 0) != neutral_tone(2, 0) &&
+              red(inpainted_tone(2, 0)) > green(inpainted_tone(2, 0)),
+          "opaque inpaint patch changes only its selected source pixel");
+  require(blue(inpainted_tone(3, 0)) > red(inpainted_tone(3, 0)) &&
+              blue(inpainted_tone(3, 0)) > green(inpainted_tone(3, 0)),
+          "later overlapping inpaint patch wins deterministically");
+
+  Buffer<uint32_t> inpaint_export_whole(8, 1), inpaint_export_left(4, 1),
+      inpaint_export_right(4, 1);
+  require(run_tone_export(inpaint_export_whole) == 0 &&
+              run_tone_export_region(inpaint_export_left, 0) == 0 &&
+              run_tone_export_region(inpaint_export_right, 4) == 0 &&
+              inpaint_export_whole.copy_to_host() == 0 &&
+              inpaint_export_left.copy_to_host() == 0 &&
+              inpaint_export_right.copy_to_host() == 0,
+          "whole and tiled inpaint exports execute");
+  for (int x = 0; x < 4; ++x) {
+    require(inpaint_export_left(x, 0) == inpaint_export_whole(x, 0) &&
+                inpaint_export_right(x, 0) == inpaint_export_whole(x + 4, 0),
+            "inpaint composition is byte-identical across export tiles");
+  }
+
+  tone_warp(0, 0, 0) = 1.0f;
+  tone_warp.set_host_dirty();
+  Buffer<uint32_t> warped_inpaint(8, 1);
+  require(run_tone(warped_inpaint) == 0 && warped_inpaint.copy_to_host() == 0,
+          "warped inpaint render executes");
+  require(red(warped_inpaint(1, 0)) > green(warped_inpaint(1, 0)),
+          "inpaint patch follows inverse-warp source coordinates");
+  tone_warp(0, 0, 0) = 0.0f;
+  tone_warp.set_host_dirty();
+  active_inpaint_atlas = &empty_inpaint_atlas;
+  active_inpaint_lookup = &empty_inpaint_lookup;
+  active_inpaint_metadata = &empty_inpaint_metadata;
 
   Buffer<uint32_t> export_neutral_tone(8, 1);
   require(run_tone_export(export_neutral_tone) == 0 &&
@@ -716,5 +889,608 @@ int main() {
   require(grading_blend_changed,
           "color-grading blend changes the declared wheel overlap");
 
+  auto channel_variance = [&](const Buffer<uint32_t> &frame,
+                              auto channel_value) {
+    double sum = 0.0;
+    double square_sum = 0.0;
+    for (int x = 0; x < 8; ++x) {
+      const double value = channel_value(frame(x, 0));
+      sum += value;
+      square_sum += value * value;
+    }
+    const double mean = sum / 8.0;
+    return square_sum / 8.0 - mean * mean;
+  };
+
+  for (int x = 0; x < 8; ++x) {
+    const float value = x % 2 == 0 ? 0.45f : 0.55f;
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = value;
+  }
+  require(refresh_tone_guide() == 0 && tone_guide.copy_to_host() == 0,
+          "bounded parameter-independent detail guide executes");
+  for (int x = 0; x < 8; ++x) {
+    require(std::isfinite(tone_guide(x, 0, 0)) &&
+                std::isfinite(tone_guide(x, 0, 1)) &&
+                tone_guide(x, 0, 0) >= 0.0f && tone_guide(x, 0, 0) <= 1.0f &&
+                tone_guide(x, 0, 1) >= 0.0f && tone_guide(x, 0, 1) <= 1.0f,
+            "detail guide remains finite and normalized");
+  }
+  neutral_params();
+  Buffer<uint32_t> noisy_baseline(8, 1);
+  require(run_tone(noisy_baseline) == 0 && noisy_baseline.copy_to_host() == 0,
+          "detail-neutral noise baseline executes");
+  render_params(147) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> luminance_denoised(8, 1);
+  require(run_tone(luminance_denoised) == 0 &&
+              luminance_denoised.copy_to_host() == 0,
+          "luminance denoise executes");
+  require(channel_variance(luminance_denoised, red) <
+              channel_variance(noisy_baseline, red),
+          "luminance denoise reduces bounded neutral noise variance");
+
+  for (int x = 0; x < 8; ++x) {
+    const bool phase = x % 2 == 0;
+    tone_source(x, 0, 0) = phase ? 0.62f : 0.38f;
+    tone_source(x, 0, 1) = 0.50f;
+    tone_source(x, 0, 2) = phase ? 0.38f : 0.62f;
+  }
+  require(refresh_tone_guide() == 0, "chroma-noise detail guide executes");
+  neutral_params();
+  Buffer<uint32_t> chroma_baseline(8, 1);
+  require(run_tone(chroma_baseline) == 0 && chroma_baseline.copy_to_host() == 0,
+          "chroma-noise baseline executes");
+  render_params(150) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> chroma_denoised(8, 1);
+  require(run_tone(chroma_denoised) == 0 && chroma_denoised.copy_to_host() == 0,
+          "chroma denoise executes");
+  auto red_minus_blue = [&](uint32_t pixel) {
+    return red(pixel) - blue(pixel);
+  };
+  require(channel_variance(chroma_denoised, red_minus_blue) <
+              channel_variance(chroma_baseline, red_minus_blue) * 0.35,
+          "chroma denoise suppresses color variance");
+
+  for (int x = 0; x < 8; ++x) {
+    const float value = x < 4 ? 0.24f : 0.62f;
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = value;
+  }
+  require(refresh_tone_guide() == 0, "edge detail guide executes");
+  neutral_params();
+  Buffer<uint32_t> edge_baseline(8, 1);
+  require(run_tone(edge_baseline) == 0 && edge_baseline.copy_to_host() == 0,
+          "edge baseline executes");
+  render_params(146) = 150.0f;
+  render_params(148) = 1.0f;
+  render_params(149) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> sharpened(8, 1);
+  require(run_tone(sharpened) == 0 && sharpened.copy_to_host() == 0,
+          "bounded luminance sharpen executes");
+  require(red(sharpened(4, 0)) - red(sharpened(3, 0)) >
+              red(edge_baseline(4, 0)) - red(edge_baseline(3, 0)),
+          "sharpen increases edge contrast without channel splitting");
+  for (int x = 0; x < 8; ++x)
+    require(red(sharpened(x, 0)) == green(sharpened(x, 0)) &&
+                green(sharpened(x, 0)) == blue(sharpened(x, 0)),
+            "detail stages preserve the neutral axis");
+
+  for (int x = 0; x < 8; ++x) {
+    tone_source(x, 0, 0) = x < 4 ? 0.32f : 0.54f;
+    tone_source(x, 0, 1) = x < 4 ? 0.38f : 0.60f;
+    tone_source(x, 0, 2) = x < 4 ? 0.44f : 0.66f;
+  }
+  require(refresh_tone_guide() == 0, "dehaze detail guide executes");
+  neutral_params();
+  Buffer<uint32_t> haze_baseline(8, 1);
+  require(run_tone(haze_baseline) == 0 && haze_baseline.copy_to_host() == 0,
+          "haze baseline executes");
+  render_params(145) = 60.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> dehazed_frame(8, 1), dehazed_export(8, 1);
+  require(run_tone(dehazed_frame) == 0 && dehazed_frame.copy_to_host() == 0,
+          "positive dehaze executes");
+  require(run_tone_export(dehazed_export) == 0 &&
+              dehazed_export.copy_to_host() == 0,
+          "export detail/dehaze schedule executes");
+  for (int x = 0; x < 8; ++x)
+    require(dehazed_export(x, 0) == dehazed_frame(x, 0),
+            "preview and export realize the same detail expression graph");
+  require(red(dehazed_frame(7, 0)) - red(dehazed_frame(0, 0)) >
+              red(haze_baseline(7, 0)) - red(haze_baseline(0, 0)),
+          "positive dehaze increases low-contrast scene separation");
+
+  render_params(143) = 45.0f;
+  render_params(144) = 35.0f;
+  render_params(146) = 80.0f;
+  render_params(147) = 30.0f;
+  render_params(150) = 40.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> detail_whole(8, 1), detail_left(4, 1), detail_right(4, 1);
+  require(run_tone_export(detail_whole) == 0 &&
+              run_tone_export_region(detail_left, 0) == 0 &&
+              run_tone_export_region(detail_right, 4) == 0 &&
+              detail_whole.copy_to_host() == 0 &&
+              detail_left.copy_to_host() == 0 &&
+              detail_right.copy_to_host() == 0,
+          "combined detail export tiles execute");
+  for (int x = 0; x < 4; ++x) {
+    require(detail_left(x, 0) == detail_whole(x, 0) &&
+                detail_right(x, 0) == detail_whole(x + 4, 0),
+            "combined detail graph is seamless across export tile origins");
+  }
+
+  neutral_params();
+  Buffer<uint32_t> local_detail_baseline(8, 1);
+  require(run_tone(local_detail_baseline) == 0 &&
+              local_detail_baseline.copy_to_host() == 0,
+          "local detail baseline executes");
+  render_params(18) = 1.0f;
+  render_params(153) = 55.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> local_dehazed(8, 1);
+  require(run_tone(local_dehazed) == 0 && local_dehazed.copy_to_host() == 0,
+          "local dehaze executes");
+  bool selected_detail_changed = false;
+  for (int x = 0; x < 8; ++x) {
+    if (x < 4)
+      selected_detail_changed |=
+          local_dehazed(x, 0) != local_detail_baseline(x, 0);
+    else
+      require(local_dehazed(x, 0) == local_detail_baseline(x, 0),
+              "local detail leaves unselected pixels unchanged");
+  }
+  require(selected_detail_changed,
+          "local detail changes at least one selected pixel");
+
+  for (int x = 0; x < 8; ++x) {
+    const float texture = x % 2 == 0 ? -0.035f : 0.035f;
+    tone_source(x, 0, 0) = 0.42f + texture;
+    tone_source(x, 0, 1) = 0.30f + texture;
+    tone_source(x, 0, 2) = 0.23f + texture;
+    for (int channel = 0; channel < 4; ++channel)
+      tone_face_mask(x, 0, channel) = 0;
+    if (x < 4)
+      tone_face_mask(x, 0, 0) = 255;
+  }
+  tone_source.set_host_dirty();
+  tone_face_mask.set_host_dirty();
+  require(refresh_tone_guide() == 0, "portrait detail guide build executes");
+  neutral_params();
+  Buffer<uint32_t> portrait_baseline(8, 1);
+  require(run_tone(portrait_baseline) == 0 &&
+              portrait_baseline.copy_to_host() == 0,
+          "neutral portrait baseline executes");
+  tone_face_mask.fill(0);
+  tone_face_mask.set_host_dirty();
+  Buffer<uint32_t> portrait_neutral_without_mask(8, 1);
+  require(run_tone(portrait_neutral_without_mask) == 0 &&
+              portrait_neutral_without_mask.copy_to_host() == 0,
+          "neutral portrait render without a mask executes");
+  for (int x = 0; x < 8; ++x)
+    require(portrait_neutral_without_mask(x, 0) == portrait_baseline(x, 0),
+            "neutral portrait parameters are identity with a populated mask");
+  for (int x = 0; x < 8; ++x)
+    tone_face_mask(x, 0, 0) = x < 4 ? 255 : 0;
+  tone_face_mask.set_host_dirty();
+
+  render_params(154) = 100.0f;
+  render_params(156) = 0.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> portrait_smoothed(8, 1);
+  require(run_tone(portrait_smoothed) == 0 &&
+              portrait_smoothed.copy_to_host() == 0,
+          "mask-confined portrait smoothing executes");
+  int baseline_variation = 0;
+  int smoothed_variation = 0;
+  for (int x = 1; x < 4; ++x) {
+    baseline_variation += std::abs(red(portrait_baseline(x, 0)) -
+                                   red(portrait_baseline(x - 1, 0)));
+    smoothed_variation += std::abs(red(portrait_smoothed(x, 0)) -
+                                   red(portrait_smoothed(x - 1, 0)));
+  }
+  require(smoothed_variation < baseline_variation,
+          "portrait smoothing reduces selected skin variation");
+  for (int x = 4; x < 8; ++x)
+    require(portrait_smoothed(x, 0) == portrait_baseline(x, 0),
+            "portrait smoothing preserves excluded pixels exactly");
+
+  tone_face_mask.fill(0);
+  tone_face_mask.set_host_dirty();
+  Buffer<uint32_t> portrait_missing_mask(8, 1);
+  require(run_tone(portrait_missing_mask) == 0 &&
+              portrait_missing_mask.copy_to_host() == 0,
+          "portrait controls with an empty mask execute");
+  for (int x = 0; x < 8; ++x)
+    require(portrait_missing_mask(x, 0) == portrait_baseline(x, 0),
+            "missing portrait mask is a strict identity");
+
+  for (int x = 0; x < 8; ++x)
+    tone_face_mask(x, 0, 0) = x < 4 ? 255 : 0;
+  tone_face_mask.set_host_dirty();
+  neutral_params();
+  for (int slot = 154; slot <= 163; ++slot)
+    render_params(slot) = 0.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> portrait_sanitized_zero_reference(8, 1);
+  require(run_tone(portrait_sanitized_zero_reference) == 0 &&
+              portrait_sanitized_zero_reference.copy_to_host() == 0,
+          "sanitized-zero portrait reference executes");
+
+  render_params(154) = std::numeric_limits<float>::quiet_NaN();
+  render_params(155) = std::numeric_limits<float>::infinity();
+  render_params(156) = -std::numeric_limits<float>::infinity();
+  for (int slot = 157; slot <= 163; ++slot)
+    render_params(slot) = slot % 2 == 0 ? -1.0e20f : 1.0e20f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> portrait_nonfinite(8, 1);
+  require(run_tone(portrait_nonfinite) == 0 &&
+              portrait_nonfinite.copy_to_host() == 0,
+          "non-finite portrait controls execute");
+  for (int x = 0; x < 8; ++x)
+    require(portrait_nonfinite(x, 0) == portrait_sanitized_zero_reference(x, 0),
+            "non-finite portrait controls equal their sanitized zero values");
+
+  neutral_params();
+  for (int slot = 154; slot <= 163; ++slot)
+    render_params(slot) = slot == 156 ? 45.0f : 35.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> portrait_whole(8, 1);
+  Buffer<uint32_t> portrait_left(4, 1);
+  Buffer<uint32_t> portrait_right(4, 1);
+  require(run_tone_export(portrait_whole) == 0 &&
+              run_tone_export_region(portrait_left, 0) == 0 &&
+              run_tone_export_region(portrait_right, 4) == 0 &&
+              portrait_whole.copy_to_host() == 0 &&
+              portrait_left.copy_to_host() == 0 &&
+              portrait_right.copy_to_host() == 0,
+          "combined portrait export tiles execute");
+  bool portrait_changed = false;
+  for (int x = 0; x < 4; ++x) {
+    require(portrait_left(x, 0) == portrait_whole(x, 0) &&
+                portrait_right(x, 0) == portrait_whole(x + 4, 0),
+            "portrait graph is seamless across export tile origins");
+    portrait_changed |= portrait_whole(x, 0) != portrait_baseline(x, 0);
+    require(portrait_whole(x + 4, 0) == portrait_baseline(x + 4, 0),
+            "combined portrait controls preserve excluded pixels exactly");
+  }
+  require(portrait_changed,
+          "combined portrait controls change selected skin pixels");
+
+  constexpr int finish_width = 32;
+  constexpr int finish_height = 24;
+  auto finish_source =
+      Buffer<float>::make_interleaved(finish_width, finish_height, 4);
+  for (int y = 0; y < finish_height; ++y) {
+    for (int x = 0; x < finish_width; ++x) {
+      for (int channel = 0; channel < 3; ++channel)
+        finish_source(x, y, channel) = 0.18f;
+      finish_source(x, y, 3) = 0.65f;
+    }
+  }
+  auto finish_guide =
+      Buffer<float>::make_interleaved(finish_width, finish_height, 2);
+  require(pm_u6_detail_guide(finish_source.raw_buffer(),
+                             finish_guide.raw_buffer()) == 0,
+          "finish-stage detail guide executes");
+  auto finish_face_mask = Buffer<uint8_t>::make_interleaved(1, 1, 4);
+  finish_face_mask.fill(0);
+  auto finish_warp = Buffer<float>::make_interleaved(1, 1, 2);
+  finish_warp.fill(0.0f);
+  auto finish_masks = Buffer<float>::make_interleaved(1, 1, 2);
+  finish_masks.fill(0.0f);
+  auto run_finish_export_region = [&](Buffer<uint32_t> &output,
+                                      int32_t origin_x, int32_t origin_y) {
+    return pm_u5_render_export(
+        finish_source.raw_buffer(), finish_guide.raw_buffer(),
+        finish_face_mask.raw_buffer(), empty_inpaint_atlas.raw_buffer(),
+        empty_inpaint_lookup.raw_buffer(), empty_inpaint_metadata.raw_buffer(),
+        finish_warp.raw_buffer(), finish_masks.raw_buffer(),
+        identity_curves.raw_buffer(), 2, no_editor.raw_buffer(), 0,
+        render_params.raw_buffer(), finish_width, finish_height, finish_width,
+        finish_height, origin_x, origin_y, output.raw_buffer());
+  };
+  auto run_finish_export = [&](Buffer<uint32_t> &output) {
+    return run_finish_export_region(output, 0, 0);
+  };
+  auto red_mean = [&](const Buffer<uint32_t> &image) {
+    double sum = 0.0;
+    for (int y = 0; y < image.height(); ++y)
+      for (int x = 0; x < image.width(); ++x)
+        sum += red(image(x, y));
+    return sum / static_cast<double>(image.width() * image.height());
+  };
+  auto neighbor_mad = [&](const Buffer<uint32_t> &image) {
+    double sum = 0.0;
+    int samples = 0;
+    for (int y = 0; y < image.height(); ++y) {
+      for (int x = 0; x < image.width(); ++x) {
+        if (x > 0) {
+          sum += std::abs(red(image(x, y)) - red(image(x - 1, y)));
+          ++samples;
+        }
+        if (y > 0) {
+          sum += std::abs(red(image(x, y)) - red(image(x, y - 1)));
+          ++samples;
+        }
+      }
+    }
+    return sum / static_cast<double>(samples);
+  };
+
+  neutral_params();
+  Buffer<uint32_t> finish_neutral(finish_width, finish_height);
+  require(run_finish_export(finish_neutral) == 0 &&
+              finish_neutral.copy_to_host() == 0,
+          "neutral final composition executes");
+
+  render_params(164) = 70.0f;
+  render_params(165) = 1.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> fine_grain(finish_width, finish_height);
+  Buffer<uint32_t> fine_grain_repeat(finish_width, finish_height);
+  require(run_finish_export(fine_grain) == 0 &&
+              run_finish_export(fine_grain_repeat) == 0 &&
+              fine_grain.copy_to_host() == 0 &&
+              fine_grain_repeat.copy_to_host() == 0,
+          "fixed-seed fine grain executes twice");
+  bool grain_changed = false;
+  for (int y = 0; y < finish_height; ++y) {
+    for (int x = 0; x < finish_width; ++x) {
+      require(fine_grain(x, y) == fine_grain_repeat(x, y),
+              "grain is deterministic for an exact global coordinate");
+      require(red(fine_grain(x, y)) == green(fine_grain(x, y)) &&
+                  green(fine_grain(x, y)) == blue(fine_grain(x, y)),
+              "grain is achromatic");
+      require(alpha(fine_grain(x, y)) == alpha(finish_neutral(x, y)),
+              "grain preserves source alpha");
+      grain_changed |= fine_grain(x, y) != finish_neutral(x, y);
+    }
+  }
+  require(grain_changed, "active grain changes the neutral image");
+  require(std::abs(red_mean(fine_grain) - red_mean(finish_neutral)) < 8.0,
+          "fixed-seed grain remains approximately mean preserving");
+
+  render_params(165) = 4.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> coarse_grain(finish_width, finish_height);
+  require(run_finish_export(coarse_grain) == 0 &&
+              coarse_grain.copy_to_host() == 0,
+          "coarse correlated grain executes");
+  require(neighbor_mad(coarse_grain) < neighbor_mad(fine_grain) * 0.72,
+          "larger grain size increases spatial correlation");
+
+  neutral_params();
+  render_params(166) = -100.0f;
+  render_params(167) = 50.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> dark_vignette(finish_width, finish_height);
+  require(run_finish_export(dark_vignette) == 0 &&
+              dark_vignette.copy_to_host() == 0,
+          "negative vignette executes");
+  require(red(dark_vignette(0, 0)) < red(finish_neutral(0, 0)),
+          "negative vignette darkens corners");
+  require(dark_vignette(finish_width / 2, finish_height / 2) ==
+              finish_neutral(finish_width / 2, finish_height / 2),
+          "vignette preserves the image center");
+
+  render_params(166) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> light_vignette(finish_width, finish_height);
+  require(run_finish_export(light_vignette) == 0 &&
+              light_vignette.copy_to_host() == 0,
+          "positive vignette executes");
+  require(red(light_vignette(0, 0)) > red(finish_neutral(0, 0)),
+          "positive vignette lightens corners");
+
+  render_params(166) = -70.0f;
+  render_params(167) = 0.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> low_midpoint(finish_width, finish_height);
+  require(run_finish_export(low_midpoint) == 0 &&
+              low_midpoint.copy_to_host() == 0,
+          "low-midpoint vignette executes");
+  render_params(167) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> high_midpoint(finish_width, finish_height);
+  require(run_finish_export(high_midpoint) == 0 &&
+              high_midpoint.copy_to_host() == 0,
+          "high-midpoint vignette executes");
+  require(red(low_midpoint(4, finish_height / 2)) <
+              red(high_midpoint(4, finish_height / 2)),
+          "vignette midpoint controls the protected center extent");
+
+  render_params(164) = std::numeric_limits<float>::quiet_NaN();
+  render_params(165) = std::numeric_limits<float>::infinity();
+  render_params(166) = -std::numeric_limits<float>::infinity();
+  render_params(167) = 1.0e20f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> nonfinite_finish(finish_width, finish_height);
+  require(run_finish_export(nonfinite_finish) == 0 &&
+              nonfinite_finish.copy_to_host() == 0,
+          "non-finite final controls execute");
+  for (int y = 0; y < finish_height; ++y)
+    for (int x = 0; x < finish_width; ++x)
+      require(nonfinite_finish(x, y) == finish_neutral(x, y),
+              "non-finite final controls equal sanitized neutral values");
+
+  neutral_params();
+  render_params(164) = 60.0f;
+  render_params(165) = 2.5f;
+  render_params(166) = -40.0f;
+  render_params(167) = 40.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> finish_whole(finish_width, finish_height);
+  Buffer<uint32_t> finish_repeat(finish_width, finish_height);
+  Buffer<uint32_t> finish_left(finish_width / 2, finish_height);
+  Buffer<uint32_t> finish_right(finish_width / 2, finish_height);
+  require(run_finish_export(finish_whole) == 0 &&
+              run_finish_export(finish_repeat) == 0 &&
+              run_finish_export_region(finish_left, 0, 0) == 0 &&
+              run_finish_export_region(finish_right, finish_width / 2, 0) == 0 &&
+              finish_whole.copy_to_host() == 0 &&
+              finish_repeat.copy_to_host() == 0 &&
+              finish_left.copy_to_host() == 0 &&
+              finish_right.copy_to_host() == 0,
+          "combined grain and vignette whole/tiled exports execute");
+  for (int y = 0; y < finish_height; ++y) {
+    for (int x = 0; x < finish_width / 2; ++x) {
+      require(finish_repeat(x, y) == finish_whole(x, y) &&
+                  finish_repeat(x + finish_width / 2, y) ==
+                      finish_whole(x + finish_width / 2, y),
+              "combined final composition repeats exactly");
+      require(finish_left(x, y) == finish_whole(x, y) &&
+                  finish_right(x, y) == finish_whole(x + finish_width / 2, y),
+              "grain and vignette are seamless across export tile origins");
+    }
+  }
+
+  // Nonzero origin_y / quadrant ownership for global finish coordinates.
+  Buffer<uint32_t> finish_top(finish_width, finish_height / 2);
+  Buffer<uint32_t> finish_bottom(finish_width, finish_height / 2);
+  Buffer<uint32_t> finish_q00(finish_width / 2, finish_height / 2);
+  Buffer<uint32_t> finish_q10(finish_width / 2, finish_height / 2);
+  Buffer<uint32_t> finish_q01(finish_width / 2, finish_height / 2);
+  Buffer<uint32_t> finish_q11(finish_width / 2, finish_height / 2);
+  require(run_finish_export_region(finish_top, 0, 0) == 0 &&
+              run_finish_export_region(finish_bottom, 0, finish_height / 2) == 0 &&
+              run_finish_export_region(finish_q00, 0, 0) == 0 &&
+              run_finish_export_region(finish_q10, finish_width / 2, 0) == 0 &&
+              run_finish_export_region(finish_q01, 0, finish_height / 2) == 0 &&
+              run_finish_export_region(finish_q11, finish_width / 2,
+                                       finish_height / 2) == 0 &&
+              finish_top.copy_to_host() == 0 && finish_bottom.copy_to_host() == 0 &&
+              finish_q00.copy_to_host() == 0 && finish_q10.copy_to_host() == 0 &&
+              finish_q01.copy_to_host() == 0 && finish_q11.copy_to_host() == 0,
+          "combined final composition vertical and quadrant tiles execute");
+  for (int y = 0; y < finish_height / 2; ++y) {
+    for (int x = 0; x < finish_width; ++x) {
+      require(finish_top(x, y) == finish_whole(x, y) &&
+                  finish_bottom(x, y) == finish_whole(x, y + finish_height / 2),
+              "grain and vignette are seamless across nonzero origin_y tiles");
+    }
+    for (int x = 0; x < finish_width / 2; ++x) {
+      require(finish_q00(x, y) == finish_whole(x, y) &&
+                  finish_q10(x, y) == finish_whole(x + finish_width / 2, y) &&
+                  finish_q01(x, y) == finish_whole(x, y + finish_height / 2) &&
+                  finish_q11(x, y) ==
+                      finish_whole(x + finish_width / 2, y + finish_height / 2),
+              "grain and vignette are seamless across four-quadrant export tiles");
+    }
+  }
+
+  // Exact source-alpha byte ownership for grain and vignette.
+  for (int y = 0; y < finish_height; ++y)
+    for (int x = 0; x < finish_width; ++x)
+      require(alpha(finish_whole(x, y)) == 166 &&
+                  alpha(fine_grain(x, y)) == 166 &&
+                  alpha(dark_vignette(x, y)) == 166,
+              "finish composition preserves the exact packed source alpha byte");
+
+  // Elliptical vignette aspect: equal normalized radii respond consistently.
+  const int center_x = finish_width / 2;
+  const int center_y = finish_height / 2;
+  require(red(dark_vignette(0, center_y)) <= red(dark_vignette(center_x, 0)) &&
+              red(light_vignette(0, center_y)) >=
+                  red(light_vignette(center_x, 0)),
+          "horizontal elliptical vignette radius is stronger than vertical");
+
+  // Asymmetric-color Rec.709 grain attenuation: green-dominant fields get less grain.
+  auto color_source =
+      Buffer<float>::make_interleaved(finish_width, finish_height, 4);
+  for (int y = 0; y < finish_height; ++y) {
+    for (int x = 0; x < finish_width; ++x) {
+      color_source(x, y, 0) = 0.05f;
+      color_source(x, y, 1) = 0.45f;
+      color_source(x, y, 2) = 0.05f;
+      color_source(x, y, 3) = 0.65f;
+    }
+  }
+  auto color_guide =
+      Buffer<float>::make_interleaved(finish_width, finish_height, 2);
+  require(pm_u6_detail_guide(color_source.raw_buffer(),
+                             color_guide.raw_buffer()) == 0,
+          "asymmetric-color detail guide executes");
+  auto run_color_finish = [&](Buffer<uint32_t> &output) {
+    return pm_u5_render_export(
+        color_source.raw_buffer(), color_guide.raw_buffer(),
+        finish_face_mask.raw_buffer(), empty_inpaint_atlas.raw_buffer(),
+        empty_inpaint_lookup.raw_buffer(), empty_inpaint_metadata.raw_buffer(),
+        finish_warp.raw_buffer(), finish_masks.raw_buffer(),
+        identity_curves.raw_buffer(), 2, no_editor.raw_buffer(), 0,
+        render_params.raw_buffer(), finish_width, finish_height, finish_width,
+        finish_height, 0, 0, output.raw_buffer());
+  };
+  neutral_params();
+  Buffer<uint32_t> finish_color_neutral(finish_width, finish_height);
+  require(run_color_finish(finish_color_neutral) == 0 &&
+              finish_color_neutral.copy_to_host() == 0,
+          "asymmetric-color neutral finish executes");
+  // Match the gray fine-grain amount so only Rec.709 luma attenuation differs.
+  render_params(164) = 70.0f;
+  render_params(165) = 1.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> finish_color_grain(finish_width, finish_height);
+  require(run_color_finish(finish_color_grain) == 0 &&
+              finish_color_grain.copy_to_host() == 0,
+          "asymmetric-color grain finish executes");
+  double gray_delta = 0.0;
+  double green_delta = 0.0;
+  for (int y = 0; y < finish_height; ++y) {
+    for (int x = 0; x < finish_width; ++x) {
+      gray_delta += std::abs(red(fine_grain(x, y)) - red(finish_neutral(x, y)));
+      green_delta += std::abs(green(finish_color_grain(x, y)) -
+                              green(finish_color_neutral(x, y)));
+    }
+  }
+  require(green_delta < gray_delta * 0.95,
+          "Rec.709 grain attenuation reduces grain on higher-luma green fields");
+
+  // Fixed-seed grain golden vectors at selected global coordinates.
+  auto expected_noise = [](int global_x, int global_y) {
+    uint32_t hash = static_cast<uint32_t>(global_x) * 0x9e3779b1u ^
+                    static_cast<uint32_t>(global_y) * 0x85ebca77u ^ 0x68bc21ebu;
+    hash = (hash ^ (hash >> 16)) * 0x7feb352du;
+    hash = (hash ^ (hash >> 15)) * 0x846ca68bu;
+    hash = hash ^ (hash >> 16);
+    return static_cast<float>(hash & 0x00ffffffu) / 16777215.0f;
+  };
+  auto expected_grain_byte = [&](int global_x, int global_y, float base) {
+    const float amount = 0.70f;
+    const float noise = expected_noise(global_x, global_y) - 0.5f;
+    const float offset =
+        noise * amount * 0.35f *
+        (1.0f - std::min(std::max(base, 0.0f), 1.0f) * 0.60f);
+    const float value = std::min(std::max(base + offset, 0.0f), 1.0f);
+    return static_cast<int>(value * 255.0f + 0.5f);
+  };
+  // Re-render pure fine grain for golden comparison against the integer hash.
+  neutral_params();
+  render_params(164) = 70.0f;
+  render_params(165) = 1.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> golden_grain(finish_width, finish_height);
+  require(run_finish_export(golden_grain) == 0 &&
+              golden_grain.copy_to_host() == 0,
+          "golden grain render executes");
+  // Neutral linear 0.18 becomes display sRGB before finish-stage grain.
+  const float base_mid = 1.055f * std::pow(0.18f, 1.0f / 2.4f) - 0.055f;
+  require(std::abs(red(finish_neutral(0, 0)) -
+                   static_cast<int>(base_mid * 255.0f + 0.5f)) <= 1,
+          "neutral finish midtone matches display-sRGB of linear 0.18");
+  for (const auto &coord :
+       {std::array<int, 2>{0, 0}, {1, 0}, {0, 1}, {7, 3}, {15, 11}}) {
+    const int x = coord[0];
+    const int y = coord[1];
+    const int expected = expected_grain_byte(x, y, base_mid);
+    require(std::abs(red(golden_grain(x, y)) - expected) <= 1,
+            "fixed-seed grain matches the integer hash golden vector");
+  }
+
   return 0;
 }
+
+#endif

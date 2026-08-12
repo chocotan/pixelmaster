@@ -24,6 +24,18 @@ const RENDER_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/render.cpp");
 const TONE_COLOR_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/tone_color.cpp");
+const GRAPH_COMMON_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/graph/common.h");
+const GRAPH_DETAIL_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/graph/detail.h");
+const GRAPH_PORTRAIT_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/graph/portrait.h");
+const GRAPH_COMPOSITION_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/graph/composition.h");
+const UPSTREAM_SOURCES: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/upstream-sources.toml");
+const UPSTREAM_VERIFIER_SOURCE: &[u8] =
+    include_bytes!("../../../../../scripts/verify-halide-upstream-sources.py");
 const PREVIEW_SCHEDULE_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/schedule/preview.h");
 const EXPORT_SCHEDULE_SOURCE: &[u8] =
@@ -42,6 +54,8 @@ const CMAKE_SOURCE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/
 
 const BUILD_MANIFEST_NAME: &str = "aot-build-manifest.txt";
 const LINKED_ARCHIVE: &str = "libpm_halide_u1.a";
+const DETAIL_GUIDE_OBJECT: &str = "pm_u6_detail_guide.o";
+const INPAINT_LOOKUP_OBJECT: &str = "pm_u6_inpaint_lookup.o";
 const PREVIEW_OBJECT: &str = "pm_u5_render_preview.o";
 const EXPORT_OBJECT: &str = "pm_u5_render_export.o";
 const PREVIEW_DEVICE_CODE: &str = "pm_u5_render_preview.device_code";
@@ -61,10 +75,13 @@ type AotSourceHashes = BTreeMap<String, String>;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AotExpectedArtifacts {
+    detail_guide_object_sha256: String,
+    inpaint_lookup_object_sha256: String,
     tone_color_preview_object_sha256: String,
     tone_color_export_object_sha256: String,
     tone_color_preview_device_code_sha256: String,
     tone_color_export_device_code_sha256: String,
+    linked_archive_sha256: String,
 }
 
 #[derive(Clone)]
@@ -153,6 +170,8 @@ struct AotReport {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct AotReportArtifacts {
+    detail_guide_object_sha256: String,
+    inpaint_lookup_object_sha256: String,
     tone_color_preview_object_sha256: String,
     tone_color_export_object_sha256: String,
     tone_color_preview_device_code_sha256: String,
@@ -363,7 +382,7 @@ impl HalideProvenance {
             .maximum_total_p95_budget_ms
             .map(|budget| measurement.measured_total_p95_ms <= budget);
         Ok(HalidePerformanceReport {
-            schema_version: 2,
+            schema_version: 4,
             harness: HarnessReport {
                 measured_process_executable_sha256: self.harness.verify_current_process()?,
             },
@@ -380,6 +399,16 @@ impl HalideProvenance {
                 ptx_target: self.source.ptx_target.clone(),
                 schedule_revision: self.source.schedule_revision.clone(),
                 artifacts: AotReportArtifacts {
+                    detail_guide_object_sha256: self
+                        .source
+                        .expected_artifacts
+                        .detail_guide_object_sha256
+                        .clone(),
+                    inpaint_lookup_object_sha256: self
+                        .source
+                        .expected_artifacts
+                        .inpaint_lookup_object_sha256
+                        .clone(),
                     tone_color_preview_object_sha256: self
                         .source
                         .expected_artifacts
@@ -608,7 +637,7 @@ fn current_source_identity() -> Result<CurrentSourceIdentity> {
         std::str::from_utf8(AOT_SOURCE_MANIFEST).context("AOT source manifest is not UTF-8")?,
     )
     .context("parse AOT source manifest")?;
-    anyhow::ensure!(manifest.schema_version == 4, "unexpected AOT source schema");
+    anyhow::ensure!(manifest.schema_version == 6, "unexpected AOT source schema");
     let embedded_sources = embedded_source_hashes();
     require_source_hashes_match(&manifest.sources, &embedded_sources)?;
     Ok(CurrentSourceIdentity {
@@ -629,6 +658,12 @@ fn embedded_source_hashes() -> AotSourceHashes {
         ("warp_cache_sha256", WARP_CACHE_SOURCE),
         ("render_sha256", RENDER_SOURCE),
         ("tone_color_sha256", TONE_COLOR_SOURCE),
+        ("graph_common_sha256", GRAPH_COMMON_SOURCE),
+        ("graph_detail_sha256", GRAPH_DETAIL_SOURCE),
+        ("graph_portrait_sha256", GRAPH_PORTRAIT_SOURCE),
+        ("graph_composition_sha256", GRAPH_COMPOSITION_SOURCE),
+        ("upstream_sources_sha256", UPSTREAM_SOURCES),
+        ("upstream_verifier_sha256", UPSTREAM_VERIFIER_SOURCE),
         ("preview_schedule_sha256", PREVIEW_SCHEDULE_SOURCE),
         ("export_schedule_sha256", EXPORT_SCHEDULE_SOURCE),
         ("bridge_sha256", BRIDGE_SOURCE),
@@ -667,10 +702,35 @@ fn validate_build_identity(
     build: &BTreeMap<String, String>,
     source: &CurrentSourceIdentity,
 ) -> Result<()> {
-    require_build_value(build, "schema_version", "5")?;
+    require_build_value(build, "schema_version", "6")?;
     require_build_value(build, "target_request", &source.target_request)?;
     require_build_value(build, "ptx_target", &source.ptx_target)?;
     require_build_value(build, "schedule_revision", &source.schedule_revision)?;
+    for (key, expected) in &source.sources {
+        require_build_value(build, key, expected)?;
+    }
+    require_build_value(build, "upstream_source_tree_verified", "true")?;
+    require_build_value(build, "graph_module_count", "4")?;
+    require_build_value(build, "shared_memory_probe_verified", "true")?;
+    require_build_value(build, "shared_memory_widening_negative_verified", "true")?;
+    require_build_value(build, "u5_preview_shared_memory_bytes", "6400")?;
+    require_build_value(build, "u5_export_shared_memory_bytes", "6912")?;
+    require_build_value(build, "u5_max_shared_memory_bytes", "6912")?;
+    require_build_value(
+        build,
+        "detail_guide_object_sha256",
+        &source.expected_artifacts.detail_guide_object_sha256,
+    )?;
+    require_build_value(
+        build,
+        "inpaint_lookup_object_sha256",
+        &source.expected_artifacts.inpaint_lookup_object_sha256,
+    )?;
+    require_build_value(
+        build,
+        "linked_archive_sha256",
+        &source.expected_artifacts.linked_archive_sha256,
+    )?;
     require_build_value(
         build,
         "tone_color_preview_object_sha256",
@@ -717,6 +777,22 @@ fn validate_artifact_bytes(
     let cmake = worker_build_dir.join("cmake");
     for (artifact, build_key, expected) in [
         (
+            DETAIL_GUIDE_OBJECT,
+            "detail_guide_object_sha256",
+            source
+                .expected_artifacts
+                .detail_guide_object_sha256
+                .as_str(),
+        ),
+        (
+            INPAINT_LOOKUP_OBJECT,
+            "inpaint_lookup_object_sha256",
+            source
+                .expected_artifacts
+                .inpaint_lookup_object_sha256
+                .as_str(),
+        ),
+        (
             PREVIEW_OBJECT,
             "tone_color_preview_object_sha256",
             source
@@ -756,12 +832,90 @@ fn validate_artifact_bytes(
             "measured worker artifact {artifact} does not match the current source manifest"
         );
     }
+    let linked_archive_sha256 = sha256_file(&cmake.join(LINKED_ARCHIVE))?;
+    require_build_value(build, "linked_archive_sha256", &linked_archive_sha256)?;
+    anyhow::ensure!(
+        linked_archive_sha256 == source.expected_artifacts.linked_archive_sha256,
+        "measured worker linked archive does not match the current source manifest"
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn complete_build_identity(
+        source: &CurrentSourceIdentity,
+        upstream_source_tree_verified: bool,
+    ) -> BTreeMap<String, String> {
+        let mut build = source.sources.clone();
+        for (key, value) in [
+            ("schema_version", "6".to_owned()),
+            ("target_request", source.target_request.clone()),
+            ("ptx_target", source.ptx_target.clone()),
+            ("schedule_revision", source.schedule_revision.clone()),
+            (
+                "upstream_source_tree_verified",
+                upstream_source_tree_verified.to_string(),
+            ),
+            ("graph_module_count", "4".to_owned()),
+            ("shared_memory_probe_verified", "true".to_owned()),
+            (
+                "shared_memory_widening_negative_verified",
+                "true".to_owned(),
+            ),
+            ("u5_preview_shared_memory_bytes", "6400".to_owned()),
+            ("u5_export_shared_memory_bytes", "6912".to_owned()),
+            ("u5_max_shared_memory_bytes", "6912".to_owned()),
+            (
+                "detail_guide_object_sha256",
+                source.expected_artifacts.detail_guide_object_sha256.clone(),
+            ),
+            (
+                "inpaint_lookup_object_sha256",
+                source
+                    .expected_artifacts
+                    .inpaint_lookup_object_sha256
+                    .clone(),
+            ),
+            (
+                "linked_archive_sha256",
+                source.expected_artifacts.linked_archive_sha256.clone(),
+            ),
+            (
+                "tone_color_preview_object_sha256",
+                source
+                    .expected_artifacts
+                    .tone_color_preview_object_sha256
+                    .clone(),
+            ),
+            (
+                "tone_color_export_object_sha256",
+                source
+                    .expected_artifacts
+                    .tone_color_export_object_sha256
+                    .clone(),
+            ),
+            (
+                "u5_preview_device_code_sha256",
+                source
+                    .expected_artifacts
+                    .tone_color_preview_device_code_sha256
+                    .clone(),
+            ),
+            (
+                "u5_export_device_code_sha256",
+                source
+                    .expected_artifacts
+                    .tone_color_export_device_code_sha256
+                    .clone(),
+            ),
+        ] {
+            build.insert(key.to_owned(), value);
+        }
+        build
+    }
 
     #[test]
     fn measured_harness_identity_is_live_and_substitution_is_rejected() {
@@ -805,9 +959,10 @@ mod tests {
             )
             .unwrap();
         let value = serde_json::to_value(report).unwrap();
-        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["schema_version"], 4);
         assert_eq!(value.as_object().unwrap().len(), 6);
         assert_eq!(value["harness"].as_object().unwrap().len(), 1);
+        assert_eq!(value["aot"]["artifacts"].as_object().unwrap().len(), 7);
         assert_eq!(
             value["harness"]["measured_process_executable_sha256"],
             sha256_file(Path::new("/proc/self/exe")).unwrap()
@@ -827,6 +982,72 @@ mod tests {
             .unwrap()
             .remove("measured_process_executable_sha256");
         assert!(serde_json::from_value::<HalidePerformanceReport>(missing).is_err());
+    }
+
+    #[test]
+    fn unverified_upstream_source_tree_cannot_qualify_performance() {
+        let source = current_source_identity().unwrap();
+        let mut build = complete_build_identity(&source, false);
+        let error = validate_build_identity(&build, &source).unwrap_err();
+        assert!(error.to_string().contains("upstream_source_tree_verified"));
+
+        build.insert(
+            "upstream_source_tree_verified".to_owned(),
+            "true".to_owned(),
+        );
+        validate_build_identity(&build, &source).unwrap();
+    }
+
+    #[test]
+    fn generated_shared_memory_attestation_is_required_for_qualification() {
+        let source = current_source_identity().unwrap();
+        let mut build = complete_build_identity(&source, true);
+        build.insert(
+            "shared_memory_probe_verified".to_owned(),
+            "false".to_owned(),
+        );
+        assert!(validate_build_identity(&build, &source)
+            .unwrap_err()
+            .to_string()
+            .contains("shared_memory_probe_verified"));
+
+        let mut widened = complete_build_identity(&source, true);
+        widened.insert(
+            "u5_preview_shared_memory_bytes".to_owned(),
+            "6404".to_owned(),
+        );
+        assert!(validate_build_identity(&widened, &source)
+            .unwrap_err()
+            .to_string()
+            .contains("u5_preview_shared_memory_bytes"));
+    }
+
+    #[test]
+    fn coherently_stale_u6_guide_identity_cannot_qualify_performance() {
+        let source = current_source_identity().unwrap();
+        let mut stale_build = complete_build_identity(&source, true);
+        for key in [
+            "source_cache_sha256",
+            "source_bridge_sha256",
+            "detail_guide_object_sha256",
+            "inpaint_lookup_object_sha256",
+            "linked_archive_sha256",
+        ] {
+            stale_build.insert(key.to_owned(), "0".repeat(64));
+        }
+
+        let error = validate_build_identity(&stale_build, &source).unwrap_err();
+        assert!(error.to_string().contains("does not match"));
+    }
+
+    #[test]
+    fn coherently_stale_linked_archive_cannot_qualify_performance() {
+        let source = current_source_identity().unwrap();
+        let mut stale_build = complete_build_identity(&source, true);
+        stale_build.insert("linked_archive_sha256".to_owned(), "0".repeat(64));
+
+        let error = validate_build_identity(&stale_build, &source).unwrap_err();
+        assert!(error.to_string().contains("linked_archive_sha256"));
     }
 
     #[test]
@@ -923,7 +1144,7 @@ mod tests {
     #[test]
     fn checked_in_source_manifest_matches_every_embedded_source() {
         let source = current_source_identity().unwrap();
-        assert_eq!(source.sources.len(), 14);
+        assert_eq!(source.sources.len(), 20);
 
         let mut substituted = source.sources.clone();
         substituted.insert("tone_color_sha256".to_owned(), "0".repeat(64));
@@ -1030,7 +1251,7 @@ mod tests {
     }
 
     #[test]
-    fn substituted_object_or_device_code_is_rejected() {
+    fn substituted_object_device_code_or_linked_archive_is_rejected() {
         let root = std::env::temp_dir().join(format!(
             "pixelmaster-tonecheck-provenance-artifacts-{}",
             std::process::id()
@@ -1039,7 +1260,17 @@ mod tests {
         let cmake = root.join("cmake");
         fs::create_dir_all(&cmake).unwrap();
 
-        let fixtures: [(&str, &str, &[u8]); 4] = [
+        let fixtures: [(&str, &str, &[u8]); 7] = [
+            (
+                DETAIL_GUIDE_OBJECT,
+                "detail_guide_object_sha256",
+                b"detail-guide-object",
+            ),
+            (
+                INPAINT_LOOKUP_OBJECT,
+                "inpaint_lookup_object_sha256",
+                b"inpaint-lookup-object",
+            ),
             (
                 PREVIEW_OBJECT,
                 "tone_color_preview_object_sha256",
@@ -1060,6 +1291,11 @@ mod tests {
                 "u5_export_device_code_sha256",
                 b"export-ptx",
             ),
+            (
+                LINKED_ARCHIVE,
+                "linked_archive_sha256",
+                b"current-linked-archive",
+            ),
         ];
         for (name, _, bytes) in fixtures {
             fs::write(cmake.join(name), bytes).unwrap();
@@ -1067,10 +1303,13 @@ mod tests {
 
         let mut source = current_source_identity().unwrap();
         source.expected_artifacts = AotExpectedArtifacts {
-            tone_color_preview_object_sha256: sha256_bytes(fixtures[0].2),
-            tone_color_export_object_sha256: sha256_bytes(fixtures[1].2),
-            tone_color_preview_device_code_sha256: sha256_bytes(fixtures[2].2),
-            tone_color_export_device_code_sha256: sha256_bytes(fixtures[3].2),
+            detail_guide_object_sha256: sha256_bytes(fixtures[0].2),
+            inpaint_lookup_object_sha256: sha256_bytes(fixtures[1].2),
+            tone_color_preview_object_sha256: sha256_bytes(fixtures[2].2),
+            tone_color_export_object_sha256: sha256_bytes(fixtures[3].2),
+            tone_color_preview_device_code_sha256: sha256_bytes(fixtures[4].2),
+            tone_color_export_device_code_sha256: sha256_bytes(fixtures[5].2),
+            linked_archive_sha256: sha256_bytes(fixtures[6].2),
         };
         let mut build = BTreeMap::new();
         for (_, key, bytes) in fixtures {

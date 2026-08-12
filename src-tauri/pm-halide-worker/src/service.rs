@@ -89,6 +89,12 @@ impl MappingHistory {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct AcceptedParameters {
+    revision: u64,
+    block: pm_render_contract::RenderParameterBlock,
+}
+
 struct ServiceState {
     cache: CacheManager,
     sidecars: HashMap<SidecarKind, ReadOnlyMapping>,
@@ -97,6 +103,7 @@ struct ServiceState {
     ai_artifacts: HashMap<AiArtifactKind, AiArtifactDescriptor>,
     newest_accepted_ai_revision: Option<u64>,
     latest_snapshot: Option<RevisionSnapshot>,
+    accepted_parameters: Option<AcceptedParameters>,
     used_mappings: MappingHistory,
     test_render_failures_remaining: usize,
     test_request_delay: Duration,
@@ -122,6 +129,7 @@ impl ServiceState {
             ai_artifacts: HashMap::new(),
             newest_accepted_ai_revision: None,
             latest_snapshot: None,
+            accepted_parameters: None,
             used_mappings: MappingHistory::with_capacity(mapping_capacity),
             test_render_failures_remaining,
             test_request_delay,
@@ -148,7 +156,11 @@ impl ServiceState {
         }
     }
 
-    fn accepts_snapshot(&self, snapshot: RevisionSnapshot) -> bool {
+    fn accepts_snapshot(
+        &self,
+        snapshot: RevisionSnapshot,
+        parameters: Option<&pm_render_contract::RenderParameterBlock>,
+    ) -> bool {
         let source_matches = self.cache.descriptor().is_some_and(|descriptor| {
             descriptor.source_id == snapshot.source_id
                 && descriptor.revision == snapshot.source_revision
@@ -175,6 +187,18 @@ impl ServiceState {
                 || snapshot.generation <= latest.generation
         }) {
             return false;
+        }
+        if let Some(parameters) = parameters {
+            if let Some(accepted) = self.accepted_parameters {
+                if snapshot.params_revision < accepted.revision {
+                    return false;
+                }
+                if snapshot.params_revision == accepted.revision
+                    && !parameters.bitwise_eq(&accepted.block)
+                {
+                    return false;
+                }
+            }
         }
         true
     }
@@ -370,6 +394,7 @@ pub fn serve_with_test_configuration(
                 state.ai_artifacts.clear();
                 state.newest_accepted_ai_revision = None;
                 state.latest_snapshot = None;
+                state.accepted_parameters = None;
                 send_ack(&socket, request_id)?;
             }
             Message::RebuildSourceAnalysis {
@@ -676,18 +701,24 @@ pub fn serve_with_test_configuration(
                     "generic tensor retention is disabled; use an ephemeral AI transaction",
                 )?;
             }
-            Message::LoadSidecar { kind, descriptor } => {
+            Message::LoadSidecar {
+                kind,
+                source_revision,
+                descriptor,
+            } => {
                 let fd = take_one_fd(&mut fds)?;
                 if let Err(error) = kind.validate_capacity(descriptor) {
                     send_error(&socket, request_id, error.code(), &error.to_string())?;
                     continue;
                 }
-                if state.source_id() != Some(descriptor.source_id) {
+                if !state.cache.descriptor().is_some_and(|source| {
+                    source.source_id == descriptor.source_id && source.revision == source_revision
+                }) {
                     send_error(
                         &socket,
                         request_id,
                         ErrorCode::StaleRevision,
-                        "sidecar source does not match the active source",
+                        "sidecar source identity does not match the active source revision",
                     )?;
                     continue;
                 }
@@ -728,7 +759,7 @@ pub fn serve_with_test_configuration(
                 region,
                 purpose,
             } => {
-                if !state.accepts_snapshot(snapshot) {
+                if !state.accepts_snapshot(snapshot, None) {
                     send_error(
                         &socket,
                         request_id,
@@ -788,12 +819,12 @@ pub fn serve_with_test_configuration(
                 purpose,
                 parameters,
             } => {
-                if !state.accepts_snapshot(snapshot) {
+                if !state.accepts_snapshot(snapshot, Some(parameters.as_ref())) {
                     send_error(
                         &socket,
                         request_id,
                         ErrorCode::StaleRevision,
-                        "render snapshot does not match active source/cache revisions or generation",
+                        "render snapshot does not match active source/cache revisions, generation, or parameter identity",
                     )?;
                     continue;
                 }
@@ -823,6 +854,10 @@ pub fn serve_with_test_configuration(
                                 &[frame.as_fd()],
                             )?;
                             state.latest_snapshot = Some(snapshot);
+                            state.accepted_parameters = Some(AcceptedParameters {
+                                revision: snapshot.params_revision,
+                                block: *parameters,
+                            });
                         }
                         Err(error) => {
                             send_error(

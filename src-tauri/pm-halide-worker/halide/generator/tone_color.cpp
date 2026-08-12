@@ -1,111 +1,24 @@
 #include "../schedule/export.h"
 #include "../schedule/preview.h"
-#include "Halide.h"
+#include "graph/common.h"
+#include "graph/composition.h"
+#include "graph/detail.h"
+#include "graph/portrait.h"
 
 using namespace Halide;
+using namespace pixelmaster::graph;
 
 namespace {
-
-constexpr int kRenderParameterFloats = 160;
-constexpr int kExposure = 0;
-constexpr int kContrast = 1;
-constexpr int kHighlights = 2;
-constexpr int kShadows = 3;
-constexpr int kWhites = 4;
-constexpr int kBlacks = 5;
-constexpr int kKelvin = 6;
-constexpr int kTemperature = 7;
-constexpr int kTint = 8;
-constexpr int kLevelsInBlack = 9;
-constexpr int kBrightness = 14;
-constexpr int kSaturation = 15;
-constexpr int kVibrance = 16;
-constexpr int kApplyCurve = 17;
-constexpr int kLocalMask = 18;
-constexpr int kLocalExposure = 19;
-constexpr int kLocalContrast = 20;
-constexpr int kLocalHighlights = 21;
-constexpr int kLocalShadows = 22;
-constexpr int kLocalWhites = 23;
-constexpr int kLocalBlacks = 24;
-constexpr int kLocalBrightness = 25;
-constexpr int kLocalVibrance = 26;
-constexpr int kLocalSaturation = 27;
-constexpr int kGradingBase = 28;
-constexpr int kCalibrationBase = 39;
-constexpr int kHslBase = 45;
-constexpr int kColorEditorBase = 69;
-constexpr int kColorEditorShowMask = 117;
-constexpr int kRgbLevelsBase = 118;
-constexpr int kCalibrationMatrixBase = 133;
-constexpr int kCalibrationMatrixEnabled = 142;
-
-Expr finite_or_zero(Expr value) {
-  return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);
-}
-
-Expr linear_to_srgb(Expr value) {
-  value = max(value, 0.0f);
-  return select(value <= 0.0031308f, value * 12.92f,
-                1.055f * pow(value, 1.0f / 2.4f) - 0.055f);
-}
-
-Expr smooth_unit(Expr value) {
-  Expr t = clamp(value, 0.0f, 1.0f);
-  return t * t * (3.0f - 2.0f * t);
-}
-
-Expr wrap_unit(Expr value) { return value - floor(value); }
-
-Expr hsl_to_rgb_channel(Expr hue, Expr saturation, Expr lightness,
-                        Expr channel) {
-  hue = wrap_unit(hue);
-  saturation = clamp(saturation, 0.0f, 1.0f);
-  lightness = clamp(lightness, 0.0f, 1.0f);
-  Expr offset = select(channel == 0, 0.0f, channel == 1, 8.0f, 4.0f);
-  Expr k = offset + hue * 12.0f;
-  k = k - floor(k / 12.0f) * 12.0f;
-  Expr a = saturation * min(lightness, 1.0f - lightness);
-  Expr shape = max(-1.0f, min(min(k - 3.0f, 9.0f - k), 1.0f));
-  return lightness - a * shape;
-}
-
-Expr monotone_tangent(Expr left, Expr right) {
-  return select(left <= 0.0f || right <= 0.0f, 0.0f,
-                2.0f * left * right / (left + right));
-}
-
-Expr monotone_segment(Expr value, float x0, float x1, Expr y0, Expr y1, Expr m0,
-                      Expr m1) {
-  const float width = x1 - x0;
-  Expr t = clamp((value - x0) / width, 0.0f, 1.0f);
-  Expr t2 = t * t;
-  Expr t3 = t2 * t;
-  return (2.0f * t3 - 3.0f * t2 + 1.0f) * y0 +
-         (t3 - 2.0f * t2 + t) * width * m0 + (-2.0f * t3 + 3.0f * t2) * y1 +
-         (t3 - t2) * width * m1;
-}
-
-Expr bounded_highlight_shoulder(Expr value, Expr strength) {
-  constexpr float knee = 0.60f;
-  constexpr float headroom = 1.0f - knee;
-  Expr distance = max(value - knee, 0.0f);
-  Expr shoulder = select(value <= knee, max(value, 0.0f),
-                         knee + headroom * (1.0f - exp(-distance / headroom)));
-  return lerp(clamp(value, 0.0f, 1.0f), shoulder, clamp(strength, 0.0f, 1.0f));
-}
-
-Expr exposure_highlight_rolloff(Expr value, Expr gain) {
-  Expr rolloff_gain = max(gain, 1.0f);
-  Expr baseline = clamp(value / rolloff_gain, 0.0f, 1.0f);
-  Expr compressed = 1.0f - (1.0f - baseline) / rolloff_gain;
-  return min(max(value, 0.0f), clamp(compressed, 0.0f, 1.0f));
-}
 
 class RenderToneColor : public Generator<RenderToneColor> {
 public:
   GeneratorParam<bool> export_schedule{"export_schedule", false};
   Input<Buffer<float, 3>> source{"source"};
+  Input<Buffer<float, 3>> detail_guide{"detail_guide"};
+  Input<Buffer<uint8_t, 3>> face_mask{"face_mask"};
+  Input<Buffer<uint8_t, 3>> inpaint_atlas{"inpaint_atlas"};
+  Input<Buffer<uint8_t, 2>> inpaint_lookup{"inpaint_lookup"};
+  Input<Buffer<uint32_t, 2>> inpaint_metadata{"inpaint_metadata"};
   Input<Buffer<float, 3>> warp{"warp"};
   Input<Buffer<float, 3>> local_masks{"local_masks"};
   Input<Buffer<float, 1>> curves{"curves"};
@@ -124,6 +37,12 @@ public:
   void generate() {
     Var x{"x"}, y{"y"}, c{"c"};
     Func bounded_source = BoundaryConditions::repeat_edge(source);
+    Func bounded_guide = BoundaryConditions::repeat_edge(detail_guide);
+    Func bounded_face_mask = BoundaryConditions::repeat_edge(face_mask);
+    Func bounded_inpaint_atlas =
+        BoundaryConditions::constant_exterior(inpaint_atlas, cast<uint8_t>(0));
+    Func bounded_inpaint_lookup =
+        BoundaryConditions::constant_exterior(inpaint_lookup, cast<uint8_t>(0));
     Func bounded_warp = BoundaryConditions::repeat_edge(warp);
     Func bounded_masks = BoundaryConditions::repeat_edge(local_masks);
     auto p = [&](Expr index) { return finite_or_zero(params(index)); };
@@ -179,19 +98,147 @@ public:
 
     // Every stage below is explicitly scheduled inside the output tile. These
     // are lowering boundaries, not extra GPU kernels.
-    Func sampled{"u5_sampled"};
-    sampled(x, y, c) = source_sample(c);
+    Func source_sampled{"u6_source_sampled"};
+    source_sampled(x, y, c) = source_sample(c);
+    Func inpaint_patch{"u6_inpaint_patch"};
+    inpaint_patch(x, y, c) = composition::sample_inpaint_patch(
+        bounded_inpaint_atlas, bounded_inpaint_lookup, inpaint_metadata,
+        inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
+        full_y, source_full_width, source_full_height, c);
+    Func repair_coverage{"u6_repair_coverage"};
+    repair_coverage(x, y) = composition::sample_inpaint_patch(
+        bounded_inpaint_atlas, bounded_inpaint_lookup, inpaint_metadata,
+        inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
+        full_y, source_full_width, source_full_height, 3);
+    Func sampled{"u6_sampled"};
+    sampled(x, y, c) =
+        select(c == 3, source_sampled(x, y, c), inpaint_patch(x, y, 3) > 0.0f,
+               lerp(source_sampled(x, y, c), inpaint_patch(x, y, c),
+                    inpaint_patch(x, y, 3)),
+               source_sampled(x, y, c));
+
+    Func sampled_luma{"u6_sampled_luma"};
+    sampled_luma(x, y) = detail::luma(sampled, x, y);
+    Func fine_luma{"u6_detail_fine_luma"};
+    fine_luma(x, y) = detail::cross_blur_luma(sampled_luma, x, y, 1);
+    Func medium_luma{"u6_detail_medium_luma"};
+    medium_luma(x, y) = detail::cross_blur_luma(sampled_luma, x, y, 2);
+    Func chroma_reference{"u6_chroma_reference"};
+    chroma_reference(x, y, c) = detail::cardinal_average(sampled, x, y, c);
+    Func chroma_reference_luma{"u6_chroma_reference_luma"};
+    chroma_reference_luma(x, y) =
+        detail::cardinal_average_luma(sampled_luma, x, y);
+    Func denoised{"u6_denoised"};
+    denoised(x, y, c) = detail::denoised_channel(
+        sampled, sampled_luma, fine_luma, chroma_reference,
+        chroma_reference_luma, x, y, c, p(kNoiseReduction), p(kColorNoise));
+
+    Expr mask_x = global_x * cast<float>(local_masks.dim(0).extent()) /
+                      cast<float>(canvas_width) -
+                  0.5f;
+    Expr mask_y = global_y * cast<float>(local_masks.dim(1).extent()) /
+                      cast<float>(canvas_height) -
+                  0.5f;
+    Expr mask_channel = select(p(kLocalMask) >= 1.5f, 1, 0);
+    Func local_coverage{"u6_local_coverage"};
+    local_coverage(x, y) =
+        select(p(kLocalMask) > 0.5f,
+               clamp(bounded_masks(cast<int>(round(mask_x)),
+                                   cast<int>(round(mask_y)), mask_channel),
+                     0.0f, 1.0f),
+               0.0f);
+
+    Expr face_mask_x = (full_x + 0.5f) *
+                           cast<float>(face_mask.dim(0).extent()) /
+                           cast<float>(source_full_width) -
+                       0.5f;
+    Expr face_mask_y = (full_y + 0.5f) *
+                           cast<float>(face_mask.dim(1).extent()) /
+                           cast<float>(source_full_height) -
+                       0.5f;
+    Expr face_mask_x0 = cast<int>(floor(face_mask_x));
+    Expr face_mask_y0 = cast<int>(floor(face_mask_y));
+    Expr face_mask_tx = face_mask_x - floor(face_mask_x);
+    Expr face_mask_ty = face_mask_y - floor(face_mask_y);
+    auto face_mask_sample = [&](int channel) {
+      Expr top = lerp(
+          cast<float>(bounded_face_mask(face_mask_x0, face_mask_y0, channel)),
+          cast<float>(
+              bounded_face_mask(face_mask_x0 + 1, face_mask_y0, channel)),
+          face_mask_tx);
+      Expr bottom =
+          lerp(cast<float>(
+                   bounded_face_mask(face_mask_x0, face_mask_y0 + 1, channel)),
+               cast<float>(bounded_face_mask(face_mask_x0 + 1, face_mask_y0 + 1,
+                                             channel)),
+               face_mask_tx);
+      return clamp(finite_or_zero(lerp(top, bottom, face_mask_ty)) / 255.0f,
+                   0.0f, 1.0f);
+    };
+    Func skin_coverage{"u6_skin_coverage"};
+    skin_coverage(x, y) = face_mask_sample(0);
+
+    Expr guide_x = (full_x + 0.5f) * cast<float>(detail_guide.dim(0).extent()) /
+                       cast<float>(source_full_width) -
+                   0.5f;
+    Expr guide_y = (full_y + 0.5f) * cast<float>(detail_guide.dim(1).extent()) /
+                       cast<float>(source_full_height) -
+                   0.5f;
+    auto guide_sample = [&](int offset_x, int offset_y, int channel) {
+      Expr position_x = guide_x + offset_x;
+      Expr position_y = guide_y + offset_y;
+      Expr x0 = cast<int>(floor(position_x));
+      Expr y0 = cast<int>(floor(position_y));
+      Expr tx = position_x - floor(position_x);
+      Expr ty = position_y - floor(position_y);
+      Expr top = lerp(bounded_guide(x0, y0, channel),
+                      bounded_guide(x0 + 1, y0, channel), tx);
+      Expr bottom = lerp(bounded_guide(x0, y0 + 1, channel),
+                         bounded_guide(x0 + 1, y0 + 1, channel), tx);
+      return finite_or_zero(lerp(top, bottom, ty));
+    };
+    Expr full_luma = detail::luma(denoised, x, y);
+    Expr guide_luma = guide_sample(0, 0, 1);
+    Expr guide_dark = guide_sample(0, 0, 0);
+    Expr guide_difference = guide_luma - full_luma;
+    Expr range_weight =
+        1.0f / (1.0f + guide_difference * guide_difference / (0.06f * 0.06f));
+    Expr minimum_rgb =
+        min(denoised(x, y, 0), min(denoised(x, y, 1), denoised(x, y, 2)));
+    Expr dark_ratio =
+        clamp(lerp(clamp(minimum_rgb, 0.0f, 1.0f), guide_dark, range_weight),
+              0.0f, 1.0f);
+    Expr effective_dehaze = clamp(
+        p(kDehaze) + local_coverage(x, y) * p(kLocalDehaze), -100.0f, 100.0f);
+    Func dehazed_base{"u6_dehazed_base"};
+    dehazed_base(x, y, c) = detail::dehazed_channel(
+        denoised(x, y, c), minimum_rgb, dark_ratio, effective_dehaze);
+    Expr dehazed_luma = detail::luma(dehazed_base, x, y);
+    Expr dehaze_chroma = max(0.0f, 1.0f + effective_dehaze / 100.0f * 0.25f);
+    Func dehazed{"u6_dehazed"};
+    dehazed(x, y, c) = max(
+        finite_or_zero(dehazed_luma +
+                       (dehazed_base(x, y, c) - dehazed_luma) * dehaze_chroma),
+        0.0f);
+
+    Func portrait_adjusted{"u6_portrait_adjusted"};
+    portrait_adjusted(x, y, c) = portrait::adjusted_skin_channel(
+        dehazed(x, y, c), dehazed_luma, fine_luma(x, y),
+        chroma_reference(x, y, c), chroma_reference_luma(x, y), c,
+        skin_coverage(x, y), p(kSkinSmooth), p(kBlemish), p(kKeepTexture),
+        p(kDeoil), p(kSkinTexture), p(kSkinGlow), p(kSkinWhiten), p(kSkinRuddy),
+        p(kFaceBright), p(kFaceSkinUniform));
 
     Expr exposure_gain = pow(2.0f, clamp(p(kExposure), -5.0f, 5.0f));
     Expr kelvin_shift = select(
         p(kKelvin) > 0.0f, clamp((p(kKelvin) - 6500.0f) / 6500.0f, -0.7f, 0.7f),
         clamp(p(kTemperature) / 100.0f, -1.0f, 1.0f));
     Expr tint = clamp(p(kTint) / 100.0f, -1.0f, 1.0f);
-    Expr red = max(sampled(x, y, 0), 0.0f) * exposure_gain *
+    Expr red = max(portrait_adjusted(x, y, 0), 0.0f) * exposure_gain *
                pow(2.0f, kelvin_shift * 0.55f + tint * 0.12f);
-    Expr green =
-        max(sampled(x, y, 1), 0.0f) * exposure_gain * pow(2.0f, -tint * 0.30f);
-    Expr blue = max(sampled(x, y, 2), 0.0f) * exposure_gain *
+    Expr green = max(portrait_adjusted(x, y, 1), 0.0f) * exposure_gain *
+                 pow(2.0f, -tint * 0.30f);
+    Expr blue = max(portrait_adjusted(x, y, 2), 0.0f) * exposure_gain *
                 pow(2.0f, -kelvin_shift * 0.55f + tint * 0.12f);
     Expr calibration_enabled = p(kCalibrationMatrixEnabled) > 0.5f;
     Expr calibrated_value = red * p(kCalibrationMatrixBase + c * 3) +
@@ -260,20 +307,6 @@ public:
         tone_channel(calibrated, c, kContrast, kHighlights, kShadows, kWhites,
                      kBlacks, kBrightness);
 
-    Expr mask_x = global_x * cast<float>(local_masks.dim(0).extent()) /
-                      cast<float>(canvas_width) -
-                  0.5f;
-    Expr mask_y = global_y * cast<float>(local_masks.dim(1).extent()) /
-                      cast<float>(canvas_height) -
-                  0.5f;
-    Expr mask_channel = select(p(kLocalMask) >= 1.5f, 1, 0);
-    Func local_coverage{"u5_local_coverage"};
-    local_coverage(x, y) =
-        select(p(kLocalMask) > 0.5f,
-               clamp(bounded_masks(cast<int>(round(mask_x)),
-                                   cast<int>(round(mask_y)), mask_channel),
-                     0.0f, 1.0f),
-               0.0f);
     Expr local_exposure_gain = pow(2.0f, clamp(p(kLocalExposure), -5.0f, 5.0f));
     Func local_exposed{"u5_local_exposed"};
     local_exposed(x, y, c) = global_tone(x, y, c) * local_exposure_gain;
@@ -309,10 +342,23 @@ public:
     Expr shoulder_strength =
         max(global_shoulder_strength, local_shoulder_strength * local_mix);
     Expr blended_linear = lerp(global_tone(x, y, c), local_adjusted, local_mix);
+    Expr effective_texture =
+        clamp(p(kTexture) + local_mix * p(kLocalTexture), -100.0f, 100.0f);
+    Expr effective_clarity =
+        clamp(p(kClarity) + local_mix * p(kLocalClarity), -100.0f, 100.0f);
+    Expr noise_detail_guard =
+        1.0f - clamp(p(kNoiseReduction) / 100.0f, 0.0f, 1.0f) * 0.70f;
+    Expr structure = detail::structure_delta(
+                         sampled_luma(x, y), fine_luma(x, y), medium_luma(x, y),
+                         effective_texture, effective_clarity, p(kSharpen),
+                         p(kSharpenRadius), p(kSharpenDetail)) *
+                     noise_detail_guard;
+    Expr detailed_linear =
+        max(blended_linear + structure * (1.0f - repair_coverage(x, y)), 0.0f);
     Expr effective_exposure_gain =
         exposure_gain * lerp(1.0f, local_exposure_gain, local_mix);
     Expr exposure_rolled =
-        exposure_highlight_rolloff(blended_linear, effective_exposure_gain);
+        exposure_highlight_rolloff(detailed_linear, effective_exposure_gain);
     display_rgb(x, y, c) = clamp(linear_to_srgb(bounded_highlight_shoulder(
                                      exposure_rolled, shoulder_strength)),
                                  0.0f, 1.0f);
@@ -531,40 +577,53 @@ public:
     Func graded_rgb{"u5_graded_rgb"};
     graded_rgb(x, y, c) = editor_rgb(x, y, c) + grading_tint;
 
-    Expr final_luma = graded_rgb(x, y, 0) * 0.2126f +
-                      graded_rgb(x, y, 1) * 0.7152f +
-                      graded_rgb(x, y, 2) * 0.0722f;
-    Expr final_chroma =
-        max(graded_rgb(x, y, 0),
-            max(graded_rgb(x, y, 1), graded_rgb(x, y, 2))) -
-        min(graded_rgb(x, y, 0), min(graded_rgb(x, y, 1), graded_rgb(x, y, 2)));
-    Expr saturation = clamp(p(kSaturation) / 100.0f, -1.0f, 1.0f);
-    Expr vibrance = clamp(p(kVibrance) / 100.0f, -1.0f, 1.0f);
-    Expr color_factor =
-        max(0.0f, 1.0f + saturation + vibrance * (1.0f - final_chroma));
-    Expr saturated =
-        select(saturation <= -0.999f, final_luma,
-               final_luma + (graded_rgb(x, y, c) - final_luma) * color_factor);
     Func final_rgb{"u5_final_rgb"};
-    final_rgb(x, y, c) =
-        select(p(kColorEditorShowMask) > 0.5f, editor_controls(x, y, 0),
-               clamp(finite_or_zero(saturated), 0.0f, 1.0f));
+    final_rgb(x, y, c) = composition::finish_color_channel(
+        graded_rgb, editor_controls, x, y, c, p);
 
-    Expr red8 = cast<uint32_t>(final_rgb(x, y, 0) * 255.0f + 0.5f);
-    Expr green8 = cast<uint32_t>(final_rgb(x, y, 1) * 255.0f + 0.5f);
-    Expr blue8 = cast<uint32_t>(final_rgb(x, y, 2) * 255.0f + 0.5f);
-    Expr alpha8 =
-        cast<uint32_t>(clamp(sampled(x, y, 3), 0.0f, 1.0f) * 255.0f + 0.5f);
-    frame(x, y) = red8 | (green8 << 8) | (blue8 << 16) | (alpha8 << 24);
+    Expr final_luma = final_rgb(x, y, 0) * 0.2126f +
+                      final_rgb(x, y, 1) * 0.7152f +
+                      final_rgb(x, y, 2) * 0.0722f;
+    Func finish_controls{"u6_finish_controls"};
+    Expr finish_gain = composition::vignette_gain(
+        global_x, global_y, canvas_width, canvas_height, p);
+    Expr finish_grain = composition::grain_offset(
+        global_x, global_y, clamp(final_luma * finish_gain, 0.0f, 1.0f), p);
+    finish_controls(x, y, c) =
+        select(c == 0, finish_gain, c == 1, finish_grain, 0.0f);
+    Func composed_rgb{"u6_composed_rgb"};
+    composed_rgb(x, y, c) =
+        clamp(finite_or_zero(final_rgb(x, y, c) * finish_controls(x, y, 0) +
+                             finish_controls(x, y, 1)),
+              0.0f, 1.0f);
+
+    frame(x, y) =
+        composition::pack_rgba8(composed_rgb(x, y, 0), composed_rgb(x, y, 1),
+                                composed_rgb(x, y, 2), sampled(x, y, 3));
 
     source.dim(2).set_bounds(0, 4).set_stride(1);
     source.dim(0).set_stride(4);
+    detail_guide.dim(2)
+        .set_bounds(0, detail::kDetailGuideChannels)
+        .set_stride(1);
+    detail_guide.dim(0).set_stride(detail::kDetailGuideChannels);
+    face_mask.dim(2).set_bounds(0, 4).set_stride(1);
+    face_mask.dim(0).set_stride(4);
+    inpaint_atlas.dim(2).set_bounds(0, 4).set_stride(1);
+    inpaint_atlas.dim(0).set_stride(4);
+    inpaint_metadata.dim(0).set_bounds(0, 8);
+    inpaint_metadata.dim(1).set_bounds(0, 16);
     warp.dim(2).set_bounds(0, 2).set_stride(1);
     warp.dim(0).set_stride(2);
     local_masks.dim(2).set_bounds(0, 2).set_stride(1);
     local_masks.dim(0).set_stride(2);
     params.dim(0).set_bounds(0, kRenderParameterFloats);
     source.set_estimates({{0, 1024}, {0, 768}, {0, 4}});
+    detail_guide.set_estimates({{0, 256}, {0, 192}, {0, 2}});
+    face_mask.set_estimates({{0, 512}, {0, 512}, {0, 4}});
+    inpaint_atlas.set_estimates({{0, 512}, {0, 512}, {0, 4}});
+    inpaint_lookup.set_estimates({{0, 1024}, {0, 768}});
+    inpaint_metadata.set_estimates({{0, 8}, {0, 16}});
     warp.set_estimates({{0, 512}, {0, 512}, {0, 2}});
     local_masks.set_estimates({{0, 512}, {0, 512}, {0, 2}});
     curves.set_estimates({{0, 1024}});
@@ -582,8 +641,16 @@ public:
                             : pixelmaster::schedule::kPreviewTileHeight;
       frame.gpu_tile(x, y, xo, yo, xi, yi, tile_width, tile_height,
                      TailStrategy::GuardWithIf);
-      sampled.compute_at(frame, xi).bound(c, 0, 4).unroll(c);
+      sampled.compute_at(frame, xo)
+          .store_in(MemoryType::GPUShared)
+          .bound(c, 0, 4)
+          .unroll(c)
+          .gpu_threads(x, y);
+      inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
+      repair_coverage.compute_at(frame, xi);
       calibrated.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      skin_coverage.compute_at(frame, xi);
+      portrait_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       global_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       local_coverage.compute_at(frame, xi);
       local_exposed.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -596,10 +663,19 @@ public:
       editor_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       graded_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       final_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      finish_controls.compute_at(frame, xi).bound(c, 0, 2).unroll(c);
+      composed_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
     } else {
       frame.vectorize(x, 8).parallel(y);
       sampled.compute_at(frame, y).bound(c, 0, 4).vectorize(x, 8).unroll(c);
+      inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
+      repair_coverage.compute_at(frame, y).vectorize(x, 8);
       calibrated.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      skin_coverage.compute_at(frame, y).vectorize(x, 8);
+      portrait_adjusted.compute_at(frame, y)
+          .bound(c, 0, 3)
+          .vectorize(x, 8)
+          .unroll(c);
       global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       local_coverage.compute_at(frame, y).vectorize(x, 8);
       local_exposed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
@@ -617,6 +693,12 @@ public:
       editor_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       graded_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       final_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      finish_controls.compute_at(frame, y)
+          .bound(c, 0, 2)
+          .vectorize(x, 8)
+          .unroll(c);
+      composed_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
+          c);
     }
   }
 };
