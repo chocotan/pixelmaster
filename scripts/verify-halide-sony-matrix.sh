@@ -52,6 +52,17 @@ if [[ -L "$EVIDENCE_DIR" ]]; then
   printf 'refusing symlinked evidence directory: %s\n' "$EVIDENCE_DIR" >&2
   exit 1
 fi
+EVIDENCE_DIR="$(realpath -m "$EVIDENCE_DIR")"
+case "$EVIDENCE_DIR" in /tmp/?*) ;; *)
+  printf 'PM_HALIDE_U8_SONY_EVIDENCE_DIR must resolve below /tmp\n' >&2
+  exit 1
+  ;;
+esac
+
+if [[ -L "$EVIDENCE_DIR" ]]; then
+  printf 'refusing symlinked evidence directory: %s\n' "$EVIDENCE_DIR" >&2
+  exit 1
+fi
 rm -rf "$EVIDENCE_DIR"
 install -d -m 700 "$EVIDENCE_DIR"
 [[ -n "$QUAL_RAW" ]] || {
