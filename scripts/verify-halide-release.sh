@@ -48,6 +48,11 @@ if [[ -L "$EVIDENCE_DIR" ]]; then
   exit 1
 fi
 install -d -m 700 "$EVIDENCE_DIR"
+rm -f \
+  "$EVIDENCE_DIR/gate-summary.txt" \
+  "$EVIDENCE_DIR/worker.sha256" \
+  "$EVIDENCE_DIR/tonecheck.sha256" \
+  "$EVIDENCE_DIR/app.sha256"
 
 log() { printf '%s\n' "$*" | tee -a "$EVIDENCE_DIR/gate.log" >/dev/null; printf '%s\n' "$*"; }
 
@@ -96,21 +101,29 @@ if [[ -n "$SOURCE_ROOT" ]]; then
   export PM_HALIDE_SOURCE_ROOT="$SOURCE_ROOT"
 fi
 
-log "[u8] build release pm-halide-worker (halide-aot)"
+log "[u8] build release pm-halide-worker and tonecheck (halide-aot)"
 if ! cargo build --manifest-path src-tauri/Cargo.toml \
   -p pm-halide-worker --features halide-aot --release \
-  >"$EVIDENCE_DIR/worker-build.log" 2>&1; then
+  >"$EVIDENCE_DIR/worker-build.log" 2>&1 \
+  || ! cargo build --manifest-path src-tauri/Cargo.toml \
+    -p pm-engine --release --bin tonecheck \
+    >>"$EVIDENCE_DIR/worker-build.log" 2>&1; then
   tail -80 "$EVIDENCE_DIR/worker-build.log" >&2
   fail "release worker build failed"
 fi
 chmod 600 "$EVIDENCE_DIR/worker-build.log"
 
 worker="$repo_root/src-tauri/target/release/pm-halide-worker"
+tonecheck="$repo_root/src-tauri/target/release/tonecheck"
 [[ -x "$worker" ]] || fail "release worker missing: $worker"
+[[ -x "$tonecheck" ]] || fail "release tonecheck missing: $tonecheck"
 worker_sha="$(sha256sum "$worker" | awk '{print $1}')"
+tonecheck_sha="$(sha256sum "$tonecheck" | awk '{print $1}')"
 printf '%s\n' "$worker_sha" >"$EVIDENCE_DIR/worker.sha256"
-chmod 600 "$EVIDENCE_DIR/worker.sha256"
+printf '%s\n' "$tonecheck_sha" >"$EVIDENCE_DIR/tonecheck.sha256"
+chmod 600 "$EVIDENCE_DIR/worker.sha256" "$EVIDENCE_DIR/tonecheck.sha256"
 log "[u8] worker sha256=$worker_sha"
+log "[u8] tonecheck sha256=$tonecheck_sha"
 
 log "[u8] inspect release worker dependencies/symbols"
 if ldd "$worker" | grep -E 'libHalide|LLVM|wgpu|pollster' >/dev/null; then
@@ -206,6 +219,7 @@ fi
   printf 'U8_RELEASE_GATE_PASS\n'
   printf 'head_commit=%s\n' "$(git rev-parse HEAD)"
   printf 'worker_sha256=%s\n' "$worker_sha"
+  printf 'tonecheck_sha256=%s\n' "$tonecheck_sha"
   printf 'app_sha256=%s\n' "$app_sha"
   printf 'gpu_name=%s\n' "$gpu_name"
   printf 'driver_version=%s\n' "$gpu_driver"

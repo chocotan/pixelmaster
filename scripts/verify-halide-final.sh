@@ -80,8 +80,9 @@ ui_initial_summary="$UI_INITIAL_DIR/gate-summary.txt"
 ui_existing_summary="$UI_EXISTING_DIR/gate-summary.txt"
 protocol_summary="$PROTOCOL_DIR/gate-summary.txt"
 protocol_manifest="$PROTOCOL_DIR/evidence-manifest.txt"
+protocol_report="$PROTOCOL_DIR/report.json"
 for file in "$release_summary" "$sony_summary" "$long_summary" "$ui_initial_summary" \
-  "$ui_existing_summary" "$protocol_summary" "$protocol_manifest"; do
+  "$ui_existing_summary" "$protocol_summary" "$protocol_manifest" "$protocol_report"; do
   require_file "$file"
 done
 
@@ -104,23 +105,28 @@ done
 require_line "$REVIEW_FILE" "head_commit=$head_commit"
 
 release_worker="$repo_root/src-tauri/target/release/pm-halide-worker"
+release_tonecheck="$repo_root/src-tauri/target/release/tonecheck"
 release_app="$repo_root/src-tauri/target/release/pixelmaster"
 debug_worker="$repo_root/src-tauri/target/debug/pm-halide-worker"
 debug_app="$repo_root/src-tauri/target/debug/pixelmaster"
 protocol_client="$repo_root/src-tauri/target/debug/halideprotocol"
 aot_manifest="$AOT_BUILD_DIR/aot-build-manifest.txt"
-for file in "$release_worker" "$release_app" "$debug_worker" "$debug_app" "$protocol_client" "$aot_manifest" \
-  "$RELEASE_DIR/worker.sha256" "$RELEASE_DIR/app.sha256" "$RELEASE_DIR/aot-build-manifest.txt"; do
+for file in "$release_worker" "$release_tonecheck" "$release_app" "$debug_worker" "$debug_app" "$protocol_client" "$aot_manifest" \
+  "$RELEASE_DIR/worker.sha256" "$RELEASE_DIR/tonecheck.sha256" "$RELEASE_DIR/app.sha256" "$RELEASE_DIR/aot-build-manifest.txt"; do
   require_file "$file"
 done
 
 release_worker_sha="$(sha256sum "$release_worker" | awk '{print $1}')"
+release_tonecheck_sha="$(sha256sum "$release_tonecheck" | awk '{print $1}')"
 release_app_sha="$(sha256sum "$release_app" | awk '{print $1}')"
 aot_manifest_sha="$(sha256sum "$aot_manifest" | awk '{print $1}')"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/worker.sha256")" == "$release_worker_sha" ]] || fail "release worker evidence mismatch"
+[[ "$(tr -d '[:space:]' <"$RELEASE_DIR/tonecheck.sha256")" == "$release_tonecheck_sha" ]] || fail "release tonecheck evidence mismatch"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/app.sha256")" == "$release_app_sha" ]] || fail "release app evidence mismatch"
 [[ "$(kv "$release_summary" worker_sha256)" == "$release_worker_sha" ]] || fail "release summary worker mismatch"
+[[ "$(kv "$release_summary" tonecheck_sha256)" == "$release_tonecheck_sha" ]] || fail "release summary tonecheck mismatch"
 [[ "$(kv "$release_summary" app_sha256)" == "$release_app_sha" ]] || fail "release summary app mismatch"
+[[ "$(kv "$sony_summary" tonecheck_sha256)" == "$release_tonecheck_sha" ]] || fail "Sony summary tonecheck mismatch"
 [[ "$(kv "$sony_summary" worker_sha256)" == "$release_worker_sha" ]] || fail "Sony summary worker mismatch"
 [[ "$(kv "$long_summary" worker_sha256)" == "$release_worker_sha" ]] || fail "long-session summary worker mismatch"
 cmp -s "$aot_manifest" "$RELEASE_DIR/aot-build-manifest.txt" || fail "packaged AOT manifest bytes differ"
@@ -140,7 +146,7 @@ if p95 > budget or budget != 50.0:
 PY
 
 for expected in \
-  initial_source_recovery_passed=True photo_count=50 update_count=500 render_count=501 \
+  sidecar_recovery_passed=True initial_source_recovery_passed=True photo_count=50 update_count=500 render_count=501 \
   source_identity_count=50 worker_pid_count=1 worker_restart_count=0 \
   distinct_final_frame_sha256_count=50; do
   require_line "$long_summary" "$expected"
@@ -182,6 +188,7 @@ ui_existing_app_sha="$(kv "$ui_existing_summary" debug_app_sha256)"
 [[ "$(kv "$protocol_manifest" worker_binary_sha256)" == "$(sha256sum "$debug_worker" | awk '{print $1}')" ]] || fail "live protocol worker mismatch"
 [[ "$(kv "$protocol_manifest" client_binary_sha256)" == "$(sha256sum "$protocol_client" | awk '{print $1}')" ]] || fail "live protocol client mismatch"
 [[ "$(kv "$protocol_manifest" aot_build_manifest_sha256)" == "$aot_manifest_sha" ]] || fail "live protocol AOT manifest mismatch"
+[[ "$(kv "$protocol_manifest" report_sha256)" == "$(sha256sum "$protocol_report" | awk '{print $1}')" ]] || fail "live protocol report mismatch"
 require_line "$protocol_manifest" evidence_directory_mode=0700
 require_line "$protocol_manifest" evidence_file_mode=0600
 
@@ -230,6 +237,7 @@ summary_tmp="$OUTPUT_DIR/gate-summary.txt.tmp"
   printf 'schema_version=1\n'
   printf 'head_commit=%s\n' "$head_commit"
   printf 'release_worker_sha256=%s\n' "$release_worker_sha"
+  printf 'release_tonecheck_sha256=%s\n' "$release_tonecheck_sha"
   printf 'release_app_sha256=%s\n' "$release_app_sha"
   printf 'aot_manifest_sha256=%s\n' "$aot_manifest_sha"
   printf 'release_summary_sha256=%s\n' "$(sha256sum "$release_summary" | awk '{print $1}')"

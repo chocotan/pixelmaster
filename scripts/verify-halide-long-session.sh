@@ -82,9 +82,10 @@ worker_sha_before="$(sha256sum "$WORKER" | awk '{print $1}')"
 manifest_sha="$(sha256sum "$AOT_BUILD_DIR/aot-build-manifest.txt" | awk '{print $1}')"
 report="$EVIDENCE_DIR/long-session-report.json"
 raw_log="$(mktemp /tmp/pixelmaster-u8-long-session-cargo.XXXXXX.log)"
-chmod 600 "$raw_log"
+sidecar_log="$(mktemp /tmp/pixelmaster-u8-sidecar-recovery-cargo.XXXXXX.log)"
+chmod 600 "$raw_log" "$sidecar_log"
 cleanup() {
-  rm -f "$raw_log"
+  rm -f "$raw_log" "$sidecar_log"
 }
 trap cleanup EXIT
 log_file="$EVIDENCE_DIR/long-session-test.log"
@@ -102,16 +103,26 @@ fi
 
 if ! cargo test --manifest-path src-tauri/Cargo.toml \
   -p pm-engine --release --test product_halide_long_session \
-  -- --nocapture >"$raw_log" 2>&1; then
+  product_halide_survives_fifty_photos_and_five_hundred_seeded_updates -- --exact --nocapture >"$raw_log" 2>&1; then
   tail -120 "$raw_log" >&2
   fail "long-session integration test failed"
 fi
 if ! grep -F 'test result: ok. 1 passed; 0 failed' "$raw_log" >/dev/null; then
   fail "long-session Cargo log lacks the exact one-test pass marker"
 fi
+if ! PM_HALIDE_RUN_SIDECAR_RECOVERY=1 cargo test --manifest-path src-tauri/Cargo.toml \
+  -p pm-engine --test product_halide_long_session \
+  rejected_sidecar_revision_does_not_poison_explicit_retry -- --exact --nocapture >"$sidecar_log" 2>&1; then
+  tail -120 "$sidecar_log" >&2
+  fail "focused sidecar recovery integration test failed"
+fi
+if ! grep -F 'test result: ok. 1 passed; 0 failed' "$sidecar_log" >/dev/null; then
+  fail "sidecar recovery Cargo log lacks the exact one-test pass marker"
+fi
 {
   printf 'test_target=product_halide_long_session\n'
   printf 'test_result=1 passed; 0 failed\n'
+  printf 'sidecar_recovery_result=1 passed; 0 failed\n'
   printf 'raw_log_retained=false\n'
 } >"$log_file"
 chmod 600 "$log_file"
@@ -210,6 +221,7 @@ summary_tmp="$EVIDENCE_DIR/gate-summary.txt.tmp"
   printf 'head_commit=%s\n' "$(git rev-parse HEAD)"
   printf 'worker_sha256=%s\n' "$worker_sha_after"
   printf 'aot_manifest_sha256=%s\n' "$manifest_sha"
+  printf 'sidecar_recovery_passed=True\n'
   cat "$EVIDENCE_DIR/report-summary.txt"
   printf 'U8_LONG_SESSION_PASS\n'
 } >"$summary_tmp"

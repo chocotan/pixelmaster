@@ -44,7 +44,16 @@ if [[ -L "$EVIDENCE_DIR" ]]; then
   exit 1
 fi
 install -d -m 700 "$EVIDENCE_DIR"
-rm -f "$EVIDENCE_DIR/contract-tests.log" "$EVIDENCE_DIR/process-build.log"
+rm -f \
+  "$EVIDENCE_DIR/contract-tests.log" \
+  "$EVIDENCE_DIR/process-build.log" \
+  "$EVIDENCE_DIR/gate-summary.txt" \
+  "$EVIDENCE_DIR/gate-summary.txt.tmp" \
+  "$EVIDENCE_DIR/evidence-manifest.txt" \
+  "$EVIDENCE_DIR/evidence-manifest.txt.tmp" \
+  "$EVIDENCE_DIR/report.json" \
+  "$EVIDENCE_DIR/test-inventory.txt" \
+  "$EVIDENCE_DIR/worker-aot-identity.json"
 TEST_LOG="$(mktemp /tmp/pixelmaster-halide-u2-tests.XXXXXX)"
 BUILD_LOG="$(mktemp /tmp/pixelmaster-halide-u2-build.XXXXXX)"
 trap 'rm -f "$TEST_LOG" "$BUILD_LOG"' EXIT
@@ -95,13 +104,6 @@ sed "s|$ROOT|<WORKTREE>|g" "$BUILD_LOG" >"$EVIDENCE_DIR/process-build.log"
 
 report="$($TARGET_DIR/halideprotocol "$TARGET_DIR/pm-halide-worker")"
 printf '%s\n' "$report" >"$EVIDENCE_DIR/report.json"
-printf '%s\n' \
-  'aot-worker-tests=passed' \
-  'aot-process-render=passed' \
-  'contract-tests=passed' \
-  'process-build=passed' \
-  'fault-smoke=passed' \
-  >"$EVIDENCE_DIR/gate-summary.txt"
 
 grep '^test .* \.\.\. ok$' "$TEST_LOG" \
   | sed -e 's/^test //' -e 's/ \.\.\. ok$//' \
@@ -146,6 +148,7 @@ worker_digest="$(sha256sum "$TARGET_DIR/pm-halide-worker" | awk '{print $1}')"
 client_digest="$(sha256sum "$TARGET_DIR/halideprotocol" | awk '{print $1}')"
 report_digest="$(sha256sum "$EVIDENCE_DIR/report.json" | awk '{print $1}')"
 test_count="$(wc -l <"$EVIDENCE_DIR/test-inventory.txt")"
+manifest_tmp="$EVIDENCE_DIR/evidence-manifest.txt.tmp"
 printf '%s\n' \
   "aot_build_manifest_sha256=$aot_manifest_digest" \
   "aot_identity_sha256=$aot_identity_digest" \
@@ -161,7 +164,7 @@ printf '%s\n' \
   "rustc_version=$(rustc --version)" \
   "test_count=$test_count" \
   "worker_binary_sha256=$worker_digest" \
-  >"$EVIDENCE_DIR/evidence-manifest.txt"
+  >"$manifest_tmp"
 
 grep -q '"aot_render":"passed"' "$EVIDENCE_DIR/report.json"
 grep -q '"automatic_restart":"passed"' "$EVIDENCE_DIR/report.json"
@@ -181,7 +184,19 @@ grep -q '"transactional_source_replacement":"passed"' "$EVIDENCE_DIR/report.json
 
 find "$EVIDENCE_DIR" -type f -exec chmod 600 {} +
 if rg -n '/home/|Downloads|\.ARW|\.rgbf32' "$EVIDENCE_DIR" >/dev/null; then
+  rm -f "$manifest_tmp"
   printf 'private path or RAW artifact leaked into U2 evidence\n' >&2
   exit 1
 fi
+summary_tmp="$EVIDENCE_DIR/gate-summary.txt.tmp"
+printf '%s\n' \
+  'aot-worker-tests=passed' \
+  'aot-process-render=passed' \
+  'contract-tests=passed' \
+  'process-build=passed' \
+  'fault-smoke=passed' \
+  >"$summary_tmp"
+chmod 600 "$manifest_tmp" "$summary_tmp"
+mv -f "$manifest_tmp" "$EVIDENCE_DIR/evidence-manifest.txt"
+mv -f "$summary_tmp" "$EVIDENCE_DIR/gate-summary.txt"
 printf 'Halide final protocol gate passed. Evidence: %s\n' "$EVIDENCE_DIR"

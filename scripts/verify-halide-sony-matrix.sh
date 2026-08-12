@@ -52,7 +52,12 @@ if [[ -L "$EVIDENCE_DIR" ]]; then
   printf 'refusing symlinked evidence directory: %s\n' "$EVIDENCE_DIR" >&2
   exit 1
 fi
+rm -rf "$EVIDENCE_DIR"
 install -d -m 700 "$EVIDENCE_DIR"
+[[ -n "$QUAL_RAW" ]] || {
+  printf 'PM_HALIDE_U8_QUAL_RAW is required for the exact 4096x6141 qualification\n' >&2
+  exit 1
+}
 : >"$EVIDENCE_DIR/gate.log"
 chmod 600 "$EVIDENCE_DIR/gate.log"
 
@@ -168,21 +173,20 @@ PY
   [[ -n "$contact_sha" ]] || fail "missing contact sheet for matrix index $idx"
 done
 
-# Qualifying 25MP preview on dedicated RAW if provided, else first matrix file is not used for SLA.
-if [[ -n "$QUAL_RAW" ]]; then
-  [[ -f "$QUAL_RAW" ]] || fail "PM_HALIDE_U8_QUAL_RAW missing: $QUAL_RAW"
-  qual_sha="$(sha256sum "$QUAL_RAW" | awk '{print $1}')"
-  qual_out="$EVIDENCE_DIR/qualification-4096"
-  install -d -m 700 "$qual_out"
-  log "[u8-sony] 4096 qualification input_sha256=$qual_sha"
-  if ! PM_TONECHECK_WIDTH=4096 PM_TONECHECK_SAVE_FRAMES=0 \
-    "$TONECHECK" "$QUAL_RAW" "$qual_out" >"$qual_out/tonecheck.log" 2>&1; then
-    tail -120 "$qual_out/tonecheck.log" >&2
-    fail "4096 qualification tonecheck failed"
-  fi
-  find "$qual_out" -type f -exec chmod 600 {} +
-  [[ -f "$qual_out/performance-report.json" ]] || fail "qualification missing performance-report.json"
-  python3 - "$qual_out/performance-report.json" "$EVIDENCE_DIR/qualification-summary.txt" <<'PY'
+# Exact qualifying 25MP preview is mandatory for a U8 Sony PASS.
+[[ -f "$QUAL_RAW" ]] || fail "PM_HALIDE_U8_QUAL_RAW missing"
+qual_sha="$(sha256sum "$QUAL_RAW" | awk '{print $1}')"
+qual_out="$EVIDENCE_DIR/qualification-4096"
+install -d -m 700 "$qual_out"
+log "[u8-sony] 4096 qualification input_sha256=$qual_sha"
+if ! PM_TONECHECK_WIDTH=4096 PM_TONECHECK_SAVE_FRAMES=0 \
+  "$TONECHECK" "$QUAL_RAW" "$qual_out" >"$qual_out/tonecheck.log" 2>&1; then
+  tail -120 "$qual_out/tonecheck.log" >&2
+  fail "4096 qualification tonecheck failed"
+fi
+find "$qual_out" -type f -exec chmod 600 {} +
+[[ -f "$qual_out/performance-report.json" ]] || fail "qualification missing performance-report.json"
+python3 - "$qual_out/performance-report.json" "$EVIDENCE_DIR/qualification-summary.txt" <<'PY'
 import json,sys
 r=json.load(open(sys.argv[1]))
 m=r.get("measurement", r)
@@ -213,13 +217,10 @@ if gate is not True:
     raise SystemExit(f"gate_passed is {gate}")
 print(f"qualification PASS p95={p95}ms budget={budget}ms {w}x{h}")
 PY
-  chmod 600 "$EVIDENCE_DIR/qualification-summary.txt"
-  log "[u8-sony] $(cat "$EVIDENCE_DIR/qualification-summary.txt" | tr '\n' ' ')"
-else
-  log "[u8-sony] skip 4096 qualification (set PM_HALIDE_U8_QUAL_RAW)"
-fi
+chmod 600 "$EVIDENCE_DIR/qualification-summary.txt"
+log "[u8-sony] $(tr '\n' ' ' <"$EVIDENCE_DIR/qualification-summary.txt")"
 
-# Privacy: no private corpus path or ARW filenames in primary reports.
+# Privacy: no private corpus path or RAW filenames in primary reports.
 if find "$EVIDENCE_DIR" -type f \( -name '*.txt' -o -name '*.tsv' -o -name '*.json' -o -name '*.log' \) -print0 \
   | xargs -0 grep -IlF -- "$RAW_CORPUS" 2>/dev/null | grep . >/dev/null; then
   fail "private corpus path leaked into Sony matrix evidence"
@@ -237,9 +238,7 @@ fi
   printf 'tonecheck_sha256=%s\n' "$tonecheck_sha"
   printf 'aot_manifest_sha256=%s\n' "$manifest_sha"
   printf 'aot_build_dir=%s\n' "$AOT_BUILD_DIR"
-  if [[ -f "$EVIDENCE_DIR/qualification-summary.txt" ]]; then
-    cat "$EVIDENCE_DIR/qualification-summary.txt"
-  fi
+  cat "$EVIDENCE_DIR/qualification-summary.txt"
 } >"$EVIDENCE_DIR/gate-summary.txt"
 chmod 600 "$EVIDENCE_DIR/gate-summary.txt"
 log "[u8-sony] all Sony matrix gates passed"
