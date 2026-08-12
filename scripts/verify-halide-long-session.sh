@@ -110,7 +110,14 @@ fi
 if ! grep -F 'test result: ok. 1 passed; 0 failed' "$raw_log" >/dev/null; then
   fail "long-session Cargo log lacks the exact one-test pass marker"
 fi
-if ! PM_HALIDE_RUN_SIDECAR_RECOVERY=1 cargo test --manifest-path src-tauri/Cargo.toml \
+debug_worker="$repo_root/src-tauri/target/debug/pm-halide-worker"
+if ! cargo build --manifest-path src-tauri/Cargo.toml \
+  -p pm-halide-worker --features halide-aot --bin pm-halide-worker >>"$sidecar_log" 2>&1; then
+  tail -120 "$sidecar_log" >&2
+  fail "feature-on debug worker build for sidecar recovery failed"
+fi
+if ! PM_HALIDE_WORKER="$debug_worker" PM_HALIDE_RUN_SIDECAR_RECOVERY=1 \
+  cargo test --manifest-path src-tauri/Cargo.toml \
   -p pm-engine --test product_halide_long_session \
   rejected_sidecar_revision_does_not_poison_explicit_retry -- --exact --nocapture >"$sidecar_log" 2>&1; then
   tail -120 "$sidecar_log" >&2
