@@ -24,8 +24,7 @@
     "security": { "csp": null }
   },
   "bundle": {
-    "active": true,
-    "targets": "all",
+    "active": false,
     "icon": []
   }
 }

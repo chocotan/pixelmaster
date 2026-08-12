@@ -52,7 +52,13 @@ rm -f \
   "$EVIDENCE_DIR/gate-summary.txt" \
   "$EVIDENCE_DIR/worker.sha256" \
   "$EVIDENCE_DIR/tonecheck.sha256" \
-  "$EVIDENCE_DIR/app.sha256"
+  "$EVIDENCE_DIR/app.sha256" \
+  "$EVIDENCE_DIR/bundle.sha256" \
+  "$EVIDENCE_DIR/pixelmaster.deb" \
+  "$EVIDENCE_DIR/bundle-contents.txt" \
+  "$EVIDENCE_DIR/bundle-launch.log" \
+  "$EVIDENCE_DIR/bundle-launch-attestation.txt" \
+  "$EVIDENCE_DIR/bundle-stage.txt"
 
 log() { printf '%s\n' "$*" | tee -a "$EVIDENCE_DIR/gate.log" >/dev/null; printf '%s\n' "$*"; }
 
@@ -94,7 +100,11 @@ case "$gpu_driver" in
   *) fail "driver '$gpu_driver' is outside the first-release allowlist" ;;
 esac
 
-# --- release worker + app ---
+for command in cargo pnpm rustc jq dpkg-deb Xvfb xdpyinfo xwininfo setsid readelf sha256sum; do
+  command -v "$command" >/dev/null || fail "missing release bundle dependency: $command"
+done
+
+# --- release worker + installable app bundle ---
 export PM_HALIDE_ROOT="$HALIDE_ROOT"
 export PM_HALIDE_AOT_BUILD_DIR="$AOT_BUILD_DIR"
 if [[ -n "$SOURCE_ROOT" ]]; then
@@ -139,12 +149,23 @@ if nm -an "$worker" | grep -E 'LLVMInitialize|halide_compile|wgpu|pollster' >/de
   fail "release worker contains forbidden compiler/JIT/wgpu symbols"
 fi
 
-log "[u8] custom-protocol application release build"
-if ! cargo build --manifest-path src-tauri/Cargo.toml \
-  --release --features custom-protocol \
+log "[u8] stage exact worker/AOT resources for Tauri"
+if ! scripts/stage-halide-bundle.sh "$worker" "$AOT_BUILD_DIR" \
+  >"$EVIDENCE_DIR/bundle-stage.txt" 2>&1; then
+  tail -80 "$EVIDENCE_DIR/bundle-stage.txt" >&2
+  fail "Halide bundle staging failed"
+fi
+chmod 600 "$EVIDENCE_DIR/bundle-stage.txt"
+grep -Fxq "worker_sha256=$worker_sha" "$EVIDENCE_DIR/bundle-stage.txt" \
+  || fail "staged worker identity differs from release worker"
+
+log "[u8] custom-protocol application Debian bundle build"
+rm -rf src-tauri/target/release/bundle/deb
+if ! pnpm tauri build --config src-tauri/tauri.release.conf.json \
+  --bundles deb --features custom-protocol --ci \
   >"$EVIDENCE_DIR/app-build.log" 2>&1; then
-  tail -80 "$EVIDENCE_DIR/app-build.log" >&2
-  fail "custom-protocol app build failed"
+  tail -120 "$EVIDENCE_DIR/app-build.log" >&2
+  fail "custom-protocol Debian bundle build failed"
 fi
 chmod 600 "$EVIDENCE_DIR/app-build.log"
 app_bin="$repo_root/src-tauri/target/release/pixelmaster"
@@ -153,17 +174,113 @@ app_sha="$(sha256sum "$app_bin" | awk '{print $1}')"
 printf '%s\n' "$app_sha" >"$EVIDENCE_DIR/app.sha256"
 chmod 600 "$EVIDENCE_DIR/app.sha256"
 log "[u8] app sha256=$app_sha"
-if ldd "$app_bin" 2>/dev/null | grep -E 'libHalide|LLVM|wgpu|pollster' >/dev/null; then
-  fail "release app dynamically links a forbidden library"
+
+shopt -s nullglob
+deb_candidates=(src-tauri/target/release/bundle/deb/*.deb)
+((${#deb_candidates[@]} == 1)) || fail "expected exactly one fresh Debian bundle"
+deb="${deb_candidates[0]}"
+deb_sha="$(sha256sum "$deb" | awk '{print $1}')"
+install -m 600 "$deb" "$EVIDENCE_DIR/pixelmaster.deb"
+printf '%s\n' "$deb_sha" >"$EVIDENCE_DIR/bundle.sha256"
+chmod 600 "$EVIDENCE_DIR/bundle.sha256"
+log "[u8] Debian bundle sha256=$deb_sha"
+
+bundle_root="$(mktemp -d /tmp/pixelmaster-u8-bundle-root.XXXXXX)"
+bundle_log="$EVIDENCE_DIR/bundle-contents.txt"
+cleanup_bundle() { rm -rf "$bundle_root"; }
+trap cleanup_bundle EXIT
+dpkg-deb --contents "$deb" >"$bundle_log"
+dpkg-deb --extract "$deb" "$bundle_root"
+chmod 600 "$bundle_log"
+bundled_app="$bundle_root/usr/bin/pixelmaster"
+bundled_worker="$bundle_root/usr/bin/pm-halide-worker"
+bundled_manifest="$bundle_root/usr/lib/PixelMaster/halide/aot-build-manifest.txt"
+bundled_license="$bundle_root/usr/lib/PixelMaster/halide/Halide-LICENSE.txt"
+for file in "$bundled_app" "$bundled_worker" "$bundled_manifest" "$bundled_license"; do
+  [[ -f "$file" && ! -L "$file" ]] || fail "Debian bundle is missing ${file#"$bundle_root"}"
+done
+[[ -x "$bundled_app" && -x "$bundled_worker" ]] || fail "bundled app/worker is not executable"
+bundled_app_sha="$(sha256sum "$bundled_app" | awk '{print $1}')"
+loose_app_build_id="$(readelf -n "$app_bin" | awk '/Build ID:/ { value = $3 } END { print value }')"
+bundled_app_build_id="$(readelf -n "$bundled_app" | awk '/Build ID:/ { value = $3 } END { print value }')"
+[[ -n "$loose_app_build_id" && "$bundled_app_build_id" == "$loose_app_build_id" ]] \
+  || fail "bundled app does not match the release app Build ID"
+[[ "$(sha256sum "$bundled_worker" | awk '{print $1}')" == "$worker_sha" ]] || fail "bundled worker differs from release worker"
+cmp -s "$bundled_manifest" "$AOT_BUILD_DIR/aot-build-manifest.txt" || fail "bundled AOT manifest bytes differ"
+cmp -s "$bundled_license" "$AOT_BUILD_DIR/Halide-LICENSE.txt" || fail "bundled Halide license bytes differ"
+if ldd "$bundled_worker" | grep -E 'libHalide|LLVM|wgpu|pollster' >/dev/null; then
+  fail "bundled worker dynamically links a forbidden library"
 fi
+if ldd "$bundled_app" 2>/dev/null | grep -E 'libHalide|LLVM|wgpu|pollster' >/dev/null; then
+  fail "bundled app dynamically links a forbidden library"
+fi
+
+log "[u8] launch smoke extracted Debian app without development fallback"
+launch_home="$(mktemp -d /tmp/pixelmaster-u8-bundle-home.XXXXXX)"
+launch_runtime="$(mktemp -d /tmp/pixelmaster-u8-bundle-runtime.XXXXXX)"
+chmod 700 "$launch_home" "$launch_runtime"
+launch_log="$EVIDENCE_DIR/bundle-launch.log"
+: >"$launch_log"
+chmod 600 "$launch_log"
+Xvfb :94 -screen 0 1600x1000x24 >>"$launch_log" 2>&1 &
+xvfb_pid=$!
+app_pid=''
+cleanup_launch() {
+  if [[ -n "$app_pid" ]]; then kill -TERM -- "-$app_pid" 2>/dev/null || true; fi
+  kill -TERM "$xvfb_pid" 2>/dev/null || true
+  wait "$app_pid" 2>/dev/null || true
+  wait "$xvfb_pid" 2>/dev/null || true
+  rm -rf "$launch_home" "$launch_runtime"
+}
+trap 'cleanup_launch; cleanup_bundle' EXIT
+for _ in $(seq 1 50); do
+  xdpyinfo -display :94 >/dev/null 2>&1 && break
+  sleep 0.1
+done
+xdpyinfo -display :94 >/dev/null 2>&1 || fail "bundle launch X server did not start"
+(
+  cd "$launch_home"
+  exec setsid env -u PM_HALIDE_WORKER HOME="$launch_home" XDG_RUNTIME_DIR="$launch_runtime" \
+    DISPLAY=:94 WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 \
+    "$bundled_app"
+) >>"$launch_log" 2>&1 &
+app_pid=$!
+bundled_worker_pid=''
+for _ in $(seq 1 100); do
+  kill -0 "$app_pid" 2>/dev/null || break
+  for proc in /proc/[0-9]*; do
+    exe="$(readlink "$proc/exe" 2>/dev/null || true)"
+    if [[ "$exe" == "$bundled_worker" ]]; then bundled_worker_pid="${proc##*/}"; break 2; fi
+  done
+  sleep 0.1
+done
+[[ -n "$bundled_worker_pid" ]] || fail "extracted app did not launch the bundled Halide worker"
+kill -0 "$app_pid" 2>/dev/null || fail "extracted app exited during bundle launch smoke"
+window_tree="$(DISPLAY=:94 xwininfo -root -tree 2>/dev/null || true)"
+grep -Fq '"PixelMaster"' <<<"$window_tree" || fail "extracted app did not publish a PixelMaster window"
+printf '%s\n' \
+  'bundle_launch=PASS' \
+  'environment_worker_override=unset' \
+  'bundled_worker_process=PASS' \
+  "bundled_app_sha256=$bundled_app_sha" \
+  "app_build_id=$bundled_app_build_id" \
+  'application_window=PASS' \
+  >"$EVIDENCE_DIR/bundle-launch-attestation.txt"
+chmod 600 "$EVIDENCE_DIR/bundle-launch-attestation.txt"
+cleanup_launch
+app_pid=''
+trap cleanup_bundle EXIT
+cleanup_bundle
+trap - EXIT
 
 # --- package content expectations ---
 {
   printf 'required_artifacts\n'
   printf '  worker=pm-halide-worker\n'
   printf '  aot_manifest=aot-build-manifest.txt\n'
-  printf '  linked_archive=libpm_halide_u1.a\n'
   printf '  halide_notice=Halide-LICENSE.txt\n'
+  printf 'build_time_authority\n'
+  printf '  linked_archive=libpm_halide_u1.a\n'
   printf 'forbidden\n'
   printf '  libHalide\n'
   printf '  LLVM\n'
@@ -224,6 +341,10 @@ fi
   printf 'gpu_name=%s\n' "$gpu_name"
   printf 'driver_version=%s\n' "$gpu_driver"
   printf 'compute_capability=%s\n' "$gpu_cc"
+  printf 'bundle_format=deb\n'
+  printf 'bundle_sha256=%s\n' "$deb_sha"
+  printf 'bundled_app_sha256=%s\n' "$bundled_app_sha"
+  printf 'bundle_launch=PASS\n'
   printf 'aot_build_dir=%s\n' "$AOT_BUILD_DIR"
 } >"$EVIDENCE_DIR/gate-summary.txt"
 chmod 600 "$EVIDENCE_DIR/gate-summary.txt"

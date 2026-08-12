@@ -112,17 +112,50 @@ debug_app="$repo_root/src-tauri/target/debug/pixelmaster"
 protocol_client="$repo_root/src-tauri/target/debug/halideprotocol"
 aot_manifest="$AOT_BUILD_DIR/aot-build-manifest.txt"
 for file in "$release_worker" "$release_tonecheck" "$release_app" "$debug_worker" "$debug_app" "$protocol_client" "$aot_manifest" \
-  "$RELEASE_DIR/worker.sha256" "$RELEASE_DIR/tonecheck.sha256" "$RELEASE_DIR/app.sha256" "$RELEASE_DIR/aot-build-manifest.txt"; do
+  "$RELEASE_DIR/worker.sha256" "$RELEASE_DIR/tonecheck.sha256" "$RELEASE_DIR/app.sha256" \
+  "$RELEASE_DIR/bundle.sha256" "$RELEASE_DIR/pixelmaster.deb" \
+  "$RELEASE_DIR/bundle-launch-attestation.txt" "$RELEASE_DIR/aot-build-manifest.txt"; do
   require_file "$file"
 done
 
 release_worker_sha="$(sha256sum "$release_worker" | awk '{print $1}')"
 release_tonecheck_sha="$(sha256sum "$release_tonecheck" | awk '{print $1}')"
 release_app_sha="$(sha256sum "$release_app" | awk '{print $1}')"
+release_bundle_sha="$(sha256sum "$RELEASE_DIR/pixelmaster.deb" | awk '{print $1}')"
 aot_manifest_sha="$(sha256sum "$aot_manifest" | awk '{print $1}')"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/worker.sha256")" == "$release_worker_sha" ]] || fail "release worker evidence mismatch"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/tonecheck.sha256")" == "$release_tonecheck_sha" ]] || fail "release tonecheck evidence mismatch"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/app.sha256")" == "$release_app_sha" ]] || fail "release app evidence mismatch"
+[[ "$(tr -d '[:space:]' <"$RELEASE_DIR/bundle.sha256")" == "$release_bundle_sha" ]] || fail "release bundle evidence mismatch"
+[[ "$(kv "$release_summary" bundle_sha256)" == "$release_bundle_sha" ]] || fail "release summary bundle mismatch"
+require_line "$release_summary" bundle_format=deb
+require_line "$release_summary" bundle_launch=PASS
+jq -e '
+  .bundle.active == false
+' "$repo_root/src-tauri/tauri.conf.json" >/dev/null || fail "base Tauri config must not require ignored release staging"
+jq -e '
+  .bundle.active == true and
+  .bundle.targets == ["deb"] and
+  .bundle.externalBin == ["binaries/pm-halide-worker"] and
+  .bundle.resources["bundle/halide/aot-build-manifest.txt"] == "halide/aot-build-manifest.txt" and
+  .bundle.resources["bundle/halide/Halide-LICENSE.txt"] == "halide/Halide-LICENSE.txt"
+' "$repo_root/src-tauri/tauri.release.conf.json" >/dev/null || fail "release Tauri bundle contract differs"
+for line in bundle_launch=PASS environment_worker_override=unset bundled_worker_process=PASS application_window=PASS; do
+  require_line "$RELEASE_DIR/bundle-launch-attestation.txt" "$line"
+done
+bundle_check_root="$(mktemp -d /tmp/pixelmaster-u8-final-bundle.XXXXXX)"
+trap 'rm -rf "$bundle_check_root"' EXIT
+dpkg-deb --extract "$RELEASE_DIR/pixelmaster.deb" "$bundle_check_root"
+[[ "$(sha256sum "$bundle_check_root/usr/bin/pm-halide-worker" | awk '{print $1}')" == "$release_worker_sha" ]] \
+  || fail "final bundle worker differs from release authority"
+[[ "$(sha256sum "$bundle_check_root/usr/bin/pixelmaster" | awk '{print $1}')" == "$(kv "$release_summary" bundled_app_sha256)" ]] \
+  || fail "final bundle app differs from release summary"
+cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/aot-build-manifest.txt" "$aot_manifest" \
+  || fail "final bundle AOT manifest differs"
+cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/Halide-LICENSE.txt" "$AOT_BUILD_DIR/Halide-LICENSE.txt" \
+  || fail "final bundle Halide license differs"
+rm -rf "$bundle_check_root"
+trap - EXIT
 [[ "$(kv "$release_summary" worker_sha256)" == "$release_worker_sha" ]] || fail "release summary worker mismatch"
 [[ "$(kv "$release_summary" tonecheck_sha256)" == "$release_tonecheck_sha" ]] || fail "release summary tonecheck mismatch"
 [[ "$(kv "$release_summary" app_sha256)" == "$release_app_sha" ]] || fail "release summary app mismatch"
@@ -239,6 +272,7 @@ summary_tmp="$OUTPUT_DIR/gate-summary.txt.tmp"
   printf 'release_worker_sha256=%s\n' "$release_worker_sha"
   printf 'release_tonecheck_sha256=%s\n' "$release_tonecheck_sha"
   printf 'release_app_sha256=%s\n' "$release_app_sha"
+  printf 'release_bundle_sha256=%s\n' "$release_bundle_sha"
   printf 'aot_manifest_sha256=%s\n' "$aot_manifest_sha"
   printf 'release_summary_sha256=%s\n' "$(sha256sum "$release_summary" | awk '{print $1}')"
   printf 'sony_summary_sha256=%s\n' "$(sha256sum "$sony_summary" | awk '{print $1}')"

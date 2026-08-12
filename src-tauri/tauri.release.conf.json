@@ -1,0 +1,11 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": ["deb"],
+    "externalBin": ["binaries/pm-halide-worker"],
+    "resources": {
+      "bundle/halide/aot-build-manifest.txt": "halide/aot-build-manifest.txt",
+      "bundle/halide/Halide-LICENSE.txt": "halide/Halide-LICENSE.txt"
+    }
+  }
+}
