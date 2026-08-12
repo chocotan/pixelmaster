@@ -20,14 +20,15 @@ pub use halide_client::{
 };
 pub use halide_engine::HalideEngine;
 pub use halide_params::{
-    HALIDE_PARAMETER_SCHEMA_REVISION, HalideParameterSnapshot, HalideSidecarDescriptor,
+    HalideParameterSnapshot, HalideSidecarDescriptor, HALIDE_PARAMETER_SCHEMA_REVISION,
 };
-pub use product_halide::{PRODUCT_EXPORT_TILE_EDGE, ProductExportTilePlan, ProductHalideEngine};
+pub use pm_render_contract::RendererState;
+pub use product_halide::{ProductExportTilePlan, ProductHalideEngine, PRODUCT_EXPORT_TILE_EDGE};
 
 pub use decode::{
-    DecodedImage, ExifInfo, SOURCE_DECODER_REVISION, SourceEncoding, decode_file,
-    decode_file_with_route, linear_to_srgb, read_source_orientation, source_decoder_route,
-    srgb_to_linear, thumbnail,
+    decode_file, decode_file_with_route, linear_to_srgb, read_source_orientation,
+    source_decoder_route, srgb_to_linear, thumbnail, DecodedImage, ExifInfo, SourceEncoding,
+    SOURCE_DECODER_REVISION,
 };
 pub use raw::AsShotWb;
 

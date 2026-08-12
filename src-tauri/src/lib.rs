@@ -167,6 +167,8 @@ pub fn run() {
             commands::set_curve,
             commands::set_curve_points,
             commands::render_frame,
+            commands::renderer_status,
+            commands::retry_renderer,
             commands::startup_file,
             commands::startup_set,
             commands::startup_tab,

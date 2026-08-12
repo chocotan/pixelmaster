@@ -4,18 +4,18 @@
 //! sealed Halide worker. The retired wgpu/WGSL path has been deleted.
 
 use crate::{
-    AdjustParams, CurvePreset, DecodedImage, Frame, HalideEngine, HalideParameterSnapshot,
-    SourceEncoding, linear_to_srgb,
+    linear_to_srgb, AdjustParams, CurvePreset, DecodedImage, Frame, HalideEngine,
+    HalideParameterSnapshot, SourceEncoding,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use pm_render_contract::{
-    AOT_PIPELINE_REVISION, ElementType, MAX_PREVIEW_HEIGHT, MAX_PREVIEW_PIXELS, MAX_PREVIEW_WIDTH,
-    MappingDescriptor, MappingRole, RENDER_SCHEMA_REVISION, RenderExtent, RenderRegion,
-    RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions, build_inpaint_bundle,
+    build_inpaint_bundle, ElementType, MappingDescriptor, MappingRole, RenderExtent, RenderRegion,
+    RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions, AOT_PIPELINE_REVISION,
+    MAX_PREVIEW_HEIGHT, MAX_PREVIEW_PIXELS, MAX_PREVIEW_WIDTH, RENDER_SCHEMA_REVISION,
 };
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 /// Default product export core-tile edge.
 ///
@@ -48,15 +48,25 @@ struct ActiveSource {
     encoding: SourceEncoding,
 }
 
+#[derive(Debug, Clone)]
+struct PendingSource {
+    source: ActiveSource,
+    next_source_id: u64,
+}
+
 /// Product Halide owner for preview/export after U7.
 pub struct ProductHalideEngine {
     engine: HalideEngine,
+    source_transition: RwLock<()>,
+    render_transaction: Mutex<()>,
     source: Mutex<Option<ActiveSource>>,
+    pending_source: Mutex<Option<PendingSource>>,
     curves: Mutex<CurveState>,
     face_mask: Mutex<Option<(u32, u32, Vec<u8>)>>,
     local_mask: Mutex<Option<(u32, u32, Vec<u8>)>>,
     geometry: Mutex<Option<(u32, Vec<u8>)>>,
     inpaint: Mutex<Option<(u64, Vec<u8>, MappingDescriptor)>>,
+    next_source_id: AtomicU64,
     next_generation: AtomicU64,
     next_params_revision: AtomicU64,
     next_curve_revision: AtomicU64,
@@ -64,18 +74,27 @@ pub struct ProductHalideEngine {
     next_local_revision: AtomicU64,
     next_geometry_revision: AtomicU64,
     next_inpaint_revision: AtomicU64,
+    accepted_curve_revision: AtomicU64,
+    accepted_face_revision: AtomicU64,
+    accepted_local_revision: AtomicU64,
+    accepted_geometry_revision: AtomicU64,
+    accepted_inpaint_revision: AtomicU64,
 }
 
 impl ProductHalideEngine {
     pub fn spawn(worker_path: impl AsRef<Path>) -> Result<Self> {
         Ok(Self {
             engine: HalideEngine::spawn(worker_path)?,
+            source_transition: RwLock::new(()),
+            render_transaction: Mutex::new(()),
             source: Mutex::new(None),
+            pending_source: Mutex::new(None),
             curves: Mutex::new(CurveState::default()),
             face_mask: Mutex::new(None),
             local_mask: Mutex::new(None),
             geometry: Mutex::new(None),
             inpaint: Mutex::new(None),
+            next_source_id: AtomicU64::new(1),
             next_generation: AtomicU64::new(1),
             next_params_revision: AtomicU64::new(1),
             next_curve_revision: AtomicU64::new(1),
@@ -83,6 +102,11 @@ impl ProductHalideEngine {
             next_local_revision: AtomicU64::new(1),
             next_geometry_revision: AtomicU64::new(1),
             next_inpaint_revision: AtomicU64::new(1),
+            accepted_curve_revision: AtomicU64::new(0),
+            accepted_face_revision: AtomicU64::new(0),
+            accepted_local_revision: AtomicU64::new(0),
+            accepted_geometry_revision: AtomicU64::new(0),
+            accepted_inpaint_revision: AtomicU64::new(0),
         })
     }
 
@@ -115,7 +139,24 @@ impl ProductHalideEngine {
     }
 
     pub fn load_source(&self, decoded: &DecodedImage) -> Result<()> {
-        let source_id = 1;
+        // Serialize photo replacement so source IDs cannot be published out of order
+        // when multiple Tauri commands race to open a photo.
+        let _transition = self
+            .source_transition
+            .write()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        if self
+            .pending_source
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product pending source lock is poisoned"))?
+            .is_some()
+        {
+            bail!("pending initial source recovery requires explicit renderer retry");
+        }
+        let source_id = self.next_source_id.load(Ordering::Relaxed);
+        let next_source_id = source_id
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("product source identity space exhausted"))?;
         let source_revision = 1;
         let baseline = RevisionSnapshot {
             source_id,
@@ -130,15 +171,72 @@ impl ProductHalideEngine {
             params_revision: 1,
             generation: 1,
         };
-        self.engine.load_decoded_source(decoded, baseline)?;
-        *self.source.lock().expect("product halide source lock") = Some(ActiveSource {
+        let candidate = ActiveSource {
             source_id,
             source_revision,
             width: decoded.width,
             height: decoded.height,
             pixels_f16: decoded.pixels_f16.clone(),
             encoding: decoded.encoding,
-        });
+        };
+        if let Err(error) = self.engine.load_decoded_source(decoded, baseline) {
+            let retained_pending = self
+                .source
+                .lock()
+                .expect("product halide source lock")
+                .is_none()
+                && self.engine.state()? == pm_render_contract::RendererState::Unavailable
+                && self.engine.active_snapshot()? == Some(baseline);
+            if retained_pending {
+                *self
+                    .pending_source
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("product pending source lock is poisoned"))? =
+                    Some(PendingSource {
+                        source: candidate,
+                        next_source_id,
+                    });
+            }
+            return Err(error);
+        }
+        self.publish_source(candidate, next_source_id)?;
+        Ok(())
+    }
+
+    /// Retry a terminal renderer failure and publish a retained initial source
+    /// only after the lower replay contract becomes Ready.
+    pub fn explicit_retry_renderer(&self) -> Result<()> {
+        let _transition = self
+            .source_transition
+            .write()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        self.engine.explicit_retry()?;
+        let mut pending_guard = self
+            .pending_source
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product pending source lock is poisoned"))?;
+        if let Some(pending) = pending_guard.as_ref() {
+            let active = self
+                .engine
+                .active_snapshot()?
+                .context("explicit retry did not restore the pending source snapshot")?;
+            if active.source_id != pending.source.source_id
+                || active.source_revision != pending.source.source_revision
+            {
+                bail!("explicit retry restored a different source identity");
+            }
+        }
+        let pending = pending_guard.take();
+        drop(pending_guard);
+        if let Some(pending) = pending {
+            self.publish_source(pending.source, pending.next_source_id)?;
+        }
+        Ok(())
+    }
+
+    fn publish_source(&self, source: ActiveSource, next_source_id: u64) -> Result<()> {
+        self.next_source_id.store(next_source_id, Ordering::Relaxed);
+        *self.source.lock().expect("product halide source lock") = Some(source);
         *self.curves.lock().expect("product halide curve lock") = CurveState::default();
         *self.face_mask.lock().expect("product halide face lock") = None;
         *self.local_mask.lock().expect("product halide local lock") = None;
@@ -151,17 +249,67 @@ impl ProductHalideEngine {
         self.next_local_revision.store(1, Ordering::Relaxed);
         self.next_geometry_revision.store(1, Ordering::Relaxed);
         self.next_inpaint_revision.store(1, Ordering::Relaxed);
-        // Publish an identity curve so the first adjusted render has a durable curve sidecar.
-        self.publish_curve_sidecar()?;
+        self.accepted_curve_revision.store(0, Ordering::Relaxed);
+        self.accepted_face_revision.store(0, Ordering::Relaxed);
+        self.accepted_local_revision.store(0, Ordering::Relaxed);
+        self.accepted_geometry_revision.store(0, Ordering::Relaxed);
+        self.accepted_inpaint_revision.store(0, Ordering::Relaxed);
+        // A missing Curve cache is the native identity LUT. The first explicit
+        // curve edit publishes revision 1, so source replacement has no
+        // fallible post-source sidecar step.
         Ok(())
     }
 
     pub fn source_size(&self) -> Option<(u32, u32)> {
+        let _transition = self
+            .source_transition
+            .read()
+            .expect("product source transition lock");
         self.source
             .lock()
             .expect("product halide source lock")
             .as_ref()
             .map(|source| (source.width, source.height))
+    }
+
+    /// Exact host-side source identity currently owned by the product facade.
+    pub fn source_identity(&self) -> Option<(u64, u64)> {
+        let _transition = self
+            .source_transition
+            .read()
+            .expect("product source transition lock");
+        self.source
+            .lock()
+            .expect("product halide source lock")
+            .as_ref()
+            .map(|source| (source.source_id, source.source_revision))
+    }
+
+    /// PID of the currently retained worker process.
+    pub fn worker_pid(&self) -> Result<u32> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        self.engine.worker_pid()
+    }
+
+    /// Last frame/source snapshot accepted by the worker lifecycle.
+    pub fn active_snapshot(&self) -> Result<Option<RevisionSnapshot>> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        self.engine.active_snapshot()
+    }
+
+    /// Current renderer lifecycle state.
+    pub fn renderer_state(&self) -> Result<pm_render_contract::RendererState> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        self.engine.state()
     }
 
     /// Product path does not materialize GPU mips; report the full-resolution level count.
@@ -194,6 +342,10 @@ impl ProductHalideEngine {
     }
 
     pub fn get_curve_points(&self, channel: u8) -> Vec<(f32, f32)> {
+        let _transition = self
+            .source_transition
+            .read()
+            .expect("product source transition lock");
         self.curves
             .lock()
             .expect("product halide curve lock")
@@ -211,6 +363,10 @@ impl ProductHalideEngine {
         width: u32,
         height: u32,
     ) -> Result<image::RgbImage> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
         let source = self
             .source
             .lock()
@@ -239,7 +395,7 @@ impl ProductHalideEngine {
             for column in 0..width as usize {
                 let offset = (y as usize + row) * row_stride + (x as usize + column) * 8;
                 let mut rgb = [0u8; 3];
-                for channel in 0..3 {
+                for (channel, output) in rgb.iter_mut().enumerate() {
                     let mut value = half::f16::from_le_bytes([
                         source.pixels_f16[offset + channel * 2],
                         source.pixels_f16[offset + channel * 2 + 1],
@@ -249,7 +405,7 @@ impl ProductHalideEngine {
                     if linear {
                         value = linear_to_srgb(value);
                     }
-                    rgb[channel] = (value * 255.0).round() as u8;
+                    *output = (value * 255.0).round() as u8;
                 }
                 output.put_pixel(column as u32, row as u32, image::Rgb(rgb));
             }
@@ -258,19 +414,41 @@ impl ProductHalideEngine {
     }
 
     pub fn set_curve_points(&self, channel: u8, points: &[(f32, f32)]) -> Result<()> {
-        {
-            let mut curves = self.curves.lock().expect("product halide curve lock");
-            let mut pts = points.to_vec();
-            pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-            if pts.len() < 2 {
-                pts = vec![(0.0, 0.0), (1.0, 1.0)];
-            }
-            curves.channels[(channel as usize).min(3)] = pts;
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let mut curves = self
+            .curves
+            .lock()
+            .expect("product halide curve lock")
+            .clone();
+        let mut pts = points.to_vec();
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if pts.len() < 2 {
+            pts = vec![(0.0, 0.0), (1.0, 1.0)];
         }
-        self.publish_curve_sidecar()
+        curves.channels[(channel as usize).min(3)] = pts;
+        let revision = self.publish_curve_sidecar(&curves)?;
+        *self.curves.lock().expect("product halide curve lock") = curves;
+        self.accepted_curve_revision
+            .store(revision, Ordering::Release);
+        Ok(())
     }
 
     pub fn set_face_mask_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
         let source = self
             .source
             .lock()
@@ -296,6 +474,8 @@ impl ProductHalideEngine {
             .load_sidecar(SidecarKind::FaceMask, mapping, source.source_revision)?;
         *self.face_mask.lock().expect("product halide face lock") =
             Some((width, height, rgba.to_vec()));
+        self.accepted_face_revision
+            .store(revision, Ordering::Release);
         Ok(())
     }
 
@@ -305,6 +485,14 @@ impl ProductHalideEngine {
     }
 
     pub fn set_geometry_anchors(&self, faces: &[[[f32; 4]; 64]]) -> Result<()> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
         let source = self
             .source
             .lock()
@@ -347,10 +535,20 @@ impl ProductHalideEngine {
         self.engine
             .load_sidecar(SidecarKind::Geometry, mapping, source.source_revision)?;
         *self.geometry.lock().expect("product halide geometry lock") = Some((width, bytes));
+        self.accepted_geometry_revision
+            .store(revision, Ordering::Release);
         Ok(())
     }
 
     pub fn set_local_mask(&self, width: u32, height: u32, mask: &[u8]) -> Result<()> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
         let source = self
             .source
             .lock()
@@ -376,10 +574,20 @@ impl ProductHalideEngine {
             .load_sidecar(SidecarKind::LocalTone, mapping, source.source_revision)?;
         *self.local_mask.lock().expect("product halide local lock") =
             Some((width, height, mask.to_vec()));
+        self.accepted_local_revision
+            .store(revision, Ordering::Release);
         Ok(())
     }
 
     pub fn set_inpaint_patches(&self, patches: &[([u32; 4], &[u8])]) -> Result<()> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
         let source = self
             .source
             .lock()
@@ -405,10 +613,20 @@ impl ProductHalideEngine {
             .load_sidecar(SidecarKind::Inpaint, mapping, source.source_revision)?;
         *self.inpaint.lock().expect("product halide inpaint lock") =
             Some((revision, built.bytes, descriptor));
+        self.accepted_inpaint_revision
+            .store(revision, Ordering::Release);
         Ok(())
     }
 
     pub fn render_rgba(&self, out_w: u32, out_h: u32, params: &AdjustParams) -> Result<Frame> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
         let source = self
             .source
             .lock()
@@ -418,7 +636,7 @@ impl ProductHalideEngine {
         // Full-source requests always go through the tiled export owner so 100MP
         // canvases never attempt a single preview-envelope-sized export region.
         if out_w == source.width && out_h == source.height {
-            return self.export_rgba_with_tile_edge(params, PRODUCT_EXPORT_TILE_EDGE);
+            return self.export_rgba_with_tile_edge_locked(params, PRODUCT_EXPORT_TILE_EDGE);
         }
         let extent = RenderExtent::preview(out_w, out_h)
             .context("requested preview extent exceeds product envelope")?;
@@ -446,6 +664,22 @@ impl ProductHalideEngine {
 
     /// Full-source adjusted export with an explicit core-tile edge (test/product).
     pub fn export_rgba_with_tile_edge(
+        &self,
+        params: &AdjustParams,
+        tile_edge: u32,
+    ) -> Result<Frame> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        self.export_rgba_with_tile_edge_locked(params, tile_edge)
+    }
+
+    fn export_rgba_with_tile_edge_locked(
         &self,
         params: &AdjustParams,
         tile_edge: u32,
@@ -528,6 +762,10 @@ impl ProductHalideEngine {
 
     /// Describe the product export tile grid without rendering.
     pub fn export_tile_plan(&self, tile_edge: u32) -> Result<ProductExportTilePlan> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
         let source = self
             .source
             .lock()
@@ -558,19 +796,14 @@ impl ProductHalideEngine {
         })
     }
 
-    fn publish_curve_sidecar(&self) -> Result<()> {
+    fn publish_curve_sidecar(&self, curves: &CurveState) -> Result<u64> {
         let source = self
             .source
             .lock()
             .expect("product halide source lock")
             .clone()
             .context("no Halide source loaded")?;
-        let curves = self
-            .curves
-            .lock()
-            .expect("product halide curve lock")
-            .clone();
-        let values = curve_lut(&curves, 256);
+        let values = curve_lut(curves, 256);
         let bytes = values
             .iter()
             .flat_map(|value| value.to_le_bytes())
@@ -588,7 +821,7 @@ impl ProductHalideEngine {
         let mapping = SealedMemfd::create("pm-product-curve", descriptor, &bytes)?;
         self.engine
             .load_sidecar(SidecarKind::Curve, mapping, source.source_revision)?;
-        Ok(())
+        Ok(revision)
     }
 
     fn current_sidecars(
@@ -699,27 +932,11 @@ impl ProductHalideEngine {
         params_revision: u64,
         generation: u64,
     ) -> Result<RevisionSnapshot> {
-        let curve_revision = self
-            .next_curve_revision
-            .load(Ordering::Relaxed)
-            .saturating_sub(1)
-            .max(1);
-        let face_revision = self
-            .next_face_revision
-            .load(Ordering::Relaxed)
-            .saturating_sub(1);
-        let local_revision = self
-            .next_local_revision
-            .load(Ordering::Relaxed)
-            .saturating_sub(1);
-        let geometry_revision = self
-            .next_geometry_revision
-            .load(Ordering::Relaxed)
-            .saturating_sub(1);
-        let inpaint_revision = self
-            .next_inpaint_revision
-            .load(Ordering::Relaxed)
-            .saturating_sub(1);
+        let curve_revision = self.accepted_curve_revision.load(Ordering::Acquire);
+        let face_revision = self.accepted_face_revision.load(Ordering::Acquire);
+        let local_revision = self.accepted_local_revision.load(Ordering::Acquire);
+        let geometry_revision = self.accepted_geometry_revision.load(Ordering::Acquire);
+        let inpaint_revision = self.accepted_inpaint_revision.load(Ordering::Acquire);
         let ai_revision = face_revision.max(local_revision).max(inpaint_revision);
         Ok(RevisionSnapshot {
             source_id: source.source_id,

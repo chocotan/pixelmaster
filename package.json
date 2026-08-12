@@ -18,6 +18,8 @@
     "halide:verify-aot": "bash scripts/verify-halide-aot.sh",
     "halide:verify-candidate": "bash scripts/verify-halide-candidate.sh",
     "halide:verify-protocol": "bash scripts/verify-halide-protocol.sh",
+    "halide:verify-ui": "bash scripts/verify-halide-ui.sh",
+    "halide:verify-final": "bash scripts/verify-halide-final.sh",
     "verify:release": "bash scripts/verify-release.sh",
     "tauri": "tauri"
   },

@@ -12,6 +12,7 @@ export default function Filmstrip({
   const photos = useStore((s) => s.photos);
   const currentIndex = useStore((s) => s.currentIndex);
   const loading = useStore((s) => s.loading);
+  const source = useStore((s) => s.source);
   const [menu, setMenu] = useState<{ x: number; y: number; index: number } | null>(null);
 
   useEffect(() => {
@@ -32,7 +33,10 @@ export default function Filmstrip({
       {photos.map((p) => (
         <button
           key={p.index}
-          onClick={() => p.index !== currentIndex && !loading && onSelect(p.index)}
+          onClick={() => {
+            if (loading) return;
+            if (p.index !== currentIndex || source === null) onSelect(p.index);
+          }}
           onContextMenu={(e) => {
             e.preventDefault();
             if (loading) return;

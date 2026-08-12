@@ -32,6 +32,8 @@ interface Snapshot {
   activeInstanceId: string | null;
 }
 
+export type RendererUiState = "ready" | "unavailable" | "retrying";
+
 interface State {
   params: RenderParams;
   /** 0=master(RGB) 1=R 2=G 3=B */
@@ -73,6 +75,9 @@ interface State {
   inpaintError: string;
   inpaintAssets: InpaintSummary[];
   renderRevision: number;
+  rendererUiState: RendererUiState;
+  rendererError: string;
+  photoSelectionError: string;
   view: "home" | "editor";
   projectPath: string | null;
   projectName: string;
@@ -142,6 +147,10 @@ interface State {
   setInpaintError: (error: string) => void;
   setInpaintAssets: (assets: InpaintSummary[]) => void;
   bumpRenderRevision: () => void;
+  setRendererUnavailable: (error?: string) => void;
+  setRendererRetrying: () => void;
+  setRendererReady: () => void;
+  setPhotoSelectionError: (error: string) => void;
 
   undo: () => Promise<void>;
   redo: () => Promise<void>;
@@ -251,6 +260,9 @@ export const useStore = create<State>((set, get) => {
     inpaintError: "",
     inpaintAssets: [],
     renderRevision: 0,
+    rendererUiState: "ready",
+    rendererError: "",
+    photoSelectionError: "",
     view: "home",
     projectPath: null,
     projectName: "",
@@ -306,6 +318,7 @@ export const useStore = create<State>((set, get) => {
     setSource: (source) =>
       set({
         source,
+        photoSelectionError: source ? "" : get().photoSelectionError,
         inpaintStrokes: [],
         inpaintError: "",
         inpaintAssets: [],
@@ -431,6 +444,11 @@ export const useStore = create<State>((set, get) => {
     setInpaintError: (inpaintError) => set({ inpaintError }),
     setInpaintAssets: (inpaintAssets) => set({ inpaintAssets }),
     bumpRenderRevision: () => set((state) => ({ renderRevision: state.renderRevision + 1 })),
+    setRendererUnavailable: (rendererError = "") =>
+      set({ rendererUiState: "unavailable", rendererError }),
+    setRendererRetrying: () => set({ rendererUiState: "retrying", rendererError: "" }),
+    setRendererReady: () => set({ rendererUiState: "ready", rendererError: "" }),
+    setPhotoSelectionError: (photoSelectionError) => set({ photoSelectionError }),
 
     undo: () =>
       enqueueHistory(async () => {

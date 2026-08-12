@@ -2965,27 +2965,34 @@ fn explicit_retry_publishes_initial_source_metadata_contract() {
 
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
     let temp = std::env::temp_dir();
-    let wrapper = temp.join(format!(
-        "pm-worker-initial-source-retry-{}.sh",
-        std::process::id()
-    ));
-    let launch_count = temp.join(format!(
-        "pm-worker-initial-source-retry-{}.count",
-        std::process::id()
-    ));
+    // Unique path plus write-then-rename avoids ETXTBSY under parallel test invocations.
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let wrapper = temp.join(format!("pm-worker-initial-source-retry-{token}.sh"));
+    let launch_count = temp.join(format!("pm-worker-initial-source-retry-{token}.count"));
+    let wrapper_tmp = temp.join(format!("pm-worker-initial-source-retry-{token}.tmp"));
     let _ = std::fs::remove_file(&launch_count);
+    let _ = std::fs::remove_file(&wrapper);
+    let _ = std::fs::remove_file(&wrapper_tmp);
     let quoted_worker = worker.replace('\'', "'\\''");
     let quoted_count = launch_count.display().to_string().replace('\'', "'\\''");
     std::fs::write(
-        &wrapper,
+        &wrapper_tmp,
         format!(
             "#!/bin/sh\ncount=0\nif [ -r '{quoted_count}' ]; then count=$(cat '{quoted_count}'); fi\ncount=$((count + 1))\n(umask 077; printf '%s\\n' \"$count\" > '{quoted_count}')\nif [ \"$count\" -eq 2 ]; then exit 1; fi\nexec '{quoted_worker}' \"$@\"\n"
         ),
     )
     .unwrap();
-    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
+    let mut permissions = std::fs::metadata(&wrapper_tmp).unwrap().permissions();
     permissions.set_mode(0o700);
-    std::fs::set_permissions(&wrapper, permissions).unwrap();
+    std::fs::set_permissions(&wrapper_tmp, permissions).unwrap();
+    std::fs::rename(&wrapper_tmp, &wrapper).unwrap();
 
     let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
     let initial_pid = engine.worker_pid().unwrap();

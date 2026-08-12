@@ -31,8 +31,16 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const mainRef = useRef<HTMLElement>(null);
   const renderOnce = useRenderLoop(canvasRef);
-  const { openFiles, select, openProjectPath, createProject, backToHome, exportJpeg, removePhotoAt } =
-    useImageLoader(renderOnce);
+  const {
+    openFiles,
+    select,
+    openProjectPath,
+    createProject,
+    backToHome,
+    exportJpeg,
+    removePhotoAt,
+    retryCurrentRenderer,
+  } = useImageLoader(renderOnce);
   const { fps, frameMs, source, loading, panelWidth, panelOpen, view, projectName } = useStore();
   const togglePanel = useStore((s) => s.togglePanel);
   const resetParams = useStore((s) => s.resetParams);
@@ -54,6 +62,10 @@ export default function App() {
   const holdingOriginalRef = useRef(false);
   const originalCacheRef = useRef<Map<string, string>>(new Map());
   const renderRevision = useStore((s) => s.renderRevision);
+  const rendererUiState = useStore((s) => s.rendererUiState);
+  const rendererError = useStore((s) => s.rendererError);
+  const photoSelectionError = useStore((s) => s.photoSelectionError);
+  const currentPhotoBroken = useStore((s) => s.photos[s.currentIndex]?.broken === true);
 
   const showOriginal = async () => {
     if (holdingOriginalRef.current) return;
@@ -627,19 +639,32 @@ export default function App() {
               {originalPreview ? "原图（松开恢复）" : holdingOriginal ? "原图加载中…" : "按住看原图"}
             </button>
           ) : null}
+          {currentIndex >= 0 && rendererUiState !== "ready" ? (
+            <RendererUnavailableOverlay
+              retrying={rendererUiState === "retrying"}
+              error={rendererError}
+              onRetry={() => void retryCurrentRenderer()}
+            />
+          ) : null}
           {source ? null : (
             <div className="absolute inset-0 grid place-items-center">
               {currentIndex >= 0 ? (
                 <div className="text-center text-[var(--text-2)]">
                   <div className="mb-2 text-4xl">⚠</div>
-                  <div className="text-sm">该照片无法打开</div>
-                  <div className="mt-1 text-[11px]">文件已损坏或被移动 · 参数与历史仍保留在工程中</div>
+                  <div className="text-sm">
+                    {currentPhotoBroken ? "该照片无法打开" : "照片加载流程失败"}
+                  </div>
+                  <div className="mt-1 text-[11px]">
+                    {currentPhotoBroken
+                      ? "文件已损坏或被移动 · 参数与历史仍保留在工程中"
+                      : photoSelectionError || "请重新选择当前照片"}
+                  </div>
                 </div>
               ) : (
                 <div className="text-center text-[var(--text-2)]">
                   <div className="mb-2 text-4xl">◐</div>
                   <div className="text-sm">导入 RAW 或照片开始</div>
-                  <div className="mt-1 text-[11px]">LibRaw 解码 · wgpu 渲染 · 像素不走 JSON IPC</div>
+                  <div className="mt-1 text-[11px]">LibRaw 解码 · Halide 渲染 · 像素不走 JSON IPC</div>
                 </div>
               )}
             </div>
@@ -772,6 +797,52 @@ export default function App() {
       </div>
 
       <Filmstrip onSelect={select} onRemove={removePhotoAt} />
+    </div>
+  );
+}
+
+function RendererUnavailableOverlay({
+  retrying,
+  error,
+  onRetry,
+}: {
+  retrying: boolean;
+  error: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="absolute inset-0 z-30 grid place-items-center bg-white/70">
+      <div
+        className="w-[min(360px,calc(100%-32px))] border border-[var(--hairline)] bg-[var(--panel)] px-5 py-4 text-center shadow-xl"
+        role="alert"
+        aria-live="assertive"
+        aria-atomic="true"
+      >
+        <div
+          className="mx-auto mb-3 grid size-9 place-items-center rounded-full border border-red-200 bg-red-50 text-lg font-semibold text-red-700"
+          aria-hidden="true"
+        >
+          !
+        </div>
+        <h2 className="text-sm font-semibold text-[var(--text)]">渲染器不可用</h2>
+        <p className="mt-1 text-xs leading-5 text-[var(--text-2)]">
+          {retrying ? "正在重新启动渲染器并恢复当前照片…" : "当前照片与全部调整已保留。"}
+        </p>
+        {!retrying && error ? (
+          <p className="mt-1 text-xs leading-5 text-red-700">
+            {error}
+          </p>
+        ) : null}
+        <button
+          type="button"
+          onClick={onRetry}
+          disabled={retrying}
+          autoFocus
+          className="mt-4 h-10 min-w-32 rounded border border-[var(--accent)] bg-[var(--accent)] px-4 text-xs font-semibold text-white transition hover:brightness-95 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent)] disabled:cursor-wait disabled:opacity-65"
+        >
+          {retrying ? "正在重试…" : "重试渲染器"}
+        </button>
+      </div>
     </div>
   );
 }

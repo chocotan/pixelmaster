@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 import type { RefObject } from "react";
-import { renderFrame, setCurvePoints } from "../api/ipc";
+import { renderFrame, rendererStatus, setCurvePoints } from "../api/ipc";
 import { useStore } from "../store";
 import { computeHistogram } from "../components/Histogram";
 
@@ -68,10 +68,23 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
       }
       if (isCurrent()) {
         const elapsed = performance.now() - t0;
-        useStore.getState().setPerf(1000 / elapsed, elapsed);
+        const store = useStore.getState();
+        store.setPerf(1000 / elapsed, elapsed);
+        store.setRendererReady();
       }
     } catch (reason) {
-      if (isCurrent()) console.warn("render_frame failed", reason);
+      if (!isCurrent()) return;
+      console.warn("render_frame failed", reason);
+      try {
+        const status = await rendererStatus();
+        if (isCurrent() && status.state === "unavailable") {
+          useStore
+            .getState()
+            .setRendererUnavailable("渲染器进程已停止，当前照片与调整已保留。");
+        }
+      } catch (statusReason) {
+        if (isCurrent()) console.warn("renderer_status failed", statusReason);
+      }
     }
   }, [canvasRef]);
 
@@ -81,25 +94,35 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
     let running = false;
     let pendingGeneration: number | null = null;
     let cancelled = false;
-    const run = async () => {
-      if (cancelled || running) return;
-      running = true;
-      while (!cancelled && pendingGeneration !== null) {
-        const generation = pendingGeneration;
-        pendingGeneration = null;
-        if (generation === renderGeneration.current) await renderOnce(generation);
-      }
-      running = false;
-    };
-    const schedule = () => {
-      pendingGeneration = ++renderGeneration.current;
-      ++underlayGeneration.current;
-      if (queued || running) return;
+    const enqueue = () => {
+      if (queued || running || cancelled) return;
       queued = true;
       requestAnimationFrame(() => {
         queued = false;
         void run();
       });
+    };
+    const run = async () => {
+      if (cancelled || running) return;
+      running = true;
+      try {
+        while (!cancelled && pendingGeneration !== null) {
+          const generation = pendingGeneration;
+          pendingGeneration = null;
+          if (generation === renderGeneration.current) await renderOnce(generation);
+        }
+      } finally {
+        running = false;
+        // A request can arrive after the loop observes an empty queue but before
+        // running is cleared. Re-check here so an explicit renderer retry cannot
+        // lose the first recovery frame.
+        if (!cancelled && pendingGeneration !== null) enqueue();
+      }
+    };
+    const schedule = () => {
+      pendingGeneration = ++renderGeneration.current;
+      ++underlayGeneration.current;
+      enqueue();
     };
     requestRenderRef.current = schedule;
     const unsubscribe = useStore.subscribe((s, prev) => {

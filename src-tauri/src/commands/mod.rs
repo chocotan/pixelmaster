@@ -40,6 +40,21 @@ pub struct SourceInfo {
     pub mip_levels: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RendererStatus {
+    pub state: pm_engine::RendererState,
+}
+
+impl RendererStatus {
+    fn current(product: &pm_engine::ProductHalideEngine) -> Result<Self, String> {
+        product
+            .renderer_state()
+            .map(|state| Self { state })
+            .map_err(|error| format!("renderer state query failed: {error:#}"))
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SelectResult {
@@ -55,6 +70,98 @@ pub struct SelectResult {
     pub active_instance_id: Option<pm_domain::InstanceId>,
     /// AI 分析结果（无模型时 None）
     pub ai: Option<pm_ai::AIContext>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionFailureKind {
+    SourceFile,
+    RendererUnavailable,
+    SelectionRuntime,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionFailure {
+    pub index: usize,
+    pub kind: SelectionFailureKind,
+    pub message: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum SelectPhotoOutcome {
+    Selected { result: Box<SelectResult> },
+    Failed { failure: SelectionFailure },
+}
+
+#[derive(Debug)]
+struct SelectionError {
+    kind: SelectionFailureKind,
+    message: String,
+}
+
+impl SelectionError {
+    fn source_file(message: impl Into<String>) -> Self {
+        Self {
+            kind: SelectionFailureKind::SourceFile,
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for SelectionError {
+    fn from(message: String) -> Self {
+        Self {
+            kind: SelectionFailureKind::SelectionRuntime,
+            message,
+        }
+    }
+}
+
+impl From<&str> for SelectionError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+fn classify_selection_failure(
+    requested_index: usize,
+    error: SelectionError,
+    state: &AppState,
+) -> SelectionFailure {
+    let unavailable = state
+        .product
+        .renderer_state()
+        .is_ok_and(|renderer| renderer == pm_engine::RendererState::Unavailable);
+    let kind = if unavailable {
+        SelectionFailureKind::RendererUnavailable
+    } else {
+        error.kind
+    };
+    let index = if unavailable {
+        state
+            .library
+            .lock()
+            .unwrap()
+            .current
+            .unwrap_or(requested_index)
+    } else {
+        requested_index
+    };
+    SelectionFailure {
+        index,
+        kind,
+        message: error.message,
+    }
+}
+
+fn renderer_accepts_photo_selection(state: &AppState) -> bool {
+    match state.product.renderer_state() {
+        Ok(pm_engine::RendererState::Ready) => true,
+        Ok(pm_engine::RendererState::Starting) => state.product.source_identity().is_none(),
+        _ => false,
+    }
 }
 
 fn model_path(name: &str) -> Option<String> {
@@ -2305,16 +2412,22 @@ fn schedule_selection_analysis(
 }
 
 /// Decode and select a library photo; returns its stored params + curve.
-#[tauri::command]
-pub async fn select_photo(
+async fn select_photo_inner_locked(
     index: usize,
     state: State<'_, AppState>,
     app: AppHandle,
-) -> Result<SelectResult, String> {
-    let _selection_guard = state.selection_lock.lock().await;
+) -> Result<SelectResult, SelectionError> {
+    if !renderer_accepts_photo_selection(&state) {
+        return Err(SelectionError::from(
+            "renderer must recover before another photo can be selected",
+        ));
+    }
     let (library_path, params, curves, project_ai, active_instance_id, region_revision) = {
         let mut lib = state.library.lock().unwrap();
-        let entry = lib.entries.get(index).ok_or("no such photo")?;
+        let entry = lib
+            .entries
+            .get(index)
+            .ok_or_else(|| SelectionError::from("no such photo"))?;
         let result = (
             entry.path.clone(),
             entry.params,
@@ -2328,7 +2441,8 @@ pub async fn select_photo(
         lib.current = Some(index);
         result
     };
-    let absolute_path = absolute_photo_path_string(&library_path)?;
+    let absolute_path = absolute_photo_path_string(&library_path)
+        .map_err(SelectionError::source_file)?;
     *state.engine_source.lock().unwrap() = None;
     let cache_key = library_path.clone();
     let decode_path = absolute_path.clone();
@@ -2336,13 +2450,14 @@ pub async fn select_photo(
     let dependencies = state.region_dependencies.clone();
     let (img, fingerprint, persisted, proxy) = tauri::async_runtime::spawn_blocking(move || {
         let snapshot = snapshot_source(&decode_path, source_fingerprint_revisions())
-            .map_err(|error| format!("source snapshot failed: {error:#}"))?;
+            .map_err(|error| SelectionError::source_file(format!("source snapshot failed: {error:#}")))?;
         let before = snapshot.fingerprint.clone();
-        let image = pm_engine::decode_file(snapshot.path()).map_err(|error| error.to_string())?;
+        let image = pm_engine::decode_file(snapshot.path())
+            .map_err(|error| SelectionError::source_file(error.to_string()))?;
         let after = recompute_source_fingerprint(&decode_path, source_fingerprint_revisions())
-            .map_err(|error| format!("fingerprint recheck failed: {error:#}"))?;
+            .map_err(|error| SelectionError::source_file(format!("fingerprint recheck failed: {error:#}")))?;
         if before != after {
-            return Err("source changed while selecting photo".into());
+            return Err(SelectionError::source_file("source changed while selecting photo"));
         }
         let persisted = repository.load(&before, dependencies.as_ref());
         let proxy = if matches!(&persisted, RegionLoadOutcome::Hit(_)) {
@@ -2350,10 +2465,10 @@ pub async fn select_photo(
         } else {
             Some(analysis_proxy(&image).map_err(|error| format!("proxy failed: {error:#}"))?)
         };
-        Ok::<_, String>((image, before, persisted, proxy))
+        Ok::<_, SelectionError>((image, before, persisted, proxy))
     })
     .await
-    .map_err(|e| format!("decode task failed: {e}"))??;
+    .map_err(|error| SelectionError::from(format!("decode task failed: {error}")))??;
     let info = SourceInfo {
         width: img.width,
         height: img.height,
@@ -2551,6 +2666,55 @@ pub async fn select_photo(
     })
 }
 
+#[tauri::command]
+pub async fn select_photo(
+    index: usize,
+    expected_photo_path: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<SelectPhotoOutcome, String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    let actual = {
+        let library = state.library.lock().unwrap();
+        library.entries.get(index).map(|entry| entry.path.clone())
+    };
+    if actual.as_deref() != Some(expected_photo_path.as_str()) {
+        return Ok(SelectPhotoOutcome::Failed {
+            failure: SelectionFailure {
+                index,
+                kind: SelectionFailureKind::SelectionRuntime,
+                message: "photo identity changed before selection".into(),
+            },
+        });
+    }
+    if !renderer_accepts_photo_selection(&state) {
+        let unavailable = state
+            .product
+            .renderer_state()
+            .is_ok_and(|renderer| renderer == pm_engine::RendererState::Unavailable);
+        let retained_index = state.library.lock().unwrap().current.unwrap_or(index);
+        return Ok(SelectPhotoOutcome::Failed {
+            failure: SelectionFailure {
+                index: if unavailable { retained_index } else { index },
+                kind: if unavailable {
+                    SelectionFailureKind::RendererUnavailable
+                } else {
+                    SelectionFailureKind::SelectionRuntime
+                },
+                message: "renderer must recover before another photo can be selected".into(),
+            },
+        });
+    }
+    Ok(match select_photo_inner_locked(index, state.clone(), app).await {
+        Ok(result) => SelectPhotoOutcome::Selected {
+            result: Box::new(result),
+        },
+        Err(error) => SelectPhotoOutcome::Failed {
+            failure: classify_selection_failure(index, error, &state),
+        },
+    })
+}
+
 /// Embedded-preview / downscaled JPEG thumbnail (binary IPC, never JSON).
 #[tauri::command]
 pub async fn get_thumbnail(path: String) -> Result<tauri::ipc::Response, String> {
@@ -2712,12 +2876,17 @@ pub async fn render_frame(
         if height == 0 { 1080 } else { height },
     );
     let t_start = std::time::Instant::now();
+    if perf_logging_enabled() {
+        eprintln!("[perf] render_frame start {w}x{h} persist={persist_params}");
+    }
     update_warp(&state, &effective);
     let t_warp = t_start.elapsed();
-    let frame = state
-        .product
-        .render_rgba(w, h, &effective)
-        .map_err(|e| format!("halide render failed: {e:#}"))?;
+    let frame = state.product.render_rgba(w, h, &effective).map_err(|e| {
+        if perf_logging_enabled() {
+            eprintln!("[perf] render_frame error {w}x{h}: {e:#}");
+        }
+        format!("halide render failed: {e:#}")
+    })?;
     let t_render = t_start.elapsed();
     ensure_current_photo(&state, &photo_path)?;
     if persist_params {
@@ -2737,6 +2906,98 @@ pub async fn render_frame(
         );
     }
     Ok(tauri::ipc::Response::new(jpeg))
+}
+
+/// Return the renderer lifecycle without requiring the UI to parse error prose.
+#[tauri::command]
+pub fn renderer_status(state: State<'_, AppState>) -> Result<RendererStatus, String> {
+    RendererStatus::current(&state.product)
+}
+
+/// Explicitly restart and replay the retained product source after terminal renderer failure.
+#[tauri::command]
+pub async fn retry_renderer(
+    expected_index: usize,
+    expected_photo_path: String,
+    state: State<'_, AppState>,
+) -> Result<RendererStatus, String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    let identity_matches = {
+        let library = state.library.lock().unwrap();
+        library.current == Some(expected_index)
+            && library
+                .entries
+                .get(expected_index)
+                .is_some_and(|entry| entry.path == expected_photo_path)
+    };
+    if !identity_matches {
+        return Err("renderer retry photo identity changed before recovery".into());
+    }
+    state
+        .product
+        .explicit_retry_renderer()
+        .map_err(|error| format!("renderer retry failed: {error:#}"))?;
+    let status = RendererStatus::current(&state.product)?;
+    if status.state != pm_engine::RendererState::Ready {
+        return Err(format!(
+            "renderer retry completed in unexpected state {:?}",
+            status.state
+        ));
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod renderer_status_tests {
+    use super::{
+        RendererStatus, SelectPhotoOutcome, SelectionError, SelectionFailure,
+        SelectionFailureKind,
+    };
+    use pm_engine::RendererState;
+
+    #[test]
+    fn renderer_status_serializes_exact_kebab_case_lifecycle() {
+        let value = serde_json::to_value(RendererStatus {
+            state: RendererState::Unavailable,
+        })
+        .unwrap();
+        assert_eq!(value, serde_json::json!({ "state": "unavailable" }));
+    }
+
+    #[test]
+    fn selection_failure_serializes_as_tagged_typed_outcome() {
+        let value = serde_json::to_value(SelectPhotoOutcome::Failed {
+            failure: SelectionFailure {
+                index: 7,
+                kind: SelectionFailureKind::RendererUnavailable,
+                message: "retained".into(),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "status": "failed",
+                "failure": {
+                    "index": 7,
+                    "kind": "renderer-unavailable",
+                    "message": "retained"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn selection_error_preserves_source_file_vs_runtime_phase() {
+        assert_eq!(
+            SelectionError::source_file("decode").kind,
+            SelectionFailureKind::SourceFile
+        );
+        assert_eq!(
+            SelectionError::from("sidecar").kind,
+            SelectionFailureKind::SelectionRuntime
+        );
+    }
 }
 
 // ---------- project file (.pmp) ----------
@@ -3155,8 +3416,7 @@ pub fn save_project(
 pub struct LoadProjectResult {
     pub photos: Vec<PhotoMeta>,
     pub select: Option<SelectResult>,
-    /// index of the photo that failed to decode (project still opens)
-    pub failed_index: Option<usize>,
+    pub failure: Option<SelectionFailure>,
 }
 
 fn reset_project_runtime(state: &AppState) {
@@ -3191,9 +3451,9 @@ pub async fn load_project(
             curves: project_photo_curves(p),
         })
         .collect();
+    let _selection_guard = state.selection_lock.lock().await;
+    reset_project_runtime(&state);
     {
-        let _selection_guard = state.selection_lock.lock().await;
-        reset_project_runtime(&state);
         let mut lib = state.library.lock().unwrap();
         lib.entries = entries;
         lib.current = None;
@@ -3210,17 +3470,16 @@ pub async fn load_project(
             })
             .collect::<Vec<_>>()
     };
-    let mut failed_index = None;
+    let mut failure = None;
     let select = if photos.is_empty() {
         None
     } else {
         let idx = proj.current.min(photos.len() - 1);
-        match select_photo(idx, state.clone(), app.clone()).await {
+        match select_photo_inner_locked(idx, state.clone(), app.clone()).await {
             Ok(s) => Some(s),
-            Err(_) => {
-                // 图片损坏/丢失不阻塞工程打开：占位展示，仍可切换其他照片
+            Err(error) => {
                 state.library.lock().unwrap().current = Some(idx);
-                failed_index = Some(idx);
+                failure = Some(classify_selection_failure(idx, error, &state));
                 None
             }
         }
@@ -3228,7 +3487,7 @@ pub async fn load_project(
     Ok(LoadProjectResult {
         photos,
         select,
-        failed_index,
+        failure,
     })
 }
 
@@ -3344,8 +3603,8 @@ pub async fn remove_photo(
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<LoadProjectResult, String> {
+    let _selection_guard = state.selection_lock.lock().await;
     {
-        let _selection_guard = state.selection_lock.lock().await;
         let matches_expected_photo = state
             .library
             .lock()
@@ -3373,16 +3632,16 @@ pub async fn remove_photo(
             })
             .collect::<Vec<_>>()
     };
-    let mut failed_index = None;
+    let mut failure = None;
     let select = if photos.is_empty() {
         None
     } else {
         let idx = index.min(photos.len() - 1);
-        match select_photo(idx, state.clone(), app.clone()).await {
+        match select_photo_inner_locked(idx, state.clone(), app.clone()).await {
             Ok(s) => Some(s),
-            Err(_) => {
+            Err(error) => {
                 state.library.lock().unwrap().current = Some(idx);
-                failed_index = Some(idx);
+                failure = Some(classify_selection_failure(idx, error, &state));
                 None
             }
         }
@@ -3390,7 +3649,7 @@ pub async fn remove_photo(
     Ok(LoadProjectResult {
         photos,
         select,
-        failed_index,
+        failure,
     })
 }
 

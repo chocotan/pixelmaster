@@ -5,6 +5,8 @@ import {
   confirmRegionAnalysisEvent,
   removePhoto,
   getThumbnail,
+  rendererStatus,
+  retryRenderer,
   IMAGE_FILTERS,
   importFiles,
   loadProject,
@@ -21,7 +23,13 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { listen } from "@tauri-apps/api/event";
 import { expandPaths } from "../api/ipc";
 import { useStore } from "../store";
-import type { AIContext, PhotoMeta } from "../types";
+import type {
+  AIContext,
+  PhotoMeta,
+  SelectionFailure,
+  SelectPhotoOutcome,
+  SelectResult,
+} from "../types";
 
 interface AnalysisCompletedPayload {
   index: number;
@@ -35,8 +43,11 @@ function flushProject(path: string) {
   const state = useStore.getState();
   const hasLoadedSource = state.source !== null && state.currentIndex >= 0;
   const currentIndex = hasLoadedSource ? state.currentIndex : null;
-  const photoPath = currentIndex === null ? null : (state.photos[currentIndex]?.path ?? null);
-  const params = hasLoadedSource ? { ...state.params, zoom: 1, panX: 0, panY: 0 } : null;
+  const photoPath =
+    currentIndex === null ? null : (state.photos[currentIndex]?.path ?? null);
+  const params = hasLoadedSource
+    ? { ...state.params, zoom: 1, panX: 0, panY: 0 }
+    : null;
   const curves = hasLoadedSource ? state.curves : null;
   return saveProject(
     path,
@@ -54,11 +65,14 @@ export function useImageLoader(afterLoad: () => void) {
   const projectOperation = useRef<Promise<void>>(Promise.resolve());
   const pendingAnalysis = useRef<AnalysisCompletedPayload | null>(null);
   const selectedSourceKey = useRef<string | null>(null);
-  const enqueueProjectOperation = useCallback((operation: () => Promise<void>) => {
-    const queued = projectOperation.current.then(operation);
-    projectOperation.current = queued.catch(() => {});
-    return queued;
-  }, []);
+  const enqueueProjectOperation = useCallback(
+    (operation: () => Promise<void>) => {
+      const queued = projectOperation.current.then(operation);
+      projectOperation.current = queued.catch(() => {});
+      return queued;
+    },
+    [],
+  );
   const consumePendingAnalysis = useCallback(async () => {
     const payload = pendingAnalysis.current;
     if (!payload) return;
@@ -99,7 +113,9 @@ export function useImageLoader(afterLoad: () => void) {
   const fetchThumb = useCallback((index: number, path: string) => {
     getThumbnail(path)
       .then((buf) => {
-        const url = URL.createObjectURL(new Blob([buf], { type: "image/jpeg" }));
+        const url = URL.createObjectURL(
+          new Blob([buf], { type: "image/jpeg" }),
+        );
         const state = useStore.getState();
         if (state.photos[index]?.path !== path) {
           URL.revokeObjectURL(url);
@@ -110,42 +126,99 @@ export function useImageLoader(afterLoad: () => void) {
       .catch(() => {});
   }, []);
 
+  const publishSelection = useCallback(
+    (result: SelectResult) => {
+      const state = useStore.getState();
+      selectedSourceKey.current = result.sourceKey;
+      state.setCurrentIndex(result.index);
+      state.setSource(result.info);
+      state.loadPhotoState(result.params, result.curves);
+      state.setRegionRevision(result.regionRevision);
+      state.loadAIState(result.ai, result.activeInstanceId, result.params.activeFace);
+      state.setPerf(0, 0);
+      afterLoad();
+      void consumePendingAnalysis();
+    },
+    [afterLoad, consumePendingAnalysis],
+  );
+
+  const publishSelectionFailure = useCallback(
+    (failure: SelectionFailure): "unavailable" | "source-file" | "selection-runtime" => {
+      const state = useStore.getState();
+      selectedSourceKey.current = null;
+      pendingAnalysis.current = null;
+      state.setCurrentIndex(failure.index);
+      state.setSource(null);
+      state.setRegionRevision(0);
+      state.loadAIState(null, null, -1);
+      if (failure.kind === "renderer-unavailable") {
+        state.setPhotoSelectionError("");
+        state.setRendererUnavailable("渲染器进程已停止，当前照片与调整已保留。");
+        return "unavailable";
+      }
+      state.setRendererReady();
+      if (failure.kind === "source-file") {
+        state.setPhotoSelectionError("");
+        state.markBroken(failure.index);
+      } else {
+        state.setPhotoSelectionError(failure.message || "照片加载流程失败，请重试。");
+      }
+      console.warn("photo selection failed", failure.message);
+      return failure.kind;
+    },
+    [],
+  );
+
   const select = useCallback(
-    async (index: number) => {
+    async (index: number, recoveringRenderer = false) => {
+      const rendererState = useStore.getState().rendererUiState;
+      if (!recoveringRenderer && rendererState !== "ready") return;
       const request = ++selectRequest.current;
       pendingAnalysis.current = null;
       selectedSourceKey.current = null;
       useStore.getState().setLoading(true);
       await enqueueProjectOperation(async () => {
-        const st = useStore.getState();
         try {
           if (request !== selectRequest.current) return;
+          if (!recoveringRenderer && useStore.getState().rendererUiState !== "ready") return;
           const currentProjectPath = useStore.getState().projectPath;
           if (currentProjectPath) {
             await flushProject(currentProjectPath);
             if (request !== selectRequest.current) return;
+            if (!recoveringRenderer && useStore.getState().rendererUiState !== "ready") return;
           }
-          const r = await selectPhoto(index);
-          selectedSourceKey.current = r.sourceKey;
-          st.setCurrentIndex(index);
-          st.setSource(r.info);
-          st.loadPhotoState(r.params, r.curves);
-          st.setRegionRevision(r.regionRevision);
-          // 后端 select 原子恢复：ai + 稳定 target + legacy index
-          st.loadAIState(r.ai, r.activeInstanceId, r.params.activeFace);
-          st.setPerf(0, 0);
-          afterLoad();
-          void consumePendingAnalysis();
-        } catch {
+          const expectedPhotoPath = useStore.getState().photos[index]?.path;
+          if (!expectedPhotoPath) return;
+          const outcome: SelectPhotoOutcome = await selectPhoto(index, expectedPhotoPath);
           if (request !== selectRequest.current) return;
-          selectedSourceKey.current = null;
-          pendingAnalysis.current = null;
-          // 图片损坏/丢失：仍进入选中态，主视图与胶片带显示占位；清空 target
-          st.setCurrentIndex(index);
-          st.setSource(null);
-          st.setRegionRevision(0);
-          st.loadAIState(null, null, -1);
-          st.markBroken(index);
+          if (outcome.status === "selected") {
+            publishSelection(outcome.result);
+          } else {
+            publishSelectionFailure(outcome.failure);
+          }
+        } catch (reason) {
+          if (request !== selectRequest.current) return;
+          console.warn("select_photo command failed", reason);
+          try {
+            const status = await rendererStatus();
+            if (request !== selectRequest.current) return;
+            if (status.state === "unavailable") {
+              const retainedIndex = useStore.getState().currentIndex;
+              publishSelectionFailure({
+                index: retainedIndex >= 0 ? retainedIndex : index,
+                kind: "renderer-unavailable",
+                message: String(reason),
+              });
+              return;
+            }
+          } catch (statusReason) {
+            console.warn("renderer_status failed after selection transport error", statusReason);
+          }
+          publishSelectionFailure({
+            index,
+            kind: "selection-runtime",
+            message: String(reason),
+          });
         } finally {
           if (request === selectRequest.current) {
             useStore.getState().setLoading(false);
@@ -153,11 +226,12 @@ export function useImageLoader(afterLoad: () => void) {
         }
       });
     },
-    [afterLoad, consumePendingAnalysis, enqueueProjectOperation],
+    [enqueueProjectOperation, publishSelection, publishSelectionFailure],
   );
 
   const importPaths = useCallback(
     async (paths: string[]) => {
+      if (useStore.getState().rendererUiState !== "ready") return;
       if (!paths.length) return;
       const request = ++selectRequest.current;
       pendingAnalysis.current = null;
@@ -166,7 +240,12 @@ export function useImageLoader(afterLoad: () => void) {
       let metas: PhotoMeta[] = [];
       try {
         await enqueueProjectOperation(async () => {
-          if (request !== selectRequest.current) return;
+          if (
+            request !== selectRequest.current ||
+            useStore.getState().rendererUiState !== "ready"
+          ) {
+            return;
+          }
           metas = await importFiles(paths);
           if (request !== selectRequest.current) return;
           useStore.getState().addPhotos(metas);
@@ -175,7 +254,8 @@ export function useImageLoader(afterLoad: () => void) {
         if (request !== selectRequest.current || !metas.length) return;
         await select(metas[metas.length - 1].index);
       } finally {
-        if (request === selectRequest.current) useStore.getState().setLoading(false);
+        if (request === selectRequest.current)
+          useStore.getState().setLoading(false);
       }
     },
     [enqueueProjectOperation, fetchThumb, select],
@@ -188,17 +268,28 @@ export function useImageLoader(afterLoad: () => void) {
 
   const openProjectPath = useCallback(
     async (path: string) => {
+      if (useStore.getState().rendererUiState !== "ready") return;
       const request = ++selectRequest.current;
       pendingAnalysis.current = null;
       selectedSourceKey.current = null;
       useStore.getState().setLoading(true);
       await enqueueProjectOperation(async () => {
         try {
-          if (request !== selectRequest.current) return;
+          if (
+            request !== selectRequest.current ||
+            useStore.getState().rendererUiState !== "ready"
+          ) {
+            return;
+          }
           const currentProjectPath = useStore.getState().projectPath;
           if (currentProjectPath) {
             await flushProject(currentProjectPath);
-            if (request !== selectRequest.current) return;
+            if (
+              request !== selectRequest.current ||
+              useStore.getState().rendererUiState !== "ready"
+            ) {
+              return;
+            }
           }
           const r = await loadProject(path);
           const st = useStore.getState();
@@ -213,20 +304,9 @@ export function useImageLoader(afterLoad: () => void) {
           st.setProject(path, name);
           st.setView("editor");
           if (r.select) {
-            selectedSourceKey.current = r.select.sourceKey;
-            st.setCurrentIndex(r.select.index);
-            st.setSource(r.select.info);
-            st.loadPhotoState(r.select.params, r.select.curves);
-            st.setRegionRevision(r.select.regionRevision);
-            st.loadAIState(r.select.ai, r.select.activeInstanceId, r.select.params.activeFace);
-            afterLoad();
-            void consumePendingAnalysis();
-          } else if (r.failedIndex !== null) {
-            st.setCurrentIndex(r.failedIndex);
-            st.setSource(null);
-            st.setRegionRevision(0);
-            st.loadAIState(null, null, -1);
-            st.markBroken(r.failedIndex);
+            publishSelection(r.select);
+          } else if (r.failure) {
+            publishSelectionFailure(r.failure);
           } else {
             st.setCurrentIndex(-1);
             st.setSource(null);
@@ -236,26 +316,38 @@ export function useImageLoader(afterLoad: () => void) {
         } catch (e) {
           if (request === selectRequest.current) alert(`打开工程失败: ${e}`);
         } finally {
-          if (request === selectRequest.current) useStore.getState().setLoading(false);
+          if (request === selectRequest.current)
+            useStore.getState().setLoading(false);
         }
       });
     },
-    [afterLoad, consumePendingAnalysis, enqueueProjectOperation, fetchThumb],
+    [enqueueProjectOperation, fetchThumb, publishSelection, publishSelectionFailure],
   );
 
   const createProject = useCallback(
     async (name: string) => {
+      if (useStore.getState().rendererUiState !== "ready") return;
       const request = ++selectRequest.current;
       pendingAnalysis.current = null;
       selectedSourceKey.current = null;
       useStore.getState().setLoading(true);
       await enqueueProjectOperation(async () => {
         try {
-          if (request !== selectRequest.current) return;
+          if (
+            request !== selectRequest.current ||
+            useStore.getState().rendererUiState !== "ready"
+          ) {
+            return;
+          }
           const currentProjectPath = useStore.getState().projectPath;
           if (currentProjectPath) {
             await flushProject(currentProjectPath);
-            if (request !== selectRequest.current) return;
+            if (
+              request !== selectRequest.current ||
+              useStore.getState().rendererUiState !== "ready"
+            ) {
+              return;
+            }
           }
           const path = await newProject(name);
           const st = useStore.getState();
@@ -267,7 +359,8 @@ export function useImageLoader(afterLoad: () => void) {
           st.setProject(path, name);
           st.setView("editor");
         } finally {
-          if (request === selectRequest.current) useStore.getState().setLoading(false);
+          if (request === selectRequest.current)
+            useStore.getState().setLoading(false);
         }
       });
     },
@@ -275,24 +368,37 @@ export function useImageLoader(afterLoad: () => void) {
   );
 
   const backToHome = useCallback(async () => {
+    if (useStore.getState().rendererUiState !== "ready") return;
     const request = ++selectRequest.current;
     pendingAnalysis.current = null;
     selectedSourceKey.current = null;
     useStore.getState().setLoading(true);
     try {
       await enqueueProjectOperation(async () => {
-        if (request !== selectRequest.current) return;
+        if (
+          request !== selectRequest.current ||
+          useStore.getState().rendererUiState !== "ready"
+        ) {
+          return;
+        }
         try {
           const currentProjectPath = useStore.getState().projectPath;
           if (currentProjectPath) await flushProject(currentProjectPath);
-          if (request !== selectRequest.current) return;
+          if (
+            request !== selectRequest.current ||
+            useStore.getState().rendererUiState !== "ready"
+          ) {
+            return;
+          }
           pendingAnalysis.current = null;
           selectedSourceKey.current = null;
           useStore.getState().setView("home");
         } catch (error) {
-          if (request === selectRequest.current) alert(`保存工程失败: ${error}`);
+          if (request === selectRequest.current)
+            alert(`保存工程失败: ${error}`);
         } finally {
-          if (request === selectRequest.current) useStore.getState().setLoading(false);
+          if (request === selectRequest.current)
+            useStore.getState().setLoading(false);
         }
       });
     } catch {
@@ -303,6 +409,7 @@ export function useImageLoader(afterLoad: () => void) {
   /** remove photo from project; backend returns refreshed list + selection */
   const removePhotoAt = useCallback(
     async (index: number) => {
+      if (useStore.getState().rendererUiState !== "ready") return;
       const expectedPhotoPath = useStore.getState().photos[index]?.path;
       if (!expectedPhotoPath) return;
       const request = ++selectRequest.current;
@@ -311,31 +418,30 @@ export function useImageLoader(afterLoad: () => void) {
       useStore.getState().setLoading(true);
       await enqueueProjectOperation(async () => {
         try {
-          if (request !== selectRequest.current) return;
+          if (
+            request !== selectRequest.current ||
+            useStore.getState().rendererUiState !== "ready"
+          ) {
+            return;
+          }
           const currentProjectPath = useStore.getState().projectPath;
           if (currentProjectPath) {
             await flushProject(currentProjectPath);
-            if (request !== selectRequest.current) return;
+            if (
+              request !== selectRequest.current ||
+              useStore.getState().rendererUiState !== "ready"
+            ) {
+              return;
+            }
           }
           const r = await removePhoto(index, expectedPhotoPath);
           const st = useStore.getState();
           st.setPhotos(r.photos.map((m) => ({ ...m })));
           for (const m of r.photos) fetchThumb(m.index, m.path);
           if (r.select) {
-            selectedSourceKey.current = r.select.sourceKey;
-            st.setCurrentIndex(r.select.index);
-            st.setSource(r.select.info);
-            st.loadPhotoState(r.select.params, r.select.curves);
-            st.setRegionRevision(r.select.regionRevision);
-            st.loadAIState(r.select.ai, r.select.activeInstanceId, r.select.params.activeFace);
-            afterLoad();
-            void consumePendingAnalysis();
-          } else if (r.failedIndex !== null) {
-            st.setCurrentIndex(r.failedIndex);
-            st.setSource(null);
-            st.setRegionRevision(0);
-            st.loadAIState(null, null, -1);
-            st.markBroken(r.failedIndex);
+            publishSelection(r.select);
+          } else if (r.failure) {
+            publishSelectionFailure(r.failure);
           } else {
             st.setCurrentIndex(-1);
             st.setSource(null);
@@ -343,12 +449,65 @@ export function useImageLoader(afterLoad: () => void) {
             st.loadAIState(null, null, -1);
           }
         } finally {
-          if (request === selectRequest.current) useStore.getState().setLoading(false);
+          if (request === selectRequest.current)
+            useStore.getState().setLoading(false);
         }
       });
     },
-    [afterLoad, consumePendingAnalysis, enqueueProjectOperation, fetchThumb],
+    [enqueueProjectOperation, fetchThumb, publishSelection, publishSelectionFailure],
   );
+
+  const retryCurrentRenderer = useCallback(async () => {
+    const initial = useStore.getState();
+    if (initial.rendererUiState !== "unavailable") return;
+    const index = initial.currentIndex;
+    const expectedPhotoPath = initial.photos[index]?.path;
+    if (index < 0 || !expectedPhotoPath) return;
+    const request = ++selectRequest.current;
+    pendingAnalysis.current = null;
+    selectedSourceKey.current = null;
+    initial.setRendererRetrying();
+    initial.setLoading(true);
+    await enqueueProjectOperation(async () => {
+      try {
+        const stillExpected = () => {
+          const state = useStore.getState();
+          return (
+            request === selectRequest.current &&
+            state.currentIndex === index &&
+            state.photos[index]?.path === expectedPhotoPath
+          );
+        };
+        if (!stillExpected()) return;
+        const status = await retryRenderer(index, expectedPhotoPath);
+        if (!stillExpected()) return;
+        if (status.state !== "ready") {
+          throw new Error(`unexpected renderer state: ${status.state}`);
+        }
+        const current = useStore.getState();
+        if (current.source === null) {
+          const outcome: SelectPhotoOutcome = await selectPhoto(index, expectedPhotoPath);
+          if (!stillExpected()) return;
+          if (outcome.status === "selected") {
+            if (outcome.result.index !== index) throw new Error("recovery selected another photo");
+            publishSelection(outcome.result);
+          } else {
+            publishSelectionFailure(outcome.failure);
+          }
+        } else {
+          current.bumpRenderRevision();
+        }
+      } catch (reason) {
+        if (request !== selectRequest.current) return;
+        console.warn("retry_renderer failed", reason);
+        useStore
+          .getState()
+          .setRendererUnavailable("渲染器仍无法启动。请检查显卡驱动后再次重试。");
+      } finally {
+        if (request === selectRequest.current) useStore.getState().setLoading(false);
+      }
+    });
+  }, [enqueueProjectOperation, publishSelection, publishSelectionFailure]);
 
   const exportJpeg = useCallback(async () => {
     const st = useStore.getState();
@@ -379,15 +538,20 @@ export function useImageLoader(afterLoad: () => void) {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<AnalysisCompletedPayload>("region-analysis-completed", (event) => {
-      pendingAnalysis.current = event.payload;
-      void consumePendingAnalysis();
-    })
+    void listen<AnalysisCompletedPayload>(
+      "region-analysis-completed",
+      (event) => {
+        pendingAnalysis.current = event.payload;
+        void consumePendingAnalysis();
+      },
+    )
       .then((cleanup) => {
         if (disposed) cleanup();
         else unlisten = cleanup;
       })
-      .catch((error) => console.error("region analysis listener failed", error));
+      .catch((error) =>
+        console.error("region analysis listener failed", error),
+      );
     return () => {
       disposed = true;
       unlisten?.();
@@ -458,13 +622,17 @@ export function useImageLoader(afterLoad: () => void) {
         await importPaths(files);
         return;
       }
-      const el = document.elementFromPoint(x, y)?.closest("[data-project-path]");
+      const el = document
+        .elementFromPoint(x, y)
+        ?.closest("[data-project-path]");
       const target = el?.getAttribute("data-project-path");
       if (target) {
         await openProjectPath(target);
         await importPaths(files);
       } else {
-        const base = (rawPaths[0] ?? "未命名").split("/").filter(Boolean).pop() ?? "未命名";
+        const base =
+          (rawPaths[0] ?? "未命名").split("/").filter(Boolean).pop() ??
+          "未命名";
         const name = base.replace(/\.[^.]+$/, "") || "未命名";
         await createProject(name);
         await importPaths(files);
@@ -479,10 +647,14 @@ export function useImageLoader(afterLoad: () => void) {
       .onDragDropEvent((ev) => {
         const p = ev.payload;
         if (p.type === "drop") {
-          window.dispatchEvent(new CustomEvent("pm-drag", { detail: { active: false } }));
+          window.dispatchEvent(
+            new CustomEvent("pm-drag", { detail: { active: false } }),
+          );
           handleDrop(p.paths, p.position.x, p.position.y);
         } else if (p.type === "leave") {
-          window.dispatchEvent(new CustomEvent("pm-drag", { detail: { active: false } }));
+          window.dispatchEvent(
+            new CustomEvent("pm-drag", { detail: { active: false } }),
+          );
         } else {
           window.dispatchEvent(
             new CustomEvent("pm-drag", {
@@ -562,5 +734,14 @@ export function useImageLoader(afterLoad: () => void) {
     });
   }, [importPaths, openProjectPath]);
 
-  return { openFiles, select, openProjectPath, createProject, backToHome, exportJpeg, removePhotoAt };
+  return {
+    openFiles,
+    select,
+    openProjectPath,
+    createProject,
+    backToHome,
+    exportJpeg,
+    removePhotoAt,
+    retryCurrentRenderer,
+  };
 }

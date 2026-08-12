@@ -8,14 +8,16 @@ import type {
   PhotoMeta,
   ProjectSummary,
   RenderParams,
-  SelectResult,
+  RendererStatus,
+  SelectPhotoOutcome,
 } from "../types";
 
 /** Typed wrappers over Tauri commands — the only place invoke() is called. */
 
 export const importFiles = (paths: string[]) => invoke<PhotoMeta[]>("import_files", { paths });
 
-export const selectPhoto = (index: number) => invoke<SelectResult>("select_photo", { index });
+export const selectPhoto = (index: number, expectedPhotoPath: string) =>
+  invoke<SelectPhotoOutcome>("select_photo", { index, expectedPhotoPath });
 
 /** JPEG bytes -> caller wraps in a Blob/objectURL (binary IPC, never JSON). */
 export const getThumbnail = (path: string) => invoke<ArrayBuffer>("get_thumbnail", { path });
@@ -36,6 +38,11 @@ export const renderFrame = (
     persistParams,
     activeInstanceId,
   });
+
+export const rendererStatus = () => invoke<RendererStatus>("renderer_status");
+
+export const retryRenderer = (expectedIndex: number, expectedPhotoPath: string) =>
+  invoke<RendererStatus>("retry_renderer", { expectedIndex, expectedPhotoPath });
 
 export const setCurvePoints = (channel: number, points: CurvePoints, photoPath: string) =>
   invoke("set_curve_points", { channel, points, photoPath });

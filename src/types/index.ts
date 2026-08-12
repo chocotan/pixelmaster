@@ -1,3 +1,14 @@
+export type RendererProcessState =
+  | "starting"
+  | "ready"
+  | "rendering"
+  | "restarting"
+  | "unavailable";
+
+export interface RendererStatus {
+  state: RendererProcessState;
+}
+
 /** Shared IPC <-> engine types (must mirror pm_engine structs, camelCase). */
 
 export interface ExifInfo {
@@ -351,6 +362,18 @@ export interface SelectResult {
   ai: AIContext | null;
 }
 
+export type SelectionFailureKind = "source-file" | "renderer-unavailable" | "selection-runtime";
+
+export interface SelectionFailure {
+  index: number;
+  kind: SelectionFailureKind;
+  message: string;
+}
+
+export type SelectPhotoOutcome =
+  | { status: "selected"; result: SelectResult }
+  | { status: "failed"; failure: SelectionFailure };
+
 /** Mirrors delete_face DeleteFaceResult (serde camelCase). */
 export interface DeleteFaceResult {
   revision: number;
@@ -361,7 +384,7 @@ export interface DeleteFaceResult {
 export interface LoadProjectResult {
   photos: PhotoMeta[];
   select: SelectResult | null;
-  failedIndex: number | null;
+  failure: SelectionFailure | null;
 }
 
 export interface ProjectSummary {

@@ -154,6 +154,7 @@ printf '%s\n' \
   "client_binary_sha256=$client_digest" \
   'evidence_directory_mode=0700' \
   'evidence_file_mode=0600' \
+  "head_commit=$(git -C "$ROOT" rev-parse HEAD)" \
   "linked_archive_sha256=$linked_archive_digest" \
   "protocol_source_set_sha256=$source_digest" \
   "report_sha256=$report_digest" \
