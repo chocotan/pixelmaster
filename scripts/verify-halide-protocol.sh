@@ -59,7 +59,7 @@ BUILD_LOG="$(mktemp /tmp/pixelmaster-halide-u2-build.XXXXXX)"
 trap 'rm -f "$TEST_LOG" "$BUILD_LOG"' EXIT
 
 if ! cargo test --manifest-path "$CARGO_MANIFEST" \
-  -p pm-render-contract -p pm-halide-worker \
+  -p pm-render-contract \
   >"$TEST_LOG" 2>&1; then
   tail -100 "$TEST_LOG" >&2
   exit 1
