@@ -6,7 +6,7 @@
 //! Pipeline: open_file -> set params (fixed daylight WB, camera matrix,
 //! 16-bit linear sRGB, AHD, no auto-bright) -> unpack -> dcraw_process -> make_mem_image.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use std::ffi::CString;
 use std::path::Path;
 

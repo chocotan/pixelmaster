@@ -10,10 +10,7 @@ use tonecheck_provenance::{HalideProvenance, PerformanceMeasurement, PinnedInput
 
 use anyhow::{Context, Result};
 use image::{imageops, Rgba, RgbaImage};
-use pm_engine::{
-    decode_file_with_route, AdjustParams, CurvePreset, Engine, HalideEngine,
-    HalideParameterSnapshot,
-};
+use pm_engine::{decode_file_with_route, AdjustParams, HalideEngine, HalideParameterSnapshot};
 use pm_render_contract::{
     build_inpaint_bundle, ElementType, InpaintBundlePatch, MappingDescriptor, MappingRole,
     RenderExtent, RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions,
@@ -381,21 +378,6 @@ fn presets() -> Vec<Preset> {
     result
 }
 
-fn apply_curve(engine: &Engine, setup: CurveSetup) {
-    for channel in 0..4 {
-        engine.set_curve_points(channel, &[(0.0, 0.0), (1.0, 1.0)]);
-    }
-    match setup {
-        CurveSetup::Linear => {}
-        CurveSetup::SCurve => engine.set_curve(CurvePreset::SCurve),
-        CurveSetup::Fade => engine.set_curve(CurvePreset::Fade),
-        CurveSetup::RgbSplit => {
-            engine.set_curve_points(1, &[(0.0, 0.0), (0.45, 0.36), (1.0, 1.0)]);
-            engine.set_curve_points(3, &[(0.0, 0.04), (0.55, 0.64), (1.0, 0.98)]);
-        }
-    }
-}
-
 fn ellipse_mask(width: u32, height: u32) -> Vec<u8> {
     let mut mask = vec![0u8; (width * height) as usize];
     for y in 0..height {
@@ -426,49 +408,31 @@ fn halide_measured_sequence_index(sample_index: usize) -> usize {
     HALIDE_WARMUP_COUNT + sample_index
 }
 
-enum SweepRenderer {
-    Wgpu(Engine),
-    Halide {
-        engine: HalideEngine,
-        source_id: u64,
-        source_revision: u64,
-        local_descriptor: MappingDescriptor,
-        face_descriptor: MappingDescriptor,
-        inpaint_descriptor: MappingDescriptor,
-        export_schedule: bool,
-    },
+struct SweepRenderer {
+    engine: HalideEngine,
+    source_id: u64,
+    source_revision: u64,
+    local_descriptor: MappingDescriptor,
+    face_descriptor: MappingDescriptor,
+    inpaint_descriptor: MappingDescriptor,
+    export_schedule: bool,
 }
 
 impl SweepRenderer {
     fn schedule_name(&self) -> &'static str {
-        match self {
-            Self::Wgpu(_) => "wgpu",
-            Self::Halide {
-                export_schedule: true,
-                ..
-            } => "halide-export",
-            Self::Halide {
-                export_schedule: false,
-                ..
-            } => "halide-preview",
+        if self.export_schedule {
+            "halide-export"
+        } else {
+            "halide-preview"
         }
     }
 
     fn uses_halide_export_schedule(&self) -> bool {
-        matches!(
-            self,
-            Self::Halide {
-                export_schedule: true,
-                ..
-            }
-        )
+        self.export_schedule
     }
 
     fn halide_worker_pid(&self) -> Result<u32> {
-        match self {
-            Self::Halide { engine, .. } => engine.worker_pid(),
-            Self::Wgpu(_) => anyhow::bail!("wgpu sweep does not have a Halide worker process"),
-        }
+        self.engine.worker_pid()
     }
 
     fn warm_up(
@@ -479,10 +443,6 @@ impl SweepRenderer {
         height: u32,
         local_mask: &[u8],
     ) -> Result<f32> {
-        anyhow::ensure!(
-            matches!(self, Self::Halide { .. }),
-            "only the Halide sweep has an explicit warm-up phase"
-        );
         Ok(self
             .render_sequence(warmup_index, preset, width, height, local_mask, false)?
             .gpu_ms)
@@ -496,11 +456,7 @@ impl SweepRenderer {
         height: u32,
         local_mask: &[u8],
     ) -> Result<SweepFrame> {
-        let sequence_index = if matches!(self, Self::Halide { .. }) {
-            halide_measured_sequence_index(sample_index)
-        } else {
-            sample_index
-        };
+        let sequence_index = halide_measured_sequence_index(sample_index);
         self.render_sequence(sequence_index, preset, width, height, local_mask, true)
     }
 
@@ -510,114 +466,94 @@ impl SweepRenderer {
         preset: &Preset,
         width: u32,
         height: u32,
-        local_mask: &[u8],
+        _local_mask: &[u8],
         capture_pixels: bool,
     ) -> Result<SweepFrame> {
-        match self {
-            Self::Wgpu(engine) => {
-                apply_curve(engine, preset.curve);
-                if preset.local_mask {
-                    engine.set_body_mask(width, height, local_mask);
-                } else {
-                    engine.set_body_mask(1, 1, &[0]);
-                }
-                let frame = engine.render_rgba(width, height, &preset.params)?;
-                Ok(SweepFrame {
-                    width: frame.width,
-                    height: frame.height,
-                    rgba: frame.rgba,
-                    gpu_ms: frame.gpu_ms as f32,
-                    mip: frame.mip,
-                })
-            }
-            Self::Halide {
-                engine,
-                source_id,
-                source_revision,
-                local_descriptor,
-                face_descriptor,
-                inpaint_descriptor,
-                export_schedule,
-            } => {
-                let curve_revision = 10 + sequence_index as u64;
-                let curve_values = curve_lut(preset.curve, 256);
-                let curve_bytes = curve_values
-                    .iter()
-                    .flat_map(|value| value.to_le_bytes())
-                    .collect::<Vec<_>>();
-                let curve_descriptor = MappingDescriptor::tight(
-                    MappingRole::Sidecar,
-                    ElementType::F32,
-                    256,
-                    1,
-                    4,
-                    *source_id,
-                    curve_revision,
-                )?;
-                let curve = SealedMemfd::create(
-                    "pm-halide-tonecheck-curve",
-                    curve_descriptor,
-                    &curve_bytes,
-                )?;
-                engine.load_sidecar(SidecarKind::Curve, curve, *source_revision)?;
-                let snapshot = RevisionSnapshot {
-                    source_id: *source_id,
-                    source_revision: *source_revision,
-                    source_analysis_revision: 1,
-                    ai_revision: inpaint_descriptor.revision,
-                    geometry_revision: 0,
-                    curve_revision,
-                    sidecars: SidecarRevisions {
-                        face_mask: face_descriptor.revision,
-                        local_tone: local_descriptor.revision,
-                        curve: curve_revision,
-                        inpaint: inpaint_descriptor.revision,
-                        ..SidecarRevisions::default()
-                    },
-                    schema_revision: RENDER_SCHEMA_REVISION,
-                    aot_revision: AOT_PIPELINE_REVISION,
-                    params_revision: sequence_index as u64 + 2,
-                    generation: sequence_index as u64 + 2,
-                };
-                let parameters = HalideParameterSnapshot::new(
-                    snapshot.params_revision,
-                    preset.params,
-                    [
-                        (SidecarKind::FaceMask, *face_descriptor),
-                        (SidecarKind::LocalTone, *local_descriptor),
-                        (SidecarKind::Curve, curve_descriptor),
-                        (SidecarKind::Inpaint, *inpaint_descriptor),
-                    ],
-                )?;
-                let started = Instant::now();
-                let mapping = if *export_schedule {
-                    let extent = RenderExtent::preview(width, height)?;
-                    let region = pm_render_contract::RenderRegion::export_tile(
-                        extent, 0, 0, width, height, 0,
-                    )?;
-                    engine.request_adjusted_export_region(snapshot, region, parameters)?
-                } else {
-                    engine.request_adjusted_frame(
-                        snapshot,
-                        RenderExtent::preview(width, height)?,
-                        parameters,
-                    )?
-                };
-                let render_ms = started.elapsed().as_secs_f32() * 1000.0;
-                let rgba = if capture_pixels {
-                    mapping.as_slice().to_vec()
-                } else {
-                    Vec::new()
-                };
-                Ok(SweepFrame {
-                    width,
-                    height,
-                    rgba,
-                    gpu_ms: render_ms,
-                    mip: 0,
-                })
-            }
-        }
+        let SweepRenderer {
+            engine,
+            source_id,
+            source_revision,
+            local_descriptor,
+            face_descriptor,
+            inpaint_descriptor,
+            export_schedule,
+        } = self;
+        let curve_revision = 10 + sequence_index as u64;
+        let curve_values = curve_lut(preset.curve, 256);
+        let curve_bytes = curve_values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let curve_descriptor = MappingDescriptor::tight(
+            MappingRole::Sidecar,
+            ElementType::F32,
+            256,
+            1,
+            4,
+            *source_id,
+            curve_revision,
+        )?;
+        let curve = SealedMemfd::create(
+            "pm-halide-tonecheck-curve",
+            curve_descriptor,
+            &curve_bytes,
+        )?;
+        engine.load_sidecar(SidecarKind::Curve, curve, *source_revision)?;
+        let snapshot = RevisionSnapshot {
+            source_id: *source_id,
+            source_revision: *source_revision,
+            source_analysis_revision: 1,
+            ai_revision: inpaint_descriptor.revision,
+            geometry_revision: 0,
+            curve_revision,
+            sidecars: SidecarRevisions {
+                face_mask: face_descriptor.revision,
+                local_tone: local_descriptor.revision,
+                curve: curve_revision,
+                inpaint: inpaint_descriptor.revision,
+                ..SidecarRevisions::default()
+            },
+            schema_revision: RENDER_SCHEMA_REVISION,
+            aot_revision: AOT_PIPELINE_REVISION,
+            params_revision: sequence_index as u64 + 2,
+            generation: sequence_index as u64 + 2,
+        };
+        let parameters = HalideParameterSnapshot::new(
+            snapshot.params_revision,
+            preset.params,
+            [
+                (SidecarKind::FaceMask, *face_descriptor),
+                (SidecarKind::LocalTone, *local_descriptor),
+                (SidecarKind::Curve, curve_descriptor),
+                (SidecarKind::Inpaint, *inpaint_descriptor),
+            ],
+        )?;
+        let started = Instant::now();
+        let mapping = if *export_schedule {
+            let extent = RenderExtent::preview(width, height)?;
+            let region =
+                pm_render_contract::RenderRegion::export_tile(extent, 0, 0, width, height, 0)?;
+            engine.request_adjusted_export_region(snapshot, region, parameters)?
+        } else {
+            engine.request_adjusted_frame(
+                snapshot,
+                RenderExtent::preview(width, height)?,
+                parameters,
+            )?
+        };
+        let render_ms = started.elapsed().as_secs_f32() * 1000.0;
+        let rgba = if capture_pixels {
+            mapping.as_slice().to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(SweepFrame {
+            width,
+            height,
+            rgba,
+            gpu_ms: render_ms,
+            mip: 0,
+        })
     }
 }
 
@@ -757,7 +693,7 @@ fn halide_renderer(
         &inpaint_bundle.bytes,
     )?;
     engine.load_sidecar(SidecarKind::Inpaint, inpaint, source_revision)?;
-    Ok(SweepRenderer::Halide {
+    Ok(SweepRenderer {
         engine,
         source_id,
         source_revision,
@@ -869,216 +805,201 @@ fn default_raw() -> PathBuf {
 }
 
 fn main() -> Result<()> {
-    pollster::block_on(async {
-        let args: Vec<_> = std::env::args_os().collect();
-        let raw_path = args.get(1).map(PathBuf::from).unwrap_or_else(default_raw);
-        let output_dir = args
-            .get(2)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/tmp/pixelmaster-tonecheck"));
-        anyhow::ensure!(raw_path.is_file(), "RAW input is missing");
-        std::fs::create_dir_all(&output_dir)
-            .with_context(|| format!("create {}", output_dir.display()))?;
+    let args: Vec<_> = std::env::args_os().collect();
+    let raw_path = args.get(1).map(PathBuf::from).unwrap_or_else(default_raw);
+    let output_dir = args
+    .get(2)
+    .map(PathBuf::from)
+    .unwrap_or_else(|| PathBuf::from("/tmp/pixelmaster-tonecheck"));
+    anyhow::ensure!(raw_path.is_file(), "RAW input is missing");
+    std::fs::create_dir_all(&output_dir)
+    .with_context(|| format!("create {}", output_dir.display()))?;
 
-        let pinned_input = PinnedInput::snapshot(&raw_path)?;
-        println!("decoding sealed input sha256={}", pinned_input.sha256());
-        let decoded = decode_file_with_route(pinned_input.path(), &raw_path)?;
-        if let Some(path) = std::env::var_os("PM_TONECHECK_DUMP_SOURCE") {
-            std::fs::write(PathBuf::from(path), &decoded.pixels_f16)?;
+    let pinned_input = PinnedInput::snapshot(&raw_path)?;
+    println!("decoding sealed input sha256={}", pinned_input.sha256());
+    let decoded = decode_file_with_route(pinned_input.path(), &raw_path)?;
+    if let Some(path) = std::env::var_os("PM_TONECHECK_DUMP_SOURCE") {
+    std::fs::write(PathBuf::from(path), &decoded.pixels_f16)?;
+    }
+    let out_width = std::env::var("PM_TONECHECK_WIDTH")
+    .ok()
+    .map(|value| value.parse::<u32>())
+    .transpose()
+    .context("PM_TONECHECK_WIDTH must be an integer")?
+    .unwrap_or(512);
+    anyhow::ensure!(
+    (1..=4096).contains(&out_width),
+    "tonecheck width is out of range"
+    );
+    let out_height = ((decoded.height as f64 / decoded.width as f64) * out_width as f64)
+    .round()
+    .max(1.0) as u32;
+    let local_mask = ellipse_mask(out_width, out_height);
+    let save_frames =
+    std::env::var_os("PM_TONECHECK_SAVE_FRAMES").is_none_or(|value| value != "0");
+    let worker = std::env::var_os("PM_HALIDE_WORKER")
+    .map(PathBuf::from)
+    .context("tonecheck requires PM_HALIDE_WORKER; the retired wgpu path has been deleted")?;
+    anyhow::ensure!(
+    worker.is_file(),
+    "PM_HALIDE_WORKER is missing: {}",
+    worker.display()
+    );
+    let canonical_aot_dir = std::env::var_os("PM_HALIDE_CANONICAL_AOT_DIR")
+    .map(PathBuf::from)
+    .context("Halide tonecheck requires PM_HALIDE_CANONICAL_AOT_DIR for exact provenance")?;
+    let provenance = HalideProvenance::verify(&worker, &canonical_aot_dir)?;
+    println!(
+    "rendering through provenance-verified Halide worker sha256={}",
+    provenance.worker_sha256()
+    );
+    let renderer = halide_renderer(
+    provenance.measured_worker_path(),
+    &decoded,
+    out_width,
+    out_height,
+    &local_mask,
+    )?;
+    provenance.verify_measured_process(renderer.halide_worker_pid()?)?;
+    let halide_provenance = Some(provenance);
+    let is_halide_export = renderer.uses_halide_export_schedule();
+    let presets = presets();
+    anyhow::ensure!(
+    HALIDE_WARMUP_COUNT > 0,
+    "Halide warmed-preview qualification requires an explicit warm-up"
+    );
+    for warmup_index in 0..HALIDE_WARMUP_COUNT {
+    let preset = &presets[warmup_index % presets.len()];
+    let warmup_ms =
+        renderer.warm_up(warmup_index, preset, out_width, out_height, &local_mask)?;
+    println!(
+        "Halide U5 warm-up {}/{} completed in {warmup_ms:.3}ms (excluded)",
+        warmup_index + 1,
+        HALIDE_WARMUP_COUNT
+    );
+    }
+    let warmup_count = HALIDE_WARMUP_COUNT;
+    let thumb_width = 192u32;
+    let thumb_height =
+        ((out_height as f64 / out_width as f64) * thumb_width as f64).round() as u32;
+    let columns = 4u32;
+    let rows = (presets.len() as u32).div_ceil(columns);
+    let cell_width = thumb_width + 8;
+    let cell_height = thumb_height + 30;
+    let mut contact = RgbaImage::from_pixel(
+        columns * cell_width + 8,
+        rows * cell_height + 8,
+        Rgba([238, 240, 244, 255]),
+    );
+    let mut manifest = format!(
+        "# schedule\t{}\n# warmup_count\t{warmup_count}\n# measured_sample_count\t{}\nindex\tname\tmean\tstddev\tnear_black\tnear_white\tred_mean\tgreen_mean\tblue_mean\tgpu_ms\tmip\n",
+        renderer.schedule_name(),
+        presets.len()
+    );
+
+    let mut render_latencies = Vec::with_capacity(presets.len());
+
+    for (index, preset) in presets.into_iter().enumerate() {
+        let frame =
+            renderer.render_sample(index, &preset, out_width, out_height, &local_mask)?;
+        render_latencies.push(frame.gpu_ms);
+        let image = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
+            .context("valid rendered frame")?;
+        let measurement = stats(&image);
+        let filename = format!("{index:02}-{}.png", preset.name);
+        if save_frames {
+            image.save(output_dir.join(&filename))?;
         }
-        let out_width = std::env::var("PM_TONECHECK_WIDTH")
-            .ok()
-            .map(|value| value.parse::<u32>())
-            .transpose()
-            .context("PM_TONECHECK_WIDTH must be an integer")?
-            .unwrap_or(512);
-        anyhow::ensure!(
-            (1..=4096).contains(&out_width),
-            "tonecheck width is out of range"
+        writeln!(
+            manifest,
+            "{index}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.3}\t{}",
+            preset.name,
+            measurement.mean,
+            measurement.stddev,
+            measurement.near_black,
+            measurement.near_white,
+            measurement.red_mean,
+            measurement.green_mean,
+            measurement.blue_mean,
+            frame.gpu_ms,
+            frame.mip,
+        )?;
+        let thumb = imageops::resize(
+            &image,
+            thumb_width,
+            thumb_height,
+            imageops::FilterType::Triangle,
         );
-        let out_height = ((decoded.height as f64 / decoded.width as f64) * out_width as f64)
-            .round()
-            .max(1.0) as u32;
-        let local_mask = ellipse_mask(out_width, out_height);
-        let save_frames =
-            std::env::var_os("PM_TONECHECK_SAVE_FRAMES").is_none_or(|value| value != "0");
-        let mut halide_provenance = None;
-        let renderer = if let Some(worker) = std::env::var_os("PM_HALIDE_WORKER") {
-            let worker = PathBuf::from(worker);
-            anyhow::ensure!(
-                worker.is_file(),
-                "PM_HALIDE_WORKER is missing: {}",
-                worker.display()
-            );
-            let canonical_aot_dir = std::env::var_os("PM_HALIDE_CANONICAL_AOT_DIR")
-                .map(PathBuf::from)
-                .context(
-                    "Halide tonecheck requires PM_HALIDE_CANONICAL_AOT_DIR for exact provenance",
-                )?;
-            let provenance = HalideProvenance::verify(&worker, &canonical_aot_dir)?;
-            println!(
-                "rendering through provenance-verified Halide worker sha256={}",
-                provenance.worker_sha256()
-            );
-            let renderer = halide_renderer(
-                provenance.measured_worker_path(),
-                &decoded,
-                out_width,
-                out_height,
-                &local_mask,
-            )?;
+        let column = index as u32 % columns;
+        let row = index as u32 / columns;
+        let origin_x = 8 + column * cell_width;
+        let origin_y = 8 + row * cell_height;
+        imageops::overlay(
+            &mut contact,
+            &thumb,
+            origin_x.into(),
+            (origin_y + 22).into(),
+        );
+        for yy in origin_y..origin_y + 22 {
+            for xx in origin_x..origin_x + thumb_width {
+                contact.put_pixel(xx, yy, Rgba([28, 31, 38, 255]));
+            }
+        }
+        draw_index(&mut contact, index, origin_x + 6, origin_y + 3);
+        println!(
+            "{index:02} {:<30} mean={:.3} black={:.4}% white={:.4}% gpu={:.2}ms",
+            preset.name,
+            measurement.mean,
+            measurement.near_black * 100.0,
+            measurement.near_white * 100.0,
+            frame.gpu_ms,
+        );
+    }
+    std::fs::write(output_dir.join("manifest.tsv"), manifest)?;
+    contact.save(output_dir.join("contact-sheet.png"))?;
+    if let Some(provenance) = halide_provenance {
+        let measured_sample_count = render_latencies.len();
+        let p95 = nearest_rank_p95(render_latencies)?;
+        let qualifies_preview =
+            !is_halide_export && is_preview_qualification_extent(out_width, out_height);
+        let budget = qualifies_preview
+            .then(halide_preview_total_budget_ms)
+            .transpose()?;
+        let measured_process_executable_sha256 =
             provenance.verify_measured_process(renderer.halide_worker_pid()?)?;
-            halide_provenance = Some(provenance);
-            renderer
-        } else {
-            let engine = Engine::new().await?;
-            engine.load_source(&decoded);
-            SweepRenderer::Wgpu(engine)
-        };
-        let is_halide = matches!(&renderer, SweepRenderer::Halide { .. });
-        let is_halide_export = renderer.uses_halide_export_schedule();
-        let presets = presets();
-        let warmup_count = if is_halide {
-            anyhow::ensure!(
-                HALIDE_WARMUP_COUNT > 0,
-                "Halide warmed-preview qualification requires an explicit warm-up"
-            );
-            for warmup_index in 0..HALIDE_WARMUP_COUNT {
-                let preset = &presets[warmup_index % presets.len()];
-                let warmup_ms =
-                    renderer.warm_up(warmup_index, preset, out_width, out_height, &local_mask)?;
-                println!(
-                    "Halide U5 warm-up {}/{} completed in {warmup_ms:.3}ms (excluded)",
-                    warmup_index + 1,
-                    HALIDE_WARMUP_COUNT
-                );
-            }
-            HALIDE_WARMUP_COUNT
-        } else {
-            0
-        };
-        let thumb_width = 192u32;
-        let thumb_height =
-            ((out_height as f64 / out_width as f64) * thumb_width as f64).round() as u32;
-        let columns = 4u32;
-        let rows = (presets.len() as u32).div_ceil(columns);
-        let cell_width = thumb_width + 8;
-        let cell_height = thumb_height + 30;
-        let mut contact = RgbaImage::from_pixel(
-            columns * cell_width + 8,
-            rows * cell_height + 8,
-            Rgba([238, 240, 244, 255]),
-        );
-        let mut manifest = format!(
-            "# schedule\t{}\n# warmup_count\t{warmup_count}\n# measured_sample_count\t{}\nindex\tname\tmean\tstddev\tnear_black\tnear_white\tred_mean\tgreen_mean\tblue_mean\tgpu_ms\tmip\n",
-            renderer.schedule_name(),
-            presets.len()
-        );
-
-        let mut render_latencies = Vec::with_capacity(presets.len());
-
-        for (index, preset) in presets.into_iter().enumerate() {
-            let frame =
-                renderer.render_sample(index, &preset, out_width, out_height, &local_mask)?;
-            render_latencies.push(frame.gpu_ms);
-            let image = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
-                .context("valid rendered frame")?;
-            let measurement = stats(&image);
-            let filename = format!("{index:02}-{}.png", preset.name);
-            if save_frames {
-                image.save(output_dir.join(&filename))?;
-            }
-            writeln!(
-                manifest,
-                "{index}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.3}\t{}",
-                preset.name,
-                measurement.mean,
-                measurement.stddev,
-                measurement.near_black,
-                measurement.near_white,
-                measurement.red_mean,
-                measurement.green_mean,
-                measurement.blue_mean,
-                frame.gpu_ms,
-                frame.mip,
-            )?;
-            let thumb = imageops::resize(
-                &image,
-                thumb_width,
-                thumb_height,
-                imageops::FilterType::Triangle,
-            );
-            let column = index as u32 % columns;
-            let row = index as u32 / columns;
-            let origin_x = 8 + column * cell_width;
-            let origin_y = 8 + row * cell_height;
-            imageops::overlay(
-                &mut contact,
-                &thumb,
-                origin_x.into(),
-                (origin_y + 22).into(),
-            );
-            for yy in origin_y..origin_y + 22 {
-                for xx in origin_x..origin_x + thumb_width {
-                    contact.put_pixel(xx, yy, Rgba([28, 31, 38, 255]));
-                }
-            }
-            draw_index(&mut contact, index, origin_x + 6, origin_y + 3);
+        let report = provenance.performance_report(
+            measured_process_executable_sha256,
+            PerformanceMeasurement {
+                schedule: renderer.schedule_name(),
+                width: out_width,
+                height: out_height,
+                warmup_count,
+                measured_sample_count,
+                maximum_total_p95_budget_ms: budget,
+                measured_total_p95_ms: p95,
+                input_sha256: pinned_input.sha256().to_owned(),
+            },
+        )?;
+        std::fs::write(
+            output_dir.join("performance-report.json"),
+            serde_json::to_vec_pretty(&report)?,
+        )?;
+        if is_halide_export {
+            println!("Halide warmed export diagnostic p95={p95:.3}ms warmups={warmup_count}");
+        } else if let Some(budget) = budget {
             println!(
-                "{index:02} {:<30} mean={:.3} black={:.4}% white={:.4}% gpu={:.2}ms",
-                preset.name,
-                measurement.mean,
-                measurement.near_black * 100.0,
-                measurement.near_white * 100.0,
-                frame.gpu_ms,
+                "Halide warmed preview p95={p95:.3}ms budget={budget:.3}ms warmups={warmup_count}"
+            );
+            anyhow::ensure!(
+                p95 <= budget,
+                "Halide warmed preview p95 {p95:.3}ms exceeds {budget:.3}ms resource budget"
+            );
+        } else {
+            println!(
+                "Halide warmed preview diagnostic p95={p95:.3}ms warmups={warmup_count} (non-qualifying extent {out_width}x{out_height})"
             );
         }
-        std::fs::write(output_dir.join("manifest.tsv"), manifest)?;
-        contact.save(output_dir.join("contact-sheet.png"))?;
-        if let Some(provenance) = halide_provenance {
-            let measured_sample_count = render_latencies.len();
-            let p95 = nearest_rank_p95(render_latencies)?;
-            let qualifies_preview =
-                !is_halide_export && is_preview_qualification_extent(out_width, out_height);
-            let budget = qualifies_preview
-                .then(halide_preview_total_budget_ms)
-                .transpose()?;
-            let measured_process_executable_sha256 =
-                provenance.verify_measured_process(renderer.halide_worker_pid()?)?;
-            let report = provenance.performance_report(
-                measured_process_executable_sha256,
-                PerformanceMeasurement {
-                    schedule: renderer.schedule_name(),
-                    width: out_width,
-                    height: out_height,
-                    warmup_count,
-                    measured_sample_count,
-                    maximum_total_p95_budget_ms: budget,
-                    measured_total_p95_ms: p95,
-                    input_sha256: pinned_input.sha256().to_owned(),
-                },
-            )?;
-            std::fs::write(
-                output_dir.join("performance-report.json"),
-                serde_json::to_vec_pretty(&report)?,
-            )?;
-            if is_halide_export {
-                println!("Halide warmed export diagnostic p95={p95:.3}ms warmups={warmup_count}");
-            } else if let Some(budget) = budget {
-                println!(
-                    "Halide warmed preview p95={p95:.3}ms budget={budget:.3}ms warmups={warmup_count}"
-                );
-                anyhow::ensure!(
-                    p95 <= budget,
-                    "Halide warmed preview p95 {p95:.3}ms exceeds {budget:.3}ms resource budget"
-                );
-            } else {
-                println!(
-                    "Halide warmed preview diagnostic p95={p95:.3}ms warmups={warmup_count} (non-qualifying extent {out_width}x{out_height})"
-                );
-            }
-        }
-        println!("wrote {}", output_dir.display());
-        Ok(())
-    })
+    }
+    println!("wrote {}", output_dir.display());
+    Ok(())
 }

@@ -1,5 +1,5 @@
 use crate::{HalideClient, HalideParameterSnapshot};
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use pm_render_contract::{
     RendererState, RevisionSnapshot, SealedMemfd, SidecarKind, SourceEncoding, SourceMetadata,
     WireWorkerState,

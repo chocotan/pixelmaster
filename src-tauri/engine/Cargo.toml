@@ -9,18 +9,6 @@ name = "pm_engine"
 path = "src/lib.rs"
 
 [[bin]]
-name = "spike"
-path = "src/bin/spike.rs"
-
-[[bin]]
-name = "hslprobe"
-path = "src/bin/hslprobe.rs"
-
-[[bin]]
-name = "selftest"
-path = "src/bin/selftest.rs"
-
-[[bin]]
 name = "tonecheck"
 path = "src/bin/tonecheck.rs"
 
@@ -32,8 +20,6 @@ path = "src/bin/halidecandidate.rs"
 bindgen = "0.72"
 
 [dependencies]
-wgpu = "25"
-pollster = "0.4"
 half = "2"
 jpeg-encoder = "0.6"
 turbojpeg = { version = "1", optional = true }

@@ -1,7 +1,7 @@
 use crate::AdjustParams;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use pm_render_contract::{
-    MappingDescriptor, RenderParameterBlock, SidecarKind, SidecarRevisions, MAX_RENDER_SIDECARS,
+    MAX_RENDER_SIDECARS, MappingDescriptor, RenderParameterBlock, SidecarKind, SidecarRevisions,
 };
 
 pub use pm_render_contract::render_parameter_index as indices;

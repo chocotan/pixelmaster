@@ -1,0 +1,828 @@
+//! Product-facing Halide renderer used by the Tauri app after the U7 cutover.
+//!
+//! This facade owns product source/sidecar loading and adjusted preview/export on the
+//! sealed Halide worker. The retired wgpu/WGSL path has been deleted.
+
+use crate::{
+    AdjustParams, CurvePreset, DecodedImage, Frame, HalideEngine, HalideParameterSnapshot,
+    SourceEncoding, linear_to_srgb,
+};
+use anyhow::{Context, Result, bail};
+use pm_render_contract::{
+    AOT_PIPELINE_REVISION, ElementType, MAX_PREVIEW_HEIGHT, MAX_PREVIEW_PIXELS, MAX_PREVIEW_WIDTH,
+    MappingDescriptor, MappingRole, RENDER_SCHEMA_REVISION, RenderExtent, RenderRegion,
+    RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions, build_inpaint_bundle,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Default product export core-tile edge.
+///
+/// Each tile must fit the preview envelope because export tiles are validated through
+/// `RenderExtent::preview`. 4096×4096 stays under `MAX_PREVIEW_PIXELS` and keeps the
+/// worker device footprint bounded for 100MP canvases.
+pub const PRODUCT_EXPORT_TILE_EDGE: u32 = 4_096;
+
+#[derive(Debug, Clone)]
+struct CurveState {
+    channels: [Vec<(f32, f32)>; 4],
+}
+
+impl Default for CurveState {
+    fn default() -> Self {
+        Self {
+            channels: std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)]),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveSource {
+    source_id: u64,
+    source_revision: u64,
+    width: u32,
+    height: u32,
+    /// Host-retained interleaved RGBA-f16 used for AI ROI readback without wgpu.
+    pixels_f16: Vec<u8>,
+    encoding: SourceEncoding,
+}
+
+/// Product Halide owner for preview/export after U7.
+pub struct ProductHalideEngine {
+    engine: HalideEngine,
+    source: Mutex<Option<ActiveSource>>,
+    curves: Mutex<CurveState>,
+    face_mask: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    local_mask: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    geometry: Mutex<Option<(u32, Vec<u8>)>>,
+    inpaint: Mutex<Option<(u64, Vec<u8>, MappingDescriptor)>>,
+    next_generation: AtomicU64,
+    next_params_revision: AtomicU64,
+    next_curve_revision: AtomicU64,
+    next_face_revision: AtomicU64,
+    next_local_revision: AtomicU64,
+    next_geometry_revision: AtomicU64,
+    next_inpaint_revision: AtomicU64,
+}
+
+impl ProductHalideEngine {
+    pub fn spawn(worker_path: impl AsRef<Path>) -> Result<Self> {
+        Ok(Self {
+            engine: HalideEngine::spawn(worker_path)?,
+            source: Mutex::new(None),
+            curves: Mutex::new(CurveState::default()),
+            face_mask: Mutex::new(None),
+            local_mask: Mutex::new(None),
+            geometry: Mutex::new(None),
+            inpaint: Mutex::new(None),
+            next_generation: AtomicU64::new(1),
+            next_params_revision: AtomicU64::new(1),
+            next_curve_revision: AtomicU64::new(1),
+            next_face_revision: AtomicU64::new(1),
+            next_local_revision: AtomicU64::new(1),
+            next_geometry_revision: AtomicU64::new(1),
+            next_inpaint_revision: AtomicU64::new(1),
+        })
+    }
+
+    pub fn resolve_worker_path() -> Result<PathBuf> {
+        if let Some(path) = std::env::var_os("PM_HALIDE_WORKER") {
+            let path = PathBuf::from(path);
+            if path.is_file() {
+                return Ok(path);
+            }
+            bail!(
+                "PM_HALIDE_WORKER is missing or not a file: {}",
+                path.display()
+            );
+        }
+        let exe = std::env::current_exe().context("resolve current executable path")?;
+        let candidates = [
+            exe.parent().map(|parent| parent.join("pm-halide-worker")),
+            exe.parent()
+                .and_then(|parent| parent.parent())
+                .map(|parent| parent.join("pm-halide-worker")),
+            Some(PathBuf::from("src-tauri/target/release/pm-halide-worker")),
+            Some(PathBuf::from("target/release/pm-halide-worker")),
+        ];
+        for candidate in candidates.into_iter().flatten() {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        bail!("pm-halide-worker binary was not found; set PM_HALIDE_WORKER")
+    }
+
+    pub fn load_source(&self, decoded: &DecodedImage) -> Result<()> {
+        let source_id = 1;
+        let source_revision = 1;
+        let baseline = RevisionSnapshot {
+            source_id,
+            source_revision,
+            source_analysis_revision: 1,
+            ai_revision: 0,
+            geometry_revision: 0,
+            curve_revision: 0,
+            sidecars: SidecarRevisions::default(),
+            schema_revision: RENDER_SCHEMA_REVISION,
+            aot_revision: AOT_PIPELINE_REVISION,
+            params_revision: 1,
+            generation: 1,
+        };
+        self.engine.load_decoded_source(decoded, baseline)?;
+        *self.source.lock().expect("product halide source lock") = Some(ActiveSource {
+            source_id,
+            source_revision,
+            width: decoded.width,
+            height: decoded.height,
+            pixels_f16: decoded.pixels_f16.clone(),
+            encoding: decoded.encoding,
+        });
+        *self.curves.lock().expect("product halide curve lock") = CurveState::default();
+        *self.face_mask.lock().expect("product halide face lock") = None;
+        *self.local_mask.lock().expect("product halide local lock") = None;
+        *self.geometry.lock().expect("product halide geometry lock") = None;
+        *self.inpaint.lock().expect("product halide inpaint lock") = None;
+        self.next_generation.store(2, Ordering::Relaxed);
+        self.next_params_revision.store(2, Ordering::Relaxed);
+        self.next_curve_revision.store(1, Ordering::Relaxed);
+        self.next_face_revision.store(1, Ordering::Relaxed);
+        self.next_local_revision.store(1, Ordering::Relaxed);
+        self.next_geometry_revision.store(1, Ordering::Relaxed);
+        self.next_inpaint_revision.store(1, Ordering::Relaxed);
+        // Publish an identity curve so the first adjusted render has a durable curve sidecar.
+        self.publish_curve_sidecar()?;
+        Ok(())
+    }
+
+    pub fn source_size(&self) -> Option<(u32, u32)> {
+        self.source
+            .lock()
+            .expect("product halide source lock")
+            .as_ref()
+            .map(|source| (source.width, source.height))
+    }
+
+    /// Product path does not materialize GPU mips; report the full-resolution level count.
+    pub fn mip_count(&self) -> u32 {
+        let Some((width, height)) = self.source_size() else {
+            return 0;
+        };
+        let mut levels = 1u32;
+        let mut dim = width.max(height);
+        while dim > 1 {
+            dim >>= 1;
+            levels = levels.saturating_add(1);
+        }
+        levels
+    }
+
+    pub fn set_curve(&self, preset: CurvePreset) -> Result<()> {
+        let pts: &[(f32, f32)] = match preset {
+            CurvePreset::Linear => &[(0.0, 0.0), (1.0, 1.0)],
+            CurvePreset::SCurve => &[
+                (0.0, 0.0),
+                (0.25, 0.18),
+                (0.5, 0.5),
+                (0.75, 0.82),
+                (1.0, 1.0),
+            ],
+            CurvePreset::Fade => &[(0.0, 0.06), (0.5, 0.52), (1.0, 0.94)],
+        };
+        self.set_curve_points(0, pts)
+    }
+
+    pub fn get_curve_points(&self, channel: u8) -> Vec<(f32, f32)> {
+        self.curves
+            .lock()
+            .expect("product halide curve lock")
+            .channels[(channel as usize).min(3)]
+        .clone()
+    }
+
+    /// Read an unadjusted source ROI from the retained host RGBA-f16 buffer.
+    /// Linear sources are encoded to display sRGB before RGB8 quantization so
+    /// LaMa keeps its existing input contract without the legacy wgpu engine.
+    pub fn read_source_roi_rgb8(
+        &self,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<image::RgbImage> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        anyhow::ensure!(width > 0 && height > 0, "empty source ROI");
+        anyhow::ensure!(
+            x <= source.width
+                && y <= source.height
+                && width <= source.width - x
+                && height <= source.height - y,
+            "source ROI out of bounds"
+        );
+        let expected = usize::try_from(u64::from(source.width) * u64::from(source.height) * 8)
+            .context("source byte length overflow")?;
+        anyhow::ensure!(
+            source.pixels_f16.len() == expected,
+            "retained source buffer length does not match extent"
+        );
+        let linear = matches!(source.encoding, SourceEncoding::LinearSrgb);
+        let mut output = image::RgbImage::new(width, height);
+        let row_stride =
+            usize::try_from(u64::from(source.width) * 8).context("source row stride overflow")?;
+        for row in 0..height as usize {
+            for column in 0..width as usize {
+                let offset = (y as usize + row) * row_stride + (x as usize + column) * 8;
+                let mut rgb = [0u8; 3];
+                for channel in 0..3 {
+                    let mut value = half::f16::from_le_bytes([
+                        source.pixels_f16[offset + channel * 2],
+                        source.pixels_f16[offset + channel * 2 + 1],
+                    ])
+                    .to_f32()
+                    .clamp(0.0, 1.0);
+                    if linear {
+                        value = linear_to_srgb(value);
+                    }
+                    rgb[channel] = (value * 255.0).round() as u8;
+                }
+                output.put_pixel(column as u32, row as u32, image::Rgb(rgb));
+            }
+        }
+        Ok(output)
+    }
+
+    pub fn set_curve_points(&self, channel: u8, points: &[(f32, f32)]) -> Result<()> {
+        {
+            let mut curves = self.curves.lock().expect("product halide curve lock");
+            let mut pts = points.to_vec();
+            pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            if pts.len() < 2 {
+                pts = vec![(0.0, 0.0), (1.0, 1.0)];
+            }
+            curves.channels[(channel as usize).min(3)] = pts;
+        }
+        self.publish_curve_sidecar()
+    }
+
+    pub fn set_face_mask_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        let expected = usize::try_from(u64::from(width) * u64::from(height) * 4)?;
+        if rgba.len() != expected {
+            bail!("face mask RGBA length does not match its extent");
+        }
+        let revision = self.next_face_revision.fetch_add(1, Ordering::Relaxed);
+        let descriptor = MappingDescriptor::tight(
+            MappingRole::Sidecar,
+            ElementType::U8,
+            width,
+            height,
+            4,
+            source.source_id,
+            revision,
+        )?;
+        let mapping = SealedMemfd::create("pm-product-face-mask", descriptor, rgba)?;
+        self.engine
+            .load_sidecar(SidecarKind::FaceMask, mapping, source.source_revision)?;
+        *self.face_mask.lock().expect("product halide face lock") =
+            Some((width, height, rgba.to_vec()));
+        Ok(())
+    }
+
+    pub fn clear_face_mask(&self) -> Result<()> {
+        // Empty 1x1 transparent mask is strict identity for portrait composition.
+        self.set_face_mask_rgba(1, 1, &[0, 0, 0, 0])
+    }
+
+    pub fn set_geometry_anchors(&self, faces: &[[[f32; 4]; 64]]) -> Result<()> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        // Geometry sidecar is a flat F32 table of [ox,oy,tx,ty] anchors.
+        // Product currently packs up to 8 faces * 64 anchors.
+        let mut values =
+            Vec::with_capacity(faces.len().saturating_mul(64).saturating_mul(4).max(4));
+        if faces.is_empty() {
+            // Keep a single identity anchor so the Geometry domain stays loadable.
+            values.extend_from_slice(&[0.0f32, 0.0, 0.0, 0.0]);
+        } else {
+            for face in faces.iter().take(8) {
+                for anchor in face.iter() {
+                    values.extend_from_slice(anchor);
+                }
+            }
+        }
+        let width = u32::try_from(values.len() / 4).context("geometry anchor count overflow")?;
+        if width == 0 {
+            bail!("geometry sidecar must contain at least one anchor");
+        }
+        let bytes = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let revision = self.next_geometry_revision.fetch_add(1, Ordering::Relaxed);
+        let descriptor = MappingDescriptor::tight(
+            MappingRole::Sidecar,
+            ElementType::F32,
+            width,
+            1,
+            4,
+            source.source_id,
+            revision,
+        )?;
+        let mapping = SealedMemfd::create("pm-product-geometry", descriptor, &bytes)?;
+        self.engine
+            .load_sidecar(SidecarKind::Geometry, mapping, source.source_revision)?;
+        *self.geometry.lock().expect("product halide geometry lock") = Some((width, bytes));
+        Ok(())
+    }
+
+    pub fn set_local_mask(&self, width: u32, height: u32, mask: &[u8]) -> Result<()> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        let expected = usize::try_from(u64::from(width) * u64::from(height))?;
+        if mask.len() != expected {
+            bail!("local mask length does not match its extent");
+        }
+        let revision = self.next_local_revision.fetch_add(1, Ordering::Relaxed);
+        let descriptor = MappingDescriptor::tight(
+            MappingRole::Sidecar,
+            ElementType::U8,
+            width,
+            height,
+            1,
+            source.source_id,
+            revision,
+        )?;
+        let mapping = SealedMemfd::create("pm-product-local-mask", descriptor, mask)?;
+        self.engine
+            .load_sidecar(SidecarKind::LocalTone, mapping, source.source_revision)?;
+        *self.local_mask.lock().expect("product halide local lock") =
+            Some((width, height, mask.to_vec()));
+        Ok(())
+    }
+
+    pub fn set_inpaint_patches(&self, patches: &[([u32; 4], &[u8])]) -> Result<()> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        let built = if patches.is_empty() {
+            build_inpaint_bundle(source.width, source.height, source.source_revision, &[])?
+        } else {
+            let owned = patches
+                .iter()
+                .map(|(rect, rgba)| pm_render_contract::InpaintBundlePatch {
+                    source_rect: *rect,
+                    rgba,
+                })
+                .collect::<Vec<_>>();
+            build_inpaint_bundle(source.width, source.height, source.source_revision, &owned)?
+        };
+        let revision = self.next_inpaint_revision.fetch_add(1, Ordering::Relaxed);
+        let descriptor = built.mapping_descriptor(source.source_id, revision)?;
+        let mapping = SealedMemfd::create("pm-product-inpaint", descriptor, &built.bytes)?;
+        self.engine
+            .load_sidecar(SidecarKind::Inpaint, mapping, source.source_revision)?;
+        *self.inpaint.lock().expect("product halide inpaint lock") =
+            Some((revision, built.bytes, descriptor));
+        Ok(())
+    }
+
+    pub fn render_rgba(&self, out_w: u32, out_h: u32, params: &AdjustParams) -> Result<Frame> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        // Full-source requests always go through the tiled export owner so 100MP
+        // canvases never attempt a single preview-envelope-sized export region.
+        if out_w == source.width && out_h == source.height {
+            return self.export_rgba_with_tile_edge(params, PRODUCT_EXPORT_TILE_EDGE);
+        }
+        let extent = RenderExtent::preview(out_w, out_h)
+            .context("requested preview extent exceeds product envelope")?;
+        let snapshot = self.next_snapshot(&source)?;
+        let sidecars = self.current_sidecars(&source, &snapshot)?;
+        let parameters = HalideParameterSnapshot::new(snapshot.params_revision, *params, sidecars)?;
+        let started = std::time::Instant::now();
+        let mapping = self
+            .engine
+            .request_adjusted_frame(snapshot, extent, parameters)?;
+        let rgba = mapping.as_slice().to_vec();
+        Ok(Frame {
+            rgba,
+            width: out_w,
+            height: out_h,
+            gpu_ms: started.elapsed().as_secs_f64() * 1000.0,
+            mip: 0,
+        })
+    }
+
+    /// Full-source adjusted export using bounded export tiles.
+    pub fn export_rgba(&self, params: &AdjustParams) -> Result<Frame> {
+        self.export_rgba_with_tile_edge(params, PRODUCT_EXPORT_TILE_EDGE)
+    }
+
+    /// Full-source adjusted export with an explicit core-tile edge (test/product).
+    pub fn export_rgba_with_tile_edge(
+        &self,
+        params: &AdjustParams,
+        tile_edge: u32,
+    ) -> Result<Frame> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        let (tile_w, tile_h) = choose_export_tile_size(source.width, source.height, tile_edge)?;
+        let canvas_w = source.width;
+        let canvas_h = source.height;
+        let byte_len = usize::try_from(u64::from(canvas_w) * u64::from(canvas_h) * 4)
+            .context("export RGBA byte length overflow")?;
+        let mut rgba = vec![0u8; byte_len];
+        let row_stride =
+            usize::try_from(u64::from(canvas_w) * 4).context("export row stride overflow")?;
+
+        // One parameter block identity for the whole export. Each tile advances only
+        // generation so equal-revision content stays byte-identical.
+        let params_revision = self.next_params_revision.fetch_add(1, Ordering::Relaxed);
+        let base_snapshot = self.snapshot_template(&source, params_revision, 0)?;
+        let sidecars = self.current_sidecars(&source, &base_snapshot)?;
+        let parameters = HalideParameterSnapshot::new(params_revision, *params, sidecars)?;
+
+        let started = std::time::Instant::now();
+        let mut origin_y = 0u32;
+        while origin_y < canvas_h {
+            let core_h = tile_h.min(canvas_h - origin_y);
+            let mut origin_x = 0u32;
+            while origin_x < canvas_w {
+                let core_w = tile_w.min(canvas_w - origin_x);
+                let extent = RenderExtent::preview(core_w, core_h).with_context(|| {
+                    format!(
+                        "export tile {core_w}x{core_h} exceeds preview envelope at origin ({origin_x},{origin_y})"
+                    )
+                })?;
+                let region =
+                    RenderRegion::export_tile(extent, origin_x, origin_y, canvas_w, canvas_h, 0)?;
+                let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+                let snapshot = self.snapshot_template(&source, params_revision, generation)?;
+                let mapping = self
+                    .engine
+                    .request_adjusted_export_region(snapshot, region, parameters)?;
+                let tile = mapping.as_slice();
+                let expected = usize::try_from(u64::from(core_w) * u64::from(core_h) * 4)
+                    .context("export tile byte length overflow")?;
+                if tile.len() != expected {
+                    bail!(
+                        "export tile mapping length mismatch: got {} want {expected}",
+                        tile.len()
+                    );
+                }
+                let tile_row_bytes = usize::try_from(u64::from(core_w) * 4)
+                    .context("export tile row bytes overflow")?;
+                for row in 0..core_h as usize {
+                    let src_off = row * tile_row_bytes;
+                    let dst_off = (origin_y as usize + row) * row_stride + origin_x as usize * 4;
+                    rgba[dst_off..dst_off + tile_row_bytes]
+                        .copy_from_slice(&tile[src_off..src_off + tile_row_bytes]);
+                }
+                origin_x = origin_x
+                    .checked_add(core_w)
+                    .context("export tile origin_x overflow")?;
+            }
+            origin_y = origin_y
+                .checked_add(core_h)
+                .context("export tile origin_y overflow")?;
+        }
+
+        Ok(Frame {
+            rgba,
+            width: canvas_w,
+            height: canvas_h,
+            gpu_ms: started.elapsed().as_secs_f64() * 1000.0,
+            mip: 0,
+        })
+    }
+
+    /// Describe the product export tile grid without rendering.
+    pub fn export_tile_plan(&self, tile_edge: u32) -> Result<ProductExportTilePlan> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        let (tile_w, tile_h) = choose_export_tile_size(source.width, source.height, tile_edge)?;
+        let tiles_x = source.width.div_ceil(tile_w);
+        let tiles_y = source.height.div_ceil(tile_h);
+        let tile_count = u64::from(tiles_x)
+            .checked_mul(u64::from(tiles_y))
+            .context("export tile count overflow")?;
+        let max_tile_pixels = u64::from(tile_w) * u64::from(tile_h);
+        let max_tile_rgba_bytes = max_tile_pixels
+            .checked_mul(4)
+            .context("export tile rgba bytes overflow")?;
+        Ok(ProductExportTilePlan {
+            canvas_width: source.width,
+            canvas_height: source.height,
+            canvas_pixels: u64::from(source.width) * u64::from(source.height),
+            tile_width: tile_w,
+            tile_height: tile_h,
+            tiles_x,
+            tiles_y,
+            tile_count,
+            max_tile_pixels,
+            max_tile_rgba_bytes,
+        })
+    }
+
+    fn publish_curve_sidecar(&self) -> Result<()> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        let curves = self
+            .curves
+            .lock()
+            .expect("product halide curve lock")
+            .clone();
+        let values = curve_lut(&curves, 256);
+        let bytes = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let revision = self.next_curve_revision.fetch_add(1, Ordering::Relaxed);
+        let descriptor = MappingDescriptor::tight(
+            MappingRole::Sidecar,
+            ElementType::F32,
+            256,
+            1,
+            4,
+            source.source_id,
+            revision,
+        )?;
+        let mapping = SealedMemfd::create("pm-product-curve", descriptor, &bytes)?;
+        self.engine
+            .load_sidecar(SidecarKind::Curve, mapping, source.source_revision)?;
+        Ok(())
+    }
+
+    fn current_sidecars(
+        &self,
+        source: &ActiveSource,
+        snapshot: &RevisionSnapshot,
+    ) -> Result<Vec<(SidecarKind, MappingDescriptor)>> {
+        let mut sidecars = Vec::new();
+        if snapshot.sidecars.geometry != 0 {
+            if let Some((width, _)) = self
+                .geometry
+                .lock()
+                .expect("product halide geometry lock")
+                .clone()
+            {
+                sidecars.push((
+                    SidecarKind::Geometry,
+                    MappingDescriptor::tight(
+                        MappingRole::Sidecar,
+                        ElementType::F32,
+                        width,
+                        1,
+                        4,
+                        source.source_id,
+                        snapshot.sidecars.geometry,
+                    )?,
+                ));
+            }
+        }
+        if snapshot.sidecars.curve != 0 {
+            sidecars.push((
+                SidecarKind::Curve,
+                MappingDescriptor::tight(
+                    MappingRole::Sidecar,
+                    ElementType::F32,
+                    256,
+                    1,
+                    4,
+                    source.source_id,
+                    snapshot.sidecars.curve,
+                )?,
+            ));
+        }
+        if snapshot.sidecars.face_mask != 0 {
+            if let Some((width, height, _)) = self
+                .face_mask
+                .lock()
+                .expect("product halide face lock")
+                .clone()
+            {
+                sidecars.push((
+                    SidecarKind::FaceMask,
+                    MappingDescriptor::tight(
+                        MappingRole::Sidecar,
+                        ElementType::U8,
+                        width,
+                        height,
+                        4,
+                        source.source_id,
+                        snapshot.sidecars.face_mask,
+                    )?,
+                ));
+            }
+        }
+        if snapshot.sidecars.local_tone != 0 {
+            if let Some((width, height, _)) = self
+                .local_mask
+                .lock()
+                .expect("product halide local lock")
+                .clone()
+            {
+                sidecars.push((
+                    SidecarKind::LocalTone,
+                    MappingDescriptor::tight(
+                        MappingRole::Sidecar,
+                        ElementType::U8,
+                        width,
+                        height,
+                        1,
+                        source.source_id,
+                        snapshot.sidecars.local_tone,
+                    )?,
+                ));
+            }
+        }
+        if snapshot.sidecars.inpaint != 0 {
+            if let Some((_, _, descriptor)) = self
+                .inpaint
+                .lock()
+                .expect("product halide inpaint lock")
+                .clone()
+            {
+                sidecars.push((SidecarKind::Inpaint, descriptor));
+            }
+        }
+        Ok(sidecars)
+    }
+
+    fn next_snapshot(&self, source: &ActiveSource) -> Result<RevisionSnapshot> {
+        let params_revision = self.next_params_revision.fetch_add(1, Ordering::Relaxed);
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        self.snapshot_template(source, params_revision, generation)
+    }
+
+    fn snapshot_template(
+        &self,
+        source: &ActiveSource,
+        params_revision: u64,
+        generation: u64,
+    ) -> Result<RevisionSnapshot> {
+        let curve_revision = self
+            .next_curve_revision
+            .load(Ordering::Relaxed)
+            .saturating_sub(1)
+            .max(1);
+        let face_revision = self
+            .next_face_revision
+            .load(Ordering::Relaxed)
+            .saturating_sub(1);
+        let local_revision = self
+            .next_local_revision
+            .load(Ordering::Relaxed)
+            .saturating_sub(1);
+        let geometry_revision = self
+            .next_geometry_revision
+            .load(Ordering::Relaxed)
+            .saturating_sub(1);
+        let inpaint_revision = self
+            .next_inpaint_revision
+            .load(Ordering::Relaxed)
+            .saturating_sub(1);
+        let ai_revision = face_revision.max(local_revision).max(inpaint_revision);
+        Ok(RevisionSnapshot {
+            source_id: source.source_id,
+            source_revision: source.source_revision,
+            source_analysis_revision: 1,
+            ai_revision,
+            geometry_revision,
+            curve_revision,
+            sidecars: SidecarRevisions {
+                geometry: geometry_revision,
+                face_mask: face_revision,
+                local_tone: local_revision,
+                curve: curve_revision,
+                inpaint: inpaint_revision,
+                ..SidecarRevisions::default()
+            },
+            schema_revision: RENDER_SCHEMA_REVISION,
+            aot_revision: AOT_PIPELINE_REVISION,
+            params_revision,
+            generation,
+        })
+    }
+}
+
+/// Machine-readable product export tiling plan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProductExportTilePlan {
+    pub canvas_width: u32,
+    pub canvas_height: u32,
+    pub canvas_pixels: u64,
+    pub tile_width: u32,
+    pub tile_height: u32,
+    pub tiles_x: u32,
+    pub tiles_y: u32,
+    pub tile_count: u64,
+    pub max_tile_pixels: u64,
+    pub max_tile_rgba_bytes: u64,
+}
+
+fn choose_export_tile_size(
+    canvas_width: u32,
+    canvas_height: u32,
+    requested_edge: u32,
+) -> Result<(u32, u32)> {
+    if requested_edge == 0 {
+        bail!("export tile edge must be non-zero");
+    }
+    // Clamp the requested edge into the preview envelope first, then shrink the
+    // trailing edge so the final tile never exceeds the remaining canvas.
+    let max_edge_w = requested_edge.min(MAX_PREVIEW_WIDTH).min(canvas_width);
+    let max_edge_h = requested_edge.min(MAX_PREVIEW_HEIGHT).min(canvas_height);
+    if max_edge_w == 0 || max_edge_h == 0 {
+        bail!("export tile size collapses to zero for canvas {canvas_width}x{canvas_height}");
+    }
+    // Keep the tile under the preview pixel ceiling even when both edges are large.
+    let mut tile_w = max_edge_w;
+    let mut tile_h = max_edge_h;
+    while u64::from(tile_w) * u64::from(tile_h) > MAX_PREVIEW_PIXELS {
+        if tile_w >= tile_h && tile_w > 1 {
+            tile_w /= 2;
+        } else if tile_h > 1 {
+            tile_h /= 2;
+        } else {
+            bail!(
+                "unable to choose export tile under preview envelope for canvas {canvas_width}x{canvas_height}"
+            );
+        }
+    }
+    // Final validation through the same contract the worker uses.
+    RenderExtent::preview(tile_w, tile_h).with_context(|| {
+        format!("chosen export tile {tile_w}x{tile_h} is outside the preview envelope")
+    })?;
+    Ok((tile_w, tile_h))
+}
+
+fn natural_cubic_eval(points: &[(f32, f32)], x: f32) -> f32 {
+    if points.is_empty() {
+        return x;
+    }
+    if points.len() == 1 {
+        return points[0].1;
+    }
+    let x = x.clamp(points[0].0, points[points.len() - 1].0);
+    let mut i = 0;
+    while i + 1 < points.len() && !(points[i].0 <= x && x <= points[i + 1].0) {
+        i += 1;
+    }
+    let (x0, y0) = points[i];
+    let (x1, y1) = points[(i + 1).min(points.len() - 1)];
+    if (x1 - x0).abs() < 1e-6 {
+        return y0;
+    }
+    let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
+    y0 + (y1 - y0) * t
+}
+
+fn curve_lut(curves: &CurveState, samples: usize) -> Vec<f32> {
+    let mut values = Vec::with_capacity(samples * 4);
+    for sample in 0..samples {
+        let x = sample as f32 / (samples - 1).max(1) as f32;
+        for channel in 0..4 {
+            values.push(natural_cubic_eval(&curves.channels[channel], x).clamp(0.0, 1.0));
+        }
+    }
+    values
+}

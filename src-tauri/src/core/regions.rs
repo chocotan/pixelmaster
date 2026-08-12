@@ -889,34 +889,6 @@ pub trait LegacyRegionSink {
     fn disable_body(&self);
 }
 
-impl LegacyRegionSink for pm_engine::Engine {
-    fn set_face_semantic(&self, width: u32, height: u32, rgba: &[u8]) {
-        pm_engine::Engine::set_mask(self, width, height, rgba);
-    }
-
-    fn disable_face_semantic(&self) {
-        pm_engine::Engine::set_mask(self, 1, 1, &[0, 0, 0, 0]);
-    }
-
-    fn set_body_legacy(&self, width: u32, height: u32, mask: &[u8]) {
-        pm_engine::Engine::set_body_mask(self, width, height, mask);
-    }
-
-    fn set_body_instances(
-        &self,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-        slot_face_indices: [i32; 4],
-    ) {
-        pm_engine::Engine::set_body_instances(self, width, height, rgba, slot_face_indices);
-    }
-
-    fn disable_body(&self) {
-        pm_engine::Engine::set_body_mask(self, 1, 1, &[0]);
-    }
-}
-
 pub fn publish_runtime_masks(
     sink: &impl LegacyRegionSink,
     masks: &RuntimeMasks,
@@ -993,13 +965,13 @@ pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
     match masks.face_rgba.as_deref() {
         Some(face) if face.len() != rgba_len => return Err("脸部区域 RGBA 长度不匹配".into()),
         Some(face) if !ready_coverage_matches(&masks.face_state, face) => {
-            return Err("脸部区域 coverage 与 payload 不一致".into())
+            return Err("脸部区域 coverage 与 payload 不一致".into());
         }
         Some(_) if !matches!(masks.face_state, RegionState::Ready { .. }) => {
-            return Err("脸部区域 payload 必须处于 Ready".into())
+            return Err("脸部区域 payload 必须处于 Ready".into());
         }
         None if matches!(masks.face_state, RegionState::Ready { .. }) => {
-            return Err("Ready 脸部区域缺少 payload".into())
+            return Err("Ready 脸部区域缺少 payload".into());
         }
         _ => {}
     }
@@ -1422,13 +1394,15 @@ mod tests {
                 .and_then(|node| node.owner),
             Some(second)
         );
-        assert!(overlaid
-            .nodes
-            .iter()
-            .find(|node| node.id == RegionId(99))
-            .unwrap()
-            .parents
-            .is_empty());
+        assert!(
+            overlaid
+                .nodes
+                .iter()
+                .find(|node| node.id == RegionId(99))
+                .unwrap()
+                .parents
+                .is_empty()
+        );
         overlaid.validate().unwrap();
     }
 
@@ -1448,11 +1422,13 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![first, second]
         );
-        assert!(graph
-            .nodes
-            .iter()
-            .filter(|node| node.id.0 < 20)
-            .all(|node| node.owner.is_none()));
+        assert!(
+            graph
+                .nodes
+                .iter()
+                .filter(|node| node.id.0 < 20)
+                .all(|node| node.owner.is_none())
+        );
         assert_eq!(
             graph
                 .nodes
@@ -1627,10 +1603,12 @@ mod tests {
         sink.calls.borrow_mut().clear();
         let empty = masks(None, None, 0, [-1; 4]);
         let empty_graph = describe_regions(&empty);
-        assert!(empty_graph
-            .nodes
-            .iter()
-            .all(|node| matches!(node.state, RegionState::Empty)));
+        assert!(
+            empty_graph
+                .nodes
+                .iter()
+                .all(|node| matches!(node.state, RegionState::Empty))
+        );
         publish_runtime_masks(&sink, &empty).unwrap();
         assert_eq!(
             sink.calls.borrow().as_slice(),
@@ -1899,11 +1877,13 @@ mod tests {
         assert_eq!(updated.masks.body_slot_face_indices, [-1, 0, -1, -1]);
         assert_eq!(updated.masks.body_rgba.as_deref(), Some(&[9; 8][..]));
         assert_eq!(held.masks.body_slot_face_indices, [0, 1, -1, -1]);
-        assert!(updated
-            .graph
-            .nodes
-            .iter()
-            .all(|node| node.owner != Some(first)));
+        assert!(
+            updated
+                .graph
+                .nodes
+                .iter()
+                .all(|node| node.owner != Some(first))
+        );
         assert!(updated.graph.instances.iter().any(|instance| {
             instance.id == first
                 && instance.state

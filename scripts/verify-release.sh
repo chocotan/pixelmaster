@@ -20,8 +20,12 @@ pnpm build
 printf '%s\n' '[release] Rust workspace, including mandatory manifested RAW goldens'
 cargo test --manifest-path src-tauri/Cargo.toml --workspace
 
-printf '%s\n' '[release] release-mode GPU characterization suite'
-cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin selftest
+printf '%s\n' '[release] product Halide process smoke (requires PM_HALIDE_WORKER + Halide root)'
+if [[ -n "${PM_HALIDE_WORKER:-}" && -n "${PM_HALIDE_ROOT:-}" ]]; then
+  cargo test --manifest-path src-tauri/Cargo.toml -p pm-engine --release --test product_halide_smoke -- --nocapture
+else
+  printf '%s\n' '[release] skip product Halide smoke: set PM_HALIDE_WORKER and PM_HALIDE_ROOT to enable'
+fi
 
 printf '%s\n' '[release] custom-protocol application build'
 cargo build --manifest-path src-tauri/Cargo.toml --release --features custom-protocol

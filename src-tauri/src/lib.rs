@@ -63,8 +63,9 @@ pub struct EngineSourceIdentity {
 }
 
 pub struct AppState {
-    pub engine: Arc<pm_engine::Engine>,
-    /// Source currently materialized in the shared Engine. Mutated only under selection_lock.
+    /// Product preview/export/source/sidecar owner (Halide-only after U7).
+    pub product: Arc<pm_engine::ProductHalideEngine>,
+    /// Source currently materialized in the product Halide owner. Mutated only under selection_lock.
     pub engine_source: Mutex<Option<EngineSourceIdentity>>,
     pub library: Mutex<Library>,
     /// lazily loaded SCRFD detector (models/ dir, PM_MODELS override)
@@ -84,7 +85,7 @@ pub struct AppState {
     /// LaMa patch 只在 Rust 运行时缓存；重启后需重新生成。
     pub inpaint_cache: Mutex<VecDeque<(String, Arc<RuntimeInpaintAssets>)>>,
     pub inpaint_sequence: std::sync::atomic::AtomicU64,
-    /// 序列化共享 Engine 的解码/分析/上传事务，防止快速选图交叉污染。
+    /// 序列化产品 source/sidecar 解码/分析/上传事务，防止快速选图交叉污染。
     pub selection_lock: tokio::sync::Mutex<()>,
     /// LaMa session 单实例串行，不能阻塞选图事务。
     pub inpaint_lock: tokio::sync::Mutex<()>,
@@ -126,8 +127,10 @@ pub fn run() {
         .setup(|app| {
             // Engine creation is async; block once at startup (spike).
             // M0 proper will show a splash with decode progress instead.
-            let engine = tauri::async_runtime::block_on(pm_engine::Engine::new())
-                .map_err(|e| format!("engine init failed: {e}"))?;
+            let worker = pm_engine::ProductHalideEngine::resolve_worker_path()
+                .map_err(|e| format!("halide worker resolve failed: {e:#}"))?;
+            let product = pm_engine::ProductHalideEngine::spawn(&worker)
+                .map_err(|e| format!("halide product engine init failed: {e:#}"))?;
             let home = app
                 .path()
                 .home_dir()
@@ -137,7 +140,7 @@ pub fn run() {
             let region_dependencies = build_region_dependencies()
                 .map_err(|error| format!("region dependency init failed: {error:#}"))?;
             app.manage(AppState {
-                engine: Arc::new(engine),
+                product: Arc::new(product),
                 engine_source: Mutex::new(None),
                 library: Mutex::new(Library::default()),
                 scrfd: Arc::new(Mutex::new(None)),

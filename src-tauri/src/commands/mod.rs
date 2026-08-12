@@ -5,16 +5,15 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::core::analysis_scheduler::{AnalysisJob, AnalysisPriority, AnalysisSeed};
 use crate::core::region_repository::{
-    recompute_source_fingerprint, snapshot_source, LoadedRegionSnapshot, RegionLoadOutcome,
-    RegionRepositoryCommit, SourceFingerprintRevisions,
+    LoadedRegionSnapshot, RegionLoadOutcome, RegionRepositoryCommit, SourceFingerprintRevisions,
+    recompute_source_fingerprint, snapshot_source,
 };
 #[cfg(test)]
 use crate::core::regions::describe_regions;
 use crate::core::regions::{
     describe_regions_with_context, identity_context_is_complete, identity_lineage_matches,
-    overlay_region_identity, publish_runtime_masks, remove_dangling_parents,
-    runtime_masks_for_context, validate_region_graph, validate_region_identity,
-    validate_runtime_masks,
+    overlay_region_identity, remove_dangling_parents, runtime_masks_for_context,
+    validate_region_graph, validate_region_identity, validate_runtime_masks,
 };
 use crate::{
     AppState, EngineSourceIdentity, RuntimeInpaintAsset, RuntimeInpaintAssets, RuntimeMasks,
@@ -621,7 +620,7 @@ mod skin_tone_tests {
 
 #[cfg(test)]
 mod artifact_outcome_tests {
-    use super::{runtime_masks_from_artifacts, ArtifactOutcome};
+    use super::{ArtifactOutcome, runtime_masks_from_artifacts};
     use pm_domain::{CoverageSummary, RegionState};
 
     fn body(rgba: Vec<u8>) -> pm_ai::body_parser::BodyInstances {
@@ -1100,21 +1099,51 @@ fn cached_inpaint_assets(state: &AppState, path: &str) -> Option<Arc<RuntimeInpa
     cached_inpaint_assets_in(&mut state.inpaint_cache.lock().unwrap(), path)
 }
 
-fn upload_inpaint_assets(
-    engine: &pm_engine::Engine,
+fn upload_product_inpaint_assets(
+    state: &AppState,
     assets: &RuntimeInpaintAssets,
 ) -> Result<(), String> {
-    let patches: Vec<_> = assets
+    let patches: Vec<([u32; 4], &[u8])> = assets
         .assets
         .iter()
-        .map(|asset| pm_engine::InpaintPatch {
-            rect: asset.rect,
-            rgba: asset.rgba.clone(),
-        })
+        .map(|asset| (asset.rect, asset.rgba.as_slice()))
         .collect();
-    engine
+    state
+        .product
         .set_inpaint_patches(&patches)
-        .map_err(|error| format!("上传修复 atlas 失败: {error}"))
+        .map_err(|error| format!("halide inpaint upload failed: {error:#}"))
+}
+
+fn upload_product_face_mask(state: &AppState, masks: &RuntimeMasks) -> Result<(), String> {
+    match masks.face_rgba.as_deref() {
+        Some(face) => state
+            .product
+            .set_face_mask_rgba(masks.width, masks.height, face)
+            .map_err(|error| format!("halide face mask upload failed: {error:#}")),
+        None => state
+            .product
+            .clear_face_mask()
+            .map_err(|error| format!("halide face mask clear failed: {error:#}")),
+    }
+}
+
+fn upload_product_local_mask(state: &AppState, masks: &RuntimeMasks) -> Result<(), String> {
+    match masks.body_rgba.as_deref() {
+        Some(body) => {
+            let union = body
+                .chunks_exact(4)
+                .map(|pixel| pixel[0])
+                .collect::<Vec<_>>();
+            state
+                .product
+                .set_local_mask(masks.width, masks.height, &union)
+                .map_err(|error| format!("halide local mask upload failed: {error:#}"))
+        }
+        None => state
+            .product
+            .set_local_mask(1, 1, &[0])
+            .map_err(|error| format!("halide local mask clear failed: {error:#}")),
+    }
 }
 
 fn inpaint_assets_fit_atlas(assets: &RuntimeInpaintAssets) -> bool {
@@ -1230,13 +1259,13 @@ pub async fn inpaint_prepare(
     let (photo_path, source_image) = {
         let _selection_guard = state.selection_lock.lock().await;
         ensure_current_photo(&state, &requested_photo_path)?;
-        let (source_width, source_height) = state.engine.source_size().ok_or("源图未加载")?;
+        let (source_width, source_height) = state.product.source_size().ok_or("源图未加载")?;
         validate_inpaint_request(&request, source_width, source_height)?;
         let [x, y, width, height] = request.roi;
         let source_image = state
-            .engine
+            .product
             .read_source_roi_rgb8(x, y, width, height)
-            .map_err(|error| format!("读取源图 ROI 失败: {error}"))?;
+            .map_err(|error| format!("读取源图 ROI 失败: {error:#}"))?;
         (requested_photo_path, source_image)
     };
     let mask = rasterize_inpaint_mask(&request);
@@ -1274,7 +1303,7 @@ pub async fn inpaint_prepare(
     {
         let _selection_guard = state.selection_lock.lock().await;
         if current_photo_path(&state).as_deref() == Some(photo_path.as_str()) {
-            upload_inpaint_assets(&state.engine, &assets)?;
+            upload_product_inpaint_assets(&state, &assets)?;
         }
     }
     Ok(summary)
@@ -1318,7 +1347,7 @@ pub async fn inpaint_remove(
         cache.push_back((photo_path, assets.clone()));
         assets
     };
-    upload_inpaint_assets(&state.engine, &assets)?;
+    upload_product_inpaint_assets(&state, &assets)?;
     Ok(assets
         .assets
         .iter()
@@ -1337,9 +1366,9 @@ pub async fn inpaint_clear(photo_path: String, state: State<'_, AppState>) -> Re
         .unwrap()
         .retain(|(key, _)| key != &photo_path);
     state
-        .engine
+        .product
         .set_inpaint_patches(&[])
-        .map_err(|error| format!("清空修复 atlas 失败: {error}"))
+        .map_err(|error| format!("清空修复 atlas 失败: {error:#}"))
 }
 
 #[cfg(test)]
@@ -2139,19 +2168,16 @@ async fn publish_region_analysis(
             return;
         }
     };
-    if let Err(error) = publish_runtime_masks(state.engine.as_ref(), &snapshot.masks) {
-        eprintln!("[region] GPU publication failed: {error}");
+    // Product Halide owns face/local sidecars; legacy wgpu face/body textures are no longer product inputs.
+    if let Err(error) = upload_product_face_mask(&state, &snapshot.masks) {
+        eprintln!("[region] product face mask upload failed: {error}");
         return;
     }
-    if let Some(context) = display_context {
-        if let Some((width, height)) = state.engine.source_size() {
-            state
-                .engine
-                .set_faces(&pack_faces_for_engine(&context.faces, width, height));
-        }
-    } else {
-        state.engine.set_faces(&[]);
+    if let Err(error) = upload_product_local_mask(&state, &snapshot.masks) {
+        eprintln!("[region] product local mask upload failed: {error}");
+        return;
     }
+    let _ = display_context; // face landmark geometry is consumed only for warp anchors on demand
     let revision = {
         let mut library = state.library.lock().unwrap();
         library.entries.get_mut(index).and_then(|entry| {
@@ -2337,19 +2363,39 @@ pub async fn select_photo(
         mip_levels: 0,
     };
     let source_key = fingerprint.cache_key();
-    state.engine.load_source(&img);
+    state
+        .product
+        .load_source(&img)
+        .map_err(|error| format!("halide source load failed: {error:#}"))?;
     *state.engine_source.lock().unwrap() = Some(EngineSourceIdentity {
         absolute_path: absolute_path.clone(),
         source_key: source_key.clone(),
     });
-    state.engine.set_anchors(&[]);
-    state.engine.set_faces(&[]);
-    publish_runtime_masks(state.engine.as_ref(), &RuntimeMasks::disabled())?;
+    state
+        .product
+        .set_geometry_anchors(&[])
+        .map_err(|error| format!("halide geometry clear failed: {error:#}"))?;
+    state
+        .product
+        .clear_face_mask()
+        .map_err(|error| format!("halide face mask clear failed: {error:#}"))?;
+    state
+        .product
+        .set_local_mask(1, 1, &[0])
+        .map_err(|error| format!("halide local mask clear failed: {error:#}"))?;
     if let Some(assets) = cached_inpaint_assets(&state, &cache_key) {
-        upload_inpaint_assets(&state.engine, &assets)?;
+        upload_product_inpaint_assets(&state, &assets)?;
+    } else {
+        state
+            .product
+            .set_inpaint_patches(&[])
+            .map_err(|error| format!("halide inpaint clear failed: {error:#}"))?;
     }
     for ch in 0..4u8 {
-        state.engine.set_curve_points(ch, &curves[ch as usize]);
+        state
+            .product
+            .set_curve_points(ch, &curves[ch as usize])
+            .map_err(|error| format!("halide curve upload failed: {error:#}"))?;
     }
 
     let source_key = fingerprint.cache_key();
@@ -2462,14 +2508,8 @@ pub async fn select_photo(
     state.library.lock().unwrap().entries[index].ai = ai.clone();
 
     if let Some(snapshot) = runtime_snapshot.as_ref() {
-        publish_runtime_masks(state.engine.as_ref(), &snapshot.masks)?;
-    }
-    if let Some(context) = ai.as_ref() {
-        state.engine.set_faces(&pack_faces_for_engine(
-            &context.faces,
-            img.width,
-            img.height,
-        ));
+        upload_product_face_mask(&state, &snapshot.masks)?;
+        upload_product_local_mask(&state, &snapshot.masks)?;
     }
     let mut params = params;
     params.active_face = resolve_active_face(active_instance_id, ai.as_ref(), params.active_face);
@@ -2499,7 +2539,7 @@ pub async fn select_photo(
     Ok(SelectResult {
         index,
         info: SourceInfo {
-            mip_levels: state.engine.mip_count(),
+            mip_levels: state.product.mip_count(),
             ..info
         },
         params,
@@ -2573,9 +2613,11 @@ pub async fn set_curve(
 ) -> Result<(), String> {
     let _selection_guard = state.selection_lock.lock().await;
     ensure_current_photo(&state, &photo_path)?;
+    let curve = pm_engine::CurvePreset::from_str(&preset);
     state
-        .engine
-        .set_curve(pm_engine::CurvePreset::from_str(&preset));
+        .product
+        .set_curve(curve)
+        .map_err(|error| format!("halide curve preset upload failed: {error:#}"))?;
     Ok(())
 }
 
@@ -2589,7 +2631,10 @@ pub async fn set_curve_points(
 ) -> Result<(), String> {
     let _selection_guard = state.selection_lock.lock().await;
     ensure_current_photo(&state, &photo_path)?;
-    state.engine.set_curve_points(channel, &points);
+    state
+        .product
+        .set_curve_points(channel, &points)
+        .map_err(|error| format!("halide curve upload failed: {error:#}"))?;
     let mut lib = state.library.lock().unwrap();
     if let Some(i) = lib.current {
         if let Some(e) = lib.entries.get_mut(i) {
@@ -2670,9 +2715,9 @@ pub async fn render_frame(
     update_warp(&state, &effective);
     let t_warp = t_start.elapsed();
     let frame = state
-        .engine
+        .product
         .render_rgba(w, h, &effective)
-        .map_err(|e| format!("render failed: {e}"))?;
+        .map_err(|e| format!("halide render failed: {e:#}"))?;
     let t_render = t_start.elapsed();
     ensure_current_photo(&state, &photo_path)?;
     if persist_params {
@@ -2725,8 +2770,8 @@ struct ProjectFile {
 #[cfg(test)]
 mod project_file_tests {
     use super::{
-        atomic_write_project, project_photo_curves, sync_save_snapshot, validate_project_version,
-        ProjectFile, ProjectPhoto,
+        ProjectFile, ProjectPhoto, atomic_write_project, project_photo_curves, sync_save_snapshot,
+        validate_project_version,
     };
 
     fn linear() -> Vec<(f32, f32)> {
@@ -3349,7 +3394,8 @@ pub async fn remove_photo(
     })
 }
 
-/// 液化锚点：从当前照片的 landmarks + 液化参数构建，写入引擎 storage buffer。
+/// 液化锚点：从当前照片的 landmarks + 液化参数构建，写入引擎 storage buffer，
+/// 并同步到产品 Halide Geometry sidecar。
 fn update_warp(state: &AppState, p: &pm_engine::AdjustParams) {
     let lp = pm_ai::warp::LiquifyParams {
         face_slim: p.face_slim,
@@ -3364,10 +3410,10 @@ fn update_warp(state: &AppState, p: &pm_engine::AdjustParams) {
         mouth_width: p.mouth_width,
     };
     if !lp.any_active() {
-        state.engine.set_anchors(&[]);
+        let _ = state.product.set_geometry_anchors(&[]);
         return;
     }
-    let Some((sw, sh)) = state.engine.source_size() else {
+    let Some((sw, sh)) = state.product.source_size() else {
         return;
     };
     let lib = state.library.lock().unwrap();
@@ -3410,57 +3456,9 @@ fn update_warp(state: &AppState, p: &pm_engine::AdjustParams) {
         }
         faces.push(arr);
     }
-    state.engine.set_anchors(&faces);
-}
-
-fn pack_faces_for_engine(faces: &[pm_ai::Face], width: u32, height: u32) -> Vec<[f32; 32]> {
-    let (width, height) = (width.max(1) as f32, height.max(1) as f32);
-    faces
-        .iter()
-        .take(8)
-        .map(|face| {
-            let mut packed = [0.0f32; 32];
-            packed[0..4].copy_from_slice(&[
-                face.bbox[0] / width,
-                face.bbox[1] / height,
-                face.bbox[2] / width,
-                face.bbox[3] / height,
-            ]);
-            for (index, keypoint) in face.kps.iter().enumerate() {
-                packed[4 + index * 2] = keypoint[0] / width;
-                packed[5 + index * 2] = keypoint[1] / height;
-            }
-            if let Some(regions) = face.regions {
-                packed[16..20].copy_from_slice(&[
-                    regions.eye_l[0] / width,
-                    regions.eye_l[1] / height,
-                    regions.eye_l[2] / width,
-                    0.0,
-                ]);
-                packed[20..24].copy_from_slice(&[
-                    regions.eye_r[0] / width,
-                    regions.eye_r[1] / height,
-                    regions.eye_r[2] / width,
-                    0.0,
-                ]);
-                packed[24..28].copy_from_slice(&[
-                    regions.mouth[0] / width,
-                    regions.mouth[1] / height,
-                    regions.mouth[2] / width,
-                    regions.mouth[3] / width,
-                ]);
-            }
-            let tone = face.skin_tone;
-            if tone
-                .iter()
-                .all(|value| value.is_finite() && (0.0..=1.0).contains(value))
-                && tone.iter().sum::<f32>() > 0.15
-            {
-                packed[28..32].copy_from_slice(&[tone[0], tone[1], tone[2], 1.0]);
-            }
-            packed
-        })
-        .collect()
+    if let Err(error) = state.product.set_geometry_anchors(&faces) {
+        eprintln!("[warp] halide geometry upload failed: {error:#}");
+    }
 }
 
 fn remap_body_slots(body_slots: &mut [i32; 4], face_index: usize) {
@@ -3632,15 +3630,13 @@ pub async fn delete_face(
         deleted_instance_id,
         Some(&context),
     );
-    if let Some((width, height)) = state.engine.source_size() {
-        let packed = pack_faces_for_engine(&faces, width, height);
-        state.engine.set_faces(&packed);
-    } else {
-        state.engine.set_faces(&[]);
-    }
+    let _ = faces;
     if let Some(snapshot) = updated.as_ref() {
-        if let Err(error) = publish_runtime_masks(state.engine.as_ref(), &snapshot.masks) {
-            eprintln!("[region] deleted-face mask republication failed: {error}");
+        if let Err(error) = upload_product_face_mask(&state, &snapshot.masks) {
+            eprintln!("[region] product face mask upload failed: {error}");
+        }
+        if let Err(error) = upload_product_local_mask(&state, &snapshot.masks) {
+            eprintln!("[region] product local mask upload failed: {error}");
         }
     }
     Ok(result)
@@ -3940,10 +3936,12 @@ mod analysis_contract_tests {
             project_display_region_bundle(&masks, &graph, &project, "source-a", true).unwrap();
         assert_eq!(adapted.body_slot_face_indices, [-1, 0, -1, -1]);
         assert_eq!(adapted.body_rgba, masks.body_rgba);
-        assert!(overlaid
-            .nodes
-            .iter()
-            .all(|node| node.owner != Some(deleted)));
+        assert!(
+            overlaid
+                .nodes
+                .iter()
+                .all(|node| node.owner != Some(deleted))
+        );
         assert_eq!(
             overlaid
                 .nodes
@@ -4184,8 +4182,8 @@ mod analysis_contract_tests {
 #[cfg(test)]
 mod person_state_tests {
     use super::{
-        delete_face_from_context, needs_pose_analysis, remove_face_and_remap, resolve_active_face,
-        FaceDeleteMutation,
+        FaceDeleteMutation, delete_face_from_context, needs_pose_analysis, remove_face_and_remap,
+        resolve_active_face,
     };
 
     fn face(person_id: u8) -> pm_ai::Face {
@@ -4356,10 +4354,12 @@ mod person_state_tests {
         assert_eq!(context.poses[0].face_index, None);
         assert_eq!(context.poses[0].instance_id, Some(first));
         assert_eq!(context.poses[1].face_index, Some(0));
-        assert!(context
-            .identity_ledger
-            .iter()
-            .all(|record| { record.state == pm_domain::InstanceState::Active }));
+        assert!(
+            context
+                .identity_ledger
+                .iter()
+                .all(|record| { record.state == pm_domain::InstanceState::Active })
+        );
     }
 
     #[test]
@@ -4486,12 +4486,11 @@ pub async fn export_current(
     params.active_face =
         resolve_active_face(active_instance_id, context.as_ref(), params.active_face);
     update_warp(&state, &params);
-    let engine = state.engine.clone();
+    let product = state.product.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let (sw, sh) = engine.source_size().ok_or("no source loaded")?;
-        let frame = engine
-            .render_rgba(sw, sh, &params)
-            .map_err(|e| format!("render failed: {e}"))?;
+        let frame = product
+            .export_rgba(&params)
+            .map_err(|e| format!("halide tiled export failed: {e:#}"))?;
         let (jpeg, _) = pm_engine::encode_jpeg(&frame, quality.clamp(1, 100))
             .map_err(|e| format!("encode failed: {e}"))?;
         std::fs::write(&path, jpeg).map_err(|e| format!("write failed: {e}"))?;

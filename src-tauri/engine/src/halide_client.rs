@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use pm_render_contract::{
     AiArtifactDescriptor, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ErrorCode,
     FailureAction, Lifecycle, Message, Packet, ProtocolError, ProtocolSocket, ReadOnlyMapping,
@@ -360,9 +360,7 @@ impl HalideClient {
             bail!("sidecar descriptor belongs to another source");
         }
         if source_revision != active.source_revision {
-            bail!(
-                "sidecar producer source revision does not match the active source revision"
-            );
+            bail!("sidecar producer source revision does not match the active source revision");
         }
         let key = ReplayKey::Sidecar(kind);
         if self.replay.get(&key).is_some_and(|current| {
@@ -706,14 +704,8 @@ impl HalideClient {
         }
         self.lifecycle.begin_render(snapshot)?;
         let deadline = Instant::now() + timeout;
-        let first_attempt = self.request_frame_once(
-            snapshot,
-            region,
-            purpose,
-            deadline,
-            operation,
-            parameters,
-        );
+        let first_attempt =
+            self.request_frame_once(snapshot, region, purpose, deadline, operation, parameters);
         match first_attempt {
             Ok(mapping) => {
                 self.record_accepted_parameters(snapshot, parameters.as_ref());
@@ -793,11 +785,10 @@ impl HalideClient {
             if snapshot.params_revision < accepted.revision {
                 bail!("parameter revision is older than the accepted parameter identity");
             }
-            if snapshot.params_revision == accepted.revision && !parameters.bitwise_eq(&accepted.block)
+            if snapshot.params_revision == accepted.revision
+                && !parameters.bitwise_eq(&accepted.block)
             {
-                bail!(
-                    "parameter revision is not bound to the previously accepted parameter block"
-                );
+                bail!("parameter revision is not bound to the previously accepted parameter block");
             }
         }
         Ok(())
@@ -1282,12 +1273,14 @@ mod tests {
     #[test]
     fn only_explicit_retryable_renderer_failures_use_fault_restart() {
         for code in [ErrorCode::Deadline, ErrorCode::RendererUnavailable] {
-            assert!(WorkerAttemptError {
-                code,
-                retryable: true,
-                detail: String::new(),
-            }
-            .requires_fault_restart());
+            assert!(
+                WorkerAttemptError {
+                    code,
+                    retryable: true,
+                    detail: String::new(),
+                }
+                .requires_fault_restart()
+            );
         }
         for (code, retryable) in [
             (ErrorCode::RendererUnavailable, false),
@@ -1295,12 +1288,14 @@ mod tests {
             (ErrorCode::BadDescriptor, true),
             (ErrorCode::StaleRevision, true),
         ] {
-            assert!(!WorkerAttemptError {
-                code,
-                retryable,
-                detail: String::new(),
-            }
-            .requires_fault_restart());
+            assert!(
+                !WorkerAttemptError {
+                    code,
+                    retryable,
+                    detail: String::new(),
+                }
+                .requires_fault_restart()
+            );
         }
     }
 
@@ -1353,14 +1348,16 @@ mod tests {
             },
             fds: vec![stale.into_fd()],
         };
-        assert!(validate_frame_response(
-            &mut lifecycle,
-            8,
-            snapshot(3),
-            RenderExtent::preview(1, 1).unwrap(),
-            stale_packet,
-        )
-        .is_err());
+        assert!(
+            validate_frame_response(
+                &mut lifecycle,
+                8,
+                snapshot(3),
+                RenderExtent::preview(1, 1).unwrap(),
+                stale_packet,
+            )
+            .is_err()
+        );
         assert_eq!(lifecycle.state(), RendererState::Rendering);
     }
 }

@@ -1,12 +1,12 @@
+use crate::core::regions::{
+    LEGACY_RUNTIME_PRODUCER, RuntimeMasks, validate_region_graph, validate_region_identity,
+    validate_runtime_masks,
+};
 #[cfg(test)]
 use crate::core::regions::{describe_regions, describe_regions_with_context};
-use crate::core::regions::{
-    validate_region_graph, validate_region_identity, validate_runtime_masks, RuntimeMasks,
-    LEGACY_RUNTIME_PRODUCER,
-};
 use anyhow::{Context, Result};
 use pm_domain::{
-    RegionGraph, RegionKind, RegionState, SourceFingerprint, SOURCE_FINGERPRINT_SCHEMA_VERSION,
+    RegionGraph, RegionKind, RegionState, SOURCE_FINGERPRINT_SCHEMA_VERSION, SourceFingerprint,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1055,11 +1055,13 @@ mod tests {
         assert_eq!(snapshot.masks.source_width, 6000);
         assert_eq!(snapshot.masks.source_height, 4000);
         assert_eq!((snapshot.masks.width, snapshot.masks.height), (1024, 683));
-        assert!(snapshot
-            .graph
-            .nodes
-            .iter()
-            .all(|node| { node.extent.width == 6000 && node.extent.height == 4000 }));
+        assert!(
+            snapshot
+                .graph
+                .nodes
+                .iter()
+                .all(|node| { node.extent.width == 6000 && node.extent.height == 4000 })
+        );
     }
 
     #[test]
@@ -1131,9 +1133,11 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hydrated.graph.as_ref(), &graph);
-        assert!(runtime
-            .get_for_source("/moved/photo.jpg", &source.cache_key())
-            .is_some());
+        assert!(
+            runtime
+                .get_for_source("/moved/photo.jpg", &source.cache_key())
+                .is_some()
+        );
     }
 
     #[test]
@@ -1176,18 +1180,22 @@ mod tests {
         assert!(matches!(snapshot.masks.face_state, RegionState::Stale));
         assert_eq!(snapshot.masks.body_rgba.as_deref(), Some(body.as_slice()));
         assert_eq!(snapshot.masks.body_mode, 1);
-        assert!(snapshot
-            .graph
-            .nodes
-            .iter()
-            .filter(|node| node.kind != RegionKind::BodySkin)
-            .all(|node| matches!(node.state, RegionState::Stale)));
-        assert!(snapshot
-            .graph
-            .nodes
-            .iter()
-            .filter(|node| node.kind == RegionKind::BodySkin)
-            .all(|node| matches!(node.state, RegionState::Ready { .. })));
+        assert!(
+            snapshot
+                .graph
+                .nodes
+                .iter()
+                .filter(|node| node.kind != RegionKind::BodySkin)
+                .all(|node| matches!(node.state, RegionState::Stale))
+        );
+        assert!(
+            snapshot
+                .graph
+                .nodes
+                .iter()
+                .filter(|node| node.kind == RegionKind::BodySkin)
+                .all(|node| matches!(node.state, RegionState::Ready { .. }))
+        );
         validate_runtime_masks(&snapshot.masks).unwrap();
     }
 
