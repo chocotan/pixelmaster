@@ -3360,19 +3360,29 @@ fn repeated_retryable_renderer_failure_becomes_unavailable() {
     use std::os::unix::fs::PermissionsExt;
 
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
-    let wrapper = std::env::temp_dir().join(format!(
-        "pm-worker-render-failure-repeat-{}.sh",
-        std::process::id()
-    ));
+    let temp = std::env::temp_dir();
+    let token = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let wrapper = temp.join(format!("pm-worker-render-failure-repeat-{token}.sh"));
+    let wrapper_tmp = temp.join(format!("pm-worker-render-failure-repeat-{token}.tmp"));
+    let _ = std::fs::remove_file(&wrapper);
+    let _ = std::fs::remove_file(&wrapper_tmp);
     let quoted_worker = worker.replace('\'', "'\\''");
     std::fs::write(
-        &wrapper,
+        &wrapper_tmp,
         format!("#!/bin/sh\nPM_HALIDE_TEST_RENDER_FAILURES=1 exec '{quoted_worker}' \"$@\"\n"),
     )
     .unwrap();
-    let mut permissions = std::fs::metadata(&wrapper).unwrap().permissions();
+    let mut permissions = std::fs::metadata(&wrapper_tmp).unwrap().permissions();
     permissions.set_mode(0o700);
-    std::fs::set_permissions(&wrapper, permissions).unwrap();
+    std::fs::set_permissions(&wrapper_tmp, permissions).unwrap();
+    std::fs::rename(&wrapper_tmp, &wrapper).unwrap();
 
     let engine = pm_engine::HalideEngine::spawn(&wrapper).unwrap();
     let source_snapshot = snapshot(611, 1);
