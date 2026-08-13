@@ -24,7 +24,7 @@ pub use halide_engine::HalideEngine;
 pub use halide_params::{
     HalideParameterSnapshot, HalideSidecarDescriptor, HALIDE_PARAMETER_SCHEMA_REVISION,
 };
-pub use pm_render_contract::RendererState;
+pub use pm_render_contract::{RendererState, SourceRgbStatistics, SourceRgbStatisticsRegion};
 pub use product_halide::{ProductExportTilePlan, ProductHalideEngine, PRODUCT_EXPORT_TILE_EDGE};
 
 pub use decode::{
@@ -81,8 +81,9 @@ pub struct AdjustParams {
     pub calib_gs: f32,
     pub calib_bh: f32,
     pub calib_bs: f32,
-    // ---- 局部影调（主体/背景蒙版内的影调链）----
-    pub lt_mask: f32,     // 0=off 1=主体 2=背景
+    // ---- 局部影调（实例 x 语义蒙版内的影调链）----
+    pub lt_mask: f32,     // 0=off 1=all people 2=background 3..6=person slot 0..3
+    pub lt_semantic: f32, // 0=whole person 1=face skin 2=all skin 3=clothes 4=hair
     pub lt_exposure: f32, // -5..5
     pub lt_contrast: f32, // -100..100
     pub lt_brightness: f32,
@@ -189,6 +190,7 @@ impl Default for AdjustParams {
             calib_bh: 0.0,
             calib_bs: 0.0,
             lt_mask: 0.0,
+            lt_semantic: 0.0,
             lt_exposure: 0.0,
             lt_contrast: 0.0,
             lt_brightness: 0.0,

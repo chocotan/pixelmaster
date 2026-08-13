@@ -20,6 +20,11 @@ export interface ExifInfo {
   focal: string;
 }
 
+export interface SourceRgbStatistics {
+  rgb: [number, number, number];
+  samples: number;
+}
+
 export interface SourceInfo {
   width: number;
   height: number;
@@ -75,8 +80,10 @@ export interface RenderParams {
   calibGS: number;
   calibBH: number;
   calibBS: number;
-  /** 局部影调：蒙版 0=off 1=主体 2=背景 */
+  /** 一级蒙版：0=off 1=全部人物 2=背景 3..6=人物槽 0..3 */
   ltMask: number;
+  /** 二级语义：0=整个人物 1=脸部皮肤 2=全部皮肤 3=服饰 4=头发 */
+  ltSemantic: number;
   ltExposure: number;
   ltContrast: number;
   ltBrightness: number;
@@ -187,6 +194,7 @@ export const defaultParams = (): RenderParams => ({
   calibBH: 0,
   calibBS: 0,
   ltMask: 0,
+  ltSemantic: 0,
   ltExposure: 0,
   ltContrast: 0,
   ltBrightness: 0,

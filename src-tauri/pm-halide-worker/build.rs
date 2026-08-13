@@ -50,6 +50,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", repo_root.join(path).display());
     }
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ARCHIVE");
+    println!("cargo:rerun-if-env-changed=PM_HALIDE_DEV_AOT_DIR");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ROOT");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_SOURCE_ROOT");
     let cpu = env::var_os("CARGO_FEATURE_HALIDE_CPU").is_some();
@@ -91,24 +92,44 @@ fn main() {
     } else {
         ("cuda", "host-cuda-cuda_capability_86")
     };
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("halide-{backend}"));
-    let mut build = Command::new("bash");
-    if backend == "cuda" {
-        build.arg(repo_root.join("scripts/build-halide-pipeline.sh"));
+    let out_dir = if let Some(dev_dir) = env::var_os("PM_HALIDE_DEV_AOT_DIR") {
+        let dev_profile = env::var("OPT_LEVEL").as_deref() == Ok("0")
+            && env::var("DEBUG").as_deref() == Ok("true");
+        if !dev_profile {
+            panic!("PM_HALIDE_DEV_AOT_DIR is restricted to unoptimized debug builds");
+        }
+        let dev_dir = PathBuf::from(dev_dir);
+        if !dev_dir.is_dir() {
+            panic!(
+                "PM_HALIDE_DEV_AOT_DIR is not a directory: {}",
+                dev_dir.display()
+            );
+        }
+        println!("cargo:rerun-if-changed={}", dev_dir.display());
+        dev_dir
     } else {
-        build
-            .arg(repo_root.join("scripts/build-halide-portable.sh"))
-            .arg("--backend")
-            .arg(backend);
-    }
-    let status = build
-        .arg("--out")
-        .arg(&out_dir)
-        .current_dir(repo_root)
-        .status()
-        .expect("failed to launch Halide AOT build");
-    if !status.success() {
-        panic!("Halide {backend} AOT build failed with {status}");
+        PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("halide-{backend}"))
+    };
+    let reuse_dev_aot = env::var_os("PM_HALIDE_DEV_AOT_DIR").is_some();
+    let mut build = Command::new("bash");
+    if !reuse_dev_aot {
+        if backend == "cuda" {
+            build.arg(repo_root.join("scripts/build-halide-pipeline.sh"));
+        } else {
+            build
+                .arg(repo_root.join("scripts/build-halide-portable.sh"))
+                .arg("--backend")
+                .arg(backend);
+        }
+        let status = build
+            .arg("--out")
+            .arg(&out_dir)
+            .current_dir(repo_root)
+            .status()
+            .expect("failed to launch Halide AOT build");
+        if !status.success() {
+            panic!("Halide {backend} AOT build failed with {status}");
+        }
     }
 
     let native_dir = out_dir.join("cmake");

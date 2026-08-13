@@ -496,11 +496,8 @@ impl SweepRenderer {
             *source_id,
             curve_revision,
         )?;
-        let curve = SealedMemfd::create(
-            "pm-halide-tonecheck-curve",
-            curve_descriptor,
-            &curve_bytes,
-        )?;
+        let curve =
+            SealedMemfd::create("pm-halide-tonecheck-curve", curve_descriptor, &curve_bytes)?;
         engine.load_sidecar(SidecarKind::Curve, curve, *source_revision)?;
         let snapshot = RevisionSnapshot {
             source_id: *source_id,
@@ -839,12 +836,13 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let report = root.join("performance-report.json");
 
-        assert!(publish_qualified_performance_report(&root, b"failure", 51.0, Some(50.0))
-            .is_err());
+        assert!(publish_qualified_performance_report(&root, b"failure", 51.0, Some(50.0)).is_err());
         assert!(!report.exists());
-        assert!(std::fs::read_dir(&root)
+        assert!(std::fs::read_dir(&root).unwrap().all(|entry| !entry
             .unwrap()
-            .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp")));
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp")));
 
         publish_qualified_performance_report(&root, b"pass", 49.0, Some(50.0)).unwrap();
         assert_eq!(std::fs::read(&report).unwrap(), b"pass");
@@ -860,80 +858,78 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().collect();
     let raw_path = args.get(1).map(PathBuf::from).unwrap_or_else(default_raw);
     let output_dir = args
-    .get(2)
-    .map(PathBuf::from)
-    .unwrap_or_else(|| PathBuf::from("/tmp/pixelmaster-tonecheck"));
+        .get(2)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/pixelmaster-tonecheck"));
     anyhow::ensure!(raw_path.is_file(), "RAW input is missing");
     std::fs::create_dir_all(&output_dir)
-    .with_context(|| format!("create {}", output_dir.display()))?;
+        .with_context(|| format!("create {}", output_dir.display()))?;
 
     let pinned_input = PinnedInput::snapshot(&raw_path)?;
     println!("decoding sealed input sha256={}", pinned_input.sha256());
     let decoded = decode_file_with_route(pinned_input.path(), &raw_path)?;
     if let Some(path) = std::env::var_os("PM_TONECHECK_DUMP_SOURCE") {
-    std::fs::write(PathBuf::from(path), &decoded.pixels_f16)?;
+        std::fs::write(PathBuf::from(path), &decoded.pixels_f16)?;
     }
     let out_width = std::env::var("PM_TONECHECK_WIDTH")
-    .ok()
-    .map(|value| value.parse::<u32>())
-    .transpose()
-    .context("PM_TONECHECK_WIDTH must be an integer")?
-    .unwrap_or(512);
+        .ok()
+        .map(|value| value.parse::<u32>())
+        .transpose()
+        .context("PM_TONECHECK_WIDTH must be an integer")?
+        .unwrap_or(512);
     anyhow::ensure!(
-    (1..=4096).contains(&out_width),
-    "tonecheck width is out of range"
+        (1..=4096).contains(&out_width),
+        "tonecheck width is out of range"
     );
     let out_height = ((decoded.height as f64 / decoded.width as f64) * out_width as f64)
-    .round()
-    .max(1.0) as u32;
+        .round()
+        .max(1.0) as u32;
     let local_mask = ellipse_mask(out_width, out_height);
-    let save_frames =
-    std::env::var_os("PM_TONECHECK_SAVE_FRAMES").is_none_or(|value| value != "0");
+    let save_frames = std::env::var_os("PM_TONECHECK_SAVE_FRAMES").is_none_or(|value| value != "0");
     let worker = std::env::var_os("PM_HALIDE_WORKER")
-    .map(PathBuf::from)
-    .context("tonecheck requires PM_HALIDE_WORKER; the retired wgpu path has been deleted")?;
+        .map(PathBuf::from)
+        .context("tonecheck requires PM_HALIDE_WORKER; the retired wgpu path has been deleted")?;
     anyhow::ensure!(
-    worker.is_file(),
-    "PM_HALIDE_WORKER is missing: {}",
-    worker.display()
+        worker.is_file(),
+        "PM_HALIDE_WORKER is missing: {}",
+        worker.display()
     );
     let canonical_aot_dir = std::env::var_os("PM_HALIDE_CANONICAL_AOT_DIR")
-    .map(PathBuf::from)
-    .context("Halide tonecheck requires PM_HALIDE_CANONICAL_AOT_DIR for exact provenance")?;
+        .map(PathBuf::from)
+        .context("Halide tonecheck requires PM_HALIDE_CANONICAL_AOT_DIR for exact provenance")?;
     let mut provenance = HalideProvenance::verify(&worker, &canonical_aot_dir)?;
     println!(
-    "rendering through provenance-verified Halide worker sha256={}",
-    provenance.worker_sha256()
+        "rendering through provenance-verified Halide worker sha256={}",
+        provenance.worker_sha256()
     );
     let renderer = halide_renderer(
-    provenance.take_measured_worker()?,
-    &decoded,
-    out_width,
-    out_height,
-    &local_mask,
+        provenance.take_measured_worker()?,
+        &decoded,
+        out_width,
+        out_height,
+        &local_mask,
     )?;
     provenance.verify_worker_process(renderer.halide_worker_pid()?)?;
     let halide_provenance = Some(provenance);
     let is_halide_export = renderer.uses_halide_export_schedule();
     let presets = presets();
     anyhow::ensure!(
-    HALIDE_WARMUP_COUNT > 0,
-    "Halide warmed-preview qualification requires an explicit warm-up"
+        HALIDE_WARMUP_COUNT > 0,
+        "Halide warmed-preview qualification requires an explicit warm-up"
     );
     for warmup_index in 0..HALIDE_WARMUP_COUNT {
-    let preset = &presets[warmup_index % presets.len()];
-    let warmup_ms =
-        renderer.warm_up(warmup_index, preset, out_width, out_height, &local_mask)?;
-    println!(
-        "Halide U5 warm-up {}/{} completed in {warmup_ms:.3}ms (excluded)",
-        warmup_index + 1,
-        HALIDE_WARMUP_COUNT
-    );
+        let preset = &presets[warmup_index % presets.len()];
+        let warmup_ms =
+            renderer.warm_up(warmup_index, preset, out_width, out_height, &local_mask)?;
+        println!(
+            "Halide U5 warm-up {}/{} completed in {warmup_ms:.3}ms (excluded)",
+            warmup_index + 1,
+            HALIDE_WARMUP_COUNT
+        );
     }
     let warmup_count = HALIDE_WARMUP_COUNT;
     let thumb_width = 192u32;
-    let thumb_height =
-        ((out_height as f64 / out_width as f64) * thumb_width as f64).round() as u32;
+    let thumb_height = ((out_height as f64 / out_width as f64) * thumb_width as f64).round() as u32;
     let columns = 4u32;
     let rows = (presets.len() as u32).div_ceil(columns);
     let cell_width = thumb_width + 8;
@@ -952,8 +948,7 @@ fn main() -> Result<()> {
     let mut render_latencies = Vec::with_capacity(presets.len());
 
     for (index, preset) in presets.into_iter().enumerate() {
-        let frame =
-            renderer.render_sample(index, &preset, out_width, out_height, &local_mask)?;
+        let frame = renderer.render_sample(index, &preset, out_width, out_height, &local_mask)?;
         render_latencies.push(frame.gpu_ms);
         let image = RgbaImage::from_raw(frame.width, frame.height, frame.rgba)
             .context("valid rendered frame")?;

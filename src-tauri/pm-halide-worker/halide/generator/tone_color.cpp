@@ -121,8 +121,6 @@ public:
     sampled_luma(x, y) = detail::luma(sampled, x, y);
     Func fine_luma{"u6_detail_fine_luma"};
     fine_luma(x, y) = detail::cross_blur_luma(sampled_luma, x, y, 1);
-    Func medium_luma{"u6_detail_medium_luma"};
-    medium_luma(x, y) = detail::cross_blur_luma(sampled_luma, x, y, 2);
     Func chroma_reference{"u6_chroma_reference"};
     chroma_reference(x, y, c) = detail::cardinal_average(sampled, x, y, c);
     Func chroma_reference_luma{"u6_chroma_reference_luma"};
@@ -133,20 +131,40 @@ public:
         sampled, sampled_luma, fine_luma, chroma_reference,
         chroma_reference_luma, x, y, c, p(kNoiseReduction), p(kColorNoise));
 
-    Expr mask_x = global_x * cast<float>(local_masks.dim(0).extent()) /
-                      cast<float>(canvas_width) -
+    Expr mask_x = (full_x + 0.5f) * cast<float>(local_masks.dim(0).extent()) /
+                      cast<float>(source_full_width) -
                   0.5f;
-    Expr mask_y = global_y * cast<float>(local_masks.dim(1).extent()) /
-                      cast<float>(canvas_height) -
+    Expr mask_y = (full_y + 0.5f) * cast<float>(local_masks.dim(1).extent()) /
+                      cast<float>(source_full_height) -
                   0.5f;
-    Expr mask_channel = select(p(kLocalMask) >= 1.5f, 1, 0);
+    Expr mask_x0 = cast<int>(floor(mask_x));
+    Expr mask_y0 = cast<int>(floor(mask_y));
+    Expr mask_tx = mask_x - floor(mask_x);
+    Expr mask_ty = mask_y - floor(mask_y);
+    Expr mask_semantic = clamp(cast<int>(round(p(kLocalSemantic))), 0, 4);
+    Expr requested_person = clamp(cast<int>(round(p(kLocalMask))) - 3, 0, 3);
+    auto bank_sample = [&](Expr channel) {
+      Expr top = lerp(bounded_masks(mask_x0, mask_y0, channel),
+                      bounded_masks(mask_x0 + 1, mask_y0, channel), mask_tx);
+      Expr bottom =
+          lerp(bounded_masks(mask_x0, mask_y0 + 1, channel),
+               bounded_masks(mask_x0 + 1, mask_y0 + 1, channel), mask_tx);
+      return clamp(finite_or_zero(lerp(top, bottom, mask_ty)), 0.0f, 1.0f);
+    };
+    Expr selected_person = bank_sample(requested_person * 5 + mask_semantic);
+    Expr all_people = max(bank_sample(mask_semantic),
+                          max(bank_sample(5 + mask_semantic),
+                              max(bank_sample(10 + mask_semantic),
+                                  bank_sample(15 + mask_semantic))));
+    Expr whole_person_union =
+        max(bank_sample(0),
+            max(bank_sample(5), max(bank_sample(10), bank_sample(15))));
+    Expr selector = clamp(cast<int>(round(p(kLocalMask))), 0, 6);
+    Expr selected_coverage =
+        select(selector == 1, all_people, selector == 2,
+               1.0f - whole_person_union, selector >= 3, selected_person, 0.0f);
     Func local_coverage{"u6_local_coverage"};
-    local_coverage(x, y) =
-        select(p(kLocalMask) > 0.5f,
-               clamp(bounded_masks(cast<int>(round(mask_x)),
-                                   cast<int>(round(mask_y)), mask_channel),
-                     0.0f, 1.0f),
-               0.0f);
+    local_coverage(x, y) = clamp(selected_coverage, 0.0f, 1.0f);
 
     Expr face_mask_x = (full_x + 0.5f) *
                            cast<float>(face_mask.dim(0).extent()) /
@@ -199,6 +217,10 @@ public:
     };
     Expr full_luma = detail::luma(denoised, x, y);
     Expr guide_luma = guide_sample(0, 0, 1);
+    Expr guide_base_luma =
+        (guide_luma * 4.0f + guide_sample(-1, 0, 1) + guide_sample(1, 0, 1) +
+         guide_sample(0, -1, 1) + guide_sample(0, 1, 1)) /
+        8.0f;
     Expr guide_dark = guide_sample(0, 0, 0);
     Expr guide_difference = guide_luma - full_luma;
     Expr range_weight =
@@ -230,24 +252,22 @@ public:
         p(kFaceBright), p(kFaceSkinUniform));
 
     Expr exposure_gain = pow(2.0f, clamp(p(kExposure), -5.0f, 5.0f));
-    Expr kelvin_shift = select(
-        p(kKelvin) > 0.0f, clamp((p(kKelvin) - 6500.0f) / 6500.0f, -0.7f, 0.7f),
-        clamp(p(kTemperature) / 100.0f, -1.0f, 1.0f));
-    Expr tint = clamp(p(kTint) / 100.0f, -1.0f, 1.0f);
-    Expr red = max(portrait_adjusted(x, y, 0), 0.0f) * exposure_gain *
-               pow(2.0f, kelvin_shift * 0.55f + tint * 0.12f);
-    Expr green = max(portrait_adjusted(x, y, 1), 0.0f) * exposure_gain *
-                 pow(2.0f, -tint * 0.30f);
-    Expr blue = max(portrait_adjusted(x, y, 2), 0.0f) * exposure_gain *
-                pow(2.0f, -kelvin_shift * 0.55f + tint * 0.12f);
+    Expr exposed_red = max(portrait_adjusted(x, y, 0), 0.0f) * exposure_gain;
+    Expr exposed_green = max(portrait_adjusted(x, y, 1), 0.0f) * exposure_gain;
+    Expr exposed_blue = max(portrait_adjusted(x, y, 2), 0.0f) * exposure_gain;
+    Func white_balanced{"u8_white_balanced"};
+    white_balanced(x, y, c) =
+        white_balance_channel(exposed_red, exposed_green, exposed_blue, c,
+                              p(kKelvin), p(kTemperature), p(kTint));
     Expr calibration_enabled = p(kCalibrationMatrixEnabled) > 0.5f;
-    Expr calibrated_value = red * p(kCalibrationMatrixBase + c * 3) +
-                            green * p(kCalibrationMatrixBase + c * 3 + 1) +
-                            blue * p(kCalibrationMatrixBase + c * 3 + 2);
+    Expr calibrated_value =
+        white_balanced(x, y, 0) * p(kCalibrationMatrixBase + c * 3) +
+        white_balanced(x, y, 1) * p(kCalibrationMatrixBase + c * 3 + 1) +
+        white_balanced(x, y, 2) * p(kCalibrationMatrixBase + c * 3 + 2);
     Func calibrated{"u5_calibrated"};
     calibrated(x, y, c) =
         max(finite_or_zero(select(calibration_enabled, calibrated_value,
-                                  select(c == 0, red, c == 1, green, blue))),
+                                  white_balanced(x, y, c))),
             0.0f);
 
     auto tone_channel = [&](Func color, Expr channel, int contrast_index,
@@ -256,50 +276,16 @@ public:
                             int brightness_index) {
       Expr luma = color(x, y, 0) * 0.2126f + color(x, y, 1) * 0.7152f +
                   color(x, y, 2) * 0.0722f;
-      Expr zone_highlights = clamp(p(highlights_index) / 100.0f, -1.0f, 1.0f);
-      Expr zone_shadows = clamp(p(shadows_index) / 100.0f, -1.0f, 1.0f);
-      Expr zone_whites = clamp(p(whites_index) / 100.0f, -1.0f, 1.0f);
-      Expr zone_blacks = clamp(p(blacks_index) / 100.0f, -1.0f, 1.0f);
-      Expr y0 = max(0.0f, zone_blacks * 0.04f);
-      Expr y1 =
-          max(y0 + 0.002f, 0.18f + zone_blacks * 0.10f + zone_shadows * 0.10f);
-      Expr y2 = max(y1 + 0.002f,
-                    0.50f + zone_shadows * 0.04f + zone_highlights * 0.04f);
-      Expr y3 = max(y2 + 0.002f,
-                    0.82f + zone_highlights * 0.10f + zone_whites * 0.10f);
-      Expr y4 = max(y3 + 0.002f, 1.0f + zone_whites * 0.04f);
-      Expr d0 = (y1 - y0) / 0.18f;
-      Expr d1 = (y2 - y1) / 0.32f;
-      Expr d2 = (y3 - y2) / 0.32f;
-      Expr d3 = (y4 - y3) / 0.18f;
-      Expr m1 = monotone_tangent(d0, d1);
-      Expr m2 = monotone_tangent(d1, d2);
-      Expr m3 = monotone_tangent(d2, d3);
-      Expr nonnegative_luma = max(luma, 0.0f);
-      Expr mapped_luma = select(
-          nonnegative_luma < 0.18f,
-          monotone_segment(nonnegative_luma, 0.0f, 0.18f, y0, y1, d0, m1),
-          nonnegative_luma < 0.50f,
-          monotone_segment(nonnegative_luma, 0.18f, 0.50f, y1, y2, m1, m2),
-          nonnegative_luma < 0.82f,
-          monotone_segment(nonnegative_luma, 0.50f, 0.82f, y2, y3, m2, m3),
-          nonnegative_luma <= 1.0f,
-          monotone_segment(nonnegative_luma, 0.82f, 1.0f, y3, y4, m3, d3),
-          y4 + (nonnegative_luma - 1.0f) * d3);
-      Expr brightness = clamp(p(brightness_index) / 100.0f, -1.0f, 1.0f);
-      Expr brightness_exponent = select(
-          brightness >= 0.0f, 1.0f / (1.0f + brightness), 1.0f - brightness);
-      mapped_luma = pow(max(mapped_luma, 0.0f), brightness_exponent);
-      Expr contrast_exponent =
-          clamp(1.0f + p(contrast_index) / 100.0f * 0.45f, 0.55f, 1.45f);
-      constexpr float contrast_pivot = 0.18f;
-      mapped_luma =
-          pow(max(mapped_luma, 1e-6f) / contrast_pivot, contrast_exponent) *
-          contrast_pivot;
-      Expr ratio = select(luma > 1e-6f, mapped_luma / luma, 0.0f);
-      return max(
-          select(luma > 1e-6f, color(x, y, channel) * ratio, mapped_luma),
-          0.0f);
+      Expr contrast_luma = contrast_mapped_luma(luma, p(contrast_index));
+      Expr correction_ev = tone_zone_correction_ev(
+          guide_luma, p(kToneLowEv), p(kToneMedianEv), p(kToneHighEv),
+          p(highlights_index), p(shadows_index), p(whites_index),
+          p(blacks_index), p(brightness_index));
+      Expr mapped_luma = contrast_luma * pow(2.0f, correction_ev);
+      Expr ratio = select(luma > 1.0f / 65536.0f, mapped_luma / luma, 0.0f);
+      return max(select(luma > 1.0f / 65536.0f, color(x, y, channel) * ratio,
+                        mapped_luma),
+                 0.0f);
     };
 
     Func global_tone{"u5_global_tone"};
@@ -327,41 +313,41 @@ public:
                           (1.0f - local_chroma));
     Expr local_adjusted =
         local_luma + (local_tone(x, y, c) - local_luma) * local_factor;
-    Func display_rgb{"u5_display_rgb"};
-    Expr global_shoulder_strength =
-        max(clamp(p(kContrast) / 100.0f, 0.0f, 1.0f),
-            max(clamp(p(kHighlights) / 100.0f, 0.0f, 1.0f),
-                max(clamp(p(kWhites) / 100.0f, 0.0f, 1.0f),
-                    clamp(p(kBrightness) / 100.0f, 0.0f, 1.0f))));
-    Expr local_shoulder_strength =
-        max(clamp(p(kLocalContrast) / 100.0f, 0.0f, 1.0f),
-            max(clamp(p(kLocalHighlights) / 100.0f, 0.0f, 1.0f),
-                max(clamp(p(kLocalWhites) / 100.0f, 0.0f, 1.0f),
-                    clamp(p(kLocalBrightness) / 100.0f, 0.0f, 1.0f))));
     Expr local_mix = local_coverage(x, y);
-    Expr shoulder_strength =
-        max(global_shoulder_strength, local_shoulder_strength * local_mix);
-    Expr blended_linear = lerp(global_tone(x, y, c), local_adjusted, local_mix);
+    Func blended_tone{"u8_blended_tone"};
+    blended_tone(x, y, c) =
+        lerp(global_tone(x, y, c), local_adjusted, local_mix);
+    Func blended_luma{"u8_blended_luma"};
+    blended_luma(x, y) = detail::luma(blended_tone, x, y);
+
     Expr effective_texture =
         clamp(p(kTexture) + local_mix * p(kLocalTexture), -100.0f, 100.0f);
     Expr effective_clarity =
         clamp(p(kClarity) + local_mix * p(kLocalClarity), -100.0f, 100.0f);
     Expr noise_detail_guard =
         1.0f - clamp(p(kNoiseReduction) / 100.0f, 0.0f, 1.0f) * 0.70f;
-    Expr structure = detail::structure_delta(
-                         sampled_luma(x, y), fine_luma(x, y), medium_luma(x, y),
-                         effective_texture, effective_clarity, p(kSharpen),
-                         p(kSharpenRadius), p(kSharpenDetail)) *
-                     noise_detail_guard;
-    Expr detailed_linear =
-        max(blended_linear + structure * (1.0f - repair_coverage(x, y)), 0.0f);
+    Expr structure_ev =
+        detail::structure_correction_ev(
+            sampled_luma(x, y), fine_luma(x, y), guide_luma, guide_base_luma,
+            blended_luma(x, y), effective_texture, effective_clarity,
+            p(kSharpen), p(kSharpenRadius), p(kSharpenDetail)) *
+        noise_detail_guard * (1.0f - repair_coverage(x, y));
+    Func detailed_tone{"u8_detailed_tone"};
+    detailed_tone(x, y, c) =
+        max(blended_tone(x, y, c) * pow(2.0f, structure_ev), 0.0f);
+    Expr detailed_luma = detail::luma(detailed_tone, x, y);
     Expr effective_exposure_gain =
         exposure_gain * lerp(1.0f, local_exposure_gain, local_mix);
-    Expr exposure_rolled =
-        exposure_highlight_rolloff(detailed_linear, effective_exposure_gain);
-    display_rgb(x, y, c) = clamp(linear_to_srgb(bounded_highlight_shoulder(
-                                     exposure_rolled, shoulder_strength)),
-                                 0.0f, 1.0f);
+    Expr display_luma =
+        exposure_highlight_luma(detailed_luma, effective_exposure_gain);
+    Expr display_ratio = select(detailed_luma > 1.0f / 65536.0f,
+                                display_luma / detailed_luma, 0.0f);
+    Func display_rgb{"u5_display_rgb"};
+    display_rgb(x, y, c) =
+        clamp(linear_to_srgb(select(detailed_luma > 1.0f / 65536.0f,
+                                    detailed_tone(x, y, c) * display_ratio,
+                                    display_luma)),
+              0.0f, 1.0f);
 
     auto apply_levels = [&](Expr value, Expr base) {
       Expr input_black = clamp(p(base), 0.0f, 0.999f);
@@ -615,8 +601,8 @@ public:
     inpaint_metadata.dim(1).set_bounds(0, 16);
     warp.dim(2).set_bounds(0, 2).set_stride(1);
     warp.dim(0).set_stride(2);
-    local_masks.dim(2).set_bounds(0, 2).set_stride(1);
-    local_masks.dim(0).set_stride(2);
+    local_masks.dim(2).set_bounds(0, 20).set_stride(1);
+    local_masks.dim(0).set_stride(20);
     params.dim(0).set_bounds(0, kRenderParameterFloats);
     source.set_estimates({{0, 1024}, {0, 768}, {0, 4}});
     detail_guide.set_estimates({{0, 256}, {0, 192}, {0, 2}});
@@ -625,7 +611,7 @@ public:
     inpaint_lookup.set_estimates({{0, 1024}, {0, 768}});
     inpaint_metadata.set_estimates({{0, 8}, {0, 16}});
     warp.set_estimates({{0, 512}, {0, 512}, {0, 2}});
-    local_masks.set_estimates({{0, 512}, {0, 512}, {0, 2}});
+    local_masks.set_estimates({{0, 512}, {0, 512}, {0, 20}});
     curves.set_estimates({{0, 1024}});
     color_editor.set_estimates({{0, 48}});
     params.set_estimates({{0, kRenderParameterFloats}});
@@ -648,6 +634,7 @@ public:
           .gpu_threads(x, y);
       inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
       repair_coverage.compute_at(frame, xi);
+      white_balanced.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       calibrated.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       skin_coverage.compute_at(frame, xi);
       portrait_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -655,6 +642,9 @@ public:
       local_coverage.compute_at(frame, xi);
       local_exposed.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       local_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      blended_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      blended_luma.compute_at(frame, xi);
+      detailed_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       curved.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       hsl_controls.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -670,6 +660,8 @@ public:
       sampled.compute_at(frame, y).bound(c, 0, 4).vectorize(x, 8).unroll(c);
       inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
       repair_coverage.compute_at(frame, y).vectorize(x, 8);
+      white_balanced.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
+          c);
       calibrated.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       skin_coverage.compute_at(frame, y).vectorize(x, 8);
       portrait_adjusted.compute_at(frame, y)
@@ -681,6 +673,11 @@ public:
       local_exposed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
           c);
       local_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      blended_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
+          c);
+      blended_luma.compute_at(frame, y).vectorize(x, 8);
+      detailed_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
+          c);
       display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       curved.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       hsl_controls.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(

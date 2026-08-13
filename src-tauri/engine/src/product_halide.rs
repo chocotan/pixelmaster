@@ -67,7 +67,7 @@ pub struct ProductHalideEngine {
     pending_source: Mutex<Option<PendingSource>>,
     curves: Mutex<CurveState>,
     face_mask: Mutex<Option<(u32, u32, Vec<u8>)>>,
-    local_mask: Mutex<Option<(u32, u32, Vec<u8>)>>,
+    local_mask: Mutex<Option<(u32, u32, u16, Vec<u8>)>>,
     geometry: Mutex<Option<(u32, Vec<u8>)>>,
     inpaint: Mutex<Option<(u64, Vec<u8>, MappingDescriptor)>>,
     next_source_id: AtomicU64,
@@ -427,6 +427,51 @@ impl ProductHalideEngine {
         Ok(output)
     }
 
+    pub fn source_rgb_statistics(
+        &self,
+        region: pm_render_contract::SourceRgbStatisticsRegion,
+    ) -> Result<pm_render_contract::SourceRgbStatistics> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        if let pm_render_contract::SourceRgbStatisticsRegion::SourceRoi {
+            x,
+            y,
+            width,
+            height,
+        } = region
+        {
+            anyhow::ensure!(
+                x <= source.width
+                    && y <= source.height
+                    && width <= source.width - x
+                    && height <= source.height - y,
+                "source RGB statistics ROI is outside the active source"
+            );
+        }
+        let active = self
+            .engine
+            .active_snapshot()?
+            .context("source RGB statistics require an active worker snapshot")?;
+        anyhow::ensure!(
+            active.source_id == source.source_id
+                && active.source_revision == source.source_revision,
+            "source RGB statistics active snapshot does not match the product source"
+        );
+        self.engine.source_rgb_statistics(active, region)
+    }
+
     pub fn set_curve_points(&self, channel: u8, points: &[(f32, f32)]) -> Result<()> {
         let _transition = self
             .source_transition
@@ -555,6 +600,16 @@ impl ProductHalideEngine {
     }
 
     pub fn set_local_mask(&self, width: u32, height: u32, mask: &[u8]) -> Result<()> {
+        self.set_local_mask_bank(width, height, 1, mask)
+    }
+
+    pub fn set_local_mask_bank(
+        &self,
+        width: u32,
+        height: u32,
+        channels: u16,
+        mask: &[u8],
+    ) -> Result<()> {
         let _transition = self
             .source_transition
             .read()
@@ -569,9 +624,9 @@ impl ProductHalideEngine {
             .expect("product halide source lock")
             .clone()
             .context("no Halide source loaded")?;
-        let expected = usize::try_from(u64::from(width) * u64::from(height))?;
-        if mask.len() != expected {
-            bail!("local mask length does not match its extent");
+        let expected = usize::try_from(u64::from(width) * u64::from(height) * u64::from(channels))?;
+        if !matches!(channels, 1 | 20) || mask.len() != expected {
+            bail!("local mask bank layout does not match its extent");
         }
         let revision = self.next_local_revision.fetch_add(1, Ordering::Relaxed);
         let descriptor = MappingDescriptor::tight(
@@ -579,7 +634,7 @@ impl ProductHalideEngine {
             ElementType::U8,
             width,
             height,
-            1,
+            channels,
             source.source_id,
             revision,
         )?;
@@ -587,7 +642,7 @@ impl ProductHalideEngine {
         self.engine
             .load_sidecar(SidecarKind::LocalTone, mapping, source.source_revision)?;
         *self.local_mask.lock().expect("product halide local lock") =
-            Some((width, height, mask.to_vec()));
+            Some((width, height, channels, mask.to_vec()));
         self.accepted_local_revision
             .store(revision, Ordering::Release);
         Ok(())
@@ -901,7 +956,7 @@ impl ProductHalideEngine {
             }
         }
         if snapshot.sidecars.local_tone != 0 {
-            if let Some((width, height, _)) = self
+            if let Some((width, height, channels, _)) = self
                 .local_mask
                 .lock()
                 .expect("product halide local lock")
@@ -914,7 +969,7 @@ impl ProductHalideEngine {
                         ElementType::U8,
                         width,
                         height,
-                        1,
+                        channels,
                         source.source_id,
                         snapshot.sidecars.local_tone,
                     )?,

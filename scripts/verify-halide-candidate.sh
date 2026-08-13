@@ -4,6 +4,7 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+unset PM_HALIDE_DEV_AOT_DIR
 
 if [[ -z "${PM_HALIDE_ARCHIVE:-}" && -z "${PM_HALIDE_ROOT:-}" ]]; then
   echo "verify-halide-candidate requires PM_HALIDE_ARCHIVE or PM_HALIDE_ROOT" >&2

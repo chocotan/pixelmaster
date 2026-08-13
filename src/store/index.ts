@@ -40,6 +40,7 @@ interface State {
   curves: CurvePoints[];
   activeCurveChannel: number;
   source: SourceInfo | null;
+  sourceKey: string | null;
   loading: boolean;
   fps: number;
   frameMs: number;
@@ -98,7 +99,7 @@ interface State {
   setHsl: (sector: number, channel: number, v: number) => void;
   setCurvePoints: (channel: number, p: CurvePoints) => void;
   setActiveCurveChannel: (c: number) => void;
-  setSource: (s: SourceInfo | null) => void;
+  setSource: (s: SourceInfo | null, sourceKey?: string | null) => void;
   setLoading: (b: boolean) => void;
   setPerf: (fps: number, frameMs: number) => void;
   setHistogram: (h: HistogramData | null) => void;
@@ -209,24 +210,27 @@ export const useStore = create<State>((set, get) => {
     set({ past: [...s.past.slice(-99), snapshotOf(s)], future: [] });
   };
 
-  const applySnapshot = async (snap: Snapshot) => {
+  const applySnapshot = async (snap: Snapshot): Promise<boolean> => {
     const s = get();
-    if (snap.photo !== s.currentIndex && s.photoSwitcher) {
+    if (snap.photo !== s.currentIndex) {
+      if (!s.photoSwitcher) return false;
       await s.photoSwitcher(snap.photo);
     }
-    const curvesChanged = JSON.stringify(snap.curves) !== JSON.stringify(get().curves);
+    const current = get();
+    if (current.currentIndex !== snap.photo) return false;
+    const photoPath = current.photos[current.currentIndex]?.path;
+    if (!photoPath) return false;
+    const curvesChanged = JSON.stringify(snap.curves) !== JSON.stringify(current.curves);
     set({
       params: cloneParams(snap.params),
       curves: cloneCurves(snap.curves),
-      activeFace: resolveActiveTarget(get().ai, snap.activeInstanceId, snap.activeFace),
+      activeFace: resolveActiveTarget(current.ai, snap.activeInstanceId, snap.activeFace),
       activeInstanceId: snap.activeInstanceId,
     });
     if (curvesChanged) {
-      const current = get();
-      const photoPath = current.photos[current.currentIndex]?.path;
-      if (!photoPath) return;
       for (let ch = 0; ch < 4; ch++) await pushCurve(ch, snap.curves[ch], photoPath);
     }
+    return true;
   };
 
   return {
@@ -234,6 +238,7 @@ export const useStore = create<State>((set, get) => {
     curves: linearCurves(),
     activeCurveChannel: 0,
     source: null,
+    sourceKey: null,
     loading: false,
     fps: 0,
     frameMs: 0,
@@ -315,9 +320,10 @@ export const useStore = create<State>((set, get) => {
       });
     },
     setActiveCurveChannel: (activeCurveChannel) => set({ activeCurveChannel }),
-    setSource: (source) =>
+    setSource: (source, sourceKey = null) =>
       set({
         source,
+        sourceKey: source ? sourceKey : null,
         photoSelectionError: source ? "" : get().photoSelectionError,
         inpaintStrokes: [],
         inpaintError: "",
@@ -338,6 +344,8 @@ export const useStore = create<State>((set, get) => {
         regionRevision: 0,
         activeFace: -1,
         activeInstanceId: null,
+        source: null,
+        sourceKey: null,
       }),
 
     setPhotos: (photos) => set({ photos }),
@@ -456,8 +464,16 @@ export const useStore = create<State>((set, get) => {
         const snap = s.past[s.past.length - 1];
         if (!snap) return;
         lastKey = "";
-        set({ past: s.past.slice(0, -1), future: [...s.future, snapshotOf(s)] });
-        await applySnapshot(snap);
+        const nextPast = s.past.slice(0, -1);
+        const nextFuture = [...s.future, snapshotOf(s)];
+        set({ past: nextPast, future: nextFuture });
+        if (!(await applySnapshot(snap))) {
+          set((current) =>
+            current.past === nextPast && current.future === nextFuture
+              ? { past: s.past, future: s.future }
+              : {},
+          );
+        }
       }),
     redo: () =>
       enqueueHistory(async () => {
@@ -465,8 +481,16 @@ export const useStore = create<State>((set, get) => {
         const snap = s.future[s.future.length - 1];
         if (!snap) return;
         lastKey = "";
-        set({ future: s.future.slice(0, -1), past: [...s.past, snapshotOf(s)] });
-        await applySnapshot(snap);
+        const nextFuture = s.future.slice(0, -1);
+        const nextPast = [...s.past, snapshotOf(s)];
+        set({ future: nextFuture, past: nextPast });
+        if (!(await applySnapshot(snap))) {
+          set((current) =>
+            current.past === nextPast && current.future === nextFuture
+              ? { past: s.past, future: s.future }
+              : {},
+          );
+        }
       }),
   };
 });

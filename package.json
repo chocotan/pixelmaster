@@ -14,6 +14,7 @@
     "test:tone-sweep:halide": "test -n \"$PM_HALIDE_WORKER\" && cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin tonecheck -- \"${PM_RAW_FILE:-example-arw/DSC08947.ARW}\" /tmp/pixelmaster-halide-tonecheck",
     "verify:example-raw": "bash scripts/verify-example-raw.sh --release",
     "halide:build": "bash scripts/build-halide-pipeline.sh",
+    "halide:dev-worker": "bash scripts/build-halide-dev-worker.sh",
     "halide:verify-generator-budget": "bash scripts/verify-halide-generator-budget.sh",
     "halide:verify-aot": "bash scripts/verify-halide-aot.sh",
     "halide:verify-candidate": "bash scripts/verify-halide-candidate.sh",

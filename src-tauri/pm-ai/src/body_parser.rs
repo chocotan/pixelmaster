@@ -1,6 +1,7 @@
 //! SCHP ATR-18 human parsing (INT8 ONNX).
-//! Produces an exposed-body-skin mask from face/arm/leg classes. The face
-//! parser mask is subtracted later in the shader, leaving neck/body skin.
+//! Produces whole-person, face-skin, all-skin, clothing/accessory, and hair
+//! masks. One shared pose-ownership field assigns every semantic to stable
+//! person slots; the legacy RGBA all-skin view remains available to beauty.
 
 use anyhow::{Context, Result};
 use ndarray::Array4;
@@ -14,6 +15,32 @@ const MEAN: [f32; 3] = [0.406, 0.456, 0.485];
 const STD: [f32; 3] = [0.225, 0.224, 0.229];
 
 const CLS_FACE: u8 = 11;
+const CLS_HAIR: u8 = 2;
+pub const LOCAL_TONE_PERSON_SLOTS: usize = 4;
+pub const LOCAL_TONE_SEMANTICS: usize = 5;
+pub const LOCAL_TONE_CHANNELS: usize = LOCAL_TONE_PERSON_SLOTS * LOCAL_TONE_SEMANTICS;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+#[repr(usize)]
+pub enum LocalToneSemantic {
+    WholePerson = 0,
+    FaceSkin = 1,
+    AllSkin = 2,
+    Clothes = 3,
+    Hair = 4,
+}
+
+#[derive(Debug, Clone)]
+pub struct BodySemanticMasks {
+    /// Interleaved whole-person, face-skin, all-skin, clothes, and hair masks.
+    pub interleaved: Vec<u8>,
+}
+
+impl BodySemanticMasks {
+    fn value(&self, pixel: usize, semantic: LocalToneSemantic) -> u8 {
+        self.interleaved[pixel * LOCAL_TONE_SEMANTICS + semantic as usize]
+    }
+}
 
 pub struct BodyParser {
     session: Session,
@@ -32,8 +59,8 @@ impl BodyParser {
         Ok(Self { session })
     }
 
-    /// Parse the full analysis image and return an 8-bit mask at image size.
-    pub fn parse(&mut self, img: &image::RgbImage) -> Result<Vec<u8>> {
+    /// Parse the full analysis image into five soft semantic masks at image size.
+    pub fn parse(&mut self, img: &image::RgbImage) -> Result<BodySemanticMasks> {
         let (iw, ih) = img.dimensions();
         let resized =
             image::imageops::resize(img, SIZE, SIZE, image::imageops::FilterType::Triangle);
@@ -162,36 +189,51 @@ impl BodyParser {
                 }
             }
         }
-        let mut out = vec![0u8; (iw * ih) as usize];
+        let mut out = vec![0u8; (iw * ih) as usize * LOCAL_TONE_SEMANTICS];
         for y in 0..ih {
             let sy = (y as usize * sh / ih as usize).min(sh - 1);
             for x in 0..iw {
                 let sx = (x as usize * sw / iw as usize).min(sw - 1);
-                let source_mask = small[sy * sw + sx] as f32 / 255.0;
-                if source_mask <= 0.0 {
-                    continue;
-                }
-                let pixel = img.get_pixel(x, y).0;
-                let score = skin_score(pixel, ref_cb, ref_cr);
-                out[(y * iw + x) as usize] = (255.0 * source_mask * score) as u8;
+                let source_index = sy * sw + sx;
+                let class = classes[source_index];
+                let pixel = (y * iw + x) as usize;
+                let base = pixel * LOCAL_TONE_SEMANTICS;
+                let rgb = img.get_pixel(x, y).0;
+                let score = skin_score(rgb, ref_cb, ref_cr);
+                let skin = small[source_index] as f32 / 255.0;
+                out[base + LocalToneSemantic::WholePerson as usize] =
+                    if class == 0 { 0 } else { 255 };
+                out[base + LocalToneSemantic::FaceSkin as usize] =
+                    if class == CLS_FACE { 255 } else { 0 };
+                out[base + LocalToneSemantic::AllSkin as usize] =
+                    (255.0 * skin * score).round().clamp(0.0, 255.0) as u8;
+                out[base + LocalToneSemantic::Clothes as usize] =
+                    if matches!(class, 5 | 6 | 7 | 9 | 10) {
+                        255
+                    } else {
+                        0
+                    };
+                out[base + LocalToneSemantic::Hair as usize] =
+                    if class == CLS_HAIR { 255 } else { 0 };
             }
         }
-        Ok(out)
+        Ok(BodySemanticMasks { interleaved: out })
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct BodyInstances {
-    /// Interleaved RGBA mask; each channel is one person slot.
+    /// Interleaved RGBA all-skin mask; each channel is one person slot.
     pub rgba: Vec<u8>,
+    /// Interleaved person-major local-tone semantic bank (4 people x 5 semantics).
+    pub local_tone_bank: Vec<u8>,
     /// Face index associated with each channel, or -1 when unused.
     pub slot_face_indices: [i32; 4],
     /// True when no reliable pose association exists and R contains the legacy union.
     pub legacy: bool,
 }
 
-/// Split the SCHP union mask by pose geometry. Connected components alone are
-/// insufficient because arms from two people can touch in group portraits.
+/// Split one compatibility all-skin union by pose geometry.
 pub fn split_body_mask(
     width: u32,
     height: u32,
@@ -200,11 +242,39 @@ pub fn split_body_mask(
     faces: &[Face],
 ) -> BodyInstances {
     let pixel_count = width as usize * height as usize;
-    let mut rgba = vec![0u8; pixel_count * 4];
-    if union.len() != pixel_count {
+    let mut interleaved = vec![0u8; pixel_count * LOCAL_TONE_SEMANTICS];
+    if union.len() == pixel_count {
+        for (pixel, value) in union.iter().copied().enumerate() {
+            interleaved[pixel * LOCAL_TONE_SEMANTICS + LocalToneSemantic::WholePerson as usize] =
+                value;
+            interleaved[pixel * LOCAL_TONE_SEMANTICS + LocalToneSemantic::AllSkin as usize] = value;
+        }
+    }
+    split_body_semantics(
+        width,
+        height,
+        &BodySemanticMasks { interleaved },
+        poses,
+        faces,
+    )
+}
+
+/// Split five SCHP semantic masks by one shared pose-ownership field.
+pub fn split_body_semantics(
+    width: u32,
+    height: u32,
+    semantics: &BodySemanticMasks,
+    poses: &[PoseInstance],
+    faces: &[Face],
+) -> BodyInstances {
+    let pixel_count = width as usize * height as usize;
+    let mut rgba = vec![0u8; pixel_count * LOCAL_TONE_PERSON_SLOTS];
+    let mut local_tone_bank = vec![0u8; pixel_count * LOCAL_TONE_CHANNELS];
+    if semantics.interleaved.len() != pixel_count * LOCAL_TONE_SEMANTICS {
         return BodyInstances {
             rgba,
-            slot_face_indices: [-1; 4],
+            local_tone_bank,
+            slot_face_indices: [-1; LOCAL_TONE_PERSON_SLOTS],
             legacy: true,
         };
     }
@@ -218,19 +288,25 @@ pub fn split_body_mask(
         })
         .collect();
     selected.sort_by_key(|pose| pose.person_id);
-    selected.truncate(4);
+    selected.truncate(LOCAL_TONE_PERSON_SLOTS);
     if selected.is_empty() {
-        for (index, value) in union.iter().copied().enumerate() {
-            rgba[index * 4] = value;
+        for pixel in 0..pixel_count {
+            rgba[pixel * LOCAL_TONE_PERSON_SLOTS] =
+                semantics.value(pixel, LocalToneSemantic::AllSkin);
+            for semantic in 0..LOCAL_TONE_SEMANTICS {
+                local_tone_bank[pixel * LOCAL_TONE_CHANNELS + semantic] =
+                    semantics.interleaved[pixel * LOCAL_TONE_SEMANTICS + semantic];
+            }
         }
         return BodyInstances {
             rgba,
-            slot_face_indices: [-1; 4],
+            local_tone_bank,
+            slot_face_indices: [-1; LOCAL_TONE_PERSON_SLOTS],
             legacy: true,
         };
     }
 
-    let mut slot_face_indices = [-1; 4];
+    let mut slot_face_indices = [-1; LOCAL_TONE_PERSON_SLOTS];
     for (slot, pose) in selected.iter().enumerate() {
         slot_face_indices[slot] = pose.face_index.unwrap() as i32;
     }
@@ -238,12 +314,12 @@ pub fn split_body_mask(
     let ownership_width = width.div_ceil(ownership_scale) as usize;
     let ownership_height = height.div_ceil(ownership_scale) as usize;
     let mut occupied = vec![false; ownership_width * ownership_height];
-    for (index, value) in union.iter().copied().enumerate() {
-        if value == 0 {
+    for pixel in 0..pixel_count {
+        if semantics.value(pixel, LocalToneSemantic::WholePerson) == 0 {
             continue;
         }
-        let x = index % width as usize;
-        let y = index / width as usize;
+        let x = pixel % width as usize;
+        let y = pixel / width as usize;
         occupied[(y / ownership_scale as usize) * ownership_width + x / ownership_scale as usize] =
             true;
     }
@@ -263,12 +339,9 @@ pub fn split_body_mask(
             }
         }
     }
-    for (index, union_value) in union.iter().copied().enumerate() {
-        if union_value == 0 {
-            continue;
-        }
-        let x = index % width as usize;
-        let y = index / width as usize;
+    for pixel in 0..pixel_count {
+        let x = pixel % width as usize;
+        let y = pixel / width as usize;
         let owner =
             owners[(y / ownership_scale as usize) * ownership_width + x / ownership_scale as usize];
         if owner < 0 {
@@ -276,10 +349,18 @@ pub fn split_body_mask(
         }
         let slot = owner as usize;
         let reliability = selected[slot].reliability.clamp(0.20, 1.0);
-        rgba[index * 4 + slot] = (union_value as f32 * reliability).round() as u8;
+        for semantic in 0..LOCAL_TONE_SEMANTICS {
+            let value = semantics.interleaved[pixel * LOCAL_TONE_SEMANTICS + semantic];
+            local_tone_bank[pixel * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS + semantic] =
+                (value as f32 * reliability).round() as u8;
+        }
+        rgba[pixel * LOCAL_TONE_PERSON_SLOTS + slot] = local_tone_bank[pixel * LOCAL_TONE_CHANNELS
+            + slot * LOCAL_TONE_SEMANTICS
+            + LocalToneSemantic::AllSkin as usize];
     }
     BodyInstances {
         rgba,
+        local_tone_bank,
         slot_face_indices,
         legacy: false,
     }
@@ -480,6 +561,50 @@ mod tests {
         assert_eq!(split.rgba[(20 * width + 20) * 4 + 1], 0);
         assert!(split.rgba[(20 * width + 80) * 4 + 1] > 0);
         assert_eq!(split.rgba[(20 * width + 80) * 4], 0);
+    }
+
+    #[test]
+    fn semantic_bank_uses_one_person_owner_for_every_semantic() {
+        let (width, height) = (100usize, 40usize);
+        let mut interleaved = vec![0; width * height * LOCAL_TONE_SEMANTICS];
+        for pixel in 0..width * height {
+            let x = pixel % width;
+            let values = if x < 50 {
+                [255, 11, 22, 33, 44]
+            } else {
+                [255, 55, 66, 77, 88]
+            };
+            interleaved[pixel * LOCAL_TONE_SEMANTICS..(pixel + 1) * LOCAL_TONE_SEMANTICS]
+                .copy_from_slice(&values);
+        }
+        let faces = vec![face(0, 24.0), face(1, 76.0)];
+        let poses = vec![
+            pose(0, 0, [0.0, 0.0, 48.0, 40.0], 24.0),
+            pose(1, 1, [52.0, 0.0, 100.0, 40.0], 76.0),
+        ];
+        let split = split_body_semantics(
+            width as u32,
+            height as u32,
+            &BodySemanticMasks { interleaved },
+            &poses,
+            &faces,
+        );
+
+        let left = (20 * width + 20) * LOCAL_TONE_CHANNELS;
+        assert_eq!(
+            &split.local_tone_bank[left..left + 5],
+            &[255, 11, 22, 33, 44]
+        );
+        assert_eq!(&split.local_tone_bank[left + 5..left + 10], &[0; 5]);
+        assert_eq!(split.rgba[(20 * width + 20) * 4], 22);
+
+        let right = (20 * width + 80) * LOCAL_TONE_CHANNELS;
+        assert_eq!(&split.local_tone_bank[right..right + 5], &[0; 5]);
+        assert_eq!(
+            &split.local_tone_bank[right + 5..right + 10],
+            &[255, 55, 66, 77, 88]
+        );
+        assert_eq!(split.rgba[(20 * width + 80) * 4 + 1], 66);
     }
 
     #[test]

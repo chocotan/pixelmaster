@@ -61,12 +61,13 @@ public:
 
 class MaskCache : public Generator<MaskCache> {
 public:
-    Input<Buffer<uint8_t, 2>> coverage{"coverage"};
+    Input<Buffer<uint8_t, 3>> coverage{"coverage"};
     Output<Buffer<float, 3>> local_tone{"local_tone"};
 
     void generate() {
         Var x{"x"}, y{"y"}, c{"c"};
         Func bounded = BoundaryConditions::repeat_edge(coverage);
+        Expr input_channel = select(coverage.dim(2).extent() == 1, 0, c);
         Expr fx = (cast<float>(x) + 0.5f) * cast<float>(coverage.dim(0).extent()) /
                       cast<float>(local_tone.dim(0).extent()) -
                   0.5f;
@@ -77,17 +78,26 @@ public:
         Expr y0 = cast<int>(floor(fy));
         Expr tx = fx - floor(fx);
         Expr ty = fy - floor(fy);
-        Expr top = lerp(cast<float>(bounded(x0, y0)), cast<float>(bounded(x0 + 1, y0)), tx);
-        Expr bottom = lerp(cast<float>(bounded(x0, y0 + 1)),
-                           cast<float>(bounded(x0 + 1, y0 + 1)), tx);
-        Expr subject = clamp(lerp(top, bottom, ty) / 255.0f, 0.0f, 1.0f);
-        subject = subject * subject * (3.0f - 2.0f * subject);
-        local_tone(x, y, c) = select(c == 0, subject, 1.0f - subject);
+        Expr top = lerp(cast<float>(bounded(x0, y0, input_channel)),
+                        cast<float>(bounded(x0 + 1, y0, input_channel)), tx);
+        Expr bottom = lerp(cast<float>(bounded(x0, y0 + 1, input_channel)),
+                           cast<float>(bounded(x0 + 1, y0 + 1, input_channel)), tx);
+        Expr value = clamp(lerp(top, bottom, ty) / 255.0f, 0.0f, 1.0f);
+        value = value * value * (3.0f - 2.0f * value);
+        Expr compatibility_channel = c % 5;
+        local_tone(x, y, c) =
+            select(coverage.dim(2).extent() == 1,
+                   select(c < 5 && (compatibility_channel == 0 ||
+                                    compatibility_channel == 2),
+                          value, 0.0f),
+                   value);
 
-        local_tone.dim(2).set_bounds(0, 2).set_stride(1);
-        local_tone.dim(0).set_stride(2);
-        coverage.set_estimates({{0, 512}, {0, 512}});
-        local_tone.set_estimates({{0, 512}, {0, 512}, {0, 2}});
+        coverage.dim(2).set_min(0).set_stride(1);
+        coverage.dim(0).set_stride(coverage.dim(2).extent());
+        local_tone.dim(2).set_bounds(0, 20).set_stride(1);
+        local_tone.dim(0).set_stride(20);
+        coverage.set_estimates({{0, 512}, {0, 512}, {0, 20}});
+        local_tone.set_estimates({{0, 512}, {0, 512}, {0, 20}});
         if (get_target().has_gpu_feature()) {
             Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
             local_tone.gpu_tile(x, y, xo, yo, xi, yi, 16, 16,

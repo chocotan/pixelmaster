@@ -6,6 +6,7 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+unset PM_HALIDE_DEV_AOT_DIR
 
 HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required}"
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required}"
@@ -481,8 +482,8 @@ if ! cargo test --manifest-path src-tauri/Cargo.toml \
   fail "feature-on worker smoke failed"
 fi
 chmod 600 "$EVIDENCE_DIR/worker-smoke.log"
-if ! grep -F 'test result: ok. 30 passed; 0 failed' "$EVIDENCE_DIR/worker-smoke.log" >/dev/null; then
-  fail "worker smoke log missing exact 30-test pass marker"
+if ! grep -F 'test result: ok. 33 passed; 0 failed' "$EVIDENCE_DIR/worker-smoke.log" >/dev/null; then
+  fail "worker smoke log missing exact 33-test pass marker"
 fi
 log "[u8] worker smoke passed"
 

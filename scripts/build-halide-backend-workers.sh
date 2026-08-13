@@ -2,6 +2,7 @@
 # Build and attest independent CUDA, OpenCL, and CPU release workers.
 set -euo pipefail
 umask 077
+unset PM_HALIDE_DEV_AOT_DIR
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out_dir=''
@@ -31,7 +32,8 @@ for backend in cuda opencl cpu; do
   esac
   target_dir="$build_root/target-$backend"
   log="$out_dir/build-$backend.log"
-  CARGO_TARGET_DIR="$target_dir" cargo build \
+  # Rust compilation uses four jobs; qualified AOT generation remains serial.
+  CARGO_BUILD_JOBS=4 PM_HALIDE_BUILD_JOBS=1 CARGO_TARGET_DIR="$target_dir" cargo build \
     --manifest-path "$repo_root/src-tauri/Cargo.toml" \
     -p pm-halide-worker --no-default-features --features "$features" \
     --release --bin pm-halide-worker >"$log" 2>&1 || {

@@ -62,7 +62,13 @@ fn main() -> Result<()> {
         )?;
         if std::env::var_os("PM_U5_BENCH_MASK").is_some() {
             let mask = vec![127u8; usize::try_from(extent.pixels())?];
-            cache.load_local_tone(SidecarKind::LocalTone, &mask, extent.width, extent.height)?;
+            cache.load_local_tone(
+                SidecarKind::LocalTone,
+                &mask,
+                extent.width,
+                extent.height,
+                1,
+            )?;
         }
         let parameters = RenderParameterBlock::default();
         let mut native_ms = Vec::new();

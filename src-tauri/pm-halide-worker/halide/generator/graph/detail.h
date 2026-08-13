@@ -12,6 +12,7 @@ struct NeighborhoodSupport {
 
 inline constexpr NeighborhoodSupport kFineSupport{1, 1, false};
 inline constexpr NeighborhoodSupport kMediumSupport{2, 2, false};
+inline constexpr NeighborhoodSupport kSharedSourceSupport = kFineSupport;
 inline constexpr NeighborhoodSupport kDehazeGuideSupport{1, 1, true};
 inline constexpr int kMaximumPipelineHalo = 32;
 inline constexpr int kDetailGuideMaxExtent = 512;
@@ -25,6 +26,7 @@ constexpr bool fits_pipeline_halo(NeighborhoodSupport support) {
 
 static_assert(fits_pipeline_halo(kFineSupport));
 static_assert(fits_pipeline_halo(kMediumSupport));
+static_assert(fits_pipeline_halo(kSharedSourceSupport));
 static_assert(fits_pipeline_halo(kDehazeGuideSupport));
 static_assert(kDetailGuideChannels == 2);
 
@@ -102,37 +104,42 @@ inline Halide::Expr dehazed_channel(Halide::Expr value,
       Halide::max(pixelmaster::graph::finite_or_zero(added), 0.0f));
 }
 
-inline Halide::Expr
-structure_delta(Halide::Expr center_luma, Halide::Expr fine_luma,
-                Halide::Expr medium_luma, Halide::Expr texture,
-                Halide::Expr clarity, Halide::Expr sharpen,
-                Halide::Expr sharpen_radius, Halide::Expr sharpen_detail) {
-  Halide::Expr fine_detail = center_luma - fine_luma;
-  Halide::Expr medium_detail = center_luma - medium_luma;
-  Halide::Expr anti_halo = 1.0f / (1.0f + Halide::abs(medium_detail) * 8.0f);
-  Halide::Expr texture_delta = fine_detail *
-                               Halide::clamp(texture / 100.0f, -1.0f, 1.0f) *
-                               0.80f * anti_halo;
+inline Halide::Expr structure_correction_ev(
+    Halide::Expr center_luma, Halide::Expr fine_luma, Halide::Expr guide_luma,
+    Halide::Expr guide_base_luma, Halide::Expr post_tone_luma,
+    Halide::Expr texture, Halide::Expr clarity, Halide::Expr sharpen,
+    Halide::Expr sharpen_radius, Halide::Expr sharpen_detail) {
+  Halide::Expr fine_detail_ev = pixelmaster::graph::positive_log2(center_luma) -
+                                pixelmaster::graph::positive_log2(fine_luma);
+  Halide::Expr medium_detail_ev =
+      pixelmaster::graph::positive_log2(guide_luma) -
+      pixelmaster::graph::positive_log2(guide_base_luma);
+  Halide::Expr anti_halo = 1.0f / (1.0f + Halide::abs(medium_detail_ev) * 2.5f);
+  Halide::Expr texture_ev = fine_detail_ev *
+                            pixelmaster::graph::slider_response(texture) *
+                            0.50f * anti_halo;
   Halide::Expr midtone_weight =
-      pixelmaster::graph::smooth_unit(center_luma / 0.35f) *
-      (1.0f - pixelmaster::graph::smooth_unit((center_luma - 0.55f) / 0.40f));
-  Halide::Expr clarity_delta = medium_detail *
-                               Halide::clamp(clarity / 100.0f, -1.0f, 1.0f) *
-                               0.55f * midtone_weight * anti_halo;
+      pixelmaster::graph::smooth_unit(post_tone_luma / 0.18f) *
+      (1.0f -
+       pixelmaster::graph::smooth_unit((post_tone_luma - 0.55f) / 0.45f));
+  Halide::Expr clarity_ev = medium_detail_ev *
+                            pixelmaster::graph::slider_response(clarity) *
+                            0.65f * midtone_weight * anti_halo;
   Halide::Expr radius_mix =
       Halide::clamp((sharpen_radius - 0.5f) / 2.5f, 0.0f, 1.0f);
   Halide::Expr sharpen_detail_value =
-      Halide::lerp(fine_detail, medium_detail, radius_mix);
+      Halide::lerp(fine_detail_ev, medium_detail_ev, radius_mix);
   Halide::Expr threshold =
-      (1.0f - Halide::clamp(sharpen_detail / 100.0f, 0.0f, 1.0f)) * 0.020f;
+      (1.0f - Halide::clamp(sharpen_detail / 100.0f, 0.0f, 1.0f)) * 0.12f;
   Halide::Expr keep = pixelmaster::graph::smooth_unit(
       (Halide::abs(sharpen_detail_value) - threshold) /
-      Halide::max(threshold * 1.5f, 0.002f));
-  Halide::Expr sharpen_delta = sharpen_detail_value * keep *
-                               Halide::clamp(sharpen / 150.0f, 0.0f, 1.0f) *
-                               1.50f * anti_halo;
-  return pixelmaster::graph::finite_or_zero(texture_delta + clarity_delta +
-                                            sharpen_delta);
+      Halide::max(threshold * 1.5f, 0.01f));
+  Halide::Expr sharpen_ev = sharpen_detail_value * keep *
+                            Halide::clamp(sharpen / 150.0f, 0.0f, 1.0f) *
+                            0.75f * anti_halo;
+  return Halide::clamp(
+      pixelmaster::graph::finite_or_zero(texture_ev + clarity_ev + sharpen_ev),
+      -2.0f, 2.0f);
 }
 
 } // namespace pixelmaster::graph::detail

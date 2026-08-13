@@ -421,6 +421,53 @@ pub fn serve_with_test_configuration(
                     )?,
                 }
             }
+            Message::GetSourceRgbStatistics {
+                source_id,
+                source_revision,
+                source_analysis_revision,
+                region,
+            } => {
+                let identity_matches = state
+                    .cache
+                    .descriptor()
+                    .map(|descriptor| {
+                        descriptor.source_id == source_id && descriptor.revision == source_revision
+                    })
+                    .unwrap_or(false)
+                    && state.cache.source_analysis_revision() == Some(source_analysis_revision);
+                if !identity_matches {
+                    send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::StaleRevision,
+                        "source RGB statistics request belongs to another source revision",
+                    )?;
+                    continue;
+                }
+                match state.cache.source_rgb_statistics(
+                    source_id,
+                    source_revision,
+                    source_analysis_revision,
+                    region,
+                ) {
+                    Ok(statistics) => socket.send(
+                        request_id,
+                        &Message::SourceRgbStatistics {
+                            source_id,
+                            source_revision,
+                            source_analysis_revision,
+                            statistics,
+                        },
+                        &[],
+                    )?,
+                    Err(error) => send_error(
+                        &socket,
+                        request_id,
+                        ErrorCode::BadMessage,
+                        &error.to_string(),
+                    )?,
+                }
+            }
             Message::PrepareAiInput { transaction } => {
                 if request_id != transaction.request_id {
                     send_error(
@@ -886,6 +933,7 @@ pub fn serve_with_test_configuration(
             }
             Message::Health { .. }
             | Message::CacheStats { .. }
+            | Message::SourceRgbStatistics { .. }
             | Message::Frame { .. }
             | Message::AiInputPrepared { .. }
             | Message::AiArtifact { .. }

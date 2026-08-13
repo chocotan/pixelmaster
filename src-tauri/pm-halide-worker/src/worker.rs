@@ -113,6 +113,29 @@ impl CacheManager {
         Ok(())
     }
 
+    pub fn source_rgb_statistics(
+        &mut self,
+        source_id: u64,
+        source_revision: u64,
+        source_analysis_revision: u64,
+        region: pm_render_contract::SourceRgbStatisticsRegion,
+    ) -> Result<pm_render_contract::SourceRgbStatistics> {
+        let source = self
+            .active
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("cannot analyze RGB without a source cache"))?;
+        let descriptor = source.mapping.descriptor();
+        if descriptor.source_id != source_id
+            || descriptor.revision != source_revision
+            || source.source_analysis_revision != source_analysis_revision
+        {
+            bail!("source RGB statistics request belongs to another source revision");
+        }
+        let statistics = source.native.rgb_statistics(region)?;
+        statistics.validate()?;
+        Ok(statistics)
+    }
+
     pub fn load_sidecar(&mut self, kind: SidecarKind, mapping: &ReadOnlyMapping) -> Result<()> {
         let source = self
             .active
@@ -130,6 +153,7 @@ impl CacheManager {
                     mapping.as_slice(),
                     descriptor.width,
                     descriptor.height,
+                    descriptor.channels,
                 )?;
                 self.counters.mask_builds = self.counters.mask_builds.saturating_add(1);
             }

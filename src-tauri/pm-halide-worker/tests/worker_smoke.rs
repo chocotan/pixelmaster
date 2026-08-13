@@ -3,7 +3,8 @@ use pm_halide_worker::service;
 use pm_render_contract::{
     build_inpaint_bundle, AiArtifactKind, AiArtifactPayloadDescriptor, AiTransaction, AiTransform,
     InpaintBundlePatch, ReadOnlyTensorBundle, RenderParameterBlock, SealedTensorBundle,
-    TensorBundleDescriptor, TensorDirection, TensorModel, TensorSlotDescriptor, TENSOR_ALIGNMENT,
+    SourceRgbStatistics, SourceRgbStatisticsRegion, TensorBundleDescriptor, TensorDirection,
+    TensorModel, TensorSlotDescriptor, TENSOR_ALIGNMENT,
 };
 use pm_render_contract::{
     ElementType, ErrorCode, MappingDescriptor, MappingRole, Message, ProtocolSocket,
@@ -1258,7 +1259,9 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
     let local_descriptor =
         MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 4, 1, 1, 446, 5).unwrap();
     let local = SealedMemfd::create("pm-u5-local", local_descriptor, &[255, 255, 0, 0]).unwrap();
-    engine.load_sidecar(SidecarKind::LocalTone, local, baseline.source_revision).unwrap();
+    engine
+        .load_sidecar(SidecarKind::LocalTone, local, baseline.source_revision)
+        .unwrap();
     let local_snapshot = RevisionSnapshot {
         sidecars: SidecarRevisions {
             local_tone: 5,
@@ -1295,7 +1298,9 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
     face_bytes[0] = 255;
     face_bytes[4] = 255;
     let face = SealedMemfd::create("pm-u6-portrait-face", face_descriptor, &face_bytes).unwrap();
-    engine.load_sidecar(SidecarKind::FaceMask, face, baseline.source_revision).unwrap();
+    engine
+        .load_sidecar(SidecarKind::FaceMask, face, baseline.source_revision)
+        .unwrap();
     let portrait_snapshot = RevisionSnapshot {
         ai_revision: 6,
         sidecars: SidecarRevisions {
@@ -1398,6 +1403,56 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
         assert_eq!(pixel[1], pixel[2]);
         assert_eq!(pixel[3], 255);
     }
+
+    let fallback_engine = pm_engine::HalideEngine::spawn(worker).unwrap();
+    let fallback_snapshot = snapshot(447, 1);
+    let fallback_source = pm_engine::DecodedImage {
+        width: 4,
+        height: 1,
+        pixels_f16: source_bytes,
+        encoding: SourceEncoding::LinearSrgb,
+        as_shot_wb: None,
+        format: "raw-without-as-shot-metadata".into(),
+        exif: pm_engine::ExifInfo::default(),
+    };
+    fallback_engine
+        .load_decoded_source(&fallback_source, fallback_snapshot)
+        .unwrap();
+    let fallback_parameters =
+        pm_engine::HalideParameterSnapshot::new(1, pm_engine::AdjustParams::default(), []).unwrap();
+    let fallback_frame = fallback_engine
+        .request_adjusted_frame(
+            fallback_snapshot,
+            RenderExtent::preview(4, 1).unwrap(),
+            fallback_parameters,
+        )
+        .unwrap();
+    let explicit_d65_snapshot = RevisionSnapshot {
+        params_revision: 2,
+        generation: 2,
+        ..fallback_snapshot
+    };
+    let explicit_d65_parameters = pm_engine::HalideParameterSnapshot::new(
+        2,
+        pm_engine::AdjustParams {
+            kelvin: 6_500.0,
+            ..Default::default()
+        },
+        [],
+    )
+    .unwrap();
+    let explicit_d65_frame = fallback_engine
+        .request_adjusted_frame(
+            explicit_d65_snapshot,
+            RenderExtent::preview(4, 1).unwrap(),
+            explicit_d65_parameters,
+        )
+        .unwrap();
+    assert_eq!(
+        fallback_frame.as_slice(),
+        explicit_d65_frame.as_slice(),
+        "linear RAW without as-shot metadata must resolve the sentinel to D65"
+    );
 }
 
 #[cfg(feature = "halide-aot")]
@@ -1432,7 +1487,9 @@ fn ai_mask_auxiliary_does_not_block_or_change_adjusted_rendering() {
     let mask_descriptor =
         MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 2, 1, 1, 448, 9).unwrap();
     let mask = SealedMemfd::create("pm-u5-ai-mask-auxiliary", mask_descriptor, &[255, 0]).unwrap();
-    engine.load_sidecar(SidecarKind::AiMask, mask, baseline.source_revision).unwrap();
+    engine
+        .load_sidecar(SidecarKind::AiMask, mask, baseline.source_revision)
+        .unwrap();
 
     let after_mask_snapshot = RevisionSnapshot {
         params_revision: 2,
@@ -1540,6 +1597,18 @@ fn worker_rejected_adjusted_snapshot_can_retry_after_render_sidecar_load() {
         engine.state().unwrap(),
         pm_render_contract::RendererState::Ready
     );
+    let statistics = engine
+        .source_rgb_statistics(
+            baseline,
+            SourceRgbStatisticsRegion::SourceRoi {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        )
+        .expect("source-only statistics must ignore a rejected render generation");
+    assert_rgb_close(statistics, [0.214_041_14, 0.050_876_09, 0.014_349_875], 1);
 
     let subject = SealedMemfd::create(
         "pm-u5-rejected-render-subject",
@@ -1564,6 +1633,257 @@ fn worker_rejected_adjusted_snapshot_can_retry_after_render_sidecar_load() {
         )
         .expect("the exact corrected snapshot must publish after its sidecar is loaded");
     assert_eq!(engine.active_snapshot().unwrap(), Some(candidate));
+}
+
+#[cfg(feature = "halide-aot")]
+fn f16_source(
+    name: &str,
+    source_id: u64,
+    source_revision: u64,
+    width: u32,
+    height: u32,
+    pixels: &[[f32; 4]],
+) -> SealedMemfd {
+    assert_eq!(pixels.len(), (width * height) as usize);
+    let descriptor = MappingDescriptor::tight(
+        MappingRole::Source,
+        ElementType::F16,
+        width,
+        height,
+        4,
+        source_id,
+        source_revision,
+    )
+    .unwrap();
+    let mut bytes = Vec::with_capacity(descriptor.byte_len_usize().unwrap());
+    for pixel in pixels {
+        for value in pixel {
+            bytes.extend_from_slice(&half::f16::from_f32(*value).to_bits().to_le_bytes());
+        }
+    }
+    SealedMemfd::create(name, descriptor, &bytes).unwrap()
+}
+
+#[cfg(feature = "halide-aot")]
+fn assert_rgb_close(actual: SourceRgbStatistics, expected: [f32; 3], samples: u32) {
+    assert_eq!(actual.samples, samples);
+    for (actual, expected) in actual.rgb.into_iter().zip(expected) {
+        assert!(
+            (actual - expected).abs() <= 1.0e-4,
+            "RGB statistic differs: actual={actual} expected={expected}"
+        );
+    }
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn source_rgb_statistics_are_linear_roi_bounded_and_revision_qualified() {
+    let (client, worker) = ProtocolSocket::pair().unwrap();
+    client.set_timeout(Duration::from_secs(2)).unwrap();
+    let worker_thread = thread::spawn(move || service::serve(worker));
+    let source = f16_source(
+        "pm-source-rgb-statistics",
+        612,
+        4,
+        2,
+        2,
+        &[
+            [0.1, 0.2, 0.3, 1.0],
+            [0.2, 0.4, 0.6, 1.0],
+            [0.3, 0.6, 0.9, 1.0],
+            [0.4, 0.8, 0.5, 1.0],
+        ],
+    );
+    let descriptor = source.descriptor();
+    client
+        .send(1, &load_source(descriptor), &[source.as_fd()])
+        .unwrap();
+    assert_eq!(
+        client.recv().unwrap().message,
+        Message::Ack {
+            acked_request_id: 1
+        }
+    );
+
+    client
+        .send(
+            2,
+            &Message::GetSourceRgbStatistics {
+                source_id: 612,
+                source_revision: 4,
+                source_analysis_revision: 1,
+                region: SourceRgbStatisticsRegion::SourceRoi {
+                    x: 1,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                },
+            },
+            &[],
+        )
+        .unwrap();
+    match client.recv().unwrap().message {
+        Message::SourceRgbStatistics { statistics, .. } => {
+            assert_rgb_close(statistics, [0.2, 0.4, 0.6], 1)
+        }
+        other => panic!("unexpected source RGB statistics response: {other:?}"),
+    }
+
+    client
+        .send(
+            3,
+            &Message::GetSourceRgbStatistics {
+                source_id: 612,
+                source_revision: 4,
+                source_analysis_revision: 1,
+                region: SourceRgbStatisticsRegion::WholeSourceAnalysis,
+            },
+            &[],
+        )
+        .unwrap();
+    match client.recv().unwrap().message {
+        Message::SourceRgbStatistics { statistics, .. } => {
+            assert_rgb_close(statistics, [0.25, 0.5, 0.575], 4)
+        }
+        other => panic!("unexpected auto-WB statistics response: {other:?}"),
+    }
+
+    client
+        .send(
+            4,
+            &Message::GetSourceRgbStatistics {
+                source_id: 612,
+                source_revision: 4,
+                source_analysis_revision: 2,
+                region: SourceRgbStatisticsRegion::WholeSourceAnalysis,
+            },
+            &[],
+        )
+        .unwrap();
+    match client.recv().unwrap().message {
+        Message::Error { code, .. } => assert_eq!(code, ErrorCode::StaleRevision),
+        other => panic!("stale analysis request was not rejected: {other:?}"),
+    }
+
+    client
+        .send(
+            5,
+            &Message::GetSourceRgbStatistics {
+                source_id: 612,
+                source_revision: 3,
+                source_analysis_revision: 1,
+                region: SourceRgbStatisticsRegion::SourceRoi {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 2,
+                },
+            },
+            &[],
+        )
+        .unwrap();
+    match client.recv().unwrap().message {
+        Message::Error { code, .. } => assert_eq!(code, ErrorCode::StaleRevision),
+        other => panic!("stale statistics request was not rejected: {other:?}"),
+    }
+
+    client.send(6, &Message::Shutdown, &[]).unwrap();
+    client.recv().unwrap();
+    worker_thread.join().unwrap().unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn whole_source_rgb_statistics_reject_all_extremes_as_bad_message() {
+    let (client, worker) = ProtocolSocket::pair().unwrap();
+    client.set_timeout(Duration::from_secs(2)).unwrap();
+    let worker_thread = thread::spawn(move || service::serve(worker));
+    let source = f16_source(
+        "pm-source-rgb-statistics-extremes",
+        614,
+        1,
+        2,
+        1,
+        &[[0.0, 0.0, 0.0, 1.0], [1.0, 1.0, 1.0, 1.0]],
+    );
+    let descriptor = source.descriptor();
+    client
+        .send(1, &load_source(descriptor), &[source.as_fd()])
+        .unwrap();
+    assert_eq!(
+        client.recv().unwrap().message,
+        Message::Ack {
+            acked_request_id: 1
+        }
+    );
+
+    client
+        .send(
+            2,
+            &Message::GetSourceRgbStatistics {
+                source_id: 614,
+                source_revision: 1,
+                source_analysis_revision: 1,
+                region: SourceRgbStatisticsRegion::WholeSourceAnalysis,
+            },
+            &[],
+        )
+        .unwrap();
+    match client.recv().unwrap().message {
+        Message::Error {
+            code,
+            retryable,
+            detail,
+        } => {
+            assert_eq!(code, ErrorCode::BadMessage);
+            assert!(!retryable);
+            assert!(detail.contains("empty"));
+        }
+        other => panic!("all-extremes statistics were not rejected: {other:?}"),
+    }
+
+    client.send(3, &Message::Shutdown, &[]).unwrap();
+    client.recv().unwrap();
+    worker_thread.join().unwrap().unwrap();
+}
+
+#[cfg(feature = "halide-aot")]
+#[test]
+fn halide_client_replays_source_before_retrying_rgb_statistics() {
+    let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
+    let mut client = pm_engine::HalideClient::spawn(worker).unwrap();
+    let active = snapshot(613, 5);
+    let source = f16_source(
+        "pm-source-rgb-statistics-restart",
+        613,
+        5,
+        1,
+        1,
+        &[[0.25, 0.5, 0.75, 1.0]],
+    );
+    client
+        .load_source(
+            source,
+            active,
+            SourceEncoding::LinearSrgb,
+            SourceMetadata::default(),
+        )
+        .unwrap();
+    let old_pid = client.worker_pid();
+    assert_eq!(unsafe { libc::kill(old_pid as i32, libc::SIGKILL) }, 0);
+    let statistics = client
+        .source_rgb_statistics(
+            active.source_analysis_revision,
+            SourceRgbStatisticsRegion::SourceRoi {
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        )
+        .unwrap();
+    assert_rgb_close(statistics, [0.25, 0.5, 0.75], 1);
+    assert_ne!(client.worker_pid(), old_pid);
 }
 
 #[cfg(feature = "halide-aot")]
@@ -1651,7 +1971,11 @@ fn u6_inpaint_bundle_is_source_relative_confined_and_tile_deterministic() {
     .unwrap();
     let inpaint_descriptor = bundle.mapping_descriptor(451, 7).unwrap();
     engine
-        .load_sidecar(SidecarKind::Inpaint, SealedMemfd::create("pm-u6-inpaint-bundle", inpaint_descriptor, &bundle.bytes).unwrap(), baseline.source_revision)
+        .load_sidecar(
+            SidecarKind::Inpaint,
+            SealedMemfd::create("pm-u6-inpaint-bundle", inpaint_descriptor, &bundle.bytes).unwrap(),
+            baseline.source_revision,
+        )
         .unwrap();
     let active = RevisionSnapshot {
         ai_revision: 7,
@@ -1749,12 +2073,16 @@ fn u6_inpaint_bundle_is_source_relative_confined_and_tile_deterministic() {
         ..inpaint_descriptor
     };
     let malformed_error = engine
-        .load_sidecar(SidecarKind::Inpaint, SealedMemfd::create(
+        .load_sidecar(
+            SidecarKind::Inpaint,
+            SealedMemfd::create(
                 "pm-u6-inpaint-malformed",
                 malformed_descriptor,
                 &malformed_bytes,
             )
-            .unwrap(), baseline.source_revision)
+            .unwrap(),
+            baseline.source_revision,
+        )
         .expect_err("malformed inpaint bundle must fail before publication");
     assert!(format!("{malformed_error:#}").contains("inpaint bundle"));
     let preserved_snapshot = RevisionSnapshot {
@@ -1799,12 +2127,16 @@ fn u6_inpaint_bundle_is_source_relative_confined_and_tile_deterministic() {
         ..inpaint_descriptor
     };
     let stale_error = engine
-        .load_sidecar(SidecarKind::Inpaint, SealedMemfd::create(
+        .load_sidecar(
+            SidecarKind::Inpaint,
+            SealedMemfd::create(
                 "pm-u6-inpaint-stale-relabel",
                 relabeled_descriptor,
                 &bundle.bytes,
             )
-            .unwrap(), replacement_snapshot.source_revision)
+            .unwrap(),
+            replacement_snapshot.source_revision,
+        )
         .expect_err("an old bundle cannot be relabeled for a same-size source revision");
     let stale_detail = format!("{stale_error:#}");
     assert!(
@@ -1857,8 +2189,12 @@ fn u4_engine_tiles_match_whole_canvas_through_ipc_and_native_bridge() {
         .flat_map(f32::to_le_bytes)
         .collect::<Vec<_>>();
     engine
-        .load_sidecar(SidecarKind::Geometry, SealedMemfd::create("pm-u4-tile-geometry", geometry_descriptor, &geometry_bytes)
-                .unwrap(), baseline.source_revision)
+        .load_sidecar(
+            SidecarKind::Geometry,
+            SealedMemfd::create("pm-u4-tile-geometry", geometry_descriptor, &geometry_bytes)
+                .unwrap(),
+            baseline.source_revision,
+        )
         .unwrap();
     let whole_snapshot = RevisionSnapshot {
         geometry_revision: 2,
@@ -3248,7 +3584,13 @@ fn retryable_renderer_failure_restarts_once_and_replays_inpaint_sidecar() {
         &inpaint_bundle.bytes,
     )
     .unwrap();
-    engine.load_sidecar(SidecarKind::Inpaint, inpaint, source_snapshot.source_revision).unwrap();
+    engine
+        .load_sidecar(
+            SidecarKind::Inpaint,
+            inpaint,
+            source_snapshot.source_revision,
+        )
+        .unwrap();
     let first_pid = engine.worker_pid().unwrap();
     let render_snapshot = RevisionSnapshot {
         ai_revision: 7,
@@ -3454,7 +3796,6 @@ fn worker_endpoint_can_publish_a_sealed_frame() {
     worker_thread.join().unwrap().unwrap();
 }
 
-
 #[cfg(feature = "halide-aot")]
 #[test]
 fn equal_parameter_revision_rejects_different_blocks() {
@@ -3466,7 +3807,10 @@ fn equal_parameter_revision_rejects_different_blocks() {
     let source = SealedMemfd::create(
         "pm-u6-param-identity-source",
         descriptor,
-        &[0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c, 0x00, 0x34, 0x00, 0x34, 0x00, 0x34, 0x00, 0x3c],
+        &[
+            0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c, 0x00, 0x34, 0x00, 0x34, 0x00, 0x34,
+            0x00, 0x3c,
+        ],
     )
     .unwrap();
     engine
@@ -3493,11 +3837,7 @@ fn equal_parameter_revision_rejects_different_blocks() {
     )
     .unwrap();
     engine
-        .request_adjusted_frame(
-            first_snapshot,
-            RenderExtent::preview(2, 1).unwrap(),
-            first,
-        )
+        .request_adjusted_frame(first_snapshot, RenderExtent::preview(2, 1).unwrap(), first)
         .unwrap();
 
     let same_revision_different_block = pm_engine::HalideParameterSnapshot::new(

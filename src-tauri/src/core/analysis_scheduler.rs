@@ -1,8 +1,8 @@
 use image::RgbImage;
 use pm_domain::SourceFingerprint;
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 pub const DEFAULT_ANALYSIS_QUEUE_CAPACITY: usize = 32;
 

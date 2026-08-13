@@ -22,8 +22,8 @@ pub const MAX_PROTOCOL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
-pub const RENDER_SCHEMA_REVISION: u64 = 7;
-pub const AOT_PIPELINE_REVISION: u64 = 7;
+pub const RENDER_SCHEMA_REVISION: u64 = 9;
+pub const AOT_PIPELINE_REVISION: u64 = 10;
 pub const RENDER_PARAMETER_FLOATS: usize = 256;
 
 pub mod render_parameter_index {
@@ -88,6 +88,10 @@ pub mod render_parameter_index {
     pub const GRAIN_SIZE: usize = 165;
     pub const VIGNETTE: usize = 166;
     pub const VIGNETTE_MID: usize = 167;
+    pub const TONE_LOW_EV: usize = 168;
+    pub const TONE_MEDIAN_EV: usize = 169;
+    pub const TONE_HIGH_EV: usize = 170;
+    pub const LOCAL_SEMANTIC: usize = 171;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -450,10 +454,15 @@ impl SidecarKind {
                     && descriptor.element_type == crate::ElementType::U8
                     && descriptor.channels == 4
             }
-            Self::SubjectMask | Self::LocalTone => {
+            Self::SubjectMask => {
                 descriptor.role == MappingRole::Sidecar
                     && descriptor.element_type == crate::ElementType::U8
                     && descriptor.channels == 1
+            }
+            Self::LocalTone => {
+                descriptor.role == MappingRole::Sidecar
+                    && descriptor.element_type == crate::ElementType::U8
+                    && matches!(descriptor.channels, 1 | 20)
             }
             Self::Curve => {
                 descriptor.role == MappingRole::Sidecar
@@ -547,6 +556,66 @@ pub enum ErrorCode {
     Unsupported,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum SourceRgbStatisticsRegion {
+    WholeSourceAnalysis,
+    SourceRoi {
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl SourceRgbStatisticsRegion {
+    pub fn validate(self) -> ProtocolResult<()> {
+        if let Self::SourceRoi {
+            x,
+            y,
+            width,
+            height,
+        } = self
+        {
+            if width == 0
+                || height == 0
+                || width > 32
+                || height > 32
+                || x.checked_add(width).is_none()
+                || y.checked_add(height).is_none()
+            {
+                return Err(ProtocolError::InvalidPacket(
+                    "source RGB statistics ROI exceeds its bounded contract".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceRgbStatistics {
+    pub rgb: [f32; 3],
+    pub samples: u32,
+}
+
+impl SourceRgbStatistics {
+    pub fn validate(self) -> ProtocolResult<()> {
+        if self.samples == 0
+            || self
+                .rgb
+                .iter()
+                .any(|value| !value.is_finite() || *value < 0.0 || *value > 65504.0)
+        {
+            return Err(ProtocolError::InvalidPacket(
+                "source RGB statistics are non-finite, empty, or outside f16 range".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Message {
@@ -599,6 +668,18 @@ pub enum Message {
         source_id: u64,
         source_revision: u64,
         source_analysis_revision: u64,
+    },
+    GetSourceRgbStatistics {
+        source_id: u64,
+        source_revision: u64,
+        source_analysis_revision: u64,
+        region: SourceRgbStatisticsRegion,
+    },
+    SourceRgbStatistics {
+        source_id: u64,
+        source_revision: u64,
+        source_analysis_revision: u64,
+        statistics: SourceRgbStatistics,
     },
     LoadSidecar {
         kind: SidecarKind,
@@ -701,6 +782,32 @@ impl Message {
                         "source-analysis rebuild identity must be non-zero".into(),
                     ));
                 }
+            }
+            Self::GetSourceRgbStatistics {
+                source_id,
+                source_revision,
+                source_analysis_revision,
+                region,
+            } => {
+                if *source_id == 0 || *source_revision == 0 || *source_analysis_revision == 0 {
+                    return Err(ProtocolError::InvalidPacket(
+                        "source RGB statistics identity must be non-zero".into(),
+                    ));
+                }
+                region.validate()?;
+            }
+            Self::SourceRgbStatistics {
+                source_id,
+                source_revision,
+                source_analysis_revision,
+                statistics,
+            } => {
+                if *source_id == 0 || *source_revision == 0 || *source_analysis_revision == 0 {
+                    return Err(ProtocolError::InvalidPacket(
+                        "source RGB statistics response identity must be non-zero".into(),
+                    ));
+                }
+                statistics.validate()?;
             }
             Self::LoadSidecar {
                 kind,
@@ -1045,7 +1152,7 @@ mod tests {
         assert!(matches!(
             parse_packet(&packet(3, payload, 0), 0),
             Err(ProtocolError::SchemaMismatch {
-                expected: 4,
+                expected: 5,
                 actual: 3
             })
         ));
@@ -1056,7 +1163,7 @@ mod tests {
         let payload = br#"{"type":"health-check"}"#;
         assert_eq!(payload.len(), 23);
         let mut golden = vec![
-            80, 77, 82, 50, 4, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            80, 77, 82, 50, 5, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
         golden.extend_from_slice(payload);
         assert_eq!(packet(CONTRACT_VERSION as u16, payload, 0), golden);

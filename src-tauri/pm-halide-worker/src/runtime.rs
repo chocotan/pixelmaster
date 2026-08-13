@@ -121,6 +121,18 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn pm_u8_source_cache_rgb_statistics(
+        handle: *mut c_void,
+        origin_x: i32,
+        origin_y: i32,
+        region_width: i32,
+        region_height: i32,
+        use_analysis_proxy: i32,
+        rgb: *mut f32,
+        rgb_count: usize,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
     fn pm_u4_source_cache_load_byte_sidecar(
         handle: *mut c_void,
         slot: u32,
@@ -165,6 +177,7 @@ unsafe extern "C" {
         byte_len: usize,
         width: u32,
         height: u32,
+        channels: u32,
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
@@ -304,6 +317,49 @@ impl NativeSourceCache {
         check_native(status, &error, "Halide U3 source-analysis rebuild")
     }
 
+    pub fn rgb_statistics(
+        &mut self,
+        region: pm_render_contract::SourceRgbStatisticsRegion,
+    ) -> Result<pm_render_contract::SourceRgbStatistics> {
+        let (origin_x, origin_y, width, height, use_analysis_proxy) = match region {
+            pm_render_contract::SourceRgbStatisticsRegion::WholeSourceAnalysis => (0, 0, 0, 0, 1),
+            pm_render_contract::SourceRgbStatisticsRegion::SourceRoi {
+                x,
+                y,
+                width,
+                height,
+            } => (
+                i32::try_from(x)?,
+                i32::try_from(y)?,
+                i32::try_from(width)?,
+                i32::try_from(height)?,
+                0,
+            ),
+        };
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let mut rgb = [0.0f32; 4];
+        let status = unsafe {
+            pm_u8_source_cache_rgb_statistics(
+                self.handle,
+                origin_x,
+                origin_y,
+                width,
+                height,
+                use_analysis_proxy,
+                rgb.as_mut_ptr(),
+                rgb.len(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U8 source RGB statistics")?;
+        let samples = rgb[3].round().clamp(0.0, u32::MAX as f32) as u32;
+        Ok(pm_render_contract::SourceRgbStatistics {
+            rgb: [rgb[0], rgb[1], rgb[2]],
+            samples,
+        })
+    }
+
     pub fn load_inpaint(
         &mut self,
         bytes: &[u8],
@@ -417,6 +473,7 @@ impl NativeSourceCache {
         coverage: &[u8],
         width: u32,
         height: u32,
+        channels: u16,
     ) -> Result<()> {
         let slot = match kind {
             pm_render_contract::SidecarKind::SubjectMask => 1,
@@ -432,6 +489,7 @@ impl NativeSourceCache {
                 coverage.len(),
                 width,
                 height,
+                u32::from(channels),
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -580,6 +638,24 @@ impl NativeSourceCache {
         Ok(())
     }
 
+    pub fn rgb_statistics(
+        &mut self,
+        _region: pm_render_contract::SourceRgbStatisticsRegion,
+    ) -> Result<pm_render_contract::SourceRgbStatistics> {
+        bail!("source RGB statistics require the development-only halide-aot feature")
+    }
+
+    pub fn load_inpaint(
+        &mut self,
+        _bytes: &[u8],
+        _width: u32,
+        _height: u32,
+        _channels: u16,
+        _source_revision: u64,
+    ) -> Result<()> {
+        bail!("inpaint cache requires the development-only halide-aot feature")
+    }
+
     pub fn load_render_sidecar(
         &mut self,
         _kind: pm_render_contract::SidecarKind,
@@ -601,6 +677,7 @@ impl NativeSourceCache {
         _coverage: &[u8],
         _width: u32,
         _height: u32,
+        _channels: u16,
     ) -> Result<()> {
         bail!("local-tone cache requires the development-only halide-aot feature")
     }

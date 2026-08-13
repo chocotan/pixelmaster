@@ -20,6 +20,7 @@ import {
   startupSet,
 } from "../api/ipc";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { expandPaths } from "../api/ipc";
 import { useStore } from "../store";
@@ -131,7 +132,7 @@ export function useImageLoader(afterLoad: () => void) {
       const state = useStore.getState();
       selectedSourceKey.current = result.sourceKey;
       state.setCurrentIndex(result.index);
-      state.setSource(result.info);
+      state.setSource(result.info, result.sourceKey);
       state.loadPhotoState(result.params, result.curves);
       state.setRegionRevision(result.regionRevision);
       state.loadAIState(result.ai, result.activeInstanceId, result.params.activeFace);
@@ -536,6 +537,8 @@ export function useImageLoader(afterLoad: () => void) {
   }, []);
 
   useEffect(() => {
+    if (!isTauri()) return;
+
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<AnalysisCompletedPayload>(
@@ -642,6 +645,8 @@ export function useImageLoader(afterLoad: () => void) {
   );
 
   useEffect(() => {
+    if (!isTauri()) return;
+
     let unlisten: (() => void) | undefined;
     getCurrentWebviewWindow()
       .onDragDropEvent((ev) => {
@@ -674,6 +679,8 @@ export function useImageLoader(afterLoad: () => void) {
   }, [select]);
 
   useEffect(() => {
+    if (!isTauri()) return;
+
     startupTab().then((tab) => {
       if (tab === "develop" || tab === "local" || tab === "beauty") {
         useStore.getState().setRightTab(tab);

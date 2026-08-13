@@ -444,6 +444,60 @@ impl HalideClient {
         Ok(())
     }
 
+    pub fn source_rgb_statistics(
+        &mut self,
+        source_analysis_revision: u64,
+        region: pm_render_contract::SourceRgbStatisticsRegion,
+    ) -> Result<pm_render_contract::SourceRgbStatistics> {
+        self.last_recovery_code = None;
+        region.validate()?;
+        let active = self
+            .lifecycle
+            .active_snapshot()
+            .context("cannot analyze source RGB without an active source")?;
+        if active.source_analysis_revision != source_analysis_revision {
+            bail!("source RGB statistics analysis revision is stale");
+        }
+        let request = Message::GetSourceRgbStatistics {
+            source_id: active.source_id,
+            source_revision: active.source_revision,
+            source_analysis_revision,
+            region,
+        };
+        let deadline = Instant::now() + CACHE_DEADLINE;
+        let response = match self.round_trip_once(&request, &[], deadline, "source RGB statistics")
+        {
+            Ok(message) => message,
+            Err(AttemptError::Worker(error)) => return Err(error.into_error()),
+            Err(AttemptError::Transport(error)) => {
+                self.last_recovery_code = Some(transport_error_code(&error));
+                self.record_failure_and_restart_before(deadline)?;
+                self.round_trip_once(
+                    &request,
+                    &[],
+                    deadline,
+                    "source RGB statistics after automatic restart",
+                )
+                .map_err(AttemptError::into_error)?
+            }
+        };
+        match response {
+            Message::SourceRgbStatistics {
+                source_id,
+                source_revision,
+                source_analysis_revision: returned_analysis,
+                statistics,
+            } if source_id == active.source_id
+                && source_revision == active.source_revision
+                && returned_analysis == source_analysis_revision =>
+            {
+                statistics.validate()?;
+                Ok(statistics)
+            }
+            other => bail!("worker returned the wrong source RGB statistics response: {other:?}"),
+        }
+    }
+
     /// Starts one development-only, non-replayable AI tensor transaction.
     pub fn prepare_ai_input(
         &mut self,

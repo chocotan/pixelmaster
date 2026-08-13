@@ -5,6 +5,7 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+unset PM_HALIDE_DEV_AOT_DIR
 
 EVIDENCE_DIR="${PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR:-/tmp/pixelmaster-u8-long-session}"
 EVIDENCE_DIR="$(realpath -m "$EVIDENCE_DIR")"

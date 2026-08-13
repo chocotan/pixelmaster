@@ -64,6 +64,10 @@ inline constexpr int kGrainAmount = 164;
 inline constexpr int kGrainSize = 165;
 inline constexpr int kVignette = 166;
 inline constexpr int kVignetteMid = 167;
+inline constexpr int kToneLowEv = 168;
+inline constexpr int kToneMedianEv = 169;
+inline constexpr int kToneHighEv = 170;
+inline constexpr int kLocalSemantic = 171;
 
 inline Expr finite_or_zero(Expr value) {
   return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);
@@ -111,20 +115,158 @@ inline Expr monotone_segment(Expr value, float x0, float x1, Expr y0, Expr y1,
          (t3 - t2) * width * m1;
 }
 
-inline Expr bounded_highlight_shoulder(Expr value, Expr strength) {
-  constexpr float knee = 0.60f;
-  constexpr float headroom = 1.0f - knee;
-  Expr distance = max(value - knee, 0.0f);
-  Expr shoulder = select(value <= knee, max(value, 0.0f),
-                         knee + headroom * (1.0f - exp(-distance / headroom)));
-  return lerp(clamp(value, 0.0f, 1.0f), shoulder, clamp(strength, 0.0f, 1.0f));
+inline Expr slider_response(Expr value) {
+  Expr normalized = clamp(value / 100.0f, -1.0f, 1.0f);
+  return normalized * (0.65f + 0.35f * abs(normalized));
 }
 
-inline Expr exposure_highlight_rolloff(Expr value, Expr gain) {
+inline Expr positive_log2(Expr value) {
+  constexpr float inverse_ln_two = 1.4426950408889634f;
+  return log(max(finite_or_zero(value), 1.0f / 65536.0f)) * inverse_ln_two;
+}
+
+inline Expr white_point_x(Expr kelvin) {
+  Expr k = clamp(kelvin, 1667.0f, 25000.0f);
+  return select(k < 4000.0f,
+                -0.2661239e9f / (k * k * k) - 0.2343589e6f / (k * k) +
+                    0.8776956e3f / k + 0.179910f,
+                k <= 7000.0f,
+                -4.6070e9f / (k * k * k) + 2.9678e6f / (k * k) +
+                    0.09911e3f / k + 0.244063f,
+                -2.0064e9f / (k * k * k) + 1.9018e6f / (k * k) +
+                    0.24748e3f / k + 0.237040f);
+}
+
+inline Expr white_point_y(Expr kelvin, Expr x) {
+  Expr k = clamp(kelvin, 1667.0f, 25000.0f);
+  return select(k < 4000.0f,
+                -1.1063814f * x * x * x - 1.34811020f * x * x +
+                    2.18555832f * x - 0.20219683f,
+                -3.0f * x * x + 2.87f * x - 0.275f);
+}
+
+inline Expr white_balance_channel(Expr red, Expr green, Expr blue, Expr channel,
+                                  Expr kelvin, Expr temperature,
+                                  Expr tint_value) {
+  Expr raw_kelvin = kelvin > 0.0f;
+  Expr reference_kelvin = select(raw_kelvin, 6500.0f, 5250.0f);
+  Expr relative_kelvin =
+      1000000.0f /
+      (1000000.0f / 5250.0f - 80.0f * clamp(temperature / 100.0f, -1.0f, 1.0f));
+  Expr source_kelvin =
+      select(raw_kelvin, clamp(kelvin, 1667.0f, 25000.0f), relative_kelvin);
+  Expr tint = clamp(tint_value / 100.0f, -1.0f, 1.0f);
+
+  Expr source_x = white_point_x(source_kelvin) - tint * 0.02f;
+  Expr source_y =
+      white_point_y(source_kelvin, white_point_x(source_kelvin)) + tint * 0.05f;
+  Expr destination_x = white_point_x(reference_kelvin);
+  Expr destination_y = white_point_y(reference_kelvin, destination_x);
+  Expr source_white_x = source_x / source_y;
+  Expr source_white_z = (1.0f - source_x - source_y) / source_y;
+  Expr destination_white_x = destination_x / destination_y;
+  Expr destination_white_z =
+      (1.0f - destination_x - destination_y) / destination_y;
+
+  Expr source_l = 0.8951f * source_white_x + 0.2664f - 0.1614f * source_white_z;
+  Expr source_m =
+      -0.7502f * source_white_x + 1.7135f + 0.0367f * source_white_z;
+  Expr source_s = 0.0389f * source_white_x - 0.0685f + 1.0296f * source_white_z;
+  Expr destination_l =
+      0.8951f * destination_white_x + 0.2664f - 0.1614f * destination_white_z;
+  Expr destination_m =
+      -0.7502f * destination_white_x + 1.7135f + 0.0367f * destination_white_z;
+  Expr destination_s =
+      0.0389f * destination_white_x - 0.0685f + 1.0296f * destination_white_z;
+
+  Expr xyz_x = 0.4124564f * red + 0.3575761f * green + 0.1804375f * blue;
+  Expr xyz_y = 0.2126729f * red + 0.7151522f * green + 0.0721750f * blue;
+  Expr xyz_z = 0.0193339f * red + 0.1191920f * green + 0.9503041f * blue;
+  Expr cone_l = 0.8951f * xyz_x + 0.2664f * xyz_y - 0.1614f * xyz_z;
+  Expr cone_m = -0.7502f * xyz_x + 1.7135f * xyz_y + 0.0367f * xyz_z;
+  Expr cone_s = 0.0389f * xyz_x - 0.0685f * xyz_y + 1.0296f * xyz_z;
+  cone_l *= destination_l / source_l;
+  cone_m *= destination_m / source_m;
+  cone_s *= destination_s / source_s;
+
+  Expr adapted_x =
+      0.9869929f * cone_l - 0.1470543f * cone_m + 0.1599627f * cone_s;
+  Expr adapted_y =
+      0.4323053f * cone_l + 0.5183603f * cone_m + 0.0492912f * cone_s;
+  Expr adapted_z =
+      -0.0085287f * cone_l + 0.0400428f * cone_m + 0.9684867f * cone_s;
+  Expr output_red =
+      3.2404542f * adapted_x - 1.5371385f * adapted_y - 0.4985314f * adapted_z;
+  Expr output_green =
+      -0.9692660f * adapted_x + 1.8760108f * adapted_y + 0.0415560f * adapted_z;
+  Expr output_blue =
+      0.0556434f * adapted_x - 0.2040259f * adapted_y + 1.0572252f * adapted_z;
+  return max(finite_or_zero(select(channel == 0, output_red, channel == 1,
+                                   output_green, output_blue)),
+             0.0f);
+}
+
+inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
+                                    Expr median_ev, Expr high_ev,
+                                    Expr highlights, Expr shadows, Expr whites,
+                                    Expr blacks, Expr brightness) {
+  Expr low_anchor = min(low_ev, median_ev - 2.0f);
+  Expr high_anchor = max(high_ev, median_ev + 2.0f);
+  Expr low_span = median_ev - low_anchor;
+  Expr high_span = high_anchor - median_ev;
+  Expr guide_ev = positive_log2(guide_luma);
+  Expr position = select(
+      guide_ev <= median_ev,
+      0.5f * clamp((guide_ev - low_anchor) / low_span, 0.0f, 1.0f),
+      0.5f + 0.5f * clamp((guide_ev - median_ev) / high_span, 0.0f, 1.0f));
+
+  constexpr float x0 = 0.00f;
+  constexpr float x1 = 0.12f;
+  constexpr float x2 = 0.28f;
+  constexpr float x3 = 0.50f;
+  constexpr float x4 = 0.72f;
+  constexpr float x5 = 0.88f;
+  constexpr float x6 = 1.00f;
+  Expr y0 = x0 + slider_response(blacks) * 0.06f;
+  Expr y1 = x1;
+  Expr y2 = x2 + slider_response(shadows) * 0.10f;
+  Expr y3 = x3 + slider_response(brightness) * 0.08f;
+  Expr y4 = x4 + slider_response(highlights) * 0.10f;
+  Expr y5 = x5;
+  Expr y6 = x6 + slider_response(whites) * 0.06f;
+  Expr d0 = (y1 - y0) / (x1 - x0);
+  Expr d1 = (y2 - y1) / (x2 - x1);
+  Expr d2 = (y3 - y2) / (x3 - x2);
+  Expr d3 = (y4 - y3) / (x4 - x3);
+  Expr d4 = (y5 - y4) / (x5 - x4);
+  Expr d5 = (y6 - y5) / (x6 - x5);
+  Expr m1 = monotone_tangent(d0, d1);
+  Expr m2 = monotone_tangent(d1, d2);
+  Expr m3 = monotone_tangent(d2, d3);
+  Expr m4 = monotone_tangent(d3, d4);
+  Expr m5 = monotone_tangent(d4, d5);
+  Expr mapped =
+      select(position < x1, monotone_segment(position, x0, x1, y0, y1, d0, m1),
+             position < x2, monotone_segment(position, x1, x2, y1, y2, m1, m2),
+             position < x3, monotone_segment(position, x2, x3, y2, y3, m2, m3),
+             position < x4, monotone_segment(position, x3, x4, y3, y4, m3, m4),
+             position < x5, monotone_segment(position, x4, x5, y4, y5, m4, m5),
+             monotone_segment(position, x5, x6, y5, y6, m5, d5));
+  Expr position_span = select(position < 0.5f, low_span, high_span);
+  return clamp((mapped - position) * position_span * 2.0f, -2.0f, 2.0f);
+}
+
+inline Expr contrast_mapped_luma(Expr luma, Expr contrast) {
+  constexpr float pivot = 0.1845f;
+  Expr exponent = pow(2.0f, slider_response(contrast) * 0.70f);
+  return pivot * pow(max(luma, 1.0f / 65536.0f) / pivot, exponent);
+}
+
+inline Expr exposure_highlight_luma(Expr luma, Expr gain) {
   Expr rolloff_gain = max(gain, 1.0f);
-  Expr baseline = clamp(value / rolloff_gain, 0.0f, 1.0f);
+  Expr baseline = clamp(luma / rolloff_gain, 0.0f, 1.0f);
   Expr compressed = 1.0f - (1.0f - baseline) / rolloff_gain;
-  return min(max(value, 0.0f), clamp(compressed, 0.0f, 1.0f));
+  return min(max(luma, 0.0f), clamp(compressed, 0.0f, 1.0f));
 }
 
 } // namespace pixelmaster::graph

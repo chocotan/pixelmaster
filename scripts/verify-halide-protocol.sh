@@ -2,6 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+unset PM_HALIDE_DEV_AOT_DIR
 EVIDENCE_DIR="${PM_HALIDE_U2_EVIDENCE_DIR:-/tmp/pixelmaster-halide-u2}"
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required for the final feature-on protocol gate}"
 HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required for the final feature-on protocol gate}"

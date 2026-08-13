@@ -5,8 +5,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::core::analysis_scheduler::{AnalysisJob, AnalysisPriority, AnalysisSeed};
 use crate::core::region_repository::{
-    LoadedRegionSnapshot, RegionLoadOutcome, RegionRepositoryCommit, SourceFingerprintRevisions,
-    recompute_source_fingerprint, snapshot_source,
+    recompute_source_fingerprint, snapshot_source, LoadedRegionSnapshot, RegionLoadOutcome,
+    RegionRepositoryCommit, SourceFingerprintRevisions,
 };
 #[cfg(test)]
 use crate::core::regions::describe_regions;
@@ -44,6 +44,13 @@ pub struct SourceInfo {
 #[serde(rename_all = "camelCase")]
 pub struct RendererStatus {
     pub state: pm_engine::RendererState,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRgbStatistics {
+    pub rgb: [f32; 3],
+    pub samples: u32,
 }
 
 impl RendererStatus {
@@ -573,7 +580,7 @@ fn build_mask(
 fn build_body_mask(
     resources: &AnalysisResources,
     img: &image::RgbImage,
-) -> ArtifactOutcome<Vec<u8>> {
+) -> ArtifactOutcome<pm_ai::body_parser::BodySemanticMasks> {
     let parser = match get_body_parser(resources) {
         Ok(Some(parser)) => parser,
         Ok(None) => return ArtifactOutcome::Missing,
@@ -604,18 +611,24 @@ fn runtime_masks_from_artifacts_with_source(
 ) -> RuntimeMasks {
     let (face_rgba, face_absent_state) = face.into_runtime_parts();
     let (body_instances, body_absent_state) = body.into_runtime_parts();
-    let (body_rgba, body_mode, body_slot_face_indices) = match body_instances {
+    let (body_rgba, local_tone_bank, body_mode, body_slot_face_indices) = match body_instances {
         Some(instances) => {
             let pm_ai::body_parser::BodyInstances {
                 rgba,
+                local_tone_bank,
                 slot_face_indices,
                 legacy,
             } = instances;
-            (Some(rgba), if legacy { 1 } else { 2 }, slot_face_indices)
+            (
+                Some(rgba),
+                Some(local_tone_bank),
+                if legacy { 1 } else { 2 },
+                slot_face_indices,
+            )
         }
-        None => (None, 0, [-1; 4]),
+        None => (None, None, 0, [-1; 4]),
     };
-    RuntimeMasks::from_analysis_with_source(
+    RuntimeMasks::from_analysis_with_source_and_local(
         source_width,
         source_height,
         width,
@@ -623,6 +636,8 @@ fn runtime_masks_from_artifacts_with_source(
         face_rgba,
         face_absent_state,
         body_rgba,
+        body_absent_state.clone(),
+        local_tone_bank,
         body_absent_state,
         body_mode,
         body_slot_face_indices,
@@ -727,12 +742,13 @@ mod skin_tone_tests {
 
 #[cfg(test)]
 mod artifact_outcome_tests {
-    use super::{ArtifactOutcome, runtime_masks_from_artifacts};
+    use super::{runtime_masks_from_artifacts, ArtifactOutcome};
     use pm_domain::{CoverageSummary, RegionState};
 
     fn body(rgba: Vec<u8>) -> pm_ai::body_parser::BodyInstances {
         pm_ai::body_parser::BodyInstances {
             rgba,
+            local_tone_bank: vec![0; 2 * pm_ai::body_parser::LOCAL_TONE_CHANNELS],
             slot_face_indices: [-1; 4],
             legacy: true,
         }
@@ -873,13 +889,19 @@ fn analyze_photo(
             );
         }
     }
-    // SCHP 先生成裸露皮肤 union，再由 pose 骨架拆成最多四个人物通道。
-    let body_instances = build_body_mask(state, img).map(|mask| {
-        let instances = pm_ai::body_parser::split_body_mask(aw, ah, &mask, &poses, &faces);
+    // SCHP generates five semantic fields, then one pose-ownership field splits
+    // every semantic into at most four stable person slots.
+    let body_instances = build_body_mask(state, img).map(|masks| {
+        let instances = pm_ai::body_parser::split_body_semantics(aw, ah, &masks, &poses, &faces);
         if std::env::var("PM_AI_DEBUG").is_ok() {
+            let all_skin = masks
+                .interleaved
+                .chunks_exact(pm_ai::body_parser::LOCAL_TONE_SEMANTICS)
+                .map(|pixel| pixel[pm_ai::body_parser::LocalToneSemantic::AllSkin as usize])
+                .collect::<Vec<_>>();
             let _ = image::save_buffer(
                 "/tmp/pm_body_mask.png",
-                &mask,
+                &all_skin,
                 aw,
                 ah,
                 image::ExtendedColorType::L8,
@@ -1001,8 +1023,14 @@ fn refresh_cached_context(
         }
     }
     let body_instances = if refresh_body {
-        build_body_mask(state, img).map(|mask| {
-            pm_ai::body_parser::split_body_mask(aw, ah, &mask, &analysis_poses, &analysis_faces)
+        build_body_mask(state, img).map(|masks| {
+            pm_ai::body_parser::split_body_semantics(
+                aw,
+                ah,
+                &masks,
+                &analysis_poses,
+                &analysis_faces,
+            )
         })
     } else {
         ArtifactOutcome::Missing
@@ -1235,17 +1263,16 @@ fn upload_product_face_mask(state: &AppState, masks: &RuntimeMasks) -> Result<()
 }
 
 fn upload_product_local_mask(state: &AppState, masks: &RuntimeMasks) -> Result<(), String> {
-    match masks.body_rgba.as_deref() {
-        Some(body) => {
-            let union = body
-                .chunks_exact(4)
-                .map(|pixel| pixel[0])
-                .collect::<Vec<_>>();
-            state
-                .product
-                .set_local_mask(masks.width, masks.height, &union)
-                .map_err(|error| format!("halide local mask upload failed: {error:#}"))
-        }
+    match masks.local_tone_bank.as_deref() {
+        Some(bank) => state
+            .product
+            .set_local_mask_bank(
+                masks.width,
+                masks.height,
+                pm_ai::body_parser::LOCAL_TONE_CHANNELS as u16,
+                bank,
+            )
+            .map_err(|error| format!("halide local mask upload failed: {error:#}")),
         None => state
             .product
             .set_local_mask(1, 1, &[0])
@@ -1713,7 +1740,9 @@ fn merge_refreshed_artifacts(
     refresh_body: bool,
 ) -> RuntimeMasks {
     let keep_face = !refresh_face && existing.face_state.is_completed_cache_hit();
-    let keep_body = !refresh_body && existing.body_state.is_completed_cache_hit();
+    let keep_body = !refresh_body
+        && existing.body_state.is_completed_cache_hit()
+        && existing.local_tone_state.is_completed_cache_hit();
     RuntimeMasks {
         source_width: computed.source_width,
         source_height: computed.source_height,
@@ -1738,6 +1767,16 @@ fn merge_refreshed_artifacts(
             existing.body_state
         } else {
             computed.body_state
+        },
+        local_tone_bank: if keep_body {
+            existing.local_tone_bank
+        } else {
+            computed.local_tone_bank
+        },
+        local_tone_state: if keep_body {
+            existing.local_tone_state
+        } else {
+            computed.local_tone_state
         },
         body_mode: if keep_body {
             existing.body_mode
@@ -1786,7 +1825,9 @@ fn region_analysis_decision(
     RegionAnalysisDecision {
         analyze_photo: false,
         refresh_face: !snapshot.masks.face_state.is_completed_cache_hit(),
-        refresh_body: !snapshot.masks.body_state.is_completed_cache_hit() || project_graph_mismatch,
+        refresh_body: !snapshot.masks.body_state.is_completed_cache_hit()
+            || !snapshot.masks.local_tone_state.is_completed_cache_hit()
+            || project_graph_mismatch,
     }
 }
 
@@ -2441,23 +2482,29 @@ async fn select_photo_inner_locked(
         lib.current = Some(index);
         result
     };
-    let absolute_path = absolute_photo_path_string(&library_path)
-        .map_err(SelectionError::source_file)?;
+    let absolute_path =
+        absolute_photo_path_string(&library_path).map_err(SelectionError::source_file)?;
     *state.engine_source.lock().unwrap() = None;
     let cache_key = library_path.clone();
     let decode_path = absolute_path.clone();
     let repository = state.region_repository.clone();
     let dependencies = state.region_dependencies.clone();
     let (img, fingerprint, persisted, proxy) = tauri::async_runtime::spawn_blocking(move || {
-        let snapshot = snapshot_source(&decode_path, source_fingerprint_revisions())
-            .map_err(|error| SelectionError::source_file(format!("source snapshot failed: {error:#}")))?;
+        let snapshot =
+            snapshot_source(&decode_path, source_fingerprint_revisions()).map_err(|error| {
+                SelectionError::source_file(format!("source snapshot failed: {error:#}"))
+            })?;
         let before = snapshot.fingerprint.clone();
         let image = pm_engine::decode_file(snapshot.path())
             .map_err(|error| SelectionError::source_file(error.to_string()))?;
         let after = recompute_source_fingerprint(&decode_path, source_fingerprint_revisions())
-            .map_err(|error| SelectionError::source_file(format!("fingerprint recheck failed: {error:#}")))?;
+            .map_err(|error| {
+                SelectionError::source_file(format!("fingerprint recheck failed: {error:#}"))
+            })?;
         if before != after {
-            return Err(SelectionError::source_file("source changed while selecting photo"));
+            return Err(SelectionError::source_file(
+                "source changed while selecting photo",
+            ));
         }
         let persisted = repository.load(&before, dependencies.as_ref());
         let proxy = if matches!(&persisted, RegionLoadOutcome::Hit(_)) {
@@ -2705,14 +2752,16 @@ pub async fn select_photo(
             },
         });
     }
-    Ok(match select_photo_inner_locked(index, state.clone(), app).await {
-        Ok(result) => SelectPhotoOutcome::Selected {
-            result: Box::new(result),
+    Ok(
+        match select_photo_inner_locked(index, state.clone(), app).await {
+            Ok(result) => SelectPhotoOutcome::Selected {
+                result: Box::new(result),
+            },
+            Err(error) => SelectPhotoOutcome::Failed {
+                failure: classify_selection_failure(index, error, &state),
+            },
         },
-        Err(error) => SelectPhotoOutcome::Failed {
-            failure: classify_selection_failure(index, error, &state),
-        },
-    })
+    )
 }
 
 /// Embedded-preview / downscaled JPEG thumbnail (binary IPC, never JSON).
@@ -2908,6 +2957,74 @@ pub async fn render_frame(
     Ok(tauri::ipc::Response::new(jpeg))
 }
 
+fn white_balance_picker_region(
+    x: u32,
+    y: u32,
+    source_width: u32,
+    source_height: u32,
+) -> Result<pm_engine::SourceRgbStatisticsRegion, String> {
+    if x >= source_width || y >= source_height {
+        return Err("white-balance picker is outside the active source".into());
+    }
+    const EDGE: u32 = 16;
+    let origin_x = x.saturating_sub(EDGE / 2);
+    let origin_y = y.saturating_sub(EDGE / 2);
+    Ok(pm_engine::SourceRgbStatisticsRegion::SourceRoi {
+        x: origin_x,
+        y: origin_y,
+        width: EDGE.min(source_width - origin_x),
+        height: EDGE.min(source_height - origin_y),
+    })
+}
+
+/// Return one parameter-independent scene-linear RGB aggregate from the active Halide source.
+#[tauri::command]
+pub async fn source_rgb_statistics(
+    photo_path: String,
+    source_key: String,
+    x: Option<u32>,
+    y: Option<u32>,
+    state: State<'_, AppState>,
+) -> Result<SourceRgbStatistics, String> {
+    let _selection_guard = state.selection_lock.lock().await;
+    ensure_current_photo(&state, &photo_path)?;
+    let absolute_path = absolute_photo_path_string(&photo_path)?;
+    if !engine_source_matches(
+        state.engine_source.lock().unwrap().as_ref(),
+        &absolute_path,
+        &source_key,
+    ) {
+        return Err("white-balance statistics source identity is stale".into());
+    }
+    let region = match (x, y) {
+        (None, None) => pm_engine::SourceRgbStatisticsRegion::WholeSourceAnalysis,
+        (Some(x), Some(y)) => {
+            let (source_width, source_height) = state
+                .product
+                .source_size()
+                .ok_or_else(|| "no active Halide source".to_owned())?;
+            white_balance_picker_region(x, y, source_width, source_height)?
+        }
+        _ => return Err("white-balance picker coordinates must be supplied together".into()),
+    };
+    let statistics = state
+        .product
+        .source_rgb_statistics(region)
+        .map_err(|error| format!("source RGB statistics failed: {error:#}"))?;
+    ensure_current_photo(&state, &photo_path)?;
+    if !engine_source_matches(
+        state.engine_source.lock().unwrap().as_ref(),
+        &absolute_path,
+        &source_key,
+    ) {
+        return Err("white-balance statistics source changed during analysis".into());
+    }
+    Ok(SourceRgbStatistics {
+        rgb: statistics.rgb,
+        samples: statistics.samples,
+    })
+}
+
 /// Return the renderer lifecycle without requiring the UI to parse error prose.
 #[tauri::command]
 pub fn renderer_status(state: State<'_, AppState>) -> Result<RendererStatus, String> {
@@ -2950,10 +3067,47 @@ pub async fn retry_renderer(
 #[cfg(test)]
 mod renderer_status_tests {
     use super::{
-        RendererStatus, SelectPhotoOutcome, SelectionError, SelectionFailure,
-        SelectionFailureKind,
+        white_balance_picker_region, RendererStatus, SelectPhotoOutcome, SelectionError,
+        SelectionFailure, SelectionFailureKind, SourceRgbStatistics,
     };
     use pm_engine::RendererState;
+
+    #[test]
+    fn white_balance_statistics_are_scalar_scene_linear_json() {
+        let value = serde_json::to_value(SourceRgbStatistics {
+            rgb: [0.125, 0.5, 1.25],
+            samples: 64,
+        })
+        .unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({ "rgb": [0.125, 0.5, 1.25], "samples": 64 })
+        );
+    }
+
+    #[test]
+    fn white_balance_picker_region_is_bounded_at_source_edges() {
+        use pm_engine::SourceRgbStatisticsRegion;
+        assert_eq!(
+            white_balance_picker_region(0, 0, 100, 80).unwrap(),
+            SourceRgbStatisticsRegion::SourceRoi {
+                x: 0,
+                y: 0,
+                width: 16,
+                height: 16,
+            }
+        );
+        assert_eq!(
+            white_balance_picker_region(99, 79, 100, 80).unwrap(),
+            SourceRgbStatisticsRegion::SourceRoi {
+                x: 91,
+                y: 71,
+                width: 9,
+                height: 9,
+            }
+        );
+        assert!(white_balance_picker_region(100, 0, 100, 80).is_err());
+    }
 
     #[test]
     fn renderer_status_serializes_exact_kebab_case_lifecycle() {
@@ -3031,8 +3185,8 @@ struct ProjectFile {
 #[cfg(test)]
 mod project_file_tests {
     use super::{
-        ProjectFile, ProjectPhoto, atomic_write_project, project_photo_curves, sync_save_snapshot,
-        validate_project_version,
+        atomic_write_project, project_photo_curves, sync_save_snapshot, validate_project_version,
+        ProjectFile, ProjectPhoto,
     };
 
     fn linear() -> Vec<(f32, f32)> {
@@ -4195,12 +4349,10 @@ mod analysis_contract_tests {
             project_display_region_bundle(&masks, &graph, &project, "source-a", true).unwrap();
         assert_eq!(adapted.body_slot_face_indices, [-1, 0, -1, -1]);
         assert_eq!(adapted.body_rgba, masks.body_rgba);
-        assert!(
-            overlaid
-                .nodes
-                .iter()
-                .all(|node| node.owner != Some(deleted))
-        );
+        assert!(overlaid
+            .nodes
+            .iter()
+            .all(|node| node.owner != Some(deleted)));
         assert_eq!(
             overlaid
                 .nodes
@@ -4441,8 +4593,8 @@ mod analysis_contract_tests {
 #[cfg(test)]
 mod person_state_tests {
     use super::{
-        FaceDeleteMutation, delete_face_from_context, needs_pose_analysis, remove_face_and_remap,
-        resolve_active_face,
+        delete_face_from_context, needs_pose_analysis, remove_face_and_remap, resolve_active_face,
+        FaceDeleteMutation,
     };
 
     fn face(person_id: u8) -> pm_ai::Face {
@@ -4613,12 +4765,10 @@ mod person_state_tests {
         assert_eq!(context.poses[0].face_index, None);
         assert_eq!(context.poses[0].instance_id, Some(first));
         assert_eq!(context.poses[1].face_index, Some(0));
-        assert!(
-            context
-                .identity_ledger
-                .iter()
-                .all(|record| { record.state == pm_domain::InstanceState::Active })
-        );
+        assert!(context
+            .identity_ledger
+            .iter()
+            .all(|record| { record.state == pm_domain::InstanceState::Active }));
     }
 
     #[test]

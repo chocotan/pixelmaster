@@ -9,6 +9,7 @@ import type {
   ProjectSummary,
   RenderParams,
   RendererStatus,
+  SourceRgbStatistics,
   SelectPhotoOutcome,
 } from "../types";
 
@@ -37,6 +38,18 @@ export const renderFrame = (
     photoPath,
     persistParams,
     activeInstanceId,
+  });
+
+export const sourceRgbStatistics = (
+  photoPath: string,
+  sourceKey: string,
+  point: { x: number; y: number } | null,
+) =>
+  invoke<SourceRgbStatistics>("source_rgb_statistics", {
+    photoPath,
+    sourceKey,
+    x: point ? Math.round(point.x) : null,
+    y: point ? Math.round(point.y) : null,
   });
 
 export const rendererStatus = () => invoke<RendererStatus>("renderer_status");

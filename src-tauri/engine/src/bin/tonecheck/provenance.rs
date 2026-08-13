@@ -55,6 +55,8 @@ const CMAKE_SOURCE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/
 const BUILD_MANIFEST_NAME: &str = "aot-build-manifest.txt";
 const LINKED_ARCHIVE: &str = "libpm_halide_u1.a";
 const DETAIL_GUIDE_OBJECT: &str = "pm_u6_detail_guide.o";
+const TONE_STATISTICS_OBJECT: &str = "pm_u8_tone_statistics.o";
+const SOURCE_RGB_STATISTICS_OBJECT: &str = "pm_u8_source_rgb_statistics.o";
 const INPAINT_LOOKUP_OBJECT: &str = "pm_u6_inpaint_lookup.o";
 const PREVIEW_OBJECT: &str = "pm_u5_render_preview.o";
 const EXPORT_OBJECT: &str = "pm_u5_render_export.o";
@@ -76,6 +78,8 @@ type AotSourceHashes = BTreeMap<String, String>;
 #[derive(Clone, Deserialize, Serialize)]
 pub struct AotExpectedArtifacts {
     detail_guide_object_sha256: String,
+    tone_statistics_object_sha256: String,
+    source_rgb_statistics_object_sha256: String,
     inpaint_lookup_object_sha256: String,
     tone_color_preview_object_sha256: String,
     tone_color_export_object_sha256: String,
@@ -173,6 +177,8 @@ struct AotReport {
 #[serde(deny_unknown_fields)]
 struct AotReportArtifacts {
     detail_guide_object_sha256: String,
+    tone_statistics_object_sha256: String,
+    source_rgb_statistics_object_sha256: String,
     inpaint_lookup_object_sha256: String,
     tone_color_preview_object_sha256: String,
     tone_color_export_object_sha256: String,
@@ -409,7 +415,7 @@ impl HalideProvenance {
             .maximum_total_p95_budget_ms
             .map(|budget| measurement.measured_total_p95_ms <= budget);
         Ok(HalidePerformanceReport {
-            schema_version: 4,
+            schema_version: 6,
             harness: HarnessReport {
                 measured_process_executable_sha256: self.harness.verify_current_process()?,
             },
@@ -430,6 +436,16 @@ impl HalideProvenance {
                         .source
                         .expected_artifacts
                         .detail_guide_object_sha256
+                        .clone(),
+                    tone_statistics_object_sha256: self
+                        .source
+                        .expected_artifacts
+                        .tone_statistics_object_sha256
+                        .clone(),
+                    source_rgb_statistics_object_sha256: self
+                        .source
+                        .expected_artifacts
+                        .source_rgb_statistics_object_sha256
                         .clone(),
                     inpaint_lookup_object_sha256: self
                         .source
@@ -611,7 +627,7 @@ fn current_source_identity() -> Result<CurrentSourceIdentity> {
         std::str::from_utf8(AOT_SOURCE_MANIFEST).context("AOT source manifest is not UTF-8")?,
     )
     .context("parse AOT source manifest")?;
-    anyhow::ensure!(manifest.schema_version == 6, "unexpected AOT source schema");
+    anyhow::ensure!(manifest.schema_version == 7, "unexpected AOT source schema");
     let embedded_sources = embedded_source_hashes();
     require_source_hashes_match(&manifest.sources, &embedded_sources)?;
     Ok(CurrentSourceIdentity {
@@ -676,7 +692,7 @@ fn validate_build_identity(
     build: &BTreeMap<String, String>,
     source: &CurrentSourceIdentity,
 ) -> Result<()> {
-    require_build_value(build, "schema_version", "6")?;
+    require_build_value(build, "schema_version", "7")?;
     require_build_value(build, "target_request", &source.target_request)?;
     require_build_value(build, "ptx_target", &source.ptx_target)?;
     require_build_value(build, "schedule_revision", &source.schedule_revision)?;
@@ -687,13 +703,25 @@ fn validate_build_identity(
     require_build_value(build, "graph_module_count", "4")?;
     require_build_value(build, "shared_memory_probe_verified", "true")?;
     require_build_value(build, "shared_memory_widening_negative_verified", "true")?;
-    require_build_value(build, "u5_preview_shared_memory_bytes", "6400")?;
-    require_build_value(build, "u5_export_shared_memory_bytes", "6912")?;
-    require_build_value(build, "u5_max_shared_memory_bytes", "6912")?;
+    require_build_value(build, "u5_preview_shared_memory_bytes", "5184")?;
+    require_build_value(build, "u5_export_shared_memory_bytes", "5440")?;
+    require_build_value(build, "u5_max_shared_memory_bytes", "5440")?;
     require_build_value(
         build,
         "detail_guide_object_sha256",
         &source.expected_artifacts.detail_guide_object_sha256,
+    )?;
+    require_build_value(
+        build,
+        "tone_statistics_object_sha256",
+        &source.expected_artifacts.tone_statistics_object_sha256,
+    )?;
+    require_build_value(
+        build,
+        "source_rgb_statistics_object_sha256",
+        &source
+            .expected_artifacts
+            .source_rgb_statistics_object_sha256,
     )?;
     require_build_value(
         build,
@@ -756,6 +784,22 @@ fn validate_artifact_bytes(
             source
                 .expected_artifacts
                 .detail_guide_object_sha256
+                .as_str(),
+        ),
+        (
+            TONE_STATISTICS_OBJECT,
+            "tone_statistics_object_sha256",
+            source
+                .expected_artifacts
+                .tone_statistics_object_sha256
+                .as_str(),
+        ),
+        (
+            SOURCE_RGB_STATISTICS_OBJECT,
+            "source_rgb_statistics_object_sha256",
+            source
+                .expected_artifacts
+                .source_rgb_statistics_object_sha256
                 .as_str(),
         ),
         (
@@ -825,7 +869,7 @@ mod tests {
     ) -> BTreeMap<String, String> {
         let mut build = source.sources.clone();
         for (key, value) in [
-            ("schema_version", "6".to_owned()),
+            ("schema_version", "7".to_owned()),
             ("target_request", source.target_request.clone()),
             ("ptx_target", source.ptx_target.clone()),
             ("schedule_revision", source.schedule_revision.clone()),
@@ -839,12 +883,26 @@ mod tests {
                 "shared_memory_widening_negative_verified",
                 "true".to_owned(),
             ),
-            ("u5_preview_shared_memory_bytes", "6400".to_owned()),
-            ("u5_export_shared_memory_bytes", "6912".to_owned()),
-            ("u5_max_shared_memory_bytes", "6912".to_owned()),
+            ("u5_preview_shared_memory_bytes", "5184".to_owned()),
+            ("u5_export_shared_memory_bytes", "5440".to_owned()),
+            ("u5_max_shared_memory_bytes", "5440".to_owned()),
             (
                 "detail_guide_object_sha256",
                 source.expected_artifacts.detail_guide_object_sha256.clone(),
+            ),
+            (
+                "tone_statistics_object_sha256",
+                source
+                    .expected_artifacts
+                    .tone_statistics_object_sha256
+                    .clone(),
+            ),
+            (
+                "source_rgb_statistics_object_sha256",
+                source
+                    .expected_artifacts
+                    .source_rgb_statistics_object_sha256
+                    .clone(),
             ),
             (
                 "inpaint_lookup_object_sha256",
@@ -935,10 +993,10 @@ mod tests {
             )
             .unwrap();
         let value = serde_json::to_value(report).unwrap();
-        assert_eq!(value["schema_version"], 4);
+        assert_eq!(value["schema_version"], 6);
         assert_eq!(value.as_object().unwrap().len(), 6);
         assert_eq!(value["harness"].as_object().unwrap().len(), 1);
-        assert_eq!(value["aot"]["artifacts"].as_object().unwrap().len(), 7);
+        assert_eq!(value["aot"]["artifacts"].as_object().unwrap().len(), 9);
         assert_eq!(
             value["harness"]["measured_process_executable_sha256"],
             sha256_file(Path::new("/proc/self/exe")).unwrap()
@@ -1286,11 +1344,21 @@ mod tests {
         let cmake = root.join("cmake");
         fs::create_dir_all(&cmake).unwrap();
 
-        let fixtures: [(&str, &str, &[u8]); 7] = [
+        let fixtures: [(&str, &str, &[u8]); 9] = [
             (
                 DETAIL_GUIDE_OBJECT,
                 "detail_guide_object_sha256",
                 b"detail-guide-object",
+            ),
+            (
+                TONE_STATISTICS_OBJECT,
+                "tone_statistics_object_sha256",
+                b"tone-statistics-object",
+            ),
+            (
+                SOURCE_RGB_STATISTICS_OBJECT,
+                "source_rgb_statistics_object_sha256",
+                b"source-rgb-statistics-object",
             ),
             (
                 INPAINT_LOOKUP_OBJECT,
@@ -1330,12 +1398,14 @@ mod tests {
         let mut source = current_source_identity().unwrap();
         source.expected_artifacts = AotExpectedArtifacts {
             detail_guide_object_sha256: sha256_bytes(fixtures[0].2),
-            inpaint_lookup_object_sha256: sha256_bytes(fixtures[1].2),
-            tone_color_preview_object_sha256: sha256_bytes(fixtures[2].2),
-            tone_color_export_object_sha256: sha256_bytes(fixtures[3].2),
-            tone_color_preview_device_code_sha256: sha256_bytes(fixtures[4].2),
-            tone_color_export_device_code_sha256: sha256_bytes(fixtures[5].2),
-            linked_archive_sha256: sha256_bytes(fixtures[6].2),
+            tone_statistics_object_sha256: sha256_bytes(fixtures[1].2),
+            source_rgb_statistics_object_sha256: sha256_bytes(fixtures[2].2),
+            inpaint_lookup_object_sha256: sha256_bytes(fixtures[3].2),
+            tone_color_preview_object_sha256: sha256_bytes(fixtures[4].2),
+            tone_color_export_object_sha256: sha256_bytes(fixtures[5].2),
+            tone_color_preview_device_code_sha256: sha256_bytes(fixtures[6].2),
+            tone_color_export_device_code_sha256: sha256_bytes(fixtures[7].2),
+            linked_archive_sha256: sha256_bytes(fixtures[8].2),
         };
         let mut build = BTreeMap::new();
         for (_, key, bytes) in fixtures {

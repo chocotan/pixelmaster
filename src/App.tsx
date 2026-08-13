@@ -2,8 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import type { InpaintStroke } from "./types";
 import { defaultParams, isRawSource } from "./types";
-import { kelvinToRasterTemp, rasterTempToKelvin, solveWb } from "./utils/wb";
-import { renderFrame } from "./api/ipc";
+import { kelvinToRasterTemp, rasterTempToKelvin, solveWbLinear } from "./utils/wb";
+import { renderFrame, sourceRgbStatistics } from "./api/ipc";
 import { useImageLoader } from "./hooks/useImageLoader";
 import { useRenderLoop } from "./hooks/useRenderLoop";
 import { useStore } from "./store";
@@ -100,55 +100,66 @@ export default function App() {
     setOriginalPreview(null);
   };
 
-  // ---- 白平衡吸管/自动：从画布采样 RGB，求解 kelvin+tint 并写回参数 ----
-  const applyWbFromSample = (rgb: [number, number, number]) => {
-    const s = useStore.getState();
-    const src = s.source;
-    if (!src) return;
-    const raw = isRawSource(src);
-    const p = s.params;
-    const asShotKelvin = src.asShotWb?.kelvin ?? 6500;
-    const asShotTint = src.asShotWb?.tint ?? 0;
-    const curK = raw
-      ? p.kelvin === 0
-        ? asShotKelvin
-        : p.kelvin
-      : rasterTempToKelvin(p.temperature);
-    const currentTint = raw && p.kelvin === 0 ? asShotTint + p.tint : p.tint;
-    const { k, t } = solveWb(rgb, curK, currentTint / 100, raw ? 6500 : 5250);
-    const tintClamped = Math.round(Math.min(100, Math.max(-100, t * 100)));
-    if (raw) {
-      s.setParam("kelvin", Math.round(Math.min(12000, Math.max(2000, k))));
-      s.setParam("tint", tintClamped);
-    } else {
-      s.setParam("temperature", Math.min(100, Math.max(-100, kelvinToRasterTemp(k))));
-      s.setParam("tint", tintClamped);
+  // ---- 白平衡吸管/自动：只采样 Halide 参数无关的 scene-linear source ----
+  const wbRequestRef = useRef(0);
+  const requestWbSample = async (point: { x: number; y: number } | null) => {
+    const request = ++wbRequestRef.current;
+    const before = useStore.getState();
+    const src = before.source;
+    const sourceKey = before.sourceKey;
+    const photoPath = before.photos[before.currentIndex]?.path;
+    if (!src || !sourceKey || !photoPath) return;
+    try {
+      const samplePoint = point
+        ? {
+            x: Math.min(src.width - 1, Math.max(0, Math.floor(point.x))),
+            y: Math.min(src.height - 1, Math.max(0, Math.floor(point.y))),
+          }
+        : null;
+      const sample = await sourceRgbStatistics(photoPath, sourceKey, samplePoint);
+      const current = useStore.getState();
+      if (
+        request !== wbRequestRef.current ||
+        current.sourceKey !== sourceKey ||
+        current.photos[current.currentIndex]?.path !== photoPath
+      ) return;
+      const raw = isRawSource(src);
+      const params = current.params;
+      const asShotKelvin = src.asShotWb?.kelvin ?? 6500;
+      const asShotTint = src.asShotWb?.tint ?? 0;
+      const currentKelvin = raw
+        ? params.kelvin === 0 ? asShotKelvin : params.kelvin
+        : rasterTempToKelvin(params.temperature);
+      const currentTint = raw && params.kelvin === 0
+        ? asShotTint + params.tint
+        : params.tint;
+      const { k, t } = solveWbLinear(
+        sample.rgb,
+        currentKelvin,
+        currentTint / 100,
+        raw ? 6500 : 5250,
+      );
+      const tint = Math.round(Math.min(100, Math.max(-100, t * 100)));
+      if (raw) {
+        current.setParams(
+          { kelvin: Math.round(Math.min(12000, Math.max(2000, k))), tint },
+          point ? "wb:picker" : "wb:auto",
+        );
+      } else {
+        current.setParams(
+          { temperature: Math.min(100, Math.max(-100, kelvinToRasterTemp(k))), tint },
+          point ? "wb:picker" : "wb:auto",
+        );
+      }
+    } catch (reason) {
+      console.warn("white-balance source analysis failed", reason);
     }
   };
 
-  // 自动白平衡：整帧均值（灰世界假设）
   const autoWbTick = useStore((s) => s.autoWbTick);
   useEffect(() => {
-    if (autoWbTick === 0) return;
-    const canvas = canvasRef.current;
-    if (!canvas || !useStore.getState().source) return;
-    const off = document.createElement("canvas");
-    off.width = 32;
-    off.height = Math.max(1, Math.round((32 * canvas.height) / canvas.width));
-    const ctx = off.getContext("2d");
-    if (!ctx) return;
-    ctx.drawImage(canvas, 0, 0, off.width, off.height);
-    const data = ctx.getImageData(0, 0, off.width, off.height).data;
-    let r = 0;
-    let g = 0;
-    let b = 0;
-    const n = data.length / 4;
-    for (let i = 0; i < data.length; i += 4) {
-      r += data[i];
-      g += data[i + 1];
-      b += data[i + 2];
-    }
-    applyWbFromSample([r / n, g / n, b / n]);
+    if (autoWbTick !== 0) void requestWbSample(null);
+    // request identity is revalidated after the worker response.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [autoWbTick]);
   const draftStrokeRef = useRef<InpaintStroke | null>(null);
@@ -329,40 +340,11 @@ export default function App() {
     if (e.button !== 0) return;
     const canvas = canvasRef.current!;
     const store = useStore.getState();
-    // 白平衡吸管：采样 6×6 区域均值求解 WB
+    // 白平衡吸管：由 Halide 在参数无关的线性源图上归约 16×16 ROI。
     if (store.wbPicker) {
-      const pt = sourcePointAt(e.clientX, e.clientY);
-      const src = store.source;
-      if (pt && src) {
-        const cx = Math.min(
-          canvas.width - 1,
-          Math.max(0, Math.round((pt.x / src.width) * canvas.width)),
-        );
-        const cy = Math.min(
-          canvas.height - 1,
-          Math.max(0, Math.round((pt.y / src.height) * canvas.height)),
-        );
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          const half = 3;
-          const sx = Math.max(0, cx - half);
-          const sy = Math.max(0, cy - half);
-          const w = Math.min(canvas.width - sx, half * 2);
-          const h = Math.min(canvas.height - sy, half * 2);
-          const data = ctx.getImageData(sx, sy, w, h).data;
-          let r = 0;
-          let g = 0;
-          let b = 0;
-          const n = data.length / 4;
-          for (let i = 0; i < data.length; i += 4) {
-            r += data[i];
-            g += data[i + 1];
-            b += data[i + 2];
-          }
-          applyWbFromSample([r / n, g / n, b / n]);
-        }
-      }
+      const point = sourcePointAt(e.clientX, e.clientY);
       store.setWbPicker(false);
+      if (point) void requestWbSample(point);
       return;
     }
     // 色彩编辑器吸管：采样 6×6 均值 → HSL 选区中心
@@ -751,7 +733,7 @@ export default function App() {
               open
               onReset={() =>
                 resetParams([
-                  "ltMask", "ltExposure", "ltContrast", "ltBrightness",
+                  "ltMask", "ltSemantic", "ltExposure", "ltContrast", "ltBrightness",
                   "ltHighlights", "ltShadows", "ltWhites", "ltBlacks",
                   "ltTexture", "ltClarity", "ltDehaze", "ltVibrance", "ltSaturation",
                 ])

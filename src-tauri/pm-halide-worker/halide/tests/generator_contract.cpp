@@ -41,7 +41,7 @@ int main() {
   auto warp = Buffer<float>::make_interleaved(PM_SHARED_PROBE_TILE_WIDTH,
                                               PM_SHARED_PROBE_TILE_HEIGHT, 2);
   auto local_masks = Buffer<float>::make_interleaved(
-      PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT, 2);
+      PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT, 20);
   Buffer<float> curves(8);
   Buffer<float> color_editor(48);
   Buffer<float> params(256);
@@ -83,6 +83,8 @@ int main() {
 #include "pm_u5_render_preview.h"
 #include "pm_u6_detail_guide.h"
 #include "pm_u6_inpaint_lookup.h"
+#include "pm_u8_source_rgb_statistics.h"
+#include "pm_u8_tone_statistics.h"
 
 #include <array>
 #include <cmath>
@@ -353,19 +355,22 @@ int main() {
               float_output.data()[2] == -0.5f,
           "float sidecar cache sanitizes non-finite values");
 
-  Buffer<uint8_t> subject(2, 1);
+  auto subject = Buffer<uint8_t>::make_interleaved(2, 1, 1);
   subject(0, 0) = 0;
   subject(1, 0) = 255;
-  auto local_tone = Buffer<float>::make_interleaved(17, 1, 2);
+  auto local_tone = Buffer<float>::make_interleaved(17, 1, 20);
   require(pm_u4_mask_cache(subject.raw_buffer(), local_tone.raw_buffer()) == 0,
           "local-tone mask cache executes");
   require(local_tone.copy_to_host() == 0, "local-tone cache readback executes");
-  auto local_value = [&](int x, int c) { return local_tone.data()[x * 2 + c]; };
+  auto local_value = [&](int x, int c) {
+    return local_tone.data()[x * 20 + c];
+  };
   for (int x = 0; x < 17; ++x) {
     require(std::isfinite(local_value(x, 0)) &&
-                std::abs(local_value(x, 0) + local_value(x, 1) - 1.0f) <
-                    0.000001f,
-            "subject and background caches stay complementary");
+                std::abs(local_value(x, 0) - local_value(x, 2)) < 0.000001f &&
+                local_value(x, 1) == 0.0f && local_value(x, 5) == 0.0f,
+            "compatibility mask cache populates only slot-zero whole-person "
+            "and all-skin");
   }
 
   auto render_source = Buffer<float>::make_interleaved(4, 2, 4);
@@ -404,6 +409,85 @@ int main() {
     }
   }
 
+  auto rgb_statistics_source = Buffer<float>::make_interleaved(4, 3, 4);
+  rgb_statistics_source.fill(0.0f);
+  for (int y = 0; y < 3; ++y) {
+    for (int x = 0; x < 4; ++x) {
+      rgb_statistics_source(x, y, 0) = 0.1f * static_cast<float>(x + 1);
+      rgb_statistics_source(x, y, 1) = 0.1f * static_cast<float>(y + 1);
+      rgb_statistics_source(x, y, 2) = 0.05f * static_cast<float>(x + y + 2);
+      rgb_statistics_source(x, y, 3) = 1.0f;
+    }
+  }
+  Buffer<float> rgb_statistics(4);
+  require(pm_u8_source_rgb_statistics(rgb_statistics_source.raw_buffer(), 1, 0,
+                                      2, 2, 0,
+                                      rgb_statistics.raw_buffer()) == 0 &&
+              rgb_statistics.copy_to_host() == 0,
+          "source-linear RGB ROI statistics execute");
+  require(std::abs(rgb_statistics(0) - 0.25f) < 0.00001f &&
+              std::abs(rgb_statistics(1) - 0.15f) < 0.00001f &&
+              std::abs(rgb_statistics(2) - 0.20f) < 0.00001f &&
+              std::abs(rgb_statistics(3) - 4.0f) < 0.00001f,
+          "source-linear RGB ROI statistics match the exact non-square mean");
+
+  rgb_statistics_source(0, 0, 0) = 0.0f;
+  rgb_statistics_source(0, 0, 1) = 0.0f;
+  rgb_statistics_source(0, 0, 2) = 0.0f;
+  rgb_statistics_source(3, 2, 0) = 2.0f;
+  rgb_statistics_source(3, 2, 1) = 2.0f;
+  rgb_statistics_source(3, 2, 2) = 2.0f;
+  rgb_statistics_source.set_host_dirty();
+  require(pm_u8_source_rgb_statistics(rgb_statistics_source.raw_buffer(), 0, 0,
+                                      4, 3, 1,
+                                      rgb_statistics.raw_buffer()) == 0 &&
+              rgb_statistics.copy_to_host() == 0,
+          "source-analysis RGB statistics execute with extremes excluded");
+  require(std::abs(rgb_statistics(3) - 10.0f) < 0.00001f,
+          "source-analysis RGB statistics exclude black and clipped samples");
+
+  auto rgb_proxy = Buffer<float>::make_interleaved(2, 1, 3);
+  rgb_proxy(0, 0, 0) = 0.1f;
+  rgb_proxy(0, 0, 1) = 0.2f;
+  rgb_proxy(0, 0, 2) = 0.3f;
+  rgb_proxy(1, 0, 0) = 0.3f;
+  rgb_proxy(1, 0, 1) = 0.4f;
+  rgb_proxy(1, 0, 2) = 0.5f;
+  rgb_proxy.set_host_dirty();
+  require(pm_u8_source_rgb_statistics(rgb_proxy.raw_buffer(), 0, 0, 2, 1, 1,
+                                      rgb_statistics.raw_buffer()) == 0 &&
+              rgb_statistics.copy_to_host() == 0,
+          "three-channel source-analysis proxy statistics execute");
+  require(std::abs(rgb_statistics(0) - 0.2f) < 0.00001f &&
+              std::abs(rgb_statistics(1) - 0.3f) < 0.00001f &&
+              std::abs(rgb_statistics(2) - 0.4f) < 0.00001f &&
+              std::abs(rgb_statistics(3) - 2.0f) < 0.00001f,
+          "source-analysis proxy statistics accept RGB stride three");
+
+  Buffer<float> tone_statistics_proxy =
+      Buffer<float>::make_interleaved(100, 1, 3);
+  for (int x = 0; x < 100; ++x) {
+    const float value = x == 0   ? std::exp2(-16.0f)
+                        : x < 50 ? std::exp2(-4.0f)
+                        : x < 99 ? std::exp2(-1.0f)
+                                 : std::exp2(4.0f);
+    for (int channel = 0; channel < 3; ++channel)
+      tone_statistics_proxy(x, 0, channel) = value;
+  }
+  tone_statistics_proxy.set_host_dirty();
+  Buffer<float> tone_statistics(3);
+  require(pm_u8_tone_statistics(tone_statistics_proxy.raw_buffer(),
+                                tone_statistics.raw_buffer()) == 0 &&
+              tone_statistics.copy_to_host() == 0,
+          "tone percentile statistics execute");
+  require(tone_statistics(0) >= -4.2f && tone_statistics(0) <= -3.8f &&
+              tone_statistics(1) >= -4.2f && tone_statistics(1) <= -3.8f &&
+              tone_statistics(2) >= -1.2f && tone_statistics(2) <= -0.8f,
+          "tone percentiles reject isolated dark and bright outliers");
+  require(tone_statistics(0) <= tone_statistics(1) &&
+              tone_statistics(1) <= tone_statistics(2),
+          "tone percentile anchors are ordered");
+
   auto tone_source = Buffer<float>::make_interleaved(8, 1, 4);
   for (int x = 0; x < 8; ++x) {
     const float value = static_cast<float>(x) / 7.0f;
@@ -432,10 +516,12 @@ int main() {
                               tone_guide.raw_buffer());
   };
   require(refresh_tone_guide() == 0, "detail guide build executes");
-  auto tone_masks = Buffer<float>::make_interleaved(8, 1, 2);
+  auto tone_masks = Buffer<float>::make_interleaved(8, 1, 20);
+  tone_masks.fill(0.0f);
   for (int x = 0; x < 8; ++x) {
-    tone_masks(x, 0, 0) = x < 4 ? 1.0f : 0.0f;
-    tone_masks(x, 0, 1) = 1.0f - tone_masks(x, 0, 0);
+    const float subject = x < 4 ? 1.0f : 0.0f;
+    tone_masks(x, 0, 0) = subject;
+    tone_masks(x, 0, 2) = subject;
   }
   Buffer<float> identity_curves(8);
   for (int sample = 0; sample < 2; ++sample) {
@@ -460,6 +546,9 @@ int main() {
     render_params(156) = 50.0f;
     render_params(165) = 1.0f;
     render_params(167) = 50.0f;
+    render_params(168) = -8.0f;
+    render_params(169) = -2.5f;
+    render_params(170) = 0.0f;
     for (int channel = 0; channel < 3; ++channel) {
       const int base = 118 + channel * 5;
       render_params(base + 1) = 1.0f;
@@ -604,6 +693,105 @@ int main() {
   }
 
   neutral_params();
+  constexpr std::array<float, 8> zone_source_values = {
+      0.004f, 0.015f, 0.033f, 0.080f, 0.177f, 0.379f, 0.800f, 1.000f};
+  for (int x = 0; x < 8; ++x) {
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = zone_source_values[x];
+  }
+  require(refresh_tone_guide() == 0, "tone-zone detail guide executes");
+  Buffer<uint32_t> zone_neutral(8, 1);
+  require(run_tone(zone_neutral) == 0 && zone_neutral.copy_to_host() == 0,
+          "tone-zone neutral render executes");
+  struct ZoneControlCase {
+    int parameter;
+    int target;
+    int distant;
+    const char *message;
+  };
+  constexpr std::array<ZoneControlCase, 5> zone_controls = {{
+      {5, 0, 7, "blacks remain concentrated in the deepest source zone"},
+      {3, 2, 7, "shadows remain concentrated below the source median"},
+      {14, 4, 0, "brightness remains concentrated around the source median"},
+      {2, 5, 0, "highlights remain concentrated above the source median"},
+      {4, 6, 0, "whites remain concentrated in the brightest source zone"},
+  }};
+  for (const auto &control : zone_controls) {
+    neutral_params();
+    render_params(control.parameter) = 100.0f;
+    render_params.set_host_dirty();
+    Buffer<uint32_t> positive(8, 1);
+    require(run_tone(positive) == 0 && positive.copy_to_host() == 0,
+            "positive independent tone-zone render executes");
+    const int target_gain =
+        red(positive(control.target, 0)) - red(zone_neutral(control.target, 0));
+    const int distant_gain = std::abs(red(positive(control.distant, 0)) -
+                                      red(zone_neutral(control.distant, 0)));
+    require(target_gain > distant_gain && target_gain > 0, control.message);
+
+    neutral_params();
+    render_params(control.parameter) = -100.0f;
+    render_params.set_host_dirty();
+    Buffer<uint32_t> negative(8, 1);
+    require(run_tone(negative) == 0 && negative.copy_to_host() == 0,
+            "negative independent tone-zone render executes");
+    require(red(negative(control.target, 0)) <
+                red(zone_neutral(control.target, 0)),
+            "negative tone-zone controls move their target darker");
+  }
+
+  for (int control : {2, 4}) {
+    neutral_params();
+    render_params(control) = 100.0f;
+    render_params.set_host_dirty();
+    Buffer<uint32_t> raised_highlight(8, 1);
+    require(run_tone(raised_highlight) == 0 &&
+                raised_highlight.copy_to_host() == 0,
+            "positive highlight endpoint render executes");
+    require(red(raised_highlight(7, 0)) >= red(zone_neutral(7, 0)),
+            "positive highlights and whites never darken source white");
+  }
+
+  for (int x = 0; x < 8; ++x) {
+    tone_source(x, 0, 0) = 0.36f;
+    tone_source(x, 0, 1) = 0.18f;
+    tone_source(x, 0, 2) = 0.09f;
+  }
+  require(refresh_tone_guide() == 0, "colored tone-ratio guide executes");
+  neutral_params();
+  Buffer<uint32_t> ratio_neutral(8, 1);
+  require(run_tone(ratio_neutral) == 0 && ratio_neutral.copy_to_host() == 0,
+          "colored tone-ratio baseline executes");
+  render_params(14) = 70.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> ratio_adjusted(8, 1);
+  require(run_tone(ratio_adjusted) == 0 && ratio_adjusted.copy_to_host() == 0,
+          "colored tone-ratio adjustment executes");
+  auto srgb8_to_linear = [](int value) {
+    const float encoded = static_cast<float>(value) / 255.0f;
+    return encoded <= 0.04045f ? encoded / 12.92f
+                               : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
+  };
+  const float neutral_rg = srgb8_to_linear(red(ratio_neutral(0, 0))) /
+                           srgb8_to_linear(green(ratio_neutral(0, 0)));
+  const float adjusted_rg = srgb8_to_linear(red(ratio_adjusted(0, 0))) /
+                            srgb8_to_linear(green(ratio_adjusted(0, 0)));
+  const float neutral_gb = srgb8_to_linear(green(ratio_neutral(0, 0))) /
+                           srgb8_to_linear(blue(ratio_neutral(0, 0)));
+  const float adjusted_gb = srgb8_to_linear(green(ratio_adjusted(0, 0))) /
+                            srgb8_to_linear(blue(ratio_adjusted(0, 0)));
+  require(std::abs(adjusted_rg - neutral_rg) < 0.08f &&
+              std::abs(adjusted_gb - neutral_gb) < 0.08f,
+          "tone adjustment preserves linear RGB channel ratios");
+
+  for (int x = 0; x < 8; ++x) {
+    const float value = static_cast<float>(x) / 7.0f;
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = value;
+  }
+  require(refresh_tone_guide() == 0, "exposure ramp detail guide executes");
+
+  neutral_params();
   render_params(2) = -100.0f;
   render_params(3) = 100.0f;
   render_params(4) = -100.0f;
@@ -694,6 +882,98 @@ int main() {
           "positive local exposure increases selected highlight output");
 
   for (int x = 0; x < 8; ++x) {
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = 0.25f;
+  }
+  require(refresh_tone_guide() == 0, "local-mask warp detail guide executes");
+  tone_warp(0, 0, 0) = 0.5f;
+  tone_warp.set_host_dirty();
+  neutral_params();
+  Buffer<uint32_t> warped_mask_baseline(8, 1);
+  require(run_tone(warped_mask_baseline) == 0 &&
+              warped_mask_baseline.copy_to_host() == 0,
+          "warped local-mask baseline executes");
+  render_params(18) = 1.0f;
+  render_params(19) = 1.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> warped_mask_adjusted(8, 1);
+  require(run_tone(warped_mask_adjusted) == 0 &&
+              warped_mask_adjusted.copy_to_host() == 0,
+          "warped soft local-mask adjustment executes");
+  require(
+      red(warped_mask_adjusted(2, 0)) > red(warped_mask_adjusted(3, 0)) &&
+          red(warped_mask_adjusted(3, 0)) > red(warped_mask_adjusted(4, 0)) &&
+          red(warped_mask_adjusted(4, 0)) == red(warped_mask_baseline(4, 0)),
+      "local mask follows inverse warp and preserves bilinear soft edges");
+  tone_warp(0, 0, 0) = 0.0f;
+  tone_warp.set_host_dirty();
+
+  tone_masks.fill(0.0f);
+  for (int x = 0; x < 3; ++x) {
+    tone_masks(x, 0, 0) = 1.0f;
+    tone_masks(x, 0, 2) = 1.0f;
+  }
+  for (int x = 3; x < 6; ++x) {
+    tone_masks(x, 0, 5) = 1.0f;
+    tone_masks(x, 0, 7) = 1.0f;
+  }
+  tone_masks(3, 0, 8) = 1.0f;
+  tone_masks(1, 0, 4) = 1.0f;
+  tone_masks(5, 0, 9) = 1.0f;
+  tone_masks.set_host_dirty();
+  neutral_params();
+  Buffer<uint32_t> hierarchy_baseline(8, 1);
+  require(run_tone(hierarchy_baseline) == 0 &&
+              hierarchy_baseline.copy_to_host() == 0,
+          "hierarchical local-mask baseline executes");
+
+  render_params(18) = 4.0f;
+  render_params(19) = 1.0f;
+  render_params(171) = 3.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> person_two_clothes(8, 1);
+  require(run_tone(person_two_clothes) == 0 &&
+              person_two_clothes.copy_to_host() == 0,
+          "person-two clothes selection executes");
+  require(red(person_two_clothes(3, 0)) > red(hierarchy_baseline(3, 0)) &&
+              person_two_clothes(2, 0) == hierarchy_baseline(2, 0) &&
+              person_two_clothes(4, 0) == hierarchy_baseline(4, 0),
+          "person and clothes selectors intersect one stable semantic slot");
+
+  neutral_params();
+  render_params(18) = 1.0f;
+  render_params(19) = 1.0f;
+  render_params(171) = 4.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> all_people_hair(8, 1);
+  require(run_tone(all_people_hair) == 0 && all_people_hair.copy_to_host() == 0,
+          "all-people hair selection executes");
+  require(red(all_people_hair(1, 0)) > red(hierarchy_baseline(1, 0)) &&
+              red(all_people_hair(5, 0)) > red(hierarchy_baseline(5, 0)) &&
+              all_people_hair(0, 0) == hierarchy_baseline(0, 0),
+          "all-people semantic selection unions matching instance channels");
+
+  neutral_params();
+  render_params(18) = 2.0f;
+  render_params(19) = 1.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> hierarchy_background(8, 1);
+  require(run_tone(hierarchy_background) == 0 &&
+              hierarchy_background.copy_to_host() == 0,
+          "hierarchical background selection executes");
+  require(hierarchy_background(5, 0) == hierarchy_baseline(5, 0) &&
+              red(hierarchy_background(6, 0)) > red(hierarchy_baseline(6, 0)),
+          "background is the complement of the whole-person union");
+
+  tone_masks.fill(0.0f);
+  for (int x = 0; x < 8; ++x) {
+    const float subject = x < 4 ? 1.0f : 0.0f;
+    tone_masks(x, 0, 0) = subject;
+    tone_masks(x, 0, 2) = subject;
+  }
+  tone_masks.set_host_dirty();
+
+  for (int x = 0; x < 8; ++x) {
     tone_source(x, 0, 0) = 0.75f;
     tone_source(x, 0, 1) = 0.25f;
     tone_source(x, 0, 2) = 0.10f;
@@ -713,15 +993,50 @@ int main() {
               green(monochrome(0, 0)) == blue(monochrome(0, 0)),
           "saturation minus one hundred remains neutral under color controls");
 
+  struct WhiteBalanceGolden {
+    float kelvin;
+    float tint;
+    std::array<int, 3> expected_srgb;
+  };
+  constexpr std::array<WhiteBalanceGolden, 7> white_balance_goldens = {{
+      {2500.0f, 0.0f, {0, 128, 237}},
+      {4000.0f, 0.0f, {94, 121, 159}},
+      {6500.0f, 0.0f, {118, 118, 118}},
+      {9000.0f, 0.0f, {125, 117, 103}},
+      {12000.0f, 0.0f, {130, 117, 95}},
+      {6500.0f, -100.0f, {74, 131, 102}},
+      {6500.0f, 100.0f, {142, 109, 133}},
+  }};
+  for (int x = 0; x < 8; ++x) {
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = 0.18f;
+  }
+  require(refresh_tone_guide() == 0,
+          "white-balance golden detail guide executes");
+  for (const auto &golden : white_balance_goldens) {
+    neutral_params();
+    render_params(6) = golden.kelvin;
+    render_params(8) = golden.tint;
+    render_params.set_host_dirty();
+    Buffer<uint32_t> balanced(8, 1);
+    require(run_tone(balanced) == 0 && balanced.copy_to_host() == 0,
+            "Bradford white-balance golden executes");
+    const std::array<int, 3> actual = {
+        red(balanced(0, 0)), green(balanced(0, 0)), blue(balanced(0, 0))};
+    for (int channel = 0; channel < 3; ++channel)
+      require(std::abs(actual[channel] - golden.expected_srgb[channel]) <= 2,
+              "Kelvin/tint output matches the Bradford sRGB golden");
+  }
+
   neutral_params();
   render_params(7) = 60.0f;
   render_params.set_host_dirty();
   Buffer<uint32_t> warmed(8, 1);
   require(run_tone(warmed) == 0 && warmed.copy_to_host() == 0,
-          "directional white balance executes");
-  require(red(warmed(0, 0)) > red(neutral_tone(7, 0)) ||
-              blue(warmed(0, 0)) < blue(neutral_tone(7, 0)),
-          "positive temperature moves red and blue in declared directions");
+          "relative raster white balance executes");
+  require(red(warmed(0, 0)) > green(warmed(0, 0)) &&
+              blue(warmed(0, 0)) < green(warmed(0, 0)),
+          "positive raster temperature follows the shared Bradford model");
 
   neutral_params();
   Buffer<uint32_t> color_neutral(8, 1);
@@ -913,8 +1228,8 @@ int main() {
     require(std::isfinite(tone_guide(x, 0, 0)) &&
                 std::isfinite(tone_guide(x, 0, 1)) &&
                 tone_guide(x, 0, 0) >= 0.0f && tone_guide(x, 0, 0) <= 1.0f &&
-                tone_guide(x, 0, 1) >= 0.0f && tone_guide(x, 0, 1) <= 1.0f,
-            "detail guide remains finite and normalized");
+                tone_guide(x, 0, 1) >= 0.0f,
+            "detail guide remains finite with a normalized dark channel");
   }
   neutral_params();
   Buffer<uint32_t> noisy_baseline(8, 1);
@@ -1180,7 +1495,7 @@ int main() {
   finish_face_mask.fill(0);
   auto finish_warp = Buffer<float>::make_interleaved(1, 1, 2);
   finish_warp.fill(0.0f);
-  auto finish_masks = Buffer<float>::make_interleaved(1, 1, 2);
+  auto finish_masks = Buffer<float>::make_interleaved(1, 1, 20);
   finish_masks.fill(0.0f);
   auto run_finish_export_region = [&](Buffer<uint32_t> &output,
                                       int32_t origin_x, int32_t origin_y) {
@@ -1327,15 +1642,15 @@ int main() {
   Buffer<uint32_t> finish_repeat(finish_width, finish_height);
   Buffer<uint32_t> finish_left(finish_width / 2, finish_height);
   Buffer<uint32_t> finish_right(finish_width / 2, finish_height);
-  require(run_finish_export(finish_whole) == 0 &&
-              run_finish_export(finish_repeat) == 0 &&
-              run_finish_export_region(finish_left, 0, 0) == 0 &&
-              run_finish_export_region(finish_right, finish_width / 2, 0) == 0 &&
-              finish_whole.copy_to_host() == 0 &&
-              finish_repeat.copy_to_host() == 0 &&
-              finish_left.copy_to_host() == 0 &&
-              finish_right.copy_to_host() == 0,
-          "combined grain and vignette whole/tiled exports execute");
+  require(
+      run_finish_export(finish_whole) == 0 &&
+          run_finish_export(finish_repeat) == 0 &&
+          run_finish_export_region(finish_left, 0, 0) == 0 &&
+          run_finish_export_region(finish_right, finish_width / 2, 0) == 0 &&
+          finish_whole.copy_to_host() == 0 &&
+          finish_repeat.copy_to_host() == 0 &&
+          finish_left.copy_to_host() == 0 && finish_right.copy_to_host() == 0,
+      "combined grain and vignette whole/tiled exports execute");
   for (int y = 0; y < finish_height; ++y) {
     for (int x = 0; x < finish_width / 2; ++x) {
       require(finish_repeat(x, y) == finish_whole(x, y) &&
@@ -1355,17 +1670,18 @@ int main() {
   Buffer<uint32_t> finish_q10(finish_width / 2, finish_height / 2);
   Buffer<uint32_t> finish_q01(finish_width / 2, finish_height / 2);
   Buffer<uint32_t> finish_q11(finish_width / 2, finish_height / 2);
-  require(run_finish_export_region(finish_top, 0, 0) == 0 &&
-              run_finish_export_region(finish_bottom, 0, finish_height / 2) == 0 &&
-              run_finish_export_region(finish_q00, 0, 0) == 0 &&
-              run_finish_export_region(finish_q10, finish_width / 2, 0) == 0 &&
-              run_finish_export_region(finish_q01, 0, finish_height / 2) == 0 &&
-              run_finish_export_region(finish_q11, finish_width / 2,
-                                       finish_height / 2) == 0 &&
-              finish_top.copy_to_host() == 0 && finish_bottom.copy_to_host() == 0 &&
-              finish_q00.copy_to_host() == 0 && finish_q10.copy_to_host() == 0 &&
-              finish_q01.copy_to_host() == 0 && finish_q11.copy_to_host() == 0,
-          "combined final composition vertical and quadrant tiles execute");
+  require(
+      run_finish_export_region(finish_top, 0, 0) == 0 &&
+          run_finish_export_region(finish_bottom, 0, finish_height / 2) == 0 &&
+          run_finish_export_region(finish_q00, 0, 0) == 0 &&
+          run_finish_export_region(finish_q10, finish_width / 2, 0) == 0 &&
+          run_finish_export_region(finish_q01, 0, finish_height / 2) == 0 &&
+          run_finish_export_region(finish_q11, finish_width / 2,
+                                   finish_height / 2) == 0 &&
+          finish_top.copy_to_host() == 0 && finish_bottom.copy_to_host() == 0 &&
+          finish_q00.copy_to_host() == 0 && finish_q10.copy_to_host() == 0 &&
+          finish_q01.copy_to_host() == 0 && finish_q11.copy_to_host() == 0,
+      "combined final composition vertical and quadrant tiles execute");
   for (int y = 0; y < finish_height / 2; ++y) {
     for (int x = 0; x < finish_width; ++x) {
       require(finish_top(x, y) == finish_whole(x, y) &&
@@ -1373,22 +1689,23 @@ int main() {
               "grain and vignette are seamless across nonzero origin_y tiles");
     }
     for (int x = 0; x < finish_width / 2; ++x) {
-      require(finish_q00(x, y) == finish_whole(x, y) &&
-                  finish_q10(x, y) == finish_whole(x + finish_width / 2, y) &&
-                  finish_q01(x, y) == finish_whole(x, y + finish_height / 2) &&
-                  finish_q11(x, y) ==
-                      finish_whole(x + finish_width / 2, y + finish_height / 2),
-              "grain and vignette are seamless across four-quadrant export tiles");
+      require(
+          finish_q00(x, y) == finish_whole(x, y) &&
+              finish_q10(x, y) == finish_whole(x + finish_width / 2, y) &&
+              finish_q01(x, y) == finish_whole(x, y + finish_height / 2) &&
+              finish_q11(x, y) ==
+                  finish_whole(x + finish_width / 2, y + finish_height / 2),
+          "grain and vignette are seamless across four-quadrant export tiles");
     }
   }
 
   // Exact source-alpha byte ownership for grain and vignette.
   for (int y = 0; y < finish_height; ++y)
     for (int x = 0; x < finish_width; ++x)
-      require(alpha(finish_whole(x, y)) == 166 &&
-                  alpha(fine_grain(x, y)) == 166 &&
-                  alpha(dark_vignette(x, y)) == 166,
-              "finish composition preserves the exact packed source alpha byte");
+      require(
+          alpha(finish_whole(x, y)) == 166 && alpha(fine_grain(x, y)) == 166 &&
+              alpha(dark_vignette(x, y)) == 166,
+          "finish composition preserves the exact packed source alpha byte");
 
   // Elliptical vignette aspect: equal normalized radii respond consistently.
   const int center_x = finish_width / 2;
@@ -1398,7 +1715,8 @@ int main() {
                   red(light_vignette(center_x, 0)),
           "horizontal elliptical vignette radius is stronger than vertical");
 
-  // Asymmetric-color Rec.709 grain attenuation: green-dominant fields get less grain.
+  // Asymmetric-color Rec.709 grain attenuation: green-dominant fields get less
+  // grain.
   auto color_source =
       Buffer<float>::make_interleaved(finish_width, finish_height, 4);
   for (int y = 0; y < finish_height; ++y) {
@@ -1446,8 +1764,9 @@ int main() {
                               green(finish_color_neutral(x, y)));
     }
   }
-  require(green_delta < gray_delta * 0.95,
-          "Rec.709 grain attenuation reduces grain on higher-luma green fields");
+  require(
+      green_delta < gray_delta * 0.95,
+      "Rec.709 grain attenuation reduces grain on higher-luma green fields");
 
   // Fixed-seed grain golden vectors at selected global coordinates.
   auto expected_noise = [](int global_x, int global_y) {
@@ -1461,9 +1780,8 @@ int main() {
   auto expected_grain_byte = [&](int global_x, int global_y, float base) {
     const float amount = 0.70f;
     const float noise = expected_noise(global_x, global_y) - 0.5f;
-    const float offset =
-        noise * amount * 0.35f *
-        (1.0f - std::min(std::max(base, 0.0f), 1.0f) * 0.60f);
+    const float offset = noise * amount * 0.35f *
+                         (1.0f - std::min(std::max(base, 0.0f), 1.0f) * 0.60f);
     const float value = std::min(std::max(base + offset, 0.0f), 1.0f);
     return static_cast<int>(value * 255.0f + 0.5f);
   };

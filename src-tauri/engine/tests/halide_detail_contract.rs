@@ -29,7 +29,7 @@ fn detail_controls_pack_into_distinct_versioned_slots() {
     let block = snapshot.render_parameters();
 
     assert_eq!(snapshot.schema_revision, HALIDE_PARAMETER_SCHEMA_REVISION);
-    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 7);
+    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 9);
     assert_eq!(block.as_flat_vec().len(), RENDER_PARAMETER_FLOATS);
     for (index, expected) in [
         (indices::TEXTURE, -91.0),
@@ -48,6 +48,9 @@ fn detail_controls_pack_into_distinct_versioned_slots() {
     }
     assert_eq!(block.get(indices::CALIBRATION_MATRIX_ENABLED), 0.0);
     assert_eq!(block.get(indices::LOCAL_DEHAZE + 1), 0.0);
+    assert_eq!(block.get(indices::TONE_LOW_EV), 0.0);
+    assert_eq!(block.get(indices::TONE_MEDIAN_EV), 0.0);
+    assert_eq!(block.get(indices::TONE_HIGH_EV), 0.0);
 }
 
 #[test]
@@ -93,11 +96,12 @@ fn detail_guide_is_source_owned_and_composition_remains_fused() {
     }
     assert!(DETAIL_GRAPH.contains("kFineSupport{1, 1, false}"));
     assert!(DETAIL_GRAPH.contains("kMediumSupport{2, 2, false}"));
+    assert!(DETAIL_GRAPH.contains("kSharedSourceSupport = kFineSupport"));
     assert!(DETAIL_GRAPH.contains("kDehazeGuideSupport{1, 1, true}"));
     assert!(DETAIL_GRAPH.contains("kMaximumPipelineHalo = 32"));
     assert!(DETAIL_GRAPH.contains("denoised_channel"));
     assert!(DETAIL_GRAPH.contains("dehazed_channel"));
-    assert!(DETAIL_GRAPH.contains("structure_delta"));
+    assert!(DETAIL_GRAPH.contains("structure_correction_ev"));
 
     assert!(SOURCE_GENERATOR.contains("HALIDE_REGISTER_GENERATOR(DetailGuide, pm_u6_detail_guide)"));
     assert!(SOURCE_BRIDGE.contains("Buffer<float> detail_guide;"));
@@ -112,5 +116,7 @@ fn detail_guide_is_source_owned_and_composition_remains_fused() {
     assert!(TONE_GENERATOR.contains("Input<Buffer<float, 3>> detail_guide"));
     assert!(TONE_GENERATOR.contains("detail::denoised_channel"));
     assert!(TONE_GENERATOR.contains("detail::dehazed_channel"));
-    assert!(TONE_GENERATOR.contains("detail::structure_delta"));
+    assert!(TONE_GENERATOR.contains("detail::structure_correction_ev"));
+    assert!(SOURCE_GENERATOR.contains("pm_u8_tone_statistics"));
+    assert!(SOURCE_BRIDGE.contains("parameter_buffer(168) = cache->tone_statistics(0)"));
 }

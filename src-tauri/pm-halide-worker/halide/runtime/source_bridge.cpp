@@ -13,6 +13,8 @@
 #include "pm_u5_render_preview.h"
 #include "pm_u6_detail_guide.h"
 #include "pm_u6_inpaint_lookup.h"
+#include "pm_u8_source_rgb_statistics.h"
+#include "pm_u8_tone_statistics.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -40,6 +42,7 @@ struct SourceCache {
   std::vector<Buffer<float>> mips;
   Buffer<float> detail_guide;
   Buffer<float> analysis;
+  Buffer<float> tone_statistics;
   Buffer<float> warp;
   std::map<uint32_t, Buffer<float>> mask_sidecars;
   std::map<uint32_t, Buffer<uint8_t>> byte_sidecars;
@@ -162,6 +165,15 @@ extern "C" int pm_u3_source_cache_create(const uint8_t *rgba_f16,
                                    cache->analysis.raw_buffer());
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "source analysis");
+    cache->tone_statistics = Buffer<float>(3);
+    status = pm_u8_tone_statistics(cache->analysis.raw_buffer(),
+                                   cache->tone_statistics.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "tone statistics");
+    status = cache->tone_statistics.copy_to_host();
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity,
+                            "tone statistics readback");
     cache->warp = Buffer<float>::make_interleaved(1, 1, 2);
     cache->warp.fill(0.0f);
     cache->warp.set_host_dirty();
@@ -193,11 +205,72 @@ extern "C" int pm_u3_source_cache_rebuild_analysis(void *opaque_handle,
                                        replacement.raw_buffer());
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "source analysis");
+    Buffer<float> replacement_statistics(3);
+    status = pm_u8_tone_statistics(replacement.raw_buffer(),
+                                   replacement_statistics.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity, "tone statistics");
+    status = replacement_statistics.copy_to_host();
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity,
+                            "tone statistics readback");
     cache->analysis = std::move(replacement);
+    cache->tone_statistics = std::move(replacement_statistics);
     return 0;
   } catch (const std::exception &exception) {
     set_error(error, error_capacity, exception.what());
     return 7;
+  }
+}
+
+extern "C" int pm_u8_source_cache_rgb_statistics(
+    void *opaque_handle, int32_t origin_x, int32_t origin_y,
+    int32_t region_width, int32_t region_height, int32_t use_analysis_proxy,
+    float *rgb, size_t rgb_count, char *error, size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  if (cache == nullptr || rgb == nullptr || rgb_count != 4 ||
+      (use_analysis_proxy != 0 && use_analysis_proxy != 1) ||
+      (use_analysis_proxy == 0 && (region_width <= 0 || region_height <= 0))) {
+    set_error(error, error_capacity,
+              "invalid U8 source RGB statistics arguments");
+    return 8;
+  }
+  try {
+    Buffer<float> *input =
+        use_analysis_proxy == 1 ? &cache->analysis : &cache->linear;
+    if (use_analysis_proxy == 1) {
+      origin_x = 0;
+      origin_y = 0;
+      region_width = input->width();
+      region_height = input->height();
+    }
+    if (origin_x < 0 || origin_y < 0 || origin_x > input->width() ||
+        origin_y > input->height() ||
+        region_width > input->width() - origin_x ||
+        region_height > input->height() - origin_y ||
+        (use_analysis_proxy == 0 &&
+         (region_width > 32 || region_height > 32))) {
+      set_error(error, error_capacity,
+                "source RGB statistics region is outside its bounded input");
+      return 8;
+    }
+    Buffer<float> result(4);
+    int status = pm_u8_source_rgb_statistics(
+        input->raw_buffer(), origin_x, origin_y, region_width, region_height,
+        use_analysis_proxy, result.raw_buffer());
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity,
+                            "source RGB statistics");
+    status = result.copy_to_host();
+    if (status != 0)
+      return pipeline_error(status, error, error_capacity,
+                            "source RGB statistics readback");
+    for (int channel = 0; channel < 4; ++channel)
+      rgb[channel] = result(channel);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 9;
   }
 }
 
@@ -405,24 +478,30 @@ extern "C" int pm_u4_source_cache_load_geometry(void *opaque_handle,
   }
 }
 
-extern "C" int
-pm_u4_source_cache_load_local_tone(void *opaque_handle, uint32_t slot,
-                                   const uint8_t *coverage, size_t byte_len,
-                                   uint32_t width, uint32_t height, char *error,
-                                   size_t error_capacity) {
+extern "C" int pm_u4_source_cache_load_local_tone(
+    void *opaque_handle, uint32_t slot, const uint8_t *coverage,
+    size_t byte_len, uint32_t width, uint32_t height, uint32_t channels,
+    char *error, size_t error_capacity) {
   auto *cache = static_cast<SourceCache *>(opaque_handle);
-  const uint64_t expected = static_cast<uint64_t>(width) * height;
+  const uint64_t pixels = static_cast<uint64_t>(width) * height;
   if (cache == nullptr || coverage == nullptr || width == 0 || height == 0 ||
-      slot >= 8 || expected != byte_len || expected > 25165824) {
+      slot >= 8 || (channels != 1 && channels != 20) || pixels > 25165824) {
+    set_error(error, error_capacity, "invalid U4 local-tone sidecar arguments");
+    return 12;
+  }
+  const uint64_t expected = pixels * channels;
+  if (expected != byte_len) {
     set_error(error, error_capacity, "invalid U4 local-tone sidecar arguments");
     return 12;
   }
   try {
-    Buffer<uint8_t> input(const_cast<uint8_t *>(coverage),
-                          static_cast<int>(width), static_cast<int>(height));
+    auto input = Buffer<uint8_t>::make_interleaved(static_cast<int>(width),
+                                                   static_cast<int>(height),
+                                                   static_cast<int>(channels));
+    std::memcpy(input.data(), coverage, byte_len);
     input.set_host_dirty();
     Buffer<float> replacement = Buffer<float>::make_interleaved(
-        static_cast<int>(width), static_cast<int>(height), 2);
+        static_cast<int>(width), static_cast<int>(height), 20);
     int status = pm_u4_mask_cache(input.raw_buffer(), replacement.raw_buffer());
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "mask cache");
@@ -533,9 +612,8 @@ extern "C" int pm_u5_source_cache_render_region(
       inpaint_metadata = &cache->inpaint->patches;
     }
 
-    auto default_masks = Buffer<float>::make_interleaved(1, 1, 2);
-    default_masks(0, 0, 0) = 0.0f;
-    default_masks(0, 0, 1) = 1.0f;
+    auto default_masks = Buffer<float>::make_interleaved(1, 1, 20);
+    default_masks.fill(0.0f);
     default_masks.set_host_dirty();
     Buffer<float> *masks = &default_masks;
     auto subject = cache->mask_sidecars.find(1);
@@ -571,8 +649,12 @@ extern "C" int pm_u5_source_cache_render_region(
       color_selection_count = color_buffer->width() / 12;
     }
 
-    Buffer<float> parameter_buffer(const_cast<float *>(parameters),
-                                   static_cast<int>(parameter_count));
+    Buffer<float> parameter_buffer(static_cast<int>(parameter_count));
+    std::memcpy(parameter_buffer.data(), parameters,
+                parameter_count * sizeof(float));
+    parameter_buffer(168) = cache->tone_statistics(0);
+    parameter_buffer(169) = cache->tone_statistics(1);
+    parameter_buffer(170) = cache->tone_statistics(2);
     parameter_buffer.set_host_dirty();
     if (reinterpret_cast<uintptr_t>(rgba8) % alignof(uint32_t) != 0) {
       set_error(error, error_capacity,

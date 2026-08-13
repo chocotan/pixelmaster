@@ -114,8 +114,8 @@ fn build_region_dependencies() -> anyhow::Result<RegionArtifactDependencies> {
                 "scrfd_2.5g_bnkps.onnx",
                 "yolov8n_pose.onnx",
             ],
-            "body-instance-split-v4-identity-owner",
-            "legacy-body-mask-schema-v1",
+            "body-instance-split-v5-hierarchical-local-tone",
+            "legacy-body-mask-schema-v2",
         )?,
     })
 }
@@ -167,6 +167,7 @@ pub fn run() {
             commands::set_curve,
             commands::set_curve_points,
             commands::render_frame,
+            commands::source_rgb_statistics,
             commands::renderer_status,
             commands::retry_renderer,
             commands::startup_file,

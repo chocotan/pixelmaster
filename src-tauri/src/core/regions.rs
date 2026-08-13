@@ -11,24 +11,30 @@ pub(crate) const LEGACY_RUNTIME_PRODUCER: &str = "legacy-runtime-masks";
 pub(crate) const LEGACY_RUNTIME_REVISION: &str = "face-rgba-body-slots-v1";
 const MAX_LEGACY_FACES: i32 = 8;
 
+pub const LOCAL_TONE_CHANNELS: usize = pm_ai::body_parser::LOCAL_TONE_CHANNELS;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeMasks {
     /// Full decoded source extent used by SourcePixels region geometry.
     pub source_width: u32,
     pub source_height: u32,
-    /// Proxy texture extent used for GPU upload and RGBA byte validation.
+    /// Proxy texture extent used for GPU upload and semantic-mask validation.
     pub width: u32,
     pub height: u32,
     pub face_rgba: Option<Vec<u8>>,
     pub face_state: RegionState,
-    /// RGBA contains legacy union in R (mode=1) or four person instances (mode=2).
+    /// RGBA contains legacy all-skin union in R (mode=1) or four person slots (mode=2).
     pub body_rgba: Option<Vec<u8>>,
     pub body_state: RegionState,
+    /// Person-major 4 x 5 semantic masks used by hierarchical local tone.
+    pub local_tone_bank: Option<Vec<u8>>,
+    pub local_tone_state: RegionState,
     pub body_mode: u8,
     pub body_slot_face_indices: [i32; 4],
 }
 
 impl RuntimeMasks {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_analysis(
         width: u32,
         height: u32,
@@ -53,6 +59,7 @@ impl RuntimeMasks {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn from_analysis_with_source(
         source_width: u32,
         source_height: u32,
@@ -65,6 +72,38 @@ impl RuntimeMasks {
         body_mode: u8,
         body_slot_face_indices: [i32; 4],
     ) -> Self {
+        let local_tone_bank = body_rgba.as_deref().map(compatibility_local_tone_bank);
+        Self::from_analysis_with_source_and_local(
+            source_width,
+            source_height,
+            width,
+            height,
+            face_rgba,
+            face_absent_state,
+            body_rgba,
+            body_absent_state.clone(),
+            local_tone_bank,
+            body_absent_state,
+            body_mode,
+            body_slot_face_indices,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_analysis_with_source_and_local(
+        source_width: u32,
+        source_height: u32,
+        width: u32,
+        height: u32,
+        face_rgba: Option<Vec<u8>>,
+        face_absent_state: RegionState,
+        body_rgba: Option<Vec<u8>>,
+        body_absent_state: RegionState,
+        local_tone_bank: Option<Vec<u8>>,
+        local_tone_absent_state: RegionState,
+        body_mode: u8,
+        body_slot_face_indices: [i32; 4],
+    ) -> Self {
         let face_state = face_rgba
             .as_deref()
             .map(coverage_state)
@@ -73,6 +112,10 @@ impl RuntimeMasks {
             .as_deref()
             .map(coverage_state)
             .unwrap_or(body_absent_state);
+        let local_tone_state = local_tone_bank
+            .as_deref()
+            .map(coverage_state)
+            .unwrap_or(local_tone_absent_state);
         Self {
             source_width,
             source_height,
@@ -82,6 +125,8 @@ impl RuntimeMasks {
             face_state,
             body_rgba,
             body_state,
+            local_tone_bank,
+            local_tone_state,
             body_mode,
             body_slot_face_indices,
         }
@@ -97,18 +142,37 @@ impl RuntimeMasks {
             face_state: RegionState::Missing,
             body_rgba: None,
             body_state: RegionState::Missing,
+            local_tone_bank: None,
+            local_tone_state: RegionState::Missing,
             body_mode: 0,
             body_slot_face_indices: [-1; 4],
         }
     }
 
     pub fn byte_len(&self) -> usize {
-        self.face_rgba.as_ref().map_or(0, Vec::len) + self.body_rgba.as_ref().map_or(0, Vec::len)
+        self.face_rgba.as_ref().map_or(0, Vec::len)
+            + self.body_rgba.as_ref().map_or(0, Vec::len)
+            + self.local_tone_bank.as_ref().map_or(0, Vec::len)
     }
 
     pub fn is_completed_cache_hit(&self) -> bool {
-        self.face_state.is_completed_cache_hit() && self.body_state.is_completed_cache_hit()
+        self.face_state.is_completed_cache_hit()
+            && self.body_state.is_completed_cache_hit()
+            && self.local_tone_state.is_completed_cache_hit()
     }
+}
+
+fn compatibility_local_tone_bank(body_rgba: &[u8]) -> Vec<u8> {
+    let mut bank = vec![0u8; body_rgba.len() / 4 * LOCAL_TONE_CHANNELS];
+    for (pixel_index, pixel) in body_rgba.chunks_exact(4).enumerate() {
+        for (slot, value) in pixel.iter().copied().enumerate() {
+            let base =
+                pixel_index * LOCAL_TONE_CHANNELS + slot * pm_ai::body_parser::LOCAL_TONE_SEMANTICS;
+            bank[base + pm_ai::body_parser::LocalToneSemantic::WholePerson as usize] = value;
+            bank[base + pm_ai::body_parser::LocalToneSemantic::AllSkin as usize] = value;
+        }
+    }
+    bank
 }
 
 fn coverage_state(bytes: &[u8]) -> RegionState {
@@ -961,6 +1025,9 @@ pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
         .checked_mul(masks.height)
         .ok_or("区域纹理尺寸溢出")? as usize;
     let rgba_len = pixel_count.checked_mul(4).ok_or("区域纹理长度溢出")?;
+    let local_tone_len = pixel_count
+        .checked_mul(LOCAL_TONE_CHANNELS)
+        .ok_or("局部影调语义 bank 长度溢出")?;
 
     match masks.face_rgba.as_deref() {
         Some(face) if face.len() != rgba_len => return Err("脸部区域 RGBA 长度不匹配".into()),
@@ -976,16 +1043,40 @@ pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
         _ => {}
     }
 
+    match (masks.local_tone_bank.as_deref(), &masks.local_tone_state) {
+        (Some(bank), RegionState::Ready { .. }) => {
+            if bank.len() != local_tone_len {
+                return Err("局部影调语义 bank 长度不匹配".into());
+            }
+            if !ready_coverage_matches(&masks.local_tone_state, bank) {
+                return Err("局部影调语义 bank coverage 与 payload 不一致".into());
+            }
+        }
+        (Some(_), _) => return Err("局部影调语义 bank payload 必须处于 Ready".into()),
+        (None, RegionState::Ready { .. }) => {
+            return Err("Ready 局部影调语义 bank 缺少 payload".into());
+        }
+        (None, _) => {}
+    }
+
     match (masks.body_mode, masks.body_rgba.as_deref()) {
         (0, None) => {
             if matches!(masks.body_state, RegionState::Ready { .. }) {
                 return Err("Ready 身体区域缺少 payload".into());
+            }
+            if masks.local_tone_bank.is_some()
+                || matches!(masks.local_tone_state, RegionState::Ready { .. })
+            {
+                return Err("禁用身体区域不能保留局部影调语义 bank".into());
             }
             if masks.body_slot_face_indices != [-1; 4] {
                 return Err("禁用身体区域不能保留人物 slot".into());
             }
         }
         (1, Some(body)) => {
+            if masks.local_tone_bank.is_none() {
+                return Err("legacy 身体区域缺少局部影调语义 bank".into());
+            }
             if body.len() != rgba_len {
                 return Err("legacy 身体区域 RGBA 长度不匹配".into());
             }
@@ -1000,6 +1091,9 @@ pub fn validate_runtime_masks(masks: &RuntimeMasks) -> Result<(), String> {
             }
         }
         (2, Some(body)) => {
+            if masks.local_tone_bank.is_none() {
+                return Err("身体实例缺少局部影调语义 bank".into());
+            }
             if body.len() != rgba_len {
                 return Err("身体实例 RGBA 长度不匹配".into());
             }
@@ -1394,15 +1488,13 @@ mod tests {
                 .and_then(|node| node.owner),
             Some(second)
         );
-        assert!(
-            overlaid
-                .nodes
-                .iter()
-                .find(|node| node.id == RegionId(99))
-                .unwrap()
-                .parents
-                .is_empty()
-        );
+        assert!(overlaid
+            .nodes
+            .iter()
+            .find(|node| node.id == RegionId(99))
+            .unwrap()
+            .parents
+            .is_empty());
         overlaid.validate().unwrap();
     }
 
@@ -1422,13 +1514,11 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![first, second]
         );
-        assert!(
-            graph
-                .nodes
-                .iter()
-                .filter(|node| node.id.0 < 20)
-                .all(|node| node.owner.is_none())
-        );
+        assert!(graph
+            .nodes
+            .iter()
+            .filter(|node| node.id.0 < 20)
+            .all(|node| node.owner.is_none()));
         assert_eq!(
             graph
                 .nodes
@@ -1603,12 +1693,10 @@ mod tests {
         sink.calls.borrow_mut().clear();
         let empty = masks(None, None, 0, [-1; 4]);
         let empty_graph = describe_regions(&empty);
-        assert!(
-            empty_graph
-                .nodes
-                .iter()
-                .all(|node| matches!(node.state, RegionState::Empty))
-        );
+        assert!(empty_graph
+            .nodes
+            .iter()
+            .all(|node| matches!(node.state, RegionState::Empty)));
         publish_runtime_masks(&sink, &empty).unwrap();
         assert_eq!(
             sink.calls.borrow().as_slice(),
@@ -1877,13 +1965,11 @@ mod tests {
         assert_eq!(updated.masks.body_slot_face_indices, [-1, 0, -1, -1]);
         assert_eq!(updated.masks.body_rgba.as_deref(), Some(&[9; 8][..]));
         assert_eq!(held.masks.body_slot_face_indices, [0, 1, -1, -1]);
-        assert!(
-            updated
-                .graph
-                .nodes
-                .iter()
-                .all(|node| node.owner != Some(first))
-        );
+        assert!(updated
+            .graph
+            .nodes
+            .iter()
+            .all(|node| node.owner != Some(first)));
         assert!(updated.graph.instances.iter().any(|instance| {
             instance.id == first
                 && instance.state

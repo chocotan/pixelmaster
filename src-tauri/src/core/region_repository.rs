@@ -1,12 +1,12 @@
-use crate::core::regions::{
-    LEGACY_RUNTIME_PRODUCER, RuntimeMasks, validate_region_graph, validate_region_identity,
-    validate_runtime_masks,
-};
 #[cfg(test)]
 use crate::core::regions::{describe_regions, describe_regions_with_context};
+use crate::core::regions::{
+    validate_region_graph, validate_region_identity, validate_runtime_masks, RuntimeMasks,
+    LEGACY_RUNTIME_PRODUCER,
+};
 use anyhow::{Context, Result};
 use pm_domain::{
-    RegionGraph, RegionKind, RegionState, SOURCE_FINGERPRINT_SCHEMA_VERSION, SourceFingerprint,
+    RegionGraph, RegionKind, RegionState, SourceFingerprint, SOURCE_FINGERPRINT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -15,7 +15,7 @@ use std::io::{BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const REGION_MANIFEST_SCHEMA_VERSION: u32 = 2;
+const REGION_MANIFEST_SCHEMA_VERSION: u32 = 3;
 const ZSTD_LEVEL: i32 = 3;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -204,6 +204,7 @@ pub enum RegionArtifact {
     Geometry,
     Face,
     Body,
+    LocalTone,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -327,6 +328,11 @@ impl RegionRepository {
             commit.masks.body_rgba.as_deref(),
             &commit.dependencies.body_digest,
         )?;
+        let (local_tone, local_tone_object) = encode_mask_artifact(
+            &commit.masks.local_tone_state,
+            commit.masks.local_tone_bank.as_deref(),
+            &commit.dependencies.body_digest,
+        )?;
         let manifest = StoredManifest {
             schema_version: REGION_MANIFEST_SCHEMA_VERSION,
             source: commit.source.clone(),
@@ -343,6 +349,7 @@ impl RegionRepository {
             },
             face,
             body,
+            local_tone,
             region_graph: commit.graph.clone(),
         };
         // Serialize before publishing any objects so malformed geometry cannot leave orphans.
@@ -354,6 +361,9 @@ impl RegionRepository {
             self.write_object(object)?;
         }
         if let Some(object) = body_object.as_ref() {
+            self.write_object(object)?;
+        }
+        if let Some(object) = local_tone_object.as_ref() {
             self.write_object(object)?;
         }
         before_manifest()?;
@@ -406,6 +416,7 @@ impl RegionRepository {
             || !is_sha256(&manifest.geometry.dependency_digest)
             || !is_sha256(&manifest.face.dependency_digest)
             || !is_sha256(&manifest.body.dependency_digest)
+            || !is_sha256(&manifest.local_tone.dependency_digest)
             || manifest.region_graph.validate().is_err()
             || validate_geometry_payload(
                 &manifest.geometry.state,
@@ -423,6 +434,18 @@ impl RegionRepository {
             };
         }
         let rgba_len = match expected_rgba_len(manifest.width, manifest.height) {
+            Some(length) => length,
+            None => {
+                return RegionLoadOutcome::Miss {
+                    reason: RepositoryMissReason::InvalidManifest,
+                };
+            }
+        };
+        let local_tone_len = match expected_mask_len(
+            manifest.width,
+            manifest.height,
+            crate::core::regions::LOCAL_TONE_CHANNELS,
+        ) {
             Some(length) => length,
             None => {
                 return RegionLoadOutcome::Miss {
@@ -465,8 +488,17 @@ impl RegionRepository {
         if let Some(issue) = body.issue {
             issues.push(issue);
         }
+        let local_tone = self.load_mask_artifact(
+            RegionArtifact::LocalTone,
+            &manifest.local_tone,
+            &dependencies.body_digest,
+            local_tone_len,
+        );
+        if let Some(issue) = local_tone.issue {
+            issues.push(issue);
+        }
 
-        let body_has_payload = body.payload.is_some();
+        let body_has_payload = body.payload.is_some() && local_tone.payload.is_some();
         let masks = RuntimeMasks {
             source_width: manifest.source_width,
             source_height: manifest.source_height,
@@ -476,6 +508,8 @@ impl RegionRepository {
             face_state: face.state.clone(),
             body_rgba: body.payload,
             body_state: body.state.clone(),
+            local_tone_bank: local_tone.payload,
+            local_tone_state: local_tone.state.clone(),
             body_mode: if body_has_payload {
                 manifest.body_mode
             } else {
@@ -510,6 +544,9 @@ impl RegionRepository {
         if body.overridden {
             override_graph_state(&mut graph, RegionArtifact::Body, &body.state);
         }
+        if local_tone.overridden {
+            override_graph_state(&mut graph, RegionArtifact::LocalTone, &local_tone.state);
+        }
         if validate_region_graph(&graph, &masks).is_err() {
             return RegionLoadOutcome::Miss {
                 reason: RepositoryMissReason::InvalidManifest,
@@ -517,7 +554,8 @@ impl RegionRepository {
         }
         let complete = geometry_state.is_completed_cache_hit()
             && masks.face_state.is_completed_cache_hit()
-            && masks.body_state.is_completed_cache_hit();
+            && masks.body_state.is_completed_cache_hit()
+            && masks.local_tone_state.is_completed_cache_hit();
         let snapshot = LoadedRegionSnapshot {
             source_key,
             geometry_state,
@@ -648,6 +686,7 @@ struct StoredManifest {
     geometry: StoredGeometryArtifact,
     face: StoredMaskArtifact,
     body: StoredMaskArtifact,
+    local_tone: StoredMaskArtifact,
     region_graph: RegionGraph,
 }
 
@@ -745,7 +784,7 @@ fn override_graph_state(graph: &mut RegionGraph, artifact: RegionArtifact, state
         let matches = match artifact {
             RegionArtifact::Geometry => false,
             RegionArtifact::Face => node.kind != RegionKind::BodySkin,
-            RegionArtifact::Body => node.kind == RegionKind::BodySkin,
+            RegionArtifact::Body | RegionArtifact::LocalTone => node.kind == RegionKind::BodySkin,
         };
         if matches {
             node.state = state.clone();
@@ -754,12 +793,16 @@ fn override_graph_state(graph: &mut RegionGraph, artifact: RegionArtifact, state
 }
 
 fn expected_rgba_len(width: u32, height: u32) -> Option<usize> {
-    if width == 0 || height == 0 {
+    expected_mask_len(width, height, 4)
+}
+
+fn expected_mask_len(width: u32, height: u32, channels: usize) -> Option<usize> {
+    if width == 0 || height == 0 || channels == 0 {
         return None;
     }
     (width as usize)
         .checked_mul(height as usize)?
-        .checked_mul(4)
+        .checked_mul(channels)
 }
 
 fn is_sha256(value: &str) -> bool {
@@ -1014,7 +1057,7 @@ mod tests {
 
         let manifest_json =
             fs::read_to_string(repository.manifest_path(&source.cache_key())).unwrap();
-        assert!(manifest_json.contains("\"schemaVersion\": 2"));
+        assert!(manifest_json.contains("\"schemaVersion\": 3"));
         assert!(manifest_json.contains("\"sourceWidth\": 2"));
         assert!(manifest_json.contains("\"sourceHeight\": 1"));
         assert!(!manifest_json.contains("faceRgba"));
@@ -1023,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_v2_roundtrip_preserves_source_extent_separate_from_proxy() {
+    fn manifest_v3_roundtrip_preserves_source_extent_separate_from_proxy() {
         let temp = TempDir::new().unwrap();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
@@ -1050,18 +1093,101 @@ mod tests {
             &masks,
         );
         let RegionLoadOutcome::Hit(snapshot) = repository.load(&source, &dependencies) else {
-            panic!("v2 source extent should roundtrip");
+            panic!("v3 source extent should roundtrip");
         };
         assert_eq!(snapshot.masks.source_width, 6000);
         assert_eq!(snapshot.masks.source_height, 4000);
         assert_eq!((snapshot.masks.width, snapshot.masks.height), (1024, 683));
-        assert!(
-            snapshot
-                .graph
-                .nodes
-                .iter()
-                .all(|node| { node.extent.width == 6000 && node.extent.height == 4000 })
+        assert!(snapshot
+            .graph
+            .nodes
+            .iter()
+            .all(|node| { node.extent.width == 6000 && node.extent.height == 4000 }));
+    }
+
+    #[test]
+    fn hierarchical_local_tone_bank_roundtrips_independently_of_beauty_rgba() {
+        let temp = TempDir::new().unwrap();
+        let repository = RegionRepository::new(temp.path().join("cache"));
+        let source = fingerprint(&temp);
+        let dependencies = dependencies();
+        let context = context();
+        let body = vec![1, 2, 3, 4, 5, 6, 7, 8];
+        let local_tone: Vec<u8> = (0..2 * crate::core::regions::LOCAL_TONE_CHANNELS)
+            .map(|value| value as u8)
+            .collect();
+        let masks = RuntimeMasks::from_analysis_with_source_and_local(
+            2,
+            1,
+            2,
+            1,
+            None,
+            RegionState::Empty,
+            Some(body.clone()),
+            RegionState::Empty,
+            Some(local_tone.clone()),
+            RegionState::Empty,
+            2,
+            [0, 1, -1, -1],
         );
+        commit_fixture(
+            &repository,
+            &source,
+            &dependencies,
+            RegionState::Empty,
+            Some(&context),
+            &masks,
+        );
+
+        let RegionLoadOutcome::Hit(snapshot) = repository.load(&source, &dependencies) else {
+            panic!("hierarchical local-tone bank should roundtrip");
+        };
+        assert_eq!(snapshot.masks.body_rgba.as_deref(), Some(body.as_slice()));
+        assert_eq!(
+            snapshot.masks.local_tone_bank.as_deref(),
+            Some(local_tone.as_slice())
+        );
+        assert_eq!(snapshot.masks.body_slot_face_indices, [0, 1, -1, -1]);
+
+        let manifest: StoredManifest = serde_json::from_slice(
+            &fs::read(repository.manifest_path(&source.cache_key())).unwrap(),
+        )
+        .unwrap();
+        assert_ne!(
+            manifest.body.blob.as_ref().unwrap().sha256,
+            manifest.local_tone.blob.as_ref().unwrap().sha256
+        );
+    }
+
+    #[test]
+    fn pre_v3_manifest_without_local_tone_is_a_safe_miss() {
+        let temp = TempDir::new().unwrap();
+        let repository = RegionRepository::new(temp.path().join("cache"));
+        let source = fingerprint(&temp);
+        let dependencies = dependencies();
+        let context = context();
+        let masks = masks(None, None, 0);
+        commit_fixture(
+            &repository,
+            &source,
+            &dependencies,
+            RegionState::Empty,
+            Some(&context),
+            &masks,
+        );
+        let path = repository.manifest_path(&source.cache_key());
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let object = value.as_object_mut().unwrap();
+        object.insert("schemaVersion".into(), 2.into());
+        object.remove("localTone");
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert!(matches!(
+            repository.load(&source, &dependencies),
+            RegionLoadOutcome::Miss {
+                reason: RepositoryMissReason::InvalidManifest
+            }
+        ));
     }
 
     #[test]
@@ -1133,11 +1259,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hydrated.graph.as_ref(), &graph);
-        assert!(
-            runtime
-                .get_for_source("/moved/photo.jpg", &source.cache_key())
-                .is_some()
-        );
+        assert!(runtime
+            .get_for_source("/moved/photo.jpg", &source.cache_key())
+            .is_some());
     }
 
     #[test]
@@ -1180,22 +1304,18 @@ mod tests {
         assert!(matches!(snapshot.masks.face_state, RegionState::Stale));
         assert_eq!(snapshot.masks.body_rgba.as_deref(), Some(body.as_slice()));
         assert_eq!(snapshot.masks.body_mode, 1);
-        assert!(
-            snapshot
-                .graph
-                .nodes
-                .iter()
-                .filter(|node| node.kind != RegionKind::BodySkin)
-                .all(|node| matches!(node.state, RegionState::Stale))
-        );
-        assert!(
-            snapshot
-                .graph
-                .nodes
-                .iter()
-                .filter(|node| node.kind == RegionKind::BodySkin)
-                .all(|node| matches!(node.state, RegionState::Ready { .. }))
-        );
+        assert!(snapshot
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind != RegionKind::BodySkin)
+            .all(|node| matches!(node.state, RegionState::Stale)));
+        assert!(snapshot
+            .graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == RegionKind::BodySkin)
+            .all(|node| matches!(node.state, RegionState::Ready { .. })));
         validate_runtime_masks(&snapshot.masks).unwrap();
     }
 
@@ -1519,6 +1639,8 @@ mod tests {
             },
             body_rgba: None,
             body_state: RegionState::Empty,
+            local_tone_bank: None,
+            local_tone_state: RegionState::Empty,
             body_mode: 0,
             body_slot_face_indices: [-1; 4],
         };

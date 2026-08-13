@@ -73,17 +73,15 @@ export function applyWb(c: Vec3, k: number, tint: number, referenceKelvin = 5250
 }
 
 /** 牛顿迭代求解使采样像素中性化的 (kelvin, tint)。tint 内部单位 ±1（UI ±100）。 */
-export function solveWb(
-  rgb255: Vec3,
+export function solveWbLinear(
+  rgbLinear: Vec3,
   k0: number,
   t0: number,
   referenceKelvin = 5250,
 ): { k: number; t: number } {
-  const decode = (value: number) => {
-    const c = Math.min(1, Math.max(0, value / 255));
-    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  };
-  const c: Vec3 = [decode(rgb255[0]), decode(rgb255[1]), decode(rgb255[2])];
+  const c: Vec3 = rgbLinear.map((value) =>
+    Math.min(65504, Math.max(0, value)),
+  ) as Vec3;
   let k = k0;
   let t = t0;
   for (let i = 0; i < 24; i++) {

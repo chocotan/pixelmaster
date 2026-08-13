@@ -20,8 +20,9 @@ pub use mapping::{
 pub use protocol::{
     render_parameter_index, ErrorCode, Message, Packet, ProtocolSocket, RenderParameterBlock,
     RenderPurpose, RevisionDomain, RevisionSnapshot, SidecarDescriptorError, SidecarKind,
-    SidecarRevisions, WireWorkerState, AOT_PIPELINE_REVISION, MAX_PROTOCOL_FDS,
-    MAX_PROTOCOL_PAYLOAD, RENDER_PARAMETER_FLOATS, RENDER_SCHEMA_REVISION,
+    SidecarRevisions, SourceRgbStatistics, SourceRgbStatisticsRegion, WireWorkerState,
+    AOT_PIPELINE_REVISION, MAX_PROTOCOL_FDS, MAX_PROTOCOL_PAYLOAD, RENDER_PARAMETER_FLOATS,
+    RENDER_SCHEMA_REVISION,
 };
 
 pub use source::{SourceEncoding, SourceMetadata};
@@ -35,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-pub const CONTRACT_VERSION: u32 = 4;
+pub const CONTRACT_VERSION: u32 = 5;
 pub const MAX_SOURCE_PIXELS: u64 = 100_000_000;
 pub const MAX_SOURCE_DIMENSION: u32 = 16_384;
 pub const MAX_PREVIEW_WIDTH: u32 = 4_096;

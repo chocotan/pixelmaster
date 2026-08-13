@@ -6,6 +6,7 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+unset PM_HALIDE_DEV_AOT_DIR
 HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required}"
 EVIDENCE_DIR="${PM_HALIDE_AMD_EVIDENCE_DIR:-/tmp/pixelmaster-halide-amd}"
 case "$HALIDE_ROOT" in /tmp/*) ;; *) printf 'PM_HALIDE_ROOT must stay under /tmp\n' >&2; exit 2 ;; esac
@@ -23,7 +24,8 @@ cleanup() { rm -rf "$build_root"; }
 trap cleanup EXIT
 export CARGO_TARGET_DIR="$build_root/target"
 
-cargo build --manifest-path src-tauri/Cargo.toml \
+# Rust compilation uses four jobs; qualified OpenCL AOT generation remains serial.
+CARGO_BUILD_JOBS=4 PM_HALIDE_BUILD_JOBS=1 cargo build --manifest-path src-tauri/Cargo.toml \
   -p pm-halide-worker --no-default-features --features halide-opencl \
   --release --bin pm-halide-worker >"$EVIDENCE_DIR/build.log" 2>&1 || {
   tail -100 "$EVIDENCE_DIR/build.log" >&2

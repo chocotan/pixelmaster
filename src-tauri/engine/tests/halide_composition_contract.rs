@@ -8,7 +8,7 @@ const COMPOSITION_GRAPH: &str =
 const TONE_GENERATOR: &str = include_str!("../../pm-halide-worker/halide/generator/tone_color.cpp");
 
 #[test]
-fn grain_and_vignette_pack_into_schema_seven_slots() {
+fn grain_and_vignette_pack_into_schema_eight_slots() {
     let params = AdjustParams {
         grain_amount: 71.0,
         grain_size: 3.25,
@@ -20,15 +20,17 @@ fn grain_and_vignette_pack_into_schema_seven_slots() {
     let block = snapshot.render_parameters();
 
     assert_eq!(snapshot.schema_revision, HALIDE_PARAMETER_SCHEMA_REVISION);
-    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 7);
-    assert_eq!(RENDER_SCHEMA_REVISION, 7);
-    assert_eq!(AOT_PIPELINE_REVISION, 7);
+    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 9);
+    assert_eq!(RENDER_SCHEMA_REVISION, 9);
+    assert_eq!(AOT_PIPELINE_REVISION, 10);
     assert_eq!(block.as_flat_vec().len(), RENDER_PARAMETER_FLOATS);
     assert_eq!(block.get(indices::GRAIN_AMOUNT), 71.0);
     assert_eq!(block.get(indices::GRAIN_SIZE), 3.25);
     assert_eq!(block.get(indices::VIGNETTE), -42.0);
     assert_eq!(block.get(indices::VIGNETTE_MID), 63.0);
-    assert_eq!(block.get(indices::VIGNETTE_MID + 1), 0.0);
+    assert_eq!(block.get(indices::TONE_LOW_EV), 0.0);
+    assert_eq!(block.get(indices::TONE_MEDIAN_EV), 0.0);
+    assert_eq!(block.get(indices::TONE_HIGH_EV), 0.0);
 }
 
 #[test]
@@ -78,7 +80,6 @@ fn final_composition_is_stateless_global_and_fused() {
     assert!(TONE_GENERATOR.contains("composition::vignette_gain"));
     assert!(TONE_GENERATOR.contains("composition::grain_offset"));
 }
-
 
 #[test]
 fn public_and_wire_defaults_are_canonical() {

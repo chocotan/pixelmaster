@@ -47,12 +47,13 @@ cmake -G Ninja -S "$source_dir" -B "$build_dir" \
   -DHalide_DIR="$halide_root/lib/cmake/Halide" \
   -DPM_HALIDE_BACKEND="$backend" \
   -DPM_HALIDE_TARGET="$target"
-cmake --build "$build_dir" --target pm_u1_artifacts -j "${PM_HALIDE_BUILD_JOBS:-1}"
+cmake --build "$build_dir" --target pm_u1_artifacts -j "${PM_HALIDE_BUILD_JOBS:-4}"
 ctest --test-dir "$build_dir" --output-on-failure
 
 objects=(
   pm_u1_candidate.o pm_u3_source_build.o pm_u3_source_mip.o
   pm_u6_detail_guide.o pm_u6_inpaint_lookup.o pm_u3_source_analysis.o
+  pm_u8_tone_statistics.o pm_u8_source_rgb_statistics.o
   pm_u3_source_preview.o pm_u3_source_preview_affine.o pm_u3_ai_prepare.o
   pm_u3_ai_prepare_affine.o pm_u3_ai_finite_copy.o pm_u3_lama_mask_prepare.o
   pm_u3_ai_argmax.o pm_u3_mask_resample.o pm_u3_skin_chroma_reference.o

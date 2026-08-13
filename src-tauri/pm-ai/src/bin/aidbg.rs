@@ -24,7 +24,10 @@ fn main() -> Result<()> {
         for f in faces.iter_mut() {
             f.landmarks = lmk.infer(&small, &f.kps).unwrap_or_default();
         }
-        println!("landmarks: {} pts/face", faces.first().map(|f| f.landmarks.len()).unwrap_or(0));
+        println!(
+            "landmarks: {} pts/face",
+            faces.first().map(|f| f.landmarks.len()).unwrap_or(0)
+        );
         if let Some(f) = faces.first() {
             let j = serde_json::to_string(&f.landmarks).unwrap();
             std::fs::write("/tmp/landmarks.json", j).unwrap();
@@ -32,13 +35,24 @@ fn main() -> Result<()> {
         }
     }
     let ms = t0.elapsed().as_millis();
-    println!("{} face(s) in {}ms (analysis {}x{}, src {}x{}):", faces.len(), ms, aw, ah, d.width, d.height);
+    println!(
+        "{} face(s) in {}ms (analysis {}x{}, src {}x{}):",
+        faces.len(),
+        ms,
+        aw,
+        ah,
+        d.width,
+        d.height
+    );
     for (i, f) in faces.iter().enumerate() {
         let s = scale as f32;
         println!(
             "  #{i} score={:.2} bbox=[{:.0},{:.0},{:.0},{:.0}] (src px)",
             f.score,
-            f.bbox[0] * s, f.bbox[1] * s, f.bbox[2] * s, f.bbox[3] * s
+            f.bbox[0] * s,
+            f.bbox[1] * s,
+            f.bbox[2] * s,
+            f.bbox[3] * s
         );
     }
 

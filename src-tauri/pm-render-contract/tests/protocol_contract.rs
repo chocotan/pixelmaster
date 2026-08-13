@@ -6,8 +6,9 @@ use pm_render_contract::{
     GpuIdentity, Lifecycle, MappingDescriptor, MappingRole, Message, ProtocolSocket,
     ReadOnlyMapping, ReadOnlyTensorBundle, RenderExtent, RendererState, RevisionSnapshot,
     SealedMemfd, SealedTensorBundle, SidecarKind, SidecarRevisions, SourceEncoding, SourceMetadata,
-    TensorBundleDescriptor, TensorDirection, TensorModel, TensorSlotDescriptor, WorkerResponse,
-    CONTRACT_VERSION, MAX_PREVIEW_PIXELS, MAX_RENDER_SIDECARS, U1_EXTENTS,
+    SourceRgbStatistics, SourceRgbStatisticsRegion, TensorBundleDescriptor, TensorDirection,
+    TensorModel, TensorSlotDescriptor, WorkerResponse, CONTRACT_VERSION, MAX_PREVIEW_PIXELS,
+    MAX_RENDER_SIDECARS, U1_EXTENTS,
 };
 
 #[test]
@@ -701,8 +702,130 @@ fn socket_deadline_and_peer_exit_are_bounded() {
 }
 
 #[test]
-fn contract_version_is_four_after_u6_wire_break() {
-    assert_eq!(CONTRACT_VERSION, 4);
+fn contract_version_is_five_after_source_rgb_statistics_wire_break() {
+    assert_eq!(CONTRACT_VERSION, 5);
+}
+
+#[test]
+fn source_rgb_statistics_contract_is_bounded_finite_and_identity_qualified() {
+    let valid_region = SourceRgbStatisticsRegion::SourceRoi {
+        x: u32::MAX - 31,
+        y: 7,
+        width: 31,
+        height: 32,
+    };
+    valid_region.validate().unwrap();
+    assert!(SourceRgbStatisticsRegion::SourceRoi {
+        x: 0,
+        y: 0,
+        width: 32,
+        height: 32,
+    }
+    .validate()
+    .is_ok());
+    for invalid in [
+        SourceRgbStatisticsRegion::SourceRoi {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 1,
+        },
+        SourceRgbStatisticsRegion::SourceRoi {
+            x: 0,
+            y: 0,
+            width: 33,
+            height: 1,
+        },
+        SourceRgbStatisticsRegion::SourceRoi {
+            x: u32::MAX,
+            y: 0,
+            width: 1,
+            height: 1,
+        },
+        SourceRgbStatisticsRegion::SourceRoi {
+            x: 0,
+            y: u32::MAX,
+            width: 1,
+            height: 1,
+        },
+    ] {
+        assert!(invalid.validate().is_err());
+    }
+
+    let statistics = SourceRgbStatistics {
+        rgb: [0.125, 1.0, 65504.0],
+        samples: 1024,
+    };
+    statistics.validate().unwrap();
+    for invalid in [
+        SourceRgbStatistics {
+            rgb: [0.0; 3],
+            samples: 0,
+        },
+        SourceRgbStatistics {
+            rgb: [f32::NAN, 0.0, 0.0],
+            samples: 1,
+        },
+        SourceRgbStatistics {
+            rgb: [f32::INFINITY, 0.0, 0.0],
+            samples: 1,
+        },
+        SourceRgbStatistics {
+            rgb: [-0.001, 0.0, 0.0],
+            samples: 1,
+        },
+        SourceRgbStatistics {
+            rgb: [65504.1, 0.0, 0.0],
+            samples: 1,
+        },
+    ] {
+        assert!(invalid.validate().is_err());
+    }
+
+    let request = Message::GetSourceRgbStatistics {
+        source_id: 7,
+        source_revision: 3,
+        source_analysis_revision: 5,
+        region: valid_region,
+    };
+    request.validate().unwrap();
+    let roundtrip: Message =
+        serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+    assert_eq!(roundtrip, request);
+
+    for zero_identity in [
+        Message::GetSourceRgbStatistics {
+            source_id: 0,
+            source_revision: 3,
+            source_analysis_revision: 5,
+            region: SourceRgbStatisticsRegion::WholeSourceAnalysis,
+        },
+        Message::GetSourceRgbStatistics {
+            source_id: 7,
+            source_revision: 0,
+            source_analysis_revision: 5,
+            region: SourceRgbStatisticsRegion::WholeSourceAnalysis,
+        },
+        Message::GetSourceRgbStatistics {
+            source_id: 7,
+            source_revision: 3,
+            source_analysis_revision: 0,
+            region: SourceRgbStatisticsRegion::WholeSourceAnalysis,
+        },
+    ] {
+        assert!(zero_identity.validate().is_err());
+    }
+
+    let response = Message::SourceRgbStatistics {
+        source_id: 7,
+        source_revision: 3,
+        source_analysis_revision: 5,
+        statistics,
+    };
+    response.validate().unwrap();
+    let roundtrip: Message =
+        serde_json::from_value(serde_json::to_value(&response).unwrap()).unwrap();
+    assert_eq!(roundtrip, response);
 }
 
 #[test]

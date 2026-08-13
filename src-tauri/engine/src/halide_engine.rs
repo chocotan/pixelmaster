@@ -145,12 +145,19 @@ impl HalideEngine {
         )?;
         let mapping =
             SealedMemfd::create("pm-halide-decoded-source", descriptor, &decoded.pixels_f16)?;
-        let metadata = decoded
-            .as_shot_wb
-            .map_or_else(SourceMetadata::default, |white_balance| SourceMetadata {
+        let metadata = decoded.as_shot_wb.map_or_else(
+            || match decoded.encoding {
+                SourceEncoding::LinearSrgb => SourceMetadata {
+                    as_shot_kelvin: Some(6_500.0),
+                    as_shot_tint: Some(0.0),
+                },
+                SourceEncoding::GammaSrgb => SourceMetadata::default(),
+            },
+            |white_balance| SourceMetadata {
                 as_shot_kelvin: Some(white_balance.kelvin),
                 as_shot_tint: Some(white_balance.tint),
-            });
+            },
+        );
         self.load_source_with_contract(mapping, snapshot, decoded.encoding, metadata)
     }
 
@@ -205,6 +212,25 @@ impl HalideEngine {
         source_revision: u64,
     ) -> Result<()> {
         self.client()?.load_sidecar(kind, mapping, source_revision)
+    }
+
+    pub fn source_rgb_statistics(
+        &self,
+        snapshot: RevisionSnapshot,
+        region: pm_render_contract::SourceRgbStatisticsRegion,
+    ) -> Result<pm_render_contract::SourceRgbStatistics> {
+        snapshot.validate()?;
+        let mut client = self.client()?;
+        let active = client
+            .active_snapshot()
+            .context("source RGB statistics require an active worker snapshot")?;
+        if active.source_id != snapshot.source_id
+            || active.source_revision != snapshot.source_revision
+            || active.source_analysis_revision != snapshot.source_analysis_revision
+        {
+            bail!("source RGB statistics snapshot does not match the active source");
+        }
+        client.source_rgb_statistics(snapshot.source_analysis_revision, region)
     }
 
     pub fn request_frame(

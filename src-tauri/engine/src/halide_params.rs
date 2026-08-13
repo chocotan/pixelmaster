@@ -1,12 +1,12 @@
 use crate::AdjustParams;
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use pm_render_contract::{
-    MAX_RENDER_SIDECARS, MappingDescriptor, RenderParameterBlock, SidecarKind, SidecarRevisions,
+    MappingDescriptor, RenderParameterBlock, SidecarKind, SidecarRevisions, MAX_RENDER_SIDECARS,
 };
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 7;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 9;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HalideSidecarDescriptor {
@@ -231,6 +231,7 @@ impl HalideParameterSnapshot {
         {
             block.set(index::GRAIN_AMOUNT + offset, value);
         }
+        block.set(index::LOCAL_SEMANTIC, params.lt_semantic);
         block
     }
 }

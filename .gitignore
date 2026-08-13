@@ -10,4 +10,5 @@ example-raw/
 example-arw/
 .mcp.json
 .pi-subagents/
+.pi/
 .learnings/

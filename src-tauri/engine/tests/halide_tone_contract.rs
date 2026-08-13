@@ -12,7 +12,8 @@ fn tone_controls_pack_into_the_versioned_halide_block() {
         levels_in_black: 0.05,
         levels_in_white: 0.92,
         levels_gamma: 1.2,
-        lt_mask: 2.0,
+        lt_mask: 4.0,
+        lt_semantic: 3.0,
         lt_exposure: -0.75,
         lt_saturation: -100.0,
         ..AdjustParams::default()
@@ -28,7 +29,8 @@ fn tone_controls_pack_into_the_versioned_halide_block() {
     assert_eq!(block.get(indices::LEVELS_IN_BLACK), 0.05);
     assert_eq!(block.get(indices::LEVELS_IN_WHITE), 0.92);
     assert_eq!(block.get(indices::LEVELS_GAMMA), 1.2);
-    assert_eq!(block.get(indices::LOCAL_MASK), 2.0);
+    assert_eq!(block.get(indices::LOCAL_MASK), 4.0);
+    assert_eq!(block.get(indices::LOCAL_SEMANTIC), 3.0);
     assert_eq!(block.get(indices::LOCAL_EXPOSURE), -0.75);
     assert_eq!(block.get(indices::LOCAL_SATURATION), -100.0);
 }

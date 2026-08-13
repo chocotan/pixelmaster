@@ -48,7 +48,9 @@ public:
           .gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf)
           .unroll(c);
     } else {
-      linear_source.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
+      linear_source.vectorize(x, 8, TailStrategy::GuardWithIf)
+          .parallel(y)
+          .unroll(c);
     }
   }
 };
@@ -100,8 +102,7 @@ public:
     }
     Expr luma = bounded(x, y, 0) * 0.2126f + bounded(x, y, 1) * 0.7152f +
                 bounded(x, y, 2) * 0.0722f;
-    guide(x, y, c) =
-        select(c == 0, dark, clamp(finite_or_zero(luma), 0.0f, 1.0f));
+    guide(x, y, c) = select(c == 0, dark, max(finite_or_zero(luma), 0.0f));
 
     source.dim(2).set_bounds(0, 4).set_stride(1);
     source.dim(0).set_stride(4);
@@ -151,6 +152,114 @@ public:
           .unroll(c);
     } else {
       proxy.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
+    }
+  }
+};
+
+class ToneStatistics : public Generator<ToneStatistics> {
+public:
+  Input<Buffer<float, 3>> proxy{"proxy"};
+  Output<Buffer<float, 1>> statistics{"statistics"};
+
+  void generate() {
+    Var bin{"bin"}, statistic{"statistic"};
+    constexpr int kHistogramBins = 256;
+    constexpr float kMinimumEv = -16.0f;
+    constexpr float kMaximumEv = 8.0f;
+    constexpr float kEvRange = kMaximumEv - kMinimumEv;
+
+    Func histogram{"tone_histogram"};
+    histogram(bin) = 0;
+    RDom samples(0, proxy.dim(0).extent(), 0, proxy.dim(1).extent());
+    Expr luma = proxy(samples.x, samples.y, 0) * 0.2126f +
+                proxy(samples.x, samples.y, 1) * 0.7152f +
+                proxy(samples.x, samples.y, 2) * 0.0722f;
+    Expr ev =
+        log(max(finite_or_zero(luma), 1.0f / 65536.0f)) * 1.4426950408889634f;
+    Expr bucket =
+        clamp(cast<int>((clamp(ev, kMinimumEv, kMaximumEv) - kMinimumEv) /
+                        kEvRange * (kHistogramBins - 1)),
+              0, kHistogramBins - 1);
+    histogram(bucket) += 1;
+
+    Func cumulative{"tone_histogram_cumulative"};
+    RDom prefix(0, kHistogramBins);
+    cumulative(bin) = sum(select(prefix.x <= bin, histogram(prefix.x), 0));
+
+    Expr total = max(proxy.dim(0).extent() * proxy.dim(1).extent(), 1);
+    Expr fraction = select(statistic == 0, 0.02f, statistic == 1, 0.50f, 0.98f);
+    Expr target = max(cast<int>(ceil(cast<float>(total) * fraction)), 1);
+    RDom candidate(0, kHistogramBins);
+    Expr count = cumulative(candidate.x);
+    Expr penalty =
+        select(count >= target, count - target, total + target - count);
+    Expr selected_bin = argmin(penalty)[0];
+    statistics(statistic) = kMinimumEv + cast<float>(selected_bin) /
+                                             cast<float>(kHistogramBins - 1) *
+                                             kEvRange;
+
+    proxy.dim(2).set_bounds(0, 3).set_stride(1);
+    proxy.dim(0).set_stride(3);
+    statistics.dim(0).set_bounds(0, 3);
+    proxy.set_estimates({{0, 64}, {0, 64}, {0, 3}});
+    statistics.set_estimates({{0, 3}});
+    histogram.compute_root();
+    cumulative.compute_root();
+    statistics.compute_root();
+  }
+};
+
+class SourceRgbStatistics : public Generator<SourceRgbStatistics> {
+public:
+  Input<Buffer<float, 3>> source{"source"};
+  Input<int32_t> origin_x{"origin_x"};
+  Input<int32_t> origin_y{"origin_y"};
+  Input<int32_t> region_width{"region_width"};
+  Input<int32_t> region_height{"region_height"};
+  Input<int32_t> exclude_extremes{"exclude_extremes"};
+  Output<Buffer<float, 1>> statistics{"statistics"};
+
+  void generate() {
+    Var channel{"channel"};
+    RDom sample(0, region_width, 0, region_height);
+    Func sums{"source_rgb_sums"};
+    sums(channel) = 0.0f;
+    Expr red =
+        finite_or_zero(source(origin_x + sample.x, origin_y + sample.y, 0));
+    Expr green =
+        finite_or_zero(source(origin_x + sample.x, origin_y + sample.y, 1));
+    Expr blue =
+        finite_or_zero(source(origin_x + sample.x, origin_y + sample.y, 2));
+    Expr luma = red * 0.2126f + green * 0.7152f + blue * 0.0722f;
+    Expr maximum = max(red, max(green, blue));
+    Expr valid = select(
+        exclude_extremes != 0,
+        select(luma > 1.0f / 4096.0f && maximum < 0.98f, 1.0f, 0.0f), 1.0f);
+    Expr sample_value = select(channel == 0, red, channel == 1, green,
+                               channel == 2, blue, 1.0f);
+    sums(channel) += sample_value * valid;
+    Expr valid_samples = max(sums(3), 1.0f);
+    statistics(channel) =
+        select(channel < 3, sums(channel) / valid_samples, sums(3));
+
+    source.dim(2).set_min(0).set_stride(1);
+    source.dim(0).set_stride(source.dim(2).extent());
+    statistics.dim(0).set_bounds(0, 4);
+    source.set_estimates({{0, 1024}, {0, 768}, {0, 3}});
+    origin_x.set_estimate(0);
+    origin_y.set_estimate(0);
+    region_width.set_estimate(32);
+    region_height.set_estimate(32);
+    exclude_extremes.set_estimate(0);
+    statistics.set_estimates({{0, 4}});
+
+    if (get_target().has_gpu_feature()) {
+      sums.compute_root().gpu_single_thread();
+      sums.update().gpu_single_thread();
+      statistics.compute_root().gpu_single_thread();
+    } else {
+      sums.compute_root();
+      statistics.compute_root().vectorize(channel, 4);
     }
   }
 };
@@ -290,6 +399,8 @@ HALIDE_REGISTER_GENERATOR(SourceBuild, pm_u3_source_build)
 HALIDE_REGISTER_GENERATOR(SourceMip, pm_u3_source_mip)
 HALIDE_REGISTER_GENERATOR(DetailGuide, pm_u6_detail_guide)
 HALIDE_REGISTER_GENERATOR(SourceAnalysis, pm_u3_source_analysis)
+HALIDE_REGISTER_GENERATOR(ToneStatistics, pm_u8_tone_statistics)
+HALIDE_REGISTER_GENERATOR(SourceRgbStatistics, pm_u8_source_rgb_statistics)
 HALIDE_REGISTER_GENERATOR(SourcePreview, pm_u3_source_preview)
 HALIDE_REGISTER_GENERATOR(SourcePreviewAffine, pm_u3_source_preview_affine)
 HALIDE_REGISTER_GENERATOR(InpaintLookup, pm_u6_inpaint_lookup)

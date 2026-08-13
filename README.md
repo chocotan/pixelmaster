@@ -24,11 +24,12 @@
 ```bash
 pnpm install
 export PM_HALIDE_ROOT=/tmp/pixelmaster-halide-u3/toolchain/Halide-21.0.0-x86-64-linux
-export CARGO_TARGET_DIR=/tmp/pixelmaster-dev-cpu
-cargo build --manifest-path src-tauri/Cargo.toml -p pm-halide-worker \
-  --no-default-features --features halide-cpu --bin pm-halide-worker
-PM_HALIDE_WORKER="$CARGO_TARGET_DIR/debug/pm-halide-worker" pnpm tauri dev
+scripts/build-halide-dev-worker.sh --out /tmp/pixelmaster-halide-dev-cuda
+PM_HALIDE_WORKER=/tmp/pixelmaster-halide-dev-cuda/pm-halide-worker-cuda-dev \
+  pnpm tauri dev
 ```
+
+滑块只更新运行时256-float参数块，不重新编译。修改Halide generator/schedule后重跑`build-halide-dev-worker.sh`；脚本复用同一CMake目录做增量AOT，并只重链debug worker。算法定型后才运行CUDA/OpenCL/CPU canonical authority、release packaging和25MP qualification。`PM_HALIDE_DEV_AOT_DIR`仅允许未优化debug构建，release或自定义优化profile会直接拒绝。
 
 `PM_HALIDE_WORKER` 是严格单worker override；probe失败时不会改选其他backend。自动选择仅用于已staging/package的`pm-halide-worker-{cuda,opencl,cpu}`，顺序固定为CUDA、OpenCL、CPU。
 

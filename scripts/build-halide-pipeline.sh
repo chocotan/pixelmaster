@@ -218,14 +218,14 @@ guide_channels="$(budget_value guide_channels)"
 guide_support_radius="$(budget_value guide_support_radius)"
 max_shared_memory="$(budget_value max_shared_memory_bytes)"
 detail_shared_radius="$(awk -F'[{}, ]+' \
-  '/^inline constexpr NeighborhoodSupport kMediumSupport/ {print $5; exit}' \
+  '/^inline constexpr NeighborhoodSupport kFineSupport/ {print $5; exit}' \
   "$source_dir/generator/graph/detail.h")"
 [[ "$detail_shared_radius" =~ ^[0-9]+$ ]] || {
-  echo "failed to parse the U6 detail shared-tile radius" >&2
+  echo "failed to parse the U8 shared-source tile radius" >&2
   exit 3
 }
 (( detail_shared_radius <= max_halo_pixels )) || {
-  echo "U6 detail shared-tile radius exceeds the pipeline halo budget" >&2
+  echo "U8 shared-source tile radius exceeds the pipeline halo budget" >&2
   exit 3
 }
 max_ptx="$(budget_value max_ptx_bytes)"
@@ -303,8 +303,23 @@ grep -Fq "slot >= $max_render_sidecars" "$source_dir/runtime/source_bridge.cpp" 
   echo "native sidecar-slot limit differs from resource budget" >&2
   exit 3
 }
-grep -Fq "expected > $mask_max_pixels" "$source_dir/runtime/source_bridge.cpp" || {
-  echo "native mask-pixel limit differs from resource budget" >&2
+grep -Fq "const uint64_t pixels = static_cast<uint64_t>(width) * height;" \
+  "$source_dir/runtime/source_bridge.cpp" || {
+  echo "native local-tone mask pixel arithmetic differs from resource budget" >&2
+  exit 3
+}
+grep -Fq "pixels > $mask_max_pixels" "$source_dir/runtime/source_bridge.cpp" || {
+  echo "native local-tone mask pixel limit differs from resource budget" >&2
+  exit 3
+}
+grep -Fq 'slot >= 8 || (channels != 1 && channels != 20) ||' \
+  "$source_dir/runtime/source_bridge.cpp" || {
+  echo "native local-tone channel contract differs from the 1/20-channel ABI" >&2
+  exit 3
+}
+grep -Fq 'const uint64_t expected = pixels * channels;' \
+  "$source_dir/runtime/source_bridge.cpp" || {
+  echo "native local-tone byte arithmetic is not sequenced after its pixel cap" >&2
   exit 3
 }
 grep -Fq "halo > $max_halo_pixels" "$source_dir/runtime/source_bridge.cpp" || {
@@ -419,6 +434,8 @@ aot_object_identities=(
   "pm_u6_detail_guide.o:detail_guide_object_sha256"
   "pm_u6_inpaint_lookup.o:inpaint_lookup_object_sha256"
   "pm_u3_source_analysis.o:source_analysis_object_sha256"
+  "pm_u8_tone_statistics.o:tone_statistics_object_sha256"
+  "pm_u8_source_rgb_statistics.o:source_rgb_statistics_object_sha256"
   "pm_u3_source_preview.o:source_preview_object_sha256"
   "pm_u3_source_preview_affine.o:source_preview_affine_object_sha256"
   "pm_u3_ai_prepare.o:ai_prepare_object_sha256"
@@ -708,7 +725,7 @@ done
 
 cp "$halide_root/share/doc/Halide/LICENSE.txt" "$out_dir/Halide-LICENSE.txt"
 cat >"$out_dir/aot-build-manifest.txt" <<EOF
-schema_version=6
+schema_version=7
 backend=cuda
 halide_version=$(manifest_value halide_version)
 source_commit=$(manifest_value source_commit)

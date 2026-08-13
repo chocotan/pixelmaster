@@ -91,8 +91,7 @@ fn publish_test_wrapper(temporary: &Path, path: &Path, body: &str, label: &str) 
     permissions.set_mode(0o700);
     fs::set_permissions(temporary, permissions)
         .unwrap_or_else(|error| panic!("chmod {label} wrapper: {error}"));
-    fs::rename(temporary, path)
-        .unwrap_or_else(|error| panic!("publish {label} wrapper: {error}"));
+    fs::rename(temporary, path).unwrap_or_else(|error| panic!("publish {label} wrapper: {error}"));
     std::thread::sleep(std::time::Duration::from_millis(5));
 }
 
