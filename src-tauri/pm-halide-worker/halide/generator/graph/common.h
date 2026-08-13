@@ -209,7 +209,7 @@ inline Expr white_balance_channel(Expr red, Expr green, Expr blue, Expr channel,
 inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
                                     Expr median_ev, Expr high_ev,
                                     Expr highlights, Expr shadows, Expr whites,
-                                    Expr blacks, Expr brightness) {
+                                    Expr blacks) {
   Expr low_anchor = min(low_ev, median_ev - 2.0f);
   Expr high_anchor = max(high_ev, median_ev + 2.0f);
   Expr low_span = median_ev - low_anchor;
@@ -230,7 +230,7 @@ inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
   Expr y0 = x0 + slider_response(blacks) * 0.06f;
   Expr y1 = x1;
   Expr y2 = x2 + slider_response(shadows) * 0.10f;
-  Expr y3 = x3 + slider_response(brightness) * 0.08f;
+  Expr y3 = x3;
   Expr y4 = x4 + slider_response(highlights) * 0.10f;
   Expr y5 = x5;
   Expr y6 = x6 + slider_response(whites) * 0.06f;
@@ -254,6 +254,16 @@ inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
              monotone_segment(position, x5, x6, y5, y6, m5, d5));
   Expr position_span = select(position < 0.5f, low_span, high_span);
   return clamp((mapped - position) * position_span * 2.0f, -2.0f, 2.0f);
+}
+
+inline Expr brightness_mapped_luma(Expr luma, Expr brightness) {
+  Expr normalized = clamp(brightness / 100.0f, -1.0f, 1.0f);
+  Expr magnitude = abs(normalized) * 2.0f;
+  Expr gamma =
+      select(normalized >= 0.0f, 1.0f / (1.0f + magnitude), 1.0f + magnitude);
+  Expr bounded = max(luma, 0.0f);
+  Expr mapped = select(bounded <= 1.0f, pow(bounded, gamma), bounded);
+  return select(abs(normalized) < 1e-6f, bounded, mapped);
 }
 
 inline Expr contrast_mapped_luma(Expr luma, Expr contrast) {

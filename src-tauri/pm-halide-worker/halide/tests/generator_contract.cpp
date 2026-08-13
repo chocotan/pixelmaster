@@ -709,10 +709,9 @@ int main() {
     int distant;
     const char *message;
   };
-  constexpr std::array<ZoneControlCase, 5> zone_controls = {{
+  constexpr std::array<ZoneControlCase, 4> zone_controls = {{
       {5, 0, 7, "blacks remain concentrated in the deepest source zone"},
       {3, 2, 7, "shadows remain concentrated below the source median"},
-      {14, 4, 0, "brightness remains concentrated around the source median"},
       {2, 5, 0, "highlights remain concentrated above the source median"},
       {4, 6, 0, "whites remain concentrated in the brightest source zone"},
   }};
@@ -739,6 +738,78 @@ int main() {
                 red(zone_neutral(control.target, 0)),
             "negative tone-zone controls move their target darker");
   }
+
+  for (float endpoint : {0.0f, 1.0f}) {
+    for (int x = 0; x < 8; ++x) {
+      for (int channel = 0; channel < 3; ++channel)
+        tone_source(x, 0, channel) = endpoint;
+    }
+    require(refresh_tone_guide() == 0,
+            "brightness endpoint detail guide executes");
+    neutral_params();
+    Buffer<uint32_t> endpoint_neutral(8, 1);
+    require(run_tone(endpoint_neutral) == 0 &&
+                endpoint_neutral.copy_to_host() == 0,
+            "neutral brightness endpoint render executes");
+    for (float adjustment : {-100.0f, 100.0f}) {
+      neutral_params();
+      render_params(14) = adjustment;
+      render_params.set_host_dirty();
+      Buffer<uint32_t> endpoint_adjusted(8, 1);
+      require(run_tone(endpoint_adjusted) == 0 &&
+                  endpoint_adjusted.copy_to_host() == 0,
+              "adjusted brightness endpoint render executes");
+      for (int x = 0; x < 8; ++x) {
+        require(endpoint_adjusted(x, 0) == endpoint_neutral(x, 0),
+                endpoint == 0.0f ? "brightness gamma preserves source black"
+                                 : "brightness gamma preserves source white");
+      }
+    }
+  }
+
+  constexpr std::array<float, 8> brightness_source_values = {
+      0.0f, 0.05f, 0.10f, 0.20f, 0.35f, 0.55f, 0.80f, 1.0f};
+  for (int x = 0; x < 8; ++x) {
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = brightness_source_values[x];
+  }
+  require(refresh_tone_guide() == 0, "brightness gamma detail guide executes");
+  constexpr std::array<float, 5> brightness_steps = {-100.0f, -25.0f, 0.0f,
+                                                     25.0f, 100.0f};
+  std::array<std::array<int, 8>, brightness_steps.size()> brightness_outputs{};
+  for (size_t step = 0; step < brightness_steps.size(); ++step) {
+    neutral_params();
+    render_params(14) = brightness_steps[step];
+    render_params.set_host_dirty();
+    Buffer<uint32_t> brightness_frame(8, 1);
+    require(run_tone(brightness_frame) == 0 &&
+                brightness_frame.copy_to_host() == 0,
+            "brightness gamma sweep render executes");
+    for (int x = 0; x < 8; ++x) {
+      brightness_outputs[step][x] = red(brightness_frame(x, 0));
+      if (x > 0) {
+        require(brightness_outputs[step][x] >= brightness_outputs[step][x - 1],
+                "brightness gamma preserves ramp monotonicity");
+      }
+      if (step > 0) {
+        require(brightness_outputs[step][x] >= brightness_outputs[step - 1][x],
+                "brightness slider is directionally monotone");
+      }
+    }
+  }
+  require(brightness_outputs[1][3] + 12 <= brightness_outputs[2][3] &&
+              brightness_outputs[3][3] >= brightness_outputs[2][3] + 12,
+          "quarter-scale brightness changes are visibly strong in midtones");
+  require(brightness_outputs[0][3] + 35 <= brightness_outputs[2][3] &&
+              brightness_outputs[4][3] >= brightness_outputs[2][3] + 35,
+          "full-scale brightness spans a useful endpoint-preserving range");
+
+  for (int x = 0; x < 8; ++x) {
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = zone_source_values[x];
+  }
+  require(refresh_tone_guide() == 0,
+          "tone-zone guide restores after brightness sweep");
 
   for (int control : {2, 4}) {
     neutral_params();
@@ -880,6 +951,33 @@ int main() {
   }
   require(last_local_highlight > first_local_highlight,
           "positive local exposure increases selected highlight output");
+
+  for (int x = 0; x < 8; ++x) {
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = 0.20f;
+  }
+  require(refresh_tone_guide() == 0,
+          "local brightness midtone detail guide executes");
+  neutral_params();
+  Buffer<uint32_t> local_brightness_baseline(8, 1);
+  require(run_tone(local_brightness_baseline) == 0 &&
+              local_brightness_baseline.copy_to_host() == 0,
+          "local brightness baseline render executes");
+  neutral_params();
+  render_params(18) = 1.0f;
+  render_params(25) = 25.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> local_brightness(8, 1);
+  require(run_tone(local_brightness) == 0 &&
+              local_brightness.copy_to_host() == 0,
+          "local brightness gamma render executes");
+  require(red(local_brightness(1, 0)) >=
+              red(local_brightness_baseline(1, 0)) + 12,
+          "quarter-scale local brightness visibly changes selected midtones");
+  for (int x = 4; x < 8; ++x) {
+    require(local_brightness(x, 0) == local_brightness_baseline(x, 0),
+            "local brightness leaves background pixels unchanged");
+  }
 
   for (int x = 0; x < 8; ++x) {
     for (int channel = 0; channel < 3; ++channel)

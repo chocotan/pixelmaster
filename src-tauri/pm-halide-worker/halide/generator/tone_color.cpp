@@ -276,11 +276,13 @@ public:
                             int brightness_index) {
       Expr luma = color(x, y, 0) * 0.2126f + color(x, y, 1) * 0.7152f +
                   color(x, y, 2) * 0.0722f;
-      Expr contrast_luma = contrast_mapped_luma(luma, p(contrast_index));
+      Expr brightness_luma = brightness_mapped_luma(luma, p(brightness_index));
+      Expr contrast_luma =
+          contrast_mapped_luma(brightness_luma, p(contrast_index));
       Expr correction_ev = tone_zone_correction_ev(
           guide_luma, p(kToneLowEv), p(kToneMedianEv), p(kToneHighEv),
           p(highlights_index), p(shadows_index), p(whites_index),
-          p(blacks_index), p(brightness_index));
+          p(blacks_index));
       Expr mapped_luma = contrast_luma * pow(2.0f, correction_ev);
       Expr ratio = select(luma > 1.0f / 65536.0f, mapped_luma / luma, 0.0f);
       return max(select(luma > 1.0f / 65536.0f, color(x, y, channel) * ratio,
