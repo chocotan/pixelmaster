@@ -1333,6 +1333,80 @@ int main() {
   Buffer<uint32_t> noisy_baseline(8, 1);
   require(run_tone(noisy_baseline) == 0 && noisy_baseline.copy_to_host() == 0,
           "detail-neutral noise baseline executes");
+
+  neutral_params();
+  render_params(143) = -100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> texture_softened(8, 1);
+  require(run_tone(texture_softened) == 0 &&
+              texture_softened.copy_to_host() == 0,
+          "negative global texture executes");
+  neutral_params();
+  render_params(143) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> texture_enhanced(8, 1);
+  require(run_tone(texture_enhanced) == 0 &&
+              texture_enhanced.copy_to_host() == 0,
+          "positive global texture executes");
+  const double neutral_texture_variance = channel_variance(noisy_baseline, red);
+  require(channel_variance(texture_softened, red) <
+                  neutral_texture_variance * 0.70 &&
+              channel_variance(texture_enhanced, red) >
+                  neutral_texture_variance * 1.35,
+          "global texture has a visible bidirectional fine-detail response");
+
+  neutral_params();
+  render_params(18) = 1.0f;
+  render_params(151) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> local_texture_only(8, 1);
+  require(run_tone(local_texture_only) == 0 &&
+              local_texture_only.copy_to_host() == 0,
+          "local-only texture executes after global response calibration");
+  bool selected_texture_changed = false;
+  for (int x = 0; x < 8; ++x) {
+    if (x < 4)
+      selected_texture_changed |=
+          local_texture_only(x, 0) != noisy_baseline(x, 0);
+    else
+      require(
+          local_texture_only(x, 0) == noisy_baseline(x, 0),
+          "global texture calibration leaves local-only background unchanged");
+  }
+  require(selected_texture_changed,
+          "local-only texture still changes selected pixels");
+
+  neutral_params();
+  render_params(143) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> global_texture_only(8, 1);
+  require(run_tone(global_texture_only) == 0 &&
+              global_texture_only.copy_to_host() == 0,
+          "global-only texture executes for composition contract");
+  neutral_params();
+  render_params(18) = 1.0f;
+  render_params(143) = 100.0f;
+  render_params(151) = -100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> composed_texture(8, 1);
+  require(run_tone(composed_texture) == 0 &&
+              composed_texture.copy_to_host() == 0,
+          "global and inverse local texture execute together");
+  bool selected_texture_retains_global_boost = false;
+  for (int x = 0; x < 8; ++x) {
+    if (x < 4) {
+      selected_texture_retains_global_boost |=
+          composed_texture(x, 0) != global_texture_only(x, 0) &&
+          composed_texture(x, 0) != noisy_baseline(x, 0);
+    } else {
+      require(composed_texture(x, 0) == global_texture_only(x, 0),
+              "inverse local texture leaves the global background unchanged");
+    }
+  }
+  require(selected_texture_retains_global_boost,
+          "inverse local texture preserves the calibrated global layer");
+
+  neutral_params();
   render_params(147) = 100.0f;
   render_params.set_host_dirty();
   Buffer<uint32_t> luminance_denoised(8, 1);
@@ -1376,6 +1450,81 @@ int main() {
   Buffer<uint32_t> edge_baseline(8, 1);
   require(run_tone(edge_baseline) == 0 && edge_baseline.copy_to_host() == 0,
           "edge baseline executes");
+
+  neutral_params();
+  render_params(144) = -100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> clarity_softened(8, 1);
+  require(run_tone(clarity_softened) == 0 &&
+              clarity_softened.copy_to_host() == 0,
+          "negative global clarity executes");
+  neutral_params();
+  render_params(144) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> clarity_enhanced(8, 1);
+  require(run_tone(clarity_enhanced) == 0 &&
+              clarity_enhanced.copy_to_host() == 0,
+          "positive global clarity executes");
+  const int neutral_edge_contrast =
+      red(edge_baseline(4, 0)) - red(edge_baseline(3, 0));
+  require(red(clarity_softened(4, 0)) - red(clarity_softened(3, 0)) <=
+                  neutral_edge_contrast - 8 &&
+              red(clarity_enhanced(4, 0)) - red(clarity_enhanced(3, 0)) >=
+                  neutral_edge_contrast + 8,
+          "global clarity has a visible bidirectional medium-detail response");
+
+  neutral_params();
+  render_params(18) = 1.0f;
+  render_params(152) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> local_clarity_only(8, 1);
+  require(run_tone(local_clarity_only) == 0 &&
+              local_clarity_only.copy_to_host() == 0,
+          "local-only clarity executes after global response calibration");
+  bool selected_clarity_changed = false;
+  for (int x = 0; x < 8; ++x) {
+    if (x < 4)
+      selected_clarity_changed |=
+          local_clarity_only(x, 0) != edge_baseline(x, 0);
+    else
+      require(
+          local_clarity_only(x, 0) == edge_baseline(x, 0),
+          "global clarity calibration leaves local-only background unchanged");
+  }
+  require(selected_clarity_changed,
+          "local-only clarity still changes selected pixels");
+
+  neutral_params();
+  render_params(144) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> global_clarity_only(8, 1);
+  require(run_tone(global_clarity_only) == 0 &&
+              global_clarity_only.copy_to_host() == 0,
+          "global-only clarity executes for composition contract");
+  neutral_params();
+  render_params(18) = 1.0f;
+  render_params(144) = 100.0f;
+  render_params(152) = -100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> composed_clarity(8, 1);
+  require(run_tone(composed_clarity) == 0 &&
+              composed_clarity.copy_to_host() == 0,
+          "global and inverse local clarity execute together");
+  bool selected_clarity_retains_global_boost = false;
+  for (int x = 0; x < 8; ++x) {
+    if (x < 4) {
+      selected_clarity_retains_global_boost |=
+          composed_clarity(x, 0) != global_clarity_only(x, 0) &&
+          composed_clarity(x, 0) != edge_baseline(x, 0);
+    } else {
+      require(composed_clarity(x, 0) == global_clarity_only(x, 0),
+              "inverse local clarity leaves the global background unchanged");
+    }
+  }
+  require(selected_clarity_retains_global_boost,
+          "inverse local clarity preserves the calibrated global layer");
+
+  neutral_params();
   render_params(146) = 150.0f;
   render_params(148) = 1.0f;
   render_params(149) = 100.0f;

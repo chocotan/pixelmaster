@@ -107,24 +107,23 @@ inline Halide::Expr dehazed_channel(Halide::Expr value,
 inline Halide::Expr structure_correction_ev(
     Halide::Expr center_luma, Halide::Expr fine_luma, Halide::Expr guide_luma,
     Halide::Expr guide_base_luma, Halide::Expr post_tone_luma,
-    Halide::Expr texture, Halide::Expr clarity, Halide::Expr sharpen,
-    Halide::Expr sharpen_radius, Halide::Expr sharpen_detail) {
+    Halide::Expr texture_response, Halide::Expr clarity_response,
+    Halide::Expr sharpen, Halide::Expr sharpen_radius,
+    Halide::Expr sharpen_detail) {
   Halide::Expr fine_detail_ev = pixelmaster::graph::positive_log2(center_luma) -
                                 pixelmaster::graph::positive_log2(fine_luma);
   Halide::Expr medium_detail_ev =
       pixelmaster::graph::positive_log2(guide_luma) -
       pixelmaster::graph::positive_log2(guide_base_luma);
   Halide::Expr anti_halo = 1.0f / (1.0f + Halide::abs(medium_detail_ev) * 2.5f);
-  Halide::Expr texture_ev = fine_detail_ev *
-                            pixelmaster::graph::slider_response(texture) *
-                            0.50f * anti_halo;
+  Halide::Expr texture_ev =
+      fine_detail_ev * texture_response * 0.50f * anti_halo;
   Halide::Expr midtone_weight =
       pixelmaster::graph::smooth_unit(post_tone_luma / 0.18f) *
       (1.0f -
        pixelmaster::graph::smooth_unit((post_tone_luma - 0.55f) / 0.45f));
-  Halide::Expr clarity_ev = medium_detail_ev *
-                            pixelmaster::graph::slider_response(clarity) *
-                            0.65f * midtone_weight * anti_halo;
+  Halide::Expr clarity_ev =
+      medium_detail_ev * clarity_response * 0.65f * midtone_weight * anti_halo;
   Halide::Expr radius_mix =
       Halide::clamp((sharpen_radius - 0.5f) / 2.5f, 0.0f, 1.0f);
   Halide::Expr sharpen_detail_value =

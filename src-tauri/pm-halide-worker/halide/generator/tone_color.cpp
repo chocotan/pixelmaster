@@ -322,17 +322,27 @@ public:
     Func blended_luma{"u8_blended_luma"};
     blended_luma(x, y) = detail::luma(blended_tone, x, y);
 
-    Expr effective_texture =
-        clamp(p(kTexture) + local_mix * p(kLocalTexture), -100.0f, 100.0f);
-    Expr effective_clarity =
-        clamp(p(kClarity) + local_mix * p(kLocalClarity), -100.0f, 100.0f);
+    // Preserve the legacy clamped global+local response, then calibrate only
+    // the global layer to 3x texture and 4x clarity. Equal-and-opposite local
+    // values remove the legacy global term, not the added global response;
+    // local-only behavior and mask coverage remain unchanged at global zero.
+    constexpr float kGlobalTextureResponseBoost = 2.0f;
+    constexpr float kGlobalClarityResponseBoost = 3.0f;
+    Expr texture_response = slider_response(
+        clamp(p(kTexture) + local_mix * p(kLocalTexture), -100.0f, 100.0f));
+    texture_response +=
+        slider_response(p(kTexture)) * kGlobalTextureResponseBoost;
+    Expr clarity_response = slider_response(
+        clamp(p(kClarity) + local_mix * p(kLocalClarity), -100.0f, 100.0f));
+    clarity_response +=
+        slider_response(p(kClarity)) * kGlobalClarityResponseBoost;
     Expr noise_detail_guard =
         1.0f - clamp(p(kNoiseReduction) / 100.0f, 0.0f, 1.0f) * 0.70f;
     Expr structure_ev =
         detail::structure_correction_ev(
             sampled_luma(x, y), fine_luma(x, y), guide_luma, guide_base_luma,
-            blended_luma(x, y), effective_texture, effective_clarity,
-            p(kSharpen), p(kSharpenRadius), p(kSharpenDetail)) *
+            blended_luma(x, y), texture_response, clarity_response, p(kSharpen),
+            p(kSharpenRadius), p(kSharpenDetail)) *
         noise_detail_guard * (1.0f - repair_coverage(x, y));
     Func detailed_tone{"u8_detailed_tone"};
     detailed_tone(x, y, c) =
