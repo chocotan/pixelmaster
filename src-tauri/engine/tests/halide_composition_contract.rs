@@ -22,7 +22,7 @@ fn grain_and_vignette_pack_into_schema_eight_slots() {
     assert_eq!(snapshot.schema_revision, HALIDE_PARAMETER_SCHEMA_REVISION);
     assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 9);
     assert_eq!(RENDER_SCHEMA_REVISION, 9);
-    assert_eq!(AOT_PIPELINE_REVISION, 12);
+    assert_eq!(AOT_PIPELINE_REVISION, 13);
     assert_eq!(block.as_flat_vec().len(), RENDER_PARAMETER_FLOATS);
     assert_eq!(block.get(indices::GRAIN_AMOUNT), 71.0);
     assert_eq!(block.get(indices::GRAIN_SIZE), 3.25);

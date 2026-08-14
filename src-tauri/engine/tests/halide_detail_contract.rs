@@ -100,7 +100,7 @@ fn detail_guide_is_source_owned_and_composition_remains_fused() {
     assert!(DETAIL_GRAPH.contains("kDehazeGuideSupport{1, 1, true}"));
     assert!(DETAIL_GRAPH.contains("kMaximumPipelineHalo = 32"));
     assert!(DETAIL_GRAPH.contains("denoised_channel"));
-    assert!(DETAIL_GRAPH.contains("dehazed_channel"));
+    assert!(DETAIL_GRAPH.contains("dehazed_luma"));
     assert!(DETAIL_GRAPH.contains("structure_correction_ev"));
 
     assert!(SOURCE_GENERATOR.contains("HALIDE_REGISTER_GENERATOR(DetailGuide, pm_u6_detail_guide)"));
@@ -115,7 +115,7 @@ fn detail_guide_is_source_owned_and_composition_remains_fused() {
     assert_eq!(TONE_GENERATOR.matches("frame.gpu_tile").count(), 1);
     assert!(TONE_GENERATOR.contains("Input<Buffer<float, 3>> detail_guide"));
     assert!(TONE_GENERATOR.contains("detail::denoised_channel"));
-    assert!(TONE_GENERATOR.contains("detail::dehazed_channel"));
+    assert!(TONE_GENERATOR.contains("detail::dehazed_luma"));
     assert!(TONE_GENERATOR.contains("detail::structure_correction_ev"));
     assert!(SOURCE_GENERATOR.contains("pm_u8_tone_statistics"));
     assert!(SOURCE_BRIDGE.contains("parameter_buffer(168) = cache->tone_statistics(0)"));

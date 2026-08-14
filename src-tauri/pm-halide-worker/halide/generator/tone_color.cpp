@@ -232,16 +232,18 @@ public:
               0.0f, 1.0f);
     Expr effective_dehaze = clamp(
         p(kDehaze) + local_coverage(x, y) * p(kLocalDehaze), -100.0f, 100.0f);
-    Func dehazed_base{"u6_dehazed_base"};
-    dehazed_base(x, y, c) = detail::dehazed_channel(
-        denoised(x, y, c), minimum_rgb, dark_ratio, effective_dehaze);
-    Expr dehazed_luma = detail::luma(dehazed_base, x, y);
-    Expr dehaze_chroma = max(0.0f, 1.0f + effective_dehaze / 100.0f * 0.25f);
+    Func recovered_luma{"u13_dehazed_luma"};
+    recovered_luma(x, y) = detail::dehazed_luma(
+        full_luma, minimum_rgb, dark_ratio, effective_dehaze, p(kToneMedianEv));
+    Expr dehaze_ratio = select(full_luma > 1.0f / 65536.0f,
+                               recovered_luma(x, y) / full_luma, 0.0f);
     Func dehazed{"u6_dehazed"};
-    dehazed(x, y, c) = max(
-        finite_or_zero(dehazed_luma +
-                       (dehazed_base(x, y, c) - dehazed_luma) * dehaze_chroma),
-        0.0f);
+    dehazed(x, y, c) =
+        select(abs(effective_dehaze) <= 0.00001f, denoised(x, y, c),
+               full_luma > 1.0f / 65536.0f,
+               max(finite_or_zero(denoised(x, y, c) * dehaze_ratio), 0.0f),
+               recovered_luma(x, y));
+    Expr dehazed_luma = recovered_luma(x, y);
 
     Func portrait_adjusted{"u6_portrait_adjusted"};
     portrait_adjusted(x, y, c) = portrait::adjusted_skin_channel(
@@ -648,6 +650,8 @@ public:
       repair_coverage.compute_at(frame, xi);
       white_balanced.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       calibrated.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      recovered_luma.compute_at(frame, xi);
+      dehazed.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       skin_coverage.compute_at(frame, xi);
       portrait_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       global_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -675,6 +679,8 @@ public:
       white_balanced.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
           c);
       calibrated.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      recovered_luma.compute_at(frame, y).vectorize(x, 8);
+      dehazed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       skin_coverage.compute_at(frame, y).vectorize(x, 8);
       portrait_adjusted.compute_at(frame, y)
           .bound(c, 0, 3)

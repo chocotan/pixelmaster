@@ -227,13 +227,24 @@ inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
   constexpr float x4 = 0.72f;
   constexpr float x5 = 0.88f;
   constexpr float x6 = 1.00f;
-  Expr y0 = x0 + slider_response(blacks) * 0.06f;
-  Expr y1 = x1;
-  Expr y2 = x2 + slider_response(shadows) * 0.10f;
-  Expr y3 = x3;
-  Expr y4 = x4 + slider_response(highlights) * 0.10f;
-  Expr y5 = x5;
-  Expr y6 = x6 + slider_response(whites) * 0.06f;
+  Expr black_response = slider_response(blacks);
+  Expr shadow_response = slider_response(shadows);
+  Expr highlight_response = slider_response(highlights);
+  Expr white_response = slider_response(whites);
+
+  // Each basic-tone control bends several neighboring EV anchors. This keeps
+  // the Lightroom-style endpoint distinction (shadows/highlights do not move
+  // pure black/white). Darktable's smooth, overlapping EV neighborhoods
+  // motivate the semantics; the spline and constants here are independent.
+  Expr y0 = x0 + black_response * 0.060f;
+  Expr y1 = x1 + black_response * 0.046f + shadow_response * 0.040f;
+  Expr y2 = x2 + black_response * 0.021f + shadow_response * 0.100f;
+  Expr y3 = x3 + black_response * 0.005f + shadow_response * 0.045f +
+            highlight_response * 0.045f + white_response * 0.005f;
+  Expr y4 = x4 + shadow_response * 0.008f + highlight_response * 0.100f +
+            white_response * 0.021f;
+  Expr y5 = x5 + highlight_response * 0.040f + white_response * 0.046f;
+  Expr y6 = x6 + white_response * 0.060f;
   Expr d0 = (y1 - y0) / (x1 - x0);
   Expr d1 = (y2 - y1) / (x2 - x1);
   Expr d2 = (y3 - y2) / (x3 - x2);
@@ -252,8 +263,12 @@ inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
              position < x4, monotone_segment(position, x3, x4, y3, y4, m3, m4),
              position < x5, monotone_segment(position, x4, x5, y4, y5, m4, m5),
              monotone_segment(position, x5, x6, y5, y6, m5, d5));
-  Expr position_span = select(position < 0.5f, low_span, high_span);
-  return clamp((mapped - position) * position_span * 2.0f, -2.0f, 2.0f);
+  auto position_ev = [&](Expr normalized_position) {
+    Expr centered = (normalized_position - 0.5f) * 2.0f;
+    return median_ev + select(normalized_position < 0.5f, centered * low_span,
+                              centered * high_span);
+  };
+  return clamp(position_ev(mapped) - position_ev(position), -2.0f, 2.0f);
 }
 
 inline Expr brightness_mapped_luma(Expr luma, Expr brightness) {

@@ -84,22 +84,38 @@ denoised_channel(const Halide::Func &source, const Halide::Func &source_luma,
       0.0f);
 }
 
-inline Halide::Expr dehazed_channel(Halide::Expr value,
-                                    Halide::Expr minimum_rgb,
-                                    Halide::Expr dark_ratio,
-                                    Halide::Expr amount) {
+inline Halide::Expr dehazed_luma(Halide::Expr luma, Halide::Expr minimum_rgb,
+                                 Halide::Expr dark_ratio, Halide::Expr amount,
+                                 Halide::Expr scene_median_ev) {
   Halide::Expr normalized = Halide::clamp(amount / 100.0f, -1.0f, 1.0f);
-  Halide::Expr transmission =
-      Halide::clamp(1.0f - 0.90f * Halide::abs(normalized) *
-                               Halide::clamp(dark_ratio, 0.0f, 1.0f),
-                    0.12f, 1.0f);
+  constexpr float kMaximumTransmissionRecovery = 0.60f;
+  Halide::Expr transmission = Halide::clamp(
+      1.0f - kMaximumTransmissionRecovery * Halide::abs(normalized) *
+                 Halide::clamp(dark_ratio, 0.0f, 1.0f),
+      0.12f, 1.0f);
   Halide::Expr nonnegative_floor =
       Halide::clamp(1.001f - minimum_rgb, 0.12f, 1.0f);
   transmission = Halide::max(transmission, nonnegative_floor);
-  Halide::Expr removed = (value - (1.0f - transmission)) / transmission;
-  Halide::Expr added = value * transmission + (1.0f - transmission);
+  // Reconstruct only luminance, then let the caller apply one RGB gain. This
+  // is independently implemented; RawTherapee's color-preserving branch
+  // motivates the separation of luminance recovery from RGB reconstruction.
+  Halide::Expr removed = (luma - (1.0f - transmission)) / transmission;
+  Halide::Expr added = luma * transmission + (1.0f - transmission);
+  Halide::Expr pivot =
+      Halide::pow(2.0f, Halide::clamp(scene_median_ev, -16.0f, 8.0f));
+  constexpr float kMaximumContrastSlopeChange = 0.20f;
+  Halide::Expr contrast_slope = 1.0f + normalized * kMaximumContrastSlopeChange;
+  auto restore_contrast = [&](Halide::Expr value) {
+    Halide::Expr finite =
+        Halide::max(pixelmaster::graph::finite_or_zero(value), 0.0f);
+    return Halide::select(
+        finite <= 1.0f / 65536.0f, finite,
+        Halide::max(pivot + (finite - pivot) * contrast_slope, 0.0f));
+  };
+  removed = restore_contrast(removed);
+  added = restore_contrast(added);
   return Halide::select(
-      Halide::abs(normalized) <= 0.00001f, value, normalized > 0.0f,
+      Halide::abs(normalized) <= 0.00001f, luma, normalized > 0.0f,
       Halide::max(pixelmaster::graph::finite_or_zero(removed), 0.0f),
       Halide::max(pixelmaster::graph::finite_or_zero(added), 0.0f));
 }

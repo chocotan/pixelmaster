@@ -23,7 +23,7 @@ pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
 pub const RENDER_SCHEMA_REVISION: u64 = 9;
-pub const AOT_PIPELINE_REVISION: u64 = 12;
+pub const AOT_PIPELINE_REVISION: u64 = 13;
 pub const RENDER_PARAMETER_FLOATS: usize = 256;
 
 pub mod render_parameter_index {

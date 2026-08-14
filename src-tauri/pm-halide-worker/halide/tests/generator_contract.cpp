@@ -706,14 +706,15 @@ int main() {
   struct ZoneControlCase {
     int parameter;
     int target;
+    int adjacent;
     int distant;
     const char *message;
   };
   constexpr std::array<ZoneControlCase, 4> zone_controls = {{
-      {5, 0, 7, "blacks remain concentrated in the deepest source zone"},
-      {3, 2, 7, "shadows remain concentrated below the source median"},
-      {2, 5, 0, "highlights remain concentrated above the source median"},
-      {4, 6, 0, "whites remain concentrated in the brightest source zone"},
+      {5, 0, 2, 7, "blacks remain strongest in the deepest source zone"},
+      {3, 2, 4, 7, "shadows remain strongest below the source median"},
+      {2, 5, 4, 0, "highlights remain strongest above the source median"},
+      {4, 6, 5, 0, "whites remain strongest in the brightest source zone"},
   }};
   for (const auto &control : zone_controls) {
     neutral_params();
@@ -721,22 +722,54 @@ int main() {
     render_params.set_host_dirty();
     Buffer<uint32_t> positive(8, 1);
     require(run_tone(positive) == 0 && positive.copy_to_host() == 0,
-            "positive independent tone-zone render executes");
+            "positive overlapping tone-zone render executes");
     const int target_gain =
         red(positive(control.target, 0)) - red(zone_neutral(control.target, 0));
+    const int adjacent_gain = red(positive(control.adjacent, 0)) -
+                              red(zone_neutral(control.adjacent, 0));
     const int distant_gain = std::abs(red(positive(control.distant, 0)) -
                                       red(zone_neutral(control.distant, 0)));
-    require(target_gain > distant_gain && target_gain > 0, control.message);
+    require(target_gain > adjacent_gain && adjacent_gain > distant_gain &&
+                adjacent_gain > 0,
+            control.message);
 
     neutral_params();
     render_params(control.parameter) = -100.0f;
     render_params.set_host_dirty();
     Buffer<uint32_t> negative(8, 1);
     require(run_tone(negative) == 0 && negative.copy_to_host() == 0,
-            "negative independent tone-zone render executes");
+            "negative overlapping tone-zone render executes");
     require(red(negative(control.target, 0)) <
-                red(zone_neutral(control.target, 0)),
-            "negative tone-zone controls move their target darker");
+                    red(zone_neutral(control.target, 0)) &&
+                red(negative(control.adjacent, 0)) <
+                    red(zone_neutral(control.adjacent, 0)),
+            "negative tone-zone controls darken target and adjacent regions");
+  }
+
+  // The normalized tone coordinate has different EV scales below and above
+  // the scene median. A dense ramp must remain continuous when a control moves
+  // its mapped position across that boundary.
+  constexpr std::array<float, 8> median_offsets = {
+      -0.080f, -0.040f, -0.010f, -0.001f, 0.001f, 0.010f, 0.040f, 0.080f};
+  for (int x = 0; x < 8; ++x) {
+    const float value = std::pow(2.0f, -2.5f + median_offsets[x]);
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = value;
+  }
+  require(refresh_tone_guide() == 0,
+          "median-straddling tone-zone detail guide executes");
+  for (float adjustment : {-100.0f, 100.0f}) {
+    neutral_params();
+    render_params(3) = adjustment;
+    render_params.set_host_dirty();
+    Buffer<uint32_t> median_straddling(8, 1);
+    require(run_tone(median_straddling) == 0 &&
+                median_straddling.copy_to_host() == 0,
+            "median-straddling tone-zone render executes");
+    for (int x = 1; x < 8; ++x) {
+      require(red(median_straddling(x, 0)) >= red(median_straddling(x - 1, 0)),
+              "tone-zone EV correction is continuous across the scene median");
+    }
   }
 
   for (float endpoint : {0.0f, 1.0f}) {
@@ -774,8 +807,8 @@ int main() {
       tone_source(x, 0, channel) = brightness_source_values[x];
   }
   require(refresh_tone_guide() == 0, "brightness gamma detail guide executes");
-  constexpr std::array<float, 5> brightness_steps = {-100.0f, -25.0f, 0.0f,
-                                                     25.0f, 100.0f};
+  constexpr std::array<float, 7> brightness_steps = {
+      -100.0f, -25.0f, -10.0f, 0.0f, 10.0f, 25.0f, 100.0f};
   std::array<std::array<int, 8>, brightness_steps.size()> brightness_outputs{};
   for (size_t step = 0; step < brightness_steps.size(); ++step) {
     neutral_params();
@@ -797,11 +830,14 @@ int main() {
       }
     }
   }
-  require(brightness_outputs[1][3] + 12 <= brightness_outputs[2][3] &&
-              brightness_outputs[3][3] >= brightness_outputs[2][3] + 12,
+  require(brightness_outputs[2][3] + 8 <= brightness_outputs[3][3] &&
+              brightness_outputs[4][3] >= brightness_outputs[3][3] + 8,
+          "tenth-scale darktable brightness is visibly strong in midtones");
+  require(brightness_outputs[1][3] + 12 <= brightness_outputs[3][3] &&
+              brightness_outputs[5][3] >= brightness_outputs[3][3] + 12,
           "quarter-scale brightness changes are visibly strong in midtones");
-  require(brightness_outputs[0][3] + 35 <= brightness_outputs[2][3] &&
-              brightness_outputs[4][3] >= brightness_outputs[2][3] + 35,
+  require(brightness_outputs[0][3] + 35 <= brightness_outputs[3][3] &&
+              brightness_outputs[6][3] >= brightness_outputs[3][3] + 35,
           "full-scale brightness spans a useful endpoint-preserving range");
 
   for (int x = 0; x < 8; ++x) {
@@ -862,18 +898,29 @@ int main() {
   }
   require(refresh_tone_guide() == 0, "exposure ramp detail guide executes");
 
-  neutral_params();
-  render_params(2) = -100.0f;
-  render_params(3) = 100.0f;
-  render_params(4) = -100.0f;
-  render_params(5) = 100.0f;
-  render_params.set_host_dirty();
-  Buffer<uint32_t> extreme_zones(8, 1);
-  require(run_tone(extreme_zones) == 0 && extreme_zones.copy_to_host() == 0,
-          "extreme four-zone tone render executes");
-  for (int x = 1; x < 8; ++x) {
-    require(red(extreme_zones(x, 0)) >= red(extreme_zones(x - 1, 0)),
-            "all extreme tone zones preserve ramp monotonicity");
+  constexpr std::array<float, 3> extreme_zone_steps = {-100.0f, 0.0f, 100.0f};
+  for (float highlights : extreme_zone_steps) {
+    for (float shadows : extreme_zone_steps) {
+      for (float whites : extreme_zone_steps) {
+        for (float blacks : extreme_zone_steps) {
+          neutral_params();
+          render_params(2) = highlights;
+          render_params(3) = shadows;
+          render_params(4) = whites;
+          render_params(5) = blacks;
+          render_params.set_host_dirty();
+          Buffer<uint32_t> extreme_zones(8, 1);
+          require(run_tone(extreme_zones) == 0 &&
+                      extreme_zones.copy_to_host() == 0,
+                  "extreme overlapping tone zones render");
+          for (int x = 1; x < 8; ++x) {
+            require(red(extreme_zones(x, 0)) >= red(extreme_zones(x - 1, 0)),
+                    "all extreme tone-zone combinations preserve ramp "
+                    "monotonicity");
+          }
+        }
+      }
+    }
   }
 
   constexpr float exposure_sweep[] = {0.0f, 0.25f, 0.5f, 1.0f, 2.0f};
@@ -965,7 +1012,7 @@ int main() {
           "local brightness baseline render executes");
   neutral_params();
   render_params(18) = 1.0f;
-  render_params(25) = 25.0f;
+  render_params(25) = 10.0f;
   render_params.set_host_dirty();
   Buffer<uint32_t> local_brightness(8, 1);
   require(run_tone(local_brightness) == 0 &&
@@ -973,11 +1020,61 @@ int main() {
           "local brightness gamma render executes");
   require(red(local_brightness(1, 0)) >=
               red(local_brightness_baseline(1, 0)) + 12,
-          "quarter-scale local brightness visibly changes selected midtones");
+          "tenth-scale local brightness visibly changes selected midtones");
   for (int x = 4; x < 8; ++x) {
     require(local_brightness(x, 0) == local_brightness_baseline(x, 0),
             "local brightness leaves background pixels unchanged");
   }
+
+  for (int x = 0; x < 8; ++x) {
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) = zone_source_values[x];
+  }
+  require(refresh_tone_guide() == 0,
+          "local tone-zone parity detail guide executes");
+  tone_masks.fill(0.0f);
+  for (int x = 0; x < 8; ++x) {
+    tone_masks(x, 0, 0) = 1.0f;
+    tone_masks(x, 0, 2) = 1.0f;
+  }
+  tone_masks.set_host_dirty();
+  constexpr std::array<std::array<int, 2>, 6> local_tone_pairs = {{
+      {1, 20},
+      {2, 21},
+      {3, 22},
+      {4, 23},
+      {5, 24},
+      {14, 25},
+  }};
+  for (const auto &pair : local_tone_pairs) {
+    for (float adjustment : {-100.0f, 100.0f}) {
+      neutral_params();
+      render_params(pair[0]) = adjustment;
+      render_params.set_host_dirty();
+      Buffer<uint32_t> global_zone(8, 1);
+      require(run_tone(global_zone) == 0 && global_zone.copy_to_host() == 0,
+              "global tone-zone parity render executes");
+
+      neutral_params();
+      render_params(18) = 1.0f;
+      render_params(pair[1]) = adjustment;
+      render_params.set_host_dirty();
+      Buffer<uint32_t> local_zone(8, 1);
+      require(run_tone(local_zone) == 0 && local_zone.copy_to_host() == 0,
+              "local tone-zone parity render executes");
+      for (int x = 0; x < 8; ++x) {
+        require(
+            local_zone(x, 0) == global_zone(x, 0),
+            "full-coverage local tone controls share the global expression");
+      }
+    }
+  }
+  tone_masks.fill(0.0f);
+  for (int x = 0; x < 4; ++x) {
+    tone_masks(x, 0, 0) = 1.0f;
+    tone_masks(x, 0, 2) = 1.0f;
+  }
+  tone_masks.set_host_dirty();
 
   for (int x = 0; x < 8; ++x) {
     for (int channel = 0; channel < 3; ++channel)
@@ -1564,6 +1661,99 @@ int main() {
   require(red(dehazed_frame(7, 0)) - red(dehazed_frame(0, 0)) >
               red(haze_baseline(7, 0)) - red(haze_baseline(0, 0)),
           "positive dehaze increases low-contrast scene separation");
+  for (int x = 0; x < 8; ++x) {
+    const float baseline_r = srgb8_to_linear(red(haze_baseline(x, 0)));
+    const float baseline_g = srgb8_to_linear(green(haze_baseline(x, 0)));
+    const float baseline_b = srgb8_to_linear(blue(haze_baseline(x, 0)));
+    const float adjusted_r = srgb8_to_linear(red(dehazed_frame(x, 0)));
+    const float adjusted_g = srgb8_to_linear(green(dehazed_frame(x, 0)));
+    const float adjusted_b = srgb8_to_linear(blue(dehazed_frame(x, 0)));
+    const float baseline_sum = baseline_r + baseline_g + baseline_b;
+    const float adjusted_sum = adjusted_r + adjusted_g + adjusted_b;
+    require(
+        baseline_sum > 0.0f && adjusted_sum > 0.0f &&
+            std::abs(adjusted_r / adjusted_sum - baseline_r / baseline_sum) <
+                0.012f &&
+            std::abs(adjusted_g / adjusted_sum - baseline_g / baseline_sum) <
+                0.012f &&
+            std::abs(adjusted_b / adjusted_sum - baseline_b / baseline_sum) <
+                0.012f,
+        "dehaze preserves linear RGB chromaticity without saturation drift");
+  }
+
+  render_params(145) = -60.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> haze_added(8, 1);
+  require(run_tone(haze_added) == 0 && haze_added.copy_to_host() == 0,
+          "negative dehaze adds bounded haze");
+  require(red(haze_added(7, 0)) - red(haze_added(0, 0)) <
+              red(haze_baseline(7, 0)) - red(haze_baseline(0, 0)),
+          "negative dehaze reduces low-contrast scene separation");
+  for (int x = 0; x < 8; ++x) {
+    const float baseline_r = srgb8_to_linear(red(haze_baseline(x, 0)));
+    const float baseline_g = srgb8_to_linear(green(haze_baseline(x, 0)));
+    const float baseline_b = srgb8_to_linear(blue(haze_baseline(x, 0)));
+    const float adjusted_r = srgb8_to_linear(red(haze_added(x, 0)));
+    const float adjusted_g = srgb8_to_linear(green(haze_added(x, 0)));
+    const float adjusted_b = srgb8_to_linear(blue(haze_added(x, 0)));
+    const float baseline_sum = baseline_r + baseline_g + baseline_b;
+    const float adjusted_sum = adjusted_r + adjusted_g + adjusted_b;
+    require(baseline_sum > 0.0f && adjusted_sum > 0.0f &&
+                std::abs(adjusted_r / adjusted_sum -
+                         baseline_r / baseline_sum) < 0.012f &&
+                std::abs(adjusted_g / adjusted_sum -
+                         baseline_g / baseline_sum) < 0.012f &&
+                std::abs(adjusted_b / adjusted_sum -
+                         baseline_b / baseline_sum) < 0.012f,
+            "negative dehaze preserves linear RGB chromaticity");
+  }
+
+  render_params(145) = 0.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> haze_reset(8, 1);
+  require(run_tone(haze_reset) == 0 && haze_reset.copy_to_host() == 0,
+          "dehaze reset executes");
+  for (int x = 0; x < 8; ++x)
+    require(haze_reset(x, 0) == haze_baseline(x, 0),
+            "zero dehaze remains byte-identical after signed adjustments");
+
+  tone_masks.fill(0.0f);
+  for (int x = 0; x < 8; ++x) {
+    tone_masks(x, 0, 0) = 1.0f;
+    tone_masks(x, 0, 2) = 1.0f;
+  }
+  tone_masks.set_host_dirty();
+  neutral_params();
+  render_params(18) = 1.0f;
+  render_params(153) = 60.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> local_dehaze_parity(8, 1);
+  require(run_tone(local_dehaze_parity) == 0 &&
+              local_dehaze_parity.copy_to_host() == 0,
+          "full-coverage local dehaze parity render executes");
+  for (int x = 0; x < 8; ++x)
+    require(local_dehaze_parity(x, 0) == dehazed_frame(x, 0),
+            "full-coverage local dehaze shares the global expression");
+
+  neutral_params();
+  render_params(145) = 60.0f;
+  render_params(18) = 1.0f;
+  render_params(153) = -60.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> cancelled_dehaze(8, 1);
+  require(run_tone(cancelled_dehaze) == 0 &&
+              cancelled_dehaze.copy_to_host() == 0,
+          "equal-and-opposite global/local dehaze executes");
+  for (int x = 0; x < 8; ++x)
+    require(cancelled_dehaze(x, 0) == haze_baseline(x, 0),
+            "equal-and-opposite global/local dehaze is exact identity");
+  tone_masks.fill(0.0f);
+  for (int x = 0; x < 4; ++x) {
+    tone_masks(x, 0, 0) = 1.0f;
+    tone_masks(x, 0, 2) = 1.0f;
+  }
+  tone_masks.set_host_dirty();
+  neutral_params();
 
   render_params(143) = 45.0f;
   render_params(144) = 35.0f;
