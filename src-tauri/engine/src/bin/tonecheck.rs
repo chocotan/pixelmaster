@@ -10,6 +10,10 @@ use tonecheck_provenance::{HalideProvenance, PerformanceMeasurement, PinnedInput
 
 use anyhow::{Context, Result};
 use image::{imageops, Rgba, RgbaImage};
+use pm_engine::visual_regression::{
+    ellipse_mask_value, load_visual_suite, publish_visual_render_session, LoadedVisualSuite,
+    VisualCurve,
+};
 use pm_engine::{
     decode_file_with_route, AdjustParams, HalideEngine, HalideParameterSnapshot,
     PinnedWorkerExecutable,
@@ -32,7 +36,7 @@ enum CurveSetup {
 }
 
 struct Preset {
-    name: &'static str,
+    name: String,
     params: AdjustParams,
     curve: CurveSetup,
     local_mask: bool,
@@ -87,13 +91,13 @@ fn presets() -> Vec<Preset> {
     let d = AdjustParams::default();
     let mut result = vec![
         Preset {
-            name: "default-as-shot",
+            name: "default-as-shot".into(),
             params: d,
             curve: CurveSetup::Linear,
             local_mask: false,
         },
         Preset {
-            name: "wb-cool-4000k",
+            name: "wb-cool-4000k".into(),
             params: AdjustParams {
                 kelvin: 4000.0,
                 tint: -10.0,
@@ -103,7 +107,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "wb-warm-9000k",
+            name: "wb-warm-9000k".into(),
             params: AdjustParams {
                 kelvin: 9000.0,
                 tint: 20.0,
@@ -113,7 +117,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "exposure-minus-2",
+            name: "exposure-minus-2".into(),
             params: AdjustParams {
                 exposure: -2.0,
                 ..d
@@ -122,7 +126,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "exposure-plus-highlight-recovery",
+            name: "exposure-plus-highlight-recovery".into(),
             params: AdjustParams {
                 exposure: 1.5,
                 highlights: -100.0,
@@ -133,7 +137,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "contrast-plus-brightness",
+            name: "contrast-plus-brightness".into(),
             params: AdjustParams {
                 contrast: 60.0,
                 brightness: 25.0,
@@ -143,7 +147,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "contrast-flat",
+            name: "contrast-flat".into(),
             params: AdjustParams {
                 contrast: -65.0,
                 brightness: 10.0,
@@ -153,7 +157,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "four-zone-recovery",
+            name: "four-zone-recovery".into(),
             params: AdjustParams {
                 highlights: -100.0,
                 shadows: 100.0,
@@ -165,7 +169,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "levels-master",
+            name: "levels-master".into(),
             params: AdjustParams {
                 levels_in_black: 0.035,
                 levels_in_white: 0.96,
@@ -178,25 +182,25 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "curve-s",
+            name: "curve-s".into(),
             params: d,
             curve: CurveSetup::SCurve,
             local_mask: false,
         },
         Preset {
-            name: "curve-fade",
+            name: "curve-fade".into(),
             params: d,
             curve: CurveSetup::Fade,
             local_mask: false,
         },
         Preset {
-            name: "curve-rgb-split",
+            name: "curve-rgb-split".into(),
             params: d,
             curve: CurveSetup::RgbSplit,
             local_mask: false,
         },
         Preset {
-            name: "vibrance-color",
+            name: "vibrance-color".into(),
             params: AdjustParams {
                 vibrance: 70.0,
                 saturation: 15.0,
@@ -206,7 +210,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "detail-dehaze",
+            name: "detail-dehaze".into(),
             params: AdjustParams {
                 texture: 45.0,
                 clarity: 35.0,
@@ -220,7 +224,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "denoise",
+            name: "denoise".into(),
             params: AdjustParams {
                 noise_reduction: 70.0,
                 color_noise: 70.0,
@@ -231,7 +235,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "color-grading-teal-orange",
+            name: "color-grading-teal-orange".into(),
             params: AdjustParams {
                 cg_sh_h: 210.0,
                 cg_sh_s: 35.0,
@@ -249,7 +253,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "calibration-primary-shift",
+            name: "calibration-primary-shift".into(),
             params: AdjustParams {
                 calib_rh: 35.0,
                 calib_rs: 25.0,
@@ -263,7 +267,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "u6-final-combined",
+            name: "u6-final-combined".into(),
             params: AdjustParams {
                 texture: 20.0,
                 clarity: 18.0,
@@ -291,7 +295,7 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "local-subject",
+            name: "local-subject".into(),
             params: AdjustParams {
                 lt_mask: 1.0,
                 lt_exposure: 0.8,
@@ -304,7 +308,7 @@ fn presets() -> Vec<Preset> {
             local_mask: true,
         },
         Preset {
-            name: "local-background",
+            name: "local-background".into(),
             params: AdjustParams {
                 lt_mask: 2.0,
                 lt_exposure: -0.65,
@@ -323,7 +327,7 @@ fn presets() -> Vec<Preset> {
     result.insert(
         9,
         Preset {
-            name: "levels-rgb",
+            name: "levels-rgb".into(),
             params: AdjustParams { levels_rgb, ..d },
             curve: CurveSetup::Linear,
             local_mask: false,
@@ -342,7 +346,7 @@ fn presets() -> Vec<Preset> {
     result.insert(
         14,
         Preset {
-            name: "hsl-eight-sector",
+            name: "hsl-eight-sector".into(),
             params: AdjustParams { hsl, ..d },
             curve: CurveSetup::Linear,
             local_mask: false,
@@ -359,7 +363,7 @@ fn presets() -> Vec<Preset> {
     result.insert(
         16,
         Preset {
-            name: "color-editor-two-selections",
+            name: "color-editor-two-selections".into(),
             params: AdjustParams { ce_selections, ..d },
             curve: CurveSetup::Linear,
             local_mask: false,
@@ -368,7 +372,7 @@ fn presets() -> Vec<Preset> {
     result.insert(
         17,
         Preset {
-            name: "color-editor-mask",
+            name: "color-editor-mask".into(),
             params: AdjustParams {
                 ce_selections,
                 ce_show_mask: 1.0,
@@ -381,17 +385,30 @@ fn presets() -> Vec<Preset> {
     result
 }
 
+fn presets_from_visual_suite(loaded: &LoadedVisualSuite) -> Vec<Preset> {
+    loaded
+        .suite
+        .cases
+        .iter()
+        .map(|case| Preset {
+            name: case.id.clone(),
+            params: case.params,
+            curve: match case.curve {
+                VisualCurve::Linear => CurveSetup::Linear,
+                VisualCurve::SCurve => CurveSetup::SCurve,
+                VisualCurve::Fade => CurveSetup::Fade,
+                VisualCurve::RgbSplit => CurveSetup::RgbSplit,
+            },
+            local_mask: case.local_mask,
+        })
+        .collect()
+}
+
 fn ellipse_mask(width: u32, height: u32) -> Vec<u8> {
     let mut mask = vec![0u8; (width * height) as usize];
     for y in 0..height {
         for x in 0..width {
-            let u = x as f32 / width.max(1) as f32;
-            let v = y as f32 / height.max(1) as f32;
-            let dx = (u - 0.49) / 0.25;
-            let dy = (v - 0.52) / 0.48;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let value = ((1.08 - distance) / 0.16).clamp(0.0, 1.0);
-            mask[(y * width + x) as usize] = (value * 255.0).round() as u8;
+            mask[(y * width + x) as usize] = ellipse_mask_value(x, y, width, height);
         }
     }
     mask
@@ -472,6 +489,10 @@ impl SweepRenderer {
         _local_mask: &[u8],
         capture_pixels: bool,
     ) -> Result<SweepFrame> {
+        anyhow::ensure!(
+            preset.local_mask == (preset.params.lt_mask > 0.5),
+            "tonecheck preset local-mask declaration disagrees with lt_mask"
+        );
         let SweepRenderer {
             engine,
             source_id,
@@ -854,28 +875,128 @@ fn default_raw() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../example-arw/DSC08947.ARW")
 }
 
+struct TonecheckArguments {
+    raw_path: PathBuf,
+    output_dir: PathBuf,
+    preset_manifest: Option<PathBuf>,
+}
+
+fn parse_arguments() -> Result<TonecheckArguments> {
+    let mut positional = Vec::new();
+    let mut preset_manifest = None;
+    let mut arguments = std::env::args_os().skip(1);
+    while let Some(argument) = arguments.next() {
+        if argument == "--preset-manifest" {
+            anyhow::ensure!(
+                preset_manifest.is_none(),
+                "duplicate --preset-manifest option"
+            );
+            preset_manifest = Some(
+                arguments
+                    .next()
+                    .map(PathBuf::from)
+                    .context("--preset-manifest requires a path")?,
+            );
+        } else if argument.to_string_lossy().starts_with("--") {
+            anyhow::bail!("unknown tonecheck option: {}", argument.to_string_lossy());
+        } else {
+            positional.push(PathBuf::from(argument));
+        }
+    }
+    anyhow::ensure!(
+        positional.len() <= 2,
+        "tonecheck accepts at most RAW and output paths"
+    );
+    Ok(TonecheckArguments {
+        raw_path: positional.first().cloned().unwrap_or_else(default_raw),
+        output_dir: positional
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| PathBuf::from("/tmp/pixelmaster-tonecheck")),
+        preset_manifest,
+    })
+}
+
+#[cfg(unix)]
+fn restrict_private_output_umask() {
+    // SAFETY: tonecheck is single-threaded here, before it creates output files
+    // or starts the worker process. The process-local umask only tightens modes.
+    unsafe {
+        libc::umask(0o077);
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_private_output_umask() {}
+
+#[cfg(unix)]
+fn set_private_directory(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("chmod 0700 {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_private_directory(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_file(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 0600 {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn set_private_file(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    let args: Vec<_> = std::env::args_os().collect();
-    let raw_path = args.get(1).map(PathBuf::from).unwrap_or_else(default_raw);
-    let output_dir = args
-        .get(2)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/pixelmaster-tonecheck"));
+    restrict_private_output_umask();
+    let arguments = parse_arguments()?;
+    let raw_path = arguments.raw_path;
+    let output_dir = arguments.output_dir;
+    let visual_suite = arguments
+        .preset_manifest
+        .as_deref()
+        .map(load_visual_suite)
+        .transpose()?;
     anyhow::ensure!(raw_path.is_file(), "RAW input is missing");
     std::fs::create_dir_all(&output_dir)
         .with_context(|| format!("create {}", output_dir.display()))?;
+    set_private_directory(&output_dir)?;
 
     let pinned_input = PinnedInput::snapshot(&raw_path)?;
+    if let Some(loaded) = &visual_suite {
+        anyhow::ensure!(
+            pinned_input.sha256() == loaded.suite.input_sha256,
+            "visual suite input SHA-256 does not match sealed RAW"
+        );
+    }
     println!("decoding sealed input sha256={}", pinned_input.sha256());
     let decoded = decode_file_with_route(pinned_input.path(), &raw_path)?;
     if let Some(path) = std::env::var_os("PM_TONECHECK_DUMP_SOURCE") {
-        std::fs::write(PathBuf::from(path), &decoded.pixels_f16)?;
+        let path = PathBuf::from(path);
+        std::fs::write(&path, &decoded.pixels_f16)?;
+        set_private_file(&path)?;
     }
-    let out_width = std::env::var("PM_TONECHECK_WIDTH")
+    let configured_width = std::env::var("PM_TONECHECK_WIDTH")
         .ok()
         .map(|value| value.parse::<u32>())
         .transpose()
-        .context("PM_TONECHECK_WIDTH must be an integer")?
+        .context("PM_TONECHECK_WIDTH must be an integer")?;
+    if let (Some(width), Some(loaded)) = (configured_width, &visual_suite) {
+        anyhow::ensure!(
+            width == loaded.suite.render_width,
+            "PM_TONECHECK_WIDTH does not match visual suite render_width"
+        );
+    }
+    let out_width = visual_suite
+        .as_ref()
+        .map(|loaded| loaded.suite.render_width)
+        .or(configured_width)
         .unwrap_or(512);
     anyhow::ensure!(
         (1..=4096).contains(&out_width),
@@ -886,6 +1007,10 @@ fn main() -> Result<()> {
         .max(1.0) as u32;
     let local_mask = ellipse_mask(out_width, out_height);
     let save_frames = std::env::var_os("PM_TONECHECK_SAVE_FRAMES").is_none_or(|value| value != "0");
+    anyhow::ensure!(
+        visual_suite.is_none() || save_frames,
+        "visual suite rendering requires PM_TONECHECK_SAVE_FRAMES=1"
+    );
     let worker = std::env::var_os("PM_HALIDE_WORKER")
         .map(PathBuf::from)
         .context("tonecheck requires PM_HALIDE_WORKER; the retired wgpu path has been deleted")?;
@@ -912,7 +1037,10 @@ fn main() -> Result<()> {
     provenance.verify_worker_process(renderer.halide_worker_pid()?)?;
     let halide_provenance = Some(provenance);
     let is_halide_export = renderer.uses_halide_export_schedule();
-    let presets = presets();
+    let presets = visual_suite
+        .as_ref()
+        .map(presets_from_visual_suite)
+        .unwrap_or_else(presets);
     anyhow::ensure!(
         HALIDE_WARMUP_COUNT > 0,
         "Halide warmed-preview qualification requires an explicit warm-up"
@@ -946,6 +1074,7 @@ fn main() -> Result<()> {
     );
 
     let mut render_latencies = Vec::with_capacity(presets.len());
+    let mut visual_frames = Vec::new();
 
     for (index, preset) in presets.into_iter().enumerate() {
         let frame = renderer.render_sample(index, &preset, out_width, out_height, &local_mask)?;
@@ -955,7 +1084,12 @@ fn main() -> Result<()> {
         let measurement = stats(&image);
         let filename = format!("{index:02}-{}.png", preset.name);
         if save_frames {
-            image.save(output_dir.join(&filename))?;
+            let path = output_dir.join(&filename);
+            image.save(&path)?;
+            set_private_file(&path)?;
+        }
+        if visual_suite.is_some() {
+            visual_frames.push((preset.name.clone(), filename.clone()));
         }
         writeln!(
             manifest,
@@ -1002,8 +1136,12 @@ fn main() -> Result<()> {
             frame.gpu_ms,
         );
     }
-    std::fs::write(output_dir.join("manifest.tsv"), manifest)?;
-    contact.save(output_dir.join("contact-sheet.png"))?;
+    let manifest_path = output_dir.join("manifest.tsv");
+    std::fs::write(&manifest_path, manifest)?;
+    set_private_file(&manifest_path)?;
+    let contact_path = output_dir.join("contact-sheet.png");
+    contact.save(&contact_path)?;
+    set_private_file(&contact_path)?;
     if let Some(provenance) = halide_provenance {
         let measured_sample_count = render_latencies.len();
         let p95 = nearest_rank_p95(render_latencies)?;
@@ -1028,6 +1166,7 @@ fn main() -> Result<()> {
         )?;
         let report_bytes = serde_json::to_vec_pretty(&report)?;
         publish_qualified_performance_report(&output_dir, &report_bytes, p95, budget)?;
+        set_private_file(&output_dir.join("performance-report.json"))?;
         if is_halide_export {
             println!("Halide warmed export diagnostic p95={p95:.3}ms warmups={warmup_count}");
         } else if let Some(budget) = budget {
@@ -1039,6 +1178,11 @@ fn main() -> Result<()> {
                 "Halide warmed preview diagnostic p95={p95:.3}ms warmups={warmup_count} (non-qualifying extent {out_width}x{out_height})"
             );
         }
+    }
+    if let Some(loaded) = &visual_suite {
+        let backend = std::env::var("PM_VISUAL_BACKEND")
+            .context("visual suite rendering requires PM_VISUAL_BACKEND")?;
+        publish_visual_render_session(&output_dir, loaded, &backend, &visual_frames)?;
     }
     println!("wrote {}", output_dir.display());
     Ok(())

@@ -1,0 +1,280 @@
+schema_version = 1
+suite = "tone-core-v1"
+input_sha256 = "f9540f40f384425ac4d8e983c21803c8210aa595ed2dc9b00792c7ac5cac1088"
+render_width = 512
+
+[golden]
+max_absolute_error = 0
+max_rmse = 0.0
+min_ssim = 1.0
+max_delta_e_p95 = 0.0
+
+[[cases]]
+id = "neutral-before"
+
+[[cases]]
+id = "brightness-minus-10"
+params = { brightness = -10.0 }
+
+[[cases]]
+id = "brightness-plus-10"
+params = { brightness = 10.0 }
+
+[[cases]]
+id = "highlights-minus-100"
+params = { highlights = -100.0 }
+
+[[cases]]
+id = "highlights-plus-100"
+params = { highlights = 100.0 }
+
+[[cases]]
+id = "shadows-minus-100"
+params = { shadows = -100.0 }
+
+[[cases]]
+id = "shadows-plus-100"
+params = { shadows = 100.0 }
+
+[[cases]]
+id = "whites-minus-100"
+params = { whites = -100.0 }
+
+[[cases]]
+id = "whites-plus-100"
+params = { whites = 100.0 }
+
+[[cases]]
+id = "blacks-minus-100"
+params = { blacks = -100.0 }
+
+[[cases]]
+id = "blacks-plus-100"
+params = { blacks = 100.0 }
+
+[[cases]]
+id = "dehaze-minus-100"
+params = { dehaze = -100.0 }
+
+[[cases]]
+id = "dehaze-plus-100"
+params = { dehaze = 100.0 }
+
+[[cases]]
+id = "texture-plus-50"
+params = { texture = 50.0 }
+
+[[cases]]
+id = "clarity-plus-50"
+params = { clarity = 50.0 }
+
+[[cases]]
+id = "local-brightness-minus-10"
+local_mask = true
+params = { ltMask = 1.0, ltSemantic = 0.0, ltBrightness = -10.0 }
+
+[[cases]]
+id = "local-brightness-plus-10"
+local_mask = true
+params = { ltMask = 1.0, ltSemantic = 0.0, ltBrightness = 10.0 }
+
+[[cases]]
+id = "neutral-after"
+golden = false
+
+[[assertions]]
+kind = "exact"
+id = "neutral-reset-exact"
+actual = "neutral-after"
+reference = "neutral-before"
+max_absolute_error = 0
+
+[[assertions]]
+kind = "mean-luma-delta"
+id = "brightness-minus-10-darkens"
+actual = "brightness-minus-10"
+reference = "neutral-before"
+max = -0.02
+
+[[assertions]]
+kind = "mean-luma-delta"
+id = "brightness-plus-10-brightens"
+actual = "brightness-plus-10"
+reference = "neutral-before"
+min = 0.02
+
+[[assertions]]
+kind = "visible-rmse"
+id = "brightness-minus-10-visible"
+actual = "brightness-minus-10"
+reference = "neutral-before"
+min = 2.0
+
+[[assertions]]
+kind = "visible-rmse"
+id = "brightness-plus-10-visible"
+actual = "brightness-plus-10"
+reference = "neutral-before"
+min = 2.0
+
+[[assertions]]
+kind = "luma-bin-delta"
+id = "highlights-minus-darkens-high-midtones"
+actual = "highlights-minus-100"
+reference = "neutral-before"
+luma_min = 0.35
+luma_max = 0.80
+max = -0.003
+
+[[assertions]]
+kind = "luma-bin-delta"
+id = "highlights-plus-brightens-high-midtones"
+actual = "highlights-plus-100"
+reference = "neutral-before"
+luma_min = 0.35
+luma_max = 0.80
+min = 0.003
+
+[[assertions]]
+kind = "luma-bin-delta"
+id = "shadows-minus-darkens-low-midtones"
+actual = "shadows-minus-100"
+reference = "neutral-before"
+luma_min = 0.04
+luma_max = 0.32
+max = -0.003
+
+[[assertions]]
+kind = "luma-bin-delta"
+id = "shadows-plus-brightens-low-midtones"
+actual = "shadows-plus-100"
+reference = "neutral-before"
+luma_min = 0.04
+luma_max = 0.32
+min = 0.003
+
+[[assertions]]
+kind = "luma-bin-delta"
+id = "whites-minus-darkens-endpoint-region"
+actual = "whites-minus-100"
+reference = "neutral-before"
+luma_min = 0.65
+luma_max = 1.0
+max = -0.001
+
+[[assertions]]
+kind = "luma-bin-delta"
+id = "whites-plus-brightens-endpoint-region"
+actual = "whites-plus-100"
+reference = "neutral-before"
+luma_min = 0.65
+luma_max = 1.0
+min = 0.001
+
+[[assertions]]
+kind = "luma-bin-delta"
+id = "blacks-minus-darkens-endpoint-region"
+actual = "blacks-minus-100"
+reference = "neutral-before"
+luma_min = 0.0
+luma_max = 0.16
+max = -0.001
+
+[[assertions]]
+kind = "luma-bin-delta"
+id = "blacks-plus-brightens-endpoint-region"
+actual = "blacks-plus-100"
+reference = "neutral-before"
+luma_min = 0.0
+luma_max = 0.16
+min = 0.001
+
+[[assertions]]
+kind = "luma-stddev-delta"
+id = "dehaze-minus-compresses-contrast"
+actual = "dehaze-minus-100"
+reference = "neutral-before"
+max = -0.003
+
+[[assertions]]
+kind = "luma-stddev-delta"
+id = "dehaze-plus-expands-contrast"
+actual = "dehaze-plus-100"
+reference = "neutral-before"
+min = 0.003
+
+[[assertions]]
+kind = "linear-chromaticity-p95"
+id = "dehaze-minus-preserves-chromaticity"
+actual = "dehaze-minus-100"
+reference = "neutral-before"
+max = 0.03
+
+[[assertions]]
+kind = "linear-chromaticity-p95"
+id = "dehaze-plus-preserves-chromaticity"
+actual = "dehaze-plus-100"
+reference = "neutral-before"
+max = 0.03
+
+[[assertions]]
+kind = "laplacian-energy-ratio"
+id = "texture-plus-increases-detail"
+actual = "texture-plus-50"
+reference = "neutral-before"
+min = 1.02
+
+[[assertions]]
+kind = "laplacian-energy-ratio"
+id = "clarity-plus-increases-local-contrast"
+actual = "clarity-plus-50"
+reference = "neutral-before"
+min = 1.005
+
+[[assertions]]
+kind = "mean-luma-delta"
+id = "local-brightness-minus-darkens-mask"
+actual = "local-brightness-minus-10"
+reference = "neutral-before"
+region = "inside-local-mask"
+max = -0.003
+
+[[assertions]]
+kind = "mean-luma-delta"
+id = "local-brightness-plus-brightens-mask"
+actual = "local-brightness-plus-10"
+reference = "neutral-before"
+region = "inside-local-mask"
+min = 0.003
+
+[[assertions]]
+kind = "visible-rmse"
+id = "local-brightness-minus-visible"
+actual = "local-brightness-minus-10"
+reference = "neutral-before"
+region = "inside-local-mask"
+min = 1.0
+
+[[assertions]]
+kind = "visible-rmse"
+id = "local-brightness-plus-visible"
+actual = "local-brightness-plus-10"
+reference = "neutral-before"
+region = "inside-local-mask"
+min = 1.0
+
+[[assertions]]
+kind = "exact"
+id = "local-brightness-minus-isolated"
+actual = "local-brightness-minus-10"
+reference = "neutral-before"
+region = "outside-local-mask"
+max_absolute_error = 0
+
+[[assertions]]
+kind = "exact"
+id = "local-brightness-plus-isolated"
+actual = "local-brightness-plus-10"
+reference = "neutral-before"
+region = "outside-local-mask"
+max_absolute_error = 0

@@ -16,6 +16,10 @@ path = "src/bin/tonecheck.rs"
 name = "halidecandidate"
 path = "src/bin/halidecandidate.rs"
 
+[[bin]]
+name = "visualcheck"
+path = "src/bin/visualcheck.rs"
+
 [build-dependencies]
 bindgen = "0.72"
 

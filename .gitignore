@@ -12,3 +12,5 @@ example-arw/
 .pi-subagents/
 .pi/
 .learnings/
+tests/visual-baselines/
+tests/visual-artifacts/

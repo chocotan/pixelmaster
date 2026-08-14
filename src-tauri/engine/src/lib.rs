@@ -14,6 +14,7 @@ pub mod halide_engine;
 pub mod halide_params;
 pub mod product_halide;
 pub mod raw;
+pub mod visual_regression;
 
 pub use backend_selection::{HalideBackend, PinnedWorkerExecutable, ResolvedHalideWorker};
 pub use halide_client::{
