@@ -4,6 +4,8 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 
 if [[ -z "${PM_HALIDE_ARCHIVE:-}" && -z "${PM_HALIDE_ROOT:-}" ]]; then
   echo "verify-halide-aot requires PM_HALIDE_ARCHIVE or PM_HALIDE_ROOT" >&2
@@ -11,11 +13,11 @@ if [[ -z "${PM_HALIDE_ARCHIVE:-}" && -z "${PM_HALIDE_ROOT:-}" ]]; then
 fi
 
 if [[ -n "${PM_HALIDE_AOT_OUTPUT:-}" ]]; then
-  work="$PM_HALIDE_AOT_OUTPUT"
+  work="$(pm_require_mutable_build_path PM_HALIDE_AOT_OUTPUT "$PM_HALIDE_AOT_OUTPUT")"
   rm -rf "$work"
-  mkdir -p "$work"
+  install -d -m 700 "$work"
 else
-  work="$(mktemp -d -t pixelmaster-halide-aot.XXXXXX)"
+  work="$(mktemp -d "$PM_BUILD_TMP/halide-aot-repro.XXXXXX")"
   trap 'rm -rf "$work"' EXIT
 fi
 

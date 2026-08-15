@@ -2,26 +2,19 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$ROOT/scripts/lib/build-root.sh"
+pm_init_build_root "$ROOT"
 unset PM_HALIDE_DEV_AOT_DIR
-EVIDENCE_DIR="${PM_HALIDE_U2_EVIDENCE_DIR:-/tmp/pixelmaster-halide-u2}"
+EVIDENCE_DIR="${PM_HALIDE_U2_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/protocol}"
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required for the final feature-on protocol gate}"
 HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required for the final feature-on protocol gate}"
 CARGO_MANIFEST="$ROOT/src-tauri/Cargo.toml"
 TARGET_DIR="$ROOT/src-tauri/target/debug"
 
 umask 077
-case "$EVIDENCE_DIR" in
-  /tmp/*) ;;
-  *) printf 'PM_HALIDE_U2_EVIDENCE_DIR must stay under /tmp\n' >&2; exit 1 ;;
-esac
-case "$AOT_BUILD_DIR" in
-  /tmp/*) ;;
-  *) printf 'PM_HALIDE_AOT_BUILD_DIR must stay under /tmp\n' >&2; exit 1 ;;
-esac
-case "$HALIDE_ROOT" in
-  /tmp/*) ;;
-  *) printf 'PM_HALIDE_ROOT must stay under /tmp\n' >&2; exit 1 ;;
-esac
+EVIDENCE_DIR="$(pm_require_mutable_build_path PM_HALIDE_U2_EVIDENCE_DIR "$EVIDENCE_DIR")"
+pm_require_build_path PM_HALIDE_AOT_BUILD_DIR "$AOT_BUILD_DIR" >/dev/null
+pm_require_build_path PM_HALIDE_ROOT "$HALIDE_ROOT" >/dev/null
 if [[ ! -d "$HALIDE_ROOT" || -L "$HALIDE_ROOT" ]]; then
   printf 'PM_HALIDE_ROOT must be a real preserved directory: %s\n' "$HALIDE_ROOT" >&2
   exit 1
@@ -55,12 +48,12 @@ rm -f \
   "$EVIDENCE_DIR/report.json" \
   "$EVIDENCE_DIR/test-inventory.txt" \
   "$EVIDENCE_DIR/worker-aot-identity.json"
-TEST_LOG="$(mktemp /tmp/pixelmaster-halide-u2-tests.XXXXXX)"
-BUILD_LOG="$(mktemp /tmp/pixelmaster-halide-u2-build.XXXXXX)"
+TEST_LOG="$(mktemp "$PM_BUILD_TMP/halide-protocol-tests.XXXXXX")"
+BUILD_LOG="$(mktemp "$PM_BUILD_TMP/halide-protocol-build.XXXXXX")"
 trap 'rm -f "$TEST_LOG" "$BUILD_LOG"' EXIT
 
 if ! cargo test --manifest-path "$CARGO_MANIFEST" \
-  -p pm-render-contract \
+  -p pm-render-contract -- --test-threads=1 \
   >"$TEST_LOG" 2>&1; then
   tail -100 "$TEST_LOG" >&2
   exit 1

@@ -861,6 +861,17 @@ mod tests {
     use pm_domain::CoverageSummary;
     use tempfile::TempDir;
 
+    fn test_temp_dir() -> TempDir {
+        let root = std::env::var_os("PM_BUILD_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        fs::create_dir_all(&root).expect("create repository-test temp root");
+        tempfile::Builder::new()
+            .prefix("pm-region-repository-")
+            .tempdir_in(root)
+            .expect("create repository-test temp directory")
+    }
+
     fn revisions() -> SourceFingerprintRevisions<'static> {
         SourceFingerprintRevisions {
             decoder_revision: pm_engine::SOURCE_DECODER_REVISION,
@@ -955,7 +966,7 @@ mod tests {
 
     #[test]
     fn fingerprint_misses_equal_length_replacement_and_hits_after_move() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let original_path = temp.path().join("original.jpg");
         let moved_path = temp.path().join("moved.jpg");
         fs::write(&original_path, b"same-length-A").unwrap();
@@ -982,7 +993,7 @@ mod tests {
 
     #[test]
     fn immutable_source_snapshot_keeps_fingerprint_and_decode_bytes_together() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let source_path = temp.path().join("source.jpg");
         fs::write(&source_path, b"source-version-A").unwrap();
         let snapshot = snapshot_source(&source_path, revisions()).unwrap();
@@ -999,7 +1010,7 @@ mod tests {
 
     #[test]
     fn global_repository_uses_only_the_fixed_home_cache_root() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::open_global(temp.path()).unwrap();
         assert_eq!(
             repository.root(),
@@ -1012,7 +1023,7 @@ mod tests {
 
     #[test]
     fn commit_and_load_roundtrip_preserves_ready_zero_empty_context_and_graph() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1067,7 +1078,7 @@ mod tests {
 
     #[test]
     fn manifest_v3_roundtrip_preserves_source_extent_separate_from_proxy() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1107,7 +1118,7 @@ mod tests {
 
     #[test]
     fn hierarchical_local_tone_bank_roundtrips_independently_of_beauty_rgba() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1161,7 +1172,7 @@ mod tests {
 
     #[test]
     fn pre_v3_manifest_without_local_tone_is_a_safe_miss() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1192,7 +1203,7 @@ mod tests {
 
     #[test]
     fn pre_v2_manifest_without_source_extent_is_a_safe_miss() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1224,7 +1235,7 @@ mod tests {
 
     #[test]
     fn project_reopen_hydrates_the_single_runtime_store_without_rederiving_graph() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let root = temp.path().join("cache");
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1266,7 +1277,7 @@ mod tests {
 
     #[test]
     fn changing_only_face_dependency_keeps_body_and_geometry_hydratable() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1321,7 +1332,7 @@ mod tests {
 
     #[test]
     fn geometry_dependency_change_hides_only_ai_context() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1374,7 +1385,7 @@ mod tests {
 
     #[test]
     fn failed_state_remains_retryable_instead_of_becoming_empty() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1410,7 +1421,7 @@ mod tests {
 
     impl CorruptionFixture {
         fn new() -> Self {
-            let temp = TempDir::new().unwrap();
+            let temp = test_temp_dir();
             let repository = RegionRepository::new(temp.path().join("cache"));
             let source = fingerprint(&temp);
             let dependencies = dependencies();
@@ -1490,7 +1501,7 @@ mod tests {
 
     #[test]
     fn failure_before_manifest_keeps_previous_snapshot_reachable() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1530,7 +1541,7 @@ mod tests {
 
     #[test]
     fn identical_face_and_body_rgba_share_one_content_addressed_blob() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1562,7 +1573,7 @@ mod tests {
 
     #[test]
     fn repository_rejects_graph_context_identity_mismatch_on_commit_and_load() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();
@@ -1623,7 +1634,7 @@ mod tests {
 
     #[test]
     fn invalid_runtime_masks_are_rejected_before_manifest_publication() {
-        let temp = TempDir::new().unwrap();
+        let temp = test_temp_dir();
         let repository = RegionRepository::new(temp.path().join("cache"));
         let source = fingerprint(&temp);
         let dependencies = dependencies();

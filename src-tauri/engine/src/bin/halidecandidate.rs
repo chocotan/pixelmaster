@@ -67,13 +67,23 @@ fn main() {
     }
 }
 
+fn default_candidate_report() -> PathBuf {
+    let build_root = std::env::var_os("PM_BUILD_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("build")
+        });
+    build_root.join("evidence/halide-u1/candidate-report.json")
+}
+
 fn run() -> Result<()> {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let worker = PathBuf::from(required_option(&arguments, "--worker")?);
-    let output = PathBuf::from(
-        option(&arguments, "--output")?
-            .unwrap_or("/tmp/pixelmaster-halide-u1/candidate-report.json"),
-    );
+    let output = option(&arguments, "--output")?
+        .map(PathBuf::from)
+        .unwrap_or_else(default_candidate_report);
     let quick = arguments.iter().any(|argument| argument == "--quick");
     if !worker.is_file() {
         bail!("worker binary is missing: {}", worker.display());
@@ -135,7 +145,10 @@ fn run() -> Result<()> {
         qualify_sony_corpus(
             &worker,
             &corpus,
-            output.parent().unwrap_or(Path::new("/tmp")),
+            output
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
         )?
     };
 

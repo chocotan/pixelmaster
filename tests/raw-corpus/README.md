@@ -10,14 +10,14 @@ pnpm test:example-raw
 
 # Full render-release gate: copies the sample into a temporary manifested corpus,
 # runs frontend/workspace/release GPU/custom-protocol checks, then emits the
-# complete 24-preset visual sweep under /tmp/pixelmaster-tonecheck.
+# complete 24-preset visual sweep under build/tonecheck.
 pnpm verify:example-raw
 
 # Rebuild only the visual sweep after engine/shader changes.
 pnpm test:tone-sweep
 ```
 
-`PM_EXAMPLE_RAW=/absolute/path/to/compatible/DSC08947.ARW` can override the default location, but the bytes must match the checked-in SHA-256. `PM_TONECHECK_OUTPUT=/absolute/output` overrides the full script's visual-sweep output directory. The full script uses a real copy rather than a symlink because the strict corpus test rejects paths that canonicalize outside the corpus root.
+`PM_EXAMPLE_RAW=/absolute/path/to/compatible/DSC08947.ARW` can override the default location, but the bytes must match the checked-in SHA-256. `PM_TONECHECK_OUTPUT="$PWD/build/<name>"` can choose another private output below `PM_BUILD_ROOT`; paths outside the repository build root are rejected. The full script uses a real copy rather than a symlink because the strict corpus test rejects paths that canonicalize outside the corpus root.
 
 ## External corpus
 

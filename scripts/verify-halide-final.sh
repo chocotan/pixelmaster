@@ -6,27 +6,34 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required}"
-RELEASE_DIR="${PM_HALIDE_U8_EVIDENCE_DIR:-/tmp/pixelmaster-u8-release-gate}"
-SONY_DIR="${PM_HALIDE_U8_SONY_EVIDENCE_DIR:-/tmp/pixelmaster-u8-sony-matrix}"
-LONG_DIR="${PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR:-/tmp/pixelmaster-u8-long-session}"
-UI_INITIAL_DIR="${PM_HALIDE_U8_UI_INITIAL_EVIDENCE_DIR:-/tmp/pixelmaster-u8-ui-initial-source-recovery}"
-UI_EXISTING_DIR="${PM_HALIDE_U8_UI_EXISTING_EVIDENCE_DIR:-/tmp/pixelmaster-u8-ui-renderer-lifecycle}"
-PROTOCOL_DIR="${PM_HALIDE_U2_EVIDENCE_DIR:-/tmp/pixelmaster-u8-final-protocol}"
-REVIEW_FILE="${PM_HALIDE_U8_FINAL_REVIEW:-/tmp/pixelmaster-u8-ui-selection-lock-followup-review.md}"
-OUTPUT_DIR="${PM_HALIDE_U8_FINAL_EVIDENCE_DIR:-/tmp/pixelmaster-u8-final}"
+RELEASE_DIR="${PM_HALIDE_U8_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/release-gate}"
+SONY_DIR="${PM_HALIDE_U8_SONY_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/sony-matrix}"
+LONG_DIR="${PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/long-session}"
+UI_INITIAL_DIR="${PM_HALIDE_U8_UI_INITIAL_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/ui-initial-source}"
+UI_EXISTING_DIR="${PM_HALIDE_U8_UI_EXISTING_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/ui-lifecycle}"
+PROTOCOL_DIR="${PM_HALIDE_U2_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/final-protocol}"
+REVIEW_FILE="${PM_HALIDE_U8_FINAL_REVIEW:-$PM_BUILD_ROOT/evidence/final-review.md}"
+OUTPUT_DIR="${PM_HALIDE_U8_FINAL_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/final}"
 
 fail() {
   printf 'FAIL: %s\n' "$*" >&2
   exit 1
 }
 
-canonical_tmp_dir() {
+canonical_build_dir() {
   local name="$1" value="$2" resolved
-  resolved="$(realpath -m "$value")"
-  case "$resolved" in /tmp/*) ;; *) fail "$name must resolve under /tmp" ;; esac
-  [[ ! -L "$value" ]] || fail "$name must not be a symlink"
+  resolved="$(pm_require_build_path "$name" "$value")" || fail "$name must resolve below PM_BUILD_ROOT"
+  printf '%s\n' "$resolved"
+}
+
+canonical_mutable_build_dir() {
+  local name="$1" value="$2" resolved
+  resolved="$(pm_require_mutable_build_path "$name" "$value")" \
+    || fail "$name must resolve to mutable storage below PM_BUILD_ROOT"
   printf '%s\n' "$resolved"
 }
 
@@ -56,16 +63,16 @@ require_private_modes() {
   fi
 }
 
-AOT_BUILD_DIR="$(canonical_tmp_dir PM_HALIDE_AOT_BUILD_DIR "$AOT_BUILD_DIR")"
-RELEASE_DIR="$(canonical_tmp_dir PM_HALIDE_U8_EVIDENCE_DIR "$RELEASE_DIR")"
-SONY_DIR="$(canonical_tmp_dir PM_HALIDE_U8_SONY_EVIDENCE_DIR "$SONY_DIR")"
-LONG_DIR="$(canonical_tmp_dir PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR "$LONG_DIR")"
-UI_INITIAL_DIR="$(canonical_tmp_dir PM_HALIDE_U8_UI_INITIAL_EVIDENCE_DIR "$UI_INITIAL_DIR")"
-UI_EXISTING_DIR="$(canonical_tmp_dir PM_HALIDE_U8_UI_EXISTING_EVIDENCE_DIR "$UI_EXISTING_DIR")"
-PROTOCOL_DIR="$(canonical_tmp_dir PM_HALIDE_U2_EVIDENCE_DIR "$PROTOCOL_DIR")"
-OUTPUT_DIR="$(canonical_tmp_dir PM_HALIDE_U8_FINAL_EVIDENCE_DIR "$OUTPUT_DIR")"
-REVIEW_FILE="$(realpath -m "$REVIEW_FILE")"
-case "$REVIEW_FILE" in /tmp/*) ;; *) fail "PM_HALIDE_U8_FINAL_REVIEW must resolve under /tmp" ;; esac
+AOT_BUILD_DIR="$(canonical_build_dir PM_HALIDE_AOT_BUILD_DIR "$AOT_BUILD_DIR")"
+RELEASE_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_EVIDENCE_DIR "$RELEASE_DIR")"
+SONY_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_SONY_EVIDENCE_DIR "$SONY_DIR")"
+LONG_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR "$LONG_DIR")"
+UI_INITIAL_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_UI_INITIAL_EVIDENCE_DIR "$UI_INITIAL_DIR")"
+UI_EXISTING_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_UI_EXISTING_EVIDENCE_DIR "$UI_EXISTING_DIR")"
+PROTOCOL_DIR="$(canonical_mutable_build_dir PM_HALIDE_U2_EVIDENCE_DIR "$PROTOCOL_DIR")"
+OUTPUT_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_FINAL_EVIDENCE_DIR "$OUTPUT_DIR")"
+REVIEW_FILE="$(pm_require_mutable_build_path PM_HALIDE_U8_FINAL_REVIEW "$REVIEW_FILE")" \
+  || fail "PM_HALIDE_U8_FINAL_REVIEW must resolve to mutable storage below PM_BUILD_ROOT"
 
 for dir in "$RELEASE_DIR" "$SONY_DIR" "$LONG_DIR" "$UI_INITIAL_DIR" "$UI_EXISTING_DIR" "$PROTOCOL_DIR"; do
   require_private_modes "$dir"
@@ -178,7 +185,7 @@ for line in bundle_launch=PASS environment_worker_override=unset \
   application_window=PASS; do
   require_line "$RELEASE_DIR/bundle-launch-attestation.txt" "$line"
 done
-bundle_check_root="$(mktemp -d /tmp/pixelmaster-u8-final-bundle.XXXXXX)"
+bundle_check_root="$(mktemp -d "$PM_BUILD_TMP/u8-final-bundle.XXXXXX")"
 trap 'rm -rf "$bundle_check_root"' EXIT
 dpkg-deb --extract "$RELEASE_DIR/pixelmaster.deb" "$bundle_check_root"
 printf '%s\n' \
@@ -348,7 +355,7 @@ if [[ -n "$(git branch -r --contains "$head_commit")" ]]; then
 fi
 
 shopt -s nullglob
-projects=(/tmp/*.pmp /tmp/*/*.pmp)
+projects=("$PM_BUILD_TMP"/*.pmp "$PM_BUILD_TMP"/*/*.pmp /tmp/*.pmp /tmp/*/*.pmp)
 ((${#projects[@]} == 0)) || fail "temporary .pmp projects remain"
 for proc in /proc/[0-9]*; do
   exe="$(readlink "$proc/exe" 2>/dev/null || true)"

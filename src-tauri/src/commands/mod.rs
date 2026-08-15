@@ -19,6 +19,18 @@ use crate::{
     AppState, EngineSourceIdentity, RuntimeInpaintAsset, RuntimeInpaintAssets, RuntimeMasks,
 };
 
+#[cfg(test)]
+fn test_temp_dir(prefix: &str) -> tempfile::TempDir {
+    let root = std::env::var_os("PM_BUILD_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&root).expect("create app-test temp root");
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(root)
+        .expect("create app-test temp directory")
+}
+
 pub type RenderRequest = pm_engine::AdjustParams;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -828,6 +840,21 @@ fn get_landmark(state: &AnalysisResources) -> Option<Arc<Mutex<pm_ai::landmark::
     guard.clone()
 }
 
+fn ai_debug_output_path(file_name: &str) -> Option<PathBuf> {
+    let directory = std::env::var_os("PM_AI_DEBUG_OUTPUT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("PM_BUILD_ROOT").map(|root| PathBuf::from(root).join("debug/ai"))
+        })
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("build/debug/ai")
+        });
+    std::fs::create_dir_all(&directory).ok()?;
+    Some(directory.join(file_name))
+}
+
 /// Analyze one immutable per-photo proxy. This function never reads or mutates the shared Engine.
 fn analyze_photo(
     state: &AnalysisResources,
@@ -880,13 +907,9 @@ fn analyze_photo(
             face.skin_tone = estimate_skin_tone(&img, mask, &face.bbox);
         }
         if std::env::var("PM_AI_DEBUG").is_ok() {
-            let _ = image::save_buffer(
-                "/tmp/pm_mask.png",
-                mask,
-                aw,
-                ah,
-                image::ExtendedColorType::Rgba8,
-            );
+            if let Some(path) = ai_debug_output_path("pm_mask.png") {
+                let _ = image::save_buffer(path, mask, aw, ah, image::ExtendedColorType::Rgba8);
+            }
         }
     }
     // SCHP generates five semantic fields, then one pose-ownership field splits
@@ -899,20 +922,18 @@ fn analyze_photo(
                 .chunks_exact(pm_ai::body_parser::LOCAL_TONE_SEMANTICS)
                 .map(|pixel| pixel[pm_ai::body_parser::LocalToneSemantic::AllSkin as usize])
                 .collect::<Vec<_>>();
-            let _ = image::save_buffer(
-                "/tmp/pm_body_mask.png",
-                &all_skin,
-                aw,
-                ah,
-                image::ExtendedColorType::L8,
-            );
-            let _ = image::save_buffer(
-                "/tmp/pm_body_instances.png",
-                &instances.rgba,
-                aw,
-                ah,
-                image::ExtendedColorType::Rgba8,
-            );
+            if let Some(path) = ai_debug_output_path("pm_body_mask.png") {
+                let _ = image::save_buffer(path, &all_skin, aw, ah, image::ExtendedColorType::L8);
+            }
+            if let Some(path) = ai_debug_output_path("pm_body_instances.png") {
+                let _ = image::save_buffer(
+                    path,
+                    &instances.rgba,
+                    aw,
+                    ah,
+                    image::ExtendedColorType::Rgba8,
+                );
+            }
         }
         instances
     });
@@ -3185,8 +3206,8 @@ struct ProjectFile {
 #[cfg(test)]
 mod project_file_tests {
     use super::{
-        atomic_write_project, project_photo_curves, sync_save_snapshot, validate_project_version,
-        ProjectFile, ProjectPhoto,
+        atomic_write_project, project_photo_curves, sync_save_snapshot, test_temp_dir,
+        validate_project_version, ProjectFile, ProjectPhoto,
     };
 
     fn linear() -> Vec<(f32, f32)> {
@@ -3284,7 +3305,7 @@ mod project_file_tests {
 
     #[test]
     fn atomic_project_write_replaces_only_complete_payloads() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = test_temp_dir("pm-project-write-");
         let path = directory.path().join("project.pmp");
         atomic_write_project(&path, br#"{"version":1}"#).unwrap();
         atomic_write_project(&path, br#"{"version":2,"photos":[]}"#).unwrap();
@@ -4572,10 +4593,11 @@ mod analysis_contract_tests {
 
     #[test]
     fn relative_library_identity_does_not_split_runtime_store_key() {
+        let directory = test_temp_dir("pm-relative-root-");
         let file = tempfile::Builder::new()
             .prefix("pm-relative-")
             .suffix(".jpg")
-            .tempfile_in(".")
+            .tempfile_in(directory.path())
             .unwrap();
         let name = file.path().file_name().unwrap().to_string_lossy();
         let original = format!("./{name}");

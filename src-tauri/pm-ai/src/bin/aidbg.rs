@@ -1,10 +1,27 @@
 //! Debug: decode a photo, run SCRFD on a downscaled mip, print faces,
-//! draw boxes to /tmp/ai_debug.png.
+//! draw boxes under `build/debug/ai` (or `PM_AI_DEBUG_OUTPUT_DIR`).
 //! Usage: cargo run -p pm-ai --release --bin aidbg -- <model.onnx> <image>
 
 use anyhow::Result;
+use std::path::PathBuf;
+
+fn debug_output_dir() -> Result<PathBuf> {
+    let directory = std::env::var_os("PM_AI_DEBUG_OUTPUT_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("PM_BUILD_ROOT").map(|root| PathBuf::from(root).join("debug/ai"))
+        })
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("build/debug/ai")
+        });
+    std::fs::create_dir_all(&directory)?;
+    Ok(directory)
+}
 
 fn main() -> Result<()> {
+    let output_dir = debug_output_dir()?;
     let model = std::env::args().nth(1).expect("model path");
     let image = std::env::args().nth(2).expect("image path");
     let lmk_model = std::env::args().nth(3);
@@ -30,8 +47,14 @@ fn main() -> Result<()> {
         );
         if let Some(f) = faces.first() {
             let j = serde_json::to_string(&f.landmarks).unwrap();
-            std::fs::write("/tmp/landmarks.json", j).unwrap();
-            println!("landmarks json: /tmp/landmarks.json (img {}x{})", aw, ah);
+            let landmarks_path = output_dir.join("landmarks.json");
+            std::fs::write(&landmarks_path, j).unwrap();
+            println!(
+                "landmarks json: {} (img {}x{})",
+                landmarks_path.display(),
+                aw,
+                ah
+            );
         }
     }
     let ms = t0.elapsed().as_millis();
@@ -95,7 +118,8 @@ fn main() -> Result<()> {
             }
         }
     }
-    vis.save("/tmp/ai_debug.png")?;
-    println!("annotated: /tmp/ai_debug.png");
+    let annotated_path = output_dir.join("ai_debug.png");
+    vis.save(&annotated_path)?;
+    println!("annotated: {}", annotated_path.display());
     Ok(())
 }

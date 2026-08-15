@@ -863,6 +863,14 @@ fn validate_artifact_bytes(
 mod tests {
     use super::*;
 
+    fn test_temp_root() -> PathBuf {
+        let root = std::env::var_os("PM_BUILD_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&root).expect("create provenance-test temp root");
+        root
+    }
+
     fn complete_build_identity(
         source: &CurrentSourceIdentity,
         upstream_source_tree_verified: bool,
@@ -1140,7 +1148,7 @@ mod tests {
 
     #[test]
     fn atomic_aot_directory_substitution_is_rejected() {
-        let root = std::env::temp_dir().join(format!(
+        let root = test_temp_root().join(format!(
             "pixelmaster-tonecheck-provenance-aot-directory-{}",
             std::process::id()
         ));
@@ -1217,7 +1225,7 @@ mod tests {
     fn failed_aot_identity_does_not_echo_worker_controlled_stderr() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = std::env::temp_dir().join(format!(
+        let root = test_temp_root().join(format!(
             "pixelmaster-tonecheck-aot-stderr-{}",
             std::process::id()
         ));
@@ -1240,7 +1248,7 @@ mod tests {
 
     #[test]
     fn executable_fd_survives_atomic_path_replacement() {
-        let root = std::env::temp_dir().join(format!(
+        let root = test_temp_root().join(format!(
             "pixelmaster-tonecheck-provenance-executable-{}",
             std::process::id()
         ));
@@ -1270,7 +1278,7 @@ mod tests {
 
     #[test]
     fn executable_snapshot_survives_in_place_source_mutation() {
-        let root = std::env::temp_dir().join(format!(
+        let root = test_temp_root().join(format!(
             "pixelmaster-tonecheck-provenance-executable-in-place-{}",
             std::process::id()
         ));
@@ -1312,7 +1320,7 @@ mod tests {
 
     #[test]
     fn private_input_snapshot_is_sealed_and_path_independent() {
-        let root = std::env::temp_dir().join(format!(
+        let root = test_temp_root().join(format!(
             "pixelmaster-tonecheck-provenance-input-{}",
             std::process::id()
         ));
@@ -1336,7 +1344,7 @@ mod tests {
 
     #[test]
     fn substituted_object_device_code_or_linked_archive_is_rejected() {
-        let root = std::env::temp_dir().join(format!(
+        let root = test_temp_root().join(format!(
             "pixelmaster-tonecheck-provenance-artifacts-{}",
             std::process::id()
         ));

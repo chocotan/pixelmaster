@@ -2,9 +2,11 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 manifest="$repo_root/src-tauri/pm-halide-worker/halide/aot-manifest.toml"
 source_dir="$repo_root/src-tauri/pm-halide-worker/halide"
-out_dir="/tmp/pixelmaster-halide-u1"
+out_dir="$PM_BUILD_ROOT/authorities/halide-u1"
 verify_inputs_only=false
 
 while (( $# > 0 )); do
@@ -23,6 +25,7 @@ while (( $# > 0 )); do
       ;;
   esac
 done
+out_dir="$(pm_require_mutable_project_path PM_HALIDE_U1_OUTPUT "$out_dir")"
 
 if [[ -n "${PM_HALIDE_ARCHIVE:-}" && -n "${PM_HALIDE_ROOT:-}" ]]; then
   echo "set exactly one of PM_HALIDE_ARCHIVE or PM_HALIDE_ROOT" >&2

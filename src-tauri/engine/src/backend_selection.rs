@@ -504,7 +504,11 @@ mod tests {
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
     fn temp_root() -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
+        let base = std::env::var_os("PM_BUILD_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join(format!(
             "pixelmaster-backend-selection-{}-{}",
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)

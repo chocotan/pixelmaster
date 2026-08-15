@@ -23,9 +23,10 @@
 
 ```bash
 pnpm install
-export PM_HALIDE_ROOT=/tmp/pixelmaster-halide-u3/toolchain/Halide-21.0.0-x86-64-linux
-scripts/build-halide-dev-worker.sh --out /tmp/pixelmaster-halide-dev-cuda
-PM_HALIDE_WORKER=/tmp/pixelmaster-halide-dev-cuda/pm-halide-worker-cuda-dev \
+export PM_BUILD_ROOT="$PWD/build"
+export PM_HALIDE_ROOT="$PM_BUILD_ROOT/qualified-v13/toolchain/Halide-21.0.0-x86-64-linux"
+scripts/build-halide-dev-worker.sh --out "$PM_BUILD_ROOT/dev/halide-cuda"
+PM_HALIDE_WORKER="$PM_BUILD_ROOT/dev/halide-cuda/pm-halide-worker-cuda-dev" \
   pnpm tauri dev
 ```
 
@@ -37,9 +38,9 @@ PM_HALIDE_WORKER=/tmp/pixelmaster-halide-dev-cuda/pm-halide-worker-cuda-dev \
 
 ```bash
 pnpm build
-PM_HALIDE_ROOT=/tmp/pixelmaster-halide-u3/toolchain/Halide-21.0.0-x86-64-linux \
-PM_HALIDE_AOT_BUILD_DIR=/tmp/pixelmaster-halide-cuda-authority \
-PM_HALIDE_U8_EVIDENCE_DIR=/tmp/pixelmaster-halide-release \
+PM_HALIDE_ROOT="$PWD/build/qualified-v13/toolchain/Halide-21.0.0-x86-64-linux" \
+PM_HALIDE_AOT_BUILD_DIR="$PWD/build/qualified-v13/authorities/cuda" \
+PM_HALIDE_U8_EVIDENCE_DIR="$PWD/build/evidence/release" \
 scripts/verify-halide-release.sh
 ```
 

@@ -18,6 +18,15 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(feature = "halide-aot")]
+fn test_temp_root() -> std::path::PathBuf {
+    let root = std::env::var_os("PM_BUILD_TMP")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&root).expect("create worker-test temp root");
+    root
+}
+
+#[cfg(feature = "halide-aot")]
 fn publish_test_wrapper(path: &std::path::Path, body: &str) {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -3322,7 +3331,7 @@ fn engine_pm_ai_worker_transaction_is_callable_end_to_end() {
 #[test]
 fn explicit_retry_publishes_initial_source_metadata_contract() {
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
-    let temp = std::env::temp_dir();
+    let temp = test_temp_root();
     // Unique path plus write-then-rename avoids ETXTBSY under parallel test invocations.
     let token = format!(
         "{}-{}",
@@ -3425,7 +3434,7 @@ fn explicit_retry_publishes_initial_source_metadata_contract() {
 #[test]
 fn mapping_history_exhaustion_restarts_durable_state_without_spending_fault_recovery() {
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
-    let wrapper = std::env::temp_dir().join(format!(
+    let wrapper = test_temp_root().join(format!(
         "pm-worker-mapping-capacity-{}.sh",
         std::process::id()
     ));
@@ -3541,7 +3550,7 @@ fn mapping_history_exhaustion_restarts_durable_state_without_spending_fault_reco
 #[test]
 fn retryable_renderer_failure_restarts_once_and_replays_inpaint_sidecar() {
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
-    let temp = std::env::temp_dir();
+    let temp = test_temp_root();
     let wrapper = temp.join(format!(
         "pm-worker-render-failure-once-{}.sh",
         std::process::id()
@@ -3636,7 +3645,7 @@ fn retryable_renderer_failure_restarts_once_and_replays_inpaint_sidecar() {
 #[test]
 fn preview_recovery_does_not_renew_the_absolute_deadline() {
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
-    let temp = std::env::temp_dir();
+    let temp = test_temp_root();
     let wrapper = temp.join(format!(
         "pm-worker-preview-deadline-{}.sh",
         std::process::id()
@@ -3697,7 +3706,7 @@ fn preview_recovery_does_not_renew_the_absolute_deadline() {
 #[test]
 fn repeated_retryable_renderer_failure_becomes_unavailable() {
     let worker = env!("CARGO_BIN_EXE_pm-halide-worker");
-    let temp = std::env::temp_dir();
+    let temp = test_temp_root();
     let token = format!(
         "{}-{}",
         std::process::id(),

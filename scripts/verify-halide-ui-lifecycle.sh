@@ -4,7 +4,10 @@ umask 077
 repo="${PM_U8_UI_REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 display="${PM_U8_UI_DISPLAY:-:0}"
 cd "$repo"
-root=${PM_U8_UI_EVIDENCE_DIR:-/tmp/pixelmaster-u8-ui-renderer-lifecycle}
+source "$repo/scripts/lib/build-root.sh"
+pm_init_build_root "$repo"
+root=${PM_U8_UI_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/ui-lifecycle}
+root="$(pm_require_mutable_build_path PM_U8_UI_EVIDENCE_DIR "$root")"
 project_name="pm-u8-ui-gate-$$"
 project_path="$HOME/PixelMaster/${project_name}.pmp"
 rm -rf "$root"

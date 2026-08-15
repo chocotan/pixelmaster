@@ -5,6 +5,8 @@ umask 077
 unset PM_HALIDE_DEV_AOT_DIR
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 out_dir=''
 cuda_authority=''
 while (($#)); do
@@ -16,11 +18,16 @@ while (($#)); do
 done
 [[ -n "$out_dir" ]] || { printf '%s\n' '--out is required' >&2; exit 2; }
 [[ -n "${PM_HALIDE_ROOT:-}" ]] || { printf 'PM_HALIDE_ROOT is required\n' >&2; exit 2; }
+out_dir="$(pm_require_mutable_build_path PM_HALIDE_BACKEND_OUTPUT "$out_dir")"
+pm_require_build_path PM_HALIDE_ROOT "$PM_HALIDE_ROOT" >/dev/null
+if [[ -n "$cuda_authority" ]]; then
+  cuda_authority="$(pm_require_build_path PM_HALIDE_AOT_BUILD_DIR "$cuda_authority")"
+fi
 
 rm -rf "$out_dir"
 install -d -m 700 "$out_dir"
 out_dir="$(realpath -e "$out_dir")"
-build_root="$(mktemp -d /tmp/pixelmaster-halide-backend-build.XXXXXX)"
+build_root="$(mktemp -d "$PM_BUILD_TMP/halide-backend-build.XXXXXX")"
 cleanup_build_root() { rm -rf "$build_root"; }
 trap cleanup_build_root EXIT
 

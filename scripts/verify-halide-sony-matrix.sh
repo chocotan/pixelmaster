@@ -6,30 +6,25 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 
 HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required}"
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required}"
 RAW_CORPUS="${PM_RAW_CORPUS:?PM_RAW_CORPUS is required (directory of private Sony ARW files)}"
 WORKER="${PM_HALIDE_WORKER:-$repo_root/src-tauri/target/release/pm-halide-worker}"
 TONECHECK="${PM_TONECHECK_BIN:-$repo_root/src-tauri/target/release/tonecheck}"
-EVIDENCE_DIR="${PM_HALIDE_U8_SONY_EVIDENCE_DIR:-/tmp/pixelmaster-u8-sony-matrix}"
+EVIDENCE_DIR="${PM_HALIDE_U8_SONY_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/sony-matrix}"
 QUAL_RAW="${PM_HALIDE_U8_QUAL_RAW:-}"
 
-case "$HALIDE_ROOT" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_ROOT must stay under /tmp\n' >&2
-  exit 1
-  ;;
-esac
-case "$AOT_BUILD_DIR" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_AOT_BUILD_DIR must stay under /tmp\n' >&2
-  exit 1
-  ;;
-esac
-case "$EVIDENCE_DIR" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_U8_SONY_EVIDENCE_DIR must stay under /tmp\n' >&2
-  exit 1
-  ;;
-esac
+for entry in \
+  "PM_HALIDE_ROOT:$HALIDE_ROOT" \
+  "PM_HALIDE_AOT_BUILD_DIR:$AOT_BUILD_DIR" \
+  "PM_HALIDE_U8_SONY_EVIDENCE_DIR:$EVIDENCE_DIR"; do
+  name="${entry%%:*}"
+  value="${entry#*:}"
+  pm_require_build_path "$name" "$value" >/dev/null
+done
 
 if [[ ! -d "$RAW_CORPUS" ]]; then
   printf 'PM_RAW_CORPUS is not a directory: %s\n' "$RAW_CORPUS" >&2
@@ -52,12 +47,7 @@ if [[ -L "$EVIDENCE_DIR" ]]; then
   printf 'refusing symlinked evidence directory: %s\n' "$EVIDENCE_DIR" >&2
   exit 1
 fi
-EVIDENCE_DIR="$(realpath -m "$EVIDENCE_DIR")"
-case "$EVIDENCE_DIR" in /tmp/?*) ;; *)
-  printf 'PM_HALIDE_U8_SONY_EVIDENCE_DIR must resolve below /tmp\n' >&2
-  exit 1
-  ;;
-esac
+EVIDENCE_DIR="$(pm_require_mutable_build_path PM_HALIDE_U8_SONY_EVIDENCE_DIR "$EVIDENCE_DIR")"
 
 if [[ -L "$EVIDENCE_DIR" ]]; then
   printf 'refusing symlinked evidence directory: %s\n' "$EVIDENCE_DIR" >&2

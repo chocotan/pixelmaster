@@ -4,6 +4,8 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 unset PM_HALIDE_DEV_AOT_DIR
 
 if [[ -z "${PM_HALIDE_ARCHIVE:-}" && -z "${PM_HALIDE_ROOT:-}" ]]; then
@@ -15,10 +17,11 @@ if [[ -z "${PM_RAW_CORPUS:-}" || ! -d "$PM_RAW_CORPUS" ]]; then
   exit 2
 fi
 
-output_dir="${PM_HALIDE_U1_OUTPUT:-/tmp/pixelmaster-halide-u1}"
+output_dir="${PM_HALIDE_U1_OUTPUT:-$PM_BUILD_ROOT/evidence/halide-u1}"
+output_dir="$(pm_require_mutable_build_path PM_HALIDE_U1_OUTPUT "$output_dir")"
 rm -rf "$output_dir"
 mkdir -m 700 -p "$output_dir"
-preflight_dir="$(mktemp -d -t pixelmaster-halide-preflight.XXXXXX)"
+preflight_dir="$(mktemp -d "$PM_BUILD_TMP/halide-preflight.XXXXXX")"
 cleanup() {
   rm -rf "$preflight_dir"
   find "$output_dir" -type f -name '*.rgbf32' -delete 2>/dev/null || true

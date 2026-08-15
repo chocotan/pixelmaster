@@ -4,6 +4,8 @@ set -euo pipefail
 umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 source_dir="$repo_root/src-tauri/pm-halide-worker/halide"
 authority="$source_dir/portable-aot-manifest.toml"
 out_dir=''
@@ -16,6 +18,7 @@ while (($#)); do
   esac
 done
 [[ -n "$out_dir" ]] || { printf '%s\n' '--out is required' >&2; exit 2; }
+out_dir="$(pm_require_mutable_project_path PM_HALIDE_PORTABLE_OUTPUT "$out_dir")"
 case "$backend" in
   cpu) target=host ;;
   opencl) target=host-opencl-cl_half ;;
@@ -30,7 +33,7 @@ halide_root="$(realpath -e "$PM_HALIDE_ROOT")"
 
 [[ -f "$authority" && ! -L "$authority" ]] || { printf 'portable AOT authority is missing\n' >&2; exit 2; }
 
-input_verify_dir="$(mktemp -d /tmp/pixelmaster-halide-input-verify.XXXXXX)"
+input_verify_dir="$(mktemp -d "$PM_BUILD_TMP/halide-input-verify.XXXXXX")"
 cleanup_input_verify() { rm -rf "$input_verify_dir"; }
 trap cleanup_input_verify EXIT
 PM_HALIDE_ROOT="$halide_root" "$repo_root/scripts/build-halide-pipeline.sh" \

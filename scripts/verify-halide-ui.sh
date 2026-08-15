@@ -6,19 +6,33 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 unset PM_HALIDE_DEV_AOT_DIR
 
 HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required}"
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required}"
 DISPLAY_VALUE="${PM_U8_UI_DISPLAY:-:0}"
-BUILD_EVIDENCE="${PM_HALIDE_U8_UI_BUILD_EVIDENCE_DIR:-/tmp/pixelmaster-u8-ui-build}"
-INITIAL_EVIDENCE="${PM_HALIDE_U8_UI_INITIAL_EVIDENCE_DIR:-/tmp/pixelmaster-u8-ui-initial-source-recovery}"
-EXISTING_EVIDENCE="${PM_HALIDE_U8_UI_EXISTING_EVIDENCE_DIR:-/tmp/pixelmaster-u8-ui-renderer-lifecycle}"
+BUILD_EVIDENCE="${PM_HALIDE_U8_UI_BUILD_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/ui-build}"
+INITIAL_EVIDENCE="${PM_HALIDE_U8_UI_INITIAL_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/ui-initial-source}"
+EXISTING_EVIDENCE="${PM_HALIDE_U8_UI_EXISTING_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/ui-lifecycle}"
 
-for value in "$HALIDE_ROOT" "$AOT_BUILD_DIR" "$BUILD_EVIDENCE" "$INITIAL_EVIDENCE" "$EXISTING_EVIDENCE"; do
-  resolved="$(realpath -m "$value")"
-  case "$resolved" in /tmp/*) ;; *) printf 'U8 UI paths must resolve under /tmp: %s\n' "$value" >&2; exit 1 ;; esac
-  [[ ! -L "$value" ]] || { printf 'refusing symlinked U8 UI path: %s\n' "$value" >&2; exit 1; }
+for entry in \
+  "PM_HALIDE_ROOT:$HALIDE_ROOT" \
+  "PM_HALIDE_AOT_BUILD_DIR:$AOT_BUILD_DIR" \
+  "PM_HALIDE_U8_UI_BUILD_EVIDENCE_DIR:$BUILD_EVIDENCE" \
+  "PM_HALIDE_U8_UI_INITIAL_EVIDENCE_DIR:$INITIAL_EVIDENCE" \
+  "PM_HALIDE_U8_UI_EXISTING_EVIDENCE_DIR:$EXISTING_EVIDENCE"; do
+  name="${entry%%:*}"
+  value="${entry#*:}"
+  case "$name" in
+    PM_HALIDE_ROOT|PM_HALIDE_AOT_BUILD_DIR)
+      pm_require_build_path "$name" "$value" >/dev/null
+      ;;
+    *)
+      pm_require_mutable_build_path "$name" "$value" >/dev/null
+      ;;
+  esac
 done
 [[ -d "$HALIDE_ROOT" ]] || { printf 'invalid Halide root: %s\n' "$HALIDE_ROOT" >&2; exit 1; }
 [[ -f "$AOT_BUILD_DIR/aot-build-manifest.txt" ]] || { printf 'invalid AOT build directory: %s\n' "$AOT_BUILD_DIR" >&2; exit 1; }

@@ -3,6 +3,9 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
+build_root="$PM_BUILD_ROOT"
 raw_path="${PM_EXAMPLE_RAW:-$repo_root/example-arw/DSC08947.ARW}"
 
 if [[ ! -f "$raw_path" ]]; then
@@ -24,13 +27,14 @@ if [[ "${1:-}" != "--release" ]]; then
   exit 0
 fi
 
-corpus_dir="$(mktemp -d -t pixelmaster-raw-corpus.XXXXXX)"
+corpus_dir="$(mktemp -d "$PM_BUILD_TMP/raw-corpus.XXXXXX")"
 trap 'rm -rf "$corpus_dir"' EXIT
 cp --reflink=auto "$raw_path" "$corpus_dir/DSC08947.ARW"
 cp tests/raw-corpus/DSC08947.example-manifest.json "$corpus_dir/manifest.json"
 PM_RAW_CORPUS="$corpus_dir" pnpm verify:release
 
-output_dir="${PM_TONECHECK_OUTPUT:-/tmp/pixelmaster-tonecheck}"
+output_dir="${PM_TONECHECK_OUTPUT:-$build_root/tonecheck}"
+output_dir="$(pm_require_mutable_build_path PM_TONECHECK_OUTPUT "$output_dir")"
 rm -rf "$output_dir"
 cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin tonecheck -- \
   "$raw_path" "$output_dir"

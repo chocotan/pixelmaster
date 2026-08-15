@@ -11,8 +11,23 @@ fn main() -> Result<()> {
         .chunks_exact(pm_ai::body_parser::LOCAL_TONE_SEMANTICS)
         .map(|pixel| pixel[pm_ai::body_parser::LocalToneSemantic::AllSkin as usize])
         .collect::<Vec<_>>();
+    let output = std::env::var_os("PM_AI_DEBUG_OUTPUT_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("PM_BUILD_ROOT")
+                .map(|root| std::path::PathBuf::from(root).join("debug/ai"))
+        })
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| std::path::PathBuf::from("."))
+                .join("build/debug/ai")
+        })
+        .join("pm_body_mask.png");
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     image::save_buffer(
-        "/tmp/pm_body_mask.png",
+        &output,
         &all_skin,
         img.width(),
         img.height(),

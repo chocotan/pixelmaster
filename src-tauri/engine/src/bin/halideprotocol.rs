@@ -7,7 +7,7 @@ use pm_render_contract::{
 };
 use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{env, fs};
 
@@ -102,14 +102,15 @@ fn main() -> Result<()> {
     }
 
     drop(engine);
+    let temp_root = protocol_temp_root()?;
     let deadline_detection = verify_stopped_preview_deadline(Path::new(&worker_path))?;
     let (recovery_elapsed, exit_detection) =
-        verify_automatic_restart_and_sidecar_replay(Path::new(&worker_path))?;
+        verify_automatic_restart_and_sidecar_replay(Path::new(&worker_path), &temp_root)?;
     verify_graceful_shutdown(Path::new(&worker_path))?;
     verify_initial_source_retry(Path::new(&worker_path))?;
     verify_transactional_source_replacement(Path::new(&worker_path))?;
     verify_live_terminal_kill(Path::new(&worker_path))?;
-    verify_restart_spawn_failure(Path::new(&worker_path))?;
+    verify_restart_spawn_failure(Path::new(&worker_path), &temp_root)?;
 
     println!(
         "{}",
@@ -136,6 +137,25 @@ fn main() -> Result<()> {
         }))?
     );
     Ok(())
+}
+
+fn protocol_temp_root() -> Result<PathBuf> {
+    let build_root = env::var_os("PM_BUILD_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../build"));
+    let temp_root = env::var_os("PM_BUILD_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| build_root.join("tmp"));
+    fs::create_dir_all(&temp_root).context("failed to create protocol build temp root")?;
+    let build_root = fs::canonicalize(&build_root).context("failed to resolve PM_BUILD_ROOT")?;
+    let temp_root = fs::canonicalize(&temp_root).context("failed to resolve PM_BUILD_TMP")?;
+    if !temp_root.starts_with(&build_root) {
+        bail!(
+            "PM_BUILD_TMP must resolve below PM_BUILD_ROOT: {}",
+            temp_root.display()
+        );
+    }
+    Ok(temp_root)
 }
 
 fn verify_stopped_preview_deadline(worker_path: &Path) -> Result<Duration> {
@@ -187,8 +207,11 @@ fn verify_stopped_preview_deadline(worker_path: &Path) -> Result<Duration> {
     Ok(elapsed)
 }
 
-fn verify_automatic_restart_and_sidecar_replay(worker_path: &Path) -> Result<(Duration, Duration)> {
-    let root = env::temp_dir().join(format!(
+fn verify_automatic_restart_and_sidecar_replay(
+    worker_path: &Path,
+    temp_root: &Path,
+) -> Result<(Duration, Duration)> {
+    let root = temp_root.join(format!(
         "pixelmaster-halide-protocol-restart-{}",
         std::process::id()
     ));
@@ -511,8 +534,8 @@ fn verify_live_terminal_kill(worker_path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify_restart_spawn_failure(worker_path: &Path) -> Result<()> {
-    let copy_path = env::temp_dir().join(format!(
+fn verify_restart_spawn_failure(worker_path: &Path, temp_root: &Path) -> Result<()> {
+    let copy_path = temp_root.join(format!(
         "pm-halide-worker-restart-failure-{}",
         std::process::id()
     ));

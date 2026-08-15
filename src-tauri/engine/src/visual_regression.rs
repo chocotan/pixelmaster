@@ -2130,7 +2130,11 @@ mod tests {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(1);
 
     fn temporary_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!(
+        let root = std::env::var_os("PM_BUILD_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&root).expect("create visual-test temp root");
+        root.join(format!(
             "pixelmaster-visual-regression-{}-{}-{name}",
             std::process::id(),
             NEXT_TEMP.fetch_add(1, Ordering::Relaxed)

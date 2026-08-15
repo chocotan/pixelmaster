@@ -1347,6 +1347,14 @@ mod tests {
 
     static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+    fn test_temp_root() -> PathBuf {
+        let root = std::env::var_os("PM_BUILD_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&root).expect("create client-test temp root");
+        root
+    }
+
     fn snapshot(generation: u64) -> RevisionSnapshot {
         RevisionSnapshot {
             source_id: 9,
@@ -1367,7 +1375,7 @@ mod tests {
     fn worker_spawn_errors_do_not_expose_internal_execution_paths() {
         use std::os::unix::fs::PermissionsExt;
 
-        let root = std::env::temp_dir().join(format!(
+        let root = test_temp_root().join(format!(
             "pixelmaster-worker-spawn-error-{}-{}",
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
@@ -1385,7 +1393,7 @@ mod tests {
 
     #[test]
     fn forced_termination_kills_and_reaps_the_worker_process_group() {
-        let root = std::env::temp_dir().join(format!(
+        let root = test_temp_root().join(format!(
             "pixelmaster-worker-group-{}-{}",
             std::process::id(),
             TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)

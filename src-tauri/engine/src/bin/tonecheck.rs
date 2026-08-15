@@ -849,7 +849,11 @@ mod tests {
 
     #[test]
     fn qualifying_report_is_published_only_after_the_budget_passes() {
-        let root = std::env::temp_dir().join(format!(
+        let temp_root = std::env::var_os("PM_BUILD_TMP")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        std::fs::create_dir_all(&temp_root).unwrap();
+        let root = temp_root.join(format!(
             "pixelmaster-tonecheck-report-{}",
             std::process::id()
         ));
@@ -879,6 +883,17 @@ struct TonecheckArguments {
     raw_path: PathBuf,
     output_dir: PathBuf,
     preset_manifest: Option<PathBuf>,
+}
+
+fn default_output_dir() -> PathBuf {
+    let build_root = std::env::var_os("PM_BUILD_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join("build")
+        });
+    build_root.join("tonecheck")
 }
 
 fn parse_arguments() -> Result<TonecheckArguments> {
@@ -912,7 +927,7 @@ fn parse_arguments() -> Result<TonecheckArguments> {
         output_dir: positional
             .get(1)
             .cloned()
-            .unwrap_or_else(|| PathBuf::from("/tmp/pixelmaster-tonecheck")),
+            .unwrap_or_else(default_output_dir),
         preset_manifest,
     })
 }

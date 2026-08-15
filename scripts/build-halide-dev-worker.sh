@@ -4,14 +4,17 @@ set -euo pipefail
 umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 source_dir="$repo_root/src-tauri/pm-halide-worker/halide"
-out_dir="/tmp/pixelmaster-halide-dev-cuda"
+out_dir="$PM_BUILD_ROOT/dev/halide-cuda"
 while (($#)); do
   case "$1" in
     --out) out_dir="${2:?missing --out value}"; shift 2 ;;
     *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
   esac
 done
+out_dir="$(pm_require_mutable_build_path PM_HALIDE_DEV_OUTPUT "$out_dir")"
 [[ -n "${PM_HALIDE_ROOT:-}" ]] || { printf 'PM_HALIDE_ROOT is required\n' >&2; exit 2; }
 halide_root="$(realpath -e "$PM_HALIDE_ROOT")"
 [[ -f "$halide_root/lib/cmake/Halide/HalideConfig.cmake" ]] || {

@@ -1,7 +1,8 @@
 //! U8 long-session qualification for the Halide-only product facade.
 //!
 //! The normal workspace suite skips this test. The U8 gate enables it with
-//! `PM_HALIDE_RUN_LONG_SESSION=1` and requires a private report path under `/tmp`.
+//! `PM_HALIDE_RUN_LONG_SESSION=1` and requires a private report path below
+//! `PM_BUILD_ROOT`.
 
 use pm_engine::{AdjustParams, DecodedImage, ExifInfo, ProductHalideEngine, SourceEncoding};
 use pm_render_contract::RendererState;
@@ -181,13 +182,24 @@ fn max_sample(maximum: &mut ProcessSample, sample: ProcessSample) {
     maximum.fd_count = maximum.fd_count.max(sample.fd_count);
 }
 
+fn test_temp_root() -> PathBuf {
+    let root = std::env::var_os("PM_BUILD_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&root).expect("create long-session temp root");
+    root
+}
+
 fn report_path() -> PathBuf {
     let path = std::env::var_os("PM_HALIDE_LONG_SESSION_REPORT")
         .map(PathBuf::from)
         .expect("PM_HALIDE_LONG_SESSION_REPORT is required");
+    let build_root = std::env::var_os("PM_BUILD_ROOT")
+        .map(PathBuf::from)
+        .expect("PM_BUILD_ROOT is required");
     assert!(
-        path.starts_with(Path::new("/tmp")),
-        "long-session report must stay under /tmp"
+        path.starts_with(&build_root) && path != build_root,
+        "long-session report must stay below PM_BUILD_ROOT"
     );
     path
 }
@@ -201,7 +213,7 @@ fn verify_initial_source_transport_recovery(worker: &Path) {
             .expect("system clock")
             .as_nanos()
     );
-    let temp = std::env::temp_dir();
+    let temp = test_temp_root();
     let wrapper = temp.join(format!("pm-product-long-session-retry-{token}.sh"));
     let wrapper_tmp = temp.join(format!("pm-product-long-session-retry-{token}.tmp"));
     let count = temp.join(format!("pm-product-long-session-retry-{token}.count"));
@@ -289,7 +301,7 @@ fn rejected_sidecar_revision_does_not_poison_explicit_retry() {
             .expect("system clock")
             .as_nanos()
     );
-    let temp = std::env::temp_dir();
+    let temp = test_temp_root();
     let wrapper = temp.join(format!("pm-product-sidecar-retry-{token}.sh"));
     let wrapper_tmp = temp.join(format!("pm-product-sidecar-retry-{token}.tmp"));
     let count = temp.join(format!("pm-product-sidecar-retry-{token}.count"));

@@ -174,7 +174,7 @@ Reviewers inspect default, moderate, extreme, subject-local, background-local, p
 - Stock Halide 21 CUDA returns asynchronously from a kernel launch and synchronizes `copy_to_host` through `cuStreamSynchronize()` or `cuCtxSynchronize()`. Process isolation and fixed command deadlines are required because an in-process driver call cannot be cancelled safely.
 - The checked-in U1 resource contract is `src-tauri/pm-halide-worker/halide/resource-budget.toml`. It caps the representative pipeline at 16 device-buffer arguments, 64 KiB fixed metadata sidecars, a 2048x2048 RGBA8 inpaint atlas, 32-pixel neighborhood halo, 96 sampled values per output, 64 independent parameter branches, 32 KiB shared memory, 8 MiB generated PTX, and 16 MiB AOT object size.
 - The Tauri/WebKit process consumes JPEG bytes through the existing IPC contract. Final RGBA8 readback and Rust JPEG encoding remain valid boundaries.
-- Private Sony RAW files remain local or under `/tmp` and never enter Git.
+- Private Sony RAW files remain in a local, Git-ignored dataset directory and never enter Git or `PM_BUILD_ROOT`.
 
 ### Product Contract Preservation
 
@@ -351,7 +351,7 @@ docs/
   halide-pixel-ownership.md
 ```
 
-Generated object files and private benchmark output live under Cargo build output or `/tmp`. They are not committed.
+Generated object files and private benchmark output live under Cargo build output or the repository-local, Git-ignored `PM_BUILD_ROOT`. They are not committed.
 
 ### Sequencing and Proof Direction
 
@@ -417,7 +417,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 
 **Dependencies:** Verified baseline commit `f9a660b392b3f77b937e5e19e807c2c2f5cfab66`, the official Halide archive, NVIDIA CUDA Driver API loader, C++ build tools, reference RTX 5090, and at least 12 local Sony RAW files.
 
-**Status:** Passed. Reproducible AOT, RTX 5090 performance/fault gates, and 12-image private Sony viability evidence are recorded under `/tmp/pixelmaster-halide-u1`.
+**Status:** Passed. Reproducible AOT and release/performance evidence were migrated to `build/qualified-v13/evidence`, with CUDA/OpenCL/CPU authorities under `build/qualified-v13/authorities`; the private Sony viability corpus remains outside the repository.
 
 **Files:**
 
@@ -449,7 +449,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 - Generate one minimal stock `host-cuda-cuda_capability_86` runtime and host-scheduled plus CUDA-scheduled `no_runtime` objects. Record exact hashes and target identity.
 - Build a representative fused kernel from `resource-budget.toml`. It exercises 16 device-buffer argument slots, 64 parameter branches, 96 sampled values per output, 32-pixel support, fixed metadata, the 2048x2048 inpaint-atlas contract, color and portrait arithmetic, and packed RGBA8 output at every declared U1 extent.
 - Launch the AOT call in a worker process. Pin and attest `HL_GPU_DEVICE`, NVIDIA device name, UUID, compute capability, driver, emitted `sm_86` PTX, and stock-runtime driver synchronization separately.
-- Use private Sony inputs only under `/tmp`. Do not commit images, paths, contact sheets, or benchmark records.
+- Use private Sony inputs only from a local, Git-ignored dataset directory outside `PM_BUILD_ROOT`. Do not commit images, paths, contact sheets, or benchmark records.
 - Treat U1 as stop/go. Do not begin U2 if CUDA execution, one-launch fusion, worker termination, finite output, AOT identity, or latency fails.
 
 **Test Scenarios:**
@@ -467,7 +467,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 11. Release inspection finds generated runtime/AOT and MIT notice but no `libHalide`, LLVM, JIT, wgpu, or WGSL in the worker artifact.
 12. At least 12 private Sony RAWs run through the disposable candidate without crash, non-finite output, or a repeatable blocker category. The evidence is labeled Sony-only.
 
-**Verification:** U1 passes only with recorded archive, resource-budget, and AOT identities; selected NVIDIA device, UUID, compute-capability, driver, and PTX-target attestation; single-launch traces at all declared extents; latency/readback distributions; deadline and worker-timeout evidence; finite-output evidence; and private Sony report locations under `/tmp`.
+**Verification:** U1 passes only with recorded archive, resource-budget, and AOT identities; selected NVIDIA device, UUID, compute-capability, driver, and PTX-target attestation; single-launch traces at all declared extents; latency/readback distributions; deadline and worker-timeout evidence; finite-output evidence; and private Sony reports below `PM_BUILD_ROOT`.
 
 ### U2. Worker Protocol, Shared Mappings, and Engine Client
 
@@ -507,7 +507,7 @@ Generated object files and private benchmark output live under Cargo build outpu
 6. The parent process remains responsive while the worker is blocked; Tauri/UI state wiring remains a later cutover concern.
 7. Source descriptors above 100MP, either source dimension above 16,384, preview dimensions above 4096x8192, preview pixels above 25,165,824, zero dimensions, and overflowed byte-length calculations fail visibly before mapping or worker publication.
 
-**Verification:** `pnpm halide:verify-protocol` runs 28 protocol, mapping, worker, existing engine, and dedicated Frame-client tests plus a real fork/exec fault smoke. It proves mapping bounds/alignment/seals, exact schema bytes, raw ancillary mismatch/truncation and no-leak handling, mapping-reuse rejection, independent source-analysis/render-schema/AOT identities, revision-domain monotonicity, stale Frame rejection, transactional source replacement, initial source-load timeout recovery with a fresh worker, `SIGSTOP` preview deadline and automatic restart, newest-sidecar replay distinguished as `Unsupported` rather than `StaleRevision`, worker-exit detection, terminal second failure and failed restart, live-worker kill/reap, graceful shutdown, explicit retry, and structured deadline/error propagation without enabling the Halide renderer. `/tmp` evidence includes sanitized test inventory plus source-set, binary, report, and toolchain hashes with enforced `0700`/`0600` modes and privacy scan.
+**Verification:** `pnpm halide:verify-protocol` runs 28 protocol, mapping, worker, existing engine, and dedicated Frame-client tests plus a real fork/exec fault smoke. It proves mapping bounds/alignment/seals, exact schema bytes, raw ancillary mismatch/truncation and no-leak handling, mapping-reuse rejection, independent source-analysis/render-schema/AOT identities, revision-domain monotonicity, stale Frame rejection, transactional source replacement, initial source-load timeout recovery with a fresh worker, `SIGSTOP` preview deadline and automatic restart, newest-sidecar replay distinguished as `Unsupported` rather than `StaleRevision`, worker-exit detection, terminal second failure and failed restart, live-worker kill/reap, graceful shutdown, explicit retry, and structured deadline/error propagation without enabling the Halide renderer. Evidence below `PM_BUILD_ROOT` includes sanitized test inventory plus source-set, binary, report, and toolchain hashes with enforced `0700`/`0600` modes and privacy scan.
 
 **Final local evidence:** source set `60c222833b16b05e639ffc7d12ee224b9412bb772b439ab5751a3fac9a087ac0`; worker `d9b3e473f1d32e21973c6083232c1936db99a4edee12228e282eb1d517fe14bf`; client `5f0b05bbf3b0c6773ab1be36a744a134c14e434b03f2baf5c7c25a0a7d2013c3`; report `12b25ae92c019950faa36aa262f62c1d1e7082ce3d1d570e1f263285bc39192e`; warmed-preview hang detection `264.23077 ms`; killed-worker exit detection `0.49527000000000004 ms`. The retry review first detected that a later Cargo command had overwritten the attested live worker; rerunning the protocol gate as the final Cargo-target-mutating step closed that artifact-order P1. The follow-up independent attestation states `Retry U2 closure review: no P0/P1 findings.` U2's valid render response remains intentionally `Unsupported`; real Halide source rendering begins in U3, and product wgpu removal remains U7.
 

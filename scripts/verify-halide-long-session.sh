@@ -5,19 +5,12 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 unset PM_HALIDE_DEV_AOT_DIR
 
-EVIDENCE_DIR="${PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR:-/tmp/pixelmaster-u8-long-session}"
-EVIDENCE_DIR="$(realpath -m "$EVIDENCE_DIR")"
-case "$EVIDENCE_DIR" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR must resolve under /tmp\n' >&2
-  exit 1
-  ;;
-esac
-[[ ! -L "$EVIDENCE_DIR" ]] || {
-  printf 'refusing symlinked evidence directory: %s\n' "$EVIDENCE_DIR" >&2
-  exit 1
-}
+EVIDENCE_DIR="${PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/long-session}"
+EVIDENCE_DIR="$(pm_require_mutable_build_path PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR "$EVIDENCE_DIR")"
 install -d -m 700 "$EVIDENCE_DIR"
 rm -f \
   "$EVIDENCE_DIR/gate-summary.txt" \
@@ -32,21 +25,14 @@ HALIDE_ROOT="${PM_HALIDE_ROOT:-}"
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:-}"
 WORKER="${PM_HALIDE_WORKER:-$repo_root/src-tauri/target/release/pm-halide-worker}"
 
-case "$HALIDE_ROOT" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_ROOT must be set under /tmp\n' >&2
-  exit 1
-  ;;
-esac
-case "$AOT_BUILD_DIR" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_AOT_BUILD_DIR must stay under /tmp\n' >&2
-  exit 1
-  ;;
-esac
-case "$EVIDENCE_DIR" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR must stay under /tmp\n' >&2
-  exit 1
-  ;;
-esac
+for entry in \
+  "PM_HALIDE_ROOT:$HALIDE_ROOT" \
+  "PM_HALIDE_AOT_BUILD_DIR:$AOT_BUILD_DIR" \
+  "PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR:$EVIDENCE_DIR"; do
+  name="${entry%%:*}"
+  value="${entry#*:}"
+  pm_require_build_path "$name" "$value" >/dev/null
+done
 
 [[ -d "$HALIDE_ROOT" && ! -L "$HALIDE_ROOT" ]] || {
   printf 'invalid Halide root: %s\n' "$HALIDE_ROOT" >&2
@@ -82,8 +68,8 @@ fail() {
 worker_sha_before="$(sha256sum "$WORKER" | awk '{print $1}')"
 manifest_sha="$(sha256sum "$AOT_BUILD_DIR/aot-build-manifest.txt" | awk '{print $1}')"
 report="$EVIDENCE_DIR/long-session-report.json"
-raw_log="$(mktemp /tmp/pixelmaster-u8-long-session-cargo.XXXXXX.log)"
-sidecar_log="$(mktemp /tmp/pixelmaster-u8-sidecar-recovery-cargo.XXXXXX.log)"
+raw_log="$(mktemp "$PM_BUILD_TMP/u8-long-session-cargo.XXXXXX.log")"
+sidecar_log="$(mktemp "$PM_BUILD_TMP/u8-sidecar-recovery-cargo.XXXXXX.log")"
 chmod 600 "$raw_log" "$sidecar_log"
 cleanup() {
   rm -f "$raw_log" "$sidecar_log"

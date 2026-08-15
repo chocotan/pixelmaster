@@ -8,26 +8,19 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 unset PM_HALIDE_DEV_AOT_DIR
 
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
+BUILD_ROOT="$PM_BUILD_ROOT"
+TMP_ROOT="$PM_BUILD_TMP"
+
 HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required}"
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required}"
-EVIDENCE_DIR="${PM_HALIDE_U8_EVIDENCE_DIR:-/tmp/pixelmaster-u8-release}"
+EVIDENCE_DIR="${PM_HALIDE_U8_EVIDENCE_DIR:-$BUILD_ROOT/evidence/release}"
 SOURCE_ROOT="${PM_HALIDE_SOURCE_ROOT:-}"
 
-case "$HALIDE_ROOT" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_ROOT must stay under /tmp\n' >&2
-  exit 1
-  ;;
-esac
-case "$AOT_BUILD_DIR" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_AOT_BUILD_DIR must stay under /tmp\n' >&2
-  exit 1
-  ;;
-esac
-case "$EVIDENCE_DIR" in /tmp/*) ;; *)
-  printf 'PM_HALIDE_U8_EVIDENCE_DIR must stay under /tmp\n' >&2
-  exit 1
-  ;;
-esac
+HALIDE_ROOT="$(pm_require_build_path PM_HALIDE_ROOT "$HALIDE_ROOT")"
+AOT_BUILD_DIR="$(pm_require_build_path PM_HALIDE_AOT_BUILD_DIR "$AOT_BUILD_DIR")"
+EVIDENCE_DIR="$(pm_require_mutable_build_path PM_HALIDE_U8_EVIDENCE_DIR "$EVIDENCE_DIR")"
 
 if [[ ! -d "$HALIDE_ROOT" || -L "$HALIDE_ROOT" ]]; then
   printf 'PM_HALIDE_ROOT must be a real directory: %s\n' "$HALIDE_ROOT" >&2
@@ -199,7 +192,7 @@ fi
 
 log "[u8] stage exact backend workers/AOT resources for Tauri"
 : >"$EVIDENCE_DIR/bundle-stage.txt"
-stage_rollback="$(mktemp -d /tmp/pixelmaster-halide-stage-rollback.XXXXXX)"
+stage_rollback="$(mktemp -d "$TMP_ROOT/halide-stage-rollback.XXXXXX")"
 stage_binary_dir="$repo_root/src-tauri/binaries"
 stage_resource_root="$repo_root/src-tauri/bundle/halide"
 [[ -d "$stage_binary_dir" ]] && cp -a "$stage_binary_dir" "$stage_rollback/binaries"
@@ -258,7 +251,7 @@ printf '%s\n' "$deb_sha" >"$EVIDENCE_DIR/bundle.sha256"
 chmod 600 "$EVIDENCE_DIR/bundle.sha256"
 log "[u8] Debian bundle sha256=$deb_sha"
 
-bundle_root="$(mktemp -d /tmp/pixelmaster-u8-bundle-root.XXXXXX)"
+bundle_root="$(mktemp -d "$TMP_ROOT/u8-bundle-root.XXXXXX")"
 bundle_log="$EVIDENCE_DIR/bundle-contents.txt"
 active_launch_root=''
 active_launch_home=''
@@ -363,12 +356,12 @@ chmod 600 "$launch_log"
 launch_case() {
   local name="$1" expected="$2" removals="$3" display="$4"
   local root home runtime xvfb_pid app_pid='' worker_pid=''
-  root="$(mktemp -d "/tmp/pixelmaster-u8-bundle-$name.XXXXXX")"
+  root="$(mktemp -d "$TMP_ROOT/u8-bundle-$name.XXXXXX")"
   active_launch_root="$root"
   cp -a "$bundle_root/." "$root/"
   for backend in $removals; do rm -f "$root/usr/bin/pm-halide-worker-$backend"; done
-  home="$(mktemp -d "/tmp/pixelmaster-u8-home-$name.XXXXXX")"
-  runtime="$(mktemp -d "/tmp/pixelmaster-u8-runtime-$name.XXXXXX")"
+  home="$(mktemp -d "$TMP_ROOT/u8-home-$name.XXXXXX")"
+  runtime="$(mktemp -d "$TMP_ROOT/u8-runtime-$name.XXXXXX")"
   active_launch_home="$home"
   active_launch_runtime="$runtime"
   chmod 700 "$home" "$runtime"

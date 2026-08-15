@@ -3,10 +3,13 @@ set -euo pipefail
 umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 source_dir="$repo_root/src-tauri/pm-halide-worker/halide"
 manifest="$source_dir/aot-manifest.toml"
 budget="$source_dir/resource-budget.toml"
-output_dir="${PM_HALIDE_GENERATOR_BUDGET_OUTPUT:-/tmp/pixelmaster-halide-generator-budget}"
+output_dir="${PM_HALIDE_GENERATOR_BUDGET_OUTPUT:-$PM_BUILD_ROOT/evidence/generator-budget}"
+output_dir="$(pm_require_mutable_project_path PM_HALIDE_GENERATOR_BUDGET_OUTPUT "$output_dir")"
 
 if [[ -n "${PM_HALIDE_ARCHIVE:-}" && -n "${PM_HALIDE_ROOT:-}" ]]; then
   echo "set exactly one of PM_HALIDE_ARCHIVE or PM_HALIDE_ROOT" >&2

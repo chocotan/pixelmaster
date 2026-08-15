@@ -14,6 +14,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
+fn test_temp_root() -> PathBuf {
+    let root = std::env::var_os("PM_BUILD_TMP")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    std::fs::create_dir_all(&root).expect("create product-smoke temp root");
+    root
+}
+
 fn worker_path() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("PM_HALIDE_WORKER") {
         let path = PathBuf::from(path);
@@ -131,7 +139,7 @@ fn product_restart_uses_the_sealed_worker_after_path_replacement() {
         eprintln!("skipping sealed product worker smoke: worker binary not found");
         return;
     };
-    let root = std::env::temp_dir().join(format!(
+    let root = test_temp_root().join(format!(
         "pixelmaster-product-worker-pin-{}-{}",
         std::process::id(),
         TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)

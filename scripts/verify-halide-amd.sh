@@ -6,11 +6,13 @@ umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source "$repo_root/scripts/lib/build-root.sh"
+pm_init_build_root "$repo_root"
 unset PM_HALIDE_DEV_AOT_DIR
 HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required}"
-EVIDENCE_DIR="${PM_HALIDE_AMD_EVIDENCE_DIR:-/tmp/pixelmaster-halide-amd}"
-case "$HALIDE_ROOT" in /tmp/*) ;; *) printf 'PM_HALIDE_ROOT must stay under /tmp\n' >&2; exit 2 ;; esac
-case "$EVIDENCE_DIR" in /tmp/*) ;; *) printf 'evidence must stay under /tmp\n' >&2; exit 2 ;; esac
+EVIDENCE_DIR="${PM_HALIDE_AMD_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/amd-opencl}"
+pm_require_build_path PM_HALIDE_ROOT "$HALIDE_ROOT" >/dev/null
+EVIDENCE_DIR="$(pm_require_mutable_build_path PM_HALIDE_AMD_EVIDENCE_DIR "$EVIDENCE_DIR")"
 [[ -d "$HALIDE_ROOT" && ! -L "$HALIDE_ROOT" ]] || { printf 'invalid Halide root\n' >&2; exit 2; }
 install -d -m 700 "$EVIDENCE_DIR"
 rm -f "$EVIDENCE_DIR"/*
@@ -19,7 +21,7 @@ export PM_HALIDE_ROOT="$(realpath -e "$HALIDE_ROOT")"
 if [[ -n "${PM_HALIDE_SOURCE_ROOT:-}" ]]; then
   export PM_HALIDE_SOURCE_ROOT
 fi
-build_root="$(mktemp -d /tmp/pixelmaster-halide-amd-build.XXXXXX)"
+build_root="$(mktemp -d "$PM_BUILD_TMP/halide-amd-build.XXXXXX")"
 cleanup() { rm -rf "$build_root"; }
 trap cleanup EXIT
 export CARGO_TARGET_DIR="$build_root/target"
