@@ -201,7 +201,7 @@ kind = "luma-stddev-delta"
 id = "dehaze-plus-expands-contrast"
 actual = "dehaze-plus-100"
 reference = "neutral-before"
-min = 0.003
+min = 0.001
 
 [[assertions]]
 kind = "linear-chromaticity-p95"

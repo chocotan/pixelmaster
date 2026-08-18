@@ -292,22 +292,22 @@ inline Expr raw_default_mapped_luma(Expr luma) {
   // scene values into the display range. Raster sources bypass this function.
   // All coordinates are linear-light equivalents of display-sRGB anchors.
   constexpr float x0 = 0.00000000f, y0 = 0.00000000f;
-  constexpr float x1 = 0.00367142f, y1 = 0.00147059f;
-  constexpr float x2 = 0.00575395f, y2 = 0.00255418f;
-  constexpr float x3 = 0.01065485f, y3 = 0.00564232f;
-  constexpr float x4 = 0.01983697f, y4 = 0.01825751f;
-  constexpr float x5 = 0.03373134f, y5 = 0.04658303f;
-  constexpr float x6 = 0.09811617f, y6 = 0.12939102f;
-  constexpr float x7 = 0.13998490f, y7 = 0.40779508f;
-  constexpr float x8 = 0.28029409f, y8 = 0.68840608f;
-  constexpr float x9 = 0.40376253f, y9 = 0.80333592f;
+  constexpr float x1 = 0.00449748f, y1 = 0.00147059f;
+  constexpr float x2 = 0.00732297f, y2 = 0.00255418f;
+  constexpr float x3 = 0.01434987f, y3 = 0.00564232f;
+  constexpr float x4 = 0.02721178f, y4 = 0.01825751f;
+  constexpr float x5 = 0.04582610f, y5 = 0.04658303f;
+  constexpr float x6 = 0.08568962f, y6 = 0.12939102f;
+  constexpr float x7 = 0.21589698f, y7 = 0.40779508f;
+  constexpr float x8 = 0.36093742f, y8 = 0.68840608f;
+  constexpr float x9 = 0.47552396f, y9 = 0.80333592f;
   constexpr float x10 = 1.00000000f, y10 = 1.00000000f;
-  constexpr float d0 = 0.40055074f, d9 = 0.32984187f;
-  constexpr float m1 = 0.45264817f, m2 = 0.56998129f;
-  constexpr float m3 = 0.86397968f, m4 = 1.64151456f;
-  constexpr float m5 = 1.57723192f, m6 = 2.15538633f;
-  constexpr float m7 = 3.07502361f, m8 = 1.27040011f;
-  constexpr float m9 = 0.48708615f;
+  constexpr float d0 = 0.32698049f, d9 = 0.37497248f;
+  constexpr float m1 = 0.35299432f, m2 = 0.40958640f;
+  constexpr float m3 = 0.60697938f, m4 = 1.19280879f;
+  constexpr float m5 = 1.75661362f, m6 = 2.10728406f;
+  constexpr float m7 = 2.03135244f, m8 = 1.32110290f;
+  constexpr float m9 = 0.54587010f;
   Expr value = clamp(finite_or_zero(luma), 0.0f, 1.0f);
   return select(
       value < x1, monotone_segment(value, x0, x1, y0, y1, d0, m1),
