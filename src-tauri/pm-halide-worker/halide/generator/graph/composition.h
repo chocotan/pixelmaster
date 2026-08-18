@@ -170,7 +170,11 @@ inline Halide::Expr finish_color_channel(const Halide::Func &graded_rgb,
       clamp(parameter(pixelmaster::graph::kSaturation) / 100.0f, -1.0f, 1.0f);
   Expr vibrance =
       clamp(parameter(pixelmaster::graph::kVibrance) / 100.0f, -1.0f, 1.0f);
+  Expr raw_default_saturation =
+      select(parameter(pixelmaster::graph::kSourceRawDefaults) > 0.5f, 0.82f,
+             1.0f);
   Expr color_factor =
+      raw_default_saturation *
       max(0.0f, 1.0f + saturation + vibrance * (1.0f - final_chroma));
   Expr saturated =
       select(saturation <= -0.999f, final_luma,

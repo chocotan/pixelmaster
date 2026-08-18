@@ -136,6 +136,66 @@ fn xy_from_xyz(xyz: [f32; 3]) -> Option<[f32; 2]> {
     Some([xyz[0] / sum, xyz[1] / sum])
 }
 
+fn invert_3x3(matrix: [[f32; 3]; 3]) -> Option<[[f32; 3]; 3]> {
+    let [[a, b, c], [d, e, f], [g, h, i]] = matrix;
+    let cofactor00 = e * i - f * h;
+    let cofactor01 = c * h - b * i;
+    let cofactor02 = b * f - c * e;
+    let determinant = a * cofactor00 + d * cofactor01 + g * cofactor02;
+    if !determinant.is_finite() || determinant.abs() <= 1e-8 {
+        return None;
+    }
+    let inverse = 1.0 / determinant;
+    let result = [
+        [
+            cofactor00 * inverse,
+            cofactor01 * inverse,
+            cofactor02 * inverse,
+        ],
+        [
+            (f * g - d * i) * inverse,
+            (a * i - c * g) * inverse,
+            (c * d - a * f) * inverse,
+        ],
+        [
+            (d * h - e * g) * inverse,
+            (b * g - a * h) * inverse,
+            (a * e - b * d) * inverse,
+        ],
+    ];
+    result
+        .iter()
+        .flatten()
+        .all(|value| value.is_finite())
+        .then_some(result)
+}
+
+fn camera_illuminant_xy(cam_mul: [f32; 4], cam_xyz: [[f32; 3]; 4]) -> Option<[f32; 2]> {
+    let xyz_to_camera = [cam_xyz[0], cam_xyz[1], cam_xyz[2]];
+    let camera_to_xyz = invert_3x3(xyz_to_camera)?;
+    let camera_neutral = [1.0 / cam_mul[0], 1.0 / cam_mul[1], 1.0 / cam_mul[2]];
+    let xyz_d65 = [
+        camera_to_xyz[0][0] * camera_neutral[0]
+            + camera_to_xyz[0][1] * camera_neutral[1]
+            + camera_to_xyz[0][2] * camera_neutral[2],
+        camera_to_xyz[1][0] * camera_neutral[0]
+            + camera_to_xyz[1][1] * camera_neutral[1]
+            + camera_to_xyz[1][2] * camera_neutral[2],
+        camera_to_xyz[2][0] * camera_neutral[0]
+            + camera_to_xyz[2][1] * camera_neutral[1]
+            + camera_to_xyz[2][2] * camera_neutral[2],
+    ];
+    // The LibRaw camera matrix is D65-referenced. Convert the recovered white
+    // to the D50 PCS used to identify a physical camera illuminant. Constants
+    // are the standard Bradford D65-to-D50 adaptation matrix.
+    let xyz_d50 = [
+        1.0479298 * xyz_d65[0] + 0.0229468 * xyz_d65[1] - 0.0501922 * xyz_d65[2],
+        0.0296278 * xyz_d65[0] + 0.9904345 * xyz_d65[1] - 0.0170738 * xyz_d65[2],
+        -0.0092430 * xyz_d65[0] + 0.0150552 * xyz_d65[1] + 0.7518743 * xyz_d65[2],
+    ];
+    xy_from_xyz(xyz_d50)
+}
+
 fn estimate_as_shot_wb(
     cam_mul: [f32; 4],
     pre_mul: [f32; 4],
@@ -151,6 +211,13 @@ fn estimate_as_shot_wb(
         return None;
     }
 
+    if let Some(white_balance) = camera_illuminant_xy(cam_mul, cam_xyz).and_then(solve_kelvin_tint)
+    {
+        return Some(white_balance);
+    }
+
+    // Legacy fallback for files that expose a valid camera-to-RGB transform
+    // but no invertible XYZ-to-camera matrix.
     let primary = if pre_mul[..3]
         .iter()
         .all(|value| value.is_finite() && *value > 1e-4)
@@ -319,6 +386,23 @@ mod tests {
             .expect("daylight WB");
         assert!((wb.kelvin - 6500.0).abs() <= 80.0, "{wb:?}");
         assert!(wb.tint.abs() <= 3.0, "{wb:?}");
+    }
+
+    #[test]
+    fn sony_a7cm2_camera_illuminant_matches_reference_matrix_solution() {
+        let cam_xyz = [
+            [0.7460, -0.2365, -0.0588],
+            [-0.5687, 1.3442, 0.2474],
+            [-0.0624, 0.1156, 0.6584],
+            [0.0; 3],
+        ];
+        let xy = camera_illuminant_xy([2.5429688, 1.0, 1.5224609, 1.0], cam_xyz)
+            .expect("valid Sony camera illuminant");
+        assert!((xy[0] - 0.35795).abs() < 0.0001, "{xy:?}");
+        assert!((xy[1] - 0.37250).abs() < 0.0001, "{xy:?}");
+        let wb = solve_kelvin_tint(xy).expect("bounded Kelvin/tint");
+        assert!((wb.kelvin - 4576.0).abs() <= 30.0, "{wb:?}");
+        assert!((wb.tint - 7.1).abs() <= 3.0, "{wb:?}");
     }
 
     #[test]

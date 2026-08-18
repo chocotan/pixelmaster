@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 struct RevisionedSourceMetadata {
     source_id: u64,
     source_revision: u64,
+    encoding: SourceEncoding,
     metadata: SourceMetadata,
 }
 
@@ -114,6 +115,7 @@ impl HalideEngine {
         *source_metadata = Some(RevisionedSourceMetadata {
             source_id: snapshot.source_id,
             source_revision: snapshot.source_revision,
+            encoding,
             metadata,
         });
         *desired = Some(snapshot);
@@ -303,9 +305,10 @@ impl HalideEngine {
         let mut desired = self.desired_snapshot()?;
         let mut client = self.client()?;
         let mut source_metadata = self.source_metadata()?;
-        let (active, replay_metadata) = client
-            .active_source_metadata_contract()
-            .context("explicit Halide retry requires an exact replayable source contract")?;
+        let (active, replay_encoding, replay_metadata) =
+            client
+                .active_source_metadata_contract()
+                .context("explicit Halide retry requires an exact replayable source contract")?;
         let publish_initial_contract = match (*desired, *source_metadata) {
             (None, None) => true,
             (Some(desired), Some(source)) => {
@@ -314,6 +317,7 @@ impl HalideEngine {
                     || desired.source_analysis_revision != active.source_analysis_revision
                     || source.source_id != active.source_id
                     || source.source_revision != active.source_revision
+                    || source.encoding != replay_encoding
                     || source.metadata != replay_metadata
                 {
                     bail!("explicit Halide retry source contracts do not exactly match");
@@ -328,6 +332,7 @@ impl HalideEngine {
             *source_metadata = Some(RevisionedSourceMetadata {
                 source_id: active.source_id,
                 source_revision: active.source_revision,
+                encoding: replay_encoding,
                 metadata: replay_metadata,
             });
             *desired = Some(active);
@@ -388,7 +393,16 @@ impl HalideEngine {
                 parameters.params.tint = (tint + parameters.params.tint).clamp(-100.0, 100.0);
             }
         }
-        Ok(parameters.render_parameters())
+        let mut block = parameters.render_parameters();
+        block.set(
+            pm_render_contract::render_parameter_index::SOURCE_RAW_DEFAULTS,
+            if source.encoding == SourceEncoding::LinearSrgb {
+                1.0
+            } else {
+                0.0
+            },
+        );
+        Ok(block)
     }
 
     #[cfg(debug_assertions)]

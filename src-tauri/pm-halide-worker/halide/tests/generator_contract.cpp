@@ -703,6 +703,25 @@ int main() {
   Buffer<uint32_t> zone_neutral(8, 1);
   require(run_tone(zone_neutral) == 0 && zone_neutral.copy_to_host() == 0,
           "tone-zone neutral render executes");
+
+  neutral_params();
+  render_params(172) = 1.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> raw_default_tone(8, 1);
+  require(run_tone(raw_default_tone) == 0 &&
+              raw_default_tone.copy_to_host() == 0,
+          "RAW default view transform executes");
+  for (int x = 1; x < 8; ++x)
+    require(red(raw_default_tone(x, 0)) >= red(raw_default_tone(x - 1, 0)),
+            "RAW default view transform preserves ramp monotonicity");
+  require(red(raw_default_tone(1, 0)) < red(zone_neutral(1, 0)) &&
+              red(raw_default_tone(5, 0)) > red(zone_neutral(5, 0)),
+          "RAW default view transform deepens shadows and lifts upper tones");
+  require(red(raw_default_tone(7, 0)) == red(zone_neutral(7, 0)),
+          "RAW default view transform preserves display white");
+  neutral_params();
+  render_params.set_host_dirty();
+
   struct ZoneControlCase {
     int parameter;
     int target;

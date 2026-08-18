@@ -356,12 +356,21 @@ public:
         exposure_highlight_luma(detailed_luma, effective_exposure_gain);
     Expr display_ratio = select(detailed_luma > 1.0f / 65536.0f,
                                 display_luma / detailed_luma, 0.0f);
+    Expr display_linear = select(detailed_luma > 1.0f / 65536.0f,
+                                 detailed_tone(x, y, c) * display_ratio,
+                                 display_luma);
+    Expr raw_defaults_enabled = p(kSourceRawDefaults) > 0.5f;
+    Expr raw_display_luma = raw_default_mapped_luma(display_luma);
+    Expr raw_display_ratio = select(display_luma > 1.0f / 65536.0f,
+                                    raw_display_luma / display_luma, 0.0f);
+    display_linear = select(
+        raw_defaults_enabled,
+        select(display_luma > 1.0f / 65536.0f,
+               display_linear * raw_display_ratio, raw_display_luma),
+        display_linear);
     Func display_rgb{"u5_display_rgb"};
     display_rgb(x, y, c) =
-        clamp(linear_to_srgb(select(detailed_luma > 1.0f / 65536.0f,
-                                    detailed_tone(x, y, c) * display_ratio,
-                                    display_luma)),
-              0.0f, 1.0f);
+        clamp(linear_to_srgb(display_linear), 0.0f, 1.0f);
 
     auto apply_levels = [&](Expr value, Expr base) {
       Expr input_black = clamp(p(base), 0.0f, 0.999f);

@@ -6,7 +6,7 @@ use pm_render_contract::{
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 9;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 10;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HalideSidecarDescriptor {

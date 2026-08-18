@@ -23,7 +23,7 @@ pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
 pub const RENDER_SCHEMA_REVISION: u64 = 9;
-pub const AOT_PIPELINE_REVISION: u64 = 14;
+pub const AOT_PIPELINE_REVISION: u64 = 15;
 pub const RENDER_PARAMETER_FLOATS: usize = 256;
 
 pub mod render_parameter_index {
@@ -92,6 +92,7 @@ pub mod render_parameter_index {
     pub const TONE_MEDIAN_EV: usize = 169;
     pub const TONE_HIGH_EV: usize = 170;
     pub const LOCAL_SEMANTIC: usize = 171;
+    pub const SOURCE_RAW_DEFAULTS: usize = 172;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]

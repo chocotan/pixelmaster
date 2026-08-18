@@ -199,14 +199,14 @@ impl HalideClient {
 
     pub(crate) fn active_source_metadata_contract(
         &self,
-    ) -> Option<(RevisionSnapshot, SourceMetadata)> {
+    ) -> Option<(RevisionSnapshot, SourceEncoding, SourceMetadata)> {
         let active = self.lifecycle.active_snapshot()?;
         let descriptor = self.replay.get(&ReplayKey::Source)?.mapping.descriptor();
-        let (_, metadata, source_analysis_revision) = self.source_contract?;
+        let (encoding, metadata, source_analysis_revision) = self.source_contract?;
         (descriptor.source_id == active.source_id
             && descriptor.revision == active.source_revision
             && source_analysis_revision == active.source_analysis_revision)
-            .then_some((active, metadata))
+            .then_some((active, encoding, metadata))
     }
 
     pub fn worker_pid(&self) -> u32 {

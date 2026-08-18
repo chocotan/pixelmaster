@@ -68,6 +68,7 @@ inline constexpr int kToneLowEv = 168;
 inline constexpr int kToneMedianEv = 169;
 inline constexpr int kToneHighEv = 170;
 inline constexpr int kLocalSemantic = 171;
+inline constexpr int kSourceRawDefaults = 172;
 
 inline Expr finite_or_zero(Expr value) {
   return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);
@@ -282,6 +283,43 @@ inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
                               centered * high_span);
   };
   return clamp(position_ev(mapped) - position_ev(position), -2.0f, 2.0f);
+}
+
+inline Expr raw_default_mapped_luma(Expr luma) {
+  // Scene-linear RAW view transform. The anchors are independent clean-room
+  // calibration against the paired PixelCake and darktable default exports:
+  // darken lifted low shadows, place the subject midtones, then roll bright
+  // scene values into the display range. Raster sources bypass this function.
+  // All coordinates are linear-light equivalents of display-sRGB anchors.
+  constexpr float x0 = 0.00000000f, y0 = 0.00000000f;
+  constexpr float x1 = 0.00367142f, y1 = 0.00147059f;
+  constexpr float x2 = 0.00575395f, y2 = 0.00255418f;
+  constexpr float x3 = 0.01065485f, y3 = 0.00564232f;
+  constexpr float x4 = 0.01983697f, y4 = 0.01825751f;
+  constexpr float x5 = 0.03373134f, y5 = 0.04658303f;
+  constexpr float x6 = 0.09811617f, y6 = 0.12939102f;
+  constexpr float x7 = 0.13998490f, y7 = 0.40779508f;
+  constexpr float x8 = 0.28029409f, y8 = 0.68840608f;
+  constexpr float x9 = 0.40376253f, y9 = 0.80333592f;
+  constexpr float x10 = 1.00000000f, y10 = 1.00000000f;
+  constexpr float d0 = 0.40055074f, d9 = 0.32984187f;
+  constexpr float m1 = 0.45264817f, m2 = 0.56998129f;
+  constexpr float m3 = 0.86397968f, m4 = 1.64151456f;
+  constexpr float m5 = 1.57723192f, m6 = 2.15538633f;
+  constexpr float m7 = 3.07502361f, m8 = 1.27040011f;
+  constexpr float m9 = 0.48708615f;
+  Expr value = clamp(finite_or_zero(luma), 0.0f, 1.0f);
+  return select(
+      value < x1, monotone_segment(value, x0, x1, y0, y1, d0, m1),
+      value < x2, monotone_segment(value, x1, x2, y1, y2, m1, m2),
+      value < x3, monotone_segment(value, x2, x3, y2, y3, m2, m3),
+      value < x4, monotone_segment(value, x3, x4, y3, y4, m3, m4),
+      value < x5, monotone_segment(value, x4, x5, y4, y5, m4, m5),
+      value < x6, monotone_segment(value, x5, x6, y5, y6, m5, m6),
+      value < x7, monotone_segment(value, x6, x7, y6, y7, m6, m7),
+      value < x8, monotone_segment(value, x7, x8, y7, y8, m7, m8),
+      value < x9, monotone_segment(value, x8, x9, y8, y9, m8, m9),
+      monotone_segment(value, x9, x10, y9, y10, m9, d9));
 }
 
 inline Expr brightness_mapped_luma(Expr luma, Expr brightness) {
