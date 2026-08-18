@@ -410,11 +410,20 @@ public:
     Expr hsl_lightness = 0.0f;
     constexpr float hsl_sector_centers_degrees[8] = {
         0.0f, 30.0f, 60.0f, 120.0f, 180.0f, 240.0f, 275.0f, 320.0f};
+    // Per-sector radii: falloff reaches zero between adjacent centers instead
+    // of a fixed +/-45 degrees. The red (0) and orange (30) centers are only
+    // 30 degrees apart, so the old fixed radius kept brown hair (~20 degrees)
+    // under strong red weight. Darktable colorzones uses narrow, non-uniform
+    // band falloffs; these radii are independently derived from the actual
+    // center spacing: max(16, half the larger adjacent gap + 6).
+    constexpr float hsl_sector_radii_degrees[8] = {
+        26.0f, 21.0f, 36.0f, 36.0f, 36.0f, 36.0f, 28.5f, 28.5f};
     for (int sector = 0; sector < 8; ++sector) {
       Expr center = hsl_sector_centers_degrees[sector] / 360.0f;
+      Expr radius = hsl_sector_radii_degrees[sector] / 360.0f;
       Expr distance = abs(curved_hue - center);
       distance = min(distance, 1.0f - distance);
-      Expr weight = clamp(1.0f - distance * 8.0f, 0.0f, 1.0f);
+      Expr weight = clamp(1.0f - distance / radius, 0.0f, 1.0f);
       weight = weight * weight * (3.0f - 2.0f * weight);
       hsl_hue_shift += weight *
                        clamp(p(kHslBase + sector * 3), -100.0f, 100.0f) *
@@ -426,6 +435,11 @@ public:
                        clamp(p(kHslBase + sector * 3 + 2), -100.0f, 100.0f) /
                        100.0f * 0.25f;
     }
+    // Darktable colorzones (smooth mode) fades hue rotation toward zero for
+    // desaturated pixels; lightness still applies. Without this, dark brown
+    // hair is hue-rotated by the red sector even though its chroma is low.
+    Expr hsl_hue_gate = smooth_unit((curved_saturation - 0.04f) / 0.08f);
+    hsl_hue_shift *= hsl_hue_gate;
     Func hsl_controls{"u5_hsl_controls"};
     hsl_controls(x, y, c) = select(c == 0, hsl_hue_shift, c == 1,
                                    max(hsl_saturation, 0.0f), hsl_lightness);

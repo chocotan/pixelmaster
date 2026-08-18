@@ -236,15 +236,28 @@ inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
   // the Lightroom-style endpoint distinction (shadows/highlights do not move
   // pure black/white). Darktable's smooth, overlapping EV neighborhoods
   // motivate the semantics; the spline and constants here are independent.
-  Expr y0 = x0 + black_response * 0.060f;
-  Expr y1 = x1 + black_response * 0.046f + shadow_response * 0.040f;
-  Expr y2 = x2 + black_response * 0.021f + shadow_response * 0.100f;
-  Expr y3 = x3 + black_response * 0.005f + shadow_response * 0.045f +
-            highlight_response * 0.045f + white_response * 0.005f;
-  Expr y4 = x4 + shadow_response * 0.008f + highlight_response * 0.100f +
-            white_response * 0.021f;
-  Expr y5 = x5 + highlight_response * 0.040f + white_response * 0.046f;
-  Expr y6 = x6 + white_response * 0.060f;
+  // Full-scale slider travel now maps near darktable toneequal node strength
+  // (up to ~2 EV at the owned anchor) instead of the earlier ~0.6 EV.
+  Expr y0 = x0 + black_response * 0.200f;
+  Expr y1 = x1 + black_response * 0.153f + shadow_response * 0.100f;
+  Expr y2 = x2 + black_response * 0.070f + shadow_response * 0.250f;
+  Expr y3 = x3 + black_response * 0.017f + shadow_response * 0.112f +
+            highlight_response * 0.158f + white_response * 0.015f;
+  Expr y4 = x4 + shadow_response * 0.020f + highlight_response * 0.350f +
+            white_response * 0.050f;
+  Expr y5 = x5 + highlight_response * 0.140f + white_response * 0.100f;
+  Expr y6 = x6 + white_response * 0.160f;
+  // Opposing zone sliders (e.g. shadows up + highlights down) can invert
+  // anchor order before the spline runs. Enforce non-decreasing anchors with
+  // a forward running maximum; identity input keeps every anchor unchanged,
+  // and single-zone inputs never invert because each zone decays monoton
+  // toward its neighbors. (independently derived; isotonic-style guard)
+  y1 = max(y1, y0);
+  y2 = max(y2, y1);
+  y3 = max(y3, y2);
+  y4 = max(y4, y3);
+  y5 = max(y5, y4);
+  y6 = max(y6, y5);
   Expr d0 = (y1 - y0) / (x1 - x0);
   Expr d1 = (y2 - y1) / (x2 - x1);
   Expr d2 = (y3 - y2) / (x3 - x2);
