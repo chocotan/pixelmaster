@@ -410,20 +410,34 @@ public:
     Expr hsl_lightness = 0.0f;
     constexpr float hsl_sector_centers_degrees[8] = {
         0.0f, 30.0f, 60.0f, 120.0f, 180.0f, 240.0f, 275.0f, 320.0f};
-    // Per-sector radii: falloff reaches zero between adjacent centers instead
-    // of a fixed +/-45 degrees. The red (0) and orange (30) centers are only
-    // 30 degrees apart, so the old fixed radius kept brown hair (~20 degrees)
-    // under strong red weight. Darktable colorzones uses narrow, non-uniform
-    // band falloffs; these radii are independently derived from the actual
-    // center spacing: max(16, half the larger adjacent gap + 6).
-    constexpr float hsl_sector_radii_degrees[8] = {
-        26.0f, 21.0f, 36.0f, 36.0f, 36.0f, 36.0f, 28.5f, 28.5f};
+    // Per-sector falloff: each sector's influence reaches zero exactly at
+    // its adjacent sector CENTERS (asymmetric spans toward the left/right
+    // neighbor). This yields a partition of unity - the summed weight is 1.0
+    // at every hue - so no hue is unserved and neighbor bands hand off
+    // continuously at each center. The fixed +/-45 degree radius used before
+    // both under-served mid-gap hues (90/150/210/300 degrees fell to ~0.15
+    // total) and let the red (0) sector cover brown hair (~20 degrees), since
+    // red and orange centers are only 30 degrees apart. Darktable colorzones
+    // bands tile the hue circle; these spans are independently derived from
+    // the actual center spacing. Minimum absolute span 16 degrees guards the
+    // tightest gaps.
+    constexpr float hsl_sector_left_spans_degrees[8] = {
+        40.0f, 30.0f, 30.0f, 60.0f, 60.0f, 60.0f, 35.0f, 45.0f};
+    constexpr float hsl_sector_right_spans_degrees[8] = {
+        30.0f, 30.0f, 60.0f, 60.0f, 60.0f, 35.0f, 45.0f, 40.0f};
     for (int sector = 0; sector < 8; ++sector) {
       Expr center = hsl_sector_centers_degrees[sector] / 360.0f;
-      Expr radius = hsl_sector_radii_degrees[sector] / 360.0f;
+      Expr left_span = hsl_sector_left_spans_degrees[sector] / 360.0f;
+      Expr right_span = hsl_sector_right_spans_degrees[sector] / 360.0f;
       Expr distance = abs(curved_hue - center);
       distance = min(distance, 1.0f - distance);
-      Expr weight = clamp(1.0f - distance / radius, 0.0f, 1.0f);
+      Expr signed_distance = select(curved_hue - center > 0.5f,
+                                    distance - 1.0f,
+                                    select(curved_hue - center < -0.5f,
+                                           distance + 1.0f,
+                                           curved_hue - center));
+      Expr span = select(signed_distance < 0.0f, left_span, right_span);
+      Expr weight = clamp(1.0f - distance / span, 0.0f, 1.0f);
       weight = weight * weight * (3.0f - 2.0f * weight);
       hsl_hue_shift += weight *
                        clamp(p(kHslBase + sector * 3), -100.0f, 100.0f) *
