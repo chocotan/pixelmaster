@@ -14,10 +14,6 @@ import { WbPanel } from "./components/panels/WbPanel";
 import { HslPanel } from "./components/panels/HslPanel";
 import { LocalTonePanel } from "./components/panels/LocalTonePanel";
 import { CalibrationPanel } from "./components/panels/CalibrationPanel";
-import { LevelsEditor } from "./components/LevelsEditor";
-import { ColorEditor } from "./components/ColorEditor";
-import { ColorGrading } from "./components/ColorGrading";
-import { rgbToHsl255 } from "./utils/color";
 import Filmstrip from "./components/Filmstrip";
 import AiPanel from "./components/AiPanel";
 import BeautyPanel from "./components/panels/BeautyPanel";
@@ -53,7 +49,6 @@ export default function App() {
   const currentIndex = useStore((s) => s.currentIndex);
   const inpaintEnabled = useStore((s) => s.inpaintEnabled);
   const wbPickerArmed = useStore((s) => s.wbPicker);
-  const cePickerArmed = useStore((s) => s.cePicker);
   const inpaintStrokes = useStore((s) => s.inpaintStrokes);
   const [draftStroke, setDraftStroke] = useState<InpaintStroke | null>(null);
   // ---- 按住看原图：overlay 独立 <img>，不触碰主 canvas，避免与渲染循环竞争 ----
@@ -263,11 +258,6 @@ export default function App() {
         useStore.getState().setWbPicker(false);
         return;
       }
-      if (useStore.getState().cePicker) {
-        event.preventDefault();
-        useStore.getState().setCePicker(false);
-        return;
-      }
       if (!useStore.getState().inpaintEnabled) return;
       event.preventDefault();
       if (cancelActiveStrokeRef.current) {
@@ -345,46 +335,6 @@ export default function App() {
       const point = sourcePointAt(e.clientX, e.clientY);
       store.setWbPicker(false);
       if (point) void requestWbSample(point);
-      return;
-    }
-    // 色彩编辑器吸管：采样 6×6 均值 → HSL 选区中心
-    if (store.cePicker) {
-      const pt = sourcePointAt(e.clientX, e.clientY);
-      const src = store.source;
-      if (pt && src) {
-        const cx = Math.min(
-          canvas.width - 1,
-          Math.max(0, Math.round((pt.x / src.width) * canvas.width)),
-        );
-        const cy = Math.min(
-          canvas.height - 1,
-          Math.max(0, Math.round((pt.y / src.height) * canvas.height)),
-        );
-        const ctx = canvas.getContext("2d");
-        if (ctx) {
-          const half = 3;
-          const sx = Math.max(0, cx - half);
-          const sy = Math.max(0, cy - half);
-          const data = ctx.getImageData(
-            sx,
-            sy,
-            Math.min(canvas.width - sx, half * 2),
-            Math.min(canvas.height - sy, half * 2),
-          ).data;
-          let r = 0;
-          let g = 0;
-          let b = 0;
-          const n = data.length / 4;
-          for (let i = 0; i < data.length; i += 4) {
-            r += data[i];
-            g += data[i + 1];
-            b += data[i + 2];
-          }
-          const [h, s2, l] = rgbToHsl255(r / n, g / n, b / n);
-          store.pickColorEditor(h, s2, l);
-        }
-      }
-      store.setCePicker(false);
       return;
     }
     if (store.inpaintEnabled) {
@@ -567,7 +517,7 @@ export default function App() {
                 touchAction: inpaintEnabled ? "none" : "auto",
               }}
               className={`absolute rounded shadow-2xl ${
-                inpaintEnabled || wbPickerArmed || cePickerArmed ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"
+                inpaintEnabled || wbPickerArmed ? "cursor-crosshair" : "cursor-grab active:cursor-grabbing"
               }`}
             />
           ) : null}
@@ -695,24 +645,12 @@ export default function App() {
             </Section>
           ))}
 
-          <Section title="色阶" open onReset={() => resetParams(["levelsInBlack", "levelsInWhite", "levelsGamma", "levelsOutBlack", "levelsOutWhite", "levelsRgb"])}>
-            <LevelsEditor />
-          </Section>
-
           <Section title="曲线" open onReset={resetCurves}>
             <CurveEditor />
           </Section>
 
           <Section title="HSL 混色" onReset={() => resetParams(["hsl"])}>
             <HslPanel />
-          </Section>
-
-          <Section title="色彩编辑器" onReset={() => resetParams(["ceSelections", "ceShowMask"])}>
-            <ColorEditor />
-          </Section>
-
-          <Section title="颜色分级" onReset={() => resetParams(["cgShH", "cgShS", "cgShL", "cgMidH", "cgMidS", "cgMidL", "cgHiH", "cgHiS", "cgHiL", "cgBlend", "cgBalance"])}>
-            <ColorGrading />
           </Section>
 
           {PANELS.slice(1).map((p) => (

@@ -7,6 +7,7 @@ build = "build.rs"
 [lib]
 name = "pm_engine"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib", "staticlib"]
 
 [[bin]]
 name = "tonecheck"
@@ -19,6 +20,10 @@ path = "src/bin/halidecandidate.rs"
 [[bin]]
 name = "visualcheck"
 path = "src/bin/visualcheck.rs"
+
+[[bin]]
+name = "capismoke"
+path = "src/bin/capismoke.rs"
 
 [build-dependencies]
 bindgen = "0.72"

@@ -31,25 +31,39 @@ build_root="$(mktemp -d "$PM_BUILD_TMP/halide-backend-build.XXXXXX")"
 cleanup_build_root() { rm -rf "$build_root"; }
 trap cleanup_build_root EXIT
 
-for backend in cuda opencl cpu; do
-  case "$backend" in
-    cuda) features=halide-aot ;;
-    opencl) features=halide-opencl ;;
-    cpu) features=halide-cpu ;;
-  esac
-  target_dir="$build_root/target-$backend"
-  log="$out_dir/build-$backend.log"
-  # Rust compilation uses four jobs; qualified AOT generation remains serial.
-  CARGO_BUILD_JOBS=4 PM_HALIDE_BUILD_JOBS=1 CARGO_TARGET_DIR="$target_dir" cargo build \
-    --manifest-path "$repo_root/src-tauri/Cargo.toml" \
-    -p pm-halide-worker --no-default-features --features "$features" \
-    --release --bin pm-halide-worker >"$log" 2>&1 || {
-      tail -100 "$log" >&2
-      exit 3
-    }
+# Build all three backends in parallel; each backend still pins
+# PM_HALIDE_BUILD_JOBS for its qualified AOT generation.
+build_one_worker() {
+  local backend="$1" features="$2"
+  local target_dir="$build_root/target-$backend"
+  local log="$out_dir/build-$backend.log"
+  CARGO_BUILD_JOBS=8 PM_HALIDE_BUILD_JOBS="$pm_worker_jobs" \
+    CARGO_TARGET_DIR="$target_dir" cargo build \
+      --manifest-path "$repo_root/src-tauri/Cargo.toml" \
+      -p pm-halide-worker --no-default-features --features "$features" \
+      --release --bin pm-halide-worker >"$log" 2>&1 || {
+        tail -100 "$log" >&2
+        exit 3
+      }
   chmod 600 "$log"
-  worker="$target_dir/release/pm-halide-worker"
+  local worker="$target_dir/release/pm-halide-worker"
   [[ -x "$worker" && ! -L "$worker" ]] || { printf 'missing %s worker\n' "$backend" >&2; exit 3; }
+}
+pm_worker_jobs="${PM_HALIDE_BUILD_JOBS:-6}"
+build_one_worker cuda halide-aot &
+cuda_pid=$!
+build_one_worker opencl halide-opencl &
+opencl_pid=$!
+build_one_worker cpu halide-cpu &
+cpu_pid=$!
+fail=0
+wait "$cuda_pid" || fail=1
+wait "$opencl_pid" || fail=1
+wait "$cpu_pid" || fail=1
+(( fail == 0 )) || exit 3
+for backend in cuda opencl cpu; do
+  target_dir="$build_root/target-$backend"
+  worker="$target_dir/release/pm-halide-worker"
   identity="$($worker aot-build-identity)"
   jq -e --arg backend "$backend" '.schema_version == 3 and .backend == $backend' <<<"$identity" >/dev/null
   aot_dir="$(jq -r '.aot_build_dir' <<<"$identity")"

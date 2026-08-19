@@ -154,7 +154,6 @@ sample_inpaint_patch(const Halide::Func &bounded_atlas,
 
 template <typename ParameterReader>
 inline Halide::Expr finish_color_channel(const Halide::Func &graded_rgb,
-                                         const Halide::Func &editor_controls,
                                          Halide::Expr x, Halide::Expr y,
                                          Halide::Expr c,
                                          const ParameterReader &parameter) {
@@ -171,7 +170,7 @@ inline Halide::Expr finish_color_channel(const Halide::Func &graded_rgb,
   Expr vibrance =
       clamp(parameter(pixelmaster::graph::kVibrance) / 100.0f, -1.0f, 1.0f);
   Expr raw_default_saturation =
-      select(parameter(pixelmaster::graph::kSourceRawDefaults) > 0.5f, 0.82f,
+      select(parameter(pixelmaster::graph::kSourceRawDefaults) > 0.5f, 0.88f,
              1.0f);
   Expr color_factor =
       raw_default_saturation *
@@ -179,10 +178,7 @@ inline Halide::Expr finish_color_channel(const Halide::Func &graded_rgb,
   Expr saturated =
       select(saturation <= -0.999f, final_luma,
              final_luma + (graded_rgb(x, y, c) - final_luma) * color_factor);
-  return select(
-      parameter(pixelmaster::graph::kColorEditorShowMask) > 0.5f,
-      editor_controls(x, y, 0),
-      clamp(pixelmaster::graph::finite_or_zero(saturated), 0.0f, 1.0f));
+  return clamp(pixelmaster::graph::finite_or_zero(saturated), 0.0f, 1.0f);
 }
 
 inline Halide::Expr pack_rgba8(Halide::Expr red, Halide::Expr green,

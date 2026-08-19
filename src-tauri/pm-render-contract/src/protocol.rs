@@ -23,7 +23,7 @@ pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
 pub const RENDER_SCHEMA_REVISION: u64 = 9;
-pub const AOT_PIPELINE_REVISION: u64 = 15;
+pub const AOT_PIPELINE_REVISION: u64 = 16;
 pub const RENDER_PARAMETER_FLOATS: usize = 256;
 
 pub mod render_parameter_index {
@@ -113,9 +113,6 @@ impl Default for RenderParameterBlock {
         block.set(index::LEVELS_GAMMA, 1.0);
         block.set(index::LEVELS_OUT_WHITE, 1.0);
         block.set(index::APPLY_CURVE, 1.0);
-        block.set(index::GRADING_BASE, 220.0);
-        block.set(index::GRADING_BASE + 6, 40.0);
-        block.set(index::GRADING_BASE + 9, 50.0);
         block.set(index::SHARPEN_RADIUS, 1.0);
         block.set(index::SHARPEN_DETAIL, 25.0);
         block.set(index::KEEP_TEXTURE, 50.0);

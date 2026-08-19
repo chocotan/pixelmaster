@@ -169,33 +169,35 @@ inline Expr white_balance_channel(Expr red, Expr green, Expr blue, Expr channel,
   Expr destination_white_z =
       (1.0f - destination_x - destination_y) / destination_y;
 
-  Expr source_l = 0.8951f * source_white_x + 0.2664f - 0.1614f * source_white_z;
+  Expr source_l =
+      0.401288f * source_white_x + 0.650173f - 0.051461f * source_white_z;
   Expr source_m =
-      -0.7502f * source_white_x + 1.7135f + 0.0367f * source_white_z;
-  Expr source_s = 0.0389f * source_white_x - 0.0685f + 1.0296f * source_white_z;
-  Expr destination_l =
-      0.8951f * destination_white_x + 0.2664f - 0.1614f * destination_white_z;
-  Expr destination_m =
-      -0.7502f * destination_white_x + 1.7135f + 0.0367f * destination_white_z;
-  Expr destination_s =
-      0.0389f * destination_white_x - 0.0685f + 1.0296f * destination_white_z;
+      -0.250268f * source_white_x + 1.204414f + 0.045854f * source_white_z;
+  Expr source_s =
+      -0.002079f * source_white_x + 0.048952f + 0.953127f * source_white_z;
+  Expr destination_l = 0.401288f * destination_white_x + 0.650173f -
+                       0.051461f * destination_white_z;
+  Expr destination_m = -0.250268f * destination_white_x + 1.204414f +
+                       0.045854f * destination_white_z;
+  Expr destination_s = -0.002079f * destination_white_x + 0.048952f +
+                       0.953127f * destination_white_z;
 
   Expr xyz_x = 0.4124564f * red + 0.3575761f * green + 0.1804375f * blue;
   Expr xyz_y = 0.2126729f * red + 0.7151522f * green + 0.0721750f * blue;
   Expr xyz_z = 0.0193339f * red + 0.1191920f * green + 0.9503041f * blue;
-  Expr cone_l = 0.8951f * xyz_x + 0.2664f * xyz_y - 0.1614f * xyz_z;
-  Expr cone_m = -0.7502f * xyz_x + 1.7135f * xyz_y + 0.0367f * xyz_z;
-  Expr cone_s = 0.0389f * xyz_x - 0.0685f * xyz_y + 1.0296f * xyz_z;
+  Expr cone_l = 0.401288f * xyz_x + 0.650173f * xyz_y - 0.051461f * xyz_z;
+  Expr cone_m = -0.250268f * xyz_x + 1.204414f * xyz_y + 0.045854f * xyz_z;
+  Expr cone_s = -0.002079f * xyz_x + 0.048952f * xyz_y + 0.953127f * xyz_z;
   cone_l *= destination_l / source_l;
   cone_m *= destination_m / source_m;
   cone_s *= destination_s / source_s;
 
   Expr adapted_x =
-      0.9869929f * cone_l - 0.1470543f * cone_m + 0.1599627f * cone_s;
+      1.8620679f * cone_l - 1.0112546f * cone_m + 0.1491868f * cone_s;
   Expr adapted_y =
-      0.4323053f * cone_l + 0.5183603f * cone_m + 0.0492912f * cone_s;
+      0.3875265f * cone_l + 0.6214474f * cone_m - 0.0089740f * cone_s;
   Expr adapted_z =
-      -0.0085287f * cone_l + 0.0400428f * cone_m + 0.9684867f * cone_s;
+      -0.0158415f * cone_l - 0.0341229f * cone_m + 1.0499644f * cone_s;
   Expr output_red =
       3.2404542f * adapted_x - 1.5371385f * adapted_y - 0.4985314f * adapted_z;
   Expr output_green =
@@ -286,40 +288,25 @@ inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
 }
 
 inline Expr raw_default_mapped_luma(Expr luma) {
-  // Scene-linear RAW view transform. The anchors are independent clean-room
-  // calibration against the paired PixelCake and darktable default exports:
-  // darken lifted low shadows, place the subject midtones, then roll bright
-  // scene values into the display range. Raster sources bypass this function.
-  // All coordinates are linear-light equivalents of display-sRGB anchors.
-  constexpr float x0 = 0.00000000f, y0 = 0.00000000f;
-  constexpr float x1 = 0.00367142f, y1 = 0.00147059f;
-  constexpr float x2 = 0.00553196f, y2 = 0.00255418f;
-  constexpr float x3 = 0.01049473f, y3 = 0.00564232f;
-  constexpr float x4 = 0.02006887f, y4 = 0.01825751f;
-  constexpr float x5 = 0.03310477f, y5 = 0.04658303f;
-  constexpr float x6 = 0.06281455f, y6 = 0.12939102f;
-  constexpr float x7 = 0.14362464f, y7 = 0.40779508f;
-  constexpr float x8 = 0.27921205f, y8 = 0.68840608f;
-  constexpr float x9 = 0.39444400f, y9 = 0.80333592f;
-  constexpr float x10 = 1.00000000f, y10 = 1.00000000f;
-  constexpr float d0 = 0.40054985f, d9 = 0.32476613f;
-  constexpr float m1 = 0.47465612f, m2 = 0.60167580f;
-  constexpr float m3 = 0.84531621f, m4 = 1.64048005f;
-  constexpr float m5 = 2.44201263f, m6 = 3.08146908f;
-  constexpr float m7 = 2.58582265f, m8 = 1.34606258f;
-  constexpr float m9 = 0.48998382f;
-  Expr value = clamp(finite_or_zero(luma), 0.0f, 1.0f);
-  return select(
-      value < x1, monotone_segment(value, x0, x1, y0, y1, d0, m1),
-      value < x2, monotone_segment(value, x1, x2, y1, y2, m1, m2),
-      value < x3, monotone_segment(value, x2, x3, y2, y3, m2, m3),
-      value < x4, monotone_segment(value, x3, x4, y3, y4, m3, m4),
-      value < x5, monotone_segment(value, x4, x5, y4, y5, m4, m5),
-      value < x6, monotone_segment(value, x5, x6, y5, y6, m5, m6),
-      value < x7, monotone_segment(value, x6, x7, y6, y7, m6, m7),
-      value < x8, monotone_segment(value, x7, x8, y7, y8, m7, m8),
-      value < x9, monotone_segment(value, x8, x9, y8, y9, m8, m9),
-      monotone_segment(value, x9, x10, y9, y10, m9, d9));
+  // Scene-referred RAW view transform. This is an independent implementation
+  // of the generalized log-logistic film/paper response used by modern
+  // darktable sigmoid workflows: a fixed scene-exposure gain (the module
+  // stack applies roughly +0.7 EV plus bias compensation by default), a
+  // fixed middle grey, and no paper skew. RGB ratios are restored by the
+  // caller; the white end is normalized so scene 1.0 maps to display 1.0.
+  constexpr float middle_grey = 0.1845f;
+  constexpr float scene_exposure_gain = 2.25f; // +1.17 EV
+  constexpr float film_power = 1.7f;
+  constexpr float paper_power = 1.0f;
+  constexpr float paper_exposure = 0.24981668f; // grey^1.7 * (1/grey - 1)
+  Expr scene = max(finite_or_zero(luma) * scene_exposure_gain, 0.0f);
+  Expr film_response = pow(scene, film_power);
+  Expr mapped = pow(film_response / (paper_exposure + film_response),
+                    paper_power);
+  Expr white_film = pow(Expr(scene_exposure_gain), film_power);
+  Expr white_mapped =
+      pow(white_film / (paper_exposure + white_film), paper_power);
+  return clamp(mapped / white_mapped, 0.0f, 1.0f);
 }
 
 inline Expr brightness_mapped_luma(Expr luma, Expr brightness) {

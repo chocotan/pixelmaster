@@ -32,7 +32,7 @@ fn portrait_controls_pack_into_versioned_slots() {
     assert_eq!(snapshot.schema_revision, HALIDE_PARAMETER_SCHEMA_REVISION);
     assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 10);
     assert_eq!(RENDER_SCHEMA_REVISION, 9);
-    assert_eq!(AOT_PIPELINE_REVISION, 15);
+    assert_eq!(AOT_PIPELINE_REVISION, 16);
     assert_eq!(block.as_flat_vec().len(), RENDER_PARAMETER_FLOATS);
     for (index, expected) in [
         (indices::SKIN_SMOOTH, 91.0),

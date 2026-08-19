@@ -235,24 +235,6 @@ fn presets() -> Vec<Preset> {
             local_mask: false,
         },
         Preset {
-            name: "color-grading-teal-orange".into(),
-            params: AdjustParams {
-                cg_sh_h: 210.0,
-                cg_sh_s: 35.0,
-                cg_sh_l: -8.0,
-                cg_mid_h: 28.0,
-                cg_mid_s: 12.0,
-                cg_hi_h: 42.0,
-                cg_hi_s: 30.0,
-                cg_hi_l: 8.0,
-                cg_blend: 45.0,
-                cg_balance: 5.0,
-                ..d
-            },
-            curve: CurveSetup::Linear,
-            local_mask: false,
-        },
-        Preset {
             name: "calibration-primary-shift".into(),
             params: AdjustParams {
                 calib_rh: 35.0,
@@ -321,19 +303,6 @@ fn presets() -> Vec<Preset> {
         },
     ];
 
-    let mut levels_rgb = d.levels_rgb;
-    levels_rgb[0] = [0.02, 0.98, 1.10, 0.0, 0.96];
-    levels_rgb[2] = [0.0, 1.0, 0.90, 0.02, 1.0];
-    result.insert(
-        9,
-        Preset {
-            name: "levels-rgb".into(),
-            params: AdjustParams { levels_rgb, ..d },
-            curve: CurveSetup::Linear,
-            local_mask: false,
-        },
-    );
-
     let mut hsl = d.hsl;
     hsl[0] = [8.0, -8.0, 6.0];
     hsl[1] = [-6.0, 20.0, 12.0];
@@ -353,35 +322,6 @@ fn presets() -> Vec<Preset> {
         },
     );
 
-    let mut ce_selections = d.ce_selections;
-    ce_selections[0] = [
-        1.0, 22.0, 70.0, 48.0, 16.0, 45.0, 35.0, 45.0, -8.0, 18.0, 8.0, 25.0,
-    ];
-    ce_selections[1] = [
-        1.0, 225.0, 55.0, 38.0, 20.0, 50.0, 40.0, 50.0, 10.0, 20.0, -8.0, 15.0,
-    ];
-    result.insert(
-        16,
-        Preset {
-            name: "color-editor-two-selections".into(),
-            params: AdjustParams { ce_selections, ..d },
-            curve: CurveSetup::Linear,
-            local_mask: false,
-        },
-    );
-    result.insert(
-        17,
-        Preset {
-            name: "color-editor-mask".into(),
-            params: AdjustParams {
-                ce_selections,
-                ce_show_mask: 1.0,
-                ..d
-            },
-            curve: CurveSetup::Linear,
-            local_mask: false,
-        },
-    );
     result
 }
 

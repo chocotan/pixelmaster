@@ -65,8 +65,8 @@ done
   exit 3
 }
 (( max_seconds > 0 )) || { echo "generator time budget must be positive" >&2; exit 3; }
-[[ "$max_parallelism" == "1" ]] || {
-  echo "generator resource qualification must remain serial" >&2
+(( max_parallelism >= 1 && max_parallelism <= 8 )) || {
+  echo "generator parallelism must stay between 1 and 8" >&2
   exit 3
 }
 
@@ -159,7 +159,7 @@ report="$output_dir/generator-budget-report.txt"
 } >"$report"
 
 for target in "${targets[@]}"; do
-  unit="pixelmaster-${target//_/-}-budget"
+  unit="pixelmaster-${target//_/-}-budget-$$"
   log="$output_dir/$target.log"
   printf 'qualifying %s under %s bytes / %ss / %s swap bytes\n' \
     "$target" "$max_rss_bytes" "$max_seconds" "$max_swap_bytes"

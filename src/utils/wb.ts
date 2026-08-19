@@ -1,18 +1,18 @@
-// 白平衡工具：与 engine shader 相同的 Bradford CAT 数学（kelvin2xy 多项式 + 矩阵常量），
+// 白平衡工具：与 engine shader 相同的 CAT16 数学（kelvin2xy 多项式 + 矩阵常量），
 // 用于吸管拾取白平衡：求解 (kelvin, tint) 使采样像素在中性化后 R≈G≈B。
 
 type Vec3 = [number, number, number];
 type Mat3 = [Vec3, Vec3, Vec3]; // 行主序
 
-const BRADFORD: Mat3 = [
-  [0.8951, 0.2664, -0.1614],
-  [-0.7502, 1.7135, 0.0367],
-  [0.0389, -0.0685, 1.0296],
+const CAT16: Mat3 = [
+  [0.401288, 0.650173, -0.051461],
+  [-0.250268, 1.204414, 0.045854],
+  [-0.002079, 0.048952, 0.953127],
 ];
-const BRADFORD_I: Mat3 = [
-  [0.9869929, -0.1470543, 0.1599627],
-  [0.4323053, 0.5183603, 0.0492912],
-  [-0.0085287, 0.0400428, 0.9684867],
+const CAT16_I: Mat3 = [
+  [1.8620679, -1.0112546, 0.1491868],
+  [0.3875265, 0.6214474, -0.008974],
+  [-0.0158415, -0.0341229, 1.0499644],
 ];
 const SRGB2XYZ: Mat3 = [
   [0.4124564, 0.3575761, 0.1804375],
@@ -63,13 +63,13 @@ export function applyWb(c: Vec3, k: number, tint: number, referenceKelvin = 5250
   const dxy = kelvin2xy(referenceKelvin);
   const ws = xy2xyz(sxy);
   const wd = xy2xyz(dxy);
-  const ms = mul(BRADFORD, ws);
-  const md = mul(BRADFORD, wd);
+  const ms = mul(CAT16, ws);
+  const md = mul(CAT16, wd);
   const ratio: Vec3 = [md[0] / ms[0], md[1] / ms[1], md[2] / ms[2]];
   const xyz = mul(SRGB2XYZ, c);
-  const lms0 = mul(BRADFORD, xyz);
+  const lms0 = mul(CAT16, xyz);
   const lms: Vec3 = [lms0[0] * ratio[0], lms0[1] * ratio[1], lms0[2] * ratio[2]];
-  return mul(XYZ2SRGB, mul(BRADFORD_I, lms));
+  return mul(XYZ2SRGB, mul(CAT16_I, lms));
 }
 
 /** 牛顿迭代求解使采样像素中性化的 (kelvin, tint)。tint 内部单位 ±1（UI ±100）。 */

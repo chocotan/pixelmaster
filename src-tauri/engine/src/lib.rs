@@ -8,6 +8,7 @@
 use anyhow::Result;
 
 pub mod backend_selection;
+pub mod capi;
 pub mod decode;
 pub mod halide_client;
 pub mod halide_engine;
@@ -58,23 +59,6 @@ pub struct AdjustParams {
     pub texture: f32,          // -100..100 纹理（细尺度细节）
     pub clarity: f32,          // -100..100 清晰度（中尺度局部对比）
     pub dehaze: f32,           // -100..100 祛雾（去灰纱+饱和联动）
-    // ---- 色彩编辑器（多选区，Capture One Color Editor 语义）----
-    /// 4 个选区槽 × [active, hue, sat, light, hueWidth, hueSmooth, lightWidth, lightSmooth,
-    ///               shiftH, shiftS, shiftL, uniform]
-    pub ce_selections: [[f32; 12]; 4],
-    pub ce_show_mask: f32, // 0/1 显示所选色彩范围（所有选区并集）
-    // ---- 颜色分级（LR Color Grading 三轮）----
-    pub cg_sh_h: f32,  // 阴影轮色相 0..360
-    pub cg_sh_s: f32,  // 阴影轮饱和 0..100
-    pub cg_sh_l: f32,  // 阴影明度 -100..100
-    pub cg_mid_h: f32, // 中间调轮色相
-    pub cg_mid_s: f32,
-    pub cg_mid_l: f32,
-    pub cg_hi_h: f32, // 高光轮色相
-    pub cg_hi_s: f32,
-    pub cg_hi_l: f32,
-    pub cg_blend: f32,   // 混合 0..100（区域重叠度）
-    pub cg_balance: f32, // 平衡 -100..100（中间调轴心偏移）
     // ---- 校准（LR Calibration：三原色色度调整）----
     pub calib_rh: f32, // 红原色色相 -100..100（绕白点旋转 ±30°）
     pub calib_rs: f32, // 红原色饱和 -100..100
@@ -144,8 +128,6 @@ pub struct AdjustParams {
     /// 8 hue sectors (red, orange, yellow, green, aqua, blue, purple, magenta)
     /// x: hue shift -100..100, y: saturation -100..100, z: luminance -100..100
     pub hsl: [[f32; 3]; 8],
-    /// per-channel levels (R,G,B): [in_black, in_white, gamma, out_black, out_white]
-    pub levels_rgb: [[f32; 5]; 3],
 }
 
 impl Default for AdjustParams {
@@ -171,19 +153,6 @@ impl Default for AdjustParams {
             texture: 0.0,
             clarity: 0.0,
             dehaze: 0.0,
-            ce_selections: [[0.0; 12]; 4],
-            ce_show_mask: 0.0,
-            cg_sh_h: 220.0,
-            cg_sh_s: 0.0,
-            cg_sh_l: 0.0,
-            cg_mid_h: 0.0,
-            cg_mid_s: 0.0,
-            cg_mid_l: 0.0,
-            cg_hi_h: 40.0,
-            cg_hi_s: 0.0,
-            cg_hi_l: 0.0,
-            cg_blend: 50.0,
-            cg_balance: 0.0,
             calib_rh: 0.0,
             calib_rs: 0.0,
             calib_gh: 0.0,
@@ -249,7 +218,6 @@ impl Default for AdjustParams {
             mouth_size: 0.0,
             mouth_width: 0.0,
             hsl: [[0.0; 3]; 8],
-            levels_rgb: [[0.0, 1.0, 1.0, 0.0, 1.0]; 3],
         }
     }
 }

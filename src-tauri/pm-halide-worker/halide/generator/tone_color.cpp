@@ -372,33 +372,12 @@ public:
     display_rgb(x, y, c) =
         clamp(linear_to_srgb(display_linear), 0.0f, 1.0f);
 
-    auto apply_levels = [&](Expr value, Expr base) {
-      Expr input_black = clamp(p(base), 0.0f, 0.999f);
-      Expr input_white = clamp(p(base + 1), input_black + 0.001f, 1.0f);
-      Expr gamma = clamp(p(base + 2), 0.2f, 5.0f);
-      Expr output_black = clamp(p(base + 3), 0.0f, 1.0f);
-      Expr output_white = clamp(p(base + 4), output_black, 1.0f);
-      Expr normalized = clamp(
-          (value - input_black) / (input_white - input_black), 0.0f, 1.0f);
-      return lerp(output_black, output_white, pow(normalized, 1.0f / gamma));
-    };
-    auto curve_sample = [&](Expr value, Expr channel) {
-      Expr last = max(curve_samples - 1, 0);
-      Expr scaled =
-          clamp(value, 0.0f, 1.0f) * cast<float>(max(curve_samples - 1, 1));
-      Expr lower = clamp(cast<int>(floor(scaled)), 0, last);
-      Expr upper = clamp(lower + 1, 0, last);
-      Expr sampled_curve =
-          lerp(curves(lower * 4 + channel), curves(upper * 4 + channel),
-               scaled - floor(scaled));
-      return select(curve_samples >= 2 && p(kApplyCurve) > 0.5f,
-                    clamp(finite_or_zero(sampled_curve), 0.0f, 1.0f), value);
-    };
-    Expr leveled = apply_levels(display_rgb(x, y, c), kLevelsInBlack);
-    leveled = apply_levels(leveled, kRgbLevelsBase + c * 5);
-    Expr master_curve = curve_sample(leveled, 0);
+    // The legacy levels, tone-curve sidecar, color-editor, and color-grading
+    // stages were removed with their product controls. `curved` now passes
+    // the display transform straight into the HSL stage. The curve sidecar
+    // input remains wired for protocol compatibility and reads as identity.
     Func curved{"u5_curved"};
-    curved(x, y, c) = curve_sample(master_curve, c + 1);
+    curved(x, y, c) = display_rgb(x, y, c);
 
     Expr curved_max =
         max(curved(x, y, 0), max(curved(x, y, 1), curved(x, y, 2)));
@@ -477,146 +456,9 @@ public:
     hsl_rgb(x, y, c) = hsl_to_rgb_channel(
         adjusted_hsl_hue, adjusted_hsl_saturation, adjusted_hsl_lightness, c);
 
-    Expr editor_max =
-        max(hsl_rgb(x, y, 0), max(hsl_rgb(x, y, 1), hsl_rgb(x, y, 2)));
-    Expr editor_min =
-        min(hsl_rgb(x, y, 0), min(hsl_rgb(x, y, 1), hsl_rgb(x, y, 2)));
-    Expr editor_chroma = editor_max - editor_min;
-    Expr editor_lightness = (editor_max + editor_min) * 0.5f;
-    Expr editor_saturation = select(
-        editor_chroma <= 1e-6f, 0.0f,
-        editor_chroma / max(1.0f - abs(editor_lightness * 2.0f - 1.0f), 1e-6f));
-    Expr editor_hue =
-        atan2(1.7320508f * (hsl_rgb(x, y, 1) - hsl_rgb(x, y, 2)),
-              2.0f * hsl_rgb(x, y, 0) - hsl_rgb(x, y, 1) - hsl_rgb(x, y, 2)) /
-        6.2831853f;
-    editor_hue = select(editor_hue < 0.0f, editor_hue + 1.0f, editor_hue);
-    Expr selection_union = 0.0f;
-    Expr selection_hue_shift = 0.0f;
-    Expr selection_saturation = 0.0f;
-    Expr selection_lightness = 0.0f;
-    Expr uniform_weight = 0.0f;
-    Expr uniform_hue_delta = 0.0f;
-    Expr uniform_saturation = 0.0f;
-    for (int selection = 0; selection < 4; ++selection) {
-      auto selection_value = [&](int component) {
-        Expr sidecar = finite_or_zero(color_editor(selection * 12 + component));
-        return select(selection < color_selection_count, sidecar,
-                      p(kColorEditorBase + selection * 12 + component));
-      };
-      Expr active = clamp(selection_value(0), 0.0f, 1.0f);
-      Expr center_hue = selection_value(1) / 360.0f;
-      center_hue = center_hue - floor(center_hue);
-      Expr center_saturation = clamp(selection_value(2) / 100.0f, 0.0f, 1.0f);
-      Expr center_lightness = clamp(selection_value(3) / 100.0f, 0.0f, 1.0f);
-      Expr hue_distance = abs(editor_hue - center_hue);
-      hue_distance = min(hue_distance, 1.0f - hue_distance);
-      Expr hue_inner = clamp(selection_value(4), 0.0f, 180.0f) / 360.0f;
-      Expr hue_outer =
-          hue_inner + max(clamp(selection_value(5) / 100.0f, 0.0f, 1.0f) / 6.0f,
-                          1.0f / 360.0f);
-      Expr hue_weight =
-          1.0f - smooth_unit((hue_distance - hue_inner) /
-                             max(hue_outer - hue_inner, 1.0f / 360.0f));
-      Expr light_distance = abs(editor_lightness - center_lightness);
-      Expr light_inner = clamp(selection_value(6) / 100.0f, 0.0f, 1.0f);
-      Expr light_outer =
-          light_inner +
-          max(clamp(selection_value(7) / 100.0f, 0.0f, 1.0f) * 0.25f, 0.005f);
-      Expr light_weight =
-          1.0f - smooth_unit((light_distance - light_inner) /
-                             max(light_outer - light_inner, 0.005f));
-      Expr saturation_distance = abs(editor_saturation - center_saturation);
-      Expr saturated_weight =
-          1.0f - smooth_unit((saturation_distance - 0.12f) / 0.23f);
-      saturated_weight =
-          select(center_saturation > 0.25f,
-                 min(saturated_weight,
-                     smooth_unit((editor_saturation - 0.04f) / 0.10f)),
-                 saturated_weight);
-      Expr gray_weight =
-          1.0f - smooth_unit((center_saturation - 0.15f) / 0.10f);
-      Expr saturation_weight =
-          select(editor_saturation < 0.04f, gray_weight, saturated_weight);
-      Expr weight = active * hue_weight * light_weight * saturation_weight;
-      selection_union = max(selection_union, weight);
-      selection_hue_shift +=
-          weight * clamp(selection_value(8), -100.0f, 100.0f) * 0.35f / 360.0f;
-      selection_saturation +=
-          weight * clamp(selection_value(9), -100.0f, 100.0f) / 100.0f;
-      selection_lightness +=
-          weight * clamp(selection_value(10), -100.0f, 100.0f) / 100.0f * 0.25f;
-      Expr this_uniform =
-          weight * clamp(selection_value(11) / 100.0f, 0.0f, 1.0f);
-      uniform_weight += this_uniform;
-      Expr center_hue_delta = center_hue - editor_hue;
-      center_hue_delta = center_hue_delta - floor(center_hue_delta + 0.5f);
-      uniform_hue_delta += this_uniform * center_hue_delta;
-      uniform_saturation += this_uniform * center_saturation;
-    }
-    Expr uniform_mix = clamp(uniform_weight, 0.0f, 1.0f);
-    uniform_hue_delta = uniform_hue_delta / max(uniform_weight, 1e-6f);
-    Expr uniform_target_saturation =
-        uniform_saturation / max(uniform_weight, 1e-6f);
-    Func editor_controls{"u5_editor_controls"};
-    editor_controls(x, y, c) =
-        select(c == 0, selection_union, c == 1,
-               selection_hue_shift + uniform_hue_delta * uniform_mix, c == 2,
-               selection_saturation, c == 3, selection_lightness,
-               select(uniform_weight > 1e-6f, uniform_target_saturation,
-                      editor_saturation));
-    Expr adjusted_editor_hue = wrap_unit(editor_hue + editor_controls(x, y, 1));
-    Expr shifted_editor_saturation =
-        clamp(editor_saturation * max(1.0f + editor_controls(x, y, 2), 0.0f),
-              0.0f, 1.0f);
-    Expr adjusted_editor_saturation =
-        lerp(shifted_editor_saturation, editor_controls(x, y, 4), uniform_mix);
-    Expr adjusted_editor_lightness = clamp(
-        editor_lightness + editor_controls(x, y, 3) *
-                               (1.0f - abs(editor_lightness * 2.0f - 1.0f)),
-        0.0f, 1.0f);
-    Func editor_rgb{"u5_editor_rgb"};
-    editor_rgb(x, y, c) =
-        hsl_to_rgb_channel(adjusted_editor_hue, adjusted_editor_saturation,
-                           adjusted_editor_lightness, c);
-
-    Expr grading_luma =
-        clamp(editor_rgb(x, y, 0) * 0.2126f + editor_rgb(x, y, 1) * 0.7152f +
-                  editor_rgb(x, y, 2) * 0.0722f,
-              0.0f, 1.0f);
-    Expr balance = clamp(p(kGradingBase + 10) / 100.0f, -1.0f, 1.0f);
-    Expr blend = clamp(p(kGradingBase + 9) / 100.0f, 0.0f, 1.0f);
-    Expr grading_pivot = clamp(0.5f + balance * 0.25f, 0.2f, 0.8f);
-    Expr edge_sigma = 0.18f + blend * 0.25f;
-    Expr middle_sigma = 0.22f + blend * 0.30f;
-    Expr shadow_weight =
-        exp(-(grading_luma * grading_luma) / (2.0f * edge_sigma * edge_sigma));
-    Expr highlight_distance = 1.0f - grading_luma;
-    Expr highlight_weight = exp(-(highlight_distance * highlight_distance) /
-                                (2.0f * edge_sigma * edge_sigma));
-    Expr middle_distance = grading_luma - grading_pivot;
-    Expr mid_weight = exp(-(middle_distance * middle_distance) /
-                          (2.0f * middle_sigma * middle_sigma));
-    Expr grading_tint = 0.0f;
-    for (int wheel = 0; wheel < 3; ++wheel) {
-      int base = kGradingBase + wheel * 3;
-      Expr wheel_weight = wheel == 0
-                              ? shadow_weight
-                              : (wheel == 1 ? mid_weight : highlight_weight);
-      Expr wheel_hue = p(base) / 360.0f;
-      Expr wheel_sat =
-          clamp(p(base + 1) / 100.0f, 0.0f, 1.0f) * wheel_weight * 0.44f;
-      Expr wheel_color = hsl_to_rgb_channel(wheel_hue, 1.0f, 0.5f, c) - 0.5f;
-      grading_tint += wheel_sat * wheel_color;
-      grading_tint +=
-          clamp(p(base + 2) / 100.0f, -1.0f, 1.0f) * wheel_weight * 0.15f;
-    }
-    Func graded_rgb{"u5_graded_rgb"};
-    graded_rgb(x, y, c) = editor_rgb(x, y, c) + grading_tint;
-
     Func final_rgb{"u5_final_rgb"};
-    final_rgb(x, y, c) = composition::finish_color_channel(
-        graded_rgb, editor_controls, x, y, c, p);
+    final_rgb(x, y, c) =
+        composition::finish_color_channel(hsl_rgb, x, y, c, p);
 
     Expr final_luma = final_rgb(x, y, 0) * 0.2126f +
                       final_rgb(x, y, 1) * 0.7152f +
@@ -702,9 +544,6 @@ public:
       curved.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       hsl_controls.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       hsl_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      editor_controls.compute_at(frame, xi).bound(c, 0, 5).unroll(c);
-      editor_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      graded_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       final_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       finish_controls.compute_at(frame, xi).bound(c, 0, 2).unroll(c);
       composed_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -738,12 +577,6 @@ public:
       hsl_controls.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
           c);
       hsl_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      editor_controls.compute_at(frame, y)
-          .bound(c, 0, 5)
-          .vectorize(x, 8)
-          .unroll(c);
-      editor_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      graded_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       final_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       finish_controls.compute_at(frame, y)
           .bound(c, 0, 2)

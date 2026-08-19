@@ -132,24 +132,6 @@ impl HalideParameterSnapshot {
             block.set(slot, value);
         }
         for (offset, value) in [
-            params.cg_sh_h,
-            params.cg_sh_s,
-            params.cg_sh_l,
-            params.cg_mid_h,
-            params.cg_mid_s,
-            params.cg_mid_l,
-            params.cg_hi_h,
-            params.cg_hi_s,
-            params.cg_hi_l,
-            params.cg_blend,
-            params.cg_balance,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            block.set(index::GRADING_BASE + offset, value);
-        }
-        for (offset, value) in [
             params.calib_rh,
             params.calib_rs,
             params.calib_gh,
@@ -165,17 +147,6 @@ impl HalideParameterSnapshot {
         for (sector, values) in params.hsl.iter().enumerate() {
             for (component, value) in values.iter().copied().enumerate() {
                 block.set(index::HSL_BASE + sector * 3 + component, value);
-            }
-        }
-        for (selection, values) in params.ce_selections.iter().enumerate() {
-            for (component, value) in values.iter().copied().enumerate() {
-                block.set(index::COLOR_EDITOR_BASE + selection * 12 + component, value);
-            }
-        }
-        block.set(index::COLOR_EDITOR_SHOW_MASK, params.ce_show_mask);
-        for (channel, values) in params.levels_rgb.iter().enumerate() {
-            for (component, value) in values.iter().copied().enumerate() {
-                block.set(index::RGB_LEVELS_BASE + channel * 5 + component, value);
             }
         }
         let (calibration, calibration_enabled) = crate::calibration_matrix(params);

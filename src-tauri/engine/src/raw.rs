@@ -187,7 +187,8 @@ fn camera_illuminant_xy(cam_mul: [f32; 4], cam_xyz: [[f32; 3]; 4]) -> Option<[f3
     ];
     // The LibRaw camera matrix is D65-referenced. Convert the recovered white
     // to the D50 PCS used to identify a physical camera illuminant. Constants
-    // are the standard Bradford D65-to-D50 adaptation matrix.
+    // are the standard Bradford D65-to-D50 adaptation matrix (matrix
+    // reference convention; the render CAT itself is CAT16).
     let xyz_d50 = [
         1.0479298 * xyz_d65[0] + 0.0229468 * xyz_d65[1] - 0.0501922 * xyz_d65[2],
         0.0296278 * xyz_d65[0] + 0.9904345 * xyz_d65[1] - 0.0170738 * xyz_d65[2],

@@ -581,11 +581,14 @@ for mode in preview export; do
   }
   u5_header_buffers="$(grep -o 'struct halide_buffer_t \*' "$u5_header" | wc -l)"
   u5_ptx_buffers="$(grep -a -c '\.param \.u64 \.ptr' "$u5_device_code")"
-  [[ "$u5_header_buffers" == "$u5_ptx_buffers" ]] || {
-    echo "U5 $mode header/device buffer argument mismatch" >&2
+  # Curve and color-editor buffers remain legacy protocol ABI inputs after
+  # their product effects were removed. Halide keeps them in the host header
+  # but legitimately dead-code-eliminates them from the device kernel.
+  (( u5_ptx_buffers <= u5_header_buffers )) || {
+    echo "U5 $mode device buffer arguments exceed host ABI inputs" >&2
     exit 4
   }
-  (( u5_ptx_buffers <= max_device_buffers )) || {
+  (( u5_header_buffers <= max_device_buffers && u5_ptx_buffers <= max_device_buffers )) || {
     echo "U5 $mode device buffers exceed resource budget" >&2
     exit 4
   }

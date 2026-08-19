@@ -49,30 +49,10 @@ export interface RenderParams {
   kelvin: number;
   temperature: number;
   tint: number;
-  levelsInBlack: number;
-  levelsInWhite: number;
-  levelsGamma: number;
-  levelsOutBlack: number;
-  levelsOutWhite: number;
   brightness: number;
   texture: number;
   clarity: number;
   dehaze: number;
-  /** 色彩编辑器：4 选区槽 × 12 字段 [active,hue,sat,light,hueWidth,hueSmooth,lightWidth,lightSmooth,shiftH,shiftS,shiftL,uniform] */
-  ceSelections: number[][];
-  ceShowMask: number;
-  /** 颜色分级三轮：阴影/中间调/高光 色相/饱和/明度 + 混合/平衡 */
-  cgShH: number;
-  cgShS: number;
-  cgShL: number;
-  cgMidH: number;
-  cgMidS: number;
-  cgMidL: number;
-  cgHiH: number;
-  cgHiS: number;
-  cgHiL: number;
-  cgBlend: number;
-  cgBalance: number;
   /** 校准：红/绿/蓝原色 色相/饱和度（-100..100） */
   calibRH: number;
   calibRS: number;
@@ -96,8 +76,6 @@ export interface RenderParams {
   ltDehaze: number;
   ltVibrance: number;
   ltSaturation: number;
-  /** 分通道色阶 [R,G,B] × [inBlack, inWhite, gamma, outBlack, outWhite]，恒等值 0/1/1/0/1 */
-  levelsRgb: number[][];
   sharpen: number;
   noiseReduction: number;
   /** 锐化半径 0.5-3 */
@@ -160,33 +138,10 @@ export const defaultParams = (): RenderParams => ({
   kelvin: 0,
   temperature: 0,
   tint: 0,
-  levelsInBlack: 0,
-  levelsInWhite: 1,
-  levelsGamma: 1,
-  levelsOutBlack: 0,
-  levelsOutWhite: 1,
   brightness: 0,
   texture: 0,
   clarity: 0,
   dehaze: 0,
-  ceSelections: [
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-  ],
-  ceShowMask: 0,
-  cgShH: 220,
-  cgShS: 0,
-  cgShL: 0,
-  cgMidH: 0,
-  cgMidS: 0,
-  cgMidL: 0,
-  cgHiH: 40,
-  cgHiS: 0,
-  cgHiL: 0,
-  cgBlend: 50,
-  cgBalance: 0,
   calibRH: 0,
   calibRS: 0,
   calibGH: 0,
@@ -207,11 +162,6 @@ export const defaultParams = (): RenderParams => ({
   ltDehaze: 0,
   ltVibrance: 0,
   ltSaturation: 0,
-  levelsRgb: [
-    [0, 1, 1, 0, 1],
-    [0, 1, 1, 0, 1],
-    [0, 1, 1, 0, 1],
-  ],
   sharpen: 0,
   noiseReduction: 0,
   sharpenRadius: 1,

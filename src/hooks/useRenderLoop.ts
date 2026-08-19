@@ -10,7 +10,6 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
   const lastHistKey = useRef("");
   const renderGeneration = useRef(0);
   const underlayGeneration = useRef(0);
-  const levelsUnderlayGeneration = useRef(0);
   const requestRenderRef = useRef<() => void>(() => {});
   const requestRender = useCallback(() => requestRenderRef.current(), []);
 
@@ -182,67 +181,6 @@ export function useRenderLoop(canvasRef: RefObject<HTMLCanvasElement | null>) {
       } catch (reason) {
         if (!cancelled && generation === underlayGeneration.current) {
           console.warn("curve underlay render failed", reason);
-        }
-      }
-    }, 100);
-    return () => {
-      cancelled = true;
-      clearTimeout(id);
-    };
-  }, [params, source, renderRevision, activeFace, activeInstanceId]);
-
-  // 色阶面板底纹：levels 恒等 + HSL 置零 + applyCurve=0 → 精确的色阶级输入，
-  // key 不含 levels/hsl/curves，拖色阶/HSL/曲线不会触发重渲染
-  const lastLevelsKey = useRef("");
-  useEffect(() => {
-    if (!source) return;
-    const state = useStore.getState();
-    const photoPath = state.photos[state.currentIndex]?.path;
-    if (!photoPath) return;
-    const req = {
-      ...params,
-      zoom: 1,
-      panX: 0,
-      panY: 0,
-      applyCurve: 0,
-      levelsInBlack: 0,
-      levelsInWhite: 1,
-      levelsGamma: 1,
-      levelsOutBlack: 0,
-      levelsOutWhite: 1,
-      levelsRgb: [
-        [0, 1, 1, 0, 1],
-        [0, 1, 1, 0, 1],
-        [0, 1, 1, 0, 1],
-      ],
-      hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
-      activeFace,
-    };
-    const key =
-      JSON.stringify(req) +
-      `${photoPath}:${source.width}x${source.height}#${renderRevision}` +
-      `:${activeInstanceId ?? ""}`;
-    if (key === lastLevelsKey.current) return;
-    lastLevelsKey.current = key;
-    // 独立的代数计数器：与曲线底纹共用会使两条通道互相作废
-    const generation = ++levelsUnderlayGeneration.current;
-    let cancelled = false;
-    const id = setTimeout(async () => {
-      const w = 384;
-      const h = Math.max(16, Math.round((w * source.height) / source.width));
-      try {
-        const buf = await renderFrame(req, w, h, photoPath, false, activeInstanceId);
-        if (cancelled || generation !== levelsUnderlayGeneration.current) return;
-        const bmp = await createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
-        if (cancelled || generation !== levelsUnderlayGeneration.current) {
-          bmp.close();
-          return;
-        }
-        useStore.getState().setLevelsUnderlay(computeHistogram(bmp));
-        bmp.close();
-      } catch (reason) {
-        if (!cancelled && generation !== levelsUnderlayGeneration.current) {
-          console.warn("levels underlay render failed", reason);
         }
       }
     }, 100);
