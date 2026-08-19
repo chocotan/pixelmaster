@@ -44,7 +44,7 @@ target_include_directories(pixelmaster-qt PRIVATE
 # Link the in-process Rust engine (cdylib + staticlib built by cargo).
 set(PM_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src-tauri/target/release"
     CACHE PATH "pm-engine build output")
-set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/workers/rev16"
+set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/workers/rev17"
     CACHE PATH "sealed Halide worker directory")
 
 if(EXISTS "${PM_ENGINE_DIR}/libpm_engine.so")

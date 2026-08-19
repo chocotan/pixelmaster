@@ -15,6 +15,7 @@
 | `docs/07-M2任务拆解.md` | AI 人像精修核心实施记录 |
 | `docs/08-模型来源与合规清单.md` | 模型来源、SHA-256、研发隔离与发布门禁 |
 | `docs/09-换机交接与后续开发指南.md` | Linux 换机恢复、U5 验收、M3/M4 与后续路线总入口 |
+| `docs/10-HSL色相核对与导出验证.md` | HSL 与 darktable 数学语义核对、修复和全分辨率导出证据 |
 | `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
 | `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |
 | `design/` | UI 设计系统 + 高保真设计稿（打开 `design/index.html`） |
@@ -22,7 +23,7 @@
 ## 开发
 
 ```bash
-# 首次使用前准备 build/workers/rev16 中的 CUDA worker。
+# 首次使用前准备 build/workers/rev17 中的 CUDA worker。
 ./scripts/build-qt.sh
 ./build/qt-build/pixelmaster-qt
 

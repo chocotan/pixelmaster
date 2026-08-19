@@ -34,6 +34,7 @@ typedef struct PmAdjustments {
     float texture;
     float clarity;
     float dehaze;
+    float hsl[24];
 } PmAdjustments;
 
 PmEngine *pm_engine_create(const char *worker_dir);

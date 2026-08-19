@@ -122,6 +122,10 @@ float srgb_to_linear(float value) {
                            : std::pow((value + 0.055f) / 1.055f, 2.4f);
 }
 
+int quantize_srgb(float value) {
+  return static_cast<int>(std::lround(value * 255.0f));
+}
+
 std::array<float, 3> linear_source_for_hsl_center(float hue_degrees) {
   constexpr float saturation = 0.8f;
   constexpr float lightness = 0.5f;
@@ -1286,6 +1290,48 @@ int main() {
               green(calibrated_neutral_axis(0, 0)) ==
                   blue(calibrated_neutral_axis(0, 0)),
           "calibration matrix preserves the neutral axis");
+
+  neutral_params();
+  Buffer<uint32_t> hsl_gray_baseline(8, 1);
+  require(run_tone(hsl_gray_baseline) == 0 &&
+              hsl_gray_baseline.copy_to_host() == 0,
+          "neutral-gray HSL baseline executes");
+  neutral_params();
+  render_params(47) = 100.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> hsl_gray_lightness(8, 1);
+  require(run_tone(hsl_gray_lightness) == 0 &&
+              hsl_gray_lightness.copy_to_host() == 0,
+          "red HSL lightness on neutral gray executes");
+  for (int x = 0; x < 8; ++x)
+    require(hsl_gray_lightness(x, 0) == hsl_gray_baseline(x, 0),
+            "HSL lightness ignores undefined hue on neutral gray");
+
+  constexpr std::array<std::array<float, 3>, 8> hsl_roundtrip_colors = {{
+      {0.82f, 0.41f, 0.19f}, {0.73f, 0.56f, 0.12f},
+      {0.64f, 0.78f, 0.23f}, {0.16f, 0.71f, 0.43f},
+      {0.11f, 0.62f, 0.79f}, {0.18f, 0.37f, 0.83f},
+      {0.51f, 0.24f, 0.77f}, {0.78f, 0.19f, 0.52f},
+  }};
+  for (int x = 0; x < 8; ++x) {
+    for (int channel = 0; channel < 3; ++channel)
+      tone_source(x, 0, channel) =
+          srgb_to_linear(hsl_roundtrip_colors[x][channel]);
+  }
+  tone_source.set_host_dirty();
+  neutral_params();
+  Buffer<uint32_t> hsl_roundtrip(8, 1);
+  require(run_tone(hsl_roundtrip) == 0 && hsl_roundtrip.copy_to_host() == 0,
+          "neutral HSL non-center roundtrip executes");
+  for (int x = 0; x < 8; ++x) {
+    const std::array<int, 3> actual = {
+        red(hsl_roundtrip(x, 0)), green(hsl_roundtrip(x, 0)),
+        blue(hsl_roundtrip(x, 0))};
+    for (int channel = 0; channel < 3; ++channel)
+      require(std::abs(actual[channel] -
+                       quantize_srgb(hsl_roundtrip_colors[x][channel])) <= 1,
+              "neutral HSL is identity for non-center colors");
+  }
 
   constexpr float hsl_sector_centers_degrees[8] = {
       0.0f, 30.0f, 60.0f, 120.0f, 180.0f, 240.0f, 275.0f, 320.0f};

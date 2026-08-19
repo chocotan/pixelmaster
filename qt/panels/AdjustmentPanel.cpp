@@ -3,9 +3,11 @@
 #include "HistogramWidget.h"
 #include "ResetSlider.h"
 
+#include <QComboBox>
 #include <QFormLayout>
 #include <QLabel>
 #include <QScrollArea>
+#include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <QList>
 
@@ -32,12 +34,56 @@ AdjustmentPanel::AdjustmentPanel(QWidget *parent) : QWidget(parent) {
     for (const QString &name : names) {
         addRow(name, rowIndex++);
     }
+    addHslControls();
     layout->addStretch();
 }
 
 void AdjustmentPanel::setHistogram(const QImage &image) {
     if (histogram_ != nullptr) {
         histogram_->setImage(image);
+    }
+}
+
+void AdjustmentPanel::addHslControls() {
+    auto *container = scroll_->widget();
+    auto *layout = qobject_cast<QVBoxLayout *>(container->layout());
+    Q_ASSERT(layout != nullptr);
+
+    auto *title = new QLabel(tr("HSL 色相"), container);
+    title->setStyleSheet(QStringLiteral("font-weight:600;margin-top:10px;"));
+    layout->addWidget(title);
+    hslSector_ = new QComboBox(container);
+    hslSector_->addItems({tr("红"), tr("橙"), tr("黄"), tr("绿"),
+                          tr("青"), tr("蓝"), tr("紫"), tr("洋红")});
+    layout->addWidget(hslSector_);
+
+    const QStringList components = {tr("色相"), tr("饱和度"), tr("明度")};
+    for (int component = 0; component < 3; ++component) {
+        auto *row = new QHBoxLayout;
+        auto *label = new QLabel(components[component], container);
+        label->setFixedWidth(56);
+        hslSliders_[component] = new ResetSlider(Qt::Horizontal, container);
+        row->addWidget(label);
+        row->addWidget(hslSliders_[component], 1);
+        layout->addLayout(row);
+        connect(hslSliders_[component], &QSlider::valueChanged, this,
+                [this, component](int value) {
+                    const int sector = hslSector_->currentIndex();
+                    hslValues_[sector][component] = value;
+                    emit hslChanged(sector, component, value);
+                });
+    }
+    connect(hslSector_, &QComboBox::currentIndexChanged, this,
+            &AdjustmentPanel::loadHslSector);
+}
+
+void AdjustmentPanel::loadHslSector(int sector) {
+    if (sector < 0 || sector >= 8) {
+        return;
+    }
+    for (int component = 0; component < 3; ++component) {
+        const QSignalBlocker blocker(hslSliders_[component]);
+        hslSliders_[component]->setValue(hslValues_[sector][component]);
     }
 }
 

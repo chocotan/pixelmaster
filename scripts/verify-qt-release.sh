@@ -6,7 +6,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$repo_root/scripts/lib/build-root.sh"
 pm_init_build_root "$repo_root"
-worker_dir="${PM_QT_WORKER_DIR:-$PM_BUILD_ROOT/workers/rev16}"
+worker_dir="${PM_QT_WORKER_DIR:-$PM_BUILD_ROOT/workers/rev17}"
 evidence="${PM_QT_RELEASE_EVIDENCE:-$PM_BUILD_ROOT/evidence/qt-release}"
 root="$PM_BUILD_TMP/qt-release-root"
 

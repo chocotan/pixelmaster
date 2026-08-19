@@ -4,7 +4,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PM_BUILD_ROOT="${PM_BUILD_ROOT:-$repo_root/build}"
-export PM_QT_WORKER_DIR="${PM_QT_WORKER_DIR:-$PM_BUILD_ROOT/workers/rev16}"
+export PM_QT_WORKER_DIR="${PM_QT_WORKER_DIR:-$PM_BUILD_ROOT/workers/rev17}"
 
 "$repo_root/scripts/build-qt.sh"
 cmake -S "$repo_root/qt" -B "$PM_BUILD_ROOT/qt-build" \

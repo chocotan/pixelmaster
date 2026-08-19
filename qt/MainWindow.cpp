@@ -43,6 +43,10 @@ void MainWindow::applyAdjustmentFromCli(int field, int value) {
     canvas_->setAdjustment(field, value);
 }
 
+void MainWindow::applyHslFromCli(int sector, int component, int value) {
+    canvas_->setHslAdjustment(sector, component, value);
+}
+
 bool MainWindow::exportFromCli(const QString &path) {
     return canvas_->exportJpeg(path);
 }
@@ -93,6 +97,14 @@ void MainWindow::buildCentral() {
             [this](int field, int value, const QString &name) {
                 canvas_->setAdjustment(field, value);
                 statusLabel_->setText(tr("%1 = %2").arg(name).arg(value));
+            });
+    connect(adjustments_, &AdjustmentPanel::hslChanged, this,
+            [this](int sector, int component, int value) {
+                canvas_->setHslAdjustment(sector, component, value);
+                statusLabel_->setText(tr("HSL %1/%2 = %3")
+                                          .arg(sector)
+                                          .arg(component)
+                                          .arg(value));
             });
     connect(canvas_, &CanvasPanel::rendered, this, [this](double gpuMs) {
         statusBar()->showMessage(tr("渲染 %.1f ms").arg(gpuMs), 2000);

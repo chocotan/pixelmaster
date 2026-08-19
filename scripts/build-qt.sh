@@ -22,7 +22,7 @@ CARGO_BUILD_JOBS="$engine_jobs" cargo build \
 
 # Prefer the current revision's sealed worker. A developer can override this
 # with PM_QT_WORKER_DIR without touching the source tree.
-worker_dir="${PM_QT_WORKER_DIR:-$build_root/workers/rev16}"
+worker_dir="${PM_QT_WORKER_DIR:-$build_root/workers/rev17}"
 if [[ ! -x "$worker_dir/pm-halide-worker-cuda" ]]; then
   printf '%s\n' "missing CUDA worker: $worker_dir/pm-halide-worker-cuda" >&2
   printf '%s\n' 'Build a worker once with scripts/build-halide-backend-workers.sh, then rerun.' >&2

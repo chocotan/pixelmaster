@@ -51,6 +51,7 @@ pub struct PmAdjustments {
     pub texture: f32,
     pub clarity: f32,
     pub dehaze: f32,
+    pub hsl: [f32; 24],
 }
 
 struct EngineBox {
@@ -93,6 +94,11 @@ fn params_from_adjustments(adjustments: *const PmAdjustments) -> AdjustParams {
     params.texture = adj.texture;
     params.clarity = adj.clarity;
     params.dehaze = adj.dehaze;
+    for sector in 0..8 {
+        for component in 0..3 {
+            params.hsl[sector][component] = adj.hsl[sector * 3 + component];
+        }
+    }
     params
 }
 
@@ -314,6 +320,23 @@ pub unsafe extern "C" fn pm_engine_export_jpeg(
             store_error(boxed, error);
             -1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_adjustments_preserve_all_hsl_sectors() {
+        let mut native: PmAdjustments = unsafe { std::mem::zeroed() };
+        native.hsl[0] = 12.0;
+        native.hsl[11] = -34.0;
+        native.hsl[23] = 56.0;
+        let params = params_from_adjustments(&native);
+        assert_eq!(params.hsl[0][0], 12.0);
+        assert_eq!(params.hsl[3][2], -34.0);
+        assert_eq!(params.hsl[7][2], 56.0);
     }
 }
 

@@ -388,11 +388,16 @@ public:
     Expr curved_saturation = select(
         curved_chroma <= 1e-6f, 0.0f,
         curved_chroma / max(1.0f - abs(curved_lightness * 2.0f - 1.0f), 1e-6f));
-    Expr curved_hue =
-        atan2(1.7320508f * (curved(x, y, 1) - curved(x, y, 2)),
-              2.0f * curved(x, y, 0) - curved(x, y, 1) - curved(x, y, 2)) /
-        6.2831853f;
-    curved_hue = select(curved_hue < 0.0f, curved_hue + 1.0f, curved_hue);
+    // Standard HSL hue must be the exact inverse of hsl_to_rgb_channel.
+    // The previous opponent-plane atan2 angle agrees at primaries and sector
+    // centers but shifts arbitrary colors even when every HSL control is zero.
+    Expr hue_numerator = select(
+        curved_chroma <= 1e-6f, 0.0f, curved_max == curved(x, y, 0),
+        (curved(x, y, 1) - curved(x, y, 2)) / curved_chroma,
+        curved_max == curved(x, y, 1),
+        2.0f + (curved(x, y, 2) - curved(x, y, 0)) / curved_chroma,
+        4.0f + (curved(x, y, 0) - curved(x, y, 1)) / curved_chroma);
+    Expr curved_hue = wrap_unit(hue_numerator / 6.0f);
     Expr hsl_hue_shift = 0.0f;
     Expr hsl_saturation = 1.0f;
     Expr hsl_lightness = 0.0f;
@@ -437,11 +442,13 @@ public:
                        clamp(p(kHslBase + sector * 3 + 2), -100.0f, 100.0f) /
                        100.0f * 0.25f;
     }
-    // Darktable colorzones (smooth mode) fades hue rotation toward zero for
-    // desaturated pixels; lightness still applies. Without this, dark brown
-    // hair is hue-rotated by the red sector even though its chroma is low.
-    Expr hsl_hue_gate = smooth_unit((curved_saturation - 0.04f) / 0.08f);
-    hsl_hue_shift *= hsl_hue_gate;
+    // Fade hue and lightness selection to neutral for low-chroma pixels.
+    // Otherwise an undefined gray hue (represented as zero) makes the red
+    // sector change neutral grays. Saturation needs no gate because S=0 is
+    // already invariant under multiplication.
+    Expr hsl_chroma_gate = smooth_unit((curved_saturation - 0.04f) / 0.08f);
+    hsl_hue_shift *= hsl_chroma_gate;
+    hsl_lightness *= hsl_chroma_gate;
     Func hsl_controls{"u5_hsl_controls"};
     hsl_controls(x, y, c) = select(c == 0, hsl_hue_shift, c == 1,
                                    max(hsl_saturation, 0.0f), hsl_lightness);

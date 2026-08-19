@@ -6,6 +6,7 @@
 #include <QWidget>
 
 class QLabel;
+class QTimer;
 
 class CanvasPanel : public QWidget {
     Q_OBJECT
@@ -18,6 +19,7 @@ public:
     bool openPhoto(const QString &path);
     bool exportJpeg(const QString &path, int quality = 95);
     void setAdjustment(int field, int value);
+    void setHslAdjustment(int sector, int component, int value);
 
 signals:
     void rendered(double gpuMs);
@@ -28,13 +30,16 @@ protected:
     void resizeEvent(QResizeEvent *event) override;
 
 private:
+    void scheduleRender();
     void reRender();
     PmAdjustments currentAdjustments() const;
 
     class QLabel *image_ = nullptr;
+    QTimer *renderTimer_ = nullptr;
     void *engine_ = nullptr;   // PmEngine*
     void *source_ = nullptr;   // PmSource*
     unsigned sourceWidth_ = 0;
     unsigned sourceHeight_ = 0;
     float adjustments_[14] = {0};
+    float hsl_[8][3] = {{0}};
 };

@@ -8,6 +8,7 @@
 #include <QLabel>
 #include <QPixmap>
 #include <QResizeEvent>
+#include <QTimer>
 
 namespace {
 
@@ -39,6 +40,11 @@ CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
     auto *layout = new QHBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(image_);
+
+    renderTimer_ = new QTimer(this);
+    renderTimer_->setSingleShot(true);
+    renderTimer_->setInterval(16);
+    connect(renderTimer_, &QTimer::timeout, this, &CanvasPanel::reRender);
 
     engine_ = pm_engine_create(nullptr);
     if (engine_ == nullptr) {
@@ -114,7 +120,15 @@ void CanvasPanel::setAdjustment(int field, int value) {
     } else {
         adjustments_[field] = static_cast<float>(value);
     }
-    reRender();
+    scheduleRender();
+}
+
+void CanvasPanel::setHslAdjustment(int sector, int component, int value) {
+    if (sector < 0 || sector >= 8 || component < 0 || component >= 3) {
+        return;
+    }
+    hsl_[sector][component] = static_cast<float>(qBound(-100, value, 100));
+    scheduleRender();
 }
 
 PmAdjustments CanvasPanel::currentAdjustments() const {
@@ -133,7 +147,18 @@ PmAdjustments CanvasPanel::currentAdjustments() const {
     adj.texture = adjustments_[FieldTexture];
     adj.clarity = adjustments_[FieldClarity];
     adj.dehaze = adjustments_[FieldDehaze];
+    for (int sector = 0; sector < 8; ++sector) {
+        for (int component = 0; component < 3; ++component) {
+            adj.hsl[sector * 3 + component] = hsl_[sector][component];
+        }
+    }
     return adj;
+}
+
+void CanvasPanel::scheduleRender() {
+    if (renderTimer_ != nullptr) {
+        renderTimer_->start();
+    }
 }
 
 void CanvasPanel::reRender() {
@@ -166,5 +191,5 @@ void CanvasPanel::reRender() {
 
 void CanvasPanel::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
-    reRender();
+    scheduleRender();
 }

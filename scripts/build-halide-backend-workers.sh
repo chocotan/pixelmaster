@@ -49,7 +49,7 @@ build_one_worker() {
   local worker="$target_dir/release/pm-halide-worker"
   [[ -x "$worker" && ! -L "$worker" ]] || { printf 'missing %s worker\n' "$backend" >&2; exit 3; }
 }
-pm_worker_jobs="${PM_HALIDE_BUILD_JOBS:-6}"
+pm_worker_jobs="${PM_HALIDE_BUILD_JOBS:-4}"
 build_one_worker cuda halide-aot &
 cuda_pid=$!
 build_one_worker opencl halide-opencl &
