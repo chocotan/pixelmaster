@@ -71,6 +71,7 @@ void pm_engine_free(PmEngine *handle);
 const char *pm_engine_last_error(PmEngine *handle);
 
 PmSource *pm_source_open(PmEngine *handle, const char *path);
+PmSource *pm_source_retain(PmSource *handle);
 void pm_source_free(PmSource *handle);
 void pm_source_dimensions(PmSource *handle, uint32_t *width, uint32_t *height);
 int pm_engine_load_source(PmEngine *handle, PmSource *source);
@@ -79,6 +80,15 @@ PmFrame *pm_engine_render(PmEngine *handle, uint32_t width, uint32_t height,
                           const PmAdjustments *adjustments);
 int pm_engine_export_jpeg(PmEngine *handle, const char *path, uint8_t quality,
                           const PmAdjustments *adjustments);
+int pm_engine_set_face_mask_rgba(PmEngine *handle, uint32_t width,
+                                 uint32_t height, const uint8_t *data,
+                                 uintptr_t len);
+int pm_engine_set_local_mask_bank(PmEngine *handle, uint32_t width,
+                                  uint32_t height, uint16_t channels,
+                                  const uint8_t *data, uintptr_t len);
+int pm_engine_set_geometry_anchors(PmEngine *handle, uint32_t faces,
+                                   const float *data, uintptr_t len);
+int pm_engine_clear_analysis_masks(PmEngine *handle);
 void pm_frame_free(PmFrame *frame);
 
 PmBytes *pm_thumbnail_jpeg(const char *path, uint32_t max_dim);

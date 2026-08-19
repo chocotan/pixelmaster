@@ -8,15 +8,18 @@ fn main() {
     unsafe {
         let exe = std::env::current_exe().unwrap();
         let dir: PathBuf = exe.parent().unwrap().to_path_buf();
-        let worker = CString::new(dir.join("pm-halide-worker-cuda").to_str().unwrap()).unwrap();
-        let engine = pm_engine_create(worker.as_ptr());
+        let worker_dir = CString::new(dir.to_str().unwrap()).unwrap();
+        let engine = pm_engine_create(worker_dir.as_ptr());
         assert!(!engine.is_null(), "engine create failed");
         eprintln!("engine spawn ok");
         let raw = CString::new("example-arw/DSC08947.ARW").unwrap();
         let source: *mut PmSource = pm_source_open(engine, raw.as_ptr());
         assert!(!source.is_null(), "source open failed");
-        eprintln!("source decode ok");
-        assert_eq!(pm_engine_load_source(engine, source), 0);
+        let retained = pm_source_retain(source);
+        assert!(!retained.is_null(), "source retain failed");
+        pm_source_free(source);
+        eprintln!("source decode/retain ok");
+        assert_eq!(pm_engine_load_source(engine, retained), 0);
         let frame: *mut PmFrame = pm_engine_render(engine, 512, 768, std::ptr::null());
         assert!(!frame.is_null(), "render failed");
         let f = &*frame;
@@ -31,7 +34,7 @@ fn main() {
             *f.rgba.add(2)
         );
         pm_frame_free(frame);
-        pm_source_free(source);
+        pm_source_free(retained);
         pm_engine_free(engine);
         eprintln!("capi smoke PASS");
     }
@@ -41,6 +44,7 @@ unsafe extern "C" {
     // redeclared for the bin: the lib exports these symbols.
     fn pm_engine_create(dir: *const std::ffi::c_char) -> *mut PmEngine;
     fn pm_source_open(engine: *mut PmEngine, path: *const std::ffi::c_char) -> *mut PmSource;
+    fn pm_source_retain(source: *mut PmSource) -> *mut PmSource;
     fn pm_engine_load_source(engine: *mut PmEngine, source: *mut PmSource) -> i32;
     fn pm_engine_render(
         engine: *mut PmEngine,

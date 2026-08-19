@@ -13,6 +13,7 @@
 
 use std::ffi::{c_char, CStr, CString};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::{AdjustParams, DecodedImage, ProductHalideEngine};
 
@@ -90,7 +91,7 @@ struct EngineBox {
 }
 
 struct SourceBox {
-    decoded: DecodedImage,
+    decoded: Arc<DecodedImage>,
 }
 
 unsafe impl Send for EngineBox {}
@@ -241,12 +242,39 @@ pub unsafe extern "C" fn pm_source_open(
     let boxed = engine_mut!(handle);
     let path = PathBuf::from(CStr::from_ptr(path).to_string_lossy().as_ref());
     match crate::decode::decode_file(&path) {
-        Ok(decoded) => Box::into_raw(Box::new(SourceBox { decoded })) as *mut PmSource,
+        Ok(decoded) => Box::into_raw(Box::new(SourceBox {
+            decoded: Arc::new(decoded),
+        })) as *mut PmSource,
         Err(error) => {
             store_error(boxed, error);
             std::ptr::null_mut()
         }
     }
+}
+
+/// Retain a source for background native analysis.
+///
+/// # Safety
+/// `handle` must be a live source handle. The returned handle is independently
+/// owned and must be released with `pm_source_free`.
+#[no_mangle]
+pub unsafe extern "C" fn pm_source_retain(handle: *mut PmSource) -> *mut PmSource {
+    let Some(source) = (handle as *mut SourceBox).as_ref() else {
+        return std::ptr::null_mut();
+    };
+    Box::into_raw(Box::new(SourceBox {
+        decoded: source.decoded.clone(),
+    })) as *mut PmSource
+}
+
+/// Rust-only borrowed access for the higher-level native editor facade.
+///
+/// # Safety
+/// `handle` must remain live for the returned reference's entire use.
+pub unsafe fn decoded_source<'a>(handle: *mut PmSource) -> Option<&'a DecodedImage> {
+    (handle as *mut SourceBox)
+        .as_ref()
+        .map(|source| source.decoded.as_ref())
 }
 
 /// # Safety
@@ -294,7 +322,7 @@ pub unsafe extern "C" fn pm_engine_load_source(
     let source = (source as *mut SourceBox)
         .as_ref()
         .expect("null source handle");
-    let decoded = &source.decoded;
+    let decoded = source.decoded.as_ref();
     match boxed.engine.load_source(decoded) {
         Ok(()) => 0,
         Err(error) => {
@@ -368,6 +396,139 @@ pub unsafe extern "C" fn pm_engine_export_jpeg(
             )
             .map_err(anyhow::Error::from)
         });
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
+/// Upload the analyzer's face RGBA sidecar to the current engine source.
+///
+/// # Safety
+/// `data` must reference exactly `width * height * 4` bytes for this call.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_set_face_mask_rgba(
+    handle: *mut PmEngine,
+    width: u32,
+    height: u32,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || data.is_null() {
+        return -1;
+    }
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return -1;
+    };
+    if len != expected {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    match boxed
+        .engine
+        .set_face_mask_rgba(width, height, std::slice::from_raw_parts(data, len))
+    {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
+/// Upload a person-major local semantic mask bank.
+///
+/// # Safety
+/// `data` must reference exactly `width * height * channels` bytes for this call.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_set_local_mask_bank(
+    handle: *mut PmEngine,
+    width: u32,
+    height: u32,
+    channels: u16,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || data.is_null() || channels == 0 {
+        return -1;
+    }
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(channels as usize))
+    else {
+        return -1;
+    };
+    if len != expected {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    match boxed.engine.set_local_mask_bank(
+        width,
+        height,
+        channels,
+        std::slice::from_raw_parts(data, len),
+    ) {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_set_geometry_anchors(
+    handle: *mut PmEngine,
+    faces: u32,
+    data: *const f32,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || faces > 8 {
+        return -1;
+    }
+    let expected = faces as usize * 64 * 4;
+    if len != expected || (expected > 0 && data.is_null()) {
+        return -1;
+    }
+    let values = if expected == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(data, len)
+    };
+    let mut anchors = vec![[[0.0f32; 4]; 64]; faces as usize];
+    for (face, output) in anchors.iter_mut().enumerate() {
+        for (anchor, coordinates) in output.iter_mut().enumerate() {
+            let offset = (face * 64 + anchor) * 4;
+            coordinates.copy_from_slice(&values[offset..offset + 4]);
+        }
+    }
+    let boxed = engine_mut!(handle);
+    match boxed.engine.set_geometry_anchors(&anchors) {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_clear_analysis_masks(handle: *mut PmEngine) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    let result = boxed
+        .engine
+        .clear_face_mask()
+        .and_then(|_| boxed.engine.set_local_mask(1, 1, &[0]))
+        .and_then(|_| boxed.engine.set_geometry_anchors(&[]));
     match result {
         Ok(()) => 0,
         Err(error) => {
