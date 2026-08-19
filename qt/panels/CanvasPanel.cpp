@@ -95,6 +95,12 @@ bool CanvasPanel::openPhoto(const QString &path) {
     return true;
 }
 
+PmEngine *CanvasPanel::engineHandle() const {
+    return static_cast<PmEngine *>(engine_);
+}
+
+void CanvasPanel::refresh() { scheduleRender(); }
+
 bool CanvasPanel::exportJpeg(const QString &path, int quality) {
     if (engine_ == nullptr || source_ == nullptr) {
         emit statusMessage(tr("没有可导出的照片"));
@@ -160,12 +166,25 @@ void CanvasPanel::setAdjustments(const PmAdjustments &adjustments) {
         adjustments.skin_whiten, adjustments.skin_ruddy,
         adjustments.face_bright, adjustments.face_skin_uniform};
     std::copy(std::begin(portrait), std::end(portrait), std::begin(portrait_));
+    const float reshape[10] = {
+        adjustments.face_slim, adjustments.face_small,
+        adjustments.v_face, adjustments.chin_len,
+        adjustments.chin_sharp, adjustments.eye_size,
+        adjustments.eye_dist, adjustments.nose_size,
+        adjustments.mouth_size, adjustments.mouth_width};
+    std::copy(std::begin(reshape), std::end(reshape), std::begin(reshape_));
     scheduleRender();
 }
 
 void CanvasPanel::setLocalAdjustment(int field, int value) {
     if (field < 0 || field >= 14) return;
     local_[field] = field == 2 ? value / 100.0f * 5.0f : static_cast<float>(value);
+    scheduleRender();
+}
+
+void CanvasPanel::setReshapeAdjustment(int field, int value) {
+    if (field < 0 || field >= 10) return;
+    reshape_[field] = static_cast<float>(value);
     scheduleRender();
 }
 
@@ -228,6 +247,16 @@ PmAdjustments CanvasPanel::currentAdjustments() const {
     adj.skin_ruddy = portrait_[7];
     adj.face_bright = portrait_[8];
     adj.face_skin_uniform = portrait_[9];
+    adj.face_slim = reshape_[0];
+    adj.face_small = reshape_[1];
+    adj.v_face = reshape_[2];
+    adj.chin_len = reshape_[3];
+    adj.chin_sharp = reshape_[4];
+    adj.eye_size = reshape_[5];
+    adj.eye_dist = reshape_[6];
+    adj.nose_size = reshape_[7];
+    adj.mouth_size = reshape_[8];
+    adj.mouth_width = reshape_[9];
     return adj;
 }
 

@@ -53,16 +53,16 @@ set(PM_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src-tauri/target/release"
 set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/workers/rev17"
     CACHE PATH "sealed Halide worker directory")
 
-if(EXISTS "${PM_ENGINE_DIR}/libpm_engine.so")
+if(EXISTS "${PM_ENGINE_DIR}/libpm_engine.so" AND EXISTS "${PM_ENGINE_DIR}/libpm_ai.so")
     target_link_directories(pixelmaster-qt PRIVATE "${PM_ENGINE_DIR}")
-    target_link_libraries(pixelmaster-qt PRIVATE pm_engine)
+    target_link_libraries(pixelmaster-qt PRIVATE pm_engine pm_ai)
     set_target_properties(pixelmaster-qt PROPERTIES
         BUILD_RPATH "${PM_ENGINE_DIR}"
         INSTALL_RPATH "$ORIGIN/../lib")
 else()
     message(FATAL_ERROR
-        "libpm_engine.so not found under ${PM_ENGINE_DIR}. "
-        "Build it first: cargo build --release -p pm-engine")
+        "libpm_engine.so and libpm_ai.so not found under ${PM_ENGINE_DIR}. "
+        "Build them first: cargo build --release -p pm-engine -p pm-ai")
 endif()
 
 target_link_libraries(pixelmaster-qt PRIVATE
@@ -74,7 +74,7 @@ target_link_libraries(pixelmaster-qt PRIVATE
 
 include(GNUInstallDirs)
 install(TARGETS pixelmaster-qt RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(FILES "${PM_ENGINE_DIR}/libpm_engine.so"
+install(FILES "${PM_ENGINE_DIR}/libpm_engine.so" "${PM_ENGINE_DIR}/libpm_ai.so"
         DESTINATION ${CMAKE_INSTALL_LIBDIR})
 foreach(backend cuda opencl cpu)
     if(EXISTS "${PM_WORKER_DIR}/pm-halide-worker-${backend}")

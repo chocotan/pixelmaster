@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ProjectStore.h"
+#include "pm_ai.h"
 
 #include <QMainWindow>
 #include <QStringList>
@@ -13,6 +14,7 @@ class LocalTonePanel;
 class PortraitPanel;
 class QLabel;
 class QTabWidget;
+class QThreadPool;
 class QTimer;
 
 class MainWindow final : public QMainWindow {
@@ -29,6 +31,7 @@ public:
     void applyLocalFromCli(int field, int value);
     void applyPortraitFromCli(int field, int value);
     bool exportFromCli(const QString &path);
+    void setRightTabFromCli(int index);
 
 private:
     void buildToolBar();
@@ -42,6 +45,10 @@ private:
     void persistHsl(int sector, int component, int value);
     void persistLocal(int field, int value);
     void persistPortrait(int field, int value);
+    void persistReshape(int field, int value);
+    void startAnalysis(const QString &path);
+    void applyAnalysis(PmAnalysisResult *result);
+    void updateGeometry();
     void scheduleProjectSave();
     void saveProjectNow();
 
@@ -56,4 +63,10 @@ private:
     QTimer *projectSaveTimer_ = nullptr;
     ProjectStore project_;
     int currentPhotoIndex_ = -1;
+    QString currentPhotoPath_;
+    PmAnalyzer *analyzer_ = nullptr;
+    QThreadPool *analysisPool_ = nullptr;
+    int analysisGeneration_ = 0;
+    int activeFace_ = -1;
+    PmReshape reshape_ = {};
 };

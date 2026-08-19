@@ -18,10 +18,13 @@ public:
     /// Emits rendered() when a new frame is ready.
     bool openPhoto(const QString &path);
     bool exportJpeg(const QString &path, int quality = 95);
+    PmEngine *engineHandle() const;
+    void refresh();
     void setAdjustment(int field, int value);
     void setHslAdjustment(int sector, int component, int value);
     void setLocalAdjustment(int field, int value);
     void setPortraitAdjustment(int field, int value);
+    void setReshapeAdjustment(int field, int value);
     void setAdjustments(const PmAdjustments &adjustments);
 
 signals:
@@ -47,4 +50,5 @@ private:
     float hsl_[8][3] = {{0}};
     float local_[14] = {0};
     float portrait_[10] = {0, 0, 50};
+    float reshape_[10] = {0};
 };

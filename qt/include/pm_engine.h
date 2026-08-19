@@ -64,6 +64,16 @@ typedef struct PmAdjustments {
     float skin_ruddy;
     float face_bright;
     float face_skin_uniform;
+    float face_slim;
+    float face_small;
+    float v_face;
+    float chin_len;
+    float chin_sharp;
+    float eye_size;
+    float eye_dist;
+    float nose_size;
+    float mouth_size;
+    float mouth_width;
 } PmAdjustments;
 
 PmEngine *pm_engine_create(const char *worker_dir);

@@ -24,6 +24,7 @@ path = "src/bin/visualcheck.rs"
 [[bin]]
 name = "capismoke"
 path = "src/bin/capismoke.rs"
+required-features = ["native-capi"]
 
 [build-dependencies]
 bindgen = "0.72"
@@ -45,3 +46,4 @@ kamadak-exif = "0.6"
 [features]
 default = []
 turbo = ["turbojpeg"]
+native-capi = []

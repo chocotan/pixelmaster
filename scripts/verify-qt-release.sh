@@ -23,7 +23,8 @@ dpkg-deb --extract "${deb[0]}" "$root"
 
 app="$root/usr/bin/pixelmaster-qt"
 engine="$root/usr/lib/libpm_engine.so"
-for file in "$app" "$engine" "$root/usr/share/applications/pixelmaster.desktop"; do
+ai="$root/usr/lib/libpm_ai.so"
+for file in "$app" "$engine" "$ai" "$root/usr/share/applications/pixelmaster.desktop"; do
   [[ -f "$file" && ! -L "$file" ]] || { echo "missing package file: $file" >&2; exit 1; }
 done
 [[ -x "$app" ]] || { echo "Qt app is not executable" >&2; exit 1; }
@@ -51,6 +52,7 @@ fi
   printf 'deb_sha256=%s\n' "$(sha256sum "${deb[0]}" | awk '{print $1}')"
   printf 'app_sha256=%s\n' "$(sha256sum "$app" | awk '{print $1}')"
   printf 'engine_sha256=%s\n' "$(sha256sum "$engine" | awk '{print $1}')"
+  printf 'ai_sha256=%s\n' "$(sha256sum "$ai" | awk '{print $1}')"
   printf 'raw_smoke=%s\n' "$([[ -n "${PM_QT_SMOKE_RAW:-}" ]] && echo passed || echo skipped)"
 } >"$evidence/gate-summary.txt"
 cat "$evidence/gate-summary.txt"

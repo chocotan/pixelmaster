@@ -8,6 +8,7 @@
 use anyhow::Result;
 
 pub mod backend_selection;
+#[cfg(feature = "native-capi")]
 pub mod capi;
 pub mod decode;
 pub mod halide_client;

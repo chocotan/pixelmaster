@@ -1,0 +1,56 @@
+#ifndef PM_AI_H
+#define PM_AI_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct PmAnalyzer PmAnalyzer;
+
+typedef struct PmAnalysisResult {
+    uint32_t face_count;
+    uint32_t person_count;
+    uint32_t proxy_width;
+    uint32_t proxy_height;
+    double elapsed_ms;
+    uint8_t *face_mask;
+    uintptr_t face_mask_len;
+    uint8_t *local_mask;
+    uintptr_t local_mask_len;
+} PmAnalysisResult;
+
+typedef struct PmReshape {
+    float face_slim;
+    float face_small;
+    float v_face;
+    float chin_len;
+    float chin_sharp;
+    float eye_size;
+    float eye_dist;
+    float nose_size;
+    float mouth_size;
+    float mouth_width;
+} PmReshape;
+
+typedef struct PmGeometry {
+    float *values;
+    uintptr_t len;
+    uint32_t faces;
+} PmGeometry;
+
+PmAnalyzer *pm_analyzer_create(const char *models_dir);
+void pm_analyzer_free(PmAnalyzer *handle);
+const char *pm_analyzer_last_error(PmAnalyzer *handle);
+PmAnalysisResult *pm_analyzer_analyze_path(PmAnalyzer *handle, const char *path);
+void pm_analysis_result_free(PmAnalysisResult *result);
+PmGeometry *pm_analyzer_build_geometry(PmAnalyzer *handle, int32_t active_face,
+                                       const PmReshape *reshape);
+void pm_geometry_free(PmGeometry *geometry);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

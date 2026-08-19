@@ -5,10 +5,12 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod analyzer;
 pub mod body_parser;
 pub mod inpaint;
 pub mod landmark;
 pub mod model_manifest;
+pub mod native_capi;
 pub mod parser;
 pub mod pose;
 pub mod reconcile;

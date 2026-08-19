@@ -21,6 +21,7 @@ int main(int argc, char *argv[]) {
     int hslSector = -1, hslComponent = -1, hslValue = 0;
     int localField = -1, localValue = 0;
     int portraitField = -1, portraitValue = 0;
+    int rightTab = 0, grabDelayMs = 0;
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg == QStringLiteral("--grab") && i + 1 < argc) {
@@ -44,6 +45,10 @@ int main(int argc, char *argv[]) {
         } else if (arg == QStringLiteral("--portrait") && i + 2 < argc) {
             portraitField = QString::fromLocal8Bit(argv[++i]).toInt();
             portraitValue = QString::fromLocal8Bit(argv[++i]).toInt();
+        } else if (arg == QStringLiteral("--tab") && i + 1 < argc) {
+            rightTab = QString::fromLocal8Bit(argv[++i]).toInt();
+        } else if (arg == QStringLiteral("--grab-delay") && i + 1 < argc) {
+            grabDelayMs = QString::fromLocal8Bit(argv[++i]).toInt();
         } else if (!arg.startsWith(QLatin1String("--"))) {
             photoPath = arg;
         }
@@ -57,6 +62,7 @@ int main(int argc, char *argv[]) {
     if (!photoPath.isEmpty() && !window.openPhotoFromCli(photoPath)) {
         return 2;
     }
+    window.setRightTabFromCli(rightTab);
     if (!projectPath.isEmpty() || !photoPath.isEmpty()) {
         if (adjustField >= 0) {
             window.applyAdjustmentFromCli(adjustField, adjustValue);
@@ -81,11 +87,16 @@ int main(int argc, char *argv[]) {
             QTimer::singleShot(25, &waitForRender, &QEventLoop::quit);
             waitForRender.exec();
         }
+        if (grabDelayMs > 0) {
+            QEventLoop waitForAnalysis;
+            QTimer::singleShot(grabDelayMs, &waitForAnalysis, &QEventLoop::quit);
+            waitForAnalysis.exec();
+        }
         if (!exportPath.isEmpty() && !window.exportFromCli(exportPath)) {
             return 3;
         }
         if (!grabPath.isEmpty()) {
-            if (!projectPath.isEmpty()) {
+            if (!projectPath.isEmpty() && grabDelayMs == 0) {
                 QEventLoop waitForThumbnails;
                 QTimer::singleShot(300, &waitForThumbnails, &QEventLoop::quit);
                 waitForThumbnails.exec();

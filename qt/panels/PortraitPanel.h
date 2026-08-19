@@ -18,13 +18,16 @@ public:
 
 signals:
     void portraitChanged(int field, int value);
+    void reshapeChanged(int field, int value);
     void targetChanged(int faceIndex);
 
 private:
     void addSlider(const QString &name, int field);
+    void addReshapeSlider(const QString &name, int field);
 
     QScrollArea *scroll_ = nullptr;
     QComboBox *target_ = nullptr;
     QLabel *status_ = nullptr;
     ResetSlider *sliders_[10] = {};
+    ResetSlider *reshapeSliders_[10] = {};
 };

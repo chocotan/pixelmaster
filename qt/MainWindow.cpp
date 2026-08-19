@@ -8,8 +8,11 @@
 #include "panels/PortraitPanel.h"
 
 #include <QAction>
+#include <QCoreApplication>
+#include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QJsonArray>
@@ -19,8 +22,11 @@
 #include <QStatusBar>
 #include <QTabWidget>
 #include <QTimer>
+#include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
+#include <QThreadPool>
+#include <QtConcurrent>
 
 namespace {
 const QStringList kAdjustmentKeys = {
@@ -45,6 +51,12 @@ const QStringList kPortraitKeys = {
     QStringLiteral("skinTexture"), QStringLiteral("skinGlow"),
     QStringLiteral("skinWhiten"), QStringLiteral("skinRuddy"),
     QStringLiteral("faceBright"), QStringLiteral("faceSkinUniform")};
+const QStringList kReshapeKeys = {
+    QStringLiteral("faceSlim"), QStringLiteral("faceSmall"),
+    QStringLiteral("vFace"), QStringLiteral("chinLen"),
+    QStringLiteral("chinSharp"), QStringLiteral("eyeSize"),
+    QStringLiteral("eyeDist"), QStringLiteral("noseSize"),
+    QStringLiteral("mouthSize"), QStringLiteral("mouthWidth")};
 
 float number(const QJsonObject &object, const char *key) {
     return static_cast<float>(object.value(QLatin1String(key)).toDouble(0.0));
@@ -99,6 +111,16 @@ PmAdjustments adjustmentsFromJson(const QJsonObject &params) {
     adjustments.skin_ruddy = number(params, "skinRuddy");
     adjustments.face_bright = number(params, "faceBright");
     adjustments.face_skin_uniform = number(params, "faceSkinUniform");
+    adjustments.face_slim = number(params, "faceSlim");
+    adjustments.face_small = number(params, "faceSmall");
+    adjustments.v_face = number(params, "vFace");
+    adjustments.chin_len = number(params, "chinLen");
+    adjustments.chin_sharp = number(params, "chinSharp");
+    adjustments.eye_size = number(params, "eyeSize");
+    adjustments.eye_dist = number(params, "eyeDist");
+    adjustments.nose_size = number(params, "noseSize");
+    adjustments.mouth_size = number(params, "mouthSize");
+    adjustments.mouth_width = number(params, "mouthWidth");
     return adjustments;
 }
 
@@ -110,6 +132,28 @@ double persistentAdjustment(int field, int value) {
 
 double persistentLocal(int field, int value) {
     return field == 2 ? value / 100.0 * 5.0 : value;
+}
+
+PmReshape reshapeFromAdjustments(const PmAdjustments &adjustments) {
+    return {adjustments.face_slim,  adjustments.face_small,
+            adjustments.v_face,     adjustments.chin_len,
+            adjustments.chin_sharp, adjustments.eye_size,
+            adjustments.eye_dist,   adjustments.nose_size,
+            adjustments.mouth_size, adjustments.mouth_width};
+}
+
+QString modelsDirectory() {
+    const QString configured = qEnvironmentVariable("PM_MODELS");
+    if (!configured.isEmpty()) return configured;
+    const QStringList candidates = {
+        QDir::current().filePath(QStringLiteral("models")),
+        QDir(QCoreApplication::applicationDirPath()).filePath(QStringLiteral("models")),
+        QDir(QCoreApplication::applicationDirPath())
+            .filePath(QStringLiteral("../share/PixelMaster/models"))};
+    for (const QString &candidate : candidates)
+        if (QFileInfo::exists(QDir(candidate).filePath(QStringLiteral("scrfd_2.5g_bnkps.onnx"))))
+            return QFileInfo(candidate).absoluteFilePath();
+    return candidates.first();
 }
 } // namespace
 
@@ -123,9 +167,18 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     projectSaveTimer_->setSingleShot(true);
     projectSaveTimer_->setInterval(500);
     connect(projectSaveTimer_, &QTimer::timeout, this, &MainWindow::saveProjectNow);
+    analysisPool_ = new QThreadPool(this);
+    analysisPool_->setMaxThreadCount(1);
+    const QByteArray models = modelsDirectory().toUtf8();
+    analyzer_ = pm_analyzer_create(models.constData());
 }
 
-MainWindow::~MainWindow() { saveProjectNow(); }
+MainWindow::~MainWindow() {
+    ++analysisGeneration_;
+    if (analysisPool_ != nullptr) analysisPool_->waitForDone();
+    if (analyzer_ != nullptr) pm_analyzer_free(analyzer_);
+    saveProjectNow();
+}
 
 void MainWindow::buildToolBar() {
     auto *toolBar = addToolBar(tr("工具"));
@@ -163,6 +216,10 @@ void MainWindow::applyPortraitFromCli(int field, int value) {
 
 bool MainWindow::exportFromCli(const QString &path) { return canvas_->exportJpeg(path); }
 
+void MainWindow::setRightTabFromCli(int index) {
+    if (rightTabs_ != nullptr) rightTabs_->setCurrentIndex(qBound(0, index, 2));
+}
+
 bool MainWindow::openProjectFromCli(const QString &path) {
     loadProject(path);
     return project_.isLoaded() && project_.path() == QFileInfo(path).absoluteFilePath();
@@ -184,6 +241,8 @@ bool MainWindow::importPhotosFromCli(const QStringList &paths) {
 
 bool MainWindow::openPhotoFromCli(const QString &path) {
     if (!canvas_->openPhoto(path)) return false;
+    currentPhotoPath_ = QFileInfo(path).absoluteFilePath();
+    startAnalysis(currentPhotoPath_);
     statusLabel_->setText(tr("已打开 %1").arg(QFileInfo(path).fileName()));
     return true;
 }
@@ -249,8 +308,12 @@ void MainWindow::selectPhoto(int index) {
     localTone_->setAdjustments(adjustments);
     portrait_->setAdjustments(adjustments);
     portrait_->setAnalysisState(0, tr("等待 AI 分析"));
+    reshape_ = reshapeFromAdjustments(adjustments);
+    activeFace_ = -1;
     canvas_->setAdjustments(adjustments);
     if (!canvas_->openPhoto(path)) return;
+    currentPhotoPath_ = path;
+    startAnalysis(path);
     filmstrip_->setCurrentIndex(index);
     scheduleProjectSave();
     statusLabel_->setText(tr("%1 · %2").arg(project_.name(), project_.photoName(index)));
@@ -285,6 +348,88 @@ void MainWindow::persistPortrait(int field, int value) {
         return;
     project_.setParam(currentPhotoIndex_, kPortraitKeys[field], value);
     scheduleProjectSave();
+}
+
+void MainWindow::persistReshape(int field, int value) {
+    if (field < 0 || field >= kReshapeKeys.size()) return;
+    float *fields[10] = {&reshape_.face_slim,  &reshape_.face_small,
+                         &reshape_.v_face,     &reshape_.chin_len,
+                         &reshape_.chin_sharp, &reshape_.eye_size,
+                         &reshape_.eye_dist,   &reshape_.nose_size,
+                         &reshape_.mouth_size, &reshape_.mouth_width};
+    *fields[field] = static_cast<float>(value);
+    if (project_.isLoaded() && currentPhotoIndex_ >= 0) {
+        project_.setParam(currentPhotoIndex_, kReshapeKeys[field], value);
+        scheduleProjectSave();
+    }
+}
+
+void MainWindow::startAnalysis(const QString &path) {
+    const int generation = ++analysisGeneration_;
+    activeFace_ = -1;
+    portrait_->setAnalysisState(0, tr("AI 分析中…"));
+    localTone_->setPersonCount(0);
+    if (analyzer_ == nullptr || analysisPool_ == nullptr) {
+        portrait_->setAnalysisState(0, tr("AI 分析器不可用"));
+        return;
+    }
+    const QByteArray native = QFileInfo(path).absoluteFilePath().toUtf8();
+    auto *watcher = new QFutureWatcher<PmAnalysisResult *>(this);
+    connect(watcher, &QFutureWatcher<PmAnalysisResult *>::finished, this,
+            [this, watcher, generation, path] {
+                PmAnalysisResult *result = watcher->result();
+                watcher->deleteLater();
+                if (generation != analysisGeneration_ || path != currentPhotoPath_) {
+                    pm_analysis_result_free(result);
+                    return;
+                }
+                if (result == nullptr) {
+                    const char *message = pm_analyzer_last_error(analyzer_);
+                    portrait_->setAnalysisState(
+                        0, message == nullptr ? tr("AI 分析失败")
+                                              : QString::fromUtf8(message));
+                    return;
+                }
+                applyAnalysis(result);
+                pm_analysis_result_free(result);
+            });
+    watcher->setFuture(QtConcurrent::run(analysisPool_, [analyzer = analyzer_, native] {
+        return pm_analyzer_analyze_path(analyzer, native.constData());
+    }));
+}
+
+void MainWindow::applyAnalysis(PmAnalysisResult *result) {
+    PmEngine *engine = canvas_->engineHandle();
+    if (engine == nullptr || result == nullptr) return;
+    if (pm_engine_clear_analysis_masks(engine) != 0) return;
+    bool uploaded = true;
+    if (result->face_mask != nullptr && result->face_mask_len > 0)
+        uploaded &= pm_engine_set_face_mask_rgba(
+                        engine, result->proxy_width, result->proxy_height,
+                        result->face_mask, result->face_mask_len) == 0;
+    if (result->local_mask != nullptr && result->local_mask_len > 0)
+        uploaded &= pm_engine_set_local_mask_bank(
+                        engine, result->proxy_width, result->proxy_height, 20,
+                        result->local_mask, result->local_mask_len) == 0;
+    portrait_->setAnalysisState(
+        static_cast<int>(result->face_count),
+        uploaded ? tr("%1 张人脸 · %2 ms")
+                       .arg(result->face_count)
+                       .arg(result->elapsed_ms, 0, 'f', 0)
+                 : tr("AI mask 上传失败"));
+    localTone_->setPersonCount(static_cast<int>(result->person_count));
+    updateGeometry();
+    canvas_->refresh();
+}
+
+void MainWindow::updateGeometry() {
+    if (analyzer_ == nullptr || canvas_->engineHandle() == nullptr) return;
+    PmGeometry *geometry = pm_analyzer_build_geometry(analyzer_, activeFace_, &reshape_);
+    if (geometry == nullptr) return;
+    pm_engine_set_geometry_anchors(canvas_->engineHandle(), geometry->faces,
+                                   geometry->values, geometry->len);
+    pm_geometry_free(geometry);
+    canvas_->refresh();
 }
 
 void MainWindow::scheduleProjectSave() {
@@ -355,6 +500,17 @@ void MainWindow::buildCentral() {
                 persistPortrait(field, value);
                 statusLabel_->setText(tr("人像 %1 = %2").arg(field).arg(value));
             });
+    connect(portrait_, &PortraitPanel::reshapeChanged, this,
+            [this](int field, int value) {
+                canvas_->setReshapeAdjustment(field, value);
+                persistReshape(field, value);
+                updateGeometry();
+                statusLabel_->setText(tr("重塑 %1 = %2").arg(field).arg(value));
+            });
+    connect(portrait_, &PortraitPanel::targetChanged, this, [this](int faceIndex) {
+        activeFace_ = faceIndex;
+        updateGeometry();
+    });
     connect(canvas_, &CanvasPanel::rendered, this, [this](double gpuMs) {
         statusBar()->showMessage(tr("渲染 %1 ms").arg(gpuMs, 0, 'f', 1), 2000);
     });

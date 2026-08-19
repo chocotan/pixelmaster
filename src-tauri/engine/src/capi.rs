@@ -83,6 +83,16 @@ pub struct PmAdjustments {
     pub skin_ruddy: f32,
     pub face_bright: f32,
     pub face_skin_uniform: f32,
+    pub face_slim: f32,
+    pub face_small: f32,
+    pub v_face: f32,
+    pub chin_len: f32,
+    pub chin_sharp: f32,
+    pub eye_size: f32,
+    pub eye_dist: f32,
+    pub nose_size: f32,
+    pub mouth_size: f32,
+    pub mouth_width: f32,
 }
 
 struct EngineBox {
@@ -154,6 +164,16 @@ fn params_from_adjustments(adjustments: *const PmAdjustments) -> AdjustParams {
     params.skin_ruddy = adj.skin_ruddy;
     params.face_bright = adj.face_bright;
     params.face_skin_uniform = adj.face_skin_uniform;
+    params.face_slim = adj.face_slim;
+    params.face_small = adj.face_small;
+    params.v_face = adj.v_face;
+    params.chin_len = adj.chin_len;
+    params.chin_sharp = adj.chin_sharp;
+    params.eye_size = adj.eye_size;
+    params.eye_dist = adj.eye_dist;
+    params.nose_size = adj.nose_size;
+    params.mouth_size = adj.mouth_size;
+    params.mouth_width = adj.mouth_width;
     params
 }
 
@@ -575,7 +595,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_adjustments_preserve_all_hsl_sectors() {
+    fn native_adjustments_preserve_extended_controls() {
         let mut native: PmAdjustments = unsafe { std::mem::zeroed() };
         native.hsl[0] = 12.0;
         native.hsl[11] = -34.0;

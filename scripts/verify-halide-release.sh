@@ -274,6 +274,7 @@ dpkg-deb --extract "$deb" "$bundle_root"
 chmod 600 "$bundle_log"
 bundled_app="$bundle_root/usr/bin/pixelmaster-qt"
 bundled_engine="$bundle_root/usr/lib/libpm_engine.so"
+bundled_ai="$bundle_root/usr/lib/libpm_ai.so"
 bundled_cuda_worker="$bundle_root/usr/bin/pm-halide-worker-cuda"
 bundled_opencl_worker="$bundle_root/usr/bin/pm-halide-worker-opencl"
 bundled_cpu_worker="$bundle_root/usr/bin/pm-halide-worker-cpu"
@@ -282,7 +283,7 @@ bundled_opencl_manifest="$bundle_root/usr/lib/PixelMaster/halide/opencl/aot-buil
 bundled_cpu_manifest="$bundle_root/usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt"
 bundled_license="$bundle_root/usr/lib/PixelMaster/halide/Halide-LICENSE.txt"
 bundled_desktop="$bundle_root/usr/share/applications/pixelmaster.desktop"
-for file in "$bundled_app" "$bundled_engine" "$bundled_cuda_worker" "$bundled_opencl_worker" \
+for file in "$bundled_app" "$bundled_engine" "$bundled_ai" "$bundled_cuda_worker" "$bundled_opencl_worker" \
   "$bundled_cpu_worker" "$bundled_cuda_manifest" "$bundled_opencl_manifest" \
   "$bundled_cpu_manifest" "$bundled_license" "$bundled_desktop"; do
   [[ -f "$file" && ! -L "$file" ]] || fail "Debian bundle is missing ${file#"$bundle_root"}"
@@ -308,6 +309,7 @@ printf '%s\n' \
   'f usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt' \
   'f usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt' \
   'f usr/lib/libpm_engine.so' \
+  'f usr/lib/libpm_ai.so' \
   'f usr/share/applications/pixelmaster.desktop' \
   | sort >"$expected_bundle_entries"
 find "$bundle_root" -mindepth 1 -printf '%y %P\n' | sort \

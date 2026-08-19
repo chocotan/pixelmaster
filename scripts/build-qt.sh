@@ -16,9 +16,12 @@ export PM_BUILD_ROOT="$build_root"
 export PM_BUILD_TMP="${PM_BUILD_TMP:-$build_root/tmp}"
 mkdir -p "$PM_BUILD_TMP"
 
-printf '%s\n' '== pm-engine (incremental) =='
+printf '%s\n' '== native Rust libraries (incremental) =='
 CARGO_BUILD_JOBS="$engine_jobs" cargo build \
-  --manifest-path "$repo_root/src-tauri/Cargo.toml" -p pm-engine --release
+  --manifest-path "$repo_root/src-tauri/Cargo.toml" -p pm-ai --release
+CARGO_BUILD_JOBS="$engine_jobs" cargo build \
+  --manifest-path "$repo_root/src-tauri/Cargo.toml" -p pm-engine \
+  --features native-capi --release
 
 # Prefer the current revision's sealed worker. A developer can override this
 # with PM_QT_WORKER_DIR without touching the source tree.

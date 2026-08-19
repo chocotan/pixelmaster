@@ -16,6 +16,7 @@
 | `docs/08-模型来源与合规清单.md` | 模型来源、SHA-256、研发隔离与发布门禁 |
 | `docs/09-换机交接与后续开发指南.md` | Linux 换机恢复、U5 验收、M3/M4 与后续路线总入口 |
 | `docs/10-HSL色相核对与导出验证.md` | HSL 与 darktable 数学语义核对、修复和全分辨率导出证据 |
+| `docs/11-Qt原生AI与局部调整验证.md` | Qt 原生 AI、局部/人像/重塑 sidecar 与导出验证 |
 | `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
 | `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |
 | `design/` | UI 设计系统 + 高保真设计稿（打开 `design/index.html`） |
@@ -74,6 +75,8 @@ Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验
 
 `qt/` 是唯一桌面 UI：`CanvasPanel` 通过 `pm_engine.h` 调用
 `pm_engine_create -> pm_source_open -> pm_engine_load_source -> pm_engine_render`。
+`libpm_ai.so` 在 Qt 后台单线程队列中运行人脸、姿态、面部解析和人物语义
+分析，并将 mask/warp sidecar 上传给同一个 Halide engine。
 Levels、Color Editor、Color Grading 已从 Qt 控件和 Halide 效果图删除；固定
 256-float ABI 中的旧槽位保留为 reserved/default，避免旧工程和协议错位。
 

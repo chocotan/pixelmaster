@@ -51,9 +51,11 @@ The project UI restores global/HSL/local/portrait adjustments per photo and save
 after a 500 ms debounce. RAW thumbnail extraction runs through the Rust decoder on
 QtConcurrent workers, so project and filmstrip population do not block the GUI thread.
 
-The local/portrait widgets intentionally expose only parameters already packed into the
-Halide contract. Face/person analysis and mask upload are owned by the forthcoming native
-`PmEditor` session; until analysis completes, selectors report that they are waiting.
+The local/portrait widgets expose only parameters already implemented by Halide or the
+landmark warp path. `libpm_ai.so` analyzes the current photo on a single-worker
+QtConcurrent queue, uploads face/local semantic masks through checked engine sidecars,
+and enables per-face reshape only after analysis succeeds. Set `PM_MODELS` when models
+are not in the repository/app `models` directory.
 
 The Export action calls the Rust C ABI for full-resolution tiled Halide rendering
 and JPEG encoding; Qt never reimplements image processing.
