@@ -10,6 +10,9 @@
 #include <QResizeEvent>
 #include <QTimer>
 
+#include <algorithm>
+#include <iterator>
+
 namespace {
 
 /// Slider field order mirrors AdjustmentPanel's rows.
@@ -141,6 +144,34 @@ void CanvasPanel::setAdjustments(const PmAdjustments &adjustments) {
     for (int sector = 0; sector < 8; ++sector)
         for (int component = 0; component < 3; ++component)
             hsl_[sector][component] = adjustments.hsl[sector * 3 + component];
+    const float local[14] = {
+        adjustments.lt_mask,       adjustments.lt_semantic,
+        adjustments.lt_exposure,   adjustments.lt_contrast,
+        adjustments.lt_brightness, adjustments.lt_highlights,
+        adjustments.lt_shadows,    adjustments.lt_whites,
+        adjustments.lt_blacks,     adjustments.lt_texture,
+        adjustments.lt_clarity,    adjustments.lt_dehaze,
+        adjustments.lt_vibrance,   adjustments.lt_saturation};
+    std::copy(std::begin(local), std::end(local), std::begin(local_));
+    const float portrait[10] = {
+        adjustments.skin_smooth, adjustments.blemish,
+        adjustments.keep_texture, adjustments.deoil,
+        adjustments.skin_texture, adjustments.skin_glow,
+        adjustments.skin_whiten, adjustments.skin_ruddy,
+        adjustments.face_bright, adjustments.face_skin_uniform};
+    std::copy(std::begin(portrait), std::end(portrait), std::begin(portrait_));
+    scheduleRender();
+}
+
+void CanvasPanel::setLocalAdjustment(int field, int value) {
+    if (field < 0 || field >= 14) return;
+    local_[field] = field == 2 ? value / 100.0f * 5.0f : static_cast<float>(value);
+    scheduleRender();
+}
+
+void CanvasPanel::setPortraitAdjustment(int field, int value) {
+    if (field < 0 || field >= 10) return;
+    portrait_[field] = static_cast<float>(value);
     scheduleRender();
 }
 
@@ -173,6 +204,30 @@ PmAdjustments CanvasPanel::currentAdjustments() const {
             adj.hsl[sector * 3 + component] = hsl_[sector][component];
         }
     }
+    adj.lt_mask = local_[0];
+    adj.lt_semantic = local_[1];
+    adj.lt_exposure = local_[2];
+    adj.lt_contrast = local_[3];
+    adj.lt_brightness = local_[4];
+    adj.lt_highlights = local_[5];
+    adj.lt_shadows = local_[6];
+    adj.lt_whites = local_[7];
+    adj.lt_blacks = local_[8];
+    adj.lt_texture = local_[9];
+    adj.lt_clarity = local_[10];
+    adj.lt_dehaze = local_[11];
+    adj.lt_vibrance = local_[12];
+    adj.lt_saturation = local_[13];
+    adj.skin_smooth = portrait_[0];
+    adj.blemish = portrait_[1];
+    adj.keep_texture = portrait_[2];
+    adj.deoil = portrait_[3];
+    adj.skin_texture = portrait_[4];
+    adj.skin_glow = portrait_[5];
+    adj.skin_whiten = portrait_[6];
+    adj.skin_ruddy = portrait_[7];
+    adj.face_bright = portrait_[8];
+    adj.face_skin_uniform = portrait_[9];
     return adj;
 }
 

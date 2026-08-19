@@ -20,6 +20,8 @@ public:
     bool exportJpeg(const QString &path, int quality = 95);
     void setAdjustment(int field, int value);
     void setHslAdjustment(int sector, int component, int value);
+    void setLocalAdjustment(int field, int value);
+    void setPortraitAdjustment(int field, int value);
     void setAdjustments(const PmAdjustments &adjustments);
 
 signals:
@@ -43,4 +45,6 @@ private:
     unsigned sourceHeight_ = 0;
     float adjustments_[14] = {0};
     float hsl_[8][3] = {{0}};
+    float local_[14] = {0};
+    float portrait_[10] = {0, 0, 50};
 };

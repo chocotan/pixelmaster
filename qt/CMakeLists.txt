@@ -28,6 +28,10 @@ add_executable(pixelmaster-qt
     panels/CanvasPanel.cpp
     panels/AdjustmentPanel.h
     panels/AdjustmentPanel.cpp
+    panels/LocalTonePanel.h
+    panels/LocalTonePanel.cpp
+    panels/PortraitPanel.h
+    panels/PortraitPanel.cpp
     panels/FilmstripPanel.h
     panels/FilmstripPanel.cpp
     widgets/ResetSlider.h

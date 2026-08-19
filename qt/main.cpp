@@ -19,6 +19,8 @@ int main(int argc, char *argv[]) {
     QString photoPath;
     int adjustField = -1, adjustValue = 0;
     int hslSector = -1, hslComponent = -1, hslValue = 0;
+    int localField = -1, localValue = 0;
+    int portraitField = -1, portraitValue = 0;
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg == QStringLiteral("--grab") && i + 1 < argc) {
@@ -36,6 +38,12 @@ int main(int argc, char *argv[]) {
             hslSector = QString::fromLocal8Bit(argv[++i]).toInt();
             hslComponent = QString::fromLocal8Bit(argv[++i]).toInt();
             hslValue = QString::fromLocal8Bit(argv[++i]).toInt();
+        } else if (arg == QStringLiteral("--local") && i + 2 < argc) {
+            localField = QString::fromLocal8Bit(argv[++i]).toInt();
+            localValue = QString::fromLocal8Bit(argv[++i]).toInt();
+        } else if (arg == QStringLiteral("--portrait") && i + 2 < argc) {
+            portraitField = QString::fromLocal8Bit(argv[++i]).toInt();
+            portraitValue = QString::fromLocal8Bit(argv[++i]).toInt();
         } else if (!arg.startsWith(QLatin1String("--"))) {
             photoPath = arg;
         }
@@ -58,6 +66,17 @@ int main(int argc, char *argv[]) {
         }
         if (hslSector >= 0) {
             window.applyHslFromCli(hslSector, hslComponent, hslValue);
+            QEventLoop waitForRender;
+            QTimer::singleShot(25, &waitForRender, &QEventLoop::quit);
+            waitForRender.exec();
+        }
+        if (localField >= 0) {
+            window.applyLocalFromCli(localField, localValue);
+        }
+        if (portraitField >= 0) {
+            window.applyPortraitFromCli(portraitField, portraitValue);
+        }
+        if (localField >= 0 || portraitField >= 0) {
             QEventLoop waitForRender;
             QTimer::singleShot(25, &waitForRender, &QEventLoop::quit);
             waitForRender.exec();

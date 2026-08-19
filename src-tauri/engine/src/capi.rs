@@ -58,6 +58,30 @@ pub struct PmAdjustments {
     pub clarity: f32,
     pub dehaze: f32,
     pub hsl: [f32; 24],
+    pub lt_mask: f32,
+    pub lt_semantic: f32,
+    pub lt_exposure: f32,
+    pub lt_contrast: f32,
+    pub lt_brightness: f32,
+    pub lt_highlights: f32,
+    pub lt_shadows: f32,
+    pub lt_whites: f32,
+    pub lt_blacks: f32,
+    pub lt_texture: f32,
+    pub lt_clarity: f32,
+    pub lt_dehaze: f32,
+    pub lt_vibrance: f32,
+    pub lt_saturation: f32,
+    pub skin_smooth: f32,
+    pub blemish: f32,
+    pub keep_texture: f32,
+    pub deoil: f32,
+    pub skin_texture: f32,
+    pub skin_glow: f32,
+    pub skin_whiten: f32,
+    pub skin_ruddy: f32,
+    pub face_bright: f32,
+    pub face_skin_uniform: f32,
 }
 
 struct EngineBox {
@@ -105,6 +129,30 @@ fn params_from_adjustments(adjustments: *const PmAdjustments) -> AdjustParams {
             params.hsl[sector][component] = adj.hsl[sector * 3 + component];
         }
     }
+    params.lt_mask = adj.lt_mask;
+    params.lt_semantic = adj.lt_semantic;
+    params.lt_exposure = adj.lt_exposure;
+    params.lt_contrast = adj.lt_contrast;
+    params.lt_brightness = adj.lt_brightness;
+    params.lt_highlights = adj.lt_highlights;
+    params.lt_shadows = adj.lt_shadows;
+    params.lt_whites = adj.lt_whites;
+    params.lt_blacks = adj.lt_blacks;
+    params.lt_texture = adj.lt_texture;
+    params.lt_clarity = adj.lt_clarity;
+    params.lt_dehaze = adj.lt_dehaze;
+    params.lt_vibrance = adj.lt_vibrance;
+    params.lt_saturation = adj.lt_saturation;
+    params.skin_smooth = adj.skin_smooth;
+    params.blemish = adj.blemish;
+    params.keep_texture = adj.keep_texture;
+    params.deoil = adj.deoil;
+    params.skin_texture = adj.skin_texture;
+    params.skin_glow = adj.skin_glow;
+    params.skin_whiten = adj.skin_whiten;
+    params.skin_ruddy = adj.skin_ruddy;
+    params.face_bright = adj.face_bright;
+    params.face_skin_uniform = adj.face_skin_uniform;
     params
 }
 
@@ -371,10 +419,18 @@ mod tests {
         native.hsl[0] = 12.0;
         native.hsl[11] = -34.0;
         native.hsl[23] = 56.0;
+        native.lt_mask = 3.0;
+        native.lt_exposure = -1.25;
+        native.skin_smooth = 42.0;
+        native.keep_texture = 63.0;
         let params = params_from_adjustments(&native);
         assert_eq!(params.hsl[0][0], 12.0);
         assert_eq!(params.hsl[3][2], -34.0);
         assert_eq!(params.hsl[7][2], 56.0);
+        assert_eq!(params.lt_mask, 3.0);
+        assert_eq!(params.lt_exposure, -1.25);
+        assert_eq!(params.skin_smooth, 42.0);
+        assert_eq!(params.keep_texture, 63.0);
     }
 }
 

@@ -9,7 +9,10 @@ class AdjustmentPanel;
 class CanvasPanel;
 class FilmstripPanel;
 class GalleryPanel;
+class LocalTonePanel;
+class PortraitPanel;
 class QLabel;
+class QTabWidget;
 class QTimer;
 
 class MainWindow final : public QMainWindow {
@@ -23,6 +26,8 @@ public:
     bool importPhotosFromCli(const QStringList &paths);
     void applyAdjustmentFromCli(int field, int value);
     void applyHslFromCli(int sector, int component, int value);
+    void applyLocalFromCli(int field, int value);
+    void applyPortraitFromCli(int field, int value);
     bool exportFromCli(const QString &path);
 
 private:
@@ -35,12 +40,17 @@ private:
     void selectPhoto(int index);
     void persistAdjustment(int field, int value);
     void persistHsl(int sector, int component, int value);
+    void persistLocal(int field, int value);
+    void persistPortrait(int field, int value);
     void scheduleProjectSave();
     void saveProjectNow();
 
     GalleryPanel *gallery_ = nullptr;
     CanvasPanel *canvas_ = nullptr;
     AdjustmentPanel *adjustments_ = nullptr;
+    LocalTonePanel *localTone_ = nullptr;
+    PortraitPanel *portrait_ = nullptr;
+    QTabWidget *rightTabs_ = nullptr;
     FilmstripPanel *filmstrip_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     QTimer *projectSaveTimer_ = nullptr;

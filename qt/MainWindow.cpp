@@ -4,6 +4,8 @@
 #include "panels/CanvasPanel.h"
 #include "panels/FilmstripPanel.h"
 #include "panels/GalleryPanel.h"
+#include "panels/LocalTonePanel.h"
+#include "panels/PortraitPanel.h"
 
 #include <QAction>
 #include <QFileDialog>
@@ -15,6 +17,7 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QStatusBar>
+#include <QTabWidget>
 #include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
@@ -28,6 +31,20 @@ const QStringList kAdjustmentKeys = {
     QStringLiteral("brightness"), QStringLiteral("saturation"),
     QStringLiteral("vibrance"),   QStringLiteral("texture"),
     QStringLiteral("clarity"),    QStringLiteral("dehaze")};
+const QStringList kLocalKeys = {
+    QStringLiteral("ltMask"),       QStringLiteral("ltSemantic"),
+    QStringLiteral("ltExposure"),   QStringLiteral("ltContrast"),
+    QStringLiteral("ltBrightness"), QStringLiteral("ltHighlights"),
+    QStringLiteral("ltShadows"),    QStringLiteral("ltWhites"),
+    QStringLiteral("ltBlacks"),     QStringLiteral("ltTexture"),
+    QStringLiteral("ltClarity"),    QStringLiteral("ltDehaze"),
+    QStringLiteral("ltVibrance"),   QStringLiteral("ltSaturation")};
+const QStringList kPortraitKeys = {
+    QStringLiteral("skinSmooth"), QStringLiteral("blemish"),
+    QStringLiteral("keepTexture"), QStringLiteral("deoil"),
+    QStringLiteral("skinTexture"), QStringLiteral("skinGlow"),
+    QStringLiteral("skinWhiten"), QStringLiteral("skinRuddy"),
+    QStringLiteral("faceBright"), QStringLiteral("faceSkinUniform")};
 
 float number(const QJsonObject &object, const char *key) {
     return static_cast<float>(object.value(QLatin1String(key)).toDouble(0.0));
@@ -56,6 +73,32 @@ PmAdjustments adjustmentsFromJson(const QJsonObject &params) {
             adjustments.hsl[sector * 3 + component] =
                 static_cast<float>(row[component].toDouble());
     }
+    adjustments.lt_mask = number(params, "ltMask");
+    adjustments.lt_semantic = number(params, "ltSemantic");
+    adjustments.lt_exposure = number(params, "ltExposure");
+    adjustments.lt_contrast = number(params, "ltContrast");
+    adjustments.lt_brightness = number(params, "ltBrightness");
+    adjustments.lt_highlights = number(params, "ltHighlights");
+    adjustments.lt_shadows = number(params, "ltShadows");
+    adjustments.lt_whites = number(params, "ltWhites");
+    adjustments.lt_blacks = number(params, "ltBlacks");
+    adjustments.lt_texture = number(params, "ltTexture");
+    adjustments.lt_clarity = number(params, "ltClarity");
+    adjustments.lt_dehaze = number(params, "ltDehaze");
+    adjustments.lt_vibrance = number(params, "ltVibrance");
+    adjustments.lt_saturation = number(params, "ltSaturation");
+    adjustments.skin_smooth = number(params, "skinSmooth");
+    adjustments.blemish = number(params, "blemish");
+    adjustments.keep_texture = params.contains(QStringLiteral("keepTexture"))
+                                   ? number(params, "keepTexture")
+                                   : 50.0f;
+    adjustments.deoil = number(params, "deoil");
+    adjustments.skin_texture = number(params, "skinTexture");
+    adjustments.skin_glow = number(params, "skinGlow");
+    adjustments.skin_whiten = number(params, "skinWhiten");
+    adjustments.skin_ruddy = number(params, "skinRuddy");
+    adjustments.face_bright = number(params, "faceBright");
+    adjustments.face_skin_uniform = number(params, "faceSkinUniform");
     return adjustments;
 }
 
@@ -63,6 +106,10 @@ double persistentAdjustment(int field, int value) {
     if (field == 0) return value / 100.0 * 5.0;
     if (field == 6) return value == 0 ? 0.0 : 2500.0 + (value + 100.0) * 35.0;
     return value;
+}
+
+double persistentLocal(int field, int value) {
+    return field == 2 ? value / 100.0 * 5.0 : value;
 }
 } // namespace
 
@@ -102,6 +149,16 @@ void MainWindow::applyAdjustmentFromCli(int field, int value) {
 void MainWindow::applyHslFromCli(int sector, int component, int value) {
     canvas_->setHslAdjustment(sector, component, value);
     persistHsl(sector, component, value);
+}
+
+void MainWindow::applyLocalFromCli(int field, int value) {
+    canvas_->setLocalAdjustment(field, value);
+    persistLocal(field, value);
+}
+
+void MainWindow::applyPortraitFromCli(int field, int value) {
+    canvas_->setPortraitAdjustment(field, value);
+    persistPortrait(field, value);
 }
 
 bool MainWindow::exportFromCli(const QString &path) { return canvas_->exportJpeg(path); }
@@ -189,6 +246,9 @@ void MainWindow::selectPhoto(int index) {
     currentPhotoIndex_ = index;
     project_.setCurrentIndex(index);
     adjustments_->setAdjustments(adjustments);
+    localTone_->setAdjustments(adjustments);
+    portrait_->setAdjustments(adjustments);
+    portrait_->setAnalysisState(0, tr("等待 AI 分析"));
     canvas_->setAdjustments(adjustments);
     if (!canvas_->openPhoto(path)) return;
     filmstrip_->setCurrentIndex(index);
@@ -208,6 +268,22 @@ void MainWindow::persistAdjustment(int field, int value) {
 void MainWindow::persistHsl(int sector, int component, int value) {
     if (!project_.isLoaded() || currentPhotoIndex_ < 0) return;
     project_.setHsl(currentPhotoIndex_, sector, component, value);
+    scheduleProjectSave();
+}
+
+void MainWindow::persistLocal(int field, int value) {
+    if (!project_.isLoaded() || currentPhotoIndex_ < 0 || field < 0 ||
+        field >= kLocalKeys.size())
+        return;
+    project_.setParam(currentPhotoIndex_, kLocalKeys[field], persistentLocal(field, value));
+    scheduleProjectSave();
+}
+
+void MainWindow::persistPortrait(int field, int value) {
+    if (!project_.isLoaded() || currentPhotoIndex_ < 0 || field < 0 ||
+        field >= kPortraitKeys.size())
+        return;
+    project_.setParam(currentPhotoIndex_, kPortraitKeys[field], value);
     scheduleProjectSave();
 }
 
@@ -233,10 +309,17 @@ void MainWindow::buildCentral() {
     middle->setSpacing(0);
     gallery_ = new GalleryPanel(central);
     canvas_ = new CanvasPanel(central);
-    adjustments_ = new AdjustmentPanel(central);
+    rightTabs_ = new QTabWidget(central);
+    rightTabs_->setFixedWidth(340);
+    adjustments_ = new AdjustmentPanel(rightTabs_);
+    localTone_ = new LocalTonePanel(rightTabs_);
+    portrait_ = new PortraitPanel(rightTabs_);
+    rightTabs_->addTab(adjustments_, tr("影调"));
+    rightTabs_->addTab(localTone_, tr("局部"));
+    rightTabs_->addTab(portrait_, tr("人像"));
     middle->addWidget(gallery_);
     middle->addWidget(canvas_, 1);
-    middle->addWidget(adjustments_);
+    middle->addWidget(rightTabs_);
     outer->addLayout(middle, 1);
     filmstrip_ = new FilmstripPanel(central);
     outer->addWidget(filmstrip_);
@@ -259,6 +342,18 @@ void MainWindow::buildCentral() {
                                           .arg(sector)
                                           .arg(component)
                                           .arg(value));
+            });
+    connect(localTone_, &LocalTonePanel::localChanged, this,
+            [this](int field, int value) {
+                canvas_->setLocalAdjustment(field, value);
+                persistLocal(field, value);
+                statusLabel_->setText(tr("局部 %1 = %2").arg(field).arg(value));
+            });
+    connect(portrait_, &PortraitPanel::portraitChanged, this,
+            [this](int field, int value) {
+                canvas_->setPortraitAdjustment(field, value);
+                persistPortrait(field, value);
+                statusLabel_->setText(tr("人像 %1 = %2").arg(field).arg(value));
             });
     connect(canvas_, &CanvasPanel::rendered, this, [this](double gpuMs) {
         statusBar()->showMessage(tr("渲染 %1 ms").arg(gpuMs, 0, 'f', 1), 2000);
