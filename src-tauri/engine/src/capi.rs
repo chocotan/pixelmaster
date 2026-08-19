@@ -1,0 +1,291 @@
+//! C ABI bridge for the Qt desktop UI (and other native embedders).
+//!
+//! The Qt shell links `pm_engine` directly and drives the sealed Halide
+//! pipeline in-process; no WebKit, JSON IPC, or node involved. All handles
+//! are opaque pointers owned by the caller. Every function is thread-hostile
+//! by design: call from the UI thread only, matching the current Rust API
+//! (engine render is internally transactional).
+//!
+//! Memory rules:
+//! - `pm_*_free` release buffers returned by the engine.
+//! - Error strings point at static or engine-owned UTF-8 and stay valid
+//!   until the next call on the same handle.
+
+use std::ffi::{c_char, CStr, CString};
+use std::path::PathBuf;
+
+use crate::{AdjustParams, DecodedImage, ProductHalideEngine};
+
+#[repr(C)]
+pub struct PmEngine {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct PmSource {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct PmFrame {
+    pub rgba: *mut u8,
+    pub width: u32,
+    pub height: u32,
+    pub mip: u32,
+    pub gpu_ms: f64,
+}
+
+#[repr(C)]
+pub struct PmAdjustments {
+    pub exposure: f32,
+    pub contrast: f32,
+    pub highlights: f32,
+    pub shadows: f32,
+    pub whites: f32,
+    pub blacks: f32,
+    pub brightness: f32,
+    pub kelvin: f32,
+    pub tint: f32,
+    pub saturation: f32,
+    pub vibrance: f32,
+    pub texture: f32,
+    pub clarity: f32,
+    pub dehaze: f32,
+}
+
+struct EngineBox {
+    engine: ProductHalideEngine,
+    last_error: Option<CString>,
+}
+
+struct SourceBox {
+    decoded: DecodedImage,
+}
+
+unsafe impl Send for EngineBox {}
+unsafe impl Send for SourceBox {}
+
+fn store_error(boxed: &mut EngineBox, error: anyhow::Error) -> *const c_char {
+    let message =
+        CString::new(format!("{error:#}")).unwrap_or_else(|_| CString::new("error").unwrap());
+    let ptr = message.as_ptr();
+    boxed.last_error = Some(message);
+    ptr
+}
+
+macro_rules! engine_mut {
+    ($handle:expr) => {
+        &mut *(($handle as *mut EngineBox)
+            .as_mut()
+            .expect("null engine handle"))
+    };
+}
+
+/// Spawn the engine with automatic backend selection (CUDA → OpenCL → CPU).
+///
+/// `worker_dir` must contain the three backend worker executables produced by
+/// `scripts/build-halide-backend-workers.sh`.
+///
+/// # Safety
+/// `worker_dir` must be a valid UTF-8 path or NULL. Caller owns the returned
+/// handle and must release it with `pm_engine_free`.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_create(worker_dir: *const c_char) -> *mut PmEngine {
+    let dir = if worker_dir.is_null() {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|parent| parent.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        PathBuf::from(CStr::from_ptr(worker_dir).to_string_lossy().as_ref())
+    };
+    let mut last_error = None;
+    for backend in crate::backend_selection::HalideBackend::ORDERED {
+        let worker_path = dir.join(backend.worker_name());
+        match ProductHalideEngine::spawn_with_backend(&worker_path, backend) {
+            Ok(engine) => {
+                return Box::into_raw(Box::new(EngineBox { engine, last_error })) as *mut PmEngine
+            }
+            Err(error) => {
+                last_error = Some(
+                    CString::new(format!("{backend:?}: {error:#}"))
+                        .unwrap_or_else(|_| CString::new("spawn error").unwrap()),
+                );
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
+/// # Safety
+/// `handle` must originate from `pm_engine_create` and not be freed twice.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_free(handle: *mut PmEngine) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle as *mut EngineBox));
+    }
+}
+
+/// Return the last error message, or NULL.
+///
+/// # Safety
+/// `handle` must be a live engine handle.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_last_error(handle: *mut PmEngine) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    let boxed = engine_mut!(handle);
+    boxed
+        .last_error
+        .as_ref()
+        .map_or(std::ptr::null(), |message| message.as_ptr())
+}
+
+/// Decode a photo (RAW or raster) into an engine source handle.
+///
+/// # Safety
+/// `path` must be valid UTF-8. The returned handle belongs to the engine and
+/// must be freed with `pm_source_free` after `pm_engine_load_source` succeeds.
+#[no_mangle]
+pub unsafe extern "C" fn pm_source_open(
+    handle: *mut PmEngine,
+    path: *const c_char,
+) -> *mut PmSource {
+    if handle.is_null() || path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let boxed = engine_mut!(handle);
+    let path = PathBuf::from(CStr::from_ptr(path).to_string_lossy().as_ref());
+    match crate::decode::decode_file(&path) {
+        Ok(decoded) => Box::into_raw(Box::new(SourceBox { decoded })) as *mut PmSource,
+        Err(error) => {
+            store_error(boxed, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `handle` must be a live source handle.
+#[no_mangle]
+pub unsafe extern "C" fn pm_source_free(handle: *mut PmSource) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle as *mut SourceBox));
+    }
+}
+
+/// Source pixel dimensions.
+///
+/// # Safety
+/// `handle` must be a live source handle.
+#[no_mangle]
+pub unsafe extern "C" fn pm_source_dimensions(
+    handle: *mut PmSource,
+    width: *mut u32,
+    height: *mut u32,
+) {
+    if handle.is_null() || width.is_null() || height.is_null() {
+        return;
+    }
+    let source = (handle as *mut SourceBox)
+        .as_ref()
+        .expect("null source handle");
+    *width = source.decoded.width;
+    *height = source.decoded.height;
+}
+
+/// Attach a decoded source to the engine. Returns 0 on success.
+///
+/// # Safety
+/// Both handles must be alive; `source` must not be reused after success.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_load_source(
+    handle: *mut PmEngine,
+    source: *mut PmSource,
+) -> i32 {
+    if handle.is_null() || source.is_null() {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    let source = (source as *mut SourceBox)
+        .as_ref()
+        .expect("null source handle");
+    let decoded = &source.decoded;
+    match boxed.engine.load_source(decoded) {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
+/// Render the current source at the given size. Caller frees with
+/// `pm_frame_free`. Returns NULL on failure.
+///
+/// # Safety
+/// `handle` must be a live engine; `adjustments` may be NULL for defaults.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_render(
+    handle: *mut PmEngine,
+    width: u32,
+    height: u32,
+    adjustments: *const PmAdjustments,
+) -> *mut PmFrame {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let boxed = engine_mut!(handle);
+    let mut params = AdjustParams::default();
+    if !adjustments.is_null() {
+        let adj = &*adjustments;
+        params.exposure = adj.exposure;
+        params.contrast = adj.contrast;
+        params.highlights = adj.highlights;
+        params.shadows = adj.shadows;
+        params.whites = adj.whites;
+        params.blacks = adj.blacks;
+        params.brightness = adj.brightness;
+        params.kelvin = adj.kelvin;
+        params.tint = adj.tint;
+        params.saturation = adj.saturation;
+        params.vibrance = adj.vibrance;
+        params.texture = adj.texture;
+        params.clarity = adj.clarity;
+        params.dehaze = adj.dehaze;
+    }
+    match boxed.engine.render_rgba(width, height, &params) {
+        Ok(frame) => {
+            let mut rgba = frame.rgba;
+            let ptr = rgba.as_mut_ptr();
+            std::mem::forget(rgba);
+            Box::into_raw(Box::new(PmFrame {
+                rgba: ptr,
+                width: frame.width,
+                height: frame.height,
+                mip: frame.mip,
+                gpu_ms: frame.gpu_ms,
+            }))
+        }
+        Err(error) => {
+            store_error(boxed, error);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// # Safety
+/// `frame` must originate from `pm_engine_render` and not be freed twice.
+#[no_mangle]
+pub unsafe extern "C" fn pm_frame_free(frame: *mut PmFrame) {
+    if frame.is_null() {
+        return;
+    }
+    let boxed = Box::from_raw(frame);
+    drop(Vec::from_raw_parts(
+        boxed.rgba,
+        (boxed.width as usize) * (boxed.height as usize) * 4,
+        (boxed.width as usize) * (boxed.height as usize) * 4,
+    ));
+}

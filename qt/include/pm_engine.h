@@ -1,0 +1,56 @@
+/* PixelMaster engine C ABI - generated from src-tauri/engine/src/capi.rs */
+#ifndef PM_ENGINE_H
+#define PM_ENGINE_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include <stdint.h>
+
+typedef struct PmEngine PmEngine;
+typedef struct PmSource PmSource;
+
+typedef struct PmFrame {
+    uint8_t *rgba;
+    uint32_t width;
+    uint32_t height;
+    uint32_t mip;
+    double gpu_ms;
+} PmFrame;
+
+typedef struct PmAdjustments {
+    float exposure;
+    float contrast;
+    float highlights;
+    float shadows;
+    float whites;
+    float blacks;
+    float brightness;
+    float kelvin;
+    float tint;
+    float saturation;
+    float vibrance;
+    float texture;
+    float clarity;
+    float dehaze;
+} PmAdjustments;
+
+PmEngine *pm_engine_create(const char *worker_dir);
+void pm_engine_free(PmEngine *handle);
+const char *pm_engine_last_error(PmEngine *handle);
+
+PmSource *pm_source_open(PmEngine *handle, const char *path);
+void pm_source_free(PmSource *handle);
+void pm_source_dimensions(PmSource *handle, uint32_t *width, uint32_t *height);
+int pm_engine_load_source(PmEngine *handle, PmSource *source);
+
+PmFrame *pm_engine_render(PmEngine *handle, uint32_t width, uint32_t height,
+                          const PmAdjustments *adjustments);
+void pm_frame_free(PmFrame *frame);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PM_ENGINE_H */

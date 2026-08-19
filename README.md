@@ -1,6 +1,6 @@
 # PixelMaster
 
-桌面端 AI 人像精修软件（对标像素蛋糕/图灵精修）——Tauri v2 + stock Halide 21 AOT workers + React 19。
+原生 Qt6 Widgets 桌面端 AI 人像精修软件，使用 Rust + Halide 21 AOT workers 作为确定性像素引擎。
 
 ## 文档导航
 
@@ -22,29 +22,25 @@
 ## 开发
 
 ```bash
-pnpm install
-export PM_BUILD_ROOT="$PWD/build"
-export PM_HALIDE_ROOT="$PM_BUILD_ROOT/qualified-v13/toolchain/Halide-21.0.0-x86-64-linux"
-scripts/build-halide-dev-worker.sh --out "$PM_BUILD_ROOT/dev/halide-cuda"
-PM_HALIDE_WORKER="$PM_BUILD_ROOT/dev/halide-cuda/pm-halide-worker-cuda-dev" \
-  pnpm tauri dev
+# 首次使用前准备 build/workers/rev16 中的 CUDA worker。
+./scripts/build-qt.sh
+./build/qt-build/pixelmaster-qt
+
+# 传入 RAW 可直接启动并打开；--grab 用于无显示器冒烟。
+QT_QPA_PLATFORM=offscreen \
+  ./build/qt-build/pixelmaster-qt \
+  example-arw/DSC08947.ARW --grab build/runtime/qt-frame.png
 ```
 
-滑块只更新运行时256-float参数块，不重新编译。修改Halide generator/schedule后重跑`build-halide-dev-worker.sh`；脚本复用同一CMake目录做增量AOT，并只重链debug worker。算法定型后才运行CUDA/OpenCL/CPU canonical authority、release packaging和25MP qualification。`PM_HALIDE_DEV_AOT_DIR`仅允许未优化debug构建，release或自定义优化profile会直接拒绝。
+`build-qt.sh` 复用 Cargo 增量缓存、CMake/Ninja 缓存和已签发的 worker。修改 Qt
+只重编受影响的 C++ 对象；修改 Rust 只重编受影响的 crate。CPU/OpenCL/CUDA
+AOT 生成是 release qualification，不属于每次 UI 迭代。
 
-`PM_HALIDE_WORKER` 是严格单worker override；probe失败时不会改选其他backend。自动选择仅用于已staging/package的`pm-halide-worker-{cuda,opencl,cpu}`，顺序固定为CUDA、OpenCL、CPU。
+滑块只更新运行时固定 256-float 参数块，不重新编译。修改 Halide generator/schedule
+后重跑对应 AOT worker；三后端仍由 `scripts/build-halide-backend-workers.sh`
+并行构建，但资源门禁会限制 generator 并发度。
 
-## 构建与运行
-
-```bash
-pnpm build
-PM_HALIDE_ROOT="$PWD/build/qualified-v13/toolchain/Halide-21.0.0-x86-64-linux" \
-PM_HALIDE_AOT_BUILD_DIR="$PWD/build/qualified-v13/authorities/cuda" \
-PM_HALIDE_U8_EVIDENCE_DIR="$PWD/build/evidence/release" \
-scripts/verify-halide-release.sh
-```
-
-该release入口构建CUDA/OpenCL/CPU三套独立worker、生成真实Debian包，并验证安装包自动选择和CPU fallback。不要用裸`cargo build --release`代替package authority。
+`PM_HALIDE_WORKER` 是严格单 worker override；自动选择顺序固定为 CUDA、OpenCL、CPU。
 
 ## 引擎工具（src-tauri/engine）
 
@@ -57,7 +53,9 @@ cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin hali
 
 ## 系统依赖（Linux）
 
-`libraw` `clang`（bindgen）`webkit2gtk-4.1` `cmake` `ninja`。CUDA backend需要NVIDIA driver；OpenCL backend需要厂商ICD；CPU fallback不需要GPU runtime。
+`libraw`、`clang`（bindgen）、`Qt6 Widgets`、`cmake`、`ninja`。不再依赖
+WebKit、Tauri、React、Vite 或 wgpu 前端。CUDA backend 需要 NVIDIA driver；
+OpenCL backend 需要厂商 ICD；CPU fallback 不需要 GPU runtime。
 
 Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验证步骤见 `docs/09-换机交接与后续开发指南.md`。
 
@@ -68,16 +66,12 @@ Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验
 3. 像素永不走JSON IPC：参数走JSON，帧和sidecar走sealed二进制映射
 4. RAW解码保留系统LibRaw；ONNX Runtime保留在明确AI边界
 
-## 前端结构（src/）
+## Qt UI
 
-```
-api/ipc.ts          # invoke 唯一出口（openImage/renderFrame/setCurvePoints/...）
-types/              # 引擎契约镜像（RenderParams/SourceInfo，对齐 serde）
-store/              # zustand 状态 + panels.ts 面板配置
-hooks/              # useRenderLoop（渲染订阅+曲线同步）/ useImageLoader
-components/         # Histogram / CurveEditor / controls / panels/*（WbPanel、HslPanel）
-App.tsx             # 纯组合，无业务逻辑
-```
+`qt/` 是唯一桌面 UI：`CanvasPanel` 通过 `pm_engine.h` 调用
+`pm_engine_create -> pm_source_open -> pm_engine_load_source -> pm_engine_render`。
+Levels、Color Editor、Color Grading 已从 Qt 控件和 Halide 效果图删除；固定
+256-float ABI 中的旧槽位保留为 reserved/default，避免旧工程和协议错位。
 
 ## M1：图库与工程
 

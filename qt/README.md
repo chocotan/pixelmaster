@@ -1,0 +1,48 @@
+# PixelMaster Qt6
+
+PixelMaster now uses a native Qt6 Widgets desktop UI. The deterministic pixel
+engine remains in Rust + Halide and is exposed to Qt through the narrow C ABI
+in `src-tauri/engine/src/capi.rs`.
+
+## Fast development build
+
+```bash
+# Reuses Cargo, CMake, and the sealed CUDA worker caches.
+./scripts/build-qt.sh
+./build/qt-build/pixelmaster-qt
+
+# Or keep the existing pnpm habit; package.json has no JS dependencies.
+pnpm run qt:run
+```
+
+The first native build still needs the Rust engine and a qualified worker. Later
+edits to Qt only rebuild the affected C++ objects; edits to Rust only rebuild
+the affected Cargo crates. CPU/OpenCL/CUDA AOT generation is a release gate,
+not part of every UI iteration.
+
+## Smoke test
+
+```bash
+QT_QPA_PLATFORM=offscreen \
+  ./build/qt-build/pixelmaster-qt \
+  example-arw/DSC08947.ARW --grab build/runtime/qt-frame.png
+```
+
+The command opens the pinned RAW through `pm_engine_create` ->
+`pm_source_open` -> `pm_engine_load_source` -> `pm_engine_render` and saves a
+full UI screenshot.
+
+## UI structure
+
+- `main.cpp` - QApplication entry point
+- `MainWindow` - toolbar, central layout, status bar
+- `panels/GalleryPanel` - library list
+- `panels/CanvasPanel` - real RGBA frame display and native engine bridge
+- `panels/AdjustmentPanel` - exposure, contrast, highlights, shadows, whites,
+  blacks, temperature, and tint sliders
+- `panels/FilmstripPanel` - thumbnail strip
+- `widgets/ResetSlider` - double-click reset slider
+
+Levels, Color Editor, and Color Grading are intentionally removed from both
+Qt and the Halide render graph. Their ABI slots remain reserved where required
+by the fixed 256-float compatibility contract.

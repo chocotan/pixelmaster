@@ -17,7 +17,7 @@ if [[ ! -d "$PM_RAW_CORPUS" || ! -f "$PM_RAW_CORPUS/manifest.json" ]]; then
 fi
 export PM_RAW_CORPUS
 
-printf '%s\n' '[release] frontend typecheck and production bundle'
+printf '%s\n' '[release] native Qt6 UI build'
 pnpm build
 
 printf '%s\n' '[release] Rust workspace, including mandatory manifested RAW goldens'
@@ -30,8 +30,16 @@ else
   printf '%s\n' '[release] skip product Halide smoke: set PM_HALIDE_WORKER and PM_HALIDE_ROOT to enable'
 fi
 
-printf '%s\n' '[release] custom-protocol application build'
-cargo build --manifest-path src-tauri/Cargo.toml --release --features custom-protocol
+printf '%s\n' '[release] native pm-engine release library'
+cargo build --manifest-path src-tauri/Cargo.toml -p pm-engine --release
+
+if [[ -n "${PM_QT_SMOKE_RAW:-}" ]]; then
+  printf '%s\n' '[release] Qt real RAW smoke'
+  QT_QPA_PLATFORM=offscreen ./build/qt-build/pixelmaster-qt \
+    "$PM_QT_SMOKE_RAW" --grab "$PM_BUILD_ROOT/validation/qt-release-smoke.png"
+else
+  printf '%s\n' '[release] skip Qt RAW smoke: set PM_QT_SMOKE_RAW to enable'
+fi
 
 git diff --check
 printf '%s\n' '[release] all mandatory gates passed'

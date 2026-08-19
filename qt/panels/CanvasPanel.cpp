@@ -1,0 +1,145 @@
+#include "CanvasPanel.h"
+
+#include "pm_engine.h"
+
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QImage>
+#include <QLabel>
+#include <QPixmap>
+#include <QResizeEvent>
+
+namespace {
+
+/// Slider field order mirrors AdjustmentPanel's rows.
+enum AdjustmentField {
+    FieldExposure = 0,
+    FieldContrast,
+    FieldHighlights,
+    FieldShadows,
+    FieldWhites,
+    FieldBlacks,
+    FieldKelvin,
+    FieldTint,
+    FieldBrightness,
+    FieldSaturation,
+    FieldVibrance,
+    FieldTexture,
+    FieldClarity,
+    FieldDehaze,
+};
+
+} // namespace
+
+CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
+    image_ = new QLabel(this);
+    image_->setAlignment(Qt::AlignCenter);
+    image_->setMinimumSize(1, 1);
+    image_->setStyleSheet(QStringLiteral("background-color:#16181d;"));
+    auto *layout = new QHBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(image_);
+
+    engine_ = pm_engine_create(nullptr);
+    if (engine_ == nullptr) {
+        image_->setText(tr("引擎初始化失败"));
+    }
+}
+
+CanvasPanel::~CanvasPanel() {
+    if (source_ != nullptr) {
+        pm_source_free(static_cast<PmSource *>(source_));
+        source_ = nullptr;
+    }
+    if (engine_ != nullptr) {
+        pm_engine_free(static_cast<PmEngine *>(engine_));
+        engine_ = nullptr;
+    }
+}
+
+bool CanvasPanel::openPhoto(const QString &path) {
+    if (engine_ == nullptr) {
+        emit statusMessage(tr("引擎不可用"));
+        return false;
+    }
+    const QByteArray native = QFileInfo(path).absoluteFilePath().toUtf8();
+    if (source_ != nullptr) {
+        pm_source_free(static_cast<PmSource *>(source_));
+        source_ = nullptr;
+    }
+    PmSource *source = pm_source_open(static_cast<PmEngine *>(engine_), native.constData());
+    if (source == nullptr) {
+        emit statusMessage(tr("解码失败: %1")
+                               .arg(QString::fromUtf8(pm_engine_last_error(static_cast<PmEngine *>(engine_)))));
+        return false;
+    }
+    source_ = source;
+    pm_source_dimensions(source, &sourceWidth_, &sourceHeight_);
+    if (pm_engine_load_source(static_cast<PmEngine *>(engine_), source) != 0) {
+        emit statusMessage(tr("加载失败: %1")
+                               .arg(QString::fromUtf8(pm_engine_last_error(static_cast<PmEngine *>(engine_)))));
+        pm_source_free(source);
+        source_ = nullptr;
+        return false;
+    }
+    reRender();
+    return true;
+}
+
+void CanvasPanel::setAdjustment(int field, int value) {
+    if (field < 0 || field >= 14) {
+        return;
+    }
+    // Kelvin maps the -100..100 slider onto 2500..9500 K with 0 = as-shot.
+    if (field == FieldKelvin) {
+        adjustments_[field] = value == 0 ? 0.0f : 2500.0f + (value + 100.0f) * 35.0f;
+    } else {
+        adjustments_[field] = static_cast<float>(value);
+    }
+    reRender();
+}
+
+void CanvasPanel::reRender() {
+    if (engine_ == nullptr || source_ == nullptr || sourceWidth_ == 0) {
+        return;
+    }
+    const QSize area = image_->size();
+    const int outW = qMax(64, area.width());
+    const int outH = qMax(64, qRound(outW * static_cast<double>(sourceHeight_) / sourceWidth_));
+
+    PmAdjustments adj = {};
+    adj.exposure = adjustments_[FieldExposure] / 100.0f * 5.0f;
+    adj.contrast = adjustments_[FieldContrast];
+    adj.highlights = adjustments_[FieldHighlights];
+    adj.shadows = adjustments_[FieldShadows];
+    adj.whites = adjustments_[FieldWhites];
+    adj.blacks = adjustments_[FieldBlacks];
+    adj.brightness = adjustments_[FieldBrightness];
+    adj.kelvin = adjustments_[FieldKelvin];
+    adj.tint = adjustments_[FieldTint];
+    adj.saturation = adjustments_[FieldSaturation];
+    adj.vibrance = adjustments_[FieldVibrance];
+    adj.texture = adjustments_[FieldTexture];
+    adj.clarity = adjustments_[FieldClarity];
+    adj.dehaze = adjustments_[FieldDehaze];
+
+    PmFrame *frame = pm_engine_render(static_cast<PmEngine *>(engine_),
+                                      static_cast<unsigned>(outW),
+                                      static_cast<unsigned>(outH), &adj);
+    if (frame == nullptr) {
+        emit statusMessage(tr("渲染失败: %1")
+                               .arg(QString::fromUtf8(pm_engine_last_error(static_cast<PmEngine *>(engine_)))));
+        return;
+    }
+    QImage frameImage(frame->rgba, static_cast<int>(frame->width),
+                    static_cast<int>(frame->height), QImage::Format_RGBA8888);
+    image_->setPixmap(QPixmap::fromImage(frameImage)
+                          .scaled(image_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    emit rendered(frame->gpu_ms);
+    pm_frame_free(frame);
+}
+
+void CanvasPanel::resizeEvent(QResizeEvent *event) {
+    QWidget::resizeEvent(event);
+    reRender();
+}
