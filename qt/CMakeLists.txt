@@ -44,13 +44,15 @@ target_include_directories(pixelmaster-qt PRIVATE
 # Link the in-process Rust engine (cdylib + staticlib built by cargo).
 set(PM_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src-tauri/target/release"
     CACHE PATH "pm-engine build output")
+set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/workers/rev16"
+    CACHE PATH "sealed Halide worker directory")
 
 if(EXISTS "${PM_ENGINE_DIR}/libpm_engine.so")
     target_link_directories(pixelmaster-qt PRIVATE "${PM_ENGINE_DIR}")
     target_link_libraries(pixelmaster-qt PRIVATE pm_engine)
     set_target_properties(pixelmaster-qt PROPERTIES
-        INSTALL_RPATH "${PM_ENGINE_DIR}"
-        BUILD_RPATH "${PM_ENGINE_DIR}")
+        BUILD_RPATH "${PM_ENGINE_DIR}"
+        INSTALL_RPATH "$ORIGIN/../lib")
 else()
     message(FATAL_ERROR
         "libpm_engine.so not found under ${PM_ENGINE_DIR}. "
@@ -62,3 +64,26 @@ target_link_libraries(pixelmaster-qt PRIVATE
     Qt6::Gui
     Qt6::Widgets
 )
+
+include(GNUInstallDirs)
+install(TARGETS pixelmaster-qt RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES "${PM_ENGINE_DIR}/libpm_engine.so"
+        DESTINATION ${CMAKE_INSTALL_LIBDIR})
+foreach(backend cuda opencl cpu)
+    if(EXISTS "${PM_WORKER_DIR}/pm-halide-worker-${backend}")
+        install(PROGRAMS "${PM_WORKER_DIR}/pm-halide-worker-${backend}"
+                DESTINATION ${CMAKE_INSTALL_BINDIR})
+    endif()
+endforeach()
+install(FILES pixelmaster.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+
+set(CPACK_PACKAGE_NAME "pixelmaster")
+set(CPACK_PACKAGE_VENDOR "PixelMaster")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Native Qt6 RAW photo editor")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_GENERATOR "DEB")
+set(CPACK_DEBIAN_PACKAGE_MAINTAINER "PixelMaster")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+include(CPack)

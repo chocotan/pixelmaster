@@ -26,6 +26,9 @@
 ./scripts/build-qt.sh
 ./build/qt-build/pixelmaster-qt
 
+# Native Debian package (Qt app + engine + CUDA/OpenCL/CPU workers)
+./scripts/build-qt-package.sh
+
 # 传入 RAW 可直接启动并打开；--grab 用于无显示器冒烟。
 QT_QPA_PLATFORM=offscreen \
   ./build/qt-build/pixelmaster-qt \

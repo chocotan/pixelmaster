@@ -23,9 +23,11 @@ AdjustmentPanel::AdjustmentPanel(QWidget *parent) : QWidget(parent) {
     layout->setContentsMargins(8, 8, 8, 8);
     layout->setSpacing(6);
     scroll_->setWidget(container);
-    const QStringList names = {tr("曝光"), tr("对比度"), tr("高光"),
-                               tr("阴影"), tr("白色"),   tr("黑色"),
-                               tr("色温"), tr("色调")};
+    const QStringList names = {
+        tr("曝光"),   tr("对比度"), tr("高光"), tr("阴影"),
+        tr("白色"),   tr("黑色"),   tr("色温"), tr("色调"),
+        tr("亮度"),   tr("饱和度"), tr("鲜艳度"), tr("纹理"),
+        tr("清晰度"), tr("祛雾")};
     int rowIndex = 0;
     for (const QString &name : names) {
         addRow(name, rowIndex++);
