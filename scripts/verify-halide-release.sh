@@ -225,24 +225,23 @@ grep -Fxq "worker_sha256=$opencl_worker_sha" "$EVIDENCE_DIR/bundle-stage.txt" \
 grep -Fxq "worker_sha256=$cpu_worker_sha" "$EVIDENCE_DIR/bundle-stage.txt" \
   || fail "staged CPU worker identity differs from release worker"
 
-log "[u8] custom-protocol application Debian bundle build"
-rm -rf src-tauri/target/release/bundle/deb
-if ! pnpm tauri build --config src-tauri/tauri.release.conf.json \
-  --bundles deb --features custom-protocol --ci \
-  >"$EVIDENCE_DIR/app-build.log" 2>&1; then
+log "[u8] native Qt6 application Debian bundle build"
+rm -rf build/qt-build
+if ! PM_QT_WORKER_DIR="$backend_workers" PM_QT_BUILD_JOBS="${PM_QT_BUILD_JOBS:-$(nproc)}" \
+  scripts/build-qt-package.sh >"$EVIDENCE_DIR/app-build.log" 2>&1; then
   tail -120 "$EVIDENCE_DIR/app-build.log" >&2
-  fail "custom-protocol Debian bundle build failed"
+  fail "native Qt6 Debian bundle build failed"
 fi
 chmod 600 "$EVIDENCE_DIR/app-build.log"
-app_bin="$repo_root/src-tauri/target/release/pixelmaster"
-[[ -x "$app_bin" ]] || fail "custom-protocol app missing after successful build: $app_bin"
+app_bin="$repo_root/build/qt-build/pixelmaster-qt"
+[[ -x "$app_bin" ]] || fail "native Qt app missing after successful build: $app_bin"
 app_sha="$(sha256sum "$app_bin" | awk '{print $1}')"
 printf '%s\n' "$app_sha" >"$EVIDENCE_DIR/app.sha256"
 chmod 600 "$EVIDENCE_DIR/app.sha256"
 log "[u8] app sha256=$app_sha"
 
 shopt -s nullglob
-deb_candidates=(src-tauri/target/release/bundle/deb/*.deb)
+deb_candidates=(build/qt-build/pixelmaster_*.deb)
 ((${#deb_candidates[@]} == 1)) || fail "expected exactly one fresh Debian bundle"
 deb="${deb_candidates[0]}"
 deb_sha="$(sha256sum "$deb" | awk '{print $1}')"
@@ -273,7 +272,8 @@ trap cleanup_release_exit EXIT
 dpkg-deb --contents "$deb" >"$bundle_log"
 dpkg-deb --extract "$deb" "$bundle_root"
 chmod 600 "$bundle_log"
-bundled_app="$bundle_root/usr/bin/pixelmaster"
+bundled_app="$bundle_root/usr/bin/pixelmaster-qt"
+bundled_engine="$bundle_root/usr/lib/libpm_engine.so"
 bundled_cuda_worker="$bundle_root/usr/bin/pm-halide-worker-cuda"
 bundled_opencl_worker="$bundle_root/usr/bin/pm-halide-worker-opencl"
 bundled_cpu_worker="$bundle_root/usr/bin/pm-halide-worker-cpu"
@@ -281,8 +281,8 @@ bundled_cuda_manifest="$bundle_root/usr/lib/PixelMaster/halide/cuda/aot-build-ma
 bundled_opencl_manifest="$bundle_root/usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt"
 bundled_cpu_manifest="$bundle_root/usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt"
 bundled_license="$bundle_root/usr/lib/PixelMaster/halide/Halide-LICENSE.txt"
-bundled_desktop="$bundle_root/usr/share/applications/PixelMaster.desktop"
-for file in "$bundled_app" "$bundled_cuda_worker" "$bundled_opencl_worker" \
+bundled_desktop="$bundle_root/usr/share/applications/pixelmaster.desktop"
+for file in "$bundled_app" "$bundled_engine" "$bundled_cuda_worker" "$bundled_opencl_worker" \
   "$bundled_cpu_worker" "$bundled_cuda_manifest" "$bundled_opencl_manifest" \
   "$bundled_cpu_manifest" "$bundled_license" "$bundled_desktop"; do
   [[ -f "$file" && ! -L "$file" ]] || fail "Debian bundle is missing ${file#"$bundle_root"}"
@@ -299,7 +299,7 @@ printf '%s\n' \
   'd usr/lib/PixelMaster/halide/opencl' \
   'd usr/share' \
   'd usr/share/applications' \
-  'f usr/bin/pixelmaster' \
+  'f usr/bin/pixelmaster-qt' \
   'f usr/bin/pm-halide-worker-cpu' \
   'f usr/bin/pm-halide-worker-cuda' \
   'f usr/bin/pm-halide-worker-opencl' \
@@ -307,13 +307,14 @@ printf '%s\n' \
   'f usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt' \
   'f usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt' \
   'f usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt' \
-  'f usr/share/applications/PixelMaster.desktop' \
+  'f usr/lib/libpm_engine.so' \
+  'f usr/share/applications/pixelmaster.desktop' \
   | sort >"$expected_bundle_entries"
 find "$bundle_root" -mindepth 1 -printf '%y %P\n' | sort \
   >"$EVIDENCE_DIR/observed-bundle-entries.txt"
 cmp -s "$expected_bundle_entries" "$EVIDENCE_DIR/observed-bundle-entries.txt" \
   || fail "Debian bundle contains an unexpected, missing, or non-regular entry"
-grep -Fxq 'Exec=pixelmaster' "$bundled_desktop" \
+grep -Fxq 'Exec=pixelmaster-qt %F' "$bundled_desktop" \
   || fail "Debian desktop entry does not launch the packaged app"
 chmod 600 "$expected_bundle_entries" "$EVIDENCE_DIR/observed-bundle-entries.txt"
 for executable in "$bundled_app" "$bundled_cuda_worker" "$bundled_opencl_worker" "$bundled_cpu_worker"; do
@@ -377,7 +378,7 @@ launch_case() {
     cd "$home"
     exec setsid env -u PM_HALIDE_WORKER HOME="$home" XDG_RUNTIME_DIR="$runtime" \
       DISPLAY="$display" WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 \
-      "$root/usr/bin/pixelmaster"
+      "$root/usr/bin/pixelmaster-qt"
   ) >>"$launch_log" 2>&1 &
   app_pid=$!
   active_app_pid="$app_pid"

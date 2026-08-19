@@ -74,7 +74,16 @@ foreach(backend cuda opencl cpu)
         install(PROGRAMS "${PM_WORKER_DIR}/pm-halide-worker-${backend}"
                 DESTINATION ${CMAKE_INSTALL_BINDIR})
     endif()
+    if(EXISTS "${PM_WORKER_DIR}/aot-${backend}/aot-build-manifest.txt")
+        install(FILES "${PM_WORKER_DIR}/aot-${backend}/aot-build-manifest.txt"
+                DESTINATION ${CMAKE_INSTALL_LIBDIR}/PixelMaster/halide/${backend})
+    endif()
 endforeach()
+if(EXISTS "${PM_WORKER_DIR}/aot-cuda/Halide-LICENSE.txt")
+    install(FILES "${PM_WORKER_DIR}/aot-cuda/Halide-LICENSE.txt"
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/PixelMaster/halide
+            RENAME Halide-LICENSE.txt)
+endif()
 install(FILES pixelmaster.desktop
         DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
 
