@@ -1,5 +1,7 @@
 #pragma once
 
+#include "pm_engine.h"
+
 #include <QImage>
 #include <QWidget>
 
@@ -14,6 +16,7 @@ class AdjustmentPanel final : public QWidget {
 public:
     explicit AdjustmentPanel(QWidget *parent = nullptr);
     void setHistogram(const QImage &image);
+    void setAdjustments(const PmAdjustments &adjustments);
 
 signals:
     void sliderChanged(int field, int value, const QString &name);

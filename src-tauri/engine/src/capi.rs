@@ -36,6 +36,12 @@ pub struct PmFrame {
 }
 
 #[repr(C)]
+pub struct PmBytes {
+    pub data: *mut u8,
+    pub len: usize,
+}
+
+#[repr(C)]
 pub struct PmAdjustments {
     pub exposure: f32,
     pub contrast: f32,
@@ -321,6 +327,38 @@ pub unsafe extern "C" fn pm_engine_export_jpeg(
             -1
         }
     }
+}
+
+/// Extract a bounded JPEG thumbnail without loading a render worker.
+///
+/// # Safety
+/// `path` must be valid UTF-8. Caller frees the result with `pm_bytes_free`.
+#[no_mangle]
+pub unsafe extern "C" fn pm_thumbnail_jpeg(path: *const c_char, max_dim: u32) -> *mut PmBytes {
+    if path.is_null() || max_dim == 0 {
+        return std::ptr::null_mut();
+    }
+    let path = PathBuf::from(CStr::from_ptr(path).to_string_lossy().as_ref());
+    match crate::decode::thumbnail(&path, max_dim) {
+        Ok(mut bytes) => {
+            let data = bytes.as_mut_ptr();
+            let len = bytes.len();
+            std::mem::forget(bytes);
+            Box::into_raw(Box::new(PmBytes { data, len }))
+        }
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// # Safety
+/// `bytes` must originate from `pm_thumbnail_jpeg` and not be freed twice.
+#[no_mangle]
+pub unsafe extern "C" fn pm_bytes_free(bytes: *mut PmBytes) {
+    if bytes.is_null() {
+        return;
+    }
+    let boxed = Box::from_raw(bytes);
+    drop(Vec::from_raw_parts(boxed.data, boxed.len, boxed.len));
 }
 
 #[cfg(test)]

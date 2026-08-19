@@ -38,6 +38,30 @@ AdjustmentPanel::AdjustmentPanel(QWidget *parent) : QWidget(parent) {
     layout->addStretch();
 }
 
+void AdjustmentPanel::setAdjustments(const PmAdjustments &adjustments) {
+    const int values[14] = {
+        qRound(adjustments.exposure / 5.0f * 100.0f),
+        qRound(adjustments.contrast), qRound(adjustments.highlights),
+        qRound(adjustments.shadows), qRound(adjustments.whites),
+        qRound(adjustments.blacks),
+        adjustments.kelvin == 0.0f
+            ? 0
+            : qRound((adjustments.kelvin - 2500.0f) / 35.0f - 100.0f),
+        qRound(adjustments.tint), qRound(adjustments.brightness),
+        qRound(adjustments.saturation), qRound(adjustments.vibrance),
+        qRound(adjustments.texture), qRound(adjustments.clarity),
+        qRound(adjustments.dehaze)};
+    for (int index = 0; index < rows_.size(); ++index) {
+        const QSignalBlocker blocker(rows_[index].slider);
+        rows_[index].slider->setValue(qBound(-100, values[index], 100));
+    }
+    for (int sector = 0; sector < 8; ++sector)
+        for (int component = 0; component < 3; ++component)
+            hslValues_[sector][component] =
+                qRound(adjustments.hsl[sector * 3 + component]);
+    loadHslSector(hslSector_->currentIndex());
+}
+
 void AdjustmentPanel::setHistogram(const QImage &image) {
     if (histogram_ != nullptr) {
         histogram_->setImage(image);

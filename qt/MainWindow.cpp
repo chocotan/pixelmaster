@@ -9,11 +9,62 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
+#include <QInputDialog>
+#include <QJsonArray>
 #include <QKeySequence>
 #include <QLabel>
+#include <QMessageBox>
 #include <QStatusBar>
+#include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
+
+namespace {
+const QStringList kAdjustmentKeys = {
+    QStringLiteral("exposure"),   QStringLiteral("contrast"),
+    QStringLiteral("highlights"), QStringLiteral("shadows"),
+    QStringLiteral("whites"),     QStringLiteral("blacks"),
+    QStringLiteral("kelvin"),     QStringLiteral("tint"),
+    QStringLiteral("brightness"), QStringLiteral("saturation"),
+    QStringLiteral("vibrance"),   QStringLiteral("texture"),
+    QStringLiteral("clarity"),    QStringLiteral("dehaze")};
+
+float number(const QJsonObject &object, const char *key) {
+    return static_cast<float>(object.value(QLatin1String(key)).toDouble(0.0));
+}
+
+PmAdjustments adjustmentsFromJson(const QJsonObject &params) {
+    PmAdjustments adjustments = {};
+    adjustments.exposure = number(params, "exposure");
+    adjustments.contrast = number(params, "contrast");
+    adjustments.highlights = number(params, "highlights");
+    adjustments.shadows = number(params, "shadows");
+    adjustments.whites = number(params, "whites");
+    adjustments.blacks = number(params, "blacks");
+    adjustments.brightness = number(params, "brightness");
+    adjustments.kelvin = number(params, "kelvin");
+    adjustments.tint = number(params, "tint");
+    adjustments.saturation = number(params, "saturation");
+    adjustments.vibrance = number(params, "vibrance");
+    adjustments.texture = number(params, "texture");
+    adjustments.clarity = number(params, "clarity");
+    adjustments.dehaze = number(params, "dehaze");
+    const QJsonArray hsl = params.value(QStringLiteral("hsl")).toArray();
+    for (int sector = 0; sector < qMin(8, hsl.size()); ++sector) {
+        const QJsonArray row = hsl[sector].toArray();
+        for (int component = 0; component < qMin(3, row.size()); ++component)
+            adjustments.hsl[sector * 3 + component] =
+                static_cast<float>(row[component].toDouble());
+    }
+    return adjustments;
+}
+
+double persistentAdjustment(int field, int value) {
+    if (field == 0) return value / 100.0 * 5.0;
+    if (field == 6) return value == 0 ? 0.0 : 2500.0 + (value + 100.0) * 35.0;
+    return value;
+}
+} // namespace
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     setWindowTitle(tr("PixelMaster"));
@@ -21,11 +72,17 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     buildToolBar();
     buildCentral();
     buildStatusBar();
+    projectSaveTimer_ = new QTimer(this);
+    projectSaveTimer_->setSingleShot(true);
+    projectSaveTimer_->setInterval(500);
+    connect(projectSaveTimer_, &QTimer::timeout, this, &MainWindow::saveProjectNow);
 }
+
+MainWindow::~MainWindow() { saveProjectNow(); }
 
 void MainWindow::buildToolBar() {
     auto *toolBar = addToolBar(tr("工具"));
-    auto *openAction = toolBar->addAction(tr("打开"));
+    auto *openAction = toolBar->addAction(tr("导入照片"));
     openAction->setShortcut(QKeySequence::Open);
     connect(openAction, &QAction::triggered, this, &MainWindow::openPhoto);
     auto *exportAction = toolBar->addAction(tr("导出"));
@@ -33,43 +90,137 @@ void MainWindow::buildToolBar() {
     connect(exportAction, &QAction::triggered, this, [this] {
         const QString path = QFileDialog::getSaveFileName(
             this, tr("导出 JPEG"), QString(), tr("JPEG 图片 (*.jpg *.jpeg)"));
-        if (!path.isEmpty()) {
-            canvas_->exportJpeg(path);
-        }
+        if (!path.isEmpty()) canvas_->exportJpeg(path);
     });
 }
 
 void MainWindow::applyAdjustmentFromCli(int field, int value) {
     canvas_->setAdjustment(field, value);
+    persistAdjustment(field, value);
 }
 
 void MainWindow::applyHslFromCli(int sector, int component, int value) {
     canvas_->setHslAdjustment(sector, component, value);
+    persistHsl(sector, component, value);
 }
 
-bool MainWindow::exportFromCli(const QString &path) {
-    return canvas_->exportJpeg(path);
+bool MainWindow::exportFromCli(const QString &path) { return canvas_->exportJpeg(path); }
+
+bool MainWindow::openProjectFromCli(const QString &path) {
+    loadProject(path);
+    return project_.isLoaded() && project_.path() == QFileInfo(path).absoluteFilePath();
+}
+
+bool MainWindow::importPhotosFromCli(const QStringList &paths) {
+    if (!project_.isLoaded() || paths.isEmpty()) return false;
+    QString error;
+    if (!project_.appendPhotos(paths, &error)) {
+        if (statusLabel_ != nullptr) statusLabel_->setText(tr("导入失败：%1").arg(error));
+        return false;
+    }
+    filmstrip_->setProject(project_);
+    gallery_->refresh();
+    gallery_->selectProject(project_.path());
+    selectPhoto(project_.currentIndex());
+    return true;
 }
 
 bool MainWindow::openPhotoFromCli(const QString &path) {
-    if (!canvas_->openPhoto(path)) {
-        return false;
-    }
+    if (!canvas_->openPhoto(path)) return false;
     statusLabel_->setText(tr("已打开 %1").arg(QFileInfo(path).fileName()));
     return true;
 }
 
 void MainWindow::openPhoto() {
-    const QString path = QFileDialog::getOpenFileName(
-        this, tr("打开照片"), QString(),
-        tr("照片 (*.arw *.cr2 *.cr3 *.nef *.nrw *.dng *.orf *.raf *.rw2 *.pef *.srw *.jpg *.jpeg *.png)"));
+    const QStringList paths = QFileDialog::getOpenFileNames(
+        this, tr("导入照片"), QString(),
+        tr("照片 (*.arw *.cr2 *.cr3 *.nef *.nrw *.dng *.orf *.raf *.rw2 *.pef *.srw *.jpg *.jpeg *.png *.tif *.tiff *.webp)"));
+    if (paths.isEmpty()) return;
+    if (!project_.isLoaded()) {
+        openPhotoFromCli(paths.first());
+        return;
+    }
+    if (!importPhotosFromCli(paths))
+        QMessageBox::warning(this, tr("导入失败"), tr("无法写入当前工程"));
+}
+
+void MainWindow::createProject() {
+    bool accepted = false;
+    const QString name = QInputDialog::getText(this, tr("新建工程"), tr("工程名称"),
+                                               QLineEdit::Normal, QString(), &accepted);
+    if (!accepted) return;
+    QString error;
+    const QString path = ProjectStore::create(name, &error);
     if (path.isEmpty()) {
+        QMessageBox::warning(this, tr("新建失败"), error);
         return;
     }
-    if (!canvas_->openPhoto(path)) {
+    gallery_->refresh();
+    loadProject(path);
+}
+
+void MainWindow::loadProject(const QString &path) {
+    saveProjectNow();
+    QString error;
+    if (!project_.load(path, &error)) {
+        QMessageBox::warning(this, tr("工程加载失败"), error);
         return;
     }
-    statusLabel_->setText(tr("已打开 %1").arg(QFileInfo(path).fileName()));
+    gallery_->selectProject(path);
+    filmstrip_->setProject(project_);
+    currentPhotoIndex_ = -1;
+    if (project_.photoCount() > 0) {
+        const int index = qBound(0, project_.currentIndex(), project_.photoCount() - 1);
+        selectPhoto(index);
+    } else {
+        statusLabel_->setText(tr("工程 %1：请导入照片").arg(project_.name()));
+    }
+}
+
+void MainWindow::selectPhoto(int index) {
+    if (!project_.isLoaded() || index < 0 || index >= project_.photoCount()) return;
+    saveProjectNow();
+    const QString path = project_.photoPath(index);
+    if (!QFileInfo::exists(path)) {
+        statusLabel_->setText(tr("照片不存在：%1").arg(path));
+        return;
+    }
+    const PmAdjustments adjustments = adjustmentsFromJson(project_.photoParams(index));
+    currentPhotoIndex_ = index;
+    project_.setCurrentIndex(index);
+    adjustments_->setAdjustments(adjustments);
+    canvas_->setAdjustments(adjustments);
+    if (!canvas_->openPhoto(path)) return;
+    filmstrip_->setCurrentIndex(index);
+    scheduleProjectSave();
+    statusLabel_->setText(tr("%1 · %2").arg(project_.name(), project_.photoName(index)));
+}
+
+void MainWindow::persistAdjustment(int field, int value) {
+    if (!project_.isLoaded() || currentPhotoIndex_ < 0 || field < 0 ||
+        field >= kAdjustmentKeys.size())
+        return;
+    project_.setParam(currentPhotoIndex_, kAdjustmentKeys[field],
+                      persistentAdjustment(field, value));
+    scheduleProjectSave();
+}
+
+void MainWindow::persistHsl(int sector, int component, int value) {
+    if (!project_.isLoaded() || currentPhotoIndex_ < 0) return;
+    project_.setHsl(currentPhotoIndex_, sector, component, value);
+    scheduleProjectSave();
+}
+
+void MainWindow::scheduleProjectSave() {
+    if (projectSaveTimer_ != nullptr && project_.isLoaded()) projectSaveTimer_->start();
+}
+
+void MainWindow::saveProjectNow() {
+    if (!project_.isLoaded()) return;
+    if (projectSaveTimer_ != nullptr) projectSaveTimer_->stop();
+    QString error;
+    if (!project_.save(&error) && statusLabel_ != nullptr)
+        statusLabel_->setText(tr("工程保存失败：%1").arg(error));
 }
 
 void MainWindow::buildCentral() {
@@ -77,7 +228,6 @@ void MainWindow::buildCentral() {
     auto *outer = new QVBoxLayout(central);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
-
     auto *middle = new QHBoxLayout;
     middle->setContentsMargins(0, 0, 0, 0);
     middle->setSpacing(0);
@@ -87,27 +237,31 @@ void MainWindow::buildCentral() {
     middle->addWidget(gallery_);
     middle->addWidget(canvas_, 1);
     middle->addWidget(adjustments_);
-
     outer->addLayout(middle, 1);
     filmstrip_ = new FilmstripPanel(central);
     outer->addWidget(filmstrip_);
     setCentralWidget(central);
 
+    connect(gallery_, &GalleryPanel::newProjectRequested, this, &MainWindow::createProject);
+    connect(gallery_, &GalleryPanel::projectActivated, this, &MainWindow::loadProject);
+    connect(filmstrip_, &FilmstripPanel::photoActivated, this, &MainWindow::selectPhoto);
     connect(adjustments_, &AdjustmentPanel::sliderChanged, this,
             [this](int field, int value, const QString &name) {
                 canvas_->setAdjustment(field, value);
+                persistAdjustment(field, value);
                 statusLabel_->setText(tr("%1 = %2").arg(name).arg(value));
             });
     connect(adjustments_, &AdjustmentPanel::hslChanged, this,
             [this](int sector, int component, int value) {
                 canvas_->setHslAdjustment(sector, component, value);
+                persistHsl(sector, component, value);
                 statusLabel_->setText(tr("HSL %1/%2 = %3")
                                           .arg(sector)
                                           .arg(component)
                                           .arg(value));
             });
     connect(canvas_, &CanvasPanel::rendered, this, [this](double gpuMs) {
-        statusBar()->showMessage(tr("渲染 %.1f ms").arg(gpuMs), 2000);
+        statusBar()->showMessage(tr("渲染 %1 ms").arg(gpuMs, 0, 'f', 1), 2000);
     });
     connect(canvas_, &CanvasPanel::frameReady, this,
             [this](const QImage &image) { adjustments_->setHistogram(image); });

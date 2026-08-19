@@ -14,12 +14,14 @@ set(CMAKE_AUTOUIC ON)
 set(CMAKE_AUTORCC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Concurrent)
 
 add_executable(pixelmaster-qt
     main.cpp
     MainWindow.h
     MainWindow.cpp
+    ProjectStore.h
+    ProjectStore.cpp
     panels/GalleryPanel.h
     panels/GalleryPanel.cpp
     panels/CanvasPanel.h
@@ -63,6 +65,7 @@ target_link_libraries(pixelmaster-qt PRIVATE
     Qt6::Core
     Qt6::Gui
     Qt6::Widgets
+    Qt6::Concurrent
 )
 
 include(GNUInstallDirs)

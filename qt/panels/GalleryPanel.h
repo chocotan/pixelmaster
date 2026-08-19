@@ -8,7 +8,13 @@ class GalleryPanel final : public QWidget {
 
 public:
     explicit GalleryPanel(QWidget *parent = nullptr);
+    void refresh();
+    void selectProject(const QString &path);
+
+signals:
+    void projectActivated(const QString &path);
+    void newProjectRequested();
 
 private:
-    QListWidget *photoList_ = nullptr;
+    QListWidget *projects_ = nullptr;
 };

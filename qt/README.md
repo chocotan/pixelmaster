@@ -36,13 +36,18 @@ full UI screenshot.
 
 - `main.cpp` - QApplication entry point
 - `MainWindow` - toolbar, central layout, status bar
-- `panels/GalleryPanel` - library list
+- `ProjectStore` - versioned `.pmp` list/create/load/import/save while preserving unknown fields
+- `panels/GalleryPanel` - real `~/PixelMaster/*.pmp` project list and create action
 - `panels/CanvasPanel` - real RGBA frame display and native engine bridge
 - `panels/AdjustmentPanel` - RGB histogram plus exposure, contrast, highlights,
   shadows, whites, blacks, temperature, and tint sliders
-- `panels/FilmstripPanel` - thumbnail strip
+- `panels/FilmstripPanel` - asynchronous RAW/raster thumbnails and photo selection
 - `widgets/HistogramWidget` - live RGB histogram from the rendered Qt frame
 - `widgets/ResetSlider` - double-click reset slider
+
+The project UI restores global/HSL adjustments per photo and saves edits atomically
+after a 500 ms debounce. RAW thumbnail extraction runs through the Rust decoder on
+QtConcurrent workers, so project and filmstrip population do not block the GUI thread.
 
 The Export action calls the Rust C ABI for full-resolution tiled Halide rendering
 and JPEG encoding; Qt never reimplements image processing.

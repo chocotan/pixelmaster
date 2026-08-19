@@ -14,6 +14,8 @@ int main(int argc, char *argv[]) {
     // --grab <file.png> renders one frame offscreen and saves it before quit.
     QString grabPath;
     QString exportPath;
+    QString projectPath;
+    QStringList importPaths;
     QString photoPath;
     int adjustField = -1, adjustValue = 0;
     int hslSector = -1, hslComponent = -1, hslValue = 0;
@@ -23,6 +25,10 @@ int main(int argc, char *argv[]) {
             grabPath = QString::fromLocal8Bit(argv[++i]);
         } else if (arg == QStringLiteral("--export") && i + 1 < argc) {
             exportPath = QString::fromLocal8Bit(argv[++i]);
+        } else if (arg == QStringLiteral("--project") && i + 1 < argc) {
+            projectPath = QString::fromLocal8Bit(argv[++i]);
+        } else if (arg == QStringLiteral("--import") && i + 1 < argc) {
+            importPaths.append(QString::fromLocal8Bit(argv[++i]));
         } else if (arg == QStringLiteral("--adjust") && i + 2 < argc) {
             adjustField = QString::fromLocal8Bit(argv[++i]).toInt();
             adjustValue = QString::fromLocal8Bit(argv[++i]).toInt();
@@ -34,10 +40,16 @@ int main(int argc, char *argv[]) {
             photoPath = arg;
         }
     }
-    if (!photoPath.isEmpty()) {
-        if (!window.openPhotoFromCli(photoPath)) {
-            return 2;
-        }
+    if (!projectPath.isEmpty() && !window.openProjectFromCli(projectPath)) {
+        return 2;
+    }
+    if (!importPaths.isEmpty() && !window.importPhotosFromCli(importPaths)) {
+        return 4;
+    }
+    if (!photoPath.isEmpty() && !window.openPhotoFromCli(photoPath)) {
+        return 2;
+    }
+    if (!projectPath.isEmpty() || !photoPath.isEmpty()) {
         if (adjustField >= 0) {
             window.applyAdjustmentFromCli(adjustField, adjustValue);
             QEventLoop waitForRender;
@@ -54,6 +66,11 @@ int main(int argc, char *argv[]) {
             return 3;
         }
         if (!grabPath.isEmpty()) {
+            if (!projectPath.isEmpty()) {
+                QEventLoop waitForThumbnails;
+                QTimer::singleShot(300, &waitForThumbnails, &QEventLoop::quit);
+                waitForThumbnails.exec();
+            }
             window.grab().save(grabPath);
             return 0;
         }

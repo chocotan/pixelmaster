@@ -123,6 +123,27 @@ void CanvasPanel::setAdjustment(int field, int value) {
     scheduleRender();
 }
 
+void CanvasPanel::setAdjustments(const PmAdjustments &adjustments) {
+    adjustments_[FieldExposure] = adjustments.exposure / 5.0f * 100.0f;
+    adjustments_[FieldContrast] = adjustments.contrast;
+    adjustments_[FieldHighlights] = adjustments.highlights;
+    adjustments_[FieldShadows] = adjustments.shadows;
+    adjustments_[FieldWhites] = adjustments.whites;
+    adjustments_[FieldBlacks] = adjustments.blacks;
+    adjustments_[FieldKelvin] = adjustments.kelvin;
+    adjustments_[FieldTint] = adjustments.tint;
+    adjustments_[FieldBrightness] = adjustments.brightness;
+    adjustments_[FieldSaturation] = adjustments.saturation;
+    adjustments_[FieldVibrance] = adjustments.vibrance;
+    adjustments_[FieldTexture] = adjustments.texture;
+    adjustments_[FieldClarity] = adjustments.clarity;
+    adjustments_[FieldDehaze] = adjustments.dehaze;
+    for (int sector = 0; sector < 8; ++sector)
+        for (int component = 0; component < 3; ++component)
+            hsl_[sector][component] = adjustments.hsl[sector * 3 + component];
+    scheduleRender();
+}
+
 void CanvasPanel::setHslAdjustment(int sector, int component, int value) {
     if (sector < 0 || sector >= 8 || component < 0 || component >= 3) {
         return;

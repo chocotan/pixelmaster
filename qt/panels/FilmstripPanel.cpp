@@ -1,21 +1,76 @@
 #include "FilmstripPanel.h"
 
+#include "ProjectStore.h"
+#include "pm_engine.h"
+
+#include <QBuffer>
+#include <QFileInfo>
+#include <QFutureWatcher>
 #include <QHBoxLayout>
+#include <QImage>
+#include <QImageReader>
 #include <QListWidgetItem>
+#include <QSignalBlocker>
+#include <QtConcurrent>
+
+namespace {
+QImage photoImage(const QString &path) {
+    const QByteArray native = QFileInfo(path).absoluteFilePath().toUtf8();
+    PmBytes *bytes = pm_thumbnail_jpeg(native.constData(), 256);
+    if (bytes == nullptr) return {};
+    QByteArray encoded(reinterpret_cast<const char *>(bytes->data),
+                       static_cast<qsizetype>(bytes->len));
+    pm_bytes_free(bytes);
+    QBuffer buffer(&encoded);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer, "JPG");
+    reader.setAutoTransform(true);
+    return reader.read();
+}
+} // namespace
 
 FilmstripPanel::FilmstripPanel(QWidget *parent) : QWidget(parent) {
-    setFixedHeight(110);
+    setFixedHeight(124);
     thumbs_ = new QListWidget(this);
     thumbs_->setViewMode(QListView::IconMode);
-    thumbs_->setIconSize(QSize(120, 68));
+    thumbs_->setIconSize(QSize(120, 76));
     thumbs_->setResizeMode(QListView::Adjust);
     thumbs_->setFlow(QListView::LeftToRight);
     thumbs_->setSpacing(6);
-    for (int i = 1; i <= 6; ++i) {
-        new QListWidgetItem(QIcon::fromTheme("image-x-generic"),
-                            tr("缩略 %1").arg(i), thumbs_);
-    }
     auto *layout = new QHBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
     layout->addWidget(thumbs_);
+    connect(thumbs_, &QListWidget::currentRowChanged, this,
+            [this](int index) {
+                if (index >= 0) emit photoActivated(index);
+            });
+}
+
+void FilmstripPanel::setProject(const ProjectStore &project) {
+    const QSignalBlocker blocker(thumbs_);
+    thumbs_->clear();
+    for (int index = 0; index < project.photoCount(); ++index) {
+        const QString path = project.photoPath(index);
+        auto *item = new QListWidgetItem(QIcon::fromTheme(QStringLiteral("image-loading")),
+                                         project.photoName(index), thumbs_);
+        item->setData(Qt::UserRole, path);
+        item->setToolTip(path);
+        auto *watcher = new QFutureWatcher<QImage>(this);
+        connect(watcher, &QFutureWatcher<QImage>::finished, this,
+                [this, watcher, index, path] {
+                    const QImage image = watcher->result();
+                    watcher->deleteLater();
+                    if (index < thumbs_->count() &&
+                        thumbs_->item(index)->data(Qt::UserRole).toString() == path &&
+                        !image.isNull())
+                        thumbs_->item(index)->setIcon(QIcon(QPixmap::fromImage(image)));
+                });
+        watcher->setFuture(QtConcurrent::run(photoImage, path));
+    }
+    setCurrentIndex(project.currentIndex());
+}
+
+void FilmstripPanel::setCurrentIndex(int index) {
+    const QSignalBlocker blocker(thumbs_);
+    if (index >= 0 && index < thumbs_->count()) thumbs_->setCurrentRow(index);
 }

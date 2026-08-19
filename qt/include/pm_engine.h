@@ -19,6 +19,11 @@ typedef struct PmFrame {
     double gpu_ms;
 } PmFrame;
 
+typedef struct PmBytes {
+    uint8_t *data;
+    uintptr_t len;
+} PmBytes;
+
 typedef struct PmAdjustments {
     float exposure;
     float contrast;
@@ -51,6 +56,9 @@ PmFrame *pm_engine_render(PmEngine *handle, uint32_t width, uint32_t height,
 int pm_engine_export_jpeg(PmEngine *handle, const char *path, uint8_t quality,
                           const PmAdjustments *adjustments);
 void pm_frame_free(PmFrame *frame);
+
+PmBytes *pm_thumbnail_jpeg(const char *path, uint32_t max_dim);
+void pm_bytes_free(PmBytes *bytes);
 
 #ifdef __cplusplus
 }

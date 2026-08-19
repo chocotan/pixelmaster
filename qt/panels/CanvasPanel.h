@@ -20,6 +20,7 @@ public:
     bool exportJpeg(const QString &path, int quality = 95);
     void setAdjustment(int field, int value);
     void setHslAdjustment(int sector, int component, int value);
+    void setAdjustments(const PmAdjustments &adjustments);
 
 signals:
     void rendered(double gpuMs);
