@@ -86,6 +86,24 @@ bool CanvasPanel::openPhoto(const QString &path) {
     return true;
 }
 
+bool CanvasPanel::exportJpeg(const QString &path, int quality) {
+    if (engine_ == nullptr || source_ == nullptr) {
+        emit statusMessage(tr("没有可导出的照片"));
+        return false;
+    }
+    const QByteArray native = QFileInfo(path).absoluteFilePath().toUtf8();
+    const PmAdjustments adjustments = currentAdjustments();
+    if (pm_engine_export_jpeg(static_cast<PmEngine *>(engine_), native.constData(),
+                              static_cast<uint8_t>(qBound(1, quality, 100)),
+                              &adjustments) != 0) {
+        emit statusMessage(tr("导出失败: %1")
+                               .arg(QString::fromUtf8(pm_engine_last_error(static_cast<PmEngine *>(engine_)))));
+        return false;
+    }
+    emit statusMessage(tr("已导出 %1").arg(QFileInfo(path).fileName()));
+    return true;
+}
+
 void CanvasPanel::setAdjustment(int field, int value) {
     if (field < 0 || field >= 14) {
         return;
@@ -99,14 +117,7 @@ void CanvasPanel::setAdjustment(int field, int value) {
     reRender();
 }
 
-void CanvasPanel::reRender() {
-    if (engine_ == nullptr || source_ == nullptr || sourceWidth_ == 0) {
-        return;
-    }
-    const QSize area = image_->size();
-    const int outW = qMax(64, area.width());
-    const int outH = qMax(64, qRound(outW * static_cast<double>(sourceHeight_) / sourceWidth_));
-
+PmAdjustments CanvasPanel::currentAdjustments() const {
     PmAdjustments adj = {};
     adj.exposure = adjustments_[FieldExposure] / 100.0f * 5.0f;
     adj.contrast = adjustments_[FieldContrast];
@@ -122,6 +133,18 @@ void CanvasPanel::reRender() {
     adj.texture = adjustments_[FieldTexture];
     adj.clarity = adjustments_[FieldClarity];
     adj.dehaze = adjustments_[FieldDehaze];
+    return adj;
+}
+
+void CanvasPanel::reRender() {
+    if (engine_ == nullptr || source_ == nullptr || sourceWidth_ == 0) {
+        return;
+    }
+    const QSize area = image_->size();
+    const int outW = qMax(64, area.width());
+    const int outH = qMax(64, qRound(outW * static_cast<double>(sourceHeight_) / sourceWidth_));
+
+    const PmAdjustments adj = currentAdjustments();
 
     PmFrame *frame = pm_engine_render(static_cast<PmEngine *>(engine_),
                                       static_cast<unsigned>(outW),
@@ -132,9 +155,11 @@ void CanvasPanel::reRender() {
         return;
     }
     QImage frameImage(frame->rgba, static_cast<int>(frame->width),
-                    static_cast<int>(frame->height), QImage::Format_RGBA8888);
-    image_->setPixmap(QPixmap::fromImage(frameImage)
+                      static_cast<int>(frame->height), QImage::Format_RGBA8888);
+    const QImage ownedFrame = frameImage.copy();
+    image_->setPixmap(QPixmap::fromImage(ownedFrame)
                           .scaled(image_->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    emit frameReady(ownedFrame);
     emit rendered(frame->gpu_ms);
     pm_frame_free(frame);
 }

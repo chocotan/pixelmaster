@@ -15,6 +15,7 @@ public:
     explicit MainWindow(QWidget *parent = nullptr);
     bool openPhotoFromCli(const QString &path);
     void applyAdjustmentFromCli(int field, int value);
+    bool exportFromCli(const QString &path);
 
 private:
     void buildToolBar();

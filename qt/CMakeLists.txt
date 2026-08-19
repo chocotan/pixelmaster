@@ -30,6 +30,8 @@ add_executable(pixelmaster-qt
     panels/FilmstripPanel.cpp
     widgets/ResetSlider.h
     widgets/ResetSlider.cpp
+    widgets/HistogramWidget.h
+    widgets/HistogramWidget.cpp
 )
 
 target_include_directories(pixelmaster-qt PRIVATE

@@ -1,5 +1,6 @@
 #include "AdjustmentPanel.h"
 
+#include "HistogramWidget.h"
 #include "ResetSlider.h"
 
 #include <QFormLayout>
@@ -14,6 +15,8 @@ AdjustmentPanel::AdjustmentPanel(QWidget *parent) : QWidget(parent) {
     scroll_->setWidgetResizable(true);
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
+    histogram_ = new HistogramWidget(this);
+    outer->addWidget(histogram_);
     outer->addWidget(scroll_);
     auto *container = new QWidget;
     auto *layout = new QVBoxLayout(container);
@@ -28,6 +31,12 @@ AdjustmentPanel::AdjustmentPanel(QWidget *parent) : QWidget(parent) {
         addRow(name, rowIndex++);
     }
     layout->addStretch();
+}
+
+void AdjustmentPanel::setHistogram(const QImage &image) {
+    if (histogram_ != nullptr) {
+        histogram_->setImage(image);
+    }
 }
 
 void AdjustmentPanel::addRow(const QString &name, int index) {

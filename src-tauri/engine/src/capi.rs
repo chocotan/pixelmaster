@@ -73,6 +73,29 @@ fn store_error(boxed: &mut EngineBox, error: anyhow::Error) -> *const c_char {
     ptr
 }
 
+fn params_from_adjustments(adjustments: *const PmAdjustments) -> AdjustParams {
+    let mut params = AdjustParams::default();
+    if adjustments.is_null() {
+        return params;
+    }
+    let adj = unsafe { &*adjustments };
+    params.exposure = adj.exposure;
+    params.contrast = adj.contrast;
+    params.highlights = adj.highlights;
+    params.shadows = adj.shadows;
+    params.whites = adj.whites;
+    params.blacks = adj.blacks;
+    params.brightness = adj.brightness;
+    params.kelvin = adj.kelvin;
+    params.tint = adj.tint;
+    params.saturation = adj.saturation;
+    params.vibrance = adj.vibrance;
+    params.texture = adj.texture;
+    params.clarity = adj.clarity;
+    params.dehaze = adj.dehaze;
+    params
+}
+
 macro_rules! engine_mut {
     ($handle:expr) => {
         &mut *(($handle as *mut EngineBox)
@@ -237,24 +260,7 @@ pub unsafe extern "C" fn pm_engine_render(
         return std::ptr::null_mut();
     }
     let boxed = engine_mut!(handle);
-    let mut params = AdjustParams::default();
-    if !adjustments.is_null() {
-        let adj = &*adjustments;
-        params.exposure = adj.exposure;
-        params.contrast = adj.contrast;
-        params.highlights = adj.highlights;
-        params.shadows = adj.shadows;
-        params.whites = adj.whites;
-        params.blacks = adj.blacks;
-        params.brightness = adj.brightness;
-        params.kelvin = adj.kelvin;
-        params.tint = adj.tint;
-        params.saturation = adj.saturation;
-        params.vibrance = adj.vibrance;
-        params.texture = adj.texture;
-        params.clarity = adj.clarity;
-        params.dehaze = adj.dehaze;
-    }
+    let params = params_from_adjustments(adjustments);
     match boxed.engine.render_rgba(width, height, &params) {
         Ok(frame) => {
             let mut rgba = frame.rgba;
@@ -271,6 +277,42 @@ pub unsafe extern "C" fn pm_engine_render(
         Err(error) => {
             store_error(boxed, error);
             std::ptr::null_mut()
+        }
+    }
+}
+
+/// Export the current source as a full-resolution JPEG. Returns 0 on success.
+///
+/// # Safety
+/// `handle` must be live, `path` must be valid UTF-8, and `adjustments` may be NULL.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_export_jpeg(
+    handle: *mut PmEngine,
+    path: *const c_char,
+    quality: u8,
+    adjustments: *const PmAdjustments,
+) -> i32 {
+    if handle.is_null() || path.is_null() {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    let params = params_from_adjustments(adjustments);
+    let result = boxed
+        .engine
+        .export_rgba(&params)
+        .and_then(|frame| crate::encode_jpeg(&frame, quality).map(|(jpeg, _)| jpeg))
+        .and_then(|jpeg| {
+            std::fs::write(
+                PathBuf::from(CStr::from_ptr(path).to_string_lossy().as_ref()),
+                jpeg,
+            )
+            .map_err(anyhow::Error::from)
+        });
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
         }
     }
 }

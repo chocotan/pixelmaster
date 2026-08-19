@@ -1,5 +1,8 @@
 #pragma once
 
+#include "pm_engine.h"
+
+#include <QImage>
 #include <QWidget>
 
 class QLabel;
@@ -13,10 +16,12 @@ public:
     /// Open a photo through the engine and render it at the canvas size.
     /// Emits rendered() when a new frame is ready.
     bool openPhoto(const QString &path);
+    bool exportJpeg(const QString &path, int quality = 95);
     void setAdjustment(int field, int value);
 
 signals:
     void rendered(double gpuMs);
+    void frameReady(const QImage &image);
     void statusMessage(const QString &message);
 
 protected:
@@ -24,6 +29,7 @@ protected:
 
 private:
     void reRender();
+    PmAdjustments currentAdjustments() const;
 
     class QLabel *image_ = nullptr;
     void *engine_ = nullptr;   // PmEngine*

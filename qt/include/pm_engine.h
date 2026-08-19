@@ -47,6 +47,8 @@ int pm_engine_load_source(PmEngine *handle, PmSource *source);
 
 PmFrame *pm_engine_render(PmEngine *handle, uint32_t width, uint32_t height,
                           const PmAdjustments *adjustments);
+int pm_engine_export_jpeg(PmEngine *handle, const char *path, uint8_t quality,
+                          const PmAdjustments *adjustments);
 void pm_frame_free(PmFrame *frame);
 
 #ifdef __cplusplus

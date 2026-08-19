@@ -11,12 +11,15 @@ int main(int argc, char *argv[]) {
     // Headless/self-test path: open a photo passed as the first argument.
     // --grab <file.png> renders one frame offscreen and saves it before quit.
     QString grabPath;
+    QString exportPath;
     QString photoPath;
     int adjustField = -1, adjustValue = 0;
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg == QStringLiteral("--grab") && i + 1 < argc) {
             grabPath = QString::fromLocal8Bit(argv[++i]);
+        } else if (arg == QStringLiteral("--export") && i + 1 < argc) {
+            exportPath = QString::fromLocal8Bit(argv[++i]);
         } else if (arg == QStringLiteral("--adjust") && i + 2 < argc) {
             adjustField = QString::fromLocal8Bit(argv[++i]).toInt();
             adjustValue = QString::fromLocal8Bit(argv[++i]).toInt();
@@ -30,6 +33,9 @@ int main(int argc, char *argv[]) {
         }
         if (adjustField >= 0) {
             window.applyAdjustmentFromCli(adjustField, adjustValue);
+        }
+        if (!exportPath.isEmpty() && !window.exportFromCli(exportPath)) {
+            return 3;
         }
         if (!grabPath.isEmpty()) {
             window.grab().save(grabPath);

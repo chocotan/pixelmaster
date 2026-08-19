@@ -38,10 +38,14 @@ full UI screenshot.
 - `MainWindow` - toolbar, central layout, status bar
 - `panels/GalleryPanel` - library list
 - `panels/CanvasPanel` - real RGBA frame display and native engine bridge
-- `panels/AdjustmentPanel` - exposure, contrast, highlights, shadows, whites,
-  blacks, temperature, and tint sliders
+- `panels/AdjustmentPanel` - RGB histogram plus exposure, contrast, highlights,
+  shadows, whites, blacks, temperature, and tint sliders
 - `panels/FilmstripPanel` - thumbnail strip
+- `widgets/HistogramWidget` - live RGB histogram from the rendered Qt frame
 - `widgets/ResetSlider` - double-click reset slider
+
+The Export action calls the Rust C ABI for full-resolution tiled Halide rendering
+and JPEG encoding; Qt never reimplements image processing.
 
 Levels, Color Editor, and Color Grading are intentionally removed from both
 Qt and the Halide render graph. Their ABI slots remain reserved where required

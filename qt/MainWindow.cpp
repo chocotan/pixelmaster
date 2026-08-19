@@ -30,10 +30,21 @@ void MainWindow::buildToolBar() {
     connect(openAction, &QAction::triggered, this, &MainWindow::openPhoto);
     auto *exportAction = toolBar->addAction(tr("导出"));
     exportAction->setShortcut(QKeySequence("Ctrl+Shift+E"));
+    connect(exportAction, &QAction::triggered, this, [this] {
+        const QString path = QFileDialog::getSaveFileName(
+            this, tr("导出 JPEG"), QString(), tr("JPEG 图片 (*.jpg *.jpeg)"));
+        if (!path.isEmpty()) {
+            canvas_->exportJpeg(path);
+        }
+    });
 }
 
 void MainWindow::applyAdjustmentFromCli(int field, int value) {
     canvas_->setAdjustment(field, value);
+}
+
+bool MainWindow::exportFromCli(const QString &path) {
+    return canvas_->exportJpeg(path);
 }
 
 bool MainWindow::openPhotoFromCli(const QString &path) {
@@ -86,6 +97,8 @@ void MainWindow::buildCentral() {
     connect(canvas_, &CanvasPanel::rendered, this, [this](double gpuMs) {
         statusBar()->showMessage(tr("渲染 %.1f ms").arg(gpuMs), 2000);
     });
+    connect(canvas_, &CanvasPanel::frameReady, this,
+            [this](const QImage &image) { adjustments_->setHistogram(image); });
     connect(canvas_, &CanvasPanel::statusMessage, this,
             [this](const QString &message) { statusLabel_->setText(message); });
 }

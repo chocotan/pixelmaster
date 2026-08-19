@@ -1,8 +1,10 @@
 #pragma once
 
+#include <QImage>
 #include <QWidget>
 
 class QScrollArea;
+class HistogramWidget;
 class ResetSlider;
 
 class AdjustmentPanel final : public QWidget {
@@ -10,6 +12,7 @@ class AdjustmentPanel final : public QWidget {
 
 public:
     explicit AdjustmentPanel(QWidget *parent = nullptr);
+    void setHistogram(const QImage &image);
 
 signals:
     void sliderChanged(int field, int value, const QString &name);
@@ -23,5 +26,6 @@ private:
     void addRow(const QString &name, int index);
 
     QScrollArea *scroll_ = nullptr;
+    HistogramWidget *histogram_ = nullptr;
     QList<Row> rows_;
 };
