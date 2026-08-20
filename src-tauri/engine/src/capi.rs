@@ -58,6 +58,9 @@ pub struct PmAdjustments {
     pub texture: f32,
     pub clarity: f32,
     pub dehaze: f32,
+    pub sharpen: f32,
+    pub sharpen_radius: f32,
+    pub sharpen_detail: f32,
     pub hsl: [f32; 24],
     pub lt_mask: f32,
     pub lt_semantic: f32,
@@ -135,6 +138,9 @@ fn params_from_adjustments(adjustments: *const PmAdjustments) -> AdjustParams {
     params.texture = adj.texture;
     params.clarity = adj.clarity;
     params.dehaze = adj.dehaze;
+    params.sharpen = adj.sharpen;
+    params.sharpen_radius = adj.sharpen_radius;
+    params.sharpen_detail = adj.sharpen_detail;
     for sector in 0..8 {
         for component in 0..3 {
             params.hsl[sector][component] = adj.hsl[sector * 3 + component];

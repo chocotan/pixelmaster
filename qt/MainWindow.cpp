@@ -20,8 +20,8 @@
 #include <QLabel>
 #include <QMessageBox>
 #include <QStatusBar>
+#include <QStackedWidget>
 #include <QTabWidget>
-#include <QTimer>
 #include <QTimer>
 #include <QToolBar>
 #include <QVBoxLayout>
@@ -78,6 +78,13 @@ PmAdjustments adjustmentsFromJson(const QJsonObject &params) {
     adjustments.texture = number(params, "texture");
     adjustments.clarity = number(params, "clarity");
     adjustments.dehaze = number(params, "dehaze");
+    adjustments.sharpen = number(params, "sharpen");
+    adjustments.sharpen_radius = params.contains(QStringLiteral("sharpenRadius"))
+                                     ? number(params, "sharpenRadius")
+                                     : 1.0f;
+    adjustments.sharpen_detail = params.contains(QStringLiteral("sharpenDetail"))
+                                     ? number(params, "sharpenDetail")
+                                     : 25.0f;
     const QJsonArray hsl = params.value(QStringLiteral("hsl")).toArray();
     for (int sector = 0; sector < qMin(8, hsl.size()); ++sector) {
         const QJsonArray row = hsl[sector].toArray();
@@ -181,13 +188,17 @@ MainWindow::~MainWindow() {
 }
 
 void MainWindow::buildToolBar() {
-    auto *toolBar = addToolBar(tr("工具"));
-    auto *openAction = toolBar->addAction(tr("导入照片"));
-    openAction->setShortcut(QKeySequence::Open);
-    connect(openAction, &QAction::triggered, this, &MainWindow::openPhoto);
-    auto *exportAction = toolBar->addAction(tr("导出"));
-    exportAction->setShortcut(QKeySequence("Ctrl+Shift+E"));
-    connect(exportAction, &QAction::triggered, this, [this] {
+    toolBar_ = addToolBar(tr("工具"));
+    backAction_ = toolBar_->addAction(tr("返回工程"));
+    backAction_->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Left));
+    connect(backAction_, &QAction::triggered, this, &MainWindow::showProjectManager);
+    toolBar_->addSeparator();
+    importAction_ = toolBar_->addAction(tr("导入照片"));
+    importAction_->setShortcut(QKeySequence::Open);
+    connect(importAction_, &QAction::triggered, this, &MainWindow::openPhoto);
+    exportAction_ = toolBar_->addAction(tr("导出"));
+    exportAction_->setShortcut(QKeySequence("Ctrl+Shift+E"));
+    connect(exportAction_, &QAction::triggered, this, [this] {
         const QString path = QFileDialog::getSaveFileName(
             this, tr("导出 JPEG"), QString(), tr("JPEG 图片 (*.jpg *.jpeg)"));
         if (!path.isEmpty()) canvas_->exportJpeg(path);
@@ -219,6 +230,8 @@ bool MainWindow::exportFromCli(const QString &path) { return canvas_->exportJpeg
 void MainWindow::setRightTabFromCli(int index) {
     if (rightTabs_ != nullptr) rightTabs_->setCurrentIndex(qBound(0, index, 2));
 }
+
+void MainWindow::setZoomFromCli(qreal zoom) { canvas_->setZoom(zoom); }
 
 bool MainWindow::openProjectFromCli(const QString &path) {
     loadProject(path);
@@ -275,6 +288,45 @@ void MainWindow::createProject() {
     loadProject(path);
 }
 
+void MainWindow::deleteProject(const QString &path) {
+    const QString name = QFileInfo(path).completeBaseName();
+    if (QMessageBox::question(
+            this, tr("删除工程"),
+            tr("确定删除工程“%1”？\n原始照片不会被删除。").arg(name),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return;
+    QString error;
+    if (!ProjectStore::remove(path, &error)) {
+        QMessageBox::warning(this, tr("删除失败"), error);
+        return;
+    }
+    gallery_->refresh();
+    statusLabel_->setText(tr("已删除工程 %1").arg(name));
+}
+
+void MainWindow::showProjectManager() {
+    saveProjectNow();
+    ++analysisGeneration_;
+    currentPhotoIndex_ = -1;
+    currentPhotoPath_.clear();
+    project_.clear();
+    gallery_->refresh();
+    pages_->setCurrentWidget(projectPage_);
+    backAction_->setVisible(false);
+    importAction_->setVisible(false);
+    exportAction_->setVisible(false);
+    toolBar_->setVisible(false);
+    statusBar()->showMessage(tr("工程管理"));
+}
+
+void MainWindow::showEditor() {
+    pages_->setCurrentWidget(editorPage_);
+    backAction_->setVisible(true);
+    importAction_->setVisible(true);
+    exportAction_->setVisible(true);
+    toolBar_->setVisible(true);
+}
+
 void MainWindow::loadProject(const QString &path) {
     saveProjectNow();
     QString error;
@@ -283,6 +335,7 @@ void MainWindow::loadProject(const QString &path) {
         return;
     }
     gallery_->selectProject(path);
+    showEditor();
     filmstrip_->setProject(project_);
     currentPhotoIndex_ = -1;
     if (project_.photoCount() > 0) {
@@ -445,16 +498,22 @@ void MainWindow::saveProjectNow() {
 }
 
 void MainWindow::buildCentral() {
-    auto *central = new QWidget(this);
-    auto *outer = new QVBoxLayout(central);
+    pages_ = new QStackedWidget(this);
+    projectPage_ = new QWidget(pages_);
+    auto *projectLayout = new QVBoxLayout(projectPage_);
+    projectLayout->setContentsMargins(0, 0, 0, 0);
+    gallery_ = new GalleryPanel(projectPage_);
+    projectLayout->addWidget(gallery_);
+
+    editorPage_ = new QWidget(pages_);
+    auto *outer = new QVBoxLayout(editorPage_);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
     auto *middle = new QHBoxLayout;
     middle->setContentsMargins(0, 0, 0, 0);
     middle->setSpacing(0);
-    gallery_ = new GalleryPanel(central);
-    canvas_ = new CanvasPanel(central);
-    rightTabs_ = new QTabWidget(central);
+    canvas_ = new CanvasPanel(editorPage_);
+    rightTabs_ = new QTabWidget(editorPage_);
     rightTabs_->setFixedWidth(340);
     adjustments_ = new AdjustmentPanel(rightTabs_);
     localTone_ = new LocalTonePanel(rightTabs_);
@@ -462,16 +521,25 @@ void MainWindow::buildCentral() {
     rightTabs_->addTab(adjustments_, tr("影调"));
     rightTabs_->addTab(localTone_, tr("局部"));
     rightTabs_->addTab(portrait_, tr("人像"));
-    middle->addWidget(gallery_);
     middle->addWidget(canvas_, 1);
     middle->addWidget(rightTabs_);
     outer->addLayout(middle, 1);
-    filmstrip_ = new FilmstripPanel(central);
+    filmstrip_ = new FilmstripPanel(editorPage_);
     outer->addWidget(filmstrip_);
-    setCentralWidget(central);
+
+    pages_->addWidget(projectPage_);
+    pages_->addWidget(editorPage_);
+    setCentralWidget(pages_);
+    pages_->setCurrentWidget(projectPage_);
+    backAction_->setVisible(false);
+    importAction_->setVisible(false);
+    exportAction_->setVisible(false);
+    toolBar_->setVisible(false);
 
     connect(gallery_, &GalleryPanel::newProjectRequested, this, &MainWindow::createProject);
     connect(gallery_, &GalleryPanel::projectActivated, this, &MainWindow::loadProject);
+    connect(gallery_, &GalleryPanel::deleteProjectRequested, this,
+            &MainWindow::deleteProject);
     connect(filmstrip_, &FilmstripPanel::photoActivated, this, &MainWindow::selectPhoto);
     connect(adjustments_, &AdjustmentPanel::sliderChanged, this,
             [this](int field, int value, const QString &name) {

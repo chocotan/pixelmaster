@@ -38,6 +38,8 @@ add_executable(pixelmaster-qt
     widgets/ResetSlider.cpp
     widgets/HistogramWidget.h
     widgets/HistogramWidget.cpp
+    widgets/CanvasView.h
+    widgets/CanvasView.cpp
 )
 
 target_include_directories(pixelmaster-qt PRIVATE

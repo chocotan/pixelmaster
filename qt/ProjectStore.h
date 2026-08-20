@@ -20,6 +20,7 @@ class ProjectStore {
 public:
     static QList<ProjectSummary> listProjects();
     static QString create(const QString &name, QString *error = nullptr);
+    static bool remove(const QString &path, QString *error = nullptr);
 
     bool load(const QString &path, QString *error = nullptr);
     bool save(QString *error = nullptr) const;
@@ -29,6 +30,7 @@ public:
     void setHsl(int index, int sector, int component, double value);
 
     bool isLoaded() const { return !path_.isEmpty(); }
+    void clear();
     QString path() const { return path_; }
     QString name() const;
     int photoCount() const;

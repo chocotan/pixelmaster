@@ -39,6 +39,9 @@ typedef struct PmAdjustments {
     float texture;
     float clarity;
     float dehaze;
+    float sharpen;
+    float sharpen_radius;
+    float sharpen_detail;
     float hsl[24];
     float lt_mask;
     float lt_semantic;

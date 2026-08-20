@@ -13,6 +13,7 @@ public:
 
 signals:
     void projectActivated(const QString &path);
+    void deleteProjectRequested(const QString &path);
     void newProjectRequested();
 
 private:

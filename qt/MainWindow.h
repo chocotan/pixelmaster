@@ -7,6 +7,7 @@
 #include <QStringList>
 
 class AdjustmentPanel;
+class QAction;
 class CanvasPanel;
 class FilmstripPanel;
 class GalleryPanel;
@@ -14,7 +15,9 @@ class LocalTonePanel;
 class PortraitPanel;
 class QLabel;
 class QTabWidget;
+class QStackedWidget;
 class QThreadPool;
+class QToolBar;
 class QTimer;
 
 class MainWindow final : public QMainWindow {
@@ -32,6 +35,7 @@ public:
     void applyPortraitFromCli(int field, int value);
     bool exportFromCli(const QString &path);
     void setRightTabFromCli(int index);
+    void setZoomFromCli(qreal zoom);
 
 private:
     void buildToolBar();
@@ -39,6 +43,9 @@ private:
     void buildStatusBar();
     void openPhoto();
     void createProject();
+    void deleteProject(const QString &path);
+    void showProjectManager();
+    void showEditor();
     void loadProject(const QString &path);
     void selectPhoto(int index);
     void persistAdjustment(int field, int value);
@@ -53,6 +60,13 @@ private:
     void saveProjectNow();
 
     GalleryPanel *gallery_ = nullptr;
+    QStackedWidget *pages_ = nullptr;
+    QWidget *projectPage_ = nullptr;
+    QWidget *editorPage_ = nullptr;
+    QAction *backAction_ = nullptr;
+    QAction *importAction_ = nullptr;
+    QAction *exportAction_ = nullptr;
+    QToolBar *toolBar_ = nullptr;
     CanvasPanel *canvas_ = nullptr;
     AdjustmentPanel *adjustments_ = nullptr;
     LocalTonePanel *localTone_ = nullptr;

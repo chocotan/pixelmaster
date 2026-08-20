@@ -36,9 +36,9 @@ full UI screenshot.
 
 - `main.cpp` - QApplication entry point
 - `MainWindow` - toolbar, central layout, status bar
-- `ProjectStore` - versioned `.pmp` list/create/load/import/save while preserving unknown fields
-- `panels/GalleryPanel` - real `~/PixelMaster/*.pmp` project list and create action
-- `panels/CanvasPanel` - real RGBA frame display and native engine bridge
+- `ProjectStore` - versioned `.pmp` list/create/delete/load/import/save while preserving unknown fields
+- `panels/GalleryPanel` - dedicated `~/PixelMaster/*.pmp` project manager with open/delete actions
+- `panels/CanvasPanel` + `widgets/CanvasView` - real RGBA frame display, cursor-anchored wheel zoom, pan, and zoom-aware Halide resolution
 - `panels/AdjustmentPanel` - RGB histogram plus exposure, contrast, highlights,
   shadows, whites, blacks, temperature, tint, and HSL controls
 - `panels/LocalTonePanel` - person/background + semantic selector and 12 local controls

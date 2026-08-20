@@ -71,6 +71,22 @@ QString ProjectStore::create(const QString &name, QString *error) {
     return path;
 }
 
+bool ProjectStore::remove(const QString &path, QString *error) {
+    const QFileInfo file(path);
+    const QString root = QFileInfo(projectRoot()).canonicalFilePath();
+    const QString parent = file.dir().canonicalPath();
+    if (file.suffix().compare(QStringLiteral("pmp"), Qt::CaseInsensitive) != 0 ||
+        root.isEmpty() || parent != root) {
+        if (error) *error = QStringLiteral("只能删除 ~/PixelMaster 内的 .pmp 工程文件");
+        return false;
+    }
+    if (!QFile::remove(file.absoluteFilePath())) {
+        if (error) *error = QStringLiteral("无法删除工程文件");
+        return false;
+    }
+    return true;
+}
+
 bool ProjectStore::load(const QString &path, QString *error) {
     const QJsonDocument document = readProject(path);
     if (document.isNull()) {
@@ -146,6 +162,11 @@ void ProjectStore::setHsl(int index, int sector, int component, double value) {
     photo.insert(QStringLiteral("params"), params);
     items[index] = photo;
     setPhotos(items);
+}
+
+void ProjectStore::clear() {
+    path_.clear();
+    document_ = QJsonDocument();
 }
 
 QString ProjectStore::name() const { return QFileInfo(path_).completeBaseName(); }

@@ -5,7 +5,7 @@
 #include <QImage>
 #include <QWidget>
 
-class QLabel;
+class CanvasView;
 class QTimer;
 
 class CanvasPanel : public QWidget {
@@ -20,6 +20,7 @@ public:
     bool exportJpeg(const QString &path, int quality = 95);
     PmEngine *engineHandle() const;
     void refresh();
+    void setZoom(qreal zoom);
     void setAdjustment(int field, int value);
     void setHslAdjustment(int sector, int component, int value);
     void setLocalAdjustment(int field, int value);
@@ -38,15 +39,17 @@ protected:
 private:
     void scheduleRender();
     void reRender();
+    QSize renderTargetSize() const;
     PmAdjustments currentAdjustments() const;
 
-    class QLabel *image_ = nullptr;
+    CanvasView *image_ = nullptr;
     QTimer *renderTimer_ = nullptr;
     void *engine_ = nullptr;   // PmEngine*
     void *source_ = nullptr;   // PmSource*
     unsigned sourceWidth_ = 0;
     unsigned sourceHeight_ = 0;
     float adjustments_[14] = {0};
+    float detail_[3] = {0, 1, 25};
     float hsl_[8][3] = {{0}};
     float local_[14] = {0};
     float portrait_[10] = {0, 0, 50};

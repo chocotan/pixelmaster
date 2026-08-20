@@ -22,6 +22,7 @@ int main(int argc, char *argv[]) {
     int localField = -1, localValue = 0;
     int portraitField = -1, portraitValue = 0;
     int rightTab = 0, grabDelayMs = 0;
+    qreal zoom = 1.0;
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
         if (arg == QStringLiteral("--grab") && i + 1 < argc) {
@@ -49,6 +50,8 @@ int main(int argc, char *argv[]) {
             rightTab = QString::fromLocal8Bit(argv[++i]).toInt();
         } else if (arg == QStringLiteral("--grab-delay") && i + 1 < argc) {
             grabDelayMs = QString::fromLocal8Bit(argv[++i]).toInt();
+        } else if (arg == QStringLiteral("--zoom") && i + 1 < argc) {
+            zoom = QString::fromLocal8Bit(argv[++i]).toDouble();
         } else if (!arg.startsWith(QLatin1String("--"))) {
             photoPath = arg;
         }
@@ -63,6 +66,7 @@ int main(int argc, char *argv[]) {
         return 2;
     }
     window.setRightTabFromCli(rightTab);
+    if (zoom != 1.0) window.setZoomFromCli(zoom);
     if (!projectPath.isEmpty() || !photoPath.isEmpty()) {
         if (adjustField >= 0) {
             window.applyAdjustmentFromCli(adjustField, adjustValue);
@@ -104,6 +108,13 @@ int main(int argc, char *argv[]) {
             window.grab().save(grabPath);
             return 0;
         }
+    }
+    if (!grabPath.isEmpty()) {
+        QEventLoop waitForUi;
+        QTimer::singleShot(300, &waitForUi, &QEventLoop::quit);
+        waitForUi.exec();
+        window.grab().save(grabPath);
+        return 0;
     }
     return app.exec();
 }
