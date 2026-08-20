@@ -17,6 +17,7 @@
 | `docs/09-换机交接与后续开发指南.md` | Linux 换机恢复、U5 验收、M3/M4 与后续路线总入口 |
 | `docs/10-HSL色相核对与导出验证.md` | HSL 与 darktable 数学语义核对、修复和全分辨率导出证据 |
 | `docs/11-Qt原生AI与局部调整验证.md` | Qt 原生 AI、局部/人像/重塑 sidecar 与导出验证 |
+| `docs/12-Qt工程缩放与RAW-D65修复验证.md` | 工程首页、滚轮缩放、清晰度核查与 RAW 白点色度域修复 |
 | `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
 | `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |
 | `design/` | UI 设计系统 + 高保真设计稿（打开 `design/index.html`） |

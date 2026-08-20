@@ -49,10 +49,10 @@ release worker 的中性/HSL JPEG 均逐字节一致。
 
 | 调整 | 结果 | 目标契约 |
 |---|---:|---|
-| 红色色相 +100 | PASS | 目标 hue 中位移动 29.60 度；S/L 基本保持；远端 p95=0 度 |
-| 蓝色饱和度 -50 | PASS | 目标 S 比率 0.561；L 中位误差 0.0020 |
-| 蓝色饱和度 -100 | PASS | 目标 S 比率 0.126（JPEG 色度子采样残差）；远端 dS p95=0.0032 |
-| 橙色明度 +100 | PASS | 目标 dL 中位 +0.1471；远端 dL p95=0 |
+| 红色色相 +100 | PASS | 目标 hue 中位移动 28.24 度；S/L 基本保持；远端 p95=0 度 |
+| 蓝色饱和度 -50 | PASS | 目标 S 比率 0.556；L 中位误差 0.0020 |
+| 蓝色饱和度 -100 | PASS | 目标 S 比率 0.124（JPEG 色度子采样残差）；远端 dS p95=0 |
+| 橙色明度 +100 | PASS | 目标 dL 中位 +0.1157；远端 dL p95=0 |
 
 完整指标：`build/validation/hsl-export/report.md`；四图对比：
 `build/validation/hsl-export/contact-sheet.jpg`。

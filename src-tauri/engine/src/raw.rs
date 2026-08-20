@@ -185,16 +185,11 @@ fn camera_illuminant_xy(cam_mul: [f32; 4], cam_xyz: [[f32; 3]; 4]) -> Option<[f3
             + camera_to_xyz[2][1] * camera_neutral[1]
             + camera_to_xyz[2][2] * camera_neutral[2],
     ];
-    // The LibRaw camera matrix is D65-referenced. Convert the recovered white
-    // to the D50 PCS used to identify a physical camera illuminant. Constants
-    // are the standard Bradford D65-to-D50 adaptation matrix (matrix
-    // reference convention; the render CAT itself is CAT16).
-    let xyz_d50 = [
-        1.0479298 * xyz_d65[0] + 0.0229468 * xyz_d65[1] - 0.0501922 * xyz_d65[2],
-        0.0296278 * xyz_d65[0] + 0.9904345 * xyz_d65[1] - 0.0170738 * xyz_d65[2],
-        -0.0092430 * xyz_d65[0] + 0.0150552 * xyz_d65[1] + 0.7518743 * xyz_d65[2],
-    ];
-    xy_from_xyz(xyz_d50)
+    // cam_xyz is D65-referenced and the Halide CAT consumes Kelvin/tint in
+    // that same D65 colorimetric domain. Solving after a D65->D50 PCS
+    // conversion produced a valid D50 number but then mislabelled it as D65,
+    // causing a second, excessive blue correction in the renderer.
+    xy_from_xyz(xyz_d65)
 }
 
 fn estimate_as_shot_wb(
@@ -399,11 +394,11 @@ mod tests {
         ];
         let xy = camera_illuminant_xy([2.5429688, 1.0, 1.5224609, 1.0], cam_xyz)
             .expect("valid Sony camera illuminant");
-        assert!((xy[0] - 0.35795).abs() < 0.0001, "{xy:?}");
-        assert!((xy[1] - 0.37250).abs() < 0.0001, "{xy:?}");
+        assert!((xy[0] - 0.325293).abs() < 0.0001, "{xy:?}");
+        assert!((xy[1] - 0.344992).abs() < 0.0001, "{xy:?}");
         let wb = solve_kelvin_tint(xy).expect("bounded Kelvin/tint");
-        assert!((wb.kelvin - 4576.0).abs() <= 30.0, "{wb:?}");
-        assert!((wb.tint - 7.1).abs() <= 3.0, "{wb:?}");
+        assert!((wb.kelvin - 5769.0).abs() <= 30.0, "{wb:?}");
+        assert!((wb.tint - 5.63).abs() <= 1.5, "{wb:?}");
     }
 
     #[test]

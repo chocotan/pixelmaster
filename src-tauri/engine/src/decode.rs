@@ -12,7 +12,7 @@ use serde::Serialize;
 use std::io::{BufRead, Seek};
 use std::path::Path;
 
-pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v4";
+pub const SOURCE_DECODER_REVISION: &str = "pm-engine-source-decode-v5";
 
 /// IEC 61966-2-1 sRGB encoding for a linear-light component.
 pub fn linear_to_srgb(value: f32) -> f32 {
