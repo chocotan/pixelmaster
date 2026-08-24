@@ -26,8 +26,10 @@ CARGO_BUILD_JOBS="$engine_jobs" cargo build \
 # Prefer the current revision's sealed worker. A developer can override this
 # with PM_QT_WORKER_DIR without touching the source tree.
 worker_dir="${PM_QT_WORKER_DIR:-$build_root/workers/rev17}"
-if [[ ! -x "$worker_dir/pm-halide-worker-cuda" ]]; then
-  printf '%s\n' "missing CUDA worker: $worker_dir/pm-halide-worker-cuda" >&2
+# Require at least one backend worker. CUDA is preferred when present, but AMD
+# OpenCL/CPU machines must still be able to launch the Qt app.
+if [[ ! -x "$worker_dir/pm-halide-worker-cuda" && ! -x "$worker_dir/pm-halide-worker-opencl" && ! -x "$worker_dir/pm-halide-worker-cpu" ]]; then
+  printf '%s\n' "missing Halide workers in: $worker_dir" >&2
   printf '%s\n' 'Build a worker once with scripts/build-halide-backend-workers.sh, then rerun.' >&2
   exit 2
 fi

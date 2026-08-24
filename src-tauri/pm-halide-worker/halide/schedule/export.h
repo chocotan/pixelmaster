@@ -6,4 +6,8 @@ namespace pixelmaster::schedule {
 constexpr int kExportTileWidth = 32;
 constexpr int kExportTileHeight = 8;
 
+// Same halo constraint as preview: 32x8 becomes 38x14=532 on OpenCL.
+constexpr int kOpenClExportTileWidth = 8;
+constexpr int kOpenClExportTileHeight = 8;
+
 }  // namespace pixelmaster::schedule

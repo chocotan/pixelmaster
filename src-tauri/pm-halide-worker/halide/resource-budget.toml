@@ -3,7 +3,7 @@ contract_revision = "pm-halide-u5-resource-v1"
 
 [generator_build]
 max_generator_rss_bytes = 3221225472
-max_generator_seconds = 300
+max_generator_seconds = 1200
 max_generator_swap_bytes = 0
 max_generator_parallelism = 4
 

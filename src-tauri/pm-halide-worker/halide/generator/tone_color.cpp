@@ -599,12 +599,19 @@ public:
 
     if (get_target().has_gpu_feature()) {
       Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
-      int tile_width = export_schedule
-                           ? pixelmaster::schedule::kExportTileWidth
-                           : pixelmaster::schedule::kPreviewTileWidth;
-      int tile_height = export_schedule
-                            ? pixelmaster::schedule::kExportTileHeight
-                            : pixelmaster::schedule::kPreviewTileHeight;
+      const bool opencl = get_target().has_feature(Target::OpenCL);
+      int tile_width =
+          export_schedule
+              ? (opencl ? pixelmaster::schedule::kOpenClExportTileWidth
+                        : pixelmaster::schedule::kExportTileWidth)
+              : (opencl ? pixelmaster::schedule::kOpenClPreviewTileWidth
+                        : pixelmaster::schedule::kPreviewTileWidth);
+      int tile_height =
+          export_schedule
+              ? (opencl ? pixelmaster::schedule::kOpenClExportTileHeight
+                        : pixelmaster::schedule::kExportTileHeight)
+              : (opencl ? pixelmaster::schedule::kOpenClPreviewTileHeight
+                        : pixelmaster::schedule::kPreviewTileHeight);
       frame.gpu_tile(x, y, xo, yo, xi, yi, tile_width, tile_height,
                      TailStrategy::GuardWithIf);
       sampled.compute_at(frame, xo)
