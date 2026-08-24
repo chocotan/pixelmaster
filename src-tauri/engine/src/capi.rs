@@ -96,6 +96,8 @@ pub struct PmAdjustments {
     pub nose_size: f32,
     pub mouth_size: f32,
     pub mouth_width: f32,
+    /// 1 = apply tone curves (default), 0 = bypass (pre-curve reference).
+    pub apply_curve: f32,
 }
 
 struct EngineBox {
@@ -180,6 +182,7 @@ fn params_from_adjustments(adjustments: *const PmAdjustments) -> AdjustParams {
     params.nose_size = adj.nose_size;
     params.mouth_size = adj.mouth_size;
     params.mouth_width = adj.mouth_width;
+    params.apply_curve = adj.apply_curve;
     params
 }
 
@@ -332,6 +335,33 @@ pub unsafe extern "C" fn pm_source_dimensions(
     *height = source.decoded.height;
 }
 
+/// As-shot white balance. Returns 0 and writes Kelvin/tint when the source
+/// carries camera white balance (RAW), otherwise returns 1.
+///
+/// # Safety
+/// `handle` must be a live source handle; out pointers must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pm_source_white_balance(
+    handle: *mut PmSource,
+    kelvin: *mut f32,
+    tint: *mut f32,
+) -> i32 {
+    if handle.is_null() || kelvin.is_null() || tint.is_null() {
+        return 1;
+    }
+    let source = (handle as *mut SourceBox)
+        .as_ref()
+        .expect("null source handle");
+    match source.decoded.as_shot_wb {
+        Some(wb) => {
+            *kelvin = wb.kelvin;
+            *tint = wb.tint;
+            0
+        }
+        None => 1,
+    }
+}
+
 /// Attach a decoded source to the engine. Returns 0 on success.
 ///
 /// # Safety
@@ -350,6 +380,38 @@ pub unsafe extern "C" fn pm_engine_load_source(
         .expect("null source handle");
     let decoded = source.decoded.as_ref();
     match boxed.engine.load_source(decoded) {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
+/// Upload tone-curve control points for one channel (0=master, 1=R, 2=G,
+/// 3=B). `xy` holds `pairs` interleaved (x, y) floats in 0..1. Fewer than 2
+/// points resets the channel to linear. Returns 0 on success.
+///
+/// # Safety
+/// `handle` must be a live engine; `xy` must reference `pairs * 2` floats.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_set_curve_points(
+    handle: *mut PmEngine,
+    channel: u8,
+    xy: *const f32,
+    pairs: usize,
+) -> i32 {
+    if handle.is_null() || (xy.is_null() && pairs > 0) {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    let flat = if pairs > 0 {
+        std::slice::from_raw_parts(xy, pairs * 2)
+    } else {
+        &[]
+    };
+    let points: Vec<(f32, f32)> = flat.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+    match boxed.engine.set_curve_points(channel, &points) {
         Ok(()) => 0,
         Err(error) => {
             store_error(boxed, error);

@@ -88,7 +88,7 @@ inline Halide::Expr dehazed_luma(Halide::Expr luma, Halide::Expr minimum_rgb,
                                  Halide::Expr dark_ratio, Halide::Expr amount,
                                  Halide::Expr scene_median_ev) {
   Halide::Expr normalized = Halide::clamp(amount / 100.0f, -1.0f, 1.0f);
-  constexpr float kMaximumTransmissionRecovery = 0.60f;
+  constexpr float kMaximumTransmissionRecovery = 0.85f;
   Halide::Expr transmission = Halide::clamp(
       1.0f - kMaximumTransmissionRecovery * Halide::abs(normalized) *
                  Halide::clamp(dark_ratio, 0.0f, 1.0f),
@@ -103,7 +103,7 @@ inline Halide::Expr dehazed_luma(Halide::Expr luma, Halide::Expr minimum_rgb,
   Halide::Expr added = luma * transmission + (1.0f - transmission);
   Halide::Expr pivot =
       Halide::pow(2.0f, Halide::clamp(scene_median_ev, -16.0f, 8.0f));
-  constexpr float kMaximumContrastSlopeChange = 0.20f;
+  constexpr float kMaximumContrastSlopeChange = 0.30f;
   Halide::Expr contrast_slope = 1.0f + normalized * kMaximumContrastSlopeChange;
   auto restore_contrast = [&](Halide::Expr value) {
     Halide::Expr finite =
@@ -132,14 +132,17 @@ inline Halide::Expr structure_correction_ev(
       pixelmaster::graph::positive_log2(guide_luma) -
       pixelmaster::graph::positive_log2(guide_base_luma);
   Halide::Expr anti_halo = 1.0f / (1.0f + Halide::abs(medium_detail_ev) * 2.5f);
+  // Texture amplifies the fine (pixel-band) luma residual. Lightroom's
+  // texture is plainly visible at full travel, so the gain must be well
+  // above the typical +/-0.2 EV residual magnitude.
   Halide::Expr texture_ev =
-      fine_detail_ev * texture_response * 0.50f * anti_halo;
+      fine_detail_ev * texture_response * 1.25f * anti_halo;
   Halide::Expr midtone_weight =
       pixelmaster::graph::smooth_unit(post_tone_luma / 0.18f) *
       (1.0f -
        pixelmaster::graph::smooth_unit((post_tone_luma - 0.55f) / 0.45f));
   Halide::Expr clarity_ev =
-      medium_detail_ev * clarity_response * 0.65f * midtone_weight * anti_halo;
+      medium_detail_ev * clarity_response * 1.0f * midtone_weight * anti_halo;
   Halide::Expr radius_mix =
       Halide::clamp((sharpen_radius - 0.5f) / 2.5f, 0.0f, 1.0f);
   Halide::Expr sharpen_detail_value =

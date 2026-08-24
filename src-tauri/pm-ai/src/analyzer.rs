@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use crate::{
     body_parser::{self, BodyParser},
     landmark::Landmark106,
+    matting::{self, Matting},
     parser::{self, FaceParser},
     pose::{self, PoseEstimator, PoseInstance},
     scrfd::Scrfd,
@@ -19,7 +20,8 @@ const LANDMARK_MODEL: &str = "landmark_2d106.onnx";
 const POSE_MODEL: &str = "yolov8n_pose.onnx";
 const FACE_PARSER_MODEL: &str = "face_parsing_resnet18.onnx";
 const BODY_PARSER_MODEL: &str = "schp_atr18_int8.onnx";
-const MODEL_REVISION: &str = "scrfd_2.5g+lm106+pose17+person-mask-v3";
+const MATTING_MODEL: &str = "modnet_portrait_matting.onnx";
+const MODEL_REVISION: &str = "scrfd_2.5g+lm106+pose17+person-mask-v3+modnet";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]
@@ -35,6 +37,8 @@ pub struct PhotoAnalysis {
     pub face_mask_rgba: Option<Vec<u8>>,
     /// Proxy-sized interleaved person-major bank: 4 people x 5 semantics.
     pub local_tone_bank: Option<Vec<u8>>,
+    /// Person slot -> face index, -1 when the slot is unused.
+    pub slot_faces: [i32; 4],
 }
 
 enum OptionalModel<T> {
@@ -51,6 +55,7 @@ pub struct NativePhotoAnalyzer {
     pose: OptionalModel<PoseEstimator>,
     face_parser: OptionalModel<FaceParser>,
     body_parser: OptionalModel<BodyParser>,
+    matting: OptionalModel<Matting>,
 }
 
 impl NativePhotoAnalyzer {
@@ -62,6 +67,7 @@ impl NativePhotoAnalyzer {
             pose: OptionalModel::Unloaded,
             face_parser: OptionalModel::Unloaded,
             body_parser: OptionalModel::Unloaded,
+            matting: OptionalModel::Unloaded,
         }
     }
 
@@ -95,7 +101,8 @@ impl NativePhotoAnalyzer {
             }
         }
 
-        let (local_tone_bank, person_count) = self
+        let mut slot_faces = [-1; 4];
+        let (mut local_tone_bank, person_count) = self
             .body_parser()
             .and_then(|model| model.parse(&proxy).ok())
             .map(|semantics| {
@@ -106,14 +113,36 @@ impl NativePhotoAnalyzer {
                     &poses,
                     &faces,
                 );
-                let person_count = instances
-                    .slot_face_indices
-                    .iter()
-                    .filter(|index| **index >= 0)
-                    .count() as u32;
+                slot_faces = instances.slot_face_indices;
+                let person_count = slot_faces.iter().filter(|index| **index >= 0).count() as u32;
                 (Some(instances.local_tone_bank), person_count)
             })
             .unwrap_or((None, 0));
+
+        // Refine the person masks with MODNet alpha: replace the whole-person
+        // channel with the matting alpha (hair-level edges) and clip the other
+        // semantics to the (dilated) alpha so parsing spill beyond the
+        // silhouette disappears.
+        if let Some(bank) = local_tone_bank.as_mut() {
+            if let Some(model) = self.matting() {
+                if let Ok((aw, ah, alpha_small)) = model.matte(&proxy) {
+                    let alpha = body_parser::upsample_mask(
+                        &alpha_small,
+                        aw as usize,
+                        ah as usize,
+                        proxy_width,
+                        proxy_height,
+                    );
+                    let dilated = matting::dilate_max(
+                        &alpha,
+                        proxy_width as usize,
+                        proxy_height as usize,
+                        4,
+                    );
+                    refine_tone_bank(bank, &alpha, &dilated);
+                }
+            }
+        }
 
         if let Some(model) = self.landmark() {
             for face in &mut faces {
@@ -143,6 +172,7 @@ impl NativePhotoAnalyzer {
             person_count,
             face_mask_rgba,
             local_tone_bank,
+            slot_faces,
         })
     }
 
@@ -189,6 +219,10 @@ impl NativePhotoAnalyzer {
             BodyParser::new,
         )
     }
+
+    fn matting(&mut self) -> Option<&mut Matting> {
+        load_optional_model(&self.models_dir, MATTING_MODEL, &mut self.matting, Matting::new)
+    }
 }
 
 fn load_optional_model<'a, T>(
@@ -210,6 +244,28 @@ fn load_optional_model<'a, T>(
     match slot {
         OptionalModel::Ready(model) => Some(model),
         OptionalModel::Unloaded | OptionalModel::Unavailable => None,
+    }
+}
+
+/// Refine a person-major tone bank (4 slots x 5 semantics) with MODNet alpha.
+/// Whole-person becomes the alpha itself where the slot owns the pixel; the
+/// other semantics are clipped by the dilated alpha to cut silhouette spill.
+fn refine_tone_bank(bank: &mut [u8], alpha: &[u8], dilated: &[u8]) {
+    const CHANNELS: usize = 20;
+    for (pixel, chunk) in bank.chunks_exact_mut(CHANNELS).enumerate() {
+        let a = alpha[pixel];
+        let d = dilated[pixel] as u16;
+        for slot in 0..4 {
+            let base = slot * 5;
+            if chunk[base] == 0 {
+                continue;
+            }
+            chunk[base] = a;
+            for semantic in 1..5 {
+                chunk[base + semantic] =
+                    ((chunk[base + semantic] as u16 * d) / 255) as u8;
+            }
+        }
     }
 }
 

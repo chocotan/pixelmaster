@@ -77,6 +77,7 @@ typedef struct PmAdjustments {
     float nose_size;
     float mouth_size;
     float mouth_width;
+    float apply_curve; /* 1=apply tone curves, 0=bypass (pre-curve render) */
 } PmAdjustments;
 
 PmEngine *pm_engine_create(const char *worker_dir);
@@ -88,6 +89,12 @@ PmSource *pm_source_retain(PmSource *handle);
 void pm_source_free(PmSource *handle);
 void pm_source_dimensions(PmSource *handle, uint32_t *width, uint32_t *height);
 int pm_engine_load_source(PmEngine *handle, PmSource *source);
+/* Returns 0 and writes as-shot Kelvin/tint for RAW sources, 1 otherwise. */
+int pm_source_white_balance(PmSource *handle, float *kelvin, float *tint);
+/* Upload tone-curve control points (0=master, 1=R, 2=G, 3=B); xy = pairs of
+   interleaved (x, y) floats in 0..1. Returns 0 on success. */
+int pm_engine_set_curve_points(PmEngine *handle, uint8_t channel,
+                               const float *xy, uintptr_t pairs);
 
 PmFrame *pm_engine_render(PmEngine *handle, uint32_t width, uint32_t height,
                           const PmAdjustments *adjustments);

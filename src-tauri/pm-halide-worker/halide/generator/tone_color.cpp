@@ -218,9 +218,11 @@ public:
     Expr full_luma = detail::luma(denoised, x, y);
     Expr guide_luma = guide_sample(0, 0, 1);
     Expr guide_base_luma =
-        (guide_luma * 4.0f + guide_sample(-1, 0, 1) + guide_sample(1, 0, 1) +
-         guide_sample(0, -1, 1) + guide_sample(0, 1, 1)) /
-        8.0f;
+        (guide_luma * 4.0f + guide_sample(-3, 0, 1) + guide_sample(3, 0, 1) +
+         guide_sample(0, -3, 1) + guide_sample(0, 3, 1) +
+         guide_sample(-6, 0, 1) + guide_sample(6, 0, 1) +
+         guide_sample(0, -6, 1) + guide_sample(0, 6, 1)) /
+        12.0f;
     Expr guide_dark = guide_sample(0, 0, 0);
     Expr guide_difference = guide_luma - full_luma;
     Expr range_weight =
@@ -372,12 +374,61 @@ public:
     display_rgb(x, y, c) =
         clamp(linear_to_srgb(display_linear), 0.0f, 1.0f);
 
-    // The legacy levels, tone-curve sidecar, color-editor, and color-grading
-    // stages were removed with their product controls. `curved` now passes
-    // the display transform straight into the HSL stage. The curve sidecar
-    // input remains wired for protocol compatibility and reads as identity.
+    // Tone-curve sidecar: 1D float LUT, sample-major channel-minor
+    // (sample * 4 + channel), channel 0 = master (RGB), 1..3 = R/G/B.
+    // Master is applied first, then the per-channel curve, matching the
+    // legacy Lightroom-style stage order.
+    auto curve_sample = [&](Expr value, Expr channel) {
+      Expr scaled =
+          clamp(value, 0.0f, 1.0f) * cast<float>(curve_samples - 1);
+      Expr base = cast<int>(floor(scaled));
+      Expr frac = scaled - floor(scaled);
+      Expr lo = clamp(base, 0, curve_samples - 1) * 4 + channel;
+      Expr hi = clamp(base + 1, 0, curve_samples - 1) * 4 + channel;
+      return finite_or_zero(lerp(curves(lo), curves(hi), frac));
+    };
     Func curved{"u5_curved"};
-    curved(x, y, c) = display_rgb(x, y, c);
+    curved(x, y, c) =
+        select(p(kApplyCurve) > 0.5f,
+               clamp(curve_sample(curve_sample(display_rgb(x, y, c), 0), c + 1),
+                     0.0f, 1.0f),
+               display_rgb(x, y, c));
+
+    // The HSL selector (hue/saturation used for band weights) is computed
+    // from a 3x3-gaussian-blurred copy. Preview renders alias full-res sensor
+    // noise into per-pixel hue/saturation estimates, and a plain cross blur
+    // cannot suppress Nyquist-rate noise; the gaussian cuts it ~3x before it
+    // can flicker the band weights or the chroma gate. Reconstruction still
+    // uses the pixel's own components below, so no sharpness is lost.
+    Func curved_soft{"u5_curved_soft"};
+    curved_soft(x, y, c) =
+        (curved(x, y, c) * 4.0f +
+         (curved(x - 1, y, c) + curved(x + 1, y, c) + curved(x, y - 1, c) +
+          curved(x, y + 1, c)) *
+             2.0f +
+         curved(x - 1, y - 1, c) + curved(x + 1, y - 1, c) +
+         curved(x - 1, y + 1, c) + curved(x + 1, y + 1, c)) /
+        16.0f;
+    Expr selector_max =
+        max(curved_soft(x, y, 0),
+            max(curved_soft(x, y, 1), curved_soft(x, y, 2)));
+    Expr selector_min =
+        min(curved_soft(x, y, 0),
+            min(curved_soft(x, y, 1), curved_soft(x, y, 2)));
+    Expr selector_chroma = selector_max - selector_min;
+    Expr selector_saturation =
+        select(selector_chroma <= 1e-6f, 0.0f,
+               selector_chroma /
+                   max(1.0f -
+                           abs((selector_max + selector_min) - 1.0f),
+                       1e-6f));
+    Expr selector_hue_numerator = select(
+        selector_chroma <= 1e-6f, 0.0f, selector_max == curved_soft(x, y, 0),
+        (curved_soft(x, y, 1) - curved_soft(x, y, 2)) / selector_chroma,
+        selector_max == curved_soft(x, y, 1),
+        2.0f + (curved_soft(x, y, 2) - curved_soft(x, y, 0)) / selector_chroma,
+        4.0f + (curved_soft(x, y, 0) - curved_soft(x, y, 1)) / selector_chroma);
+    Expr selector_hue = wrap_unit(selector_hue_numerator / 6.0f);
 
     Expr curved_max =
         max(curved(x, y, 0), max(curved(x, y, 1), curved(x, y, 2)));
@@ -422,13 +473,13 @@ public:
       Expr center = hsl_sector_centers_degrees[sector] / 360.0f;
       Expr left_span = hsl_sector_left_spans_degrees[sector] / 360.0f;
       Expr right_span = hsl_sector_right_spans_degrees[sector] / 360.0f;
-      Expr distance = abs(curved_hue - center);
+      Expr distance = abs(selector_hue - center);
       distance = min(distance, 1.0f - distance);
-      Expr signed_distance = select(curved_hue - center > 0.5f,
+      Expr signed_distance = select(selector_hue - center > 0.5f,
                                     distance - 1.0f,
-                                    select(curved_hue - center < -0.5f,
+                                    select(selector_hue - center < -0.5f,
                                            distance + 1.0f,
-                                           curved_hue - center));
+                                           selector_hue - center));
       Expr span = select(signed_distance < 0.0f, left_span, right_span);
       Expr weight = clamp(1.0f - distance / span, 0.0f, 1.0f);
       weight = weight * weight * (3.0f - 2.0f * weight);
@@ -440,13 +491,15 @@ public:
                         100.0f;
       hsl_lightness += weight *
                        clamp(p(kHslBase + sector * 3 + 2), -100.0f, 100.0f) /
-                       100.0f * 0.25f;
+                       100.0f * 0.35f;
     }
     // Fade hue and lightness selection to neutral for low-chroma pixels.
     // Otherwise an undefined gray hue (represented as zero) makes the red
     // sector change neutral grays. Saturation needs no gate because S=0 is
     // already invariant under multiplication.
-    Expr hsl_chroma_gate = smooth_unit((curved_saturation - 0.04f) / 0.08f);
+    // Wide transition: the gate multiplies the lightness delta, so any
+    // residual selector noise in the knee becomes luminance noise directly.
+    Expr hsl_chroma_gate = smooth_unit((selector_saturation - 0.03f) / 0.12f);
     hsl_hue_shift *= hsl_chroma_gate;
     hsl_lightness *= hsl_chroma_gate;
     Func hsl_controls{"u5_hsl_controls"};
@@ -455,13 +508,40 @@ public:
     Expr adjusted_hsl_hue = wrap_unit(curved_hue + hsl_controls(x, y, 0));
     Expr adjusted_hsl_saturation =
         clamp(curved_saturation * hsl_controls(x, y, 1), 0.0f, 1.0f);
-    Expr adjusted_hsl_lightness = clamp(
-        curved_lightness + hsl_controls(x, y, 2) *
-                               (1.0f - abs(curved_lightness * 2.0f - 1.0f)),
-        0.0f, 1.0f);
+    // Lightness is applied as a multiplicative gain shared by all three
+    // channels (an additive HSL-space shift makes each channel's sensitivity
+    // depend on the pixel's noisy hue -> color sand). The gain itself must
+    // also be noise-free: 1 + delta/L differentiates per-pixel luma noise
+    // (skin texture turns to sand), so both the delta and the lightness come
+    // from the blurred selector. At delta=0 the gain is exactly 1.
+    Expr selector_lightness = (selector_max + selector_min) * 0.5f;
+    Expr hsl_lightness_delta =
+        hsl_controls(x, y, 2) *
+        (1.0f - abs(selector_lightness * 2.0f - 1.0f));
+    Func hsl_gain_field{"u5_hsl_gain_field"};
+    hsl_gain_field(x, y) =
+        clamp((selector_lightness + hsl_lightness_delta) /
+                  max(selector_lightness, 1.0f / 65536.0f),
+              0.0f, 4.0f);
+    // Final insurance: smooth the gain field itself. Any selector noise that
+    // survived (aliased preview pixels sit at Nyquist) must not become
+    // per-pixel luminance noise. At zero delta the gain is exactly 1, so the
+    // blur is lossless when no lightness adjustment is active.
+    Func hsl_gain{"u5_hsl_gain"};
+    hsl_gain(x, y) =
+        (hsl_gain_field(x, y) * 4.0f +
+         (hsl_gain_field(x - 1, y) + hsl_gain_field(x + 1, y) +
+          hsl_gain_field(x, y - 1) + hsl_gain_field(x, y + 1)) *
+             2.0f +
+         hsl_gain_field(x - 1, y - 1) + hsl_gain_field(x + 1, y - 1) +
+         hsl_gain_field(x - 1, y + 1) + hsl_gain_field(x + 1, y + 1)) /
+        16.0f;
     Func hsl_rgb{"u5_hsl_rgb"};
-    hsl_rgb(x, y, c) = hsl_to_rgb_channel(
-        adjusted_hsl_hue, adjusted_hsl_saturation, adjusted_hsl_lightness, c);
+    hsl_rgb(x, y, c) =
+        clamp(hsl_to_rgb_channel(adjusted_hsl_hue, adjusted_hsl_saturation,
+                                 curved_lightness, c) *
+                  hsl_gain(x, y),
+              0.0f, 1.0f);
 
     Func final_rgb{"u5_final_rgb"};
     final_rgb(x, y, c) =
@@ -549,6 +629,9 @@ public:
       detailed_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       curved.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      curved_soft.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      hsl_gain_field.compute_at(frame, xi);
+      hsl_gain.compute_at(frame, xi);
       hsl_controls.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       hsl_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       final_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -581,6 +664,9 @@ public:
           c);
       display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       curved.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      curved_soft.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      hsl_gain_field.compute_at(frame, y).vectorize(x, 8);
+      hsl_gain.compute_at(frame, y).vectorize(x, 8);
       hsl_controls.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
           c);
       hsl_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);

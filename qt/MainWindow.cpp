@@ -19,6 +19,10 @@
 #include <QKeySequence>
 #include <QLabel>
 #include <QMessageBox>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPointF>
+#include <QSet>
 #include <QStatusBar>
 #include <QStackedWidget>
 #include <QTabWidget>
@@ -26,7 +30,37 @@
 #include <QToolBar>
 #include <QVBoxLayout>
 #include <QThreadPool>
+
+namespace {
+// Circular avatar cropped from the canvas frame using a normalized face box.
+QPixmap circularFaceThumb(const QImage &frame, const float *box) {
+    if (frame.isNull()) return {};
+    const float centerX = (box[0] + box[2]) * 0.5f;
+    const float centerY = (box[1] + box[3]) * 0.5f;
+    const float side = std::max(box[2] - box[0], box[3] - box[1]) * 1.35f;
+    const QRect rect =
+        QRectF((centerX - side * 0.5f) * frame.width(),
+               (centerY - side * 0.5f) * frame.height(),
+               side * frame.width(), side * frame.height())
+            .toAlignedRect() &
+        frame.rect();
+    if (rect.isEmpty()) return {};
+    const QImage crop = frame.copy(rect).scaled(
+        56, 56, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    QPixmap out(56, 56);
+    out.fill(Qt::transparent);
+    QPainter painter(&out);
+    painter.setRenderHint(QPainter::Antialiasing);
+    QPainterPath path;
+    path.addEllipse(0, 0, 56, 56);
+    painter.setClipPath(path);
+    painter.drawImage(0, 0, crop);
+    return out;
+}
+} // namespace
 #include <QtConcurrent>
+
+#include <algorithm>
 
 namespace {
 const QStringList kAdjustmentKeys = {
@@ -57,6 +91,39 @@ const QStringList kReshapeKeys = {
     QStringLiteral("chinSharp"), QStringLiteral("eyeSize"),
     QStringLiteral("eyeDist"), QStringLiteral("noseSize"),
     QStringLiteral("mouthSize"), QStringLiteral("mouthWidth")};
+
+bool isRawPath(const QString &path) {
+    static const QSet<QString> kRawSuffixes = {
+        QStringLiteral("arw"), QStringLiteral("cr2"), QStringLiteral("cr3"),
+        QStringLiteral("nef"), QStringLiteral("nrw"), QStringLiteral("dng"),
+        QStringLiteral("orf"), QStringLiteral("raf"), QStringLiteral("rw2"),
+        QStringLiteral("pef"), QStringLiteral("srw")};
+    return kRawSuffixes.contains(QFileInfo(path).suffix().toLower());
+}
+
+// params.curves: 4 channels (master/R/G/B), each a list of [x, y] pairs.
+QVector<QPointF> curvePointsFromJson(const QJsonObject &params, int channel) {
+    const QJsonArray curves = params.value(QStringLiteral("curves")).toArray();
+    QVector<QPointF> points;
+    if (channel < 0 || channel >= curves.size()) return points;
+    const QJsonArray list = curves[channel].toArray();
+    points.reserve(list.size());
+    for (const QJsonValue &entry : list) {
+        const QJsonArray pair = entry.toArray();
+        if (pair.size() == 2) {
+            points.append(QPointF(pair[0].toDouble(), pair[1].toDouble()));
+        }
+    }
+    return points;
+}
+
+QJsonArray curvePointsToJson(const QVector<QPointF> &points) {
+    QJsonArray list;
+    for (const QPointF &point : points) {
+        list.append(QJsonArray({point.x(), point.y()}));
+    }
+    return list;
+}
 
 float number(const QJsonObject &object, const char *key) {
     return static_cast<float>(object.value(QLatin1String(key)).toDouble(0.0));
@@ -218,6 +285,16 @@ void MainWindow::applyHslFromCli(int sector, int component, int value) {
 void MainWindow::applyLocalFromCli(int field, int value) {
     canvas_->setLocalAdjustment(field, value);
     persistLocal(field, value);
+    if (field == 0) currentLtMask_ = value;
+    if (field == 1) currentLtSemantic_ = value;
+    if (field <= 1) {
+        localTone_->setSelection(currentLtMask_, currentLtSemantic_);
+        updateMaskOverlay();
+    }
+}
+
+void MainWindow::previewMaskFromCli(int mask, int semantic) {
+    updateMaskOverlay(mask, semantic);
 }
 
 void MainWindow::applyPortraitFromCli(int field, int value) {
@@ -357,7 +434,21 @@ void MainWindow::selectPhoto(int index) {
     const PmAdjustments adjustments = adjustmentsFromJson(project_.photoParams(index));
     currentPhotoIndex_ = index;
     project_.setCurrentIndex(index);
+    currentLtMask_ = qBound(0, qRound(adjustments.lt_mask), 6);
+    currentLtSemantic_ = qBound(0, qRound(adjustments.lt_semantic), 4);
+    localMaskBank_.clear();
+    localMaskWidth_ = localMaskHeight_ = 0;
+    canvas_->setMaskOverlay(QImage());
+    faceBoxes_.clear();
+    for (int slot = 0; slot < 4; ++slot) slotFaces_[slot] = -1;
+    faceThumbsDirty_ = false;
+    localTone_->setPersons({});
+    adjustments_->setRawSource(isRawPath(path));
     adjustments_->setAdjustments(adjustments);
+    for (int channel = 0; channel < 4; ++channel) {
+        adjustments_->setCurvePoints(
+            channel, curvePointsFromJson(project_.photoParams(index), channel));
+    }
     localTone_->setAdjustments(adjustments);
     portrait_->setAdjustments(adjustments);
     portrait_->setAnalysisState(0, tr("等待 AI 分析"));
@@ -365,6 +456,13 @@ void MainWindow::selectPhoto(int index) {
     activeFace_ = -1;
     canvas_->setAdjustments(adjustments);
     if (!canvas_->openPhoto(path)) return;
+    for (int channel = 0; channel < 4; ++channel) {
+        const QVector<QPointF> points = adjustments_->curvePoints(channel);
+        if (points.size() >= 2 &&
+            (points != QVector<QPointF>({{0.0, 0.0}, {1.0, 1.0}}))) {
+            canvas_->setCurvePoints(channel, points);
+        }
+    }
     currentPhotoPath_ = path;
     startAnalysis(path);
     filmstrip_->setCurrentIndex(index);
@@ -421,7 +519,7 @@ void MainWindow::startAnalysis(const QString &path) {
     const int generation = ++analysisGeneration_;
     activeFace_ = -1;
     portrait_->setAnalysisState(0, tr("AI 分析中…"));
-    localTone_->setPersonCount(0);
+    localTone_->setPersons({});
     if (analyzer_ == nullptr || analysisPool_ == nullptr) {
         portrait_->setAnalysisState(0, tr("AI 分析器不可用"));
         return;
@@ -470,9 +568,84 @@ void MainWindow::applyAnalysis(PmAnalysisResult *result) {
                        .arg(result->face_count)
                        .arg(result->elapsed_ms, 0, 'f', 0)
                  : tr("AI mask 上传失败"));
-    localTone_->setPersonCount(static_cast<int>(result->person_count));
+    faceBoxes_.clear();
+    if (result->face_boxes != nullptr && result->face_boxes_len > 0) {
+        faceBoxes_ = QVector<float>(
+            result->face_boxes, result->face_boxes + result->face_boxes_len);
+    }
+    for (int slot = 0; slot < 4; ++slot) slotFaces_[slot] = result->slot_faces[slot];
+    faceThumbsDirty_ = true;
+    buildFaceThumbs();
+    if (result->local_mask != nullptr && result->local_mask_len > 0) {
+        localMaskBank_ = QByteArray(
+            reinterpret_cast<const char *>(result->local_mask),
+            static_cast<qsizetype>(result->local_mask_len));
+        localMaskWidth_ = static_cast<int>(result->proxy_width);
+        localMaskHeight_ = static_cast<int>(result->proxy_height);
+    }
+    updateMaskOverlay();
     updateGeometry();
     canvas_->refresh();
+}
+
+void MainWindow::buildFaceThumbs() {
+    if (!faceThumbsDirty_ || canvasFrame_.isNull()) return;
+    QVector<QPixmap> thumbs(4);
+    for (int slot = 0; slot < 4; ++slot) {
+        const int face = slotFaces_[slot];
+        if (face >= 0 && face * 4 + 3 < faceBoxes_.size()) {
+            thumbs[slot] =
+                circularFaceThumb(canvasFrame_, faceBoxes_.constData() + face * 4);
+        }
+    }
+    localTone_->setPersons(thumbs);
+    faceThumbsDirty_ = false;
+}
+
+// Red overlay for the active local mask, mirroring the engine's selection:
+// lt_mask 1 = all people, 2 = background, 3..6 = person 1..4; the bank is
+// person-major with 5 semantic channels per person (person * 5 + semantic).
+void MainWindow::updateMaskOverlay() {
+    updateMaskOverlay(currentLtMask_, currentLtSemantic_);
+}
+
+void MainWindow::updateMaskOverlay(int mask, int semantic) {
+    const bool show = rightTabs_ != nullptr &&
+                      rightTabs_->currentWidget() == localTone_ &&
+                      mask != 0 && localMaskWidth_ > 0 &&
+                      !localMaskBank_.isEmpty();
+    if (!show) {
+        canvas_->setMaskOverlay(QImage());
+        return;
+    }
+    const int w = localMaskWidth_;
+    const int h = localMaskHeight_;
+    const auto *bank =
+        reinterpret_cast<const uchar *>(localMaskBank_.constData());
+    semantic = qBound(0, semantic, 4);
+    QImage overlay(w, h, QImage::Format_ARGB32);
+    for (int y = 0; y < h; ++y) {
+        auto *line = reinterpret_cast<QRgb *>(overlay.scanLine(y));
+        for (int x = 0; x < w; ++x) {
+            const size_t base = (static_cast<size_t>(y) * w + x) * 20;
+            int cover = 0;
+            if (mask == 2) {
+                int whole = 0;
+                for (int person = 0; person < 4; ++person)
+                    whole = std::max(whole, int(bank[base + person * 5]));
+                cover = 255 - whole;
+            } else if (mask == 1) {
+                for (int person = 0; person < 4; ++person)
+                    cover = std::max(cover,
+                                     int(bank[base + person * 5 + semantic]));
+            } else {
+                const int person = qBound(0, mask - 3, 3);
+                cover = bank[base + person * 5 + semantic];
+            }
+            line[x] = qRgba(255, 40, 40, cover * 115 / 255);
+        }
+    }
+    canvas_->setMaskOverlay(overlay);
 }
 
 void MainWindow::updateGeometry() {
@@ -509,9 +682,13 @@ void MainWindow::buildCentral() {
     auto *outer = new QVBoxLayout(editorPage_);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->setSpacing(0);
+    // Left column (canvas over the photo list) + full-height right panel.
     auto *middle = new QHBoxLayout;
     middle->setContentsMargins(0, 0, 0, 0);
     middle->setSpacing(0);
+    auto *left = new QVBoxLayout;
+    left->setContentsMargins(0, 0, 0, 0);
+    left->setSpacing(0);
     canvas_ = new CanvasPanel(editorPage_);
     rightTabs_ = new QTabWidget(editorPage_);
     rightTabs_->setFixedWidth(340);
@@ -521,11 +698,12 @@ void MainWindow::buildCentral() {
     rightTabs_->addTab(adjustments_, tr("影调"));
     rightTabs_->addTab(localTone_, tr("局部"));
     rightTabs_->addTab(portrait_, tr("人像"));
-    middle->addWidget(canvas_, 1);
+    middle->addLayout(left, 1);
     middle->addWidget(rightTabs_);
     outer->addLayout(middle, 1);
     filmstrip_ = new FilmstripPanel(editorPage_);
-    outer->addWidget(filmstrip_);
+    left->addWidget(canvas_, 1);
+    left->addWidget(filmstrip_);
 
     pages_->addWidget(projectPage_);
     pages_->addWidget(editorPage_);
@@ -556,12 +734,48 @@ void MainWindow::buildCentral() {
                                           .arg(component)
                                           .arg(value));
             });
+    connect(adjustments_, &AdjustmentPanel::hslTargetToggled, this,
+            [this](bool active) {
+                canvas_->setHslTargetActive(active);
+                if (!active) hslTargetSector_ = -1;
+            });
+    connect(canvas_, &CanvasPanel::hslTargetPressed, this, [this](int sector) {
+        hslTargetSector_ = sector;
+        hslTargetComponent_ = adjustments_->hslComponent();
+        hslTargetStart_ = adjustments_->hslValue(sector, hslTargetComponent_);
+    });
+    connect(canvas_, &CanvasPanel::hslTargetDragged, this, [this](int deltaY) {
+        if (hslTargetSector_ < 0) return;
+        // 200 px of vertical drag covers the full -100..100 range.
+        const int value = qBound(-100, hslTargetStart_ + deltaY / 2, 100);
+        canvas_->setHslAdjustment(hslTargetSector_, hslTargetComponent_, value);
+        persistHsl(hslTargetSector_, hslTargetComponent_, value);
+        adjustments_->setHslValue(hslTargetSector_, hslTargetComponent_, value);
+        statusLabel_->setText(tr("HSL %1/%2 = %3")
+                                  .arg(hslTargetSector_)
+                                  .arg(hslTargetComponent_)
+                                  .arg(value));
+    });
+    connect(canvas_, &CanvasPanel::frameReady, this,
+            [this](const QImage &image) {
+                canvasFrame_ = image;
+                buildFaceThumbs();
+            });
     connect(localTone_, &LocalTonePanel::localChanged, this,
             [this](int field, int value) {
                 canvas_->setLocalAdjustment(field, value);
                 persistLocal(field, value);
+                if (field == 0) currentLtMask_ = value;
+                if (field == 1) currentLtSemantic_ = value;
+                if (field <= 1) updateMaskOverlay();
                 statusLabel_->setText(tr("局部 %1 = %2").arg(field).arg(value));
             });
+    connect(rightTabs_, &QTabWidget::currentChanged, this,
+            [this](int) { updateMaskOverlay(); });
+    connect(localTone_, &LocalTonePanel::maskHovered, this,
+            [this](int mask, int semantic) { updateMaskOverlay(mask, semantic); });
+    connect(localTone_, &LocalTonePanel::maskUnhovered, this,
+            [this] { updateMaskOverlay(); });
     connect(portrait_, &PortraitPanel::portraitChanged, this,
             [this](int field, int value) {
                 canvas_->setPortraitAdjustment(field, value);
@@ -582,8 +796,26 @@ void MainWindow::buildCentral() {
     connect(canvas_, &CanvasPanel::rendered, this, [this](double gpuMs) {
         statusBar()->showMessage(tr("渲染 %1 ms").arg(gpuMs, 0, 'f', 1), 2000);
     });
-    connect(canvas_, &CanvasPanel::frameReady, this,
+    connect(canvas_, &CanvasPanel::histogramReady, this,
             [this](const QImage &image) { adjustments_->setHistogram(image); });
+    connect(canvas_, &CanvasPanel::curveHistogramReady, this,
+            [this](const QImage &image) {
+                adjustments_->setCurveHistogram(image);
+            });
+    connect(canvas_, &CanvasPanel::sourceWhiteBalance, this,
+            [this](float kelvin, float tint) {
+                adjustments_->setAsShotWhiteBalance(kelvin, tint);
+            });
+    connect(adjustments_, &AdjustmentPanel::curveChanged, this,
+            [this](int channel, const QVector<QPointF> &points) {
+                canvas_->setCurvePoints(channel, points);
+                if (project_.isLoaded() && currentPhotoIndex_ >= 0) {
+                    project_.setCurve(currentPhotoIndex_, channel,
+                                      curvePointsToJson(points));
+                    scheduleProjectSave();
+                }
+                statusLabel_->setText(tr("曲线 %1").arg(channel));
+            });
     connect(canvas_, &CanvasPanel::statusMessage, this,
             [this](const QString &message) { statusLabel_->setText(message); });
 }

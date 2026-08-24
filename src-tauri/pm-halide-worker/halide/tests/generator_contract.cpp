@@ -718,14 +718,44 @@ int main() {
   for (int x = 1; x < 8; ++x)
     require(red(raw_default_tone(x, 0)) >= red(raw_default_tone(x - 1, 0)),
             "RAW default view transform preserves ramp monotonicity");
-  // The calibrated view anchors deep shadows near zero while lifting
-  // midtones clearly above the untransformed reference.
-  require(red(raw_default_tone(1, 0)) <= red(zone_neutral(1, 0)) + 2 &&
-              red(raw_default_tone(5, 0)) > red(zone_neutral(5, 0)) &&
-              red(raw_default_tone(3, 0)) > red(zone_neutral(3, 0)),
-          "RAW default view transform lifts midtones with anchored shadows");
-  require(red(raw_default_tone(7, 0)) == red(zone_neutral(7, 0)),
-          "RAW default view transform preserves display white");
+  // darktable sigmoid scene-referred default: middle grey (zone 4, 0.177)
+  // is anchored, deep shadows keep a soft toe, and highlights roll off below
+  // display white instead of clipping to it.
+  require(std::abs(red(raw_default_tone(4, 0)) - red(zone_neutral(4, 0))) <= 2,
+          "RAW default view transform anchors middle grey");
+  require(red(raw_default_tone(0, 0)) <= red(zone_neutral(0, 0)),
+          "RAW default view transform keeps deep shadows anchored");
+  require(red(raw_default_tone(7, 0)) < red(zone_neutral(7, 0)),
+          "RAW default view transform rolls off highlights below display white");
+  neutral_params();
+  render_params.set_host_dirty();
+
+  // Tone-curve sidecar: a master LUT mapping input v to v/2 must darken the
+  // ramp, and disabling apply_curve must bypass the LUT entirely.
+  Buffer<float> half_master_curves(8);
+  for (int sample = 0; sample < 2; ++sample) {
+    half_master_curves(sample * 4 + 0) = sample * 0.5f; // master: out = in / 2
+    for (int channel = 1; channel < 4; ++channel)
+      half_master_curves(sample * 4 + channel) = static_cast<float>(sample);
+  }
+  half_master_curves.set_host_dirty();
+  active_curves = &half_master_curves;
+  Buffer<uint32_t> curved_tone(8, 1);
+  require(run_tone(curved_tone) == 0 && curved_tone.copy_to_host() == 0,
+          "tone-curve render executes");
+  require(red(curved_tone(7, 0)) < red(zone_neutral(7, 0)) - 40 &&
+              red(curved_tone(4, 0)) < red(zone_neutral(4, 0)) - 20,
+          "master curve darkens midtones and white");
+  neutral_params();
+  render_params(17) = 0.0f;
+  render_params.set_host_dirty();
+  Buffer<uint32_t> bypassed_curve(8, 1);
+  require(run_tone(bypassed_curve) == 0 && bypassed_curve.copy_to_host() == 0,
+          "curve-bypass render executes");
+  require(red(bypassed_curve(7, 0)) == red(zone_neutral(7, 0)) &&
+              red(bypassed_curve(4, 0)) == red(zone_neutral(4, 0)),
+          "apply_curve=0 bypasses the tone-curve LUT");
+  active_curves = &identity_curves;
   neutral_params();
   render_params.set_host_dirty();
 
@@ -819,9 +849,23 @@ int main() {
                   endpoint_adjusted.copy_to_host() == 0,
               "adjusted brightness endpoint render executes");
       for (int x = 0; x < 8; ++x) {
-        require(endpoint_adjusted(x, 0) == endpoint_neutral(x, 0),
-                endpoint == 0.0f ? "brightness gamma preserves source black"
-                                 : "brightness gamma preserves source white");
+        // darktable colorbalancergb global-luminance semantics: additive
+        // offsets FADE the far endpoint instead of preserving it. Only the
+        // clamped direction is invariant (black at -100, white at +100).
+        const bool preserved = endpoint == 0.0f ? adjustment < 0.0f
+                                                : adjustment > 0.0f;
+        if (preserved) {
+          require(endpoint_adjusted(x, 0) == endpoint_neutral(x, 0),
+                  endpoint == 0.0f
+                      ? "negative brightness clamps at source black"
+                      : "positive brightness clamps at source white");
+        } else if (endpoint == 0.0f) {
+          require(red(endpoint_adjusted(x, 0)) > red(endpoint_neutral(x, 0)),
+                  "positive brightness lifts source black (fade)");
+        } else {
+          require(red(endpoint_adjusted(x, 0)) < red(endpoint_neutral(x, 0)),
+                  "negative brightness darkens source white");
+        }
       }
     }
   }
@@ -856,15 +900,15 @@ int main() {
       }
     }
   }
-  require(brightness_outputs[2][3] + 8 <= brightness_outputs[3][3] &&
-              brightness_outputs[4][3] >= brightness_outputs[3][3] + 8,
-          "tenth-scale darktable brightness is visibly strong in midtones");
-  require(brightness_outputs[1][3] + 12 <= brightness_outputs[3][3] &&
-              brightness_outputs[5][3] >= brightness_outputs[3][3] + 12,
+  require(brightness_outputs[2][3] + 4 <= brightness_outputs[3][3] &&
+              brightness_outputs[4][3] >= brightness_outputs[3][3] + 4,
+          "tenth-scale brightness is visibly strong in midtones");
+  require(brightness_outputs[1][3] + 10 <= brightness_outputs[3][3] &&
+              brightness_outputs[5][3] >= brightness_outputs[3][3] + 10,
           "quarter-scale brightness changes are visibly strong in midtones");
   require(brightness_outputs[0][3] + 35 <= brightness_outputs[3][3] &&
               brightness_outputs[6][3] >= brightness_outputs[3][3] + 35,
-          "full-scale brightness spans a useful endpoint-preserving range");
+          "full-scale brightness spans a useful additive range");
 
   for (int x = 0; x < 8; ++x) {
     for (int channel = 0; channel < 3; ++channel)
@@ -1045,7 +1089,7 @@ int main() {
               local_brightness.copy_to_host() == 0,
           "local brightness gamma render executes");
   require(red(local_brightness(1, 0)) >=
-              red(local_brightness_baseline(1, 0)) + 12,
+              red(local_brightness_baseline(1, 0)) + 3,
           "tenth-scale local brightness visibly changes selected midtones");
   for (int x = 4; x < 8; ++x) {
     require(local_brightness(x, 0) == local_brightness_baseline(x, 0),

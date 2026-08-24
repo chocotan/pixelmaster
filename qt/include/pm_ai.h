@@ -19,6 +19,11 @@ typedef struct PmAnalysisResult {
     uintptr_t face_mask_len;
     uint8_t *local_mask;
     uintptr_t local_mask_len;
+    /* face_count x 4 normalized (0..1) boxes in source-image space: x0,y0,x1,y1 */
+    float *face_boxes;
+    uintptr_t face_boxes_len;
+    /* person slot -> face index, -1 when unused */
+    int32_t slot_faces[4];
 } PmAnalysisResult;
 
 typedef struct PmReshape {

@@ -288,35 +288,31 @@ inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
 }
 
 inline Expr raw_default_mapped_luma(Expr luma) {
-  // Scene-referred RAW view transform. This is an independent implementation
-  // of the generalized log-logistic film/paper response used by modern
-  // darktable sigmoid workflows: a fixed scene-exposure gain (the module
-  // stack applies roughly +0.7 EV plus bias compensation by default), a
-  // fixed middle grey, and no paper skew. RGB ratios are restored by the
-  // caller; the white end is normalized so scene 1.0 maps to display 1.0.
-  constexpr float middle_grey = 0.1845f;
-  constexpr float scene_exposure_gain = 2.25f; // +1.17 EV
-  constexpr float film_power = 1.7f;
+  // Scene-referred RAW view transform matching darktable sigmoid's
+  // "scene-referred default" preset (src/iop/sigmoid.c): middle grey 0.1845,
+  // contrast 1.5, skew 0, white target 100%, black target 0.0152%. darktable
+  // bakes in no exposure gain (the exposure module defaults to 0 EV), so
+  // grey maps to grey and white is only reached asymptotically. film_fog and
+  // paper_exposure are the closed-form constants darktable's commit_params
+  // derives from those defaults. RGB ratios are restored by the caller.
+  constexpr float film_power = 1.5f;
   constexpr float paper_power = 1.0f;
-  constexpr float paper_exposure = 0.24981668f; // grey^1.7 * (1/grey - 1)
-  Expr scene = max(finite_or_zero(luma) * scene_exposure_gain, 0.0f);
-  Expr film_response = pow(scene, film_power);
-  Expr mapped = pow(film_response / (paper_exposure + film_response),
-                    paper_power);
-  Expr white_film = pow(Expr(scene_exposure_gain), film_power);
-  Expr white_mapped =
-      pow(white_film / (paper_exposure + white_film), paper_power);
-  return clamp(mapped / white_mapped, 0.0f, 1.0f);
+  constexpr float film_fog = 0.0014263709f;
+  constexpr float paper_exposure = 0.35435542f;
+  Expr scene = max(finite_or_zero(luma), 0.0f);
+  Expr film_response = pow(film_fog + scene, film_power);
+  return clamp(pow(film_response / (paper_exposure + film_response),
+                   paper_power),
+               0.0f, 1.0f);
 }
 
 inline Expr brightness_mapped_luma(Expr luma, Expr brightness) {
+  // darktable colorbalancergb "global luminance" semantics: an ADDITIVE
+  // offset anchored to middle grey. This is deliberately not exposure's
+  // multiplicative EV gain - lifting blacks produces a fade and whites
+  // compress into the display rolloff instead of scaling uniformly.
   Expr normalized = clamp(brightness / 100.0f, -1.0f, 1.0f);
-  Expr magnitude = abs(normalized) * 2.0f;
-  Expr gamma =
-      select(normalized >= 0.0f, 1.0f / (1.0f + magnitude), 1.0f + magnitude);
-  Expr bounded = max(luma, 0.0f);
-  Expr mapped = select(bounded <= 1.0f, pow(bounded, gamma), bounded);
-  return select(abs(normalized) < 1e-6f, bounded, mapped);
+  return max(finite_or_zero(luma) + normalized * 0.1845f, 0.0f);
 }
 
 inline Expr contrast_mapped_luma(Expr luma, Expr contrast) {

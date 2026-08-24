@@ -24,6 +24,11 @@ pub struct PmAnalysisResult {
     pub face_mask_len: usize,
     pub local_mask: *mut u8,
     pub local_mask_len: usize,
+    /// face_count x 4 normalized (0..1) boxes in source-image space: x0,y0,x1,y1.
+    pub face_boxes: *mut f32,
+    pub face_boxes_len: usize,
+    /// Person slot -> face index, -1 when unused.
+    pub slot_faces: [i32; 4],
 }
 
 #[repr(C)]
@@ -64,6 +69,16 @@ fn leak_bytes(bytes: Option<Vec<u8>>) -> (*mut u8, usize) {
     let pointer = bytes.as_mut_ptr();
     let len = bytes.len();
     std::mem::forget(bytes);
+    (pointer, len)
+}
+
+fn leak_floats(mut values: Vec<f32>) -> (*mut f32, usize) {
+    if values.is_empty() {
+        return (std::ptr::null_mut(), 0);
+    }
+    let pointer = values.as_mut_ptr();
+    let len = values.len();
+    std::mem::forget(values);
     (pointer, len)
 }
 
@@ -124,8 +139,20 @@ pub unsafe extern "C" fn pm_analyzer_analyze_path(
             person_count,
             face_mask_rgba,
             local_tone_bank,
+            slot_faces,
         }) => {
             let face_count = context.faces.len().min(u32::MAX as usize) as u32;
+            let mut boxes = Vec::with_capacity(context.faces.len() * 4);
+            let (sw, sh) = (source_width as f32, source_height as f32);
+            for face in &context.faces {
+                boxes.extend_from_slice(&[
+                    face.bbox[0] / sw,
+                    face.bbox[1] / sh,
+                    face.bbox[2] / sw,
+                    face.bbox[3] / sh,
+                ]);
+            }
+            let (face_boxes, face_boxes_len) = leak_floats(boxes);
             analyzer.last_context = Some((context, source_width, source_height));
             analyzer.last_error = None;
             let (face_mask, face_mask_len) = leak_bytes(face_mask_rgba);
@@ -140,6 +167,9 @@ pub unsafe extern "C" fn pm_analyzer_analyze_path(
                 face_mask_len,
                 local_mask,
                 local_mask_len,
+                face_boxes,
+                face_boxes_len,
+                slot_faces,
             }))
         }
         Err(error) => {
@@ -168,6 +198,13 @@ pub unsafe extern "C" fn pm_analysis_result_free(result: *mut PmAnalysisResult) 
             result.local_mask,
             result.local_mask_len,
             result.local_mask_len,
+        ));
+    }
+    if !result.face_boxes.is_null() {
+        drop(Vec::from_raw_parts(
+            result.face_boxes,
+            result.face_boxes_len,
+            result.face_boxes_len,
         ));
     }
 }

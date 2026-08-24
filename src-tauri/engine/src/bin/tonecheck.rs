@@ -322,6 +322,21 @@ fn presets() -> Vec<Preset> {
         },
     );
 
+    let mut hsl_lightness_max = d.hsl;
+    hsl_lightness_max[1] = [0.0, 0.0, 100.0]; // orange lightness, full travel
+    result.insert(
+        15,
+        Preset {
+            name: "hsl-lightness-orange-max".into(),
+            params: AdjustParams {
+                hsl: hsl_lightness_max,
+                ..d
+            },
+            curve: CurveSetup::Linear,
+            local_mask: false,
+        },
+    );
+
     result
 }
 

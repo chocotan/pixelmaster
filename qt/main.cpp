@@ -22,6 +22,7 @@ int main(int argc, char *argv[]) {
     int localField = -1, localValue = 0;
     int portraitField = -1, portraitValue = 0;
     int rightTab = 0, grabDelayMs = 0;
+    int maskPreviewMask = -1, maskPreviewSemantic = 0;
     qreal zoom = 1.0;
     for (int i = 1; i < argc; ++i) {
         const QString arg = QString::fromLocal8Bit(argv[i]);
@@ -50,6 +51,9 @@ int main(int argc, char *argv[]) {
             rightTab = QString::fromLocal8Bit(argv[++i]).toInt();
         } else if (arg == QStringLiteral("--grab-delay") && i + 1 < argc) {
             grabDelayMs = QString::fromLocal8Bit(argv[++i]).toInt();
+        } else if (arg == QStringLiteral("--mask-preview") && i + 2 < argc) {
+            maskPreviewMask = QString::fromLocal8Bit(argv[++i]).toInt();
+            maskPreviewSemantic = QString::fromLocal8Bit(argv[++i]).toInt();
         } else if (arg == QStringLiteral("--zoom") && i + 1 < argc) {
             zoom = QString::fromLocal8Bit(argv[++i]).toDouble();
         } else if (!arg.startsWith(QLatin1String("--"))) {
@@ -95,6 +99,9 @@ int main(int argc, char *argv[]) {
             QEventLoop waitForAnalysis;
             QTimer::singleShot(grabDelayMs, &waitForAnalysis, &QEventLoop::quit);
             waitForAnalysis.exec();
+        }
+        if (maskPreviewMask >= 0) {
+            window.previewMaskFromCli(maskPreviewMask, maskPreviewSemantic);
         }
         if (!exportPath.isEmpty() && !window.exportFromCli(exportPath)) {
             return 3;

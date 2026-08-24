@@ -1081,6 +1081,9 @@ fn choose_export_tile_size(
     Ok((tile_w, tile_h))
 }
 
+/// Monotone cubic Hermite (Fritsch-Carlson). Smooth through the control
+/// points and never overshoots between them, so the LUT stays monotone when
+/// the points are monotone. Evaluated identically by the Qt curve editor.
 fn natural_cubic_eval(points: &[(f32, f32)], x: f32) -> f32 {
     if points.is_empty() {
         return x;
@@ -1088,18 +1091,51 @@ fn natural_cubic_eval(points: &[(f32, f32)], x: f32) -> f32 {
     if points.len() == 1 {
         return points[0].1;
     }
-    let x = x.clamp(points[0].0, points[points.len() - 1].0);
+    let n = points.len();
+    let x = x.clamp(points[0].0, points[n - 1].0);
+    // Secants.
+    let mut d = Vec::with_capacity(n - 1);
+    for k in 0..n - 1 {
+        let h = (points[k + 1].0 - points[k].0).max(1e-6);
+        d.push((points[k + 1].1 - points[k].1) / h);
+    }
+    // Fritsch-Carlson tangents.
+    let mut m = vec![0.0f32; n];
+    m[0] = d[0];
+    m[n - 1] = d[n - 2];
+    for k in 1..n - 1 {
+        m[k] = if d[k - 1] * d[k] <= 0.0 {
+            0.0
+        } else {
+            (d[k - 1] + d[k]) * 0.5
+        };
+    }
+    for k in 0..n - 1 {
+        if d[k].abs() > 1e-12 {
+            let a = m[k] / d[k];
+            let b = m[k + 1] / d[k];
+            let s = a * a + b * b;
+            if s > 9.0 {
+                let scale = 3.0 / s.sqrt();
+                m[k] = scale * a * d[k];
+                m[k + 1] = scale * b * d[k];
+            }
+        }
+    }
     let mut i = 0;
-    while i + 1 < points.len() && !(points[i].0 <= x && x <= points[i + 1].0) {
+    while i + 1 < n && !(points[i].0 <= x && x <= points[i + 1].0) {
         i += 1;
     }
     let (x0, y0) = points[i];
-    let (x1, y1) = points[(i + 1).min(points.len() - 1)];
-    if (x1 - x0).abs() < 1e-6 {
-        return y0;
-    }
-    let t = ((x - x0) / (x1 - x0)).clamp(0.0, 1.0);
-    y0 + (y1 - y0) * t
+    let (x1, y1) = points[(i + 1).min(n - 1)];
+    let h = (x1 - x0).max(1e-6);
+    let t = ((x - x0) / h).clamp(0.0, 1.0);
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+        + (t3 - 2.0 * t2 + t) * h * m[i]
+        + (-2.0 * t3 + 3.0 * t2) * y1
+        + (t3 - t2) * h * m[i + 1]
 }
 
 fn curve_lut(curves: &CurveState, samples: usize) -> Vec<f32> {

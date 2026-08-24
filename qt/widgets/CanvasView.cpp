@@ -51,6 +51,9 @@ void CanvasView::paintEvent(QPaintEvent *) {
     if (image_.isNull()) return;
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
     painter.drawImage(imageRect(), image_);
+    if (!overlay_.isNull()) {
+        painter.drawImage(imageRect(), overlay_);
+    }
 }
 
 void CanvasView::wheelEvent(QWheelEvent *event) {
@@ -76,8 +79,20 @@ void CanvasView::wheelEvent(QWheelEvent *event) {
     event->accept();
 }
 
+QPointF CanvasView::toImage(const QPointF &widgetPos) const {
+    const qreal scale = fitScale() * zoom_;
+    if (scale <= 0.0) return {};
+    return (widgetPos - imageRect().topLeft()) / scale;
+}
+
 void CanvasView::mousePressEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton && !image_.isNull()) {
+        if (pressHook_ && pressHook_(toImage(event->position()))) {
+            hookDragging_ = true;
+            dragStart_ = event->position();
+            event->accept();
+            return;
+        }
         dragging_ = true;
         dragStart_ = event->position();
         panStart_ = pan_;
@@ -87,6 +102,11 @@ void CanvasView::mousePressEvent(QMouseEvent *event) {
 }
 
 void CanvasView::mouseMoveEvent(QMouseEvent *event) {
+    if (hookDragging_) {
+        if (moveHook_) moveHook_(event->position() - dragStart_);
+        event->accept();
+        return;
+    }
     if (!dragging_) return;
     pan_ = panStart_ + event->position() - dragStart_;
     update();
@@ -94,6 +114,12 @@ void CanvasView::mouseMoveEvent(QMouseEvent *event) {
 }
 
 void CanvasView::mouseReleaseEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton && hookDragging_) {
+        hookDragging_ = false;
+        if (releaseHook_) releaseHook_();
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton && dragging_) {
         dragging_ = false;
         unsetCursor();

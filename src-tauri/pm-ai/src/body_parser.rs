@@ -189,36 +189,55 @@ impl BodyParser {
                 }
             }
         }
+        // Label order follows pirocheto/schp-atr-18: 0 background, 1 hat,
+        // 2 hair, 3 sunglasses, 4 upper-clothes, 5 skirt, 6 pants, 7 dress,
+        // 8 belt, 9/10 shoes, 11 face, 12/13 legs, 14/15 arms, 16 bag, 17 scarf.
+        const CLOTHES: [u8; 8] = [4, 5, 6, 7, 8, 9, 10, 17];
+        let plane = |keep: &[u8]| -> Vec<u8> {
+            classes
+                .iter()
+                .map(|class| u8::from(keep.contains(class)) * 255)
+                .collect()
+        };
+        let whole = upsample_mask(
+            &classes
+                .iter()
+                .map(|class| u8::from(*class != 0) * 255)
+                .collect::<Vec<_>>(),
+            sw, sh, iw, ih,
+        );
+        let face = upsample_mask(&plane(&[CLS_FACE]), sw, sh, iw, ih);
+        let clothes = upsample_mask(&plane(&CLOTHES), sw, sh, iw, ih);
+        let hair = upsample_mask(&plane(&[CLS_HAIR]), sw, sh, iw, ih);
+        // Bilinear upsample gives soft edges instead of blocky nearest steps.
+        let skin = upsample_mask(&small, sw, sh, iw, ih);
         let mut out = vec![0u8; (iw * ih) as usize * LOCAL_TONE_SEMANTICS];
         for y in 0..ih {
-            let sy = (y as usize * sh / ih as usize).min(sh - 1);
             for x in 0..iw {
-                let sx = (x as usize * sw / iw as usize).min(sw - 1);
-                let source_index = sy * sw + sx;
-                let class = classes[source_index];
                 let pixel = (y * iw + x) as usize;
                 let base = pixel * LOCAL_TONE_SEMANTICS;
                 let rgb = img.get_pixel(x, y).0;
                 let score = skin_score(rgb, ref_cb, ref_cr);
-                let skin = small[source_index] as f32 / 255.0;
-                out[base + LocalToneSemantic::WholePerson as usize] =
-                    if class == 0 { 0 } else { 255 };
-                out[base + LocalToneSemantic::FaceSkin as usize] =
-                    if class == CLS_FACE { 255 } else { 0 };
+                out[base + LocalToneSemantic::WholePerson as usize] = whole[pixel];
+                out[base + LocalToneSemantic::FaceSkin as usize] = face[pixel];
                 out[base + LocalToneSemantic::AllSkin as usize] =
-                    (255.0 * skin * score).round().clamp(0.0, 255.0) as u8;
-                out[base + LocalToneSemantic::Clothes as usize] =
-                    if matches!(class, 5 | 6 | 7 | 9 | 10) {
-                        255
-                    } else {
-                        0
-                    };
-                out[base + LocalToneSemantic::Hair as usize] =
-                    if class == CLS_HAIR { 255 } else { 0 };
+                    (skin[pixel] as f32 * score).round().clamp(0.0, 255.0) as u8;
+                out[base + LocalToneSemantic::Clothes as usize] = clothes[pixel];
+                out[base + LocalToneSemantic::Hair as usize] = hair[pixel];
             }
         }
         Ok(BodySemanticMasks { interleaved: out })
     }
+}
+
+/// Bilinear (triangle-filter) upsample of a 0/255 plane to image size.
+pub fn upsample_mask(plane: &[u8], sw: usize, sh: usize, iw: u32, ih: u32) -> Vec<u8> {
+    if iw as usize == sw && ih as usize == sh {
+        return plane.to_vec();
+    }
+    let image = image::GrayImage::from_raw(sw as u32, sh as u32, plane.to_vec())
+        .expect("mask plane dimensions match");
+    image::imageops::resize(&image, iw, ih, image::imageops::FilterType::Triangle).into_raw()
 }
 
 #[derive(Debug, Clone)]

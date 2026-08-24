@@ -40,6 +40,8 @@ add_executable(pixelmaster-qt
     widgets/HistogramWidget.cpp
     widgets/CanvasView.h
     widgets/CanvasView.cpp
+    widgets/CurveWidget.h
+    widgets/CurveWidget.cpp
 )
 
 target_include_directories(pixelmaster-qt PRIVATE

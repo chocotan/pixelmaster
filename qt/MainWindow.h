@@ -4,7 +4,10 @@
 #include "pm_ai.h"
 
 #include <QMainWindow>
+#include <QImage>
 #include <QStringList>
+#include <QVector>
+#include <QByteArray>
 
 class AdjustmentPanel;
 class QAction;
@@ -32,6 +35,7 @@ public:
     void applyAdjustmentFromCli(int field, int value);
     void applyHslFromCli(int sector, int component, int value);
     void applyLocalFromCli(int field, int value);
+    void previewMaskFromCli(int mask, int semantic);
     void applyPortraitFromCli(int field, int value);
     bool exportFromCli(const QString &path);
     void setRightTabFromCli(int index);
@@ -55,6 +59,9 @@ private:
     void persistReshape(int field, int value);
     void startAnalysis(const QString &path);
     void applyAnalysis(PmAnalysisResult *result);
+    void updateMaskOverlay();
+    void updateMaskOverlay(int mask, int semantic);
+    void buildFaceThumbs();
     void updateGeometry();
     void scheduleProjectSave();
     void saveProjectNow();
@@ -82,5 +89,17 @@ private:
     QThreadPool *analysisPool_ = nullptr;
     int analysisGeneration_ = 0;
     int activeFace_ = -1;
+    int hslTargetSector_ = -1;
+    int hslTargetComponent_ = 0;
+    int hslTargetStart_ = 0;
+    QByteArray localMaskBank_;
+    int localMaskWidth_ = 0;
+    int localMaskHeight_ = 0;
+    int currentLtMask_ = 0;
+    int currentLtSemantic_ = 0;
+    QVector<float> faceBoxes_; // normalized x0,y0,x1,y1 per detected face
+    int slotFaces_[4] = {-1, -1, -1, -1}; // person slot -> face index
+    QImage canvasFrame_;
+    bool faceThumbsDirty_ = false;
     PmReshape reshape_ = {};
 };

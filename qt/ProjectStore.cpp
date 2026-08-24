@@ -164,6 +164,21 @@ void ProjectStore::setHsl(int index, int sector, int component, double value) {
     setPhotos(items);
 }
 
+void ProjectStore::setCurve(int index, int channel, const QJsonArray &points) {
+    if (channel < 0 || channel >= 4) return;
+    QJsonArray items = photos();
+    if (index < 0 || index >= items.size()) return;
+    QJsonObject photo = items[index].toObject();
+    QJsonObject params = photo.value(QStringLiteral("params")).toObject();
+    QJsonArray curves = params.value(QStringLiteral("curves")).toArray();
+    while (curves.size() < 4) curves.append(QJsonArray());
+    curves[channel] = points;
+    params.insert(QStringLiteral("curves"), curves);
+    photo.insert(QStringLiteral("params"), params);
+    items[index] = photo;
+    setPhotos(items);
+}
+
 void ProjectStore::clear() {
     path_.clear();
     document_ = QJsonDocument();
