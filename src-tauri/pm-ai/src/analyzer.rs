@@ -19,9 +19,9 @@ const SCRFD_MODEL: &str = "scrfd_2.5g_bnkps.onnx";
 const LANDMARK_MODEL: &str = "landmark_2d106.onnx";
 const POSE_MODEL: &str = "yolov8n_pose.onnx";
 const FACE_PARSER_MODEL: &str = "face_parsing_resnet18.onnx";
-const BODY_PARSER_MODEL: &str = "schp_atr18_int8.onnx";
-const MATTING_MODEL: &str = "modnet_portrait_matting.onnx";
-const MODEL_REVISION: &str = "scrfd_2.5g+lm106+pose17+person-mask-v3+modnet";
+const BODY_PARSER_MODELS: [&str; 2] = ["fashn_human_parser.onnx", "schp_atr18_int8.onnx"];
+const MATTING_MODELS: [&str; 2] = ["birefnet_portrait.onnx", "modnet_portrait_matting.onnx"];
+const MODEL_REVISION: &str = "scrfd_2.5g+lm106+pose17+person-mask-v4+fashn+birefnet";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]
@@ -212,16 +212,16 @@ impl NativePhotoAnalyzer {
     }
 
     fn body_parser(&mut self) -> Option<&mut BodyParser> {
-        load_optional_model(
+        load_first_model(
             &self.models_dir,
-            BODY_PARSER_MODEL,
+            &BODY_PARSER_MODELS,
             &mut self.body_parser,
             BodyParser::new,
         )
     }
 
     fn matting(&mut self) -> Option<&mut Matting> {
-        load_optional_model(&self.models_dir, MATTING_MODEL, &mut self.matting, Matting::new)
+        load_first_model(&self.models_dir, &MATTING_MODELS, &mut self.matting, Matting::new)
     }
 }
 
@@ -247,7 +247,32 @@ fn load_optional_model<'a, T>(
     }
 }
 
-/// Refine a person-major tone bank (4 slots x 5 semantics) with MODNet alpha.
+/// Like load_optional_model, but tries several filenames in priority order.
+fn load_first_model<'a, T>(
+    models_dir: &Path,
+    filenames: &[&str],
+    slot: &'a mut OptionalModel<T>,
+    load: impl FnOnce(&str) -> Result<T>,
+) -> Option<&'a mut T> {
+    if matches!(slot, OptionalModel::Unloaded) {
+        let path = filenames
+            .iter()
+            .map(|name| models_dir.join(name))
+            .find(|path| path.is_file());
+        *slot = match path {
+            Some(path) => load(&path.to_string_lossy())
+                .map(OptionalModel::Ready)
+                .unwrap_or(OptionalModel::Unavailable),
+            None => OptionalModel::Unavailable,
+        };
+    }
+    match slot {
+        OptionalModel::Ready(model) => Some(model),
+        OptionalModel::Unloaded | OptionalModel::Unavailable => None,
+    }
+}
+
+/// Refine a person-major tone bank (4 slots x 5 semantics) with matting alpha.
 /// Whole-person becomes the alpha itself where the slot owns the pixel; the
 /// other semantics are clipped by the dilated alpha to cut silhouette spill.
 fn refine_tone_bank(bank: &mut [u8], alpha: &[u8], dilated: &[u8]) {

@@ -219,6 +219,66 @@
     ],
     "notes": "开源项目研发使用；商业再分发前复核权重与训练数据许可。"
    }
+  },
+  {
+   "id": "birefnet-portrait",
+   "filename": "birefnet_portrait.onnx",
+   "task": "人像抠图 alpha（精修主体/头发蒙版边缘，优先于 MODNet）",
+   "required": false,
+   "source": {
+    "project": "ZhengPeng7/BiRefNet（onnx-community 转换）",
+    "revision": "main",
+    "url": "https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX/resolve/main/onnx/model.onnx",
+    "upstream": "https://github.com/ZhengPeng7/BiRefNet"
+   },
+   "artifact": {
+    "bytes": 972666916,
+    "sha256": "1ba1c8ff5a7bbfadc8d8d13fb11d7be793f91f23d9d466549e37a854f6668f99"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT（上游仓库声明）",
+    "trainingData": "P3M-10k 人像抠图数据集等，详见上游",
+    "trainingDataLicense": "以数据集各自条款为准",
+    "commercialUse": "review_required",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/ZhengPeng7/BiRefNet",
+     "https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX"
+    ],
+    "notes": "静态 1024x1024 输入，输出为 raw logits（代码内做 sigmoid）。CPU 推理约数秒，后台异步分析可接受。"
+   }
+  },
+  {
+   "id": "fashn-human-parser",
+   "filename": "fashn_human_parser.onnx",
+   "task": "人体解析 18 类（衣服/头发/皮肤语义蒙版，优先于 SCHP ATR-18）",
+   "required": false,
+   "source": {
+    "project": "fashn-ai/fashn-human-parser（本地 torch.onnx 导出，外部数据文件 .onnx.data）",
+    "revision": "main",
+    "url": "https://huggingface.co/fashn-ai/fashn-human-parser",
+    "upstream": "https://github.com/fashn-AI/fashn-human-parser"
+   },
+   "artifact": {
+    "bytes": 5641939,
+    "sha256": "dde10bd6b7a1a7e243561356e0dd8ece770a035b8db81a0c4226278da5b4f913"
+   },
+   "compliance": {
+    "codeLicense": "other（上游声明）",
+    "modelLicense": "other（上游声明，开源项目研发使用）",
+    "trainingData": "上游未公开训练集细节",
+    "trainingDataLicense": "未核验",
+    "commercialUse": "review_required",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://huggingface.co/fashn-ai/fashn-human-parser",
+     "https://fashn.ai/blog/open-sourcing-fashn-human-parser"
+    ],
+    "notes": "SegFormer-B4，输入 384x576，输出 [1,18,144,96]；权重在 fashn_human_parser.onnx.data（SHA-256 04c1…d795，256,049,152 B），两文件须同时分发。类别: 0 bg,1 face,2 hair,3 top,4 dress,5 skirt,6 pants,7 belt,8 bag,9 hat,10 scarf,11 glasses,12 arms,13 hands,14 legs,15 feet,16 torso,17 jewelry。"
+   }
   }
  ]
 }

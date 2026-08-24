@@ -6,29 +6,80 @@ use anyhow::{Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
 
-/// Long-edge cap for the matting run; MODNet is fully convolutional and
+/// Long-edge cap for the MODNet run; MODNet is fully convolutional and
 /// generalises beyond its 512 training size, finer input = finer edges.
 const MAX_EDGE: u32 = 768;
+/// BiRefNet fixed input size (static ONNX graph).
+const BIREFNET_SIZE: u32 = 1024;
+const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 pub struct Matting {
     session: Session,
+    birefnet: bool,
 }
 
 impl Matting {
     pub fn new(model_path: &str) -> Result<Self> {
-        let session = Session::builder()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .with_intra_threads(4)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .commit_from_file(model_path)
-            .map_err(|e| anyhow::anyhow!("load matting model {model_path}: {e:?}"))?;
-        Ok(Self { session })
+        let session = crate::session::pm_session(model_path)?;
+        Ok(Self {
+            session,
+            birefnet: model_path.contains("birefnet"),
+        })
     }
 
-    /// Alpha matte (0..255) at the model run resolution (32-aligned, <= MAX_EDGE).
+    /// Alpha matte (0..255) at the model run resolution.
     pub fn matte(&mut self, img: &image::RgbImage) -> Result<(u32, u32, Vec<u8>)> {
+        if self.birefnet {
+            return self.matte_birefnet(img);
+        }
+        self.matte_modnet(img)
+    }
+
+    /// BiRefNet-portrait: static 1024x1024, ImageNet normalisation, raw logits
+    /// out (the community ONNX omits the sigmoid) -> apply sigmoid here.
+    fn matte_birefnet(&mut self, img: &image::RgbImage) -> Result<(u32, u32, Vec<u8>)> {
+        let resized = image::imageops::resize(
+            img,
+            BIREFNET_SIZE,
+            BIREFNET_SIZE,
+            image::imageops::FilterType::Triangle,
+        );
+        let side = BIREFNET_SIZE as usize;
+        let mut input = Array4::<f32>::zeros((1, 3, side, side));
+        for y in 0..BIREFNET_SIZE {
+            for x in 0..BIREFNET_SIZE {
+                let p = resized.get_pixel(x, y).0;
+                for ch in 0..3 {
+                    input[[0, ch, y as usize, x as usize]] =
+                        (p[ch] as f32 / 255.0 - IMAGENET_MEAN[ch]) / IMAGENET_STD[ch];
+                }
+            }
+        }
+        let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let outputs = self
+            .session
+            .run(ort::inputs![value])
+            .map_err(|e| anyhow::anyhow!("birefnet run: {e:?}"))?;
+        let (_, value) = outputs.iter().next().context("birefnet has no output")?;
+        let (_, data) = value
+            .try_extract_tensor::<f32>()
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        anyhow::ensure!(
+            data.len() == side * side,
+            "unexpected birefnet output length {}",
+            data.len()
+        );
+        let alpha = data
+            .iter()
+            .map(|v| ((1.0 / (1.0 + (-v).exp())) * 255.0).round().clamp(0.0, 255.0) as u8)
+            .collect();
+        Ok((BIREFNET_SIZE, BIREFNET_SIZE, alpha))
+    }
+
+    /// MODNet: 32-aligned input (long edge <= MAX_EDGE), [-1,1] normalisation,
+    /// output is already a 0..1 matte.
+    fn matte_modnet(&mut self, img: &image::RgbImage) -> Result<(u32, u32, Vec<u8>)> {
         let (iw, ih) = img.dimensions();
         let scale = (MAX_EDGE as f32 / iw.max(ih) as f32).min(1.0);
         let align = |v: f32| (((v * scale).max(32.0) as u32 + 31) / 32) * 32;

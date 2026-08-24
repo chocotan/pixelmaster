@@ -16,6 +16,7 @@ pub mod parser;
 pub mod pose;
 pub mod reconcile;
 pub mod scrfd;
+pub mod session;
 pub mod tensor_boundary;
 pub mod warp;
 

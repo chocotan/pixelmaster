@@ -97,14 +97,7 @@ pub struct Landmark106 {
 
 impl Landmark106 {
     pub fn new(model_path: &str) -> Result<Self> {
-        let builder = Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let session = builder
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .with_intra_threads(2)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .commit_from_file(model_path)
-            .map_err(|e| anyhow::anyhow!("load landmark model {model_path}: {e:?}"))?;
+        let session = crate::session::pm_session(model_path)?;
         Ok(Self { session })
     }
 

@@ -21,14 +21,7 @@ pub struct LamaInpaint {
 
 impl LamaInpaint {
     pub fn new(model_path: &str) -> Result<Self> {
-        let session = Session::builder()
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?
-            .with_intra_threads(4)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?
-            .commit_from_file(model_path)
-            .map_err(|error| anyhow::anyhow!("load LaMa model {model_path}: {error:?}"))?;
+        let session = crate::session::pm_session(model_path)?;
         Ok(Self { session })
     }
 

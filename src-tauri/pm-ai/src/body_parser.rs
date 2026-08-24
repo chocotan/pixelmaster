@@ -10,12 +10,55 @@ use std::collections::VecDeque;
 
 use crate::{pose::PoseInstance, Face};
 
-const SIZE: u32 = 512;
-const MEAN: [f32; 3] = [0.406, 0.456, 0.485];
-const STD: [f32; 3] = [0.225, 0.224, 0.229];
+/// Model-specific layout: SCHP ATR-18 (512x512, BGR-style ImageNet stats,
+/// face=11, limbs=12..15) and FASHN Human Parser SegFormer-B4 (384x576,
+/// ImageNet stats, face=1, hair=2, limbs=arms/hands/legs=12/13/14).
+struct ParserSpec {
+    width: u32,
+    height: u32,
+    mean: [f32; 3],
+    std: [f32; 3],
+    cls_face: u8,
+    cls_hair: u8,
+    /// limb classes used to seed skin growth
+    limbs: &'static [u8],
+    /// classes folded into the 全部衣服 semantic
+    clothes: &'static [u8],
+    /// classes excluded from skin candidates (background, hair, glasses...)
+    skin_exclude: &'static [u8],
+}
 
-const CLS_FACE: u8 = 11;
-const CLS_HAIR: u8 = 2;
+const SCHP_SPEC: ParserSpec = ParserSpec {
+    width: 512,
+    height: 512,
+    mean: [0.406, 0.456, 0.485],
+    std: [0.225, 0.224, 0.229],
+    cls_face: 11,
+    cls_hair: 2,
+    limbs: &[12, 13, 14, 15],
+    clothes: &[4, 5, 6, 7, 8, 9, 10, 17],
+    skin_exclude: &[0, 1, 2, 3],
+};
+
+const FASHN_SPEC: ParserSpec = ParserSpec {
+    width: 384,
+    height: 576,
+    mean: [0.485, 0.456, 0.406],
+    std: [0.229, 0.224, 0.225],
+    cls_face: 1,
+    cls_hair: 2,
+    limbs: &[12, 13, 14],
+    clothes: &[3, 4, 5, 6, 7, 10],
+    skin_exclude: &[0, 2, 11],
+};
+
+fn spec_for(model_path: &str) -> &'static ParserSpec {
+    if model_path.contains("fashn") {
+        &FASHN_SPEC
+    } else {
+        &SCHP_SPEC
+    }
+}
 pub const LOCAL_TONE_PERSON_SLOTS: usize = 4;
 pub const LOCAL_TONE_SEMANTICS: usize = 5;
 pub const LOCAL_TONE_CHANNELS: usize = LOCAL_TONE_PERSON_SLOTS * LOCAL_TONE_SEMANTICS;
@@ -44,33 +87,36 @@ impl BodySemanticMasks {
 
 pub struct BodyParser {
     session: Session,
+    spec: &'static ParserSpec,
 }
 
 impl BodyParser {
     pub fn new(model_path: &str) -> Result<Self> {
-        let session = Session::builder()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .with_intra_threads(4)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?
-            .commit_from_file(model_path)
-            .map_err(|e| anyhow::anyhow!("load body-parsing model {model_path}: {e:?}"))?;
-        Ok(Self { session })
+        let session = crate::session::pm_session(model_path)?;
+        Ok(Self {
+            session,
+            spec: spec_for(model_path),
+        })
     }
 
     /// Parse the full analysis image into five soft semantic masks at image size.
     pub fn parse(&mut self, img: &image::RgbImage) -> Result<BodySemanticMasks> {
+        let spec = self.spec;
         let (iw, ih) = img.dimensions();
-        let resized =
-            image::imageops::resize(img, SIZE, SIZE, image::imageops::FilterType::Triangle);
-        let mut input = Array4::<f32>::zeros((1, 3, SIZE as usize, SIZE as usize));
-        for y in 0..SIZE {
-            for x in 0..SIZE {
+        let resized = image::imageops::resize(
+            img,
+            spec.width,
+            spec.height,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut input =
+            Array4::<f32>::zeros((1, 3, spec.height as usize, spec.width as usize));
+        for y in 0..spec.height {
+            for x in 0..spec.width {
                 let p = resized.get_pixel(x, y).0;
                 for ch in 0..3 {
                     input[[0, ch, y as usize, x as usize]] =
-                        (p[ch] as f32 / 255.0 - MEAN[ch]) / STD[ch];
+                        (p[ch] as f32 / 255.0 - spec.mean[ch]) / spec.std[ch];
                 }
             }
         }
@@ -125,7 +171,7 @@ impl BodyParser {
         let mut ref_cr = 0.0f32;
         let mut ref_n = 0usize;
         for (i, class) in classes.iter().enumerate() {
-            if *class != CLS_FACE {
+            if *class != spec.cls_face {
                 continue;
             }
             let p = resized.get_pixel((i % sw) as u32, (i / sw) as u32).0;
@@ -146,12 +192,13 @@ impl BodyParser {
         // skin-colored garments and ornaments.
         let mut candidate = vec![false; sh * sw];
         let mut near_limb = vec![false; sh * sw];
-        let radius = 14i32;
+        let radius = ((14 * sh.max(sw) as i32) / 512).max(3);
         for i in 0..sh * sw {
             let class = classes[i];
             let p = resized.get_pixel((i % sw) as u32, (i / sw) as u32).0;
-            candidate[i] = !matches!(class, 0..=3) && skin_score(p, ref_cb, ref_cr) > 0.06;
-            if matches!(class, 12..=15) {
+            candidate[i] =
+                !spec.skin_exclude.contains(&class) && skin_score(p, ref_cb, ref_cr) > 0.06;
+            if spec.limbs.contains(&class) {
                 let x = (i % sw) as i32;
                 let y = (i / sw) as i32;
                 for yy in (y - radius).max(0)..=(y + radius).min(sh as i32 - 1) {
@@ -165,7 +212,7 @@ impl BodyParser {
         }
         let mut queue = VecDeque::new();
         for i in 0..sh * sw {
-            if candidate[i] && (classes[i] == CLS_FACE || near_limb[i]) {
+            if candidate[i] && (classes[i] == spec.cls_face || near_limb[i]) {
                 small[i] = 255;
                 queue.push_back(i);
             }
@@ -189,10 +236,7 @@ impl BodyParser {
                 }
             }
         }
-        // Label order follows pirocheto/schp-atr-18: 0 background, 1 hat,
-        // 2 hair, 3 sunglasses, 4 upper-clothes, 5 skirt, 6 pants, 7 dress,
-        // 8 belt, 9/10 shoes, 11 face, 12/13 legs, 14/15 arms, 16 bag, 17 scarf.
-        const CLOTHES: [u8; 8] = [4, 5, 6, 7, 8, 9, 10, 17];
+        // Labels come from spec: SCHP ATR-18 or FASHN Human Parser (see above).
         let plane = |keep: &[u8]| -> Vec<u8> {
             classes
                 .iter()
@@ -206,9 +250,9 @@ impl BodyParser {
                 .collect::<Vec<_>>(),
             sw, sh, iw, ih,
         );
-        let face = upsample_mask(&plane(&[CLS_FACE]), sw, sh, iw, ih);
-        let clothes = upsample_mask(&plane(&CLOTHES), sw, sh, iw, ih);
-        let hair = upsample_mask(&plane(&[CLS_HAIR]), sw, sh, iw, ih);
+        let face = upsample_mask(&plane(&[spec.cls_face]), sw, sh, iw, ih);
+        let clothes = upsample_mask(&plane(spec.clothes), sw, sh, iw, ih);
+        let hair = upsample_mask(&plane(&[spec.cls_hair]), sw, sh, iw, ih);
         // Bilinear upsample gives soft edges instead of blocky nearest steps.
         let skin = upsample_mask(&small, sw, sh, iw, ih);
         let mut out = vec![0u8; (iw * ih) as usize * LOCAL_TONE_SEMANTICS];

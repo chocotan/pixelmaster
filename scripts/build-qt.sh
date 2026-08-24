@@ -59,4 +59,12 @@ for backend in cuda opencl cpu; do
   fi
 done
 
+# Bundled onnxruntime (CUDA 13 GPU build + CPU fallback), resolved by pm-ai
+# via <exe>/onnxruntime-gpu/lib at runtime. Fetch once from
+# https://github.com/microsoft/onnxruntime/releases (gpu_cuda13).
+if [[ -d "$build_root/onnxruntime-gpu/lib" ]]; then
+  rm -rf "$qt_build/onnxruntime-gpu"
+  cp -a "$build_root/onnxruntime-gpu" "$qt_build/onnxruntime-gpu"
+fi
+
 printf 'Qt app: %s/pixelmaster-qt\n' "$qt_build"
