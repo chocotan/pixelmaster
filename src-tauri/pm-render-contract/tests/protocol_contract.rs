@@ -38,6 +38,9 @@ fn render_sidecar_revision_matching_excludes_ai_transaction_auxiliaries() {
             SidecarKind::SubjectMask,
             SidecarKind::BodyMask,
             SidecarKind::LocalTone,
+            SidecarKind::LocalCurve,
+            SidecarKind::LocalHsl,
+            SidecarKind::CustomMask,
             SidecarKind::Curve,
             SidecarKind::ColorEditor,
             SidecarKind::Inpaint,
@@ -213,6 +216,37 @@ fn protocol_rejects_descriptor_count_mismatch_before_send() {
     }
     .validate()
     .is_err());
+}
+
+#[test]
+fn seventeen_semantic_record_mapping_keeps_custom_slots_after_ai_records() {
+    assert_eq!(pm_render_contract::local_adjustment_record(1, 16), Some(16));
+    assert_eq!(pm_render_contract::local_adjustment_record(2, 0), Some(17));
+    assert_eq!(pm_render_contract::local_adjustment_record(7, 0), Some(102));
+    assert_eq!(
+        pm_render_contract::local_adjustment_record(14, 0),
+        Some(109)
+    );
+    assert_eq!(
+        pm_render_contract::local_adjustment_address(109),
+        Some((14, 0))
+    );
+}
+
+#[test]
+fn source_resolution_local_tone_bank_fits_protocol_envelope() {
+    let descriptor = MappingDescriptor::tight(
+        MappingRole::Sidecar,
+        ElementType::U8,
+        4_672,
+        7_008,
+        68,
+        1,
+        1,
+    )
+    .unwrap();
+    assert_eq!(descriptor.byte_len, 2_226_413_568);
+    assert!(SidecarKind::LocalTone.validate_capacity(descriptor).is_ok());
 }
 
 #[test]
@@ -445,18 +479,21 @@ fn source_encoding_and_metadata_are_explicit_and_bounded() {
     assert!(SourceMetadata {
         as_shot_kelvin: Some(6500.0),
         as_shot_tint: Some(-12.5),
+        ..SourceMetadata::default()
     }
     .validate()
     .is_ok());
     assert!(SourceMetadata {
         as_shot_kelvin: Some(f32::NAN),
         as_shot_tint: Some(0.0),
+        ..SourceMetadata::default()
     }
     .validate()
     .is_err());
     assert!(SourceMetadata {
         as_shot_kelvin: Some(6500.0),
         as_shot_tint: None,
+        ..SourceMetadata::default()
     }
     .validate()
     .is_err());
@@ -702,8 +739,8 @@ fn socket_deadline_and_peer_exit_are_bounded() {
 }
 
 #[test]
-fn contract_version_is_five_after_source_rgb_statistics_wire_break() {
-    assert_eq!(CONTRACT_VERSION, 5);
+fn contract_version_is_six_after_source_rgb_statistics_wire_break() {
+    assert_eq!(CONTRACT_VERSION, 6);
 }
 
 #[test]

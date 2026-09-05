@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::Write;
 use std::ptr::NonNull;
 
-pub const MAX_MAPPING_BYTES: u64 = 1_000_000_000;
+pub const MAX_MAPPING_BYTES: u64 = 4_800_000_000;
 const REQUIRED_SEALS: SealFlags = SealFlags::GROW
     .union(SealFlags::SHRINK)
     .union(SealFlags::WRITE)

@@ -7,8 +7,177 @@
 
 use anyhow::Result;
 
+pub const LOCAL_ADJUSTMENT_MASKS: usize = 6;
+pub const LOCAL_ADJUSTMENT_SEMANTICS: usize = 17;
+pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
+pub const LOCAL_ADJUSTMENT_VALUES: usize = 12;
+pub const LOCAL_ADJUSTMENT_BANK_LEN: usize = LOCAL_ADJUSTMENT_RECORDS * LOCAL_ADJUSTMENT_VALUES;
+pub const LOCAL_HSL_BANK_LEN: usize = LOCAL_ADJUSTMENT_RECORDS * 24;
+pub const LOCAL_CURVE_ACTIVE_LEN: usize = LOCAL_ADJUSTMENT_RECORDS;
+pub const LOCAL_CURVE_SAMPLES: usize = pm_render_contract::LOCAL_CURVE_SAMPLES;
+pub const LOCAL_CURVE_FLOATS: usize = pm_render_contract::LOCAL_CURVE_FLOATS;
+pub const PM_LOCAL_ADJUSTMENT_SEMANTICS: usize = 17;
+pub const PM_LOCAL_ADJUSTMENT_PERSON_SLOTS: usize = 4;
+pub const PM_LOCAL_ADJUSTMENT_RECORDS: usize = 110;
+pub const PM_LOCAL_ADJUSTMENT_VALUES: usize = 12;
+pub const PM_LOCAL_ADJUSTMENT_HSL_VALUES: usize = 24;
+
+pub const PM_FRAME_SIZE: usize = 32;
+pub const PM_BYTES_SIZE: usize = 16;
+pub const PM_ADJUSTMENTS_SIZE: usize = 16256;
+pub const PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET: usize = 220;
+pub const PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET: usize = 5500;
+pub const PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET: usize = 16060;
+
+const _: () = assert!(LOCAL_ADJUSTMENT_SEMANTICS == pm_render_contract::LOCAL_ADJUSTMENT_SEMANTICS);
+const _: () = assert!(LOCAL_ADJUSTMENT_RECORDS == pm_render_contract::LOCAL_ADJUSTMENT_RECORDS);
+const _: () = assert!(PM_LOCAL_ADJUSTMENT_VALUES == LOCAL_ADJUSTMENT_VALUES);
+const _: () = assert!(PM_FRAME_SIZE == std::mem::size_of::<capi::PmFrame>());
+const _: () = assert!(PM_BYTES_SIZE == std::mem::size_of::<capi::PmBytes>());
+const _: () = assert!(PM_ADJUSTMENTS_SIZE == std::mem::size_of::<capi::PmAdjustments>());
+const _: () = assert!(PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET
+    == std::mem::offset_of!(capi::PmAdjustments, lt_adjustment_bank));
+const _: () = assert!(PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET
+    == std::mem::offset_of!(capi::PmAdjustments, lt_hsl_bank));
+const _: () = assert!(PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET
+    == std::mem::offset_of!(capi::PmAdjustments, lt_curve_active));
+
+mod serde_local_adjustment_bank {
+    use super::{LOCAL_ADJUSTMENT_BANK_LEN, LOCAL_ADJUSTMENT_SEMANTICS, LOCAL_ADJUSTMENT_VALUES};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(
+        value: &[f32; LOCAL_ADJUSTMENT_BANK_LEN],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        value.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(
+        deserializer: D,
+    ) -> Result<[f32; LOCAL_ADJUSTMENT_BANK_LEN], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let values = Vec::<f32>::deserialize(deserializer)?;
+        let values = if values.len() == 74 * LOCAL_ADJUSTMENT_VALUES {
+            let mut migrated = vec![0.0; LOCAL_ADJUSTMENT_BANK_LEN];
+            for mask in 0..6 {
+                for semantic in 0..11 {
+                    let old = (mask * 11 + semantic) * LOCAL_ADJUSTMENT_VALUES;
+                    let new =
+                        (mask * LOCAL_ADJUSTMENT_SEMANTICS + semantic) * LOCAL_ADJUSTMENT_VALUES;
+                    migrated[new..new + LOCAL_ADJUSTMENT_VALUES]
+                        .copy_from_slice(&values[old..old + LOCAL_ADJUSTMENT_VALUES]);
+                }
+            }
+            for custom in 0..8 {
+                let old = (66 + custom) * LOCAL_ADJUSTMENT_VALUES;
+                let new = (102 + custom) * LOCAL_ADJUSTMENT_VALUES;
+                migrated[new..new + LOCAL_ADJUSTMENT_VALUES]
+                    .copy_from_slice(&values[old..old + LOCAL_ADJUSTMENT_VALUES]);
+            }
+            migrated
+        } else {
+            values
+        };
+        values.try_into().map_err(|values: Vec<f32>| {
+            serde::de::Error::custom(format!(
+                "expected {LOCAL_ADJUSTMENT_BANK_LEN} local adjustment values, got {}",
+                values.len()
+            ))
+        })
+    }
+}
+
+mod serde_local_hsl_bank {
+    use super::{LOCAL_ADJUSTMENT_SEMANTICS, LOCAL_HSL_BANK_LEN};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(value: &[f32; LOCAL_HSL_BANK_LEN], serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        value.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[f32; LOCAL_HSL_BANK_LEN], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let values = Vec::<f32>::deserialize(deserializer)?;
+        let values = if values.len() == 74 * 24 {
+            let mut migrated = vec![0.0; LOCAL_HSL_BANK_LEN];
+            for mask in 0..6 {
+                for semantic in 0..11 {
+                    let old = (mask * 11 + semantic) * 24;
+                    let new = (mask * LOCAL_ADJUSTMENT_SEMANTICS + semantic) * 24;
+                    migrated[new..new + 24].copy_from_slice(&values[old..old + 24]);
+                }
+            }
+            for custom in 0..8 {
+                let old = (66 + custom) * 24;
+                let new = (102 + custom) * 24;
+                migrated[new..new + 24].copy_from_slice(&values[old..old + 24]);
+            }
+            migrated
+        } else {
+            values
+        };
+        values.try_into().map_err(|values: Vec<f32>| {
+            serde::de::Error::custom(format!(
+                "expected {LOCAL_HSL_BANK_LEN} local HSL values, got {}",
+                values.len()
+            ))
+        })
+    }
+}
+
+mod serde_local_curve_active {
+    use super::{LOCAL_ADJUSTMENT_SEMANTICS, LOCAL_CURVE_ACTIVE_LEN};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S>(
+        value: &[u8; LOCAL_CURVE_ACTIVE_LEN],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        value.as_slice().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<[u8; LOCAL_CURVE_ACTIVE_LEN], D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let values = Vec::<u8>::deserialize(deserializer)?;
+        let values = if values.len() == 74 {
+            let mut migrated = vec![0; LOCAL_CURVE_ACTIVE_LEN];
+            for mask in 0..6 {
+                for semantic in 0..11 {
+                    migrated[mask * LOCAL_ADJUSTMENT_SEMANTICS + semantic] =
+                        values[mask * 11 + semantic];
+                }
+            }
+            migrated[102..110].copy_from_slice(&values[66..74]);
+            migrated
+        } else {
+            values
+        };
+        values.try_into().map_err(|values: Vec<u8>| {
+            serde::de::Error::custom(format!(
+                "expected {LOCAL_CURVE_ACTIVE_LEN} local curve flags, got {}",
+                values.len()
+            ))
+        })
+    }
+}
+
 pub mod backend_selection;
-#[cfg(feature = "native-capi")]
 pub mod capi;
 pub mod decode;
 pub mod halide_client;
@@ -82,6 +251,15 @@ pub struct AdjustParams {
     pub lt_dehaze: f32,
     pub lt_vibrance: f32,
     pub lt_saturation: f32,
+    /// Independent local controls: mask 1..6 x semantic 0..14 x 12 values.
+    #[serde(with = "serde_local_adjustment_bank")]
+    pub lt_adjustment_bank: [f32; LOCAL_ADJUSTMENT_BANK_LEN],
+    /// Per-record local HSL controls, canonical record-major, 8 sectors x 3.
+    #[serde(with = "serde_local_hsl_bank")]
+    pub lt_hsl_bank: [f32; LOCAL_HSL_BANK_LEN],
+    /// Explicitly enables a local curve record even when its LUT is identity.
+    #[serde(with = "serde_local_curve_active")]
+    pub lt_curve_active: [u8; LOCAL_CURVE_ACTIVE_LEN],
     pub sharpen: f32,              // 0..150 (LR 量程)
     pub noise_reduction: f32,      // 0..100 噪点消除（亮度）
     pub sharpen_radius: f32,       // 0.5..3 锐化半径
@@ -174,6 +352,9 @@ impl Default for AdjustParams {
             lt_dehaze: 0.0,
             lt_vibrance: 0.0,
             lt_saturation: 0.0,
+            lt_adjustment_bank: [0.0; LOCAL_ADJUSTMENT_BANK_LEN],
+            lt_hsl_bank: [0.0; LOCAL_HSL_BANK_LEN],
+            lt_curve_active: [0; LOCAL_CURVE_ACTIVE_LEN],
             sharpen: 0.0,
             noise_reduction: 0.0,
             sharpen_radius: 1.0,

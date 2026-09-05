@@ -29,7 +29,7 @@ fn detail_controls_pack_into_distinct_versioned_slots() {
     let block = snapshot.render_parameters();
 
     assert_eq!(snapshot.schema_revision, HALIDE_PARAMETER_SCHEMA_REVISION);
-    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 10);
+    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 12);
     assert_eq!(block.as_flat_vec().len(), RENDER_PARAMETER_FLOATS);
     for (index, expected) in [
         (indices::TEXTURE, -91.0),
@@ -96,7 +96,7 @@ fn detail_guide_is_source_owned_and_composition_remains_fused() {
     }
     assert!(DETAIL_GRAPH.contains("kFineSupport{1, 1, false}"));
     assert!(DETAIL_GRAPH.contains("kMediumSupport{2, 2, false}"));
-    assert!(DETAIL_GRAPH.contains("kSharedSourceSupport = kFineSupport"));
+    assert!(DETAIL_GRAPH.contains("kSharedSourceSupport{5, 5, false}"));
     assert!(DETAIL_GRAPH.contains("kDehazeGuideSupport{1, 1, true}"));
     assert!(DETAIL_GRAPH.contains("kMaximumPipelineHalo = 32"));
     assert!(DETAIL_GRAPH.contains("denoised_channel"));

@@ -15,7 +15,10 @@ use std::ffi::{c_char, CStr, CString};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::{AdjustParams, DecodedImage, ProductHalideEngine};
+use crate::{
+    AdjustParams, DecodedImage, ProductHalideEngine, LOCAL_ADJUSTMENT_BANK_LEN,
+    LOCAL_CURVE_ACTIVE_LEN, LOCAL_HSL_BANK_LEN,
+};
 
 #[repr(C)]
 pub struct PmEngine {
@@ -76,6 +79,9 @@ pub struct PmAdjustments {
     pub lt_dehaze: f32,
     pub lt_vibrance: f32,
     pub lt_saturation: f32,
+    pub lt_adjustment_bank: [f32; LOCAL_ADJUSTMENT_BANK_LEN],
+    pub lt_hsl_bank: [f32; LOCAL_HSL_BANK_LEN],
+    pub lt_curve_active: [u8; LOCAL_CURVE_ACTIVE_LEN],
     pub skin_smooth: f32,
     pub blemish: f32,
     pub keep_texture: f32,
@@ -99,6 +105,15 @@ pub struct PmAdjustments {
     /// 1 = apply tone curves (default), 0 = bypass (pre-curve reference).
     pub apply_curve: f32,
 }
+
+// Compile-time ABI layout guard: any field added/resized on PmAdjustments must
+// update the exported PM_* constants in lib.rs, or the crate stops compiling.
+const _: () = {
+    assert!(std::mem::size_of::<PmAdjustments>() == crate::PM_ADJUSTMENTS_SIZE);
+    assert!(std::mem::offset_of!(PmAdjustments, lt_adjustment_bank) == crate::PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET);
+    assert!(std::mem::offset_of!(PmAdjustments, lt_hsl_bank) == crate::PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET);
+    assert!(std::mem::offset_of!(PmAdjustments, lt_curve_active) == crate::PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET);
+};
 
 struct EngineBox {
     engine: ProductHalideEngine,
@@ -162,6 +177,9 @@ fn params_from_adjustments(adjustments: *const PmAdjustments) -> AdjustParams {
     params.lt_dehaze = adj.lt_dehaze;
     params.lt_vibrance = adj.lt_vibrance;
     params.lt_saturation = adj.lt_saturation;
+    params.lt_adjustment_bank = adj.lt_adjustment_bank;
+    params.lt_hsl_bank = adj.lt_hsl_bank;
+    params.lt_curve_active = adj.lt_curve_active;
     params.skin_smooth = adj.skin_smooth;
     params.blemish = adj.blemish;
     params.keep_texture = adj.keep_texture;
@@ -204,6 +222,22 @@ macro_rules! engine_mut {
 /// handle and must release it with `pm_engine_free`.
 #[no_mangle]
 pub unsafe extern "C" fn pm_engine_create(worker_dir: *const c_char) -> *mut PmEngine {
+    if let Some(worker) = std::env::var_os("PM_HALIDE_WORKER") {
+        let worker = PathBuf::from(worker);
+        return match ProductHalideEngine::spawn(&worker) {
+            Ok(engine) => Box::into_raw(Box::new(EngineBox {
+                engine,
+                last_error: None,
+            })) as *mut PmEngine,
+            Err(error) => {
+                eprintln!(
+                    "[pm-engine] configured worker {} failed: {error:#}",
+                    worker.display()
+                );
+                std::ptr::null_mut()
+            }
+        };
+    }
     let dir = if worker_dir.is_null() {
         std::env::current_exe()
             .ok()
@@ -388,6 +422,26 @@ pub unsafe extern "C" fn pm_engine_load_source(
     }
 }
 
+/// Restart an unavailable worker and replay the active source and sidecars.
+/// Returns 0 on success.
+///
+/// # Safety
+/// `handle` must be a live engine.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_retry_renderer(handle: *mut PmEngine) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    match boxed.engine.explicit_retry_renderer() {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
 /// Upload tone-curve control points for one channel (0=master, 1=R, 2=G,
 /// 3=B). `xy` holds `pairs` interleaved (x, y) floats in 0..1. Fewer than 2
 /// points resets the channel to linear. Returns 0 on success.
@@ -405,13 +459,95 @@ pub unsafe extern "C" fn pm_engine_set_curve_points(
         return -1;
     }
     let boxed = engine_mut!(handle);
-    let flat = if pairs > 0 {
-        std::slice::from_raw_parts(xy, pairs * 2)
+    let Some(value_count) = pairs.checked_mul(2) else {
+        return -1;
+    };
+    let flat = if value_count > 0 {
+        std::slice::from_raw_parts(xy, value_count)
     } else {
         &[]
     };
     let points: Vec<(f32, f32)> = flat.chunks_exact(2).map(|p| (p[0], p[1])).collect();
     match boxed.engine.set_curve_points(channel, &points) {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
+/// Upload one local canonical record's curve (record 0..97, channel 0=master,
+/// 1..3=RGB). The LUT remains fixed-size in the worker sidecar.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_set_local_curve_points(
+    handle: *mut PmEngine,
+    record: u8,
+    channel: u8,
+    xy: *const f32,
+    pairs: usize,
+) -> i32 {
+    if handle.is_null()
+        || record as usize >= crate::LOCAL_ADJUSTMENT_RECORDS
+        || channel >= 4
+        || (xy.is_null() && pairs > 0)
+    {
+        return -1;
+    }
+    let Some(value_count) = pairs.checked_mul(2) else {
+        return -1;
+    };
+    let flat = if value_count == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(xy, value_count)
+    };
+    let points = flat
+        .chunks_exact(2)
+        .map(|point| (point[0], point[1]))
+        .collect::<Vec<_>>();
+    let boxed = engine_mut!(handle);
+    match boxed
+        .engine
+        .set_local_curve_points(record, channel, &points)
+    {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
+/// Upload a custom U8 source-resolution mask bank with at most eight channels.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_set_custom_mask_bank(
+    handle: *mut PmEngine,
+    width: u32,
+    height: u32,
+    channels: u16,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    if handle.is_null() || data.is_null() || channels == 0 || channels as usize > 8 {
+        return -1;
+    }
+    let Some(expected) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(channels as usize))
+    else {
+        return -1;
+    };
+    if len != expected {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    match boxed.engine.set_custom_mask_bank(
+        width,
+        height,
+        channels,
+        std::slice::from_raw_parts(data, len),
+    ) {
         Ok(()) => 0,
         Err(error) => {
             store_error(boxed, error);
@@ -570,6 +706,88 @@ pub unsafe extern "C" fn pm_engine_set_local_mask_bank(
     }
 }
 
+/// Upload cached ModelScope repair ROIs. Large source ROIs are split into the
+/// existing bounded 1024px inpaint-atlas patches.
+///
+/// # Safety
+/// `rects` contains count x [x,y,width,height]; `rgba` concatenates each RGBA8 patch.
+#[no_mangle]
+pub unsafe extern "C" fn pm_engine_set_retouch_patches(
+    handle: *mut PmEngine,
+    count: u32,
+    rects: *const u32,
+    rects_len: usize,
+    rgba: *const u8,
+    rgba_len: usize,
+) -> i32 {
+    if handle.is_null() || count > 4 || rects_len != count as usize * 4 {
+        return -1;
+    }
+    let boxed = engine_mut!(handle);
+    if count == 0 {
+        return match boxed.engine.set_inpaint_patches(&[]) {
+            Ok(()) => 0,
+            Err(error) => {
+                store_error(boxed, error);
+                -1
+            }
+        };
+    }
+    if rects.is_null() || rgba.is_null() {
+        return -1;
+    }
+    let rects = std::slice::from_raw_parts(rects, rects_len);
+    let rgba = std::slice::from_raw_parts(rgba, rgba_len);
+    let mut offset = 0usize;
+    let mut tile_rects = Vec::new();
+    let mut tile_data = Vec::<Vec<u8>>::new();
+    for patch in 0..count as usize {
+        let rect = &rects[patch * 4..patch * 4 + 4];
+        let [x0, y0, width, height] = [rect[0], rect[1], rect[2], rect[3]];
+        let Some(length) = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4))
+        else {
+            return -1;
+        };
+        let Some(source) = rgba.get(offset..offset + length) else {
+            return -1;
+        };
+        offset += length;
+        for top in (0..height).step_by(1024) {
+            for left in (0..width).step_by(1024) {
+                let tile_width = (width - left).min(1024);
+                let tile_height = (height - top).min(1024);
+                let mut tile = vec![0u8; tile_width as usize * tile_height as usize * 4];
+                for row in 0..tile_height as usize {
+                    let source_start = ((top as usize + row) * width as usize + left as usize) * 4;
+                    let target_start = row * tile_width as usize * 4;
+                    tile[target_start..target_start + tile_width as usize * 4].copy_from_slice(
+                        &source[source_start..source_start + tile_width as usize * 4],
+                    );
+                }
+                tile_rects.push([x0 + left, y0 + top, tile_width, tile_height]);
+                tile_data.push(tile);
+            }
+        }
+    }
+    if offset != rgba_len || tile_rects.len() > 16 {
+        return -1;
+    }
+    let patches = tile_rects
+        .iter()
+        .zip(&tile_data)
+        .map(|(rect, data)| (*rect, data.as_slice()))
+        .collect::<Vec<_>>();
+    match boxed.engine.set_inpaint_patches(&patches) {
+        Ok(()) => 0,
+        Err(error) => {
+            store_error(boxed, error);
+            -1
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn pm_engine_set_geometry_anchors(
     handle: *mut PmEngine,
@@ -665,6 +883,31 @@ mod tests {
     #[test]
     fn native_adjustments_preserve_extended_controls() {
         let mut native: PmAdjustments = unsafe { std::mem::zeroed() };
+        assert_eq!(
+            std::mem::size_of_val(&native.lt_adjustment_bank),
+            crate::LOCAL_ADJUSTMENT_BANK_LEN * std::mem::size_of::<f32>()
+        );
+        assert_eq!(
+            std::mem::size_of_val(&native.lt_hsl_bank),
+            crate::LOCAL_HSL_BANK_LEN * std::mem::size_of::<f32>()
+        );
+        assert_eq!(
+            std::mem::size_of_val(&native.lt_curve_active),
+            crate::LOCAL_CURVE_ACTIVE_LEN
+        );
+        assert_eq!(std::mem::size_of::<PmAdjustments>(), crate::PM_ADJUSTMENTS_SIZE);
+        assert_eq!(
+            std::mem::offset_of!(PmAdjustments, lt_adjustment_bank),
+            crate::PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET
+        );
+        assert_eq!(
+            std::mem::offset_of!(PmAdjustments, lt_hsl_bank),
+            crate::PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET
+        );
+        assert_eq!(
+            std::mem::offset_of!(PmAdjustments, lt_curve_active),
+            crate::PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET
+        );
         native.hsl[0] = 12.0;
         native.hsl[11] = -34.0;
         native.hsl[23] = 56.0;

@@ -66,19 +66,28 @@ pub struct ProductHalideEngine {
     source: Mutex<Option<ActiveSource>>,
     pending_source: Mutex<Option<PendingSource>>,
     curves: Mutex<CurveState>,
-    face_mask: Mutex<Option<(u32, u32, Vec<u8>)>>,
-    local_mask: Mutex<Option<(u32, u32, u16, Vec<u8>)>>,
+    local_curves: Mutex<[CurveState; crate::LOCAL_ADJUSTMENT_RECORDS]>,
+    local_hsl: Mutex<Option<[f32; crate::LOCAL_HSL_BANK_LEN]>>,
+    face_mask: Mutex<Option<(u32, u32)>>,
+    local_mask: Mutex<Option<(u32, u32, u16)>>,
+    custom_mask: Mutex<Option<(u32, u32, u16)>>,
     geometry: Mutex<Option<(u32, Vec<u8>)>>,
     inpaint: Mutex<Option<(u64, Vec<u8>, MappingDescriptor)>>,
     next_source_id: AtomicU64,
     next_generation: AtomicU64,
     next_params_revision: AtomicU64,
     next_curve_revision: AtomicU64,
+    next_local_curve_revision: AtomicU64,
+    next_local_hsl_revision: AtomicU64,
+    next_custom_revision: AtomicU64,
     next_face_revision: AtomicU64,
     next_local_revision: AtomicU64,
     next_geometry_revision: AtomicU64,
     next_inpaint_revision: AtomicU64,
     accepted_curve_revision: AtomicU64,
+    accepted_local_curve_revision: AtomicU64,
+    accepted_local_hsl_revision: AtomicU64,
+    accepted_custom_revision: AtomicU64,
     accepted_face_revision: AtomicU64,
     accepted_local_revision: AtomicU64,
     accepted_geometry_revision: AtomicU64,
@@ -116,19 +125,28 @@ impl ProductHalideEngine {
             source: Mutex::new(None),
             pending_source: Mutex::new(None),
             curves: Mutex::new(CurveState::default()),
+            local_curves: Mutex::new(std::array::from_fn(|_| CurveState::default())),
+            local_hsl: Mutex::new(None),
             face_mask: Mutex::new(None),
             local_mask: Mutex::new(None),
+            custom_mask: Mutex::new(None),
             geometry: Mutex::new(None),
             inpaint: Mutex::new(None),
             next_source_id: AtomicU64::new(1),
             next_generation: AtomicU64::new(1),
             next_params_revision: AtomicU64::new(1),
             next_curve_revision: AtomicU64::new(1),
+            next_local_curve_revision: AtomicU64::new(1),
+            next_local_hsl_revision: AtomicU64::new(1),
+            next_custom_revision: AtomicU64::new(1),
             next_face_revision: AtomicU64::new(1),
             next_local_revision: AtomicU64::new(1),
             next_geometry_revision: AtomicU64::new(1),
             next_inpaint_revision: AtomicU64::new(1),
             accepted_curve_revision: AtomicU64::new(0),
+            accepted_local_curve_revision: AtomicU64::new(0),
+            accepted_local_hsl_revision: AtomicU64::new(0),
+            accepted_custom_revision: AtomicU64::new(0),
             accepted_face_revision: AtomicU64::new(0),
             accepted_local_revision: AtomicU64::new(0),
             accepted_geometry_revision: AtomicU64::new(0),
@@ -252,18 +270,38 @@ impl ProductHalideEngine {
         self.next_source_id.store(next_source_id, Ordering::Relaxed);
         *self.source.lock().expect("product halide source lock") = Some(source);
         *self.curves.lock().expect("product halide curve lock") = CurveState::default();
+        *self
+            .local_curves
+            .lock()
+            .expect("product halide local curve lock") =
+            std::array::from_fn(|_| CurveState::default());
+        *self
+            .local_hsl
+            .lock()
+            .expect("product halide local HSL lock") = None;
         *self.face_mask.lock().expect("product halide face lock") = None;
         *self.local_mask.lock().expect("product halide local lock") = None;
+        *self
+            .custom_mask
+            .lock()
+            .expect("product halide custom mask lock") = None;
         *self.geometry.lock().expect("product halide geometry lock") = None;
         *self.inpaint.lock().expect("product halide inpaint lock") = None;
         self.next_generation.store(2, Ordering::Relaxed);
         self.next_params_revision.store(2, Ordering::Relaxed);
         self.next_curve_revision.store(1, Ordering::Relaxed);
+        self.next_local_curve_revision.store(1, Ordering::Relaxed);
+        self.next_local_hsl_revision.store(1, Ordering::Relaxed);
+        self.next_custom_revision.store(1, Ordering::Relaxed);
         self.next_face_revision.store(1, Ordering::Relaxed);
         self.next_local_revision.store(1, Ordering::Relaxed);
         self.next_geometry_revision.store(1, Ordering::Relaxed);
         self.next_inpaint_revision.store(1, Ordering::Relaxed);
         self.accepted_curve_revision.store(0, Ordering::Relaxed);
+        self.accepted_local_curve_revision
+            .store(0, Ordering::Relaxed);
+        self.accepted_local_hsl_revision.store(0, Ordering::Relaxed);
+        self.accepted_custom_revision.store(0, Ordering::Relaxed);
         self.accepted_face_revision.store(0, Ordering::Relaxed);
         self.accepted_local_revision.store(0, Ordering::Relaxed);
         self.accepted_geometry_revision.store(0, Ordering::Relaxed);
@@ -499,6 +537,86 @@ impl ProductHalideEngine {
         Ok(())
     }
 
+    pub fn set_local_curve_points(
+        &self,
+        record: u8,
+        channel: u8,
+        points: &[(f32, f32)],
+    ) -> Result<()> {
+        if record as usize >= crate::LOCAL_ADJUSTMENT_RECORDS || channel >= 4 {
+            bail!("local curve record or channel is outside its bounded contract");
+        }
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let mut bank = self
+            .local_curves
+            .lock()
+            .expect("product local curve lock")
+            .clone();
+        bank[record as usize].channels[channel as usize] = normalized_curve_points(points);
+        let revision = self.publish_local_curve_sidecar(&bank)?;
+        *self.local_curves.lock().expect("product local curve lock") = bank;
+        self.accepted_local_curve_revision
+            .store(revision, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn set_custom_mask_bank(
+        &self,
+        width: u32,
+        height: u32,
+        channels: u16,
+        data: &[u8],
+    ) -> Result<()> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        anyhow::ensure!(
+            (1..=8).contains(&channels),
+            "custom mask channels must be 1..8"
+        );
+        let expected = usize::try_from(u64::from(width) * u64::from(height) * u64::from(channels))?;
+        anyhow::ensure!(
+            width > 0 && height > 0 && data.len() == expected,
+            "custom mask bank does not match its extent"
+        );
+        let revision = self.next_custom_revision.fetch_add(1, Ordering::Relaxed);
+        let descriptor = MappingDescriptor::tight(
+            MappingRole::Sidecar,
+            ElementType::U8,
+            width,
+            height,
+            channels,
+            source.source_id,
+            revision,
+        )?;
+        let mapping = SealedMemfd::create("pm-product-custom-mask", descriptor, data)?;
+        self.engine
+            .load_sidecar(SidecarKind::CustomMask, mapping, source.source_revision)?;
+        *self.custom_mask.lock().expect("product custom mask lock") =
+            Some((width, height, channels));
+        self.accepted_custom_revision
+            .store(revision, Ordering::Release);
+        Ok(())
+    }
+
     pub fn set_face_mask_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
         let _transition = self
             .source_transition
@@ -531,8 +649,7 @@ impl ProductHalideEngine {
         let mapping = SealedMemfd::create("pm-product-face-mask", descriptor, rgba)?;
         self.engine
             .load_sidecar(SidecarKind::FaceMask, mapping, source.source_revision)?;
-        *self.face_mask.lock().expect("product halide face lock") =
-            Some((width, height, rgba.to_vec()));
+        *self.face_mask.lock().expect("product halide face lock") = Some((width, height));
         self.accepted_face_revision
             .store(revision, Ordering::Release);
         Ok(())
@@ -625,7 +742,9 @@ impl ProductHalideEngine {
             .clone()
             .context("no Halide source loaded")?;
         let expected = usize::try_from(u64::from(width) * u64::from(height) * u64::from(channels))?;
-        if !matches!(channels, 1 | 20) || mask.len() != expected {
+        if channels != 1 && channels != 20 && channels != 48 && channels != 68
+            || mask.len() != expected
+        {
             bail!("local mask bank layout does not match its extent");
         }
         let revision = self.next_local_revision.fetch_add(1, Ordering::Relaxed);
@@ -642,7 +761,7 @@ impl ProductHalideEngine {
         self.engine
             .load_sidecar(SidecarKind::LocalTone, mapping, source.source_revision)?;
         *self.local_mask.lock().expect("product halide local lock") =
-            Some((width, height, channels, mask.to_vec()));
+            Some((width, height, channels));
         self.accepted_local_revision
             .store(revision, Ordering::Release);
         Ok(())
@@ -709,6 +828,7 @@ impl ProductHalideEngine {
         }
         let extent = RenderExtent::preview(out_w, out_h)
             .context("requested preview extent exceeds product envelope")?;
+        self.ensure_local_hsl_sidecar(params)?;
         let snapshot = self.next_snapshot(&source)?;
         let sidecars = self.current_sidecars(&source, &snapshot)?;
         let parameters = HalideParameterSnapshot::new(snapshot.params_revision, *params, sidecars)?;
@@ -771,6 +891,7 @@ impl ProductHalideEngine {
         // One parameter block identity for the whole export. Each tile advances only
         // generation so equal-revision content stays byte-identical.
         let params_revision = self.next_params_revision.fetch_add(1, Ordering::Relaxed);
+        self.ensure_local_hsl_sidecar(params)?;
         let base_snapshot = self.snapshot_template(&source, params_revision, 0)?;
         let sidecars = self.current_sidecars(&source, &base_snapshot)?;
         let parameters = HalideParameterSnapshot::new(params_revision, *params, sidecars)?;
@@ -865,6 +986,90 @@ impl ProductHalideEngine {
         })
     }
 
+    fn publish_local_curve_sidecar(
+        &self,
+        curves: &[CurveState; crate::LOCAL_ADJUSTMENT_RECORDS],
+    ) -> Result<u64> {
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        let mut values = Vec::with_capacity(crate::LOCAL_CURVE_FLOATS);
+        for curve in curves {
+            values.extend(curve_lut(curve, crate::LOCAL_CURVE_SAMPLES));
+        }
+        let bytes = values
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let revision = self
+            .next_local_curve_revision
+            .fetch_add(1, Ordering::Relaxed);
+        let descriptor = MappingDescriptor::tight(
+            MappingRole::Sidecar,
+            ElementType::F32,
+            crate::LOCAL_CURVE_SAMPLES as u32,
+            crate::LOCAL_ADJUSTMENT_RECORDS as u32,
+            4,
+            source.source_id,
+            revision,
+        )?;
+        let mapping = SealedMemfd::create("pm-product-local-curve", descriptor, &bytes)?;
+        self.engine
+            .load_sidecar(SidecarKind::LocalCurve, mapping, source.source_revision)?;
+        Ok(revision)
+    }
+
+    fn ensure_local_hsl_sidecar(&self, params: &AdjustParams) -> Result<()> {
+        let mut current = self.local_hsl.lock().expect("product local HSL lock");
+        let unchanged = current.as_ref().is_some_and(|old| {
+            old.iter()
+                .zip(params.lt_hsl_bank.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        });
+        if unchanged {
+            return Ok(());
+        }
+        if current.is_none()
+            && params
+                .lt_hsl_bank
+                .iter()
+                .all(|value| value.abs() <= f32::EPSILON)
+        {
+            *current = Some(params.lt_hsl_bank);
+            return Ok(());
+        }
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        let bytes = params
+            .lt_hsl_bank
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let revision = self.next_local_hsl_revision.fetch_add(1, Ordering::Relaxed);
+        let descriptor = MappingDescriptor::tight(
+            MappingRole::Sidecar,
+            ElementType::F32,
+            24,
+            crate::LOCAL_ADJUSTMENT_RECORDS as u32,
+            1,
+            source.source_id,
+            revision,
+        )?;
+        let mapping = SealedMemfd::create("pm-product-local-hsl", descriptor, &bytes)?;
+        self.engine
+            .load_sidecar(SidecarKind::LocalHsl, mapping, source.source_revision)?;
+        *current = Some(params.lt_hsl_bank);
+        self.accepted_local_hsl_revision
+            .store(revision, Ordering::Release);
+        Ok(())
+    }
     fn publish_curve_sidecar(&self, curves: &CurveState) -> Result<u64> {
         let source = self
             .source
@@ -934,12 +1139,57 @@ impl ProductHalideEngine {
                 )?,
             ));
         }
+        let local_curve_revision = self.accepted_local_curve_revision.load(Ordering::Acquire);
+        if local_curve_revision != 0 {
+            sidecars.push((
+                SidecarKind::LocalCurve,
+                MappingDescriptor::tight(
+                    MappingRole::Sidecar,
+                    ElementType::F32,
+                    crate::LOCAL_CURVE_SAMPLES as u32,
+                    crate::LOCAL_ADJUSTMENT_RECORDS as u32,
+                    4,
+                    source.source_id,
+                    local_curve_revision,
+                )?,
+            ));
+        }
+        let local_hsl_revision = self.accepted_local_hsl_revision.load(Ordering::Acquire);
+        if local_hsl_revision != 0 {
+            sidecars.push((
+                SidecarKind::LocalHsl,
+                MappingDescriptor::tight(
+                    MappingRole::Sidecar,
+                    ElementType::F32,
+                    24,
+                    crate::LOCAL_ADJUSTMENT_RECORDS as u32,
+                    1,
+                    source.source_id,
+                    local_hsl_revision,
+                )?,
+            ));
+        }
+        let custom_revision = self.accepted_custom_revision.load(Ordering::Acquire);
+        if custom_revision != 0 {
+            if let Some((width, height, channels)) =
+                *self.custom_mask.lock().expect("product custom mask lock")
+            {
+                sidecars.push((
+                    SidecarKind::CustomMask,
+                    MappingDescriptor::tight(
+                        MappingRole::Sidecar,
+                        ElementType::U8,
+                        width,
+                        height,
+                        channels,
+                        source.source_id,
+                        custom_revision,
+                    )?,
+                ));
+            }
+        }
         if snapshot.sidecars.face_mask != 0 {
-            if let Some((width, height, _)) = self
-                .face_mask
-                .lock()
-                .expect("product halide face lock")
-                .clone()
+            if let Some((width, height)) = *self.face_mask.lock().expect("product halide face lock")
             {
                 sidecars.push((
                     SidecarKind::FaceMask,
@@ -956,11 +1206,8 @@ impl ProductHalideEngine {
             }
         }
         if snapshot.sidecars.local_tone != 0 {
-            if let Some((width, height, channels, _)) = self
-                .local_mask
-                .lock()
-                .expect("product halide local lock")
-                .clone()
+            if let Some((width, height, channels)) =
+                *self.local_mask.lock().expect("product halide local lock")
             {
                 sidecars.push((
                     SidecarKind::LocalTone,
@@ -1001,12 +1248,21 @@ impl ProductHalideEngine {
         params_revision: u64,
         generation: u64,
     ) -> Result<RevisionSnapshot> {
-        let curve_revision = self.accepted_curve_revision.load(Ordering::Acquire);
+        let local_curve_revision = self.accepted_local_curve_revision.load(Ordering::Acquire);
+        let local_hsl_revision = self.accepted_local_hsl_revision.load(Ordering::Acquire);
+        let global_curve_revision = self.accepted_curve_revision.load(Ordering::Acquire);
+        let curve_revision = global_curve_revision
+            .max(local_curve_revision)
+            .max(local_hsl_revision);
         let face_revision = self.accepted_face_revision.load(Ordering::Acquire);
         let local_revision = self.accepted_local_revision.load(Ordering::Acquire);
         let geometry_revision = self.accepted_geometry_revision.load(Ordering::Acquire);
         let inpaint_revision = self.accepted_inpaint_revision.load(Ordering::Acquire);
-        let ai_revision = face_revision.max(local_revision).max(inpaint_revision);
+        let custom_revision = self.accepted_custom_revision.load(Ordering::Acquire);
+        let ai_revision = face_revision
+            .max(local_revision)
+            .max(custom_revision)
+            .max(inpaint_revision);
         Ok(RevisionSnapshot {
             source_id: source.source_id,
             source_revision: source.source_revision,
@@ -1018,7 +1274,10 @@ impl ProductHalideEngine {
                 geometry: geometry_revision,
                 face_mask: face_revision,
                 local_tone: local_revision,
-                curve: curve_revision,
+                local_curve: local_curve_revision,
+                local_hsl: local_hsl_revision,
+                custom_mask: custom_revision,
+                curve: global_curve_revision,
                 inpaint: inpaint_revision,
                 ..SidecarRevisions::default()
             },
@@ -1138,10 +1397,19 @@ fn natural_cubic_eval(points: &[(f32, f32)], x: f32) -> f32 {
         + (t3 - t2) * h * m[i + 1]
 }
 
+fn normalized_curve_points(points: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut pts = points.to_vec();
+    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if pts.len() < 2 {
+        vec![(0.0, 0.0), (1.0, 1.0)]
+    } else {
+        pts
+    }
+}
 fn curve_lut(curves: &CurveState, samples: usize) -> Vec<f32> {
     let mut values = Vec::with_capacity(samples * 4);
     for sample in 0..samples {
-        let x = sample as f32 / (samples - 1).max(1) as f32;
+        let x = sample as f32 / (samples.saturating_sub(1).max(1)) as f32;
         for channel in 0..4 {
             values.push(natural_cubic_eval(&curves.channels[channel], x).clamp(0.0, 1.0));
         }

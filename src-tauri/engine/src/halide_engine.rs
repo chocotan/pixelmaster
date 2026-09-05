@@ -152,12 +152,14 @@ impl HalideEngine {
                 SourceEncoding::LinearSrgb => SourceMetadata {
                     as_shot_kelvin: Some(6_500.0),
                     as_shot_tint: Some(0.0),
+                    exposure_bias: Some(decoded.exif.exposure_bias),
                 },
                 SourceEncoding::GammaSrgb => SourceMetadata::default(),
             },
             |white_balance| SourceMetadata {
                 as_shot_kelvin: Some(white_balance.kelvin),
                 as_shot_tint: Some(white_balance.tint),
+                exposure_bias: Some(decoded.exif.exposure_bias),
             },
         );
         self.load_source_with_contract(mapping, snapshot, decoded.encoding, metadata)
@@ -402,6 +404,23 @@ impl HalideEngine {
                 0.0
             },
         );
+        if source.encoding == SourceEncoding::LinearSrgb {
+            // darktable exposure.c: +0.7 EV default, minus the EXIF
+            // ExposureBiasValue when compensating (the default).
+            let bias = source
+                .metadata
+                .exposure_bias
+                .unwrap_or(0.0)
+                .clamp(-5.0, 5.0);
+            // darktable exposure.c: white = 2^(-exposure), scale =
+            // 1/(white - black), out = (in - black) * scale; defaults are
+            // exposure = +0.7 EV - ExposureBiasValue, black = -0.000244140625.
+            let exposure = 0.7f32 - bias;
+            block.set(
+                pm_render_contract::render_parameter_index::RAW_DEFAULT_GAIN,
+                (-exposure).exp2(),
+            );
+        }
         Ok(block)
     }
 

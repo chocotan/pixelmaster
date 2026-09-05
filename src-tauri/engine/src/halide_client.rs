@@ -17,7 +17,9 @@ use std::time::{Duration, Instant};
 const CHILD_PROTOCOL_FD: i32 = 3;
 const STARTUP_DEADLINE: Duration = Duration::from_secs(2);
 const CACHE_DEADLINE: Duration = Duration::from_secs(2);
+const LARGE_SIDECAR_DEADLINE: Duration = Duration::from_secs(30);
 const PREVIEW_DEADLINE: Duration = Duration::from_millis(250);
+const ADJUSTED_PREVIEW_DEADLINE: Duration = Duration::from_secs(30);
 const EXPORT_TILE_DEADLINE: Duration = Duration::from_secs(5);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 const FORCE_REAP_GRACE: Duration = Duration::from_millis(500);
@@ -406,7 +408,12 @@ impl HalideClient {
             source_revision,
             descriptor,
         };
-        let deadline = Instant::now() + CACHE_DEADLINE;
+        let timeout = if kind == SidecarKind::LocalTone && descriptor.byte_len > 250_000_000 {
+            LARGE_SIDECAR_DEADLINE
+        } else {
+            CACHE_DEADLINE
+        };
+        let deadline = Instant::now() + timeout;
         match self.expect_ack_once(
             &sidecar_message,
             &[mapping.as_fd()],
@@ -720,7 +727,7 @@ impl HalideClient {
             snapshot,
             RenderRegion::preview(extent),
             RenderPurpose::Preview,
-            PREVIEW_DEADLINE,
+            ADJUSTED_PREVIEW_DEADLINE,
             "warmed adjusted preview",
             Some(parameters),
         )
@@ -1284,7 +1291,11 @@ fn spawn_transport(worker_path: &Path) -> Result<(ProtocolSocket, Child)> {
         .arg(CHILD_PROTOCOL_FD.to_string())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(if std::env::var_os("PM_HALIDE_WORKER_LOG").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
         .process_group(0);
     unsafe {
         command.pre_exec(move || {

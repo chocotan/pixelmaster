@@ -4,9 +4,22 @@
 use std::env;
 use std::path::PathBuf;
 
+fn generate_c_api_header(manifest_dir: &PathBuf) {
+    let header = manifest_dir.join("../../qt/include/pm_engine.h");
+    cbindgen::generate(manifest_dir)
+        .expect("cbindgen failed for pm-engine C API")
+        .write_to_file(header);
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=wrapper.h");
+    println!("cargo:rerun-if-changed=src/capi.rs");
+    println!("cargo:rerun-if-changed=src/lib.rs");
+    println!("cargo:rerun-if-changed=cbindgen.toml");
     println!("cargo:rustc-link-lib=raw");
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    generate_c_api_header(&manifest_dir);
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     bindgen::Builder::default()

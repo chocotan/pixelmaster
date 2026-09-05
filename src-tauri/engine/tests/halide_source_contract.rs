@@ -15,12 +15,14 @@ fn source_metadata_is_transport_only_and_bounded() {
     assert!(SourceMetadata {
         as_shot_kelvin: Some(6500.0),
         as_shot_tint: Some(0.0),
+        ..SourceMetadata::default()
     }
     .validate()
     .is_ok());
     assert!(SourceMetadata {
         as_shot_kelvin: Some(f32::INFINITY),
         as_shot_tint: Some(0.0),
+        ..SourceMetadata::default()
     }
     .validate()
     .is_err());

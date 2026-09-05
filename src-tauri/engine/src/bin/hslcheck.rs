@@ -44,7 +44,9 @@ fn main() -> Result<()> {
     let lightness = engine.render_rgba(out_w, out_h, &maxed)?;
     save_png(&lightness, &out.join("orange-lightness-100.png"))?;
 
-    println!("wrote {} and {} ({out_w}x{out_h})",
-             "neutral.png", "orange-lightness-100.png");
+    println!(
+        "wrote {} and {} ({out_w}x{out_h})",
+        "neutral.png", "orange-lightness-100.png"
+    );
     Ok(())
 }

@@ -21,8 +21,9 @@ pub use protocol::{
     render_parameter_index, ErrorCode, Message, Packet, ProtocolSocket, RenderParameterBlock,
     RenderPurpose, RevisionDomain, RevisionSnapshot, SidecarDescriptorError, SidecarKind,
     SidecarRevisions, SourceRgbStatistics, SourceRgbStatisticsRegion, WireWorkerState,
-    AOT_PIPELINE_REVISION, MAX_PROTOCOL_FDS, MAX_PROTOCOL_PAYLOAD, RENDER_PARAMETER_FLOATS,
-    RENDER_SCHEMA_REVISION,
+    AOT_PIPELINE_REVISION, CUSTOM_MASK_SLOTS, LOCAL_ADJUSTMENT_MASKS, LOCAL_ADJUSTMENT_RECORDS,
+    LOCAL_ADJUSTMENT_SEMANTICS, LOCAL_CURVE_FLOATS, LOCAL_CURVE_SAMPLES, LOCAL_HSL_FLOATS,
+    MAX_PROTOCOL_FDS, MAX_PROTOCOL_PAYLOAD, RENDER_PARAMETER_FLOATS, RENDER_SCHEMA_REVISION,
 };
 
 pub use source::{SourceEncoding, SourceMetadata};
@@ -36,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-pub const CONTRACT_VERSION: u32 = 5;
+pub const CONTRACT_VERSION: u32 = 6;
 pub const MAX_SOURCE_PIXELS: u64 = 100_000_000;
 pub const MAX_SOURCE_DIMENSION: u32 = 16_384;
 pub const MAX_PREVIEW_WIDTH: u32 = 4_096;
@@ -47,7 +48,44 @@ pub const MAX_WARP_ANCHORS: u32 = 512;
 pub const MAX_CURVE_SAMPLES: u32 = 4_096;
 pub const MAX_COLOR_EDITOR_SELECTIONS: u32 = 4;
 pub const MAX_INPAINT_ATLAS: u32 = 2_048;
-pub const MAX_RENDER_SIDECARS: usize = 8;
+pub const MAX_RENDER_SIDECARS: usize = 11;
+
+pub const LOCAL_ADJUSTMENT_VALUE_COUNT: usize = 12;
+pub const LOCAL_ADJUSTMENT_AI_RECORDS: usize = LOCAL_ADJUSTMENT_MASKS * LOCAL_ADJUSTMENT_SEMANTICS;
+
+/// Stable mapping shared by parameter packing and coverage evaluation.
+pub const fn local_adjustment_address(record: usize) -> Option<(u8, u8)> {
+    if record < LOCAL_ADJUSTMENT_AI_RECORDS {
+        Some((
+            (record / LOCAL_ADJUSTMENT_SEMANTICS + 1) as u8,
+            (record % LOCAL_ADJUSTMENT_SEMANTICS) as u8,
+        ))
+    } else if record < LOCAL_ADJUSTMENT_RECORDS {
+        Some(((record - LOCAL_ADJUSTMENT_AI_RECORDS + 7) as u8, 0))
+    } else {
+        None
+    }
+}
+
+pub const fn local_adjustment_record(mask: u8, semantic: u8) -> Option<usize> {
+    if ((mask == 1 || (mask >= 3 && mask <= 6)) && semantic < LOCAL_ADJUSTMENT_SEMANTICS as u8)
+        || (mask == 2 && semantic == 0)
+    {
+        Some((mask as usize - 1) * LOCAL_ADJUSTMENT_SEMANTICS + semantic as usize)
+    } else if mask >= 7 && mask <= 14 && semantic == 0 {
+        Some(LOCAL_ADJUSTMENT_AI_RECORDS + mask as usize - 7)
+    } else {
+        None
+    }
+}
+
+pub const fn local_adjustment_key(mask: u8, semantic: u8) -> Option<u16> {
+    if local_adjustment_record(mask, semantic).is_some() {
+        Some(mask as u16 * 32 + semantic as u16)
+    } else {
+        None
+    }
+}
 pub const U1_EXTENTS: [RenderExtent; 4] = [
     RenderExtent::unchecked(512, 768),
     RenderExtent::unchecked(4_096, 2_731),

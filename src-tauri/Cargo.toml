@@ -1,40 +1,6 @@
-[package]
-name = "pixelmaster"
-version = "0.1.0"
-edition = "2021"
-build = "build.rs"
-
 [workspace]
 members = ["engine", "pm-ai", "pm-domain", "pm-render-contract", "pm-halide-worker"]
-
-[lib]
-name = "pixelmaster_lib"
-path = "src/lib.rs"
-
-[build-dependencies]
-tauri-build = { version = "2", features = [] }
-
-[dependencies]
-tauri = { version = "2", features = [] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros"] }
-pm-engine = { path = "engine" }
-pm-ai = { path = "pm-ai" }
-pm-domain = { path = "pm-domain" }
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-half = "2"
-tauri-plugin-dialog = "2"
-anyhow = "1"
-sha2 = "0.10"
-zstd = "0.13"
-tempfile = "3"
-
-# 生产构建必须启用 custom-protocol（pnpm tauri build 会自动打开；
-# 直接 cargo build 时需手动加 --features custom-protocol），
-# 否则 release 二进制仍走 devUrl，无 vite 时窗口黑屏。
-[features]
-custom-protocol = ["tauri/custom-protocol"]
+resolver = "2"
 
 # 开发迭代优先编译速度（单机 16 核并行），发布时再换回 lto=true + codegen-units=1
 [profile.release]

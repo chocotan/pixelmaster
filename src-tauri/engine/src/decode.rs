@@ -43,6 +43,10 @@ pub struct ExifInfo {
     pub aperture: String,
     pub shutter: String,
     pub focal: String,
+    /// EXIF ExposureBiasValue (EV); darktable compensates this by default
+    /// (compensate_exposure_bias). 0 when absent or not a RAW.
+    #[serde(default)]
+    pub exposure_bias: f32,
 }
 
 pub struct DecodedImage {
@@ -169,6 +173,16 @@ fn read_exif(path: &Path) -> ExifInfo {
             .map(|f| f.display_value().with_unit(&exif).to_string())
             .unwrap_or_default()
     };
+    let bias = match exif
+        .get_field(exif::Tag::ExposureBiasValue, exif::In::PRIMARY)
+        .map(|field| &field.value)
+    {
+        Some(exif::Value::SRational(values)) => values
+            .first()
+            .map(|value| value.to_f64() as f32)
+            .unwrap_or(0.0),
+        _ => 0.0,
+    };
     ExifInfo {
         camera: get(exif::Tag::Model),
         lens: get(exif::Tag::LensModel),
@@ -176,6 +190,7 @@ fn read_exif(path: &Path) -> ExifInfo {
         aperture: get(exif::Tag::FNumber),
         shutter: get(exif::Tag::ExposureTime),
         focal: get(exif::Tag::FocalLength),
+        exposure_bias: bias,
     }
 }
 
@@ -213,6 +228,7 @@ fn decode_raw(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
             } else {
                 exif.camera
             },
+            exposure_bias: exif.exposure_bias,
             ..exif
         },
     })

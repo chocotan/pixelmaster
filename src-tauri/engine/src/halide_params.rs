@@ -1,4 +1,4 @@
-use crate::AdjustParams;
+use crate::{AdjustParams, LOCAL_ADJUSTMENT_RECORDS};
 use anyhow::{bail, Context, Result};
 use pm_render_contract::{
     MappingDescriptor, RenderParameterBlock, SidecarKind, SidecarRevisions, MAX_RENDER_SIDECARS,
@@ -6,7 +6,7 @@ use pm_render_contract::{
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 10;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 12;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HalideSidecarDescriptor {
@@ -31,6 +31,12 @@ impl HalideParameterSnapshot {
             bail!("Halide parameter revision must be non-zero");
         }
         validate_finite_params(&params)?;
+        if local_record_count(&params) > indices::LOCAL_ADJUSTMENT_MAX_RECORDS {
+            bail!(
+                "at most {} non-zero local adjustment masks are supported",
+                indices::LOCAL_ADJUSTMENT_MAX_RECORDS
+            );
+        }
 
         let mut slots: [Option<HalideSidecarDescriptor>; MAX_RENDER_SIDECARS] =
             [None; MAX_RENDER_SIDECARS];
@@ -83,6 +89,9 @@ impl HalideParameterSnapshot {
                 SidecarKind::SubjectMask => revisions.subject_mask = revision,
                 SidecarKind::BodyMask => revisions.body_mask = revision,
                 SidecarKind::LocalTone => revisions.local_tone = revision,
+                SidecarKind::LocalCurve => revisions.local_curve = revision,
+                SidecarKind::LocalHsl => revisions.local_hsl = revision,
+                SidecarKind::CustomMask => revisions.custom_mask = revision,
                 SidecarKind::Curve => revisions.curve = revision,
                 SidecarKind::ColorEditor => revisions.color_editor = revision,
                 SidecarKind::Inpaint => revisions.inpaint = revision,
@@ -174,23 +183,11 @@ impl HalideParameterSnapshot {
         {
             block.set(index::TEXTURE + offset, value);
         }
-        for (offset, value) in [
-            params.skin_smooth,
-            params.blemish,
-            params.keep_texture,
-            params.deoil,
-            params.skin_texture,
-            params.skin_glow,
-            params.skin_whiten,
-            params.skin_ruddy,
-            params.face_bright,
-            params.face_skin_uniform,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            block.set(index::SKIN_SMOOTH + offset, value);
-        }
+        // Supported beauty controls. Other retained ABI fields remain disabled
+        // until they are rebuilt and get their own project keys.
+        block.set(index::SKIN_SMOOTH, params.skin_smooth);
+        block.set(index::BLEMISH, params.blemish);
+        block.set(index::SKIN_GLOW, params.skin_glow);
         for (offset, value) in [
             params.grain_amount,
             params.grain_size,
@@ -203,7 +200,95 @@ impl HalideParameterSnapshot {
             block.set(index::GRAIN_AMOUNT + offset, value);
         }
         block.set(index::LOCAL_SEMANTIC, params.lt_semantic);
+        let mut record = 0usize;
+        for (slot, values) in params
+            .lt_adjustment_bank
+            .chunks_exact(index::LOCAL_ADJUSTMENT_VALUE_COUNT)
+            .enumerate()
+            .filter(|(slot, _)| record_active(params, *slot))
+        {
+            pack_local_record(&mut block, record, slot, values);
+            record += 1;
+        }
+        if let Some(slot) = local_scalar_slot(params) {
+            let base = slot * index::LOCAL_ADJUSTMENT_VALUE_COUNT;
+            if params.lt_adjustment_bank[base..base + index::LOCAL_ADJUSTMENT_VALUE_COUNT]
+                .iter()
+                .all(|value| value.abs() <= f32::EPSILON)
+            {
+                let values = local_scalar_values(params);
+                if values.iter().any(|value| value.abs() > f32::EPSILON) {
+                    pack_local_record(&mut block, record, slot, &values);
+                }
+            }
+        }
+        block.set(
+            index::LOCAL_ADJUSTMENT_COUNT,
+            local_record_count(params) as f32,
+        );
         block
+    }
+}
+
+fn local_scalar_values(params: &AdjustParams) -> [f32; 12] {
+    [
+        params.lt_exposure,
+        params.lt_contrast,
+        params.lt_brightness,
+        params.lt_highlights,
+        params.lt_shadows,
+        params.lt_whites,
+        params.lt_blacks,
+        params.lt_texture,
+        params.lt_clarity,
+        params.lt_dehaze,
+        params.lt_vibrance,
+        params.lt_saturation,
+    ]
+}
+
+fn local_scalar_slot(params: &AdjustParams) -> Option<usize> {
+    let mask = params.lt_mask.round() as i32;
+    let semantic = params.lt_semantic.round() as i32;
+    (mask >= 1 && mask <= 6 && semantic >= 0)
+        .then(|| pm_render_contract::local_adjustment_record(mask as u8, semantic as u8))
+        .flatten()
+}
+
+fn record_active(params: &AdjustParams, slot: usize) -> bool {
+    let base = slot * indices::LOCAL_ADJUSTMENT_VALUE_COUNT;
+    params.lt_adjustment_bank[base..base + indices::LOCAL_ADJUSTMENT_VALUE_COUNT]
+        .iter()
+        .any(|value| value.abs() > f32::EPSILON)
+        || params.lt_hsl_bank[slot * 24..(slot + 1) * 24]
+            .iter()
+            .any(|value| value.abs() > f32::EPSILON)
+        || params.lt_curve_active[slot] != 0
+}
+
+fn local_record_count(params: &AdjustParams) -> usize {
+    let dense = (0..LOCAL_ADJUSTMENT_RECORDS)
+        .filter(|&slot| record_active(params, slot))
+        .count();
+    let scalar = local_scalar_slot(params).is_some_and(|slot| {
+        let base = slot * indices::LOCAL_ADJUSTMENT_VALUE_COUNT;
+        params.lt_adjustment_bank[base..base + indices::LOCAL_ADJUSTMENT_VALUE_COUNT]
+            .iter()
+            .all(|value| value.abs() <= f32::EPSILON)
+            && local_scalar_values(params)
+                .iter()
+                .any(|value| value.abs() > f32::EPSILON)
+    });
+    dense + usize::from(scalar)
+}
+
+fn pack_local_record(block: &mut RenderParameterBlock, record: usize, slot: usize, values: &[f32]) {
+    let base = indices::LOCAL_ADJUSTMENT_BANK + record * indices::LOCAL_ADJUSTMENT_RECORD_VALUES;
+    let (mask, semantic) = pm_render_contract::local_adjustment_address(slot)
+        .expect("local record slot is within the canonical mapping");
+    block.set(base, f32::from(mask) * 32.0 + f32::from(semantic));
+    for (control, value) in values.iter().copied().enumerate() {
+        block.set(base + 1 + control, value);
     }
 }
 
@@ -226,6 +311,69 @@ fn validate_finite_params(params: &AdjustParams) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_all_extended_local_sidecar_revisions() {
+        use pm_render_contract::{
+            ElementType, MappingRole, LOCAL_ADJUSTMENT_RECORDS, LOCAL_CURVE_SAMPLES,
+        };
+        let descriptors = [
+            (
+                SidecarKind::LocalCurve,
+                MappingDescriptor::tight(
+                    MappingRole::Sidecar,
+                    ElementType::F32,
+                    LOCAL_CURVE_SAMPLES as u32,
+                    LOCAL_ADJUSTMENT_RECORDS as u32,
+                    4,
+                    7,
+                    11,
+                )
+                .unwrap(),
+            ),
+            (
+                SidecarKind::LocalHsl,
+                MappingDescriptor::tight(
+                    MappingRole::Sidecar,
+                    ElementType::F32,
+                    24,
+                    LOCAL_ADJUSTMENT_RECORDS as u32,
+                    1,
+                    7,
+                    12,
+                )
+                .unwrap(),
+            ),
+            (
+                SidecarKind::CustomMask,
+                MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, 8, 8, 8, 7, 13)
+                    .unwrap(),
+            ),
+        ];
+        let revisions = HalideParameterSnapshot::new(1, AdjustParams::default(), descriptors)
+            .unwrap()
+            .sidecar_revisions();
+        assert_eq!(revisions.local_curve, 11);
+        assert_eq!(revisions.local_hsl, 12);
+        assert_eq!(revisions.custom_mask, 13);
+    }
+
+    #[test]
+    fn packs_all_local_controls_as_runtime_records() {
+        let mut params = AdjustParams::default();
+        params.lt_adjustment_bank[4] = 80.0; // slot 0 shadows
+        let second = 5 * indices::LOCAL_ADJUSTMENT_VALUE_COUNT;
+        params.lt_adjustment_bank[second] = 1.25; // slot 5 exposure
+        let block = HalideParameterSnapshot::new(1, params, [])
+            .unwrap()
+            .render_parameters();
+        assert_eq!(block.get(indices::LOCAL_ADJUSTMENT_COUNT), 2.0);
+        assert_eq!(block.get(indices::LOCAL_ADJUSTMENT_BANK), 32.0);
+        assert_eq!(block.get(indices::LOCAL_ADJUSTMENT_BANK + 1 + 4), 80.0);
+        let record = indices::LOCAL_ADJUSTMENT_BANK + indices::LOCAL_ADJUSTMENT_RECORD_VALUES;
+        assert_eq!(block.get(record), 37.0);
+        assert_eq!(block.get(record + 1), 1.25);
+    }
 
     #[test]
     fn rejects_non_finite_public_parameter() {

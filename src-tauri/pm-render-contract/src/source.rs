@@ -14,6 +14,8 @@ pub enum SourceEncoding {
 pub struct SourceMetadata {
     pub as_shot_kelvin: Option<f32>,
     pub as_shot_tint: Option<f32>,
+    #[serde(default)]
+    pub exposure_bias: Option<f32>,
 }
 
 impl SourceMetadata {

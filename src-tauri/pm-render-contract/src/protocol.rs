@@ -2,7 +2,7 @@ use crate::{
     AiArtifactDescriptor, AiDiscardReason, AiTransaction, MappingDescriptor, MappingRole,
     ProtocolError, ProtocolResult, RenderRegion, SourceEncoding, SourceMetadata,
     TensorBundleDescriptor, TensorDirection, CONTRACT_VERSION, MAX_COLOR_EDITOR_SELECTIONS,
-    MAX_CURVE_SAMPLES, MAX_INPAINT_ATLAS, MAX_PREVIEW_PIXELS, MAX_WARP_ANCHORS,
+    MAX_CURVE_SAMPLES, MAX_INPAINT_ATLAS, MAX_PREVIEW_PIXELS, MAX_SOURCE_PIXELS, MAX_WARP_ANCHORS,
 };
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
 use rustix::net::sockopt::{set_socket_timeout, Timeout};
@@ -22,9 +22,17 @@ pub const MAX_PROTOCOL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
-pub const RENDER_SCHEMA_REVISION: u64 = 9;
-pub const AOT_PIPELINE_REVISION: u64 = 16;
-pub const RENDER_PARAMETER_FLOATS: usize = 256;
+pub const RENDER_SCHEMA_REVISION: u64 = 13;
+pub const AOT_PIPELINE_REVISION: u64 = 24;
+pub const RENDER_PARAMETER_FLOATS: usize = 1792;
+
+pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
+pub const LOCAL_ADJUSTMENT_MASKS: usize = 6;
+pub const LOCAL_ADJUSTMENT_SEMANTICS: usize = 17;
+pub const CUSTOM_MASK_SLOTS: usize = 8;
+pub const LOCAL_CURVE_SAMPLES: usize = 256;
+pub const LOCAL_CURVE_FLOATS: usize = LOCAL_ADJUSTMENT_RECORDS * LOCAL_CURVE_SAMPLES * 4;
+pub const LOCAL_HSL_FLOATS: usize = LOCAL_ADJUSTMENT_RECORDS * 24;
 
 pub mod render_parameter_index {
     pub const EXPOSURE: usize = 0;
@@ -93,21 +101,26 @@ pub mod render_parameter_index {
     pub const TONE_HIGH_EV: usize = 170;
     pub const LOCAL_SEMANTIC: usize = 171;
     pub const SOURCE_RAW_DEFAULTS: usize = 172;
+    pub const RAW_DEFAULT_GAIN: usize = 173;
+    /// Sparse local adjustment records: count, then key + 12 controls.
+    pub const LOCAL_ADJUSTMENT_COUNT: usize = 174;
+    pub const LOCAL_ADJUSTMENT_BANK: usize = 175;
+    pub const LOCAL_ADJUSTMENT_MAX_RECORDS: usize = crate::LOCAL_ADJUSTMENT_RECORDS;
+    pub const LOCAL_ADJUSTMENT_RECORD_VALUES: usize = 13;
+    pub const LOCAL_ADJUSTMENT_VALUE_COUNT: usize = 12;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderParameterBlock {
-    pub lanes: [[f32; 4]; 32],
-    pub tail: [[f32; 4]; 32],
+    pub blocks: [[[f32; 4]; 32]; 14],
 }
 
 impl Default for RenderParameterBlock {
     fn default() -> Self {
         use render_parameter_index as index;
         let mut block = Self {
-            lanes: [[0.0; 4]; 32],
-            tail: [[0.0; 4]; 32],
+            blocks: [[[0.0; 4]; 32]; 14],
         };
         block.set(index::LEVELS_IN_WHITE, 1.0);
         block.set(index::LEVELS_GAMMA, 1.0);
@@ -132,28 +145,18 @@ impl Default for RenderParameterBlock {
 impl RenderParameterBlock {
     pub fn get(&self, index: usize) -> f32 {
         assert!(index < RENDER_PARAMETER_FLOATS);
-        if index < 128 {
-            self.lanes[index / 4][index % 4]
-        } else {
-            let tail = index - 128;
-            self.tail[tail / 4][tail % 4]
-        }
+        self.blocks[index / 128][index % 128 / 4][index % 4]
     }
 
     pub fn set(&mut self, index: usize, value: f32) {
         assert!(index < RENDER_PARAMETER_FLOATS);
-        if index < 128 {
-            self.lanes[index / 4][index % 4] = value;
-        } else {
-            let tail = index - 128;
-            self.tail[tail / 4][tail % 4] = value;
-        }
+        self.blocks[index / 128][index % 128 / 4][index % 4] = value;
     }
 
     pub fn as_flat_vec(&self) -> Vec<f32> {
-        self.lanes
+        self.blocks
             .iter()
-            .chain(self.tail.iter())
+            .flatten()
             .flat_map(|lane| lane.iter().copied())
             .collect()
     }
@@ -172,9 +175,9 @@ impl RenderParameterBlock {
 
     pub fn validate(&self) -> ProtocolResult<()> {
         if self
-            .lanes
+            .blocks
             .iter()
-            .chain(self.tail.iter())
+            .flatten()
             .flatten()
             .any(|value| !value.is_finite())
         {
@@ -195,6 +198,9 @@ pub struct SidecarRevisions {
     pub subject_mask: u64,
     pub body_mask: u64,
     pub local_tone: u64,
+    pub local_curve: u64,
+    pub local_hsl: u64,
+    pub custom_mask: u64,
     pub curve: u64,
     pub color_editor: u64,
     pub inpaint: u64,
@@ -209,6 +215,9 @@ impl SidecarRevisions {
             SidecarKind::SubjectMask => self.subject_mask,
             SidecarKind::BodyMask => self.body_mask,
             SidecarKind::LocalTone => self.local_tone,
+            SidecarKind::LocalCurve => self.local_curve,
+            SidecarKind::LocalHsl => self.local_hsl,
+            SidecarKind::CustomMask => self.custom_mask,
             SidecarKind::Curve => self.curve,
             SidecarKind::ColorEditor => self.color_editor,
             SidecarKind::Inpaint => self.inpaint,
@@ -223,11 +232,17 @@ impl SidecarRevisions {
     }
 
     pub const fn max_curve_revision(self) -> u64 {
-        if self.curve > self.color_editor {
-            self.curve
-        } else {
-            self.color_editor
+        let mut max = self.curve;
+        if self.local_curve > max {
+            max = self.local_curve;
         }
+        if self.local_hsl > max {
+            max = self.local_hsl;
+        }
+        if self.color_editor > max {
+            max = self.color_editor;
+        }
+        max
     }
 
     pub fn validate_domains(
@@ -250,6 +265,9 @@ impl SidecarRevisions {
             && self.subject_mask >= current.subject_mask
             && self.body_mask >= current.body_mask
             && self.local_tone >= current.local_tone
+            && self.local_curve >= current.local_curve
+            && self.local_hsl >= current.local_hsl
+            && self.custom_mask >= current.custom_mask
             && self.curve >= current.curve
             && self.color_editor >= current.color_editor
             && self.inpaint >= current.inpaint
@@ -322,6 +340,9 @@ pub enum SidecarKind {
     SubjectMask,
     BodyMask,
     LocalTone,
+    LocalCurve,
+    LocalHsl,
+    CustomMask,
     Curve,
     ColorEditor,
     Inpaint,
@@ -370,6 +391,9 @@ impl SidecarKind {
         Self::SubjectMask,
         Self::BodyMask,
         Self::LocalTone,
+        Self::LocalCurve,
+        Self::LocalHsl,
+        Self::CustomMask,
         Self::Curve,
         Self::ColorEditor,
         Self::Inpaint,
@@ -383,10 +407,13 @@ impl SidecarKind {
             | Self::SubjectMask
             | Self::BodyMask
             | Self::LocalTone
+            | Self::CustomMask
             | Self::Inpaint
             | Self::TensorOutput => RevisionDomain::Ai,
             Self::Geometry => RevisionDomain::Geometry,
-            Self::Curve | Self::ColorEditor => RevisionDomain::Curve,
+            Self::Curve | Self::LocalCurve | Self::LocalHsl | Self::ColorEditor => {
+                RevisionDomain::Curve
+            }
             Self::TensorInput => RevisionDomain::None,
         }
     }
@@ -399,6 +426,9 @@ impl SidecarKind {
                 | Self::SubjectMask
                 | Self::BodyMask
                 | Self::LocalTone
+                | Self::LocalCurve
+                | Self::LocalHsl
+                | Self::CustomMask
                 | Self::Curve
                 | Self::ColorEditor
                 | Self::Inpaint
@@ -460,7 +490,26 @@ impl SidecarKind {
             Self::LocalTone => {
                 descriptor.role == MappingRole::Sidecar
                     && descriptor.element_type == crate::ElementType::U8
-                    && matches!(descriptor.channels, 1 | 20)
+                    && matches!(descriptor.channels, 1 | 20 | 48 | 60 | 68)
+            }
+            Self::LocalCurve => {
+                descriptor.role == MappingRole::Sidecar
+                    && descriptor.element_type == crate::ElementType::F32
+                    && descriptor.width == crate::LOCAL_CURVE_SAMPLES as u32
+                    && descriptor.height == crate::LOCAL_ADJUSTMENT_RECORDS as u32
+                    && descriptor.channels == 4
+            }
+            Self::LocalHsl => {
+                descriptor.role == MappingRole::Sidecar
+                    && descriptor.element_type == crate::ElementType::F32
+                    && descriptor.width == 24
+                    && descriptor.height == crate::LOCAL_ADJUSTMENT_RECORDS as u32
+                    && descriptor.channels == 1
+            }
+            Self::CustomMask => {
+                descriptor.role == MappingRole::Sidecar
+                    && descriptor.element_type == crate::ElementType::U8
+                    && (1..=crate::CUSTOM_MASK_SLOTS as u16).contains(&descriptor.channels)
             }
             Self::Curve => {
                 descriptor.role == MappingRole::Sidecar
@@ -504,9 +553,13 @@ impl SidecarKind {
         let pixels = u64::from(descriptor.width) * u64::from(descriptor.height);
         let within = match self {
             Self::Geometry => descriptor.width <= MAX_WARP_ANCHORS,
-            Self::FaceMask | Self::SubjectMask | Self::BodyMask | Self::LocalTone => {
-                pixels <= MAX_PREVIEW_PIXELS
+            Self::LocalCurve | Self::LocalHsl => {
+                u64::from(descriptor.width) * u64::from(descriptor.height)
+                    <= u64::from(crate::LOCAL_ADJUSTMENT_RECORDS as u32)
+                        * u64::from(crate::LOCAL_CURVE_SAMPLES as u32)
             }
+            Self::CustomMask | Self::LocalTone => pixels <= MAX_SOURCE_PIXELS,
+            Self::FaceMask | Self::SubjectMask | Self::BodyMask => pixels <= MAX_PREVIEW_PIXELS,
             Self::Curve => descriptor.width <= MAX_CURVE_SAMPLES,
             Self::ColorEditor => descriptor.width <= MAX_COLOR_EDITOR_SELECTIONS,
             Self::Inpaint => {
@@ -1150,7 +1203,7 @@ mod tests {
         assert!(matches!(
             parse_packet(&packet(3, payload, 0), 0),
             Err(ProtocolError::SchemaMismatch {
-                expected: 5,
+                expected: 6,
                 actual: 3
             })
         ));
@@ -1161,7 +1214,7 @@ mod tests {
         let payload = br#"{"type":"health-check"}"#;
         assert_eq!(payload.len(), 23);
         let mut golden = vec![
-            80, 77, 82, 50, 5, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            80, 77, 82, 50, 6, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
         golden.extend_from_slice(payload);
         assert_eq!(packet(CONTRACT_VERSION as u16, payload, 0), golden);
