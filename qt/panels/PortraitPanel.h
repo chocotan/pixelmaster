@@ -8,6 +8,7 @@ class QComboBox;
 class QLabel;
 class QScrollArea;
 class ResetSlider;
+class ToolGroup;
 
 class PortraitPanel final : public QWidget {
     Q_OBJECT
@@ -18,16 +19,18 @@ public:
 
 signals:
     void portraitChanged(int field, int value);
-    void reshapeChanged(int field, int value);
     void targetChanged(int faceIndex);
 
 private:
-    void addSlider(const QString &name, int field);
-    void addReshapeSlider(const QString &name, int field);
-
     QScrollArea *scroll_ = nullptr;
     QComboBox *target_ = nullptr;
     QLabel *status_ = nullptr;
-    ResetSlider *sliders_[10] = {};
-    ResetSlider *reshapeSliders_[10] = {};
+    ToolGroup *blemishGroup_ = nullptr;
+    ToolGroup *smoothingGroup_ = nullptr;
+    ResetSlider *blemishSlider_ = nullptr;
+    ResetSlider *neutralGraySlider_ = nullptr;
+    ResetSlider *waterySlider_ = nullptr;
+    QLabel *blemishValue_ = nullptr;
+    QLabel *neutralGrayValue_ = nullptr;
+    QLabel *wateryValue_ = nullptr;
 };

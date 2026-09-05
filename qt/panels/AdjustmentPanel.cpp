@@ -1,8 +1,10 @@
 #include "AdjustmentPanel.h"
 
+#include "Theme.h"
+
 #include "CurveWidget.h"
-#include "HistogramWidget.h"
 #include "ResetSlider.h"
+#include "ToolGroup.h"
 
 #include <QColor>
 #include <QComboBox>
@@ -15,6 +17,8 @@
 #include <QTabBar>
 #include <QToolButton>
 #include <QVBoxLayout>
+
+#include <cmath>
 
 namespace {
 // Field indices are shared with MainWindow::kAdjustmentKeys and
@@ -77,32 +81,37 @@ QString hslSliderStyle(int component, int hueDegrees) {
                "QSlider::groove:horizontal{height:6px;border-radius:3px;"
                "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,%1);}"
                "QSlider::handle:horizontal{width:14px;height:14px;margin:-5px "
-               "0;border-radius:7px;background:#f0f0f0;border:1px solid #666;}"
+               "0;border-radius:7px;background:%2;border:1px solid %3;}"
                "QSlider::sub-page:horizontal{background:transparent;}")
-        .arg(stops.join(QLatin1Char(' ')));
+        .arg(stops.join(QLatin1Char(' ')))
+        .arg(QLatin1String(Theme::Colors::kText))
+        .arg(QLatin1String(Theme::Colors::kLineStrong));
 }
 } // namespace
 
 AdjustmentPanel::AdjustmentPanel(QWidget *parent) : QWidget(parent) {
-    setFixedWidth(320);
     scroll_ = new QScrollArea(this);
     scroll_->setWidgetResizable(true);
+    scroll_->setFrameShape(QFrame::NoFrame);
+    scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
-    histogram_ = new HistogramWidget(this);
-    outer->addWidget(histogram_);
     outer->addWidget(scroll_);
     auto *container = new QWidget;
     auto *layout = new QVBoxLayout(container);
-    layout->setContentsMargins(8, 8, 8, 8);
-    layout->setSpacing(6);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
     scroll_->setWidget(container);
 
-    addGroupHeader(tr("白平衡"), [this] {
+    addGroup(tr("白平衡"), [this] {
         kelvinRow_->slider->setValue(0);
         tintRow_->slider->setValue(0);
         const QSignalBlocker blocker(wbPreset_);
         wbPreset_->setCurrentIndex(0);
+    }, [this] {
+        return kelvinRow_ != nullptr && tintRow_ != nullptr &&
+               (kelvinRow_->slider->value() != 0 || tintRow_->slider->value() != 0 ||
+                (wbPreset_ != nullptr && wbPreset_->currentIndex() != 0));
     });
     addWhiteBalanceControls();
 
@@ -117,77 +126,75 @@ AdjustmentPanel::AdjustmentPanel(QWidget *parent) : QWidget(parent) {
         {"清晰度", kFieldClarity},  {"去雾", kFieldDehaze},
         {"鲜艳度", kFieldVibrance}, {"饱和度", kFieldSaturation},
     };
-    addGroupHeader(tr("影调"), [this] {
+    addGroup(tr("影调"), [this] {
         for (int field : {kFieldExposure, kFieldContrast, kFieldBrightness,
                           kFieldHighlights, kFieldShadows, kFieldWhites,
                           kFieldBlacks, kFieldTexture, kFieldClarity,
                           kFieldDehaze, kFieldVibrance, kFieldSaturation}) {
             rows_[field].slider->setValue(0);
         }
+    }, [this] {
+        for (int field : {kFieldExposure, kFieldContrast, kFieldBrightness,
+                          kFieldHighlights, kFieldShadows, kFieldWhites,
+                          kFieldBlacks, kFieldTexture, kFieldClarity,
+                          kFieldDehaze, kFieldVibrance, kFieldSaturation}) {
+            if (rows_[field].slider != nullptr && rows_[field].slider->value() != 0)
+                return true;
+        }
+        return false;
     });
     for (const auto &row : kToneRows) {
         addRow(tr(row.name), row.field);
     }
 
-    addGroupHeader(tr("曲线"), [this] {
+    addGroup(tr("RGB 曲线"), [this] {
         const QVector<QPointF> linear{{0.0, 0.0}, {1.0, 1.0}};
         for (int channel = 0; channel < 4; ++channel) {
             curve_->setPoints(channel, linear);
             emit curveChanged(channel, linear);
         }
+    }, [this] {
+        if (curve_ == nullptr) return false;
+        const QVector<QPointF> linear{{0.0, 0.0}, {1.0, 1.0}};
+        for (int channel = 0; channel < 4; ++channel) {
+            if (curve_->points(channel) != linear) return true;
+        }
+        return false;
     });
     addCurveControls();
 
     addHslControls();
     layout->addStretch();
+
+    // Reset buttons appear only while their group has modifications.
+    connect(this, &AdjustmentPanel::sliderChanged, this,
+            [this](int, int, const QString &) { refreshResetButtons(); });
+    connect(this, &AdjustmentPanel::curveChanged, this,
+            [this](int, const QVector<QPointF> &) { refreshResetButtons(); });
+    connect(this, &AdjustmentPanel::hslChanged, this,
+            [this](int, int, int) { refreshResetButtons(); });
+    refreshResetButtons();
 }
 
-void AdjustmentPanel::addGroupHeader(const QString &title,
+void AdjustmentPanel::refreshResetButtons() {
+    for (ToolGroup *group : groups_) group->refreshReset();
+}
+
+ToolGroup *AdjustmentPanel::addGroup(const QString &title,
                                      std::function<void()> reset,
+                                     std::function<bool()> isModified,
                                      QWidget *headerExtra) {
-    auto *container = scroll_->widget();
-    auto *layout = qobject_cast<QVBoxLayout *>(container->layout());
+    Q_ASSERT(scroll_->widget() != nullptr);
+    auto *layout = qobject_cast<QVBoxLayout *>(scroll_->widget()->layout());
     Q_ASSERT(layout != nullptr);
-
-    const int groupIndex = groups_.size();
-    groups_.append(Group{});
-
-    auto *header = new QWidget(container);
-    auto *row = new QHBoxLayout(header);
-    row->setContentsMargins(0, 6, 0, 0);
-    auto *toggle = new QToolButton(header);
-    toggle->setText(QStringLiteral("▾"));
-    toggle->setCheckable(true);
-    toggle->setChecked(true);
-    toggle->setStyleSheet(QStringLiteral("QToolButton{border:none;}"));
-    auto *label = new QLabel(title, header);
-    label->setStyleSheet(QStringLiteral("font-weight:600;"));
-    row->addWidget(toggle);
-    row->addWidget(label);
-    row->addStretch();
-    if (headerExtra != nullptr) {
-        row->addWidget(headerExtra);
-    }
-    auto *resetButton = new QToolButton(header);
-    resetButton->setText(QStringLiteral("⟲"));
-    resetButton->setToolTip(tr("重置 %1").arg(title));
-    resetButton->setStyleSheet(QStringLiteral("QToolButton{border:none;}"));
-    row->addWidget(resetButton);
-    layout->addWidget(header);
-
-    connect(toggle, &QToolButton::toggled, this, [this, groupIndex, toggle](bool expanded) {
-        toggle->setText(expanded ? QStringLiteral("▾") : QStringLiteral("▸"));
-        for (QWidget *member : groups_[groupIndex].members) {
-            member->setVisible(expanded && !rawOnlyMembers_.contains(member));
-        }
-    });
-    connect(resetButton, &QToolButton::clicked, this,
-            [reset = std::move(reset)] { reset(); });
-}
-
-void AdjustmentPanel::addGroupMember(QWidget *widget) {
-    Q_ASSERT(!groups_.isEmpty());
-    groups_.last().members.append(widget);
+    auto *group = new ToolGroup(title, scroll_->widget());
+    group->setResetCallback(std::move(reset));
+    group->setModifiedCallback(std::move(isModified));
+    if (headerExtra != nullptr) group->addHeaderExtra(headerExtra);
+    layout->addWidget(group);
+    groups_.append(group);
+    currentBody_ = group->body();
+    return group;
 }
 
 bool AdjustmentPanel::eventFilter(QObject *watched, QEvent *event) {
@@ -200,9 +207,9 @@ bool AdjustmentPanel::eventFilter(QObject *watched, QEvent *event) {
 }
 
 void AdjustmentPanel::setRawSource(bool raw) {
-    for (QWidget *member : rawOnlyMembers_) {
-        member->setVisible(raw);
-    }
+    if (wbPreset_ != nullptr) wbPreset_->parentWidget()->setVisible(raw);
+    if (kelvinRow_ != nullptr) kelvinRow_->container->setVisible(true);
+    if (tintRow_ != nullptr) tintRow_->container->setVisible(true);
 }
 
 void AdjustmentPanel::setAsShotWhiteBalance(float kelvin, float tint) {
@@ -245,12 +252,7 @@ void AdjustmentPanel::setAdjustments(const PmAdjustments &adjustments) {
             hslValues_[sector][component] =
                 qRound(adjustments.hsl[sector * 3 + component]);
     loadHslComponent(hslComponent_->currentIndex());
-}
-
-void AdjustmentPanel::setHistogram(const QImage &image) {
-    if (histogram_ != nullptr) {
-        histogram_->setImage(image);
-    }
+    refreshResetButtons();
 }
 
 void AdjustmentPanel::setCurveHistogram(const QImage &image) {
@@ -260,27 +262,25 @@ void AdjustmentPanel::setCurveHistogram(const QImage &image) {
 }
 
 void AdjustmentPanel::addWhiteBalanceControls() {
-    auto *container = scroll_->widget();
-    auto *layout = qobject_cast<QVBoxLayout *>(container->layout());
-    Q_ASSERT(layout != nullptr);
+    Q_ASSERT(currentBody_ != nullptr);
 
-    auto *presetWidget = new QWidget(container);
+    auto *presetWidget = new QWidget;
     auto *presetRow = new QHBoxLayout(presetWidget);
     presetRow->setContentsMargins(0, 0, 0, 0);
+    presetRow->setSpacing(9);
     auto *presetLabel = new QLabel(tr("白平衡"), presetWidget);
-    presetLabel->setFixedWidth(56);
+    presetLabel->setObjectName(QStringLiteral("rowLabel"));
+    presetLabel->setFixedWidth(76);
     wbPreset_ = new QComboBox(presetWidget);
-    wbPreset_->addItems({tr("原设置"), tr("自定义")});
+    wbPreset_->addItems({tr("原照设置"), tr("自定义")});
     wbPreset_->setFocusPolicy(Qt::ClickFocus);
     wbPreset_->installEventFilter(this);
     presetRow->addWidget(presetLabel);
     presetRow->addWidget(wbPreset_, 1);
-    layout->addWidget(presetWidget);
-    addGroupMember(presetWidget);
-    rawOnlyMembers_.append(presetWidget);
+    currentBody_->addWidget(presetWidget);
     connect(wbPreset_, &QComboBox::currentIndexChanged, this, [this](int index) {
         if (index == 0 && kelvinRow_ != nullptr && tintRow_ != nullptr) {
-            // 原设置: back to as-shot temperature and neutral tint.
+            // 原照设置: back to as-shot temperature and neutral tint.
             kelvinRow_->slider->setValue(0);
             tintRow_->slider->setValue(0);
         }
@@ -288,30 +288,28 @@ void AdjustmentPanel::addWhiteBalanceControls() {
 
     kelvinRow_ = addRow(tr("色温"), kFieldKelvin);
     tintRow_ = addRow(tr("色调"), kFieldTint);
-    rawOnlyMembers_.append(kelvinRow_->container);
-    kelvinRow_->container->setVisible(false); // until a RAW source arrives
-    presetWidget->setVisible(false);
+    presetWidget->setVisible(false); // shown for RAW sources
 }
 
 AdjustmentPanel::Row *AdjustmentPanel::addRow(const QString &name, int field) {
-    auto *container = scroll_->widget();
-    auto *layout = qobject_cast<QVBoxLayout *>(container->layout());
-    Q_ASSERT(layout != nullptr);
+    Q_ASSERT(currentBody_ != nullptr);
 
-    auto *rowWidget = new QWidget(container);
+    auto *rowWidget = new QWidget;
     auto *rowLayout = new QHBoxLayout(rowWidget);
     rowLayout->setContentsMargins(0, 0, 0, 0);
+    rowLayout->setSpacing(8);
     auto *label = new QLabel(name, rowWidget);
-    label->setFixedWidth(56);
-    auto *valueLabel = new QLabel(QStringLiteral("0"), rowWidget);
-    valueLabel->setFixedWidth(44);
-    valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    label->setObjectName(QStringLiteral("rowLabel"));
+    label->setFixedWidth(76);
     auto *slider = new ResetSlider(Qt::Horizontal, rowWidget);
+    auto *valueLabel = new QLabel(QStringLiteral("0"), rowWidget);
+    valueLabel->setObjectName(QStringLiteral("valueOutput"));
+    valueLabel->setFixedWidth(52);
+    valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     rowLayout->addWidget(label);
-    rowLayout->addWidget(valueLabel);
     rowLayout->addWidget(slider, 1);
-    layout->addWidget(rowWidget);
-    addGroupMember(rowWidget);
+    rowLayout->addWidget(valueLabel);
+    currentBody_->addWidget(rowWidget);
 
     Row *row = &rows_[field];
     row->field = field;
@@ -338,48 +336,50 @@ void AdjustmentPanel::updateRowValue(Row &row, int value) {
         // decoder provided one instead of a bare "as shot" label.
         row.value->setText(value == 0
                                ? (asShotKelvin_ > 0.0f
-                                      ? QString::number(qRound(asShotKelvin_))
+                                      ? tr("%1 K").arg(qRound(asShotKelvin_))
                                       : tr("原设置"))
-                               : QString::number(kelvinForSlider(value)));
+                               : tr("%1 K").arg(kelvinForSlider(value)));
+    } else if (row.field == kFieldExposure) {
+        // Exposure shows EV stops like the prototype (+0.36).
+        const double ev = value / 100.0 * 5.0;
+        row.value->setText(ev == 0.0 ? QStringLiteral("0")
+                                     : QStringLiteral("%1%2")
+                                           .arg(ev > 0 ? QLatin1Char('+')
+                                                       : QLatin1Char('-'))
+                                           .arg(std::abs(ev), 0, 'f', 2));
     } else {
-        row.value->setText(QString::number(value));
+        row.value->setText(value == 0 ? QStringLiteral("0")
+                                      : QStringLiteral("%1%2")
+                                            .arg(value > 0 ? QLatin1Char('+')
+                                                           : QLatin1Char('-'))
+                                            .arg(std::abs(value)));
     }
 }
 
 void AdjustmentPanel::addCurveControls() {
-    auto *container = scroll_->widget();
-    auto *layout = qobject_cast<QVBoxLayout *>(container->layout());
-    Q_ASSERT(layout != nullptr);
+    Q_ASSERT(currentBody_ != nullptr);
 
-    auto *channelWidget = new QWidget(container);
+    auto *channelWidget = new QWidget;
     auto *channelRow = new QHBoxLayout(channelWidget);
-    channelRow->setContentsMargins(0, 0, 0, 0);
+    channelRow->setContentsMargins(0, 0, 0, 4);
+    channelRow->setSpacing(4);
     const QStringList names = {tr("RGB"), tr("红"), tr("绿"), tr("蓝")};
-    const QStringList colors = {QStringLiteral("#e6e6e6"), QStringLiteral("#ef4444"),
-                                QStringLiteral("#22c55e"), QStringLiteral("#3b82f6")};
     for (int channel = 0; channel < 4; ++channel) {
         auto *button = new QToolButton(channelWidget);
+        button->setObjectName(QStringLiteral("curveChannel"));
         button->setText(names[channel]);
         button->setCheckable(true);
         button->setAutoExclusive(true);
-        button->setStyleSheet(QStringLiteral(
-            "QToolButton{border:1px solid #555;border-radius:10px;padding:2px "
-            "10px;color:#aaaaaa;background:transparent;}"
-            "QToolButton:checked{background:%1;border-color:%1;color:#16181d;"
-            "font-weight:600;}")
-                                  .arg(colors[channel]));
+        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         channelRow->addWidget(button);
         connect(button, &QToolButton::clicked, this,
                 [this, channel] { curve_->setChannel(channel); });
         if (channel == 0) button->setChecked(true);
     }
-    channelRow->addStretch();
-    layout->addWidget(channelWidget);
-    addGroupMember(channelWidget);
+    currentBody_->addWidget(channelWidget);
 
-    curve_ = new CurveWidget(container);
-    layout->addWidget(curve_);
-    addGroupMember(curve_);
+    curve_ = new CurveWidget;
+    currentBody_->addWidget(curve_);
     connect(curve_, &CurveWidget::pointsChanged, this,
             &AdjustmentPanel::curveChanged);
 }
@@ -396,55 +396,66 @@ QVector<QPointF> AdjustmentPanel::curvePoints(int channel) const {
 }
 
 void AdjustmentPanel::addHslControls() {
-    auto *container = scroll_->widget();
-    auto *layout = qobject_cast<QVBoxLayout *>(container->layout());
-    Q_ASSERT(layout != nullptr);
-
-    hslTarget_ = new QToolButton(container);
+    hslTarget_ = new QToolButton;
+    hslTarget_->setObjectName(QStringLiteral("chip"));
     hslTarget_->setText(QStringLiteral("◎"));
     hslTarget_->setCheckable(true);
     hslTarget_->setToolTip(tr("靶向调整：按住画面上拖动直接调整 HSL"));
     connect(hslTarget_, &QToolButton::toggled, this,
             &AdjustmentPanel::hslTargetToggled);
 
-    addGroupHeader(tr("HSL"),
-                   [this] {
-                       for (int sector = 0; sector < 8; ++sector) {
-                           for (int component = 0; component < 3; ++component) {
-                               if (hslValues_[sector][component] != 0) {
-                                   hslValues_[sector][component] = 0;
-                                   emit hslChanged(sector, component, 0);
-                               }
-                           }
-                       }
-                       loadHslComponent(hslComponent());
-                   },
-                   hslTarget_);
+    addGroup(tr("HSL"),
+             [this] {
+                 for (int sector = 0; sector < 8; ++sector) {
+                     for (int component = 0; component < 3; ++component) {
+                         if (hslValues_[sector][component] != 0) {
+                             hslValues_[sector][component] = 0;
+                             emit hslChanged(sector, component, 0);
+                         }
+                     }
+                 }
+                 loadHslComponent(hslComponent());
+             },
+             [this] {
+                 for (int sector = 0; sector < 8; ++sector)
+                     for (int component = 0; component < 3; ++component)
+                         if (hslValues_[sector][component] != 0) return true;
+                 return false;
+             },
+             hslTarget_);
 
-    hslComponent_ = new QTabBar(container);
+    hslComponent_ = new QTabBar;
     hslComponent_->addTab(tr("色相"));
     hslComponent_->addTab(tr("饱和度"));
     hslComponent_->addTab(tr("明亮度"));
     hslComponent_->setExpanding(true);
     hslComponent_->installEventFilter(this);
-    layout->addWidget(hslComponent_);
-    addGroupMember(hslComponent_);
+    currentBody_->addWidget(hslComponent_);
 
     for (int sector = 0; sector < 8; ++sector) {
-        auto *rowWidget = new QWidget(container);
+        auto *rowWidget = new QWidget;
         auto *rowLayout = new QHBoxLayout(rowWidget);
         rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(8);
+        auto *swatch = new QLabel(rowWidget);
+        swatch->setObjectName(QStringLiteral("hslSwatch"));
+        swatch->setFixedSize(16, 16);
+        swatch->setStyleSheet(
+            QStringLiteral("background:%1;")
+                .arg(hueColor(kHslHues[sector]).name()));
         auto *label = new QLabel(kHslColors[sector], rowWidget);
-        label->setFixedWidth(56);
-        auto *valueLabel = new QLabel(QStringLiteral("0"), rowWidget);
-        valueLabel->setFixedWidth(44);
-        valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        label->setObjectName(QStringLiteral("rowLabel"));
+        label->setFixedWidth(46);
         auto *slider = new ResetSlider(Qt::Horizontal, rowWidget);
+        auto *valueLabel = new QLabel(QStringLiteral("0"), rowWidget);
+        valueLabel->setObjectName(QStringLiteral("hslValue"));
+        valueLabel->setFixedWidth(42);
+        valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        rowLayout->addWidget(swatch);
         rowLayout->addWidget(label);
-        rowLayout->addWidget(valueLabel);
         rowLayout->addWidget(slider, 1);
-        layout->addWidget(rowWidget);
-        addGroupMember(rowWidget);
+        rowLayout->addWidget(valueLabel);
+        currentBody_->addWidget(rowWidget);
         hslSliders_[sector] = slider;
         hslValueLabels_[sector] = valueLabel;
         connect(slider, &QSlider::valueChanged, this,
@@ -458,6 +469,10 @@ void AdjustmentPanel::addHslControls() {
     connect(hslComponent_, &QTabBar::currentChanged, this,
             &AdjustmentPanel::loadHslComponent);
     loadHslComponent(0);
+}
+
+void AdjustmentPanel::setHslTargetChecked(bool checked) {
+    if (hslTarget_ != nullptr) hslTarget_->setChecked(checked);
 }
 
 int AdjustmentPanel::hslComponent() const {
@@ -477,6 +492,7 @@ void AdjustmentPanel::setHslValue(int sector, int component, int value) {
         hslSliders_[sector]->setValue(value);
         hslValueLabels_[sector]->setText(QString::number(value));
     }
+    refreshResetButtons();
 }
 
 void AdjustmentPanel::loadHslComponent(int component) {

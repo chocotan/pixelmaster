@@ -6,9 +6,21 @@
 
 #include <functional>
 
+class QPainter;
+
 class CanvasView final : public QWidget {
 public:
     explicit CanvasView(QWidget *parent = nullptr);
+
+    // Custom-mask editing hooks. Unlike the targeted-adjustment hooks above,
+    // move receives absolute image-space coordinates so brushes can sample a
+    // continuous stroke. press returns true to claim the drag (pan skipped).
+    struct EditHooks {
+        std::function<bool(QPointF)> press;
+        std::function<void(QPointF)> move;
+        std::function<void()> release;
+        std::function<void(QPointF)> hover;
+    };
 
     void setImage(const QImage &image);
     // Red-tinted mask overlay drawn over the photo (source-space, scaled
@@ -33,6 +45,19 @@ public:
         moveHook_ = std::move(move);
         releaseHook_ = std::move(release);
     }
+    // Mask-edit hooks take priority over the targeted-adjustment hooks and
+    // panning; an empty press clears them.
+    void setEditHooks(EditHooks hooks) { editHooks_ = std::move(hooks); }
+    bool hasEditHooks() const { return static_cast<bool>(editHooks_.press); }
+    // Extra vector painting (mask control lines/handles) drawn over the
+    // overlay in widget space; receives the displayed image rect.
+    void setEditPaintHook(
+        std::function<void(QPainter &, const QRectF &)> hook) {
+        editPaintHook_ = std::move(hook);
+        update();
+    }
+    // Scale factor for hit-testing handles in image space.
+    qreal imageUnitsPerWidgetPixel() const;
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -40,6 +65,7 @@ protected:
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
+    void leaveEvent(QEvent *event) override;
     void mouseDoubleClickEvent(QMouseEvent *event) override;
 
 private:
@@ -59,4 +85,7 @@ private:
     std::function<bool(QPointF)> pressHook_;
     std::function<void(QPointF)> moveHook_;
     std::function<void()> releaseHook_;
+    EditHooks editHooks_;
+    bool editDragging_ = false;
+    std::function<void(QPainter &, const QRectF &)> editPaintHook_;
 };

@@ -22,6 +22,10 @@ add_executable(pixelmaster-qt
     MainWindow.cpp
     ProjectStore.h
     ProjectStore.cpp
+    CustomMasks.h
+    CustomMasks.cpp
+    Theme.h
+    Theme.cpp
     panels/GalleryPanel.h
     panels/GalleryPanel.cpp
     panels/CanvasPanel.h
@@ -42,6 +46,10 @@ add_executable(pixelmaster-qt
     widgets/CanvasView.cpp
     widgets/CurveWidget.h
     widgets/CurveWidget.cpp
+    widgets/HslGrid.h
+    widgets/HslGrid.cpp
+    widgets/ToolGroup.h
+    widgets/ToolGroup.cpp
 )
 
 target_include_directories(pixelmaster-qt PRIVATE
@@ -54,8 +62,13 @@ target_include_directories(pixelmaster-qt PRIVATE
 # Link the in-process Rust engine (cdylib + staticlib built by cargo).
 set(PM_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src-tauri/target/release"
     CACHE PATH "pm-engine build output")
-set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/workers/rev17"
-    CACHE PATH "sealed Halide worker directory")
+# scripts/lib/worker-version.sh owns the worker version used by build scripts.
+if(DEFINED ENV{PM_WORKER_DIR} AND NOT "$ENV{PM_WORKER_DIR}" STREQUAL "")
+    set(PM_WORKER_DIR "$ENV{PM_WORKER_DIR}" CACHE PATH "sealed Halide worker directory" FORCE)
+else()
+    set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/backend-workers-v24"
+        CACHE PATH "sealed Halide worker directory")
+endif()
 
 if(EXISTS "${PM_ENGINE_DIR}/libpm_engine.so" AND EXISTS "${PM_ENGINE_DIR}/libpm_ai.so")
     target_link_directories(pixelmaster-qt PRIVATE "${PM_ENGINE_DIR}")

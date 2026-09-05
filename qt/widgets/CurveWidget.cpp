@@ -1,5 +1,7 @@
 #include "CurveWidget.h"
 
+#include "Theme.h"
+
 #include <QMouseEvent>
 #include <QPainter>
 
@@ -11,10 +13,10 @@ constexpr int kDeleteMargin = 40; // px dragged outside the plot to delete
 
 QColor channelColor(int channel) {
     switch (channel) {
-    case 1: return QColor(239, 68, 68);
-    case 2: return QColor(34, 197, 94);
-    case 3: return QColor(59, 130, 246);
-    default: return QColor(230, 230, 230);
+    case 1: return QColor(Theme::Colors::kDanger);
+    case 2: return QColor(Theme::Colors::kSuccess);
+    case 3: return QColor(Theme::Colors::kHistogramBlue);
+    default: return QColor(Theme::Colors::kText);
     }
 }
 
@@ -68,7 +70,8 @@ qreal splineEval(const QVector<QPointF> &points, qreal x) {
 } // namespace
 
 CurveWidget::CurveWidget(QWidget *parent) : QWidget(parent) {
-    setMinimumHeight(240);
+    // Square editor: height always follows width.
+    setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Ignored);
     for (auto &points : points_) {
         ensureEndpoints(points);
     }
@@ -148,15 +151,17 @@ int CurveWidget::pointAt(const QPointF &pos) const {
 
 void CurveWidget::paintEvent(QPaintEvent *) {
     QPainter painter(this);
-    painter.fillRect(rect(), QColor(22, 24, 29));
+    painter.fillRect(rect(), QColor(Theme::Colors::kSurface));
     const QRectF plot = plotRect();
-    painter.fillRect(plot, QColor(30, 32, 38));
+    painter.fillRect(plot, QColor(Theme::Colors::kBg));
 
     if (!histogram_.isEmpty()) {
         const int peak = *std::max_element(histogram_.begin(), histogram_.end());
         if (peak > 0) {
             painter.setPen(Qt::NoPen);
-            painter.setBrush(QColor(255, 255, 255, 28));
+            QColor histogramColor(Theme::Colors::kMuted);
+            histogramColor.setAlpha(87);
+            painter.setBrush(histogramColor);
             const qreal binWidth = plot.width() / 256.0;
             for (int bin = 0; bin < 256; ++bin) {
                 const qreal height =
@@ -168,14 +173,14 @@ void CurveWidget::paintEvent(QPaintEvent *) {
         }
     }
 
-    painter.setPen(QPen(QColor(255, 255, 255, 30), 1));
+    painter.setPen(QPen(QColor(Theme::Colors::kLine), 1));
     for (int i = 1; i < 4; ++i) {
         const qreal t = plot.left() + plot.width() * i / 4.0;
         painter.drawLine(QPointF(t, plot.top()), QPointF(t, plot.bottom()));
         const qreal v = plot.top() + plot.height() * i / 4.0;
         painter.drawLine(QPointF(plot.left(), v), QPointF(plot.right(), v));
     }
-    painter.setPen(QPen(QColor(255, 255, 255, 40), 1, Qt::DashLine));
+    painter.setPen(QPen(QColor(Theme::Colors::kLineStrong), 1, Qt::DashLine));
     painter.drawLine(plot.bottomLeft(), plot.topRight());
 
     const auto &points = points_[channel_];
@@ -185,14 +190,19 @@ void CurveWidget::paintEvent(QPaintEvent *) {
         line << toWidget({x, qBound(0.0, splineEval(points, x), 1.0)});
     }
     painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setPen(QPen(channelColor(channel_), 2));
+    painter.setPen(QPen(channelColor(channel_), 2.4));
     painter.setBrush(Qt::NoBrush);
     painter.drawPolyline(line);
 
-    painter.setBrush(QColor(22, 24, 29));
+    painter.setBrush(QColor(Theme::Colors::kBg));
+    painter.setPen(QPen(channelColor(channel_), 2));
     for (const QPointF &point : points) {
-        painter.drawEllipse(toWidget(point), 5, 5);
+        painter.drawEllipse(toWidget(point), 4.5, 4.5);
     }
+    painter.setRenderHint(QPainter::Antialiasing, false);
+    painter.setPen(QPen(QColor(Theme::Colors::kLineStrong), 1));
+    painter.setBrush(Qt::NoBrush);
+    painter.drawRect(plot);
 }
 
 void CurveWidget::mousePressEvent(QMouseEvent *event) {

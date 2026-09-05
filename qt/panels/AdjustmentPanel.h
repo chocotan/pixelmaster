@@ -14,21 +14,21 @@ class QLabel;
 class QScrollArea;
 class QTabBar;
 class QToolButton;
+class QVBoxLayout;
 class CurveWidget;
-class HistogramWidget;
 class ResetSlider;
+class ToolGroup;
 
 class AdjustmentPanel final : public QWidget {
     Q_OBJECT
 
 public:
     explicit AdjustmentPanel(QWidget *parent = nullptr);
-    void setHistogram(const QImage &image);
     // Pre-curve frame histogram for the curve editor background.
     void setCurveHistogram(const QImage &image);
     void setAdjustments(const PmAdjustments &adjustments);
-    // RAW sources get a real-Kelvin temperature slider; other encodings
-    // hide the white-balance preset and temperature rows.
+    // RAW sources additionally expose the camera white-balance preset; all
+    // sources retain editable temperature and tint controls.
     void setRawSource(bool raw);
     // Camera white balance from the decoder; kelvin <= 0 clears it.
     void setAsShotWhiteBalance(float kelvin, float tint);
@@ -36,6 +36,8 @@ public:
     int hslComponent() const;
     int hslValue(int sector, int component) const;
     void setHslValue(int sector, int component, int value);
+    // Programmatically untoggle the targeted-HSL button (mask edit takes over).
+    void setHslTargetChecked(bool checked);
     // Tone curve (0=master, 1=R, 2=G, 3=B); unit-space control points.
     void setCurvePoints(int channel, const QVector<QPointF> &points);
     QVector<QPointF> curvePoints(int channel) const;
@@ -59,16 +61,11 @@ private:
         ResetSlider *slider = nullptr;
         QLabel *value = nullptr;
     };
-    struct Group {
-        QVector<QWidget *> members;
-    };
 
-    // Creates a collapsible group header with a reset button. `reset` runs
-    // when the reset button is clicked; `headerExtra` (e.g. the HSL target
-    // toggle) is inserted before the reset button.
-    void addGroupHeader(const QString &title, std::function<void()> reset,
+    void refreshResetButtons();
+    ToolGroup *addGroup(const QString &title, std::function<void()> reset,
+                        std::function<bool()> isModified,
                         QWidget *headerExtra = nullptr);
-    void addGroupMember(QWidget *widget);
     Row *addRow(const QString &name, int field);
     void addWhiteBalanceControls();
     void addCurveControls();
@@ -77,9 +74,8 @@ private:
     void updateRowValue(Row &row, int value);
 
     QScrollArea *scroll_ = nullptr;
-    HistogramWidget *histogram_ = nullptr;
-    QVector<Group> groups_;
-    QVector<QWidget *> rawOnlyMembers_;
+    QVBoxLayout *currentBody_ = nullptr; // body layout receiving new rows
+    QVector<ToolGroup *> groups_;
     QComboBox *wbPreset_ = nullptr;
     Row *kelvinRow_ = nullptr;
     Row *tintRow_ = nullptr;

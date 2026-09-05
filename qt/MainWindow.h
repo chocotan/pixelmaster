@@ -3,8 +3,11 @@
 #include "ProjectStore.h"
 #include "pm_ai.h"
 
+#include <QJsonObject>
 #include <QMainWindow>
 #include <QImage>
+#include <QPointF>
+#include <QSet>
 #include <QStringList>
 #include <QVector>
 #include <QByteArray>
@@ -14,13 +17,17 @@ class QAction;
 class CanvasPanel;
 class FilmstripPanel;
 class GalleryPanel;
+class HistogramWidget;
 class LocalTonePanel;
 class PortraitPanel;
 class QLabel;
-class QTabWidget;
+class QLineEdit;
+class QListWidget;
+class QListWidgetItem;
+class QPushButton;
+class QToolButton;
 class QStackedWidget;
 class QThreadPool;
-class QToolBar;
 class QTimer;
 
 class MainWindow final : public QMainWindow {
@@ -37,64 +44,130 @@ public:
     void applyLocalFromCli(int field, int value);
     void previewMaskFromCli(int mask, int semantic);
     void applyPortraitFromCli(int field, int value);
+    void applyReshapeFromCli(int field, int value);
+    /// Self-test hook: set the master curve to (0,0)-(0.5,midY)-(1,1).
+    void applyCurveFromCli(int channel, double midY);
+    /// Self-test hook: create a custom mask (0 radial, 1 linear, 2 brush)
+    /// with default geometry and select it.
+    void applyCustomFromCli(int type);
     bool exportFromCli(const QString &path);
     void setRightTabFromCli(int index);
+    void showMaskListFromCli();
     void setZoomFromCli(qreal zoom);
 
 private:
-    void buildToolBar();
+    QWidget *buildSidebar();
+    QWidget *buildTopBar();
+    QWidget *buildEditorPage();
+    void refreshSidebar();
+    void updateTopBar();
+    void exportPhoto();
     void buildCentral();
     void buildStatusBar();
     void openPhoto();
     void createProject();
     void deleteProject(const QString &path);
-    void showProjectManager();
+    void showLibraryView();
     void showEditor();
     void loadProject(const QString &path);
     void selectPhoto(int index);
+    void completePhotoOpen(const QString &path, bool success);
+    void finishPhotoSelection(int index, const QString &path);
     void persistAdjustment(int field, int value);
     void persistHsl(int sector, int component, int value);
     void persistLocal(int field, int value);
+    void persistCurrentLocalSlot();
+    void loadLocalSelection(int mask, int semantic);
+    // Custom mask management (mask7..14 == custom slots 0..7, semantic 0).
+    QJsonObject localMasksObject() const;
+    void storeLocalMasksObject(const QJsonObject &localMasks);
+    int currentLocalRecord() const; // 0..109, -1 when no record selected
+    void refreshCustomList();
+    void selectCustomSlot(int slot);
+    void createCustomMask(int type, const QJsonObject &seed);
+    void deleteCustomMask(int slot);
+    void armCustomTool(int tool);
+    void installCustomEditHooks();
+    void applyToolParamsToSelection();
+    QSize customBankSize() const;
+    void rebuildCustomBank();
+    void uploadLocalCurves(const QJsonObject &localMasks);
+    void showCustomOverlay(int slot); // sticky red overlay for a custom slot
+    QJsonObject dragMaskDraft() const; // live geometry while dragging
     void persistPortrait(int field, int value);
-    void persistReshape(int field, int value);
-    void startAnalysis(const QString &path);
+    void startAnalysis(const QString &path, bool forceRefresh = false);
     void applyAnalysis(PmAnalysisResult *result);
+    void uploadCachedAnalysisMasks();
     void updateMaskOverlay();
     void updateMaskOverlay(int mask, int semantic);
     void buildFaceThumbs();
-    void updateGeometry();
+    void uploadPortraitMask();
+    void uploadReshapeGeometry();
     void scheduleProjectSave();
     void saveProjectNow();
 
     GalleryPanel *gallery_ = nullptr;
     QStackedWidget *pages_ = nullptr;
-    QWidget *projectPage_ = nullptr;
     QWidget *editorPage_ = nullptr;
+    QWidget *sidebar_ = nullptr;
+    QWidget *inspector_ = nullptr;
+    QListWidget *projectList_ = nullptr;
+    QLineEdit *projectSearch_ = nullptr;
+    QLabel *sidebarCount_ = nullptr;
+    QLabel *topTitle_ = nullptr;
+    QLabel *topMeta_ = nullptr;
+    QPushButton *backButton_ = nullptr;
+    QStackedWidget *rightStack_ = nullptr;
+    QToolButton *tabButtons_[3] = {};
+    HistogramWidget *histogram_ = nullptr;
     QAction *backAction_ = nullptr;
     QAction *importAction_ = nullptr;
     QAction *exportAction_ = nullptr;
-    QToolBar *toolBar_ = nullptr;
+    QAction *reanalyzeAction_ = nullptr;
     CanvasPanel *canvas_ = nullptr;
     AdjustmentPanel *adjustments_ = nullptr;
     LocalTonePanel *localTone_ = nullptr;
     PortraitPanel *portrait_ = nullptr;
-    QTabWidget *rightTabs_ = nullptr;
     FilmstripPanel *filmstrip_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     QTimer *projectSaveTimer_ = nullptr;
     ProjectStore project_;
     int currentPhotoIndex_ = -1;
+    int pendingPhotoIndex_ = -2;
+    QString pendingPhotoPath_;
+    QWidget *pendingPhotoPage_ = nullptr;
     QString currentPhotoPath_;
     PmAnalyzer *analyzer_ = nullptr;
     QThreadPool *analysisPool_ = nullptr;
     int analysisGeneration_ = 0;
+    int portraitMaskGeneration_ = 0;
+    int geometryGeneration_ = 0;
     int activeFace_ = -1;
     int hslTargetSector_ = -1;
     int hslTargetComponent_ = 0;
     int hslTargetStart_ = 0;
     QByteArray localMaskBank_;
+    QVector<uint32_t> retouchRects_;
+    QByteArray retouchRgba_;
     int localMaskWidth_ = 0;
     int localMaskHeight_ = 0;
+    QByteArray customMaskBank_;
+    int customMaskWidth_ = 0;
+    int customMaskHeight_ = 0;
+    int customBankGeneration_ = 0;
+    QSet<int> uploadedLocalCurves_; // record*4+channel currently in the engine
+    enum class DragMode : int {
+        Idle = -1,
+        Creating = -2,
+        SuppressReinstall = -3,
+    };
+    // Non-negative values identify the custom-mask slot being edited.
+    DragMode dragSlot_ = DragMode::Idle;
+    int dragHandle_ = -1; // 0 center/p0, 1 horizontal radius/p1, 2 vertical radius
+    QPointF dragAnchor_;  // normalized press point
+    QSizeF dragRadius_;   // live radial radii
+    QPointF dragPoint_;   // live linear endpoint / latest brush point
+    QVector<QPointF> brushStroke_;
     int currentLtMask_ = 0;
     int currentLtSemantic_ = 0;
     QVector<float> faceBoxes_; // normalized x0,y0,x1,y1 per detected face
@@ -102,4 +175,10 @@ private:
     QImage canvasFrame_;
     bool faceThumbsDirty_ = false;
     PmReshape reshape_ = {};
+    // Brush cursor ring state (normalized image coords, -1 hides).
+    QPointF brushCursor_;
+    bool brushCursorValid_ = false;
+
+protected:
+    void resizeEvent(QResizeEvent *event) override;
 };

@@ -19,6 +19,8 @@ public:
     void setPoints(int channel, const QVector<QPointF> &points);
     QVector<QPointF> points(int channel) const;
     void setHistogramImage(const QImage &image);
+    bool hasHeightForWidth() const override { return true; }
+    int heightForWidth(int width) const override { return width; }
 
 signals:
     void pointsChanged(int channel, const QVector<QPointF> &points);

@@ -1,5 +1,7 @@
 #include "HistogramWidget.h"
 
+#include "Theme.h"
+
 #include <QPainter>
 #include <QPainterPath>
 
@@ -7,9 +9,9 @@
 #include <array>
 
 HistogramWidget::HistogramWidget(QWidget *parent) : QWidget(parent) {
-    setMinimumHeight(116);
-    setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-    setStyleSheet(QStringLiteral("background:#20242a;border:1px solid #343a44;"));
+    setMinimumHeight(100);
+    setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Expanding);
+    setObjectName(QStringLiteral("histogramView"));
 }
 
 void HistogramWidget::setImage(const QImage &image) {
@@ -19,10 +21,20 @@ void HistogramWidget::setImage(const QImage &image) {
 
 void HistogramWidget::paintEvent(QPaintEvent *) {
     QPainter painter(this);
-    painter.setRenderHint(QPainter::Antialiasing, false);
-    painter.fillRect(rect(), QColor(QStringLiteral("#20242a")));
+    const QRectF plot = rect().adjusted(1, 1, -1, -1);
+    painter.fillRect(plot, QColor(Theme::Colors::kBg));
+
+    // Prototype grid: three horizontal + three vertical hairlines.
+    painter.setPen(QPen(QColor(Theme::Colors::kLine), 1));
+    for (int i = 1; i < 4; ++i) {
+        const qreal y = plot.top() + plot.height() * i / 4.0;
+        painter.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y));
+        const qreal x = plot.left() + plot.width() * i / 4.0;
+        painter.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()));
+    }
+
     if (image_.isNull()) {
-        painter.setPen(QColor(QStringLiteral("#7a828e")));
+        painter.setPen(QColor(Theme::Colors::kMuted));
         painter.drawText(rect(), Qt::AlignCenter, tr("直方图"));
         return;
     }
@@ -40,7 +52,7 @@ void HistogramWidget::paintEvent(QPaintEvent *) {
     const int peak = std::max({*std::max_element(red.begin(), red.end()),
                                *std::max_element(green.begin(), green.end()),
                                *std::max_element(blue.begin(), blue.end()), 1});
-    const QRectF plot = rect().adjusted(5, 5, -5, -5);
+    painter.setRenderHint(QPainter::Antialiasing, true);
     const auto drawChannel = [&](const std::array<int, 256> &bins, const QColor &color) {
         QPainterPath path;
         path.moveTo(plot.left(), plot.bottom());
@@ -49,13 +61,11 @@ void HistogramWidget::paintEvent(QPaintEvent *) {
             const qreal y = plot.bottom() - plot.height() * bins[i] / peak;
             path.lineTo(x, y);
         }
-        path.lineTo(plot.right(), plot.bottom());
-        path.closeSubpath();
-        painter.setPen(QPen(color, 1));
-        painter.setBrush(QColor(color.red(), color.green(), color.blue(), 42));
+        painter.setPen(QPen(color, 1.6));
+        painter.setBrush(Qt::NoBrush);
         painter.drawPath(path);
     };
-    drawChannel(red, QColor(238, 92, 92));
-    drawChannel(green, QColor(104, 202, 128));
-    drawChannel(blue, QColor(101, 151, 238));
+    drawChannel(red, QColor(Theme::Colors::kDanger));
+    drawChannel(green, QColor(Theme::Colors::kSuccess));
+    drawChannel(blue, QColor(Theme::Colors::kHistogramBlue));
 }

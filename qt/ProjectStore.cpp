@@ -146,6 +146,18 @@ void ProjectStore::setParam(int index, const QString &key, double value) {
     setPhotos(items);
 }
 
+void ProjectStore::setObjectParam(int index, const QString &key,
+                                  const QJsonObject &value) {
+    QJsonArray items = photos();
+    if (index < 0 || index >= items.size()) return;
+    QJsonObject photo = items[index].toObject();
+    QJsonObject params = photo.value(QStringLiteral("params")).toObject();
+    params.insert(key, value);
+    photo.insert(QStringLiteral("params"), params);
+    items[index] = photo;
+    setPhotos(items);
+}
+
 void ProjectStore::setHsl(int index, int sector, int component, double value) {
     if (sector < 0 || sector >= 8 || component < 0 || component >= 3) return;
     QJsonArray items = photos();

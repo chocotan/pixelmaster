@@ -1,15 +1,23 @@
 #include "CanvasPanel.h"
 
 #include "CanvasView.h"
+#include "LocalRecords.h"
 #include "pm_engine.h"
 
 #include <QFileInfo>
+#include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QImage>
+#include <QLabel>
+#include <QMetaObject>
 #include <QResizeEvent>
+#include <QThreadPool>
 #include <QTimer>
+#include <QToolButton>
+#include <QtConcurrent/QtConcurrentRun>
 
 #include <algorithm>
+#include <cstdio>
 #include <iterator>
 
 namespace {
@@ -32,13 +40,48 @@ enum AdjustmentField {
     FieldDehaze,
 };
 
+void storeLocalSlot(
+    std::array<float, PM_LOCAL_ADJUSTMENT_RECORDS * PM_LOCAL_ADJUSTMENT_VALUES> &bank,
+    int slot, const float (&local)[14]) {
+    if (slot >= 0)
+        std::copy(local + 2, local + 14, bank.begin() + slot * 12);
+}
+
 } // namespace
 
 CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
+    setObjectName(QStringLiteral("stage"));
     image_ = new CanvasView(this);
-    image_->setZoomCallback([this](qreal zoom) {
+    image_->setZoomCallback([this](qreal) {
+        emit statusMessage(tr("缩放 %1%").arg(zoomPercent()));
+        updateZoomLabel();
+        if (renderTimer_ != nullptr) renderTimer_->stop();
+        if (zoomRenderTimer_ != nullptr) zoomRenderTimer_->start();
+    });
+    // Bottom-right zoom badge, floating over the canvas like the prototype.
+    zoomLabel_ = new QLabel(image_);
+    zoomLabel_->setObjectName(QStringLiteral("zoomLabel"));
+    zoomLabel_->setAttribute(Qt::WA_TransparentForMouseEvents);
+    zoomLabel_->hide();
+    loadingLabel_ = new QLabel(tr("解码中…"), image_);
+    loadingLabel_->setObjectName(QStringLiteral("loadingLabel"));
+    loadingLabel_->setAlignment(Qt::AlignCenter);
+    loadingLabel_->setAttribute(Qt::WA_TransparentForMouseEvents);
+    loadingLabel_->hide();
+    originalButton_ = new QToolButton(image_);
+    originalButton_->setObjectName(QStringLiteral("originalButton"));
+    originalButton_->setText(tr("原图"));
+    originalButton_->setToolTip(tr("按住查看原图"));
+    originalButton_->setAutoRaise(false);
+    originalButton_->hide();
+    connect(originalButton_, &QToolButton::pressed, this, [this] {
+        showOriginal_ = true;
+        if (!originalFrame_.isNull()) image_->setImage(originalFrame_);
+    });
+    connect(originalButton_, &QToolButton::released, this, [this] {
+        showOriginal_ = false;
+        if (!lastFrame_.isNull()) image_->setImage(lastFrame_);
         scheduleRender();
-        emit statusMessage(tr("缩放 %1%").arg(qRound(zoom * 100.0)));
     });
     auto *layout = new QHBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -49,6 +92,12 @@ CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
     renderTimer_->setInterval(16);
     connect(renderTimer_, &QTimer::timeout, this, &CanvasPanel::reRender);
 
+    zoomRenderTimer_ = new QTimer(this);
+    zoomRenderTimer_->setSingleShot(true);
+    zoomRenderTimer_->setInterval(180);
+    connect(zoomRenderTimer_, &QTimer::timeout, this,
+            &CanvasPanel::reRenderZoomPreview);
+
     // The pre-curve histogram frame doubles render cost, so it only renders
     // after adjustments settle instead of on every interactive frame.
     histogramTimer_ = new QTimer(this);
@@ -57,10 +106,101 @@ CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
     connect(histogramTimer_, &QTimer::timeout, this,
             &CanvasPanel::renderHistogramFrames);
 
+    enginePool_ = new QThreadPool(this);
+    enginePool_->setMaxThreadCount(1);
+
+    renderWatcher_ = new QFutureWatcher<RenderResult>(this);
+    connect(renderWatcher_, &QFutureWatcher<RenderResult>::finished, this, [this] {
+        const quint64 serial = activeRenderSerial_;
+        const RenderResult result = renderWatcher_->result();
+        renderInFlight_ = false;
+        if (!result.image.isNull() && serial == renderSerial_) {
+            lastFrame_ = result.image;
+            image_->setImage(result.image);
+            emit frameReady(result.image);
+            emit rendered(result.gpuMs);
+        } else if (!result.error.isEmpty() && serial == renderSerial_) {
+            if (result.error.contains(QStringLiteral("Unavailable")) ||
+                result.error.contains(QStringLiteral("failed terminally"))) {
+                retryRenderer();
+            } else {
+                emit statusMessage(tr("渲染失败: %1").arg(result.error));
+            }
+        }
+        if (renderPending_) {
+            const int edge = pendingRenderEdge_;
+            renderPending_ = false;
+            QTimer::singleShot(0, this, [this, edge] { requestRender(edge); });
+        }
+    });
+
+    openWatcher_ = new QFutureWatcher<OpenResult>(this);
+    connect(openWatcher_, &QFutureWatcher<OpenResult>::finished, this, [this] {
+        const OpenResult result = openWatcher_->result();
+        const QString path = loadingPath_;
+        loading_ = false;
+        loadingPath_.clear();
+        loadingLabel_->hide();
+        if (result.source == nullptr) {
+            emit statusMessage(tr("解码失败: %1").arg(result.error));
+            emit photoOpened(path, false);
+            return;
+        }
+        source_ = result.source;
+        sourceWidth_ = result.width;
+        sourceHeight_ = result.height;
+        customBank_.clear();
+        customBankWidth_ = customBankHeight_ = 0;
+        analysisBank_.clear();
+        analysisBankWidth_ = analysisBankHeight_ = 0;
+        retouchRects_.clear();
+        retouchRgba_.clear();
+        faceMask_ = {};
+        geometryFaces_ = 0;
+        geometryValues_.clear();
+        originalFrame_ = result.original;
+        showOriginal_ = false;
+        image_->resetView();
+        updateZoomLabel();
+        emit sourceWhiteBalance(result.kelvin, result.tint);
+        curveHistogramDirty_ = true;
+        topHistogramDirty_ = true;
+        emit photoOpened(path, true);
+        histogramTimer_->start();
+        reRender();
+    });
+
+    histogramWatcher_ = new QFutureWatcher<QPair<QImage, QImage>>(this);
+    connect(histogramWatcher_, &QFutureWatcher<QPair<QImage, QImage>>::finished,
+            this, [this] {
+        const QPair<QImage, QImage> frames = histogramWatcher_->result();
+        histogramInFlight_ = false;
+        if (activeHistogramSourceSerial_ == sourceSerial_) {
+            if (!frames.first.isNull()) emit histogramReady(frames.first);
+            if (!frames.second.isNull()) emit curveHistogramReady(frames.second);
+        }
+        if (histogramPending_) {
+            histogramPending_ = false;
+            QTimer::singleShot(0, this, &CanvasPanel::renderHistogramFrames);
+        }
+    });
+
     engine_ = pm_engine_create(nullptr);
 }
 
 CanvasPanel::~CanvasPanel() {
+    if (openWatcher_ != nullptr)
+        openWatcher_->waitForFinished();
+    if (loading_ && openWatcher_ != nullptr) {
+        const OpenResult result = openWatcher_->result();
+        if (result.source != nullptr) source_ = result.source;
+    }
+    if (renderWatcher_ != nullptr)
+        renderWatcher_->waitForFinished();
+    if (histogramWatcher_ != nullptr)
+        histogramWatcher_->waitForFinished();
+    if (enginePool_ != nullptr)
+        enginePool_->waitForDone();
     if (source_ != nullptr) {
         pm_source_free(static_cast<PmSource *>(source_));
         source_ = nullptr;
@@ -72,48 +212,73 @@ CanvasPanel::~CanvasPanel() {
 }
 
 bool CanvasPanel::openPhoto(const QString &path) {
-    if (engine_ == nullptr) {
+    const QFileInfo file(path);
+    if (engine_ == nullptr || enginePool_ == nullptr) {
         emit statusMessage(tr("引擎不可用"));
         return false;
     }
-    const QByteArray native = QFileInfo(path).absoluteFilePath().toUtf8();
-    if (source_ != nullptr) {
-        pm_source_free(static_cast<PmSource *>(source_));
-        source_ = nullptr;
-    }
-    PmSource *source = pm_source_open(static_cast<PmEngine *>(engine_), native.constData());
-    if (source == nullptr) {
-        emit statusMessage(tr("解码失败: %1")
-                               .arg(QString::fromUtf8(pm_engine_last_error(static_cast<PmEngine *>(engine_)))));
+    if (loading_) {
+        emit statusMessage(tr("照片仍在解码"));
         return false;
     }
-    source_ = source;
-    pm_source_dimensions(source, &sourceWidth_, &sourceHeight_);
-    float kelvin = 0.0f, tint = 0.0f;
-    if (pm_source_white_balance(source, &kelvin, &tint) != 0) {
-        kelvin = 0.0f;
-        tint = 0.0f;
-    }
-    emit sourceWhiteBalance(kelvin, tint);
-    if (pm_engine_load_source(static_cast<PmEngine *>(engine_), source) != 0) {
-        emit statusMessage(tr("加载失败: %1")
-                               .arg(QString::fromUtf8(pm_engine_last_error(static_cast<PmEngine *>(engine_)))));
-        pm_source_free(source);
-        source_ = nullptr;
+    if (!file.isFile()) {
+        emit statusMessage(tr("照片不存在: %1").arg(file.absoluteFilePath()));
         return false;
     }
-    image_->resetView();
-    curveHistogramDirty_ = true;
-    topHistogramDirty_ = true;
-    if (histogramTimer_ != nullptr) {
-        histogramTimer_->start();
-    }
-    reRender();
-    return true;
-}
 
-PmEngine *CanvasPanel::engineHandle() const {
-    return static_cast<PmEngine *>(engine_);
+    loading_ = true;
+    loadingPath_ = file.absoluteFilePath();
+    ++sourceSerial_;
+    ++renderSerial_;
+    renderPending_ = false;
+    renderTimer_->stop();
+    zoomRenderTimer_->stop();
+    histogramTimer_->stop();
+    loadingLabel_->show();
+    positionLoadingLabel();
+    loadingLabel_->raise();
+    emit statusMessage(tr("解码中…"));
+
+    const QByteArray native = loadingPath_.toUtf8();
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    PmSource *oldSource = static_cast<PmSource *>(source_);
+    openWatcher_->setFuture(QtConcurrent::run(enginePool_, [engine, oldSource, native] {
+        OpenResult result;
+        result.source = pm_source_open(engine, native.constData());
+        if (result.source == nullptr) {
+            result.error = QString::fromUtf8(pm_engine_last_error(engine));
+            return result;
+        }
+        pm_source_dimensions(result.source, &result.width, &result.height);
+        if (pm_source_white_balance(result.source, &result.kelvin, &result.tint) != 0) {
+            result.kelvin = 0.0f;
+            result.tint = 0.0f;
+        }
+        if (pm_engine_load_source(engine, result.source) != 0) {
+            result.error = QString::fromUtf8(pm_engine_last_error(engine));
+            pm_source_free(result.source);
+            result.source = nullptr;
+            return result;
+        }
+        if (oldSource != nullptr) pm_source_free(oldSource);
+
+        const qreal scale = qMin(1.0, 4096.0 / qMax(result.width, result.height));
+        const unsigned width = static_cast<unsigned>(
+            qMax(1, qRound(result.width * scale)));
+        const unsigned height = static_cast<unsigned>(
+            qMax(1, qRound(result.height * scale)));
+        PmAdjustments neutral{};
+        PmFrame *frame = pm_engine_render(engine, width, height, &neutral);
+        if (frame != nullptr) {
+            const QImage image(frame->rgba, static_cast<int>(frame->width),
+                               static_cast<int>(frame->height),
+                               QImage::Format_RGBA8888);
+            result.original = image.copy();
+            pm_frame_free(frame);
+        }
+        return result;
+    }));
+    return true;
 }
 
 void CanvasPanel::refresh() { scheduleRender(); }
@@ -121,21 +286,179 @@ void CanvasPanel::refresh() { scheduleRender(); }
 void CanvasPanel::setZoom(qreal zoom) { image_->setZoom(zoom); }
 
 bool CanvasPanel::exportJpeg(const QString &path, int quality) {
-    if (engine_ == nullptr || source_ == nullptr) {
+    if (engine_ == nullptr || source_ == nullptr || loading_) {
         emit statusMessage(tr("没有可导出的照片"));
         return false;
     }
+    enginePool_->waitForDone();
     const QByteArray native = QFileInfo(path).absoluteFilePath().toUtf8();
     const PmAdjustments adjustments = currentAdjustments();
     if (pm_engine_export_jpeg(static_cast<PmEngine *>(engine_), native.constData(),
                               static_cast<uint8_t>(qBound(1, quality, 100)),
                               &adjustments) != 0) {
-        emit statusMessage(tr("导出失败: %1")
-                               .arg(QString::fromUtf8(pm_engine_last_error(static_cast<PmEngine *>(engine_)))));
+        const char *error = pm_engine_last_error(static_cast<PmEngine *>(engine_));
+        std::fprintf(stderr, "[qt-export] %s\n", error == nullptr ? "unknown error" : error);
+        emit statusMessage(tr("导出失败: %1").arg(QString::fromUtf8(error)));
         return false;
     }
     emit statusMessage(tr("已导出 %1").arg(QFileInfo(path).fileName()));
     return true;
+}
+
+void CanvasPanel::retryRenderer() {
+    if (engine_ == nullptr || enginePool_ == nullptr) return;
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    const QByteArray customBank = customBank_;
+    const int customWidth = customBankWidth_;
+    const int customHeight = customBankHeight_;
+    const QByteArray analysisBank = analysisBank_;
+    const int analysisWidth = analysisBankWidth_;
+    const int analysisHeight = analysisBankHeight_;
+    const QVector<uint32_t> rects = retouchRects_;
+    const QByteArray rgba = retouchRgba_;
+    const QImage faceMask = faceMask_;
+    const unsigned geometryFaces = geometryFaces_;
+    const QVector<float> geometry = geometryValues_;
+    enginePool_->start([this, engine, customBank, customWidth, customHeight,
+                        analysisBank, analysisWidth, analysisHeight, rects, rgba,
+                        faceMask, geometryFaces, geometry] {
+        int status = pm_engine_retry_renderer(engine);
+        if (status == 0 && !customBank.isEmpty())
+            status = pm_engine_set_custom_mask_bank(
+                engine, customWidth, customHeight, 8,
+                reinterpret_cast<const uint8_t *>(customBank.constData()),
+                static_cast<uintptr_t>(customBank.size()));
+        if (status == 0) status = pm_engine_clear_analysis_masks(engine);
+        if (status == 0 && !analysisBank.isEmpty())
+            status = pm_engine_set_local_mask_bank(
+                engine, analysisWidth, analysisHeight,
+                PM_LOCAL_ADJUSTMENT_PERSON_SLOTS * PM_LOCAL_ADJUSTMENT_SEMANTICS,
+                reinterpret_cast<const uint8_t *>(analysisBank.constData()),
+                static_cast<uintptr_t>(analysisBank.size()));
+        if (status == 0)
+            status = pm_engine_set_retouch_patches(
+                engine, static_cast<uint32_t>(rects.size() / 4), rects.constData(),
+                static_cast<uintptr_t>(rects.size()),
+                reinterpret_cast<const uint8_t *>(rgba.constData()),
+                static_cast<uintptr_t>(rgba.size()));
+        if (status == 0 && !faceMask.isNull())
+            status = pm_engine_set_face_mask_rgba(
+                engine, faceMask.width(), faceMask.height(), faceMask.constBits(),
+                static_cast<uintptr_t>(faceMask.sizeInBytes()));
+        if (status == 0 && !geometry.isEmpty())
+            status = pm_engine_set_geometry_anchors(
+                engine, geometryFaces, geometry.constData(),
+                static_cast<uintptr_t>(geometry.size()));
+        const QString error =
+            status == 0 ? QString() : QString::fromUtf8(pm_engine_last_error(engine));
+        QMetaObject::invokeMethod(this, [this, status, error] {
+            if (status != 0) {
+                reportEngineError(tr("渲染器重启失败"), error);
+                return;
+            }
+            emit rendererRestarted();
+            scheduleRender();
+        });
+    });
+}
+
+void CanvasPanel::clearAnalysisMasks() {
+    analysisBank_.clear();
+    analysisBankWidth_ = analysisBankHeight_ = 0;
+    retouchRects_.clear();
+    retouchRgba_.clear();
+    faceMask_ = {};
+    geometryFaces_ = 0;
+    geometryValues_.clear();
+    if (engine_ == nullptr || enginePool_ == nullptr) return;
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    enginePool_->start([this, engine] {
+        const int status = pm_engine_clear_analysis_masks(engine);
+        const QString error = status == 0 ? QString() : QString::fromUtf8(pm_engine_last_error(engine));
+        if (status != 0)
+            QMetaObject::invokeMethod(this, [this, error] {
+                reportEngineError(tr("清除 AI 蒙版失败"), error);
+            });
+    });
+}
+
+void CanvasPanel::setLocalMaskBank(int width, int height, const QByteArray &bank) {
+    if (engine_ == nullptr || enginePool_ == nullptr || width <= 0 || height <= 0 || bank.isEmpty())
+        return;
+    analysisBank_ = bank;
+    analysisBankWidth_ = width;
+    analysisBankHeight_ = height;
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    enginePool_->start([this, engine, width, height, bank] {
+        const int status = pm_engine_set_local_mask_bank(
+            engine, static_cast<uint32_t>(width), static_cast<uint32_t>(height),
+            PM_LOCAL_ADJUSTMENT_PERSON_SLOTS * PM_LOCAL_ADJUSTMENT_SEMANTICS,
+            reinterpret_cast<const uint8_t *>(bank.constData()),
+            static_cast<uintptr_t>(bank.size()));
+        const QString error = status == 0 ? QString() : QString::fromUtf8(pm_engine_last_error(engine));
+        if (status != 0)
+            QMetaObject::invokeMethod(this, [this, error] {
+                reportEngineError(tr("AI 蒙版上传失败"), error);
+            });
+    });
+}
+
+void CanvasPanel::setRetouchPatches(const QVector<uint32_t> &rects,
+                                    const QByteArray &rgba) {
+    if (engine_ == nullptr || enginePool_ == nullptr || rects.size() % 4 != 0) return;
+    retouchRects_ = rects;
+    retouchRgba_ = rgba;
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    enginePool_->start([this, engine, rects, rgba] {
+        const int status = pm_engine_set_retouch_patches(
+            engine, static_cast<uint32_t>(rects.size() / 4), rects.constData(),
+            static_cast<uintptr_t>(rects.size()),
+            reinterpret_cast<const uint8_t *>(rgba.constData()),
+            static_cast<uintptr_t>(rgba.size()));
+        const QString error = status == 0 ? QString() : QString::fromUtf8(pm_engine_last_error(engine));
+        if (status != 0)
+            QMetaObject::invokeMethod(this, [this, error] {
+                reportEngineError(tr("瑕疵修复数据上传失败"), error);
+            });
+    });
+}
+
+void CanvasPanel::setFaceMask(const QImage &mask) {
+    if (engine_ == nullptr || enginePool_ == nullptr || mask.isNull()) return;
+    const QImage owned = mask.convertToFormat(QImage::Format_RGBA8888);
+    faceMask_ = owned;
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    enginePool_->start([this, engine, owned] {
+        const int status = pm_engine_set_face_mask_rgba(
+            engine, static_cast<uint32_t>(owned.width()),
+            static_cast<uint32_t>(owned.height()), owned.constBits(),
+            static_cast<uintptr_t>(owned.sizeInBytes()));
+        const QString error = status == 0 ? QString() : QString::fromUtf8(pm_engine_last_error(engine));
+        QMetaObject::invokeMethod(this, [this, status, error] {
+            if (status != 0)
+                reportEngineError(tr("人像蒙版上传失败"), error);
+            else
+                scheduleRender();
+        });
+    });
+}
+
+void CanvasPanel::setGeometryAnchors(unsigned faces, const QVector<float> &values) {
+    if (engine_ == nullptr || enginePool_ == nullptr) return;
+    geometryFaces_ = faces;
+    geometryValues_ = values;
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    enginePool_->start([this, engine, faces, values] {
+        const int status = pm_engine_set_geometry_anchors(
+            engine, faces, values.constData(), static_cast<uintptr_t>(values.size()));
+        const QString error = status == 0 ? QString() : QString::fromUtf8(pm_engine_last_error(engine));
+        QMetaObject::invokeMethod(this, [this, status, error] {
+            if (status != 0)
+                reportEngineError(tr("人脸几何上传失败"), error);
+            else
+                scheduleRender();
+        });
+    });
 }
 
 void CanvasPanel::setAdjustment(int field, int value) {
@@ -183,20 +506,19 @@ void CanvasPanel::setAdjustments(const PmAdjustments &adjustments) {
         adjustments.lt_clarity,    adjustments.lt_dehaze,
         adjustments.lt_vibrance,   adjustments.lt_saturation};
     std::copy(std::begin(local), std::end(local), std::begin(local_));
-    const float portrait[10] = {
-        adjustments.skin_smooth, adjustments.blemish,
-        adjustments.keep_texture, adjustments.deoil,
-        adjustments.skin_texture, adjustments.skin_glow,
-        adjustments.skin_whiten, adjustments.skin_ruddy,
-        adjustments.face_bright, adjustments.face_skin_uniform};
-    std::copy(std::begin(portrait), std::end(portrait), std::begin(portrait_));
-    const float reshape[10] = {
-        adjustments.face_slim, adjustments.face_small,
-        adjustments.v_face, adjustments.chin_len,
-        adjustments.chin_sharp, adjustments.eye_size,
-        adjustments.eye_dist, adjustments.nose_size,
-        adjustments.mouth_size, adjustments.mouth_width};
-    std::copy(std::begin(reshape), std::end(reshape), std::begin(reshape_));
+    std::copy(&adjustments.lt_adjustment_bank[0],
+              &adjustments.lt_adjustment_bank[0] + localAdjustments_.size(),
+              localAdjustments_.begin());
+    storeLocalSlot(localAdjustments_, localRecordFor(local_[0], local_[1]), local_);
+    std::copy(&adjustments.lt_hsl_bank[0],
+              &adjustments.lt_hsl_bank[0] + localHslBank_.size(),
+              localHslBank_.begin());
+    std::copy(&adjustments.lt_curve_active[0],
+              &adjustments.lt_curve_active[0] + localCurveActive_.size(),
+              localCurveActive_.begin());
+    neutralGraySmooth_ = adjustments.skin_smooth;
+    blemish_ = adjustments.blemish;
+    waterySmooth_ = adjustments.skin_glow;
     curveHistogramDirty_ = true;
     topHistogramDirty_ = true;
     scheduleRender();
@@ -205,22 +527,45 @@ void CanvasPanel::setAdjustments(const PmAdjustments &adjustments) {
 void CanvasPanel::setLocalAdjustment(int field, int value) {
     if (field < 0 || field >= 14) return;
     local_[field] = field == 2 ? value / 100.0f * 5.0f : static_cast<float>(value);
+    if (field >= 2) {
+        const int active = localRecordFor(local_[0], local_[1]);
+        if (active >= 0)
+            localAdjustments_[active * 12 + field - 2] = local_[field];
+    }
     curveHistogramDirty_ = true;
     topHistogramDirty_ = true;
     scheduleRender();
 }
 
-void CanvasPanel::setReshapeAdjustment(int field, int value) {
-    if (field < 0 || field >= 10) return;
-    reshape_[field] = static_cast<float>(value);
+void CanvasPanel::setLocalAdjustments(const PmAdjustments &adjustments) {
+    const float local[14] = {
+        adjustments.lt_mask,       adjustments.lt_semantic,
+        adjustments.lt_exposure,   adjustments.lt_contrast,
+        adjustments.lt_brightness, adjustments.lt_highlights,
+        adjustments.lt_shadows,    adjustments.lt_whites,
+        adjustments.lt_blacks,     adjustments.lt_texture,
+        adjustments.lt_clarity,    adjustments.lt_dehaze,
+        adjustments.lt_vibrance,   adjustments.lt_saturation};
+    std::copy(std::begin(local), std::end(local), std::begin(local_));
+    std::copy(&adjustments.lt_adjustment_bank[0],
+              &adjustments.lt_adjustment_bank[0] + localAdjustments_.size(),
+              localAdjustments_.begin());
+    storeLocalSlot(localAdjustments_, localRecordFor(local_[0], local_[1]), local_);
     curveHistogramDirty_ = true;
     topHistogramDirty_ = true;
     scheduleRender();
 }
 
 void CanvasPanel::setPortraitAdjustment(int field, int value) {
-    if (field < 0 || field >= 10) return;
-    portrait_[field] = static_cast<float>(value);
+    const float bounded = static_cast<float>(qBound(0, value, 100));
+    if (field == 0)
+        neutralGraySmooth_ = bounded;
+    else if (field == 1)
+        blemish_ = bounded;
+    else if (field == 5)
+        waterySmooth_ = bounded;
+    else
+        return;
     curveHistogramDirty_ = true;
     topHistogramDirty_ = true;
     scheduleRender();
@@ -274,26 +619,33 @@ PmAdjustments CanvasPanel::currentAdjustments() const {
     adj.lt_dehaze = local_[11];
     adj.lt_vibrance = local_[12];
     adj.lt_saturation = local_[13];
-    adj.skin_smooth = portrait_[0];
-    adj.blemish = portrait_[1];
-    adj.keep_texture = portrait_[2];
-    adj.deoil = portrait_[3];
-    adj.skin_texture = portrait_[4];
-    adj.skin_glow = portrait_[5];
-    adj.skin_whiten = portrait_[6];
-    adj.skin_ruddy = portrait_[7];
-    adj.face_bright = portrait_[8];
-    adj.face_skin_uniform = portrait_[9];
-    adj.face_slim = reshape_[0];
-    adj.face_small = reshape_[1];
-    adj.v_face = reshape_[2];
-    adj.chin_len = reshape_[3];
-    adj.chin_sharp = reshape_[4];
-    adj.eye_size = reshape_[5];
-    adj.eye_dist = reshape_[6];
-    adj.nose_size = reshape_[7];
-    adj.mouth_size = reshape_[8];
-    adj.mouth_width = reshape_[9];
+    std::copy(localAdjustments_.begin(), localAdjustments_.end(),
+              &adj.lt_adjustment_bank[0]);
+    std::copy(localHslBank_.begin(), localHslBank_.end(), &adj.lt_hsl_bank[0]);
+    std::copy(localCurveActive_.begin(), localCurveActive_.end(),
+              &adj.lt_curve_active[0]);
+    adj.skin_smooth = neutralGraySmooth_;
+    adj.blemish = blemish_;
+    adj.skin_glow = waterySmooth_;
+    return adj;
+}
+
+PmAdjustments CanvasPanel::currentLocalAdjustments() const {
+    PmAdjustments adj = {};
+    adj.lt_mask = local_[0];
+    adj.lt_semantic = local_[1];
+    adj.lt_exposure = local_[2];
+    adj.lt_contrast = local_[3];
+    adj.lt_brightness = local_[4];
+    adj.lt_highlights = local_[5];
+    adj.lt_shadows = local_[6];
+    adj.lt_whites = local_[7];
+    adj.lt_blacks = local_[8];
+    adj.lt_texture = local_[9];
+    adj.lt_clarity = local_[10];
+    adj.lt_dehaze = local_[11];
+    adj.lt_vibrance = local_[12];
+    adj.lt_saturation = local_[13];
     return adj;
 }
 
@@ -321,44 +673,47 @@ QSize CanvasPanel::histogramTargetSize() const {
 }
 
 void CanvasPanel::renderHistogramFrames() {
-    if (engine_ == nullptr || source_ == nullptr || sourceWidth_ == 0) {
+    if (loading_ || engine_ == nullptr || source_ == nullptr || sourceWidth_ == 0) return;
+    if (histogramInFlight_) {
+        histogramPending_ = true;
         return;
     }
+    const bool needTop = topHistogramDirty_;
+    const bool needCurve = curveHistogramDirty_;
+    if (!needTop && !needCurve) return;
+    topHistogramDirty_ = false;
+    curveHistogramDirty_ = false;
+    histogramInFlight_ = true;
+    activeHistogramSourceSerial_ = sourceSerial_;
     const QSize target = histogramTargetSize();
-    if (topHistogramDirty_) {
-        topHistogramDirty_ = false;
-        const PmAdjustments adj = currentAdjustments();
-        PmFrame *frame = pm_engine_render(static_cast<PmEngine *>(engine_),
-                                          static_cast<unsigned>(target.width()),
-                                          static_cast<unsigned>(target.height()),
-                                          &adj);
-        if (frame != nullptr) {
-            QImage image(frame->rgba, static_cast<int>(frame->width),
-                         static_cast<int>(frame->height),
-                         QImage::Format_RGBA8888);
-            emit histogramReady(image.copy());
-            pm_frame_free(frame);
-        }
-    }
-    if (curveHistogramDirty_) {
-        curveHistogramDirty_ = false;
-        PmAdjustments preCurve = currentAdjustments();
-        preCurve.apply_curve = 0.0f;
-        PmFrame *preFrame = pm_engine_render(static_cast<PmEngine *>(engine_),
-                                             static_cast<unsigned>(target.width()),
-                                             static_cast<unsigned>(target.height()),
-                                             &preCurve);
-        if (preFrame != nullptr) {
-            QImage preImage(preFrame->rgba, static_cast<int>(preFrame->width),
-                            static_cast<int>(preFrame->height),
-                            QImage::Format_RGBA8888);
-            emit curveHistogramReady(preImage.copy());
-            pm_frame_free(preFrame);
-        }
-    }
+    const PmAdjustments adj = currentAdjustments();
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    histogramWatcher_->setFuture(QtConcurrent::run(
+        enginePool_, [engine, target, adj, needTop, needCurve] {
+            auto render = [engine, target](const PmAdjustments &params) {
+                PmFrame *frame = pm_engine_render(
+                    engine, static_cast<unsigned>(target.width()),
+                    static_cast<unsigned>(target.height()), &params);
+                if (frame == nullptr) return QImage();
+                QImage image(frame->rgba, static_cast<int>(frame->width),
+                             static_cast<int>(frame->height),
+                             QImage::Format_RGBA8888);
+                QImage owned = image.copy();
+                pm_frame_free(frame);
+                return owned;
+            };
+            QImage top = needTop ? render(adj) : QImage();
+            QImage preCurve;
+            if (needCurve) {
+                PmAdjustments params = adj;
+                params.apply_curve = 0.0f;
+                preCurve = render(params);
+            }
+            return qMakePair(top, preCurve);
+        }));
 }
 
-QSize CanvasPanel::renderTargetSize() const {
+QSize CanvasPanel::renderTargetSize(int maximumEdge) const {
     if (sourceWidth_ == 0 || sourceHeight_ == 0 || image_ == nullptr)
         return {64, 64};
     const qreal fit = qMin(image_->width() / static_cast<qreal>(sourceWidth_),
@@ -367,7 +722,7 @@ QSize CanvasPanel::renderTargetSize() const {
     qreal width = sourceWidth_ * fit * image_->zoom() * density;
     qreal height = sourceHeight_ * fit * image_->zoom() * density;
     const qreal maximum = qMax(width, height);
-    qreal reduction = maximum > 4096.0 ? 4096.0 / maximum : 1.0;
+    qreal reduction = maximum > maximumEdge ? maximumEdge / maximum : 1.0;
     reduction = qMin(reduction, sourceWidth_ / qMax(width, 1.0));
     reduction = qMin(reduction, sourceHeight_ / qMax(height, 1.0));
     width *= reduction;
@@ -375,33 +730,41 @@ QSize CanvasPanel::renderTargetSize() const {
     return {qMax(64, qRound(width)), qMax(64, qRound(height))};
 }
 
-void CanvasPanel::reRender() {
-    if (engine_ == nullptr || source_ == nullptr || sourceWidth_ == 0) {
+void CanvasPanel::requestRender(int maximumEdge) {
+    if (loading_ || engine_ == nullptr || source_ == nullptr || sourceWidth_ == 0) return;
+    maximumEdge = qBound(512, maximumEdge, 4096);
+    const quint64 serial = ++renderSerial_;
+    if (renderInFlight_) {
+        renderPending_ = true;
+        pendingRenderEdge_ = maximumEdge;
         return;
     }
-    const QSize target = renderTargetSize();
-    const int outW = target.width();
-    const int outH = target.height();
-
-    const PmAdjustments adj = currentAdjustments();
-
-    PmFrame *frame = pm_engine_render(static_cast<PmEngine *>(engine_),
-                                      static_cast<unsigned>(outW),
-                                      static_cast<unsigned>(outH), &adj);
-    if (frame == nullptr) {
-        emit statusMessage(tr("渲染失败: %1")
-                               .arg(QString::fromUtf8(pm_engine_last_error(static_cast<PmEngine *>(engine_)))));
-        return;
-    }
-    QImage frameImage(frame->rgba, static_cast<int>(frame->width),
-                      static_cast<int>(frame->height), QImage::Format_RGBA8888);
-    const QImage ownedFrame = frameImage.copy();
-    lastFrame_ = ownedFrame;
-    image_->setImage(ownedFrame);
-    emit frameReady(ownedFrame);
-    emit rendered(frame->gpu_ms);
-    pm_frame_free(frame);
+    renderInFlight_ = true;
+    activeRenderSerial_ = serial;
+    const QSize target = renderTargetSize(maximumEdge);
+    const PmAdjustments adj = showOriginal_ ? PmAdjustments{} : currentAdjustments();
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    renderWatcher_->setFuture(QtConcurrent::run(enginePool_, [engine, target, adj] {
+        RenderResult result;
+        PmFrame *frame = pm_engine_render(
+            engine, static_cast<unsigned>(target.width()),
+            static_cast<unsigned>(target.height()), &adj);
+        if (frame == nullptr) {
+            result.error = QString::fromUtf8(pm_engine_last_error(engine));
+            return result;
+        }
+        QImage image(frame->rgba, static_cast<int>(frame->width),
+                     static_cast<int>(frame->height), QImage::Format_RGBA8888);
+        result.image = image.copy();
+        result.gpuMs = frame->gpu_ms;
+        pm_frame_free(frame);
+        return result;
+    }));
 }
+
+void CanvasPanel::reRenderZoomPreview() { requestRender(1536); }
+
+void CanvasPanel::reRender() { requestRender(2048); }
 
 void CanvasPanel::setCurvePoints(int channel, const QVector<QPointF> &points) {
     if (engine_ == nullptr || channel < 0 || channel > 3) {
@@ -413,14 +776,17 @@ void CanvasPanel::setCurvePoints(int channel, const QVector<QPointF> &points) {
         flat.append(static_cast<float>(point.x()));
         flat.append(static_cast<float>(point.y()));
     }
-    if (pm_engine_set_curve_points(static_cast<PmEngine *>(engine_),
-                                   static_cast<uint8_t>(channel),
-                                   flat.constData(),
-                                   static_cast<uintptr_t>(points.size())) != 0) {
-        emit statusMessage(tr("曲线更新失败: %1")
-                               .arg(QString::fromUtf8(pm_engine_last_error(static_cast<PmEngine *>(engine_)))));
-        return;
-    }
+    enginePool_->start([this, engine = static_cast<PmEngine *>(engine_),
+                        channel, flat = std::move(flat)] {
+        const int status = pm_engine_set_curve_points(
+            engine, static_cast<uint8_t>(channel), flat.constData(),
+            static_cast<uintptr_t>(flat.size() / 2));
+        const QString error = status == 0 ? QString() : QString::fromUtf8(pm_engine_last_error(engine));
+        if (status != 0)
+            QMetaObject::invokeMethod(this, [this, error] {
+                reportEngineError(tr("曲线更新失败"), error);
+            });
+    });
     topHistogramDirty_ = true;
     scheduleRender();
 }
@@ -429,9 +795,152 @@ void CanvasPanel::setMaskOverlay(const QImage &overlay) {
     image_->setOverlay(overlay);
 }
 
+void CanvasPanel::setLocalHslAdjustment(int record, int sector, int component,
+                                        int value) {
+    if (record < 0 || record >= PM_LOCAL_ADJUSTMENT_RECORDS || sector < 0 || sector >= 8 ||
+        component < 0 || component >= 3)
+        return;
+    localHslBank_[record * 24 + sector * 3 + component] =
+        static_cast<float>(qBound(-100, value, 100));
+    topHistogramDirty_ = true;
+    scheduleRender();
+}
+
+void CanvasPanel::setLocalCurveActive(int record, bool active) {
+    if (record < 0 || record >= PM_LOCAL_ADJUSTMENT_RECORDS) return;
+    localCurveActive_[record] = active ? uint8_t(1) : uint8_t(0);
+    topHistogramDirty_ = true;
+    scheduleRender();
+}
+
+void CanvasPanel::setLocalCurvePoints(int record, int channel,
+                                      const QVector<QPointF> &points) {
+    if (engine_ == nullptr || record < 0 || record >= PM_LOCAL_ADJUSTMENT_RECORDS || channel < 0 ||
+        channel > 3)
+        return;
+    QVector<float> flat;
+    flat.reserve(points.size() * 2);
+    for (const QPointF &point : points) {
+        flat.append(static_cast<float>(point.x()));
+        flat.append(static_cast<float>(point.y()));
+    }
+    enginePool_->start([this, engine = static_cast<PmEngine *>(engine_), record,
+                        channel, flat = std::move(flat)] {
+        const int status = pm_engine_set_local_curve_points(
+            engine, static_cast<uint8_t>(record), static_cast<uint8_t>(channel),
+            flat.constData(), static_cast<uintptr_t>(flat.size() / 2));
+        const QString error = status == 0 ? QString() : QString::fromUtf8(pm_engine_last_error(engine));
+        if (status != 0)
+            QMetaObject::invokeMethod(this, [this, error] {
+                reportEngineError(tr("局部曲线更新失败"), error);
+            });
+    });
+    topHistogramDirty_ = true;
+    scheduleRender();
+}
+
+void CanvasPanel::setCustomMaskBank(int width, int height,
+                                    const QByteArray &bank) {
+    customBank_ = bank;
+    customBankWidth_ = width;
+    customBankHeight_ = height;
+    if (engine_ == nullptr || width <= 0 || height <= 0 || bank.isEmpty())
+        return;
+    PmEngine *engine = static_cast<PmEngine *>(engine_);
+    enginePool_->start([this, engine, width, height, bank] {
+        const int status = pm_engine_set_custom_mask_bank(
+            engine, static_cast<uint32_t>(width), static_cast<uint32_t>(height), 8,
+            reinterpret_cast<const uint8_t *>(bank.constData()),
+            static_cast<uintptr_t>(bank.size()));
+        const QString error = status == 0 ? QString() : QString::fromUtf8(pm_engine_last_error(engine));
+        QMetaObject::invokeMethod(this, [this, status, error] {
+            if (status != 0)
+                reportEngineError(tr("自定义蒙版上传失败"), error);
+            else
+                scheduleRender();
+        });
+    });
+}
+
+void CanvasPanel::clearLocalRecord(int record) {
+    if (record < 0 || record >= PM_LOCAL_ADJUSTMENT_RECORDS) return;
+    std::fill_n(localAdjustments_.begin() + record * PM_LOCAL_ADJUSTMENT_VALUES,
+                PM_LOCAL_ADJUSTMENT_VALUES, 0.0f);
+    std::fill_n(localHslBank_.begin() + record * PM_LOCAL_ADJUSTMENT_HSL_VALUES,
+                PM_LOCAL_ADJUSTMENT_HSL_VALUES, 0.0f);
+    localCurveActive_[record] = uint8_t(0);
+    const QVector<QPointF> identity{{0.0, 0.0}, {1.0, 1.0}};
+    for (int channel = 0; channel < 4; ++channel)
+        setLocalCurvePoints(record, channel, identity);
+    topHistogramDirty_ = true;
+    scheduleRender();
+}
+
+void CanvasPanel::setMaskEditHooks(CanvasView::EditHooks hooks) {
+    image_->setEditHooks(std::move(hooks));
+}
+
+void CanvasPanel::setEditPaintHook(
+    std::function<void(QPainter &, const QRectF &)> hook) {
+    image_->setEditPaintHook(std::move(hook));
+}
+
+qreal CanvasPanel::imageUnitsPerWidgetPixel() const {
+    return image_->imageUnitsPerWidgetPixel();
+}
+
 void CanvasPanel::resizeEvent(QResizeEvent *event) {
     QWidget::resizeEvent(event);
     scheduleRender();
+    updateZoomLabel();
+    positionLoadingLabel();
+}
+
+void CanvasPanel::positionLoadingLabel() {
+    if (loadingLabel_ == nullptr || image_ == nullptr) return;
+    loadingLabel_->adjustSize();
+    loadingLabel_->move((image_->width() - loadingLabel_->width()) / 2,
+                        (image_->height() - loadingLabel_->height()) / 2);
+}
+
+void CanvasPanel::reportEngineError(const QString &operation,
+                                    const QString &error) {
+    emit statusMessage(error.isEmpty() ? operation
+                                       : tr("%1: %2").arg(operation, error));
+}
+
+void CanvasPanel::updateZoomLabel() {
+    if (zoomLabel_ == nullptr || image_ == nullptr) return;
+    if (sourceWidth_ == 0 || sourceHeight_ == 0 || image_->width() <= 1) {
+        zoomLabel_->hide();
+        if (originalButton_ != nullptr) originalButton_->hide();
+        return;
+    }
+    const int percent = zoomPercent();
+    const qreal zoom = image_->zoom();
+    zoomLabel_->setText(qAbs(zoom - 1.0) < 0.005
+                            ? tr("适合窗口 · %1%").arg(percent)
+                            : tr("%1%").arg(percent));
+    zoomLabel_->adjustSize();
+    zoomLabel_->move(image_->width() - zoomLabel_->width() - 16,
+                     image_->height() - zoomLabel_->height() - 14);
+    zoomLabel_->show();
+    zoomLabel_->raise();
+    if (originalButton_ != nullptr) {
+        originalButton_->adjustSize();
+        originalButton_->move(zoomLabel_->x() - originalButton_->width() - 8,
+                              zoomLabel_->y());
+        originalButton_->show();
+        originalButton_->raise();
+    }
+}
+
+int CanvasPanel::zoomPercent() const {
+    if (image_ == nullptr || sourceWidth_ == 0 || sourceHeight_ == 0)
+        return 100;
+    const qreal fit = qMin(image_->width() / static_cast<qreal>(sourceWidth_),
+                           image_->height() / static_cast<qreal>(sourceHeight_));
+    return qMax(1, qRound(fit * image_->zoom() * 100.0));
 }
 
 void CanvasPanel::setHslTargetActive(bool active) {

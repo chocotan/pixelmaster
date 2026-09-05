@@ -30,15 +30,23 @@ QImage photoImage(const QString &path) {
 } // namespace
 
 FilmstripPanel::FilmstripPanel(QWidget *parent) : QWidget(parent) {
-    setFixedHeight(124);
+    setObjectName(QStringLiteral("filmstrip"));
+    setFixedHeight(126);
     thumbs_ = new QListWidget(this);
+    thumbs_->setObjectName(QStringLiteral("filmstripList"));
     thumbs_->setViewMode(QListView::IconMode);
-    thumbs_->setIconSize(QSize(120, 76));
-    thumbs_->setResizeMode(QListView::Adjust);
+    thumbs_->setIconSize(QSize(82, 58));
+    thumbs_->setGridSize(QSize(92, 102));
+    thumbs_->setResizeMode(QListView::Fixed);
     thumbs_->setFlow(QListView::LeftToRight);
-    thumbs_->setSpacing(6);
+    thumbs_->setWrapping(false);
+    thumbs_->setSpacing(9);
+    thumbs_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    thumbs_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    thumbs_->setSelectionMode(QAbstractItemView::SingleSelection);
+    thumbs_->setFocusPolicy(Qt::NoFocus);
     auto *layout = new QHBoxLayout(this);
-    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setContentsMargins(14, 8, 14, 8);
     layout->addWidget(thumbs_);
     connect(thumbs_, &QListWidget::currentRowChanged, this,
             [this](int index) {
@@ -55,6 +63,8 @@ void FilmstripPanel::setProject(const ProjectStore &project) {
                                          project.photoName(index), thumbs_);
         item->setData(Qt::UserRole, path);
         item->setToolTip(path);
+        item->setTextAlignment(Qt::AlignHCenter | Qt::AlignBottom);
+        item->setSizeHint(QSize(92, 100));
         auto *watcher = new QFutureWatcher<QImage>(this);
         connect(watcher, &QFutureWatcher<QImage>::finished, this,
                 [this, watcher, index, path] {

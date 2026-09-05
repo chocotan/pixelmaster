@@ -27,6 +27,7 @@ public:
     bool appendPhotos(const QStringList &paths, QString *error = nullptr);
     void setCurrentIndex(int index);
     void setParam(int index, const QString &key, double value);
+    void setObjectParam(int index, const QString &key, const QJsonObject &value);
     void setHsl(int index, int sector, int component, double value);
     void setCurve(int index, int channel, const QJsonArray &points);
 

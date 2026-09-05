@@ -1,6 +1,7 @@
 #include "PortraitPanel.h"
 
 #include "ResetSlider.h"
+#include "ToolGroup.h"
 
 #include <QComboBox>
 #include <QHBoxLayout>
@@ -10,97 +11,115 @@
 #include <QVBoxLayout>
 
 PortraitPanel::PortraitPanel(QWidget *parent) : QWidget(parent) {
+    setObjectName(QStringLiteral("portraitPanel"));
     scroll_ = new QScrollArea(this);
     scroll_->setWidgetResizable(true);
+    scroll_->setFrameShape(QFrame::NoFrame);
+    scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto *outer = new QVBoxLayout(this);
     outer->setContentsMargins(0, 0, 0, 0);
     outer->addWidget(scroll_);
+
     auto *container = new QWidget;
     auto *layout = new QVBoxLayout(container);
-    layout->setContentsMargins(8, 8, 8, 8);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
     scroll_->setWidget(container);
 
-    status_ = new QLabel(tr("等待 AI 分析"), container);
+    auto *top = new QWidget(container);
+    auto *topLayout = new QVBoxLayout(top);
+    topLayout->setContentsMargins(14, 10, 14, 10);
+    topLayout->setSpacing(8);
+    status_ = new QLabel(tr("等待 AI 分析"), top);
+    status_->setObjectName(QStringLiteral("analysisStatus"));
     status_->setWordWrap(true);
-    layout->addWidget(status_);
-    target_ = new QComboBox(container);
+    topLayout->addWidget(status_);
+
+    auto *targetRow = new QHBoxLayout;
+    targetRow->setSpacing(9);
+    auto *targetLabel = new QLabel(tr("目标"), top);
+    targetLabel->setObjectName(QStringLiteral("rowLabel"));
+    targetLabel->setFixedWidth(76);
+    target_ = new QComboBox(top);
     target_->addItem(tr("所有人"), -1);
-    layout->addWidget(target_);
+    targetRow->addWidget(targetLabel);
+    targetRow->addWidget(target_, 1);
+    topLayout->addLayout(targetRow);
+    layout->addWidget(top);
     connect(target_, &QComboBox::currentIndexChanged, this, [this](int index) {
         emit targetChanged(target_->itemData(index).toInt());
     });
 
-    const QStringList names = {
-        tr("磨皮"), tr("祛斑祛痘"), tr("质感保留"), tr("祛油光"), tr("纹理度"),
-        tr("光泽度"), tr("美白"), tr("红润"), tr("面部提亮"), tr("肤色统一")};
-    for (int field = 0; field < names.size(); ++field) addSlider(names[field], field);
-    {
-        const QSignalBlocker blocker(sliders_[2]);
-        sliders_[2]->setValue(50);
-    }
-    auto *reshapeTitle = new QLabel(tr("面部重塑"), container);
-    reshapeTitle->setStyleSheet(QStringLiteral("font-weight:600;margin-top:10px;"));
-    layout->addWidget(reshapeTitle);
-    const QStringList reshapeNames = {
-        tr("瘦脸"), tr("小脸"), tr("V 脸"), tr("下巴长短"), tr("尖下巴"),
-        tr("大眼"), tr("眼距"), tr("鼻子大小"), tr("嘴巴大小"), tr("嘴宽")};
-    for (int field = 0; field < reshapeNames.size(); ++field)
-        addReshapeSlider(reshapeNames[field], field);
+    auto addControl = [this](ToolGroup *group, const QString &name, int field,
+                             ResetSlider *&slider, QLabel *&valueLabel) {
+        auto *rowWidget = new QWidget;
+        auto *row = new QHBoxLayout(rowWidget);
+        row->setContentsMargins(0, 0, 0, 0);
+        row->setSpacing(9);
+        auto *label = new QLabel(name, rowWidget);
+        label->setObjectName(QStringLiteral("rowLabel"));
+        label->setFixedWidth(76);
+        slider = new ResetSlider(Qt::Horizontal, rowWidget);
+        slider->setRange(0, 100);
+        valueLabel = new QLabel(QStringLiteral("0"), rowWidget);
+        valueLabel->setObjectName(QStringLiteral("valueOutput"));
+        valueLabel->setFixedWidth(52);
+        valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        row->addWidget(label);
+        row->addWidget(slider, 1);
+        row->addWidget(valueLabel);
+        group->body()->addWidget(rowWidget);
+        connect(slider, &QSlider::valueChanged, this,
+                [this, group, field, valueLabel](int value) {
+                    valueLabel->setText(QString::number(value));
+                    group->refreshReset();
+                    emit portraitChanged(field, value);
+                });
+    };
+
+    blemishGroup_ = new ToolGroup(tr("去除瑕疵"), container);
+    blemishGroup_->setResetCallback([this] { blemishSlider_->setValue(0); });
+    blemishGroup_->setModifiedCallback(
+        [this] { return blemishSlider_->value() != 0; });
+    layout->addWidget(blemishGroup_);
+    addControl(blemishGroup_, tr("祛斑祛痘"), 1, blemishSlider_, blemishValue_);
+
+    smoothingGroup_ = new ToolGroup(tr("磨皮"), container);
+    smoothingGroup_->setResetCallback([this] {
+        neutralGraySlider_->setValue(0);
+        waterySlider_->setValue(0);
+    });
+    smoothingGroup_->setModifiedCallback([this] {
+        return neutralGraySlider_->value() != 0 || waterySlider_->value() != 0;
+    });
+    layout->addWidget(smoothingGroup_);
+    addControl(smoothingGroup_, tr("中性灰磨皮"), 0, neutralGraySlider_,
+               neutralGrayValue_);
+    addControl(smoothingGroup_, tr("水润磨皮"), 5, waterySlider_, wateryValue_);
+
     layout->addStretch();
-}
-
-void PortraitPanel::addSlider(const QString &name, int field) {
-    auto *container = scroll_->widget();
-    auto *layout = qobject_cast<QVBoxLayout *>(container->layout());
-    auto *row = new QHBoxLayout;
-    auto *label = new QLabel(name, container);
-    label->setFixedWidth(72);
-    auto *slider = new ResetSlider(Qt::Horizontal, container);
-    sliders_[field] = slider;
-    row->addWidget(label);
-    row->addWidget(slider, 1);
-    layout->addLayout(row);
-    connect(slider, &QSlider::valueChanged, this,
-            [this, field](int value) { emit portraitChanged(field, value); });
-}
-
-void PortraitPanel::addReshapeSlider(const QString &name, int field) {
-    auto *container = scroll_->widget();
-    auto *layout = qobject_cast<QVBoxLayout *>(container->layout());
-    auto *row = new QHBoxLayout;
-    auto *label = new QLabel(name, container);
-    label->setFixedWidth(72);
-    auto *slider = new ResetSlider(Qt::Horizontal, container);
-    slider->setEnabled(false);
-    reshapeSliders_[field] = slider;
-    row->addWidget(label);
-    row->addWidget(slider, 1);
-    layout->addLayout(row);
-    connect(slider, &QSlider::valueChanged, this,
-            [this, field](int value) { emit reshapeChanged(field, value); });
+    blemishGroup_->refreshReset();
+    smoothingGroup_->refreshReset();
 }
 
 void PortraitPanel::setAdjustments(const PmAdjustments &adjustments) {
-    const int values[10] = {
-        qRound(adjustments.skin_smooth), qRound(adjustments.blemish),
-        qRound(adjustments.keep_texture), qRound(adjustments.deoil),
-        qRound(adjustments.skin_texture), qRound(adjustments.skin_glow),
-        qRound(adjustments.skin_whiten), qRound(adjustments.skin_ruddy),
-        qRound(adjustments.face_bright), qRound(adjustments.face_skin_uniform)};
-    for (int field = 0; field < 10; ++field) {
-        const QSignalBlocker blocker(sliders_[field]);
-        sliders_[field]->setValue(qBound(-100, values[field], 100));
+    const struct {
+        ResetSlider *slider;
+        QLabel *label;
+        float value;
+    } controls[] = {
+        {neutralGraySlider_, neutralGrayValue_, adjustments.skin_smooth},
+        {blemishSlider_, blemishValue_, adjustments.blemish},
+        {waterySlider_, wateryValue_, adjustments.skin_glow},
+    };
+    for (const auto &control : controls) {
+        const int value = qBound(0, qRound(control.value), 100);
+        const QSignalBlocker blocker(control.slider);
+        control.slider->setValue(value);
+        control.label->setText(QString::number(value));
     }
-    const int reshape[10] = {
-        qRound(adjustments.face_slim), qRound(adjustments.face_small),
-        qRound(adjustments.v_face), qRound(adjustments.chin_len),
-        qRound(adjustments.chin_sharp), qRound(adjustments.eye_size),
-        qRound(adjustments.eye_dist), qRound(adjustments.nose_size),
-        qRound(adjustments.mouth_size), qRound(adjustments.mouth_width)};
-    for (int field = 0; field < 10; ++field) {
-        const QSignalBlocker blocker(reshapeSliders_[field]);
-        reshapeSliders_[field]->setValue(qBound(-100, reshape[field], 100));
-    }
+    blemishGroup_->refreshReset();
+    smoothingGroup_->refreshReset();
 }
 
 void PortraitPanel::setAnalysisState(int faceCount, const QString &status) {
@@ -113,5 +132,4 @@ void PortraitPanel::setAnalysisState(int faceCount, const QString &status) {
         target_->addItem(tr("人脸 %1").arg(face + 1), face);
     const int match = target_->findData(previous);
     target_->setCurrentIndex(match >= 0 ? match : 0);
-    for (ResetSlider *slider : reshapeSliders_) slider->setEnabled(faceCount > 0);
 }

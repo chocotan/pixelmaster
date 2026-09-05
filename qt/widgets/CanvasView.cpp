@@ -1,5 +1,7 @@
 #include "CanvasView.h"
 
+#include "Theme.h"
+
 #include <QMouseEvent>
 #include <QPainter>
 #include <QWheelEvent>
@@ -47,12 +49,19 @@ QRectF CanvasView::imageRect() const {
 
 void CanvasView::paintEvent(QPaintEvent *) {
     QPainter painter(this);
-    painter.fillRect(rect(), QColor(QStringLiteral("#16181d")));
+    painter.fillRect(rect(), QColor(Theme::Colors::kCanvas));
     if (image_.isNull()) return;
+    const QRectF target = imageRect();
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-    painter.drawImage(imageRect(), image_);
+    painter.drawImage(target, image_);
     if (!overlay_.isNull()) {
-        painter.drawImage(imageRect(), overlay_);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        painter.drawImage(target, overlay_);
+    }
+    if (editPaintHook_) {
+        painter.save();
+        editPaintHook_(painter, target);
+        painter.restore();
     }
 }
 
@@ -85,8 +94,18 @@ QPointF CanvasView::toImage(const QPointF &widgetPos) const {
     return (widgetPos - imageRect().topLeft()) / scale;
 }
 
+qreal CanvasView::imageUnitsPerWidgetPixel() const {
+    const qreal scale = fitScale() * zoom_;
+    return scale > 0.0 ? 1.0 / scale : 1.0;
+}
+
 void CanvasView::mousePressEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton && !image_.isNull()) {
+        if (editHooks_.press && editHooks_.press(toImage(event->position()))) {
+            editDragging_ = true;
+            event->accept();
+            return;
+        }
         if (pressHook_ && pressHook_(toImage(event->position()))) {
             hookDragging_ = true;
             dragStart_ = event->position();
@@ -102,6 +121,15 @@ void CanvasView::mousePressEvent(QMouseEvent *event) {
 }
 
 void CanvasView::mouseMoveEvent(QMouseEvent *event) {
+    if (!image_.isNull() && editHooks_.hover) {
+        editHooks_.hover(toImage(event->position()));
+        update();
+    }
+    if (editDragging_) {
+        if (editHooks_.move) editHooks_.move(toImage(event->position()));
+        event->accept();
+        return;
+    }
     if (hookDragging_) {
         if (moveHook_) moveHook_(event->position() - dragStart_);
         event->accept();
@@ -113,7 +141,19 @@ void CanvasView::mouseMoveEvent(QMouseEvent *event) {
     event->accept();
 }
 
+void CanvasView::leaveEvent(QEvent *event) {
+    if (editHooks_.hover) editHooks_.hover(QPointF(-1.0, -1.0));
+    update();
+    QWidget::leaveEvent(event);
+}
+
 void CanvasView::mouseReleaseEvent(QMouseEvent *event) {
+    if (event->button() == Qt::LeftButton && editDragging_) {
+        editDragging_ = false;
+        if (editHooks_.release) editHooks_.release();
+        event->accept();
+        return;
+    }
     if (event->button() == Qt::LeftButton && hookDragging_) {
         hookDragging_ = false;
         if (releaseHook_) releaseHook_();

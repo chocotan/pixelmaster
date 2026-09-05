@@ -19,6 +19,11 @@ typedef struct PmAnalysisResult {
     uintptr_t face_mask_len;
     uint8_t *local_mask;
     uintptr_t local_mask_len;
+    /* Packed source-relative ModelScope RGBA patches and count x 4 rects. */
+    uint8_t *retouch_rgba;
+    uintptr_t retouch_rgba_len;
+    uint32_t *retouch_rects;
+    uintptr_t retouch_rects_len;
     /* face_count x 4 normalized (0..1) boxes in source-image space: x0,y0,x1,y1 */
     float *face_boxes;
     uintptr_t face_boxes_len;
@@ -49,6 +54,7 @@ PmAnalyzer *pm_analyzer_create(const char *models_dir);
 void pm_analyzer_free(PmAnalyzer *handle);
 const char *pm_analyzer_last_error(PmAnalyzer *handle);
 PmAnalysisResult *pm_analyzer_analyze_path(PmAnalyzer *handle, const char *path);
+PmAnalysisResult *pm_analyzer_analyze_path_refresh(PmAnalyzer *handle, const char *path);
 void pm_analysis_result_free(PmAnalysisResult *result);
 PmGeometry *pm_analyzer_build_geometry(PmAnalyzer *handle, int32_t active_face,
                                        const PmReshape *reshape);
