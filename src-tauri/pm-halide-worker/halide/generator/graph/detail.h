@@ -12,7 +12,7 @@ struct NeighborhoodSupport {
 
 inline constexpr NeighborhoodSupport kFineSupport{1, 1, false};
 inline constexpr NeighborhoodSupport kMediumSupport{2, 2, false};
-inline constexpr NeighborhoodSupport kSharedSourceSupport = kFineSupport;
+inline constexpr NeighborhoodSupport kSharedSourceSupport{5, 5, false};
 inline constexpr NeighborhoodSupport kDehazeGuideSupport{1, 1, true};
 inline constexpr int kMaximumPipelineHalo = 32;
 inline constexpr int kDetailGuideMaxExtent = 512;

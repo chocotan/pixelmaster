@@ -213,6 +213,7 @@ max_preview_pixels="$(budget_value max_pixels)"
 max_device_buffers="$(budget_value max_device_buffers)"
 parameter_branches="$(budget_value parameter_branches)"
 render_parameter_floats="$(budget_value render_parameter_floats)"
+tone_parameter_floats="$(budget_value tone_parameter_floats)"
 samples_per_output="$(budget_value samples_per_output)"
 max_halo_pixels="$(budget_value max_halo_pixels)"
 guide_width="$(budget_value max_guide_width)"
@@ -220,8 +221,10 @@ guide_height="$(budget_value max_guide_height)"
 guide_channels="$(budget_value guide_channels)"
 guide_support_radius="$(budget_value guide_support_radius)"
 max_shared_memory="$(budget_value max_shared_memory_bytes)"
+expected_local_depot_bytes="$(budget_value expected_local_depot_bytes)"
+max_local_depot_bytes="$(budget_value max_local_depot_bytes)"
 detail_shared_radius="$(awk -F'[{}, ]+' \
-  '/^inline constexpr NeighborhoodSupport kFineSupport/ {print $5; exit}' \
+  '/^inline constexpr NeighborhoodSupport kSharedSourceSupport/ {print $5; exit}' \
   "$source_dir/generator/graph/detail.h")"
 [[ "$detail_shared_radius" =~ ^[0-9]+$ ]] || {
   echo "failed to parse the U8 shared-source tile radius" >&2
@@ -257,7 +260,7 @@ verify_rust_limit MAX_RENDER_SIDECARS "$max_render_sidecars"
 verify_rust_limit MAX_WARP_ANCHORS "$max_warp_anchors"
 verify_rust_limit MAX_CURVE_SAMPLES "$max_curve_samples"
 verify_rust_limit MAX_COLOR_EDITOR_SELECTIONS "$max_color_selections"
-verify_rust_limit MAX_PREVIEW_PIXELS "$mask_max_pixels"
+verify_rust_limit MAX_SOURCE_PIXELS "$mask_max_pixels"
 verify_rust_limit MAX_INPAINT_ATLAS "$inpaint_width"
 verify_rust_limit MAX_RENDER_HALO "$max_halo_pixels"
 (( max_warp_anchors * 4 * 4 <= metadata_bytes )) || {
@@ -315,9 +318,8 @@ grep -Fq "pixels > $mask_max_pixels" "$source_dir/runtime/source_bridge.cpp" || 
   echo "native local-tone mask pixel limit differs from resource budget" >&2
   exit 3
 }
-grep -Fq 'slot >= 8 || (channels != 1 && channels != 20) ||' \
-  "$source_dir/runtime/source_bridge.cpp" || {
-  echo "native local-tone channel contract differs from the 1/20-channel ABI" >&2
+grep -Fq 'channels != kLocalToneChannels' "$source_dir/runtime/source_bridge.cpp" || {
+  echo "native local-tone channel contract differs from the 1/20/48/68-channel ABI" >&2
   exit 3
 }
 grep -Fq 'const uint64_t expected = pixels * channels;' \
@@ -334,7 +336,7 @@ grep -Fq "inline constexpr int kMaximumPipelineHalo = $max_halo_pixels;" \
   echo "detail graph maximum halo differs from the resource budget" >&2
   exit 3
 }
-grep -Fq "inline constexpr int kRenderParameterFloats = $render_parameter_floats;" \
+grep -Fq "inline constexpr int kRenderParameterFloats = $tone_parameter_floats;" \
   "$source_dir/generator/graph/common.h" || {
   echo "render parameter extent differs from the resource budget" >&2
   exit 3
@@ -604,10 +606,12 @@ for mode in preview export; do
     echo "failed to parse U5 $mode tile dimensions" >&2
     exit 4
   }
+  local_adjustment_shared_bytes="$(budget_value "local_adjustment_${mode}_shared_bytes")"
   expected_shared_memory_bytes=$((
     (tile_width + 2 * detail_shared_radius) *
     (tile_height + 2 * detail_shared_radius) *
-    4 * 4
+    4 * 4 +
+    local_adjustment_shared_bytes
   ))
   actual_shared_memory_bytes="$(
     probe_generated_shared_memory "$mode" "$tile_width" "$tile_height"
@@ -635,10 +639,18 @@ for mode in preview export; do
   fi
   (( actual_shared_memory_bytes > u5_max_shared_memory_bytes )) && \
     u5_max_shared_memory_bytes="$actual_shared_memory_bytes"
-  if grep -aq '\.local' "$u5_device_code"; then
-    echo "U5 $mode unexpectedly uses a CUDA local depot" >&2
+  local_depot_bytes="$(
+    grep -ao '__local_depot[0-9]*\[[0-9]*\]' "$u5_device_code" |
+      sed -n 's/.*\[\([0-9][0-9]*\)\]/\1/p' | head -n1
+  )"
+  local_depot_bytes="${local_depot_bytes:-0}"
+  if [[ ! "$local_depot_bytes" =~ ^[0-9]+$ ]] ||
+     (( local_depot_bytes != expected_local_depot_bytes ||
+        local_depot_bytes > max_local_depot_bytes )); then
+    echo "U5 $mode CUDA local depot differs from its bounded contract: actual=$local_depot_bytes expected=$expected_local_depot_bytes maximum=$max_local_depot_bytes" >&2
     exit 4
   fi
+  printf -v "u5_${mode}_local_depot_bytes" '%s' "$local_depot_bytes"
   u5_barriers="$(grep -a -c 'bar\.sync[[:space:]]\+0' "$u5_device_code")"
   [[ "$u5_barriers" == "4" ]] || {
     echo "expected one U5 $mode shared-tile barrier per RGBA channel, found $u5_barriers" >&2
@@ -775,6 +787,8 @@ u5_export_launch_call_sites=1
 u5_max_ptx_bytes=$u5_max_ptx_bytes
 u5_preview_shared_memory_bytes=$u5_preview_shared_memory_bytes
 u5_export_shared_memory_bytes=$u5_export_shared_memory_bytes
+u5_preview_local_depot_bytes=$u5_preview_local_depot_bytes
+u5_export_local_depot_bytes=$u5_export_local_depot_bytes
 u5_max_shared_memory_bytes=$u5_max_shared_memory_bytes
 shared_memory_probe_verified=true
 shared_memory_widening_negative_verified=true

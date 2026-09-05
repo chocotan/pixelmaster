@@ -17,18 +17,26 @@
 #include "pm_u8_tone_statistics.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
 using Halide::Runtime::Buffer;
 
 namespace {
+
+constexpr int kLocalAdjustmentSemantics = 17;
+constexpr int kLocalAdjustmentRecords = 110;
+constexpr int kLocalAdjustmentAiRecords = 102;
+constexpr int kLocalToneChannels = 68;
+constexpr int kRenderParameterFloats = 1792;
 
 struct InpaintCache {
   Buffer<uint8_t> atlas;
@@ -45,8 +53,19 @@ struct SourceCache {
   Buffer<float> tone_statistics;
   Buffer<float> warp;
   std::map<uint32_t, Buffer<float>> mask_sidecars;
+  Buffer<uint8_t> local_masks;
+  bool has_local_masks = false;
+  Buffer<uint8_t> custom_masks;
+  bool has_custom_masks = false;
   std::map<uint32_t, Buffer<uint8_t>> byte_sidecars;
   std::map<uint32_t, Buffer<float>> float_sidecars;
+  Buffer<float> local_controls;
+  std::vector<float> local_control_key;
+  uint64_t local_mask_generation = 0;
+  uint64_t custom_mask_generation = 0;
+  uint64_t local_curve_generation = 0;
+  uint64_t local_hsl_generation = 0;
+  uint64_t local_controls_generation = UINT64_MAX;
   std::unique_ptr<InpaintCache> inpaint;
 };
 
@@ -62,6 +81,146 @@ int pipeline_error(int status, char *error, size_t capacity, const char *name) {
     std::snprintf(error, capacity, "%s returned Halide error %d", name, status);
   }
   return status;
+}
+
+Buffer<float> *prepare_local_controls(SourceCache *cache, Buffer<float> *masks,
+                                      Buffer<uint8_t> *local_masks,
+                                      Buffer<uint8_t> *custom_masks,
+                                      Buffer<float> &parameters,
+                                      int record_count, int target_width,
+                                      int target_height) {
+  const int key_values = 7 + record_count * 13;
+  std::vector<float> key(static_cast<size_t>(key_values));
+  key[0] = static_cast<float>(target_width);
+  key[1] = static_cast<float>(target_height);
+  key[2] = static_cast<float>(cache->local_mask_generation);
+  key[3] = static_cast<float>(cache->custom_mask_generation);
+  key[4] = static_cast<float>(cache->local_curve_generation);
+  key[5] = static_cast<float>(cache->local_hsl_generation);
+  key[6] = static_cast<float>(cache->local_controls_generation == UINT64_MAX ? 0 : 1);
+  for (int i = 0; i < key_values - 7; ++i)
+    key[static_cast<size_t>(i + 7)] = parameters(174 + i);
+  if (cache->local_control_key == key)
+    return &cache->local_controls;
+
+  if (record_count == 0) {
+    cache->local_controls = Buffer<float>::make_interleaved(1, 1, 13);
+    cache->local_controls.fill(0.0f);
+  } else {
+    if (local_masks == nullptr && masks->copy_to_host() != 0)
+      throw std::runtime_error("local mask readback failed");
+    const int ai_source_width =
+        local_masks != nullptr ? local_masks->width() : masks->width();
+    const int ai_source_height =
+        local_masks != nullptr ? local_masks->height() : masks->height();
+    const int custom_source_width =
+        custom_masks != nullptr ? custom_masks->width() : 1;
+    const int custom_source_height =
+        custom_masks != nullptr ? custom_masks->height() : 1;
+    const int requested_width = std::clamp(
+        target_width, 1, std::max(ai_source_width, custom_source_width));
+    const int requested_height = std::clamp(
+        target_height, 1, std::max(ai_source_height, custom_source_height));
+    constexpr float kMaximumControlEdge = 2048.0f;
+    const float control_scale = std::min(
+        1.0f, kMaximumControlEdge /
+                  static_cast<float>(std::max(requested_width, requested_height)));
+    const int width = std::max(
+        1, static_cast<int>(std::lround(requested_width * control_scale)));
+    const int height = std::max(
+        1, static_cast<int>(std::lround(requested_height * control_scale)));
+    const int channels =
+        local_masks != nullptr ? local_masks->channels() : masks->channels();
+    const int stride = std::max(channels / 4, 1);
+    cache->local_controls =
+        Buffer<float>::make_interleaved(width, height, 13);
+    for (int y = 0; y < height; ++y) {
+      const float source_y = std::clamp(
+          (static_cast<float>(y) + 0.5f) * ai_source_height / height - 0.5f,
+          0.0f, static_cast<float>(ai_source_height - 1));
+      const int source_y0 = static_cast<int>(std::floor(source_y));
+      const int source_y1 = std::min(source_y0 + 1, ai_source_height - 1);
+      const float ty = source_y - source_y0;
+      for (int x = 0; x < width; ++x) {
+        const float source_x = std::clamp(
+            (static_cast<float>(x) + 0.5f) * ai_source_width / width - 0.5f,
+            0.0f, static_cast<float>(ai_source_width - 1));
+        const int source_x0 = static_cast<int>(std::floor(source_x));
+        const int source_x1 = std::min(source_x0 + 1, ai_source_width - 1);
+        const float tx = source_x - source_x0;
+        float values[12] = {};
+        float weight = 0.0f;
+        auto sample = [&](int channel) {
+          if (channel < 0 || channel >= channels)
+            return 0.0f;
+          auto value = [&](int sx, int sy) {
+            return local_masks != nullptr
+                       ? static_cast<float>((*local_masks)(sx, sy, channel)) /
+                             255.0f
+                       : std::clamp((*masks)(sx, sy, channel), 0.0f, 1.0f);
+          };
+          const float top = value(source_x0, source_y0) * (1.0f - tx) +
+                            value(source_x1, source_y0) * tx;
+          const float bottom = value(source_x0, source_y1) * (1.0f - tx) +
+                               value(source_x1, source_y1) * tx;
+          return top * (1.0f - ty) + bottom * ty;
+        };
+        auto custom_sample = [&](int channel) {
+          if (custom_masks == nullptr || channel < 0 || channel >= custom_masks->channels())
+            return 0.0f;
+          const float cx = std::clamp((static_cast<float>(x) + 0.5f) * custom_masks->width() / width - 0.5f,
+                                      0.0f, static_cast<float>(custom_masks->width() - 1));
+          const float cy = std::clamp((static_cast<float>(y) + 0.5f) * custom_masks->height() / height - 0.5f,
+                                      0.0f, static_cast<float>(custom_masks->height() - 1));
+          const int x0 = static_cast<int>(std::floor(cx));
+          const int y0 = static_cast<int>(std::floor(cy));
+          const int x1 = std::min(x0 + 1, custom_masks->width() - 1);
+          const int y1 = std::min(y0 + 1, custom_masks->height() - 1);
+          const float tx = cx - x0;
+          const float ty = cy - y0;
+          auto value = [&](int sx, int sy) { return static_cast<float>((*custom_masks)(sx, sy, channel)) / 255.0f; };
+          const float top = value(x0, y0) * (1.0f - tx) + value(x1, y0) * tx;
+          const float bottom = value(x0, y1) * (1.0f - tx) + value(x1, y1) * tx;
+          return top * (1.0f - ty) + bottom * ty;
+        };
+        float whole_union = 0.0f;
+        for (int person = 0; person < 4; ++person)
+          whole_union = std::max(whole_union, sample(person * stride));
+        for (int record = 0; record < record_count; ++record) {
+          const int base = 175 + record * 13;
+          const int packed = static_cast<int>(std::lround(parameters(base)));
+          const int mask = packed / 32;
+          const int semantic = std::clamp(packed % 32, 0, kLocalAdjustmentSemantics - 1);
+          float coverage = 0.0f;
+          if (mask == 1) {
+            for (int person = 0; person < 4; ++person)
+              coverage = std::max(coverage,
+                                  sample(person * stride + semantic));
+          } else if (mask == 2 && semantic == 0) {
+            coverage = local_masks != nullptr && channels >= kLocalToneChannels
+                           ? sample(11)
+                           : 1.0f - whole_union;
+          } else if (mask >= 3 && mask <= 6) {
+            coverage = sample((mask - 3) * stride + semantic);
+          } else if (mask >= 7 && mask <= 14 && semantic == 0) {
+            coverage = custom_sample(mask - 7);
+          }
+          coverage = std::clamp(coverage, 0.0f, 1.0f);
+          weight += coverage;
+          for (int control = 0; control < 12; ++control)
+            values[control] += parameters(base + 1 + control) * coverage;
+        }
+        const float denominator = std::max(1.0f, weight);
+        for (int control = 0; control < 12; ++control)
+          cache->local_controls(x, y, control) = values[control] / denominator;
+        cache->local_controls(x, y, 12) = std::min(weight, 1.0f);
+      }
+    }
+  }
+  cache->local_controls.set_host_dirty();
+  cache->local_control_key = std::move(key);
+  cache->local_controls_generation = cache->local_mask_generation;
+  return &cache->local_controls;
 }
 
 constexpr size_t kInpaintHeaderBytes = 552;
@@ -422,7 +581,7 @@ pm_u4_source_cache_load_float_sidecar(void *opaque_handle, uint32_t slot,
                                       const float *values, size_t value_count,
                                       char *error, size_t error_capacity) {
   auto *cache = static_cast<SourceCache *>(opaque_handle);
-  if (cache == nullptr || values == nullptr || value_count == 0 || slot >= 8) {
+  if (cache == nullptr || values == nullptr || value_count == 0 || slot >= 11) {
     set_error(error, error_capacity, "invalid U4 float sidecar arguments");
     return 18;
   }
@@ -437,6 +596,10 @@ pm_u4_source_cache_load_float_sidecar(void *opaque_handle, uint32_t slot,
       return pipeline_error(status, error, error_capacity,
                             "float sidecar cache");
     cache->float_sidecars[slot] = std::move(replacement);
+    if (slot == 5)
+      ++cache->local_curve_generation;
+    if (slot == 6)
+      ++cache->local_hsl_generation;
     return 0;
   } catch (const std::exception &exception) {
     set_error(error, error_capacity, exception.what());
@@ -485,7 +648,10 @@ extern "C" int pm_u4_source_cache_load_local_tone(
   auto *cache = static_cast<SourceCache *>(opaque_handle);
   const uint64_t pixels = static_cast<uint64_t>(width) * height;
   if (cache == nullptr || coverage == nullptr || width == 0 || height == 0 ||
-      slot >= 8 || (channels != 1 && channels != 20) || pixels > 25165824) {
+      slot >= 8 ||
+      (channels != 1 && channels != 20 && channels != 48 &&
+       channels != kLocalToneChannels) ||
+      pixels > 100000000ULL) {
     set_error(error, error_capacity, "invalid U4 local-tone sidecar arguments");
     return 12;
   }
@@ -500,16 +666,57 @@ extern "C" int pm_u4_source_cache_load_local_tone(
                                                    static_cast<int>(channels));
     std::memcpy(input.data(), coverage, byte_len);
     input.set_host_dirty();
-    Buffer<float> replacement = Buffer<float>::make_interleaved(
-        static_cast<int>(width), static_cast<int>(height), 20);
-    int status = pm_u4_mask_cache(input.raw_buffer(), replacement.raw_buffer());
-    if (status != 0)
-      return pipeline_error(status, error, error_capacity, "mask cache");
-    cache->mask_sidecars[slot] = std::move(replacement);
+    if (slot == 3 && channels == kLocalToneChannels) {
+      // Keep the source-resolution semantic bank compact on the host. Turning
+      // 68 U8 channels into float here would inflate a 33MP bank from 2.23GB
+      // to 7.86GB before any adjustment is rendered.
+      cache->local_masks = std::move(input);
+      cache->has_local_masks = true;
+    } else {
+      cache->local_masks = Buffer<uint8_t>();
+      cache->has_local_masks = false;
+      const int out_channels = channels == 1 ? 20 : static_cast<int>(channels);
+      Buffer<float> replacement = Buffer<float>::make_interleaved(
+          static_cast<int>(width), static_cast<int>(height), out_channels);
+      int status = pm_u4_mask_cache(input.raw_buffer(), replacement.raw_buffer());
+      if (status != 0)
+        return pipeline_error(status, error, error_capacity, "mask cache");
+      cache->mask_sidecars[slot] = std::move(replacement);
+    }
+    ++cache->local_mask_generation;
     return 0;
   } catch (const std::exception &exception) {
     set_error(error, error_capacity, exception.what());
     return 13;
+  }
+}
+
+extern "C" int pm_u4_source_cache_load_custom_mask(
+    void *opaque_handle, const uint8_t *bytes, size_t byte_len, uint32_t width,
+    uint32_t height, uint32_t channels, char *error, size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  const uint64_t pixels = static_cast<uint64_t>(width) * height;
+  if (cache == nullptr || bytes == nullptr || width == 0 || height == 0 ||
+      channels == 0 || channels > 8 || byte_len != pixels * channels ||
+      pixels > 100000000ULL) {
+    set_error(error, error_capacity, "invalid custom-mask sidecar arguments");
+    return 24;
+  }
+  try {
+    auto replacement = Buffer<uint8_t>::make_interleaved(
+        static_cast<int>(width), static_cast<int>(height), 8);
+    for (uint64_t pixel = 0; pixel < pixels; ++pixel) {
+      std::memcpy(replacement.data() + pixel * 8, bytes + pixel * channels, channels);
+      std::memset(replacement.data() + pixel * 8 + channels, 0, 8 - channels);
+    }
+    replacement.set_host_dirty();
+    cache->custom_masks = std::move(replacement);
+    cache->has_custom_masks = true;
+    ++cache->custom_mask_generation;
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 25;
   }
 }
 
@@ -566,7 +773,8 @@ extern "C" int pm_u5_source_cache_render_region(
     size_t error_capacity) {
   auto *cache = static_cast<SourceCache *>(opaque_handle);
   const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
-  if (cache == nullptr || parameters == nullptr || parameter_count != 256 ||
+  if (cache == nullptr || parameters == nullptr ||
+      parameter_count != 1792 ||
       (purpose != 0 && purpose != 1) || rgba8 == nullptr || width == 0 ||
       height == 0 || expected != byte_len || width > 4096 || height > 8192 ||
       static_cast<uint64_t>(width) * height > 25165824 || halo > 32 ||
@@ -617,18 +825,22 @@ extern "C" int pm_u5_source_cache_render_region(
     default_masks.set_host_dirty();
     Buffer<float> *masks = &default_masks;
     auto subject = cache->mask_sidecars.find(1);
-    auto local = cache->mask_sidecars.find(3);
-    if (local != cache->mask_sidecars.end())
-      masks = &local->second;
-    else if (subject != cache->mask_sidecars.end())
+    auto default_local_masks =
+        Buffer<uint8_t>::make_interleaved(1, 1, kLocalToneChannels);
+    default_local_masks.fill(0);
+    default_local_masks.set_host_dirty();
+    Buffer<uint8_t> *local_masks = cache->has_local_masks ? &cache->local_masks : &default_local_masks;
+    if (!cache->has_local_masks && subject != cache->mask_sidecars.end())
       masks = &subject->second;
+    auto default_custom_masks = Buffer<uint8_t>::make_interleaved(1, 1, 8);
+    default_custom_masks.fill(0);
+    default_custom_masks.set_host_dirty();
+    Buffer<uint8_t> *custom_masks = cache->has_custom_masks ? &cache->custom_masks : &default_custom_masks;
 
     Buffer<float> default_curves(8);
-    for (int sample = 0; sample < 2; ++sample) {
-      for (int channel = 0; channel < 4; ++channel) {
+    for (int sample = 0; sample < 2; ++sample)
+      for (int channel = 0; channel < 4; ++channel)
         default_curves(sample * 4 + channel) = static_cast<float>(sample);
-      }
-    }
     default_curves.set_host_dirty();
     Buffer<float> *curve_buffer = &default_curves;
     int curve_samples = 2;
@@ -637,6 +849,23 @@ extern "C" int pm_u5_source_cache_render_region(
       curve_buffer = &curve->second;
       curve_samples = curve_buffer->width() / 4;
     }
+    Buffer<float> default_local_curve(kLocalAdjustmentRecords * 256 * 4);
+    for (int record = 0; record < kLocalAdjustmentRecords; ++record)
+      for (int sample = 0; sample < 256; ++sample)
+        for (int channel = 0; channel < 4; ++channel)
+          default_local_curve((record * 256 + sample) * 4 + channel) = static_cast<float>(sample) / 255.0f;
+    default_local_curve.set_host_dirty();
+    Buffer<float> *local_curve_buffer = &default_local_curve;
+    auto local_curve = cache->float_sidecars.find(5);
+    if (local_curve != cache->float_sidecars.end())
+      local_curve_buffer = &local_curve->second;
+    Buffer<float> default_local_hsl(kLocalAdjustmentRecords * 24);
+    default_local_hsl.fill(0.0f);
+    default_local_hsl.set_host_dirty();
+    Buffer<float> *local_hsl_buffer = &default_local_hsl;
+    auto local_hsl = cache->float_sidecars.find(6);
+    if (local_hsl != cache->float_sidecars.end())
+      local_hsl_buffer = &local_hsl->second;
 
     Buffer<float> default_color_editor(48);
     default_color_editor.fill(0.0f);
@@ -649,46 +878,70 @@ extern "C" int pm_u5_source_cache_render_region(
       color_selection_count = color_buffer->width() / 12;
     }
 
+    int local_adjustment_count = parameter_count > 174
+        ? std::clamp(static_cast<int>(std::lround(parameters[174])), 0,
+                     kLocalAdjustmentRecords)
+        : 0;
     Buffer<float> parameter_buffer(static_cast<int>(parameter_count));
-    std::memcpy(parameter_buffer.data(), parameters,
-                parameter_count * sizeof(float));
+    std::memcpy(parameter_buffer.data(), parameters, parameter_count * sizeof(float));
     parameter_buffer(168) = cache->tone_statistics(0);
     parameter_buffer(169) = cache->tone_statistics(1);
     parameter_buffer(170) = cache->tone_statistics(2);
-    parameter_buffer.set_host_dirty();
+    if (local_adjustment_count == 0) {
+      const float legacy[12] = {parameters[19], parameters[20], parameters[25], parameters[21],
+                                parameters[22], parameters[23], parameters[24], parameters[151],
+                                parameters[152], parameters[153], parameters[26], parameters[27]};
+      const int mask = static_cast<int>(std::lround(parameters[18]));
+      const int semantic = static_cast<int>(std::lround(parameters[171]));
+      bool active = false;
+      for (float value : legacy) active = active || std::abs(value) > 0.000001f;
+      if (active && mask >= 1 && mask <= 6 && semantic >= 0 &&
+          semantic < kLocalAdjustmentSemantics) {
+        local_adjustment_count = 1;
+        parameter_buffer(174) = 1.0f;
+        parameter_buffer(175) = static_cast<float>(mask * 32 + semantic);
+        for (int control = 0; control < 12; ++control)
+          parameter_buffer(176 + control) = legacy[control];
+      }
+    }
+    Buffer<uint8_t> *local_control_masks =
+        cache->has_local_masks ? &cache->local_masks : nullptr;
+    Buffer<uint8_t> *custom_control_masks =
+        cache->has_custom_masks ? &cache->custom_masks : nullptr;
+    Buffer<float> *local_controls = prepare_local_controls(
+        cache, masks, local_control_masks, custom_control_masks, parameter_buffer,
+        local_adjustment_count, static_cast<int>(canvas_width),
+        static_cast<int>(canvas_height));
+    Buffer<float> tone_parameters(kRenderParameterFloats);
+    std::memcpy(tone_parameters.data(), parameter_buffer.data(),
+                parameter_count * sizeof(float));
+    tone_parameters.set_host_dirty();
     if (reinterpret_cast<uintptr_t>(rgba8) % alignof(uint32_t) != 0) {
-      set_error(error, error_capacity,
-                "U5 RGBA8 readback target is not uint32 aligned");
+      set_error(error, error_capacity, "U5 RGBA8 readback target is not uint32 aligned");
       return 20;
     }
-    Buffer<uint32_t> frame(reinterpret_cast<uint32_t *>(rgba8),
-                           static_cast<int>(width), static_cast<int>(height));
-    int status =
-        purpose == 0
-            ? pm_u5_render_preview(
-                  level->raw_buffer(), cache->detail_guide.raw_buffer(),
-                  face_mask->raw_buffer(), inpaint_atlas->raw_buffer(),
-                  inpaint_lookup->raw_buffer(), inpaint_metadata->raw_buffer(),
-                  cache->warp.raw_buffer(), masks->raw_buffer(),
-                  curve_buffer->raw_buffer(), curve_samples,
-                  color_buffer->raw_buffer(), color_selection_count,
-                  parameter_buffer.raw_buffer(), cache->linear.width(),
-                  cache->linear.height(), static_cast<int32_t>(canvas_width),
-                  static_cast<int32_t>(canvas_height),
-                  static_cast<int32_t>(origin_x),
-                  static_cast<int32_t>(origin_y), frame.raw_buffer())
-            : pm_u5_render_export(
-                  level->raw_buffer(), cache->detail_guide.raw_buffer(),
-                  face_mask->raw_buffer(), inpaint_atlas->raw_buffer(),
-                  inpaint_lookup->raw_buffer(), inpaint_metadata->raw_buffer(),
-                  cache->warp.raw_buffer(), masks->raw_buffer(),
-                  curve_buffer->raw_buffer(), curve_samples,
-                  color_buffer->raw_buffer(), color_selection_count,
-                  parameter_buffer.raw_buffer(), cache->linear.width(),
-                  cache->linear.height(), static_cast<int32_t>(canvas_width),
-                  static_cast<int32_t>(canvas_height),
-                  static_cast<int32_t>(origin_x),
-                  static_cast<int32_t>(origin_y), frame.raw_buffer());
+    Buffer<uint32_t> frame(reinterpret_cast<uint32_t *>(rgba8), static_cast<int>(width), static_cast<int>(height));
+    int status = purpose == 0
+        ? pm_u5_render_preview(level->raw_buffer(), cache->detail_guide.raw_buffer(),
+              face_mask->raw_buffer(), inpaint_atlas->raw_buffer(), inpaint_lookup->raw_buffer(),
+              inpaint_metadata->raw_buffer(), cache->warp.raw_buffer(), local_controls->raw_buffer(),
+              local_masks->raw_buffer(), custom_masks->raw_buffer(), local_curve_buffer->raw_buffer(),
+              local_hsl_buffer->raw_buffer(), local_adjustment_count,
+              curve_buffer->raw_buffer(), curve_samples,
+              color_buffer->raw_buffer(), color_selection_count, tone_parameters.raw_buffer(),
+              cache->linear.width(), cache->linear.height(), static_cast<int32_t>(canvas_width),
+              static_cast<int32_t>(canvas_height), static_cast<int32_t>(origin_x),
+              static_cast<int32_t>(origin_y), frame.raw_buffer())
+        : pm_u5_render_export(level->raw_buffer(), cache->detail_guide.raw_buffer(),
+              face_mask->raw_buffer(), inpaint_atlas->raw_buffer(), inpaint_lookup->raw_buffer(),
+              inpaint_metadata->raw_buffer(), cache->warp.raw_buffer(), local_controls->raw_buffer(),
+              local_masks->raw_buffer(), custom_masks->raw_buffer(), local_curve_buffer->raw_buffer(),
+              local_hsl_buffer->raw_buffer(), local_adjustment_count,
+              curve_buffer->raw_buffer(), curve_samples,
+              color_buffer->raw_buffer(), color_selection_count, tone_parameters.raw_buffer(),
+              cache->linear.width(), cache->linear.height(), static_cast<int32_t>(canvas_width),
+              static_cast<int32_t>(canvas_height), static_cast<int32_t>(origin_x),
+              static_cast<int32_t>(origin_y), frame.raw_buffer());
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "U5 render");
     status = frame.copy_to_host();

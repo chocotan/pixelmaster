@@ -13,8 +13,6 @@ AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required}"
 RELEASE_DIR="${PM_HALIDE_U8_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/release-gate}"
 SONY_DIR="${PM_HALIDE_U8_SONY_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/sony-matrix}"
 LONG_DIR="${PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/long-session}"
-UI_INITIAL_DIR="${PM_HALIDE_U8_UI_INITIAL_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/ui-initial-source}"
-UI_EXISTING_DIR="${PM_HALIDE_U8_UI_EXISTING_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/ui-lifecycle}"
 PROTOCOL_DIR="${PM_HALIDE_U2_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/final-protocol}"
 REVIEW_FILE="${PM_HALIDE_U8_FINAL_REVIEW:-$PM_BUILD_ROOT/evidence/final-review.md}"
 OUTPUT_DIR="${PM_HALIDE_U8_FINAL_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/final}"
@@ -67,14 +65,12 @@ AOT_BUILD_DIR="$(canonical_build_dir PM_HALIDE_AOT_BUILD_DIR "$AOT_BUILD_DIR")"
 RELEASE_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_EVIDENCE_DIR "$RELEASE_DIR")"
 SONY_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_SONY_EVIDENCE_DIR "$SONY_DIR")"
 LONG_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_LONG_SESSION_EVIDENCE_DIR "$LONG_DIR")"
-UI_INITIAL_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_UI_INITIAL_EVIDENCE_DIR "$UI_INITIAL_DIR")"
-UI_EXISTING_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_UI_EXISTING_EVIDENCE_DIR "$UI_EXISTING_DIR")"
 PROTOCOL_DIR="$(canonical_mutable_build_dir PM_HALIDE_U2_EVIDENCE_DIR "$PROTOCOL_DIR")"
 OUTPUT_DIR="$(canonical_mutable_build_dir PM_HALIDE_U8_FINAL_EVIDENCE_DIR "$OUTPUT_DIR")"
 REVIEW_FILE="$(pm_require_mutable_build_path PM_HALIDE_U8_FINAL_REVIEW "$REVIEW_FILE")" \
   || fail "PM_HALIDE_U8_FINAL_REVIEW must resolve to mutable storage below PM_BUILD_ROOT"
 
-for dir in "$RELEASE_DIR" "$SONY_DIR" "$LONG_DIR" "$UI_INITIAL_DIR" "$UI_EXISTING_DIR" "$PROTOCOL_DIR"; do
+for dir in "$RELEASE_DIR" "$SONY_DIR" "$LONG_DIR" "$PROTOCOL_DIR"; do
   require_private_modes "$dir"
 done
 require_file "$REVIEW_FILE"
@@ -83,21 +79,17 @@ require_file "$REVIEW_FILE"
 release_summary="$RELEASE_DIR/gate-summary.txt"
 sony_summary="$SONY_DIR/gate-summary.txt"
 long_summary="$LONG_DIR/gate-summary.txt"
-ui_initial_summary="$UI_INITIAL_DIR/gate-summary.txt"
-ui_existing_summary="$UI_EXISTING_DIR/gate-summary.txt"
 protocol_summary="$PROTOCOL_DIR/gate-summary.txt"
 protocol_manifest="$PROTOCOL_DIR/evidence-manifest.txt"
 protocol_report="$PROTOCOL_DIR/report.json"
-for file in "$release_summary" "$sony_summary" "$long_summary" "$ui_initial_summary" \
-  "$ui_existing_summary" "$protocol_summary" "$protocol_manifest" "$protocol_report"; do
+for file in "$release_summary" "$sony_summary" "$long_summary" \
+  "$protocol_summary" "$protocol_manifest" "$protocol_report"; do
   require_file "$file"
 done
 
 require_line "$release_summary" U8_RELEASE_GATE_PASS
 require_line "$sony_summary" U8_SONY_MATRIX_PASS
 require_line "$long_summary" U8_LONG_SESSION_PASS
-require_line "$ui_initial_summary" U8_UI_INITIAL_SOURCE_RECOVERY_PASS
-require_line "$ui_existing_summary" U8_UI_RENDERER_LIFECYCLE_PASS
 for line in aot-worker-tests=passed aot-process-render=passed contract-tests=passed \
   process-build=passed fault-smoke=passed; do
   require_line "$protocol_summary" "$line"
@@ -105,19 +97,18 @@ done
 [[ "$(tail -n 1 "$REVIEW_FILE")" == 'P0/P1: none' ]] || fail "final review does not end P0/P1: none"
 
 head_commit="$(git rev-parse HEAD)"
-for summary in "$release_summary" "$sony_summary" "$long_summary" "$ui_initial_summary" "$ui_existing_summary"; do
+for summary in "$release_summary" "$sony_summary" "$long_summary"; do
   [[ "$(kv "$summary" head_commit)" == "$head_commit" ]] || fail "evidence is from another commit: $summary"
 done
 [[ "$(kv "$protocol_manifest" head_commit)" == "$head_commit" ]] || fail "protocol evidence is from another commit"
 require_line "$REVIEW_FILE" "head_commit=$head_commit"
 
 release_tonecheck="$repo_root/src-tauri/target/release/tonecheck"
-release_app="$repo_root/src-tauri/target/release/pixelmaster"
+release_app="$repo_root/build/qt-build/pixelmaster-qt"
 debug_worker="$repo_root/src-tauri/target/debug/pm-halide-worker"
-debug_app="$repo_root/src-tauri/target/debug/pixelmaster"
 protocol_client="$repo_root/src-tauri/target/debug/halideprotocol"
 aot_manifest="$AOT_BUILD_DIR/aot-build-manifest.txt"
-for file in "$release_tonecheck" "$release_app" "$debug_worker" "$debug_app" "$protocol_client" "$aot_manifest" \
+for file in "$release_tonecheck" "$release_app" "$debug_worker" "$protocol_client" "$aot_manifest" \
   "$RELEASE_DIR/worker.sha256" "$RELEASE_DIR/worker-opencl.sha256" "$RELEASE_DIR/worker-cpu.sha256" \
   "$RELEASE_DIR/tonecheck.sha256" "$RELEASE_DIR/app.sha256" \
   "$RELEASE_DIR/bundle.sha256" "$RELEASE_DIR/pixelmaster.deb" \
@@ -164,22 +155,6 @@ jq -e --arg uuid "$release_cuda_probe_uuid" '
   .identity.device_type == "gpu"
 ' "$RELEASE_DIR/backend-workers/probe-cuda.json" >/dev/null \
   || fail "release CUDA probe identity is not bound to the reference tuple"
-jq -e '
-  .bundle.active == false
-' "$repo_root/src-tauri/tauri.conf.json" >/dev/null || fail "base Tauri config must not require ignored release staging"
-jq -e '
-  .bundle.active == true and
-  .bundle.targets == ["deb"] and
-  .bundle.externalBin == [
-    "binaries/pm-halide-worker-cuda",
-    "binaries/pm-halide-worker-opencl",
-    "binaries/pm-halide-worker-cpu"
-  ] and
-  .bundle.resources["bundle/halide/cuda/aot-build-manifest.txt"] == "halide/cuda/aot-build-manifest.txt" and
-  .bundle.resources["bundle/halide/opencl/aot-build-manifest.txt"] == "halide/opencl/aot-build-manifest.txt" and
-  .bundle.resources["bundle/halide/cpu/aot-build-manifest.txt"] == "halide/cpu/aot-build-manifest.txt" and
-  .bundle.resources["bundle/halide/Halide-LICENSE.txt"] == "halide/Halide-LICENSE.txt"
-' "$repo_root/src-tauri/tauri.release.conf.json" >/dev/null || fail "release Tauri bundle contract differs"
 for line in bundle_launch=PASS environment_worker_override=unset \
   'selection_order=CUDA->OpenCL->CPU' full_backend=cuda cpu_only_backend=cpu \
   application_window=PASS; do
@@ -199,7 +174,7 @@ printf '%s\n' \
   'd usr/lib/PixelMaster/halide/opencl' \
   'd usr/share' \
   'd usr/share/applications' \
-  'f usr/bin/pixelmaster' \
+  'f usr/bin/pixelmaster-qt' \
   'f usr/bin/pm-halide-worker-cpu' \
   'f usr/bin/pm-halide-worker-cuda' \
   'f usr/bin/pm-halide-worker-opencl' \
@@ -207,7 +182,9 @@ printf '%s\n' \
   'f usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt' \
   'f usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt' \
   'f usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt' \
-  'f usr/share/applications/PixelMaster.desktop' \
+  'f usr/lib/libpm_ai.so' \
+  'f usr/lib/libpm_engine.so' \
+  'f usr/share/applications/pixelmaster.desktop' \
   | sort >"$bundle_check_root/expected-entries.txt"
 find "$bundle_check_root" -mindepth 1 \
   ! -name expected-entries.txt ! -name observed-entries.txt -printf '%y %P\n' \
@@ -220,7 +197,7 @@ cmp -s "$bundle_check_root/expected-entries.txt" "$bundle_check_root/observed-en
   || fail "final bundle OpenCL worker differs from release authority"
 [[ "$(sha256sum "$bundle_check_root/usr/bin/pm-halide-worker-cpu" | awk '{print $1}')" == "$release_cpu_worker_sha" ]] \
   || fail "final bundle CPU worker differs from release authority"
-[[ "$(sha256sum "$bundle_check_root/usr/bin/pixelmaster" | awk '{print $1}')" == "$(kv "$release_summary" bundled_app_sha256)" ]] \
+[[ "$(sha256sum "$bundle_check_root/usr/bin/pixelmaster-qt" | awk '{print $1}')" == "$(kv "$release_summary" bundled_app_sha256)" ]] \
   || fail "final bundle app differs from release summary"
 cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt" \
   "$RELEASE_DIR/aot-build-manifest-cuda.txt" || fail "final bundle CUDA AOT manifest differs"
@@ -230,10 +207,10 @@ cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt
   "$RELEASE_DIR/aot-build-manifest-cpu.txt" || fail "final bundle CPU AOT manifest differs"
 cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/Halide-LICENSE.txt" "$AOT_BUILD_DIR/Halide-LICENSE.txt" \
   || fail "final bundle Halide license differs"
-grep -Fxq 'Exec=pixelmaster' "$bundle_check_root/usr/share/applications/PixelMaster.desktop" \
+grep -Fxq 'Exec=pixelmaster-qt %F' "$bundle_check_root/usr/share/applications/pixelmaster.desktop" \
   || fail "final bundle desktop entry does not launch the packaged app"
 for executable in \
-  "$bundle_check_root/usr/bin/pixelmaster" \
+  "$bundle_check_root/usr/bin/pixelmaster-qt" \
   "$bundle_check_root/usr/bin/pm-halide-worker-cuda" \
   "$bundle_check_root/usr/bin/pm-halide-worker-opencl" \
   "$bundle_check_root/usr/bin/pm-halide-worker-cpu"; do
@@ -284,31 +261,6 @@ print(r["final_frame_sha256"])
 PY
 )" ]] || fail "long-session report/summary digest mismatch"
 
-for expected in frontend_source_during_outage=null worker_launches_before_retry=2 \
-  worker_launches_after_retry=3 unavailable_overlay_with_null_source=PASS \
-  outage_photo_switch_rejected=PASS same_index_recovery_select_contract=PASS \
-  broken_photo_misclassification_absent=PASS recovered_overlay_absent=PASS \
-  recovered_frame_published=PASS; do
-  require_line "$ui_initial_summary" "$expected"
-done
-for expected in worker_launches_before_retry=2 worker_launches_after_retry=3 \
-  unavailable_overlay_visual=PASS alert_accessibility_contract=PASS retry_label_contract=PASS \
-  retry_pointer_click=PASS recovered_overlay_absent=PASS recovered_frame_published=PASS; do
-  require_line "$ui_existing_summary" "$expected"
-done
-
-head_commit="$(git rev-parse HEAD)"
-ui_initial_worker_sha="$(kv "$ui_initial_summary" debug_worker_sha256)"
-ui_existing_worker_sha="$(kv "$ui_existing_summary" debug_worker_sha256)"
-ui_initial_app_sha="$(kv "$ui_initial_summary" debug_app_sha256)"
-ui_existing_app_sha="$(kv "$ui_existing_summary" debug_app_sha256)"
-[[ "$(kv "$ui_initial_summary" head_commit)" == "$head_commit" ]] || fail "initial-source UI evidence is from another commit"
-[[ "$(kv "$ui_existing_summary" head_commit)" == "$head_commit" ]] || fail "existing-source UI evidence is from another commit"
-[[ "$ui_initial_worker_sha" == "$ui_existing_worker_sha" ]] || fail "UI worker identities differ"
-[[ "$ui_initial_app_sha" == "$ui_existing_app_sha" ]] || fail "UI app identities differ"
-[[ "$ui_initial_worker_sha" == "$(sha256sum "$debug_worker" | awk '{print $1}')" ]] || fail "UI evidence does not bind the live protocol worker"
-[[ "$ui_initial_app_sha" == "$(sha256sum "$debug_app" | awk '{print $1}')" ]] || fail "UI evidence does not bind the current debug app"
-
 [[ "$(kv "$protocol_manifest" worker_binary_sha256)" == "$(sha256sum "$debug_worker" | awk '{print $1}')" ]] || fail "live protocol worker mismatch"
 [[ "$(kv "$protocol_manifest" client_binary_sha256)" == "$(sha256sum "$protocol_client" | awk '{print $1}')" ]] || fail "live protocol client mismatch"
 [[ "$(kv "$protocol_manifest" aot_build_manifest_sha256)" == "$aot_manifest_sha" ]] || fail "live protocol AOT manifest mismatch"
@@ -343,8 +295,8 @@ fi
 [[ -z "$(git ls-files '*.wgsl')" ]] || fail "tracked WGSL files remain"
 
 if rg -n -i '\.(arw|raw|cr2|cr3|nef|dng)([^[:alnum:]_]|$)|pixelmaster-u4-sony-corpus' \
-  "$release_summary" "$sony_summary" "$long_summary" "$ui_initial_summary" \
-  "$ui_existing_summary" "$protocol_summary" "$protocol_manifest" "$REVIEW_FILE" >/dev/null; then
+  "$release_summary" "$sony_summary" "$long_summary" \
+  "$protocol_summary" "$protocol_manifest" "$REVIEW_FILE" >/dev/null; then
   fail "private RAW identity leaked into primary final evidence"
 fi
 
@@ -360,7 +312,7 @@ projects=("$PM_BUILD_TMP"/*.pmp "$PM_BUILD_TMP"/*/*.pmp /tmp/*.pmp /tmp/*/*.pmp)
 for proc in /proc/[0-9]*; do
   exe="$(readlink "$proc/exe" 2>/dev/null || true)"
   case "$exe" in
-    /memfd:pm-halide-worker-*|*/pixelmaster|*/pm-halide-worker|*/pm-halide-worker-cuda|*/pm-halide-worker-opencl|*/pm-halide-worker-cpu|*/pm-u8-ui-worker-wrapper) fail "product process remains: $proc $exe" ;;
+    /memfd:pm-halide-worker-*|*/pixelmaster-qt|*/pm-halide-worker|*/pm-halide-worker-cuda|*/pm-halide-worker-opencl|*/pm-halide-worker-cpu) fail "product process remains: $proc $exe" ;;
   esac
 done
 
@@ -380,8 +332,6 @@ summary_tmp="$OUTPUT_DIR/gate-summary.txt.tmp"
   printf 'release_summary_sha256=%s\n' "$(sha256sum "$release_summary" | awk '{print $1}')"
   printf 'sony_summary_sha256=%s\n' "$(sha256sum "$sony_summary" | awk '{print $1}')"
   printf 'long_session_summary_sha256=%s\n' "$(sha256sum "$long_summary" | awk '{print $1}')"
-  printf 'ui_initial_summary_sha256=%s\n' "$(sha256sum "$ui_initial_summary" | awk '{print $1}')"
-  printf 'ui_existing_summary_sha256=%s\n' "$(sha256sum "$ui_existing_summary" | awk '{print $1}')"
   printf 'protocol_summary_sha256=%s\n' "$(sha256sum "$protocol_summary" | awk '{print $1}')"
   printf 'review_sha256=%s\n' "$(sha256sum "$REVIEW_FILE" | awk '{print $1}')"
   printf 'FINAL_VERIFICATION_PASS\n'

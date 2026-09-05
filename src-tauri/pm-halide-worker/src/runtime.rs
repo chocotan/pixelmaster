@@ -181,6 +181,16 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn pm_u4_source_cache_load_custom_mask(
+        handle: *mut c_void,
+        bytes: *const u8,
+        byte_len: usize,
+        width: u32,
+        height: u32,
+        channels: u32,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
     fn pm_u4_source_cache_render_region(
         handle: *mut c_void,
         width: u32,
@@ -411,13 +421,18 @@ impl NativeSourceCache {
             pm_render_contract::SidecarKind::FaceMask => 0,
             pm_render_contract::SidecarKind::BodyMask => 2,
             pm_render_contract::SidecarKind::Curve => 3,
+            pm_render_contract::SidecarKind::LocalCurve => 5,
+            pm_render_contract::SidecarKind::LocalHsl => 6,
             pm_render_contract::SidecarKind::ColorEditor => 4,
             _ => bail!("{kind:?} does not use the generic U4 sidecar cache"),
         };
         let mut error = [0 as c_char; ERROR_CAPACITY];
         let status = if matches!(
             kind,
-            pm_render_contract::SidecarKind::Curve | pm_render_contract::SidecarKind::ColorEditor
+            pm_render_contract::SidecarKind::Curve
+                | pm_render_contract::SidecarKind::LocalCurve
+                | pm_render_contract::SidecarKind::LocalHsl
+                | pm_render_contract::SidecarKind::ColorEditor
         ) {
             if !bytes.len().is_multiple_of(std::mem::size_of::<f32>()) {
                 bail!("float sidecar is not aligned to f32 elements");
@@ -467,6 +482,28 @@ impl NativeSourceCache {
         check_native(status, &error, "Halide U4 warp cache build")
     }
 
+    pub fn load_custom_mask(
+        &mut self,
+        bytes: &[u8],
+        width: u32,
+        height: u32,
+        channels: u16,
+    ) -> Result<()> {
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u4_source_cache_load_custom_mask(
+                self.handle,
+                bytes.as_ptr(),
+                bytes.len(),
+                width,
+                height,
+                u32::from(channels),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide custom-mask cache build")
+    }
     pub fn load_local_tone(
         &mut self,
         kind: pm_render_contract::SidecarKind,
@@ -669,6 +706,16 @@ impl NativeSourceCache {
 
     pub fn load_geometry(&mut self, _anchors: &[u8]) -> Result<()> {
         bail!("geometry cache requires the development-only halide-aot feature")
+    }
+
+    pub fn load_custom_mask(
+        &mut self,
+        _bytes: &[u8],
+        _width: u32,
+        _height: u32,
+        _channels: u16,
+    ) -> Result<()> {
+        bail!("custom-mask cache requires the development-only halide-aot feature")
     }
 
     pub fn load_local_tone(

@@ -6,7 +6,7 @@ namespace pixelmaster::graph {
 
 using namespace Halide;
 
-inline constexpr int kRenderParameterFloats = 256;
+inline constexpr int kRenderParameterFloats = 1792;
 inline constexpr int kExposure = 0;
 inline constexpr int kContrast = 1;
 inline constexpr int kHighlights = 2;
@@ -69,6 +69,15 @@ inline constexpr int kToneMedianEv = 169;
 inline constexpr int kToneHighEv = 170;
 inline constexpr int kLocalSemantic = 171;
 inline constexpr int kSourceRawDefaults = 172;
+inline constexpr int kRawDefaultGain = 173;
+inline constexpr int kLocalAdjustmentCount = 174;
+inline constexpr int kLocalAdjustmentBank = 175;
+inline constexpr int kLocalAdjustmentSemantics = 17;
+inline constexpr int kLocalAdjustmentAiRecords = 102;
+inline constexpr int kLocalAdjustmentMaxRecords = 110;
+inline constexpr int kLocalToneChannels = 68;
+inline constexpr int kLocalAdjustmentRecordValues = 13;
+inline constexpr int kLocalAdjustmentValues = 12;
 
 inline Expr finite_or_zero(Expr value) {
   return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);
@@ -287,19 +296,25 @@ inline Expr tone_zone_correction_ev(Expr guide_luma, Expr low_ev,
   return clamp(position_ev(mapped) - position_ev(position), -2.0f, 2.0f);
 }
 
-inline Expr raw_default_mapped_luma(Expr luma) {
-  // Scene-referred RAW view transform matching darktable sigmoid's
-  // "scene-referred default" preset (src/iop/sigmoid.c): middle grey 0.1845,
-  // contrast 1.5, skew 0, white target 100%, black target 0.0152%. darktable
-  // bakes in no exposure gain (the exposure module defaults to 0 EV), so
-  // grey maps to grey and white is only reached asymptotically. film_fog and
-  // paper_exposure are the closed-form constants darktable's commit_params
-  // derives from those defaults. RGB ratios are restored by the caller.
+inline Expr raw_default_mapped_luma(Expr luma, Expr gain) {
+  // Scene-referred RAW view transform matching darktable's defaults: the
+  // exposure module's reload_defaults (src/iop/exposure.c) applies +0.7 EV
+  // plus the camera BaselineExposure compensation (dng_levels in LibRaw,
+  // passed in via the `gain` parameter = 2^(0.7+bias)) before sigmoid
+  // (src/iop/sigmoid.c: middle grey 0.1845, contrast 1.5, skew 0, white
+  // target 100%, black target 0.0152%). film_fog and paper_exposure are the
+  // closed-form constants darktable's commit_params derives from those
+  // presets. RGB ratios are restored by the caller.
   constexpr float film_power = 1.5f;
   constexpr float paper_power = 1.0f;
   constexpr float film_fog = 0.0014263709f;
   constexpr float paper_exposure = 0.35435542f;
-  Expr scene = max(finite_or_zero(luma), 0.0f);
+  constexpr float exposure_black = -0.000244140625f; // exposure.c default
+  // darktable exposure.c: out = (in - black) / (white - black),
+  // white = 2^(-exposure). `gain` carries that white level.
+  Expr applied_white = select(gain > 0.01f, gain, 0.61557221f); // 2^(-0.7)
+  Expr scene = max(finite_or_zero(luma) - exposure_black, 0.0f) /
+               max(applied_white - exposure_black, 1.0f / 65536.0f);
   Expr film_response = pow(film_fog + scene, film_power);
   return clamp(pow(film_response / (paper_exposure + film_response),
                    paper_power),

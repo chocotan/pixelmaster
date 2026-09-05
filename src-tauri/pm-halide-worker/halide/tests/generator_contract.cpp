@@ -26,8 +26,10 @@ extern "C" int32_t pm_probe_cuda_run(void *, void *, const char *, int32_t,
 extern "C" int PM_SHARED_PROBE_FUNCTION(
     halide_buffer_t *, halide_buffer_t *, halide_buffer_t *, halide_buffer_t *,
     halide_buffer_t *, halide_buffer_t *, halide_buffer_t *, halide_buffer_t *,
-    halide_buffer_t *, int32_t, halide_buffer_t *, int32_t, halide_buffer_t *,
-    int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, halide_buffer_t *);
+    halide_buffer_t *, halide_buffer_t *, halide_buffer_t *, halide_buffer_t *,
+    int32_t, halide_buffer_t *, int32_t, halide_buffer_t *, int32_t,
+    halide_buffer_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+    halide_buffer_t *);
 
 int main() {
   constexpr int source_width = PM_SHARED_PROBE_TILE_WIDTH + 4;
@@ -40,11 +42,15 @@ int main() {
   Buffer<uint32_t> inpaint_metadata(8, 16);
   auto warp = Buffer<float>::make_interleaved(PM_SHARED_PROBE_TILE_WIDTH,
                                               PM_SHARED_PROBE_TILE_HEIGHT, 2);
-  auto local_masks = Buffer<float>::make_interleaved(
-      PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT, 20);
+  auto local_controls = Buffer<float>::make_interleaved(
+      PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT, 13);
+  auto local_masks = Buffer<uint8_t>::make_interleaved(4, 4, 68);
+  auto custom_masks = Buffer<uint8_t>::make_interleaved(4, 4, 8);
+  Buffer<float> local_curve(110 * 256 * 4);
+  Buffer<float> local_hsl(110 * 24);
   Buffer<float> curves(8);
   Buffer<float> color_editor(48);
-  Buffer<float> params(256);
+  Buffer<float> params(1792);
   Buffer<uint32_t> frame(PM_SHARED_PROBE_TILE_WIDTH,
                          PM_SHARED_PROBE_TILE_HEIGHT);
 
@@ -52,7 +58,9 @@ int main() {
       source.raw_buffer(), detail_guide.raw_buffer(), face_mask.raw_buffer(),
       inpaint_atlas.raw_buffer(), inpaint_lookup.raw_buffer(),
       inpaint_metadata.raw_buffer(), warp.raw_buffer(),
-      local_masks.raw_buffer(), curves.raw_buffer(), 2,
+      local_controls.raw_buffer(), local_masks.raw_buffer(),
+      custom_masks.raw_buffer(), local_curve.raw_buffer(),
+      local_hsl.raw_buffer(), 0, curves.raw_buffer(), 2,
       color_editor.raw_buffer(), 0, params.raw_buffer(), source_width,
       source_height, PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT, 0,
       0, frame.raw_buffer());
@@ -293,10 +301,12 @@ int main() {
   Buffer<float> anchors(4, 512);
   anchors.fill(0.0f);
   for (int index = 0; index < 3; ++index) {
-    anchors(0, index) = 24.0f + index * 32.0f;
-    anchors(1, index) = 32.0f + index * 16.0f;
-    anchors(2, index) = anchors(0, index) + (index == 1 ? -10000.0f : 10000.0f);
-    anchors(3, index) = anchors(1, index) + (index == 1 ? 10000.0f : -10000.0f);
+    anchors(0, index) = (24.0f + index * 32.0f) / 128.0f;
+    anchors(1, index) = (32.0f + index * 16.0f) / 128.0f;
+    anchors(2, index) =
+        anchors(0, index) + (index == 1 ? -10000.0f : 10000.0f) / 128.0f;
+    anchors(3, index) =
+        anchors(1, index) + (index == 1 ? 10000.0f : -10000.0f) / 128.0f;
   }
   auto warp = Buffer<float>::make_interleaved(16, 16, 2);
   require(pm_u4_warp_build(anchors.raw_buffer(), 2, 128, 128,
@@ -362,12 +372,12 @@ int main() {
   auto subject = Buffer<uint8_t>::make_interleaved(2, 1, 1);
   subject(0, 0) = 0;
   subject(1, 0) = 255;
-  auto local_tone = Buffer<float>::make_interleaved(17, 1, 20);
+  auto local_tone = Buffer<float>::make_interleaved(17, 1, 48);
   require(pm_u4_mask_cache(subject.raw_buffer(), local_tone.raw_buffer()) == 0,
           "local-tone mask cache executes");
   require(local_tone.copy_to_host() == 0, "local-tone cache readback executes");
   auto local_value = [&](int x, int c) {
-    return local_tone.data()[x * 20 + c];
+    return local_tone.data()[x * 48 + c];
   };
   for (int x = 0; x < 17; ++x) {
     require(std::isfinite(local_value(x, 0)) &&
@@ -520,13 +530,30 @@ int main() {
                               tone_guide.raw_buffer());
   };
   require(refresh_tone_guide() == 0, "detail guide build executes");
-  auto tone_masks = Buffer<float>::make_interleaved(8, 1, 20);
+  auto tone_masks = Buffer<float>::make_interleaved(8, 1, 68);
   tone_masks.fill(0.0f);
+  auto tone_controls = Buffer<float>::make_interleaved(8, 1, 13);
+  tone_controls.fill(0.0f);
+  auto tone_local_masks = Buffer<uint8_t>::make_interleaved(8, 1, 68);
+  tone_local_masks.fill(0);
+  auto tone_custom_masks = Buffer<uint8_t>::make_interleaved(1, 1, 8);
+  tone_custom_masks.fill(0);
+  auto tone_local_curve = Buffer<float>(110 * 256 * 4);
+  for (int record = 0; record < 110; ++record)
+    for (int sample = 0; sample < 256; ++sample)
+      for (int channel = 0; channel < 4; ++channel)
+        tone_local_curve((record * 256 + sample) * 4 + channel) = sample / 255.0f;
+  auto tone_local_hsl = Buffer<float>(110 * 24);
+  tone_local_hsl.fill(0.0f);
   for (int x = 0; x < 8; ++x) {
     const float subject = x < 4 ? 1.0f : 0.0f;
     tone_masks(x, 0, 0) = subject;
     tone_masks(x, 0, 2) = subject;
   }
+  tone_local_masks.set_host_dirty();
+  tone_custom_masks.set_host_dirty();
+  tone_local_curve.set_host_dirty();
+  tone_local_hsl.set_host_dirty();
   Buffer<float> identity_curves(8);
   for (int sample = 0; sample < 2; ++sample) {
     for (int channel = 0; channel < 4; ++channel) {
@@ -535,7 +562,7 @@ int main() {
   }
   Buffer<float> no_editor(48);
   no_editor.fill(0.0f);
-  Buffer<float> render_params(256);
+  Buffer<float> render_params(1792);
   auto neutral_params = [&]() {
     render_params.fill(0.0f);
     render_params(10) = 1.0f;
@@ -566,27 +593,89 @@ int main() {
   int active_curve_samples = 2;
   Buffer<float> *active_editor = &no_editor;
   int active_editor_count = 0;
+  auto prepare_local_records = [&]() {
+    if (render_params(174) == 0.0f) {
+      const float legacy[12] = {
+          render_params(19), render_params(20), render_params(25),
+          render_params(21), render_params(22), render_params(23),
+          render_params(24), render_params(151), render_params(152),
+          render_params(153), render_params(26), render_params(27)};
+      bool active = false;
+      for (float value : legacy)
+        active = active || std::abs(value) > 0.000001f;
+      const int mask = static_cast<int>(std::lround(render_params(18)));
+      const int semantic = static_cast<int>(std::lround(render_params(171)));
+      if (active && mask >= 1 && mask <= 6 && semantic >= 0 &&
+          semantic < 17) {
+        render_params(174) = 1.0f;
+        render_params(175) = static_cast<float>(mask * 32 + semantic);
+        for (int control = 0; control < 12; ++control)
+          render_params(176 + control) = legacy[control];
+      }
+    }
+    tone_controls.fill(0.0f);
+    const int record_count = static_cast<int>(render_params(174));
+    for (int x = 0; x < tone_controls.width(); ++x) {
+      float values[12] = {};
+      float weight = 0.0f;
+      float whole_union = 0.0f;
+      for (int person = 0; person < 4; ++person)
+        whole_union = std::max(whole_union, tone_masks(x, 0, person * 17));
+      for (int record = 0; record < record_count; ++record) {
+        const int base = 175 + record * 13;
+        const int packed = static_cast<int>(render_params(base));
+        const int mask = packed / 32;
+        const int semantic = packed % 32;
+        float coverage = 0.0f;
+        if (mask == 1) {
+          for (int person = 0; person < 4; ++person)
+            coverage = std::max(coverage,
+                                tone_masks(x, 0, person * 17 + semantic));
+        } else if (mask == 2 && semantic == 0) {
+          coverage = 1.0f - whole_union;
+        } else if (mask >= 3 && mask <= 6) {
+          coverage = tone_masks(x, 0, (mask - 3) * 17 + semantic);
+        }
+        weight += coverage;
+        for (int control = 0; control < 12; ++control)
+          values[control] += render_params(base + 1 + control) * coverage;
+      }
+      const float denominator = std::max(weight, 1.0f);
+      for (int control = 0; control < 12; ++control)
+        tone_controls(x, 0, control) = values[control] / denominator;
+      tone_controls(x, 0, 12) = std::min(weight, 1.0f);
+    }
+    tone_controls.set_host_dirty();
+    render_params.set_host_dirty();
+  };
   auto run_tone = [&](Buffer<uint32_t> &output) {
+    prepare_local_records();
     return pm_u5_render_preview(
         tone_source.raw_buffer(), tone_guide.raw_buffer(),
         tone_face_mask.raw_buffer(), active_inpaint_atlas->raw_buffer(),
         active_inpaint_lookup->raw_buffer(),
         active_inpaint_metadata->raw_buffer(), tone_warp.raw_buffer(),
-        tone_masks.raw_buffer(), active_curves->raw_buffer(),
+        tone_controls.raw_buffer(), tone_local_masks.raw_buffer(),
+        tone_custom_masks.raw_buffer(), tone_local_curve.raw_buffer(),
+        tone_local_hsl.raw_buffer(), static_cast<int32_t>(render_params(174)),
+        active_curves->raw_buffer(),
         active_curve_samples, active_editor->raw_buffer(), active_editor_count,
         render_params.raw_buffer(), 8, 1, 8, 1, 0, 0, output.raw_buffer());
   };
   auto run_tone_export_region = [&](Buffer<uint32_t> &output,
                                     int32_t origin_x) {
+    prepare_local_records();
     return pm_u5_render_export(
         tone_source.raw_buffer(), tone_guide.raw_buffer(),
         tone_face_mask.raw_buffer(), active_inpaint_atlas->raw_buffer(),
         active_inpaint_lookup->raw_buffer(),
         active_inpaint_metadata->raw_buffer(), tone_warp.raw_buffer(),
-        tone_masks.raw_buffer(), active_curves->raw_buffer(),
+        tone_controls.raw_buffer(), tone_local_masks.raw_buffer(),
+        tone_custom_masks.raw_buffer(), tone_local_curve.raw_buffer(),
+        tone_local_hsl.raw_buffer(), static_cast<int32_t>(render_params(174)),
+        active_curves->raw_buffer(),
         active_curve_samples, active_editor->raw_buffer(), active_editor_count,
-        render_params.raw_buffer(), 8, 1, 8, 1, origin_x, 0,
-        output.raw_buffer());
+        render_params.raw_buffer(), 8, 1, 8, 1, origin_x, 0, output.raw_buffer());
   };
   auto run_tone_export = [&](Buffer<uint32_t> &output) {
     return run_tone_export_region(output, 0);
@@ -617,6 +706,57 @@ int main() {
     }
   }
 
+  auto set_local_record = [&](int record, int mask, int semantic, int control,
+                              float value) {
+    const int base = 175 + record * 13;
+    render_params(base) = static_cast<float>(mask * 32 + semantic);
+    render_params(base + 1 + control) = value;
+  };
+
+  neutral_params();
+  render_params(174) = 1.0f;
+  set_local_record(0, 1, 0, 4, 80.0f); // shadows
+  render_params.set_host_dirty();
+  Buffer<uint32_t> local_shadow(8, 1);
+  require(run_tone(local_shadow) == 0 && local_shadow.copy_to_host() == 0,
+          "banked local shadow render executes");
+  int changed_subject_pixels = 0;
+  for (int x = 0; x < 8; ++x) {
+    if (x < 4) {
+      changed_subject_pixels += local_shadow(x, 0) != neutral_tone(x, 0);
+    } else {
+      require(local_shadow(x, 0) == neutral_tone(x, 0),
+              "local shadow leaves uncovered background byte-identical");
+    }
+  }
+  require(changed_subject_pixels > 0,
+          "local shadow changes covered subject pixels");
+
+  for (int x = 0; x < 8; ++x)
+    tone_masks(x, 0, 5) = x < 4 ? 1.0f : 0.0f;
+  tone_masks.set_host_dirty();
+  neutral_params();
+  render_params(174) = 1.0f;
+  set_local_record(0, 1, 0, 0, 1.0f);
+  render_params.set_host_dirty();
+  Buffer<uint32_t> one_exposure_mask(8, 1);
+  require(run_tone(one_exposure_mask) == 0 &&
+              one_exposure_mask.copy_to_host() == 0,
+          "single exposure mask renders");
+  neutral_params();
+  render_params(174) = 2.0f;
+  set_local_record(0, 1, 0, 0, 1.0f);
+  set_local_record(1, 1, 5, 0, 1.0f);
+  render_params.set_host_dirty();
+  Buffer<uint32_t> overlapping_exposure_masks(8, 1);
+  require(run_tone(overlapping_exposure_masks) == 0 &&
+              overlapping_exposure_masks.copy_to_host() == 0,
+          "overlapping exposure masks render");
+  for (int x = 0; x < 8; ++x)
+    require(overlapping_exposure_masks(x, 0) == one_exposure_mask(x, 0),
+            "normalized overlap must not double an identical adjustment");
+
+  neutral_params();
   auto inpaint_atlas = Buffer<uint8_t>::make_interleaved(8, 1, 4);
   inpaint_atlas.fill(0);
   auto set_patch_pixel = [&](int x, uint8_t red_value, uint8_t green_value,
@@ -645,6 +785,15 @@ int main() {
   active_inpaint_atlas = &inpaint_atlas;
   active_inpaint_lookup = &inpaint_lookup;
   active_inpaint_metadata = &inpaint_metadata;
+  Buffer<uint32_t> zero_strength_inpaint(8, 1);
+  require(run_tone(zero_strength_inpaint) == 0 &&
+              zero_strength_inpaint.copy_to_host() == 0,
+          "zero retouch strength executes");
+  for (int x = 0; x < 8; ++x)
+    require(zero_strength_inpaint(x, 0) == neutral_tone(x, 0),
+            "zero retouch strength is exact identity");
+  render_params(155) = 100.0f;
+  render_params.set_host_dirty();
   Buffer<uint32_t> inpainted_tone(8, 1);
   require(run_tone(inpainted_tone) == 0 && inpainted_tone.copy_to_host() == 0,
           "active inpaint composition executes");
@@ -718,11 +867,12 @@ int main() {
   for (int x = 1; x < 8; ++x)
     require(red(raw_default_tone(x, 0)) >= red(raw_default_tone(x - 1, 0)),
             "RAW default view transform preserves ramp monotonicity");
-  // darktable sigmoid scene-referred default: middle grey (zone 4, 0.177)
-  // is anchored, deep shadows keep a soft toe, and highlights roll off below
-  // display white instead of clipping to it.
-  require(std::abs(red(raw_default_tone(4, 0)) - red(zone_neutral(4, 0))) <= 2,
-          "RAW default view transform anchors middle grey");
+  // darktable defaults for scene-referred RAW: exposure.c reload_defaults
+  // applies +0.7 EV before sigmoid (middle grey lifts from 0.177 to ~0.305),
+  // deep shadows keep a soft toe, and highlights roll off below display
+  // white instead of clipping to it.
+  require(std::abs(red(raw_default_tone(4, 0)) - 149) <= 3,
+          "RAW default view transform lifts middle grey by +0.7 EV");
   require(red(raw_default_tone(0, 0)) <= red(zone_neutral(0, 0)),
           "RAW default view transform keeps deep shadows anchored");
   require(red(raw_default_tone(7, 0)) < red(zone_neutral(7, 0)),
@@ -1166,10 +1316,10 @@ int main() {
               warped_mask_adjusted.copy_to_host() == 0,
           "warped soft local-mask adjustment executes");
   require(
-      red(warped_mask_adjusted(2, 0)) > red(warped_mask_adjusted(3, 0)) &&
-          red(warped_mask_adjusted(3, 0)) > red(warped_mask_adjusted(4, 0)) &&
+      red(warped_mask_adjusted(2, 0)) != red(warped_mask_adjusted(3, 0)) &&
+          red(warped_mask_adjusted(3, 0)) == red(warped_mask_adjusted(4, 0)) &&
           red(warped_mask_adjusted(4, 0)) == red(warped_mask_baseline(4, 0)),
-      "local mask follows inverse warp and preserves bilinear soft edges");
+      "local mask follows inverse warp without bilinear edge feathering");
   tone_warp(0, 0, 0) = 0.0f;
   tone_warp.set_host_dirty();
 
@@ -1179,12 +1329,12 @@ int main() {
     tone_masks(x, 0, 2) = 1.0f;
   }
   for (int x = 3; x < 6; ++x) {
-    tone_masks(x, 0, 5) = 1.0f;
-    tone_masks(x, 0, 7) = 1.0f;
+    tone_masks(x, 0, 17) = 1.0f;
+    tone_masks(x, 0, 19) = 1.0f;
   }
-  tone_masks(3, 0, 8) = 1.0f;
-  tone_masks(1, 0, 4) = 1.0f;
-  tone_masks(5, 0, 9) = 1.0f;
+  tone_masks(3, 0, 20) = 1.0f;
+  tone_masks(1, 0, 5) = 1.0f;
+  tone_masks(5, 0, 22) = 1.0f;
   tone_masks.set_host_dirty();
   neutral_params();
   Buffer<uint32_t> hierarchy_baseline(8, 1);
@@ -1208,7 +1358,7 @@ int main() {
   neutral_params();
   render_params(18) = 1.0f;
   render_params(19) = 1.0f;
-  render_params(171) = 4.0f;
+  render_params(171) = 5.0f;
   render_params.set_host_dirty();
   Buffer<uint32_t> all_people_hair(8, 1);
   require(run_tone(all_people_hair) == 0 && all_people_hair.copy_to_host() == 0,
@@ -1822,8 +1972,7 @@ int main() {
     tone_source(x, 0, 2) = 0.23f + texture;
     for (int channel = 0; channel < 4; ++channel)
       tone_face_mask(x, 0, channel) = 0;
-    if (x < 4)
-      tone_face_mask(x, 0, 0) = 255;
+    tone_face_mask(x, 0, 0) = 255;
   }
   tone_source.set_host_dirty();
   tone_face_mask.set_host_dirty();
@@ -1843,29 +1992,18 @@ int main() {
     require(portrait_neutral_without_mask(x, 0) == portrait_baseline(x, 0),
             "neutral portrait parameters are identity with a populated mask");
   for (int x = 0; x < 8; ++x)
-    tone_face_mask(x, 0, 0) = x < 4 ? 255 : 0;
+    tone_face_mask(x, 0, 0) = 255;
   tone_face_mask.set_host_dirty();
 
-  render_params(154) = 100.0f;
-  render_params(156) = 0.0f;
+  render_params(155) = 100.0f;
   render_params.set_host_dirty();
   Buffer<uint32_t> portrait_smoothed(8, 1);
   require(run_tone(portrait_smoothed) == 0 &&
               portrait_smoothed.copy_to_host() == 0,
-          "mask-confined portrait smoothing executes");
-  int baseline_variation = 0;
-  int smoothed_variation = 0;
-  for (int x = 1; x < 4; ++x) {
-    baseline_variation += std::abs(red(portrait_baseline(x, 0)) -
-                                   red(portrait_baseline(x - 1, 0)));
-    smoothed_variation += std::abs(red(portrait_smoothed(x, 0)) -
-                                   red(portrait_smoothed(x - 1, 0)));
-  }
-  require(smoothed_variation < baseline_variation,
-          "portrait smoothing reduces selected skin variation");
-  for (int x = 4; x < 8; ++x)
+          "mask-confined blemish correction executes");
+  for (int x = 0; x < 8; ++x)
     require(portrait_smoothed(x, 0) == portrait_baseline(x, 0),
-            "portrait smoothing preserves excluded pixels exactly");
+            "one-row texture is not misclassified as an isolated blemish");
 
   tone_face_mask.fill(0);
   tone_face_mask.set_host_dirty();
@@ -1878,7 +2016,7 @@ int main() {
             "missing portrait mask is a strict identity");
 
   for (int x = 0; x < 8; ++x)
-    tone_face_mask(x, 0, 0) = x < 4 ? 255 : 0;
+    tone_face_mask(x, 0, 0) = 255;
   tone_face_mask.set_host_dirty();
   neutral_params();
   for (int slot = 154; slot <= 163; ++slot)
@@ -1889,11 +2027,7 @@ int main() {
               portrait_sanitized_zero_reference.copy_to_host() == 0,
           "sanitized-zero portrait reference executes");
 
-  render_params(154) = std::numeric_limits<float>::quiet_NaN();
   render_params(155) = std::numeric_limits<float>::infinity();
-  render_params(156) = -std::numeric_limits<float>::infinity();
-  for (int slot = 157; slot <= 163; ++slot)
-    render_params(slot) = slot % 2 == 0 ? -1.0e20f : 1.0e20f;
   render_params.set_host_dirty();
   Buffer<uint32_t> portrait_nonfinite(8, 1);
   require(run_tone(portrait_nonfinite) == 0 &&
@@ -1904,8 +2038,7 @@ int main() {
             "non-finite portrait controls equal their sanitized zero values");
 
   neutral_params();
-  for (int slot = 154; slot <= 163; ++slot)
-    render_params(slot) = slot == 156 ? 45.0f : 35.0f;
+  render_params(155) = 35.0f;
   render_params.set_host_dirty();
   Buffer<uint32_t> portrait_whole(8, 1);
   Buffer<uint32_t> portrait_left(4, 1);
@@ -1917,17 +2050,14 @@ int main() {
               portrait_left.copy_to_host() == 0 &&
               portrait_right.copy_to_host() == 0,
           "combined portrait export tiles execute");
-  bool portrait_changed = false;
   for (int x = 0; x < 4; ++x) {
     require(portrait_left(x, 0) == portrait_whole(x, 0) &&
                 portrait_right(x, 0) == portrait_whole(x + 4, 0),
-            "portrait graph is seamless across export tile origins");
-    portrait_changed |= portrait_whole(x, 0) != portrait_baseline(x, 0);
-    require(portrait_whole(x + 4, 0) == portrait_baseline(x + 4, 0),
-            "combined portrait controls preserve excluded pixels exactly");
+            "blemish graph is seamless across export tile origins");
+    require(portrait_whole(x, 0) == portrait_baseline(x, 0) &&
+                portrait_whole(x + 4, 0) == portrait_baseline(x + 4, 0),
+            "continuous one-row texture is preserved");
   }
-  require(portrait_changed,
-          "combined portrait controls change selected skin pixels");
 
   constexpr int finish_width = 32;
   constexpr int finish_height = 24;
@@ -1949,18 +2079,20 @@ int main() {
   finish_face_mask.fill(0);
   auto finish_warp = Buffer<float>::make_interleaved(1, 1, 2);
   finish_warp.fill(0.0f);
-  auto finish_masks = Buffer<float>::make_interleaved(1, 1, 20);
-  finish_masks.fill(0.0f);
+  auto finish_local_controls = Buffer<float>::make_interleaved(1, 1, 13);
+  finish_local_controls.fill(0.0f);
   auto run_finish_export_region = [&](Buffer<uint32_t> &output,
                                       int32_t origin_x, int32_t origin_y) {
     return pm_u5_render_export(
         finish_source.raw_buffer(), finish_guide.raw_buffer(),
         finish_face_mask.raw_buffer(), empty_inpaint_atlas.raw_buffer(),
         empty_inpaint_lookup.raw_buffer(), empty_inpaint_metadata.raw_buffer(),
-        finish_warp.raw_buffer(), finish_masks.raw_buffer(),
+        finish_warp.raw_buffer(), finish_local_controls.raw_buffer(),
+        tone_local_masks.raw_buffer(), tone_custom_masks.raw_buffer(),
+        tone_local_curve.raw_buffer(), tone_local_hsl.raw_buffer(), 0,
         identity_curves.raw_buffer(), 2, no_editor.raw_buffer(), 0,
-        render_params.raw_buffer(), finish_width, finish_height, finish_width,
-        finish_height, origin_x, origin_y, output.raw_buffer());
+        render_params.raw_buffer(), finish_width, finish_height,
+        finish_width, finish_height, origin_x, origin_y, output.raw_buffer());
   };
   auto run_finish_export = [&](Buffer<uint32_t> &output) {
     return run_finish_export_region(output, 0, 0);
@@ -2191,10 +2323,12 @@ int main() {
         color_source.raw_buffer(), color_guide.raw_buffer(),
         finish_face_mask.raw_buffer(), empty_inpaint_atlas.raw_buffer(),
         empty_inpaint_lookup.raw_buffer(), empty_inpaint_metadata.raw_buffer(),
-        finish_warp.raw_buffer(), finish_masks.raw_buffer(),
+        finish_warp.raw_buffer(), finish_local_controls.raw_buffer(),
+        tone_local_masks.raw_buffer(), tone_custom_masks.raw_buffer(),
+        tone_local_curve.raw_buffer(), tone_local_hsl.raw_buffer(), 0,
         identity_curves.raw_buffer(), 2, no_editor.raw_buffer(), 0,
-        render_params.raw_buffer(), finish_width, finish_height, finish_width,
-        finish_height, 0, 0, output.raw_buffer());
+        render_params.raw_buffer(), finish_width, finish_height,
+        finish_width, finish_height, 0, 0, output.raw_buffer());
   };
   neutral_params();
   Buffer<uint32_t> finish_color_neutral(finish_width, finish_height);

@@ -391,10 +391,10 @@ public:
     void generate() {
         Var x{"x"}, y{"y"}, c{"c"};
         Expr cls = classes(x, y);
-        Expr red = cls == 1 || cls == 10;
-        Expr green = cls == 11;
-        Expr blue = cls == 2 || cls == 3 || cls == 4 || cls == 5;
-        Expr alpha = select(cls == 12 || cls == 13, 255, cls == 17, 128, 0);
+        Expr red = cls == 1 || cls == 2 || cls == 8 || cls == 9;
+        Expr green = cls == 10 || cls == 21;
+        Expr blue = cls == 4 || cls == 5 || cls == 6 || cls == 7 || cls == 19 || cls == 20;
+        Expr alpha = select(cls == 11 || cls == 12, 255, 0);
         Expr red_value = select(red, 255, 0);
         Expr green_value = select(green, 255, 0);
         Expr blue_value = select(blue, 255, 0);

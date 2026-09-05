@@ -94,16 +94,18 @@ public:
 
         coverage.dim(2).set_min(0).set_stride(1);
         coverage.dim(0).set_stride(coverage.dim(2).extent());
-        local_tone.dim(2).set_bounds(0, 20).set_stride(1);
-        local_tone.dim(0).set_stride(20);
-        coverage.set_estimates({{0, 512}, {0, 512}, {0, 20}});
-        local_tone.set_estimates({{0, 512}, {0, 512}, {0, 20}});
+        // Output channels follow the input (the 1-channel legacy input keeps
+        // the 20-channel compatibility layout; N-channel banks pass through).
+        local_tone.dim(2).set_stride(1);
+        local_tone.dim(0).set_stride(local_tone.dim(2).extent());
+        coverage.set_estimates({{0, 512}, {0, 512}, {0, 68}});
+        local_tone.set_estimates({{0, 512}, {0, 512}, {0, 68}});
         if (get_target().has_gpu_feature()) {
             Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
             local_tone.gpu_tile(x, y, xo, yo, xi, yi, 16, 16,
-                                TailStrategy::GuardWithIf).unroll(c);
+                                TailStrategy::GuardWithIf);
         } else {
-            local_tone.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
+            local_tone.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
         }
     }
 };

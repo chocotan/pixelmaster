@@ -51,8 +51,7 @@ rm -f \
   "$EVIDENCE_DIR/pixelmaster.deb" \
   "$EVIDENCE_DIR/bundle-contents.txt" \
   "$EVIDENCE_DIR/bundle-launch.log" \
-  "$EVIDENCE_DIR/bundle-launch-attestation.txt" \
-  "$EVIDENCE_DIR/bundle-stage.txt"
+  "$EVIDENCE_DIR/bundle-launch-attestation.txt"
 
 log() { printf '%s\n' "$*" | tee -a "$EVIDENCE_DIR/gate.log" >/dev/null; printf '%s\n' "$*"; }
 
@@ -102,7 +101,7 @@ log "[u8] nvidia tuple: index=$gpu_index $gpu_name uuid=$gpu_uuid driver=$gpu_dr
 unset CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES HL_OCL_PLATFORM_NAME HL_OCL_DEVICE_TYPE
 export HL_GPU_DEVICE=0
 
-for command in cargo pnpm rustc jq dpkg-deb Xvfb xdpyinfo xwininfo setsid readelf sha256sum timeout nm ldd; do
+for command in cargo rustc jq dpkg-deb Xvfb xdpyinfo xwininfo setsid readelf sha256sum timeout nm ldd; do
   command -v "$command" >/dev/null || fail "missing release bundle dependency: $command"
 done
 
@@ -190,44 +189,9 @@ if nm -an "$cpu_worker" | grep -E 'halide_(cuda|opencl)_run' >/dev/null; then
   fail "CPU worker unexpectedly contains a GPU runtime"
 fi
 
-log "[u8] stage exact backend workers/AOT resources for Tauri"
-: >"$EVIDENCE_DIR/bundle-stage.txt"
-stage_rollback="$(mktemp -d "$TMP_ROOT/halide-stage-rollback.XXXXXX")"
-stage_binary_dir="$repo_root/src-tauri/binaries"
-stage_resource_root="$repo_root/src-tauri/bundle/halide"
-[[ -d "$stage_binary_dir" ]] && cp -a "$stage_binary_dir" "$stage_rollback/binaries"
-[[ -d "$stage_resource_root" ]] && cp -a "$stage_resource_root" "$stage_rollback/halide"
-stage_committed=false
-cleanup_backend_stage() {
-  if [[ "$stage_committed" != true ]]; then
-    rm -rf "$stage_binary_dir" "$stage_resource_root"
-    [[ -d "$stage_rollback/binaries" ]] && cp -a "$stage_rollback/binaries" "$stage_binary_dir"
-    [[ -d "$stage_rollback/halide" ]] && {
-      install -d -m 700 "$(dirname "$stage_resource_root")"
-      cp -a "$stage_rollback/halide" "$stage_resource_root"
-    }
-  fi
-  rm -rf "$stage_rollback"
-}
-trap cleanup_backend_stage EXIT
-for backend in cuda opencl cpu; do
-  backend_worker="$backend_workers/pm-halide-worker-$backend"
-  backend_aot="$(cat "$backend_workers/aot-$backend/path.txt")"
-  scripts/stage-halide-bundle.sh "$backend" "$backend_worker" "$backend_aot" \
-    >>"$EVIDENCE_DIR/bundle-stage.txt" 2>&1 \
-    || fail "Halide $backend bundle staging failed"
-done
-chmod 600 "$EVIDENCE_DIR/bundle-stage.txt"
-grep -Fxq "worker_sha256=$worker_sha" "$EVIDENCE_DIR/bundle-stage.txt" \
-  || fail "staged CUDA worker identity differs from release worker"
-grep -Fxq "worker_sha256=$opencl_worker_sha" "$EVIDENCE_DIR/bundle-stage.txt" \
-  || fail "staged OpenCL worker identity differs from release worker"
-grep -Fxq "worker_sha256=$cpu_worker_sha" "$EVIDENCE_DIR/bundle-stage.txt" \
-  || fail "staged CPU worker identity differs from release worker"
-
 log "[u8] native Qt6 application Debian bundle build"
 rm -rf build/qt-build
-if ! PM_QT_WORKER_DIR="$backend_workers" PM_QT_BUILD_JOBS="${PM_QT_BUILD_JOBS:-$(nproc)}" \
+if ! PM_WORKER_DIR="$backend_workers" PM_QT_BUILD_JOBS="${PM_QT_BUILD_JOBS:-$(nproc)}" \
   scripts/build-qt-package.sh >"$EVIDENCE_DIR/app-build.log" 2>&1; then
   tail -120 "$EVIDENCE_DIR/app-build.log" >&2
   fail "native Qt6 Debian bundle build failed"
@@ -264,11 +228,7 @@ cleanup_release_runtime() {
   if [[ -n "$active_xvfb_pid" ]]; then wait "$active_xvfb_pid" 2>/dev/null || true; fi
   rm -rf "$active_launch_root" "$active_launch_home" "$active_launch_runtime" "$bundle_root"
 }
-cleanup_release_exit() {
-  cleanup_release_runtime
-  cleanup_backend_stage
-}
-trap cleanup_release_exit EXIT
+trap cleanup_release_runtime EXIT
 dpkg-deb --contents "$deb" >"$bundle_log"
 dpkg-deb --extract "$deb" "$bundle_root"
 chmod 600 "$bundle_log"
@@ -437,7 +397,7 @@ printf 'opencl_runtime_available=%s\n' "$opencl_runtime_available" \
 printf 'application_window=PASS\n' >>"$EVIDENCE_DIR/bundle-launch-attestation.txt"
 chmod 600 "$EVIDENCE_DIR/bundle-launch-attestation.txt"
 cleanup_release_runtime
-trap cleanup_backend_stage EXIT
+trap - EXIT
 
 # --- package content expectations ---
 {
@@ -550,8 +510,6 @@ fi
 } >"$EVIDENCE_DIR/gate-summary.txt"
 find "$EVIDENCE_DIR" -type d -exec chmod 700 {} +
 find "$EVIDENCE_DIR" -type f -exec chmod 600 {} +
-stage_committed=true
-cleanup_backend_stage
 trap - EXIT
 log "[u8] all release packaging/fault gates passed"
 printf '%s\n' "Halide U8 release packaging and fault gate passed ($EVIDENCE_DIR)"

@@ -167,6 +167,15 @@ impl CacheManager {
                 )?;
                 self.counters.mask_builds = self.counters.mask_builds.saturating_add(1);
             }
+            SidecarKind::CustomMask => {
+                source.native.load_custom_mask(
+                    mapping.as_slice(),
+                    descriptor.width,
+                    descriptor.height,
+                    descriptor.channels,
+                )?;
+                self.counters.mask_builds = self.counters.mask_builds.saturating_add(1);
+            }
             SidecarKind::Inpaint => {
                 let header =
                     pm_render_contract::validate_inpaint_bundle(descriptor, mapping.as_slice())?;
@@ -186,7 +195,10 @@ impl CacheManager {
                 )?;
                 self.counters.mask_builds = self.counters.mask_builds.saturating_add(1);
             }
-            SidecarKind::Curve | SidecarKind::ColorEditor => {
+            SidecarKind::Curve
+            | SidecarKind::LocalCurve
+            | SidecarKind::LocalHsl
+            | SidecarKind::ColorEditor => {
                 source.native.load_render_sidecar(
                     kind,
                     mapping.as_slice(),

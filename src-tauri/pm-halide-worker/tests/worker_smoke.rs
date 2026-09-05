@@ -1321,7 +1321,7 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
         generation: 5,
         ..baseline
     };
-    let portrait_adjustment = pm_engine::AdjustParams {
+    let retired_portrait_adjustment = pm_engine::AdjustParams {
         skin_smooth: 70.0,
         keep_texture: 25.0,
         skin_whiten: 60.0,
@@ -1330,7 +1330,7 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
     };
     let portrait_parameters = pm_engine::HalideParameterSnapshot::new(
         5,
-        portrait_adjustment,
+        retired_portrait_adjustment,
         [
             (SidecarKind::FaceMask, face_descriptor),
             (SidecarKind::LocalTone, local_descriptor),
@@ -1344,8 +1344,7 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
             portrait_parameters,
         )
         .unwrap();
-    assert_ne!(&portrait.as_slice()[..8], &neutral.as_slice()[..8]);
-    assert_eq!(&portrait.as_slice()[8..16], &neutral.as_slice()[8..16]);
+    assert_eq!(portrait.as_slice(), neutral.as_slice());
 
     let foreign_descriptor = MappingDescriptor {
         source_id: 999,

@@ -35,10 +35,12 @@ public:
 
         RDom r(0, kMaximumAnchors, "anchor");
         Expr active = r.x < valid_count;
-        Expr ox = finite_or_zero(anchors(0, r.x));
-        Expr oy = finite_or_zero(anchors(1, r.x));
-        Expr dx = finite_or_zero(anchors(2, r.x) - anchors(0, r.x));
-        Expr dy = finite_or_zero(anchors(3, r.x) - anchors(1, r.x));
+        Expr ox = finite_or_zero(anchors(0, r.x)) * cast<float>(source_width);
+        Expr oy = finite_or_zero(anchors(1, r.x)) * cast<float>(source_height);
+        Expr dx = finite_or_zero(anchors(2, r.x) - anchors(0, r.x)) *
+                  cast<float>(source_width);
+        Expr dy = finite_or_zero(anchors(3, r.x) - anchors(1, r.x)) *
+                  cast<float>(source_height);
         Expr magnitude = sqrt(dx * dx + dy * dy);
         Expr scale = min(1.0f, maximum_move / max(magnitude, 0.0001f));
         dx *= scale;
