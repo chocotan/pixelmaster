@@ -6,14 +6,15 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$repo_root/scripts/lib/build-root.sh"
 pm_init_build_root "$repo_root"
-worker_dir="${PM_QT_WORKER_DIR:-$PM_BUILD_ROOT/workers/rev17}"
+source "$repo_root/scripts/lib/worker-version.sh"
+worker_dir="${PM_WORKER_DIR:-$(pm_versioned_worker_dir)}"
 evidence="${PM_QT_RELEASE_EVIDENCE:-$PM_BUILD_ROOT/evidence/qt-release}"
 root="$PM_BUILD_TMP/qt-release-root"
 
 mkdir -p "$evidence"
 rm -rf "$root"
 mkdir -p "$root"
-PM_QT_WORKER_DIR="$worker_dir" "$repo_root/scripts/build-qt-package.sh" \
+PM_WORKER_DIR="$worker_dir" "$repo_root/scripts/build-qt-package.sh" \
   >"$evidence/build.log" 2>&1
 
 deb=("$PM_BUILD_ROOT"/qt-build/pixelmaster_*.deb)

@@ -25,7 +25,7 @@
 ## 开发
 
 ```bash
-# 首次使用前准备 build/workers/rev17 中的 CUDA worker。
+# 首次使用前准备 build/backend-workers-v24 中的 CUDA worker。
 ./scripts/build-qt.sh
 ./build/qt-build/pixelmaster-qt
 

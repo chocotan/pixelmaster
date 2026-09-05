@@ -15,6 +15,7 @@ mkdir -p "$build_root/validation" "$qt_build"
 export PM_BUILD_ROOT="$build_root"
 export PM_BUILD_TMP="${PM_BUILD_TMP:-$build_root/tmp}"
 mkdir -p "$PM_BUILD_TMP"
+source "$repo_root/scripts/lib/worker-version.sh"
 
 printf '%s\n' '== native Rust libraries (incremental) =='
 CARGO_BUILD_JOBS="$engine_jobs" cargo build \
@@ -23,9 +24,17 @@ CARGO_BUILD_JOBS="$engine_jobs" cargo build \
   --manifest-path "$repo_root/src-tauri/Cargo.toml" -p pm-engine \
   --features native-capi --release
 
-# Prefer the current revision's sealed worker. A developer can override this
-# with PM_QT_WORKER_DIR without touching the source tree.
-worker_dir="${PM_QT_WORKER_DIR:-$build_root/workers/rev17}"
+# Prefer the current attested backend set. The dev worker is only a local-build
+# fallback; packaging scripts always set PM_WORKER_DIR to the versioned set.
+worker_dir="${PM_WORKER_DIR:-$(pm_versioned_worker_dir)}"
+if [[ -z "${PM_WORKER_DIR:-}" \
+   && ! -x "$worker_dir/pm-halide-worker-cuda" \
+   && ! -x "$worker_dir/pm-halide-worker-opencl" \
+   && ! -x "$worker_dir/pm-halide-worker-cpu" \
+   && -x "$repo_root/build/dev/halide-cuda/pm-halide-worker-cuda-dev" ]]; then
+  worker_dir="$repo_root/build/dev/halide-cuda"
+  ln -sf pm-halide-worker-cuda-dev "$worker_dir/pm-halide-worker-cuda"
+fi
 # Require at least one backend worker. CUDA is preferred when present, but AMD
 # OpenCL/CPU machines must still be able to launch the Qt app.
 if [[ ! -x "$worker_dir/pm-halide-worker-cuda" && ! -x "$worker_dir/pm-halide-worker-opencl" && ! -x "$worker_dir/pm-halide-worker-cpu" ]]; then
@@ -43,11 +52,11 @@ printf 'Qt build jobs: %s (generator: %s)\n' "$qt_jobs" "$actual_generator"
 
 printf '%s\n' '== Qt configure (cached) =='
 if [[ ! -f "$qt_build/CMakeCache.txt" ]]; then
-  cmake -S "$repo_root/qt" -B "$qt_build" -G "$qt_generator" \
+  PM_WORKER_DIR="$worker_dir" cmake -S "$repo_root/qt" -B "$qt_build" -G "$qt_generator" \
     -DCMAKE_BUILD_TYPE=Release \
     -DPM_ENGINE_DIR="$repo_root/src-tauri/target/release"
 else
-  cmake -S "$repo_root/qt" -B "$qt_build" -DCMAKE_BUILD_TYPE=Release \
+  PM_WORKER_DIR="$worker_dir" cmake -S "$repo_root/qt" -B "$qt_build" -DCMAKE_BUILD_TYPE=Release \
     -DPM_ENGINE_DIR="$repo_root/src-tauri/target/release"
 fi
 printf '%s\n' '== Qt build (incremental, parallel) =='

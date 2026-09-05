@@ -1,8 +1,10 @@
 # ADR-0001：区域图、语义场与类型化效果 DAG
 
-- 状态：Accepted
+- 状态：Draft（2026-09-05 从 Accepted 降级：主体未落地，见下方实施状态说明）
 - 日期：2026-08-07
 - 决策范围：PixelMaster AI 分析资产、区域寻址、效果编排与渐进迁移
+
+> **实施状态说明（2026-09-05）**：截至今日，本 ADR 宣称的 RegionStore、RegionSelector 组合代数、typed Effect DAG、legacy compiler 与 shadow adapter 均未实现。`pm-domain` 当前仅有内容身份、实体/区域 ID、坐标空间等基础类型（4 个文件），唯一实际消费者是 `pm-ai`（InstanceId），`pm-engine` 尚不依赖 `pm-domain`。在主体落地前，本 ADR 不构成已接受架构，仅作为设计方向草案。重新提级为 Accepted 的前置条件：engine 实际消费 pm-domain 类型，且 RegionSelector/Effect DAG 至少有一条端到端路径落地。
 
 ## 背景
 

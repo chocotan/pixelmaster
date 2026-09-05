@@ -9,7 +9,7 @@ When the gitignored development sample exists at `example-arw/DSC08947.ARW`, use
 pnpm test:example-raw
 
 # Full render-release gate: copies the sample into a temporary manifested corpus,
-# runs frontend/workspace/release GPU/custom-protocol checks, then emits the
+# runs the native Qt/workspace/release GPU checks, then emits the
 # complete 24-preset visual sweep under build/tonecheck.
 pnpm verify:example-raw
 
@@ -52,7 +52,7 @@ PM_RAW_CORPUS=/absolute/path/to/raw-corpus \
 
 The example values are placeholders and intentionally do not refer to an unlicensed asset. Manifest tolerances are bounded by the test (`250K`, `5 tint units`, `0.02` median luma, and `0.05` clipped fraction), so a corpus cannot disable drift detection with vacuous values. Keep actual corpus files outside the repository unless their redistribution license is recorded alongside them.
 
-The mandatory render-release entry point refuses a missing or single-file corpus and also runs the production frontend build, workspace tests, release GPU suite, and custom-protocol application build. Model redistribution compliance remains a separate explicit gate through `pnpm models:release-check` because the development manifests intentionally mark third-party weights as `development_only`.
+The mandatory render-release entry point refuses a missing or single-file corpus and also runs the native Qt build, workspace tests, and release GPU suite. Model redistribution compliance remains a separate explicit gate through `pnpm models:release-check` because the development manifests intentionally mark third-party weights as `development_only`.
 
 ```bash
 PM_RAW_CORPUS=/absolute/path/to/raw-corpus pnpm verify:release

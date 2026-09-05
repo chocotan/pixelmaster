@@ -1,11 +1,7 @@
 node_modules/
-dist/
 /build/
 src-tauri/target/
-src-tauri/binaries/
-src-tauri/bundle/
 *.log
-*.tsbuildinfo
 models/
 example-raw/
 example-arw/
@@ -13,5 +9,7 @@ example-arw/
 .pi-subagents/
 .pi/
 .learnings/
-tests/visual-baselines/
 tests/visual-artifacts/
+
+# engine debug artifacts
+src-tauri/build/
