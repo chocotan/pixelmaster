@@ -1,58 +1,36 @@
-//! MODNet photographic portrait matting (single input, single alpha output).
-//! Runs at analysis resolution (32-aligned, long edge capped) so the alpha
-//! keeps hair-level edge detail the 512px SCHP parser cannot produce.
+//! Sapiens2-1B human image matting: static 768x1024 input, model
+//! preprocessing, and the 4th output channel as alpha (0..255).
 
 use anyhow::{Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
 
-/// Long-edge cap for the MODNet run; MODNet is fully convolutional and
-/// generalises beyond its 512 training size, finer input = finer edges.
-const MAX_EDGE: u32 = 768;
-/// BiRefNet fixed input size (static ONNX graph).
-const BIREFNET_SIZE: u32 = 1024;
-const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
-const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+const WIDTH: u32 = 768;
+const HEIGHT: u32 = 1024;
+const MEAN: [f32; 3] = [123.675, 116.28, 103.53];
+const STD: [f32; 3] = [58.395, 57.12, 57.375];
 
 pub struct Matting {
     session: Session,
-    birefnet: bool,
 }
 
 impl Matting {
     pub fn new(model_path: &str) -> Result<Self> {
-        let session = crate::session::pm_session(model_path)?;
         Ok(Self {
-            session,
-            birefnet: model_path.contains("birefnet"),
+            session: crate::session::pm_session(model_path)?,
         })
     }
 
-    /// Alpha matte (0..255) at the model run resolution.
+    /// Alpha matte (0..255) at 768x1024 model resolution.
     pub fn matte(&mut self, img: &image::RgbImage) -> Result<(u32, u32, Vec<u8>)> {
-        if self.birefnet {
-            return self.matte_birefnet(img);
-        }
-        self.matte_modnet(img)
-    }
-
-    /// BiRefNet-portrait: static 1024x1024, ImageNet normalisation, raw logits
-    /// out (the community ONNX omits the sigmoid) -> apply sigmoid here.
-    fn matte_birefnet(&mut self, img: &image::RgbImage) -> Result<(u32, u32, Vec<u8>)> {
-        let resized = image::imageops::resize(
-            img,
-            BIREFNET_SIZE,
-            BIREFNET_SIZE,
-            image::imageops::FilterType::Triangle,
-        );
-        let side = BIREFNET_SIZE as usize;
-        let mut input = Array4::<f32>::zeros((1, 3, side, side));
-        for y in 0..BIREFNET_SIZE {
-            for x in 0..BIREFNET_SIZE {
+        let resized =
+            image::imageops::resize(img, WIDTH, HEIGHT, image::imageops::FilterType::Triangle);
+        let mut input = Array4::<f32>::zeros((1, 3, HEIGHT as usize, WIDTH as usize));
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
                 let p = resized.get_pixel(x, y).0;
                 for ch in 0..3 {
-                    input[[0, ch, y as usize, x as usize]] =
-                        (p[ch] as f32 / 255.0 - IMAGENET_MEAN[ch]) / IMAGENET_STD[ch];
+                    input[[0, ch, y as usize, x as usize]] = (p[ch] as f32 - MEAN[ch]) / STD[ch];
                 }
             }
         }
@@ -60,60 +38,33 @@ impl Matting {
         let outputs = self
             .session
             .run(ort::inputs![value])
-            .map_err(|e| anyhow::anyhow!("birefnet run: {e:?}"))?;
-        let (_, value) = outputs.iter().next().context("birefnet has no output")?;
-        let (_, data) = value
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        anyhow::ensure!(
-            data.len() == side * side,
-            "unexpected birefnet output length {}",
-            data.len()
-        );
-        let alpha = data
+            .map_err(|e| anyhow::anyhow!("sapiens2 matting run: {e:?}"))?;
+        let (_, value) = outputs
             .iter()
-            .map(|v| ((1.0 / (1.0 + (-v).exp())) * 255.0).round().clamp(0.0, 255.0) as u8)
-            .collect();
-        Ok((BIREFNET_SIZE, BIREFNET_SIZE, alpha))
-    }
-
-    /// MODNet: 32-aligned input (long edge <= MAX_EDGE), [-1,1] normalisation,
-    /// output is already a 0..1 matte.
-    fn matte_modnet(&mut self, img: &image::RgbImage) -> Result<(u32, u32, Vec<u8>)> {
-        let (iw, ih) = img.dimensions();
-        let scale = (MAX_EDGE as f32 / iw.max(ih) as f32).min(1.0);
-        let align = |v: f32| (((v * scale).max(32.0) as u32 + 31) / 32) * 32;
-        let (w, h) = (align(iw as f32), align(ih as f32));
-        let resized = image::imageops::resize(img, w, h, image::imageops::FilterType::Triangle);
-        let mut input = Array4::<f32>::zeros((1, 3, h as usize, w as usize));
-        for y in 0..h {
-            for x in 0..w {
-                let p = resized.get_pixel(x, y).0;
-                for ch in 0..3 {
-                    // MODNet preprocessing: [0,1] -> [-1,1]
-                    input[[0, ch, y as usize, x as usize]] = p[ch] as f32 / 127.5 - 1.0;
-                }
-            }
-        }
-        let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![value])
-            .map_err(|e| anyhow::anyhow!("matting run: {e:?}"))?;
-        let (_, value) = outputs.iter().next().context("matting has no output")?;
+            .next()
+            .context("sapiens2 matting has no output")?;
         let (shape, data) = value
             .try_extract_tensor::<f32>()
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
         anyhow::ensure!(
-            data.len() == w as usize * h as usize,
-            "unexpected matting output {dims:?} for {w}x{h}"
+            dims.len() == 4
+                && dims[1] >= 4
+                && dims[2] == HEIGHT as usize
+                && dims[3] == WIDTH as usize,
+            "unexpected sapiens2 matting output {dims:?}"
         );
-        let alpha = data
+        anyhow::ensure!(
+            data.len() == 4 * WIDTH as usize * HEIGHT as usize,
+            "unexpected sapiens2 matting output length {}",
+            data.len()
+        );
+        let plane = WIDTH as usize * HEIGHT as usize;
+        let alpha = data[3 * plane..4 * plane]
             .iter()
             .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
             .collect();
-        Ok((w, h, alpha))
+        Ok((WIDTH, HEIGHT, alpha))
     }
 }
 

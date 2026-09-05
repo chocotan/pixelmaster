@@ -7,21 +7,26 @@ use anyhow::{Context, Result};
 use crate::{
     body_parser::{self, BodyParser},
     landmark::Landmark106,
-    matting::{self, Matting},
-    parser::{self, FaceParser},
+    matting::Matting,
+    parser::FaceParser,
     pose::{self, PoseEstimator, PoseInstance},
+    retouch::{RetouchPatch, SkinRetoucher},
     scrfd::Scrfd,
     AIContext, Face,
 };
 
-const ANALYSIS_MAX_EDGE: u32 = 1024;
+const ANALYSIS_MAX_EDGE: u32 = 2048;
 const SCRFD_MODEL: &str = "scrfd_2.5g_bnkps.onnx";
 const LANDMARK_MODEL: &str = "landmark_2d106.onnx";
-const POSE_MODEL: &str = "yolov8n_pose.onnx";
-const FACE_PARSER_MODEL: &str = "face_parsing_resnet18.onnx";
-const BODY_PARSER_MODELS: [&str; 2] = ["fashn_human_parser.onnx", "schp_atr18_int8.onnx"];
-const MATTING_MODELS: [&str; 2] = ["birefnet_portrait.onnx", "modnet_portrait_matting.onnx"];
-const MODEL_REVISION: &str = "scrfd_2.5g+lm106+pose17+person-mask-v4+fashn+birefnet";
+const POSE_MODEL: &str = "sapiens2_0.4b_pose.onnx";
+const BODY_PARSER_MODEL: &str = "sapiens2_1b_seg.onnx";
+const FACE_PARSER_MODEL: &str = "face_parsing_segnext22.onnx";
+const MATTING_MODEL: &str = "sapiens2_1b_matting.onnx";
+const RETOUCH_DETECTION_MODEL: &str = "skin_retouch_detection.onnx";
+const RETOUCH_INPAINTING_MODEL: &str = "skin_retouch_inpainting.onnx";
+const RETOUCH_ABPN_MODEL: &str = "skin_retouch_abpn.onnx";
+pub const MODEL_REVISION: &str =
+    "scrfd_2.5g+lm106+sapiens2-pose308+sapiens2-seg1b-logits29+segnext22-protected+modelscope-retouch-b011563+eye-white-iris-v1+sapiens2-matting1b+pipeline-v29";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]
@@ -35,8 +40,10 @@ pub struct PhotoAnalysis {
     pub person_count: u32,
     /// Proxy-sized interleaved RGBA face semantics.
     pub face_mask_rgba: Option<Vec<u8>>,
-    /// Proxy-sized interleaved person-major bank: 4 people x 5 semantics.
+    /// Proxy-sized interleaved person-major bank: 4 people x 17 semantics.
     pub local_tone_bank: Option<Vec<u8>>,
+    /// Cached source-relative ModelScope repair patches.
+    pub retouch_patches: Vec<RetouchPatch>,
     /// Person slot -> face index, -1 when the slot is unused.
     pub slot_faces: [i32; 4],
 }
@@ -53,8 +60,9 @@ pub struct NativePhotoAnalyzer {
     scrfd: Option<Scrfd>,
     landmark: OptionalModel<Landmark106>,
     pose: OptionalModel<PoseEstimator>,
-    face_parser: OptionalModel<FaceParser>,
     body_parser: OptionalModel<BodyParser>,
+    face_parser: OptionalModel<FaceParser>,
+    retoucher: OptionalModel<SkinRetoucher>,
     matting: OptionalModel<Matting>,
 }
 
@@ -65,8 +73,9 @@ impl NativePhotoAnalyzer {
             scrfd: None,
             landmark: OptionalModel::Unloaded,
             pose: OptionalModel::Unloaded,
-            face_parser: OptionalModel::Unloaded,
             body_parser: OptionalModel::Unloaded,
+            face_parser: OptionalModel::Unloaded,
+            retoucher: OptionalModel::Unloaded,
             matting: OptionalModel::Unloaded,
         }
     }
@@ -83,66 +92,50 @@ impl NativePhotoAnalyzer {
             ProxyTransform::new(decoded.width, decoded.height, proxy_width, proxy_height);
 
         let mut faces = self.scrfd()?.detect(&proxy).context("run SCRFD")?;
+        // Sapiens2-seg supplies person instances for the top-down pose model.
+        // The same segmentation pass is repeated below for per-person masks.
+        let person_boxes = self
+            .body_parser()
+            .and_then(|model| model.person_boxes(&proxy).ok())
+            .unwrap_or_default();
         let mut poses = self
             .pose()
-            .and_then(|model| model.detect(&proxy).ok())
+            .and_then(|model| {
+                if person_boxes.is_empty() {
+                    model.detect(&proxy)
+                } else {
+                    model.detect_boxes(&proxy, &person_boxes)
+                }
+                .ok()
+            })
             .unwrap_or_default();
         pose::associate_faces(&mut faces, &mut poses);
 
-        let face_mask_rgba = if faces.is_empty() {
-            None
-        } else {
-            self.face_parser()
-                .and_then(|model| build_face_mask(model, &proxy, &faces).ok())
-        };
-        if let Some(mask) = face_mask_rgba.as_deref() {
-            for face in &mut faces {
-                face.skin_tone = estimate_skin_tone(&proxy, mask, &face.bbox);
-            }
-        }
+        // The legacy RGBA face mask is intentionally absent. SegNeXt writes
+        // authoritative face semantics directly into the persistent local bank.
+        let face_mask_rgba = None;
 
         let mut slot_faces = [-1; 4];
-        let (mut local_tone_bank, person_count) = self
+        let (local_tone_bank, person_count) = self
             .body_parser()
-            .and_then(|model| model.parse(&proxy).ok())
-            .map(|semantics| {
-                let instances = body_parser::split_body_semantics(
-                    proxy_width,
-                    proxy_height,
-                    &semantics,
-                    &poses,
-                    &faces,
-                );
+            .map(|model| model.parse_persons(&proxy, &poses, &faces))
+            .map(|mut instances| {
+                self.apply_face_details(&proxy, &faces, &mut instances);
                 slot_faces = instances.slot_face_indices;
                 let person_count = slot_faces.iter().filter(|index| **index >= 0).count() as u32;
                 (Some(instances.local_tone_bank), person_count)
             })
             .unwrap_or((None, 0));
 
-        // Refine the person masks with MODNet alpha: replace the whole-person
-        // channel with the matting alpha (hair-level edges) and clip the other
-        // semantics to the (dilated) alpha so parsing spill beyond the
-        // silhouette disappears.
-        if let Some(bank) = local_tone_bank.as_mut() {
-            if let Some(model) = self.matting() {
-                if let Ok((aw, ah, alpha_small)) = model.matte(&proxy) {
-                    let alpha = body_parser::upsample_mask(
-                        &alpha_small,
-                        aw as usize,
-                        ah as usize,
-                        proxy_width,
-                        proxy_height,
-                    );
-                    let dilated = matting::dilate_max(
-                        &alpha,
-                        proxy_width as usize,
-                        proxy_height as usize,
-                        4,
-                    );
-                    refine_tone_bank(bank, &alpha, &dilated);
-                }
-            }
-        }
+        // Face and body masks are generated before the cached retouch ROI so
+        // feature exclusions can be baked into its alpha once.
+        let retouch_patches = local_tone_bank
+            .as_deref()
+            .map(|bank| self.build_retouch_patches(&proxy, &faces, bank, slot_faces, transform))
+            .unwrap_or_default();
+
+        // Matting remains available to other analysis paths, but local semantic
+        // masks use only Sapiens2 segmentation labels.
 
         if let Some(model) = self.landmark() {
             for face in &mut faces {
@@ -172,6 +165,7 @@ impl NativePhotoAnalyzer {
             person_count,
             face_mask_rgba,
             local_tone_bank,
+            retouch_patches,
             slot_faces,
         })
     }
@@ -180,7 +174,9 @@ impl NativePhotoAnalyzer {
         if self.scrfd.is_none() {
             let path = self.models_dir.join(SCRFD_MODEL);
             self.scrfd = Some(
-                Scrfd::new(&path.to_string_lossy())
+                crate::model_manifest::verify_model_path(SCRFD_MODEL, &path)
+                    .with_context(|| format!("verify required SCRFD model {}", path.display()))
+                    .and_then(|_| Scrfd::new(&path.to_string_lossy()))
                     .with_context(|| format!("load required SCRFD model {}", path.display()))?,
             );
         }
@@ -202,6 +198,15 @@ impl NativePhotoAnalyzer {
         })
     }
 
+    fn body_parser(&mut self) -> Option<&mut BodyParser> {
+        load_optional_model(
+            &self.models_dir,
+            BODY_PARSER_MODEL,
+            &mut self.body_parser,
+            BodyParser::new,
+        )
+    }
+
     fn face_parser(&mut self) -> Option<&mut FaceParser> {
         load_optional_model(
             &self.models_dir,
@@ -211,17 +216,109 @@ impl NativePhotoAnalyzer {
         )
     }
 
-    fn body_parser(&mut self) -> Option<&mut BodyParser> {
-        load_first_model(
-            &self.models_dir,
-            &BODY_PARSER_MODELS,
-            &mut self.body_parser,
-            BodyParser::new,
-        )
+    fn apply_face_details(
+        &mut self,
+        image: &image::RgbImage,
+        faces: &[Face],
+        instances: &mut body_parser::BodyInstances,
+    ) {
+        let Some(parser) = self.face_parser() else {
+            return;
+        };
+        if instances.slot_face_indices.iter().all(|index| *index < 0) && !faces.is_empty() {
+            instances.slot_face_indices[0] = 0;
+        }
+        for (slot, face_index) in instances.slot_face_indices.iter().copied().enumerate() {
+            let Some(face) = usize::try_from(face_index)
+                .ok()
+                .and_then(|index| faces.get(index))
+            else {
+                continue;
+            };
+            let Ok(mask) = parser.parse(image, &face.bbox) else {
+                continue;
+            };
+            body_parser::compose_face_details(
+                &mut instances.local_tone_bank,
+                slot,
+                image.width(),
+                image.height(),
+                &mask,
+            );
+        }
+    }
+
+    fn retoucher(&mut self) -> Option<&mut SkinRetoucher> {
+        if matches!(self.retoucher, OptionalModel::Unloaded) {
+            let paths = [
+                self.models_dir.join(RETOUCH_DETECTION_MODEL),
+                self.models_dir.join(RETOUCH_INPAINTING_MODEL),
+                self.models_dir.join(RETOUCH_ABPN_MODEL),
+            ];
+            self.retoucher = if paths.iter().all(|path| path.is_file())
+                && paths
+                    .iter()
+                    .zip([
+                        RETOUCH_DETECTION_MODEL,
+                        RETOUCH_INPAINTING_MODEL,
+                        RETOUCH_ABPN_MODEL,
+                    ])
+                    .all(|(path, name)| {
+                        crate::model_manifest::verify_model_path(name, path).is_ok()
+                    }) {
+                SkinRetoucher::new(
+                    &paths[0].to_string_lossy(),
+                    &paths[1].to_string_lossy(),
+                    &paths[2].to_string_lossy(),
+                )
+                .map(OptionalModel::Ready)
+                .unwrap_or(OptionalModel::Unavailable)
+            } else {
+                OptionalModel::Unavailable
+            };
+        }
+        match &mut self.retoucher {
+            OptionalModel::Ready(model) => Some(model),
+            OptionalModel::Unloaded | OptionalModel::Unavailable => None,
+        }
+    }
+
+    fn build_retouch_patches(
+        &mut self,
+        image: &image::RgbImage,
+        faces: &[Face],
+        bank: &[u8],
+        slot_faces: [i32; 4],
+        transform: ProxyTransform,
+    ) -> Vec<RetouchPatch> {
+        let Some(retoucher) = self.retoucher() else {
+            return Vec::new();
+        };
+        let mut patches = Vec::new();
+        for (slot, face_index) in slot_faces.into_iter().enumerate() {
+            let Some(face) = usize::try_from(face_index)
+                .ok()
+                .and_then(|index| faces.get(index))
+            else {
+                continue;
+            };
+            let Ok((rect, prediction)) = retoucher.infer(image, &face.bbox) else {
+                continue;
+            };
+            let patch =
+                compose_retouch_patch(prediction, rect, bank, image.width(), image.height(), slot);
+            patches.push(retouch_patch_to_source(patch, transform));
+        }
+        patches
     }
 
     fn matting(&mut self) -> Option<&mut Matting> {
-        load_first_model(&self.models_dir, &MATTING_MODELS, &mut self.matting, Matting::new)
+        load_optional_model(
+            &self.models_dir,
+            MATTING_MODEL,
+            &mut self.matting,
+            Matting::new,
+        )
     }
 }
 
@@ -233,7 +330,9 @@ fn load_optional_model<'a, T>(
 ) -> Option<&'a mut T> {
     if matches!(slot, OptionalModel::Unloaded) {
         let path = models_dir.join(filename);
-        *slot = if path.is_file() {
+        *slot = if path.is_file()
+            && crate::model_manifest::verify_model_path(filename, &path).is_ok()
+        {
             load(&path.to_string_lossy())
                 .map(OptionalModel::Ready)
                 .unwrap_or(OptionalModel::Unavailable)
@@ -247,48 +346,107 @@ fn load_optional_model<'a, T>(
     }
 }
 
-/// Like load_optional_model, but tries several filenames in priority order.
-fn load_first_model<'a, T>(
-    models_dir: &Path,
-    filenames: &[&str],
-    slot: &'a mut OptionalModel<T>,
-    load: impl FnOnce(&str) -> Result<T>,
-) -> Option<&'a mut T> {
-    if matches!(slot, OptionalModel::Unloaded) {
-        let path = filenames
-            .iter()
-            .map(|name| models_dir.join(name))
-            .find(|path| path.is_file());
-        *slot = match path {
-            Some(path) => load(&path.to_string_lossy())
-                .map(OptionalModel::Ready)
-                .unwrap_or(OptionalModel::Unavailable),
-            None => OptionalModel::Unavailable,
-        };
+fn compose_retouch_patch(
+    prediction: image::RgbImage,
+    rect: [u32; 4],
+    bank: &[u8],
+    image_width: u32,
+    image_height: u32,
+    slot: usize,
+) -> RetouchPatch {
+    let [x0, y0, width, height] = rect;
+    let pixels = width as usize * height as usize;
+    let mut skin = vec![0u8; pixels];
+    let mut protection = vec![0u8; pixels];
+    for y in 0..height {
+        for x in 0..width {
+            let source = ((y0 + y) * image_width + x0 + x) as usize
+                * body_parser::LOCAL_TONE_CHANNELS
+                + slot * body_parser::LOCAL_TONE_SEMANTICS;
+            let target = (y * width + x) as usize;
+            skin[target] = bank[source + body_parser::LocalToneSemantic::FaceSkin as usize];
+            protection[target] = [
+                body_parser::LocalToneSemantic::Brows,
+                body_parser::LocalToneSemantic::Eyes,
+                body_parser::LocalToneSemantic::Lips,
+                body_parser::LocalToneSemantic::Teeth,
+                body_parser::LocalToneSemantic::Mouth,
+                body_parser::LocalToneSemantic::OralCavity,
+            ]
+            .into_iter()
+            .map(|semantic| bank[source + semantic as usize])
+            .max()
+            .unwrap_or(0);
+        }
     }
-    match slot {
-        OptionalModel::Ready(model) => Some(model),
-        OptionalModel::Unloaded | OptionalModel::Unavailable => None,
+    let radius = ((image_width.max(image_height) as f32 / 4096.0) * 24.0)
+        .round()
+        .clamp(8.0, 64.0) as usize;
+    let protection =
+        crate::matting::dilate_max(&protection, width as usize, height as usize, radius);
+    let raw_alpha = skin
+        .iter()
+        .zip(&protection)
+        .map(|(skin, protection)| ((*skin as u16 * (255 - *protection as u16) + 127) / 255) as u8)
+        .collect::<Vec<_>>();
+    let alpha = image::GrayImage::from_raw(width, height, raw_alpha).expect("retouch alpha extent");
+    let alpha = image::imageops::blur(&alpha, 2.5);
+    let mut rgba = Vec::with_capacity(pixels * 4);
+    for (index, pixel) in prediction.pixels().enumerate() {
+        rgba.extend_from_slice(&[
+            pixel[0],
+            pixel[1],
+            pixel[2],
+            alpha.as_raw()[index].min(255 - protection[index]),
+        ]);
+    }
+    let _ = image_height;
+    RetouchPatch {
+        source_rect: rect,
+        rgba,
     }
 }
 
-/// Refine a person-major tone bank (4 slots x 5 semantics) with matting alpha.
-/// Whole-person becomes the alpha itself where the slot owns the pixel; the
-/// other semantics are clipped by the dilated alpha to cut silhouette spill.
-fn refine_tone_bank(bank: &mut [u8], alpha: &[u8], dilated: &[u8]) {
-    const CHANNELS: usize = 20;
+fn retouch_patch_to_source(patch: RetouchPatch, transform: ProxyTransform) -> RetouchPatch {
+    if (transform.scale_x - 1.0).abs() < f32::EPSILON
+        && (transform.scale_y - 1.0).abs() < f32::EPSILON
+    {
+        return patch;
+    }
+    let [x, y, width, height] = patch.source_rect;
+    let source_x = transform.source_x(x as f32).floor().max(0.0) as u32;
+    let source_y = transform.source_y(y as f32).floor().max(0.0) as u32;
+    let source_right = transform.source_x((x + width - 1) as f32).ceil() as u32 + 1;
+    let source_bottom = transform.source_y((y + height - 1) as f32).ceil() as u32 + 1;
+    let source_width = source_right.saturating_sub(source_x).max(1);
+    let source_height = source_bottom.saturating_sub(source_y).max(1);
+    let image = image::RgbaImage::from_raw(width, height, patch.rgba).expect("retouch RGBA extent");
+    let resized = image::imageops::resize(
+        &image,
+        source_width,
+        source_height,
+        image::imageops::FilterType::Triangle,
+    );
+    RetouchPatch {
+        source_rect: [source_x, source_y, source_width, source_height],
+        rgba: resized.into_raw(),
+    }
+}
+
+/// Clip every semantic to the raw matting-alpha person envelope.
+fn refine_tone_bank(bank: &mut [u8], envelope: &[u8]) {
+    const CHANNELS: usize = body_parser::LOCAL_TONE_CHANNELS;
+    const SEMANTICS: usize = body_parser::LOCAL_TONE_SEMANTICS;
     for (pixel, chunk) in bank.chunks_exact_mut(CHANNELS).enumerate() {
-        let a = alpha[pixel];
-        let d = dilated[pixel] as u16;
+        let boundary = envelope[pixel] as u16;
         for slot in 0..4 {
-            let base = slot * 5;
+            let base = slot * SEMANTICS;
             if chunk[base] == 0 {
                 continue;
             }
-            chunk[base] = a;
-            for semantic in 1..5 {
-                chunk[base + semantic] =
-                    ((chunk[base + semantic] as u16 * d) / 255) as u8;
+            chunk[base] = envelope[pixel];
+            for semantic in 1..SEMANTICS {
+                chunk[base + semantic] = ((chunk[base + semantic] as u16 * boundary) / 255) as u8;
             }
         }
     }
@@ -451,89 +609,23 @@ fn transform_bbox(
     bbox[3] = transform_y(bbox[3]);
 }
 
-fn build_face_mask(
-    parser: &mut FaceParser,
-    image: &image::RgbImage,
-    faces: &[Face],
-) -> Result<Vec<u8>> {
-    let (width, height) = image.dimensions();
-    let mut mask = vec![0u8; width as usize * height as usize * 4];
-    for face in faces {
-        let parsed = parser.parse(image, &face.bbox)?;
-        let [origin_x, origin_y, side] = parsed.rect;
-        let parsed_side = (parsed.classes.len() as f32).sqrt() as u32;
-        anyhow::ensure!(
-            parsed_side > 0 && parsed_side as usize * parsed_side as usize == parsed.classes.len(),
-            "face parser returned a non-square class map"
-        );
-        for y in 0..side {
-            let source_y = ((y * parsed_side) / side) as usize;
-            for x in 0..side {
-                let source_x = ((x * parsed_side) / side) as usize;
-                let class = parsed.classes[source_y * parsed_side as usize + source_x];
-                let index = (((origin_y + y) * width + origin_x + x) * 4) as usize;
-                match class {
-                    parser::CLS_SKIN | parser::CLS_NOSE => mask[index] = 255,
-                    parser::CLS_TEETH => mask[index + 1] = 255,
-                    parser::CLS_EYE_L
-                    | parser::CLS_EYE_R
-                    | parser::CLS_BROW_L
-                    | parser::CLS_BROW_R => mask[index + 2] = 255,
-                    parser::CLS_LIP_U | parser::CLS_LIP_L => mask[index + 3] = 255,
-                    parser::CLS_HAIR => mask[index + 3] = 128,
-                    _ => {}
-                }
-            }
-        }
-    }
-    Ok(mask)
-}
-
-fn estimate_skin_tone(image: &image::RgbImage, mask: &[u8], bbox: &[f32; 4]) -> [f32; 3] {
-    let (width, height) = image.dimensions();
-    let x0 = bbox[0].max(0.0) as u32;
-    let y0 = bbox[1].max(0.0) as u32;
-    let x1 = bbox[2].min(width as f32) as u32;
-    let y1 = bbox[3].min(height as f32) as u32;
-    let step = (x1.saturating_sub(x0) / 160).max(1) as usize;
-    let mut channels = [Vec::new(), Vec::new(), Vec::new()];
-    for y in (y0..y1).step_by(step) {
-        for x in (x0..x1).step_by(step) {
-            let mask_index = ((y * width + x) * 4) as usize;
-            if mask.get(mask_index).copied().unwrap_or(0) < 192 {
-                continue;
-            }
-            let pixel = image.get_pixel(x, y).0;
-            let luma =
-                (0.2126 * pixel[0] as f32 + 0.7152 * pixel[1] as f32 + 0.0722 * pixel[2] as f32)
-                    / 255.0;
-            if !(0.16..=0.92).contains(&luma) {
-                continue;
-            }
-            for channel in 0..3 {
-                channels[channel].push(pixel[channel] as f32 / 255.0);
-            }
-        }
-    }
-    if channels[0].len() < 32 {
-        return [0.0; 3];
-    }
-    let mut result = [0.0; 3];
-    for channel in 0..3 {
-        channels[channel].sort_by(f32::total_cmp);
-        let lower = channels[channel].len() / 5;
-        let upper = channels[channel].len() - lower;
-        result[channel] =
-            channels[channel][lower..upper].iter().sum::<f32>() / (upper - lower) as f32;
-    }
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::FaceRegions;
+    use crate::{body_parser::LocalToneSemantic, FaceRegions};
     use pm_engine::{DecodedImage, ExifInfo, SourceEncoding};
+
+    #[test]
+    fn person_envelope_clips_every_semantic_consistently() {
+        let mut bank = vec![0u8; body_parser::LOCAL_TONE_CHANNELS];
+        bank[LocalToneSemantic::WholePerson as usize] = 255;
+        bank[LocalToneSemantic::Clothes as usize] = 255;
+        bank[LocalToneSemantic::Hair as usize] = 255;
+        refine_tone_bank(&mut bank, &[64]);
+        assert_eq!(bank[LocalToneSemantic::WholePerson as usize], 64);
+        assert_eq!(bank[LocalToneSemantic::Clothes as usize], 64);
+        assert_eq!(bank[LocalToneSemantic::Hair as usize], 64);
+    }
 
     fn decoded(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [f32; 4]) -> DecodedImage {
         let mut pixels_f16 = Vec::with_capacity(width as usize * height as usize * 8);
@@ -557,23 +649,23 @@ mod tests {
 
     #[test]
     fn proxy_dimensions_bound_long_edge_without_upscaling() {
-        assert_eq!(proxy_dimensions(6000, 4000).unwrap(), (1024, 683));
-        assert_eq!(proxy_dimensions(4000, 6000).unwrap(), (683, 1024));
+        assert_eq!(proxy_dimensions(6000, 4000).unwrap(), (2048, 1365));
+        assert_eq!(proxy_dimensions(4000, 6000).unwrap(), (1365, 2048));
         assert_eq!(proxy_dimensions(640, 480).unwrap(), (640, 480));
         assert!(proxy_dimensions(0, 480).is_err());
     }
 
     #[test]
     fn proxy_sampling_covers_endpoints_and_blends_interior() {
-        let image = decoded(1025, 1, |x, _| {
-            let value = x as f32 / 1024.0;
+        let image = decoded(8193, 1, |x, _| {
+            let value = x as f32 / 8192.0;
             [value, value, value, 1.0]
         });
         let proxy = analysis_proxy(&image).unwrap();
-        assert_eq!(proxy.dimensions(), (1024, 1));
+        assert_eq!(proxy.dimensions(), (2048, 1));
         assert_eq!(proxy.get_pixel(0, 0).0, [0, 0, 0]);
-        assert_eq!(proxy.get_pixel(1023, 0).0, [255, 255, 255]);
-        let middle = proxy.get_pixel(512, 0).0[0];
+        assert_eq!(proxy.get_pixel(2047, 0).0, [255, 255, 255]);
+        let middle = proxy.get_pixel(1024, 0).0[0];
         assert!((127..=129).contains(&middle));
     }
 

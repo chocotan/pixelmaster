@@ -9,7 +9,7 @@ use ort::session::Session;
 const SIZE: u32 = 192;
 
 /// arcface reference 5-kps template (112x112) — same reference insightface uses.
-const ARCFACE_DST: [[f32; 2]; 5] = [
+pub(crate) const ARCFACE_DST: [[f32; 2]; 5] = [
     [38.2946, 51.6963],
     [73.5318, 51.5014],
     [56.0252, 71.7366],
@@ -18,7 +18,7 @@ const ARCFACE_DST: [[f32; 2]; 5] = [
 ];
 
 /// Similarity transform params: dst = w * src + t, w = a + bi (complex).
-struct Sim {
+pub(crate) struct Sim {
     a: f32,
     b: f32,
     tx: f32,
@@ -26,7 +26,7 @@ struct Sim {
 }
 
 impl Sim {
-    fn inv(&self, p: [f32; 2]) -> [f32; 2] {
+    pub(crate) fn inv(&self, p: [f32; 2]) -> [f32; 2] {
         // w^-1 = conj(w)/|w|^2 ; t' = -w^-1 t
         let d = (self.a * self.a + self.b * self.b).max(1e-12);
         let ia = self.a / d;
@@ -34,10 +34,16 @@ impl Sim {
         let q = [p[0] - self.tx, p[1] - self.ty];
         [ia * q[0] - ib * q[1], ib * q[0] + ia * q[1]]
     }
+    pub(crate) fn fwd(&self, p: [f32; 2]) -> [f32; 2] {
+        [
+            self.a * p[0] - self.b * p[1] + self.tx,
+            self.b * p[0] + self.a * p[1] + self.ty,
+        ]
+    }
 }
 
 /// Umeyama similarity estimate src -> dst (no reflection).
-fn estimate(src: &[[f32; 2]; 5], dst: &[[f32; 2]; 5]) -> Sim {
+pub(crate) fn estimate(src: &[[f32; 2]; 5], dst: &[[f32; 2]; 5]) -> Sim {
     let mean = |pts: &[[f32; 2]; 5]| {
         let mut m = [0.0f32; 2];
         for p in pts {
@@ -69,7 +75,7 @@ fn estimate(src: &[[f32; 2]; 5], dst: &[[f32; 2]; 5]) -> Sim {
     }
 }
 
-fn sample_bilinear(img: &image::RgbImage, x: f32, y: f32) -> [f32; 3] {
+pub(crate) fn sample_bilinear(img: &image::RgbImage, x: f32, y: f32) -> [f32; 3] {
     let x0 = x.floor().max(0.0) as u32;
     let y0 = y.floor().max(0.0) as u32;
     let x1 = (x0 + 1).min(img.width() - 1);

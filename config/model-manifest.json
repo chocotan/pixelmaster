@@ -1,6 +1,6 @@
 {
  "schemaVersion": 1,
- "reviewedAt": "2026-08-07",
+ "reviewedAt": "2026-09-01",
  "policy": {
   "productionApproval": "只有 approval=approved 且 commercialUse=allowed、redistribution=allowed 的模型可随正式安装包发布。",
   "developmentApproval": "development_only 模型只允许本地研发和质量评估，不得进入公开或商业安装包。",
@@ -68,19 +68,19 @@
    }
   },
   {
-   "id": "bisenet-celebamaskhq-resnet18",
-   "filename": "face_parsing_resnet18.onnx",
-   "task": "19 类人脸语义解析",
-   "required": true,
+   "id": "segface-swinb-celebamaskhq",
+   "filename": "segface_swinb_celeba_512.onnx",
+   "task": "19 类人脸语义解析（SegFace Swin-B，当前停用）",
+   "required": false,
    "source": {
-    "project": "yakhyo/face-parsing",
+    "project": "kartik-3004/SegFace",
     "revision": "313d1f9c9dbcb98fae12babdfea327369722682a",
-    "url": "https://github.com/yakhyo/face-parsing/releases/download/weights/resnet18.onnx",
-    "upstream": "https://github.com/yakhyo/face-parsing"
+    "url": "https://huggingface.co/kartiknarayan/SegFace/resolve/main/swinb_celeba_512/model_299.pt",
+    "upstream": "https://github.com/kartik-3004/segface"
    },
    "artifact": {
-    "bytes": 53205364,
-    "sha256": "0d9bd318e46987c3bdbfacae9e2c0f461cae1c6ac6ea6d43bbe541a91727e33f"
+    "bytes": 370952701,
+    "sha256": "6d3c7c51475a862f8506cfe0e57f90c7cc0b5aa42ed643aefb71b01f8015d5b8"
    },
    "compliance": {
     "codeLicense": "MIT",
@@ -95,69 +95,178 @@
      "https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebAMask_HQ.html",
      "https://mmlab.ie.cuhk.edu.hk/projects/CelebA.html"
     ],
-    "notes": "代码许可证不能自动覆盖数据集和权重。正式发布前需取得模型与训练数据商业使用/再分发书面许可，或以权属清晰数据自训。"
+    "notes": "当前分析与蒙版管线已停用SegFace，仅保留来源与合规库存记录；代码许可证不能自动覆盖数据集和权重。"
    }
   },
   {
-   "id": "schp-atr18-int8",
-   "filename": "schp_atr18_int8.onnx",
-   "task": "18 类人体与服饰语义解析",
-   "required": true,
+   "id": "bisenet-resnet34-celebamaskhq",
+   "filename": "bisenet_resnet34.onnx",
+   "task": "CelebAMask-HQ 19 类人脸语义解析",
+   "required": false,
    "source": {
-    "project": "pirocheto/schp-atr-18",
-    "revision": "61f4ff3c508b899904e495cefbbaff9cacadeb45",
-    "url": "https://huggingface.co/pirocheto/schp-atr-18/resolve/61f4ff3c508b899904e495cefbbaff9cacadeb45/onnx/schp-atr-18-int8-static.onnx",
-    "upstream": "https://github.com/GoGoDuck912/Self-Correction-Human-Parsing"
+    "project": "yakhyo/face-parsing",
+    "revision": "weights",
+    "url": "https://github.com/yakhyo/face-parsing/releases/download/weights/resnet34.onnx",
+    "upstream": "https://github.com/yakhyo/face-parsing"
    },
    "artifact": {
-    "bytes": 69141996,
-    "sha256": "4420d8db8c1f266967c89485786b01209f6d405f320fc0f87e8ced49392cefb5"
+    "bytes": 93632554,
+    "sha256": "5b805bba7b5660ab7070b5a381dcf75e5b3e04199f1e9387232a77a00095102e"
    },
    "compliance": {
-    "codeLicense": "MIT（SCHP 上游代码）",
-    "modelLicense": "NOASSERTION（模型仓库未声明独立权重许可证）",
-    "trainingData": "ATR human parsing，约 17,000 张时尚人物图",
-    "trainingDataLicense": "NOASSERTION（分发页未给出明确商业使用与再分发条款）",
+    "codeLicense": "MIT",
+    "modelLicense": "NOASSERTION（release 未附独立权重许可证）",
+    "trainingData": "CelebAMask-HQ 30,000 张，源自 CelebA",
+    "trainingDataLicense": "仅限非商业研究",
     "commercialUse": "blocked",
     "redistribution": "blocked",
     "approval": "development_only",
     "evidenceUrls": [
-     "https://github.com/pirocheto/schp-human-parsing",
-     "https://github.com/GoGoDuck912/Self-Correction-Human-Parsing",
-     "https://huggingface.co/pirocheto/schp-atr-18"
+     "https://github.com/yakhyo/face-parsing",
+     "https://github.com/switchablenorms/CelebAMask-HQ"
     ],
-    "notes": "INT8 为第三方量化产物。正式发布前需确认原 checkpoint、ATR 数据集和量化权重的完整授权链。"
+    "notes": "输入 NCHW RGB 512x512，输出 19 类 logits；代码许可证不覆盖 CelebAMask-HQ 数据和权重。"
    }
   },
   {
-   "id": "yolov8n-pose",
-   "filename": "yolov8n_pose.onnx",
-   "task": "多人检测与 17 点人体姿态",
-   "required": true,
+   "id": "face-parsing-segnext22-protected",
+   "filename": "face_parsing_segnext22.onnx",
+   "task": "自训练 SegNeXt 22 类高分辨率面部语义解析",
+   "required": false,
    "source": {
-    "project": "Xenova/yolov8n-pose（Ultralytics 导出镜像）",
-    "revision": "da4224085e2f6ce4c9ff9b670e28765194619db2",
-    "url": "https://huggingface.co/Xenova/yolov8n-pose/resolve/da4224085e2f6ce4c9ff9b670e28765194619db2/onnx/model.onnx",
-    "upstream": "https://github.com/ultralytics/ultralytics"
+    "project": "FaceParsing-SegNeXt（本地自训练）",
+    "revision": "checkpoint-c56bcfd70876c257-state-dict-f0161264f47ed495",
+    "url": "https://github.com/Visual-Attention-Network/SegNeXt",
+    "upstream": "https://github.com/Visual-Attention-Network/SegNeXt"
    },
    "artifact": {
-    "bytes": 13484153,
-    "sha256": "04f6d2416266f2aba6c5ba8b26de33ed9eba3279f972ac02e33f9f1366547586"
+    "bytes": 110638153,
+    "sha256": "03400e4e3266df56c8f1ab6eca2bce90965b8d553f651999415f0072b2684eab"
    },
    "compliance": {
-    "codeLicense": "AGPL-3.0 或 Ultralytics Enterprise",
-    "modelLicense": "Ultralytics 权重条款；当前仅用于本地研发调试",
-    "trainingData": "COCO Keypoints",
-    "trainingDataLicense": "COCO 图片由各原作者授权，标注按 COCO 条款；商业发布待单独复核",
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "本地自训练 checkpoint，未形成可再分发许可证",
+    "trainingData": "CelebAMask-HQ 22 类扩展；SAM3 eye-white 伪标签；protected 约束继续训练",
+    "trainingDataLicense": "CelebA/CelebAMask-HQ 仅限非商业研究；伪标签不改变原图许可",
     "commercialUse": "blocked",
     "redistribution": "blocked",
     "approval": "development_only",
     "evidenceUrls": [
-     "https://huggingface.co/Xenova/yolov8n-pose",
-     "https://github.com/ultralytics/ultralytics",
-     "https://cocodataset.org/#termsofuse"
+     "https://github.com/Visual-Attention-Network/SegNeXt",
+     "https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebAMask_HQ.html"
     ],
-    "notes": "用户已明确允许暂时忽略 license 进行功能调试；正式发布仍由 release-check 阻止。"
+    "notes": "产品开发权威 checkpoint 为 segnext_celebamask22_sam3white_protected_iter40000.pth；源文件 SHA-256 c56bcfd70876c257cf29962c9370afb525da9551de104031e0fa96c56916c23b，state_dict tensor SHA-256 f0161264f47ed4959f04d2528a4d3d507c9b5ba6f9e54c64e5803ea2b97550e6。固定输入 NCHW RGB 512x512，输出 22 类 logits。"
+   }
+  },
+  {
+   "id": "modelscope-skin-retouch-detection",
+   "filename": "skin_retouch_detection.onnx",
+   "task": "ModelScope 皮肤瑕疵 DetectionUNet",
+   "required": false,
+   "source": {
+    "project": "iic/cv_unet_skin-retouching",
+    "revision": "b011563a12af3b2eb02469081892128c15a97edb",
+    "url": "https://modelscope.cn/models/iic/cv_unet_skin-retouching/files",
+    "upstream": "https://modelscope.cn/models/iic/cv_unet_skin-retouching"
+   },
+   "artifact": {"bytes": 72134060, "sha256": "249632bbdfd7d4b282dce3a85cb988fa347b897212b9a251cf8728640b972daf"},
+   "compliance": {
+    "codeLicense": "Apache-2.0", "modelLicense": "NOASSERTION", "trainingData": "上游未提供完整训练数据清单", "trainingDataLicense": "NOASSERTION",
+    "commercialUse": "blocked", "redistribution": "blocked", "approval": "development_only",
+    "evidenceUrls": ["https://modelscope.cn/models/iic/cv_unet_skin-retouching", "https://github.com/modelscope/modelscope"],
+    "notes": "由 joint_20210926.pth 固定导出；源权重 SHA-256 c9e1388b19d9334c90db08308c86de208f535920ee381ae8a9cb63484a78351a。"
+   }
+  },
+  {
+   "id": "modelscope-skin-retouch-inpainting",
+   "filename": "skin_retouch_inpainting.onnx",
+   "task": "ModelScope 局部瑕疵 RetouchingNet",
+   "required": false,
+   "source": {
+    "project": "iic/cv_unet_skin-retouching", "revision": "b011563a12af3b2eb02469081892128c15a97edb", "url": "https://modelscope.cn/models/iic/cv_unet_skin-retouching/files", "upstream": "https://modelscope.cn/models/iic/cv_unet_skin-retouching"
+   },
+   "artifact": {"bytes": 144272068, "sha256": "abd546dca35c99785ae76a4af3d6ef341f247d4f2c3fa9e929fc9a1d38da2f8c"},
+   "compliance": {
+    "codeLicense": "Apache-2.0", "modelLicense": "NOASSERTION", "trainingData": "上游未提供完整训练数据清单", "trainingDataLicense": "NOASSERTION",
+    "commercialUse": "blocked", "redistribution": "blocked", "approval": "development_only",
+    "evidenceUrls": ["https://modelscope.cn/models/iic/cv_unet_skin-retouching", "https://github.com/modelscope/modelscope"],
+    "notes": "由 joint_20210926.pth 固定导出；576x576 输入包含 512px 核心与 32px 上下文。"
+   }
+  },
+  {
+   "id": "modelscope-skin-retouch-abpn",
+   "filename": "skin_retouch_abpn.onnx",
+   "task": "ModelScope ABPN 肤质曲线预测",
+   "required": false,
+   "source": {
+    "project": "iic/cv_unet_skin-retouching", "revision": "b011563a12af3b2eb02469081892128c15a97edb", "url": "https://modelscope.cn/models/iic/cv_unet_skin-retouching/files", "upstream": "https://modelscope.cn/models/iic/cv_unet_skin-retouching"
+   },
+   "artifact": {"bytes": 53567622, "sha256": "8064957f6414d4b55e387e742e9513a012d4dd842a26ab9857db34a7a1724de7"},
+   "compliance": {
+    "codeLicense": "Apache-2.0", "modelLicense": "NOASSERTION", "trainingData": "上游未提供完整训练数据清单", "trainingDataLicense": "NOASSERTION",
+    "commercialUse": "blocked", "redistribution": "blocked", "approval": "development_only",
+    "evidenceUrls": ["https://modelscope.cn/models/iic/cv_unet_skin-retouching", "https://github.com/modelscope/modelscope"],
+    "notes": "由 pytorch_model.pt generator 固定导出；源权重 SHA-256 760d0c0b95c4e0a692165677fe2b82dbdf8fbbd4a3780ca966599c627b082993。"
+   }
+  },
+  {
+   "id": "xseg-deepfacelab",
+   "filename": "xseg.onnx",
+   "task": "五点对齐的软全部面部与遮挡蒙版",
+   "required": false,
+   "source": {
+    "project": "yakhyo/face-segmentation XSeg",
+    "revision": "weights",
+    "url": "https://github.com/yakhyo/face-segmentation/releases/download/weights/xseg.onnx",
+    "upstream": "https://github.com/iperov/DeepFaceLab"
+   },
+   "artifact": {
+    "bytes": 70327737,
+    "sha256": "0b57328efcb839d85973164b617ceee9dfe6cfcb2c82e8a033bba9f4f09b27e5"
+   },
+   "compliance": {
+    "codeLicense": "MIT（UniFace 包装层）",
+    "modelLicense": "NOASSERTION（XSeg checkpoint 未附独立商业授权）",
+    "trainingData": "DeepFaceLab XSeg 派生权重，训练数据清单未披露",
+    "trainingDataLicense": "NOASSERTION",
+    "commercialUse": "blocked",
+    "redistribution": "blocked",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/yakhyo/face-segmentation",
+     "https://github.com/iperov/DeepFaceLab"
+    ],
+    "notes": "输入 NHWC BGR 256x256，输出连续面部概率；依赖 SCRFD 五点 ArcFace 对齐。"
+   }
+  },
+  {
+   "id": "sapiens2-pose-0.4b",
+   "filename": "sapiens2_0.4b_pose.onnx",
+   "task": "人体 308 点姿态（Rust 提取 COCO-17 子集）",
+   "required": true,
+   "source": {
+    "project": "facebookresearch/sapiens2",
+    "revision": "main",
+    "url": "https://huggingface.co/facebook/sapiens2-pose-0.4b",
+    "upstream": "https://github.com/facebookresearch/sapiens2"
+   },
+   "artifact": {
+    "bytes": 3447297,
+    "sha256": "cc0b26f21fef0f05e4a0dde1a8a1be6d95c5e5cae65c94a6366f00f068190647"
+   },
+   "compliance": {
+    "codeLicense": "Sapiens2 License",
+    "modelLicense": "Sapiens2 License",
+    "trainingData": "Sociopticon/Goliath，详见上游",
+    "trainingDataLicense": "以数据集各自条款为准",
+    "commercialUse": "blocked",
+    "redistribution": "blocked",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/facebookresearch/sapiens2",
+     "https://huggingface.co/facebook/sapiens2-pose-0.4b"
+    ],
+    "notes": "ONNX 图 + sapiens2_0.4b_pose.onnx.data 成对分发；输入 768x1024，输出 [1,308,256,192] heatmap，Rust 提取前 17 个 COCO-17 点。"
    }
   },
   {
@@ -191,54 +300,24 @@
    }
   },
   {
-   "id": "modnet-portrait-matting",
-   "filename": "modnet_portrait_matting.onnx",
-   "task": "人像抠图 alpha（精修主体/头发/衣服蒙版边缘）",
+   "id": "sapiens2-matting-1b",
+   "filename": "sapiens2_1b_matting.onnx",
+   "task": "Sapiens2 1B 人像 alpha 抠图",
    "required": false,
    "source": {
-    "project": "ZHKKKe/MODNet（社区导出 ONNX，HivisionIDPhotos release）",
-    "revision": "pretrained-model",
-    "url": "https://github.com/Zeyi-Lin/HivisionIDPhotos/releases/download/pretrained-model/modnet_photographic_portrait_matting.onnx",
-    "upstream": "https://github.com/ZHKKKe/MODNet"
-   },
-   "artifact": {
-    "bytes": 25888640,
-    "sha256": "07c308cf0fc7e6e8b2065a12ed7fc07e1de8febb7dc7839d7b7f15dd66584df9"
-   },
-   "compliance": {
-    "codeLicense": "Apache-2.0",
-    "modelLicense": "上游权重许可未随 ONNX 单独声明",
-    "trainingData": "Photographic Portrait Matting 数据集，来源未独立核验",
-    "trainingDataLicense": "未核验",
-    "commercialUse": "review_required",
-    "redistribution": "review_required",
-    "approval": "development_only",
-    "evidenceUrls": [
-     "https://github.com/ZHKKKe/MODNet",
-     "https://github.com/Zeyi-Lin/HivisionIDPhotos/releases/tag/pretrained-model"
-    ],
-    "notes": "开源项目研发使用；商业再分发前复核权重与训练数据许可。"
-   }
-  },
-  {
-   "id": "birefnet-portrait",
-   "filename": "birefnet_portrait.onnx",
-   "task": "人像抠图 alpha（精修主体/头发蒙版边缘，优先于 MODNet）",
-   "required": false,
-   "source": {
-    "project": "ZhengPeng7/BiRefNet（onnx-community 转换）",
+    "project": "facebookresearch/sapiens2",
     "revision": "main",
-    "url": "https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX/resolve/main/onnx/model.onnx",
-    "upstream": "https://github.com/ZhengPeng7/BiRefNet"
+    "url": "https://huggingface.co/facebook/sapiens2-matting-1b",
+    "upstream": "https://github.com/facebookresearch/sapiens2"
    },
    "artifact": {
-    "bytes": 972666916,
-    "sha256": "1ba1c8ff5a7bbfadc8d8d13fb11d7be793f91f23d9d466549e37a854f6668f99"
+    "bytes": 5813481,
+    "sha256": "35de8d89ea0810e5a330675704d587af487efc886c8890210ae7328f6fa5b39c"
    },
    "compliance": {
     "codeLicense": "MIT",
-    "modelLicense": "MIT（上游仓库声明）",
-    "trainingData": "P3M-10k 人像抠图数据集等，详见上游",
+    "modelLicense": "Sapiens2 License",
+    "trainingData": "Sapiens2 matting training data，详见上游",
     "trainingDataLicense": "以数据集各自条款为准",
     "commercialUse": "review_required",
     "redistribution": "review_required",
@@ -247,37 +326,37 @@
      "https://github.com/ZhengPeng7/BiRefNet",
      "https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX"
     ],
-    "notes": "静态 1024x1024 输入，输出为 raw logits（代码内做 sigmoid）。CPU 推理约数秒，后台异步分析可接受。"
+    "notes": "ONNX 图 + sapiens2_1b_matting.onnx.data 成对分发；输入 768x1024，输出 [1,4,1024,768]，第 4 通道为 alpha。"
    }
   },
   {
-   "id": "fashn-human-parser",
-   "filename": "fashn_human_parser.onnx",
-   "task": "人体解析 18 类（衣服/头发/皮肤语义蒙版，优先于 SCHP ATR-18）",
+   "id": "sapiens2-seg-1b",
+   "filename": "sapiens2_1b_seg.onnx",
+   "task": "Sapiens2 1B 人体 29 类软语义解析",
    "required": false,
    "source": {
-    "project": "fashn-ai/fashn-human-parser（本地 torch.onnx 导出，外部数据文件 .onnx.data）",
+    "project": "facebookresearch/sapiens2",
     "revision": "main",
-    "url": "https://huggingface.co/fashn-ai/fashn-human-parser",
-    "upstream": "https://github.com/fashn-AI/fashn-human-parser"
+    "url": "https://huggingface.co/facebook/sapiens2-seg-1b",
+    "upstream": "https://github.com/facebookresearch/sapiens2"
    },
    "artifact": {
-    "bytes": 5641939,
-    "sha256": "dde10bd6b7a1a7e243561356e0dd8ece770a035b8db81a0c4226278da5b4f913"
+    "bytes": 5782191,
+    "sha256": "a9cd4d911d58f986605980dd83e076b2badf7b07daa75fb5ab55f9fbde69a59d"
    },
    "compliance": {
-    "codeLicense": "other（上游声明）",
-    "modelLicense": "other（上游声明，开源项目研发使用）",
-    "trainingData": "上游未公开训练集细节",
-    "trainingDataLicense": "未核验",
+    "codeLicense": "Sapiens License（非商业研究）",
+    "modelLicense": "Sapiens License（非商业研究）",
+    "trainingData": "Goliath 等，详见上游论文",
+    "trainingDataLicense": "以数据集各自条款为准",
     "commercialUse": "review_required",
     "redistribution": "review_required",
     "approval": "development_only",
     "evidenceUrls": [
-     "https://huggingface.co/fashn-ai/fashn-human-parser",
-     "https://fashn.ai/blog/open-sourcing-fashn-human-parser"
+     "https://github.com/facebookresearch/sapiens",
+     "https://huggingface.co/onnx-community/sapiens-seg-0.6b"
     ],
-    "notes": "SegFormer-B4，输入 384x576，输出 [1,18,144,96]；权重在 fashn_human_parser.onnx.data（SHA-256 04c1…d795，256,049,152 B），两文件须同时分发。类别: 0 bg,1 face,2 hair,3 top,4 dress,5 skirt,6 pants,7 belt,8 bag,9 hat,10 scarf,11 glasses,12 arms,13 hands,14 legs,15 feet,16 torso,17 jewelry。"
+    "notes": "ONNX 图 + sapiens2_1b_seg.onnx.data 成对分发（data sha256 a0928f9f90ba1cb2cb87e290db968013d5bf7c101376a1c4287a37faacabdf47）；输入 768x1024，输出 [1,29,1024,768] logits。运行时先插值 logits，再生成软语义蒙版。"
    }
   }
  ]

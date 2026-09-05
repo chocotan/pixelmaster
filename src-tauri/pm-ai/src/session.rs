@@ -11,7 +11,9 @@ fn ensure_ort_dylib() {
     if std::env::var_os("ORT_DYLIB_PATH").is_some() {
         return;
     }
-    let Some(exe) = std::env::current_exe().ok() else { return };
+    let Some(exe) = std::env::current_exe().ok() else {
+        return;
+    };
     let Some(dir) = exe.parent() else { return };
     for name in ["libonnxruntime.so", "libonnxruntime.so.1.29.0"] {
         let candidate = dir.join("onnxruntime-gpu/lib").join(name);
@@ -28,9 +30,7 @@ fn build_session(model_path: &str, cuda: bool) -> Result<Session> {
     let builder = Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let builder = if cuda {
         builder
-            .with_execution_providers([
-                ort::ep::CUDA::default().build(),
-            ])
+            .with_execution_providers([ort::ep::CUDA::default().build()])
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
     } else {
         builder

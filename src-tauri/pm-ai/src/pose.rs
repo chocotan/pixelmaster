@@ -1,4 +1,5 @@
-//! YOLOv8n-pose multi-person detector and stable per-photo PersonId assignment.
+//! Sapiens2-0.4B 308-keypoint pose, exposing its COCO-17 prefix to the
+//! existing identity and person-slot contracts.
 
 use anyhow::{Context, Result};
 use ndarray::Array4;
@@ -8,6 +9,13 @@ use serde::{Deserialize, Serialize};
 use crate::Face;
 
 const INPUT_SIZE: u32 = 640;
+const SAPIENS2_W: u32 = 768;
+const SAPIENS2_H: u32 = 1024;
+const SAPIENS2_HEATMAP_W: usize = 192;
+const SAPIENS2_HEATMAP_H: usize = 256;
+const SAPIENS2_KEYPOINTS: usize = 308;
+const SAPIENS2_MEAN: [f32; 3] = [123.675, 116.28, 103.53];
+const SAPIENS2_STD: [f32; 3] = [58.395, 57.12, 57.375];
 const CONFIDENCE_THRESHOLD: f32 = 0.25;
 const KEYPOINT_THRESHOLD: f32 = 0.35;
 const NMS_THRESHOLD: f32 = 0.45;
@@ -53,19 +61,70 @@ impl PoseEstimator {
     }
 
     pub fn detect(&mut self, image: &image::RgbImage) -> Result<Vec<PoseInstance>> {
-        let (input, letterbox) = prepare_input(image);
+        self.detect_boxes(
+            image,
+            &[[0.0, 0.0, image.width() as f32, image.height() as f32]],
+        )
+    }
+
+    /// Run top-down pose once per person box supplied by Sapiens2-seg.
+    pub fn detect_boxes(
+        &mut self,
+        image: &image::RgbImage,
+        boxes: &[[f32; 4]],
+    ) -> Result<Vec<PoseInstance>> {
+        let boxes = if boxes.is_empty() {
+            vec![[0.0, 0.0, image.width() as f32, image.height() as f32]]
+        } else {
+            boxes.iter().copied().take(MAX_PERSONS).collect()
+        };
+        let mut poses = Vec::new();
+        for bbox in boxes {
+            if let Ok(pose) = self.detect_box(image, bbox) {
+                poses.push(pose);
+            }
+        }
+        assign_stable_person_ids(&mut poses);
+        Ok(poses)
+    }
+
+    fn detect_box(&mut self, image: &image::RgbImage, bbox: [f32; 4]) -> Result<PoseInstance> {
+        let rect = pose_rect(bbox, image.width(), image.height());
+        let crop = image::imageops::crop_imm(
+            image,
+            rect[0],
+            rect[1],
+            rect[2] - rect[0],
+            rect[3] - rect[1],
+        )
+        .to_image();
+        let input = prepare_sapiens2_input(&crop);
         let value =
             ort::value::Value::from_array(input).map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let outputs = self
             .session
             .run(ort::inputs![value])
-            .map_err(|error| anyhow::anyhow!("pose run: {error:?}"))?;
-        let (_, output) = outputs.iter().next().context("pose model has no output")?;
+            .map_err(|error| anyhow::anyhow!("sapiens2 pose run: {error:?}"))?;
+        let (_, output) = outputs
+            .iter()
+            .next()
+            .context("sapiens2 pose has no output")?;
         let (shape, data) = output
             .try_extract_tensor::<f32>()
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let dimensions: Vec<usize> = shape.iter().map(|value| *value as usize).collect();
-        decode_output(&dimensions, data, letterbox)
+        let mut pose = decode_sapiens2_output(&dimensions, data, crop.width(), crop.height())?
+            .into_iter()
+            .next()
+            .context("sapiens2 pose found no person")?;
+        let sx = (rect[2] - rect[0]) as f32 / crop.width() as f32;
+        let sy = (rect[3] - rect[1]) as f32 / crop.height() as f32;
+        pose.bbox = normalized_bbox(bbox, image.width(), image.height());
+        for point in &mut pose.keypoints {
+            point[0] = point[0] * sx + rect[0] as f32;
+            point[1] = point[1] * sy + rect[1] as f32;
+        }
+        Ok(pose)
     }
 }
 
@@ -84,6 +143,147 @@ impl crate::tensor_boundary::PreparedModelExecutor for PoseEstimator {
             prepared,
         )
     }
+}
+
+fn normalized_bbox(bbox: [f32; 4], iw: u32, ih: u32) -> [f32; 4] {
+    let (iw, ih) = (iw as f32, ih as f32);
+    [
+        bbox[0].min(bbox[2]).clamp(0.0, iw - 1.0),
+        bbox[1].min(bbox[3]).clamp(0.0, ih - 1.0),
+        bbox[0].max(bbox[2]).clamp(1.0, iw),
+        bbox[1].max(bbox[3]).clamp(1.0, ih),
+    ]
+}
+
+fn pose_rect(bbox: [f32; 4], iw: u32, ih: u32) -> [u32; 4] {
+    let [mut x0, mut y0, mut x1, mut y1] = normalized_bbox(bbox, iw, ih);
+    let (iw, ih) = (iw as f32, ih as f32);
+    let (w, h) = (x1 - x0, y1 - y0);
+    if w / h < 0.75 {
+        let target = (h * 0.75).min(iw);
+        let cx = (x0 + x1) * 0.5;
+        x0 = (cx - target * 0.5).max(0.0);
+        x1 = (x0 + target).min(iw);
+        x0 = (x1 - target).max(0.0);
+    } else if w / h > 0.75 {
+        let target = (w / 0.75).min(ih);
+        let cy = (y0 + y1) * 0.5;
+        y0 = (cy - target * 0.5).max(0.0);
+        y1 = (y0 + target).min(ih);
+        y0 = (y1 - target).max(0.0);
+    }
+    [
+        x0.floor() as u32,
+        y0.floor() as u32,
+        x1.ceil() as u32,
+        y1.ceil() as u32,
+    ]
+}
+fn prepare_sapiens2_input(image: &image::RgbImage) -> Array4<f32> {
+    let resized = image::imageops::resize(
+        image,
+        SAPIENS2_W,
+        SAPIENS2_H,
+        image::imageops::FilterType::Triangle,
+    );
+    let mut input = Array4::<f32>::zeros((1, 3, SAPIENS2_H as usize, SAPIENS2_W as usize));
+    for y in 0..SAPIENS2_H {
+        for x in 0..SAPIENS2_W {
+            let pixel = resized.get_pixel(x, y).0;
+            for channel in 0..3 {
+                input[[0, channel, y as usize, x as usize]] =
+                    (pixel[channel] as f32 - SAPIENS2_MEAN[channel]) / SAPIENS2_STD[channel];
+            }
+        }
+    }
+    input
+}
+
+fn decode_sapiens2_output(
+    dimensions: &[usize],
+    data: &[f32],
+    image_width: u32,
+    image_height: u32,
+) -> Result<Vec<PoseInstance>> {
+    anyhow::ensure!(
+        dimensions
+            == [
+                1,
+                SAPIENS2_KEYPOINTS,
+                SAPIENS2_HEATMAP_H,
+                SAPIENS2_HEATMAP_W
+            ],
+        "unexpected sapiens2 pose output {dimensions:?}"
+    );
+    let plane = SAPIENS2_HEATMAP_W * SAPIENS2_HEATMAP_H;
+    anyhow::ensure!(
+        data.len() == SAPIENS2_KEYPOINTS * plane,
+        "truncated sapiens2 pose output"
+    );
+    let mut keypoints = [[0.0; 3]; 17];
+    let mut visible = Vec::new();
+    for index in 0..SAPIENS2_KEYPOINTS {
+        let heatmap = &data[index * plane..(index + 1) * plane];
+        let (best, &score) = heatmap
+            .iter()
+            .enumerate()
+            .max_by(|left, right| left.1.total_cmp(right.1))
+            .context("empty sapiens2 pose heatmap")?;
+        let (x, y) = (best % SAPIENS2_HEATMAP_W, best / SAPIENS2_HEATMAP_W);
+        let dx = if x > 0 && x + 1 < SAPIENS2_HEATMAP_W {
+            (heatmap[y * SAPIENS2_HEATMAP_W + x + 1] - heatmap[y * SAPIENS2_HEATMAP_W + x - 1])
+                .signum()
+                * 0.25
+        } else {
+            0.0
+        };
+        let dy = if y > 0 && y + 1 < SAPIENS2_HEATMAP_H {
+            (heatmap[(y + 1) * SAPIENS2_HEATMAP_W + x] - heatmap[(y - 1) * SAPIENS2_HEATMAP_W + x])
+                .signum()
+                * 0.25
+        } else {
+            0.0
+        };
+        let px = ((x as f32 + dx) / SAPIENS2_HEATMAP_W as f32 * image_width as f32)
+            .clamp(0.0, image_width as f32);
+        let py = ((y as f32 + dy) / SAPIENS2_HEATMAP_H as f32 * image_height as f32)
+            .clamp(0.0, image_height as f32);
+        let confidence = score.clamp(0.0, 1.0);
+        if index < 17 {
+            keypoints[index] = [px, py, confidence];
+        }
+        if confidence >= KEYPOINT_THRESHOLD {
+            visible.push([px, py]);
+        }
+    }
+    if visible.len() < 5 {
+        return Ok(Vec::new());
+    }
+    let mut bbox = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+    for [x, y] in visible {
+        bbox[0] = bbox[0].min(x);
+        bbox[1] = bbox[1].min(y);
+        bbox[2] = bbox[2].max(x);
+        bbox[3] = bbox[3].max(y);
+    }
+    let margin_x = (bbox[2] - bbox[0]) * 0.08;
+    let margin_y = (bbox[3] - bbox[1]) * 0.08;
+    bbox = [
+        (bbox[0] - margin_x).max(0.0),
+        (bbox[1] - margin_y).max(0.0),
+        (bbox[2] + margin_x).min(image_width as f32),
+        (bbox[3] + margin_y).min(image_height as f32),
+    ];
+    let reliability = pose_reliability(&keypoints);
+    Ok(vec![PoseInstance {
+        person_id: 0,
+        instance_id: None,
+        bbox,
+        score: reliability,
+        keypoints,
+        face_index: None,
+        reliability,
+    }])
 }
 
 fn prepare_input(image: &image::RgbImage) -> (Array4<f32>, Letterbox) {

@@ -15,6 +15,7 @@ pub mod native_capi;
 pub mod parser;
 pub mod pose;
 pub mod reconcile;
+pub mod retouch;
 pub mod scrfd;
 pub mod session;
 pub mod tensor_boundary;

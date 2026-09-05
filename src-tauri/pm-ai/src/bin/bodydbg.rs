@@ -5,12 +5,13 @@ fn main() -> Result<()> {
     anyhow::ensure!(args.len() == 3, "usage: bodydbg <model.onnx> <image>");
     let img = image::open(&args[2])?.to_rgb8();
     let mut parser = pm_ai::body_parser::BodyParser::new(&args[1])?;
-    let masks = parser.parse(&img)?;
-    let all_skin = masks
-        .interleaved
-        .chunks_exact(pm_ai::body_parser::LOCAL_TONE_SEMANTICS)
-        .map(|pixel| pixel[pm_ai::body_parser::LocalToneSemantic::AllSkin as usize])
-        .collect::<Vec<_>>();
+    let crop = parser.parse_frame(&img)?;
+    // All-skin union view for eyeballing.
+    let mut all_skin = vec![0u8; (crop.out_width * crop.out_height) as usize];
+    const SKIN: &[u8] = &[3, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 20, 21, 22];
+    for (i, class) in crop.classes.iter().enumerate() {
+        all_skin[i] = u8::from(SKIN.contains(class)) * 255;
+    }
     let output = std::env::var_os("PM_AI_DEBUG_OUTPUT_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| {
@@ -29,8 +30,8 @@ fn main() -> Result<()> {
     image::save_buffer(
         &output,
         &all_skin,
-        img.width(),
-        img.height(),
+        crop.out_width,
+        crop.out_height,
         image::ExtendedColorType::L8,
     )?;
     Ok(())

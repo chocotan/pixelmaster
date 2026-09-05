@@ -262,15 +262,31 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 9);
+        assert_eq!(manifest.models.len(), 13);
         assert_eq!(
             manifest
                 .models
                 .iter()
                 .filter(|model| model.required)
                 .count(),
-            5
+            3
         );
+        assert!(manifest
+            .models
+            .iter()
+            .any(|model| model.id == "segface-swinb-celebamaskhq" && !model.required));
+        assert!(manifest
+            .models
+            .iter()
+            .any(|model| model.id == "bisenet-resnet34-celebamaskhq" && !model.required));
+        assert!(manifest
+            .models
+            .iter()
+            .any(|model| model.id == "face-parsing-segnext22-protected" && !model.required));
+        assert!(manifest
+            .models
+            .iter()
+            .any(|model| model.id == "xseg-deepfacelab" && !model.required));
         assert!(manifest
             .models
             .iter()
@@ -315,7 +331,7 @@ mod tests {
         let manifest = manifest().unwrap();
         let original = artifact_dependency_digest_from_manifest(
             &manifest,
-            &["face_parsing_resnet18.onnx"],
+            &["sapiens2_1b_seg.onnx"],
             "face-mask-v1",
             "schema-v1",
         )
@@ -324,13 +340,13 @@ mod tests {
         changed
             .models
             .iter_mut()
-            .find(|model| model.filename == "face_parsing_resnet18.onnx")
+            .find(|model| model.filename == "sapiens2_1b_seg.onnx")
             .unwrap()
             .artifact
             .sha256 = "0".repeat(64);
         let changed = artifact_dependency_digest_from_manifest(
             &changed,
-            &["face_parsing_resnet18.onnx"],
+            &["sapiens2_1b_seg.onnx"],
             "face-mask-v1",
             "schema-v1",
         )
