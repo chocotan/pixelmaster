@@ -1,0 +1,659 @@
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{mpsc, Arc},
+    thread,
+    time::{Duration, SystemTime},
+};
+
+use anyhow::{bail, Context, Result};
+use pm_engine::{AdjustParams, LOCAL_ADJUSTMENT_RECORDS, LOCAL_ADJUSTMENT_VALUES};
+use serde::{
+    de::Error as DeError, ser::Error as SerError, Deserialize, Deserializer, Serialize, Serializer,
+};
+use serde_json::{Map, Value};
+
+pub type Curve = Vec<(f32, f32)>;
+pub type CurveBank = [Curve; 4];
+
+fn identity_curves() -> CurveBank {
+    std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)])
+}
+
+#[derive(Clone, Debug)]
+pub struct PhotoEntry {
+    pub path: PathBuf,
+    pub params: AdjustParams,
+    pub curves: CurveBank,
+    pub local_curves: HashMap<u8, CurveBank>,
+    pub local_masks: Value,
+    extras: Map<String, Value>,
+    photo_extras: Map<String, Value>,
+}
+
+impl PhotoEntry {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            params: AdjustParams::default(),
+            curves: identity_curves(),
+            local_curves: HashMap::new(),
+            local_masks: Value::Object(Map::new()),
+            extras: Map::new(),
+            photo_extras: Map::new(),
+        }
+    }
+
+    pub fn set_editor_snapshot(
+        &mut self,
+        params: AdjustParams,
+        curves: CurveBank,
+        local_curves: &HashMap<u8, CurveBank>,
+    ) {
+        self.params = params;
+        self.curves = curves;
+        self.local_curves = local_curves.clone();
+        merge_local_snapshot(&mut self.local_masks, &self.params, local_curves);
+    }
+}
+
+impl Serialize for PhotoEntry {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut params = match serde_json::to_value(self.params).map_err(S::Error::custom)? {
+            Value::Object(map) => map,
+            _ => {
+                return Err(S::Error::custom(
+                    "AdjustParams did not serialize as an object",
+                ))
+            }
+        };
+        for (key, value) in &self.extras {
+            params.entry(key.clone()).or_insert_with(|| value.clone());
+        }
+        // Qt's ProjectStore reads these fields from photo.params, not from the
+        // photo object. Keep both current and legacy UI data in that shape.
+        params.insert(
+            "curves".into(),
+            serde_json::to_value(&self.curves).map_err(S::Error::custom)?,
+        );
+        if !self.local_masks.is_null()
+            && (!self.local_masks.is_object() || !self.local_masks.as_object().unwrap().is_empty())
+        {
+            params.insert("localMasks".into(), self.local_masks.clone());
+        }
+        // Qt still uses these two historic names for the beauty controls.
+        params.insert(
+            "neutralGraySmooth".into(),
+            Value::from(self.params.skin_smooth),
+        );
+        params.insert("waterySmooth".into(), Value::from(self.params.skin_glow));
+
+        let mut photo = Map::new();
+        for (key, value) in &self.photo_extras {
+            photo.insert(key.clone(), value.clone());
+        }
+        photo.insert(
+            "path".into(),
+            serde_json::to_value(&self.path).map_err(S::Error::custom)?,
+        );
+        photo.insert("params".into(), Value::Object(params));
+        Value::Object(photo).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for PhotoEntry {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut photo = Map::<String, Value>::deserialize(deserializer)?;
+        let path = photo
+            .remove("path")
+            .ok_or_else(|| D::Error::custom("photo is missing path"))
+            .and_then(|value| serde_json::from_value(value).map_err(D::Error::custom))?;
+
+        // Qt v2 stores params nested. v1 and early gpui snapshots also used
+        // photo-level scalar/object fields, so merge those into the same map.
+        let mut params = match photo.remove("params") {
+            Some(Value::Object(map)) => map,
+            Some(_) => return Err(D::Error::custom("photo.params must be an object")),
+            None => Map::new(),
+        };
+        let top_curves = photo.remove("curves");
+        let top_local_masks = photo.remove("localMasks");
+        let mut photo_extras = Map::new();
+        for (key, value) in photo {
+            if is_legacy_param_key(&key) {
+                params.entry(key).or_insert(value);
+            } else {
+                photo_extras.insert(key, value);
+            }
+        }
+
+        let curves_value = params.remove("curves").or(top_curves.clone());
+        let curves = parse_curve_bank(curves_value).unwrap_or_else(identity_curves);
+        if let Some(value) = top_curves {
+            photo_extras.insert("curves".into(), value);
+        }
+        if let Some(value) = top_local_masks.clone() {
+            photo_extras.insert("localMasks".into(), value);
+        }
+        let local_masks = params
+            .remove("localMasks")
+            .or(top_local_masks)
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        normalize_legacy_params(&mut params);
+        // Qt 会给未触碰过的参数写显式 null；serde 的 default 只对缺失键生效，
+        // null 会导致整个 params 解析失败（存量工程在画廊被静默跳过）。
+        // 解析前剥掉 null 值键，让 AdjustParams::default() 兜底。
+        params.retain(|_, value| !value.is_null());
+        let mut adjusted: AdjustParams = serde_json::from_value(Value::Object(params.clone()))
+            .map_err(|error| D::Error::custom(format!("invalid photo params: {error}")))?;
+        apply_local_masks(&mut adjusted, &local_masks);
+        let local_curves = parse_local_curves(&local_masks);
+
+        let mut extras = params;
+        for key in known_param_keys() {
+            extras.remove(&key);
+        }
+        Ok(Self {
+            path,
+            params: adjusted,
+            curves,
+            local_curves,
+            local_masks,
+            extras,
+            photo_extras,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Project {
+    pub version: u32,
+    #[serde(default = "default_current")]
+    pub current: i32,
+    #[serde(default)]
+    pub photos: Vec<PhotoEntry>,
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
+}
+
+fn default_current() -> i32 {
+    -1
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectSummary {
+    pub path: PathBuf,
+    pub name: String,
+    pub photo_count: usize,
+    pub modified: Option<SystemTime>,
+    pub cover_path: Option<PathBuf>,
+}
+
+impl Project {
+    pub fn load(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path).with_context(|| format!("read project {}", path.display()))?;
+        let mut project: Self = serde_json::from_slice(&bytes).context("parse .pmp")?;
+        if project.version != 1 && project.version != 2 {
+            bail!("unsupported .pmp version {}", project.version);
+        }
+        project.version = 2;
+        project.path = Some(path.to_path_buf());
+        Ok(project)
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = self.path.as_ref().context("project has no path")?;
+        let bytes = serde_json::to_vec_pretty(self).context("serialize .pmp")?;
+        // UI 即时保存与防抖线程可能并发写：tmp 名加 pid+序号避免互相覆盖撕裂。
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp = path.with_file_name(format!(
+            "{}.tmp.{}.{}",
+            path.file_name().and_then(|name| name.to_str()).unwrap_or("project.pmp"),
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        {
+            let mut file = fs::File::create(&tmp)?;
+            use std::io::Write;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, path).with_context(|| format!("replace project {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn create(name: &str) -> Result<Self> {
+        let root = project_root()?;
+        let mut safe = name
+            .trim()
+            .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+        if safe.is_empty() {
+            safe = "未命名工程".into();
+        }
+        let mut path = root.join(format!("{safe}.pmp"));
+        let mut suffix = 2;
+        while path.exists() {
+            path = root.join(format!("{safe}-{suffix}.pmp"));
+            suffix += 1;
+        }
+        let project = Self {
+            version: 2,
+            current: -1,
+            photos: Vec::new(),
+            path: Some(path),
+        };
+        project.save()?;
+        Ok(project)
+    }
+
+    pub fn append_photos<I>(&mut self, paths: I) -> usize
+    where
+        I: IntoIterator<Item = PathBuf>,
+    {
+        let mut added = 0;
+        for path in paths {
+            if !path.is_file() || self.photos.iter().any(|photo| photo.path == path) {
+                continue;
+            }
+            self.photos.push(PhotoEntry::new(path));
+            added += 1;
+        }
+        if self.current < 0 && !self.photos.is_empty() {
+            self.current = 0;
+        }
+        added
+    }
+
+    pub fn sync_photo(
+        &mut self,
+        index: usize,
+        params: AdjustParams,
+        curves: CurveBank,
+        local_curves: &HashMap<u8, CurveBank>,
+    ) {
+        if let Some(photo) = self.photos.get_mut(index) {
+            photo.set_editor_snapshot(params, curves, local_curves);
+        }
+    }
+}
+
+pub struct SaveDebouncer {
+    tx: mpsc::Sender<Project>,
+}
+
+impl SaveDebouncer {
+    pub fn new() -> Arc<Self> {
+        let (tx, rx) = mpsc::channel::<Project>();
+        thread::Builder::new()
+            .name("pixelmaster-project-save".into())
+            .spawn(move || {
+                while let Ok(mut project) = rx.recv() {
+                    loop {
+                        match rx.recv_timeout(Duration::from_millis(500)) {
+                            Ok(next) => project = next,
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                    if let Err(error) = project.save() {
+                        eprintln!("[pixelmaster] project save failed: {error}");
+                    }
+                }
+            })
+            .expect("failed to start project save thread");
+        Arc::new(Self { tx })
+    }
+
+    pub fn schedule(&self, project: &Project) {
+        let _ = self.tx.send(project.clone());
+    }
+}
+
+pub fn project_root() -> Result<PathBuf> {
+    let root = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("PixelMaster");
+    fs::create_dir_all(&root)?;
+    Ok(root)
+}
+
+pub fn list_projects() -> Result<Vec<ProjectSummary>> {
+    let root = project_root()?;
+    let mut projects = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.eq_ignore_ascii_case("pmp"))
+            != Some(true)
+        {
+            continue;
+        }
+        let Ok(project) = Project::load(&path) else {
+            continue;
+        };
+        projects.push(ProjectSummary {
+            path: path.clone(),
+            name: path
+                .file_stem()
+                .and_then(|value| value.to_str())
+                .unwrap_or("Project")
+                .into(),
+            photo_count: project.photos.len(),
+            modified: entry
+                .metadata()
+                .ok()
+                .and_then(|metadata| metadata.modified().ok()),
+            cover_path: project.photos.first().map(|photo| photo.path.clone()),
+        });
+    }
+    projects.sort_by(|a, b| b.modified.cmp(&a.modified));
+    Ok(projects)
+}
+
+pub fn remove_project(path: &Path) -> Result<()> {
+    let root = project_root()?.canonicalize()?;
+    let file = path.canonicalize()?;
+    if file.parent() != Some(root.as_path())
+        || file
+            .extension()
+            .and_then(|v| v.to_str())
+            .map(|v| v.eq_ignore_ascii_case("pmp"))
+            != Some(true)
+    {
+        bail!("only .pmp files inside ~/PixelMaster may be deleted");
+    }
+    fs::remove_file(file)?;
+    Ok(())
+}
+
+fn is_legacy_param_key(key: &str) -> bool {
+    key == "neutralGraySmooth"
+        || key == "waterySmooth"
+        || known_param_keys().iter().any(|known| known == key)
+}
+
+fn normalize_legacy_params(params: &mut Map<String, Value>) {
+    for (legacy, current) in [
+        ("neutralGraySmooth", "skinSmooth"),
+        ("waterySmooth", "skinGlow"),
+    ] {
+        if !params.contains_key(current) {
+            if let Some(value) = params.get(legacy).cloned() {
+                params.insert(current.into(), value);
+            }
+        }
+    }
+}
+
+fn known_param_keys() -> Vec<String> {
+    let Value::Object(map) = serde_json::to_value(AdjustParams::default()).unwrap() else {
+        return Vec::new();
+    };
+    map.keys().cloned().collect()
+}
+
+fn parse_curve_bank(value: Option<Value>) -> Option<CurveBank> {
+    let Value::Array(rows) = value? else {
+        return None;
+    };
+    let mut bank = identity_curves();
+    for (channel, row) in rows.into_iter().take(4).enumerate() {
+        let Ok(points) = serde_json::from_value::<Curve>(row) else {
+            continue;
+        };
+        if points.len() >= 2 {
+            bank[channel] = points;
+        }
+    }
+    Some(bank)
+}
+
+fn parse_local_curves(value: &Value) -> HashMap<u8, CurveBank> {
+    let Some(map) = value.as_object() else {
+        return HashMap::new();
+    };
+    let mut result = HashMap::new();
+    for (key, slot) in map {
+        let Some(record) = local_record(key) else {
+            continue;
+        };
+        let Some(slot) = slot.as_object() else {
+            continue;
+        };
+        if let Some(bank) = parse_curve_bank(slot.get("curves").cloned()) {
+            result.insert(record, bank);
+        }
+    }
+    result
+}
+
+fn local_record(key: &str) -> Option<u8> {
+    if let Some(custom) = key.strip_prefix("custom:") {
+        return custom
+            .parse::<u8>()
+            .ok()
+            .filter(|slot| *slot < 8)
+            .map(|slot| 102 + slot);
+    }
+    let mut parts = key.split(':');
+    let mask = parts.next()?.parse::<usize>().ok()?;
+    let semantic = parts.next()?.parse::<usize>().ok()?;
+    if (1..=6).contains(&mask) && semantic < 17 {
+        Some(((mask - 1) * 17 + semantic) as u8)
+    } else {
+        None
+    }
+}
+
+fn apply_local_masks(params: &mut AdjustParams, value: &Value) {
+    let Some(map) = value.as_object() else { return };
+    for (key, slot) in map {
+        let Some(record) = local_record(key).map(usize::from) else {
+            continue;
+        };
+        let Some(slot) = slot.as_object() else {
+            continue;
+        };
+        let offset = record * LOCAL_ADJUSTMENT_VALUES;
+        if offset + LOCAL_ADJUSTMENT_VALUES <= params.lt_adjustment_bank.len() {
+            for (index, name) in [
+                "ltExposure",
+                "ltContrast",
+                "ltBrightness",
+                "ltHighlights",
+                "ltShadows",
+                "ltWhites",
+                "ltBlacks",
+                "ltTexture",
+                "ltClarity",
+                "ltDehaze",
+                "ltVibrance",
+                "ltSaturation",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(value) = slot.get(name).and_then(Value::as_f64) {
+                    params.lt_adjustment_bank[offset + index] = value as f32;
+                }
+            }
+        }
+        if let Some(Value::Array(rows)) = slot.get("hsl") {
+            let base = record * 24;
+            for (sector, row) in rows.iter().take(8).enumerate() {
+                if let Some(row) = row.as_array() {
+                    for (component, value) in row.iter().take(3).enumerate() {
+                        if let Some(value) = value.as_f64() {
+                            params.lt_hsl_bank[base + sector * 3 + component] = value as f32;
+                        }
+                    }
+                }
+            }
+        }
+        if slot.get("curves").is_some() {
+            params.lt_curve_active[record] = 1;
+        }
+    }
+}
+
+fn merge_local_snapshot(value: &mut Value, params: &AdjustParams, curves: &HashMap<u8, CurveBank>) {
+    if !value.is_object() {
+        *value = Value::Object(Map::new());
+    }
+    let Some(map) = value.as_object_mut() else {
+        return;
+    };
+    for record in 0..LOCAL_ADJUSTMENT_RECORDS {
+        let hsl_offset = record * 24;
+        let offset = record * LOCAL_ADJUSTMENT_VALUES;
+        let bank = &params.lt_adjustment_bank[offset..offset + LOCAL_ADJUSTMENT_VALUES];
+        let hsl = &params.lt_hsl_bank[hsl_offset..hsl_offset + 24];
+        let has_curve = curves.contains_key(&(record as u8)) || params.lt_curve_active[record] != 0;
+        if bank.iter().all(|v| v.abs() <= f32::EPSILON)
+            && hsl.iter().all(|v| v.abs() <= f32::EPSILON)
+            && !has_curve
+        {
+            continue;
+        }
+        let slot = map
+            .entry(record_key(record))
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Some(slot) = slot.as_object_mut() else {
+            continue;
+        };
+        for (name, value) in [
+            "ltExposure",
+            "ltContrast",
+            "ltBrightness",
+            "ltHighlights",
+            "ltShadows",
+            "ltWhites",
+            "ltBlacks",
+            "ltTexture",
+            "ltClarity",
+            "ltDehaze",
+            "ltVibrance",
+            "ltSaturation",
+        ]
+        .into_iter()
+        .zip(bank)
+        {
+            if value.abs() > f32::EPSILON {
+                slot.insert(name.into(), Value::from(*value));
+            }
+        }
+        let hsl_rows: Vec<Value> = hsl
+            .chunks_exact(3)
+            .map(|row| Value::Array(row.iter().map(|v| Value::from(*v)).collect()))
+            .collect();
+        if hsl.iter().any(|v| v.abs() > f32::EPSILON) {
+            slot.insert("hsl".into(), Value::Array(hsl_rows));
+        }
+        if let Some(curve) = curves.get(&(record as u8)) {
+            slot.insert("curves".into(), serde_json::to_value(curve).unwrap());
+        }
+    }
+}
+
+fn record_key(record: usize) -> String {
+    if record < 102 {
+        format!("{}:{}", record / 17 + 1, record % 17)
+    } else {
+        format!("custom:{}", record - 102)
+    }
+}
+
+/// 存量 Qt 版 .pmp（用户真实工程文件）必须能 load——格式兼容回归。
+/// 注意：此测试直接暴露解析错误，不像 list_projects 那样静默跳过。
+#[test]
+fn qt_created_pmp_loads() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/qt-test.pmp");
+    let project = Project::load(&path);
+    assert!(project.is_ok(), "Qt .pmp load failed: {:#?}", project.err());
+    let project = project.unwrap();
+    assert!(!project.photos.is_empty(), "Qt .pmp photos lost");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_qt_project_load_save_round_trip_when_available() {
+        let source = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|home| home.join("PixelMaster/test.pmp"));
+        let Some(source) = source.filter(|path| path.exists()) else {
+            return;
+        };
+        let mut project = Project::load(&source).unwrap();
+        let before = project
+            .photos
+            .iter()
+            .map(|photo| {
+                (
+                    photo.path.clone(),
+                    photo.params.exposure,
+                    photo.params.hsl,
+                    photo.local_masks.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let target = std::env::temp_dir().join(format!(
+            "pixelmaster-pmp-roundtrip-{}.pmp",
+            std::process::id()
+        ));
+        project.path = Some(target.clone());
+        project.save().unwrap();
+        let round_trip = Project::load(&target).unwrap();
+        let after = round_trip
+            .photos
+            .iter()
+            .map(|photo| {
+                (
+                    photo.path.clone(),
+                    photo.params.exposure,
+                    photo.params.hsl,
+                    photo.local_masks.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(before, after);
+        assert!(round_trip
+            .photos
+            .first()
+            .map(|photo| photo.photo_extras.contains_key("ai"))
+            .unwrap_or(true));
+        let _ = std::fs::remove_file(target);
+    }
+    #[test]
+    fn qt_nested_params_round_trip_and_legacy_aliases() {
+        let input = serde_json::json!({
+            "version": 1,
+            "current": 0,
+            "photos": [{"path": "/tmp/a.ARW", "params": {"exposure": 1.5, "neutralGraySmooth": 22, "curves": [[[0,0],[1,1]],[],[],[]], "localMasks": {"1:0": {"ltExposure": 0.5}}}}]
+        });
+        let mut project: Project = serde_json::from_value(input).unwrap();
+        let photo = &project.photos[0];
+        assert_eq!(photo.params.exposure, 1.5);
+        assert_eq!(photo.params.skin_smooth, 22.0);
+        assert_eq!(photo.params.lt_adjustment_bank[0], 0.5);
+        project.path = Some(PathBuf::from("/tmp/test.pmp"));
+        let output = serde_json::to_value(&project).unwrap();
+        let params = &output["photos"][0]["params"];
+        assert_eq!(params["neutralGraySmooth"], 22.0);
+        assert!(params["curves"].is_array());
+        assert!(params["localMasks"]["1:0"].is_object());
+    }
+}

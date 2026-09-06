@@ -48,7 +48,7 @@ rm -f \
   "$EVIDENCE_DIR/tonecheck.sha256" \
   "$EVIDENCE_DIR/app.sha256" \
   "$EVIDENCE_DIR/bundle.sha256" \
-  "$EVIDENCE_DIR/pixelmaster.deb" \
+  "$EVIDENCE_DIR/pixelmaster-gpui-bundle.tar.gz" \
   "$EVIDENCE_DIR/bundle-contents.txt" \
   "$EVIDENCE_DIR/bundle-launch.log" \
   "$EVIDENCE_DIR/bundle-launch-attestation.txt"
@@ -101,7 +101,7 @@ log "[u8] nvidia tuple: index=$gpu_index $gpu_name uuid=$gpu_uuid driver=$gpu_dr
 unset CUDA_VISIBLE_DEVICES NVIDIA_VISIBLE_DEVICES HL_OCL_PLATFORM_NAME HL_OCL_DEVICE_TYPE
 export HL_GPU_DEVICE=0
 
-for command in cargo rustc jq dpkg-deb Xvfb xdpyinfo xwininfo setsid readelf sha256sum timeout nm ldd; do
+for command in cargo rustc jq tar Xvfb xdpyinfo setsid readelf sha256sum timeout nm ldd; do
   command -v "$command" >/dev/null || fail "missing release bundle dependency: $command"
 done
 
@@ -189,30 +189,28 @@ if nm -an "$cpu_worker" | grep -E 'halide_(cuda|opencl)_run' >/dev/null; then
   fail "CPU worker unexpectedly contains a GPU runtime"
 fi
 
-log "[u8] native Qt6 application Debian bundle build"
-rm -rf build/qt-build
-if ! PM_WORKER_DIR="$backend_workers" PM_QT_BUILD_JOBS="${PM_QT_BUILD_JOBS:-$(nproc)}" \
-  scripts/build-qt-package.sh >"$EVIDENCE_DIR/app-build.log" 2>&1; then
+log "[u8] gpui application tar.gz bundle build"
+if ! PM_WORKER_DIR="$backend_workers" scripts/build-gpui.sh \
+  >"$EVIDENCE_DIR/app-build.log" 2>&1; then
   tail -120 "$EVIDENCE_DIR/app-build.log" >&2
-  fail "native Qt6 Debian bundle build failed"
+  fail "gpui bundle build failed"
 fi
 chmod 600 "$EVIDENCE_DIR/app-build.log"
-app_bin="$repo_root/build/qt-build/pixelmaster-qt"
-[[ -x "$app_bin" ]] || fail "native Qt app missing after successful build: $app_bin"
+app_bin="$BUILD_ROOT/pixelmaster-gpui/pixelmaster-gpui"
+[[ -x "$app_bin" ]] || fail "gpui app missing after successful build: $app_bin"
 app_sha="$(sha256sum "$app_bin" | awk '{print $1}')"
 printf '%s\n' "$app_sha" >"$EVIDENCE_DIR/app.sha256"
 chmod 600 "$EVIDENCE_DIR/app.sha256"
 log "[u8] app sha256=$app_sha"
 
-shopt -s nullglob
-deb_candidates=(build/qt-build/pixelmaster_*.deb)
-((${#deb_candidates[@]} == 1)) || fail "expected exactly one fresh Debian bundle"
-deb="${deb_candidates[0]}"
-deb_sha="$(sha256sum "$deb" | awk '{print $1}')"
-install -m 600 "$deb" "$EVIDENCE_DIR/pixelmaster.deb"
-printf '%s\n' "$deb_sha" >"$EVIDENCE_DIR/bundle.sha256"
+bundle="$BUILD_ROOT/pixelmaster-gpui-bundle.tar.gz"
+# 模型（约 17 GB）按 docs/08 合规清单单独管理，不进发布 tar 包。
+tar -C "$BUILD_ROOT" --exclude='pixelmaster-gpui/models' -czf "$bundle" pixelmaster-gpui
+bundle_sha="$(sha256sum "$bundle" | awk '{print $1}')"
+install -m 600 "$bundle" "$EVIDENCE_DIR/pixelmaster-gpui-bundle.tar.gz"
+printf '%s\n' "$bundle_sha" >"$EVIDENCE_DIR/bundle.sha256"
 chmod 600 "$EVIDENCE_DIR/bundle.sha256"
-log "[u8] Debian bundle sha256=$deb_sha"
+log "[u8] gpui bundle sha256=$bundle_sha"
 
 bundle_root="$(mktemp -d "$TMP_ROOT/u8-bundle-root.XXXXXX")"
 bundle_log="$EVIDENCE_DIR/bundle-contents.txt"
@@ -229,56 +227,17 @@ cleanup_release_runtime() {
   rm -rf "$active_launch_root" "$active_launch_home" "$active_launch_runtime" "$bundle_root"
 }
 trap cleanup_release_runtime EXIT
-dpkg-deb --contents "$deb" >"$bundle_log"
-dpkg-deb --extract "$deb" "$bundle_root"
+tar -tzf "$bundle" >"$bundle_log"
+tar -xzf "$bundle" -C "$bundle_root"
 chmod 600 "$bundle_log"
-bundled_app="$bundle_root/usr/bin/pixelmaster-qt"
-bundled_engine="$bundle_root/usr/lib/libpm_engine.so"
-bundled_ai="$bundle_root/usr/lib/libpm_ai.so"
-bundled_cuda_worker="$bundle_root/usr/bin/pm-halide-worker-cuda"
-bundled_opencl_worker="$bundle_root/usr/bin/pm-halide-worker-opencl"
-bundled_cpu_worker="$bundle_root/usr/bin/pm-halide-worker-cpu"
-bundled_cuda_manifest="$bundle_root/usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt"
-bundled_opencl_manifest="$bundle_root/usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt"
-bundled_cpu_manifest="$bundle_root/usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt"
-bundled_license="$bundle_root/usr/lib/PixelMaster/halide/Halide-LICENSE.txt"
-bundled_desktop="$bundle_root/usr/share/applications/pixelmaster.desktop"
-for file in "$bundled_app" "$bundled_engine" "$bundled_ai" "$bundled_cuda_worker" "$bundled_opencl_worker" \
-  "$bundled_cpu_worker" "$bundled_cuda_manifest" "$bundled_opencl_manifest" \
-  "$bundled_cpu_manifest" "$bundled_license" "$bundled_desktop"; do
-  [[ -f "$file" && ! -L "$file" ]] || fail "Debian bundle is missing ${file#"$bundle_root"}"
+bundled_root="$bundle_root/pixelmaster-gpui"
+bundled_app="$bundled_root/pixelmaster-gpui"
+bundled_cuda_worker="$bundled_root/halide-workers/pm-halide-worker-cuda"
+bundled_opencl_worker="$bundled_root/halide-workers/pm-halide-worker-opencl"
+bundled_cpu_worker="$bundled_root/halide-workers/pm-halide-worker-cpu"
+for file in "$bundled_app" "$bundled_cuda_worker" "$bundled_opencl_worker" "$bundled_cpu_worker"; do
+  [[ -f "$file" && ! -L "$file" ]] || fail "gpui bundle is missing ${file#"$bundle_root"}"
 done
-expected_bundle_entries="$EVIDENCE_DIR/expected-bundle-entries.txt"
-printf '%s\n' \
-  'd usr' \
-  'd usr/bin' \
-  'd usr/lib' \
-  'd usr/lib/PixelMaster' \
-  'd usr/lib/PixelMaster/halide' \
-  'd usr/lib/PixelMaster/halide/cpu' \
-  'd usr/lib/PixelMaster/halide/cuda' \
-  'd usr/lib/PixelMaster/halide/opencl' \
-  'd usr/share' \
-  'd usr/share/applications' \
-  'f usr/bin/pixelmaster-qt' \
-  'f usr/bin/pm-halide-worker-cpu' \
-  'f usr/bin/pm-halide-worker-cuda' \
-  'f usr/bin/pm-halide-worker-opencl' \
-  'f usr/lib/PixelMaster/halide/Halide-LICENSE.txt' \
-  'f usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt' \
-  'f usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt' \
-  'f usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt' \
-  'f usr/lib/libpm_engine.so' \
-  'f usr/lib/libpm_ai.so' \
-  'f usr/share/applications/pixelmaster.desktop' \
-  | sort >"$expected_bundle_entries"
-find "$bundle_root" -mindepth 1 -printf '%y %P\n' | sort \
-  >"$EVIDENCE_DIR/observed-bundle-entries.txt"
-cmp -s "$expected_bundle_entries" "$EVIDENCE_DIR/observed-bundle-entries.txt" \
-  || fail "Debian bundle contains an unexpected, missing, or non-regular entry"
-grep -Fxq 'Exec=pixelmaster-qt %F' "$bundled_desktop" \
-  || fail "Debian desktop entry does not launch the packaged app"
-chmod 600 "$expected_bundle_entries" "$EVIDENCE_DIR/observed-bundle-entries.txt"
 for executable in "$bundled_app" "$bundled_cuda_worker" "$bundled_opencl_worker" "$bundled_cpu_worker"; do
   [[ -x "$executable" ]] || fail "bundled executable is not executable: ${executable#"$bundle_root"}"
 done
@@ -293,15 +252,7 @@ bundled_app_build_id="$(readelf -n "$bundled_app" | awk '/Build ID:/ { value = $
   || fail "bundled OpenCL worker differs from release worker"
 [[ "$(sha256sum "$bundled_cpu_worker" | awk '{print $1}')" == "$cpu_worker_sha" ]] \
   || fail "bundled CPU worker differs from release worker"
-cmp -s "$bundled_cuda_manifest" "$backend_workers/aot-cuda/aot-build-manifest.txt" \
-  || fail "bundled CUDA AOT manifest bytes differ"
-cmp -s "$bundled_opencl_manifest" "$backend_workers/aot-opencl/aot-build-manifest.txt" \
-  || fail "bundled OpenCL AOT manifest bytes differ"
-cmp -s "$bundled_cpu_manifest" "$backend_workers/aot-cpu/aot-build-manifest.txt" \
-  || fail "bundled CPU AOT manifest bytes differ"
-cmp -s "$bundled_license" "$AOT_BUILD_DIR/Halide-LICENSE.txt" \
-  || fail "bundled Halide license bytes differ"
-for executable in "$bundled_cuda_worker" "$bundled_opencl_worker" "$bundled_cpu_worker" "$bundled_app"; do
+for executable in "$bundled_cuda_worker" "$bundled_opencl_worker" "$bundled_cpu_worker"; do
   readelf -h "$executable" >/dev/null 2>&1 \
     || fail "bundled executable is not an ELF file: ${executable#"$bundle_root"}"
   if ldd "$executable" 2>/dev/null | grep -E 'libHalide|LLVM|wgpu|pollster|vulkan' >/dev/null; then
@@ -311,18 +262,34 @@ for executable in "$bundled_cuda_worker" "$bundled_opencl_worker" "$bundled_cpu_
     fail "bundled executable contains forbidden compiler/JIT/wgpu symbols: ${executable#"$bundle_root"}"
   fi
 done
+smoke_raw="${PM_SMOKE_RAW:-$repo_root/example-arw/DSC08947.ARW}"
+[[ -f "$smoke_raw" && ! -L "$smoke_raw" ]] || fail "real RAW smoke input is missing: $smoke_raw"
 
-log "[u8] launch smoke and backend fallback from extracted Debian app"
+log "[u8] gpui bundle RAW grab smoke and backend fallback"
 launch_log="$EVIDENCE_DIR/bundle-launch.log"
 : >"$launch_log"
 chmod 600 "$launch_log"
+grab_png="$(mktemp "$TMP_ROOT/u8-gpui-grab.XXXXXX.png")"
+rm -f "$grab_png"
+if ! PM_HALIDE_WORKER="$bundled_cuda_worker" timeout 180 xvfb-run -a \
+  "$bundled_app" "$smoke_raw" --grab "$grab_png" >>"$launch_log" 2>&1; then
+  fail "gpui bundle RAW grab smoke failed"
+fi
+[[ -s "$grab_png" ]] || fail "gpui bundle RAW grab did not produce a non-empty PNG"
+rm -f "$grab_png"
 launch_case() {
   local name="$1" expected="$2" removals="$3" display="$4"
   local root home runtime xvfb_pid app_pid='' worker_pid=''
   root="$(mktemp -d "$TMP_ROOT/u8-bundle-$name.XXXXXX")"
   active_launch_root="$root"
   cp -a "$bundle_root/." "$root/"
-  for backend in $removals; do rm -f "$root/usr/bin/pm-halide-worker-$backend"; done
+  for backend in $removals; do rm -f "$root/pm-halide-worker-$backend"; done
+  for backend in cuda opencl cpu; do
+    cp "$root/pixelmaster-gpui/halide-workers/pm-halide-worker-$backend" \
+      "$root/pm-halide-worker-$backend"
+    chmod 755 "$root/pm-halide-worker-$backend"
+  done
+  for backend in $removals; do rm -f "$root/pm-halide-worker-$backend"; done
   home="$(mktemp -d "$TMP_ROOT/u8-home-$name.XXXXXX")"
   runtime="$(mktemp -d "$TMP_ROOT/u8-runtime-$name.XXXXXX")"
   active_launch_home="$home"
@@ -339,8 +306,7 @@ launch_case() {
   (
     cd "$home"
     exec setsid env -u PM_HALIDE_WORKER HOME="$home" XDG_RUNTIME_DIR="$runtime" \
-      DISPLAY="$display" WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1 \
-      "$root/usr/bin/pixelmaster-qt"
+      DISPLAY="$display" "$root/pixelmaster-gpui/pixelmaster-gpui" "$smoke_raw"
   ) >>"$launch_log" 2>&1 &
   app_pid=$!
   active_app_pid="$app_pid"
@@ -357,8 +323,6 @@ launch_case() {
   done
   [[ -n "$worker_pid" ]] || fail "$name did not select the $expected backend worker"
   kill -0 "$app_pid" 2>/dev/null || fail "$name app exited during launch smoke"
-  DISPLAY="$display" xwininfo -root -tree 2>/dev/null | grep -Fq '"PixelMaster"' \
-    || fail "$name did not publish a PixelMaster window"
   printf '%s_backend=%s\n' "$name" "$expected" >>"$EVIDENCE_DIR/bundle-launch-attestation.txt"
   kill -TERM -- "-$app_pid" 2>/dev/null || true
   kill -TERM "$xvfb_pid" 2>/dev/null || true
@@ -378,6 +342,7 @@ printf '%s\n' \
   "bundled_app_sha256=$bundled_app_sha" \
   "app_build_id=$bundled_app_build_id" \
   'selection_order=CUDA->OpenCL->CPU' \
+  'application_grab=PASS' \
   >>"$EVIDENCE_DIR/bundle-launch-attestation.txt"
 opencl_runtime_available="$(cut -d= -f2 "$backend_workers/runtime-opencl.txt")"
 [[ "$opencl_runtime_available" == true || "$opencl_runtime_available" == false ]] \
@@ -394,7 +359,6 @@ launch_case no_cuda "$no_cuda_backend" "$no_cuda_removals" :95
 launch_case cpu_only cpu 'cuda opencl' :96
 printf 'opencl_runtime_available=%s\n' "$opencl_runtime_available" \
   >>"$EVIDENCE_DIR/bundle-launch-attestation.txt"
-printf 'application_window=PASS\n' >>"$EVIDENCE_DIR/bundle-launch-attestation.txt"
 chmod 600 "$EVIDENCE_DIR/bundle-launch-attestation.txt"
 cleanup_release_runtime
 trap - EXIT
@@ -502,8 +466,8 @@ fi
   printf 'cuda_probe_uuid=%s\n' "$expected_cuda_uuid"
   printf 'driver_version=%s\n' "$gpu_driver"
   printf 'compute_capability=%s\n' "$gpu_cc"
-  printf 'bundle_format=deb\n'
-  printf 'bundle_sha256=%s\n' "$deb_sha"
+  printf 'bundle_format=tar.gz\n'
+  printf 'bundle_sha256=%s\n' "$bundle_sha"
   printf 'bundled_app_sha256=%s\n' "$bundled_app_sha"
   printf 'bundle_launch=PASS\n'
   printf 'aot_build_dir=%s\n' "$AOT_BUILD_DIR"

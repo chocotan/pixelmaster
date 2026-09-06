@@ -7,7 +7,7 @@ build = "build.rs"
 [lib]
 name = "pm_engine"
 path = "src/lib.rs"
-crate-type = ["rlib", "cdylib", "staticlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "tonecheck"
@@ -21,14 +21,8 @@ path = "src/bin/halidecandidate.rs"
 name = "visualcheck"
 path = "src/bin/visualcheck.rs"
 
-[[bin]]
-name = "capismoke"
-path = "src/bin/capismoke.rs"
-required-features = ["native-capi"]
-
 [build-dependencies]
 bindgen = "0.72"
-cbindgen = { version = "0.28", default-features = false }
 
 [dependencies]
 half = "2"
@@ -47,4 +41,3 @@ kamadak-exif = "0.6"
 [features]
 default = []
 turbo = ["turbojpeg"]
-native-capi = []

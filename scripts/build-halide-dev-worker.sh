@@ -140,5 +140,5 @@ worker="$cargo_target/debug/pm-halide-worker"
 install -m 755 "$worker" "$out_dir/pm-halide-worker-cuda-dev"
 printf 'Halide CUDA development worker ready: %s\n' \
   "$out_dir/pm-halide-worker-cuda-dev"
-printf 'Use: PM_HALIDE_WORKER=%s ./scripts/build-qt.sh\n' \
+printf 'Use: PM_HALIDE_WORKER=%s ./scripts/build-gpui.sh\n' \
   "$out_dir/pm-halide-worker-cuda-dev"

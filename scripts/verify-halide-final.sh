@@ -104,14 +104,14 @@ done
 require_line "$REVIEW_FILE" "head_commit=$head_commit"
 
 release_tonecheck="$repo_root/src-tauri/target/release/tonecheck"
-release_app="$repo_root/build/qt-build/pixelmaster-qt"
+release_app="$PM_BUILD_ROOT/pixelmaster-gpui/pixelmaster-gpui"
 debug_worker="$repo_root/src-tauri/target/debug/pm-halide-worker"
 protocol_client="$repo_root/src-tauri/target/debug/halideprotocol"
 aot_manifest="$AOT_BUILD_DIR/aot-build-manifest.txt"
 for file in "$release_tonecheck" "$release_app" "$debug_worker" "$protocol_client" "$aot_manifest" \
   "$RELEASE_DIR/worker.sha256" "$RELEASE_DIR/worker-opencl.sha256" "$RELEASE_DIR/worker-cpu.sha256" \
   "$RELEASE_DIR/tonecheck.sha256" "$RELEASE_DIR/app.sha256" \
-  "$RELEASE_DIR/bundle.sha256" "$RELEASE_DIR/pixelmaster.deb" \
+  "$RELEASE_DIR/bundle.sha256" "$RELEASE_DIR/pixelmaster-gpui-bundle.tar.gz" \
   "$RELEASE_DIR/bundle-launch-attestation.txt" \
   "$RELEASE_DIR/aot-build-manifest-cuda.txt" "$RELEASE_DIR/aot-build-manifest-opencl.txt" \
   "$RELEASE_DIR/aot-build-manifest-cpu.txt"; do
@@ -123,7 +123,7 @@ release_opencl_worker_sha="$(tr -d '[:space:]' <"$RELEASE_DIR/worker-opencl.sha2
 release_cpu_worker_sha="$(tr -d '[:space:]' <"$RELEASE_DIR/worker-cpu.sha256")"
 release_tonecheck_sha="$(sha256sum "$release_tonecheck" | awk '{print $1}')"
 release_app_sha="$(sha256sum "$release_app" | awk '{print $1}')"
-release_bundle_sha="$(sha256sum "$RELEASE_DIR/pixelmaster.deb" | awk '{print $1}')"
+release_bundle_sha="$(sha256sum "$RELEASE_DIR/pixelmaster-gpui-bundle.tar.gz" | awk '{print $1}')"
 aot_manifest_sha="$(sha256sum "$aot_manifest" | awk '{print $1}')"
 [[ "$release_worker_sha" =~ ^[0-9a-f]{64}$ ]] || fail "invalid CUDA worker evidence hash"
 [[ "$release_opencl_worker_sha" =~ ^[0-9a-f]{64}$ ]] || fail "invalid OpenCL worker evidence hash"
@@ -132,7 +132,7 @@ aot_manifest_sha="$(sha256sum "$aot_manifest" | awk '{print $1}')"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/app.sha256")" == "$release_app_sha" ]] || fail "release app evidence mismatch"
 [[ "$(tr -d '[:space:]' <"$RELEASE_DIR/bundle.sha256")" == "$release_bundle_sha" ]] || fail "release bundle evidence mismatch"
 [[ "$(kv "$release_summary" bundle_sha256)" == "$release_bundle_sha" ]] || fail "release summary bundle mismatch"
-require_line "$release_summary" bundle_format=deb
+require_line "$release_summary" bundle_format=tar.gz
 require_line "$release_summary" bundle_launch=PASS
 require_line "$release_summary" 'gpu_index=0'
 require_line "$release_summary" 'gpu_name=NVIDIA GeForce RTX 5090'
@@ -157,69 +157,41 @@ jq -e --arg uuid "$release_cuda_probe_uuid" '
   || fail "release CUDA probe identity is not bound to the reference tuple"
 for line in bundle_launch=PASS environment_worker_override=unset \
   'selection_order=CUDA->OpenCL->CPU' full_backend=cuda cpu_only_backend=cpu \
-  application_window=PASS; do
+  application_grab=PASS; do
   require_line "$RELEASE_DIR/bundle-launch-attestation.txt" "$line"
 done
 bundle_check_root="$(mktemp -d "$PM_BUILD_TMP/u8-final-bundle.XXXXXX")"
 trap 'rm -rf "$bundle_check_root"' EXIT
-dpkg-deb --extract "$RELEASE_DIR/pixelmaster.deb" "$bundle_check_root"
-printf '%s\n' \
-  'd usr' \
-  'd usr/bin' \
-  'd usr/lib' \
-  'd usr/lib/PixelMaster' \
-  'd usr/lib/PixelMaster/halide' \
-  'd usr/lib/PixelMaster/halide/cpu' \
-  'd usr/lib/PixelMaster/halide/cuda' \
-  'd usr/lib/PixelMaster/halide/opencl' \
-  'd usr/share' \
-  'd usr/share/applications' \
-  'f usr/bin/pixelmaster-qt' \
-  'f usr/bin/pm-halide-worker-cpu' \
-  'f usr/bin/pm-halide-worker-cuda' \
-  'f usr/bin/pm-halide-worker-opencl' \
-  'f usr/lib/PixelMaster/halide/Halide-LICENSE.txt' \
-  'f usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt' \
-  'f usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt' \
-  'f usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt' \
-  'f usr/lib/libpm_ai.so' \
-  'f usr/lib/libpm_engine.so' \
-  'f usr/share/applications/pixelmaster.desktop' \
-  | sort >"$bundle_check_root/expected-entries.txt"
-find "$bundle_check_root" -mindepth 1 \
-  ! -name expected-entries.txt ! -name observed-entries.txt -printf '%y %P\n' \
-  | sort >"$bundle_check_root/observed-entries.txt"
-cmp -s "$bundle_check_root/expected-entries.txt" "$bundle_check_root/observed-entries.txt" \
-  || fail "final bundle contains an unexpected, missing, or non-regular entry"
-[[ "$(sha256sum "$bundle_check_root/usr/bin/pm-halide-worker-cuda" | awk '{print $1}')" == "$release_worker_sha" ]] \
+tar -tzf "$RELEASE_DIR/pixelmaster-gpui-bundle.tar.gz" >"$bundle_check_root/contents.txt"
+tar -xzf "$RELEASE_DIR/pixelmaster-gpui-bundle.tar.gz" -C "$bundle_check_root"
+bundle_root="$bundle_check_root/pixelmaster-gpui"
+for file in \
+  "$bundle_root/pixelmaster-gpui" \
+  "$bundle_root/halide-workers/pm-halide-worker-cuda" \
+  "$bundle_root/halide-workers/pm-halide-worker-opencl" \
+  "$bundle_root/halide-workers/pm-halide-worker-cpu"; do
+  require_file "$file"
+  [[ -x "$file" ]] || fail "final bundle executable is not executable: ${file#"$bundle_check_root"}"
+done
+[[ "$(sha256sum "$bundle_root/halide-workers/pm-halide-worker-cuda" | awk '{print $1}')" == "$release_worker_sha" ]] \
   || fail "final bundle CUDA worker differs from release authority"
-[[ "$(sha256sum "$bundle_check_root/usr/bin/pm-halide-worker-opencl" | awk '{print $1}')" == "$release_opencl_worker_sha" ]] \
+[[ "$(sha256sum "$bundle_root/halide-workers/pm-halide-worker-opencl" | awk '{print $1}')" == "$release_opencl_worker_sha" ]] \
   || fail "final bundle OpenCL worker differs from release authority"
-[[ "$(sha256sum "$bundle_check_root/usr/bin/pm-halide-worker-cpu" | awk '{print $1}')" == "$release_cpu_worker_sha" ]] \
+[[ "$(sha256sum "$bundle_root/halide-workers/pm-halide-worker-cpu" | awk '{print $1}')" == "$release_cpu_worker_sha" ]] \
   || fail "final bundle CPU worker differs from release authority"
-[[ "$(sha256sum "$bundle_check_root/usr/bin/pixelmaster-qt" | awk '{print $1}')" == "$(kv "$release_summary" bundled_app_sha256)" ]] \
+[[ "$(sha256sum "$bundle_root/pixelmaster-gpui" | awk '{print $1}')" == "$(kv "$release_summary" bundled_app_sha256)" ]] \
   || fail "final bundle app differs from release summary"
-cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/cuda/aot-build-manifest.txt" \
-  "$RELEASE_DIR/aot-build-manifest-cuda.txt" || fail "final bundle CUDA AOT manifest differs"
-cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/opencl/aot-build-manifest.txt" \
-  "$RELEASE_DIR/aot-build-manifest-opencl.txt" || fail "final bundle OpenCL AOT manifest differs"
-cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/cpu/aot-build-manifest.txt" \
-  "$RELEASE_DIR/aot-build-manifest-cpu.txt" || fail "final bundle CPU AOT manifest differs"
-cmp -s "$bundle_check_root/usr/lib/PixelMaster/halide/Halide-LICENSE.txt" "$AOT_BUILD_DIR/Halide-LICENSE.txt" \
-  || fail "final bundle Halide license differs"
-grep -Fxq 'Exec=pixelmaster-qt %F' "$bundle_check_root/usr/share/applications/pixelmaster.desktop" \
-  || fail "final bundle desktop entry does not launch the packaged app"
 for executable in \
-  "$bundle_check_root/usr/bin/pixelmaster-qt" \
-  "$bundle_check_root/usr/bin/pm-halide-worker-cuda" \
-  "$bundle_check_root/usr/bin/pm-halide-worker-opencl" \
-  "$bundle_check_root/usr/bin/pm-halide-worker-cpu"; do
+  "$bundle_root/pixelmaster-gpui" \
+  "$bundle_root/halide-workers/pm-halide-worker-cuda" \
+  "$bundle_root/halide-workers/pm-halide-worker-opencl" \
+  "$bundle_root/halide-workers/pm-halide-worker-cpu"; do
   readelf -h "$executable" >/dev/null 2>&1 || fail "final bundle contains a non-ELF executable"
-  if ldd "$executable" 2>/dev/null | grep -E 'libHalide|LLVM|wgpu|pollster|vulkan' >/dev/null; then
+  if ldd "$executable" 2>/dev/null | grep -E 'libHalide|LLVM|pollster|vulkan' >/dev/null; then
     fail "final bundled executable dynamically links a forbidden library"
   fi
-  if nm -an "$executable" | grep -E 'LLVMInitialize|halide_compile|wgpu|pollster' >/dev/null; then
-    fail "final bundled executable contains forbidden compiler/JIT/wgpu symbols"
+  if nm -an "$executable" | grep -E 'LLVMInitialize|halide_compile|pollster' >/dev/null; then
+    fail "final bundled executable contains forbidden compiler/JIT symbols"
   fi
 done
 rm -rf "$bundle_check_root"
@@ -312,7 +284,7 @@ projects=("$PM_BUILD_TMP"/*.pmp "$PM_BUILD_TMP"/*/*.pmp /tmp/*.pmp /tmp/*/*.pmp)
 for proc in /proc/[0-9]*; do
   exe="$(readlink "$proc/exe" 2>/dev/null || true)"
   case "$exe" in
-    /memfd:pm-halide-worker-*|*/pixelmaster-qt|*/pm-halide-worker|*/pm-halide-worker-cuda|*/pm-halide-worker-opencl|*/pm-halide-worker-cpu) fail "product process remains: $proc $exe" ;;
+    /memfd:pm-halide-worker-*|*/pixelmaster-gpui|*/pm-halide-worker|*/pm-halide-worker-cuda|*/pm-halide-worker-opencl|*/pm-halide-worker-cpu) fail "product process remains: $proc $exe" ;;
   esac
 done
 

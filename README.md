@@ -1,6 +1,6 @@
 # PixelMaster
 
-原生 Qt6 Widgets 桌面端 AI 人像精修软件，使用 Rust + Halide 21 AOT workers 作为确定性像素引擎。
+Rust 原生桌面端 AI 人像精修软件：gpui-kit (gpui-component) UI + Halide 21 AOT workers 确定性像素引擎。Qt6 UI 已于 gpui 全量迁移后退役（见 `docs/plans/2026-08-13-gpui-full-migration-plan.md`，历史版本可从 git 检出）。
 
 ## 文档导航
 
@@ -18,6 +18,7 @@
 | `docs/10-HSL色相核对与导出验证.md` | HSL 与 darktable 数学语义核对、修复和全分辨率导出证据 |
 | `docs/11-Qt原生AI与局部调整验证.md` | Qt 原生 AI、局部/人像/重塑 sidecar 与导出验证 |
 | `docs/12-Qt工程缩放与RAW-D65修复验证.md` | 工程首页、滚轮缩放、清晰度核查与 RAW 白点色度域修复 |
+| `docs/13-gpui迁移验证报告.md` | gpui 全量迁移：功能测试矩阵、性能基准、评审修复记录、回归入口 |
 | `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
 | `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |
 | `design/` | UI 设计系统 + 高保真设计稿（打开 `design/index.html`） |
@@ -25,22 +26,22 @@
 ## 开发
 
 ```bash
-# 首次使用前准备 build/backend-workers-v24 中的 CUDA worker。
-./scripts/build-qt.sh
-./build/qt-build/pixelmaster-qt
+# gpui release 构建并打包二进制、Halide workers 和现有模型清单
+./scripts/build-gpui.sh
 
-# Native Debian package (Qt app + engine + CUDA/OpenCL/CPU workers)
-./scripts/build-qt-package.sh
+# 直接运行开发版（工作目录为 gpui，首个参数可传 RAW）
+cd gpui
+PM_HALIDE_WORKER=../build/backend-workers-v24/pm-halide-worker-cuda \
+cargo run -- ../example-arw/DSC08947.ARW
 
-# 传入 RAW 可直接启动并打开；--grab 用于无显示器冒烟。
-QT_QPA_PLATFORM=offscreen \
-  ./build/qt-build/pixelmaster-qt \
-  example-arw/DSC08947.ARW --grab build/runtime/qt-frame.png
+# 无显示器冒烟：渲染 settle 帧后写 PNG 退出
+xvfb-run -a ./gpui/target/debug/pixelmaster-gpui \
+  example-arw/DSC08947.ARW --grab build/runtime/gpui-frame.png
 ```
 
-`build-qt.sh` 复用 Cargo 增量缓存、CMake/Ninja 缓存和已签发的 worker。修改 Qt
-只重编受影响的 C++ 对象；修改 Rust 只重编受影响的 crate。CPU/OpenCL/CUDA
-AOT 生成是 release qualification，不属于每次 UI 迭代。
+`build-gpui.sh` 优先复用 `build/backend-workers-v24/` 中已有的 CUDA/OpenCL/CPU worker；
+全部缺失时，只有设置 `PM_HALIDE_ROOT` 才会调用 `build-halide-backend-workers.sh` 重建。
+CPU/OpenCL/CUDA AOT 生成是 release qualification，不属于每次 UI 迭代。
 
 滑块只更新运行时固定 256-float 参数块，不重新编译。修改 Halide generator/schedule
 后重跑对应 AOT worker；三后端仍由 `scripts/build-halide-backend-workers.sh`
@@ -59,8 +60,8 @@ cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin hali
 
 ## 系统依赖（Linux）
 
-`libraw`、`clang`（bindgen）、`Qt6 Widgets`、`cmake`、`ninja`。不再依赖
-WebKit、Tauri、React、Vite 或 wgpu 前端。CUDA backend 需要 NVIDIA driver；
+`libraw`、`clang`（bindgen）、Vulkan/wayland 开发包（gpui）、`xvfb`（无显示器冒烟）。不再依赖
+Qt6、cmake、ninja、WebKit、Tauri、React、Vite 或 wgpu 前端。CUDA backend 需要 NVIDIA driver；
 OpenCL backend 需要厂商 ICD；CPU fallback 不需要 GPU runtime。
 
 Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验证步骤见 `docs/09-换机交接与后续开发指南.md`。
@@ -72,14 +73,17 @@ Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验
 3. 像素永不走JSON IPC：参数走JSON，帧和sidecar走sealed二进制映射
 4. RAW解码保留系统LibRaw；ONNX Runtime保留在明确AI边界
 
-## Qt UI
+## gpui UI
 
-`qt/` 是唯一桌面 UI：`CanvasPanel` 通过 `pm_engine.h` 调用
-`pm_engine_create -> pm_source_open -> pm_engine_load_source -> pm_engine_render`。
-`libpm_ai.so` 在 Qt 后台单线程队列中运行人脸、姿态、面部解析和人物语义
-分析，并将 mask/warp sidecar 上传给同一个 Halide engine。
-Levels、Color Editor、Color Grading 已从 Qt 控件和 Halide 效果图删除；固定
-256-float ABI 中的旧槽位保留为 reserved/default，避免旧工程和协议错位。
+`gpui/` 是唯一桌面 UI（crate `pixelmaster-gpui`，gpui-kit 0.6）：直接以
+path 依赖链接 `pm-engine` 纯 Rust API，C ABI（`pm_engine.h`/cbindgen）已随
+Qt 一起删除。所有引擎调用收束在 `bridge.rs` 的单渲染线程（latest-wins
+合并 + 1536 交互帧 / 4096 settle 终帧两级策略）；状态层为
+ProjectState/EditorState/RenderState 三个 gpui Entity，`AdjustParams`
+是唯一参数事实来源。曲线、直方图、HSL 扇区为 gpui canvas 自绘控件。
+`pm-ai` 分析器（人脸/姿态/语义）在 gpui 版暂未接线（见迁移计划 P4 遗留 TODO）。
+Levels、Color Editor、Color Grading 已从 UI 和 Halide 效果图删除；固定
+256-float 参数块中的旧槽位保留为 reserved/default，避免旧工程和协议错位。
 
 ## M1：图库与工程
 
@@ -92,7 +96,10 @@ Levels、Color Editor、Color Grading 已从 Qt 控件和 Halide 效果图删除
 ## 测试
 
 ```bash
-# 三worker、真实Debian、自动选择/fallback、fault和产品smoke
+# 主门禁：引擎测试 + gpui 真实 RAW 冒烟（PM_SMOKE_RAW 指向真实 RAW）
+PM_SMOKE_RAW=example-arw/DSC08947.ARW scripts/verify-release.sh
+
+# 三worker、打包与启动签发链（Qt/deb 段待移植为 gpui bundle，见脚本头注释）
 scripts/verify-halide-release.sh
 
 # 仅在真实AMD GPU机器签发功能门；不包含长会话或性能SLA

@@ -13,3 +13,4 @@ tests/visual-artifacts/
 
 # engine debug artifacts
 src-tauri/build/
+gpui/target/

@@ -22,25 +22,9 @@ pub const PM_LOCAL_ADJUSTMENT_RECORDS: usize = 110;
 pub const PM_LOCAL_ADJUSTMENT_VALUES: usize = 12;
 pub const PM_LOCAL_ADJUSTMENT_HSL_VALUES: usize = 24;
 
-pub const PM_FRAME_SIZE: usize = 32;
-pub const PM_BYTES_SIZE: usize = 16;
-pub const PM_ADJUSTMENTS_SIZE: usize = 16256;
-pub const PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET: usize = 220;
-pub const PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET: usize = 5500;
-pub const PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET: usize = 16060;
-
 const _: () = assert!(LOCAL_ADJUSTMENT_SEMANTICS == pm_render_contract::LOCAL_ADJUSTMENT_SEMANTICS);
 const _: () = assert!(LOCAL_ADJUSTMENT_RECORDS == pm_render_contract::LOCAL_ADJUSTMENT_RECORDS);
 const _: () = assert!(PM_LOCAL_ADJUSTMENT_VALUES == LOCAL_ADJUSTMENT_VALUES);
-const _: () = assert!(PM_FRAME_SIZE == std::mem::size_of::<capi::PmFrame>());
-const _: () = assert!(PM_BYTES_SIZE == std::mem::size_of::<capi::PmBytes>());
-const _: () = assert!(PM_ADJUSTMENTS_SIZE == std::mem::size_of::<capi::PmAdjustments>());
-const _: () = assert!(PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET
-    == std::mem::offset_of!(capi::PmAdjustments, lt_adjustment_bank));
-const _: () = assert!(PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET
-    == std::mem::offset_of!(capi::PmAdjustments, lt_hsl_bank));
-const _: () = assert!(PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET
-    == std::mem::offset_of!(capi::PmAdjustments, lt_curve_active));
 
 mod serde_local_adjustment_bank {
     use super::{LOCAL_ADJUSTMENT_BANK_LEN, LOCAL_ADJUSTMENT_SEMANTICS, LOCAL_ADJUSTMENT_VALUES};
@@ -178,7 +162,6 @@ mod serde_local_curve_active {
 }
 
 pub mod backend_selection;
-pub mod capi;
 pub mod decode;
 pub mod halide_client;
 pub mod halide_engine;

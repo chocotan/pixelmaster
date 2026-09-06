@@ -11,7 +11,6 @@ pub mod inpaint;
 pub mod landmark;
 pub mod matting;
 pub mod model_manifest;
-pub mod native_capi;
 pub mod parser;
 pub mod pose;
 pub mod reconcile;
