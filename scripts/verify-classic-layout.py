@@ -21,6 +21,8 @@ for i in range(60):
 project=HOME/'PixelMaster/Project-001.pmp'
 env=dict(os.environ,HOME=str(HOME))
 for key in ['PM_HALIDE_WORKER','ORT_DYLIB_PATH','PM_MODELS']:env.pop(key,None)
+if os.environ.get('PM_CLASSIC_NO_AI'):
+    env['ORT_DYLIB_PATH']=str(HOME/'disabled-for-ui-contract.so')
 if os.environ.get('PM_CLASSIC_WORKER'):
     env['PM_HALIDE_WORKER']=os.environ['PM_CLASSIC_WORKER']
     sp.run([env['PM_HALIDE_WORKER'],'probe'],env=env,check=True,stdout=sp.DEVNULL)
@@ -93,8 +95,10 @@ try:
     if os.environ.get('PM_CLASSIC_SECTION_CAPTURE'):sys.exit(0)
     baseline=shot('04-curve-open')[120:700,495:872].astype(float)
     click(1284,476);settled()
-    time.sleep(.4);move(1284,476);cmd('xdotool','mousedown',1)
-    for i in range(1,11):move(1284+i*3,476-i*4);time.sleep(.02)
+    time.sleep(.4);move(1284,476);before_drag_frames=log().count('frame edge=');cmd('xdotool','mousedown',1)
+    for i in range(1,11):move(1284+i*3,476-i*4);time.sleep(.08)
+    wait(lambda:log().count('frame edge=')>before_drag_frames,'sharp frame while mouse remains down')
+    assert set(re.findall(r'frame edge=(\d+)',log()))=={'4096'}, 'interaction displayed a lower-resolution draft'
     cmd('xdotool','mouseup',1);settled()
     wait(lambda:len(json.loads(project.read_text())['photos'][0]['params']['curves'][0])==3,'curve saved')
     points=json.loads(project.read_text())['photos'][0]['params']['curves'][0]
@@ -121,7 +125,7 @@ try:
     record('panel-collapse-keeps-parameters')
     click(1390,749);settled()
     click(1284,230);shot('11-portrait')
-    click(1400,390);key('ctrl+a');cmd('xdotool','type','40');key('Return');settled()
+    click(1400,480 if os.environ.get('PM_CLASSIC_NO_AI') else 390);key('ctrl+a');cmd('xdotool','type','40');key('Return');settled()
     shot('12-portrait-edited')
     if os.environ.get('PM_CLASSIC_PORTRAIT_CAPTURE'):sys.exit(0)
     wait(lambda:json.loads(project.read_text())['photos'][0]['params']['skinSmooth']==40,'portrait value')

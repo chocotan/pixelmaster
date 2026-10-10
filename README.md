@@ -78,7 +78,7 @@ Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验
 `gpui/` 是唯一桌面 UI（crate `pixelmaster-gpui`，gpui-kit 0.6）：直接以
 path 依赖链接 `pm-engine` 纯 Rust API，C ABI（`pm_engine.h`/cbindgen）已随
 Qt 一起删除。所有引擎调用收束在 `bridge.rs` 的单渲染线程（latest-wins
-合并 + 1536 交互帧 / 4096 settle 终帧两级策略）；状态层为
+合并 + 统一 4096 清晰预览策略，拖动时不切换低清帧）；状态层为
 ProjectState/EditorState/RenderState 三个 gpui Entity，`AdjustParams`
 是唯一参数事实来源。曲线、直方图、HSL 扇区为 gpui canvas 自绘控件。
 `pm-ai` 分析器（人脸/姿态/语义）在 gpui 版暂未接线（见迁移计划 P4 遗留 TODO）。

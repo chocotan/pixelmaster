@@ -29,7 +29,7 @@ pub struct CanvasView {
     pan_y: f32,
     last_pointer: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     comparing: bool,
-    hires_sent: Option<(bool, [u32; 4])>,
+    hires_sent: Option<(bool, [u32; 4], Option<std::time::Instant>)>,
     poll_started: bool,
     viewport_size: Size<Pixels>,
     viewport_origin: gpui_kit::Point<Pixels>,
@@ -276,6 +276,7 @@ impl CanvasView {
         } else {
             state.hires.is_some()
         };
+        let frame_stamp = if identity { None } else { state.frame_at };
         // 参数刚变过（交互渲染还在落）时先不发：避免每次新帧都作废
         // 刚到的高清块，形成“永远在等高清”的循环。
         let settling = state
@@ -303,9 +304,9 @@ impl CanvasView {
         let Some(rect) = rect else {
             return;
         };
-        // 已有同区域块才跳过；新帧清掉旧块后（have=false），即使矩形
-        // 未变也要重发，否则放大视图会一直停留在拉伸预览上。
-        if have && self.hires_sent == Some((identity, rect)) {
+        // Keep the old sharp window visible, but refresh it after every edited
+        // base frame even when its coordinates have not changed.
+        if have && self.hires_sent == Some((identity, rect, frame_stamp)) {
             return;
         }
         let params = if identity {
@@ -318,7 +319,7 @@ impl CanvasView {
             .request_hires_region(rect[0], rect[1], rect[2], rect[3], params, identity)
             .is_ok()
         {
-            self.hires_sent = Some((identity, rect));
+            self.hires_sent = Some((identity, rect, frame_stamp));
         }
     }
 
@@ -537,8 +538,10 @@ impl Render for CanvasView {
                         }
                     } else {
                         paint(frame, None);
-                        if let Some(hires) = hires {
-                            paint(hires, Some(hires_rect));
+                        if scale > 1.05 {
+                            if let Some(hires) = hires {
+                                paint(hires, Some(hires_rect));
+                            }
                         }
                     }
                     if let Some(mask_overlay) = mask_overlay {

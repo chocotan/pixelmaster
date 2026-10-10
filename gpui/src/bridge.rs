@@ -7,7 +7,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
@@ -17,6 +17,8 @@ use pm_ai::analyzer::{NativePhotoAnalyzer, PhotoAnalysis};
 use pm_engine::{encode_jpeg_turbo, AdjustParams, ProductHalideEngine, SourceRgbStatisticsRegion};
 
 use crate::{project::CurveBank, state::ExportState};
+
+const SHARP_PREVIEW_EDGE: u32 = 4096;
 
 pub enum Cmd {
     ClearSource {
@@ -393,6 +395,9 @@ impl RenderBridge {
         eprintln!("[pixelmaster] render request id={id}");
         let mut latest = self.latest.lock().expect("latest render lock");
         let command_stage = self.command_stage.load(Ordering::Relaxed);
+        // Interaction and final frames share one resolution. A small hint must
+        // never replace an already sharp picture with an upscaled draft.
+        let edge = width.max(height).max(SHARP_PREVIEW_EDGE);
         let wake = latest
             .as_ref()
             .is_none_or(|request| request.command_stage != command_stage);
@@ -400,8 +405,8 @@ impl RenderBridge {
             id,
             command_stage,
             params: Arc::new(params),
-            width: width.max(1),
-            height: height.max(1),
+            width: edge,
+            height: edge,
             epoch: self.epoch.load(Ordering::Acquire),
         });
         if wake {
@@ -481,6 +486,12 @@ impl RenderBridge {
                                 if let Some(previous) = state.source_frame.take() {
                                     cx.drop_image(previous, None);
                                 }
+                                for previous in [state.hires.take(), state.hires_source.take()]
+                                    .into_iter()
+                                    .flatten()
+                                {
+                                    cx.drop_image(previous, None);
+                                }
                                 *state = crate::state::RenderState::default();
                                 cx.notify();
                             });
@@ -501,6 +512,12 @@ impl RenderBridge {
                                     cx.drop_image(previous, None);
                                 }
                                 if let Some(previous) = state.source_frame.take() {
+                                    cx.drop_image(previous, None);
+                                }
+                                for previous in [state.hires.take(), state.hires_source.take()]
+                                    .into_iter()
+                                    .flatten()
+                                {
                                     cx.drop_image(previous, None);
                                 }
                                 state.frame_size = (0, 0);
@@ -604,9 +621,8 @@ impl RenderBridge {
                                 state.last_gpu_ms = Some(gpu_ms);
                                 state.engine_status = crate::state::EngineStatus::Ready;
                                 state.frame_at = Some(std::time::Instant::now());
-                                if let Some(previous) = state.hires.take() {
-                                    cx.drop_image(previous, None);
-                                }
+                                // Keep the existing native-resolution window while
+                                // its replacement renders; never flash the softer base.
                                 // 只在完全没有原图层时取一次；尺寸变化的 identity
                                 // 预览由画布按需（按住对比）取，避免每次 settle
                                 // 后白白多渲一张 4096。
@@ -971,123 +987,6 @@ fn render_loop(
                 if let Some(request) = pending {
                     last_request = Some(request.clone());
                     render_one(&engine, &event_tx, &epoch, request);
-                }
-                if last_request.is_none() {
-                    continue;
-                }
-                {
-                    let mut settle_at = Instant::now() + Duration::from_millis(300);
-                    loop {
-                        match command_rx
-                            .recv_timeout(settle_at.saturating_duration_since(Instant::now()))
-                        {
-                            Ok(Cmd::Render(command_stage)) => {
-                                let next = take_render_request(
-                                    &latest,
-                                    engine.as_ref().map_or(0, |engine| engine.source_epoch),
-                                    command_stage,
-                                );
-                                if let Some(next) = next {
-                                    last_request = Some(next.clone());
-                                    render_one(&engine, &event_tx, &epoch, next);
-                                    settle_at = Instant::now() + Duration::from_millis(300);
-                                }
-                            }
-                            Ok(other) => {
-                                let ends_wait = matches!(
-                                    &other,
-                                    Cmd::LoadSource { .. }
-                                        | Cmd::ClearSource { .. }
-                                        | Cmd::Export { .. }
-                                );
-                                process_non_render(
-                                    other,
-                                    &mut engine,
-                                    &event_tx,
-                                    &latest,
-                                    &epoch,
-                                    &mut last_loaded,
-                                    &mut last_request,
-                                    &mut last_analysis,
-                                    &analysis_tx,
-                                    &mut export_viewed,
-                                );
-                                // Source/zoom views and analysis notifications must not
-                                // cancel the final frame or restart its idle deadline.
-                                if ends_wait {
-                                    break;
-                                }
-                            }
-                            Err(mpsc::RecvTimeoutError::Timeout) => {
-                                // settle 渲染期间排队的非渲染命令（放大高清裁块、
-                                // 原图层）先处理完：放大视图等的是它们，不是 4096。
-                                let mut drained = 0;
-                                while drained < 4 {
-                                    match command_rx.try_recv() {
-                                        Ok(Cmd::Render(command_stage)) => {
-                                            let next = take_render_request(
-                                                &latest,
-                                                engine
-                                                    .as_ref()
-                                                    .map_or(0, |engine| engine.source_epoch),
-                                                command_stage,
-                                            );
-                                            if let Some(next) = next {
-                                                last_request = Some(next.clone());
-                                                render_one(&engine, &event_tx, &epoch, next);
-                                            }
-                                        }
-                                        Ok(other) => {
-                                            process_non_render(
-                                                other,
-                                                &mut engine,
-                                                &event_tx,
-                                                &latest,
-                                                &epoch,
-                                                &mut last_loaded,
-                                                &mut last_request,
-                                                &mut last_analysis,
-                                                &analysis_tx,
-                                                &mut export_viewed,
-                                            );
-                                            drained += 1;
-                                        }
-                                        Err(mpsc::TryRecvError::Empty) => break,
-                                        Err(mpsc::TryRecvError::Disconnected) => return,
-                                    }
-                                }
-                                let stage = last_request
-                                    .as_ref()
-                                    .map_or(command_stage, |r| r.command_stage);
-                                if latest
-                                    .lock()
-                                    .expect("latest render lock")
-                                    .as_ref()
-                                    .is_some_and(|r| r.command_stage != stage)
-                                {
-                                    continue; // its FIFO sidecar barrier / wakeup must run first
-                                }
-                                let mut settle = take_render_request(
-                                    &latest,
-                                    engine.as_ref().map_or(0, |engine| engine.source_epoch),
-                                    stage,
-                                )
-                                .or_else(|| last_request.clone());
-                                if let Some(request) = settle.as_mut() {
-                                    let scale = 4096.0 / request.width.max(request.height) as f32;
-                                    request.width =
-                                        ((request.width as f32) * scale).round().max(1.0) as u32;
-                                    request.height =
-                                        ((request.height as f32) * scale).round().max(1.0) as u32;
-                                    if request.epoch == epoch.load(Ordering::Acquire) {
-                                        render_one(&engine, &event_tx, &epoch, request.clone());
-                                    }
-                                }
-                                break;
-                            }
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        }
-                    }
                 }
             }
         }
@@ -2288,6 +2187,7 @@ mod tests {
         assert!(super::take_render_request(&bridge.latest, 1, 0).is_none());
         let request = super::take_render_request(&bridge.latest, 2, 0).unwrap();
         assert_eq!(request.id, 100);
+        assert_eq!((request.width, request.height), (4096, 4096));
         assert_eq!(request.params.exposure, 0.99);
         bridge
             .submit_render(AdjustParams::default(), 1536, 1024)
