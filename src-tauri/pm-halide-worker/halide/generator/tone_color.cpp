@@ -267,17 +267,50 @@ public:
             abs(sampled(x, y, 2) - blemish_reference(x, y, 2))));
     Func blemish_interior{"u6_blemish_interior"};
     blemish_interior(x, y) = portrait::interior_coverage(skin_coverage, x, y);
+    Func skin_ring_base_luma{"u6_skin_ring_base_luma"};
+    skin_ring_base_luma(x, y) =
+        portrait::ring_average_luma(sampled_luma, x, y);
     Func portrait_adjusted{"u6_portrait_adjusted"};
     portrait_adjusted(x, y, c) = portrait::adjusted_channel(
         dehazed(x, y, c), sampled(x, y, c), blemish_reference(x, y, c),
-        sampled_luma(x, y), guide_base_luma, neighborhood_difference(x, y),
+        sampled_luma(x, y), skin_ring_base_luma(x, y),
+        neighborhood_difference(x, y),
         blemish_interior(x, y), blemish_difference(x, y), 0.0f,
-        p(kSkinSmooth), p(kSkinGlow));
+        p(kSkinSmooth),
+        p(kKeepTexture),
+        p(kSkinGlow));
+
+    auto strength = [&](int index) { return clamp(p(index) / 100.0f, 0.0f, 1.0f); };
+    Expr face_coverage = skin_coverage(x, y);
+    Expr body_coverage = face_mask_sample(2);
+    Expr all_skin = max(face_coverage, body_coverage);
+    Expr reference_luma = detail::luma(blemish_reference, x, y);
+    Expr source_luma = sampled_luma(x, y);
+    Expr uniform_amount = clamp(face_coverage * strength(kFaceSkinUniform) +
+                                   body_coverage * strength(kBodySkinUniform), 0.0f, 1.0f);
+    Expr chroma_delta = (blemish_reference(x, y, c) - reference_luma) -
+                       (sampled(x, y, c) - source_luma);
+    Expr texture_delta = clamp(source_luma - fine_luma(x, y), -0.04f, 0.04f) *
+                         clamp(p(kSkinTexture) / 100.0f, -1.0f, 1.0f) * face_coverage;
+    Expr oil_delta = (max(source_luma - guide_base_luma, 0.0f) * 0.8f +
+                      smooth_unit((source_luma - 0.55f) / 0.35f) * 0.10f) *
+                     face_coverage * strength(kDeoil);
+    Expr eye_shadow_delta = face_mask_sample(3) * face_mask_sample(0) * strength(kDarkCircle) *
+                            (max(guide_base_luma - source_luma, 0.0f) * 0.8f + 0.025f);
+    Expr skin_value = portrait_adjusted(x, y, c) +
+                      clamp(chroma_delta, -0.08f, 0.08f) * uniform_amount * 0.8f +
+                      texture_delta - oil_delta + eye_shadow_delta;
+    skin_value += all_skin * strength(kSkinWhiten) * max(1.0f - skin_value, 0.0f) * 0.12f;
+    skin_value *= pow(2.0f, face_coverage * strength(kFaceBright) * 0.4f);
+    skin_value += face_coverage * strength(kSkinRuddy) * min(source_luma, 0.6f) *
+                  select(c == 0, 0.06f, -0.02f);
+    Func skin_adjusted{"u14_skin_adjusted"};
+    skin_adjusted(x, y, c) = max(finite_or_zero(skin_value), 0.0f);
 
     Expr exposure_gain = pow(2.0f, clamp(p(kExposure), -5.0f, 5.0f));
-    Expr exposed_red = max(portrait_adjusted(x, y, 0), 0.0f) * exposure_gain;
-    Expr exposed_green = max(portrait_adjusted(x, y, 1), 0.0f) * exposure_gain;
-    Expr exposed_blue = max(portrait_adjusted(x, y, 2), 0.0f) * exposure_gain;
+    Expr exposed_red = max(skin_adjusted(x, y, 0), 0.0f) * exposure_gain;
+    Expr exposed_green = max(skin_adjusted(x, y, 1), 0.0f) * exposure_gain;
+    Expr exposed_blue = max(skin_adjusted(x, y, 2), 0.0f) * exposure_gain;
     Func white_balanced{"u8_white_balanced"};
     white_balanced(x, y, c) =
         white_balance_channel(exposed_red, exposed_green, exposed_blue, c,
@@ -407,6 +440,27 @@ public:
     auto local_ai_sample = [&](Expr channel) {
       return sample_u8(bounded_local_masks, local_mask_x, local_mask_y, channel);
     };
+    auto semantic_union = [&](int semantic) {
+      return max(local_ai_sample(semantic),
+                 max(local_ai_sample(17 + semantic),
+                     max(local_ai_sample(34 + semantic), local_ai_sample(51 + semantic))));
+    };
+    Expr selected_features = face_mask_sample(1);
+    Expr teeth = semantic_union(9) * selected_features;
+    Expr eyes = semantic_union(7) * selected_features;
+    Expr eye_white = semantic_union(15) * (1.0f - semantic_union(16)) * selected_features;
+    Expr display_luminance = detail::luma(display_rgb, x, y);
+    Expr tooth_amount = teeth * strength(kTeethWhite);
+    Expr beauty_value = lerp(display_rgb(x, y, c), display_luminance, tooth_amount * 0.65f);
+    beauty_value += (1.0f - beauty_value) * tooth_amount * 0.18f;
+    beauty_value += (1.0f - beauty_value) * eyes * strength(kEyeBright) *
+                    sqrt(max(display_luminance, 0.0f)) * 0.16f;
+    Expr red_excess = max(display_rgb(x, y, 0) -
+                          (display_rgb(x, y, 1) + display_rgb(x, y, 2)) * 0.5f, 0.0f);
+    beauty_value += eye_white * strength(kEyeRed) * red_excess * select(c == 0, -0.8f, 0.2f);
+    Func beauty_display_rgb{"u14_beauty_display_rgb"};
+    beauty_display_rgb(x, y, c) = clamp(finite_or_zero(beauty_value), 0.0f, 1.0f);
+
     Expr custom_mask_x = (full_x + 0.5f) * cast<float>(custom_masks.dim(0).extent()) /
                              cast<float>(source_full_width) - 0.5f;
     Expr custom_mask_y = (full_y + 0.5f) * cast<float>(custom_masks.dim(1).extent()) /
@@ -495,23 +549,23 @@ public:
     coverage = select(mask == 2 && raw_semantic != 0, 0.0f, clamp(coverage, 0.0f, 1.0f));
     Expr active = valid_ai || valid_background || valid_custom;
     coverage = select(active, coverage, 0.0f);
-    Expr r0 = local_curve_sample(display_rgb(x, y, 0), record, 0);
-    Expr g0 = local_curve_sample(display_rgb(x, y, 1), record, 0);
-    Expr b0 = local_curve_sample(display_rgb(x, y, 2), record, 0);
+    Expr r0 = local_curve_sample(beauty_display_rgb(x, y, 0), record, 0);
+    Expr g0 = local_curve_sample(beauty_display_rgb(x, y, 1), record, 0);
+    Expr b0 = local_curve_sample(beauty_display_rgb(x, y, 2), record, 0);
     Expr r = local_curve_sample(r0, record, 1);
     Expr g = local_curve_sample(g0, record, 2);
     Expr b = local_curve_sample(b0, record, 3);
     local_weight(x, y) += coverage;
-    local_sum_r(x, y) += coverage * (local_hsl_channel(r, g, b, record, 0) - display_rgb(x, y, 0));
-    local_sum_g(x, y) += coverage * (local_hsl_channel(r, g, b, record, 1) - display_rgb(x, y, 1));
-    local_sum_b(x, y) += coverage * (local_hsl_channel(r, g, b, record, 2) - display_rgb(x, y, 2));
+    local_sum_r(x, y) += coverage * (local_hsl_channel(r, g, b, record, 0) - beauty_display_rgb(x, y, 0));
+    local_sum_g(x, y) += coverage * (local_hsl_channel(r, g, b, record, 1) - beauty_display_rgb(x, y, 1));
+    local_sum_b(x, y) += coverage * (local_hsl_channel(r, g, b, record, 2) - beauty_display_rgb(x, y, 2));
     Expr local_denominator = max(1.0f, local_weight(x, y));
     Func local_display_rgb{"u8_local_display_rgb"};
     local_display_rgb(x, y, c) = select(c == 0,
-        clamp(display_rgb(x, y, 0) + local_sum_r(x, y) / local_denominator, 0.0f, 1.0f),
+        clamp(beauty_display_rgb(x, y, 0) + local_sum_r(x, y) / local_denominator, 0.0f, 1.0f),
         c == 1,
-        clamp(display_rgb(x, y, 1) + local_sum_g(x, y) / local_denominator, 0.0f, 1.0f),
-        clamp(display_rgb(x, y, 2) + local_sum_b(x, y) / local_denominator, 0.0f, 1.0f));
+        clamp(beauty_display_rgb(x, y, 1) + local_sum_g(x, y) / local_denominator, 0.0f, 1.0f),
+        clamp(beauty_display_rgb(x, y, 2) + local_sum_b(x, y) / local_denominator, 0.0f, 1.0f));
 
 
     // Tone-curve sidecar: 1D float LUT, sample-major channel-minor
@@ -534,158 +588,34 @@ public:
                      0.0f, 1.0f),
                local_display_rgb(x, y, c));
 
-    // The HSL selector (hue/saturation used for band weights) is computed
-    // from a 3x3-gaussian-blurred copy. Preview renders alias full-res sensor
-    // noise into per-pixel hue/saturation estimates, and a plain cross blur
-    // cannot suppress Nyquist-rate noise; the gaussian cuts it ~3x before it
-    // can flicker the band weights or the chroma gate. Reconstruction still
-    // uses the pixel's own components below, so no sharpness is lost.
-    Func curved_soft{"u5_curved_soft"};
-    curved_soft(x, y, c) =
-        (curved(x, y, c) * 4.0f +
-         (curved(x - 1, y, c) + curved(x + 1, y, c) + curved(x, y - 1, c) +
-          curved(x, y + 1, c)) *
-             2.0f +
-         curved(x - 1, y - 1, c) + curved(x + 1, y - 1, c) +
-         curved(x - 1, y + 1, c) + curved(x + 1, y + 1, c)) /
-        16.0f;
-    Expr selector_max =
-        max(curved_soft(x, y, 0),
-            max(curved_soft(x, y, 1), curved_soft(x, y, 2)));
-    Expr selector_min =
-        min(curved_soft(x, y, 0),
-            min(curved_soft(x, y, 1), curved_soft(x, y, 2)));
-    Expr selector_chroma = selector_max - selector_min;
-    Expr selector_saturation =
-        select(selector_chroma <= 1e-6f, 0.0f,
-               selector_chroma /
-                   max(1.0f -
-                           abs((selector_max + selector_min) - 1.0f),
-                       1e-6f));
-    Expr selector_hue_numerator = select(
-        selector_chroma <= 1e-6f, 0.0f, selector_max == curved_soft(x, y, 0),
-        (curved_soft(x, y, 1) - curved_soft(x, y, 2)) / selector_chroma,
-        selector_max == curved_soft(x, y, 1),
-        2.0f + (curved_soft(x, y, 2) - curved_soft(x, y, 0)) / selector_chroma,
-        4.0f + (curved_soft(x, y, 0) - curved_soft(x, y, 1)) / selector_chroma);
-    Expr selector_hue = wrap_unit(selector_hue_numerator / 6.0f);
-
-    Expr curved_max =
-        max(curved(x, y, 0), max(curved(x, y, 1), curved(x, y, 2)));
-    Expr curved_min =
-        min(curved(x, y, 0), min(curved(x, y, 1), curved(x, y, 2)));
-    Expr curved_chroma = curved_max - curved_min;
-    Expr curved_lightness = (curved_max + curved_min) * 0.5f;
-    Expr curved_saturation = select(
-        curved_chroma <= 1e-6f, 0.0f,
-        curved_chroma / max(1.0f - abs(curved_lightness * 2.0f - 1.0f), 1e-6f));
-    // Standard HSL hue must be the exact inverse of hsl_to_rgb_channel.
-    // The previous opponent-plane atan2 angle agrees at primaries and sector
-    // centers but shifts arbitrary colors even when every HSL control is zero.
-    Expr hue_numerator = select(
-        curved_chroma <= 1e-6f, 0.0f, curved_max == curved(x, y, 0),
-        (curved(x, y, 1) - curved(x, y, 2)) / curved_chroma,
-        curved_max == curved(x, y, 1),
-        2.0f + (curved(x, y, 2) - curved(x, y, 0)) / curved_chroma,
-        4.0f + (curved(x, y, 0) - curved(x, y, 1)) / curved_chroma);
-    Expr curved_hue = wrap_unit(hue_numerator / 6.0f);
-    Expr hsl_hue_shift = 0.0f;
-    Expr hsl_saturation = 1.0f;
-    Expr hsl_lightness = 0.0f;
-    constexpr float hsl_sector_centers_degrees[8] = {
-        0.0f, 30.0f, 60.0f, 120.0f, 180.0f, 240.0f, 275.0f, 320.0f};
-    // Per-sector falloff: each sector's influence reaches zero exactly at
-    // its adjacent sector CENTERS (asymmetric spans toward the left/right
-    // neighbor). This yields a partition of unity - the summed weight is 1.0
-    // at every hue - so no hue is unserved and neighbor bands hand off
-    // continuously at each center. The fixed +/-45 degree radius used before
-    // both under-served mid-gap hues (90/150/210/300 degrees fell to ~0.15
-    // total) and let the red (0) sector cover brown hair (~20 degrees), since
-    // red and orange centers are only 30 degrees apart. Darktable colorzones
-    // bands tile the hue circle; these spans are independently derived from
-    // the actual center spacing. Minimum absolute span 16 degrees guards the
-    // tightest gaps.
-    constexpr float hsl_sector_left_spans_degrees[8] = {
-        40.0f, 30.0f, 30.0f, 60.0f, 60.0f, 60.0f, 35.0f, 45.0f};
-    constexpr float hsl_sector_right_spans_degrees[8] = {
-        30.0f, 30.0f, 60.0f, 60.0f, 60.0f, 35.0f, 45.0f, 40.0f};
-    for (int sector = 0; sector < 8; ++sector) {
-      Expr center = hsl_sector_centers_degrees[sector] / 360.0f;
-      Expr left_span = hsl_sector_left_spans_degrees[sector] / 360.0f;
-      Expr right_span = hsl_sector_right_spans_degrees[sector] / 360.0f;
-      Expr distance = abs(selector_hue - center);
-      distance = min(distance, 1.0f - distance);
-      Expr signed_distance = select(selector_hue - center > 0.5f,
-                                    distance - 1.0f,
-                                    select(selector_hue - center < -0.5f,
-                                           distance + 1.0f,
-                                           selector_hue - center));
-      Expr span = select(signed_distance < 0.0f, left_span, right_span);
-      Expr weight = clamp(1.0f - distance / span, 0.0f, 1.0f);
-      weight = weight * weight * (3.0f - 2.0f * weight);
-      hsl_hue_shift += weight *
-                       clamp(p(kHslBase + sector * 3), -100.0f, 100.0f) *
-                       0.35f / 360.0f;
-      hsl_saturation += weight *
-                        clamp(p(kHslBase + sector * 3 + 1), -100.0f, 100.0f) /
-                        100.0f;
-      hsl_lightness += weight *
-                       clamp(p(kHslBase + sector * 3 + 2), -100.0f, 100.0f) /
-                       100.0f * 0.35f;
-    }
-    // Fade hue and lightness selection to neutral for low-chroma pixels.
-    // Otherwise an undefined gray hue (represented as zero) makes the red
-    // sector change neutral grays. Saturation needs no gate because S=0 is
-    // already invariant under multiplication.
-    // Wide transition: the gate multiplies the lightness delta, so any
-    // residual selector noise in the knee becomes luminance noise directly.
-    Expr hsl_chroma_gate = smooth_unit((selector_saturation - 0.03f) / 0.12f);
-    hsl_hue_shift *= hsl_chroma_gate;
-    hsl_lightness *= hsl_chroma_gate;
-    Func hsl_controls{"u5_hsl_controls"};
-    hsl_controls(x, y, c) = select(c == 0, hsl_hue_shift, c == 1,
-                                   max(hsl_saturation, 0.0f), hsl_lightness);
-    Expr adjusted_hsl_hue = wrap_unit(curved_hue + hsl_controls(x, y, 0));
-    Expr adjusted_hsl_saturation =
-        clamp(curved_saturation * hsl_controls(x, y, 1), 0.0f, 1.0f);
-    // Lightness is applied as a multiplicative gain shared by all three
-    // channels (an additive HSL-space shift makes each channel's sensitivity
-    // depend on the pixel's noisy hue -> color sand). The gain itself must
-    // also be noise-free: 1 + delta/L differentiates per-pixel luma noise
-    // (skin texture turns to sand), so both the delta and the lightness come
-    // from the blurred selector. At delta=0 the gain is exactly 1.
-    Expr selector_lightness = (selector_max + selector_min) * 0.5f;
-    Expr hsl_lightness_delta =
-        hsl_controls(x, y, 2) *
-        (1.0f - abs(selector_lightness * 2.0f - 1.0f));
-    Func hsl_gain_field{"u5_hsl_gain_field"};
-    hsl_gain_field(x, y) =
-        clamp((selector_lightness + hsl_lightness_delta) /
-                  max(selector_lightness, 1.0f / 65536.0f),
-              0.0f, 4.0f);
-    // Final insurance: smooth the gain field itself. Any selector noise that
-    // survived (aliased preview pixels sit at Nyquist) must not become
-    // per-pixel luminance noise. At zero delta the gain is exactly 1, so the
-    // blur is lossless when no lightness adjustment is active.
-    Func hsl_gain{"u5_hsl_gain"};
-    hsl_gain(x, y) =
-        (hsl_gain_field(x, y) * 4.0f +
-         (hsl_gain_field(x - 1, y) + hsl_gain_field(x + 1, y) +
-          hsl_gain_field(x, y - 1) + hsl_gain_field(x, y + 1)) *
-             2.0f +
-         hsl_gain_field(x - 1, y - 1) + hsl_gain_field(x + 1, y - 1) +
-         hsl_gain_field(x - 1, y + 1) + hsl_gain_field(x + 1, y + 1)) /
-        16.0f;
-    Func hsl_rgb{"u5_hsl_rgb"};
-    hsl_rgb(x, y, c) =
-        clamp(hsl_to_rgb_channel(adjusted_hsl_hue, adjusted_hsl_saturation,
-                                 curved_lightness, c) *
-                  hsl_gain(x, y),
-              0.0f, 1.0f);
-
+    // LightCraft's perceptual color tools, evaluated in linear light. Keep
+    // PixelMaster's existing curve/AI order and 0..100 public controls.
+    auto lab = composition::lightcraft_lab(
+        composition::srgb_to_linear(curved(x, y, 0)),
+        composition::srgb_to_linear(curved(x, y, 1)),
+        composition::srgb_to_linear(curved(x, y, 2)));
+    Func color_lab{"u26_color_lab"};
+    color_lab(x, y, c) = select(c == 0, lab[0], c == 1, lab[1], lab[2]);
+    auto adjusted = composition::lightcraft_color_lab(
+        color_lab(x, y, 0), color_lab(x, y, 1), color_lab(x, y, 2), p);
+    Func adjusted_lab{"u26_adjusted_lab"};
+    adjusted_lab(x, y, c) = select(c == 0, adjusted[0], c == 1, adjusted[1], adjusted[2]);
+    auto color = composition::lightcraft_rgb(
+        adjusted_lab(x, y, 0), adjusted_lab(x, y, 1), adjusted_lab(x, y, 2));
+    Expr color_active = p(kVibrance) != 0.0f || p(kSaturation) != 0.0f ||
+                        p(kSourceRawDefaults) > 0.5f;
+    for (int i = 0; i < 24; ++i) color_active = color_active || p(kHslBase+i) != 0.0f;
     Func final_rgb{"u5_final_rgb"};
-    final_rgb(x, y, c) =
-        composition::finish_color_channel(hsl_rgb, x, y, c, p);
+    Expr linear_color = select(c == 0, color[0], c == 1, color[1], color[2]);
+    Expr neutral_max = max(curved(x,y,0), max(curved(x,y,1), curved(x,y,2)));
+    Expr neutral_min = min(curved(x,y,0), min(curved(x,y,1), curved(x,y,2)));
+    // Preserve the former HSL identity's neutral-axis cleanup, so sub-ulp
+    // white-balance differences do not turn achromatic grain into color noise.
+    Expr identity_color = select(neutral_max-neutral_min <= 1e-6f,
+        (neutral_max+neutral_min)*0.5f, curved(x,y,c));
+    final_rgb(x, y, c) = select(color_active,
+        clamp(linear_to_srgb(max(finite_or_zero(linear_color), 0.0f)), 0.0f, 1.0f),
+        identity_color);
 
     Expr final_luma = final_rgb(x, y, 0) * 0.2126f +
                       final_rgb(x, y, 1) * 0.7152f +
@@ -783,7 +713,10 @@ public:
       blemish_difference.compute_at(frame, xi);
       neighborhood_difference.compute_at(frame, xi);
       blemish_interior.compute_at(frame, xi);
+      skin_ring_base_luma.compute_at(frame, xi);
       portrait_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      skin_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      beauty_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       global_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       local_control_field.compute_at(frame, xi).bound(c, 0, 13);
       local_exposed.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -794,11 +727,8 @@ public:
       local_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       curved.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      curved_soft.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      hsl_gain_field.compute_at(frame, xi);
-      hsl_gain.compute_at(frame, xi);
-      hsl_controls.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      hsl_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      color_lab.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      adjusted_lab.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       final_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       finish_controls.compute_at(frame, xi).bound(c, 0, 2).unroll(c);
       composed_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -822,10 +752,13 @@ public:
       blemish_difference.compute_at(frame, y).vectorize(x, 8);
       neighborhood_difference.compute_at(frame, y).vectorize(x, 8);
       blemish_interior.compute_at(frame, y).vectorize(x, 8);
+      skin_ring_base_luma.compute_at(frame, y).vectorize(x, 8);
       portrait_adjusted.compute_at(frame, y)
           .bound(c, 0, 3)
           .vectorize(x, 8)
           .unroll(c);
+      skin_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      beauty_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       local_control_field.compute_at(frame, y)
           .bound(c, 0, 13)
@@ -842,12 +775,8 @@ public:
       local_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       curved.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      curved_soft.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      hsl_gain_field.compute_at(frame, y).vectorize(x, 8);
-      hsl_gain.compute_at(frame, y).vectorize(x, 8);
-      hsl_controls.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
-          c);
-      hsl_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      color_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      adjusted_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       final_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       finish_controls.compute_at(frame, y)
           .bound(c, 0, 2)

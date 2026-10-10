@@ -403,7 +403,7 @@ fn write_report(
     let max_preview = matrix.iter().map(|(_, p, _)| p.p95_ms).fold(0.0, f64::max);
     let max_final = matrix.iter().map(|(_, _, f)| f.p95_ms).fold(0.0, f64::max);
     report.push_str("## 瓶颈分析与优化\n\n");
-    let _ = writeln!(report, "批量最大平均阶段为 **{stage}**（{stage_ms:.2} ms/张）。decode、load、export/render、JPEG 已独立计时；`gpu_ms` 仅表示 worker render/readback，不包含 host decode/load/JPEG。\n");
+    let _ = writeln!(report, "批量最大平均阶段为 **{stage}**（{stage_ms:.2} ms/张）。decode、load、export/render、JPEG 已独立计时；兼容字段 `gpu_ms` 包含 worker 请求、执行、readback 和映射复制，不能作为纯 GPU 内核耗时，不包含 host decode/load/JPEG。\n");
     if max_preview > PREVIEW_P95_LIMIT_MS {
         report.push_str("1536 交互帧超过建议门槛，优先检查桥接层提交合并、GPU worker 队列等待和每帧 RGBA 拷贝；当前基准不修改像素语义。\n");
     } else {

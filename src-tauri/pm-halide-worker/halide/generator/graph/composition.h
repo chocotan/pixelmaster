@@ -2,6 +2,7 @@
 
 #include "common.h"
 
+#include <array>
 #include <cstdint>
 
 namespace pixelmaster::graph::composition {
@@ -152,33 +153,88 @@ sample_inpaint_patch(const Halide::Func &bounded_atlas,
   return select(valid, value, 0.0f);
 }
 
-template <typename ParameterReader>
-inline Halide::Expr finish_color_channel(const Halide::Func &graded_rgb,
-                                         Halide::Expr x, Halide::Expr y,
-                                         Halide::Expr c,
-                                         const ParameterReader &parameter) {
+// Adapted from LightCraft color/perceptual.rs and pipeline/colorops.rs (MIT),
+// commit b70ae1741e8236757377ca85eecaafb8788a82ab.
+// Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.
+// See docs/third-party/lightcraft-LICENSE-MIT.txt. Matrices compose the upstream
+// Rec.2020 working space with PixelMaster's linear sRGB boundary.
+inline std::array<Halide::Expr, 3> lightcraft_lab(Halide::Expr r,
+                                                Halide::Expr g,
+                                                Halide::Expr b) {
   using namespace Halide;
+  auto cbrt_signed = [](Expr v) {
+    return select(v < 0.0f, -1.0f, 1.0f) * pow(abs(v), 1.0f / 3.0f);
+  };
+  Expr l = cbrt_signed(0.4121764600f*r + 0.5362739563f*g + 0.05144037306f*b);
+  Expr m = cbrt_signed(0.2119092047f*r + 0.6807178855f*g + 0.1073998436f*b);
+  Expr s = cbrt_signed(0.08834481239f*r + 0.2818539739f*g + 0.6302809119f*b);
+  return {0.2104542553f*l + 0.7936177850f*m - 0.004072046839f*s,
+          1.977998495f*l - 2.428592205f*m + 0.4505937099f*s,
+          0.02590403706f*l + 0.7827717662f*m - 0.8086757660f*s};
+}
 
-  Expr final_luma = graded_rgb(x, y, 0) * 0.2126f +
-                    graded_rgb(x, y, 1) * 0.7152f +
-                    graded_rgb(x, y, 2) * 0.0722f;
-  Expr final_chroma =
-      max(graded_rgb(x, y, 0), max(graded_rgb(x, y, 1), graded_rgb(x, y, 2))) -
-      min(graded_rgb(x, y, 0), min(graded_rgb(x, y, 1), graded_rgb(x, y, 2)));
-  Expr saturation =
-      clamp(parameter(pixelmaster::graph::kSaturation) / 100.0f, -1.0f, 1.0f);
-  Expr vibrance =
-      clamp(parameter(pixelmaster::graph::kVibrance) / 100.0f, -1.0f, 1.0f);
-  Expr raw_default_saturation =
-      select(parameter(pixelmaster::graph::kSourceRawDefaults) > 0.5f, 0.88f,
-             1.0f);
-  Expr color_factor =
-      raw_default_saturation *
-      max(0.0f, 1.0f + saturation + vibrance * (1.0f - final_chroma));
-  Expr saturated =
-      select(saturation <= -0.999f, final_luma,
-             final_luma + (graded_rgb(x, y, c) - final_luma) * color_factor);
-  return clamp(pixelmaster::graph::finite_or_zero(saturated), 0.0f, 1.0f);
+inline std::array<Halide::Expr, 3> lightcraft_rgb(Halide::Expr l,
+                                                Halide::Expr a,
+                                                Halide::Expr b) {
+  using namespace Halide;
+  auto cube = [](Expr v) { return v*v*v; };
+  Expr x = cube(l + 0.3963377774f*a + 0.2158037573f*b);
+  Expr y = cube(l - 0.1055613458f*a - 0.06385417283f*b);
+  Expr z = cube(l - 0.08948418498f*a - 1.291485548f*b);
+  return {4.077186584f*x - 3.307622433f*y + 0.2308591902f*z,
+          -1.268576503f*x + 2.609687090f*y - 0.3411557376f*z,
+          -0.004196542781f*x - 0.7033996582f*y + 1.706796050f*z};
+}
+
+inline Halide::Expr lightcraft_wrap(Halide::Expr angle) {
+  using namespace Halide;
+  constexpr float pi = 3.14159265358979323846f;
+  return angle - floor((angle + pi) / (2.0f*pi)) * (2.0f*pi);
+}
+
+template <typename ParameterReader>
+inline std::array<Halide::Expr, 3> lightcraft_color_lab(
+    Halide::Expr l, Halide::Expr a, Halide::Expr b,
+    const ParameterReader &parameter) {
+  using namespace Halide;
+  constexpr float pi = 3.14159265358979323846f;
+  constexpr float hues[8] = {0.5101099610f, 0.9210542440f, 1.916153312f,
+      2.487289429f, -2.883094788f, -1.678377032f, -1.155968547f, -0.2840927839f};
+  Expr chroma = sqrt(a*a + b*b);
+  Expr hue = atan2(b, a);
+  Expr dh = 0.0f, ds = 0.0f, dl = 0.0f;
+  Expr remaining = cast<bool>(true);
+  for (int i = 0; i < 8; ++i) {
+    const int next = (i+1)%8;
+    Expr span = lightcraft_wrap(Expr(hues[next] - hues[i]));
+    span = select(span < 0.0f, span + 2.0f*pi, span);
+    Expr distance = lightcraft_wrap(hue - hues[i]);
+    distance = select(distance < 0.0f, distance + 2.0f*pi, distance);
+    Expr selected = remaining && distance <= span;
+    Expr blend = 0.5f - 0.5f*cos(clamp(distance/span, 0.0f, 1.0f)*pi);
+    auto band = [&](int control) {
+      return lerp(clamp(parameter(kHslBase+i*3+control), -100.0f, 100.0f),
+                  clamp(parameter(kHslBase+next*3+control), -100.0f, 100.0f), blend);
+    };
+    dh += select(selected, band(0)/100.0f*0.5f, 0.0f);
+    ds += select(selected, band(1)/100.0f, 0.0f);
+    dl += select(selected, band(2)/100.0f*0.18f, 0.0f);
+    remaining = remaining && !selected;
+  }
+  Expr chroma_weight = min(chroma/0.12f, 1.0f);
+  hue += dh*chroma_weight;
+  chroma *= max(1.0f + ds, 0.0f);
+  l += dl*chroma_weight*sqrt(max(l, 0.05f));
+  Expr vibrance = clamp(parameter(kVibrance)/100.0f, -1.0f, 1.0f);
+  Expr low = 1.0f - clamp(chroma/0.22f, 0.0f, 1.0f);
+  Expr skin_distance = lightcraft_wrap(hue - 0.7826611996f)/0.35f;
+  Expr skin = select(vibrance > 0.0f,
+                     1.0f - 0.6f*exp(-skin_distance*skin_distance), 1.0f);
+  chroma *= max(1.0f + vibrance*low*low*skin*1.2f, 0.0f);
+  chroma *= max(1.0f + clamp(parameter(kSaturation)/100.0f, -1.0f, 1.0f), 0.0f);
+  // Retain PixelMaster's RAW default look as a chroma multiplier.
+  chroma *= select(parameter(kSourceRawDefaults) > 0.5f, 0.88f, 1.0f);
+  return {l, chroma*cos(hue), chroma*sin(hue)};
 }
 
 inline Halide::Expr pack_rgba8(Halide::Expr red, Halide::Expr green,

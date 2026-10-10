@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     path::PathBuf,
     sync::{
@@ -6,11 +7,11 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
-use gpui_kit::{App, AppContext, AsyncApp, Entity, RenderImage};
+use gpui_kit::{App, AppContext, AsyncApp, Entity, Image, ImageFormat, RenderImage};
 use image::{Frame as ImageFrame, RgbaImage};
 use pm_ai::analyzer::{NativePhotoAnalyzer, PhotoAnalysis};
 use pm_engine::{encode_jpeg_turbo, AdjustParams, ProductHalideEngine, SourceRgbStatisticsRegion};
@@ -18,11 +19,28 @@ use pm_engine::{encode_jpeg_turbo, AdjustParams, ProductHalideEngine, SourceRgbS
 use crate::{project::CurveBank, state::ExportState};
 
 pub enum Cmd {
+    ClearSource {
+        epoch: u64,
+    },
     LoadSource {
         path: PathBuf,
         epoch: u64,
     },
-    Render,
+    Render(u64),
+    RenderSource {
+        width: u32,
+        height: u32,
+        epoch: u64,
+    },
+    RenderHiRes {
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        params: AdjustParams,
+        identity: bool,
+        epoch: u64,
+    },
     SetCurve {
         channel: u8,
         points: Vec<(f32, f32)>,
@@ -52,6 +70,10 @@ pub enum Cmd {
     RefreshGeometry {
         params: AdjustParams,
     },
+    RefreshLocalOverlay {
+        mask: u8,
+        semantic: u8,
+    },
     RefreshFaceMask {
         active_face: f32,
     },
@@ -68,6 +90,7 @@ pub enum Cmd {
         output: PathBuf,
         params: AdjustParams,
         curves: CurveBank,
+        local_curves: HashMap<u8, CurveBank>,
         index: usize,
         total: usize,
     },
@@ -75,6 +98,8 @@ pub enum Cmd {
 
 #[derive(Clone)]
 pub struct RenderRequest {
+    pub id: u64,
+    pub command_stage: u64,
     pub params: Arc<AdjustParams>,
     pub width: u32,
     pub height: u32,
@@ -82,16 +107,21 @@ pub struct RenderRequest {
 }
 
 pub enum BridgeEvent {
+    Cleared {
+        epoch: u64,
+    },
     Loading {
         epoch: u64,
     },
     SourceLoaded {
         size: (u32, u32),
         histogram: Option<pm_engine::SourceRgbStatistics>,
+        as_shot_kelvin: Option<f32>,
         epoch: u64,
     },
     AnalysisReady {
         person_count: u32,
+        person_previews: [Option<Vec<u8>>; 4],
         epoch: u64,
     },
     AnalysisFailed {
@@ -108,6 +138,21 @@ pub enum BridgeEvent {
         height: u32,
         epoch: u64,
     },
+    SourceFrame {
+        image: Arc<RenderImage>,
+        width: u32,
+        height: u32,
+        epoch: u64,
+    },
+    HiResFrame {
+        image: Arc<RenderImage>,
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        identity: bool,
+        epoch: u64,
+    },
     Error(String),
     MaskOverlay(Arc<RenderImage>),
     ExportProgress {
@@ -121,7 +166,45 @@ pub enum BridgeEvent {
     },
 }
 
+struct LoadedEngine {
+    product: ProductHalideEngine,
+    source_epoch: u64,
+}
+
+impl LoadedEngine {
+    fn spawn() -> Result<Self> {
+        Ok(Self {
+            product: ProductHalideEngine::spawn_resolved(ProductHalideEngine::resolve_worker()?)?,
+            source_epoch: 0,
+        })
+    }
+}
+
+impl std::ops::Deref for LoadedEngine {
+    type Target = ProductHalideEngine;
+    fn deref(&self) -> &Self::Target {
+        &self.product
+    }
+}
+
+fn take_render_request(
+    latest: &Mutex<Option<RenderRequest>>,
+    source_epoch: u64,
+    command_stage: u64,
+) -> Option<RenderRequest> {
+    let mut slot = latest.lock().expect("latest render lock");
+    if slot.as_ref().is_some_and(|request| {
+        request.epoch == source_epoch && request.command_stage == command_stage
+    }) {
+        slot.take()
+    } else {
+        None
+    }
+}
+
 pub struct RenderBridge {
+    request_id: AtomicU64,
+    command_stage: AtomicU64,
     tx: mpsc::Sender<Cmd>,
     latest: Arc<Mutex<Option<RenderRequest>>>,
     epoch: Arc<AtomicU64>,
@@ -134,6 +217,7 @@ pub struct ExportItem {
     pub output: PathBuf,
     pub params: AdjustParams,
     pub curves: CurveBank,
+    pub local_curves: HashMap<u8, CurveBank>,
 }
 
 impl RenderBridge {
@@ -163,6 +247,8 @@ impl RenderBridge {
             .spawn(move || render_loop(cmd_rx, event_tx, worker_latest, worker_epoch, analysis_tx))
             .expect("failed to start PixelMaster render thread");
         Self {
+            request_id: AtomicU64::new(0),
+            command_stage: AtomicU64::new(0),
             tx,
             latest,
             epoch,
@@ -174,6 +260,14 @@ impl RenderBridge {
         self.events
             .take()
             .expect("render bridge events already taken")
+    }
+
+    pub fn clear_source(&self) -> Result<()> {
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.latest.lock().expect("latest render lock").take();
+        self.tx
+            .send(Cmd::ClearSource { epoch })
+            .context("render thread stopped")
     }
 
     pub fn load_source(&self, path: PathBuf) -> Result<()> {
@@ -193,9 +287,7 @@ impl RenderBridge {
             "[pixelmaster] set_curve channel={channel} points={}",
             points.len()
         );
-        self.tx
-            .send(Cmd::SetCurve { channel, points })
-            .context("render thread stopped")
+        self.send_barrier(Cmd::SetCurve { channel, points })
     }
 
     pub fn set_local_curve_points(
@@ -208,23 +300,19 @@ impl RenderBridge {
             "[pixelmaster] set_local_curve record={record} channel={channel} points={}",
             points.len()
         );
-        self.tx
-            .send(Cmd::SetLocalCurve {
-                record,
-                channel,
-                points,
-            })
-            .context("render thread stopped")
+        self.send_barrier(Cmd::SetLocalCurve {
+            record,
+            channel,
+            points,
+        })
     }
 
     pub fn set_face_mask_rgba(&self, width: u32, height: u32, rgba: Vec<u8>) -> Result<()> {
-        self.tx
-            .send(Cmd::SetFaceMask {
-                width,
-                height,
-                rgba,
-            })
-            .context("render thread stopped")
+        self.send_barrier(Cmd::SetFaceMask {
+            width,
+            height,
+            rgba,
+        })
     }
 
     pub fn set_local_mask_bank(
@@ -234,26 +322,26 @@ impl RenderBridge {
         channels: u16,
         data: Vec<u8>,
     ) -> Result<()> {
-        self.tx
-            .send(Cmd::SetLocalMaskBank {
-                width,
-                height,
-                channels,
-                data,
-            })
-            .context("render thread stopped")
+        self.send_barrier(Cmd::SetLocalMaskBank {
+            width,
+            height,
+            channels,
+            data,
+        })
     }
 
     pub fn refresh_geometry(&self, params: AdjustParams) -> Result<()> {
+        self.send_barrier(Cmd::RefreshGeometry { params })
+    }
+
+    pub fn refresh_local_overlay(&self, mask: u8, semantic: u8) -> Result<()> {
         self.tx
-            .send(Cmd::RefreshGeometry { params })
+            .send(Cmd::RefreshLocalOverlay { mask, semantic })
             .context("render thread stopped")
     }
 
     pub fn refresh_face_mask(&self, active_face: f32) -> Result<()> {
-        self.tx
-            .send(Cmd::RefreshFaceMask { active_face })
-            .context("render thread stopped")
+        self.send_barrier(Cmd::RefreshFaceMask { active_face })
     }
     pub fn export_queue(&self, items: Vec<ExportItem>) -> Result<()> {
         let total = items.len();
@@ -264,6 +352,7 @@ impl RenderBridge {
                     output: item.output,
                     params: item.params,
                     curves: item.curves,
+                    local_curves: item.local_curves,
                     index,
                     total,
                 })
@@ -282,28 +371,86 @@ impl RenderBridge {
         local_curves: &std::collections::HashMap<u8, crate::project::CurveBank>,
     ) -> Result<()> {
         for (channel, points) in curves.iter().enumerate() {
-            self.tx
-                .send(Cmd::SetCurve { channel: channel as u8, points: points.clone() })
-                .context("render thread stopped")?;
+            self.send_barrier(Cmd::SetCurve {
+                channel: channel as u8,
+                points: points.clone(),
+            })?;
         }
         for (record, bank) in local_curves {
             for (channel, points) in bank.iter().enumerate() {
-                self.tx
-                    .send(Cmd::SetLocalCurve { record: *record, channel: channel as u8, points: points.clone() })
-                    .context("render thread stopped")?;
+                self.send_barrier(Cmd::SetLocalCurve {
+                    record: *record,
+                    channel: channel as u8,
+                    points: points.clone(),
+                })?;
             }
         }
         self.submit_render(params, 1536, 1024)
     }
 
     pub fn submit_render(&self, params: AdjustParams, width: u32, height: u32) -> Result<()> {
-        *self.latest.lock().expect("latest render lock") = Some(RenderRequest {
+        let id = self.request_id.fetch_add(1, Ordering::Relaxed) + 1;
+        eprintln!("[pixelmaster] render request id={id}");
+        let mut latest = self.latest.lock().expect("latest render lock");
+        let command_stage = self.command_stage.load(Ordering::Relaxed);
+        let wake = latest
+            .as_ref()
+            .is_none_or(|request| request.command_stage != command_stage);
+        *latest = Some(RenderRequest {
+            id,
+            command_stage,
             params: Arc::new(params),
             width: width.max(1),
             height: height.max(1),
             epoch: self.epoch.load(Ordering::Acquire),
         });
-        self.tx.send(Cmd::Render).context("render thread stopped")
+        if wake {
+            if let Err(error) = self.tx.send(Cmd::Render(command_stage)) {
+                latest.take();
+                return Err(error).context("render thread stopped");
+            }
+        }
+        Ok(())
+    }
+
+    // Sidecar mutations end a coalescing group. Its older wakeup must not
+    // consume parameters that require a curve/mask still queued behind it.
+    fn send_barrier(&self, command: Cmd) -> Result<()> {
+        let _latest = self.latest.lock().expect("latest render lock");
+        self.command_stage.fetch_add(1, Ordering::Relaxed);
+        self.tx.send(command).context("render thread stopped")
+    }
+
+    pub fn request_source_frame(&self, width: u32, height: u32) -> Result<()> {
+        self.tx
+            .send(Cmd::RenderSource {
+                width: width.max(1),
+                height: height.max(1),
+                epoch: self.epoch.load(Ordering::Acquire),
+            })
+            .context("render thread stopped")
+    }
+
+    pub fn request_hires_region(
+        &self,
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        params: AdjustParams,
+        identity: bool,
+    ) -> Result<()> {
+        self.tx
+            .send(Cmd::RenderHiRes {
+                origin_x,
+                origin_y,
+                width: width.max(1),
+                height: height.max(1),
+                params,
+                identity,
+                epoch: self.epoch.load(Ordering::Acquire),
+            })
+            .context("render thread stopped")
     }
 
     pub fn start_event_pump(
@@ -315,17 +462,50 @@ impl RenderBridge {
         grab_path: Option<PathBuf>,
     ) {
         let receiver = self.take_events();
+        let command_tx = self.tx.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             let mut epoch = 0;
+            let mut final_edge = 4096;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(16))
                     .await;
                 while let Ok(event) = receiver.try_recv() {
                     match event {
+                        BridgeEvent::Cleared { epoch: next } => {
+                            epoch = next;
+                            cx.update_entity(&render_state, |state, cx| {
+                                if let Some(previous) = state.frame.take() {
+                                    cx.drop_image(previous, None);
+                                }
+                                if let Some(previous) = state.source_frame.take() {
+                                    cx.drop_image(previous, None);
+                                }
+                                *state = crate::state::RenderState::default();
+                                cx.notify();
+                            });
+                            cx.update_entity(&editor_state, |state, cx| {
+                                if let Some(previous) = state.mask_overlay.take() {
+                                    cx.drop_image(previous, None);
+                                }
+                                state.mask_overlay_enabled = false;
+                                state.mask_hover = None;
+                                state.source_as_shot_kelvin = None;
+                                cx.notify();
+                            });
+                        }
                         BridgeEvent::Loading { epoch: next } => {
                             epoch = next;
                             cx.update_entity(&render_state, |state, cx| {
+                                if let Some(previous) = state.frame.take() {
+                                    cx.drop_image(previous, None);
+                                }
+                                if let Some(previous) = state.source_frame.take() {
+                                    cx.drop_image(previous, None);
+                                }
+                                state.frame_size = (0, 0);
+                                state.source_frame_size = (0, 0);
+                                state.last_gpu_ms = None;
                                 state.engine_status = crate::state::EngineStatus::Loading;
                                 state.analysis_status = crate::state::AnalysisStatus::Analyzing;
                                 cx.notify();
@@ -334,24 +514,37 @@ impl RenderBridge {
                         BridgeEvent::SourceLoaded {
                             size,
                             histogram,
+                            as_shot_kelvin,
                             epoch: next,
                         } => {
                             epoch = next;
+                            final_edge = size.0.max(size.1).clamp(1, 4096);
                             cx.update_entity(&render_state, |state, cx| {
                                 state.source_size = size;
                                 state.histogram = histogram;
-                                state.engine_status = crate::state::EngineStatus::Ready;
+                                state.engine_status = crate::state::EngineStatus::Loading;
                                 state.analysis_status = crate::state::AnalysisStatus::Analyzing;
+                                cx.notify();
+                            });
+                            cx.update_entity(&editor_state, |state, cx| {
+                                state.source_as_shot_kelvin = as_shot_kelvin;
                                 cx.notify();
                             });
                         }
                         BridgeEvent::AnalysisReady {
                             person_count,
+                            person_previews,
                             epoch: next,
                         } if next == epoch => {
+                            let previews = person_previews.map(|bytes| {
+                                bytes.map(|bytes| {
+                                    Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes))
+                                })
+                            });
                             cx.update_entity(&render_state, |state, cx| {
                                 state.analysis_status =
                                     crate::state::AnalysisStatus::Ready { person_count };
+                                state.person_previews = previews;
                                 cx.notify();
                             });
                         }
@@ -363,6 +556,7 @@ impl RenderBridge {
                             cx.update_entity(&render_state, |state, cx| {
                                 state.analysis_status =
                                     crate::state::AnalysisStatus::Unavailable(message);
+                                state.person_previews = [None, None, None, None];
                                 cx.notify();
                             });
                         }
@@ -382,7 +576,7 @@ impl RenderBridge {
                             epoch: frame_epoch,
                         } if frame_epoch == epoch => {
                             if let Some(path) = grab_path.as_ref() {
-                                if width.max(height) >= 4096 {
+                                if width.max(height) >= final_edge {
                                     match grab_png(&image, width, height, path) {
                                         Ok(()) => {
                                             eprintln!(
@@ -402,25 +596,89 @@ impl RenderBridge {
                                 .as_bytes(0)
                                 .map(|bytes| histogram_bins(bytes, width, height));
                             cx.update_entity(&render_state, |state, cx| {
-                                state.frame = Some(image);
+                                if let Some(previous) = state.frame.replace(image) {
+                                    cx.drop_image(previous, None);
+                                }
                                 state.frame_size = (width, height);
                                 state.histogram_bins = histogram_bins;
                                 state.last_gpu_ms = Some(gpu_ms);
                                 state.engine_status = crate::state::EngineStatus::Ready;
+                                state.frame_at = Some(std::time::Instant::now());
+                                if let Some(previous) = state.hires.take() {
+                                    cx.drop_image(previous, None);
+                                }
+                                // 只在完全没有原图层时取一次；尺寸变化的 identity
+                                // 预览由画布按需（按住对比）取，避免每次 settle
+                                // 后白白多渲一张 4096。
+                                let need_source = state.source_frame.is_none();
+                                cx.refresh_windows();
+                                cx.notify();
+                                if need_source {
+                                    let _ = command_tx.send(Cmd::RenderSource {
+                                        width,
+                                        height,
+                                        epoch: frame_epoch,
+                                    });
+                                }
+                            });
+                        }
+                        BridgeEvent::SourceFrame {
+                            image,
+                            width,
+                            height,
+                            epoch: frame_epoch,
+                        } if frame_epoch == epoch => {
+                            cx.update_entity(&render_state, |state, cx| {
+                                if let Some(previous) = state.source_frame.replace(image) {
+                                    cx.drop_image(previous, None);
+                                }
+                                state.source_frame_size = (width, height);
+                                if let Some(previous) = state.hires_source.take() {
+                                    cx.drop_image(previous, None);
+                                }
+                                cx.refresh_windows();
                                 cx.notify();
                             });
                         }
+                        BridgeEvent::HiResFrame {
+                            image,
+                            origin_x,
+                            origin_y,
+                            width,
+                            height,
+                            identity,
+                            epoch: frame_epoch,
+                        } if frame_epoch == epoch => {
+                            cx.update_entity(&render_state, |state, cx| {
+                                if identity {
+                                    if let Some(previous) = state.hires_source.replace(image) {
+                                        cx.drop_image(previous, None);
+                                    }
+                                    state.hires_source_rect = [origin_x, origin_y, width, height];
+                                } else {
+                                    if let Some(previous) = state.hires.replace(image) {
+                                        cx.drop_image(previous, None);
+                                    }
+                                    state.hires_rect = [origin_x, origin_y, width, height];
+                                }
+                                cx.refresh_windows();
+                                cx.notify();
+                            });
+                        }
+                        BridgeEvent::HiResFrame { .. } => {}
                         BridgeEvent::MaskOverlay(image) => {
                             cx.update_entity(&editor_state, |state, cx| {
-                                state.mask_overlay = Some(image);
+                                if let Some(previous) = state.mask_overlay.replace(image) {
+                                    cx.drop_image(previous, None);
+                                }
+                                cx.refresh_windows();
                                 cx.notify();
                             });
                         }
                         BridgeEvent::Error(message) => {
                             eprintln!("[pixelmaster] render error: {message}");
                             cx.update_entity(&render_state, |state, cx| {
-                                state.engine_status =
-                                    crate::state::EngineStatus::WorkerDown(message);
+                                state.engine_status.record_error(message);
                                 cx.notify();
                             });
                         }
@@ -436,6 +694,7 @@ impl RenderBridge {
                             cx.update_entity(&export_state, |state, cx| {
                                 if let Some(job) = state.jobs.get_mut(index) {
                                     job.progress = progress;
+                                    job.started = true;
                                     job.ok = ok;
                                     job.reason = reason;
                                     job.output = output;
@@ -444,6 +703,7 @@ impl RenderBridge {
                                         path,
                                         output,
                                         progress,
+                                        started: true,
                                         ok,
                                         reason,
                                     });
@@ -454,8 +714,8 @@ impl RenderBridge {
                         }
                         BridgeEvent::AnalysisReady { .. }
                         | BridgeEvent::AnalysisFailed { .. }
-                        | BridgeEvent::SidecarDegraded { .. }
-                        | BridgeEvent::Frame { .. } => {}
+                        | BridgeEvent::Frame { .. }
+                        | BridgeEvent::SourceFrame { .. } => {}
                     }
                 }
             }
@@ -471,13 +731,20 @@ fn render_loop(
     epoch: Arc<AtomicU64>,
     analysis_tx: mpsc::Sender<AnalysisRequest>,
 ) {
-    let mut engine: Option<ProductHalideEngine> = None;
+    let mut engine: Option<LoadedEngine> = None;
     let mut last_request: Option<RenderRequest> = None;
     let mut last_loaded: Option<PathBuf> = None;
     let mut last_analysis: Option<PhotoAnalysis> = None;
-    let mut export_viewed: Option<PathBuf> = None;
+    let mut export_viewed: Option<(PathBuf, u64)> = None;
     while let Ok(command) = command_rx.recv() {
         match command {
+            Cmd::ClearSource { epoch } => {
+                engine = None;
+                last_request = None;
+                last_loaded = None;
+                last_analysis = None;
+                let _ = event_tx.send(BridgeEvent::Cleared { epoch });
+            }
             Cmd::LoadSource {
                 path,
                 epoch: source_epoch,
@@ -491,10 +758,42 @@ fn render_loop(
                 });
                 let result = load_source(&mut engine, &event_tx, &path, source_epoch, &analysis_tx);
                 if let Err(error) = result {
-                    let _ = event_tx.send(BridgeEvent::Error(error.to_string()));
+                    engine = None;
+                    last_loaded = None;
+                    last_request = None;
+                    let _ = event_tx.send(BridgeEvent::Error(format!("{error:#}")));
                 } else {
                     last_loaded = Some(path);
                 }
+            }
+            Cmd::RenderSource {
+                width,
+                height,
+                epoch: source_epoch,
+            } => {
+                render_source(&engine, &event_tx, &epoch, width, height, source_epoch);
+            }
+            Cmd::RenderHiRes {
+                origin_x,
+                origin_y,
+                width,
+                height,
+                params,
+                identity,
+                epoch: source_epoch,
+            } => {
+                render_hires(
+                    &engine,
+                    &event_tx,
+                    &epoch,
+                    origin_x,
+                    origin_y,
+                    width,
+                    height,
+                    &params,
+                    identity,
+                    source_epoch,
+                );
             }
             Cmd::SetCurve { channel, points } => {
                 let Some(product) = engine.as_ref() else {
@@ -530,9 +829,9 @@ fn render_loop(
                 if let Err(error) = product.set_face_mask_rgba(width, height, &rgba) {
                     let _ = event_tx.send(BridgeEvent::Error(format!("set face mask: {error}")));
                 } else {
-                    let _ = event_tx.send(BridgeEvent::MaskOverlay(Arc::new(
-                        render_image_from_rgba(rgba, width, height),
-                    )));
+                    let _ = event_tx.send(BridgeEvent::MaskOverlay(Arc::new(mask_render_image(
+                        rgba, width, height,
+                    ))));
                 }
             }
             Cmd::SetLocalMaskBank {
@@ -584,6 +883,11 @@ fn render_loop(
                     }
                 }
             }
+            Cmd::RefreshLocalOverlay { mask, semantic } => {
+                if let Some(analysis) = last_analysis.as_ref() {
+                    publish_local_overlay(analysis, mask, semantic, &event_tx);
+                }
+            }
             Cmd::RefreshFaceMask { active_face } => {
                 if let (Some(analysis), Some(product)) = (last_analysis.as_ref(), engine.as_ref()) {
                     if let Some((width, height, rgba)) = portrait_mask(analysis, active_face) {
@@ -592,7 +896,7 @@ fn render_loop(
                                 .send(BridgeEvent::Error(format!("set face mask: {error}")));
                         } else {
                             let _ = event_tx.send(BridgeEvent::MaskOverlay(Arc::new(
-                                render_image_from_rgba(rgba, width, height),
+                                mask_render_image(rgba, width, height),
                             )));
                             eprintln!(
                                 "[pixelmaster] sidecar upload face_mask_rgba {}x{}",
@@ -635,6 +939,7 @@ fn render_loop(
                 output,
                 params,
                 curves,
+                local_curves,
                 index,
                 total,
             } => {
@@ -643,6 +948,7 @@ fn render_loop(
                     output,
                     params,
                     curves,
+                    local_curves,
                     index,
                     total,
                     &event_tx,
@@ -655,27 +961,45 @@ fn render_loop(
                     &mut export_viewed,
                 );
             }
-            Cmd::Render => {
-                let request = latest
-                    .lock()
-                    .expect("latest render lock")
-                    .take()
-                    .or_else(|| last_request.clone());
-                let Some(request) = request else { continue };
-                last_request = Some(request.clone());
-                render_one(&engine, &event_tx, &epoch, request.clone());
-                if request.width.max(request.height) == 1536 {
+            Cmd::Render(command_stage) => {
+                let pending = take_render_request(
+                    &latest,
+                    engine.as_ref().map_or(0, |engine| engine.source_epoch),
+                    command_stage,
+                );
+                // Render commands are wakeups; a newer request may have consumed their slot.
+                if let Some(request) = pending {
+                    last_request = Some(request.clone());
+                    render_one(&engine, &event_tx, &epoch, request);
+                }
+                if last_request.is_none() {
+                    continue;
+                }
+                {
+                    let mut settle_at = Instant::now() + Duration::from_millis(300);
                     loop {
-                        match command_rx.recv_timeout(Duration::from_millis(300)) {
-                            Ok(Cmd::Render) => {
-                                if let Some(next) =
-                                    latest.lock().expect("latest render lock").take()
-                                {
+                        match command_rx
+                            .recv_timeout(settle_at.saturating_duration_since(Instant::now()))
+                        {
+                            Ok(Cmd::Render(command_stage)) => {
+                                let next = take_render_request(
+                                    &latest,
+                                    engine.as_ref().map_or(0, |engine| engine.source_epoch),
+                                    command_stage,
+                                );
+                                if let Some(next) = next {
                                     last_request = Some(next.clone());
                                     render_one(&engine, &event_tx, &epoch, next);
+                                    settle_at = Instant::now() + Duration::from_millis(300);
                                 }
                             }
                             Ok(other) => {
+                                let ends_wait = matches!(
+                                    &other,
+                                    Cmd::LoadSource { .. }
+                                        | Cmd::ClearSource { .. }
+                                        | Cmd::Export { .. }
+                                );
                                 process_non_render(
                                     other,
                                     &mut engine,
@@ -688,14 +1012,67 @@ fn render_loop(
                                     &analysis_tx,
                                     &mut export_viewed,
                                 );
-                                break;
+                                // Source/zoom views and analysis notifications must not
+                                // cancel the final frame or restart its idle deadline.
+                                if ends_wait {
+                                    break;
+                                }
                             }
                             Err(mpsc::RecvTimeoutError::Timeout) => {
-                                let mut settle = latest
+                                // settle 渲染期间排队的非渲染命令（放大高清裁块、
+                                // 原图层）先处理完：放大视图等的是它们，不是 4096。
+                                let mut drained = 0;
+                                while drained < 4 {
+                                    match command_rx.try_recv() {
+                                        Ok(Cmd::Render(command_stage)) => {
+                                            let next = take_render_request(
+                                                &latest,
+                                                engine
+                                                    .as_ref()
+                                                    .map_or(0, |engine| engine.source_epoch),
+                                                command_stage,
+                                            );
+                                            if let Some(next) = next {
+                                                last_request = Some(next.clone());
+                                                render_one(&engine, &event_tx, &epoch, next);
+                                            }
+                                        }
+                                        Ok(other) => {
+                                            process_non_render(
+                                                other,
+                                                &mut engine,
+                                                &event_tx,
+                                                &latest,
+                                                &epoch,
+                                                &mut last_loaded,
+                                                &mut last_request,
+                                                &mut last_analysis,
+                                                &analysis_tx,
+                                                &mut export_viewed,
+                                            );
+                                            drained += 1;
+                                        }
+                                        Err(mpsc::TryRecvError::Empty) => break,
+                                        Err(mpsc::TryRecvError::Disconnected) => return,
+                                    }
+                                }
+                                let stage = last_request
+                                    .as_ref()
+                                    .map_or(command_stage, |r| r.command_stage);
+                                if latest
                                     .lock()
                                     .expect("latest render lock")
-                                    .take()
-                                    .or_else(|| last_request.clone());
+                                    .as_ref()
+                                    .is_some_and(|r| r.command_stage != stage)
+                                {
+                                    continue; // its FIFO sidecar barrier / wakeup must run first
+                                }
+                                let mut settle = take_render_request(
+                                    &latest,
+                                    engine.as_ref().map_or(0, |engine| engine.source_epoch),
+                                    stage,
+                                )
+                                .or_else(|| last_request.clone());
                                 if let Some(request) = settle.as_mut() {
                                     let scale = 4096.0 / request.width.max(request.height) as f32;
                                     request.width =
@@ -722,20 +1099,26 @@ fn process_export(
     output: PathBuf,
     params: AdjustParams,
     curves: CurveBank,
+    local_curves: HashMap<u8, CurveBank>,
     index: usize,
     total: usize,
     event_tx: &mpsc::Sender<BridgeEvent>,
-    engine: &mut Option<ProductHalideEngine>,
+    engine: &mut Option<LoadedEngine>,
     epoch: &Arc<AtomicU64>,
     latest: &Arc<Mutex<Option<RenderRequest>>>,
     last_loaded: &mut Option<PathBuf>,
     last_request: &mut Option<RenderRequest>,
     analysis_tx: &mpsc::Sender<AnalysisRequest>,
-    export_viewed: &mut Option<PathBuf>,
+    export_viewed: &mut Option<(PathBuf, u64)>,
 ) {
     if index == 0 {
         // 队列首项：记录用户正在查看的照片（而非任一被导出的照片）。
-        *export_viewed = last_loaded.clone();
+        *export_viewed = last_loaded.clone().map(|path| {
+            (
+                path,
+                engine.as_ref().map_or(0, |engine| engine.source_epoch),
+            )
+        });
     }
     let _ = event_tx.send(BridgeEvent::ExportProgress {
         index,
@@ -746,11 +1129,21 @@ fn process_export(
         ok: true,
         reason: None,
     });
-    let result = export_one(engine, &input, &output, &params, &curves, last_loaded);
+    let result = export_one(
+        engine,
+        &input,
+        &output,
+        &params,
+        &curves,
+        &local_curves,
+        last_loaded,
+        analysis_tx,
+        epoch.load(Ordering::Acquire),
+    );
     let ok = result.is_ok();
-    let reason = result.as_ref().err().map(|error| error.to_string());
+    let reason = result.as_ref().err().map(|error| format!("{error:#}"));
     if let Some(error) = result.as_ref().err() {
-        eprintln!("[pixelmaster] export failed: {error}");
+        eprintln!("[pixelmaster] export failed: {error:#}");
     } else {
         eprintln!(
             "[pixelmaster] export complete index={index} output={}",
@@ -769,10 +1162,13 @@ fn process_export(
     if index + 1 != total {
         return;
     }
-    let Some(path) = export_viewed.take() else {
+    let Some((path, source_epoch)) = export_viewed.take() else {
         return;
     };
     let current_epoch = epoch.load(Ordering::Acquire);
+    if current_epoch != source_epoch {
+        return;
+    }
     if load_source(engine, event_tx, &path, current_epoch, analysis_tx).is_ok() {
         *last_request = latest
             .lock()
@@ -791,7 +1187,7 @@ fn process_export(
 
 fn process_non_render(
     command: Cmd,
-    engine: &mut Option<ProductHalideEngine>,
+    engine: &mut Option<LoadedEngine>,
     event_tx: &mpsc::Sender<BridgeEvent>,
     latest: &Arc<Mutex<Option<RenderRequest>>>,
     epoch: &Arc<AtomicU64>,
@@ -799,9 +1195,16 @@ fn process_non_render(
     last_request: &mut Option<RenderRequest>,
     last_analysis: &mut Option<PhotoAnalysis>,
     analysis_tx: &mpsc::Sender<AnalysisRequest>,
-    export_viewed: &mut Option<PathBuf>,
+    export_viewed: &mut Option<(PathBuf, u64)>,
 ) {
     match command {
+        Cmd::ClearSource { epoch } => {
+            *engine = None;
+            *last_request = None;
+            *last_loaded = None;
+            *last_analysis = None;
+            let _ = event_tx.send(BridgeEvent::Cleared { epoch });
+        }
         Cmd::LoadSource {
             path,
             epoch: source_epoch,
@@ -810,11 +1213,42 @@ fn process_non_render(
             let _ = event_tx.send(BridgeEvent::Loading {
                 epoch: source_epoch,
             });
-            if load_source(engine, event_tx, &path, source_epoch, analysis_tx).is_ok() {
-                *last_loaded = Some(path);
+            match load_source(engine, event_tx, &path, source_epoch, analysis_tx) {
+                Ok(()) => *last_loaded = Some(path),
+                Err(error) => {
+                    *engine = None;
+                    *last_loaded = None;
+                    *last_request = None;
+                    let _ = event_tx.send(BridgeEvent::Error(format!("{error:#}")));
+                }
             }
         }
-        Cmd::Render => {}
+        Cmd::Render(_) => {}
+        Cmd::RenderSource {
+            width,
+            height,
+            epoch: source_epoch,
+        } => render_source(engine, event_tx, epoch, width, height, source_epoch),
+        Cmd::RenderHiRes {
+            origin_x,
+            origin_y,
+            width,
+            height,
+            params,
+            identity,
+            epoch: source_epoch,
+        } => render_hires(
+            engine,
+            event_tx,
+            epoch,
+            origin_x,
+            origin_y,
+            width,
+            height,
+            &params,
+            identity,
+            source_epoch,
+        ),
         Cmd::SetCurve { channel, points } => {
             if let Some(product) = engine.as_ref() {
                 let _ = product.set_curve_points(channel, &points);
@@ -836,9 +1270,9 @@ fn process_non_render(
         } => {
             if let Some(product) = engine.as_ref() {
                 if product.set_face_mask_rgba(width, height, &rgba).is_ok() {
-                    let _ = event_tx.send(BridgeEvent::MaskOverlay(Arc::new(
-                        render_image_from_rgba(rgba, width, height),
-                    )));
+                    let _ = event_tx.send(BridgeEvent::MaskOverlay(Arc::new(mask_render_image(
+                        rgba, width, height,
+                    ))));
                 }
             }
         }
@@ -872,12 +1306,17 @@ fn process_non_render(
                 settle_render(engine, event_tx, epoch, latest, last_request);
             }
         }
+        Cmd::RefreshLocalOverlay { mask, semantic } => {
+            if let Some(analysis) = last_analysis.as_ref() {
+                publish_local_overlay(analysis, mask, semantic, event_tx);
+            }
+        }
         Cmd::RefreshFaceMask { active_face } => {
             if let (Some(analysis), Some(product)) = (last_analysis.as_ref(), engine.as_ref()) {
                 if let Some((width, height, rgba)) = portrait_mask(analysis, active_face) {
                     if product.set_face_mask_rgba(width, height, &rgba).is_ok() {
                         let _ = event_tx.send(BridgeEvent::MaskOverlay(Arc::new(
-                            render_image_from_rgba(rgba, width, height),
+                            mask_render_image(rgba, width, height),
                         )));
                         settle_render(engine, event_tx, epoch, latest, last_request);
                     }
@@ -913,6 +1352,7 @@ fn process_non_render(
             output,
             params,
             curves,
+            local_curves,
             index,
             total,
         } => {
@@ -921,6 +1361,7 @@ fn process_non_render(
                 output,
                 params,
                 curves,
+                local_curves,
                 index,
                 total,
                 event_tx,
@@ -937,18 +1378,19 @@ fn process_non_render(
 }
 
 fn load_source(
-    engine: &mut Option<ProductHalideEngine>,
+    engine: &mut Option<LoadedEngine>,
     event_tx: &mpsc::Sender<BridgeEvent>,
     path: &PathBuf,
     epoch: u64,
     analysis_tx: &mpsc::Sender<AnalysisRequest>,
 ) -> Result<()> {
     if engine.is_none() {
-        *engine = Some(ProductHalideEngine::spawn_resolved(
-            ProductHalideEngine::resolve_worker()?,
-        )?);
+        *engine = Some(LoadedEngine::spawn()?);
     }
-    eprintln!("[pixelmaster] engine load source epoch={epoch} path={}", path.display());
+    eprintln!(
+        "[pixelmaster] engine load source epoch={epoch} path={}",
+        path.display()
+    );
     let product = engine.as_ref().expect("engine initialized");
     let decoded =
         pm_engine::decode_file(path).with_context(|| format!("decode {}", path.display()))?;
@@ -959,33 +1401,83 @@ fn load_source(
     let size = product
         .source_size()
         .unwrap_or((decoded.width, decoded.height));
+    let as_shot_kelvin = decoded
+        .as_shot_wb
+        .map(|wb| wb.kelvin)
+        .or_else(|| (decoded.encoding == pm_engine::SourceEncoding::LinearSrgb).then_some(6500.0));
+    engine.as_mut().expect("engine initialized").source_epoch = epoch;
     let _ = event_tx.send(BridgeEvent::SourceLoaded {
         size,
         histogram,
+        as_shot_kelvin,
         epoch,
     });
     analysis_tx
         .send(AnalysisRequest {
             path: path.clone(),
             epoch,
+            reply: None,
         })
         .context("analysis thread stopped")?;
     Ok(())
 }
 
+fn requires_analysis(params: &AdjustParams) -> bool {
+    [
+        params.skin_smooth,
+        params.blemish,
+        params.deoil,
+        params.skin_texture,
+        params.skin_glow,
+        params.skin_whiten,
+        params.skin_ruddy,
+        params.face_bright,
+        params.face_skin_uniform,
+        params.body_skin_uniform,
+        params.dark_circle,
+        params.teeth_white,
+        params.eye_bright,
+        params.eye_red,
+        params.face_slim,
+        params.face_small,
+        params.v_face,
+        params.chin_len,
+        params.chin_sharp,
+        params.eye_size,
+        params.eye_dist,
+        params.nose_size,
+        params.mouth_size,
+        params.mouth_width,
+        params.lt_mask,
+    ]
+    .iter()
+    .any(|value| value.abs() > f32::EPSILON)
+        || params
+            .lt_adjustment_bank
+            .iter()
+            .any(|value| value.abs() > f32::EPSILON)
+        || params
+            .lt_hsl_bank
+            .iter()
+            .any(|value| value.abs() > f32::EPSILON)
+        || params.lt_curve_active.iter().any(|value| *value != 0)
+}
+
 fn export_one(
-    engine: &mut Option<ProductHalideEngine>,
+    engine: &mut Option<LoadedEngine>,
     input: &PathBuf,
     output: &PathBuf,
     params: &AdjustParams,
     curves: &CurveBank,
+    local_curves: &HashMap<u8, CurveBank>,
     last_loaded: &mut Option<PathBuf>,
+    analysis_tx: &mpsc::Sender<AnalysisRequest>,
+    epoch: u64,
 ) -> Result<()> {
     if engine.is_none() {
-        *engine = Some(ProductHalideEngine::spawn_resolved(
-            ProductHalideEngine::resolve_worker()?,
-        )?);
+        *engine = Some(LoadedEngine::spawn()?);
     }
+    engine.as_mut().expect("engine initialized").source_epoch = 0;
     let product = engine.as_ref().expect("engine initialized");
     if last_loaded.as_ref() != Some(input) {
         let decoded =
@@ -994,6 +1486,36 @@ fn export_one(
             .load_source(&decoded)
             .context("load export source")?;
         *last_loaded = Some(input.clone());
+    }
+    if requires_analysis(params) {
+        let (reply, response) = mpsc::channel();
+        analysis_tx
+            .send(AnalysisRequest {
+                path: input.clone(),
+                epoch,
+                reply: Some(reply),
+            })
+            .context("export analysis thread stopped")?;
+        let analysis = response
+            .recv_timeout(Duration::from_secs(180))
+            .context("export analysis did not complete")??;
+        let failures = upload_analysis_sidecars(product, &analysis, params, None);
+        let required_failures: Vec<_> = failures
+            .into_iter()
+            .filter(|failure| *failure != "inpaint_patches" || params.blemish.abs() > f32::EPSILON)
+            .collect();
+        anyhow::ensure!(
+            required_failures.is_empty(),
+            "export sidecars unavailable: {}",
+            required_failures.join(",")
+        );
+    } else {
+        product.set_geometry_anchors(&[])?;
+    }
+    for (record, bank) in local_curves {
+        for (channel, points) in bank.iter().enumerate() {
+            product.set_local_curve_points(*record, channel as u8, points)?;
+        }
     }
     for (channel, points) in curves.iter().enumerate() {
         if points.len() < 2 {
@@ -1006,7 +1528,14 @@ fn export_one(
                 .context("set export curve")?;
         }
     }
-    let frame = product.export_rgba(params).context("export RGBA")?;
+    // Bound each export tile when dense semantic records or cosmetic sidecars
+    // are active; a full 4096-square tile can exceed the worker's 5s contract.
+    let frame = if requires_analysis(params) {
+        product.export_rgba_with_tile_edge(params, 2048)
+    } else {
+        product.export_rgba(params)
+    }
+    .context("export RGBA")?;
     let (jpeg, _) = encode_jpeg_turbo(&frame, 95).context("encode JPEG")?;
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent)?;
@@ -1017,8 +1546,17 @@ fn export_one(
     Ok(())
 }
 
+fn preview_dimensions(source: (u32, u32), edge: u32) -> (u32, u32) {
+    let longest = source.0.max(source.1).max(1) as f64;
+    let scale = (edge.max(1) as f64 / longest).min(1.0);
+    (
+        (source.0 as f64 * scale).round().max(1.0) as u32,
+        (source.1 as f64 * scale).round().max(1.0) as u32,
+    )
+}
+
 fn render_one(
-    engine: &Option<ProductHalideEngine>,
+    engine: &Option<LoadedEngine>,
     event_tx: &mpsc::Sender<BridgeEvent>,
     epoch: &Arc<AtomicU64>,
     request: RenderRequest,
@@ -1030,12 +1568,21 @@ fn render_one(
         let _ = event_tx.send(BridgeEvent::Error("no source loaded".into()));
         return;
     };
+    if product.source_epoch != request.epoch {
+        return;
+    }
+    let (width, height) = preview_dimensions(
+        product
+            .source_size()
+            .unwrap_or((request.width, request.height)),
+        request.width.max(request.height),
+    );
     let result = product
-        .render_rgba(request.width, request.height, &request.params)
+        .render_rgba(width, height, &request.params)
         .or_else(|first| {
             product
                 .explicit_retry_renderer()
-                .and_then(|_| product.render_rgba(request.width, request.height, &request.params))
+                .and_then(|_| product.render_rgba(width, height, &request.params))
                 .map_err(|second| anyhow::anyhow!("{first}; retry failed: {second}"))
         });
     let frame = match result {
@@ -1049,12 +1596,13 @@ fn render_one(
         return;
     }
     eprintln!(
-        "[pixelmaster] frame edge={} {}x{} gpu_ms={:.2} epoch={}",
+        "[pixelmaster] frame edge={} {}x{} gpu_ms={:.2} epoch={} request={}",
         request.width.max(request.height),
         frame.width,
         frame.height,
         frame.gpu_ms,
-        request.epoch
+        request.epoch,
+        request.id
     );
     let _ = event_tx.send(BridgeEvent::Frame {
         image: Arc::new(render_image_from_rgba(
@@ -1066,6 +1614,108 @@ fn render_one(
         width: frame.width,
         height: frame.height,
         epoch: request.epoch,
+    });
+}
+
+fn reference_params() -> AdjustParams {
+    AdjustParams {
+        apply_curve: 0.0,
+        ..Default::default()
+    }
+}
+
+fn render_source(
+    engine: &Option<LoadedEngine>,
+    event_tx: &mpsc::Sender<BridgeEvent>,
+    epoch: &Arc<AtomicU64>,
+    width: u32,
+    height: u32,
+    source_epoch: u64,
+) {
+    if source_epoch != epoch.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(product) = engine.as_ref() else {
+        return;
+    };
+    if product.source_epoch != source_epoch {
+        return;
+    }
+    let (width, height) = preview_dimensions(
+        product.source_size().unwrap_or((width, height)),
+        width.max(height),
+    );
+    let Ok(frame) = product.render_rgba(width, height, &reference_params()) else {
+        return;
+    };
+    if source_epoch != epoch.load(Ordering::Acquire) {
+        return;
+    }
+    eprintln!(
+        "[pixelmaster] source frame {}x{} epoch={}",
+        frame.width, frame.height, source_epoch
+    );
+    let _ = event_tx.send(BridgeEvent::SourceFrame {
+        image: Arc::new(render_image_from_rgba(
+            frame.rgba,
+            frame.width,
+            frame.height,
+        )),
+        width: frame.width,
+        height: frame.height,
+        epoch: source_epoch,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hires(
+    engine: &Option<LoadedEngine>,
+    event_tx: &mpsc::Sender<BridgeEvent>,
+    epoch: &Arc<AtomicU64>,
+    origin_x: u32,
+    origin_y: u32,
+    width: u32,
+    height: u32,
+    params: &AdjustParams,
+    identity: bool,
+    source_epoch: u64,
+) {
+    if source_epoch != epoch.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(product) = engine.as_ref() else {
+        return;
+    };
+    if product.source_epoch != source_epoch {
+        return;
+    }
+    let started = std::time::Instant::now();
+    let reference = reference_params();
+    let params = if identity { &reference } else { params };
+    let Ok(frame) = product.render_region_rgba(origin_x, origin_y, width, height, params) else {
+        return;
+    };
+    if source_epoch != epoch.load(Ordering::Acquire) {
+        return;
+    }
+    eprintln!(
+        "[pixelmaster] hires tile {origin_x},{origin_y} {}x{} identity={identity} in {:.0}ms",
+        frame.width,
+        frame.height,
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    let _ = event_tx.send(BridgeEvent::HiResFrame {
+        image: Arc::new(render_image_from_rgba(
+            frame.rgba,
+            frame.width,
+            frame.height,
+        )),
+        origin_x,
+        origin_y,
+        width: frame.width,
+        height: frame.height,
+        identity,
+        epoch: source_epoch,
     });
 }
 
@@ -1103,6 +1753,7 @@ fn grab_png(image: &Arc<RenderImage>, width: u32, height: u32, path: &PathBuf) -
 struct AnalysisRequest {
     path: PathBuf,
     epoch: u64,
+    reply: Option<mpsc::Sender<Result<PhotoAnalysis>>>,
 }
 
 fn models_directory() -> PathBuf {
@@ -1141,7 +1792,7 @@ fn analysis_loop(
         models_dir.display()
     );
     while let Ok(request) = requests.recv() {
-        if request.epoch != epoch.load(Ordering::Acquire) {
+        if request.reply.is_none() && request.epoch != epoch.load(Ordering::Acquire) {
             continue;
         }
         let result = if !onnxruntime_likely_available() {
@@ -1155,6 +1806,10 @@ fn analysis_loop(
                     .and_then(|decoded| analyzer.analyze(&decoded))
             })).unwrap_or_else(|_| Err(anyhow::anyhow!("ONNX Runtime initialization panicked; check libonnxruntime.so / ORT_DYLIB_PATH")))
         };
+        if let Some(reply) = request.reply {
+            let _ = reply.send(result);
+            continue;
+        }
         if request.epoch != epoch.load(Ordering::Acquire) {
             continue;
         }
@@ -1190,7 +1845,7 @@ fn analysis_loop(
 fn apply_analysis_command(
     result_epoch: u64,
     analysis: PhotoAnalysis,
-    engine: &Option<ProductHalideEngine>,
+    engine: &Option<LoadedEngine>,
     event_tx: &mpsc::Sender<BridgeEvent>,
     epoch: &Arc<AtomicU64>,
     latest: &Arc<Mutex<Option<RenderRequest>>>,
@@ -1207,6 +1862,9 @@ fn apply_analysis_command(
         });
         return;
     };
+    if product.source_epoch != result_epoch {
+        return;
+    }
     let params = latest
         .lock()
         .expect("latest render lock")
@@ -1215,21 +1873,22 @@ fn apply_analysis_command(
         .or_else(|| last_request.clone())
         .map(|request| *request.params)
         .unwrap_or_default();
-    if let Err(error) = upload_analysis_sidecars(product, &analysis, &params, event_tx) {
-        let message = format!("AI sidecar upload failed: {error:#}");
-        eprintln!("[pixelmaster] {message}");
-        let _ = event_tx.send(BridgeEvent::AnalysisFailed {
-            message,
-            epoch: result_epoch,
-        });
-        return;
-    }
+    let failures = upload_analysis_sidecars(product, &analysis, &params, Some(event_tx));
     *last_analysis = Some(analysis);
     eprintln!("[pixelmaster] analysis sidecars uploaded epoch={result_epoch}; settle render");
     let _ = event_tx.send(BridgeEvent::AnalysisReady {
         person_count: last_analysis.as_ref().map_or(0, |value| value.person_count),
+        person_previews: last_analysis
+            .as_ref()
+            .map(|value| value.person_previews.clone())
+            .unwrap_or([None, None, None, None]),
         epoch: result_epoch,
     });
+    if !failures.is_empty() {
+        let _ = event_tx.send(BridgeEvent::SidecarDegraded {
+            failed: failures.join(","),
+        });
+    }
     settle_render(engine, event_tx, epoch, latest, last_request);
 }
 
@@ -1239,8 +1898,8 @@ fn upload_analysis_sidecars(
     product: &ProductHalideEngine,
     analysis: &PhotoAnalysis,
     params: &AdjustParams,
-    event_tx: &mpsc::Sender<BridgeEvent>,
-) -> Result<()> {
+    event_tx: Option<&mpsc::Sender<BridgeEvent>>,
+) -> Vec<&'static str> {
     let mut failures: Vec<&str> = Vec::new();
     if let Some((width, height, rgba)) = portrait_mask(analysis, params.active_face) {
         match product.set_face_mask_rgba(width, height, &rgba) {
@@ -1249,9 +1908,11 @@ fn upload_analysis_sidecars(
                     "[pixelmaster] sidecar upload face_mask_rgba {}x{}",
                     width, height
                 );
-                let _ = event_tx.send(BridgeEvent::MaskOverlay(Arc::new(render_image_from_rgba(
-                    rgba, width, height,
-                ))));
+                if let Some(event_tx) = event_tx {
+                    let _ = event_tx.send(BridgeEvent::MaskOverlay(Arc::new(mask_render_image(
+                        rgba, width, height,
+                    ))));
+                }
             }
             Err(error) => {
                 eprintln!("[pixelmaster] sidecar failed face_mask: {error:#}");
@@ -1305,12 +1966,17 @@ fn upload_analysis_sidecars(
             }
         }
     }
-    if !failures.is_empty() {
-        let _ = event_tx.send(BridgeEvent::SidecarDegraded {
-            failed: failures.join(","),
-        });
-    }
-    Ok(())
+    failures
+}
+
+fn sampling_anchor(origin: [f32; 2], target: [f32; 2], width: u32, height: u32) -> [f32; 4] {
+    // The warp maps destination UV to source UV; landmark edits are forward pixels.
+    [
+        target[0] / width as f32,
+        target[1] / height as f32,
+        origin[0] / width as f32,
+        origin[1] / height as f32,
+    ]
 }
 
 fn upload_geometry(
@@ -1333,6 +1999,10 @@ fn upload_geometry(
     if !liquify.any_active() {
         return product.set_geometry_anchors(&[]);
     }
+    anyhow::ensure!(
+        analysis.source_width > 0 && analysis.source_height > 0,
+        "empty geometry source"
+    );
     let active_face = if params.active_face >= 0.0 {
         Some(params.active_face as usize)
     } else {
@@ -1353,7 +2023,12 @@ fn upload_geometry(
             .take(64)
             .enumerate()
         {
-            faces[index][anchor] = [origin[0], origin[1], target[0], target[1]];
+            faces[index][anchor] = sampling_anchor(
+                origin,
+                target,
+                analysis.source_width,
+                analysis.source_height,
+            );
         }
     }
     if faces
@@ -1363,6 +2038,54 @@ fn upload_geometry(
         return product.set_geometry_anchors(&[]);
     }
     product.set_geometry_anchors(&faces)
+}
+
+fn local_mask_rgba(bank: &[u8], mask: u8, semantic: u8) -> Option<Vec<u8>> {
+    if mask >= 6 || semantic >= 17 || bank.len() % 68 != 0 {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(bank.len() / 17);
+    for pixel in bank.chunks_exact(68) {
+        let coverage = match mask {
+            0 => (0..4)
+                .map(|slot| pixel[slot * 17 + semantic as usize])
+                .max()
+                .unwrap_or(0),
+            1 => pixel[11],
+            _ => pixel[(mask as usize - 2) * 17 + semantic as usize],
+        };
+        rgba.extend_from_slice(&[coverage, 0, 0, 0]);
+    }
+    Some(rgba)
+}
+
+fn publish_local_overlay(
+    analysis: &PhotoAnalysis,
+    mask: u8,
+    semantic: u8,
+    event_tx: &mpsc::Sender<BridgeEvent>,
+) {
+    if let Some(rgba) = analysis
+        .local_tone_bank
+        .as_deref()
+        .and_then(|bank| local_mask_rgba(bank, mask, semantic))
+    {
+        eprintln!("[pixelmaster] local overlay mask={mask} semantic={semantic}");
+        let _ = event_tx.send(BridgeEvent::MaskOverlay(Arc::new(mask_render_image(
+            rgba,
+            analysis.proxy_width,
+            analysis.proxy_height,
+        ))));
+    }
+}
+
+fn under_eye_alpha(x: f32, y: f32, eye: [f32; 3]) -> u8 {
+    if eye[2] <= 0.0 {
+        return 0;
+    }
+    let dx = (x - eye[0]) / (eye[2] * 1.6);
+    let dy = (y - eye[1] - eye[2] * 0.9) / (eye[2] * 0.75);
+    ((1.0 - ((dx * dx + dy * dy).sqrt() - 0.7) / 0.3).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
 fn portrait_mask(analysis: &PhotoAnalysis, active_face: f32) -> Option<(u32, u32, Vec<u8>)> {
@@ -1385,71 +2108,78 @@ fn portrait_mask(analysis: &PhotoAnalysis, active_face: f32) -> Option<(u32, u32
     } else {
         None
     };
+    let eyes: Vec<_> = analysis
+        .context
+        .faces
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| active_face < 0.0 || *index == active_face as usize)
+        .filter_map(|(_, face)| face.regions)
+        .flat_map(|regions| [regions.eye_l, regions.eye_r])
+        .collect();
     let mut rgba = vec![0u8; width * height * 4];
     for y in 0..height {
         for x in 0..width {
             let base = (y * width + x) * 68;
             let mut coverage = 0u8;
+            let mut body = 0u8;
             let mut protection = 0u8;
             for slot in 0..4 {
                 if active_face >= 0.0 && selected_slot != Some(slot) {
                     continue;
                 }
-                coverage = coverage.max(bank[base + slot * 17 + 3]);
+                // FaceSkin + NeckSkin. Do not use AllFace: it includes features,
+                // and a 24px proxy dilation used to eat the leftover into a nose strip.
+                coverage = coverage
+                    .max(bank[base + slot * 17 + 3])
+                    .max(bank[base + slot * 17 + 13]);
+                body = body.max(bank[base + slot * 17 + 4]);
                 for semantic in [6, 7, 8, 9, 10, 14, 15, 16] {
                     protection = protection.max(bank[base + slot * 17 + semantic]);
                 }
             }
             let out = (y * width + x) * 4;
-            rgba[out..out + 4].copy_from_slice(&[coverage, protection, 0, 255]);
+            let under_eye = if coverage == 0 {
+                0
+            } else {
+                let sx = (x as f32 + 0.5) * analysis.source_width as f32 / width as f32 - 0.5;
+                let sy = (y as f32 + 0.5) * analysis.source_height as f32 / height as f32 - 0.5;
+                eyes.iter()
+                    .map(|eye| under_eye_alpha(sx, sy, *eye))
+                    .max()
+                    .unwrap_or(0)
+            };
+            rgba[out..out + 4].copy_from_slice(&[coverage, protection, body, under_eye]);
         }
     }
-    dilate_mask_channel(&mut rgba, width, height, 1, 24);
     Some((analysis.proxy_width, analysis.proxy_height, rgba))
 }
 
-fn dilate_mask_channel(
-    rgba: &mut [u8],
-    width: usize,
-    height: usize,
-    channel: usize,
-    radius: usize,
-) {
-    let mut horizontal = rgba.to_vec();
-    for y in 0..height {
-        for x in 0..width {
-            let start = x.saturating_sub(radius);
-            let end = (x + radius + 1).min(width);
-            horizontal[(y * width + x) * 4 + channel] = (start..end)
-                .map(|sample| rgba[(y * width + sample) * 4 + channel])
-                .max()
-                .unwrap_or(0);
-        }
-    }
-    for y in 0..height {
-        for x in 0..width {
-            let start = y.saturating_sub(radius);
-            let end = (y + radius + 1).min(height);
-            rgba[(y * width + x) * 4 + channel] = (start..end)
-                .map(|sample| horizontal[(sample * width + x) * 4 + channel])
-                .max()
-                .unwrap_or(0);
-        }
-    }
-}
-
 fn settle_render(
-    engine: &Option<ProductHalideEngine>,
+    engine: &Option<LoadedEngine>,
     event_tx: &mpsc::Sender<BridgeEvent>,
     epoch: &Arc<AtomicU64>,
     latest: &Arc<Mutex<Option<RenderRequest>>>,
     last_request: &mut Option<RenderRequest>,
 ) {
     let current_epoch = epoch.load(Ordering::Acquire);
+    // Source loading and analysis share the queue. Never relabel an old source's
+    // render with a newly requested source's epoch before that source is loaded.
+    if !last_request
+        .as_ref()
+        .is_some_and(|request| request.epoch == current_epoch)
+    {
+        return;
+    }
     let Some(mut request) = latest
         .lock()
         .expect("latest render lock")
         .as_ref()
+        .filter(|request| {
+            last_request
+                .as_ref()
+                .is_some_and(|last| last.command_stage == request.command_stage)
+        })
         .cloned()
         .or_else(|| last_request.clone())
     else {
@@ -1489,6 +2219,14 @@ fn onnxruntime_likely_available() -> bool {
         .into_iter()
         .any(|dir| names.iter().any(|name| dir.join(name).is_file()))
 }
+fn mask_render_image(mut rgba: Vec<u8>, width: u32, height: u32) -> RenderImage {
+    for pixel in rgba.chunks_exact_mut(4) {
+        let alpha = (pixel[0] as u16 * 100 / 255) as u8;
+        pixel.copy_from_slice(&[255, 64, 96, alpha]);
+    }
+    render_image_from_rgba(rgba, width, height)
+}
+
 fn render_image_from_rgba(mut rgba: Vec<u8>, width: u32, height: u32) -> RenderImage {
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);
@@ -1500,7 +2238,191 @@ fn render_image_from_rgba(mut rgba: Vec<u8>, width: u32, height: u32) -> RenderI
 
 #[cfg(test)]
 mod tests {
-    use super::{histogram_bins, render_image_from_rgba};
+    use super::{
+        histogram_bins, mask_render_image, preview_dimensions, render_image_from_rgba,
+        sampling_anchor, under_eye_alpha,
+    };
+    use pm_engine::AdjustParams;
+
+    #[test]
+    fn new_source_requests_wait_for_the_matching_loaded_source() {
+        let latest = std::sync::Mutex::new(Some(super::RenderRequest {
+            id: 1,
+            command_stage: 0,
+            epoch: 2,
+            width: 1536,
+            height: 1024,
+            params: std::sync::Arc::new(AdjustParams::default()),
+        }));
+        assert!(super::take_render_request(&latest, 1, 0).is_none());
+        assert!(latest.lock().unwrap().is_some());
+        assert!(super::take_render_request(&latest, 2, 0).is_some());
+        assert!(latest.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn render_bursts_keep_one_wakeup_and_the_latest_parameters() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bridge = super::RenderBridge {
+            request_id: std::sync::atomic::AtomicU64::new(0),
+            command_stage: std::sync::atomic::AtomicU64::new(0),
+            tx,
+            latest: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(2)),
+            events: None,
+        };
+        for i in 0..100 {
+            bridge
+                .submit_render(
+                    AdjustParams {
+                        exposure: i as f32 / 100.0,
+                        ..Default::default()
+                    },
+                    1536,
+                    1024,
+                )
+                .unwrap();
+        }
+        assert!(matches!(rx.try_recv(), Ok(super::Cmd::Render(0))));
+        assert!(rx.try_recv().is_err());
+        assert!(super::take_render_request(&bridge.latest, 1, 0).is_none());
+        let request = super::take_render_request(&bridge.latest, 2, 0).unwrap();
+        assert_eq!(request.id, 100);
+        assert_eq!(request.params.exposure, 0.99);
+        bridge
+            .submit_render(AdjustParams::default(), 1536, 1024)
+            .unwrap();
+        let super::Cmd::Render(old_stage) = rx.try_recv().unwrap() else {
+            panic!("missing wakeup")
+        };
+        bridge
+            .set_curve_points(0, vec![(0.0, 0.0), (1.0, 1.0)])
+            .unwrap();
+        bridge
+            .submit_render(AdjustParams::default(), 1536, 1024)
+            .unwrap();
+        assert!(super::take_render_request(&bridge.latest, 2, old_stage).is_none());
+        assert!(matches!(rx.try_recv(), Ok(super::Cmd::SetCurve { .. })));
+        let super::Cmd::Render(new_stage) = rx.try_recv().unwrap() else {
+            panic!("missing barrier wakeup")
+        };
+        assert!(new_stage > old_stage);
+        assert_eq!(
+            super::take_render_request(&bridge.latest, 2, new_stage)
+                .unwrap()
+                .id,
+            102
+        );
+        drop(rx);
+        for _ in 0..2 {
+            assert!(bridge
+                .submit_render(AdjustParams::default(), 1536, 1024)
+                .is_err());
+            assert!(bridge.latest.lock().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn exports_request_masks_for_beauty_geometry_and_local_curves() {
+        let mut params = AdjustParams::default();
+        assert!(!super::requires_analysis(&params));
+        params.skin_whiten = 50.0;
+        assert!(super::requires_analysis(&params));
+        params.skin_whiten = 0.0;
+        params.eye_size = 20.0;
+        assert!(super::requires_analysis(&params));
+        params.eye_size = 0.0;
+        params.lt_curve_active[0] = 1;
+        assert!(super::requires_analysis(&params));
+    }
+
+    #[test]
+    fn portrait_mask_uses_face_and_neck_skin_without_dilating_features() {
+        let mut bank = vec![0u8; 2 * 68];
+        bank[3] = 200;
+        bank[13] = 90;
+        bank[7] = 255;
+        bank[68 + 7] = 255;
+        let analysis = pm_ai::analyzer::PhotoAnalysis {
+            context: pm_ai::AIContext {
+                faces: Vec::new(),
+                poses: Vec::new(),
+                model: String::new(),
+                source_key: None,
+                identity_ledger: Vec::new(),
+            },
+            source_width: 2,
+            source_height: 1,
+            proxy_width: 2,
+            proxy_height: 1,
+            person_count: 1,
+            face_mask_rgba: None,
+            local_tone_bank: Some(bank),
+            retouch_patches: Vec::new(),
+            slot_faces: [0, -1, -1, -1],
+            person_previews: [None, None, None, None],
+        };
+        let (width, height, rgba) = super::portrait_mask(&analysis, -1.0).unwrap();
+        assert_eq!((width, height), (2, 1));
+        assert_eq!(rgba[0], 200);
+        assert_eq!(rgba[1], 255);
+        assert_eq!(rgba[4], 0);
+        assert_eq!(rgba[5], 255);
+    }
+
+    #[test]
+    fn local_overlay_uses_canonical_semantic_and_person_indices() {
+        let mut bank = [0; 68];
+        bank[1] = 200;
+        bank[3] = 90;
+        bank[17 + 3] = 180;
+        bank[11] = 100;
+        assert_eq!(super::local_mask_rgba(&bank, 0, 3).unwrap()[0], 180);
+        assert_eq!(super::local_mask_rgba(&bank, 2, 3).unwrap()[0], 90);
+        assert_eq!(super::local_mask_rgba(&bank, 0, 1).unwrap()[0], 200);
+        assert_eq!(super::local_mask_rgba(&bank, 1, 0).unwrap()[0], 100);
+        assert!(super::local_mask_rgba(&bank, 0, 17).is_none());
+    }
+
+    #[test]
+    fn under_eye_region_and_overlay_keep_unselected_pixels_clear() {
+        assert_eq!(under_eye_alpha(100.0, 109.0, [100.0, 100.0, 10.0]), 255);
+        assert_eq!(under_eye_alpha(100.0, 90.0, [100.0, 100.0, 10.0]), 0);
+        let mask = mask_render_image(vec![0, 255, 0, 255, 255, 0, 0, 0], 2, 1);
+        assert_eq!(mask.as_bytes(0).unwrap()[3], 0);
+        assert_eq!(mask.as_bytes(0).unwrap()[7], 100);
+    }
+
+    #[test]
+    fn geometry_converts_forward_pixels_to_inverse_sampling_uv() {
+        assert_eq!(
+            sampling_anchor([100.0, 50.0], [80.0, 60.0], 200, 100),
+            [0.4, 0.6, 0.5, 0.5]
+        );
+    }
+
+    #[test]
+    fn preview_keeps_source_aspect_at_both_quality_levels() {
+        for edge in [1536, 4096] {
+            for source in [
+                (6000, 4000),
+                (4000, 6000),
+                (4688, 7028),
+                (4000, 4000),
+                (10000, 1000),
+            ] {
+                let (width, height) = preview_dimensions(source, edge);
+                assert_eq!(width.max(height), edge.min(source.0.max(source.1)));
+                let expected_width = height as f64 * source.0 as f64 / source.1 as f64;
+                assert!((width as f64 - expected_width).abs() <= 5.0);
+            }
+        }
+        assert_eq!(preview_dimensions((4000, 6000), 1536), (1024, 1536));
+        assert_eq!(preview_dimensions((6000, 4000), 1536), (1536, 1024));
+        assert_eq!(preview_dimensions((800, 600), 4096), (800, 600));
+        assert_eq!(preview_dimensions((600, 800), 1536), (600, 800));
+        assert_eq!(preview_dimensions((0, 0), 4096), (1, 1));
+    }
     #[test]
     fn bins_sample_bgra_channels_at_fixed_stride() {
         let mut bytes = vec![0; 4 * 4 * 4];

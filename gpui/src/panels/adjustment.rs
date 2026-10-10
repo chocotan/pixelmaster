@@ -1,45 +1,49 @@
-use std::sync::Arc;
-
-use gpui_kit::{
-    div, px, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window,
-};
-
-use crate::widgets::{
-    curve::CurveEditor,
-    histogram::HistogramView,
-    hsl_grid::HslGrid,
-    reset_slider::{ParamField, ResetSlider},
-};
 use crate::{
     bridge::RenderBridge,
-    state::{EditorState, InspectorTab, RenderState},
+    state::{EditorState, ProjectState, RenderState},
     theme,
+    widgets::{
+        curve::CurveEditor,
+        hsl_grid::HslGrid,
+        reset_slider::{ParamField, ResetSlider},
+        section,
+    },
 };
+use gpui_kit::*;
+use std::sync::Arc;
 
 pub struct AdjustmentPanel {
-    editor: Entity<EditorState>,
-    render_state: Entity<RenderState>,
-    _bridge: Arc<RenderBridge>,
-    histogram: Entity<HistogramView>,
     curve: Entity<CurveEditor>,
     hsl: Entity<HslGrid>,
     tone_rows: Vec<Entity<ResetSlider>>,
     calibration_rows: Vec<Entity<ResetSlider>>,
+    open: [bool; 4],
 }
 
 impl AdjustmentPanel {
     pub fn new(
         cx: &mut Context<Self>,
-        project: Entity<crate::state::ProjectState>,
+        project: Entity<ProjectState>,
         editor: Entity<EditorState>,
-        render_state: Entity<RenderState>,
+        _render: Entity<RenderState>,
         bridge: Arc<RenderBridge>,
     ) -> Self {
-        let histogram = cx.new(|_| HistogramView::new(render_state.clone()));
-        let curve = cx.new(|_| CurveEditor::new(project.clone(), editor.clone(), bridge.clone()));
-        let hsl = cx.new(|_| HslGrid::new(project.clone(), editor.clone(), bridge.clone()));
-        let tone_fields = [
+        let curve =
+            cx.new(|cx| CurveEditor::new(cx, project.clone(), editor.clone(), bridge.clone()));
+        let hsl = cx.new(|cx| HslGrid::new(cx, project.clone(), editor.clone(), bridge.clone()));
+        let mut rows = |fields: &[ParamField]| {
+            fields
+                .iter()
+                .map(|&field| {
+                    cx.new(|cx| {
+                        ResetSlider::new(cx, project.clone(), editor.clone(), bridge.clone(), field)
+                    })
+                })
+                .collect()
+        };
+        let tone_rows = rows(&[
+            ParamField::Kelvin,
+            ParamField::Tint,
             ParamField::Exposure,
             ParamField::Contrast,
             ParamField::Brightness,
@@ -52,156 +56,95 @@ impl AdjustmentPanel {
             ParamField::Dehaze,
             ParamField::Vibrance,
             ParamField::Saturation,
-            ParamField::Kelvin,
-            ParamField::Tint,
-        ];
-        let calibration_fields = [
+        ]);
+        let calibration_rows = rows(&[
             ParamField::CalibRh,
             ParamField::CalibRs,
             ParamField::CalibGh,
             ParamField::CalibGs,
             ParamField::CalibBh,
             ParamField::CalibBs,
-        ];
-        let tone_rows = tone_fields
-            .into_iter()
-            .map(|field| {
-                cx.new(|cx| {
-                    ResetSlider::new(cx, project.clone(), editor.clone(), bridge.clone(), field)
-                })
-            })
-            .collect();
-        let calibration_rows = calibration_fields
-            .into_iter()
-            .map(|field| {
-                cx.new(|cx| {
-                    ResetSlider::new(cx, project.clone(), editor.clone(), bridge.clone(), field)
-                })
-            })
-            .collect();
+        ]);
         Self {
-            editor,
-            render_state,
-            _bridge: bridge,
-            histogram,
             curve,
             hsl,
             tone_rows,
             calibration_rows,
+            open: [true, false, false, false],
         }
     }
 }
 
 impl Render for AdjustmentPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = self.editor.read(cx).inspector_tab;
-        let status = match &self.render_state.read(cx).engine_status {
-            crate::state::EngineStatus::Empty => "准备打开 RAW",
-            crate::state::EngineStatus::Loading => "正在加载",
-            crate::state::EngineStatus::WorkerDown(_) => "渲染器不可用",
-            crate::state::EngineStatus::Ready => "渲染器就绪",
-        };
-        let rows = self
-            .tone_rows
-            .iter()
-            .cloned()
-            .map(|row| row.into_any_element());
-        let calibration = self
-            .calibration_rows
-            .iter()
-            .cloned()
-            .map(|row| row.into_any_element());
-        let tabs = {
-            let editor = self.editor.clone();
-            div().h(px(32.0)).flex().gap_1().children(
-                [
-                    (InspectorTab::Adjust, "调整"),
-                    (InspectorTab::Curve, "曲线"),
-                    (InspectorTab::Hsl, "HSL"),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, (tab, label))| {
-                    let editor = editor.clone();
-                    div()
-                        .id(("inspector-tool", index))
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .text_sm()
-                        .text_color(theme::rgb(if tab == self.editor.read(cx).inspector_tab {
-                            theme::TEXT_PRIMARY
-                        } else {
-                            theme::TEXT_SECONDARY
-                        }))
-                        .bg(theme::rgb(if tab == self.editor.read(cx).inspector_tab {
-                            theme::ACCENT
-                        } else {
-                            theme::RAISED_BG
-                        }))
-                        .on_click(move |_, _, cx| {
-                            editor.update(cx, |state, cx| {
-                                state.inspector_tab = tab;
-                                cx.notify();
-                            })
-                        })
-                        .child(label)
-                }),
-            )
-        };
-        let body = match tab {
-            InspectorTab::Adjust => div()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_color(theme::rgb(theme::TEXT_PRIMARY))
-                        .text_sm()
-                        .child("影调"),
-                )
-                .children(rows)
-                .child(
-                    div()
-                        .mt_3()
-                        .text_color(theme::rgb(theme::TEXT_PRIMARY))
-                        .text_sm()
-                        .child("校准"),
-                )
-                .children(calibration)
-                .into_any_element(),
-            InspectorTab::Curve => self.curve.clone().into_any_element(),
-            InspectorTab::Hsl => self.hsl.clone().into_any_element(),
-            InspectorTab::Portrait | InspectorTab::LocalTone => {
-                div().child("切换到 AI Retouch 面板").into_any_element()
-            }
-        };
-        div()
-            .w(px(300.0))
-            .h_full()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tone = div()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
-            .bg(theme::rgb(theme::PANEL_BG))
-            .border_l_1()
-            .border_color(theme::rgb(theme::HAIRLINE))
-            .child(
+            .children(self.tone_rows.iter().cloned().enumerate().map(|(i, row)| {
+                div()
+                    .children(
+                        match i {
+                            0 => Some("白平衡"),
+                            2 => Some("色调"),
+                            9 => Some("偏好"),
+                            _ => None,
+                        }
+                        .map(|label| {
+                            div()
+                                .mt_2()
+                                .mb_1()
+                                .text_size(px(11.0))
+                                .text_color(theme::rgb(theme::TEXT_DISABLED))
+                                .child(label)
+                        }),
+                    )
+                    .child(row)
+            }))
+            .into_any_element();
+        let groups = [
+            ("basic-section", "基本", tone),
+            (
+                "curve-section",
+                "色调曲线",
+                self.curve.clone().into_any_element(),
+            ),
+            (
+                "hsl-section",
+                "颜色混合器",
+                self.hsl.clone().into_any_element(),
+            ),
+            (
+                "calibration-section",
+                "校准",
                 div()
                     .flex()
-                    .justify_between()
-                    .text_color(theme::rgb(theme::TEXT_SECONDARY))
-                    .child("调整")
-                    .child(status),
-            )
-            .child(self.histogram.clone())
-            .child(tabs)
-            .child(
-                div()
-                    .id("adjustment-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(body),
+                    .flex_col()
+                    .children(self.calibration_rows.iter().cloned())
+                    .into_any_element(),
+            ),
+        ];
+        div()
+            .id("adjust-scroll")
+            .size_full()
+            .min_h_0()
+            .bg(theme::rgb(theme::PANEL_BG))
+            .overflow_y_scroll()
+            .children(
+                groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (id, title, content))| {
+                        section(
+                            id,
+                            title,
+                            self.open[i],
+                            content,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open[i] = !this.open[i];
+                                cx.notify();
+                            }),
+                        )
+                    }),
             )
     }
 }

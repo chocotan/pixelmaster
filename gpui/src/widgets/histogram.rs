@@ -47,11 +47,13 @@ fn alpha(hex: u32, value: f32) -> gpui_kit::Hsla {
 
 pub struct HistogramView {
     render_state: gpui_kit::Entity<RenderState>,
+    _subscription: gpui_kit::Subscription,
 }
 
 impl HistogramView {
-    pub fn new(render_state: gpui_kit::Entity<RenderState>) -> Self {
-        Self { render_state }
+    pub fn new(cx: &mut Context<Self>, render_state: gpui_kit::Entity<RenderState>) -> Self {
+        let subscription = cx.observe(&render_state, |_, _, cx| cx.notify());
+        Self { render_state, _subscription: subscription }
     }
 }
 
@@ -115,9 +117,9 @@ impl Render for HistogramView {
                     .text_xs()
                     .text_color(theme::rgb(theme::TEXT_DISABLED))
                     .child(if samples == 0 {
-                        "RGB histogram unavailable".to_string()
+                        "直方图暂无数据".to_string()
                     } else {
-                        format!("RGB histogram · {samples} samples")
+                        format!("RGB · {samples} 个采样")
                     }),
             )
     }

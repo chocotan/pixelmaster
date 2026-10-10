@@ -5,6 +5,8 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window,
 };
 
+use gpui_kit::component::scroll::ScrollableElement;
+
 use crate::{
     bridge::RenderBridge,
     project::Project,
@@ -18,6 +20,9 @@ pub struct FilmstripPanel {
     editor: Entity<EditorState>,
     bridge: Arc<RenderBridge>,
     thumbnails: ThumbnailCache,
+    _subscription: gpui_kit::Subscription,
+    scroll: gpui_kit::ScrollHandle,
+    last_selection: Option<(Option<std::path::PathBuf>, usize)>,
 }
 
 impl FilmstripPanel {
@@ -32,7 +37,9 @@ impl FilmstripPanel {
         cx.spawn(async move |view, cx| {
             let mut revision = 0;
             loop {
-                cx.background_executor().timer(std::time::Duration::from_millis(100)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
                 let next = thumbnail_cache.revision();
                 if next != revision {
                     revision = next;
@@ -41,16 +48,21 @@ impl FilmstripPanel {
                     }
                 }
             }
-        }).detach();
+        })
+        .detach();
+        let subscription = cx.observe(&project, |_, _, cx| cx.notify());
         Self {
             project,
             editor,
             bridge,
             thumbnails,
+            _subscription: subscription,
+            scroll: gpui_kit::ScrollHandle::new(),
+            last_selection: None,
         }
     }
 
-    fn activate(&self, index: usize, cx: &mut Context<Self>) {
+    pub fn activate(&self, index: usize, cx: &mut Context<Self>) {
         let Some(project) = self.project.read(cx).store.clone() else {
             return;
         };
@@ -95,22 +107,39 @@ impl Render for FilmstripPanel {
             "[pixelmaster] filmstrip photos={} current={current}",
             photos.len()
         );
+        let selection = (
+            self.project
+                .read(cx)
+                .store
+                .as_ref()
+                .and_then(|p| p.path.clone()),
+            current,
+        );
+        if self.last_selection.as_ref() != Some(&selection) {
+            self.scroll.scroll_to_item(current);
+            self.last_selection = Some(selection);
+        }
         let items = photos.into_iter().enumerate().map(|(index, photo)| {
             let view = view.clone();
             let path = photo.path.clone();
-            self.thumbnails.request(&path);
             let thumbnail = self.thumbnails.get(&path);
             div()
                 .id(("filmstrip-photo", index))
-                .w(px(96.0))
-                .h(px(72.0))
+                .relative()
+                .w(px(98.0))
+                .h(px(86.0))
+                .p_1()
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .bg(theme::rgb(theme::RAISED_BG))
-                .border_b_1()
+                .bg(theme::rgb(if index == current {
+                    0x555555
+                } else {
+                    theme::RAISED_BG
+                }))
+                .border_1()
                 .border_color(theme::rgb(if index == current {
                     theme::ACCENT
                 } else {
@@ -122,27 +151,49 @@ impl Render for FilmstripPanel {
                     theme::TEXT_SECONDARY
                 }))
                 .text_xs()
+                .child(self.thumbnails.visible_request(path.clone()))
                 .child(if let Some(image) = thumbnail {
                     img(image).size_full().into_any_element()
                 } else {
                     div()
                         .text_color(theme::rgb(theme::TEXT_DISABLED))
-                        .child("缩略图加载中")
+                        .child(if self.thumbnails.is_failed(&path) {
+                            "预览不可用"
+                        } else {
+                            "缩略图加载中"
+                        })
                         .into_any_element()
+                })
+                .tooltip({
+                    let name = format!(
+                        "{} · {}",
+                        index + 1,
+                        path.file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default()
+                    );
+                    move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                    }
                 })
                 .on_click(move |_, _, cx| view.update(cx, |panel, cx| panel.activate(index, cx)))
         });
         div()
-            .h(px(88.0))
+            .id("filmstrip-scroll")
+            .w_full()
+            .min_w_0()
+            .h_full()
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_1()
             .px_3()
-            .overflow_hidden()
+            .overflow_x_scroll()
+            .track_scroll(&self.scroll)
             .bg(theme::rgb(theme::PANEL_BG))
             .border_t_1()
             .border_color(theme::rgb(theme::HAIRLINE))
             .children(items)
+            .horizontal_scrollbar(&self.scroll)
     }
 }

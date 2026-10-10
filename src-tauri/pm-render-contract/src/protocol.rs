@@ -22,8 +22,8 @@ pub const MAX_PROTOCOL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
-pub const RENDER_SCHEMA_REVISION: u64 = 13;
-pub const AOT_PIPELINE_REVISION: u64 = 24;
+pub const RENDER_SCHEMA_REVISION: u64 = 14;
+pub const AOT_PIPELINE_REVISION: u64 = 26;
 pub const RENDER_PARAMETER_FLOATS: usize = 1792;
 
 pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
@@ -108,6 +108,12 @@ pub mod render_parameter_index {
     pub const LOCAL_ADJUSTMENT_MAX_RECORDS: usize = crate::LOCAL_ADJUSTMENT_RECORDS;
     pub const LOCAL_ADJUSTMENT_RECORD_VALUES: usize = 13;
     pub const LOCAL_ADJUSTMENT_VALUE_COUNT: usize = 12;
+    // Cosmetic controls follow the complete sparse local bank (175 + 110 * 13).
+    pub const BODY_SKIN_UNIFORM: usize = 1605;
+    pub const DARK_CIRCLE: usize = 1606;
+    pub const TEETH_WHITE: usize = 1607;
+    pub const EYE_BRIGHT: usize = 1608;
+    pub const EYE_RED: usize = 1609;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]

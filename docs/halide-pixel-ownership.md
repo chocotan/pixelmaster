@@ -115,8 +115,13 @@ The fixed seed is part of the compile-time graph identity rather than a caller-c
 
 ## Reference Adoption Policy
 
+- LightCraft's color math and preview LRU are additionally approved by the current
+  user-requested adaptation, pinned at `b70ae1741e8236757377ca85eecaafb8788a82ab`.
+  Their MIT license, source hashes, transformations and owning checks are recorded
+  in `docs/third-party/lightcraft-adaptation.md`. Color math remains inside the
+  existing Halide graph; the upstream runtime renderer and schedules are not imported.
 - `photo-manufactura` commit `73ad62137133dce613476c6640c5c20bf2ef5bd8` is architecture study material only. Its in-process JIT, OpenCV/Qt operation stack, CPU fallback, unpinned backend selection, full-frame planar conversions, boolean cache, and untiled export are not valid PixelMaster owners. Its GPL-3.0 source is not copied while PixelMaster has no finalized root project license.
-- Only sources present at the fixed official Halide v21 commit `b629c80de18f1534ec71fddd8b567aa7027a0876` may be adapted into the product pipeline. A post-v21 local app example may inform structure only when the required APIs are independently verified in the stock v21 archive.
+- Halide-source adaptations must be present at the fixed official Halide v21 commit `b629c80de18f1534ec71fddd8b567aa7027a0876`; the separately pinned LightCraft math above is the explicit additional source. A post-v21 local app example may inform structure only when the required APIs are independently verified in the stock v21 archive.
 - Each adapted upstream implementation must record source repository, exact commit, path, source SHA-256, license, transformation summary, target PixelMaster owner, and owning contract tests in `halide/upstream-sources.toml`. Original copyright and license notices stay with substantial copied code.
 - App schedules are not authoritative. PixelMaster keeps manual preview/export schedules, pinned per-backend AOT targets, revisioned caches, the resource budget, worker isolation, sealed mappings, and no-JIT packaging. The release contains independent CUDA (`host-cuda-cuda_capability_86`), OpenCL (`host-opencl-cl_half`), and CPU (`host`) workers and selects them in that order only after a real representative render, product source-cache preview, and fused adjusted product render probe. RunGen, autoschedulers, ImageIO drivers, trace tags, runtime JIT, and in-process backend switching are not product dependencies.
 - U6 may use v21 `unsharp`, `bilateral_grid`, `local_laplacian`, and `compositing` math as bounded algorithm references. Parameter-independent work belongs in revisioned cache AOT; parameter-dependent operations remain compile-time graph modules under the one top-level render realization. U7 may adapt v21 `resize` coordinate/kernel rules for tiled export without importing its app driver or generic runtime layout dispatch.

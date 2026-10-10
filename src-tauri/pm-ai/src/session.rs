@@ -30,7 +30,10 @@ fn build_session(model_path: &str, cuda: bool) -> Result<Session> {
     let builder = Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let builder = if cuda {
         builder
-            .with_execution_providers([ort::ep::CUDA::default().build()])
+            .with_execution_providers([ort::ep::CUDA::default()
+                .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+                .with_conv_max_workspace(false)
+                .build()])
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
     } else {
         builder

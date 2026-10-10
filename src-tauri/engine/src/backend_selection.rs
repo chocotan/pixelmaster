@@ -198,6 +198,7 @@ fn candidate_roots(current_exe: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(parent) = current_exe.parent() {
         roots.push(parent.to_path_buf());
+        roots.push(parent.join("halide-workers"));
         if let Some(grandparent) = parent.parent() {
             roots.push(grandparent.to_path_buf());
         }
@@ -567,6 +568,21 @@ mod tests {
             CONTRACT_VERSION,
             backend.target()
         )
+    }
+
+    #[test]
+    fn packaged_workers_are_discovered_without_an_override() {
+        let root = temp_root();
+        let bundle = root.join("pixelmaster-gpui");
+        let workers = bundle.join("halide-workers");
+        std::fs::create_dir_all(&workers).unwrap();
+        worker(&workers, HalideBackend::Cuda, "exit 9");
+        worker(&workers, HalideBackend::Cpu, &successful_probe(HalideBackend::Cpu));
+        let roots = candidate_roots(&bundle.join("pixelmaster-gpui"));
+        let resolved = resolve_from_roots(&roots).unwrap();
+        assert_eq!(resolved.backend, HalideBackend::Cpu);
+        assert_eq!(resolved.path, workers.join("pm-halide-worker-cpu"));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -5,6 +5,7 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window,
 };
 
+
 use crate::{
     bridge::RenderBridge,
     state::{AnalysisStatus, EditorState, RenderState},
@@ -18,6 +19,8 @@ pub struct PortraitPanel {
     render_state: Entity<RenderState>,
     bridge: Arc<RenderBridge>,
     rows: Vec<Entity<ResetSlider>>,
+    open: [bool; 4],
+    _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
 impl PortraitPanel {
@@ -63,12 +66,18 @@ impl PortraitPanel {
                 })
             })
             .collect();
+        let subscriptions = vec![
+            cx.observe(&render_state, |_, _, cx| cx.notify()),
+            cx.observe(&editor, |_, _, cx| cx.notify()),
+        ];
         Self {
             project,
             editor,
             render_state,
             bridge,
             rows,
+            open: [true, true, false, false],
+            _subscriptions: subscriptions,
         }
     }
 }
@@ -114,99 +123,79 @@ impl Render for PortraitPanel {
         };
         let project = self.project.clone();
         let target = self.editor.read(cx).params.active_face;
-        let editor = self.editor.clone();
-        let bridge = self.bridge.clone();
+        let target_label = |face: f32| if face < 0.0 { "所有人".to_string() } else { format!("人脸 {}", face as u8 + 1) };
+        // Choices come from the analysis result, so an absent face cannot be targeted.
+        let choices: Vec<f32> = std::iter::once(-1.0).chain((0..person_count).map(|i| i as f32)).collect();
+        let target_valid = target < 0.0 || (target as u32) < person_count;
         let target_row = div()
             .flex()
             .items_center()
             .gap_2()
             .child(
                 div()
-                    .w(px(76.0))
+                    .w(px(theme::LABEL_W))
+                    .flex_shrink_0()
                     .text_color(theme::rgb(theme::TEXT_SECONDARY))
                     .text_sm()
                     .child("目标"),
             )
             .child(
-                div()
-                    .id("portrait-target")
-                    .flex_1()
-                    .h(px(28.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_2()
-                    .bg(theme::rgb(theme::RAISED_BG))
-                    .text_color(theme::rgb(theme::AI_ACCENT))
-                    .child(if target < 0.0 {
-                        "所有人".to_string()
-                    } else {
-                        format!("人脸 {}", target as u8 + 1)
-                    })
-                    .on_click(move |_, _, cx| {
-                        editor.update(cx, |state, cx| {
-                            let active = if state.params.active_face < 0.0 {
-                                person_count
-                            } else {
-                                state.params.active_face as u32
-                            };
-                            let next = (active + 1) % (person_count + 1).max(1);
-                            state.params.active_face = if next == person_count {
-                                -1.0
-                            } else {
-                                next as f32
-                            };
-                            cx.notify();
-                        });
-                        let params = editor.read(cx).params;
-                        let _ = bridge.refresh_face_mask(params.active_face);
-                        let _ = bridge.refresh_geometry(params);
-                        project.update(cx, |state, cx| {
-                            if let Some(index) = state.current {
-                                state.sync_from_editor(index, &editor.read(cx));
+                div().flex_1().flex().flex_wrap().gap_1().children(choices.into_iter().enumerate().map(|(i, face)| {
+                    let editor = self.editor.clone();
+                    let bridge = self.bridge.clone();
+                    let project = project.clone();
+                    let active = target == face;
+                    div()
+                        .id(("portrait-target", i))
+                        .h(px(26.0))
+                        .px_2()
+                        .flex()
+                        .items_center()
+                        .text_sm()
+                        .cursor_pointer()
+                        .bg(theme::rgb(if active { theme::ACCENT } else { theme::RAISED_BG }))
+                        .text_color(theme::rgb(if active { theme::ON_ACCENT } else { theme::TEXT_SECONDARY }))
+                        .child(target_label(face))
+                        .on_click(move |_, _, cx| {
+                            editor.update(cx, |state, cx| {
+                                state.params.active_face = face;
                                 cx.notify();
-                            }
-                        });
-                    }),
+                            });
+                            let params = editor.read(cx).params;
+                            let _ = bridge.refresh_face_mask(params.active_face);
+                            let _ = bridge.refresh_geometry(params);
+                            project.update(cx, |state, cx| {
+                                if let Some(index) = state.current {
+                                    state.sync_from_editor(index, &editor.read(cx));
+                                    cx.notify();
+                                }
+                            });
+                        })
+                }))
+                .children((!target_valid).then(|| div().text_xs().text_color(theme::rgb(theme::HISTO_R)).child(format!("已保存的{}不在本次识别结果中", target_label(target)))))
             );
+        let groups = [
+            ("skin-section", "皮肤", 0..6),
+            ("skin-color-section", "肤色", 6..11),
+            ("features-section", "眼部与牙齿", 11..15),
+            ("geometry-section", "面部形体", 15..25),
+        ];
         div()
-            .w(px(300.0))
+            .id("portrait-scroll")
+            .w_full()
             .h_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
+            .min_h_0()
             .bg(theme::rgb(theme::PANEL_BG))
-            .child(
-                div()
-                    .text_color(theme::rgb(theme::AI_ACCENT))
-                    .text_sm()
-                    .child("人像精修"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(theme::rgb(theme::AI_ACCENT))
-                    .child(analysis_label)
-                    .children(retry_button),
-            )
-            .children(analysis_error.into_iter().map(|message| {
-                div()
-                    .text_xs()
-                    .text_color(theme::rgb(theme::HISTO_R))
-                    .child(message)
+            .overflow_y_scroll()
+            .child(div().p_3().flex().flex_col().gap_2()
+                .child(div().flex().items_center().gap_2().text_xs()
+                    .text_color(theme::rgb(theme::TEXT_SECONDARY)).child(analysis_label).children(retry_button))
+                .children(analysis_error.into_iter().map(|message| div().text_xs().text_color(theme::rgb(theme::HISTO_R)).child(message)))
+                .child(target_row))
+            .children(groups.into_iter().enumerate().map(|(i,(id,title,range))| {
+                crate::widgets::section(id,title,self.open[i],
+                    div().flex().flex_col().children(self.rows[range].iter().cloned()),
+                    cx.listener(move |this,_,_,cx| { this.open[i] = !this.open[i]; cx.notify(); }))
             }))
-            .child(target_row)
-            .child(
-                div()
-                    .id("portrait-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .children(self.rows.iter().cloned().map(|row| row.into_any_element())),
-            )
     }
 }

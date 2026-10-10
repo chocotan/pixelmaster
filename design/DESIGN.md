@@ -1,44 +1,51 @@
 # PixelMaster Design Language
 
-## Product Context
-PixelMaster is a professional desktop AI portrait-retouching application for commercial & wedding photographers (competitor to PixCake / 像素蛋糕). The UI must feel like a precision instrument: dark, dense, calm, and content-first. The photograph is the hero; chrome recedes.
+## Direction
 
-## Platform
-Desktop application (Windows / macOS), min window 1440×900, designed for 1920×1080 and 4K. Dense information layout like Lightroom / Capture One / DaVinci Resolve — NOT a mobile or marketing web layout.
+Professional native desktop photo editor. The user-approved reference is Lightroom Classic's workspace structure, adapted to PixelMaster's real functionality. The photograph is primary; neutral, compact chrome stays secondary. Approved prototype: `prototypes/classic/index.html`.
 
-## Color
-- Theme: dark only for editing surfaces.
-- Canvas / app background: #16181D (near-black neutral, zero color cast so it never pollutes color judgment)
-- Panel background: #1E2128
-- Raised / floating surface (dialogs, dropdowns): #262A33 with 1px border #333845
-- Divider / hairline: #2B303B
-- Primary accent (selection, active tool, key CTA): desaturated indigo-blue #6E8BFF — used sparingly
-- AI-feature accent: soft violet #9B7BFF for AI portrait-retouch controls, to distinguish AI magic from manual tools
-- Text primary: #E8EAF0; text secondary: #9BA1AE; text disabled: #5A606D
-- Semantic: success #4CAF7D, warning #E0A44B, error #E05C5C
-- Histogram RGB channel tints: #E05C5C / #4CAF7D / #5C8DE0
-- Never use pure black #000 or pure white #FFF for large surfaces.
+## Workspace
 
-## Typography
-- UI font: Inter (with "PingFang SC" / "Microsoft YaHei" fallback for CJK).
-- Numeric/readout font: "JetBrains Mono" or tabular-nums Inter for EXIF, values, filenames.
-- Scale: 11px micro labels, 12px panel labels, 13px body, 14px section headers (600 weight), 20px page titles.
-- Slider rows: label left (secondary color), numeric value right (mono, editable), track center.
+- Top: 58px brand/module bar. PixelMaster / 图库 / 修改照片 / 人像精修 / 导出.
+- Left: 238px, collapsible navigator, actual project list with photo counts, and current file metadata. Import/export commands remain at the bottom.
+- Center: 36px breadcrumb and panel-toggle bar, flexible photograph area, 38px image toolbar. The image keeps its aspect ratio with 20px minimum canvas padding.
+- Right: 312px. Shared histogram and global/portrait/local tool selectors. Independent collapsible Basic, Tone Curve, Color Mixer and Calibration groups; portrait controls grouped by skin, color, eyes/teeth and geometry.
+- Bottom: 130px full-width filmstrip including 30px project/filename bar. Horizontal scrolling, selected thumbnail visible, collapses to the header.
+- Side-panel toggles remain accessible when either sidebar is hidden. F6/F7/F8 toggle filmstrip/left/right; numeric inputs retain keyboard focus only while editing.
+- Minimum native window remains 1440x900 logical pixels; 1x and 2x DPI are tested. Wider windows give extra room to the center, not arbitrarily enlarged controls.
 
-## Spacing & Density
-- 4px base grid. Panel padding 12px. Slider row height 28px. Section group spacing 16px.
-- Icon buttons 28×28px; tool rail buttons 36×36px.
-- Corner radius: 6px panels/cards, 4px buttons/inputs, 999px pills/toggles.
+## Colors
 
-## Iconography
-- Thin 1.5px stroke line icons (Lucide-style), monochrome, accent color only when active.
+| Role | Color |
+|---|---|
+| Application/header | #191919 |
+| Panels | #242424 |
+| Canvas | #4B4B4B |
+| Toolbar/raised | #303030 |
+| Divider | #3D3D3D |
+| Raised border | #575757 |
+| Primary text | #E1E1E1 |
+| Secondary text | #B5B5B5 |
+| Disabled text | #8A8A8A |
+| Selection accent | #B8C9DF |
+| Text on accent | #191919 |
+| AI secondary accent | #C4CBD5 |
 
-## Key Components
-- Filmstrip: bottom bar, 72px thumbnails, thin accent border on selection, rating dots & AI-badge on thumbs.
-- Adjustment slider: custom two-tone track, subtle glow on hover, reset on double-click.
-- Before/After compare: split-view divider with draggable handle.
-- Histogram panel: top-right of inspector, RGB overlay curves.
-- Mask overlay toggle: shows AI segmentation mask as colored overlay on canvas.
-- Batch export queue: progress list with per-file progress bars and thumbnail.
-- Toolbar (left rail): Library / Develop / AI Retouch / Export modes.
-- Preset cards: horizontal scroll chips with mini preview thumbnails.
+Avoid large blue/purple surfaces. RGB chart colors retain semantic meaning; they are not decorative accents.
+
+## Typography And Controls
+
+- 12px parameter labels; 13px editable numeric values in monospace; 11px metadata and helper states; 16px app identity.
+- 42px parameter rows: label/value on the first line, full-width slider underneath. Do not truncate numerical values or wrap labels into adjacent rows.
+- Group headers 37px, with a disclosure chevron and left-aligned text. Each group can expand independently.
+- Use bundled gpui/Lucide icons and tooltips for familiar actions. Native buttons retain keyboard focus and disabled semantics.
+- Project cards retain a stable cover region and one-line ellipsis title with a full tooltip.
+- Functional tools only: do not add simulated presets, edit history, maps or printing panels.
+- Fit and 100% only change view scale; before/after compare is press-and-hold and restores edited state on release.
+
+## Validation
+
+Current layout gate: `bash scripts/verify-ui-layout.sh` (delegates to `verify-classic-layout.py`).
+Use `PM_UI_SCALE=2` for high-DPI and `PM_UI_BIN` for an explicit packaged app. No worker override or prewarm is used by default. `PM_CLASSIC_WORKER` is an explicit controlled-backend option for development comparisons.
+
+Earlier `screens/` mockups and pre-Classic coordinate scripts are historical references, not the current native layout contract.

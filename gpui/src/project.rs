@@ -284,26 +284,45 @@ impl Project {
     }
 }
 
+enum SaveMessage {
+    Schedule(Project),
+    Flush(mpsc::Sender<Result<()>>),
+}
+
 pub struct SaveDebouncer {
-    tx: mpsc::Sender<Project>,
+    tx: mpsc::Sender<SaveMessage>,
+}
+
+fn save_pending(pending: &mut HashMap<PathBuf, Project>) -> Result<()> {
+    let mut errors = Vec::new();
+    pending.retain(|_, project| match project.save() {
+        Ok(()) => false,
+        Err(error) => { errors.push(format!("{error:#}")); true }
+    });
+    if !errors.is_empty() { bail!("{}", errors.join("; ")); }
+    Ok(())
 }
 
 impl SaveDebouncer {
     pub fn new() -> Arc<Self> {
-        let (tx, rx) = mpsc::channel::<Project>();
+        let (tx, rx) = mpsc::channel::<SaveMessage>();
         thread::Builder::new()
             .name("pixelmaster-project-save".into())
             .spawn(move || {
-                while let Ok(mut project) = rx.recv() {
-                    loop {
-                        match rx.recv_timeout(Duration::from_millis(500)) {
-                            Ok(next) => project = next,
-                            Err(mpsc::RecvTimeoutError::Timeout) => break,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                let mut pending = HashMap::new();
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(SaveMessage::Schedule(project)) => {
+                            if let Some(path) = project.path.clone() { pending.insert(path, project); }
                         }
-                    }
-                    if let Err(error) = project.save() {
-                        eprintln!("[pixelmaster] project save failed: {error}");
+                        Ok(SaveMessage::Flush(reply)) => { let _ = reply.send(save_pending(&mut pending)); }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Err(error) = save_pending(&mut pending) { eprintln!("[pixelmaster] project save failed: {error:#}"); }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            let _ = save_pending(&mut pending);
+                            return;
+                        }
                     }
                 }
             })
@@ -312,8 +331,18 @@ impl SaveDebouncer {
     }
 
     pub fn schedule(&self, project: &Project) {
-        let _ = self.tx.send(project.clone());
+        let _ = self.tx.send(SaveMessage::Schedule(project.clone()));
     }
+
+    pub fn flush(&self) -> Result<()> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(SaveMessage::Flush(tx)).map_err(|_| anyhow::anyhow!("save thread stopped"))?;
+        rx.recv().context("save thread stopped before flush")?
+    }
+}
+
+impl Drop for SaveDebouncer {
+    fn drop(&mut self) { let _ = self.flush(); }
 }
 
 pub fn project_root() -> Result<PathBuf> {
@@ -467,23 +496,7 @@ fn apply_local_masks(params: &mut AdjustParams, value: &Value) {
         };
         let offset = record * LOCAL_ADJUSTMENT_VALUES;
         if offset + LOCAL_ADJUSTMENT_VALUES <= params.lt_adjustment_bank.len() {
-            for (index, name) in [
-                "ltExposure",
-                "ltContrast",
-                "ltBrightness",
-                "ltHighlights",
-                "ltShadows",
-                "ltWhites",
-                "ltBlacks",
-                "ltTexture",
-                "ltClarity",
-                "ltDehaze",
-                "ltVibrance",
-                "ltSaturation",
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            for (index, name) in LOCAL_KEYS.into_iter().enumerate() {
                 if let Some(value) = slot.get(name).and_then(Value::as_f64) {
                     params.lt_adjustment_bank[offset + index] = value as f32;
                 }
@@ -520,37 +533,32 @@ fn merge_local_snapshot(value: &mut Value, params: &AdjustParams, curves: &HashM
         let bank = &params.lt_adjustment_bank[offset..offset + LOCAL_ADJUSTMENT_VALUES];
         let hsl = &params.lt_hsl_bank[hsl_offset..hsl_offset + 24];
         let has_curve = curves.contains_key(&(record as u8)) || params.lt_curve_active[record] != 0;
+        let key = record_key(record);
         if bank.iter().all(|v| v.abs() <= f32::EPSILON)
             && hsl.iter().all(|v| v.abs() <= f32::EPSILON)
             && !has_curve
         {
+            // Zeroed records must not resurrect from an older snapshot on reload.
+            if let Some(slot) = map.get_mut(&key).and_then(Value::as_object_mut) {
+                // Keep the empty slot: its presence means this target was created.
+                // Resetting its values must not delete the user's mask template.
+                for name in LOCAL_KEYS.iter().chain(["hsl", "curves"].iter()) {
+                    slot.remove(*name);
+                }
+            }
             continue;
         }
         let slot = map
-            .entry(record_key(record))
+            .entry(key)
             .or_insert_with(|| Value::Object(Map::new()));
         let Some(slot) = slot.as_object_mut() else {
             continue;
         };
-        for (name, value) in [
-            "ltExposure",
-            "ltContrast",
-            "ltBrightness",
-            "ltHighlights",
-            "ltShadows",
-            "ltWhites",
-            "ltBlacks",
-            "ltTexture",
-            "ltClarity",
-            "ltDehaze",
-            "ltVibrance",
-            "ltSaturation",
-        ]
-        .into_iter()
-        .zip(bank)
-        {
+        for (name, value) in LOCAL_KEYS.into_iter().zip(bank) {
             if value.abs() > f32::EPSILON {
                 slot.insert(name.into(), Value::from(*value));
+            } else {
+                slot.remove(name);
             }
         }
         let hsl_rows: Vec<Value> = hsl
@@ -559,14 +567,33 @@ fn merge_local_snapshot(value: &mut Value, params: &AdjustParams, curves: &HashM
             .collect();
         if hsl.iter().any(|v| v.abs() > f32::EPSILON) {
             slot.insert("hsl".into(), Value::Array(hsl_rows));
+        } else {
+            slot.remove("hsl");
         }
         if let Some(curve) = curves.get(&(record as u8)) {
             slot.insert("curves".into(), serde_json::to_value(curve).unwrap());
+        } else {
+            slot.remove("curves");
         }
     }
 }
 
-fn record_key(record: usize) -> String {
+const LOCAL_KEYS: [&str; 12] = [
+    "ltExposure",
+    "ltContrast",
+    "ltBrightness",
+    "ltHighlights",
+    "ltShadows",
+    "ltWhites",
+    "ltBlacks",
+    "ltTexture",
+    "ltClarity",
+    "ltDehaze",
+    "ltVibrance",
+    "ltSaturation",
+];
+
+pub fn record_key(record: usize) -> String {
     if record < 102 {
         format!("{}:{}", record / 17 + 1, record % 17)
     } else {
@@ -588,6 +615,26 @@ fn qt_created_pmp_loads() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debounce_keeps_pending_saves_for_each_project() {
+        let root = std::env::temp_dir().join(format!("pixelmaster-save-{}-{}", std::process::id(), SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&root).unwrap();
+        let a = Project { version: 2, current: -1, photos: vec![], path: Some(root.join("a.pmp")) };
+        let b = Project { path: Some(root.join("b.pmp")), ..a.clone() };
+        let saves = SaveDebouncer::new();
+        saves.schedule(&a);
+        saves.schedule(&b);
+        thread::sleep(Duration::from_millis(900));
+        assert!(a.path.as_ref().unwrap().exists(), "switching projects discarded A's pending save");
+        assert!(b.path.as_ref().unwrap().exists());
+        let mut updated = a.clone();
+        updated.photos.push(PhotoEntry::new(root.join("photo.png")));
+        saves.schedule(&updated);
+        saves.flush().unwrap();
+        assert_eq!(Project::load(a.path.as_ref().unwrap()).unwrap().photos.len(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn existing_qt_project_load_save_round_trip_when_available() {
@@ -637,6 +684,30 @@ mod tests {
             .unwrap_or(true));
         let _ = std::fs::remove_file(target);
     }
+    #[test]
+    fn reset_keeps_created_local_mask_without_resurrecting_values() {
+        let input = serde_json::json!({
+            "version": 2, "current": 0,
+            "photos": [{"path": "/tmp/a.ARW", "params": {"localMasks": {"1:0": {"ltExposure": 1.0, "hsl": [[5,0,0]], "curves": [[[0,0],[0.5,0.9],[1,1]]], "vendorNote": "keep"}}}}]
+        });
+        let mut project: Project = serde_json::from_value(input).unwrap();
+        assert_eq!(project.photos[0].params.lt_adjustment_bank[0], 1.0);
+        assert_eq!(project.photos[0].params.lt_curve_active[0], 1);
+        project.sync_photo(0, AdjustParams::default(), identity_curves(), &HashMap::new());
+        project.path = Some(PathBuf::from("/tmp/test.pmp"));
+        let output = serde_json::to_value(&project).unwrap();
+        let slot = &output["photos"][0]["params"]["localMasks"]["1:0"];
+        assert_eq!(slot["vendorNote"], "keep");
+        assert!(slot.get("ltExposure").is_none() && slot.get("hsl").is_none() && slot.get("curves").is_none());
+        assert!(output["photos"][0]["params"]["localMasks"].get("1:0").is_some());
+        let reloaded: Project = serde_json::from_value(output).unwrap();
+        assert_eq!(reloaded.photos[0].params.lt_adjustment_bank[0], 0.0);
+        assert_eq!(reloaded.photos[0].params.lt_hsl_bank[0], 0.0);
+        assert_eq!(reloaded.photos[0].params.lt_curve_active[0], 0);
+        assert!(reloaded.photos[0].local_curves.is_empty());
+        assert!(reloaded.photos[0].local_masks.as_object().is_some_and(|masks| masks.contains_key("1:0")));
+    }
+
     #[test]
     fn qt_nested_params_round_trip_and_legacy_aliases() {
         let input = serde_json::json!({

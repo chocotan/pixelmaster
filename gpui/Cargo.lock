@@ -5211,6 +5211,7 @@ dependencies = [
  "anyhow",
  "gpui-kit",
  "image",
+ "log",
  "pm-ai",
  "pm-engine",
  "serde",

@@ -5,7 +5,10 @@ use gpui_kit::{
     IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Render,
     ScrollDelta, ScrollWheelEvent, StatefulInteractiveElement, Styled, Window,
 };
-use pm_engine::AdjustParams;
+use gpui_kit::{
+    component::{tooltip::Tooltip, Icon, IconName},
+    Pixels, Size,
+};
 
 use crate::{
     bridge::RenderBridge,
@@ -13,6 +16,8 @@ use crate::{
     state::{AppMode, EditorState, EngineStatus, RenderState},
     theme,
 };
+use pm_engine::AdjustParams;
+use gpui_kit::component::WindowExt;
 
 pub struct CanvasView {
     render_state: Entity<RenderState>,
@@ -24,15 +29,99 @@ pub struct CanvasView {
     pan_y: f32,
     last_pointer: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     comparing: bool,
+    hires_sent: Option<(bool, [u32; 4])>,
+    poll_started: bool,
+    viewport_size: Size<Pixels>,
+    viewport_origin: gpui_kit::Point<Pixels>,
+    _subscriptions: Vec<gpui_kit::Subscription>,
+}
+
+fn anchored_pan(
+    old_zoom: f32,
+    new_zoom: f32,
+    pan: (f32, f32),
+    cursor_from_center: (f32, f32),
+) -> (f32, f32) {
+    let ratio = new_zoom / old_zoom;
+    (
+        cursor_from_center.0 - (cursor_from_center.0 - pan.0) * ratio,
+        cursor_from_center.1 - (cursor_from_center.1 - pan.1) * ratio,
+    )
+}
+
+/// Visible source-space rectangle for the current view. Origin/size are the
+/// laid-out preview image in window space; the source shares its aspect ratio.
+fn visible_source_rect(
+    origin_x: f32,
+    origin_y: f32,
+    image_w: f32,
+    image_h: f32,
+    source_size: (u32, u32),
+    viewport_size: Size<Pixels>,
+) -> Option<[i64; 4]> {
+    if image_w <= 0.0 || image_h <= 0.0 {
+        return None;
+    }
+    let sx = (f32::from(viewport_size.width) * 0.0 - origin_x) / image_w * source_size.0 as f32;
+    let sy = (f32::from(viewport_size.height) * 0.0 - origin_y) / image_h * source_size.1 as f32;
+    let sw = f32::from(viewport_size.width) / image_w * source_size.0 as f32;
+    let sh = f32::from(viewport_size.height) / image_h * source_size.1 as f32;
+    Some([
+        sx.floor() as i64,
+        sy.floor() as i64,
+        sw.ceil() as i64,
+        sh.ceil() as i64,
+    ])
+}
+
+/// Clamp a source-space rect to the source bounds and the render contract's
+/// preview envelope (4096 wide, 8192 tall, 25M pixels).
+fn clamp_hires_region(rect: Option<[i64; 4]>, source: (u32, u32)) -> Option<[u32; 4]> {
+    const MAX_W: i64 = 4_096;
+    const MAX_H: i64 = 8_192;
+    const MAX_PIXELS: i64 = 25_165_824;
+    let [x, y, w, h] = rect?;
+    let (mut x, mut y, mut w, mut h) = (x.max(0), y.max(0), w.max(0), h.max(0));
+    x = x.min(source.0 as i64).min(MAX_W);
+    y = y.min(source.1 as i64).min(MAX_H);
+    w = w.min(source.0 as i64 - x).min(MAX_W);
+    h = h.min(source.1 as i64 - y).min(MAX_H);
+    while w > 0 && h > 0 && w * h > MAX_PIXELS {
+        if w >= h {
+            w /= 2;
+        } else {
+            h /= 2;
+        }
+    }
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    Some([x as u32, y as u32, w as u32, h as u32])
 }
 
 impl CanvasView {
     pub fn new(
+        cx: &mut Context<Self>,
         render_state: Entity<RenderState>,
         editor: Entity<EditorState>,
         project: Entity<ProjectState>,
         bridge: Arc<RenderBridge>,
     ) -> Self {
+        let subscriptions = vec![
+            cx.observe(&render_state, |view, state, cx| {
+                let status = state.read(cx).engine_status.clone();
+                if matches!(status, EngineStatus::Loading | EngineStatus::Empty) {
+                    view.zoom = 1.0;
+                    view.pan_x = 0.0;
+                    view.pan_y = 0.0;
+                    view.last_pointer = None;
+                    view.comparing = false;
+                    view.hires_sent = None;
+                }
+                cx.notify();
+            }),
+            cx.observe(&editor, |_, _, cx| cx.notify()),
+        ];
         Self {
             render_state,
             editor,
@@ -43,16 +132,105 @@ impl CanvasView {
             pan_y: 0.0,
             last_pointer: None,
             comparing: false,
+            hires_sent: None,
+            poll_started: false,
+            viewport_size: gpui_kit::size(px(1.0), px(1.0)),
+            viewport_origin: point(px(0.0), px(0.0)),
+            _subscriptions: subscriptions,
         }
     }
 
+    pub fn fit(&mut self, cx: &mut Context<Self>) {
+        self.zoom = 1.0;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        cx.notify();
+    }
+
+
+    pub fn actual_size(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let source = self.render_state.read(cx).source_size;
+        if source.0 == 0 || source.1 == 0 {
+            return;
+        }
+        let fit = (f32::from(self.viewport_size.width) / source.0 as f32)
+            .min(f32::from(self.viewport_size.height) / source.1 as f32);
+        self.zoom = 1.0 / (fit * window.scale_factor()).max(0.0001);
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        cx.notify();
+    }
+
+    pub fn is_fit(&self) -> bool {
+        self.zoom == 1.0 && self.pan_x == 0.0 && self.pan_y == 0.0
+    }
+
+    /// Preview quality of the displayed frame relative to the decoded source.
+    pub fn preview_quality(&self, cx: &gpui_kit::App) -> Option<String> {
+        let state = self.render_state.read(cx);
+        let (frame, source) = (state.frame_size, state.source_size);
+        if frame.0 == 0 || source.0 == 0 {
+            return None;
+        }
+        Some(if frame.0 >= source.0 && frame.1 >= source.1 {
+            "原图分辨率".into()
+        } else {
+            format!(
+                "预览 {}×{} · 原图 {}×{}",
+                frame.0, frame.1, source.0, source.1
+            )
+        })
+    }
+
+    pub fn compare_button(&self, view: Entity<Self>, ready: bool) -> impl IntoElement {
+        let down = view.clone();
+        let up = view.clone();
+        div()
+            .id("canvas-compare")
+            .size(px(30.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::rgb(if self.comparing {
+                theme::HAIRLINE
+            } else {
+                theme::RAISED_BG
+            }))
+            .text_color(theme::rgb(if ready {
+                theme::TEXT_PRIMARY
+            } else {
+                theme::TEXT_DISABLED
+            }))
+            .tooltip(|w, cx| Tooltip::new("按住对比原图").build(w, cx))
+            .child(Icon::new(IconName::Replace).size(px(16.0)))
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                if ready {
+                    down.update(cx, |v, cx| v.compare_start(cx));
+                }
+                cx.stop_propagation();
+            })
+            .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                up.update(cx, |v, cx| v.compare_end(cx));
+                cx.stop_propagation();
+            })
+            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                view.update(cx, |v, cx| v.compare_end(cx))
+            })
+    }
+
     pub fn compare_start(&mut self, cx: &mut Context<Self>) {
-        if self.comparing {
+        if self.comparing || self.render_state.read(cx).frame.is_none() {
             return;
         }
         self.comparing = true;
         eprintln!("[pixelmaster] compare start");
-        let _ = self.bridge.submit_render(AdjustParams::default(), 1536, 1024);
+        let state = self.render_state.read(cx);
+        let size = state.frame_size;
+        if size.0 > 0
+            && (state.source_frame.is_none() || state.source_frame_size != size)
+        {
+            let _ = self.bridge.request_source_frame(size.0, size.1);
+        }
         cx.notify();
     }
 
@@ -62,34 +240,204 @@ impl CanvasView {
         }
         self.comparing = false;
         eprintln!("[pixelmaster] compare end");
-        let _ = self
-            .bridge
-            .submit_render(self.editor.read(cx).params, 1536, 1024);
         cx.notify();
     }
 
-    fn retry(&self, cx: &mut Context<Self>) {
-        let _ = self
+    /// Request a native-resolution tile of the visible region once the preview
+    /// frame is being upscaled. Identity (compare) tiles use default params.
+    fn poll_hires(&mut self, cx: &mut Context<Self>) {
+        let state = self.render_state.read(cx);
+        let (frame_size, source_size) = (state.frame_size, state.source_size);
+        if std::env::var_os("PM_UI_TRACE").is_some() {
+            eprintln!("[pixelmaster] poll_hires frame={frame_size:?} source={source_size:?}");
+        }
+        if frame_size.0 == 0 || frame_size.1 == 0 || source_size.0 == 0 || source_size.1 == 0 {
+            return;
+        }
+        let fit = (f32::from(self.viewport_size.width) / frame_size.0 as f32)
+            .min(f32::from(self.viewport_size.height) / frame_size.1 as f32);
+        let scale = fit * self.zoom;
+        if std::env::var_os("PM_UI_TRACE").is_some() {
+            eprintln!(
+                "[pixelmaster] poll_hires viewport={:?} frame={frame_size:?} zoom={} fit={fit:.3} scale={scale:.3} comparing={} have={}",
+                self.viewport_size,
+                self.zoom,
+                self.comparing,
+                if self.comparing { state.hires_source.is_some() } else { state.hires.is_some() }
+            );
+        }
+        if scale <= 1.05 {
+            self.hires_sent = None;
+            return;
+        }
+        let identity = self.comparing;
+        let have = if identity {
+            state.hires_source.is_some()
+        } else {
+            state.hires.is_some()
+        };
+        // 参数刚变过（交互渲染还在落）时先不发：避免每次新帧都作废
+        // 刚到的高清块，形成“永远在等高清”的循环。
+        let settling = state
+            .frame_at
+            .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(400));
+        if !have && settling {
+            return;
+        }
+        let image_w = frame_size.0 as f32 * scale;
+        let image_h = frame_size.1 as f32 * scale;
+        let origin_x = (f32::from(self.viewport_size.width) - image_w) / 2.0 + self.pan_x;
+        let origin_y = (f32::from(self.viewport_size.height) - image_h) / 2.0 + self.pan_y;
+        let rect = clamp_hires_region(
+            visible_source_rect(
+                origin_x,
+                origin_y,
+                image_w,
+                image_h,
+                source_size,
+                self.viewport_size,
+            ),
+            source_size,
+        );
+        drop(state);
+        let Some(rect) = rect else {
+            return;
+        };
+        // 已有同区域块才跳过；新帧清掉旧块后（have=false），即使矩形
+        // 未变也要重发，否则放大视图会一直停留在拉伸预览上。
+        if have && self.hires_sent == Some((identity, rect)) {
+            return;
+        }
+        let params = if identity {
+            AdjustParams::default()
+        } else {
+            self.editor.read(cx).params
+        };
+        if self
             .bridge
-            .submit_render(self.editor.read(cx).params, 1536, 1024);
+            .request_hires_region(rect[0], rect[1], rect[2], rect[3], params, identity)
+            .is_ok()
+        {
+            self.hires_sent = Some((identity, rect));
+        }
+    }
+
+    fn retry(&self, cx: &mut Context<Self>) {
+        let editor = self.editor.read(cx);
+        let result = if let Some(path) = self.project.read(cx).source_path.clone() {
+            self.bridge.load_source(path).and_then(|_| {
+                self.bridge
+                    .restore_editor(editor.params, &editor.curves, &editor.local_curves)
+            })
+        } else {
+            self.bridge.submit_render(editor.params, 1536, 1024)
+        };
+        if let Err(error) = result {
+            eprintln!("[pixelmaster] retry failed: {error:#}");
+        }
     }
 
     fn editor_overlay_enabled(&self, cx: &Context<Self>) -> bool {
-        self.editor.read(cx).mask_overlay_enabled && self.editor.read(cx).mask_overlay.is_some()
+        let editor = self.editor.read(cx);
+        !self.comparing
+            && editor.shows_mask_overlay()
+            && (editor.mask_overlay_enabled || editor.mask_hover.is_some())
+            && editor.mask_overlay.is_some()
     }
 
-    fn zoom_by(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.zoom = (self.zoom * (1.0 + delta)).clamp(0.1, 8.0);
+    fn zoom_at(
+        &mut self,
+        delta: f32,
+        pointer: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let old_zoom = self.zoom;
+        let new_zoom = (old_zoom * (1.0 + delta)).clamp(0.1, 8.0);
+        if (new_zoom - old_zoom).abs() < f32::EPSILON {
+            return;
+        }
+        // Keep the source pixel under the cursor fixed while the scale changes.
+        // The viewport origin is irrelevant because both terms use the same window space.
+        let center = point(
+            self.viewport_origin.x + self.viewport_size.width / 2.0,
+            self.viewport_origin.y + self.viewport_size.height / 2.0,
+        );
+        let cursor_x = f32::from(pointer.x) - f32::from(center.x);
+        let cursor_y = f32::from(pointer.y) - f32::from(center.y);
+        let (pan_x, pan_y) = anchored_pan(
+            old_zoom,
+            new_zoom,
+            (self.pan_x, self.pan_y),
+            (cursor_x, cursor_y),
+        );
+        self.pan_x = pan_x;
+        self.pan_y = pan_y;
+        self.zoom = new_zoom;
         cx.notify();
     }
 }
 
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn clamp_hires_region_respects_source_and_envelope() {
+        let clamped = super::clamp_hires_region(Some([0, 0, 999_999, 999_999]), (4688, 7028));
+        assert_eq!(clamped, Some([0, 0, 4_096, 3_514]));
+        let offset = super::clamp_hires_region(Some([-50, 7_000, 2_000, 4_000]), (4688, 7028));
+        assert_eq!(offset, Some([0, 7_000, 2_000, 28]));
+        assert_eq!(super::clamp_hires_region(None, (4688, 7028)), None);
+        assert_eq!(
+            super::clamp_hires_region(Some([10, 10, 0, 500]), (4688, 7028)),
+            None
+        );
+    }
+
+    #[test]
+    fn zoom_anchor_keeps_the_source_point_under_the_cursor() {
+        let pan = (10.0, -5.0);
+        let cursor = (100.0, 40.0);
+        let next = super::anchored_pan(1.0, 2.0, pan, cursor);
+        let before = ((cursor.0 - pan.0) / 1.0, (cursor.1 - pan.1) / 1.0);
+        let after = ((cursor.0 - next.0) / 2.0, (cursor.1 - next.1) / 2.0);
+        assert!((before.0 - after.0).abs() < f32::EPSILON);
+        assert!((before.1 - after.1).abs() < f32::EPSILON);
+    }
+}
+
 impl Render for CanvasView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.poll_started {
+            self.poll_started = true;
+            let view = cx.entity();
+            cx.spawn(async move |view, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(150))
+                        .await;
+                    if view.update(cx, |v, cx| v.poll_hires(cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let view = cx.entity();
         let render_state = self.render_state.read(cx);
+        if std::env::var_os("PM_UI_TRACE").is_some() {
+            eprintln!(
+                "[pixelmaster] canvas render frame={:?} gpu_ms={:?}",
+                render_state.frame_size, render_state.last_gpu_ms
+            );
+        }
         let frame = render_state.frame.clone();
-        let mask_overlay = if self.editor_overlay_enabled(cx) {
+        let source_frame = render_state.source_frame.clone();
+        let hires = render_state.hires.clone();
+        let hires_rect = render_state.hires_rect;
+        let hires_source = render_state.hires_source.clone();
+        let hires_source_rect = render_state.hires_source_rect;
+        let source_size = render_state.source_size;
+        let comparing = self.comparing;
+        let mask_overlay = if !comparing && self.editor_overlay_enabled(cx) {
             self.editor.read(cx).mask_overlay.clone()
         } else {
             None
@@ -111,12 +459,17 @@ impl Render for CanvasView {
         let gpu_ms = render_state.last_gpu_ms;
         let _ = render_state;
 
+        let frame_bounds_view = view.clone();
         let image_layer = frame.map(|frame| {
             canvas(
-                move |bounds, _, _| {
-                    (bounds, frame.clone(), mask_overlay.clone(), zoom, pan_x, pan_y)
+                move |bounds, _, cx| {
+                    frame_bounds_view.update(cx,|v,_| {
+                        v.viewport_origin = bounds.origin;
+                        v.viewport_size = bounds.size;
+                    });
+                    (bounds, frame.clone(), source_frame.clone(), hires.clone(), hires_rect, hires_source.clone(), hires_source_rect, source_size, mask_overlay.clone(), zoom, pan_x, pan_y, comparing)
                 },
-                move |bounds, (viewport, frame, mask_overlay, zoom, pan_x, pan_y), window, _| {
+                move |bounds, (viewport, frame, source_frame, hires, hires_rect, hires_source, hires_source_rect, source_size, mask_overlay, zoom, pan_x, pan_y, comparing), window, _| {
                     if frame_size.0 == 0 || frame_size.1 == 0 {
                         return;
                     }
@@ -135,23 +488,61 @@ impl Render for CanvasView {
                             + (viewport.size.height - image_size.height) / 2.0
                             + px(pan_y),
                     );
-                    let _ = window.paint_image(
-                        bounds,
-                        gpui_kit::Bounds { origin, size: image_size },
-                        Corners::default(),
-                        frame,
-                        0,
-                        false,
-                    );
-                    if let Some(mask_overlay) = mask_overlay {
-                        let _ = window.paint_image(
+                    if std::env::var_os("PM_UI_TRACE").is_some() {
+                        eprintln!("[pixelmaster] canvas paint viewport={:?} image={:?} origin={:?} zoom={zoom}", viewport, image_size, origin);
+                    }
+                    let mut paint = |image: std::sync::Arc<gpui_kit::RenderImage>, rect: Option<[u32; 4]>| {
+                        let target = match rect {
+                            Some([rx0, ry0, rw0, rh0]) if source_size.0 > 0 && source_size.1 > 0 => {
+                                gpui_kit::Bounds {
+                                    origin: point(
+                                        px(f32::from(origin.x)
+                                            + rx0 as f32 / source_size.0 as f32
+                                                * f32::from(image_size.width)),
+                                        px(f32::from(origin.y)
+                                            + ry0 as f32 / source_size.1 as f32
+                                                * f32::from(image_size.height)),
+                                    ),
+                                    size: gpui_kit::size(
+                                        px(rw0 as f32 / source_size.0 as f32
+                                            * f32::from(image_size.width)),
+                                        px(rh0 as f32 / source_size.1 as f32
+                                            * f32::from(image_size.height)),
+                                    ),
+                                }
+                            }
+                            Some(_) => return,
+                            None => gpui_kit::Bounds { origin, size: image_size },
+                        };
+                        if let Err(error) = window.paint_image(
                             bounds,
-                            gpui_kit::Bounds { origin, size: image_size },
+                            target,
                             Corners::default(),
-                            mask_overlay,
+                            image,
                             0,
                             false,
-                        );
+                        ) {
+                            eprintln!("[pixelmaster] canvas paint failed: {error:#}");
+                        }
+                    };
+                    let has_source = source_frame.is_some();
+                    if let Some(source) = source_frame {
+                        paint(source, None);
+                    }
+                    if comparing {
+                        if let Some(hires_source) = hires_source {
+                            paint(hires_source, Some(hires_source_rect));
+                        } else if !has_source {
+                            paint(frame, None);
+                        }
+                    } else {
+                        paint(frame, None);
+                        if let Some(hires) = hires {
+                            paint(hires, Some(hires_rect));
+                        }
+                    }
+                    if let Some(mask_overlay) = mask_overlay {
+                        paint(mask_overlay, None);
                     }
                 },
             )
@@ -166,7 +557,7 @@ impl Render for CanvasView {
             .min_w_0()
             .min_h_0()
             .overflow_hidden()
-            .bg(theme::rgb(theme::APP_BG))
+            .bg(theme::rgb(theme::CANVAS_BG))
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
                 down_view.update(cx, |view, cx| {
                     view.last_pointer = Some(event.position);
@@ -205,12 +596,15 @@ impl Render for CanvasView {
                         ScrollDelta::Lines(delta) => delta.y * 0.08,
                         ScrollDelta::Pixels(delta) => f32::from(delta.y) * 0.002,
                     };
-                    view.update(cx, |view, cx| view.zoom_by(amount, cx));
+                    view.update(cx, |view, cx| view.zoom_at(amount, event.position, cx));
                 }
             })
             .on_key_down({
                 let view = view.clone();
-                move |event, _, cx| {
+                move |event, window, cx| {
+                    if window.has_focused_input(cx) {
+                        return;
+                    }
                     if matches!(event.keystroke.key.as_str(), "\\" | "backslash") {
                         view.update(cx, |view, cx| view.compare_start(cx));
                         cx.stop_propagation();
@@ -247,7 +641,7 @@ impl Render for CanvasView {
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(theme::rgb(theme::HAIRLINE)));
 
         if let Some(image_layer) = image_layer {
-            viewport = viewport.child(image_layer);
+            viewport = viewport.child(div().absolute().inset_0().p_5().child(image_layer));
         } else if !status.is_empty() {
             let editor = self.editor.clone();
             viewport = viewport.child(
@@ -267,43 +661,41 @@ impl Render for CanvasView {
                             .px_3()
                             .py_2()
                             .bg(theme::rgb(theme::ACCENT))
-                            .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                            .text_color(theme::rgb(theme::ON_ACCENT))
                             .on_click(move |_, _, cx| {
                                 editor.update(cx, |state, cx| {
-                                    state.mode = AppMode::Library;
+                                    state.set_mode(AppMode::Library);
                                     cx.notify();
                                 });
                             })
-                            .child("打开照片"),
+                            .child("前往图库"),
                     ),
             );
         }
-        let compare_down = view.clone();
-        let compare_up = view.clone();
-        viewport = viewport.child(
-            div()
-                .id("canvas-compare")
-                .absolute()
-                .top_2()
-                .right_2()
-                .px_2()
-                .py_1()
-                .bg(theme::rgb(theme::RAISED_BG))
-                .text_color(theme::rgb(theme::TEXT_PRIMARY))
-                .child("对比")
-                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                    compare_down.update(cx, |view, cx| {
-                        view.compare_start(cx);
-                        cx.stop_propagation();
-                    });
-                })
-                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-                    compare_up.update(cx, |view, cx| {
-                        view.compare_end(cx);
-                        cx.stop_propagation();
-                    });
-                }),
-        );
+        if self.editor_overlay_enabled(cx) {
+            let editor = self.editor.clone();
+            viewport = viewport.child(
+                div()
+                    .id("canvas-overlay-off")
+                    .absolute()
+                    .top_2()
+                    .right_2()
+                    .px_2()
+                    .py_1()
+                    .bg(theme::rgb(theme::RAISED_BG))
+                    .text_xs()
+                    .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                    .cursor_pointer()
+                    .child("隐藏蒙版范围")
+                    .on_click(move |_, _, cx| {
+                        editor.update(cx, |state, cx| {
+                            state.mask_overlay_enabled = false;
+                            cx.notify();
+                        });
+                    }),
+            );
+        }
+
         if let Some(message) = worker_error {
             let retry_view = view.clone();
             viewport = viewport.child(
@@ -320,15 +712,25 @@ impl Render for CanvasView {
                     .border_1()
                     .border_color(theme::rgb(theme::HISTO_R))
                     .text_color(theme::rgb(theme::TEXT_PRIMARY))
-                    .child(format!("渲染失败：{message}"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .child(format!("渲染失败：{message}")),
+                    )
                     .child(
                         div()
                             .id("canvas-retry")
+                            .flex_shrink_0()
                             .px_2()
                             .py_1()
                             .bg(theme::rgb(theme::ACCENT))
+                            .text_color(theme::rgb(theme::ON_ACCENT))
                             .child("重试")
-                            .on_click(move |_, _, cx| retry_view.update(cx, |view, cx| view.retry(cx))),
+                            .on_click(move |_, _, cx| {
+                                retry_view.update(cx, |view, cx| view.retry(cx))
+                            }),
                     ),
             );
         }
@@ -339,7 +741,7 @@ impl Render for CanvasView {
                     .bottom_3()
                     .right_3()
                     .text_color(theme::rgb(theme::TEXT_DISABLED))
-                    .child(format!("GPU {:.1} ms", gpu_ms)),
+                    .child(format!("渲染 {:.1} ms", gpu_ms)),
             );
         }
         viewport

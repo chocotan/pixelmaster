@@ -4,7 +4,8 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 build_root="${PM_BUILD_ROOT:-$repo_root/build}"
-worker_dir="${PM_WORKER_DIR:-$build_root/backend-workers-v24}"
+source "$repo_root/scripts/lib/worker-version.sh"
+worker_dir="${PM_WORKER_DIR:-$build_root/backend-workers-$PM_WORKER_VERSION}"
 package_dir="${PM_GPUI_PACKAGE_DIR:-$build_root/pixelmaster-gpui}"
 
 mkdir -p "$build_root"
@@ -29,6 +30,9 @@ cargo build --manifest-path "$repo_root/gpui/Cargo.toml" --release
 rm -rf "$package_dir"
 mkdir -p "$package_dir/halide-workers"
 install -m 755 "$repo_root/gpui/target/release/pixelmaster-gpui" "$package_dir/pixelmaster-gpui"
+mkdir -p "$package_dir/licenses"
+install -m 644 "$repo_root/docs/third-party/lightcraft-LICENSE-MIT.txt" \
+  "$package_dir/licenses/lightcraft-LICENSE-MIT.txt"
 for backend in cuda opencl cpu; do
   if [[ -x "$worker_dir/pm-halide-worker-$backend" ]]; then
     install -m 755 "$worker_dir/pm-halide-worker-$backend" "$package_dir/halide-workers/pm-halide-worker-$backend"

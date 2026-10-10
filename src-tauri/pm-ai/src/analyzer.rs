@@ -46,6 +46,8 @@ pub struct PhotoAnalysis {
     pub retouch_patches: Vec<RetouchPatch>,
     /// Person slot -> face index, -1 when the slot is unused.
     pub slot_faces: [i32; 4],
+    /// 64px JPEG face crops for person slots 0..3.
+    pub person_previews: [Option<Vec<u8>>; 4],
 }
 
 enum OptionalModel<T> {
@@ -143,6 +145,7 @@ impl NativePhotoAnalyzer {
                 face.regions = crate::derive_regions(face);
             }
         }
+        let person_previews = slot_previews(&proxy, &faces, slot_faces);
         for face in &mut faces {
             transform.face_to_source(face);
         }
@@ -167,6 +170,7 @@ impl NativePhotoAnalyzer {
             local_tone_bank,
             retouch_patches,
             slot_faces,
+            person_previews,
         })
     }
 
@@ -483,6 +487,49 @@ fn proxy_dimensions(source_width: u32, source_height: u32) -> Result<(u32, u32)>
     })
 }
 
+fn slot_previews(
+    proxy: &image::RgbImage,
+    faces: &[Face],
+    slot_faces: [i32; 4],
+) -> [Option<Vec<u8>>; 4] {
+    let mut previews = [None, None, None, None];
+    for (slot, face_index) in slot_faces.into_iter().enumerate() {
+        let Ok(index) = usize::try_from(face_index) else {
+            continue;
+        };
+        let Some(face) = faces.get(index) else {
+            continue;
+        };
+        previews[slot] = face_preview_jpeg(proxy, face.bbox);
+    }
+    previews
+}
+
+fn face_preview_jpeg(proxy: &image::RgbImage, bbox: [f32; 4]) -> Option<Vec<u8>> {
+    let width = proxy.width() as f32;
+    let height = proxy.height() as f32;
+    if width < 2.0 || height < 2.0 {
+        return None;
+    }
+    let x1 = bbox[0].clamp(0.0, width - 1.0);
+    let y1 = bbox[1].clamp(0.0, height - 1.0);
+    let x2 = bbox[2].max(x1 + 1.0).clamp(1.0, width);
+    let y2 = bbox[3].max(y1 + 1.0).clamp(1.0, height);
+    let cx = (x1 + x2) * 0.5;
+    let cy = (y1 + y2) * 0.5;
+    let side = (x2 - x1).max(y2 - y1).max(8.0) * 1.15;
+    let x0 = (cx - side * 0.5).clamp(0.0, width - 1.0).round() as u32;
+    let y0 = (cy - side * 0.5).clamp(0.0, height - 1.0).round() as u32;
+    let x1 = (cx + side * 0.5).clamp((x0 + 1) as f32, width).round() as u32;
+    let y1 = (cy + side * 0.5).clamp((y0 + 1) as f32, height).round() as u32;
+    let crop = image::imageops::crop_imm(proxy, x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+        .to_image();
+    let thumb = image::imageops::thumbnail(&crop, 64, 64);
+    let mut out = std::io::Cursor::new(Vec::new());
+    thumb.write_to(&mut out, image::ImageFormat::Jpeg).ok()?;
+    Some(out.into_inner())
+}
+
 fn analysis_proxy(decoded: &pm_engine::DecodedImage) -> Result<image::RgbImage> {
     let (source_width, source_height) = (decoded.width, decoded.height);
     let (width, height) = proxy_dimensions(source_width, source_height)?;
@@ -693,5 +740,13 @@ mod tests {
         let regions = face.regions.unwrap();
         assert_eq!(regions.eye_l, [1000.0, 500.0, 40.0]);
         assert_eq!(regions.mouth, [2000.0, 1500.0, 80.0, 40.0]);
+    }
+
+    #[test]
+    fn face_preview_jpeg_returns_a_small_jpeg() {
+        let proxy = image::RgbImage::from_pixel(32, 32, image::Rgb([40, 80, 120]));
+        let bytes = super::face_preview_jpeg(&proxy, [4.0, 4.0, 20.0, 20.0]).unwrap();
+        assert!(bytes.starts_with(&[0xFF, 0xD8]));
+        assert!(bytes.len() > 32);
     }
 }

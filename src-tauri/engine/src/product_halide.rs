@@ -12,12 +12,12 @@ use anyhow::{bail, Context, Result};
 use pm_render_contract::{
     build_inpaint_bundle, ElementType, GpuIdentity, MappingDescriptor, MappingRole, RenderExtent,
     RenderRegion, RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions,
-    AOT_PIPELINE_REVISION, MAX_PREVIEW_HEIGHT, MAX_PREVIEW_PIXELS, MAX_PREVIEW_WIDTH,
+    AOT_PIPELINE_REVISION, MAX_INPAINT_PATCH_EDGE, MAX_INPAINT_PATCHES, MAX_PREVIEW_HEIGHT, MAX_PREVIEW_PIXELS, MAX_PREVIEW_WIDTH,
     RENDER_SCHEMA_REVISION,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 /// Default product export core-tile edge.
 ///
@@ -25,6 +25,34 @@ use std::sync::{Mutex, RwLock};
 /// `RenderExtent::preview`. 4096×4096 stays under `MAX_PREVIEW_PIXELS` and keeps the
 /// worker device footprint bounded for 100MP canvases.
 pub const PRODUCT_EXPORT_TILE_EDGE: u32 = 4_096;
+
+fn inpaint_tiles(source_width: u32, source_height: u32, patches: &[([u32; 4], &[u8])]) -> Result<Vec<([u32; 4], Vec<u8>)>> {
+    let mut count = 0u64;
+    for &(rect, rgba) in patches {
+        let [x, y, width, height] = rect;
+        anyhow::ensure!(width > 0 && height > 0 && u64::from(x) + u64::from(width) <= u64::from(source_width)
+            && u64::from(y) + u64::from(height) <= u64::from(source_height), "repair patch is outside its source");
+        anyhow::ensure!(u64::from(width) * u64::from(height) * 4 == rgba.len() as u64, "repair patch byte length mismatch");
+        count += u64::from(width.div_ceil(MAX_INPAINT_PATCH_EDGE)) * u64::from(height.div_ceil(MAX_INPAINT_PATCH_EDGE));
+    }
+    anyhow::ensure!(count <= MAX_INPAINT_PATCHES as u64, "repair needs {count} tiles; maximum is {MAX_INPAINT_PATCHES}");
+    let mut tiles = Vec::with_capacity(count as usize);
+    for &([x, y, width, height], rgba) in patches {
+        for top in (0..height).step_by(MAX_INPAINT_PATCH_EDGE as usize) {
+            for left in (0..width).step_by(MAX_INPAINT_PATCH_EDGE as usize) {
+                let w = (width - left).min(MAX_INPAINT_PATCH_EDGE);
+                let h = (height - top).min(MAX_INPAINT_PATCH_EDGE);
+                let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+                for row in top..top + h {
+                    let start = ((row as usize * width as usize) + left as usize) * 4;
+                    bytes.extend_from_slice(&rgba[start..start + w as usize * 4]);
+                }
+                tiles.push(([x + left, y + top, w, h], bytes));
+            }
+        }
+    }
+    Ok(tiles)
+}
 
 #[derive(Debug, Clone)]
 struct CurveState {
@@ -45,8 +73,9 @@ struct ActiveSource {
     source_revision: u64,
     width: u32,
     height: u32,
-    /// Host-retained interleaved RGBA-f16 used for AI ROI readback without wgpu.
-    pixels_f16: Vec<u8>,
+    /// Immutable host RGBA-f16, shared by render snapshots and AI ROI reads.
+    /// Cloning a source must not copy the full RAW on every slider update.
+    pixels_f16: Arc<[u8]>,
     encoding: SourceEncoding,
 }
 
@@ -208,7 +237,7 @@ impl ProductHalideEngine {
             source_revision,
             width: decoded.width,
             height: decoded.height,
-            pixels_f16: decoded.pixels_f16.clone(),
+            pixels_f16: Arc::from(decoded.pixels_f16.as_slice()),
             encoding: decoded.encoding,
         };
         if let Err(error) = self.engine.load_decoded_source(decoded, baseline) {
@@ -785,7 +814,8 @@ impl ProductHalideEngine {
         let built = if patches.is_empty() {
             build_inpaint_bundle(source.width, source.height, source.source_revision, &[])?
         } else {
-            let owned = patches
+            let tiles = inpaint_tiles(source.width, source.height, patches)?;
+            let owned = tiles
                 .iter()
                 .map(|(rect, rgba)| pm_render_contract::InpaintBundlePatch {
                     source_rect: *rect,
@@ -836,6 +866,61 @@ impl ProductHalideEngine {
         let mapping = self
             .engine
             .request_adjusted_frame(snapshot, extent, parameters)?;
+        let rgba = mapping.as_slice().to_vec();
+        Ok(Frame {
+            rgba,
+            width: out_w,
+            height: out_h,
+            gpu_ms: started.elapsed().as_secs_f64() * 1000.0,
+            mip: 0,
+        })
+    }
+
+    /// Adjusted render of a source-space region at native resolution (1:1).
+    /// Used for the zoomed canvas overlay; the rect must fit the preview envelope.
+    pub fn render_region_rgba(
+        &self,
+        origin_x: u32,
+        origin_y: u32,
+        out_w: u32,
+        out_h: u32,
+        params: &AdjustParams,
+    ) -> Result<Frame> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        let extent = RenderExtent::preview(out_w, out_h)
+            .context("requested region extent exceeds product envelope")?;
+        let region = RenderRegion::export_tile(
+            extent,
+            origin_x,
+            origin_y,
+            source.width,
+            source.height,
+            0,
+        )
+        .context("requested region outside source canvas")?;
+        self.ensure_local_hsl_sidecar(params)?;
+        let params_revision = self.next_params_revision.fetch_add(1, Ordering::Relaxed);
+        let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
+        let snapshot = self.snapshot_template(&source, params_revision, generation)?;
+        let sidecars = self.current_sidecars(&source, &snapshot)?;
+        let parameters = HalideParameterSnapshot::new(params_revision, *params, sidecars)?;
+        let started = std::time::Instant::now();
+        let mapping = self
+            .engine
+            .request_adjusted_export_region(snapshot, region, parameters)?;
         let rgba = mapping.as_slice().to_vec();
         Ok(Frame {
             rgba,
@@ -1395,6 +1480,42 @@ fn natural_cubic_eval(points: &[(f32, f32)], x: f32) -> f32 {
         + (t3 - 2.0 * t2 + t) * h * m[i]
         + (-2.0 * t3 + 3.0 * t2) * y1
         + (t3 - t2) * h * m[i + 1]
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+
+    #[test]
+    fn active_source_snapshots_share_the_immutable_pixel_buffer() {
+        let source = ActiveSource {
+            source_id: 1,
+            source_revision: 1,
+            width: 1,
+            height: 1,
+            pixels_f16: Arc::from([0u8; 8]),
+            encoding: SourceEncoding::LinearSrgb,
+        };
+        let snapshot = source.clone();
+        assert!(Arc::ptr_eq(&source.pixels_f16, &snapshot.pixels_f16));
+        assert_eq!(Arc::strong_count(&source.pixels_f16), 2);
+        drop(source);
+        assert_eq!(&*snapshot.pixels_f16, &[0u8; 8]);
+    }
+
+    #[test]
+    fn large_repair_patches_are_tiled_without_resampling() {
+        let rgba: Vec<u8> = (0..1025 * 2 * 4).map(|i| (i % 251) as u8).collect();
+        let tiles = inpaint_tiles(2048, 100, &[([5, 6, 1025, 2], &rgba)]).unwrap();
+        assert_eq!(tiles.len(), 2);
+        assert_eq!(tiles[0].0, [5, 6, 1024, 2]);
+        assert_eq!(tiles[1].0, [1029, 6, 1, 2]);
+        for row in 0..2 {
+            assert_eq!(&tiles[0].1[row*4096..(row+1)*4096], &rgba[row*4100..row*4100+4096]);
+            assert_eq!(&tiles[1].1[row*4..(row+1)*4], &rgba[row*4100+4096..(row+1)*4100]);
+        }
+        assert!(inpaint_tiles(10, 10, &[([0, 0, 2, 2], &[0; 4])]).is_err());
+    }
 }
 
 fn normalized_curve_points(points: &[(f32, f32)]) -> Vec<(f32, f32)> {

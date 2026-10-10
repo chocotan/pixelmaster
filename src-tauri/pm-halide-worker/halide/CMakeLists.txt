@@ -146,6 +146,10 @@ target_compile_options(pm_u3_generator_contract PRIVATE -Wall -Wextra -Wpedantic
 
 enable_testing()
 add_test(NAME pm_u3_generator_contract COMMAND pm_u3_generator_contract)
+add_executable(pm_lightcraft_color_contract tests/lightcraft_color_contract.cpp)
+target_link_libraries(pm_lightcraft_color_contract PRIVATE Halide::Halide)
+target_compile_options(pm_lightcraft_color_contract PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pm_lightcraft_color_contract COMMAND pm_lightcraft_color_contract)
 
 add_custom_target(pm_u1_artifacts ALL
   DEPENDS pm_runtime pm_u1_candidate pm_candidate_bridge pm_source_bridge pm_ai_bridge
@@ -160,6 +164,7 @@ add_custom_target(pm_u1_artifacts ALL
           pm_u4_warp_build pm_u4_byte_sidecar_cache pm_u4_float_sidecar_cache
           pm_u4_mask_cache pm_u4_render_geometry
           pm_u5_render_preview pm_u5_render_export pm_u3_generator_contract
+          pm_lightcraft_color_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE}
           ${PM_U5_PREVIEW_HEADER} ${PM_U5_PREVIEW_C_SOURCE}
           ${PM_U5_PREVIEW_DEVICE_CODE}

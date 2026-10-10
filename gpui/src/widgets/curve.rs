@@ -1,4 +1,3 @@
-use gpui_kit::base::ElementExt;
 use gpui_kit::{
     canvas, div, point, px, quad, size, Bounds, Context, Entity, InteractiveElement, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, PathBuilder, Render,
@@ -73,6 +72,15 @@ fn remove_curve_point(points: &mut Vec<(f32, f32)>, index: usize) -> bool {
     true
 }
 
+fn hit_curve_point(points: &[(f32, f32)], bounds: Bounds<gpui_kit::Pixels>, position: gpui_kit::Point<gpui_kit::Pixels>) -> Option<usize> {
+    points.iter().enumerate().filter_map(|(index, &(x, y))| {
+        let dx = f32::from(bounds.origin.x + bounds.size.width * x - position.x);
+        let dy = f32::from(bounds.origin.y + bounds.size.height * (1.0 - y) - position.y);
+        let distance = dx * dx + dy * dy;
+        (distance <= 100.0).then_some((index, distance))
+    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(index, _)| index)
+}
+
 pub struct CurveEditor {
     project: Entity<ProjectState>,
     editor: Entity<EditorState>,
@@ -81,14 +89,17 @@ pub struct CurveEditor {
     dragging: Option<usize>,
     bounds: Bounds<gpui_kit::Pixels>,
     local_record: Option<u8>,
+    _subscription: gpui_kit::Subscription,
 }
 
 impl CurveEditor {
     pub fn new(
+        cx: &mut Context<Self>,
         project: Entity<ProjectState>,
         editor: Entity<EditorState>,
         bridge: Arc<RenderBridge>,
     ) -> Self {
+        let subscription = cx.observe(&editor, |_, _, cx| cx.notify());
         Self {
             project,
             editor,
@@ -97,22 +108,34 @@ impl CurveEditor {
             dragging: None,
             bounds: Bounds::default(),
             local_record: None,
+            _subscription: subscription,
         }
     }
 
     pub fn new_local(
+        cx: &mut Context<Self>,
         project: Entity<ProjectState>,
         editor: Entity<EditorState>,
         bridge: Arc<RenderBridge>,
         record: u8,
     ) -> Self {
-        let mut curve = Self::new(project, editor, bridge);
+        let mut curve = Self::new(cx, project, editor, bridge);
         curve.local_record = Some(record);
         curve
     }
 
     pub fn set_local_record(&mut self, record: u8) {
         self.local_record = Some(record);
+        self.dragging = None;
+    }
+
+    fn begin_drag(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
+        if let Some(index) = hit_curve_point(&self.points(cx), self.bounds, position) {
+            self.dragging = Some(index);
+            cx.notify();
+        } else {
+            self.add_point(position, cx);
+        }
     }
 
     fn points(&self, cx: &Context<Self>) -> Vec<(f32, f32)> {
@@ -141,19 +164,10 @@ impl CurveEditor {
     fn change_at(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
         let (x, y) = self.unit_at(position);
         let active = self.active;
-        let index = self.dragging.unwrap_or_else(|| {
-            let points = self.points(cx);
-            points
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    let da = (a.0 - x).powi(2) + (a.1 - y).powi(2);
-                    let db = (b.0 - x).powi(2) + (b.1 - y).powi(2);
-                    da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map(|(index, _)| index)
-                .unwrap_or(0)
-        });
+        let index = match self.dragging {
+            Some(index) => index,
+            None => return,
+        };
         self.dragging = Some(index);
         let points = self.editor.update(cx, |state, cx| {
             let curves = if let Some(record) = self.local_record {
@@ -174,7 +188,9 @@ impl CurveEditor {
             } else if index + 1 == points.len() {
                 1.0
             } else {
-                x.clamp(points[index - 1].0 + 0.005, points[index + 1].0 - 0.005)
+                let lower = points[index - 1].0 + 0.005;
+                let upper = points[index + 1].0 - 0.005;
+                if lower <= upper { x.clamp(lower, upper) } else { points[index].0 }
             };
             points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             cx.notify();
@@ -235,20 +251,9 @@ impl CurveEditor {
 
     fn delete_at(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
         let points = self.points(cx);
-        let width = f32::from(self.bounds.size.width).max(1.0);
-        let height = f32::from(self.bounds.size.height).max(1.0);
-        let (x, y) = self.unit_at(position);
-        let Some((index, distance)) = points
-            .iter()
-            .enumerate()
-            .map(|(index, point)| (index, (point.0 - x).powi(2) + (point.1 - y).powi(2)))
-            .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-        else {
+        let Some(index) = hit_curve_point(&points, self.bounds, position) else {
             return;
         };
-        if distance > (10.0 / width).powi(2) + (10.0 / height).powi(2) {
-            return;
-        }
         let channel = self.active;
         let (points, removed) = self.editor.update(cx, |state, cx| {
             let curves = if let Some(record) = self.local_record {
@@ -281,6 +286,13 @@ impl CurveEditor {
     }
 
     fn persist(&self, cx: &mut Context<Self>) {
+        if let Some(record) = self.local_record {
+            self.editor.update(cx, |state, cx| {
+                state.params.lt_curve_active[record as usize] = 1;
+                cx.notify();
+            });
+        }
+        let _ = self.bridge.submit_render(self.editor.read(cx).params, 1536, 1024);
         self.project.update(cx, |state, cx| {
             if let Some(index) = state.current {
                 state.sync_from_editor(index, &self.editor.read(cx));
@@ -301,8 +313,12 @@ impl Render for CurveEditor {
             3 => theme::HISTO_B,
             _ => theme::TEXT_PRIMARY,
         };
+        let bounds_view = view.clone();
         let plot = canvas(
-            move |bounds, _, _| (bounds, points.clone(), curve_color),
+            move |bounds, _, cx| {
+                bounds_view.update(cx, |curve, _| curve.bounds = bounds);
+                (bounds, points.clone(), curve_color)
+            },
             move |bounds, (bounds2, points, color), window, _| {
                 let plot = bounds2;
                 let grid = theme::rgb(theme::HAIRLINE);
@@ -369,9 +385,8 @@ impl Render for CurveEditor {
         let down_view = view.clone();
         let move_view = view.clone();
         let up_view = view.clone();
-        let down_view_for_prepaint = down_view.clone();
         let down_view_for_click = down_view.clone();
-        let down_view_for_double_click = down_view.clone();
+        let up_out_view = view.clone();
         let down_view_for_delete = down_view.clone();
         div()
             .flex()
@@ -387,6 +402,7 @@ impl Render for CurveEditor {
                             div()
                                 .id(("curve-channel", index))
                                 .flex_1()
+                                .flex()
                                 .items_center()
                                 .justify_center()
                                 .h(px(24.0))
@@ -404,6 +420,7 @@ impl Render for CurveEditor {
                                 .on_click(move |_, _, cx| {
                                     view.update(cx, |curve, cx| {
                                         curve.active = index;
+                                        curve.dragging = None;
                                         cx.notify();
                                     })
                                 })
@@ -413,21 +430,15 @@ impl Render for CurveEditor {
             )
             .child(
                 div()
+                    .id("curve-plot")
                     .h(px(220.0))
                     .relative()
                     .bg(theme::rgb(theme::APP_BG))
                     .child(plot)
-                    .on_prepaint(move |bounds, _, cx| {
-                        down_view_for_prepaint.update(cx, |curve, _| curve.bounds = bounds)
-                    })
                     .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
-                        if event.click_count >= 2 {
-                            down_view_for_double_click
-                                .update(cx, |curve, cx| curve.delete_at(event.position, cx));
-                        } else {
-                            down_view_for_click
-                                .update(cx, |curve, cx| curve.add_point(event.position, cx));
-                        }
+                        down_view_for_click
+                            .update(cx, |curve, cx| curve.begin_drag(event.position, cx));
+                        cx.stop_propagation();
                     })
                     .on_mouse_down(MouseButton::Right, move |event: &MouseDownEvent, _, cx| {
                         down_view_for_delete
@@ -440,6 +451,9 @@ impl Render for CurveEditor {
                     })
                     .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
                         up_view.update(cx, |curve, _| curve.dragging = None)
+                    })
+                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                        up_out_view.update(cx, |curve, _| curve.dragging = None)
                     }),
             )
     }
@@ -447,7 +461,15 @@ impl Render for CurveEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{remove_curve_point, spline_eval};
+    use super::{hit_curve_point, remove_curve_point, spline_eval};
+
+    #[test]
+    fn visible_curve_handles_have_a_pixel_sized_hit_target() {
+        let bounds = gpui_kit::Bounds::new(gpui_kit::point(gpui_kit::px(100.0), gpui_kit::px(200.0)), gpui_kit::size(gpui_kit::px(280.0), gpui_kit::px(220.0)));
+        let points = [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)];
+        assert_eq!(hit_curve_point(&points, bounds, gpui_kit::point(gpui_kit::px(246.0), gpui_kit::px(313.0))), Some(1));
+        assert_eq!(hit_curve_point(&points, bounds, gpui_kit::point(gpui_kit::px(260.0), gpui_kit::px(310.0))), None);
+    }
     #[test]
     fn interior_curve_point_can_be_deleted_but_endpoints_cannot() {
         let mut points = vec![(0.0, 0.0), (0.5, 0.7), (1.0, 1.0)];

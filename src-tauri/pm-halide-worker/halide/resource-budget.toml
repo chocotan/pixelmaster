@@ -1,5 +1,5 @@
 schema_version = 1
-contract_revision = "pm-halide-u5-resource-v4-blemish-v1"
+contract_revision = "pm-halide-u5-resource-v6-lightcraft"
 
 [generator_build]
 max_generator_rss_bytes = 3221225472
@@ -21,9 +21,9 @@ tone_parameter_floats = 1792
 samples_per_output = 96
 max_halo_pixels = 32
 max_shared_memory_bytes = 32768
-local_adjustment_preview_shared_bytes = 3584
-local_adjustment_export_shared_bytes = 3072
-expected_local_depot_bytes = 10696
+local_adjustment_preview_shared_bytes = 0
+local_adjustment_export_shared_bytes = 0
+expected_local_depot_bytes = 3480
 max_local_depot_bytes = 12288
 max_ptx_bytes = 8388608
 max_aot_object_bytes = 16777216

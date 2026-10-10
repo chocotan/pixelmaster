@@ -105,6 +105,7 @@ verify_hash "$source_dir/generator/graph/common.h" "$(manifest_value graph_commo
 verify_hash "$source_dir/generator/graph/detail.h" "$(manifest_value graph_detail_sha256)"
 verify_hash "$source_dir/generator/graph/portrait.h" "$(manifest_value graph_portrait_sha256)"
 verify_hash "$source_dir/generator/graph/composition.h" "$(manifest_value graph_composition_sha256)"
+verify_hash "$source_dir/tests/lightcraft_color_contract.cpp" "$(manifest_value lightcraft_color_contract_sha256)"
 verify_hash "$source_dir/upstream-sources.toml" "$(manifest_value upstream_sources_sha256)"
 verify_hash "$repo_root/scripts/verify-halide-upstream-sources.py" "$(manifest_value upstream_verifier_sha256)"
 verify_hash "$source_dir/schedule/preview.h" "$(manifest_value preview_schedule_sha256)"

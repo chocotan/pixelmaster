@@ -179,6 +179,7 @@ verify_source "src-tauri/pm-halide-worker/halide/runtime/candidate_bridge.cpp" b
 verify_source "src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp" source_bridge_sha256
 verify_source "src-tauri/pm-halide-worker/halide/runtime/ai_bridge.cpp" ai_bridge_sha256
 verify_source "src-tauri/pm-halide-worker/halide/tests/generator_contract.cpp" generator_contract_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/lightcraft_color_contract.cpp" lightcraft_color_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/resource-budget.toml" resource_budget_sha256
 verify_source "src-tauri/pm-halide-worker/halide/CMakeLists.txt" cmake_sha256
 

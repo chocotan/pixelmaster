@@ -3,9 +3,9 @@ use std::sync::Arc;
 use gpui_kit::{
     component::{
         input::{Input, InputEvent, InputState},
-        slider::{Slider, SliderEvent, SliderState, SliderValue},
+        slider::{Slider, SliderEvent, SliderScale, SliderState, SliderValue},
     },
-    div, px, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement, MouseButton,
+    div, px, AppContext, Context, Entity, Focusable, InteractiveElement, IntoElement,
     MouseDownEvent, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
 };
 use pm_engine::AdjustParams;
@@ -63,6 +63,7 @@ pub enum ParamField {
     NoseSize,
     MouthSize,
     MouthWidth,
+    Hsl { sector: u8, component: u8 },
     Local { record: u8, index: u8 },
 }
 
@@ -114,6 +115,16 @@ impl ParamField {
             Self::NoseSize => "鼻子大小",
             Self::MouthSize => "嘴巴大小",
             Self::MouthWidth => "嘴宽",
+            Self::Hsl { sector, .. } => [
+                "红色",
+                "橙色",
+                "黄色",
+                "绿色",
+                "浅绿色",
+                "蓝色",
+                "紫色",
+                "洋红色",
+            ][sector as usize],
             Self::Local { index: 0, .. } => "曝光",
             Self::Local { index: 1, .. } => "对比度",
             Self::Local { index: 2, .. } => "亮度",
@@ -149,7 +160,8 @@ impl ParamField {
             | Self::EyeRed => (0.0, 100.0, 1.0),
             Self::Local { index: 0, .. } => (-5.0, 5.0, 0.01),
             Self::Local { .. } => (-100.0, 100.0, 1.0),
-            Self::Kelvin => (0.0, 12000.0, 50.0),
+            // Log scale so the visual center is 5000 K: sqrt(2000 * 12500) = 5000.
+            Self::Kelvin => (2000.0, 12500.0, 50.0),
             _ => (-100.0, 100.0, 1.0),
         }
     }
@@ -201,6 +213,7 @@ impl ParamField {
             Self::NoseSize => p.nose_size,
             Self::MouthSize => p.mouth_size,
             Self::MouthWidth => p.mouth_width,
+            Self::Hsl { sector, component } => p.hsl[sector as usize][component as usize],
             Self::Local { record, index } => {
                 p.lt_adjustment_bank[record as usize * 12 + index as usize]
             }
@@ -254,6 +267,7 @@ impl ParamField {
             Self::NoseSize => p.nose_size = value,
             Self::MouthSize => p.mouth_size = value,
             Self::MouthWidth => p.mouth_width = value,
+            Self::Hsl { sector, component } => p.hsl[sector as usize][component as usize] = value,
             Self::Local { record, index } => {
                 p.lt_adjustment_bank[record as usize * 12 + index as usize] = value
             }
@@ -306,15 +320,37 @@ impl ParamField {
         )
     }
 
+    pub fn set_ui(self, p: &mut AdjustParams, value: f32) {
+        // A slider edit is an explicit absolute Kelvin choice. As-shot is restored
+        // by the row reset, just like Lightroom's WB reset.
+        self.set(p, value);
+    }
+
     pub const fn default(self) -> f32 {
         match self {
-            Self::Kelvin => 0.0,
             Self::Exposure => 0.0,
             Self::KeepTexture => 50.0,
-            Self::Local { .. } => 0.0,
             _ => 0.0,
         }
     }
+
+    /// Physical slider value for fields with a sentinel zero (kelvin = "as shot").
+    pub fn slider_value(self, p: &AdjustParams, as_shot_kelvin: Option<f32>) -> f32 {
+        match self {
+            Self::Kelvin if p.kelvin == 0.0 => as_shot_kelvin.unwrap_or(6500.0),
+            _ => self.get(p),
+        }
+    }
+}
+
+fn parse_slider_value(text: &str) -> Option<f32> {
+    text.trim()
+        .trim_end_matches(['K', 'k'])
+        .trim()
+        .trim_start_matches('+')
+        .parse::<f32>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 pub struct ResetSlider {
@@ -339,7 +375,10 @@ impl ResetSlider {
         field: ParamField,
     ) -> Self {
         let (min, max, step) = field.range();
-        let initial = field.get(&editor.read(cx).params);
+        let initial = field.slider_value(
+            &editor.read(cx).params,
+            editor.read(cx).source_as_shot_kelvin,
+        );
         if field == ParamField::KeepTexture {
             eprintln!(
                 "[pixelmaster] slider init label={} value={initial:.0}",
@@ -347,18 +386,26 @@ impl ResetSlider {
             );
         }
         let slider = cx.new(|_| {
-            SliderState::new()
-                .min(min)
+            let state = SliderState::new()
                 .max(max)
+                .min(min)
                 .step(step)
-                .default_value(initial)
+                .default_value(initial);
+            if field == ParamField::Kelvin {
+                state.scale(SliderScale::Logarithmic)
+            } else {
+                state
+            }
         });
         let editor_for_slider = editor.clone();
         let project_for_slider = project.clone();
         let bridge_for_slider = bridge.clone();
         let editor_for_observe = editor.clone();
         let observe = cx.observe(&editor_for_observe, move |view, editor, cx| {
-            let value = field.get(&editor.read(cx).params);
+            let value = field.slider_value(
+                &editor.read(cx).params,
+                editor.read(cx).source_as_shot_kelvin,
+            );
             if (view.slider.read(cx).value().end() - value).abs() > field.range().2 * 0.5 {
                 view.pending_value = Some(value);
                 cx.notify();
@@ -369,7 +416,7 @@ impl ResetSlider {
                 return;
             };
             editor_for_slider.update(cx, |state, cx| {
-                field.set(&mut state.params, *value);
+                field.set_ui(&mut state.params, *value);
                 cx.notify();
             });
             let params = editor_for_slider.read(cx).params;
@@ -412,19 +459,26 @@ impl ResetSlider {
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = false;
-        self.slider.update(cx, |slider, cx| {
-            slider.set_value(self.field.default(), window, cx)
-        });
         self.editor.update(cx, |state, cx| {
             self.field.set(&mut state.params, self.field.default());
             cx.notify();
         });
+        let value = {
+            let state = self.editor.read(cx);
+            self.field
+                .slider_value(&state.params, state.source_as_shot_kelvin)
+        };
+        self.slider
+            .update(cx, |slider, cx| slider.set_value(value, window, cx));
         eprintln!(
             "[pixelmaster] slider reset label={} value={:+.2}",
             self.field.label(),
             self.field.default()
         );
         let params = self.editor.read(cx).params;
+        if self.field.is_geometry() {
+            let _ = self.bridge.refresh_geometry(params);
+        }
         let _ = self.bridge.submit_render(params, 1536, 1024);
         Self::persist(&self.project.clone(), &self.editor.clone(), cx);
     }
@@ -435,13 +489,16 @@ impl ResetSlider {
         self.slider
             .update(cx, |slider, cx| slider.set_value(value, window, cx));
         self.editor.update(cx, |state, cx| {
-            self.field.set(&mut state.params, value);
+            self.field.set_ui(&mut state.params, value);
             eprintln!(
                 "[pixelmaster] param applied field={} value={value:.2}",
                 self.field.label()
             );
             cx.notify();
         });
+        if self.field.is_geometry() {
+            let _ = self.bridge.refresh_geometry(self.editor.read(cx).params);
+        }
         if let Err(error) = self
             .bridge
             .submit_render(self.editor.read(cx).params, 1536, 1024)
@@ -455,7 +512,10 @@ impl ResetSlider {
     }
 
     fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        eprintln!("[pixelmaster] slider begin edit label={}", self.field.label());
+        eprintln!(
+            "[pixelmaster] slider begin edit label={}",
+            self.field.label()
+        );
         let Some(input) = self.input.clone() else {
             return;
         };
@@ -471,7 +531,7 @@ impl ResetSlider {
             return;
         }
         self.editing = false;
-        if let Ok(value) = text.trim().parse::<f32>() {
+        if let Some(value) = parse_slider_value(text) {
             self.apply_value(value, window, cx);
         } else {
             cx.notify();
@@ -483,6 +543,7 @@ impl ResetSlider {
             return;
         }
         self.editing = false;
+        window.blur(cx);
         let value = self.edit_value(cx);
         if let Some(input) = self.input.clone() {
             input.update(cx, |input, cx| input.set_value(value, window, cx));
@@ -493,7 +554,7 @@ impl ResetSlider {
     fn edit_value(&self, cx: &Context<Self>) -> String {
         let value = self.slider.read(cx).value().end();
         match self.field {
-            ParamField::Exposure => format!("{value:+.2}"),
+            ParamField::Exposure | ParamField::Local { index: 0, .. } => format!("{value:+.2}"),
             ParamField::Kelvin => format!("{value:.0}"),
             _ => format!("{value:+.0}"),
         }
@@ -508,11 +569,16 @@ impl ResetSlider {
             &input,
             window,
             move |view, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Focus => {
+                    view.editing = true;
+                    cx.notify();
+                }
                 InputEvent::PressEnter {
                     secondary: false, ..
                 } => {
                     let text = input.read(cx).value();
                     view.commit_input(&text, window, cx);
+                    window.blur(cx);
                 }
                 InputEvent::Blur => {
                     let text = input.read(cx).value();
@@ -544,12 +610,21 @@ impl Render for ResetSlider {
                 input.set_value(edit_value.clone(), window, cx)
             });
         }
+        let as_shot = self.field == ParamField::Kelvin && self.editor.read(cx).params.kelvin == 0.0;
+        let (min, max, _) = self.field.range();
         let value = match self.field {
-            ParamField::Exposure => format!("{current_value:+.2}"),
-            ParamField::Kelvin if current_value == 0.0 => "原照设置".into(),
-            ParamField::Kelvin => format!("{current_value:.0} K"),
+            ParamField::Exposure | ParamField::Local { index: 0, .. } => {
+                format!("{current_value:+.2}")
+            }
+            ParamField::Kelvin if as_shot => format!("{current_value:.0}"),
+            ParamField::Kelvin => format!("{current_value:.0}"),
             _ if current_value == 0.0 => "0".into(),
             _ => format!("{current_value:+.0}"),
+        };
+        let min_max = if self.field == ParamField::Kelvin {
+            Some((min, max))
+        } else {
+            None
         };
         let view_for_edit = view.clone();
         let view_for_reset = view.clone();
@@ -559,20 +634,30 @@ impl Render for ResetSlider {
         } else {
             theme::ACCENT
         });
-        let value_element = if self.editing {
+        let always_input = matches!(self.field, ParamField::Kelvin | ParamField::Tint);
+        let value_width = if always_input { 64.0 } else { 84.0 };
+        let value_element = if self.editing || always_input {
             Input::new(&input)
-                .appearance(false)
-                .bordered(false)
-                .focus_bordered(false)
-                .w(px(64.0))
+                .appearance(always_input)
+                .bordered(always_input)
+                .focus_bordered(always_input)
+                .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                .font_family("monospace")
+                .text_size(px(13.0))
+                .w(px(value_width))
                 .flex_shrink_0()
                 .into_any_element()
         } else {
             div()
                 .id("slider-value")
-                .w(px(64.0))
+                .w(px(value_width))
                 .flex_shrink_0()
                 .text_right()
+                .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                .font_family("monospace")
+                .text_size(px(13.0))
+                .whitespace_nowrap()
+                .cursor_text()
                 .child(value)
                 .on_click(move |_, window, cx| {
                     view_for_edit.update(cx, |slider, cx| slider.begin_edit(window, cx));
@@ -581,9 +666,11 @@ impl Render for ResetSlider {
         };
         div()
             .h(px(theme::ROW_H))
+            .flex_shrink_0()
+            .text_color(theme::rgb(theme::TEXT_PRIMARY))
             .flex()
-            .items_center()
-            .gap_2()
+            .flex_col()
+            .justify_center()
             .capture_any_mouse_down(move |event: &MouseDownEvent, window, cx| {
                 if event.click_count >= 2 {
                     view_for_reset.update(cx, |slider, cx| slider.reset(window, cx));
@@ -598,18 +685,93 @@ impl Render for ResetSlider {
             })
             .child(
                 div()
-                    .w(px(76.0))
-                    .text_color(theme::rgb(theme::TEXT_SECONDARY))
-                    .text_sm()
-                    .child(self.field.label()),
+                    .h(px(22.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .whitespace_nowrap()
+                                    .text_color(theme::rgb(theme::TEXT_SECONDARY))
+                                    .text_size(px(12.0))
+                                    .child(self.field.label()),
+                            )
+                            .children(as_shot.then(|| {
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme::rgb(theme::TEXT_DISABLED))
+                                    .child("原照")
+                            })),
+                    )
+                    .child(value_element),
             )
             .child(
-                Slider::new(&self.slider)
-                    .h(px(theme::ROW_H))
-                    .flex_1()
-                    .bg(slider_color)
-                    .text_color(theme::rgb(theme::TEXT_PRIMARY)),
+                div()
+                    .h(px(18.0))
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        Slider::new(&self.slider)
+                            .h(px(14.0))
+                            .w_full()
+                            .bg(slider_color)
+                            .text_color(theme::rgb(theme::TEXT_PRIMARY)),
+                    )
+                    .children(min_max.map(|(min, max)| {
+                        div()
+                            .h(px(4.0))
+                            .flex()
+                            .justify_between()
+                            .text_size(px(8.0))
+                            .text_color(theme::rgb(theme::TEXT_DISABLED))
+                            .child(format!("{min:.0} K"))
+                            .child(format!("{max:.0} K"))
+                    })),
             )
-            .child(value_element)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn numeric_input_rejects_non_finite_values() {
+        assert_eq!(super::parse_slider_value(" 0.75 "), Some(0.75));
+        assert_eq!(super::parse_slider_value("5000K"), Some(5000.0));
+        assert_eq!(super::parse_slider_value("+12"), Some(12.0));
+        for value in ["NaN", "inf", "-inf", "1e99", "text"] {
+            assert_eq!(super::parse_slider_value(value), None);
+        }
+    }
+
+    #[test]
+    fn kelvin_slider_center_is_5000k() {
+        use super::ParamField::Kelvin;
+        let (min, max, _) = Kelvin.range();
+        assert_eq!((min, max), (2000.0, 12500.0));
+        let center = (min * max).sqrt();
+        assert!((center - 5000.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn kelvin_slider_switches_between_as_shot_and_absolute() {
+        use super::ParamField::Kelvin;
+        use pm_engine::AdjustParams;
+        let mut p = AdjustParams::default();
+        assert_eq!(Kelvin.range(), (2000.0, 12500.0, 50.0));
+        assert_eq!(Kelvin.slider_value(&p, Some(5600.0)), 5600.0);
+        Kelvin.set_ui(&mut p, 4200.0);
+        assert_eq!(p.kelvin, 4200.0);
+        assert_eq!(Kelvin.slider_value(&p, Some(5600.0)), 4200.0);
+        Kelvin.set_ui(&mut p, 12500.0);
+        assert_eq!(p.kelvin, 12500.0);
     }
 }

@@ -78,6 +78,11 @@ inline constexpr int kLocalAdjustmentMaxRecords = 110;
 inline constexpr int kLocalToneChannels = 68;
 inline constexpr int kLocalAdjustmentRecordValues = 13;
 inline constexpr int kLocalAdjustmentValues = 12;
+inline constexpr int kBodySkinUniform = 1605;
+inline constexpr int kDarkCircle = 1606;
+inline constexpr int kTeethWhite = 1607;
+inline constexpr int kEyeBright = 1608;
+inline constexpr int kEyeRed = 1609;
 
 inline Expr finite_or_zero(Expr value) {
   return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);
@@ -336,11 +341,27 @@ inline Expr contrast_mapped_luma(Expr luma, Expr contrast) {
   return pivot * pow(max(luma, 1.0f / 65536.0f) / pivot, exponent);
 }
 
+inline Expr lightcraft_display_shoulder(Expr luma) {
+  // LightCraft ToneMap::display_hdr SDR shoulder (MIT, b70ae174).
+  // Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.
+  Expr value = max(finite_or_zero(luma), 0.0f);
+  Expr d = clamp(value - 0.95f, 0.0f, 0.1f);
+  Expr shoulder = 0.95f + d - d * d / 0.2f;
+  return clamp(select(value > 0.95f, shoulder, value), 0.0f, 1.0f);
+}
+
 inline Expr exposure_highlight_luma(Expr luma, Expr gain) {
+  // Keep source-white separation through positive exposure, then apply the
+  // upstream shoulder with its white endpoint normalized back to 1. Neutral
+  // exposure remains identity; applying the short SDR shoulder to unbounded
+  // exposed luminance alone would clip every source highlight above 1.05.
   Expr rolloff_gain = max(gain, 1.0f);
   Expr baseline = clamp(luma / rolloff_gain, 0.0f, 1.0f);
   Expr compressed = 1.0f - (1.0f - baseline) / rolloff_gain;
-  return min(max(luma, 0.0f), clamp(compressed, 0.0f, 1.0f));
+  Expr value = min(max(luma, 0.0f), clamp(compressed, 0.0f, 1.0f));
+  Expr shaped = clamp(lightcraft_display_shoulder(value) / 0.9875f, 0.0f, 1.0f);
+  // Fade the endpoint-normalized shoulder in continuously at EV=0.
+  return lerp(value, shaped, clamp(gain - 1.0f, 0.0f, 1.0f));
 }
 
 } // namespace pixelmaster::graph

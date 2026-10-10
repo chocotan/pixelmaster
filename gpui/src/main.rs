@@ -6,47 +6,61 @@ mod theme;
 mod thumbnails;
 mod widgets;
 
-use std::{env, path::PathBuf, sync::Arc};
-
 use bridge::RenderBridge;
 use gpui_kit::{
-    component::{Root, WindowExt}, div, point, px, size, AppContext, Bounds, Context, Entity,
-    ExternalPaths, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Window, WindowBounds,
-    WindowOptions,
+    component::{
+        button::{Button, ButtonVariants},
+        Disableable, Icon, IconName, Root, Sizable, Theme, ThemeMode, WindowExt,
+    },
+    *,
 };
 use panels::{
     adjustment::AdjustmentPanel, canvas::CanvasView, export::ExportPanel,
-    filmstrip::FilmstripPanel, gallery::GalleryPanel, local_tone::LocalTonePanel,
+    filmstrip::FilmstripPanel, gallery::GalleryPanel, local_tone::{LocalTonePanel, SEMANTICS},
     portrait::PortraitPanel,
 };
 use state::{
-    AppEntities, AppMode, EditorState, ExportState, InspectorTab, ProjectState, RenderState,
+    AppEntities, AppMode, EditorState, EngineStatus, ExportState, InspectorTab, ProjectState,
+    RenderState,
 };
+use std::{env, path::PathBuf, sync::Arc};
 use theme::rgb;
+use widgets::{histogram::HistogramView, icon_button, section};
 
 struct PixelMaster {
     entities: AppEntities,
+    bridge: Arc<RenderBridge>,
     canvas: Entity<CanvasView>,
+    histogram: Entity<HistogramView>,
     adjustment: Entity<AdjustmentPanel>,
     portrait: Entity<PortraitPanel>,
     local_tone: Entity<LocalTonePanel>,
     gallery: Entity<GalleryPanel>,
     filmstrip: Entity<FilmstripPanel>,
     export: Entity<ExportPanel>,
-    _keyboard: gpui_kit::Subscription,
+    /// Editor-only panel preferences: left, right, filmstrip.
+    editor_panels: [bool; 3],
+    /// Library-only: project sidebar.
+    library_sidebar: bool,
+    /// Lightroom-style mask navigator floating over the editing canvas.
+    mask_panel_open: bool,
+    left_sections: [bool; 3],
+    _keyboard: Subscription,
+    _state_subscriptions: Vec<Subscription>,
 }
 
 impl PixelMaster {
     fn new(cx: &mut Context<Self>, entities: AppEntities, bridge: Arc<RenderBridge>) -> Self {
-        let canvas = cx.new(|_| {
+        let canvas = cx.new(|cx| {
             CanvasView::new(
+                cx,
                 entities.render.clone(),
                 entities.editor.clone(),
                 entities.project.clone(),
                 bridge.clone(),
             )
         });
+        let histogram = cx.new(|cx| HistogramView::new(cx, entities.render.clone()));
         let adjustment = cx.new(|cx| {
             AdjustmentPanel::new(
                 cx,
@@ -90,18 +104,48 @@ impl PixelMaster {
                 bridge.clone(),
             )
         });
-        let export =
-            cx.new(|_| ExportPanel::new(entities.project.clone(), entities.export.clone(), bridge));
+        let export = cx.new(|cx| {
+            ExportPanel::new(
+                cx,
+                entities.project.clone(),
+                entities.export.clone(),
+                bridge.clone(),
+            )
+        });
         let keyboard = cx.observe_keystrokes({
             let editor = entities.editor.clone();
             let canvas = canvas.clone();
-            move |_, event, window, cx| {
-                if matches!(event.keystroke.key.as_str(), "\\" | "backslash") {
-                    canvas.update(cx, |view, cx| view.compare_start(cx));
-                    return;
-                }
+            move |view, event, window, cx| {
                 if window.has_focused_input(cx) {
                     return;
+                }
+                let editing = editor.read(cx).editing();
+                match event.keystroke.key.as_str() {
+                    // Panel and compare shortcuts belong to the editing workspaces only.
+                    "f6" if editing => {
+                        view.editor_panels[2] = !view.editor_panels[2];
+                        cx.notify();
+                        return;
+                    }
+                    "f7" => {
+                        if editing {
+                            view.editor_panels[0] = !view.editor_panels[0];
+                        } else if editor.read(cx).mode == AppMode::Library {
+                            view.library_sidebar = !view.library_sidebar;
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    "f8" if editing => {
+                        view.editor_panels[1] = !view.editor_panels[1];
+                        cx.notify();
+                        return;
+                    }
+                    "\\" | "backslash" if editing => {
+                        canvas.update(cx, |v, cx| v.compare_start(cx));
+                        return;
+                    }
+                    _ => {}
                 }
                 let mode = match event.keystroke.key.as_str() {
                     "1" => Some(AppMode::Library),
@@ -111,203 +155,1001 @@ impl PixelMaster {
                     _ => None,
                 };
                 if let Some(mode) = mode {
-                    editor.update(cx, |state, cx| {
-                        state.mode = mode;
-                        if mode == AppMode::AiRetouch {
-                            state.inspector_tab = InspectorTab::Portrait;
-                        }
-                        cx.notify();
-                    });
+                    view.switch_mode(mode, cx);
                 }
             }
         });
+        let subscriptions = vec![
+            cx.observe(&entities.render, |_, _, cx| cx.notify()),
+            cx.observe(&entities.editor, |_, _, cx| cx.notify()),
+            cx.observe(&entities.project, |_, _, cx| cx.notify()),
+            cx.observe(&entities.export, |_, _, cx| cx.notify()),
+            cx.observe(&canvas, |_, _, cx| cx.notify()),
+            cx.observe(&gallery, |_, _, cx| cx.notify()),
+        ];
         Self {
             entities,
+            bridge,
             canvas,
+            histogram,
             adjustment,
             portrait,
             local_tone,
             gallery,
             filmstrip,
             export,
+            editor_panels: [true; 3],
+            library_sidebar: true,
+            mask_panel_open: false,
+            left_sections: [true; 3],
             _keyboard: keyboard,
+            _state_subscriptions: subscriptions,
         }
     }
 
-    fn rail_button(
+    fn switch_mode(&mut self, mode: AppMode, cx: &mut Context<Self>) {
+        if mode != AppMode::AiRetouch {
+            self.mask_panel_open = false;
+        }
+        // Entering export proposes the loaded project (or the library selection) as the batch target.
+        if mode == AppMode::Export {
+            let loaded = self
+                .entities
+                .project
+                .read(cx)
+                .store
+                .as_ref()
+                .and_then(|p| p.path.clone());
+            let target = loaded.or_else(|| self.gallery.read(cx).selected.clone());
+            self.export.update(cx, |v, cx| v.set_target(target, cx));
+        }
+        self.entities.editor.update(cx, |s, cx| {
+            s.set_mode(mode);
+            cx.notify();
+        });
+    }
+
+    fn loaded_project(&self, cx: &App) -> Option<PathBuf> {
+        self.entities
+            .project
+            .read(cx)
+            .store
+            .as_ref()
+            .and_then(|p| p.path.clone())
+    }
+
+    fn project_name(&self, cx: &App) -> String {
+        self.loaded_project(cx)
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "未打开工程".into())
+    }
+
+    fn file_name(&self, cx: &App) -> String {
+        self.entities
+            .project
+            .read(cx)
+            .source_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "未选择照片".into())
+    }
+
+    fn module(
         &self,
         id: &'static str,
-        short: &'static str,
+        label: &'static str,
         mode: AppMode,
-        active: AppMode,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let editor = self.entities.editor.clone();
-        div()
-            .id(id)
-            .w(px(56.0))
-            .h(px(36.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_sm()
-            .text_color(rgb(if mode == active {
-                theme::ACCENT
+        let active = self.entities.editor.read(cx).mode == mode;
+        Button::new(id)
+            .ghost()
+            .h_full()
+            .px_4()
+            .rounded(px(0.0))
+            .border_b_2()
+            .border_color(rgb(if active { theme::ACCENT } else { theme::APP_BG }))
+            .text_color(rgb(if active {
+                theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_SECONDARY
             }))
-            .bg(rgb(if mode == active {
-                theme::RAISED_BG
-            } else {
-                theme::PANEL_BG
-            }))
-            .on_click(move |_, _, cx| {
-                editor.update(cx, |editor, cx| {
-                    editor.mode = mode;
-                    if mode == AppMode::AiRetouch
-                        && !matches!(
-                            editor.inspector_tab,
-                            InspectorTab::Portrait | InspectorTab::LocalTone
-                        )
-                    {
-                        editor.inspector_tab = InspectorTab::Portrait;
-                    }
-                    cx.notify();
-                });
-            })
-            .child(short)
+            .label(label)
+            .on_click(cx.listener(move |view, _, _, cx| view.switch_mode(mode, cx)))
     }
 
-    fn render_rail(&self, cx: &Context<Self>) -> impl IntoElement {
-        let active = self.entities.editor.read(cx).mode;
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .w(px(56.0))
+            .h(px(theme::HEADER_H))
+            .flex_shrink_0()
+            .px_5()
+            .flex()
+            .items_center()
+            .gap_3()
+            .bg(rgb(theme::APP_BG))
+            .border_b_1()
+            .border_color(rgb(0x101010))
+            .child(
+                div()
+                    .size(px(30.0))
+                    .border_1()
+                    .border_color(rgb(theme::TEXT_SECONDARY))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(16.0))
+                    .child("Pm"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("PixelMaster"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child("影像工作室"),
+                    ),
+            )
+            .child(div().flex_1())
+            .child(self.module("Library", "图库", AppMode::Library, cx))
+            .child(self.module("Develop", "修改照片", AppMode::Develop, cx))
+            .child(self.module("AI Retouch", "人像精修", AppMode::AiRetouch, cx))
+            .child(self.module("Export", "导出", AppMode::Export, cx))
+    }
+
+    fn info_rows(rows: Vec<(&'static str, String)>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(rows.into_iter().map(|(label, value)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.0))
+                    .child(
+                        div()
+                            .w(px(56.0))
+                            .flex_shrink_0()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .child(value),
+                    )
+            }))
+    }
+
+    fn photo_information(&self, cx: &App) -> impl IntoElement {
+        let size = self.entities.render.read(cx).source_size;
+        let project = self.entities.project.read(cx);
+        let count = project.store.as_ref().map_or(0, |p| p.photos.len());
+        let position = project
+            .current
+            .map_or("—".to_string(), |i| format!("{} / {count}", i + 1));
+        Self::info_rows(vec![
+            ("文件名", self.file_name(cx)),
+            (
+                "图像尺寸",
+                if size.0 == 0 {
+                    "—".into()
+                } else {
+                    format!("{} × {}", size.0, size.1)
+                },
+            ),
+            ("工程", self.project_name(cx)),
+            ("序号", position),
+        ])
+    }
+
+    fn project_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.entities.editor.read(cx).mode;
+        let loaded = self.loaded_project(cx);
+        let selected = if mode == AppMode::Library {
+            self.gallery.read(cx).selected.clone()
+        } else {
+            loaded.clone()
+        };
+        let projects = self.entities.project.read(cx).summaries.clone();
+        div()
+            .flex()
+            .flex_col()
+            .children(projects.into_iter().enumerate().map(|(i, p)| {
+                let gallery = self.gallery.clone();
+                let export = self.export.clone();
+                let active = selected.as_ref() == Some(&p.path);
+                let is_loaded = loaded.as_ref() == Some(&p.path);
+                let path = p.path.clone();
+                Button::new(("sidebar-project", i))
+                    .ghost()
+                    .w_full()
+                    .h(px(30.0))
+                    .rounded(px(0.0))
+                    .justify_start()
+                    .bg(rgb(if active { 0x454545 } else { theme::PANEL_BG }))
+                    .icon(if is_loaded {
+                        IconName::FolderOpen
+                    } else {
+                        IconName::Folder
+                    })
+                    .label(p.name.clone())
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(p.photo_count.to_string()),
+                    )
+                    .small()
+                    .tooltip(format!(
+                        "{} · {} 张照片{}",
+                        p.name,
+                        p.photo_count,
+                        if is_loaded { " · 编辑中" } else { "" }
+                    ))
+                    .on_click(move |_, _, cx| match mode {
+                        // Library: select. Export: choose the batch target. Editors: switch the edited project in place.
+                        AppMode::Library => gallery.update(cx, |v, cx| v.select(path.clone(), cx)),
+                        AppMode::Export => {
+                            export.update(cx, |v, cx| v.set_target(Some(path.clone()), cx))
+                        }
+                        _ => {
+                            gallery.update(cx, |v, cx| {
+                                v.load(path.clone(), cx);
+                            });
+                        }
+                    })
+            }))
+    }
+
+    fn side_panel(
+        &self,
+        id: &'static str,
+        content: impl IntoElement,
+        footer: Option<impl IntoElement>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .w(px(theme::LEFT_W))
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .items_center()
-            .gap_2()
-            .p_0()
             .bg(rgb(theme::PANEL_BG))
             .border_r_1()
-            .border_color(rgb(theme::HAIRLINE))
-            .child(self.rail_button("Library", "图库", AppMode::Library, active))
-            .child(self.rail_button("Develop", "修图", AppMode::Develop, active))
-            .child(self.rail_button("AI Retouch", "精修", AppMode::AiRetouch, active))
-            .child(self.rail_button("Export", "导出", AppMode::Export, active))
+            .border_color(rgb(0x101010))
+            .child(
+                div()
+                    .id("left-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(content),
+            )
+            .children(footer.map(|footer| {
+                div()
+                    .h(px(50.0))
+                    .flex_shrink_0()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(theme::HAIRLINE))
+                    .child(footer)
+            }))
     }
 
-    fn render_ai_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let active = self.entities.editor.read(cx).inspector_tab;
-        let editor = self.entities.editor.clone();
-        let tab = |id: &'static str, label: &'static str, tab: InspectorTab| {
-            let editor = editor.clone();
-            div()
-                .id(id)
-                .flex_1()
-                .h(px(28.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(rgb(if active == tab {
-                    theme::TEXT_PRIMARY
-                } else {
-                    theme::TEXT_SECONDARY
-                }))
-                .bg(rgb(if active == tab {
-                    theme::AI_ACCENT
-                } else {
-                    theme::RAISED_BG
-                }))
-                .on_click(move |_, _, cx| {
-                    editor.update(cx, |state, cx| {
-                        state.inspector_tab = tab;
-                        cx.notify();
+    /// Library sidebar: project navigation and the selected project's summary.
+    fn library_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.gallery.read(cx).selected.clone();
+        let summary = selected.as_ref().and_then(|path| {
+            self.entities
+                .project
+                .read(cx)
+                .summaries
+                .iter()
+                .find(|s| &s.path == path)
+                .cloned()
+        });
+        let loaded = self.loaded_project(cx);
+        let details = match summary {
+            Some(s) => Self::info_rows(vec![
+                ("工程", s.name.clone()),
+                ("照片", s.photo_count.to_string()),
+                (
+                    "封面",
+                    s.cover_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "—".into()),
+                ),
+                (
+                    "状态",
+                    if loaded.as_ref() == Some(&s.path) {
+                        "编辑中".into()
+                    } else {
+                        "未打开".into()
+                    },
+                ),
+            ])
+            .into_any_element(),
+            None => div()
+                .text_size(px(11.0))
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child("单击工程卡片或列表项以选择")
+                .into_any_element(),
+        };
+        let content = div()
+            .child(section(
+                "projects-section",
+                "工程",
+                self.left_sections[1],
+                self.project_list(cx),
+                cx.listener(|v, _, _, cx| {
+                    v.left_sections[1] = !v.left_sections[1];
+                    cx.notify();
+                }),
+            ))
+            .child(section(
+                "selection-section",
+                "所选工程",
+                self.left_sections[2],
+                details,
+                cx.listener(|v, _, _, cx| {
+                    v.left_sections[2] = !v.left_sections[2];
+                    cx.notify();
+                }),
+            ));
+        let gallery = self.gallery.clone();
+        let target = selected.clone();
+        let can_open = summary_has_photos(&self.entities, selected.as_ref(), cx);
+        let open_gallery = self.gallery.clone();
+        let open_target = selected.clone();
+        let footer = div()
+            .flex()
+            .flex_1()
+            .gap_2()
+            .child(
+                Button::new("sidebar-import")
+                    .small()
+                    .flex_1()
+                    .icon(IconName::Plus)
+                    .label(if selected.is_some() {
+                        "添加照片"
+                    } else {
+                        "新建并导入"
                     })
+                    .tooltip(if selected.is_some() {
+                        "添加照片到所选工程"
+                    } else {
+                        "新建工程并导入照片"
+                    })
+                    .on_click(move |_, _, cx| {
+                        gallery.update(cx, |v, cx| v.choose_photos(target.clone(), cx))
+                    }),
+            )
+            .child(
+                Button::new("sidebar-open")
+                    .small()
+                    .flex_1()
+                    .icon(IconName::ExternalLink)
+                    .label("打开编辑")
+                    .disabled(!can_open)
+                    .on_click(move |_, _, cx| {
+                        if let Some(path) = open_target.clone() {
+                            open_gallery.update(cx, |v, cx| v.open(path, cx));
+                        }
+                    }),
+            );
+        self.side_panel("library-panel", content, Some(footer))
+    }
+
+    /// Editor sidebar: navigator preview, project switcher and current photo details.
+    fn editor_left_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let source = self.entities.render.read(cx).frame.clone();
+        let navigator = div()
+            .h(px(166.0))
+            .w_full()
+            .bg(rgb(theme::APP_BG))
+            .flex()
+            .items_center()
+            .justify_center()
+            .children(source.map(|frame| img(frame).size_full().object_fit(ObjectFit::Contain)));
+        let content = div()
+            .child(section(
+                "navigator-section",
+                "预览",
+                self.left_sections[0],
+                navigator,
+                cx.listener(|v, _, _, cx| {
+                    v.left_sections[0] = !v.left_sections[0];
+                    cx.notify();
+                }),
+            ))
+            .child(section(
+                "projects-section",
+                "工程",
+                self.left_sections[1],
+                self.project_list(cx),
+                cx.listener(|v, _, _, cx| {
+                    v.left_sections[1] = !v.left_sections[1];
+                    cx.notify();
+                }),
+            ))
+            .child(section(
+                "metadata-section",
+                "照片信息",
+                self.left_sections[2],
+                self.photo_information(cx),
+                cx.listener(|v, _, _, cx| {
+                    v.left_sections[2] = !v.left_sections[2];
+                    cx.notify();
+                }),
+            ));
+        let gallery = self.gallery.clone();
+        let target = self.loaded_project(cx);
+        let footer = div()
+            .flex()
+            .flex_1()
+            .gap_2()
+            .child(
+                Button::new("sidebar-import")
+                    .small()
+                    .flex_1()
+                    .icon(IconName::Plus)
+                    .label("添加照片")
+                    .tooltip("添加照片到当前工程")
+                    .disabled(target.is_none())
+                    .on_click(move |_, _, cx| {
+                        gallery.update(cx, |v, cx| v.choose_photos(target.clone(), cx))
+                    }),
+            )
+            .child(
+                Button::new("sidebar-export")
+                    .small()
+                    .flex_1()
+                    .icon(IconName::ExternalLink)
+                    .label("导出工程")
+                    .on_click(cx.listener(|v, _, _, cx| v.switch_mode(AppMode::Export, cx))),
+            );
+        self.side_panel("editor-left-panel", content, Some(footer))
+    }
+
+    fn inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = self.entities.editor.read(cx);
+        let mode = editor.mode;
+        let tab = editor.inspector_tab;
+        let ready = matches!(
+            self.entities.render.read(cx).engine_status,
+            EngineStatus::Ready
+        );
+        let local = tab == InspectorTab::LocalTone;
+        let body = if !ready {
+            div()
+                .p_3()
+                .text_sm()
+                .text_color(rgb(theme::TEXT_SECONDARY))
+                .child(match self.entities.render.read(cx).engine_status {
+                    EngineStatus::Loading => "正在加载照片…",
+                    EngineStatus::WorkerDown(_) => "渲染器不可用",
+                    _ => "尚未打开照片",
                 })
-                .child(label)
+                .into_any_element()
+        } else if mode == AppMode::Develop {
+            self.adjustment.clone().into_any_element()
+        } else if local {
+            self.local_tone.clone().into_any_element()
+        } else {
+            self.portrait.clone().into_any_element()
         };
-        let body = match active {
-            InspectorTab::LocalTone => self.local_tone.clone().into_any_element(),
-            _ => self.portrait.clone().into_any_element(),
-        };
+        let quality = self.canvas.read(cx).preview_quality(cx);
         div()
-            .w(px(300.0))
+            .id("inspector")
+            .w(px(theme::RIGHT_W))
             .h_full()
             .flex_shrink_0()
             .flex()
             .flex_col()
+            .bg(rgb(theme::PANEL_BG))
+            .border_l_1()
+            .border_color(rgb(0x101010))
             .child(
                 div()
+                    .h(px(29.0))
+                    .flex_shrink_0()
+                    .px_3()
                     .flex()
-                    .gap_1()
-                    .p_2()
-                    .bg(rgb(theme::PANEL_BG))
-                    .child(tab("ai-portrait-tab", "人像", InspectorTab::Portrait))
-                    .child(tab("ai-local-tab", "局部影调", InspectorTab::LocalTone)),
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.0))
+                    .child("直方图")
+                    .child(div().text_color(rgb(theme::TEXT_SECONDARY)).child("RGB")),
             )
-            .child(body)
+            .child(
+                div()
+                    .h(px(122.0))
+                    .px_3()
+                    .pb_2()
+                    .flex_shrink_0()
+                    .child(self.histogram.clone()),
+            )
+            .child(
+                div()
+                    .h(px(43.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_4()
+                    .border_y_1()
+                    .border_color(rgb(theme::HAIRLINE))
+                    .children(
+                        [
+                            (
+                                "tool-develop",
+                                IconName::Settings2,
+                                "全局调整",
+                                AppMode::Develop,
+                                InspectorTab::Adjust,
+                            ),
+                            (
+                                "tool-portrait",
+                                IconName::User,
+                                "人像精修",
+                                AppMode::AiRetouch,
+                                InspectorTab::Portrait,
+                            ),
+                            (
+                                "tool-local",
+                                IconName::Eye,
+                                "局部蒙版",
+                                AppMode::AiRetouch,
+                                InspectorTab::LocalTone,
+                            ),
+                        ]
+                        .into_iter()
+                        .map(
+                            |(id, icon, label, target_mode, target_tab)| {
+                                let active = mode == target_mode
+                                    && (target_mode == AppMode::Develop || tab == target_tab);
+                                icon_button(id, icon, label)
+                                    .bg(rgb(if active {
+                                        theme::RAISED_BORDER
+                                    } else {
+                                        theme::PANEL_BG
+                                    }))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.entities.editor.update(cx, |s, cx| {
+                                            s.set_tool(target_mode, Some(target_tab));
+                                            cx.notify();
+                                        });
+                                        if target_tab == InspectorTab::LocalTone {
+                                            view.mask_panel_open = true;
+                                        }
+                                        cx.notify();
+                                    }))
+                            },
+                        ),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().overflow_hidden().child(body))
+            .child(
+                div()
+                    .h(px(44.0))
+                    .flex_shrink_0()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_t_1()
+                    .border_color(rgb(theme::HAIRLINE))
+                    .child(
+                        div()
+                            .text_xs()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(quality.unwrap_or_else(|| "—".into())),
+                    )
+                    .child(
+                        Button::new("photo-reset")
+                            .small()
+                            .flex_shrink_0()
+                            .label("复位照片")
+                            .disabled(!ready)
+                            .on_click(cx.listener(|view, _, _, cx| view.reset_photo(cx))),
+                    ),
+            )
     }
 
-    fn render_inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        match self.entities.editor.read(cx).mode {
-            AppMode::AiRetouch => self.render_ai_inspector(cx).into_any_element(),
-            AppMode::Library | AppMode::Export => div()
-                .w(px(0.0))
-                .h_full()
-                .bg(rgb(theme::APP_BG))
-                .into_any_element(),
-            AppMode::Develop => self.adjustment.clone().into_any_element(),
-        }
+    fn reset_photo(&self, cx: &mut Context<Self>) {
+        let defaults = pm_engine::AdjustParams::default();
+        let curves = std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)]);
+        self.entities.editor.update(cx, |s, cx| {
+            s.params = defaults;
+            s.curves = curves.clone();
+            s.local_curves.clear();
+            s.mask_overlay_enabled = false;
+            cx.notify();
+        });
+        let _ = self
+            .bridge
+            .restore_editor(defaults, &curves, &Default::default());
+        let _ = self.bridge.refresh_geometry(defaults);
+        self.entities.project.update(cx, |s, cx| {
+            if let Some(i) = s.current {
+                s.sync_from_editor(i, self.entities.editor.read(cx));
+                cx.notify();
+            }
+        });
     }
-}
 
-impl Render for PixelMaster {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn top_bar(
+        &self,
+        title: String,
+        left_toggle: bool,
+        right_toggle: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mode = self.entities.editor.read(cx).mode;
-        let (title, center) = match mode {
-            AppMode::Library => ("Library", self.gallery.clone().into_any_element()),
-            AppMode::Export => ("Export", self.export.clone().into_any_element()),
-            AppMode::Develop | AppMode::AiRetouch => (
-                if mode == AppMode::Develop {
-                    "Develop"
-                } else {
-                    "AI Retouch"
-                },
-                self.canvas.clone().into_any_element(),
-            ),
-        };
-        let inspector_width = if matches!(mode, AppMode::Library | AppMode::Export) {
-            0.0
+        let left_open = if mode == AppMode::Library {
+            self.library_sidebar
         } else {
-            300.0
+            self.editor_panels[0]
         };
-        let gallery = self.gallery.clone();
-        let canvas_for_release = self.canvas.clone();
         div()
-            .id("pixelmaster-root")
-            .size_full()
-            .on_key_up(move |event, _, cx| {
-                if matches!(event.keystroke.key.as_str(), "\\" | "backslash") {
-                    canvas_for_release.update(cx, |view, cx| view.compare_end(cx));
-                    cx.stop_propagation();
-                }
-            })
-            .on_drop::<ExternalPaths>(move |paths, _, cx| {
-                gallery.update(cx, |panel, cx| panel.import_paths(paths.paths().to_vec(), cx));
-            })
+            .h(px(36.0))
+            .flex_shrink_0()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(rgb(theme::RAISED_BG))
+            .children(left_toggle.then(|| {
+                icon_button(
+                    "left-toggle",
+                    if left_open {
+                        IconName::PanelLeftClose
+                    } else {
+                        IconName::PanelLeftOpen
+                    },
+                    "切换左侧面板",
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if mode == AppMode::Library {
+                        v.library_sidebar = !v.library_sidebar;
+                    } else {
+                        v.editor_panels[0] = !v.editor_panels[0];
+                    }
+                    cx.notify();
+                }))
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(title),
+            )
+            .children(right_toggle.then(|| {
+                icon_button(
+                    "right-toggle",
+                    if self.editor_panels[1] {
+                        IconName::PanelRightClose
+                    } else {
+                        IconName::PanelRightOpen
+                    },
+                    "切换右侧面板",
+                )
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.editor_panels[1] = !v.editor_panels[1];
+                    cx.notify();
+                }))
+            }))
+    }
+
+    /// Image toolbar for the editing workspaces.
+    fn image_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let canvas = self.canvas.clone();
+        let project = self.entities.project.read(cx);
+        let count = project.store.as_ref().map_or(0, |p| p.photos.len());
+        let current = project.current.map_or(0, |i| i + 1);
+        let ready = matches!(
+            self.entities.render.read(cx).engine_status,
+            EngineStatus::Ready
+        );
+        let fitted = self.canvas.read(cx).is_fit();
+        div()
+            .h(px(theme::TOOLBAR_H))
+            .flex_shrink_0()
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .bg(rgb(theme::RAISED_BG))
+            .child(
+                icon_button("view-grid", IconName::LayoutDashboard, "返回图库")
+                    .on_click(cx.listener(|v, _, _, cx| v.switch_mode(AppMode::Library, cx))),
+            )
+            .child(
+                self.canvas
+                    .read(cx)
+                    .compare_button(self.canvas.clone(), ready),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(if count == 0 {
+                        "无照片".to_string()
+                    } else {
+                        format!("{current} / {count}")
+                    }),
+            )
+            .children(
+                [
+                    ("previous-photo", IconName::ChevronLeft, -1isize),
+                    ("next-photo", IconName::ChevronRight, 1),
+                ]
+                .into_iter()
+                .map(|(id, icon, delta)| {
+                    let film = self.filmstrip.clone();
+                    let next = if delta < 0 {
+                        current.saturating_sub(2)
+                    } else {
+                        current
+                    };
+                    icon_button(id, icon, if delta < 0 { "上一张" } else { "下一张" })
+                        .disabled(
+                            count == 0
+                                || (delta < 0 && current <= 1)
+                                || (delta > 0 && current >= count),
+                        )
+                        .on_click(move |_, _, cx| film.update(cx, |v, cx| v.activate(next, cx)))
+                }),
+            )
+            .child(
+                Button::new("fit-photo")
+                    .ghost()
+                    .small()
+                    .label("适合")
+                    .disabled(!ready)
+                    .bg(rgb(if fitted && ready {
+                        theme::RAISED_BORDER
+                    } else {
+                        theme::RAISED_BG
+                    }))
+                    .on_click(move |_, _, cx| canvas.update(cx, |v, cx| v.fit(cx))),
+            )
+            .child(
+                Button::new("actual-photo")
+                    .ghost()
+                    .small()
+                    .label("100%")
+                    .tooltip("按原图尺寸放大当前预览帧")
+                    .disabled(!ready)
+                    .bg(rgb(if !fitted && ready {
+                        theme::RAISED_BORDER
+                    } else {
+                        theme::RAISED_BG
+                    }))
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        v.canvas.update(cx, |v, cx| v.actual_size(window, cx))
+                    })),
+            )
+    }
+
+    fn filmstrip_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self
+            .entities
+            .project
+            .read(cx)
+            .store
+            .as_ref()
+            .map_or(0, |p| p.photos.len());
+        let open = self.editor_panels[2];
+        div()
+            .h(px(if open {
+                theme::FILM_H
+            } else {
+                theme::FILM_HEADER_H
+            }))
+            .flex_shrink_0()
             .flex()
             .flex_col()
-            .bg(rgb(theme::APP_BG))
+            .bg(rgb(theme::PANEL_BG))
             .child(
                 div()
+                    .h(px(theme::FILM_HEADER_H))
+                    .flex_shrink_0()
                     .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .border_t_1()
+                    .border_color(rgb(0x101010))
+                    .child(
+                        icon_button(
+                            "film-toggle",
+                            if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronUp
+                            },
+                            "切换胶片带",
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.editor_panels[2] = !v.editor_panels[2];
+                            cx.notify();
+                        })),
+                    )
+                    .child(Icon::new(IconName::FolderOpen).size(px(14.0)))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(format!("{} · {} 张照片", self.project_name(cx), count)),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme::TEXT_SECONDARY))
+                            .child(self.file_name(cx)),
+                    ),
+            )
+            .children(open.then(|| div().flex_1().min_h_0().child(self.filmstrip.clone())))
+    }
+
+    fn library_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let error = self.gallery.read(cx).error();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .children(self.library_sidebar.then(|| self.library_panel(cx)))
+            .child(
+                div()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(self.render_rail(cx))
+                    .flex()
+                    .flex_col()
+                    .child(self.top_bar(
+                        format!(
+                            "图库 · {} 个工程",
+                            self.entities.project.read(cx).summaries.len()
+                        ),
+                        true,
+                        false,
+                        cx,
+                    ))
+                    .children(error.map(|message| {
+                        div()
+                            .px_5()
+                            .py_2()
+                            .text_sm()
+                            .text_color(rgb(theme::HISTO_R))
+                            .bg(rgb(theme::RAISED_BG))
+                            .child(message)
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.gallery.clone()),
+                    ),
+            )
+    }
+
+    fn mask_floating_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (selected_mask, selected_semantic, created) = {
+            let local = self.local_tone.read(cx);
+            let created = (0..6)
+                .flat_map(|mask| (0..SEMANTICS.len()).map(move |semantic| (mask, semantic)))
+                .filter(|(mask, semantic)| local.target_exists(*mask, *semantic, cx))
+                .collect::<Vec<_>>();
+            (local.selected_mask(), local.selected_semantic(), created)
+        };
+        let created_count = created.len();
+        let local = self.local_tone.clone();
+        let close_local = local.clone();
+        let close = cx.listener(move |view, _, _, cx| {
+            view.mask_panel_open = false;
+            close_local.update(cx, |panel, cx| panel.set_hover_target(None, cx));
+            cx.notify();
+        });
+        let rows = created.into_iter().enumerate().map(|(index, (mask, semantic))| {
+            let click_local = local.clone();
+            let hover_local = local.clone();
+            let leave_local = local.clone();
+            let active = selected_mask == mask && selected_semantic == semantic;
+            let scope = if mask == 0 { "所有人".to_string() } else if mask == 1 { "背景".to_string() } else { format!("人物 {}", mask - 1) };
+            let label = format!("{} · {}", scope, SEMANTICS[semantic]);
+            Button::new(("floating-created-mask", index))
+                .ghost()
+                .w_full()
+                .h(px(34.0))
+                .justify_start()
+                .px_2()
+                .bg(rgb(if active { theme::RAISED_BORDER } else { theme::PANEL_BG }))
+                .text_color(rgb(if active { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY }))
+                .label(label)
+                .on_click(move |_, _, cx| {
+                    click_local.update(cx, |panel, cx| panel.select_mask(mask, semantic, cx));
+                })
+                .on_hover(move |hovered, _, cx| {
+                    if *hovered {
+                        hover_local.update(cx, |panel, cx| panel.set_hover_target(Some((mask, semantic)), cx));
+                    } else {
+                        leave_local.update(cx, |panel, cx| panel.set_hover_target(None, cx));
+                    }
+                })
+        });
+        div()
+            .id("masks-floating-panel")
+            .absolute()
+            .top(px(48.0))
+            .right(if self.editor_panels[1] { px(theme::RIGHT_W + 12.0) } else { px(12.0) })
+            .w(px(300.0))
+            .h(px(360.0))
+            .flex()
+            .flex_col()
+            .bg(rgb(theme::PANEL_BG))
+            .border_1()
+            .border_color(rgb(theme::RAISED_BORDER))
+            .shadow_lg()
+            .child(
+                div()
+                    .h(px(42.0))
+                    .flex_shrink_0()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(rgb(theme::HAIRLINE))
+                    .child(div().flex_1().text_sm().child("蒙版"))
+                    .child(Button::new("masks-floating-close").ghost().small().label("×").tooltip("关闭蒙版面板").on_click(close)),
+            )
+            .child(div().px_3().py_2().text_xs().text_color(rgb(theme::TEXT_SECONDARY)).child(if created_count == 0 { "还没有创建蒙版" } else { "已创建蒙版 · 悬停查看范围" }))
+            .child(div().id("masks-scroll").flex_1().min_h_0().overflow_y_scroll().px_2().children(rows))
+    }
+
+    fn editor_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let error = self.gallery.read(cx).error();
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .children(self.editor_panels[0].then(|| self.editor_left_panel(cx)))
                     .child(
                         div()
                             .flex_1()
@@ -315,48 +1157,136 @@ impl Render for PixelMaster {
                             .min_h_0()
                             .flex()
                             .flex_col()
-                            .child(
+                            .child(self.top_bar(
+                                format!("{} / {}", self.project_name(cx), self.file_name(cx)),
+                                true,
+                                true,
+                                cx,
+                            ))
+                            .children(error.map(|message| {
                                 div()
-                                    .h(px(44.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .px_4()
-                                    .border_b_1()
-                                    .border_color(rgb(theme::HAIRLINE))
-                                    .text_color(rgb(theme::TEXT_PRIMARY))
-                                    .child(title),
-                            )
+                                    .px_3()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(rgb(theme::HISTO_R))
+                                    .bg(rgb(theme::RAISED_BG))
+                                    .child(message)
+                            }))
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w_0()
                                     .min_h_0()
                                     .flex()
                                     .flex_col()
-                                    .child(center),
-                            ),
+                                    .child(self.canvas.clone()),
+                            )
+                            .child(self.image_toolbar(cx)),
                     )
-                    .child(
-                        div()
-                            .w(px(inspector_width))
-                            .flex_shrink_0()
-                            .flex()
-                            .flex_col()
-                            .child(self.render_inspector(cx)),
-                    ),
+                    .children(self.editor_panels[1].then(|| self.inspector(cx))),
             )
+            .child(self.filmstrip_bar(cx))
+            .children(self.mask_panel_open.then(|| self.mask_floating_panel(cx)))
+    }
+
+    fn export_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = div().child(section(
+            "projects-section",
+            "选择要导出的工程",
+            true,
+            self.project_list(cx),
+            |_, _, _| {},
+        ));
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .child(self.side_panel("export-panel", content, None::<Div>))
             .child(
                 div()
-                    .h(px(88.0))
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
                     .flex()
-                    .child(self.filmstrip.clone()),
+                    .flex_col()
+                    .child(self.top_bar("导出".into(), false, false, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .child(self.export.clone()),
+                    ),
             )
     }
 }
 
+fn summary_has_photos(entities: &AppEntities, path: Option<&PathBuf>, cx: &App) -> bool {
+    path.is_some_and(|path| {
+        entities
+            .project
+            .read(cx)
+            .summaries
+            .iter()
+            .any(|s| &s.path == path && s.photo_count > 0)
+    })
+}
+
+impl Render for PixelMaster {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let gallery = self.gallery.clone();
+        let canvas = self.canvas.clone();
+        let mode = self.entities.editor.read(cx).mode;
+        let workspace = match mode {
+            AppMode::Library => self.library_workspace(cx).into_any_element(),
+            AppMode::Export => self.export_workspace(cx).into_any_element(),
+            _ => self.editor_workspace(cx).into_any_element(),
+        };
+        let root = div()
+            .id("pixelmaster-root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .text_color(rgb(theme::TEXT_PRIMARY))
+            .bg(rgb(theme::APP_BG))
+            .on_key_up(move |event, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "\\" | "backslash") {
+                    canvas.update(cx, |v, cx| v.compare_end(cx));
+                }
+            });
+        // Dropping files anywhere in the editors adds to the edited project; the
+        // library routes drops through its own selection-aware handler.
+        let root = if mode == AppMode::Library {
+            root
+        } else {
+            let target = self.loaded_project(cx);
+            root.on_drop::<ExternalPaths>(move |paths, _, cx| {
+                if target.is_some() {
+                    gallery.update(cx, |v, cx| v.import_paths(paths.paths().to_vec(), cx))
+                }
+            })
+        };
+        root.child(self.header(cx)).child(workspace)
+    }
+}
+
+struct DiagnosticLogger;
+impl log::Log for DiagnosticLogger {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        m.level() <= log::Level::Warn
+    }
+    fn log(&self, r: &log::Record<'_>) {
+        if self.enabled(r.metadata()) {
+            eprintln!("[{}] {}: {}", r.level(), r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 fn main() {
+    static LOGGER: DiagnosticLogger = DiagnosticLogger;
+    let _ = log::set_logger(&LOGGER);
+    log::set_max_level(log::LevelFilter::Warn);
     let mut args = env::args().skip(1);
     let mut positional = None;
     let mut grab_path = None;
@@ -375,47 +1305,74 @@ fn main() {
             env::current_dir().unwrap_or_default().join("..").join(path)
         }
     });
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        cx.spawn(async move |cx| {
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds {
-                        origin: point(px(0.0), px(0.0)),
-                        size: size(px(1440.0), px(900.0)),
-                    })),
-                    window_min_size: Some(size(px(1440.0), px(900.0))),
-                    ..Default::default()
-                },
-                |window, cx| {
-                    let project = cx.new(|_| ProjectState::default());
-                    let editor = cx.new(|_| EditorState::default());
-                    let render = cx.new(|_| RenderState::default());
-                    let export = cx.new(|_| ExportState::default());
-                    let entities = AppEntities {
-                        project,
-                        editor: editor.clone(),
-                        render: render.clone(),
-                        export: export.clone(),
-                    };
-                    let mut bridge = RenderBridge::new();
-                    bridge.start_event_pump(render, editor.clone(), export, cx, grab_path.clone());
-                    let bridge = Arc::new(bridge);
-                    let app = cx.new(|cx| PixelMaster::new(cx, entities, bridge.clone()));
-                    if let Some(path) = source_path.clone() {
-                        if let Err(error) = bridge.load_source(path) {
-                            eprintln!("[pixelmaster] load request failed: {error}");
-                        } else if let Err(error) =
-                            bridge.submit_render(pm_engine::AdjustParams::default(), 1536, 1024)
-                        {
-                            eprintln!("[pixelmaster] initial render request failed: {error}");
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            cx.spawn(async move |cx| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds {
+                            origin: point(px(0.0), px(0.0)),
+                            size: size(px(1440.0), px(900.0)),
+                        })),
+                        window_min_size: Some(size(px(1440.0), px(900.0))),
+                        ..Default::default()
+                    },
+                    |window, cx| {
+                        let project = cx.new(|_| ProjectState::default());
+                        let editor = cx.new(|_| EditorState::default());
+                        if source_path.is_some() {
+                            editor.update(cx, |s, _| s.set_mode(AppMode::Develop));
                         }
-                    }
-                    cx.new(|cx| Root::new(app, window, cx))
-                },
-            )
-            .expect("failed to open PixelMaster window");
-        })
-        .detach();
-    });
+                        let render = cx.new(|_| RenderState::default());
+                        let export = cx.new(|_| ExportState::default());
+                        let entities = AppEntities {
+                            project,
+                            editor: editor.clone(),
+                            render: render.clone(),
+                            export: export.clone(),
+                        };
+                        let saves = entities.project.read(cx).save_debouncer.clone();
+                        window.on_window_should_close(cx, move |window, cx| {
+                            if let Err(error) = saves.flush() {
+                                window.push_notification(
+                                    (
+                                        gpui_kit::component::notification::NotificationType::Error,
+                                        format!("保存失败，窗口未关闭：{error:#}"),
+                                    ),
+                                    cx,
+                                );
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let mut bridge = RenderBridge::new();
+                        bridge.start_event_pump(
+                            render,
+                            editor.clone(),
+                            export,
+                            cx,
+                            grab_path.clone(),
+                        );
+                        let bridge = Arc::new(bridge);
+                        let app = cx.new(|cx| PixelMaster::new(cx, entities, bridge.clone()));
+                        if let Some(path) = source_path.clone() {
+                            if let Err(error) = bridge.load_source(path) {
+                                eprintln!("[pixelmaster] load request failed: {error}");
+                            } else if let Err(error) =
+                                bridge.submit_render(pm_engine::AdjustParams::default(), 1536, 1024)
+                            {
+                                eprintln!("[pixelmaster] initial render request failed: {error}");
+                            }
+                        }
+                        cx.new(|cx| Root::new(app, window, cx))
+                    },
+                )
+                .expect("failed to open PixelMaster window");
+            })
+            .detach();
+        });
 }

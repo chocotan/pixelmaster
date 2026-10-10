@@ -6,7 +6,7 @@ use pm_render_contract::{
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 12;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 13;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HalideSidecarDescriptor {
@@ -183,11 +183,25 @@ impl HalideParameterSnapshot {
         {
             block.set(index::TEXTURE + offset, value);
         }
-        // Supported beauty controls. Other retained ABI fields remain disabled
-        // until they are rebuilt and get their own project keys.
-        block.set(index::SKIN_SMOOTH, params.skin_smooth);
-        block.set(index::BLEMISH, params.blemish);
-        block.set(index::SKIN_GLOW, params.skin_glow);
+        for (slot, value) in [
+            (index::SKIN_SMOOTH, params.skin_smooth),
+            (index::BLEMISH, params.blemish),
+            (index::KEEP_TEXTURE, params.keep_texture),
+            (index::DEOIL, params.deoil),
+            (index::SKIN_TEXTURE, params.skin_texture),
+            (index::SKIN_GLOW, params.skin_glow),
+            (index::SKIN_WHITEN, params.skin_whiten),
+            (index::SKIN_RUDDY, params.skin_ruddy),
+            (index::FACE_BRIGHT, params.face_bright),
+            (index::FACE_SKIN_UNIFORM, params.face_skin_uniform),
+            (index::BODY_SKIN_UNIFORM, params.body_skin_uniform),
+            (index::DARK_CIRCLE, params.dark_circle),
+            (index::TEETH_WHITE, params.teeth_white),
+            (index::EYE_BRIGHT, params.eye_bright),
+            (index::EYE_RED, params.eye_red),
+        ] {
+            block.set(slot, value);
+        }
         for (offset, value) in [
             params.grain_amount,
             params.grain_size,
@@ -311,6 +325,28 @@ fn validate_finite_params(params: &AdjustParams) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packs_every_cosmetic_without_overlapping_local_records() {
+        let params = AdjustParams {
+            keep_texture: 11.0, deoil: 12.0, skin_texture: 13.0, skin_whiten: 14.0,
+            skin_ruddy: 15.0, face_bright: 16.0, face_skin_uniform: 17.0,
+            body_skin_uniform: 18.0, dark_circle: 19.0, teeth_white: 20.0,
+            eye_bright: 21.0, eye_red: 22.0, ..AdjustParams::default()
+        };
+        let block = HalideParameterSnapshot::new(1, params, []).unwrap().render_parameters();
+        for (slot, value) in [
+            (indices::KEEP_TEXTURE, 11.0), (indices::DEOIL, 12.0),
+            // skin_smooth is 0 here, so skin_texture passes through unchanged.
+            (indices::SKIN_TEXTURE, 13.0),
+            (indices::SKIN_WHITEN, 14.0), (indices::SKIN_RUDDY, 15.0), (indices::FACE_BRIGHT, 16.0),
+            (indices::FACE_SKIN_UNIFORM, 17.0), (indices::BODY_SKIN_UNIFORM, 18.0),
+            (indices::DARK_CIRCLE, 19.0), (indices::TEETH_WHITE, 20.0),
+            (indices::EYE_BRIGHT, 21.0), (indices::EYE_RED, 22.0),
+        ] { assert_eq!(block.get(slot), value); }
+        assert_eq!(indices::BODY_SKIN_UNIFORM,
+            indices::LOCAL_ADJUSTMENT_BANK + indices::LOCAL_ADJUSTMENT_MAX_RECORDS * indices::LOCAL_ADJUSTMENT_RECORD_VALUES);
+    }
 
     #[test]
     fn reports_all_extended_local_sidecar_revisions() {

@@ -62,19 +62,39 @@ inline Halide::Expr blemish_mix(Halide::Expr difference,
   return Halide::clamp(strength * anomaly * coverage * 0.90f, 0.0f, 0.90f);
 }
 
-inline Halide::Expr neutral_gray_delta(Halide::Expr source_luma,
-                                       Halide::Expr guide_luma,
+// 瑕疵频带基底：像素与 3~6px 环形邻域平均。这个频带正好覆盖痘印、
+// 斑点、细纹；鼻梁/颧骨等光影结构的尺度更大，留在基底里不被拉平。
+inline Halide::Expr ring_average_luma(const Halide::Func &luma,
+                                      Halide::Expr x, Halide::Expr y) {
+  return (luma(x - 5, y) + luma(x + 5, y) + luma(x, y - 5) +
+          luma(x, y + 5) + luma(x - 5, y - 5) + luma(x + 5, y - 5) +
+          luma(x - 5, y + 5) + luma(x + 5, y + 5) + luma(x - 2, y - 2) +
+          luma(x + 2, y + 2) + luma(x - 2, y + 2) + luma(x + 2, y - 2)) /
+         12.0f;
+}
+
+// 频率分离式磨皮：只衰减瑕疵频带。amount 是磨皮强度，keep_texture
+// 提供保留下限；光影立体感由基底频带天然保留，不再向代理 guide 拉平。
+inline Halide::Expr blemish_band_delta(Halide::Expr source_luma,
+                                       Halide::Expr ring_base_luma,
                                        Halide::Expr coverage,
-                                       Halide::Expr amount) {
-  Halide::Expr difference = guide_luma - source_luma;
+                                       Halide::Expr amount,
+                                       Halide::Expr keep_texture) {
+  Halide::Expr difference = ring_base_luma - source_luma;
   Halide::Expr magnitude = Halide::abs(difference);
-  Halide::Expr uneven_tone = smooth_unit((magnitude - 0.004f) / 0.035f) *
-                             (1.0f - smooth_unit((magnitude - 0.16f) / 0.10f));
-  Halide::Expr midtone = smooth_unit((source_luma - 0.06f) / 0.22f) *
-                         (1.0f - smooth_unit((source_luma - 0.82f) / 0.16f));
-  Halide::Expr strength = Halide::clamp(amount / 100.0f, 0.0f, 1.0f);
-  return Halide::clamp(difference, -0.08f, 0.08f) * uneven_tone * midtone *
-         coverage * strength * 0.80f;
+  // 瑕疵频带 0.004..0.30 luma：上限提到 0.30，让中等色斑（0.1~0.25）
+  // 也进入门控；阴影/轮廓（>0.3 的结构差）仍然不碰。
+  Halide::Expr blemish_band = smooth_unit((magnitude - 0.004f) / 0.012f) *
+                              (1.0f - smooth_unit((magnitude - 0.22f) / 0.10f));
+  Halide::Expr midtone = smooth_unit((source_luma - 0.04f) / 0.15f) *
+                         (1.0f - smooth_unit((source_luma - 0.85f) / 0.12f));
+  // 主强度曲线：keep_texture 是保留下限（非线性：keep=50 → 70% 磨皮），
+  // keep=0 → 100% 拉平，keep=100 → 15% 弱磨皮。默认 50 时磨皮 100
+  // 对小瑕疵消掍 70%，色斑（0.15+）消掍 50% 左右。
+  Halide::Expr strength = Halide::clamp(amount / 100.0f, 0.0f, 1.0f) *
+                          (1.0f - 0.85f * pow(Halide::clamp(keep_texture / 100.0f, 0.0f, 1.0f), 1.5f));
+  return Halide::clamp(difference, -0.10f, 0.10f) * blemish_band * midtone *
+         coverage * strength;
 }
 
 inline Halide::Expr watery_mix(Halide::Expr neighborhood_difference,
@@ -97,16 +117,17 @@ inline Halide::Expr watery_glow(Halide::Expr luma, Halide::Expr coverage,
 
 inline Halide::Expr adjusted_channel(
     Halide::Expr processed, Halide::Expr source, Halide::Expr source_reference,
-    Halide::Expr source_luma, Halide::Expr guide_luma,
+    Halide::Expr source_luma, Halide::Expr ring_base_luma,
     Halide::Expr neighborhood_difference, Halide::Expr coverage,
     Halide::Expr isolated_difference, Halide::Expr blemish_amount,
-    Halide::Expr neutral_gray_amount, Halide::Expr watery_amount) {
+    Halide::Expr smooth_amount, Halide::Expr keep_texture_amount,
+    Halide::Expr watery_amount) {
   Halide::Expr repaired =
       processed + (source_reference - source) *
                       blemish_mix(isolated_difference, coverage, blemish_amount);
   Halide::Expr neutral =
-      repaired + neutral_gray_delta(source_luma, guide_luma, coverage,
-                                    neutral_gray_amount);
+      repaired + blemish_band_delta(source_luma, ring_base_luma, coverage,
+                                    smooth_amount, keep_texture_amount);
   Halide::Expr hydrated =
       neutral + (source_reference - source) *
                     watery_mix(neighborhood_difference, coverage, watery_amount) +
