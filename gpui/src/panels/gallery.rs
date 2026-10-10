@@ -98,8 +98,10 @@ impl GalleryPanel {
     /// Load a project into the editor state without changing the workspace.
     /// Returns false when the project could not be opened; the reason is kept in `error`.
     pub fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) -> bool {
-        self.project.update(cx,|state,cx| {
-            if let Some(current)=state.current {state.sync_from_editor(current,self.editor.read(cx));}
+        self.project.update(cx, |state, cx| {
+            if let Some(current) = state.current {
+                state.sync_from_editor(current, self.editor.read(cx));
+            }
             state.end_history_gesture();
         });
         if !self.flush_saves(cx) {

@@ -411,57 +411,119 @@ pub fn apply_document(renderer: &mut impl RemoveRenderer, document: &RemoveDocum
 
 /// Halide computes the 48 scores; host sorts scalar metadata and returns point
 /// geometry. Refresh excludes candidates within one radius of the previous source.
-pub fn ranked_source_offsets(scores: &[f32], spot: &Spot, size: [u32; 2], avoid: Option<Point>) -> Result<Vec<Point>> {
+pub fn ranked_source_offsets(
+    scores: &[f32],
+    spot: &Spot,
+    size: [u32; 2],
+    avoid: Option<Point>,
+) -> Result<Vec<Point>> {
     spot.validate()?;
-    ensure!(scores.len()==48 && size[0]>0 && size[1]>0, "自动源点评分格式无效");
-    let r=(spot.radius*size[0].max(size[1]) as f32).max(1.0);
-    let mut ranked=Vec::new();
-    for (i,score) in scores.iter().copied().enumerate() {
-        if !score.is_finite() || score>=1e29 {continue;}
-        let angle=(i%16) as f32*std::f32::consts::TAU/16.0;
-        let distance=[2.4,3.2,4.2][i/16]*r;
-        let d=Point::new(angle.cos()*distance/size[0] as f32,angle.sin()*distance/size[1] as f32);
-        if let Some(a)=avoid {
-            if ((d.x-a.x)*size[0] as f32).hypot((d.y-a.y)*size[1] as f32)<=r {continue;}
+    ensure!(
+        scores.len() == 48 && size[0] > 0 && size[1] > 0,
+        "自动源点评分格式无效"
+    );
+    let r = (spot.radius * size[0].max(size[1]) as f32).max(1.0);
+    let mut ranked = Vec::new();
+    for (i, score) in scores.iter().copied().enumerate() {
+        if !score.is_finite() || score >= 1e29 {
+            continue;
         }
-        ranked.push((score,d));
+        let angle = (i % 16) as f32 * std::f32::consts::TAU / 16.0;
+        let distance = [2.4, 3.2, 4.2][i / 16] * r;
+        let d = Point::new(
+            angle.cos() * distance / size[0] as f32,
+            angle.sin() * distance / size[1] as f32,
+        );
+        if let Some(a) = avoid {
+            if ((d.x - a.x) * size[0] as f32).hypot((d.y - a.y) * size[1] as f32) <= r {
+                continue;
+            }
+        }
+        ranked.push((score, d));
     }
-    ranked.sort_by(|a,b|a.0.total_cmp(&b.0));
-    Ok(ranked.into_iter().map(|(_,d)|d).collect())
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Ok(ranked.into_iter().map(|(_, d)| d).collect())
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct DustCandidate { pub x:u32, pub y:u32, pub strength:f32 }
+pub struct DustCandidate {
+    pub x: u32,
+    pub y: u32,
+    pub strength: f32,
+}
 /// Candidate RGB/blur/texture/threshold work runs in Halide. This host step
 /// groups already detected point geometry; it never reads or modifies RGB pixels.
-pub fn dust_spots(width:u32,height:u32,candidates:&[DustCandidate])->Result<Vec<Spot>> {
+pub fn dust_spots(width: u32, height: u32, candidates: &[DustCandidate]) -> Result<Vec<Spot>> {
     use std::collections::{BTreeMap, BTreeSet};
-    ensure!(width>=32 && height>=32 && u64::from(width)*u64::from(height)<=1_048_576, "灰尘检测代理超出范围");
-    ensure!(candidates.len()<=1_048_576, "灰尘候选点过多");
-    let mut remaining=BTreeMap::new();
+    ensure!(
+        width >= 32 && height >= 32 && u64::from(width) * u64::from(height) <= 1_048_576,
+        "灰尘检测代理超出范围"
+    );
+    ensure!(candidates.len() <= 1_048_576, "灰尘候选点过多");
+    let mut remaining = BTreeMap::new();
     for p in candidates {
-        ensure!(p.x<width && p.y<height && p.strength.is_finite() && (0.0..=1.0).contains(&p.strength), "灰尘候选点无效");
-        remaining.insert((p.x,p.y),p.strength);
+        ensure!(
+            p.x < width
+                && p.y < height
+                && p.strength.is_finite()
+                && (0.0..=1.0).contains(&p.strength),
+            "灰尘候选点无效"
+        );
+        remaining.insert((p.x, p.y), p.strength);
     }
-    let long=width.max(height) as f32;
-    let mut found=Vec::new();
-    while let Some((&start,_))=remaining.first_key_value() {
-        let mut queue=BTreeSet::from([start]);
-        let(mut n,mut sx,mut sy,mut peak)=(0usize,0.0f32,0.0f32,0.0f32);
-        let(mut x0,mut y0,mut x1,mut y1)=(width,height,0u32,0u32);
-        while let Some((x,y))=queue.pop_first() {
-            let Some(strength)=remaining.remove(&(x,y)) else {continue;};
-            n+=1;sx+=x as f32;sy+=y as f32;peak=peak.max(strength);
-            x0=x0.min(x);y0=y0.min(y);x1=x1.max(x);y1=y1.max(y);
-            let neighbors=[x.checked_sub(1).map(|nx|(nx,y)),x.checked_add(1).filter(|nx|*nx<width).map(|nx|(nx,y)),y.checked_sub(1).map(|ny|(x,ny)),y.checked_add(1).filter(|ny|*ny<height).map(|ny|(x,ny))];
-            for p in neighbors.into_iter().flatten() {if remaining.contains_key(&p){queue.insert(p);}}
+    let long = width.max(height) as f32;
+    let mut found = Vec::new();
+    while let Some((&start, _)) = remaining.first_key_value() {
+        let mut queue = BTreeSet::from([start]);
+        let (mut n, mut sx, mut sy, mut peak) = (0usize, 0.0f32, 0.0f32, 0.0f32);
+        let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0u32, 0u32);
+        while let Some((x, y)) = queue.pop_first() {
+            let Some(strength) = remaining.remove(&(x, y)) else {
+                continue;
+            };
+            n += 1;
+            sx += x as f32;
+            sy += y as f32;
+            peak = peak.max(strength);
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+            let neighbors = [
+                x.checked_sub(1).map(|nx| (nx, y)),
+                x.checked_add(1).filter(|nx| *nx < width).map(|nx| (nx, y)),
+                y.checked_sub(1).map(|ny| (x, ny)),
+                y.checked_add(1).filter(|ny| *ny < height).map(|ny| (x, ny)),
+            ];
+            for p in neighbors.into_iter().flatten() {
+                if remaining.contains_key(&p) {
+                    queue.insert(p);
+                }
+            }
         }
-        let bw=(x1-x0+1) as f32;let bh=(y1-y0+1) as f32;let r=bw.max(bh)*0.5;
-        if r>=long*0.0015 && r<=long*0.02 && bw.max(bh)/bw.min(bh)<=1.8 && n as f32>=0.45*bw*bh {
-            found.push((peak,Spot{mode:Mode::Heal,points:vec![Point::new((sx/n as f32+0.5)/width as f32,(sy/n as f32+0.5)/height as f32)],radius:r/long*1.6,..Default::default()}));
+        let bw = (x1 - x0 + 1) as f32;
+        let bh = (y1 - y0 + 1) as f32;
+        let r = bw.max(bh) * 0.5;
+        if r >= long * 0.0015
+            && r <= long * 0.02
+            && bw.max(bh) / bw.min(bh) <= 1.8
+            && n as f32 >= 0.45 * bw * bh
+        {
+            found.push((
+                peak,
+                Spot {
+                    mode: Mode::Heal,
+                    points: vec![Point::new(
+                        (sx / n as f32 + 0.5) / width as f32,
+                        (sy / n as f32 + 0.5) / height as f32,
+                    )],
+                    radius: r / long * 1.6,
+                    ..Default::default()
+                },
+            ));
         }
     }
-    found.sort_by(|a,b|b.0.total_cmp(&a.0));
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
     found.truncate(60);
-    Ok(found.into_iter().map(|(_,s)|s).collect())
+    Ok(found.into_iter().map(|(_, s)| s).collect())
 }

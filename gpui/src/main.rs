@@ -146,6 +146,7 @@ impl PixelMaster {
         let remove_events = cx.subscribe(
             &remove_session,
             |view, _, event: &panels::remove::RemoveChange, cx| {
+                let _ = view.bridge.apply_remove(event.0.clone());
                 view.entities.editor.update(cx, |editor, cx| {
                     editor.tool_state = Some(serde_json::to_value(&event.0).unwrap_or_default());
                     cx.notify();

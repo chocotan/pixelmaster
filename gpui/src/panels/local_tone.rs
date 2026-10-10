@@ -397,9 +397,15 @@ impl Render for LocalTonePanel {
                                 cx.notify();
                             })
                         })
-                .child("局部蒙版")
-            .child(div().px_2().py_2().text_xs().text_color(theme::rgb(theme::TEXT_SECONDARY))
-                .child("人物 / 身体 / 背景 AI 蒙版 · 悬停查看覆盖范围"))
+                        .child("局部蒙版")
+                        .child(
+                            div()
+                                .px_2()
+                                .py_2()
+                                .text_xs()
+                                .text_color(theme::rgb(theme::TEXT_SECONDARY))
+                                .child("人物 / 身体 / 背景 AI 蒙版 · 悬停查看覆盖范围"),
+                        ),
                 )
                 .child(
                     div()

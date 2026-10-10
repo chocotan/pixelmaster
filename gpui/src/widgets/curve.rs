@@ -139,7 +139,8 @@ impl CurveEditor {
     }
 
     fn begin_drag(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
-        self.project.update(cx, |project,_| project.begin_history_gesture());
+        self.project
+            .update(cx, |project, _| project.begin_history_gesture());
         if let Some(index) = hit_curve_point(&self.points(cx), self.bounds, position) {
             self.dragging = Some(index);
             cx.notify();
@@ -468,13 +469,17 @@ impl Render for CurveEditor {
                     .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
                         up_view.update(cx, |curve, cx| {
                             curve.dragging = None;
-                            curve.project.update(cx, |project,_| project.end_history_gesture());
+                            curve
+                                .project
+                                .update(cx, |project, _| project.end_history_gesture());
                         })
                     })
                     .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
                         up_out_view.update(cx, |curve, cx| {
                             curve.dragging = None;
-                            curve.project.update(cx, |project,_| project.end_history_gesture());
+                            curve
+                                .project
+                                .update(cx, |project, _| project.end_history_gesture());
                         })
                     }),
             )

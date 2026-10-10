@@ -21,6 +21,9 @@ use crate::{project::CurveBank, state::ExportState};
 const SHARP_PREVIEW_EDGE: u32 = 4096;
 
 pub enum Cmd {
+    ApplyRemove {
+        document: crate::remove::RemoveDocument,
+    },
     AutoStraighten {
         params: AdjustParams,
         epoch: u64,
@@ -484,6 +487,12 @@ impl RenderBridge {
                 params,
                 epoch: self.epoch.load(Ordering::Acquire),
             })
+            .context("render thread stopped")
+    }
+
+    pub fn apply_remove(&self, document: crate::remove::RemoveDocument) -> Result<()> {
+        self.tx
+            .send(Cmd::ApplyRemove { document })
             .context("render thread stopped")
     }
 
@@ -1001,6 +1010,11 @@ fn render_loop(
                     let _ = event_tx.send(BridgeEvent::Error(format!("set curve: {error}")));
                 }
             }
+            Cmd::ApplyRemove { document } => {
+                if let Err(error) = apply_remove_document(engine.as_ref(), &document) {
+                    let _ = event_tx.send(BridgeEvent::Error(format!("移除修复: {error:#}")));
+                }
+            }
             Cmd::SetLocalCurve {
                 record,
                 channel,
@@ -1304,6 +1318,11 @@ fn process_non_render(
             }
         }
         Cmd::Render(_) | Cmd::PickPointColor { .. } | Cmd::AutoStraighten { .. } => {}
+        Cmd::ApplyRemove { document } => {
+            if let Err(error) = apply_remove_document(engine.as_ref(), &document) {
+                let _ = event_tx.send(BridgeEvent::Error(format!("移除修复: {error:#}")));
+            }
+        }
         Cmd::RenderSource {
             width,
             height,
@@ -1745,6 +1764,51 @@ fn reference_params(crop: pm_engine::crop::CropSettings) -> AdjustParams {
         crop,
         ..Default::default()
     }
+}
+
+fn apply_remove_document(
+    engine: Option<&LoadedEngine>,
+    document: &crate::remove::RemoveDocument,
+) -> Result<()> {
+    let Some(product) = engine else {
+        anyhow::bail!("no source loaded");
+    };
+    document.validate()?;
+    let (source_id, source_revision, mut inpaint_revision) = product.repair_state()?;
+    let (width, height) = product.source_size().context("no source loaded")?;
+    for spot in &document.spots {
+        let rect = spot.target_roi([width, height], 4.0)?;
+        if rect[2] == 0 || rect[3] == 0 {
+            continue;
+        }
+        let mut points = Vec::with_capacity(spot.points.len());
+        for p in &spot.points {
+            points.push([p.x * width as f32, p.y * height as f32]);
+        }
+        let mode = match spot.mode {
+            crate::remove::Mode::Remove => 0,
+            crate::remove::Mode::Heal => 1,
+            crate::remove::Mode::Clone => 2,
+            _ => continue,
+        };
+        let offset = spot
+            .source_offset
+            .unwrap_or(crate::remove::Point::default());
+        let op = pm_render_contract::RemoveOperation {
+            source_id,
+            source_revision,
+            inpaint_revision,
+            rect,
+            points,
+            mode,
+            radius: (spot.radius * width.max(height) as f32).clamp(1.0, 64.0),
+            feather: spot.feather / 100.0,
+            opacity: spot.opacity / 100.0,
+            offset: [offset.x, offset.y],
+        };
+        inpaint_revision = product.apply_remove_operation(&op)?;
+    }
+    Ok(())
 }
 
 fn render_source(

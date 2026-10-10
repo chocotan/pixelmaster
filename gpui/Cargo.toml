@@ -12,6 +12,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25.1", default-features = false, features = ["png"] }
 pm-ai = { path = "../src-tauri/pm-ai" }
+pm-render-contract = { path = "../src-tauri/pm-render-contract" }
 
 [[bin]]
 name = "bench"
