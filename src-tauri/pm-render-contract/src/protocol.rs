@@ -71,6 +71,51 @@ impl RemoveOperation {
 }
 
 pub const RENDER_SCHEMA_REVISION: u64 = 15;
+
+#[cfg(test)]
+mod remove_tests {
+    use super::*;
+
+    fn operation() -> RemoveOperation {
+        RemoveOperation { source_id: 1, source_revision: 2, inpaint_revision: 0,
+            rect: [0,0,16,16], points: vec![[8.5,8.5]], mode: 2,
+            radius: 4.0, feather: 0.5, opacity: 1.0, offset: [4.0,0.0] }
+    }
+
+    #[test]
+    fn remove_rejects_hostile_geometry_and_parameters() {
+        let valid = operation();
+        valid.validate_source(32,16).unwrap();
+        for bad in [
+            RemoveOperation { radius: f32::NAN, ..valid.clone() },
+            RemoveOperation { opacity: 1.01, ..valid.clone() },
+            RemoveOperation { mode: 3, ..valid.clone() },
+            RemoveOperation { source_id: 0, ..valid.clone() },
+            RemoveOperation { points: vec![[8.0,8.0];1025], ..valid.clone() },
+            RemoveOperation { rect: [u32::MAX,0,16,16], ..valid.clone() },
+            RemoveOperation { offset: [f32::INFINITY,0.0], ..valid.clone() },
+        ] { assert!(bad.validate().is_err()); }
+        assert!(valid.validate_source(8,16).is_err());
+        assert!(RemoveOperation { points: vec![[32.0,8.5]], ..valid }.validate_source(32,16).is_err());
+    }
+
+    #[test]
+    fn remove_wire_messages_round_trip_and_require_sealed_patch_fd() {
+        let operation = operation();
+        for message in [Message::RemovePatch { operation: operation.clone() },
+            Message::RemoveScores { operation: operation.clone() },
+            Message::RemoveScoresReady { operation: operation.clone(), scores: vec![1.0;48] }] {
+            message.validate().unwrap();
+            let bytes = serde_json::to_vec(&message).unwrap();
+            assert_eq!(deserialize_message(&bytes).unwrap(),message);
+        }
+        let descriptor = MappingDescriptor::tight(MappingRole::Frame,crate::ElementType::U8,16,16,4,1,3).unwrap();
+        let patch = Message::RemovePatchReady { operation: operation.clone(), descriptor };
+        patch.validate().unwrap();
+        assert_eq!(patch.expected_fds(),1);
+        assert!(Message::RemoveScoresReady { operation, scores: vec![1.0;47] }.validate().is_err());
+    }
+}
 pub const AOT_PIPELINE_REVISION: u64 = 27;
 pub const RENDER_PARAMETER_FLOATS: usize = 1792;
 
