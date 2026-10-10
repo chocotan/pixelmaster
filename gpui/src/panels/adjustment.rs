@@ -31,6 +31,7 @@ pub struct AdjustmentPanel {
     point_count_seen: usize,
     _subscription: Subscription,
     calibration_rows: Vec<Entity<ResetSlider>>,
+    geometry_rows: Vec<Entity<ResetSlider>>,
     open: [bool; 9],
 }
 
@@ -111,6 +112,14 @@ impl AdjustmentPanel {
             ParamField::CalibBh,
             ParamField::CalibBs,
         ]);
+        let geometry_rows = rows(&[
+            ParamField::Distortion,
+            ParamField::ChromaticAberration,
+            ParamField::KeystoneV,
+            ParamField::KeystoneH,
+            ParamField::Rotate,
+            ParamField::Zoom,
+        ]);
         let point_rows = (0..8)
             .map(|index| {
                 rows(
@@ -169,6 +178,7 @@ impl AdjustmentPanel {
             point_count_seen: 0,
             _subscription: subscription,
             calibration_rows,
+            geometry_rows,
             open: [true, true, false, false, false, false, false, false, false],
         }
     }
@@ -381,8 +391,9 @@ impl Render for AdjustmentPanel {
                     .flex()
                     .flex_col()
                     .children(self.calibration_rows.iter().cloned())
-                    .into_any_element(),
+                .into_any_element(),
             ),
+            ("geometry-section","几何与光学",div().flex().flex_col().children(self.geometry_rows.iter().cloned()).into_any_element()),
         ];
         div()
             .id("adjust-scroll")
