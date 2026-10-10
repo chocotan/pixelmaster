@@ -42,9 +42,6 @@ public:
     atlas.dim(2).set_bounds(0,4).set_stride(1); atlas.dim(0).set_stride(4);
     output.dim(2).set_bounds(0,4).set_stride(1); output.dim(0).set_stride(4);
     output.reorder(c,x,y).unroll(c).parallel(y);
-    graph.stages[4].compute_root().parallel(y);
-    graph.stages[5].compute_root().parallel(y);
-    graph.stages[0].compute_at(graph.stages[4],y);
   }
 };
 class RemoveScores : public Generator<RemoveScores> {

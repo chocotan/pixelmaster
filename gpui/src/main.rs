@@ -42,6 +42,7 @@ struct PixelMaster {
     history: Entity<panels::history::HistoryPanel>,
     remove_session: Entity<panels::remove::RemoveSession>,
     remove: Entity<panels::remove::RemovePanel>,
+    remove_canvas: Entity<panels::remove::RemoveCanvas>,
     portrait: Entity<PortraitPanel>,
     local_tone: Entity<LocalTonePanel>,
     gallery: Entity<GalleryPanel>,
@@ -129,7 +130,7 @@ impl PixelMaster {
                 });
             }
             if exit {
-                view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
+                        view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
                 let _ = view
                     .bridge
                     .submit_render(view.entities.editor.read(cx).params, 4096, 4096);
@@ -139,6 +140,7 @@ impl PixelMaster {
         let history = cx.new(|cx| panels::history::HistoryPanel::new(cx, entities.project.clone()));
         let remove_session=cx.new(|_|panels::remove::RemoveSession::new(Default::default(),false));
         let remove=cx.new(|cx|panels::remove::RemovePanel::new(remove_session.clone(),cx));
+        let remove_canvas=cx.new(|cx|panels::remove::RemoveCanvas::new(remove_session.clone(),cx));
         let remove_events=cx.subscribe(&remove_session,|view,_,event:&panels::remove::RemoveChange,cx|{
             view.entities.editor.update(cx,|editor,cx|{
                 editor.tool_state=Some(serde_json::to_value(&event.0).unwrap_or_default());cx.notify();
@@ -313,6 +315,7 @@ impl PixelMaster {
             history,
             remove_session,
             remove,
+            remove_canvas,
             portrait,
             local_tone,
             gallery,
@@ -330,6 +333,7 @@ impl PixelMaster {
     fn switch_mode(&mut self, mode: AppMode, cx: &mut Context<Self>) {
         self.finish_crop_if_open(cx);
         self.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
+        self.canvas.update(cx, |v,cx| v.set_remove_canvas(None,cx));
         if mode != AppMode::AiRetouch {
             self.mask_panel_open = false;
         }
@@ -925,6 +929,8 @@ impl PixelMaster {
                             }
                             view.finish_crop_if_open(cx);
                             view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
+                            view.canvas.update(cx, |v,cx| v.set_remove_canvas(
+                                (target_tab == InspectorTab::Remove).then_some(view.remove_canvas.clone()),cx));
                             view.entities.editor.update(cx, |editor, cx| {
                                 editor.set_tool(target_mode, Some(target_tab));
                                 cx.notify();

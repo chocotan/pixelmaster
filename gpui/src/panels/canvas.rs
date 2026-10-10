@@ -25,6 +25,7 @@ pub struct CanvasView {
     project: Entity<ProjectState>,
     bridge: Arc<RenderBridge>,
     crop_tool: Option<Entity<super::crop::CropPanel>>,
+    remove_canvas: Option<Entity<super::remove::RemoveCanvas>>,
     crop_drag: Option<(
         pm_engine::crop::CropSettings,
         pm_engine::crop::CropHandle,
@@ -141,6 +142,7 @@ impl CanvasView {
             project,
             bridge,
             crop_tool: None,
+            remove_canvas: None,
             crop_drag: None,
             straighten_armed: false,
             straighten_start: None,
@@ -169,6 +171,10 @@ impl CanvasView {
         self.straighten_armed = false;
         self.straighten_start = None;
         cx.notify();
+    }
+
+    pub fn set_remove_canvas(&mut self, remove: Option<Entity<super::remove::RemoveCanvas>>, cx: &mut Context<Self>) {
+        self.remove_canvas=remove;cx.notify();
     }
 
     pub fn start_straighten(&mut self, cx: &mut Context<Self>) {
@@ -518,6 +524,7 @@ impl Render for CanvasView {
         let source_size = render_state.output_source_size();
         let comparing = self.comparing;
         let crop_settings = self.crop_tool.as_ref().map(|crop| crop.read(cx).settings());
+        let remove_canvas=self.remove_canvas.clone();
         let crop_guide = self.crop_guide;
         let mask_overlay = if !comparing && self.editor_overlay_enabled(cx) {
             self.editor.read(cx).mask_overlay.clone()
@@ -648,6 +655,7 @@ impl Render for CanvasView {
             .min_h_0()
             .overflow_hidden()
             .bg(theme::rgb(theme::CANVAS_BG))
+            .children(remove_canvas)
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
                 down_view.update(cx, |view, cx| {
                     if view.editor.read(cx).point_picker {
