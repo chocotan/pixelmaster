@@ -168,6 +168,9 @@ pub mod halide_client;
 pub mod halide_engine;
 pub mod halide_params;
 pub mod product_halide;
+pub mod profiles;
+pub mod point_color;
+pub mod auto_geometry;
 pub mod raw;
 pub mod visual_regression;
 
@@ -293,6 +296,21 @@ pub struct AdjustParams {
     /// 8 hue sectors (red, orange, yellow, green, aqua, blue, purple, magenta)
     /// x: hue shift -100..100, y: saturation -100..100, z: luminance -100..100
     pub hsl: [[f32; 3]; 8],
+    pub bw_enabled: f32,
+    pub bw_mix: [f32; 8],
+    /// Shadows/midtones/highlights/global: hue degrees, saturation, luminance.
+    pub color_grading: [[f32; 3]; 4],
+    pub grading_blending: f32,
+    pub grading_balance: f32,
+    pub profile_id: f32,
+    pub profile_amount: f32,
+    pub point_count: f32,
+    pub point_colors: [point_color::PointColor;point_color::MAX_POINTS],
+    pub vignette_style:f32,
+    pub vignette_feather:f32,
+    pub vignette_roundness:f32,
+    pub vignette_highlights:f32,
+    pub grain_roughness:f32,
 }
 
 impl Default for AdjustParams {
@@ -387,6 +405,20 @@ impl Default for AdjustParams {
             mouth_size: 0.0,
             mouth_width: 0.0,
             hsl: [[0.0; 3]; 8],
+            bw_enabled: 0.0,
+            bw_mix: [0.0; 8],
+            color_grading: [[0.0; 3]; 4],
+            grading_blending: 50.0,
+            grading_balance: 0.0,
+            profile_id: 0.0,
+            profile_amount: 100.0,
+            point_count: 0.0,
+            point_colors: [point_color::PointColor::default();point_color::MAX_POINTS],
+            vignette_style:0.0,
+            vignette_feather:50.0,
+            vignette_roundness:0.0,
+            vignette_highlights:0.0,
+            grain_roughness:50.0,
         }
     }
 }

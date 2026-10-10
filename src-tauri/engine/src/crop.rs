@@ -68,7 +68,7 @@ impl CropAspect {
             Self::SixteenNine => 16.0 / 9.0,
             Self::SixteenTen => 16.0 / 10.0,
             Self::Custom { width, height } => {
-                if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 || width > 1000.0 || height > 1000.0 {
                     return Err("自定义比例必须为有限正数".into());
                 }
                 width / height

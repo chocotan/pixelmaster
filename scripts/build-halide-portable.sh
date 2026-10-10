@@ -56,6 +56,7 @@ ctest --test-dir "$build_dir" --output-on-failure
 objects=(
   pm_u1_candidate.o pm_u3_source_build.o pm_u3_source_mip.o
   pm_u6_detail_guide.o pm_u6_inpaint_lookup.o pm_u3_source_analysis.o
+  pm_remove_patch.o pm_remove_scores.o
   pm_u8_tone_statistics.o pm_u8_source_rgb_statistics.o
   pm_u3_source_preview.o pm_u3_source_preview_affine.o pm_u3_ai_prepare.o
   pm_u3_ai_prepare_affine.o pm_u3_ai_finite_copy.o pm_u3_lama_mask_prepare.o

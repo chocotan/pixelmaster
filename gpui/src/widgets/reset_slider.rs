@@ -41,6 +41,16 @@ pub enum ParamField {
     GrainSize,
     Vignette,
     VignetteMid,
+    VignetteFeather,
+    VignetteRoundness,
+    VignetteHighlights,
+    GrainRoughness,
+    BwMix { sector: u8 },
+    Grading { wheel: u8, component: u8 },
+    GradingBlending,
+    GradingBalance,
+    ProfileAmount,
+    PointColor { index: u8, component: u8 },
     CalibRh,
     CalibRs,
     CalibGh,
@@ -102,6 +112,27 @@ impl ParamField {
             Self::GrainSize => "颗粒大小",
             Self::Vignette => "暗角数量",
             Self::VignetteMid => "暗角中点",
+            Self::VignetteFeather => "暗角羽化",
+            Self::VignetteRoundness => "暗角圆度",
+            Self::VignetteHighlights => "暗角高光保护",
+            Self::GrainRoughness => "颗粒粗糙度",
+            Self::BwMix { sector } => [
+                "红色", "橙色", "黄色", "绿色", "青色", "蓝色", "紫色", "洋红",
+            ][sector as usize],
+            Self::Grading { component: 0, .. } => "色相",
+            Self::Grading { component: 1, .. } => "饱和度",
+            Self::Grading { .. } => "亮度",
+            Self::GradingBlending => "混合",
+            Self::GradingBalance => "平衡",
+            Self::ProfileAmount => "配置文件数量",
+            Self::PointColor { component: 0, .. } => "色相偏移",
+            Self::PointColor { component: 1, .. } => "饱和度偏移",
+            Self::PointColor { component: 2, .. } => "亮度偏移",
+            Self::PointColor { component: 3, .. } => "变化",
+            Self::PointColor { component: 4, .. } => "范围",
+            Self::PointColor { component: 5, .. } => "色相范围",
+            Self::PointColor { component: 6, .. } => "饱和度范围",
+            Self::PointColor { .. } => "亮度范围",
             Self::CalibRh => "红色色相",
             Self::CalibRs => "红色饱和",
             Self::CalibGh => "绿色色相",
@@ -162,9 +193,18 @@ impl ParamField {
     pub const fn range(self) -> (f32, f32, f32) {
         match self {
             Self::Exposure => (-5.0, 5.0, 0.01),
+            Self::ProfileAmount => (0.0, 200.0, 1.0),
+            Self::PointColor {
+                component: 4..=7, ..
+            } => (0.0, 100.0, 1.0),
+            Self::Grading { component: 0, .. } => (0.0, 360.0, 1.0),
+            Self::Grading { component: 1, .. } | Self::GradingBlending => (0.0, 100.0, 1.0),
             Self::Sharpen => (0.0, 150.0, 1.0),
             Self::SharpenRadius => (0.5, 3.0, 0.1),
-            Self::GrainSize => (0.2, 4.0, 0.1),
+            Self::GrainSize => (0.0, 100.0, 1.0),
+            Self::VignetteFeather | Self::VignetteHighlights | Self::GrainRoughness => {
+                (0.0, 100.0, 1.0)
+            }
             Self::SharpenDetail
             | Self::NoiseReduction
             | Self::ColorNoise
@@ -217,6 +257,30 @@ impl ParamField {
             Self::GrainSize => p.grain_size,
             Self::Vignette => p.vignette,
             Self::VignetteMid => p.vignette_mid,
+            Self::VignetteFeather => p.vignette_feather,
+            Self::VignetteRoundness => p.vignette_roundness,
+            Self::VignetteHighlights => p.vignette_highlights,
+            Self::GrainRoughness => p.grain_roughness,
+            Self::BwMix { sector } => p.bw_mix[sector as usize],
+            Self::Grading { wheel, component } => {
+                p.color_grading[wheel as usize][component as usize]
+            }
+            Self::GradingBlending => p.grading_blending,
+            Self::GradingBalance => p.grading_balance,
+            Self::ProfileAmount => p.profile_amount,
+            Self::PointColor { index, component } => {
+                let point = p.point_colors[index as usize];
+                match component {
+                    0 => point.hue_shift,
+                    1 => point.sat_shift,
+                    2 => point.lum_shift,
+                    3 => point.variance,
+                    4 => point.range,
+                    5 => point.hue_range,
+                    6 => point.sat_range,
+                    _ => point.lum_range,
+                }
+            }
             Self::CalibRh => p.calib_rh,
             Self::CalibRs => p.calib_rs,
             Self::CalibGh => p.calib_gh,
@@ -280,6 +344,30 @@ impl ParamField {
             Self::GrainSize => p.grain_size = value,
             Self::Vignette => p.vignette = value,
             Self::VignetteMid => p.vignette_mid = value,
+            Self::VignetteFeather => p.vignette_feather = value,
+            Self::VignetteRoundness => p.vignette_roundness = value,
+            Self::VignetteHighlights => p.vignette_highlights = value,
+            Self::GrainRoughness => p.grain_roughness = value,
+            Self::BwMix { sector } => p.bw_mix[sector as usize] = value,
+            Self::Grading { wheel, component } => {
+                p.color_grading[wheel as usize][component as usize] = value
+            }
+            Self::GradingBlending => p.grading_blending = value,
+            Self::GradingBalance => p.grading_balance = value,
+            Self::ProfileAmount => p.profile_amount = value,
+            Self::PointColor { index, component } => {
+                let point = &mut p.point_colors[index as usize];
+                match component {
+                    0 => point.hue_shift = value,
+                    1 => point.sat_shift = value,
+                    2 => point.lum_shift = value,
+                    3 => point.variance = value,
+                    4 => point.range = value,
+                    5 => point.hue_range = value,
+                    6 => point.sat_range = value,
+                    _ => point.lum_range = value,
+                }
+            }
             Self::CalibRh => p.calib_rh = value,
             Self::CalibRs => p.calib_rs = value,
             Self::CalibGh => p.calib_gh = value,
@@ -365,6 +453,10 @@ impl ParamField {
     }
 
     pub fn set_ui(self, p: &mut AdjustParams, value: f32) {
+        if self == Self::GrainSize {
+            p.grain_size = value / 25.0;
+            return;
+        }
         // A slider edit is an explicit absolute Kelvin choice. As-shot is restored
         // by the row reset, just like Lightroom's WB reset.
         self.set(p, value);
@@ -377,6 +469,12 @@ impl ParamField {
             Self::SharpenRadius | Self::GrainSize => 1.0,
             Self::SharpenDetail => 25.0,
             Self::VignetteMid => 50.0,
+            Self::VignetteFeather | Self::GrainRoughness => 50.0,
+            Self::GradingBlending => 50.0,
+            Self::ProfileAmount => 100.0,
+            Self::PointColor {
+                component: 4..=7, ..
+            } => 50.0,
             _ => 0.0,
         }
     }
@@ -384,6 +482,7 @@ impl ParamField {
     /// Physical slider value for fields with a sentinel zero (kelvin = "as shot").
     pub fn slider_value(self, p: &AdjustParams, as_shot_kelvin: Option<f32>) -> f32 {
         match self {
+            Self::GrainSize => p.grain_size * 25.0,
             Self::Kelvin if p.kelvin == 0.0 => as_shot_kelvin.unwrap_or(6500.0),
             _ => self.get(p),
         }
@@ -607,7 +706,7 @@ impl ResetSlider {
         match self.field {
             ParamField::Exposure | ParamField::Local { index: 0, .. } => format!("{value:+.2}"),
             ParamField::Kelvin => format!("{value:.0}"),
-            ParamField::SharpenRadius|ParamField::GrainSize => format!("{value:.1}"),
+            ParamField::SharpenRadius | ParamField::GrainSize => format!("{value:.1}"),
             _ => format!("{value:+.0}"),
         }
     }
@@ -670,7 +769,7 @@ impl Render for ResetSlider {
             }
             ParamField::Kelvin if as_shot => format!("{current_value:.0}"),
             ParamField::Kelvin => format!("{current_value:.0}"),
-            ParamField::SharpenRadius|ParamField::GrainSize => format!("{current_value:.1}"),
+            ParamField::SharpenRadius | ParamField::GrainSize => format!("{current_value:.1}"),
             _ if current_value == 0.0 => "0".into(),
             _ => format!("{current_value:+.0}"),
         };

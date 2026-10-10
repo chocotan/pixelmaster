@@ -4,7 +4,7 @@ use crate::{
 };
 
 pub const INPAINT_BUNDLE_MAGIC: [u8; 8] = *b"PMIPU6\0\0";
-pub const INPAINT_BUNDLE_VERSION: u32 = 1;
+pub const INPAINT_BUNDLE_VERSION: u32 = 2;
 pub const MAX_INPAINT_PATCHES: usize = 16;
 pub const MAX_INPAINT_PATCH_EDGE: u32 = 1_024;
 pub const INPAINT_PATCH_WORDS: usize = 8;
@@ -21,6 +21,7 @@ pub struct InpaintPatchDescriptor {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InpaintBundleHeader {
+    pub manual_flags:u16,
     pub source_width: u32,
     pub source_height: u32,
     pub source_revision: u64,
@@ -187,6 +188,17 @@ pub fn build_inpaint_bundle(
     })
 }
 
+/// Each bit marks a cumulative manual repair; unmarked patches retain the AI
+/// retouch amount. Layout and the existing 16-patch capacity stay unchanged.
+pub fn build_inpaint_bundle_with_flags(source_width:u32,source_height:u32,source_revision:u64,
+    patches:&[InpaintBundlePatch<'_>],manual_flags:u16)->ProtocolResult<BuiltInpaintBundle>{
+    let mut built=build_inpaint_bundle(source_width,source_height,source_revision,patches)?;
+    write_word(&mut built.bytes,28,u32::from(manual_flags));
+    let descriptor=MappingDescriptor::tight(MappingRole::Sidecar,ElementType::U8,built.width,built.height,4,1,1)?;
+    built.header=validate_inpaint_bundle(descriptor,&built.bytes)?;
+    Ok(built)
+}
+
 pub fn validate_inpaint_bundle(
     descriptor: MappingDescriptor,
     bytes: &[u8],
@@ -220,7 +232,8 @@ pub fn validate_inpaint_bundle(
     let patch_count = usize::try_from(read_word(bytes, 24)?)
         .map_err(|_| ProtocolError::InvalidMapping("inpaint patch count overflow".into()))?;
     let source_revision = read_u64(bytes, 32)?;
-    if patch_count > MAX_INPAINT_PATCHES || read_word(bytes, 28)? != 0 || source_revision == 0 {
+    let manual_flags=read_word(bytes,28)?;
+    if patch_count > MAX_INPAINT_PATCHES || manual_flags>0xffff || manual_flags.checked_shr(patch_count as u32).unwrap_or(0)!=0 || source_revision == 0 {
         return invalid("inpaint patch count, revision, or reserved header word is invalid");
     }
     let row_bytes = usize::try_from(descriptor.row_stride_bytes)
@@ -271,6 +284,7 @@ pub fn validate_inpaint_bundle(
         });
     }
     Ok(InpaintBundleHeader {
+        manual_flags:manual_flags as u16,
         source_width,
         source_height,
         source_revision,

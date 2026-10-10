@@ -207,6 +207,21 @@ pub mod render_parameter_index {
     pub const TEETH_WHITE: usize = 1607;
     pub const EYE_BRIGHT: usize = 1608;
     pub const EYE_RED: usize = 1609;
+    pub const EDIT_BW_ENABLED:usize=1610;
+    pub const EDIT_BW_MIX:usize=1611;
+    pub const EDIT_GRADING:usize=1619;
+    pub const EDIT_GRADING_ENABLED:usize=1631;
+    pub const EDIT_GRADING_BLENDING:usize=1632;
+    pub const EDIT_GRADING_BALANCE:usize=1633;
+    pub const EDIT_POINT_COUNT:usize=1634;
+    pub const EDIT_POINT_COLORS:usize=1635;
+    pub const EDIT_VIGNETTE_STYLE:usize=1715;
+    pub const EDIT_VIGNETTE_FEATHER:usize=1716;
+    pub const EDIT_VIGNETTE_ROUNDNESS:usize=1717;
+    pub const EDIT_VIGNETTE_HIGHLIGHTS:usize=1718;
+    pub const EDIT_GRAIN_ROUGHNESS:usize=1719;
+    pub const CROP_ACTIVE:usize=1770;
+    pub const CROP_AFFINE:usize=1771;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -230,6 +245,9 @@ impl Default for RenderParameterBlock {
         block.set(index::KEEP_TEXTURE, 50.0);
         block.set(index::GRAIN_SIZE, 1.0);
         block.set(index::VIGNETTE_MID, 50.0);
+        block.set(index::EDIT_GRADING_BLENDING,0.5);
+        block.set(index::EDIT_VIGNETTE_FEATHER,0.5);
+        block.set(index::EDIT_GRAIN_ROUGHNESS,0.5);
         for channel in 0..3 {
             let base = index::RGB_LEVELS_BASE + channel * 5;
             block.set(base + 1, 1.0);

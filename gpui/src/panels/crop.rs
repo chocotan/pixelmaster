@@ -27,6 +27,7 @@ pub enum CropEvent {
     Cancel(CropSettings),
     /// Next source-normalized pointer pair is passed to straighten_line().
     StraightenTool,
+    AutoStraighten,
 }
 pub struct CropPanel {
     source: SourceSize,
@@ -138,6 +139,20 @@ impl CropPanel {
     pub fn straighten_line(&mut self, a: [f64; 2], b: [f64; 2], cx: &mut Context<Self>) {
         match self.draft.straighten_line(a, b, self.source) {
             Ok(next) => self.preview(next, cx),
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn auto_result(&mut self, result: Result<f64, String>, cx: &mut Context<Self>) {
+        match result {
+            Ok(angle) => {
+                let mut next = self.draft;
+                next.straighten = angle;
+                self.preview(next, cx);
+            }
             Err(error) => {
                 self.error = Some(error);
                 cx.notify();
@@ -451,6 +466,16 @@ impl Render for CropPanel {
                     .bg(theme::rgb(theme::RAISED_BG))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(CropEvent::StraightenTool)))
                     .child("画线拉直"),
+            )
+            .child(
+                div()
+                    .id("crop-auto-straighten")
+                    .px_2()
+                    .py_2()
+                    .cursor_pointer()
+                    .text_sm()
+                    .child("自动拉直")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CropEvent::AutoStraighten))),
             )
             .child(
                 div()

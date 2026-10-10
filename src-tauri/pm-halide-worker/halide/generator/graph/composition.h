@@ -8,6 +8,21 @@
 namespace pixelmaster::graph::composition {
 
 inline constexpr uint32_t kGrainSeed = 0x68bc21ebu;
+inline constexpr uint32_t kManualRepairTag=0x4d414e55u;
+
+template<typename MetadataReader>
+inline Halide::Expr manual_repair_at(const Halide::Func &lookup,const MetadataReader &metadata,
+    Halide::Expr x,Halide::Expr y,Halide::Expr w,Halide::Expr h){
+    using namespace Halide;
+    Expr ix=clamp(cast<int>(floor(x+0.5f)),0,max(w-1,0));
+    Expr iy=clamp(cast<int>(floor(y+0.5f)),0,max(h-1,0));
+    Expr encoded=cast<int>(lookup(ix,iy));
+    return encoded>0&&metadata(6,clamp(encoded-1,0,15))==Expr(kManualRepairTag);
+}
+inline constexpr int kBwEnabled=1610, kBwMixBase=1611, kColorGradingBase=1619;
+inline constexpr int kColorGradingEnabled=1631, kGradingBlending=1632, kGradingBalance=1633;
+inline constexpr float kLightcraftBandHues[8]={0.5101099610f,0.9210542440f,1.916153312f,
+    2.487289429f,-2.883094788f,-1.678377032f,-1.155968547f,-0.2840927839f};
 
 inline Halide::Expr grain_hash(Halide::Expr pixel_x, Halide::Expr pixel_y) {
   using namespace Halide;
@@ -193,7 +208,38 @@ inline Halide::Expr lightcraft_wrap(Halide::Expr angle) {
 }
 
 template <typename ParameterReader>
-inline std::array<Halide::Expr, 3> lightcraft_color_lab(
+inline std::array<Halide::Expr,3> lightcraft_grade_lab(Halide::Expr l,Halide::Expr a,Halide::Expr b,const ParameterReader &parameter){
+    using namespace Halide;
+    Expr m=0.5f-clamp(parameter(kGradingBalance),-1.0f,1.0f)*0.25f;
+    Expr width=0.15f+clamp(parameter(kGradingBlending),0.0f,1.0f)*0.5f;
+    Expr ws=1.0f-smooth_unit((l-(m-width))/(width*1.25f));
+    Expr wh=smooth_unit((l-(m-width*0.25f))/(width*1.25f));
+    std::array<Expr,4> weights={ws,max(1.0f-ws-wh,0.0f),wh,1.0f};
+    Expr out_l=l,out_a=a,out_b=b;
+    for(int i=0;i<4;++i){out_a+=parameter(kColorGradingBase+i*3)*weights[i];
+        out_b+=parameter(kColorGradingBase+i*3+1)*weights[i];out_l+=parameter(kColorGradingBase+i*3+2)*weights[i];}
+    Expr active=parameter(kColorGradingEnabled)>0.5f;
+    return {select(active,out_l,l),select(active,out_a,a),select(active,out_b,b)};
+}
+
+template <typename ParameterReader>
+inline Halide::Expr lightcraft_bw_lightness(Halide::Expr l,Halide::Expr chroma,Halide::Expr hue,const ParameterReader &parameter){
+    using namespace Halide;constexpr float pi=3.14159265358979323846f;
+    Expr mix=0.0f;
+    // Reverse selects preserve upstream's first matching band without recursively
+    // duplicating the entire prior predicate in each next predicate.
+    for(int i=7;i>=0;--i){int next=(i+1)%8;
+        Expr span=lightcraft_wrap(Expr(kLightcraftBandHues[next]-kLightcraftBandHues[i]));span=select(span<0.0f,span+2.0f*pi,span);
+        Expr distance=lightcraft_wrap(hue-kLightcraftBandHues[i]);distance=select(distance<0.0f,distance+2.0f*pi,distance);
+        Expr selected=distance<=span;
+        Expr blend=0.5f-0.5f*cos(clamp(distance/span,0.0f,1.0f)*pi);
+        mix=select(selected,lerp(parameter(kBwMixBase+i),parameter(kBwMixBase+next),blend),mix);
+    }
+    return max(l+mix*min(chroma/0.2f,1.0f)*0.25f,0.0f);
+}
+
+template <typename ParameterReader>
+inline std::array<Halide::Expr, 3> lightcraft_mixer_lch(
     Halide::Expr l, Halide::Expr a, Halide::Expr b,
     const ParameterReader &parameter) {
   using namespace Halide;
@@ -203,28 +249,51 @@ inline std::array<Halide::Expr, 3> lightcraft_color_lab(
   Expr chroma = sqrt(a*a + b*b);
   Expr hue = atan2(b, a);
   Expr dh = 0.0f, ds = 0.0f, dl = 0.0f;
-  Expr remaining = cast<bool>(true);
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 7; i >= 0; --i) {
     const int next = (i+1)%8;
     Expr span = lightcraft_wrap(Expr(hues[next] - hues[i]));
     span = select(span < 0.0f, span + 2.0f*pi, span);
     Expr distance = lightcraft_wrap(hue - hues[i]);
     distance = select(distance < 0.0f, distance + 2.0f*pi, distance);
-    Expr selected = remaining && distance <= span;
+    Expr selected = distance <= span;
     Expr blend = 0.5f - 0.5f*cos(clamp(distance/span, 0.0f, 1.0f)*pi);
     auto band = [&](int control) {
       return lerp(clamp(parameter(kHslBase+i*3+control), -100.0f, 100.0f),
                   clamp(parameter(kHslBase+next*3+control), -100.0f, 100.0f), blend);
     };
-    dh += select(selected, band(0)/100.0f*0.5f, 0.0f);
-    ds += select(selected, band(1)/100.0f, 0.0f);
-    dl += select(selected, band(2)/100.0f*0.18f, 0.0f);
-    remaining = remaining && !selected;
+    dh = select(selected, band(0)/100.0f*0.5f, dh);
+    ds = select(selected, band(1)/100.0f, ds);
+    dl = select(selected, band(2)/100.0f*0.18f, dl);
   }
   Expr chroma_weight = min(chroma/0.12f, 1.0f);
   hue += dh*chroma_weight;
   chroma *= max(1.0f + ds, 0.0f);
   l += dl*chroma_weight*sqrt(max(l, 0.05f));
+  return {l,chroma,hue};
+}
+
+template <typename ParameterReader>
+inline std::array<Halide::Expr,3> lightcraft_point_lch(Halide::Expr l,Halide::Expr c,Halide::Expr h,
+    Halide::Expr index,const ParameterReader &parameter){
+    using namespace Halide;
+    Expr base=1635+index*10;
+    Expr sample_l=parameter(base),sample_c=parameter(base+1),sample_h=parameter(base+2);
+    Expr wh=max(parameter(base+7),1e-6f),wc=max(parameter(base+8),1e-6f),wl=max(parameter(base+9),1e-6f);
+    auto fade=[](Expr a,Expr b,Expr v){return 1.0f-smooth_unit((v-a)/max(b-a,1e-6f));};
+    Expr hue_weight=select(sample_c<0.02f,1.0f,
+        fade(wh*0.5f,wh,abs(lightcraft_wrap(h-sample_h)))*smooth_unit((c-0.005f)/0.02f));
+    Expr weight=hue_weight*fade(wc*0.5f,wc,abs(c-sample_c))*fade(wl*0.5f,wl,abs(l-sample_l));
+    Expr variance=parameter(base+6);
+    Expr out_h=h+weight*(variance*lightcraft_wrap(h-sample_h)+parameter(base+3));
+    Expr out_c=max((c+weight*variance*(c-sample_c))*(1.0f+weight*parameter(base+4)),0.0f);
+    Expr out_l=l+weight*(variance*(l-sample_l)+parameter(base+5));
+    return {out_l,out_c,out_h};
+}
+
+template <typename ParameterReader>
+inline std::array<Halide::Expr,3> lightcraft_finish_lch(Halide::Expr l,Halide::Expr chroma,Halide::Expr hue,
+    const ParameterReader &parameter){
+  using namespace Halide;
   Expr vibrance = clamp(parameter(kVibrance)/100.0f, -1.0f, 1.0f);
   Expr low = 1.0f - clamp(chroma/0.22f, 0.0f, 1.0f);
   Expr skin_distance = lightcraft_wrap(hue - 0.7826611996f)/0.35f;
@@ -234,7 +303,17 @@ inline std::array<Halide::Expr, 3> lightcraft_color_lab(
   chroma *= max(1.0f + clamp(parameter(kSaturation)/100.0f, -1.0f, 1.0f), 0.0f);
   // Retain PixelMaster's RAW default look as a chroma multiplier.
   chroma *= select(parameter(kSourceRawDefaults) > 0.5f, 0.88f, 1.0f);
-  return {l, chroma*cos(hue), chroma*sin(hue)};
+  Expr bw=parameter(kBwEnabled)>0.5f;
+  l=select(bw,lightcraft_bw_lightness(l,chroma,hue,parameter),l);
+  chroma=select(bw,0.0f,chroma);
+  return lightcraft_grade_lab(l,chroma*cos(hue),chroma*sin(hue),parameter);
+}
+
+template <typename ParameterReader>
+inline std::array<Halide::Expr,3> lightcraft_color_lab(Halide::Expr l,Halide::Expr a,Halide::Expr b,
+    const ParameterReader &parameter){
+    auto mixed=lightcraft_mixer_lch(l,a,b,parameter);
+    return lightcraft_finish_lch(mixed[0],mixed[1],mixed[2],parameter);
 }
 
 inline Halide::Expr pack_rgba8(Halide::Expr red, Halide::Expr green,
@@ -246,6 +325,53 @@ inline Halide::Expr pack_rgba8(Halide::Expr red, Halide::Expr green,
   Expr blue8 = cast<uint32_t>(blue * 255.0f + 0.5f);
   Expr alpha8 = cast<uint32_t>(clamp(alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
   return red8 | (green8 << 8) | (blue8 << 16) | (alpha8 << 24);
+}
+
+// LightCraft finish.rs vignette/grain math (MIT, b70ae174). Vignette operates
+// in display-linear light; grain is added after the display curve.
+template<typename ParameterReader>
+inline Halide::Expr lightcraft_vignette(Halide::Expr r,Halide::Expr g,Halide::Expr b,Halide::Expr c,
+    Halide::Expr x,Halide::Expr y,Halide::Expr w,Halide::Expr h,const ParameterReader &p){
+    using namespace Halide;
+    Expr amount=clamp(p(kVignette)/100.0f,-1.0f,1.0f);
+    Expr roundness=clamp(p(1717),-1.0f,1.0f),aspect=cast<float>(w)/max(cast<float>(h),1.0f);
+    Expr mix=clamp((roundness+1.0f)/2.0f,0.0f,1.0f);
+    Expr sx=1.0f+(aspect-1.0f)*mix,sy=1.0f+(1.0f/aspect-1.0f)*mix;
+    Expr ax=abs((x/cast<float>(w)*2.0f-1.0f)*max(sx,1.0f)/max(sx,sy));
+    Expr ay=abs((y/cast<float>(h)*2.0f-1.0f)*max(sy,1.0f)/max(sx,sy));
+    Expr power=select(roundness>=0.0f,2.0f,2.0f-roundness*6.0f);
+    Expr distance=pow(pow(ax,power)+pow(ay,power),1.0f/power);
+    Expr start=0.15f+clamp(p(kVignetteMid)/100.0f,0.0f,1.0f)*0.95f;
+    Expr width=0.05f+clamp(p(1716),0.0f,1.0f)*1.1f;
+    Expr t=smooth_unit((distance-start)/width);
+    Expr factor=1.0f+amount*t;
+    Expr lum=clamp(r*0.2126389742f+g*0.7151702046f+b*0.07219079137f,0.0f,1.0f);
+    factor+=select(p(1715)<0.5f,(1.0f-factor)*clamp(p(1718),0.0f,1.0f)*smooth_unit((lum-0.4f)/0.6f),0.0f);
+    Expr value=select(c==0,r,c==1,g,b);
+    return select(amount<0.0f,value*factor,value+(1.0f-value)*amount*t*0.85f);
+}
+
+inline Halide::Expr lightcraft_grain_noise(Halide::Expr x,Halide::Expr y,Halide::Expr seed){
+    using namespace Halide;
+    Expr ix=cast<int32_t>(floor(x)),iy=cast<int32_t>(floor(y));
+    auto hash=[&](Expr a,Expr b){
+        Expr v=cast<uint32_t>(a)*Expr(uint32_t{0x8da6b343u})^cast<uint32_t>(b)*Expr(uint32_t{0xd8163841u})^
+            cast<uint32_t>(seed)*Expr(uint32_t{0xcb1ab31fu});
+        v=v^(v>>13);v=v*Expr(uint32_t{0x5bd1e995u});v=v^(v>>15);
+        return cast<float>(v&0xffffu)/32768.0f-1.0f;
+    };
+    Expr fx=smooth_unit(x-floor(x)),fy=smooth_unit(y-floor(y));
+    return lerp(lerp(hash(ix,iy),hash(ix+1,iy),fx),lerp(hash(ix,iy+1),hash(ix+1,iy+1),fx),fy);
+}
+template<typename ParameterReader>
+inline Halide::Expr lightcraft_grain_offset(Halide::Expr x,Halide::Expr y,Halide::Expr long_edge,Halide::Expr pixel_scale,Halide::Expr lum,const ParameterReader &p){
+    using namespace Halide;
+    Expr size=clamp(p(kGrainSize)*25.0f/100.0f,0.0f,1.0f);
+    Expr cell=max((0.0006f+size*0.0024f)*cast<float>(long_edge),0.6f/max(pixel_scale,1e-6f));
+    Expr gx=x/cell,gy=y/cell,rough=clamp(p(1719),0.0f,1.0f);
+    Expr grain=lightcraft_grain_noise(gx,gy,0)*(1.0f-rough*0.5f)+lightcraft_grain_noise(gx*2.3f,gy*2.3f,0x55)*rough*0.7f;
+    lum=clamp(lum,0.0f,1.0f);
+    return grain*clamp(p(kGrainAmount)/100.0f,0.0f,1.0f)*0.13f*(0.35f+2.6f*lum*(1.0f-lum));
 }
 
 } // namespace pixelmaster::graph::composition

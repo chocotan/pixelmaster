@@ -335,15 +335,7 @@ fn validate_suite(suite: &VisualSuite) -> Result<()> {
 }
 
 fn adjustment_parameters_are_finite(params: &AdjustParams) -> Result<bool> {
-    fn finite(value: &serde_json::Value) -> bool {
-        match value {
-            serde_json::Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
-            serde_json::Value::Array(values) => values.iter().all(finite),
-            serde_json::Value::Object(values) => values.values().all(finite),
-            _ => false,
-        }
-    }
-    Ok(finite(&serde_json::to_value(params)?))
+    Ok(crate::halide_params::validate_finite_params(params).is_ok())
 }
 
 fn validate_identifier(label: &str, value: &str) -> Result<()> {

@@ -13,14 +13,25 @@ use gpui_kit::*;
 use std::sync::Arc;
 
 pub struct AdjustmentPanel {
+    project: Entity<ProjectState>,
+    editor: Entity<EditorState>,
+    bridge: Arc<RenderBridge>,
     curve: Entity<CurveEditor>,
     hsl: Entity<HslGrid>,
     tone_rows: Vec<Entity<ResetSlider>>,
     color_rows: Vec<Entity<ResetSlider>>,
     effect_rows: Vec<Entity<ResetSlider>>,
     detail_rows: Vec<Entity<ResetSlider>>,
+    bw_rows: Vec<Entity<ResetSlider>>,
+    grading_rows: Vec<Entity<ResetSlider>>,
+    grading_wheels: Vec<Entity<crate::widgets::grading_wheel::GradingWheel>>,
+    profile_amount: Entity<ResetSlider>,
+    point_rows: Vec<Vec<Entity<ResetSlider>>>,
+    point_selected: usize,
+    point_count_seen: usize,
+    _subscription: Subscription,
     calibration_rows: Vec<Entity<ResetSlider>>,
-    open: [bool; 7],
+    open: [bool; 9],
 }
 
 impl AdjustmentPanel {
@@ -65,8 +76,12 @@ impl AdjustmentPanel {
             ParamField::Dehaze,
             ParamField::Vignette,
             ParamField::VignetteMid,
+            ParamField::VignetteFeather,
+            ParamField::VignetteRoundness,
+            ParamField::VignetteHighlights,
             ParamField::GrainAmount,
             ParamField::GrainSize,
+            ParamField::GrainRoughness,
         ]);
         let detail_rows = rows(&[
             ParamField::Sharpen,
@@ -75,6 +90,19 @@ impl AdjustmentPanel {
             ParamField::NoiseReduction,
             ParamField::ColorNoise,
         ]);
+        let bw_rows = rows(
+            &(0..8)
+                .map(|sector| ParamField::BwMix { sector })
+                .collect::<Vec<_>>(),
+        );
+        let grading_rows = rows(
+            &(0..4)
+                .flat_map(|wheel| {
+                    (0..3).map(move |component| ParamField::Grading { wheel, component })
+                })
+                .chain([ParamField::GradingBlending, ParamField::GradingBalance])
+                .collect::<Vec<_>>(),
+        );
         let calibration_rows = rows(&[
             ParamField::CalibRh,
             ParamField::CalibRs,
@@ -83,21 +111,76 @@ impl AdjustmentPanel {
             ParamField::CalibBh,
             ParamField::CalibBs,
         ]);
+        let point_rows = (0..8)
+            .map(|index| {
+                rows(
+                    &(0..8)
+                        .map(|component| ParamField::PointColor { index, component })
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        let grading_wheels = (0..4)
+            .map(|wheel| {
+                cx.new(|cx| {
+                    crate::widgets::grading_wheel::GradingWheel::new(
+                        wheel,
+                        editor.clone(),
+                        project.clone(),
+                        bridge.clone(),
+                        cx,
+                    )
+                })
+            })
+            .collect();
+        let profile_amount = cx.new(|cx| {
+            ResetSlider::new(
+                cx,
+                project.clone(),
+                editor.clone(),
+                bridge.clone(),
+                ParamField::ProfileAmount,
+            )
+        });
+        let subscription = cx.observe(&editor, |panel, editor, cx| {
+            let count = editor.read(cx).params.point_count.clamp(0.0, 8.0) as usize;
+            if count > panel.point_count_seen {
+                panel.point_selected = count - 1;
+            }
+            panel.point_count_seen = count;
+            cx.notify();
+        });
         Self {
+            project,
+            editor,
+            bridge,
             curve,
             hsl,
             tone_rows,
             color_rows,
             effect_rows,
             detail_rows,
+            bw_rows,
+            grading_rows,
+            grading_wheels,
+            profile_amount,
+            point_rows,
+            point_selected: 0,
+            point_count_seen: 0,
+            _subscription: subscription,
             calibration_rows,
-            open: [true, true, false, false, false, false, false],
+            open: [true, true, false, false, false, false, false, false, false],
         }
     }
 }
 
 impl Render for AdjustmentPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bw = pm_engine::profiles::effective(&self.editor.read(cx).params).bw_enabled > 0.5;
+        let profile = self.editor.read(cx).params.profile_id as usize;
+        let vignette_style = self.editor.read(cx).params.vignette_style as usize;
+        let point_count = self.editor.read(cx).params.point_count.clamp(0.0, 8.0) as usize;
+        self.point_selected = self.point_selected.min(point_count.saturating_sub(1));
         let tone = div()
             .flex()
             .flex_col()
@@ -122,7 +205,147 @@ impl Render for AdjustmentPanel {
             (
                 "hsl-section",
                 "颜色混合器",
-                self.hsl.clone().into_any_element(),
+                if bw {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .children(self.bw_rows.iter().cloned())
+                        .into_any_element()
+                } else {
+                    self.hsl.clone().into_any_element()
+                },
+            ),
+            (
+                "grading-section",
+                "色彩分级",
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(
+                        self.grading_rows
+                            .iter()
+                            .cloned()
+                            .enumerate()
+                            .map(|(i, row)| {
+                                div()
+                                    .children((i % 3 == 0 && i < 12).then(|| {
+                                        div()
+                                            .py_2()
+                                            .text_sm()
+                                            .child(["阴影", "中间调", "高光", "全局"][i / 3])
+                                    }))
+                                    .children(
+                                        (i % 3 == 0 && i < 12)
+                                            .then(|| self.grading_wheels[i / 3].clone()),
+                                    )
+                                    .child(row)
+                            }),
+                    )
+                    .into_any_element(),
+            ),
+            (
+                "point-color-section",
+                "点颜色",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("point-color-pick")
+                            .px_2()
+                            .py_2()
+                            .cursor_pointer()
+                            .text_sm()
+                            .child(if bw {
+                                "切回彩色模式以采样"
+                            } else if point_count == 8 {
+                                "最多 8 个样本"
+                            } else {
+                                "从照片采样颜色"
+                            })
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                if !bw && point_count < 8 {
+                                    panel.editor.update(cx, |editor, cx| {
+                                        editor.point_picker = !editor.point_picker;
+                                        cx.notify();
+                                    });
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children((0..point_count).map(|index| {
+                                div()
+                                    .id(("point-color-select", index))
+                                    .px_2()
+                                    .py_1()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .bg(theme::rgb(if index == self.point_selected {
+                                        theme::RAISED_BORDER
+                                    } else {
+                                        theme::RAISED_BG
+                                    }))
+                                    .child(format!("样本 {}", index + 1))
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        panel.point_selected = index;
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .children((point_count > 0 && !bw).then(|| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .children(self.point_rows[self.point_selected].iter().cloned())
+                    }))
+                    .children((point_count > 0).then(|| {
+                        div()
+                            .id("point-color-delete")
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .text_xs()
+                            .child("删除样本")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                let index = panel.point_selected;
+                                panel.editor.update(cx, |editor, cx| {
+                                    let count = editor.params.point_count.clamp(0.0, 8.0) as usize;
+                                    if index < count {
+                                        for i in index..count - 1 {
+                                            editor.params.point_colors[i] =
+                                                editor.params.point_colors[i + 1];
+                                        }
+                                        editor.params.point_colors[count - 1] = Default::default();
+                                        editor.params.point_count = (count - 1) as f32;
+                                    }
+                                    cx.notify();
+                                });
+                                let editor = panel.editor.clone();
+                                panel.project.update(cx, |p, cx| {
+                                    if let Some(i) = p.current {
+                                        p.sync_from_editor_named(
+                                            i,
+                                            editor.read(cx),
+                                            Some("删除点颜色"),
+                                        );
+                                    }
+                                    cx.notify();
+                                });
+                                let _ = panel.bridge.submit_render(
+                                    panel.editor.read(cx).params,
+                                    4096,
+                                    4096,
+                                );
+                                cx.notify();
+                            }))
+                    }))
+                    .into_any_element(),
             ),
             (
                 "effects-section",
@@ -130,7 +353,16 @@ impl Render for AdjustmentPanel {
                 div()
                     .flex()
                     .flex_col()
-                    .children(self.effect_rows.iter().cloned())
+                    .children(self.effect_rows.iter().cloned().enumerate().map(|(i,row)|div()
+                        .children((i==3).then(||div().flex().gap_1().children(["高光优先","颜色优先","绘画叠加"].into_iter().enumerate()
+                            .map(|(style,label)|div().id(("vignette-style",style)).px_2().py_1().text_xs().cursor_pointer()
+                                .bg(theme::rgb(if style==vignette_style{theme::RAISED_BORDER}else{theme::RAISED_BG}))
+                                .child(label).on_click(cx.listener(move|panel,_,_,cx|{
+                                    panel.editor.update(cx,|e,cx|{e.params.vignette_style=style as f32;cx.notify();});
+                                    let editor=panel.editor.clone();panel.project.update(cx,|p,cx|{if let Some(i)=p.current{p.sync_from_editor_named(i,editor.read(cx),Some("暗角样式"));}cx.notify();});
+                                    let _=panel.bridge.submit_render(panel.editor.read(cx).params,4096,4096);cx.notify();
+                                }))))))
+                        .child(row)))
                     .into_any_element(),
             ),
             (
@@ -158,6 +390,109 @@ impl Render for AdjustmentPanel {
             .min_h_0()
             .bg(theme::rgb(theme::PANEL_BG))
             .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_2()
+                    .text_sm()
+                    .child("编辑")
+                    .child(
+                        div()
+                            .id("edit-bw-toggle")
+                            .px_3()
+                            .py_1()
+                            .cursor_pointer()
+                            .bg(theme::rgb(if bw {
+                                theme::RAISED_BORDER
+                            } else {
+                                theme::RAISED_BG
+                            }))
+                            .child("黑白")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.editor.update(cx, |editor, cx| {
+                                    let active = pm_engine::profiles::effective(&editor.params)
+                                        .bw_enabled
+                                        > 0.5;
+                                    editor.params.bw_enabled = if active { 0.0 } else { 1.0 };
+                                    if active && editor.params.profile_id == 5.0 {
+                                        editor.params.profile_id = 0.0;
+                                    }
+                                    cx.notify();
+                                });
+                                let editor = panel.editor.clone();
+                                panel.project.update(cx, |project, cx| {
+                                    if let Some(index) = project.current {
+                                        project.sync_from_editor_named(
+                                            index,
+                                            editor.read(cx),
+                                            Some("黑白模式"),
+                                        );
+                                    }
+                                    cx.notify();
+                                });
+                                let _ = panel.bridge.submit_render(
+                                    panel.editor.read(cx).params,
+                                    4096,
+                                    4096,
+                                );
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .text_xs()
+                    .child("配置文件")
+                    .child(div().flex().flex_wrap().gap_1().children(
+                        pm_engine::profiles::PROFILES.into_iter().enumerate().map(
+                            |(index, (_, label))| {
+                                div()
+                                    .id(("profile-choice", index))
+                                    .px_2()
+                                    .py_1()
+                                    .cursor_pointer()
+                                    .bg(theme::rgb(if profile == index {
+                                        theme::RAISED_BORDER
+                                    } else {
+                                        theme::RAISED_BG
+                                    }))
+                                    .child(label)
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        panel.editor.update(cx, |editor, cx| {
+                                            editor.params.profile_id = index as f32;
+                                            cx.notify();
+                                        });
+                                        let editor = panel.editor.clone();
+                                        panel.project.update(cx, |project, cx| {
+                                            if let Some(i) = project.current {
+                                                project.sync_from_editor_named(
+                                                    i,
+                                                    editor.read(cx),
+                                                    Some("配置文件"),
+                                                );
+                                            }
+                                            cx.notify();
+                                        });
+                                        let _ = panel.bridge.submit_render(
+                                            panel.editor.read(cx).params,
+                                            4096,
+                                            4096,
+                                        );
+                                        cx.notify();
+                                    }))
+                            },
+                        ),
+                    ))
+                    .child(self.profile_amount.clone()),
+            )
             .children(
                 groups
                     .into_iter()

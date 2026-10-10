@@ -4,6 +4,7 @@ pub mod crop;
 pub mod crop_overlay;
 pub mod crop_guides;
 pub mod history;
+pub mod remove;
 pub mod export;
 pub mod filmstrip;
 pub mod gallery;

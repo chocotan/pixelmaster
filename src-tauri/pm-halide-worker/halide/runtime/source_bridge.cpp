@@ -533,7 +533,7 @@ extern "C" int pm_u6_source_cache_load_inpaint(
       width > 2048 || height == 0 || height > 2048 || source_revision == 0 ||
       expected != byte_len || byte_len < kInpaintHeaderBytes ||
       std::memcmp(bytes, kInpaintMagic, sizeof(kInpaintMagic)) != 0 ||
-      read_u32_le(bytes, 8) != 1 ||
+      read_u32_le(bytes, 8) != 2 ||
       read_u32_le(bytes, 12) != kInpaintHeaderBytes) {
     set_error(error, error_capacity, "invalid U6 inpaint bundle header");
     return 22;
@@ -542,11 +542,12 @@ extern "C" int pm_u6_source_cache_load_inpaint(
     const uint32_t source_width = read_u32_le(bytes, 16);
     const uint32_t source_height = read_u32_le(bytes, 20);
     const uint32_t patch_count = read_u32_le(bytes, 24);
+    const uint32_t manual_flags=read_u32_le(bytes,28);
     const uint64_t bundle_source_revision = read_u64_le(bytes, 32);
     if (source_width != static_cast<uint32_t>(cache->linear.width()) ||
         source_height != static_cast<uint32_t>(cache->linear.height()) ||
         bundle_source_revision != source_revision ||
-        patch_count > kInpaintMaximumPatches || read_u32_le(bytes, 28) != 0) {
+        patch_count > kInpaintMaximumPatches || manual_flags>0xffffu || (manual_flags>>patch_count)!=0) {
       set_error(
           error, error_capacity,
           "U6 inpaint bundle belongs to another source extent or revision");

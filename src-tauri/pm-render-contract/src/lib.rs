@@ -8,6 +8,7 @@ mod tensor;
 
 pub use error::{ProtocolError, ProtocolResult};
 pub use inpaint::{
+    build_inpaint_bundle_with_flags,
     build_inpaint_bundle, validate_inpaint_bundle, BuiltInpaintBundle, InpaintBundleHeader,
     InpaintBundlePatch, InpaintPatchDescriptor, INPAINT_BUNDLE_HEADER_BYTES, INPAINT_BUNDLE_MAGIC,
     INPAINT_BUNDLE_VERSION, MAX_INPAINT_PATCHES, MAX_INPAINT_PATCH_EDGE,

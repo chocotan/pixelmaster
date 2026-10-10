@@ -2092,7 +2092,9 @@ int main() {
             "continuous one-row texture is preserved");
   }
 
-  constexpr int finish_width = 32;
+  // Grain's 0.6 output-pixel floor makes tiny images size-invariant; use a
+  // real enough extent to verify size/correlation as well as tile ownership.
+  constexpr int finish_width = 512;
   constexpr int finish_height = 24;
   auto finish_source =
       Buffer<float>::make_interleaved(finish_width, finish_height, 4);

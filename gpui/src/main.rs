@@ -1,6 +1,7 @@
 mod bridge;
 mod panels;
 mod project;
+mod remove;
 mod state;
 mod theme;
 mod thumbnails;
@@ -39,6 +40,8 @@ struct PixelMaster {
     adjustment: Entity<AdjustmentPanel>,
     crop: Entity<panels::crop::CropPanel>,
     history: Entity<panels::history::HistoryPanel>,
+    remove_session: Entity<panels::remove::RemoveSession>,
+    remove: Entity<panels::remove::RemovePanel>,
     portrait: Entity<PortraitPanel>,
     local_tone: Entity<LocalTonePanel>,
     gallery: Entity<GalleryPanel>,
@@ -90,6 +93,12 @@ impl PixelMaster {
         let crop_events = cx.subscribe(&crop, |view, _, event: &panels::crop::CropEvent, cx| {
             use panels::crop::CropEvent;
             let (settings, commit, exit) = match event {
+                CropEvent::AutoStraighten => {
+                    let _ = view
+                        .bridge
+                        .auto_straighten(view.entities.editor.read(cx).params);
+                    return;
+                }
                 CropEvent::Guide(guide, orient) => {
                     view.canvas
                         .update(cx, |v, cx| v.set_crop_guide(*guide, *orient, cx));
@@ -128,6 +137,16 @@ impl PixelMaster {
             cx.notify();
         });
         let history = cx.new(|cx| panels::history::HistoryPanel::new(cx, entities.project.clone()));
+        let remove_session=cx.new(|_|panels::remove::RemoveSession::new(Default::default(),false));
+        let remove=cx.new(|cx|panels::remove::RemovePanel::new(remove_session.clone(),cx));
+        let remove_events=cx.subscribe(&remove_session,|view,_,event:&panels::remove::RemoveChange,cx|{
+            view.entities.editor.update(cx,|editor,cx|{
+                editor.tool_state=Some(serde_json::to_value(&event.0).unwrap_or_default());cx.notify();
+            });
+            let editor=view.entities.editor.clone();view.entities.project.update(cx,|project,cx|{
+                if let Some(index)=project.current{project.sync_from_editor_named(index,editor.read(cx),Some("移除修复"));}cx.notify();
+            });
+        });
         let history_events = cx.subscribe(
             &history,
             |view, _, action: &project::history::HistoryAction, cx| {
@@ -184,6 +203,13 @@ impl PixelMaster {
                     return;
                 }
                 let editing = editor.read(cx).editing();
+                if event.keystroke.key == "escape" && editor.read(cx).point_picker {
+                    editor.update(cx, |editor, cx| {
+                        editor.point_picker = false;
+                        cx.notify();
+                    });
+                    return;
+                }
                 if editing && editor.read(cx).inspector_tab == InspectorTab::Crop {
                     match event.keystroke.key.as_str() {
                         "enter" => {
@@ -259,8 +285,19 @@ impl PixelMaster {
         let subscriptions = vec![
             crop_events,
             history_events,
+            remove_events,
             cx.observe(&entities.render, |_, _, cx| cx.notify()),
-            cx.observe(&entities.editor, |_, _, cx| cx.notify()),
+            cx.observe(&entities.editor, |view, editor, cx| {
+                let result = editor.read(cx).auto_crop_result.clone();
+                if let Some(result) = result {
+                    editor.update(cx, |editor, _| editor.auto_crop_result = None);
+                    if view.entities.editor.read(cx).inspector_tab == InspectorTab::Crop {
+                        view.crop
+                            .update(cx, |panel, cx| panel.auto_result(result, cx));
+                    }
+                }
+                cx.notify();
+            }),
             cx.observe(&entities.project, |_, _, cx| cx.notify()),
             cx.observe(&entities.export, |_, _, cx| cx.notify()),
             cx.observe(&canvas, |_, _, cx| cx.notify()),
@@ -274,6 +311,8 @@ impl PixelMaster {
             adjustment,
             crop,
             history,
+            remove_session,
+            remove,
             portrait,
             local_tone,
             gallery,
@@ -289,6 +328,7 @@ impl PixelMaster {
     }
 
     fn switch_mode(&mut self, mode: AppMode, cx: &mut Context<Self>) {
+        self.finish_crop_if_open(cx);
         self.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
         if mode != AppMode::AiRetouch {
             self.mask_panel_open = false;
@@ -762,7 +802,33 @@ impl PixelMaster {
         }
     }
 
+    fn finish_crop_if_open(&mut self, cx: &mut Context<Self>) {
+        if self.entities.editor.read(cx).inspector_tab != InspectorTab::Crop {
+            return;
+        }
+        let crop = self.crop.read(cx).settings();
+        self.entities.editor.update(cx, |editor, cx| {
+            editor.params.crop = crop;
+            editor.inspector_tab = InspectorTab::Adjust;
+            cx.notify();
+        });
+        let editor = self.entities.editor.clone();
+        self.entities.project.update(cx, |project, cx| {
+            if let Some(index) = project.current {
+                project.sync_from_editor_named(index, editor.read(cx), Some("裁剪与旋转"));
+            }
+            cx.notify();
+        });
+        self.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
+        let _ = self
+            .bridge
+            .submit_render(self.entities.editor.read(cx).params, 4096, 4096);
+    }
+
     fn open_crop(&mut self, cx: &mut Context<Self>) {
+        if self.entities.editor.read(cx).inspector_tab == InspectorTab::Crop {
+            return;
+        }
         let (width, height) = self.entities.render.read(cx).source_size;
         if width == 0 || height == 0 {
             return;
@@ -841,6 +907,7 @@ impl PixelMaster {
                         AppMode::Develop,
                         InspectorTab::History,
                     ),
+                    ("tool-remove",IconName::Settings2,"移除",AppMode::Develop,InspectorTab::Remove),
                 ]
                 .into_iter()
                 .map(|(id, icon, label, target_mode, target_tab)| {
@@ -856,6 +923,7 @@ impl PixelMaster {
                                 view.open_crop(cx);
                                 return;
                             }
+                            view.finish_crop_if_open(cx);
                             view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
                             view.entities.editor.update(cx, |editor, cx| {
                                 editor.set_tool(target_mode, Some(target_tab));
@@ -892,6 +960,8 @@ impl PixelMaster {
             self.crop.clone().into_any_element()
         } else if tab == InspectorTab::History {
             self.history.clone().into_any_element()
+        } else if tab == InspectorTab::Remove {
+            self.remove.clone().into_any_element()
         } else if mode == AppMode::Develop {
             self.adjustment.clone().into_any_element()
         } else if local {
@@ -1584,6 +1654,7 @@ fn main() {
                         });
                         let mut bridge = RenderBridge::new();
                         bridge.start_event_pump(
+                            entities.project.clone(),
                             render,
                             editor.clone(),
                             export,

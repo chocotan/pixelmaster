@@ -33,6 +33,7 @@ pub struct CanvasView {
     straighten_armed: bool,
     straighten_start: Option<[f64; 2]>,
     crop_guide: (super::crop_guides::CropGuide, u8),
+    point_sample_hold: bool,
     zoom: f32,
     pan_x: f32,
     pan_y: f32,
@@ -144,6 +145,7 @@ impl CanvasView {
             straighten_armed: false,
             straighten_start: None,
             crop_guide: (super::crop_guides::CropGuide::Thirds, 0),
+            point_sample_hold: false,
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
@@ -299,7 +301,9 @@ impl CanvasView {
         let state = self.render_state.read(cx);
         let size = state.frame_size;
         if size.0 > 0 && (state.source_frame.is_none() || state.source_frame_size != size) {
-            let _ = self.bridge.request_source_frame(size.0, size.1, state.frame_crop);
+            let _ = self
+                .bridge
+                .request_source_frame(size.0, size.1, state.frame_crop);
         }
         cx.notify();
     }
@@ -383,7 +387,11 @@ impl CanvasView {
             return;
         }
         let params = if identity {
-            AdjustParams { crop: self.render_state.read(cx).frame_crop, apply_curve: 0.0, ..Default::default() }
+            AdjustParams {
+                crop: self.render_state.read(cx).frame_crop,
+                apply_curve: 0.0,
+                ..Default::default()
+            }
         } else {
             self.editor.read(cx).params
         };
@@ -642,6 +650,22 @@ impl Render for CanvasView {
             .bg(theme::rgb(theme::CANVAS_BG))
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
                 down_view.update(cx, |view, cx| {
+                    if view.editor.read(cx).point_picker {
+                        if let Some((p, _)) = view.crop_point(event.position, cx) {
+                            if p.into_iter().all(|v| (0.0..=1.0).contains(&v)) {
+                                let params = view.editor.read(cx).params;
+                                let _ =
+                                    view.bridge
+                                        .pick_point_color(p[0] as f32, p[1] as f32, params);
+                                view.editor.update(cx, |editor, cx| {
+                                    editor.point_picker = false;
+                                    cx.notify();
+                                });
+                                view.point_sample_hold = true;
+                            }
+                        }
+                        return;
+                    }
                     if let Some(crop) = view.crop_tool.clone() {
                         if let Some((p, display)) = view.crop_point(event.position, cx) {
                             if view.straighten_armed {
@@ -673,6 +697,9 @@ impl Render for CanvasView {
                         return;
                     }
                     view.update(cx, |view, cx| {
+                        if view.point_sample_hold || view.editor.read(cx).point_picker {
+                            return;
+                        }
                         if let (Some(crop), Some((start, handle, origin))) =
                             (view.crop_tool.clone(), view.crop_drag)
                         {
@@ -713,6 +740,7 @@ impl Render for CanvasView {
                             view.straighten_armed = false;
                         }
                         view.crop_drag = None;
+                        view.point_sample_hold = false;
                         view.last_pointer = None;
                         cx.notify();
                     });
@@ -730,12 +758,15 @@ impl Render for CanvasView {
             })
             .on_mouse_up_out(MouseButton::Left, {
                 let view = view.clone();
-                move |_,_,cx| view.update(cx, |view,cx| {
-                    view.crop_drag=None;
-                    view.straighten_start=None;
-                    view.last_pointer=None;
-                    cx.notify();
-                })
+                move |_, _, cx| {
+                    view.update(cx, |view, cx| {
+                        view.crop_drag = None;
+                        view.point_sample_hold = false;
+                        view.straighten_start = None;
+                        view.last_pointer = None;
+                        cx.notify();
+                    })
+                }
             })
             .on_key_down({
                 let view = view.clone();

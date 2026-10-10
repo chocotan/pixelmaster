@@ -8,7 +8,7 @@ const COMPOSITION_GRAPH: &str =
 const TONE_GENERATOR: &str = include_str!("../../pm-halide-worker/halide/generator/tone_color.cpp");
 
 #[test]
-fn grain_and_vignette_pack_into_schema_eight_slots() {
+fn grain_and_vignette_pack_into_current_edit_schema() {
     let params = AdjustParams {
         grain_amount: 71.0,
         grain_size: 3.25,
@@ -20,9 +20,9 @@ fn grain_and_vignette_pack_into_schema_eight_slots() {
     let block = snapshot.render_parameters();
 
     assert_eq!(snapshot.schema_revision, HALIDE_PARAMETER_SCHEMA_REVISION);
-    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 12);
-    assert_eq!(RENDER_SCHEMA_REVISION, 13);
-    assert_eq!(AOT_PIPELINE_REVISION, 24);
+    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 14);
+    assert_eq!(RENDER_SCHEMA_REVISION, 15);
+    assert_eq!(AOT_PIPELINE_REVISION, 27);
     assert_eq!(block.as_flat_vec().len(), RENDER_PARAMETER_FLOATS);
     assert_eq!(block.get(indices::GRAIN_AMOUNT), 71.0);
     assert_eq!(block.get(indices::GRAIN_SIZE), 3.25);
@@ -77,8 +77,8 @@ fn final_composition_is_stateless_global_and_fused() {
     assert!(TONE_GENERATOR.contains("tile_origin_y + y"));
     assert!(TONE_GENERATOR.contains("u6_finish_controls"));
     assert!(TONE_GENERATOR.contains("u6_composed_rgb"));
-    assert!(TONE_GENERATOR.contains("composition::vignette_gain"));
-    assert!(TONE_GENERATOR.contains("composition::grain_offset"));
+    assert!(TONE_GENERATOR.contains("composition::lightcraft_vignette"));
+    assert!(TONE_GENERATOR.contains("composition::lightcraft_grain_offset"));
 }
 
 #[test]

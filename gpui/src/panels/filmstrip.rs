@@ -63,6 +63,11 @@ impl FilmstripPanel {
     }
 
     pub fn activate(&self, index: usize, cx: &mut Context<Self>) {
+        if self.project.read(cx).current == Some(index) { return; }
+        self.project.update(cx, |state,cx| {
+            if let Some(current)=state.current { state.sync_from_editor(current,self.editor.read(cx)); }
+            state.end_history_gesture();
+        });
         let Some(project) = self.project.read(cx).store.clone() else {
             return;
         };

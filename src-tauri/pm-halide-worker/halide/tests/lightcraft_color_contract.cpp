@@ -25,15 +25,20 @@ int main() {
     {{0,0,1},0,0,5,-60,-40,20,{-.0397633314f,.1093084514f,.5152873993f}},
     {{.4f,.15f,.07f},0,0,1,20,40,-30,{.4156579077f,.1076852679f,.0149881691f}},
   };
-  Buffer<float> rgb(3), parameters(256);
+  Buffer<float> rgb(3), parameters(1792);
   ImageParam input(Float(32), 1), p(Float(32), 1);
   auto lab = composition::lightcraft_lab(input(0), input(1), input(2));
-  auto adjusted = composition::lightcraft_color_lab(lab[0], lab[1], lab[2],
-      [&](Expr i) { return p(i); });
-  auto result = composition::lightcraft_rgb(adjusted[0], adjusted[1], adjusted[2]);
   Var c;
+  Func lab_stage,adjusted_stage;
+  lab_stage(c)=select(c==0,lab[0],c==1,lab[1],lab[2]);
+  auto adjusted = composition::lightcraft_color_lab(lab_stage(0),lab_stage(1),lab_stage(2),
+      [&](Expr i) { return p(i); });
+  adjusted_stage(c)=select(c==0,adjusted[0],c==1,adjusted[1],adjusted[2]);
+  auto result = composition::lightcraft_rgb(adjusted_stage(0),adjusted_stage(1),adjusted_stage(2));
   Func color;
   color(c) = select(c == 0, result[0], c == 1, result[1], result[2]);
+  lab_stage.compute_root().bound(c,0,3).unroll(c);
+  adjusted_stage.compute_root().bound(c,0,3).unroll(c);
   input.set(rgb);
   p.set(parameters);
   color.compile_jit(get_host_target());
@@ -56,7 +61,68 @@ int main() {
       }
     }
   }
+  struct GradeCase { std::array<float,3> rgb; bool bw, grade; std::array<float,3> expected; };
+  const GradeCase grade_cases[]={
+    {{.35f,.16f,.09f},true,false,{.1933345795f,.1932440251f,.1930981278f}},
+    {{.02f,.05f,.4f},true,false,{.0465464033f,.0465246104f,.0464894846f}},
+    {{.35f,.16f,.09f},false,true,{.3791888952f,.1604720056f,.0767660439f}},
+    {{.02f,.05f,.4f},false,true,{.0190778226f,.0476746820f,.4126749337f}},
+    {{.35f,.16f,.09f},true,true,{.2153779268f,.1959382296f,.1776779741f}},
+  };
+  const float wheels[12]={-.0075004543f,-.0305940062f,-.012f,
+    .0018157162f,.0179081876f,.006f,.0081672454f,.0107492395f,.012f,
+    .0018136456f,-.0041183359f,0.0f};
+  for(const auto &test:grade_cases){
+    parameters.fill(0.0f);
+    parameters(composition::kGradingBlending)=.6f;
+    parameters(composition::kGradingBalance)=-.2f;
+    if(test.bw){parameters(composition::kBwEnabled)=1;
+      parameters(composition::kBwMixBase)=.2f;
+      parameters(composition::kBwMixBase+1)=-.1f;
+      parameters(composition::kBwMixBase+5)=-.3f;}
+    if(test.grade){parameters(composition::kColorGradingEnabled)=1;
+      for(int i=0;i<12;++i)parameters(composition::kColorGradingBase+i)=wheels[i];}
+    for(int i=0;i<3;++i)rgb(i)=test.rgb[i];
+    Buffer<float> output=color.realize({3});
+    for(int i=0;i<3;++i){float error=std::abs(output(i)-test.expected[i]);worst=std::max(worst,error);
+      if(!std::isfinite(output(i))||error>0.00002f){std::fprintf(stderr,"B&W/grading mismatch %.9f != %.9f\n",output(i),test.expected[i]);return 1;}}
+  }
   Func shoulder;
+  Buffer<float> position(2);ImageParam pos(Float(32),1);pos.set(position);
+  Expr vignette_value=composition::lightcraft_vignette(input(0),input(1),input(2),c,pos(0),pos(1),64,48,[&](Expr i){return p(i);});
+  Func vignette_encoded;vignette_encoded(c)=cast<int>(clamp(linear_to_srgb(vignette_value),0.f,1.f)*255.f+0.5f);
+  const int corners[3][3]={{177,167,156},{116,109,101},{116,109,101}};
+  for(int style=0;style<3;++style){
+    parameters.fill(0.f);parameters(kVignette)=-80;parameters(kVignetteMid)=50;
+    parameters(1715)=style;parameters(1716)=.6f;parameters(1717)=.3f;parameters(1718)=.8f;
+    rgb(0)=.8f;rgb(1)=.7f;rgb(2)=.6f;
+    for(bool center:{false,true}){position(0)=center?32.5f:.5f;position(1)=center?24.5f:.5f;
+      Buffer<int> output=vignette_encoded.realize({3});const int mid[3]={231,218,203};
+      for(int i=0;i<3;++i){int expected=center?mid[i]:corners[style][i];
+        if(std::abs(output(i)-expected)>1){std::fprintf(stderr,"vignette style %d mismatch %d != %d\n",style,output(i),expected);return 1;}}
+    }
+  }
+  auto mixed_point=composition::lightcraft_mixer_lch(lab_stage(0),lab_stage(1),lab_stage(2),[&](Expr i){return p(i);});
+  auto changed_point=composition::lightcraft_point_lch(mixed_point[0],mixed_point[1],mixed_point[2],0,[&](Expr i){return p(i);});
+  auto finished_point=composition::lightcraft_finish_lch(changed_point[0],changed_point[1],changed_point[2],[&](Expr i){return p(i);});
+  Func point_stage;
+  point_stage(c)=select(c==0,finished_point[0],c==1,finished_point[1],finished_point[2]);
+  point_stage.compute_root().bound(c,0,3).unroll(c);
+  auto point_rgb=composition::lightcraft_rgb(point_stage(0),point_stage(1),point_stage(2));
+  Func point_color;point_color(c)=select(c==0,point_rgb[0],c==1,point_rgb[1],point_rgb[2]);
+  struct PointCase{std::array<float,3> rgb;float variance;std::array<float,3> expected;};
+  for(const auto &test:std::array<PointCase,3>{{
+      {{.35f,.16f,.09f},0,{.3250575066f,.1185701340f,.0370747186f}},
+      {{.02f,.05f,.4f},0,{.0199999548f,.0500000007f,.3999999464f}},
+      {{.35f,.16f,.09f},-.24f,{.3481197953f,.1152234152f,.0310064666f}},
+  }}){
+    parameters.fill(0.f);const float words[10]={.6f,.1f,.7853981853f,.1f,.3f,-.04f,test.variance,.4f,.08f,.25f};
+    for(int i=0;i<10;++i)parameters(1635+i)=words[i];
+    for(int i=0;i<3;++i)rgb(i)=test.rgb[i];
+    Buffer<float> output=point_color.realize({3});
+    for(int i=0;i<3;++i){float error=std::abs(output(i)-test.expected[i]);worst=std::max(worst,error);
+      if(!std::isfinite(output(i))||error>0.00002f){std::fprintf(stderr,"Point Color mismatch %.9f != %.9f\n",output(i),test.expected[i]);return 1;}}
+  }
   shoulder(c) = lightcraft_display_shoulder(cast<float>(c)/1000.0f);
   Buffer<float> ramp = shoulder.realize({2001});
   for (int i = 0; i <= 2000; ++i) {
@@ -72,5 +138,5 @@ int main() {
   Buffer<float> knee = exposure.realize({11});
   if (std::abs(knee(0)-0.18f) > 1e-6f ||
       std::abs(knee(1)-knee(0)) > 1e-6f) return 1;
-  std::printf("LightCraft 8 independent color goldens PASS; max error %.9f; exposure shoulder PASS\n", worst);
+  std::printf("LightCraft 16 independent color/B&W/grading/Point Color goldens PASS; max error %.9f; exposure shoulder PASS\n", worst);
 }

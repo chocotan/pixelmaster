@@ -101,6 +101,9 @@ impl PhotoHistory {
             if path.starts_with("/curves/") || path.starts_with("/local_curves/") {
                 *path = path.split('/').take(3).collect::<Vec<_>>().join("/");
             }
+            if path.starts_with("/params/colorGrading/") {
+                *path=path.split('/').take(4).collect::<Vec<_>>().join("/");
+            }
         }
         paths.sort();
         paths.dedup();

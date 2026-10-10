@@ -21,6 +21,16 @@ use crate::{project::CurveBank, state::ExportState};
 const SHARP_PREVIEW_EDGE: u32 = 4096;
 
 pub enum Cmd {
+    AutoStraighten {
+        params: AdjustParams,
+        epoch: u64,
+    },
+    PickPointColor {
+        x: f32,
+        y: f32,
+        params: AdjustParams,
+        epoch: u64,
+    },
     ClearSource {
         epoch: u64,
     },
@@ -110,6 +120,14 @@ pub struct RenderRequest {
 }
 
 pub enum BridgeEvent {
+    AutoStraighten {
+        result: std::result::Result<f64, String>,
+        epoch: u64,
+    },
+    PointColor {
+        sample: pm_engine::point_color::PointColor,
+        epoch: u64,
+    },
     Cleared {
         epoch: u64,
     },
@@ -445,6 +463,30 @@ impl RenderBridge {
             .context("render thread stopped")
     }
 
+    pub fn pick_point_color(&self, x: f32, y: f32, params: AdjustParams) -> Result<()> {
+        anyhow::ensure!(
+            x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y),
+            "point color coordinate outside photo"
+        );
+        self.tx
+            .send(Cmd::PickPointColor {
+                x,
+                y,
+                params,
+                epoch: self.epoch.load(Ordering::Acquire),
+            })
+            .context("render thread stopped")
+    }
+
+    pub fn auto_straighten(&self, params: AdjustParams) -> Result<()> {
+        self.tx
+            .send(Cmd::AutoStraighten {
+                params,
+                epoch: self.epoch.load(Ordering::Acquire),
+            })
+            .context("render thread stopped")
+    }
+
     pub fn request_hires_region(
         &self,
         origin_x: u32,
@@ -469,6 +511,7 @@ impl RenderBridge {
 
     pub fn start_event_pump(
         &mut self,
+        project_state: Entity<crate::state::ProjectState>,
         render_state: Entity<crate::state::RenderState>,
         editor_state: Entity<crate::state::EditorState>,
         export_state: Entity<ExportState>,
@@ -477,6 +520,7 @@ impl RenderBridge {
     ) {
         let receiver = self.take_events();
         let command_tx = self.tx.clone();
+        let current_source_epoch = self.epoch.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             let mut epoch = 0;
             let mut final_edge = 4096;
@@ -486,6 +530,44 @@ impl RenderBridge {
                     .await;
                 while let Ok(event) = receiver.try_recv() {
                     match event {
+                        BridgeEvent::AutoStraighten {
+                            result,
+                            epoch: result_epoch,
+                        } if result_epoch == epoch
+                            && result_epoch == current_source_epoch.load(Ordering::Acquire) =>
+                        {
+                            cx.update_entity(&editor_state, |editor, cx| {
+                                editor.auto_crop_result = Some(result);
+                                cx.notify();
+                            });
+                        }
+                        BridgeEvent::PointColor {
+                            sample,
+                            epoch: sample_epoch,
+                        } if sample_epoch == epoch
+                            && sample_epoch == current_source_epoch.load(Ordering::Acquire) =>
+                        {
+                            cx.update_entity(&editor_state, |editor, cx| {
+                                let index = editor.params.point_count.clamp(0.0, 8.0) as usize;
+                                if let Some(slot) = editor.params.point_colors.get_mut(index) {
+                                    *slot = sample;
+                                    editor.params.point_count = (index + 1) as f32;
+                                    cx.notify();
+                                }
+                            });
+                            cx.update_entity(&project_state, |project, cx| {
+                                if let Some(index) = project.current {
+                                    project.sync_from_editor_named(
+                                        index,
+                                        editor_state.read(cx),
+                                        Some("点颜色采样"),
+                                    );
+                                }
+                                cx.notify();
+                            });
+                            // The neutral sample changes metadata only; its first slider edit
+                            // goes through the normal ordered sharp-render request slot.
+                        }
                         BridgeEvent::Cleared { epoch: next } => {
                             epoch = next;
                             cx.update_entity(&render_state, |state, cx| {
@@ -535,6 +617,12 @@ impl RenderBridge {
                                 state.engine_status = crate::state::EngineStatus::Loading;
                                 state.analysis_status = crate::state::AnalysisStatus::Analyzing;
                                 cx.notify();
+                            });
+                            cx.update_entity(&editor_state, |editor, cx| {
+                                if editor.inspector_tab == crate::state::InspectorTab::Crop {
+                                    editor.inspector_tab = crate::state::InspectorTab::Adjust;
+                                    cx.notify();
+                                }
                             });
                         }
                         BridgeEvent::SourceLoaded {
@@ -755,6 +843,8 @@ impl RenderBridge {
                             });
                         }
                         BridgeEvent::AnalysisReady { .. }
+                        | BridgeEvent::AutoStraighten { .. }
+                        | BridgeEvent::PointColor { .. }
                         | BridgeEvent::AnalysisFailed { .. }
                         | BridgeEvent::Frame { .. }
                         | BridgeEvent::SourceFrame { .. } => {}
@@ -780,6 +870,62 @@ fn render_loop(
     let mut export_viewed: Option<(PathBuf, u64)> = None;
     while let Ok(command) = command_rx.recv() {
         match command {
+            Cmd::AutoStraighten {
+                mut params,
+                epoch: result_epoch,
+            } => {
+                if result_epoch == epoch.load(Ordering::Acquire) {
+                    if let Some(product) =
+                        engine.as_ref().filter(|e| e.source_epoch == result_epoch)
+                    {
+                        params.crop = Default::default();
+                        params.grain_amount = 0.0;
+                        params.vignette = 0.0;
+                        params.apply_curve = 0.0;
+                        let result = (|| -> Result<f64> {
+                            let (w, h) = preview_dimensions(
+                                product.source_size().context("no source")?,
+                                384,
+                            );
+                            let frame = product.render_rgba(w, h, &params)?;
+                            pm_engine::auto_geometry::straighten_angle(&frame.rgba, w, h)
+                        })()
+                        .map_err(|error| format!("{error:#}"));
+                        if result_epoch == epoch.load(Ordering::Acquire) {
+                            let _ = event_tx.send(BridgeEvent::AutoStraighten {
+                                result,
+                                epoch: result_epoch,
+                            });
+                        }
+                    }
+                }
+            }
+            Cmd::PickPointColor {
+                x,
+                y,
+                params,
+                epoch: sample_epoch,
+            } => {
+                if sample_epoch == epoch.load(Ordering::Acquire) {
+                    if let Some(product) =
+                        engine.as_ref().filter(|e| e.source_epoch == sample_epoch)
+                    {
+                        match point_color_probe(product, x, y, params) {
+                            Ok(sample) if sample_epoch == epoch.load(Ordering::Acquire) => {
+                                let _ = event_tx.send(BridgeEvent::PointColor {
+                                    sample,
+                                    epoch: sample_epoch,
+                                });
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                let _ = event_tx
+                                    .send(BridgeEvent::Error(format!("point color: {error:#}")));
+                            }
+                        }
+                    }
+                }
+            }
             Cmd::ClearSource { epoch } => {
                 engine = None;
                 last_request = None;
@@ -1157,7 +1303,7 @@ fn process_non_render(
                 }
             }
         }
-        Cmd::Render(_) => {}
+        Cmd::Render(_) | Cmd::PickPointColor { .. } | Cmd::AutoStraighten { .. } => {}
         Cmd::RenderSource {
             width,
             height,
@@ -1552,6 +1698,45 @@ fn render_one(
         crop: request.params.crop,
         epoch: request.epoch,
     });
+}
+
+fn point_color_probe(
+    product: &LoadedEngine,
+    x: f32,
+    y: f32,
+    mut params: AdjustParams,
+) -> Result<pm_engine::point_color::PointColor> {
+    // Match upstream after_mixer_neutral(): choose the colour before Point Color,
+    // vibrance, grading, display curves, vignette and grain. Pixels are still
+    // rendered entirely by Halide; this reads nine probe bytes as control metadata.
+    params.point_count = 0.0;
+    params.vibrance = 0.0;
+    params.saturation = 0.0;
+    params.bw_enabled = 0.0;
+    params.color_grading = [[0.0; 3]; 4];
+    params.vignette = 0.0;
+    params.grain_amount = 0.0;
+    params.apply_curve = 0.0;
+    let (w, h) = preview_dimensions(product.output_size(&params)?, 384);
+    let frame = product.render_rgba(w, h, &params)?;
+    let px = (x * w as f32).floor().min((w - 1) as f32) as i64;
+    let py = (y * h as f32).floor().min((h - 1) as f32) as i64;
+    let mut rgb = [0.0f32; 3];
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let xx = (px + dx).clamp(0, i64::from(w) - 1) as usize;
+            let yy = (py + dy).clamp(0, i64::from(h) - 1) as usize;
+            let offset = (yy * w as usize + xx) * 4;
+            let pixel = frame
+                .rgba
+                .get(offset..offset + 4)
+                .context("invalid point colour probe frame")?;
+            for i in 0..3 {
+                rgb[i] += f32::from(pixel[i]) / 255.0 / 9.0;
+            }
+        }
+    }
+    Ok(pm_engine::point_color::PointColor::from_encoded(rgb))
 }
 
 fn reference_params(crop: pm_engine::crop::CropSettings) -> AdjustParams {

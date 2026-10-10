@@ -57,3 +57,4 @@ pub fn icon_button(id: &'static str, icon: IconName, label: &'static str) -> But
         .icon(icon)
         .tooltip(label)
 }
+pub mod grading_wheel;

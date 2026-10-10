@@ -804,6 +804,12 @@ impl ProductHalideEngine {
         self.engine.remove_patch(operation)
     }
 
+    pub fn repair_state(&self)->Result<(u64,u64,u64)>{
+        let _transition=self.source_transition.read().map_err(|_|anyhow::anyhow!("source transition lock poisoned"))?;
+        let(id,revision)=self.source_identity().context("no active source")?;
+        Ok((id,revision,self.accepted_inpaint_revision.load(Ordering::Acquire)))
+    }
+
     /// Scores use the same accepted repaired source as patch evaluation. The
     /// bridge ranks these 48 values and persists the selected source offset.
     pub fn remove_scores(&self, operation: &pm_render_contract::RemoveOperation) -> Result<[f32;48]> {
@@ -832,9 +838,10 @@ impl ProductHalideEngine {
         let source = self.validate_remove_source(operation)?;
         let old = self.inpaint.lock().map_err(|_| anyhow::anyhow!("product inpaint lock is poisoned"))?.clone();
         let mut patches = Vec::new();
+        let mut manual_flags=0u16;
         if let Some((_, bytes, descriptor)) = old {
             let header = pm_render_contract::validate_inpaint_bundle(descriptor,&bytes)?;
-            for patch in header.patches {
+            for (index,patch) in header.patches.into_iter().enumerate() {
                 for rect in subtract_repair_rect(patch.source_rect,operation.rect) {
                     let [ax,ay,_,_] = patch.atlas_rect;
                     let mut rgba = Vec::with_capacity(rect[2] as usize*rect[3] as usize*4);
@@ -843,15 +850,18 @@ impl ProductHalideEngine {
                             +(ax+rect[0]-patch.source_rect[0]) as usize)*4;
                         rgba.extend_from_slice(bytes.get(offset..offset+rect[2] as usize*4).context("invalid repair atlas row")?);
                     }
+                    if patches.len()>=16 {bail!("Remove exceeds patch capacity");}
+                    if header.manual_flags&(1<<index)!=0{manual_flags|=1<<patches.len();}
                     patches.push((rect,rgba));
                 }
             }
         }
         if patches.len() >= 16 { bail!("Remove exceeds the 16 patch cache budget"); }
         let mapping = self.engine.remove_patch(operation)?;
+        manual_flags|=1<<patches.len();
         patches.push((operation.rect,mapping.as_slice().to_vec()));
         let borrowed = patches.iter().map(|(rect,rgba)| (*rect,rgba.as_slice())).collect::<Vec<_>>();
-        self.set_inpaint_patches_locked(&source,&borrowed)?;
+        self.set_inpaint_patches_locked_with_flags(&source,&borrowed,manual_flags)?;
         Ok(self.accepted_inpaint_revision.load(Ordering::Acquire))
     }
 
@@ -874,6 +884,10 @@ impl ProductHalideEngine {
     }
 
     fn set_inpaint_patches_locked(&self, source: &ActiveSource, patches: &[([u32;4], &[u8])]) -> Result<()> {
+        self.set_inpaint_patches_locked_with_flags(source,patches,0)
+    }
+
+    fn set_inpaint_patches_locked_with_flags(&self, source: &ActiveSource, patches: &[([u32;4], &[u8])],manual_flags:u16) -> Result<()> {
         let built = if patches.is_empty() {
             build_inpaint_bundle(source.width, source.height, source.source_revision, &[])?
         } else {
@@ -885,7 +899,8 @@ impl ProductHalideEngine {
                     rgba,
                 })
                 .collect::<Vec<_>>();
-            build_inpaint_bundle(source.width, source.height, source.source_revision, &owned)?
+            if manual_flags!=0&&tiles.len()!=patches.len(){bail!("manual patch flags do not match tiled ownership");}
+            pm_render_contract::build_inpaint_bundle_with_flags(source.width, source.height, source.source_revision, &owned,manual_flags)?
         };
         let revision = self.next_inpaint_revision.fetch_add(1, Ordering::Relaxed);
         let descriptor = built.mapping_descriptor(source.source_id, revision)?;

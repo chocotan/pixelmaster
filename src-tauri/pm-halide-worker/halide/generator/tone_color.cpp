@@ -118,19 +118,23 @@ public:
         inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
         full_y, source_full_width, source_full_height, c);
     Func repair_coverage{"u6_repair_coverage"};
+    Expr repair_strength=select(composition::manual_repair_at(bounded_inpaint_lookup,
+        [&](Expr word,Expr patch){return inpaint_metadata(word,patch);},full_x,full_y,
+        inpaint_lookup.dim(0).extent(),inpaint_lookup.dim(1).extent()),1.0f,
+        clamp(p(kBlemish)/100.0f,0.0f,1.0f));
     repair_coverage(x, y) =
         composition::sample_inpaint_patch(
             bounded_inpaint_atlas, bounded_inpaint_lookup, inpaint_metadata,
             inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
             full_y, source_full_width, source_full_height, 3) *
-        clamp(p(kBlemish) / 100.0f, 0.0f, 1.0f);
+        repair_strength;
     Func retouch_coverage{"u6_retouch_coverage"};
     retouch_coverage(x, y) =
         composition::sample_inpaint_patch(
             bounded_inpaint_atlas, bounded_inpaint_lookup, inpaint_metadata,
             inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
             full_y, source_full_width, source_full_height, 3) *
-        clamp(p(kBlemish) / 100.0f, 0.0f, 1.0f);
+        repair_strength;
     Func sampled{"u6_sampled"};
     sampled(x, y, c) =
         select(c == 3, source_sampled(x, y, c), retouch_coverage(x, y) > 0.0f,
@@ -586,50 +590,65 @@ public:
       Expr hi = clamp(base + 1, 0, curve_samples - 1) * 4 + channel;
       return finite_or_zero(lerp(curves(lo), curves(hi), frac));
     };
-    Func curved{"u5_curved"};
-    curved(x, y, c) =
-        select(p(kApplyCurve) > 0.5f,
-               clamp(curve_sample(curve_sample(local_display_rgb(x, y, c), 0), c + 1),
-                     0.0f, 1.0f),
-               local_display_rgb(x, y, c));
-
     // LightCraft's perceptual color tools, evaluated in linear light. Keep
-    // PixelMaster's existing curve/AI order and 0..100 public controls.
+    // PixelMaster's AI/local composition and public slider units.
     auto lab = composition::lightcraft_lab(
-        composition::srgb_to_linear(curved(x, y, 0)),
-        composition::srgb_to_linear(curved(x, y, 1)),
-        composition::srgb_to_linear(curved(x, y, 2)));
+        composition::srgb_to_linear(local_display_rgb(x, y, 0)),
+        composition::srgb_to_linear(local_display_rgb(x, y, 1)),
+        composition::srgb_to_linear(local_display_rgb(x, y, 2)));
     Func color_lab{"u26_color_lab"};
     color_lab(x, y, c) = select(c == 0, lab[0], c == 1, lab[1], lab[2]);
-    auto adjusted = composition::lightcraft_color_lab(
+    auto mixed = composition::lightcraft_mixer_lch(
         color_lab(x, y, 0), color_lab(x, y, 1), color_lab(x, y, 2), p);
+    Func point_lch{"edit_point_lch"};
+    point_lch(x,y)=Tuple(mixed[0],mixed[1],mixed[2]);
+    RDom point_index(0,8,"edit_point_index");
+    point_index.where(point_index.x<clamp(cast<int>(round(p(1634))),0,8)&&p(composition::kBwEnabled)<=0.5f);
+    auto point_adjusted=composition::lightcraft_point_lch(point_lch(x,y)[0],point_lch(x,y)[1],point_lch(x,y)[2],point_index.x,p);
+    point_lch(x,y)=Tuple(point_adjusted[0],point_adjusted[1],point_adjusted[2]);
+    auto adjusted=composition::lightcraft_finish_lch(point_lch(x,y)[0],point_lch(x,y)[1],point_lch(x,y)[2],p);
     Func adjusted_lab{"u26_adjusted_lab"};
     adjusted_lab(x, y, c) = select(c == 0, adjusted[0], c == 1, adjusted[1], adjusted[2]);
     auto color = composition::lightcraft_rgb(
         adjusted_lab(x, y, 0), adjusted_lab(x, y, 1), adjusted_lab(x, y, 2));
     Expr color_active = p(kVibrance) != 0.0f || p(kSaturation) != 0.0f ||
-                        p(kSourceRawDefaults) > 0.5f;
+                        p(kSourceRawDefaults) > 0.5f ||
+                         p(composition::kBwEnabled)>0.5f || p(composition::kColorGradingEnabled)>0.5f;
+    color_active=color_active||p(1634)>0.5f;
     for (int i = 0; i < 24; ++i) color_active = color_active || p(kHslBase+i) != 0.0f;
-    Func final_rgb{"u5_final_rgb"};
+    Func color_encoded{"edit_color_encoded"};
     Expr linear_color = select(c == 0, color[0], c == 1, color[1], color[2]);
-    Expr neutral_max = max(curved(x,y,0), max(curved(x,y,1), curved(x,y,2)));
-    Expr neutral_min = min(curved(x,y,0), min(curved(x,y,1), curved(x,y,2)));
+    Expr neutral_max = max(local_display_rgb(x,y,0), max(local_display_rgb(x,y,1), local_display_rgb(x,y,2)));
+    Expr neutral_min = min(local_display_rgb(x,y,0), min(local_display_rgb(x,y,1), local_display_rgb(x,y,2)));
     // Preserve the former HSL identity's neutral-axis cleanup, so sub-ulp
     // white-balance differences do not turn achromatic grain into color noise.
     Expr identity_color = select(neutral_max-neutral_min <= 1e-6f,
-        (neutral_max+neutral_min)*0.5f, curved(x,y,c));
-    final_rgb(x, y, c) = select(color_active,
-        clamp(linear_to_srgb(max(finite_or_zero(linear_color), 0.0f)), 0.0f, 1.0f),
+        (neutral_max+neutral_min)*0.5f, local_display_rgb(x,y,c));
+    auto working=[&](int channel){return select(color_active,color[channel],composition::srgb_to_linear(local_display_rgb(x,y,channel)));};
+    Expr vignetted=composition::lightcraft_vignette(working(0),working(1),working(2),c,
+        global_x,global_y,canvas_width,canvas_height,p);
+    color_encoded(x, y, c) = select(color_active||p(kVignette)!=0.0f,
+        clamp(linear_to_srgb(max(finite_or_zero(vignetted), 0.0f)), 0.0f, 1.0f),
         identity_color);
+    // Point Color's probe and application both precede the global display curve,
+    // as in LightCraft. Local curves remain part of local adjustment composition.
+    Func curved{"u5_curved"};
+    curved(x,y,c)=select(p(kApplyCurve)>0.5f,
+        clamp(curve_sample(curve_sample(color_encoded(x,y,c),0),c+1),0.0f,1.0f),color_encoded(x,y,c));
+    Func final_rgb{"u5_final_rgb"};
+    final_rgb(x,y,c)=curved(x,y,c);
 
     Expr final_luma = final_rgb(x, y, 0) * 0.2126f +
                       final_rgb(x, y, 1) * 0.7152f +
                       final_rgb(x, y, 2) * 0.0722f;
     Func finish_controls{"u6_finish_controls"};
-    Expr finish_gain = composition::vignette_gain(
-        global_x, global_y, canvas_width, canvas_height, p);
-    Expr finish_grain = composition::grain_offset(
-        global_x, global_y, clamp(final_luma * finish_gain, 0.0f, 1.0f), p);
+    Expr finish_gain=1.0f;
+    Expr crop_width=sqrt(p(1771)*p(1771)+p(1774)*p(1774));
+    Expr crop_height=sqrt(p(1772)*p(1772)+p(1775)*p(1775));
+    Expr pixel_scale=min(cast<float>(canvas_width)/max(select(p(1770)>0.5f,crop_width,cast<float>(source_full_width)),1.0f),
+        cast<float>(canvas_height)/max(select(p(1770)>0.5f,crop_height,cast<float>(source_full_height)),1.0f));
+    Expr finish_grain=composition::lightcraft_grain_offset(full_x+0.5f,full_y+0.5f,
+        max(source_full_width,source_full_height),pixel_scale,final_luma,p);
     finish_controls(x, y, c) =
         select(c == 0, finish_gain, c == 1, finish_grain, 0.0f);
     Func composed_rgb{"u6_composed_rgb"};
@@ -733,6 +752,8 @@ public:
       display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       curved.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       color_lab.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      point_lch.compute_at(frame,xi);
+      color_encoded.compute_at(frame,xi).bound(c,0,3).unroll(c);
       adjusted_lab.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       final_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       finish_controls.compute_at(frame, xi).bound(c, 0, 2).unroll(c);
@@ -781,6 +802,8 @@ public:
       display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       curved.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       color_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      point_lch.compute_at(frame,y).vectorize(x,8);
+      color_encoded.compute_at(frame,y).bound(c,0,3).vectorize(x,8).unroll(c);
       adjusted_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       final_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       finish_controls.compute_at(frame, y)

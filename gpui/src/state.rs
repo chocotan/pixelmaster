@@ -24,6 +24,7 @@ pub enum InspectorTab {
     Adjust,
     Crop,
     History,
+    Remove,
     Curve,
     Hsl,
     Portrait,
@@ -153,6 +154,8 @@ impl ProjectState {
 }
 
 pub struct EditorState {
+    pub point_picker: bool,
+    pub auto_crop_result: Option<Result<f64, String>>,
     pub params: AdjustParams,
     pub curves: CurveBank,
     pub local_curves: HashMap<u8, CurveBank>,
@@ -175,6 +178,8 @@ impl EditorState {
     }
 
     pub fn restore_snapshot(&mut self, snapshot: &EditorSnapshot) {
+        self.point_picker = false;
+        self.auto_crop_result = None;
         self.params = snapshot.params;
         self.curves = snapshot.curves.clone();
         self.local_curves = snapshot.local_curves.clone();
@@ -190,6 +195,7 @@ impl EditorState {
     }
 
     pub fn set_tool(&mut self, mode: AppMode, tab: Option<InspectorTab>) {
+        self.point_picker = false;
         self.mode = mode;
         if let Some(tab) = tab {
             self.inspector_tab = tab;
@@ -200,7 +206,11 @@ impl EditorState {
             }
             (
                 AppMode::AiRetouch,
-                InspectorTab::Adjust | InspectorTab::Curve | InspectorTab::Hsl,
+                InspectorTab::Adjust
+                | InspectorTab::Curve
+                | InspectorTab::Hsl
+                | InspectorTab::Crop
+                | InspectorTab::History,
             ) => InspectorTab::Portrait,
             (_, tab) => tab,
         };
@@ -223,6 +233,8 @@ impl EditorState {
 impl Default for EditorState {
     fn default() -> Self {
         Self {
+            point_picker: false,
+            auto_crop_result: None,
             params: AdjustParams::default(),
             curves: std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)]),
             local_curves: HashMap::new(),

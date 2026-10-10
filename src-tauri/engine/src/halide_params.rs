@@ -8,6 +8,53 @@ pub use pm_render_contract::render_parameter_index as indices;
 
 pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 14;
 
+// 1605..1609 already belong to body skin / eyes / teeth; preserve their owner.
+pub const BW_ENABLED: usize = 1610;
+pub const BW_MIX_BASE: usize = 1611;
+pub const COLOR_GRADING_BASE: usize = 1619;
+pub const COLOR_GRADING_ENABLED: usize = 1631;
+pub const GRADING_BLENDING: usize = 1632;
+pub const GRADING_BALANCE: usize = 1633;
+pub const VIGNETTE_STYLE: usize = 1715;
+pub const VIGNETTE_FEATHER: usize = 1716;
+pub const VIGNETTE_ROUNDNESS: usize = 1717;
+pub const VIGNETTE_HIGHLIGHTS: usize = 1718;
+pub const GRAIN_ROUGHNESS: usize = 1719;
+
+// LightCraft wheel() (MIT, b70ae174): resolve HSV -> OkLCh hue once per render,
+// using the same composed sRGB matrices as the Halide color stage.
+pub fn grading_wheel([hue, sat, lum]: [f32; 3]) -> [f32; 3] {
+    let h = hue.rem_euclid(360.0) / 60.0;
+    let x = 1.0 - (h.rem_euclid(2.0) - 1.0).abs();
+    let rgb = match h as u32 {
+        0 => [1.0, x, 0.0],
+        1 => [x, 1.0, 0.0],
+        2 => [0.0, 1.0, x],
+        3 => [0.0, x, 1.0],
+        4 => [x, 0.0, 1.0],
+        _ => [1.0, 0.0, x],
+    }
+    .map(|v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    });
+    let [r, g, b] = rgb;
+    let l = (0.4121764600 * r + 0.5362739563 * g + 0.05144037306 * b).cbrt();
+    let m = (0.2119092047 * r + 0.6807178855 * g + 0.1073998436 * b).cbrt();
+    let s = (0.08834481239 * r + 0.2818539739 * g + 0.6302809119 * b).cbrt();
+    let angle = (0.02590403706 * l + 0.7827717662 * m - 0.8086757660 * s)
+        .atan2(1.977998495 * l - 2.428592205 * m + 0.4505937099 * s);
+    let strength = sat.clamp(0.0, 100.0) / 100.0 * 0.09;
+    [
+        strength * angle.cos(),
+        strength * angle.sin(),
+        lum.clamp(-100.0, 100.0) / 100.0 * 0.12,
+    ]
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct HalideSidecarDescriptor {
     pub kind: SidecarKind,
@@ -32,8 +79,6 @@ impl HalideParameterSnapshot {
             bail!("Halide parameter revision must be non-zero");
         }
         validate_finite_params(&params)?;
-        params.crop.validate(crate::crop::SourceSize { width: 1, height: 1 })
-            .map_err(anyhow::Error::msg)?;
         if local_record_count(&params) > indices::LOCAL_ADJUSTMENT_MAX_RECORDS {
             bail!(
                 "at most {} non-zero local adjustment masks are supported",
@@ -119,7 +164,8 @@ impl HalideParameterSnapshot {
 
     pub fn render_parameters(&self) -> RenderParameterBlock {
         use indices as index;
-        let params = &self.params;
+        let effective_params = crate::profiles::effective(&self.params);
+        let params = &effective_params;
         let mut block = RenderParameterBlock::default();
         if let Some(affine) = self.crop_affine {
             block.set(crate::crop::CROP_ACTIVE, 1.0);
@@ -187,6 +233,53 @@ impl HalideParameterSnapshot {
             }
         }
         block.set(index::CALIBRATION_MATRIX_ENABLED, calibration_enabled);
+        block.set(BW_ENABLED, if params.bw_enabled > 0.5 { 1.0 } else { 0.0 });
+        for (i, value) in params.bw_mix.into_iter().enumerate() {
+            block.set(BW_MIX_BASE + i, value.clamp(-100.0, 100.0) / 100.0);
+        }
+        let mut grading_active = false;
+        for (i, wheel) in params.color_grading.into_iter().enumerate() {
+            for (j, value) in grading_wheel(wheel).into_iter().enumerate() {
+                block.set(COLOR_GRADING_BASE + i * 3 + j, value);
+                grading_active |= value != 0.0;
+            }
+        }
+        block.set(
+            COLOR_GRADING_ENABLED,
+            if grading_active { 1.0 } else { 0.0 },
+        );
+        block.set(
+            GRADING_BLENDING,
+            params.grading_blending.clamp(0.0, 100.0) / 100.0,
+        );
+        block.set(
+            GRADING_BALANCE,
+            params.grading_balance.clamp(-100.0, 100.0) / 100.0,
+        );
+        for (index, value) in [
+            (VIGNETTE_STYLE, params.vignette_style),
+            (VIGNETTE_FEATHER, params.vignette_feather / 100.0),
+            (VIGNETTE_ROUNDNESS, params.vignette_roundness / 100.0),
+            (VIGNETTE_HIGHLIGHTS, params.vignette_highlights / 100.0),
+            (GRAIN_ROUGHNESS, params.grain_roughness / 100.0),
+        ] {
+            block.set(index, value);
+        }
+        let active_points = params
+            .point_colors
+            .into_iter()
+            .take(params.point_count as usize)
+            .filter(|point| !point.is_neutral())
+            .collect::<Vec<_>>();
+        block.set(crate::point_color::POINT_COUNT, active_points.len() as f32);
+        for (i, point) in active_points.into_iter().enumerate() {
+            for (j, value) in point.words().into_iter().enumerate() {
+                block.set(
+                    crate::point_color::POINT_BASE + i * crate::point_color::POINT_WORDS + j,
+                    value,
+                );
+            }
+        }
         for (offset, value) in [
             params.texture,
             params.clarity,
@@ -328,11 +421,34 @@ fn pack_local_record(block: &mut RenderParameterBlock, record: usize, slot: usiz
     }
 }
 
-fn validate_finite_params(params: &AdjustParams) -> Result<()> {
+pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
+    if !(0.0..=2.0).contains(&params.vignette_style) || params.vignette_style.fract() != 0.0 {
+        bail!("invalid vignette style");
+    }
+    if !(0.0..=crate::point_color::MAX_POINTS as f32).contains(&params.point_count)
+        || params.point_count.fract() != 0.0
+    {
+        bail!("invalid point color sample count");
+    }
+    params
+        .crop
+        .validate(crate::crop::SourceSize {
+            width: 1,
+            height: 1,
+        })
+        .map_err(anyhow::Error::msg)?;
+    if !(0.0..=5.0).contains(&params.profile_id)
+        || params.profile_id.fract() != 0.0
+        || !(0.0..=200.0).contains(&params.profile_amount)
+    {
+        bail!("unsupported profile or profile amount");
+    }
     let mut value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
     // Crop has a typed enum and booleans; its finite values and ranges are
     // validated explicitly in new()/with_crop_source(), not as scalar controls.
-    if let Some(fields) = value.as_object_mut() { fields.remove("crop"); }
+    if let Some(fields) = value.as_object_mut() {
+        fields.remove("crop");
+    }
     fn finite(value: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),

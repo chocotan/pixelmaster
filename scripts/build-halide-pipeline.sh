@@ -439,6 +439,8 @@ aot_object_identities=(
   "pm_u3_source_mip.o:source_mip_object_sha256"
   "pm_u6_detail_guide.o:detail_guide_object_sha256"
   "pm_u6_inpaint_lookup.o:inpaint_lookup_object_sha256"
+  "pm_remove_patch.o:remove_patch_object_sha256"
+  "pm_remove_scores.o:remove_scores_object_sha256"
   "pm_u3_source_analysis.o:source_analysis_object_sha256"
   "pm_u8_tone_statistics.o:tone_statistics_object_sha256"
   "pm_u8_source_rgb_statistics.o:source_rgb_statistics_object_sha256"
