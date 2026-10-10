@@ -430,13 +430,6 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
     {
         bail!("invalid point color sample count");
     }
-    params
-        .crop
-        .validate(crate::crop::SourceSize {
-            width: 1,
-            height: 1,
-        })
-        .map_err(anyhow::Error::msg)?;
     if !(0.0..=5.0).contains(&params.profile_id)
         || params.profile_id.fract() != 0.0
         || !(0.0..=200.0).contains(&params.profile_amount)

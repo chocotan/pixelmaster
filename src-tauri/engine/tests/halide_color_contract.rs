@@ -134,6 +134,18 @@ fn edit_extensions_preserve_portrait_and_crop_parameter_owners() {
 }
 
 #[test]
+fn crop_validation_uses_the_real_source_extent_at_snapshot_boundary() {
+    let params=AdjustParams{crop:pm_engine::crop::CropSettings{
+        rect:pm_engine::crop::CropRect{x:0.0,y:0.0,width:0.375,height:0.5},
+        aspect:pm_engine::crop::CropAspect::Square,..Default::default()},..Default::default()};
+    let snapshot=HalideParameterSnapshot::new(1,params,[]).unwrap()
+        .with_crop_source(4000,3000).unwrap();
+    assert_eq!(snapshot.render_parameters().get(pm_engine::crop::CROP_ACTIVE),1.0);
+    assert!(HalideParameterSnapshot::new(2,params,[]).unwrap()
+        .with_crop_source(4000,3000).is_ok());
+}
+
+#[test]
 fn neutral_point_samples_do_not_enable_processing_and_active_samples_are_dense() {
     use pm_engine::point_color::*;
     let mut params = AdjustParams {
