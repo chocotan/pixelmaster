@@ -11,12 +11,12 @@ use gpui_kit::{
 };
 // Host may replace this with `pub use pm_engine::crop as model` after exporting
 // the engine module. The same source is used until that shared integration lands.
-#[path = "../../../src-tauri/engine/src/crop.rs"]
-pub mod model;
 use model::{CropAspect, CropHandle, CropSettings, SourceSize};
+pub use pm_engine::crop as model;
 
 #[derive(Clone, Debug)]
 pub enum CropEvent {
+    Guide(super::crop_guides::CropGuide, u8),
     /// Transient draft: schedule a sharp interactive render, no disk write.
     Preview(CropSettings),
     /// Slider release / numeric commit requests final quality without persisting.
@@ -32,6 +32,8 @@ pub struct CropPanel {
     source: SourceSize,
     baseline: CropSettings,
     draft: CropSettings,
+    guide: super::crop_guides::CropGuide,
+    guide_orientation: u8,
     angle: Entity<SliderState>,
     inputs: Vec<Entity<InputState>>,
     dirty_inputs: [bool; 3],
@@ -69,6 +71,8 @@ impl CropPanel {
             source,
             baseline: settings,
             draft: settings,
+            guide: super::crop_guides::CropGuide::Thirds,
+            guide_orientation: 0,
             angle,
             inputs: Vec::new(),
             dirty_inputs: [false; 3],
@@ -263,9 +267,13 @@ impl Render for CropPanel {
             ("原始", CropAspect::Original),
             ("自由", CropAspect::Free),
             ("1:1", CropAspect::Square),
+            ("4:5", CropAspect::FourFive),
+            ("8.5:11", CropAspect::EightFiveEleven),
+            ("5:7", CropAspect::FiveSeven),
             ("4:3", CropAspect::FourThree),
             ("3:2", CropAspect::ThreeTwo),
             ("16:9", CropAspect::SixteenNine),
+            ("16:10", CropAspect::SixteenTen),
             (
                 "自定义",
                 CropAspect::Custom {
@@ -377,6 +385,44 @@ impl Render for CropPanel {
             .text_sm()
             .text_color(theme::rgb(theme::TEXT_PRIMARY))
             .child(div().child("裁剪与旋转").text_base())
+            .child(
+                div().flex().flex_wrap().gap_1().children(
+                    super::crop_guides::CropGuide::ALL
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (guide, label))| {
+                            div()
+                                .id(("crop-guide", i))
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .bg(theme::rgb(if self.guide == guide {
+                                    theme::RAISED_BORDER
+                                } else {
+                                    theme::PANEL_BG
+                                }))
+                                .child(label)
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.guide = guide;
+                                    cx.emit(CropEvent::Guide(guide, panel.guide_orientation));
+                                    cx.notify();
+                                }))
+                        }),
+                ),
+            )
+            .child(
+                div()
+                    .id("crop-guide-orientation")
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .child("翻转叠加方向")
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.guide_orientation = (panel.guide_orientation + 1) % 4;
+                        cx.emit(CropEvent::Guide(panel.guide, panel.guide_orientation));
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .text_color(theme::rgb(theme::TEXT_SECONDARY))

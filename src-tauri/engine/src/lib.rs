@@ -162,6 +162,7 @@ mod serde_local_curve_active {
 }
 
 pub mod backend_selection;
+pub mod crop;
 pub mod decode;
 pub mod halide_client;
 pub mod halide_engine;
@@ -192,6 +193,8 @@ pub use raw::AsShotWb;
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AdjustParams {
+    /// Source-relative non-destructive crop/rotate transaction.
+    pub crop: crop::CropSettings,
     pub exposure: f32,         // EV stops, -5..5
     pub contrast: f32,         // -100..100
     pub saturation: f32,       // -100..100
@@ -295,6 +298,7 @@ pub struct AdjustParams {
 impl Default for AdjustParams {
     fn default() -> Self {
         Self {
+            crop: crop::CropSettings::default(),
             exposure: 0.0,
             contrast: 0.0,
             saturation: 0.0,

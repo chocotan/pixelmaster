@@ -6,7 +6,7 @@ use pm_render_contract::{
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 13;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 14;
 
 #[derive(Clone, Copy, Debug)]
 pub struct HalideSidecarDescriptor {
@@ -19,6 +19,7 @@ pub struct HalideParameterSnapshot {
     pub schema_revision: u64,
     pub params_revision: u64,
     pub params: AdjustParams,
+    crop_affine: Option<[f32; 6]>,
     sidecars: [Option<HalideSidecarDescriptor>; MAX_RENDER_SIDECARS],
 }
 
@@ -31,6 +32,8 @@ impl HalideParameterSnapshot {
             bail!("Halide parameter revision must be non-zero");
         }
         validate_finite_params(&params)?;
+        params.crop.validate(crate::crop::SourceSize { width: 1, height: 1 })
+            .map_err(anyhow::Error::msg)?;
         if local_record_count(&params) > indices::LOCAL_ADJUSTMENT_MAX_RECORDS {
             bail!(
                 "at most {} non-zero local adjustment masks are supported",
@@ -67,8 +70,21 @@ impl HalideParameterSnapshot {
             schema_revision: HALIDE_PARAMETER_SCHEMA_REVISION,
             params_revision,
             params,
+            crop_affine: None,
             sidecars: slots,
         })
+    }
+
+    pub fn with_crop_source(mut self, width: u32, height: u32) -> Result<Self> {
+        let frame = self
+            .params
+            .crop
+            .frame(crate::crop::SourceSize { width, height })
+            .map_err(anyhow::Error::msg)?;
+        if self.params.crop != crate::crop::CropSettings::default() {
+            self.crop_affine = Some(frame.halide_affine());
+        }
+        Ok(self)
     }
 
     pub fn sidecar_count(&self) -> usize {
@@ -105,6 +121,12 @@ impl HalideParameterSnapshot {
         use indices as index;
         let params = &self.params;
         let mut block = RenderParameterBlock::default();
+        if let Some(affine) = self.crop_affine {
+            block.set(crate::crop::CROP_ACTIVE, 1.0);
+            for (offset, value) in affine.into_iter().enumerate() {
+                block.set(crate::crop::CROP_AFFINE + offset, value);
+            }
+        }
         for (slot, value) in [
             params.exposure,
             params.contrast,
@@ -307,7 +329,10 @@ fn pack_local_record(block: &mut RenderParameterBlock, record: usize, slot: usiz
 }
 
 fn validate_finite_params(params: &AdjustParams) -> Result<()> {
-    let value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
+    let mut value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
+    // Crop has a typed enum and booleans; its finite values and ranges are
+    // validated explicitly in new()/with_crop_source(), not as scalar controls.
+    if let Some(fields) = value.as_object_mut() { fields.remove("crop"); }
     fn finite(value: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::Number(number) => number.as_f64().is_some_and(f64::is_finite),
@@ -329,23 +354,45 @@ mod tests {
     #[test]
     fn packs_every_cosmetic_without_overlapping_local_records() {
         let params = AdjustParams {
-            keep_texture: 11.0, deoil: 12.0, skin_texture: 13.0, skin_whiten: 14.0,
-            skin_ruddy: 15.0, face_bright: 16.0, face_skin_uniform: 17.0,
-            body_skin_uniform: 18.0, dark_circle: 19.0, teeth_white: 20.0,
-            eye_bright: 21.0, eye_red: 22.0, ..AdjustParams::default()
+            keep_texture: 11.0,
+            deoil: 12.0,
+            skin_texture: 13.0,
+            skin_whiten: 14.0,
+            skin_ruddy: 15.0,
+            face_bright: 16.0,
+            face_skin_uniform: 17.0,
+            body_skin_uniform: 18.0,
+            dark_circle: 19.0,
+            teeth_white: 20.0,
+            eye_bright: 21.0,
+            eye_red: 22.0,
+            ..AdjustParams::default()
         };
-        let block = HalideParameterSnapshot::new(1, params, []).unwrap().render_parameters();
+        let block = HalideParameterSnapshot::new(1, params, [])
+            .unwrap()
+            .render_parameters();
         for (slot, value) in [
-            (indices::KEEP_TEXTURE, 11.0), (indices::DEOIL, 12.0),
+            (indices::KEEP_TEXTURE, 11.0),
+            (indices::DEOIL, 12.0),
             // skin_smooth is 0 here, so skin_texture passes through unchanged.
             (indices::SKIN_TEXTURE, 13.0),
-            (indices::SKIN_WHITEN, 14.0), (indices::SKIN_RUDDY, 15.0), (indices::FACE_BRIGHT, 16.0),
-            (indices::FACE_SKIN_UNIFORM, 17.0), (indices::BODY_SKIN_UNIFORM, 18.0),
-            (indices::DARK_CIRCLE, 19.0), (indices::TEETH_WHITE, 20.0),
-            (indices::EYE_BRIGHT, 21.0), (indices::EYE_RED, 22.0),
-        ] { assert_eq!(block.get(slot), value); }
-        assert_eq!(indices::BODY_SKIN_UNIFORM,
-            indices::LOCAL_ADJUSTMENT_BANK + indices::LOCAL_ADJUSTMENT_MAX_RECORDS * indices::LOCAL_ADJUSTMENT_RECORD_VALUES);
+            (indices::SKIN_WHITEN, 14.0),
+            (indices::SKIN_RUDDY, 15.0),
+            (indices::FACE_BRIGHT, 16.0),
+            (indices::FACE_SKIN_UNIFORM, 17.0),
+            (indices::BODY_SKIN_UNIFORM, 18.0),
+            (indices::DARK_CIRCLE, 19.0),
+            (indices::TEETH_WHITE, 20.0),
+            (indices::EYE_BRIGHT, 21.0),
+            (indices::EYE_RED, 22.0),
+        ] {
+            assert_eq!(block.get(slot), value);
+        }
+        assert_eq!(
+            indices::BODY_SKIN_UNIFORM,
+            indices::LOCAL_ADJUSTMENT_BANK
+                + indices::LOCAL_ADJUSTMENT_MAX_RECORDS * indices::LOCAL_ADJUSTMENT_RECORD_VALUES
+        );
     }
 
     #[test]

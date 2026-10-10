@@ -32,6 +32,7 @@ pub enum Cmd {
     RenderSource {
         width: u32,
         height: u32,
+        crop: pm_engine::crop::CropSettings,
         epoch: u64,
     },
     RenderHiRes {
@@ -138,12 +139,14 @@ pub enum BridgeEvent {
         gpu_ms: f64,
         width: u32,
         height: u32,
+        crop: pm_engine::crop::CropSettings,
         epoch: u64,
     },
     SourceFrame {
         image: Arc<RenderImage>,
         width: u32,
         height: u32,
+        crop: pm_engine::crop::CropSettings,
         epoch: u64,
     },
     HiResFrame {
@@ -426,11 +429,17 @@ impl RenderBridge {
         self.tx.send(command).context("render thread stopped")
     }
 
-    pub fn request_source_frame(&self, width: u32, height: u32) -> Result<()> {
+    pub fn request_source_frame(
+        &self,
+        width: u32,
+        height: u32,
+        crop: pm_engine::crop::CropSettings,
+    ) -> Result<()> {
         self.tx
             .send(Cmd::RenderSource {
                 width: width.max(1),
                 height: height.max(1),
+                crop,
                 epoch: self.epoch.load(Ordering::Acquire),
             })
             .context("render thread stopped")
@@ -590,6 +599,7 @@ impl RenderBridge {
                             gpu_ms,
                             width,
                             height,
+                            crop,
                             epoch: frame_epoch,
                         } if frame_epoch == epoch => {
                             if let Some(path) = grab_path.as_ref() {
@@ -617,6 +627,15 @@ impl RenderBridge {
                                     cx.drop_image(previous, None);
                                 }
                                 state.frame_size = (width, height);
+                                if state.frame_crop != crop {
+                                    for previous in [state.hires.take(), state.hires_source.take()]
+                                        .into_iter()
+                                        .flatten()
+                                    {
+                                        cx.drop_image(previous, None);
+                                    }
+                                }
+                                state.frame_crop = crop;
                                 state.histogram_bins = histogram_bins;
                                 state.last_gpu_ms = Some(gpu_ms);
                                 state.engine_status = crate::state::EngineStatus::Ready;
@@ -626,13 +645,15 @@ impl RenderBridge {
                                 // 只在完全没有原图层时取一次；尺寸变化的 identity
                                 // 预览由画布按需（按住对比）取，避免每次 settle
                                 // 后白白多渲一张 4096。
-                                let need_source = state.source_frame.is_none();
+                                let need_source =
+                                    state.source_frame.is_none() || state.source_frame_crop != crop;
                                 cx.refresh_windows();
                                 cx.notify();
                                 if need_source {
                                     let _ = command_tx.send(Cmd::RenderSource {
                                         width,
                                         height,
+                                        crop,
                                         epoch: frame_epoch,
                                     });
                                 }
@@ -642,13 +663,18 @@ impl RenderBridge {
                             image,
                             width,
                             height,
+                            crop,
                             epoch: frame_epoch,
                         } if frame_epoch == epoch => {
                             cx.update_entity(&render_state, |state, cx| {
+                                if crop != state.frame_crop {
+                                    return;
+                                }
                                 if let Some(previous) = state.source_frame.replace(image) {
                                     cx.drop_image(previous, None);
                                 }
                                 state.source_frame_size = (width, height);
+                                state.source_frame_crop = crop;
                                 if let Some(previous) = state.hires_source.take() {
                                     cx.drop_image(previous, None);
                                 }
@@ -785,9 +811,18 @@ fn render_loop(
             Cmd::RenderSource {
                 width,
                 height,
+                crop,
                 epoch: source_epoch,
             } => {
-                render_source(&engine, &event_tx, &epoch, width, height, source_epoch);
+                render_source(
+                    &engine,
+                    &event_tx,
+                    &epoch,
+                    width,
+                    height,
+                    crop,
+                    source_epoch,
+                );
             }
             Cmd::RenderHiRes {
                 origin_x,
@@ -1126,8 +1161,9 @@ fn process_non_render(
         Cmd::RenderSource {
             width,
             height,
+            crop,
             epoch: source_epoch,
-        } => render_source(engine, event_tx, epoch, width, height, source_epoch),
+        } => render_source(engine, event_tx, epoch, width, height, crop, source_epoch),
         Cmd::RenderHiRes {
             origin_x,
             origin_y,
@@ -1472,7 +1508,8 @@ fn render_one(
     }
     let (width, height) = preview_dimensions(
         product
-            .source_size()
+            .output_size(&request.params)
+            .ok()
             .unwrap_or((request.width, request.height)),
         request.width.max(request.height),
     );
@@ -1512,13 +1549,15 @@ fn render_one(
         gpu_ms: frame.gpu_ms,
         width: frame.width,
         height: frame.height,
+        crop: request.params.crop,
         epoch: request.epoch,
     });
 }
 
-fn reference_params() -> AdjustParams {
+fn reference_params(crop: pm_engine::crop::CropSettings) -> AdjustParams {
     AdjustParams {
         apply_curve: 0.0,
+        crop,
         ..Default::default()
     }
 }
@@ -1529,6 +1568,7 @@ fn render_source(
     epoch: &Arc<AtomicU64>,
     width: u32,
     height: u32,
+    crop: pm_engine::crop::CropSettings,
     source_epoch: u64,
 ) {
     if source_epoch != epoch.load(Ordering::Acquire) {
@@ -1541,10 +1581,12 @@ fn render_source(
         return;
     }
     let (width, height) = preview_dimensions(
-        product.source_size().unwrap_or((width, height)),
+        product
+            .output_size(&reference_params(crop))
+            .unwrap_or((width, height)),
         width.max(height),
     );
-    let Ok(frame) = product.render_rgba(width, height, &reference_params()) else {
+    let Ok(frame) = product.render_rgba(width, height, &reference_params(crop)) else {
         return;
     };
     if source_epoch != epoch.load(Ordering::Acquire) {
@@ -1562,6 +1604,7 @@ fn render_source(
         )),
         width: frame.width,
         height: frame.height,
+        crop,
         epoch: source_epoch,
     });
 }
@@ -1589,7 +1632,7 @@ fn render_hires(
         return;
     }
     let started = std::time::Instant::now();
-    let reference = reference_params();
+    let reference = reference_params(params.crop);
     let params = if identity { &reference } else { params };
     let Ok(frame) = product.render_region_rgba(origin_x, origin_y, width, height, params) else {
         return;

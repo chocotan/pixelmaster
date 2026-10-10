@@ -88,6 +88,12 @@ impl Render for HistoryPanel {
                             ),
                     )
                     .child(
+                        Button::new("history-clear")
+                            .label("清空历史")
+                            .disabled(!can_undo && !can_redo)
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(HistoryAction::Clear))),
+                    )
+                    .child(
                         div()
                             .text_xs()
                             .text_color(theme::rgb(theme::TEXT_SECONDARY))

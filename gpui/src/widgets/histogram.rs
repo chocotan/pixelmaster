@@ -53,7 +53,10 @@ pub struct HistogramView {
 impl HistogramView {
     pub fn new(cx: &mut Context<Self>, render_state: gpui_kit::Entity<RenderState>) -> Self {
         let subscription = cx.observe(&render_state, |_, _, cx| cx.notify());
-        Self { render_state, _subscription: subscription }
+        Self {
+            render_state,
+            _subscription: subscription,
+        }
     }
 }
 

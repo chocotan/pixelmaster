@@ -16,14 +16,23 @@ use crate::{
     state::{AppMode, EditorState, EngineStatus, RenderState},
     theme,
 };
-use pm_engine::AdjustParams;
 use gpui_kit::component::WindowExt;
+use pm_engine::AdjustParams;
 
 pub struct CanvasView {
     render_state: Entity<RenderState>,
     editor: Entity<EditorState>,
     project: Entity<ProjectState>,
     bridge: Arc<RenderBridge>,
+    crop_tool: Option<Entity<super::crop::CropPanel>>,
+    crop_drag: Option<(
+        pm_engine::crop::CropSettings,
+        pm_engine::crop::CropHandle,
+        [f64; 2],
+    )>,
+    straighten_armed: bool,
+    straighten_start: Option<[f64; 2]>,
+    crop_guide: (super::crop_guides::CropGuide, u8),
     zoom: f32,
     pan_x: f32,
     pan_y: f32,
@@ -117,6 +126,9 @@ impl CanvasView {
                     view.last_pointer = None;
                     view.comparing = false;
                     view.hires_sent = None;
+                    view.crop_tool = None;
+                    view.crop_drag = None;
+                    view.straighten_start = None;
                 }
                 cx.notify();
             }),
@@ -127,6 +139,11 @@ impl CanvasView {
             editor,
             project,
             bridge,
+            crop_tool: None,
+            crop_drag: None,
+            straighten_armed: false,
+            straighten_start: None,
+            crop_guide: (super::crop_guides::CropGuide::Thirds, 0),
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
@@ -140,6 +157,62 @@ impl CanvasView {
         }
     }
 
+    pub fn set_crop_tool(
+        &mut self,
+        crop: Option<Entity<super::crop::CropPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.crop_tool = crop;
+        self.crop_drag = None;
+        self.straighten_armed = false;
+        self.straighten_start = None;
+        cx.notify();
+    }
+
+    pub fn start_straighten(&mut self, cx: &mut Context<Self>) {
+        self.straighten_armed = true;
+        self.straighten_start = None;
+        cx.notify();
+    }
+
+    pub fn set_crop_guide(
+        &mut self,
+        guide: super::crop_guides::CropGuide,
+        orient: u8,
+        cx: &mut Context<Self>,
+    ) {
+        self.crop_guide = (guide, orient);
+        cx.notify();
+    }
+
+    fn crop_point(
+        &self,
+        position: gpui_kit::Point<Pixels>,
+        cx: &Context<Self>,
+    ) -> Option<([f64; 2], [f64; 2])> {
+        let (w, h) = self.render_state.read(cx).frame_size;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let scale = (f32::from(self.viewport_size.width) / w as f32)
+            .min(f32::from(self.viewport_size.height) / h as f32)
+            * self.zoom;
+        let (iw, ih) = (w as f32 * scale, h as f32 * scale);
+        let ox = f32::from(self.viewport_origin.x)
+            + (f32::from(self.viewport_size.width) - iw) / 2.0
+            + self.pan_x;
+        let oy = f32::from(self.viewport_origin.y)
+            + (f32::from(self.viewport_size.height) - ih) / 2.0
+            + self.pan_y;
+        Some((
+            [
+                (f32::from(position.x) - ox) as f64 / iw as f64,
+                (f32::from(position.y) - oy) as f64 / ih as f64,
+            ],
+            [iw as f64, ih as f64],
+        ))
+    }
+
     pub fn fit(&mut self, cx: &mut Context<Self>) {
         self.zoom = 1.0;
         self.pan_x = 0.0;
@@ -147,9 +220,8 @@ impl CanvasView {
         cx.notify();
     }
 
-
     pub fn actual_size(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let source = self.render_state.read(cx).source_size;
+        let source = self.render_state.read(cx).output_source_size();
         if source.0 == 0 || source.1 == 0 {
             return;
         }
@@ -226,10 +298,8 @@ impl CanvasView {
         eprintln!("[pixelmaster] compare start");
         let state = self.render_state.read(cx);
         let size = state.frame_size;
-        if size.0 > 0
-            && (state.source_frame.is_none() || state.source_frame_size != size)
-        {
-            let _ = self.bridge.request_source_frame(size.0, size.1);
+        if size.0 > 0 && (state.source_frame.is_none() || state.source_frame_size != size) {
+            let _ = self.bridge.request_source_frame(size.0, size.1, state.frame_crop);
         }
         cx.notify();
     }
@@ -246,8 +316,11 @@ impl CanvasView {
     /// Request a native-resolution tile of the visible region once the preview
     /// frame is being upscaled. Identity (compare) tiles use default params.
     fn poll_hires(&mut self, cx: &mut Context<Self>) {
+        if self.crop_tool.is_some() {
+            return;
+        }
         let state = self.render_state.read(cx);
-        let (frame_size, source_size) = (state.frame_size, state.source_size);
+        let (frame_size, source_size) = (state.frame_size, state.output_source_size());
         if std::env::var_os("PM_UI_TRACE").is_some() {
             eprintln!("[pixelmaster] poll_hires frame={frame_size:?} source={source_size:?}");
         }
@@ -310,7 +383,7 @@ impl CanvasView {
             return;
         }
         let params = if identity {
-            AdjustParams::default()
+            AdjustParams { crop: self.render_state.read(cx).frame_crop, apply_curve: 0.0, ..Default::default() }
         } else {
             self.editor.read(cx).params
         };
@@ -410,14 +483,12 @@ impl Render for CanvasView {
         if !self.poll_started {
             self.poll_started = true;
             let view = cx.entity();
-            cx.spawn(async move |view, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(150))
-                        .await;
-                    if view.update(cx, |v, cx| v.poll_hires(cx)).is_err() {
-                        break;
-                    }
+            cx.spawn(async move |view, cx| loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(150))
+                    .await;
+                if view.update(cx, |v, cx| v.poll_hires(cx)).is_err() {
+                    break;
                 }
             })
             .detach();
@@ -436,8 +507,10 @@ impl Render for CanvasView {
         let hires_rect = render_state.hires_rect;
         let hires_source = render_state.hires_source.clone();
         let hires_source_rect = render_state.hires_source_rect;
-        let source_size = render_state.source_size;
+        let source_size = render_state.output_source_size();
         let comparing = self.comparing;
+        let crop_settings = self.crop_tool.as_ref().map(|crop| crop.read(cx).settings());
+        let crop_guide = self.crop_guide;
         let mask_overlay = if !comparing && self.editor_overlay_enabled(cx) {
             self.editor.read(cx).mask_overlay.clone()
         } else {
@@ -547,6 +620,12 @@ impl Render for CanvasView {
                     if let Some(mask_overlay) = mask_overlay {
                         paint(mask_overlay, None);
                     }
+                    drop(paint);
+                    if let Some(crop) = crop_settings {
+                        super::crop_overlay::paint_crop(crop,
+                            pm_engine::crop::SourceSize { width: source_size.0, height: source_size.1 },
+                            gpui_kit::Bounds { origin, size: image_size }, crop_guide, window);
+                    }
                 },
             )
             .size_full()
@@ -563,6 +642,26 @@ impl Render for CanvasView {
             .bg(theme::rgb(theme::CANVAS_BG))
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
                 down_view.update(cx, |view, cx| {
+                    if let Some(crop) = view.crop_tool.clone() {
+                        if let Some((p, display)) = view.crop_point(event.position, cx) {
+                            if view.straighten_armed {
+                                view.straighten_start = Some(p);
+                            } else {
+                                let panel = crop.read(cx);
+                                if let Some(handle) = super::crop_overlay::hit_test(
+                                    panel.settings(),
+                                    panel.source(),
+                                    p,
+                                    display,
+                                    10.0,
+                                ) {
+                                    view.crop_drag = Some((panel.settings(), handle, p));
+                                }
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
                     view.last_pointer = Some(event.position);
                     cx.notify();
                 });
@@ -574,6 +673,24 @@ impl Render for CanvasView {
                         return;
                     }
                     view.update(cx, |view, cx| {
+                        if let (Some(crop), Some((start, handle, origin))) =
+                            (view.crop_tool.clone(), view.crop_drag)
+                        {
+                            if let Some((p, _)) = view.crop_point(event.position, cx) {
+                                let source = crop.read(cx).source();
+                                let delta = pm_engine::crop::source_delta_to_crop(
+                                    [p[0] - origin[0], p[1] - origin[1]],
+                                    source,
+                                    start.straighten,
+                                );
+                                crop.update(cx, |panel, cx| panel.drag(start, handle, delta, cx));
+                            }
+                            cx.notify();
+                            return;
+                        }
+                        if view.crop_tool.is_some() {
+                            return;
+                        }
                         if let Some(last) = view.last_pointer {
                             view.pan_x += f32::from(event.position.x) - f32::from(last.x);
                             view.pan_y += f32::from(event.position.y) - f32::from(last.y);
@@ -585,8 +702,17 @@ impl Render for CanvasView {
             })
             .on_mouse_up(MouseButton::Left, {
                 let view = view.clone();
-                move |_: &MouseUpEvent, _, cx| {
+                move |event: &MouseUpEvent, _, cx| {
                     view.update(cx, |view, cx| {
+                        if let (Some(crop), Some(a)) =
+                            (view.crop_tool.clone(), view.straighten_start.take())
+                        {
+                            if let Some((b, _)) = view.crop_point(event.position, cx) {
+                                crop.update(cx, |panel, cx| panel.straighten_line(a, b, cx));
+                            }
+                            view.straighten_armed = false;
+                        }
+                        view.crop_drag = None;
                         view.last_pointer = None;
                         cx.notify();
                     });
@@ -601,6 +727,15 @@ impl Render for CanvasView {
                     };
                     view.update(cx, |view, cx| view.zoom_at(amount, event.position, cx));
                 }
+            })
+            .on_mouse_up_out(MouseButton::Left, {
+                let view = view.clone();
+                move |_,_,cx| view.update(cx, |view,cx| {
+                    view.crop_drag=None;
+                    view.straighten_start=None;
+                    view.last_pointer=None;
+                    cx.notify();
+                })
             })
             .on_key_down({
                 let view = view.clone();

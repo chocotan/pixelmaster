@@ -861,7 +861,8 @@ impl ProductHalideEngine {
         self.ensure_local_hsl_sidecar(params)?;
         let snapshot = self.next_snapshot(&source)?;
         let sidecars = self.current_sidecars(&source, &snapshot)?;
-        let parameters = HalideParameterSnapshot::new(snapshot.params_revision, *params, sidecars)?;
+        let parameters = HalideParameterSnapshot::new(snapshot.params_revision, *params, sidecars)?
+            .with_crop_source(source.width, source.height)?;
         let started = std::time::Instant::now();
         let mapping = self
             .engine
@@ -876,7 +877,13 @@ impl ProductHalideEngine {
         })
     }
 
-    /// Adjusted render of a source-space region at native resolution (1:1).
+    pub fn output_size(&self, params: &AdjustParams) -> Result<(u32, u32)> {
+        let (width, height) = self.source_size().context("no source loaded")?;
+        Ok(params.crop.frame(crate::crop::SourceSize { width, height })
+            .map_err(anyhow::Error::msg)?.native_size())
+    }
+
+    /// Adjusted render of an output-space region at native resolution (1:1).
     /// Used for the zoomed canvas overlay; the rect must fit the preview envelope.
     pub fn render_region_rgba(
         &self,
@@ -902,12 +909,15 @@ impl ProductHalideEngine {
             .context("no Halide source loaded")?;
         let extent = RenderExtent::preview(out_w, out_h)
             .context("requested region extent exceeds product envelope")?;
+        let (canvas_w, canvas_h) = params.crop
+            .frame(crate::crop::SourceSize { width: source.width, height: source.height })
+            .map_err(anyhow::Error::msg)?.native_size();
         let region = RenderRegion::export_tile(
             extent,
             origin_x,
             origin_y,
-            source.width,
-            source.height,
+            canvas_w,
+            canvas_h,
             0,
         )
         .context("requested region outside source canvas")?;
@@ -916,7 +926,8 @@ impl ProductHalideEngine {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed);
         let snapshot = self.snapshot_template(&source, params_revision, generation)?;
         let sidecars = self.current_sidecars(&source, &snapshot)?;
-        let parameters = HalideParameterSnapshot::new(params_revision, *params, sidecars)?;
+        let parameters = HalideParameterSnapshot::new(params_revision, *params, sidecars)?
+            .with_crop_source(source.width, source.height)?;
         let started = std::time::Instant::now();
         let mapping = self
             .engine
@@ -964,9 +975,10 @@ impl ProductHalideEngine {
             .expect("product halide source lock")
             .clone()
             .context("no Halide source loaded")?;
-        let (tile_w, tile_h) = choose_export_tile_size(source.width, source.height, tile_edge)?;
-        let canvas_w = source.width;
-        let canvas_h = source.height;
+        let (canvas_w, canvas_h) = params.crop
+            .frame(crate::crop::SourceSize { width: source.width, height: source.height })
+            .map_err(anyhow::Error::msg)?.native_size();
+        let (tile_w, tile_h) = choose_export_tile_size(canvas_w, canvas_h, tile_edge)?;
         let byte_len = usize::try_from(u64::from(canvas_w) * u64::from(canvas_h) * 4)
             .context("export RGBA byte length overflow")?;
         let mut rgba = vec![0u8; byte_len];
@@ -979,7 +991,8 @@ impl ProductHalideEngine {
         self.ensure_local_hsl_sidecar(params)?;
         let base_snapshot = self.snapshot_template(&source, params_revision, 0)?;
         let sidecars = self.current_sidecars(&source, &base_snapshot)?;
-        let parameters = HalideParameterSnapshot::new(params_revision, *params, sidecars)?;
+        let parameters = HalideParameterSnapshot::new(params_revision, *params, sidecars)?
+            .with_crop_source(source.width, source.height)?;
 
         let started = std::time::Instant::now();
         let mut origin_y = 0u32;

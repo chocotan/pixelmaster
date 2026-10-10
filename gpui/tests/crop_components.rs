@@ -3,6 +3,8 @@
 mod crop;
 #[path = "../src/panels/crop_overlay.rs"]
 mod crop_overlay;
+#[path = "../src/panels/crop_guides.rs"]
+mod crop_guides;
 #[path = "../src/theme.rs"]
 mod theme;
 

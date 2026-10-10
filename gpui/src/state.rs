@@ -22,6 +22,8 @@ pub enum AppMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InspectorTab {
     Adjust,
+    Crop,
+    History,
     Curve,
     Hsl,
     Portrait,
@@ -238,6 +240,8 @@ impl Default for EditorState {
 }
 
 pub struct RenderState {
+    pub frame_crop: pm_engine::crop::CropSettings,
+    pub source_frame_crop: pm_engine::crop::CropSettings,
     pub frame: Option<Arc<RenderImage>>,
     pub source_frame: Option<Arc<RenderImage>>,
     pub frame_size: (u32, u32),
@@ -259,6 +263,8 @@ pub struct RenderState {
 impl Default for RenderState {
     fn default() -> Self {
         Self {
+            frame_crop: Default::default(),
+            source_frame_crop: Default::default(),
             frame: None,
             source_frame: None,
             frame_size: (0, 0),
@@ -276,6 +282,18 @@ impl Default for RenderState {
             frame_at: None,
             person_previews: [None, None, None, None],
         }
+    }
+}
+
+impl RenderState {
+    pub fn output_source_size(&self) -> (u32, u32) {
+        self.frame_crop
+            .frame(pm_engine::crop::SourceSize {
+                width: self.source_size.0,
+                height: self.source_size.1,
+            })
+            .map(|frame| frame.native_size())
+            .unwrap_or(self.source_size)
     }
 }
 

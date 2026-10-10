@@ -56,12 +56,17 @@ public:
 
     Expr global_x = cast<float>(tile_origin_x + x) + 0.5f;
     Expr global_y = cast<float>(tile_origin_y + y) + 0.5f;
-    Expr base_x =
-        global_x * cast<float>(source_full_width) / cast<float>(canvas_width) -
-        0.5f;
-    Expr base_y = global_y * cast<float>(source_full_height) /
-                      cast<float>(canvas_height) -
-                  0.5f;
+    // LightCraft source-relative crop/rotation convention (MIT, b70ae174).
+    // All masks, repairs and AI warp continue sampling the same source coordinates.
+    Expr u = global_x / cast<float>(canvas_width);
+    Expr v = global_y / cast<float>(canvas_height);
+    Expr cropped = p(1770) > 0.5f;
+    Expr crop_x = p(1771)*u + p(1772)*v + p(1773);
+    Expr crop_y = p(1774)*u + p(1775)*v + p(1776);
+    Expr base_x = select(cropped, crop_x,
+        global_x*cast<float>(source_full_width)/cast<float>(canvas_width)) - 0.5f;
+    Expr base_y = select(cropped, crop_y,
+        global_y*cast<float>(source_full_height)/cast<float>(canvas_height)) - 0.5f;
     Expr warp_x = (base_x + 0.5f) * cast<float>(warp.dim(0).extent()) /
                       cast<float>(source_full_width) -
                   0.5f;

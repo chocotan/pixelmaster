@@ -34,6 +34,7 @@ pub enum HistoryAction {
     Undo,
     Redo,
     Jump(usize),
+    Clear,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -152,6 +153,16 @@ impl PhotoHistory {
     }
 
     pub fn apply(&mut self, action: HistoryAction) -> Option<EditorSnapshot> {
+        if matches!(action, HistoryAction::Clear) {
+            let current = self.steps.get(self.cursor)?.snapshot.clone();
+            self.steps = vec![HistoryStep {
+                label: "清空历史".into(),
+                snapshot: current.clone(),
+            }];
+            self.cursor = 0;
+            self.end_gesture();
+            return Some(current);
+        }
         self.end_gesture();
         let index = match action {
             HistoryAction::Undo if self.can_undo() => self.cursor - 1,

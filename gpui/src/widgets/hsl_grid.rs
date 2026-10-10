@@ -25,12 +25,22 @@ impl HslGrid {
         bridge: Arc<RenderBridge>,
     ) -> Self {
         let rows = std::array::from_fn(|component| {
-            (0..8).map(|sector| {
-                cx.new(|cx| ResetSlider::new(
-                    cx, project.clone(), editor.clone(), bridge.clone(),
-                    ParamField::Hsl { sector, component: component as u8 },
-                ))
-            }).collect()
+            (0..8)
+                .map(|sector| {
+                    cx.new(|cx| {
+                        ResetSlider::new(
+                            cx,
+                            project.clone(),
+                            editor.clone(),
+                            bridge.clone(),
+                            ParamField::Hsl {
+                                sector,
+                                component: component as u8,
+                            },
+                        )
+                    })
+                })
+                .collect()
         });
         Self { component: 0, rows }
     }
@@ -45,28 +55,46 @@ impl Render for HslGrid {
             .gap_2()
             .child(
                 div().flex().gap_1().children(
-                    ["色相", "饱和度", "明亮度"].into_iter().enumerate().map(|(index, label)| {
-                        let view = view.clone();
-                        div()
-                            .id(("hsl-component", index))
-                            .flex_1()
-                            .h(px(28.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_sm()
-                            .text_color(theme::rgb(if self.component == index { theme::ON_ACCENT } else { theme::TEXT_SECONDARY }))
-                            .bg(theme::rgb(if self.component == index { theme::ACCENT } else { theme::RAISED_BG }))
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| view.update(cx, |grid, cx| {
-                                grid.component = index;
-                                cx.notify();
-                            }))
-                            .child(label)
-                    }),
+                    ["色相", "饱和度", "明亮度"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, label)| {
+                            let view = view.clone();
+                            div()
+                                .id(("hsl-component", index))
+                                .flex_1()
+                                .h(px(28.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_sm()
+                                .text_color(theme::rgb(if self.component == index {
+                                    theme::ON_ACCENT
+                                } else {
+                                    theme::TEXT_SECONDARY
+                                }))
+                                .bg(theme::rgb(if self.component == index {
+                                    theme::ACCENT
+                                } else {
+                                    theme::RAISED_BG
+                                }))
+                                .cursor_pointer()
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, |grid, cx| {
+                                        grid.component = index;
+                                        cx.notify();
+                                    })
+                                })
+                                .child(label)
+                        }),
                 ),
             )
-            .child(div().flex().flex_col().children(self.rows[self.component].iter().cloned()))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(self.rows[self.component].iter().cloned()),
+            )
     }
 }
 
@@ -87,7 +115,14 @@ mod tests {
                     assert_eq!(field.get(&params), value);
                     for row in 0..8 {
                         for channel in 0..3 {
-                            assert_eq!(params.hsl[row][channel], if row == sector as usize && channel == component as usize { value } else { 0.0 });
+                            assert_eq!(
+                                params.hsl[row][channel],
+                                if row == sector as usize && channel == component as usize {
+                                    value
+                                } else {
+                                    0.0
+                                }
+                            );
                         }
                     }
                 }

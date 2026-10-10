@@ -1,5 +1,9 @@
 pub mod adjustment;
 pub mod canvas;
+pub mod crop;
+pub mod crop_overlay;
+pub mod crop_guides;
+pub mod history;
 pub mod export;
 pub mod filmstrip;
 pub mod gallery;

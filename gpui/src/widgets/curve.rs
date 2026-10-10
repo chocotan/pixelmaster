@@ -72,13 +72,22 @@ fn remove_curve_point(points: &mut Vec<(f32, f32)>, index: usize) -> bool {
     true
 }
 
-fn hit_curve_point(points: &[(f32, f32)], bounds: Bounds<gpui_kit::Pixels>, position: gpui_kit::Point<gpui_kit::Pixels>) -> Option<usize> {
-    points.iter().enumerate().filter_map(|(index, &(x, y))| {
-        let dx = f32::from(bounds.origin.x + bounds.size.width * x - position.x);
-        let dy = f32::from(bounds.origin.y + bounds.size.height * (1.0 - y) - position.y);
-        let distance = dx * dx + dy * dy;
-        (distance <= 100.0).then_some((index, distance))
-    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(index, _)| index)
+fn hit_curve_point(
+    points: &[(f32, f32)],
+    bounds: Bounds<gpui_kit::Pixels>,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+) -> Option<usize> {
+    points
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(x, y))| {
+            let dx = f32::from(bounds.origin.x + bounds.size.width * x - position.x);
+            let dy = f32::from(bounds.origin.y + bounds.size.height * (1.0 - y) - position.y);
+            let distance = dx * dx + dy * dy;
+            (distance <= 100.0).then_some((index, distance))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(index, _)| index)
 }
 
 pub struct CurveEditor {
@@ -130,6 +139,7 @@ impl CurveEditor {
     }
 
     fn begin_drag(&mut self, position: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut Context<Self>) {
+        self.project.update(cx, |project,_| project.begin_history_gesture());
         if let Some(index) = hit_curve_point(&self.points(cx), self.bounds, position) {
             self.dragging = Some(index);
             cx.notify();
@@ -190,7 +200,11 @@ impl CurveEditor {
             } else {
                 let lower = points[index - 1].0 + 0.005;
                 let upper = points[index + 1].0 - 0.005;
-                if lower <= upper { x.clamp(lower, upper) } else { points[index].0 }
+                if lower <= upper {
+                    x.clamp(lower, upper)
+                } else {
+                    points[index].0
+                }
             };
             points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
             cx.notify();
@@ -292,7 +306,9 @@ impl CurveEditor {
                 cx.notify();
             });
         }
-        let _ = self.bridge.submit_render(self.editor.read(cx).params, 1536, 1024);
+        let _ = self
+            .bridge
+            .submit_render(self.editor.read(cx).params, 1536, 1024);
         self.project.update(cx, |state, cx| {
             if let Some(index) = state.current {
                 state.sync_from_editor(index, &self.editor.read(cx));
@@ -450,10 +466,16 @@ impl Render for CurveEditor {
                         }
                     })
                     .on_mouse_up(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
-                        up_view.update(cx, |curve, _| curve.dragging = None)
+                        up_view.update(cx, |curve, cx| {
+                            curve.dragging = None;
+                            curve.project.update(cx, |project,_| project.end_history_gesture());
+                        })
                     })
                     .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                        up_out_view.update(cx, |curve, _| curve.dragging = None)
+                        up_out_view.update(cx, |curve, cx| {
+                            curve.dragging = None;
+                            curve.project.update(cx, |project,_| project.end_history_gesture());
+                        })
                     }),
             )
     }
@@ -465,10 +487,27 @@ mod tests {
 
     #[test]
     fn visible_curve_handles_have_a_pixel_sized_hit_target() {
-        let bounds = gpui_kit::Bounds::new(gpui_kit::point(gpui_kit::px(100.0), gpui_kit::px(200.0)), gpui_kit::size(gpui_kit::px(280.0), gpui_kit::px(220.0)));
+        let bounds = gpui_kit::Bounds::new(
+            gpui_kit::point(gpui_kit::px(100.0), gpui_kit::px(200.0)),
+            gpui_kit::size(gpui_kit::px(280.0), gpui_kit::px(220.0)),
+        );
         let points = [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)];
-        assert_eq!(hit_curve_point(&points, bounds, gpui_kit::point(gpui_kit::px(246.0), gpui_kit::px(313.0))), Some(1));
-        assert_eq!(hit_curve_point(&points, bounds, gpui_kit::point(gpui_kit::px(260.0), gpui_kit::px(310.0))), None);
+        assert_eq!(
+            hit_curve_point(
+                &points,
+                bounds,
+                gpui_kit::point(gpui_kit::px(246.0), gpui_kit::px(313.0))
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            hit_curve_point(
+                &points,
+                bounds,
+                gpui_kit::point(gpui_kit::px(260.0), gpui_kit::px(310.0))
+            ),
+            None
+        );
     }
     #[test]
     fn interior_curve_point_can_be_deleted_but_endpoints_cannot() {

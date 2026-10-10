@@ -129,6 +129,7 @@ impl GalleryPanel {
         let params = photo.params;
         let curves = photo.curves.clone();
         let local_curves = photo.local_curves.clone();
+        let snapshot = photo.editor_snapshot();
         self.project.update(cx, |state, cx| {
             state.current = Some(current);
             state.source_path = Some(source.clone());
@@ -136,9 +137,7 @@ impl GalleryPanel {
             cx.notify();
         });
         self.editor.update(cx, |state, cx| {
-            state.params = params;
-            state.curves = curves.clone();
-            state.local_curves = local_curves.clone();
+            state.restore_snapshot(&snapshot);
             cx.notify();
         });
         let _ = self.bridge.load_source(source);
@@ -196,6 +195,7 @@ impl GalleryPanel {
         let params = photo.params;
         let curves = photo.curves.clone();
         let local_curves = photo.local_curves.clone();
+        let snapshot = photo.editor_snapshot();
         if let Err(error) = loaded.save() {
             eprintln!("[pixelmaster] imported project save failed: {error}");
             self.error = Some(format!("工程保存失败：{error:#}"));
@@ -211,9 +211,7 @@ impl GalleryPanel {
             cx.notify();
         });
         self.editor.update(cx, |state, cx| {
-            state.params = params;
-            state.curves = curves.clone();
-            state.local_curves = local_curves.clone();
+            state.restore_snapshot(&snapshot);
             state.set_mode(crate::state::AppMode::Develop);
             cx.notify();
         });

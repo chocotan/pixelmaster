@@ -16,8 +16,11 @@ pub struct AdjustmentPanel {
     curve: Entity<CurveEditor>,
     hsl: Entity<HslGrid>,
     tone_rows: Vec<Entity<ResetSlider>>,
+    color_rows: Vec<Entity<ResetSlider>>,
+    effect_rows: Vec<Entity<ResetSlider>>,
+    detail_rows: Vec<Entity<ResetSlider>>,
     calibration_rows: Vec<Entity<ResetSlider>>,
-    open: [bool; 4],
+    open: [bool; 7],
 }
 
 impl AdjustmentPanel {
@@ -42,8 +45,6 @@ impl AdjustmentPanel {
                 .collect()
         };
         let tone_rows = rows(&[
-            ParamField::Kelvin,
-            ParamField::Tint,
             ParamField::Exposure,
             ParamField::Contrast,
             ParamField::Brightness,
@@ -51,11 +52,28 @@ impl AdjustmentPanel {
             ParamField::Shadows,
             ParamField::Whites,
             ParamField::Blacks,
+        ]);
+        let color_rows = rows(&[
+            ParamField::Kelvin,
+            ParamField::Tint,
+            ParamField::Vibrance,
+            ParamField::Saturation,
+        ]);
+        let effect_rows = rows(&[
             ParamField::Texture,
             ParamField::Clarity,
             ParamField::Dehaze,
-            ParamField::Vibrance,
-            ParamField::Saturation,
+            ParamField::Vignette,
+            ParamField::VignetteMid,
+            ParamField::GrainAmount,
+            ParamField::GrainSize,
+        ]);
+        let detail_rows = rows(&[
+            ParamField::Sharpen,
+            ParamField::SharpenRadius,
+            ParamField::SharpenDetail,
+            ParamField::NoiseReduction,
+            ParamField::ColorNoise,
         ]);
         let calibration_rows = rows(&[
             ParamField::CalibRh,
@@ -69,8 +87,11 @@ impl AdjustmentPanel {
             curve,
             hsl,
             tone_rows,
+            color_rows,
+            effect_rows,
+            detail_rows,
             calibration_rows,
-            open: [true, false, false, false],
+            open: [true, true, false, false, false, false, false],
         }
     }
 }
@@ -80,29 +101,19 @@ impl Render for AdjustmentPanel {
         let tone = div()
             .flex()
             .flex_col()
-            .children(self.tone_rows.iter().cloned().enumerate().map(|(i, row)| {
-                div()
-                    .children(
-                        match i {
-                            0 => Some("白平衡"),
-                            2 => Some("色调"),
-                            9 => Some("偏好"),
-                            _ => None,
-                        }
-                        .map(|label| {
-                            div()
-                                .mt_2()
-                                .mb_1()
-                                .text_size(px(11.0))
-                                .text_color(theme::rgb(theme::TEXT_DISABLED))
-                                .child(label)
-                        }),
-                    )
-                    .child(row)
-            }))
+            .children(self.tone_rows.iter().cloned())
             .into_any_element();
         let groups = [
-            ("basic-section", "基本", tone),
+            ("basic-section", "光影", tone),
+            (
+                "color-section",
+                "颜色",
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(self.color_rows.iter().cloned())
+                    .into_any_element(),
+            ),
             (
                 "curve-section",
                 "色调曲线",
@@ -112,6 +123,24 @@ impl Render for AdjustmentPanel {
                 "hsl-section",
                 "颜色混合器",
                 self.hsl.clone().into_any_element(),
+            ),
+            (
+                "effects-section",
+                "效果",
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(self.effect_rows.iter().cloned())
+                    .into_any_element(),
+            ),
+            (
+                "detail-section",
+                "细节",
+                div()
+                    .flex()
+                    .flex_col()
+                    .children(self.detail_rows.iter().cloned())
+                    .into_any_element(),
             ),
             (
                 "calibration-section",

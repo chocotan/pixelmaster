@@ -15,8 +15,12 @@ use gpui_kit::{
     *,
 };
 use panels::{
-    adjustment::AdjustmentPanel, canvas::CanvasView, export::ExportPanel,
-    filmstrip::FilmstripPanel, gallery::GalleryPanel, local_tone::{LocalTonePanel, SEMANTICS},
+    adjustment::AdjustmentPanel,
+    canvas::CanvasView,
+    export::ExportPanel,
+    filmstrip::FilmstripPanel,
+    gallery::GalleryPanel,
+    local_tone::{LocalTonePanel, SEMANTICS},
     portrait::PortraitPanel,
 };
 use state::{
@@ -33,6 +37,8 @@ struct PixelMaster {
     canvas: Entity<CanvasView>,
     histogram: Entity<HistogramView>,
     adjustment: Entity<AdjustmentPanel>,
+    crop: Entity<panels::crop::CropPanel>,
+    history: Entity<panels::history::HistoryPanel>,
     portrait: Entity<PortraitPanel>,
     local_tone: Entity<LocalTonePanel>,
     gallery: Entity<GalleryPanel>,
@@ -70,6 +76,64 @@ impl PixelMaster {
                 bridge.clone(),
             )
         });
+        let crop = cx.new(|cx| {
+            panels::crop::CropPanel::new(
+                pm_engine::crop::SourceSize {
+                    width: 1,
+                    height: 1,
+                },
+                pm_engine::crop::CropSettings::default(),
+                cx,
+            )
+            .expect("identity crop is valid")
+        });
+        let crop_events = cx.subscribe(&crop, |view, _, event: &panels::crop::CropEvent, cx| {
+            use panels::crop::CropEvent;
+            let (settings, commit, exit) = match event {
+                CropEvent::Guide(guide, orient) => {
+                    view.canvas
+                        .update(cx, |v, cx| v.set_crop_guide(*guide, *orient, cx));
+                    return;
+                }
+                CropEvent::Preview(crop) | CropEvent::FinishPreview(crop) => (*crop, false, false),
+                CropEvent::Apply(crop) => (*crop, true, true),
+                CropEvent::Cancel(crop) => (*crop, false, true),
+                CropEvent::StraightenTool => {
+                    view.canvas.update(cx, |v, cx| v.start_straighten(cx));
+                    return;
+                }
+            };
+            view.entities.editor.update(cx, |editor, cx| {
+                editor.params.crop = settings;
+                if exit {
+                    editor.inspector_tab = InspectorTab::Adjust;
+                }
+                cx.notify();
+            });
+            if commit {
+                let editor = view.entities.editor.clone();
+                view.entities.project.update(cx, |project, cx| {
+                    if let Some(index) = project.current {
+                        project.sync_from_editor_named(index, editor.read(cx), Some("裁剪与旋转"));
+                    }
+                    cx.notify();
+                });
+            }
+            if exit {
+                view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
+                let _ = view
+                    .bridge
+                    .submit_render(view.entities.editor.read(cx).params, 4096, 4096);
+            }
+            cx.notify();
+        });
+        let history = cx.new(|cx| panels::history::HistoryPanel::new(cx, entities.project.clone()));
+        let history_events = cx.subscribe(
+            &history,
+            |view, _, action: &project::history::HistoryAction, cx| {
+                view.apply_history(*action, cx);
+            },
+        );
         let portrait = cx.new(|cx| {
             PortraitPanel::new(
                 cx,
@@ -120,6 +184,39 @@ impl PixelMaster {
                     return;
                 }
                 let editing = editor.read(cx).editing();
+                if editing && editor.read(cx).inspector_tab == InspectorTab::Crop {
+                    match event.keystroke.key.as_str() {
+                        "enter" => {
+                            view.crop.update(cx, |panel, cx| panel.apply(cx));
+                            return;
+                        }
+                        "escape" => {
+                            view.crop.update(cx, |panel, cx| panel.cancel(cx));
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if editing && event.keystroke.modifiers.control {
+                    match event.keystroke.key.as_str() {
+                        "z" => {
+                            view.apply_history(
+                                if event.keystroke.modifiers.shift {
+                                    project::history::HistoryAction::Redo
+                                } else {
+                                    project::history::HistoryAction::Undo
+                                },
+                                cx,
+                            );
+                            return;
+                        }
+                        "y" => {
+                            view.apply_history(project::history::HistoryAction::Redo, cx);
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 match event.keystroke.key.as_str() {
                     // Panel and compare shortcuts belong to the editing workspaces only.
                     "f6" if editing => {
@@ -160,6 +257,8 @@ impl PixelMaster {
             }
         });
         let subscriptions = vec![
+            crop_events,
+            history_events,
             cx.observe(&entities.render, |_, _, cx| cx.notify()),
             cx.observe(&entities.editor, |_, _, cx| cx.notify()),
             cx.observe(&entities.project, |_, _, cx| cx.notify()),
@@ -173,6 +272,8 @@ impl PixelMaster {
             canvas,
             histogram,
             adjustment,
+            crop,
+            history,
             portrait,
             local_tone,
             gallery,
@@ -188,6 +289,7 @@ impl PixelMaster {
     }
 
     fn switch_mode(&mut self, mode: AppMode, cx: &mut Context<Self>) {
+        self.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
         if mode != AppMode::AiRetouch {
             self.mask_panel_open = false;
         }
@@ -631,6 +733,141 @@ impl PixelMaster {
         self.side_panel("editor-left-panel", content, Some(footer))
     }
 
+    fn apply_history(&mut self, action: project::history::HistoryAction, cx: &mut Context<Self>) {
+        let editor = self.entities.editor.clone();
+        let snapshot = self.entities.project.update(cx, |project, cx| {
+            let result = editor.update(cx, |editor, cx| {
+                let result = project.apply_history(editor, action);
+                cx.notify();
+                result
+            });
+            cx.notify();
+            result
+        });
+        if let Some(snapshot) = snapshot {
+            self.entities.editor.update(cx, |editor, cx| {
+                if editor.inspector_tab == InspectorTab::Crop {
+                    editor.inspector_tab = InspectorTab::History;
+                }
+                cx.notify();
+            });
+            self.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
+            if let Err(error) = self.bridge.restore_editor(
+                snapshot.params,
+                &snapshot.curves,
+                &snapshot.local_curves,
+            ) {
+                eprintln!("[pixelmaster] history render failed: {error}");
+            }
+        }
+    }
+
+    fn open_crop(&mut self, cx: &mut Context<Self>) {
+        let (width, height) = self.entities.render.read(cx).source_size;
+        if width == 0 || height == 0 {
+            return;
+        }
+        let settings = self.entities.editor.read(cx).params.crop;
+        if let Err(error) = self.crop.update(cx, |panel, cx| {
+            panel.begin(pm_engine::crop::SourceSize { width, height }, settings, cx)
+        }) {
+            eprintln!("[pixelmaster] crop: {error}");
+            return;
+        }
+        self.entities.editor.update(cx, |editor, cx| {
+            editor.set_tool(AppMode::Develop, Some(InspectorTab::Crop));
+            cx.notify();
+        });
+        let crop = self.crop.clone();
+        self.canvas.update(cx, |v, cx| {
+            v.fit(cx);
+            v.set_crop_tool(Some(crop), cx);
+        });
+        let mut params = self.entities.editor.read(cx).params;
+        params.crop = pm_engine::crop::CropSettings::default();
+        let _ = self.bridge.submit_render(params, 4096, 4096);
+    }
+
+    fn tool_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mode = self.entities.editor.read(cx).mode;
+        let tab = self.entities.editor.read(cx).inspector_tab;
+        div()
+            .id("editor-tool-strip")
+            .w(px(44.0))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt_3()
+            .gap_3()
+            .bg(rgb(theme::PANEL_BG))
+            .border_l_1()
+            .border_color(rgb(theme::HAIRLINE))
+            .children(
+                [
+                    (
+                        "tool-develop",
+                        IconName::Settings2,
+                        "编辑",
+                        AppMode::Develop,
+                        InspectorTab::Adjust,
+                    ),
+                    (
+                        "tool-crop",
+                        IconName::Frame,
+                        "裁剪与旋转",
+                        AppMode::Develop,
+                        InspectorTab::Crop,
+                    ),
+                    (
+                        "tool-local",
+                        IconName::Eye,
+                        "蒙版",
+                        AppMode::AiRetouch,
+                        InspectorTab::LocalTone,
+                    ),
+                    (
+                        "tool-portrait",
+                        IconName::User,
+                        "AI 人像",
+                        AppMode::AiRetouch,
+                        InspectorTab::Portrait,
+                    ),
+                    (
+                        "tool-history",
+                        IconName::Undo,
+                        "历史记录",
+                        AppMode::Develop,
+                        InspectorTab::History,
+                    ),
+                ]
+                .into_iter()
+                .map(|(id, icon, label, target_mode, target_tab)| {
+                    icon_button(id, icon, label)
+                        .bg(rgb(if mode == target_mode && tab == target_tab {
+                            theme::RAISED_BORDER
+                        } else {
+                            theme::PANEL_BG
+                        }))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.editor_panels[1] = true;
+                            if target_tab == InspectorTab::Crop {
+                                view.open_crop(cx);
+                                return;
+                            }
+                            view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
+                            view.entities.editor.update(cx, |editor, cx| {
+                                editor.set_tool(target_mode, Some(target_tab));
+                                cx.notify();
+                            });
+                            view.mask_panel_open = target_tab == InspectorTab::LocalTone;
+                            cx.notify();
+                        }))
+                }),
+            )
+    }
+
     fn inspector(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = self.entities.editor.read(cx);
         let mode = editor.mode;
@@ -651,6 +888,10 @@ impl PixelMaster {
                     _ => "尚未打开照片",
                 })
                 .into_any_element()
+        } else if tab == InspectorTab::Crop {
+            self.crop.clone().into_any_element()
+        } else if tab == InspectorTab::History {
+            self.history.clone().into_any_element()
         } else if mode == AppMode::Develop {
             self.adjustment.clone().into_any_element()
         } else if local {
@@ -688,65 +929,6 @@ impl PixelMaster {
                     .pb_2()
                     .flex_shrink_0()
                     .child(self.histogram.clone()),
-            )
-            .child(
-                div()
-                    .h(px(43.0))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_4()
-                    .border_y_1()
-                    .border_color(rgb(theme::HAIRLINE))
-                    .children(
-                        [
-                            (
-                                "tool-develop",
-                                IconName::Settings2,
-                                "全局调整",
-                                AppMode::Develop,
-                                InspectorTab::Adjust,
-                            ),
-                            (
-                                "tool-portrait",
-                                IconName::User,
-                                "人像精修",
-                                AppMode::AiRetouch,
-                                InspectorTab::Portrait,
-                            ),
-                            (
-                                "tool-local",
-                                IconName::Eye,
-                                "局部蒙版",
-                                AppMode::AiRetouch,
-                                InspectorTab::LocalTone,
-                            ),
-                        ]
-                        .into_iter()
-                        .map(
-                            |(id, icon, label, target_mode, target_tab)| {
-                                let active = mode == target_mode
-                                    && (target_mode == AppMode::Develop || tab == target_tab);
-                                icon_button(id, icon, label)
-                                    .bg(rgb(if active {
-                                        theme::RAISED_BORDER
-                                    } else {
-                                        theme::PANEL_BG
-                                    }))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.entities.editor.update(cx, |s, cx| {
-                                            s.set_tool(target_mode, Some(target_tab));
-                                            cx.notify();
-                                        });
-                                        if target_tab == InspectorTab::LocalTone {
-                                            view.mask_panel_open = true;
-                                        }
-                                        cx.notify();
-                                    }))
-                            },
-                        ),
-                    ),
             )
             .child(div().flex_1().min_h_0().overflow_hidden().child(body))
             .child(
@@ -1080,38 +1262,61 @@ impl PixelMaster {
             close_local.update(cx, |panel, cx| panel.set_hover_target(None, cx));
             cx.notify();
         });
-        let rows = created.into_iter().enumerate().map(|(index, (mask, semantic))| {
-            let click_local = local.clone();
-            let hover_local = local.clone();
-            let leave_local = local.clone();
-            let active = selected_mask == mask && selected_semantic == semantic;
-            let scope = if mask == 0 { "所有人".to_string() } else if mask == 1 { "背景".to_string() } else { format!("人物 {}", mask - 1) };
-            let label = format!("{} · {}", scope, SEMANTICS[semantic]);
-            Button::new(("floating-created-mask", index))
-                .ghost()
-                .w_full()
-                .h(px(34.0))
-                .justify_start()
-                .px_2()
-                .bg(rgb(if active { theme::RAISED_BORDER } else { theme::PANEL_BG }))
-                .text_color(rgb(if active { theme::TEXT_PRIMARY } else { theme::TEXT_SECONDARY }))
-                .label(label)
-                .on_click(move |_, _, cx| {
-                    click_local.update(cx, |panel, cx| panel.select_mask(mask, semantic, cx));
-                })
-                .on_hover(move |hovered, _, cx| {
-                    if *hovered {
-                        hover_local.update(cx, |panel, cx| panel.set_hover_target(Some((mask, semantic)), cx));
+        let rows = created
+            .into_iter()
+            .enumerate()
+            .map(|(index, (mask, semantic))| {
+                let click_local = local.clone();
+                let hover_local = local.clone();
+                let leave_local = local.clone();
+                let active = selected_mask == mask && selected_semantic == semantic;
+                let scope = if mask == 0 {
+                    "所有人".to_string()
+                } else if mask == 1 {
+                    "背景".to_string()
+                } else {
+                    format!("人物 {}", mask - 1)
+                };
+                let label = format!("{} · {}", scope, SEMANTICS[semantic]);
+                Button::new(("floating-created-mask", index))
+                    .ghost()
+                    .w_full()
+                    .h(px(34.0))
+                    .justify_start()
+                    .px_2()
+                    .bg(rgb(if active {
+                        theme::RAISED_BORDER
                     } else {
-                        leave_local.update(cx, |panel, cx| panel.set_hover_target(None, cx));
-                    }
-                })
-        });
+                        theme::PANEL_BG
+                    }))
+                    .text_color(rgb(if active {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_SECONDARY
+                    }))
+                    .label(label)
+                    .on_click(move |_, _, cx| {
+                        click_local.update(cx, |panel, cx| panel.select_mask(mask, semantic, cx));
+                    })
+                    .on_hover(move |hovered, _, cx| {
+                        if *hovered {
+                            hover_local.update(cx, |panel, cx| {
+                                panel.set_hover_target(Some((mask, semantic)), cx)
+                            });
+                        } else {
+                            leave_local.update(cx, |panel, cx| panel.set_hover_target(None, cx));
+                        }
+                    })
+            });
         div()
             .id("masks-floating-panel")
             .absolute()
             .top(px(48.0))
-            .right(if self.editor_panels[1] { px(theme::RIGHT_W + 12.0) } else { px(12.0) })
+            .right(if self.editor_panels[1] {
+                px(theme::RIGHT_W + 12.0)
+            } else {
+                px(12.0)
+            })
             .w(px(300.0))
             .h(px(360.0))
             .flex()
@@ -1130,10 +1335,36 @@ impl PixelMaster {
                     .border_b_1()
                     .border_color(rgb(theme::HAIRLINE))
                     .child(div().flex_1().text_sm().child("蒙版"))
-                    .child(Button::new("masks-floating-close").ghost().small().label("×").tooltip("关闭蒙版面板").on_click(close)),
+                    .child(
+                        Button::new("masks-floating-close")
+                            .ghost()
+                            .small()
+                            .label("×")
+                            .tooltip("关闭蒙版面板")
+                            .on_click(close),
+                    ),
             )
-            .child(div().px_3().py_2().text_xs().text_color(rgb(theme::TEXT_SECONDARY)).child(if created_count == 0 { "还没有创建蒙版" } else { "已创建蒙版 · 悬停查看范围" }))
-            .child(div().id("masks-scroll").flex_1().min_h_0().overflow_y_scroll().px_2().children(rows))
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .text_xs()
+                    .text_color(rgb(theme::TEXT_SECONDARY))
+                    .child(if created_count == 0 {
+                        "还没有创建蒙版"
+                    } else {
+                        "已创建蒙版 · 悬停查看范围"
+                    }),
+            )
+            .child(
+                div()
+                    .id("masks-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .children(rows),
+            )
     }
 
     fn editor_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1182,7 +1413,8 @@ impl PixelMaster {
                             )
                             .child(self.image_toolbar(cx)),
                     )
-                    .children(self.editor_panels[1].then(|| self.inspector(cx))),
+                    .children(self.editor_panels[1].then(|| self.inspector(cx)))
+                    .child(self.tool_strip(cx)),
             )
             .child(self.filmstrip_bar(cx))
             .children(self.mask_panel_open.then(|| self.mask_floating_panel(cx)))
@@ -1310,6 +1542,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
+            theme::install_component_theme(cx);
             cx.spawn(async move |cx| {
                 cx.open_window(
                     WindowOptions {

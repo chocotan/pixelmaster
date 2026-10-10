@@ -3,7 +3,7 @@
 //! MIT; Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.
 //! See docs/third-party/lightcraft-LICENSE-MIT.txt.
 use super::crop::model::{CropHandle, CropSettings, SourceSize};
-use gpui_kit::{canvas, point, px, rgba, IntoElement, PathBuilder, Styled};
+use gpui_kit::{canvas, point, px, rgba, Bounds, IntoElement, PathBuilder, Pixels, Styled, Window};
 
 /// Source normalized handle positions. Handle identities refer to rect axes,
 /// independent of output quarter turns/flips, so pointer deltas have one meaning.
@@ -68,79 +68,102 @@ pub fn crop_overlay(settings: CropSettings, source: SourceSize) -> impl IntoElem
     canvas(
         move |bounds, _, _| bounds,
         move |_, bounds, window, _| {
-            let Ok(f) = settings.frame(source) else {
-                return;
-            };
-            let screen = |p: [f64; 2]| {
-                let q = f.output_to_source(p);
-                point(
-                    bounds.origin.x + bounds.size.width * (q[0] / source.width as f64) as f32,
-                    bounds.origin.y + bounds.size.height * (q[1] / source.height as f64) as f32,
-                )
-            };
-            let corners = handles(settings, source).unwrap_or_default();
-            let quad: Vec<_> = corners
-                .iter()
-                .step_by(2)
-                .map(|(_, p)| {
-                    point(
-                        bounds.origin.x + bounds.size.width * p[0] as f32,
-                        bounds.origin.y + bounds.size.height * p[1] as f32,
-                    )
-                })
-                .collect();
-            if quad.len() == 4 {
-                let outer = [
-                    bounds.origin,
-                    point(bounds.right(), bounds.top()),
-                    point(bounds.right(), bounds.bottom()),
-                    point(bounds.left(), bounds.bottom()),
-                ];
-                for i in 0..4 {
-                    let j = (i + 1) % 4;
-                    let mut mask = PathBuilder::fill();
-                    mask.move_to(outer[i]);
-                    mask.line_to(outer[j]);
-                    mask.line_to(quad[j]);
-                    mask.line_to(quad[i]);
-                    mask.close();
-                    if let Ok(path) = mask.build() {
-                        window.paint_path(path, rgba(0x00000088));
-                    }
-                }
-                let mut border = PathBuilder::stroke(px(1.5));
-                border.move_to(quad[0]);
-                for p in quad.iter().skip(1) {
-                    border.line_to(*p);
-                }
-                border.close();
-                if let Ok(path) = border.build() {
-                    window.paint_path(path, rgba(0xffffffff));
-                }
-            }
-            for t in [1.0 / 3.0, 2.0 / 3.0] {
-                for (a, b) in [([t, 0.0], [t, 1.0]), ([0.0, t], [1.0, t])] {
-                    let mut path = PathBuilder::stroke(px(1.0));
-                    path.move_to(screen(a));
-                    path.line_to(screen(b));
-                    if let Ok(path) = path.build() {
-                        window.paint_path(path, rgba(0xffffffaa));
-                    }
-                }
-            }
-            for (_, p) in corners {
-                let q = point(
-                    bounds.origin.x + bounds.size.width * p[0] as f32,
-                    bounds.origin.y + bounds.size.height * p[1] as f32,
-                );
-                let mut path = PathBuilder::stroke(px(3.0));
-                path.move_to(point(q.x - px(4.0), q.y));
-                path.line_to(point(q.x + px(4.0), q.y));
-                if let Ok(path) = path.build() {
-                    window.paint_path(path, rgba(0xffffffff));
-                }
-            }
+            paint_crop(
+                settings,
+                source,
+                bounds,
+                (super::crop_guides::CropGuide::Thirds, 0),
+                window,
+            )
         },
     )
     .size_full()
+}
+
+pub fn paint_crop(
+    settings: CropSettings,
+    source: SourceSize,
+    bounds: Bounds<Pixels>,
+    guide: (super::crop_guides::CropGuide, u8),
+    window: &mut Window,
+) {
+    let Ok(f) = settings.frame(source) else {
+        return;
+    };
+    let screen = |p: [f64; 2]| {
+        let q = f.output_to_source(p);
+        point(
+            bounds.origin.x + bounds.size.width * (q[0] / source.width as f64) as f32,
+            bounds.origin.y + bounds.size.height * (q[1] / source.height as f64) as f32,
+        )
+    };
+    let corners = handles(settings, source).unwrap_or_default();
+    let quad: Vec<_> = corners
+        .iter()
+        .step_by(2)
+        .map(|(_, p)| {
+            point(
+                bounds.origin.x + bounds.size.width * p[0] as f32,
+                bounds.origin.y + bounds.size.height * p[1] as f32,
+            )
+        })
+        .collect();
+    if quad.len() == 4 {
+        let outer = [
+            bounds.origin,
+            point(bounds.right(), bounds.top()),
+            point(bounds.right(), bounds.bottom()),
+            point(bounds.left(), bounds.bottom()),
+        ];
+        for i in 0..4 {
+            let j = (i + 1) % 4;
+            let mut mask = PathBuilder::fill();
+            mask.move_to(outer[i]);
+            mask.line_to(outer[j]);
+            mask.line_to(quad[j]);
+            mask.line_to(quad[i]);
+            mask.close();
+            if let Ok(path) = mask.build() {
+                window.paint_path(path, rgba(0x00000088));
+            }
+        }
+        let mut border = PathBuilder::stroke(px(1.5));
+        border.move_to(quad[0]);
+        for p in quad.iter().skip(1) {
+            border.line_to(*p);
+        }
+        border.close();
+        if let Ok(path) = border.build() {
+            window.paint_path(path, rgba(0xffffffff));
+        }
+    }
+    for points in super::crop_guides::paths(
+        guide.0,
+        guide.1,
+        f.native_width as f32,
+        f.native_height as f32,
+    ) {
+        if let Some(first) = points.first() {
+            let mut path = PathBuilder::stroke(px(1.0));
+            path.move_to(screen([first.0 as f64, first.1 as f64]));
+            for p in points.iter().skip(1) {
+                path.line_to(screen([p.0 as f64, p.1 as f64]));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, rgba(0xffffffaa));
+            }
+        }
+    }
+    for (_, p) in corners {
+        let q = point(
+            bounds.origin.x + bounds.size.width * p[0] as f32,
+            bounds.origin.y + bounds.size.height * p[1] as f32,
+        );
+        let mut path = PathBuilder::stroke(px(3.0));
+        path.move_to(point(q.x - px(4.0), q.y));
+        path.line_to(point(q.x + px(4.0), q.y));
+        if let Ok(path) = path.build() {
+            window.paint_path(path, rgba(0xffffffff));
+        }
+    }
 }

@@ -1,10 +1,9 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    div, img, px, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Window,
+    div, img, px, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, StatefulInteractiveElement, Styled, Window,
 };
-
 
 use crate::{
     bridge::RenderBridge,
@@ -18,8 +17,23 @@ use crate::{
 
 pub const MASKS: [&str; 6] = ["所有人", "背景", "人物 1", "人物 2", "人物 3", "人物 4"];
 pub const SEMANTICS: [&str; 17] = [
-    "整个人", "衣服", "全部皮肤", "面部皮肤", "身体皮肤", "头发", "眉毛", "眼睛",
-    "嘴唇", "牙齿", "口周", "背景", "面部", "颈部皮肤", "口腔", "眼白", "虹膜",
+    "整个人",
+    "衣服",
+    "全部皮肤",
+    "面部皮肤",
+    "身体皮肤",
+    "头发",
+    "眉毛",
+    "眼睛",
+    "嘴唇",
+    "牙齿",
+    "口周",
+    "背景",
+    "面部",
+    "颈部皮肤",
+    "口腔",
+    "眼白",
+    "虹膜",
 ];
 const LOCAL_LABELS: [&str; 12] = [
     "曝光",
@@ -114,7 +128,9 @@ impl LocalTonePanel {
     fn refresh_overlay(&self, cx: &Context<Self>) {
         let editor = self.editor.read(cx);
         if editor.mask_overlay_enabled || editor.mask_hover.is_some() {
-            let (mask, semantic) = editor.mask_hover.unwrap_or((self.selected_mask as u8, self.selected_semantic as u8));
+            let (mask, semantic) = editor
+                .mask_hover
+                .unwrap_or((self.selected_mask as u8, self.selected_semantic as u8));
             let _ = self.bridge.refresh_local_overlay(mask, semantic);
         }
     }
@@ -139,7 +155,14 @@ impl LocalTonePanel {
             .read(cx)
             .store
             .as_ref()
-            .and_then(|project| project.current.max(0).try_into().ok().and_then(|index: usize| project.photos.get(index)))
+            .and_then(|project| {
+                project
+                    .current
+                    .max(0)
+                    .try_into()
+                    .ok()
+                    .and_then(|index: usize| project.photos.get(index))
+            })
             .and_then(|photo| photo.local_masks.as_object())
             .is_some_and(|masks| masks.contains_key(&crate::project::record_key(record)));
         let adjustment_start = record * 12;
@@ -151,7 +174,11 @@ impl LocalTonePanel {
                 .iter()
                 .any(|value| value.abs() > f32::EPSILON)
             || params.lt_curve_active[record] != 0
-            || self.editor.read(cx).local_curves.contains_key(&(record as u8))
+            || self
+                .editor
+                .read(cx)
+                .local_curves
+                .contains_key(&(record as u8))
             || stored
     }
 
@@ -161,9 +188,13 @@ impl LocalTonePanel {
             cx.notify();
         });
         if let Some((mask, semantic)) = target {
-            let _ = self.bridge.refresh_local_overlay(mask as u8, semantic as u8);
+            let _ = self
+                .bridge
+                .refresh_local_overlay(mask as u8, semantic as u8);
         } else if self.editor.read(cx).mask_overlay_enabled {
-            let _ = self.bridge.refresh_local_overlay(self.selected_mask as u8, self.selected_semantic as u8);
+            let _ = self
+                .bridge
+                .refresh_local_overlay(self.selected_mask as u8, self.selected_semantic as u8);
         }
         cx.notify();
     }
@@ -173,7 +204,8 @@ impl LocalTonePanel {
         self.selected_semantic = semantic;
         let record = self.selected_record();
         self.rows = Self::rows(cx, &self.project, &self.editor, &self.bridge, record);
-        self.curve.update(cx, |curve, _| curve.set_local_record(record));
+        self.curve
+            .update(cx, |curve, _| curve.set_local_record(record));
         self.refresh_overlay(cx);
         cx.notify();
     }
@@ -201,58 +233,66 @@ impl Render for LocalTonePanel {
         let view = cx.entity();
         let previews = self.render_state.read(cx).person_previews.clone();
         let selected_semantic = self.selected_semantic;
-        let mask_buttons = MASKS
-            .into_iter()
-            .enumerate()
-            .filter(|(mask, _)| *mask < 2 || *mask - 2 < person_count)
-            .map(|(mask, name)| {
-            let view = view.clone();
-            let hover_view = view.clone();
-            let leave_view = view.clone();
-            let hover_semantic = if mask == 1 { 0 } else { selected_semantic };
-            let preview = mask.checked_sub(2).and_then(|slot| previews.get(slot).cloned().flatten());
-            div()
-                .id(("local-mask", mask))
-                .flex_1()
-                .h(px(36.0))
-                .px_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap_1()
-                .text_sm()
-                .text_color(theme::rgb(if self.selected_mask == mask {
-                    theme::ON_ACCENT
-                } else {
-                    theme::TEXT_SECONDARY
-                }))
-                .bg(theme::rgb(if self.selected_mask == mask {
-                    theme::ACCENT
-                } else {
-                    theme::RAISED_BG
-                }))
-                .on_click(move |_, _, cx| {
-                    view.update(cx, |panel, cx| {
-                        panel.select_mask(mask, if mask == 1 { 0 } else { panel.selected_semantic }, cx);
-                    })
-                })
-                .on_hover(move |hovered, _, cx| {
-                    if *hovered {
-                        hover_view.update(cx, |panel, cx| {
-                            panel.set_hover_target(Some((mask, hover_semantic)), cx);
-                        });
-                    } else {
-                        leave_view.update(cx, |panel, cx| panel.set_hover_target(None, cx));
-                    }
-                })
-                .children(preview.map(|image| {
-                    img(image)
-                        .size(px(22.0))
-                        .flex_shrink_0()
-                        .rounded(px(11.0))
-                }))
-                .child(name)
-        });
+        let mask_buttons =
+            MASKS
+                .into_iter()
+                .enumerate()
+                .filter(|(mask, _)| *mask < 2 || *mask - 2 < person_count)
+                .map(|(mask, name)| {
+                    let view = view.clone();
+                    let hover_view = view.clone();
+                    let leave_view = view.clone();
+                    let hover_semantic = if mask == 1 { 0 } else { selected_semantic };
+                    let preview = mask
+                        .checked_sub(2)
+                        .and_then(|slot| previews.get(slot).cloned().flatten());
+                    div()
+                        .id(("local-mask", mask))
+                        .flex_1()
+                        .h(px(36.0))
+                        .px_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .text_sm()
+                        .text_color(theme::rgb(if self.selected_mask == mask {
+                            theme::ON_ACCENT
+                        } else {
+                            theme::TEXT_SECONDARY
+                        }))
+                        .bg(theme::rgb(if self.selected_mask == mask {
+                            theme::ACCENT
+                        } else {
+                            theme::RAISED_BG
+                        }))
+                        .on_click(move |_, _, cx| {
+                            view.update(cx, |panel, cx| {
+                                panel.select_mask(
+                                    mask,
+                                    if mask == 1 {
+                                        0
+                                    } else {
+                                        panel.selected_semantic
+                                    },
+                                    cx,
+                                );
+                            })
+                        })
+                        .on_hover(move |hovered, _, cx| {
+                            if *hovered {
+                                hover_view.update(cx, |panel, cx| {
+                                    panel.set_hover_target(Some((mask, hover_semantic)), cx);
+                                });
+                            } else {
+                                leave_view.update(cx, |panel, cx| panel.set_hover_target(None, cx));
+                            }
+                        })
+                        .children(preview.map(|image| {
+                            img(image).size(px(22.0)).flex_shrink_0().rounded(px(11.0))
+                        }))
+                        .child(name)
+                });
         let semantic_buttons = SEMANTICS
             .into_iter()
             .enumerate()
@@ -308,7 +348,11 @@ impl Render for LocalTonePanel {
             .px_2()
             .bg(theme::rgb(theme::RAISED_BG))
             .text_color(theme::rgb(theme::TEXT_SECONDARY))
-            .child(if overlay { "蒙版范围 · 显示中" } else { "显示蒙版范围" })
+            .child(if overlay {
+                "蒙版范围 · 显示中"
+            } else {
+                "显示蒙版范围"
+            })
             .child(if overlay { "●" } else { "○" })
             .on_click(move |_, _, cx| {
                 editor.update(cx, |state, cx| {
@@ -319,7 +363,8 @@ impl Render for LocalTonePanel {
                     );
                     cx.notify();
                 });
-                let _ = overlay_bridge.refresh_local_overlay(overlay_selection.0, overlay_selection.1);
+                let _ =
+                    overlay_bridge.refresh_local_overlay(overlay_selection.0, overlay_selection.1);
             });
         let tabs = {
             let view_adjust = view.clone();
@@ -407,10 +452,21 @@ impl Render for LocalTonePanel {
                     .child("局部影调"),
             )
             .child(div().flex().gap_1().children(mask_buttons))
-            .children((self.selected_mask >= 2 && self.selected_mask - 2 >= person_count).then(|| {
-                div().text_xs().text_color(theme::rgb(theme::HISTO_R)).child(format!("{} 不在本次识别结果中，调整不会生效", MASKS[self.selected_mask]))
-            }))
-            .children((self.selected_mask != 1).then(|| div().flex().flex_wrap().gap_1().children(semantic_buttons)))
+            .children(
+                (self.selected_mask >= 2 && self.selected_mask - 2 >= person_count).then(|| {
+                    div()
+                        .text_xs()
+                        .text_color(theme::rgb(theme::HISTO_R))
+                        .child(format!(
+                            "{} 不在本次识别结果中，调整不会生效",
+                            MASKS[self.selected_mask]
+                        ))
+                }),
+            )
+            .children(
+                (self.selected_mask != 1)
+                    .then(|| div().flex().flex_wrap().gap_1().children(semantic_buttons)),
+            )
             .child(
                 div()
                     .text_xs()

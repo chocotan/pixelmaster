@@ -73,6 +73,7 @@ impl FilmstripPanel {
         let params = photo.params;
         let curves = photo.curves.clone();
         let local_curves = photo.local_curves.clone();
+        let snapshot = photo.editor_snapshot();
         self.project.update(cx, |state, cx| {
             state.current = Some(index);
             state.source_path = Some(path.clone());
@@ -83,9 +84,7 @@ impl FilmstripPanel {
             cx.notify();
         });
         self.editor.update(cx, |state, cx| {
-            state.params = params;
-            state.curves = curves.clone();
-            state.local_curves = local_curves.clone();
+            state.restore_snapshot(&snapshot);
             cx.notify();
         });
         let _ = self.bridge.load_source(path);

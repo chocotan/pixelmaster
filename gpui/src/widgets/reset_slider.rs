@@ -32,6 +32,15 @@ pub enum ParamField {
     Texture,
     Clarity,
     Dehaze,
+    Sharpen,
+    SharpenRadius,
+    SharpenDetail,
+    NoiseReduction,
+    ColorNoise,
+    GrainAmount,
+    GrainSize,
+    Vignette,
+    VignetteMid,
     CalibRh,
     CalibRs,
     CalibGh,
@@ -84,6 +93,15 @@ impl ParamField {
             Self::Texture => "纹理",
             Self::Clarity => "清晰度",
             Self::Dehaze => "去雾",
+            Self::Sharpen => "锐化数量",
+            Self::SharpenRadius => "锐化半径",
+            Self::SharpenDetail => "锐化细节",
+            Self::NoiseReduction => "明亮度降噪",
+            Self::ColorNoise => "颜色降噪",
+            Self::GrainAmount => "颗粒数量",
+            Self::GrainSize => "颗粒大小",
+            Self::Vignette => "暗角数量",
+            Self::VignetteMid => "暗角中点",
             Self::CalibRh => "红色色相",
             Self::CalibRs => "红色饱和",
             Self::CalibGh => "绿色色相",
@@ -144,6 +162,14 @@ impl ParamField {
     pub const fn range(self) -> (f32, f32, f32) {
         match self {
             Self::Exposure => (-5.0, 5.0, 0.01),
+            Self::Sharpen => (0.0, 150.0, 1.0),
+            Self::SharpenRadius => (0.5, 3.0, 0.1),
+            Self::GrainSize => (0.2, 4.0, 0.1),
+            Self::SharpenDetail
+            | Self::NoiseReduction
+            | Self::ColorNoise
+            | Self::GrainAmount
+            | Self::VignetteMid => (0.0, 100.0, 1.0),
             Self::SkinSmooth
             | Self::Blemish
             | Self::KeepTexture
@@ -182,6 +208,15 @@ impl ParamField {
             Self::Texture => p.texture,
             Self::Clarity => p.clarity,
             Self::Dehaze => p.dehaze,
+            Self::Sharpen => p.sharpen,
+            Self::SharpenRadius => p.sharpen_radius,
+            Self::SharpenDetail => p.sharpen_detail,
+            Self::NoiseReduction => p.noise_reduction,
+            Self::ColorNoise => p.color_noise,
+            Self::GrainAmount => p.grain_amount,
+            Self::GrainSize => p.grain_size,
+            Self::Vignette => p.vignette,
+            Self::VignetteMid => p.vignette_mid,
             Self::CalibRh => p.calib_rh,
             Self::CalibRs => p.calib_rs,
             Self::CalibGh => p.calib_gh,
@@ -236,6 +271,15 @@ impl ParamField {
             Self::Texture => p.texture = value,
             Self::Clarity => p.clarity = value,
             Self::Dehaze => p.dehaze = value,
+            Self::Sharpen => p.sharpen = value,
+            Self::SharpenRadius => p.sharpen_radius = value,
+            Self::SharpenDetail => p.sharpen_detail = value,
+            Self::NoiseReduction => p.noise_reduction = value,
+            Self::ColorNoise => p.color_noise = value,
+            Self::GrainAmount => p.grain_amount = value,
+            Self::GrainSize => p.grain_size = value,
+            Self::Vignette => p.vignette = value,
+            Self::VignetteMid => p.vignette_mid = value,
             Self::CalibRh => p.calib_rh = value,
             Self::CalibRs => p.calib_rs = value,
             Self::CalibGh => p.calib_gh = value,
@@ -330,6 +374,9 @@ impl ParamField {
         match self {
             Self::Exposure => 0.0,
             Self::KeepTexture => 50.0,
+            Self::SharpenRadius | Self::GrainSize => 1.0,
+            Self::SharpenDetail => 25.0,
+            Self::VignetteMid => 50.0,
             _ => 0.0,
         }
     }
@@ -412,6 +459,10 @@ impl ResetSlider {
             }
         });
         let subscription = cx.subscribe(&slider, move |_slider, _, event, cx| {
+            if matches!(event, SliderEvent::Release(_)) {
+                project_for_slider.update(cx, |project, _| project.end_history_gesture());
+                return;
+            }
             let SliderEvent::Change(SliderValue::Single(value)) = event else {
                 return;
             };
@@ -556,6 +607,7 @@ impl ResetSlider {
         match self.field {
             ParamField::Exposure | ParamField::Local { index: 0, .. } => format!("{value:+.2}"),
             ParamField::Kelvin => format!("{value:.0}"),
+            ParamField::SharpenRadius|ParamField::GrainSize => format!("{value:.1}"),
             _ => format!("{value:+.0}"),
         }
     }
@@ -618,6 +670,7 @@ impl Render for ResetSlider {
             }
             ParamField::Kelvin if as_shot => format!("{current_value:.0}"),
             ParamField::Kelvin => format!("{current_value:.0}"),
+            ParamField::SharpenRadius|ParamField::GrainSize => format!("{current_value:.1}"),
             _ if current_value == 0.0 => "0".into(),
             _ => format!("{current_value:+.0}"),
         };
@@ -629,11 +682,13 @@ impl Render for ResetSlider {
         let view_for_edit = view.clone();
         let view_for_reset = view.clone();
         let view_for_keys = view.clone();
-        let slider_color = theme::rgb(if self.field.is_ai() {
-            theme::AI_ACCENT
-        } else {
-            theme::ACCENT
-        });
+        let (track_start, track_end) = match self.field {
+            ParamField::Kelvin => (0x3274BD, 0xC6AD42),
+            ParamField::Tint => (0x5A945C, 0xAA4DA3),
+            ParamField::Vibrance => (0x727272, 0xD75680),
+            ParamField::Saturation => (0x727272, 0xD26251),
+            _ => (0x5E5E5E, 0x939393),
+        };
         let always_input = matches!(self.field, ParamField::Kelvin | ParamField::Tint);
         let value_width = if always_input { 64.0 } else { 84.0 };
         let value_element = if self.editing || always_input {
@@ -672,6 +727,15 @@ impl Render for ResetSlider {
             .flex_col()
             .justify_center()
             .capture_any_mouse_down(move |event: &MouseDownEvent, window, cx| {
+                view_for_reset.update(cx, |slider, cx| {
+                    slider.project.update(cx, |project, _| {
+                        if event.click_count < 2 {
+                            project.begin_history_gesture();
+                        } else {
+                            project.end_history_gesture();
+                        }
+                    });
+                });
                 if event.click_count >= 2 {
                     view_for_reset.update(cx, |slider, cx| slider.reset(window, cx));
                     cx.stop_propagation();
@@ -717,13 +781,27 @@ impl Render for ResetSlider {
                 div()
                     .h(px(18.0))
                     .w_full()
+                    .relative()
                     .flex()
                     .flex_col()
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(6.0))
+                            .left_0()
+                            .w_full()
+                            .h(px(2.0))
+                            .bg(gpui_kit::linear_gradient(
+                                90.0,
+                                gpui_kit::linear_color_stop(theme::rgb(track_start), 0.0),
+                                gpui_kit::linear_color_stop(theme::rgb(track_end), 1.0),
+                            )),
+                    )
                     .child(
                         Slider::new(&self.slider)
                             .h(px(14.0))
                             .w_full()
-                            .bg(slider_color)
+                            .bg(gpui_kit::rgba(0x00000000))
                             .text_color(theme::rgb(theme::TEXT_PRIMARY)),
                     )
                     .children(min_max.map(|(min, max)| {

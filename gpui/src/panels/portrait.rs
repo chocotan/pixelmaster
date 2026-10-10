@@ -5,7 +5,6 @@ use gpui_kit::{
     StatefulInteractiveElement, Styled, Window,
 };
 
-
 use crate::{
     bridge::RenderBridge,
     state::{AnalysisStatus, EditorState, RenderState},
@@ -92,9 +91,14 @@ impl Render for PortraitPanel {
                 (format!("分析完成 · {} 张人脸", person_count), None)
             }
             AnalysisStatus::Degraded(failed) => (format!("部分功能不可用：{failed}"), None),
-            AnalysisStatus::Unavailable(message) => ("AI 不可用".to_string(), Some(message.clone())),
+            AnalysisStatus::Unavailable(message) => {
+                ("AI 不可用".to_string(), Some(message.clone()))
+            }
         };
-        let analysis_retry = matches!(&analysis, AnalysisStatus::Degraded(_) | AnalysisStatus::Unavailable(_));
+        let analysis_retry = matches!(
+            &analysis,
+            AnalysisStatus::Degraded(_) | AnalysisStatus::Unavailable(_)
+        );
         let source_for_retry = self.project.read(cx).source_path.clone();
         let retry_editor = self.editor.clone();
         let retry_render = self.render_state.clone();
@@ -108,7 +112,9 @@ impl Render for PortraitPanel {
                 .text_color(theme::rgb(theme::AI_ACCENT))
                 .child("重新识别")
                 .on_click(move |_, _, cx| {
-                    let Some(source) = source_for_retry.clone() else { return };
+                    let Some(source) = source_for_retry.clone() else {
+                        return;
+                    };
                     retry_render.update(cx, |state, cx| {
                         state.analysis_status = AnalysisStatus::Analyzing;
                         cx.notify();
@@ -123,9 +129,17 @@ impl Render for PortraitPanel {
         };
         let project = self.project.clone();
         let target = self.editor.read(cx).params.active_face;
-        let target_label = |face: f32| if face < 0.0 { "所有人".to_string() } else { format!("人脸 {}", face as u8 + 1) };
+        let target_label = |face: f32| {
+            if face < 0.0 {
+                "所有人".to_string()
+            } else {
+                format!("人脸 {}", face as u8 + 1)
+            }
+        };
         // Choices come from the analysis result, so an absent face cannot be targeted.
-        let choices: Vec<f32> = std::iter::once(-1.0).chain((0..person_count).map(|i| i as f32)).collect();
+        let choices: Vec<f32> = std::iter::once(-1.0)
+            .chain((0..person_count).map(|i| i as f32))
+            .collect();
         let target_valid = target < 0.0 || (target as u32) < person_count;
         let target_row = div()
             .flex()
@@ -140,39 +154,60 @@ impl Render for PortraitPanel {
                     .child("目标"),
             )
             .child(
-                div().flex_1().flex().flex_wrap().gap_1().children(choices.into_iter().enumerate().map(|(i, face)| {
-                    let editor = self.editor.clone();
-                    let bridge = self.bridge.clone();
-                    let project = project.clone();
-                    let active = target == face;
-                    div()
-                        .id(("portrait-target", i))
-                        .h(px(26.0))
-                        .px_2()
-                        .flex()
-                        .items_center()
-                        .text_sm()
-                        .cursor_pointer()
-                        .bg(theme::rgb(if active { theme::ACCENT } else { theme::RAISED_BG }))
-                        .text_color(theme::rgb(if active { theme::ON_ACCENT } else { theme::TEXT_SECONDARY }))
-                        .child(target_label(face))
-                        .on_click(move |_, _, cx| {
-                            editor.update(cx, |state, cx| {
-                                state.params.active_face = face;
-                                cx.notify();
-                            });
-                            let params = editor.read(cx).params;
-                            let _ = bridge.refresh_face_mask(params.active_face);
-                            let _ = bridge.refresh_geometry(params);
-                            project.update(cx, |state, cx| {
-                                if let Some(index) = state.current {
-                                    state.sync_from_editor(index, &editor.read(cx));
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(choices.into_iter().enumerate().map(|(i, face)| {
+                        let editor = self.editor.clone();
+                        let bridge = self.bridge.clone();
+                        let project = project.clone();
+                        let active = target == face;
+                        div()
+                            .id(("portrait-target", i))
+                            .h(px(26.0))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .text_sm()
+                            .cursor_pointer()
+                            .bg(theme::rgb(if active {
+                                theme::ACCENT
+                            } else {
+                                theme::RAISED_BG
+                            }))
+                            .text_color(theme::rgb(if active {
+                                theme::ON_ACCENT
+                            } else {
+                                theme::TEXT_SECONDARY
+                            }))
+                            .child(target_label(face))
+                            .on_click(move |_, _, cx| {
+                                editor.update(cx, |state, cx| {
+                                    state.params.active_face = face;
                                     cx.notify();
-                                }
-                            });
-                        })
-                }))
-                .children((!target_valid).then(|| div().text_xs().text_color(theme::rgb(theme::HISTO_R)).child(format!("已保存的{}不在本次识别结果中", target_label(target)))))
+                                });
+                                let params = editor.read(cx).params;
+                                let _ = bridge.refresh_face_mask(params.active_face);
+                                let _ = bridge.refresh_geometry(params);
+                                project.update(cx, |state, cx| {
+                                    if let Some(index) = state.current {
+                                        state.sync_from_editor(index, &editor.read(cx));
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                    }))
+                    .children((!target_valid).then(|| {
+                        div()
+                            .text_xs()
+                            .text_color(theme::rgb(theme::HISTO_R))
+                            .child(format!(
+                                "已保存的{}不在本次识别结果中",
+                                target_label(target)
+                            ))
+                    })),
             );
         let groups = [
             ("skin-section", "皮肤", 0..6),
@@ -187,15 +222,49 @@ impl Render for PortraitPanel {
             .min_h_0()
             .bg(theme::rgb(theme::PANEL_BG))
             .overflow_y_scroll()
-            .child(div().p_3().flex().flex_col().gap_2()
-                .child(div().flex().items_center().gap_2().text_xs()
-                    .text_color(theme::rgb(theme::TEXT_SECONDARY)).child(analysis_label).children(retry_button))
-                .children(analysis_error.into_iter().map(|message| div().text_xs().text_color(theme::rgb(theme::HISTO_R)).child(message)))
-                .child(target_row))
-            .children(groups.into_iter().enumerate().map(|(i,(id,title,range))| {
-                crate::widgets::section(id,title,self.open[i],
-                    div().flex().flex_col().children(self.rows[range].iter().cloned()),
-                    cx.listener(move |this,_,_,cx| { this.open[i] = !this.open[i]; cx.notify(); }))
-            }))
+            .child(
+                div()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_xs()
+                            .text_color(theme::rgb(theme::TEXT_SECONDARY))
+                            .child(analysis_label)
+                            .children(retry_button),
+                    )
+                    .children(analysis_error.into_iter().map(|message| {
+                        div()
+                            .text_xs()
+                            .text_color(theme::rgb(theme::HISTO_R))
+                            .child(message)
+                    }))
+                    .child(target_row),
+            )
+            .children(
+                groups
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (id, title, range))| {
+                        crate::widgets::section(
+                            id,
+                            title,
+                            self.open[i],
+                            div()
+                                .flex()
+                                .flex_col()
+                                .children(self.rows[range].iter().cloned()),
+                            cx.listener(move |this, _, _, cx| {
+                                this.open[i] = !this.open[i];
+                                cx.notify();
+                            }),
+                        )
+                    }),
+            )
     }
 }

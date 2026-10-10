@@ -713,6 +713,39 @@ int main() {
     render_params(base + 1 + control) = value;
   };
 
+  // Crop transforms are output-pixel-center -> original-source coordinates.
+  // Check actual preview/export pixels, including horizontal flip, with the
+  // production generator rather than only metadata geometry.
+  auto run_crop = [&](Buffer<uint32_t> &output, bool exporting) {
+    prepare_local_records();
+    auto renderer = exporting ? pm_u5_render_export : pm_u5_render_preview;
+    return renderer(tone_source.raw_buffer(), tone_guide.raw_buffer(),
+        tone_face_mask.raw_buffer(), active_inpaint_atlas->raw_buffer(),
+        active_inpaint_lookup->raw_buffer(), active_inpaint_metadata->raw_buffer(),
+        tone_warp.raw_buffer(), tone_controls.raw_buffer(), tone_local_masks.raw_buffer(),
+        tone_custom_masks.raw_buffer(), tone_local_curve.raw_buffer(), tone_local_hsl.raw_buffer(),
+        0, active_curves->raw_buffer(), active_curve_samples,
+        active_editor->raw_buffer(), active_editor_count, render_params.raw_buffer(),
+        8, 1, 4, 1, 0, 0, output.raw_buffer());
+  };
+  for (bool flipped : {false, true}) {
+    neutral_params();
+    render_params(1770) = 1.0f;
+    render_params(1771) = flipped ? -4.0f : 4.0f;
+    render_params(1773) = flipped ? 6.0f : 2.0f;
+    render_params(1775) = 1.0f;
+    render_params.set_host_dirty();
+    Buffer<uint32_t> cropped_preview(4,1), cropped_export(4,1);
+    require(run_crop(cropped_preview,false) == 0 && run_crop(cropped_export,true) == 0 &&
+        cropped_preview.copy_to_host() == 0 && cropped_export.copy_to_host() == 0,
+        "cropped preview and export execute");
+    for (int x = 0; x < 4; ++x) {
+      require(cropped_preview(x,0) == cropped_export(x,0), "crop preview/export pixels agree");
+      require(cropped_preview(x,0) == neutral_tone(flipped ? 5-x : x+2,0),
+          "crop and flip select the expected source pixels");
+    }
+  }
+
   neutral_params();
   render_params(174) = 1.0f;
   set_local_record(0, 1, 0, 4, 80.0f); // shadows

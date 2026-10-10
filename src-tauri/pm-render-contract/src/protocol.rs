@@ -22,8 +22,8 @@ pub const MAX_PROTOCOL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
-pub const RENDER_SCHEMA_REVISION: u64 = 14;
-pub const AOT_PIPELINE_REVISION: u64 = 26;
+pub const RENDER_SCHEMA_REVISION: u64 = 15;
+pub const AOT_PIPELINE_REVISION: u64 = 27;
 pub const RENDER_PARAMETER_FLOATS: usize = 1792;
 
 pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;

@@ -5,8 +5,8 @@
 //! See docs/third-party/lightcraft-LICENSE-MIT.txt.
 use serde::{Deserialize, Serialize};
 
-pub const CROP_ACTIVE: usize = 1610;
-pub const CROP_AFFINE: usize = 1611;
+pub const CROP_ACTIVE: usize = 1770;
+pub const CROP_AFFINE: usize = 1771;
 const EPS: f64 = 1e-9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,8 +36,12 @@ pub enum CropAspect {
     Free,
     Square,
     FourThree,
+    FourFive,
+    EightFiveEleven,
+    FiveSeven,
     ThreeTwo,
     SixteenNine,
+    SixteenTen,
     Custom {
         width: f64,
         height: f64,
@@ -57,8 +61,12 @@ impl CropAspect {
             }
             Self::Square => 1.0,
             Self::FourThree => 4.0 / 3.0,
+            Self::FourFive => 4.0 / 5.0,
+            Self::EightFiveEleven => 8.5 / 11.0,
+            Self::FiveSeven => 5.0 / 7.0,
             Self::ThreeTwo => 3.0 / 2.0,
             Self::SixteenNine => 16.0 / 9.0,
+            Self::SixteenTen => 16.0 / 10.0,
             Self::Custom { width, height } => {
                 if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
                     return Err("自定义比例必须为有限正数".into());
