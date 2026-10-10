@@ -1,4 +1,6 @@
 #include "HalideBuffer.h"
+#include "pm_remove_patch.h"
+#include "pm_remove_scores.h"
 #include "pm_u3_source_analysis.h"
 #include "pm_u3_source_build.h"
 #include "pm_u3_source_mip.h"
@@ -255,6 +257,53 @@ bool valid_inpaint_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
 }
 
 } // namespace
+
+extern "C" int pm_remove_evaluate(void *handle, const float *points,
+    uint32_t count, uint32_t mode, const uint32_t *rect, const float *params,
+    uint8_t *rgba, size_t rgba_len, float *scores, char *error, size_t capacity) {
+  auto *cache = static_cast<SourceCache *>(handle);
+  if (!cache || !points || !rect || !params || count == 0 || count > 1024 || mode > 2 ||
+      !valid_inpaint_rect(rect[0],rect[1],rect[2],rect[3],cache->linear.width(),cache->linear.height(),1024)) {
+    set_error(error,capacity,"invalid Remove arguments"); return 1;
+  }
+  for (size_t i=0;i<5;++i) if (!std::isfinite(params[i])) {
+    set_error(error,capacity,"non-finite Remove parameters"); return 1;
+  }
+  if (params[0]<1 || params[0]>64 || params[1]<0 || params[1]>1 || params[2]<0 || params[2]>1 ||
+      std::abs(params[3])>cache->linear.width() || std::abs(params[4])>cache->linear.height()) {
+    set_error(error,capacity,"Remove parameters exceed bounds"); return 1;
+  }
+  for (uint32_t i=0;i<count;++i) if (!std::isfinite(points[2*i]) || !std::isfinite(points[2*i+1]) ||
+      points[2*i]<0.5f || points[2*i+1]<0.5f || points[2*i]>cache->linear.width()-0.5f || points[2*i+1]>cache->linear.height()-0.5f) {
+    set_error(error,capacity,"Remove points exceed source"); return 1;
+  }
+  if ((!scores && (!rgba || rgba_len != uint64_t(rect[2])*rect[3]*4)) || (scores && rgba)) {
+    set_error(error,capacity,"Remove output length mismatch"); return 1;
+  }
+  try {
+    Buffer<uint8_t> empty_atlas=Buffer<uint8_t>::make_interleaved(1,1,4); empty_atlas.fill(0);
+    Buffer<uint32_t> empty_rects(8,16); empty_rects.fill(0);
+    Buffer<uint8_t> empty_lookup(1,1); empty_lookup.fill(0);
+    auto *atlas=cache->inpaint ? &cache->inpaint->atlas : &empty_atlas;
+    auto *rects=cache->inpaint ? &cache->inpaint->patches : &empty_rects;
+    auto *lookup=cache->inpaint ? &cache->inpaint->lookup : &empty_lookup;
+    int status;
+    if (scores) {
+      Buffer<float> output(scores,48);
+      status=pm_remove_scores(cache->linear.raw_buffer(),atlas->raw_buffer(),rects->raw_buffer(),lookup->raw_buffer(),points[0],points[1],params[0],output.raw_buffer());
+      if (status==0) status=output.copy_to_host();
+    } else {
+      Buffer<float> pts(count,2);
+      for (uint32_t i=0;i<count;++i) { pts(i,0)=points[2*i]; pts(i,1)=points[2*i+1]; }
+      pts.set_host_dirty();
+      auto output=Buffer<uint8_t>::make_interleaved(rgba,rect[2],rect[3],4);
+      status=pm_remove_patch(cache->linear.raw_buffer(),atlas->raw_buffer(),rects->raw_buffer(),lookup->raw_buffer(),pts.raw_buffer(),count,mode,rect[0],rect[1],params[0],params[1],params[2],params[3],params[4],output.raw_buffer());
+      if (status==0) status=output.copy_to_host();
+    }
+    return pipeline_error(status,error,capacity,"Remove AOT");
+  } catch (const std::exception &e) { set_error(error,capacity,e.what()); return 3; }
+  catch (...) { set_error(error,capacity,"unknown Remove failure"); return 3; }
+}
 
 extern "C" int pm_u3_source_cache_create(const uint8_t *rgba_f16,
                                          size_t byte_len, uint32_t width,

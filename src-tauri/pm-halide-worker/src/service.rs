@@ -427,6 +427,37 @@ pub fn serve_with_test_configuration(
                 source_analysis_revision,
                 region,
             } => {
+                handle_rgb_statistics(&socket, request_id, &mut state, source_id, source_revision, source_analysis_revision, region)?;
+            }
+            Message::RemovePatch { operation } | Message::RemoveScores { operation } => {
+                let scoring = matches!(packet.message, Message::RemoveScores { .. });
+                let current = state.sidecars.get(&SidecarKind::Inpaint).map_or(0, |m| m.descriptor().revision);
+                if current != operation.inpaint_revision || !state.cache.descriptor().is_some_and(|d| d.source_id == operation.source_id && d.revision == operation.source_revision) {
+                    send_error(&socket, request_id, ErrorCode::StaleRevision, "Remove source/cache revision is stale")?;
+                    continue;
+                }
+                #[cfg(feature = "halide-aot")]
+                match state.cache.remove(&operation,scoring) {
+                    Ok(bytes) if scoring => {
+                        let scores = bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0],b[1],b[2],b[3]])).collect();
+                        socket.send(request_id,&Message::RemoveScoresReady { operation, scores },&[])?;
+                    }
+                    Ok(bytes) => {
+                        let descriptor = MappingDescriptor::tight(MappingRole::Frame,ElementType::U8,operation.rect[2],operation.rect[3],4,operation.source_id,request_id)?;
+                        let frame = SealedMemfd::create("pm-remove-patch",descriptor,&bytes)?;
+                        socket.send(request_id,&Message::RemovePatchReady { operation,descriptor },&[frame.as_fd()])?;
+                    }
+                    Err(e) => send_error(&socket,request_id,ErrorCode::RendererUnavailable,&e.to_string())?,
+                }
+                #[cfg(not(feature = "halide-aot"))]
+                { let _ = scoring; send_error(&socket,request_id,ErrorCode::Unsupported,"Remove requires halide-aot")?; }
+            }
+            Message::GetSourceRgbStatisticsLegacy {
+                source_id,
+                source_revision,
+                source_analysis_revision,
+                region,
+            } => {
                 let identity_matches = state
                     .cache
                     .descriptor()

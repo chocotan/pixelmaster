@@ -22,6 +22,54 @@ pub const MAX_PROTOCOL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
+/// Repair geometry is in full-source pixel-center coordinates. Automatic Remove
+/// must resolve and persist its offset before requesting a patch.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveOperation {
+    pub source_id: u64,
+    pub source_revision: u64,
+    pub inpaint_revision: u64,
+    pub rect: [u32; 4],
+    pub points: Vec<[f32; 2]>,
+    /// 0 = Remove (resolved auto-heal), 1 = Heal, 2 = Clone.
+    pub mode: u8,
+    pub radius: f32,
+    pub feather: f32,
+    pub opacity: f32,
+    pub offset: [f32; 2],
+}
+
+impl RemoveOperation {
+    pub fn validate(&self) -> ProtocolResult<()> {
+        let [x,y,w,h] = self.rect;
+        if self.source_id == 0 || self.source_revision == 0 || self.mode > 2
+            || w == 0 || h == 0 || w > 1024 || h > 1024
+            || x.checked_add(w).is_none() || y.checked_add(h).is_none()
+            || self.points.is_empty() || self.points.len() > 1024
+            || self.points.iter().flatten().chain(self.offset.iter())
+                .chain([&self.radius, &self.feather, &self.opacity]).any(|v| !v.is_finite())
+            || !(1.0..=64.0).contains(&self.radius)
+            || !(0.0..=1.0).contains(&self.feather) || !(0.0..=1.0).contains(&self.opacity)
+        {
+            return Err(ProtocolError::InvalidPacket("invalid bounded Remove operation".into()));
+        }
+        Ok(())
+    }
+
+    pub fn validate_source(&self, width: u32, height: u32) -> ProtocolResult<()> {
+        self.validate()?;
+        let [x,y,w,h] = self.rect;
+        if x > width || y > height || w > width-x || h > height-y
+            || self.offset[0].abs() > width as f32 || self.offset[1].abs() > height as f32
+            || self.points.iter().any(|p| p[0] < 0.5 || p[1] < 0.5 || p[0] > width as f32-0.5 || p[1] > height as f32-0.5)
+        {
+            return Err(ProtocolError::InvalidPacket("Remove coordinates exceed source".into()));
+        }
+        Ok(())
+    }
+}
+
 pub const RENDER_SCHEMA_REVISION: u64 = 15;
 pub const AOT_PIPELINE_REVISION: u64 = 27;
 pub const RENDER_PARAMETER_FLOATS: usize = 1792;
@@ -682,6 +730,10 @@ pub enum Message {
         source_id: Option<u64>,
     },
     GetCacheStats,
+    RemovePatch { operation: RemoveOperation },
+    RemovePatchReady { operation: RemoveOperation, descriptor: MappingDescriptor },
+    RemoveScores { operation: RemoveOperation },
+    RemoveScoresReady { operation: RemoveOperation, scores: Vec<f32> },
     CacheStats {
         source_builds: u64,
         source_analysis_builds: u64,
@@ -779,12 +831,28 @@ impl Message {
             | Self::PostprocessAiOutput { .. }
             | Self::AiArtifact { .. }
             | Self::Frame { .. } => 1,
+            Self::RemovePatchReady { .. } => 1,
             _ => 0,
         }
     }
 
     pub fn validate(&self) -> ProtocolResult<()> {
         match self {
+            Self::RemovePatch { operation } | Self::RemoveScores { operation } => operation.validate()?,
+            Self::RemovePatchReady { operation, descriptor } => {
+                operation.validate()?;
+                descriptor.validate()?;
+                if descriptor.role != MappingRole::Frame || descriptor.source_id != operation.source_id
+                    || descriptor.width != operation.rect[2] || descriptor.height != operation.rect[3] {
+                    return Err(ProtocolError::InvalidPacket("Remove patch descriptor mismatch".into()));
+                }
+            }
+            Self::RemoveScoresReady { operation, scores } => {
+                operation.validate()?;
+                if scores.len() != 48 || scores.iter().any(|v| !v.is_finite()) {
+                    return Err(ProtocolError::InvalidPacket("invalid Remove scores".into()));
+                }
+            }
             Self::LoadSource {
                 descriptor,
                 metadata,

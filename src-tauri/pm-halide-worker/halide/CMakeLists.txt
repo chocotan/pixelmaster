@@ -38,6 +38,7 @@ add_halide_generator(pm_generators
   SOURCES
     generator/pm_generators.cpp
     generator/source_cache.cpp
+    generator/remove_cache.cpp
     generator/ai_host.cpp
     generator/warp_cache.cpp
     generator/render.cpp
@@ -68,6 +69,8 @@ pm_add_aot(pm_u3_source_build pm_u3_source_build)
 pm_add_aot(pm_u3_source_mip pm_u3_source_mip)
 pm_add_aot(pm_u6_detail_guide pm_u6_detail_guide)
 pm_add_aot(pm_u6_inpaint_lookup pm_u6_inpaint_lookup)
+pm_add_aot(pm_remove_patch pm_remove_patch)
+pm_add_aot(pm_remove_scores pm_remove_scores)
 pm_add_aot(pm_u3_source_analysis pm_u3_source_analysis)
 pm_add_aot(pm_u8_tone_statistics pm_u8_tone_statistics)
 pm_add_aot(pm_u8_source_rgb_statistics pm_u8_source_rgb_statistics)
@@ -118,6 +121,7 @@ target_compile_options(pm_candidate_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pm_source_bridge STATIC runtime/source_bridge.cpp)
 target_link_libraries(pm_source_bridge PRIVATE
+  pm_remove_patch pm_remove_scores
   pm_u3_source_build pm_u3_source_mip pm_u6_detail_guide pm_u6_inpaint_lookup
   pm_u3_source_analysis pm_u8_tone_statistics pm_u8_source_rgb_statistics
   pm_u3_source_preview

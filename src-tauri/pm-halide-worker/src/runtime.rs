@@ -57,6 +57,9 @@ const _: () = {
 
 #[cfg(feature = "halide-aot")]
 unsafe extern "C" {
+    fn pm_remove_evaluate(handle: *mut c_void, points: *const f32, count: u32,
+        mode: u32, rect: *const u32, params: *const f32, rgba: *mut u8,
+        rgba_len: usize, scores: *mut f32, error: *mut c_char, capacity: usize) -> i32;
     fn pm_u1_probe(
         identity: *mut NativeGpuIdentity,
         error: *mut c_char,
@@ -288,6 +291,20 @@ unsafe impl Send for NativeSourceCache {}
 
 #[cfg(feature = "halide-aot")]
 impl NativeSourceCache {
+    pub fn remove(&mut self, op: &pm_render_contract::RemoveOperation, scoring: bool) -> Result<Vec<u8>> {
+        op.validate()?;
+        let params = [op.radius, op.feather, op.opacity, op.offset[0], op.offset[1]];
+        let points: Vec<f32> = op.points.iter().flatten().copied().collect();
+        let mut rgba = if scoring { Vec::new() } else { vec![0; op.rect[2] as usize * op.rect[3] as usize * 4] };
+        let mut scores = [0.0f32;48];
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe { pm_remove_evaluate(self.handle, points.as_ptr(), op.points.len() as u32,
+            op.mode as u32, op.rect.as_ptr(), params.as_ptr(),
+            if scoring { std::ptr::null_mut() } else { rgba.as_mut_ptr() }, rgba.len(),
+            if scoring { scores.as_mut_ptr() } else { std::ptr::null_mut() }, error.as_mut_ptr(),error.len()) };
+        check_native(status,&error,"Remove AOT")?;
+        if scoring { Ok(scores.iter().flat_map(|v| v.to_le_bytes()).collect()) } else { Ok(rgba) }
+    }
     pub fn build(
         rgba_f16: &[u8],
         width: u32,
@@ -662,6 +679,9 @@ pub struct NativeSourceCache;
 
 #[cfg(not(feature = "halide-aot"))]
 impl NativeSourceCache {
+    pub fn remove(&mut self, _op: &pm_render_contract::RemoveOperation, _scoring: bool) -> Result<Vec<u8>> {
+        bail!("Remove requires halide-aot")
+    }
     pub fn build(
         _rgba_f16: &[u8],
         _width: u32,
