@@ -796,6 +796,65 @@ impl ProductHalideEngine {
         Ok(())
     }
 
+    /// Return a sealed, cumulative RGBA8 patch without publishing it.
+    pub fn remove_patch(&self, operation: &pm_render_contract::RemoveOperation) -> Result<pm_render_contract::ReadOnlyMapping> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _transaction = self.render_transaction.lock().map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        self.validate_remove_source(operation)?;
+        self.engine.remove_patch(operation)
+    }
+
+    /// Scores use the same accepted repaired source as patch evaluation. The
+    /// bridge ranks these 48 values and persists the selected source offset.
+    pub fn remove_scores(&self, operation: &pm_render_contract::RemoveOperation) -> Result<[f32;48]> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _transaction = self.render_transaction.lock().map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        self.validate_remove_source(operation)?;
+        self.engine.remove_scores(operation)
+    }
+
+    fn validate_remove_source(&self, operation: &pm_render_contract::RemoveOperation) -> Result<ActiveSource> {
+        let source = self.source.lock().map_err(|_| anyhow::anyhow!("product source lock is poisoned"))?.clone().context("Remove requires a source")?;
+        if (operation.source_id,operation.source_revision) != (source.source_id,source.source_revision)
+            || operation.inpaint_revision != self.accepted_inpaint_revision.load(Ordering::Acquire) {
+            bail!("Remove source or accepted repair cache is stale");
+        }
+        operation.validate_source(source.width,source.height)?;
+        Ok(source)
+    }
+
+    /// Evaluate and publish once under the source/renderer transaction. Existing
+    /// AI repairs survive; only rectangles covered by the cumulative new patch
+    /// are trimmed. Any budget or worker failure leaves the accepted cache intact.
+    pub fn apply_remove_operation(&self, operation: &pm_render_contract::RemoveOperation) -> Result<u64> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _transaction = self.render_transaction.lock().map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let source = self.validate_remove_source(operation)?;
+        let old = self.inpaint.lock().map_err(|_| anyhow::anyhow!("product inpaint lock is poisoned"))?.clone();
+        let mut patches = Vec::new();
+        if let Some((_, bytes, descriptor)) = old {
+            let header = pm_render_contract::validate_inpaint_bundle(descriptor,&bytes)?;
+            for patch in header.patches {
+                for rect in subtract_repair_rect(patch.source_rect,operation.rect) {
+                    let [ax,ay,_,_] = patch.atlas_rect;
+                    let mut rgba = Vec::with_capacity(rect[2] as usize*rect[3] as usize*4);
+                    for row in 0..rect[3] {
+                        let offset = ((ay+rect[1]-patch.source_rect[1]+row) as usize*descriptor.width as usize
+                            +(ax+rect[0]-patch.source_rect[0]) as usize)*4;
+                        rgba.extend_from_slice(bytes.get(offset..offset+rect[2] as usize*4).context("invalid repair atlas row")?);
+                    }
+                    patches.push((rect,rgba));
+                }
+            }
+        }
+        if patches.len() >= 16 { bail!("Remove exceeds the 16 patch cache budget"); }
+        let mapping = self.engine.remove_patch(operation)?;
+        patches.push((operation.rect,mapping.as_slice().to_vec()));
+        let borrowed = patches.iter().map(|(rect,rgba)| (*rect,rgba.as_slice())).collect::<Vec<_>>();
+        self.set_inpaint_patches_locked(&source,&borrowed)?;
+        Ok(self.accepted_inpaint_revision.load(Ordering::Acquire))
+    }
+
     pub fn set_inpaint_patches(&self, patches: &[([u32; 4], &[u8])]) -> Result<()> {
         let _transition = self
             .source_transition
@@ -811,6 +870,10 @@ impl ProductHalideEngine {
             .expect("product halide source lock")
             .clone()
             .context("no Halide source loaded")?;
+        self.set_inpaint_patches_locked(&source,patches)
+    }
+
+    fn set_inpaint_patches_locked(&self, source: &ActiveSource, patches: &[([u32;4], &[u8])]) -> Result<()> {
         let built = if patches.is_empty() {
             build_inpaint_bundle(source.width, source.height, source.source_revision, &[])?
         } else {
@@ -1495,9 +1558,35 @@ fn natural_cubic_eval(points: &[(f32, f32)], x: f32) -> f32 {
         + (t3 - t2) * h * m[i + 1]
 }
 
+/// Keep only old geometry outside the cumulative replacement rectangle.
+fn subtract_repair_rect(old: [u32;4], new: [u32;4]) -> Vec<[u32;4]> {
+    let [x,y,w,h] = old;
+    let left = x.max(new[0]);
+    let top = y.max(new[1]);
+    let right = (x+w).min(new[0]+new[2]);
+    let bottom = (y+h).min(new[1]+new[3]);
+    if left >= right || top >= bottom { return vec![old]; }
+    [[x,y,w,top-y], [x,bottom,w,y+h-bottom],
+     [x,top,left-x,bottom-top], [right,top,x+w-right,bottom-top]]
+        .into_iter().filter(|r| r[2] != 0 && r[3] != 0).collect()
+}
+
 #[cfg(test)]
 mod patch_tests {
     use super::*;
+
+    #[test]
+    fn replacement_trims_only_overlap_and_preserves_old_repair_area() {
+        let old = [2,3,8,7];
+        let pieces = subtract_repair_rect(old,[4,5,3,2]);
+        assert_eq!(pieces.iter().map(|r| r[2]*r[3]).sum::<u32>(),8*7-3*2);
+        for y in 3..10 { for x in 2..10 {
+            let retained = pieces.iter().filter(|r| x>=r[0] && y>=r[1] && x<r[0]+r[2] && y<r[1]+r[3]).count();
+            assert_eq!(retained,usize::from(!(4..7).contains(&x) || !(5..7).contains(&y)));
+        }}
+        assert!(subtract_repair_rect(old,[0,0,100,100]).is_empty());
+        assert_eq!(subtract_repair_rect(old,[10,10,2,2]),vec![old]);
+    }
 
     #[test]
     fn active_source_snapshots_share_the_immutable_pixel_buffer() {

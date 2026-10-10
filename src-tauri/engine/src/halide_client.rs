@@ -451,6 +451,47 @@ impl HalideClient {
         Ok(())
     }
 
+    /// Read-only evaluation against the exact accepted source and repair cache.
+    pub fn remove_patch(&mut self, operation: &pm_render_contract::RemoveOperation) -> Result<ReadOnlyMapping> {
+        let mut packet = self.remove_request(operation, false)?;
+        match packet.message {
+            Message::RemovePatchReady { operation: returned, descriptor } if &returned == operation => {
+                if descriptor.revision != packet.request_id { bail!("Remove patch mapping correlation mismatch"); }
+                let fd = packet.fds.pop().context("Remove patch response has no sealed mapping")?;
+                Ok(ReadOnlyMapping::from_received(fd, descriptor)?)
+            }
+            other => bail!("unexpected Remove patch response: {other:?}"),
+        }
+    }
+
+    pub fn remove_scores(&mut self, operation: &pm_render_contract::RemoveOperation) -> Result<[f32;48]> {
+        let packet = self.remove_request(operation, true)?;
+        match packet.message {
+            Message::RemoveScoresReady { operation: returned, scores } if &returned == operation =>
+                scores.try_into().map_err(|_| anyhow!("Remove must return exactly 48 scores")),
+            other => bail!("unexpected Remove scores response: {other:?}"),
+        }
+    }
+
+    fn remove_request(&mut self, operation: &pm_render_contract::RemoveOperation, scoring: bool) -> Result<Packet> {
+        operation.validate()?;
+        let active = self.lifecycle.active_snapshot().context("Remove requires an active source")?;
+        if (operation.source_id,operation.source_revision) != (active.source_id,active.source_revision) {
+            bail!("Remove source identity is stale");
+        }
+        let request = if scoring { Message::RemoveScores { operation: operation.clone() } }
+            else { Message::RemovePatch { operation: operation.clone() } };
+        let deadline = Instant::now() + LARGE_SIDECAR_DEADLINE;
+        let request_id = next_request_id(&mut self.next_request_id)?;
+        self.send_before(request_id,&request,&[],deadline,"Remove evaluation").map_err(AttemptError::into_error)?;
+        let packet = self.recv_before(deadline,"Remove evaluation").map_err(AttemptError::into_error)?;
+        if packet.request_id != request_id { bail!("Remove response correlation mismatch"); }
+        if let Message::Error { code, retryable, ref detail } = packet.message {
+            return Err(AttemptError::worker(code,retryable,detail.clone()).into_error());
+        }
+        Ok(packet)
+    }
+
     pub fn source_rgb_statistics(
         &mut self,
         source_analysis_revision: u64,

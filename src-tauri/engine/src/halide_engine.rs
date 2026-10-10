@@ -218,6 +218,14 @@ impl HalideEngine {
         self.client()?.load_sidecar(kind, mapping, source_revision)
     }
 
+    pub fn remove_patch(&self, operation: &pm_render_contract::RemoveOperation) -> Result<pm_render_contract::ReadOnlyMapping> {
+        self.client()?.remove_patch(operation)
+    }
+
+    pub fn remove_scores(&self, operation: &pm_render_contract::RemoveOperation) -> Result<[f32;48]> {
+        self.client()?.remove_scores(operation)
+    }
+
     pub fn source_rgb_statistics(
         &self,
         snapshot: RevisionSnapshot,
