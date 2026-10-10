@@ -1,0 +1,355 @@
+//! Per-photo editor history. A gesture is explicit; independent edits never merge by time.
+use std::collections::HashMap;
+
+use anyhow::{bail, Result};
+use pm_engine::AdjustParams;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::CurveBank;
+
+/// Includes the baseline; at most 199 undoable edits remain after eviction.
+pub const HISTORY_LIMIT: usize = 200;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EditorSnapshot {
+    pub params: AdjustParams,
+    pub curves: CurveBank,
+    pub local_curves: HashMap<u8, CurveBank>,
+    pub local_masks: Value,
+    #[serde(default)]
+    pub tool_state: Value,
+    #[serde(default)]
+    pub param_extras: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HistoryStep {
+    pub label: String,
+    pub snapshot: EditorSnapshot,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum HistoryAction {
+    Undo,
+    Redo,
+    Jump(usize),
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PhotoHistory {
+    steps: Vec<HistoryStep>,
+    cursor: usize,
+    #[serde(skip)]
+    gesture: bool,
+    #[serde(skip)]
+    merge_paths: Option<Vec<String>>,
+}
+
+impl PhotoHistory {
+    pub fn steps(&self) -> &[HistoryStep] {
+        &self.steps
+    }
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+    pub fn can_undo(&self) -> bool {
+        self.cursor > 0 && !self.steps.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        self.cursor + 1 < self.steps.len()
+    }
+
+    /// Call once on pointer down in the common editor container, before values change.
+    pub fn begin_gesture(&mut self) {
+        self.gesture = true;
+        self.merge_paths = None;
+    }
+
+    /// Call on pointer release/cancel, focus loss and photo switches.
+    pub fn end_gesture(&mut self) {
+        self.gesture = false;
+        self.merge_paths = None;
+    }
+
+    pub fn record(
+        &mut self,
+        before: EditorSnapshot,
+        after: EditorSnapshot,
+        label: Option<&str>,
+    ) -> Result<bool> {
+        let before_json = serde_json::to_value(&before)?;
+        let after_json = serde_json::to_value(&after)?;
+        if before_json == after_json {
+            return Ok(false);
+        }
+        let mut paths = Vec::new();
+        changed_paths("", &before_json, &after_json, &mut paths);
+        // localMasks mirrors engine banks/curves; its newly created slots are not another action.
+        if paths
+            .iter()
+            .any(|p| p.starts_with("/params/lt") || p.starts_with("/local_curves/"))
+        {
+            paths.retain(|p| !p.starts_with("/local_masks/"));
+        }
+        if paths.iter().any(|p| p.starts_with("/local_curves/")) {
+            paths.retain(|p| !p.starts_with("/params/ltCurveActive/"));
+        }
+        // A curve point changes x/y together and insertion changes the array length.
+        for path in &mut paths {
+            if path.starts_with("/curves/") || path.starts_with("/local_curves/") {
+                *path = path.split('/').take(3).collect::<Vec<_>>().join("/");
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        if self.steps.is_empty() {
+            self.steps.push(HistoryStep {
+                label: "初始状态".into(),
+                snapshot: before,
+            });
+            self.cursor = 0;
+        }
+        // Truncating first ensures an edit after undo always creates a new branch.
+        self.steps.truncate(self.cursor + 1);
+        let merge = label.is_none()
+            && self.gesture
+            && self.merge_paths.as_ref() == Some(&paths)
+            && self.cursor > 0;
+        if merge {
+            let returned_to_start = self
+                .steps
+                .get(self.cursor - 1)
+                .map(|step| serde_json::to_value(&step.snapshot))
+                .transpose()?
+                .as_ref()
+                == Some(&after_json);
+            if returned_to_start {
+                self.steps.pop();
+                self.cursor -= 1;
+                self.merge_paths = None;
+                return Ok(true);
+            }
+            if let Some(step) = self.steps.get_mut(self.cursor) {
+                step.snapshot = after;
+            }
+        } else {
+            self.steps.push(HistoryStep {
+                label: label
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| edit_label(&paths)),
+                snapshot: after,
+            });
+            self.cursor = self.steps.len() - 1;
+        }
+        self.merge_paths = if self.gesture && label.is_none() {
+            Some(paths)
+        } else {
+            None
+        };
+        self.enforce_limit();
+        Ok(true)
+    }
+
+    pub fn apply(&mut self, action: HistoryAction) -> Option<EditorSnapshot> {
+        self.end_gesture();
+        let index = match action {
+            HistoryAction::Undo if self.can_undo() => self.cursor - 1,
+            HistoryAction::Redo if self.can_redo() => self.cursor + 1,
+            HistoryAction::Jump(index) if index < self.steps.len() && index != self.cursor => index,
+            _ => return None,
+        };
+        let snapshot = self.steps.get(index)?.snapshot.clone();
+        self.cursor = index;
+        Some(snapshot)
+    }
+
+    /// Validate persisted cursor/state before accepting a project from disk.
+    pub fn validate(&mut self, current: &EditorSnapshot) -> Result<()> {
+        if self.steps.is_empty() {
+            if self.cursor != 0 {
+                bail!("empty history has an invalid cursor");
+            }
+            return Ok(());
+        }
+        let Some(step) = self.steps.get(self.cursor) else {
+            bail!("history cursor is out of range");
+        };
+        if serde_json::to_value(&step.snapshot)? != serde_json::to_value(current)? {
+            bail!("history current snapshot does not match photo state");
+        }
+        self.enforce_limit();
+        self.end_gesture();
+        Ok(())
+    }
+
+    fn enforce_limit(&mut self) {
+        if self.steps.len() <= HISTORY_LIMIT {
+            return;
+        }
+        // Keep the current step even when loading a larger history with an early cursor.
+        let front = (self.steps.len() - HISTORY_LIMIT).min(self.cursor);
+        self.steps.drain(..front);
+        self.cursor -= front;
+        self.steps.truncate(HISTORY_LIMIT);
+    }
+}
+
+fn changed_paths(path: &str, before: &Value, after: &Value, out: &mut Vec<String>) {
+    if before == after {
+        return;
+    }
+    match (before, after) {
+        (Value::Object(a), Value::Object(b)) => {
+            let mut keys: Vec<_> = a.keys().chain(b.keys()).collect();
+            keys.sort();
+            keys.dedup();
+            for key in keys {
+                changed_paths(
+                    &format!("{path}/{key}"),
+                    a.get(key).unwrap_or(&Value::Null),
+                    b.get(key).unwrap_or(&Value::Null),
+                    out,
+                );
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                changed_paths(&format!("{path}/{index}"), a, b, out);
+            }
+        }
+        _ => out.push(path.into()),
+    }
+}
+
+fn edit_label(paths: &[String]) -> String {
+    let first = paths.first().map(String::as_str).unwrap_or("");
+    if paths.iter().all(|p| p.starts_with("/curves/")) {
+        return "主曲线".into();
+    }
+    if first.starts_with("/local_curves/") {
+        return "局部曲线".into();
+    }
+    if first.starts_with("/local_masks/") {
+        return "局部蒙版".into();
+    }
+    if first.starts_with("/tool_state/") {
+        return "工具编辑".into();
+    }
+    if paths.len() != 1 {
+        return "综合调整".into();
+    }
+    let name = first.strip_prefix("/params/").unwrap_or(first);
+    match name {
+        "exposure" => "曝光",
+        "contrast" => "对比度",
+        "highlights" => "高光",
+        "shadows" => "阴影",
+        "whites" => "白色",
+        "blacks" => "黑色",
+        "brightness" => "亮度",
+        "saturation" => "饱和度",
+        "vibrance" => "自然饱和度",
+        "kelvin" => "色温",
+        "tint" => "色调",
+        "texture" => "纹理",
+        "clarity" => "清晰度",
+        "dehaze" => "祛雾",
+        "sharpness" => "锐化",
+        "skinSmooth" => "磨皮",
+        "skinGlow" => "水润",
+        "skinWhiten" => "美白",
+        _ if name.starts_with("hsl/") => "HSL 调整",
+        _ if name.starts_with("lt") => "局部调整",
+        _ => "参数调整",
+    }
+    .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn snapshot(exposure: f32) -> EditorSnapshot {
+        let mut params = AdjustParams::default();
+        params.exposure = exposure;
+        EditorSnapshot {
+            params,
+            curves: std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)]),
+            local_curves: HashMap::new(),
+            local_masks: serde_json::json!({}),
+            tool_state: serde_json::json!({}),
+            param_extras: Map::new(),
+        }
+    }
+
+    #[test]
+    fn undo_redo_jump_branch_and_noop() {
+        let mut h = PhotoHistory::default();
+        assert!(!h.record(snapshot(0.0), snapshot(0.0), None).unwrap());
+        h.record(snapshot(0.0), snapshot(1.0), None).unwrap();
+        h.record(snapshot(1.0), snapshot(2.0), None).unwrap();
+        assert_eq!(h.apply(HistoryAction::Undo).unwrap().params.exposure, 1.0);
+        assert_eq!(h.apply(HistoryAction::Redo).unwrap().params.exposure, 2.0);
+        assert_eq!(
+            h.apply(HistoryAction::Jump(0)).unwrap().params.exposure,
+            0.0
+        );
+        assert!(h.apply(HistoryAction::Jump(999)).is_none());
+        h.record(snapshot(0.0), snapshot(3.0), None).unwrap();
+        assert!(!h.can_redo());
+        assert_eq!(h.steps().len(), 2);
+        assert_eq!(h.apply(HistoryAction::Undo).unwrap().params.exposure, 0.0);
+    }
+
+    #[test]
+    fn drag_merges_only_same_changed_fields_within_one_gesture() {
+        let mut h = PhotoHistory::default();
+        h.begin_gesture();
+        h.record(snapshot(0.0), snapshot(1.0), None).unwrap();
+        h.record(snapshot(1.0), snapshot(2.0), None).unwrap();
+        assert_eq!(h.steps().len(), 2);
+        let mut other = snapshot(2.0);
+        other.params.contrast = 12.0;
+        h.record(snapshot(2.0), other.clone(), None).unwrap();
+        assert_eq!(h.steps().len(), 3);
+        h.end_gesture();
+        let mut next = other.clone();
+        next.params.contrast = 24.0;
+        h.record(other, next, None).unwrap();
+        assert_eq!(h.steps().len(), 4);
+        h.apply(HistoryAction::Jump(1));
+        assert_eq!(h.apply(HistoryAction::Undo).unwrap().params.exposure, 0.0);
+    }
+
+    #[test]
+    fn history_capacity_and_invalid_saved_cursor() {
+        let mut h = PhotoHistory::default();
+        for n in 0..HISTORY_LIMIT + 5 {
+            h.record(snapshot(n as f32), snapshot((n + 1) as f32), None)
+                .unwrap();
+        }
+        assert_eq!(h.steps().len(), HISTORY_LIMIT);
+        assert_eq!(h.cursor(), HISTORY_LIMIT - 1);
+        h.cursor = usize::MAX;
+        assert!(h.validate(&snapshot(0.0)).is_err());
+    }
+
+    #[test]
+    fn drag_returning_to_start_leaves_no_undo_step_and_curve_drag_merges() {
+        let mut h = PhotoHistory::default();
+        h.begin_gesture();
+        h.record(snapshot(0.0), snapshot(1.0), None).unwrap();
+        h.record(snapshot(1.0), snapshot(0.0), None).unwrap();
+        assert!(!h.can_undo());
+        let before = snapshot(0.0);
+        let mut after = before.clone();
+        after.curves[0].insert(1, (0.5, 0.6));
+        h.record(before, after.clone(), None).unwrap();
+        let mut moved = after.clone();
+        moved.curves[0][1] = (0.6, 0.7);
+        h.record(after, moved, None).unwrap();
+        assert_eq!(h.steps().len(), 2);
+        assert_eq!(h.apply(HistoryAction::Undo).unwrap().curves[0].len(), 2);
+    }
+}

@@ -3,7 +3,13 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use gpui_kit::{Entity, Image, RenderImage};
 use pm_engine::{AdjustParams, SourceRgbStatistics};
 
-use crate::project::{CurveBank, Project, ProjectSummary, SaveDebouncer};
+use crate::project::{
+    history::{EditorSnapshot, HistoryAction, PhotoHistory},
+    CurveBank, PhotoEntry, Project, ProjectSummary, SaveDebouncer,
+};
+
+#[path = "panels/history.rs"]
+pub mod history_panel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppMode {
@@ -70,15 +76,77 @@ impl Default for ProjectState {
 
 impl ProjectState {
     pub fn sync_from_editor(&mut self, index: usize, editor: &EditorState) {
+        self.sync_from_editor_named(index, editor, None);
+    }
+
+    /// Use a Chinese label for discrete reset/preset/tool commands; ordinary controls use None.
+    pub fn sync_from_editor_named(
+        &mut self,
+        index: usize,
+        editor: &EditorState,
+        label: Option<&str>,
+    ) {
         if let Some(project) = self.store.as_mut() {
-            project.sync_photo(
-                index,
-                editor.params,
-                editor.curves.clone(),
-                &editor.local_curves,
-            );
+            let result = project.edit_photo(index, label, |photo| {
+                if let Some(masks) = &editor.local_masks {
+                    photo.local_masks = masks.clone();
+                }
+                if let Some(tools) = &editor.tool_state {
+                    photo.tool_state = tools.clone();
+                }
+                photo.set_editor_snapshot(
+                    editor.params,
+                    editor.curves.clone(),
+                    &editor.local_curves,
+                );
+            });
+            if let Err(error) = result {
+                eprintln!("[pixelmaster] history capture failed: {error:#}");
+                return;
+            }
             self.save_debouncer.schedule(project);
         }
+    }
+
+    pub fn current_history(&self) -> Option<&PhotoHistory> {
+        Some(&self.store.as_ref()?.photos.get(self.current?)?.history)
+    }
+
+    /// Ends every photo's pending gesture before starting the current one.
+    pub fn begin_history_gesture(&mut self) {
+        self.end_history_gesture();
+        if let Some(photo) = self
+            .store
+            .as_mut()
+            .and_then(|p| self.current.and_then(|i| p.photos.get_mut(i)))
+        {
+            photo.history.begin_gesture();
+        }
+    }
+
+    pub fn end_history_gesture(&mut self) {
+        if let Some(project) = &mut self.store {
+            for photo in &mut project.photos {
+                photo.history.end_gesture();
+            }
+        }
+    }
+
+    /// Returns the full restored snapshot for bridge/tool refresh; does not record an edit.
+    pub fn apply_history(
+        &mut self,
+        editor: &mut EditorState,
+        action: HistoryAction,
+    ) -> Option<EditorSnapshot> {
+        self.end_history_gesture();
+        let project = self.store.as_mut()?;
+        let snapshot = project
+            .photos
+            .get_mut(self.current?)?
+            .apply_history(action)?;
+        editor.restore_snapshot(&snapshot);
+        self.save_debouncer.schedule(project);
+        Some(snapshot)
     }
 }
 
@@ -86,6 +154,9 @@ pub struct EditorState {
     pub params: AdjustParams,
     pub curves: CurveBank,
     pub local_curves: HashMap<u8, CurveBank>,
+    /// None preserves loaded metadata until the main photo-loading path calls restore_photo.
+    pub local_masks: Option<serde_json::Value>,
+    pub tool_state: Option<serde_json::Value>,
     pub mode: AppMode,
     pub mask_overlay: Option<Arc<RenderImage>>,
     pub mask_overlay_enabled: bool,
@@ -97,6 +168,21 @@ pub struct EditorState {
 }
 
 impl EditorState {
+    pub fn restore_photo(&mut self, photo: &PhotoEntry) {
+        self.restore_snapshot(&photo.editor_snapshot());
+    }
+
+    pub fn restore_snapshot(&mut self, snapshot: &EditorSnapshot) {
+        self.params = snapshot.params;
+        self.curves = snapshot.curves.clone();
+        self.local_curves = snapshot.local_curves.clone();
+        self.local_masks = Some(snapshot.local_masks.clone());
+        self.tool_state = Some(snapshot.tool_state.clone());
+        self.mask_overlay = None;
+        self.mask_overlay_enabled = false;
+        self.mask_hover = None;
+    }
+
     pub fn set_mode(&mut self, mode: AppMode) {
         self.set_tool(mode, None);
     }
@@ -138,6 +224,8 @@ impl Default for EditorState {
             params: AdjustParams::default(),
             curves: std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)]),
             local_curves: HashMap::new(),
+            local_masks: None,
+            tool_state: None,
             // Nothing is loaded at startup; begin in the library rather than an empty editor.
             mode: AppMode::Library,
             mask_overlay: None,
@@ -225,6 +313,52 @@ pub struct AppEntities {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_state_restore_does_not_record_again_and_tool_metadata_round_trips() {
+        let mut state = ProjectState::default();
+        state.store = Some(Project {
+            version: 2,
+            current: 0,
+            path: None,
+            photos: vec![
+                PhotoEntry::new("a.ARW".into()),
+                PhotoEntry::new("b.ARW".into()),
+            ],
+        });
+        state.current = Some(0);
+        let mut editor = EditorState::default();
+        editor.restore_photo(&state.store.as_ref().unwrap().photos[0]);
+        state.begin_history_gesture();
+        editor.params.exposure = 1.0;
+        state.sync_from_editor(0, &editor);
+        editor.params.exposure = 2.0;
+        state.sync_from_editor(0, &editor);
+        state.end_history_gesture();
+        editor.tool_state =
+            Some(serde_json::json!({"crop":{"angle":5},"remove":{"strokes":[1,2]}}));
+        editor.local_masks = Some(serde_json::json!({"custom:0":{"brush":[[0.2,0.3]]}}));
+        state.sync_from_editor_named(0, &editor, Some("工具与蒙版"));
+        assert_eq!(state.current_history().unwrap().steps().len(), 3);
+        state
+            .apply_history(&mut editor, HistoryAction::Undo)
+            .unwrap();
+        assert_eq!(editor.params.exposure, 2.0);
+        assert_eq!(editor.tool_state, Some(serde_json::json!({})));
+        state.sync_from_editor(0, &editor);
+        assert_eq!(state.current_history().unwrap().steps().len(), 3);
+        assert!(state.current_history().unwrap().can_redo());
+        let restored = state
+            .apply_history(&mut editor, HistoryAction::Redo)
+            .unwrap();
+        assert_eq!(restored.tool_state["crop"]["angle"], 5);
+        assert!(restored.local_masks["custom:0"]["brush"].is_array());
+        state.current = Some(1);
+        editor.restore_photo(&state.store.as_ref().unwrap().photos[1]);
+        assert!(!state.current_history().unwrap().can_undo());
+        assert_eq!(editor.params.exposure, 0.0);
+        assert_eq!(editor.tool_state, Some(serde_json::json!({})));
+    }
 
     #[test]
     fn dependent_errors_do_not_replace_the_load_failure() {

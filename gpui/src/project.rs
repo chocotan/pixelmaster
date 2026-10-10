@@ -14,6 +14,10 @@ use serde::{
 };
 use serde_json::{Map, Value};
 
+#[path = "history.rs"]
+pub mod history;
+use history::{EditorSnapshot, HistoryAction, PhotoHistory};
+
 pub type Curve = Vec<(f32, f32)>;
 pub type CurveBank = [Curve; 4];
 
@@ -28,6 +32,9 @@ pub struct PhotoEntry {
     pub curves: CurveBank,
     pub local_curves: HashMap<u8, CurveBank>,
     pub local_masks: Value,
+    /// Persisted at photo.toolState; crop/remove tools store their JSON here.
+    pub tool_state: Value,
+    pub history: PhotoHistory,
     extras: Map<String, Value>,
     photo_extras: Map<String, Value>,
 }
@@ -40,6 +47,8 @@ impl PhotoEntry {
             curves: identity_curves(),
             local_curves: HashMap::new(),
             local_masks: Value::Object(Map::new()),
+            tool_state: Value::Object(Map::new()),
+            history: PhotoHistory::default(),
             extras: Map::new(),
             photo_extras: Map::new(),
         }
@@ -55,6 +64,32 @@ impl PhotoEntry {
         self.curves = curves;
         self.local_curves = local_curves.clone();
         merge_local_snapshot(&mut self.local_masks, &self.params, local_curves);
+    }
+
+    pub fn editor_snapshot(&self) -> EditorSnapshot {
+        EditorSnapshot {
+            params: self.params,
+            curves: self.curves.clone(),
+            local_curves: self.local_curves.clone(),
+            local_masks: self.local_masks.clone(),
+            tool_state: self.tool_state.clone(),
+            param_extras: self.extras.clone(),
+        }
+    }
+
+    pub fn restore_snapshot(&mut self, snapshot: &EditorSnapshot) {
+        self.params = snapshot.params;
+        self.curves = snapshot.curves.clone();
+        self.local_curves = snapshot.local_curves.clone();
+        self.local_masks = snapshot.local_masks.clone();
+        self.tool_state = snapshot.tool_state.clone();
+        self.extras = snapshot.param_extras.clone();
+    }
+
+    pub fn apply_history(&mut self, action: HistoryAction) -> Option<EditorSnapshot> {
+        let snapshot = self.history.apply(action)?;
+        self.restore_snapshot(&snapshot);
+        Some(snapshot)
     }
 }
 
@@ -101,6 +136,11 @@ impl Serialize for PhotoEntry {
             serde_json::to_value(&self.path).map_err(S::Error::custom)?,
         );
         photo.insert("params".into(), Value::Object(params));
+        photo.insert("toolState".into(), self.tool_state.clone());
+        photo.insert(
+            "history".into(),
+            serde_json::to_value(&self.history).map_err(S::Error::custom)?,
+        );
         Value::Object(photo).serialize(serializer)
     }
 }
@@ -125,6 +165,15 @@ impl<'de> Deserialize<'de> for PhotoEntry {
         };
         let top_curves = photo.remove("curves");
         let top_local_masks = photo.remove("localMasks");
+        let tool_state = photo
+            .remove("toolState")
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let history = photo
+            .remove("history")
+            .map(serde_json::from_value::<PhotoHistory>)
+            .transpose()
+            .map_err(D::Error::custom)?
+            .unwrap_or_default();
         let mut photo_extras = Map::new();
         for (key, value) in photo {
             if is_legacy_param_key(&key) {
@@ -160,15 +209,25 @@ impl<'de> Deserialize<'de> for PhotoEntry {
         for key in known_param_keys() {
             extras.remove(&key);
         }
-        Ok(Self {
+        // These aliases are emitted from the typed fields, so they are not opaque metadata.
+        extras.remove("neutralGraySmooth");
+        extras.remove("waterySmooth");
+        let mut entry = Self {
             path,
             params: adjusted,
             curves,
             local_curves,
             local_masks,
+            tool_state,
+            history,
             extras,
             photo_extras,
-        })
+        };
+        entry
+            .history
+            .validate(&entry.editor_snapshot())
+            .map_err(D::Error::custom)?;
+        Ok(entry)
     }
 }
 
@@ -215,7 +274,9 @@ impl Project {
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let tmp = path.with_file_name(format!(
             "{}.tmp.{}.{}",
-            path.file_name().and_then(|name| name.to_str()).unwrap_or("project.pmp"),
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("project.pmp"),
             std::process::id(),
             TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         ));
@@ -278,8 +339,33 @@ impl Project {
         curves: CurveBank,
         local_curves: &HashMap<u8, CurveBank>,
     ) {
-        if let Some(photo) = self.photos.get_mut(index) {
+        if let Err(error) = self.edit_photo(index, None, |photo| {
             photo.set_editor_snapshot(params, curves, local_curves);
+        }) {
+            eprintln!("[pixelmaster] history capture failed: {error:#}");
+        }
+    }
+
+    /// Common transaction for editor, mask and tool JSON changes. Named edits are discrete.
+    pub fn edit_photo(
+        &mut self,
+        index: usize,
+        label: Option<&str>,
+        edit: impl FnOnce(&mut PhotoEntry),
+    ) -> Result<bool> {
+        let photo = self
+            .photos
+            .get_mut(index)
+            .context("photo index is out of range")?;
+        let before = photo.editor_snapshot();
+        edit(photo);
+        let after = photo.editor_snapshot();
+        match photo.history.record(before.clone(), after, label) {
+            Ok(changed) => Ok(changed),
+            Err(error) => {
+                photo.restore_snapshot(&before);
+                Err(error)
+            }
         }
     }
 }
@@ -297,9 +383,14 @@ fn save_pending(pending: &mut HashMap<PathBuf, Project>) -> Result<()> {
     let mut errors = Vec::new();
     pending.retain(|_, project| match project.save() {
         Ok(()) => false,
-        Err(error) => { errors.push(format!("{error:#}")); true }
+        Err(error) => {
+            errors.push(format!("{error:#}"));
+            true
+        }
     });
-    if !errors.is_empty() { bail!("{}", errors.join("; ")); }
+    if !errors.is_empty() {
+        bail!("{}", errors.join("; "));
+    }
     Ok(())
 }
 
@@ -313,11 +404,17 @@ impl SaveDebouncer {
                 loop {
                     match rx.recv_timeout(Duration::from_millis(500)) {
                         Ok(SaveMessage::Schedule(project)) => {
-                            if let Some(path) = project.path.clone() { pending.insert(path, project); }
+                            if let Some(path) = project.path.clone() {
+                                pending.insert(path, project);
+                            }
                         }
-                        Ok(SaveMessage::Flush(reply)) => { let _ = reply.send(save_pending(&mut pending)); }
+                        Ok(SaveMessage::Flush(reply)) => {
+                            let _ = reply.send(save_pending(&mut pending));
+                        }
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Err(error) = save_pending(&mut pending) { eprintln!("[pixelmaster] project save failed: {error:#}"); }
+                            if let Err(error) = save_pending(&mut pending) {
+                                eprintln!("[pixelmaster] project save failed: {error:#}");
+                            }
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
                             let _ = save_pending(&mut pending);
@@ -336,13 +433,17 @@ impl SaveDebouncer {
 
     pub fn flush(&self) -> Result<()> {
         let (tx, rx) = mpsc::channel();
-        self.tx.send(SaveMessage::Flush(tx)).map_err(|_| anyhow::anyhow!("save thread stopped"))?;
+        self.tx
+            .send(SaveMessage::Flush(tx))
+            .map_err(|_| anyhow::anyhow!("save thread stopped"))?;
         rx.recv().context("save thread stopped before flush")?
     }
 }
 
 impl Drop for SaveDebouncer {
-    fn drop(&mut self) { let _ = self.flush(); }
+    fn drop(&mut self) {
+        let _ = self.flush();
+    }
 }
 
 pub fn project_root() -> Result<PathBuf> {
@@ -548,9 +649,7 @@ fn merge_local_snapshot(value: &mut Value, params: &AdjustParams, curves: &HashM
             }
             continue;
         }
-        let slot = map
-            .entry(key)
-            .or_insert_with(|| Value::Object(Map::new()));
+        let slot = map.entry(key).or_insert_with(|| Value::Object(Map::new()));
         let Some(slot) = slot.as_object_mut() else {
             continue;
         };
@@ -617,22 +716,134 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_full_snapshot_photo_isolation_and_disk_restore() {
+        let path = std::env::temp_dir().join(format!(
+            "pixelmaster-history-{}-{}.pmp",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut project = Project {
+            version: 2,
+            current: 0,
+            path: Some(path.clone()),
+            photos: vec![
+                PhotoEntry::new("a.ARW".into()),
+                PhotoEntry::new("b.ARW".into()),
+            ],
+        };
+        project.edit_photo(0, Some("曲线与蒙版"), |photo| {
+            photo.params.exposure = 1.25;
+            photo.params.lt_adjustment_bank[0] = 0.7;
+            photo.params.lt_curve_active[0] = 1;
+            photo.curves[0].insert(1, (0.5, 0.7));
+            photo.local_curves.insert(0, photo.curves.clone());
+            photo.local_masks = serde_json::json!({"1:0":{"brush":[[0.2,0.3]],"opacity":0.8}});
+            photo.tool_state = serde_json::json!({"crop":{"rect":[0.1,0.2,0.8,0.9]},"remove":{"strokes":[[0.1,0.2]]}});
+            photo.extras.insert("futureParam".into(), serde_json::json!({"strength":7}));
+            photo.set_editor_snapshot(photo.params, photo.curves.clone(), &photo.local_curves.clone());
+        }).unwrap();
+        let edited = serde_json::to_value(project.photos[0].editor_snapshot()).unwrap();
+        let mut b = AdjustParams::default();
+        b.contrast = 25.0;
+        project.sync_photo(1, b, identity_curves(), &HashMap::new());
+        project.photos[0]
+            .apply_history(HistoryAction::Undo)
+            .unwrap();
+        assert_eq!(project.photos[0].params.exposure, 0.0);
+        assert_eq!(project.photos[1].params.contrast, 25.0);
+        project.save().unwrap();
+        let mut restored = Project::load(&path).unwrap();
+        assert!(restored.photos[0].history.can_redo());
+        let redo = restored.photos[0]
+            .apply_history(HistoryAction::Redo)
+            .unwrap();
+        assert_eq!(serde_json::to_value(redo).unwrap(), edited);
+        restored.save().unwrap();
+        let restored = Project::load(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(restored.photos[0].editor_snapshot()).unwrap(),
+            edited
+        );
+        assert_eq!(restored.photos[1].history.steps().len(), 2);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn history_local_slider_first_slot_and_repeated_drag_are_one_step() {
+        let mut project = Project {
+            version: 2,
+            current: 0,
+            path: None,
+            photos: vec![PhotoEntry::new("a.ARW".into())],
+        };
+        project.photos[0].history.begin_gesture();
+        for value in [0.1, 0.2, 0.3] {
+            let mut params = AdjustParams::default();
+            params.lt_adjustment_bank[0] = value;
+            project.sync_photo(0, params, identity_curves(), &HashMap::new());
+        }
+        assert_eq!(project.photos[0].history.steps().len(), 2);
+        project.photos[0].history.end_gesture();
+        let mut params = project.photos[0].params;
+        params.lt_adjustment_bank[0] = 0.4;
+        project.sync_photo(0, params, identity_curves(), &HashMap::new());
+        assert_eq!(project.photos[0].history.steps().len(), 3);
+        let saved = serde_json::to_value(&project).unwrap();
+        let mut loaded: Project = serde_json::from_value(saved).unwrap();
+        assert_eq!(
+            loaded.photos[0]
+                .apply_history(HistoryAction::Undo)
+                .unwrap()
+                .params
+                .lt_adjustment_bank[0],
+            0.3
+        );
+    }
+
+    #[test]
     fn debounce_keeps_pending_saves_for_each_project() {
-        let root = std::env::temp_dir().join(format!("pixelmaster-save-{}-{}", std::process::id(), SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_nanos()));
+        let root = std::env::temp_dir().join(format!(
+            "pixelmaster-save-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
         fs::create_dir(&root).unwrap();
-        let a = Project { version: 2, current: -1, photos: vec![], path: Some(root.join("a.pmp")) };
-        let b = Project { path: Some(root.join("b.pmp")), ..a.clone() };
+        let a = Project {
+            version: 2,
+            current: -1,
+            photos: vec![],
+            path: Some(root.join("a.pmp")),
+        };
+        let b = Project {
+            path: Some(root.join("b.pmp")),
+            ..a.clone()
+        };
         let saves = SaveDebouncer::new();
         saves.schedule(&a);
         saves.schedule(&b);
         thread::sleep(Duration::from_millis(900));
-        assert!(a.path.as_ref().unwrap().exists(), "switching projects discarded A's pending save");
+        assert!(
+            a.path.as_ref().unwrap().exists(),
+            "switching projects discarded A's pending save"
+        );
         assert!(b.path.as_ref().unwrap().exists());
         let mut updated = a.clone();
         updated.photos.push(PhotoEntry::new(root.join("photo.png")));
         saves.schedule(&updated);
         saves.flush().unwrap();
-        assert_eq!(Project::load(a.path.as_ref().unwrap()).unwrap().photos.len(), 1);
+        assert_eq!(
+            Project::load(a.path.as_ref().unwrap())
+                .unwrap()
+                .photos
+                .len(),
+            1
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -693,19 +904,33 @@ mod tests {
         let mut project: Project = serde_json::from_value(input).unwrap();
         assert_eq!(project.photos[0].params.lt_adjustment_bank[0], 1.0);
         assert_eq!(project.photos[0].params.lt_curve_active[0], 1);
-        project.sync_photo(0, AdjustParams::default(), identity_curves(), &HashMap::new());
+        project.sync_photo(
+            0,
+            AdjustParams::default(),
+            identity_curves(),
+            &HashMap::new(),
+        );
         project.path = Some(PathBuf::from("/tmp/test.pmp"));
         let output = serde_json::to_value(&project).unwrap();
         let slot = &output["photos"][0]["params"]["localMasks"]["1:0"];
         assert_eq!(slot["vendorNote"], "keep");
-        assert!(slot.get("ltExposure").is_none() && slot.get("hsl").is_none() && slot.get("curves").is_none());
-        assert!(output["photos"][0]["params"]["localMasks"].get("1:0").is_some());
+        assert!(
+            slot.get("ltExposure").is_none()
+                && slot.get("hsl").is_none()
+                && slot.get("curves").is_none()
+        );
+        assert!(output["photos"][0]["params"]["localMasks"]
+            .get("1:0")
+            .is_some());
         let reloaded: Project = serde_json::from_value(output).unwrap();
         assert_eq!(reloaded.photos[0].params.lt_adjustment_bank[0], 0.0);
         assert_eq!(reloaded.photos[0].params.lt_hsl_bank[0], 0.0);
         assert_eq!(reloaded.photos[0].params.lt_curve_active[0], 0);
         assert!(reloaded.photos[0].local_curves.is_empty());
-        assert!(reloaded.photos[0].local_masks.as_object().is_some_and(|masks| masks.contains_key("1:0")));
+        assert!(reloaded.photos[0]
+            .local_masks
+            .as_object()
+            .is_some_and(|masks| masks.contains_key("1:0")));
     }
 
     #[test]
