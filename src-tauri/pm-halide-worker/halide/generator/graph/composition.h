@@ -21,6 +21,7 @@ inline Halide::Expr manual_repair_at(const Halide::Func &lookup,const MetadataRe
 }
 inline constexpr int kBwEnabled=1610, kBwMixBase=1611, kColorGradingBase=1619;
 inline constexpr int kColorGradingEnabled=1631, kGradingBlending=1632, kGradingBalance=1633;
+inline constexpr int GRAIN_ROUGHNESS=1719;
 inline constexpr float kLightcraftBandHues[8]={0.5101099610f,0.9210542440f,1.916153312f,
     2.487289429f,-2.883094788f,-1.678377032f,-1.155968547f,-0.2840927839f};
 

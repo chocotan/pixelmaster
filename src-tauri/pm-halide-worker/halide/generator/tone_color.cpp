@@ -647,8 +647,9 @@ public:
     Expr crop_height=sqrt(p(1772)*p(1772)+p(1775)*p(1775));
     Expr pixel_scale=min(cast<float>(canvas_width)/max(select(p(1770)>0.5f,crop_width,cast<float>(source_full_width)),1.0f),
         cast<float>(canvas_height)/max(select(p(1770)>0.5f,crop_height,cast<float>(source_full_height)),1.0f));
-    Expr finish_grain=composition::lightcraft_grain_offset(full_x+0.5f,full_y+0.5f,
-        max(source_full_width,source_full_height),pixel_scale,final_luma,p);
+    Expr finish_grain=composition::grain_offset(global_x,global_y,
+        clamp(final_luma*finish_gain,0.0f,1.0f),p) *
+        (0.8f+clamp(p(composition::GRAIN_ROUGHNESS),0.0f,1.0f)*0.4f);
     finish_controls(x, y, c) =
         select(c == 0, finish_gain, c == 1, finish_grain, 0.0f);
     Func composed_rgb{"u6_composed_rgb"};
