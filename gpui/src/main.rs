@@ -130,7 +130,7 @@ impl PixelMaster {
                 });
             }
             if exit {
-                        view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
+                view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
                 let _ = view
                     .bridge
                     .submit_render(view.entities.editor.read(cx).params, 4096, 4096);
@@ -138,17 +138,27 @@ impl PixelMaster {
             cx.notify();
         });
         let history = cx.new(|cx| panels::history::HistoryPanel::new(cx, entities.project.clone()));
-        let remove_session=cx.new(|_|panels::remove::RemoveSession::new(Default::default(),false));
-        let remove=cx.new(|cx|panels::remove::RemovePanel::new(remove_session.clone(),cx));
-        let remove_canvas=cx.new(|cx|panels::remove::RemoveCanvas::new(remove_session.clone(),cx));
-        let remove_events=cx.subscribe(&remove_session,|view,_,event:&panels::remove::RemoveChange,cx|{
-            view.entities.editor.update(cx,|editor,cx|{
-                editor.tool_state=Some(serde_json::to_value(&event.0).unwrap_or_default());cx.notify();
-            });
-            let editor=view.entities.editor.clone();view.entities.project.update(cx,|project,cx|{
-                if let Some(index)=project.current{project.sync_from_editor_named(index,editor.read(cx),Some("移除修复"));}cx.notify();
-            });
-        });
+        let remove_session =
+            cx.new(|_| panels::remove::RemoveSession::new(Default::default(), false));
+        let remove = cx.new(|cx| panels::remove::RemovePanel::new(remove_session.clone(), cx));
+        let remove_canvas =
+            cx.new(|cx| panels::remove::RemoveCanvas::new(remove_session.clone(), cx));
+        let remove_events = cx.subscribe(
+            &remove_session,
+            |view, _, event: &panels::remove::RemoveChange, cx| {
+                view.entities.editor.update(cx, |editor, cx| {
+                    editor.tool_state = Some(serde_json::to_value(&event.0).unwrap_or_default());
+                    cx.notify();
+                });
+                let editor = view.entities.editor.clone();
+                view.entities.project.update(cx, |project, cx| {
+                    if let Some(index) = project.current {
+                        project.sync_from_editor_named(index, editor.read(cx), Some("移除修复"));
+                    }
+                    cx.notify();
+                });
+            },
+        );
         let history_events = cx.subscribe(
             &history,
             |view, _, action: &project::history::HistoryAction, cx| {
@@ -333,7 +343,8 @@ impl PixelMaster {
     fn switch_mode(&mut self, mode: AppMode, cx: &mut Context<Self>) {
         self.finish_crop_if_open(cx);
         self.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
-        self.canvas.update(cx, |v,cx| v.set_remove_canvas(None,cx));
+        self.canvas
+            .update(cx, |v, cx| v.set_remove_canvas(None, cx));
         if mode != AppMode::AiRetouch {
             self.mask_panel_open = false;
         }
@@ -911,7 +922,13 @@ impl PixelMaster {
                         AppMode::Develop,
                         InspectorTab::History,
                     ),
-                    ("tool-remove",IconName::Settings2,"移除",AppMode::Develop,InspectorTab::Remove),
+                    (
+                        "tool-remove",
+                        IconName::Settings2,
+                        "移除",
+                        AppMode::Develop,
+                        InspectorTab::Remove,
+                    ),
                 ]
                 .into_iter()
                 .map(|(id, icon, label, target_mode, target_tab)| {
@@ -929,8 +946,13 @@ impl PixelMaster {
                             }
                             view.finish_crop_if_open(cx);
                             view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
-                            view.canvas.update(cx, |v,cx| v.set_remove_canvas(
-                                (target_tab == InspectorTab::Remove).then_some(view.remove_canvas.clone()),cx));
+                            view.canvas.update(cx, |v, cx| {
+                                v.set_remove_canvas(
+                                    (target_tab == InspectorTab::Remove)
+                                        .then_some(view.remove_canvas.clone()),
+                                    cx,
+                                )
+                            });
                             view.entities.editor.update(cx, |editor, cx| {
                                 editor.set_tool(target_mode, Some(target_tab));
                                 cx.notify();

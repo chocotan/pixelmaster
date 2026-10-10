@@ -577,6 +577,7 @@ int main() {
     render_params(156) = 50.0f;
     render_params(165) = 1.0f;
     render_params(167) = 50.0f;
+    render_params(1719) = 0.5f;
     render_params(168) = -8.0f;
     render_params(169) = -2.5f;
     render_params(170) = 0.0f;

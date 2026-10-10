@@ -34,7 +34,10 @@ impl RemoveSession {
     }
     pub fn changed(&self, cx: &mut Context<Self>) {
         cx.emit(RemoveChange(self.tool.document.clone()));
-        cx.emit(RemoveRequest::Visualize{enabled:self.tool.visualize_spots,threshold:self.tool.visualize_threshold});
+        cx.emit(RemoveRequest::Visualize {
+            enabled: self.tool.visualize_spots,
+            threshold: self.tool.visualize_threshold,
+        });
         cx.notify();
     }
     pub fn replace_document(&mut self, document: RemoveDocument, cx: &mut Context<Self>) {
@@ -232,14 +235,33 @@ impl Render for RemovePanel {
             .child("移除 / 修复")
             .child(div().flex().flex_wrap().gap_1().children(buttons))
             .children(rows)
-            .child(div().id("remove-dust").text_sm().child("查找灰尘斑点").on_click(move|_,_,cx|dust.update(cx,|_,cx|cx.emit(RemoveRequest::FindDust))))
-            .child(div().id("remove-refresh").text_sm().child("重新选择源点").on_click(move|_,_,cx|refresh.update(cx,|s,cx|{
-                if let Some(index)=s.tool.selected {
-                    if let Some(spot)=s.tool.document.spots.get(index) {
-                        cx.emit(RemoveRequest::RefreshSource{index,avoid:spot.source_offset});
-                    }
-                }
-            })))
+            .child(
+                div()
+                    .id("remove-dust")
+                    .text_sm()
+                    .child("查找灰尘斑点")
+                    .on_click(move |_, _, cx| {
+                        dust.update(cx, |_, cx| cx.emit(RemoveRequest::FindDust))
+                    }),
+            )
+            .child(
+                div()
+                    .id("remove-refresh")
+                    .text_sm()
+                    .child("重新选择源点")
+                    .on_click(move |_, _, cx| {
+                        refresh.update(cx, |s, cx| {
+                            if let Some(index) = s.tool.selected {
+                                if let Some(spot) = s.tool.document.spots.get(index) {
+                                    cx.emit(RemoveRequest::RefreshSource {
+                                        index,
+                                        avoid: spot.source_offset,
+                                    });
+                                }
+                            }
+                        })
+                    }),
+            )
             .child(
                 div()
                     .id("remove-mask")
@@ -268,7 +290,10 @@ impl Render for RemovePanel {
                     .on_click(move |_, _, cx| {
                         visual.update(cx, |s, cx| {
                             s.tool.visualize_spots = !s.tool.visualize_spots;
-                            cx.emit(RemoveRequest::Visualize{enabled:s.tool.visualize_spots,threshold:s.tool.visualize_threshold});
+                            cx.emit(RemoveRequest::Visualize {
+                                enabled: s.tool.visualize_spots,
+                                threshold: s.tool.visualize_threshold,
+                            });
                             cx.notify();
                         })
                     }),

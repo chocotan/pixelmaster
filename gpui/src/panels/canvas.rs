@@ -173,8 +173,13 @@ impl CanvasView {
         cx.notify();
     }
 
-    pub fn set_remove_canvas(&mut self, remove: Option<Entity<super::remove::RemoveCanvas>>, cx: &mut Context<Self>) {
-        self.remove_canvas=remove;cx.notify();
+    pub fn set_remove_canvas(
+        &mut self,
+        remove: Option<Entity<super::remove::RemoveCanvas>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_canvas = remove;
+        cx.notify();
     }
 
     pub fn start_straighten(&mut self, cx: &mut Context<Self>) {
@@ -524,7 +529,7 @@ impl Render for CanvasView {
         let source_size = render_state.output_source_size();
         let comparing = self.comparing;
         let crop_settings = self.crop_tool.as_ref().map(|crop| crop.read(cx).settings());
-        let remove_canvas=self.remove_canvas.clone();
+        let remove_canvas = self.remove_canvas.clone();
         let crop_guide = self.crop_guide;
         let mask_overlay = if !comparing && self.editor_overlay_enabled(cx) {
             self.editor.read(cx).mask_overlay.clone()
@@ -549,6 +554,7 @@ impl Render for CanvasView {
         let _ = render_state;
 
         let frame_bounds_view = view.clone();
+        let remove_bounds = remove_canvas.clone();
         let image_layer = frame.map(|frame| {
             canvas(
                 move |bounds, _, cx| {
@@ -556,6 +562,16 @@ impl Render for CanvasView {
                         v.viewport_origin = bounds.origin;
                         v.viewport_size = bounds.size;
                     });
+                    if let Some(remove) = &remove_bounds {
+                        let scale=(bounds.size.width/px(frame_size.0.max(1) as f32))
+                            .min(bounds.size.height/px(frame_size.1.max(1) as f32))*zoom;
+                        let image_size=size(px(frame_size.0 as f32)*scale,px(frame_size.1 as f32)*scale);
+                        let origin=point(bounds.origin.x+(bounds.size.width-image_size.width)/2.0+px(pan_x),bounds.origin.y+(bounds.size.height-image_size.height)/2.0+px(pan_y));
+                        remove.update(cx,|view,cx|view.set_geometry(
+                            crate::remove::ImageViewport{x:f32::from(origin.x),y:f32::from(origin.y),width:f32::from(image_size.width),height:f32::from(image_size.height)},
+                            crate::remove::Point{x:f32::from(origin.x-bounds.origin.x),y:f32::from(origin.y-bounds.origin.y)},
+                            [source_size.0,source_size.1],cx));
+                    }
                     (bounds, frame.clone(), source_frame.clone(), hires.clone(), hires_rect, hires_source.clone(), hires_source_rect, source_size, mask_overlay.clone(), zoom, pan_x, pan_y, comparing)
                 },
                 move |bounds, (viewport, frame, source_frame, hires, hires_rect, hires_source, hires_source_rect, source_size, mask_overlay, zoom, pan_x, pan_y, comparing), window, _| {
@@ -655,7 +671,6 @@ impl Render for CanvasView {
             .min_h_0()
             .overflow_hidden()
             .bg(theme::rgb(theme::CANVAS_BG))
-            .children(remove_canvas)
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
                 down_view.update(cx, |view, cx| {
                     if view.editor.read(cx).point_picker {
@@ -819,6 +834,9 @@ impl Render for CanvasView {
 
         if let Some(image_layer) = image_layer {
             viewport = viewport.child(div().absolute().inset_0().p_5().child(image_layer));
+            if let Some(remove) = remove_canvas {
+                viewport = viewport.child(remove);
+            }
         } else if !status.is_empty() {
             let editor = self.editor.clone();
             viewport = viewport.child(
