@@ -113,16 +113,6 @@ impl CacheManager {
         Ok(())
     }
 
-    pub fn source_rgb_statistics(
-        &mut self,
-        source_id: u64,
-        source_revision: u64,
-        source_analysis_revision: u64,
-        region: pm_render_contract::SourceRgbStatisticsRegion,
-    ) -> Result<pm_render_contract::SourceRgbStatistics> {
-        self.source_rgb_statistics_inner(source_id, source_revision, source_analysis_revision, region)
-    }
-
     pub fn remove(&mut self, op: &pm_render_contract::RemoveOperation, scoring: bool) -> Result<Vec<u8>> {
         let source = self.active.as_mut().ok_or_else(|| anyhow::anyhow!("Remove has no source"))?;
         if source.mapping.descriptor().source_id != op.source_id || source.mapping.descriptor().revision != op.source_revision {
@@ -133,7 +123,7 @@ impl CacheManager {
         source.native.remove(op,scoring)
     }
 
-    fn source_rgb_statistics_inner(
+    pub fn source_rgb_statistics(
         &mut self,
         source_id: u64,
         source_revision: u64,

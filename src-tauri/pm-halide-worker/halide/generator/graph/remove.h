@@ -97,7 +97,7 @@ inline Func pupil(Func src, Expr cx, Expr cy, Expr rx, Expr ry, Expr pet, Expr w
     Expr valid=dx*dx+dy*dy<=1.f && x>=0.f && y>=0.f && x<w && y<h;
     Expr ix=clamp(cast<int>(x),0,w-1), iy=clamp(cast<int>(y),0,h-1);
     Expr red=src(ix,iy,0), green=src(ix,iy,1), blue=src(ix,iy,2);
-    Expr lum=red*0.2627f+green*0.6780f+blue*0.0593f;
+    Expr lum=red*0.2126f+green*0.7152f+blue*0.0722f;
     Func stats;
     stats()=Tuple(sum(select(valid,lum,0.f)),sum(select(valid,1.f,0.f)),maximum(select(valid,lum,0.f)));
     Expr ymax=max(stats()[2],1e-6f), mean=stats()[0]/max(stats()[1],1.f);
@@ -124,13 +124,13 @@ inline SpotGraph eye(Func src, Func detected, Expr pupil_size, Expr darken, Expr
     Expr m=select(pet,1.f-smooth(0.95f,1.2f,distance),1.f-smooth(1.f,1.35f,distance));
     Expr red=src(x,y,0), green=src(x,y,1), blue=src(x,y,2);
     Expr a=m*select(pet,1.f,smooth(0.25f,0.5f,(red-max(green,blue))/max(red,1e-6f)));
-    Expr neutral=select(pet,min(0.2627f*red+0.6780f*green+0.0593f*blue,0.04f)*(1.f-0.85f*darken),
+    Expr neutral=select(pet,min(0.2126f*red+0.7152f*green+0.0722f*blue,0.04f)*(1.f-0.85f*darken),
                         0.5f*(green+blue)*(1.f-0.9f*darken));
     Expr ld=sqrt(pow(cast<float>(x)+0.5f-cx-light_x*r,2)+pow(cast<float>(y)+0.5f-cy-light_y*r,2))/max(r*0.22f,0.5f);
     Expr lm=select(pet && catchlight,1.f-smooth(0.5f,1.f,ld),0.f);
     Func result,coverage;
-    result(x,y,c)=lerp(lerp(src(x,y,c),neutral,a),0.9f,lm);
     coverage(x,y)=max(a,lm);
+    result(x,y,c)=select(coverage(x,y)<=0.f,src(x,y,c),lerp(lerp(src(x,y,c),neutral,a),0.9f,lm));
     return {result,coverage};
 }
 

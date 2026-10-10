@@ -322,6 +322,7 @@ pub fn serve_with_test_configuration(
         if !state.test_request_delay.is_zero() {
             std::thread::sleep(state.test_request_delay);
         }
+        let scoring = matches!(&message, Message::RemoveScores { .. });
         match message {
             Message::HealthCheck => {
                 socket.send(
@@ -421,16 +422,7 @@ pub fn serve_with_test_configuration(
                     )?,
                 }
             }
-            Message::GetSourceRgbStatistics {
-                source_id,
-                source_revision,
-                source_analysis_revision,
-                region,
-            } => {
-                handle_rgb_statistics(&socket, request_id, &mut state, source_id, source_revision, source_analysis_revision, region)?;
-            }
             Message::RemovePatch { operation } | Message::RemoveScores { operation } => {
-                let scoring = matches!(packet.message, Message::RemoveScores { .. });
                 let current = state.sidecars.get(&SidecarKind::Inpaint).map_or(0, |m| m.descriptor().revision);
                 if current != operation.inpaint_revision || !state.cache.descriptor().is_some_and(|d| d.source_id == operation.source_id && d.revision == operation.source_revision) {
                     send_error(&socket, request_id, ErrorCode::StaleRevision, "Remove source/cache revision is stale")?;
@@ -452,7 +444,7 @@ pub fn serve_with_test_configuration(
                 #[cfg(not(feature = "halide-aot"))]
                 { let _ = scoring; send_error(&socket,request_id,ErrorCode::Unsupported,"Remove requires halide-aot")?; }
             }
-            Message::GetSourceRgbStatisticsLegacy {
+            Message::GetSourceRgbStatistics {
                 source_id,
                 source_revision,
                 source_analysis_revision,
@@ -963,6 +955,8 @@ pub fn serve_with_test_configuration(
                 return Ok(());
             }
             Message::Health { .. }
+            | Message::RemovePatchReady { .. }
+            | Message::RemoveScoresReady { .. }
             | Message::CacheStats { .. }
             | Message::SourceRgbStatistics { .. }
             | Message::Frame { .. }
