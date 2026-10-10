@@ -18,6 +18,7 @@ pub use mapping::{
     MappingRole, ReadOnlyMapping, SealedMemfd, MAX_MAPPING_BYTES,
 };
 pub use protocol::{
+    RemoveOperation,
     render_parameter_index, ErrorCode, Message, Packet, ProtocolSocket, RenderParameterBlock,
     RenderPurpose, RevisionDomain, RevisionSnapshot, SidecarDescriptorError, SidecarKind,
     SidecarRevisions, SourceRgbStatistics, SourceRgbStatisticsRegion, WireWorkerState,
