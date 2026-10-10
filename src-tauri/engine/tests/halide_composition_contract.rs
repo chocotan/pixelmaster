@@ -78,7 +78,7 @@ fn final_composition_is_stateless_global_and_fused() {
     assert!(TONE_GENERATOR.contains("u6_finish_controls"));
     assert!(TONE_GENERATOR.contains("u6_composed_rgb"));
     assert!(TONE_GENERATOR.contains("composition::lightcraft_vignette"));
-    assert!(TONE_GENERATOR.contains("composition::lightcraft_grain_offset"));
+    assert!(TONE_GENERATOR.contains("composition::grain_offset"));
 }
 
 #[test]
