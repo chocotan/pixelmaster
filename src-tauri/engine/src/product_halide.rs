@@ -5,13 +5,15 @@
 
 use crate::{
     backend_selection::{resolve_explicit_worker, resolve_product_worker},
-    linear_to_srgb, AdjustParams, CurvePreset, DecodedImage, Frame, HalideBackend, HalideEngine,
-    HalideParameterSnapshot, ResolvedHalideWorker, SourceEncoding,
+    linear_to_srgb, AdjustParams, CurvePreset, DecodedImage, Frame, HalideAiArtifact,
+    HalideBackend, HalideEngine, HalideParameterSnapshot, PreparedAiInput, ResolvedHalideWorker,
+    SourceEncoding,
 };
 use anyhow::{bail, Context, Result};
 use pm_render_contract::{
-    build_inpaint_bundle, ElementType, GpuIdentity, MappingDescriptor, MappingRole, RenderExtent,
-    RenderRegion, RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions,
+    build_inpaint_bundle, AiDiscardReason, AiTransform, ElementType, GpuIdentity, MappingDescriptor,
+    MappingRole, RenderExtent, RenderRegion, RevisionSnapshot, SealedMemfd, SealedTensorBundle,
+    SidecarKind, SidecarRevisions,
     AOT_PIPELINE_REVISION, MAX_INPAINT_PATCH_EDGE, MAX_INPAINT_PATCHES, MAX_PREVIEW_HEIGHT, MAX_PREVIEW_PIXELS, MAX_PREVIEW_WIDTH,
     RENDER_SCHEMA_REVISION,
 };
@@ -113,6 +115,7 @@ pub struct ProductHalideEngine {
     next_local_revision: AtomicU64,
     next_geometry_revision: AtomicU64,
     next_inpaint_revision: AtomicU64,
+    next_ai_revision: AtomicU64,
     accepted_curve_revision: AtomicU64,
     accepted_local_curve_revision: AtomicU64,
     accepted_local_hsl_revision: AtomicU64,
@@ -172,6 +175,7 @@ impl ProductHalideEngine {
             next_local_revision: AtomicU64::new(1),
             next_geometry_revision: AtomicU64::new(1),
             next_inpaint_revision: AtomicU64::new(1),
+            next_ai_revision: AtomicU64::new(1),
             accepted_curve_revision: AtomicU64::new(0),
             accepted_local_curve_revision: AtomicU64::new(0),
             accepted_local_hsl_revision: AtomicU64::new(0),
@@ -810,6 +814,108 @@ impl ProductHalideEngine {
         Ok((id,revision,self.accepted_inpaint_revision.load(Ordering::Acquire)))
     }
 
+    /// Reserve a monotonically increasing AI revision and return the active
+    /// source analysis revision. The caller must use the returned revision for
+    /// both the auxiliary mask and the AI transaction.
+    pub fn next_ai_revisions(&self) -> Result<(u64, u64, u64)> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("source transition lock poisoned"))?;
+        let snapshot = self.engine.active_snapshot()?.context("AI transaction requires an active source")?;
+        let revision = self.next_ai_revision.fetch_add(1, Ordering::Relaxed);
+        Ok((snapshot.source_analysis_revision, revision, revision))
+    }
+
+    /// Load the single channel mask consumed by the worker's LaMa input
+    /// preparation. It is a sidecar so the worker can reject stale masks
+    /// before it renders the source ROI.
+    pub fn load_ai_mask(&self, width: u32, height: u32, bytes: &[u8], revision: u64) -> Result<()> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("source transition lock poisoned"))?;
+        let source = self.source.lock().map_err(|_| anyhow::anyhow!("product source lock poisoned"))?.clone().context("AI mask requires an active source")?;
+        anyhow::ensure!(revision != 0, "AI mask revision must be non-zero");
+        anyhow::ensure!(width > 0 && height > 0, "AI mask extent must be non-zero");
+        anyhow::ensure!(u64::from(width) * u64::from(height) == bytes.len() as u64, "AI mask byte length does not match its extent");
+        let descriptor = MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U8, width, height, 1, source.source_id, revision)?;
+        let mapping = SealedMemfd::create("pm-product-ai-mask", descriptor, bytes)?;
+        self.engine.load_sidecar(SidecarKind::AiMask, mapping, source.source_revision)
+    }
+
+    pub fn prepare_ai_input(&self, model: pm_render_contract::TensorModel, source_analysis_revision: u64, tensor_revision: u64, ai_revision: u64, auxiliary_revision: u64, transform: AiTransform) -> Result<PreparedAiInput> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("source transition lock poisoned"))?;
+        let _transaction = self.render_transaction.lock().map_err(|_| anyhow::anyhow!("product render transaction lock poisoned"))?;
+        self.engine.prepare_ai_input(model, source_analysis_revision, tensor_revision, ai_revision, auxiliary_revision, transform)
+    }
+
+    pub fn postprocess_ai_output(&self, transaction: pm_render_contract::AiTransaction, output: SealedTensorBundle) -> Result<HalideAiArtifact> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("source transition lock poisoned"))?;
+        self.engine.postprocess_ai_output(transaction, output)
+    }
+
+    pub fn cancel_ai_transaction(&self, transaction: pm_render_contract::AiTransaction, reason: AiDiscardReason) -> Result<()> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("source transition lock poisoned"))?;
+        self.engine.cancel_ai_transaction(transaction, reason)
+    }
+
+    /// Append an AI patch while preserving accepted manual and AI repairs. The
+    /// overlap trim is the same ordered-cache rule used by manual Remove.
+    pub fn append_ai_inpaint_patch(&self, rect: [u32; 4], rgba: &[u8]) -> Result<u64> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("source transition lock poisoned"))?;
+        let _transaction = self.render_transaction.lock().map_err(|_| anyhow::anyhow!("product render transaction lock poisoned"))?;
+        let source = self.source.lock().map_err(|_| anyhow::anyhow!("product source lock poisoned"))?.clone().context("AI patch requires an active source")?;
+        anyhow::ensure!(
+            rect[2] > 0
+                && rect[3] > 0
+                && u64::from(rect[0]) + u64::from(rect[2]) <= u64::from(source.width)
+                && u64::from(rect[1]) + u64::from(rect[3]) <= u64::from(source.height),
+            "AI patch is outside its source"
+        );
+        anyhow::ensure!(u64::from(rect[2]) * u64::from(rect[3]) * 4 == rgba.len() as u64, "AI patch byte length does not match its extent");
+        let old = self.inpaint.lock().map_err(|_| anyhow::anyhow!("product inpaint lock poisoned"))?.clone();
+        let mut patches = Vec::new();
+        let mut manual_flags = 0u16;
+        if let Some((_, bytes, descriptor)) = old {
+            anyhow::ensure!(
+                descriptor.source_id == source.source_id,
+                "AI patch cache does not match the active source"
+            );
+            let header = pm_render_contract::validate_inpaint_bundle(descriptor, &bytes)?;
+            anyhow::ensure!(
+                header.source_width == source.width
+                    && header.source_height == source.height
+                    && header.source_revision == source.source_revision,
+                "AI patch cache does not match the active source"
+            );
+            for (index, patch) in header.patches.into_iter().enumerate() {
+                for kept in subtract_repair_rect(patch.source_rect, rect) {
+                    let [ax, ay, _, _] = patch.atlas_rect;
+                    let mut kept_rgba = Vec::with_capacity(kept[2] as usize * kept[3] as usize * 4);
+                    for row in 0..kept[3] {
+                        let atlas_y = u64::from(ay)
+                            + u64::from(kept[1] - patch.source_rect[1])
+                            + u64::from(row);
+                        let atlas_x = u64::from(ax) + u64::from(kept[0] - patch.source_rect[0]);
+                        let offset = (atlas_y
+                            .checked_mul(u64::from(descriptor.width))
+                            .and_then(|value| value.checked_add(atlas_x))
+                            .and_then(|value| value.checked_mul(4))
+                            .and_then(|value| usize::try_from(value).ok()))
+                            .context("invalid repair atlas row")?;
+                        let row_bytes = usize::try_from(u64::from(kept[2]) * 4)
+                            .context("invalid repair atlas row")?;
+                        let end = offset.checked_add(row_bytes).context("invalid repair atlas row")?;
+                        kept_rgba.extend_from_slice(bytes.get(offset..end).context("invalid repair atlas row")?);
+                    }
+                    anyhow::ensure!(patches.len() < 16, "Remove exceeds patch capacity");
+                    if header.manual_flags & (1 << index) != 0 { manual_flags |= 1 << patches.len(); }
+                    patches.push((kept, kept_rgba));
+                }
+            }
+        }
+        anyhow::ensure!(patches.len() < 16, "Remove exceeds patch capacity");
+        patches.push((rect, rgba.to_vec()));
+        let borrowed = patches.iter().map(|(patch_rect, patch_rgba)| (*patch_rect, patch_rgba.as_slice())).collect::<Vec<_>>();
+        self.set_inpaint_patches_locked_with_flags(&source, &borrowed, manual_flags)?;
+        Ok(self.accepted_inpaint_revision.load(Ordering::Acquire))
+    }
+
     /// Scores use the same accepted repaired source as patch evaluation. The
     /// bridge ranks these 48 values and persists the selected source offset.
     pub fn remove_scores(&self, operation: &pm_render_contract::RemoveOperation) -> Result<[f32;48]> {
@@ -840,6 +946,10 @@ impl ProductHalideEngine {
         let mut patches = Vec::new();
         let mut manual_flags=0u16;
         if let Some((_, bytes, descriptor)) = old {
+            anyhow::ensure!(
+                descriptor.source_id == source.source_id,
+                "Remove patch cache does not match the active source"
+            );
             let header = pm_render_contract::validate_inpaint_bundle(descriptor,&bytes)?;
             for (index,patch) in header.patches.into_iter().enumerate() {
                 for rect in subtract_repair_rect(patch.source_rect,operation.rect) {
@@ -899,8 +1009,29 @@ impl ProductHalideEngine {
                     rgba,
                 })
                 .collect::<Vec<_>>();
-            if manual_flags!=0&&tiles.len()!=patches.len(){bail!("manual patch flags do not match tiled ownership");}
-            pm_render_contract::build_inpaint_bundle_with_flags(source.width, source.height, source.source_revision, &owned,manual_flags)?
+            let mut tiled_flags = 0u16;
+            let mut tile_index = 0usize;
+            for (patch_index, (rect, _)) in patches.iter().enumerate() {
+                let tile_count = usize::try_from(rect[2].div_ceil(MAX_INPAINT_PATCH_EDGE))?
+                    .checked_mul(usize::try_from(rect[3].div_ceil(MAX_INPAINT_PATCH_EDGE))?)
+                    .context("inpaint tile count overflow")?;
+                if manual_flags & (1u16 << patch_index) != 0 {
+                    for index in tile_index..tile_index + tile_count {
+                        tiled_flags |= 1u16 << index;
+                    }
+                }
+                tile_index = tile_index
+                    .checked_add(tile_count)
+                    .context("inpaint tile count overflow")?;
+            }
+            anyhow::ensure!(tile_index == tiles.len(), "inpaint tile ownership is inconsistent");
+            pm_render_contract::build_inpaint_bundle_with_flags(
+                source.width,
+                source.height,
+                source.source_revision,
+                &owned,
+                tiled_flags,
+            )?
         };
         let revision = self.next_inpaint_revision.fetch_add(1, Ordering::Relaxed);
         let descriptor = built.mapping_descriptor(source.source_id, revision)?;

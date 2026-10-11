@@ -12,9 +12,17 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gpui_kit::{App, AppContext, AsyncApp, Entity, Image, ImageFormat, RenderImage};
-use image::{Frame as ImageFrame, RgbaImage};
+use image::{Frame as ImageFrame, GrayImage, Luma, RgbaImage};
 use pm_ai::analyzer::{NativePhotoAnalyzer, PhotoAnalysis};
-use pm_engine::{encode_jpeg_turbo, AdjustParams, ProductHalideEngine, SourceRgbStatisticsRegion};
+use pm_ai::inpaint::LamaInpaint;
+use pm_ai::tensor_boundary::PreparedModelExecutor;
+use pm_engine::{
+    encode_jpeg_turbo, AdjustParams, HalideAiArtifactPayload, ProductHalideEngine,
+    SourceRgbStatisticsRegion,
+};
+use pm_render_contract::{
+    AiArtifactKind, AiArtifactPayloadDescriptor, AiDiscardReason, AiTransform, TensorModel,
+};
 
 use crate::{project::CurveBank, state::ExportState};
 
@@ -1919,6 +1927,153 @@ fn reference_params(crop: pm_engine::crop::CropSettings) -> AdjustParams {
     }
 }
 
+fn smoothstep(edge0: f32, edge1: f32, value: f32) -> f32 {
+    let range = (edge1 - edge0).max(1e-6);
+    let t = ((value - edge0) / range).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn lama_mask(spot: &crate::remove::Spot, rect: [u32; 4], source: [u32; 2]) -> Result<GrayImage> {
+    let [x, y, width, height] = rect;
+    let mut mask = GrayImage::from_pixel(width, height, Luma([0]));
+    let radius = spot.radius * source[0].max(source[1]) as f32;
+    anyhow::ensure!(
+        radius.is_finite() && radius > 0.0,
+        "LaMa brush radius is invalid"
+    );
+    let feather = (spot.feather / 100.0).clamp(0.0, 1.0);
+    let inner = radius * (1.0 - feather * 0.8);
+    let opacity = (spot.opacity / 100.0).clamp(0.0, 1.0);
+    for local_y in 0..height {
+        for local_x in 0..width {
+            let source_x = x as f32 + local_x as f32 + 0.5;
+            let source_y = y as f32 + local_y as f32 + 0.5;
+            let distance = spot
+                .points
+                .iter()
+                .map(|point| {
+                    let px = point.x * source[0] as f32;
+                    let py = point.y * source[1] as f32;
+                    (source_x - px).hypot(source_y - py)
+                })
+                .fold(f32::INFINITY, f32::min);
+            let alpha = if distance >= radius {
+                0.0
+            } else if feather <= 0.0 {
+                opacity
+            } else {
+                (1.0 - smoothstep(inner, radius, distance)) * opacity
+            };
+            mask.put_pixel(local_x, local_y, Luma([(alpha * 255.0).round() as u8]));
+        }
+    }
+    anyhow::ensure!(
+        mask.pixels().any(|pixel| pixel[0] > 0),
+        "LaMa brush mask is empty"
+    );
+    Ok(mask)
+}
+
+fn apply_lama_operation(
+    product: &LoadedEngine,
+    spot: &crate::remove::Spot,
+    rect: [u32; 4],
+) -> Result<u64> {
+    let model_path = models_directory().join("lama_fp32_512.onnx");
+    anyhow::ensure!(
+        model_path.is_file()
+            && pm_ai::model_manifest::verify_model_path("lama_fp32_512.onnx", &model_path).is_ok(),
+        "LaMa 模型缺失或未通过 model-manifest.json 校验"
+    );
+    let (source_width, source_height) = product.source_size().context("no source loaded")?;
+    let mask = lama_mask(spot, rect, [source_width, source_height])?;
+    let [x, y, width, height] = rect;
+    let (source_analysis_revision, tensor_revision, ai_revision) = product.next_ai_revisions()?;
+    product.load_ai_mask(width, height, mask.as_raw(), ai_revision)?;
+    let transform = AiTransform {
+        identity: ai_revision,
+        output_width: width,
+        output_height: height,
+        source_from_output: [1.0, 0.0, x as f32, 0.0, 1.0, y as f32],
+    };
+    let prepared = product.prepare_ai_input(
+        TensorModel::Lama,
+        source_analysis_revision,
+        tensor_revision,
+        ai_revision,
+        ai_revision,
+        transform,
+    )?;
+    let transaction = prepared.transaction.clone();
+    let expected_source_id = transaction.source_id;
+    let expected_source_revision = transaction.source_revision;
+    let model_path_str = match model_path.to_str() {
+        Some(path) => path,
+        None => {
+            let error = anyhow::anyhow!("LaMa model path is not valid UTF-8");
+            let _ = product.cancel_ai_transaction(transaction, AiDiscardReason::Cancelled);
+            return Err(error);
+        }
+    };
+    let mut executor = match LamaInpaint::new(model_path_str) {
+        Ok(executor) => executor,
+        Err(error) => {
+            let _ = product.cancel_ai_transaction(transaction, AiDiscardReason::Cancelled);
+            return Err(error).context("LaMa model session creation failed");
+        }
+    };
+    let output = match executor.execute_prepared(prepared) {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = product.cancel_ai_transaction(transaction, AiDiscardReason::Cancelled);
+            return Err(error).context("LaMa inference failed");
+        }
+    };
+    let artifact = match product.postprocess_ai_output(transaction.clone(), output) {
+        Ok(artifact) => artifact,
+        Err(error) => {
+            let _ = product.cancel_ai_transaction(transaction, AiDiscardReason::Cancelled);
+            return Err(error).context("LaMa output postprocessing failed");
+        }
+    };
+    anyhow::ensure!(
+        artifact.descriptor.kind == AiArtifactKind::InpaintPatch,
+        "LaMa worker returned an unexpected artifact kind"
+    );
+    anyhow::ensure!(
+        matches!(
+            artifact.descriptor.payload,
+            AiArtifactPayloadDescriptor::Mapping { .. }
+        ),
+        "LaMa worker returned a tensor instead of an inpaint mapping"
+    );
+    let mapping = match artifact.payload {
+        HalideAiArtifactPayload::Mapping(mapping) => mapping,
+        HalideAiArtifactPayload::Tensor(_) => {
+            anyhow::bail!("LaMa worker returned a tensor payload")
+        }
+    };
+    let descriptor = mapping.descriptor();
+    anyhow::ensure!(
+        descriptor.role == pm_render_contract::MappingRole::Sidecar
+            && descriptor.source_id == expected_source_id
+            && descriptor.revision == ai_revision
+            && descriptor.width == width
+            && descriptor.height == height
+            && descriptor.channels == 4
+            && descriptor.element_type == pm_render_contract::ElementType::U8,
+        "LaMa inpaint mapping extent or format does not match its ROI"
+    );
+    anyhow::ensure!(
+        artifact.descriptor.transaction.source_revision == expected_source_revision
+            && artifact.descriptor.transaction.ai_revision == ai_revision
+            && artifact.descriptor.transaction.transform.output_width == width
+            && artifact.descriptor.transaction.transform.output_height == height,
+        "LaMa worker returned an artifact for a stale transaction"
+    );
+    product.append_ai_inpaint_patch(rect, mapping.as_slice())
+}
+
 fn apply_remove_document(
     engine: Option<&LoadedEngine>,
     document: &crate::remove::RemoveDocument,
@@ -1949,7 +2104,9 @@ fn apply_remove_document(
                 anyhow::bail!("宠物眼修复尚未接入生产 Halide worker，请使用移除、修复或克隆")
             }
             crate::remove::Mode::Lama => {
-                anyhow::bail!("LaMa 修复尚未接入生产 worker，请使用移除、修复或克隆")
+                let revision = apply_lama_operation(product, spot, rect)?;
+                inpaint_revision = revision;
+                continue;
             }
         };
         let offset = spot
