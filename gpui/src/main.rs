@@ -202,7 +202,13 @@ impl PixelMaster {
                         cx.notify();
                     });
                 }
-                panels::remove::RemoveRequest::Visualize { .. } => {}
+                panels::remove::RemoveRequest::Visualize { .. } => {
+                    session.update(cx, |session, cx| {
+                        session.tool.error =
+                            Some("可视化尚未接入生产 Halide worker；请使用移除、修复或克隆".into());
+                        cx.notify();
+                    });
+                }
             },
         );
         let history_events = cx.subscribe(
