@@ -113,6 +113,7 @@ pub enum Cmd {
         params: AdjustParams,
         curves: CurveBank,
         local_curves: HashMap<u8, CurveBank>,
+        remove: crate::remove::RemoveDocument,
         index: usize,
         total: usize,
     },
@@ -250,6 +251,7 @@ pub struct ExportItem {
     pub params: AdjustParams,
     pub curves: CurveBank,
     pub local_curves: HashMap<u8, CurveBank>,
+    pub remove: crate::remove::RemoveDocument,
 }
 
 impl RenderBridge {
@@ -385,6 +387,7 @@ impl RenderBridge {
                     params: item.params,
                     curves: item.curves,
                     local_curves: item.local_curves,
+                    remove: item.remove,
                     index,
                     total,
                 })
@@ -417,6 +420,21 @@ impl RenderBridge {
                 })?;
             }
         }
+        self.submit_render(params, 1536, 1024)
+    }
+
+    /// Restore a persisted Remove document after the source and editor state
+    /// have been queued. The second render is intentional: `restore_editor`
+    /// already queues a source render, while Remove is applied afterwards and
+    /// must be visible in the restored frame as well.
+    pub fn restore_remove(
+        &self,
+        document: crate::remove::RemoveDocument,
+        params: AdjustParams,
+    ) -> Result<()> {
+        self.tx
+            .send(Cmd::ApplyRemove { document })
+            .context("render thread stopped")?;
         self.submit_render(params, 1536, 1024)
     }
 
@@ -900,7 +918,12 @@ fn render_loop(
     let mut last_request: Option<RenderRequest> = None;
     let mut last_loaded: Option<PathBuf> = None;
     let mut last_analysis: Option<PhotoAnalysis> = None;
-    let mut export_viewed: Option<(PathBuf, u64)> = None;
+    let mut export_viewed: Option<(
+        PathBuf,
+        u64,
+        Option<crate::remove::RemoveDocument>,
+        Option<RenderRequest>,
+    )> = None;
     while let Ok(command) = command_rx.recv() {
         match command {
             Cmd::AutoStraighten {
@@ -1209,6 +1232,7 @@ fn render_loop(
                 params,
                 curves,
                 local_curves,
+                remove,
                 index,
                 total,
             } => {
@@ -1218,6 +1242,7 @@ fn render_loop(
                     params,
                     curves,
                     local_curves,
+                    remove,
                     index,
                     total,
                     &event_tx,
@@ -1252,6 +1277,7 @@ fn process_export(
     params: AdjustParams,
     curves: CurveBank,
     local_curves: HashMap<u8, CurveBank>,
+    remove: crate::remove::RemoveDocument,
     index: usize,
     total: usize,
     event_tx: &mpsc::Sender<BridgeEvent>,
@@ -1261,7 +1287,12 @@ fn process_export(
     last_loaded: &mut Option<PathBuf>,
     last_request: &mut Option<RenderRequest>,
     analysis_tx: &mpsc::Sender<AnalysisRequest>,
-    export_viewed: &mut Option<(PathBuf, u64)>,
+    export_viewed: &mut Option<(
+        PathBuf,
+        u64,
+        Option<crate::remove::RemoveDocument>,
+        Option<RenderRequest>,
+    )>,
 ) {
     if index == 0 {
         // 队列首项：记录用户正在查看的照片（而非任一被导出的照片）。
@@ -1269,8 +1300,15 @@ fn process_export(
             (
                 path,
                 engine.as_ref().map_or(0, |engine| engine.source_epoch),
+                None,
+                last_request.clone(),
             )
         });
+    }
+    if let Some((viewed_path, _, viewed_remove, _)) = export_viewed.as_mut() {
+        if viewed_path == &input {
+            *viewed_remove = Some(remove.clone());
+        }
     }
     let _ = event_tx.send(BridgeEvent::ExportProgress {
         index,
@@ -1288,6 +1326,7 @@ fn process_export(
         &params,
         &curves,
         &local_curves,
+        &remove,
         last_loaded,
         analysis_tx,
         epoch.load(Ordering::Acquire),
@@ -1314,7 +1353,7 @@ fn process_export(
     if index + 1 != total {
         return;
     }
-    let Some((path, source_epoch)) = export_viewed.take() else {
+    let Some((path, source_epoch, viewed_remove, viewed_request)) = export_viewed.take() else {
         return;
     };
     let current_epoch = epoch.load(Ordering::Acquire);
@@ -1322,10 +1361,15 @@ fn process_export(
         return;
     }
     if load_source(engine, event_tx, &path, current_epoch, analysis_tx).is_ok() {
-        *last_request = latest
-            .lock()
-            .expect("latest render lock")
-            .take()
+        if let Some(remove) = viewed_remove {
+            if let Err(error) = apply_remove_document(engine.as_ref(), &remove) {
+                let _ = event_tx.send(BridgeEvent::Error(format!(
+                    "恢复导出前的移除修复: {error:#}"
+                )));
+            }
+        }
+        *last_request = viewed_request
+            .or_else(|| latest.lock().expect("latest render lock").take())
             .or_else(|| last_request.clone())
             .map(|mut request| {
                 request.epoch = current_epoch;
@@ -1347,7 +1391,12 @@ fn process_non_render(
     last_request: &mut Option<RenderRequest>,
     last_analysis: &mut Option<PhotoAnalysis>,
     analysis_tx: &mpsc::Sender<AnalysisRequest>,
-    export_viewed: &mut Option<(PathBuf, u64)>,
+    export_viewed: &mut Option<(
+        PathBuf,
+        u64,
+        Option<crate::remove::RemoveDocument>,
+        Option<RenderRequest>,
+    )>,
 ) {
     match command {
         Cmd::ClearSource { epoch } => {
@@ -1545,6 +1594,7 @@ fn process_non_render(
             params,
             curves,
             local_curves,
+            remove,
             index,
             total,
         } => {
@@ -1554,6 +1604,7 @@ fn process_non_render(
                 params,
                 curves,
                 local_curves,
+                remove,
                 index,
                 total,
                 event_tx,
@@ -1662,6 +1713,7 @@ fn export_one(
     params: &AdjustParams,
     curves: &CurveBank,
     local_curves: &HashMap<u8, CurveBank>,
+    remove: &crate::remove::RemoveDocument,
     last_loaded: &mut Option<PathBuf>,
     analysis_tx: &mpsc::Sender<AnalysisRequest>,
     epoch: u64,
@@ -1671,7 +1723,9 @@ fn export_one(
     }
     engine.as_mut().expect("engine initialized").source_epoch = 0;
     let product = engine.as_ref().expect("engine initialized");
-    if last_loaded.as_ref() != Some(input) {
+    // A repair-bearing export must reload even when the same photo was just
+    // viewed/exported: loading clears the prior cumulative repair sidecar.
+    if last_loaded.as_ref() != Some(input) || !remove.spots.is_empty() {
         let decoded =
             pm_engine::decode_file(input).with_context(|| format!("decode {}", input.display()))?;
         product
@@ -1679,6 +1733,7 @@ fn export_one(
             .context("load export source")?;
         *last_loaded = Some(input.clone());
     }
+    apply_remove_document(engine.as_ref(), remove).context("apply Remove for export")?;
     if requires_analysis(params) {
         let (reply, response) = mpsc::channel();
         analysis_tx
@@ -1881,7 +1936,15 @@ fn apply_remove_document(
             crate::remove::Mode::Remove => 0,
             crate::remove::Mode::Heal => 1,
             crate::remove::Mode::Clone => 2,
-            _ => continue,
+            crate::remove::Mode::RedEye => {
+                anyhow::bail!("红眼修复尚未接入生产 Halide worker，请使用移除、修复或克隆")
+            }
+            crate::remove::Mode::PetEye => {
+                anyhow::bail!("宠物眼修复尚未接入生产 Halide worker，请使用移除、修复或克隆")
+            }
+            crate::remove::Mode::Lama => {
+                anyhow::bail!("LaMa 修复尚未接入生产 worker，请使用移除、修复或克隆")
+            }
         };
         let offset = spot
             .source_offset
@@ -2039,7 +2102,7 @@ struct AnalysisRequest {
     reply: Option<mpsc::Sender<Result<PhotoAnalysis>>>,
 }
 
-fn models_directory() -> PathBuf {
+pub(crate) fn models_directory_for_ui() -> PathBuf {
     if let Ok(path) = std::env::var("PM_MODELS") {
         if !path.is_empty() {
             return PathBuf::from(path);
@@ -2061,6 +2124,10 @@ fn models_directory() -> PathBuf {
         .into_iter()
         .find(|path| path.join("scrfd_2.5g_bnkps.onnx").is_file())
         .unwrap_or_else(|| cwd.join("models"))
+}
+
+fn models_directory() -> PathBuf {
+    models_directory_for_ui()
 }
 
 fn analysis_loop(

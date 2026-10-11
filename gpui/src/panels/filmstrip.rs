@@ -98,6 +98,9 @@ impl FilmstripPanel {
         });
         let _ = self.bridge.load_source(path);
         let _ = self.bridge.restore_editor(params, &curves, &local_curves);
+        let _ = self
+            .bridge
+            .restore_remove(crate::remove::from_tool_state(&snapshot.tool_state), params);
     }
 }
 

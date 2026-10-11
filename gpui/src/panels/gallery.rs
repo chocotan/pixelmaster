@@ -148,6 +148,9 @@ impl GalleryPanel {
         });
         let _ = self.bridge.load_source(source);
         let _ = self.bridge.restore_editor(params, &curves, &local_curves);
+        let _ = self
+            .bridge
+            .restore_remove(crate::remove::from_tool_state(&snapshot.tool_state), params);
         true
     }
 
@@ -223,6 +226,9 @@ impl GalleryPanel {
         });
         let _ = self.bridge.load_source(source);
         let _ = self.bridge.restore_editor(params, &curves, &local_curves);
+        let _ = self
+            .bridge
+            .restore_remove(crate::remove::from_tool_state(&snapshot.tool_state), params);
     }
 
     pub fn choose_photos(&self, target: Option<PathBuf>, cx: &mut Context<Self>) {

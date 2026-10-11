@@ -138,8 +138,13 @@ impl PixelMaster {
             cx.notify();
         });
         let history = cx.new(|cx| panels::history::HistoryPanel::new(cx, entities.project.clone()));
-        let remove_session =
-            cx.new(|_| panels::remove::RemoveSession::new(Default::default(), false));
+        let remove_session = cx.new(|_| {
+            let lama_path = bridge::models_directory_for_ui().join("lama_fp32_512.onnx");
+            let lama_available = lama_path.is_file()
+                && pm_ai::model_manifest::verify_model_path("lama_fp32_512.onnx", &lama_path)
+                    .is_ok();
+            panels::remove::RemoveSession::new(Default::default(), lama_available)
+        });
         let remove = cx.new(|cx| panels::remove::RemovePanel::new(remove_session.clone(), cx));
         let remove_canvas =
             cx.new(|cx| panels::remove::RemoveCanvas::new(remove_session.clone(), cx));

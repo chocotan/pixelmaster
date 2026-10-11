@@ -142,6 +142,7 @@ impl ExportPanel {
                 params: photo.params,
                 curves: photo.curves.clone(),
                 local_curves: photo.local_curves.clone(),
+                remove: crate::remove::from_tool_state(&photo.tool_state),
             })
             .collect::<Vec<_>>();
         let name = project_path

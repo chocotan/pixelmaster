@@ -205,6 +205,14 @@ impl RemoveDocument {
     }
 }
 
+/// Read the Remove slice from the persisted editor tool state. Older projects
+/// stored the document directly; newer snapshots keep it under `remove` next
+/// to crop and other tool state.
+pub fn from_tool_state(value: &serde_json::Value) -> RemoveDocument {
+    let candidate = value.get("remove").unwrap_or(value);
+    serde_json::from_value(candidate.clone()).unwrap_or_default()
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImageViewport {
     pub x: f32,
@@ -526,4 +534,44 @@ pub fn dust_spots(width: u32, height: u32, candidates: &[DustCandidate]) -> Resu
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
     found.truncate(60);
     Ok(found.into_iter().map(|(_, s)| s).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document() -> RemoveDocument {
+        RemoveDocument {
+            version: 1,
+            spots: vec![Spot {
+                mode: Mode::Heal,
+                points: vec![Point::new(0.25, 0.5)],
+                source_offset: Some(Point::new(0.1, -0.05)),
+                ..Spot::default()
+            }],
+        }
+    }
+
+    #[test]
+    fn restores_legacy_direct_tool_state() {
+        let value = serde_json::to_value(document()).expect("document serializes");
+        assert_eq!(from_tool_state(&value), document());
+    }
+
+    #[test]
+    fn restores_remove_slice_from_wrapped_tool_state() {
+        let value = serde_json::json!({
+            "crop": { "angle": 2.0 },
+            "remove": serde_json::to_value(document()).expect("document serializes"),
+        });
+        assert_eq!(from_tool_state(&value), document());
+    }
+
+    #[test]
+    fn malformed_tool_state_clears_remove_without_panicking() {
+        assert_eq!(
+            from_tool_state(&serde_json::json!({"remove": []})),
+            RemoveDocument::default()
+        );
+    }
 }
