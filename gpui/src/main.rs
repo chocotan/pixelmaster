@@ -1694,6 +1694,7 @@ fn main() {
                         ..Default::default()
                     },
                     |window, cx| {
+                        window.set_window_title("PixelMaster");
                         let project = cx.new(|_| ProjectState::default());
                         let editor = cx.new(|_| EditorState::default());
                         if source_path.is_some() {

@@ -139,7 +139,11 @@ mapfile -t targets < <(
   exit 3
 }
 
-memory_high_bytes=$((max_rss_bytes * 3 / 4))
+# The CUDA export generator can legitimately approach the hard RSS budget.
+# With no swap, setting MemoryHigh to 75% causes prolonged reclaim throttling
+# instead of a bounded build.  Keep MemoryHigh at the hard ceiling so the
+# cgroup enforces the budget without introducing an artificial stall.
+memory_high_bytes="$max_rss_bytes"
 report="$output_dir/generator-budget-report.txt"
 {
   printf 'schema_version=2\n'

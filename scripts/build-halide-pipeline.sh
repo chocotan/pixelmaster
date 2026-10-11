@@ -412,7 +412,11 @@ command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/de
 }
 canonical_log="$out_dir/canonical-generator-build.log"
 canonical_unit="pixelmaster-halide-canonical-$$-${RANDOM}"
-memory_high_bytes=$((max_generator_rss * 3 / 4))
+# Keep the hard RSS ceiling as the only memory throttle.  A lower
+# MemoryHigh turns the kernel's reclaim pressure into an effectively
+# unbounded stall for the CUDA export generator, even though it remains well
+# below MemoryMax.  The budget still enforces the same hard 3 GiB limit.
+memory_high_bytes="$max_generator_rss"
 systemd-run --user --wait --pipe --collect --unit="$canonical_unit" \
   -p MemoryAccounting=yes \
   -p MemoryHigh="$memory_high_bytes" \
@@ -496,7 +500,7 @@ for identity in "${aot_object_identities[@]}"; do
 done
 if ! diff -u \
   <(printf '%s\n' pm_u1_candidate.o "${aot_object_identities[@]%%:*}" | sort) \
-  <(find "$build_dir" -maxdepth 1 -type f -name 'pm_u*.o' -printf '%f\n' | sort); then
+  <(find "$build_dir" -maxdepth 1 -type f \( -name 'pm_u*.o' -o -name 'pm_remove*.o' \) -printf '%f\n' | sort); then
   echo "generated AOT object set differs from the manifest-backed allowlist" >&2
   exit 4
 fi
