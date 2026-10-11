@@ -1724,8 +1724,14 @@ fn export_one(
     engine.as_mut().expect("engine initialized").source_epoch = 0;
     let product = engine.as_ref().expect("engine initialized");
     // A repair-bearing export must reload even when the same photo was just
-    // viewed/exported: loading clears the prior cumulative repair sidecar.
-    if last_loaded.as_ref() != Some(input) || !remove.spots.is_empty() {
+    // viewed/exported: loading clears the prior cumulative repair sidecar. The
+    // accepted revision check also covers a later export of the same source
+    // with an empty Remove document after an earlier repair-bearing export.
+    let has_accepted_repair = product
+        .repair_state()
+        .map(|(_, _, revision)| revision != 0)
+        .unwrap_or(true);
+    if last_loaded.as_ref() != Some(input) || !remove.spots.is_empty() || has_accepted_repair {
         let decoded =
             pm_engine::decode_file(input).with_context(|| format!("decode {}", input.display()))?;
         product
