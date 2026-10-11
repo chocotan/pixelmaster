@@ -160,6 +160,46 @@ impl PixelMaster {
                 });
             },
         );
+        let remove_requests = cx.subscribe(
+            &remove_session,
+            |view, session, request: &panels::remove::RemoveRequest, cx| match request {
+                panels::remove::RemoveRequest::RefreshSource { index, avoid } => {
+                    let document = session.read(cx).tool.document.clone();
+                    match view.bridge.refresh_remove_source(document, *index, *avoid) {
+                        Ok(candidates) => {
+                            session.update(cx, |session, cx| {
+                                let Some(spot) = session.tool.document.spots.get_mut(*index) else {
+                                    return;
+                                };
+                                if let Some(offset) = candidates.first().copied() {
+                                    spot.source_offset = Some(offset);
+                                    session.tool.selected = Some(*index);
+                                    session.changed(cx);
+                                } else {
+                                    session.tool.error = Some("没有找到合适的源点".into());
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        Err(error) => {
+                            session.update(cx, |session, cx| {
+                                session.tool.error = Some(format!("自动选择源点失败：{error:#}"));
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                panels::remove::RemoveRequest::FindDust => {
+                    session.update(cx, |session, cx| {
+                        session.tool.error = Some(
+                            "灰尘候选检测需要源图候选 Worker，当前照片没有可用候选数据".into(),
+                        );
+                        cx.notify();
+                    });
+                }
+                panels::remove::RemoveRequest::Visualize { .. } => {}
+            },
+        );
         let history_events = cx.subscribe(
             &history,
             |view, _, action: &project::history::HistoryAction, cx| {
@@ -299,6 +339,7 @@ impl PixelMaster {
             crop_events,
             history_events,
             remove_events,
+            remove_requests,
             cx.observe(&entities.render, |_, _, cx| cx.notify()),
             cx.observe(&entities.editor, |view, editor, cx| {
                 let result = editor.read(cx).auto_crop_result.clone();

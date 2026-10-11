@@ -24,6 +24,12 @@ pub enum Cmd {
     ApplyRemove {
         document: crate::remove::RemoveDocument,
     },
+    RefreshRemoveSource {
+        document: crate::remove::RemoveDocument,
+        index: usize,
+        avoid: Option<crate::remove::Point>,
+        reply: mpsc::SyncSender<Result<Vec<crate::remove::Point>>>,
+    },
     AutoStraighten {
         params: AdjustParams,
         epoch: u64,
@@ -494,6 +500,24 @@ impl RenderBridge {
         self.tx
             .send(Cmd::ApplyRemove { document })
             .context("render thread stopped")
+    }
+
+    pub fn refresh_remove_source(
+        &self,
+        document: crate::remove::RemoveDocument,
+        index: usize,
+        avoid: Option<crate::remove::Point>,
+    ) -> Result<Vec<crate::remove::Point>> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .send(Cmd::RefreshRemoveSource {
+                document,
+                index,
+                avoid,
+                reply: reply_tx,
+            })
+            .context("render thread stopped")?;
+        reply_rx.recv().context("render thread stopped")?
     }
 
     pub fn request_hires_region(
@@ -1015,6 +1039,40 @@ fn render_loop(
                     let _ = event_tx.send(BridgeEvent::Error(format!("移除修复: {error:#}")));
                 }
             }
+            Cmd::RefreshRemoveSource {
+                document,
+                index,
+                avoid,
+                reply,
+            } => {
+                let result = (|| -> Result<Vec<crate::remove::Point>> {
+                    let product = engine.as_ref().context("no source loaded")?;
+                    let spot = document.spots.get(index).context("移除操作不存在")?;
+                    let (source_id, source_revision, _) = product.repair_state()?;
+                    let (width, height) = product.source_size().context("no source loaded")?;
+                    let rect = spot.target_roi([width, height], 4.0)?;
+                    let points = spot
+                        .points
+                        .iter()
+                        .map(|p| [p.x * width as f32, p.y * height as f32])
+                        .collect();
+                    let op = pm_render_contract::RemoveOperation {
+                        source_id,
+                        source_revision,
+                        inpaint_revision: 0,
+                        rect,
+                        points,
+                        mode: 2,
+                        radius: (spot.radius * width.max(height) as f32).clamp(1.0, 64.0),
+                        feather: spot.feather / 100.0,
+                        opacity: spot.opacity / 100.0,
+                        offset: [0.0, 0.0],
+                    };
+                    let scores = product.remove_scores(&op)?;
+                    crate::remove::ranked_source_offsets(&scores, spot, [width, height], avoid)
+                })();
+                let _ = reply.send(result);
+            }
             Cmd::SetLocalCurve {
                 record,
                 channel,
@@ -1322,6 +1380,40 @@ fn process_non_render(
             if let Err(error) = apply_remove_document(engine.as_ref(), &document) {
                 let _ = event_tx.send(BridgeEvent::Error(format!("移除修复: {error:#}")));
             }
+        }
+        Cmd::RefreshRemoveSource {
+            document,
+            index,
+            avoid,
+            reply,
+        } => {
+            let result = (|| -> Result<Vec<crate::remove::Point>> {
+                let product = engine.as_ref().context("no source loaded")?;
+                let spot = document.spots.get(index).context("移除操作不存在")?;
+                let (source_id, source_revision, _) = product.repair_state()?;
+                let (width, height) = product.source_size().context("no source loaded")?;
+                let rect = spot.target_roi([width, height], 4.0)?;
+                let points = spot
+                    .points
+                    .iter()
+                    .map(|p| [p.x * width as f32, p.y * height as f32])
+                    .collect();
+                let op = pm_render_contract::RemoveOperation {
+                    source_id,
+                    source_revision,
+                    inpaint_revision: 0,
+                    rect,
+                    points,
+                    mode: 2,
+                    radius: (spot.radius * width.max(height) as f32).clamp(1.0, 64.0),
+                    feather: spot.feather / 100.0,
+                    opacity: spot.opacity / 100.0,
+                    offset: [0.0, 0.0],
+                };
+                let scores = product.remove_scores(&op)?;
+                crate::remove::ranked_source_offsets(&scores, spot, [width, height], avoid)
+            })();
+            let _ = reply.send(result);
         }
         Cmd::RenderSource {
             width,
