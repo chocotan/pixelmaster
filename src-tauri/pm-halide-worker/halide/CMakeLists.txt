@@ -38,6 +38,8 @@ add_halide_generator(pm_generators
   SOURCES
     generator/pm_generators.cpp
     generator/source_cache.cpp
+    generator/denoise_cache.cpp
+    generator/custom_mask.cpp
     generator/remove_cache.cpp
     generator/ai_host.cpp
     generator/warp_cache.cpp
@@ -66,11 +68,20 @@ add_halide_library(pm_u1_candidate
   DEVICE_CODE PM_U1_DEVICE_CODE)
 
 pm_add_aot(pm_u3_source_build pm_u3_source_build)
+foreach(stage prepare gain finish accumulate develop blend)
+  pm_add_aot(pm_denoise_${stage} pm_denoise_${stage})
+endforeach()
+pm_add_aot(pm_custom_mask_raster pm_custom_mask_raster)
+pm_add_aot(pm_custom_mask_overlay pm_custom_mask_overlay)
 pm_add_aot(pm_u3_source_mip pm_u3_source_mip)
 pm_add_aot(pm_u6_detail_guide pm_u6_detail_guide)
 pm_add_aot(pm_u6_inpaint_lookup pm_u6_inpaint_lookup)
 pm_add_aot(pm_remove_patch pm_remove_patch)
 pm_add_aot(pm_remove_scores pm_remove_scores)
+pm_add_aot(pm_remove_preview pm_remove_preview)
+pm_add_aot(pm_remove_eye pm_remove_eye)
+pm_add_aot(pm_remove_dust pm_remove_dust)
+pm_add_aot(pm_remove_visualize pm_remove_visualize)
 pm_add_aot(pm_u3_source_analysis pm_u3_source_analysis)
 pm_add_aot(pm_u8_tone_statistics pm_u8_tone_statistics)
 pm_add_aot(pm_u8_source_rgb_statistics pm_u8_source_rgb_statistics)
@@ -116,18 +127,25 @@ add_halide_library(pm_u5_render_export
   DEVICE_CODE PM_U5_EXPORT_DEVICE_CODE)
 
 add_library(pm_candidate_bridge STATIC runtime/candidate_bridge.cpp)
+add_halide_library(pm_u5_render_hdr
+  FROM pm_generators GENERATOR pm_u5_render FUNCTION_NAME pm_u5_render_hdr
+  USE_RUNTIME pm_runtime TARGETS ${PM_HALIDE_TARGET}
+  PARAMS export_schedule=true float_variant=true
+  HEADER PM_U5_HDR_HEADER C_SOURCE PM_U5_HDR_C_SOURCE DEVICE_CODE PM_U5_HDR_DEVICE_CODE)
 target_link_libraries(pm_candidate_bridge PRIVATE pm_u1_candidate)
 target_compile_options(pm_candidate_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
-add_library(pm_source_bridge STATIC runtime/source_bridge.cpp)
+add_library(pm_source_bridge STATIC runtime/source_bridge.cpp runtime/denoise_bridge.cpp)
 target_link_libraries(pm_source_bridge PRIVATE
-  pm_remove_patch pm_remove_scores
+  pm_denoise_prepare pm_denoise_gain pm_denoise_finish pm_denoise_accumulate pm_denoise_develop pm_denoise_blend
+  pm_custom_mask_raster pm_custom_mask_overlay
+  pm_remove_patch pm_remove_scores pm_remove_preview pm_remove_eye pm_remove_dust pm_remove_visualize
   pm_u3_source_build pm_u3_source_mip pm_u6_detail_guide pm_u6_inpaint_lookup
   pm_u3_source_analysis pm_u8_tone_statistics pm_u8_source_rgb_statistics
   pm_u3_source_preview
   pm_u3_source_preview_affine pm_u4_warp_build pm_u4_byte_sidecar_cache
   pm_u4_float_sidecar_cache pm_u4_mask_cache pm_u4_render_geometry
-  pm_u5_render_preview pm_u5_render_export)
+  pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr)
 target_compile_options(pm_source_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pm_ai_bridge STATIC runtime/ai_bridge.cpp)
@@ -139,16 +157,21 @@ target_compile_options(pm_ai_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(pm_u3_generator_contract tests/generator_contract.cpp)
 target_link_libraries(pm_u3_generator_contract PRIVATE
+  pm_remove_preview pm_remove_eye pm_remove_dust pm_remove_visualize
   pm_u6_detail_guide pm_u6_inpaint_lookup pm_u8_tone_statistics
   pm_u8_source_rgb_statistics
   pm_u3_ai_prepare pm_u3_ai_prepare_affine pm_u3_ai_finite_copy pm_u3_lama_mask_prepare
   pm_u3_ai_argmax pm_u3_mask_resample pm_u3_skin_chroma_reference pm_u3_skin_morphology
   pm_u3_stroke_raster pm_u3_lama_compose pm_u3_lama_restore_compose pm_u3_semantic_mask
   pm_u4_warp_build pm_u4_byte_sidecar_cache pm_u4_float_sidecar_cache
-  pm_u4_mask_cache pm_u4_render_geometry pm_u5_render_preview pm_u5_render_export)
+  pm_u4_mask_cache pm_u4_render_geometry pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr)
 target_compile_options(pm_u3_generator_contract PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
+add_executable(pm_custom_mask_contract tests/custom_mask_contract.cpp)
+target_link_libraries(pm_custom_mask_contract PRIVATE pm_custom_mask_raster pm_custom_mask_overlay)
+target_compile_options(pm_custom_mask_contract PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pm_custom_mask_contract COMMAND pm_custom_mask_contract)
 add_test(NAME pm_u3_generator_contract COMMAND pm_u3_generator_contract)
 add_executable(pm_lightcraft_color_contract tests/lightcraft_color_contract.cpp)
 target_link_libraries(pm_lightcraft_color_contract PRIVATE Halide::Halide)
@@ -156,10 +179,11 @@ target_compile_options(pm_lightcraft_color_contract PRIVATE -Wall -Wextra -Wpeda
 add_test(NAME pm_lightcraft_color_contract COMMAND pm_lightcraft_color_contract)
 
 add_custom_target(pm_u1_artifacts ALL
-  DEPENDS pm_runtime pm_u1_candidate pm_candidate_bridge pm_source_bridge pm_ai_bridge
+  DEPENDS pm_custom_mask_raster pm_custom_mask_overlay pm_custom_mask_contract
+          pm_runtime pm_u1_candidate pm_candidate_bridge pm_source_bridge pm_ai_bridge
           pm_u3_source_build pm_u3_source_mip pm_u6_detail_guide
           pm_u6_inpaint_lookup pm_u3_source_analysis pm_u8_tone_statistics
-          pm_remove_patch pm_remove_scores
+          pm_remove_patch pm_remove_scores pm_remove_preview pm_remove_eye pm_remove_dust pm_remove_visualize
           pm_u8_source_rgb_statistics
           pm_u3_source_preview pm_u3_source_preview_affine
           pm_u3_ai_prepare pm_u3_ai_prepare_affine pm_u3_ai_finite_copy pm_u3_lama_mask_prepare
@@ -168,10 +192,11 @@ add_custom_target(pm_u1_artifacts ALL
           pm_u3_lama_restore_compose pm_u3_semantic_mask
           pm_u4_warp_build pm_u4_byte_sidecar_cache pm_u4_float_sidecar_cache
           pm_u4_mask_cache pm_u4_render_geometry
-          pm_u5_render_preview pm_u5_render_export pm_u3_generator_contract
+          pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr pm_u3_generator_contract
           pm_lightcraft_color_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE}
           ${PM_U5_PREVIEW_HEADER} ${PM_U5_PREVIEW_C_SOURCE}
           ${PM_U5_PREVIEW_DEVICE_CODE}
           ${PM_U5_EXPORT_HEADER} ${PM_U5_EXPORT_C_SOURCE}
-          ${PM_U5_EXPORT_DEVICE_CODE})
+          ${PM_U5_EXPORT_DEVICE_CODE}
+          ${PM_U5_HDR_HEADER} ${PM_U5_HDR_C_SOURCE} ${PM_U5_HDR_DEVICE_CODE})

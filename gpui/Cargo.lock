@@ -5257,6 +5257,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bindgen",
+ "exr",
  "half",
  "image",
  "jpeg-encoder",

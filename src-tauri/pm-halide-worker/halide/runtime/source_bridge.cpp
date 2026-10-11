@@ -1,6 +1,11 @@
 #include "HalideBuffer.h"
+#include "pm_denoise_blend.h"
 #include "pm_remove_patch.h"
+#include "pm_remove_eye.h"
 #include "pm_remove_scores.h"
+#include "pm_remove_preview.h"
+#include "pm_remove_dust.h"
+#include "pm_remove_visualize.h"
 #include "pm_u3_source_analysis.h"
 #include "pm_u3_source_build.h"
 #include "pm_u3_source_mip.h"
@@ -12,6 +17,7 @@
 #include "pm_u4_render_geometry.h"
 #include "pm_u4_warp_build.h"
 #include "pm_u5_render_export.h"
+#include "pm_u5_render_hdr.h"
 #include "pm_u5_render_preview.h"
 #include "pm_u6_detail_guide.h"
 #include "pm_u6_inpaint_lookup.h"
@@ -23,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -49,6 +56,9 @@ struct InpaintCache {
 
 struct SourceCache {
   Buffer<float> linear;
+  Buffer<float> cleaned,blended,blended_guide,blended_statistics;
+  std::vector<Buffer<float>> blended_mips;
+  float blended_amount=-1.0f;
   std::vector<Buffer<float>> mips;
   Buffer<float> detail_guide;
   Buffer<float> analysis;
@@ -229,6 +239,7 @@ constexpr size_t kInpaintHeaderBytes = 552;
 constexpr size_t kInpaintDescriptorOffset = 40;
 constexpr uint32_t kInpaintMaximumPatches = 16;
 constexpr uint32_t kInpaintPatchWords = 8;
+constexpr uint32_t kManualRepairPatchTag = 0x4d414e55u;
 constexpr uint8_t kInpaintMagic[8] = {'P', 'M', 'I', 'P', 'U', '6', 0, 0};
 
 uint32_t read_u32_le(const uint8_t *bytes, size_t offset) {
@@ -258,19 +269,56 @@ bool valid_inpaint_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
 
 } // namespace
 
+extern "C" int pm_source_install_cleaned(void *handle,halide_buffer_t *buffer,char *error,size_t capacity) {
+  auto *cache=static_cast<SourceCache *>(handle);
+  try {
+    if (!cache || !buffer) throw std::runtime_error("invalid cleaned base");
+    Buffer<float> input(*buffer);
+    if (input.width()!=cache->linear.width() || input.height()!=cache->linear.height() || input.channels()!=4)
+      throw std::runtime_error("denoise oriented crop differs from developed original");
+    auto replacement=input.copy();cache->cleaned=std::move(replacement);cache->blended_amount=-1.0f;return 0;
+  } catch (const std::exception &e) {set_error(error,capacity,e.what());return 1;}
+}
+
+static void prepare_denoise_blend(SourceCache *cache,float amount) {
+  if (!std::isfinite(amount) || amount<0 || amount>1) throw std::runtime_error("denoise amount must be in [0,1]");
+  if (amount==0 || amount==cache->blended_amount) return;
+  if (cache->cleaned.dimensions()!=3) throw std::runtime_error("denoise requested without an accepted cleaned base");
+  auto check=[](int status) {if (status) throw std::runtime_error("denoise blend cache AOT failed");};
+  auto linear=Buffer<float>::make_interleaved(cache->linear.width(),cache->linear.height(),4);
+  check(pm_denoise_blend(cache->linear.raw_buffer(),cache->cleaned.raw_buffer(),amount,linear.raw_buffer()));
+  std::vector<Buffer<float>> mips;mips.reserve(14);Buffer<float> *previous=&linear;
+  while (previous->width()>1 || previous->height()>1) {
+    mips.push_back(Buffer<float>::make_interleaved(std::max(1,(previous->width()+1)/2),std::max(1,(previous->height()+1)/2),4));
+    check(pm_u3_source_mip(previous->raw_buffer(),mips.back().raw_buffer()));previous=&mips.back();
+  }
+  Buffer<float> *small=&linear;
+  for (auto &mip:mips) {if (small->width()<=512 && small->height()<=512) break;small=&mip;}
+  auto guide=Buffer<float>::make_interleaved(small->width(),small->height(),2);
+  check(pm_u6_detail_guide(small->raw_buffer(),guide.raw_buffer()));
+  auto analysis=Buffer<float>::make_interleaved(std::min(64,linear.width()),std::min(64,linear.height()),3);
+  check(pm_u3_source_analysis(linear.raw_buffer(),analysis.raw_buffer()));
+  Buffer<float> statistics(3);check(pm_u8_tone_statistics(analysis.raw_buffer(),statistics.raw_buffer()));check(statistics.copy_to_host());
+  cache->blended=std::move(linear);cache->blended_mips=std::move(mips);
+  cache->blended_guide=std::move(guide);cache->blended_statistics=std::move(statistics);cache->blended_amount=amount;
+}
+
 extern "C" int pm_remove_evaluate(void *handle, const float *points,
     uint32_t count, uint32_t mode, const uint32_t *rect, const float *params,
     uint8_t *rgba, size_t rgba_len, float *scores, char *error, size_t capacity) {
   auto *cache = static_cast<SourceCache *>(handle);
-  if (!cache || !points || !rect || !params || count == 0 || count > 1024 || mode > 2 ||
+  if (!cache || !points || !rect || !params || count == 0 || count > 1024 || mode > 4 ||
+      (mode >= 3 && (count != 1 || scores)) ||
       !valid_inpaint_rect(rect[0],rect[1],rect[2],rect[3],cache->linear.width(),cache->linear.height(),1024)) {
     set_error(error,capacity,"invalid Remove arguments"); return 1;
   }
-  for (size_t i=0;i<5;++i) if (!std::isfinite(params[i])) {
+  for (size_t i=0;i<11;++i) if (!std::isfinite(params[i])) {
     set_error(error,capacity,"non-finite Remove parameters"); return 1;
   }
   if (params[0]<1 || params[0]>64 || params[1]<0 || params[1]>1 || params[2]<0 || params[2]>1 ||
-      std::abs(params[3])>cache->linear.width() || std::abs(params[4])>cache->linear.height()) {
+      std::abs(params[3])>cache->linear.width() || std::abs(params[4])>cache->linear.height() ||
+      params[5]<1 || params[5]>64 || params[6]<0 || params[6]>1 || params[7]<0 || params[7]>1 ||
+      (params[8]!=0 && params[8]!=1) || std::abs(params[9])>1 || std::abs(params[10])>1) {
     set_error(error,capacity,"Remove parameters exceed bounds"); return 1;
   }
   for (uint32_t i=0;i<count;++i) if (!std::isfinite(points[2*i]) || !std::isfinite(points[2*i+1]) ||
@@ -297,12 +345,75 @@ extern "C" int pm_remove_evaluate(void *handle, const float *points,
       for (uint32_t i=0;i<count;++i) { pts(i,0)=points[2*i]; pts(i,1)=points[2*i+1]; }
       pts.set_host_dirty();
       auto output=Buffer<uint8_t>::make_interleaved(rgba,rect[2],rect[3],4);
-      status=pm_remove_patch(cache->linear.raw_buffer(),atlas->raw_buffer(),rects->raw_buffer(),lookup->raw_buffer(),pts.raw_buffer(),count,mode,rect[0],rect[1],params[0],params[1],params[2],params[3],params[4],output.raw_buffer());
+      if (mode >= 3) {
+        status=pm_remove_eye(cache->linear.raw_buffer(),atlas->raw_buffer(),rects->raw_buffer(),lookup->raw_buffer(),
+            rect[0],rect[1],mode==4,points[0],points[1],params[0],params[5],params[6],params[7],params[2],
+            int32_t(params[8]),params[9],params[10],output.raw_buffer());
+      } else {
+        status=pm_remove_patch(cache->linear.raw_buffer(),atlas->raw_buffer(),rects->raw_buffer(),lookup->raw_buffer(),pts.raw_buffer(),count,mode,rect[0],rect[1],params[0],params[1],params[2],params[3],params[4],output.raw_buffer());
+      }
       if (status==0) status=output.copy_to_host();
     }
     return pipeline_error(status,error,capacity,"Remove AOT");
   } catch (const std::exception &e) { set_error(error,capacity,e.what()); return 3; }
   catch (...) { set_error(error,capacity,"unknown Remove failure"); return 3; }
+}
+
+extern "C" int pm_remove_source_cache_preview(void *handle, uint32_t x,
+    uint32_t y, uint32_t width, uint32_t height, uint8_t *rgba, size_t byte_len,
+    char *error, size_t capacity) {
+  auto *cache=static_cast<SourceCache *>(handle);
+  if (!cache || !rgba || width>4096 || height>8192 || uint64_t(width)*height>25165824 ||
+      byte_len!=uint64_t(width)*height*4 ||
+      !valid_inpaint_rect(x,y,width,height,cache->linear.width(),cache->linear.height(),8192)) {
+    set_error(error,capacity,"invalid repaired source ROI"); return 1;
+  }
+  try {
+    Buffer<uint8_t> empty_atlas=Buffer<uint8_t>::make_interleaved(1,1,4); empty_atlas.fill(0);
+    Buffer<uint32_t> empty_rects(8,16); empty_rects.fill(0);
+    Buffer<uint8_t> empty_lookup(1,1); empty_lookup.fill(0);
+    auto *atlas=cache->inpaint ? &cache->inpaint->atlas : &empty_atlas;
+    auto *rects=cache->inpaint ? &cache->inpaint->patches : &empty_rects;
+    auto *lookup=cache->inpaint ? &cache->inpaint->lookup : &empty_lookup;
+    auto output=Buffer<uint8_t>::make_interleaved(rgba,width,height,4);
+    int status=pm_remove_preview(cache->linear.raw_buffer(),atlas->raw_buffer(),
+        rects->raw_buffer(),lookup->raw_buffer(),x,y,output.raw_buffer());
+    if (status==0) status=output.copy_to_host();
+    return pipeline_error(status,error,capacity,"repaired source preview AOT");
+  } catch (const std::exception &e) { set_error(error,capacity,e.what()); return 3; }
+  catch (...) { set_error(error,capacity,"unknown repaired source failure"); return 3; }
+}
+
+extern "C" int pm_remove_diagnostics(void *handle, const uint8_t *input,
+    uint32_t width, uint32_t height, uint32_t sensitivity, uint8_t *rgba,
+    size_t byte_len, char *error, size_t capacity) {
+  auto *cache=static_cast<SourceCache *>(handle);
+  if (!cache || !rgba || !width || !height || width>2048 || height>2048 ||
+      (!input && (width>1024 || height>1024)) || sensitivity>100 ||
+      byte_len!=uint64_t(width)*height*4) {
+    set_error(error,capacity,"invalid Remove diagnostic arguments"); return 1;
+  }
+  try {
+    auto output=Buffer<uint8_t>::make_interleaved(rgba,width,height,4);
+    int status;
+    if (input) {
+      auto frame=Buffer<uint8_t>::make_interleaved(const_cast<uint8_t *>(input),width,height,4);
+      frame.set_host_dirty();
+      status=pm_remove_visualize(frame.raw_buffer(),sensitivity,output.raw_buffer());
+    } else {
+      Buffer<uint8_t> empty_atlas=Buffer<uint8_t>::make_interleaved(1,1,4); empty_atlas.fill(0);
+      Buffer<uint32_t> empty_rects(8,16); empty_rects.fill(0);
+      Buffer<uint8_t> empty_lookup(1,1); empty_lookup.fill(0);
+      auto *atlas=cache->inpaint ? &cache->inpaint->atlas : &empty_atlas;
+      auto *rects=cache->inpaint ? &cache->inpaint->patches : &empty_rects;
+      auto *lookup=cache->inpaint ? &cache->inpaint->lookup : &empty_lookup;
+      status=pm_remove_dust(cache->linear.raw_buffer(),atlas->raw_buffer(),rects->raw_buffer(),
+          lookup->raw_buffer(),width,height,sensitivity,output.raw_buffer());
+    }
+    if (status==0) status=output.copy_to_host();
+    return pipeline_error(status,error,capacity,"Remove diagnostics AOT");
+  } catch (const std::exception &e) { set_error(error,capacity,e.what()); return 3; }
+  catch (...) { set_error(error,capacity,"unknown Remove diagnostic failure"); return 3; }
 }
 
 extern "C" int pm_u3_source_cache_create(const uint8_t *rgba_f16,
@@ -528,7 +639,7 @@ extern "C" int pm_u6_source_cache_load_inpaint(
     uint32_t height, uint32_t channels, uint64_t source_revision, char *error,
     size_t error_capacity) {
   auto *cache = static_cast<SourceCache *>(opaque_handle);
-  const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
+  const uint64_t expected=uint64_t(width)*height*4;
   if (cache == nullptr || bytes == nullptr || channels != 4 || width < 256 ||
       width > 2048 || height == 0 || height > 2048 || source_revision == 0 ||
       expected != byte_len || byte_len < kInpaintHeaderBytes ||
@@ -595,9 +706,10 @@ extern "C" int pm_u6_source_cache_load_inpaint(
           return 22;
         }
       }
-      for (uint32_t word = 0; word < kInpaintPatchWords; ++word)
-        replacement->patches(static_cast<int>(word), static_cast<int>(patch)) =
-            words[word];
+      for (uint32_t word = 0; word < 6; ++word)
+        replacement->patches(static_cast<int>(word), static_cast<int>(patch)) = words[word];
+      replacement->patches(6, static_cast<int>(patch)) =
+          (manual_flags & (1u << patch)) != 0 ? kManualRepairPatchTag : 0;
     }
     replacement->patches.set_host_dirty();
     replacement->atlas = Buffer<uint8_t>::make_interleaved(
@@ -822,10 +934,11 @@ extern "C" int pm_u5_source_cache_render_region(
     uint32_t halo, uint8_t *rgba8, size_t byte_len, char *error,
     size_t error_capacity) {
   auto *cache = static_cast<SourceCache *>(opaque_handle);
-  const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
+  const bool hdr=parameters!=nullptr && parameter_count==1792 && parameters[1741]==1.0f;
+  const uint64_t expected=uint64_t(width)*height*(hdr?16:4);
   if (cache == nullptr || parameters == nullptr ||
       parameter_count != 1792 ||
-      (purpose != 0 && purpose != 1) || rgba8 == nullptr || width == 0 ||
+      (purpose != 0 && purpose != 1) || (hdr && (purpose!=1 || width>1024 || height>1024 || parameters[1733]!=1.0f)) || rgba8 == nullptr || width == 0 ||
       height == 0 || expected != byte_len || width > 4096 || height > 8192 ||
       static_cast<uint64_t>(width) * height > 25165824 || halo > 32 ||
       canvas_width == 0 || canvas_height == 0 ||
@@ -928,15 +1041,23 @@ extern "C" int pm_u5_source_cache_render_region(
       color_selection_count = color_buffer->width() / 12;
     }
 
+    prepare_denoise_blend(cache,parameters[1732]);
+    Buffer<float> *render_guide=&cache->detail_guide,*render_statistics=&cache->tone_statistics;
+    if (parameters[1732]>0) {
+      level=&cache->blended;
+      for (auto &mip:cache->blended_mips) {
+        if (level->width()<=int(canvas_width)*2 && level->height()<=int(canvas_height)*2) break;
+        level=&mip;
+      }
+      render_guide=&cache->blended_guide;render_statistics=&cache->blended_statistics;
+    }
     int local_adjustment_count = parameter_count > 174
         ? std::clamp(static_cast<int>(std::lround(parameters[174])), 0,
                      kLocalAdjustmentRecords)
         : 0;
     Buffer<float> parameter_buffer(static_cast<int>(parameter_count));
     std::memcpy(parameter_buffer.data(), parameters, parameter_count * sizeof(float));
-    parameter_buffer(168) = cache->tone_statistics(0);
-    parameter_buffer(169) = cache->tone_statistics(1);
-    parameter_buffer(170) = cache->tone_statistics(2);
+    parameter_buffer(168)=(*render_statistics)(0);parameter_buffer(169)=(*render_statistics)(1);parameter_buffer(170)=(*render_statistics)(2);
     if (local_adjustment_count == 0) {
       const float legacy[12] = {parameters[19], parameters[20], parameters[25], parameters[21],
                                 parameters[22], parameters[23], parameters[24], parameters[151],
@@ -970,9 +1091,13 @@ extern "C" int pm_u5_source_cache_render_region(
       set_error(error, error_capacity, "U5 RGBA8 readback target is not uint32 aligned");
       return 20;
     }
-    Buffer<uint32_t> frame(reinterpret_cast<uint32_t *>(rgba8), static_cast<int>(width), static_cast<int>(height));
+    // CUDA readback owns its float staging buffer. Publish only the completed
+    // byte layout into the sealed mapping after the device copy succeeds.
+    Buffer<> frame=hdr ? Buffer<>(Buffer<float>::make_interleaved(int(width),int(height),4))
+        : Buffer<>(Buffer<uint32_t>(reinterpret_cast<uint32_t *>(rgba8),int(width),int(height)));
+    if (hdr && std::getenv("PM_HALIDE_WORKER_LOG")) std::fprintf(stderr,"[pm-worker] HDR dispatch %ux%u bytes=%zu\n",width,height,byte_len);
     int status = purpose == 0
-        ? pm_u5_render_preview(level->raw_buffer(), cache->detail_guide.raw_buffer(),
+        ? pm_u5_render_preview(level->raw_buffer(),render_guide->raw_buffer(),
               face_mask->raw_buffer(), inpaint_atlas->raw_buffer(), inpaint_lookup->raw_buffer(),
               inpaint_metadata->raw_buffer(), cache->warp.raw_buffer(), local_controls->raw_buffer(),
               local_masks->raw_buffer(), custom_masks->raw_buffer(), local_curve_buffer->raw_buffer(),
@@ -982,7 +1107,7 @@ extern "C" int pm_u5_source_cache_render_region(
               cache->linear.width(), cache->linear.height(), static_cast<int32_t>(canvas_width),
               static_cast<int32_t>(canvas_height), static_cast<int32_t>(origin_x),
               static_cast<int32_t>(origin_y), frame.raw_buffer())
-        : pm_u5_render_export(level->raw_buffer(), cache->detail_guide.raw_buffer(),
+        : (hdr?pm_u5_render_hdr:pm_u5_render_export)(level->raw_buffer(),render_guide->raw_buffer(),
               face_mask->raw_buffer(), inpaint_atlas->raw_buffer(), inpaint_lookup->raw_buffer(),
               inpaint_metadata->raw_buffer(), cache->warp.raw_buffer(), local_controls->raw_buffer(),
               local_masks->raw_buffer(), custom_masks->raw_buffer(), local_curve_buffer->raw_buffer(),
@@ -992,11 +1117,14 @@ extern "C" int pm_u5_source_cache_render_region(
               cache->linear.width(), cache->linear.height(), static_cast<int32_t>(canvas_width),
               static_cast<int32_t>(canvas_height), static_cast<int32_t>(origin_x),
               static_cast<int32_t>(origin_y), frame.raw_buffer());
+    if (hdr && std::getenv("PM_HALIDE_WORKER_LOG")) std::fprintf(stderr,"[pm-worker] HDR AOT status=%d\n",status);
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "U5 render");
     status = frame.copy_to_host();
+    if (hdr && std::getenv("PM_HALIDE_WORKER_LOG")) std::fprintf(stderr,"[pm-worker] HDR readback status=%d\n",status);
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "U5 readback");
+    if (hdr) std::memcpy(rgba8,frame.data(),byte_len);
     return 0;
   } catch (const std::exception &exception) {
     set_error(error, error_capacity, exception.what());
@@ -1082,3 +1210,5 @@ extern "C" int pm_u3_source_cache_render_affine(void *opaque_handle,
 extern "C" void pm_u3_source_cache_destroy(void *opaque_handle) {
   delete static_cast<SourceCache *>(opaque_handle);
 }
+
+#include "custom_mask_bridge.h"

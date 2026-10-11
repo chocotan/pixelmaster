@@ -164,6 +164,14 @@ verify_hash "$halide_root/bin/get_host_target" "$(manifest_value host_target_too
 verify_source "src-tauri/pm-halide-worker/halide/generator/pm_generators.cpp" generator_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/source_cache.cpp" source_cache_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/ai_host.cpp" ai_host_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/remove_cache.cpp" remove_cache_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/remove.h" graph_remove_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/custom_mask.cpp" custom_mask_generator_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/denoise_cache.cpp" denoise_generator_sha256
+verify_source "src-tauri/pm-halide-worker/halide/runtime/denoise_bridge.cpp" denoise_bridge_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/custom_mask.h" custom_mask_graph_sha256
+verify_source "src-tauri/pm-halide-worker/halide/runtime/custom_mask_bridge.h" custom_mask_bridge_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/custom_mask_contract.cpp" custom_mask_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/warp_cache.cpp" warp_cache_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/render.cpp" render_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/tone_color.cpp" tone_color_sha256
@@ -439,12 +447,24 @@ canonical_memory_peak="$(sed -n 's/^[[:space:]]*Memory peak: //p' "$canonical_lo
 ctest --test-dir "$build_dir" --output-on-failure
 
 aot_object_identities=(
+  "pm_denoise_prepare.o:denoise_prepare_object_sha256"
+  "pm_denoise_gain.o:denoise_gain_object_sha256"
+  "pm_denoise_finish.o:denoise_finish_object_sha256"
+  "pm_denoise_accumulate.o:denoise_accumulate_object_sha256"
+  "pm_denoise_develop.o:denoise_develop_object_sha256"
+  "pm_denoise_blend.o:denoise_blend_object_sha256"
+  "pm_custom_mask_raster.o:custom_mask_raster_object_sha256"
+  "pm_custom_mask_overlay.o:custom_mask_overlay_object_sha256"
   "pm_u3_source_build.o:source_build_object_sha256"
   "pm_u3_source_mip.o:source_mip_object_sha256"
   "pm_u6_detail_guide.o:detail_guide_object_sha256"
   "pm_u6_inpaint_lookup.o:inpaint_lookup_object_sha256"
   "pm_remove_patch.o:remove_patch_object_sha256"
   "pm_remove_scores.o:remove_scores_object_sha256"
+  "pm_remove_preview.o:remove_preview_object_sha256"
+  "pm_remove_eye.o:remove_eye_object_sha256"
+  "pm_remove_dust.o:remove_dust_object_sha256"
+  "pm_remove_visualize.o:remove_visualize_object_sha256"
   "pm_u3_source_analysis.o:source_analysis_object_sha256"
   "pm_u8_tone_statistics.o:tone_statistics_object_sha256"
   "pm_u8_source_rgb_statistics.o:source_rgb_statistics_object_sha256"
@@ -469,6 +489,7 @@ aot_object_identities=(
   "pm_u4_render_geometry.o:render_geometry_object_sha256"
   "pm_u5_render_preview.o:tone_color_preview_object_sha256"
   "pm_u5_render_export.o:tone_color_export_object_sha256"
+  "pm_u5_render_hdr.o:tone_color_hdr_object_sha256"
 )
 
 for artifact in \
@@ -488,6 +509,9 @@ for artifact in \
   "$build_dir/pm_u5_render_export.h" \
   "$build_dir/pm_u5_render_export.halide_generated.cpp" \
   "$build_dir/pm_u5_render_export.device_code" \
+  "$build_dir/pm_u5_render_hdr.h" \
+  "$build_dir/pm_u5_render_hdr.halide_generated.cpp" \
+  "$build_dir/pm_u5_render_hdr.device_code" \
   "$build_dir/pm_u3_generator_contract"; do
   [[ -f "$artifact" ]] || { echo "missing generated AOT artifact: $artifact" >&2; exit 4; }
 done
@@ -500,7 +524,7 @@ for identity in "${aot_object_identities[@]}"; do
 done
 if ! diff -u \
   <(printf '%s\n' pm_u1_candidate.o "${aot_object_identities[@]%%:*}" | sort) \
-  <(find "$build_dir" -maxdepth 1 -type f \( -name 'pm_u*.o' -o -name 'pm_remove*.o' \) -printf '%f\n' | sort); then
+  <(find "$build_dir" -maxdepth 1 -type f \( -name 'pm_u*.o' -o -name 'pm_remove*.o' -o -name 'pm_custom_mask*.o' -o -name 'pm_denoise*.o' \) -printf '%f\n' | sort); then
   echo "generated AOT object set differs from the manifest-backed allowlist" >&2
   exit 4
 fi
@@ -530,6 +554,7 @@ ranlib "$bundle"
 expected_bundle_members=(
   candidate_bridge.cpp.o
   source_bridge.cpp.o
+  denoise_bridge.cpp.o
   ai_bridge.cpp.o
   pm_u1_candidate.o
   "${aot_object_identities[@]%%:*}"
@@ -716,6 +741,7 @@ runtime_sha="$(sha256sum "$build_dir/pm_runtime.o" | awk '{print $1}')"
 device_code_sha="$(sha256sum "$build_dir/pm_u1_candidate.device_code" | awk '{print $1}')"
 u5_preview_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_preview.device_code" | awk '{print $1}')
 u5_export_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_export.device_code" | awk '{print $1}')
+u5_hdr_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_hdr.device_code" | awk '{print $1}')
 expected_candidate="$(manifest_value candidate_object_sha256)"
 expected_runtime="$(manifest_value runtime_object_sha256)"
 expected_device="$(manifest_value device_code_sha256)"
@@ -727,7 +753,8 @@ fi
 
 for u5_device_identity in \
   "tone_color_preview_device_code_sha256:$u5_preview_device_code_sha256" \
-  "tone_color_export_device_code_sha256:$u5_export_device_code_sha256"; do
+  "tone_color_export_device_code_sha256:$u5_export_device_code_sha256" \
+  "tone_color_hdr_device_code_sha256:$u5_hdr_device_code_sha256"; do
   key="${u5_device_identity%%:*}"
   actual="${u5_device_identity#*:}"
   expected="$(manifest_value "$key")"
@@ -768,6 +795,14 @@ graph_common_sha256=$(manifest_value graph_common_sha256)
 graph_detail_sha256=$(manifest_value graph_detail_sha256)
 graph_portrait_sha256=$(manifest_value graph_portrait_sha256)
 graph_composition_sha256=$(manifest_value graph_composition_sha256)
+remove_cache_sha256=$(manifest_value remove_cache_sha256)
+graph_remove_sha256=$(manifest_value graph_remove_sha256)
+custom_mask_generator_sha256=$(manifest_value custom_mask_generator_sha256)
+custom_mask_graph_sha256=$(manifest_value custom_mask_graph_sha256)
+custom_mask_bridge_sha256=$(manifest_value custom_mask_bridge_sha256)
+custom_mask_contract_sha256=$(manifest_value custom_mask_contract_sha256)
+denoise_generator_sha256=$(manifest_value denoise_generator_sha256)
+denoise_bridge_sha256=$(manifest_value denoise_bridge_sha256)
 upstream_sources_sha256=$(manifest_value upstream_sources_sha256)
 upstream_verifier_sha256=$(manifest_value upstream_verifier_sha256)
 preview_schedule_sha256=$(manifest_value preview_schedule_sha256)
@@ -802,6 +837,7 @@ shared_memory_widening_negative_verified=true
 u5_max_device_buffer_arguments=$u5_max_device_buffer_arguments
 u5_preview_device_code_sha256=$u5_preview_device_code_sha256
 u5_export_device_code_sha256=$u5_export_device_code_sha256
+u5_hdr_device_code_sha256=$u5_hdr_device_code_sha256
 linked_archive_sha256=$linked_archive_sha256
 max_generator_rss_bytes=$max_generator_rss
 max_generator_seconds=$max_generator_seconds

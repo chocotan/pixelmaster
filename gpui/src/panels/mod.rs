@@ -1,5 +1,7 @@
 pub mod adjustment;
 pub mod canvas;
+pub mod custom_masks;
+pub mod mask_canvas;
 pub mod crop;
 pub mod crop_guides;
 pub mod crop_overlay;
@@ -9,4 +11,5 @@ pub mod gallery;
 pub mod history;
 pub mod local_tone;
 pub mod portrait;
+pub mod presets;
 pub mod remove;

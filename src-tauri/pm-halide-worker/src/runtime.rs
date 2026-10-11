@@ -57,6 +57,15 @@ const _: () = {
 
 #[cfg(feature = "halide-aot")]
 unsafe extern "C" {
+    fn pm_custom_mask_build(handle:*mut c_void,records:*const f32,record_count:u32,slots:*const f32,
+        width:u32,height:u32,diagnostic_slot:i32,bank:*mut u8,bank_len:usize,overlay:*mut u8,overlay_len:usize,
+        overlay_width:u32,overlay_height:u32,source_affine:*const f32,error:*mut c_char,capacity:usize)->i32;
+    fn pm_remove_diagnostics(handle: *mut c_void, input: *const u8, width: u32,
+        height: u32, sensitivity: u32, rgba: *mut u8, byte_len: usize,
+        error: *mut c_char, capacity: usize) -> i32;
+    fn pm_remove_source_cache_preview(handle: *mut c_void, x: u32, y: u32,
+        width: u32, height: u32, rgba: *mut u8, byte_len: usize,
+        error: *mut c_char, capacity: usize) -> i32;
     fn pm_remove_evaluate(handle: *mut c_void, points: *const f32, count: u32,
         mode: u32, rect: *const u32, params: *const f32, rgba: *mut u8,
         rgba_len: usize, scores: *mut f32, error: *mut c_char, capacity: usize) -> i32;
@@ -291,9 +300,48 @@ unsafe impl Send for NativeSourceCache {}
 
 #[cfg(feature = "halide-aot")]
 impl NativeSourceCache {
+    pub(crate) fn denoise_handle(&mut self)->*mut c_void {self.handle}
+    pub fn custom_mask(&mut self,request:&pm_render_contract::CustomMaskRequest)->Result<(Vec<u8>,Option<Vec<u8>>)> {
+        request.validate()?;let controls=request.document.pack_controls()?;let extent=request.proxy_extent();
+        let mut bank=vec![0;extent.pixels() as usize*8];
+        let overlay_descriptor=request.overlay_descriptor()?;
+        let (overlay_width,overlay_height)=overlay_descriptor.map_or((0,0),|d|(d.width,d.height));
+        let mut overlay=overlay_descriptor.map(|d|vec![0;d.byte_len as usize]);
+        let affine=request.diagnostic_transform.as_ref().map_or([
+            request.source_width as f32/extent.width as f32,0.0,0.0,
+            0.0,request.source_height as f32/extent.height as f32,0.0],|t|t.source_from_output);
+        let mut error=[0 as c_char;ERROR_CAPACITY];
+        let status=unsafe {pm_custom_mask_build(self.handle,controls.records.as_ptr().cast(),controls.records.len() as u32,
+            controls.slots.as_ptr().cast(),extent.width,extent.height,request.diagnostic_slot.map_or(-1,i32::from),
+            bank.as_mut_ptr(),bank.len(),overlay.as_mut().map_or(std::ptr::null_mut(),|o|o.as_mut_ptr()),
+            overlay.as_ref().map_or(0,|o|o.len()),overlay_width,overlay_height,affine.as_ptr(),error.as_mut_ptr(),error.len())};
+        check_native(status,&error,"custom mask AOT")?;Ok((bank,overlay))
+    }
+    pub fn remove_diagnostics(&mut self, op: &pm_render_contract::RemoveDiagnostic, input: Option<&[u8]>) -> Result<Vec<u8>> {
+        op.validate()?;
+        let len=op.width as usize*op.height as usize*4;
+        anyhow::ensure!(op.visualize == input.is_some() && input.is_none_or(|bytes| bytes.len()==len), "invalid Remove diagnostic input");
+        let mut rgba=vec![0;len];
+        let mut error=[0 as c_char; ERROR_CAPACITY];
+        let status=unsafe { pm_remove_diagnostics(self.handle,input.map_or(std::ptr::null(),|b| b.as_ptr()),
+            op.width,op.height,u32::from(op.sensitivity),rgba.as_mut_ptr(),rgba.len(),error.as_mut_ptr(),error.len()) };
+        check_native(status,&error,"Remove diagnostics AOT")?;
+        Ok(rgba)
+    }
     pub fn remove(&mut self, op: &pm_render_contract::RemoveOperation, scoring: bool) -> Result<Vec<u8>> {
         op.validate()?;
-        let params = [op.radius, op.feather, op.opacity, op.offset[0], op.offset[1]];
+        let mut params = [op.radius, op.feather, op.opacity, op.offset[0], op.offset[1],
+            op.radius, 0.5, 0.5, 0.0, 0.0, 0.0];
+        if let Some(eye) = &op.eye {
+            params[5] = eye.radius_y;
+            params[6] = eye.pupil_size;
+            params[7] = eye.darken;
+            if let Some([x, y]) = eye.catchlight {
+                params[8] = 1.0;
+                params[9] = x;
+                params[10] = y;
+            }
+        }
         let points: Vec<f32> = op.points.iter().flatten().copied().collect();
         let mut rgba = if scoring { Vec::new() } else { vec![0; op.rect[2] as usize * op.rect[3] as usize * 4] };
         let mut scores = [0.0f32;48];
@@ -581,7 +629,8 @@ impl NativeSourceCache {
         purpose: RenderPurpose,
         parameters: &RenderParameterBlock,
     ) -> Result<Vec<u8>> {
-        let mut rgba = vec![0; region.extent.rgba8_bytes()?];
+        let hdr=parameters.get(pm_render_contract::render_parameter_index::EXPORT_HDR)==1.0;
+        let mut rgba = vec![0; region.extent.rgba8_bytes()? * if hdr {4} else {1}];
         self.render_adjusted_region_into(region, purpose, parameters, &mut rgba)?;
         Ok(rgba)
     }
@@ -595,7 +644,9 @@ impl NativeSourceCache {
     ) -> Result<()> {
         region.validate()?;
         parameters.validate()?;
-        if rgba.len() != region.extent.rgba8_bytes()? {
+        let hdr=parameters.get(pm_render_contract::render_parameter_index::EXPORT_HDR)==1.0;
+        anyhow::ensure!(!hdr || (purpose==RenderPurpose::ExportTile && region.extent.width<=1024 && region.extent.height<=1024),"HDR requires export tiles <=1024");
+        if rgba.len() != region.extent.rgba8_bytes()? * if hdr {4} else {1} {
             bail!("Halide U5 output mapping length does not match the render extent");
         }
         let values = parameters.as_flat_vec();
@@ -648,6 +699,22 @@ impl NativeSourceCache {
         Ok(rgba)
     }
 
+    pub fn render_repaired_region(&mut self, extent: RenderExtent, transform: &AiTransform) -> Result<Vec<u8>> {
+        let [a,b,x,c,d,y] = transform.source_from_output;
+        anyhow::ensure!(a==1.0 && b==0.0 && c==0.0 && d==1.0
+            && x.is_finite() && y.is_finite() && x>=0.0 && y>=0.0
+            && x.fract()==0.0 && y.fract()==0.0
+            && x<=u32::MAX as f32 && y<=u32::MAX as f32
+            && extent.width==transform.output_width && extent.height==transform.output_height,
+            "LaMa requires an integer source ROI");
+        let mut rgba=vec![0; extent.rgba8_bytes()?];
+        let mut error=[0 as c_char; ERROR_CAPACITY];
+        let status=unsafe { pm_remove_source_cache_preview(self.handle,x as u32,y as u32,
+            extent.width,extent.height,rgba.as_mut_ptr(),rgba.len(),error.as_mut_ptr(),error.len()) };
+        check_native(status,&error,"Halide repaired source ROI")?;
+        Ok(rgba)
+    }
+
     pub fn render(&mut self, extent: RenderExtent) -> Result<Vec<u8>> {
         let mut rgba = vec![0; extent.rgba8_bytes()?];
         let mut error = [0 as c_char; ERROR_CAPACITY];
@@ -679,6 +746,12 @@ pub struct NativeSourceCache;
 
 #[cfg(not(feature = "halide-aot"))]
 impl NativeSourceCache {
+    pub fn custom_mask(&mut self,_request:&pm_render_contract::CustomMaskRequest)->Result<(Vec<u8>,Option<Vec<u8>>)> {
+        bail!("custom mask requires halide-aot")
+    }
+    pub fn remove_diagnostics(&mut self, _op: &pm_render_contract::RemoveDiagnostic, _input: Option<&[u8]>) -> Result<Vec<u8>> {
+        bail!("Remove diagnostics require halide-aot")
+    }
     pub fn remove(&mut self, _op: &pm_render_contract::RemoveOperation, _scoring: bool) -> Result<Vec<u8>> {
         bail!("Remove requires halide-aot")
     }
@@ -778,6 +851,10 @@ impl NativeSourceCache {
         _transform: &AiTransform,
     ) -> Result<Vec<u8>> {
         bail!("pm-halide-worker was built without the development-only halide-aot feature")
+    }
+
+    pub fn render_repaired_region(&mut self, _extent: RenderExtent, _transform: &AiTransform) -> Result<Vec<u8>> {
+        bail!("repaired source rendering requires the halide-aot feature")
     }
 
     pub fn render(&mut self, _extent: RenderExtent) -> Result<Vec<u8>> {
@@ -977,6 +1054,7 @@ const fn model_index(model: TensorModel) -> i32 {
         TensorModel::FaceParser => 3,
         TensorModel::BodyParser => 4,
         TensorModel::Lama => 5,
+        TensorModel::RawNindBayer => 6,
     }
 }
 

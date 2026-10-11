@@ -424,4 +424,27 @@ mod tests {
             [MAX_SOURCE_DIMENSION - 1, 0, 1, 1]
         );
     }
+
+    #[test]
+    fn manual_flags_follow_patch_order_and_bounded_bundle_contracts() {
+        let rgba = [1, 2, 3, 255];
+        let patch = InpaintBundlePatch {
+            source_rect: [2, 3, 1, 1],
+            rgba: &rgba,
+        };
+        let built = build_inpaint_bundle_with_flags(64, 48, 9, &[patch, patch], 0b10).unwrap();
+        let descriptor = built.mapping_descriptor(7, 4).unwrap();
+        let header = validate_inpaint_bundle(descriptor, &built.bytes).unwrap();
+        assert_eq!(header.manual_flags, 0b10);
+        assert!(build_inpaint_bundle_with_flags(64, 48, 9, &[patch, patch], 0b100).is_err(),
+            "a manual flag cannot name a nonexistent patch");
+        assert!(build_inpaint_bundle(64, 48, 9, &[InpaintBundlePatch {
+            source_rect: [64, 47, 1, 1],
+            rgba: &rgba,
+        }]).is_err(), "source patch bounds are checked before publication");
+
+        let too_many = vec![patch; MAX_INPAINT_PATCHES + 1];
+        assert!(build_inpaint_bundle(64, 48, 9, &too_many).is_err(),
+            "the repair cache enforces its fixed patch capacity");
+    }
 }

@@ -148,6 +148,9 @@ impl GalleryPanel {
         });
         let _ = self.bridge.load_source(source);
         let _ = self.bridge.restore_editor(params, &curves, &local_curves);
+        if let Err(error)=self.bridge.restore_custom_masks(&snapshot.local_masks,params) {
+            self.error=Some(format!("恢复基础蒙版失败：{error:#}"));
+        }
         let _ = self
             .bridge
             .restore_remove(crate::remove::from_tool_state(&snapshot.tool_state), params);
@@ -226,6 +229,9 @@ impl GalleryPanel {
         });
         let _ = self.bridge.load_source(source);
         let _ = self.bridge.restore_editor(params, &curves, &local_curves);
+        if let Err(error)=self.bridge.restore_custom_masks(&snapshot.local_masks,params) {
+            self.error=Some(format!("恢复基础蒙版失败：{error:#}"));
+        }
         let _ = self
             .bridge
             .restore_remove(crate::remove::from_tool_state(&snapshot.tool_state), params);

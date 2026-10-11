@@ -137,7 +137,7 @@ inline SpotGraph eye(Func src, Func detected, Expr pupil_size, Expr darken, Expr
 // Diagnostic only, on normalized encoded display RGB AFTER tone/color. Never
 // publish into Inpaint. Upstream high-pass sigma is .006 of the long edge;
 // threshold is the public 0..100 sensitivity slider (100 detects faint spots).
-inline Func visualize(Func src, Expr threshold, Expr w, Expr h) {
+inline Func visualize(Func src, Expr threshold, Expr w, Expr h, std::vector<Func> *stages=nullptr) {
     Var x,y,c;
     Func l,bx,by;
     Expr xx=clamp(x,0,w-1), yy=clamp(y,0,h-1);
@@ -152,6 +152,7 @@ inline Func visualize(Func src, Expr threshold, Expr w, Expr h) {
     Expr thr=0.01f+0.2f*sensitivity*sensitivity;
     Func out;
     out(x,y,c)=select(abs(l(x,y)-by(x,y))>thr,1.f,0.f);
+    if (stages) *stages={l,bx,by};
     return out;
 }
 // Pack once AFTER replaying the ordered graph. Alpha is binary repair coverage:

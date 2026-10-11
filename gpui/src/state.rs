@@ -29,6 +29,7 @@ pub enum InspectorTab {
     Hsl,
     Portrait,
     LocalTone,
+    CustomMasks,
 }
 
 #[derive(Clone, Debug)]
@@ -201,7 +202,7 @@ impl EditorState {
             self.inspector_tab = tab;
         }
         self.inspector_tab = match (mode, self.inspector_tab) {
-            (AppMode::Develop, InspectorTab::Portrait | InspectorTab::LocalTone) => {
+            (AppMode::Develop, InspectorTab::Portrait | InspectorTab::LocalTone | InspectorTab::CustomMasks) => {
                 InspectorTab::Adjust
             }
             (
@@ -226,7 +227,7 @@ impl EditorState {
     }
 
     pub fn shows_mask_overlay(&self) -> bool {
-        self.mode == AppMode::AiRetouch && self.inspector_tab == InspectorTab::LocalTone
+        self.mode == AppMode::AiRetouch && matches!(self.inspector_tab,InspectorTab::LocalTone|InspectorTab::CustomMasks)
     }
 }
 
@@ -269,6 +270,7 @@ pub struct RenderState {
     pub analysis_status: AnalysisStatus,
     pub last_gpu_ms: Option<f64>,
     pub frame_at: Option<std::time::Instant>,
+    pub remove_diagnostic: bool,
     pub person_previews: [Option<Arc<Image>>; 4],
 }
 
@@ -292,6 +294,7 @@ impl Default for RenderState {
             analysis_status: AnalysisStatus::Idle,
             last_gpu_ms: None,
             frame_at: None,
+            remove_diagnostic: false,
             person_previews: [None, None, None, None],
         }
     }

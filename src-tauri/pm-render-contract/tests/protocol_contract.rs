@@ -740,7 +740,7 @@ fn socket_deadline_and_peer_exit_are_bounded() {
 
 #[test]
 fn contract_version_is_six_after_source_rgb_statistics_wire_break() {
-    assert_eq!(CONTRACT_VERSION, 6);
+    assert_eq!(CONTRACT_VERSION, 7);
 }
 
 #[test]

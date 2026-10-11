@@ -157,7 +157,12 @@ impl Spot {
             size[0] > 0 && size[1] > 0 && padding.is_finite() && (1.0..=8.0).contains(&padding),
             "ROI 无效"
         );
-        let r = (self.radius * size[0].max(size[1]) as f32).max(1.0) * padding;
+        let radius = if matches!(self.mode, Mode::RedEye | Mode::PetEye) {
+            self.radius.max(self.radius_y)
+        } else {
+            self.radius
+        };
+        let r = (radius * size[0].max(size[1]) as f32).max(1.0) * padding;
         let mut b = [
             f32::INFINITY,
             f32::INFINITY,
@@ -213,6 +218,18 @@ pub fn from_tool_state(value: &serde_json::Value) -> RemoveDocument {
     serde_json::from_value(candidate.clone()).unwrap_or_default()
 }
 
+pub fn into_tool_state(previous: Option<&serde_json::Value>, document: &RemoveDocument) -> serde_json::Value {
+    let value=serde_json::to_value(document).expect("validated Remove document serializes");
+    if let Some(serde_json::Value::Object(map))=previous {
+        if map.contains_key("remove") || (!map.is_empty() && !map.contains_key("spots") && !map.contains_key("version")) {
+            let mut map=map.clone();
+            map.insert("remove".into(),value);
+            return serde_json::Value::Object(map);
+        }
+    }
+    value
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ImageViewport {
     pub x: f32,
@@ -244,6 +261,7 @@ pub struct RemoveTool {
     pub visualize_spots: bool,
     pub visualize_threshold: u8,
     pub lama_available: bool,
+    pub source_size: [u32;2],
     pub error: Option<String>,
     pending: Option<Spot>,
     source_anchor: Option<Point>,
@@ -532,7 +550,7 @@ pub fn dust_spots(width: u32, height: u32, candidates: &[DustCandidate]) -> Resu
         }
     }
     found.sort_by(|a, b| b.0.total_cmp(&a.0));
-    found.truncate(60);
+    ensure!(found.len()<=60,"发现超过 60 个灰尘斑点，请降低检测灵敏度后重试");
     Ok(found.into_iter().map(|(_, s)| s).collect())
 }
 
@@ -565,6 +583,15 @@ mod tests {
             "remove": serde_json::to_value(document()).expect("document serializes"),
         });
         assert_eq!(from_tool_state(&value), document());
+    }
+
+    #[test]
+    fn updating_remove_preserves_other_persisted_tool_fields() {
+        let previous=serde_json::json!({"crop":{"guide":"golden"},"unknownTool":{"value":3}});
+        let updated=into_tool_state(Some(&previous),&document());
+        assert_eq!(updated["crop"],previous["crop"]);
+        assert_eq!(updated["unknownTool"],previous["unknownTool"]);
+        assert_eq!(from_tool_state(&updated),document());
     }
 
     #[test]

@@ -16,6 +16,16 @@ const GENERATOR_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/pm_generators.cpp");
 const SOURCE_CACHE_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/source_cache.cpp");
+const REMOVE_CACHE_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/remove_cache.cpp");
+const GRAPH_REMOVE_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/graph/remove.h");
+const CUSTOM_MASK_GENERATOR: &[u8]=include_bytes!("../../../../pm-halide-worker/halide/generator/custom_mask.cpp");
+const CUSTOM_MASK_GRAPH: &[u8]=include_bytes!("../../../../pm-halide-worker/halide/generator/graph/custom_mask.h");
+const CUSTOM_MASK_BRIDGE: &[u8]=include_bytes!("../../../../pm-halide-worker/halide/runtime/custom_mask_bridge.h");
+const CUSTOM_MASK_CONTRACT: &[u8]=include_bytes!("../../../../pm-halide-worker/halide/tests/custom_mask_contract.cpp");
+const DENOISE_GENERATOR:&[u8]=include_bytes!("../../../../pm-halide-worker/halide/generator/denoise_cache.cpp");
+const DENOISE_BRIDGE:&[u8]=include_bytes!("../../../../pm-halide-worker/halide/runtime/denoise_bridge.cpp");
 const AI_HOST_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/ai_host.cpp");
 const WARP_CACHE_SOURCE: &[u8] =
@@ -644,6 +654,14 @@ fn embedded_source_hashes() -> AotSourceHashes {
     [
         ("generator_sha256", GENERATOR_SOURCE),
         ("source_cache_sha256", SOURCE_CACHE_SOURCE),
+        ("remove_cache_sha256", REMOVE_CACHE_SOURCE),
+        ("graph_remove_sha256", GRAPH_REMOVE_SOURCE),
+        ("custom_mask_generator_sha256",CUSTOM_MASK_GENERATOR),
+        ("custom_mask_graph_sha256",CUSTOM_MASK_GRAPH),
+        ("custom_mask_bridge_sha256",CUSTOM_MASK_BRIDGE),
+        ("custom_mask_contract_sha256",CUSTOM_MASK_CONTRACT),
+        ("denoise_generator_sha256",DENOISE_GENERATOR),
+        ("denoise_bridge_sha256",DENOISE_BRIDGE),
         ("ai_host_sha256", AI_HOST_SOURCE),
         ("warp_cache_sha256", WARP_CACHE_SOURCE),
         ("render_sha256", RENDER_SOURCE),
@@ -1192,7 +1210,7 @@ mod tests {
     #[test]
     fn checked_in_source_manifest_matches_every_embedded_source() {
         let source = current_source_identity().unwrap();
-        assert_eq!(source.sources.len(), 20);
+        assert_eq!(source.sources.len(), 28);
 
         let mut substituted = source.sources.clone();
         substituted.insert("tone_color_sha256".to_owned(), "0".repeat(64));

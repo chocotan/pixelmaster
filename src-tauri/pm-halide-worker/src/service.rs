@@ -7,14 +7,14 @@ use anyhow::{Context, Result as AnyResult};
 use pm_render_contract::AiArtifactPayloadDescriptor;
 use pm_render_contract::{
     mapping_identity, AiArtifactDescriptor, AiArtifactKind, AiTransaction, ErrorCode,
-    MappingDescriptor, MappingIdentity, Message, Packet, ProtocolError, ProtocolResult,
+    MappingDescriptor, MappingIdentity, MappingRole, ElementType, SealedMemfd, Message, Packet, ProtocolError, ProtocolResult,
     ProtocolSocket, ReadOnlyMapping, ReadOnlyTensorBundle, RevisionDomain, RevisionSnapshot,
-    SidecarKind, TensorBundleDescriptor, WireWorkerState, AOT_PIPELINE_REVISION,
+    SidecarKind, TensorBundleDescriptor, TensorModel, WireWorkerState, AOT_PIPELINE_REVISION,
     RENDER_SCHEMA_REVISION,
 };
 #[cfg(feature = "halide-aot")]
 use pm_render_contract::{
-    ElementType, MappingRole, SealedMemfd, SealedTensorBundle, TensorDirection, TensorModel,
+    SealedTensorBundle, TensorDirection,
     TensorSlotDescriptor, TENSOR_ALIGNMENT,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -398,6 +398,20 @@ pub fn serve_with_test_configuration(
                 state.accepted_parameters = None;
                 send_ack(&socket, request_id)?;
             }
+            Message::LoadBayer {descriptor,metadata,expected_source_revision}=>{
+                let fd=take_one_fd(&mut fds)?;
+                if !state.cache.descriptor().is_some_and(|d|d.source_id==descriptor.source_id && d.revision==expected_source_revision) {
+                    send_error(&socket,request_id,ErrorCode::StaleRevision,"Bayer load belongs to another source revision")?;continue;
+                }
+                let mapping=match receive_unique_mapping(&mut state,fd,descriptor) {
+                    Ok(mapping)=>mapping,Err(e)=>{send_error(&socket,request_id,e.code,&e.detail)?;continue;}
+                };
+                if let Err(error)=state.cache.load_bayer(mapping,metadata,expected_source_revision) {
+                    send_error(&socket,request_id,ErrorCode::Unsupported,&error.to_string())?;continue;
+                }
+                state.in_flight_ai.retain(|_,t|t.model!=TensorModel::RawNindBayer);
+                send_ack(&socket,request_id)?;
+            }
             Message::RebuildSourceAnalysis {
                 source_id,
                 source_revision,
@@ -420,6 +434,48 @@ pub fn serve_with_test_configuration(
                         ErrorCode::StaleRevision,
                         &error.to_string(),
                     )?,
+                }
+            }
+            Message::RasterizeCustomMask {request}=>{
+                let valid_source=state.cache.descriptor().is_some_and(|d|(d.source_id,d.revision,d.width,d.height)==
+                    (request.source_id,request.source_revision,request.source_width,request.source_height));
+                let current=state.sidecars.get(&SidecarKind::CustomMask).map_or(0,|m|m.descriptor().revision);
+                if !valid_source || request.mask_revision<=current {
+                    send_error(&socket,request_id,ErrorCode::StaleRevision,"custom mask source/bank revision is stale")?;continue;
+                }
+                match state.cache.custom_mask(&request) {
+                    Ok((bank,overlay))=>{
+                        let response=Message::CustomMaskReady {request,bank:bank.descriptor(),overlay:overlay.as_ref().map(|o|o.descriptor())};
+                        let mut fds=vec![bank.as_fd()];if let Some(ref overlay)=overlay {fds.push(overlay.as_fd());}
+                        socket.send(request_id,&response,&fds)?;
+                    }
+                    Err(e)=>send_error(&socket,request_id,ErrorCode::RendererUnavailable,&e.to_string())?,
+                }
+            }
+            Message::RemoveDiagnostics { operation, input } => {
+                let current=state.sidecars.get(&SidecarKind::Inpaint).map_or(0,|m| m.descriptor().revision);
+                if current!=operation.inpaint_revision || !state.cache.descriptor().is_some_and(|d|
+                    (d.source_id,d.revision)==(operation.source_id,operation.source_revision)) {
+                    send_error(&socket,request_id,ErrorCode::StaleRevision,"Remove diagnostic source/cache is stale")?;
+                    continue;
+                }
+                let mapping=match input {
+                    Some(descriptor) => {
+                        let Some(fd)=fds.pop() else { send_error(&socket,request_id,ErrorCode::BadDescriptor,"Remove diagnostic input missing")?; continue; };
+                        match ReadOnlyMapping::from_received(fd,descriptor) {
+                            Ok(mapping) => Some(mapping),
+                            Err(e) => { send_error(&socket,request_id,ErrorCode::BadDescriptor,&e.to_string())?; continue; }
+                        }
+                    }
+                    None => None,
+                };
+                match state.cache.remove_diagnostics(&operation,mapping.as_ref().map(|m| m.as_slice())) {
+                    Ok(bytes) => {
+                        let descriptor=MappingDescriptor::tight(MappingRole::Frame,ElementType::U8,operation.width,operation.height,4,operation.source_id,request_id)?;
+                        let frame=SealedMemfd::create("pm-remove-diagnostic",descriptor,&bytes)?;
+                        socket.send(request_id,&Message::RemoveDiagnosticsReady { operation,descriptor },&[frame.as_fd()])?;
+                    }
+                    Err(e) => send_error(&socket,request_id,ErrorCode::RendererUnavailable,&e.to_string())?,
                 }
             }
             Message::RemovePatch { operation } | Message::RemoveScores { operation } => {
@@ -532,6 +588,20 @@ pub fn serve_with_test_configuration(
                 }
                 #[cfg(feature = "halide-aot")]
                 {
+                    if transaction.model==TensorModel::RawNindBayer {
+                        if state.in_flight_ai.values().any(|t|t.model==TensorModel::RawNindBayer) {
+                            send_error(&socket,request_id,ErrorCode::Capacity,"one Bayer tile may be in flight per job")?;continue;
+                        }
+                        let values=match state.cache.prepare_bayer(&transaction) {
+                            Ok(values)=>values,Err(error)=>{state.cache.discard_bayer();send_error(&socket,request_id,ErrorCode::Unsupported,&error.to_string())?;continue;}
+                        };
+                        let bundle=seal_prepared_input(&transaction,&values)?;
+                        let descriptor=bundle.descriptor().clone();
+                        state.accept_ai_revision(transaction.ai_revision);
+                        state.in_flight_ai.insert(request_id,transaction.clone());
+                        socket.send(request_id,&Message::AiInputPrepared {transaction,descriptor},&[bundle.as_fd()])?;
+                        continue;
+                    }
                     let mask = match auxiliary_mask(&state, &transaction) {
                         Ok(mask) => mask,
                         Err(error) => {
@@ -557,7 +627,7 @@ pub fn serve_with_test_configuration(
                             let height = transaction.transform.output_height;
                             state
                                 .cache
-                                .render_ai_region(width, height, &transaction.transform)
+                                .render_repaired_ai_region(width, height, &transaction.transform)
                                 .map(|rgba| (rgba, width, height))
                         }
                         _ => state.cache.ai_source_proxy(maximum_edge),
@@ -683,6 +753,7 @@ pub fn serve_with_test_configuration(
                         Ok(mask) => mask,
                         Err(error) => {
                             state.finish_ai(request_id);
+                            if transaction.model==TensorModel::RawNindBayer {state.cache.discard_bayer();}
                             send_error(&socket, request_id, error.code, &error.detail)?;
                             continue;
                         }
@@ -706,6 +777,12 @@ pub fn serve_with_test_configuration(
                         }
                     };
                     let artifact_descriptor = artifact.descriptor().clone();
+                    if transaction.model==TensorModel::RawNindBayer {
+                        if let Err(error)=state.cache.publish_bayer() {
+                            state.cache.discard_bayer();state.finish_ai(request_id);
+                            send_error(&socket,request_id,ErrorCode::RendererUnavailable,&error.to_string())?;continue;
+                        }
+                    }
                     socket.send(
                         request_id,
                         &Message::AiArtifact {
@@ -752,6 +829,7 @@ pub fn serve_with_test_configuration(
                     )?;
                     continue;
                 }
+                if transaction.model==TensorModel::RawNindBayer {state.cache.discard_bayer();}
                 state.finish_ai(request_id);
                 socket.send(
                     request_id,
@@ -957,6 +1035,8 @@ pub fn serve_with_test_configuration(
             Message::Health { .. }
             | Message::RemovePatchReady { .. }
             | Message::RemoveScoresReady { .. }
+            | Message::RemoveDiagnosticsReady { .. }
+            | Message::CustomMaskReady { .. }
             | Message::CacheStats { .. }
             | Message::SourceRgbStatistics { .. }
             | Message::Frame { .. }
@@ -1013,7 +1093,8 @@ fn seal_prepared_input(
     values: &[f32],
 ) -> ProtocolResult<SealedTensorBundle> {
     let (width, height) = transaction.model.input_extent();
-    let image_values = usize::try_from(u64::from(width) * u64::from(height) * 3)
+    let channels=if transaction.model==TensorModel::RawNindBayer {4} else {3};
+    let image_values = usize::try_from(u64::from(width) * u64::from(height) * channels)
         .map_err(|_| ProtocolError::InvalidMapping("AI input extent does not fit usize".into()))?;
     let expected = image_values
         + if transaction.model == TensorModel::Lama {
@@ -1035,7 +1116,7 @@ fn seal_prepared_input(
         slot: 0,
         element_type: ElementType::F32,
         rank: 4,
-        shape: vec![1, 3, height, width],
+        shape: vec![1, channels as u32, height, width],
         offset: 0,
         length: u64::try_from(image_values * 4)
             .map_err(|_| ProtocolError::InvalidMapping("AI input byte length overflow".into()))?,
@@ -1202,7 +1283,7 @@ fn postprocess_ai_artifact(
             let height = transaction.transform.output_height;
             let original = state
                 .cache
-                .render_ai_region(width, height, &transaction.transform)?;
+                .render_repaired_ai_region(width, height, &transaction.transform)?;
             let mask = auxiliary.context("validated LaMa mask is missing")?;
             let payload =
                 runtime::postprocess_lama(prediction, 512, 512, &original, width, height, mask)?;
@@ -1223,6 +1304,16 @@ fn postprocess_ai_artifact(
             descriptor.validate()?;
             let sealed = SealedMemfd::create("pm-u3-ai-artifact", mapping, &payload)?;
             Ok(BuiltAiArtifact::Mapping { sealed, descriptor })
+        }
+        TensorModel::RawNindBayer => {
+            anyhow::ensure!(slots.len()==1 && slots[0].shape==[1,3,1024,1024],"RawNIND output must be camera RGB [1,3,1024,1024]");
+            let prediction=tensor_slot_f32(output,&slots[0])?;
+            let values=state.cache.finish_bayer(transaction,prediction)?;
+            let bundle=output.descriptor().clone();
+            let descriptor=AiArtifactDescriptor {kind:AiArtifactKind::DenoiseCameraRgb,transaction:transaction.clone(),payload:AiArtifactPayloadDescriptor::Tensor {bundle:bundle.clone()}};
+            descriptor.validate()?;
+            let sealed=SealedTensorBundle::create("pm-denoise-camera-rgb",bundle,f32_bytes(&values))?;
+            Ok(BuiltAiArtifact::Tensor {sealed,descriptor})
         }
         TensorModel::Scrfd | TensorModel::Landmark | TensorModel::Pose => {
             let byte_len = output.descriptor().byte_len_usize()?;

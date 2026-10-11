@@ -19,6 +19,11 @@ pub struct AdjustmentPanel {
     curve: Entity<CurveEditor>,
     hsl: Entity<HslGrid>,
     tone_rows: Vec<Entity<ResetSlider>>,
+    parametric_rows: Vec<Entity<ResetSlider>>,
+    hdr_rows:Vec<Entity<ResetSlider>>,
+    ai_denoise:Entity<ResetSlider>,
+    denoise_busy:bool,
+    denoise_error:Option<String>,
     color_rows: Vec<Entity<ResetSlider>>,
     effect_rows: Vec<Entity<ResetSlider>>,
     detail_rows: Vec<Entity<ResetSlider>>,
@@ -32,7 +37,7 @@ pub struct AdjustmentPanel {
     _subscription: Subscription,
     calibration_rows: Vec<Entity<ResetSlider>>,
     geometry_rows: Vec<Entity<ResetSlider>>,
-    open: [bool; 9],
+    open: [bool; 10],
 }
 
 impl AdjustmentPanel {
@@ -46,7 +51,7 @@ impl AdjustmentPanel {
         let curve =
             cx.new(|cx| CurveEditor::new(cx, project.clone(), editor.clone(), bridge.clone()));
         let hsl = cx.new(|cx| HslGrid::new(cx, project.clone(), editor.clone(), bridge.clone()));
-        let mut rows = |fields: &[ParamField]| {
+        let mut rows = |fields: &[ParamField]| -> Vec<Entity<ResetSlider>> {
             fields
                 .iter()
                 .map(|&field| {
@@ -71,6 +76,9 @@ impl AdjustmentPanel {
             ParamField::Vibrance,
             ParamField::Saturation,
         ]);
+        let parametric_rows=rows(&(0..7).map(|index|ParamField::Parametric { index }).collect::<Vec<_>>());
+        let hdr_rows=rows(&(0..7).map(|index|ParamField::Hdr {index}).collect::<Vec<_>>());
+        let ai_denoise=rows(&[ParamField::AiDenoiseAmount]).remove(0);
         let effect_rows = rows(&[
             ParamField::Texture,
             ParamField::Clarity,
@@ -88,8 +96,13 @@ impl AdjustmentPanel {
             ParamField::Sharpen,
             ParamField::SharpenRadius,
             ParamField::SharpenDetail,
+            ParamField::NoiseDetail { index:4 },
             ParamField::NoiseReduction,
+            ParamField::NoiseDetail { index:0 },
+            ParamField::NoiseDetail { index:1 },
             ParamField::ColorNoise,
+            ParamField::NoiseDetail { index:2 },
+            ParamField::NoiseDetail { index:3 },
         ]);
         let bw_rows = rows(
             &(0..8)
@@ -166,6 +179,9 @@ impl AdjustmentPanel {
             curve,
             hsl,
             tone_rows,
+            parametric_rows,
+            hdr_rows,
+            ai_denoise,denoise_busy:false,denoise_error:None,
             color_rows,
             effect_rows,
             detail_rows,
@@ -179,8 +195,42 @@ impl AdjustmentPanel {
             _subscription: subscription,
             calibration_rows,
             geometry_rows,
-            open: [true, true, false, false, false, false, false, false, false],
+            open: [true, true, false, false, false, false, false, false, false, false],
         }
+    }
+}
+
+impl AdjustmentPanel {
+    fn toggle_denoise(&mut self,cx:&mut Context<Self>) {
+        if self.denoise_busy {self.bridge.cancel_denoise();self.denoise_error=Some("正在取消降噪…".into());cx.notify();return;}
+        if self.editor.read(cx).params.ai_denoise_amount>0.0 {
+            self.commit_denoise(0.0,cx);return;
+        }
+        let Some(path)=self.project.read(cx).source_path.clone() else {return;};
+        let epoch=self.bridge.current_epoch();
+        let receiver=match self.bridge.prepare_denoise(path) {
+            Ok(receiver)=>receiver,Err(error)=>{self.denoise_error=Some(format!("AI 降噪失败：{error:#}"));cx.notify();return;}
+        };
+        self.denoise_busy=true;self.denoise_error=None;cx.notify();
+        cx.spawn(async move |view,cx| {
+            let result=loop {match receiver.try_recv() {
+                Ok(result)=>break result,
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>break Err(anyhow::anyhow!("render thread stopped")),
+                Err(std::sync::mpsc::TryRecvError::Empty)=>cx.background_executor().timer(std::time::Duration::from_millis(16)).await,
+            }};
+            let _=view.update(cx,|panel,cx| {
+                panel.denoise_busy=false;
+                if panel.bridge.current_epoch()!=epoch {panel.denoise_error=None;cx.notify();return;}
+                match result {Ok(())=>panel.commit_denoise(50.0,cx),Err(error)=>{panel.denoise_error=Some(format!("AI 降噪失败：{error:#}"));cx.notify();}}
+            });
+        }).detach();
+    }
+    fn commit_denoise(&mut self,amount:f32,cx:&mut Context<Self>) {
+        self.editor.update(cx,|editor,cx|{editor.params.ai_denoise_amount=amount;cx.notify();});
+        let editor=self.editor.clone();
+        self.project.update(cx,|project,cx|{if let Some(index)=project.current {project.sync_from_editor_named(index,editor.read(cx),Some("AI 降噪"));}cx.notify();});
+        self.denoise_error=None;
+        let _=self.bridge.submit_render(self.editor.read(cx).params,4096,4096);cx.notify();
     }
 }
 
@@ -195,6 +245,17 @@ impl Render for AdjustmentPanel {
             .flex()
             .flex_col()
             .children(self.tone_rows.iter().cloned())
+            .child(div().id("hdr-edit-toggle").py_2().cursor_pointer()
+                .child(if self.editor.read(cx).params.hdr_enabled {"☑ HDR 编辑"} else {"□ HDR 编辑"})
+                .on_click(cx.listener(|panel,_,_,cx| {
+                    panel.editor.update(cx,|editor,cx|{editor.params.hdr_enabled=!editor.params.hdr_enabled;cx.notify();});
+                    let editor=panel.editor.clone();
+                    panel.project.update(cx,|project,cx| {if let Some(index)=project.current {project.sync_from_editor_named(index,editor.read(cx),Some("HDR 编辑"));}cx.notify();});
+                    let _=panel.bridge.submit_render(panel.editor.read(cx).params,4096,4096);cx.notify();
+                })))
+            .children(self.editor.read(cx).params.hdr_enabled.then(||div().flex().flex_col()
+                .child(div().py_2().text_xs().child("当前预览为 SDR；HDR 导出使用线性 OpenEXR。"))
+                .children(self.hdr_rows.iter().cloned())))
             .into_any_element();
         let groups = [
             ("basic-section", "光影", tone),
@@ -210,7 +271,9 @@ impl Render for AdjustmentPanel {
             (
                 "curve-section",
                 "色调曲线",
-                self.curve.clone().into_any_element(),
+                div().flex().flex_col().child(self.curve.clone())
+                    .child(div().py_2().text_sm().child("参数曲线"))
+                    .children(self.parametric_rows.iter().cloned()).into_any_element(),
             ),
             (
                 "hsl-section",
@@ -381,6 +444,11 @@ impl Render for AdjustmentPanel {
                 div()
                     .flex()
                     .flex_col()
+                    .child(div().id("ai-denoise-toggle").py_2().cursor_pointer()
+                        .child(if self.denoise_busy {"取消 AI 降噪…"} else if self.editor.read(cx).params.ai_denoise_amount>0.0 {"☑ AI 降噪 · 关闭"} else {"□ AI 降噪（Bayer RAW）"})
+                        .on_click(cx.listener(|panel,_,_,cx|panel.toggle_denoise(cx))))
+                    .children((self.editor.read(cx).params.ai_denoise_amount>0.0).then(||self.ai_denoise.clone()))
+                    .children(self.denoise_error.iter().map(|error|div().py_2().text_xs().child(error.clone())))
                     .children(self.detail_rows.iter().cloned())
                     .into_any_element(),
             ),

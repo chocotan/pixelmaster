@@ -26,6 +26,7 @@ pub struct CanvasView {
     bridge: Arc<RenderBridge>,
     crop_tool: Option<Entity<super::crop::CropPanel>>,
     remove_canvas: Option<Entity<super::remove::RemoveCanvas>>,
+    mask_canvas:Option<Entity<super::mask_canvas::MaskCanvas>>,
     crop_drag: Option<(
         pm_engine::crop::CropSettings,
         pm_engine::crop::CropHandle,
@@ -143,6 +144,7 @@ impl CanvasView {
             bridge,
             crop_tool: None,
             remove_canvas: None,
+            mask_canvas:None,
             crop_drag: None,
             straighten_armed: false,
             straighten_start: None,
@@ -173,6 +175,9 @@ impl CanvasView {
         cx.notify();
     }
 
+    pub fn set_mask_canvas(&mut self,canvas:Option<Entity<super::mask_canvas::MaskCanvas>>,cx:&mut Context<Self>) {
+        self.mask_canvas=canvas;cx.notify();
+    }
     pub fn set_remove_canvas(
         &mut self,
         remove: Option<Entity<super::remove::RemoveCanvas>>,
@@ -522,14 +527,17 @@ impl Render for CanvasView {
         }
         let frame = render_state.frame.clone();
         let source_frame = render_state.source_frame.clone();
-        let hires = render_state.hires.clone();
+        let hires = if render_state.remove_diagnostic { None } else { render_state.hires.clone() };
         let hires_rect = render_state.hires_rect;
         let hires_source = render_state.hires_source.clone();
         let hires_source_rect = render_state.hires_source_rect;
         let source_size = render_state.output_source_size();
+        let remove_source_size=render_state.source_size;
+        let remove_crop=render_state.frame_crop;
         let comparing = self.comparing;
         let crop_settings = self.crop_tool.as_ref().map(|crop| crop.read(cx).settings());
         let remove_canvas = self.remove_canvas.clone();
+        let mask_canvas=self.mask_canvas.clone();
         let crop_guide = self.crop_guide;
         let mask_overlay = if !comparing && self.editor_overlay_enabled(cx) {
             self.editor.read(cx).mask_overlay.clone()
@@ -555,6 +563,7 @@ impl Render for CanvasView {
 
         let frame_bounds_view = view.clone();
         let remove_bounds = remove_canvas.clone();
+        let mask_bounds=mask_canvas.clone();
         let image_layer = frame.map(|frame| {
             canvas(
                 move |bounds, _, cx| {
@@ -567,10 +576,23 @@ impl Render for CanvasView {
                             .min(bounds.size.height/px(frame_size.1.max(1) as f32))*zoom;
                         let image_size=size(px(frame_size.0 as f32)*scale,px(frame_size.1 as f32)*scale);
                         let origin=point(bounds.origin.x+(bounds.size.width-image_size.width)/2.0+px(pan_x),bounds.origin.y+(bounds.size.height-image_size.height)/2.0+px(pan_y));
-                        remove.update(cx,|view,cx|view.set_geometry(
+                        remove.update(cx,|view,cx| {
+                            view.set_crop(remove_crop,cx);
+                            view.set_geometry(
                             crate::remove::ImageViewport{x:f32::from(origin.x),y:f32::from(origin.y),width:f32::from(image_size.width),height:f32::from(image_size.height)},
-                            crate::remove::Point{x:f32::from(origin.x-bounds.origin.x),y:f32::from(origin.y-bounds.origin.y)},
-                            [source_size.0,source_size.1],cx));
+                            crate::remove::Point{x:f32::from(origin.x-bounds.origin.x)+20.0,y:f32::from(origin.y-bounds.origin.y)+20.0},
+                            [remove_source_size.0,remove_source_size.1],cx);
+                        });
+                    }
+                    if let Some(mask)=&mask_bounds {
+                        let scale=(bounds.size.width/px(frame_size.0.max(1) as f32))
+                            .min(bounds.size.height/px(frame_size.1.max(1) as f32))*zoom;
+                        let image_size=size(px(frame_size.0 as f32)*scale,px(frame_size.1 as f32)*scale);
+                        let origin=point(bounds.origin.x+(bounds.size.width-image_size.width)/2.0+px(pan_x),bounds.origin.y+(bounds.size.height-image_size.height)/2.0+px(pan_y));
+                        mask.update(cx,|view,cx|view.set_geometry(crate::remove::ImageViewport {
+                            x:f32::from(origin.x),y:f32::from(origin.y),width:f32::from(image_size.width),height:f32::from(image_size.height)},
+                            crate::remove::Point {x:f32::from(origin.x-bounds.origin.x)+20.0,y:f32::from(origin.y-bounds.origin.y)+20.0},
+                            [remove_source_size.0,remove_source_size.1],remove_crop,cx));
                     }
                     (bounds, frame.clone(), source_frame.clone(), hires.clone(), hires_rect, hires_source.clone(), hires_source_rect, source_size, mask_overlay.clone(), zoom, pan_x, pan_y, comparing)
                 },
@@ -837,6 +859,7 @@ impl Render for CanvasView {
             if let Some(remove) = remove_canvas {
                 viewport = viewport.child(remove);
             }
+            if let Some(mask)=mask_canvas {viewport=viewport.child(mask);}
         } else if !status.is_empty() {
             let editor = self.editor.clone();
             viewport = viewport.child(

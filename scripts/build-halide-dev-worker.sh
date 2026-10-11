@@ -53,9 +53,11 @@ cmake --build "$build_dir" --target pm_u1_artifacts \
 ctest --test-dir "$build_dir" --output-on-failure
 
 objects=(
+  pm_denoise_prepare pm_denoise_gain pm_denoise_finish pm_denoise_accumulate pm_denoise_develop pm_denoise_blend
+  pm_custom_mask_raster pm_custom_mask_overlay
   pm_u3_source_build pm_u3_source_mip pm_u6_detail_guide
   pm_u6_inpaint_lookup pm_u3_source_analysis pm_u8_tone_statistics
-  pm_remove_patch pm_remove_scores
+  pm_remove_patch pm_remove_scores pm_remove_preview pm_remove_eye pm_remove_dust pm_remove_visualize
   pm_u8_source_rgb_statistics pm_u3_source_preview
   pm_u3_source_preview_affine pm_u3_ai_prepare pm_u3_ai_prepare_affine
   pm_u3_ai_finite_copy pm_u3_lama_mask_prepare pm_u3_ai_argmax
@@ -63,7 +65,7 @@ objects=(
   pm_u3_stroke_raster pm_u3_lama_compose pm_u3_lama_restore_compose
   pm_u3_semantic_mask pm_u4_warp_build pm_u4_byte_sidecar_cache
   pm_u4_float_sidecar_cache pm_u4_mask_cache pm_u4_render_geometry
-  pm_u5_render_preview pm_u5_render_export
+  pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr
 )
 for archive in pm_candidate_bridge pm_source_bridge pm_ai_bridge pm_u1_candidate pm_runtime; do
   [[ -f "$build_dir/lib${archive}.a" ]] || {
@@ -101,7 +103,7 @@ mapfile -t duplicate_members < <(ar t "$bundle" | sort | uniq -d)
   exit 3
 }
 expected_members=(
-  candidate_bridge.cpp.o source_bridge.cpp.o ai_bridge.cpp.o
+  candidate_bridge.cpp.o source_bridge.cpp.o denoise_bridge.cpp.o ai_bridge.cpp.o
   pm_u1_candidate.o pm_runtime.o
 )
 for object in "${objects[@]}"; do expected_members+=("${object}.o"); done
@@ -114,16 +116,20 @@ fi
 archive_sha="$(sha256sum "$bundle" | awk '{print $1}')"
 preview_object_sha="$(sha256sum "$build_dir/pm_u5_render_preview.o" | awk '{print $1}')"
 export_object_sha="$(sha256sum "$build_dir/pm_u5_render_export.o" | awk '{print $1}')"
+hdr_object_sha="$(sha256sum "$build_dir/pm_u5_render_hdr.o" | awk '{print $1}')"
 preview_device_sha="$(sha256sum "$build_dir/pm_u5_render_preview.device_code" | awk '{print $1}')"
 export_device_sha="$(sha256sum "$build_dir/pm_u5_render_export.device_code" | awk '{print $1}')"
+hdr_device_sha="$(sha256sum "$build_dir/pm_u5_render_hdr.device_code" | awk '{print $1}')"
 cat >"$out_dir/aot-build-manifest.txt" <<EOF
 schema_version=dev-1
 backend=cuda
 target_request=host-cuda-cuda_capability_86
 tone_color_preview_object_sha256=$preview_object_sha
 tone_color_export_object_sha256=$export_object_sha
+tone_color_hdr_object_sha256=$hdr_object_sha
 u5_preview_device_code_sha256=$preview_device_sha
 u5_export_device_code_sha256=$export_device_sha
+u5_hdr_device_code_sha256=$hdr_device_sha
 linked_archive_sha256=$archive_sha
 EOF
 chmod 600 "$out_dir/aot-build-manifest.txt"

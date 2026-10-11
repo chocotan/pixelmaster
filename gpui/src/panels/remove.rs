@@ -47,6 +47,17 @@ impl RemoveSession {
         self.tool.error = self.tool.document.validate().err().map(|e| e.to_string());
         cx.notify();
     }
+
+    fn field_changed(&self, field: Field, cx: &mut Context<Self>) {
+        if matches!(field,Field::Threshold) {
+            cx.emit(RemoveRequest::Visualize { enabled:self.tool.visualize_spots,threshold:self.tool.visualize_threshold });
+            cx.notify();
+        } else if self.tool.selected.is_some() {
+            self.changed(cx);
+        } else {
+            cx.notify();
+        }
+    }
 }
 
 pub struct RemovePanel {
@@ -105,8 +116,15 @@ impl Field {
             .selected
             .and_then(|i| t.document.spots.get_mut(i))
             .unwrap_or(&mut t.brush);
+        let maximum_radius=(64.0/t.source_size[0].max(t.source_size[1]).max(1) as f32).min(0.5);
         match self {
-            Self::Radius => s.radius = (s.radius + delta * 0.001).clamp(0.0001, 0.5),
+            Self::Radius => {
+                let ratio=s.radius_y/s.radius.max(0.0001);
+                s.radius = (s.radius + delta * 0.001).clamp(0.0001, maximum_radius);
+                if matches!(s.mode,Mode::RedEye|Mode::PetEye) {
+                    s.radius_y=(s.radius*ratio).clamp(0.0001,maximum_radius);
+                }
+            }
             Self::Feather => s.feather = (s.feather + delta).clamp(0.0, 100.0),
             Self::Opacity => s.opacity = (s.opacity + delta).clamp(0.0, 100.0),
             Self::Pupil => s.pupil_size = (s.pupil_size + delta).clamp(0.0, 100.0),
@@ -174,7 +192,7 @@ impl Render for RemovePanel {
                                 .on_click(move |_, _, cx| {
                                     dec.update(cx, |s, cx| {
                                         field.change(&mut s.tool, -5.0);
-                                        s.changed(cx);
+                                        s.field_changed(field,cx);
                                     })
                                 }),
                         )
@@ -188,7 +206,7 @@ impl Render for RemovePanel {
                                 .on_click(move |_, _, cx| {
                                     inc.update(cx, |s, cx| {
                                         field.change(&mut s.tool, 5.0);
-                                        s.changed(cx);
+                                        s.field_changed(field,cx);
                                     })
                                 }),
                         ),
@@ -227,6 +245,9 @@ impl Render for RemovePanel {
                 })
         });
         div()
+            .id("remove-panel")
+            .h_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
@@ -374,6 +395,7 @@ pub struct RemoveCanvas {
     viewport: ImageViewport,
     local_origin: Point,
     source_size: [u32; 2],
+    crop: pm_engine::crop::CropSettings,
     _subscription: gpui_kit::Subscription,
 }
 impl RemoveCanvas {
@@ -384,6 +406,7 @@ impl RemoveCanvas {
             viewport: Default::default(),
             local_origin: Default::default(),
             source_size: [0, 0],
+            crop: Default::default(),
             _subscription: subscription,
         }
     }
@@ -403,21 +426,74 @@ impl RemoveCanvas {
             self.viewport = viewport;
             self.local_origin = local_origin;
             self.source_size = source_size;
+            self.session.update(cx,|session,cx| {
+                session.tool.source_size=source_size;
+                let maximum_radius=(64.0/source_size[0].max(source_size[1]).max(1) as f32).min(0.5);
+                session.tool.brush.radius=session.tool.brush.radius.min(maximum_radius);
+                session.tool.brush.radius_y=session.tool.brush.radius_y.min(maximum_radius);
+                cx.notify();
+            });
             cx.notify();
         }
+    }
+
+    pub fn set_crop(&mut self, crop: pm_engine::crop::CropSettings, cx: &mut Context<Self>) {
+        if self.crop!=crop { self.crop=crop; cx.notify(); }
+    }
+}
+
+fn source_point(viewport: ImageViewport, size: [u32;2], crop: pm_engine::crop::CropSettings, x: f32, y: f32) -> Option<Point> {
+    let uv=viewport.normalized(x,y)?;
+    let frame=crop.frame(pm_engine::crop::SourceSize { width:size[0],height:size[1] }).ok()?;
+    let p=frame.output_to_source([f64::from(uv.x),f64::from(uv.y)]);
+    Some(Point { x:(p[0]/f64::from(size[0])).clamp(0.5/f64::from(size[0]),1.0-0.5/f64::from(size[0])) as f32,
+        y:(p[1]/f64::from(size[1])).clamp(0.5/f64::from(size[1]),1.0-0.5/f64::from(size[1])) as f32 })
+}
+
+fn display_point(frame: pm_engine::crop::CropFrame, size: [u32;2], p: Point) -> Point {
+    let uv=frame.source_to_output([f64::from(p.x)*f64::from(size[0]),f64::from(p.y)*f64::from(size[1])]);
+    Point { x:uv[0] as f32,y:uv[1] as f32 }
+}
+
+#[cfg(test)]
+mod coordinate_tests {
+    use super::*;
+    #[test]
+    fn cropped_rotated_flipped_clicks_and_markers_share_source_coordinates() {
+        let size=[1000,800];
+        let viewport=ImageViewport { x:100.0,y:50.0,width:600.0,height:400.0 };
+        for turn in 0..4 {
+            for flip_h in [false,true] {
+                let crop=pm_engine::crop::CropSettings {
+                    rect:pm_engine::crop::CropRect { x:0.5,y:0.1,width:0.5,height:0.8 },
+                    quarter_turns:turn,flip_h,..Default::default()
+                };
+                let frame=crop.frame(pm_engine::crop::SourceSize { width:size[0],height:size[1] }).unwrap();
+                let source=source_point(viewport,size,crop,280.0,290.0).unwrap();
+                let shown=display_point(frame,size,source);
+                assert!((shown.x-0.3).abs()<1e-5 && (shown.y-0.6).abs()<1e-5,"crop mapping must round-trip");
+                assert!(source.x>=0.5 && source.y>=0.1 && source.y<=0.9);
+            }
+        }
+        let crop=pm_engine::crop::CropSettings { rect:pm_engine::crop::CropRect { x:0.5,y:0.0,width:0.5,height:1.0 },..Default::default() };
+        let center=source_point(viewport,size,crop,400.0,250.0).unwrap();
+        assert!((center.x-0.75).abs()<1e-6 && (center.y-0.5).abs()<1e-6,"center of right-half crop is source x=.75");
     }
 }
 impl Render for RemoveCanvas {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let viewport = self.viewport;
         let size = self.source_size;
+        let crop=self.crop;
+        let crop_frame=crop.frame(pm_engine::crop::SourceSize { width:size[0].max(1),height:size[1].max(1) }).expect("validated crop geometry");
         let tool = &self.session.read(cx).tool;
         let mut marks = Vec::new();
         for (index, spot) in tool.document.spots.iter().chain(tool.pending()).enumerate() {
-            let radius = (spot.radius * size[0].max(size[1]) as f32).max(1.0) * viewport.width
-                / size[0].max(1) as f32;
+            let radius = (spot.radius * size[0].max(size[1]) as f32).clamp(1.0,64.0) * viewport.width
+                / crop_frame.native_width.max(1.0) as f32;
             if tool.show_mask || index >= tool.document.spots.len() {
                 for (dab, p) in spot.points.iter().enumerate() {
+                    let p=display_point(crop_frame,size,*p);
                     marks.push(
                         div()
                             .id(("remove-dab", index * 4096 + dab))
@@ -432,6 +508,7 @@ impl Render for RemoveCanvas {
                 }
             }
             if let Some(p) = spot.points.first() {
+                let p=display_point(crop_frame,size,*p);
                 marks.push(
                     div()
                         .id(("remove-target", index))
@@ -445,6 +522,7 @@ impl Render for RemoveCanvas {
                 );
             }
             if let Some(p) = spot.source() {
+                let p=display_point(crop_frame,size,p);
                 marks.push(
                     div()
                         .id(("remove-source", index))
@@ -474,7 +552,7 @@ impl Render for RemoveCanvas {
             .children(marks)
             .on_mouse_down(MouseButton::Left, move |event, _, cx| {
                 if let Some(p) =
-                    viewport.normalized(event.position.x.into(), event.position.y.into())
+                    source_point(viewport,size,crop,event.position.x.into(),event.position.y.into())
                 {
                     down.update(cx, |s, cx| {
                         if event.modifiers.alt || !s.tool.begin_target_drag(p, size) {
@@ -496,7 +574,7 @@ impl Render for RemoveCanvas {
             .on_mouse_move(move |event, _, cx| {
                 if event.dragging() {
                     if let Some(p) =
-                        viewport.normalized(event.position.x.into(), event.position.y.into())
+                        source_point(viewport,size,crop,event.position.x.into(),event.position.y.into())
                     {
                         moving.update(cx, |s, cx| {
                             s.tool.extend(p, size);

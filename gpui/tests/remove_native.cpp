@@ -1,5 +1,5 @@
-// Test-only JIT; product must AOT-compile remove_halide.h in its EXISTING worker.
-#include "remove_halide.h"
+// Test-only JIT of the production graph; product executes its existing AOT worker.
+#include "../../src-tauri/pm-halide-worker/halide/generator/graph/remove.h"
 #include <cassert>
 #include <cmath>
 #include <iostream>

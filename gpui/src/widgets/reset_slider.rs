@@ -51,6 +51,10 @@ pub enum ParamField {
     VignetteRoundness,
     VignetteHighlights,
     GrainRoughness,
+    Parametric { index: u8 },
+    NoiseDetail { index: u8 },
+    AiDenoiseAmount,
+    Hdr {index:u8},
     BwMix { sector: u8 },
     Grading { wheel: u8, component: u8 },
     GradingBlending,
@@ -95,6 +99,15 @@ pub enum ParamField {
 impl ParamField {
     pub const fn label(self) -> &'static str {
         match self {
+            Self::AiDenoiseAmount=>"AI 降噪数量",
+            Self::Hdr {index}=>match index {0=>"HDR 高光余量（EV）",1=>"SDR 亮度",2=>"SDR 对比度",3=>"SDR 高光",4=>"SDR 阴影",5=>"SDR 白色",_=>"SDR 清晰度"},
+            Self::NoiseDetail { index } => match index {
+                0=>"明亮度细节",1=>"明亮度对比度",2=>"杂色细节",3=>"杂色平滑度",_=>"锐化蒙版",
+            },
+            Self::Parametric { index } => match index {
+                0=>"曲线阴影",1=>"曲线暗调",2=>"曲线亮调",3=>"曲线高光",
+                4=>"阴影分割点",5=>"中间调分割点",_=>"高光分割点",
+            },
             Self::Exposure => "曝光",
             Self::Contrast => "对比度",
             Self::Brightness => "亮度",
@@ -204,6 +217,10 @@ impl ParamField {
 
     pub const fn range(self) -> (f32, f32, f32) {
         match self {
+            Self::AiDenoiseAmount=>(0.0,100.0,1.0),
+            Self::Hdr {index:0}=>(0.0,5.0,0.1),
+            Self::NoiseDetail { .. } => (0.0,100.0,1.0),
+            Self::Parametric { index:4..=6 } => (10.0,90.0,1.0),
             Self::Exposure => (-5.0, 5.0, 0.01),
             Self::Zoom => (0.05, 8.0, 0.01),
             Self::Rotate => ((-45.0), 45.0, 0.01),
@@ -246,8 +263,12 @@ impl ParamField {
         }
     }
 
-    pub const fn get(self, p: &AdjustParams) -> f32 {
+    pub fn get(self, p: &AdjustParams) -> f32 {
         match self {
+            Self::AiDenoiseAmount=>p.ai_denoise_amount,
+            Self::Hdr {index}=>[p.hdr_max_ev,p.sdr_brightness,p.sdr_contrast,p.sdr_highlights,p.sdr_shadows,p.sdr_whites,p.sdr_clarity][index as usize],
+            Self::NoiseDetail { index } => [p.noise_reduction_detail,p.noise_reduction_contrast,p.color_noise_detail,p.color_noise_smoothness,p.sharpen_masking][index as usize],
+            Self::Parametric { index } => if index<4 { p.parametric_regions[index as usize] } else { p.parametric_splits[index as usize-4] },
             Self::Exposure => p.exposure,
             Self::Contrast => p.contrast,
             Self::Brightness => p.brightness,
@@ -339,8 +360,27 @@ impl ParamField {
         }
     }
 
-    pub const fn set(self, p: &mut AdjustParams, value: f32) {
+    pub fn set(self, p: &mut AdjustParams, value: f32) {
         match self {
+            Self::AiDenoiseAmount=>p.ai_denoise_amount=value.clamp(0.0,100.0),
+            Self::Hdr {index}=>match index {0=>p.hdr_max_ev=value,1=>p.sdr_brightness=value,2=>p.sdr_contrast=value,
+                3=>p.sdr_highlights=value,4=>p.sdr_shadows=value,5=>p.sdr_whites=value,_=>p.sdr_clarity=value},
+            Self::NoiseDetail { index } => {
+                let value=value.clamp(0.0,100.0);
+                match index {
+                    0=>p.noise_reduction_detail=value,1=>p.noise_reduction_contrast=value,
+                    2=>p.color_noise_detail=value,3=>p.color_noise_smoothness=value,_=>p.sharpen_masking=value,
+                }
+            }
+            Self::Parametric { index } => {
+                if index<4 { p.parametric_regions[index as usize]=value.clamp(-100.0,100.0); }
+                else {
+                    let index=index as usize-4;
+                    let low=if index==0 {10.0} else {p.parametric_splits[index-1]+1.0};
+                    let high=if index==2 {90.0} else {p.parametric_splits[index+1]-1.0};
+                    p.parametric_splits[index]=value.clamp(low,high);
+                }
+            }
             Self::Exposure => p.exposure = value,
             Self::Contrast => p.contrast = value,
             Self::Brightness => p.brightness = value,
@@ -490,6 +530,11 @@ impl ParamField {
 
     pub const fn default(self) -> f32 {
         match self {
+            Self::Hdr {index:0}=>3.0,
+            Self::Parametric { index:4 } =>25.0,
+            Self::Parametric { index:5 } =>50.0,
+            Self::Parametric { index:6 } =>75.0,
+            Self::NoiseDetail { index:0|2|3 } =>50.0,
             Self::Exposure => 0.0,
             Self::Zoom => 1.0,
             Self::KeepTexture => 50.0,

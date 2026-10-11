@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 13);
+        assert_eq!(manifest.models.len(), 14);
         assert_eq!(
             manifest
                 .models
@@ -291,6 +291,9 @@ mod tests {
             .models
             .iter()
             .any(|model| model.id == "lama-fp32-512" && !model.required));
+        assert!(manifest.models.iter().any(|model|
+            model.id=="rawnind-utnet2-bayer" && !model.required
+                && model.compliance.approval=="development_only"));
     }
 
     #[test]

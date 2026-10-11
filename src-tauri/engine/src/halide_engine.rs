@@ -174,6 +174,19 @@ impl HalideEngine {
         self.request_frame(snapshot, extent)
     }
 
+    pub fn load_bayer(&self,source_id:u64,source_revision:u64,raw:&crate::raw::BayerRaw,crop:[u32;4])->Result<pm_render_contract::BayerMetadata> {
+        anyhow::ensure!(raw.filters>1000 && raw.colors==3 && raw.cdesc[..3]==*b"RGB" && (raw.cdesc[3]==0 || raw.cdesc[3]==b'G'), "unsupported non-Bayer RAW provenance");
+        anyhow::ensure!(u64::from(raw.left_margin)+u64::from(raw.width)<=u64::from(raw.raw_width)
+            && u64::from(raw.top_margin)+u64::from(raw.height)<=u64::from(raw.raw_height)
+            && raw.raw_pitch%2==0 && u64::from(raw.raw_pitch)>=u64::from(raw.raw_width)*2, "invalid Bayer sensor window provenance");
+        let metadata=pm_render_contract::BayerMetadata {cfa_channels:raw.cfa_channels,red_offset:raw.rggb_offsets[0],black:raw.black,channel_black:raw.channel_black,
+            black_pattern_width:raw.black_pattern_width,black_pattern_height:raw.black_pattern_height,black_pattern:raw.black_pattern.clone(),white_level:raw.white_level,
+            daylight_wb:raw.daylight_wb,rgb_cam:raw.rgb_cam,orientation:u8::try_from(raw.orientation)?,crop};
+        let bytes=unsafe {std::slice::from_raw_parts(raw.samples.as_ptr().cast::<u8>(),std::mem::size_of_val(raw.samples.as_slice()))};
+        self.client()?.load_bayer(source_id,source_revision,raw.width,raw.height,bytes,metadata.clone())?;
+        Ok(metadata)
+    }
+
     pub fn prepare_ai_input(
         &self,
         model: pm_render_contract::TensorModel,
@@ -221,9 +234,16 @@ impl HalideEngine {
     pub fn remove_patch(&self, operation: &pm_render_contract::RemoveOperation) -> Result<pm_render_contract::ReadOnlyMapping> {
         self.client()?.remove_patch(operation)
     }
+    pub fn set_custom_mask_document(&self,request:pm_render_contract::CustomMaskRequest)->Result<Option<pm_render_contract::ReadOnlyMapping>> {
+        self.client()?.set_custom_mask_document(request)
+    }
 
     pub fn remove_scores(&self, operation: &pm_render_contract::RemoveOperation) -> Result<[f32;48]> {
         self.client()?.remove_scores(operation)
+    }
+
+    pub fn remove_diagnostics(&self, operation: &pm_render_contract::RemoveDiagnostic, input: Option<&[u8]>) -> Result<pm_render_contract::ReadOnlyMapping> {
+        self.client()?.remove_diagnostics(operation,input)
     }
 
     pub fn source_rgb_statistics(

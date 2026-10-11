@@ -77,6 +77,7 @@ int main() {
 #include "pm_u3_ai_prepare.h"
 #include "pm_u3_lama_compose.h"
 #include "pm_u3_lama_restore_compose.h"
+#include "pm_remove_preview.h"
 #include "pm_u3_mask_resample.h"
 #include "pm_u3_semantic_mask.h"
 #include "pm_u3_skin_chroma_reference.h"
@@ -88,6 +89,7 @@ int main() {
 #include "pm_u4_render_geometry.h"
 #include "pm_u4_warp_build.h"
 #include "pm_u5_render_export.h"
+#include "pm_u5_render_hdr.h"
 #include "pm_u5_render_preview.h"
 #include "pm_u6_detail_guide.h"
 #include "pm_u6_inpaint_lookup.h"
@@ -297,6 +299,37 @@ int main() {
   require(restored(4, 4, 0) == 0 && restored(4, 4, 1) == 128 &&
               restored(4, 4, 2) == 255,
           "LaMa byte-domain restore clamps -20/128.4/300 without unit scaling");
+  lama_mask.fill(0);
+  lama_mask(4,4)=255;
+  lama_source(0,0)=41u | (77u<<8) | (99u<<16) | (255u<<24);
+  lama_source(8,8)=57u;
+  require(pm_u3_lama_restore_compose(lama_source.raw_buffer(),lama_prediction.raw_buffer(),
+              lama_mask.raw_buffer(),restored.raw_buffer())==0,
+          "LaMa cumulative coverage executes");
+  require(restored(0,0,0)==41 && restored(0,0,1)==77 && restored(0,0,2)==99 && restored(0,0,3)==255,
+          "LaMa retains accepted repair outside its new mask");
+  require(restored(8,8,0)==57 && restored(8,8,3)==0,
+          "LaMa does not cover untouched source pixels");
+  require(restored(4,4,1)>0 && restored(4,4,1)<128 && restored(4,4,3)==255,
+          "LaMa feather is encoded once with binary publication coverage");
+
+  auto repair_source=Buffer<float>::make_interleaved(4,3,4); repair_source.fill(0.f);
+  auto repair_atlas=Buffer<uint8_t>::make_interleaved(2,1,4);
+  for(int x=0;x<2;++x) {
+    repair_atlas(x,0,0)=20; repair_atlas(x,0,1)=80;
+    repair_atlas(x,0,2)=150; repair_atlas(x,0,3)=255;
+  }
+  Buffer<uint32_t> repair_rects(8,16); repair_rects.fill(0);
+  repair_rects(0,0)=1; repair_rects(1,0)=1; repair_rects(2,0)=2; repair_rects(3,0)=1;
+  Buffer<uint8_t> repair_lookup(4,3); repair_lookup.fill(0);
+  repair_lookup(1,1)=1; repair_lookup(2,1)=1;
+  auto repair_preview=Buffer<uint8_t>::make_interleaved(2,2,4);
+  require(pm_remove_preview(repair_source.raw_buffer(),repair_atlas.raw_buffer(),
+              repair_rects.raw_buffer(),repair_lookup.raw_buffer(),1,1,repair_preview.raw_buffer())==0,
+          "production repair ROI preview executes");
+  require(repair_preview(0,0,0)==20 && repair_preview(0,0,1)==80 && repair_preview(0,0,2)==150
+              && repair_preview(0,0,3)==255 && repair_preview(0,1,0)==0 && repair_preview(0,1,3)==0,
+          "LaMa input reads prior repair RGB and coverage at the requested source origin");
 
   Buffer<float> anchors(4, 512);
   anchors.fill(0.0f);
@@ -693,6 +726,17 @@ int main() {
   };
 
   neutral_params();
+  render_params(1733)=1.0f;render_params(1734)=3.0f;render_params(1741)=1.0f;
+  prepare_local_records();
+  auto hdr_output=Buffer<float>::make_interleaved(8,1,4);
+  require(pm_u5_render_hdr(tone_source.raw_buffer(),tone_guide.raw_buffer(),tone_face_mask.raw_buffer(),
+      active_inpaint_atlas->raw_buffer(),active_inpaint_lookup->raw_buffer(),active_inpaint_metadata->raw_buffer(),
+      tone_warp.raw_buffer(),tone_controls.raw_buffer(),tone_local_masks.raw_buffer(),tone_custom_masks.raw_buffer(),
+      tone_local_curve.raw_buffer(),tone_local_hsl.raw_buffer(),static_cast<int32_t>(render_params(174)),active_curves->raw_buffer(),
+      active_curve_samples,active_editor->raw_buffer(),active_editor_count,render_params.raw_buffer(),8,1,8,1,0,0,hdr_output.raw_buffer())==0,
+      "HDR AOT executes float output");
+  require(hdr_output.copy_to_host()==0,"HDR float readback executes");
+  neutral_params();
   Buffer<uint32_t> neutral_tone(8, 1);
   require(run_tone(neutral_tone) == 0 && neutral_tone.copy_to_host() == 0,
           "neutral U5 tone/color render executes");
@@ -812,6 +856,7 @@ int main() {
     inpaint_metadata(word, 0) = first_patch[word];
     inpaint_metadata(word, 1) = later_patch[word];
   }
+  inpaint_metadata(6, 0) = 0x4d414e55u;
   Buffer<uint8_t> inpaint_lookup(8, 1);
   require(pm_u6_inpaint_lookup(inpaint_metadata.raw_buffer(), 2,
                                inpaint_lookup.raw_buffer()) == 0,
@@ -823,9 +868,15 @@ int main() {
   require(run_tone(zero_strength_inpaint) == 0 &&
               zero_strength_inpaint.copy_to_host() == 0,
           "zero retouch strength executes");
-  for (int x = 0; x < 8; ++x)
-    require(zero_strength_inpaint(x, 0) == neutral_tone(x, 0),
-            "zero retouch strength is exact identity");
+  for (int x = 0; x < 8; ++x) {
+    if (x == 2) {
+      require(zero_strength_inpaint(x, 0) != neutral_tone(x, 0),
+              "manual inpaint bypasses automatic blemish strength");
+    } else {
+      require(zero_strength_inpaint(x, 0) == neutral_tone(x, 0),
+              "automatic inpaint remains gated at zero blemish strength");
+    }
+  }
   render_params(155) = 100.0f;
   render_params.set_host_dirty();
   Buffer<uint32_t> inpainted_tone(8, 1);

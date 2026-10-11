@@ -3,7 +3,7 @@ use std::{
     fs,
     path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicBool, Ordering},
         mpsc, Arc, Mutex,
     },
     thread,
@@ -29,6 +29,28 @@ use crate::{project::CurveBank, state::ExportState};
 const SHARP_PREVIEW_EDGE: u32 = 4096;
 
 pub enum Cmd {
+    PrepareDenoise {path:PathBuf,epoch:u64,cancelled:Arc<AtomicBool>,reply:mpsc::SyncSender<Result<()>>},
+    PickMaskColor {source_point:[f32;2],epoch:u64,reply:mpsc::SyncSender<Result<[f32;3]>>},
+    ApplyCustomMasks {
+        document:pm_render_contract::CustomMaskDocument,
+        diagnostic_slot:Option<u8>,
+        crop:pm_engine::crop::CropSettings,
+        epoch:u64,
+        reply:mpsc::SyncSender<Result<Option<Arc<RenderImage>>>>,
+    },
+    ApplyRemoveChecked {
+        document: crate::remove::RemoveDocument,
+        epoch: u64,
+        reply: mpsc::SyncSender<(crate::remove::RemoveDocument, Option<String>)>,
+    },
+    FindRemoveDust {
+        sensitivity: u8,
+        reply: mpsc::SyncSender<Result<Vec<crate::remove::Spot>>>,
+    },
+    VisualizeRemove {
+        threshold: Option<u8>,
+        params: AdjustParams,
+    },
     ApplyRemove {
         document: crate::remove::RemoveDocument,
     },
@@ -122,6 +144,7 @@ pub enum Cmd {
         curves: CurveBank,
         local_curves: HashMap<u8, CurveBank>,
         remove: crate::remove::RemoveDocument,
+        custom_masks:pm_render_contract::CustomMaskDocument,
         index: usize,
         total: usize,
     },
@@ -177,6 +200,7 @@ pub enum BridgeEvent {
         height: u32,
         crop: pm_engine::crop::CropSettings,
         epoch: u64,
+        diagnostic: bool,
     },
     SourceFrame {
         image: Arc<RenderImage>,
@@ -210,6 +234,21 @@ pub enum BridgeEvent {
 struct LoadedEngine {
     product: ProductHalideEngine,
     source_epoch: u64,
+    remove_visualize: Option<u8>,
+    accepted_remove: Mutex<crate::remove::RemoveDocument>,
+    accepted_custom_masks:Mutex<pm_render_contract::CustomMaskDocument>,
+    source_path:Mutex<Option<PathBuf>>,
+    denoise_ready:Mutex<Option<(u64,u64)>>,
+}
+
+struct ViewedExport {
+    path:PathBuf,
+    epoch:u64,
+    remove:crate::remove::RemoveDocument,
+    request:Option<RenderRequest>,
+    custom_masks:pm_render_contract::CustomMaskDocument,
+    curves:CurveBank,
+    local_curves:Vec<(u8,CurveBank)>,
 }
 
 impl LoadedEngine {
@@ -217,6 +256,10 @@ impl LoadedEngine {
         Ok(Self {
             product: ProductHalideEngine::spawn_resolved(ProductHalideEngine::resolve_worker()?)?,
             source_epoch: 0,
+            remove_visualize: None,
+            accepted_remove: Mutex::new(Default::default()),
+            accepted_custom_masks:Mutex::new(Default::default()),
+            source_path:Mutex::new(None),denoise_ready:Mutex::new(None),
         })
     }
 }
@@ -249,6 +292,7 @@ pub struct RenderBridge {
     tx: mpsc::Sender<Cmd>,
     latest: Arc<Mutex<Option<RenderRequest>>>,
     epoch: Arc<AtomicU64>,
+    denoise_cancel:Mutex<Option<Arc<AtomicBool>>>,
     events: Option<mpsc::Receiver<BridgeEvent>>,
 }
 
@@ -260,6 +304,7 @@ pub struct ExportItem {
     pub curves: CurveBank,
     pub local_curves: HashMap<u8, CurveBank>,
     pub remove: crate::remove::RemoveDocument,
+    pub custom_masks:pm_render_contract::CustomMaskDocument,
 }
 
 impl RenderBridge {
@@ -294,6 +339,7 @@ impl RenderBridge {
             tx,
             latest,
             epoch,
+            denoise_cancel:Mutex::new(None),
             events: Some(event_rx),
         }
     }
@@ -305,6 +351,7 @@ impl RenderBridge {
     }
 
     pub fn clear_source(&self) -> Result<()> {
+        self.cancel_denoise();
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         self.latest.lock().expect("latest render lock").take();
         self.tx
@@ -313,6 +360,7 @@ impl RenderBridge {
     }
 
     pub fn load_source(&self, path: PathBuf) -> Result<()> {
+        self.cancel_denoise();
         let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
         eprintln!(
             "[pixelmaster] load source epoch={epoch} path={}",
@@ -396,6 +444,7 @@ impl RenderBridge {
                     curves: item.curves,
                     local_curves: item.local_curves,
                     remove: item.remove,
+                    custom_masks:item.custom_masks,
                     index,
                     total,
                 })
@@ -526,6 +575,50 @@ impl RenderBridge {
         self.tx
             .send(Cmd::ApplyRemove { document })
             .context("render thread stopped")
+    }
+
+    pub fn apply_remove_checked(&self, document: crate::remove::RemoveDocument) -> Result<mpsc::Receiver<(crate::remove::RemoveDocument, Option<String>)>> {
+        let (reply,receiver)=mpsc::sync_channel(1);
+        self.tx.send(Cmd::ApplyRemoveChecked { document,epoch:self.current_epoch(),reply }).context("render thread stopped")?;
+        Ok(receiver)
+    }
+
+    pub fn find_remove_dust(&self, sensitivity: u8) -> Result<mpsc::Receiver<Result<Vec<crate::remove::Spot>>>> {
+        let (reply,receiver)=mpsc::sync_channel(1);
+        self.tx.send(Cmd::FindRemoveDust { sensitivity,reply }).context("render thread stopped")?;
+        Ok(receiver)
+    }
+
+    pub fn current_epoch(&self) -> u64 { self.epoch.load(Ordering::Acquire) }
+    pub fn cancel_denoise(&self) {
+        if let Ok(mut active)=self.denoise_cancel.lock() {if let Some(cancel)=active.take() {cancel.store(true,Ordering::Release);}}
+    }
+    pub fn prepare_denoise(&self,path:PathBuf)->Result<mpsc::Receiver<Result<()>>> {
+        self.cancel_denoise();
+        let cancelled=Arc::new(AtomicBool::new(false));
+        *self.denoise_cancel.lock().map_err(|_|anyhow::anyhow!("denoise cancellation lock poisoned"))?=Some(cancelled.clone());
+        let (reply,receiver)=mpsc::sync_channel(1);
+        self.tx.send(Cmd::PrepareDenoise {path,epoch:self.current_epoch(),cancelled,reply}).context("render thread stopped")?;Ok(receiver)
+    }
+    pub fn apply_custom_masks(&self,document:pm_render_contract::CustomMaskDocument,diagnostic_slot:Option<u8>,crop:pm_engine::crop::CropSettings)->Result<mpsc::Receiver<Result<Option<Arc<RenderImage>>>>> {
+        document.validate()?;
+        let (reply,receiver)=mpsc::sync_channel(1);
+        self.tx.send(Cmd::ApplyCustomMasks {document,diagnostic_slot,crop,epoch:self.current_epoch(),reply}).context("render thread stopped")?;
+        Ok(receiver)
+    }
+    pub fn pick_mask_color(&self,source_point:[f32;2])->Result<mpsc::Receiver<Result<[f32;3]>>> {
+        let (reply,receiver)=mpsc::sync_channel(1);
+        self.tx.send(Cmd::PickMaskColor {source_point,epoch:self.current_epoch(),reply}).context("render thread stopped")?;Ok(receiver)
+    }
+    pub fn restore_custom_masks(&self,local_masks:&serde_json::Value,params:AdjustParams)->Result<()> {
+        let document=custom_mask_document(local_masks)?;
+        let _=self.apply_custom_masks(document,None,params.crop)?;
+        self.submit_render(params,4096,4096)
+    }
+
+
+    pub fn visualize_remove(&self, threshold: Option<u8>, params: AdjustParams) -> Result<()> {
+        self.tx.send(Cmd::VisualizeRemove { threshold,params }).context("render thread stopped")
     }
 
     pub fn refresh_remove_source(
@@ -748,6 +841,7 @@ impl RenderBridge {
                             height,
                             crop,
                             epoch: frame_epoch,
+                            diagnostic,
                         } if frame_epoch == epoch => {
                             if let Some(path) = grab_path.as_ref() {
                                 if width.max(height) >= final_edge {
@@ -774,6 +868,7 @@ impl RenderBridge {
                                     cx.drop_image(previous, None);
                                 }
                                 state.frame_size = (width, height);
+                                state.remove_diagnostic = diagnostic;
                                 if state.frame_crop != crop {
                                     for previous in [state.hires.take(), state.hires_source.take()]
                                         .into_iter()
@@ -857,6 +952,7 @@ impl RenderBridge {
                         BridgeEvent::HiResFrame { .. } => {}
                         BridgeEvent::MaskOverlay(image) => {
                             cx.update_entity(&editor_state, |state, cx| {
+                                if state.inspector_tab==crate::state::InspectorTab::CustomMasks {return;}
                                 if let Some(previous) = state.mask_overlay.replace(image) {
                                     cx.drop_image(previous, None);
                                 }
@@ -926,14 +1022,23 @@ fn render_loop(
     let mut last_request: Option<RenderRequest> = None;
     let mut last_loaded: Option<PathBuf> = None;
     let mut last_analysis: Option<PhotoAnalysis> = None;
-    let mut export_viewed: Option<(
-        PathBuf,
-        u64,
-        Option<crate::remove::RemoveDocument>,
-        Option<RenderRequest>,
-    )> = None;
+    let mut export_viewed:Option<ViewedExport>=None;
     while let Ok(command) = command_rx.recv() {
         match command {
+            Cmd::PrepareDenoise {path,epoch,cancelled,reply}=>{let _=reply.send(prepare_denoise(engine.as_ref(),&path,epoch,&cancelled));}
+            Cmd::PickMaskColor {source_point,epoch,reply}=>{let _=reply.send(pick_mask_color(engine.as_ref(),source_point,epoch));}
+            Cmd::ApplyCustomMasks {document,diagnostic_slot,crop,epoch:request_epoch,reply}=>{
+                let _=reply.send(apply_custom_masks(engine.as_ref(),document,diagnostic_slot,crop,request_epoch));
+            }
+            Cmd::ApplyRemoveChecked { document,epoch: request_epoch,reply } => {
+                replay_remove_checked(engine.as_ref(),document,request_epoch,reply);
+            }
+            Cmd::FindRemoveDust { sensitivity,reply } => {
+                let _=reply.send(find_remove_dust(engine.as_ref(),sensitivity));
+            }
+            Cmd::VisualizeRemove { threshold,params } => {
+                set_remove_visualization(&mut engine,&event_tx,&epoch,threshold,params);
+            }
             Cmd::AutoStraighten {
                 mut params,
                 epoch: result_epoch,
@@ -1079,7 +1184,7 @@ fn render_loop(
                 let result = (|| -> Result<Vec<crate::remove::Point>> {
                     let product = engine.as_ref().context("no source loaded")?;
                     let spot = document.spots.get(index).context("移除操作不存在")?;
-                    let (source_id, source_revision, _) = product.repair_state()?;
+                    let (source_id, source_revision, inpaint_revision) = product.repair_state()?;
                     let (width, height) = product.source_size().context("no source loaded")?;
                     let rect = spot.target_roi([width, height], 4.0)?;
                     let points = spot
@@ -1090,14 +1195,15 @@ fn render_loop(
                     let op = pm_render_contract::RemoveOperation {
                         source_id,
                         source_revision,
-                        inpaint_revision: 0,
+                        inpaint_revision,
                         rect,
                         points,
                         mode: 2,
-                        radius: (spot.radius * width.max(height) as f32).clamp(1.0, 64.0),
+                        radius: (spot.radius * width.max(height) as f32).max(1.0),
                         feather: spot.feather / 100.0,
                         opacity: spot.opacity / 100.0,
                         offset: [0.0, 0.0],
+                        eye: None,
                     };
                     let scores = product.remove_scores(&op)?;
                     crate::remove::ranked_source_offsets(&scores, spot, [width, height], avoid)
@@ -1157,7 +1263,7 @@ fn render_loop(
                     .iter()
                     .map(|(rect, rgba)| (*rect, rgba.as_slice()))
                     .collect::<Vec<_>>();
-                if let Err(error) = product.set_inpaint_patches(&refs) {
+                if let Err(error) = replace_automatic_inpaint_patches(product, &refs) {
                     let _ =
                         event_tx.send(BridgeEvent::Error(format!("set inpaint patches: {error}")));
                 }
@@ -1241,6 +1347,7 @@ fn render_loop(
                 curves,
                 local_curves,
                 remove,
+                custom_masks,
                 index,
                 total,
             } => {
@@ -1251,6 +1358,7 @@ fn render_loop(
                     curves,
                     local_curves,
                     remove,
+                    custom_masks,
                     index,
                     total,
                     &event_tx,
@@ -1286,6 +1394,7 @@ fn process_export(
     curves: CurveBank,
     local_curves: HashMap<u8, CurveBank>,
     remove: crate::remove::RemoveDocument,
+    custom_masks:pm_render_contract::CustomMaskDocument,
     index: usize,
     total: usize,
     event_tx: &mpsc::Sender<BridgeEvent>,
@@ -1295,27 +1404,25 @@ fn process_export(
     last_loaded: &mut Option<PathBuf>,
     last_request: &mut Option<RenderRequest>,
     analysis_tx: &mpsc::Sender<AnalysisRequest>,
-    export_viewed: &mut Option<(
-        PathBuf,
-        u64,
-        Option<crate::remove::RemoveDocument>,
-        Option<RenderRequest>,
-    )>,
+    export_viewed:&mut Option<ViewedExport>,
 ) {
     if index == 0 {
         // 队列首项：记录用户正在查看的照片（而非任一被导出的照片）。
         *export_viewed = last_loaded.clone().map(|path| {
-            (
-                path,
-                engine.as_ref().map_or(0, |engine| engine.source_epoch),
-                None,
-                last_request.clone(),
-            )
+            ViewedExport {path,
+                epoch:engine.as_ref().map_or(0,|engine|engine.source_epoch),
+                remove:engine.as_ref().and_then(|e|e.accepted_remove.lock().ok().map(|d|d.clone())).unwrap_or_default(),
+                request:last_request.clone(),
+                custom_masks:engine.as_ref().and_then(|e|e.accepted_custom_masks.lock().ok().map(|m|m.clone())).unwrap_or_default(),
+                curves:std::array::from_fn(|channel|engine.as_ref().map(|e|e.get_curve_points(channel as u8)).unwrap_or_else(||vec![(0.0,0.0),(1.0,1.0)])),
+                local_curves:engine.as_ref().and_then(|e|e.local_curve_points_snapshot().ok()).unwrap_or_default(),
+            }
         });
     }
-    if let Some((viewed_path, _, viewed_remove, _)) = export_viewed.as_mut() {
-        if viewed_path == &input {
-            *viewed_remove = Some(remove.clone());
+    if let Some(viewed) = export_viewed.as_mut() {
+        if viewed.path == input {
+            viewed.remove=remove.clone();
+            viewed.custom_masks=custom_masks.clone();
         }
     }
     let _ = event_tx.send(BridgeEvent::ExportProgress {
@@ -1335,6 +1442,7 @@ fn process_export(
         &curves,
         &local_curves,
         &remove,
+        &custom_masks,
         last_loaded,
         analysis_tx,
         epoch.load(Ordering::Acquire),
@@ -1361,22 +1469,35 @@ fn process_export(
     if index + 1 != total {
         return;
     }
-    let Some((path, source_epoch, viewed_remove, viewed_request)) = export_viewed.take() else {
+    let Some(viewed) = export_viewed.take() else {
         return;
     };
     let current_epoch = epoch.load(Ordering::Acquire);
-    if current_epoch != source_epoch {
+    if current_epoch != viewed.epoch {
         return;
     }
-    if load_source(engine, event_tx, &path, current_epoch, analysis_tx).is_ok() {
-        if let Some(remove) = viewed_remove {
-            if let Err(error) = apply_remove_document(engine.as_ref(), &remove) {
+    if load_source(engine, event_tx, &viewed.path, current_epoch, analysis_tx).is_ok() {
+        *last_loaded=Some(viewed.path.clone());
+        let product=engine.as_ref().unwrap();
+        let restoration=(||->Result<()> {
+            for (channel,points) in viewed.curves.iter().enumerate() {product.set_curve_points(channel as u8,points)?;}
+            for (record,bank) in &viewed.local_curves {
+                for (channel,points) in bank.iter().enumerate() {product.set_local_curve_points(*record,channel as u8,points)?;}
+            }
+            Ok(())
+        })();
+        if let Err(error)=restoration {let _=event_tx.send(BridgeEvent::Error(format!("恢复导出前曲线：{error:#}")));}
+        if let Err(error)=product.set_custom_mask_document(viewed.custom_masks.clone(),None) {
+            let _=event_tx.send(BridgeEvent::Error(format!("恢复导出前基础蒙版：{error:#}")));
+        } else {
+            *product.accepted_custom_masks.lock().expect("accepted mask lock")=viewed.custom_masks;
+        }
+            if let Err(error) = apply_remove_document(engine.as_ref(), &viewed.remove) {
                 let _ = event_tx.send(BridgeEvent::Error(format!(
                     "恢复导出前的移除修复: {error:#}"
                 )));
             }
-        }
-        *last_request = viewed_request
+        *last_request = viewed.request
             .or_else(|| latest.lock().expect("latest render lock").take())
             .or_else(|| last_request.clone())
             .map(|mut request| {
@@ -1399,14 +1520,23 @@ fn process_non_render(
     last_request: &mut Option<RenderRequest>,
     last_analysis: &mut Option<PhotoAnalysis>,
     analysis_tx: &mpsc::Sender<AnalysisRequest>,
-    export_viewed: &mut Option<(
-        PathBuf,
-        u64,
-        Option<crate::remove::RemoveDocument>,
-        Option<RenderRequest>,
-    )>,
+    export_viewed:&mut Option<ViewedExport>,
 ) {
     match command {
+        Cmd::PrepareDenoise {path,epoch,cancelled,reply}=>{let _=reply.send(prepare_denoise(engine.as_ref(),&path,epoch,&cancelled));}
+        Cmd::PickMaskColor {source_point,epoch,reply}=>{let _=reply.send(pick_mask_color(engine.as_ref(),source_point,epoch));}
+        Cmd::ApplyCustomMasks {document,diagnostic_slot,crop,epoch:request_epoch,reply}=>{
+            let _=reply.send(apply_custom_masks(engine.as_ref(),document,diagnostic_slot,crop,request_epoch));
+        }
+        Cmd::ApplyRemoveChecked { document,epoch: request_epoch,reply } => {
+            replay_remove_checked(engine.as_ref(),document,request_epoch,reply);
+        }
+        Cmd::FindRemoveDust { sensitivity,reply } => {
+            let _=reply.send(find_remove_dust(engine.as_ref(),sensitivity));
+        }
+        Cmd::VisualizeRemove { threshold,params } => {
+            set_remove_visualization(engine,event_tx,epoch,threshold,params);
+        }
         Cmd::ClearSource { epoch } => {
             *engine = None;
             *last_request = None;
@@ -1447,7 +1577,7 @@ fn process_non_render(
             let result = (|| -> Result<Vec<crate::remove::Point>> {
                 let product = engine.as_ref().context("no source loaded")?;
                 let spot = document.spots.get(index).context("移除操作不存在")?;
-                let (source_id, source_revision, _) = product.repair_state()?;
+                let (source_id, source_revision, inpaint_revision) = product.repair_state()?;
                 let (width, height) = product.source_size().context("no source loaded")?;
                 let rect = spot.target_roi([width, height], 4.0)?;
                 let points = spot
@@ -1458,14 +1588,15 @@ fn process_non_render(
                 let op = pm_render_contract::RemoveOperation {
                     source_id,
                     source_revision,
-                    inpaint_revision: 0,
+                    inpaint_revision,
                     rect,
                     points,
                     mode: 2,
-                    radius: (spot.radius * width.max(height) as f32).clamp(1.0, 64.0),
+                    radius: (spot.radius * width.max(height) as f32).max(1.0),
                     feather: spot.feather / 100.0,
                     opacity: spot.opacity / 100.0,
                     offset: [0.0, 0.0],
+                    eye: None,
                 };
                 let scores = product.remove_scores(&op)?;
                 crate::remove::ranked_source_offsets(&scores, spot, [width, height], avoid)
@@ -1541,7 +1672,7 @@ fn process_non_render(
                     .iter()
                     .map(|(rect, rgba)| (*rect, rgba.as_slice()))
                     .collect::<Vec<_>>();
-                let _ = product.set_inpaint_patches(&refs);
+                let _ = replace_automatic_inpaint_patches(product, &refs);
             }
         }
         Cmd::SetGeometryAnchors { faces } => {
@@ -1603,6 +1734,7 @@ fn process_non_render(
             curves,
             local_curves,
             remove,
+            custom_masks,
             index,
             total,
         } => {
@@ -1613,6 +1745,7 @@ fn process_non_render(
                 curves,
                 local_curves,
                 remove,
+                custom_masks,
                 index,
                 total,
                 event_tx,
@@ -1646,6 +1779,7 @@ fn load_source(
     let decoded =
         pm_engine::decode_file(path).with_context(|| format!("decode {}", path.display()))?;
     product.load_source(&decoded).context("load source")?;
+    *product.source_path.lock().map_err(|_|anyhow::anyhow!("source path lock poisoned"))?=Some(path.clone());
     let histogram = product
         .source_rgb_statistics(SourceRgbStatisticsRegion::WholeSourceAnalysis)
         .ok();
@@ -1657,6 +1791,9 @@ fn load_source(
         .map(|wb| wb.kelvin)
         .or_else(|| (decoded.encoding == pm_engine::SourceEncoding::LinearSrgb).then_some(6500.0));
     engine.as_mut().expect("engine initialized").source_epoch = epoch;
+    engine.as_mut().expect("engine initialized").remove_visualize = None;
+    *engine.as_ref().unwrap().accepted_remove.lock().expect("accepted Remove lock")=Default::default();
+    *engine.as_ref().unwrap().accepted_custom_masks.lock().expect("accepted mask lock")=Default::default();
     let _ = event_tx.send(BridgeEvent::SourceLoaded {
         size,
         histogram,
@@ -1705,13 +1842,13 @@ fn requires_analysis(params: &AdjustParams) -> bool {
     .any(|value| value.abs() > f32::EPSILON)
         || params
             .lt_adjustment_bank
-            .iter()
+            [..pm_render_contract::LOCAL_ADJUSTMENT_AI_RECORDS*12].iter()
             .any(|value| value.abs() > f32::EPSILON)
         || params
             .lt_hsl_bank
-            .iter()
+            [..pm_render_contract::LOCAL_ADJUSTMENT_AI_RECORDS*24].iter()
             .any(|value| value.abs() > f32::EPSILON)
-        || params.lt_curve_active.iter().any(|value| *value != 0)
+        || params.lt_curve_active[..pm_render_contract::LOCAL_ADJUSTMENT_AI_RECORDS].iter().any(|value| *value != 0)
 }
 
 fn export_one(
@@ -1722,6 +1859,7 @@ fn export_one(
     curves: &CurveBank,
     local_curves: &HashMap<u8, CurveBank>,
     remove: &crate::remove::RemoveDocument,
+    custom_masks:&pm_render_contract::CustomMaskDocument,
     last_loaded: &mut Option<PathBuf>,
     analysis_tx: &mpsc::Sender<AnalysisRequest>,
     epoch: u64,
@@ -1745,9 +1883,12 @@ fn export_one(
         product
             .load_source(&decoded)
             .context("load export source")?;
+        *product.source_path.lock().map_err(|_|anyhow::anyhow!("source path lock poisoned"))?=Some(input.clone());
         *last_loaded = Some(input.clone());
     }
-    apply_remove_document(engine.as_ref(), remove).context("apply Remove for export")?;
+    if params.ai_denoise_amount>0.0 {
+        prepare_denoise_with_cancel(Some(product),input,0,||false).context("prepare AI denoise for export")?;
+    }
     if requires_analysis(params) {
         let (reply, response) = mpsc::channel();
         analysis_tx
@@ -1773,6 +1914,9 @@ fn export_one(
     } else {
         product.set_geometry_anchors(&[])?;
     }
+    // Replay against the automatic retouch cache that preview uses as its base.
+    apply_remove_document(engine.as_ref(), remove).context("apply Remove for export")?;
+    product.set_custom_mask_document(custom_masks.clone(),None).context("apply custom masks for export")?;
     for (record, bank) in local_curves {
         for (channel, points) in bank.iter().enumerate() {
             product.set_local_curve_points(*record, channel as u8, points)?;
@@ -1791,6 +1935,18 @@ fn export_one(
     }
     // Bound each export tile when dense semantic records or cosmetic sidecars
     // are active; a full 4096-square tile can exceed the worker's 5s contract.
+    if output.extension().is_some_and(|ext|ext=="exr") {
+        let hdr=product.export_hdr_rgba(params).context("export HDR linear pixels")?;
+        if let Some(parent)=output.parent() {fs::create_dir_all(parent)?;}
+        let temporary=output.with_extension("exr.tmp");
+        let result=(||->Result<()> {
+            hdr.write_exr(&temporary).context("encode OpenEXR")?;
+            fs::File::open(&temporary)?.sync_all()?;
+            fs::rename(&temporary,output)?;Ok(())
+        })();
+        if result.is_err() {let _=fs::remove_file(&temporary);}
+        return result;
+    }
     let frame = if requires_analysis(params) {
         product.export_rgba_with_tile_edge(params, 2048)
     } else {
@@ -1816,6 +1972,108 @@ fn preview_dimensions(source: (u32, u32), edge: u32) -> (u32, u32) {
     )
 }
 
+fn prepare_denoise(engine:Option<&LoadedEngine>,path:&PathBuf,epoch:u64,cancelled:&AtomicBool)->Result<()> {
+    prepare_denoise_with_cancel(engine,path,epoch,||cancelled.load(Ordering::Acquire))
+}
+fn prepare_denoise_with_cancel(engine:Option<&LoadedEngine>,path:&PathBuf,epoch:u64,cancelled:impl Fn()->bool)->Result<()> {
+    let product=engine.context("no source loaded")?;
+    anyhow::ensure!(product.source_epoch==epoch,"denoise request belongs to a replaced photograph");
+    let (id,revision)=product.source_identity().context("no source loaded")?;
+    if *product.denoise_ready.lock().map_err(|_|anyhow::anyhow!("denoise ready lock poisoned"))?==Some((id,revision)) {return Ok(());}
+    let (width,height)=product.source_size().context("no source loaded")?;
+    let (raw,crop)=pm_engine::decode::acquire_bayer_for_source(path,width,height)?;
+    anyhow::ensure!(!cancelled(),"denoise cancelled");
+    let model=models_directory().join("rawnind_bayer.onnx");
+    let mut executor=pm_ai::denoise::RawNindDenoise::new(model.to_str().context("invalid model path")?)?;
+    executor.run_bayer_job_with_cancel(product,id,revision,&raw,crop,&cancelled)?;
+    anyhow::ensure!(!cancelled(),"denoise cancelled");
+    *product.denoise_ready.lock().map_err(|_|anyhow::anyhow!("denoise ready lock poisoned"))?=Some((id,revision));
+    eprintln!("[pixelmaster] RawNIND cleaned base accepted epoch={epoch} source={width}x{height}");Ok(())
+}
+
+pub fn custom_mask_document(value:&serde_json::Value)->Result<pm_render_contract::CustomMaskDocument> {
+    let Some(state)=value.get("customDocument") else {return Ok(Default::default());};
+    let value=state.get("document").unwrap_or(state);
+    let document:pm_render_contract::CustomMaskDocument=serde_json::from_value(value.clone()).context("读取基础蒙版文档")?;
+    document.validate()?;Ok(document)
+}
+
+fn pick_mask_color(engine:Option<&LoadedEngine>,point:[f32;2],epoch:u64)->Result<[f32;3]> {
+    let product=engine.context("no source loaded")?;
+    anyhow::ensure!(product.source_epoch==epoch && point.iter().all(|v|v.is_finite() && (0.0..=1.0).contains(v)),"color pick source is stale or invalid");
+    let (width,height)=product.source_size().context("no source loaded")?;
+    let x=((point[0]*width as f32).floor() as u32).min(width-1);let y=((point[1]*height as f32).floor() as u32).min(height-1);
+    Ok(product.source_rgb_statistics(SourceRgbStatisticsRegion::SourceRoi {x,y,width:1,height:1})?.rgb)
+}
+
+fn apply_custom_masks(engine:Option<&LoadedEngine>,document:pm_render_contract::CustomMaskDocument,
+    diagnostic_slot:Option<u8>,crop:pm_engine::crop::CropSettings,epoch:u64)->Result<Option<Arc<RenderImage>>> {
+    let product=engine.context("no source loaded")?;
+    anyhow::ensure!(product.source_epoch==epoch,"mask request belongs to a replaced photograph");
+    let overlay=product.set_custom_mask_document_for_crop(document.clone(),diagnostic_slot,Some(crop))?;
+    *product.accepted_custom_masks.lock().map_err(|_|anyhow::anyhow!("accepted mask lock poisoned"))?=document;
+    Ok(overlay.map(|mapping| {
+        let d=mapping.descriptor();Arc::new(render_image_from_rgba(mapping.as_slice().to_vec(),d.width,d.height))
+    }))
+}
+
+fn find_remove_dust(engine: Option<&LoadedEngine>, sensitivity: u8) -> Result<Vec<crate::remove::Spot>> {
+    let engine=engine.context("没有已加载照片")?;
+    let (source_width,source_height)=engine.source_size().context("没有已加载照片尺寸")?;
+    let (width,height)=preview_dimensions((source_width,source_height),1024);
+    let candidates=engine.remove_diagnostics(width,height,sensitivity,None)?;
+    let points=candidates.chunks_exact(4).enumerate().filter(|(_,p)| p[0]!=0).map(|(i,p)| crate::remove::DustCandidate {
+        x:i as u32%width,y:i as u32/width,strength:f32::from(p[1])/255.0,
+    }).collect::<Vec<_>>();
+    let spots=crate::remove::dust_spots(width,height,&points)?;
+    eprintln!("[pixelmaster] dust detection proxy={width}x{height} sensitivity={sensitivity} candidates={} spots={} epoch={}",points.len(),spots.len(),engine.source_epoch);
+    Ok(resolve_remove_sources(Some(engine),crate::remove::RemoveDocument { version:1,spots })?.spots)
+}
+
+fn resolve_remove_sources(engine: Option<&LoadedEngine>, mut document: crate::remove::RemoveDocument) -> Result<crate::remove::RemoveDocument> {
+    document.validate()?;
+    let product=engine.context("no source loaded")?;
+    let (width,height)=product.source_size().context("no source loaded")?;
+    for spot in &mut document.spots {
+        if spot.source_offset.is_some() || !matches!(spot.mode,crate::remove::Mode::Remove|crate::remove::Mode::Heal|crate::remove::Mode::Clone) { continue; }
+        let (source_id,source_revision,inpaint_revision)=product.repair_state()?;
+        let operation=pm_render_contract::RemoveOperation {
+            source_id,source_revision,inpaint_revision,rect:spot.target_roi([width,height],4.0)?,
+            points:spot.points.iter().map(|p| [p.x*width as f32,p.y*height as f32]).collect(),mode:2,
+            radius:(spot.radius*width.max(height) as f32).max(1.0),
+            feather:spot.feather/100.0,opacity:spot.opacity/100.0,offset:[0.0,0.0],eye:None,
+        };
+        let scores=product.remove_scores(&operation)?;
+        spot.source_offset=Some(*crate::remove::ranked_source_offsets(&scores,spot,[width,height],None)?
+            .first().context("没有合适的源点；请按住 Alt 手动选择源点")?);
+    }
+    Ok(document)
+}
+
+fn replay_remove_checked(engine: Option<&LoadedEngine>, document: crate::remove::RemoveDocument, epoch: u64,
+    reply: mpsc::SyncSender<(crate::remove::RemoveDocument,Option<String>)>) {
+    let result=(|| -> Result<()> {
+        let product=engine.context("no source loaded")?;
+        anyhow::ensure!(product.source_epoch==epoch,"Remove request belongs to a replaced photograph");
+        let resolved=resolve_remove_sources(engine,document)?;
+        apply_remove_document(engine,&resolved)
+    })();
+    let accepted=engine.and_then(|e| e.accepted_remove.lock().ok().map(|d| d.clone())).unwrap_or_default();
+    eprintln!("[pixelmaster] Remove replay epoch={epoch} accepted={} success={}",accepted.spots.len(),result.is_ok());
+    let _=reply.send((accepted,result.err().map(|e| format!("{e:#}"))));
+}
+
+fn set_remove_visualization(engine: &mut Option<LoadedEngine>, event_tx: &mpsc::Sender<BridgeEvent>,
+    epoch: &Arc<AtomicU64>, threshold: Option<u8>, params: AdjustParams) {
+    if let Some(loaded)=engine.as_mut() {
+        eprintln!("[pixelmaster] Remove visualization threshold={threshold:?} epoch={}",loaded.source_epoch);
+        loaded.remove_visualize=threshold;
+        let request=RenderRequest { id:0,command_stage:0,params:Arc::new(params),width:SHARP_PREVIEW_EDGE,
+            height:SHARP_PREVIEW_EDGE,epoch:loaded.source_epoch };
+        render_one(engine,event_tx,epoch,request);
+    }
+}
+
 fn render_one(
     engine: &Option<LoadedEngine>,
     event_tx: &mpsc::Sender<BridgeEvent>,
@@ -1832,22 +2090,39 @@ fn render_one(
     if product.source_epoch != request.epoch {
         return;
     }
+    if request.params.ai_denoise_amount>0.0 {
+        let result=(||->Result<()> {
+            let path=product.source_path.lock().map_err(|_|anyhow::anyhow!("source path lock poisoned"))?.clone().context("AI denoise source path is unavailable")?;
+            prepare_denoise_with_cancel(Some(product),&path,request.epoch,||epoch.load(Ordering::Acquire)!=request.epoch)
+        })();
+        if let Err(error)=result {
+            if epoch.load(Ordering::Acquire)==request.epoch {let _=event_tx.send(BridgeEvent::Error(format!("AI 降噪恢复失败：{error:#}")));}
+            return;
+        }
+    }
     let (width, height) = preview_dimensions(
         product
             .output_size(&request.params)
             .ok()
             .unwrap_or((request.width, request.height)),
-        request.width.max(request.height),
+        if product.remove_visualize.is_some() { 1024 } else { request.width.max(request.height) },
     );
     let result = product
         .render_rgba(width, height, &request.params)
         .or_else(|first| {
             product
                 .explicit_retry_renderer()
-                .and_then(|_| product.render_rgba(width, height, &request.params))
+                .and_then(|_| {
+                    if request.params.ai_denoise_amount>0.0 {
+                        *product.denoise_ready.lock().map_err(|_|anyhow::anyhow!("denoise ready lock poisoned"))?=None;
+                        let path=product.source_path.lock().map_err(|_|anyhow::anyhow!("source path lock poisoned"))?.clone().context("AI denoise source path unavailable")?;
+                        prepare_denoise_with_cancel(Some(product),&path,request.epoch,||epoch.load(Ordering::Acquire)!=request.epoch)?;
+                    }
+                    product.render_rgba(width,height,&request.params)
+                })
                 .map_err(|second| anyhow::anyhow!("{first}; retry failed: {second}"))
         });
-    let frame = match result {
+    let mut frame = match result {
         Ok(frame) => frame,
         Err(error) => {
             let _ = event_tx.send(BridgeEvent::Error(error.to_string()));
@@ -1856,6 +2131,12 @@ fn render_one(
     };
     if request.epoch != epoch.load(Ordering::Acquire) {
         return;
+    }
+    if let Some(threshold)=product.remove_visualize {
+        match product.remove_diagnostics(frame.width,frame.height,threshold,Some(&frame.rgba)) {
+            Ok(rgba) => frame.rgba=rgba,
+            Err(error) => { let _=event_tx.send(BridgeEvent::Error(format!("斑点可视化：{error:#}"))); return; }
+        }
     }
     eprintln!(
         "[pixelmaster] frame edge={} {}x{} gpu_ms={:.2} epoch={} request={}",
@@ -1877,6 +2158,7 @@ fn render_one(
         height: frame.height,
         crop: request.params.crop,
         epoch: request.epoch,
+        diagnostic: product.remove_visualize.is_some(),
     });
 }
 
@@ -1986,6 +2268,7 @@ fn apply_lama_operation(
         "LaMa 模型缺失或未通过 model-manifest.json 校验"
     );
     let (source_width, source_height) = product.source_size().context("no source loaded")?;
+    let (_, _, inpaint_revision) = product.repair_state()?;
     let mask = lama_mask(spot, rect, [source_width, source_height])?;
     let [x, y, width, height] = rect;
     let (source_analysis_revision, tensor_revision, ai_revision) = product.next_ai_revisions()?;
@@ -2005,8 +2288,6 @@ fn apply_lama_operation(
         transform,
     )?;
     let transaction = prepared.transaction.clone();
-    let expected_source_id = transaction.source_id;
-    let expected_source_revision = transaction.source_revision;
     let model_path_str = match model_path.to_str() {
         Some(path) => path,
         None => {
@@ -2036,42 +2317,37 @@ fn apply_lama_operation(
             return Err(error).context("LaMa output postprocessing failed");
         }
     };
-    anyhow::ensure!(
-        artifact.descriptor.kind == AiArtifactKind::InpaintPatch,
-        "LaMa worker returned an unexpected artifact kind"
-    );
-    anyhow::ensure!(
-        matches!(
-            artifact.descriptor.payload,
-            AiArtifactPayloadDescriptor::Mapping { .. }
-        ),
-        "LaMa worker returned a tensor instead of an inpaint mapping"
-    );
-    let mapping = match artifact.payload {
-        HalideAiArtifactPayload::Mapping(mapping) => mapping,
-        HalideAiArtifactPayload::Tensor(_) => {
-            anyhow::bail!("LaMa worker returned a tensor payload")
-        }
-    };
-    let descriptor = mapping.descriptor();
-    anyhow::ensure!(
-        descriptor.role == pm_render_contract::MappingRole::Sidecar
-            && descriptor.source_id == expected_source_id
-            && descriptor.revision == ai_revision
-            && descriptor.width == width
-            && descriptor.height == height
-            && descriptor.channels == 4
-            && descriptor.element_type == pm_render_contract::ElementType::U8,
-        "LaMa inpaint mapping extent or format does not match its ROI"
-    );
-    anyhow::ensure!(
-        artifact.descriptor.transaction.source_revision == expected_source_revision
-            && artifact.descriptor.transaction.ai_revision == ai_revision
-            && artifact.descriptor.transaction.transform.output_width == width
-            && artifact.descriptor.transaction.transform.output_height == height,
-        "LaMa worker returned an artifact for a stale transaction"
-    );
-    product.append_ai_inpaint_patch(rect, mapping.as_slice())
+    let publish_result = (|| -> Result<u64> {
+        anyhow::ensure!(
+            artifact.descriptor.kind == AiArtifactKind::InpaintPatch,
+            "LaMa worker returned an unexpected artifact kind"
+        );
+        anyhow::ensure!(
+            matches!(artifact.descriptor.payload, AiArtifactPayloadDescriptor::Mapping { .. }),
+            "LaMa worker returned a tensor instead of an inpaint mapping"
+        );
+        let mapping = match artifact.payload {
+            HalideAiArtifactPayload::Mapping(mapping) => mapping,
+            HalideAiArtifactPayload::Tensor(_) => anyhow::bail!("LaMa worker returned a tensor payload"),
+        };
+        let descriptor = mapping.descriptor();
+        anyhow::ensure!(
+            descriptor.role == pm_render_contract::MappingRole::Sidecar
+                && descriptor.source_id == transaction.source_id
+                && descriptor.revision == ai_revision
+                && descriptor.width == width && descriptor.height == height
+                && descriptor.channels == 4
+                && descriptor.element_type == pm_render_contract::ElementType::U8,
+            "LaMa inpaint mapping extent or format does not match its ROI"
+        );
+        anyhow::ensure!(artifact.descriptor.transaction == transaction,
+            "LaMa worker returned an artifact for a stale transaction");
+        product.append_ai_inpaint_patch(&transaction, inpaint_revision, rect, mapping.as_slice())
+    })();
+    if publish_result.is_err() {
+        let _ = product.cancel_ai_transaction(transaction, AiDiscardReason::SourceReplaced);
+    }
+    publish_result
 }
 
 fn apply_remove_document(
@@ -2082,49 +2358,62 @@ fn apply_remove_document(
         anyhow::bail!("no source loaded");
     };
     document.validate()?;
-    let (source_id, source_revision, mut inpaint_revision) = product.repair_state()?;
-    let (width, height) = product.source_size().context("no source loaded")?;
-    for spot in &document.spots {
-        let rect = spot.target_roi([width, height], 4.0)?;
-        if rect[2] == 0 || rect[3] == 0 {
-            continue;
-        }
-        let mut points = Vec::with_capacity(spot.points.len());
-        for p in &spot.points {
-            points.push([p.x * width as f32, p.y * height as f32]);
-        }
-        let mode = match spot.mode {
-            crate::remove::Mode::Remove => 0,
-            crate::remove::Mode::Heal => 1,
-            crate::remove::Mode::Clone => 2,
-            crate::remove::Mode::RedEye => {
-                anyhow::bail!("红眼修复尚未接入生产 Halide worker，请使用移除、修复或克隆")
-            }
-            crate::remove::Mode::PetEye => {
-                anyhow::bail!("宠物眼修复尚未接入生产 Halide worker，请使用移除、修复或克隆")
-            }
-            crate::remove::Mode::Lama => {
-                let revision = apply_lama_operation(product, spot, rect)?;
-                inpaint_revision = revision;
+    let previous = product.inpaint_patches_snapshot()?;
+    let automatic = product.automatic_inpaint_patches_snapshot()?;
+    product.replace_inpaint_patches(&automatic)?;
+    let replay = (|| -> Result<()> {
+        let resolved=resolve_remove_sources(Some(product),document.clone())?;
+        let (source_id, source_revision, mut inpaint_revision) = product.repair_state()?;
+        let (width, height) = product.source_size().context("no source loaded")?;
+        for spot in &resolved.spots {
+            let rect = spot.target_roi([width, height], 4.0)?;
+            if rect[2] == 0 || rect[3] == 0 {
                 continue;
             }
-        };
-        let offset = spot
-            .source_offset
-            .unwrap_or(crate::remove::Point::default());
-        let op = pm_render_contract::RemoveOperation {
-            source_id,
-            source_revision,
-            inpaint_revision,
-            rect,
-            points,
-            mode,
-            radius: (spot.radius * width.max(height) as f32).clamp(1.0, 64.0),
-            feather: spot.feather / 100.0,
-            opacity: spot.opacity / 100.0,
-            offset: [offset.x, offset.y],
-        };
-        inpaint_revision = product.apply_remove_operation(&op)?;
+            let mut points = Vec::with_capacity(spot.points.len());
+            for p in &spot.points {
+                points.push([p.x * width as f32, p.y * height as f32]);
+            }
+            let mode = match spot.mode {
+                crate::remove::Mode::Remove => 0,
+                crate::remove::Mode::Heal => 1,
+                crate::remove::Mode::Clone => 2,
+                crate::remove::Mode::RedEye => 3,
+                crate::remove::Mode::PetEye => 4,
+                crate::remove::Mode::Lama => {
+                    inpaint_revision = apply_lama_operation(product, spot, rect)?;
+                    continue;
+                }
+            };
+            let offset = spot.source_offset.unwrap_or(crate::remove::Point::default());
+            let op = pm_render_contract::RemoveOperation {
+                source_id,
+                source_revision,
+                inpaint_revision,
+                rect,
+                points,
+                mode,
+                radius: (spot.radius * width.max(height) as f32).max(1.0),
+                feather: spot.feather / 100.0,
+                opacity: spot.opacity / 100.0,
+                offset: [offset.x * width as f32, offset.y * height as f32],
+                eye: (mode >= 3).then(|| pm_render_contract::EyeRepair {
+                    radius_y: (spot.radius_y * width.max(height) as f32).max(1.0),
+                    pupil_size: spot.pupil_size / 100.0,
+                    darken: spot.darken / 100.0,
+                    catchlight: spot.catchlight.map(|p| [p.x, p.y]),
+                }),
+            };
+            inpaint_revision = product.apply_remove_operation(&op)?;
+        }
+        *product.accepted_remove.lock().map_err(|_| anyhow::anyhow!("accepted Remove lock poisoned"))?=resolved;
+        Ok(())
+    })();
+    if let Err(error) = replay {
+        if let Err(rollback) = product.replace_inpaint_patches(&previous) {
+            anyhow::bail!("Remove replay failed ({error:#}); restoring the previous repair cache also failed ({rollback:#})");
+        }
+        return Err(error).context("Remove replay failed; the previous repair cache was restored");
     }
     Ok(())
 }
@@ -2450,7 +2739,7 @@ fn upload_analysis_sidecars(
         .iter()
         .map(|patch| (patch.source_rect, patch.rgba.as_slice()))
         .collect::<Vec<_>>();
-    match product.set_inpaint_patches(&patches) {
+    match replace_automatic_inpaint_patches(product, &patches) {
         Ok(()) => eprintln!(
             "[pixelmaster] sidecar upload inpaint_patches count={}",
             patches.len()
@@ -2480,6 +2769,13 @@ fn upload_analysis_sidecars(
         }
     }
     failures
+}
+
+fn replace_automatic_inpaint_patches(
+    product: &ProductHalideEngine,
+    patches: &[([u32; 4], &[u8])],
+) -> Result<()> {
+    product.replace_automatic_inpaint_patches(patches)
 }
 
 fn sampling_anchor(origin: [f32; 2], target: [f32; 2], width: u32, height: u32) -> [f32; 4] {
@@ -2758,6 +3054,400 @@ mod tests {
     use pm_engine::AdjustParams;
 
     #[test]
+    #[ignore = "requires PM_RAWNIND_RAW real Bayer photograph and installed RawNIND/ORT"]
+    fn production_rawnind_real_photo_saves_restores_and_matches_crop_export() {
+        let input=std::path::PathBuf::from(std::env::var_os("PM_RAWNIND_RAW").expect("PM_RAWNIND_RAW required"));
+        let (event_tx,_events)=std::sync::mpsc::channel();
+        let (analysis_tx,_analysis)=std::sync::mpsc::channel();
+        let mut engine=None;
+        super::load_source(&mut engine,&event_tx,&input,1,&analysis_tx).unwrap();
+        let product=engine.as_ref().unwrap();
+        let before=product.render_rgba(512,512,&Default::default()).unwrap();
+        super::prepare_denoise(Some(product),&input,1,&std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let after=product.render_rgba(512,512,&AdjustParams {ai_denoise_amount:100.0,..Default::default()}).unwrap();
+        assert_ne!(before.rgba,after.rgba,"actual RawNIND must alter the Sony production preview");
+        assert_eq!(before.rgba,product.render_rgba(512,512,&Default::default()).unwrap().rgba,"amount zero retains immutable source exactly");
+        let params=AdjustParams {ai_denoise_amount:75.0,crop:pm_engine::crop::CropSettings {
+            rect:pm_engine::crop::CropRect {x:0.45,y:0.45,width:0.05,height:0.05},..Default::default()},..Default::default()};
+        let (width,height)=product.output_size(&params).unwrap();
+        let preview=product.render_rgba(width,height,&params).unwrap().rgba;
+        assert_eq!(preview,product.export_rgba(&params).unwrap().rgba,"actual RawNIND crop preview/export is exact");
+        let root=std::env::temp_dir().join(format!("pm-rawnind-recovery-{}",std::process::id()));std::fs::create_dir_all(&root).unwrap();
+        let mut project=crate::project::Project::create("RawNIND recovery").unwrap();
+        let mut photo=crate::project::PhotoEntry::new(input.clone());photo.params=params;project.photos.push(photo);project.current=0;
+        let project_path=root.join("state.pmp");project.path=Some(project_path.clone());project.save().unwrap();
+        let restored=crate::project::Project::load(&project_path).unwrap();
+        let mut fresh=None;super::load_source(&mut fresh,&event_tx,&input,2,&analysis_tx).unwrap();
+        super::prepare_denoise(fresh.as_ref(),&input,2,&std::sync::atomic::AtomicBool::new(false)).unwrap();
+        assert_eq!(preview,fresh.as_ref().unwrap().export_rgba(&restored.photos[0].params).unwrap().rgba,
+            "new worker rebuild of a saved Sony denoise edit is deterministic");
+        let baseline_mean=before.rgba.chunks_exact(4).map(|p|f64::from(p[0])+f64::from(p[1])+f64::from(p[2])).sum::<f64>()/(before.width*before.height*3) as f64;
+        let cleaned_mean=after.rgba.chunks_exact(4).map(|p|f64::from(p[0])+f64::from(p[1])+f64::from(p[2])).sum::<f64>()/(after.width*after.height*3) as f64;
+        assert!((cleaned_mean-baseline_mean).abs()<40.0,"Bayer calibration must not create a gross brightness shift: {baseline_mean} -> {cleaned_mean}");
+        eprintln!("[pixelmaster] Sony RawNIND real preview mean {baseline_mean:.3} -> {cleaned_mean:.3}, crop={width}x{height}, recovery exact");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn exporting_another_photo_restores_viewed_repairs_and_source_identity() {
+        use crate::remove::{Mode,Point,RemoveDocument,Spot};
+        let root=std::env::temp_dir().join(format!("pixelmaster-viewed-export-{}",std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let a=root.join("a.png");
+        let b=root.join("b.png");
+        let mut photo=image::RgbaImage::new(64,64);
+        for (x,y,p) in photo.enumerate_pixels_mut() { *p=image::Rgba([(x*3+20) as u8,(y*3+20) as u8,90,255]); }
+        photo.save(&a).unwrap();
+        image::RgbaImage::from_pixel(64,64,image::Rgba([20,40,190,255])).save(&b).unwrap();
+        let (event_tx,_event_rx)=std::sync::mpsc::channel();
+        let (analysis_tx,_analysis_rx)=std::sync::mpsc::channel();
+        let mut engine=None;
+        super::load_source(&mut engine,&event_tx,&a,1,&analysis_tx).unwrap();
+        let document=RemoveDocument { version:1,spots:vec![Spot { mode:Mode::Clone,
+            points:vec![Point::new(0.5,0.5)],radius:0.08,source_offset:Some(Point::new(-0.25,0.0)),..Default::default() }] };
+        super::apply_remove_document(engine.as_ref(),&document).unwrap();
+        let mut params=AdjustParams::default();
+        params.lt_adjustment_bank[102*12]=0.5;
+        params.lt_curve_active[102]=1;
+        let mut mask=pm_render_contract::CustomMaskDocument::default();
+        mask.slots[0].components.push(pm_render_contract::CustomMaskComponent {
+            operation:pm_render_contract::CustomMaskOperation::Add,
+            geometry:pm_render_contract::CustomMaskGeometry::Radial {center:[0.5,0.5],radii:[0.3,0.3],feather:0.3,density:1.0},
+        });
+        super::apply_custom_masks(engine.as_ref(),mask.clone(),None,params.crop,1).unwrap();
+        let product=engine.as_ref().unwrap();
+        product.set_curve_points(0,&[(0.0,0.0),(0.5,0.6),(1.0,1.0)]).unwrap();
+        product.set_local_curve_points(102,0,&[(0.0,0.0),(0.5,0.65),(1.0,1.0)]).unwrap();
+        let before=product.render_rgba(64,64,&params).unwrap().rgba;
+        let epoch=std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let latest=std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut last_loaded=Some(a.clone());
+        let mut last_request=Some(super::RenderRequest { id:1,command_stage:0,params:std::sync::Arc::new(params),width:64,height:64,epoch:1 });
+        let mut viewed=None;
+        for index in 0..2 {
+            super::process_export(b.clone(),root.join(format!("b-{index}.jpg")),Default::default(),Default::default(),Default::default(),
+                Default::default(),Default::default(),0,1,&event_tx,&mut engine,&epoch,&latest,&mut last_loaded,&mut last_request,&analysis_tx,&mut viewed);
+            assert_eq!(last_loaded,Some(a.clone()),"view restoration updates loaded source bookkeeping");
+            assert_eq!(before,engine.as_ref().unwrap().render_rgba(64,64,&params).unwrap().rgba,
+                "exporting another photograph must retain the viewed repairs");
+            assert_eq!(*engine.as_ref().unwrap().accepted_remove.lock().unwrap(),document);
+            assert_eq!(*engine.as_ref().unwrap().accepted_custom_masks.lock().unwrap(),mask);
+        }
+        assert_eq!(std::fs::read(root.join("b-0.jpg")).unwrap(),std::fs::read(root.join("b-1.jpg")).unwrap(),
+            "a second B export must decode B rather than using restored A");
+        let expected=image::open(root.join("b-1.jpg")).unwrap().to_rgb8();
+        assert!(expected.get_pixel(0,0)[2]>expected.get_pixel(0,0)[0]+60,"export contains B's blue source pixels");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn production_dust_candidates_become_visible_replayable_heal_operations() {
+        let input=std::env::temp_dir().join(format!("pixelmaster-dust-{}.png",std::process::id()));
+        let mut image=image::RgbaImage::new(128,96);
+        for (x,y,pixel) in image.enumerate_pixels_mut() {
+            let distance=(x as f32-64.0).powi(2)+(y as f32-48.0).powi(2);
+            let encoded=0.65-0.15*(-distance/(2.0*0.8*0.8)).exp();
+            let byte=(encoded*255.0).round() as u8;
+            *pixel=image::Rgba([byte,byte,byte,255]);
+        }
+        image.save(&input).unwrap();
+        let (event_tx,_event_rx)=std::sync::mpsc::channel();
+        let (analysis_tx,_analysis_rx)=std::sync::mpsc::channel();
+        let mut engine=None;
+        super::load_source(&mut engine,&event_tx,&input,1,&analysis_tx).unwrap();
+        let before=engine.as_ref().unwrap().render_rgba(128,96,&AdjustParams::default()).unwrap();
+        let spots=super::find_remove_dust(engine.as_ref(),80).unwrap();
+        assert_eq!(spots.len(),1,"one synthetic spot should produce one editable Heal operation");
+        assert!((spots[0].points[0].x-0.5).abs()<0.02 && (spots[0].points[0].y-0.5).abs()<0.02);
+        assert_eq!(spots[0].mode,crate::remove::Mode::Heal);
+        let document=crate::remove::RemoveDocument { version:1,spots };
+        super::apply_remove_document(engine.as_ref(),&document).unwrap();
+        let product=engine.as_ref().unwrap();
+        let after=product.render_rgba(128,96,&AdjustParams::default()).unwrap();
+        let center=((48*128+64)*4) as usize;
+        assert!(after.rgba[center]>before.rgba[center]+8,"dust Heal must repair the detected dark pixel");
+        assert_eq!(&after.rgba[..4],&before.rgba[..4]);
+        assert_eq!(after.rgba,product.export_rgba(&AdjustParams::default()).unwrap().rgba);
+        super::apply_remove_document(engine.as_ref(),&document).unwrap();
+        assert_eq!(after.rgba,product.render_rgba(128,96,&AdjustParams::default()).unwrap().rgba,"dust replay must be idempotent");
+        super::apply_remove_document(engine.as_ref(),&Default::default()).unwrap();
+        assert_eq!(before.rgba,product.export_rgba(&AdjustParams::default()).unwrap().rgba,"deleting dust repairs restores the source");
+        std::fs::remove_file(input).unwrap();
+    }
+
+    #[test]
+    fn production_lama_model_smoke() {
+        if std::env::var_os("PM_RUN_LAMA_MODEL_SMOKE").is_none() {
+            eprintln!("skipping production LaMa model smoke; set PM_RUN_LAMA_MODEL_SMOKE=1 to enable");
+            return;
+        }
+        use pm_engine::decode::{DecodedImage, ExifInfo, SourceEncoding};
+        use crate::remove::{Mode, Point, Spot};
+
+        let width = 64u32;
+        let height = 64u32;
+        let levels = [0x2c00u16, 0x3000, 0x3200, 0x3400, 0x3600, 0x3800, 0x3a00, 0x3c00];
+        let mut pixels_f16 = Vec::with_capacity((width * height * 8) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let values = [
+                    levels[(x * 7 / (width - 1)) as usize],
+                    levels[(y * 7 / (height - 1)) as usize],
+                    levels[((x + y) * 7 / (width + height - 2)) as usize],
+                    0x3c00,
+                ];
+                for value in values {
+                    pixels_f16.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+        }
+        let source = DecodedImage {
+            width,
+            height,
+            pixels_f16,
+            encoding: SourceEncoding::LinearSrgb,
+            as_shot_wb: None,
+            format: "lama-smoke".into(),
+            exif: ExifInfo::default(),
+        };
+        let engine = super::LoadedEngine::spawn().expect("spawn production Halide worker");
+        engine.product.load_source(&source).expect("load synthetic smoke source");
+        let spot = Spot {
+            mode: Mode::Lama,
+            points: vec![Point { x: 0.5, y: 0.5 }],
+            radius: 0.08,
+            feather: 0.0,
+            opacity: 100.0,
+            ..Spot::default()
+        };
+        let rect = spot.target_roi([width, height], 4.0).expect("LaMa ROI");
+        let before = engine.product.render_rgba(width, height, &AdjustParams::default())
+            .expect("baseline preview");
+        let revision = super::apply_lama_operation(&engine, &spot, rect)
+            .expect("real manifest-verified LaMa inference and publication");
+        assert!(revision > 0, "LaMa must publish a repair revision");
+        let preview = engine.product.render_rgba(width, height, &AdjustParams::default())
+            .expect("repaired preview");
+        let export = engine.product.export_rgba(&AdjustParams::default())
+            .expect("repaired export");
+        assert_eq!(preview.rgba, export.rgba, "preview and export must match byte-for-byte");
+        let changed = (rect[1]..rect[1] + rect[3])
+            .flat_map(|y| (rect[0]..rect[0] + rect[2]).map(move |x| (x, y)))
+            .filter(|(x, y)| {
+                let i = ((*y * width + *x) * 4) as usize;
+                before.rgba[i..i + 3] != preview.rgba[i..i + 3]
+            })
+            .count();
+        assert!(changed > 0, "the real model repair must change output pixels in its ROI");
+
+        // Exercise the production .pmp serializer and document replay, using a
+        // fresh worker as well as the same worker after switching photographs.
+        let project_path = std::env::temp_dir().join(format!(
+            "pixelmaster-lama-restore-{}-{}.pmp", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let document = crate::remove::RemoveDocument { version: 1, spots: vec![spot] };
+        let mut photo = crate::project::PhotoEntry::new("lama-smoke.synthetic".into());
+        photo.tool_state = serde_json::to_value(&document).unwrap();
+        let project = crate::project::Project {
+            version: 2, current: 0, photos: vec![photo], path: Some(project_path.clone()),
+        };
+        project.save().expect("save LaMa project through production serializer");
+        let restored = crate::project::Project::load(&project_path).expect("reload saved LaMa project");
+        let restored_document = serde_json::from_value(restored.photos[0].tool_state.clone())
+            .expect("restore Remove tool state");
+        let alternate = DecodedImage {
+            width, height, pixels_f16: vec![0x00, 0x38, 0x00, 0x38, 0x00, 0x38, 0x00, 0x3c].repeat((width*height) as usize),
+            encoding: SourceEncoding::LinearSrgb, as_shot_wb: None,
+            format: "alternate-smoke".into(), exif: ExifInfo::default(),
+        };
+        engine.product.load_source(&alternate).expect("switch to second photograph");
+        assert!(engine.product.inpaint_patches_snapshot().unwrap().is_empty(),
+            "switching photographs must discard accepted patches from the previous source");
+        engine.product.load_source(&source).expect("switch back to saved photograph");
+        super::apply_remove_document(Some(&engine), &restored_document).expect("replay saved LaMa after photo switch");
+        let switched = engine.product.render_rgba(width, height, &restored.photos[0].params).unwrap();
+        assert_eq!(preview.rgba, switched.rgba, "photo-switch replay must restore identical LaMa pixels");
+        let fresh = super::LoadedEngine::spawn().expect("open restored project in fresh worker");
+        fresh.product.load_source(&source).unwrap();
+        super::apply_remove_document(Some(&fresh), &restored_document).expect("replay LaMa in reopened project");
+        assert_eq!(preview.rgba, fresh.product.render_rgba(width, height, &restored.photos[0].params).unwrap().rgba,
+            "reopened project must reproduce saved LaMa pixels");
+        assert_eq!(preview.rgba, fresh.product.export_rgba(&restored.photos[0].params).unwrap().rgba,
+            "restored project preview/export must match");
+        std::fs::remove_file(project_path).unwrap();
+    }
+
+    #[test]
+    fn remove_export_then_empty_export_reloads_clean_source() {
+        if std::env::var_os("PM_HALIDE_WORKER").is_none() {
+            eprintln!("skipping Remove export replay smoke; set PM_HALIDE_WORKER to a dev AOT worker");
+            return;
+        }
+        use crate::remove::{Mode, Point, RemoveDocument, Spot};
+        use std::collections::HashMap;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let root = std::env::temp_dir().join(format!(
+            "pixelmaster-remove-export-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let input = root.join("source.png");
+        let width = 64;
+        let height = 64;
+        image::RgbImage::from_fn(width, height, |x, _| {
+            let value = (x * 4).min(255) as u8;
+            image::Rgb([value, 255 - value, value / 2])
+        }).save(&input).unwrap();
+
+        let params = AdjustParams::default();
+        let curves = crate::project::CurveBank::default();
+        let local_curves = HashMap::new();
+        let (analysis_tx, _analysis_rx) = std::sync::mpsc::channel();
+        let mut engine = None;
+        let mut last_loaded = None;
+        let baseline = root.join("baseline.jpg");
+        super::export_one(
+            &mut engine, &input, &baseline, &params, &curves, &local_curves,
+            &RemoveDocument::default(), &Default::default(), &mut last_loaded, &analysis_tx, 1,
+        ).expect("export the unedited source baseline");
+        let original = engine.as_ref().unwrap().product.render_rgba(width, height, &params).unwrap();
+
+        let repaired = root.join("repaired.jpg");
+        let remove = RemoveDocument {
+            version: 1,
+            spots: vec![Spot {
+                mode: Mode::Clone,
+                points: vec![Point { x: 0.5, y: 0.5 }],
+                radius: 0.12,
+                feather: 0.0,
+                opacity: 100.0,
+                source_offset: Some(Point { x: -0.25, y: 0.0 }),
+                ..Spot::default()
+            }],
+        };
+        super::export_one(
+            &mut engine, &input, &repaired, &params, &curves, &local_curves,
+            &remove, &Default::default(), &mut last_loaded, &analysis_tx, 2,
+        ).expect("export the Remove replay");
+        let product = &engine.as_ref().unwrap().product;
+        let preview = product.render_rgba(width, height, &params).unwrap();
+        let export = product.export_rgba(&params).unwrap();
+        assert_eq!(preview.rgba, export.rgba, "Remove preview/export pixels must match");
+        let target = ((32 * width + 32) * 4) as usize;
+        let donor = ((32 * width + 16) * 4) as usize;
+        for c in 0..3 {
+            assert!(preview.rgba[target+c].abs_diff(original.rgba[donor+c]) <= 1,
+                "Clone must sample the donor 16 source pixels left, not a fractional-pixel offset");
+        }
+        super::apply_remove_document(engine.as_ref(), &remove).expect("replay the same saved Remove document");
+        let replayed = engine.as_ref().unwrap().product.render_rgba(width, height, &params).unwrap();
+        assert_eq!(preview.rgba, replayed.rgba,
+            "replaying a saved document must replace, not duplicate, its accepted patches");
+        let over_budget = RemoveDocument {
+            version: 1,
+            spots: (0..17).map(|index| Spot {
+                mode: Mode::Clone,
+                points: vec![Point { x: 0.1 + index as f32 * 0.045, y: 0.35 }],
+                radius: 0.02,
+                feather: 0.0,
+                opacity: 100.0,
+                source_offset: Some(Point { x: -0.03, y: 0.0 }),
+                ..Spot::default()
+            }).collect(),
+        };
+        assert!(super::apply_remove_document(engine.as_ref(), &over_budget).is_err(),
+            "a document exceeding the worker's patch capacity must fail visibly");
+        let (ack_tx,ack_rx)=std::sync::mpsc::sync_channel(1);
+        super::replay_remove_checked(engine.as_ref(),over_budget,
+            engine.as_ref().unwrap().source_epoch,ack_tx);
+        let (accepted,error)=ack_rx.recv().unwrap();
+        assert!(error.is_some(),"failed replay requires an explicit rejected acknowledgment");
+        assert_eq!(accepted,remove,"failure acknowledgment keeps the previously accepted document");
+        let after_failure = engine.as_ref().unwrap().product.render_rgba(width, height, &params).unwrap();
+        assert_eq!(replayed.rgba, after_failure.rgba,
+            "a failed over-budget replay must restore the previously accepted repair cache");
+        let automatic_rgba = [40, 210, 70, 255].repeat(16);
+        let automatic = ([4, 4, 4, 4], automatic_rgba.clone(), false);
+        super::replace_automatic_inpaint_patches(&engine.as_ref().unwrap().product,
+            &[(automatic.0, automatic_rgba.as_slice())]).expect("upload automatic retouch after Remove");
+        let with_automatic = engine.as_ref().unwrap().product.render_rgba(width, height, &params).unwrap();
+        assert_eq!(replayed.rgba, with_automatic.rgba,
+            "automatic retouch upload must preserve manual pixels at default blemish strength");
+        super::apply_remove_document(engine.as_ref(), &RemoveDocument::default())
+            .expect("clear the manual document while retaining automatic retouch");
+        assert_eq!(engine.as_ref().unwrap().product.inpaint_patches_snapshot().unwrap(), vec![automatic],
+            "clearing Remove must retain automatic retouch pixels and flags");
+
+        let overlap_rgba=[210,50,40,255].repeat(16);
+        let overlap=([30,30,4,4],overlap_rgba.clone(),false);
+        super::replace_automatic_inpaint_patches(&engine.as_ref().unwrap().product,
+            &[(overlap.0,overlap_rgba.as_slice())]).unwrap();
+        super::apply_remove_document(engine.as_ref(),&remove).unwrap();
+        let overlapping=engine.as_ref().unwrap().render_rgba(width,height,&params).unwrap();
+        super::apply_remove_document(engine.as_ref(),&remove).unwrap();
+        assert_eq!(overlapping.rgba,engine.as_ref().unwrap().render_rgba(width,height,&params).unwrap().rgba,
+            "overlapping automatic/manual replay must use the same complete automatic base");
+        super::apply_remove_document(engine.as_ref(),&RemoveDocument::default()).unwrap();
+        assert_eq!(engine.as_ref().unwrap().inpaint_patches_snapshot().unwrap(),vec![overlap],
+            "deleting a manual repair must restore automatic pixels inside its former ROI");
+
+        let clean = root.join("clean-after-remove.jpg");
+        super::export_one(
+            &mut engine, &input, &clean, &params, &curves, &local_curves,
+            &RemoveDocument::default(), &Default::default(), &mut last_loaded, &analysis_tx, 3,
+        ).expect("export an empty Remove document after the repaired photo");
+        let baseline_rgb = image::open(&baseline).unwrap().to_rgb8();
+        let repaired_rgb = image::open(&repaired).unwrap().to_rgb8();
+        assert_ne!(baseline_rgb.as_raw(), repaired_rgb.as_raw(),
+            "the accepted Clone operation must change exported pixels");
+        assert_eq!(std::fs::read(&baseline).unwrap(), std::fs::read(&clean).unwrap(),
+            "same-photo empty Remove export must exactly match the clean baseline");
+        // Exercise the production worker transaction boundary without requiring
+        // ONNX: these outputs must be discarded before postprocessing pixels.
+        let product = &engine.as_ref().unwrap().product;
+        let prepare = || {
+            let (analysis, tensor, ai) = product.next_ai_revisions().unwrap();
+            product.load_ai_mask(8, 8, &[255; 64], ai).unwrap();
+            product.prepare_ai_input(pm_render_contract::TensorModel::Lama, analysis, tensor, ai, ai,
+                pm_render_contract::AiTransform {
+                    identity: ai,
+                    output_width: 8,
+                    output_height: 8,
+                    source_from_output: [1.0, 0.0, 20.0, 0.0, 1.0, 20.0],
+                }).expect("prepare a real worker LaMa transaction").transaction
+        };
+        let output_for = |transaction: &pm_render_contract::AiTransaction| {
+            pm_ai::tensor_boundary::seal_f32_outputs(
+                "pm-rejected-lama-test-output", transaction.source_id, transaction.source_revision,
+                transaction.tensor_revision, &[pm_ai::tensor_boundary::F32TensorOutput {
+                    model: pm_render_contract::TensorModel::Lama,
+                    request_id: transaction.request_id,
+                    slot: 0,
+                    shape: &[1, 3, 512, 512],
+                    values: &vec![0.5; 3 * 512 * 512],
+                }],
+            ).unwrap()
+        };
+        let cancelled = prepare();
+        product.cancel_ai_transaction(cancelled.clone(), pm_render_contract::AiDiscardReason::Cancelled)
+            .expect("cancel the live worker transaction");
+        assert!(product.postprocess_ai_output(cancelled.clone(), output_for(&cancelled)).is_err(),
+            "cancelled inference output must be rejected by the worker");
+        let stale = prepare();
+        product.load_source(&pm_engine::decode_file(&input).unwrap()).unwrap();
+        assert!(product.postprocess_ai_output(stale.clone(), output_for(&stale)).is_err(),
+            "source replacement must discard the previous photo's live transaction");
+        assert_eq!(product.render_rgba(width, height, &params).unwrap().rgba,
+            product.export_rgba(&params).unwrap().rgba,
+            "discarded transactions must leave the replacement source consistent");
+        drop(engine);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn new_source_requests_wait_for_the_matching_loaded_source() {
         let latest = std::sync::Mutex::new(Some(super::RenderRequest {
             id: 1,
@@ -2782,6 +3472,7 @@ mod tests {
             tx,
             latest: std::sync::Arc::new(std::sync::Mutex::new(None)),
             epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(2)),
+            denoise_cancel:std::sync::Mutex::new(None),
             events: None,
         };
         for i in 0..100 {

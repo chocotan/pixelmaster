@@ -8,7 +8,7 @@ use gpui_kit::{
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     scroll::ScrollableElement,
-    Disableable,
+    Disableable,Sizable,
 };
 
 use crate::{
@@ -25,6 +25,7 @@ pub struct ExportPanel {
     /// Project chosen for the next batch; defaults to the loaded project.
     pub target: Option<PathBuf>,
     error: Option<String>,
+    hdr_exr:bool,
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
@@ -56,6 +57,7 @@ impl ExportPanel {
             bridge,
             target: None,
             error: None,
+            hdr_exr:false,
             _subscriptions: subscriptions,
         }
     }
@@ -101,6 +103,9 @@ impl ExportPanel {
             cx.notify();
             return;
         }
+        if self.hdr_exr && project.photos.iter().any(|photo|!photo.params.hdr_enabled) {
+            self.error=Some("OpenEXR HDR 导出要求批次中每张照片已启用 HDR 编辑。".into());cx.notify();return;
+        }
         let Some(project_path) = project.path.clone() else {
             return;
         };
@@ -125,7 +130,7 @@ impl ExportPanel {
                     .unwrap_or("photo");
                 crate::state::ExportJob {
                     path: photo.path.clone(),
-                    output: output_root.join(format!("{index:04}-{stem}.jpg")),
+                    output: output_root.join(format!("{index:04}-{stem}.{}",if self.hdr_exr {"exr"} else {"jpg"})),
                     progress: 0.0,
                     started: false,
                     ok: true,
@@ -136,15 +141,20 @@ impl ExportPanel {
         let items = jobs
             .iter()
             .zip(project.photos.iter())
-            .map(|(job, photo)| ExportItem {
+            .map(|(job, photo)| Ok::<_,anyhow::Error>(ExportItem {
                 input: photo.path.clone(),
                 output: job.output.clone(),
                 params: photo.params,
                 curves: photo.curves.clone(),
                 local_curves: photo.local_curves.clone(),
                 remove: crate::remove::from_tool_state(&photo.tool_state),
-            })
-            .collect::<Vec<_>>();
+                custom_masks:crate::bridge::custom_mask_document(&photo.local_masks)?,
+            }))
+            .collect::<anyhow::Result<Vec<_>>>();
+        let items=match items {
+            Ok(items)=>items,
+            Err(error)=>{self.error=Some(format!("工程蒙版无效，未开始导出：{error:#}"));cx.notify();return;}
+        };
         let name = project_path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
@@ -339,7 +349,14 @@ impl Render for ExportPanel {
                             "—".into()
                         },
                     ))
-                    .child(info_row("格式", "JPEG · 质量 95 · 原始分辨率".into()))
+                    .child(div().flex().gap_2()
+                        .child(Button::new("export-format-sdr").ghost().small().disabled(running)
+                            .label(if self.hdr_exr {"JPEG / SDR"} else {"✓ JPEG / SDR"})
+                            .on_click(cx.listener(|panel,_,_,cx|{panel.hdr_exr=false;panel.error=None;cx.notify();})))
+                        .child(Button::new("export-format-hdr").ghost().small().disabled(running)
+                            .label(if self.hdr_exr {"✓ OpenEXR / HDR"} else {"OpenEXR / HDR"})
+                            .on_click(cx.listener(|panel,_,_,cx|{panel.hdr_exr=true;panel.error=None;cx.notify();}))))
+                    .child(info_row("格式", if self.hdr_exr {"OpenEXR · 线性 sRGB / D65 · RGBA-f32 · 原始分辨率"} else {"JPEG · 质量 95 · SDR rendition · 原始分辨率"}.into()))
                     .child(info_row(
                         "输出目录",
                         target_root

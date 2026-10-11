@@ -14,6 +14,14 @@ Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.
 | `crates/pipeline/src/tone.rs` | `b42862a7b4fb2cbf3670ad493366259922bd0eafc6da364dc7266723f0fe6dbb` | `halide/generator/graph/common.h`: short SDR highlight shoulder |
 | `crates/preview/src/lru.rs` | `b5aa56e9f872e2c48f0301428a47552c338bc6654dfb76628b39d9dda4df1638` | `gpui/src/thumbnails.rs`: cost-bounded LRU with unused operations removed |
 | `LICENSE-MIT` | `1470a5d44a88a9d385d9530763ea411ca199670d07f561a61d54256323972b92` | `docs/third-party/lightcraft-LICENSE-MIT.txt` |
+| `crates/pipeline/src/finish.rs` | `c5fe370bed18e0052060738afaf22930140d7470f3fe473632f8d513467aae09` | `graph/composition.h`, `tone_color.cpp`: four-region parametric curve, HDR/SDR rendition and existing color/effect controls |
+| `crates/pipeline/src/spots.rs` | `6d3d3f8371e9f24fcd9b7cb4075bf05c25c56e0336a0beec7f8679e5048b10dd` | `graph/remove.h`: source ranking, Heal/Clone/Remove |
+| `crates/pipeline/src/redeye.rs` | `cc22f0cd77d2a97a320a0660699bd65806a4cedb3ab46fcbb7546fc637880d51` | `graph/remove.h`: pupil detection, red/pet eye, catchlight |
+| `crates/pipeline/src/visualize.rs` | `854df695831c4694686a69f8a3001b7ea86f3b92978308edb7892c0295b323aa` | `graph/remove.h`: temporary spot diagnostic |
+| `crates/pipeline/src/dust.rs` | `0e66442e6eb80668c219616260bc1e050a86f715882b44d2ada49cf753dad68e` | `graph/remove.h`, `gpui/src/remove.rs`: AOT candidate detection and metadata grouping |
+| `crates/denoise-core/src/run.rs` | `6f0fa8a5a9e0d5b0a6538d872166c8cbe416ff2f0e84493b5ea6fe2b8307f96c` | `denoise_cache.cpp`, `denoise_bridge.cpp`: Bayer preparation, nominal gain, overlap and highlight protection |
+| `crates/denoise-core/src/tiles.rs` | `983749fea5abc8f0bfabc6e50a9a90819e0aa0c7cbdaec2b2985392c9ef27ab5` | `pm-render-contract/src/denoise.rs`: canonical bounded tile geometry |
+| `crates/denoise-core/src/known.rs` | `3059d64216ffcee3da38fc6b96eded95db9cc784b98f1434c18874eff27acc66` | `config/model-manifest.json`: user-selected pinned RawNIND weight source and contract |
 
 ## Algorithm boundaries
 
@@ -49,7 +57,16 @@ values, `SRGB.to_space(REC2020)`, `ColorOps::new(...).apply(..., 0, 0)` and
 Tolerance is 0.00002 in unclamped linear RGB, including negative output channels.
 The native generator contract separately checks full render behavior,
 preview/export agreement, neutral identity, masks, monotonic exposure, grain,
-and tiled export. AOT pipeline revision is 26; parameter layout remains revision 14.
+and tiled export. Current AOT pipeline revision is 28, render schema 16,
+typed parameter schema 15 and wire contract 7; the fixed parameter bank remains
+1792 floats.
+
+The above MIT attribution applies to the adapted denoise preparation/tile math.
+RawNIND model weights have their own GPL-3.0 terms and are not included in Git.
+They remain `development_only` in PixelMaster's manifest. PixelMaster executes
+the model using its existing ONNX runtime and all pixel preprocessing, gain,
+development, accumulation and blending in the existing Halide worker; none of
+LightCraft's pure-Rust neural runtime or wgpu kernels is imported.
 
 ## Resource and response boundaries
 

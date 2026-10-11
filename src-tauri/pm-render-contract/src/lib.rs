@@ -1,4 +1,7 @@
 mod error;
+mod denoise;
+pub use denoise::BayerMetadata;
+mod custom_mask;
 mod inpaint;
 mod lifecycle;
 mod mapping;
@@ -7,6 +10,7 @@ mod source;
 mod tensor;
 
 pub use error::{ProtocolError, ProtocolResult};
+pub use custom_mask::*;
 pub use inpaint::{
     build_inpaint_bundle_with_flags,
     build_inpaint_bundle, validate_inpaint_bundle, BuiltInpaintBundle, InpaintBundleHeader,
@@ -19,7 +23,7 @@ pub use mapping::{
     MappingRole, ReadOnlyMapping, SealedMemfd, MAX_MAPPING_BYTES,
 };
 pub use protocol::{
-    RemoveOperation,
+    EyeRepair, RemoveOperation, RemoveDiagnostic,
     render_parameter_index, ErrorCode, Message, Packet, ProtocolSocket, RenderParameterBlock,
     RenderPurpose, RevisionDomain, RevisionSnapshot, SidecarDescriptorError, SidecarKind,
     SidecarRevisions, SourceRgbStatistics, SourceRgbStatisticsRegion, WireWorkerState,
@@ -39,7 +43,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-pub const CONTRACT_VERSION: u32 = 6;
+pub const CONTRACT_VERSION: u32 = 7;
 pub const MAX_SOURCE_PIXELS: u64 = 100_000_000;
 pub const MAX_SOURCE_DIMENSION: u32 = 16_384;
 pub const MAX_PREVIEW_WIDTH: u32 = 4_096;

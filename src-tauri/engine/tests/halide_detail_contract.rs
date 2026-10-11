@@ -29,7 +29,7 @@ fn detail_controls_pack_into_distinct_versioned_slots() {
     let block = snapshot.render_parameters();
 
     assert_eq!(snapshot.schema_revision, HALIDE_PARAMETER_SCHEMA_REVISION);
-    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 12);
+    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 15);
     assert_eq!(block.as_flat_vec().len(), RENDER_PARAMETER_FLOATS);
     for (index, expected) in [
         (indices::TEXTURE, -91.0),
@@ -105,7 +105,8 @@ fn detail_guide_is_source_owned_and_composition_remains_fused() {
 
     assert!(SOURCE_GENERATOR.contains("HALIDE_REGISTER_GENERATOR(DetailGuide, pm_u6_detail_guide)"));
     assert!(SOURCE_BRIDGE.contains("Buffer<float> detail_guide;"));
-    assert_eq!(SOURCE_BRIDGE.matches("pm_u6_detail_guide(").count(), 1);
+    assert_eq!(SOURCE_BRIDGE.matches("pm_u6_detail_guide(").count(), 2,
+        "immutable source and accepted denoise blend each build their own source-owned guide");
     assert!(SOURCE_BRIDGE.contains("cache->detail_guide.raw_buffer()"));
 
     assert_eq!(
@@ -118,5 +119,6 @@ fn detail_guide_is_source_owned_and_composition_remains_fused() {
     assert!(TONE_GENERATOR.contains("detail::dehazed_luma"));
     assert!(TONE_GENERATOR.contains("detail::structure_correction_ev"));
     assert!(SOURCE_GENERATOR.contains("pm_u8_tone_statistics"));
-    assert!(SOURCE_BRIDGE.contains("parameter_buffer(168) = cache->tone_statistics(0)"));
+    assert!(SOURCE_BRIDGE.contains("parameter_buffer(168)=(*render_statistics)(0)"),
+        "tone statistics follow the selected original or accepted denoise source");
 }

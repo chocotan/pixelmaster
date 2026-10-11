@@ -62,21 +62,29 @@ denoised_channel(const Halide::Func &source, const Halide::Func &source_luma,
                  const Halide::Func &chroma_reference,
                  const Halide::Func &chroma_reference_luma, Halide::Expr x,
                  Halide::Expr y, Halide::Expr channel,
-                 Halide::Expr luminance_amount, Halide::Expr chroma_amount) {
+                 Halide::Expr luminance_amount, Halide::Expr chroma_amount,
+                 Halide::Expr luminance_detail=50.0f, Halide::Expr luminance_contrast=0.0f,
+                 Halide::Expr color_detail=50.0f, Halide::Expr color_smoothness=50.0f) {
   Halide::Expr center_luma = source_luma(x, y);
   Halide::Expr smoothed_luma = fine_luma(x, y);
   Halide::Expr edge = Halide::abs(center_luma - smoothed_luma);
   Halide::Expr edge_gate =
-      1.0f - pixelmaster::graph::smooth_unit((edge - 0.012f) / 0.080f);
+      1.0f - pixelmaster::graph::smooth_unit((edge - 0.012f) /
+          (0.080f*(1.5f-Halide::clamp(luminance_detail/100.0f,0.0f,1.0f))));
   Halide::Expr luma_mix =
-      Halide::clamp(luminance_amount / 100.0f, 0.0f, 1.0f) * 0.85f * edge_gate;
+      Halide::clamp(luminance_amount / 100.0f, 0.0f, 1.0f) * 0.85f * edge_gate *
+      (1.0f-Halide::clamp(luminance_contrast/100.0f,0.0f,1.0f)*
+          pixelmaster::graph::smooth_unit(edge/0.080f));
   Halide::Expr denoised_luma =
       Halide::lerp(center_luma, smoothed_luma, luma_mix);
   Halide::Expr center_chroma = source(x, y, channel) - center_luma;
   Halide::Expr reference_chroma =
       chroma_reference(x, y, channel) - chroma_reference_luma(x, y);
   Halide::Expr chroma_mix =
-      Halide::clamp(chroma_amount / 100.0f, 0.0f, 1.0f) * 0.90f;
+      Halide::clamp(chroma_amount / 100.0f, 0.0f, 1.0f) * 0.90f *
+      (0.5f+Halide::min(color_smoothness/100.0f,0.5f));
+  chroma_mix=Halide::clamp(chroma_mix*(1.0f+(0.5f-color_detail/100.0f)*
+      pixelmaster::graph::smooth_unit(Halide::abs(center_chroma-reference_chroma)/0.10f)),0.0f,1.0f);
   return Halide::max(
       pixelmaster::graph::finite_or_zero(
           denoised_luma +

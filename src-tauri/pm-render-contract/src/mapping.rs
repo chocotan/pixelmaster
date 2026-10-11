@@ -29,6 +29,7 @@ pub enum MappingRole {
 #[serde(rename_all = "kebab-case")]
 pub enum ElementType {
     U8,
+    U16,
     F16,
     F32,
 }
@@ -37,7 +38,7 @@ impl ElementType {
     pub const fn bytes(self) -> u64 {
         match self {
             Self::U8 => 1,
-            Self::F16 => 2,
+            Self::F16|Self::U16 => 2,
             Self::F32 => 4,
         }
     }
@@ -139,9 +140,9 @@ impl MappingDescriptor {
                 validate_source_extent(self.width, self.height)?;
             }
             MappingRole::Frame => {
-                if self.element_type != ElementType::U8 || self.channels != 4 {
+                if !matches!(self.element_type,ElementType::U8|ElementType::F32) || self.channels != 4 {
                     return Err(ProtocolError::InvalidMapping(
-                        "frame layout must be packed RGBA8".into(),
+                        "frame layout must be RGBA8 or linear RGBA-f32".into(),
                     ));
                 }
                 if self.row_stride_bytes != minimum_stride {
@@ -151,6 +152,9 @@ impl MappingDescriptor {
                 }
                 RenderExtent::preview(self.width, self.height)
                     .map_err(|error| ProtocolError::InvalidMapping(error.to_string()))?;
+                if self.element_type==ElementType::F32 && (self.width>1024 || self.height>1024) {
+                    return Err(ProtocolError::InvalidMapping("float frame exceeds 1024 tile edge".into()));
+                }
             }
             MappingRole::Sidecar | MappingRole::AiTensor => {
                 validate_source_extent(self.width, self.height)?;
@@ -198,6 +202,10 @@ pub struct SealedMemfd {
 }
 
 impl SealedMemfd {
+    /// Adopt a checked sealed worker result without copying its pixels.
+    pub fn from_received(fd:OwnedFd,descriptor:MappingDescriptor)->ProtocolResult<Self> {
+        Ok(Self {fd:validate_received_fd(fd,descriptor)?,descriptor})
+    }
     pub fn create(name: &str, descriptor: MappingDescriptor, data: &[u8]) -> ProtocolResult<Self> {
         descriptor.validate()?;
         if data.len() != descriptor.byte_len_usize()? {

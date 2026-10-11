@@ -41,6 +41,23 @@ int main() {
   adjusted_stage.compute_root().bound(c,0,3).unroll(c);
   input.set(rgb);
   p.set(parameters);
+  Func parametric=composition::parametric_curve([&](Expr i){return p(i);});
+  parametric.compute_root();
+  for (int region=0;region<4;++region) {
+    parameters.fill(0.0f);
+    parameters(1724)=.25f;parameters(1725)=.5f;parameters(1726)=.75f;
+    parameters(1720+region)=80.0f;
+    Buffer<float> lut=parametric.realize({1024});
+    if (lut(0)!=0.0f || lut(1023)!=1.0f) {
+      std::fprintf(stderr,"parameter curve must preserve encoded black/white endpoints\n");return 1;
+    }
+    bool changed=false;
+    for (int i=1;i<1024;++i) {
+      if (!std::isfinite(lut(i)) || lut(i)<lut(i-1)) {std::fprintf(stderr,"parameter curve not monotone\n");return 1;}
+      changed=changed || std::abs(lut(i)-float(i)/1023.0f)>.03f;
+    }
+    if (!changed) {std::fprintf(stderr,"parameter region has no effect\n");return 1;}
+  }
   color.compile_jit(get_host_target());
   float worst = 0;
   for (const auto &test : cases) {

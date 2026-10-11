@@ -104,6 +104,7 @@ pub struct ProductHalideEngine {
     custom_mask: Mutex<Option<(u32, u32, u16)>>,
     geometry: Mutex<Option<(u32, Vec<u8>)>>,
     inpaint: Mutex<Option<(u64, Vec<u8>, MappingDescriptor)>>,
+    automatic_inpaint: Mutex<Vec<([u32; 4], Vec<u8>, bool)>>,
     next_source_id: AtomicU64,
     next_generation: AtomicU64,
     next_params_revision: AtomicU64,
@@ -164,6 +165,7 @@ impl ProductHalideEngine {
             custom_mask: Mutex::new(None),
             geometry: Mutex::new(None),
             inpaint: Mutex::new(None),
+            automatic_inpaint: Mutex::new(Vec::new()),
             next_source_id: AtomicU64::new(1),
             next_generation: AtomicU64::new(1),
             next_params_revision: AtomicU64::new(1),
@@ -320,6 +322,7 @@ impl ProductHalideEngine {
             .expect("product halide custom mask lock") = None;
         *self.geometry.lock().expect("product halide geometry lock") = None;
         *self.inpaint.lock().expect("product halide inpaint lock") = None;
+        self.automatic_inpaint.lock().expect("automatic inpaint lock").clear();
         self.next_generation.store(2, Ordering::Relaxed);
         self.next_params_revision.store(2, Ordering::Relaxed);
         self.next_curve_revision.store(1, Ordering::Relaxed);
@@ -436,6 +439,12 @@ impl ProductHalideEngine {
             .expect("product halide curve lock")
             .channels[(channel as usize).min(3)]
         .clone()
+    }
+    pub fn local_curve_points_snapshot(&self)->Result<Vec<(u8,[Vec<(f32,f32)>;4])>> {
+        let _transition=self.source_transition.read().map_err(|_|anyhow::anyhow!("product source transition lock poisoned"))?;
+        let curves=self.local_curves.lock().map_err(|_|anyhow::anyhow!("product local curve lock poisoned"))?;
+        Ok(curves.iter().enumerate().filter(|(_,state)|state.channels.iter().any(|points|points.as_slice()!=[(0.0,0.0),(1.0,1.0)]))
+            .map(|(index,state)|(index as u8,state.channels.clone())).collect())
     }
 
     /// Read an unadjusted source ROI from the retained host RGBA-f16 buffer.
@@ -598,6 +607,31 @@ impl ProductHalideEngine {
         self.accepted_local_curve_revision
             .store(revision, Ordering::Release);
         Ok(())
+    }
+
+    pub fn set_custom_mask_document(&self,document:pm_render_contract::CustomMaskDocument,diagnostic_slot:Option<u8>)->Result<Option<pm_render_contract::ReadOnlyMapping>> {
+        self.set_custom_mask_document_for_crop(document,diagnostic_slot,None)
+    }
+    pub fn set_custom_mask_document_for_crop(&self,document:pm_render_contract::CustomMaskDocument,diagnostic_slot:Option<u8>,crop:Option<crate::crop::CropSettings>)->Result<Option<pm_render_contract::ReadOnlyMapping>> {
+        let _transition=self.source_transition.read().map_err(|_|anyhow::anyhow!("product source transition lock poisoned"))?;
+        let _render=self.render_transaction.lock().map_err(|_|anyhow::anyhow!("product render transaction lock poisoned"))?;
+        let source=self.source.lock().map_err(|_|anyhow::anyhow!("product source lock poisoned"))?.clone().context("no Halide source loaded")?;
+        let revision=self.next_custom_revision.fetch_add(1,Ordering::Relaxed);
+        let diagnostic_transform=if let (Some(_),Some(crop))=(diagnostic_slot,crop) {
+            let frame=crop.frame(crate::crop::SourceSize {width:source.width,height:source.height}).map_err(|e|anyhow::anyhow!(e))?;
+            let (width,height)=frame.fit(1024,1024).map_err(|e|anyhow::anyhow!(e))?;
+            let [a,b,c,d,e,f]=frame.halide_affine();
+            Some(pm_render_contract::AiTransform {identity:revision,output_width:width,output_height:height,
+                source_from_output:[a/width as f32,b/height as f32,c,d/width as f32,e/height as f32,f]})
+        } else {None};
+        let request=pm_render_contract::CustomMaskRequest {source_id:source.source_id,source_revision:source.source_revision,
+            mask_revision:revision,source_width:source.width,source_height:source.height,diagnostic_slot,document,diagnostic_transform};
+        request.validate()?;
+        let extent=request.proxy_extent();let revision=request.mask_revision;
+        let overlay=self.engine.set_custom_mask_document(request)?;
+        *self.custom_mask.lock().map_err(|_|anyhow::anyhow!("product custom mask lock poisoned"))?=Some((extent.width,extent.height,8));
+        self.accepted_custom_revision.store(revision,Ordering::Release);
+        Ok(overlay)
     }
 
     pub fn set_custom_mask_bank(
@@ -824,6 +858,28 @@ impl ProductHalideEngine {
         Ok((snapshot.source_analysis_revision, revision, revision))
     }
 
+    /// Attach unrotated integer Bayer to the exact developed linear source.
+    pub fn load_bayer(&self, source_id: u64, source_revision: u64, raw: &crate::raw::BayerRaw, crop: [u32; 4]) -> Result<pm_render_contract::BayerMetadata> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("source transition lock poisoned"))?;
+        let _transaction = self.render_transaction.lock().map_err(|_| anyhow::anyhow!("render transaction lock poisoned"))?;
+        let source = self.source.lock().map_err(|_| anyhow::anyhow!("product source lock poisoned"))?;
+        let source = source.as_ref().context("Bayer requires a developed original")?;
+        anyhow::ensure!((source.source_id, source.source_revision) == (source_id, source_revision), "Bayer acquisition belongs to a stale source");
+        anyhow::ensure!(source.encoding == SourceEncoding::LinearSrgb, "Bayer requires a LibRaw linear original");
+        anyhow::ensure!([source.width, source.height] == [crop[2], crop[3]], "Bayer crop must match the developed original");
+        self.engine.load_bayer(source_id, source_revision, raw, crop)
+    }
+
+    /// Check source identity under the same transition lock used to prepare the tile.
+    pub fn prepare_bayer_tile(&self, source_id: u64, source_revision: u64, source_analysis_revision: u64, tensor_revision: u64, ai_revision: u64, transform: AiTransform) -> Result<PreparedAiInput> {
+        let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("source transition lock poisoned"))?;
+        let _transaction = self.render_transaction.lock().map_err(|_| anyhow::anyhow!("render transaction lock poisoned"))?;
+        let source = self.source.lock().map_err(|_| anyhow::anyhow!("product source lock poisoned"))?;
+        let source = source.as_ref().context("Bayer requires a developed original")?;
+        anyhow::ensure!((source.source_id, source.source_revision) == (source_id, source_revision), "Bayer job belongs to a stale source");
+        self.engine.prepare_ai_input(pm_render_contract::TensorModel::RawNindBayer, source_analysis_revision, tensor_revision, ai_revision, ai_revision, transform)
+    }
+
     /// Load the single channel mask consumed by the worker's LaMa input
     /// preparation. It is a sidecar so the worker can reject stale masks
     /// before it renders the source ROI.
@@ -854,12 +910,28 @@ impl ProductHalideEngine {
         self.engine.cancel_ai_transaction(transaction, reason)
     }
 
-    /// Append an AI patch while preserving accepted manual and AI repairs. The
-    /// overlap trim is the same ordered-cache rule used by manual Remove.
-    pub fn append_ai_inpaint_patch(&self, rect: [u32; 4], rgba: &[u8]) -> Result<u64> {
+    /// Publish a user-requested LaMa repair independently of portrait retouch
+    /// strength. Check the inference source and repair cache atomically with
+    /// publication, even if the source changed after postprocessing.
+    pub fn append_ai_inpaint_patch(&self, transaction: &pm_render_contract::AiTransaction, inpaint_revision: u64, rect: [u32; 4], rgba: &[u8]) -> Result<u64> {
         let _transition = self.source_transition.read().map_err(|_| anyhow::anyhow!("source transition lock poisoned"))?;
         let _transaction = self.render_transaction.lock().map_err(|_| anyhow::anyhow!("product render transaction lock poisoned"))?;
         let source = self.source.lock().map_err(|_| anyhow::anyhow!("product source lock poisoned"))?.clone().context("AI patch requires an active source")?;
+        let snapshot = self.engine.active_snapshot()?.context("AI patch requires an active source")?;
+        anyhow::ensure!(
+            transaction.model == pm_render_contract::TensorModel::Lama
+                && transaction.source_id == source.source_id
+                && transaction.source_revision == source.source_revision
+                && transaction.source_analysis_revision == snapshot.source_analysis_revision
+                && inpaint_revision == self.accepted_inpaint_revision.load(Ordering::Acquire),
+            "LaMa source or accepted repair cache is stale"
+        );
+        anyhow::ensure!(
+            transaction.transform.output_width == rect[2]
+                && transaction.transform.output_height == rect[3]
+                && transaction.transform.source_from_output == [1.0, 0.0, rect[0] as f32, 0.0, 1.0, rect[1] as f32],
+            "LaMa patch does not match its source ROI"
+        );
         anyhow::ensure!(
             rect[2] > 0
                 && rect[3] > 0
@@ -910,6 +982,7 @@ impl ProductHalideEngine {
             }
         }
         anyhow::ensure!(patches.len() < 16, "Remove exceeds patch capacity");
+        manual_flags |= 1 << patches.len();
         patches.push((rect, rgba.to_vec()));
         let borrowed = patches.iter().map(|(patch_rect, patch_rgba)| (*patch_rect, patch_rgba.as_slice())).collect::<Vec<_>>();
         self.set_inpaint_patches_locked_with_flags(&source, &borrowed, manual_flags)?;
@@ -923,6 +996,16 @@ impl ProductHalideEngine {
         let _transaction = self.render_transaction.lock().map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
         self.validate_remove_source(operation)?;
         self.engine.remove_scores(operation)
+    }
+
+    pub fn remove_diagnostics(&self, width: u32, height: u32, sensitivity: u8, input: Option<&[u8]>) -> Result<Vec<u8>> {
+        let _transition=self.source_transition.read().map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _transaction=self.render_transaction.lock().map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let source=self.source.lock().map_err(|_| anyhow::anyhow!("product source lock is poisoned"))?.clone().context("Remove diagnostics require a source")?;
+        let operation=pm_render_contract::RemoveDiagnostic { source_id: source.source_id, source_revision: source.source_revision,
+            inpaint_revision: self.accepted_inpaint_revision.load(Ordering::Acquire),width,height,sensitivity,visualize: input.is_some() };
+        let result=self.engine.remove_diagnostics(&operation,input)?;
+        Ok(result.as_slice().to_vec())
     }
 
     fn validate_remove_source(&self, operation: &pm_render_contract::RemoveOperation) -> Result<ActiveSource> {
@@ -973,6 +1056,82 @@ impl ProductHalideEngine {
         let borrowed = patches.iter().map(|(rect,rgba)| (*rect,rgba.as_slice())).collect::<Vec<_>>();
         self.set_inpaint_patches_locked_with_flags(&source,&borrowed,manual_flags)?;
         Ok(self.accepted_inpaint_revision.load(Ordering::Acquire))
+    }
+
+    /// Snapshot the accepted repair atlas as source-coordinate tiles, retaining
+    /// the manual bit for each patch so a document replay can roll back losslessly.
+    pub fn inpaint_patches_snapshot(&self) -> Result<Vec<([u32; 4], Vec<u8>, bool)>> {
+        let _transition = self.source_transition.read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self.render_transaction.lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let source = self.source.lock().map_err(|_| anyhow::anyhow!("product source lock is poisoned"))?
+            .clone().context("no Halide source loaded")?;
+        self.inpaint_snapshot_locked(&source)
+    }
+
+    fn inpaint_snapshot_locked(&self, source: &ActiveSource) -> Result<Vec<([u32; 4], Vec<u8>, bool)>> {
+        let Some((_, bytes, descriptor)) = self.inpaint.lock()
+            .map_err(|_| anyhow::anyhow!("product inpaint lock is poisoned"))?.clone() else {
+            return Ok(Vec::new());
+        };
+        anyhow::ensure!(descriptor.source_id == source.source_id, "repair cache belongs to another source");
+        let header = pm_render_contract::validate_inpaint_bundle(descriptor, &bytes)?;
+        anyhow::ensure!(header.source_width == source.width && header.source_height == source.height
+            && header.source_revision == source.source_revision, "repair cache source identity is stale");
+        let mut patches = Vec::with_capacity(header.patches.len());
+        for (index, patch) in header.patches.into_iter().enumerate() {
+            let [ax, ay, _, _] = patch.atlas_rect;
+            let mut rgba = Vec::with_capacity(patch.source_rect[2] as usize * patch.source_rect[3] as usize * 4);
+            for row in 0..patch.source_rect[3] {
+                let offset = (u64::from(ay + row) * u64::from(descriptor.width) + u64::from(ax)) * 4;
+                let row_bytes = usize::try_from(u64::from(patch.source_rect[2]) * 4)?;
+                let start = usize::try_from(offset)?;
+                rgba.extend_from_slice(bytes.get(start..start + row_bytes).context("repair atlas row is truncated")?);
+            }
+            patches.push((patch.source_rect, rgba, header.manual_flags & (1 << index) != 0));
+        }
+        Ok(patches)
+    }
+
+    /// Keep the untrimmed automatic base independently of cumulative manual ROIs.
+    pub fn replace_automatic_inpaint_patches(&self, patches: &[([u32;4], &[u8])]) -> Result<()> {
+        let _transition=self.source_transition.read().map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render=self.render_transaction.lock().map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let source=self.source.lock().map_err(|_| anyhow::anyhow!("product source lock is poisoned"))?.clone().context("no Halide source loaded")?;
+        let automatic=patches.iter().map(|(rect,bytes)| (*rect,bytes.to_vec(),false)).collect::<Vec<_>>();
+        let mut composed=automatic.clone();
+        composed.extend(self.inpaint_snapshot_locked(&source)?.into_iter().filter(|(_,_,manual)| *manual));
+        anyhow::ensure!(composed.len()<=16,"automatic/manual repair cache exceeds capacity");
+        let borrowed=composed.iter().map(|(rect,bytes,_)| (*rect,bytes.as_slice())).collect::<Vec<_>>();
+        let mut flags=0;
+        for (index,(_,_,manual)) in composed.iter().enumerate() { if *manual { flags|=1<<index; } }
+        let mut base=self.automatic_inpaint.lock().map_err(|_| anyhow::anyhow!("automatic inpaint lock poisoned"))?;
+        self.set_inpaint_patches_locked_with_flags(&source,&borrowed,flags)?;
+        *base=automatic;
+        Ok(())
+    }
+
+    pub fn automatic_inpaint_patches_snapshot(&self) -> Result<Vec<([u32;4],Vec<u8>,bool)>> {
+        let _transition=self.source_transition.read().map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        Ok(self.automatic_inpaint.lock().map_err(|_| anyhow::anyhow!("automatic inpaint lock poisoned"))?.clone())
+    }
+
+    /// Atomically replace the accepted repair cache with source-coordinate tiles.
+    pub fn replace_inpaint_patches(&self, patches: &[([u32; 4], Vec<u8>, bool)]) -> Result<()> {
+        let _transition = self.source_transition.read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self.render_transaction.lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let source = self.source.lock().map_err(|_| anyhow::anyhow!("product source lock is poisoned"))?
+            .clone().context("no Halide source loaded")?;
+        anyhow::ensure!(patches.len() <= 16, "Remove exceeds the 16 patch cache budget");
+        let borrowed = patches.iter().map(|(rect, rgba, _)| (*rect, rgba.as_slice())).collect::<Vec<_>>();
+        let mut manual_flags = 0u16;
+        for (index, (_, _, manual)) in patches.iter().enumerate() {
+            if *manual { manual_flags |= 1 << index; }
+        }
+        self.set_inpaint_patches_locked_with_flags(&source, &borrowed, manual_flags)
     }
 
     pub fn set_inpaint_patches(&self, patches: &[([u32; 4], &[u8])]) -> Result<()> {
@@ -1155,6 +1314,13 @@ impl ProductHalideEngine {
     pub fn export_rgba(&self, params: &AdjustParams) -> Result<Frame> {
         self.export_rgba_with_tile_edge(params, PRODUCT_EXPORT_TILE_EDGE)
     }
+    pub fn export_hdr_rgba(&self,params:&AdjustParams)->Result<crate::hdr::HdrFrame> {
+        anyhow::ensure!(params.hdr_enabled,"HDR export requires HDR enabled");
+        let _transition=self.source_transition.read().map_err(|_|anyhow::anyhow!("product source transition lock poisoned"))?;
+        let _render=self.render_transaction.lock().map_err(|_|anyhow::anyhow!("product render transaction lock poisoned"))?;
+        let frame=self.export_bytes_with_tile_edge_locked(params,1024,true)?;
+        crate::hdr::HdrFrame::from_render_bytes(frame.width,frame.height,&frame.rgba,params.hdr_max_ev)
+    }
 
     /// Full-source adjusted export with an explicit core-tile edge (test/product).
     pub fn export_rgba_with_tile_edge(
@@ -1178,6 +1344,9 @@ impl ProductHalideEngine {
         params: &AdjustParams,
         tile_edge: u32,
     ) -> Result<Frame> {
+        self.export_bytes_with_tile_edge_locked(params,tile_edge,false)
+    }
+    fn export_bytes_with_tile_edge_locked(&self,params:&AdjustParams,tile_edge:u32,hdr:bool)->Result<Frame> {
         let source = self
             .source
             .lock()
@@ -1188,11 +1357,12 @@ impl ProductHalideEngine {
             .frame(crate::crop::SourceSize { width: source.width, height: source.height })
             .map_err(anyhow::Error::msg)?.native_size();
         let (tile_w, tile_h) = choose_export_tile_size(canvas_w, canvas_h, tile_edge)?;
-        let byte_len = usize::try_from(u64::from(canvas_w) * u64::from(canvas_h) * 4)
+        let bytes_per_pixel=if hdr {16u64} else {4};
+        let byte_len = usize::try_from(u64::from(canvas_w) * u64::from(canvas_h) * bytes_per_pixel)
             .context("export RGBA byte length overflow")?;
         let mut rgba = vec![0u8; byte_len];
         let row_stride =
-            usize::try_from(u64::from(canvas_w) * 4).context("export row stride overflow")?;
+            usize::try_from(u64::from(canvas_w) * bytes_per_pixel).context("export row stride overflow")?;
 
         // One parameter block identity for the whole export. Each tile advances only
         // generation so equal-revision content stays byte-identical.
@@ -1202,6 +1372,7 @@ impl ProductHalideEngine {
         let sidecars = self.current_sidecars(&source, &base_snapshot)?;
         let parameters = HalideParameterSnapshot::new(params_revision, *params, sidecars)?
             .with_crop_source(source.width, source.height)?;
+        let parameters=if hdr {parameters.with_hdr_export()?} else {parameters};
 
         let started = std::time::Instant::now();
         let mut origin_y = 0u32;
@@ -1223,7 +1394,7 @@ impl ProductHalideEngine {
                     .engine
                     .request_adjusted_export_region(snapshot, region, parameters)?;
                 let tile = mapping.as_slice();
-                let expected = usize::try_from(u64::from(core_w) * u64::from(core_h) * 4)
+                let expected = usize::try_from(u64::from(core_w) * u64::from(core_h) * bytes_per_pixel)
                     .context("export tile byte length overflow")?;
                 if tile.len() != expected {
                     bail!(
@@ -1231,11 +1402,11 @@ impl ProductHalideEngine {
                         tile.len()
                     );
                 }
-                let tile_row_bytes = usize::try_from(u64::from(core_w) * 4)
+                let tile_row_bytes = usize::try_from(u64::from(core_w) * bytes_per_pixel)
                     .context("export tile row bytes overflow")?;
                 for row in 0..core_h as usize {
                     let src_off = row * tile_row_bytes;
-                    let dst_off = (origin_y as usize + row) * row_stride + origin_x as usize * 4;
+                    let dst_off = (origin_y as usize + row) * row_stride + origin_x as usize * bytes_per_pixel as usize;
                     rgba[dst_off..dst_off + tile_row_bytes]
                         .copy_from_slice(&tile[src_off..src_off + tile_row_bytes]);
                 }

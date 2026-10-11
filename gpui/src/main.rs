@@ -1,5 +1,7 @@
 mod bridge;
+mod masks;
 mod panels;
+mod presets;
 mod project;
 mod remove;
 mod state;
@@ -38,9 +40,21 @@ struct PixelMaster {
     canvas: Entity<CanvasView>,
     histogram: Entity<HistogramView>,
     adjustment: Entity<AdjustmentPanel>,
+    presets: Entity<panels::presets::PresetPanel>,
+    custom_masks:Entity<panels::custom_masks::CustomMasksPanel>,
+    mask_session:Entity<masks::CustomMaskSession>,
+    mask_canvas:Entity<panels::mask_canvas::MaskCanvas>,
+    mask_rows:Vec<Entity<widgets::reset_slider::ResetSlider>>,
+    mask_record:Option<u8>,
+    mask_generation:u64,
+    mask_pending:bool,
+    mask_overlay_pending:bool,
+    mask_epoch:u64,
     crop: Entity<panels::crop::CropPanel>,
     history: Entity<panels::history::HistoryPanel>,
     remove_session: Entity<panels::remove::RemoveSession>,
+    remove_epoch: u64,
+    remove_pending: Option<crate::remove::RemoveDocument>,
     remove: Entity<panels::remove::RemovePanel>,
     remove_canvas: Entity<panels::remove::RemoveCanvas>,
     portrait: Entity<PortraitPanel>,
@@ -138,6 +152,32 @@ impl PixelMaster {
             cx.notify();
         });
         let history = cx.new(|cx| panels::history::HistoryPanel::new(cx, entities.project.clone()));
+        let presets=cx.new(|_|panels::presets::PresetPanel::new(entities.editor.clone(),entities.project.clone(),bridge.clone()));
+        let mask_session=cx.new(|_|masks::CustomMaskSession::new(Default::default()));
+        let custom_masks=cx.new(|cx|panels::custom_masks::CustomMasksPanel::new(mask_session.clone(),cx));
+        let mask_canvas=cx.new(|cx|panels::mask_canvas::MaskCanvas::new(mask_session.clone(),cx));
+        let mask_events=cx.subscribe(&mask_session,|view,_,change:&masks::MaskChange,cx| {
+            view.queue_mask_edit(change.state.clone(),change.action,cx);
+        });
+        let mask_requests=cx.subscribe(&mask_session,|view,_,request:&masks::MaskRequest,cx| {
+            match request {
+                masks::MaskRequest::SelectionChanged {record,..}=>{
+                    view.bind_mask_record(*record,cx);
+                    if !view.mask_pending {
+                        let state=view.mask_session.read(cx).state.clone();
+                        view.entities.editor.update(cx,|editor,cx| {
+                            let mut value=editor.local_masks.clone().and_then(|v|v.as_object().cloned()).unwrap_or_default();
+                            value.insert("customDocument".into(),serde_json::to_value(state).expect("validated mask state"));
+                            editor.local_masks=Some(serde_json::Value::Object(value));cx.notify();
+                        });
+                    }
+                },
+                masks::MaskRequest::OverlayChanged {diagnostic_slot}=>view.refresh_custom_overlay(*diagnostic_slot,cx),
+                masks::MaskRequest::PickColor {source_point,slot,component,token}=> {
+                    view.pick_custom_color(*source_point,*slot,*component,*token,cx);
+                }
+            }
+        });
         let remove_session = cx.new(|_| {
             let lama_path = bridge::models_directory_for_ui().join("lama_fp32_512.onnx");
             let lama_available = lama_path.is_file()
@@ -151,18 +191,7 @@ impl PixelMaster {
         let remove_events = cx.subscribe(
             &remove_session,
             |view, _, event: &panels::remove::RemoveChange, cx| {
-                let _ = view.bridge.apply_remove(event.0.clone());
-                view.entities.editor.update(cx, |editor, cx| {
-                    editor.tool_state = Some(serde_json::to_value(&event.0).unwrap_or_default());
-                    cx.notify();
-                });
-                let editor = view.entities.editor.clone();
-                view.entities.project.update(cx, |project, cx| {
-                    if let Some(index) = project.current {
-                        project.sync_from_editor_named(index, editor.read(cx), Some("移除修复"));
-                    }
-                    cx.notify();
-                });
+                view.commit_remove_document(event.0.clone(),cx);
             },
         );
         let remove_requests = cx.subscribe(
@@ -195,19 +224,53 @@ impl PixelMaster {
                     }
                 }
                 panels::remove::RemoveRequest::FindDust => {
-                    session.update(cx, |session, cx| {
-                        session.tool.error = Some(
-                            "灰尘候选检测需要源图候选 Worker，当前照片没有可用候选数据".into(),
-                        );
-                        cx.notify();
-                    });
+                    let sensitivity=session.read(cx).tool.visualize_threshold;
+                    let before=session.read(cx).tool.document.clone();
+                    let source_epoch=view.bridge.current_epoch();
+                    match view.bridge.find_remove_dust(sensitivity) {
+                        Ok(receiver) => {
+                            let session=session.clone();
+                            session.update(cx,|s,cx| { s.tool.error=Some("正在检测灰尘…".into()); cx.notify(); });
+                            cx.spawn(async move |view,cx| {
+                                let result=loop {
+                                    match receiver.try_recv() {
+                                        Ok(result) => break result,
+                                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break Err(anyhow::anyhow!("render thread stopped")),
+                                        Err(std::sync::mpsc::TryRecvError::Empty) => cx.background_executor().timer(std::time::Duration::from_millis(16)).await,
+                                    }
+                                };
+                                let _=view.update(cx,|view,cx| {
+                                    if source_epoch!=view.bridge.current_epoch() { return; }
+                                    session.update(cx,|s,cx| {
+                                        if s.tool.document!=before { s.tool.error=Some("检测期间修复已改变，请重新检测".into()); cx.notify(); return; }
+                                        match result {
+                                            Ok(spots) if spots.is_empty() => { s.tool.error=Some("没有发现灰尘斑点".into()); cx.notify(); }
+                                            Ok(spots) => {
+                                                let mut document=s.tool.document.clone();
+                                                document.spots.extend(spots);
+                                                if let Err(error)=document.validate() {
+                                                    s.tool.error=Some(format!("灰尘候选无法加入当前修复：{error:#}"));
+                                                    cx.notify();
+                                                    return;
+                                                }
+                                                s.tool.document=document;
+                                                s.tool.error=None;
+                                                s.changed(cx);
+                                            }
+                                            Err(error) => { s.tool.error=Some(format!("灰尘检测失败：{error:#}")); cx.notify(); }
+                                        }
+                                    });
+                                });
+                            }).detach();
+                        }
+                        Err(error) => session.update(cx,|s,cx| { s.tool.error=Some(format!("灰尘检测失败：{error:#}")); cx.notify(); }),
+                    }
                 }
-                panels::remove::RemoveRequest::Visualize { .. } => {
-                    session.update(cx, |session, cx| {
-                        session.tool.error =
-                            Some("可视化尚未接入生产 Halide worker；请使用移除、修复或克隆".into());
-                        cx.notify();
-                    });
+                panels::remove::RemoveRequest::Visualize { enabled,threshold } => {
+                    let params=view.entities.editor.read(cx).params;
+                    if let Err(error)=view.bridge.visualize_remove(enabled.then_some(*threshold),params) {
+                        session.update(cx,|s,cx| { s.tool.error=Some(format!("斑点可视化失败：{error:#}")); cx.notify(); });
+                    }
                 }
             },
         );
@@ -351,8 +414,18 @@ impl PixelMaster {
             history_events,
             remove_events,
             remove_requests,
-            cx.observe(&entities.render, |_, _, cx| cx.notify()),
+            mask_events,
+            mask_requests,
+            cx.observe(&entities.render, |view, _, cx| { view.sync_remove_session(cx);view.sync_mask_session(cx); cx.notify(); }),
             cx.observe(&entities.editor, |view, editor, cx| {
+                view.sync_remove_session(cx);
+                view.sync_mask_session(cx);
+                if (editor.read(cx).mode!=AppMode::Develop || editor.read(cx).inspector_tab!=InspectorTab::Remove)
+                    && view.remove_session.read(cx).tool.visualize_spots {
+                    let params=editor.read(cx).params;
+                    let _=view.bridge.visualize_remove(None,params);
+                    view.remove_session.update(cx,|s,cx| { s.tool.visualize_spots=false; cx.notify(); });
+                }
                 let result = editor.read(cx).auto_crop_result.clone();
                 if let Some(result) = result {
                     editor.update(cx, |editor, _| editor.auto_crop_result = None);
@@ -374,9 +447,14 @@ impl PixelMaster {
             canvas,
             histogram,
             adjustment,
+            presets,
+            custom_masks,mask_session,mask_canvas,
+            mask_rows:Vec::new(),mask_record:None,mask_generation:0,mask_pending:false,mask_overlay_pending:false,mask_epoch:0,
             crop,
             history,
             remove_session,
+            remove_epoch: 0,
+            remove_pending: None,
             remove,
             remove_canvas,
             portrait,
@@ -398,6 +476,7 @@ impl PixelMaster {
         self.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
         self.canvas
             .update(cx, |v, cx| v.set_remove_canvas(None, cx));
+        self.canvas.update(cx,|v,cx|v.set_mask_canvas(None,cx));
         if mode != AppMode::AiRetouch {
             self.mask_panel_open = false;
         }
@@ -841,7 +920,222 @@ impl PixelMaster {
         self.side_panel("editor-left-panel", content, Some(footer))
     }
 
+    fn bind_mask_record(&mut self,record:Option<u8>,cx:&mut Context<Self>) {
+        if self.mask_record==record {return;}
+        self.mask_record=record;
+        self.mask_rows=record.map(|record|(0..12).map(|index|cx.new(|cx|widgets::reset_slider::ResetSlider::new(cx,
+            self.entities.project.clone(),self.entities.editor.clone(),self.bridge.clone(),
+            widgets::reset_slider::ParamField::Local {record,index}))).collect()).unwrap_or_default();
+        cx.notify();
+    }
+
+    fn sync_mask_session(&mut self,cx:&mut Context<Self>) {
+        let epoch=self.bridge.current_epoch();
+        if epoch!=self.mask_epoch {
+            self.mask_epoch=epoch;self.mask_generation+=1;self.mask_pending=false;self.mask_overlay_pending=false;
+            self.mask_session.update(cx,|s,_|s.busy=false);
+        }
+        if self.mask_pending {return;}
+        let value=self.entities.editor.read(cx).local_masks.clone().unwrap_or_default();
+        match masks::MaskUiState::from_local_masks(&value) {
+            Ok(state) if state!=self.mask_session.read(cx).state=>{
+                self.mask_session.update(cx,|session,cx|session.replace_state(state,cx));
+            }
+            Err(error)=>self.mask_session.update(cx,|s,cx|{s.error=Some(format!("恢复蒙版：{error}"));cx.notify();}),
+            _=>{},
+        }
+        if !self.mask_overlay_pending && self.mask_session.read(cx).state.overlay
+            && self.entities.editor.read(cx).inspector_tab==InspectorTab::CustomMasks
+            && self.entities.editor.read(cx).mask_overlay.is_none()
+            && matches!(self.entities.render.read(cx).engine_status,EngineStatus::Ready) {
+            self.refresh_custom_overlay(self.mask_session.read(cx).state.diagnostic_slot(),cx);
+        }
+    }
+
+    fn queue_mask_edit(&mut self,state:masks::MaskUiState,action:masks::MaskAction,cx:&mut Context<Self>) {
+        let epoch=self.bridge.current_epoch();
+        self.mask_generation+=1;let generation=self.mask_generation;self.mask_pending=true;
+        self.mask_session.update(cx,|s,cx|{s.busy=true;cx.notify();});
+        let crop=self.entities.editor.read(cx).params.crop;
+        let receiver=match self.bridge.apply_custom_masks(state.document.clone(),state.diagnostic_slot(),crop) {
+            Ok(receiver)=>receiver,
+            Err(error)=>{self.mask_pending=false;self.mask_session.update(cx,|s,_|s.busy=false);self.sync_mask_session(cx);self.mask_session.update(cx,|s,cx|{s.error=Some(format!("蒙版应用失败：{error:#}"));cx.notify();});return;}
+        };
+        cx.spawn(async move |view,cx| {
+            let result=loop {match receiver.try_recv() {
+                Ok(result)=>break result,
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>break Err(anyhow::anyhow!("render thread stopped")),
+                Err(std::sync::mpsc::TryRecvError::Empty)=>cx.background_executor().timer(std::time::Duration::from_millis(16)).await,
+            }};
+            let _=view.update(cx,|view,cx| {
+                if view.bridge.current_epoch()!=epoch || view.mask_generation!=generation {return;}
+                view.mask_pending=false;
+                view.mask_session.update(cx,|s,cx|{s.busy=false;cx.notify();});
+                match result {
+                    Ok(overlay)=>{
+                        let mut state=state;
+                        let current=&view.mask_session.read(cx).state;
+                        if current.selected_slot.is_some_and(|slot|state.active[slot]) {
+                            state.selected_slot=current.selected_slot;
+                            state.selected_component=current.selected_component.filter(|&component|
+                                state.selected_slot.is_some_and(|slot|component<state.document.slots[slot].components.len()));
+                        }
+                        view.entities.editor.update(cx,|editor,cx| {
+                            match action {
+                                masks::MaskAction::ClearSlot {slot}=>{
+                                    let record=102+slot as usize;
+                                    editor.params.lt_adjustment_bank[record*12..record*12+12].fill(0.0);
+                                    editor.params.lt_hsl_bank[record*24..record*24+24].fill(0.0);
+                                    editor.params.lt_curve_active[record]=0;editor.local_curves.remove(&(record as u8));
+                                }
+                                masks::MaskAction::CopyFromTo {from,to}=>{
+                                    let from=102+from as usize;let to=102+to as usize;
+                                    let values=editor.params.lt_adjustment_bank[from*12..from*12+12].to_vec();
+                                    editor.params.lt_adjustment_bank[to*12..to*12+12].copy_from_slice(&values);
+                                    let values=editor.params.lt_hsl_bank[from*24..from*24+24].to_vec();
+                                    editor.params.lt_hsl_bank[to*24..to*24+24].copy_from_slice(&values);
+                                    editor.params.lt_curve_active[to]=editor.params.lt_curve_active[from];
+                                    if let Some(curves)=editor.local_curves.get(&(from as u8)).cloned() {editor.local_curves.insert(to as u8,curves);}
+                                    else {editor.local_curves.remove(&(to as u8));}
+                                }
+                                masks::MaskAction::Edit=>{},
+                            }
+                            let mut value=editor.local_masks.clone().and_then(|v|v.as_object().cloned()).unwrap_or_default();
+                            value.insert("customDocument".into(),serde_json::to_value(&state).expect("validated mask state"));
+                            editor.local_masks=Some(serde_json::Value::Object(value));
+                            editor.mask_overlay=overlay;editor.mask_overlay_enabled=state.overlay;cx.notify();
+                        });
+                        let editor=view.entities.editor.clone();
+                        view.entities.project.update(cx,|project,cx| {if let Some(index)=project.current {project.sync_from_editor_named(index,editor.read(cx),Some("基础蒙版"));}cx.notify();});
+                        let editor=view.entities.editor.read(cx);
+                        let _=view.bridge.restore_editor(editor.params,&editor.curves,&editor.local_curves);
+                        view.bind_mask_record(state.selected_record(),cx);
+                    }
+                    Err(error)=>{
+                        view.sync_mask_session(cx);
+                        view.mask_session.update(cx,|s,cx|{s.error=Some(format!("蒙版应用失败：{error:#}"));cx.notify();});
+                    }
+                }
+            });
+        }).detach();
+    }
+
+    fn refresh_custom_overlay(&mut self,slot:Option<u8>,cx:&mut Context<Self>) {
+        if self.mask_pending || self.mask_overlay_pending || self.entities.editor.read(cx).inspector_tab!=InspectorTab::CustomMasks {return;}
+        let epoch=self.bridge.current_epoch();let generation=self.mask_generation;
+        let document=self.mask_session.read(cx).state.document.clone();
+        let crop=self.entities.editor.read(cx).params.crop;
+        let receiver=match self.bridge.apply_custom_masks(document,slot,crop) {Ok(r)=>r,Err(_)=>return};
+        self.mask_overlay_pending=true;
+        if std::env::var_os("PM_UI_TRACE").is_some() {eprintln!("[pixelmaster] custom overlay request epoch={epoch} generation={generation} slot={slot:?}");}
+        cx.spawn(async move |view,cx| {
+            let result=loop {match receiver.try_recv() {
+                Ok(result)=>break result,
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>break Err(anyhow::anyhow!("render thread stopped")),
+                Err(std::sync::mpsc::TryRecvError::Empty)=>cx.background_executor().timer(std::time::Duration::from_millis(16)).await,
+            }};
+            let _=view.update(cx,|view,cx| {
+                if view.bridge.current_epoch()!=epoch {return;}
+                view.mask_overlay_pending=false;
+                if view.mask_generation!=generation || view.mask_pending {return;}
+                match result {
+                    Ok(overlay)=>view.entities.editor.update(cx,|editor,cx|{editor.mask_overlay=overlay;editor.mask_overlay_enabled=slot.is_some();cx.notify();}),
+                    Err(error)=>view.mask_session.update(cx,|s,cx|{eprintln!("[pixelmaster] custom overlay failed epoch={epoch}: {error:#}");s.error=Some(format!("蒙版叠加失败：{error:#}"));cx.notify();}),
+                }
+            });
+        }).detach();
+    }
+
+    fn pick_custom_color(&mut self,point:[f32;2],slot:usize,component:usize,token:u64,cx:&mut Context<Self>) {
+        let epoch=self.bridge.current_epoch();
+        let receiver=match self.bridge.pick_mask_color(point) {Ok(r)=>r,Err(_)=>return};
+        cx.spawn(async move |view,cx| {
+            let result=loop {match receiver.try_recv() {
+                Ok(result)=>break result,
+                Err(std::sync::mpsc::TryRecvError::Disconnected)=>break Err(anyhow::anyhow!("render thread stopped")),
+                Err(std::sync::mpsc::TryRecvError::Empty)=>cx.background_executor().timer(std::time::Duration::from_millis(16)).await,
+            }};
+            let _=view.update(cx,|view,cx| {
+                if epoch!=view.bridge.current_epoch() {return;}
+                view.mask_session.update(cx,|s,cx|s.apply_pick(slot,component,token,result.map_err(|e|format!("{e:#}")),cx));
+            });
+        }).detach();
+    }
+
+    fn sync_remove_session(&mut self, cx: &mut Context<Self>) {
+        let epoch=self.bridge.current_epoch();
+        let switched=epoch!=self.remove_epoch;
+        self.remove_epoch=epoch;
+        if switched { self.remove_pending=None; }
+        if self.remove_pending.is_some() { return; }
+        let document=self.entities.editor.read(cx).tool_state.as_ref()
+            .map(crate::remove::from_tool_state).unwrap_or_default();
+        if switched || self.remove_session.read(cx).tool.document!=document {
+            self.remove_session.update(cx,|s,cx| {
+                if switched { s.tool.visualize_spots=false; }
+                s.replace_document(document,cx);
+            });
+        }
+    }
+
+    fn commit_remove_document(&mut self, document: crate::remove::RemoveDocument, cx: &mut Context<Self>) {
+        let epoch=self.bridge.current_epoch();
+        self.remove_pending=Some(document.clone());
+        match self.bridge.apply_remove_checked(document.clone()) {
+            Ok(receiver) => {
+                cx.spawn(async move |view,cx| {
+                    let result=loop {
+                        match receiver.try_recv() {
+                            Ok(result) => break Some(result),
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => cx.background_executor().timer(std::time::Duration::from_millis(16)).await,
+                        }
+                    };
+                    let _=view.update(cx,|view,cx| {
+                        if epoch!=view.bridge.current_epoch() || view.remove_pending.is_none() { return; }
+                        let latest=view.remove_pending.as_ref()==Some(&document);
+                        let (accepted,error)=result.unwrap_or_else(|| {
+                            let previous=view.entities.editor.read(cx).tool_state.as_ref()
+                                .map(crate::remove::from_tool_state).unwrap_or_default();
+                            (previous,Some("render thread stopped".into()))
+                        });
+                        if latest {
+                            view.remove_pending=None;
+                            view.remove_session.update(cx,|s,cx| {
+                                if error.is_some() { s.replace_document(accepted.clone(),cx); }
+                                else { s.tool.document=accepted.clone(); cx.notify(); }
+                                s.tool.error=error.clone();
+                            });
+                        }
+                        if error.is_none() { view.accept_remove_document(accepted,cx); }
+                    });
+                }).detach();
+            }
+            Err(error) => {
+                self.remove_pending=None;
+                self.sync_remove_session(cx);
+                self.remove_session.update(cx,|s,cx| { s.tool.error=Some(format!("移除修复失败：{error:#}")); cx.notify(); });
+            }
+        }
+    }
+
+    fn accept_remove_document(&mut self, document: crate::remove::RemoveDocument, cx: &mut Context<Self>) {
+        self.entities.editor.update(cx,|editor,cx| {
+            editor.tool_state=Some(crate::remove::into_tool_state(editor.tool_state.as_ref(),&document));
+            cx.notify();
+        });
+        let editor=self.entities.editor.clone();
+        self.entities.project.update(cx,|project,cx| {
+            if let Some(index)=project.current { project.sync_from_editor_named(index,editor.read(cx),Some("移除修复")); }
+            cx.notify();
+        });
+        let _=self.bridge.submit_render(self.entities.editor.read(cx).params,4096,4096);
+    }
+
     fn apply_history(&mut self, action: project::history::HistoryAction, cx: &mut Context<Self>) {
+        self.remove_pending=None;
+        self.mask_generation+=1;self.mask_pending=false;self.mask_overlay_pending=false;
+        self.mask_session.update(cx,|s,_|s.busy=false);
         let editor = self.entities.editor.clone();
         let snapshot = self.entities.project.update(cx, |project, cx| {
             let result = editor.update(cx, |editor, cx| {
@@ -866,6 +1160,12 @@ impl PixelMaster {
                 &snapshot.local_curves,
             ) {
                 eprintln!("[pixelmaster] history render failed: {error}");
+            }
+            if let Err(error)=self.bridge.restore_remove(crate::remove::from_tool_state(&snapshot.tool_state),snapshot.params) {
+                eprintln!("[pixelmaster] history Remove replay failed: {error}");
+            }
+            if let Err(error)=self.bridge.restore_custom_masks(&snapshot.local_masks,snapshot.params) {
+                eprintln!("[pixelmaster] history mask replay failed: {error:#}");
             }
         }
     }
@@ -959,7 +1259,7 @@ impl PixelMaster {
                         IconName::Eye,
                         "蒙版",
                         AppMode::AiRetouch,
-                        InspectorTab::LocalTone,
+                        InspectorTab::CustomMasks,
                     ),
                     (
                         "tool-portrait",
@@ -998,6 +1298,11 @@ impl PixelMaster {
                                 return;
                             }
                             view.finish_crop_if_open(cx);
+                            if target_tab!=InspectorTab::Remove {
+                                let params=view.entities.editor.read(cx).params;
+                                let _=view.bridge.visualize_remove(None,params);
+                                view.remove_session.update(cx,|s,cx| { s.tool.visualize_spots=false; cx.notify(); });
+                            }
                             view.canvas.update(cx, |v, cx| v.set_crop_tool(None, cx));
                             view.canvas.update(cx, |v, cx| {
                                 v.set_remove_canvas(
@@ -1006,10 +1311,16 @@ impl PixelMaster {
                                     cx,
                                 )
                             });
+                            view.canvas.update(cx,|v,cx|v.set_mask_canvas(
+                                (target_tab==InspectorTab::CustomMasks).then_some(view.mask_canvas.clone()),cx));
                             view.entities.editor.update(cx, |editor, cx| {
                                 editor.set_tool(target_mode, Some(target_tab));
                                 cx.notify();
                             });
+                            if target_tab==InspectorTab::CustomMasks {
+                                let slot=view.mask_session.read(cx).state.diagnostic_slot();
+                                view.refresh_custom_overlay(slot,cx);
+                            }
                             view.mask_panel_open = target_tab == InspectorTab::LocalTone;
                             cx.notify();
                         }))
@@ -1043,8 +1354,15 @@ impl PixelMaster {
             self.history.clone().into_any_element()
         } else if tab == InspectorTab::Remove {
             self.remove.clone().into_any_element()
+        } else if tab==InspectorTab::CustomMasks {
+            div().id("custom-mask-inspector").h_full().overflow_y_scroll().flex().flex_col()
+                .child(self.custom_masks.clone())
+                .children(self.mask_record.map(|_|div().p_3().flex_shrink_0().flex().flex_col().gap_2()
+                    .child("局部调整").children(self.mask_rows.iter().cloned())))
+                .into_any_element()
         } else if mode == AppMode::Develop {
-            self.adjustment.clone().into_any_element()
+            div().h_full().flex().flex_col().child(self.presets.clone())
+                .child(div().flex_1().min_h_0().child(self.adjustment.clone())).into_any_element()
         } else if local {
             self.local_tone.clone().into_any_element()
         } else {
@@ -1721,6 +2039,9 @@ fn main() {
                         };
                         let saves = entities.project.read(cx).save_debouncer.clone();
                         window.on_window_should_close(cx, move |window, cx| {
+                            if std::env::var_os("PM_UI_TRACE").is_some() {
+                                eprintln!("[pixelmaster] window close requested");
+                            }
                             if let Err(error) = saves.flush() {
                                 window.push_notification(
                                     (

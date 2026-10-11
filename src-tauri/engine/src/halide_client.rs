@@ -2,7 +2,7 @@ use crate::backend_selection::PinnedWorkerExecutable;
 use anyhow::{anyhow, bail, Context, Result};
 use pm_render_contract::{
     AiArtifactDescriptor, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ErrorCode,
-    FailureAction, Lifecycle, Message, Packet, ProtocolError, ProtocolSocket, ReadOnlyMapping,
+    FailureAction, Lifecycle, MappingDescriptor, MappingRole, ElementType, Message, Packet, ProtocolError, ProtocolSocket, ReadOnlyMapping,
     ReadOnlyTensorBundle, RenderExtent, RenderParameterBlock, RenderPurpose, RenderRegion,
     RendererState, RevisionSnapshot, SealedMemfd, SealedTensorBundle, SidecarKind, SourceEncoding,
     SourceMetadata, TensorModel, WireWorkerState,
@@ -451,6 +451,30 @@ impl HalideClient {
         Ok(())
     }
 
+    pub fn set_custom_mask_document(&mut self,request:pm_render_contract::CustomMaskRequest)->Result<Option<ReadOnlyMapping>> {
+        request.validate()?;
+        let active=self.lifecycle.active_snapshot().context("custom mask requires an active source")?;
+        anyhow::ensure!((active.source_id,active.source_revision)==(request.source_id,request.source_revision),"custom mask source identity is stale");
+        let source=self.replay.get(&ReplayKey::Source).context("custom mask has no replay source")?.mapping.descriptor();
+        anyhow::ensure!((source.width,source.height)==(request.source_width,request.source_height),"custom mask source extent mismatch");
+        let deadline=Instant::now()+LARGE_SIDECAR_DEADLINE;
+        let request_id=next_request_id(&mut self.next_request_id)?;
+        self.send_before(request_id,&Message::RasterizeCustomMask {request:request.clone()},&[],deadline,"custom mask raster").map_err(AttemptError::into_error)?;
+        let mut packet=self.recv_before(deadline,"custom mask raster").map_err(AttemptError::into_error)?;
+        anyhow::ensure!(packet.request_id==request_id,"custom mask response correlation mismatch");
+        match packet.message {
+            Message::CustomMaskReady {request:returned,bank,overlay} if returned==request=>{
+                request.validate_outputs(bank,overlay)?;
+                let overlay=if let Some(d)=overlay {Some(ReadOnlyMapping::from_received(packet.fds.pop().context("missing custom mask overlay FD")?,d)?)} else {None};
+                let bank=SealedMemfd::from_received(packet.fds.pop().context("missing custom mask bank FD")?,bank)?;
+                self.load_sidecar(SidecarKind::CustomMask,bank,request.source_revision)?;
+                Ok(overlay)
+            }
+            Message::Error {code,retryable,detail}=>Err(AttemptError::worker(code,retryable,detail).into_error()),
+            other=>bail!("unexpected custom mask response: {other:?}"),
+        }
+    }
+
     /// Read-only evaluation against the exact accepted source and repair cache.
     pub fn remove_patch(&mut self, operation: &pm_render_contract::RemoveOperation) -> Result<ReadOnlyMapping> {
         let mut packet = self.remove_request(operation, false)?;
@@ -470,6 +494,33 @@ impl HalideClient {
             Message::RemoveScoresReady { operation: returned, scores } if &returned == operation =>
                 scores.try_into().map_err(|_| anyhow!("Remove must return exactly 48 scores")),
             other => bail!("unexpected Remove scores response: {other:?}"),
+        }
+    }
+
+    pub fn remove_diagnostics(&mut self, operation: &pm_render_contract::RemoveDiagnostic, input: Option<&[u8]>) -> Result<ReadOnlyMapping> {
+        operation.validate()?;
+        let active=self.lifecycle.active_snapshot().context("Remove diagnostics require an active source")?;
+        anyhow::ensure!((operation.source_id,operation.source_revision)==(active.source_id,active.source_revision),"Remove diagnostic source is stale");
+        anyhow::ensure!(operation.visualize==input.is_some(),"Remove diagnostic input kind mismatch");
+        let request_id=next_request_id(&mut self.next_request_id)?;
+        let mapping=if let Some(bytes)=input {
+            let descriptor=MappingDescriptor::tight(MappingRole::Frame,ElementType::U8,operation.width,operation.height,4,operation.source_id,request_id)?;
+            Some(SealedMemfd::create("pm-remove-display-input",descriptor,bytes)?)
+        } else { None };
+        let request=Message::RemoveDiagnostics { operation: operation.clone(),input: mapping.as_ref().map(|m| m.descriptor()) };
+        let fds=mapping.as_ref().map(|m| m.as_fd()).into_iter().collect::<Vec<_>>();
+        let deadline=Instant::now()+LARGE_SIDECAR_DEADLINE;
+        self.send_before(request_id,&request,&fds,deadline,"Remove diagnostics").map_err(AttemptError::into_error)?;
+        let mut packet=self.recv_before(deadline,"Remove diagnostics").map_err(AttemptError::into_error)?;
+        anyhow::ensure!(packet.request_id==request_id,"Remove diagnostic response correlation mismatch");
+        match packet.message {
+            Message::RemoveDiagnosticsReady { operation: returned,descriptor } if &returned==operation => {
+                anyhow::ensure!(descriptor.revision==request_id,"Remove diagnostic mapping correlation mismatch");
+                let fd=packet.fds.pop().context("Remove diagnostic response has no sealed mapping")?;
+                Ok(ReadOnlyMapping::from_received(fd,descriptor)?)
+            }
+            Message::Error { code,retryable,detail } => Err(AttemptError::worker(code,retryable,detail).into_error()),
+            other => bail!("unexpected Remove diagnostic response: {other:?}"),
         }
     }
 
@@ -547,6 +598,15 @@ impl HalideClient {
     }
 
     /// Starts one development-only, non-replayable AI tensor transaction.
+    pub fn load_bayer(&mut self, source_id:u64,source_revision:u64,width:u32,height:u32,bytes:&[u8],metadata:pm_render_contract::BayerMetadata)->Result<()> {
+        let active=self.lifecycle.active_snapshot().context("Bayer requires an active developed original")?;
+        anyhow::ensure!(active.source_id==source_id && active.source_revision==source_revision,"Bayer acquisition belongs to a stale source");
+        let descriptor=MappingDescriptor::tight(pm_render_contract::MappingRole::Sidecar,pm_render_contract::ElementType::U16,width,height,1,source_id,source_revision)?;
+        metadata.validate(descriptor)?;
+        let sealed=SealedMemfd::create("pm-bayer-u16",descriptor,bytes)?;
+        self.expect_ack_once(&Message::LoadBayer {descriptor,metadata,expected_source_revision:source_revision},&[sealed.as_fd()],Instant::now()+CACHE_DEADLINE,"Bayer load").map_err(AttemptError::into_error)
+    }
+
     pub fn prepare_ai_input(
         &mut self,
         model: TensorModel,
@@ -945,6 +1005,9 @@ impl HalideClient {
     }
 
     fn record_failure_and_restart_before(&mut self, deadline: Instant) -> Result<FailureAction> {
+        if std::env::var_os("PM_HALIDE_WORKER_LOG").is_some() {
+            eprintln!("[pm-engine] worker failed pid={} exit={:?}",self.child.id(),self.child.try_wait());
+        }
         let action = self.lifecycle.record_failure();
         if action == FailureAction::RestartAndReplay {
             if let Err(error) = self.restart_and_replay_before(deadline) {
@@ -1109,6 +1172,7 @@ impl HalideClient {
             request_id,
             snapshot,
             region.extent,
+            if parameters.is_some_and(|p|p.get(pm_render_contract::render_parameter_index::EXPORT_HDR)==1.0) {ElementType::F32} else {ElementType::U8},
             packet,
         )
     }
@@ -1239,6 +1303,7 @@ fn validate_frame_response(
     request_id: u64,
     snapshot: RevisionSnapshot,
     extent: RenderExtent,
+    element_type:ElementType,
     mut packet: Packet,
 ) -> AttemptResult<ReadOnlyMapping> {
     if packet.request_id != request_id {
@@ -1253,6 +1318,7 @@ fn validate_frame_response(
             descriptor,
         } => {
             if returned != snapshot
+                || descriptor.element_type!=element_type
                 || descriptor.width != extent.width
                 || descriptor.height != extent.height
             {
@@ -1543,6 +1609,7 @@ mod tests {
             7,
             snapshot(2),
             RenderExtent::preview(1, 1).unwrap(),
+            ElementType::U8,
             packet,
         )
         .map_err(AttemptError::into_error)
@@ -1570,6 +1637,7 @@ mod tests {
             8,
             snapshot(3),
             RenderExtent::preview(1, 1).unwrap(),
+            ElementType::U8,
             stale_packet,
         )
         .is_err());

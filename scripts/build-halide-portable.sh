@@ -54,9 +54,11 @@ cmake --build "$build_dir" --target pm_u1_artifacts -j "${PM_HALIDE_BUILD_JOBS:-
 ctest --test-dir "$build_dir" --output-on-failure
 
 objects=(
+  pm_denoise_prepare.o pm_denoise_gain.o pm_denoise_finish.o pm_denoise_accumulate.o pm_denoise_develop.o pm_denoise_blend.o
+  pm_custom_mask_raster.o pm_custom_mask_overlay.o
   pm_u1_candidate.o pm_u3_source_build.o pm_u3_source_mip.o
   pm_u6_detail_guide.o pm_u6_inpaint_lookup.o pm_u3_source_analysis.o
-  pm_remove_patch.o pm_remove_scores.o
+  pm_remove_patch.o pm_remove_scores.o pm_remove_preview.o pm_remove_eye.o pm_remove_dust.o pm_remove_visualize.o
   pm_u8_tone_statistics.o pm_u8_source_rgb_statistics.o
   pm_u3_source_preview.o pm_u3_source_preview_affine.o pm_u3_ai_prepare.o
   pm_u3_ai_prepare_affine.o pm_u3_ai_finite_copy.o pm_u3_lama_mask_prepare.o
@@ -64,7 +66,7 @@ objects=(
   pm_u3_skin_morphology.o pm_u3_stroke_raster.o pm_u3_lama_compose.o
   pm_u3_lama_restore_compose.o pm_u3_semantic_mask.o pm_u4_warp_build.o
   pm_u4_byte_sidecar_cache.o pm_u4_float_sidecar_cache.o pm_u4_mask_cache.o
-  pm_u4_render_geometry.o pm_u5_render_preview.o pm_u5_render_export.o
+  pm_u4_render_geometry.o pm_u5_render_preview.o pm_u5_render_export.o pm_u5_render_hdr.o
 )
 for object in "${objects[@]}"; do
   [[ -f "$build_dir/$object" ]] || { printf 'missing AOT object: %s\n' "$object" >&2; exit 3; }

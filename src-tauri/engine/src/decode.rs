@@ -234,6 +234,19 @@ fn decode_raw(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
     })
 }
 
+/// Recover the exact existing decoder's oriented black-border crop for a Bayer
+/// denoise job. No alternate RGB development or inferred centered crop is used.
+pub fn acquire_bayer_for_source(path:&Path,source_width:u32,source_height:u32)->Result<(crate::raw::BayerRaw,[u32;4])> {
+    let sensor=crate::raw::acquire_bayer(path)?;
+    let developed=crate::raw::develop(path)?;
+    let expected=if sensor.orientation&4!=0 {(sensor.height,sensor.width)} else {(sensor.width,sensor.height)};
+    anyhow::ensure!((developed.width,developed.height)==expected,"LibRaw developed extent differs from the Bayer orientation");
+    let (x0,y0,x1,y1)=crop_bounds(&developed.rgb16,developed.width as usize,developed.height as usize);
+    let crop=[x0 as u32,y0 as u32,(x1-x0) as u32,(y1-y0) as u32];
+    anyhow::ensure!((crop[2],crop[3])==(source_width,source_height),"Bayer source crop differs from the loaded photograph");
+    Ok((sensor,crop))
+}
+
 /// Find content bounds, cropping rows/cols that are entirely near-black
 /// (LibRaw rotation can leave masked-sensor bars inside the frame).
 fn crop_bounds(rgb: &[u16], w: usize, h: usize) -> (usize, usize, usize, usize) {

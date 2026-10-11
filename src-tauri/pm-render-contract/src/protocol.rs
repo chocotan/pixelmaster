@@ -22,6 +22,15 @@ pub const MAX_PROTOCOL_PAYLOAD: usize = 64 * 1024;
 pub const MAX_PROTOCOL_FDS: usize = 4;
 const MAX_PACKET: usize = HEADER_LEN + MAX_PROTOCOL_PAYLOAD;
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EyeRepair {
+    pub radius_y: f32,
+    pub pupil_size: f32,
+    pub darken: f32,
+    pub catchlight: Option<[f32; 2]>,
+}
+
 /// Repair geometry is in full-source pixel-center coordinates. Automatic Remove
 /// must resolve and persist its offset before requesting a patch.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -32,18 +41,20 @@ pub struct RemoveOperation {
     pub inpaint_revision: u64,
     pub rect: [u32; 4],
     pub points: Vec<[f32; 2]>,
-    /// 0 = Remove (resolved auto-heal), 1 = Heal, 2 = Clone.
+    /// 0 = Remove (resolved auto-heal), 1 = Heal, 2 = Clone, 3 = Red Eye, 4 = Pet Eye.
     pub mode: u8,
     pub radius: f32,
     pub feather: f32,
     pub opacity: f32,
     pub offset: [f32; 2],
+    #[serde(default)]
+    pub eye: Option<EyeRepair>,
 }
 
 impl RemoveOperation {
     pub fn validate(&self) -> ProtocolResult<()> {
         let [x,y,w,h] = self.rect;
-        if self.source_id == 0 || self.source_revision == 0 || self.mode > 2
+        if self.source_id == 0 || self.source_revision == 0 || self.mode > 4
             || w == 0 || h == 0 || w > 1024 || h > 1024
             || x.checked_add(w).is_none() || y.checked_add(h).is_none()
             || self.points.is_empty() || self.points.len() > 1024
@@ -53,6 +64,19 @@ impl RemoveOperation {
             || !(0.0..=1.0).contains(&self.feather) || !(0.0..=1.0).contains(&self.opacity)
         {
             return Err(ProtocolError::InvalidPacket("invalid bounded Remove operation".into()));
+        }
+        if (self.mode >= 3) != self.eye.is_some() {
+            return Err(ProtocolError::InvalidPacket("eye parameters do not match Remove mode".into()));
+        }
+        if let Some(eye) = &self.eye {
+            if self.points.len() != 1 || !eye.radius_y.is_finite()
+                || !(1.0..=64.0).contains(&eye.radius_y)
+                || !eye.pupil_size.is_finite() || !(0.0..=1.0).contains(&eye.pupil_size)
+                || !eye.darken.is_finite() || !(0.0..=1.0).contains(&eye.darken)
+                || eye.catchlight.is_some_and(|p| p.iter().any(|v| !v.is_finite() || v.abs() > 1.0))
+            {
+                return Err(ProtocolError::InvalidPacket("invalid bounded eye parameters".into()));
+            }
         }
         Ok(())
     }
@@ -70,7 +94,41 @@ impl RemoveOperation {
     }
 }
 
-pub const RENDER_SCHEMA_REVISION: u64 = 15;
+pub const RENDER_SCHEMA_REVISION: u64 = 16;
+
+/// Read-only Remove diagnostics. Dust returns candidate metadata; visualization
+/// consumes a sealed, encoded preview after tone/color and returns display RGBA.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoveDiagnostic {
+    pub source_id: u64,
+    pub source_revision: u64,
+    pub inpaint_revision: u64,
+    pub width: u32,
+    pub height: u32,
+    pub sensitivity: u8,
+    pub visualize: bool,
+}
+impl RemoveDiagnostic {
+    pub fn validate(&self) -> ProtocolResult<()> {
+        let max_edge = if self.visualize { 2048 } else { 1024 };
+        if self.source_id == 0 || self.source_revision == 0 || self.sensitivity > 100
+            || self.width == 0 || self.height == 0 || self.width > max_edge || self.height > max_edge {
+            return Err(ProtocolError::InvalidPacket("invalid bounded Remove diagnostic".into()));
+        }
+        Ok(())
+    }
+    fn validate_mapping(&self, descriptor: &MappingDescriptor) -> ProtocolResult<()> {
+        self.validate()?;
+        descriptor.validate()?;
+        if descriptor.role != MappingRole::Frame || descriptor.source_id != self.source_id
+            || descriptor.element_type!=crate::ElementType::U8
+            || descriptor.width != self.width || descriptor.height != self.height {
+            return Err(ProtocolError::InvalidPacket("Remove diagnostic mapping mismatch".into()));
+        }
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod remove_tests {
@@ -79,7 +137,7 @@ mod remove_tests {
     fn operation() -> RemoveOperation {
         RemoveOperation { source_id: 1, source_revision: 2, inpaint_revision: 0,
             rect: [0,0,16,16], points: vec![[8.5,8.5]], mode: 2,
-            radius: 4.0, feather: 0.5, opacity: 1.0, offset: [4.0,0.0] }
+            radius: 4.0, feather: 0.5, opacity: 1.0, offset: [4.0,0.0], eye: None }
     }
 
     #[test]
@@ -115,8 +173,28 @@ mod remove_tests {
         assert_eq!(patch.expected_fds(),1);
         assert!(Message::RemoveScoresReady { operation, scores: vec![1.0;47] }.validate().is_err());
     }
+
+    #[test]
+    fn remove_diagnostics_validate_kind_dimensions_identity_and_sealed_input() {
+        let operation=RemoveDiagnostic { source_id:1,source_revision:2,inpaint_revision:0,
+            width:128,height:96,sensitivity:80,visualize:false };
+        let descriptor=MappingDescriptor::tight(MappingRole::Frame,crate::ElementType::U8,128,96,4,1,3).unwrap();
+        let dust=Message::RemoveDiagnostics { operation:operation.clone(),input:None };
+        dust.validate().unwrap();
+        assert_eq!(dust.expected_fds(),0);
+        let vis=Message::RemoveDiagnostics { operation:RemoveDiagnostic { visualize:true,..operation.clone() },input:Some(descriptor) };
+        vis.validate().unwrap();
+        assert_eq!(vis.expected_fds(),1);
+        assert_eq!(deserialize_message(&serde_json::to_vec(&vis).unwrap()).unwrap(),vis);
+        assert!(Message::RemoveDiagnostics { operation:operation.clone(),input:Some(descriptor) }.validate().is_err());
+        assert!(Message::RemoveDiagnostics { operation:RemoveDiagnostic { visualize:true,..operation.clone() },input:None }.validate().is_err());
+        assert!(RemoveDiagnostic { width:1025,..operation.clone() }.validate().is_err());
+        assert!(RemoveDiagnostic { sensitivity:101,..operation.clone() }.validate().is_err());
+        assert!(RemoveDiagnostic { source_revision:0,..operation.clone() }.validate().is_err());
+        assert!(Message::RemoveDiagnosticsReady { operation:RemoveDiagnostic { source_id:2,..operation },descriptor }.validate().is_err());
+    }
 }
-pub const AOT_PIPELINE_REVISION: u64 = 27;
+pub const AOT_PIPELINE_REVISION: u64 = 28;
 pub const RENDER_PARAMETER_FLOATS: usize = 1792;
 
 pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
@@ -128,6 +206,10 @@ pub const LOCAL_CURVE_FLOATS: usize = LOCAL_ADJUSTMENT_RECORDS * LOCAL_CURVE_SAM
 pub const LOCAL_HSL_FLOATS: usize = LOCAL_ADJUSTMENT_RECORDS * 24;
 
 pub mod render_parameter_index {
+    pub const HDR_ENABLED:usize=1733;
+    pub const HDR_MAX_EV:usize=1734;
+    pub const SDR_RENDITION_BASE:usize=1735;
+    pub const EXPORT_HDR:usize=1741;
     pub const EXPOSURE: usize = 0;
     pub const CONTRAST: usize = 1;
     pub const HIGHLIGHTS: usize = 2;
@@ -220,6 +302,9 @@ pub mod render_parameter_index {
     pub const EDIT_VIGNETTE_ROUNDNESS:usize=1717;
     pub const EDIT_VIGNETTE_HIGHLIGHTS:usize=1718;
     pub const EDIT_GRAIN_ROUGHNESS:usize=1719;
+    pub const PARAMETRIC_REGIONS:usize=1720;
+    pub const PARAMETRIC_SPLITS:usize=1724;
+    pub const NOISE_DETAIL_BASE:usize=1727;
     pub const CROP_ACTIVE:usize=1770;
     pub const CROP_AFFINE:usize=1771;
 }
@@ -248,6 +333,13 @@ impl Default for RenderParameterBlock {
         block.set(index::EDIT_GRADING_BLENDING,0.5);
         block.set(index::EDIT_VIGNETTE_FEATHER,0.5);
         block.set(index::EDIT_GRAIN_ROUGHNESS,0.5);
+        block.set(index::PARAMETRIC_SPLITS,0.25);
+        block.set(index::PARAMETRIC_SPLITS+1,0.5);
+        block.set(index::PARAMETRIC_SPLITS+2,0.75);
+        block.set(index::NOISE_DETAIL_BASE,50.0);
+        block.set(index::NOISE_DETAIL_BASE+2,50.0);
+        block.set(index::NOISE_DETAIL_BASE+3,50.0);
+        block.set(index::HDR_MAX_EV,3.0);
         for channel in 0..3 {
             let base = index::RGB_LEVELS_BASE + channel * 5;
             block.set(base + 1, 1.0);
@@ -301,6 +393,13 @@ impl RenderParameterBlock {
             return Err(ProtocolError::InvalidPacket(
                 "render parameter block contains a non-finite value".into(),
             ));
+        }
+        use render_parameter_index as index;
+        if ![0.0,1.0].contains(&self.get(index::HDR_ENABLED)) || ![0.0,1.0].contains(&self.get(index::EXPORT_HDR))
+            || !(0.0..=5.0).contains(&self.get(index::HDR_MAX_EV))
+            || (index::SDR_RENDITION_BASE..index::EXPORT_HDR).any(|i|!(-100.0..=100.0).contains(&self.get(i)))
+            || (self.get(index::EXPORT_HDR)==1.0 && self.get(index::HDR_ENABLED)!=1.0) {
+            return Err(ProtocolError::InvalidPacket("invalid HDR rendition parameters".into()));
         }
         Ok(())
     }
@@ -787,6 +886,8 @@ impl SourceRgbStatistics {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum Message {
+    RasterizeCustomMask { request:crate::CustomMaskRequest },
+    CustomMaskReady { request:crate::CustomMaskRequest,bank:MappingDescriptor,overlay:Option<MappingDescriptor> },
     HealthCheck,
     Health {
         state: WireWorkerState,
@@ -797,6 +898,8 @@ pub enum Message {
     RemovePatchReady { operation: RemoveOperation, descriptor: MappingDescriptor },
     RemoveScores { operation: RemoveOperation },
     RemoveScoresReady { operation: RemoveOperation, scores: Vec<f32> },
+    RemoveDiagnostics { operation: RemoveDiagnostic, input: Option<MappingDescriptor> },
+    RemoveDiagnosticsReady { operation: RemoveDiagnostic, descriptor: MappingDescriptor },
     CacheStats {
         source_builds: u64,
         source_analysis_builds: u64,
@@ -814,6 +917,7 @@ pub enum Message {
     LoadTensorBundle {
         descriptor: TensorBundleDescriptor,
     },
+    LoadBayer {descriptor:MappingDescriptor,metadata:crate::BayerMetadata,expected_source_revision:u64},
     PrepareAiInput {
         transaction: AiTransaction,
     },
@@ -887,7 +991,9 @@ pub enum Message {
 impl Message {
     pub const fn expected_fds(&self) -> usize {
         match self {
+            Self::CustomMaskReady {overlay,..}=>if overlay.is_some() {2} else {1},
             Self::LoadSource { .. }
+            | Self::LoadBayer {..}
             | Self::LoadSidecar { .. }
             | Self::LoadTensorBundle { .. }
             | Self::AiInputPrepared { .. }
@@ -895,17 +1001,30 @@ impl Message {
             | Self::AiArtifact { .. }
             | Self::Frame { .. } => 1,
             Self::RemovePatchReady { .. } => 1,
+            Self::RemoveDiagnostics { input, .. } => if input.is_some() { 1 } else { 0 },
+            Self::RemoveDiagnosticsReady { .. } => 1,
             _ => 0,
         }
     }
 
     pub fn validate(&self) -> ProtocolResult<()> {
         match self {
+            Self::RasterizeCustomMask {request}=>request.validate()?,
+            Self::CustomMaskReady {request,bank,overlay}=>request.validate_outputs(*bank,*overlay)?,
+            Self::RemoveDiagnostics { operation, input } => {
+                operation.validate()?;
+                if operation.visualize != input.is_some() {
+                    return Err(ProtocolError::InvalidPacket("Remove diagnostic input kind mismatch".into()));
+                }
+                if let Some(descriptor) = input { operation.validate_mapping(descriptor)?; }
+            }
+            Self::RemoveDiagnosticsReady { operation, descriptor } => operation.validate_mapping(descriptor)?,
             Self::RemovePatch { operation } | Self::RemoveScores { operation } => operation.validate()?,
             Self::RemovePatchReady { operation, descriptor } => {
                 operation.validate()?;
                 descriptor.validate()?;
                 if descriptor.role != MappingRole::Frame || descriptor.source_id != operation.source_id
+                    || descriptor.element_type!=crate::ElementType::U8
                     || descriptor.width != operation.rect[2] || descriptor.height != operation.rect[3] {
                     return Err(ProtocolError::InvalidPacket("Remove patch descriptor mismatch".into()));
                 }
@@ -937,6 +1056,12 @@ impl Message {
             }
             Self::LoadTensorBundle { descriptor } => {
                 descriptor.validate()?;
+            }
+            Self::LoadBayer {descriptor,metadata,expected_source_revision}=>{
+                metadata.validate(*descriptor)?;
+                if *expected_source_revision==0 || descriptor.revision!=*expected_source_revision {
+                    return Err(ProtocolError::InvalidPacket("Bayer mapping must match expected source revision".into()));
+                }
             }
             Self::PrepareAiInput { transaction }
             | Self::CancelAiTransaction { transaction, .. }
@@ -1035,6 +1160,10 @@ impl Message {
             } => {
                 snapshot.validate()?;
                 parameters.validate()?;
+                if parameters.get(render_parameter_index::EXPORT_HDR)==1.0 &&
+                    (*purpose!=RenderPurpose::ExportTile || region.extent.width>1024 || region.extent.height>1024) {
+                    return Err(ProtocolError::InvalidPacket("HDR requires bounded export tiles <=1024".into()));
+                }
                 region
                     .validate()
                     .map_err(|error| ProtocolError::InvalidPacket(error.to_string()))?;
@@ -1340,7 +1469,7 @@ mod tests {
         assert!(matches!(
             parse_packet(&packet(3, payload, 0), 0),
             Err(ProtocolError::SchemaMismatch {
-                expected: 6,
+                expected: 7,
                 actual: 3
             })
         ));
@@ -1351,7 +1480,7 @@ mod tests {
         let payload = br#"{"type":"health-check"}"#;
         assert_eq!(payload.len(), 23);
         let mut golden = vec![
-            80, 77, 82, 50, 6, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            80, 77, 82, 50, 7, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
         golden.extend_from_slice(payload);
         assert_eq!(packet(CONTRACT_VERSION as u16, payload, 0), golden);

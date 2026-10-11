@@ -12,7 +12,7 @@ const SOURCE_BRIDGE: &str = include_str!("../../pm-halide-worker/halide/runtime/
 const HALIDE_PARAMS: &str = include_str!("../src/halide_params.rs");
 
 #[test]
-fn supported_beauty_controls_pack_without_reactivating_retired_slots() {
+fn supported_beauty_controls_pack_into_their_current_parameter_slots() {
     let params = AdjustParams {
         skin_smooth: 91.0,
         blemish: 82.0,
@@ -30,26 +30,26 @@ fn supported_beauty_controls_pack_without_reactivating_retired_slots() {
     let block = snapshot.render_parameters();
 
     assert_eq!(snapshot.schema_revision, HALIDE_PARAMETER_SCHEMA_REVISION);
-    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 12);
-    assert_eq!(RENDER_SCHEMA_REVISION, 13);
-    assert_eq!(AOT_PIPELINE_REVISION, 24);
+    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 15);
+    assert_eq!(RENDER_SCHEMA_REVISION, 16);
+    assert_eq!(AOT_PIPELINE_REVISION, 28);
     assert_eq!(block.as_flat_vec().len(), RENDER_PARAMETER_FLOATS);
     assert_eq!(block.get(indices::SKIN_SMOOTH), 91.0);
     assert_eq!(block.get(indices::BLEMISH), 82.0);
     assert_eq!(block.get(indices::SKIN_GLOW), 46.0);
-    for index in [
-        indices::DEOIL,
-        indices::SKIN_TEXTURE,
-        indices::SKIN_WHITEN,
-        indices::SKIN_RUDDY,
-        indices::FACE_BRIGHT,
-        indices::FACE_SKIN_UNIFORM,
+    for (index,value) in [
+        (indices::DEOIL,64.0),
+        (indices::SKIN_TEXTURE,-55.0),
+        (indices::SKIN_WHITEN,37.0),
+        (indices::SKIN_RUDDY,28.0),
+        (indices::FACE_BRIGHT,19.0),
+        (indices::FACE_SKIN_UNIFORM,10.0),
     ] {
-        assert_eq!(block.get(index), 0.0);
+        assert_eq!(block.get(index), value);
     }
-    assert_eq!(block.get(indices::KEEP_TEXTURE), 50.0);
+    assert_eq!(block.get(indices::KEEP_TEXTURE), 73.0);
     assert!(!HALIDE_PARAMS.contains("params.active_face"));
-    assert!(!HALIDE_PARAMS.contains("params.body_skin_uniform"));
+    assert_eq!(block.get(indices::BODY_SKIN_UNIFORM),0.0);
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn blemish_graph_is_selective_mask_confined_and_fused() {
     assert!(PORTRAIT_GRAPH.contains("blemish_mix"));
     assert!(PORTRAIT_GRAPH.contains("isolated_difference"));
     assert!(PORTRAIT_GRAPH.contains("difference - 0.025f"));
-    assert!(PORTRAIT_GRAPH.contains("neutral_gray_delta"));
+    assert!(PORTRAIT_GRAPH.contains("source_reference - source"));
     assert!(PORTRAIT_GRAPH.contains("watery_mix"));
     assert!(PORTRAIT_GRAPH.contains("watery_glow"));
 
@@ -101,12 +101,12 @@ fn blemish_graph_is_selective_mask_confined_and_fused() {
     assert!(TONE_GENERATOR.contains("face_mask_sample(0)"));
     assert!(TONE_GENERATOR.contains("face_mask_sample(1)"));
     assert!(TONE_GENERATOR.contains("repair_coverage(x, y)"));
-    assert!(TONE_GENERATOR.contains("clamp(p(kBlemish) / 100.0f"));
+    assert!(TONE_GENERATOR.contains("clamp(p(kBlemish)/100.0f"));
     assert!(TONE_GENERATOR.contains("blemish_difference(x, y), 0.0f"));
     assert!(TONE_GENERATOR.contains("portrait::adjusted_channel"));
     assert!(TONE_GENERATOR.contains("p(kSkinSmooth)"));
     assert!(TONE_GENERATOR.contains("p(kSkinGlow)"));
-    assert!(!TONE_GENERATOR.contains("p(kSkinWhiten)"));
+    assert!(TONE_GENERATOR.contains("strength(kSkinWhiten)"));
     assert!(SOURCE_BRIDGE.contains("cached_face_mask"));
     assert!(SOURCE_BRIDGE.contains("face_mask->raw_buffer()"));
     assert!(SOURCE_BRIDGE.contains("channels == 4"));

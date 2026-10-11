@@ -67,6 +67,283 @@ pub struct DevelopedRaw {
     pub as_shot_wb: Option<AsShotWb>,
 }
 
+/// Maximum bytes in either the full pitched sensor frame or the owned active frame.
+/// LibRaw's unpack allocation limit is also set to 512 MiB (including its padding).
+pub const MAX_BAYER_RAW_BYTES: usize = 512 * 1024 * 1024;
+
+/// Owned, unprocessed integer Bayer samples and the calibration saved by LibRaw
+/// at unpack time. Coordinates and CFA are unrotated; no black subtraction, WB,
+/// normalization, demosaic, or RGB conversion has been performed by Rust.
+#[derive(Debug)]
+pub struct BayerRaw {
+    /// Tight row-major active window, exactly `width * height` native-endian U16s.
+    pub samples: Vec<u16>,
+    pub width: u32,
+    pub height: u32,
+    pub raw_width: u32,
+    pub raw_height: u32,
+    /// Active window's origin in the original sensor frame.
+    pub left_margin: u32,
+    pub top_margin: u32,
+    /// Original sensor row stride in bytes; owned samples have stride `width * 2`.
+    pub raw_pitch: u32,
+    pub filters: u32,
+    pub colors: u8,
+    /// LibRaw channel descriptions, e.g. ASCII `RGBG`; channel 3 may be unused.
+    pub cdesc: [u8; 4],
+    /// LibRaw channel indices at active-window [y % 2][x % 2]. Filters already
+    /// describe the active origin: do NOT shift these by the sensor margins again.
+    pub cfa_channels: [[u8; 2]; 2],
+    /// Active-window parity [x, y] in model plane order R, G on R's row,
+    /// G on B's row, B. Halide uses these to pack RGGB regardless of sensor CFA.
+    pub rggb_offsets: [[u8; 2]; 4],
+    /// Common black plus channel offsets plus the repeating pattern is the
+    /// effective black. These are copied separately, without LibRaw adjust_bl().
+    pub black: u32,
+    pub channel_black: [u32; 4],
+    pub black_pattern_width: u32,
+    pub black_pattern_height: u32,
+    /// Row-major cblack[6..], repeating from the ACTIVE origin (not sensor origin).
+    /// Empty iff both pattern dimensions are zero.
+    pub black_pattern: Vec<u32>,
+    /// LibRaw color.maximum before black subtraction or adjust_maximum().
+    pub white_level: u32,
+    /// Unscaled LibRaw pre_mul in cdesc channel order. With three colors, a zero
+    /// slot 3 means use slot 1 for the second green (LibRaw scale_colors convention).
+    pub daylight_wb: [f32; 4],
+    /// Unscaled cam_mul; zero denotes missing camera WB, not a usable multiplier.
+    pub camera_wb: [f32; 4],
+    /// Unmodified LibRaw camera-to-linear-sRGB matrix, indexed [RGB][camera channel].
+    pub rgb_cam: [[f32; 4]; 3],
+    /// LibRaw flip bit mask: 1 = horizontal, 2 = vertical, 4 = transpose.
+    pub orientation: i32,
+    pub make: String,
+    pub model: String,
+}
+
+struct RawHandle(*mut ffi::libraw_data_t);
+
+impl Drop for RawHandle {
+    fn drop(&mut self) {
+        unsafe { ffi::libraw_close(self.0) }
+        #[cfg(test)]
+        tests::RAW_CLOSE_COUNT.with(|count| count.set(count.get() + 1));
+    }
+}
+
+fn bayer_cfa(idata: &ffi::libraw_iparams_t) -> Result<([[u8; 2]; 2], [[u8; 2]; 4])> {
+    if idata.raw_count == 0 {
+        bail!("unsupported non-RAW image: no sensor frame");
+    }
+    if idata.filters == 9 {
+        bail!("unsupported XTrans CFA: integer 2x2 Bayer required");
+    }
+    if idata.is_foveon != 0 || idata.filters < 1000 || idata.colors != 3 {
+        bail!("unsupported non-Bayer RAW: filters={} colors={}", idata.filters, idata.colors);
+    }
+    let channel = |y: usize, x: usize| {
+        ((idata.filters >> ((((y & 7) << 1) | (x & 1)) << 1)) & 3) as u8
+    };
+    let cfa = [[channel(0, 0), channel(0, 1)], [channel(1, 0), channel(1, 1)]];
+    for y in 0..8 {
+        for x in 0..2 {
+            if channel(y, x) != cfa[y % 2][x] {
+                bail!("unsupported CFA: filters do not repeat every 2x2");
+            }
+        }
+    }
+    let mut red = None;
+    let mut blue = None;
+    let mut greens = 0;
+    for (y, row) in cfa.iter().enumerate() {
+        for (x, &c) in row.iter().enumerate() {
+            match (c, idata.cdesc[c as usize] as u8) {
+                (0, b'R') if red.is_none() => red = Some([x as u8, y as u8]),
+                (2, b'B') if blue.is_none() => blue = Some([x as u8, y as u8]),
+                (1 | 3, b'G') => greens += 1,
+                _ => bail!("unsupported Bayer channel mapping: RGB with two greens required"),
+            }
+        }
+    }
+    let (Some(r), Some(b)) = (red, blue) else {
+        bail!("unsupported Bayer CFA: missing red or blue");
+    };
+    if greens != 2 || r[0] == b[0] || r[1] == b[1] {
+        bail!("unsupported Bayer CFA: red and blue must be diagonally opposite");
+    }
+    Ok((cfa, [r, [1 - r[0], r[1]], [1 - b[0], b[1]], b]))
+}
+
+fn bayer_layout(sizes: &ffi::libraw_image_sizes_t) -> Result<(usize, usize)> {
+    let (rw, rh, w, h, left, top, pitch) = (
+        sizes.raw_width as usize, sizes.raw_height as usize,
+        sizes.width as usize, sizes.height as usize,
+        sizes.left_margin as usize, sizes.top_margin as usize,
+        sizes.raw_pitch as usize,
+    );
+    if rw == 0 || rh == 0 || w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
+        bail!("invalid Bayer dimensions: nonempty, even active width/height required");
+    }
+    if left.checked_add(w).filter(|&end| end <= rw).is_none()
+        || top.checked_add(h).filter(|&end| end <= rh).is_none()
+    {
+        bail!("invalid Bayer active window: exceeds original sensor bounds");
+    }
+    if pitch % 2 != 0 || pitch < rw * 2 {
+        bail!("invalid Bayer raw_pitch: aligned U16 sensor row stride required");
+    }
+    let full_bytes = pitch.checked_mul(rh).context("Bayer full buffer size overflow")?;
+    let active_samples = w.checked_mul(h).context("Bayer active buffer size overflow")?;
+    let active_bytes = active_samples.checked_mul(2).context("Bayer active byte size overflow")?;
+    if full_bytes > MAX_BAYER_RAW_BYTES || active_bytes > MAX_BAYER_RAW_BYTES
+        || full_bytes > isize::MAX as usize
+    {
+        bail!("Bayer buffer exceeds {MAX_BAYER_RAW_BYTES}-byte limit");
+    }
+    let end = (top + h - 1).checked_mul(pitch)
+        .and_then(|offset| offset.checked_add((left + w) * 2))
+        .context("Bayer active window offset overflow")?;
+    if end > full_bytes {
+        bail!("invalid Bayer active window byte range");
+    }
+    if !(0..=7).contains(&sizes.flip) {
+        bail!("unsupported Bayer orientation: {}", sizes.flip);
+    }
+    Ok((pitch / 2, active_samples))
+}
+
+/// Safety: `raw` must be a live, successfully unpacked LibRaw rawdata snapshot.
+/// LibRaw provides no allocation length; its raw_image/pitch/height contract is
+/// trusted after validation. No references or pointers escape this function.
+unsafe fn copy_unpacked_bayer(raw: &ffi::libraw_rawdata_t) -> Result<BayerRaw> {
+    if !raw.float_image.is_null() || !raw.float3_image.is_null() || !raw.float4_image.is_null() {
+        bail!("unsupported floating-point RAW: integer U16 Bayer required");
+    }
+    if !raw.color3_image.is_null() || !raw.color4_image.is_null() {
+        bail!("unsupported multi-plane RAW: single-plane Bayer required");
+    }
+    if raw.raw_image.is_null() || raw.raw_alloc.is_null() {
+        bail!("unsupported RAW: missing owned integer Bayer sensor buffer");
+    }
+    if raw.raw_image as usize % std::mem::align_of::<u16>() != 0 {
+        bail!("invalid Bayer raw_image alignment");
+    }
+    if raw.ioparams.fuji_width != 0 || !raw.ph1_cblack.is_null() || !raw.ph1_rblack.is_null() {
+        bail!("unsupported RAW: nonrectangular sensor or specialized black correction");
+    }
+    let (cfa_channels, rggb_offsets) = bayer_cfa(&raw.iparams)?;
+    let sizes = &raw.sizes;
+    let (stride, count) = bayer_layout(sizes)?;
+    let color = &raw.color;
+    let (pattern_h, pattern_w) = (color.cblack[4] as usize, color.cblack[5] as usize);
+    if (pattern_h == 0) != (pattern_w == 0) {
+        bail!("invalid Bayer cblack repeating pattern dimensions");
+    }
+    let pattern_len = pattern_h.checked_mul(pattern_w).context("Bayer cblack pattern size overflow")?;
+    if pattern_len > color.cblack.len() - 6 {
+        bail!("invalid Bayer cblack repeating pattern: exceeds metadata storage");
+    }
+    let pattern = &color.cblack[6..6 + pattern_len];
+    let pattern_max = pattern.iter().copied().max().unwrap_or(0);
+    if color.maximum == 0 || color.maximum > u16::MAX as u32 {
+        bail!("invalid Bayer white level: {}", color.maximum);
+    }
+    if color.pre_mul.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || color.cam_mul.iter().any(|v| !v.is_finite() || *v < 0.0)
+        || color.rgb_cam.iter().flatten().any(|v| !v.is_finite())
+        || color.rgb_cam.iter().any(|row| row.iter().all(|&v| v == 0.0))
+    {
+        bail!("invalid Bayer color metadata: finite WB and camera matrix required");
+    }
+    for &channel in cfa_channels.iter().flatten() {
+        let c = channel as usize;
+        // LibRaw's three-color scale_colors uses G1 when the G2 slot is zero.
+        let wb_channel = if c == 3 && color.pre_mul[3] == 0.0 { 1 } else { c };
+        if color.pre_mul[wb_channel] <= 0.0 {
+            bail!("invalid Bayer daylight WB for channel {c}");
+        }
+        if color.black.checked_add(color.cblack[c])
+            .and_then(|v| v.checked_add(pattern_max))
+            .filter(|&v| v < color.maximum).is_none()
+        {
+            bail!("invalid Bayer black/white levels for channel {c}");
+        }
+    }
+    let mut samples = Vec::new();
+    samples.try_reserve_exact(count).context("allocating owned Bayer active window")?;
+    for y in 0..sizes.height as usize {
+        let offset = (sizes.top_margin as usize + y) * stride + sizes.left_margin as usize;
+        samples.extend_from_slice(std::slice::from_raw_parts(raw.raw_image.add(offset), sizes.width as usize));
+    }
+    Ok(BayerRaw {
+        samples,
+        width: sizes.width as u32,
+        height: sizes.height as u32,
+        raw_width: sizes.raw_width as u32,
+        raw_height: sizes.raw_height as u32,
+        left_margin: sizes.left_margin as u32,
+        top_margin: sizes.top_margin as u32,
+        raw_pitch: sizes.raw_pitch,
+        filters: raw.iparams.filters,
+        colors: raw.iparams.colors as u8,
+        cdesc: std::array::from_fn(|c| raw.iparams.cdesc[c] as u8),
+        cfa_channels,
+        rggb_offsets,
+        black: color.black,
+        channel_black: std::array::from_fn(|c| color.cblack[c]),
+        black_pattern_width: color.cblack[5],
+        black_pattern_height: color.cblack[4],
+        black_pattern: pattern.to_vec(),
+        white_level: color.maximum,
+        daylight_wb: color.pre_mul,
+        camera_wb: color.cam_mul,
+        rgb_cam: color.rgb_cam,
+        orientation: sizes.flip,
+        make: c_str(&raw.iparams.make),
+        model: c_str(&raw.iparams.model),
+    })
+}
+
+/// Open and unpack a standard integer Bayer RAW, then copy its active sensor
+/// window and calibration BEFORE dcraw_process. Each call owns/closes its LibRaw
+/// instance, including error and unwind paths. Existing `develop` is independent.
+///
+/// Requires an even, rectangular RGB Bayer active area and valid daylight color
+/// metadata. XTrans, float, multi-plane, Fuji diagonal and specialized Phase One
+/// black correction are rejected. RawSpeed/DNG SDK routes are disabled; LibRaw
+/// alone unpacks the sensor. Halide must perform all later pixel processing.
+pub fn acquire_bayer(path: &Path) -> Result<BayerRaw> {
+    (|| {
+        let cpath = CString::new(path.as_os_str().as_encoded_bytes())?;
+        unsafe {
+            let ptr = ffi::libraw_init(0);
+            if ptr.is_null() {
+                bail!("libraw_init failed");
+            }
+            let handle = RawHandle(ptr);
+            (*handle.0).rawparams.max_raw_memory_mb = (MAX_BAYER_RAW_BYTES / (1024 * 1024)) as u32;
+            (*handle.0).rawparams.use_rawspeed = 0;
+            (*handle.0).rawparams.use_dngsdk = 0;
+            let ret = ffi::libraw_open_file(handle.0, cpath.as_ptr());
+            if ret != 0 {
+                bail!("libraw_open_file: {}", err_str(ret));
+            }
+            bayer_cfa(&(*handle.0).idata)?;
+            // raw_pitch can be unset until unpack allocates the integer plane.
+            let mut sizes = (*handle.0).sizes;
+            if sizes.raw_pitch == 0 {
+                sizes.raw_pitch = sizes.raw_width as u32 * 2;
+            }
+            bayer_layout(&sizes)?;
+            let ret = ffi::libraw_unpack(handle.0);
+            if ret != 0 {
+                bail!("libraw_unpack: {}", err_str(ret));
+            }
+            copy_unpacked_bayer(&(*handle.0).rawdata)
+        }
+    })().with_context(|| format!("LibRaw Bayer acquisition failed: {}", path.display()))
+}
+
 fn kelvin2xy(k_in: f32) -> [f32; 2] {
     let k = k_in.clamp(1667.0, 25000.0);
     let x = if k < 4000.0 {
@@ -358,6 +635,286 @@ pub fn develop(path: &Path) -> Result<DevelopedRaw> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static RAW_CLOSE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn closed_handles() -> usize {
+        RAW_CLOSE_COUNT.with(|count| count.get())
+    }
+
+    fn set_cfa(idata: &mut ffi::libraw_iparams_t, cfa: [[u8; 2]; 2]) {
+        idata.raw_count = 1;
+        idata.colors = 3;
+        for (c, &description) in b"RGBG".iter().enumerate() {
+            idata.cdesc[c] = description as std::ffi::c_char;
+        }
+        idata.filters = 0;
+        for y in 0..8 {
+            for x in 0..2 {
+                idata.filters |= (cfa[y % 2][x] as u32) << ((y * 2 + x) * 2);
+            }
+        }
+    }
+
+    fn synthetic_bayer(samples: &mut [u16; 32]) -> Box<ffi::libraw_rawdata_t> {
+        let mut raw = Box::new(ffi::libraw_rawdata_t::default());
+        raw.raw_image = samples.as_mut_ptr();
+        raw.raw_alloc = raw.raw_image.cast();
+        raw.sizes.raw_width = 6;
+        raw.sizes.raw_height = 4;
+        raw.sizes.width = 2;
+        raw.sizes.height = 2;
+        raw.sizes.left_margin = 1;
+        raw.sizes.top_margin = 1;
+        raw.sizes.raw_pitch = 16;
+        set_cfa(&mut raw.iparams, [[0, 1], [3, 2]]);
+        raw.color.black = 10;
+        raw.color.cblack[..10].copy_from_slice(&[1, 2, 3, 4, 2, 2, 5, 6, 7, 8]);
+        raw.color.maximum = 1023;
+        raw.color.pre_mul = [2.0, 1.0, 1.5, 0.0];
+        raw.color.rgb_cam = identity_rgb_cam();
+        raw
+    }
+
+    #[test]
+    fn bayer_copy_preserves_active_origin_padding_and_calibration() {
+        let mut samples = std::array::from_fn(|i| i as u16);
+        let raw = synthetic_bayer(&mut samples);
+        let owned = unsafe { copy_unpacked_bayer(&raw) }.unwrap();
+        assert_eq!(owned.samples, [9, 10, 17, 18]);
+        assert_eq!((owned.width, owned.height, owned.raw_pitch), (2, 2, 16));
+        assert_eq!(owned.cfa_channels, [[0, 1], [3, 2]]);
+        assert_eq!(owned.rggb_offsets, [[0, 0], [1, 0], [0, 1], [1, 1]]);
+        assert_eq!(owned.black, 10);
+        assert_eq!(owned.channel_black, [1, 2, 3, 4]);
+        assert_eq!(owned.black_pattern, [5, 6, 7, 8]);
+        assert_eq!((owned.black_pattern_width, owned.black_pattern_height), (2, 2));
+        assert_eq!(owned.white_level, 1023);
+        assert_eq!(owned.daylight_wb, [2.0, 1.0, 1.5, 0.0]);
+        assert_eq!(owned.camera_wb, [0.0; 4]);
+        samples.fill(0);
+        assert_eq!(owned.samples, [9, 10, 17, 18]);
+    }
+
+    #[test]
+    fn bayer_cfa_accepts_four_parities_and_rejects_unsupported_sensors() {
+        let mut idata = ffi::libraw_iparams_t::default();
+        for (cfa, r, b) in [
+            ([[0, 1], [3, 2]], [0, 0], [1, 1]),
+            ([[1, 0], [2, 3]], [1, 0], [0, 1]),
+            ([[3, 2], [0, 1]], [0, 1], [1, 0]),
+            ([[2, 3], [1, 0]], [1, 1], [0, 0]),
+            ([[0, 1], [1, 2]], [0, 0], [1, 1]),
+        ] {
+            set_cfa(&mut idata, cfa);
+            let (channels, offsets) = bayer_cfa(&idata).unwrap();
+            assert_eq!(channels, cfa);
+            assert_eq!(offsets, [r, [1 - r[0], r[1]], [1 - b[0], b[1]], b]);
+        }
+        for mutate in [
+            (|i: &mut ffi::libraw_iparams_t| i.raw_count = 0) as fn(&mut ffi::libraw_iparams_t),
+            |i| i.filters = 9,
+            |i| i.filters = 0,
+            |i| i.is_foveon = 1,
+            |i| i.colors = 4,
+            |i| i.cdesc[3] = b'X' as _,
+            |i| i.filters ^= 1 << 8,
+        ] {
+            set_cfa(&mut idata, [[0, 1], [3, 2]]);
+            idata.is_foveon = 0;
+            mutate(&mut idata);
+            assert!(bayer_cfa(&idata).is_err());
+        }
+        for cfa in [[[0, 0], [1, 2]], [[0, 2], [1, 3]], [[1, 1], [1, 2]]] {
+            set_cfa(&mut idata, cfa);
+            assert!(bayer_cfa(&idata).is_err());
+        }
+    }
+
+    #[test]
+    fn bayer_layout_checks_dimensions_pitch_bounds_orientation_and_limit() {
+        let valid = ffi::libraw_image_sizes_t {
+            raw_width: 6, raw_height: 4, width: 2, height: 2,
+            left_margin: 1, top_margin: 1, raw_pitch: 16,
+            ..Default::default()
+        };
+        assert_eq!(bayer_layout(&valid).unwrap(), (8, 4));
+        for mutate in [
+            (|s: &mut ffi::libraw_image_sizes_t| s.width = 0) as fn(&mut ffi::libraw_image_sizes_t),
+            |s| s.height = 0,
+            |s| s.raw_width = 0,
+            |s| s.raw_height = 0,
+            |s| s.width = 3,
+            |s| s.height = 3,
+            |s| s.left_margin = 5,
+            |s| s.top_margin = 3,
+            |s| s.raw_pitch = 11,
+            |s| s.raw_pitch = 10,
+            |s| s.flip = -1,
+            |s| s.flip = 8,
+            |s| s.raw_pitch = u32::MAX - 1,
+            |s| { s.raw_width = u16::MAX; s.raw_height = u16::MAX;
+                s.width = u16::MAX - 1; s.height = u16::MAX - 1;
+                s.left_margin = 0; s.top_margin = 0; s.raw_pitch = u16::MAX as u32 * 2; },
+        ] {
+            let mut sizes = valid;
+            mutate(&mut sizes);
+            assert!(bayer_layout(&sizes).is_err(), "accepted invalid sizes: {sizes:?}");
+        }
+        let mut at_limit = valid;
+        at_limit.raw_pitch = (MAX_BAYER_RAW_BYTES / valid.raw_height as usize) as u32;
+        assert!(bayer_layout(&at_limit).is_ok());
+        at_limit.raw_pitch += 2;
+        assert!(bayer_layout(&at_limit).is_err());
+    }
+
+    #[test]
+    fn bayer_copy_rejects_invalid_planes_and_metadata_before_reading_samples() {
+        for (mutate, expected) in [
+            ((|r: &mut ffi::libraw_rawdata_t| r.raw_image = std::ptr::null_mut()) as fn(&mut ffi::libraw_rawdata_t), "missing owned"),
+            (|r| r.raw_alloc = std::ptr::null_mut(), "missing owned"),
+            (|r| r.raw_image = std::ptr::dangling_mut::<u8>().cast(), "alignment"),
+            (|r| r.float_image = std::ptr::dangling_mut(), "floating-point"),
+            (|r| r.float3_image = std::ptr::dangling_mut(), "floating-point"),
+            (|r| r.float4_image = std::ptr::dangling_mut(), "floating-point"),
+            (|r| r.color3_image = std::ptr::dangling_mut(), "multi-plane"),
+            (|r| r.color4_image = std::ptr::dangling_mut(), "multi-plane"),
+            (|r| r.ioparams.fuji_width = 1, "nonrectangular"),
+            (|r| r.ph1_cblack = std::ptr::dangling_mut(), "specialized"),
+            (|r| r.ph1_rblack = std::ptr::dangling_mut(), "specialized"),
+            (|r| r.color.cblack[4] = 0, "pattern dimensions"),
+            (|r| r.color.cblack[4] = u32::MAX, "pattern"),
+            (|r| r.color.cblack[5] = u32::MAX, "pattern"),
+            (|r| r.color.maximum = 0, "white level"),
+            (|r| r.color.maximum = 65536, "white level"),
+            (|r| r.color.black = u32::MAX, "black/white"),
+            (|r| r.color.cblack[3] = 1005, "black/white"),
+            (|r| r.color.cblack[6] = u32::MAX, "black/white"),
+            (|r| r.color.pre_mul[0] = 0.0, "daylight WB"),
+            (|r| r.color.pre_mul[1] = 0.0, "daylight WB"),
+            (|r| r.color.pre_mul[3] = -1.0, "color metadata"),
+            (|r| r.color.pre_mul[3] = f32::NAN, "color metadata"),
+            (|r| r.color.cam_mul[0] = f32::INFINITY, "color metadata"),
+            (|r| r.color.cam_mul[2] = -1.0, "color metadata"),
+            (|r| r.color.rgb_cam[0][0] = f32::NAN, "color metadata"),
+            (|r| r.color.rgb_cam[1] = [0.0; 4], "color metadata"),
+        ] {
+            let mut samples = [0u16; 32];
+            let mut raw = synthetic_bayer(&mut samples);
+            mutate(&mut raw);
+            let err = unsafe { copy_unpacked_bayer(&raw) }.unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}, expected {expected}");
+        }
+    }
+
+    #[test]
+    fn bayer_handle_closes_on_errors_and_unwind() {
+        let missing = Path::new(env!("CARGO_MANIFEST_DIR")).join("missing-bayer-fixture.arw");
+        assert!(!missing.exists());
+        let before = closed_handles();
+        let err = acquire_bayer(&missing).unwrap_err();
+        assert!(format!("{err:#}").contains("libraw_open_file"));
+        assert_eq!(closed_handles(), before + 1);
+        assert!(acquire_bayer(Path::new("nul\0path")).is_err());
+        assert_eq!(closed_handles(), before + 1, "invalid CString creates no handle");
+        let unpack_error = (|| -> Result<()> {
+            unsafe {
+                let ptr = ffi::libraw_init(0);
+                assert!(!ptr.is_null());
+                let _handle = RawHandle(ptr);
+                let ret = ffi::libraw_unpack(ptr);
+                assert_ne!(ret, 0);
+                bail!("libraw_unpack: {}", err_str(ret));
+            }
+        })();
+        assert!(unpack_error.is_err());
+        assert_eq!(closed_handles(), before + 2);
+        let unwind = std::panic::catch_unwind(|| unsafe {
+            let ptr = ffi::libraw_init(0);
+            assert!(!ptr.is_null());
+            let _handle = RawHandle(ptr);
+            panic!("exercise Bayer handle unwind");
+        });
+        assert!(unwind.is_err());
+        assert_eq!(closed_handles(), before + 3);
+    }
+
+    fn bayer_fixture() -> Option<std::path::PathBuf> {
+        let Some(path) = std::env::var_os("PM_BAYER_RAW_FIXTURE") else {
+            eprintln!("SKIP real Bayer fixture: set PM_BAYER_RAW_FIXTURE to a Sony ARW");
+            return None;
+        };
+        let path = std::path::PathBuf::from(path);
+        assert!(path.is_file(), "PM_BAYER_RAW_FIXTURE does not exist: {}", path.display());
+        Some(path)
+    }
+
+    #[test]
+    fn bayer_fixture_matches_independent_libraw_unpack() {
+        let Some(path) = bayer_fixture() else { return; };
+        unsafe {
+            let ptr = ffi::libraw_init(0);
+            assert!(!ptr.is_null());
+            let direct = RawHandle(ptr);
+            (*ptr).rawparams.use_rawspeed = 0;
+            (*ptr).rawparams.use_dngsdk = 0;
+            let cpath = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(ffi::libraw_open_file(ptr, cpath.as_ptr()), 0);
+            assert_eq!(ffi::libraw_unpack(ptr), 0);
+            let raw = &(*ptr).rawdata;
+            let s = &raw.sizes;
+            eprintln!("fixture {} {}: active {}x{}, sensor {}x{}, margins {},{}, pitch {}, filters {:#x}, black {}, cblack {:?}, maximum {}, pre_mul {:?}, cam_mul {:?}, flip {}",
+                c_str(&raw.iparams.make), c_str(&raw.iparams.model), s.width, s.height,
+                s.raw_width, s.raw_height, s.left_margin, s.top_margin, s.raw_pitch,
+                raw.iparams.filters, raw.color.black, &raw.color.cblack[..6],
+                raw.color.maximum, raw.color.pre_mul, raw.color.cam_mul, s.flip);
+            let before = closed_handles();
+            let owned = acquire_bayer(&path).expect("acquire real integer Bayer fixture");
+            assert_eq!(closed_handles(), before + 1, "acquisition closes its handle before returning");
+            assert_eq!((owned.width, owned.height), (s.width as u32, s.height as u32));
+            assert_eq!((owned.raw_width, owned.raw_height), (s.raw_width as u32, s.raw_height as u32));
+            assert_eq!((owned.left_margin, owned.top_margin), (s.left_margin as u32, s.top_margin as u32));
+            assert_eq!(owned.raw_pitch, s.raw_pitch);
+            assert_eq!(owned.samples.len(), s.width as usize * s.height as usize);
+            for (y, row) in owned.samples.chunks_exact(s.width as usize).enumerate() {
+                let offset = (y + s.top_margin as usize) * (s.raw_pitch as usize / 2)
+                    + s.left_margin as usize;
+                let expected = std::slice::from_raw_parts(raw.raw_image.add(offset), s.width as usize);
+                assert_eq!(row, expected, "active row {y}");
+            }
+            assert_eq!(owned.filters, raw.iparams.filters);
+            assert_eq!(owned.colors, raw.iparams.colors as u8);
+            assert_eq!(owned.cdesc, std::array::from_fn(|c| raw.iparams.cdesc[c] as u8));
+            for y in 0..2 {
+                for x in 0..2 {
+                    assert_eq!(owned.cfa_channels[y][x] as i32, ffi::libraw_COLOR(ptr, y as i32, x as i32));
+                }
+            }
+            let [r, gr, gb, b] = owned.rggb_offsets;
+            assert_eq!(owned.cfa_channels[r[1] as usize][r[0] as usize], 0);
+            assert_eq!(owned.cfa_channels[b[1] as usize][b[0] as usize], 2);
+            assert_eq!(owned.cdesc[owned.cfa_channels[gr[1] as usize][gr[0] as usize] as usize], b'G');
+            assert_eq!(owned.cdesc[owned.cfa_channels[gb[1] as usize][gb[0] as usize] as usize], b'G');
+            assert_eq!((r[1], b[1]), (gr[1], gb[1]));
+            assert_eq!(owned.black, raw.color.black);
+            assert_eq!(owned.channel_black, raw.color.cblack[..4]);
+            assert_eq!((owned.black_pattern_height, owned.black_pattern_width), (raw.color.cblack[4], raw.color.cblack[5]));
+            let pattern_len = (raw.color.cblack[4] * raw.color.cblack[5]) as usize;
+            assert_eq!(owned.black_pattern, raw.color.cblack[6..6 + pattern_len]);
+            assert_eq!(owned.white_level, raw.color.maximum);
+            assert_eq!(owned.daylight_wb, raw.color.pre_mul);
+            assert_eq!(owned.camera_wb, raw.color.cam_mul);
+            assert_eq!(owned.rgb_cam, raw.color.rgb_cam);
+            assert_eq!(owned.orientation, s.flip);
+            assert_eq!(owned.make, c_str(&raw.iparams.make));
+            assert_eq!(owned.model, c_str(&raw.iparams.model));
+            let saved = owned.samples.clone();
+            drop(direct);
+            assert_eq!(owned.samples, saved, "owned pixels survive LibRaw close");
+        }
+    }
 
     fn identity_rgb_cam() -> [[f32; 4]; 3] {
         [

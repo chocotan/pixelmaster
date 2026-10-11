@@ -375,4 +375,26 @@ inline Halide::Expr lightcraft_grain_offset(Halide::Expr x,Halide::Expr y,Halide
     return grain*clamp(p(kGrainAmount)/100.0f,0.0f,1.0f)*0.13f*(0.35f+2.6f*lum*(1.0f-lum));
 }
 
+// LightCraft finish.rs::curve_luts, b70ae174 (MIT), Copyright (c) 2026
+// ArtCraft Team and the LightCraft contributors. Shared by product AOT and
+// contract tests so endpoint/monotonic checks exercise the production graph.
+template<typename ParameterReader>
+inline Halide::Func parametric_curve(const ParameterReader &p) {
+    using namespace Halide;
+    Var i{"parametric_index"};
+    Expr x=cast<float>(i)/1023.0f,delta=0.0f;
+    for (int region=0;region<4;++region) {
+        Expr a=region==0 ? Expr(0.0f) : p(1723+region);
+        Expr b=region==3 ? Expr(1.0f) : p(1724+region);
+        Expr t=clamp((x-(a+b)*0.5f)/max((b-a)*0.75f+0.05f,0.001f),-1.0f,1.0f);
+        delta+=p(1720+region)*0.0022f*(0.5f+0.5f*cos(t*3.141592653589793f));
+    }
+    Func raw{"parametric_raw"},monotone{"parametric_monotone"};
+    raw(i)=clamp(x+delta*4.0f*x*(1.0f-x),0.0f,1.0f);
+    monotone(i)=raw(i);
+    RDom scan(1,1023,"parametric_scan");
+    monotone(scan)=max(monotone(scan-1),raw(scan));
+    return monotone;
+}
+
 } // namespace pixelmaster::graph::composition

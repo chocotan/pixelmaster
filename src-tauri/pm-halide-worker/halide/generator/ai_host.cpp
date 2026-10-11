@@ -369,7 +369,11 @@ public:
         Expr predicted = clamp(finite_or_zero(prediction(px, py, min(c, 2), 0)), 0.0f, 255.0f);
         Expr composed = select(inside, lerp(source, predicted, alpha), source);
         patch(x, y, c) = select(c == 3,
-                                select(inside, cast<uint8_t>(alpha * 255.0f + 0.5f), cast<uint8_t>(0)),
+                                // RGB already includes feathering. Binary cumulative
+                                // coverage avoids applying that blend a second time
+                                // and keeps accepted repairs outside the new mask.
+                                select((inside && alpha > 0.0f) || ((packed >> 24) != 0),
+                                       cast<uint8_t>(255), cast<uint8_t>(0)),
                                 cast<uint8_t>(clamp(composed, 0.0f, 255.0f) + 0.5f));
         prediction.dim(2).set_bounds(0, 3);
         prediction.dim(3).set_bounds(0, 1);

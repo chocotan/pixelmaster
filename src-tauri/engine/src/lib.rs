@@ -167,6 +167,7 @@ pub mod decode;
 pub mod halide_client;
 pub mod halide_engine;
 pub mod halide_params;
+pub mod hdr;
 pub mod product_halide;
 pub mod profiles;
 pub mod point_color;
@@ -199,6 +200,14 @@ pub struct AdjustParams {
     /// Source-relative non-destructive crop/rotate transaction.
     pub crop: crop::CropSettings,
     pub exposure: f32,         // EV stops, -5..5
+    pub hdr_enabled:bool,
+    pub hdr_max_ev:f32,
+    pub sdr_brightness:f32,
+    pub sdr_contrast:f32,
+    pub sdr_highlights:f32,
+    pub sdr_shadows:f32,
+    pub sdr_whites:f32,
+    pub sdr_clarity:f32,
     pub contrast: f32,         // -100..100
     pub saturation: f32,       // -100..100
     pub vibrance: f32,         // -100..100 (protects saturated pixels)
@@ -311,13 +320,32 @@ pub struct AdjustParams {
     pub vignette_roundness:f32,
     pub vignette_highlights:f32,
     pub grain_roughness:f32,
+    /// LightCraft encoded-domain region curve: shadows/darks/lights/highlights.
+    pub parametric_regions: [f32;4],
+    pub parametric_splits: [f32;3],
+    pub noise_reduction_detail: f32,
+    pub noise_reduction_contrast: f32,
+    pub color_noise_detail: f32,
+    pub color_noise_smoothness: f32,
+    pub sharpen_masking: f32,
+    pub ai_denoise_amount:f32,
 }
 
 impl Default for AdjustParams {
     fn default() -> Self {
         Self {
             crop: crop::CropSettings::default(),
+            parametric_regions: [0.0;4],
+            parametric_splits: [25.0,50.0,75.0],
+            noise_reduction_detail:50.0,
+            noise_reduction_contrast:0.0,
+            color_noise_detail:50.0,
+            color_noise_smoothness:50.0,
+            sharpen_masking:0.0,
+            ai_denoise_amount:0.0,
             exposure: 0.0,
+            hdr_enabled:false,hdr_max_ev:3.0,
+            sdr_brightness:0.0,sdr_contrast:0.0,sdr_highlights:0.0,sdr_shadows:0.0,sdr_whites:0.0,sdr_clarity:0.0,
             contrast: 0.0,
             saturation: 0.0,
             vibrance: 0.0,

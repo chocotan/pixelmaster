@@ -8,6 +8,37 @@
  },
  "models": [
   {
+   "id": "rawnind-utnet2-bayer",
+   "filename": "rawnind_bayer.onnx",
+   "task": "RawNIND Bayer RAW AI 降噪与去马赛克",
+   "required": false,
+   "source": {
+    "project": "darktable-ai RawNIND UtNet2，沿用 LightCraft 固定模型",
+    "revision": "release-5.6.0",
+    "url": "https://github.com/darktable-org/darktable-ai/releases/download/release-5.6.0/rawdenoise-nind.dtmodel",
+    "upstream": "https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind"
+   },
+   "artifact": {
+    "bytes": 31056425,
+    "sha256": "da27509dab6a2915da67e988acd86cf71f9d5bbc8d1aa0ed32933578a887b901"
+   },
+   "compliance": {
+    "codeLicense": "权重独立使用；不引入上游神经运行时代码",
+    "modelLicense": "GPL-3.0",
+    "trainingData": "RawNIND 同场景噪声/干净照片；Wikimedia Commons 与 University of Louvain",
+    "trainingDataLicense": "CC BY 4.0 与 CC0，按各图条款保留归属",
+    "commercialUse": "review_required",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind",
+     "https://www.gnu.org/licenses/gpl-3.0.html",
+     "https://arxiv.org/abs/2501.08924"
+    ],
+    "notes": "用户指定使用 LightCraft b70ae174 的同款模型。归档 57700134 bytes，SHA-256 d71b5f1e727c85a359e6f74dca9e2016c9d8fc3e2f7ac3e9b347d80ceca969af，取 model_bayer.onnx。输入黑电平扣除、未白平衡 RGGB [1,4,512,512]，输出相机 RGB [1,3,1024,1024]；overlap=64，mean-matched nominal gain=1e6。仅本地研发验收，正式分发需单独许可审核；不能将解码 RGB 冒充 Bayer 输入。"
+   }
+  },
+  {
    "id": "scrfd-2.5g-bnkps",
    "filename": "scrfd_2.5g_bnkps.onnx",
    "task": "人脸检测与五点定位",

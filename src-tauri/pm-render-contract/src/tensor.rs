@@ -26,6 +26,7 @@ pub enum TensorModel {
     FaceParser,
     BodyParser,
     Lama,
+    RawNindBayer,
 }
 
 impl TensorModel {
@@ -33,7 +34,7 @@ impl TensorModel {
         match self {
             Self::Scrfd | Self::Pose => (640, 640),
             Self::Landmark => (192, 192),
-            Self::FaceParser | Self::BodyParser | Self::Lama => (512, 512),
+            Self::FaceParser | Self::BodyParser | Self::Lama | Self::RawNindBayer => (512, 512),
         }
     }
 
@@ -55,6 +56,7 @@ pub enum AiArtifactKind {
     FaceSemanticMask,
     BodySkinMask,
     InpaintPatch,
+    DenoiseCameraRgb,
 }
 
 impl AiArtifactKind {
@@ -66,6 +68,7 @@ impl AiArtifactKind {
             TensorModel::FaceParser => Self::FaceSemanticMask,
             TensorModel::BodyParser => Self::BodySkinMask,
             TensorModel::Lama => Self::InpaintPatch,
+            TensorModel::RawNindBayer => Self::DenoiseCameraRgb,
         }
     }
 }
@@ -192,7 +195,7 @@ impl AiArtifactDescriptor {
         match (&self.payload, self.transaction.model) {
             (
                 AiArtifactPayloadDescriptor::Tensor { bundle },
-                TensorModel::Scrfd | TensorModel::Landmark | TensorModel::Pose,
+                TensorModel::Scrfd | TensorModel::Landmark | TensorModel::Pose | TensorModel::RawNindBayer,
             ) => self
                 .transaction
                 .validate_bundle(bundle, TensorDirection::Output),

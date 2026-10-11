@@ -6,7 +6,7 @@ use pm_render_contract::{
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 14;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 15;
 
 // 1605..1609 already belong to body skin / eyes / teeth; preserve their owner.
 pub const BW_ENABLED: usize = 1610;
@@ -20,6 +20,9 @@ pub const VIGNETTE_FEATHER: usize = 1716;
 pub const VIGNETTE_ROUNDNESS: usize = 1717;
 pub const VIGNETTE_HIGHLIGHTS: usize = 1718;
 pub const GRAIN_ROUGHNESS: usize = 1719;
+pub const PARAMETRIC_REGIONS: usize = indices::PARAMETRIC_REGIONS;
+pub const PARAMETRIC_SPLITS: usize = indices::PARAMETRIC_SPLITS;
+pub const NOISE_DETAIL_BASE: usize = indices::NOISE_DETAIL_BASE;
 
 // LightCraft wheel() (MIT, b70ae174): resolve HSV -> OkLCh hue once per render,
 // using the same composed sRGB matrices as the Halide color stage.
@@ -67,6 +70,7 @@ pub struct HalideParameterSnapshot {
     pub params_revision: u64,
     pub params: AdjustParams,
     crop_affine: Option<[f32; 6]>,
+    export_hdr:bool,
     sidecars: [Option<HalideSidecarDescriptor>; MAX_RENDER_SIDECARS],
 }
 
@@ -79,6 +83,14 @@ impl HalideParameterSnapshot {
             bail!("Halide parameter revision must be non-zero");
         }
         validate_finite_params(&params)?;
+        anyhow::ensure!(params.parametric_regions.iter().all(|v| v.is_finite() && (-100.0..=100.0).contains(v)),"parameter curve regions must be finite within -100..100");
+        let [a,b,c]=params.parametric_splits;
+        anyhow::ensure!([a,b,c].iter().all(|v| v.is_finite()) && a>=10.0 && c<=90.0 && a<b && b<c,
+            "parameter curve split points must be ordered within 10..90");
+        anyhow::ensure!([params.noise_reduction_detail,params.noise_reduction_contrast,params.color_noise_detail,
+            params.color_noise_smoothness,params.sharpen_masking].iter().all(|v| v.is_finite() && (0.0..=100.0).contains(v)),
+            "noise detail and sharpening masking must be finite within 0..100");
+        anyhow::ensure!(params.ai_denoise_amount.is_finite() && (0.0..=100.0).contains(&params.ai_denoise_amount),"AI denoise amount must be within 0..100");
         if local_record_count(&params) > indices::LOCAL_ADJUSTMENT_MAX_RECORDS {
             bail!(
                 "at most {} non-zero local adjustment masks are supported",
@@ -116,6 +128,7 @@ impl HalideParameterSnapshot {
             params_revision,
             params,
             crop_affine: None,
+            export_hdr:false,
             sidecars: slots,
         })
     }
@@ -132,6 +145,9 @@ impl HalideParameterSnapshot {
         Ok(self)
     }
 
+    pub fn with_hdr_export(mut self)->Result<Self> {
+        anyhow::ensure!(self.params.hdr_enabled,"HDR export requires HDR enabled");self.export_hdr=true;Ok(self)
+    }
     pub fn sidecar_count(&self) -> usize {
         self.sidecars.iter().flatten().count()
     }
@@ -264,6 +280,17 @@ impl HalideParameterSnapshot {
             (GRAIN_ROUGHNESS, params.grain_roughness / 100.0),
         ] {
             block.set(index, value);
+        }
+        for (index,value) in params.parametric_regions.into_iter().enumerate() { block.set(PARAMETRIC_REGIONS+index,value); }
+        for (index,value) in params.parametric_splits.into_iter().enumerate() { block.set(PARAMETRIC_SPLITS+index,value/100.0); }
+        for (index,value) in [params.noise_reduction_detail,params.noise_reduction_contrast,params.color_noise_detail,
+            params.color_noise_smoothness,params.sharpen_masking].into_iter().enumerate() { block.set(NOISE_DETAIL_BASE+index,value); }
+        block.set(1732,params.ai_denoise_amount/100.0);
+        block.set(indices::HDR_ENABLED,if params.hdr_enabled {1.0} else {0.0});
+        block.set(indices::HDR_MAX_EV,params.hdr_max_ev);
+        block.set(indices::EXPORT_HDR,if self.export_hdr {1.0} else {0.0});
+        for (i,value) in [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,params.sdr_shadows,params.sdr_whites,params.sdr_clarity].into_iter().enumerate() {
+            block.set(indices::SDR_RENDITION_BASE+i,value);
         }
         let active_points = params
             .point_colors
@@ -422,6 +449,8 @@ fn pack_local_record(block: &mut RenderParameterBlock, record: usize, slot: usiz
 }
 
 pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
+    anyhow::ensure!((0.0..=5.0).contains(&params.hdr_max_ev) && [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,
+        params.sdr_shadows,params.sdr_whites,params.sdr_clarity].iter().all(|v|(-100.0..=100.0).contains(v)),"invalid HDR/SDR rendition settings");
     if !(0.0..=2.0).contains(&params.vignette_style) || params.vignette_style.fract() != 0.0 {
         bail!("invalid vignette style");
     }
@@ -437,6 +466,9 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
         bail!("unsupported profile or profile amount");
     }
     let mut value = serde_json::to_value(params).context("serialize typed Halide parameters")?;
+    if let Some(object)=value.as_object_mut() {
+        object.remove("hdrEnabled");
+    }
     // Crop has a typed enum and booleans; its finite values and ranges are
     // validated explicitly in new()/with_crop_source(), not as scalar controls.
     if let Some(fields) = value.as_object_mut() {

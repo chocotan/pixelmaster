@@ -13,6 +13,7 @@ namespace {
 class RenderToneColor : public Generator<RenderToneColor> {
 public:
   GeneratorParam<bool> export_schedule{"export_schedule", false};
+  GeneratorParam<bool> float_variant{"float_variant",false};
   Input<Buffer<float, 3>> source{"source"};
   Input<Buffer<float, 3>> detail_guide{"detail_guide"};
   Input<Buffer<uint8_t, 3>> face_mask{"face_mask"};
@@ -37,7 +38,11 @@ public:
   Input<int32_t> canvas_height{"canvas_height"};
   Input<int32_t> tile_origin_x{"tile_origin_x"};
   Input<int32_t> tile_origin_y{"tile_origin_y"};
-  Output<Buffer<uint32_t, 2>> frame{"frame"};
+  Output<Buffer<>> frame{"frame"};
+  void configure() {
+    frame.set_type(float_variant ? Float(32) : UInt(32));
+    frame.set_dimensions(float_variant ? 3 : 2);
+  }
 
   void generate() {
     Var x{"x"}, y{"y"}, c{"c"};
@@ -53,6 +58,9 @@ public:
     Func bounded_local_masks = BoundaryConditions::repeat_edge(local_masks);
     Func bounded_custom_masks = BoundaryConditions::repeat_edge(custom_masks);
     auto p = [&](Expr index) { return finite_or_zero(params(index)); };
+    Expr hdr=float_variant ? (p(1733)>0.5f && p(1741)>0.5f) : (Expr(0)!=0);
+    Expr peak=select(hdr,pow(2.0f,clamp(p(1734),0.0f,5.0f)),1.0f);
+    auto sdr=[&](int offset) {return select(p(1733)>0.5f && !hdr,p(1735+offset),0.0f);};
 
     Expr global_x = cast<float>(tile_origin_x + x) + 0.5f;
     Expr global_y = cast<float>(tile_origin_y + y) + 0.5f;
@@ -147,14 +155,17 @@ public:
     Func fine_luma{"u6_detail_fine_luma"};
     fine_luma(x, y) = detail::cross_blur_luma(sampled_luma, x, y, 1);
     Func chroma_reference{"u6_chroma_reference"};
-    chroma_reference(x, y, c) = detail::cardinal_average(sampled, x, y, c);
+    Expr chroma_wide=(sampled(x-4,y,c)+sampled(x+4,y,c)+sampled(x,y-4,c)+sampled(x,y+4,c))*0.25f;
+    Expr chroma_spread=clamp((p(1730)-50.0f)/50.0f,0.0f,1.0f);
+    chroma_reference(x, y, c) = lerp(detail::cardinal_average(sampled, x, y, c),chroma_wide,chroma_spread);
     Func chroma_reference_luma{"u6_chroma_reference_luma"};
     chroma_reference_luma(x, y) =
-        detail::cardinal_average_luma(sampled_luma, x, y);
+        lerp(detail::cardinal_average_luma(sampled_luma, x, y),
+            (sampled_luma(x-4,y)+sampled_luma(x+4,y)+sampled_luma(x,y-4)+sampled_luma(x,y+4))*0.25f,chroma_spread);
     Func denoised{"u6_denoised"};
     denoised(x, y, c) = detail::denoised_channel(
         sampled, sampled_luma, fine_luma, chroma_reference,
-        chroma_reference_luma, x, y, c, p(kNoiseReduction), p(kColorNoise));
+        chroma_reference_luma, x, y, c, p(kNoiseReduction), p(kColorNoise),p(1727),p(1728),p(1729),p(1730));
 
     Expr control_x =
         (full_x + 0.5f) * cast<float>(local_controls.dim(0).extent()) /
@@ -316,7 +327,7 @@ public:
     Func skin_adjusted{"u14_skin_adjusted"};
     skin_adjusted(x, y, c) = max(finite_or_zero(skin_value), 0.0f);
 
-    Expr exposure_gain = pow(2.0f, clamp(p(kExposure), -5.0f, 5.0f));
+    Expr exposure_gain = pow(2.0f, clamp(p(kExposure)+sdr(0)/100.0f, -5.0f, 5.0f));
     Expr exposed_red = max(skin_adjusted(x, y, 0), 0.0f) * exposure_gain;
     Expr exposed_green = max(skin_adjusted(x, y, 1), 0.0f) * exposure_gain;
     Expr exposed_blue = max(skin_adjusted(x, y, 2), 0.0f) * exposure_gain;
@@ -354,8 +365,9 @@ public:
 
     Func global_tone{"u5_global_tone"};
     global_tone(x, y, c) =
-        tone_channel(calibrated, c, p(kContrast), p(kHighlights), p(kShadows),
-                     p(kWhites), p(kBlacks), p(kBrightness));
+        tone_channel(calibrated,c,clamp(p(kContrast)+sdr(1),-100.0f,100.0f),
+            clamp(p(kHighlights)+sdr(2),-100.0f,100.0f),clamp(p(kShadows)+sdr(3),-100.0f,100.0f),
+            clamp(p(kWhites)+sdr(4),-100.0f,100.0f),p(kBlacks),p(kBrightness));
 
     Expr local_exposure_gain =
         pow(2.0f, clamp(local_value(0), -10.0f, 10.0f));
@@ -395,15 +407,18 @@ public:
     texture_response +=
         slider_response(p(kTexture)) * kGlobalTextureResponseBoost;
     Expr clarity_response =
-        slider_response(clamp(p(kClarity) + local_value(8), -100.0f, 100.0f));
+        slider_response(clamp(p(kClarity)+sdr(5)+local_value(8), -100.0f, 100.0f));
     clarity_response +=
-        slider_response(p(kClarity)) * kGlobalClarityResponseBoost;
+        slider_response(clamp(p(kClarity)+sdr(5),-100.0f,100.0f)) * kGlobalClarityResponseBoost;
     Expr noise_detail_guard =
         1.0f - clamp(p(kNoiseReduction) / 100.0f, 0.0f, 1.0f) * 0.70f;
     Expr structure_ev =
         detail::structure_correction_ev(
             sampled_luma(x, y), fine_luma(x, y), guide_luma, guide_base_luma,
-            blended_luma(x, y), texture_response, clarity_response, p(kSharpen),
+            blended_luma(x, y), texture_response, clarity_response,
+            p(kSharpen)*select(p(1731)<=0.0f,1.0f,
+                pixelmaster::graph::smooth_unit((abs(sampled_luma(x+1,y)-sampled_luma(x-1,y))+
+                    abs(sampled_luma(x,y+1)-sampled_luma(x,y-1)))/(0.004f+p(1731)*0.0015f))),
             p(kSharpenRadius), p(kSharpenDetail)) *
         noise_detail_guard * (1.0f - repair_coverage(x, y));
     Func detailed_tone{"u8_detailed_tone"};
@@ -427,6 +442,19 @@ public:
         select(display_luma > 1.0f / 65536.0f,
                display_linear * raw_display_ratio, raw_display_luma),
         display_linear);
+    // LightCraft b70ae174 ToneMap::hdr/display_hdr (MIT), Copyright (c) 2026
+    // ArtCraft Team and contributors. Carry scene headroom alongside bounded
+    // chromaticity processing and restore it before the linear float output.
+    Expr scene_ev=log(max(detailed_luma,1e-6f)/0.18f)/0.69314718056f;
+    Expr white_ev=2.9f-1.6f*clamp(p(kWhites)/100.0f,-1.0f,1.0f);
+    Expr lifted_luma=clamp(display_luma,0.0f,1.0f)+(peak-1.0f)*smooth_unit(
+        (scene_ev-1.5f)/(max(white_ev+p(1734)+1.0f,2.0f)-1.5f));
+    Expr shoulder=1.0f+(peak-1.0f)*(1.0f-exp(-max(detailed_luma-1.0f,0.0f)/max(peak-1.0f,1e-6f)));
+    Expr hdr_luma=select(raw_defaults_enabled,lifted_luma,select(detailed_luma<=1.0f,detailed_luma,shoulder));
+    Func hdr_linear{"hdr_linear"},hdr_scale{"hdr_scale"};
+    hdr_linear(x,y,c)=max(detailed_tone(x,y,c),0.0f)*select(detailed_luma>1e-6f,hdr_luma/max(detailed_luma,1e-6f),0.0f);
+    hdr_scale(x,y)=select(hdr && peak>1.0f,max(1.0f,max(hdr_linear(x,y,0),max(hdr_linear(x,y,1),hdr_linear(x,y,2)))),1.0f);
+    display_linear=select(hdr && peak>1.0f,hdr_linear(x,y,c)/hdr_scale(x,y),display_linear);
     Func display_rgb{"u5_display_rgb"};
     display_rgb(x, y, c) =
         clamp(linear_to_srgb(display_linear), 0.0f, 1.0f);
@@ -632,9 +660,22 @@ public:
         identity_color);
     // Point Color's probe and application both precede the global display curve,
     // as in LightCraft. Local curves remain part of local adjustment composition.
+    // LightCraft finish.rs::curve_luts, b70ae174 (MIT), Copyright (c) 2026
+    // ArtCraft Team and the LightCraft contributors. Region cosine windows,
+    // endpoint envelope and cumulative maximum precede master/RGB point curves.
+    Var curve_index{"parametric_index"};
+    Func region_monotone=composition::parametric_curve(p);
+    curve_index=region_monotone.args()[0];
+    region_monotone.compute_root().bound(curve_index,0,1024);
+    Expr parametric_active=p(1720)!=0.0f || p(1721)!=0.0f || p(1722)!=0.0f || p(1723)!=0.0f;
+    Expr parametric_position=clamp(color_encoded(x,y,c),0.0f,1.0f)*1023.0f;
+    Expr parametric_lo=clamp(cast<int>(floor(parametric_position)),0,1023);
+    Expr parametric_value=lerp(region_monotone(parametric_lo),region_monotone(min(parametric_lo+1,1023)),
+        parametric_position-floor(parametric_position));
+    Expr curve_input=select(parametric_active,parametric_value,color_encoded(x,y,c));
     Func curved{"u5_curved"};
     curved(x,y,c)=select(p(kApplyCurve)>0.5f,
-        clamp(curve_sample(curve_sample(color_encoded(x,y,c),0),c+1),0.0f,1.0f),color_encoded(x,y,c));
+        clamp(curve_sample(curve_sample(curve_input,0),c+1),0.0f,1.0f),color_encoded(x,y,c));
     Func final_rgb{"u5_final_rgb"};
     final_rgb(x,y,c)=curved(x,y,c);
 
@@ -658,9 +699,14 @@ public:
                              finish_controls(x, y, 1)),
               0.0f, 1.0f);
 
-    frame(x, y) =
-        composition::pack_rgba8(composed_rgb(x, y, 0), composed_rgb(x, y, 1),
-                                composed_rgb(x, y, 2), sampled(x, y, 3));
+    if (float_variant) {
+      frame(x,y,c)=select(c==3,clamp(sampled(x,y,3),0.0f,1.0f),
+          clamp(composition::srgb_to_linear(composed_rgb(x,y,min(c,2)))*hdr_scale(x,y),0.0f,peak));
+      frame.dim(2).set_bounds(0,4).set_stride(1);frame.dim(0).set_stride(4);
+      frame.bound(c,0,4).reorder(c,x,y).unroll(c);
+    } else {
+      frame(x,y)=composition::pack_rgba8(composed_rgb(x,y,0),composed_rgb(x,y,1),composed_rgb(x,y,2),sampled(x,y,3));
+    }
 
     source.dim(2).set_bounds(0, 4).set_stride(1);
     source.dim(0).set_stride(4);
@@ -701,7 +747,8 @@ public:
     curves.set_estimates({{0, 1024}});
     color_editor.set_estimates({{0, 48}});
     params.set_estimates({{0, kRenderParameterFloats}});
-    frame.set_estimates({{0, 1024}, {0, 768}});
+    if (float_variant) frame.set_estimates({{0,1024},{0,768},{0,4}});
+    else frame.set_estimates({{0,1024},{0,768}});
 
     if (get_target().has_gpu_feature()) {
       Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
@@ -720,6 +767,7 @@ public:
                         : pixelmaster::schedule::kPreviewTileHeight);
       frame.gpu_tile(x, y, xo, yo, xi, yi, tile_width, tile_height,
                      TailStrategy::GuardWithIf);
+      if (float_variant) {hdr_scale.compute_at(frame,xi);hdr_linear.compute_at(frame,xi).bound(c,0,3).unroll(c);}
       sampled.compute_at(frame, xo)
           .store_in(MemoryType::GPUShared)
           .bound(c, 0, 4)
@@ -761,6 +809,7 @@ public:
       composed_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
     } else {
       frame.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
+      if (float_variant) {hdr_scale.compute_at(frame,y).vectorize(x,8);hdr_linear.compute_at(frame,y).bound(c,0,3).vectorize(x,8).unroll(c);}
       sampled.compute_at(frame, y).bound(c, 0, 4).vectorize(x, 8).unroll(c);
       inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
       retouch_coverage.compute_at(sampled, x);

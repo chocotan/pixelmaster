@@ -1,9 +1,31 @@
 # Remove module handoff
 
-This branch adds new files only. Main/state/project/bridge and the worker generator
-remain the main session's integration scope. The native graph is real and produces
-RGBA patches; it is not yet registered in the product worker. Do not claim a usable
-product Remove tool until the bridge and worker integration below is complete.
+The production graph lives in `src-tauri/pm-halide-worker/halide/generator/graph/remove.h`
+and is registered by `remove_cache.cpp` in the existing AOT worker. The native JIT
+check now includes that production header directly. The original handoff guidance
+below describes its contracts; passing the JIT check alone does not establish UI
+or production worker acceptance.
+
+## Current verification evidence
+
+- CUDA development worker build and its generator/color contracts: exit 0.
+- `eye_repairs_change_pupils_and_preserve_outside_pixels`: exit 0, 1 passed;
+  real AOT red/pet pupil darkening, catchlight, unchanged outside pixels and
+  byte-identical preview/export.
+- `production_lama_model_smoke` with the manifest-verified model and packaged
+  ONNX runtime: exit 0, 1 passed, including `.pmp` save/load, photo switching
+  and replay into a fresh worker with preview/export equality.
+- `remove_export_then_empty_export_reloads_clean_source`: exit 0, including
+  cumulative repairs, automatic/manual coexistence, rollback, empty-document
+  cleanup and cancelled/replaced-source tensor rejection.
+- Native test of the production graph: exit 0, Clone/Heal/Remove/eye/catchlight,
+  dust, feather, opacity, ROI/order and full-frame/tile byte parity.
+
+New Find Dust and Visualize Spots generators, sealed diagnostic protocol and
+GPUI subscriptions are awaiting their current AOT and pixel smoke results.
+Interactive UI acceptance and updated CPU/OpenCL artifact gates remain pending.
+OpenCL has no available runtime device; its previous build evidence predates
+these new generators.
 
 ## UI / document API
 
@@ -28,7 +50,7 @@ product Remove tool until the bridge and worker integration below is complete.
 
 ## Single-worker graph integration
 
-`remove_halide.h` is the concrete Halide graph extension. Move/include it in the
+`generator/graph/remove.h` is the production Halide graph extension in the
 existing cache AOT generator (not a new process, not JIT in the app). Register
 bounded cache entry points for `source_scores`, `spot`, `pupil`/`eye`, `dust`,
 `visualize`, and `patch`. Keep production schedules in the existing generator.

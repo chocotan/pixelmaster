@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub mod analyzer;
 pub mod body_parser;
 pub mod inpaint;
+pub mod denoise;
 pub mod landmark;
 pub mod matting;
 pub mod model_manifest;
