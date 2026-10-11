@@ -1003,7 +1003,10 @@ impl PixelMaster {
                             let mut value=editor.local_masks.clone().and_then(|v|v.as_object().cloned()).unwrap_or_default();
                             value.insert("customDocument".into(),serde_json::to_value(&state).expect("validated mask state"));
                             editor.local_masks=Some(serde_json::Value::Object(value));
-                            editor.mask_overlay=overlay;editor.mask_overlay_enabled=state.overlay;cx.notify();
+                            if editor.inspector_tab==InspectorTab::CustomMasks {
+                                editor.mask_overlay=overlay;editor.mask_overlay_enabled=state.overlay;
+                            }
+                            cx.notify();
                         });
                         let editor=view.entities.editor.clone();
                         view.entities.project.update(cx,|project,cx| {if let Some(index)=project.current {project.sync_from_editor_named(index,editor.read(cx),Some("基础蒙版"));}cx.notify();});
@@ -1037,7 +1040,8 @@ impl PixelMaster {
             let _=view.update(cx,|view,cx| {
                 if view.bridge.current_epoch()!=epoch {return;}
                 view.mask_overlay_pending=false;
-                if view.mask_generation!=generation || view.mask_pending {return;}
+                if view.mask_generation!=generation || view.mask_pending
+                    || view.entities.editor.read(cx).inspector_tab!=InspectorTab::CustomMasks {return;}
                 match result {
                     Ok(overlay)=>view.entities.editor.update(cx,|editor,cx|{editor.mask_overlay=overlay;editor.mask_overlay_enabled=slot.is_some();cx.notify();}),
                     Err(error)=>view.mask_session.update(cx,|s,cx|{eprintln!("[pixelmaster] custom overlay failed epoch={epoch}: {error:#}");s.error=Some(format!("蒙版叠加失败：{error:#}"));cx.notify();}),
@@ -1257,7 +1261,14 @@ impl PixelMaster {
                     (
                         "tool-local",
                         IconName::Eye,
-                        "蒙版",
+                        "AI 蒙版",
+                        AppMode::AiRetouch,
+                        InspectorTab::LocalTone,
+                    ),
+                    (
+                        "tool-custom-masks",
+                        IconName::Frame,
+                        "自定义蒙版",
                         AppMode::AiRetouch,
                         InspectorTab::CustomMasks,
                     ),
@@ -1320,6 +1331,9 @@ impl PixelMaster {
                             if target_tab==InspectorTab::CustomMasks {
                                 let slot=view.mask_session.read(cx).state.diagnostic_slot();
                                 view.refresh_custom_overlay(slot,cx);
+                            } else if target_tab==InspectorTab::LocalTone {
+                                let local=view.local_tone.read(cx);
+                                let _=view.bridge.refresh_local_overlay(local.selected_mask() as u8,local.selected_semantic() as u8);
                             }
                             view.mask_panel_open = target_tab == InspectorTab::LocalTone;
                             cx.notify();

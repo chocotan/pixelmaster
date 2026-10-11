@@ -42,6 +42,14 @@ available=true；OpenCL available=false。OpenCL 的 build/contracts 通过，
 
 ## 已修复的集成缺陷
 
+- 后续入口回归修复：`669d1087` 将原 AI 蒙版按钮改接自定义蒙版，
+  使 `LocalTone` 面板不可达。恢复 `tool-local` → AI 蒙版，另设独立
+  `tool-custom-masks`；切回 AI 面板立即刷新其语义叠加，并拒收已经离开
+  自定义工具后的异步 custom overlay。实际 Sony UI 验证所有人覆盖、
+  原 AI bank 的曝光效果、背景覆盖及两个入口往返通过（`ba040d64f`
+  exit 0；截图 `build/runtime/ai-mask-coverage-check/`）。此修复不改模型、
+  分析算法、工程格式或像素引擎。AI 面部细项的首次叠加断言未通过，
+  不把这次全人物/背景检查称为逐项语义模型效果验收。
 - Edit 照片加载后的 10 个组/9 个开关数组越界；实际 UI 已复验。
 - Remove 先提交 worker，接受后再写 History/工程；失败恢复已接受文档。
 - Remove 坐标应用 CropFrame source/output 映射；标记计入画布内边距。
