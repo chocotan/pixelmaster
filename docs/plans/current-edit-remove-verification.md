@@ -48,8 +48,13 @@ available=true；OpenCL available=false。OpenCL 的 build/contracts 通过，
   自定义工具后的异步 custom overlay。实际 Sony UI 验证所有人覆盖、
   原 AI bank 的曝光效果、背景覆盖及两个入口往返通过（`ba040d64f`
   exit 0；截图 `build/runtime/ai-mask-coverage-check/`）。此修复不改模型、
-  分析算法、工程格式或像素引擎。AI 面部细项的首次叠加断言未通过，
-  不把这次全人物/背景检查称为逐项语义模型效果验收。
+  分析算法、工程格式或像素引擎。AI 面部细项的首次窗口叠加断言未通过；
+  后续窗口受 GPU 纹理错误及显存/设备探测故障影响，未据此宣称 UI 全通过。
+  独立真实模型诊断确认面部皮肤、眉眼、嘴唇、牙齿、眼白和虹膜均非空；
+  定向生产回归 `pm-ai/tests/ai_mask_semantics.rs` 使用实际 Sony RAW、原模型
+  和正式 CPU Halide worker，面部曝光改变 2969 个像素且局限于面部范围，
+  清零逐字节恢复原图（`b1b933bef` exit 0，1 passed；日志
+  `build/runtime/ai-mask-face-production-regression.log`）。模型或分析数学未改。
 - Edit 照片加载后的 10 个组/9 个开关数组越界；实际 UI 已复验。
 - Remove 先提交 worker，接受后再写 History/工程；失败恢复已接受文档。
 - Remove 坐标应用 CropFrame source/output 映射；标记计入画布内边距。
