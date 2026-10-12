@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the single editable mask popup with real AI masks and brush geometry."""
+"""Verify 500% source zoom, visible percentage and docked mask configuration."""
 import json
 import os
 from pathlib import Path
@@ -20,7 +20,7 @@ fixture_home=Path(tempfile.mkdtemp(prefix="home-",dir=OUT));(fixture_home/"Pixel
 project=fixture_home/"PixelMaster/Masks.pmp"
 project.write_text(json.dumps({"version":2,"current":0,"photos":[{"path":str(REPO/"example-arw/DSC08947.ARW"),"params":{}}]}))
 binary=os.environ.get("PM_UI_BINARY",str(REPO/"gpui/target/release/pixelmaster-gpui"))
-env=dict(os.environ,HOME=str(fixture_home),PM_MODELS=str(REPO/"models"),
+env=dict(os.environ,HOME=str(fixture_home),PM_MODELS=str(REPO/"models"),PM_UI_TRACE="1",
     PM_HALIDE_WORKER=os.environ.get("PM_UI_IMAGE_WORKER",str(REPO/"build/backend-workers-v28-final/pm-halide-worker-cuda")),
     ORT_DYLIB_PATH=str(REPO/"build/onnxruntime-gpu/lib/libonnxruntime.so.1.29.0"))
 sp.run(["xrdb","-merge"],input="Xft.dpi: 96\n",text=True,check=True)
@@ -49,38 +49,38 @@ try:
     click(370,317)
     wait(lambda:"analysis sidecars uploaded epoch=1" in text(),"actual model analysis",150)
     click(1420,169);time.sleep(.8);snapshot("01-one-mask-popup")
-    click(907,359);command("xdotool","mousemove",430,650)
-    wait(lambda:"local overlay mask=0 semantic=3" in text(),"AI face selected")
-    baseline=snapshot("02-ai-face-off")
-    click(900,505);time.sleep(.6);overlay=snapshot("03-ai-face-overlay")
-    photo=lambda a:a[114:711,464:718,:3]
-    assert np.abs(photo(overlay)-photo(baseline)).max()>5,"AI face overlay must affect visible photo pixels"
-    click(900,505);click(1090,575)
-    command("xdotool","key","ctrl+a");command("xdotool","type","--","1.0");command("xdotool","key","Return")
-    wait(lambda:json.loads(project.read_text())["photos"][0]["params"].get("ltAdjustmentBank",[0]*1320)[36]==1,"AI exposure saved from popup")
-    request=re.findall(r"render request id=(\d+)",text())[-1]
-    wait(lambda:re.search(r"frame edge=4096 [^\n]*epoch=1 request="+request+r"(?:\s|$)",text()),"AI exposure completed frame")
-    time.sleep(.4);adjusted=snapshot("04-popup-ai-exposure")
-    assert np.abs(photo(adjusted)-photo(baseline)).max()>5,"AI exposure must change visible pixels"
-    click(879,188)
-    wait(lambda:state().get("active",[False])[0],"ordinary brush created in same popup")
-    command("xdotool","mousemove",530,550);command("xdotool","mousedown",1)
-    command("xdotool","mousemove",570,575);time.sleep(.3);command("xdotool","mouseup",1)
-    wait(lambda:len(state()["document"]["slots"][0]["components"])==1,"draw brush with popup open")
-    snapshot("05-ai-and-brush-shared-list")
-    click(755,188);time.sleep(.4)
-    unfocused=snapshot("06-before-keyboard-focus")[96:750,718:1118,:3]
-    before=np.abs(unfocused-[242,204,115]).max(2)<12
-    found=False
-    for index in range(12):
-        command("xdotool","key","Tab");time.sleep(.15)
-        focus=snapshot(f"06-keyboard-focus-{index}")[96:750,718:1118,:3]
-        bright=np.abs(focus-[242,204,115]).max(2)<12
-        if (bright & ~before).sum()>20:
-            found=True
-            break
-    assert found,"Tab focus must produce a new visible ring in the exact theme color"
-    print("PASS unified popup: AI face editing/pixels, brush creation/drawing, shared list and visible keyboard focus",flush=True)
+    snapshot("02-docked-mask-configuration")
+    # Close only the list so image zoom operates on the unobscured photo.
+    click(1047,118)
+    command("xdotool","mousemove",650,410)
+    command("xdotool","click","--repeat",100,"--delay",25,4)
+    wait(lambda:"view zoom percent=500.00" in text(),"maximum source-relative zoom reaches 500%")
+    time.sleep(.7)
+    snapshot("03-visible-500-percent")
+    command("xdotool","click","--repeat",5,"--delay",25,4)
+    snapshot("04-still-capped-500-percent")
+    values=[float(v) for v in re.findall(r"view zoom percent=([0-9.]+)",text())]
+    assert values and max(values)<=500.01,"zoom cannot exceed 500%"
+    command("xdotool","click",5)
+    time.sleep(.3)
+    values=[float(v) for v in re.findall(r"view zoom percent=([0-9.]+)",text())]
+    assert values[-1]<500,"zoom can move down from its maximum"
+    snapshot("05-zoom-out-from-limit")
+    click(978,750)
+    time.sleep(.3)
+    snapshot("06-exact-100-percent")
+    click(925,750)
+    time.sleep(.3)
+    click(1420,169)
+    time.sleep(.4)
+    click(934,186)
+    wait(lambda:state().get("active",[False])[0],"create ordinary mask from floating list")
+    snapshot("07-floating-list-docked-custom-settings")
+    command("xdotool","mousemove",560,550);command("xdotool","mousedown",1)
+    command("xdotool","mousemove",590,575);time.sleep(.2);command("xdotool","mouseup",1)
+    wait(lambda:len(state()["document"]["slots"][0]["components"])==1,"ordinary mask drawing with docked controls")
+    snapshot("08-docked-custom-drawing")
+    print("PASS source zoom 500% cap and percent display; floating mask list with docked configuration",flush=True)
 finally:
     app.terminate()
     try:app.wait(timeout=10)

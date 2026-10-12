@@ -37,6 +37,7 @@ pub struct CanvasView {
     crop_guide: (super::crop_guides::CropGuide, u8),
     point_sample_hold: bool,
     zoom: f32,
+    display_scale_factor:f32,
     pan_x: f32,
     pan_y: f32,
     last_pointer: Option<gpui_kit::Point<gpui_kit::Pixels>>,
@@ -151,6 +152,7 @@ impl CanvasView {
             crop_guide: (super::crop_guides::CropGuide::Thirds, 0),
             point_sample_hold: false,
             zoom: 1.0,
+            display_scale_factor:1.0,
             pan_x: 0.0,
             pan_y: 0.0,
             last_pointer: None,
@@ -253,6 +255,15 @@ impl CanvasView {
 
     pub fn is_fit(&self) -> bool {
         self.zoom == 1.0 && self.pan_x == 0.0 && self.pan_y == 0.0
+    }
+    fn source_fit_scale(&self,cx:&gpui_kit::App)->Option<f32> {
+        let source=self.render_state.read(cx).output_source_size();
+        if source.0==0 || source.1==0 {return None;}
+        Some((f32::from(self.viewport_size.width)/source.0 as f32)
+            .min(f32::from(self.viewport_size.height)/source.1 as f32)*self.display_scale_factor)
+    }
+    pub fn zoom_percent(&self,cx:&gpui_kit::App)->Option<f32> {
+        self.source_fit_scale(cx).map(|fit|fit*self.zoom*100.0)
     }
 
     /// Preview quality of the displayed frame relative to the decoded source.
@@ -450,7 +461,8 @@ impl CanvasView {
         cx: &mut Context<Self>,
     ) {
         let old_zoom = self.zoom;
-        let new_zoom = (old_zoom * (1.0 + delta)).clamp(0.1, 8.0);
+        let Some(fit)=self.source_fit_scale(cx) else {return;};
+        let new_zoom = bounded_zoom(old_zoom,delta,fit);
         if (new_zoom - old_zoom).abs() < f32::EPSILON {
             return;
         }
@@ -471,12 +483,31 @@ impl CanvasView {
         self.pan_x = pan_x;
         self.pan_y = pan_y;
         self.zoom = new_zoom;
+        if std::env::var_os("PM_UI_TRACE").is_some() {
+            eprintln!("[pixelmaster] view zoom percent={:.2}",new_zoom*fit*100.0);
+        }
         cx.notify();
     }
 }
 
+fn bounded_zoom(old_zoom:f32,delta:f32,physical_fit:f32)->f32 {
+    let maximum=5.0/physical_fit.max(0.0001);
+    (old_zoom*(1.0+delta)).clamp(0.1f32.min(maximum),maximum)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn maximum_zoom_is_five_hundred_percent_of_source_pixels() {
+        for physical_fit in [0.05,0.2,0.4,1.0,2.0] {
+            let maximum=super::bounded_zoom(1.0,10000.0,physical_fit);
+            assert!((maximum*physical_fit-5.0).abs()<1e-5);
+            assert_eq!(super::bounded_zoom(maximum,0.2,physical_fit),maximum);
+            assert!(super::bounded_zoom(maximum,-0.2,physical_fit)<maximum);
+        }
+        assert!(super::bounded_zoom(8.0,0.2,0.05)>8.0,
+            "a large original must zoom beyond the former fit-relative cap");
+    }
     #[test]
     fn clamp_hires_region_respects_source_and_envelope() {
         let clamped = super::clamp_hires_region(Some([0, 0, 999_999, 999_999]), (4688, 7028));
@@ -503,7 +534,12 @@ mod tests {
 }
 
 impl Render for CanvasView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.display_scale_factor=window.scale_factor();
+        if let Some(fit)=self.source_fit_scale(cx) {
+            let limited=bounded_zoom(self.zoom,0.0,fit);
+            if limited!=self.zoom {self.zoom=limited;cx.notify();}
+        }
         if !self.poll_started {
             self.poll_started = true;
             let view = cx.entity();
@@ -567,9 +603,11 @@ impl Render for CanvasView {
         let image_layer = frame.map(|frame| {
             canvas(
                 move |bounds, _, cx| {
-                    frame_bounds_view.update(cx,|v,_| {
+                    frame_bounds_view.update(cx,|v,cx| {
+                        let changed=v.viewport_origin!=bounds.origin || v.viewport_size!=bounds.size;
                         v.viewport_origin = bounds.origin;
                         v.viewport_size = bounds.size;
+                        if changed {cx.notify();}
                     });
                     if let Some(remove) = &remove_bounds {
                         let scale=(bounds.size.width/px(frame_size.0.max(1) as f32))

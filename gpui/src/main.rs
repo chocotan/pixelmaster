@@ -1434,11 +1434,18 @@ impl PixelMaster {
         } else if tab == InspectorTab::Remove {
             self.remove.clone().into_any_element()
         } else if matches!(tab,InspectorTab::LocalTone|InspectorTab::CustomMasks) {
-            div().p_3().flex().flex_col().gap_3()
-                .child("蒙版")
-                .child(div().text_sm().text_color(rgb(theme::TEXT_SECONDARY)).child("AI 区域、画笔、渐变与范围蒙版在同一个面板中选择和编辑。"))
-                .child(Button::new("open-unified-masks").primary().label("打开蒙版面板")
-                    .on_click(cx.listener(|view,_,window,cx|{view.mask_panel_open=true;view.mask_focus.focus(window,cx);cx.notify();})))
+            div().h_full().min_h_0().flex().flex_col()
+                .child(div().p_2().flex_shrink_0().child(Button::new("open-unified-masks").primary().w_full().label("蒙版列表")
+                    .on_click(cx.listener(|view,_,window,cx|{view.mask_panel_open=true;view.mask_focus.focus(window,cx);cx.notify();}))))
+                .child(if tab==InspectorTab::CustomMasks {
+                    div().id("mask-configuration-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col()
+                        .child(self.custom_masks.clone())
+                        .children(self.mask_record.map(|_|div().p_3().flex_shrink_0().flex().flex_col().gap_2()
+                            .child("局部调整").children(self.mask_rows.iter().cloned())))
+                        .into_any_element()
+                } else {
+                    div().flex_1().min_h_0().child(self.local_tone.clone()).into_any_element()
+                })
                 .into_any_element()
         } else if mode == AppMode::Develop {
             div().h_full().flex().flex_col().child(self.presets.clone())
@@ -1606,6 +1613,7 @@ impl PixelMaster {
             EngineStatus::Ready
         );
         let fitted = self.canvas.read(cx).is_fit();
+        let zoom_percent=self.canvas.read(cx).zoom_percent(cx);
         div()
             .h(px(theme::TOOLBAR_H))
             .flex_shrink_0()
@@ -1676,7 +1684,7 @@ impl PixelMaster {
                     .label("100%")
                     .tooltip("按原图尺寸放大当前预览帧")
                     .disabled(!ready)
-                    .bg(rgb(if !fitted && ready {
+                    .bg(rgb(if ready && zoom_percent.is_some_and(|value|(value-100.0).abs()<0.5) {
                         theme::RAISED_BORDER
                     } else {
                         theme::RAISED_BG
@@ -1685,6 +1693,8 @@ impl PixelMaster {
                         v.canvas.update(cx, |v, cx| v.actual_size(window, cx))
                     })),
             )
+            .child(div().id("photo-zoom-percent").min_w(px(62.0)).text_sm()
+                .text_color(rgb(theme::TEXT_PRIMARY)).child(zoom_percent.map_or("—".into(),|value|format!("{value:.0}%"))))
     }
 
     fn filmstrip_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1890,26 +1900,17 @@ impl PixelMaster {
                         view.create_mask_tool(tool,cx);
                         view.mask_focus.focus(window,cx);
                     }))));
-        let edit_body=if custom_selected {
-            div().id("floating-mask-edit-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col()
-                .child(self.custom_masks.clone())
-                .children(self.mask_record.map(|_|div().p_3().flex_shrink_0().flex().flex_col().gap_2()
-                    .child("局部调整").children(self.mask_rows.iter().cloned())))
-                .into_any_element()
-        } else {
-            div().flex_1().min_h_0().child(self.local_tone.clone()).into_any_element()
-        };
         div()
             .id("masks-floating-panel")
             .absolute()
             .top(px(38.0))
             .right(if self.editor_panels[1] {
-                px(theme::RIGHT_W + 12.0)
+                px(theme::RIGHT_W + 44.0 + 12.0)
             } else {
-                px(12.0)
+                px(44.0 + 12.0)
             })
-            .w(px(400.0))
-            .h(px(650.0))
+            .w(px(300.0))
+            .h(px(360.0))
             .flex()
             .flex_col()
             .bg(rgb(theme::PANEL_BG))
@@ -1931,7 +1932,7 @@ impl PixelMaster {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_sm().child("蒙版 · 选择并编辑"))
+                            .child(div().text_sm().child("蒙版列表"))
                             .child(
                                 div()
                                     .px_1p5()
@@ -1958,8 +1959,7 @@ impl PixelMaster {
             .child(
                 div()
                     .id("masks-scroll")
-                    .h(px(if created_count==0 {28.0} else {100.0}))
-                    .flex_shrink_0()
+                    .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_2()
@@ -1967,7 +1967,6 @@ impl PixelMaster {
                     .children(custom_rows)
                     .children((created_count==0).then(||div().py_1().text_xs().text_color(rgb(theme::TEXT_SECONDARY)).child("从上方选择人物、背景或绘制工具开始"))),
             )
-            .child(edit_body)
             .focus_trap("unified-mask-focus",&self.mask_focus)
     }
 

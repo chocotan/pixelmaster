@@ -89,15 +89,15 @@ try:
     click(1420, 169)
     time.sleep(1)
     screenshot("01-ai-panel")
-    click(1091, 128)  # Close the floating navigator before operating inspector controls.
-    select(3, 1270, 309)
+    click(1047, 118)  # Close only the list; configuration remains in the inspector.
+    select(3, 1280, 354)
     baseline = screenshot("02-face-overlay-off")
-    click(1240, 455)
+    click(1230, 501)
     time.sleep(1)
     overlay = screenshot("03-face-overlay-on")
     assert np.abs(overlay - baseline).max() > 5, "face semantic overlay must show actual coverage"
-    click(1240, 455)
-    click(1360, 525)
+    click(1230, 501)
+    click(1360, 573)
     command("xdotool", "key", "ctrl+a")
     command("xdotool", "type", "--", "1.0")
     command("xdotool", "key", "Return")
@@ -109,17 +109,18 @@ try:
     time.sleep(.5)
     adjusted = screenshot("04-face-exposure")
     assert np.abs(adjusted - baseline).max() > 5, "face exposure must change photo pixels"
-    click(1242, 270)
+    click(1240, 315)
     wait(lambda: "local overlay mask=1 semantic=0" in text(), "background region")
     screenshot("05-background-region")
-    click(1420, 211)
-    time.sleep(.8)
-    screenshot("06-independent-custom-panel")
     click(1420, 169)
+    click(934, 186)
+    time.sleep(.8)
+    screenshot("06-custom-inspector-and-shared-list")
+    click(820, 186)
     time.sleep(.8)
     screenshot("07-ai-panel-return")
     assert "GPU error during frame" not in text(), "GPUI GPU failure invalidates screenshots"
-    print("PASS retained AI face overlay/exposure/background and independent custom entry", flush=True)
+    print("PASS retained AI face overlay/exposure/background and shared mask list with docked settings", flush=True)
 finally:
     app.terminate()
     try:
