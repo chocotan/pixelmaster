@@ -95,6 +95,7 @@ fn encode_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
 /// Small JPEG thumbnail for a photo path.
 /// RAW: embedded preview first, full decode + nearest downscale as fallback.
 pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
+    let _permit = decode_permit();
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -138,12 +139,23 @@ pub fn decode_file(path: &Path) -> Result<DecodedImage> {
 /// This lets qualification tools decode an immutable `/proc/.../fd/...` snapshot
 /// without losing the original filename's RAW/raster route.
 pub fn decode_file_with_route(path: &Path, route_hint: &Path) -> Result<DecodedImage> {
+    let _permit = decode_permit();
     let exif = read_exif(path);
     if source_decoder_route(route_hint) == "libraw" {
         decode_raw(path, exif).context("RAW decode failed for pinned input")
     } else {
         decode_raster(path, exif).context("image decode failed for pinned input")
     }
+}
+
+fn decode_permit() -> pm_render_contract::memory::Permit<'static> {
+    use pm_render_contract::memory;
+    // Dimensions may require the RAW decoder itself. Reserve its whole decode
+    // share before opening it, rather than assuming a small compressed file is
+    // a small image. Upstream urgent foreground / waiting background semantics.
+    let bytes=memory::decode_share(memory::budget());
+    if memory::is_background() {memory::work_gate().acquire(bytes)}
+    else {memory::work_gate().acquire_urgent(bytes)}
 }
 
 /// Read EXIF orientation without decoding pixels. Missing or invalid tags use normal orientation.

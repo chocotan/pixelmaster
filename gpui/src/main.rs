@@ -40,7 +40,6 @@ struct PixelMaster {
     canvas: Entity<CanvasView>,
     histogram: Entity<HistogramView>,
     adjustment: Entity<AdjustmentPanel>,
-    presets: Entity<panels::presets::PresetPanel>,
     custom_masks:Entity<panels::custom_masks::CustomMasksPanel>,
     mask_session:Entity<masks::CustomMaskSession>,
     mask_canvas:Entity<panels::mask_canvas::MaskCanvas>,
@@ -123,8 +122,8 @@ impl PixelMaster {
                 CropEvent::Preview(crop) | CropEvent::FinishPreview(crop) => (*crop, false, false),
                 CropEvent::Apply(crop) => (*crop, true, true),
                 CropEvent::Cancel(crop) => (*crop, false, true),
-                CropEvent::StraightenTool => {
-                    view.canvas.update(cx, |v, cx| v.start_straighten(cx));
+                CropEvent::StraightenTool(active) => {
+                    view.canvas.update(cx, |v, cx| v.start_straighten(*active,cx));
                     return;
                 }
             };
@@ -153,7 +152,6 @@ impl PixelMaster {
             cx.notify();
         });
         let history = cx.new(|cx| panels::history::HistoryPanel::new(cx, entities.project.clone()));
-        let presets=cx.new(|_|panels::presets::PresetPanel::new(entities.editor.clone(),entities.project.clone(),bridge.clone()));
         let mask_session=cx.new(|_|masks::CustomMaskSession::new(Default::default()));
         let custom_masks=cx.new(|cx|panels::custom_masks::CustomMasksPanel::new(mask_session.clone(),cx));
         let mask_canvas=cx.new(|cx|panels::mask_canvas::MaskCanvas::new(mask_session.clone(),cx));
@@ -472,7 +470,6 @@ impl PixelMaster {
             canvas,
             histogram,
             adjustment,
-            presets,
             custom_masks,mask_session,mask_canvas,
             mask_rows:Vec::new(),mask_record:None,mask_generation:0,mask_pending:false,mask_overlay_pending:false,mask_epoch:0,
             crop,
@@ -1448,8 +1445,7 @@ impl PixelMaster {
                 })
                 .into_any_element()
         } else if mode == AppMode::Develop {
-            div().h_full().flex().flex_col().child(self.presets.clone())
-                .child(div().flex_1().min_h_0().child(self.adjustment.clone())).into_any_element()
+            self.adjustment.clone().into_any_element()
         } else {
             self.portrait.clone().into_any_element()
         };

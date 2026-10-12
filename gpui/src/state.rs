@@ -301,6 +301,21 @@ impl Default for RenderState {
 }
 
 impl RenderState {
+    /// LightCraft render.rs::stage_trim_order (MIT, b70ae174): preserve
+    /// on-screen Main; only a runaway >4x stage budget evicts view caches,
+    /// in RegionBefore, Before, Region order. PixelMaster holds no Hover/Second.
+    pub fn trim_view_stages(&mut self,cx:&mut gpui_kit::App) {
+        let bytes=|image:&Option<Arc<RenderImage>>|image.as_ref()
+            .and_then(|image|image.as_bytes(0)).map_or(0,|bytes|bytes.len());
+        let mut held=[&self.frame,&self.source_frame,&self.hires,&self.hires_source]
+            .into_iter().fold(0usize,|sum,image|sum.saturating_add(bytes(image)));
+        let hard=pm_render_contract::memory::stage_share(pm_render_contract::memory::budget()).saturating_mul(4);
+        for image in [&mut self.hires_source,&mut self.source_frame,&mut self.hires] {
+            if held<=hard {break;}
+            held=held.saturating_sub(bytes(image));
+            if let Some(previous)=image.take() {cx.drop_image(previous,None);}
+        }
+    }
     pub fn output_source_size(&self) -> (u32, u32) {
         self.frame_crop
             .frame(pm_engine::crop::SourceSize {

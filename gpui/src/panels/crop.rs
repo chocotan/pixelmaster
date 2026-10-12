@@ -3,11 +3,14 @@
 use crate::theme;
 use gpui_kit::{
     component::{
+        button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenu, PopupMenuItem},
         slider::{Slider, SliderEvent, SliderState, SliderValue},
+        Sizable,
     },
     div, px, AppContext, Context, Entity, EventEmitter, InteractiveElement, IntoElement,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window,
+    MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
 };
 // Host may replace this with `pub use pm_engine::crop as model` after exporting
 // the engine module. The same source is used until that shared integration lands.
@@ -26,7 +29,7 @@ pub enum CropEvent {
     /// Restore transaction baseline, leave crop mode.
     Cancel(CropSettings),
     /// Next source-normalized pointer pair is passed to straighten_line().
-    StraightenTool,
+    StraightenTool(bool),
     AutoStraighten,
 }
 pub struct CropPanel {
@@ -35,6 +38,8 @@ pub struct CropPanel {
     draft: CropSettings,
     guide: super::crop_guides::CropGuide,
     guide_orientation: u8,
+    locked_aspect: CropAspect,
+    straighten_active: bool,
     angle: Entity<SliderState>,
     inputs: Vec<Entity<InputState>>,
     dirty_inputs: [bool; 3],
@@ -42,6 +47,7 @@ pub struct CropPanel {
     error: Option<String>,
     sync_inputs: bool,
     subscriptions: Vec<gpui_kit::Subscription>,
+    aspect_popup:Option<gpui_kit::WeakEntity<PopupMenu>>,
 }
 impl EventEmitter<CropEvent> for CropPanel {}
 impl CropPanel {
@@ -74,6 +80,8 @@ impl CropPanel {
             draft: settings,
             guide: super::crop_guides::CropGuide::Thirds,
             guide_orientation: 0,
+            locked_aspect: CropAspect::Original,
+            straighten_active: false,
             angle,
             inputs: Vec::new(),
             dirty_inputs: [false; 3],
@@ -81,6 +89,7 @@ impl CropPanel {
             error: None,
             sync_inputs: true,
             subscriptions: vec![subscription],
+            aspect_popup:None,
         })
     }
     pub fn settings(&self) -> CropSettings {
@@ -100,6 +109,12 @@ impl CropPanel {
         self.source = source;
         self.baseline = settings;
         self.draft = settings;
+        self.straighten_active = false;
+        self.locked_aspect = if matches!(settings.aspect, CropAspect::Free) {
+            CropAspect::Original
+        } else {
+            settings.aspect
+        };
         self.dirty_inputs = [false; 3];
         self.focused_inputs = [false; 3];
         self.error = None;
@@ -111,6 +126,9 @@ impl CropPanel {
         match next.constrained(self.source) {
             Ok(next) => {
                 self.draft = next;
+                if !matches!(next.aspect, CropAspect::Free) {
+                    self.locked_aspect = next.aspect;
+                }
                 self.error = None;
                 self.sync_inputs = true;
                 cx.emit(CropEvent::Preview(next));
@@ -137,6 +155,7 @@ impl CropPanel {
         }
     }
     pub fn straighten_line(&mut self, a: [f64; 2], b: [f64; 2], cx: &mut Context<Self>) {
+        self.straighten_active = false;
         match self.draft.straighten_line(a, b, self.source) {
             Ok(next) => self.preview(next, cx),
             Err(error) => {
@@ -170,10 +189,12 @@ impl CropPanel {
         cx.notify();
     }
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        self.draft = self.baseline;
+        // LightCraft exits crop with Esc without undoing the visible edit.
+        self.baseline = self.draft;
+        self.straighten_active = false;
         self.error = None;
         self.sync_inputs = true;
-        cx.emit(CropEvent::Cancel(self.baseline));
+        cx.emit(CropEvent::Apply(self.draft));
         cx.notify();
     }
     fn rotate(&mut self, clockwise: bool, cx: &mut Context<Self>) {
@@ -209,26 +230,31 @@ impl CropPanel {
                         } | InputEvent::Blur
                     ) && panel.dirty_inputs[index]
                     {
+                        if index > 0 {
+                            if matches!(
+                                event,
+                                InputEvent::PressEnter {
+                                    secondary: false,
+                                    ..
+                                }
+                            ) {
+                                panel.apply_custom(cx);
+                            }
+                            return;
+                        }
                         panel.dirty_inputs[index] = false;
                         let text = input.read(cx).value();
-                        let result = text.trim().parse::<f64>();
+                        let result = text
+                            .trim()
+                            .trim_end_matches('°')
+                            .trim()
+                            .replace(',', ".")
+                            .parse::<f64>();
                         let mut next = panel.draft;
                         match result {
                             Ok(value) if value.is_finite() => {
-                                if index == 0 {
-                                    next.straighten = value;
-                                } else {
-                                    let (mut width, mut height) = match next.aspect {
-                                        CropAspect::Custom { width, height } => (width, height),
-                                        _ => (1.0, 1.0),
-                                    };
-                                    if index == 1 {
-                                        width = value;
-                                    } else {
-                                        height = value;
-                                    }
-                                    next.aspect = CropAspect::Custom { width, height };
-                                }
+                                next.straighten =
+                                    (value.clamp(-45.0, 45.0) * 100.0).round() / 100.0;
                                 panel.preview(next, cx);
                                 if panel.error.is_none() {
                                     cx.emit(CropEvent::FinishPreview(panel.draft));
@@ -247,6 +273,35 @@ impl CropPanel {
             self.subscriptions.push(subscription);
         }
     }
+    fn apply_custom(&mut self, cx: &mut Context<Self>) {
+        let value = |index: usize| {
+            self.inputs[index]
+                .read(cx)
+                .value()
+                .trim()
+                .replace(',', ".")
+                .parse::<f64>()
+        };
+        match (value(1), value(2)) {
+            (Ok(width), Ok(height)) => {
+                let mut next = self.draft;
+                next.aspect = CropAspect::Custom { width, height };
+                self.dirty_inputs[1] = false;
+                self.dirty_inputs[2] = false;
+                self.preview(next, cx);
+                if self.error.is_none() {
+                    cx.emit(CropEvent::FinishPreview(self.draft));
+                    if let Some(popup)=self.aspect_popup.take().and_then(|popup|popup.upgrade()) {
+                        popup.update(cx,|_,cx|cx.emit(gpui_kit::DismissEvent));
+                    }
+                }
+            }
+            _ => {
+                self.error = Some("请输入有效的宽高比例".into());
+                cx.notify();
+            }
+        }
+    }
 }
 impl Render for CropPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -261,7 +316,7 @@ impl Render for CropPanel {
             });
             let (w, h) = match self.draft.aspect {
                 CropAspect::Custom { width, height } => (width, height),
-                _ => (1.0, 1.0),
+                _ => (3.0, 2.0),
             };
             for (index, (input, value)) in self
                 .inputs
@@ -269,7 +324,7 @@ impl Render for CropPanel {
                 .zip([self.draft.straighten, w, h])
                 .enumerate()
             {
-                if self.focused_inputs[index] {
+                if self.focused_inputs[index] || self.dirty_inputs[index] {
                     continue;
                 }
                 input.update(cx, |state, cx| {
@@ -279,53 +334,72 @@ impl Render for CropPanel {
             self.sync_inputs = false;
         }
         let choices = [
-            ("原始", CropAspect::Original),
             ("自由", CropAspect::Free),
-            ("1:1", CropAspect::Square),
-            ("4:5", CropAspect::FourFive),
-            ("8.5:11", CropAspect::EightFiveEleven),
-            ("5:7", CropAspect::FiveSeven),
-            ("4:3", CropAspect::FourThree),
-            ("3:2", CropAspect::ThreeTwo),
-            ("16:9", CropAspect::SixteenNine),
-            ("16:10", CropAspect::SixteenTen),
+            ("原始", CropAspect::Original),
+            ("1 × 1", CropAspect::Square),
+            ("4 × 5 / 8 × 10", CropAspect::FourFive),
+            ("8.5 × 11", CropAspect::EightFiveEleven),
+            ("5 × 7", CropAspect::FiveSeven),
             (
-                "自定义",
+                "2 × 3 / 4 × 6",
                 CropAspect::Custom {
-                    width: 1.0,
-                    height: 1.0,
+                    width: 2.0,
+                    height: 3.0,
                 },
             ),
+            ("4 × 3", CropAspect::FourThree),
+            ("16 × 9", CropAspect::SixteenNine),
+            ("16 × 10", CropAspect::SixteenTen),
         ];
-        let aspects = choices
-            .into_iter()
-            .enumerate()
-            .map(|(index, (label, aspect))| {
-                let active =
-                    std::mem::discriminant(&self.draft.aspect) == std::mem::discriminant(&aspect);
-                div()
-                    .id(("crop-aspect", index))
-                    .h(px(28.0))
-                    .px_2()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(theme::rgb(if active {
-                        theme::ACCENT
-                    } else {
-                        theme::RAISED_BG
-                    }))
-                    .text_color(theme::rgb(if active {
-                        theme::ON_ACCENT
-                    } else {
-                        theme::TEXT_SECONDARY
-                    }))
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        let mut next = panel.draft;
-                        next.aspect = aspect;
-                        panel.preview(next, cx);
-                    }))
-                    .child(label)
+        let label = choices
+            .iter()
+            .find(|(_, aspect)| *aspect == self.draft.aspect)
+            .map(|(label, _)| (*label).to_owned())
+            .unwrap_or_else(|| "自定义".into());
+        let view = cx.entity();
+        let width = self.inputs[1].clone();
+        let height = self.inputs[2].clone();
+        let aspects = Button::new("crop-aspect-menu")
+            .label(format!("{label} ▾"))
+            .dropdown_menu(move |mut menu, _, menu_cx| {
+                let popup=menu_cx.entity().downgrade();
+                view.update(menu_cx,|panel,_|panel.aspect_popup=Some(popup));
+                for (label, aspect) in choices {
+                    let view = view.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        view.update(cx, |panel, cx| {
+                            let mut next = panel.draft;
+                            next.aspect = aspect;
+                            panel.preview(next, cx);
+                        });
+                    }));
+                }
+                let view = view.clone();
+                let width = width.clone();
+                let height = height.clone();
+                menu.separator().item(PopupMenuItem::element(move |_, _| {
+                    div()
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child("自定义")
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .items_center()
+                                .child(Input::new(&width).w(px(75.0)))
+                                .child("×")
+                                .child(Input::new(&height).w(px(75.0))),
+                        )
+                        .child(Button::new("crop-custom-apply").label("应用").on_click({
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |panel, cx| panel.apply_custom(cx));
+                            }
+                        }))
+                }))
             });
         let rotate = div().flex().gap_2().children(
             [("向左 90°", false), ("向右 90°", true)]
@@ -376,20 +450,6 @@ impl Render for CropPanel {
                     .child(label)
             }),
         );
-        let custom = matches!(self.draft.aspect, CropAspect::Custom { .. }).then(|| {
-            div()
-                .flex()
-                .gap_2()
-                .items_center()
-                .child(Input::new(&self.inputs[1]))
-                .child(":")
-                .child(Input::new(&self.inputs[2]))
-        });
-        let native = self
-            .draft
-            .frame(self.source)
-            .map(|f| f.native_size())
-            .unwrap_or((0, 0));
         div()
             .w_full()
             .flex()
@@ -399,94 +459,100 @@ impl Render for CropPanel {
             .bg(theme::rgb(theme::PANEL_BG))
             .text_sm()
             .text_color(theme::rgb(theme::TEXT_PRIMARY))
-            .child(div().child("裁剪与旋转").text_base())
-            .child(
-                div().flex().flex_wrap().gap_1().children(
-                    super::crop_guides::CropGuide::ALL
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, (guide, label))| {
-                            div()
-                                .id(("crop-guide", i))
-                                .px_2()
-                                .py_1()
-                                .text_xs()
-                                .bg(theme::rgb(if self.guide == guide {
-                                    theme::RAISED_BORDER
-                                } else {
-                                    theme::PANEL_BG
-                                }))
-                                .child(label)
-                                .on_click(cx.listener(move |panel, _, _, cx| {
-                                    panel.guide = guide;
-                                    cx.emit(CropEvent::Guide(guide, panel.guide_orientation));
-                                    cx.notify();
-                                }))
-                        }),
-                ),
-            )
-            .child(
-                div()
-                    .id("crop-guide-orientation")
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .child("翻转叠加方向")
-                    .on_click(cx.listener(|panel, _, _, cx| {
-                        panel.guide_orientation = (panel.guide_orientation + 1) % 4;
-                        cx.emit(CropEvent::Guide(panel.guide, panel.guide_orientation));
+            .capture_key_down(
+                cx.listener(|panel, event: &gpui_kit::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" && panel.focused_inputs[0] {
+                        panel.inputs[0].update(cx, |state, cx| {
+                            state.set_value(format!("{:.2}", panel.draft.straighten), window, cx)
+                        });
+                        panel.dirty_inputs[0] = false;
+                        panel.focused_inputs[0] = false;
+                        window.blur(cx);
+                        cx.stop_propagation();
                         cx.notify();
-                    })),
+                    }
+                }),
             )
-            .child(
-                div()
-                    .text_color(theme::rgb(theme::TEXT_SECONDARY))
-                    .child("比例"),
-            )
-            .child(div().flex().flex_wrap().gap_1().children(aspects))
-            .children(custom)
-            .child(rotate)
-            .child(flips)
+            .child(div().child("裁剪").text_base())
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child("拉直角度")
-                    .child(div().w(px(88.0)).child(Input::new(&self.inputs[0]))),
+                    .child("比例")
+                    .child(aspects)
+                    .child(
+                        Button::new("crop-aspect-lock")
+                            .label(if matches!(self.draft.aspect, CropAspect::Free) {
+                                "解锁"
+                            } else {
+                                "锁定"
+                            })
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                let mut next = panel.draft;
+                                next.aspect = if matches!(next.aspect, CropAspect::Free) {
+                                    panel.locked_aspect
+                                } else {
+                                    CropAspect::Free
+                                };
+                                panel.preview(next, cx);
+                            })),
+                    ),
+            )
+            .child(rotate)
+            .child(flips)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(
+                        Button::new("crop-aspect-swap")
+                            .ghost()
+                            .small()
+                            .label("交换比例")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                let mut next = panel.draft;
+                                if let Ok(Some(ratio)) =
+                                    next.aspect.ratio(panel.source, next.quarter_turns)
+                                {
+                                    next.aspect = CropAspect::Custom {
+                                        width: 1.0,
+                                        height: ratio,
+                                    };
+                                    panel.preview(next, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("crop-reset")
+                            .ghost()
+                            .small()
+                            .label("重置")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.preview(CropSettings::default(), cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(theme::rgb(theme::TEXT_SECONDARY))
+                    .child("拉直"),
             )
             .child(Slider::new(&self.angle))
             .child(
                 div()
-                    .id("crop-straighten")
-                    .h(px(30.0))
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .bg(theme::rgb(theme::RAISED_BG))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CropEvent::StraightenTool)))
-                    .child("画线拉直"),
-            )
-            .child(
-                div()
-                    .id("crop-auto-straighten")
-                    .px_2()
-                    .py_2()
-                    .cursor_pointer()
-                    .text_sm()
-                    .child("自动拉直")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(CropEvent::AutoStraighten))),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme::rgb(theme::TEXT_SECONDARY))
-                    .child(format!("输出 {} × {} 像素", native.0, native.1)),
-            )
-            .children(
-                self.error
-                    .clone()
-                    .map(|error| div().text_color(theme::rgb(0xff7878)).child(error)),
+                    .justify_between()
+                    .child("角度")
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().w(px(88.0)).child(Input::new(&self.inputs[0])))
+                            .child("°"),
+                    ),
             )
             .child(
                 div()
@@ -494,42 +560,118 @@ impl Render for CropPanel {
                     .gap_2()
                     .child(
                         div()
-                            .id("crop-reset")
-                            .flex_1()
+                            .id("crop-straighten")
                             .h(px(30.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(theme::rgb(theme::RAISED_BG))
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.preview(CropSettings::default(), cx)
+                            .flex_1()
+                            .bg(theme::rgb(if self.straighten_active {
+                                theme::ACCENT
+                            } else {
+                                theme::RAISED_BG
                             }))
-                            .child("重置"),
+                            .text_color(theme::rgb(if self.straighten_active {
+                                theme::ON_ACCENT
+                            } else {
+                                theme::TEXT_PRIMARY
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|panel, event: &gpui_kit::MouseDownEvent, _, cx| {
+                                    if event.click_count >= 2 {
+                                        panel.straighten_active = false;
+                                        cx.emit(CropEvent::StraightenTool(false));
+                                        cx.emit(CropEvent::AutoStraighten);
+                                    } else {
+                                        panel.straighten_active = !panel.straighten_active;
+                                        cx.emit(CropEvent::StraightenTool(panel.straighten_active));
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child("拉直工具"),
                     )
                     .child(
                         div()
-                            .id("crop-cancel")
-                            .flex_1()
-                            .h(px(30.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(theme::rgb(theme::RAISED_BG))
-                            .on_click(cx.listener(|panel, _, _, cx| panel.cancel(cx)))
-                            .child("取消"),
-                    )
-                    .child(
-                        div()
-                            .id("crop-apply")
-                            .flex_1()
-                            .h(px(30.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(theme::rgb(theme::ACCENT))
-                            .on_click(cx.listener(|panel, _, _, cx| panel.apply(cx)))
-                            .child("应用"),
+                            .id("crop-auto-straighten")
+                            .px_2()
+                            .py_2()
+                            .cursor_pointer()
+                            .text_sm()
+                            .child("自动")
+                            .on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(CropEvent::AutoStraighten)),
+                            ),
                     ),
+            )
+            .child(
+                div()
+                    .text_color(theme::rgb(theme::TEXT_SECONDARY))
+                    .child("叠加参考线"),
+            )
+            .children(
+                super::crop_guides::CropGuide::ALL
+                    .chunks(4)
+                    .enumerate()
+                    .map(|(row, guides)| {
+                        div()
+                            .flex()
+                            .gap_1()
+                            .children(guides.iter().copied().enumerate().map(
+                                |(column, (guide, label))| {
+                                    div()
+                                        .id(("crop-guide", row * 4 + column))
+                                        .flex_1()
+                                        .h(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_xs()
+                                        .bg(theme::rgb(if self.guide == guide {
+                                            theme::ACCENT
+                                        } else {
+                                            theme::RAISED_BG
+                                        }))
+                                        .text_color(theme::rgb(if self.guide == guide {
+                                            theme::ON_ACCENT
+                                        } else {
+                                            theme::TEXT_SECONDARY
+                                        }))
+                                        .child(label)
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            panel.guide = guide;
+                                            cx.emit(CropEvent::Guide(
+                                                guide,
+                                                panel.guide_orientation,
+                                            ));
+                                            cx.notify();
+                                        }))
+                                },
+                            ))
+                    }),
+            )
+            .children(
+                matches!(
+                    self.guide,
+                    super::crop_guides::CropGuide::Triangle | super::crop_guides::CropGuide::Spiral
+                )
+                .then(|| {
+                    Button::new("crop-guide-orientation")
+                        .ghost()
+                        .small()
+                        .label("翻转叠加方向")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.guide_orientation = (panel.guide_orientation + 1) % 4;
+                            cx.emit(CropEvent::Guide(panel.guide, panel.guide_orientation));
+                            cx.notify();
+                        }))
+                }),
+            )
+            .children(
+                self.error
+                    .clone()
+                    .map(|error| div().text_color(theme::rgb(0xff7878)).child(error)),
             )
     }
 }

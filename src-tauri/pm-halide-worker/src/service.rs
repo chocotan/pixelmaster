@@ -18,12 +18,58 @@ use pm_render_contract::{
     TensorSlotDescriptor, TENSOR_ALIGNMENT,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::fd::{AsFd, OwnedFd};
-use std::time::Duration;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
 
 const MAX_IN_FLIGHT_AI: usize = 8;
 const MAX_FINISHED_AI: usize = 64;
 const MAX_USED_MAPPINGS: usize = 65_536;
+
+// Ported from LightCraft b70ae174 crates/ui-egui/src/render.rs::trim_when_idle:
+// no pending work for 3 seconds, then trim once until the next request.
+const IDLE_TRIM: Duration = pm_render_contract::memory::IDLE_TRIM;
+
+fn wait_for_request(socket: &ProtocolSocket, timeout: Duration) -> ProtocolResult<bool> {
+    let started = Instant::now();
+    loop {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        let millis = remaining.as_millis() + u128::from(remaining.subsec_nanos() % 1_000_000 != 0);
+        let mut descriptor = libc::pollfd {
+            fd: socket.as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: descriptor points to one valid pollfd for the live socket,
+        // and poll writes only its revents field. It changes no socket options.
+        let status =
+            unsafe { libc::poll(&mut descriptor, 1, millis.min(i32::MAX as u128) as i32) };
+        if status > 0 {
+            if descriptor.revents & libc::POLLNVAL != 0 {
+                return Err(std::io::Error::from_raw_os_error(libc::EBADF).into());
+            }
+            // recv reports hangup/errors using the existing protocol error path.
+            return Ok(true);
+        }
+        if status == 0 {
+            return Ok(false);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
+}
+
+fn recv_when_idle(
+    socket: &ProtocolSocket,
+    trim: impl FnOnce() -> ProtocolResult<()>,
+) -> ProtocolResult<Packet> {
+    if !wait_for_request(socket, IDLE_TRIM)? {
+        trim()?;
+    }
+    // After trimming, block without a timer: one reclamation per idle interval.
+    socket.recv()
+}
 
 #[derive(Debug)]
 struct MappingReceiveError {
@@ -318,7 +364,14 @@ pub fn serve_with_test_configuration(
             request_id,
             message,
             mut fds,
-        } = socket.recv()?;
+        } = recv_when_idle(&socket, || {
+            #[cfg(feature = "halide-aot")]
+            state.cache.trim_device_cache().map_err(|error| {
+                ProtocolError::State(format!("idle GPU-cache reclamation failed: {error:#}"))
+            })?;
+            eprintln!("[pm-halide-worker] idle GPU-cache reclaimed after 3 seconds");
+            Ok(())
+        })?;
         if !state.test_request_delay.is_zero() {
             std::thread::sleep(state.test_request_delay);
         }
@@ -1436,6 +1489,73 @@ fn take_one_fd(fds: &mut Vec<std::os::fd::OwnedFd>) -> ProtocolResult<std::os::f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_requests_and_disconnects_do_not_trigger_idle_trim() {
+        let (client, worker) = ProtocolSocket::pair().unwrap();
+        assert!(!wait_for_request(&worker, Duration::ZERO).unwrap());
+        client.send(1, &Message::HealthCheck, &[]).unwrap();
+        assert_eq!(
+            recv_when_idle(&worker, || panic!("queued request must prevent trimming"))
+                .unwrap()
+                .request_id,
+            1
+        );
+        drop(client);
+        assert!(matches!(
+            recv_when_idle(&worker, || panic!("disconnect must prevent trimming")),
+            Err(ProtocolError::ConnectionClosed)
+        ));
+    }
+
+    #[test]
+    fn idle_trim_runs_once_then_rearms_after_a_request() {
+        let (client, worker) = ProtocolSocket::pair().unwrap();
+        client.set_timeout(Duration::from_secs(2)).unwrap();
+        let (trimmed, trims) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let packet = recv_when_idle(&worker, || {
+                    trimmed.send(Instant::now()).unwrap();
+                    Ok(())
+                })?;
+                worker.send(
+                    packet.request_id,
+                    &Message::Ack {
+                        acked_request_id: packet.request_id,
+                    },
+                    &[],
+                )?;
+            }
+            ProtocolResult::Ok(())
+        });
+        let first_trim = trims.recv_timeout(IDLE_TRIM * 2).unwrap();
+        assert!(first_trim.duration_since(started) >= IDLE_TRIM);
+        assert!(matches!(
+            trims.recv_timeout(IDLE_TRIM + Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        client.send(1, &Message::HealthCheck, &[]).unwrap();
+        assert_eq!(client.recv().unwrap().request_id, 1);
+        let resumed = Instant::now();
+        let second_trim = trims.recv_timeout(IDLE_TRIM * 2).unwrap();
+        // Ack receipt can lag the start of the service's next idle interval.
+        assert!(second_trim.duration_since(resumed) >= IDLE_TRIM - Duration::from_millis(100));
+        client.send(2, &Message::HealthCheck, &[]).unwrap();
+        assert_eq!(client.recv().unwrap().request_id, 2);
+        thread.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn idle_trim_errors_propagate_without_receiving_another_request() {
+        let (_client, worker) = ProtocolSocket::pair().unwrap();
+        let error = recv_when_idle(&worker, || {
+            Err(ProtocolError::State("native readback failed".into()))
+        })
+        .unwrap_err();
+        assert!(matches!(error, ProtocolError::State(detail) if detail == "native readback failed"));
+    }
 
     #[test]
     fn mapping_history_rejects_duplicates_and_fails_closed_without_eviction() {

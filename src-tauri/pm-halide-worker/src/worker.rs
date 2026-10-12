@@ -32,6 +32,12 @@ pub struct CacheManager {
 }
 
 impl CacheManager {
+    pub fn trim_device_cache(&mut self) -> Result<()> {
+        if let Some(source)=self.active.as_mut() {
+            source.native.trim_device_cache()?;
+        }
+        Ok(())
+    }
     pub fn load_bayer(&mut self,mapping:ReadOnlyMapping,metadata:pm_render_contract::BayerMetadata,expected:u64)->Result<()> {
         let source=self.active.as_mut().ok_or_else(||anyhow::anyhow!("Bayer load requires a developed original"))?;
         let active=source.mapping.descriptor();let d=mapping.descriptor();

@@ -13,6 +13,15 @@ Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.
 | `crates/color/src/perceptual.rs` | `64c0f55d2e0266ba09d98d79dee015b970e176bc9c6248ebcd0fcec38d78fcb5` | same: OkLab forward/inverse transforms |
 | `crates/pipeline/src/tone.rs` | `b42862a7b4fb2cbf3670ad493366259922bd0eafc6da364dc7266723f0fe6dbb` | `halide/generator/graph/common.h`: short SDR highlight shoulder |
 | `crates/preview/src/lru.rs` | `b5aa56e9f872e2c48f0301428a47552c338bc6654dfb76628b39d9dda4df1638` | `gpui/src/thumbnails.rs`: cost-bounded LRU with unused operations removed |
+| `crates/engine/src/memory.rs` | `d5017948fa8e977b59469c734495ac1e727243aa526729b9a118db74823297c3` | `pm-render-contract/src/memory.rs`: default budget, shares, urgent/background weighted decode gate |
+| `crates/engine/src/media.rs` | `023f6d984b9c5dc495fe8693902420edd79f28788dbd9e4ef13580e4d9999e50` | same: rendered-thumbnail LRU share |
+| `crates/ui-egui/src/render.rs` | `c520e2a4a77a737efe27b2edf2629bd3e0abbce0d19c39c65b60d98981ec3876` | same: three-second idle policy; worker serialized reclamation |
+| `crates/gpu/src/ctx.rs` | `daa85b18bbe52352b02fa095893d4172029719f5fbaf8bc6c5fa10e68c56f80a` | worker adaptation of safe release after completed GPU work, using existing Halide APIs |
+| `crates/gpu/src/lib.rs` | `e8d86e20182f0307c392db1f91deac88e80a4f26167eae3feb03a43763002cbd` | worker adaptation of idle shared-source device release |
+| `crates/ui-egui/src/widgets.rs` | `fc73adf1fb3a0355f96c76b07d98c16d3c8cdef65579fc695b198e33b551a81c` | `gpui/src/widgets/reset_slider.rs`: eight-band mixer gradient stops |
+| `crates/ui-egui/src/panels/edit.rs` | `e5dc1e4cffa7adc8027c9e1fd65676598b00c2854df403b2959d16822327e9c4` | GPUI three grading wheels, upstream direction/rounding/layout/reset |
+| `crates/ui-egui/src/panels/right.rs` | `02e9a2f61b8d437238c3233b38dd3cd8f8618ad9a51100565e9d749bfebe41df` | GPUI crop control order, aspect/custom menu, lock/swap, guides and straighten |
+| `crates/ui-egui/src/panels/detail.rs` | `eedc7f2512313854623ec02908eeb632984914416ea5f313346073118aa8c5a4` | GPUI cross handles, outside rotation, double-click completion, modifier straighten |
 | `LICENSE-MIT` | `1470a5d44a88a9d385d9530763ea411ca199670d07f561a61d54256323972b92` | `docs/third-party/lightcraft-LICENSE-MIT.txt` |
 | `crates/pipeline/src/finish.rs` | `c5fe370bed18e0052060738afaf22930140d7470f3fe473632f8d513467aae09` | `graph/composition.h`, `tone_color.cpp`: four-region parametric curve, HDR/SDR rendition and existing color/effect controls |
 | `crates/pipeline/src/spots.rs` | `6d3d3f8371e9f24fcd9b7cb4075bf05c25c56e0336a0beec7f8679e5048b10dd` | `graph/remove.h`: source ranking, Heal/Clone/Remove |
@@ -57,7 +66,7 @@ values, `SRGB.to_space(REC2020)`, `ColorOps::new(...).apply(..., 0, 0)` and
 Tolerance is 0.00002 in unclamped linear RGB, including negative output channels.
 The native generator contract separately checks full render behavior,
 preview/export agreement, neutral identity, masks, monotonic exposure, grain,
-and tiled export. Current AOT pipeline revision is 28, render schema 16,
+and tiled export. Current AOT pipeline revision is 29, render schema 16,
 typed parameter schema 15 and wire contract 7; the fixed parameter bank remains
 1792 floats.
 
@@ -71,10 +80,11 @@ LightCraft's pure-Rust neural runtime or wgpu kernels is imported.
 ## Resource and response boundaries
 
 LightCraft's cost-budget and per-slot request replacement are adapted to the
-existing PixelMaster bridge. Each thumbnail cache has a 32 MiB budget accounting
+existing PixelMaster bridge. The rendered-thumbnail LRU uses upstream's
+`min(128 MiB, cache_share / 4)` budget (128 MiB at the default 1.5 GiB budget), accounting
 for JPEG bytes plus a conservative 256-square RGBA decode per entry; pending
 requests are capped at 32 and failures at 256 entries. GPUI may hold additional
-image/texture references; this is not a 32 MiB budget for the whole application.
+image/texture references; this is not a budget for the whole application.
 Filmstrip/gallery items request and touch their thumbnail only when their
 prepaint bounds intersect the scroll container's content mask. Offscreen render
 reads use peek, and gallery construction no longer queues every project cover.

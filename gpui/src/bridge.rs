@@ -882,6 +882,7 @@ impl RenderBridge {
                                 state.last_gpu_ms = Some(gpu_ms);
                                 state.engine_status = crate::state::EngineStatus::Ready;
                                 state.frame_at = Some(std::time::Instant::now());
+                                state.trim_view_stages(cx);
                                 // Keep the existing native-resolution window while
                                 // its replacement renders; never flash the softer base.
                                 // 只在完全没有原图层时取一次；尺寸变化的 identity
@@ -920,6 +921,7 @@ impl RenderBridge {
                                 if let Some(previous) = state.hires_source.take() {
                                     cx.drop_image(previous, None);
                                 }
+                                state.trim_view_stages(cx);
                                 cx.refresh_windows();
                                 cx.notify();
                             });
@@ -945,6 +947,7 @@ impl RenderBridge {
                                     }
                                     state.hires_rect = [origin_x, origin_y, width, height];
                                 }
+                                state.trim_view_stages(cx);
                                 cx.refresh_windows();
                                 cx.notify();
                             });
@@ -2588,7 +2591,6 @@ fn analysis_loop(
     epoch: Arc<AtomicU64>,
     models_dir: PathBuf,
 ) {
-    let mut analyzer = NativePhotoAnalyzer::new(models_dir.clone());
     eprintln!(
         "[pixelmaster] analysis thread ready models={}",
         models_dir.display()
@@ -2603,7 +2605,11 @@ fn analysis_loop(
             ))
         } else {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pm_engine::decode_file(&request.path)
+                // Model sessions own CUDA arenas. Keep them for this analysis
+                // only; retaining the analyzer on an idle thread pins every
+                // model's peak workspace for the lifetime of the application.
+                let mut analyzer = NativePhotoAnalyzer::new(models_dir.clone());
+                pm_render_contract::memory::in_background(||pm_engine::decode_file(&request.path))
                     .with_context(|| format!("analysis decode {}", request.path.display()))
                     .and_then(|decoded| analyzer.analyze(&decoded))
             })).unwrap_or_else(|_| Err(anyhow::anyhow!("ONNX Runtime initialization panicked; check libonnxruntime.so / ORT_DYLIB_PATH")))

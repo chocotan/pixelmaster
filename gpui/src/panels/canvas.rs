@@ -34,6 +34,7 @@ pub struct CanvasView {
     )>,
     straighten_armed: bool,
     straighten_start: Option<[f64; 2]>,
+    crop_rotate:Option<(pm_engine::crop::CropSettings,f64)>,
     crop_guide: (super::crop_guides::CropGuide, u8),
     point_sample_hold: bool,
     zoom: f32,
@@ -132,6 +133,7 @@ impl CanvasView {
                     view.hires_sent = None;
                     view.crop_tool = None;
                     view.crop_drag = None;
+                    view.crop_rotate=None;
                     view.straighten_start = None;
                 }
                 cx.notify();
@@ -149,6 +151,7 @@ impl CanvasView {
             crop_drag: None,
             straighten_armed: false,
             straighten_start: None,
+            crop_rotate:None,
             crop_guide: (super::crop_guides::CropGuide::Thirds, 0),
             point_sample_hold: false,
             zoom: 1.0,
@@ -172,6 +175,7 @@ impl CanvasView {
     ) {
         self.crop_tool = crop;
         self.crop_drag = None;
+        self.crop_rotate=None;
         self.straighten_armed = false;
         self.straighten_start = None;
         cx.notify();
@@ -189,8 +193,8 @@ impl CanvasView {
         cx.notify();
     }
 
-    pub fn start_straighten(&mut self, cx: &mut Context<Self>) {
-        self.straighten_armed = true;
+    pub fn start_straighten(&mut self, active:bool,cx: &mut Context<Self>) {
+        self.straighten_armed = active;
         self.straighten_start = None;
         cx.notify();
     }
@@ -751,7 +755,7 @@ impl Render for CanvasView {
                     }
                     if let Some(crop) = view.crop_tool.clone() {
                         if let Some((p, display)) = view.crop_point(event.position, cx) {
-                            if view.straighten_armed {
+                            if view.straighten_armed || event.modifiers.control || event.modifiers.platform {
                                 view.straighten_start = Some(p);
                             } else {
                                 let panel = crop.read(cx);
@@ -762,7 +766,13 @@ impl Render for CanvasView {
                                     display,
                                     10.0,
                                 ) {
+                                    if event.click_count>=2 && handle==pm_engine::crop::CropHandle::Move {
+                                        crop.update(cx,|panel,cx|panel.apply(cx));return;
+                                    }
                                     view.crop_drag = Some((panel.settings(), handle, p));
+                                } else {
+                                    view.crop_rotate=Some((panel.settings(),((p[1]-0.5)*display[1]).atan2((p[0]-0.5)*display[0])));
+                                    view.last_pointer=Some(event.position);
                                 }
                             }
                         }
@@ -781,6 +791,15 @@ impl Render for CanvasView {
                     }
                     view.update(cx, |view, cx| {
                         if view.point_sample_hold || view.editor.read(cx).point_picker {
+                            return;
+                        }
+                        if let (Some(crop),Some((start,a0)))=(view.crop_tool.clone(),view.crop_rotate) {
+                            if let Some((p,display))=view.crop_point(event.position,cx) {
+                                // LightCraft detail.rs::crop_handles rotation gesture (MIT).
+                                let a=((p[1]-0.5)*display[1]).atan2((p[0]-0.5)*display[0]);
+                                let mut next=start;next.straighten=((start.straighten+(a-a0).to_degrees()).clamp(-45.0,45.0)*100.0).round()/100.0;
+                                crop.update(cx,|panel,cx|panel.preview(next,cx));view.last_pointer=Some(event.position);cx.notify();
+                            }
                             return;
                         }
                         if let (Some(crop), Some((start, handle, origin))) =
@@ -823,6 +842,7 @@ impl Render for CanvasView {
                             view.straighten_armed = false;
                         }
                         view.crop_drag = None;
+                        view.crop_rotate=None;
                         view.point_sample_hold = false;
                         view.last_pointer = None;
                         cx.notify();
@@ -844,6 +864,7 @@ impl Render for CanvasView {
                 move |_, _, cx| {
                     view.update(cx, |view, cx| {
                         view.crop_drag = None;
+                        view.crop_rotate=None;
                         view.point_sample_hold = false;
                         view.straighten_start = None;
                         view.last_pointer = None;
@@ -898,6 +919,15 @@ impl Render for CanvasView {
                 viewport = viewport.child(remove);
             }
             if let Some(mask)=mask_canvas {viewport=viewport.child(mask);}
+            if self.crop_rotate.is_some() {
+                if let (Some(pointer),Some(crop))=(self.last_pointer,self.crop_tool.as_ref()) {
+                    let x=(f32::from(pointer.x-self.viewport_origin.x)+18.0).clamp(0.0,(f32::from(self.viewport_size.width)-90.0).max(0.0));
+                    let y=(f32::from(pointer.y-self.viewport_origin.y)+14.0).clamp(0.0,(f32::from(self.viewport_size.height)-28.0).max(0.0));
+                    viewport=viewport.child(div().absolute().left(px(x)).top(px(y)).px_2().py_1()
+                        .bg(theme::rgb(theme::PANEL_BG)).text_color(theme::rgb(theme::TEXT_PRIMARY)).text_sm()
+                        .child(format!("{:.2}°",crop.read(cx).settings().straighten)));
+                }
+            }
         } else if !status.is_empty() {
             let editor = self.editor.clone();
             viewport = viewport.child(

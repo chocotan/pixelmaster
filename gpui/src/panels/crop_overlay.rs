@@ -154,14 +154,17 @@ pub fn paint_crop(
             }
         }
     }
-    for (_, p) in corners {
+    for (index, (_, p)) in corners.into_iter().enumerate() {
         let q = point(
             bounds.origin.x + bounds.size.width * p[0] as f32,
             bounds.origin.y + bounds.size.height * p[1] as f32,
         );
         let mut path = PathBuilder::stroke(px(3.0));
-        path.move_to(point(q.x - px(4.0), q.y));
-        path.line_to(point(q.x + px(4.0), q.y));
+        let half = px(if index % 2 == 0 { 6.0 } else { 4.5 });
+        path.move_to(point(q.x - half, q.y));
+        path.line_to(point(q.x + half, q.y));
+        path.move_to(point(q.x, q.y - half));
+        path.line_to(point(q.x, q.y + half));
         if let Ok(path) = path.build() {
             window.paint_path(path, rgba(0xffffffff));
         }

@@ -388,3 +388,4 @@ impl fmt::Display for ContractError {
 }
 
 impl std::error::Error for ContractError {}
+pub mod memory;

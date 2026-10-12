@@ -673,6 +673,7 @@ fn same_source_id_revision_replacement_publishes_metadata_atomically() {
             SourceMetadata {
                 as_shot_kelvin: Some(2_500.0),
                 as_shot_tint: Some(-100.0),
+                exposure_bias:None,
             },
         )
         .unwrap();
@@ -710,6 +711,7 @@ fn same_source_id_revision_replacement_publishes_metadata_atomically() {
             SourceMetadata {
                 as_shot_kelvin: Some(12_000.0),
                 as_shot_tint: Some(100.0),
+                exposure_bias:None,
             },
         )
     });
@@ -868,6 +870,7 @@ fn source_aot_distinguishes_encoding_and_does_not_apply_as_shot_metadata() {
         SourceMetadata {
             as_shot_kelvin: Some(2_500.0),
             as_shot_tint: Some(150.0),
+            exposure_bias:None,
         },
         3,
     );
@@ -1211,6 +1214,7 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
             SourceMetadata {
                 as_shot_kelvin: Some(4000.0),
                 as_shot_tint: Some(12.0),
+                exposure_bias:None,
             },
         )
         .unwrap();
@@ -3371,6 +3375,7 @@ fn explicit_retry_publishes_initial_source_metadata_contract() {
     let metadata = SourceMetadata {
         as_shot_kelvin: Some(5_200.0),
         as_shot_tint: Some(7.0),
+        exposure_bias:None,
     };
     engine
         .load_source_with_contract(

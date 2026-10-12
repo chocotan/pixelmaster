@@ -11,7 +11,6 @@ use std::{
 
 use gpui_kit::{canvas, Image, ImageFormat, IntoElement, Styled};
 
-const THUMBNAIL_BUDGET: usize = 32 << 20;
 const MAX_PENDING: usize = 32;
 const MAX_FAILURES: usize = 256;
 
@@ -87,7 +86,8 @@ pub struct ThumbnailCache {
 impl ThumbnailCache {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel::<PathBuf>();
-        let images = Arc::new(Mutex::new(Lru::new(THUMBNAIL_BUDGET)));
+        let images = Arc::new(Mutex::new(Lru::new(pm_render_contract::memory::rendered_budget(
+            pm_render_contract::memory::cache_share(pm_render_contract::memory::budget())))));
         let pending = Arc::new(Mutex::new(HashSet::new()));
         let failed = Arc::new(Mutex::new(Lru::new(MAX_FAILURES)));
         let worker_failed = failed.clone();
@@ -99,7 +99,7 @@ impl ThumbnailCache {
             .name("pixelmaster-thumbnails".into())
             .spawn(move || {
                 while let Ok(path) = rx.recv() {
-                    if let Ok(bytes) = pm_engine::thumbnail(&path, 256) {
+                    if let Ok(bytes) = pm_render_contract::memory::in_background(||pm_engine::thumbnail(&path, 256)) {
                         // Account for the JPEG and a worst-case 256-square RGBA decode.
                         // This bounds our retained images, not GPUI's separate texture cache.
                         let cost = bytes.len().saturating_add(256 * 256 * 4);

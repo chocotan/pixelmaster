@@ -95,6 +95,22 @@ int pipeline_error(int status, char *error, size_t capacity, const char *name) {
   return status;
 }
 
+template <typename T>
+int trim_device_buffer(Buffer<T> &buffer, char *error, size_t capacity) {
+  if (buffer.raw_buffer()->device == 0)
+    return 0;
+  int status = buffer.copy_to_host();
+  if (status != 0)
+    return pipeline_error(status, error, capacity, "idle cache readback");
+  status = buffer.device_free();
+  if (status != 0)
+    return pipeline_error(status, error, capacity, "idle cache device free");
+  // Retained host bytes must upload again after the device allocation is gone.
+  buffer.set_device_dirty(false);
+  buffer.set_host_dirty();
+  return 0;
+}
+
 Buffer<float> *prepare_local_controls(SourceCache *cache, Buffer<float> *masks,
                                       Buffer<uint8_t> *local_masks,
                                       Buffer<uint8_t> *custom_masks,
@@ -268,6 +284,64 @@ bool valid_inpaint_rect(uint32_t x, uint32_t y, uint32_t width, uint32_t height,
 }
 
 } // namespace
+
+extern "C" int pm_u3_source_cache_trim_device(void *handle, char *error,
+                                               size_t capacity) {
+  auto *cache = static_cast<SourceCache *>(handle);
+  if (cache == nullptr) {
+    set_error(error, capacity, "idle cache reclamation requires a source cache");
+    return 1;
+  }
+  try {
+    // LightCraft b70ae174 crates/gpu/src/lib.rs::trim_pool(0) releases the shared
+    // source; ctx.rs::Gpu::trim(0) releases unused buffers. Preserve CPU tensors.
+    int status = halide_reuse_device_allocations(nullptr, false);
+    if (status != 0)
+      return pipeline_error(status, error, capacity, "idle allocation pool release");
+    auto trim = [&](auto &buffer) {
+      return trim_device_buffer(buffer, error, capacity);
+    };
+    for (auto *buffer : {&cache->linear, &cache->cleaned, &cache->blended,
+                         &cache->blended_guide, &cache->blended_statistics,
+                         &cache->detail_guide, &cache->analysis,
+                         &cache->tone_statistics, &cache->warp,
+                         &cache->local_controls}) {
+      if ((status = trim(*buffer)) != 0)
+        return status;
+    }
+    for (auto &buffer : cache->mips)
+      if ((status = trim(buffer)) != 0)
+        return status;
+    for (auto &buffer : cache->blended_mips)
+      if ((status = trim(buffer)) != 0)
+        return status;
+    for (auto &entry : cache->mask_sidecars)
+      if ((status = trim(entry.second)) != 0)
+        return status;
+    for (auto &entry : cache->byte_sidecars)
+      if ((status = trim(entry.second)) != 0)
+        return status;
+    for (auto &entry : cache->float_sidecars)
+      if ((status = trim(entry.second)) != 0)
+        return status;
+    if ((status = trim(cache->local_masks)) != 0 ||
+        (status = trim(cache->custom_masks)) != 0)
+      return status;
+    if (cache->inpaint) {
+      if ((status = trim(cache->inpaint->atlas)) != 0 ||
+          (status = trim(cache->inpaint->patches)) != 0 ||
+          (status = trim(cache->inpaint->lookup)) != 0)
+        return status;
+    }
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, capacity, exception.what());
+    return 3;
+  } catch (...) {
+    set_error(error, capacity, "unknown idle cache reclamation failure");
+    return 3;
+  }
+}
 
 extern "C" int pm_source_install_cleaned(void *handle,halide_buffer_t *buffer,char *error,size_t capacity) {
   auto *cache=static_cast<SourceCache *>(handle);

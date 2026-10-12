@@ -146,7 +146,9 @@ impl ParamField {
             ][sector as usize],
             Self::Grading { component: 0, .. } => "色相",
             Self::Grading { component: 1, .. } => "饱和度",
-            Self::Grading { .. } => "亮度",
+            Self::Grading {wheel:0,..} => "阴影",
+            Self::Grading {wheel:1,..} => "中间调",
+            Self::Grading { .. } => "高光",
             Self::GradingBlending => "混合",
             Self::GradingBalance => "平衡",
             Self::ProfileAmount => "配置文件数量",
@@ -571,6 +573,25 @@ fn parse_slider_value(text: &str) -> Option<f32> {
         .filter(|value| value.is_finite())
 }
 
+// UI track colours ported from LightCraft widgets.rs::track_stops at b70ae174
+// (MIT, ArtCraft Team and contributors). These never process photo pixels.
+fn mixer_track_colors(sector:u8,component:u8)->Vec<u32> {
+    const BANDS:[u32;8]=[0xaa0000,0xbb6600,0xaaaa00,0x009900,0x00aaaa,0x0044cc,0x7722aa,0xaa0077];
+    fn blend(a:u32,b:u32,t:f32)->u32 {
+        [16,8,0].into_iter().fold(0,|out,shift|{
+            let x=((a>>shift)&255) as f32;let y=((b>>shift)&255) as f32;
+            out|((x+(y-x)*t).round() as u32)<<shift
+        })
+    }
+    let i=usize::from(sector).min(7);let color=BANDS[i];
+    match component {
+        0=>{let previous=BANDS[(i+7)%8];let next=BANDS[(i+1)%8];
+            [previous,blend(previous,color,0.5),color,blend(color,next,0.5),next].map(|value|blend(0,value,0.7)).to_vec()},
+        1=>vec![0x454343,blend(0x454343,color,0.6),color],
+        _=>vec![blend(0,color,0.2),blend(0,color,0.55),blend(color,0xffffff,0.35),blend(color,0xffffff,0.6)],
+    }
+}
+
 pub struct ResetSlider {
     pub field: ParamField,
     project: Entity<ProjectState>,
@@ -860,6 +881,10 @@ impl Render for ResetSlider {
             ParamField::Saturation => (0x727272, 0xD26251),
             _ => (0x5E5E5E, 0x939393),
         };
+        let track_colors=match self.field {
+            ParamField::Hsl {sector,component}=>mixer_track_colors(sector,component),
+            _=>vec![track_start,track_end],
+        };
         let always_input = matches!(self.field, ParamField::Kelvin | ParamField::Tint);
         let value_width = if always_input { 64.0 } else { 84.0 };
         let value_element = if self.editing || always_input {
@@ -961,12 +986,12 @@ impl Render for ResetSlider {
                             .top(px(6.0))
                             .left_0()
                             .w_full()
-                            .h(px(2.0))
-                            .bg(gpui_kit::linear_gradient(
-                                90.0,
-                                gpui_kit::linear_color_stop(theme::rgb(track_start), 0.0),
-                                gpui_kit::linear_color_stop(theme::rgb(track_end), 1.0),
-                            )),
+                            .h(px(if matches!(self.field,ParamField::Hsl {..}) {4.0} else {2.0}))
+                            .flex()
+                            .children(track_colors.windows(2).map(|colors|div().flex_1().h_full()
+                                .bg(gpui_kit::linear_gradient(90.0,
+                                    gpui_kit::linear_color_stop(theme::rgb(colors[0]),0.0),
+                                    gpui_kit::linear_color_stop(theme::rgb(colors[1]),1.0))))),
                     )
                     .child(
                         Slider::new(&self.slider)

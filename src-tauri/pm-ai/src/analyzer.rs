@@ -94,6 +94,7 @@ impl NativePhotoAnalyzer {
             ProxyTransform::new(decoded.width, decoded.height, proxy_width, proxy_height);
 
         let mut faces = self.scrfd()?.detect(&proxy).context("run SCRFD")?;
+        self.scrfd = None;
         // Sapiens2-seg supplies person instances for the top-down pose model.
         // The same segmentation pass is repeated below for per-person masks.
         let person_boxes = self
@@ -112,15 +113,21 @@ impl NativePhotoAnalyzer {
             })
             .unwrap_or_default();
         pose::associate_faces(&mut faces, &mut poses);
+        self.pose = OptionalModel::Unloaded;
 
         // The legacy RGBA face mask is intentionally absent. SegNeXt writes
         // authoritative face semantics directly into the persistent local bank.
         let face_mask_rgba = None;
 
         let mut slot_faces = [-1; 4];
-        let (local_tone_bank, person_count) = self
+        let instances = self
             .body_parser()
-            .map(|model| model.parse_persons(&proxy, &poses, &faces))
+            .map(|model| model.parse_persons(&proxy, &poses, &faces));
+        // Each stage produces owned CPU metadata/tensors. Its CUDA session is
+        // no longer needed by following stages; release the arena before loading
+        // the next model instead of adding every model's peak working set.
+        self.body_parser = OptionalModel::Unloaded;
+        let (local_tone_bank, person_count) = instances
             .map(|mut instances| {
                 self.apply_face_details(&proxy, &faces, &mut instances);
                 slot_faces = instances.slot_face_indices;
@@ -128,6 +135,7 @@ impl NativePhotoAnalyzer {
                 (Some(instances.local_tone_bank), person_count)
             })
             .unwrap_or((None, 0));
+        self.face_parser = OptionalModel::Unloaded;
 
         // Face and body masks are generated before the cached retouch ROI so
         // feature exclusions can be baked into its alpha once.
@@ -135,6 +143,7 @@ impl NativePhotoAnalyzer {
             .as_deref()
             .map(|bank| self.build_retouch_patches(&proxy, &faces, bank, slot_faces, transform))
             .unwrap_or_default();
+        self.retoucher = OptionalModel::Unloaded;
 
         // Matting remains available to other analysis paths, but local semantic
         // masks use only Sapiens2 segmentation labels.
@@ -145,6 +154,7 @@ impl NativePhotoAnalyzer {
                 face.regions = crate::derive_regions(face);
             }
         }
+        self.landmark = OptionalModel::Unloaded;
         let person_previews = slot_previews(&proxy, &faces, slot_faces);
         for face in &mut faces {
             transform.face_to_source(face);

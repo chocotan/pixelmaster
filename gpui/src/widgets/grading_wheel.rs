@@ -39,10 +39,8 @@ impl GradingWheel {
             return;
         };
         self.editor.update(cx, |editor, cx| {
-            if sat > 0.01 {
-                editor.params.color_grading[self.wheel][0] = hue;
-            }
-            editor.params.color_grading[self.wheel][1] = sat;
+            editor.params.color_grading[self.wheel][0] = hue.round();
+            editor.params.color_grading[self.wheel][1] = sat.round();
             cx.notify();
         });
         let editor = self.editor.clone();
@@ -67,7 +65,7 @@ fn wheel_value(bounds: Bounds<Pixels>, p: Point<Pixels>) -> Option<[f32; 2]> {
     let dx = f32::from(p.x - center.x);
     let dy = f32::from(p.y - center.y);
     Some([
-        dy.atan2(dx).to_degrees().rem_euclid(360.0),
+        (-dy).atan2(dx).to_degrees().rem_euclid(360.0),
         (dx.hypot(dy) / radius * 100.0).clamp(0.0, 100.0),
     ])
 }
@@ -81,10 +79,11 @@ impl Render for GradingWheel {
         let up = view.clone();
         div()
             .id(("grading-wheel", self.wheel))
-            .w_full()
-            .h(px(144.0))
+            .w(px(if self.wheel == 1 { 100.0 } else { 88.0 }))
+            .h(px(if self.wheel == 1 { 118.0 } else { 106.0 }))
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
             .child(
                 canvas(
                     move |bounds, _, cx| {
@@ -94,23 +93,25 @@ impl Render for GradingWheel {
                         let center = bounds.center();
                         let radius =
                             f32::from(bounds.size.width.min(bounds.size.height)) / 2.0 - 6.0;
-                        for i in 0..64 {
-                            let a = std::f32::consts::TAU * i as f32 / 64.0;
-                            let b = std::f32::consts::TAU * (i + 1) as f32 / 64.0;
+                        // LightCraft edit.rs::paint_wheel at b70ae174 (MIT):
+                        // 48 sectors, gray center, HSV saturation .75/value .8.
+                        for i in 0..48 {
+                            let a = std::f32::consts::TAU * i as f32 / 48.0;
+                            let b = std::f32::consts::TAU * (i + 1) as f32 / 48.0;
                             let mut triangle = PathBuilder::fill();
                             triangle.move_to(center);
                             triangle.line_to(point(
                                 center.x + px(radius * a.cos()),
-                                center.y + px(radius * a.sin()),
+                                center.y - px(radius * a.sin()),
                             ));
                             triangle.line_to(point(
                                 center.x + px(radius * b.cos()),
-                                center.y + px(radius * b.sin()),
+                                center.y - px(radius * b.sin()),
                             ));
                             triangle.close();
                             let hue = Hsla {
-                                h: (i as f32 + 0.5) / 64.0,
-                                s: 1.0,
+                                h: (i as f32 + 0.5) / 48.0,
+                                s: 0.6,
                                 l: 0.5,
                                 a: 1.0,
                             };
@@ -118,8 +119,8 @@ impl Render for GradingWheel {
                                 window.paint_path(
                                     path,
                                     linear_gradient(
-                                        (a + b) / 2.0 * 180.0 / std::f32::consts::PI + 90.0,
-                                        linear_color_stop(rgb(0xDDDDDD), 0.0),
+                                        -(a + b) / 2.0 * 180.0 / std::f32::consts::PI + 90.0,
+                                        linear_color_stop(rgb(0x808080), 0.0),
                                         linear_color_stop(hue, 1.0),
                                     ),
                                 );
@@ -129,7 +130,7 @@ impl Render for GradingWheel {
                         let distance = values[1].clamp(0.0, 100.0) / 100.0 * radius;
                         let position = point(
                             center.x + px(angle.cos() * distance),
-                            center.y + px(angle.sin() * distance),
+                            center.y - px(angle.sin() * distance),
                         );
                         window.paint_quad(quad(
                             Bounds::new(
@@ -144,11 +145,35 @@ impl Render for GradingWheel {
                         ));
                     },
                 )
-                .size(px(144.0)),
+                .size(px(if self.wheel == 1 { 100.0 } else { 88.0 })),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme::rgb(theme::TEXT_SECONDARY))
+                    .child(["阴影", "中间调", "高光"][self.wheel]),
             )
             .on_mouse_down(MouseButton::Left, move |event: &MouseDownEvent, _, cx| {
                 down.update(cx, |v, cx| {
                     v.project.update(cx, |p, _| p.begin_history_gesture());
+                    if event.click_count >= 2 {
+                        v.editor.update(cx, |editor, cx| {
+                            editor.params.color_grading[v.wheel][0] = 0.0;
+                            editor.params.color_grading[v.wheel][1] = 0.0;
+                            cx.notify();
+                        });
+                        let editor = v.editor.clone();
+                        v.project.update(cx, |project, cx| {
+                            if let Some(index) = project.current {
+                                project.sync_from_editor(index, editor.read(cx));
+                            }
+                            cx.notify();
+                        });
+                        v.project
+                            .update(cx, |project, _| project.end_history_gesture());
+                        let _ = v.bridge.submit_render(v.editor.read(cx).params, 4096, 4096);
+                        return;
+                    }
                     v.dragging = true;
                     v.change(event.position, cx);
                 });
@@ -186,6 +211,6 @@ mod tests {
         let right = wheel_value(bounds, point(px(138.0), px(72.0))).unwrap();
         assert_eq!(right, [0.0, 100.0]);
         let down = wheel_value(bounds, point(px(72.0), px(138.0))).unwrap();
-        assert_eq!(down, [90.0, 100.0]);
+        assert_eq!(down, [270.0, 100.0]);
     }
 }

@@ -235,6 +235,11 @@ unsafe extern "C" {
         error_capacity: usize,
     ) -> i32;
     fn pm_u3_source_cache_destroy(handle: *mut c_void);
+    fn pm_u3_source_cache_trim_device(
+        handle: *mut c_void,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
     fn pm_u3_ai_prepare_host(
         rgba: *const u8,
         rgba_len: usize,
@@ -390,6 +395,17 @@ impl NativeSourceCache {
             pm_u3_source_cache_rebuild_analysis(self.handle, error.as_mut_ptr(), error.len())
         };
         check_native(status, &error, "Halide U3 source-analysis rebuild")
+    }
+
+    pub fn trim_device_cache(&mut self) -> Result<()> {
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        // SAFETY: the cache owns the live native handle; the error buffer is
+        // writable for error.len() bytes. The serialized worker invokes this
+        // only when no native render or AI command is running.
+        let status = unsafe {
+            pm_u3_source_cache_trim_device(self.handle, error.as_mut_ptr(), error.len())
+        };
+        check_native(status, &error, "Halide source-cache device reclamation")
     }
 
     pub fn rgb_statistics(
@@ -765,6 +781,10 @@ impl NativeSourceCache {
     }
 
     pub fn rebuild_analysis(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn trim_device_cache(&mut self) -> Result<()> {
         Ok(())
     }
 
@@ -1338,6 +1358,67 @@ fn check_native(status: i32, error: &[c_char], operation: &str) -> Result<()> {
     }
     let detail = char_array(error).unwrap_or_else(|_| "invalid native error text".to_owned());
     bail!("{operation} failed ({status}): {detail}")
+}
+
+#[cfg(all(test, feature = "halide-aot"))]
+mod idle_cache_tests {
+    use super::*;
+    use pm_render_contract::{SidecarKind, SourceRgbStatisticsRegion};
+
+    #[test]
+    fn native_idle_trim_preserves_resumed_render_ai_export_and_statistics() {
+        let source: Vec<u8> = (0..8 * 8)
+            .flat_map(|pixel| {
+                [pixel as f32 / 128.0, 0.2, 0.4, 1.0]
+                    .into_iter()
+                    .flat_map(|value| half::f16::from_f32(value).to_le_bytes())
+            })
+            .collect();
+        let mut cache = NativeSourceCache::build(&source, 8, 8, SourceEncoding::LinearSrgb).unwrap();
+        cache
+            .load_render_sidecar(SidecarKind::FaceMask, &[127; 8 * 8 * 4], 8, 8, 4)
+            .unwrap();
+        cache
+            .load_local_tone(SidecarKind::SubjectMask, &[63; 8 * 8], 8, 8, 1)
+            .unwrap();
+        cache.load_custom_mask(&[191; 8 * 8], 8, 8, 1).unwrap();
+        let extent = RenderExtent::preview(8, 8).unwrap();
+        let region = RenderRegion::preview(extent);
+        let mut parameters = RenderParameterBlock::default();
+        let index = pm_render_contract::render_parameter_index::LOCAL_ADJUSTMENT_BANK;
+        let (mask,semantic)=pm_render_contract::local_adjustment_address(102).unwrap();
+        parameters.set(pm_render_contract::render_parameter_index::LOCAL_ADJUSTMENT_COUNT,1.0);
+        parameters.set(index,f32::from(mask)*32.0+f32::from(semantic));
+        parameters.set(index+1,0.75);
+        let before_ai = cache.render(extent).unwrap();
+        let before_preview = cache
+            .render_adjusted_region(region, RenderPurpose::Preview, &parameters)
+            .unwrap();
+        let before_export = cache
+            .render_adjusted_region(region, RenderPurpose::ExportTile, &parameters)
+            .unwrap();
+        let before_statistics = cache
+            .rgb_statistics(SourceRgbStatisticsRegion::WholeSourceAnalysis)
+            .unwrap();
+        let neutral=cache.render_adjusted_region(region,RenderPurpose::Preview,&RenderParameterBlock::default()).unwrap();
+        assert_ne!(before_preview,neutral,"nonzero custom local edit must exercise retained sidecars");
+        for _ in 0..2 {
+            cache.trim_device_cache().unwrap();
+            assert_eq!(cache.render(extent).unwrap(), before_ai);
+            assert_eq!(
+                cache.render_adjusted_region(region, RenderPurpose::Preview, &parameters).unwrap(),
+                before_preview
+            );
+            assert_eq!(
+                cache.render_adjusted_region(region, RenderPurpose::ExportTile, &parameters).unwrap(),
+                before_export
+            );
+            assert_eq!(
+                cache.rgb_statistics(SourceRgbStatisticsRegion::WholeSourceAnalysis).unwrap(),
+                before_statistics
+            );
+        }
+    }
 }
 
 #[cfg(feature = "halide-aot")]
