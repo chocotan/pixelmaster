@@ -13,7 +13,7 @@ use bridge::RenderBridge;
 use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
-        Disableable, Icon, IconName, Root, Sizable, Theme, ThemeMode, WindowExt,
+        Disableable, FocusTrapElement, Icon, IconName, Root, Sizable, Theme, ThemeMode, WindowExt,
     },
     *,
 };
@@ -68,6 +68,7 @@ struct PixelMaster {
     library_sidebar: bool,
     /// Lightroom-style mask navigator floating over the editing canvas.
     mask_panel_open: bool,
+    mask_focus:FocusHandle,
     left_sections: [bool; 3],
     _keyboard: Subscription,
     _state_subscriptions: Vec<Subscription>,
@@ -296,6 +297,7 @@ impl PixelMaster {
                 entities.editor.clone(),
                 entities.render.clone(),
                 bridge.clone(),
+                Some(mask_session.clone()),
             )
         });
         let gallery = cx.new(|cx| {
@@ -305,6 +307,22 @@ impl PixelMaster {
                 entities.editor.clone(),
                 bridge.clone(),
             )
+        });
+        let custom_mask_events=cx.subscribe(&custom_masks,|view,_,event:&panels::custom_masks::CustomMasksEvent,cx| {
+            match *event {
+                panels::custom_masks::CustomMasksEvent::SwitchToLocalTone(mask,semantic)=>{
+                    view.activate_mask_editor(InspectorTab::LocalTone,cx);
+                    view.local_tone.update(cx,|panel,cx|panel.select_mask(mask,semantic,cx));
+                }
+            }
+        });
+        let local_mask_events=cx.subscribe(&local_tone,|view,_,event:&panels::local_tone::LocalToneEvent,cx| {
+            view.activate_mask_editor(InspectorTab::CustomMasks,cx);
+            match *event {
+                panels::local_tone::LocalToneEvent::SwitchToCustomMasks=>{},
+                panels::local_tone::LocalToneEvent::SelectSlot(slot)=>view.mask_session.update(cx,|session,cx|session.select(slot,None,cx)),
+                panels::local_tone::LocalToneEvent::CreateTool(tool)=>view.create_mask_tool(tool,cx),
+            }
         });
         let filmstrip = cx.new(|cx| {
             FilmstripPanel::new(
@@ -328,6 +346,10 @@ impl PixelMaster {
             move |view, event, window, cx| {
                 if window.has_focused_input(cx) {
                     return;
+                }
+                if event.action.is_none() && event.keystroke.key=="tab" {
+                    if event.keystroke.modifiers.shift {window.focus_prev(cx);} else {window.focus_next(cx);}
+                    cx.notify();return;
                 }
                 let editing = editor.read(cx).editing();
                 if event.keystroke.key == "escape" && editor.read(cx).point_picker {
@@ -416,6 +438,9 @@ impl PixelMaster {
             remove_requests,
             mask_events,
             mask_requests,
+            local_mask_events,
+            custom_mask_events,
+            cx.observe(&local_tone,|_,_,cx|cx.notify()),
             cx.observe(&entities.render, |view, _, cx| { view.sync_remove_session(cx);view.sync_mask_session(cx); cx.notify(); }),
             cx.observe(&entities.editor, |view, editor, cx| {
                 view.sync_remove_session(cx);
@@ -465,6 +490,7 @@ impl PixelMaster {
             editor_panels: [true; 3],
             library_sidebar: true,
             mask_panel_open: false,
+            mask_focus:cx.focus_handle(),
             left_sections: [true; 3],
             _keyboard: keyboard,
             _state_subscriptions: subscriptions,
@@ -1226,6 +1252,44 @@ impl PixelMaster {
         let _ = self.bridge.submit_render(params, 4096, 4096);
     }
 
+    fn create_mask_tool(&mut self,tool:masks::MaskTool,cx:&mut Context<Self>) {
+        self.mask_session.update(cx,|session,cx| {
+            session.tool=tool;
+            let geometry=tool.geometry([0.5;2],session.radius,session.feather,session.density);
+            session.edit(cx,|state| {
+                let action=state.create()?;
+                if matches!(tool,masks::MaskTool::Luminance|masks::MaskTool::Color) {
+                    state.add(masks::CustomMaskComponent {operation:masks::CustomMaskOperation::Add,geometry})?;
+                }
+                Ok(action)
+            });
+        });
+    }
+
+    fn activate_mask_editor(&mut self,tab:InspectorTab,cx:&mut Context<Self>) {
+        self.finish_crop_if_open(cx);
+        let params=self.entities.editor.read(cx).params;
+        let _=self.bridge.visualize_remove(None,params);
+        self.remove_session.update(cx,|s,cx|{s.tool.visualize_spots=false;cx.notify();});
+        self.canvas.update(cx,|canvas,cx| {
+            canvas.set_crop_tool(None,cx);canvas.set_remove_canvas(None,cx);
+            canvas.set_mask_canvas((tab==InspectorTab::CustomMasks).then_some(self.mask_canvas.clone()),cx);
+        });
+        self.local_tone.update(cx,|panel,cx|panel.set_hover_target(None,cx));
+        self.entities.editor.update(cx,|editor,cx| {
+            editor.set_tool(AppMode::AiRetouch,Some(tab));
+            editor.mask_hover=None;editor.mask_overlay=None;editor.mask_overlay_enabled=false;cx.notify();
+        });
+        self.mask_panel_open=true;
+        if tab==InspectorTab::CustomMasks {
+            self.refresh_custom_overlay(self.mask_session.read(cx).state.diagnostic_slot(),cx);
+        } else {
+            let local=self.local_tone.read(cx);
+            let _=self.bridge.refresh_local_overlay(local.selected_mask() as u8,local.selected_semantic() as u8);
+        }
+        cx.notify();
+    }
+
     fn tool_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.entities.editor.read(cx).mode;
         let tab = self.entities.editor.read(cx).inspector_tab;
@@ -1261,16 +1325,9 @@ impl PixelMaster {
                     (
                         "tool-local",
                         IconName::Eye,
-                        "AI 蒙版",
+                        "蒙版",
                         AppMode::AiRetouch,
                         InspectorTab::LocalTone,
-                    ),
-                    (
-                        "tool-custom-masks",
-                        IconName::Frame,
-                        "自定义蒙版",
-                        AppMode::AiRetouch,
-                        InspectorTab::CustomMasks,
                     ),
                     (
                         "tool-portrait",
@@ -1297,13 +1354,22 @@ impl PixelMaster {
                 .into_iter()
                 .map(|(id, icon, label, target_mode, target_tab)| {
                     icon_button(id, icon, label)
-                        .bg(rgb(if mode == target_mode && tab == target_tab {
-                            theme::RAISED_BORDER
+                        .bg(rgb(if mode == target_mode && (tab == target_tab ||
+                            (target_tab==InspectorTab::LocalTone && tab==InspectorTab::CustomMasks)) {
+                            theme::ACCENT
                         } else {
                             theme::PANEL_BG
                         }))
-                        .on_click(cx.listener(move |view, _, _, cx| {
+                        .text_color(rgb(if mode==target_mode && (tab==target_tab ||
+                            (target_tab==InspectorTab::LocalTone && tab==InspectorTab::CustomMasks)) {theme::ON_ACCENT} else {theme::TEXT_PRIMARY}))
+                        .on_click(cx.listener(move |view, _, window, cx| {
                             view.editor_panels[1] = true;
+                            if target_tab == InspectorTab::LocalTone {
+                                let current=view.entities.editor.read(cx).inspector_tab;
+                                view.activate_mask_editor(if current==InspectorTab::CustomMasks {current} else {target_tab},cx);
+                                view.mask_focus.focus(window,cx);
+                                return;
+                            }
                             if target_tab == InspectorTab::Crop {
                                 view.open_crop(cx);
                                 return;
@@ -1350,7 +1416,6 @@ impl PixelMaster {
             self.entities.render.read(cx).engine_status,
             EngineStatus::Ready
         );
-        let local = tab == InspectorTab::LocalTone;
         let body = if !ready {
             div()
                 .p_3()
@@ -1368,17 +1433,16 @@ impl PixelMaster {
             self.history.clone().into_any_element()
         } else if tab == InspectorTab::Remove {
             self.remove.clone().into_any_element()
-        } else if tab==InspectorTab::CustomMasks {
-            div().id("custom-mask-inspector").h_full().overflow_y_scroll().flex().flex_col()
-                .child(self.custom_masks.clone())
-                .children(self.mask_record.map(|_|div().p_3().flex_shrink_0().flex().flex_col().gap_2()
-                    .child("局部调整").children(self.mask_rows.iter().cloned())))
+        } else if matches!(tab,InspectorTab::LocalTone|InspectorTab::CustomMasks) {
+            div().p_3().flex().flex_col().gap_3()
+                .child("蒙版")
+                .child(div().text_sm().text_color(rgb(theme::TEXT_SECONDARY)).child("AI 区域、画笔、渐变与范围蒙版在同一个面板中选择和编辑。"))
+                .child(Button::new("open-unified-masks").primary().label("打开蒙版面板")
+                    .on_click(cx.listener(|view,_,window,cx|{view.mask_panel_open=true;view.mask_focus.focus(window,cx);cx.notify();})))
                 .into_any_element()
         } else if mode == AppMode::Develop {
             div().h_full().flex().flex_col().child(self.presets.clone())
                 .child(div().flex_1().min_h_0().child(self.adjustment.clone())).into_any_element()
-        } else if local {
-            self.local_tone.clone().into_any_element()
         } else {
             self.portrait.clone().into_any_element()
         };
@@ -1737,7 +1801,11 @@ impl PixelMaster {
                 .collect::<Vec<_>>();
             (local.selected_mask(), local.selected_semantic(), created)
         };
-        let created_count = created.len();
+        let custom_selected=self.entities.editor.read(cx).inspector_tab==InspectorTab::CustomMasks;
+        let custom_state=&self.mask_session.read(cx).state;
+        let custom_entries=custom_state.active.iter().enumerate().filter(|(_,active)|**active)
+            .map(|(slot,_)|(slot,custom_state.names[slot].clone(),custom_state.selected_slot==Some(slot))).collect::<Vec<_>>();
+        let created_count = created.len()+custom_entries.len();
         let local = self.local_tone.clone();
         let close_local = local.clone();
         let close = cx.listener(move |view, _, _, cx| {
@@ -1749,10 +1817,9 @@ impl PixelMaster {
             .into_iter()
             .enumerate()
             .map(|(index, (mask, semantic))| {
-                let click_local = local.clone();
                 let hover_local = local.clone();
                 let leave_local = local.clone();
-                let active = selected_mask == mask && selected_semantic == semantic;
+                let active = !custom_selected && selected_mask == mask && selected_semantic == semantic;
                 let scope = if mask == 0 {
                     "所有人".to_string()
                 } else if mask == 1 {
@@ -1760,7 +1827,7 @@ impl PixelMaster {
                 } else {
                     format!("人物 {}", mask - 1)
                 };
-                let label = format!("{} · {}", scope, SEMANTICS[semantic]);
+                let label = format!("{}{} · {}",if active {"✓ "} else {""},scope,SEMANTICS[semantic]);
                 Button::new(("floating-created-mask", index))
                     .ghost()
                     .w_full()
@@ -1768,19 +1835,20 @@ impl PixelMaster {
                     .justify_start()
                     .px_2()
                     .bg(rgb(if active {
-                        theme::RAISED_BORDER
+                        theme::ACCENT
                     } else {
                         theme::PANEL_BG
                     }))
                     .text_color(rgb(if active {
-                        theme::TEXT_PRIMARY
+                        theme::ON_ACCENT
                     } else {
                         theme::TEXT_SECONDARY
                     }))
                     .label(label)
-                    .on_click(move |_, _, cx| {
-                        click_local.update(cx, |panel, cx| panel.select_mask(mask, semantic, cx));
-                    })
+                    .on_click(cx.listener(move |view,_,_,cx| {
+                        view.activate_mask_editor(InspectorTab::LocalTone,cx);
+                        view.local_tone.update(cx,|panel,cx|panel.select_mask(mask,semantic,cx));
+                    }))
                     .on_hover(move |hovered, _, cx| {
                         if *hovered {
                             hover_local.update(cx, |panel, cx| {
@@ -1791,22 +1859,62 @@ impl PixelMaster {
                         }
                     })
             });
+        let custom_rows=custom_entries.into_iter().map(|(slot,name,selected)| {
+            let active=custom_selected && selected;
+            Button::new(("floating-custom-mask",slot)).ghost().w_full().h(px(34.0)).justify_start().px_2()
+                .bg(rgb(if active {theme::ACCENT} else {theme::PANEL_BG}))
+                .text_color(rgb(if active {theme::ON_ACCENT} else {theme::TEXT_PRIMARY}))
+                .label(format!("{}{name}",if active {"✓ "} else {""}))
+                .on_click(cx.listener(move |view,_,_,cx| {
+                    view.activate_mask_editor(InspectorTab::CustomMasks,cx);
+                    view.mask_session.update(cx,|s,cx|s.select(slot,None,cx));
+                }))
+        });
+        let create_controls=div().flex().flex_wrap().gap_1()
+            .child(Button::new("mask-create-ai-person").small().label("人物区域")
+                .on_click(cx.listener(|view,_,window,cx| {
+                    view.activate_mask_editor(InspectorTab::LocalTone,cx);
+                    view.local_tone.update(cx,|panel,cx|panel.select_mask(0,0,cx));
+                    view.mask_focus.focus(window,cx);
+                })))
+            .child(Button::new("mask-create-ai-background").small().label("背景")
+                .on_click(cx.listener(|view,_,window,cx| {
+                    view.activate_mask_editor(InspectorTab::LocalTone,cx);
+                    view.local_tone.update(cx,|panel,cx|panel.select_mask(1,0,cx));
+                    view.mask_focus.focus(window,cx);
+                })))
+            .children(masks::MaskTool::ALL.into_iter().enumerate().map(|(index,tool)|
+                Button::new(("mask-create-component",index)).small().label(tool.label())
+                    .on_click(cx.listener(move |view,_,window,cx| {
+                        view.activate_mask_editor(InspectorTab::CustomMasks,cx);
+                        view.create_mask_tool(tool,cx);
+                        view.mask_focus.focus(window,cx);
+                    }))));
+        let edit_body=if custom_selected {
+            div().id("floating-mask-edit-scroll").flex_1().min_h_0().overflow_y_scroll().flex().flex_col()
+                .child(self.custom_masks.clone())
+                .children(self.mask_record.map(|_|div().p_3().flex_shrink_0().flex().flex_col().gap_2()
+                    .child("局部调整").children(self.mask_rows.iter().cloned())))
+                .into_any_element()
+        } else {
+            div().flex_1().min_h_0().child(self.local_tone.clone()).into_any_element()
+        };
         div()
             .id("masks-floating-panel")
             .absolute()
-            .top(px(48.0))
+            .top(px(38.0))
             .right(if self.editor_panels[1] {
                 px(theme::RIGHT_W + 12.0)
             } else {
                 px(12.0)
             })
-            .w(px(300.0))
-            .h(px(360.0))
+            .w(px(400.0))
+            .h(px(650.0))
             .flex()
             .flex_col()
             .bg(rgb(theme::PANEL_BG))
             .border_1()
-            .border_color(rgb(theme::RAISED_BORDER))
+            .border_color(rgb(theme::ACCENT))
             .shadow_lg()
             .child(
                 div()
@@ -1817,7 +1925,24 @@ impl PixelMaster {
                     .items_center()
                     .border_b_1()
                     .border_color(rgb(theme::HAIRLINE))
-                    .child(div().flex_1().text_sm().child("蒙版"))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_sm().child("蒙版 · 选择并编辑"))
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(3.0))
+                                    .bg(rgb(theme::RAISED_BG))
+                                    .text_xs()
+                                    .text_color(rgb(theme::TEXT_SECONDARY))
+                                    .child(format!("{created_count} 个选区")),
+                            ),
+                    )
                     .child(
                         Button::new("masks-floating-close")
                             .ghost()
@@ -1827,27 +1952,23 @@ impl PixelMaster {
                             .on_click(close),
                     ),
             )
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .text_xs()
-                    .text_color(rgb(theme::TEXT_SECONDARY))
-                    .child(if created_count == 0 {
-                        "还没有创建蒙版"
-                    } else {
-                        "已创建蒙版 · 悬停查看范围"
-                    }),
-            )
+            .child(div().p_2().flex_shrink_0().flex().flex_col().gap_2()
+                .child(div().text_xs().text_color(rgb(theme::TEXT_SECONDARY)).child("新建或选择区域"))
+                .child(create_controls))
             .child(
                 div()
                     .id("masks-scroll")
-                    .flex_1()
+                    .h(px(if created_count==0 {28.0} else {100.0}))
+                    .flex_shrink_0()
                     .min_h_0()
                     .overflow_y_scroll()
                     .px_2()
-                    .children(rows),
+                    .children(rows)
+                    .children(custom_rows)
+                    .children((created_count==0).then(||div().py_1().text_xs().text_color(rgb(theme::TEXT_SECONDARY)).child("从上方选择人物、背景或绘制工具开始"))),
             )
+            .child(edit_body)
+            .focus_trap("unified-mask-focus",&self.mask_focus)
     }
 
     fn editor_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {

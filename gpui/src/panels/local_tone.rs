@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use gpui_kit::component::{button::{Button,ButtonVariants},Sizable};
 
 use gpui_kit::{
     div, img, px, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -54,11 +55,21 @@ pub fn record(mask: usize, semantic: usize) -> u8 {
     (mask * 17 + semantic) as u8
 }
 
+#[derive(Clone, Debug)]
+pub enum LocalToneEvent {
+    SwitchToCustomMasks,
+    SelectSlot(usize),
+    CreateTool(crate::masks::MaskTool),
+}
+
+impl gpui_kit::EventEmitter<LocalToneEvent> for LocalTonePanel {}
+
 pub struct LocalTonePanel {
     project: Entity<crate::state::ProjectState>,
     editor: Entity<EditorState>,
     render_state: Entity<RenderState>,
     bridge: Arc<RenderBridge>,
+    mask_session: Option<Entity<crate::masks::CustomMaskSession>>,
     selected_mask: usize,
     selected_semantic: usize,
     tab: bool,
@@ -74,6 +85,7 @@ impl LocalTonePanel {
         editor: Entity<EditorState>,
         render_state: Entity<RenderState>,
         bridge: Arc<RenderBridge>,
+        mask_session: Option<Entity<crate::masks::CustomMaskSession>>,
     ) -> Self {
         let rows = Self::rows(cx, &project, &editor, &bridge, record(0, 0));
         let curve = cx.new(|cx| {
@@ -85,15 +97,19 @@ impl LocalTonePanel {
                 record(0, 0),
             )
         });
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe(&render_state, |_, _, cx| cx.notify()),
             cx.observe(&editor, |_, _, cx| cx.notify()),
         ];
+        if let Some(session) = &mask_session {
+            subscriptions.push(cx.observe(session, |_, _, cx| cx.notify()));
+        }
         Self {
             project,
             editor,
             render_state,
             bridge,
+            mask_session,
             selected_mask: 0,
             selected_semantic: 0,
             tab: false,
@@ -200,6 +216,7 @@ impl LocalTonePanel {
     }
 
     pub fn select_mask(&mut self, mask: usize, semantic: usize, cx: &mut Context<Self>) {
+        self.editor.update(cx,|editor,cx| {editor.mask_hover=None;cx.notify();});
         self.selected_mask = mask;
         self.selected_semantic = semantic;
         let record = self.selected_record();
@@ -233,6 +250,34 @@ impl Render for LocalTonePanel {
         let view = cx.entity();
         let previews = self.render_state.read(cx).person_previews.clone();
         let selected_semantic = self.selected_semantic;
+
+        let (custom_entries, custom_count) = if let Some(session) = &self.mask_session {
+            let state = &session.read(cx).state;
+            let entries = state
+                .active
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| **a)
+                .map(|(slot, _)| (slot, state.names[slot].clone()))
+                .collect::<Vec<_>>();
+            let count = entries.len();
+            (entries, count)
+        } else {
+            (vec![], 0)
+        };
+
+        let mut ai_created_entries = Vec::new();
+        for m in 0..6 {
+            if m >= 2 && m - 2 >= person_count { continue; }
+            for s in 0..SEMANTICS.len() {
+                if self.target_exists(m, s, cx) {
+                    let scope = if m == 0 { "所有人" } else if m == 1 { "背景" } else { MASKS[m] };
+                    ai_created_entries.push((m, s, format!("{scope} · {}", SEMANTICS[s])));
+                }
+            }
+        }
+        let total_mask_count = custom_count + ai_created_entries.len().max(1);
+
         let mask_buttons =
             MASKS
                 .into_iter()
@@ -266,6 +311,14 @@ impl Render for LocalTonePanel {
                         } else {
                             theme::RAISED_BG
                         }))
+                        .border_1()
+                        .border_color(theme::rgb(if self.selected_mask == mask {
+                            theme::ACCENT
+                        } else {
+                            theme::HAIRLINE
+                        }))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
                         .on_click(move |_, _, cx| {
                             view.update(cx, |panel, cx| {
                                 panel.select_mask(
@@ -302,6 +355,7 @@ impl Render for LocalTonePanel {
                 let hover_view = view.clone();
                 let leave_view = view.clone();
                 let hover_mask = self.selected_mask;
+                let active = self.selected_semantic == semantic;
                 div()
                     .id(("local-semantic", semantic))
                     .h(px(25.0))
@@ -310,16 +364,24 @@ impl Render for LocalTonePanel {
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(theme::rgb(if self.selected_semantic == semantic {
-                        theme::TEXT_PRIMARY
+                    .text_color(theme::rgb(if active {
+                        theme::ON_ACCENT
                     } else {
                         theme::TEXT_SECONDARY
                     }))
-                    .bg(theme::rgb(if self.selected_semantic == semantic {
-                        theme::RAISED_BG
+                    .bg(theme::rgb(if active {
+                        theme::ACCENT
                     } else {
                         theme::PANEL_BG
                     }))
+                    .border_1()
+                    .border_color(theme::rgb(if active {
+                        theme::ACCENT
+                    } else {
+                        theme::HAIRLINE
+                    }))
+                    .rounded(px(3.0))
+                    .cursor_pointer()
                     .on_click(move |_, _, cx| {
                         view.update(cx, |panel, cx| {
                             panel.select_mask(panel.selected_mask, semantic, cx);
@@ -346,13 +408,29 @@ impl Render for LocalTonePanel {
             .items_center()
             .justify_between()
             .px_2()
-            .bg(theme::rgb(theme::RAISED_BG))
-            .text_color(theme::rgb(theme::TEXT_SECONDARY))
-            .child(if overlay {
-                "蒙版范围 · 显示中"
-            } else {
-                "显示蒙版范围"
-            })
+            .bg(theme::rgb(if overlay { theme::ACCENT } else { theme::RAISED_BG }))
+            .text_color(theme::rgb(if overlay { theme::ON_ACCENT } else { theme::TEXT_SECONDARY }))
+            .border_1()
+            .border_color(theme::rgb(if overlay { theme::ACCENT } else { theme::HAIRLINE }))
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(if overlay { "● 蒙版范围 · 显示中" } else { "○ 显示蒙版范围" })
+                    .children(overlay.then(|| {
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(2.0))
+                            .bg(theme::rgb(theme::OVERLAY_ACTIVE))
+                            .text_xs()
+                            .text_color(theme::rgb(0xFFFFFF))
+                            .child("OVERLAY")
+                    })),
+            )
             .child(if overlay { "●" } else { "○" })
             .on_click(move |_, _, cx| {
                 editor.update(cx, |state, cx| {
@@ -391,21 +469,17 @@ impl Render for LocalTonePanel {
                         } else {
                             theme::RAISED_BG
                         }))
+                        .border_1()
+                        .border_color(theme::rgb(if !self.tab { theme::ACCENT } else { theme::HAIRLINE }))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
                         .on_click(move |_, _, cx| {
                             view_adjust.update(cx, |panel, cx| {
                                 panel.tab = false;
                                 cx.notify();
                             })
                         })
-                        .child("局部蒙版")
-                        .child(
-                            div()
-                                .px_2()
-                                .py_2()
-                                .text_xs()
-                                .text_color(theme::rgb(theme::TEXT_SECONDARY))
-                                .child("人物 / 身体 / 背景 AI 蒙版 · 悬停查看覆盖范围"),
-                        ),
+                        .child("局部参数"),
                 )
                 .child(
                     div()
@@ -426,6 +500,10 @@ impl Render for LocalTonePanel {
                         } else {
                             theme::RAISED_BG
                         }))
+                        .border_1()
+                        .border_color(theme::rgb(if self.tab { theme::ACCENT } else { theme::HAIRLINE }))
+                        .rounded(px(4.0))
+                        .cursor_pointer()
                         .on_click(move |_, _, cx| {
                             view_curve.update(cx, |panel, cx| {
                                 panel.tab = true;
@@ -435,15 +513,143 @@ impl Render for LocalTonePanel {
                         .child("局部曲线"),
                 )
         };
+
+        // Unified mask stack layers and quick manual creation tools
+        let view_stack = view.clone();
+        let custom_chips = custom_entries.into_iter().map(|(slot, name)| {
+            let view_slot = view_stack.clone();
+            Button::new(("stack-custom-slot", slot))
+                .ghost()
+                .small()
+                .h(px(24.0))
+                .px_2()
+                .rounded(px(3.0))
+                .bg(theme::rgb(theme::MANUAL_BADGE_BG))
+                .border_1()
+                .border_color(theme::rgb(theme::MANUAL_BADGE_BORDER))
+                .text_xs()
+                .text_color(theme::rgb(theme::MANUAL_BADGE_FG))
+                .label(format!("✎ {name}"))
+                .on_click(move |_, _, cx| {
+                    view_slot.update(cx, |_, cx| {
+                        cx.emit(LocalToneEvent::SelectSlot(slot));
+                    });
+                })
+        });
+
+        let view_ai_stack = view.clone();
+        let ai_chips = ai_created_entries.into_iter().map(|(m, s, label)| {
+            let view_ai = view_ai_stack.clone();
+            let is_current = m == self.selected_mask && s == self.selected_semantic;
+            Button::new(("stack-ai-slot", m*17+s))
+                .ghost()
+                .small()
+                .h(px(24.0))
+                .px_2()
+                .rounded(px(3.0))
+                .bg(theme::rgb(if is_current { theme::ACCENT } else { theme::AI_BADGE_BG }))
+                .border_1()
+                .border_color(theme::rgb(if is_current { theme::ACCENT } else { theme::AI_BADGE_BORDER }))
+                .text_xs()
+                .text_color(theme::rgb(if is_current { theme::ON_ACCENT } else { theme::AI_BADGE_FG }))
+                .label(format!("✦ {label}"))
+                .on_click(move |_, _, cx| {
+                    view_ai.update(cx, |panel, cx| {
+                        panel.select_mask(m, s, cx);
+                    });
+                })
+        });
+
+        let view_tools = view.clone();
+        let quick_manual_tools = crate::masks::MaskTool::ALL.into_iter().enumerate().map(|(index,tool)| {
+            let view_tool = view_tools.clone();
+            Button::new(("quick-add-tool", index))
+                .ghost()
+                .small()
+                .h(px(22.0))
+                .px_2()
+                .rounded(px(3.0))
+                .bg(theme::rgb(theme::CARD_SURFACE))
+                .border_1()
+                .border_color(theme::rgb(theme::CARD_BORDER))
+                .text_xs()
+                .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                .label(format!("+ {}", tool.label()))
+                .on_click(move |_, _, cx| {
+                    view_tool.update(cx, |_, cx| {
+                        cx.emit(LocalToneEvent::CreateTool(tool));
+                    });
+                })
+        });
+
+        let unified_layers_section = div()
+            .pt_3()
+            .pb_2()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .border_t_1()
+            .border_color(theme::rgb(theme::HAIRLINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(theme::rgb(theme::TEXT_SECONDARY))
+                            .child("已创建蒙版图层"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::rgb(theme::TEXT_DISABLED))
+                            .child(format!("{total_mask_count} 个选区")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(ai_chips)
+                    .children(custom_chips),
+            )
+            .child(
+                div()
+                    .pt_2()
+                    .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(theme::rgb(theme::TEXT_SECONDARY))
+                    .child("添加几何绘制工具"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(quick_manual_tools),
+            );
+
         let body = if self.tab {
-            self.curve.clone().into_any_element()
+            div()
+                .flex()
+                .flex_col()
+                .child(self.curve.clone())
+                .child(unified_layers_section)
+                .into_any_element()
         } else {
             div()
                 .flex()
                 .flex_col()
                 .children(rows.map(|row| row.into_any_element()))
+                .child(unified_layers_section)
                 .into_any_element()
         };
+
+        let view_switch = view.clone();
         div()
             .w_full()
             .h_full()
@@ -455,9 +661,54 @@ impl Render for LocalTonePanel {
             .bg(theme::rgb(theme::PANEL_BG))
             .child(
                 div()
-                    .text_color(theme::rgb(theme::TEXT_PRIMARY))
-                    .text_sm()
-                    .child("局部影调"),
+                    .h(px(20.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("蒙版"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(3.0))
+                                    .bg(theme::rgb(theme::AI_BADGE_BG))
+                                    .border_1()
+                                    .border_color(theme::rgb(theme::AI_BADGE_BORDER))
+                                    .text_xs()
+                                    .text_color(theme::rgb(theme::AI_BADGE_FG))
+                                    .child("✦ AI"),
+                            ),
+                    )
+                    .child(
+                        Button::new("switch-to-custom-masks")
+                            .ghost()
+                            .small()
+                            .h(px(20.0))
+                            .px_1p5()
+                            .rounded(px(3.0))
+                            .bg(theme::rgb(theme::MANUAL_BADGE_BG))
+                            .border_1()
+                            .border_color(theme::rgb(theme::MANUAL_BADGE_BORDER))
+                            .text_xs()
+                            .text_color(theme::rgb(theme::MANUAL_BADGE_FG))
+                            .label("选择已有蒙版")
+                            .on_click(move |_, _, cx| {
+                                view_switch.update(cx, |_, cx| {
+                                    cx.emit(LocalToneEvent::SwitchToCustomMasks);
+                                });
+                            }),
+                    ),
             )
             .child(div().flex().gap_1().children(mask_buttons))
             .children(

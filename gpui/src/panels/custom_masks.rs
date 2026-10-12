@@ -27,6 +27,13 @@ const FIELDS: [MaskField; 12] = [
     MaskField::Blue,
 ];
 
+#[derive(Clone, Debug)]
+pub enum CustomMasksEvent {
+    SwitchToLocalTone(usize, usize),
+}
+
+impl gpui_kit::EventEmitter<CustomMasksEvent> for CustomMasksPanel {}
+
 pub struct CustomMasksPanel {
     session: Entity<CustomMaskSession>,
     inputs: Vec<Entity<InputState>>,
@@ -188,10 +195,12 @@ impl Render for CustomMasksPanel {
                 .w_full()
                 .label(names[i].clone())
                 .bg(theme::rgb(if selected == Some(i) {
-                    theme::RAISED_BG
+                    theme::ACCENT
                 } else {
                     theme::PANEL_BG
                 }))
+                .text_color(theme::rgb(if selected==Some(i) {theme::ON_ACCENT} else {theme::TEXT_PRIMARY}))
+                .border_1().border_color(theme::rgb(if selected==Some(i) {theme::ACCENT} else {theme::HAIRLINE}))
                 .on_click(move |_, _, cx| session.update(cx, |s, cx| s.select(i, None, cx)))
         });
         let tools = MaskTool::ALL.into_iter().enumerate().map(|(i, t)| {
@@ -202,10 +211,12 @@ impl Render for CustomMasksPanel {
                 .label(t.label())
                 .disabled(selected.is_none())
                 .bg(theme::rgb(if tool == t {
-                    theme::RAISED_BG
+                    theme::ACCENT
                 } else {
                     theme::PANEL_BG
                 }))
+                .text_color(theme::rgb(if tool==t {theme::ON_ACCENT} else {theme::TEXT_PRIMARY}))
+                .border_1().border_color(theme::rgb(if tool==t {theme::ACCENT} else {theme::HAIRLINE}))
                 .on_click(move |_, _, cx| {
                     session.update(cx, |s, cx| {
                         s.tool = t;
@@ -242,10 +253,12 @@ impl Render for CustomMasksPanel {
                 .label(operation_label(operation))
                 .disabled(selected.is_none())
                 .bg(theme::rgb(if operation == op {
-                    theme::RAISED_BG
+                    theme::ACCENT
                 } else {
                     theme::PANEL_BG
                 }))
+                .text_color(theme::rgb(if operation==op {theme::ON_ACCENT} else {theme::TEXT_PRIMARY}))
+                .border_1().border_color(theme::rgb(if operation==op {theme::ACCENT} else {theme::HAIRLINE}))
                 .on_click(move |_, _, cx| {
                     session.update(cx, |s, cx| {
                         s.operation = operation;
@@ -325,15 +338,140 @@ impl Render for CustomMasksPanel {
                     geometry_label(&c.geometry)
                 ))
                 .bg(theme::rgb(if selected_component == Some(i) {
-                    theme::RAISED_BG
+                    theme::ACCENT
                 } else {
                     theme::PANEL_BG
                 }))
+                .text_color(theme::rgb(if selected_component==Some(i) {theme::ON_ACCENT} else {theme::TEXT_PRIMARY}))
+                .border_1().border_color(theme::rgb(if selected_component==Some(i) {theme::ACCENT} else {theme::HAIRLINE}))
                 .on_click(move |_, _, cx| session.update(cx, |s, cx| s.select(slot, Some(i), cx)))
         });
-        div().id("custom-masks-controls").w_full().flex_shrink_0().flex().flex_col().gap_3().p_3()
+        let view_ai = cx.entity();
+        let active_count = active.iter().filter(|v| **v).count();
+        div().id("custom-masks-controls").w_full().flex_shrink_0().flex().flex_col().gap_2p5().p_3()
             .text_color(theme::rgb(theme::TEXT_PRIMARY))
-            .child(div().text_sm().child(format!("自定义蒙版 · {}/8",active.iter().filter(|v|**v).count())))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                                    .text_sm()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child("蒙版"),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded(px(3.0))
+                                    .bg(theme::rgb(theme::MANUAL_BADGE_BG))
+                                    .border_1()
+                                    .border_color(theme::rgb(theme::MANUAL_BADGE_BORDER))
+                                    .text_xs()
+                                    .text_color(theme::rgb(theme::MANUAL_BADGE_FG))
+                                    .child(format!("{active_count}/8 几何选区")),
+                            ),
+                    )
+                    .child(
+                        Button::new("switch-to-ai-masks")
+                            .ghost()
+                            .small()
+                            .h(px(22.0))
+                            .px_2()
+                            .rounded(px(3.0))
+                            .bg(theme::rgb(theme::AI_BADGE_BG))
+                            .border_1()
+                            .border_color(theme::rgb(theme::AI_BADGE_BORDER))
+                            .text_xs()
+                            .text_color(theme::rgb(theme::AI_BADGE_FG))
+                            .label("选择人物区域")
+                            .on_click(move |_, _, cx| {
+                                view_ai.update(cx, |_, cx| {
+                                    cx.emit(CustomMasksEvent::SwitchToLocalTone(0, 0));
+                                });
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::rgb(theme::TEXT_SECONDARY))
+                            .child("AI 快捷选区："),
+                    )
+                    .child({
+                        let view_person = cx.entity();
+                        Button::new("quick-ai-person")
+                            .ghost()
+                            .small()
+                            .h(px(22.0))
+                            .px_1p5()
+                            .rounded(px(3.0))
+                            .bg(theme::rgb(theme::CARD_SURFACE))
+                            .border_1()
+                            .border_color(theme::rgb(theme::CARD_BORDER))
+                            .text_xs()
+                            .text_color(theme::rgb(theme::AI_BADGE_FG))
+                            .label("👤 所有人")
+                            .on_click(move |_, _, cx| {
+                                view_person.update(cx, |_, cx| {
+                                    cx.emit(CustomMasksEvent::SwitchToLocalTone(0, 0));
+                                });
+                            })
+                    })
+                    .child({
+                        let view_bg = cx.entity();
+                        Button::new("quick-ai-bg")
+                            .ghost()
+                            .small()
+                            .h(px(22.0))
+                            .px_1p5()
+                            .rounded(px(3.0))
+                            .bg(theme::rgb(theme::CARD_SURFACE))
+                            .border_1()
+                            .border_color(theme::rgb(theme::CARD_BORDER))
+                            .text_xs()
+                            .text_color(theme::rgb(theme::AI_BADGE_FG))
+                            .label("🌄 背景")
+                            .on_click(move |_, _, cx| {
+                                view_bg.update(cx, |_, cx| {
+                                    cx.emit(CustomMasksEvent::SwitchToLocalTone(1, 0));
+                                });
+                            })
+                    })
+                    .child({
+                        let view_face = cx.entity();
+                        Button::new("quick-ai-face")
+                            .ghost()
+                            .small()
+                            .h(px(22.0))
+                            .px_1p5()
+                            .rounded(px(3.0))
+                            .bg(theme::rgb(theme::CARD_SURFACE))
+                            .border_1()
+                            .border_color(theme::rgb(theme::CARD_BORDER))
+                            .text_xs()
+                            .text_color(theme::rgb(theme::AI_BADGE_FG))
+                            .label("🎭 面部皮肤")
+                            .on_click(move |_, _, cx| {
+                                view_face.update(cx, |_, cx| {
+                                    cx.emit(CustomMasksEvent::SwitchToLocalTone(0, 3));
+                                });
+                            })
+                    })
+            )
             .child(div().flex().flex_wrap().gap_1()
                 .child(Button::new("custom-create").ghost().small().label("新建蒙版").on_click(move |_,_,cx|create.update(cx,|s,cx|s.edit(cx,MaskUiState::create))))
                 .child(Button::new("custom-duplicate").ghost().small().label("复制").disabled(selected.is_none()).on_click(move |_,_,cx|duplicate.update(cx,|s,cx|s.edit(cx,MaskUiState::duplicate))))
