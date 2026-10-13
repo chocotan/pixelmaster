@@ -15,6 +15,15 @@ extern "C" int pm_custom_mask_build(void *handle,const float *records,uint32_t r
                 overlay_width>1024 || overlay_height>1024 || overlay_len!=uint64_t(overlay_width)*overlay_height*4)) ||
             (diagnostic_slot<0 && overlay_len!=0)) throw std::runtime_error("invalid bounded custom mask buffers");
         for (size_t i=0;i<size_t(record_count)*16;++i) if (!std::isfinite(records[i])) throw std::runtime_error("non-finite custom mask controls");
+        for (uint32_t i=0;i<record_count;++i)
+            if (records[size_t(i)*16]==5.0f && !cache->has_local_masks)
+                throw std::runtime_error("semantic custom mask requires AI analysis; load the existing analysis mask bank before building masks");
+        Buffer<uint8_t> dummy_masks;
+        Buffer<uint8_t> *local_masks=&cache->local_masks;
+        if (!cache->has_local_masks) {
+            dummy_masks=Buffer<uint8_t>::make_interleaved(1,1,68);dummy_masks.fill(0);
+            local_masks=&dummy_masks;
+        }
         auto bank=Buffer<uint8_t>::make_interleaved(bank_bytes,width,height,8);
         for (int s=0;s<8;++s) {
             const float *p=slots+s*5;
@@ -28,7 +37,7 @@ extern "C" int pm_custom_mask_build(void *handle,const float *records,uint32_t r
             Buffer<float> controls(const_cast<float *>(records)+(count?begin*16:0),16,std::max(count,1));
             controls.set_host_dirty();
             auto channel=bank.sliced(2,s);
-            int status=pm_custom_mask_raster(cache->linear.raw_buffer(),controls.raw_buffer(),count,
+            int status=pm_custom_mask_raster(cache->linear.raw_buffer(),local_masks->raw_buffer(),controls.raw_buffer(),count,
                 int(p[2]),int(p[3]),p[4],channel.raw_buffer());
             if (status!=0) return pipeline_error(status,error,capacity,"custom mask raster");
         }

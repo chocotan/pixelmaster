@@ -19,6 +19,10 @@ pub enum CustomMaskGeometry {
     Radial { center:[f32;2],radii:[f32;2],feather:f32,density:f32 },
     LuminanceRange { lower:f32,upper:f32,feather:f32,density:f32 },
     ColorRange { color_space:CustomMaskColorSpace,rgb:[f32;3],tolerance:f32,feather:f32,density:f32 },
+    /// Live semantic coverage from the source's existing 68-channel AI bank.
+    Semantic { mask:u8,semantic:u8 },
+    /// Preserve an inverted base before subsequent Add/Subtract components.
+    InvertPrevious,
 }
 #[derive(Clone,Copy,Debug,Deserialize,PartialEq,Serialize)]
 #[serde(rename_all="kebab-case")]
@@ -44,6 +48,10 @@ fn invalid()->ProtocolError { ProtocolError::InvalidPacket("custom mask exceeds 
 fn range(v:f32,lo:f32,hi:f32)->ProtocolResult<()> { if v.is_finite() && v>=lo && v<=hi {Ok(())} else {Err(invalid())} }
 fn point(p:[f32;2])->ProtocolResult<()> {range(p[0],0.0,1.0)?;range(p[1],0.0,1.0)}
 impl CustomMaskDocument {
+    pub fn requires_semantics(&self)->bool {
+        self.slots.iter().any(|slot|slot.components.iter().any(|component|
+            matches!(component.geometry,CustomMaskGeometry::Semantic {..})))
+    }
     pub fn validate(&self)->ProtocolResult<()> {
         if self.version!=1 {return Err(invalid());}
         let (mut components,mut points)=(0usize,0usize);
@@ -75,6 +83,10 @@ impl CustomMaskDocument {
                         for v in rgb {range(*v,0.0,65504.0)?;}
                         range(*tolerance,0.0,65504.0)?;range(*feather,0.0,65504.0)?;range(*density,0.0,1.0)?;
                     }
+                    CustomMaskGeometry::Semantic {mask,semantic}=>{
+                        if *mask>=6 || *semantic>=17 {return Err(invalid());}
+                    }
+                    CustomMaskGeometry::InvertPrevious=>{},
                 }
             }
         }
@@ -120,6 +132,8 @@ impl CustomMaskDocument {
                     CustomMaskGeometry::Radial {center,radii,feather,density}=>{r[0]=2.0;r[3..5].copy_from_slice(center);r[5..7].copy_from_slice(radii);r[8]=*feather;r[9]=*density;}
                     CustomMaskGeometry::LuminanceRange {lower,upper,feather,density}=>{r[0]=3.0;r[3]=*lower;r[4]=*upper;r[8]=*feather;r[9]=*density;}
                     CustomMaskGeometry::ColorRange {rgb,tolerance,feather,density,..}=>{r[0]=4.0;r[3..6].copy_from_slice(rgb);r[7]=*tolerance;r[8]=*feather;r[9]=*density;}
+                    CustomMaskGeometry::Semantic {mask,semantic}=>{r[0]=5.0;r[3]=f32::from(*mask);r[4]=f32::from(*semantic);r[9]=1.0;}
+                    CustomMaskGeometry::InvertPrevious=>{r[0]=6.0;}
                 }
                 records.push(r);
             }
@@ -168,6 +182,19 @@ impl CustomMaskRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn semantic_geometry_is_validated_and_packed_as_metadata() {
+        let mut document=CustomMaskDocument::default();
+        document.slots[0].components.push(CustomMaskComponent {operation:CustomMaskOperation::Add,
+            geometry:CustomMaskGeometry::Semantic {mask:2,semantic:3}});
+        assert!(document.requires_semantics());
+        let controls=document.pack_controls().unwrap();
+        assert_eq!([controls.records[0][0],controls.records[0][3],controls.records[0][4]],[5.0,2.0,3.0]);
+        document.slots[0].components[0].geometry=CustomMaskGeometry::Semantic {mask:6,semantic:3};
+        assert!(document.validate().is_err());
+        document.slots[0].components[0].geometry=CustomMaskGeometry::Semantic {mask:1,semantic:17};
+        assert!(document.validate().is_err());
+    }
     fn request()->CustomMaskRequest {
         let mut document=CustomMaskDocument::default();
         document.slots[0].components.push(CustomMaskComponent {operation:CustomMaskOperation::Add,

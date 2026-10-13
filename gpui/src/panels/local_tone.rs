@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use gpui_kit::component::{button::{Button,ButtonVariants},Sizable};
+use gpui_kit::component::{button::{Button,ButtonVariants},Sizable,Disableable};
 
 use gpui_kit::{
     div, img, px, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -57,6 +57,7 @@ pub fn record(mask: usize, semantic: usize) -> u8 {
 
 #[derive(Clone, Debug)]
 pub enum LocalToneEvent {
+    EditMask(&'static str),
     SwitchToCustomMasks,
     SelectSlot(usize),
     CreateTool(crate::masks::MaskTool),
@@ -79,6 +80,20 @@ pub struct LocalTonePanel {
 }
 
 impl LocalTonePanel {
+    pub fn toggle_overlay(&mut self,cx:&mut Context<Self>) {
+        self.editor.update(cx,|editor,cx|{editor.mask_overlay_enabled=!editor.mask_overlay_enabled;editor.mask_hover=None;cx.notify();});
+        self.refresh_overlay(cx);cx.notify();
+    }
+    pub fn create_target(&mut self,mask:usize,semantic:usize,cx:&mut Context<Self>) {
+        self.select_mask(mask,semantic,cx);
+        let key=crate::project::record_key(record(mask,semantic) as usize);
+        self.editor.update(cx,|editor,cx|{
+            let mut value=editor.local_masks.clone().and_then(|v|v.as_object().cloned()).unwrap_or_default();
+            value.entry(key).or_insert_with(||serde_json::json!({}));editor.local_masks=Some(value.into());cx.notify();
+        });
+        let editor=self.editor.clone();
+        self.project.update(cx,|project,cx|{if let Some(index)=project.current {project.sync_from_editor_named(index,editor.read(cx),Some("创建 AI 蒙版"));}cx.notify();});
+    }
     pub fn new(
         cx: &mut Context<Self>,
         project: Entity<crate::state::ProjectState>,
@@ -231,6 +246,7 @@ impl LocalTonePanel {
 impl Render for LocalTonePanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.selected_record();
+        let target_exists=self.target_exists(self.selected_mask,self.selected_semantic,cx);
         let overlay = self.editor.read(cx).mask_overlay_enabled;
         let analysis = self.render_state.read(cx).analysis_status.clone();
         let person_count = match &analysis {
@@ -745,6 +761,15 @@ impl Render for LocalTonePanel {
                     .child(format!("记录 {} · {}", active, LOCAL_LABELS.len())),
             )
             .child(overlay_button)
+            .child(Button::new("create-selected-ai-mask").ghost().small().label("创建所选区域蒙版")
+                .disabled(target_exists)
+                .on_click(cx.listener(|panel,_,_,cx|panel.create_target(panel.selected_mask,panel.selected_semantic,cx))))
+            .child(div().flex().flex_wrap().gap_1().children([
+                ("add","添加区域"),("subtract","减少区域"),("copy","复制蒙版"),
+                ("copy-invert","复制并反转"),("invert","反转蒙版"),("delete","删除蒙版")
+            ].into_iter().enumerate().map(|(index,(action,label))|Button::new(("ai-mask-edit",index)).ghost().small().label(label)
+                .disabled(!target_exists)
+                .on_click(cx.listener(move |_,_,_,cx|cx.emit(LocalToneEvent::EditMask(action)))))))
             .child(tabs)
             .child(
                 div()

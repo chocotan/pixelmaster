@@ -66,8 +66,8 @@ values, `SRGB.to_space(REC2020)`, `ColorOps::new(...).apply(..., 0, 0)` and
 Tolerance is 0.00002 in unclamped linear RGB, including negative output channels.
 The native generator contract separately checks full render behavior,
 preview/export agreement, neutral identity, masks, monotonic exposure, grain,
-and tiled export. Current AOT pipeline revision is 29, render schema 16,
-typed parameter schema 15 and wire contract 7; the fixed parameter bank remains
+and tiled export. Current AOT pipeline revision is 30, render schema 16,
+typed parameter schema 15 and wire contract 8; the fixed parameter bank remains
 1792 floats.
 
 The above MIT attribution applies to the adapted denoise preparation/tile math.

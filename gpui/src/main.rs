@@ -13,6 +13,7 @@ use bridge::RenderBridge;
 use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
+        menu::{DropdownMenu,PopupMenuItem},
         Disableable, FocusTrapElement, Icon, IconName, Root, Sizable, Theme, ThemeMode, WindowExt,
     },
     *,
@@ -27,7 +28,7 @@ use panels::{
     portrait::PortraitPanel,
 };
 use state::{
-    AppEntities, AppMode, EditorState, EngineStatus, ExportState, InspectorTab, ProjectState,
+    AppEntities, AppMode, EditorState, EngineStatus, ExportState, InspectorTab, ProjectState,AnalysisStatus,
     RenderState,
 };
 use std::{env, path::PathBuf, sync::Arc};
@@ -310,13 +311,17 @@ impl PixelMaster {
             match *event {
                 panels::custom_masks::CustomMasksEvent::SwitchToLocalTone(mask,semantic)=>{
                     view.activate_mask_editor(InspectorTab::LocalTone,cx);
-                    view.local_tone.update(cx,|panel,cx|panel.select_mask(mask,semantic,cx));
+                    view.local_tone.update(cx,|panel,cx|panel.create_target(mask,semantic,cx));
                 }
             }
         });
         let local_mask_events=cx.subscribe(&local_tone,|view,_,event:&panels::local_tone::LocalToneEvent,cx| {
+            if let panels::local_tone::LocalToneEvent::EditMask(action)=event {
+                view.edit_selected_mask(action,cx);return;
+            }
             view.activate_mask_editor(InspectorTab::CustomMasks,cx);
             match *event {
+                panels::local_tone::LocalToneEvent::EditMask(_)=>{},
                 panels::local_tone::LocalToneEvent::SwitchToCustomMasks=>{},
                 panels::local_tone::LocalToneEvent::SelectSlot(slot)=>view.mask_session.update(cx,|session,cx|session.select(slot,None,cx)),
                 panels::local_tone::LocalToneEvent::CreateTool(tool)=>view.create_mask_tool(tool,cx),
@@ -954,7 +959,8 @@ impl PixelMaster {
 
     fn sync_mask_session(&mut self,cx:&mut Context<Self>) {
         let epoch=self.bridge.current_epoch();
-        if epoch!=self.mask_epoch {
+        let source_changed=epoch!=self.mask_epoch;
+        if source_changed {
             self.mask_epoch=epoch;self.mask_generation+=1;self.mask_pending=false;self.mask_overlay_pending=false;
             self.mask_session.update(cx,|s,_|s.busy=false);
         }
@@ -962,7 +968,13 @@ impl PixelMaster {
         let value=self.entities.editor.read(cx).local_masks.clone().unwrap_or_default();
         match masks::MaskUiState::from_local_masks(&value) {
             Ok(state) if state!=self.mask_session.read(cx).state=>{
-                self.mask_session.update(cx,|session,cx|session.replace_state(state,cx));
+                let current=&self.mask_session.read(cx).state;
+                // Overlay/render callbacks notify EditorState too. A selection
+                // made from the list is live UI state and must not be replaced
+                // by the last persisted selection when geometry is unchanged.
+                if source_changed || state.document!=current.document || state.active!=current.active || state.names!=current.names {
+                    self.mask_session.update(cx,|session,cx|session.replace_state(state,cx));
+                }
             }
             Err(error)=>self.mask_session.update(cx,|s,cx|{s.error=Some(format!("恢复蒙版：{error}"));cx.notify();}),
             _=>{},
@@ -978,7 +990,13 @@ impl PixelMaster {
     fn queue_mask_edit(&mut self,state:masks::MaskUiState,action:masks::MaskAction,cx:&mut Context<Self>) {
         let epoch=self.bridge.current_epoch();
         self.mask_generation+=1;let generation=self.mask_generation;self.mask_pending=true;
-        self.mask_session.update(cx,|s,cx|{s.busy=true;cx.notify();});
+        self.mask_session.update(cx,|s,cx|{
+            // The inspector switch can queue an editor observer carrying the
+            // previous selection before MaskChange reaches the host. Install
+            // this accepted candidate after entering pending state; observers
+            // may no longer replace it with the old persisted UI snapshot.
+            s.busy=true;s.replace_state(state.clone(),cx);cx.notify();
+        });
         let crop=self.entities.editor.read(cx).params.crop;
         let receiver=match self.bridge.apply_custom_masks(state.document.clone(),state.diagnostic_slot(),crop) {
             Ok(receiver)=>receiver,
@@ -1005,11 +1023,20 @@ impl PixelMaster {
                         }
                         view.entities.editor.update(cx,|editor,cx| {
                             match action {
+                                masks::MaskAction::TransferRecord {from,to,remove_source}=>{
+                                    let from=from as usize;let to=to as usize;
+                                    let values=editor.params.lt_adjustment_bank[from*12..from*12+12].to_vec();
+                                    editor.params.lt_adjustment_bank[to*12..to*12+12].copy_from_slice(&values);
+                                    let values=editor.params.lt_hsl_bank[from*24..from*24+24].to_vec();
+                                    editor.params.lt_hsl_bank[to*24..to*24+24].copy_from_slice(&values);
+                                    editor.params.lt_curve_active[to]=editor.params.lt_curve_active[from];
+                                    if let Some(curves)=editor.local_curves.get(&(from as u8)).cloned(){editor.local_curves.insert(to as u8,curves);}
+                                    else {editor.local_curves.remove(&(to as u8));}
+                                    if remove_source {Self::clear_mask_record(editor,from);}
+                                }
                                 masks::MaskAction::ClearSlot {slot}=>{
                                     let record=102+slot as usize;
-                                    editor.params.lt_adjustment_bank[record*12..record*12+12].fill(0.0);
-                                    editor.params.lt_hsl_bank[record*24..record*24+24].fill(0.0);
-                                    editor.params.lt_curve_active[record]=0;editor.local_curves.remove(&(record as u8));
+                                    Self::clear_mask_record(editor,record);
                                 }
                                 masks::MaskAction::CopyFromTo {from,to}=>{
                                     let from=102+from as usize;let to=102+to as usize;
@@ -1259,6 +1286,65 @@ impl PixelMaster {
                     state.add(masks::CustomMaskComponent {operation:masks::CustomMaskOperation::Add,geometry})?;
                 }
                 Ok(action)
+            });
+        });
+    }
+
+    fn clear_mask_record(editor:&mut EditorState,record:usize) {
+        editor.params.lt_adjustment_bank[record*12..record*12+12].fill(0.0);
+        editor.params.lt_hsl_bank[record*24..record*24+24].fill(0.0);
+        editor.params.lt_curve_active[record]=0;
+        editor.local_curves.remove(&(record as u8));
+        if let Some(value)=editor.local_masks.as_mut().and_then(serde_json::Value::as_object_mut) {
+            value.remove(&project::record_key(record));
+        }
+    }
+
+    fn edit_selected_mask(&mut self,action:&str,cx:&mut Context<Self>) {
+        if self.mask_pending {return;}
+        if self.entities.editor.read(cx).inspector_tab==InspectorTab::CustomMasks {
+            self.mask_session.update(cx,|session,cx| {
+                if matches!(action,"add"|"subtract") {
+                    session.operation=if action=="add" {masks::CustomMaskOperation::Add} else {masks::CustomMaskOperation::Subtract};
+                    session.tool=masks::MaskTool::Brush;session.state.selected_component=None;
+                    session.draft=None;session.picking=false;session.selection_changed(cx);return;
+                }
+                session.edit(cx,|state|match action {
+                    "delete"=>state.delete(),
+                    "copy"=>state.duplicate(),
+                    "copy-invert"=>state.duplicate_inverted(),
+                    "invert"=>{let slot=state.selected_slot.ok_or("请先选择蒙版")?;state.document.slots[slot].invert=!state.document.slots[slot].invert;Ok(masks::MaskAction::Edit)},
+                    "overlay"=>{state.overlay=!state.overlay;Ok(masks::MaskAction::Edit)},
+                    _=>Err("未知蒙版操作".into()),
+                });
+            });return;
+        }
+        let local=self.local_tone.read(cx);let mask=local.selected_mask();let semantic=local.selected_semantic();
+        if action=="overlay" {
+            self.local_tone.update(cx,|panel,cx|panel.toggle_overlay(cx));return;
+        }
+        if action=="delete" {
+            self.entities.editor.update(cx,|editor,cx|{Self::clear_mask_record(editor,mask*17+semantic);
+                editor.mask_overlay=None;editor.mask_overlay_enabled=false;editor.mask_hover=None;cx.notify();});
+            let editor=self.entities.editor.clone();
+            self.entities.project.update(cx,|project,cx|{if let Some(index)=project.current {project.sync_from_editor_named(index,editor.read(cx),Some("删除蒙版"));}cx.notify();});
+            let editor=self.entities.editor.read(cx);let _=self.bridge.restore_editor(editor.params,&editor.curves,&editor.local_curves);return;
+        }
+        if !matches!(self.entities.render.read(cx).analysis_status,AnalysisStatus::Ready {..}) {return;}
+        let name=format!("{} · {}",panels::local_tone::MASKS[mask],SEMANTICS[semantic]);
+        let remove_source=!matches!(action,"copy"|"copy-invert");
+        self.activate_mask_editor(InspectorTab::CustomMasks,cx);
+        self.mask_session.update(cx,|session,cx|{
+            session.operation=if action=="subtract" {masks::CustomMaskOperation::Subtract} else {masks::CustomMaskOperation::Add};
+            session.tool=masks::MaskTool::Brush;
+            session.edit(cx,|state|{
+                state.create()?;let slot=state.selected_slot.ok_or("未创建蒙版")?;
+                state.names[slot]=format!("{name}{}",if remove_source {""} else {" 副本"});
+                state.add(masks::CustomMaskComponent {operation:masks::CustomMaskOperation::Add,
+                    geometry:masks::CustomMaskGeometry::Semantic {mask:mask as u8,semantic:semantic as u8}})?;
+                state.document.slots[slot].invert=matches!(action,"invert"|"copy-invert");
+                state.selected_component=None;state.overlay=true;
+                Ok(masks::MaskAction::TransferRecord {from:(mask*17+semantic) as u8,to:102+slot as u8,remove_source})
             });
         });
     }
@@ -1834,9 +1920,9 @@ impl PixelMaster {
                     format!("人物 {}", mask - 1)
                 };
                 let label = format!("{}{} · {}",if active {"✓ "} else {""},scope,SEMANTICS[semantic]);
-                Button::new(("floating-created-mask", index))
+                div().flex().items_center().child(Button::new(("floating-created-mask", index))
                     .ghost()
-                    .w_full()
+                    .flex_1()
                     .h(px(34.0))
                     .justify_start()
                     .px_2()
@@ -1853,6 +1939,7 @@ impl PixelMaster {
                     .label(label)
                     .on_click(cx.listener(move |view,_,_,cx| {
                         view.activate_mask_editor(InspectorTab::LocalTone,cx);
+                        view.entities.editor.update(cx,|editor,cx|{editor.mask_overlay_enabled=true;cx.notify();});
                         view.local_tone.update(cx,|panel,cx|panel.select_mask(mask,semantic,cx));
                     }))
                     .on_hover(move |hovered, _, cx| {
@@ -1863,39 +1950,21 @@ impl PixelMaster {
                         } else {
                             leave_local.update(cx, |panel, cx| panel.set_hover_target(None, cx));
                         }
-                    })
-            });
+                    }))
+                    .child(self.mask_row_menu(index,Some((mask,semantic)),None,cx))
+            }).collect::<Vec<_>>();
         let custom_rows=custom_entries.into_iter().map(|(slot,name,selected)| {
             let active=custom_selected && selected;
-            Button::new(("floating-custom-mask",slot)).ghost().w_full().h(px(34.0)).justify_start().px_2()
+            div().flex().items_center().child(Button::new(("floating-custom-mask",slot)).ghost().flex_1().h(px(34.0)).justify_start().px_2()
                 .bg(rgb(if active {theme::ACCENT} else {theme::PANEL_BG}))
                 .text_color(rgb(if active {theme::ON_ACCENT} else {theme::TEXT_PRIMARY}))
                 .label(format!("{}{name}",if active {"✓ "} else {""}))
                 .on_click(cx.listener(move |view,_,_,cx| {
                     view.activate_mask_editor(InspectorTab::CustomMasks,cx);
-                    view.mask_session.update(cx,|s,cx|s.select(slot,None,cx));
-                }))
-        });
-        let create_controls=div().flex().flex_wrap().gap_1()
-            .child(Button::new("mask-create-ai-person").small().label("人物区域")
-                .on_click(cx.listener(|view,_,window,cx| {
-                    view.activate_mask_editor(InspectorTab::LocalTone,cx);
-                    view.local_tone.update(cx,|panel,cx|panel.select_mask(0,0,cx));
-                    view.mask_focus.focus(window,cx);
+                    view.mask_session.update(cx,|s,cx|{s.select(slot,None,cx);s.edit(cx,|state|{state.overlay=true;Ok(masks::MaskAction::Edit)});});
                 })))
-            .child(Button::new("mask-create-ai-background").small().label("背景")
-                .on_click(cx.listener(|view,_,window,cx| {
-                    view.activate_mask_editor(InspectorTab::LocalTone,cx);
-                    view.local_tone.update(cx,|panel,cx|panel.select_mask(1,0,cx));
-                    view.mask_focus.focus(window,cx);
-                })))
-            .children(masks::MaskTool::ALL.into_iter().enumerate().map(|(index,tool)|
-                Button::new(("mask-create-component",index)).small().label(tool.label())
-                    .on_click(cx.listener(move |view,_,window,cx| {
-                        view.activate_mask_editor(InspectorTab::CustomMasks,cx);
-                        view.create_mask_tool(tool,cx);
-                        view.mask_focus.focus(window,cx);
-                    }))));
+                .child(self.mask_row_menu(102+slot,None,Some(slot),cx))
+        }).collect::<Vec<_>>();
         div()
             .id("masks-floating-panel")
             .absolute()
@@ -1937,7 +2006,7 @@ impl PixelMaster {
                                     .bg(rgb(theme::RAISED_BG))
                                     .text_xs()
                                     .text_color(rgb(theme::TEXT_SECONDARY))
-                                    .child(format!("{created_count} 个选区")),
+                                    .child(format!("{created_count} 个蒙版")),
                             ),
                     )
                     .child(
@@ -1949,9 +2018,6 @@ impl PixelMaster {
                             .on_click(close),
                     ),
             )
-            .child(div().p_2().flex_shrink_0().flex().flex_col().gap_2()
-                .child(div().text_xs().text_color(rgb(theme::TEXT_SECONDARY)).child("新建或选择区域"))
-                .child(create_controls))
             .child(
                 div()
                     .id("masks-scroll")
@@ -1961,9 +2027,31 @@ impl PixelMaster {
                     .px_2()
                     .children(rows)
                     .children(custom_rows)
-                    .children((created_count==0).then(||div().py_1().text_xs().text_color(rgb(theme::TEXT_SECONDARY)).child("从上方选择人物、背景或绘制工具开始"))),
+                    .children((created_count==0).then(||div().py_1().text_xs().text_color(rgb(theme::TEXT_SECONDARY)).child("暂无蒙版"))),
             )
             .focus_trap("unified-mask-focus",&self.mask_focus)
+    }
+
+    fn mask_row_menu(&self,id:usize,ai:Option<(usize,usize)>,slot:Option<usize>,cx:&mut Context<Self>)->impl IntoElement {
+        let view=cx.entity();
+        Button::new(("mask-row-actions",id)).ghost().small().label("⋯").tooltip("编辑蒙版")
+            .disabled(self.mask_pending)
+            .dropdown_menu(move |mut menu,_,_|{
+                for (action,label) in [("overlay","显示 / 隐藏蒙版范围"),("add","添加区域"),("subtract","减少区域"),
+                    ("copy","复制蒙版"),("copy-invert","复制并反转蒙版"),("invert","反转蒙版"),("delete","删除蒙版")] {
+                    let view=view.clone();menu=menu.item(PopupMenuItem::new(label).on_click(move |_,_,cx|view.update(cx,|view,cx|{
+                        if let Some((mask,semantic))=ai {
+                            view.activate_mask_editor(InspectorTab::LocalTone,cx);
+                            view.local_tone.update(cx,|panel,cx|panel.select_mask(mask,semantic,cx));
+                        } else if let Some(slot)=slot {
+                            view.activate_mask_editor(InspectorTab::CustomMasks,cx);
+                            view.mask_session.update(cx,|session,cx|session.select(slot,None,cx));
+                        }
+                        view.edit_selected_mask(action,cx);
+                    })));
+                }
+                menu
+            })
     }
 
     fn editor_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {

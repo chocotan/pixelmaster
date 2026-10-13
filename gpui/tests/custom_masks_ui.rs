@@ -97,3 +97,19 @@ fn persisted_defaults_and_invalid_geometry() {
         .selected_slot
         .is_none());
 }
+#[test]
+fn copy_inverted_preserves_original_components_and_targets_new_slot() {
+    let mut state=crate::masks::MaskUiState::default();
+    state.create().unwrap();
+    state.add(crate::masks::CustomMaskComponent {
+        operation:crate::masks::CustomMaskOperation::Add,
+        geometry:crate::masks::MaskTool::Radial.geometry([0.5;2],0.2,0.5,1.0),
+    }).unwrap();
+    let original=state.document.slots[0].clone();
+    assert_eq!(state.duplicate_inverted().unwrap(),crate::masks::MaskAction::CopyFromTo {from:0,to:1});
+    assert_eq!(state.document.slots[0],original);
+    assert_eq!(state.document.slots[1].components,original.components);
+    assert!(state.document.slots[1].invert);
+    assert_eq!(state.selected_slot,Some(1));
+    state.delete().unwrap();assert!(!state.active[1]);assert_eq!(state.document.slots[0],original);
+}

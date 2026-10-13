@@ -33,5 +33,23 @@ fn retained_face_semantics_drive_production_local_adjustments() {
     face.lt_adjustment_bank[3*12]=0.0;
     assert_eq!(baseline.rgba,engine.render_rgba(512,512,&face).unwrap().rgba,
         "clearing the AI face adjustment restores the original rendered source");
+    use pm_render_contract::{CustomMaskDocument,CustomMaskComponent,CustomMaskGeometry as G,CustomMaskOperation as O};
+    let mut document=CustomMaskDocument::default();
+    document.slots[0].components.push(CustomMaskComponent {operation:O::Add,geometry:G::Semantic {mask:0,semantic:3}});
+    let overlay=engine.set_custom_mask_document(document.clone(),Some(0)).unwrap().unwrap();
+    assert!(overlay.as_slice().chunks_exact(4).any(|p|p[3]>0),"real AI face becomes editable coverage");
+    let mut custom=params;custom.lt_adjustment_bank[102*12]=1.0;
+    let semantic_frame=engine.render_rgba(512,512,&custom).unwrap();
+    assert_ne!(semantic_frame.rgba,baseline.rgba,"semantic component drives actual local adjustment");
+    document.slots[1]=document.slots[0].clone();document.slots[1].invert=true;
+    let inverse=engine.set_custom_mask_document(document.clone(),Some(1)).unwrap().unwrap();
+    for (a,b) in overlay.as_slice().chunks_exact(4).zip(inverse.as_slice().chunks_exact(4)) {
+        assert!((i32::from(a[3])+i32::from(b[3])-255).abs()<=1,"copied inverted coverage complements original");
+    }
+    document.slots[0].components.push(CustomMaskComponent {operation:O::Subtract,geometry:G::LuminanceRange {lower:0.0,upper:65504.0,feather:0.0,density:1.0}});
+    engine.set_custom_mask_document(document.clone(),Some(0)).unwrap();
+    assert_eq!(engine.render_rgba(512,512,&custom).unwrap().rgba,baseline.rgba,"subtract all removes actual AI face coverage");
+    document.slots[0]=Default::default();engine.set_custom_mask_document(document,None).unwrap();
+    assert_eq!(engine.render_rgba(512,512,&custom).unwrap().rgba,baseline.rgba,"delete restores actual pixels");
     eprintln!("retained face AI local effect: {changed} changed pixels; all facial semantic planes nonempty");
 }

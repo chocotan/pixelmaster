@@ -118,8 +118,8 @@ impl CustomMasksPanel {
 }
 fn operation_label(op: CustomMaskOperation) -> &'static str {
     match op {
-        CustomMaskOperation::Add => "添加",
-        CustomMaskOperation::Subtract => "减去",
+        CustomMaskOperation::Add => "添加区域",
+        CustomMaskOperation::Subtract => "减少区域",
         CustomMaskOperation::Intersect => "相交",
     }
 }
@@ -130,6 +130,8 @@ fn geometry_label(g: &CustomMaskGeometry) -> &'static str {
         CustomMaskGeometry::Radial { .. } => "径向",
         CustomMaskGeometry::LuminanceRange { .. } => "亮度范围",
         CustomMaskGeometry::ColorRange { .. } => "颜色范围",
+        CustomMaskGeometry::Semantic { .. } => "AI 区域",
+        CustomMaskGeometry::InvertPrevious => "反转基础范围",
     }
 }
 impl Render for CustomMasksPanel {
@@ -181,6 +183,7 @@ impl Render for CustomMasksPanel {
         }
         let create = self.session.clone();
         let duplicate = self.session.clone();
+        let duplicate_inverted=self.session.clone();
         let delete = self.session.clone();
         let visibility = self.session.clone();
         let inversion = self.session.clone();
@@ -219,6 +222,10 @@ impl Render for CustomMasksPanel {
                 .border_1().border_color(theme::rgb(if tool==t {theme::ACCENT} else {theme::HAIRLINE}))
                 .on_click(move |_, _, cx| {
                     session.update(cx, |s, cx| {
+                        if s.state.selected_slot.is_none() {
+                            s.edit(cx,MaskUiState::create);
+                            return;
+                        }
                         s.tool = t;
                         s.state.selected_component = None;
                         s.draft = None;
@@ -262,17 +269,12 @@ impl Render for CustomMasksPanel {
                 .on_click(move |_, _, cx| {
                     session.update(cx, |s, cx| {
                         s.operation = operation;
-                        if let (Some(slot), Some(component)) =
-                            (s.state.selected_slot, s.state.selected_component)
-                        {
-                            s.edit(cx, |state| {
-                                state.document.slots[slot].components[component].operation =
-                                    operation;
-                                Ok(MaskAction::Edit)
-                            });
-                        } else {
-                            cx.notify();
-                        }
+                        // Add/subtract starts a new region; it must never
+                        // rewrite the operation of the selected base region.
+                        s.state.selected_component=None;
+                        s.draft=None;s.picking=false;
+                        s.tool=MaskTool::Brush;
+                        s.selection_changed(cx);
                     })
                 })
         });
@@ -475,6 +477,7 @@ impl Render for CustomMasksPanel {
             .child(div().flex().flex_wrap().gap_1()
                 .child(Button::new("custom-create").ghost().small().label("新建蒙版").on_click(move |_,_,cx|create.update(cx,|s,cx|s.edit(cx,MaskUiState::create))))
                 .child(Button::new("custom-duplicate").ghost().small().label("复制").disabled(selected.is_none()).on_click(move |_,_,cx|duplicate.update(cx,|s,cx|s.edit(cx,MaskUiState::duplicate))))
+                .child(Button::new("custom-duplicate-inverted").ghost().small().label("复制并反转").disabled(selected.is_none()).on_click(move |_,_,cx|duplicate_inverted.update(cx,|s,cx|s.edit(cx,MaskUiState::duplicate_inverted))))
                 .child(Button::new("custom-delete").ghost().small().label("删除蒙版").disabled(selected.is_none()).on_click(move |_,_,cx|delete.update(cx,|s,cx|s.edit(cx,MaskUiState::delete)))))
             .children(slots)
             .child(div().text_sm().child(if selected.is_some() {"名称（回车确认）"} else {"新建蒙版后绘制或添加范围组件"}))
@@ -482,12 +485,12 @@ impl Render for CustomMasksPanel {
             .child(div().flex().flex_wrap().gap_1()
                 .child(Button::new("custom-visible").ghost().small().disabled(selected.is_none()).label(if visible {"隐藏蒙版"} else {"显示蒙版"}).on_click(move |_,_,cx|visibility.update(cx,|s,cx|s.edit(cx,|state|{let i=state.selected_slot.ok_or("请先选择蒙版")?;state.document.slots[i].visible=!state.document.slots[i].visible;Ok(MaskAction::Edit)}))))
                 .child(Button::new("custom-invert").ghost().small().disabled(selected.is_none()).label(if invert {"取消反转"} else {"反转"}).on_click(move |_,_,cx|inversion.update(cx,|s,cx|s.edit(cx,|state|{let i=state.selected_slot.ok_or("请先选择蒙版")?;state.document.slots[i].invert=!state.document.slots[i].invert;Ok(MaskAction::Edit)}))))
-                .child(Button::new("custom-overlay").ghost().small().disabled(selected.is_none()).label(if overlay {"关闭叠加"} else {"显示叠加"}).on_click(move |_,_,cx|overlay_session.update(cx,|s,cx|s.edit(cx,|state|{state.overlay=!state.overlay;Ok(MaskAction::Edit)})))))
+                .child(Button::new("custom-overlay").ghost().small().disabled(selected.is_none()).label(if overlay {"隐藏蒙版范围"} else {"显示蒙版范围"}).on_click(move |_,_,cx|overlay_session.update(cx,|s,cx|s.edit(cx,|state|{state.overlay=!state.overlay;Ok(MaskAction::Edit)})))))
             .child(div().flex().flex_wrap().gap_1().children(tools))
             .child(div().flex().flex_wrap().gap_1().children(operations))
             .children(rows)
             .child(Button::new("custom-pick").ghost().small().disabled(!can_pick).label(if picking {"点击照片采样线性 RGB…"} else {"从原始照片拾取颜色"}).on_click(move |_,_,cx|picking_session.update(cx,|s,cx|{s.picking=true;s.draft=None;cx.notify();})))
-            .child(div().text_xs().text_color(theme::rgb(theme::TEXT_SECONDARY)).child("画笔、线性和径向：拖动照片创建组件；拖动选中组件的控制点调整。范围值与 RGB 使用源线性数值，可大于 1。"))
+            .child(div().text_xs().text_color(theme::rgb(theme::TEXT_SECONDARY)).child("选择添加或减少区域，再在照片上绘制。拖动选中区域的控制点可调整范围。"))
             .children(error.into_iter().map(|e|div().text_sm().child(e)))
             .child(div().text_sm().child(format!("组件 · {}（全图上限 256）",components.len())))
             .children(component_rows)

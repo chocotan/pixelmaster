@@ -237,6 +237,7 @@ struct LoadedEngine {
     remove_visualize: Option<u8>,
     accepted_remove: Mutex<crate::remove::RemoveDocument>,
     accepted_custom_masks:Mutex<pm_render_contract::CustomMaskDocument>,
+    semantic_masks_ready:AtomicBool,
     source_path:Mutex<Option<PathBuf>>,
     denoise_ready:Mutex<Option<(u64,u64)>>,
 }
@@ -259,6 +260,7 @@ impl LoadedEngine {
             remove_visualize: None,
             accepted_remove: Mutex::new(Default::default()),
             accepted_custom_masks:Mutex::new(Default::default()),
+            semantic_masks_ready:AtomicBool::new(false),
             source_path:Mutex::new(None),denoise_ready:Mutex::new(None),
         })
     }
@@ -1490,7 +1492,9 @@ fn process_export(
             Ok(())
         })();
         if let Err(error)=restoration {let _=event_tx.send(BridgeEvent::Error(format!("恢复导出前曲线：{error:#}")));}
-        if let Err(error)=product.set_custom_mask_document(viewed.custom_masks.clone(),None) {
+        if viewed.custom_masks.requires_semantics() {
+            *product.accepted_custom_masks.lock().expect("accepted mask lock")=viewed.custom_masks;
+        } else if let Err(error)=product.set_custom_mask_document(viewed.custom_masks.clone(),None) {
             let _=event_tx.send(BridgeEvent::Error(format!("恢复导出前基础蒙版：{error:#}")));
         } else {
             *product.accepted_custom_masks.lock().expect("accepted mask lock")=viewed.custom_masks;
@@ -1782,6 +1786,7 @@ fn load_source(
     let decoded =
         pm_engine::decode_file(path).with_context(|| format!("decode {}", path.display()))?;
     product.load_source(&decoded).context("load source")?;
+    product.semantic_masks_ready.store(false,Ordering::Release);
     *product.source_path.lock().map_err(|_|anyhow::anyhow!("source path lock poisoned"))?=Some(path.clone());
     let histogram = product
         .source_rgb_statistics(SourceRgbStatisticsRegion::WholeSourceAnalysis)
@@ -1892,7 +1897,7 @@ fn export_one(
     if params.ai_denoise_amount>0.0 {
         prepare_denoise_with_cancel(Some(product),input,0,||false).context("prepare AI denoise for export")?;
     }
-    if requires_analysis(params) {
+    if requires_analysis(params) || custom_masks.requires_semantics() {
         let (reply, response) = mpsc::channel();
         analysis_tx
             .send(AnalysisRequest {
@@ -2013,6 +2018,13 @@ fn apply_custom_masks(engine:Option<&LoadedEngine>,document:pm_render_contract::
     diagnostic_slot:Option<u8>,crop:pm_engine::crop::CropSettings,epoch:u64)->Result<Option<Arc<RenderImage>>> {
     let product=engine.context("no source loaded")?;
     anyhow::ensure!(product.source_epoch==epoch,"mask request belongs to a replaced photograph");
+    if document.requires_semantics() && !product.semantic_masks_ready.load(Ordering::Acquire) {
+        anyhow::ensure!(diagnostic_slot.is_none(),"AI 蒙版尚在分析中，请稍后编辑");
+        // Restored documents arrive before asynchronous source analysis. Keep
+        // metadata only, then build coverage after this source's AI bank lands.
+        *product.accepted_custom_masks.lock().map_err(|_|anyhow::anyhow!("accepted mask lock poisoned"))?=document;
+        return Ok(None);
+    }
     let overlay=product.set_custom_mask_document_for_crop(document.clone(),diagnostic_slot,Some(crop))?;
     *product.accepted_custom_masks.lock().map_err(|_|anyhow::anyhow!("accepted mask lock poisoned"))?=document;
     Ok(overlay.map(|mapping| {
@@ -2696,6 +2708,14 @@ fn apply_analysis_command(
         let _ = event_tx.send(BridgeEvent::SidecarDegraded {
             failed: failures.join(","),
         });
+    }
+    product.semantic_masks_ready.store(last_analysis.as_ref().is_some_and(|a|a.local_tone_bank.is_some())
+        && !failures.contains(&"local_mask_bank"),Ordering::Release);
+    let document=product.accepted_custom_masks.lock().ok().map(|doc|doc.clone());
+    if let Some(document)=document.filter(|doc|doc.requires_semantics()) {
+        if let Err(error)=product.set_custom_mask_document(document,None) {
+            let _=event_tx.send(BridgeEvent::SidecarDegraded {failed:format!("AI 蒙版恢复失败：{error:#}")});
+        }
     }
     settle_render(engine, event_tx, epoch, latest, last_request);
 }

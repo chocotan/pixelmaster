@@ -146,8 +146,21 @@ impl MaskUiState {
             to: to as u8,
         })
     }
+    pub fn duplicate_inverted(&mut self)->Result<MaskAction,String> {
+        let action=self.duplicate()?;
+        let to=self.selected_slot.ok_or("复制后的蒙版不存在")?;
+        self.document.slots[to].invert=!self.document.slots[to].invert;
+        self.names[to]=format!("{} · 反转",self.names[to].chars().take(74).collect::<String>());
+        self.validate()?;Ok(action)
+    }
     pub fn add(&mut self, component: CustomMaskComponent) -> Result<(), String> {
         let i = self.selected_slot.ok_or("请先新建或选择蒙版")?;
+        if self.document.slots[i].invert {
+            self.document.slots[i].components.push(CustomMaskComponent {
+                operation:CustomMaskOperation::Add,geometry:CustomMaskGeometry::InvertPrevious,
+            });
+            self.document.slots[i].invert=false;
+        }
         self.document.slots[i].components.push(component);
         self.selected_component = Some(self.document.slots[i].components.len() - 1);
         self.validate()
@@ -223,6 +236,7 @@ impl MaskTool {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MaskAction {
+    TransferRecord {from:u8,to:u8,remove_source:bool},
     Edit,
     ClearSlot { slot: u8 },
     CopyFromTo { from: u8, to: u8 },
