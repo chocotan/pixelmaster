@@ -75,7 +75,7 @@ int main(int argc, char **argv) {
         require(window.openProjectFromCli(projectPath), "open current project format");
         window.setRightTabFromCli(2);
         require(window.waitForReady(), "wait for RAW decode, AI and real render");
-        require(window.findChildren<QSpinBox *>().size() >= int(kPortraitControls.size()), "25 real portrait controls");
+        require(window.findChildren<QSpinBox *>().size() >= int(kPortraitControls.size()), "all real portrait controls, including independent teeth children");
         auto *canvas = window.findChild<CanvasPanel *>();
         require(canvas != nullptr, "real Halide canvas");
         QTest::qWait(80);
@@ -118,6 +118,32 @@ int main(int argc, char **argv) {
         ruddy->setValue(0);
         whitening->setValue(0);
         require(window.waitForReady() && window.canvasFrame_ == baselineFrame, "both original color controls zero restore exact RAW pixels");
+        auto *teethMaster = window.findChild<QSpinBox *>(QStringLiteral("teethWhiteValue"));
+        auto *teethBrightness = window.findChild<QSpinBox *>(QStringLiteral("teethBrightnessValue"));
+        auto *teethDesaturation = window.findChild<QSpinBox *>(QStringLiteral("teethDesaturationValue"));
+        require(teethMaster && teethBrightness && teethDesaturation &&
+                teethBrightness->value() == 70 && teethDesaturation->value() == 70,
+                "original teeth children restore legacy defaults at 70");
+        require(baselineFrame.save(output.filePath("teeth-neutral.png")), "save exact RAW neutral frame");
+        teethMaster->setValue(100);
+        require(window.waitForReady() && window.canvasFrame_ != baselineFrame,
+                "original teeth LUTs affect actual RAW teeth");
+        require(window.canvasFrame_.save(output.filePath("teeth-master100-children70.png")), "save actual original teeth evidence");
+        teethBrightness->setValue(0);
+        teethDesaturation->setValue(0);
+        require(window.waitForReady() && window.canvasFrame_ == baselineFrame,
+                "both original teeth child weights zero bypass the master effect exactly");
+        teethDesaturation->setValue(100);
+        require(window.waitForReady() && window.canvasFrame_ != baselineFrame, "original teeth whitening is independent");
+        const QImage whiteningOnly = window.canvasFrame_;
+        teethDesaturation->setValue(0);
+        teethBrightness->setValue(100);
+        require(window.waitForReady() && window.canvasFrame_ != baselineFrame && window.canvasFrame_ != whiteningOnly,
+                "original teeth brightness is independent from whitening");
+        teethMaster->setValue(0);
+        teethBrightness->setValue(70);
+        teethDesaturation->setValue(70);
+        require(window.waitForReady() && window.canvasFrame_ == baselineFrame, "teeth master zero preserves exact RAW pixels");
         require(window.grab().save(output.filePath("portrait-neutral.png")), "save real UI screenshot");
         auto *value = window.findChild<QSpinBox *>(QStringLiteral("skinSmoothValue"));
         require(value != nullptr, "find original-style neutral gray value input");
@@ -178,16 +204,16 @@ int main(int argc, char **argv) {
             const qsizetype before = changes.size();
             spin->setValue(control.minimum < 0 ? -10 : 10);
             require(changes.size() == before + 1 && changes.last()[1].toInt() == spin->value(),
-                    "each of 25 actual UI controls emits the current value");
+                    "each actual UI control emits the current value");
         }
-        require(window.waitForReady(), "all 25 controls render through existing engine");
+        require(window.waitForReady(), "all portrait controls render through existing engine");
         QTest::qWait(700);
         const QJsonObject allPortraitParams = savedPhoto(projectPath, 0)["params"].toObject();
         for (const auto &control : kPortraitControls) {
             const int expected = control.minimum < 0 ? -10 : 10;
             require(allPortraitParams[QString::fromLatin1(control.key)].toInt() == expected,
-                    "each of 25 values persists under the current project key");
-            window.findChild<QSpinBox *>(QString::fromLatin1(control.key) + "Value")->setValue(0);
+                    "each portrait value persists under the current project key");
+            window.findChild<QSpinBox *>(QString::fromLatin1(control.key) + "Value")->setValue(control.default_value);
         }
         require(window.waitForReady(), "all portrait controls reset");
 
@@ -217,5 +243,5 @@ int main(int argc, char **argv) {
     require(mappings.open(QIODevice::ReadOnly), "read native runtime lifetime evidence");
     require(!mappings.readAll().contains("/libpm_ai.so"),
             "AI library and ORT environment finalized before process exit callbacks");
-    std::puts("QT_PIXCAKE_WORKFLOW_PASS: RAW, AI, 25 controls, keyboard, pixels, reset, JSON, photo switch, crop/export, runtime teardown");
+    std::puts("QT_PIXCAKE_WORKFLOW_PASS: RAW, AI, 27 controls, keyboard, pixels, reset, JSON, photo switch, crop/export, runtime teardown");
 }

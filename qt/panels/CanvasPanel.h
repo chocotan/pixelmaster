@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pm_engine.h"
+#include "PortraitControls.h"
 
 #include "CanvasView.h"
 
@@ -182,5 +182,5 @@ private:
     QImage faceMask_;
     unsigned geometryFaces_ = 0;
     QVector<float> geometryValues_;
-    std::array<float, 25> portraitAdjustments_ = {};
+    std::array<float, kPortraitControls.size()> portraitAdjustments_ = {};
 };

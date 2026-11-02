@@ -82,6 +82,10 @@ const SKIN_RUDDY_LUT: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb");
 const SKIN_COLOR_CONTRACT_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/tests/skin_color_contract.cpp");
+const GRAPH_TEETH_WHITEN: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/generator/graph/teeth_whiten.h");
+const TEETH_WHITEN_CONTRACT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/tests/teeth_whiten_contract.cpp");
+const TEETH_WHITEN_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/teeth-whiten.rgb");
+const TEETH_BRIGHT_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/teeth-bright.rgb");
 const CMAKE_SOURCE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/CMakeLists.txt");
 
 const BUILD_MANIFEST_NAME: &str = "aot-build-manifest.txt";
@@ -705,6 +709,11 @@ fn embedded_source_hashes() -> AotSourceHashes {
         ("skin_whiten_lut_sha256", SKIN_WHITEN_LUT),
         ("skin_ruddy_lut_sha256", SKIN_RUDDY_LUT),
         ("skin_color_contract_sha256", SKIN_COLOR_CONTRACT_SOURCE),
+        ("graph_teeth_whiten_sha256", GRAPH_TEETH_WHITEN),
+        ("teeth_whiten_contract_sha256", TEETH_WHITEN_CONTRACT),
+        ("teeth_whiten_lut_sha256", TEETH_WHITEN_LUT),
+        ("teeth_bright_lut_sha256", TEETH_BRIGHT_LUT),
+
         ("upstream_sources_sha256", UPSTREAM_SOURCES),
         ("upstream_verifier_sha256", UPSTREAM_VERIFIER_SOURCE),
         ("preview_schedule_sha256", PREVIEW_SCHEDULE_SOURCE),
@@ -1264,6 +1273,11 @@ mod tests {
             ("skin_whiten_lut_sha256", "assets/pixcake/skin-whiten.rgb"),
             ("skin_ruddy_lut_sha256", "assets/pixcake/skin-ruddy.rgb"),
             ("skin_color_contract_sha256", "tests/skin_color_contract.cpp"),
+            ("graph_teeth_whiten_sha256", "generator/graph/teeth_whiten.h"),
+            ("teeth_whiten_contract_sha256", "tests/teeth_whiten_contract.cpp"),
+            ("teeth_whiten_lut_sha256", "assets/pixcake/teeth-whiten.rgb"),
+            ("teeth_bright_lut_sha256", "assets/pixcake/teeth-bright.rgb"),
+
         ] {
             assert_eq!(sources[key], sha256_file(&halide_dir.join(relative)).unwrap());
             let mut substituted = sources.clone();
@@ -1278,7 +1292,7 @@ mod tests {
     #[test]
     fn checked_in_source_manifest_matches_every_embedded_source() {
         let source = current_source_identity().unwrap();
-        assert_eq!(source.sources.len(), 39);
+        assert_eq!(source.sources.len(), 43);
 
         let mut substituted = source.sources.clone();
         substituted.insert("tone_color_sha256".to_owned(), "0".repeat(64));

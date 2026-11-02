@@ -94,7 +94,7 @@ impl RemoveOperation {
     }
 }
 
-pub const RENDER_SCHEMA_REVISION: u64 = 16;
+pub const RENDER_SCHEMA_REVISION: u64 = 17;
 
 /// Read-only Remove diagnostics. Dust returns candidate metadata; visualization
 /// consumes a sealed, encoded preview after tone/color and returns display RGBA.
@@ -194,7 +194,7 @@ mod remove_tests {
         assert!(Message::RemoveDiagnosticsReady { operation:RemoveDiagnostic { source_id:2,..operation },descriptor }.validate().is_err());
     }
 }
-pub const AOT_PIPELINE_REVISION: u64 = 28;
+pub const AOT_PIPELINE_REVISION: u64 = 29;
 pub const RENDER_PARAMETER_FLOATS: usize = 1792;
 
 pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
@@ -211,6 +211,8 @@ pub mod render_parameter_index {
     pub const SDR_RENDITION_BASE:usize=1735;
     pub const EXPORT_HDR:usize=1741;
     pub const NEUTRAL_GRAY_STEREOSCOPIC:usize=1742;
+    pub const TEETH_BRIGHTNESS: usize = 1743;
+    pub const TEETH_DESATURATION: usize = 1744;
     pub const EXPOSURE: usize = 0;
     pub const CONTRAST: usize = 1;
     pub const HIGHLIGHTS: usize = 2;
@@ -329,6 +331,8 @@ impl Default for RenderParameterBlock {
         block.set(index::SHARPEN_RADIUS, 1.0);
         block.set(index::SHARPEN_DETAIL, 25.0);
         block.set(index::KEEP_TEXTURE, 50.0);
+        block.set(index::TEETH_BRIGHTNESS, 70.0);
+        block.set(index::TEETH_DESATURATION, 70.0);
         block.set(index::GRAIN_SIZE, 1.0);
         block.set(index::VIGNETTE_MID, 50.0);
         block.set(index::EDIT_GRADING_BLENDING,0.5);
@@ -1470,7 +1474,7 @@ mod tests {
         assert!(matches!(
             parse_packet(&packet(3, payload, 0), 0),
             Err(ProtocolError::SchemaMismatch {
-                expected: 7,
+                expected: 8,
                 actual: 3
             })
         ));
@@ -1481,7 +1485,7 @@ mod tests {
         let payload = br#"{"type":"health-check"}"#;
         assert_eq!(payload.len(), 23);
         let mut golden = vec![
-            80, 77, 82, 50, 7, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+            80, 77, 82, 50, 8, 0, 24, 0, 23, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
         golden.extend_from_slice(payload);
         assert_eq!(packet(CONTRACT_VERSION as u16, payload, 0), golden);

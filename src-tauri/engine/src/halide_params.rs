@@ -6,7 +6,7 @@ use pm_render_contract::{
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 15;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 16;
 
 // 1605..1609 already belong to body skin / eyes / teeth; preserve their owner.
 pub const BW_ENABLED: usize = 1610;
@@ -340,6 +340,8 @@ impl HalideParameterSnapshot {
             (index::BODY_SKIN_UNIFORM, params.body_skin_uniform),
             (index::DARK_CIRCLE, params.dark_circle),
             (index::TEETH_WHITE, params.teeth_white),
+            (index::TEETH_BRIGHTNESS, params.teeth_brightness),
+            (index::TEETH_DESATURATION, params.teeth_desaturation),
             (index::EYE_BRIGHT, params.eye_bright),
             (index::EYE_RED, params.eye_red),
         ] {
@@ -450,6 +452,8 @@ fn pack_local_record(block: &mut RenderParameterBlock, record: usize, slot: usiz
 }
 
 pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
+    anyhow::ensure!([params.teeth_brightness, params.teeth_desaturation]
+        .iter().all(|value| (0.0..=100.0).contains(value)), "invalid teeth color settings");
     anyhow::ensure!((0.0..=5.0).contains(&params.hdr_max_ev) && [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,
         params.sdr_shadows,params.sdr_whites,params.sdr_clarity].iter().all(|v|(-100.0..=100.0).contains(v)),"invalid HDR/SDR rendition settings");
     if !(0.0..=2.0).contains(&params.vignette_style) || params.vignette_style.fract() != 0.0 {
@@ -492,6 +496,22 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn teeth_children_keep_legacy_defaults_and_pack_independently() {
+        let old: AdjustParams = serde_json::from_str(r#"{"teethWhite":55}"#).unwrap();
+        assert_eq!((old.teeth_brightness, old.teeth_desaturation), (70.0, 70.0));
+        let params: AdjustParams = serde_json::from_str(r#"{"teethBrightness":0,"teethDesaturation":83}"#).unwrap();
+        let block = HalideParameterSnapshot::new(1, params, []).unwrap().render_parameters();
+        assert_eq!(block.get(indices::TEETH_BRIGHTNESS), 0.0);
+        assert_eq!(block.get(indices::TEETH_DESATURATION), 83.0);
+        assert_eq!(block.get(indices::TEETH_WHITE), 0.0);
+        assert_eq!(block.get(indices::NEUTRAL_GRAY_STEREOSCOPIC), 0.0);
+        for value in [f32::NAN, f32::INFINITY, -1.0, 101.0] {
+            assert!(HalideParameterSnapshot::new(1, AdjustParams { teeth_brightness: value, ..Default::default() }, []).is_err());
+            assert!(HalideParameterSnapshot::new(1, AdjustParams { teeth_desaturation: value, ..Default::default() }, []).is_err());
+        }
+    }
 
     #[test]
     fn packs_every_cosmetic_without_overlapping_local_records() {

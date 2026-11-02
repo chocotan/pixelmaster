@@ -84,6 +84,7 @@ PortraitPanel::PortraitPanel(QWidget *parent) : QWidget(parent) {
             auto *value = new QSpinBox(field);
             value->setObjectName(QString::fromLatin1(control.key) + QStringLiteral("Value"));
             value->setRange(control.minimum, control.maximum);
+            value->setValue(control.default_value);
             value->setButtonSymbols(QAbstractSpinBox::NoButtons);
             value->setAlignment(Qt::AlignRight);
             value->setFixedWidth(54);
@@ -93,8 +94,10 @@ PortraitPanel::PortraitPanel(QWidget *parent) : QWidget(parent) {
             auto *slider = new ResetSlider(Qt::Horizontal, field);
             slider->setObjectName(QString::fromLatin1(control.key) + QStringLiteral("Slider"));
             slider->setRange(control.minimum, control.maximum);
+            slider->setDefaultValue(control.default_value);
+            slider->setValue(control.default_value);
             slider->setAccessibleName(QString::fromUtf8(control.label));
-            slider->setToolTip(tr("双击复位为 0"));
+            slider->setToolTip(tr("双击复位为 %1").arg(control.default_value));
             label->setBuddy(slider);
             column->addWidget(slider);
             controls->addWidget(field);
@@ -111,7 +114,8 @@ PortraitPanel::PortraitPanel(QWidget *parent) : QWidget(parent) {
         reset->setObjectName(QStringLiteral("portraitReset"));
         connect(reset, &QPushButton::clicked, this, [this, group] {
             for (size_t i = 0; i < kPortraitControls.size(); ++i)
-                if (kPortraitControls[i].group == group) sliders_[i]->setValue(0);
+                if (kPortraitControls[i].group == group)
+                    sliders_[i]->setValue(kPortraitControls[i].default_value);
         });
         controls->addSpacing(12);
         controls->addWidget(reset);

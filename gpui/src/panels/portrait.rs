@@ -44,6 +44,8 @@ impl PortraitPanel {
             ParamField::BodySkinUniform,
             ParamField::DarkCircle,
             ParamField::TeethWhite,
+            ParamField::TeethBrightness,
+            ParamField::TeethDesaturation,
             ParamField::EyeBright,
             ParamField::EyeRed,
             ParamField::FaceSlim,

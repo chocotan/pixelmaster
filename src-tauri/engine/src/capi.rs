@@ -111,6 +111,8 @@ pub struct PmAdjustments {
     pub teeth_white: f32,
     pub eye_bright: f32,
     pub eye_red: f32,
+    pub teeth_brightness: f32,
+    pub teeth_desaturation: f32,
 }
 
 // Compile-time ABI layout guard: any field added/resized on PmAdjustments must
@@ -121,6 +123,9 @@ const _: () = {
     assert!(std::mem::offset_of!(PmAdjustments, lt_hsl_bank) == crate::PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET);
     assert!(std::mem::offset_of!(PmAdjustments, lt_curve_active) == crate::PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET);
     assert!(std::mem::offset_of!(PmAdjustments, neutral_gray_stereoscopic) == crate::PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET);
+    assert!(std::mem::offset_of!(PmAdjustments, eye_red) == 16276);
+    assert!(std::mem::offset_of!(PmAdjustments, teeth_brightness) == 16280);
+    assert!(std::mem::offset_of!(PmAdjustments, teeth_desaturation) == 16284);
     assert!(std::mem::size_of::<PmFrame>() == crate::PM_FRAME_SIZE);
     assert!(std::mem::size_of::<PmBytes>() == crate::PM_BYTES_SIZE);
 };
@@ -232,6 +237,8 @@ unsafe fn params_from_adjustments(adjustments: *const PmAdjustments, mut params:
     params.teeth_white = adj.teeth_white;
     params.eye_bright = adj.eye_bright;
     params.eye_red = adj.eye_red;
+    params.teeth_brightness = adj.teeth_brightness;
+    params.teeth_desaturation = adj.teeth_desaturation;
     params
 }
 
@@ -1021,6 +1028,37 @@ mod tests {
     }
 
     #[test]
+    fn teeth_child_defaults_and_native_overlay_preserve_document() {
+        let mut document = normalized_params_json(br#"{
+            "teethWhite":0,"futureTeeth":{"keep":true},"neutralGraySmooth":12
+        }"#).unwrap();
+        let before = document.clone();
+        let defaults = unsafe { effective_params(&mut document, std::ptr::null()) }.unwrap();
+        assert_eq!(defaults.teeth_white, 0.0);
+        assert_eq!(defaults.teeth_brightness, 70.0);
+        assert_eq!(defaults.teeth_desaturation, 70.0);
+        assert_eq!(document, before);
+        let mut native: PmAdjustments = unsafe { std::mem::zeroed() };
+        native.teeth_white = 48.0;
+        native.teeth_brightness = 0.0;
+        native.teeth_desaturation = 83.0;
+        let params = unsafe { effective_params(&mut document, &native) }.unwrap();
+        assert_eq!(params.teeth_white, 48.0);
+        assert_eq!(params.teeth_brightness, 0.0);
+        assert_eq!(params.teeth_desaturation, 83.0);
+        assert_eq!(document["teethBrightness"], 0.0);
+        assert_eq!(document["teethDesaturation"], 83.0);
+        assert_eq!(document["futureTeeth"]["keep"], true);
+        assert_eq!(document["neutralGraySmooth"], 12);
+        let saved = serde_json::to_vec(&document).unwrap();
+        let mut restored = normalized_params_json(&saved).unwrap();
+        let snapshot = unsafe { effective_params(&mut restored, std::ptr::null()) }.unwrap();
+        assert_eq!(snapshot.teeth_brightness, 0.0);
+        assert_eq!(snapshot.teeth_desaturation, 83.0);
+        assert_eq!(restored, document);
+    }
+
+    #[test]
     fn invalid_parameters_and_null_boundaries_are_rejected() {
         for invalid in ["[]", "null", "{", r#"{"exposure":"bad"}"#, r#"{"exposure":1e300}"#,
             r#"{"profileId":99}"#, r#"{"hdrMaxEv":6}"#, r#"{"crop":{"straighten":90}}"#] {
@@ -1093,6 +1131,8 @@ mod tests {
         native.teeth_white = 36.0;
         native.eye_bright = 47.0;
         native.eye_red = 58.0;
+        native.teeth_brightness = 69.0;
+        native.teeth_desaturation = 80.0;
         let params = unsafe { params_from_adjustments(&native, AdjustParams::default()) };
         assert_eq!(params.hsl[0][0], 12.0);
         assert_eq!(params.hsl[3][2], -34.0);
@@ -1107,6 +1147,8 @@ mod tests {
         assert_eq!(params.teeth_white, 36.0);
         assert_eq!(params.eye_bright, 47.0);
         assert_eq!(params.eye_red, 58.0);
+        assert_eq!(params.teeth_brightness, 69.0);
+        assert_eq!(params.teeth_desaturation, 80.0);
     }
 }
 

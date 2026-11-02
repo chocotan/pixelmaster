@@ -63,6 +63,10 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/tests/hlfreq_contract.cpp",
         "src-tauri/pm-halide-worker/halide/tests/skin_whiten_contract.cpp",
         "src-tauri/pm-halide-worker/halide/tests/skin_color_contract.cpp",
+        "src-tauri/pm-halide-worker/halide/generator/graph/teeth_whiten.h",
+        "src-tauri/pm-halide-worker/halide/tests/teeth_whiten_contract.cpp",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/teeth-whiten.rgb",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/teeth-bright.rgb",
     ] {
         println!("cargo:rerun-if-changed={}", repo_root.join(path).display());
     }

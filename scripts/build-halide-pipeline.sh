@@ -210,6 +210,10 @@ verify_source "src-tauri/pm-halide-worker/halide/tests/skin_whiten_contract.cpp"
 verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-whiten.rgb" skin_whiten_lut_sha256
 verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb" skin_ruddy_lut_sha256
 verify_source "src-tauri/pm-halide-worker/halide/tests/skin_color_contract.cpp" skin_color_contract_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/teeth_whiten.h" graph_teeth_whiten_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/teeth_whiten_contract.cpp" teeth_whiten_contract_sha256
+verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/teeth-whiten.rgb" teeth_whiten_lut_sha256
+verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/teeth-bright.rgb" teeth_bright_lut_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/composition.h" graph_composition_sha256
 verify_source "src-tauri/pm-halide-worker/halide/upstream-sources.toml" upstream_sources_sha256
 verify_source "scripts/verify-halide-upstream-sources.py" upstream_verifier_sha256
@@ -661,7 +665,8 @@ for mode in preview export; do
   # Immutable color atlases are device constants, not caller ABI inputs.
   # Match each actual embedded planar buffer to its original asset.
   u5_embedded_lut_buffers="$(python3 - "$build_dir/pm_u5_render_${mode}.halide_generated.cpp" \
-      "$source_dir/assets/pixcake/skin-whiten.rgb" "$source_dir/assets/pixcake/skin-ruddy.rgb" <<'PY'
+      "$source_dir/assets/pixcake/skin-whiten.rgb" "$source_dir/assets/pixcake/skin-ruddy.rgb" \
+      "$source_dir/assets/pixcake/teeth-whiten.rgb" "$source_dir/assets/pixcake/teeth-bright.rgb" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -944,6 +949,10 @@ skin_whiten_contract_sha256=$(manifest_value skin_whiten_contract_sha256)
 skin_whiten_lut_sha256=$(manifest_value skin_whiten_lut_sha256)
 skin_ruddy_lut_sha256=$(manifest_value skin_ruddy_lut_sha256)
 skin_color_contract_sha256=$(manifest_value skin_color_contract_sha256)
+graph_teeth_whiten_sha256=$(manifest_value graph_teeth_whiten_sha256)
+teeth_whiten_contract_sha256=$(manifest_value teeth_whiten_contract_sha256)
+teeth_whiten_lut_sha256=$(manifest_value teeth_whiten_lut_sha256)
+teeth_bright_lut_sha256=$(manifest_value teeth_bright_lut_sha256)
 graph_composition_sha256=$(manifest_value graph_composition_sha256)
 remove_cache_sha256=$(manifest_value remove_cache_sha256)
 graph_remove_sha256=$(manifest_value graph_remove_sha256)

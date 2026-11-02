@@ -276,7 +276,8 @@ PmAdjustments adjustmentsFromJson(const QJsonObject &params) {
                                                  qRound(adjustments.lt_semantic)))
                        .toObject());
     for (const auto &control : kPortraitControls)
-        adjustments.*(control.member) = number(params, control.key);
+        adjustments.*(control.member) = params.contains(QString::fromLatin1(control.key))
+            ? number(params, control.key) : float(control.default_value);
     if (!params.contains(QStringLiteral("skinSmooth")))
         adjustments.skin_smooth = number(params, "neutralGraySmooth");
     if (!params.contains(QStringLiteral("skinGlow")))

@@ -32,7 +32,7 @@
 | 其他/非美颜 | 96 | 0 | 0 | 96 |
 | **合计** | **494** | **0** | **40** | **454** |
 
-此前计入的四项是 `NeutralGrayFlatness`、`NeutralGrayStereoscopic` 及固定 0.8 子比例 `NeutralGrayFacial`/`NeutralGrayContour`；新证据已推翻这组 `PortraitureCPU` 绑定。`keep_texture` 只有旧工程字段，没有有效效果接线，不计为实现。排除96条其他/非美颜后，398条美颜参数记录中当前40条有现有实现、358条缺失；记录含子项与人物变体，不等于独立功能数。这里按完整原输入/参数/执行管线认证计数；后来已完成生产移植的美白、红润原LUT核心单独列出，不因其蒙版仍使用项目现有AI而抹掉算法核心进展，也不据此宣称整产品原输入等价。
+此前计入的四项是 `NeutralGrayFlatness`、`NeutralGrayStereoscopic` 及固定 0.8 子比例 `NeutralGrayFacial`/`NeutralGrayContour`；新证据已推翻这组 `PortraitureCPU` 绑定。`keep_texture` 只有旧工程字段，没有有效效果接线，不计为实现。排除96条其他/非美颜后，398条美颜参数记录中当前40条有现有实现、358条缺失；记录含子项与人物变体，不等于独立功能数。这里按完整原输入/参数/执行管线认证计数；后来已完成生产移植的美白、红润、牙齿原LUT核心单独列出，不因其蒙版仍使用项目现有AI而抹掉算法核心进展，也不据此宣称整产品原输入等价。
 
 ## 肤色美白的独立推进
 
@@ -40,7 +40,7 @@
 
 ## 其他可读原算法的实际推进
 
-用户追加要求其他美颜也直接移植算法，详见 `pixcake-readable-beauty-ports.md`。原`SKIN_RUDDY`与`ruddy_new.png`已替换生产源码中的线性加红公式，在同一sRGB域严格执行美白→红润；v35 CPU/CUDA原色表/顺序/HDR/像素、真实RAW及最终签发已通过：各5项原肤色合同、9项现有人像、3项源图与canonical8/8，通过39项来源和双色表字节校验。亮眼和牙齿美白已找到原明文shader及原素材，独立核心数值合同通过，但原参数/ROI/variant绑定仍缺；没有在产品里用猜测替换后宣称原版整功能完成。
+用户追加要求其他美颜也直接移植算法，详见 `pixcake-readable-beauty-ports.md`。原`SKIN_RUDDY`与`ruddy_new.png`已替换生产源码中的线性加红公式，在同一sRGB域严格执行美白→红润；v35 CPU/CUDA原色表/顺序/HDR/像素、真实RAW及最终签发已通过：各5项原肤色合同、9项现有人像、3项源图与canonical8/8，通过39项来源和双色表字节校验。v36牙齿美白也已用原 `WhitenTeethV3.frag` 与原Whiten/Bright atlas替换产品自研去饱和/增白公式，并以项目牙齿语义蒙版、主项和两个默认70子项显式适配；CPU/CUDA独立参考最大1 byte、真实RAW+27控件、6项Qt回归、9/9 Halide合同、43项来源和独立包解包运行均通过。原host109/110绑定与ROI仍未认证，见 `pixcake-teeth-whiten-port.md`。亮眼的原明文shader与素材只有独立组件数值合同，原参数/ROI/variant绑定仍缺，尚未生产替换；不会把原算法核心适配宣称为原产品整功能输入等价。
 
 ## 逐组移植与验收
 

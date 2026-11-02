@@ -40,5 +40,30 @@
     "roundtrip": true,
     "port_scope": "SKIN_RUDDY immediately after SKIN_WHITEN in the same normalized sRGB domain",
     "private_decoder_material_included": false
+  },
+  "teeth": {
+    "teeth-whiten.rgb": {
+      "member": "pixcake_2/Resources/effect/config/TeethWhitenV3/Whiten.png",
+      "pixels_sha256": "1c783ab2b335b8d036c77ce99347c18b73d0fc4b92edb3a39471210c339ba2ed",
+      "size": [
+        512,
+        512,
+        3
+      ],
+      "layout": "row-major interleaved, file top row first"
+    },
+    "teeth-bright.rgb": {
+      "member": "pixcake_2/Resources/effect/config/TeethWhitenV3/Bright.png",
+      "pixels_sha256": "112f2d16c36cfdfda00e902d7467820b0fd175b14b10f5c80ef611b21fb8a6f7",
+      "size": [
+        512,
+        512,
+        3
+      ],
+      "layout": "row-major interleaved, file top row first"
+    },
+    "shader": "WhitenTeethV3.frag",
+    "shader_sha256": "1e926c7b43ed17d29f27a1f3f2feabe2f6718e1c9abcd38125f654b917b78f17",
+    "scope": "original LUT and shader; explicit target teeth semantic mask/normalized master and child adapter, not certified original host/ROI binding"
   }
 }

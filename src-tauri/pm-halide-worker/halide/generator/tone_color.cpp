@@ -6,6 +6,7 @@
 #include "graph/portrait.h"
 #include "graph/portraiture_cpu.h"
 #include "graph/skin_whiten.h"
+#include "graph/teeth_whiten.h"
 
 using namespace Halide;
 using namespace pixelmaster::graph;
@@ -534,9 +535,14 @@ public:
     Expr eyes = semantic_union(7) * selected_features;
     Expr eye_white = semantic_union(15) * (1.0f - semantic_union(16)) * selected_features;
     Expr display_luminance = detail::luma(display_rgb, x, y);
-    Expr tooth_amount = teeth * strength(kTeethWhite);
-    Expr beauty_value = lerp(display_rgb(x, y, c), display_luminance, tooth_amount * 0.65f);
-    beauty_value += (1.0f - beauty_value) * tooth_amount * 0.18f;
+    Func teeth_source{"u14_teeth_source"}, teeth_weights{"u14_teeth_weights"};
+    teeth_source(x, y, c) = display_rgb(x, y, c);
+    // Target adapter for original ToothMaskCombine: independent normalized child weights.
+    teeth_weights(x, y, c) = teeth * select(c == 0,
+        strength(kTeethDesaturation), strength(kTeethBrightness));
+    Func teeth_color = teeth_whiten::apply(teeth_source, teeth_weights,
+        teeth_whiten::whiten_lut(), teeth_whiten::bright_lut(), strength(kTeethWhite));
+    Expr beauty_value = teeth_color(x, y, c);
     beauty_value += (1.0f - beauty_value) * eyes * strength(kEyeBright) *
                     sqrt(max(display_luminance, 0.0f)) * 0.16f;
     Expr red_excess = max(display_rgb(x, y, 0) -

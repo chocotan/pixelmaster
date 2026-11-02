@@ -8,7 +8,7 @@
 |---|---|---|
 | 肤色美白 | `SkinAdjustV2.frag::SKIN_WHITEN`、`SkinAdjust/effect.json::WhitenPath`与原512RGB atlas | v34生产接入，CPU/CUDA各3项独立LUT/HDR合同及9项现有合同、真实RAW/Qt/导出通过；独立版本已打开 |
 | 皮肤红润 | 同shader的`SKIN_RUDDY`紧随美白、`RuddyPath= ruddy_new.png`，原512RGB atlas | v35生产接入，CPU/CUDA独立参考、顺序、HDR与实际RAW通过；旧线性红色增量公式删除 |
-| 牙齿美白 | 原`WhitenTeethV3.frag`、原Bright/Whiten两张LUT、`UseGrayFuse=false`、`SoftLightAlpha=0` | 原shader核心独立Halide合同通过；原host dispatch/109/110绑定及ROI未闭环，尚未替换产品现有效果 |
+| 牙齿美白 | 原`WhitenTeethV3.frag`、原Bright/Whiten两张LUT、`UseGrayFuse=false`、`SoftLightAlpha=0` | 已替换产品旧去饱和/增白公式，添加默认70的祛黄/明度子项；显式使用项目牙齿语义蒙版和强度适配；v36 CPU/CUDA独立参考、真实RAW+27控件、6项Qt回归及独立包解包运行通过；原host dispatch/109/110绑定及ROI仍未认证 |
 | 亮眼 | 已核验7个明文shader、完整BrightEyeWithPupil配置与4张原素材 | 3×3锐化、Normal/瞳孔/高光混合等组件合同通过；实际variant/LUT/grid/ROI绑定未闭环，尚未替换`eyeBright`/`eyeRed` |
 
 美白仍只声明原`SKIN_WHITEN`分支+原色表的移植；可选`SKIN_GREY`原运行时开关、完整原mask和整管线排序未认证。原程序Windows framebuffer逐字节差分未执行。
@@ -31,9 +31,11 @@ v34→v35的14组美白兼容帧中，CPU13组逐字节一致、1组256字节差
 
 CUDA同一RAW的2732×4096实测也通过：两项归零、原蒙版、背景与五官核心逐字节不变；该真实样本红润0时旧美白逐字节一致。原红润100、两项50及双100都有实际色表作用，记录和前后图位于 `build/runtime/pixcake-skin-color-after-v35-cuda/`。正式CUDA的Qt编辑/裁剪/预设/肤色保护/真实批导6/6 CTest通过。独立应用位于 `build/pixelmaster-qt-release-original-skin-color-v35/pixelmaster-qt/bin/pixelmaster-qt`，发布校验实际启动退出0、JPEG导出和PNG截图、原生库/ORT/worker来源与相对RPATH通过。源码提交 `8ff21375`，只包含已验证原算法/色表及来源记录，不含模型/密钥。实际桌面PID2079939使用v35 CUDA worker `5aef52beb7a00ff79dab8c0a1e345c6474eb1823eef988a93407c9c1186c2020`，已置于前台；独立试看工程设美白50/红润50，原窗口和用户工程保留。deb仍为本机Arch构造、未经Debian系统安装认证。
 
-## 牙齿和亮眼为什么尚未生产替换
+## 牙齿生产适配与亮眼的输入证据
 
 牙齿原shader明确先 `mask.r*u_degree` 做Whiten LUT，再 `mask.g*u_degree` 做Bright LUT，alpha保持原值。独立CPU JIT 23040个RGB比较通过，最大误差9.254e-7。另一个明文 `ToothMaskCombine.frag` 明确将输入mask.g乘 `u_whiten/u_bright` 写到输出R/G；vertex用独立mask仿射矩阵。已读全部899个header核验明文shader、768份已恢复配置JSON和43份原包JavaScript，后者确认108/109/110范围0..100、子项默认70。但这些源码尚未证明combine输出实际连到consumer、原109/110如何进入两个uniform、108如何进入u_degree及原ROI。不能只按uniform名字将猜测写成原版完成。
+
+目前产品接入的是原牙齿双LUT算法和原素材，输入明确采用本项目牙齿语义mask、`teethWhite`主项及新增的`teethDesaturation/teethBrightness`子项；主项归一化到degree，子项作为独立mask权重，缺省70。Qt/GPUI、项目/预设、协议、原生ABI与严格零效果/两子项独立合同同步。原宿主接线未证明的结论保留；详细范围与实际签发记录见 [原牙齿双LUT移植](pixcake-teeth-whiten-port.md)。
 
 亮眼组件核对1024个CPU JIT输入与10个手算锐化样本，通过mask阈值、分数坐标偏移、alpha保持和不额外clamp等检查。原配置实际包含左右眼、眼白、瞳孔高光和其它瞳孔控制，现一个`eyeBright`参数不能被未经绑定的某个shader任意顶替。
 

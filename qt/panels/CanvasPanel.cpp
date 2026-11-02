@@ -55,6 +55,8 @@ void storeLocalSlot(
 } // namespace
 
 CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
+    for (size_t i = 0; i < kPortraitControls.size(); ++i)
+        portraitAdjustments_[i] = float(kPortraitControls[i].default_value);
     setObjectName(QStringLiteral("stage"));
     image_ = new CanvasView(this);
     image_->setZoomCallback([this](qreal) {

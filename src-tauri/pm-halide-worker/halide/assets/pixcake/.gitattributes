@@ -1,2 +1,3 @@
 # Preserve original shader bytes and its source SHA-256.
 SkinAdjustV2.frag -text whitespace=cr-at-eol
+WhitenTeethV3.frag -text whitespace=-blank-at-eol,cr-at-eol

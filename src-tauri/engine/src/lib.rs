@@ -171,7 +171,7 @@ pub mod crop_capi;
 // Fixed 64-bit native ABI; Qt headers assert these layouts independently.
 pub const PM_FRAME_SIZE: usize = 32;
 pub const PM_BYTES_SIZE: usize = 16;
-pub const PM_ADJUSTMENTS_SIZE: usize = 16280;
+pub const PM_ADJUSTMENTS_SIZE: usize = 16288;
 pub const PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET: usize = 220;
 pub const PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET: usize = 5500;
 pub const PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET: usize = 16060;
@@ -310,6 +310,8 @@ pub struct AdjustParams {
     pub body_skin_uniform: f32, // 0..100 身体肤色统一
     pub dark_circle: f32,  // 0..100 祛黑眼圈
     pub teeth_white: f32,  // 0..100 牙齿美白
+    pub teeth_brightness: f32, // 0..100 LUT明度，默认70
+    pub teeth_desaturation: f32, // 0..100 LUT祛黄，默认70
     pub eye_bright: f32,   // 0..100 亮眼
     pub eye_red: f32,      // 0..100 祛红血丝
     pub face_slim: f32,    // -100..100 瘦脸
@@ -441,6 +443,8 @@ impl Default for AdjustParams {
             body_skin_uniform: 0.0,
             dark_circle: 0.0,
             teeth_white: 0.0,
+            teeth_brightness: 70.0,
+            teeth_desaturation: 70.0,
             eye_bright: 0.0,
             eye_red: 0.0,
             face_slim: 0.0,

@@ -6,7 +6,7 @@
 ResetSlider::ResetSlider(Qt::Orientation orientation, QWidget *parent)
     : QSlider(orientation, parent) {
     setRange(-100, 100);
-    connect(this, &ResetSlider::resetRequested, this, [this] { setValue(0); });
+    connect(this, &ResetSlider::resetRequested, this, [this] { setValue(defaultValue_); });
 }
 
 void ResetSlider::wheelEvent(QWheelEvent *event) { event->ignore(); }

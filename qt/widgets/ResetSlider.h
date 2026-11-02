@@ -10,6 +10,7 @@ class ResetSlider final : public QSlider {
 
 public:
     explicit ResetSlider(Qt::Orientation orientation, QWidget *parent = nullptr);
+    void setDefaultValue(int value) { defaultValue_ = value; }
 
 signals:
     void resetRequested();
@@ -19,4 +20,7 @@ protected:
     // Wheel scrolls the enclosing panel, never the slider value. Hijacking
     // the wheel stops panel scrolling dead whenever the cursor crosses one.
     void wheelEvent(QWheelEvent *event) override;
+
+private:
+    int defaultValue_ = 0;
 };

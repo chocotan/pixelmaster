@@ -33,6 +33,24 @@ add_compile_definitions(
   PM_HALIDE_TARGET_NAME="${PM_HALIDE_TARGET}")
 
 find_package(Halide 21.0.0 EXACT REQUIRED)
+set(PM_TEETH_WHITEN_LUT "${CMAKE_CURRENT_SOURCE_DIR}/assets/pixcake/teeth-whiten.rgb")
+set(PM_TEETH_BRIGHT_LUT "${CMAKE_CURRENT_SOURCE_DIR}/assets/pixcake/teeth-bright.rgb")
+foreach(kind WHITEN BRIGHT)
+  set(path "${PM_TEETH_${kind}_LUT}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+  file(SIZE "${path}" bytes)
+  file(SHA256 "${path}" digest)
+  if(kind STREQUAL "WHITEN")
+    set(expected "1c783ab2b335b8d036c77ce99347c18b73d0fc4b92edb3a39471210c339ba2ed")
+  else()
+    set(expected "112f2d16c36cfdfda00e902d7467820b0fd175b14b10f5c80ef611b21fb8a6f7")
+  endif()
+  if(NOT bytes EQUAL 786432 OR NOT digest STREQUAL expected)
+    message(FATAL_ERROR "Original teeth ${kind} LUT does not match its verified source")
+  endif()
+endforeach()
+add_compile_definitions(PM_TEETH_WHITEN_LUT_PATH="${PM_TEETH_WHITEN_LUT}"
+  PM_TEETH_BRIGHT_LUT_PATH="${PM_TEETH_BRIGHT_LUT}")
 
 set(PM_SKIN_WHITEN_LUT "${CMAKE_CURRENT_SOURCE_DIR}/assets/pixcake/skin-whiten.rgb")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PM_SKIN_WHITEN_LUT}")
@@ -53,7 +71,7 @@ if(NOT _skin_ruddy_bytes EQUAL 786432 OR
 endif()
 add_compile_definitions(PM_SKIN_RUDDY_LUT_PATH="${PM_SKIN_RUDDY_LUT}")
 set_source_files_properties(generator/tone_color.cpp PROPERTIES OBJECT_DEPENDS
-  "${PM_SKIN_WHITEN_LUT};${PM_SKIN_RUDDY_LUT}")
+  "${PM_SKIN_WHITEN_LUT};${PM_SKIN_RUDDY_LUT};${PM_TEETH_WHITEN_LUT};${PM_TEETH_BRIGHT_LUT}")
 
 add_halide_generator(pm_generators
   SOURCES
@@ -240,6 +258,10 @@ target_compile_options(pm_skin_color_contract PRIVATE -Wall -Wextra -Wpedantic)
 set_source_files_properties(tests/skin_color_contract.cpp PROPERTIES OBJECT_DEPENDS
   "${PM_SKIN_WHITEN_LUT};${PM_SKIN_RUDDY_LUT}")
 add_test(NAME pm_skin_color_contract COMMAND pm_skin_color_contract)
+add_executable(pm_teeth_whiten_contract tests/teeth_whiten_contract.cpp)
+target_link_libraries(pm_teeth_whiten_contract PRIVATE Halide::Halide)
+target_compile_options(pm_teeth_whiten_contract PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pm_teeth_whiten_contract COMMAND pm_teeth_whiten_contract)
 
 add_custom_target(pm_u1_artifacts ALL
   DEPENDS pm_custom_mask_raster pm_custom_mask_overlay pm_custom_mask_contract
@@ -257,7 +279,7 @@ add_custom_target(pm_u1_artifacts ALL
           pm_u4_mask_cache pm_u4_render_geometry
           pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr pm_u3_generator_contract
           pm_lightcraft_color_contract pm_portraiture_cpu_contract
-          pm_moisturizing_contract pm_hlfreq_contract pm_skin_whiten_contract pm_skin_color_contract
+          pm_moisturizing_contract pm_hlfreq_contract pm_skin_whiten_contract pm_skin_color_contract pm_teeth_whiten_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE}
           ${PM_U5_PREVIEW_HEADER} ${PM_U5_PREVIEW_C_SOURCE}
           ${PM_U5_PREVIEW_DEVICE_CODE}

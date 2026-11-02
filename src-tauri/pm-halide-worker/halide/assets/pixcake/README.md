@@ -1,4 +1,4 @@
-# Original skin whitening and ruddy color atlases
+# Original skin and teeth color atlases
 
 `skin-whiten.rgb` contains the original RGB pixels selected by `SkinAdjust/effect.json` → `WhitenPath: whiten.png` from the user-supplied `pixcake_2.zip`.
 
@@ -16,3 +16,5 @@ CMake pins the size/hash and rechecks them when the asset changes, including inc
 The original `SKIN_WHITEN` and `SKIN_RUDDY` blocks run consecutively in normalized sRGB, using the same skin coverage and independent strict `mask * amount > 0.001` gates. There is no byte quantization, linear conversion or face brightening between them. The final result converts to linear once, retains HDR excess once, then receives existing face brightening. Both inactive gates preserve the original linear input exactly. Optional `SKIN_GREY` and other shader branches are not enabled.
 
 `tests/skin_color_contract.cpp` checks every ruddy cube node and the complete chain against an independent normalized GL sampler, including order, thresholds, masks, alpha and fuzz samples. `engine/tests/halide_skin_whiten_contract.rs` also checks actual worker output when `PM_HALIDE_WORKER` is supplied. Whitening scope and validation: `docs/plans/pixcake-skin-whiten-port.md`.
+
+`teeth-whiten.rgb` and `teeth-bright.rgb` are the original 512×512 RGB atlases selected by `TeethWhitenV3/effect.json`. Their SHA-256 values are `1c783ab2b335b8d036c77ce99347c18b73d0fc4b92edb3a39471210c339ba2ed` and `112f2d16c36cfdfda00e902d7467820b0fd175b14b10f5c80ef611b21fb8a6f7`. `WhitenTeethV3.frag` preserves the original two-stage Whiten→Bright arithmetic for the verified gray-fuse-disabled/soft-light-zero configuration. The project supplies its current teeth semantic mask and explicitly normalized master/child weights; original host dispatch, 109/110 binding and ROI are not certified. These two atlases are also embedded constants and verified byte-for-byte by the generated host-stub gate. Scope and actual CPU/CUDA/RAW validation: `docs/plans/pixcake-teeth-whiten-port.md`.

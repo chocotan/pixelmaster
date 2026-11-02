@@ -9,6 +9,7 @@
 #undef private
 #include "PortraitControls.h"
 #include "PortraitMask.h"
+#include "widgets/ResetSlider.h"
 #include "panels/PortraitPanel.h"
 
 #include <atomic>
@@ -92,6 +93,20 @@ int main(int argc, char **argv) {
                 "negative faceSlim can reset to zero and persist");
         require(canvas->currentAdjustments().sharpen_detail == 0,
                 "explicit sharpenDetail zero reaches engine");
+        auto *teethBrightness = window.findChild<QSpinBox *>("teethBrightnessValue");
+        auto *teethDesaturation = window.findChild<QSpinBox *>("teethDesaturationValue");
+        auto *brightnessSlider = window.findChild<ResetSlider *>("teethBrightnessSlider");
+        require(teethBrightness && teethDesaturation && brightnessSlider &&
+                teethBrightness->value() == 70 && teethDesaturation->value() == 70,
+                "old project restores both teeth child defaults at 70");
+        teethBrightness->setValue(0);
+        require(canvas->currentAdjustments().teeth_brightness == 0 &&
+                window.project_.photoParams(0)["teethBrightness"].toInt(-1) == 0,
+                "explicit teeth brightness zero reaches canvas and project");
+        brightnessSlider->resetRequested();
+        require(teethBrightness->value() == 70 && canvas->currentAdjustments().teeth_brightness == 70 &&
+                canvas->currentAdjustments().teeth_white == 0,
+                "teeth child reset restores 70 without enabling the master effect");
 
         QByteArray bank(128 * 128 * 68, 0);
         for (int y = 20; y < 100; ++y)

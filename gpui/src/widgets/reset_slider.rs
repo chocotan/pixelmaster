@@ -81,6 +81,8 @@ pub enum ParamField {
     BodySkinUniform,
     DarkCircle,
     TeethWhite,
+    TeethBrightness,
+    TeethDesaturation,
     EyeBright,
     EyeRed,
     FaceSlim,
@@ -181,6 +183,8 @@ impl ParamField {
             Self::BodySkinUniform => "身体肤色统一",
             Self::DarkCircle => "祛黑眼圈",
             Self::TeethWhite => "牙齿美白",
+            Self::TeethBrightness => "牙齿明度",
+            Self::TeethDesaturation => "牙齿祛黄",
             Self::EyeBright => "亮眼",
             Self::EyeRed => "祛红血丝",
             Self::FaceSlim => "瘦脸",
@@ -258,6 +262,8 @@ impl ParamField {
             | Self::BodySkinUniform
             | Self::DarkCircle
             | Self::TeethWhite
+            | Self::TeethBrightness
+            | Self::TeethDesaturation
             | Self::EyeBright
             | Self::EyeRed => (0.0, 100.0, 1.0),
             Self::Local { index: 0, .. } => (-5.0, 5.0, 0.01),
@@ -347,6 +353,8 @@ impl ParamField {
             Self::BodySkinUniform => p.body_skin_uniform,
             Self::DarkCircle => p.dark_circle,
             Self::TeethWhite => p.teeth_white,
+            Self::TeethBrightness => p.teeth_brightness,
+            Self::TeethDesaturation => p.teeth_desaturation,
             Self::EyeBright => p.eye_bright,
             Self::EyeRed => p.eye_red,
             Self::FaceSlim => p.face_slim,
@@ -460,6 +468,8 @@ impl ParamField {
             Self::BodySkinUniform => p.body_skin_uniform = value,
             Self::DarkCircle => p.dark_circle = value,
             Self::TeethWhite => p.teeth_white = value,
+            Self::TeethBrightness => p.teeth_brightness = value,
+            Self::TeethDesaturation => p.teeth_desaturation = value,
             Self::EyeBright => p.eye_bright = value,
             Self::EyeRed => p.eye_red = value,
             Self::FaceSlim => p.face_slim = value,
@@ -511,6 +521,8 @@ impl ParamField {
                 | Self::BodySkinUniform
                 | Self::DarkCircle
                 | Self::TeethWhite
+                | Self::TeethBrightness
+                | Self::TeethDesaturation
                 | Self::EyeBright
                 | Self::EyeRed
                 | Self::FaceSlim
@@ -538,6 +550,7 @@ impl ParamField {
 
     pub const fn default(self) -> f32 {
         match self {
+            Self::TeethBrightness | Self::TeethDesaturation => 70.0,
             Self::Hdr {index:0}=>3.0,
             Self::Parametric { index:4 } =>25.0,
             Self::Parametric { index:5 } =>50.0,
