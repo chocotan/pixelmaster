@@ -68,14 +68,14 @@
 
 ## 原生输入的实际缺口
 
-- 归档中央目录检查：没有可直接定位的 `.aic`、明文 ONNX/Caffe/PB/TFLite 模型、landmark/parsing 具名成员或 BeautyMap 具名素材。这只说明未找到松散成员，**不证明打包容器中没有它们**；本任务继续遵守不解密模型/资源约束。
+- 原归档中央目录未找到松散 AIC/明文模型或 BeautyMap 素材；后来用户明确授权“解密模型”，已恢复 `Resources/pixcook` 的完整 tar 索引和真实模型解码链，解出 **241 个 dunnite 模型（约 1.50GB）**。faceParsing/V2 的实际模型 ID 已闭环，结构与密文回环通过，详见 `pixcake-model-recovery.md`。其 tensor/class 语义和生产推理尚未验证；其它素材配置仍不自动纳入该模型授权。
 - HFLF 最终软 mask 不能用现有 `face_mask_rgba` 或推测的 label=2/12 替代。备用 parsing 是 7 图槽 1；后处理 `threshold(M,1,255)` 只写派生二值图，不覆盖用于最终混合的软 mask。
 - mask 原始字节复核已完成 41 份非空汇编、9,084 条指令；1 份空 GEMM 输出单列为未验证，修正了原报告中“所有文件已验证”的过度表述。仍未运行原程序，未验证人物效果 golden。
-- 完整生产替换需要可核对的原 `BeautyMap` 像素、parsing 图/模型标签映射、关键点点序对应及保护图契约。缺少这些输入时，继续完成算子恢复和测试，不把自研近似记作原生功能完成。
+- 完整生产替换仍需要可核对的原 `BeautyMap` 像素、解出 parsing 模型的 tensor/class 映射、关键点点序对应及保护图契约。当前模型文件已取得，不再把“模型未解出”当阻塞；阻塞已推进到原生 dunnite schema、算子/权重和输出语义验证。
 
 ## 当前状态和边界
 
 - `PortraitureCPU` 已完成静态恢复、release CPU/CUDA 像素合同、preview/export/分块一致性和真实 RAW 皮肤组 UI 验收，详见 `pixcake-portraiture-port.md`。全尺寸 CUDA preview 约 5.8 秒/帧，性能优化仍是独立任务。
 - 现有皮肤、肤色、眼部和几何自研近似尚未被上述真实算法逐项替换，不能计为完整美颜。
-- 尚未运行 Windows PixCake 做整产品动态差分；模型/资源不解密，不能用猜测补全 JSON 未提供的范围、默认值或算法。
+- 尚未运行 Windows PixCake 做整产品动态差分；模型解密已获明确授权并完成上述 241 个原生签名文件的结构校验，资源配置没有自动扩大授权，不能用猜测补全 JSON 未提供的范围、默认值或算法。
 - 完成条件是全组逐项勾选并有证据，不是 25 个现有滑杆都有可见变化。
