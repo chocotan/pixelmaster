@@ -208,6 +208,8 @@ verify_source "src-tauri/pm-halide-worker/halide/tests/hlfreq_contract.cpp" hlfr
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/skin_whiten.h" graph_skin_whiten_sha256
 verify_source "src-tauri/pm-halide-worker/halide/tests/skin_whiten_contract.cpp" skin_whiten_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-whiten.rgb" skin_whiten_lut_sha256
+verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb" skin_ruddy_lut_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/skin_color_contract.cpp" skin_color_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/composition.h" graph_composition_sha256
 verify_source "src-tauri/pm-halide-worker/halide/upstream-sources.toml" upstream_sources_sha256
 verify_source "scripts/verify-halide-upstream-sources.py" upstream_verifier_sha256
@@ -656,29 +658,35 @@ for mode in preview export; do
   }
   u5_header_buffers="$(grep -o 'struct halide_buffer_t \*' "$u5_header" | wc -l)"
   u5_ptx_buffers="$(max_ptx_device_buffers "$u5_device_code")"
-  # The immutable atlas is a generated device constant, not a caller ABI input.
-  # Verify its actual embedded planar bytes before accounting for that pointer.
+  # Immutable color atlases are device constants, not caller ABI inputs.
+  # Match each actual embedded planar buffer to its original asset.
   u5_embedded_lut_buffers="$(python3 - "$build_dir/pm_u5_render_${mode}.halide_generated.cpp" \
-      "$source_dir/assets/pixcake/skin-whiten.rgb" <<'PY'
+      "$source_dir/assets/pixcake/skin-whiten.rgb" "$source_dir/assets/pixcake/skin-ruddy.rgb" <<'PY'
 from pathlib import Path
 import re
 import sys
 stub = Path(sys.argv[1]).read_text()
-raw = Path(sys.argv[2]).read_bytes()
-expected = b''.join(raw[channel::3] for channel in range(3))
+expected = []
+for path in sys.argv[2:]:
+    raw = Path(path).read_bytes()
+    assert len(raw) == 512 * 512 * 3, 'color atlas size changed'
+    expected.append(b''.join(raw[channel::3] for channel in range(3)))
 arrays = list(re.finditer(r'static const HALIDE_ATTRIBUTE_ALIGN\(32\) uint8_t (_\w+)_data\[\] = \{(.*?)\};', stub, re.S))
-assert len(arrays) == 1, 'expected exactly one embedded whitening atlas'
-name, values = arrays[0].groups()
-actual = bytes(int(value) for value in re.findall(r'\d+', values))
-assert len(raw) == 512 * 512 * 3 and actual == expected, 'embedded whitening atlas differs from original RGB asset'
-shape = re.search(re.escape(name) + r'_buffer_shape\[\] = \{(.*?)\};', stub, re.S)
-assert shape and re.findall(r'halide_dimension_t\((\d+), (\d+), (\d+)\)', shape[1]) == [
-    ('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')], 'embedded whitening atlas layout changed'
-print(1)
+assert len(arrays) == len(expected), 'unexpected embedded color atlas count'
+for array in arrays:
+    name, values = array.groups()
+    actual = bytes(int(value) for value in re.findall(r'\d+', values))
+    assert actual in expected, 'embedded color atlas differs from original RGB assets'
+    expected.remove(actual)
+    shape = re.search(re.escape(name) + r'_buffer_shape\[\] = \{(.*?)\};', stub, re.S)
+    assert shape and re.findall(r'halide_dimension_t\((\d+), (\d+), (\d+)\)', shape[1]) == [
+        ('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')], 'embedded color atlas layout changed'
+assert not expected, 'original color atlas missing from generated module'
+print(len(arrays))
 PY
   )"
   (( u5_ptx_buffers <= u5_header_buffers + u5_embedded_lut_buffers )) || {
-    echo "U5 $mode device arguments exceed host inputs plus verified embedded LUT" >&2
+    echo "U5 $mode device arguments exceed host inputs plus verified embedded color LUTs" >&2
     exit 4
   }
   (( u5_header_buffers <= max_device_buffers && u5_ptx_buffers <= max_device_buffers )) || {
@@ -934,6 +942,8 @@ hlfreq_contract_sha256=$(manifest_value hlfreq_contract_sha256)
 graph_skin_whiten_sha256=$(manifest_value graph_skin_whiten_sha256)
 skin_whiten_contract_sha256=$(manifest_value skin_whiten_contract_sha256)
 skin_whiten_lut_sha256=$(manifest_value skin_whiten_lut_sha256)
+skin_ruddy_lut_sha256=$(manifest_value skin_ruddy_lut_sha256)
+skin_color_contract_sha256=$(manifest_value skin_color_contract_sha256)
 graph_composition_sha256=$(manifest_value graph_composition_sha256)
 remove_cache_sha256=$(manifest_value remove_cache_sha256)
 graph_remove_sha256=$(manifest_value graph_remove_sha256)

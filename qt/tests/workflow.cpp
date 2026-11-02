@@ -105,6 +105,19 @@ int main(int argc, char **argv) {
             require(white.pixelColor(point) == baselineFrame.pixelColor(point), "whitening leaves background unchanged");
         whitening->setValue(0);
         require(window.waitForReady() && window.canvasFrame_ == baselineFrame, "zero whitening restores the exact RAW pixels");
+        auto *ruddy = window.findChild<QSpinBox *>(QStringLiteral("skinRuddyValue"));
+        require(ruddy != nullptr, "actual skin ruddy control");
+        ruddy->setValue(100);
+        require(window.waitForReady() && window.canvasFrame_ != baselineFrame, "original ruddy LUT changes real RAW skin");
+        require(window.canvasFrame_.save(output.filePath("ruddy-100.png")), "save original ruddy evidence");
+        for (const QPoint point : {QPoint(4, 4), QPoint(white.width() - 5, white.height() - 5)})
+            require(window.canvasFrame_.pixelColor(point) == baselineFrame.pixelColor(point), "ruddy LUT leaves background unchanged");
+        whitening->setValue(100);
+        require(window.waitForReady(), "original whitening then ruddy combination renders");
+        require(window.canvasFrame_.save(output.filePath("whiten-100-ruddy-100.png")), "save original skin-color order evidence");
+        ruddy->setValue(0);
+        whitening->setValue(0);
+        require(window.waitForReady() && window.canvasFrame_ == baselineFrame, "both original color controls zero restore exact RAW pixels");
         require(window.grab().save(output.filePath("portrait-neutral.png")), "save real UI screenshot");
         auto *value = window.findChild<QSpinBox *>(QStringLiteral("skinSmoothValue"));
         require(value != nullptr, "find original-style neutral gray value input");

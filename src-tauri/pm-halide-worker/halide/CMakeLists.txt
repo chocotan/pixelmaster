@@ -43,7 +43,17 @@ if(NOT _skin_whiten_bytes EQUAL 786432 OR
   message(FATAL_ERROR "Original skin-whitening LUT does not match its verified source")
 endif()
 add_compile_definitions(PM_SKIN_WHITEN_LUT_PATH="${PM_SKIN_WHITEN_LUT}")
-set_source_files_properties(generator/tone_color.cpp PROPERTIES OBJECT_DEPENDS "${PM_SKIN_WHITEN_LUT}")
+set(PM_SKIN_RUDDY_LUT "${CMAKE_CURRENT_SOURCE_DIR}/assets/pixcake/skin-ruddy.rgb")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PM_SKIN_RUDDY_LUT}")
+file(SIZE "${PM_SKIN_RUDDY_LUT}" _skin_ruddy_bytes)
+file(SHA256 "${PM_SKIN_RUDDY_LUT}" _skin_ruddy_sha256)
+if(NOT _skin_ruddy_bytes EQUAL 786432 OR
+   NOT _skin_ruddy_sha256 STREQUAL "fac7e59f2eb16b31ea38179fe0a460c56a6492d411e86994166ecc81a3ff25c0")
+  message(FATAL_ERROR "Original skin-ruddy LUT does not match its verified source")
+endif()
+add_compile_definitions(PM_SKIN_RUDDY_LUT_PATH="${PM_SKIN_RUDDY_LUT}")
+set_source_files_properties(generator/tone_color.cpp PROPERTIES OBJECT_DEPENDS
+  "${PM_SKIN_WHITEN_LUT};${PM_SKIN_RUDDY_LUT}")
 
 add_halide_generator(pm_generators
   SOURCES
@@ -224,6 +234,12 @@ add_executable(pm_skin_whiten_contract tests/skin_whiten_contract.cpp)
 target_link_libraries(pm_skin_whiten_contract PRIVATE Halide::Halide)
 target_compile_options(pm_skin_whiten_contract PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME pm_skin_whiten_contract COMMAND pm_skin_whiten_contract)
+add_executable(pm_skin_color_contract tests/skin_color_contract.cpp)
+target_link_libraries(pm_skin_color_contract PRIVATE Halide::Halide)
+target_compile_options(pm_skin_color_contract PRIVATE -Wall -Wextra -Wpedantic)
+set_source_files_properties(tests/skin_color_contract.cpp PROPERTIES OBJECT_DEPENDS
+  "${PM_SKIN_WHITEN_LUT};${PM_SKIN_RUDDY_LUT}")
+add_test(NAME pm_skin_color_contract COMMAND pm_skin_color_contract)
 
 add_custom_target(pm_u1_artifacts ALL
   DEPENDS pm_custom_mask_raster pm_custom_mask_overlay pm_custom_mask_contract
@@ -241,7 +257,7 @@ add_custom_target(pm_u1_artifacts ALL
           pm_u4_mask_cache pm_u4_render_geometry
           pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr pm_u3_generator_contract
           pm_lightcraft_color_contract pm_portraiture_cpu_contract
-          pm_moisturizing_contract pm_hlfreq_contract pm_skin_whiten_contract
+          pm_moisturizing_contract pm_hlfreq_contract pm_skin_whiten_contract pm_skin_color_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE}
           ${PM_U5_PREVIEW_HEADER} ${PM_U5_PREVIEW_C_SOURCE}
           ${PM_U5_PREVIEW_DEVICE_CODE}

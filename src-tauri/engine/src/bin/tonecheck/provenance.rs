@@ -78,6 +78,10 @@ const SKIN_WHITEN_CONTRACT_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/tests/skin_whiten_contract.cpp");
 const RESOURCE_BUDGET_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/resource-budget.toml");
+const SKIN_RUDDY_LUT: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb");
+const SKIN_COLOR_CONTRACT_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/tests/skin_color_contract.cpp");
 const CMAKE_SOURCE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/CMakeLists.txt");
 
 const BUILD_MANIFEST_NAME: &str = "aot-build-manifest.txt";
@@ -699,6 +703,8 @@ fn embedded_source_hashes() -> AotSourceHashes {
         ("graph_skin_whiten_sha256", GRAPH_SKIN_WHITEN_SOURCE),
         ("skin_whiten_contract_sha256", SKIN_WHITEN_CONTRACT_SOURCE),
         ("skin_whiten_lut_sha256", SKIN_WHITEN_LUT),
+        ("skin_ruddy_lut_sha256", SKIN_RUDDY_LUT),
+        ("skin_color_contract_sha256", SKIN_COLOR_CONTRACT_SOURCE),
         ("upstream_sources_sha256", UPSTREAM_SOURCES),
         ("upstream_verifier_sha256", UPSTREAM_VERIFIER_SOURCE),
         ("preview_schedule_sha256", PREVIEW_SCHEDULE_SOURCE),
@@ -1245,6 +1251,9 @@ mod tests {
         let sources = embedded_source_hashes();
         let halide_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pm-halide-worker/halide");
         assert_eq!(SKIN_WHITEN_LUT.len(), 786432);
+        assert_eq!(SKIN_RUDDY_LUT.len(), 786432);
+        assert_eq!(sources["skin_ruddy_lut_sha256"],
+            "fac7e59f2eb16b31ea38179fe0a460c56a6492d411e86994166ecc81a3ff25c0");
         assert_eq!(
             sources["skin_whiten_lut_sha256"],
             "a0f6aaed19e2bd2aa521b7ac0269914308238182066c219c878469f0b0a5e0ad"
@@ -1253,6 +1262,8 @@ mod tests {
             ("graph_skin_whiten_sha256", "generator/graph/skin_whiten.h"),
             ("skin_whiten_contract_sha256", "tests/skin_whiten_contract.cpp"),
             ("skin_whiten_lut_sha256", "assets/pixcake/skin-whiten.rgb"),
+            ("skin_ruddy_lut_sha256", "assets/pixcake/skin-ruddy.rgb"),
+            ("skin_color_contract_sha256", "tests/skin_color_contract.cpp"),
         ] {
             assert_eq!(sources[key], sha256_file(&halide_dir.join(relative)).unwrap());
             let mut substituted = sources.clone();
@@ -1267,7 +1278,7 @@ mod tests {
     #[test]
     fn checked_in_source_manifest_matches_every_embedded_source() {
         let source = current_source_identity().unwrap();
-        assert_eq!(source.sources.len(), 37);
+        assert_eq!(source.sources.len(), 39);
 
         let mut substituted = source.sources.clone();
         substituted.insert("tone_color_sha256".to_owned(), "0".repeat(64));

@@ -360,15 +360,17 @@ public:
       return clamp(linear_to_srgb(whitening_input(x, y, channel)), 0.0f, 1.0f);
     };
     Expr whitening_alpha = all_skin * strength(kSkinWhiten);
-    Expr whitened = skin_whiten::apply(skin_whiten::lut(), whitening_rgb(0),
+    Expr ruddy_alpha = all_skin * strength(kSkinRuddy);
+    Func whitened_srgb{"u14_whitened_srgb"};
+    whitened_srgb(x, y, c) = skin_whiten::apply(skin_whiten::lut(), whitening_rgb(0),
         whitening_rgb(1), whitening_rgb(2), c, all_skin, strength(kSkinWhiten));
-    // The original normalized texture branch maps sRGB; retain scene-linear HDR headroom.
-    skin_value = select(whitening_alpha > 0.001f,
-        composition::srgb_to_linear(whitened) + max(whitening_input(x, y, c) - 1.0f, 0.0f),
+    Expr ruddy = skin_whiten::apply(skin_whiten::ruddy_lut(), whitened_srgb(x, y, 0),
+        whitened_srgb(x, y, 1), whitened_srgb(x, y, 2), c, all_skin, strength(kSkinRuddy));
+    // Original LUTs run consecutively in sRGB; retain scene-linear HDR headroom once.
+    skin_value = select(whitening_alpha > 0.001f || ruddy_alpha > 0.001f,
+        composition::srgb_to_linear(ruddy) + max(whitening_input(x, y, c) - 1.0f, 0.0f),
         whitening_input(x, y, c));
     skin_value *= pow(2.0f, face_coverage * strength(kFaceBright) * 0.4f);
-    skin_value += face_coverage * strength(kSkinRuddy) * min(source_luma, 0.6f) *
-                  select(c == 0, 0.06f, -0.02f);
     Func skin_adjusted{"u14_skin_adjusted"};
     skin_adjusted(x, y, c) = max(finite_or_zero(skin_value), 0.0f);
 
@@ -874,6 +876,7 @@ public:
       blemish_interior.compute_at(frame, xi);
       portrait_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       whitening_input.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      whitened_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       skin_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       beauty_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       global_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -936,6 +939,7 @@ public:
           .vectorize(x, 8)
           .unroll(c);
       whitening_input.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      whitened_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       skin_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       beauty_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);

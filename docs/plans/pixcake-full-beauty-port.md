@@ -32,11 +32,15 @@
 | 其他/非美颜 | 96 | 0 | 0 | 96 |
 | **合计** | **494** | **0** | **40** | **454** |
 
-此前计入的四项是 `NeutralGrayFlatness`、`NeutralGrayStereoscopic` 及固定 0.8 子比例 `NeutralGrayFacial`/`NeutralGrayContour`；新证据已推翻这组 `PortraitureCPU` 绑定。`keep_texture` 只有旧工程字段，没有有效效果接线，不计为实现。排除96条其他/非美颜后，398条美颜参数记录中当前40条有现有实现、358条缺失；记录含子项与人物变体，不等于独立功能数。
+此前计入的四项是 `NeutralGrayFlatness`、`NeutralGrayStereoscopic` 及固定 0.8 子比例 `NeutralGrayFacial`/`NeutralGrayContour`；新证据已推翻这组 `PortraitureCPU` 绑定。`keep_texture` 只有旧工程字段，没有有效效果接线，不计为实现。排除96条其他/非美颜后，398条美颜参数记录中当前40条有现有实现、358条缺失；记录含子项与人物变体，不等于独立功能数。这里按完整原输入/参数/执行管线认证计数；后来已完成生产移植的美白、红润原LUT核心单独列出，不因其蒙版仍使用项目现有AI而抹掉算法核心进展，也不据此宣称整产品原输入等价。
 
 ## 肤色美白的独立推进
 
 `SkinColorWhiten`（原flag90005；项目`skinWhiten`/slot160）的简化向白色混合已替换为原 `SkinAdjustV2.frag` 的 `SKIN_WHITEN` 分支和配置明确选中的 `SkinAdjust/whiten.png`。原512×512色表及64³采样已通过全节点与独立GL纹理数值参考；v34 CPU/CUDA原LUT像素、HDR、mask、预览/导出/分块与真实RAW检查已通过，详情见 `pixcake-skin-whiten-port.md`。这是实际原色表核心移植；不据此把原皮肤mask/完整效果排序或可选`SKIN_GREY`分支标为已认证，也不扩大上表的整功能完成计数。
+
+## 其他可读原算法的实际推进
+
+用户追加要求其他美颜也直接移植算法，详见 `pixcake-readable-beauty-ports.md`。原`SKIN_RUDDY`与`ruddy_new.png`已替换生产源码中的线性加红公式，在同一sRGB域严格执行美白→红润；v35 CPU/CUDA原色表/顺序/HDR/像素、真实RAW及最终签发已通过：各5项原肤色合同、9项现有人像、3项源图与canonical8/8，通过39项来源和双色表字节校验。亮眼和牙齿美白已找到原明文shader及原素材，独立核心数值合同通过，但原参数/ROI/variant绑定仍缺；没有在产品里用猜测替换后宣称原版整功能完成。
 
 ## 逐组移植与验收
 

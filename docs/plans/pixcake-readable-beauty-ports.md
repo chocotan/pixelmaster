@@ -1,0 +1,46 @@
+# 其它美颜的原算法移植
+
+用户要求其他美颜也直接移植原算法。已确认原可读shader、原配置选中素材与输入契约的部分按同一标准进入Halide；不能把现有自研公式重命名为原版，也不能把独立shader组件等同于整功能。
+
+## 当前交付与输入证据
+
+| 效果 | 原算法证据 | 当前状态 |
+|---|---|---|
+| 肤色美白 | `SkinAdjustV2.frag::SKIN_WHITEN`、`SkinAdjust/effect.json::WhitenPath`与原512RGB atlas | v34生产接入，CPU/CUDA各3项独立LUT/HDR合同及9项现有合同、真实RAW/Qt/导出通过；独立版本已打开 |
+| 皮肤红润 | 同shader的`SKIN_RUDDY`紧随美白、`RuddyPath= ruddy_new.png`，原512RGB atlas | v35生产接入，CPU/CUDA独立参考、顺序、HDR与实际RAW通过；旧线性红色增量公式删除 |
+| 牙齿美白 | 原`WhitenTeethV3.frag`、原Bright/Whiten两张LUT、`UseGrayFuse=false`、`SoftLightAlpha=0` | 原shader核心独立Halide合同通过；原host dispatch/109/110绑定及ROI未闭环，尚未替换产品现有效果 |
+| 亮眼 | 已核验7个明文shader、完整BrightEyeWithPupil配置与4张原素材 | 3×3锐化、Normal/瞳孔/高光混合等组件合同通过；实际variant/LUT/grid/ROI绑定未闭环，尚未替换`eyeBright`/`eyeRed` |
+
+美白仍只声明原`SKIN_WHITEN`分支+原色表的移植；可选`SKIN_GREY`原运行时开关、完整原mask和整管线排序未认证。原程序Windows framebuffer逐字节差分未执行。
+
+## 红润与组合顺序
+
+原红润atlas像素SHA为 `fac7e59f2eb16b31ea38179fe0a460c56a6492d411e86994166ecc81a3ff25c0`。沿用原Lut3D采样，在同一个规范化sRGB域内先执行美白，再执行红润；两个阶段各自按 `mask*amount > .001` 判断和混合，中间没有线性转换、量化或其它效果插入。
+
+目标工程继续使用`skinRuddy`、slot161和已有0..100用户范围；这是本项目将用户强度映射到该原shader归一化alpha的接线，不伪称恢复了原版所有用户参数换算。蒙版使用v33已修复的源空间皮肤/五官保护，仍明确不是原模型等价证明。两项均为0时保留原线性中间值，要求与v34逐字节一致。只做美白且红润0时，显式sRGB阶段的浮点计算重排可能影响最后1个输出byte，按独立原shader/f16参考既定的1-byte容差检查，不宣称逐字节相同。HDR余量只在两项结束后恢复一次，原`faceBright`在后续阶段执行。
+
+独立合同检查全部64³红润格点×3通道，最大误差8.742e-8；16691个颜色/掩码样本×23对强度，原GL坐标参考最大差1.967e-6；125882次精确no-op检查。顺序颠倒的反例差0.134117305，合同能够发现把两阶段顺序接反。该独立通过结果不替代后续实际CPU/CUDA worker和真实RAW验收。
+
+v35 CPU早期worker已通过5项原色表/顺序/HDR/像素合同与9项现有人像合同。同一RAW2732×4096实际渲染红润100、美白50+红润50和双100通过区域检查：两项全0、源空间蒙版、背景和五官核心逐字节不变；红润0/美白100对照v34的44761088个通道值中4个相差1，最大1。完整诊断和首次严格相等断言失败记录保留，未改写旧图或隐瞒该量化差。
+
+CPU实际前后图与机器记录：`build/runtime/pixcake-skin-color-after-v35-cpu/before-after.png`、`raw-validation.json`。
+
+正式v35已签发：`build/backend-workers-v35/`、`build/authorities/halide-u1-v35/`，报告 `build/evidence/v35-native-skin-color/report.json`。33个生成器通过原有数值预算，8项canonical合同、CPU/CUDA各5项原肤色/顺序/HDR像素合同、9项现有人像合同和3项源图合同通过；全部23项tonecheck校验通过，来源集合精确39项。两个atlas在实际生成host stub中逐个匹配原资产的全部平面字节，外部ABI不变，设备缓冲上限仍24。OpenCL构建完成，当前runtime不可用，未标真机像素通过。
+
+v34→v35的14组美白兼容帧中，CPU13组逐字节一致、1组256字节差1；CUDA14组逐字节一致。所有零效果帧严格一致，未发现超过1 byte的差异；新版内部预览/整图/分块/非零origin region全部逐字节一致。271份受保护v34产物和已有Qt进程未变。
+
+CUDA同一RAW的2732×4096实测也通过：两项归零、原蒙版、背景与五官核心逐字节不变；该真实样本红润0时旧美白逐字节一致。原红润100、两项50及双100都有实际色表作用，记录和前后图位于 `build/runtime/pixcake-skin-color-after-v35-cuda/`。正式CUDA的Qt编辑/裁剪/预设/肤色保护/真实批导6/6 CTest通过。独立应用运行状态在最终安装后补充。
+
+## 牙齿和亮眼为什么尚未生产替换
+
+牙齿原shader明确先 `mask.r*u_degree` 做Whiten LUT，再 `mask.g*u_degree` 做Bright LUT，alpha保持原值。独立CPU JIT 23040个RGB比较通过，最大误差9.254e-7。另一个明文 `ToothMaskCombine.frag` 明确将输入mask.g乘 `u_whiten/u_bright` 写到输出R/G；vertex用独立mask仿射矩阵。已读全部899个header核验明文shader、768份已恢复配置JSON和43份原包JavaScript，后者确认108/109/110范围0..100、子项默认70。但这些源码尚未证明combine输出实际连到consumer、原109/110如何进入两个uniform、108如何进入u_degree及原ROI。不能只按uniform名字将猜测写成原版完成。
+
+亮眼组件核对1024个CPU JIT输入与10个手算锐化样本，通过mask阈值、分数坐标偏移、alpha保持和不额外clamp等检查。原配置实际包含左右眼、眼白、瞳孔高光和其它瞳孔控制，现一个`eyeBright`参数不能被未经绑定的某个shader任意顶替。
+
+上述独立代码、来源摘要、合同与有界搜索记录位于忽略的：
+
+- `build/runtime/pixcake-ruddy-readable-port/`
+- `build/runtime/pixcake-teeth-readable-port/`与`binding-audit/`
+- `build/runtime/pixcake-eye-readable-port/`
+
+未通过重新委派绕过此前原194点、中性灰、backend layout和生产分割恢复的自动审查拒绝；这批工作只使用已可读源码与已取得素材。全量原版美颜仍未完成，状态详见 `pixcake-full-beauty-port.md`。

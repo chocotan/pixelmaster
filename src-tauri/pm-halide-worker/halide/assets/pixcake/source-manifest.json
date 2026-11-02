@@ -24,5 +24,21 @@
     8
   ],
   "shader_texture_convention": "R/G within each64x64tile;B selects8x8tiles;normalizedhalftexelcoordinates;manualblueinterpolation",
-  "private_decoder_material_included": false
+  "private_decoder_material_included": false,
+  "ruddy": {
+    "asset": "skin-ruddy.rgb",
+    "member": "pixcake_2/Resources/effect/config/SkinAdjust/ruddy_new.png",
+    "config_field": "SkinAdjust/effect.json:RuddyPath",
+    "encoded_sha256": "d83bf667cd10ff613d2776c11e9d5a98f914a9e46984939141146d7c1cb43b40",
+    "png_sha256": "f14309bf68b828d5405a8120ad73a9da704e4eb2c66ed696e915e0705b91c91e",
+    "pixels_sha256": "fac7e59f2eb16b31ea38179fe0a460c56a6492d411e86994166ecc81a3ff25c0",
+    "width": 512,
+    "height": 512,
+    "mode": "RGB",
+    "bytes": 786432,
+    "layout": "row-major RGB, original PNG file row order",
+    "roundtrip": true,
+    "port_scope": "SKIN_RUDDY immediately after SKIN_WHITEN in the same normalized sRGB domain",
+    "private_decoder_material_included": false
+  }
 }

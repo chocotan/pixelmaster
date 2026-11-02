@@ -3,7 +3,7 @@ halide_version = "21.0.0"
 
 [cpu]
 target_request = "host"
-object_set_sha256 = "efd9adb679da9bcd1e312155c7aed51ca978ebe917fb6a59e56ece54f28be6a2"
+object_set_sha256 = "242c3168413b0fc471d5f35b2b62542f25e103def9245b7108480d60d2ca59f2"
 runtime_object_sha256 = "9ddbab7ea7063926581da23b5b3863ae7601b513d2bd7bf3d52b8c1487fc1bad"
 candidate_bridge_archive_sha256 = "450e90b030262720dc871c376b67f05a2695066f99c180c5a3879f7f3a2bcfd6"
 source_bridge_archive_sha256 = "660e40300106df7a6a01876adc40b65428d467964cec17d9038629a8c124dfa2"
@@ -11,19 +11,19 @@ ai_bridge_archive_sha256 = "32afc6c2fe569b39bf66b1f08c5553df00571c169e0e9c7d7d61
 candidate_device_code_sha256 = "none"
 preview_device_code_sha256 = "none"
 export_device_code_sha256 = "none"
-linked_archive_sha256 = "43c02d4809e606b49227c50f3f3ac55c6bdcb48be652a8c16c7e0134beb62452"
+linked_archive_sha256 = "79efe56af396eb2164253657aa0c49a1eea8762e3e3a754567920efffc00264e"
 
 [opencl]
 target_request = "host-opencl-cl_half"
-object_set_sha256 = "eb93ac07fd35c41a86f7ff82d202eb85d8faeeee4e136bbbbbcc724344a287ab"
+object_set_sha256 = "5729e911b6a5a66adc46b133bbc7378a26b4aa5d5ca06be67fba65002e78931e"
 runtime_object_sha256 = "182bfc6e172ccd4a905128b5bda5fe6c160acd5648529cfad32659640b245c38"
 candidate_bridge_archive_sha256 = "450e90b030262720dc871c376b67f05a2695066f99c180c5a3879f7f3a2bcfd6"
 source_bridge_archive_sha256 = "660e40300106df7a6a01876adc40b65428d467964cec17d9038629a8c124dfa2"
 ai_bridge_archive_sha256 = "32afc6c2fe569b39bf66b1f08c5553df00571c169e0e9c7d7d61f6cac5378c2f"
 candidate_device_code_sha256 = "a904db9a844fae00e8541caed304b72d22197c0579c27645c0cdcb42f5154d43"
-preview_device_code_sha256 = "35e7d3815ee140adc8cf7a030b01ad807d4ca308f22defe1e3d9c5865de2cc62"
-export_device_code_sha256 = "35e7d3815ee140adc8cf7a030b01ad807d4ca308f22defe1e3d9c5865de2cc62"
-linked_archive_sha256 = "3702918042b0a61eab87ae4d8a734abbd84b06e8768704e30f0c85a254c35a5d"
+preview_device_code_sha256 = "73ce5a3117a939f33c1f4e57785007cb39bc7cbeb428dc347033002cd6c3e7ad"
+export_device_code_sha256 = "73ce5a3117a939f33c1f4e57785007cb39bc7cbeb428dc347033002cd6c3e7ad"
+linked_archive_sha256 = "2c0b4bf88120184c9c508077433efe7998de67c4063a2ae7c4ab79c3867ca1d2"
 
 [archive]
 members = "pm_runtime.o,pm_u5_render_pixcake_hdr.o,pm_u5_render_pixcake_export.o,pm_u5_render_pixcake_preview.o,pm_u5_render_hdr.o,pm_u5_render_export.o,pm_u5_render_preview.o,pm_u4_render_geometry.o,pm_u4_mask_cache.o,pm_u4_float_sidecar_cache.o,pm_u4_byte_sidecar_cache.o,pm_u4_warp_build.o,pm_u3_semantic_mask.o,pm_u3_lama_restore_compose.o,pm_u3_lama_compose.o,pm_u3_stroke_raster.o,pm_u3_skin_morphology.o,pm_u3_skin_chroma_reference.o,pm_u3_mask_resample.o,pm_u3_ai_argmax.o,pm_u3_lama_mask_prepare.o,pm_u3_ai_finite_copy.o,pm_u3_ai_prepare_affine.o,pm_u3_ai_prepare.o,pm_u3_source_preview_affine.o,pm_u3_source_preview.o,pm_u8_source_rgb_statistics.o,pm_u8_tone_statistics.o,pm_remove_visualize.o,pm_remove_dust.o,pm_remove_eye.o,pm_remove_preview.o,pm_remove_scores.o,pm_remove_patch.o,pm_u3_source_analysis.o,pm_u6_inpaint_lookup.o,pm_u6_detail_guide.o,pm_u3_source_mip.o,pm_u3_source_build.o,pm_u1_candidate.o,pm_custom_mask_overlay.o,pm_custom_mask_raster.o,pm_denoise_blend.o,pm_denoise_develop.o,pm_denoise_accumulate.o,pm_denoise_finish.o,pm_denoise_gain.o,pm_denoise_prepare.o,ai_bridge.cpp.o,denoise_bridge.cpp.o,source_bridge.cpp.o,candidate_bridge.cpp.o"

@@ -45,6 +45,16 @@ inline const Halide::Buffer<uint8_t> &lut() {
   return atlas;
 }
 
+inline const Halide::Buffer<uint8_t> &ruddy_lut() {
+#ifdef PM_SKIN_RUDDY_LUT_PATH
+  static const auto atlas = load_lut(PM_SKIN_RUDDY_LUT_PATH);
+#else
+  static const auto atlas = load_lut(std::filesystem::path(__FILE__)
+      .parent_path().parent_path().parent_path() / "assets/pixcake/skin-ruddy.rgb");
+#endif
+  return atlas;
+}
+
 namespace detail {
 
 template <class Atlas>
@@ -91,7 +101,7 @@ inline Halide::Expr lookup(const Halide::Buffer<uint8_t> &atlas,
   return detail::lookup(atlas, red, green, blue, channel);
 }
 
-// Only SKIN_WHITEN: the caller owns source alpha and linear/sRGB conversion.
+// SKIN_WHITEN and SKIN_RUDDY share this operation; the caller owns alpha and color conversion.
 template <class Atlas>
 inline Halide::Expr apply(const Atlas &atlas, Halide::Expr red,
                           Halide::Expr green, Halide::Expr blue,

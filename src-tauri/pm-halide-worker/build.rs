@@ -48,6 +48,7 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/generator/graph/hlfreq.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/skin_whiten.h",
         "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-whiten.rgb",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb",
         "src-tauri/pm-halide-worker/halide/generator/graph/composition.h",
         "src-tauri/pm-halide-worker/halide/upstream-sources.toml",
         "src-tauri/pm-halide-worker/halide/schedule/preview.h",
@@ -61,6 +62,7 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/tests/moisturizing_contract.cpp",
         "src-tauri/pm-halide-worker/halide/tests/hlfreq_contract.cpp",
         "src-tauri/pm-halide-worker/halide/tests/skin_whiten_contract.cpp",
+        "src-tauri/pm-halide-worker/halide/tests/skin_color_contract.cpp",
     ] {
         println!("cargo:rerun-if-changed={}", repo_root.join(path).display());
     }

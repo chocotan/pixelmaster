@@ -27,7 +27,13 @@ v32三后端worker已按原生成资源预算、来源摘要、AOT与runtime门�
 
 Qt staging、tar和本地deb构造/解包启动流程已实现并实测；模型保持外置。Arch构建需要GLIBC_2.43等宿主ABI，deb依赖为显式本地声明、未经Debian安装认证。审查修复和缓存修复前的旧包已明确标记为中间产物。最终包从提交`4c4969de`与v32 workers冻结于 `build/pixelmaster-qt-release-final-v32/`：tar和本地deb分别解包后都完成实际启动/导出/截图及库/worker来源验证。最终包错误PNG扩展名返回3、不生成伪装文件。应用已从该发布目录启动，原窗口保留。详情及SHA见 `qt-release-packaging.md`。
 
-## 已取得、但不代表生产完成的原版恢复结果
+## 后续已完成的原肤色算法核心
+
+v34已将肤色美白替换为原`whiten.png`色表及`SKIN_WHITEN` shader分支，v35将皮肤红润替换为原`ruddy_new.png`与`SKIN_RUDDY`，在同一sRGB域按原顺序美白→红润。CPU/CUDA独立GL标量参考、HDR、原保护图、零强度、预览/导出/分块及真实RAW均已验证。v35 canonical8/8、各5项原肤色和9项现有人像、各3项源图合同、23项tonecheck通过，来源集合精确39项。两项为零仍与旧版逐字节一致，非零美白兼容性最大1byte量化差明确记录；原runtime可选SKIN_GREY和整产品输入等价仍不冒充已认证。
+
+亮眼和牙齿的原可读shader核心已各自建立数值合同，但原参数/ROI/variant接线未闭环，尚未生产替换。详见 `pixcake-skin-whiten-port.md` 和 `pixcake-readable-beauty-ports.md`。
+
+## 已取得、但不代表整项生产完成的原版恢复结果
 
 - 241份原模型已恢复；本轮新增768份效果配置和6张眼/牙素材。
 - parsingV2实验模型完成转换及现有ORT1.29 CPU/CUDA实际推理；half-pixel resize等关键语义已纠正，仍有layout/数值和原输入等价缺口，不生产启用。
