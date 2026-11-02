@@ -3,6 +3,7 @@
 #include "CustomMasks.h"
 #include "LocalRecords.h"
 #include "PortraitControls.h"
+#include "PortraitMask.h"
 #include "Theme.h"
 #include "panels/AdjustmentPanel.h"
 #include "panels/CanvasPanel.h"
@@ -52,7 +53,6 @@
 #include <QVBoxLayout>
 #include <QThreadPool>
 
-#include <deque>
 #include <memory>
 
 namespace {
@@ -75,53 +75,6 @@ void clearLocalScalars(PmAdjustments &adjustments) {
     adjustments.lt_highlights = adjustments.lt_shadows = adjustments.lt_whites = 0.0f;
     adjustments.lt_blacks = adjustments.lt_texture = adjustments.lt_clarity = 0.0f;
     adjustments.lt_dehaze = adjustments.lt_vibrance = adjustments.lt_saturation = 0.0f;
-}
-
-void dilateRgbaChannel(QImage &image, int channel, int radius) {
-    if (image.format() != QImage::Format_RGBA8888 || channel < 0 || channel > 3 ||
-        radius <= 0 || image.isNull())
-        return;
-    const int width = image.width();
-    const int height = image.height();
-    QByteArray horizontal(qsizetype(width) * height, char(0));
-    auto *temp = reinterpret_cast<uchar *>(horizontal.data());
-
-    for (int y = 0; y < height; ++y) {
-        const uchar *row = image.constScanLine(y);
-        std::deque<int> queue;
-        int next = 0;
-        for (int x = 0; x < width; ++x) {
-            const int right = std::min(width - 1, x + radius);
-            while (next <= right) {
-                const int value = row[next * 4 + channel];
-                while (!queue.empty() && row[queue.back() * 4 + channel] <= value)
-                    queue.pop_back();
-                queue.push_back(next++);
-            }
-            while (!queue.empty() && queue.front() < x - radius)
-                queue.pop_front();
-            temp[qsizetype(y) * width + x] = row[queue.front() * 4 + channel];
-        }
-    }
-
-    for (int x = 0; x < width; ++x) {
-        std::deque<int> queue;
-        int next = 0;
-        for (int y = 0; y < height; ++y) {
-            const int bottom = std::min(height - 1, y + radius);
-            while (next <= bottom) {
-                const int value = temp[qsizetype(next) * width + x];
-                while (!queue.empty() &&
-                       temp[qsizetype(queue.back()) * width + x] <= value)
-                    queue.pop_back();
-                queue.push_back(next++);
-            }
-            while (!queue.empty() && queue.front() < y - radius)
-                queue.pop_front();
-            image.scanLine(y)[x * 4 + channel] =
-                temp[qsizetype(queue.front()) * width + x];
-        }
-    }
 }
 
 // Circular avatar cropped from the canvas frame using a normalized face box.
@@ -1746,13 +1699,13 @@ void MainWindow::applyAnalysis(PmAnalysisResult *result) {
             reinterpret_cast<const char *>(result->retouch_rgba),
             static_cast<qsizetype>(result->retouch_rgba_len));
     }
-    uploadCachedAnalysisMasks();
     faceBoxes_.clear();
     if (result->face_boxes != nullptr && result->face_boxes_len > 0) {
         faceBoxes_ = QVector<float>(
             result->face_boxes, result->face_boxes + result->face_boxes_len);
     }
     for (int slot = 0; slot < 4; ++slot) slotFaces_[slot] = result->slot_faces[slot];
+    uploadCachedAnalysisMasks();
     faceThumbsDirty_ = true;
     buildFaceThumbs();
     portrait_->setAnalysisState(
@@ -1798,11 +1751,9 @@ void MainWindow::uploadPortraitMask() {
                                      PM_LOCAL_ADJUSTMENT_SEMANTICS)
         return;
 
-    int selectedSlot = -1;
-    if (activeFace_ >= 0) {
-        for (int slot = 0; slot < 4; ++slot)
-            if (slotFaces_[slot] == activeFace_) selectedSlot = slot;
-    }
+    std::array<int, 4> faceSlots;
+    std::copy(std::begin(slotFaces_), std::end(slotFaces_), faceSlots.begin());
+    const QVector<float> boxes = faceBoxes_;
     const QByteArray bank = localMaskBank_;
     const int sourceWidth = localMaskWidth_;
     const int sourceHeight = localMaskHeight_;
@@ -1818,46 +1769,8 @@ void MainWindow::uploadPortraitMask() {
                     canvas_->setFaceMask(mask);
             });
     watcher->setFuture(QtConcurrent::run(
-        [bank, sourceWidth, sourceHeight, activeFace, selectedSlot] {
-            const auto *data = reinterpret_cast<const uchar *>(bank.constData());
-            const qreal scale = qMin(1.0, kMaxCustomBankDimension /
-                                              qreal(qMax(sourceWidth, sourceHeight)));
-            const int maskWidth = qMax(1, qRound(sourceWidth * scale));
-            const int maskHeight = qMax(1, qRound(sourceHeight * scale));
-            QImage mask(maskWidth, maskHeight, QImage::Format_RGBA8888);
-            for (int y = 0; y < maskHeight; ++y) {
-                uchar *line = mask.scanLine(y);
-                const int sourceY = qMin(sourceHeight - 1, y * sourceHeight / maskHeight);
-                for (int x = 0; x < maskWidth; ++x) {
-                    const int sourceX = qMin(sourceWidth - 1, x * sourceWidth / maskWidth);
-                    const qsizetype base =
-                        (qsizetype(sourceY) * sourceWidth + sourceX) *
-                        PM_LOCAL_ADJUSTMENT_PERSON_SLOTS * PM_LOCAL_ADJUSTMENT_SEMANTICS;
-                    int coverage = 0;
-                    int protection = 0;
-                    const auto sampleSlot = [&](int slot) {
-                        coverage = std::max(
-                            coverage, int(data[base + slot * PM_LOCAL_ADJUSTMENT_SEMANTICS + 3]));
-                        for (int semantic : {6, 7, 8, 9, 10, 14, 15, 16})
-                            protection = std::max(
-                                protection,
-                                int(data[base + slot * PM_LOCAL_ADJUSTMENT_SEMANTICS + semantic]));
-                    };
-                    if (activeFace < 0) {
-                        for (int slot = 0; slot < 4; ++slot) sampleSlot(slot);
-                    } else if (selectedSlot >= 0) {
-                        sampleSlot(selectedSlot);
-                    }
-                    uchar *pixel = line + x * 4;
-                    pixel[0] = static_cast<uchar>(coverage);
-                    pixel[1] = static_cast<uchar>(protection);
-                    pixel[2] = 0;
-                    pixel[3] = 255;
-                }
-            }
-            // Protect lashes and eye makeup around SegNeXt's tight eye classes.
-            dilateRgbaChannel(mask, 1, 24);
-            return mask;
+        [bank, sourceWidth, sourceHeight, boxes, faceSlots, activeFace] {
+            return buildPortraitMask(bank, sourceWidth, sourceHeight, boxes, faceSlots, activeFace);
         }));
 }
 

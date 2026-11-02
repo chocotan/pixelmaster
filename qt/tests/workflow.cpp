@@ -80,6 +80,31 @@ int main(int argc, char **argv) {
         require(canvas != nullptr, "real Halide canvas");
         QTest::qWait(80);
         QImage neutral = canvas->grab().toImage();
+        const QImage baselineFrame = window.canvasFrame_;
+        quint64 skinPixels = 0, suppressedSkinPixels = 0;
+        for (int y = 0; y < canvas->faceMask_.height(); ++y) {
+            const auto *row = canvas->faceMask_.constScanLine(y);
+            for (int x = 0; x < canvas->faceMask_.width(); ++x) {
+                if (row[x * 4] > 192) {
+                    ++skinPixels;
+                    if (row[x * 4 + 1] > 192) ++suppressedSkinPixels;
+                }
+            }
+        }
+        require(skinPixels > 0 && suppressedSkinPixels * 5 < skinPixels,
+                "feature protection must not cover large rectangular parts of the real face skin");
+        auto *whitening = window.findChild<QSpinBox *>(QStringLiteral("skinWhitenValue"));
+        require(whitening != nullptr, "actual skin whitening control");
+        whitening->setValue(100);
+        require(window.waitForReady(), "actual whitening render completes");
+        require(window.canvasFrame_ != baselineFrame, "whitening affects actual RAW skin pixels");
+        require(window.canvasFrame_.save(output.filePath("whitening-100.png")), "save real whitening evidence");
+        require(canvas->faceMask_.save(output.filePath("skin-feature-mask.png")), "save source-space semantic mask");
+        const auto &white = window.canvasFrame_;
+        for (const QPoint point : {QPoint(4, 4), QPoint(white.width() - 5, white.height() - 5)})
+            require(white.pixelColor(point) == baselineFrame.pixelColor(point), "whitening leaves background unchanged");
+        whitening->setValue(0);
+        require(window.waitForReady() && window.canvasFrame_ == baselineFrame, "zero whitening restores the exact RAW pixels");
         require(window.grab().save(output.filePath("portrait-neutral.png")), "save real UI screenshot");
         auto *value = window.findChild<QSpinBox *>(QStringLiteral("skinSmoothValue"));
         require(value != nullptr, "find original-style neutral gray value input");

@@ -21,6 +21,7 @@ AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现�
 | `docs/13-gpui迁移验证报告.md` | gpui 全量迁移：功能测试矩阵、性能基准、评审修复记录、回归入口 |
 | `docs/plans/pixcake-qt-port.md` | PixCake Qt 资源来源、原生桥接、运行与真实工作流验收 |
 | `docs/plans/qt-full-editing.md` | Qt 裁剪、共享历史、预设、批导及真实像素回归 |
+| `docs/plans/skin-whiten-mask-fix.md` | 肤色美白矩形错区、源空间软保护及真实RAW前后验证 |
 | `docs/plans/full-completion-status.md` | 全量开发已完成部分、原版算法纠正与未完成阻塞 |
 | `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
 | `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |
@@ -34,7 +35,7 @@ AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现�
 
 # 直接运行开发版（工作目录为 gpui，首个参数可传 RAW）
 cd gpui
-PM_HALIDE_WORKER=../build/backend-workers-v32/pm-halide-worker-cuda \
+PM_HALIDE_WORKER=../build/backend-workers-v33/pm-halide-worker-cuda \
 cargo run -- ../example-arw/DSC08947.ARW
 
 # 无显示器冒烟：渲染 settle 帧后写 PNG 退出
@@ -42,7 +43,7 @@ xvfb-run -a ./gpui/target/debug/pixelmaster-gpui \
   example-arw/DSC08947.ARW --grab build/runtime/gpui-frame.png
 ```
 
-`build-gpui.sh` 优先复用 `scripts/lib/worker-version.sh` 指定的当前 `build/backend-workers-v32/` 中已有的 CUDA/OpenCL/CPU worker；
+`build-gpui.sh` 优先复用 `scripts/lib/worker-version.sh` 指定的当前 `build/backend-workers-v33/` 中已有的 CUDA/OpenCL/CPU worker；
 全部缺失时，只有设置 `PM_HALIDE_ROOT` 才会调用 `build-halide-backend-workers.sh` 重建。
 CPU/OpenCL/CUDA AOT 生成是 release qualification，不属于每次 UI 迭代。
 

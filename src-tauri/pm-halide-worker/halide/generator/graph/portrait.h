@@ -5,24 +5,6 @@
 namespace pixelmaster::graph::portrait {
 
 inline constexpr int kBlemishRadius = 5;
-inline constexpr int kFeatureProtectionRadius = 8;
-
-inline Halide::Expr expanded_protection(const Halide::Func &protection,
-                                        Halide::Expr x, Halide::Expr y) {
-  constexpr int r = kFeatureProtectionRadius;
-  return Halide::max(
-      protection(x, y),
-      Halide::max(
-          Halide::max(protection(x - r, y), protection(x + r, y)),
-          Halide::max(
-              Halide::max(protection(x, y - r), protection(x, y + r)),
-              Halide::max(
-                  Halide::max(protection(x - r, y - r),
-                              protection(x + r, y - r)),
-                  Halide::max(protection(x - r, y + r),
-                              protection(x + r, y + r))))));
-}
-
 inline Halide::Expr neighborhood_average(const Halide::Func &color,
                                           Halide::Expr x, Halide::Expr y,
                                           Halide::Expr channel) {

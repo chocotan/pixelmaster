@@ -219,9 +219,8 @@ public:
     Func feature_protection{"u6_feature_protection"};
     feature_protection(x, y) = face_mask_sample(1);
     Func skin_coverage{"u6_skin_coverage"};
-    skin_coverage(x, y) = face_mask_sample(0) *
-                          (1.0f - portrait::expanded_protection(
-                                      feature_protection, x, y));
+    // Feature margins are prepared once in source-mask space, independent of preview size.
+    skin_coverage(x, y) = face_mask_sample(0) * (1.0f - feature_protection(x, y));
 
     Expr guide_x = (full_x + 0.5f) * cast<float>(detail_guide.dim(0).extent()) /
                        cast<float>(source_full_width) -

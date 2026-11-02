@@ -20,6 +20,8 @@ add_executable(pixelmaster-qt
     main.cpp
     pixcake.qrc
     PortraitControls.h
+    PortraitMask.h
+    PortraitMask.cpp
     MainWindow.h
     MainWindow.cpp
     MainWindowEditing.cpp
@@ -84,7 +86,7 @@ set(PM_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src-tauri/target/release"
 if(DEFINED ENV{PM_WORKER_DIR} AND NOT "$ENV{PM_WORKER_DIR}" STREQUAL "")
     set(PM_WORKER_DIR "$ENV{PM_WORKER_DIR}" CACHE PATH "sealed Halide worker directory" FORCE)
 else()
-    set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/backend-workers-v32"
+    set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/backend-workers-v33"
         CACHE PATH "sealed Halide worker directory")
 endif()
 
@@ -116,7 +118,7 @@ if(PM_BUILD_QT_TESTS)
     find_package(Qt6 REQUIRED COMPONENTS Test)
     get_target_property(PM_QT_UI_SOURCES pixelmaster-qt SOURCES)
     list(REMOVE_ITEM PM_QT_UI_SOURCES main.cpp)
-    foreach(check workflow boundaries crop presets batch_export editing stability)
+    foreach(check workflow boundaries crop presets batch_export editing stability portrait_mask)
         add_executable(pm_qt_${check} EXCLUDE_FROM_ALL tests/${check}.cpp ${PM_QT_UI_SOURCES})
         target_include_directories(pm_qt_${check} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/panels

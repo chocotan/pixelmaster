@@ -85,8 +85,9 @@ fn blemish_graph_is_selective_mask_confined_and_fused() {
             "forbidden graph token {forbidden}"
         );
     }
-    assert!(PORTRAIT_GRAPH.contains("kFeatureProtectionRadius = 8"));
-    assert!(PORTRAIT_GRAPH.contains("expanded_protection"));
+    assert!(!PORTRAIT_GRAPH.contains("kFeatureProtectionRadius"));
+    assert!(!TONE_GENERATOR.contains("portrait::expanded_protection"));
+    assert!(TONE_GENERATOR.contains("face_mask_sample(0) * (1.0f - feature_protection(x, y))"));
     assert!(PORTRAIT_GRAPH.contains("kBlemishRadius = 5"));
     assert!(PORTRAIT_GRAPH.contains("neighborhood_average"));
     assert!(PORTRAIT_GRAPH.contains("interior_coverage"));
@@ -253,6 +254,58 @@ fn smoothing_source() -> DecodedImage {
         format: "test".into(),
         exif: ExifInfo::default(),
     }
+}
+
+#[test]
+fn whitening_uses_source_mask_without_box_holes_or_preview_dependent_expansion() {
+    let Some(worker) = worker_path() else { return };
+    let engine = ProductHalideEngine::spawn(worker).unwrap();
+    let pixel = [0.35f32, 0.24, 0.18, 1.0].into_iter()
+        .flat_map(|value| half::f16::from_f32(value).to_bits().to_le_bytes()).collect::<Vec<_>>();
+    let source = DecodedImage { width: 96, height: 96, pixels_f16: pixel.repeat(96 * 96),
+        encoding: SourceEncoding::GammaSrgb, as_shot_wb: None, format: "mask-contract".into(), exif: ExifInfo::default() };
+    engine.load_source(&source).unwrap();
+    let mut mask = vec![0u8; 96 * 96 * 4];
+    for y in 0..96usize {
+        for x in 0..96usize {
+            let offset = (y * 96 + x) * 4;
+            mask[offset] = if (16..80).contains(&x) && (12..84).contains(&y) { 255 } else { 0 };
+            let eye = ((x as f32 - 48.0) / 6.0).powi(2) + ((y as f32 - 30.0) / 3.0).powi(2) <= 1.0;
+            let mouth = ((x as f32 - 48.0) / 9.0).powi(2) + ((y as f32 - 66.0) / 4.0).powi(2) <= 1.0;
+            mask[offset + 1] = if eye || mouth { 255 } else { 0 };
+            mask[offset + 3] = 255;
+        }
+    }
+    let neutral = engine.render_rgba(96, 96, &AdjustParams::default()).unwrap();
+    engine.set_face_mask_rgba(96, 96, &mask).unwrap();
+    assert_eq!(engine.render_rgba(96, 96, &AdjustParams::default()).unwrap().rgba, neutral.rgba,
+        "zero whitening must not change pixels even with a face mask");
+    let params = AdjustParams { skin_whiten: 100.0, ..Default::default() };
+    let full = engine.render_rgba(96, 96, &params).unwrap();
+    let half = engine.render_rgba(48, 48, &params).unwrap();
+    let half_neutral = engine.render_rgba(48, 48, &AdjustParams::default()).unwrap();
+    for (x, y) in [(48, 40), (56, 38), (48, 56), (65, 50)] {
+        let offset = (y * 96 + x) * 4;
+        assert!(full.rgba[offset] > neutral.rgba[offset] + 2,
+            "real skin near eyes/nose/cheeks must whiten, not disappear in duplicated protection at {x},{y}");
+    }
+    for (x, y) in [(48, 30), (48, 66), (8, 8), (90, 50)] {
+        let offset = (y * 96 + x) * 4;
+        assert_eq!(&full.rgba[offset..offset + 4], &neutral.rgba[offset..offset + 4],
+            "feature cores and background remain protected at {x},{y}");
+    }
+    for (x, y) in [(24, 20), (28, 19), (24, 28), (32, 25)] {
+        let small = (y * 48 + x) * 4;
+        let large = ((y * 2) * 96 + x * 2) * 4;
+        let small_delta = half.rgba[small] as i32 - half_neutral.rgba[small] as i32;
+        let large_delta = full.rgba[large] as i32 - neutral.rgba[large] as i32;
+        assert!(small_delta > 2 && (small_delta - large_delta).abs() <= 1,
+            "the same source skin stays covered at both preview sizes: {x},{y} {small_delta}/{large_delta}");
+    }
+    assert_eq!(full.rgba, engine.export_rgba(&params).unwrap().rgba, "preview/export whitening");
+    assert_eq!(full.rgba, engine.export_rgba_with_tile_edge(&params, 24).unwrap().rgba, "nonzero tile origins preserve skin protection");
+    engine.clear_face_mask().unwrap();
+    assert_eq!(engine.render_rgba(96, 96, &params).unwrap().rgba, neutral.rgba, "empty mask leaves the image unchanged");
 }
 
 fn load_full_skin_mask(engine: &ProductHalideEngine) {

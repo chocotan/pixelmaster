@@ -8,6 +8,7 @@
 #include "panels/CanvasPanel.h"
 #undef private
 #include "PortraitControls.h"
+#include "PortraitMask.h"
 #include "panels/PortraitPanel.h"
 
 #include <atomic>
@@ -91,6 +92,31 @@ int main(int argc, char **argv) {
                 "negative faceSlim can reset to zero and persist");
         require(canvas->currentAdjustments().sharpen_detail == 0,
                 "explicit sharpenDetail zero reaches engine");
+
+        QByteArray bank(128 * 128 * 68, 0);
+        for (int y = 20; y < 100; ++y)
+            for (int x = 12; x < 112; ++x) bank[(y * 128 + x) * 68 + 3] = char(255);
+        bank[(45 * 128 + 45) * 68 + 7] = char(255);
+        QVector<float> freshBoxes{.05f, .05f, .2f, .2f, .1f, .1f, .9f, .9f};
+        window.faceBoxes_ = {.2f, .2f, .3f, .3f};
+        window.slotFaces_[0] = 0;
+        window.activeFace_ = 1;
+        PmAnalysisResult analysis{};
+        analysis.face_count = 2;
+        analysis.person_count = 1;
+        analysis.proxy_width = analysis.proxy_height = 128;
+        analysis.local_mask = reinterpret_cast<uint8_t *>(bank.data());
+        analysis.local_mask_len = bank.size();
+        analysis.face_boxes = freshBoxes.data();
+        analysis.face_boxes_len = freshBoxes.size();
+        analysis.slot_faces[0] = 1;
+        analysis.slot_faces[1] = analysis.slot_faces[2] = analysis.slot_faces[3] = -1;
+        window.applyAnalysis(&analysis);
+        require(window.waitForReady(20000), "fresh face metadata upload completes");
+        require(canvas->faceMask_ == buildPortraitMask(bank, 128, 128, freshBoxes, {1, -1, -1, -1}, 1),
+                "first analysis and re-identification use current face boxes and slots for protection");
+        window.activeFace_ = -1;
+        canvas->clearAnalysisMasks();
 
         // Turn the current file path into a directory, so QSaveFile reliably fails,
         // including when this test runs with elevated filesystem permissions.
