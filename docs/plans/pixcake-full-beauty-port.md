@@ -53,15 +53,16 @@
 - `FaceLiftingResult::fill_shift_dxy_map`：`0x147f80f80/0x147f81060`；ROI flow 后段 `0x147f80d60/0x147f80e70`。当前高斯 anchor 场不是同一算法，完整控制场求解未恢复。
 - `SkinDBResult::apply`：`0x146b01c90/0x146b02380`，差值混合 helper `0x1437970d0`。共用后处理不能冒充各肤色功能的完整核心。
 - `MoisturizingSkin`：真实准备链已恢复为半尺寸取偶数、LumaToAlpha（R 系数 `.2989`）、间距 `1.5/1.5/1/1` 的四轮 Gaussian，各轮独立 RGBA8 量化。`bZ.a` 是模糊亮度而非皮肤 mask；`ag=degree`，不是羽化间隔 `1.5`。WeightData 和 Process GLSL、256 字节静态曲线及 256×256 整数 LUT 已转为 `generator/graph/moisturizing.h`，但没有接入生产；剩余关键阻塞是外部 `BeautyMap` 曲线的真实路径、尺寸、通道和像素，包内相关配置不是明文，未解密，不能拿静态 S 曲线或 identity 替代。
-- `HLFreqRetouch`：`generator/graph/hlfreq.h` 已移植亮度校正的精确三点自然样条、float32 控制点→float64 求解、原步长 `0x1.0101010101027p-8`、截断后 LOW8 回绕，以及主强度 remap 和高频最终两次截断混合。主/H/L 分别对应 30021/31/32（Face）、30022/33/34（Body）；SurfaceBlur 复制边缘与颜色权重已确认。公共低通早先“中值”判断已撤回并纠正为逐遍 byte floor 的可分离三角核，现已移入 Halide。两次 resize 均含原定点量化，且小图也会先扩到偶数再加 2；整数二倍缩小特殊分支尚未闭环，完整 HFLF 暂未接入生产。
+- `HLFreqRetouch`：`generator/graph/hlfreq.h` 已移植亮度校正的精确三点自然样条、float32 控制点→float64 求解、原步长 `0x1.0101010101027p-8`、截断后 LOW8 回绕，以及主强度 remap 和高频最终两次截断混合。主/H/L 分别对应 30021/31/32（Face）、30022/33/34（Body）；SurfaceBlur 复制边缘与颜色权重已确认。公共低通早先“中值”判断已撤回并纠正为逐遍 byte floor 的可分离三角核，现已移入 Halide。已实现完整分层基底：两次 resize（原 2048 定点量化及精确二倍缩小 `(sum+2)>>2` 分派）、无条件偶数化加 2、9MP 缩放、三角低通及高频 byte 编码。完整 HFLF 尚缺 Face 原关键点轮廓栅格化和上游 mask 接线；默认 SurfaceBlur 两边都启用，但 Body 的内部低频混合 mask 为全零，不能统一套用 Face 路径。
 - `HighlightShadowEnhancer::process`：`0x147f026e0` 为 `s=T3[c]`、`h=T1[s]`、`c*(1-a-b)+h*a+s*b` 的 float32/nearest-even 字节算法；T1/T3 已完整读取。外层另用向零截断和独立 ROI mask，`0.65` 缩放只属于条件分支。已见调用者为 `21105 AIBodyComplexion` 的参数数组，完整 task 动态分发仍有缺口；与 `8068 EnhanceFaceHighLight`、8/9 立体光影参数的关系未证明，禁止按名字接到光泽度滑杆。
-- 五官/身体 warp、亮眼、牙齿、妆容和发色另有明确 GLSL/素材路径；只有模块名字或参数表时不计为算法已恢复。
+- 亮眼已通过原指针槽 `0x14b9650a8 → 0x1493f0d59` 提取 949 字节真实 shader，含 3×3 锐化、`mask>0.05` 和内置亮度/对比曲线复合。实际效果配置、曲线选值和完整眼部 mask 仍未闭环，不据此改写当前 `eye_bright`。
+- 五官/身体 warp、牙齿、妆容和发色另有明确 GLSL/素材路径；只有模块名字或参数表时不计为算法已恢复。
 - 检测、对齐和分割模型只作为 AI 边界。现有 SCRFD、2D106、SegNeXt、Sapiens 与 PixCake 模型不是已证明等价的替代品。
 
 ## 本轮恢复合同
 
 - `pm_moisturizing_contract`：完整 65,536 项整数权重 LUT、256 字节静态曲线校验、B/R 双线性归一化坐标与边缘、四轮 Gaussian 独立量化、亮度覆盖原 alpha、Process 的矩阵/嵌套 mix/零 mask/零强度/不额外 clamp 全部通过。
-- `pm_hlfreq_contract`：原样条静态指令向量、重复端点 identity、255 末项外插、float32 控制点、LOW8 回绕、三通道共同跳过、主参数断点、两次混合截断反例、三角低通多半径/复制边缘及全部 65,536 个零强度原值/mask 组合通过。独立复核发现并修复了零强度继续混合导致部分像素减 1 的缺失分支。
+- `pm_hlfreq_contract`：原样条静态指令向量、重复端点 identity、255 末项外插、float32 控制点、LOW8 回绕、三通道共同跳过、主参数断点、两次混合截断反例、三角低通多半径/复制边缘、普通定点 resize、二倍缩小全部 1,021 种样本和、奇偶/9MP 工作尺寸、完整低高频分层及全部 65,536 个零强度原值/mask 组合通过。独立复核发现并修复了零强度继续混合导致部分像素减 1 的缺失分支。
 - 正式 CPU CTest **6/6** 通过；来源清单从 30 项扩为 34 项，tonecheck provenance **22/22** 通过。新恢复核心只用于合同测试，生产图仍为已接线的五个模块，不新增空滑杆。
 - 数值向量来自静态指令转写，不是 Windows 原程序运行 golden；GL 量化 tie/dithering 和完整产品动态差分仍未验证。
 

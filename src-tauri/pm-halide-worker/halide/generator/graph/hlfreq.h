@@ -2,6 +2,8 @@
 
 #include "Halide.h"
 
+#include <vector>
+
 namespace pixelmaster::graph::hlfreq {
 
 struct Lowpass {
@@ -30,6 +32,82 @@ inline Lowpass triangular_lowpass(const Halide::Func &source,
   result.blurred(x, y, c) = cast<uint8_t>(
       sum(weight * cast<int32_t>(result.horizontal(
                        x, clamp(y + tap.x, 0, height - 1), c))) / divisor);
+  return result;
+}
+
+// interpolation=1 at 0x141f3c661/0x141f47820, including the mode3 dispatch
+// for exact 2x2 shrinking at 0x141f59580/0x141f59850.
+inline Halide::Func resize_u8(const Halide::Func &source,
+                                      Halide::Expr source_width,
+                                      Halide::Expr source_height,
+                                      Halide::Expr width, Halide::Expr height) {
+  using namespace Halide;
+  auto d = [](double value) { return Internal::make_const(Float(64), value); };
+  Var x, y, c;
+  Expr px = cast<float>(strict_float((cast<double>(x) + d(0.5)) *
+      (cast<double>(source_width) / cast<double>(width)) - d(0.5)));
+  Expr py = cast<float>(strict_float((cast<double>(y) + d(0.5)) *
+      (cast<double>(source_height) / cast<double>(height)) - d(0.5)));
+  Expr ix = cast<int32_t>(floor(px)), iy = cast<int32_t>(floor(py));
+  Expr fx = select(ix < 0 || ix >= source_width - 1, 0.0f, px - ix);
+  Expr fy = py - iy;
+  // shortcut: CVTSS2SI assumes ordinary nearest-even MXCSR, verify the native
+  // process floating-point environment before claiming all-runtime equivalence.
+  auto coefficient = [](Expr value) {
+    return cast<int32_t>(round(strict_float(value * 2048.0f)));
+  };
+  Expr a0 = coefficient(1.0f - fx), a1 = coefficient(fx);
+  Expr b0 = coefficient(1.0f - fy), b1 = coefficient(fy);
+  Expr left = clamp(ix, 0, source_width - 1);
+  auto horizontal = [&](Expr row) {
+    Expr yy = clamp(row, 0, source_height - 1);
+    return cast<int32_t>(source(left, yy, c)) * a0 +
+           cast<int32_t>(source(min(left + 1, source_width - 1), yy, c)) * a1;
+  };
+  Expr v0 = ((horizontal(iy) >> 4) * b0) >> 16;
+  Expr v1 = ((horizontal(iy + 1) >> 4) * b1) >> 16;
+  auto twice_at = [&](int dx, int dy) {
+    return cast<int32_t>(source(clamp(2 * x + dx, 0, source_width - 1),
+                                clamp(2 * y + dy, 0, source_height - 1), c));
+  };
+  Expr sum4 = twice_at(0, 0) + twice_at(1, 0) + twice_at(0, 1) + twice_at(1, 1);
+  Func resized;
+  resized(x, y, c) = cast<uint8_t>(select(
+      source_width == 2 * width && source_height == 2 * height,
+      (sum4 + 2) >> 2, (v0 + v1 + 2) >> 2));
+  return resized;
+}
+
+struct SplitLayers {
+  Halide::Expr work_width, work_height;
+  Halide::Func low, high;
+  std::vector<Halide::Func> stages;
+};
+
+// GetSplitLayerImage 0x1476115f0 always resizes through even dimensions +2,
+// including small images; the requested level is not rescaled with the image.
+inline SplitLayers split_layers(const Halide::Func &source, Halide::Expr width,
+                                 Halide::Expr height, Halide::Expr level) {
+  using namespace Halide;
+  auto d = [](double value) { return Internal::make_const(Float(64), value); };
+  Expr large = cast<int64_t>(width) * height > 9000000;
+  Expr aspect = cast<double>(width) / cast<double>(height);
+  Expr h0 = select(large, cast<int32_t>(sqrt(d(9000000.0) / aspect)), height);
+  Expr w0 = select(large, cast<int32_t>(cast<double>(h0) * aspect + d(0.5)), width);
+  SplitLayers result;
+  result.work_width = 2 * (w0 >> 1) + 2;
+  result.work_height = 2 * (h0 >> 1) + 2;
+  Func work = resize_u8(source, width, height, result.work_width, result.work_height);
+  Lowpass filtered = triangular_lowpass(
+      work, result.work_width, result.work_height,
+      lowpass_radius(level, result.work_width, result.work_height));
+  result.low = resize_u8(filtered.blurred, result.work_width, result.work_height,
+                         width, height);
+  Var x, y, c;
+  result.high(x, y, c) = cast<uint8_t>(clamp(cast<int32_t>(
+      0.5f * (cast<float>(source(x, y, c)) - cast<float>(result.low(x, y, c))) +
+      128.0f), 0, 255));
+  result.stages = {work, filtered.horizontal, filtered.blurred, result.low, result.high};
   return result;
 }
 

@@ -15,6 +15,135 @@ void require(bool condition, const char *message) {
   }
 }
 
+void resize_test() {
+  using namespace Halide;
+  using namespace pixelmaster::graph::hlfreq;
+  constexpr int sw = 17, sh = 13;
+  Buffer<uint8_t> image(sw, sh, 3);
+  for (int yy = 0; yy < sh; ++yy) {
+    for (int xx = 0; xx < sw; ++xx) {
+      for (int channel = 0; channel < 3; ++channel) {
+        image(xx, yy, channel) = (xx * 37 + yy * 71 + channel * 43) & 255;
+      }
+    }
+  }
+  ImageParam input(UInt(8), 3);
+  input.set(image);
+  Var x, y, c;
+  Param<int32_t> width, height;
+  Func source;
+  source(x, y, c) = input(x, y, c);
+  Func resized = resize_u8(source, sw, sh, width, height);
+  const int sizes[4][2] = {{21, 16}, {8, 7}, {12, 9}, {17, 13}};
+  for (const auto &size : sizes) {
+    width.set(size[0]);
+    height.set(size[1]);
+    Buffer<uint8_t> actual = resized.realize({size[0], size[1], 3});
+    for (int yy = 0; yy < size[1]; ++yy) {
+      for (int xx = 0; xx < size[0]; ++xx) {
+        float px = float((xx + 0.5) * (double(sw) / size[0]) - 0.5);
+        float py = float((yy + 0.5) * (double(sh) / size[1]) - 0.5);
+        int ix = int(std::floor(px)), iy = int(std::floor(py));
+        float fx = ix < 0 || ix >= sw - 1 ? 0.0f : px - ix;
+        float fy = py - iy;
+        int ax[2] = {int(std::nearbyint((1 - fx) * 2048)),
+                     int(std::nearbyint(fx * 2048))};
+        int by[2] = {int(std::nearbyint((1 - fy) * 2048)),
+                     int(std::nearbyint(fy * 2048))};
+        for (int channel = 0; channel < 3; ++channel) {
+          int terms[2];
+          for (int row = 0; row < 2; ++row) {
+            int left = std::clamp(ix, 0, sw - 1);
+            int sy = std::clamp(iy + row, 0, sh - 1);
+            int horizontal = image(left, sy, channel) * ax[0] +
+                image(std::min(left + 1, sw - 1), sy, channel) * ax[1];
+            terms[row] = ((horizontal >> 4) * by[row]) >> 16;
+          }
+          require(actual(xx, yy, channel) == (terms[0] + terms[1] + 2) / 4,
+                  "resize half-pixel coordinates and native staged 2048-point quantization");
+        }
+      }
+    }
+  }
+
+  Func sums;
+  Expr sample_sum = x / 2;
+  Expr tap = (y % 2) * 2 + x % 2;
+  sums(x, y, c) = cast<uint8_t>(clamp(sample_sum - tap * 255, 0, 255));
+  Func halved = resize_u8(sums, 2042, 2, 1021, 1);
+  Buffer<uint8_t> halves = halved.realize({1021, 1, 3});
+  for (int sum = 0; sum <= 1020; ++sum) {
+    for (int channel = 0; channel < 3; ++channel) {
+      require(halves(sum, 0, channel) == (sum + 2) / 4,
+              "exact 2x2 RGB shrink uses one half-up average for every sum");
+    }
+  }
+}
+
+void split_test() {
+  using namespace Halide;
+  using namespace pixelmaster::graph::hlfreq;
+  constexpr int w = 17, h = 13;
+  Buffer<uint8_t> image(w, h, 3);
+  for (int yy = 0; yy < h; ++yy) {
+    for (int xx = 0; xx < w; ++xx) {
+      for (int channel = 0; channel < 3; ++channel) {
+        image(xx, yy, channel) = (xx * 37 + yy * 71 + channel * 43) & 255;
+      }
+    }
+  }
+  ImageParam input(UInt(8), 3);
+  input.set(image);
+  Var x, y, c;
+  Func source;
+  source(x, y, c) = input(x, y, c);
+  SplitLayers result = split_layers(source, w, h, 3);
+  require(evaluate<int32_t>(result.work_width) == 18 &&
+              evaluate<int32_t>(result.work_height) == 14,
+          "odd small images still resize through next even dimensions");
+  SplitLayers even = split_layers(source, 16, 12, 3);
+  require(evaluate<int32_t>(even.work_width) == 18 &&
+              evaluate<int32_t>(even.work_height) == 14,
+          "even small dimensions gain two pixels, not zero");
+  SplitLayers large = split_layers(source, 6000, 4000, 3);
+  require(evaluate<int32_t>(large.work_width) == 3676 &&
+              evaluate<int32_t>(large.work_height) == 2450,
+          "large images use truncated 9MP area scaling before even-plus-two");
+  for (Func &stage : result.stages) {
+    stage.compute_root();
+  }
+  Func outputs;
+  outputs(x, y, c) = Tuple(result.low(x, y, c), result.high(x, y, c));
+  Realization actual = outputs.realize({w, h, 3});
+  Buffer<uint8_t> low = actual[0], high = actual[1];
+  bool has_difference = false;
+  for (int yy = 0; yy < h; ++yy) {
+    for (int xx = 0; xx < w; ++xx) {
+      for (int channel = 0; channel < 3; ++channel) {
+        int delta = int(image(xx, yy, channel)) - int(low(xx, yy, channel));
+        int expected = int(0.5f * delta + 128.0f);
+        require(high(xx, yy, channel) == std::clamp(expected, 0, 255),
+                "high-frequency byte encoding truncates .5*(source-low)+128");
+        has_difference |= delta != 0;
+      }
+    }
+  }
+  require(has_difference, "split actually creates separate low/high bands");
+  image.fill(37);
+  input.set(image);
+  Realization constant = outputs.realize({w, h, 3});
+  Buffer<uint8_t> constant_low = constant[0], constant_high = constant[1];
+  for (int yy = 0; yy < h; ++yy) {
+    for (int xx = 0; xx < w; ++xx) {
+      for (int channel = 0; channel < 3; ++channel) {
+        require(constant_low(xx, yy, channel) == 37 &&
+                    constant_high(xx, yy, channel) == 128,
+                "complete split preserves constants through two resizes and byte lowpass");
+      }
+    }
+  }
+}
+
 void lowpass_test() {
   using namespace Halide;
   using namespace pixelmaster::graph::hlfreq;
@@ -78,6 +207,8 @@ int main() {
   using namespace pixelmaster::graph::hlfreq;
   Var i, c, x, y;
   lowpass_test();
+  resize_test();
+  split_test();
   Func zero_strength;
   zero_strength(x, y) = apply(x, 100, 128, y, 0.0f, 0.5f, 0.3f);
   Buffer<uint8_t> zeros = zero_strength.realize({256, 256});
