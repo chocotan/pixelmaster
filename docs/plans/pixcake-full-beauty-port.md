@@ -34,6 +34,10 @@
 
 此前计入的四项是 `NeutralGrayFlatness`、`NeutralGrayStereoscopic` 及固定 0.8 子比例 `NeutralGrayFacial`/`NeutralGrayContour`；新证据已推翻这组 `PortraitureCPU` 绑定。`keep_texture` 只有旧工程字段，没有有效效果接线，不计为实现。排除96条其他/非美颜后，398条美颜参数记录中当前40条有现有实现、358条缺失；记录含子项与人物变体，不等于独立功能数。
 
+## 肤色美白的独立推进
+
+`SkinColorWhiten`（原flag90005；项目`skinWhiten`/slot160）的简化向白色混合已替换为原 `SkinAdjustV2.frag` 的 `SKIN_WHITEN` 分支和配置明确选中的 `SkinAdjust/whiten.png`。原512×512色表及64³采样已通过全节点与独立GL纹理数值参考；v34 CPU/CUDA原LUT像素、HDR、mask、预览/导出/分块与真实RAW检查已通过，详情见 `pixcake-skin-whiten-port.md`。这是实际原色表核心移植；不据此把原皮肤mask/完整效果排序或可选`SKIN_GREY`分支标为已认证，也不扩大上表的整功能完成计数。
+
 ## 逐组移植与验收
 
 - [ ] 皮肤与瑕疵：质感磨皮、高低频、脸/身体水润、皮肤纹理、祛斑祛痘及子项、油光、肤色统一、美白/红润及皱纹等。

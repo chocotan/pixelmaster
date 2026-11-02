@@ -22,6 +22,7 @@ AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现�
 | `docs/plans/pixcake-qt-port.md` | PixCake Qt 资源来源、原生桥接、运行与真实工作流验收 |
 | `docs/plans/qt-full-editing.md` | Qt 裁剪、共享历史、预设、批导及真实像素回归 |
 | `docs/plans/skin-whiten-mask-fix.md` | 肤色美白矩形错区、源空间软保护及真实RAW前后验证 |
+| `docs/plans/pixcake-skin-whiten-port.md` | 原美白色表与SKIN_WHITEN分支、独立GL参考和worker像素对照 |
 | `docs/plans/full-completion-status.md` | 全量开发已完成部分、原版算法纠正与未完成阻塞 |
 | `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
 | `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |

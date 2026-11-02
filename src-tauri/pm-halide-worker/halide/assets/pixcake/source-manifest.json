@@ -1,0 +1,28 @@
+{
+  "member": "pixcake_2/Resources/effect/config/SkinAdjust/whiten.png",
+  "config": "SkinAdjust/effect.json:WhitenPath",
+  "encoded_sha256": "515643766e1bd27539f07c0c8a11382736786c0a13286ea3c947b5930726ed00",
+  "png_sha256": "5e2e75a81860a00a9e7ec4ae19898b4ab80b3c5acca919f0b4e0bb632f3d721d",
+  "pixels_sha256": "a0f6aaed19e2bd2aa521b7ac0269914308238182066c219c878469f0b0a5e0ad",
+  "width": 512,
+  "height": 512,
+  "mode": "RGB",
+  "bytes": 786432,
+  "layout": "row-major RGB, original PNG file row order",
+  "roundtrip": true,
+  "asset": "skin-whiten.rgb",
+  "shader": "SkinAdjustV2.frag",
+  "shader_sha256": "c1c8c8994a3c480925da07c8bc8e23e559ddccf901dd901651aef5c486f99ec4",
+  "port_scope": "SKIN_WHITEN branch and original LUT; optional SKIN_GREY is not enabled without runtime evidence",
+  "lut_grid": [
+    64,
+    64,
+    64
+  ],
+  "atlas_tiles": [
+    8,
+    8
+  ],
+  "shader_texture_convention": "R/G within each64x64tile;B selects8x8tiles;normalizedhalftexelcoordinates;manualblueinterpolation",
+  "private_decoder_material_included": false
+}

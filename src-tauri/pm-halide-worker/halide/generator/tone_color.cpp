@@ -5,6 +5,7 @@
 #include "graph/detail.h"
 #include "graph/portrait.h"
 #include "graph/portraiture_cpu.h"
+#include "graph/skin_whiten.h"
 
 using namespace Halide;
 using namespace pixelmaster::graph;
@@ -353,7 +354,18 @@ public:
     Expr skin_value = portrait_adjusted(x, y, c) +
                       clamp(chroma_delta, -0.08f, 0.08f) * uniform_amount * 0.8f +
                       texture_delta - oil_delta + eye_shadow_delta;
-    skin_value += all_skin * strength(kSkinWhiten) * max(1.0f - skin_value, 0.0f) * 0.12f;
+    Func whitening_input{"u14_whitening_input"};
+    whitening_input(x, y, c) = skin_value;
+    auto whitening_rgb = [&](int channel) {
+      return clamp(linear_to_srgb(whitening_input(x, y, channel)), 0.0f, 1.0f);
+    };
+    Expr whitening_alpha = all_skin * strength(kSkinWhiten);
+    Expr whitened = skin_whiten::apply(skin_whiten::lut(), whitening_rgb(0),
+        whitening_rgb(1), whitening_rgb(2), c, all_skin, strength(kSkinWhiten));
+    // The original normalized texture branch maps sRGB; retain scene-linear HDR headroom.
+    skin_value = select(whitening_alpha > 0.001f,
+        composition::srgb_to_linear(whitened) + max(whitening_input(x, y, c) - 1.0f, 0.0f),
+        whitening_input(x, y, c));
     skin_value *= pow(2.0f, face_coverage * strength(kFaceBright) * 0.4f);
     skin_value += face_coverage * strength(kSkinRuddy) * min(source_luma, 0.6f) *
                   select(c == 0, 0.06f, -0.02f);
@@ -861,6 +873,7 @@ public:
       neighborhood_difference.compute_at(frame, xi);
       blemish_interior.compute_at(frame, xi);
       portrait_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      whitening_input.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       skin_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       beauty_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       global_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -922,6 +935,7 @@ public:
           .bound(c, 0, 3)
           .vectorize(x, 8)
           .unroll(c);
+      whitening_input.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       skin_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       beauty_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
