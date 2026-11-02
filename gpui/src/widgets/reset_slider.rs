@@ -70,6 +70,7 @@ pub enum ParamField {
     SkinSmooth,
     Blemish,
     KeepTexture,
+    NeutralGrayStereoscopic,
     Deoil,
     SkinTexture,
     SkinGlow,
@@ -166,12 +167,13 @@ impl ParamField {
             Self::CalibGs => "绿色饱和",
             Self::CalibBh => "蓝色色相",
             Self::CalibBs => "蓝色饱和",
-            Self::SkinSmooth => "磨皮",
+            Self::SkinSmooth => "中性灰平整",
             Self::Blemish => "祛斑祛痘",
             Self::KeepTexture => "质感保留",
+            Self::NeutralGrayStereoscopic => "中性灰立体",
             Self::Deoil => "祛油光",
             Self::SkinTexture => "皮肤纹理",
-            Self::SkinGlow => "光泽度",
+            Self::SkinGlow => "水润磨皮",
             Self::SkinWhiten => "美白",
             Self::SkinRuddy => "红润",
             Self::FaceBright => "面部提亮",
@@ -246,6 +248,7 @@ impl ParamField {
             Self::SkinSmooth
             | Self::Blemish
             | Self::KeepTexture
+            | Self::NeutralGrayStereoscopic
             | Self::Deoil
             | Self::SkinGlow
             | Self::SkinWhiten
@@ -333,6 +336,7 @@ impl ParamField {
             Self::SkinSmooth => p.skin_smooth,
             Self::Blemish => p.blemish,
             Self::KeepTexture => p.keep_texture,
+            Self::NeutralGrayStereoscopic => p.neutral_gray_stereoscopic,
             Self::Deoil => p.deoil,
             Self::SkinTexture => p.skin_texture,
             Self::SkinGlow => p.skin_glow,
@@ -445,6 +449,7 @@ impl ParamField {
             Self::SkinSmooth => p.skin_smooth = value,
             Self::Blemish => p.blemish = value,
             Self::KeepTexture => p.keep_texture = value,
+            Self::NeutralGrayStereoscopic => p.neutral_gray_stereoscopic = value,
             Self::Deoil => p.deoil = value,
             Self::SkinTexture => p.skin_texture = value,
             Self::SkinGlow => p.skin_glow = value,
@@ -495,6 +500,7 @@ impl ParamField {
             Self::SkinSmooth
                 | Self::Blemish
                 | Self::KeepTexture
+                | Self::NeutralGrayStereoscopic
                 | Self::Deoil
                 | Self::SkinTexture
                 | Self::SkinGlow
@@ -1024,6 +1030,14 @@ mod tests {
         for value in ["NaN", "inf", "-inf", "1e99", "text"] {
             assert_eq!(super::parse_slider_value(value), None);
         }
+    }
+
+    #[test]
+    fn neutral_gray_controls_use_independent_saved_values() {
+        let mut params = pm_engine::AdjustParams::default();
+        super::ParamField::NeutralGrayStereoscopic.set(&mut params, 35.0);
+        assert_eq!(super::ParamField::NeutralGrayStereoscopic.get(&params), 35.0);
+        assert!(super::ParamField::NeutralGrayStereoscopic.is_ai());
     }
 
     #[test]

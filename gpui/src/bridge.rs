@@ -1821,6 +1821,7 @@ fn load_source(
 fn requires_analysis(params: &AdjustParams) -> bool {
     [
         params.skin_smooth,
+        params.neutral_gray_stereoscopic,
         params.blemish,
         params.deoil,
         params.skin_texture,

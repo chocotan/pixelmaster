@@ -40,6 +40,8 @@ const GRAPH_DETAIL_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/graph/detail.h");
 const GRAPH_PORTRAIT_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/graph/portrait.h");
+const GRAPH_PORTRAITURE_CPU_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/graph/portraiture_cpu.h");
 const GRAPH_COMPOSITION_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/graph/composition.h");
 const UPSTREAM_SOURCES: &[u8] =
@@ -58,6 +60,8 @@ const AI_BRIDGE_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/runtime/ai_bridge.cpp");
 const GENERATOR_CONTRACT_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/tests/generator_contract.cpp");
+const PORTRAITURE_CPU_CONTRACT_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/tests/portraiture_cpu_contract.cpp");
 const RESOURCE_BUDGET_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/resource-budget.toml");
 const CMAKE_SOURCE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/CMakeLists.txt");
@@ -669,6 +673,10 @@ fn embedded_source_hashes() -> AotSourceHashes {
         ("graph_common_sha256", GRAPH_COMMON_SOURCE),
         ("graph_detail_sha256", GRAPH_DETAIL_SOURCE),
         ("graph_portrait_sha256", GRAPH_PORTRAIT_SOURCE),
+        (
+            "graph_portraiture_cpu_sha256",
+            GRAPH_PORTRAITURE_CPU_SOURCE,
+        ),
         ("graph_composition_sha256", GRAPH_COMPOSITION_SOURCE),
         ("upstream_sources_sha256", UPSTREAM_SOURCES),
         ("upstream_verifier_sha256", UPSTREAM_VERIFIER_SOURCE),
@@ -678,6 +686,10 @@ fn embedded_source_hashes() -> AotSourceHashes {
         ("source_bridge_sha256", SOURCE_BRIDGE_SOURCE),
         ("ai_bridge_sha256", AI_BRIDGE_SOURCE),
         ("generator_contract_sha256", GENERATOR_CONTRACT_SOURCE),
+        (
+            "portraiture_cpu_contract_sha256",
+            PORTRAITURE_CPU_CONTRACT_SOURCE,
+        ),
         ("resource_budget_sha256", RESOURCE_BUDGET_SOURCE),
         ("cmake_sha256", CMAKE_SOURCE),
     ]
@@ -718,7 +730,7 @@ fn validate_build_identity(
         require_build_value(build, key, expected)?;
     }
     require_build_value(build, "upstream_source_tree_verified", "true")?;
-    require_build_value(build, "graph_module_count", "4")?;
+    require_build_value(build, "graph_module_count", "5")?;
     require_build_value(build, "shared_memory_probe_verified", "true")?;
     require_build_value(build, "shared_memory_widening_negative_verified", "true")?;
     require_build_value(build, "u5_preview_shared_memory_bytes", "5184")?;
@@ -903,7 +915,7 @@ mod tests {
                 "upstream_source_tree_verified",
                 upstream_source_tree_verified.to_string(),
             ),
-            ("graph_module_count", "4".to_owned()),
+            ("graph_module_count", "5".to_owned()),
             ("shared_memory_probe_verified", "true".to_owned()),
             (
                 "shared_memory_widening_negative_verified",
@@ -1210,7 +1222,7 @@ mod tests {
     #[test]
     fn checked_in_source_manifest_matches_every_embedded_source() {
         let source = current_source_identity().unwrap();
-        assert_eq!(source.sources.len(), 28);
+        assert_eq!(source.sources.len(), 30);
 
         let mut substituted = source.sources.clone();
         substituted.insert("tone_color_sha256".to_owned(), "0".repeat(64));

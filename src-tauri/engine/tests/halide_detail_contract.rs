@@ -98,7 +98,7 @@ fn detail_guide_is_source_owned_and_composition_remains_fused() {
     assert!(DETAIL_GRAPH.contains("kMediumSupport{2, 2, false}"));
     assert!(DETAIL_GRAPH.contains("kSharedSourceSupport{5, 5, false}"));
     assert!(DETAIL_GRAPH.contains("kDehazeGuideSupport{1, 1, true}"));
-    assert!(DETAIL_GRAPH.contains("kMaximumPipelineHalo = 32"));
+    assert!(DETAIL_GRAPH.contains("kMaximumPipelineHalo = 192"));
     assert!(DETAIL_GRAPH.contains("denoised_channel"));
     assert!(DETAIL_GRAPH.contains("dehazed_luma"));
     assert!(DETAIL_GRAPH.contains("structure_correction_ev"));

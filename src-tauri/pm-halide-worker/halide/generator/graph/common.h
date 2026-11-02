@@ -83,6 +83,7 @@ inline constexpr int kDarkCircle = 1606;
 inline constexpr int kTeethWhite = 1607;
 inline constexpr int kEyeBright = 1608;
 inline constexpr int kEyeRed = 1609;
+inline constexpr int kNeutralGrayStereoscopic = 1742;
 
 inline Expr finite_or_zero(Expr value) {
   return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);

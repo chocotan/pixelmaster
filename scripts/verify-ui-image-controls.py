@@ -134,18 +134,77 @@ def record(name, **values):
 
 def number(y, value):
     before = frame_count()
-    click(1400, y)
+    click(1360, y - 18)
     command("xdotool", "key", "ctrl+a")
     command("xdotool", "type", "--", str(value))
     command("xdotool", "key", "Return")
     settle(before)
 
 
+def run_portrait_checks():
+    def scroll_panel(direction):
+        command("xdotool", "mousemove", "--window", window, 1380, 700, "click", "--repeat", 40, "--delay", 10, direction)
+        time.sleep(.3)
+
+    def slider_centers(start=190):
+        image = shot("panel-position")
+        mask = (image[start:798, 1100:1380].max(axis=2) > 75).sum(axis=1) >= 180
+        ys = np.flatnonzero(mask) + start
+        groups = np.split(ys, np.flatnonzero(np.diff(ys) > 1) + 1)
+        return [int(np.mean(group)) for group in groups if len(group) >= 1]
+
+    before = frame_count()
+    click(48, 854)
+    settle(before)
+    active_epoch = re.findall(r"load source epoch=(\d+)", log())[-1]
+    wait(lambda: f"analysis sidecars uploaded epoch={active_epoch}" in log(), "portrait analysis and masks", 180)
+    time.sleep(2)
+    portrait_baseline = pixels("portrait-neutral")
+    click(1298, 28)
+    ai_fields = [
+        ("skinSmooth", 50), ("blemish", 50), ("neutralGrayStereoscopic", 50), ("deoil", 50),
+        ("skinTexture", 50), ("skinGlow", 50), ("skinWhiten", 50), ("skinRuddy", 50),
+        ("faceBright", 50), ("faceSkinUniform", 50), ("bodySkinUniform", 50),
+        ("darkCircle", 50), ("teethWhite", 50), ("eyeBright", 50), ("eyeRed", 50),
+        ("faceSlim", 30), ("faceSmall", 30), ("vFace", 30), ("chinLen", 30),
+        ("chinSharp", 30), ("eyeSize", 30), ("eyeDist", 30), ("noseSize", 30),
+        ("mouthSize", 30), ("mouthWidth", 30),
+    ]
+    if os.environ.get("PM_ONLY_PORTRAIT"):
+        ai_fields = ai_fields[:6]
+    for index, (field, value) in enumerate(ai_fields):
+        if os.environ.get("PM_GEOMETRY_ONLY") and index < 15:
+            continue
+        if os.environ.get("PM_ONLY_PORTRAIT"):
+            scroll_panel(6)
+            ys = slider_centers()
+            assert len(ys) >= len(ai_fields), ys
+            y = ys[index]
+        else:
+            scroll_panel(4)
+            ys = slider_centers()
+            if index < len(ys):
+                y = ys[index]
+            else:
+                scroll_panel(5)
+                ys = slider_centers()
+                y = ys[index - (len(ai_fields) - len(ys))]
+        number(y, value)
+        adjusted = pixels(f"portrait-{field}")
+        actual = json.loads(project_path.read_text())["photos"][0]["params"][field]
+        assert abs(actual - value) < .01, (field, actual, y)
+        delta = metric(portrait_baseline, adjusted)
+        record(f"portrait-{field}", value=value, image_mae=delta, observable=delta > .001)
+        number(y, 0)
+        restored = pixels(f"portrait-{field}-reset")
+        assert metric(portrait_baseline, restored) < .5, (field, metric(portrait_baseline, restored))
+
+
 try:
     window = command("timeout", 20, "xdotool", "search", "--sync", "--pid", app.pid).splitlines()[0]
     time.sleep(2)
     click(28, 18)
-    click(180, 200)
+    click(370, 318)
     wait(lambda: frame_count() > 0, "initial portrait")
     dims = tuple(map(int, re.findall(r"frame edge=4096 (\d+)x(\d+)", log())[-1]))
     assert dims[1] == 4096 and abs(dims[0] / dims[1] - 4688 / 7028) < .001, dims
@@ -158,6 +217,9 @@ try:
     dims = tuple(map(int, re.findall(r"frame edge=4096 (\d+)x(\d+)", log())[-1]))
     assert abs(dims[0] / dims[1] - 1.5) < .001, dims
     record("landscape-aspect", dimensions=dims)
+    if os.environ.get("PM_ONLY_PORTRAIT"):
+        run_portrait_checks()
+        raise SystemExit(0)
 
     click(1280, 174)
     shot("03-curve-initial")
@@ -298,49 +360,7 @@ try:
         record(f"calibration-{field}", image_mae=delta)
     scroll_panel(4)
 
-    before = frame_count()
-    click(48, 854)
-    settle(before)
-    active_epoch = re.findall(r"load source epoch=(\d+)", log())[-1]
-    wait(lambda: f"analysis sidecars uploaded epoch={active_epoch}" in log(), "portrait analysis and masks", 180)
-    time.sleep(2)
-    portrait_baseline = pixels("portrait-neutral")
-    click(28, 106)
-    ai_fields = [
-        ("skinSmooth", 50), ("blemish", 50), ("keepTexture", 0), ("deoil", 50),
-        ("skinTexture", 50), ("skinGlow", 50), ("skinWhiten", 50), ("skinRuddy", 50),
-        ("faceBright", 50), ("faceSkinUniform", 50), ("bodySkinUniform", 50),
-        ("darkCircle", 50), ("teethWhite", 50), ("eyeBright", 50), ("eyeRed", 50),
-        ("faceSlim", 30), ("faceSmall", 30), ("vFace", 30), ("chinLen", 30),
-        ("chinSharp", 30), ("eyeSize", 30), ("eyeDist", 30), ("noseSize", 30),
-        ("mouthSize", 30), ("mouthWidth", 30),
-    ]
-    for index, (field, value) in enumerate(ai_fields):
-        if os.environ.get("PM_GEOMETRY_ONLY") and index < 15:
-            continue
-        scroll_panel(4)
-        ys = slider_centers()
-        if index < len(ys):
-            y = ys[index]
-        else:
-            scroll_panel(5)
-            ys = slider_centers()
-            y = ys[index - (len(ai_fields) - len(ys))]
-        context_baseline = portrait_baseline
-        if field == "keepTexture":
-            number(ys[0], 50)
-            context_baseline = pixels("portrait-texture-context")
-        number(y, value)
-        adjusted = pixels(f"portrait-{field}")
-        actual = json.loads(project_path.read_text())["photos"][0]["params"][field]
-        assert abs(actual - value) < .01, (field, actual, y)
-        delta = metric(context_baseline, adjusted)
-        record(f"portrait-{field}", value=value, image_mae=delta, observable=delta > .001)
-        number(y, 50 if field == "keepTexture" else 0)
-        if field == "keepTexture":
-            number(ys[0], 0)
-        restored = pixels(f"portrait-{field}-reset")
-        assert metric(portrait_baseline, restored) < .5, (field, metric(portrait_baseline, restored))
+    run_portrait_checks()
 except Exception as error:
     shot("FAIL")
     if os.environ.get("PM_UI_TRACE"):

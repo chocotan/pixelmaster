@@ -46,6 +46,7 @@ GRAPH_HEADERS = (
     "generator/graph/common.h",
     "generator/graph/detail.h",
     "generator/graph/portrait.h",
+    "generator/graph/portraiture_cpu.h",
     "generator/graph/composition.h",
 )
 FORBIDDEN_GRAPH_TOKENS = (

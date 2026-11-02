@@ -20,7 +20,7 @@ project=task_home/'PixelMaster/MaskEditing.pmp'
 project.write_text(json.dumps({'version':2,'current':0,'photos':[{'path':str(ROOT/'example-arw/DSC08947.ARW'),
     'params':{'ltAdjustmentBank':bank,'localMasks':{'1:3':{'ltExposure':.4},'customDocument':state}}}]}))
 env=dict(os.environ,HOME=str(task_home),PM_UI_TRACE='1',PM_HALIDE_WORKER_LOG='1',ZED_DEVICE_ID='0x2702',
-    PM_MODELS=str(ROOT/'models'),PM_HALIDE_WORKER=str(ROOT/'build/backend-workers-v30/pm-halide-worker-cuda'),
+    PM_MODELS=str(ROOT/'models'),PM_HALIDE_WORKER=str(ROOT/'build/backend-workers-v31/pm-halide-worker-cuda'),
     ORT_DYLIB_PATH=str(ROOT/'build/onnxruntime-gpu/lib/libonnxruntime.so.1.29.0'))
 sp.run(['xrdb','-merge'],input='Xft.dpi: 96\n',text=True,check=True)
 handle=(OUT/'app.log').open('w')

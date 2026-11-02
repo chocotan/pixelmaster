@@ -10,17 +10,25 @@ using Halide::Runtime::Buffer;
 
 namespace {
 
-constexpr int kSharedProbeSentinel = -7777;
 int32_t observed_shared_memory_bytes = -1;
+int32_t observed_max_block_threads = 0;
+int32_t observed_launch_count = 0;
 
 } // namespace
 
-extern "C" int32_t pm_probe_cuda_run(void *, void *, const char *, int32_t,
-                                     int32_t, int32_t, int32_t, int32_t,
-                                     int32_t, int32_t shared_memory_bytes,
-                                     void *, void *, void *) {
-  observed_shared_memory_bytes = shared_memory_bytes;
-  return kSharedProbeSentinel;
+extern "C" int32_t pm_probe_cuda_run(
+    void *, void *, const char *, int32_t, int32_t, int32_t,
+    int32_t threads_x, int32_t threads_y, int32_t threads_z,
+    int32_t shared_memory_bytes, void *, void *, void *) {
+  if (shared_memory_bytes > observed_shared_memory_bytes) {
+    observed_shared_memory_bytes = shared_memory_bytes;
+  }
+  const int32_t threads = threads_x * threads_y * threads_z;
+  if (threads > observed_max_block_threads) {
+    observed_max_block_threads = threads;
+  }
+  ++observed_launch_count;
+  return 0;
 }
 
 extern "C" int PM_SHARED_PROBE_FUNCTION(
@@ -32,18 +40,16 @@ extern "C" int PM_SHARED_PROBE_FUNCTION(
     halide_buffer_t *);
 
 int main() {
-  constexpr int source_width = PM_SHARED_PROBE_TILE_WIDTH + 4;
-  constexpr int source_height = PM_SHARED_PROBE_TILE_HEIGHT + 4;
+  constexpr int source_width = 68;
+  constexpr int source_height = 68;
   auto source = Buffer<float>::make_interleaved(source_width, source_height, 4);
   auto detail_guide = Buffer<float>::make_interleaved(4, 4, 2);
-  auto face_mask = Buffer<uint8_t>::make_interleaved(4, 4, 4);
+  auto face_mask = Buffer<uint8_t>::make_interleaved(64, 64, 4);
   auto inpaint_atlas = Buffer<uint8_t>::make_interleaved(1, 1, 4);
   Buffer<uint8_t> inpaint_lookup(1, 1);
   Buffer<uint32_t> inpaint_metadata(8, 16);
-  auto warp = Buffer<float>::make_interleaved(PM_SHARED_PROBE_TILE_WIDTH,
-                                              PM_SHARED_PROBE_TILE_HEIGHT, 2);
-  auto local_controls = Buffer<float>::make_interleaved(
-      PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT, 13);
+  auto warp = Buffer<float>::make_interleaved(64, 64, 2);
+  auto local_controls = Buffer<float>::make_interleaved(64, 64, 13);
   auto local_masks = Buffer<uint8_t>::make_interleaved(4, 4, 68);
   auto custom_masks = Buffer<uint8_t>::make_interleaved(4, 4, 8);
   Buffer<float> local_curve(110 * 256 * 4);
@@ -51,6 +57,9 @@ int main() {
   Buffer<float> curves(8);
   Buffer<float> color_editor(48);
   Buffer<float> params(1792);
+  params.fill(0);
+  params(154) = 100.0f;
+  params(1742) = 80.0f;
   Buffer<uint32_t> frame(PM_SHARED_PROBE_TILE_WIDTH,
                          PM_SHARED_PROBE_TILE_HEIGHT);
 
@@ -62,10 +71,12 @@ int main() {
       custom_masks.raw_buffer(), local_curve.raw_buffer(),
       local_hsl.raw_buffer(), 0, curves.raw_buffer(), 2,
       color_editor.raw_buffer(), 0, params.raw_buffer(), source_width,
-      source_height, PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT, 0,
-      0, frame.raw_buffer());
+      source_height, 64, 64, 0, 0, frame.raw_buffer());
   std::printf("shared_mem_bytes=%d\n", observed_shared_memory_bytes);
-  return result == kSharedProbeSentinel && observed_shared_memory_bytes >= 0
+  std::printf("max_block_threads=%d\n", observed_max_block_threads);
+  std::printf("launch_count=%d\n", observed_launch_count);
+  return result == 0 && observed_launch_count > 0 &&
+                 observed_shared_memory_bytes >= 0
              ? 0
              : 1;
 }

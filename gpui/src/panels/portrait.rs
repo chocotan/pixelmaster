@@ -33,7 +33,7 @@ impl PortraitPanel {
         let fields = [
             ParamField::SkinSmooth,
             ParamField::Blemish,
-            ParamField::KeepTexture,
+            ParamField::NeutralGrayStereoscopic,
             ParamField::Deoil,
             ParamField::SkinTexture,
             ParamField::SkinGlow,

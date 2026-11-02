@@ -8,6 +8,8 @@ use std::path::PathBuf;
 const PORTRAIT_GRAPH: &str =
     include_str!("../../pm-halide-worker/halide/generator/graph/portrait.h");
 const TONE_GENERATOR: &str = include_str!("../../pm-halide-worker/halide/generator/tone_color.cpp");
+const PIXCAKE_GRAPH: &str =
+    include_str!("../../pm-halide-worker/halide/generator/graph/portraiture_cpu.h");
 const SOURCE_BRIDGE: &str = include_str!("../../pm-halide-worker/halide/runtime/source_bridge.cpp");
 const HALIDE_PARAMS: &str = include_str!("../src/halide_params.rs");
 
@@ -17,6 +19,7 @@ fn supported_beauty_controls_pack_into_their_current_parameter_slots() {
         skin_smooth: 91.0,
         blemish: 82.0,
         keep_texture: 73.0,
+        neutral_gray_stereoscopic: 32.0,
         deoil: 64.0,
         skin_texture: -55.0,
         skin_glow: 46.0,
@@ -48,6 +51,7 @@ fn supported_beauty_controls_pack_into_their_current_parameter_slots() {
         assert_eq!(block.get(index), value);
     }
     assert_eq!(block.get(indices::KEEP_TEXTURE), 73.0);
+    assert_eq!(block.get(indices::NEUTRAL_GRAY_STEREOSCOPIC), 32.0);
     assert!(!HALIDE_PARAMS.contains("params.active_face"));
     assert_eq!(block.get(indices::BODY_SKIN_UNIFORM),0.0);
 }
@@ -59,6 +63,7 @@ fn neutral_portrait_contract_has_zero_supported_strengths() {
         .render_parameters();
     block.validate().unwrap();
     assert_eq!(block.get(indices::SKIN_SMOOTH), 0.0);
+    assert_eq!(block.get(indices::NEUTRAL_GRAY_STEREOSCOPIC), 0.0);
     assert_eq!(block.get(indices::BLEMISH), 0.0);
     assert_eq!(block.get(indices::SKIN_GLOW), 0.0);
 }
@@ -105,8 +110,17 @@ fn blemish_graph_is_selective_mask_confined_and_fused() {
     assert!(TONE_GENERATOR.contains("blemish_difference(x, y), 0.0f"));
     assert!(TONE_GENERATOR.contains("portrait::adjusted_channel"));
     assert!(TONE_GENERATOR.contains("p(kSkinSmooth)"));
+    assert!(TONE_GENERATOR.contains("p(kNeutralGrayStereoscopic) * 0.8f"));
+    assert!(TONE_GENERATOR.contains("portraiture_cpu::process"));
+    assert!(!TONE_GENERATOR.contains("blemish_band_delta"));
+    assert!(PIXCAKE_GRAPH.contains("kGetInitY"));
+    assert!(PIXCAKE_GRAPH.contains("kChromaY[16]"));
+    assert!(PIXCAKE_GRAPH.contains("upsample_luma_strength"));
+    assert!(PIXCAKE_GRAPH.contains("kMaximumSourceHalo = 191"));
     assert!(TONE_GENERATOR.contains("p(kSkinGlow)"));
     assert!(TONE_GENERATOR.contains("strength(kSkinWhiten)"));
+    assert!(SOURCE_BRIDGE.contains("use_pixcake"));
+    assert!(SOURCE_BRIDGE.contains("pm_u5_render_pixcake_preview"));
     assert!(SOURCE_BRIDGE.contains("cached_face_mask"));
     assert!(SOURCE_BRIDGE.contains("face_mask->raw_buffer()"));
     assert!(SOURCE_BRIDGE.contains("channels == 4"));
@@ -210,7 +224,7 @@ fn blemish_blends_cached_patch_without_touching_patch_exterior() {
 
 fn smoothing_source() -> DecodedImage {
     let width = 64u32;
-    let height = 48u32;
+    let height = 64u32;
     let mut pixels = Vec::with_capacity((width * height * 8) as usize);
     for y in 0..height {
         for x in 0..width {
@@ -242,7 +256,7 @@ fn smoothing_source() -> DecodedImage {
 }
 
 fn load_full_skin_mask(engine: &ProductHalideEngine) {
-    let mut mask = vec![0u8; 64 * 48 * 4];
+    let mut mask = vec![0u8; 64 * 64 * 4];
     for y in 8..40 {
         for x in 8..56 {
             let offset = (y * 64 + x) * 4;
@@ -250,7 +264,7 @@ fn load_full_skin_mask(engine: &ProductHalideEngine) {
             mask[offset + 3] = 255;
         }
     }
-    engine.set_face_mask_rgba(64, 48, &mask).unwrap();
+    engine.set_face_mask_rgba(64, 64, &mask).unwrap();
 }
 
 #[test]
@@ -260,11 +274,11 @@ fn neutral_gray_reduces_low_frequency_unevenness_and_preserves_background() {
     engine.load_source(&smoothing_source()).unwrap();
     load_full_skin_mask(&engine);
     let neutral = engine
-        .render_rgba(64, 48, &AdjustParams::default())
+        .render_rgba(64, 64, &AdjustParams::default())
         .unwrap();
     let mut adjusted = AdjustParams::default();
     adjusted.skin_smooth = 100.0;
-    let corrected = engine.render_rgba(64, 48, &adjusted).unwrap();
+    let corrected = engine.render_rgba(64, 64, &adjusted).unwrap();
 
     let boundary_gap = |frame: &pm_engine::Frame| -> u32 {
         (20..29)
@@ -296,17 +310,41 @@ fn neutral_gray_reduces_low_frequency_unevenness_and_preserves_background() {
 }
 
 #[test]
+fn pixcake_stereoscopic_control_changes_only_skin_pixels() {
+    let Some(worker) = worker_path() else { return };
+    let engine = ProductHalideEngine::spawn(&worker).unwrap();
+    engine.load_source(&smoothing_source()).unwrap();
+    load_full_skin_mask(&engine);
+    let neutral = engine
+        .render_rgba(64, 64, &AdjustParams::default())
+        .unwrap();
+    let outside = (4 * 64 + 4) * 4;
+    for stereoscopic in [35.0, 70.0] {
+        let adjusted = AdjustParams {
+            neutral_gray_stereoscopic: stereoscopic,
+            ..AdjustParams::default()
+        };
+        let corrected = engine.render_rgba(64, 64, &adjusted).unwrap();
+        assert_ne!(corrected.rgba, neutral.rgba, "stereoscopic={stereoscopic}");
+        assert_eq!(
+            &corrected.rgba[outside..outside + 3],
+            &neutral.rgba[outside..outside + 3]
+        );
+    }
+}
+
+#[test]
 fn watery_smoothing_reduces_texture_variation_and_preserves_background() {
     let Some(worker) = worker_path() else { return };
     let engine = ProductHalideEngine::spawn(&worker).unwrap();
     engine.load_source(&smoothing_source()).unwrap();
     load_full_skin_mask(&engine);
     let neutral = engine
-        .render_rgba(64, 48, &AdjustParams::default())
+        .render_rgba(64, 64, &AdjustParams::default())
         .unwrap();
     let mut adjusted = AdjustParams::default();
     adjusted.skin_glow = 100.0;
-    let corrected = engine.render_rgba(64, 48, &adjusted).unwrap();
+    let corrected = engine.render_rgba(64, 64, &adjusted).unwrap();
 
     let variation = |frame: &pm_engine::Frame| -> u32 {
         (12..36)
@@ -323,5 +361,43 @@ fn watery_smoothing_reduces_texture_variation_and_preserves_background() {
     assert_eq!(
         &corrected.rgba[outside..outside + 3],
         &neutral.rgba[outside..outside + 3]
+    );
+}
+
+#[test]
+fn pixcake_preview_export_and_tiling_are_pixel_identical() {
+    let Some(worker) = worker_path() else { return };
+    let engine = ProductHalideEngine::spawn(&worker).unwrap();
+    engine.load_source(&smoothing_source()).unwrap();
+    load_full_skin_mask(&engine);
+    let adjusted = AdjustParams {
+        skin_smooth: 85.0,
+        neutral_gray_stereoscopic: 70.0,
+        ..AdjustParams::default()
+    };
+    let preview = engine
+        .render_region_rgba(0, 0, 64, 64, &adjusted)
+        .expect("native full-canvas preview");
+    let export = engine.export_rgba(&adjusted).expect("single-tile export");
+    let tiled = engine
+        .export_rgba_with_tile_edge(&adjusted, 16)
+        .expect("small-tile export");
+    assert_eq!(preview.rgba, export.rgba, "preview/export");
+    let differences = export
+        .rgba
+        .iter()
+        .zip(&tiled.rgba)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b)
+        .map(|(index, (a, b))| (index, a.abs_diff(*b)))
+        .collect::<Vec<_>>();
+    let plan = engine.export_tile_plan(16).unwrap();
+    assert!(
+        differences.is_empty(),
+        "tiles={} first={:?} max_delta={} differing_bytes={}",
+        plan.tile_count,
+        differences.first(),
+        differences.iter().map(|entry| entry.1).max().unwrap_or(0),
+        differences.len(),
     );
 }

@@ -329,6 +329,7 @@ impl HalideParameterSnapshot {
             (index::SKIN_SMOOTH, params.skin_smooth),
             (index::BLEMISH, params.blemish),
             (index::KEEP_TEXTURE, params.keep_texture),
+            (index::NEUTRAL_GRAY_STEREOSCOPIC, params.neutral_gray_stereoscopic),
             (index::DEOIL, params.deoil),
             (index::SKIN_TEXTURE, params.skin_texture),
             (index::SKIN_GLOW, params.skin_glow),
@@ -496,6 +497,7 @@ mod tests {
     fn packs_every_cosmetic_without_overlapping_local_records() {
         let params = AdjustParams {
             keep_texture: 11.0,
+            neutral_gray_stereoscopic: 23.0,
             deoil: 12.0,
             skin_texture: 13.0,
             skin_whiten: 14.0,
@@ -514,6 +516,7 @@ mod tests {
             .render_parameters();
         for (slot, value) in [
             (indices::KEEP_TEXTURE, 11.0),
+            (indices::NEUTRAL_GRAY_STEREOSCOPIC, 23.0),
             (indices::DEOIL, 12.0),
             // skin_smooth is 0 here, so skin_texture passes through unchanged.
             (indices::SKIN_TEXTURE, 13.0),

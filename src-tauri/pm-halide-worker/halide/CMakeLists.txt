@@ -132,6 +132,25 @@ add_halide_library(pm_u5_render_hdr
   USE_RUNTIME pm_runtime TARGETS ${PM_HALIDE_TARGET}
   PARAMS export_schedule=true float_variant=true
   HEADER PM_U5_HDR_HEADER C_SOURCE PM_U5_HDR_C_SOURCE DEVICE_CODE PM_U5_HDR_DEVICE_CODE)
+add_halide_library(pm_u5_render_pixcake_preview
+  FROM pm_generators GENERATOR pm_u5_render FUNCTION_NAME pm_u5_render_pixcake_preview
+  USE_RUNTIME pm_runtime TARGETS ${PM_HALIDE_TARGET}
+  PARAMS export_schedule=false enable_portraiture=true
+  HEADER PM_U5_PIXCAKE_PREVIEW_HEADER C_SOURCE PM_U5_PIXCAKE_PREVIEW_C_SOURCE
+  DEVICE_CODE PM_U5_PIXCAKE_PREVIEW_DEVICE_CODE)
+add_halide_library(pm_u5_render_pixcake_export
+  FROM pm_generators GENERATOR pm_u5_render FUNCTION_NAME pm_u5_render_pixcake_export
+  USE_RUNTIME pm_runtime TARGETS ${PM_HALIDE_TARGET}
+  PARAMS export_schedule=true enable_portraiture=true
+  HEADER PM_U5_PIXCAKE_EXPORT_HEADER C_SOURCE PM_U5_PIXCAKE_EXPORT_C_SOURCE
+  DEVICE_CODE PM_U5_PIXCAKE_EXPORT_DEVICE_CODE)
+add_halide_library(pm_u5_render_pixcake_hdr
+  FROM pm_generators GENERATOR pm_u5_render FUNCTION_NAME pm_u5_render_pixcake_hdr
+  USE_RUNTIME pm_runtime TARGETS ${PM_HALIDE_TARGET}
+  PARAMS export_schedule=true float_variant=true enable_portraiture=true
+  HEADER PM_U5_PIXCAKE_HDR_HEADER C_SOURCE PM_U5_PIXCAKE_HDR_C_SOURCE
+  DEVICE_CODE PM_U5_PIXCAKE_HDR_DEVICE_CODE)
+
 target_link_libraries(pm_candidate_bridge PRIVATE pm_u1_candidate)
 target_compile_options(pm_candidate_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -145,7 +164,8 @@ target_link_libraries(pm_source_bridge PRIVATE
   pm_u3_source_preview
   pm_u3_source_preview_affine pm_u4_warp_build pm_u4_byte_sidecar_cache
   pm_u4_float_sidecar_cache pm_u4_mask_cache pm_u4_render_geometry
-  pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr)
+  pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr
+  pm_u5_render_pixcake_preview pm_u5_render_pixcake_export pm_u5_render_pixcake_hdr)
 target_compile_options(pm_source_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pm_ai_bridge STATIC runtime/ai_bridge.cpp)
@@ -177,6 +197,10 @@ add_executable(pm_lightcraft_color_contract tests/lightcraft_color_contract.cpp)
 target_link_libraries(pm_lightcraft_color_contract PRIVATE Halide::Halide)
 target_compile_options(pm_lightcraft_color_contract PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME pm_lightcraft_color_contract COMMAND pm_lightcraft_color_contract)
+add_executable(pm_portraiture_cpu_contract tests/portraiture_cpu_contract.cpp)
+target_link_libraries(pm_portraiture_cpu_contract PRIVATE Halide::Halide)
+target_compile_options(pm_portraiture_cpu_contract PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pm_portraiture_cpu_contract COMMAND pm_portraiture_cpu_contract)
 
 add_custom_target(pm_u1_artifacts ALL
   DEPENDS pm_custom_mask_raster pm_custom_mask_overlay pm_custom_mask_contract
@@ -193,10 +217,13 @@ add_custom_target(pm_u1_artifacts ALL
           pm_u4_warp_build pm_u4_byte_sidecar_cache pm_u4_float_sidecar_cache
           pm_u4_mask_cache pm_u4_render_geometry
           pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr pm_u3_generator_contract
-          pm_lightcraft_color_contract
+          pm_lightcraft_color_contract pm_portraiture_cpu_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE}
           ${PM_U5_PREVIEW_HEADER} ${PM_U5_PREVIEW_C_SOURCE}
           ${PM_U5_PREVIEW_DEVICE_CODE}
           ${PM_U5_EXPORT_HEADER} ${PM_U5_EXPORT_C_SOURCE}
           ${PM_U5_EXPORT_DEVICE_CODE}
-          ${PM_U5_HDR_HEADER} ${PM_U5_HDR_C_SOURCE} ${PM_U5_HDR_DEVICE_CODE})
+          ${PM_U5_HDR_HEADER} ${PM_U5_HDR_C_SOURCE} ${PM_U5_HDR_DEVICE_CODE}
+          ${PM_U5_PIXCAKE_PREVIEW_DEVICE_CODE}
+          ${PM_U5_PIXCAKE_EXPORT_DEVICE_CODE}
+          ${PM_U5_PIXCAKE_HDR_DEVICE_CODE})

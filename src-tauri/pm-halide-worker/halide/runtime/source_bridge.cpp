@@ -19,6 +19,9 @@
 #include "pm_u5_render_export.h"
 #include "pm_u5_render_hdr.h"
 #include "pm_u5_render_preview.h"
+#include "pm_u5_render_pixcake_export.h"
+#include "pm_u5_render_pixcake_hdr.h"
+#include "pm_u5_render_pixcake_preview.h"
 #include "pm_u6_detail_guide.h"
 #include "pm_u6_inpaint_lookup.h"
 #include "pm_u8_source_rgb_statistics.h"
@@ -965,7 +968,7 @@ extern "C" int pm_u4_source_cache_render_region(
   const uint64_t expected = static_cast<uint64_t>(width) * height * 4;
   if (cache == nullptr || rgba8 == nullptr || width == 0 || height == 0 ||
       expected != byte_len || width > 4096 || height > 8192 ||
-      static_cast<uint64_t>(width) * height > 25165824 || halo > 32 ||
+      static_cast<uint64_t>(width) * height > 25165824 || halo > 192 ||
       canvas_width == 0 || canvas_height == 0 ||
       static_cast<uint64_t>(origin_x) + width > canvas_width ||
       static_cast<uint64_t>(origin_y) + height > canvas_height) {
@@ -1014,7 +1017,7 @@ extern "C" int pm_u5_source_cache_render_region(
       parameter_count != 1792 ||
       (purpose != 0 && purpose != 1) || (hdr && (purpose!=1 || width>1024 || height>1024 || parameters[1733]!=1.0f)) || rgba8 == nullptr || width == 0 ||
       height == 0 || expected != byte_len || width > 4096 || height > 8192 ||
-      static_cast<uint64_t>(width) * height > 25165824 || halo > 32 ||
+      static_cast<uint64_t>(width) * height > 25165824 || halo > 192 ||
       canvas_width == 0 || canvas_height == 0 ||
       static_cast<uint64_t>(origin_x) + width > canvas_width ||
       static_cast<uint64_t>(origin_y) + height > canvas_height) {
@@ -1170,8 +1173,14 @@ extern "C" int pm_u5_source_cache_render_region(
     Buffer<> frame=hdr ? Buffer<>(Buffer<float>::make_interleaved(int(width),int(height),4))
         : Buffer<>(Buffer<uint32_t>(reinterpret_cast<uint32_t *>(rgba8),int(width),int(height)));
     if (hdr && std::getenv("PM_HALIDE_WORKER_LOG")) std::fprintf(stderr,"[pm-worker] HDR dispatch %ux%u bytes=%zu\n",width,height,byte_len);
+    const bool use_pixcake = canvas_width > 49 && canvas_height > 49 &&
+        (std::abs(parameters[154]) > 0.00001f ||
+         std::abs(parameters[1742]) > 0.00001f);
+    auto render_preview = use_pixcake ? pm_u5_render_pixcake_preview : pm_u5_render_preview;
+    auto render_export = use_pixcake ? pm_u5_render_pixcake_export : pm_u5_render_export;
+    auto render_hdr = use_pixcake ? pm_u5_render_pixcake_hdr : pm_u5_render_hdr;
     int status = purpose == 0
-        ? pm_u5_render_preview(level->raw_buffer(),render_guide->raw_buffer(),
+        ? render_preview(level->raw_buffer(),render_guide->raw_buffer(),
               face_mask->raw_buffer(), inpaint_atlas->raw_buffer(), inpaint_lookup->raw_buffer(),
               inpaint_metadata->raw_buffer(), cache->warp.raw_buffer(), local_controls->raw_buffer(),
               local_masks->raw_buffer(), custom_masks->raw_buffer(), local_curve_buffer->raw_buffer(),
@@ -1181,7 +1190,7 @@ extern "C" int pm_u5_source_cache_render_region(
               cache->linear.width(), cache->linear.height(), static_cast<int32_t>(canvas_width),
               static_cast<int32_t>(canvas_height), static_cast<int32_t>(origin_x),
               static_cast<int32_t>(origin_y), frame.raw_buffer())
-        : (hdr?pm_u5_render_hdr:pm_u5_render_export)(level->raw_buffer(),render_guide->raw_buffer(),
+        : (hdr?render_hdr:render_export)(level->raw_buffer(),render_guide->raw_buffer(),
               face_mask->raw_buffer(), inpaint_atlas->raw_buffer(), inpaint_lookup->raw_buffer(),
               inpaint_metadata->raw_buffer(), cache->warp.raw_buffer(), local_controls->raw_buffer(),
               local_masks->raw_buffer(), custom_masks->raw_buffer(), local_curve_buffer->raw_buffer(),

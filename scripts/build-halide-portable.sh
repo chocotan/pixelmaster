@@ -67,6 +67,7 @@ objects=(
   pm_u3_lama_restore_compose.o pm_u3_semantic_mask.o pm_u4_warp_build.o
   pm_u4_byte_sidecar_cache.o pm_u4_float_sidecar_cache.o pm_u4_mask_cache.o
   pm_u4_render_geometry.o pm_u5_render_preview.o pm_u5_render_export.o pm_u5_render_hdr.o
+  pm_u5_render_pixcake_preview.o pm_u5_render_pixcake_export.o pm_u5_render_pixcake_hdr.o
 )
 for object in "${objects[@]}"; do
   [[ -f "$build_dir/$object" ]] || { printf 'missing AOT object: %s\n' "$object" >&2; exit 3; }

@@ -1,5 +1,5 @@
 schema_version = 1
-contract_revision = "pm-halide-u5-resource-v6-lightcraft"
+contract_revision = "pm-halide-u5-resource-v8-pixcake-portraiture"
 
 [generator_build]
 max_generator_rss_bytes = 3221225472
@@ -14,15 +14,20 @@ max_pixels = 25165824
 extents = [[512, 768], [4096, 2731], [4096, 6144], [2048, 8192]]
 
 [kernel]
-max_device_buffers = 16
+max_device_buffers = 24
 parameter_branches = 64
 render_parameter_floats = 1792
 tone_parameter_floats = 1792
 samples_per_output = 96
-max_halo_pixels = 32
+# Five-level directional/mask/upsample chain: worst-case 191 source pixels.
+max_halo_pixels = 192
+warp_halo_pixels = 32
 max_shared_memory_bytes = 32768
+max_block_threads = 1024
 local_adjustment_preview_shared_bytes = 0
 local_adjustment_export_shared_bytes = 0
+portraiture_preview_shared_bytes = 0
+portraiture_export_shared_bytes = 0
 expected_local_depot_bytes = 3480
 max_local_depot_bytes = 12288
 max_ptx_bytes = 8388608

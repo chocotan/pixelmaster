@@ -279,7 +279,8 @@ pub struct AdjustParams {
     pub skin_smooth: f32,  // 0..100 磨皮（频分，脸区蒙版）
     pub active_face: f32,  // -1 = all faces, else face index
     pub blemish: f32,      // 0..100 祛斑祛痘（负向高频抑制）
-    pub keep_texture: f32, // 0..100 质感保留（暗部保护）
+    pub keep_texture: f32, // 0..100 旧工程质感保留参数
+    pub neutral_gray_stereoscopic: f32, // 0..100 PixCake 中性灰立体
     pub deoil: f32,        // 0..100 祛油光（正向高频+高光收敛）
     pub skin_texture: f32, // -100..100 纹理度（高频增益）
     pub skin_glow: f32,    // 0..100 光泽度
@@ -410,6 +411,7 @@ impl Default for AdjustParams {
             active_face: -1.0,
             blemish: 0.0,
             keep_texture: 50.0,
+            neutral_gray_stereoscopic: 0.0,
             deoil: 0.0,
             skin_texture: 0.0,
             skin_glow: 0.0,

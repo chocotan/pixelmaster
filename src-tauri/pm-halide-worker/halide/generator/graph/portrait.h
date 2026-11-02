@@ -117,20 +117,15 @@ inline Halide::Expr watery_glow(Halide::Expr luma, Halide::Expr coverage,
 
 inline Halide::Expr adjusted_channel(
     Halide::Expr processed, Halide::Expr source, Halide::Expr source_reference,
-    Halide::Expr source_luma, Halide::Expr ring_base_luma,
-    Halide::Expr neighborhood_difference, Halide::Expr coverage,
-    Halide::Expr isolated_difference, Halide::Expr blemish_amount,
-    Halide::Expr smooth_amount, Halide::Expr keep_texture_amount,
-    Halide::Expr watery_amount) {
+    Halide::Expr source_luma, Halide::Expr neighborhood_difference,
+    Halide::Expr coverage, Halide::Expr isolated_difference,
+    Halide::Expr blemish_amount, Halide::Expr watery_amount) {
   Halide::Expr repaired =
       processed + (source_reference - source) *
                       blemish_mix(isolated_difference, coverage, blemish_amount);
-  Halide::Expr neutral =
-      repaired + blemish_band_delta(source_luma, ring_base_luma, coverage,
-                                    smooth_amount, keep_texture_amount);
   Halide::Expr hydrated =
-      neutral + (source_reference - source) *
-                    watery_mix(neighborhood_difference, coverage, watery_amount) +
+      repaired + (source_reference - source) *
+                     watery_mix(neighborhood_difference, coverage, watery_amount) +
       watery_glow(source_luma, coverage, watery_amount);
   return finite_or_zero(Halide::max(hydrated, 0.0f));
 }

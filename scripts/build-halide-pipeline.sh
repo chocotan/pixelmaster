@@ -76,6 +76,17 @@ verify_source() {
   verify_hash "$repo_root/$relative" "$(manifest_value "$key")"
 }
 
+max_ptx_device_buffers() {
+  python3 - "$1" <<'PY'
+import re
+import sys
+text = open(sys.argv[1], errors="ignore").read()
+counts = [match.group(1).count(".param .u64 .ptr")
+          for match in re.finditer(r"\.entry\s+[^\s(]+\s*\((.*?)\)", text, re.S)]
+print(max(counts, default=0))
+PY
+}
+
 validate_shared_memory_usage() {
   local actual="$1"
   local expected="$2"
@@ -121,8 +132,18 @@ probe_generated_shared_memory() {
   printf '%s\n' "$output" >"$probe_dir/report.txt"
   actual="$(awk -F= '$1 ~ /shared_mem_bytes$/ {print $2; exit}' \
     "$probe_dir/report.txt")"
-  [[ "$actual" =~ ^[0-9]+$ ]] || {
-    echo "failed to parse generated U5 $mode shared-memory probe" >&2
+  max_block_threads_actual="$(awk -F= '$1 == "max_block_threads" {print $2; exit}' \
+    "$probe_dir/report.txt")"
+  launch_count="$(awk -F= '$1 == "launch_count" {print $2; exit}' \
+    "$probe_dir/report.txt")"
+  [[ "$actual" =~ ^[0-9]+$ && "$max_block_threads_actual" =~ ^[0-9]+$ &&
+     "$launch_count" =~ ^[0-9]+$ ]] || {
+    echo "failed to parse generated U5 $mode launch-resource probe" >&2
+    return 1
+  }
+  (( launch_count >= 1 && max_block_threads_actual >= 1 &&
+     max_block_threads_actual <= max_block_threads )) || {
+    echo "generated U5 $mode exceeds the CUDA block-thread budget: actual=$max_block_threads_actual maximum=$max_block_threads launches=$launch_count" >&2
     return 1
   }
   printf '%s\n' "$actual"
@@ -178,6 +199,8 @@ verify_source "src-tauri/pm-halide-worker/halide/generator/tone_color.cpp" tone_
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/common.h" graph_common_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/detail.h" graph_detail_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/portrait.h" graph_portrait_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/portraiture_cpu.h" graph_portraiture_cpu_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/portraiture_cpu_contract.cpp" portraiture_cpu_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/composition.h" graph_composition_sha256
 verify_source "src-tauri/pm-halide-worker/halide/upstream-sources.toml" upstream_sources_sha256
 verify_source "scripts/verify-halide-upstream-sources.py" upstream_verifier_sha256
@@ -225,11 +248,13 @@ render_parameter_floats="$(budget_value render_parameter_floats)"
 tone_parameter_floats="$(budget_value tone_parameter_floats)"
 samples_per_output="$(budget_value samples_per_output)"
 max_halo_pixels="$(budget_value max_halo_pixels)"
+warp_halo_pixels="$(budget_value warp_halo_pixels)"
 guide_width="$(budget_value max_guide_width)"
 guide_height="$(budget_value max_guide_height)"
 guide_channels="$(budget_value guide_channels)"
 guide_support_radius="$(budget_value guide_support_radius)"
 max_shared_memory="$(budget_value max_shared_memory_bytes)"
+max_block_threads="$(budget_value max_block_threads)"
 expected_local_depot_bytes="$(budget_value expected_local_depot_bytes)"
 max_local_depot_bytes="$(budget_value max_local_depot_bytes)"
 detail_shared_radius="$(awk -F'[{}, ]+' \
@@ -490,6 +515,9 @@ aot_object_identities=(
   "pm_u5_render_preview.o:tone_color_preview_object_sha256"
   "pm_u5_render_export.o:tone_color_export_object_sha256"
   "pm_u5_render_hdr.o:tone_color_hdr_object_sha256"
+  "pm_u5_render_pixcake_preview.o:tone_color_pixcake_preview_object_sha256"
+  "pm_u5_render_pixcake_export.o:tone_color_pixcake_export_object_sha256"
+  "pm_u5_render_pixcake_hdr.o:tone_color_pixcake_hdr_object_sha256"
 )
 
 for artifact in \
@@ -512,6 +540,12 @@ for artifact in \
   "$build_dir/pm_u5_render_hdr.h" \
   "$build_dir/pm_u5_render_hdr.halide_generated.cpp" \
   "$build_dir/pm_u5_render_hdr.device_code" \
+  "$build_dir/pm_u5_render_pixcake_preview.h" \
+  "$build_dir/pm_u5_render_pixcake_preview.device_code" \
+  "$build_dir/pm_u5_render_pixcake_export.h" \
+  "$build_dir/pm_u5_render_pixcake_export.device_code" \
+  "$build_dir/pm_u5_render_pixcake_hdr.h" \
+  "$build_dir/pm_u5_render_pixcake_hdr.device_code" \
   "$build_dir/pm_u3_generator_contract"; do
   [[ -f "$artifact" ]] || { echo "missing generated AOT artifact: $artifact" >&2; exit 4; }
 done
@@ -614,7 +648,7 @@ for mode in preview export; do
     exit 4
   }
   u5_header_buffers="$(grep -o 'struct halide_buffer_t \*' "$u5_header" | wc -l)"
-  u5_ptx_buffers="$(grep -a -c '\.param \.u64 \.ptr' "$u5_device_code")"
+  u5_ptx_buffers="$(max_ptx_device_buffers "$u5_device_code")"
   # Curve and color-editor buffers remain legacy protocol ABI inputs after
   # their product effects were removed. Halide keeps them in the host header
   # but legitimately dead-code-eliminates them from the device kernel.
@@ -692,6 +726,72 @@ for mode in preview export; do
   (( u5_ptx_buffers > u5_max_device_buffer_arguments )) && \
     u5_max_device_buffer_arguments="$u5_ptx_buffers"
 done
+pixcake_launch_call_sites=0
+for mode in pixcake_preview pixcake_export pixcake_hdr; do
+  u5_object="$build_dir/pm_u5_render_${mode}.o"
+  u5_header="$build_dir/pm_u5_render_${mode}.h"
+  u5_device_code="$build_dir/pm_u5_render_${mode}.device_code"
+  u5_launch_calls="$(objdump -dr "$u5_object" | grep -c 'halide_cuda_run')"
+  (( u5_launch_calls >= 1 )) || {
+    echo "missing U5 $mode launch call sites" >&2
+    exit 4
+  }
+  pixcake_launch_call_sites=$((pixcake_launch_call_sites + u5_launch_calls))
+  u5_entries="$(grep -a -c '\.entry' "$u5_device_code")"
+  [[ "$u5_entries" == "$u5_launch_calls" ]] || {
+    echo "U5 $mode entry/launch mismatch: entries=$u5_entries launches=$u5_launch_calls" >&2
+    exit 4
+  }
+  u5_header_buffers="$(grep -o 'struct halide_buffer_t \*' "$u5_header" | wc -l)"
+  u5_ptx_buffers="$(max_ptx_device_buffers "$u5_device_code")"
+  # Root/global pyramid stages add intermediate device buffers to individual
+  # kernels; the host ABI count is not an upper bound for those kernels.
+  (( u5_header_buffers <= max_device_buffers &&
+     u5_ptx_buffers <= max_device_buffers )) || {
+    echo "U5 $mode per-kernel device buffers exceed resource budget" >&2
+    exit 4
+  }
+  u5_ptx_size="$(wc -c <"$u5_device_code")"
+  (( u5_ptx_size <= max_ptx )) || {
+    echo "U5 $mode PTX exceeds resource budget" >&2
+    exit 4
+  }
+  local_depot_bytes="$(
+    grep -ao '__local_depot[0-9]*\[[0-9]*\]' "$u5_device_code" |
+      sed -n 's/.*\[\([0-9][0-9]*\)\]/\1/p' | head -n1
+  )"
+  local_depot_bytes="${local_depot_bytes:-0}"
+  [[ "$local_depot_bytes" =~ ^[0-9]+$ ]] || {
+    echo "invalid U5 $mode local depot report" >&2
+    exit 4
+  }
+  (( local_depot_bytes <= max_local_depot_bytes )) || {
+    echo "U5 $mode local depot exceeds resource budget" >&2
+    exit 4
+  }
+  if [[ "$mode" != pixcake_hdr ]]; then
+    schedule_mode="${mode#pixcake_}"
+    schedule_header="$source_dir/schedule/$schedule_mode.h"
+    tile_width="$(awk '$1 == "constexpr" && $2 == "int" && $3 ~ /TileWidth$/ {gsub(/;/, "", $5); print $5; exit}' "$schedule_header")"
+    tile_height="$(awk '$1 == "constexpr" && $2 == "int" && $3 ~ /TileHeight$/ {gsub(/;/, "", $5); print $5; exit}' "$schedule_header")"
+    expected_shared_memory_bytes="$(
+      budget_value "portraiture_${schedule_mode}_shared_bytes"
+    )"
+    actual_shared_memory_bytes="$(
+      probe_generated_shared_memory "$mode" "$tile_width" "$tile_height"
+    )"
+    if ! validate_shared_memory_usage "$actual_shared_memory_bytes" \
+      "$expected_shared_memory_bytes" "$max_shared_memory"; then
+      echo "generated U5 $mode shared memory exceeds its contract: actual=$actual_shared_memory_bytes expected=$expected_shared_memory_bytes maximum=$max_shared_memory" >&2
+      exit 4
+    fi
+    (( actual_shared_memory_bytes > u5_max_shared_memory_bytes )) && \
+      u5_max_shared_memory_bytes="$actual_shared_memory_bytes"
+  fi
+  (( u5_ptx_size > u5_max_ptx_bytes )) && u5_max_ptx_bytes="$u5_ptx_size"
+  (( u5_ptx_buffers > u5_max_device_buffer_arguments )) && \
+    u5_max_device_buffer_arguments="$u5_ptx_buffers"
+done
 [[ "$tone_color_launch_call_sites" == "2" ]] || {
   echo "expected exactly two U5 schedule variants" >&2
   exit 4
@@ -724,7 +824,7 @@ for declaration in \
   "constexpr int kParameterBranches = $parameter_branches;" \
   'constexpr int kSampleSpacing = 7;' \
   'constexpr int kWarpRadius = 4;' \
-  "constexpr int kMaximumHalo = $max_halo_pixels;" \
+  "constexpr int kMaximumHalo = $warp_halo_pixels;" \
   "constexpr int kInpaintAtlasExtent = $inpaint_width;"; do
   grep -Fq "$declaration" "$source_dir/generator/pm_generators.cpp" || {
     echo "generator resource declaration is missing: $declaration" >&2
@@ -742,6 +842,9 @@ device_code_sha="$(sha256sum "$build_dir/pm_u1_candidate.device_code" | awk '{pr
 u5_preview_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_preview.device_code" | awk '{print $1}')
 u5_export_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_export.device_code" | awk '{print $1}')
 u5_hdr_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_hdr.device_code" | awk '{print $1}')
+u5_pixcake_preview_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_pixcake_preview.device_code" | awk '{print $1}')
+u5_pixcake_export_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_pixcake_export.device_code" | awk '{print $1}')
+u5_pixcake_hdr_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_pixcake_hdr.device_code" | awk '{print $1}')
 expected_candidate="$(manifest_value candidate_object_sha256)"
 expected_runtime="$(manifest_value runtime_object_sha256)"
 expected_device="$(manifest_value device_code_sha256)"
@@ -754,7 +857,10 @@ fi
 for u5_device_identity in \
   "tone_color_preview_device_code_sha256:$u5_preview_device_code_sha256" \
   "tone_color_export_device_code_sha256:$u5_export_device_code_sha256" \
-  "tone_color_hdr_device_code_sha256:$u5_hdr_device_code_sha256"; do
+  "tone_color_hdr_device_code_sha256:$u5_hdr_device_code_sha256" \
+  "tone_color_pixcake_preview_device_code_sha256:$u5_pixcake_preview_device_code_sha256" \
+  "tone_color_pixcake_export_device_code_sha256:$u5_pixcake_export_device_code_sha256" \
+  "tone_color_pixcake_hdr_device_code_sha256:$u5_pixcake_hdr_device_code_sha256"; do
   key="${u5_device_identity%%:*}"
   actual="${u5_device_identity#*:}"
   expected="$(manifest_value "$key")"
@@ -794,6 +900,8 @@ tone_color_sha256=$(manifest_value tone_color_sha256)
 graph_common_sha256=$(manifest_value graph_common_sha256)
 graph_detail_sha256=$(manifest_value graph_detail_sha256)
 graph_portrait_sha256=$(manifest_value graph_portrait_sha256)
+graph_portraiture_cpu_sha256=$(manifest_value graph_portraiture_cpu_sha256)
+portraiture_cpu_contract_sha256=$(manifest_value portraiture_cpu_contract_sha256)
 graph_composition_sha256=$(manifest_value graph_composition_sha256)
 remove_cache_sha256=$(manifest_value remove_cache_sha256)
 graph_remove_sha256=$(manifest_value graph_remove_sha256)
@@ -814,7 +922,7 @@ generator_contract_sha256=$(manifest_value generator_contract_sha256)
 resource_budget_sha256=$(manifest_value resource_budget_sha256)
 cmake_sha256=$(manifest_value cmake_sha256)
 upstream_source_tree_verified=$provenance_source_tree_verified
-graph_module_count=4
+graph_module_count=5
 candidate_object_sha256=$candidate_sha
 runtime_object_sha256=$runtime_sha
 device_code_sha256=$device_code_sha
@@ -826,6 +934,7 @@ u5_schedule_variants=2
 u5_parameter_launch_call_sites_per_request=1
 u5_preview_launch_call_sites=1
 u5_export_launch_call_sites=1
+u5_pixcake_launch_call_sites=$pixcake_launch_call_sites
 u5_max_ptx_bytes=$u5_max_ptx_bytes
 u5_preview_shared_memory_bytes=$u5_preview_shared_memory_bytes
 u5_export_shared_memory_bytes=$u5_export_shared_memory_bytes
@@ -838,6 +947,9 @@ u5_max_device_buffer_arguments=$u5_max_device_buffer_arguments
 u5_preview_device_code_sha256=$u5_preview_device_code_sha256
 u5_export_device_code_sha256=$u5_export_device_code_sha256
 u5_hdr_device_code_sha256=$u5_hdr_device_code_sha256
+u5_pixcake_preview_device_code_sha256=$u5_pixcake_preview_device_code_sha256
+u5_pixcake_export_device_code_sha256=$u5_pixcake_export_device_code_sha256
+u5_pixcake_hdr_device_code_sha256=$u5_pixcake_hdr_device_code_sha256
 linked_archive_sha256=$linked_archive_sha256
 max_generator_rss_bytes=$max_generator_rss
 max_generator_seconds=$max_generator_seconds

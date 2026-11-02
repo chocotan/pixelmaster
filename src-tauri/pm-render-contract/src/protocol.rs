@@ -210,6 +210,7 @@ pub mod render_parameter_index {
     pub const HDR_MAX_EV:usize=1734;
     pub const SDR_RENDITION_BASE:usize=1735;
     pub const EXPORT_HDR:usize=1741;
+    pub const NEUTRAL_GRAY_STEREOSCOPIC:usize=1742;
     pub const EXPOSURE: usize = 0;
     pub const CONTRAST: usize = 1;
     pub const HIGHLIGHTS: usize = 2;

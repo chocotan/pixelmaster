@@ -1297,9 +1297,12 @@ impl ProductHalideEngine {
         let parameters = HalideParameterSnapshot::new(params_revision, *params, sidecars)?
             .with_crop_source(source.width, source.height)?;
         let started = std::time::Instant::now();
-        let mapping = self
-            .engine
-            .request_adjusted_export_region(snapshot, region, parameters)?;
+        let mapping = if origin_x == 0 && origin_y == 0 && out_w == canvas_w && out_h == canvas_h {
+            self.engine.request_adjusted_frame(snapshot, extent, parameters)?
+        } else {
+            self.engine
+                .request_adjusted_export_region(snapshot, region, parameters)?
+        };
         let rgba = mapping.as_slice().to_vec();
         Ok(Frame {
             rgba,
