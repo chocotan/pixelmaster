@@ -29,7 +29,7 @@ CPU实际前后图与机器记录：`build/runtime/pixcake-skin-color-after-v35-
 
 v34→v35的14组美白兼容帧中，CPU13组逐字节一致、1组256字节差1；CUDA14组逐字节一致。所有零效果帧严格一致，未发现超过1 byte的差异；新版内部预览/整图/分块/非零origin region全部逐字节一致。271份受保护v34产物和已有Qt进程未变。
 
-CUDA同一RAW的2732×4096实测也通过：两项归零、原蒙版、背景与五官核心逐字节不变；该真实样本红润0时旧美白逐字节一致。原红润100、两项50及双100都有实际色表作用，记录和前后图位于 `build/runtime/pixcake-skin-color-after-v35-cuda/`。正式CUDA的Qt编辑/裁剪/预设/肤色保护/真实批导6/6 CTest通过。独立应用运行状态在最终安装后补充。
+CUDA同一RAW的2732×4096实测也通过：两项归零、原蒙版、背景与五官核心逐字节不变；该真实样本红润0时旧美白逐字节一致。原红润100、两项50及双100都有实际色表作用，记录和前后图位于 `build/runtime/pixcake-skin-color-after-v35-cuda/`。正式CUDA的Qt编辑/裁剪/预设/肤色保护/真实批导6/6 CTest通过。独立应用位于 `build/pixelmaster-qt-release-original-skin-color-v35/pixelmaster-qt/bin/pixelmaster-qt`，发布校验实际启动退出0、JPEG导出和PNG截图、原生库/ORT/worker来源与相对RPATH通过。源码提交 `8ff21375`，只包含已验证原算法/色表及来源记录，不含模型/密钥。实际桌面PID2079939使用v35 CUDA worker `5aef52beb7a00ff79dab8c0a1e345c6474eb1823eef988a93407c9c1186c2020`，已置于前台；独立试看工程设美白50/红润50，原窗口和用户工程保留。deb仍为本机Arch构造、未经Debian系统安装认证。
 
 ## 牙齿和亮眼为什么尚未生产替换
 
