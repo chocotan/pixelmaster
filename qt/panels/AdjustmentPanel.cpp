@@ -1,0 +1,510 @@
+#include "AdjustmentPanel.h"
+
+#include "Theme.h"
+
+#include "CurveWidget.h"
+#include "ResetSlider.h"
+#include "ToolGroup.h"
+
+#include <QColor>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QEvent>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QScrollArea>
+#include <QSignalBlocker>
+#include <QTabBar>
+#include <QToolButton>
+#include <QVBoxLayout>
+
+#include <cmath>
+
+namespace {
+// Field indices are shared with MainWindow::kAdjustmentKeys and
+// CanvasPanel::Field*; visual order below must not change them.
+constexpr int kFieldExposure = 0;
+constexpr int kFieldContrast = 1;
+constexpr int kFieldHighlights = 2;
+constexpr int kFieldShadows = 3;
+constexpr int kFieldWhites = 4;
+constexpr int kFieldBlacks = 5;
+constexpr int kFieldKelvin = 6;
+constexpr int kFieldTint = 7;
+constexpr int kFieldBrightness = 8;
+constexpr int kFieldSaturation = 9;
+constexpr int kFieldVibrance = 10;
+constexpr int kFieldTexture = 11;
+constexpr int kFieldClarity = 12;
+constexpr int kFieldDehaze = 13;
+
+// Slider -100..100 maps onto 2500..9500 K; 0 is the as-shot sentinel.
+int kelvinForSlider(int value) { return 2500 + (value + 100) * 35; }
+
+const QStringList kHslColors = {QStringLiteral("红色"), QStringLiteral("橙色"),
+                                QStringLiteral("黄色"), QStringLiteral("绿色"),
+                                QStringLiteral("青色"), QStringLiteral("蓝色"),
+                                QStringLiteral("紫色"), QStringLiteral("洋红")};
+// Hue wheel centers (degrees) matching kHslColors and the engine sectors.
+constexpr int kHslHues[8] = {0, 30, 60, 120, 180, 240, 275, 320};
+
+QString gradientStop(double position, const QColor &color) {
+    return QStringLiteral("stop:%1 %2")
+        .arg(position)
+        .arg(color.name());
+}
+
+QColor hueColor(double degrees) {
+    int wrapped = qRound(degrees) % 360;
+    if (wrapped < 0) wrapped += 360;
+    return QColor::fromHsl(wrapped, 255, 128);
+}
+
+// Lightroom-style tinted groove: the hue tab previews where the row's hue
+// lands across the slider range (engine caps the shift at +/-35 degrees),
+// saturation is a grey-to-pure ramp, lightness a black-color-white ramp.
+QString hslSliderStyle(int component, int hueDegrees) {
+    QStringList stops;
+    if (component == 0) {
+        for (int step = 0; step <= 4; ++step)
+            stops << gradientStop(step / 4.0,
+                                  hueColor(hueDegrees - 35.0 + step * 17.5));
+    } else if (component == 1) {
+        stops << gradientStop(0.0, QColor::fromHsl(hueDegrees, 0, 128))
+              << gradientStop(1.0, QColor::fromHsl(hueDegrees, 255, 128));
+    } else {
+        stops << gradientStop(0.0, QColor(Qt::black))
+              << gradientStop(0.5, QColor::fromHsl(hueDegrees, 255, 128))
+              << gradientStop(1.0, QColor(Qt::white));
+    }
+    return QStringLiteral(
+               "QSlider::groove:horizontal{height:6px;border-radius:3px;"
+               "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,%1);}"
+               "QSlider::handle:horizontal{width:14px;height:14px;margin:-5px "
+               "0;border-radius:7px;background:%2;border:1px solid %3;}"
+               "QSlider::sub-page:horizontal{background:transparent;}")
+        .arg(stops.join(QLatin1Char(' ')))
+        .arg(QLatin1String(Theme::Colors::kText))
+        .arg(QLatin1String(Theme::Colors::kLineStrong));
+}
+} // namespace
+
+AdjustmentPanel::AdjustmentPanel(QWidget *parent) : QWidget(parent) {
+    scroll_ = new QScrollArea(this);
+    scroll_->setWidgetResizable(true);
+    scroll_->setFrameShape(QFrame::NoFrame);
+    scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *outer = new QVBoxLayout(this);
+    outer->setContentsMargins(0, 0, 0, 0);
+    outer->addWidget(scroll_);
+    auto *container = new QWidget;
+    auto *layout = new QVBoxLayout(container);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    scroll_->setWidget(container);
+
+    addGroup(tr("白平衡"), [this] {
+        kelvinRow_->slider->setValue(0);
+        tintRow_->slider->setValue(0);
+        const QSignalBlocker blocker(wbPreset_);
+        wbPreset_->setCurrentIndex(0);
+    }, [this] {
+        return kelvinRow_ != nullptr && tintRow_ != nullptr &&
+               (kelvinRow_->slider->value() != 0 || tintRow_->slider->value() != 0 ||
+                (wbPreset_ != nullptr && wbPreset_->currentIndex() != 0));
+    });
+    addWhiteBalanceControls();
+
+    static const struct {
+        const char *name;
+        int field;
+    } kToneRows[] = {
+        {"曝光", kFieldExposure},   {"对比度", kFieldContrast},
+        {"亮度", kFieldBrightness}, {"高光", kFieldHighlights},
+        {"阴影", kFieldShadows},    {"白色", kFieldWhites},
+        {"黑色", kFieldBlacks},     {"纹理", kFieldTexture},
+        {"清晰度", kFieldClarity},  {"去雾", kFieldDehaze},
+        {"鲜艳度", kFieldVibrance}, {"饱和度", kFieldSaturation},
+    };
+    addGroup(tr("影调"), [this] {
+        for (int field : {kFieldExposure, kFieldContrast, kFieldBrightness,
+                          kFieldHighlights, kFieldShadows, kFieldWhites,
+                          kFieldBlacks, kFieldTexture, kFieldClarity,
+                          kFieldDehaze, kFieldVibrance, kFieldSaturation}) {
+            rows_[field].slider->setValue(0);
+        }
+    }, [this] {
+        for (int field : {kFieldExposure, kFieldContrast, kFieldBrightness,
+                          kFieldHighlights, kFieldShadows, kFieldWhites,
+                          kFieldBlacks, kFieldTexture, kFieldClarity,
+                          kFieldDehaze, kFieldVibrance, kFieldSaturation}) {
+            if (rows_[field].slider != nullptr && rows_[field].slider->value() != 0)
+                return true;
+        }
+        return false;
+    });
+    for (const auto &row : kToneRows) {
+        addRow(tr(row.name), row.field);
+    }
+
+    addGroup(tr("RGB 曲线"), [this] {
+        const QVector<QPointF> linear{{0.0, 0.0}, {1.0, 1.0}};
+        for (int channel = 0; channel < 4; ++channel) {
+            curve_->setPoints(channel, linear);
+            emit curveChanged(channel, linear);
+        }
+    }, [this] {
+        if (curve_ == nullptr) return false;
+        const QVector<QPointF> linear{{0.0, 0.0}, {1.0, 1.0}};
+        for (int channel = 0; channel < 4; ++channel) {
+            if (curve_->points(channel) != linear) return true;
+        }
+        return false;
+    });
+    addCurveControls();
+
+    addHslControls();
+    layout->addStretch();
+
+    // Reset buttons appear only while their group has modifications.
+    connect(this, &AdjustmentPanel::sliderChanged, this,
+            [this](int, int, const QString &) { refreshResetButtons(); });
+    connect(this, &AdjustmentPanel::curveChanged, this,
+            [this](int, const QVector<QPointF> &) { refreshResetButtons(); });
+    connect(this, &AdjustmentPanel::hslChanged, this,
+            [this](int, int, int) { refreshResetButtons(); });
+    refreshResetButtons();
+}
+
+void AdjustmentPanel::refreshResetButtons() {
+    for (ToolGroup *group : groups_) group->refreshReset();
+}
+
+ToolGroup *AdjustmentPanel::addGroup(const QString &title,
+                                     std::function<void()> reset,
+                                     std::function<bool()> isModified,
+                                     QWidget *headerExtra) {
+    Q_ASSERT(scroll_->widget() != nullptr);
+    auto *layout = qobject_cast<QVBoxLayout *>(scroll_->widget()->layout());
+    Q_ASSERT(layout != nullptr);
+    auto *group = new ToolGroup(title, scroll_->widget());
+    group->setResetCallback(std::move(reset));
+    group->setModifiedCallback(std::move(isModified));
+    if (headerExtra != nullptr) group->addHeaderExtra(headerExtra);
+    layout->addWidget(group);
+    groups_.append(group);
+    currentBody_ = group->body();
+    return group;
+}
+
+bool AdjustmentPanel::eventFilter(QObject *watched, QEvent *event) {
+    if ((watched == wbPreset_ || watched == hslComponent_) &&
+        event->type() == QEvent::Wheel) {
+        QCoreApplication::sendEvent(scroll_->viewport(), event);
+        return true;
+    }
+    return QWidget::eventFilter(watched, event);
+}
+
+void AdjustmentPanel::setRawSource(bool raw) {
+    if (wbPreset_ != nullptr) wbPreset_->parentWidget()->setVisible(raw);
+    if (kelvinRow_ != nullptr) kelvinRow_->container->setVisible(true);
+    if (tintRow_ != nullptr) tintRow_->container->setVisible(true);
+}
+
+void AdjustmentPanel::setAsShotWhiteBalance(float kelvin, float tint) {
+    asShotKelvin_ = kelvin;
+    asShotTint_ = tint;
+    if (kelvinRow_ != nullptr && kelvinRow_->slider->value() == 0) {
+        updateRowValue(*kelvinRow_, 0);
+    }
+}
+
+void AdjustmentPanel::setAdjustments(const PmAdjustments &adjustments) {
+    const int values[14] = {
+        qRound(adjustments.exposure / 5.0f * 100.0f),
+        qRound(adjustments.contrast), qRound(adjustments.highlights),
+        qRound(adjustments.shadows), qRound(adjustments.whites),
+        qRound(adjustments.blacks),
+        adjustments.kelvin == 0.0f
+            ? 0
+            : qRound((adjustments.kelvin - 2500.0f) / 35.0f - 100.0f),
+        qRound(adjustments.tint), qRound(adjustments.brightness),
+        qRound(adjustments.saturation), qRound(adjustments.vibrance),
+        qRound(adjustments.texture), qRound(adjustments.clarity),
+        qRound(adjustments.dehaze)};
+    for (int field = 0; field < 14; ++field) {
+        Row &row = rows_[field];
+        const int value = qBound(-100, values[field], 100);
+        const QSignalBlocker blocker(row.slider);
+        row.slider->setValue(value);
+        updateRowValue(row, value);
+    }
+    {
+        const QSignalBlocker blocker(wbPreset_);
+        wbPreset_->setCurrentIndex(adjustments.kelvin == 0.0f &&
+                                           adjustments.tint == 0.0f
+                                       ? 0
+                                       : 1);
+    }
+    for (int sector = 0; sector < 8; ++sector)
+        for (int component = 0; component < 3; ++component)
+            hslValues_[sector][component] =
+                qRound(adjustments.hsl[sector * 3 + component]);
+    loadHslComponent(hslComponent_->currentIndex());
+    refreshResetButtons();
+}
+
+void AdjustmentPanel::setCurveHistogram(const QImage &image) {
+    if (curve_ != nullptr) {
+        curve_->setHistogramImage(image);
+    }
+}
+
+void AdjustmentPanel::addWhiteBalanceControls() {
+    Q_ASSERT(currentBody_ != nullptr);
+
+    auto *presetWidget = new QWidget;
+    auto *presetRow = new QHBoxLayout(presetWidget);
+    presetRow->setContentsMargins(0, 0, 0, 0);
+    presetRow->setSpacing(9);
+    auto *presetLabel = new QLabel(tr("白平衡"), presetWidget);
+    presetLabel->setObjectName(QStringLiteral("rowLabel"));
+    presetLabel->setFixedWidth(76);
+    wbPreset_ = new QComboBox(presetWidget);
+    wbPreset_->addItems({tr("原照设置"), tr("自定义")});
+    wbPreset_->setFocusPolicy(Qt::ClickFocus);
+    wbPreset_->installEventFilter(this);
+    presetRow->addWidget(presetLabel);
+    presetRow->addWidget(wbPreset_, 1);
+    currentBody_->addWidget(presetWidget);
+    connect(wbPreset_, &QComboBox::currentIndexChanged, this, [this](int index) {
+        if (index == 0 && kelvinRow_ != nullptr && tintRow_ != nullptr) {
+            // 原照设置: back to as-shot temperature and neutral tint.
+            kelvinRow_->slider->setValue(0);
+            tintRow_->slider->setValue(0);
+        }
+    });
+
+    kelvinRow_ = addRow(tr("色温"), kFieldKelvin);
+    tintRow_ = addRow(tr("色调"), kFieldTint);
+    presetWidget->setVisible(false); // shown for RAW sources
+}
+
+AdjustmentPanel::Row *AdjustmentPanel::addRow(const QString &name, int field) {
+    Q_ASSERT(currentBody_ != nullptr);
+
+    auto *rowWidget = new QWidget;
+    auto *rowLayout = new QHBoxLayout(rowWidget);
+    rowLayout->setContentsMargins(0, 0, 0, 0);
+    rowLayout->setSpacing(8);
+    auto *label = new QLabel(name, rowWidget);
+    label->setObjectName(QStringLiteral("rowLabel"));
+    label->setFixedWidth(76);
+    auto *slider = new ResetSlider(Qt::Horizontal, rowWidget);
+    auto *valueLabel = new QLabel(QStringLiteral("0"), rowWidget);
+    valueLabel->setObjectName(QStringLiteral("valueOutput"));
+    valueLabel->setFixedWidth(52);
+    valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    rowLayout->addWidget(label);
+    rowLayout->addWidget(slider, 1);
+    rowLayout->addWidget(valueLabel);
+    currentBody_->addWidget(rowWidget);
+
+    Row *row = &rows_[field];
+    row->field = field;
+    row->name = name;
+    row->container = rowWidget;
+    row->slider = slider;
+    row->value = valueLabel;
+    updateRowValue(*row, 0);
+    connect(slider, &QSlider::valueChanged, this, [this, row](int value) {
+        updateRowValue(*row, value);
+        if ((row->field == kFieldKelvin || row->field == kFieldTint) &&
+            wbPreset_ != nullptr && value != 0) {
+            const QSignalBlocker blocker(wbPreset_);
+            wbPreset_->setCurrentIndex(1);
+        }
+        emit sliderChanged(row->field, value, row->name);
+    });
+    return row;
+}
+
+void AdjustmentPanel::updateRowValue(Row &row, int value) {
+    if (row.field == kFieldKelvin) {
+        // Slider 0 is the as-shot sentinel: show the camera value when the
+        // decoder provided one instead of a bare "as shot" label.
+        row.value->setText(value == 0
+                               ? (asShotKelvin_ > 0.0f
+                                      ? tr("%1 K").arg(qRound(asShotKelvin_))
+                                      : tr("原设置"))
+                               : tr("%1 K").arg(kelvinForSlider(value)));
+    } else if (row.field == kFieldExposure) {
+        // Exposure shows EV stops like the prototype (+0.36).
+        const double ev = value / 100.0 * 5.0;
+        row.value->setText(ev == 0.0 ? QStringLiteral("0")
+                                     : QStringLiteral("%1%2")
+                                           .arg(ev > 0 ? QLatin1Char('+')
+                                                       : QLatin1Char('-'))
+                                           .arg(std::abs(ev), 0, 'f', 2));
+    } else {
+        row.value->setText(value == 0 ? QStringLiteral("0")
+                                      : QStringLiteral("%1%2")
+                                            .arg(value > 0 ? QLatin1Char('+')
+                                                           : QLatin1Char('-'))
+                                            .arg(std::abs(value)));
+    }
+}
+
+void AdjustmentPanel::addCurveControls() {
+    Q_ASSERT(currentBody_ != nullptr);
+
+    auto *channelWidget = new QWidget;
+    auto *channelRow = new QHBoxLayout(channelWidget);
+    channelRow->setContentsMargins(0, 0, 0, 4);
+    channelRow->setSpacing(4);
+    const QStringList names = {tr("RGB"), tr("红"), tr("绿"), tr("蓝")};
+    for (int channel = 0; channel < 4; ++channel) {
+        auto *button = new QToolButton(channelWidget);
+        button->setObjectName(QStringLiteral("curveChannel"));
+        button->setText(names[channel]);
+        button->setCheckable(true);
+        button->setAutoExclusive(true);
+        button->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        channelRow->addWidget(button);
+        connect(button, &QToolButton::clicked, this,
+                [this, channel] { curve_->setChannel(channel); });
+        if (channel == 0) button->setChecked(true);
+    }
+    currentBody_->addWidget(channelWidget);
+
+    curve_ = new CurveWidget;
+    currentBody_->addWidget(curve_);
+    connect(curve_, &CurveWidget::pointsChanged, this,
+            &AdjustmentPanel::curveChanged);
+}
+
+void AdjustmentPanel::setCurvePoints(int channel,
+                                     const QVector<QPointF> &points) {
+    if (curve_ != nullptr) {
+        curve_->setPoints(channel, points);
+    }
+}
+
+QVector<QPointF> AdjustmentPanel::curvePoints(int channel) const {
+    return curve_ != nullptr ? curve_->points(channel) : QVector<QPointF>();
+}
+
+void AdjustmentPanel::addHslControls() {
+    hslTarget_ = new QToolButton;
+    hslTarget_->setObjectName(QStringLiteral("chip"));
+    hslTarget_->setText(QStringLiteral("◎"));
+    hslTarget_->setCheckable(true);
+    hslTarget_->setToolTip(tr("靶向调整：按住画面上拖动直接调整 HSL"));
+    connect(hslTarget_, &QToolButton::toggled, this,
+            &AdjustmentPanel::hslTargetToggled);
+
+    addGroup(tr("HSL"),
+             [this] {
+                 for (int sector = 0; sector < 8; ++sector) {
+                     for (int component = 0; component < 3; ++component) {
+                         if (hslValues_[sector][component] != 0) {
+                             hslValues_[sector][component] = 0;
+                             emit hslChanged(sector, component, 0);
+                         }
+                     }
+                 }
+                 loadHslComponent(hslComponent());
+             },
+             [this] {
+                 for (int sector = 0; sector < 8; ++sector)
+                     for (int component = 0; component < 3; ++component)
+                         if (hslValues_[sector][component] != 0) return true;
+                 return false;
+             },
+             hslTarget_);
+
+    hslComponent_ = new QTabBar;
+    hslComponent_->addTab(tr("色相"));
+    hslComponent_->addTab(tr("饱和度"));
+    hslComponent_->addTab(tr("明亮度"));
+    hslComponent_->setExpanding(true);
+    hslComponent_->installEventFilter(this);
+    currentBody_->addWidget(hslComponent_);
+
+    for (int sector = 0; sector < 8; ++sector) {
+        auto *rowWidget = new QWidget;
+        auto *rowLayout = new QHBoxLayout(rowWidget);
+        rowLayout->setContentsMargins(0, 0, 0, 0);
+        rowLayout->setSpacing(8);
+        auto *swatch = new QLabel(rowWidget);
+        swatch->setObjectName(QStringLiteral("hslSwatch"));
+        swatch->setFixedSize(16, 16);
+        swatch->setStyleSheet(
+            QStringLiteral("background:%1;")
+                .arg(hueColor(kHslHues[sector]).name()));
+        auto *label = new QLabel(kHslColors[sector], rowWidget);
+        label->setObjectName(QStringLiteral("rowLabel"));
+        label->setFixedWidth(46);
+        auto *slider = new ResetSlider(Qt::Horizontal, rowWidget);
+        auto *valueLabel = new QLabel(QStringLiteral("0"), rowWidget);
+        valueLabel->setObjectName(QStringLiteral("hslValue"));
+        valueLabel->setFixedWidth(42);
+        valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        rowLayout->addWidget(swatch);
+        rowLayout->addWidget(label);
+        rowLayout->addWidget(slider, 1);
+        rowLayout->addWidget(valueLabel);
+        currentBody_->addWidget(rowWidget);
+        hslSliders_[sector] = slider;
+        hslValueLabels_[sector] = valueLabel;
+        connect(slider, &QSlider::valueChanged, this,
+                [this, sector, valueLabel](int value) {
+                    const int component = hslComponent_->currentIndex();
+                    hslValues_[sector][component] = value;
+                    valueLabel->setText(QString::number(value));
+                    emit hslChanged(sector, component, value);
+                });
+    }
+    connect(hslComponent_, &QTabBar::currentChanged, this,
+            &AdjustmentPanel::loadHslComponent);
+    loadHslComponent(0);
+}
+
+void AdjustmentPanel::setHslTargetChecked(bool checked) {
+    if (hslTarget_ != nullptr) hslTarget_->setChecked(checked);
+}
+
+int AdjustmentPanel::hslComponent() const {
+    return hslComponent_ != nullptr ? hslComponent_->currentIndex() : 0;
+}
+
+int AdjustmentPanel::hslValue(int sector, int component) const {
+    if (sector < 0 || sector >= 8 || component < 0 || component >= 3) return 0;
+    return hslValues_[sector][component];
+}
+
+void AdjustmentPanel::setHslValue(int sector, int component, int value) {
+    if (sector < 0 || sector >= 8 || component < 0 || component >= 3) return;
+    hslValues_[sector][component] = value;
+    if (component == hslComponent()) {
+        const QSignalBlocker blocker(hslSliders_[sector]);
+        hslSliders_[sector]->setValue(value);
+        hslValueLabels_[sector]->setText(QString::number(value));
+    }
+    refreshResetButtons();
+}
+
+void AdjustmentPanel::loadHslComponent(int component) {
+    if (component < 0 || component >= 3) {
+        return;
+    }
+    for (int sector = 0; sector < 8; ++sector) {
+        const QSignalBlocker blocker(hslSliders_[sector]);
+        const int value = hslValues_[sector][component];
+        hslSliders_[sector]->setValue(value);
+        hslSliders_[sector]->setStyleSheet(
+            hslSliderStyle(component, kHslHues[sector]));
+        hslValueLabels_[sector]->setText(QString::number(value));
+    }
+}

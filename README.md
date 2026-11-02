@@ -1,6 +1,6 @@
 # PixelMaster
 
-Rust 原生桌面端 AI 人像精修软件：gpui-kit (gpui-component) UI + Halide 21 AOT workers 确定性像素引擎。Qt6 UI 已于 gpui 全量迁移后退役（见 `docs/plans/2026-08-13-gpui-full-migration-plan.md`，历史版本可从 git 检出）。
+AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现有 GPUI 入口继续保留；`qt/` 已恢复 Qt6 Widgets 入口，接入 PixCake 原 QSS、SVG 和 PNG 资源，复用同一像素引擎、AI 运行时与 `.pmp` v2 工程。原包没有可直接编译的 `.ui` / QML 源码，窗口布局由本项目 Qt 控件重新接线。
 
 ## 文档导航
 
@@ -19,6 +19,7 @@ Rust 原生桌面端 AI 人像精修软件：gpui-kit (gpui-component) UI + Hali
 | `docs/11-Qt原生AI与局部调整验证.md` | Qt 原生 AI、局部/人像/重塑 sidecar 与导出验证 |
 | `docs/12-Qt工程缩放与RAW-D65修复验证.md` | 工程首页、滚轮缩放、清晰度核查与 RAW 白点色度域修复 |
 | `docs/13-gpui迁移验证报告.md` | gpui 全量迁移：功能测试矩阵、性能基准、评审修复记录、回归入口 |
+| `docs/plans/pixcake-qt-port.md` | PixCake Qt 资源来源、原生桥接、运行与真实工作流验收 |
 | `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
 | `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |
 | `design/` | UI 设计系统 + 高保真设计稿（打开 `design/index.html`） |
@@ -49,6 +50,20 @@ CPU/OpenCL/CUDA AOT 生成是 release qualification，不属于每次 UI 迭代�
 
 `PM_HALIDE_WORKER` 是严格单 worker override；自动选择顺序固定为 CUDA、OpenCL、CPU。
 
+## PixCake Qt 界面
+
+```bash
+# 复用已签发 workers，构建 Rust native-capi 动态库与 Qt 界面
+./scripts/build-qt.sh
+PM_MODELS="$PWD/models" ./build/qt-build/pixelmaster-qt
+
+# 直接打开真实照片；--tab 2 显示四组共 25 个人像控件
+PM_MODELS="$PWD/models" ./build/qt-build/pixelmaster-qt \
+  example-arw/DSC08947.ARW --tab 2
+```
+
+资源提取清单位于 `qt/assets/source-manifest.json`；可用部分共 221 份资源，包含 4 份原始 QSS 与其完整图标依赖。Qt 界面移植不代表 PixCake 全部美颜算法已经移植；算法完成状态见 `docs/plans/pixcake-full-beauty-port.md`。
+
 ## 引擎工具（src-tauri/engine）
 
 ```bash
@@ -60,8 +75,8 @@ cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin hali
 
 ## 系统依赖（Linux）
 
-`libraw`、`clang`（bindgen）、Vulkan/wayland 开发包（gpui）、`xvfb`（无显示器冒烟）。不再依赖
-Qt6、cmake、ninja、WebKit、Tauri、React、Vite 或 wgpu 前端。CUDA backend 需要 NVIDIA driver；
+`libraw`、`clang`（bindgen）、Vulkan/wayland 开发包（gpui）、`xvfb`（无显示器冒烟）。Qt 入口额外需要
+Qt6 Core/Gui/Widgets/Concurrent/Svg、cmake、ninja；原生 QtTest 验收通过 `PM_BUILD_QT_TESTS=ON` 按需启用。CUDA backend 需要 NVIDIA driver；
 OpenCL backend 需要厂商 ICD；CPU fallback 不需要 GPU runtime。
 
 Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验证步骤见 `docs/09-换机交接与后续开发指南.md`。
@@ -75,9 +90,9 @@ Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验
 
 ## gpui UI
 
-`gpui/` 是唯一桌面 UI（crate `pixelmaster-gpui`，gpui-kit 0.6）：直接以
-path 依赖链接 `pm-engine` 纯 Rust API，C ABI（`pm_engine.h`/cbindgen）已随
-Qt 一起删除。所有引擎调用收束在 `bridge.rs` 的单渲染线程（latest-wins
+`gpui/` 是原有桌面 UI（crate `pixelmaster-gpui`，gpui-kit 0.6），直接以
+path 依赖链接 `pm-engine` 纯 Rust API。Qt 入口通过按需启用的 `native-capi`
+链接相同引擎，C 头文件在 `qt/include/pm_engine.h`。GPUI 的引擎调用收束在 `bridge.rs` 的单渲染线程（latest-wins
 合并 + 统一 4096 清晰预览策略，拖动时不切换低清帧）；状态层为
 ProjectState/EditorState/RenderState 三个 gpui Entity，`AdjustParams`
 是唯一参数事实来源。曲线、直方图、HSL 扇区为 gpui canvas 自绘控件。

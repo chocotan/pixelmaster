@@ -1,0 +1,25 @@
+<svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">
+<path d="M14.5859 4C14.8511 4.00004 15.1055 4.10546 15.293 4.29297L16.75 5.75H17.75C19.2688 5.75 20.5 6.98122 20.5 8.5V17C20.5 18.5188 19.2688 19.75 17.75 19.75H6.25C4.73122 19.75 3.5 18.5188 3.5 17V8.5C3.5 6.98122 4.73122 5.75 6.25 5.75H7.25L8.70703 4.29297C8.89453 4.10547 9.1489 4.00004 9.41406 4H14.5859ZM12 8.25C9.65279 8.25 7.75 10.1528 7.75 12.5C7.75 14.8472 9.65279 16.75 12 16.75C14.3472 16.75 16.25 14.8472 16.25 12.5C16.25 10.1528 14.3472 8.25 12 8.25Z" fill="white" fill-opacity="0.7"/>
+<path d="M14.25 12.5A2.25 2.25 0 0 1 12 14.75" stroke="url(#connecting-quarter-1)"/>
+<path d="M12 14.75A2.25 2.25 0 0 1 9.75 12.5" stroke="url(#connecting-quarter-2)"/>
+<path d="M9.75 12.5A2.25 2.25 0 0 1 12 10.25" stroke="url(#connecting-quarter-3)"/>
+<path d="M12 10.25A2.25 2.25 0 0 1 14.25 12.5" stroke="url(#connecting-quarter-4)"/>
+<defs>
+<linearGradient id="connecting-quarter-1" x1="14.25" y1="12.5" x2="12" y2="14.75" gradientUnits="userSpaceOnUse">
+<stop stop-color="white" stop-opacity="0.7"/>
+<stop offset="1" stop-color="white" stop-opacity="0.525"/>
+</linearGradient>
+<linearGradient id="connecting-quarter-2" x1="12" y1="14.75" x2="9.75" y2="12.5" gradientUnits="userSpaceOnUse">
+<stop stop-color="white" stop-opacity="0.525"/>
+<stop offset="1" stop-color="white" stop-opacity="0.35"/>
+</linearGradient>
+<linearGradient id="connecting-quarter-3" x1="9.75" y1="12.5" x2="12" y2="10.25" gradientUnits="userSpaceOnUse">
+<stop stop-color="white" stop-opacity="0.35"/>
+<stop offset="1" stop-color="white" stop-opacity="0.175"/>
+</linearGradient>
+<linearGradient id="connecting-quarter-4" x1="12" y1="10.25" x2="14.25" y2="12.5" gradientUnits="userSpaceOnUse">
+<stop stop-color="white" stop-opacity="0.175"/>
+<stop offset="1" stop-color="white" stop-opacity="0"/>
+</linearGradient>
+</defs>
+</svg>

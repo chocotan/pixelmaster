@@ -1,0 +1,206 @@
+#include <QtWidgets>
+#include <QtConcurrent>
+#include <QTest>
+
+// Keep failure injection and state inspection out of the production API.
+#define private public
+#include "MainWindow.h"
+#include "panels/CanvasPanel.h"
+#undef private
+#include "PortraitControls.h"
+#include "panels/PortraitPanel.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+
+static void require(bool condition, const char *message) {
+    if (!condition) {
+        std::fprintf(stderr, "Qt boundaries: %s\n", message);
+        std::exit(1);
+    }
+}
+
+static std::atomic<int> freedAiResults{0};
+
+static PmAnalysisResult *testAnalysis(PmAnalyzer *, const char *) {
+    return new PmAnalysisResult{};
+}
+
+static void testFreeAnalysis(PmAnalysisResult *result) {
+    delete result;
+    ++freedAiResults;
+}
+
+static QString writeProject(const QString &path, const QJsonArray &photos = {}) {
+    QFile file(path);
+    require(file.open(QIODevice::WriteOnly), "create project fixture");
+    const QByteArray json = QJsonDocument(QJsonObject{
+        {"version", 2}, {"current", photos.isEmpty() ? -1 : 0}, {"photos", photos}}).toJson();
+    require(file.write(json) == json.size(), "write project fixture");
+    return path;
+}
+
+static void answerDialog(QMessageBox::StandardButton answer) {
+    QTimer::singleShot(0, qApp, [answer] {
+        auto *dialog = qobject_cast<QMessageBox *>(QApplication::activeModalWidget());
+        require(dialog != nullptr, "expected confirmation/error dialog");
+        auto *button = dialog->button(answer);
+        require(button != nullptr, "expected dialog action");
+        button->click();
+    });
+}
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    QTemporaryDir temporary;
+    require(temporary.isValid(), "create isolated test directory");
+    // ProjectStore deletion is deliberately restricted to ~/PixelMaster.
+    qputenv("HOME", temporary.path().toUtf8());
+    qputenv("PM_MODELS", temporary.filePath("no-models").toUtf8());
+    const QString empty = writeProject(temporary.filePath("empty.pmp"));
+    QImage chart(96, 64, QImage::Format_RGB32);
+    chart.fill(QColor(90, 150, 210));
+    const QString image = temporary.filePath("chart.png");
+    require(chart.save(image), "write PNG fixture");
+    const QString otherImage = temporary.filePath("other.png");
+    chart.fill(QColor(180, 80, 20));
+    require(chart.save(otherImage), "write second PNG fixture");
+    const QJsonObject params{{"faceSlim", -35}, {"sharpen", 20}, {"sharpenDetail", 0}};
+    const QJsonArray photos{QJsonObject{{"path", image}, {"params", params}}};
+    const QString populated = writeProject(temporary.filePath("photo.pmp"), photos);
+    const QString missing = writeProject(temporary.filePath("missing.pmp"),
+        QJsonArray{QJsonObject{{"path", temporary.filePath("absent.png")}}});
+
+    {
+        MainWindow window;
+        // These tests exercise Qt state/engine boundaries, not model initialization.
+        window.ai_.destroy(window.analyzer_);
+        window.analyzer_ = nullptr;
+        require(window.openProjectFromCli(populated), "open PNG project");
+        require(window.waitForReady(20000), "decode and render PNG project");
+        auto *canvas = window.canvas_;
+        auto *slim = window.findChild<QSpinBox *>("faceSlimValue");
+        require(slim != nullptr && slim->minimum() == -100 && slim->value() == -35,
+                "negative faceSlim project value survives UI load");
+        require(canvas->currentAdjustments().face_slim == -35,
+                "negative faceSlim reaches engine parameters");
+        slim->setValue(0);
+        require(canvas->currentAdjustments().face_slim == 0 &&
+                window.project_.photoParams(0)["faceSlim"].toInt(-1) == 0,
+                "negative faceSlim can reset to zero and persist");
+        require(canvas->currentAdjustments().sharpen_detail == 0,
+                "explicit sharpenDetail zero reaches engine");
+
+        // Turn the current file path into a directory, so QSaveFile reliably fails,
+        // including when this test runs with elevated filesystem permissions.
+        require(QFile::remove(populated) && QDir().mkdir(populated), "block project save path");
+        window.project_.setParam(0, "contrast", 73);
+        window.scheduleProjectSave();
+        require(!window.openProjectFromCli(empty), "save failure blocks project switch");
+        require(window.project_.path() == populated &&
+                window.project_.photoParams(0)["contrast"].toInt() == 73,
+                "save failure retains unsaved document");
+        require(window.statusLabel_->text().contains(QStringLiteral("保存失败")),
+                "save failure has visible error");
+        window.show();
+        answerDialog(QMessageBox::Ok);
+        require(!window.close() && window.isVisible(), "save failure blocks window close");
+        require(QDir().rmdir(populated), "unblock project save path");
+        require(window.saveProjectNow(), "retry saves retained document");
+        answerDialog(QMessageBox::Ok);
+        require(!window.openProjectFromCli(temporary.filePath("invalid.pmp")) &&
+                window.project_.path() == populated &&
+                window.project_.photoParams(0)["contrast"].toInt() == 73,
+                "failed project load retains current document");
+        require(window.openProjectFromCli(empty), "open empty project");
+        require(!canvas->hasPhoto() && canvas->sourceSize().isEmpty() &&
+                canvas->lastFrame_.isNull() && window.canvasFrame_.isNull(),
+                "empty project clears source and displayed frame");
+        require(!window.exportAction_->isEnabled() &&
+                !window.exportFromCli(temporary.filePath("stale.jpg")),
+                "empty project cannot export previous source");
+        require(!QFileInfo::exists(temporary.filePath("stale.jpg")), "no stale export was created");
+
+        // Importing into an empty project must not wait for a nonexistent frame.
+        QElapsedTimer elapsed;
+        elapsed.start();
+        require(window.importPhotosFromCli({image}), "import into empty project");
+        require(elapsed.elapsed() < 5000, "empty-project import does not wait for ready");
+        require(canvas->isLoading(), "first import has a pending decode");
+        require(window.importPhotosFromCli({otherImage}), "import waits for current decode");
+        require(window.pendingPhotoPath_ == otherImage, "second imported photo is actually selected");
+        require(window.waitForReady(20000) && window.currentPhotoPath_ == otherImage,
+                "second imported photo completes selection");
+        require(!window.importPhotosFromCli({temporary.filePath("absent.png")}),
+                "import reports a failed photo selection");
+
+        // Loading another project before the decoder callback runs discards its future.
+        require(window.openPhotoFromCli(image) && canvas->isLoading(), "start pending source job");
+        require(window.openProjectFromCli(missing), "load project with missing photo");
+        QTest::qWait(120);
+        require(!canvas->hasPhoto() && canvas->lastFrame_.isNull() &&
+                window.currentPhotoPath_.isEmpty() && !window.exportAction_->isEnabled(),
+                "missing project invalidates pending source/frame jobs");
+        require(!window.exportFromCli(temporary.filePath("missing.jpg")),
+                "missing photo cannot export previous source");
+        QFile corrupt(temporary.filePath("corrupt.png"));
+        require(corrupt.open(QIODevice::WriteOnly) && corrupt.write("invalid PNG") > 0,
+                "write invalid photo fixture");
+        corrupt.close();
+        require(window.openPhotoFromCli(corrupt.fileName()), "queue invalid photo decode");
+        elapsed.restart();
+        require(!window.waitForReady(2000) && elapsed.elapsed() < 1500 && !canvas->hasPhoto(),
+                "failed decode returns readiness failure without retaining a source");
+
+        const QString deletable = ProjectStore::create("delete-current");
+        require(!deletable.isEmpty(), "create deletable project in private HOME");
+        require(window.openProjectFromCli(deletable), "load project for deletion");
+        require(window.importPhotosFromCli({image}) && window.waitForReady(20000),
+                "load a photo before deleting the current project");
+        window.applyAdjustmentFromCli(1, 25);
+        require(window.projectSaveTimer_->isActive(), "autosave queued before deletion");
+        answerDialog(QMessageBox::Yes);
+        window.deleteProject(deletable);
+        require(!window.project_.isLoaded() && !window.projectSaveTimer_->isActive() &&
+                window.currentPhotoIndex_ == -1 && window.currentPhotoPath_.isEmpty() &&
+                !canvas->hasPhoto(), "delete clears document, photo and autosave");
+        require(window.saveProjectNow() && !QFileInfo::exists(deletable),
+                "save after deletion does not recreate project");
+        QTest::qWait(600);
+        require(!QFileInfo::exists(deletable), "queued autosave cannot recreate deleted project");
+        window.close();
+    }
+    require(!QFileInfo::exists(QDir::home().filePath("PixelMaster/delete-current.pmp")),
+            "destruction cannot recreate deleted project");
+
+    {
+        MainWindow window;
+        window.ai_.analyze = testAnalysis;
+        window.ai_.freeResult = testFreeAnalysis;
+        window.startAnalysis(image);
+        // No event loop: the completed result is still waiting for its UI callback.
+    }
+    require(freedAiResults == 1, "shutdown releases queued AI result once before library unload");
+
+    // An open future queued behind another engine job must stay on the engine pool
+    // when the canvas is destroyed; waitForFinished() used to steal this runnable.
+    {
+        auto *canvas = new CanvasPanel;
+        QSemaphore started;
+        canvas->enginePool_->start([&started] {
+            started.release();
+            QThread::msleep(60);
+        });
+        started.acquire();
+        std::atomic<bool> onWorker{false};
+        QThread *uiThread = QThread::currentThread();
+        canvas->openWatcher_->setFuture(QtConcurrent::run(canvas->enginePool_, [&] {
+            onWorker = QThread::currentThread() != uiThread;
+            return CanvasPanel::OpenResult{};
+        }));
+        delete canvas;
+        require(onWorker.load(), "destructor drains engine pool before accessing queued future");
+    }
+    std::puts("QT_BOUNDARIES_PASS: save failure, close guard, empty/missing source, import sequencing, faceSlim, detail zero, deletion, queued destructor, pending AI result");
+}

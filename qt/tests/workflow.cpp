@@ -1,0 +1,166 @@
+#include "MainWindow.h"
+#include "PortraitControls.h"
+#include "Theme.h"
+#include "panels/CanvasPanel.h"
+#include "panels/FilmstripPanel.h"
+#include "panels/PortraitPanel.h"
+
+#include <QApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QListWidget>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QSignalSpy>
+#include <QSpinBox>
+#include <QTabBar>
+#include <QTemporaryDir>
+#include <QTest>
+
+#include <cstdio>
+#include <cstdlib>
+
+static void require(bool condition, const char *message) {
+    if (!condition) { std::fprintf(stderr, "Qt workflow: %s\n", message); std::exit(1); }
+}
+
+static QJsonObject savedPhoto(const QString &path, int index) {
+    QFile file(path);
+    require(file.open(QIODevice::ReadOnly), "read saved project");
+    return QJsonDocument::fromJson(file.readAll()).object()["photos"].toArray()[index].toObject();
+}
+
+int main(int argc, char **argv) {
+    QApplication app(argc, argv);
+    require(argc == 3, "usage: workflow RAW OUTPUT_DIR");
+    const QString raw = QFileInfo(QString::fromLocal8Bit(argv[1])).absoluteFilePath();
+    const QDir output(QString::fromLocal8Bit(argv[2]));
+    require(QDir().mkpath(output.absolutePath()), "create private workflow output");
+    QTemporaryDir temporary(output.filePath(QStringLiteral("project-XXXXXX")));
+    require(temporary.isValid(), "create isolated project");
+    Theme::apply(app);
+
+    QImage chart(320, 240, QImage::Format_RGB32);
+    for (int y = 0; y < chart.height(); ++y)
+        for (int x = 0; x < chart.width(); ++x)
+            chart.setPixelColor(x, y, QColor(x * 255 / 319, y * 255 / 239, (x + y) % 256));
+    const QString chartPath = temporary.filePath(QStringLiteral("chart.png"));
+    require(chart.save(chartPath), "write chart");
+    const QString projectPath = temporary.filePath(QStringLiteral("Workflow.pmp"));
+    const QJsonObject extension{{"retained", true}, {"identifier", QStringLiteral("qt-original-ui")}};
+    QJsonObject params{{"futureExtension", extension}, {"noiseReduction", 11.0}};
+    QJsonObject crop{{"rect", QJsonObject{{"x", 0.2}, {"y", 0.15}, {"width", 0.6}, {"height", 0.7}}},
+                     {"aspect", QJsonObject{{"kind", QStringLiteral("free")}}},
+                     {"quarterTurns", 1}, {"pluginMetadata", extension}};
+    const QJsonObject chartParams{{"crop", crop}, {"futureExtension", extension}};
+    QFile project(projectPath);
+    require(project.open(QIODevice::WriteOnly), "write isolated project");
+    project.write(QJsonDocument(QJsonObject{{"version", 2}, {"current", 0},
+        {"photos", QJsonArray{QJsonObject{{"path", raw}, {"params", params}},
+                               QJsonObject{{"path", chartPath}, {"params", chartParams}}}}})
+        .toJson(QJsonDocument::Indented));
+    project.close();
+
+    {
+        MainWindow window;
+        window.show();
+        require(window.openProjectFromCli(projectPath), "open current project format");
+        window.setRightTabFromCli(2);
+        require(window.waitForReady(), "wait for RAW decode, AI and real render");
+        require(window.findChildren<QSpinBox *>().size() >= int(kPortraitControls.size()), "25 real portrait controls");
+        auto *canvas = window.findChild<CanvasPanel *>();
+        require(canvas != nullptr, "real Halide canvas");
+        QTest::qWait(80);
+        QImage neutral = canvas->grab().toImage();
+        require(window.grab().save(output.filePath("portrait-neutral.png")), "save real UI screenshot");
+        auto *value = window.findChild<QSpinBox *>(QStringLiteral("skinSmoothValue"));
+        require(value != nullptr, "find original-style neutral gray value input");
+        const int oldValue = value->value();
+        value->setFocus();
+        QTest::keyClick(value, Qt::Key_Up);
+        require(value->value() == oldValue + 1, "keyboard focus changes actual control");
+        value->setValue(50);
+        require(window.waitForReady(), "real neutral-gray CUDA render completes");
+        QTest::qWait(700);
+        require(savedPhoto(projectPath, 0)["params"].toObject()["skinSmooth"].toInt() == 50,
+                "skinSmooth persisted through current JSON key");
+        QImage corrected = canvas->grab().toImage();
+        require(corrected != neutral, "UI input produces changed canvas pixels");
+        require(window.grab().save(output.filePath("portrait-smoothing-50.png")), "save changed UI screenshot");
+        value->setValue(0);
+        require(window.waitForReady(), "zero-strength render completes");
+        QTest::qWait(120);
+        // Canvas overlays (zoom/status) can change their text during settle;
+        // compare the central image region, excluding floating controls.
+        QRect imageArea(80, 40, neutral.width() - 160, neutral.height() - 140);
+        require(canvas->grab().toImage().copy(imageArea) == neutral.copy(imageArea),
+                "zero strength restores displayed image pixels");
+        auto *stereo = window.findChild<QSpinBox *>(QStringLiteral("neutralGrayStereoscopicValue"));
+        require(stereo != nullptr, "stereoscopic control preserved");
+        stereo->setValue(40);
+        require(window.waitForReady(), "real stereoscopic render completes");
+        QTest::qWait(700);
+        require(savedPhoto(projectPath, 0)["params"].toObject()["neutralGrayStereoscopic"].toInt() == 40,
+                "stereoscopic value uses latest engine and project key");
+        stereo->setValue(0);
+        require(window.waitForReady(), "stereoscopic reset completes");
+
+        auto *portrait = window.findChild<PortraitPanel *>();
+        require(portrait != nullptr, "portrait panel");
+        auto *groups = portrait->findChild<QTabBar *>();
+        require(groups != nullptr && groups->count() == 4, "four original portrait sections");
+        QSignalSpy changes(portrait, &PortraitPanel::portraitChanged);
+        for (const auto &control : kPortraitControls) {
+            groups->setCurrentIndex(control.group);
+            auto *spin = window.findChild<QSpinBox *>(QString::fromLatin1(control.key) + "Value");
+            require(spin != nullptr && spin->minimum() == control.minimum &&
+                    spin->maximum() == control.maximum, "each portrait control has its real range");
+            const qsizetype before = changes.size();
+            spin->setValue(control.minimum < 0 ? -10 : 10);
+            require(changes.size() == before + 1 && changes.last()[1].toInt() == spin->value(),
+                    "each of 25 actual UI controls emits the current value");
+        }
+        require(window.waitForReady(), "all 25 controls render through existing engine");
+        QTest::qWait(700);
+        const QJsonObject allPortraitParams = savedPhoto(projectPath, 0)["params"].toObject();
+        for (const auto &control : kPortraitControls) {
+            const int expected = control.minimum < 0 ? -10 : 10;
+            require(allPortraitParams[QString::fromLatin1(control.key)].toInt() == expected,
+                    "each of 25 values persists under the current project key");
+            window.findChild<QSpinBox *>(QString::fromLatin1(control.key) + "Value")->setValue(0);
+        }
+        require(window.waitForReady(), "all portrait controls reset");
+
+        // The project remains intact when switching to a cropped/rotated photo.
+        auto *filmstrip = window.findChild<FilmstripPanel *>();
+        auto *photos = filmstrip ? filmstrip->findChild<QListWidget *>() : nullptr;
+        require(photos != nullptr && photos->count() == 2, "actual project filmstrip");
+        QTest::mouseClick(photos->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          photos->visualItemRect(photos->item(1)).center());
+        require(photos->currentRow() == 1, "click second photo in the actual filmstrip");
+        window.setRightTabFromCli(0);
+        require(window.waitForReady(), "cropped source renders");
+        require(window.grab().save(output.filePath("develop-cropped.png")), "save develop screenshot");
+        const QString exported = output.filePath("cropped.jpg");
+        require(window.exportFromCli(exported), "real JPEG export");
+        QImage jpeg(exported);
+        require(!jpeg.isNull() && jpeg.width() == 168 && jpeg.height() == 192,
+                "current crop and rotation survive Qt bridge to full-resolution export");
+        QJsonObject savedParams = savedPhoto(projectPath, 0)["params"].toObject();
+        require(savedParams["futureExtension"].toObject() == extension &&
+                    savedParams["noiseReduction"].toDouble() == 11.0,
+                "existing parameters and unknown metadata preserved");
+        require(savedPhoto(projectPath, 1)["params"].toObject()["crop"].toObject()["pluginMetadata"].toObject() == extension,
+                "nested crop metadata preserved");
+    }
+    QFile mappings(QStringLiteral("/proc/self/maps"));
+    require(mappings.open(QIODevice::ReadOnly), "read native runtime lifetime evidence");
+    require(!mappings.readAll().contains("/libpm_ai.so"),
+            "AI library and ORT environment finalized before process exit callbacks");
+    std::puts("QT_PIXCAKE_WORKFLOW_PASS: RAW, AI, 25 controls, keyboard, pixels, reset, JSON, photo switch, crop/export, runtime teardown");
+}

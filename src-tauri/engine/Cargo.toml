@@ -7,7 +7,7 @@ build = "build.rs"
 [lib]
 name = "pm_engine"
 path = "src/lib.rs"
-crate-type = ["rlib"]
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "tonecheck"
@@ -41,4 +41,5 @@ kamadak-exif = "0.6"
 
 [features]
 default = []
+native-capi = []
 turbo = ["turbojpeg"]

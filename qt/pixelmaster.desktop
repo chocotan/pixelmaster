@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=PixelMaster
+Comment=Native RAW photo editor
+Exec=pixelmaster-qt %F
+Icon=pixelmaster
+Terminal=false
+Categories=Graphics;Photography;
+MimeType=image/jpeg;image/png;image/tiff;
