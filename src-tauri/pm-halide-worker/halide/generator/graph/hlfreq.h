@@ -111,6 +111,47 @@ inline SplitLayers split_layers(const Halide::Func &source, Halide::Expr width,
   return result;
 }
 
+struct SurfaceBlur {
+  Halide::Func histogram, accumulated, blurred;
+};
+
+// 0x147616240 and 0x147617490; sigma is a positive native integer parameter.
+// shortcut: histogram work is per pixel; use a sliding-window schedule before
+// integrating this recovery kernel into full-resolution production rendering.
+inline SurfaceBlur surface_blur(const Halide::Func &source, Halide::Expr width,
+                                 Halide::Expr height, Halide::Expr radius,
+                                 Halide::Expr sigma) {
+  using namespace Halide;
+  Var x, y, c, value;
+  SurfaceBlur result;
+  RDom window(-radius, 2 * radius + 1, -radius, 2 * radius + 1);
+  Expr neighbor = source(clamp(x + window.x, 0, width - 1),
+                         clamp(y + window.y, 0, height - 1), c);
+  result.histogram(x, y, c, value) = sum(select(neighbor == value, 1, 0));
+  Expr center = cast<int32_t>(source(x, y, c));
+  Expr k = (5 * sigma) / 2;
+  Expr lo = max(center - k, 0), hi = min(center + k, 255);
+  RDom bin(0, 256);
+  Expr count = result.histogram(x, y, c, bin.x);
+  Expr scale = strict_float(255.0f / (2.5f * cast<float>(sigma)));
+  Expr weight = max(0.0f, strict_float(1.0f +
+      (cast<float>(abs(center - bin.x)) * (-1.0f / 255.0f)) * scale));
+  Expr weighted_count = select(bin.x >= lo && bin.x <= hi,
+      strict_float(cast<float>(count) * weight), 0.0f);
+  result.accumulated(x, y, c) = Tuple(0.0f, 0.0f);
+  result.accumulated(x, y, c) = Tuple(
+      strict_float(result.accumulated(x, y, c)[0] + weighted_count),
+      strict_float(result.accumulated(x, y, c)[1] +
+                   cast<float>(bin.x) * weighted_count));
+  Expr denominator = result.accumulated(x, y, c)[0];
+  Expr numerator = result.accumulated(x, y, c)[1];
+  Expr mean = cast<int32_t>(strict_float(numerator /
+      select(denominator != 0.0f, denominator, 1.0f)));
+  result.blurred(x, y, c) = cast<uint8_t>(select(
+      denominator != 0.0f, clamp(mean, 0, 255), center));
+  return result;
+}
+
 // 0x1476176e0/0x1476180e0: three-point natural spline, not a linear gain.
 inline Halide::Expr brightness_lut(Halide::Expr new_mean,
                                    Halide::Expr boosted_old_mean,

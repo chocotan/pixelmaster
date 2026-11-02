@@ -144,6 +144,105 @@ void split_test() {
   }
 }
 
+void surface_blur_test() {
+  using namespace Halide;
+  using namespace pixelmaster::graph::hlfreq;
+  constexpr int w = 7, h = 5;
+  Buffer<uint8_t> image(w, h, 3);
+  for (int yy = 0; yy < h; ++yy) {
+    for (int xx = 0; xx < w; ++xx) {
+      for (int channel = 0; channel < 3; ++channel) {
+        image(xx, yy, channel) =
+            (xx * 7 + yy * 11 + channel * 43 + ((xx + yy) & 1) * 4) & 255;
+      }
+    }
+  }
+  ImageParam input(UInt(8), 3);
+  input.set(image);
+  Var x, y, c;
+  Func source;
+  source(x, y, c) = input(x, y, c);
+  Param<int32_t> radius, sigma;
+  SurfaceBlur filtered = surface_blur(source, w, h, radius, sigma);
+  filtered.histogram.compute_root();
+  filtered.accumulated.compute_root();
+  bool changed = false;
+  for (int r : {1, 2}) {
+    for (int s : {1, 10, 15}) {
+      radius.set(r);
+      sigma.set(s);
+      Buffer<uint8_t> actual = filtered.blurred.realize({w, h, 3});
+      for (int yy = 0; yy < h; ++yy) {
+        for (int xx = 0; xx < w; ++xx) {
+          for (int channel = 0; channel < 3; ++channel) {
+            int histogram[256] = {};
+            for (int dy = -r; dy <= r; ++dy) {
+              for (int dx = -r; dx <= r; ++dx) {
+                ++histogram[image(std::clamp(xx + dx, 0, w - 1),
+                                  std::clamp(yy + dy, 0, h - 1), channel)];
+              }
+            }
+            int center = image(xx, yy, channel);
+            int k = int(std::floor(2.5 * s));
+            float scale = 255.0f / (2.5f * float(s));
+            float numerator = 0.0f, denominator = 0.0f;
+            for (int bin = std::max(center - k, 0);
+                 bin <= std::min(center + k, 255); ++bin) {
+              if (!histogram[bin]) continue;
+              float weight = std::max(0.0f, 1.0f +
+                  float(std::abs(center - bin)) * (-1.0f / 255.0f) * scale);
+              float count = float(histogram[bin]) * weight;
+              numerator += float(bin) * count;
+              denominator += count;
+            }
+            int expected = denominator != 0.0f
+                ? std::clamp(int(numerator / denominator), 0, 255) : center;
+            require(actual(xx, yy, channel) == expected,
+                    "SurfaceBlur histogram weights, color-bin order and replicate edges");
+            changed |= actual(xx, yy, channel) != center;
+          }
+        }
+      }
+    }
+  }
+  require(changed, "SurfaceBlur performs non-identity color-aware filtering");
+  radius.set(1);
+  sigma.set(15);
+  image.fill(255);
+  image(0, 0, 0) = 245;
+  input.set(image);
+  Buffer<uint8_t> white_edge = filtered.blurred.realize({w, h, 3});
+  require(white_edge(1, 0, 0) == 253 && white_edge(1, 0, 1) == 255,
+          "SurfaceBlur includes bin 255 when the upper color bound is clamped");
+  image.fill(0);
+  image(0, 0, 0) = 10;
+  input.set(image);
+  Buffer<uint8_t> black_edge = filtered.blurred.realize({w, h, 3});
+  require(black_edge(1, 0, 0) == 1 && black_edge(1, 0, 1) == 0,
+          "SurfaceBlur includes bin zero when the lower color bound is clamped");
+  image(0, 0, 0) = 255;
+  image(0, 0, 1) = 0;
+  image(0, 0, 2) = 128;
+  input.set(image);
+  SurfaceBlur singleton = surface_blur(source, 1, 1, 3, 255);
+  singleton.histogram.compute_root();
+  singleton.accumulated.compute_root();
+  Buffer<uint8_t> one = singleton.blurred.realize({1, 1, 3});
+  require(one(0, 0, 0) == 255 && one(0, 0, 1) == 0 && one(0, 0, 2) == 128,
+          "single-pixel SurfaceBlur repeats its only RGB value for every tap");
+  image.fill(117);
+  input.set(image);
+  Buffer<uint8_t> constant = filtered.blurred.realize({w, h, 3});
+  for (int yy = 0; yy < h; ++yy) {
+    for (int xx = 0; xx < w; ++xx) {
+      for (int channel = 0; channel < 3; ++channel) {
+        require(constant(xx, yy, channel) == 117,
+                "SurfaceBlur retains a constant RGB plane");
+      }
+    }
+  }
+}
+
 void lowpass_test() {
   using namespace Halide;
   using namespace pixelmaster::graph::hlfreq;
@@ -202,13 +301,14 @@ void lowpass_test() {
 
 } // namespace
 
-int main() {
+int main() try {
   using namespace Halide;
   using namespace pixelmaster::graph::hlfreq;
   Var i, c, x, y;
   lowpass_test();
   resize_test();
   split_test();
+  surface_blur_test();
   Func zero_strength;
   zero_strength(x, y) = apply(x, 100, 128, y, 0.0f, 0.5f, 0.3f);
   Buffer<uint8_t> zeros = zero_strength.realize({256, 256});
@@ -293,5 +393,8 @@ int main() {
   require(mapped(0) == 0 && mapped(1) == 0.5f &&
               std::abs(mapped(2) - 0.75f) < 1e-6f && mapped(3) == 1,
           "main degree uses the native 0/0.3/1 breakpoints");
-  std::puts("PixCake HFLF brightness/composition contracts passed; full HFLF pipeline not yet integrated");
+  std::puts("PixCake HFLF recovered pixel contracts passed; full HFLF pipeline not yet integrated");
+} catch (const Halide::CompileError &error) {
+  std::fprintf(stderr, "HFLF compile error: %s\n", error.what());
+  return 2;
 }
