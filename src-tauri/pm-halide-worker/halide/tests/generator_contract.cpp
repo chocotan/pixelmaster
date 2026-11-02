@@ -390,6 +390,42 @@ int main() {
     }
   }
 
+  anchors.fill(0.0f);
+  int local_count = 0;
+  for (float xx : {0.35f, 0.45f}) {
+    for (float yy : {0.4f, 0.45f, 0.5f}) {
+      anchors(0, local_count) = xx;
+      anchors(1, local_count) = yy;
+      anchors(2, local_count) = xx + (xx < 0.4f ? -0.002f : 0.002f);
+      anchors(3, local_count++) = yy;
+    }
+  }
+  anchors.set_host_dirty();
+  auto local_warp = Buffer<float>::make_interleaved(128, 128, 2);
+  auto padded_warp = Buffer<float>::make_interleaved(128, 128, 2);
+  require(pm_u4_warp_build(anchors.raw_buffer(), 64, 1024, 1024,
+                           local_warp.raw_buffer()) == 0 && local_warp.copy_to_host() == 0,
+          "small-face inverse field executes");
+  require(local_warp(44, 56, 0) < -1.0f && local_warp(57, 56, 0) > 1.0f,
+          "positive slim samples outward on each cheek rather than averaging both sides away");
+  require(local_warp(95, 56, 0) == 0.0f && local_warp(0, 0, 0) == 0.0f,
+          "small-face warp is exactly identity on distant background");
+  require(pm_u4_warp_build(anchors.raw_buffer(), 512, 1024, 1024,
+                           padded_warp.raw_buffer()) == 0 && padded_warp.copy_to_host() == 0,
+          "unselected face slots execute");
+  for (int yy = 0; yy < 128; ++yy) for (int xx = 0; xx < 128; ++xx)
+    for (int cc = 0; cc < 2; ++cc)
+      require(local_warp(xx, yy, cc) == padded_warp(xx, yy, cc),
+              "empty or unselected face blocks do not change the chosen face");
+  for (int index = 0; index < local_count; ++index)
+    anchors(2, index) = 2.0f * anchors(0, index) - anchors(2, index);
+  anchors.set_host_dirty();
+  require(pm_u4_warp_build(anchors.raw_buffer(), 64, 1024, 1024,
+                           padded_warp.raw_buffer()) == 0 && padded_warp.copy_to_host() == 0,
+          "negative slim inverse field executes");
+  require(padded_warp(44, 56, 0) > 1.0f && padded_warp(57, 56, 0) < -1.0f,
+          "negative slim expands cheeks instead of reusing a stale positive field");
+
   Buffer<uint8_t> byte_input(5), byte_output(5);
   for (int index = 0; index < 5; ++index)
     byte_input(index) = static_cast<uint8_t>(index * 51);

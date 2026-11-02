@@ -1836,29 +1836,40 @@ void MainWindow::uploadReshapeGeometry() {
     const int activeFace = activeFace_;
     const PmReshape reshape = reshape_;
     ++pendingSidecars_;
-    auto *watcher = new QFutureWatcher<QPair<unsigned, QVector<float>>>(this);
-    connect(watcher,
-            &QFutureWatcher<QPair<unsigned, QVector<float>>>::finished, this,
+    struct GeometryResult {
+        unsigned faces = 0;
+        QVector<float> values;
+        QString error;
+    };
+    auto *watcher = new QFutureWatcher<GeometryResult>(this);
+    connect(watcher, &QFutureWatcher<GeometryResult>::finished, this,
             [this, watcher, generation, analysisGeneration] {
                 --pendingSidecars_;
                 const auto geometry = watcher->result();
                 watcher->deleteLater();
                 if (generation != geometryGeneration_ ||
-                    analysisGeneration != analysisGeneration_ ||
-                    geometry.second.isEmpty())
+                    analysisGeneration != analysisGeneration_)
                     return;
-                canvas_->setGeometryAnchors(geometry.first, geometry.second);
+                if (!geometry.error.isEmpty()) {
+                    statusLabel_->setText(tr("人脸塑形失败：%1").arg(geometry.error));
+                    return;
+                }
+                // A successful empty result clears the previous inverse warp.
+                canvas_->setGeometryAnchors(geometry.faces, geometry.values);
             });
     watcher->setFuture(QtConcurrent::run(
         analysisPool_, [ai = &ai_, analyzer = analyzer_, activeFace, reshape] {
+            GeometryResult result;
             PmGeometry *geometry = ai->geometry(analyzer, activeFace, &reshape);
-            if (geometry == nullptr)
-                return qMakePair(0u, QVector<float>());
-            QVector<float> values;
+            if (geometry == nullptr) {
+                result.error = QString::fromUtf8(ai->lastError(analyzer));
+                if (result.error.isEmpty()) result.error = QStringLiteral("geometry generation failed");
+                return result;
+            }
+            result.faces = geometry->faces;
             if (geometry->values != nullptr && geometry->len > 0)
-                values = QVector<float>(geometry->values,
-                                        geometry->values + geometry->len);
-            const auto result = qMakePair(geometry->faces, values);
+                result.values = QVector<float>(geometry->values,
+                                               geometry->values + geometry->len);
             ai->freeGeometry(geometry);
             return result;
         }));

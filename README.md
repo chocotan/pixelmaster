@@ -37,7 +37,7 @@ AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现�
 
 # 直接运行开发版（工作目录为 gpui，首个参数可传 RAW）
 cd gpui
-PM_HALIDE_WORKER=../build/backend-workers-v36/pm-halide-worker-cuda \
+PM_HALIDE_WORKER=../build/backend-workers-v37/pm-halide-worker-cuda \
 cargo run -- ../example-arw/DSC08947.ARW
 
 # 无显示器冒烟：渲染 settle 帧后写 PNG 退出
@@ -45,7 +45,7 @@ xvfb-run -a ./gpui/target/debug/pixelmaster-gpui \
   example-arw/DSC08947.ARW --grab build/runtime/gpui-frame.png
 ```
 
-`build-gpui.sh` 优先复用 `scripts/lib/worker-version.sh` 指定的当前 `build/backend-workers-v36/` 中已有的 CUDA/OpenCL/CPU worker；
+`build-gpui.sh` 优先复用 `scripts/lib/worker-version.sh` 指定的当前 `build/backend-workers-v37/` 中已有的 CUDA/OpenCL/CPU worker；
 全部缺失时，只有设置 `PM_HALIDE_ROOT` 才会调用 `build-halide-backend-workers.sh` 重建。
 CPU/OpenCL/CUDA AOT 生成是 release qualification，不属于每次 UI 迭代。
 
@@ -69,7 +69,7 @@ PM_MODELS="$PWD/models" ./build/qt-build/pixelmaster-qt \
 
 Qt 已接入裁剪／旋转／拉直、逐照片撤销重做与历史跳转、共享 `.pmpreset` 效果预设，以及带取消和逐图错误反馈的批量 JPEG 导出。工程、历史与预设的数据模型由 GPUI 和 Qt 共享，未知参数与裁剪元数据保留。JPEG 导出路径需要 `.jpg` 或 `.jpeg`；`--grab` 生成界面 PNG。
 
-资源提取清单位于 `qt/assets/source-manifest.json`；可用部分共 221 份资源，包含 4 份原始 QSS 与其完整图标依赖。肤色美白和红润已接入原LUT及原shader分支，按美白→红润顺序执行并通过CPU/CUDA像素对照。v36牙齿美白也已替换为原Whiten→Bright双LUT，并提供默认70的祛黄/明度子项；CPU/CUDA实际RAW、零效果和预览/导出/分块通过，接线范围见 `docs/plans/pixcake-teeth-whiten-port.md`。Qt界面移植不代表全部美颜算法已经移植；新恢复原配置已纠正此前中性灰与水润CPU核心的归属，算法完成状态见 `docs/plans/pixcake-full-beauty-port.md`。
+资源提取清单位于 `qt/assets/source-manifest.json`；可用部分共 221 份资源，包含 4 份原始 QSS 与其完整图标依赖。肤色美白和红润已接入原LUT及原shader分支，按美白→红润顺序执行并通过CPU/CUDA像素对照。v36牙齿美白也已替换为原Whiten→Bright双LUT，并提供默认70的祛黄/明度子项；CPU/CUDA实际RAW、零效果和预览/导出/分块通过，接线范围见 `docs/plans/pixcake-teeth-whiten-port.md`。v37修复现有瘦脸归零/撤销残留及全图Gaussian牵动背景，改为按人脸尺度的局部位移；这项仍非PixCake原AIReshape移植，范围与证据见 `docs/plans/face-slim-fix.md`。Qt界面移植不代表全部美颜算法已经移植；新恢复原配置已纠正此前中性灰与水润CPU核心的归属，算法完成状态见 `docs/plans/pixcake-full-beauty-port.md`。
 
 ## 引擎工具（src-tauri/engine）
 

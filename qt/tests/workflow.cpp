@@ -144,6 +144,29 @@ int main(int argc, char **argv) {
         teethBrightness->setValue(70);
         teethDesaturation->setValue(70);
         require(window.waitForReady() && window.canvasFrame_ == baselineFrame, "teeth master zero preserves exact RAW pixels");
+        auto *slim = window.findChild<QSpinBox *>(QStringLiteral("faceSlimValue"));
+        require(slim != nullptr, "real face slim control");
+        slim->setValue(60);
+        require(window.waitForReady() && window.canvasFrame_ != baselineFrame,
+                "positive slim changes actual RAW pixels");
+        const QImage slimFrame = window.canvasFrame_;
+        window.applyHistory(QStringLiteral("undo"));
+        require(window.waitForReady() && window.canvasFrame_ == baselineFrame &&
+                canvas->geometryFaces_ == 0 && canvas->geometryValues_.isEmpty(),
+                "undo clears the old geometry field and restores exact neutral pixels");
+        window.applyHistory(QStringLiteral("redo"));
+        require(window.waitForReady() && window.canvasFrame_ == slimFrame,
+                "redo restores the same face slim pixels");
+        slim->setValue(0);
+        require(window.waitForReady() && window.canvasFrame_ == baselineFrame &&
+                canvas->geometryFaces_ == 0 && canvas->geometryValues_.isEmpty(),
+                "resetting all reshape sliders clears the cached inverse field");
+        slim->setValue(-60);
+        require(window.waitForReady() && window.canvasFrame_ != baselineFrame &&
+                window.canvasFrame_ != slimFrame, "negative slim generates the opposite edit");
+        slim->setValue(0);
+        require(window.waitForReady() && window.canvasFrame_ == baselineFrame,
+                "negative slim resets to the original RAW pixels");
         require(window.grab().save(output.filePath("portrait-neutral.png")), "save real UI screenshot");
         auto *value = window.findChild<QSpinBox *>(QStringLiteral("skinSmoothValue"));
         require(value != nullptr, "find original-style neutral gray value input");
@@ -215,7 +238,18 @@ int main(int argc, char **argv) {
                     "each portrait value persists under the current project key");
             window.findChild<QSpinBox *>(QString::fromLatin1(control.key) + "Value")->setValue(control.default_value);
         }
-        require(window.waitForReady(), "all portrait controls reset");
+        require(window.waitForReady() && window.canvasFrame_ == baselineFrame,
+                "all portrait controls reset to exact original pixels");
+        for (size_t i = 16; i < 25; ++i) {
+            const auto &control = kPortraitControls[i];
+            auto *spin = window.findChild<QSpinBox *>(QString::fromLatin1(control.key) + "Value");
+            spin->setValue(50);
+            require(window.waitForReady() && window.canvasFrame_ != baselineFrame,
+                    control.key);
+            spin->setValue(0);
+            require(window.waitForReady() && window.canvasFrame_ == baselineFrame,
+                    "each other reshape control clears its field on reset");
+        }
 
         // The project remains intact when switching to a cropped/rotated photo.
         auto *filmstrip = window.findChild<FilmstripPanel *>();
