@@ -36,4 +36,8 @@ v33正式worker已签发到 `build/backend-workers-v33/`，canonical 6/6 CTest�
 
 最终CUDA同RAW验证通过，`build/runtime/skin-whiten-after-cuda/pixel-verification.json`记录与CPU相同的覆盖结果：52394个原错误屏蔽的皮肤预览像素，99.996%恢复美白作用；零强度与旧CUDA原图逐字节相同，五官核心和背景逐字节不变。最终对照图为 `build/runtime/skin-whiten-after-cuda/before-after.png`。实际RAW的25控件/肤色美白/归零/切图/裁剪导出/退出工作流通过。
 
-Qt保护图、边界、编辑、裁剪、预设与真实批量导出6/6 CTest在v33上通过。独立可运行修复版与新窗口在这些检查后生成，旧窗口保留以防丢失用户未保存调整。
+Qt保护图、边界、编辑、裁剪、预设与真实批量导出6/6 CTest在v33上通过。
+
+修复源码提交为 `6bca1f26`。独立应用位于 `build/pixelmaster-qt-release-skin-mask-v33/pixelmaster-qt/bin/pixelmaster-qt`；同目录生成tar与本地deb，模型仍外置。`verification/result.json`通过实际JPEG导出、PNG截图、相对RPATH、原生库/ORT/worker来源及无私有模型/源码检查。deb保留本机Arch构造与GLIBC_2.43等依赖限制，不宣称Debian系统安装认证。
+
+修复版实际桌面PID1824943打开同一RAW，人像面板美白100，并已置于前台。实际子进程memfd SHA256为 `71024134bc72cdb499acd15739d20dc507684d6bbd0c32caf70c2a13131bc51b`，与已验收v33 CUDA worker逐字节一致。原窗口PID1735260保留，未覆盖其中未保存的用户调整。
