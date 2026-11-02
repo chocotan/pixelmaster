@@ -34,7 +34,7 @@ AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现�
 
 # 直接运行开发版（工作目录为 gpui，首个参数可传 RAW）
 cd gpui
-PM_HALIDE_WORKER=../build/backend-workers-v24/pm-halide-worker-cuda \
+PM_HALIDE_WORKER=../build/backend-workers-v32/pm-halide-worker-cuda \
 cargo run -- ../example-arw/DSC08947.ARW
 
 # 无显示器冒烟：渲染 settle 帧后写 PNG 退出
@@ -42,11 +42,11 @@ xvfb-run -a ./gpui/target/debug/pixelmaster-gpui \
   example-arw/DSC08947.ARW --grab build/runtime/gpui-frame.png
 ```
 
-`build-gpui.sh` 优先复用 `build/backend-workers-v24/` 中已有的 CUDA/OpenCL/CPU worker；
+`build-gpui.sh` 优先复用 `scripts/lib/worker-version.sh` 指定的当前 `build/backend-workers-v32/` 中已有的 CUDA/OpenCL/CPU worker；
 全部缺失时，只有设置 `PM_HALIDE_ROOT` 才会调用 `build-halide-backend-workers.sh` 重建。
 CPU/OpenCL/CUDA AOT 生成是 release qualification，不属于每次 UI 迭代。
 
-滑块只更新运行时固定 256-float 参数块，不重新编译。修改 Halide generator/schedule
+滑块只更新运行时版本化参数块（当前 1792 个浮点槽），不重新编译。修改 Halide generator/schedule
 后重跑对应 AOT worker；三后端仍由 `scripts/build-halide-backend-workers.sh`
 并行构建，但资源门禁会限制 generator 并发度。
 
@@ -102,7 +102,7 @@ ProjectState/EditorState/RenderState 三个 gpui Entity，`AdjustParams`
 是唯一参数事实来源。曲线、直方图、HSL 扇区为 gpui canvas 自绘控件。
 `pm-ai` 分析器（人脸/姿态/语义）在 gpui 版暂未接线（见迁移计划 P4 遗留 TODO）。
 Levels、Color Editor、Color Grading 已从 UI 和 Halide 效果图删除；固定
-256-float 参数块中的旧槽位保留为 reserved/default，避免旧工程和协议错位。
+版本化参数块中的旧槽位保留为 reserved/default，避免旧工程和协议错位。
 
 ## M1：图库与工程
 

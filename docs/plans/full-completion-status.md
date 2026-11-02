@@ -25,7 +25,7 @@ v32三后端worker已按原生成资源预算、来源摘要、AOT与runtime门�
 
 实际Qt已加载RAW+AI的4096预览，滑杆首张变化帧中位数152ms→52ms，GPU127.712ms→27.532ms；包含直方图和稳定等待仍499ms。整CLI进程（解码/缓存AI/截图/退出）6.426s→6.424s，无显著启动改善。分块重复构建金字塔和冷编译仍未优化，不能标记性能所有事项完成。
 
-Qt staging、tar和本地deb构造/解包启动流程已实现并实测；模型保持外置。Arch构建需要GLIBC_2.43等宿主ABI，deb依赖为显式本地声明、未经Debian安装认证。审查修复和缓存修复前的旧包已明确标记为中间产物，最终包从最新源码与v32 worker重新冻结，不能混用旧hash。详情见 `qt-release-packaging.md`。
+Qt staging、tar和本地deb构造/解包启动流程已实现并实测；模型保持外置。Arch构建需要GLIBC_2.43等宿主ABI，deb依赖为显式本地声明、未经Debian安装认证。审查修复和缓存修复前的旧包已明确标记为中间产物。最终包从提交`4c4969de`与v32 workers冻结于 `build/pixelmaster-qt-release-final-v32/`：tar和本地deb分别解包后都完成实际启动/导出/截图及库/worker来源验证。最终包错误PNG扩展名返回3、不生成伪装文件。应用已从该发布目录启动，原窗口保留。详情及SHA见 `qt-release-packaging.md`。
 
 ## 已取得、但不代表生产完成的原版恢复结果
 

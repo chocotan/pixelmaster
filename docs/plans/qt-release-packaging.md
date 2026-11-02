@@ -108,4 +108,21 @@ deb 可用 `dpkg-deb --extract <包> <全新目录>`，再验证 `<全新目录>
 
 中间版本的 PNG 扩展名导出检查位于 `png-export-case/result.json`，当时 `--export export.png` 错误生成JPEG。**该问题已在后续共享导出入口修复**：仅允许 `.jpg` / `.jpeg`，其它扩展名返回失败且不创建伪装文件；真实Qt回归已覆盖。PNG输入及 `--grab` PNG界面截图继续支持。最终发布必须包含此修复。
 
-负向检查同时确认：缺少 Qt install rules 返回 2，缺少 packaged app 的验证返回非零并指明文件名；shell 语法检查通过。用户 PID 1431016 全程保持运行。未提交任何 git commit。
+负向检查同时确认：缺少 Qt install rules 返回 2，缺少 packaged app 的验证返回非零并指明文件名；shell 语法检查通过。原用户PID1431016保持运行。
+
+## 最终 v32 发布
+
+源码已提交为 `4c4969de8bf6b1039c780a1f648912d3b08f0768`，冻结目录 `build/pixelmaster-qt-release-final-v32/`，时间 `2026-11-02T11:09:44Z`。`BUILD-IDENTITY.txt` 的tracked源码diff SHA为SHA256空串，包来自已提交源码；发布说明后续补充不改变运行文件。
+
+| 产物 | 字节数 | SHA256 |
+|---|---:|---|
+| `pixelmaster-qt-linux-x86_64.tar.gz` | 218580439 | `9eb4eb2493fb54119894f02d099c03054e7fcaa9e71439bb28a1da91dde6df81` |
+| `pixelmaster_0.1.0_amd64.deb` | 189336568 | `21772f67119c14887c19f2f6d283e7205cf3524c4afe1b2a2300b7f03f0a8b7a` |
+| `bin/pixelmaster-qt` | — | `e566e1f380b3d8deae2f6322a89ad3f7ab11f3d566a81fc614d2692737d7d031` |
+| CUDA v32 worker | — | `8a0d2d40439ca6f8c81a02d4a1fb93760e6f118484409ebfa7c28408e07927c4` |
+
+`verification/`、`verify-tar/`、`verify-deb/` 均实际启动退出0、导出96×64 JPEG、生成PNG截图；应用hash一致，engine/AI/ORT来自相应发布目录，实际执行的memfd worker与v32文件一致。未使用worker或ORT环境override。最终包额外验证 `--export rejected.png` 返回3，且没有生成错误扩展名文件。
+
+deb仍是Arch宿主上显式依赖的本地构造包，有未认证标记，未执行Debian系统安装。GLIBC_2.43和Qt/LibRaw等依赖限制不变。OpenCL只构建验证，当前机器runtime不可用；CPU已独立执行Qt编辑像素回归。
+
+最终发布目录的应用已另行启动实际RAW裁剪界面；原用户进程保持运行。分发包不包含原模型/keys/明文配置/未启用实验模块。
