@@ -1,8 +1,11 @@
 # PixelMaster Qt6
 
-PixelMaster now uses a native Qt6 Widgets desktop UI. The deterministic pixel
-engine remains in Rust + Halide and is exposed to Qt through the narrow C ABI
-in `src-tauri/engine/src/capi.rs`.
+PixelMaster provides a native Qt6 Widgets desktop UI alongside the existing GPUI
+entry point. PixCake's original styles and assets are integrated into the Qt shell;
+the deterministic pixel engine remains in Rust + Halide and is exposed through
+the native C ABI in `src-tauri/engine/src/capi.rs`. See
+[`docs/plans/pixcake-qt-port.md`](../docs/plans/pixcake-qt-port.md) for provenance,
+compatibility boundaries and the real workflow checks.
 
 ## Fast development build
 
@@ -42,7 +45,7 @@ full UI screenshot.
 - `panels/AdjustmentPanel` - RGB histogram plus exposure, contrast, highlights,
   shadows, whites, blacks, temperature, tint, and HSL controls
 - `panels/LocalTonePanel` - person/background + semantic selector and 12 local controls
-- `panels/PortraitPanel` - the 10 portrait controls that currently reach Halide
+- `panels/PortraitPanel` - 25 existing portrait controls in four sections
 - `panels/FilmstripPanel` - asynchronous RAW/raster thumbnails and photo selection
 - `widgets/HistogramWidget` - live RGB histogram from the rendered Qt frame
 - `widgets/ResetSlider` - double-click reset slider
@@ -62,4 +65,4 @@ and JPEG encoding; Qt never reimplements image processing.
 
 Levels, Color Editor, and Color Grading are intentionally removed from both
 Qt and the Halide render graph. Their ABI slots remain reserved where required
-by the fixed 256-float compatibility contract.
+by the shared render-parameter compatibility contract.
