@@ -44,6 +44,8 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/generator/graph/detail.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/portrait.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/portraiture_cpu.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/moisturizing.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/hlfreq.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/composition.h",
         "src-tauri/pm-halide-worker/halide/upstream-sources.toml",
         "src-tauri/pm-halide-worker/halide/schedule/preview.h",
@@ -54,6 +56,8 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/runtime/ai_bridge.cpp",
         "src-tauri/pm-halide-worker/halide/tests/generator_contract.cpp",
         "src-tauri/pm-halide-worker/halide/tests/portraiture_cpu_contract.cpp",
+        "src-tauri/pm-halide-worker/halide/tests/moisturizing_contract.cpp",
+        "src-tauri/pm-halide-worker/halide/tests/hlfreq_contract.cpp",
     ] {
         println!("cargo:rerun-if-changed={}", repo_root.join(path).display());
     }

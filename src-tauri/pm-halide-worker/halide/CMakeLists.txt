@@ -201,6 +201,14 @@ add_executable(pm_portraiture_cpu_contract tests/portraiture_cpu_contract.cpp)
 target_link_libraries(pm_portraiture_cpu_contract PRIVATE Halide::Halide)
 target_compile_options(pm_portraiture_cpu_contract PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME pm_portraiture_cpu_contract COMMAND pm_portraiture_cpu_contract)
+add_executable(pm_moisturizing_contract tests/moisturizing_contract.cpp)
+target_link_libraries(pm_moisturizing_contract PRIVATE Halide::Halide)
+target_compile_options(pm_moisturizing_contract PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pm_moisturizing_contract COMMAND pm_moisturizing_contract)
+add_executable(pm_hlfreq_contract tests/hlfreq_contract.cpp)
+target_link_libraries(pm_hlfreq_contract PRIVATE Halide::Halide)
+target_compile_options(pm_hlfreq_contract PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pm_hlfreq_contract COMMAND pm_hlfreq_contract)
 
 add_custom_target(pm_u1_artifacts ALL
   DEPENDS pm_custom_mask_raster pm_custom_mask_overlay pm_custom_mask_contract
@@ -218,6 +226,7 @@ add_custom_target(pm_u1_artifacts ALL
           pm_u4_mask_cache pm_u4_render_geometry
           pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr pm_u3_generator_contract
           pm_lightcraft_color_contract pm_portraiture_cpu_contract
+          pm_moisturizing_contract pm_hlfreq_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE}
           ${PM_U5_PREVIEW_HEADER} ${PM_U5_PREVIEW_C_SOURCE}
           ${PM_U5_PREVIEW_DEVICE_CODE}

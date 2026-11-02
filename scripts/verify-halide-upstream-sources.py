@@ -49,6 +49,10 @@ GRAPH_HEADERS = (
     "generator/graph/portraiture_cpu.h",
     "generator/graph/composition.h",
 )
+RECOVERED_HEADERS = (
+    "generator/graph/moisturizing.h",
+    "generator/graph/hlfreq.h",
+)
 FORBIDDEN_GRAPH_TOKENS = (
     "HALIDE_REGISTER_GENERATOR",
     "Generator<",
@@ -94,7 +98,7 @@ def git_bytes(source_root: Path, commit: str, path: str) -> bytes:
 
 
 def validate_graph_boundaries(halide_dir: Path) -> None:
-    for relative in GRAPH_HEADERS:
+    for relative in GRAPH_HEADERS + RECOVERED_HEADERS:
         path = halide_dir / relative
         if not path.is_file():
             fail(f"missing compile-time graph module: {relative}")

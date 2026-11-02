@@ -42,6 +42,10 @@ const GRAPH_PORTRAIT_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/graph/portrait.h");
 const GRAPH_PORTRAITURE_CPU_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/graph/portraiture_cpu.h");
+const GRAPH_MOISTURIZING_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/graph/moisturizing.h");
+const GRAPH_HLFREQ_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/graph/hlfreq.h");
 const GRAPH_COMPOSITION_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/graph/composition.h");
 const UPSTREAM_SOURCES: &[u8] =
@@ -62,6 +66,10 @@ const GENERATOR_CONTRACT_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/tests/generator_contract.cpp");
 const PORTRAITURE_CPU_CONTRACT_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/tests/portraiture_cpu_contract.cpp");
+const MOISTURIZING_CONTRACT_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/tests/moisturizing_contract.cpp");
+const HLFREQ_CONTRACT_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/tests/hlfreq_contract.cpp");
 const RESOURCE_BUDGET_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/resource-budget.toml");
 const CMAKE_SOURCE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/CMakeLists.txt");
@@ -678,6 +686,10 @@ fn embedded_source_hashes() -> AotSourceHashes {
             GRAPH_PORTRAITURE_CPU_SOURCE,
         ),
         ("graph_composition_sha256", GRAPH_COMPOSITION_SOURCE),
+        ("graph_moisturizing_sha256", GRAPH_MOISTURIZING_SOURCE),
+        ("graph_hlfreq_sha256", GRAPH_HLFREQ_SOURCE),
+        ("moisturizing_contract_sha256", MOISTURIZING_CONTRACT_SOURCE),
+        ("hlfreq_contract_sha256", HLFREQ_CONTRACT_SOURCE),
         ("upstream_sources_sha256", UPSTREAM_SOURCES),
         ("upstream_verifier_sha256", UPSTREAM_VERIFIER_SOURCE),
         ("preview_schedule_sha256", PREVIEW_SCHEDULE_SOURCE),
@@ -1222,7 +1234,7 @@ mod tests {
     #[test]
     fn checked_in_source_manifest_matches_every_embedded_source() {
         let source = current_source_identity().unwrap();
-        assert_eq!(source.sources.len(), 30);
+        assert_eq!(source.sources.len(), 34);
 
         let mut substituted = source.sources.clone();
         substituted.insert("tone_color_sha256".to_owned(), "0".repeat(64));

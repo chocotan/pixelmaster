@@ -201,6 +201,10 @@ verify_source "src-tauri/pm-halide-worker/halide/generator/graph/detail.h" graph
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/portrait.h" graph_portrait_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/portraiture_cpu.h" graph_portraiture_cpu_sha256
 verify_source "src-tauri/pm-halide-worker/halide/tests/portraiture_cpu_contract.cpp" portraiture_cpu_contract_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/moisturizing.h" graph_moisturizing_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/hlfreq.h" graph_hlfreq_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/moisturizing_contract.cpp" moisturizing_contract_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/hlfreq_contract.cpp" hlfreq_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/composition.h" graph_composition_sha256
 verify_source "src-tauri/pm-halide-worker/halide/upstream-sources.toml" upstream_sources_sha256
 verify_source "scripts/verify-halide-upstream-sources.py" upstream_verifier_sha256
@@ -902,6 +906,10 @@ graph_detail_sha256=$(manifest_value graph_detail_sha256)
 graph_portrait_sha256=$(manifest_value graph_portrait_sha256)
 graph_portraiture_cpu_sha256=$(manifest_value graph_portraiture_cpu_sha256)
 portraiture_cpu_contract_sha256=$(manifest_value portraiture_cpu_contract_sha256)
+graph_moisturizing_sha256=$(manifest_value graph_moisturizing_sha256)
+graph_hlfreq_sha256=$(manifest_value graph_hlfreq_sha256)
+moisturizing_contract_sha256=$(manifest_value moisturizing_contract_sha256)
+hlfreq_contract_sha256=$(manifest_value hlfreq_contract_sha256)
 graph_composition_sha256=$(manifest_value graph_composition_sha256)
 remove_cache_sha256=$(manifest_value remove_cache_sha256)
 graph_remove_sha256=$(manifest_value graph_remove_sha256)
