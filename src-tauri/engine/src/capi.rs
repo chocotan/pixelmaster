@@ -104,7 +104,7 @@ pub struct PmAdjustments {
     pub mouth_width: f32,
     /// 1 = apply tone curves (default), 0 = bypass (pre-curve reference).
     pub apply_curve: f32,
-    /// Independent PixCake neutral-gray depth; skin_smooth keeps PortraitureCPU.
+    /// Legacy editor stereo control; original effect binding remains under correction.
     pub neutral_gray_stereoscopic: f32,
     pub body_skin_uniform: f32,
     pub dark_circle: f32,
@@ -146,59 +146,7 @@ fn store_error(boxed: &mut EngineBox, error: anyhow::Error) -> *const c_char {
     ptr
 }
 
-fn merge_json(target: &mut serde_json::Value, update: serde_json::Value) {
-    match (target, update) {
-        (serde_json::Value::Object(target), serde_json::Value::Object(update)) => {
-            for (key, value) in update {
-                merge_json(target.entry(key).or_insert(serde_json::Value::Null), value);
-            }
-        }
-        (serde_json::Value::Array(target), serde_json::Value::Array(update)) => {
-            target.resize(update.len(), serde_json::Value::Null);
-            for (target, value) in target.iter_mut().zip(update) {
-                merge_json(target, value);
-            }
-        }
-        (target, update) => *target = update,
-    }
-}
-
-fn typed_params(document: &serde_json::Value) -> anyhow::Result<AdjustParams> {
-    let mut known = document.clone();
-    if let Some(crop) = known.get_mut("crop") {
-        let mut schema = serde_json::to_value(crate::crop::CropSettings::default())?;
-        schema["aspect"] = serde_json::to_value(crate::crop::CropAspect::Custom { width: 1.0, height: 1.0 })?;
-        fn retain_known(value: &mut serde_json::Value, schema: &serde_json::Value) {
-            if let (Some(object), Some(fields)) = (value.as_object_mut(), schema.as_object()) {
-                object.retain(|key, value| {
-                    if let Some(field) = fields.get(key) {
-                        retain_known(value, field);
-                        true
-                    } else {
-                        false
-                    }
-                });
-            }
-        }
-        // Crop's strict serde schema must not erase extension metadata from the document.
-        retain_known(crop, &schema);
-    }
-    let params: AdjustParams = serde_json::from_value(known)?;
-    params.crop.validate(crate::crop::SourceSize { width: 1, height: 1 })
-        .map_err(anyhow::Error::msg)?;
-    Ok(params)
-}
-
-fn normalized_params_json(json: &[u8]) -> anyhow::Result<serde_json::Value> {
-    anyhow::ensure!(json.len() <= 16 * 1024 * 1024, "parameter JSON exceeds 16 MiB");
-    let mut document: serde_json::Value = serde_json::from_slice(json)?;
-    anyhow::ensure!(document.is_object(), "parameters must be a JSON object");
-    let params = typed_params(&document)?;
-    crate::halide_params::validate_finite_params(&params)?;
-    // Canonicalize known fields (including migrated banks), retaining unknown nested keys.
-    merge_json(&mut document, serde_json::to_value(params)?);
-    Ok(document)
-}
+use crate::parameter_document::{merge_json, normalized_params_json, typed_params};
 
 unsafe fn effective_params(
     document: &mut serde_json::Value,
@@ -1015,7 +963,7 @@ pub unsafe extern "C" fn pm_thumbnail_jpeg(path: *const c_char, max_dim: u32) ->
     }
 }
 
-fn owned_bytes(bytes: Vec<u8>) -> *mut PmBytes {
+pub(crate) fn owned_bytes(bytes: Vec<u8>) -> *mut PmBytes {
     let mut bytes = bytes.into_boxed_slice();
     let data = bytes.as_mut_ptr();
     let len = bytes.len();

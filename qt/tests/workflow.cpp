@@ -1,7 +1,10 @@
+#include <QtWidgets>
+#define private public
 #include "MainWindow.h"
+#include "panels/CanvasPanel.h"
+#undef private
 #include "PortraitControls.h"
 #include "Theme.h"
-#include "panels/CanvasPanel.h"
 #include "panels/FilmstripPanel.h"
 #include "panels/PortraitPanel.h"
 
@@ -90,6 +93,20 @@ int main(int argc, char **argv) {
         require(savedPhoto(projectPath, 0)["params"].toObject()["skinSmooth"].toInt() == 50,
                 "skinSmooth persisted through current JSON key");
         QImage corrected = canvas->grab().toImage();
+        if (corrected == neutral) {
+            const auto adjustments = canvas->currentAdjustments();
+            quint64 coverage = 0, protection = 0;
+            for (int y = 0; y < canvas->faceMask_.height(); ++y) {
+                const auto *row = canvas->faceMask_.constScanLine(y);
+                for (int x = 0; x < canvas->faceMask_.width(); ++x) {
+                    coverage += row[x * 4];
+                    protection += row[x * 4 + 1];
+                }
+            }
+            std::fprintf(stderr, "RAW pixel diagnostic: strength=%g mask=%dx%d coverage=%llu protection=%llu pending=%d frame=%dx%d\n",
+                adjustments.skin_smooth, canvas->faceMask_.width(), canvas->faceMask_.height(), coverage, protection,
+                window.pendingSidecars_, window.canvasFrame_.width(), window.canvasFrame_.height());
+        }
         require(corrected != neutral, "UI input produces changed canvas pixels");
         require(window.grab().save(output.filePath("portrait-smoothing-50.png")), "save changed UI screenshot");
         value->setValue(0);

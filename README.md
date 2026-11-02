@@ -20,6 +20,8 @@ AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现�
 | `docs/12-Qt工程缩放与RAW-D65修复验证.md` | 工程首页、滚轮缩放、清晰度核查与 RAW 白点色度域修复 |
 | `docs/13-gpui迁移验证报告.md` | gpui 全量迁移：功能测试矩阵、性能基准、评审修复记录、回归入口 |
 | `docs/plans/pixcake-qt-port.md` | PixCake Qt 资源来源、原生桥接、运行与真实工作流验收 |
+| `docs/plans/qt-full-editing.md` | Qt 裁剪、共享历史、预设、批导及真实像素回归 |
+| `docs/plans/full-completion-status.md` | 全量开发已完成部分、原版算法纠正与未完成阻塞 |
 | `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
 | `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |
 | `design/` | UI 设计系统 + 高保真设计稿（打开 `design/index.html`） |
@@ -62,7 +64,9 @@ PM_MODELS="$PWD/models" ./build/qt-build/pixelmaster-qt \
   example-arw/DSC08947.ARW --tab 2
 ```
 
-资源提取清单位于 `qt/assets/source-manifest.json`；可用部分共 221 份资源，包含 4 份原始 QSS 与其完整图标依赖。Qt 界面移植不代表 PixCake 全部美颜算法已经移植；算法完成状态见 `docs/plans/pixcake-full-beauty-port.md`。
+Qt 已接入裁剪／旋转／拉直、逐照片撤销重做与历史跳转、共享 `.pmpreset` 效果预设，以及带取消和逐图错误反馈的批量 JPEG 导出。工程、历史与预设的数据模型由 GPUI 和 Qt 共享，未知参数与裁剪元数据保留。JPEG 导出路径需要 `.jpg` 或 `.jpeg`；`--grab` 生成界面 PNG。
+
+资源提取清单位于 `qt/assets/source-manifest.json`；可用部分共 221 份资源，包含 4 份原始 QSS 与其完整图标依赖。Qt 界面移植不代表 PixCake 全部美颜算法已经移植；新恢复原配置已纠正此前中性灰与水润 CPU 核心的归属，算法完成状态见 `docs/plans/pixcake-full-beauty-port.md`。
 
 ## 引擎工具（src-tauri/engine）
 
@@ -116,6 +120,9 @@ PM_SMOKE_RAW=example-arw/DSC08947.ARW scripts/verify-release.sh
 
 # 三worker、打包与启动签发链（Qt/deb 段待移植为 gpui bundle，见脚本头注释）
 scripts/verify-halide-release.sh
+
+# Qt 原生回归（先以 PM_BUILD_QT_TESTS=ON 构建测试目标）
+xvfb-run -a ctest --test-dir build/qt-pixcake --output-on-failure
 
 # 仅在真实AMD GPU机器签发功能门；不包含长会话或性能SLA
 scripts/verify-halide-amd.sh

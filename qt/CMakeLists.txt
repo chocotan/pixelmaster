@@ -22,6 +22,14 @@ add_executable(pixelmaster-qt
     PortraitControls.h
     MainWindow.h
     MainWindow.cpp
+    MainWindowEditing.cpp
+    EditRequest.h
+    Presets.h
+    Presets.cpp
+    BatchExportJob.h
+    BatchExportJob.cpp
+    BatchExportDialog.h
+    BatchExportDialog.cpp
     AiRuntime.h
     AiRuntime.cpp
     ProjectStore.h
@@ -34,6 +42,10 @@ add_executable(pixelmaster-qt
     panels/GalleryPanel.cpp
     panels/CanvasPanel.h
     panels/CanvasPanel.cpp
+    panels/CropPanel.h
+    panels/CropPanel.cpp
+    panels/PresetPanel.h
+    panels/PresetPanel.cpp
     panels/AdjustmentPanel.h
     panels/AdjustmentPanel.cpp
     panels/LocalTonePanel.h
@@ -48,6 +60,8 @@ add_executable(pixelmaster-qt
     widgets/HistogramWidget.cpp
     widgets/CanvasView.h
     widgets/CanvasView.cpp
+    widgets/CropOverlay.h
+    widgets/CropOverlay.cpp
     widgets/CurveWidget.h
     widgets/CurveWidget.cpp
     widgets/HslGrid.h
@@ -70,7 +84,7 @@ set(PM_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src-tauri/target/release"
 if(DEFINED ENV{PM_WORKER_DIR} AND NOT "$ENV{PM_WORKER_DIR}" STREQUAL "")
     set(PM_WORKER_DIR "$ENV{PM_WORKER_DIR}" CACHE PATH "sealed Halide worker directory" FORCE)
 else()
-    set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/backend-workers-v31"
+    set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/backend-workers-v32"
         CACHE PATH "sealed Halide worker directory")
 endif()
 
@@ -98,10 +112,11 @@ target_link_libraries(pixelmaster-qt PRIVATE
 
 option(PM_BUILD_QT_TESTS "Build native Qt workflow acceptance targets" OFF)
 if(PM_BUILD_QT_TESTS)
+    enable_testing()
     find_package(Qt6 REQUIRED COMPONENTS Test)
     get_target_property(PM_QT_UI_SOURCES pixelmaster-qt SOURCES)
     list(REMOVE_ITEM PM_QT_UI_SOURCES main.cpp)
-    foreach(check workflow boundaries)
+    foreach(check workflow boundaries crop presets batch_export editing stability)
         add_executable(pm_qt_${check} EXCLUDE_FROM_ALL tests/${check}.cpp ${PM_QT_UI_SOURCES})
         target_include_directories(pm_qt_${check} PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/panels
@@ -111,6 +126,14 @@ if(PM_BUILD_QT_TESTS)
         target_link_libraries(pm_qt_${check} PRIVATE pm_engine
             Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Concurrent Qt6::Svg Qt6::Test)
         set_target_properties(pm_qt_${check} PROPERTIES BUILD_RPATH "${PM_ENGINE_DIR}")
+        if(NOT check STREQUAL "workflow")
+            if(check STREQUAL "batch_export")
+                add_test(NAME pm_qt_${check} COMMAND pm_qt_${check} $<TARGET_FILE:pixelmaster-qt>)
+            else()
+                add_test(NAME pm_qt_${check} COMMAND pm_qt_${check})
+            endif()
+            set_tests_properties(pm_qt_${check} PROPERTIES RUN_SERIAL TRUE TIMEOUT 900)
+        endif()
     endforeach()
 endif()
 

@@ -20,6 +20,9 @@ class FilmstripPanel;
 class GalleryPanel;
 class HistogramWidget;
 class LocalTonePanel;
+class CropPanel;
+class CropOverlay;
+class PresetPanel;
 class PortraitPanel;
 class QLabel;
 class QLineEdit;
@@ -107,6 +110,13 @@ private:
     void uploadReshapeGeometry();
     void scheduleProjectSave();
     bool saveProjectNow();
+    QWidget *buildHistoryPanel();
+    void refreshHistory();
+    void applyHistory(const QString &action, int step = -1);
+    void restoreCurrentPhoto(bool replayAnalysis = true);
+    bool beginCrop();
+    void finishCrop(bool apply, const QJsonObject &crop = {});
+    void openBatchExport();
 
     GalleryPanel *gallery_ = nullptr;
     QStackedWidget *pages_ = nullptr;
@@ -123,12 +133,20 @@ private:
     QPushButton *libraryMode_ = nullptr;
     QPushButton *refineMode_ = nullptr;
     QStackedWidget *rightStack_ = nullptr;
-    QToolButton *tabButtons_[3] = {};
+    QToolButton *tabButtons_[6] = {};
     HistogramWidget *histogram_ = nullptr;
     QAction *backAction_ = nullptr;
     QAction *importAction_ = nullptr;
     QAction *exportAction_ = nullptr;
     QAction *reanalyzeAction_ = nullptr;
+    QAction *undoAction_ = nullptr;
+    QAction *redoAction_ = nullptr;
+    QAction *batchExportAction_ = nullptr;
+    QListWidget *historyList_ = nullptr;
+    CropPanel *crop_ = nullptr;
+    CropOverlay *cropOverlay_ = nullptr;
+    PresetPanel *presets_ = nullptr;
+    bool cropPreviewReady_ = false;
     CanvasPanel *canvas_ = nullptr;
     AdjustmentPanel *adjustments_ = nullptr;
     LocalTonePanel *localTone_ = nullptr;
@@ -161,6 +179,7 @@ private:
     int customMaskWidth_ = 0;
     int customMaskHeight_ = 0;
     int customBankGeneration_ = 0;
+    int pendingSidecars_ = 0;
     QSet<int> uploadedLocalCurves_; // record*4+channel currently in the engine
     enum class DragMode : int {
         Idle = -1,
@@ -186,6 +205,7 @@ private:
     bool brushCursorValid_ = false;
 
 protected:
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void closeEvent(QCloseEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
 };

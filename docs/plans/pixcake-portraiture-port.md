@@ -1,8 +1,12 @@
 # PixCake PortraitureCPU 移植与验证
 
+## 新证据纠正
+
+恢复原效果配置后已证明：`PortraitureCPU` 属于90002/90010水润磨皮路径，中性灰实际走 `SkinUnifyPipeline` / `SkinDBPipeline`。本文早期生产参数绑定的功能归属错误，**以下内核合同、预览/导出像素一致性仅证明旧绑定实现的内部一致，不能作为原版中性灰完成验收**。正确水润还需固定参数 `[0,0,0,20,3]`、七层强度、原ROI/194点保护图与独立degree整数混合，详见 `build/runtime/pixcake-water-cpu/FINDINGS.md` 和完整美颜清单。
+
 ## 范围
 
-目标是把 `pixcake_2.zip` 中 `pix-worker.exe` 的真实 `TSAI::PortraitureCPU` 中性灰磨皮核心移植到 PixelMaster 现有 Halide 像素引擎，而不是继续调用旧的自研频带磨皮。预览、导出和 HDR 仍使用同一个 AOT worker；没有 Rust RGB 渲染旁路、Wine、模型解密或第二套导出器。
+本记录描述 `pixcake_2.zip` 中 `pix-worker.exe` 的 `TSAI::PortraitureCPU` 已恢复内核及旧生产绑定。预览、导出和 HDR 使用同一个 AOT worker；没有 Rust RGB 渲染旁路、Wine 或第二套导出器。后来模型与效果配置已在授权范围内恢复，具体进展另见模型恢复与完整美颜记录。
 
 分析对象 SHA-256：`509d22938469906d353d44c355f4aa1e445f81ea56ca288a540ae5553cc96b84`。
 
@@ -60,5 +64,5 @@
 
 发布启动前记录：
 
-- 4688×7028 原图的 2732×4096 preview 在 root/global CUDA 路径约 5.8 秒/帧，功能正确但尚不是实时预览；导出分块会重复全画布金字塔计算，后续需要缓存或调度优化。
+- v31 发布前曾记录 4688×7028 原图的 2732×4096 preview 约 5.8 秒／帧。后续独立调度实验已把相同受控全尺寸输入的 CUDA AOT 稳态从约 109 ms 降到约 14.4 ms，完整像素逐字节相同；首次驱动编译仍可能数秒。详见 [性能复核](pixcake-portraiture-performance.md)。新 schedule 尚待整合发布，分块导出重复全画布金字塔的问题仍未解决。
 - 完整美颜其他算法仍按 `pixcake-full-beauty-port.md` 逐项移植，本磨皮里程碑不代表全部美颜完成。

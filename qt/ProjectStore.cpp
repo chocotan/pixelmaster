@@ -1,4 +1,5 @@
 #include "ProjectStore.h"
+#include "EditRequest.h"
 
 #include <QDir>
 #include <QFile>
@@ -93,13 +94,22 @@ bool ProjectStore::load(const QString &path, QString *error) {
         if (error) *error = QStringLiteral("工程文件损坏或版本不受支持");
         return false;
     }
+    const auto candidates = document.object()["photos"].toArray();
+    for (const auto &value : candidates) {
+        const auto photo = value.toObject();
+        if (!photo["history"].toObject()["steps"].toArray().isEmpty() &&
+            nativeEdit(pm_edit_history_json, {{"op", "validate"}, {"photo", photo}}, error).isEmpty())
+            return false;
+    }
     path_ = QFileInfo(path).absoluteFilePath();
     document_ = document;
+    editBefore_ = {};
+    editing_ = false;
     return true;
 }
 
-bool ProjectStore::save(QString *error) const {
-    if (!isLoaded()) return false;
+bool ProjectStore::save(QString *error) {
+    if (!isLoaded() || !flushHistory(error)) return false;
     QSaveFile file(path_);
     if (!file.open(QIODevice::WriteOnly) ||
         file.write(document_.toJson(QJsonDocument::Indented)) < 0 || !file.commit()) {
@@ -136,6 +146,7 @@ void ProjectStore::setCurrentIndex(int index) {
 }
 
 void ProjectStore::setParam(int index, const QString &key, double value) {
+    rememberEdit(index);
     QJsonArray items = photos();
     if (index < 0 || index >= items.size()) return;
     QJsonObject photo = items[index].toObject();
@@ -148,6 +159,7 @@ void ProjectStore::setParam(int index, const QString &key, double value) {
 
 void ProjectStore::setObjectParam(int index, const QString &key,
                                   const QJsonObject &value) {
+    rememberEdit(index);
     QJsonArray items = photos();
     if (index < 0 || index >= items.size()) return;
     QJsonObject photo = items[index].toObject();
@@ -160,6 +172,7 @@ void ProjectStore::setObjectParam(int index, const QString &key,
 
 void ProjectStore::setHsl(int index, int sector, int component, double value) {
     if (sector < 0 || sector >= 8 || component < 0 || component >= 3) return;
+    rememberEdit(index);
     QJsonArray items = photos();
     if (index < 0 || index >= items.size()) return;
     QJsonObject photo = items[index].toObject();
@@ -178,6 +191,7 @@ void ProjectStore::setHsl(int index, int sector, int component, double value) {
 
 void ProjectStore::setCurve(int index, int channel, const QJsonArray &points) {
     if (channel < 0 || channel >= 4) return;
+    rememberEdit(index);
     QJsonArray items = photos();
     if (index < 0 || index >= items.size()) return;
     QJsonObject photo = items[index].toObject();
@@ -191,9 +205,78 @@ void ProjectStore::setCurve(int index, int channel, const QJsonArray &points) {
     setPhotos(items);
 }
 
+void ProjectStore::rememberEdit(int index) {
+    if (index >= 0 && index < photoCount() && !editBefore_.contains(index))
+        editBefore_.insert(index, photoObject(index));
+}
+
+bool ProjectStore::beginEdit(QString *error) {
+    if (editing_) return true;
+    if (!flushHistory(error)) return false;
+    editing_ = true;
+    return true;
+}
+
+bool ProjectStore::endEdit(QString *error) {
+    editing_ = false;
+    return flushHistory(error);
+}
+
+bool ProjectStore::flushHistory(QString *error) {
+    const auto pending = editBefore_;
+    for (auto it = pending.begin(); it != pending.end(); ++it) {
+        const auto after = photoObject(it.key());
+        if (after != it.value()) {
+            const auto response = nativeEdit(pm_edit_history_json,
+                {{"op", "record"}, {"before", it.value()}, {"after", after}}, error);
+            if (response.isEmpty()) return false;
+            writePhoto(it.key(), response["photo"].toObject());
+        }
+    }
+    if (!editing_) editBefore_.clear();
+    return true;
+}
+
+QJsonObject ProjectStore::photoObject(int index) const {
+    const auto items = photos();
+    return index >= 0 && index < items.size() ? items[index].toObject() : QJsonObject();
+}
+
+void ProjectStore::writePhoto(int index, const QJsonObject &photo) {
+    auto items = photos();
+    if (index < 0 || index >= items.size()) return;
+    items[index] = photo;
+    setPhotos(items);
+}
+
+bool ProjectStore::replacePhoto(int index, const QJsonObject &photo, QString *error) {
+    if (!endEdit(error)) return false;
+    if (photoObject(index).isEmpty() || photo["path"] != photoObject(index)["path"]) {
+        if (error) *error = QStringLiteral("不能将编辑状态应用到另一张照片");
+        return false;
+    }
+    const auto response = nativeEdit(pm_edit_history_json,
+        {{"op", "validate"}, {"photo", photo}}, error);
+    if (response.isEmpty()) return false;
+    writePhoto(index, response["photo"].toObject());
+    return true;
+}
+
+bool ProjectStore::applyHistory(const QString &action, int step, QString *error) {
+    if (!endEdit(error) || currentIndex() < 0) return false;
+    QJsonObject request{{"op", action}, {"photo", photoObject(currentIndex())}};
+    if (step >= 0) request["index"] = step;
+    const auto response = nativeEdit(pm_edit_history_json, request, error);
+    if (response.isEmpty()) return false;
+    writePhoto(currentIndex(), response["photo"].toObject());
+    return true;
+}
+
 void ProjectStore::clear() {
     path_.clear();
     document_ = QJsonDocument();
+    editBefore_ = {};
+    editing_ = false;
 }
 
 QString ProjectStore::name() const { return QFileInfo(path_).completeBaseName(); }

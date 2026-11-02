@@ -163,6 +163,10 @@ mod serde_local_curve_active {
 
 #[cfg(feature = "native-capi")]
 pub mod capi;
+#[cfg(feature = "native-capi")]
+pub mod edit_capi;
+#[cfg(feature = "native-capi")]
+pub mod crop_capi;
 
 // Fixed 64-bit native ABI; Qt headers assert these layouts independently.
 pub const PM_FRAME_SIZE: usize = 32;
@@ -175,6 +179,9 @@ pub const PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET: usize = 16256;
 
 pub mod backend_selection;
 pub mod crop;
+pub mod project;
+pub mod presets;
+mod parameter_document;
 pub mod decode;
 pub mod halide_client;
 pub mod halide_engine;

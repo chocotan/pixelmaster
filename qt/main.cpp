@@ -87,9 +87,9 @@ int main(int argc, char *argv[]) {
     if (!photoPath.isEmpty() && !window.openPhotoFromCli(photoPath)) {
         return 2;
     }
-    window.setRightTabFromCli(rightTab);
     const bool hasSource = !projectPath.isEmpty() || !photoPath.isEmpty() || !importPaths.isEmpty();
     if (hasSource && !window.waitForReady()) return 5;
+    window.setRightTabFromCli(rightTab);
     if (zoom != 1.0) window.setZoomFromCli(zoom);
     if (hasSource) {
         if (adjustField >= 0) {

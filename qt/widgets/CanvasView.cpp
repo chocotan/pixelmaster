@@ -54,13 +54,23 @@ void CanvasView::paintEvent(QPaintEvent *) {
     const QRectF target = imageRect();
     painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
     painter.drawImage(target, image_);
-    if (!overlay_.isNull()) {
-        painter.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        painter.drawImage(target, overlay_);
-    }
-    if (editPaintHook_) {
+    if (!overlay_.isNull() || editPaintHook_) {
         painter.save();
-        editPaintHook_(painter, target);
+        painter.setClipRect(target);
+        bool invertible = false;
+        const auto sourceToOutput = outputToSource_.inverted(&invertible);
+        if (invertible && !outputToSource_.isIdentity()) {
+            const QPolygonF source{target.topLeft(), target.topRight(), target.bottomRight(), target.bottomLeft()};
+            QPolygonF output;
+            for (const QPointF &point : {QPointF(0, 0), QPointF(1, 0), QPointF(1, 1), QPointF(0, 1)}) {
+                const auto uv = sourceToOutput.map(point);
+                output << QPointF(target.x() + uv.x() * target.width(), target.y() + uv.y() * target.height());
+            }
+            QTransform mapping;
+            if (QTransform::quadToQuad(source, output, mapping)) painter.setWorldTransform(mapping, true);
+        }
+        if (!overlay_.isNull()) painter.drawImage(target, overlay_);
+        if (editPaintHook_) editPaintHook_(painter, target);
         painter.restore();
     }
 }
@@ -94,14 +104,30 @@ QPointF CanvasView::toImage(const QPointF &widgetPos) const {
     return (widgetPos - imageRect().topLeft()) / scale;
 }
 
+QPointF CanvasView::toEditImage(const QPointF &widgetPos) const {
+    const auto point = toImage(widgetPos);
+    if (image_.isNull()) return point;
+    const auto source = outputToSource_.map(QPointF(point.x() / image_.width(), point.y() / image_.height()));
+    return {source.x() * image_.width(), source.y() * image_.height()};
+}
+
 qreal CanvasView::imageUnitsPerWidgetPixel() const {
     const qreal scale = fitScale() * zoom_;
     return scale > 0.0 ? 1.0 / scale : 1.0;
 }
 
+QPointF CanvasView::sourceTolerance(qreal widgetPixels) const {
+    const auto target = imageRect();
+    if (target.isEmpty()) return {};
+    const qreal dx = widgetPixels / target.width();
+    const qreal dy = widgetPixels / target.height();
+    return {std::hypot(outputToSource_.m11() * dx, outputToSource_.m21() * dy),
+            std::hypot(outputToSource_.m12() * dx, outputToSource_.m22() * dy)};
+}
+
 void CanvasView::mousePressEvent(QMouseEvent *event) {
     if (event->button() == Qt::LeftButton && !image_.isNull()) {
-        if (editHooks_.press && editHooks_.press(toImage(event->position()))) {
+        if (editHooks_.press && editHooks_.press(toEditImage(event->position()))) {
             editDragging_ = true;
             event->accept();
             return;
@@ -122,11 +148,11 @@ void CanvasView::mousePressEvent(QMouseEvent *event) {
 
 void CanvasView::mouseMoveEvent(QMouseEvent *event) {
     if (!image_.isNull() && editHooks_.hover) {
-        editHooks_.hover(toImage(event->position()));
+        editHooks_.hover(toEditImage(event->position()));
         update();
     }
     if (editDragging_) {
-        if (editHooks_.move) editHooks_.move(toImage(event->position()));
+        if (editHooks_.move) editHooks_.move(toEditImage(event->position()));
         event->accept();
         return;
     }

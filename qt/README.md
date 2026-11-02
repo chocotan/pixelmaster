@@ -46,6 +46,10 @@ full UI screenshot.
   shadows, whites, blacks, temperature, tint, and HSL controls
 - `panels/LocalTonePanel` - person/background + semantic selector and 12 local controls
 - `panels/PortraitPanel` - 25 existing portrait controls in four sections
+- `panels/CropPanel` + `widgets/CropOverlay` - source-space crop handles, aspect locks, rotation, straighten, flip, apply/cancel through the existing engine geometry
+- `MainWindowEditing` - per-photo persistent undo/redo/history, gesture transactions and editor tool wiring
+- `panels/PresetPanel` + `Presets` - shared `.pmpreset` v1 capture, validation, storage and selective application
+- `BatchExportJob` + `BatchExportDialog` - cancellable real-app batch JPEG export from private project snapshots
 - `panels/FilmstripPanel` - asynchronous RAW/raster thumbnails and photo selection
 - `widgets/HistogramWidget` - live RGB histogram from the rendered Qt frame
 - `widgets/ResetSlider` - double-click reset slider
@@ -61,7 +65,15 @@ and enables per-face reshape only after analysis succeeds. Set `PM_MODELS` when 
 are not in the repository/app `models` directory.
 
 The Export action calls the Rust C ABI for full-resolution tiled Halide rendering
-and JPEG encoding; Qt never reimplements image processing.
+and JPEG encoding; paths must end in `.jpg` or `.jpeg`. It waits for current AI,
+custom-mask and geometry tasks before exporting. Qt never reimplements product
+image processing. The engine now owns the existing project/history/preset data
+models shared by both frontends; Qt uses narrow JSON edit operations for them.
+
+See [`qt-full-editing.md`](../docs/plans/qt-full-editing.md) for native tests,
+keyboard shortcuts, source affine handling and verification limits. Release
+layout and host ABI requirements are in
+[`qt-release-packaging.md`](../docs/plans/qt-release-packaging.md).
 
 Levels, Color Editor, and Color Grading are intentionally removed from both
 Qt and the Halide render graph. Their ABI slots remain reserved where required

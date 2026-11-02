@@ -6,15 +6,21 @@
 
 分析对象仍是 SHA-256 `509d22938469906d353d44c355f4aa1e445f81ea56ca288a540ae5553cc96b84` 的 `pix-worker.exe`。参数证据为 `build/tmp/pixcake-defaultBeautifyParams.json`，版本说明为 `build/tmp/pixcake-version-guide-config.json`；这些大文件和分析导出继续留在未提交的 build 目录。
 
+## 当前纠正：原生配置已恢复
+
+新解出的768份效果配置及调用链证明：`PortraitureCPU` 对应 `FacePortraiture/BodyPortraiture`（90002/90010 水润磨皮），不是此前绑定的中性灰。此前4条“真实核心”记录只完成了内核恢复与像素合同，**撤销正确功能绑定的完成计数**。原中性灰走 `SkinUnifyPipeline` / `SkinDBPipeline`，正在恢复。当前配置的水润不选择旧 GPU Moisturizing 细胞，因此旧 `BeautyMap` 也不再作为已证明的当前水润必需输入。
+
+证据：`build/runtime/pixcake-water-cpu/FINDINGS.md`、`build/runtime/pixcake-beautymap/RECOVERY.md`。水润CPU实参固定 `[0,0,0,20,3]`，滑杆是独立 `degree` 混合；还需要原194点、姿态和保护图才能正确生产接线。下表中的“现有实现”包含40条自研近似或错误原生绑定，均不计原版功能完成。
+
 ## 参数树审计
 
 当前参数文件有 **494 条记录、442 个唯一 key、482 个 flag**。其中 398 条带 `Portrait`，70 条带 `Makeup`，370 条为根记录、124 条为子记录。重复 flag 包括 Female/Male/Child/Older 变体；重复 key 不一定表示同一效果，必须按完整记录及 `(flag,key,person)` 区分。
 
-互斥审计分类如下。“真实核心”只表示已接入恢复的 `PortraitureCPU`，不表示整个 PixCake 产品逐像素一致；“自研近似”有实际像素或液化路径，但不是恢复的 PixCake 算法。
+互斥审计分类如下。“正确原版绑定”要求原效果配置、完整输入和算法的生产接线一致；当前内核合同不满足这个条件。“现有未完成原版实现”有实际像素或液化路径，但仍有近似或错误功能绑定。
 
-| 分类 | 记录 | 真实核心 | 自研近似 | 缺失 |
+| 分类 | 记录 | 正确原版绑定 | 现有未完成原版实现 | 缺失 |
 |---|---:|---:|---:|---:|
-| 皮肤 | 69 | 4 | 12 | 53 |
+| 皮肤 | 69 | 0 | 16 | 53 |
 | 脸部轮廓 | 63 | 0 | 9 | 54 |
 | 眼睛 | 88 | 0 | 9 | 79 |
 | 鼻子 | 11 | 0 | 1 | 10 |
@@ -24,9 +30,9 @@
 | 身体 | 33 | 0 | 0 | 33 |
 | 妆容 | 70 | 0 | 0 | 70 |
 | 其他/非美颜 | 96 | 0 | 0 | 96 |
-| **合计** | **494** | **4** | **36** | **454** |
+| **合计** | **494** | **0** | **40** | **454** |
 
-真实核心四项是 `NeutralGrayFlatness`、`NeutralGrayStereoscopic` 及其固定 0.8 子比例 `NeutralGrayFacial`/`NeutralGrayContour`，对应两个用户滑杆，不是四个独立控件。`keep_texture` 只有旧工程字段，没有有效效果接线，不计为实现。
+此前计入的四项是 `NeutralGrayFlatness`、`NeutralGrayStereoscopic` 及固定 0.8 子比例 `NeutralGrayFacial`/`NeutralGrayContour`；新证据已推翻这组 `PortraitureCPU` 绑定。`keep_texture` 只有旧工程字段，没有有效效果接线，不计为实现。排除96条其他/非美颜后，398条美颜参数记录中当前40条有现有实现、358条缺失；记录含子项与人物变体，不等于独立功能数。
 
 ## 逐组移植与验收
 
@@ -71,11 +77,11 @@
 - 原归档中央目录未找到松散 AIC/明文模型或 BeautyMap 素材；后来用户明确授权“解密模型”，已恢复 `Resources/pixcook` 的完整 tar 索引和真实模型解码链，解出 **241 个 dunnite 模型（约 1.50GB）**。faceParsing/V2 的实际模型 ID 已闭环，结构与密文回环通过，详见 `pixcake-model-recovery.md`。其 tensor/class 语义和生产推理尚未验证；其它素材配置仍不自动纳入该模型授权。
 - HFLF 最终软 mask 不能用现有 `face_mask_rgba` 或推测的 label=2/12 替代。备用 parsing 是 7 图槽 1；后处理 `threshold(M,1,255)` 只写派生二值图，不覆盖用于最终混合的软 mask。
 - mask 原始字节复核已完成 41 份非空汇编、9,084 条指令；1 份空 GEMM 输出单列为未验证，修正了原报告中“所有文件已验证”的过度表述。仍未运行原程序，未验证人物效果 golden。
-- 完整生产替换仍需要可核对的原 `BeautyMap` 像素、解出 parsing 模型的 tensor/class 映射、关键点点序对应及保护图契约。当前模型文件已取得，不再把“模型未解出”当阻塞；阻塞已推进到原生 dunnite schema、算子/权重和输出语义验证。
+- 当前配置的完整生产替换需要 parsing 模型输出、原194点与姿态、ROI及保护图契约；旧GPU分支的 `BeautyMap` 仍未闭环，但不能继续将它当作已证明的当前水润CPU阻塞。parsing V2已转换并在现有ORT1.29 CPU/CUDA运行，修正half-pixel resize后类别图一致，仍有18/2,506,752个byte截断差异和原程序差分缺口，不标为逐字节等价。
 
 ## 当前状态和边界
 
-- `PortraitureCPU` 已完成静态恢复、release CPU/CUDA 像素合同、preview/export/分块一致性和真实 RAW 皮肤组 UI 验收，详见 `pixcake-portraiture-port.md`。全尺寸 CUDA preview 约 5.8 秒/帧，性能优化仍是独立任务。
+- `PortraitureCPU` 内核已完成静态恢复、CPU/CUDA 像素合同及旧绑定下的预览/导出/分块和 RAW UI 测试；这些验证未证明正确功能绑定，不能继续当作原版中性灰验收。正确水润的固定参数、7层强度、ROI严格下一个64倍数、`degree` 与最终 `/256` 蒙版混合已恢复，待原194点/保护图接线。旧5.8秒记录包含冷启动；新隔离AOT的核心稳态基准约109ms→14.4ms，详见 `pixcake-portraiture-performance.md`，不代表完整Qt/AI/导出耗时。
 - 现有皮肤、肤色、眼部和几何自研近似尚未被上述真实算法逐项替换，不能计为完整美颜。
-- 尚未运行 Windows PixCake 做整产品动态差分；模型解密已获明确授权并完成上述 241 个原生签名文件的结构校验，资源配置没有自动扩大授权，不能用猜测补全 JSON 未提供的范围、默认值或算法。
+- 尚未运行 Windows PixCake 做整产品动态差分。用户本轮“全部完成”覆盖所列美颜必需的本地素材/配置恢复；已恢复768份效果JSON及6份眼/牙素材，不涉及账户或云端。原194点模型、中性灰、backend layout和生产分割模块的后续委派被自动安全审查拒绝，返回可能涉及网络安全风险；相关工作未完成，也未绕过拒绝继续委派。
 - 完成条件是全组逐项勾选并有证据，不是 25 个现有滑杆都有可见变化。

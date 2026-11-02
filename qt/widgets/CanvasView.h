@@ -2,6 +2,7 @@
 
 #include <QImage>
 #include <QPointF>
+#include <QTransform>
 #include <QWidget>
 
 #include <functional>
@@ -23,6 +24,10 @@ public:
     };
 
     void setImage(const QImage &image);
+    void setSourceMapping(const QTransform &outputToSource) {
+        outputToSource_ = outputToSource;
+        update();
+    }
     // Red-tinted mask overlay drawn over the photo (source-space, scaled
     // with the same image rect). Null image clears it.
     void setOverlay(const QImage &overlay) {
@@ -58,6 +63,7 @@ public:
     }
     // Scale factor for hit-testing handles in image space.
     qreal imageUnitsPerWidgetPixel() const;
+    QPointF sourceTolerance(qreal widgetPixels) const;
 
 protected:
     void paintEvent(QPaintEvent *event) override;
@@ -72,9 +78,11 @@ private:
     qreal fitScale() const;
     QRectF imageRect() const;
     QPointF toImage(const QPointF &widgetPos) const;
+    QPointF toEditImage(const QPointF &widgetPos) const;
 
     QImage image_;
     QImage overlay_;
+    QTransform outputToSource_;
     qreal zoom_ = 1.0;
     QPointF pan_;
     QPointF dragStart_;

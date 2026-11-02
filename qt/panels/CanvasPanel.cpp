@@ -4,12 +4,14 @@
 #include "LocalRecords.h"
 #include "PortraitControls.h"
 #include "pm_engine.h"
+#include "pm_crop.h"
 
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QLabel>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMetaObject>
@@ -79,10 +81,12 @@ CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
     originalButton_->hide();
     connect(originalButton_, &QToolButton::pressed, this, [this] {
         showOriginal_ = true;
+        image_->setSourceMapping({});
         if (!originalFrame_.isNull()) image_->setImage(originalFrame_);
     });
     connect(originalButton_, &QToolButton::released, this, [this] {
         showOriginal_ = false;
+        image_->setSourceMapping(lastFrameMapping_);
         if (!lastFrame_.isNull()) image_->setImage(lastFrame_);
         scheduleRender();
     });
@@ -120,6 +124,8 @@ CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
         renderInFlight_ = false;
         if (!result.image.isNull() && serial == renderSerial_) {
             lastFrame_ = result.image;
+            lastFrameMapping_ = result.sourceMapping;
+            image_->setSourceMapping(result.sourceMapping);
             image_->setImage(result.image);
             emit frameReady(result.image);
             emit rendered(result.gpuMs);
@@ -228,6 +234,8 @@ void CanvasPanel::clearPhoto() {
     }
     sourceWidth_ = sourceHeight_ = 0;
     lastFrame_ = originalFrame_ = {};
+    sourceMapping_ = lastFrameMapping_ = {};
+    image_->setSourceMapping({});
     showOriginal_ = false;
     customBank_.clear();
     customBankWidth_ = customBankHeight_ = 0;
@@ -333,6 +341,12 @@ bool CanvasPanel::renderIdle() const {
 }
 
 bool CanvasPanel::exportJpeg(const QString &path, int quality) {
+    const QString suffix = QFileInfo(path).suffix().toLower();
+    if (suffix != QLatin1String("jpg") && suffix != QLatin1String("jpeg")) {
+        std::fprintf(stderr, "[qt-export] JPEG export requires .jpg or .jpeg\n");
+        emit statusMessage(tr("JPEG 导出路径必须以 .jpg 或 .jpeg 结尾"));
+        return false;
+    }
     if (engine_ == nullptr || source_ == nullptr || loading_) {
         emit statusMessage(tr("没有可导出的照片"));
         return false;
@@ -604,6 +618,18 @@ void CanvasPanel::setLocalAdjustments(const PmAdjustments &adjustments) {
 
 void CanvasPanel::setParamsDocument(const QJsonObject &parameters) {
     if (engine_ == nullptr || enginePool_ == nullptr) return;
+    ++renderSerial_;
+    const QByteArray crop = QJsonDocument(parameters["crop"].toObject()).toJson(QJsonDocument::Compact);
+    char response[8192] = {};
+    if (sourceWidth_ && sourceHeight_ &&
+        pm_crop_geometry_json(crop.constData(), sourceWidth_, sourceHeight_, PM_CROP_INSPECT,
+                              0, 0, 0, response, sizeof(response)) == 0) {
+        const auto affine = QJsonDocument::fromJson(response).object()["affine"].toArray();
+        if (affine.size() == 6)
+            sourceMapping_ = QTransform(affine[0].toDouble() / sourceWidth_, affine[3].toDouble() / sourceHeight_,
+                                       affine[1].toDouble() / sourceWidth_, affine[4].toDouble() / sourceHeight_,
+                                       affine[2].toDouble() / sourceWidth_, affine[5].toDouble() / sourceHeight_);
+    }
     const QByteArray json = QJsonDocument(parameters).toJson(QJsonDocument::Compact);
     PmEngine *engine = static_cast<PmEngine *>(engine_);
     enginePool_->start([this, engine, json] {
@@ -797,8 +823,10 @@ void CanvasPanel::requestRender(int maximumEdge) {
     const QSize target = renderTargetSize(maximumEdge);
     const PmAdjustments adj = showOriginal_ ? PmAdjustments{} : currentAdjustments();
     PmEngine *engine = static_cast<PmEngine *>(engine_);
-    renderWatcher_->setFuture(QtConcurrent::run(enginePool_, [engine, target, adj] {
+    const auto mapping = sourceMapping_;
+    renderWatcher_->setFuture(QtConcurrent::run(enginePool_, [engine, target, adj, mapping] {
         RenderResult result;
+        result.sourceMapping = mapping;
         uint32_t nativeWidth = 0, nativeHeight = 0;
         if (pm_engine_output_size(engine, &adj, &nativeWidth, &nativeHeight) != 0) {
             result.error = QString::fromUtf8(pm_engine_last_error(engine));
@@ -849,6 +877,14 @@ void CanvasPanel::setCurvePoints(int channel, const QVector<QPointF> &points) {
     });
     topHistogramDirty_ = true;
     scheduleRender();
+}
+
+void CanvasPanel::setCropMode(bool active) {
+    if (active) {
+        showOriginal_ = false;
+        originalButton_->setChecked(false);
+    }
+    originalButton_->setEnabled(!active);
 }
 
 void CanvasPanel::setMaskOverlay(const QImage &overlay) {

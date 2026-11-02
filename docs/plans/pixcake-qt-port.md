@@ -6,9 +6,9 @@
 
 本项目恢复此前退役的 `qt/` 原生入口，并接入原版 QSS、SVG、PNG。资源清单 `qt/assets/source-manifest.json` 包含原程序/RCC 哈希、每文件来源、长度、SHA-256。当前提取 **221 / 1876** 份可复用资源，共 **2,933,416 bytes**：4 份原 QSS、142 个 QSS 引用资源、72 个导航素材、3 个画布工具图标。原 QSS 的 144 次 URL 引用全部有对应资源。`qt/assets/pixcake/legacy-widgets.qss` 是本项目编写的 QWidget 对象名适配层；`Theme::monochromeIcon` 保留原 SVG 字节，只在渲染时使用界面文字色，避免无 `fill` 的黑色图标消失。
 
-布局由本项目现有 Qt 控件重建：40px 标题栏、图库/精修入口、黑色画布、工具导航、四组人像参数、黄色选中线和导出按钮、照片胶片带。只展示本项目当前已有接线的 25 个人像控件，不增加 PixCake 尚未完成算法的空控件。
+布局由本项目现有 Qt 控件重建：40px 标题栏、图库/精修入口、黑色画布、工具导航、四组人像参数、黄色选中线和导出按钮、照片胶片带。人像保留25个已接线控件；新增裁剪、历史、预设工具与批量导出，均使用实际引擎和工程数据。
 
-界面完成与原版算法完成分别记录。`skinSmooth` 与 `neutralGrayStereoscopic` 使用已移植的 PortraitureCPU；其它控件继续使用本项目当前实现，不能据此宣称原版全部美颜算法已完成。完整功能进度见 `pixcake-full-beauty-port.md`。
+界面完成与原版算法完成分别记录。新恢复的效果配置已证明此前 `skinSmooth` / `neutralGrayStereoscopic` 绑定 `PortraitureCPU` 的原版功能归属错误：该CPU核心实际属于水润路径，中性灰走其它pipeline。现有控件实现不能计作对应原版功能完成，完整纠正及剩余输入见 `pixcake-full-beauty-port.md`。
 
 ## 引擎与工程
 

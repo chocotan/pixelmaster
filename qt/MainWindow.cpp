@@ -6,6 +6,9 @@
 #include "Theme.h"
 #include "panels/AdjustmentPanel.h"
 #include "panels/CanvasPanel.h"
+#include "panels/CropPanel.h"
+#include "panels/PresetPanel.h"
+#include "widgets/CropOverlay.h"
 #include "panels/FilmstripPanel.h"
 #include "panels/GalleryPanel.h"
 #include "panels/LocalTonePanel.h"
@@ -13,6 +16,7 @@
 #include "widgets/HistogramWidget.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QButtonGroup>
 #include <QIcon>
 #include <QCoreApplication>
@@ -463,6 +467,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     projectSaveTimer_ = new QTimer(this);
     projectSaveTimer_->setSingleShot(true);
     projectSaveTimer_->setInterval(500);
+    qApp->installEventFilter(this);
+    refreshHistory();
     connect(projectSaveTimer_, &QTimer::timeout, this, &MainWindow::saveProjectNow);
     analysisPool_ = new QThreadPool(this);
     analysisPool_->setMaxThreadCount(1);
@@ -475,6 +481,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 }
 
 MainWindow::~MainWindow() {
+    qApp->removeEventFilter(this);
+    project_.endEdit();
     ++analysisGeneration_;
     if (analysisPool_ != nullptr) analysisPool_->waitForDone();
     // Completed results can still be waiting for their queued finished signal.
@@ -488,7 +496,7 @@ MainWindow::~MainWindow() {
 void MainWindow::exportPhoto() {
     const QString path = QFileDialog::getSaveFileName(
         this, tr("导出 JPEG"), QString(), tr("JPEG 图片 (*.jpg *.jpeg)"));
-    if (!path.isEmpty()) canvas_->exportJpeg(path);
+    if (!path.isEmpty()) exportFromCli(QFileInfo(path).suffix().isEmpty() ? path + QStringLiteral(".jpg") : path);
 }
 
 void MainWindow::applyAdjustmentFromCli(int field, int value) {
@@ -557,14 +565,25 @@ void MainWindow::applyReshapeFromCli(int field, int value) {
     if (field >= 0 && field < 10) applyPortraitFromCli(field + 15, value);
 }
 
-bool MainWindow::exportFromCli(const QString &path) { return canvas_->exportJpeg(path); }
+bool MainWindow::exportFromCli(const QString &path) {
+    if (crop_ && crop_->isActive()) crop_->apply();
+    const QString source = currentPhotoPath_;
+    if (!waitForReady() || currentPhotoPath_ != source) {
+        statusLabel_->setText(tr("照片尚未就绪或已切换，请重新导出"));
+        return false;
+    }
+    return canvas_->exportJpeg(path);
+}
 
 void MainWindow::setRightTabFromCli(int index) {
-    index = qBound(0, index, 2);
+    index = qBound(0, index, 5);
+    if (crop_ && crop_->isActive() && index != 3) crop_->cancel();
+    if (index == 3 && !beginCrop()) index = 0;
     if (rightStack_ != nullptr) rightStack_->setCurrentIndex(index);
     if (histogramBox_ != nullptr) histogramBox_->setVisible(index == 0);
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 6; ++i)
         if (tabButtons_[i] != nullptr) tabButtons_[i]->setChecked(i == index);
+    updateMaskOverlay();
 }
 
 void MainWindow::showMaskListFromCli() {
@@ -587,7 +606,7 @@ bool MainWindow::waitForReady(int timeoutMs) {
             return;
         }
         const bool idle = !canvasFrame_.isNull() && canvas_->renderIdle() &&
-                          analysisPool_->activeThreadCount() == 0;
+                          analysisPool_->activeThreadCount() == 0 && pendingSidecars_ == 0;
         stable = idle ? stable + 1 : 0;
         if (stable >= 3) { ready = true; loop.quit(); }
     });
@@ -673,6 +692,8 @@ void MainWindow::deleteProject(const QString &path) {
     if (project_.isLoaded() && project_.path() == QFileInfo(path).absoluteFilePath()) {
         projectSaveTimer_->stop();
         project_.clear();
+        currentPhotoIndex_ = -1;
+        currentPhotoPath_.clear();
         ++portraitMaskGeneration_;
         ++geometryGeneration_;
         ++customBankGeneration_;
@@ -687,25 +708,35 @@ void MainWindow::deleteProject(const QString &path) {
 }
 
 void MainWindow::showLibraryView() {
-    if (!saveProjectNow()) return;
-    ++analysisGeneration_;
+    if (crop_ && crop_->isActive()) crop_->cancel();
+    if (!project_.endEdit() || !saveProjectNow()) return;
+    if (canvas_->isLoading()) {
+        ++analysisGeneration_;
+        ++portraitMaskGeneration_;
+        ++geometryGeneration_;
+        ++customBankGeneration_;
+        canvas_->clearPhoto();
+        canvasFrame_ = {};
+        currentPhotoIndex_ = -1;
+        currentPhotoPath_.clear();
+    }
     pendingPhotoIndex_ = -2;
     pendingPhotoPath_.clear();
     pendingPhotoPage_ = nullptr;
     if (inspector_ != nullptr) inspector_->setEnabled(true);
     if (exportAction_ != nullptr) exportAction_->setEnabled(canvas_->hasPhoto());
-    currentPhotoIndex_ = -1;
-    currentPhotoPath_.clear();
     gallery_->setProject(project_.isLoaded() ? &project_ : nullptr);
     pages_->setCurrentWidget(gallery_);
     backButton_->setVisible(false);
     updateTopBar();
+    refreshHistory();
 }
 
 void MainWindow::showEditor() {
     pages_->setCurrentWidget(editorPage_);
     backButton_->setVisible(true);
     updateTopBar();
+    refreshHistory();
 }
 
 void MainWindow::updateTopBar() {
@@ -734,7 +765,8 @@ void MainWindow::updateTopBar() {
 }
 
 bool MainWindow::loadProject(const QString &path) {
-    if (!saveProjectNow()) return false;
+    if (crop_ && crop_->isActive()) crop_->cancel();
+    if (!project_.endEdit() || !saveProjectNow()) return false;
     QString error;
     if (!project_.load(path, &error)) {
         QMessageBox::warning(this, tr("工程加载失败"), error);
@@ -757,6 +789,7 @@ bool MainWindow::loadProject(const QString &path) {
     showEditor();
     filmstrip_->setProject(project_);
     currentPhotoIndex_ = -1;
+    refreshHistory();
     if (project_.photoCount() > 0) {
         const int index = qBound(0, project_.currentIndex(), project_.photoCount() - 1);
         selectPhoto(index);
@@ -767,6 +800,7 @@ bool MainWindow::loadProject(const QString &path) {
 }
 
 bool MainWindow::selectPhoto(int index) {
+    if (crop_ && crop_->isActive()) crop_->cancel();
     if (!project_.isLoaded() || index < 0 || index >= project_.photoCount()) return false;
     if (!saveProjectNow()) return false;
     const QString path = project_.photoPath(index);
@@ -820,30 +854,10 @@ void MainWindow::completePhotoOpen(const QString &path, bool success) {
 }
 
 void MainWindow::finishPhotoSelection(int index, const QString &path) {
-    const QJsonObject initialParams = project_.photoParams(index);
-    canvas_->setParamsDocument(initialParams);
-    PmAdjustments adjustments = adjustmentsFromJson(initialParams);
     currentPhotoIndex_ = index;
+    currentPhotoPath_ = path;
     project_.setCurrentIndex(index);
-    const QJsonObject initialLocalMasks =
-        initialParams.value(QStringLiteral("localMasks")).toObject();
-    currentLtMask_ = qBound(0, qRound(adjustments.lt_mask), 14);
-    currentLtSemantic_ = qBound(0, qRound(adjustments.lt_semantic),
-                                  PM_LOCAL_ADJUSTMENT_SEMANTICS - 1);
-    if (currentLtMask_ >= 7) {
-        currentLtSemantic_ = 0;
-        adjustments.lt_semantic = 0.0f;
-        if (!initialLocalMasks.contains(
-                CustomMasks::slotKey(currentLtMask_ - 7))) {
-            currentLtMask_ = 0;
-            adjustments.lt_mask = 0.0f;
-            clearLocalScalars(adjustments);
-        }
-    } else if (!isAvailableLocalSemantic(currentLtSemantic_)) {
-        currentLtSemantic_ = 0;
-        adjustments.lt_semantic = 0.0f;
-        clearLocalScalars(adjustments);
-    }
+    activeFace_ = -1;
     localMaskBank_.clear();
     retouchRects_.clear();
     retouchRgba_.clear();
@@ -861,52 +875,68 @@ void MainWindow::finishPhotoSelection(int index, const QString &path) {
     for (int slot = 0; slot < 4; ++slot) slotFaces_[slot] = -1;
     faceThumbsDirty_ = false;
     localTone_->setPersons({});
-    refreshCustomList();
-    adjustments_->setRawSource(isRawPath(path));
-    adjustments_->setAdjustments(adjustments);
-    for (int channel = 0; channel < 4; ++channel) {
-        adjustments_->setCurvePoints(
-            channel, curvePointsFromJson(project_.photoParams(index), channel));
-    }
-    localTone_->setAdjustments(adjustments);
-    {
-        // Per-record curve/HSL editors mirror the selected slot.
-        const QJsonObject slot =
-            initialLocalMasks
-                .value(localSlotKey(currentLtMask_, currentLtSemantic_))
-                .toObject();
-        for (int channel = 0; channel < 4; ++channel)
-            localTone_->setCurvePoints(
-                channel, CustomMasks::curvePoints(slot, channel));
-        for (int sector = 0; sector < 8; ++sector)
-            for (int component = 0; component < 3; ++component)
-                localTone_->setHslValue(
-                    sector, component,
-                    CustomMasks::hslValue(slot, sector, component));
-    }
-    portrait_->setAdjustments(adjustments);
+    restoreCurrentPhoto(false);
     portrait_->setAnalysisState(0, tr("等待 AI 分析"));
-    for (size_t i = 0; i < kReshapeMembers.size(); ++i)
-        reshape_.*(kReshapeMembers[i]) = adjustments.*(kPortraitControls[i + 15].member);
-    activeFace_ = -1;
-    canvas_->setAdjustments(adjustments);
-    // Custom mask bank + per-record local curves ride on the loaded source.
-    rebuildCustomBank();
-    uploadLocalCurves(initialLocalMasks);
-    if (currentLtMask_ >= 7) installCustomEditHooks();
-    for (int channel = 0; channel < 4; ++channel) {
-        const QVector<QPointF> points = adjustments_->curvePoints(channel);
-        if (points.size() >= 2 &&
-            (points != QVector<QPointF>({{0.0, 0.0}, {1.0, 1.0}}))) {
-            canvas_->setCurvePoints(channel, points);
-        }
-    }
     currentPhotoPath_ = path;
     startAnalysis(path);
     filmstrip_->setCurrentIndex(index);
     scheduleProjectSave();
     statusLabel_->setText(tr("%1 · %2").arg(project_.name(), project_.photoName(index)));
     updateTopBar();
+}
+
+void MainWindow::restoreCurrentPhoto(bool replayAnalysis) {
+    if (currentPhotoIndex_ < 0 || !canvas_->hasPhoto()) return;
+    const auto parameters = project_.photoParams(currentPhotoIndex_);
+    auto adjustments = adjustmentsFromJson(parameters);
+    const auto masks = parameters["localMasks"].toObject();
+    currentLtMask_ = qBound(0, qRound(adjustments.lt_mask), 14);
+    currentLtSemantic_ = qBound(0, qRound(adjustments.lt_semantic), PM_LOCAL_ADJUSTMENT_SEMANTICS - 1);
+    if (currentLtMask_ >= 7) {
+        currentLtSemantic_ = 0;
+        adjustments.lt_semantic = 0;
+        if (!masks.contains(CustomMasks::slotKey(currentLtMask_ - 7))) {
+            currentLtMask_ = 0;
+            adjustments.lt_mask = 0;
+            clearLocalScalars(adjustments);
+        }
+    } else if (!isAvailableLocalSemantic(currentLtSemantic_)) {
+        currentLtSemantic_ = 0;
+        adjustments.lt_semantic = 0;
+        clearLocalScalars(adjustments);
+    }
+    canvas_->setParamsDocument(parameters);
+    adjustments_->setRawSource(isRawPath(currentPhotoPath_));
+    adjustments_->setAdjustments(adjustments);
+    localTone_->setAdjustments(adjustments);
+    const auto slot = masks[localSlotKey(currentLtMask_, currentLtSemantic_)].toObject();
+    for (int channel = 0; channel < 4; ++channel) {
+        const auto points = curvePointsFromJson(parameters, channel);
+        adjustments_->setCurvePoints(channel, points);
+        canvas_->setCurvePoints(channel, points);
+        localTone_->setCurvePoints(channel, CustomMasks::curvePoints(slot, channel));
+    }
+    for (int sector = 0; sector < 8; ++sector)
+        for (int component = 0; component < 3; ++component)
+            localTone_->setHslValue(sector, component, CustomMasks::hslValue(slot, sector, component));
+    portrait_->setAdjustments(adjustments);
+    for (size_t i = 0; i < kReshapeMembers.size(); ++i)
+        reshape_.*(kReshapeMembers[i]) = adjustments.*(kPortraitControls[i + 15].member);
+    canvas_->setAdjustments(adjustments);
+    refreshCustomList();
+    rebuildCustomBank();
+    uploadLocalCurves(masks);
+    if (currentLtMask_ >= 7) installCustomEditHooks();
+    else {
+        canvas_->setMaskEditHooks({});
+        canvas_->setEditPaintHook(nullptr);
+    }
+    if (replayAnalysis) {
+        uploadPortraitMask();
+        uploadReshapeGeometry();
+    }
+    updateMaskOverlay();
+    refreshHistory();
 }
 
 void MainWindow::persistAdjustment(int field, int value) {
@@ -1152,9 +1182,11 @@ void MainWindow::rebuildCustomBank() {
     const QJsonObject localMasks = localMasksObject();
     const int w = size.width();
     const int h = size.height();
+    ++pendingSidecars_;
     auto *watcher = new QFutureWatcher<QByteArray>(this);
     connect(watcher, &QFutureWatcher<QByteArray>::finished, this,
             [this, watcher, generation, w, h] {
+                --pendingSidecars_;
                 const QByteArray bank = watcher->result();
                 watcher->deleteLater();
                 if (generation != customBankGeneration_) return;
@@ -1396,9 +1428,7 @@ void MainWindow::installCustomEditHooks() {
                                      .value(CustomMasks::slotKey(currentLtMask_ - 7))
                                      .toObject();
         const QString type = CustomMasks::typeOf(mask);
-        const QPointF tolerance(
-            10.0 * canvas_->imageUnitsPerWidgetPixel() / canvasFrame_.width(),
-            10.0 * canvas_->imageUnitsPerWidgetPixel() / canvasFrame_.height());
+        const QPointF tolerance = canvas_->sourceTolerance(10.0);
         const auto hit = [&at, &tolerance](const QPointF &point) {
             return std::abs(point.x() - at.x()) <= tolerance.x() &&
                    std::abs(point.y() - at.y()) <= tolerance.y();
@@ -1447,7 +1477,7 @@ void MainWindow::installCustomEditHooks() {
                 dragPoint_ = at;
             } else {
                 dragRadius_ = radialRadiusForDrag(dragAnchor_, at,
-                                                  canvasFrame_.size());
+                                                  canvas_->sourceSize());
             }
         } else if (tool == 2 && !brushStroke_.isEmpty()) {
             const QPointF last = brushStroke_.last();
@@ -1544,11 +1574,10 @@ void MainWindow::installCustomEditHooks() {
                 rect.isValid() && rect.width() > 0 &&
                 rightStack_->currentWidget() == localTone_) {
                 const double radiusNorm = localTone_->brushSize() / 100.0 * 0.25;
-                const double scale = rect.width() / canvasFrame_.width();
-                const double r = radiusNorm *
-                                 qMax(canvasFrame_.width(),
-                                      canvasFrame_.height()) *
-                                 scale;
+                const QSize source = canvas_->sourceSize();
+                const double sourceRadius = radiusNorm * qMax(source.width(), source.height());
+                const double rx = sourceRadius / source.width() * rect.width();
+                const double ry = sourceRadius / source.height() * rect.height();
                 const QPointF center(rect.left() + brushCursor_.x() * rect.width(),
                                      rect.top() + brushCursor_.y() * rect.height());
                 painter.setRenderHint(QPainter::Antialiasing);
@@ -1556,9 +1585,9 @@ void MainWindow::installCustomEditHooks() {
                 QColor outlineColor(Theme::Colors::kBg);
                 outlineColor.setAlpha(210);
                 painter.setPen(QPen(outlineColor, 3.5));
-                painter.drawEllipse(center, r, r);
+                painter.drawEllipse(center, rx, ry);
                 painter.setPen(QPen(QColor(Theme::Colors::kText), 1.5));
-                painter.drawEllipse(center, r, r);
+                painter.drawEllipse(center, rx, ry);
             }
             if (tool == 2) return;
             const bool creating = dragSlot_ == DragMode::Creating;
@@ -1657,9 +1686,11 @@ void MainWindow::startAnalysis(const QString &path, bool forceRefresh) {
         return;
     }
     const QByteArray native = QFileInfo(path).absoluteFilePath().toUtf8();
+    ++pendingSidecars_;
     auto *watcher = new QFutureWatcher<AnalysisTaskResult>(this);
     connect(watcher, &QFutureWatcher<AnalysisTaskResult>::finished, this,
             [this, watcher, generation, path] {
+                --pendingSidecars_;
                 const AnalysisTaskResult task = watcher->result();
                 watcher->deleteLater();
                 if (generation != analysisGeneration_ || path != currentPhotoPath_)
@@ -1776,9 +1807,11 @@ void MainWindow::uploadPortraitMask() {
     const int sourceWidth = localMaskWidth_;
     const int sourceHeight = localMaskHeight_;
     const int activeFace = activeFace_;
+    ++pendingSidecars_;
     auto *watcher = new QFutureWatcher<QImage>(this);
     connect(watcher, &QFutureWatcher<QImage>::finished, this,
             [this, watcher, generation] {
+                --pendingSidecars_;
                 const QImage mask = watcher->result();
                 watcher->deleteLater();
                 if (generation == portraitMaskGeneration_ && !mask.isNull())
@@ -1888,10 +1921,12 @@ void MainWindow::uploadReshapeGeometry() {
     const int analysisGeneration = analysisGeneration_;
     const int activeFace = activeFace_;
     const PmReshape reshape = reshape_;
+    ++pendingSidecars_;
     auto *watcher = new QFutureWatcher<QPair<unsigned, QVector<float>>>(this);
     connect(watcher,
             &QFutureWatcher<QPair<unsigned, QVector<float>>>::finished, this,
             [this, watcher, generation, analysisGeneration] {
+                --pendingSidecars_;
                 const auto geometry = watcher->result();
                 watcher->deleteLater();
                 if (generation != geometryGeneration_ ||
@@ -1916,6 +1951,11 @@ void MainWindow::uploadReshapeGeometry() {
 }
 
 void MainWindow::scheduleProjectSave() {
+    if (!project_.isEditing()) {
+        QString error;
+        if (!project_.flushHistory(&error)) statusLabel_->setText(error);
+        refreshHistory();
+    }
     if (projectSaveTimer_ != nullptr && project_.isLoaded()) projectSaveTimer_->start();
 }
 
@@ -2143,7 +2183,19 @@ QWidget *MainWindow::buildTopBar() {
     connect(reanalyzeAction_, &QAction::triggered, this, [this] {
         if (!currentPhotoPath_.isEmpty()) startAnalysis(currentPhotoPath_, true);
     });
-    addActions({backAction_, importAction_, exportAction_, reanalyzeAction_});
+    undoAction_ = new QAction(tr("撤销"), this);
+    undoAction_->setShortcut(QKeySequence::Undo);
+    connect(undoAction_, &QAction::triggered, this, [this] { applyHistory(QStringLiteral("undo")); });
+    redoAction_ = new QAction(tr("重做"), this);
+    auto redoShortcuts = QKeySequence::keyBindings(QKeySequence::Redo);
+    const QKeySequence shiftRedo(QStringLiteral("Ctrl+Shift+Z"));
+    if (!redoShortcuts.contains(shiftRedo)) redoShortcuts.append(shiftRedo);
+    redoAction_->setShortcuts(redoShortcuts);
+    connect(redoAction_, &QAction::triggered, this, [this] { applyHistory(QStringLiteral("redo")); });
+    batchExportAction_ = new QAction(tr("批量导出工程"), this);
+    batchExportAction_->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+E")));
+    connect(batchExportAction_, &QAction::triggered, this, &MainWindow::openBatchExport);
+    addActions({backAction_, importAction_, exportAction_, reanalyzeAction_, undoAction_, redoAction_, batchExportAction_});
 
     backButton_ = new QPushButton(tr("返回"), bar);
     backButton_->setObjectName(QStringLiteral("actionButton"));
@@ -2201,6 +2253,10 @@ QWidget *MainWindow::buildTopBar() {
     more->setToolTip(tr("更多操作"));
     more->setPopupMode(QToolButton::InstantPopup);
     auto *menu = new QMenu(more);
+    menu->addAction(undoAction_);
+    menu->addAction(redoAction_);
+    menu->addSeparator();
+    menu->addAction(batchExportAction_);
     menu->addAction(reanalyzeAction_);
     more->setMenu(menu);
     layout->addWidget(more);
@@ -2285,12 +2341,15 @@ QWidget *MainWindow::buildEditorPage() {
     auto *tabLayout = new QVBoxLayout(tabStrip);
     tabLayout->setContentsMargins(4, 8, 4, 8);
     tabLayout->setSpacing(6);
-    const QStringList tabNames = {tr("调色"), tr("局部"), tr("人像")};
+    const QStringList tabNames = {tr("调色"), tr("局部"), tr("人像"), tr("裁剪"), tr("历史"), tr("预设")};
     const QStringList tabIcons = {
         QStringLiteral(":/resources/icons/refine/navi/palette.svg"),
         QStringLiteral(":/resources/icons/refine/navi/local_toning.svg"),
-        QStringLiteral(":/resources/icons/refine/icon_portrait_retouching.svg")};
-    for (int index = 0; index < 3; ++index) {
+        QStringLiteral(":/resources/icons/refine/icon_portrait_retouching.svg"),
+        QStringLiteral(":/resources/icons/refine/icon_crop.svg"),
+        QStringLiteral(":/resources/icons/refine/history_md_filled.svg"),
+        QStringLiteral(":/resources/theme/icons/presets_md_filled.svg")};
+    for (int index = 0; index < 6; ++index) {
         auto *tab = new QToolButton(tabStrip);
         tab->setObjectName(QStringLiteral("navigationButton"));
         tab->setText(tabNames[index]);
@@ -2304,11 +2363,7 @@ QWidget *MainWindow::buildEditorPage() {
         tab->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
         tabLayout->addWidget(tab);
         tabButtons_[index] = tab;
-        connect(tab, &QToolButton::clicked, this, [this, index] {
-            rightStack_->setCurrentIndex(index);
-            histogramBox_->setVisible(index == 0);
-            updateMaskOverlay();
-        });
+        connect(tab, &QToolButton::clicked, this, [this, index] { setRightTabFromCli(index); });
     }
     tabButtons_[0]->setChecked(true);
     tabLayout->addStretch();
@@ -2320,6 +2375,12 @@ QWidget *MainWindow::buildEditorPage() {
     rightStack_->addWidget(adjustments_);
     rightStack_->addWidget(localTone_);
     rightStack_->addWidget(portrait_);
+    crop_ = new CropPanel(rightStack_);
+    cropOverlay_ = new CropOverlay(crop_, this);
+    presets_ = new PresetPanel(rightStack_);
+    rightStack_->addWidget(crop_);
+    rightStack_->addWidget(buildHistoryPanel());
+    rightStack_->addWidget(presets_);
     inspectorLayout->addWidget(rightStack_, 1);
     layout->addWidget(inspector_);
     layout->addWidget(tabStrip);
@@ -2409,6 +2470,7 @@ void MainWindow::buildCentral() {
     connect(canvas_, &CanvasPanel::frameReady, this,
             [this](const QImage &image) {
                 canvasFrame_ = image;
+                if (crop_ && crop_->isActive()) cropPreviewReady_ = true;
                 buildFaceThumbs();
             });
     connect(canvas_, &CanvasPanel::rendererRestarted, this, [this] {
@@ -2563,6 +2625,15 @@ void MainWindow::buildCentral() {
                 }
                 statusLabel_->setText(tr("曲线 %1").arg(channel));
             });
+    connect(crop_, &CropPanel::applied, this, [this](const QJsonObject &crop) { finishCrop(true, crop); });
+    connect(crop_, &CropPanel::cancelled, this, [this] { finishCrop(false); });
+    connect(cropOverlay_, &CropOverlay::repaintRequested, canvas_, &CanvasPanel::updateOverlay);
+    connect(presets_, &PresetPanel::photoApplied, this, [this](const QJsonObject &photo) {
+        QString error;
+        if (!project_.replacePhoto(currentPhotoIndex_, photo, &error)) { statusLabel_->setText(error); return; }
+        restoreCurrentPhoto();
+        scheduleProjectSave();
+    });
     connect(canvas_, &CanvasPanel::statusMessage, this,
             [this](const QString &message) { statusLabel_->setText(message); });
 }

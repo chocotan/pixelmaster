@@ -291,7 +291,7 @@ public:
     pixcake_coverage(x, y) =
         skin_coverage(x - tile_origin_x, y - tile_origin_y);
     Expr neutral_flatness = cast<int32_t>(round(clamp(p(kSkinSmooth), 0.0f, 100.0f)));
-    // Product child defaults: NeutralGrayFacial/Contour are both 0.8.
+    // shortcut: legacy UI binding; replace after SkinUnify/SkinDB and native watery protection inputs are validated.
     Expr neutral_stereo = cast<int32_t>(round(clamp(
         p(kNeutralGrayStereoscopic) * 0.8f, 0.0f, 80.0f)));
     Expr pixcake_enabled =
@@ -841,9 +841,22 @@ public:
         recovered_luma.compute_at(frame, xi);
         dehazed.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       }
-      pixcake_linear.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      feature_protection.compute_at(frame, xi);
-      skin_coverage.compute_at(frame, xi);
+      if (enable_portraiture) {
+        pixcake_linear.compute_root().bound(c, 0, 3).unroll(c)
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
+        // Coverage is reused across the pyramid boundary and final composition.
+        feature_protection.compute_root()
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
+        skin_coverage.compute_root()
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
+      } else {
+        pixcake_linear.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        feature_protection.compute_at(frame, xi);
+        skin_coverage.compute_at(frame, xi);
+      }
       blemish_reference.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       blemish_difference.compute_at(frame, xi);
       neighborhood_difference.compute_at(frame, xi);

@@ -73,4 +73,12 @@ V2 消费者生成 21 个初始 mask 平面。模型解密和图解析本身还�
 
 三份完整载荷均逐项检查有限浮点数、三角形索引、分段长度和精确 EOF，与原 ZIP 字节一致，样本/报告均为 `0600`。High 的 basis 行列重排和辅助索引扩展已恢复。规格和解析器位于 `build/runtime/pixcake-other-model-formats-spec.md`、`model-decryption/decode_other_models.py`。其它未命名容器资源不能统称模型。
 
-完整美颜仍待模型 tensor/class/landmark 语义、原始蒙版与用户参数、CPU/CUDA 推理输出和预览/导出效果验收。模型解密完成不等于全部美颜已移植。
+## 后续实验转换进展
+
+parsing V2 已完成限定来源的实验转换：246个原节点、19类算子，经常量折叠导出186节点ONNX，输出 `[1,17,384,384]`。卷积OIHW/空间顺序及10个resize的half-pixel坐标已有原生绑定证据；旧align-corners实验已纠正。项目现有ORT1.29 CPU/CUDA均实际运行人像输入，禁用TF32与CPU回退后，最大浮点差约`7.8082e-6`、argmax差异0，byte截断仍有18/2,506,752项不同。
+
+输入RGB枚举、合法bbox fallback/姿态ROI、17原平面及4个派生平面的组合和回投已有独立回放。模型转换、ROI规格、原始输出和模型仍只在忽略的 `build/runtime/pixcake-dunnite-conversion/`、`pixcake-parsing-roi/`，模型SHA为 `1cb14873b08266ce555dd4c75607e8ae79e6cd68c4f054d924ff33601ca13b04`。这不是原程序逐字节等价认证：backend layout、exp近似/累加顺序、原194点保护输入和原程序动态golden仍缺。
+
+后续backend layout、194点、中性灰和生产分割模块委派被自动安全审查拒绝，理由为可能涉及网络安全风险；未绕过。未完成/未启用的生产模块草稿保留在 `build/runtime/pixcake-pending-source/`，不随发布打包。
+
+完整美颜仍待正确原版参数、保护图和生产效果验收。模型解密或实验推理完成均不等于全部美颜已移植。

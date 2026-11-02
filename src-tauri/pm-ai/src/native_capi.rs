@@ -7,7 +7,7 @@
 
 use std::ffi::{c_char, CStr, CString};
 use std::io::{BufReader, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::time::Instant;
 
@@ -128,7 +128,8 @@ fn pack_retouch_patches(patches: Vec<crate::retouch::RetouchPatch>) -> (Vec<u32>
 }
 
 // ---- On-disk analysis cache -------------------------------------------------
-// Keyed by photo path hash; validated against nanosecond mtime + size + MODEL_REVISION.
+// Keyed by photo path + canonical model directory + model file metadata;
+// validated against photo nanosecond mtime + size + MODEL_REVISION.
 // Format (all little-endian):
 //   magic(8) rev_len u32 + rev | path_len u64 + path | mtime u64 | size u64
 //   source_w/h u32 | proxy_w/h u32 | person_count u32 | slot_faces 4xi32
@@ -190,7 +191,44 @@ impl CachedAnalysis {
     }
 }
 
-fn analysis_cache_file(path: &PathBuf) -> Option<PathBuf> {
+// Keep in sync with the files loaded by NativePhotoAnalyzer::analyze.
+const ANALYSIS_MODEL_FILES: [&str; 8] = [
+    "scrfd_2.5g_bnkps.onnx",
+    "landmark_2d106.onnx",
+    "sapiens2_0.4b_pose.onnx",
+    "sapiens2_1b_seg.onnx",
+    "face_parsing_segnext22.onnx",
+    "skin_retouch_detection.onnx",
+    "skin_retouch_inpainting.onnx",
+    "skin_retouch_abpn.onnx",
+];
+
+// shortcut: equal size and mtime cannot detect changed weights; hash contents if that is required.
+fn analysis_modelset_key(models_dir: &Path) -> Option<[u8; 32]> {
+    let directory = std::fs::canonicalize(models_dir).ok()?;
+    let directory_bytes = directory.as_os_str().as_encoded_bytes();
+    let mut hash = Sha256::new();
+    hash.update((directory_bytes.len() as u64).to_le_bytes());
+    hash.update(directory_bytes);
+    for name in ANALYSIS_MODEL_FILES {
+        hash.update((name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        match std::fs::metadata(directory.join(name)) {
+            Ok(meta) if meta.is_file() => {
+                hash.update([1]);
+                hash.update(meta.len().to_le_bytes());
+                hash.update(meta.modified().ok()?
+                    .duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos().to_le_bytes());
+            }
+            Ok(_) => hash.update([0]),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => hash.update([0]),
+            Err(_) => return None,
+        }
+    }
+    Some(hash.finalize().into())
+}
+
+fn analysis_cache_file(path: &PathBuf, modelset_key: &[u8; 32]) -> Option<PathBuf> {
     let root = std::env::var_os("PM_AI_CACHE_DIR")
         .map(PathBuf::from)
         .or_else(|| {
@@ -199,7 +237,11 @@ fn analysis_cache_file(path: &PathBuf) -> Option<PathBuf> {
                 .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
                 .map(|dir| dir.join("pixelmaster/ai"))
         })?;
-    let digest = Sha256::digest(path.to_string_lossy().as_bytes());
+    let mut hash = Sha256::new();
+    hash.update(b"pm-ai-modelset-cache-v1\0");
+    hash.update(modelset_key);
+    hash.update(path.as_os_str().as_encoded_bytes());
+    let digest = hash.finalize();
     let name = digest
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -236,8 +278,12 @@ fn read_bytes(reader: &mut impl Read, len: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn read_analysis_cache(path: &PathBuf, key: (u64, u64)) -> Option<CachedAnalysis> {
-    let file = std::fs::File::open(analysis_cache_file(path)?).ok()?;
+fn read_analysis_cache(
+    path: &PathBuf,
+    key: (u64, u64),
+    modelset_key: &[u8; 32],
+) -> Option<CachedAnalysis> {
+    let file = std::fs::File::open(analysis_cache_file(path, modelset_key)?).ok()?;
     let mut reader = BufReader::new(file);
     let mut magic = [0; 8];
     reader.read_exact(&mut magic).ok()?;
@@ -365,6 +411,7 @@ fn read_analysis_cache(path: &PathBuf, key: (u64, u64)) -> Option<CachedAnalysis
 fn write_analysis_cache(
     path: &PathBuf,
     key: (u64, u64),
+    modelset_key: &[u8; 32],
     context: &AIContext,
     source_width: u32,
     source_height: u32,
@@ -379,7 +426,7 @@ fn write_analysis_cache(
     let Ok(context_json) = serde_json::to_vec(context) else {
         return;
     };
-    let Some(file) = analysis_cache_file(path) else {
+    let Some(file) = analysis_cache_file(path, modelset_key) else {
         return;
     };
     if let Some(parent) = file.parent() {
@@ -556,10 +603,12 @@ unsafe fn analyze_path_impl(
             .ok()?
             .as_nanos();
         Some((u64::try_from(mtime).ok()?, meta.len()))
+    }).and_then(|key| {
+        Some((key, analysis_modelset_key(analyzer.analyzer.models_dir())?))
     });
     if !force {
-        if let Some(key) = cache_key {
-            if let Some(cached) = read_analysis_cache(&path, key) {
+        if let Some((key, modelset_key)) = cache_key {
+            if let Some(cached) = read_analysis_cache(&path, key, &modelset_key) {
                 analyzer.last_context = Some((
                     cached.context.clone(),
                     cached.source_width,
@@ -604,10 +653,11 @@ unsafe fn analyze_path_impl(
                 ]);
             }
             let (face_boxes, face_boxes_len) = leak_floats(boxes);
-            if let Some(key) = cache_key {
+            if let Some((key, modelset_key)) = cache_key {
                 write_analysis_cache(
                     &path,
                     key,
+                    &modelset_key,
                     &context,
                     source_width,
                     source_height,
@@ -797,6 +847,146 @@ pub unsafe extern "C" fn pm_geometry_free(geometry: *mut PmGeometry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cache_test_directory(name: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let directory = std::env::temp_dir()
+            .join(format!("pm-ai-cache-{name}-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(directory.join("models")).unwrap();
+        directory
+    }
+
+    fn cache_test_write(photo: &PathBuf, photo_key: (u64, u64), modelset_key: &[u8; 32]) -> PathBuf {
+        let context = AIContext { model: MODEL_REVISION.into(), ..Default::default() };
+        write_analysis_cache(
+            photo, photo_key, modelset_key, &context, 2, 2, 2, 2, 0, [-1; 4],
+            Some(&[42; 16]), None, &[],
+        );
+        let file = analysis_cache_file(photo, modelset_key).unwrap();
+        assert!(file.is_file());
+        file
+    }
+
+    #[test]
+    fn test_cache_modelset_paths_and_reuse() {
+        let directory = cache_test_directory("paths");
+        let photo = directory.join("photo.png");
+        let models = directory.join("models");
+        let other_models = directory.join("other-models");
+        std::fs::create_dir(&other_models).unwrap();
+        let key = analysis_modelset_key(&models).unwrap();
+        let other_key = analysis_modelset_key(&other_models).unwrap();
+        assert_ne!(key, other_key);
+        assert_eq!(key, analysis_modelset_key(&models.join(".")).unwrap());
+        assert!(analysis_modelset_key(&directory.join("missing-models")).is_none());
+        let file = cache_test_write(&photo, (7, 5), &key);
+        assert_ne!(Some(file.clone()), analysis_cache_file(&photo, &other_key));
+        assert_ne!(Some(file.clone()), analysis_cache_file(&directory.join("other.png"), &key));
+        assert!(read_analysis_cache(&photo, (7, 5), &other_key).is_none());
+        let cached = read_analysis_cache(&photo, (7, 5), &analysis_modelset_key(&models).unwrap()).unwrap();
+        assert_eq!(cached.face_mask_rgba.as_deref(), Some(&[42; 16][..]));
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn test_cache_modelset_add_replace_and_remove() {
+        let directory = cache_test_directory("metadata");
+        let photo = directory.join("photo.png");
+        let models = directory.join("models");
+        std::fs::write(models.join(ANALYSIS_MODEL_FILES[0]), b"detector").unwrap();
+        let initial = analysis_modelset_key(&models).unwrap();
+        let mut files = vec![cache_test_write(&photo, (7, 5), &initial)];
+        // Every optional model must invalidate a detector-only cache when installed.
+        for name in &ANALYSIS_MODEL_FILES[1..] {
+            let model = models.join(name);
+            std::fs::write(&model, b"model").unwrap();
+            assert_ne!(initial, analysis_modelset_key(&models).unwrap());
+            assert!(read_analysis_cache(&photo, (7, 5), &analysis_modelset_key(&models).unwrap()).is_none());
+            std::fs::remove_file(model).unwrap();
+        }
+        let model = models.join(ANALYSIS_MODEL_FILES[4]);
+        std::fs::write(&model, b"model").unwrap();
+        let added = analysis_modelset_key(&models).unwrap();
+        files.push(cache_test_write(&photo, (7, 5), &added));
+        std::fs::write(&model, b"larger model").unwrap();
+        let resized = analysis_modelset_key(&models).unwrap();
+        assert_ne!(added, resized);
+        assert!(read_analysis_cache(&photo, (7, 5), &resized).is_none());
+        let model_file = std::fs::File::options().write(true).open(&model).unwrap();
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 11);
+        model_file.set_times(std::fs::FileTimes::new().set_modified(modified)).unwrap();
+        let before = analysis_modelset_key(&models).unwrap();
+        files.push(cache_test_write(&photo, (7, 5), &before));
+        model_file.set_times(std::fs::FileTimes::new()
+            .set_modified(modified + std::time::Duration::from_nanos(1))).unwrap();
+        let after = analysis_modelset_key(&models).unwrap();
+        assert_ne!(before, after);
+        assert!(read_analysis_cache(&photo, (7, 5), &after).is_none());
+        std::fs::remove_file(model).unwrap();
+        assert_eq!(initial, analysis_modelset_key(&models).unwrap());
+        assert!(read_analysis_cache(&photo, (7, 5), &initial).is_some());
+        for file in files {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn test_cache_rejects_invalid_metadata_and_contents() {
+        let directory = cache_test_directory("invalid");
+        let photo = directory.join("photo.png");
+        let key = analysis_modelset_key(&directory.join("models")).unwrap();
+        let file = cache_test_write(&photo, (7, 5), &key);
+        assert!(read_analysis_cache(&photo, (8, 5), &key).is_none());
+        assert!(read_analysis_cache(&photo, (7, 6), &key).is_none());
+        let valid = std::fs::read(&file).unwrap();
+        for offset in [0, 12, 12 + MODEL_REVISION.len() + 8] {
+            let mut invalid = valid.clone();
+            invalid[offset] ^= 1;
+            std::fs::write(&file, invalid).unwrap();
+            assert!(read_analysis_cache(&photo, (7, 5), &key).is_none());
+        }
+        std::fs::write(&file, &valid[..valid.len() - 1]).unwrap();
+        assert!(read_analysis_cache(&photo, (7, 5), &key).is_none());
+        let mut trailing = valid;
+        trailing.push(0);
+        std::fs::write(&file, trailing).unwrap();
+        assert!(read_analysis_cache(&photo, (7, 5), &key).is_none());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn test_cache_refresh_bypasses_hit_and_failure_preserves_cache() {
+        let directory = cache_test_directory("refresh");
+        let photo = directory.join("photo.png");
+        std::fs::write(&photo, b"not an image").unwrap();
+        let metadata = std::fs::metadata(&photo).unwrap();
+        let photo_key = (metadata.modified().unwrap()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64, metadata.len());
+        let models = directory.join("models");
+        let modelset_key = analysis_modelset_key(&models).unwrap();
+        let file = cache_test_write(&photo, photo_key, &modelset_key);
+        let cached = std::fs::read(&file).unwrap();
+        unsafe {
+            let handle = pm_analyzer_create(cstring(models.to_string_lossy()).as_ptr());
+            let path = cstring(photo.to_string_lossy());
+            let result = pm_analyzer_analyze_path(handle, path.as_ptr());
+            assert!(!result.is_null());
+            pm_analysis_result_free(result);
+            assert!(pm_analyzer_analyze_path_refresh(handle, path.as_ptr()).is_null());
+            assert!(!pm_analyzer_last_error(handle).is_null());
+            assert!(analyzer_mut(handle).unwrap().last_context.is_none());
+            assert_eq!(cached, std::fs::read(&file).unwrap());
+            std::fs::remove_file(&file).unwrap();
+            assert!(pm_analyzer_analyze_path(handle, path.as_ptr()).is_null());
+            assert!(!file.exists());
+            pm_analyzer_free(handle);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn geometry_uses_inverse_sampling_and_rejects_invalid_controls() {

@@ -55,6 +55,9 @@ public:
     void setCurvePoints(int channel, const QVector<QPointF> &points);
     // Red mask overlay for local adjustments (null clears).
     void setMaskOverlay(const QImage &overlay);
+    void setCropMode(bool active);
+    void updateOverlay() { image_->update(); }
+    void setEditCursor(Qt::CursorShape cursor) { image_->setCursor(cursor); }
     PmAdjustments currentLocalAdjustments() const;
     QSize sourceSize() const { return QSize(int(sourceWidth_), int(sourceHeight_)); }
     qreal zoom() const;
@@ -73,6 +76,7 @@ public:
     void setMaskEditHooks(CanvasView::EditHooks hooks);
     void setEditPaintHook(std::function<void(QPainter &, const QRectF &)> hook);
     qreal imageUnitsPerWidgetPixel() const;
+    QPointF sourceTolerance(qreal widgetPixels) const { return image_->sourceTolerance(widgetPixels); }
 
 signals:
     void photoOpened(const QString &path, bool success);
@@ -110,6 +114,7 @@ private:
         QImage image;
         QString error;
         double gpuMs = 0.0;
+        QTransform sourceMapping;
     };
 
     void scheduleRender();
@@ -142,6 +147,8 @@ private:
     quint64 sourceSerial_ = 0;
     QImage lastFrame_;
     QImage originalFrame_;
+    QTransform sourceMapping_;
+    QTransform lastFrameMapping_;
     bool showOriginal_ = false;
     bool hslTargetActive_ = false;
     bool curveHistogramDirty_ = true;
