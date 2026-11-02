@@ -86,6 +86,7 @@ int main() {
 #include "HalideBuffer.h"
 #include "pm_u3_ai_argmax.h"
 #include "pm_u3_ai_prepare.h"
+#include "pm_u3_ai_prepare_affine.h"
 #include "pm_u3_lama_compose.h"
 #include "pm_u3_lama_restore_compose.h"
 #include "pm_remove_preview.h"
@@ -173,8 +174,18 @@ int main() {
   require(prepared(1, 0, 0, 0) == 0.0f, "SCRFD normalized padding is zero");
   require(pm_u3_ai_prepare(rgb.raw_buffer(), 1, prepared.raw_buffer()) == 0,
           "landmark preparation executes");
-  require(std::abs(prepared(0, 0, 1, 0) - (128.0f - 127.5f) / 128.0f) < 0.0001f,
-          "landmark input uses centered normalization");
+  require(prepared(0, 0, 1, 0) == 128.0f && prepared(0, 0, 0, 0) == 255.0f,
+          "landmark graph normalizes internally and requires raw RGB input");
+  Buffer<float> landmark_affine(6);
+  landmark_affine.fill(0.0f);
+  landmark_affine(0) = landmark_affine(4) = 1.0f;
+  landmark_affine(2) = landmark_affine(5) = -0.5f;
+  require(pm_u3_ai_prepare_affine(rgb.raw_buffer(), landmark_affine.raw_buffer(), 1,
+                                  prepared.raw_buffer()) == 0,
+          "landmark affine preparation executes");
+  require(prepared(0, 0, 0, 0) == 255.0f && prepared(0, 0, 1, 0) == 128.0f &&
+              prepared(1, 0, 0, 0) == 0.0f,
+          "landmark affine retains raw RGB and uses black outside the source");
   require(pm_u3_ai_prepare(rgb.raw_buffer(), 2, prepared.raw_buffer()) == 0,
           "pose preparation executes");
   require(std::abs(prepared(0, 0, 1, 0) - 128.0f / 255.0f) < 0.0001f,

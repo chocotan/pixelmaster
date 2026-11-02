@@ -11,7 +11,7 @@ QImage buildPortraitMask(const QByteArray &bank, int width, int height,
         bank.size() != qint64(width) * height * 68) return {};
     QImage mask(width, height, QImage::Format_RGBA8888);
     if (mask.isNull()) return {};
-    mask.fill(Qt::black);
+    mask.fill(Qt::transparent);
     const auto *data = reinterpret_cast<const uchar *>(bank.constData());
     const int pixels = width * height, longest = std::max(width, height);
     std::vector<float> field, samples(longest);
@@ -20,12 +20,16 @@ QImage buildPortraitMask(const QByteArray &bank, int width, int height,
     for (int slot = 0; slot < 4; ++slot) {
         if (activeFace >= 0 && slotFaces[slot] != activeFace) continue;
         const int face = slotFaces[slot];
+        struct Eye { double x = 0, y = 0, weight = 0; int left = 4096, right = -1; };
+        std::array<Eye, 2> eyes;
+        float split = -1;
         float radius = 0;
         if (face >= 0 && face < boxes.size() / 4) {
             const float *b = boxes.constData() + qsizetype(face) * 4;
             if (std::all_of(b, b + 4, [](float v) { return std::isfinite(v) && v >= 0 && v <= 1; }) &&
                 b[2] > b[0] && b[3] > b[1]) {
                 // Eight parser pixels in a 512px crop of 1.6 face edges = 2.5%.
+                split = (b[0] + b[2]) * 0.5f * width;
                 radius = std::min(0.025f * std::max((b[2] - b[0]) * width,
                                                    (b[3] - b[1]) * height),
                                   0.02f * std::min(width, height));
@@ -39,6 +43,13 @@ QImage buildPortraitMask(const QByteArray &bank, int width, int height,
                 const int p = y * width + x;
                 const uchar *s = data + qsizetype(p) * 68 + slot * 17;
                 line[4 * x] = std::max(line[4 * x], s[3]);
+                line[4 * x + 2] = std::max(line[4 * x + 2], s[4]);
+                const int eyeValue = std::max({s[7], s[15], s[16]});
+                if (split >= 0 && eyeValue >= 128) {
+                    auto &eye = eyes[x >= split];
+                    eye.x += x * eyeValue; eye.y += y * eyeValue; eye.weight += eyeValue;
+                    eye.left = std::min(eye.left, x); eye.right = std::max(eye.right, x);
+                }
                 for (int semantic : {6, 7, 8, 9, 10, 14, 15, 16})
                     line[4 * x + 1] = std::max(line[4 * x + 1], s[semantic]);
                 if (radius > 0) {
@@ -47,6 +58,22 @@ QImage buildPortraitMask(const QByteArray &bank, int width, int height,
                     hasEyes |= eye > 0;
                 }
             }
+        }
+        // A carries eye-shadow coverage, not display opacity. Build it only below actual eyes.
+        for (const auto &eye : eyes) {
+            if (eye.weight == 0 || eye.right <= eye.left) continue;
+            const double cx = eye.x / eye.weight, cy = eye.y / eye.weight;
+            const double r = (eye.right - eye.left + 1) * 0.5;
+            for (int y = std::max(0, int(std::floor(cy + r * 0.15))); y <= std::min(height - 1, int(std::ceil(cy + r * 1.65))); ++y)
+                for (int x = std::max(0, int(std::floor(cx - r * 1.6))); x <= std::min(width - 1, int(std::ceil(cx + r * 1.6))); ++x) {
+                    const uchar *s = data + (qsizetype(y) * width + x) * 68 + slot * 17;
+                    if (s[3] == 0) continue;
+                    const double dx = (x - cx) / (r * 1.6), dy = (y - cy - r * 0.9) / (r * 0.75);
+                    const double coverage = std::clamp((1.0 - std::hypot(dx, dy)) / 0.3, 0.0, 1.0);
+                    const int protect = std::max({s[6], s[7], s[8], s[9], s[10], s[14], s[15], s[16]});
+                    uchar &alpha = mask.scanLine(y)[4 * x + 3];
+                    alpha = std::max(int(alpha), qRound(coverage * (255 - protect)));
+                }
         }
         if (!hasEyes) continue;
         // Separable parabola envelopes give max(eye - 255 * distance²/radius²)

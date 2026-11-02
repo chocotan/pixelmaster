@@ -39,7 +39,7 @@ fn main() -> Result<()> {
     if let Some(lm) = &lmk_model {
         let mut lmk = pm_ai::landmark::Landmark106::new(lm)?;
         for f in faces.iter_mut() {
-            f.landmarks = lmk.infer(&small, &f.kps).unwrap_or_default();
+            f.landmarks = lmk.infer(&small, &f.bbox).unwrap_or_default();
         }
         println!(
             "landmarks: {} pts/face",

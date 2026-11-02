@@ -14,6 +14,11 @@ fn main() -> Result<()> {
     ) {
         let output = std::path::PathBuf::from(output);
         std::fs::create_dir_all(&output)?;
+        std::fs::write(output.join("coordinates.json"), serde_json::to_vec_pretty(&serde_json::json!({
+            "source_width": result.source_width, "source_height": result.source_height,
+            "proxy_width": result.proxy_width, "proxy_height": result.proxy_height,
+            "slot_faces": result.slot_faces, "context": result.context,
+        }))?)?;
         let names = [
             "person",
             "clothes",

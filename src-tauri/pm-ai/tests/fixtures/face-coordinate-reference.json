@@ -1,0 +1,14 @@
+{
+  "photo": "example-arw/DSC08947.ARW",
+  "sha256": "f9540f40f384425ac4d8e983c21803c8210aa595ed2dc9b00792c7ac5cac1088",
+  "source_size": [4688, 7028],
+  "reference": "Loose windows visually audited against the neutral decoded photograph; source pixels, no crop, EXIF orientation already applied. These windows identify visible anatomy and are not exact model-output goldens.",
+  "keypoint_windows": [
+    {"name": "image-left eye", "rect": [1790, 2040, 1920, 2180]},
+    {"name": "image-right eye", "rect": [2110, 2030, 2260, 2160]},
+    {"name": "nose tip", "rect": [1950, 2250, 2110, 2380]},
+    {"name": "image-left mouth corner", "rect": [1820, 2400, 1960, 2520]},
+    {"name": "image-right mouth corner", "rect": [2090, 2360, 2230, 2490]}
+  ],
+  "teeth_center_window": [1940, 2390, 2160, 2535]
+}

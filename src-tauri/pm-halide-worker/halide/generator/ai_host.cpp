@@ -48,7 +48,8 @@ public:
         Expr standard_std = select(c == 0, 0.229f, c == 1, 0.224f, 0.225f);
         Expr body_mean = select(c == 0, 0.406f, c == 1, 0.456f, 0.485f);
         Expr body_std = select(c == 0, 0.225f, c == 1, 0.224f, 0.229f);
-        Expr normalized = select(model == 0 || model == 1, (raw - 127.5f) / 128.0f,
+        Expr normalized = select(model == 0, (raw - 127.5f) / 128.0f,
+                                 model == 1, raw,
                                  model == 3, (unit - standard_mean) / standard_std,
                                  model == 4, (unit - body_mean) / body_std,
                                  unit);
@@ -72,7 +73,9 @@ public:
 
     void generate() {
         Var x{"x"}, y{"y"}, c{"c"}, n{"n"};
-        Func bounded = BoundaryConditions::repeat_edge(rgb);
+        Func edge = BoundaryConditions::repeat_edge(rgb);
+        Func black = BoundaryConditions::constant_exterior(rgb, cast<uint32_t>(0));
+        auto bounded = [&](Expr xx, Expr yy) { return select(model == 1, black(xx, yy), edge(xx, yy)); };
         Expr sx = source_from_output(0) * (cast<float>(x) + 0.5f) +
                   source_from_output(1) * (cast<float>(y) + 0.5f) + source_from_output(2);
         Expr sy = source_from_output(3) * (cast<float>(x) + 0.5f) +
@@ -97,7 +100,8 @@ public:
         Expr unit = sample / 255.0f;
         Expr mean = select(c == 0, 0.485f, c == 1, 0.456f, 0.406f);
         Expr stddev = select(c == 0, 0.229f, c == 1, 0.224f, 0.225f);
-        Expr normalized = select(model == 0 || model == 1, (sample - 127.5f) / 128.0f,
+        Expr normalized = select(model == 0, (sample - 127.5f) / 128.0f,
+                                 model == 1, sample,
                                  model == 3, (unit - mean) / stddev, unit);
         nchw(x, y, c, n) = finite_or_zero(normalized);
         source_from_output.dim(0).set_bounds(0, 6);

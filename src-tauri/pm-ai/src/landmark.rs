@@ -1,6 +1,6 @@
 //! 106-point facial landmarks (insightface landmark_106 / 2d106det).
-//! Pipeline: SCRFD 5 kps -> Umeyama similarity align to arcface template
-//! (scaled to 192x192) -> crop -> ONNX -> 106x2 in [-1,1] -> back-transform.
+//! Pipeline: 1.5x SCRFD bbox crop -> 192x192 raw RGB -> ONNX ->
+//! 106x2 in [-1,1] -> source pixels. The shipped graph normalizes RGB internally.
 
 use anyhow::Result;
 use ndarray::Array4;
@@ -107,23 +107,9 @@ impl Landmark106 {
         Ok(Self { session })
     }
 
-    /// Infer 106 landmarks in `img` pixel coordinates from SCRFD 5 kps.
-    pub fn infer(&mut self, img: &image::RgbImage, kps: &[[f32; 2]; 5]) -> Result<Vec<[f32; 2]>> {
-        let ratio = SIZE as f32 / 112.0;
-        let dst: [[f32; 2]; 5] = ARCFACE_DST.map(|p| [p[0] * ratio, p[1] * ratio]);
-        let m = estimate(kps, &dst);
-
-        // warp: aligned pixel p_a -> source pixel M^-1 p_a
-        let mut input = Array4::<f32>::zeros((1, 3, SIZE as usize, SIZE as usize));
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let s = m.inv([x as f32, y as f32]);
-                let c = sample_bilinear(img, s[0], s[1]);
-                for ch in 0..3 {
-                    input[[0, ch, y as usize, x as usize]] = (c[ch] - 127.5) / 128.0;
-                }
-            }
-        }
+    /// Infer 106 landmarks in `img` pixel coordinates from its SCRFD bbox.
+    pub fn infer(&mut self, img: &image::RgbImage, bbox: &[f32; 4]) -> Result<Vec<[f32; 2]>> {
+        let (input, m) = prepare_input(img, bbox)?;
         let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let outputs = self
             .session
@@ -134,7 +120,7 @@ impl Landmark106 {
             .try_extract_tensor::<f32>()
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         anyhow::ensure!(
-            data.len() >= 212,
+            data.len() == 212 && data.iter().all(|value| value.is_finite()),
             "unexpected landmark output {}",
             data.len()
         );
@@ -142,7 +128,7 @@ impl Landmark106 {
         for i in 0..106 {
             let lx = (data[i * 2] + 1.0) * (SIZE as f32 / 2.0);
             let ly = (data[i * 2 + 1] + 1.0) * (SIZE as f32 / 2.0);
-            out.push(m.fwd_inv_image([lx, ly]));
+            out.push(m.inv([lx, ly]));
         }
         Ok(out)
     }
@@ -165,10 +151,56 @@ impl crate::tensor_boundary::PreparedModelExecutor for Landmark106 {
     }
 }
 
-impl Sim {
-    /// aligned-space point -> original image point
-    fn fwd_inv_image(&self, p: [f32; 2]) -> [f32; 2] {
-        self.inv(p)
+fn prepare_input(img: &image::RgbImage, bbox: &[f32; 4]) -> Result<(Array4<f32>, Sim)> {
+    anyhow::ensure!(img.width() > 0 && img.height() > 0 && bbox.iter().all(|v| v.is_finite())
+        && bbox[2] > bbox[0] && bbox[3] > bbox[1], "invalid landmark image or face box");
+    let scale = SIZE as f32 / ((bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) * 1.5);
+    let m = Sim { a: scale, b: 0.0,
+        tx: SIZE as f32 * 0.5 - (bbox[0] + bbox[2]) * 0.5 * scale,
+        ty: SIZE as f32 * 0.5 - (bbox[1] + bbox[3]) * 0.5 * scale };
+    let mut input = Array4::<f32>::zeros((1, 3, SIZE as usize, SIZE as usize));
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let [sx, sy] = m.inv([x as f32, y as f32]);
+            let ix = sx.floor() as i32;
+            let iy = sy.floor() as i32;
+            let tx = sx - sx.floor();
+            let ty = sy - sy.floor();
+            let at = |xx: i32, yy: i32, channel: usize| {
+                if xx < 0 || yy < 0 || xx >= img.width() as i32 || yy >= img.height() as i32 {
+                    0.0
+                } else { img.get_pixel(xx as u32, yy as u32)[channel] as f32 }
+            };
+            for channel in 0..3 {
+                let top = at(ix, iy, channel) * (1.0 - tx) + at(ix + 1, iy, channel) * tx;
+                let bottom = at(ix, iy + 1, channel) * (1.0 - tx) + at(ix + 1, iy + 1, channel) * tx;
+                // landmark_2d106.onnx starts with Sub(127.5), Mul(1/128).
+                input[[0, channel, y as usize, x as usize]] = top * (1.0 - ty) + bottom * ty;
+            }
+        }
+    }
+    Ok((input, m))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bbox_crop_keeps_raw_rgb_and_maps_model_center_to_face_center() {
+        let image = image::RgbImage::from_fn(256, 256, |x, y| image::Rgb([x as u8, y as u8, 200]));
+        let (input, transform) = prepare_input(&image, &[64.0, 48.0, 192.0, 176.0]).unwrap();
+        assert_eq!(transform.inv([96.0, 96.0]), [128.0, 112.0]);
+        assert_eq!(transform.inv([0.0, 0.0]), [32.0, 16.0]);
+        assert_eq!(input[[0, 0, 96, 96]], 128.0);
+        assert_eq!(input[[0, 1, 96, 96]], 112.0);
+        assert_eq!(input[[0, 2, 96, 96]], 200.0);
+        assert_eq!(transform.inv([32.0, 32.0]), [64.0, 48.0]);
+        let (edge, _) = prepare_input(&image, &[0.0, 0.0, 128.0, 128.0]).unwrap();
+        assert_eq!(edge[[0, 2, 0, 0]], 0.0, "crop outside image uses black border");
+        assert_eq!(edge[[0, 2, 32, 32]], 200.0);
+        assert!(prepare_input(&image, &[0.0, 0.0, 0.0, 128.0]).is_err());
+        assert!(prepare_input(&image, &[f32::NAN, 0.0, 128.0, 128.0]).is_err());
     }
 }
 

@@ -194,7 +194,7 @@ mod remove_tests {
         assert!(Message::RemoveDiagnosticsReady { operation:RemoveDiagnostic { source_id:2,..operation },descriptor }.validate().is_err());
     }
 }
-pub const AOT_PIPELINE_REVISION: u64 = 30;
+pub const AOT_PIPELINE_REVISION: u64 = 31;
 pub const RENDER_PARAMETER_FLOATS: usize = 1792;
 
 pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;

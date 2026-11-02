@@ -2604,7 +2604,7 @@ fn ai_outputs_postprocess_to_typed_artifacts_and_reject_wrong_identity() {
         "overlapping anchors must collapse through NMS"
     );
     assert!((faces[0].score - 0.9).abs() < f32::EPSILON);
-    assert_eq!(faces[0].bbox, [0.0, 0.0, 12.0, 12.0]);
+    assert_eq!(faces[0].bbox, [0.0, 0.0, 8.0, 8.0]);
 
     let parser = ai_transaction(TensorModel::FaceParser, 31, 5, 11);
     drop(prepare(&client, &parser));

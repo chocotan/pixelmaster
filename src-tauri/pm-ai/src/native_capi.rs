@@ -942,6 +942,14 @@ mod tests {
         assert!(read_analysis_cache(&photo, (8, 5), &key).is_none());
         assert!(read_analysis_cache(&photo, (7, 6), &key).is_none());
         let valid = std::fs::read(&file).unwrap();
+        let old_revision = b"scrfd_2.5g+lm106+sapiens2-pose308+sapiens2-seg1b-logits29+segnext22-protected+modelscope-retouch-b011563+eye-white-iris-v1+sapiens2-matting1b+pipeline-v29";
+        let mut old = valid[..8].to_vec();
+        old.extend_from_slice(&(old_revision.len() as u32).to_le_bytes());
+        old.extend_from_slice(old_revision);
+        old.extend_from_slice(&valid[12 + MODEL_REVISION.len()..]);
+        std::fs::write(&file, &old).unwrap();
+        assert!(read_analysis_cache(&photo, (7, 5), &key).is_none(),
+                "wrong detector/landmark coordinates from the prior revision cannot be reused");
         for offset in [0, 12, 12 + MODEL_REVISION.len() + 8] {
             let mut invalid = valid.clone();
             invalid[offset] ^= 1;

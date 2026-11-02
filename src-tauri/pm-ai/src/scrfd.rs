@@ -234,8 +234,9 @@ fn decode_scrfd_outputs(
                     if !confidence.is_finite() || confidence < SCORE_THRESH {
                         continue;
                     }
-                    let center_x = (anchor_x as f32 + 0.5) * stride as f32;
-                    let center_y = (anchor_y as f32 + 0.5) * stride as f32;
+                    // SCRFD regresses from integer grid origins, not cell centers.
+                    let center_x = anchor_x as f32 * stride as f32;
+                    let center_y = anchor_y as f32 * stride as f32;
                     let distance = &bbox[index * 4..index * 4 + 4];
                     let prepared_box = [
                         center_x - distance[0] * stride as f32,
@@ -304,6 +305,42 @@ impl crate::tensor_boundary::PreparedModelExecutor for Scrfd {
             pm_render_contract::TensorModel::Scrfd,
             prepared,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detector_grid_origins_and_keypoints_map_to_the_same_source_pixels() {
+        for (rank, expected) in [(0, [160.0, 240.0]), (1, [320.0, 480.0]), (2, [640.0, 960.0])] {
+            let mut tensors = Vec::new();
+            for (level, stride) in [8usize, 16, 32].into_iter().enumerate() {
+                let side = 128 / stride;
+                let count = side * side * 2;
+                let index = (3 * side + 2) * 2 + 1;
+                let mut scores = vec![0.0; count];
+                if level == rank { scores[index] = 0.9; }
+                let mut boxes = vec![0.0; count * 4];
+                boxes[index * 4..index * 4 + 4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+                let mut points = vec![0.0; count * 10];
+                points[index * 10..index * 10 + 10].copy_from_slice(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0]);
+                tensors.push(ScrfdTensor { shape: vec![1, count, 1], values: scores });
+                tensors.push(ScrfdTensor { shape: vec![1, count, 4], values: boxes });
+                tensors.push(ScrfdTensor { shape: vec![1, count, 10], values: points });
+            }
+            let faces = decode_scrfd_outputs(&tensors, ScrfdDecodeGeometry {
+                prepared_width: 128, prepared_height: 128, source_width: 1280, source_height: 1280,
+                source_from_prepared: [10.0, 0.0, 0.0, 0.0, 10.0, 0.0],
+            }).unwrap();
+            assert_eq!(faces.len(), 1);
+            assert_eq!(faces[0].kps[0], expected, "stride {} grid starts at zero", [8, 16, 32][rank]);
+            let step = [80.0, 160.0, 320.0][rank];
+            assert_eq!(faces[0].bbox, [expected[0] - step, expected[1] - step, expected[0] + step, expected[1] + step]);
+            assert_eq!(faces[0].kps[1], [expected[0] + step, expected[1]]);
+            assert_eq!(faces[0].kps[2], [expected[0], expected[1] + step]);
+        }
     }
 }
 

@@ -37,7 +37,7 @@ void invalidAndEmpty() {
     check(empty.size() == QSize(4, 3), "empty bank keeps dimensions");
     for (int y = 0; y < 3; ++y) for (int x = 0; x < 4; ++x)
         check(channel(empty, x, y, 0) == 0 && channel(empty, x, y) == 0 &&
-              channel(empty, x, y, 2) == 0 && channel(empty, x, y, 3) == 255, "empty RGBA ABI");
+              channel(empty, x, y, 2) == 0 && channel(empty, x, y, 3) == 0, "empty semantic RGBA ABI");
     bank.set(1, 1, 0, 3, 137);
     const QByteArray view = QByteArray::fromRawData(bank.bytes.constData(), bank.bytes.size());
     const QImage owned = buildPortraitMask(view, 4, 3, {}, faces, -1);
@@ -76,9 +76,11 @@ void twoFacesAndRawSemantics() {
         check(channel(all, x, y) == std::max(channel(first, x, y), channel(second, x, y)),
               "merge slots after individual halos");
         check(channel(missing, x, y, 0) == 0 && channel(missing, x, y) == 0 &&
-              channel(missing, x, y, 2) == 0 && channel(missing, x, y, 3) == 255,
-              "unmatched face has zero mask and opaque alpha");
-        check(channel(all, x, y, 2) == 0 && channel(all, x, y, 3) == 255, "RGBA ABI");
+              channel(missing, x, y, 2) == 0 && channel(missing, x, y, 3) == 0,
+              "unmatched face has zero coverage in every channel");
+        check(channel(all, x, y, 2) == 0, "absent body skin stays zero");
+        check(channel(all, x, y, 3) == std::max(channel(first, x, y, 3), channel(second, x, y, 3)),
+              "eye-shadow channels merge only selected faces");
     }
     check(channel(all, 158, 180) == 0 && channel(all, 608, 300) > 0,
           "different face sizes have distinct radii");
@@ -95,6 +97,30 @@ void twoFacesAndRawSemantics() {
         check(next < prev && prev - next < 45, "eye edge has continuous radial taper");
     }
     std::cout << "PASS two faces/selection/raw semantics/nose/cheek/disk corner/soft edge\n";
+}
+
+void bodyAndUnderEyes() {
+    Bank bank(400, 400);
+    for (int y = 60; y < 300; ++y) for (int x = 70; x < 330; ++x)
+        bank.set(x, y, 0, 3, 255);
+    for (int cx : {140, 260}) for (int y = 135; y <= 145; ++y)
+        for (int x = cx - 15; x <= cx + 15; ++x) {
+            bank.set(x, y, 0, 7, 255);
+            bank.set(x, y, 0, 3, 0);
+        }
+    bank.set(180, 330, 0, 4, 173);
+    bank.set(220, 330, 1, 4, 207);
+    const QVector<float> boxes{0.175f, 0.15f, 0.825f, 0.75f, 0, 0, 1, 1};
+    const auto first = buildPortraitMask(bank.bytes, bank.w, bank.h, boxes, faces, 0);
+    const auto all = buildPortraitMask(bank.bytes, bank.w, bank.h, boxes, faces, -1);
+    check(channel(first, 180, 330, 2) == 173 && channel(first, 220, 330, 2) == 0 &&
+          channel(all, 220, 330, 2) == 207, "body skin blue channel and face selection");
+    check(channel(first, 140, 154, 3) > 200 && channel(first, 260, 154, 3) > 200,
+          "eye shadows below both actual eyes");
+    check(channel(first, 140, 140, 3) == 0 && channel(first, 260, 140, 3) == 0 &&
+          channel(first, 140, 110, 3) == 0 && channel(first, 200, 250, 3) == 0 &&
+          channel(first, 180, 330, 3) == 0, "eye-shadow alpha excludes eye cores, forehead, mouth and body");
+    std::cout << "PASS body skin B/eye-shadow A/anatomic regions/selected faces\n";
 }
 
 void noReliableBox() {
@@ -157,6 +183,7 @@ int main() {
     try {
         invalidAndEmpty();
         twoFacesAndRawSemantics();
+        bodyAndUnderEyes();
         noReliableBox();
         radialReference();
         scaleConsistency();
