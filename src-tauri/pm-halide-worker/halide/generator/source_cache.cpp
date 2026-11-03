@@ -30,7 +30,10 @@ public:
   void generate() {
     Var x{"x"}, y{"y"}, c{"c"};
     Expr half_value = reinterpret(Float(16), source_bits(x, y, c));
-    Expr value = finite_or_zero(cast<float>(half_value));
+    // OpenCL 1.2 devices may lack half arithmetic; unpack IEEE bits in float32.
+    Expr value = finite_or_zero(get_target().has_feature(Target::OpenCL)
+                                    ? Internal::float16_to_float32(half_value)
+                                    : cast<float>(half_value));
     Expr rgb = select(encoding == 1 && c < 3, srgb_to_linear(value), value);
     linear_source(x, y, c) =
         select(c == 3, clamp(value, 0.0f, 1.0f), max(rgb, 0.0f));

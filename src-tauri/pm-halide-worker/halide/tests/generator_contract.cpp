@@ -37,6 +37,9 @@ extern "C" int PM_SHARED_PROBE_FUNCTION(
     halide_buffer_t *, halide_buffer_t *, halide_buffer_t *, halide_buffer_t *,
     int32_t, halide_buffer_t *, int32_t, halide_buffer_t *, int32_t,
     halide_buffer_t *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
+#ifdef PM_SHARED_PROBE_PREPARED
+    halide_buffer_t *,
+#endif
     halide_buffer_t *);
 
 int main() {
@@ -60,8 +63,18 @@ int main() {
   params.fill(0);
   params(154) = 100.0f;
   params(1742) = 80.0f;
-  Buffer<uint32_t> frame(PM_SHARED_PROBE_TILE_WIDTH,
-                         PM_SHARED_PROBE_TILE_HEIGHT);
+#ifdef PM_SHARED_PROBE_PREPARE
+  auto frame = Buffer<uint8_t>::make_interleaved(64, 64, 3);
+#elif defined(PM_SHARED_PROBE_FLOAT)
+  auto frame = Buffer<float>::make_interleaved(PM_SHARED_PROBE_TILE_WIDTH,
+                                               PM_SHARED_PROBE_TILE_HEIGHT, 4);
+#else
+  Buffer<uint32_t> frame(PM_SHARED_PROBE_TILE_WIDTH, PM_SHARED_PROBE_TILE_HEIGHT);
+#endif
+#ifdef PM_SHARED_PROBE_PREPARED
+  auto prepared = Buffer<uint8_t>::make_interleaved(64, 64, 3);
+  prepared.fill(128);
+#endif
 
   int result = PM_SHARED_PROBE_FUNCTION(
       source.raw_buffer(), detail_guide.raw_buffer(), face_mask.raw_buffer(),
@@ -71,7 +84,11 @@ int main() {
       custom_masks.raw_buffer(), local_curve.raw_buffer(),
       local_hsl.raw_buffer(), 0, curves.raw_buffer(), 2,
       color_editor.raw_buffer(), 0, params.raw_buffer(), source_width,
-      source_height, 64, 64, 0, 0, frame.raw_buffer());
+      source_height, 64, 64, 0, 0,
+#ifdef PM_SHARED_PROBE_PREPARED
+      prepared.raw_buffer(),
+#endif
+      frame.raw_buffer());
   std::printf("shared_mem_bytes=%d\n", observed_shared_memory_bytes);
   std::printf("max_block_threads=%d\n", observed_max_block_threads);
   std::printf("launch_count=%d\n", observed_launch_count);

@@ -1,4 +1,4 @@
-use crate::backend_selection::PinnedWorkerExecutable;
+use crate::backend_selection::{HalideBackend, PinnedWorkerExecutable};
 use anyhow::{anyhow, bail, Context, Result};
 use pm_render_contract::{
     AiArtifactDescriptor, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ErrorCode,
@@ -21,8 +21,38 @@ const LARGE_SIDECAR_DEADLINE: Duration = Duration::from_secs(30);
 const PREVIEW_DEADLINE: Duration = Duration::from_millis(250);
 const ADJUSTED_PREVIEW_DEADLINE: Duration = Duration::from_secs(30);
 const EXPORT_TILE_DEADLINE: Duration = Duration::from_secs(5);
+const OPENCL_PORTRAITURE_DEADLINE: Duration = Duration::from_secs(120);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 const FORCE_REAP_GRACE: Duration = Duration::from_millis(500);
+
+fn adjusted_export_deadline(region: RenderRegion, parameters: &RenderParameterBlock) -> Duration {
+    use pm_render_contract::render_parameter_index as index;
+    let prepares_portraiture = region.canvas_width > 49 && region.canvas_height > 49
+        && (region.extent.width != region.canvas_width || region.extent.height != region.canvas_height)
+        && (parameters.get(index::SKIN_SMOOTH).abs() > 0.00001
+            || parameters.get(index::NEUTRAL_GRAY_STEREOSCOPIC).abs() > 0.00001);
+    // Any tile may rebuild after trim/replay; preparation processes the entire canvas.
+    if prepares_portraiture { ADJUSTED_PREVIEW_DEADLINE } else { EXPORT_TILE_DEADLINE }
+}
+
+fn adjusted_render_deadline(
+    backend: Option<HalideBackend>,
+    region: RenderRegion,
+    parameters: &RenderParameterBlock,
+    timeout: Duration,
+) -> Duration {
+    use pm_render_contract::render_parameter_index as index;
+    if backend == Some(HalideBackend::Opencl)
+        && region.canvas_width > 49 && region.canvas_height > 49
+        && (parameters.get(index::SKIN_SMOOTH).abs() > 0.00001
+            || parameters.get(index::NEUTRAL_GRAY_STEREOSCOPIC).abs() > 0.00001)
+    {
+        // shortcut: warm Portraiture also gets 120s; track compile state only if this wait becomes a problem.
+        OPENCL_PORTRAITURE_DEADLINE
+    } else {
+        timeout
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum ReplayKey {
@@ -128,6 +158,7 @@ impl std::error::Error for HalideAiRetryRequired {}
 pub struct HalideClient {
     worker_path: PathBuf,
     pinned_worker: Option<PinnedWorkerExecutable>,
+    backend: Option<HalideBackend>,
     socket: ProtocolSocket,
     child: Child,
     next_request_id: u64,
@@ -147,22 +178,27 @@ impl HalideClient {
                 worker_path.as_ref().display()
             )
         })?;
-        Self::spawn_with_source(worker_path, None)
+        Self::spawn_with_source(worker_path, None, None)
     }
 
-    pub(crate) fn spawn_pinned(executable: PinnedWorkerExecutable) -> Result<Self> {
+    pub(crate) fn spawn_pinned(
+        executable: PinnedWorkerExecutable,
+        backend: Option<HalideBackend>,
+    ) -> Result<Self> {
         let execution_path = executable.execution_path();
-        Self::spawn_with_source(execution_path, Some(executable))
+        Self::spawn_with_source(execution_path, Some(executable), backend)
     }
 
     fn spawn_with_source(
         worker_path: PathBuf,
         pinned_worker: Option<PinnedWorkerExecutable>,
+        backend: Option<HalideBackend>,
     ) -> Result<Self> {
         let (socket, child) = spawn_transport(&worker_path)?;
         let mut client = Self {
             worker_path,
             pinned_worker,
+            backend,
             socket,
             child,
             next_request_id: 1,
@@ -868,7 +904,7 @@ impl HalideClient {
             snapshot,
             region,
             RenderPurpose::ExportTile,
-            EXPORT_TILE_DEADLINE,
+            adjusted_export_deadline(region, &parameters),
             "adjusted export tile",
             Some(parameters),
         )
@@ -895,6 +931,9 @@ impl HalideClient {
             parameters.validate()?;
             self.validate_parameter_identity(snapshot, parameters)?;
         }
+        let timeout = parameters.as_ref().map_or(timeout, |parameters| {
+            adjusted_render_deadline(self.backend, region, parameters, timeout)
+        });
         self.lifecycle.begin_render(snapshot)?;
         let deadline = Instant::now() + timeout;
         let first_attempt =
@@ -1580,6 +1619,73 @@ mod tests {
             }
             .requires_fault_restart());
         }
+    }
+
+    #[test]
+    fn full_canvas_portraiture_preparation_has_a_bounded_export_budget() {
+        use pm_render_contract::render_parameter_index as index;
+        let extent = RenderExtent::preview(1024, 1024).unwrap();
+        let first = RenderRegion::export_tile(extent, 0, 0, 4688, 7028, 0).unwrap();
+        let later = RenderRegion::export_tile(extent, 1024, 1024, 4688, 7028, 0).unwrap();
+        let whole = RenderRegion::preview(extent);
+        let mut parameters = RenderParameterBlock::default();
+        assert_eq!(adjusted_export_deadline(first, &parameters), Duration::from_secs(5));
+        parameters.set(index::SKIN_SMOOTH, 85.0);
+        assert_eq!(adjusted_export_deadline(first, &parameters), Duration::from_secs(30));
+        assert_eq!(adjusted_export_deadline(later, &parameters), Duration::from_secs(30));
+        assert_eq!(adjusted_export_deadline(whole, &parameters), Duration::from_secs(5));
+        parameters.set(index::SKIN_SMOOTH, 0.0);
+        parameters.set(index::NEUTRAL_GRAY_STEREOSCOPIC, 70.0);
+        assert_eq!(adjusted_export_deadline(later, &parameters), Duration::from_secs(30));
+        assert_eq!(PREVIEW_DEADLINE, Duration::from_millis(250));
+        assert_eq!(CACHE_DEADLINE, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn only_authenticated_opencl_portraiture_gets_the_device_compile_budget() {
+        use pm_render_contract::render_parameter_index as index;
+        let extent = RenderExtent::preview(128, 96).unwrap();
+        let first = RenderRegion::export_tile(extent, 0, 0, 4688, 7028, 0).unwrap();
+        let later = RenderRegion::export_tile(extent, 128, 96, 4688, 7028, 0).unwrap();
+        let whole = RenderRegion::preview(extent);
+        for (region, ordinary) in [
+            (first, EXPORT_TILE_DEADLINE),
+            (later, EXPORT_TILE_DEADLINE),
+            (whole, EXPORT_TILE_DEADLINE),
+            (whole, ADJUSTED_PREVIEW_DEADLINE),
+        ] {
+            for feature in [index::SKIN_SMOOTH, index::NEUTRAL_GRAY_STEREOSCOPIC] {
+                for value in [0.0, 0.00001, -0.00001, 85.0, -70.0] {
+                    let mut parameters = RenderParameterBlock::default();
+                    parameters.set(feature, value);
+                    // HDR/output format and exposure do not select the compile budget.
+                    parameters.set(index::HDR_ENABLED, 1.0);
+                    parameters.set(index::EXPORT_HDR, 1.0);
+                    parameters.set(index::EXPOSURE, 2.0);
+                    for backend in [None, Some(HalideBackend::Cpu), Some(HalideBackend::Cuda), Some(HalideBackend::Opencl)] {
+                        let budget = adjusted_render_deadline(backend, region, &parameters, ordinary);
+                        let expected = if backend == Some(HalideBackend::Opencl) && value.abs() > 0.00001 {
+                            Duration::from_secs(120)
+                        } else {
+                            ordinary
+                        };
+                        assert_eq!(budget, expected);
+                        assert!(budget <= Duration::from_secs(120));
+                    }
+                }
+            }
+        }
+        let mut parameters = RenderParameterBlock::default();
+        parameters.set(index::SKIN_SMOOTH, 85.0);
+        for (width, height) in [(49, 96), (128, 49), (49, 49), (50, 50)] {
+            let region = RenderRegion::preview(RenderExtent::preview(width, height).unwrap());
+            assert_eq!(
+                adjusted_render_deadline(Some(HalideBackend::Opencl), region, &parameters, ADJUSTED_PREVIEW_DEADLINE),
+                Duration::from_secs(if width > 49 && height > 49 { 120 } else { 30 }),
+            );
+        }
+        assert_eq!(PREVIEW_DEADLINE, Duration::from_millis(250));
+        assert_eq!(CACHE_DEADLINE, Duration::from_secs(2));
     }
 
     #[test]

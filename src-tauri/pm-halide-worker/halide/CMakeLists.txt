@@ -10,7 +10,7 @@ set_property(CACHE PM_HALIDE_BACKEND PROPERTY STRINGS cuda opencl cpu)
 if(PM_HALIDE_BACKEND STREQUAL "cuda")
   set(_pm_default_target "host-cuda-cuda_capability_86")
 elseif(PM_HALIDE_BACKEND STREQUAL "opencl")
-  set(_pm_default_target "host-opencl-cl_half")
+  set(_pm_default_target "host-opencl")
 elseif(PM_HALIDE_BACKEND STREQUAL "cpu")
   set(_pm_default_target "host")
 else()
@@ -190,6 +190,25 @@ add_halide_library(pm_u5_render_pixcake_hdr
   HEADER PM_U5_PIXCAKE_HDR_HEADER C_SOURCE PM_U5_PIXCAKE_HDR_C_SOURCE
   DEVICE_CODE PM_U5_PIXCAKE_HDR_DEVICE_CODE)
 
+add_halide_library(pm_u5_prepare_portraiture
+  FROM pm_generators GENERATOR pm_u5_render FUNCTION_NAME pm_u5_prepare_portraiture
+  USE_RUNTIME pm_runtime TARGETS ${PM_HALIDE_TARGET}
+  PARAMS export_schedule=true enable_portraiture=true prepare_portraiture=true
+  HEADER PM_U5_PREPARE_PORTRAITURE_HEADER C_SOURCE PM_U5_PREPARE_PORTRAITURE_C_SOURCE
+  DEVICE_CODE PM_U5_PREPARE_PORTRAITURE_DEVICE_CODE)
+add_halide_library(pm_u5_render_prepared_export
+  FROM pm_generators GENERATOR pm_u5_render FUNCTION_NAME pm_u5_render_prepared_export
+  USE_RUNTIME pm_runtime TARGETS ${PM_HALIDE_TARGET}
+  PARAMS export_schedule=true enable_portraiture=true use_prepared_portraiture=true
+  HEADER PM_U5_PREPARED_EXPORT_HEADER C_SOURCE PM_U5_PREPARED_EXPORT_C_SOURCE
+  DEVICE_CODE PM_U5_PREPARED_EXPORT_DEVICE_CODE)
+add_halide_library(pm_u5_render_prepared_hdr
+  FROM pm_generators GENERATOR pm_u5_render FUNCTION_NAME pm_u5_render_prepared_hdr
+  USE_RUNTIME pm_runtime TARGETS ${PM_HALIDE_TARGET}
+  PARAMS export_schedule=true float_variant=true enable_portraiture=true use_prepared_portraiture=true
+  HEADER PM_U5_PREPARED_HDR_HEADER C_SOURCE PM_U5_PREPARED_HDR_C_SOURCE
+  DEVICE_CODE PM_U5_PREPARED_HDR_DEVICE_CODE)
+
 target_link_libraries(pm_candidate_bridge PRIVATE pm_u1_candidate)
 target_compile_options(pm_candidate_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -204,7 +223,8 @@ target_link_libraries(pm_source_bridge PRIVATE
   pm_u3_source_preview_affine pm_u4_warp_build pm_u4_byte_sidecar_cache
   pm_u4_float_sidecar_cache pm_u4_mask_cache pm_u4_render_geometry
   pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr
-  pm_u5_render_pixcake_preview pm_u5_render_pixcake_export pm_u5_render_pixcake_hdr)
+  pm_u5_render_pixcake_preview pm_u5_render_pixcake_export pm_u5_render_pixcake_hdr
+  pm_u5_prepare_portraiture pm_u5_render_prepared_export pm_u5_render_prepared_hdr)
 target_compile_options(pm_source_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
 add_library(pm_ai_bridge STATIC runtime/ai_bridge.cpp)
@@ -227,6 +247,15 @@ target_link_libraries(pm_u3_generator_contract PRIVATE
 target_compile_options(pm_u3_generator_contract PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
+add_executable(pm_prepared_portraiture_contract tests/prepared_portraiture_contract.cpp)
+target_link_libraries(pm_prepared_portraiture_contract PRIVATE Halide::Runtime pm_source_bridge)
+target_include_directories(pm_prepared_portraiture_contract PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+target_compile_options(pm_prepared_portraiture_contract PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pm_prepared_portraiture_contract COMMAND pm_prepared_portraiture_contract)
+add_executable(pm_source_half_contract tests/source_half_contract.cpp)
+target_link_libraries(pm_source_half_contract PRIVATE Halide::Runtime pm_u3_source_build)
+target_compile_options(pm_source_half_contract PRIVATE -Wall -Wextra -Wpedantic)
+add_test(NAME pm_source_half_contract COMMAND pm_source_half_contract)
 add_executable(pm_custom_mask_contract tests/custom_mask_contract.cpp)
 target_link_libraries(pm_custom_mask_contract PRIVATE pm_custom_mask_raster pm_custom_mask_overlay)
 target_compile_options(pm_custom_mask_contract PRIVATE -Wall -Wextra -Wpedantic)
@@ -268,10 +297,12 @@ target_compile_options(pm_bright_eye_contract PRIVATE -Wall -Wextra -Wpedantic)
 add_test(NAME pm_bright_eye_contract COMMAND pm_bright_eye_contract)
 if(PM_HALIDE_BACKEND STREQUAL "cuda")
   add_test(NAME pm_bright_eye_cuda_contract COMMAND pm_bright_eye_contract cuda)
+elseif(PM_HALIDE_BACKEND STREQUAL "opencl")
+  add_test(NAME pm_bright_eye_opencl_contract COMMAND pm_bright_eye_contract opencl)
 endif()
 
 add_custom_target(pm_u1_artifacts ALL
-  DEPENDS pm_custom_mask_raster pm_custom_mask_overlay pm_custom_mask_contract
+  DEPENDS pm_prepared_portraiture_contract pm_source_half_contract pm_custom_mask_raster pm_custom_mask_overlay pm_custom_mask_contract
           pm_runtime pm_u1_candidate pm_candidate_bridge pm_source_bridge pm_ai_bridge
           pm_u3_source_build pm_u3_source_mip pm_u6_detail_guide
           pm_u6_inpaint_lookup pm_u3_source_analysis pm_u8_tone_statistics

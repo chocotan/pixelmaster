@@ -46,6 +46,14 @@ const GRAPH_MOISTURIZING_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/graph/moisturizing.h");
 const GRAPH_HLFREQ_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/graph/hlfreq.h");
+const GRAPH_BRIGHT_EYE_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/generator/graph/bright_eye.h");
+const BRIGHT_EYE_CONTRACT_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/tests/bright_eye_contract.cpp");
+const SOURCE_HALF_CONTRACT_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/tests/source_half_contract.cpp");
+const PREPARED_PORTRAITURE_CONTRACT_SOURCE: &[u8] =
+    include_bytes!("../../../../pm-halide-worker/halide/tests/prepared_portraiture_contract.cpp");
 const GRAPH_SKIN_WHITEN_SOURCE: &[u8] =
     include_bytes!("../../../../pm-halide-worker/halide/generator/graph/skin_whiten.h");
 const SKIN_WHITEN_LUT: &[u8] =
@@ -702,6 +710,10 @@ fn embedded_source_hashes() -> AotSourceHashes {
         ("graph_composition_sha256", GRAPH_COMPOSITION_SOURCE),
         ("graph_moisturizing_sha256", GRAPH_MOISTURIZING_SOURCE),
         ("graph_hlfreq_sha256", GRAPH_HLFREQ_SOURCE),
+        ("graph_bright_eye_sha256", GRAPH_BRIGHT_EYE_SOURCE),
+        ("bright_eye_contract_sha256", BRIGHT_EYE_CONTRACT_SOURCE),
+        ("source_half_contract_sha256", SOURCE_HALF_CONTRACT_SOURCE),
+        ("prepared_portraiture_contract_sha256", PREPARED_PORTRAITURE_CONTRACT_SOURCE),
         ("moisturizing_contract_sha256", MOISTURIZING_CONTRACT_SOURCE),
         ("hlfreq_contract_sha256", HLFREQ_CONTRACT_SOURCE),
         ("graph_skin_whiten_sha256", GRAPH_SKIN_WHITEN_SOURCE),
@@ -1273,6 +1285,10 @@ mod tests {
             ("skin_whiten_lut_sha256", "assets/pixcake/skin-whiten.rgb"),
             ("skin_ruddy_lut_sha256", "assets/pixcake/skin-ruddy.rgb"),
             ("skin_color_contract_sha256", "tests/skin_color_contract.cpp"),
+            ("graph_bright_eye_sha256", "generator/graph/bright_eye.h"),
+            ("bright_eye_contract_sha256", "tests/bright_eye_contract.cpp"),
+            ("source_half_contract_sha256", "tests/source_half_contract.cpp"),
+            ("prepared_portraiture_contract_sha256", "tests/prepared_portraiture_contract.cpp"),
             ("graph_teeth_whiten_sha256", "generator/graph/teeth_whiten.h"),
             ("teeth_whiten_contract_sha256", "tests/teeth_whiten_contract.cpp"),
             ("teeth_whiten_lut_sha256", "assets/pixcake/teeth-whiten.rgb"),
@@ -1292,7 +1308,7 @@ mod tests {
     #[test]
     fn checked_in_source_manifest_matches_every_embedded_source() {
         let source = current_source_identity().unwrap();
-        assert_eq!(source.sources.len(), 43);
+        assert_eq!(source.sources.len(), 47);
 
         let mut substituted = source.sources.clone();
         substituted.insert("tone_color_sha256".to_owned(), "0".repeat(64));

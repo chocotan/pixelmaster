@@ -150,7 +150,7 @@ impl ProductHalideEngine {
             ..
         } = worker;
         Ok(Self {
-            engine: HalideEngine::spawn_pinned(executable)?,
+            engine: HalideEngine::spawn_pinned_for_backend(executable, backend)?,
             backend,
             backend_identity: identity,
             source_transition: RwLock::new(()),

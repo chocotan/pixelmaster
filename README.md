@@ -37,7 +37,7 @@ AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现�
 
 # 直接运行开发版（工作目录为 gpui，首个参数可传 RAW）
 cd gpui
-PM_HALIDE_WORKER=../build/backend-workers-v38/pm-halide-worker-cuda \
+PM_HALIDE_WORKER=../build/backend-workers-v41/pm-halide-worker-cuda \
 cargo run -- ../example-arw/DSC08947.ARW
 
 # 无显示器冒烟：渲染 settle 帧后写 PNG 退出
@@ -45,7 +45,7 @@ xvfb-run -a ./gpui/target/debug/pixelmaster-gpui \
   example-arw/DSC08947.ARW --grab build/runtime/gpui-frame.png
 ```
 
-`build-gpui.sh` 优先复用 `scripts/lib/worker-version.sh` 指定的当前 `build/backend-workers-v38/` 中已有的 CUDA/OpenCL/CPU worker；
+`build-gpui.sh` 优先复用 `scripts/lib/worker-version.sh` 指定的当前 `build/backend-workers-v41/` 中已有的 CUDA/OpenCL/CPU worker；
 全部缺失时，只有设置 `PM_HALIDE_ROOT` 才会调用 `build-halide-backend-workers.sh` 重建。
 CPU/OpenCL/CUDA AOT 生成是 release qualification，不属于每次 UI 迭代。
 
@@ -69,7 +69,7 @@ PM_MODELS="$PWD/models" ./build/qt-build/pixelmaster-qt \
 
 Qt 已接入裁剪／旋转／拉直、逐照片撤销重做与历史跳转、共享 `.pmpreset` 效果预设，以及带取消和逐图错误反馈的批量 JPEG 导出。工程、历史与预设的数据模型由 GPUI 和 Qt 共享，未知参数与裁剪元数据保留。JPEG 导出路径需要 `.jpg` 或 `.jpeg`；`--grab` 生成界面 PNG。
 
-资源提取清单位于 `qt/assets/source-manifest.json`；可用部分共 221 份资源，包含 4 份原始 QSS 与其完整图标依赖。肤色美白和红润已接入原LUT及原shader分支，按美白→红润顺序执行并通过CPU/CUDA像素对照。v36牙齿美白也已替换为原Whiten→Bright双LUT，并提供默认70的祛黄/明度子项；CPU/CUDA实际RAW、零效果和预览/导出/分块通过，接线范围见 `docs/plans/pixcake-teeth-whiten-port.md`。v37修复现有瘦脸归零/撤销残留及全图Gaussian牵动背景，改为按人脸尺度的局部位移；这项仍非PixCake原AIReshape移植，范围与证据见 `docs/plans/face-slim-fix.md`。v38进一步纠正SCRFD半网格偏移、106点模型裁剪/二次归一化及Qt人像mask的身体B/眼下A接线，旧分析缓存自动失效；真实五官和作用区域验收见 `docs/plans/beauty-coordinate-fix.md`。v39进一步按固定106拓扑选取各五官点，并使塑形/眼下区域随人脸倾斜，复用v38渲染器；独立应用在 `build/pixelmaster-qt-release-feature-topology-v39/`，多人隔离与实际验证见 `docs/plans/beauty-feature-topology.md`。v40补齐未匹配身体姿态的人脸语义空槽，缺少身体模型时仍可精修人脸，并明确显示四槽外人物仅支持塑形；独立应用在 `build/pixelmaster-qt-release-face-slot-v40/`，详见 `docs/plans/face-slot-fallback.md`。Qt界面移植不代表全部美颜算法已经移植；新恢复原配置已纠正此前中性灰与水润CPU核心的归属，算法完成状态见 `docs/plans/pixcake-full-beauty-port.md`。
+资源提取清单位于 `qt/assets/source-manifest.json`；可用部分共 221 份资源，包含 4 份原始 QSS 与其完整图标依赖。肤色美白和红润已接入原LUT及原shader分支，按美白→红润顺序执行并通过CPU/CUDA像素对照。v36牙齿美白也已替换为原Whiten→Bright双LUT，并提供默认70的祛黄/明度子项；CPU/CUDA实际RAW、零效果和预览/导出/分块通过，接线范围见 `docs/plans/pixcake-teeth-whiten-port.md`。v37修复现有瘦脸归零/撤销残留及全图Gaussian牵动背景，改为按人脸尺度的局部位移；这项仍非PixCake原AIReshape移植，范围与证据见 `docs/plans/face-slim-fix.md`。v38进一步纠正SCRFD半网格偏移、106点模型裁剪/二次归一化及Qt人像mask的身体B/眼下A接线，旧分析缓存自动失效；真实五官和作用区域验收见 `docs/plans/beauty-coordinate-fix.md`。v39进一步按固定106拓扑选取各五官点，并使塑形/眼下区域随人脸倾斜，复用v38渲染器；独立应用在 `build/pixelmaster-qt-release-feature-topology-v39/`，多人隔离与实际验证见 `docs/plans/beauty-feature-topology.md`。v40补齐未匹配身体姿态的人脸语义空槽，缺少身体模型时仍可精修人脸，并明确显示四槽外人物仅支持塑形；独立应用在 `build/pixelmaster-qt-release-face-slot-v40/`，详见 `docs/plans/face-slot-fallback.md`。v41进一步完成分块导出的全画布准备缓存、旧局部蒙版兼容修复和无原生half算术的OpenCL输入；三后端实际worker像素、Qt真实4096 RAW位置/归零与完整4688×7028缓存JPEG均通过。新Linux应用在 `build/pixelmaster-qt-release-export-platform-v41-final/`，性能与范围见 `docs/plans/export-portraiture-cache.md`，OpenCL首次编译的有界预算见 `docs/plans/opencl-half-compatibility.md`，Debian目标安装记录见 `docs/plans/debian-target-qualification.md`。Qt界面移植不代表全部美颜算法已经移植；新恢复原配置已纠正此前中性灰与水润CPU核心的归属，算法完成状态见 `docs/plans/pixcake-full-beauty-port.md`。
 
 ## 引擎工具（src-tauri/engine）
 
@@ -91,7 +91,7 @@ Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验
 ## 架构硬约束
 
 1. 产品像素只由stock Halide 21 AOT graph执行；CUDA、OpenCL和CPU各自位于独立worker进程
-2. 自动选择严格为`CUDA -> OpenCL -> CPU`，每个候选必须通过2秒代表render、source-cache和真实fused adjusted product render probe
+2. 自动选择严格为`CUDA -> OpenCL -> CPU`，每个候选必须实际通过代表render、source-cache和fused adjusted product render probe；已知CPU/CUDA限2秒，OpenCL及尚未分类的显式override限20秒以覆盖首次设备编译
 3. 像素永不走JSON IPC：参数走JSON，帧和sidecar走sealed二进制映射
 4. RAW解码保留系统LibRaw；ONNX Runtime保留在明确AI边界
 

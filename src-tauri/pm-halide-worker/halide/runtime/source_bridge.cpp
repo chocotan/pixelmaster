@@ -22,6 +22,9 @@
 #include "pm_u5_render_pixcake_export.h"
 #include "pm_u5_render_pixcake_hdr.h"
 #include "pm_u5_render_pixcake_preview.h"
+#include "pm_u5_prepare_portraiture.h"
+#include "pm_u5_render_prepared_export.h"
+#include "pm_u5_render_prepared_hdr.h"
 #include "pm_u6_detail_guide.h"
 #include "pm_u6_inpaint_lookup.h"
 #include "pm_u8_source_rgb_statistics.h"
@@ -82,6 +85,20 @@ struct SourceCache {
   uint64_t local_hsl_generation = 0;
   uint64_t local_controls_generation = UINT64_MAX;
   std::unique_ptr<InpaintCache> inpaint;
+  Buffer<uint8_t> prepared_portraiture;
+  std::vector<float> prepared_parameters;
+  uint32_t prepared_geometry[4] = {};
+  uint64_t mutation_generation = 0;
+  uint64_t prepared_generation = 0;
+
+  void clear_prepared() {
+    prepared_portraiture = Buffer<uint8_t>();
+    prepared_parameters.clear();
+  }
+  void invalidate_prepared() {
+    clear_prepared();
+    ++mutation_generation;
+  }
 };
 
 void set_error(char *error, size_t capacity, const char *message) {
@@ -296,6 +313,7 @@ extern "C" int pm_u3_source_cache_trim_device(void *handle, char *error,
     return 1;
   }
   try {
+    cache->clear_prepared();
     // LightCraft b70ae174 crates/gpu/src/lib.rs::trim_pool(0) releases the shared
     // source; ctx.rs::Gpu::trim(0) releases unused buffers. Preserve CPU tensors.
     int status = halide_reuse_device_allocations(nullptr, false);
@@ -353,7 +371,7 @@ extern "C" int pm_source_install_cleaned(void *handle,halide_buffer_t *buffer,ch
     Buffer<float> input(*buffer);
     if (input.width()!=cache->linear.width() || input.height()!=cache->linear.height() || input.channels()!=4)
       throw std::runtime_error("denoise oriented crop differs from developed original");
-    auto replacement=input.copy();cache->cleaned=std::move(replacement);cache->blended_amount=-1.0f;return 0;
+    auto replacement=input.copy();cache->invalidate_prepared();cache->cleaned=std::move(replacement);cache->blended_amount=-1.0f;return 0;
   } catch (const std::exception &e) {set_error(error,capacity,e.what());return 1;}
 }
 
@@ -610,6 +628,7 @@ extern "C" int pm_u3_source_cache_rebuild_analysis(void *opaque_handle,
     if (status != 0)
       return pipeline_error(status, error, error_capacity,
                             "tone statistics readback");
+    cache->invalidate_prepared();
     cache->analysis = std::move(replacement);
     cache->tone_statistics = std::move(replacement_statistics);
     return 0;
@@ -703,6 +722,7 @@ extern "C" int pm_u4_source_cache_load_byte_sidecar(
       return pipeline_error(status, error, error_capacity,
                             "byte sidecar cache readback");
     replacement.set_host_dirty();
+    cache->invalidate_prepared();
     cache->byte_sidecars[slot] = std::move(replacement);
     return 0;
   } catch (const std::exception &exception) {
@@ -807,6 +827,7 @@ extern "C" int pm_u6_source_cache_load_inpaint(
         return pipeline_error(status, error, error_capacity,
                               "inpaint lookup cache");
     }
+    cache->invalidate_prepared();
     cache->inpaint = std::move(replacement);
     return 0;
   } catch (const std::exception &exception) {
@@ -834,6 +855,7 @@ pm_u4_source_cache_load_float_sidecar(void *opaque_handle, uint32_t slot,
     if (status != 0)
       return pipeline_error(status, error, error_capacity,
                             "float sidecar cache");
+    cache->invalidate_prepared();
     cache->float_sidecars[slot] = std::move(replacement);
     if (slot == 5)
       ++cache->local_curve_generation;
@@ -872,6 +894,7 @@ extern "C" int pm_u4_source_cache_load_geometry(void *opaque_handle,
                                   replacement.raw_buffer());
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "warp build");
+    cache->invalidate_prepared();
     cache->warp = std::move(replacement);
     return 0;
   } catch (const std::exception &exception) {
@@ -905,6 +928,7 @@ extern "C" int pm_u4_source_cache_load_local_tone(
                                                    static_cast<int>(channels));
     std::memcpy(input.data(), coverage, byte_len);
     input.set_host_dirty();
+    cache->invalidate_prepared();
     if (slot == 3 && channels == kLocalToneChannels) {
       // Keep the source-resolution semantic bank compact on the host. Turning
       // 68 U8 channels into float here would inflate a 33MP bank from 2.23GB
@@ -912,14 +936,16 @@ extern "C" int pm_u4_source_cache_load_local_tone(
       cache->local_masks = std::move(input);
       cache->has_local_masks = true;
     } else {
-      cache->local_masks = Buffer<uint8_t>();
-      cache->has_local_masks = false;
       const int out_channels = channels == 1 ? 20 : static_cast<int>(channels);
       Buffer<float> replacement = Buffer<float>::make_interleaved(
           static_cast<int>(width), static_cast<int>(height), out_channels);
       int status = pm_u4_mask_cache(input.raw_buffer(), replacement.raw_buffer());
       if (status != 0)
         return pipeline_error(status, error, error_capacity, "mask cache");
+      if (slot == 3) {
+        cache->local_masks = Buffer<uint8_t>();
+        cache->has_local_masks = false;
+      }
       cache->mask_sidecars[slot] = std::move(replacement);
     }
     ++cache->local_mask_generation;
@@ -949,6 +975,7 @@ extern "C" int pm_u4_source_cache_load_custom_mask(
       std::memset(replacement.data() + pixel * 8 + channels, 0, 8 - channels);
     }
     replacement.set_host_dirty();
+    cache->invalidate_prepared();
     cache->custom_masks = std::move(replacement);
     cache->has_custom_masks = true;
     ++cache->custom_mask_generation;
@@ -1064,7 +1091,9 @@ extern "C" int pm_u5_source_cache_render_region(
     default_masks.fill(0.0f);
     default_masks.set_host_dirty();
     Buffer<float> *masks = &default_masks;
-    auto subject = cache->mask_sidecars.find(1);
+    auto subject = cache->mask_sidecars.find(3);
+    if (subject == cache->mask_sidecars.end())
+      subject = cache->mask_sidecars.find(1);
     auto default_local_masks =
         Buffer<uint8_t>::make_interleaved(1, 1, kLocalToneChannels);
     default_local_masks.fill(0);
@@ -1179,27 +1208,70 @@ extern "C" int pm_u5_source_cache_render_region(
     auto render_preview = use_pixcake ? pm_u5_render_pixcake_preview : pm_u5_render_preview;
     auto render_export = use_pixcake ? pm_u5_render_pixcake_export : pm_u5_render_export;
     auto render_hdr = use_pixcake ? pm_u5_render_pixcake_hdr : pm_u5_render_hdr;
-    int status = purpose == 0
-        ? render_preview(level->raw_buffer(),render_guide->raw_buffer(),
-              face_mask->raw_buffer(), inpaint_atlas->raw_buffer(), inpaint_lookup->raw_buffer(),
-              inpaint_metadata->raw_buffer(), cache->warp.raw_buffer(), local_controls->raw_buffer(),
-              local_masks->raw_buffer(), custom_masks->raw_buffer(), local_curve_buffer->raw_buffer(),
-              local_hsl_buffer->raw_buffer(), local_adjustment_count,
-              curve_buffer->raw_buffer(), curve_samples,
-              color_buffer->raw_buffer(), color_selection_count, tone_parameters.raw_buffer(),
-              cache->linear.width(), cache->linear.height(), static_cast<int32_t>(canvas_width),
-              static_cast<int32_t>(canvas_height), static_cast<int32_t>(origin_x),
-              static_cast<int32_t>(origin_y), frame.raw_buffer())
-        : (hdr?render_hdr:render_export)(level->raw_buffer(),render_guide->raw_buffer(),
-              face_mask->raw_buffer(), inpaint_atlas->raw_buffer(), inpaint_lookup->raw_buffer(),
-              inpaint_metadata->raw_buffer(), cache->warp.raw_buffer(), local_controls->raw_buffer(),
-              local_masks->raw_buffer(), custom_masks->raw_buffer(), local_curve_buffer->raw_buffer(),
-              local_hsl_buffer->raw_buffer(), local_adjustment_count,
-              curve_buffer->raw_buffer(), curve_samples,
-              color_buffer->raw_buffer(), color_selection_count, tone_parameters.raw_buffer(),
-              cache->linear.width(), cache->linear.height(), static_cast<int32_t>(canvas_width),
-              static_cast<int32_t>(canvas_height), static_cast<int32_t>(origin_x),
-              static_cast<int32_t>(origin_y), frame.raw_buffer());
+    auto invoke = [&](auto render, halide_buffer_t *output, int32_t ox, int32_t oy,
+                      auto... prepared) {
+      return render(level->raw_buffer(),render_guide->raw_buffer(),
+          face_mask->raw_buffer(), inpaint_atlas->raw_buffer(), inpaint_lookup->raw_buffer(),
+          inpaint_metadata->raw_buffer(), cache->warp.raw_buffer(), local_controls->raw_buffer(),
+          local_masks->raw_buffer(), custom_masks->raw_buffer(), local_curve_buffer->raw_buffer(),
+          local_hsl_buffer->raw_buffer(), local_adjustment_count,
+          curve_buffer->raw_buffer(), curve_samples,
+          color_buffer->raw_buffer(), color_selection_count, tone_parameters.raw_buffer(),
+          cache->linear.width(), cache->linear.height(), static_cast<int32_t>(canvas_width),
+          static_cast<int32_t>(canvas_height), ox, oy, prepared..., output);
+    };
+    // shortcut: keep preparation within the source's existing 100MP allocation
+    // envelope; qualify larger canvases before extending this bound.
+    const bool tiled_portraiture = use_pixcake && purpose == 1 &&
+        (width != canvas_width || height != canvas_height) &&
+        uint64_t(canvas_width) * canvas_height <= 100000000;
+    const uint32_t geometry[4] = {canvas_width, canvas_height,
+        static_cast<uint32_t>(level->width()), static_cast<uint32_t>(level->height())};
+    bool prepared_matches = cache->prepared_parameters.size() == parameter_count &&
+        cache->prepared_generation == cache->mutation_generation &&
+        std::memcmp(cache->prepared_geometry, geometry, sizeof(geometry)) == 0 &&
+        std::memcmp(cache->prepared_parameters.data(), parameters,
+                    parameter_count * sizeof(float)) == 0;
+    if (!prepared_matches || !tiled_portraiture) {
+      cache->clear_prepared();
+      prepared_matches = false;
+    }
+    if (tiled_portraiture && !prepared_matches) {
+      try {
+        auto prepared = Buffer<uint8_t>::make_interleaved(
+            static_cast<int>(canvas_width), static_cast<int>(canvas_height), 3);
+        // Release preparation scratch before composition, preserving the
+        // caller's allocation policy even when preparation throws.
+        struct RestoreDeviceReuse {
+          bool previous;
+          ~RestoreDeviceReuse() { halide_reuse_device_allocations(nullptr, previous); }
+        } restore_device_reuse{halide_can_reuse_device_allocations(nullptr)};
+        const int pool_status = halide_reuse_device_allocations(nullptr, false);
+        const int prepare_status = pool_status == 0
+            ? invoke(pm_u5_prepare_portraiture, prepared.raw_buffer(), 0, 0) : pool_status;
+        if (prepare_status == 0 && prepared.device_sync() == 0) {
+          // Commit the key only after preparation succeeds. No previous RGB
+          // allocation survives into preparation or a changed-parameter tile.
+          cache->prepared_parameters.assign(parameters, parameters + parameter_count);
+          std::memcpy(cache->prepared_geometry, geometry, sizeof(geometry));
+          cache->prepared_generation = cache->mutation_generation;
+          cache->prepared_portraiture = std::move(prepared);
+          prepared_matches = true;
+        }
+        if (std::getenv("PM_HALIDE_WORKER_LOG"))
+          std::fprintf(stderr, "[pm-worker] Portraiture prepare %ux%u status=%d cached=%d\n",
+                       canvas_width, canvas_height, prepare_status, prepared_matches);
+      } catch (const std::exception &exception) {
+        cache->clear_prepared();
+        if (std::getenv("PM_HALIDE_WORKER_LOG"))
+          std::fprintf(stderr, "[pm-worker] Portraiture preparation fallback: %s\n", exception.what());
+      }
+    }
+    int status = prepared_matches
+        ? invoke(hdr ? pm_u5_render_prepared_hdr : pm_u5_render_prepared_export,
+                 frame.raw_buffer(), origin_x, origin_y, cache->prepared_portraiture.raw_buffer())
+        : invoke(purpose == 0 ? render_preview : (hdr ? render_hdr : render_export),
+                 frame.raw_buffer(), origin_x, origin_y);
     if (hdr && std::getenv("PM_HALIDE_WORKER_LOG")) std::fprintf(stderr,"[pm-worker] HDR AOT status=%d\n",status);
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "U5 render");

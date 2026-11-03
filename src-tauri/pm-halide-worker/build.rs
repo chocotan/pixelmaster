@@ -48,6 +48,8 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/generator/graph/hlfreq.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/bright_eye.h",
         "src-tauri/pm-halide-worker/halide/tests/bright_eye_contract.cpp",
+        "src-tauri/pm-halide-worker/halide/tests/source_half_contract.cpp",
+        "src-tauri/pm-halide-worker/halide/tests/prepared_portraiture_contract.cpp",
         "src-tauri/pm-halide-worker/halide/generator/graph/skin_whiten.h",
         "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-whiten.rgb",
         "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb",
@@ -74,6 +76,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ARCHIVE");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_DEV_AOT_DIR");
+    println!("cargo:rerun-if-env-changed=PM_HALIDE_PORTABLE_AOT_DIR");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ROOT");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_SOURCE_ROOT");
     let cpu = env::var_os("CARGO_FEATURE_HALIDE_CPU").is_some();
@@ -111,10 +114,21 @@ fn main() {
     let (backend, target) = if cpu {
         ("cpu", "host")
     } else if opencl {
-        ("opencl", "host-opencl-cl_half")
+        ("opencl", "host-opencl")
     } else {
         ("cuda", "host-cuda-cuda_capability_86")
     };
+    let portable_dir = env::var_os("PM_HALIDE_PORTABLE_AOT_DIR");
+    if portable_dir.is_some() {
+        if backend == "cuda" {
+            panic!("PM_HALIDE_PORTABLE_AOT_DIR requires a CPU or OpenCL backend");
+        }
+        if env::var_os("PM_HALIDE_DEV_AOT_DIR").is_some() {
+            panic!("select only one prebuilt Halide AOT directory");
+        }
+    }
+    let reuse_prebuilt_aot = portable_dir.is_some()
+        || env::var_os("PM_HALIDE_DEV_AOT_DIR").is_some();
     let out_dir = if let Some(dev_dir) = env::var_os("PM_HALIDE_DEV_AOT_DIR") {
         let dev_profile = env::var("OPT_LEVEL").as_deref() == Ok("0")
             && env::var("DEBUG").as_deref() == Ok("true");
@@ -130,12 +144,19 @@ fn main() {
         }
         println!("cargo:rerun-if-changed={}", dev_dir.display());
         dev_dir
+    } else if let Some(portable_dir) = portable_dir {
+        let portable_dir = PathBuf::from(portable_dir);
+        if !portable_dir.is_dir() {
+            panic!("PM_HALIDE_PORTABLE_AOT_DIR is not a directory: {}", portable_dir.display());
+        }
+        // The portable authority, artifact hashes and archive members are verified below.
+        println!("cargo:rerun-if-changed={}", portable_dir.display());
+        portable_dir
     } else {
         PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("halide-{backend}"))
     };
-    let reuse_dev_aot = env::var_os("PM_HALIDE_DEV_AOT_DIR").is_some();
     let mut build = Command::new("bash");
-    if !reuse_dev_aot {
+    if !reuse_prebuilt_aot {
         if backend == "cuda" {
             build.arg(repo_root.join("scripts/build-halide-pipeline.sh"));
         } else {

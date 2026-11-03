@@ -99,10 +99,15 @@ probe_generated_shared_memory() {
   local mode="$1"
   local tile_width="$2"
   local tile_height="$3"
-  local generated="$build_dir/pm_u5_render_${mode}.halide_generated.cpp"
+  local function="pm_u5_render_${mode}"
+  [[ "$mode" == prepare_portraiture ]] && function=pm_u5_prepare_portraiture
+  local generated="$build_dir/${function}.halide_generated.cpp"
   local probe_dir="$out_dir/shared-memory-probe/$mode"
   local compiler="${CXX:-c++}"
-  local function="pm_u5_render_${mode}"
+  local probe_flags=()
+  [[ "$mode" == prepare_portraiture ]] && probe_flags+=(-DPM_SHARED_PROBE_PREPARE)
+  [[ "$mode" == prepared_* ]] && probe_flags+=(-DPM_SHARED_PROBE_PREPARED)
+  [[ "$mode" == prepared_hdr ]] && probe_flags+=(-DPM_SHARED_PROBE_FLOAT)
   local output
   local actual
 
@@ -122,7 +127,7 @@ probe_generated_shared_memory() {
     -c "$probe_dir/generated.cpp" -o "$probe_dir/generated.o"
   "$compiler" -std=c++17 -O2 -I"$halide_root/include" \
     -DPM_HALIDE_SHARED_MEMORY_PROBE \
-    -DPM_SHARED_PROBE_FUNCTION="$function" \
+    -DPM_SHARED_PROBE_FUNCTION="$function" "${probe_flags[@]}" \
     -DPM_SHARED_PROBE_TILE_WIDTH="$tile_width" \
     -DPM_SHARED_PROBE_TILE_HEIGHT="$tile_height" \
     -c "$source_dir/tests/generator_contract.cpp" -o "$probe_dir/probe.o"
@@ -201,6 +206,10 @@ verify_source "src-tauri/pm-halide-worker/halide/generator/graph/detail.h" graph
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/portrait.h" graph_portrait_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/portraiture_cpu.h" graph_portraiture_cpu_sha256
 verify_source "src-tauri/pm-halide-worker/halide/tests/portraiture_cpu_contract.cpp" portraiture_cpu_contract_sha256
+verify_source "src-tauri/pm-halide-worker/halide/generator/graph/bright_eye.h" graph_bright_eye_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/bright_eye_contract.cpp" bright_eye_contract_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/source_half_contract.cpp" source_half_contract_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/prepared_portraiture_contract.cpp" prepared_portraiture_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/moisturizing.h" graph_moisturizing_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/hlfreq.h" graph_hlfreq_sha256
 verify_source "src-tauri/pm-halide-worker/halide/tests/moisturizing_contract.cpp" moisturizing_contract_sha256
@@ -531,6 +540,9 @@ aot_object_identities=(
   "pm_u5_render_pixcake_preview.o:tone_color_pixcake_preview_object_sha256"
   "pm_u5_render_pixcake_export.o:tone_color_pixcake_export_object_sha256"
   "pm_u5_render_pixcake_hdr.o:tone_color_pixcake_hdr_object_sha256"
+  "pm_u5_prepare_portraiture.o:prepare_portraiture_object_sha256"
+  "pm_u5_render_prepared_export.o:prepared_export_object_sha256"
+  "pm_u5_render_prepared_hdr.o:prepared_hdr_object_sha256"
 )
 
 for artifact in \
@@ -559,6 +571,12 @@ for artifact in \
   "$build_dir/pm_u5_render_pixcake_export.device_code" \
   "$build_dir/pm_u5_render_pixcake_hdr.h" \
   "$build_dir/pm_u5_render_pixcake_hdr.device_code" \
+  "$build_dir/pm_u5_prepare_portraiture.h" \
+  "$build_dir/pm_u5_prepare_portraiture.device_code" \
+  "$build_dir/pm_u5_render_prepared_export.h" \
+  "$build_dir/pm_u5_render_prepared_export.device_code" \
+  "$build_dir/pm_u5_render_prepared_hdr.h" \
+  "$build_dir/pm_u5_render_prepared_hdr.device_code" \
   "$build_dir/pm_u3_generator_contract"; do
   [[ -f "$artifact" ]] || { echo "missing generated AOT artifact: $artifact" >&2; exit 4; }
 done
@@ -830,6 +848,43 @@ for mode in pixcake_preview pixcake_export pixcake_hdr; do
   (( u5_ptx_buffers > u5_max_device_buffer_arguments )) && \
     u5_max_device_buffer_arguments="$u5_ptx_buffers"
 done
+for mode in prepare_portraiture prepared_export prepared_hdr; do
+  function="pm_u5_render_${mode}"
+  [[ "$mode" == prepare_portraiture ]] && function=pm_u5_prepare_portraiture
+  generated_object="$build_dir/$function.o"
+  generated_header="$build_dir/$function.h"
+  generated_device="$build_dir/$function.device_code"
+  launches="$(objdump -dr "$generated_object" | grep -c 'halide_cuda_run')"
+  entries="$(grep -a -c '\.entry' "$generated_device")"
+  header_buffers="$(grep -o 'struct halide_buffer_t \*' "$generated_header" | wc -l)"
+  device_buffers="$(max_ptx_device_buffers "$generated_device")"
+  ptx_size="$(wc -c <"$generated_device")"
+  object_size="$(wc -c <"$generated_object")"
+  depot="$(grep -ao '__local_depot[0-9]*\[[0-9]*\]' "$generated_device" |
+    sed -n 's/.*\[\([0-9][0-9]*\)\]/\1/p' | sort -nr | head -n1 || true)"
+  depot="${depot:-0}"
+  (( launches > 0 && entries == launches && header_buffers <= max_device_buffers &&
+     device_buffers <= max_device_buffers && ptx_size <= max_ptx &&
+     object_size <= max_object && depot <= max_local_depot_bytes )) || {
+    echo "U5 $mode exceeds the existing AOT resource contract" >&2
+    exit 4
+  }
+  tile_height=8
+  [[ "$mode" == prepare_portraiture ]] && tile_height=16
+  shared="$(probe_generated_shared_memory "$mode" 16 "$tile_height")"
+  validate_shared_memory_usage "$shared" 0 "$max_shared_memory" || {
+    echo "U5 $mode shared memory differs from its zero-shared contract" >&2
+    exit 4
+  }
+  actual_sha="$(sha256sum "$generated_device" | awk '{print $1}')"
+  expected_sha="$(manifest_value "${mode}_device_code_sha256")"
+  [[ "$actual_sha" == "$expected_sha" ]] || {
+    echo "U5 $mode device source differs from the checked-in authority" >&2
+    exit 4
+  }
+  (( ptx_size > u5_max_ptx_bytes )) && u5_max_ptx_bytes="$ptx_size"
+  (( device_buffers > u5_max_device_buffer_arguments )) && u5_max_device_buffer_arguments="$device_buffers"
+done
 [[ "$tone_color_launch_call_sites" == "2" ]] || {
   echo "expected exactly two U5 schedule variants" >&2
   exit 4
@@ -940,6 +995,10 @@ graph_detail_sha256=$(manifest_value graph_detail_sha256)
 graph_portrait_sha256=$(manifest_value graph_portrait_sha256)
 graph_portraiture_cpu_sha256=$(manifest_value graph_portraiture_cpu_sha256)
 portraiture_cpu_contract_sha256=$(manifest_value portraiture_cpu_contract_sha256)
+graph_bright_eye_sha256=$(manifest_value graph_bright_eye_sha256)
+bright_eye_contract_sha256=$(manifest_value bright_eye_contract_sha256)
+source_half_contract_sha256=$(manifest_value source_half_contract_sha256)
+prepared_portraiture_contract_sha256=$(manifest_value prepared_portraiture_contract_sha256)
 graph_moisturizing_sha256=$(manifest_value graph_moisturizing_sha256)
 graph_hlfreq_sha256=$(manifest_value graph_hlfreq_sha256)
 moisturizing_contract_sha256=$(manifest_value moisturizing_contract_sha256)

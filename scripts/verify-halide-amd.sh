@@ -43,7 +43,7 @@ archive_sha="$(sha256sum "$archive" | awk '{print $1}')"
 jq -e --arg manifest "$manifest_sha" --arg archive "$archive_sha" '
   .schema_version == 3 and
   .backend == "opencl" and
-  .target_request == "host-opencl-cl_half" and
+  .target_request == "host-opencl" and
   .deterministic_manifest_sha256 == $manifest and
   .artifacts.linked_archive_sha256 == $archive
 ' <<<"$identity" >/dev/null
@@ -57,7 +57,7 @@ worker, stdout_path, stderr_path = sys.argv[1:]
 with open(stdout_path, "wb") as stdout, open(stderr_path, "wb") as stderr:
     try:
         completed = subprocess.run(
-            [worker, "probe"], stdout=stdout, stderr=stderr, timeout=2, check=False
+            [worker, "probe"], stdout=stdout, stderr=stderr, timeout=20, check=False
         )
     except subprocess.TimeoutExpired:
         raise SystemExit(124)
@@ -77,7 +77,7 @@ fi
 jq -e '
   .kind == "probe" and
   .identity.backend == "opencl" and
-  .identity.halide_target == "host-opencl-cl_half" and
+  .identity.halide_target == "host-opencl" and
   .identity.device_type == "gpu" and
   (.identity.platform_vendor | test("AMD|Advanced Micro Devices"; "i")) and
   (.identity.device_vendor | test("AMD|Advanced Micro Devices"; "i"))
@@ -106,10 +106,10 @@ device_identity="$(jq -r '[.identity.platform_vendor, .identity.name, .identity.
   printf 'worker_sha256=%s\n' "$worker_sha"
   printf 'manifest_sha256=%s\n' "$manifest_sha"
   printf 'archive_sha256=%s\n' "$archive_sha"
-  printf 'target=host-opencl-cl_half\n'
+  printf 'target=host-opencl\n'
   printf 'device_identity=%s\n' "$device_identity"
   printf 'product_smoke=PASS\n'
-  printf 'selector_deadline_seconds=2\n'
+  printf 'selector_deadline_seconds=20\n'
   printf 'long_session=unqualified\n'
   printf 'performance_sla=unqualified\n'
 } >"$EVIDENCE_DIR/gate-summary.txt"

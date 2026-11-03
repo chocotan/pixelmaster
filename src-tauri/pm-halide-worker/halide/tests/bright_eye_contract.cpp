@@ -364,18 +364,21 @@ static void gray_contract(const Halide::Target &target, bool gpu) {
 
 int main(int argc, char **argv) {
   try {
-    if (argc > 2 || (argc == 2 && std::string(argv[1]) != "cuda"))
-      throw std::invalid_argument("usage: pm_bright_eye_contract [cuda]");
-    bool gpu = argc == 2;
+    std::string backend = argc == 2 ? argv[1] : "cpu";
+    if (argc > 2 || (backend != "cpu" && backend != "cuda" && backend != "opencl"))
+      throw std::invalid_argument("usage: pm_bright_eye_contract [cuda|opencl]");
+    bool gpu = backend != "cpu";
     auto target = Halide::get_host_target().with_feature(Halide::Target::StrictFloat);
-    if (gpu) {
+    if (backend == "cuda") {
       target.set_feature(Halide::Target::CUDA);
       target.set_feature(Halide::Target::CUDACapability86);
+    } else if (backend == "opencl") {
+      target.set_feature(Halide::Target::OpenCL);
     }
     gray_contract(target, gpu);
     reconstruction_contract(target, gpu);
     image_contract(target, gpu);
-    std::cout << (gpu ? "CUDA" : "CPU")
+    std::cout << backend
               << " BRIGHT_EYE_CONTRACT_PASS (explicit caller inputs; no original ROI "
                  "equivalence claimed)\n";
   } catch (const std::exception &e) {

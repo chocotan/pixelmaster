@@ -20,13 +20,25 @@ Qt细节及复现命令见 `qt-full-editing.md`；150%缩放真实界面截图�
 
 ## 性能与发布
 
-Portraiture旧绑定下的Halide GPU调度候选已证明完整RGBA逐字节等价，2732×4096核心稳态约109ms降至14.4ms；108次launch、256线程、0 shared、最大18buffer。数值只测AOT核心，不代表Qt/解码/AI/IPC端到端时间，冷编译与分块重复金字塔仍需单独处理。
+Portraiture旧绑定下的Halide GPU调度候选已证明完整RGBA逐字节等价，2732×4096核心稳态约109ms降至14.4ms；108次launch、256线程、0 shared、最大18buffer。数值只测AOT核心，不代表Qt/解码/AI/IPC端到端时间，这些是早期单帧结果；本轮分块准备缓存的实测见下文，冷编译仍单独处理。
 
 v32三后端worker已按原生成资源预算、来源摘要、AOT与runtime门禁签发。canonical合同6/6、CUDA/CPU像素合同各8/8、Qt CUDA功能回归5/5、Qt CPU编辑和真实RAW25控件/退出验证通过。OpenCL runtime不可用，未标为真机通过；v31和原用户进程保持不变。
 
-实际Qt已加载RAW+AI的4096预览，滑杆首张变化帧中位数152ms→52ms，GPU127.712ms→27.532ms；包含直方图和稳定等待仍499ms。整CLI进程（解码/缓存AI/截图/退出）6.426s→6.424s，无显著启动改善。分块重复构建金字塔和冷编译仍未优化，不能标记性能所有事项完成。
+实际Qt已加载RAW+AI的4096预览，滑杆首张变化帧中位数152ms→52ms，GPU127.712ms→27.532ms；包含直方图和稳定等待仍499ms。整CLI进程（解码/缓存AI/截图/退出）6.426s→6.424s，无显著启动改善。这是v32历史端到端数据，不能覆盖本轮新分块缓存；冷编译仍未发布优化，不能标记性能所有事项完成。
 
-Qt staging、tar和本地deb构造/解包启动流程已实现并实测；模型保持外置。Arch构建需要GLIBC_2.43等宿主ABI，deb依赖为显式本地声明、未经Debian安装认证。审查修复和缓存修复前的旧包已明确标记为中间产物。该历史阶段的最终包从提交`4c4969de`与v32 workers冻结于 `build/pixelmaster-qt-release-final-v32/`：tar和本地deb分别解包后都完成实际启动/导出/截图及库/worker来源验证。最终包错误PNG扩展名返回3、不生成伪装文件。应用已从该发布目录启动，原窗口保留。详情及SHA见 `qt-release-packaging.md`。后续最新应用发布为v40，复用字节相同的v38 renderer/worker，见下文v38–v40记录；应用与worker是不同版本维度，本轮亮眼核入库未签发新的应用版本。
+Qt staging、tar和本地deb构造/解包启动流程已实现并实测；模型保持外置。Arch构建需要GLIBC_2.43等宿主ABI，deb依赖为显式本地声明、未经Debian安装认证。审查修复和缓存修复前的旧包已明确标记为中间产物。该历史阶段的最终包从提交`4c4969de`与v32 workers冻结于 `build/pixelmaster-qt-release-final-v32/`：tar和本地deb分别解包后都完成实际启动/导出/截图及库/worker来源验证。最终包错误PNG扩展名返回3、不生成伪装文件。应用已从该发布目录启动，原窗口保留。详情及SHA见 `qt-release-packaging.md`。后续v39/v40应用曾复用字节相同的v38 renderer/worker，见下文历史记录；当前v41应用和worker已独立签发，应用与worker是不同版本维度。
+
+## v41性能与平台收尾
+
+当前新后端集合为v41、AOT修订32，47项源码身份锁定。分块导出用同一个生成器准备全画布RGB8并由原SDR/HDR链消费，参数全文/源/侧车/几何更新失效，trim及失败回退保留；旧LocalTone兼容输入未消费和Subject更新误清现代bank的共享根因同步修复。完整4688×7028 RAW、35tile的native新旧输出严格byte一致：CPU SDR103261→9171ms、CPU HDR102826→8645ms、CUDA SDR2091→169ms、CUDA HDR2213→240ms。CPU跟踪scratch加RGB约3.115GB→1.155GB，CUDA采样GPU峰值4110→1954MiB；这些不含RAW解码/AI/Qt/JPEG编码。真实Qt随后发现首tile准备超过旧5秒期限，已仅将准备型分块导出改用既有30秒调整计算预算，普通tile/预览/AI期限保留；CPU实际Qt RAW/4096十一项区域、精确复位及完整缓存JPEG通过。见 `export-portraiture-cache.md`。
+
+三后端预构建CPU12/12、CUDA13/13、OpenCL13/13与CUDA canonical13/13通过，生成器整构建cgroup峰值2.9G、0swap，原3GiB/线程/缓冲/PTX/对象预算未提高。CPU/CUDA/OpenCL release worker均通过实际probe和8组真实像素合同，包含缓存失效、legacy局部mask、几何、修复及HDR。三后端Qt各6/6工作流和实际2732×4096 RAW十一项作用区/精确归零/完整4688×7028缓存JPEG均通过，OpenCL使用全新私有驱动缓存。最终Linux staging/tar/deb解包实际启动、相对动态库与sealedworker来源通过，新窗口标题为“PixelMaster — 导出与OpenCL v41”。旧58个发布worker/身份文件hash保留，完整资格见 `build/evidence/v41-export-platform/report.json`。
+
+OpenCL现在可用且已真实执行。原v38的原生half目标实际失败，改为 `host-opencl` 和Halide官方精确F16展开后，两张NVIDIA设备的全部half编码/HDR边界、代表效果、正式亮眼及完整新worker图合同通过。实际Qt干净HOME首次OpenCL设备编译8.1秒，已将OpenCL/未知override的probe上限改为20秒，已知CPU/CUDA仍2秒且15项回归通过。随后首次Portraiture大模块32.4秒、首tile含准备35.1秒另超旧30秒调整请求期限；现在仅resolver已认证OpenCL且非零Portraiture的大canvas调整请求有120秒总预算，其余后端/普通操作仍原期限。最终实际Qt冷目录重跑已通过；这是编译等待容忍度修复，未宣称编译加速。见 `opencl-half-compatibility.md`。
+
+Debian13.7先完成历史源码阶段的release目标安装及8项AOT复用拒绝负例，再对完整v41修改和最终客户端三文件重新构建/安装。官方LibRaw0.22.2在任务容器中制成真实libraw25依赖包，修复0.21.4的RAW尺寸差异；干净apt依赖/Qt图像与像素、实际4688×7028缓存RAW JPEG及installed AOT32接受/31拒绝均通过。最终目标包在 `build/debian-native/v41-trixie-final/release`，需先安装同目录libraw25再安装应用，GPU/旧CPU ISA不外推。Debian12缺口保留，详见 `debian-target-qualification.md`。
+
+冷启动已用隔离空驱动缓存实测；现有常驻worker没有每帧重复JIT。离线CUDA fatbin实验能减冷编译，但全部模块方案热export退化、旧驱动/容器兼容仍缺，未发布该候选，不用预热或热缓存冒充冷启动加速。
 
 ## 后续已完成的原肤色算法核心
 
@@ -60,8 +72,8 @@ v40补齐该空槽遗漏：保留身体关联后将未关联人脸填入空语�
 | 原亮眼生产替换 | 已恢复核已入库；仍需经过认证的原grid/ROI、extra资源内容/方向、完整宿主参数与采样契约 |
 | 正确水润/原中性灰/HFLF及原分割输入 | 原194点/姿态/保护图及分割数值等价未完成，相关恢复按上述自动审查拒绝保持停止 |
 | 其余美颜族 | 原皮肤子项、轮廓/眼鼻嘴网格、眉发、身体和妆容的完整算法/参数/素材输入与逐项golden仍缺；历史40/358是记录覆盖统计 |
-| 性能收尾 | 冷编译/启动与分块导出重复金字塔优化仍未完成；原核心14.4ms不代表端到端或分块总耗时 |
-| 目标平台认证 | 仍需可用OpenCL设备/runtime，以及实际目标Debian安装环境；本机解包启动不代替目标安装 |
+| 性能收尾 | 分块重复金字塔已实现并通过native/三后端实际worker、Qt RAW及最终Linux/Debian包验收。冷编译仍无已发布优化，原核心14.4ms不代表端到端 |
+| 目标平台认证 | 本机NVIDIA OpenCL完整worker/Qt冷目录RAW及最终Debian13CPU目标安装已实际通过；AMD、旧驱动和旧x86 ISA仍未认证，不外推 |
 | 原产品动态等价 | 仍需对应Windows原产品环境与确定输入/参数的framebuffer；Linux独立GL不代替整产品输出 |
 
-详细算法状态见 `pixcake-full-beauty-port.md`、模型记录见 `pixcake-model-recovery.md`。尚未完成原版所有美颜族、正确水润/中性灰生产替换、原194点保护输入、原程序动态逐像素对照；OpenCL真实硬件验证也不能在当前无可用runtime的机器上伪造。
+详细算法状态见 `pixcake-full-beauty-port.md`、模型记录见 `pixcake-model-recovery.md`。尚未完成原版所有美颜族、正确水润/中性灰生产替换、原194点保护输入、原程序动态逐像素对照；OpenCL本机NVIDIA真机已按上述范围验证，不据此外推未测试厂商/旧驱动或完整原产品等价。

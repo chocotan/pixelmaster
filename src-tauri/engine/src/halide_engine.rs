@@ -1,4 +1,4 @@
-use crate::{backend_selection::PinnedWorkerExecutable, HalideClient, HalideParameterSnapshot};
+use crate::{backend_selection::PinnedWorkerExecutable, HalideBackend, HalideClient, HalideParameterSnapshot};
 use anyhow::{bail, Context, Result};
 use pm_render_contract::{
     RendererState, RevisionSnapshot, SealedMemfd, SidecarKind, SourceEncoding, SourceMetadata,
@@ -34,7 +34,14 @@ impl HalideEngine {
 
     #[doc(hidden)]
     pub fn spawn_pinned(executable: PinnedWorkerExecutable) -> Result<Self> {
-        Self::from_client(HalideClient::spawn_pinned(executable)?)
+        Self::from_client(HalideClient::spawn_pinned(executable, None)?)
+    }
+
+    pub(crate) fn spawn_pinned_for_backend(
+        executable: PinnedWorkerExecutable,
+        backend: HalideBackend,
+    ) -> Result<Self> {
+        Self::from_client(HalideClient::spawn_pinned(executable, Some(backend))?)
     }
 
     fn from_client(client: HalideClient) -> Result<Self> {

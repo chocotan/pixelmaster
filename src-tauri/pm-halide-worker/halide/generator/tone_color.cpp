@@ -18,6 +18,9 @@ public:
   GeneratorParam<bool> export_schedule{"export_schedule", false};
   GeneratorParam<bool> float_variant{"float_variant",false};
   GeneratorParam<bool> enable_portraiture{"enable_portraiture", false};
+  GeneratorParam<bool> prepare_portraiture{"prepare_portraiture", false};
+  GeneratorParam<bool> use_prepared_portraiture{"use_prepared_portraiture", false};
+  Input<Buffer<uint8_t, 3>> *prepared_portraiture = nullptr;
   Input<Buffer<float, 3>> source{"source"};
   Input<Buffer<float, 3>> detail_guide{"detail_guide"};
   Input<Buffer<uint8_t, 3>> face_mask{"face_mask"};
@@ -44,8 +47,10 @@ public:
   Input<int32_t> tile_origin_y{"tile_origin_y"};
   Output<Buffer<>> frame{"frame"};
   void configure() {
-    frame.set_type(float_variant ? Float(32) : UInt(32));
-    frame.set_dimensions(float_variant ? 3 : 2);
+    frame.set_type(prepare_portraiture ? UInt(8) : (float_variant ? Float(32) : UInt(32)));
+    frame.set_dimensions(prepare_portraiture || float_variant ? 3 : 2);
+    if (use_prepared_portraiture)
+      prepared_portraiture = add_input<Buffer<uint8_t, 3>>("prepared_portraiture");
   }
 
   void generate() {
@@ -277,7 +282,7 @@ public:
 
     portraiture_cpu::Result pixcake;
     Func pixcake_linear{"u6_pixcake_linear"};
-    if (enable_portraiture) {
+    if (enable_portraiture && !use_prepared_portraiture) {
     // PortraitureCPU consumes byte RGB in full-canvas coordinates. Wrapping
     // both source and coverage keeps tile origins out of pyramid parity and
     // border decisions; the outer linear/sRGB conversion is only integration.
@@ -302,6 +307,55 @@ public:
     pixcake = portraiture_cpu::process(
         pixcake_source, canvas_width, canvas_height, neutral_flatness,
         neutral_stereo, neutral_stereo, 1, 0, pixcake_coverage);
+    if (prepare_portraiture) {
+      frame(x, y, c) = pixcake.rgb(x, y, c);
+      frame.dim(2).set_bounds(0, 3).set_stride(1);
+      frame.dim(0).set_stride(3);
+      source.dim(2).set_bounds(0, 4).set_stride(1);
+      source.dim(0).set_stride(4);
+      detail_guide.dim(2).set_bounds(0, detail::kDetailGuideChannels).set_stride(1);
+      detail_guide.dim(0).set_stride(detail::kDetailGuideChannels);
+      face_mask.dim(2).set_bounds(0, 4).set_stride(1);
+      face_mask.dim(0).set_stride(4);
+      inpaint_atlas.dim(2).set_bounds(0, 4).set_stride(1);
+      inpaint_atlas.dim(0).set_stride(4);
+      inpaint_metadata.dim(0).set_bounds(0, 8);
+      inpaint_metadata.dim(1).set_bounds(0, 16);
+      warp.dim(2).set_bounds(0, 2).set_stride(1);
+      warp.dim(0).set_stride(2);
+      local_controls.dim(2).set_bounds(0, 13).set_stride(1);
+      local_controls.dim(0).set_stride(13);
+      params.dim(0).set_bounds(0, kRenderParameterFloats);
+      // Inline controls and coverage: preparation must replace, not extend,
+      // the full-canvas render scratch lifetime.
+      if (get_target().has_gpu_feature()) {
+        Var bx{"prepare_bx"}, by{"prepare_by"}, tx{"prepare_tx"}, ty{"prepare_ty"};
+        frame.bound(c, 0, 3).unroll(c).gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        sampled.compute_root().bound(c, 0, 4).unroll(c)
+            .gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        inpaint_patch.compute_at(sampled, tx).bound(c, 0, 4).unroll(c);
+        retouch_coverage.compute_at(sampled, tx);
+        recovered_luma.compute_root().gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        dehazed.compute_root().bound(c, 0, 3).unroll(c)
+            .gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        for (Func &stage : pixcake.stages) {
+          const auto args = stage.args();
+          stage.compute_root().gpu_tile(args[0], args[1], bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        }
+      } else {
+        frame.bound(c, 0, 3).unroll(c).vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
+        sampled.compute_root().bound(c, 0, 4).vectorize(x, 8).unroll(c).parallel(y);
+        inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
+        retouch_coverage.compute_at(sampled, x);
+        recovered_luma.compute_root().vectorize(x, 8).parallel(y);
+        dehazed.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
+        for (Func &stage : pixcake.stages) {
+          const auto args = stage.args();
+          stage.compute_root().vectorize(args[0], 8, TailStrategy::GuardWithIf).parallel(args[1]);
+        }
+      }
+      return;
+    }
     pixcake_linear(x, y, c) = select(
         pixcake_enabled && skin_coverage(x, y) > 0.0f,
         composition::srgb_to_linear(
@@ -309,6 +363,16 @@ public:
                                     min(c, 2))) /
             255.0f),
         dehazed(x, y, c));
+    } else if (use_prepared_portraiture) {
+      auto &prepared = *prepared_portraiture;
+      prepared.dim(2).set_bounds(0, 3).set_stride(1);
+      prepared.dim(0).set_stride(3);
+      Func bounded_prepared = BoundaryConditions::repeat_edge(prepared);
+      pixcake_linear(x, y, c) = select(
+          skin_coverage(x, y) > 0.0f,
+          composition::srgb_to_linear(cast<float>(bounded_prepared(
+              x + tile_origin_x, y + tile_origin_y, min(c, 2))) / 255.0f),
+          dehazed(x, y, c));
     } else {
       pixcake_linear(x, y, c) = dehazed(x, y, c);
     }

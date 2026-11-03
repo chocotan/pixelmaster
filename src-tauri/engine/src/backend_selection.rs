@@ -15,8 +15,18 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const PROBE_DEADLINE: Duration = Duration::from_secs(2);
+const OPENCL_PROBE_DEADLINE: Duration = Duration::from_secs(20);
 const PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
 const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+fn probe_deadline(expected: Option<HalideBackend>) -> Duration {
+    match expected {
+        Some(HalideBackend::Cpu | HalideBackend::Cuda) => PROBE_DEADLINE,
+        // Cold OpenCL compilation measured 8.1s; overrides lack trusted backend
+        // metadata before probe completes, so they need the same allowance.
+        Some(HalideBackend::Opencl) | None => OPENCL_PROBE_DEADLINE,
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -40,7 +50,7 @@ impl HalideBackend {
     const fn target(self) -> &'static str {
         match self {
             Self::Cuda => "host-cuda-cuda_capability_86",
-            Self::Opencl => "host-opencl-cl_half",
+            Self::Opencl => "host-opencl",
             Self::Cpu => "host",
         }
     }
@@ -351,22 +361,26 @@ fn probe_execution_path(path: &Path, expected: Option<HalideBackend>) -> Result<
         .context("backend probe stderr was not captured")?;
     set_nonblocking(&stdout)?;
     set_nonblocking(&stderr)?;
-    let deadline = Instant::now() + PROBE_DEADLINE;
+    let budget = probe_deadline(expected);
+    let deadline = Instant::now() + budget;
     let mut stdout_bytes = Vec::new();
     let mut stderr_bytes = Vec::new();
     let status = loop {
-        drain_pipe(&mut stdout, &mut stdout_bytes, "stdout", deadline)?;
-        drain_pipe(&mut stderr, &mut stderr_bytes, "stderr", deadline)?;
+        drain_pipe(&mut stdout, &mut stdout_bytes, "stdout", deadline, budget)?;
+        drain_pipe(&mut stderr, &mut stderr_bytes, "stderr", deadline, budget)?;
         if let Some(status) = child.child.try_wait().context("poll backend probe")? {
             child.kill_group();
-            drain_pipe(&mut stdout, &mut stdout_bytes, "stdout", deadline)?;
-            drain_pipe(&mut stderr, &mut stderr_bytes, "stderr", deadline)?;
+            drain_pipe(&mut stdout, &mut stdout_bytes, "stdout", deadline, budget)?;
+            drain_pipe(&mut stderr, &mut stderr_bytes, "stderr", deadline, budget)?;
             break status;
         }
         if Instant::now() >= deadline {
             child.kill_group();
             let _ = child.child.wait();
-            bail!("backend probe exceeded the 2-second deadline");
+            bail!(
+                "backend probe exceeded the {}-second deadline",
+                budget.as_secs()
+            );
         }
         thread::sleep(PROBE_POLL_INTERVAL);
     };
@@ -469,11 +483,15 @@ fn drain_pipe<R: Read>(
     retained: &mut Vec<u8>,
     stream: &str,
     deadline: Instant,
+    budget: Duration,
 ) -> Result<()> {
     let mut buffer = [0_u8; 8192];
     loop {
         if Instant::now() >= deadline {
-            bail!("backend probe exceeded the 2-second deadline");
+            bail!(
+                "backend probe exceeded the {}-second deadline",
+                budget.as_secs()
+            );
         }
         match reader.read(&mut buffer) {
             Ok(0) => return Ok(()),
@@ -484,7 +502,10 @@ fn drain_pipe<R: Read>(
                 }
                 retained.extend_from_slice(&buffer[..count]);
                 if Instant::now() >= deadline {
-                    bail!("backend probe exceeded the 2-second deadline");
+                    bail!(
+                        "backend probe exceeded the {}-second deadline",
+                        budget.as_secs()
+                    );
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => return Ok(()),
@@ -651,7 +672,7 @@ mod tests {
             &root,
             HalideBackend::Opencl,
             &format!(
-                "printf '%s\\n' '{{\"kind\":\"probe\",\"contract_version\":{},\"identity\":{{\"backend\":\"opencl\",\"device_index\":0,\"name\":\"device\",\"uuid\":\"\",\"compute_capability_major\":0,\"compute_capability_minor\":0,\"cuda_driver_api_version\":0,\"nvidia_kernel_driver\":\"\",\"halide_target\":\"host-opencl-cl_half\",\"ptx_target\":\"\"}}}}'",
+                "printf '%s\\n' '{{\"kind\":\"probe\",\"contract_version\":{},\"identity\":{{\"backend\":\"opencl\",\"device_index\":0,\"name\":\"device\",\"uuid\":\"\",\"compute_capability_major\":0,\"compute_capability_minor\":0,\"cuda_driver_api_version\":0,\"nvidia_kernel_driver\":\"\",\"halide_target\":\"host-opencl\",\"ptx_target\":\"\"}}}}'",
                 CONTRACT_VERSION
             ),
         );
@@ -666,18 +687,77 @@ mod tests {
     }
 
     #[test]
+    fn cold_start_budget_applies_to_known_backends_and_unclassified_override() {
+        let root = temp_root();
+        // A misleading filename must not classify an explicit override's backend.
+        let path = root.join(HalideBackend::Cpu.worker_name());
+        for expected in [None, Some(HalideBackend::Opencl)] {
+            let backend = expected.unwrap_or(HalideBackend::Opencl);
+            write_executable(&path, &format!("sleep 2.1\n{}", successful_probe(backend)));
+            let started = Instant::now();
+            let resolved = resolve_explicit_worker(&path, expected).unwrap();
+            assert_eq!(resolved.backend, backend);
+            assert!(started.elapsed() > Duration::from_secs(2));
+            assert!(started.elapsed() < probe_deadline(expected));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pipe_deadline_reports_the_actual_startup_budget() {
+        for expected in [
+            None,
+            Some(HalideBackend::Opencl),
+            Some(HalideBackend::Cpu),
+            Some(HalideBackend::Cuda),
+        ] {
+            let budget = probe_deadline(expected);
+            let seconds = match expected {
+                Some(HalideBackend::Cpu | HalideBackend::Cuda) => 2,
+                _ => 20,
+            };
+            assert_eq!(budget, Duration::from_secs(seconds));
+            let mut reader = std::io::Cursor::new(b"untrusted output");
+            let error = drain_pipe(
+                &mut reader,
+                &mut Vec::new(),
+                "stdout",
+                Instant::now(),
+                budget,
+            )
+            .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("backend probe exceeded the {seconds}-second deadline")
+            );
+            assert_eq!(reader.position(), 0);
+        }
+    }
+
+    #[test]
     fn timed_out_probe_is_reaped() {
         let root = temp_root();
         let path = root.join("slow-worker");
         let pid_file = root.join("pid");
         write_executable(
             &path,
-            &format!("printf '%s' $$ > '{}'; sleep 30", pid_file.display()),
+            &format!(
+                "printf '%s' $$ > '{}'\n{}\nsleep 30",
+                pid_file.display(),
+                successful_probe(HalideBackend::Opencl)
+            ),
         );
         let started = Instant::now();
         let error = probe_worker(&path, None).unwrap_err();
-        assert!(error.to_string().contains("2-second deadline"));
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "backend probe exceeded the {}-second deadline",
+                OPENCL_PROBE_DEADLINE.as_secs()
+            )
+        );
+        assert!(started.elapsed() >= OPENCL_PROBE_DEADLINE);
+        assert!(started.elapsed() < OPENCL_PROBE_DEADLINE + Duration::from_secs(1));
         let pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
         assert_eq!(

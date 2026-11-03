@@ -21,7 +21,7 @@ done
 out_dir="$(pm_require_mutable_project_path PM_HALIDE_PORTABLE_OUTPUT "$out_dir")"
 case "$backend" in
   cpu) target=host ;;
-  opencl) target=host-opencl-cl_half ;;
+  opencl) target=host-opencl ;;
   *) printf 'portable backend must be cpu or opencl\n' >&2; exit 2 ;;
 esac
 [[ -n "${PM_HALIDE_ROOT:-}" ]] || { printf 'PM_HALIDE_ROOT is required\n' >&2; exit 2; }
@@ -68,6 +68,7 @@ objects=(
   pm_u4_byte_sidecar_cache.o pm_u4_float_sidecar_cache.o pm_u4_mask_cache.o
   pm_u4_render_geometry.o pm_u5_render_preview.o pm_u5_render_export.o pm_u5_render_hdr.o
   pm_u5_render_pixcake_preview.o pm_u5_render_pixcake_export.o pm_u5_render_pixcake_hdr.o
+  pm_u5_prepare_portraiture.o pm_u5_render_prepared_export.o pm_u5_render_prepared_hdr.o
 )
 for object in "${objects[@]}"; do
   [[ -f "$build_dir/$object" ]] || { printf 'missing AOT object: %s\n' "$object" >&2; exit 3; }
