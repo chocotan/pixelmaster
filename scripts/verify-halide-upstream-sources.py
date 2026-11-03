@@ -50,6 +50,7 @@ GRAPH_HEADERS = (
     "generator/graph/composition.h",
 )
 RECOVERED_HEADERS = (
+    "generator/graph/bright_eye.h",
     "generator/graph/moisturizing.h",
     "generator/graph/hlfreq.h",
 )

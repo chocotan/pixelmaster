@@ -9,7 +9,7 @@
 | 肤色美白 | `SkinAdjustV2.frag::SKIN_WHITEN`、`SkinAdjust/effect.json::WhitenPath`与原512RGB atlas | v34生产接入，CPU/CUDA各3项独立LUT/HDR合同及9项现有合同、真实RAW/Qt/导出通过；独立版本已打开 |
 | 皮肤红润 | 同shader的`SKIN_RUDDY`紧随美白、`RuddyPath= ruddy_new.png`，原512RGB atlas | v35生产接入，CPU/CUDA独立参考、顺序、HDR与实际RAW通过；旧线性红色增量公式删除 |
 | 牙齿美白 | 原`WhitenTeethV3.frag`、原Bright/Whiten两张LUT、`UseGrayFuse=false`、`SoftLightAlpha=0` | 已替换产品旧去饱和/增白公式，添加默认70的祛黄/明度子项；显式使用项目牙齿语义蒙版和强度适配；v36 CPU/CUDA独立参考、真实RAW+27控件、6项Qt回归及独立包解包运行通过；原host dispatch/109/110绑定及ROI仍未认证 |
-| 亮眼 | 已核验7个明文shader、完整BrightEyeWithPupil配置与4张原素材；后续闭合原uniform/3张实际256曲线 | 原GLSL与Halide真实纹理143360RGBA对照通过；原15位灰度、高光8连通重建及byte三角模糊CPU/CUDA对照原纯内核golden逐字节一致；另已核对灰度2x缩小、55号extra shader注册及投影消费端；原grid/ROI/extra来源与完整宿主仍缺，尚未替换`eyeBright`/`eyeRed` |
+| 亮眼 | 已核验7个明文shader、完整BrightEyeWithPupil配置与4张原素材；后续闭合原uniform/3张实际256曲线 | 原GLSL与Halide真实纹理143360RGBA对照通过；原15位灰度、高光8连通重建及byte三角模糊CPU/CUDA对照原纯内核golden逐字节一致；另已核对灰度2x缩小、55号extra shader注册及投影消费端；原核现已纳入正式 `graph/bright_eye.h` 与CPU/CUDA合同；原grid/ROI/extra来源与完整宿主仍缺，尚未替换`eyeBright`/`eyeRed` |
 
 美白仍只声明原`SKIN_WHITEN`分支+原色表的移植；可选`SKIN_GREY`原运行时开关、完整原mask和整管线排序未认证。原程序Windows framebuffer逐字节差分未执行。
 
@@ -37,7 +37,7 @@ CUDA同一RAW的2732×4096实测也通过：两项归零、原蒙版、背景与
 
 目前产品接入的是原牙齿双LUT算法和原素材，输入明确采用本项目牙齿语义mask、`teethWhite`主项及新增的`teethDesaturation/teethBrightness`子项；主项归一化到degree，子项作为独立mask权重，缺省70。Qt/GPUI、项目/预设、协议、原生ABI与严格零效果/两子项独立合同同步。原宿主接线未证明的结论保留；详细范围与实际签发记录见 [原牙齿双LUT移植](pixcake-teeth-whiten-port.md)。
 
-亮眼组件核对1024个CPU JIT输入与10个手算锐化样本，通过mask阈值、分数坐标偏移、alpha保持和不额外clamp等检查。后续原单眼调用及scalar uploader已闭合E/ad/P/L/V/K、实际SharpFactor/Threshold/Count及3张配置曲线；原GLSL与Halide图像对照143360个RGBA值最大2.71797e-5，透明度精确。原15位灰度208组71472byte、高光8连通重建96组25464byte、byte三角模糊96组1018656byte，Halide CPU/CUDA均与隔离运行的原数值内核输出逐字节一致；原4连通一组差异单列、不计为全部一致。后续单通道灰度2x缩小505图539437byte/后端精确；BaseOption五项、55号extra shader静态注册与原vertex人工ROI实际GL通过。extra算法用共享实际GL绿色采样值时CPU/CUDA各524288RGBA通过；理想extra采样的5e-5浮点合同仍失败，量化8bit最大差1byte，单独记录、不冒充严格通过。原配置仍包含完整左右眼/materialgrid/高光输入和宿主父项，不能用单滑杆猜测这些接线。详细新证据与剩余边界见 [原亮眼输入与图像合同](pixcake-bright-eye-bindings.md)。
+亮眼组件核对1024个CPU JIT输入与10个手算锐化样本，通过mask阈值、分数坐标偏移、alpha保持和不额外clamp等检查。后续原单眼调用及scalar uploader已闭合E/ad/P/L/V/K、实际SharpFactor/Threshold/Count及3张配置曲线；原GLSL与Halide图像对照143360个RGBA值最大2.71797e-5，透明度精确。原15位灰度208组71472byte、高光8连通重建96组25464byte、byte三角模糊96组1018656byte，Halide CPU/CUDA均与隔离运行的原数值内核输出逐字节一致；原4连通一组差异单列、不计为全部一致。后续单通道灰度2x缩小505图539437byte/后端精确；BaseOption五项、55号extra shader静态注册与原vertex人工ROI实际GL通过。extra算法用共享实际GL绿色采样值时CPU/CUDA各524288RGBA通过；理想extra采样的5e-5浮点合同仍失败，量化8bit最大差1byte，单独记录、不冒充严格通过。原配置仍包含完整左右眼/materialgrid/高光输入和宿主父项，不能用单滑杆猜测这些接线。后续原图像/灰度/8连通step/残差已移入正式 `generator/graph/bright_eye.h`，合成标量与最宽路径参考、原GL/原内核golden重新对正式源码验证通过，CMake已注册CPU/CUDA合同。模块不加载私有资产，生产 `eyeBright` 仍待输入接线。详细新证据与剩余边界见 [原亮眼输入与图像合同](pixcake-bright-eye-bindings.md)。
 
 上述独立代码、来源摘要、合同与有界搜索记录位于忽略的：
 

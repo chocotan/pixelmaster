@@ -46,6 +46,8 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/generator/graph/portraiture_cpu.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/moisturizing.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/hlfreq.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/bright_eye.h",
+        "src-tauri/pm-halide-worker/halide/tests/bright_eye_contract.cpp",
         "src-tauri/pm-halide-worker/halide/generator/graph/skin_whiten.h",
         "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-whiten.rgb",
         "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb",

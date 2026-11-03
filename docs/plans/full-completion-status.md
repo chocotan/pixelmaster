@@ -26,7 +26,7 @@ v32三后端worker已按原生成资源预算、来源摘要、AOT与runtime门�
 
 实际Qt已加载RAW+AI的4096预览，滑杆首张变化帧中位数152ms→52ms，GPU127.712ms→27.532ms；包含直方图和稳定等待仍499ms。整CLI进程（解码/缓存AI/截图/退出）6.426s→6.424s，无显著启动改善。分块重复构建金字塔和冷编译仍未优化，不能标记性能所有事项完成。
 
-Qt staging、tar和本地deb构造/解包启动流程已实现并实测；模型保持外置。Arch构建需要GLIBC_2.43等宿主ABI，deb依赖为显式本地声明、未经Debian安装认证。审查修复和缓存修复前的旧包已明确标记为中间产物。最终包从提交`4c4969de`与v32 workers冻结于 `build/pixelmaster-qt-release-final-v32/`：tar和本地deb分别解包后都完成实际启动/导出/截图及库/worker来源验证。最终包错误PNG扩展名返回3、不生成伪装文件。应用已从该发布目录启动，原窗口保留。详情及SHA见 `qt-release-packaging.md`。
+Qt staging、tar和本地deb构造/解包启动流程已实现并实测；模型保持外置。Arch构建需要GLIBC_2.43等宿主ABI，deb依赖为显式本地声明、未经Debian安装认证。审查修复和缓存修复前的旧包已明确标记为中间产物。该历史阶段的最终包从提交`4c4969de`与v32 workers冻结于 `build/pixelmaster-qt-release-final-v32/`：tar和本地deb分别解包后都完成实际启动/导出/截图及库/worker来源验证。最终包错误PNG扩展名返回3、不生成伪装文件。应用已从该发布目录启动，原窗口保留。详情及SHA见 `qt-release-packaging.md`。后续最新应用发布为v40，复用字节相同的v38 renderer/worker，见下文v38–v40记录；应用与worker是不同版本维度，本轮亮眼核入库未签发新的应用版本。
 
 ## 后续已完成的原肤色算法核心
 
@@ -34,7 +34,7 @@ v34已将肤色美白替换为原`whiten.png`色表及`SKIN_WHITEN` shader分支
 
 v36牙齿旧去饱和/增白公式已替换为原 `WhitenTeethV3.frag` 的Whiten→Bright双LUT，明确以项目牙齿语义蒙版和归一化主项/子项适配。Qt/GPUI加入缺省70、显式0保留的祛黄/明度子项，原项目v2兼容、ABI与协议同步；这不证明原host109/110绑定与ROI已恢复。三后端预构建和canonical各9/9 Halide合同、原资源预算、43项来源及23项tonecheck通过；CPU/CUDA各2项原牙齿、5项肤色、9项人像及3项源图合同通过，独立参考最大1 byte。实际RAW+27控件在两后端通过，6/6 Qt工作流通过；独立发布目录 `build/pixelmaster-qt-release-original-teeth-v36/` 的staging/tar/deb解包运行已验证。273份受保护v35文件未变。
 
-亮眼现已闭合WithPupil配置/uniform、3张原256曲线并通过真实原GLSL与Halide143360RGBA值对照；原15位灰度208组71472byte、8连通重建96组25464byte、byte三角模糊96组1018656byte，Halide CPU/CUDA分别与隔离原数值内核输出逐字节相等。后续灰度整2倍缩小505图/539437byte各CPU/CUDA精确，BaseOption、55号extra shader静态注册和原vertex人工ROI的实际GL均已核对；extra算法共享GL采样后各524288RGBA通过，理想extra采样浮点合同仍失败（8bit输出最大差1byte）。原网格/ROI、extra资源与采样精度、完整宿主及运行时仍缺，整项尚未生产替换。详见 `pixcake-skin-whiten-port.md`、`pixcake-teeth-whiten-port.md`、`pixcake-readable-beauty-ports.md` 和 `pixcake-bright-eye-bindings.md`。
+亮眼现已闭合WithPupil配置/uniform、3张原256曲线并通过真实原GLSL与Halide143360RGBA值对照；原15位灰度208组71472byte、8连通重建96组25464byte、byte三角模糊96组1018656byte，Halide CPU/CUDA分别与隔离原数值内核输出逐字节相等。后续灰度整2倍缩小505图/539437byte各CPU/CUDA精确，BaseOption、55号extra shader静态注册和原vertex人工ROI的实际GL均已核对；extra算法共享GL采样后各524288RGBA通过，理想extra采样浮点合同仍失败（8bit输出最大差1byte）。本轮原亮眼图像核、15位灰度、8连通step和残差已正式移入 `graph/bright_eye.h`，CMake/CTest和独立合成标量/最宽路径参考加入；正式源码再次通过原GL与原byte golden回归，新独立图模块测试9/9通过（含新增CPU/CUDA亮眼2项）。原网格/ROI、extra资源与采样精度、完整宿主及运行时仍缺，整项尚未生产替换。详见 `pixcake-skin-whiten-port.md`、`pixcake-teeth-whiten-port.md`、`pixcake-readable-beauty-ports.md` 和 `pixcake-bright-eye-bindings.md`。
 
 ## 美颜定位更正
 
@@ -52,5 +52,16 @@ v40补齐该空槽遗漏：保留身体关联后将未关联人脸填入空语�
 - 前期盘点398条美颜参数记录中40条已有本项目实现、358条缺失；已有实现包括近似/旧绑定与后续原shader适配，并非40条原产品整功能完成。不得把控件可用、内核自洽、局部原算法或模型可运行计成对应原版完整输入链已认证。
 
 原中性灰、194点模型、backend layout和生产分割模块四项后续委派被自动安全审查拒绝，返回原因为可能涉及网络安全风险。没有通过改写请求或其它路径绕过拒绝；它们仍未完成。未启用模块草稿与全部原模型、密钥、明文配置保持忽略的build目录，不打包发布。
+
+## 全部事项仍未完成的条件
+
+| 事项 | 当前缺口/完成条件 |
+| --- | --- |
+| 原亮眼生产替换 | 已恢复核已入库；仍需经过认证的原grid/ROI、extra资源内容/方向、完整宿主参数与采样契约 |
+| 正确水润/原中性灰/HFLF及原分割输入 | 原194点/姿态/保护图及分割数值等价未完成，相关恢复按上述自动审查拒绝保持停止 |
+| 其余美颜族 | 原皮肤子项、轮廓/眼鼻嘴网格、眉发、身体和妆容的完整算法/参数/素材输入与逐项golden仍缺；历史40/358是记录覆盖统计 |
+| 性能收尾 | 冷编译/启动与分块导出重复金字塔优化仍未完成；原核心14.4ms不代表端到端或分块总耗时 |
+| 目标平台认证 | 仍需可用OpenCL设备/runtime，以及实际目标Debian安装环境；本机解包启动不代替目标安装 |
+| 原产品动态等价 | 仍需对应Windows原产品环境与确定输入/参数的framebuffer；Linux独立GL不代替整产品输出 |
 
 详细算法状态见 `pixcake-full-beauty-port.md`、模型记录见 `pixcake-model-recovery.md`。尚未完成原版所有美颜族、正确水润/中性灰生产替换、原194点保护输入、原程序动态逐像素对照；OpenCL真实硬件验证也不能在当前无可用runtime的机器上伪造。

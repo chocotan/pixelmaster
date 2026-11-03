@@ -8,13 +8,13 @@
 
 ## 当前纠正：原生配置已恢复
 
-新解出的768份效果配置及调用链证明：`PortraitureCPU` 对应 `FacePortraiture/BodyPortraiture`（90002/90010 水润磨皮），不是此前绑定的中性灰。此前4条“真实核心”记录只完成了内核恢复与像素合同，**撤销正确功能绑定的完成计数**。原中性灰走 `SkinUnifyPipeline` / `SkinDBPipeline`，正在恢复。当前配置的水润不选择旧 GPU Moisturizing 细胞，因此旧 `BeautyMap` 也不再作为已证明的当前水润必需输入。
+新解出的768份效果配置及调用链证明：`PortraitureCPU` 对应 `FacePortraiture/BodyPortraiture`（90002/90010 水润磨皮），不是此前绑定的中性灰。此前4条“真实核心”记录只完成了内核恢复与像素合同，**撤销正确功能绑定的完成计数**。原中性灰走 `SkinUnifyPipeline` / `SkinDBPipeline`，后续恢复曾被自动审查拒绝，当前保持停止。当前配置的水润不选择旧 GPU Moisturizing 细胞，因此旧 `BeautyMap` 也不再作为已证明的当前水润必需输入。
 
 证据：`build/runtime/pixcake-water-cpu/FINDINGS.md`、`build/runtime/pixcake-beautymap/RECOVERY.md`。水润CPU实参固定 `[0,0,0,20,3]`，滑杆是独立 `degree` 混合；还需要原194点、姿态和保护图才能正确生产接线。下表中的“现有实现”包含40条自研近似或错误原生绑定，均不计原版功能完成。
 
 ## 参数树审计
 
-当前参数文件有 **494 条记录、442 个唯一 key、482 个 flag**。其中 398 条带 `Portrait`，70 条带 `Makeup`，370 条为根记录、124 条为子记录。重复 flag 包括 Female/Male/Child/Older 变体；重复 key 不一定表示同一效果，必须按完整记录及 `(flag,key,person)` 区分。
+当前参数文件有 **494 条记录、442 个唯一 key、482 个 flag**。其中 398 条带 `Portrait`，70 条带 `Makeup`，且全部70条 `Makeup` 均属于 `Portrait` 集合；并集为398条，其余96条不属于这两个集合。370 条为根记录、124 条为子记录。重复 flag 包括 Female/Male/Child/Older 变体；重复 key 不一定表示同一效果，必须按完整记录及 `(flag,key,person)` 区分。本次重新统计的参数文件SHA256为 `9756eaeb4566bf98d390c2cb0ed23760d8820705ae93e6e9e846385cad41dcb2`；集合计数见忽略目录 `build/runtime/bright-eye-binding/current-param-counts.json`。
 
 互斥审计分类如下。“正确原版绑定”要求原效果配置、完整输入和算法的生产接线一致；当前内核合同不满足这个条件。“现有未完成原版实现”有实际像素或液化路径，但仍有近似或错误功能绑定。
 
@@ -32,7 +32,7 @@
 | 其他/非美颜 | 96 | 0 | 0 | 96 |
 | **合计** | **494** | **0** | **40** | **454** |
 
-此前计入的四项是 `NeutralGrayFlatness`、`NeutralGrayStereoscopic` 及固定 0.8 子比例 `NeutralGrayFacial`/`NeutralGrayContour`；新证据已推翻这组 `PortraitureCPU` 绑定。`keep_texture` 只有旧工程字段，没有有效效果接线，不计为实现。排除96条其他/非美颜后，398条美颜参数记录中当前40条有现有实现、358条缺失；记录含子项与人物变体，不等于独立功能数。这里按完整原输入/参数/执行管线认证计数；后来已完成生产移植的美白、红润、牙齿原LUT核心单独列出，不因其蒙版仍使用项目现有AI而抹掉算法核心进展，也不据此宣称整产品原输入等价。
+此前计入的四项是 `NeutralGrayFlatness`、`NeutralGrayStereoscopic` 及固定 0.8 子比例 `NeutralGrayFacial`/`NeutralGrayContour`；新证据已推翻这组 `PortraitureCPU` 绑定。`keep_texture` 只有旧工程字段，没有有效效果接线，不计为实现。排除96条其他/非美颜后，历史分类清单的398条美颜参数记录中40条有当时的现有实现、358条缺失；该覆盖数未随后续核心移植重新认证，记录含子项与人物变体，不等于当前独立功能数。这里按完整原输入/参数/执行管线认证计数；后来已完成生产移植的美白、红润、牙齿原LUT核心单独列出，不因其蒙版仍使用项目现有AI而抹掉算法核心进展，也不据此宣称整产品原输入等价。
 
 ## 肤色美白的独立推进
 
@@ -40,7 +40,7 @@
 
 ## 其他可读原算法的实际推进
 
-用户追加要求其他美颜也直接移植算法，详见 `pixcake-readable-beauty-ports.md`。原`SKIN_RUDDY`与`ruddy_new.png`已替换生产源码中的线性加红公式，在同一sRGB域严格执行美白→红润；v35 CPU/CUDA原色表/顺序/HDR/像素、真实RAW及最终签发已通过：各5项原肤色合同、9项现有人像、3项源图与canonical8/8，通过39项来源和双色表字节校验。v36牙齿美白也已用原 `WhitenTeethV3.frag` 与原Whiten/Bright atlas替换产品自研去饱和/增白公式，并以项目牙齿语义蒙版、主项和两个默认70子项显式适配；CPU/CUDA独立参考最大1 byte、真实RAW+27控件、6项Qt回归、9/9 Halide合同、43项来源和独立包解包运行均通过。原host109/110绑定与ROI仍未认证，见 `pixcake-teeth-whiten-port.md`。亮眼WithPupil的原配置/uniform/3曲线已闭合，真实GLSL与Halide143360RGBA对照、原灰度/8连通重建/byte模糊CPU/CUDA逐字节golden均通过；后续55号extra shader注册、原投影消费端与灰度2x缩小已核对；原网格/ROI、extra资源与采样精度、完整父项及运行时仍缺，尚未生产替换，详见 `pixcake-bright-eye-bindings.md`；不会把原算法核心适配宣称为原产品整功能输入等价。
+用户追加要求其他美颜也直接移植算法，详见 `pixcake-readable-beauty-ports.md`。原`SKIN_RUDDY`与`ruddy_new.png`已替换生产源码中的线性加红公式，在同一sRGB域严格执行美白→红润；v35 CPU/CUDA原色表/顺序/HDR/像素、真实RAW及最终签发已通过：各5项原肤色合同、9项现有人像、3项源图与canonical8/8，通过39项来源和双色表字节校验。v36牙齿美白也已用原 `WhitenTeethV3.frag` 与原Whiten/Bright atlas替换产品自研去饱和/增白公式，并以项目牙齿语义蒙版、主项和两个默认70子项显式适配；CPU/CUDA独立参考最大1 byte、真实RAW+27控件、6项Qt回归、9/9 Halide合同、43项来源和独立包解包运行均通过。原host109/110绑定与ROI仍未认证，见 `pixcake-teeth-whiten-port.md`。亮眼WithPupil的原配置/uniform/3曲线已闭合，真实GLSL与Halide143360RGBA对照、原灰度/8连通重建/byte模糊CPU/CUDA逐字节golden均通过；后续55号extra shader注册、原投影消费端与灰度2x缩小已核对；原网格/ROI、extra资源与采样精度、完整父项及运行时仍缺，尚未生产替换，详见 `pixcake-bright-eye-bindings.md`；不会把原算法核心适配宣称为原产品整功能输入等价。后续已把原亮眼图像算术、显式线性采样、15位灰度、8连通重建step及残差阈值纳入正式 `graph/bright_eye.h`，独立合成标量/最宽路径参考及原GL/原内核golden回归均通过；生产输入缺口继续保留。
 
 ## 逐组移植与验收
 
@@ -66,18 +66,18 @@
 - `HighlightShadowEnhancer::process`：RTTI `0x14c0e3680`、执行体 `0x147f026e0`；已确认 8-bit RGB、双掩码和静态 LUT 的 CPU 混合。
 - `FaceLiftingResult::fill_shift_dxy_map`：`0x147f80f80/0x147f81060`；ROI flow 后段 `0x147f80d60/0x147f80e70`。当前高斯 anchor 场不是同一算法，完整控制场求解未恢复。
 - `SkinDBResult::apply`：`0x146b01c90/0x146b02380`，差值混合 helper `0x1437970d0`。共用后处理不能冒充各肤色功能的完整核心。
-- `MoisturizingSkin`：真实准备链已恢复为半尺寸取偶数、LumaToAlpha（R 系数 `.2989`）、间距 `1.5/1.5/1/1` 的四轮 Gaussian，各轮独立 RGBA8 量化。`bZ.a` 是模糊亮度而非皮肤 mask；`ag=degree`，不是羽化间隔 `1.5`。WeightData 和 Process GLSL、256 字节静态曲线及 256×256 整数 LUT 已转为 `generator/graph/moisturizing.h`，但没有接入生产；剩余关键阻塞是外部 `BeautyMap` 曲线的真实路径、尺寸、通道和像素，包内相关配置不是明文，未解密，不能拿静态 S 曲线或 identity 替代。
+- `MoisturizingSkin`：真实准备链已恢复为半尺寸取偶数、LumaToAlpha（R 系数 `.2989`）、间距 `1.5/1.5/1/1` 的四轮 Gaussian，各轮独立 RGBA8 量化。`bZ.a` 是模糊亮度而非皮肤 mask；`ag=degree`，不是羽化间隔 `1.5`。WeightData 和 Process GLSL、256 字节静态曲线及 256×256 整数 LUT 已转为 `generator/graph/moisturizing.h`，但没有接入生产；该旧GPU分支剩余关键输入是外部 `BeautyMap` 曲线的真实路径、尺寸、通道和像素，不能拿静态 S 曲线或 identity 替代；后来已恢复768份配置，并确认当前水润配置选择CPU路径，因此该图不能作为当前水润CPU的已证必要输入。
 - `HLFreqRetouch`：`generator/graph/hlfreq.h` 已移植亮度校正的精确三点自然样条、float32 控制点→float64 求解、原步长 `0x1.0101010101027p-8`、截断后 LOW8 回绕，以及主强度 remap 和高频最终两次截断混合。主/H/L 分别对应 30021/31/32（Face）、30022/33/34（Body）；SurfaceBlur 已移入 Halide：复制边缘、按 byte 值域递增的直方图、原 float32 权重和有序归一化，并保留分母零回退。当前逐像素直方图为恢复合同实现，需完成滑动窗口调度才能用于全分辨率生产。公共低通早先“中值”判断已撤回并纠正为逐遍 byte floor 的可分离三角核，现已移入 Halide。已实现完整分层基底：两次 resize（原 2048 定点量化及精确二倍缩小 `(sum+2)>>2` 分派）、无条件偶数化加 2、9MP 缩放、三角低通及高频 byte 编码。Face 几何 mask 的 drawContours/8连通边线/奇偶填充及默认 Scalar 转 byte 规则也已静态恢复；但 PixCake 动态 N×2 关键点与 PM106 的点序/模型对应未证明，不能同号索引接线。默认 parsing 从 21 图 AIC 序列槽 2/12 做 OR、5×5 腐蚀、7×7 REFLECT_101 boxFilter，再按原仿射输出软 mask；槽号不等于已证模型 label，缺真实载荷/语义与附加保护图。默认 SurfaceBlur 两边都启用，但 Body 的内部低频混合 mask 为全零，不能统一套用 Face 路径。
 - `HighlightShadowEnhancer::process`：`0x147f026e0` 为 `s=T3[c]`、`h=T1[s]`、`c*(1-a-b)+h*a+s*b` 的 float32/nearest-even 字节算法；T1/T3 已完整读取。外层另用向零截断和独立 ROI mask，`0.65` 缩放只属于条件分支。已见调用者为 `21105 AIBodyComplexion` 的参数数组，完整 task 动态分发仍有缺口；与 `8068 EnhanceFaceHighLight`、8/9 立体光影参数的关系未证明，禁止按名字接到光泽度滑杆。
-- 亮眼已通过原指针槽 `0x14b9650a8 → 0x1493f0d59` 提取 949 字节真实 shader，含 3×3 锐化、`mask>0.05` 和内置亮度/对比曲线复合。实际效果配置、曲线选值和完整眼部 mask 仍未闭环，不据此改写当前 `eye_bright`。
+- 亮眼早期949字节shader属于Normal分支。当前WithPupil原fragment为1957byte，extra fragment为2868byte、vertex为142byte；配置/uniform/三曲线及55号注册已闭合。已验证算术、显式采样、灰度、8连通step和残差阈值已纳入 `generator/graph/bright_eye.h` 与正式CPU/CUDA合同；原grid/ROI/extra来源及完整宿主仍缺，不据此改写生产 `eye_bright`。
 - 五官/身体 warp、牙齿、妆容和发色另有明确 GLSL/素材路径；只有模块名字或参数表时不计为算法已恢复。
 - 检测、对齐和分割模型只作为 AI 边界。现有 SCRFD、2D106、SegNeXt、Sapiens 与 PixCake 模型不是已证明等价的替代品。
 
-## 本轮恢复合同
+## 早期恢复合同记录
 
 - `pm_moisturizing_contract`：完整 65,536 项整数权重 LUT、256 字节静态曲线校验、B/R 双线性归一化坐标与边缘、四轮 Gaussian 独立量化、亮度覆盖原 alpha、Process 的矩阵/嵌套 mix/零 mask/零强度/不额外 clamp 全部通过。
 - `pm_hlfreq_contract`：原样条静态指令向量、重复端点 identity、255 末项外插、float32 控制点、LOW8 回绕、三通道共同跳过、主参数断点、两次混合截断反例、三角低通多半径/复制边缘、普通定点 resize、二倍缩小全部 1,021 种样本和、奇偶/9MP 工作尺寸、完整低高频分层、SurfaceBlur 两种半径/三组 sigma/复制边缘/常量图的标量直方图对照、0/255 色域边界和单像素图，以及全部 65,536 个零强度原值/mask 组合通过。独立复核发现并修复了零强度继续混合导致部分像素减 1 的缺失分支。
-- 正式 CPU CTest **6/6** 通过；来源清单从 30 项扩为 34 项，tonecheck provenance **22/22** 通过。新恢复核心只用于合同测试，生产图仍为已接线的五个模块，不新增空滑杆。
+- 当时的正式 CPU CTest **6/6** 通过；来源清单从 30 项扩为 34 项，tonecheck provenance **22/22** 通过。新恢复核心只用于合同测试，生产图仍为已接线的五个模块，不新增空滑杆。
 - 数值向量来自静态指令转写，不是 Windows 原程序运行 golden；GL 量化 tie/dithering 和完整产品动态差分仍未验证。
 
 ## 原生输入的实际缺口
@@ -92,4 +92,4 @@
 - `PortraitureCPU` 内核已完成静态恢复、CPU/CUDA 像素合同及旧绑定下的预览/导出/分块和 RAW UI 测试；这些验证未证明正确功能绑定，不能继续当作原版中性灰验收。正确水润的固定参数、7层强度、ROI严格下一个64倍数、`degree` 与最终 `/256` 蒙版混合已恢复，待原194点/保护图接线。旧5.8秒记录包含冷启动；新隔离AOT的核心稳态基准约109ms→14.4ms，详见 `pixcake-portraiture-performance.md`，不代表完整Qt/AI/导出耗时。
 - 现有皮肤、肤色、眼部和几何自研近似尚未被上述真实算法逐项替换，不能计为完整美颜。
 - 尚未运行 Windows PixCake 做整产品动态差分。用户本轮“全部完成”覆盖所列美颜必需的本地素材/配置恢复；已恢复768份效果JSON及6份眼/牙素材，不涉及账户或云端。原194点模型、中性灰、backend layout和生产分割模块的后续委派被自动安全审查拒绝，返回可能涉及网络安全风险；相关工作未完成，也未绕过拒绝继续委派。
-- 完成条件是全组逐项勾选并有证据，不是 25 个现有滑杆都有可见变化。
+- 完成条件是全组逐项勾选并有证据，不是当前27个控件都有可见变化。

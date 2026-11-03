@@ -1,6 +1,6 @@
 # 原WithPupil亮眼输入与图像合同
 
-本轮在v40人物区域修复之后继续原算法移植。原亮眼此前只有采样值级算术组件；现在新增实际配置字段→cell→shader字段→uniform的交叉引用、原3张256字节曲线及实际GLSL图像对照。现有产品 `eyeBright` 仍是旧公式，本文不将恢复合同或独立通过冒充整项生产完成。
+本轮在v40人物区域修复之后继续原算法移植。原亮眼此前只有采样值级算术组件；现在新增实际配置字段→cell→shader字段→uniform的交叉引用、原3张256字节曲线及实际GLSL图像对照。已将验证后的原图像核与灰度/重建step移入正式 `generator/graph/bright_eye.h` 并纳入CMake/CTest。现有产品 `eyeBright` 仍是旧公式，本文不将恢复合同或独立通过冒充整项生产完成。
 
 ## 范围和来源
 
@@ -149,10 +149,28 @@ RoiSize请求N×N目标及检查高光缓存宽高，single-eye使用传入目�
 
 **理想浮点双线性采样与当前原GL extra采样的严格浮点合同仍失败。** 完整统计每后端524288个RGBA值，最大0.00196779，超过5e-5的CPU/CUDA通道分别17039/17038；显式clamp并量化到8bit时最大差均1byte。后一个输出量化结果不能抹去前一个浮点失败。简单8位系数舍入推断未获证，未据此改算法或放宽原阈值。日志 `extra-output-{cpu,cuda}.log`、初始输入/精度失败均保留。测试GL环境包括本机NVIDIA615.71.09和软件Mesa26.2.4；上述最终计数来自本机上下文，不代表Windows原上下文或所有GPU。
 
+## 正式源码与可重复合同
+
+`src-tauri/pm-halide-worker/halide/generator/graph/bright_eye.h` 现包含WithPupil两分支的原算术、明确的linear/clamp采样、三张曲线与饱和度atlas采样、alpha保持、原15位灰度、8连通重建step及有符号残差阈值。重建调用者负责双缓冲/收敛及调度，blur复用已有 `hlfreq::triangular_lowpass`。入口检查正尺寸、三张零起点256byte曲线和512×512×3 atlas。该模块不加载文件、不推断ROI/网格、没有第二运行时；原曲线/atlas/模型/配置/密钥继续留在build，调用者负责提供字节及正确host/device上传状态。
+
+正式 `tests/bright_eye_contract.cpp` 不依赖私有资产：独立标量图像参考覆盖原门限、两种screen分支、分数锐化偏移、所有子项开关、零强度/非目标/alpha精确、负/零extra；最宽路径优先队列独立验证8连通重建，而非再写一份相同Jacobi循环。另覆盖131072个灰度/有符号残差byte值以及非法尺寸、曲线形状/起点、atlas形状拒绝。CMake注册CPU合同，CUDA配置额外注册真实CUDA合同；构建来源边界检查禁止在graph中引入调度或运行时。
+
+从仓库根目录复现（Halide路径按本机SDK配置）：
+
+```sh
+cmake -S src-tauri/pm-halide-worker/halide -B build/bright-eye-source-contract -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DPM_HALIDE_BACKEND=cuda \
+  -DHalide_DIR="$PWD/build/toolchain/Halide-21.0.0-x86-64-linux/lib/cmake/Halide"
+cmake --build build/bright-eye-source-contract --target pm_bright_eye_contract
+ctest --test-dir build/bright-eye-source-contract -R '^pm_bright_eye' --output-on-failure
+```
+
+正式源码也已替换原临时合同内的算法，重新对原GLSL及实际原内核golden运行：plain143360RGBA、extra每后端524288RGBA（共享实际GLextra采样）通过；8连通96组25464byte和灰度208组71472byte在CPU/CUDA各逐byte相等。这些原素材回归留在忽略目录 `tracked-*.log`。新独立构建目录的9项图模块合同通过，包含新增亮眼CPU/CUDA两项，未重建/签发产品AOT worker；不能把这9项写成完整worker/Qt验收。
+
 ## 仍未闭合
 
 - 原眼部素材与瞳孔material经过原EyeMaterialInfo网格/ROI渲染，现有106语义mask不能直接宣称等价。原网格输入、extra资源生产者及真实方向仍缺；消费端投影另已核对，未恢复被拒绝的194点路径。
 - 高光原ROI来源及普通resize的原进程MXCSR仍未核实；RGBA→灰度、普通resize/灰度整2倍缩小数值核、8连通重建和byte blur已验证，不能把尚未知的ROI输入用亮度阈值猜替。
 - 原8个左右眼control的完整宿主父项、extra资源内容/方向及采样精度、原对象运行时改写，以及整个Windows产品动态对照仍未认证；55号shader静态注册绑定已闭合。
 
-这些恢复结果继续留在忽略build中，不把产品旧 `eyeBright` 公式改名为原版。本页是可复核进展记录，原亮眼生产替换保持未完成。
+原字节/素材与原程序golden继续留在忽略build中，已验证原算法和合成合同则已正式入库；不把产品旧 `eyeBright` 公式改名为原版。本页是可复核进展记录，原亮眼生产替换保持未完成。
