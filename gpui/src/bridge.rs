@@ -2915,12 +2915,12 @@ fn publish_local_overlay(
     }
 }
 
-fn under_eye_alpha(x: f32, y: f32, eye: [f32; 3]) -> u8 {
+fn under_eye_alpha(x: f32, y: f32, eye: [f32; 3], horizontal: [f32; 2]) -> u8 {
     if eye[2] <= 0.0 {
         return 0;
     }
-    let dx = (x - eye[0]) / (eye[2] * 1.6);
-    let dy = (y - eye[1] - eye[2] * 0.9) / (eye[2] * 0.75);
+    let dx = ((x - eye[0]) * horizontal[0] + (y - eye[1]) * horizontal[1]) / (eye[2] * 1.6);
+    let dy = (-(x - eye[0]) * horizontal[1] + (y - eye[1]) * horizontal[0] - eye[2] * 0.9) / (eye[2] * 0.75);
     ((1.0 - ((dx * dx + dy * dy).sqrt() - 0.7) / 0.3).clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
@@ -2951,7 +2951,12 @@ fn portrait_mask(analysis: &PhotoAnalysis, active_face: f32) -> Option<(u32, u32
         .enumerate()
         .filter(|(index, _)| active_face < 0.0 || *index == active_face as usize)
         .filter_map(|(_, face)| face.regions)
-        .flat_map(|regions| [regions.eye_l, regions.eye_r])
+        .flat_map(|regions| {
+            let dx = regions.eye_r[0] - regions.eye_l[0];
+            let dy = regions.eye_r[1] - regions.eye_l[1];
+            let length = dx.hypot(dy).max(1e-6);
+            [(regions.eye_l, [dx / length, dy / length]), (regions.eye_r, [dx / length, dy / length])]
+        })
         .collect();
     let mut rgba = vec![0u8; width * height * 4];
     for y in 0..height {
@@ -2981,7 +2986,7 @@ fn portrait_mask(analysis: &PhotoAnalysis, active_face: f32) -> Option<(u32, u32
                 let sx = (x as f32 + 0.5) * analysis.source_width as f32 / width as f32 - 0.5;
                 let sy = (y as f32 + 0.5) * analysis.source_height as f32 / height as f32 - 0.5;
                 eyes.iter()
-                    .map(|eye| under_eye_alpha(sx, sy, *eye))
+                    .map(|(eye, horizontal)| under_eye_alpha(sx, sy, *eye, *horizontal))
                     .max()
                     .unwrap_or(0)
             };
@@ -3618,8 +3623,13 @@ mod tests {
 
     #[test]
     fn under_eye_region_and_overlay_keep_unselected_pixels_clear() {
-        assert_eq!(under_eye_alpha(100.0, 109.0, [100.0, 100.0, 10.0]), 255);
-        assert_eq!(under_eye_alpha(100.0, 90.0, [100.0, 100.0, 10.0]), 0);
+        assert_eq!(under_eye_alpha(100.0, 109.0, [100.0, 100.0, 10.0], [1.0, 0.0]), 255);
+        assert_eq!(under_eye_alpha(100.0, 90.0, [100.0, 100.0, 10.0], [1.0, 0.0]), 0);
+        let (sin, cos) = 0.6f32.sin_cos();
+        assert_eq!(under_eye_alpha(100.0 - sin * 9.0, 100.0 + cos * 9.0,
+            [100.0, 100.0, 10.0], [cos, sin]), 255);
+        assert_eq!(under_eye_alpha(100.0 + sin * 9.0, 100.0 - cos * 9.0,
+            [100.0, 100.0, 10.0], [cos, sin]), 0);
         let mask = mask_render_image(vec![0, 255, 0, 255, 255, 0, 0, 0], 2, 1);
         assert_eq!(mask.as_bytes(0).unwrap()[3], 0);
         assert_eq!(mask.as_bytes(0).unwrap()[7], 100);

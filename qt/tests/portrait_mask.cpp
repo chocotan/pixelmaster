@@ -123,6 +123,34 @@ void bodyAndUnderEyes() {
     std::cout << "PASS body skin B/eye-shadow A/anatomic regions/selected faces\n";
 }
 
+void tiltedUnderEyes() {
+    for (double angle : {-0.6, 0.6}) {
+        Bank bank(400, 400);
+        const double hx = std::cos(angle), hy = std::sin(angle);
+        const auto point = [&](double x, double y) { return QPointF(200 + x * hx - y * hy, 160 + x * hy + y * hx); };
+        for (int y = 10; y < 390; ++y) for (int x = 10; x < 390; ++x) bank.set(x, y, 0, 3, 255);
+        for (double center : {-60, 60}) {
+            for (int y = 0; y < 400; ++y) for (int x = 0; x < 400; ++x) {
+                const double dx = (x - 200) * hx + (y - 160) * hy - center;
+                const double dy = -(x - 200) * hy + (y - 160) * hx;
+                if (dx * dx / 225.0 + dy * dy / 25.0 <= 1) {
+                    bank.set(x, y, 0, 7, 255); bank.set(x, y, 0, 3, 0);
+                }
+            }
+        }
+        const auto mask = buildPortraitMask(bank.bytes, 400, 400, {0.1f, 0.1f, 0.9f, 0.9f}, faces, 0);
+        for (double center : {-60, 60}) {
+            const auto below = point(center, 14), above = point(center, -14), core = point(center, 0);
+            check(channel(mask, qRound(below.x()), qRound(below.y()), 3) > 180,
+                  "tilted eye-shadow follows eye axis rather than screen vertical");
+            check(channel(mask, qRound(above.x()), qRound(above.y()), 3) == 0 &&
+                  channel(mask, qRound(core.x()), qRound(core.y()), 3) == 0,
+                  "tilted forehead and eye core remain protected");
+        }
+    }
+    std::cout << "PASS tilted eye-shadow axis/forehead/eye cores\n";
+}
+
 void noReliableBox() {
     Bank bank(200, 200);
     bank.set(100, 100, 0, 7, 187);
@@ -184,6 +212,7 @@ int main() {
         invalidAndEmpty();
         twoFacesAndRawSemantics();
         bodyAndUnderEyes();
+        tiltedUnderEyes();
         noReliableBox();
         radialReference();
         scaleConsistency();

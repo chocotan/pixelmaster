@@ -8,6 +8,13 @@ use ort::session::Session;
 
 const SIZE: u32 = 192;
 
+// InsightFace2D106 topology, also documented by DeepFaceLive's 106-to-68 mapping.
+pub(crate) const OUTLINE: std::ops::Range<usize> = 0..33;
+pub(crate) const LEFT_EYE: std::ops::Range<usize> = 33..43;
+pub(crate) const MOUTH: std::ops::Range<usize> = 52..72;
+pub(crate) const NOSE: std::ops::Range<usize> = 72..87;
+pub(crate) const RIGHT_EYE: std::ops::Range<usize> = 87..97;
+
 /// arcface reference 5-kps template (112x112) — same reference insightface uses.
 pub(crate) const ARCFACE_DST: [[f32; 2]; 5] = [
     [38.2946, 51.6963],

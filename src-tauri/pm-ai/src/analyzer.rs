@@ -26,7 +26,7 @@ const RETOUCH_DETECTION_MODEL: &str = "skin_retouch_detection.onnx";
 const RETOUCH_INPAINTING_MODEL: &str = "skin_retouch_inpainting.onnx";
 const RETOUCH_ABPN_MODEL: &str = "skin_retouch_abpn.onnx";
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+sapiens2-pose308+sapiens2-seg1b-logits29+segnext22-protected+modelscope-retouch-b011563+eye-white-iris-v1+sapiens2-matting1b+scrfd-grid0+lm106-bbox-rgb+pipeline-v30";
+    "scrfd_2.5g+lm106+sapiens2-pose308+sapiens2-seg1b-logits29+segnext22-protected+modelscope-retouch-b011563+eye-white-iris-v1+sapiens2-matting1b+scrfd-grid0+lm106-bbox-rgb+lm106-topology+pipeline-v31";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]

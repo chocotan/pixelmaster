@@ -78,20 +78,11 @@ pub struct AIContext {
 
 /// Derived facial regions (uv-normalized at upload time by caller):
 /// eye_l = [cx,cy,r], eye_r = [cx,cy,r], mouth = [cx,cy,rx,ry].
-/// Clusters 106 landmarks around SCRFD 5 kps anchors — robust to the
-/// model's index layout since we never rely on fixed indices.
+/// Uses the installed InsightFace2D106 topology; brows/nose are not eye/mouth points.
 pub fn derive_regions(face: &Face) -> Option<FaceRegions> {
-    if face.landmarks.len() < 100 {
+    if face.landmarks.len() != 106 || !face.landmarks.iter().flatten().all(|v| v.is_finite()) {
         return None;
     }
-    let bw = (face.bbox[2] - face.bbox[0]).max(1.0);
-    let cluster = |cx: f32, cy: f32, r: f32| -> Vec<[f32; 2]> {
-        face.landmarks
-            .iter()
-            .copied()
-            .filter(|p| (p[0] - cx).hypot(p[1] - cy) < r)
-            .collect()
-    };
     let stats = |pts: &[[f32; 2]]| -> ([f32; 2], f32) {
         if pts.is_empty() {
             return ([0.0, 0.0], 0.0);
@@ -107,19 +98,9 @@ pub fn derive_regions(face: &Face) -> Option<FaceRegions> {
             .fold(0.0f32, f32::max);
         (c, r)
     };
-    let eye_r = bw * 0.22;
-    let el = cluster(face.kps[0][0], face.kps[0][1], eye_r);
-    let er = cluster(face.kps[1][0], face.kps[1][1], eye_r);
-    // mouth: near mouth-corner midpoint, below nose
-    let mx = (face.kps[3][0] + face.kps[4][0]) / 2.0;
-    let my = (face.kps[3][1] + face.kps[4][1]) / 2.0;
-    let mo: Vec<[f32; 2]> = cluster(mx, my, bw * 0.24)
-        .into_iter()
-        .filter(|p| p[1] > face.kps[2][1])
-        .collect();
-    let (elc, elr) = stats(&el);
-    let (erc, err) = stats(&er);
-    let (moc, mor) = stats(&mo);
+    let (elc, elr) = stats(&face.landmarks[landmark::LEFT_EYE]);
+    let (erc, err) = stats(&face.landmarks[landmark::RIGHT_EYE]);
+    let (moc, mor) = stats(&face.landmarks[landmark::MOUTH]);
     if elr <= 0.0 || err <= 0.0 || mor <= 0.0 {
         return None;
     }

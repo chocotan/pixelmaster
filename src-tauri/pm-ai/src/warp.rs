@@ -1,8 +1,7 @@
 //! Landmark-derived control points for the GPU face warp.
-//! No fixed 106-index table is required: the jaw comes from the lower convex
-//! hull and features come from SCRFD-keypoint-centered landmark clusters.
+//! Uses the installed 106-point topology and an eye-aligned face coordinate frame.
 
-use crate::Face;
+use crate::{landmark, Face};
 use anyhow::{bail, Result};
 use pm_render_contract::MAX_WARP_ANCHORS;
 
@@ -74,55 +73,13 @@ impl LiquifyParams {
     }
 }
 
-/// Convex hull (Andrew monotone chain), returns indices into `pts`.
-fn convex_hull(pts: &[[f32; 2]]) -> Vec<usize> {
-    let mut idx: Vec<usize> = (0..pts.len()).collect();
-    idx.sort_by(|&a, &b| {
-        pts[a][0]
-            .partial_cmp(&pts[b][0])
-            .unwrap()
-            .then(pts[a][1].partial_cmp(&pts[b][1]).unwrap())
-    });
-    let cross = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| {
-        (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
-    };
-    let mut hull = Vec::new();
-    for &i in &idx {
-        while hull.len() >= 2
-            && cross(pts[hull[hull.len() - 2]], pts[hull[hull.len() - 1]], pts[i]) <= 0.0
-        {
-            hull.pop();
-        }
-        hull.push(i);
-    }
-    let lower = hull.len();
-    for &i in idx.iter().rev() {
-        while hull.len() > lower
-            && cross(pts[hull[hull.len() - 2]], pts[hull[hull.len() - 1]], pts[i]) <= 0.0
-        {
-            hull.pop();
-        }
-        hull.push(i);
-    }
-    hull.pop();
-    hull
-}
-
-fn cluster(pts: &[[f32; 2]], c: [f32; 2], r: f32) -> Vec<usize> {
-    pts.iter()
-        .enumerate()
-        .filter(|(_, p)| (p[0] - c[0]).hypot(p[1] - c[1]) < r)
-        .map(|(i, _)| i)
-        .collect()
-}
-
 fn add(disp: &mut [[f32; 2]], i: usize, dx: f32, dy: f32) {
     disp[i][0] += dx;
     disp[i][1] += dy;
 }
 
 fn moved(d: [f32; 2]) -> bool {
-    d[0].abs() + d[1].abs() > 0.01
+    d[0] != 0.0 || d[1] != 0.0
 }
 
 /// Select an evenly distributed subset so every active semantic group retains
@@ -138,21 +95,38 @@ fn take_even(group: &[usize], count: usize) -> Vec<usize> {
 
 /// Build unique `(original, target)` pairs in source-image pixels for one face.
 pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])> {
-    let lm = &face.landmarks;
-    if lm.len() < 100 || !p.any_active() {
+    if face.landmarks.len() != 106 || !p.any_active() ||
+        !face.landmarks.iter().flatten().chain(face.kps.iter().flatten()).all(|v| v.is_finite()) {
         return Vec::new();
     }
-
-    let bw = (face.bbox[2] - face.bbox[0]).max(1.0);
-    let cx = face.kps[2][0];
-    let cy = face.kps[2][1];
-    let eye_y = (face.kps[0][1] + face.kps[1][1]) * 0.5;
+    let center = |range: std::ops::Range<usize>| {
+        let points = &face.landmarks[range];
+        [points.iter().map(|v| v[0]).sum::<f32>() / points.len() as f32,
+         points.iter().map(|v| v[1]).sum::<f32>() / points.len() as f32]
+    };
+    let left = center(landmark::LEFT_EYE);
+    let right = center(landmark::RIGHT_EYE);
+    let eye_distance = (right[0] - left[0]).hypot(right[1] - left[1]);
+    if eye_distance < 1e-4 { return Vec::new(); }
+    let horizontal = [(right[0] - left[0]) / eye_distance, (right[1] - left[1]) / eye_distance];
+    let vertical = [-horizontal[1], horizontal[0]];
+    let origin = [(left[0] + right[0]) * 0.5, (left[1] + right[1]) * 0.5];
+    let local = |point: [f32; 2]| {
+        let x = point[0] - origin[0]; let y = point[1] - origin[1];
+        [x * horizontal[0] + y * horizontal[1], x * vertical[0] + y * vertical[1]]
+    };
+    let lm: Vec<_> = face.landmarks.iter().copied().map(local).collect();
+    let kps = face.kps.map(local);
+    let outline = &lm[landmark::OUTLINE];
+    let bw = outline.iter().map(|v| v[0]).fold(f32::NEG_INFINITY, f32::max) -
+             outline.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
+    if bw < 1e-4 { return Vec::new(); }
+    let cx = kps[2][0];
+    let cy = kps[2][1];
+    let eye_y = 0.0;
     let mut disp = vec![[0.0f32; 2]; lm.len()];
 
-    let hull = convex_hull(lm);
-    let jaw: Vec<usize> = hull
-        .iter()
-        .copied()
+    let jaw: Vec<usize> = landmark::OUTLINE
         .filter(|&i| lm[i][1] > eye_y + bw * 0.05)
         .collect();
     let chin_i = jaw
@@ -193,13 +167,13 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
         add(&mut disp, i, dx, dy);
     }
 
-    let eye_l = cluster(lm, face.kps[0], bw * 0.20);
-    let eye_r = cluster(lm, face.kps[1], bw * 0.20);
+    let eye_l: Vec<_> = landmark::LEFT_EYE.collect();
+    let eye_r: Vec<_> = landmark::RIGHT_EYE.collect();
     let eye_size = p.eye_size / 100.0 * 0.32;
     let eye_dist = p.eye_dist / 100.0 * 0.09 * bw;
     for (group, center, sign) in [
-        (&eye_l, face.kps[0], 1.0f32),
-        (&eye_r, face.kps[1], -1.0f32),
+        (&eye_l, local(left), 1.0f32),
+        (&eye_r, local(right), -1.0f32),
     ] {
         for &i in group {
             add(
@@ -211,22 +185,19 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
         }
     }
 
-    let nose = cluster(lm, face.kps[2], bw * 0.13);
+    let nose: Vec<_> = landmark::NOSE.collect();
     let nose_size = p.nose_size / 100.0 * 0.24;
     for &i in &nose {
         add(
             &mut disp,
             i,
-            (lm[i][0] - face.kps[2][0]) * nose_size,
-            (lm[i][1] - face.kps[2][1]) * nose_size,
+            (lm[i][0] - kps[2][0]) * nose_size,
+            (lm[i][1] - kps[2][1]) * nose_size,
         );
     }
 
-    let mouth_center = [
-        (face.kps[3][0] + face.kps[4][0]) * 0.5,
-        (face.kps[3][1] + face.kps[4][1]) * 0.5,
-    ];
-    let mouth = cluster(lm, mouth_center, bw * 0.20);
+    let mouth_center = local(center(landmark::MOUTH));
+    let mouth: Vec<_> = landmark::MOUTH.collect();
     let mouth_size = p.mouth_size / 100.0 * 0.24;
     let mouth_width = p.mouth_width / 100.0 * 0.24;
     for &i in &mouth {
@@ -278,8 +249,9 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
     indices
         .into_iter()
         .map(|i| {
-            let origin = lm[i];
-            (origin, [origin[0] + disp[i][0], origin[1] + disp[i][1]])
+            let origin = face.landmarks[i];
+            (origin, [origin[0] + disp[i][0] * horizontal[0] + disp[i][1] * vertical[0],
+                      origin[1] + disp[i][0] * horizontal[1] + disp[i][1] * vertical[1]])
         })
         .collect()
 }
@@ -318,28 +290,12 @@ mod tests {
     }
 
     fn synthetic_face(points: usize) -> Face {
-        let landmarks = (0..points)
-            .map(|i| {
-                let a = i as f32 / points.max(1) as f32 * std::f32::consts::TAU;
-                [500.0 + a.cos() * 280.0, 500.0 + a.sin() * 360.0]
-            })
-            .collect();
-        Face {
-            bbox: [180.0, 100.0, 820.0, 900.0],
-            score: 1.0,
-            kps: [
-                [390.0, 420.0],
-                [610.0, 420.0],
-                [500.0, 560.0],
-                [430.0, 690.0],
-                [570.0, 690.0],
-            ],
-            landmarks,
-            skin_tone: [0.72, 0.54, 0.46],
-            regions: None,
-            person_id: None,
-            instance_id: None,
-        }
+        let mut face: Face = serde_json::from_str(include_str!("../tests/fixtures/landmark106-face.json")).unwrap();
+        for point in &mut face.landmarks { *point = [point[0] * 640.0 + 180.0, point[1] * 640.0 + 100.0]; }
+        for point in &mut face.kps { *point = [point[0] * 640.0 + 180.0, point[1] * 640.0 + 100.0]; }
+        face.bbox = [180.0, 100.0, 820.0, 100.0 + face.bbox[3] * 640.0];
+        face.landmarks.truncate(points);
+        face
     }
 
     #[test]
@@ -366,6 +322,76 @@ mod tests {
         assert!(anchors.len() <= 64);
         assert_eq!(unique.len(), anchors.len());
         assert!(anchors.iter().all(|(origin, target)| origin != target));
+    }
+
+    #[test]
+    fn each_control_moves_only_its_anatomical_landmarks() {
+        let face = synthetic_face(106);
+        let fields = [
+            (|p: &mut LiquifyParams| p.face_slim = 50.0) as fn(&mut LiquifyParams),
+            |p| p.face_small = 50.0, |p| p.v_face = 50.0, |p| p.chin_len = 50.0,
+            |p| p.chin_sharp = 50.0, |p| p.eye_size = 50.0, |p| p.eye_dist = 50.0,
+            |p| p.nose_size = 50.0, |p| p.mouth_size = 50.0, |p| p.mouth_width = 50.0,
+        ];
+        for (field, activate) in fields.into_iter().enumerate() {
+            let mut params = zero_params(); activate(&mut params);
+            let anchors = build_anchors(&face, &params);
+            assert!(!anchors.is_empty(), "control {field} has actual anatomy to move");
+            for (origin, _) in anchors {
+                let index = face.landmarks.iter().position(|point| *point == origin).unwrap();
+                let allowed = match field {
+                    0..=4 => index < 33,
+                    5..=6 => landmark::LEFT_EYE.contains(&index) || landmark::RIGHT_EYE.contains(&index),
+                    7 => landmark::NOSE.contains(&index),
+                    _ => landmark::MOUTH.contains(&index),
+                };
+                assert!(allowed, "control {field} moved landmark{index} from another feature");
+            }
+        }
+        let regions = crate::derive_regions(&face).unwrap();
+        let mean = |range: std::ops::Range<usize>| {
+            let pts = &face.landmarks[range];
+            [pts.iter().map(|p|p[0]).sum::<f32>()/pts.len() as f32, pts.iter().map(|p|p[1]).sum::<f32>()/pts.len() as f32]
+        };
+        for (actual, expected) in [(&regions.eye_l[..2], mean(landmark::LEFT_EYE)),
+            (&regions.eye_r[..2], mean(landmark::RIGHT_EYE)), (&regions.mouth[..2], mean(landmark::MOUTH))] {
+            assert!((actual[0]-expected[0]).hypot(actual[1]-expected[1]) < 0.001);
+        }
+    }
+
+    #[test]
+    fn face_edits_follow_rotation_scale_and_translation() {
+        let face = synthetic_face(106);
+        let params = LiquifyParams { face_slim: 50.0, face_small: 25.0, v_face: 40.0,
+            chin_len: 35.0, chin_sharp: 25.0, eye_size: 50.0, eye_dist: -30.0,
+            nose_size: 45.0, mouth_size: 35.0, mouth_width: -20.0 };
+        let anchors = build_anchors(&face, &params);
+        for angle in [-2.4f32, -0.5, 0.0, 0.4, 1.8] {
+            for scale in [0.5f32, 2.0] {
+                let (sin, cos) = angle.sin_cos();
+                let map = |p: [f32; 2]| [scale * (p[0]*cos-p[1]*sin)+1700.0,
+                                        scale * (p[0]*sin+p[1]*cos)+1300.0];
+                let mut transformed = face.clone();
+                transformed.landmarks = face.landmarks.iter().copied().map(map).collect();
+                transformed.kps = face.kps.map(map);
+                let actual = build_anchors(&transformed, &params);
+                assert_eq!(actual.len(), anchors.len());
+                for (origin, target) in &anchors {
+                    let origin = map(*origin); let expected = map(*target);
+                    let (_, target) = actual.iter().find(|(p, _)| (p[0]-origin[0]).hypot(p[1]-origin[1]) < 0.002).expect("same anatomical control after rotation");
+                    assert!((target[0]-expected[0]).hypot(target[1]-expected[1]) < 0.01,
+                        "edit did not rotate with face: angle{angle} scale{scale}");
+                }
+            }
+        }
+        let mut invalid = face.clone(); invalid.landmarks[60][0] = f32::NAN;
+        assert!(build_anchors(&invalid, &params).is_empty());
+        assert!(crate::derive_regions(&invalid).is_none());
+    }
+
+    fn zero_params() -> LiquifyParams {
+        LiquifyParams { face_slim:0.0, face_small:0.0, v_face:0.0, chin_len:0.0, chin_sharp:0.0,
+            eye_size:0.0, eye_dist:0.0, nose_size:0.0, mouth_size:0.0, mouth_width:0.0 }
     }
 
     #[test]
