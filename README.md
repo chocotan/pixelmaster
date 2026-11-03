@@ -25,6 +25,10 @@ AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现�
 | `docs/plans/pixcake-skin-whiten-port.md` | 原美白色表与SKIN_WHITEN分支、独立GL参考和worker像素对照 |
 | `docs/plans/pixcake-readable-beauty-ports.md` | 红润原LUT、眼牙原shader核心、实际绑定与未完成范围 |
 | `docs/plans/full-completion-status.md` | 全量开发已完成部分、原版算法纠正与未完成阻塞 |
+| `docs/plans/cuda-native-loading.md` | 五模块CUDA冷加载、原PTX回退及v42失败证据 |
+| `docs/plans/v43-release.md` | 默认64寄存器修复、正式三后端/两卡/RAW与Linux/Debian交付 |
+| `docs/plans/cpu-baseline-qualification.md` | SSE4.1后端、无AVX模拟执行及公开AI模型子集资格 |
+| `docs/plans/long-session-soak.md` | 真实48小时持续worker验收、身份与资源门槛 |
 | `docs/adr/0001-region-graph-and-effect-dag.md` | RegionGraph / RegionStore / Effect DAG 架构决策 |
 | `docs/plans/2026-08-07-001-refactor-region-graph-foundation-plan.md` | U1–U8 区域架构迁移、验收和触发条件 |
 | `design/` | UI 设计系统 + 高保真设计稿（打开 `design/index.html`） |
@@ -37,7 +41,7 @@ AI 人像精修桌面软件，使用 Rust 引擎与 Halide 21 AOT workers。现�
 
 # 直接运行开发版（工作目录为 gpui，首个参数可传 RAW）
 cd gpui
-PM_HALIDE_WORKER=../build/backend-workers-v41/pm-halide-worker-cuda \
+PM_HALIDE_WORKER=../build/backend-workers-v43/pm-halide-worker-cuda \
 cargo run -- ../example-arw/DSC08947.ARW
 
 # 无显示器冒烟：渲染 settle 帧后写 PNG 退出
@@ -45,7 +49,7 @@ xvfb-run -a ./gpui/target/debug/pixelmaster-gpui \
   example-arw/DSC08947.ARW --grab build/runtime/gpui-frame.png
 ```
 
-`build-gpui.sh` 优先复用 `scripts/lib/worker-version.sh` 指定的当前 `build/backend-workers-v41/` 中已有的 CUDA/OpenCL/CPU worker；
+`build-gpui.sh` 优先复用 `scripts/lib/worker-version.sh` 指定的当前 `build/backend-workers-v43/` 中已有的 CUDA/OpenCL/CPU worker；
 全部缺失时，只有设置 `PM_HALIDE_ROOT` 才会调用 `build-halide-backend-workers.sh` 重建。
 CPU/OpenCL/CUDA AOT 生成是 release qualification，不属于每次 UI 迭代。
 
@@ -69,7 +73,7 @@ PM_MODELS="$PWD/models" ./build/qt-build/pixelmaster-qt \
 
 Qt 已接入裁剪／旋转／拉直、逐照片撤销重做与历史跳转、共享 `.pmpreset` 效果预设，以及带取消和逐图错误反馈的批量 JPEG 导出。工程、历史与预设的数据模型由 GPUI 和 Qt 共享，未知参数与裁剪元数据保留。JPEG 导出路径需要 `.jpg` 或 `.jpeg`；`--grab` 生成界面 PNG。
 
-资源提取清单位于 `qt/assets/source-manifest.json`；可用部分共 221 份资源，包含 4 份原始 QSS 与其完整图标依赖。肤色美白和红润已接入原LUT及原shader分支，按美白→红润顺序执行并通过CPU/CUDA像素对照。v36牙齿美白也已替换为原Whiten→Bright双LUT，并提供默认70的祛黄/明度子项；CPU/CUDA实际RAW、零效果和预览/导出/分块通过，接线范围见 `docs/plans/pixcake-teeth-whiten-port.md`。v37修复现有瘦脸归零/撤销残留及全图Gaussian牵动背景，改为按人脸尺度的局部位移；这项仍非PixCake原AIReshape移植，范围与证据见 `docs/plans/face-slim-fix.md`。v38进一步纠正SCRFD半网格偏移、106点模型裁剪/二次归一化及Qt人像mask的身体B/眼下A接线，旧分析缓存自动失效；真实五官和作用区域验收见 `docs/plans/beauty-coordinate-fix.md`。v39进一步按固定106拓扑选取各五官点，并使塑形/眼下区域随人脸倾斜，复用v38渲染器；独立应用在 `build/pixelmaster-qt-release-feature-topology-v39/`，多人隔离与实际验证见 `docs/plans/beauty-feature-topology.md`。v40补齐未匹配身体姿态的人脸语义空槽，缺少身体模型时仍可精修人脸，并明确显示四槽外人物仅支持塑形；独立应用在 `build/pixelmaster-qt-release-face-slot-v40/`，详见 `docs/plans/face-slot-fallback.md`。v41进一步完成分块导出的全画布准备缓存、旧局部蒙版兼容修复和无原生half算术的OpenCL输入；三后端实际worker像素、Qt真实4096 RAW位置/归零与完整4688×7028缓存JPEG均通过。新Linux应用在 `build/pixelmaster-qt-release-export-platform-v41-final/`，性能与范围见 `docs/plans/export-portraiture-cache.md`，OpenCL首次编译的有界预算见 `docs/plans/opencl-half-compatibility.md`，Debian目标安装记录见 `docs/plans/debian-target-qualification.md`。Qt界面移植不代表全部美颜算法已经移植；新恢复原配置已纠正此前中性灰与水润CPU核心的归属，算法完成状态见 `docs/plans/pixcake-full-beauty-port.md`。
+资源提取清单位于 `qt/assets/source-manifest.json`；可用部分共 221 份资源，包含 4 份原始 QSS 与其完整图标依赖。肤色美白和红润已接入原LUT及原shader分支，按美白→红润顺序执行并通过CPU/CUDA像素对照。v36牙齿美白也已替换为原Whiten→Bright双LUT，并提供默认70的祛黄/明度子项；CPU/CUDA实际RAW、零效果和预览/导出/分块通过，接线范围见 `docs/plans/pixcake-teeth-whiten-port.md`。v37修复现有瘦脸归零/撤销残留及全图Gaussian牵动背景，改为按人脸尺度的局部位移；这项仍非PixCake原AIReshape移植，范围与证据见 `docs/plans/face-slim-fix.md`。v38进一步纠正SCRFD半网格偏移、106点模型裁剪/二次归一化及Qt人像mask的身体B/眼下A接线，旧分析缓存自动失效；真实五官和作用区域验收见 `docs/plans/beauty-coordinate-fix.md`。v39进一步按固定106拓扑选取各五官点，并使塑形/眼下区域随人脸倾斜，复用v38渲染器；独立应用在 `build/pixelmaster-qt-release-feature-topology-v39/`，多人隔离与实际验证见 `docs/plans/beauty-feature-topology.md`。v40补齐未匹配身体姿态的人脸语义空槽，缺少身体模型时仍可精修人脸，并明确显示四槽外人物仅支持塑形；独立应用在 `build/pixelmaster-qt-release-face-slot-v40/`，详见 `docs/plans/face-slot-fallback.md`。v41进一步完成分块导出的全画布准备缓存、旧局部蒙版兼容修复和无原生half算术的OpenCL输入；三后端实际worker像素、Qt真实4096 RAW位置/归零与完整4688×7028缓存JPEG均通过。新Linux应用在 `build/pixelmaster-qt-release-export-platform-v41-final/`，性能与范围见 `docs/plans/export-portraiture-cache.md`，OpenCL首次编译的有界预算见 `docs/plans/opencl-half-compatibility.md`，Debian目标安装记录见 `docs/plans/debian-target-qualification.md`。v42的五模块CUDA加载和SSE4.1 CPU基线通过功能验收，但完整RAW持续性能后测失败，因此三后端v42包保留为功能候选。v43将离线编译匹配原Halide默认64寄存器，完整RAW持续导出恢复原水平，正式worker、两卡像素、三后端Qt/RAW和新包全部通过；当前Linux三后端包在 `build/pixelmaster-qt-release-cold-cpu-v43-final/`，Debian13原生CPU安装包在 `build/debian-native/v43-trixie-final/release/`，需配套同目录官方LibRaw0.22.2依赖包。测量、SHA和范围见 `docs/plans/v43-release.md`。冷加载及初始化成本见 `docs/plans/cuda-native-loading.md`；真实48小时任务仍在运行，未标为长期稳定通过。Qt界面移植不代表全部美颜算法已经移植；新恢复原配置已纠正此前中性灰与水润CPU核心的归属，算法完成状态见 `docs/plans/pixcake-full-beauty-port.md`。
 
 ## 引擎工具（src-tauri/engine）
 
@@ -84,7 +88,7 @@ cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin hali
 
 `libraw`、`clang`（bindgen）、Vulkan/wayland 开发包（gpui）、`xvfb`（无显示器冒烟）。Qt 入口额外需要
 Qt6 Core/Gui/Widgets/Concurrent/Svg、cmake、ninja；原生 QtTest 验收通过 `PM_BUILD_QT_TESTS=ON` 按需启用。CUDA backend 需要 NVIDIA driver；
-OpenCL backend 需要厂商 ICD；CPU fallback 不需要 GPU runtime。
+OpenCL backend需要厂商ICD；CPU fallback不需要GPU runtime，AOT明确使用 `x86-64-linux-sse41`。CUDA原生加载桥需要系统 `libz.so.1`；Debian包通过真实依赖扫描记录运行库。物理旧CPU、全部AI模型和旧GPU驱动仍须单独认证，SSE4.1模拟结果不外推。
 
 Arch Linux 的完整已验证依赖、工具版本、模型恢复和新机器验证步骤见 `docs/09-换机交接与后续开发指南.md`。
 

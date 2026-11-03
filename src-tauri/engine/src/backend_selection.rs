@@ -51,7 +51,7 @@ impl HalideBackend {
         match self {
             Self::Cuda => "host-cuda-cuda_capability_86",
             Self::Opencl => "host-opencl",
-            Self::Cpu => "host",
+            Self::Cpu => "x86-64-linux-sse41",
         }
     }
 }
@@ -641,6 +641,24 @@ mod tests {
         );
         let resolved = resolve_from_roots(std::slice::from_ref(&root)).unwrap();
         assert_eq!(resolved.backend, HalideBackend::Cpu);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cpu_probe_requires_the_explicit_sse41_baseline() {
+        let root = temp_root();
+        let path = root.join(HalideBackend::Cpu.worker_name());
+        let portable = successful_probe(HalideBackend::Cpu);
+        write_executable(&path, &portable);
+        let resolved = resolve_explicit_worker(&path, Some(HalideBackend::Cpu)).unwrap();
+        assert_eq!(resolved.identity.halide_target, "x86-64-linux-sse41");
+        for unsupported in ["host", "x86-64-linux-avx2-sse41"] {
+            write_executable(
+                &path,
+                &portable.replace("x86-64-linux-sse41", unsupported),
+            );
+            assert!(resolve_explicit_worker(&path, Some(HalideBackend::Cpu)).is_err());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 

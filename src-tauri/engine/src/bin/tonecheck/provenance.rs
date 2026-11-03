@@ -95,6 +95,10 @@ const TEETH_WHITEN_CONTRACT: &[u8] = include_bytes!("../../../../pm-halide-worke
 const TEETH_WHITEN_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/teeth-whiten.rgb");
 const TEETH_BRIGHT_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/teeth-bright.rgb");
 const CMAKE_SOURCE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/CMakeLists.txt");
+const CUDA_NATIVE_BRIDGE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/runtime/cuda_native.cpp");
+const CUDA_NATIVE_HEADER: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/runtime/cuda_native.h");
+const CUDA_NATIVE_CONTRACT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/tests/runtime_native_contract.cpp");
+const CUDA_NATIVE_BUILDER: &[u8] = include_bytes!("../../../../../scripts/build-halide-cuda-native.py");
 
 const BUILD_MANIFEST_NAME: &str = "aot-build-manifest.txt";
 const LINKED_ARCHIVE: &str = "libpm_halide_u1.a";
@@ -106,6 +110,9 @@ const PREVIEW_OBJECT: &str = "pm_u5_render_preview.o";
 const EXPORT_OBJECT: &str = "pm_u5_render_export.o";
 const PREVIEW_DEVICE_CODE: &str = "pm_u5_render_preview.device_code";
 const EXPORT_DEVICE_CODE: &str = "pm_u5_render_export.device_code";
+const CUDA_NATIVE_BRIDGE_OBJECT: &str = "cuda_native.cpp.o";
+const CUDA_NATIVE_OBJECT: &str = "cuda-native/cuda_native_images.o";
+const CUDA_NATIVE_REPORT: &str = "cuda-native/cuda-native-build.json";
 
 #[derive(Deserialize)]
 struct AotSourceManifest {
@@ -129,6 +136,9 @@ pub struct AotExpectedArtifacts {
     tone_color_export_object_sha256: String,
     tone_color_preview_device_code_sha256: String,
     tone_color_export_device_code_sha256: String,
+    cuda_native_bridge_object_sha256: String,
+    cuda_native_object_sha256: String,
+    cuda_native_report_sha256: String,
     linked_archive_sha256: String,
 }
 
@@ -228,6 +238,9 @@ struct AotReportArtifacts {
     tone_color_export_object_sha256: String,
     tone_color_preview_device_code_sha256: String,
     tone_color_export_device_code_sha256: String,
+    cuda_native_bridge_object_sha256: String,
+    cuda_native_object_sha256: String,
+    cuda_native_report_sha256: String,
     linked_archive_sha256: String,
 }
 
@@ -459,7 +472,7 @@ impl HalideProvenance {
             .maximum_total_p95_budget_ms
             .map(|budget| measurement.measured_total_p95_ms <= budget);
         Ok(HalidePerformanceReport {
-            schema_version: 6,
+            schema_version: 7,
             harness: HarnessReport {
                 measured_process_executable_sha256: self.harness.verify_current_process()?,
             },
@@ -516,6 +529,9 @@ impl HalideProvenance {
                         .expected_artifacts
                         .tone_color_export_device_code_sha256
                         .clone(),
+                    cuda_native_bridge_object_sha256: self.source.expected_artifacts.cuda_native_bridge_object_sha256.clone(),
+                    cuda_native_object_sha256: self.source.expected_artifacts.cuda_native_object_sha256.clone(),
+                    cuda_native_report_sha256: self.source.expected_artifacts.cuda_native_report_sha256.clone(),
                     linked_archive_sha256: self.linked_archive_sha256.clone(),
                 },
             },
@@ -740,6 +756,10 @@ fn embedded_source_hashes() -> AotSourceHashes {
         ),
         ("resource_budget_sha256", RESOURCE_BUDGET_SOURCE),
         ("cmake_sha256", CMAKE_SOURCE),
+        ("cuda_native_bridge_sha256", CUDA_NATIVE_BRIDGE),
+        ("cuda_native_header_sha256", CUDA_NATIVE_HEADER),
+        ("cuda_native_contract_sha256", CUDA_NATIVE_CONTRACT),
+        ("cuda_native_builder_sha256", CUDA_NATIVE_BUILDER),
     ]
     .into_iter()
     .map(|(key, bytes)| (key.to_owned(), sha256_bytes(bytes)))
@@ -775,6 +795,14 @@ fn validate_build_identity(
     require_build_value(build, "ptx_target", &source.ptx_target)?;
     require_build_value(build, "schedule_revision", &source.schedule_revision)?;
     for (key, expected) in &source.sources {
+        require_build_value(build, key, expected)?;
+    }
+    require_build_value(build, "cuda_native_enabled", "true")?;
+    for (key, expected) in [
+        ("cuda_native_bridge_object_sha256", &source.expected_artifacts.cuda_native_bridge_object_sha256),
+        ("cuda_native_object_sha256", &source.expected_artifacts.cuda_native_object_sha256),
+        ("cuda_native_report_sha256", &source.expected_artifacts.cuda_native_report_sha256),
+    ] {
         require_build_value(build, key, expected)?;
     }
     require_build_value(build, "upstream_source_tree_verified", "true")?;
@@ -920,6 +948,9 @@ fn validate_artifact_bytes(
                 .tone_color_export_device_code_sha256
                 .as_str(),
         ),
+        (CUDA_NATIVE_BRIDGE_OBJECT, "cuda_native_bridge_object_sha256", source.expected_artifacts.cuda_native_bridge_object_sha256.as_str()),
+        (CUDA_NATIVE_OBJECT, "cuda_native_object_sha256", source.expected_artifacts.cuda_native_object_sha256.as_str()),
+        (CUDA_NATIVE_REPORT, "cuda_native_report_sha256", source.expected_artifacts.cuda_native_report_sha256.as_str()),
     ] {
         let actual = sha256_file(&cmake.join(artifact))?;
         require_build_value(build, build_key, &actual)?;
@@ -972,6 +1003,10 @@ mod tests {
             ("u5_preview_shared_memory_bytes", "5184".to_owned()),
             ("u5_export_shared_memory_bytes", "5440".to_owned()),
             ("u5_max_shared_memory_bytes", "5440".to_owned()),
+            ("cuda_native_enabled", "true".to_owned()),
+            ("cuda_native_bridge_object_sha256", source.expected_artifacts.cuda_native_bridge_object_sha256.clone()),
+            ("cuda_native_object_sha256", source.expected_artifacts.cuda_native_object_sha256.clone()),
+            ("cuda_native_report_sha256", source.expected_artifacts.cuda_native_report_sha256.clone()),
             (
                 "detail_guide_object_sha256",
                 source.expected_artifacts.detail_guide_object_sha256.clone(),
@@ -1079,10 +1114,10 @@ mod tests {
             )
             .unwrap();
         let value = serde_json::to_value(report).unwrap();
-        assert_eq!(value["schema_version"], 6);
+        assert_eq!(value["schema_version"], 7);
         assert_eq!(value.as_object().unwrap().len(), 6);
         assert_eq!(value["harness"].as_object().unwrap().len(), 1);
-        assert_eq!(value["aot"]["artifacts"].as_object().unwrap().len(), 9);
+        assert_eq!(value["aot"]["artifacts"].as_object().unwrap().len(), 12);
         assert_eq!(
             value["harness"]["measured_process_executable_sha256"],
             sha256_file(Path::new("/proc/self/exe")).unwrap()
@@ -1308,7 +1343,7 @@ mod tests {
     #[test]
     fn checked_in_source_manifest_matches_every_embedded_source() {
         let source = current_source_identity().unwrap();
-        assert_eq!(source.sources.len(), 47);
+        assert_eq!(source.sources.len(), 51);
 
         let mut substituted = source.sources.clone();
         substituted.insert("tone_color_sha256".to_owned(), "0".repeat(64));
@@ -1468,7 +1503,7 @@ mod tests {
         let cmake = root.join("cmake");
         fs::create_dir_all(&cmake).unwrap();
 
-        let fixtures: [(&str, &str, &[u8]); 9] = [
+        let fixtures: [(&str, &str, &[u8]); 12] = [
             (
                 DETAIL_GUIDE_OBJECT,
                 "detail_guide_object_sha256",
@@ -1514,8 +1549,12 @@ mod tests {
                 "linked_archive_sha256",
                 b"current-linked-archive",
             ),
+            (CUDA_NATIVE_BRIDGE_OBJECT, "cuda_native_bridge_object_sha256", b"native-bridge"),
+            (CUDA_NATIVE_OBJECT, "cuda_native_object_sha256", b"native-images"),
+            (CUDA_NATIVE_REPORT, "cuda_native_report_sha256", b"native-report"),
         ];
         for (name, _, bytes) in fixtures {
+            fs::create_dir_all(cmake.join(name).parent().unwrap()).unwrap();
             fs::write(cmake.join(name), bytes).unwrap();
         }
 
@@ -1530,6 +1569,9 @@ mod tests {
             tone_color_preview_device_code_sha256: sha256_bytes(fixtures[6].2),
             tone_color_export_device_code_sha256: sha256_bytes(fixtures[7].2),
             linked_archive_sha256: sha256_bytes(fixtures[8].2),
+            cuda_native_bridge_object_sha256: sha256_bytes(fixtures[9].2),
+            cuda_native_object_sha256: sha256_bytes(fixtures[10].2),
+            cuda_native_report_sha256: sha256_bytes(fixtures[11].2),
         };
         let mut build = BTreeMap::new();
         for (_, key, bytes) in fixtures {

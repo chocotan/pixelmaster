@@ -235,6 +235,14 @@ verify_source "src-tauri/pm-halide-worker/halide/tests/generator_contract.cpp" g
 verify_source "src-tauri/pm-halide-worker/halide/tests/lightcraft_color_contract.cpp" lightcraft_color_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/resource-budget.toml" resource_budget_sha256
 verify_source "src-tauri/pm-halide-worker/halide/CMakeLists.txt" cmake_sha256
+verify_source "src-tauri/pm-halide-worker/halide/runtime/cuda_native.cpp" cuda_native_bridge_sha256
+verify_source "src-tauri/pm-halide-worker/halide/runtime/cuda_native.h" cuda_native_header_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/runtime_native_contract.cpp" cuda_native_contract_sha256
+verify_source "scripts/build-halide-cuda-native.py" cuda_native_builder_sha256
+# Portable input validation explicitly skips CUDA tools; portable outputs never link native code.
+if [[ "${PM_HALIDE_INPUT_BACKEND:-cuda}" == cuda ]]; then
+  python3 "$repo_root/scripts/build-halide-cuda-native.py" --verify-tools-only
+fi
 
 command -v python3 >/dev/null 2>&1 || {
   echo "Halide upstream provenance validation requires python3" >&2
@@ -637,7 +645,40 @@ if ! diff -u \
   exit 4
 fi
 linked_archive_sha256="$(sha256sum "$bundle" | awk '{print $1}')"
+# Verify the unchanged original AOT set before adding the two new source-built members.
+verify_hash "$bundle" "$(manifest_value original_archive_sha256)"
+original_linked_archive_sha256="$linked_archive_sha256"
+python3 "$repo_root/scripts/build-halide-cuda-native.py" --verify-only \
+  --ptx "$build_dir/pm_u5_render_pixcake_preview.device_code" \
+  --ptx "$build_dir/pm_u5_prepare_portraiture.device_code" \
+  --ptx "$build_dir/pm_u5_render_prepared_export.device_code" \
+  --ptx "$build_dir/pm_u5_render_prepared_hdr.device_code" \
+  --ptx "$build_dir/pm_u5_render_pixcake_export.device_code" \
+  --output "$build_dir/cuda-native"
+[[ -f "$build_dir/libpm_cuda_native.a" ]] || { echo 'missing native bridge archive' >&2; exit 4; }
+native_members=(cuda_native.cpp.o cuda_native_images.o)
+diff -u <(printf '%s\n' "${native_members[@]}" | sort) \
+  <(ar t "$build_dir/libpm_cuda_native.a" | sort)
+ar p "$build_dir/libpm_cuda_native.a" cuda_native.cpp.o >"$build_dir/cuda_native.cpp.o"
+# Keep all object size gates, including the new source bridge and merged image object.
+for artifact in "$build_dir/cuda_native.cpp.o" "$build_dir/cuda-native/cuda_native_images.o"; do
+  (( $(wc -c <"$artifact") <= max_object )) || { echo 'native object exceeds existing budget' >&2; exit 4; }
+done
+ar qD "$bundle" "$build_dir/cuda_native.cpp.o" "$build_dir/cuda-native/cuda_native_images.o"
+ranlib -D "$bundle"
+expected_bundle_members+=("${native_members[@]}")
+diff -u <(printf '%s\n' "${expected_bundle_members[@]}" | sort) <(ar t "$bundle" | sort)
+archive_members="$(ar t "$bundle" | paste -sd, -)"
+archive_member_count="${#expected_bundle_members[@]}"
+linked_archive_sha256="$(sha256sum "$bundle" | awk '{print $1}')"
+# Final authority is issued from the measured new archive, independently of its immutable base.
 verify_hash "$bundle" "$(manifest_value linked_archive_sha256)"
+cuda_native_bridge_object_sha256="$(sha256sum "$build_dir/cuda_native.cpp.o" | awk '{print $1}')"
+cuda_native_object_sha256="$(sha256sum "$build_dir/cuda-native/cuda_native_images.o" | awk '{print $1}')"
+cuda_native_report_sha256="$(sha256sum "$build_dir/cuda-native/cuda-native-build.json" | awk '{print $1}')"
+verify_hash "$build_dir/cuda_native.cpp.o" "$(manifest_value cuda_native_bridge_object_sha256)"
+verify_hash "$build_dir/cuda-native/cuda_native_images.o" "$(manifest_value cuda_native_object_sha256)"
+verify_hash "$build_dir/cuda-native/cuda-native-build.json" "$(manifest_value cuda_native_report_sha256)"
 
 ptx_bytes="$(wc -c <"$build_dir/pm_u1_candidate.device_code")"
 object_bytes="$(wc -c <"$build_dir/pm_u1_candidate.o")"
@@ -938,6 +979,9 @@ u5_hdr_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_hdr.device_code" 
 u5_pixcake_preview_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_pixcake_preview.device_code" | awk '{print $1}')
 u5_pixcake_export_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_pixcake_export.device_code" | awk '{print $1}')
 u5_pixcake_hdr_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_pixcake_hdr.device_code" | awk '{print $1}')
+prepare_portraiture_device_code_sha256=$(sha256sum "$build_dir/pm_u5_prepare_portraiture.device_code" | awk '{print $1}')
+prepared_export_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_prepared_export.device_code" | awk '{print $1}')
+prepared_hdr_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_prepared_hdr.device_code" | awk '{print $1}')
 expected_candidate="$(manifest_value candidate_object_sha256)"
 expected_runtime="$(manifest_value runtime_object_sha256)"
 expected_device="$(manifest_value device_code_sha256)"
@@ -978,6 +1022,22 @@ cp "$halide_root/share/doc/Halide/LICENSE.txt" "$out_dir/Halide-LICENSE.txt"
 cat >"$out_dir/aot-build-manifest.txt" <<EOF
 schema_version=7
 backend=cuda
+cuda_native_enabled=true
+cuda_native_architectures=$(manifest_value architectures)
+cuda_native_maxntid=$(manifest_value maxntid)
+cuda_native_ptxas_sha256=$(manifest_value ptxas_sha256)
+cuda_native_fatbinary_sha256=$(manifest_value fatbinary_sha256)
+cuda_native_bridge_sha256=$(manifest_value cuda_native_bridge_sha256)
+cuda_native_header_sha256=$(manifest_value cuda_native_header_sha256)
+cuda_native_contract_sha256=$(manifest_value cuda_native_contract_sha256)
+cuda_native_builder_sha256=$(manifest_value cuda_native_builder_sha256)
+cuda_native_bridge_object_sha256=$cuda_native_bridge_object_sha256
+cuda_native_object_sha256=$cuda_native_object_sha256
+cuda_native_report_sha256=$cuda_native_report_sha256
+original_linked_archive_sha256=$original_linked_archive_sha256
+archive_members=$archive_members
+archive_member_count=$archive_member_count
+cuda_native_runtime_dependency=libz.so.1
 halide_version=$(manifest_value halide_version)
 source_commit=$(manifest_value source_commit)
 archive_sha256=$(manifest_value archive_sha256)
@@ -1060,6 +1120,9 @@ u5_hdr_device_code_sha256=$u5_hdr_device_code_sha256
 u5_pixcake_preview_device_code_sha256=$u5_pixcake_preview_device_code_sha256
 u5_pixcake_export_device_code_sha256=$u5_pixcake_export_device_code_sha256
 u5_pixcake_hdr_device_code_sha256=$u5_pixcake_hdr_device_code_sha256
+prepare_portraiture_device_code_sha256=$prepare_portraiture_device_code_sha256
+prepared_export_device_code_sha256=$prepared_export_device_code_sha256
+prepared_hdr_device_code_sha256=$prepared_hdr_device_code_sha256
 linked_archive_sha256=$linked_archive_sha256
 max_generator_rss_bytes=$max_generator_rss
 max_generator_seconds=$max_generator_seconds

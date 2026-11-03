@@ -20,7 +20,7 @@ done
 [[ -n "$out_dir" ]] || { printf '%s\n' '--out is required' >&2; exit 2; }
 out_dir="$(pm_require_mutable_project_path PM_HALIDE_PORTABLE_OUTPUT "$out_dir")"
 case "$backend" in
-  cpu) target=host ;;
+  cpu) target=x86-64-linux-sse41 ;;
   opencl) target=host-opencl ;;
   *) printf 'portable backend must be cpu or opencl\n' >&2; exit 2 ;;
 esac
@@ -36,10 +36,16 @@ halide_root="$(realpath -e "$PM_HALIDE_ROOT")"
 input_verify_dir="$(mktemp -d "$PM_BUILD_TMP/halide-input-verify.XXXXXX")"
 cleanup_input_verify() { rm -rf "$input_verify_dir"; }
 trap cleanup_input_verify EXIT
-PM_HALIDE_ROOT="$halide_root" "$repo_root/scripts/build-halide-pipeline.sh" \
+PM_HALIDE_INPUT_BACKEND="$backend" PM_HALIDE_ROOT="$halide_root" "$repo_root/scripts/build-halide-pipeline.sh" \
   --out "$input_verify_dir" --verify-inputs-only
 cleanup_input_verify
 trap - EXIT
+python3 - "$authority" "$source_dir/aot-manifest.toml" <<'PY'
+import sys, tomllib
+portable, canonical = [tomllib.load(open(path, 'rb')) for path in sys.argv[1:]]
+for key in ('cuda_native_bridge_sha256', 'cuda_native_header_sha256', 'cuda_native_contract_sha256', 'cuda_native_builder_sha256'):
+    assert portable['sources'][key] == canonical['sources'][key], 'portable native source lock differs'
+PY
 
 rm -rf "$out_dir"
 install -d -m 700 "$out_dir"
@@ -133,7 +139,7 @@ for key in (
     "candidate_bridge_archive_sha256", "source_bridge_archive_sha256",
     "ai_bridge_archive_sha256", "candidate_device_code_sha256",
     "preview_device_code_sha256", "export_device_code_sha256",
-    "linked_archive_sha256",
+    "linked_archive_sha256", "cuda_native_enabled", "cuda_native_report_sha256",
 ):
     print(f"{key}={section[key]}")
 print(f"archive_members={data['archive']['members']}")
@@ -149,6 +155,8 @@ verify_value() {
   }
 }
 verify_value target_request "$target"
+verify_value cuda_native_enabled false
+verify_value cuda_native_report_sha256 none
 verify_value object_set_sha256 "$object_set_sha"
 verify_value runtime_object_sha256 "$runtime_sha"
 verify_value candidate_bridge_archive_sha256 "$candidate_bridge_sha"
@@ -165,6 +173,11 @@ cp "$halide_root/share/doc/Halide/LICENSE.txt" "$out_dir/Halide-LICENSE.txt"
 {
   printf 'schema_version=1\n'
   printf 'backend=%s\n' "$backend"
+  printf 'cuda_native_enabled=false\ncuda_native_report_sha256=none\ncuda_native_runtime_dependency=none\n'
+  for key in cuda_native_bridge_sha256 cuda_native_header_sha256 cuda_native_contract_sha256 cuda_native_builder_sha256; do
+    value="$(awk -F' = ' -v key="$key" '$1 == key {gsub(/^"|"$/, "", $2); print $2; exit}' "$source_dir/aot-manifest.toml")"
+    printf '%s=%s\n' "$key" "$value"
+  done
   printf 'target_request=%s\n' "$target"
   printf 'halide_version=21.0.0\n'
   printf 'portable_authority_sha256=%s\n' "$authority_sha"

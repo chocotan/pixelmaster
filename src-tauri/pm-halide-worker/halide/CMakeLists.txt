@@ -12,7 +12,7 @@ if(PM_HALIDE_BACKEND STREQUAL "cuda")
 elseif(PM_HALIDE_BACKEND STREQUAL "opencl")
   set(_pm_default_target "host-opencl")
 elseif(PM_HALIDE_BACKEND STREQUAL "cpu")
-  set(_pm_default_target "host")
+  set(_pm_default_target "x86-64-linux-sse41")
 else()
   message(FATAL_ERROR "Unsupported PixelMaster Halide backend: ${PM_HALIDE_BACKEND}")
 endif()
@@ -209,6 +209,39 @@ add_halide_library(pm_u5_render_prepared_hdr
   HEADER PM_U5_PREPARED_HDR_HEADER C_SOURCE PM_U5_PREPARED_HDR_C_SOURCE
   DEVICE_CODE PM_U5_PREPARED_HDR_DEVICE_CODE)
 
+if(PM_HALIDE_BACKEND STREQUAL "cuda")
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  find_package(ZLIB REQUIRED)
+  set(PM_CUDA_BIN "/opt/cuda/bin" CACHE PATH "Pinned official CUDA tools")
+  set(_pm_native_script "${CMAKE_CURRENT_SOURCE_DIR}/../../../scripts/build-halide-cuda-native.py")
+  set(_pm_native_dir "${CMAKE_CURRENT_BINARY_DIR}/cuda-native")
+  set(_pm_native_object "${_pm_native_dir}/cuda_native_images.o")
+  # shortcut: legacy HDR retains PTX within 8 MiB; extend native coverage after verified compression savings.
+  add_custom_command(OUTPUT "${_pm_native_object}" "${_pm_native_dir}/cuda-native-build.json"
+    COMMAND "${Python3_EXECUTABLE}" "${_pm_native_script}"
+      --ptx "${PM_U5_PIXCAKE_PREVIEW_DEVICE_CODE}"
+      --ptx "${PM_U5_PREPARE_PORTRAITURE_DEVICE_CODE}"
+      --ptx "${PM_U5_PREPARED_EXPORT_DEVICE_CODE}"
+      --ptx "${PM_U5_PREPARED_HDR_DEVICE_CODE}"
+      --ptx "${PM_U5_PIXCAKE_EXPORT_DEVICE_CODE}"
+      --maxntid 16,16,1 --cuda-bin "${PM_CUDA_BIN}" --cxx "${CMAKE_CXX_COMPILER}"
+      --output "${_pm_native_dir}"
+    DEPENDS ${PM_U5_PIXCAKE_PREVIEW_DEVICE_CODE} ${PM_U5_PREPARE_PORTRAITURE_DEVICE_CODE}
+      ${PM_U5_PREPARED_EXPORT_DEVICE_CODE} ${PM_U5_PREPARED_HDR_DEVICE_CODE}
+      ${PM_U5_PIXCAKE_EXPORT_DEVICE_CODE}
+      "${_pm_native_script}" runtime/cuda_native.h resource-budget.toml aot-manifest.toml
+      "${PM_CUDA_BIN}/ptxas" "${PM_CUDA_BIN}/fatbinary"
+    VERBATIM)
+  set_source_files_properties("${_pm_native_object}" PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+  add_library(pm_cuda_native STATIC runtime/cuda_native.cpp "${_pm_native_object}")
+  target_link_libraries(pm_cuda_native PUBLIC ZLIB::ZLIB PRIVATE Halide::Runtime)
+  # Halide imports are weak, so wrapping alone does not pull these archive members.
+  target_link_options(pm_cuda_native INTERFACE
+    "LINKER:--wrap=halide_cuda_initialize_kernels" "LINKER:--wrap=halide_set_error_handler"
+    "LINKER:--undefined=__wrap_halide_cuda_initialize_kernels"
+    "LINKER:--undefined=__wrap_halide_set_error_handler")
+endif()
+
 target_link_libraries(pm_candidate_bridge PRIVATE pm_u1_candidate)
 target_compile_options(pm_candidate_bridge PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -226,6 +259,10 @@ target_link_libraries(pm_source_bridge PRIVATE
   pm_u5_render_pixcake_preview pm_u5_render_pixcake_export pm_u5_render_pixcake_hdr
   pm_u5_prepare_portraiture pm_u5_render_prepared_export pm_u5_render_prepared_hdr)
 target_compile_options(pm_source_bridge PRIVATE -Wall -Wextra -Wpedantic)
+if(PM_HALIDE_BACKEND STREQUAL "cuda")
+  target_link_libraries(pm_source_bridge PUBLIC pm_cuda_native)
+  target_link_libraries(pm_candidate_bridge PUBLIC pm_cuda_native)
+endif()
 
 add_library(pm_ai_bridge STATIC runtime/ai_bridge.cpp)
 target_link_libraries(pm_ai_bridge PRIVATE
@@ -247,6 +284,14 @@ target_link_libraries(pm_u3_generator_contract PRIVATE
 target_compile_options(pm_u3_generator_contract PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
+if(PM_HALIDE_BACKEND STREQUAL "cuda")
+  add_executable(pm_runtime_native_contract tests/runtime_native_contract.cpp runtime/cuda_native.cpp)
+  target_include_directories(pm_runtime_native_contract PRIVATE runtime)
+  target_compile_options(pm_runtime_native_contract PRIVATE -UNDEBUG)
+  target_link_libraries(pm_runtime_native_contract PRIVATE Halide::Runtime ZLIB::ZLIB)
+  add_test(NAME pm_runtime_native_contract COMMAND pm_runtime_native_contract)
+  add_dependencies(pm_u3_generator_contract pm_runtime_native_contract)
+endif()
 add_executable(pm_prepared_portraiture_contract tests/prepared_portraiture_contract.cpp)
 target_link_libraries(pm_prepared_portraiture_contract PRIVATE Halide::Runtime pm_source_bridge)
 target_include_directories(pm_prepared_portraiture_contract PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

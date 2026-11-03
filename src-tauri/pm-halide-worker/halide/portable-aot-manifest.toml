@@ -1,19 +1,29 @@
 schema_version = 1
 halide_version = "21.0.0"
 
+[sources]
+cuda_native_bridge_sha256 = "6b8a7ea4d684d49b9562c2c454db0f3f756ff714f143e38b4b90d2031e4e622c"
+cuda_native_header_sha256 = "5924f7ccd8228d315c7302dae21a69f0dda99ccc3ee938791ad95116b0ac5b9d"
+cuda_native_contract_sha256 = "bfefdf3b749badc1947ea25cbbf18c25618c0d733b9f7d571e29da1e695301e1"
+cuda_native_builder_sha256 = "4506539a00c2c21d1c2f5d467c924051e32ec7f0d92efcdfeb90702ecddef746"
+
 [cpu]
-target_request = "host"
-object_set_sha256 = "b8035b1d6de4e5b71f83a126754401f7e6d75a5fb064df58bdcd2cc13aa13047"
-runtime_object_sha256 = "9ddbab7ea7063926581da23b5b3863ae7601b513d2bd7bf3d52b8c1487fc1bad"
+cuda_native_enabled = "false"
+cuda_native_report_sha256 = "none"
+target_request = "x86-64-linux-sse41"
+object_set_sha256 = "e08950acff010fb53fb6d3007df9adef1aab82ea77596b30264411cc2e89aa8c"
+runtime_object_sha256 = "306c8dafce9b01cdd3a22e3c09e421f8ff375bfa69ddff6b03d1b75a399ad67a"
 candidate_bridge_archive_sha256 = "450e90b030262720dc871c376b67f05a2695066f99c180c5a3879f7f3a2bcfd6"
 source_bridge_archive_sha256 = "c3b69b378898875a4268deb7a692a240a1a8fc480501e9d806e82a4b2a8481ae"
 ai_bridge_archive_sha256 = "32afc6c2fe569b39bf66b1f08c5553df00571c169e0e9c7d7d61f6cac5378c2f"
 candidate_device_code_sha256 = "none"
 preview_device_code_sha256 = "none"
 export_device_code_sha256 = "none"
-linked_archive_sha256 = "0514777b7ffc391d1a04d6a8c6cfb9591d9fba83fee89fc5d4a48c6307aac5e5"
+linked_archive_sha256 = "26278e48c273d23387dc0a2c5258c61c16609bb5fc3b79abff385c217b9403be"
 
 [opencl]
+cuda_native_enabled = "false"
+cuda_native_report_sha256 = "none"
 target_request = "host-opencl"
 object_set_sha256 = "27515acb1f9325806ee251c7a1ff43d550d2fb2b83d264a2a4c923af0a4703b7"
 runtime_object_sha256 = "182bfc6e172ccd4a905128b5bda5fe6c160acd5648529cfad32659640b245c38"

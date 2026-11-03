@@ -40,6 +40,16 @@ Debian13.7先完成历史源码阶段的release目标安装及8项AOT复用拒�
 
 冷启动已用隔离空驱动缓存实测；现有常驻worker没有每帧重复JIT。离线CUDA fatbin实验能减冷编译，但全部模块方案热export退化、旧驱动/容器兼容仍缺，未发布该候选，不用预热或热缓存冒充冷启动加速。
 
+## v42/v43：冷启动、CPU基线与真实长跑
+
+v41发布文件保持冻结。CUDA最终候选为预览、全图prepare、prepared SDR/HDR和旧SDR导出五模块嵌入sm86/89/120代码，完整保留原PTX；真实损坏容器、不兼容、未知输入及错误后state恢复、同步线程和后续handler更换均有实际测试。4080的1023×769 SourceCache冷首预览/prepare加首SDR/HDR tile分别4728/5731/4386ms→16.25/19.20/11.64ms；持续热调用约2.6–3.05ms，热缓存新进程首次初始化增加约5–10ms。54,942,060B完整caller回读一致，单tile旧HDR仍原PTX约5.66秒冷编译。新增payload7,856,394B、对象7,859,248B、总归档57成员，原8MiB/16MiB预算不放宽。实际Rust候选probe发现弱引用导致wrap对象未被静态提取而SIGSEGV，已在CMake/Rust添加两个强制提取参数和实际二进制probe回归；修复后CMake强符号和14项合同通过，正式release probe、新增二进制回归、CUDA9实际像素、两卡最终五模块功能和三后端Qt/RAW均已通过。主51项来源、工具SHA、对象/报告、sealed归档、完整资源及正式worker门禁均已通过，Linux解包和Debian13CPU实际安装也通过。完整RAW持续测量随后复现SDR+22.95%、HDR+15.26%退化，v42三后端包标为功能候选而不签发性能收尾。原Halide驱动JIT限制64寄存器，offline prepared内核却实测182/185，64限制候选正在验证性能和完整实际字节。见 `cuda-native-loading.md`。
+
+v43随后匹配原SDK的64寄存器默认上限，并在原 `HL_CUDA_JIT_MAX_REGISTERS` 覆盖存在时走原PTX。prepare/SDR/HDR共122个内核寄存器逐个等于原JIT；完整RAW持续导出每格式/版本21轮、三个进程配对，SDR122.757→123.094ms（+0.274%）、HDR188.663→188.972ms（+0.163%），全回读SHA一致。新负载7,781,442B/对象7,784,336B低于原预算，实际canonical12分10秒、2.9GiB/0swap、14/14通过，三release worker probe、CPU/OpenCL各8和CUDA9套实际像素、三后端各6Qt流程、RAW11支持区/精确归零/完整4688×7028导出均通过。五模块两张NVIDIA真实禁JIT正负控、实际拒绝恢复、SDK32原路径和5090完整新旧RGBA/HDR也通过；Linux新包最后解包与Debian13安装资格分别留证，完整记录见 `v43-release.md`。这些共享机器测量不作普遍或p95性能承诺。
+
+CPU候选改为显式 `x86-64-linux-sse41`。宿主及QEMU Penryn/Nehalem已执行SourceBuild全half、普通generator、custom mask和完整prepared Portraiture，两个仿真profile各176份输出与新SSE4.1宿主结果逐byte一致。与旧host编译的SDR最大通道差1byte，HDR最大绝对差7.7486e-7；小图同宿主合同耗时增加约33%–37%，不冒充物理旧CPU性能。无AVX的QEMU Penryn上，现有ORT1.29已实际完成公开SCRFD、106 landmark、YOLOv8n pose和ResNet18 face parsing的Session/Run及全部有限值回读；输出浮点最大差依次1.907e-6、1.192e-7、8.240e-4、2.861e-6，不宣称逐位一致。默认Sapiens2/SegNeXt22、其余模型和物理旧CPU仍未认证；新SSE4.1 worker的Debian13 Qt/RAW安装、AOT32接受/31拒绝及已安装worker Penryn probe/sourceRPC通过。见 `cpu-baseline-qualification.md`。
+
+真实48小时持久worker任务已启动：`b3355c855581c43d284d3e57f028fd615`，5090，冻结v41 worker及AOT身份，报告在 `build/evidence/soak-v41/elapsed48h-v41-01/`。测试器先通过16状态/四次暖机空闲恢复及3轮短自查，真实激活warp/repair、记录每PID显存/RSS/FD、有界参考、逐位回读并校验worker内嵌清单和自身二进制。v42任务 `bd07e8258b8a74f3baf28ec226f2d2a10` 对应功能候选，最终v43另开 `b56bf131db2e14be785b2f1305a1898c9`，分别在 `elapsed48h-v42-01/` 与 `elapsed48h-v43-01/`。三项目前只记录running；未连续elapsed172800秒不签发PASS，版本间不累计时间。工具会话关闭/重载会终止后台任务。见 `long-session-soak.md`。
+
 ## 后续已完成的原肤色算法核心
 
 v34已将肤色美白替换为原`whiten.png`色表及`SKIN_WHITEN` shader分支，v35将皮肤红润替换为原`ruddy_new.png`与`SKIN_RUDDY`，在同一sRGB域按原顺序美白→红润。CPU/CUDA独立GL标量参考、HDR、原保护图、零强度、预览/导出/分块及真实RAW均已验证。v35 canonical8/8、各5项原肤色和9项现有人像、各3项源图合同、23项tonecheck通过，来源集合精确39项。两项为零仍与旧版逐字节一致，非零美白兼容性最大1byte量化差明确记录；原runtime可选SKIN_GREY和整产品输入等价仍不冒充已认证。
@@ -72,8 +82,9 @@ v40补齐该空槽遗漏：保留身体关联后将未关联人脸填入空语�
 | 原亮眼生产替换 | 已恢复核已入库；仍需经过认证的原grid/ROI、extra资源内容/方向、完整宿主参数与采样契约 |
 | 正确水润/原中性灰/HFLF及原分割输入 | 原194点/姿态/保护图及分割数值等价未完成，相关恢复按上述自动审查拒绝保持停止 |
 | 其余美颜族 | 原皮肤子项、轮廓/眼鼻嘴网格、眉发、身体和妆容的完整算法/参数/素材输入与逐项golden仍缺；历史40/358是记录覆盖统计 |
-| 性能收尾 | 分块重复金字塔已实现并通过native/三后端实际worker、Qt RAW及最终Linux/Debian包验收。冷编译仍无已发布优化，原核心14.4ms不代表端到端 |
-| 目标平台认证 | 本机NVIDIA OpenCL完整worker/Qt冷目录RAW及最终Debian13CPU目标安装已实际通过；AMD、旧驱动和旧x86 ISA仍未认证，不外推 |
+| 性能收尾 | 分块重复金字塔已实现并通过native/三后端实际worker、Qt RAW及最终Linux/Debian包验收。v42持续吞吐失败已保留；v43默认64寄存器修复后完整RAW持续中位数与原版约差0.27%/0.16%，实际像素/两卡/worker/Qt/RAW资格通过，包按实测验收；原核心14.4ms不代表端到端 |
+| 目标平台认证 | 本机NVIDIA OpenCL及最终Debian13CPU安装通过。新SSE4.1 AOT在无AVX的两个QEMU profile执行通过，正式worker/安装与四公开模型子集验收通过；AMD、物理旧CPU和旧驱动仍未认证，不外推 |
+| 长期稳定 | v41/v42/v43三项真实48h连续运行中，分别有每PID资源/完整回读及来源检查；结束前不标PASS，后续版本另开，不累计旧版本时间 |
 | 原产品动态等价 | 仍需对应Windows原产品环境与确定输入/参数的framebuffer；Linux独立GL不代替整产品输出 |
 
 详细算法状态见 `pixcake-full-beauty-port.md`、模型记录见 `pixcake-model-recovery.md`。尚未完成原版所有美颜族、正确水润/中性灰生产替换、原194点保护输入、原程序动态逐像素对照；OpenCL本机NVIDIA真机已按上述范围验证，不据此外推未测试厂商/旧驱动或完整原产品等价。

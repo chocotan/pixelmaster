@@ -23,6 +23,10 @@ fn main() {
     for path in [
         "scripts/build-halide-pipeline.sh",
         "scripts/build-halide-portable.sh",
+        "scripts/build-halide-cuda-native.py",
+        "src-tauri/pm-halide-worker/halide/runtime/cuda_native.cpp",
+        "src-tauri/pm-halide-worker/halide/runtime/cuda_native.h",
+        "src-tauri/pm-halide-worker/halide/tests/runtime_native_contract.cpp",
         "scripts/verify-halide-generator-budget.sh",
         "scripts/verify-halide-upstream-sources.py",
         "src-tauri/pm-halide-worker/halide/CMakeLists.txt",
@@ -112,7 +116,7 @@ fn main() {
     }
 
     let (backend, target) = if cpu {
-        ("cpu", "host")
+        ("cpu", "x86-64-linux-sse41")
     } else if opencl {
         ("opencl", "host-opencl")
     } else {
@@ -249,9 +253,21 @@ fn main() {
         );
     }
 
+    let native_members = verify_native_inputs(repo_root, backend, manifest_text, &native_dir, &archive_path);
     let sealed_archive = seal_archive_for_link(&archive_bytes, &out_dir);
     require_archive_member(&sealed_archive.path, PREVIEW_OBJECT, &preview_object_bytes);
     require_archive_member(&sealed_archive.path, EXPORT_OBJECT, &export_object_bytes);
+    for (member, bytes) in &native_members {
+        require_archive_member(&sealed_archive.path, member, bytes);
+    }
+    if backend == "cuda" {
+        println!("cargo:rustc-link-arg=-Wl,--wrap=halide_cuda_initialize_kernels");
+        println!("cargo:rustc-link-arg=-Wl,--wrap=halide_set_error_handler");
+        // Weak Halide imports do not extract wrapper objects from the sealed archive.
+        println!("cargo:rustc-link-arg=-Wl,--undefined=__wrap_halide_cuda_initialize_kernels");
+        println!("cargo:rustc-link-arg=-Wl,--undefined=__wrap_halide_set_error_handler");
+        println!("cargo:rustc-link-lib=dylib=z");
+    }
     println!("cargo:rustc-link-arg={}", sealed_archive.path.display());
     println!("cargo:rustc-link-lib=dylib=stdc++");
     println!("cargo:rustc-link-lib=dylib=dl");
@@ -273,6 +289,110 @@ fn main() {
     println!("cargo:rustc-env=PM_HALIDE_U5_EXPORT_DEVICE_CODE_SHA256={export_device_code_sha256}");
     println!("cargo:rustc-env=PM_HALIDE_LINKED_ARCHIVE_SHA256={linked_archive_sha256}");
     drop(sealed_archive);
+}
+
+fn verify_native_inputs(
+    repo_root: &Path,
+    backend: &str,
+    manifest: &str,
+    native_dir: &Path,
+    archive: &Path,
+) -> Vec<(&'static str, Vec<u8>)> {
+    let authority = String::from_utf8(read_file(&repo_root.join("src-tauri/pm-halide-worker/halide/aot-manifest.toml")))
+        .expect("canonical AOT authority is not UTF-8");
+    let portable = String::from_utf8(read_file(&repo_root.join(PORTABLE_AUTHORITY)))
+        .expect("portable AOT authority is not UTF-8");
+    for (key, path) in [
+        ("cuda_native_bridge_sha256", "src-tauri/pm-halide-worker/halide/runtime/cuda_native.cpp"),
+        ("cuda_native_header_sha256", "src-tauri/pm-halide-worker/halide/runtime/cuda_native.h"),
+        ("cuda_native_contract_sha256", "src-tauri/pm-halide-worker/halide/tests/runtime_native_contract.cpp"),
+        ("cuda_native_builder_sha256", "scripts/build-halide-cuda-native.py"),
+    ] {
+        let digest = sha256_bytes(&read_file(&repo_root.join(path)));
+        assert_eq!(authority_value(&authority, "sources", key), digest, "native source lock differs");
+        assert_eq!(authority_value(&portable, "sources", key), digest, "portable native source lock differs");
+        require_manifest_value(manifest, key, &digest);
+    }
+    if backend != "cuda" {
+        require_manifest_value(manifest, "cuda_native_enabled", "false");
+        require_manifest_value(manifest, "cuda_native_report_sha256", "none");
+        require_manifest_value(manifest, "cuda_native_runtime_dependency", "none");
+        return Vec::new();
+    }
+    require_manifest_value(manifest, "cuda_native_enabled", "true");
+    let cmake = repo_root.join("src-tauri/pm-halide-worker/halide/CMakeLists.txt");
+    require_manifest_value(manifest, "cmake_sha256", &sha256_bytes(&read_file(&cmake)));
+    for (stem, authority_key, issued_key) in [
+        ("pm_u5_render_pixcake_preview", "tone_color_pixcake_preview_device_code_sha256", "u5_pixcake_preview_device_code_sha256"),
+        ("pm_u5_prepare_portraiture", "prepare_portraiture_device_code_sha256", "prepare_portraiture_device_code_sha256"),
+        ("pm_u5_render_prepared_export", "prepared_export_device_code_sha256", "prepared_export_device_code_sha256"),
+        ("pm_u5_render_prepared_hdr", "prepared_hdr_device_code_sha256", "prepared_hdr_device_code_sha256"),
+        ("pm_u5_render_pixcake_export", "tone_color_pixcake_export_device_code_sha256", "u5_pixcake_export_device_code_sha256"),
+    ] {
+        let digest = sha256_bytes(&read_file(&native_dir.join(format!("{stem}.device_code"))));
+        assert_eq!(authority_value(&authority, "expected_artifacts", authority_key), digest,
+            "native original PTX differs from canonical graph");
+        require_manifest_value(manifest, issued_key, &digest);
+    }
+    for tool in ["/opt/cuda/bin/ptxas", "/opt/cuda/bin/fatbinary"] {
+        println!("cargo:rerun-if-changed={tool}");
+    }
+    require_manifest_value(manifest, "cuda_native_runtime_dependency", "libz.so.1");
+    for (key, issued_key) in [
+        ("architectures", "cuda_native_architectures"),
+        ("maxntid", "cuda_native_maxntid"),
+        ("ptxas_sha256", "cuda_native_ptxas_sha256"),
+        ("fatbinary_sha256", "cuda_native_fatbinary_sha256"),
+    ] {
+        require_manifest_value(manifest, issued_key, authority_value(&authority, "cuda_native", key));
+    }
+    require_manifest_value(manifest, "original_linked_archive_sha256",
+        authority_value(&authority, "cuda_native", "original_archive_sha256"));
+    require_manifest_value(manifest, "linked_archive_sha256",
+        authority_value(&authority, "expected_artifacts", "linked_archive_sha256"));
+    let report = native_dir.join("cuda-native/cuda-native-build.json");
+    let report_bytes = read_file(&report);
+    let report_digest = sha256_bytes(&report_bytes);
+    require_manifest_value(manifest, "cuda_native_report_sha256", &report_digest);
+    assert_eq!(authority_value(&authority, "expected_artifacts", "cuda_native_report_sha256"), report_digest,
+        "native report differs from canonical authority");
+    let status = Command::new("python3")
+        .arg(repo_root.join("scripts/build-halide-cuda-native.py"))
+        .arg("--verify-only")
+        .arg("--ptx").arg(native_dir.join("pm_u5_render_pixcake_preview.device_code"))
+        .arg("--ptx").arg(native_dir.join("pm_u5_prepare_portraiture.device_code"))
+        .arg("--ptx").arg(native_dir.join("pm_u5_render_prepared_export.device_code"))
+        .arg("--ptx").arg(native_dir.join("pm_u5_render_prepared_hdr.device_code"))
+        .arg("--ptx").arg(native_dir.join("pm_u5_render_pixcake_export.device_code"))
+        .arg("--output").arg(native_dir.join("cuda-native"))
+        .status().expect("failed to verify embedded CUDA native provenance");
+    assert!(status.success(), "CUDA native inputs/resources differ from actual artifacts");
+    assert_eq!(read_file(&report), report_bytes, "native report changed during validation");
+    let members = vec![
+        ("cuda_native.cpp.o", read_file(&native_dir.join("cuda_native.cpp.o"))),
+        ("cuda_native_images.o", read_file(&native_dir.join("cuda-native/cuda_native_images.o"))),
+    ];
+    for ((_, bytes), key) in members.iter().zip([
+        "cuda_native_bridge_object_sha256", "cuda_native_object_sha256",
+    ]) {
+        let digest = sha256_bytes(bytes);
+        require_manifest_value(manifest, key, &digest);
+        assert_eq!(authority_value(&authority, "expected_artifacts", key), digest,
+            "native object differs from canonical authority");
+        assert!(bytes.len() <= 16 * 1024 * 1024, "native archive object exceeds budget");
+    }
+    let output = Command::new("ar").arg("t").arg(archive).output().expect("failed to inspect CUDA archive");
+    assert!(output.status.success(), "failed to inspect CUDA archive");
+    let text = String::from_utf8(output.stdout).expect("CUDA member list is not UTF-8");
+    let mut observed: Vec<_> = text.lines().collect();
+    require_manifest_value(manifest, "archive_members", &observed.join(","));
+    require_manifest_value(manifest, "archive_member_count", &observed.len().to_string());
+    let mut expected: Vec<_> = authority_value(&portable, "archive", "members").split(',').collect();
+    expected.extend(members.iter().map(|(name, _)| *name));
+    expected.sort_unstable();
+    observed.sort_unstable();
+    assert_eq!(observed, expected, "CUDA sealed archive member set differs from source authority");
+    members
 }
 
 fn authority_value<'a>(text: &'a str, section: &str, key: &str) -> &'a str {

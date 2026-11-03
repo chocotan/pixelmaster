@@ -50,6 +50,25 @@ fn publish_test_wrapper(path: &std::path::Path, body: &str) {
     std::thread::sleep(Duration::from_millis(5));
 }
 
+#[cfg(all(feature = "halide-aot", not(any(feature = "halide-cpu", feature = "halide-opencl"))))]
+#[test]
+fn cuda_binary_probe_links_and_initializes_the_wrapped_runtime() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pm-halide-worker"))
+        .arg("probe")
+        .output()
+        .expect("run the actual linked CUDA binary");
+    assert!(output.status.success(), "CUDA probe failed: {:?}", output.status);
+    let response: pm_render_contract::WorkerResponse = serde_json::from_slice(&output.stdout)
+        .expect("CUDA probe JSON response");
+    match response {
+        pm_render_contract::WorkerResponse::Probe { identity, .. } => {
+            assert_eq!(identity.backend, "cuda");
+            assert_eq!(identity.halide_target, "host-cuda-cuda_capability_86");
+        }
+        _ => panic!("expected an actual CUDA probe response"),
+    }
+}
+
 fn load_source(descriptor: MappingDescriptor) -> Message {
     Message::LoadSource {
         descriptor,

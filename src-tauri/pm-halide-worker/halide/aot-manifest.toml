@@ -5,7 +5,7 @@ canonical_archive_name = "Halide-21.0.0-x86-64-linux-b629c80de18f1534ec71fddd8b5
 archive_sha256 = "b56139ddc5d863486b9b339e1c9b7cc3f6aadd4dd8a2eff2202e79ca68706091"
 target_request = "host-cuda-cuda_capability_86"
 ptx_target = "sm_86"
-schedule_revision = "pm-halide-u8-tone-color-v41-export-platform"
+schedule_revision = "pm-halide-u8-tone-color-v43-native-register64"
 generator_name = "pm_u1_candidate"
 lightcraft_color_contract_sha256 = "c1ef13d53b74ca2a1a0c1cb541babfc8cb48ee7f81f3a1bd0b749c9e087b0395"
 
@@ -21,6 +21,10 @@ gengen_sha256 = "40bccb4f283f92c16a981836f77c280636b89a36688329178918cc48453404c
 host_target_tool_sha256 = "02b775fe8f351e18695e5b165728c091e208b2f921e0fe220876851a0b4ff04b"
 
 [sources]
+cuda_native_bridge_sha256 = "6b8a7ea4d684d49b9562c2c454db0f3f756ff714f143e38b4b90d2031e4e622c"
+cuda_native_header_sha256 = "5924f7ccd8228d315c7302dae21a69f0dda99ccc3ee938791ad95116b0ac5b9d"
+cuda_native_contract_sha256 = "bfefdf3b749badc1947ea25cbbf18c25618c0d733b9f7d571e29da1e695301e1"
+cuda_native_builder_sha256 = "4506539a00c2c21d1c2f5d467c924051e32ec7f0d92efcdfeb90702ecddef746"
 prepared_portraiture_contract_sha256 = "3b1e9897d9351bdaed5bfa1be7263143095636c3b6e0c54d28cea50badbbc837"
 source_half_contract_sha256 = "47957207ad9fba6f1b94a15b989e4cf3a61dda53a7ae048b37e132f77a0b982f"
 bright_eye_contract_sha256 = "eeb8e02ac0b5ab4c1c430f8e0cf3ae92280feef3f5990c663103b6c15156606b"
@@ -67,9 +71,19 @@ source_bridge_sha256 = "02e54f308f6317fcdfa7676fd176dde55438c828a6a1b1ac69103e21
 ai_bridge_sha256 = "493c4294ba7a633596cb97d12cedfef754f0b9445d9207f2aa1cb9b94ae3badf"
 generator_contract_sha256 = "ec548fce9e2db88d521e52c29bfc1cc6aed469638bc89e532064e734c18b0638"
 resource_budget_sha256 = "89c059ddc916cd61c87ae356d21f6c221579d1dbc269c65b9ba6079a36dbe979"
-cmake_sha256 = "90b053d07e0dc2108cba6588fa4fbe0e44ec21a9d4cef1dac2ca60d49d3b95b6"
+cmake_sha256 = "aee37203b331c911a990730a4cf4d5c33776982e823a521052f9491280ee03c9"
+
+[cuda_native]
+original_archive_sha256 = "aa82d3006af06abc45635c0579576ec11d0723551660669d8d95bb0f7d388163"
+architectures = "86,89,120"
+maxntid = "16,16,1"
+ptxas_sha256 = "6f6a701573ac9f5c2409708b3b700cb9b2a0f11b13c20468153c13b597b2d6d3"
+fatbinary_sha256 = "f8e4c6fa0b6c8777c8d39e198d31954c6b2c562fff8b9da4551f122bb90196b5"
 
 [expected_artifacts]
+cuda_native_bridge_object_sha256 = "44f795b6dddc98c774a0f6dc490cec838bc72d19090e79662bd9ab8c75dca763"
+cuda_native_object_sha256 = "fc67e10088b06c28dfe22d2a8546531bde0330fe34aae49b23423afb38232262"
+cuda_native_report_sha256 = "8d6a8cca221afa2c482102482ad4523f19783107a92cdc2bc142d18477528190"
 prepared_hdr_device_code_sha256 = "e5c2df8c33acdad0b8e8dec4e1ef2cf6be8fd0d937a950b604c0f1d6c757d2a3"
 prepared_export_device_code_sha256 = "11f97a8f248fbdaf678f9b7f5b231692991fd65bd6098375daf4ee448bf3f132"
 prepare_portraiture_device_code_sha256 = "a3cfe57dbb6f8770fb9770b4b1f1625d8f4ecaa95ef7286e26c9ab01682e10f2"
@@ -131,4 +145,4 @@ tone_color_export_device_code_sha256 = "77dfb1ccda59a2949cf4aca85ea3880b47f83322
 tone_color_pixcake_preview_device_code_sha256 = "ceca4b0f554ac3a551d267de88bda828ba50154906998007a5bf45f3063a592c"
 tone_color_pixcake_export_device_code_sha256 = "8259b4e1e4970c4de2bc6cc3411fed59fdd5775a92d29105273f3d41cb7f5c8b"
 tone_color_pixcake_hdr_device_code_sha256 = "a322de278c2d8c886a60f9da8c739987b6b896f1c4570c0526d8f06a3f116e1f"
-linked_archive_sha256 = "aa82d3006af06abc45635c0579576ec11d0723551660669d8d95bb0f7d388163"
+linked_archive_sha256 = "0f77112cbb375cc7a4704dadf6a4a15e1d8a883512dddf5a5576fbcdcf012c3d"
