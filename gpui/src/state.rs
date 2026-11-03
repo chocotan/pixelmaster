@@ -272,6 +272,7 @@ pub struct RenderState {
     pub frame_at: Option<std::time::Instant>,
     pub remove_diagnostic: bool,
     pub person_previews: [Option<Arc<Image>>; 4],
+    pub portrait_mask_faces: [i32; 4],
 }
 
 impl Default for RenderState {
@@ -296,6 +297,7 @@ impl Default for RenderState {
             frame_at: None,
             remove_diagnostic: false,
             person_previews: [None, None, None, None],
+            portrait_mask_faces: [-1; 4],
         }
     }
 }

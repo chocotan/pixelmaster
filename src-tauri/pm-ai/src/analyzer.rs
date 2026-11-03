@@ -26,7 +26,7 @@ const RETOUCH_DETECTION_MODEL: &str = "skin_retouch_detection.onnx";
 const RETOUCH_INPAINTING_MODEL: &str = "skin_retouch_inpainting.onnx";
 const RETOUCH_ABPN_MODEL: &str = "skin_retouch_abpn.onnx";
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+sapiens2-pose308+sapiens2-seg1b-logits29+segnext22-protected+modelscope-retouch-b011563+eye-white-iris-v1+sapiens2-matting1b+scrfd-grid0+lm106-bbox-rgb+lm106-topology+pipeline-v31";
+    "scrfd_2.5g+lm106+sapiens2-pose308+sapiens2-seg1b-logits29+segnext22-protected+modelscope-retouch-b011563+eye-white-iris-v1+sapiens2-matting1b+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v32";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]
@@ -120,9 +120,16 @@ impl NativePhotoAnalyzer {
         let face_mask_rgba = None;
 
         let mut slot_faces = [-1; 4];
-        let instances = self
+        let mut instances = self
             .body_parser()
             .map(|model| model.parse_persons(&proxy, &poses, &faces));
+        if instances.is_none() && !faces.is_empty() {
+            let pixels = proxy_width as usize * proxy_height as usize;
+            instances = Some(body_parser::BodyInstances {
+                rgba: vec![0; pixels * 4], local_tone_bank: vec![0; pixels * body_parser::LOCAL_TONE_CHANNELS],
+                slot_face_indices: [-1; 4], legacy: true,
+            });
+        }
         // Each stage produces owned CPU metadata/tensors. Its CUDA session is
         // no longer needed by following stages; release the arena before loading
         // the next model instead of adding every model's peak working set.
@@ -237,12 +244,11 @@ impl NativePhotoAnalyzer {
         instances: &mut body_parser::BodyInstances,
     ) {
         let Some(parser) = self.face_parser() else {
+            instances.slot_face_indices = [-1; 4];
             return;
         };
-        if instances.slot_face_indices.iter().all(|index| *index < 0) && !faces.is_empty() {
-            instances.slot_face_indices[0] = 0;
-        }
-        for (slot, face_index) in instances.slot_face_indices.iter().copied().enumerate() {
+        fill_face_slots(&mut instances.slot_face_indices, faces.len());
+        for (slot, face_index) in instances.slot_face_indices.into_iter().enumerate() {
             let Some(face) = usize::try_from(face_index)
                 .ok()
                 .and_then(|index| faces.get(index))
@@ -250,6 +256,7 @@ impl NativePhotoAnalyzer {
                 continue;
             };
             let Ok(mask) = parser.parse(image, &face.bbox) else {
+                instances.slot_face_indices[slot] = -1;
                 continue;
             };
             body_parser::compose_face_details(
@@ -333,6 +340,21 @@ impl NativePhotoAnalyzer {
             &mut self.matting,
             Matting::new,
         )
+    }
+}
+
+fn fill_face_slots(slots: &mut [i32; 4], face_count: usize) {
+    let mut assigned = [false; 8];
+    for slot in slots.iter_mut() {
+        if *slot >= 0 && (*slot as usize) < face_count.min(8) && !assigned[*slot as usize] {
+            assigned[*slot as usize] = true;
+        } else { *slot = -1; }
+    }
+    for face in 0..face_count.min(8) {
+        if assigned[face] { continue; }
+        let Some(slot) = slots.iter_mut().find(|slot| **slot < 0) else { break; };
+        *slot = face as i32;
+        assigned[face] = true;
     }
 }
 
@@ -671,6 +693,21 @@ mod tests {
     use super::*;
     use crate::{body_parser::LocalToneSemantic, FaceRegions};
     use pm_engine::{DecodedImage, ExifInfo, SourceEncoding};
+
+    #[test]
+    fn face_semantics_fill_empty_slots_without_relabeling_existing_people() {
+        for (mut slots, count, expected) in [
+            ([-1;4], 3, [0,1,2,-1]),
+            ([2,-1,-1,-1], 4, [2,0,1,3]),
+            ([3,1,4,-1], 6, [3,1,4,0]),
+            ([2,0,3,1], 4, [2,0,3,1]),
+            ([2,2,99,-2], 3, [2,0,1,-1]),
+            ([-1;4], 0, [-1;4]),
+        ] {
+            fill_face_slots(&mut slots, count);
+            assert_eq!(slots, expected);
+        }
+    }
 
     #[test]
     fn person_envelope_clips_every_semantic_consistently() {

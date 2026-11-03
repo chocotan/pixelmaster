@@ -55,6 +55,23 @@ static void answerDialog(QMessageBox::StandardButton answer) {
 
 int main(int argc, char **argv) {
     QApplication app(argc, argv);
+    {
+        PortraitPanel panel;
+        panel.setAnalysisState(6, QStringLiteral("6 faces"), {3, 1, 4, 0});
+        auto *target = panel.findChild<QComboBox *>("portraitTarget");
+        auto *skin = panel.findChild<QSpinBox *>("skinWhitenValue");
+        auto *slim = panel.findChild<QSpinBox *>("faceSlimValue");
+        require(target && skin && slim, "actual face availability controls");
+        target->setCurrentIndex(target->findData(5));
+        require(!skin->isEnabled() && slim->isEnabled() &&
+                target->currentText().contains(QStringLiteral("仅塑形")),
+                "unmapped face explicitly offers only supported reshape controls");
+        target->setCurrentIndex(target->findData(0));
+        require(skin->isEnabled() && slim->isEnabled(), "mapped face restores skin and geometry controls");
+        target->setCurrentIndex(target->findData(-1));
+        require(panel.findChild<QLabel *>("analysisStatus")->text().contains(QStringLiteral("4/6")),
+                "all-person selection reports incomplete skin/eye support");
+    }
     QTemporaryDir temporary;
     require(temporary.isValid(), "create isolated test directory");
     // ProjectStore deletion is deliberately restricted to ~/PixelMaster.

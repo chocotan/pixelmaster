@@ -12,6 +12,7 @@
 #include <QStackedWidget>
 #include <QTabBar>
 #include <QVBoxLayout>
+#include <algorithm>
 
 PortraitPanel::PortraitPanel(QWidget *parent) : QWidget(parent) {
     setObjectName(QStringLiteral("portraitPanel"));
@@ -40,6 +41,7 @@ PortraitPanel::PortraitPanel(QWidget *parent) : QWidget(parent) {
     targetLayout->addLayout(row);
     layout->addWidget(targetBox);
     connect(target_, &QComboBox::currentIndexChanged, this, [this](int index) {
+        updateControlAvailability();
         emit targetChanged(target_->itemData(index).toInt());
     });
 
@@ -137,13 +139,39 @@ void PortraitPanel::setAdjustments(const PmAdjustments &adjustments) {
     }
 }
 
-void PortraitPanel::setAnalysisState(int faceCount, const QString &status) {
-    status_->setText(status);
+void PortraitPanel::setAnalysisState(int faceCount, const QString &status,
+                                     const std::array<int, 4> &maskFaces) {
+    faceCount_ = faceCount;
+    analysisText_ = status;
+    maskFaces_ = maskFaces;
     const int selected = target_->currentData().toInt();
     const QSignalBlocker blocker(target_);
     target_->clear();
     target_->addItem(tr("所有人"), -1);
-    for (int i = 0; i < faceCount; ++i) target_->addItem(tr("人物 %1").arg(i + 1), i);
+    for (int i = 0; i < faceCount; ++i) {
+        const bool hasMask = std::find(maskFaces_.begin(), maskFaces_.end(), i) != maskFaces_.end();
+        target_->addItem(hasMask ? tr("人物 %1").arg(i + 1) : tr("人物 %1（仅塑形）").arg(i + 1), i);
+    }
     target_->setCurrentIndex(qMax(0, target_->findData(selected)));
     target_->setEnabled(faceCount > 0);
+    updateControlAvailability();
+}
+
+void PortraitPanel::updateControlAvailability() {
+    const int selected = target_->currentData().toInt();
+    const bool supported = selected < 0 ||
+        std::find(maskFaces_.begin(), maskFaces_.end(), selected) != maskFaces_.end();
+    for (size_t i = 0; i < kPortraitControls.size(); ++i) {
+        const bool enabled = supported || kPortraitControls[i].group == 3;
+        sliders_[i]->setEnabled(enabled);
+        values_[i]->setEnabled(enabled);
+    }
+    QString text = analysisText_;
+    const int covered = std::count_if(maskFaces_.begin(), maskFaces_.end(),
+        [this](int face) { return face >= 0 && face < faceCount_; });
+    if (!supported)
+        text += tr("\n该人物的肤色和眼牙区域未识别，可进行面部塑形。");
+    else if (selected < 0 && covered < faceCount_)
+        text += tr("\n%1/%2 人支持肤色和眼牙调整；其余人物仅支持塑形。").arg(covered).arg(faceCount_);
+    status_->setText(text);
 }

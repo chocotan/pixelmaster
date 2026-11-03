@@ -25,6 +25,36 @@ fn inside(point: [f32; 2], r: [f32; 4]) -> bool {
 }
 
 #[test]
+#[ignore = "requires PM_AI_MULTI_FACE_PHOTO, PM_MODELS and ORT_DYLIB_PATH; runs real face models without body/pose models"]
+fn detected_faces_get_semantics_without_body_pose_models() {
+    let photo = PathBuf::from(std::env::var_os("PM_AI_MULTI_FACE_PHOTO").expect("PM_AI_MULTI_FACE_PHOTO"));
+    let models = PathBuf::from(std::env::var_os("PM_MODELS").expect("PM_MODELS"));
+    let temporary = std::env::temp_dir().join(format!("pm-face-only-models-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&temporary).unwrap();
+    for name in ["scrfd_2.5g_bnkps.onnx", "landmark_2d106.onnx", "face_parsing_segnext22.onnx"] {
+        std::os::unix::fs::symlink(std::fs::canonicalize(models.join(name)).unwrap(), temporary.join(name)).unwrap();
+    }
+    let decoded = pm_engine::decode_file(&photo).unwrap();
+    let result = NativePhotoAnalyzer::new(&temporary).analyze(&decoded);
+    for entry in std::fs::read_dir(&temporary).unwrap() { std::fs::remove_file(entry.unwrap().path()).unwrap(); }
+    std::fs::remove_dir(temporary).unwrap();
+    let analysis = result.unwrap();
+    assert!(analysis.context.faces.len() >= 2, "actual fixture must contain multiple faces");
+    let covered = analysis.context.faces.len().min(4);
+    assert_eq!(analysis.person_count as usize, covered);
+    let bank = analysis.local_tone_bank.expect("face semantics must not depend on body/pose availability");
+    for slot in 0..covered {
+        assert_eq!(analysis.slot_faces[slot], slot as i32);
+        for semantic in [3usize, 7, 12] {
+            assert!(bank.chunks_exact(68).any(|pixel| pixel[slot*17+semantic] > 128),
+                "face{slot} missing actual face semantic{semantic} without body model");
+        }
+    }
+    eprintln!("actual face-only models: {} faces, {covered} supported semantic slots", analysis.context.faces.len());
+}
+
+#[test]
 #[ignore = "requires repository RAW, PM_MODELS, PM_HALIDE_WORKER and ORT_DYLIB_PATH; runs real models"]
 fn actual_anatomy_and_all_face_semantics_keep_their_source_positions() {
     let reference: Reference =

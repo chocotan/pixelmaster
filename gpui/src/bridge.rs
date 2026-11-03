@@ -183,6 +183,7 @@ pub enum BridgeEvent {
     },
     AnalysisReady {
         person_count: u32,
+        mask_faces: [i32; 4],
         person_previews: [Option<Vec<u8>>; 4],
         epoch: u64,
     },
@@ -770,6 +771,8 @@ impl RenderBridge {
                                 state.last_gpu_ms = None;
                                 state.engine_status = crate::state::EngineStatus::Loading;
                                 state.analysis_status = crate::state::AnalysisStatus::Analyzing;
+                                state.portrait_mask_faces = [-1; 4];
+                                state.person_previews = [None, None, None, None];
                                 cx.notify();
                             });
                             cx.update_entity(&editor_state, |editor, cx| {
@@ -792,6 +795,7 @@ impl RenderBridge {
                                 state.histogram = histogram;
                                 state.engine_status = crate::state::EngineStatus::Loading;
                                 state.analysis_status = crate::state::AnalysisStatus::Analyzing;
+                                state.portrait_mask_faces = [-1; 4];
                                 cx.notify();
                             });
                             cx.update_entity(&editor_state, |state, cx| {
@@ -801,6 +805,7 @@ impl RenderBridge {
                         }
                         BridgeEvent::AnalysisReady {
                             person_count,
+                            mask_faces,
                             person_previews,
                             epoch: next,
                         } if next == epoch => {
@@ -812,6 +817,7 @@ impl RenderBridge {
                             cx.update_entity(&render_state, |state, cx| {
                                 state.analysis_status =
                                     crate::state::AnalysisStatus::Ready { person_count };
+                                state.portrait_mask_faces = mask_faces;
                                 state.person_previews = previews;
                                 cx.notify();
                             });
@@ -824,6 +830,7 @@ impl RenderBridge {
                             cx.update_entity(&render_state, |state, cx| {
                                 state.analysis_status =
                                     crate::state::AnalysisStatus::Unavailable(message);
+                                state.portrait_mask_faces = [-1; 4];
                                 state.person_previews = [None, None, None, None];
                                 cx.notify();
                             });
@@ -2698,7 +2705,8 @@ fn apply_analysis_command(
     *last_analysis = Some(analysis);
     eprintln!("[pixelmaster] analysis sidecars uploaded epoch={result_epoch}; settle render");
     let _ = event_tx.send(BridgeEvent::AnalysisReady {
-        person_count: last_analysis.as_ref().map_or(0, |value| value.person_count),
+        person_count: last_analysis.as_ref().map_or(0, |value| value.context.faces.len().min(8) as u32),
+        mask_faces: last_analysis.as_ref().map_or([-1;4], |value| value.slot_faces),
         person_previews: last_analysis
             .as_ref()
             .map(|value| value.person_previews.clone())

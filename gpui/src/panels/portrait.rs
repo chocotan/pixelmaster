@@ -131,11 +131,20 @@ impl Render for PortraitPanel {
         };
         let project = self.project.clone();
         let target = self.editor.read(cx).params.active_face;
+        let mask_faces = self.render_state.read(cx).portrait_mask_faces;
+        let has_regions = |face: f32| face < 0.0 || mask_faces.contains(&(face as i32));
+        let regions_supported = has_regions(target);
+        let covered = mask_faces.iter().filter(|face| **face >= 0).count();
+        let coverage_message = if !regions_supported {
+            Some("该人物的肤色和眼牙区域未识别，可进行面部塑形。".to_string())
+        } else if covered < person_count as usize {
+            Some(format!("{covered}/{person_count} 人支持肤色和眼牙调整；其余人物仅支持塑形。"))
+        } else { None };
         let target_label = |face: f32| {
             if face < 0.0 {
                 "所有人".to_string()
             } else {
-                format!("人脸 {}", face as u8 + 1)
+                format!("人脸 {}{}", face as u8 + 1, if has_regions(face) { "" } else { "（仅塑形）" })
             }
         };
         // Choices come from the analysis result, so an absent face cannot be targeted.
@@ -214,8 +223,8 @@ impl Render for PortraitPanel {
         let groups = [
             ("skin-section", "皮肤", 0..6),
             ("skin-color-section", "肤色", 6..11),
-            ("features-section", "眼部与牙齿", 11..15),
-            ("geometry-section", "面部形体", 15..25),
+            ("features-section", "眼部与牙齿", 11..17),
+            ("geometry-section", "面部形体", 17..27),
         ];
         div()
             .id("portrait-scroll")
@@ -246,12 +255,14 @@ impl Render for PortraitPanel {
                             .text_color(theme::rgb(theme::HISTO_R))
                             .child(message)
                     }))
-                    .child(target_row),
+                    .child(target_row)
+                    .children(coverage_message.map(|text| div().text_xs().text_color(theme::rgb(theme::TEXT_SECONDARY)).child(text))),
             )
             .children(
                 groups
                     .into_iter()
                     .enumerate()
+                    .filter(|(i, _)| regions_supported || *i == 3)
                     .map(|(i, (id, title, range))| {
                         crate::widgets::section(
                             id,

@@ -17,13 +17,18 @@ class PortraitPanel final : public QWidget {
 public:
     explicit PortraitPanel(QWidget *parent = nullptr);
     void setAdjustments(const PmAdjustments &adjustments);
-    void setAnalysisState(int faceCount, const QString &status);
+    void setAnalysisState(int faceCount, const QString &status,
+                          const std::array<int, 4> &maskFaces = {{-1, -1, -1, -1}});
 
 signals:
     void portraitChanged(int field, int value);
     void targetChanged(int faceIndex);
 
 private:
+    void updateControlAvailability();
+    int faceCount_ = 0;
+    QString analysisText_;
+    std::array<int, 4> maskFaces_{{-1, -1, -1, -1}};
     QComboBox *target_ = nullptr;
     QLabel *status_ = nullptr;
     QStackedWidget *sections_ = nullptr;

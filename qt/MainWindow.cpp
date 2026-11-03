@@ -1713,7 +1713,8 @@ void MainWindow::applyAnalysis(PmAnalysisResult *result) {
         static_cast<int>(result->face_count),
         tr("%1 张人脸 · %2 ms")
             .arg(result->face_count)
-            .arg(result->elapsed_ms, 0, 'f', 0));
+            .arg(result->elapsed_ms, 0, 'f', 0),
+        {result->slot_faces[0], result->slot_faces[1], result->slot_faces[2], result->slot_faces[3]});
     updateMaskOverlay();
     uploadReshapeGeometry();
     canvas_->refresh();
