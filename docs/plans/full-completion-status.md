@@ -34,7 +34,7 @@ v34已将肤色美白替换为原`whiten.png`色表及`SKIN_WHITEN` shader分支
 
 v36牙齿旧去饱和/增白公式已替换为原 `WhitenTeethV3.frag` 的Whiten→Bright双LUT，明确以项目牙齿语义蒙版和归一化主项/子项适配。Qt/GPUI加入缺省70、显式0保留的祛黄/明度子项，原项目v2兼容、ABI与协议同步；这不证明原host109/110绑定与ROI已恢复。三后端预构建和canonical各9/9 Halide合同、原资源预算、43项来源及23项tonecheck通过；CPU/CUDA各2项原牙齿、5项肤色、9项人像及3项源图合同通过，独立参考最大1 byte。实际RAW+27控件在两后端通过，6/6 Qt工作流通过；独立发布目录 `build/pixelmaster-qt-release-original-teeth-v36/` 的staging/tar/deb解包运行已验证。273份受保护v35文件未变。
 
-亮眼组件已有数值合同，原参数/ROI/variant接线仍未闭环，尚未生产替换。详见 `pixcake-skin-whiten-port.md`、`pixcake-teeth-whiten-port.md` 和 `pixcake-readable-beauty-ports.md`。
+亮眼现已闭合WithPupil配置/uniform、3张原256曲线并通过真实原GLSL与Halide143360RGBA值对照；原15位灰度208组71472byte、8连通重建96组25464byte、byte三角模糊96组1018656byte，Halide CPU/CUDA分别与隔离原数值内核输出逐字节相等。原网格/ROI/resize量化、宿主父项与运行时variant仍缺，整项尚未生产替换。详见 `pixcake-skin-whiten-port.md`、`pixcake-teeth-whiten-port.md`、`pixcake-readable-beauty-ports.md` 和 `pixcake-bright-eye-bindings.md`。
 
 ## 美颜定位更正
 

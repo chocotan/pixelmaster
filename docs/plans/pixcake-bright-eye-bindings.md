@@ -1,0 +1,94 @@
+# 原WithPupil亮眼输入与图像合同
+
+本轮在v40人物区域修复之后继续原算法移植。原亮眼此前只有采样值级算术组件；现在新增实际配置字段→cell→shader字段→uniform的交叉引用、原3张256字节曲线及实际GLSL图像对照。现有产品 `eyeBright` 仍是旧公式，本文不将恢复合同或独立通过冒充整项生产完成。
+
+## 范围和来源
+
+原`pix-worker.exe` SHA256 `509d22938469906d353d44c355f4aa1e445f81ea56ca288a540ae5553cc96b84`。REA Ghidra默认330秒、延长900秒及禁用3项耗时分析器的600秒导入均超时，诊断完整保存；没有将工具失败当作不存在代码或证据。后续用普通shell对原文件做PE区段/异常目录映射、指定字符串的RIP相对引用和对应小函数的objdump，只读取亮眼调用链，不整程序导出、不运行整个PE。
+
+原始字节观察单列为普通静态证据，不能称为REA Evidence。最初按整个`.pdata`搜索遇到无效记录，已改用PE exception data directory并过滤`.text`实际范围，原失败记录保留。
+
+## 原配置字段绑定
+
+配置读取 `0x143d2b6a0..0x143d2ce1e`，原cell类型由`EffectBrightEyeCurveWithPupilCell`错误字符串、虚表和实际render链交叉核对。
+
+| 配置字段 | cell偏移 | 原转换 |
+| --- | --- | --- |
+| WhiteArea Brightness / Contrast | +3f0 / +3f4 | int→float，分别乘float32 .01 |
+| PupilOther Brightness / Contrast | +3fc / +3f8 | int→float，分别乘float32 .01 |
+| PupilOther SharpFactor | +400 | 直接float（.6600000262）；不能套用Normal旧字段的int转换 |
+| PupilOther SharpRadius | +404 | 直接float（8） |
+| PupilOther SharpThreshold | +408 | int→float，再除255 |
+| PupilOther SharpCount | +40c | int→float，再乘float32 .01，即2.11 |
+| PupilHighlight Brightness / Contrast | +414 / +410 | int→float，再乘float32 .01 |
+| PupilHighlight MaskThreshold / BlurRadius | +418 / +41c | int，原值8 / 3 |
+| PupilHighlight Factor / PupilSaturation | +420 / +424 | 直接float，1.7899999619 / .5099999905 |
+
+`0x143d2fe40` 的InitLut将白眼/瞳孔/高光分别初始化为256×1 GL_LUMINANCE，调用已恢复的 `0x143e28260` 复合内置亮度/对比表；shader_create `0x143d2eaf0` 创建vtable `0x148e5bae0` 的renderer，复制radius→+2a8/+2ac、threshold→+2b0、count→+2b4。
+
+## 原8个control与uniform
+
+构造 `0x143d2ad30` 明确把cell+490..+4ac设为0..7。配置8条ParamFlag8034..8041和ControlIndex0..7与该顺序一致。render `0x143d31d90` 经真实degree向量构建器 `0x14575c390`，左眼读取0..3、右眼读取4..7；父项还经过原年龄/性别/遮挡系数路径，尚未把这些参数全等价映射到项目单滑杆。
+
+单眼处理 `0x143d32730` 与scalar上传 `0x14573c7b0` 确认以下字段，不再按同名字猜测：
+
+| 原短uniform | shader偏移 | 含义及来源 |
+| --- | --- | --- |
+| E | +2d4 | 总强度（经过原父项路径） |
+| ad | +2d8 | 眼白子项值 |
+| P | +2dc | 瞳孔其它子项值 |
+| L | +2e0 | 瞳孔其它子项 × 原SharpFactor |
+| V | +2e4 | 高光子项 × 原Factor1.79 |
+| K | +2e8 | 原PupilSaturation .51 |
+| i / I | +2a8 / +2ac | 原radius分别除renderer输出宽高 |
+| a / o | +2b0 / +2b4 | 原threshold / sharp count |
+
+同一方法实际设置sampler/texture参数0=白眼曲线cell+360、1=其它曲线+370、2=高光曲线+380、3=饱和度atlas+3e0；mask参数0=眼部素材目标+480、1=瞳孔素材目标+488、2=高光目标+428。具体GL纹理单元上传与原资源选择仍区分，不把参数序号直接当GL_TEXTURE编号。
+
+原短GLSL已核对：`f/h/T/n/W/x/A/k` 对应source/eye/whitecurve/pupil/highlight/othercurve/highcurve/saturation，`E/ad/P/L/V/K`语义与上述字段完全对应。恢复的WithPupil短shader准确1957字节，SHA256 `fa8d3f39f866a633415e8aa1611fdff48df53f6355801cb26d7c3c65796b2d16`，逐字节原文保持在build。两个编译分支HIGHLIGHT_SCREEN均独立验证，不猜哪个运行时分支被配置选中。
+
+## 三张原曲线
+
+仅恢复当前配置使用的曲线，不复制全部301/151表库。选表保留float32和向零截断：Brightness40→索引40→原brightness槽210；42→槽213；100→槽300。Contrast0→槽50的16次SSE identity复制已逐指令确认；Contrast100→槽150。按原 `contrast[brightness[k]]` 复合，不能用gamma或样条代替。
+
+| 用途 | brightness原表VA | contrast原表VA | 256字节最终SHA256 |
+| --- | --- | --- | --- |
+| 眼白40/0 | 149040a80 | 148c00530（原identity） | ede962c9417cd69030f9030838b71332831e96f51a81b2d6dd6c98a36c03ca6d |
+| 瞳孔其它42/100 | 149040d80 | 149055c80 | e1be16225f0adeb80e8b01701ee6312afecb51fef0e7a302e41755fbad983cc4 |
+| 瞳孔高光100/100 | 149046480 | 149055c80 | bde1b6e9886cd7551eedde55f2a58a2400bcafb55b463d53119ed11aeb999a8c |
+
+路径、文件offset、跳表entry/case原始字节和抽样值见 `build/runtime/bright-eye-binding/curves-provenance.json`。
+
+## 实际原GLSL图像对照
+
+`image-port.h` 在既有算术核上加入真实256曲线的normalized GL linear/clamp采样、原512饱和度atlas采样和原8邻点锐化。`gl-contract.cpp` 实际编译执行原短GLSL，通过RGBA32F目标与Halide StrictFloat比较，使用三张原曲线和原ly.png像素；两种HIGHLIGHT_SCREEN分支、4个总强度×4个子项组合、mask严格.05边界、原锐化半径/阈值/count、分数alpha都覆盖。
+
+结果143360个RGBA通道比较通过，最大误差2.71797e-5，alpha逐值不变。测试显式设GL_LINEAR/CLAMP_TO_EDGE，不据此声明Windows原上下文sampler状态已认证；这是Linux实际原GLSL图像oracle，不是整Windows程序framebuffer对照。首次Qt宏冲突与平面/交错输出布局失败日志保留，没有放宽数值阈值掩盖它们。
+
+## 原高光重建内核
+
+`GetPupilHighLightMask` `0x143d30dc0` 明确使用边界255、内部0种子、8连通调用 `0x14575e340`，比较灰度差与MaskThreshold后生成byte mask；后续blur走byte专用分派。原函数会将灰度ROI用插值1缩放到调用者指定的N×N，再添加1像素边框；其灰度和byte blur实际核已在下文验证，ROI/resize量化仍未宣称闭合。差值比较明确为 `gray - reconstruction >= MaskThreshold`，等于8时保留255，不是比较原图亮度。
+
+为验证重建本身，只在隔离自有进程运行4569字节的原纯内核，用异常目录精确边界、无RIP数据引用检查、20个直接内存调用白名单限制：只有malloc/memcpy/memset/free适配；没有加载PE、DLL、原入口或其它线程/网络/账户功能，没有Wine。原字节与重定位清单均留在build，不进入git/发布包。
+
+原内核与独立固定点参考192组4/8连通测试中，4连通有1组差异（保留日志）；生产使用的8连通96组均一致。Halide8连通实现再对96份实际原内核golden的25464个byte严格相等，日志 `reconstruction-contract.log`。合同版串行穷举调度仅用于恢复证明，不能用于200px生产ROI；双缓冲step+收敛标志的CPU/CUDA调度现已验证：两者对同96份原golden均逐字节一致，最多32次迭代；200×200边界种子样例100次迭代，CPU约6.795ms、CUDA约4.852ms（已完成JIT，不代表完整亮眼/解码/上传耗时）。像素运算只在Halide中，C++只交换buffer和读取1个收敛标志。CUDA小ROI需要GuardWithIf，host初始化种子需标记dirty；失败诊断与最终日志均保留。
+
+## 原RGBA→灰度byte输入
+
+高光原模式11通过 `0x141f28c70` 跳表进入 `0x1436296f0`，通道选择 `0x141f28c20` 对模式11返回swapBlue=true。byte构造 `0x143627221..0x143627242` 给出R/G/B系数9798/19235/3735（和32768），原循环 `0x14362d0d0..0x14362d70d` 加16384后右移15位；alpha不参与。不能改用常见的14位系数或float luma后四舍五入。
+
+隔离1597字节原数值循环，保留8个SIMD/标签只读常量，仅适配2个无关性能追踪调用，不运行原PE入口。覆盖13种宽度1..1000、SIMD/尾部边界、3/4通道及R/B两种顺序，208组71472byte与独立15位表达式完全一致。Halide CPU/CUDA对同一批原输出分别逐字节一致，日志 `gray-oracle.log`、`gray-halide-{cpu,cuda}.log`。
+
+## 原byte高光模糊
+
+原上层 `0x14232e280` 会限制radius，byte分派至 `0x14232e3c0`，纯扫描 `0x142332dd0..0x1423336b6`。后者可隔离为2278字节，3种标准内存调用和9个4字节常量引用；仅在自有测试进程中适配这些标准依赖，原PE入口不执行。原算法为复制边缘、可分离三角权重，每一遍先除 `(radius+1)^2` 并存byte后再做下一遍；不是Gaussian或单次2D浮点卷积。
+
+96个半径1/2/3与17×19到200×200样例、1018656个byte与独立标量完全一致。直接复用现有 `graph/hlfreq.h::triangular_lowpass`，CPU与CUDA分别对同一批实际原内核输出也逐字节一致，见 `blur-halide-{cpu,cuda}-args.log`。没有为亮眼再写第二个生产滤波器。
+
+## 仍未闭合
+
+- 原眼部素材与瞳孔material经过原EyeMaterialInfo网格/ROI渲染，现有106语义mask不能直接宣称等价。原网格输入和遮挡/extra-mask投影仍缺，未恢复被拒绝的194点路径。
+- 高光ROI/resize仍需与原量化统一；RGBA→灰度、8连通重建和byte blur原核已验证，不能把尚未知的ROI输入用亮度阈值猜替。
+- 原8个左右眼control的用户宿主父项处理、完整curve/extra-mask运行时分支，以及整个Windows产品动态对照仍未认证。
+
+这些恢复结果继续留在忽略build中，不把产品旧 `eyeBright` 公式改名为原版。本页是可复核进展记录，原亮眼生产替换保持未完成。
