@@ -58,6 +58,8 @@ impl PortraitPanel {
             ParamField::NoseSize,
             ParamField::MouthSize,
             ParamField::MouthWidth,
+            ParamField::SkinTemperature,
+            ParamField::SkinTint,
         ];
         let rows = fields
             .into_iter()
@@ -271,7 +273,9 @@ impl Render for PortraitPanel {
                             div()
                                 .flex()
                                 .flex_col()
-                                .children(self.rows[range].iter().cloned()),
+                                .children(self.rows[range].iter().cloned())
+                                .children((i == 1).then_some(&self.rows[27..29])
+                                    .into_iter().flatten().cloned()),
                             cx.listener(move |this, _, _, cx| {
                                 this.open[i] = !this.open[i];
                                 cx.notify();

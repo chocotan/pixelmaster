@@ -219,15 +219,18 @@ int main(int argc, char **argv) {
         auto *groups = portrait->findChild<QTabBar *>();
         require(groups != nullptr && groups->count() == 4, "four original portrait sections");
         QSignalSpy changes(portrait, &PortraitPanel::portraitChanged);
-        for (const auto &control : kPortraitControls) {
+        for (size_t index = 0; index < kPortraitControls.size(); ++index) {
+            const auto &control = kPortraitControls[index];
             groups->setCurrentIndex(control.group);
             auto *spin = window.findChild<QSpinBox *>(QString::fromLatin1(control.key) + "Value");
             require(spin != nullptr && spin->minimum() == control.minimum &&
                     spin->maximum() == control.maximum, "each portrait control has its real range");
             const qsizetype before = changes.size();
             spin->setValue(control.minimum < 0 ? -10 : 10);
-            require(changes.size() == before + 1 && changes.last()[1].toInt() == spin->value(),
-                    "each actual UI control emits the current value");
+            require(changes.size() == before + 1 && changes.last()[0].toInt() == int(index) &&
+                    changes.last()[1].toInt() == spin->value() &&
+                    canvas->currentAdjustments().*(control.member) == spin->value(),
+                    "each actual UI control dispatches its index and value to the engine");
         }
         require(window.waitForReady(), "all portrait controls render through existing engine");
         QTest::qWait(700);
@@ -277,5 +280,5 @@ int main(int argc, char **argv) {
     require(mappings.open(QIODevice::ReadOnly), "read native runtime lifetime evidence");
     require(!mappings.readAll().contains("/libpm_ai.so"),
             "AI library and ORT environment finalized before process exit callbacks");
-    std::puts("QT_PIXCAKE_WORKFLOW_PASS: RAW, AI, 27 controls, keyboard, pixels, reset, JSON, photo switch, crop/export, runtime teardown");
+    std::puts("QT_PIXCAKE_WORKFLOW_PASS: RAW, AI, 29 controls, keyboard, pixels, reset, JSON, photo switch, crop/export, runtime teardown");
 }

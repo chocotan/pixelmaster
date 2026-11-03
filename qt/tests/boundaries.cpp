@@ -1,6 +1,7 @@
 #include <QtWidgets>
 #include <QtConcurrent>
 #include <QTest>
+#include <QSignalSpy>
 
 // Keep failure injection and state inspection out of the production API.
 #define private public
@@ -61,16 +62,55 @@ int main(int argc, char **argv) {
         auto *target = panel.findChild<QComboBox *>("portraitTarget");
         auto *skin = panel.findChild<QSpinBox *>("skinWhitenValue");
         auto *slim = panel.findChild<QSpinBox *>("faceSlimValue");
-        require(target && skin && slim, "actual face availability controls");
+        auto *temperature = panel.findChild<QSpinBox *>("skinTemperatureValue");
+        auto *tint = panel.findChild<QSpinBox *>("skinTintValue");
+        require(target && skin && slim && temperature && tint, "actual face availability controls");
+        require(kPortraitControls.size() == 29 &&
+                kPortraitControls[27].member == &PmAdjustments::skin_temperature &&
+                kPortraitControls[28].member == &PmAdjustments::skin_tint,
+                "new skin controls append after all original portrait indices");
+        QSignalSpy changes(&panel, &PortraitPanel::portraitChanged);
+        for (int index : {27, 28}) {
+            const auto &control = kPortraitControls[size_t(index)];
+            auto *spin = panel.findChild<QSpinBox *>(QString::fromLatin1(control.key) + "Value");
+            auto *slider = panel.findChild<ResetSlider *>(QString::fromLatin1(control.key) + "Slider");
+            require(spin && slider && control.group == 1 && spin->minimum() == -100 &&
+                    spin->maximum() == 100 && spin->value() == 0, "signed skin control defaults and group");
+            for (int amount : {-100, 100, 0}) {
+                const qsizetype before = changes.size();
+                spin->setValue(amount);
+                require(slider->value() == amount && changes.size() == before + 1 &&
+                        changes.last()[0].toInt() == index && changes.last()[1].toInt() == amount,
+                        "new skin controls dispatch their real appended index and signed value");
+            }
+            spin->setValue(-45);
+            slider->resetRequested();
+            require(spin->value() == 0, "skin slider reset returns to zero");
+        }
+        temperature->setValue(-38);
+        tint->setValue(52);
+        auto *sections = panel.findChild<QStackedWidget *>();
+        auto *reset = sections->widget(1)->findChild<QPushButton *>("portraitReset");
+        require(reset != nullptr, "actual skin group reset action");
+        reset->click();
+        require(temperature->value() == 0 && tint->value() == 0 &&
+                panel.findChild<QSpinBox *>("teethBrightnessValue")->value() == 70 &&
+                panel.findChild<QSpinBox *>("teethDesaturationValue")->value() == 70,
+                "skin group reset restores new controls and preserves teeth defaults");
         target->setCurrentIndex(target->findData(5));
-        require(!skin->isEnabled() && slim->isEnabled() &&
+        require(!skin->isEnabled() && !temperature->isEnabled() && !tint->isEnabled() && slim->isEnabled() &&
                 target->currentText().contains(QStringLiteral("仅塑形")),
                 "unmapped face explicitly offers only supported reshape controls");
         target->setCurrentIndex(target->findData(0));
-        require(skin->isEnabled() && slim->isEnabled(), "mapped face restores skin and geometry controls");
+        require(skin->isEnabled() && temperature->isEnabled() && tint->isEnabled() && slim->isEnabled(),
+                "mapped face restores skin and geometry controls");
         target->setCurrentIndex(target->findData(-1));
         require(panel.findChild<QLabel *>("analysisStatus")->text().contains(QStringLiteral("4/6")),
                 "all-person selection reports incomplete skin/eye support");
+    }
+    if (app.arguments().contains(QStringLiteral("--portrait-controls-only"))) {
+        std::puts("QT_PORTRAIT_CONTROLS_PASS: signed controls, appended indices, dispatch, resets, face availability");
+        return 0;
     }
     QTemporaryDir temporary;
     require(temporary.isValid(), "create isolated test directory");
@@ -124,6 +164,34 @@ int main(int argc, char **argv) {
         require(teethBrightness->value() == 70 && canvas->currentAdjustments().teeth_brightness == 70 &&
                 canvas->currentAdjustments().teeth_white == 0,
                 "teeth child reset restores 70 without enabling the master effect");
+
+        auto *temperature = window.findChild<QSpinBox *>("skinTemperatureValue");
+        auto *tint = window.findChild<QSpinBox *>("skinTintValue");
+        require(temperature && tint && temperature->value() == 0 && tint->value() == 0 &&
+                canvas->currentAdjustments().skin_temperature == 0 && canvas->currentAdjustments().skin_tint == 0,
+                "old project missing skin color fields restores zero");
+        temperature->setValue(-63);
+        require(canvas->currentAdjustments().skin_temperature == -63 &&
+                window.project_.photoParams(0)["skinTemperature"].toInt() == -63,
+                "negative skin temperature reaches real canvas and project");
+        window.applyHistory(QStringLiteral("undo"));
+        require(temperature->value() == 0 && canvas->currentAdjustments().skin_temperature == 0,
+                "undo restores missing skin temperature to zero");
+        window.applyHistory(QStringLiteral("redo"));
+        require(temperature->value() == -63 && canvas->currentAdjustments().skin_temperature == -63,
+                "redo restores signed skin temperature");
+        tint->setValue(-47);
+        temperature->setValue(0);
+        require(canvas->currentAdjustments().skin_tint == -47 &&
+                window.project_.photoParams(0)["skinTint"].toInt() == -47 &&
+                window.project_.photoParams(0)["skinTemperature"].toInt(-1) == 0,
+                "negative tint and explicit temperature zero persist independently");
+        require(window.saveProjectNow() && window.openProjectFromCli(populated) && window.waitForReady(20000),
+                "reload saved signed skin parameters");
+        require(temperature->value() == 0 && tint->value() == -47 &&
+                canvas->currentAdjustments().skin_temperature == 0 && canvas->currentAdjustments().skin_tint == -47,
+                "project roundtrip preserves explicit zero and negative tint");
+        tint->setValue(0);
 
         QByteArray bank(128 * 128 * 68, 0);
         for (int y = 20; y < 100; ++y)

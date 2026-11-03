@@ -55,6 +55,46 @@ inline const Halide::Buffer<uint8_t> &ruddy_lut() {
   return atlas;
 }
 
+inline const Halide::Buffer<uint8_t> &cold_lut() {
+#ifdef PM_SKIN_COLD_LUT_PATH
+  static const auto atlas = load_lut(PM_SKIN_COLD_LUT_PATH);
+#else
+  static const auto atlas = load_lut(std::filesystem::path(__FILE__)
+      .parent_path().parent_path().parent_path() / "assets/pixcake/skin-cold.rgb");
+#endif
+  return atlas;
+}
+
+inline const Halide::Buffer<uint8_t> &warm_lut() {
+#ifdef PM_SKIN_WARM_LUT_PATH
+  static const auto atlas = load_lut(PM_SKIN_WARM_LUT_PATH);
+#else
+  static const auto atlas = load_lut(std::filesystem::path(__FILE__)
+      .parent_path().parent_path().parent_path() / "assets/pixcake/skin-warm.rgb");
+#endif
+  return atlas;
+}
+
+inline const Halide::Buffer<uint8_t> &tint_green_lut() {
+#ifdef PM_SKIN_TINT_GREEN_LUT_PATH
+  static const auto atlas = load_lut(PM_SKIN_TINT_GREEN_LUT_PATH);
+#else
+  static const auto atlas = load_lut(std::filesystem::path(__FILE__)
+      .parent_path().parent_path().parent_path() / "assets/pixcake/skin-tint-green.rgb");
+#endif
+  return atlas;
+}
+
+inline const Halide::Buffer<uint8_t> &tint_magenta_lut() {
+#ifdef PM_SKIN_TINT_MAGENTA_LUT_PATH
+  static const auto atlas = load_lut(PM_SKIN_TINT_MAGENTA_LUT_PATH);
+#else
+  static const auto atlas = load_lut(std::filesystem::path(__FILE__)
+      .parent_path().parent_path().parent_path() / "assets/pixcake/skin-tint-magenta.rgb");
+#endif
+  return atlas;
+}
+
 namespace detail {
 
 template <class Atlas>
@@ -99,6 +139,38 @@ inline Halide::Expr lookup(const Halide::Buffer<uint8_t> &atlas,
     throw std::runtime_error("skin-whiten LUT must be planar, zero-based 512x512x3");
   }
   return detail::lookup(atlas, red, green, blue, channel);
+}
+
+namespace detail {
+
+// Packing directions into channels saves one device constant binding per signed control.
+inline Halide::Buffer<uint8_t> pack_direction_luts(
+    const Halide::Buffer<uint8_t> &negative, const Halide::Buffer<uint8_t> &positive) {
+  // Reuse the existing full shape/stride validation before copying the source planes.
+  (void)skin_whiten::lookup(negative, 0.0f, 0.0f, 0.0f, 0);
+  (void)skin_whiten::lookup(positive, 0.0f, 0.0f, 0.0f, 0);
+  Halide::Buffer<uint8_t> packed(512, 512, 6);
+  for (int c = 0; c != 3; ++c) {
+    for (int y = 0; y != 512; ++y) {
+      for (int x = 0; x != 512; ++x) {
+        packed(x, y, c) = negative(x, y, c);
+        packed(x, y, c + 3) = positive(x, y, c);
+      }
+    }
+  }
+  return packed;
+}
+
+} // namespace detail
+
+inline const Halide::Buffer<uint8_t> &temperature_lut() {
+  static const auto atlas = detail::pack_direction_luts(cold_lut(), warm_lut());
+  return atlas;
+}
+
+inline const Halide::Buffer<uint8_t> &tint_lut() {
+  static const auto atlas = detail::pack_direction_luts(tint_green_lut(), tint_magenta_lut());
+  return atlas;
 }
 
 // SKIN_WHITEN and SKIN_RUDDY share this operation; the caller owns alpha and color conversion.

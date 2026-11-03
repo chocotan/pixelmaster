@@ -75,6 +75,11 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/tests/teeth_whiten_contract.cpp",
         "src-tauri/pm-halide-worker/halide/assets/pixcake/teeth-whiten.rgb",
         "src-tauri/pm-halide-worker/halide/assets/pixcake/teeth-bright.rgb",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-cold.rgb",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-warm.rgb",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-tint-green.rgb",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-tint-magenta.rgb",
+        "src-tauri/pm-halide-worker/halide/tests/skin_temperature_contract.cpp",
     ] {
         println!("cargo:rerun-if-changed={}", repo_root.join(path).display());
     }

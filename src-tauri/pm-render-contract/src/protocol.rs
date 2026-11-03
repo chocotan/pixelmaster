@@ -94,7 +94,7 @@ impl RemoveOperation {
     }
 }
 
-pub const RENDER_SCHEMA_REVISION: u64 = 17;
+pub const RENDER_SCHEMA_REVISION: u64 = 18;
 
 /// Read-only Remove diagnostics. Dust returns candidate metadata; visualization
 /// consumes a sealed, encoded preview after tone/color and returns display RGBA.
@@ -194,7 +194,7 @@ mod remove_tests {
         assert!(Message::RemoveDiagnosticsReady { operation:RemoveDiagnostic { source_id:2,..operation },descriptor }.validate().is_err());
     }
 }
-pub const AOT_PIPELINE_REVISION: u64 = 32;
+pub const AOT_PIPELINE_REVISION: u64 = 33;
 pub const RENDER_PARAMETER_FLOATS: usize = 1792;
 
 pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
@@ -213,6 +213,8 @@ pub mod render_parameter_index {
     pub const NEUTRAL_GRAY_STEREOSCOPIC:usize=1742;
     pub const TEETH_BRIGHTNESS: usize = 1743;
     pub const TEETH_DESATURATION: usize = 1744;
+    pub const SKIN_TEMPERATURE: usize = 1745;
+    pub const SKIN_TINT: usize = 1746;
     pub const EXPOSURE: usize = 0;
     pub const CONTRAST: usize = 1;
     pub const HIGHLIGHTS: usize = 2;
@@ -400,6 +402,13 @@ impl RenderParameterBlock {
             ));
         }
         use render_parameter_index as index;
+        if [index::SKIN_TEMPERATURE, index::SKIN_TINT].into_iter()
+            .any(|slot| !(-100.0..=100.0).contains(&self.get(slot)))
+        {
+            return Err(ProtocolError::InvalidPacket(
+                "skin temperature and tint must be within -100..100".into(),
+            ));
+        }
         if ![0.0,1.0].contains(&self.get(index::HDR_ENABLED)) || ![0.0,1.0].contains(&self.get(index::EXPORT_HDR))
             || !(0.0..=5.0).contains(&self.get(index::HDR_MAX_EV))
             || (index::SDR_RENDITION_BASE..index::EXPORT_HDR).any(|i|!(-100.0..=100.0).contains(&self.get(i)))

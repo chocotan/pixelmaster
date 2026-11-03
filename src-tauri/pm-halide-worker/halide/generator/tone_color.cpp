@@ -429,11 +429,26 @@ public:
     Func whitened_srgb{"u14_whitened_srgb"};
     whitened_srgb(x, y, c) = skin_whiten::apply(skin_whiten::lut(), whitening_rgb(0),
         whitening_rgb(1), whitening_rgb(2), c, all_skin, strength(kSkinWhiten));
-    Expr ruddy = skin_whiten::apply(skin_whiten::ruddy_lut(), whitened_srgb(x, y, 0),
+    Func ruddy_srgb{"u14_ruddy_srgb"};
+    ruddy_srgb(x, y, c) = skin_whiten::apply(skin_whiten::ruddy_lut(), whitened_srgb(x, y, 0),
         whitened_srgb(x, y, 1), whitened_srgb(x, y, 2), c, all_skin, strength(kSkinRuddy));
+    Expr temperature_amount = clamp(abs(p(kSkinTemperature)) / 100.0f, 0.0f, 1.0f);
+    Expr tint_amount = clamp(abs(p(kSkinTint)) / 100.0f, 0.0f, 1.0f);
+    Func temperature_lut{"u14_temperature_lut"}, tint_lut{"u14_tint_lut"};
+    // Target signed controls select the config's cold/warm and green/magenta LUTs.
+    temperature_lut(x, y, c) = skin_whiten::temperature_lut()(
+        x, y, c + select(p(kSkinTemperature) < 0.0f, 0, 3));
+    tint_lut(x, y, c) = skin_whiten::tint_lut()(
+        x, y, c + select(p(kSkinTint) < 0.0f, 0, 3));
+    Func temperature_srgb{"u14_temperature_srgb"};
+    temperature_srgb(x, y, c) = skin_whiten::apply(temperature_lut, ruddy_srgb(x, y, 0),
+        ruddy_srgb(x, y, 1), ruddy_srgb(x, y, 2), c, all_skin, temperature_amount);
+    Expr tinted = skin_whiten::apply(tint_lut, temperature_srgb(x, y, 0),
+        temperature_srgb(x, y, 1), temperature_srgb(x, y, 2), c, all_skin, tint_amount);
     // Original LUTs run consecutively in sRGB; retain scene-linear HDR headroom once.
-    skin_value = select(whitening_alpha > 0.001f || ruddy_alpha > 0.001f,
-        composition::srgb_to_linear(ruddy) + max(whitening_input(x, y, c) - 1.0f, 0.0f),
+    skin_value = select(whitening_alpha > 0.001f || ruddy_alpha > 0.001f ||
+        all_skin * temperature_amount > 0.001f || all_skin * tint_amount > 0.001f,
+        composition::srgb_to_linear(tinted) + max(whitening_input(x, y, c) - 1.0f, 0.0f),
         whitening_input(x, y, c));
     skin_value *= pow(2.0f, face_coverage * strength(kFaceBright) * 0.4f);
     Func skin_adjusted{"u14_skin_adjusted"};
@@ -947,6 +962,8 @@ public:
       portrait_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       whitening_input.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       whitened_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      ruddy_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      temperature_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       skin_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       beauty_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       global_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -1010,6 +1027,8 @@ public:
           .unroll(c);
       whitening_input.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       whitened_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      ruddy_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      temperature_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       skin_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       beauty_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);

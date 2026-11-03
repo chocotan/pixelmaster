@@ -47,7 +47,7 @@
 
 #define PM_BYTES_SIZE 16
 
-#define PM_ADJUSTMENTS_SIZE 16288
+#define PM_ADJUSTMENTS_SIZE 16296
 
 #define PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET 220
 
@@ -142,6 +142,8 @@ typedef struct PmAdjustments {
   float eye_red;
   float teeth_brightness;
   float teeth_desaturation;
+  float skin_temperature;
+  float skin_tint;
 } PmAdjustments;
 
 typedef struct PmBytes {
@@ -400,4 +402,6 @@ static_assert(offsetof(PmAdjustments, neutral_gray_stereoscopic) == PM_ADJUSTMEN
 static_assert(offsetof(PmAdjustments, eye_red) == 16276);
 static_assert(offsetof(PmAdjustments, teeth_brightness) == 16280);
 static_assert(offsetof(PmAdjustments, teeth_desaturation) == 16284);
+static_assert(offsetof(PmAdjustments, skin_temperature) == 16288);
+static_assert(offsetof(PmAdjustments, skin_tint) == 16292);
 #endif

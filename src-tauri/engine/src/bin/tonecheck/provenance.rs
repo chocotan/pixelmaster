@@ -95,6 +95,11 @@ const TEETH_WHITEN_CONTRACT: &[u8] = include_bytes!("../../../../pm-halide-worke
 const TEETH_WHITEN_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/teeth-whiten.rgb");
 const TEETH_BRIGHT_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/teeth-bright.rgb");
 const CMAKE_SOURCE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/CMakeLists.txt");
+const SKIN_COLD_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/skin-cold.rgb");
+const SKIN_WARM_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/skin-warm.rgb");
+const SKIN_TINT_GREEN_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/skin-tint-green.rgb");
+const SKIN_TINT_MAGENTA_LUT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/assets/pixcake/skin-tint-magenta.rgb");
+const SKIN_TEMPERATURE_CONTRACT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/tests/skin_temperature_contract.cpp");
 const CUDA_NATIVE_BRIDGE: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/runtime/cuda_native.cpp");
 const CUDA_NATIVE_HEADER: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/runtime/cuda_native.h");
 const CUDA_NATIVE_CONTRACT: &[u8] = include_bytes!("../../../../pm-halide-worker/halide/tests/runtime_native_contract.cpp");
@@ -736,6 +741,11 @@ fn embedded_source_hashes() -> AotSourceHashes {
         ("skin_whiten_contract_sha256", SKIN_WHITEN_CONTRACT_SOURCE),
         ("skin_whiten_lut_sha256", SKIN_WHITEN_LUT),
         ("skin_ruddy_lut_sha256", SKIN_RUDDY_LUT),
+        ("skin_cold_lut_sha256", SKIN_COLD_LUT),
+        ("skin_warm_lut_sha256", SKIN_WARM_LUT),
+        ("skin_tint_green_lut_sha256", SKIN_TINT_GREEN_LUT),
+        ("skin_tint_magenta_lut_sha256", SKIN_TINT_MAGENTA_LUT),
+        ("skin_temperature_contract_sha256", SKIN_TEMPERATURE_CONTRACT),
         ("skin_color_contract_sha256", SKIN_COLOR_CONTRACT_SOURCE),
         ("graph_teeth_whiten_sha256", GRAPH_TEETH_WHITEN),
         ("teeth_whiten_contract_sha256", TEETH_WHITEN_CONTRACT),
@@ -1343,7 +1353,7 @@ mod tests {
     #[test]
     fn checked_in_source_manifest_matches_every_embedded_source() {
         let source = current_source_identity().unwrap();
-        assert_eq!(source.sources.len(), 51);
+        assert_eq!(source.sources.len(), 56);
 
         let mut substituted = source.sources.clone();
         substituted.insert("tone_color_sha256".to_owned(), "0".repeat(64));

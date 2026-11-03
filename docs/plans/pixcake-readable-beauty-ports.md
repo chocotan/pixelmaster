@@ -9,9 +9,18 @@
 | 肤色美白 | `SkinAdjustV2.frag::SKIN_WHITEN`、`SkinAdjust/effect.json::WhitenPath`与原512RGB atlas | v34生产接入，CPU/CUDA各3项独立LUT/HDR合同及9项现有合同、真实RAW/Qt/导出通过；独立版本已打开 |
 | 皮肤红润 | 同shader的`SKIN_RUDDY`紧随美白、`RuddyPath= ruddy_new.png`，原512RGB atlas | v35生产接入，CPU/CUDA独立参考、顺序、HDR与实际RAW通过；旧线性红色增量公式删除 |
 | 牙齿美白 | 原`WhitenTeethV3.frag`、原Bright/Whiten两张LUT、`UseGrayFuse=false`、`SoftLightAlpha=0` | 已替换产品旧去饱和/增白公式，添加默认70的祛黄/明度子项；显式使用项目牙齿语义蒙版和强度适配；v36 CPU/CUDA独立参考、真实RAW+27控件、6项Qt回归及独立包解包运行通过；原host dispatch/109/110绑定及ROI仍未认证 |
+| 肤色冷暖/色调 | 原 `SKIN_TEMP` / `SKIN_TINT`、配置选中的cold/warm/TintGreen/TintMagenta四张512RGB LUT | v44实际参数、C ABI、Qt/GPUI两控件接入；原GLSL浮点分支与Halide、CPU/CUDA/OpenCL实际worker9套/新6项及真实RAW15支持区通过，默认0旧v43全字节兼容；signed方向与现有skin mask为明确目标适配，原host上传/正负选择未认证。完整包/600秒资格见新交付记录 |
 | 亮眼 | 已核验7个明文shader、完整BrightEyeWithPupil配置与4张原素材；后续闭合原uniform/3张实际256曲线 | 原GLSL与Halide真实纹理143360RGBA对照通过；原15位灰度、高光8连通重建及byte三角模糊CPU/CUDA对照原纯内核golden逐字节一致；另已核对灰度2x缩小、55号extra shader注册及投影消费端；原核现已纳入正式 `graph/bright_eye.h` 与CPU/CUDA合同；原grid/ROI/extra来源与完整宿主仍缺，尚未替换`eyeBright`/`eyeRed` |
 
 美白仍只声明原`SKIN_WHITEN`分支+原色表的移植；可选`SKIN_GREY`原运行时开关、完整原mask和整管线排序未认证。原程序Windows framebuffer逐字节差分未执行。
+
+## 新增肤色冷暖与色调
+
+v44从原SkinAdjust配置精确取得四张颜色表，按原shader美白→红润→温度→色调顺序执行；每步严格mask×amount>0.001，最终仅一次回线性/HDR余量恢复。`skinTemperature`、`skinTint`范围−100..100，默认0；负值选择冷/绿，正值选择暖/品红，使用现有源空间皮肤mask。原host正负映射、纹理格式/上传和完整mask输入仍未认证，不能据此标记原产品整输入链等价。
+
+原四LUT完整PNG/解码/字节回环通过，CPU/CUDA独立采样误差约3.6e-6，原GLSL用RGB32F保存byte/255值时与Halide误差不超过2.02e-6。RGB8硬件线性采样没有满足同一严格浮点阈值，失败保留而不隐去。两个新参数为0时，134组直接原生C ABI、新旧约7.41GB回读逐字节相等；真实RAW热导出中位数差约0.6%–2.1%，共享机器有界观察不作p95承诺。
+
+新AOT33、参数17、render18，29控件和16296字节C ABI匹配；四原图编译时打包成两个512×512×6常量，实际六份常量逐字节核验，最大24设备缓冲及原内存/对象/native预算未增加。详见 `pixcake-skin-temperature-tint-port.md`。
 
 ## 红润与组合顺序
 

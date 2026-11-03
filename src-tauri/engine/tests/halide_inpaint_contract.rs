@@ -126,8 +126,8 @@ fn inpaint_lookup_is_revision_built_and_composition_remains_one_fused_launch() {
 
 #[test]
 fn inpaint_pipeline_revision_advances_without_parameter_growth() {
-    assert_eq!(pm_engine::HALIDE_PARAMETER_SCHEMA_REVISION, 16);
-    assert_eq!(RENDER_SCHEMA_REVISION, 17);
-    assert_eq!(AOT_PIPELINE_REVISION, 32);
+    assert_eq!(pm_engine::HALIDE_PARAMETER_SCHEMA_REVISION, 17);
+    assert_eq!(RENDER_SCHEMA_REVISION, 18);
+    assert_eq!(AOT_PIPELINE_REVISION, 33);
     assert_eq!(pm_render_contract::RENDER_PARAMETER_FLOATS, 1792);
 }

@@ -16,7 +16,7 @@ struct PortraitControl {
 
 // Same parameter keys as the current Rust editor; no unimplemented PixCake
 // controls are exposed by the restored Qt shell.
-inline constexpr std::array<PortraitControl, 27> kPortraitControls = {{
+inline constexpr std::array<PortraitControl, 29> kPortraitControls = {{
     {"中性灰平整", "skinSmooth", &PmAdjustments::skin_smooth, 0, 100, 1},
     {"祛斑祛痘", "blemish", &PmAdjustments::blemish, 0, 100, 0},
     {"中性灰立体", "neutralGrayStereoscopic", &PmAdjustments::neutral_gray_stereoscopic, 0, 100, 1},
@@ -44,4 +44,6 @@ inline constexpr std::array<PortraitControl, 27> kPortraitControls = {{
     {"嘴巴宽度", "mouthWidth", &PmAdjustments::mouth_width, -100, 100, 3},
     {"牙齿明度", "teethBrightness", &PmAdjustments::teeth_brightness, 0, 100, 2, 70},
     {"牙齿祛黄", "teethDesaturation", &PmAdjustments::teeth_desaturation, 0, 100, 2, 70},
+    {"皮肤冷暖", "skinTemperature", &PmAdjustments::skin_temperature, -100, 100, 1},
+    {"皮肤色调", "skinTint", &PmAdjustments::skin_tint, -100, 100, 1},
 }};

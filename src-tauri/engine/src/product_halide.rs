@@ -25,7 +25,8 @@ use std::sync::{Arc, Mutex, RwLock};
 ///
 /// Each tile must fit the preview envelope because export tiles are validated through
 /// `RenderExtent::preview`. 4096×4096 stays under `MAX_PREVIEW_PIXELS` and keeps the
-/// worker device footprint bounded for 100MP canvases.
+/// worker device footprint bounded for 100MP canvases. CPU cores are capped at
+/// 1024 by the shared chooser to keep each request within the export deadline.
 pub const PRODUCT_EXPORT_TILE_EDGE: u32 = 4_096;
 
 fn inpaint_tiles(source_width: u32, source_height: u32, patches: &[([u32; 4], &[u8])]) -> Result<Vec<([u32; 4], Vec<u8>)>> {
@@ -1359,7 +1360,7 @@ impl ProductHalideEngine {
         let (canvas_w, canvas_h) = params.crop
             .frame(crate::crop::SourceSize { width: source.width, height: source.height })
             .map_err(anyhow::Error::msg)?.native_size();
-        let (tile_w, tile_h) = choose_export_tile_size(canvas_w, canvas_h, tile_edge)?;
+        let (tile_w, tile_h) = choose_export_tile_size(canvas_w, canvas_h, tile_edge, self.backend)?;
         let bytes_per_pixel=if hdr {16u64} else {4};
         let byte_len = usize::try_from(u64::from(canvas_w) * u64::from(canvas_h) * bytes_per_pixel)
             .context("export RGBA byte length overflow")?;
@@ -1443,7 +1444,7 @@ impl ProductHalideEngine {
             .expect("product halide source lock")
             .clone()
             .context("no Halide source loaded")?;
-        let (tile_w, tile_h) = choose_export_tile_size(source.width, source.height, tile_edge)?;
+        let (tile_w, tile_h) = choose_export_tile_size(source.width, source.height, tile_edge, self.backend)?;
         let tiles_x = source.width.div_ceil(tile_w);
         let tiles_y = source.height.div_ceil(tile_h);
         let tile_count = u64::from(tiles_x)
@@ -1789,7 +1790,14 @@ fn choose_export_tile_size(
     canvas_width: u32,
     canvas_height: u32,
     requested_edge: u32,
+    backend: HalideBackend,
 ) -> Result<(u32, u32)> {
+    // A 4096² CPU tile took 7.4s on four cores, exceeding the unchanged 5s deadline.
+    let requested_edge = if backend == HalideBackend::Cpu {
+        requested_edge.min(1024)
+    } else {
+        requested_edge
+    };
     if requested_edge == 0 {
         bail!("export tile edge must be non-zero");
     }
@@ -1906,6 +1914,19 @@ mod patch_tests {
         }}
         assert!(subtract_repair_rect(old,[0,0,100,100]).is_empty());
         assert_eq!(subtract_repair_rect(old,[10,10,2,2]),vec![old]);
+    }
+
+    #[test]
+    fn cpu_export_tiles_fit_the_existing_deadline_work_budget() {
+        assert_eq!(choose_export_tile_size(4688, 7028, 4096, HalideBackend::Cpu).unwrap(), (1024, 1024));
+        for backend in [HalideBackend::Cuda, HalideBackend::Opencl] {
+            assert_eq!(choose_export_tile_size(4688, 7028, 4096, backend).unwrap(), (4096, 4096));
+        }
+        assert_eq!(choose_export_tile_size(127, 95, 4096, HalideBackend::Cpu).unwrap(), (127, 95));
+        assert_eq!(choose_export_tile_size(4688, 7028, 512, HalideBackend::Cpu).unwrap(), (512, 512));
+        assert_eq!(choose_export_tile_size(4688, 7028, 1024, HalideBackend::Cpu).unwrap(), (1024, 1024));
+        assert!(choose_export_tile_size(4688, 7028, 0, HalideBackend::Cpu).is_err());
+        assert!(choose_export_tile_size(0, 7028, 4096, HalideBackend::Cpu).is_err());
     }
 
     #[test]

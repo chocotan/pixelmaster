@@ -1835,6 +1835,8 @@ fn requires_analysis(params: &AdjustParams) -> bool {
         params.skin_glow,
         params.skin_whiten,
         params.skin_ruddy,
+        params.skin_temperature,
+        params.skin_tint,
         params.face_bright,
         params.face_skin_uniform,
         params.body_skin_uniform,
@@ -3574,6 +3576,15 @@ mod tests {
         params.skin_whiten = 50.0;
         assert!(super::requires_analysis(&params));
         params.skin_whiten = 0.0;
+        for value in [-100.0, 100.0] {
+            params.skin_temperature = value;
+            assert!(super::requires_analysis(&params));
+            params.skin_temperature = 0.0;
+            params.skin_tint = value;
+            assert!(super::requires_analysis(&params));
+            params.skin_tint = 0.0;
+            assert!(!super::requires_analysis(&params));
+        }
         params.eye_size = 20.0;
         assert!(super::requires_analysis(&params));
         params.eye_size = 0.0;

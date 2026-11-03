@@ -86,6 +86,8 @@ inline constexpr int kEyeRed = 1609;
 inline constexpr int kNeutralGrayStereoscopic = 1742;
 inline constexpr int kTeethBrightness = 1743;
 inline constexpr int kTeethDesaturation = 1744;
+inline constexpr int kSkinTemperature = 1745;
+inline constexpr int kSkinTint = 1746;
 
 inline Expr finite_or_zero(Expr value) {
   return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);

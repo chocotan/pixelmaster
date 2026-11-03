@@ -42,6 +42,12 @@
 
 用户追加要求其他美颜也直接移植算法，详见 `pixcake-readable-beauty-ports.md`。原`SKIN_RUDDY`与`ruddy_new.png`已替换生产源码中的线性加红公式，在同一sRGB域严格执行美白→红润；v35 CPU/CUDA原色表/顺序/HDR/像素、真实RAW及最终签发已通过：各5项原肤色合同、9项现有人像、3项源图与canonical8/8，通过39项来源和双色表字节校验。v36牙齿美白也已用原 `WhitenTeethV3.frag` 与原Whiten/Bright atlas替换产品自研去饱和/增白公式，并以项目牙齿语义蒙版、主项和两个默认70子项显式适配；CPU/CUDA独立参考最大1 byte、真实RAW+27控件、6项Qt回归、9/9 Halide合同、43项来源和独立包解包运行均通过。原host109/110绑定与ROI仍未认证，见 `pixcake-teeth-whiten-port.md`。亮眼WithPupil的原配置/uniform/3曲线已闭合，真实GLSL与Halide143360RGBA对照、原灰度/8连通重建/byte模糊CPU/CUDA逐字节golden均通过；后续55号extra shader注册、原投影消费端与灰度2x缩小已核对；原网格/ROI、extra资源与采样精度、完整父项及运行时仍缺，尚未生产替换，详见 `pixcake-bright-eye-bindings.md`；不会把原算法核心适配宣称为原产品整功能输入等价。后续已把原亮眼图像算术、显式线性采样、15位灰度、8连通重建step及残差阈值纳入正式 `graph/bright_eye.h`，独立合成标量/最宽路径参考及原GL/原内核golden回归均通过；生产输入缺口继续保留。
 
+## 原肤色冷暖与色调的生产推进
+
+v44已进一步取得原SkinAdjust明确选择的cold/warm/TintGreen/TintMagenta四张512RGB色表，并将同一原 `SKIN_TEMP` / `SKIN_TINT` 两分支接入现有Halide。新增signed−100..100的 `skinTemperature` / `skinTint`，旧项目缺省0；Qt/GPUI共29控件、匹配C ABI与新AOT33。原shader顺序美白→红润→温度→色调保留，默认0旧v43直接C ABI完整约7.41GB回读逐byte一致，三后端实际worker九套合同和RAW十五项源mask/alpha/精确归零通过。
+
+正负色表选择及现有源空间skin mask是明确PixelMaster适配；原host正负映射、纹理上传格式和完整原mask输入仍未认证，既不把原LUT核心进展抹去，也不拿它扩张整功能输入链完成数。原GLSL浮点色表分支实测通过，RGB8硬件采样未满足同一严格浮点门槛的失败保留。详情及最终包/600秒验收见 `pixcake-skin-temperature-tint-port.md`。
+
 ## 逐组移植与验收
 
 - [ ] 皮肤与瑕疵：质感磨皮、高低频、脸/身体水润、皮肤纹理、祛斑祛痘及子项、油光、肤色统一、美白/红润及皱纹等。

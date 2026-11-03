@@ -113,6 +113,8 @@ pub struct PmAdjustments {
     pub eye_red: f32,
     pub teeth_brightness: f32,
     pub teeth_desaturation: f32,
+    pub skin_temperature: f32,
+    pub skin_tint: f32,
 }
 
 // Compile-time ABI layout guard: any field added/resized on PmAdjustments must
@@ -126,6 +128,8 @@ const _: () = {
     assert!(std::mem::offset_of!(PmAdjustments, eye_red) == 16276);
     assert!(std::mem::offset_of!(PmAdjustments, teeth_brightness) == 16280);
     assert!(std::mem::offset_of!(PmAdjustments, teeth_desaturation) == 16284);
+    assert!(std::mem::offset_of!(PmAdjustments, skin_temperature) == 16288);
+    assert!(std::mem::offset_of!(PmAdjustments, skin_tint) == 16292);
     assert!(std::mem::size_of::<PmFrame>() == crate::PM_FRAME_SIZE);
     assert!(std::mem::size_of::<PmBytes>() == crate::PM_BYTES_SIZE);
 };
@@ -239,6 +243,8 @@ unsafe fn params_from_adjustments(adjustments: *const PmAdjustments, mut params:
     params.eye_red = adj.eye_red;
     params.teeth_brightness = adj.teeth_brightness;
     params.teeth_desaturation = adj.teeth_desaturation;
+    params.skin_temperature = adj.skin_temperature;
+    params.skin_tint = adj.skin_tint;
     params
 }
 
@@ -1056,6 +1062,41 @@ mod tests {
         assert_eq!(snapshot.teeth_brightness, 0.0);
         assert_eq!(snapshot.teeth_desaturation, 83.0);
         assert_eq!(restored, document);
+    }
+
+    #[test]
+    fn skin_temperature_tint_native_overlay_and_json_roundtrip() {
+        let mut document = normalized_params_json(br#"{
+            "futureSkin":{"keep":true},"teethBrightness":70,"teethDesaturation":70
+        }"#).unwrap();
+        let defaults = unsafe { effective_params(&mut document, std::ptr::null()) }.unwrap();
+        assert_eq!((defaults.skin_temperature, defaults.skin_tint), (0.0, 0.0));
+        let mut native: PmAdjustments = unsafe { std::mem::zeroed() };
+        native.teeth_brightness = 70.0;
+        native.teeth_desaturation = 70.0;
+        for (temperature, tint) in [(-100.0, 100.0), (100.0, -100.0), (0.0, 0.0)] {
+            native.skin_temperature = temperature;
+            native.skin_tint = tint;
+            let params = unsafe { effective_params(&mut document, &native) }.unwrap();
+            assert_eq!((params.skin_temperature, params.skin_tint), (temperature, tint));
+            assert_eq!(document["skinTemperature"], temperature);
+            assert_eq!(document["skinTint"], tint);
+            assert_eq!(document["futureSkin"]["keep"], true);
+            let saved = serde_json::to_vec(&document).unwrap();
+            let mut restored = normalized_params_json(&saved).unwrap();
+            let snapshot = unsafe { effective_params(&mut restored, std::ptr::null()) }.unwrap();
+            assert_eq!((snapshot.skin_temperature, snapshot.skin_tint), (temperature, tint));
+            assert_eq!(restored, document);
+        }
+        let before = document.clone();
+        for temperature in [true, false] {
+            for invalid in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                native.skin_temperature = if temperature { invalid } else { 0.0 };
+                native.skin_tint = if temperature { 0.0 } else { invalid };
+                assert!(unsafe { effective_params(&mut document, &native) }.is_err());
+                assert_eq!(document, before);
+            }
+        }
     }
 
     #[test]

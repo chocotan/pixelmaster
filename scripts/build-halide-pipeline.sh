@@ -218,6 +218,11 @@ verify_source "src-tauri/pm-halide-worker/halide/generator/graph/skin_whiten.h" 
 verify_source "src-tauri/pm-halide-worker/halide/tests/skin_whiten_contract.cpp" skin_whiten_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-whiten.rgb" skin_whiten_lut_sha256
 verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb" skin_ruddy_lut_sha256
+verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-cold.rgb" skin_cold_lut_sha256
+verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-warm.rgb" skin_warm_lut_sha256
+verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-tint-green.rgb" skin_tint_green_lut_sha256
+verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-tint-magenta.rgb" skin_tint_magenta_lut_sha256
+verify_source "src-tauri/pm-halide-worker/halide/tests/skin_temperature_contract.cpp" skin_temperature_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/tests/skin_color_contract.cpp" skin_color_contract_sha256
 verify_source "src-tauri/pm-halide-worker/halide/generator/graph/teeth_whiten.h" graph_teeth_whiten_sha256
 verify_source "src-tauri/pm-halide-worker/halide/tests/teeth_whiten_contract.cpp" teeth_whiten_contract_sha256
@@ -725,26 +730,33 @@ for mode in preview export; do
   # Match each actual embedded planar buffer to its original asset.
   u5_embedded_lut_buffers="$(python3 - "$build_dir/pm_u5_render_${mode}.halide_generated.cpp" \
       "$source_dir/assets/pixcake/skin-whiten.rgb" "$source_dir/assets/pixcake/skin-ruddy.rgb" \
-      "$source_dir/assets/pixcake/teeth-whiten.rgb" "$source_dir/assets/pixcake/teeth-bright.rgb" <<'PY'
+      "$source_dir/assets/pixcake/teeth-whiten.rgb" "$source_dir/assets/pixcake/teeth-bright.rgb" \
+      "$source_dir/assets/pixcake/skin-cold.rgb" "$source_dir/assets/pixcake/skin-warm.rgb" \
+      "$source_dir/assets/pixcake/skin-tint-green.rgb" "$source_dir/assets/pixcake/skin-tint-magenta.rgb" <<'PY'
 from pathlib import Path
 import re
 import sys
 stub = Path(sys.argv[1]).read_text()
-expected = []
-for path in sys.argv[2:]:
-    raw = Path(path).read_bytes()
+def planar(path):
+    raw = path.read_bytes()
     assert len(raw) == 512 * 512 * 3, 'color atlas size changed'
-    expected.append(b''.join(raw[channel::3] for channel in range(3)))
+    return b''.join(raw[channel::3] for channel in range(3))
+paths = list(map(Path, sys.argv[2:]))
+assert len(paths) == 8, 'original color atlas source set changed'
+expected = [(planar(path), 3) for path in paths[:4]]
+expected += [(planar(paths[4]) + planar(paths[5]), 6),
+             (planar(paths[6]) + planar(paths[7]), 6)]
 arrays = list(re.finditer(r'static const HALIDE_ATTRIBUTE_ALIGN\(32\) uint8_t (_\w+)_data\[\] = \{(.*?)\};', stub, re.S))
 assert len(arrays) == len(expected), 'unexpected embedded color atlas count'
 for array in arrays:
     name, values = array.groups()
     actual = bytes(int(value) for value in re.findall(r'\d+', values))
-    assert actual in expected, 'embedded color atlas differs from original RGB assets'
-    expected.remove(actual)
+    match = next((item for item in expected if item[0] == actual), None)
+    assert match is not None, 'embedded color atlas differs from original RGB assets'
+    expected.remove(match)
     shape = re.search(re.escape(name) + r'_buffer_shape\[\] = \{(.*?)\};', stub, re.S)
     assert shape and re.findall(r'halide_dimension_t\((\d+), (\d+), (\d+)\)', shape[1]) == [
-        ('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')], 'embedded color atlas layout changed'
+        ('0', '512', '1'), ('0', '512', '512'), ('0', str(match[1]), '262144')], 'embedded color atlas layout changed'
 assert not expected, 'original color atlas missing from generated module'
 print(len(arrays))
 PY
@@ -1067,6 +1079,11 @@ graph_skin_whiten_sha256=$(manifest_value graph_skin_whiten_sha256)
 skin_whiten_contract_sha256=$(manifest_value skin_whiten_contract_sha256)
 skin_whiten_lut_sha256=$(manifest_value skin_whiten_lut_sha256)
 skin_ruddy_lut_sha256=$(manifest_value skin_ruddy_lut_sha256)
+skin_cold_lut_sha256=$(manifest_value skin_cold_lut_sha256)
+skin_warm_lut_sha256=$(manifest_value skin_warm_lut_sha256)
+skin_tint_green_lut_sha256=$(manifest_value skin_tint_green_lut_sha256)
+skin_tint_magenta_lut_sha256=$(manifest_value skin_tint_magenta_lut_sha256)
+skin_temperature_contract_sha256=$(manifest_value skin_temperature_contract_sha256)
 skin_color_contract_sha256=$(manifest_value skin_color_contract_sha256)
 graph_teeth_whiten_sha256=$(manifest_value graph_teeth_whiten_sha256)
 teeth_whiten_contract_sha256=$(manifest_value teeth_whiten_contract_sha256)

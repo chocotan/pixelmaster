@@ -50,6 +50,16 @@ CPU候选改为显式 `x86-64-linux-sse41`。宿主及QEMU Penryn/Nehalem已执�
 
 用户已明确连续验收10分钟即可。原三个48小时任务全部主动停止并留STOPPED记录，不计48小时通过。v43已有连续2588.482秒、106轮有效检查点，八类状态各13–14轮、106次空闲恢复、零重启、FD43不变、末次RSS较固定暖机基线增加约22.5MiB，按新600秒标准核验通过。worker/内嵌AOT清单SHA与正式交付相符。新脚本默认600秒，低于600秒仍只是三轮测试器自查；门槛边界自查通过。独立重评报告在 `build/evidence/soak-v43-ten-minute/report.json`，原运行报告未改写，多日稳定性不外推，见 `long-session-soak.md`。
 
+## v44：原肤色冷暖/色调与四核CPU导出
+
+v44按原SkinAdjust配置恢复冷/暖/绿/品红四张LUT，接入原shader温度/色调分支；在同一Halide图按美白→红润→冷暖→色调执行，Qt/GPUI29控件、signed−100..100/default0、C ABI16296、参数17/render18/AOT33齐全。负冷/绿正暖/品红与本项目source skin mask属于明确输入适配，未证明原host正负/上传/mask整链等价。三后端各九套实际像素、Qt6、真实RAW15作用区域/归零/完整JPEG通过，原GL浮点色表分支最大差2.02e-6；RGB8硬件线性采样没有通过同一严格浮点门槛并保留限制。默认0相对v43的134组/7.41GB完全一致，5模块原预算、两卡禁JIT正负控/真实坏native恢复也通过。
+
+四核Debian安装进一步暴露普通4096² CPU tile约7.4秒超过原5秒。已在共享chooser按CPU backend cap1024，实际渲染和计划同步，大预览回退也一致，GPU/HDR/原deadline/AOT图不变。三后端当前客户端九套像素+Qt6、CPU RAW15重跑通过；真实4CPU/HL4/Rayon4安装版Qt/RPC导出4688×7028的neutral、温度正负、tint、组合和Portraiture全通过，普通约26–29秒，Portraiture35.26秒且恰好一次prepare；重复neutral decoded RGB逐字节相等，实际1024²/35块计划通过。
+
+修正Linux最终包在 `build/pixelmaster-qt-release-skin-temperature-tint-v44-cpu-tiles-final/`，tar `10cee5b56f80d2a2a0e57b3662651bac5a818659a24823b76cff9d1758f25f91`；Debian13 CPU包和真实LibRaw依赖交付在 `build/debian-native/v44-trixie-cpu-tiles-final/release/`，app deb `fa2b9b34368ce61cdd4f09af24f357fd4464e2937246e8f0b278329976f715ab`。旧v44修复前包原样保留并标中间产物。原构建来源仍以HEAD加完整diff记录，提交后逐471/512份生产文件核对，不伪称纯commit编译。
+
+新v44自身已完成实际610.396秒/25轮/零重启/FD43的600秒标准；首次7.5秒初始化replay失败未定位，原失败和短诊断保留，后续完整检查通过不冒充已根治该暂态。无48小时任务。统一实际gate为 `build/evidence/v44-skin-temperature-tint/report.json`，详见 `pixcake-skin-temperature-tint-port.md` 和 `cpu-export-tile-budget.md`。
+
 ## 后续已完成的原肤色算法核心
 
 v34已将肤色美白替换为原`whiten.png`色表及`SKIN_WHITEN` shader分支，v35将皮肤红润替换为原`ruddy_new.png`与`SKIN_RUDDY`，在同一sRGB域按原顺序美白→红润。CPU/CUDA独立GL标量参考、HDR、原保护图、零强度、预览/导出/分块及真实RAW均已验证。v35 canonical8/8、各5项原肤色和9项现有人像、各3项源图合同、23项tonecheck通过，来源集合精确39项。两项为零仍与旧版逐字节一致，非零美白兼容性最大1byte量化差明确记录；原runtime可选SKIN_GREY和整产品输入等价仍不冒充已认证。
@@ -84,7 +94,7 @@ v40补齐该空槽遗漏：保留身体关联后将未关联人脸填入空语�
 | 其余美颜族 | 原皮肤子项、轮廓/眼鼻嘴网格、眉发、身体和妆容的完整算法/参数/素材输入与逐项golden仍缺；历史40/358是记录覆盖统计 |
 | 性能收尾 | 分块重复金字塔已实现并通过native/三后端实际worker、Qt RAW及最终Linux/Debian包验收。v42持续吞吐失败已保留；v43默认64寄存器修复后完整RAW持续中位数与原版约差0.27%/0.16%，实际像素/两卡/worker/Qt/RAW资格通过，包按实测验收；原核心14.4ms不代表端到端 |
 | 目标平台认证 | 本机NVIDIA OpenCL及最终Debian13CPU安装通过。新SSE4.1 AOT在无AVX的两个QEMU profile执行通过，正式worker/安装与四公开模型子集验收通过；AMD、物理旧CPU和旧驱动仍未认证，不外推 |
-| 持续运行验收 | 用户要求连续10分钟；v43已完成43分钟/106轮有效检查并按600秒标准通过。旧48小时任务全停，不作为未完成交付条件，不外推多日稳定性 |
+| 持续运行验收 | 用户要求连续10分钟；v43已有43分钟/106轮，新v44自身610秒/25轮均按600秒标准通过。旧48小时任务全停，不作为未完成交付条件，不外推多日稳定性 |
 | 原产品动态等价 | 仍需对应Windows原产品环境与确定输入/参数的framebuffer；Linux独立GL不代替整产品输出 |
 
 详细算法状态见 `pixcake-full-beauty-port.md`、模型记录见 `pixcake-model-recovery.md`。尚未完成原版所有美颜族、正确水润/中性灰生产替换、原194点保护输入、原程序动态逐像素对照；OpenCL本机NVIDIA真机已按上述范围验证，不据此外推未测试厂商/旧驱动或完整原产品等价。

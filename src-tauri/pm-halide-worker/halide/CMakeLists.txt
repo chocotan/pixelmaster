@@ -70,8 +70,26 @@ if(NOT _skin_ruddy_bytes EQUAL 786432 OR
   message(FATAL_ERROR "Original skin-ruddy LUT does not match its verified source")
 endif()
 add_compile_definitions(PM_SKIN_RUDDY_LUT_PATH="${PM_SKIN_RUDDY_LUT}")
+set(PM_SKIN_COLD_LUT "${CMAKE_CURRENT_SOURCE_DIR}/assets/pixcake/skin-cold.rgb")
+set(PM_SKIN_WARM_LUT "${CMAKE_CURRENT_SOURCE_DIR}/assets/pixcake/skin-warm.rgb")
+set(PM_SKIN_TINT_GREEN_LUT "${CMAKE_CURRENT_SOURCE_DIR}/assets/pixcake/skin-tint-green.rgb")
+set(PM_SKIN_TINT_MAGENTA_LUT "${CMAKE_CURRENT_SOURCE_DIR}/assets/pixcake/skin-tint-magenta.rgb")
+set(_pm_COLD_sha "f8113b9bd53057d1ef58f817f973a5f57e67d927a3fb978f0d8a90e6a23fb712")
+set(_pm_WARM_sha "83049ce75c2b68ea70d644b8037dd7231ad2cfd535e0ff7525ec7337d92afb11")
+set(_pm_TINT_GREEN_sha "6b2c95ea7c2f381383020a3444105e46a6968aba812b85ecb304614f0b18937a")
+set(_pm_TINT_MAGENTA_sha "da9d4ecb87b34e50fed98f0966bad8d6ca72e385aebfc7984e46a0c235e5f4d4")
+foreach(kind COLD WARM TINT_GREEN TINT_MAGENTA)
+  set(path "${PM_SKIN_${kind}_LUT}")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+  file(SIZE "${path}" bytes)
+  file(SHA256 "${path}" digest)
+  if(NOT bytes EQUAL 786432 OR NOT digest STREQUAL "${_pm_${kind}_sha}")
+    message(FATAL_ERROR "Original skin ${kind} LUT does not match its verified source")
+  endif()
+  add_compile_definitions(PM_SKIN_${kind}_LUT_PATH="${path}")
+endforeach()
 set_source_files_properties(generator/tone_color.cpp PROPERTIES OBJECT_DEPENDS
-  "${PM_SKIN_WHITEN_LUT};${PM_SKIN_RUDDY_LUT};${PM_TEETH_WHITEN_LUT};${PM_TEETH_BRIGHT_LUT}")
+  "${PM_SKIN_WHITEN_LUT};${PM_SKIN_RUDDY_LUT};${PM_TEETH_WHITEN_LUT};${PM_TEETH_BRIGHT_LUT};${PM_SKIN_COLD_LUT};${PM_SKIN_WARM_LUT};${PM_SKIN_TINT_GREEN_LUT};${PM_SKIN_TINT_MAGENTA_LUT}")
 
 add_halide_generator(pm_generators
   SOURCES
@@ -332,6 +350,17 @@ target_compile_options(pm_skin_color_contract PRIVATE -Wall -Wextra -Wpedantic)
 set_source_files_properties(tests/skin_color_contract.cpp PROPERTIES OBJECT_DEPENDS
   "${PM_SKIN_WHITEN_LUT};${PM_SKIN_RUDDY_LUT}")
 add_test(NAME pm_skin_color_contract COMMAND pm_skin_color_contract)
+add_executable(pm_skin_temperature_contract tests/skin_temperature_contract.cpp)
+target_link_libraries(pm_skin_temperature_contract PRIVATE Halide::Halide)
+target_compile_options(pm_skin_temperature_contract PRIVATE -Wall -Wextra -Wpedantic)
+set_source_files_properties(tests/skin_temperature_contract.cpp PROPERTIES OBJECT_DEPENDS
+  "${PM_SKIN_WHITEN_LUT};${PM_SKIN_RUDDY_LUT};${PM_SKIN_COLD_LUT};${PM_SKIN_WARM_LUT};${PM_SKIN_TINT_GREEN_LUT};${PM_SKIN_TINT_MAGENTA_LUT}")
+add_test(NAME pm_skin_temperature_contract COMMAND pm_skin_temperature_contract)
+if(PM_HALIDE_BACKEND STREQUAL "cuda")
+  add_test(NAME pm_skin_temperature_cuda_contract COMMAND pm_skin_temperature_contract cuda)
+elseif(PM_HALIDE_BACKEND STREQUAL "opencl")
+  add_test(NAME pm_skin_temperature_opencl_contract COMMAND pm_skin_temperature_contract opencl)
+endif()
 add_executable(pm_teeth_whiten_contract tests/teeth_whiten_contract.cpp)
 target_link_libraries(pm_teeth_whiten_contract PRIVATE Halide::Halide)
 target_compile_options(pm_teeth_whiten_contract PRIVATE -Wall -Wextra -Wpedantic)
@@ -362,7 +391,7 @@ add_custom_target(pm_u1_artifacts ALL
           pm_u4_mask_cache pm_u4_render_geometry
           pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr pm_u3_generator_contract
           pm_lightcraft_color_contract pm_portraiture_cpu_contract
-          pm_moisturizing_contract pm_hlfreq_contract pm_skin_whiten_contract pm_skin_color_contract pm_teeth_whiten_contract pm_bright_eye_contract
+          pm_moisturizing_contract pm_hlfreq_contract pm_skin_whiten_contract pm_skin_color_contract pm_skin_temperature_contract pm_teeth_whiten_contract pm_bright_eye_contract
           ${PM_U1_HEADER} ${PM_U1_STMT} ${PM_U1_DEVICE_CODE}
           ${PM_U5_PREVIEW_HEADER} ${PM_U5_PREVIEW_C_SOURCE}
           ${PM_U5_PREVIEW_DEVICE_CODE}

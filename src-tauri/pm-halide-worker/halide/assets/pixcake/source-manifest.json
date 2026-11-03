@@ -41,6 +41,19 @@
     "port_scope": "SKIN_RUDDY immediately after SKIN_WHITEN in the same normalized sRGB domain",
     "private_decoder_material_included": false
   },
+  "temperature_tint": {
+    "scope": "original SKIN_TEMP then SKIN_TINT; explicit target signed controls and existing skin mask; original host sign/upload binding not certified",
+    "config_sha256": "decfd88ababac10a3ddd79be4c0cc0dc45b6843206227ddd76fae3d386fb5da9",
+    "layout": "512x512x3 uint8 row-major RGB, original PNG file row order; no color conversion or flip",
+    "shader_sha256": "c1c8c8994a3c480925da07c8bc8e23e559ddccf901dd901651aef5c486f99ec4",
+    "private_decoder_material_included": false,
+    "assets": [
+      {"asset": "skin-cold.rgb", "member": "pixcake_2/Resources/effect/config/SkinAdjust/cold.png", "config_field": "TempColdPath", "png_sha256": "72cb2465e8fb1b7b902ab78922a73b9df92d4032f4523edec852cd6c2d03ecd5", "pixels_sha256": "f8113b9bd53057d1ef58f817f973a5f57e67d927a3fb978f0d8a90e6a23fb712"},
+      {"asset": "skin-warm.rgb", "member": "pixcake_2/Resources/effect/config/SkinAdjust/warm.png", "config_field": "TempWarmPath", "png_sha256": "1dd3cd3c226bca186732ba79dbe3e1a94eb1b4c2a9bcf3dddba9d5280d26063d", "pixels_sha256": "83049ce75c2b68ea70d644b8037dd7231ad2cfd535e0ff7525ec7337d92afb11"},
+      {"asset": "skin-tint-green.rgb", "member": "pixcake_2/Resources/effect/config/SkinAdjust/TintGreen.png", "config_field": "TintGreenPath", "png_sha256": "5ca78daec8809f7d4a1867728e9daad05e86aac0d53206cf1cc7c06db9cbdedf", "pixels_sha256": "6b2c95ea7c2f381383020a3444105e46a6968aba812b85ecb304614f0b18937a"},
+      {"asset": "skin-tint-magenta.rgb", "member": "pixcake_2/Resources/effect/config/SkinAdjust/TintMagenta.png", "config_field": "TintMagentaPath", "png_sha256": "258c3ffe83f3e3065a9402e85dd5fbb86e846686e73fe0fed44bf03605a549e0", "pixels_sha256": "da9d4ecb87b34e50fed98f0966bad8d6ca72e385aebfc7984e46a0c235e5f4d4"}
+    ]
+  },
   "teeth": {
     "teeth-whiten.rgb": {
       "member": "pixcake_2/Resources/effect/config/TeethWhitenV3/Whiten.png",

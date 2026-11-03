@@ -76,6 +76,8 @@ pub enum ParamField {
     SkinGlow,
     SkinWhiten,
     SkinRuddy,
+    SkinTemperature,
+    SkinTint,
     FaceBright,
     FaceSkinUniform,
     BodySkinUniform,
@@ -178,6 +180,8 @@ impl ParamField {
             Self::SkinGlow => "水润磨皮",
             Self::SkinWhiten => "美白",
             Self::SkinRuddy => "红润",
+            Self::SkinTemperature => "皮肤冷暖",
+            Self::SkinTint => "皮肤色调",
             Self::FaceBright => "面部提亮",
             Self::FaceSkinUniform => "面部肤色统一",
             Self::BodySkinUniform => "身体肤色统一",
@@ -348,6 +352,8 @@ impl ParamField {
             Self::SkinGlow => p.skin_glow,
             Self::SkinWhiten => p.skin_whiten,
             Self::SkinRuddy => p.skin_ruddy,
+            Self::SkinTemperature => p.skin_temperature,
+            Self::SkinTint => p.skin_tint,
             Self::FaceBright => p.face_bright,
             Self::FaceSkinUniform => p.face_skin_uniform,
             Self::BodySkinUniform => p.body_skin_uniform,
@@ -463,6 +469,8 @@ impl ParamField {
             Self::SkinGlow => p.skin_glow = value,
             Self::SkinWhiten => p.skin_whiten = value,
             Self::SkinRuddy => p.skin_ruddy = value,
+            Self::SkinTemperature => p.skin_temperature = value,
+            Self::SkinTint => p.skin_tint = value,
             Self::FaceBright => p.face_bright = value,
             Self::FaceSkinUniform => p.face_skin_uniform = value,
             Self::BodySkinUniform => p.body_skin_uniform = value,
@@ -516,6 +524,8 @@ impl ParamField {
                 | Self::SkinGlow
                 | Self::SkinWhiten
                 | Self::SkinRuddy
+                | Self::SkinTemperature
+                | Self::SkinTint
                 | Self::FaceBright
                 | Self::FaceSkinUniform
                 | Self::BodySkinUniform
@@ -1035,6 +1045,27 @@ impl Render for ResetSlider {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn skin_color_controls_are_signed_independent_and_reset_to_zero() {
+        use super::ParamField::{SkinTemperature, SkinTint};
+        let mut params = pm_engine::AdjustParams::default();
+        for (field, label) in [(SkinTemperature, "皮肤冷暖"), (SkinTint, "皮肤色调")] {
+            assert_eq!(field.label(), label);
+            assert_eq!(field.range(), (-100.0, 100.0, 1.0));
+            assert_eq!(field.default(), 0.0);
+            assert!(field.is_ai());
+            assert!(!field.is_geometry());
+            for value in [-100.0, 100.0] {
+                field.set_ui(&mut params, value);
+                assert_eq!(field.get(&params), value);
+                let other = if field == SkinTemperature { SkinTint } else { SkinTemperature };
+                assert_eq!(other.get(&params), 0.0);
+            }
+            field.set(&mut params, field.default());
+            assert_eq!(field.get(&params), 0.0);
+        }
+    }
+
     #[test]
     fn numeric_input_rejects_non_finite_values() {
         assert_eq!(super::parse_slider_value(" 0.75 "), Some(0.75));

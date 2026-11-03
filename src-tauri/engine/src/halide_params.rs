@@ -6,7 +6,7 @@ use pm_render_contract::{
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 16;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 17;
 
 // 1605..1609 already belong to body skin / eyes / teeth; preserve their owner.
 pub const BW_ENABLED: usize = 1610;
@@ -335,6 +335,8 @@ impl HalideParameterSnapshot {
             (index::SKIN_GLOW, params.skin_glow),
             (index::SKIN_WHITEN, params.skin_whiten),
             (index::SKIN_RUDDY, params.skin_ruddy),
+            (index::SKIN_TEMPERATURE, params.skin_temperature),
+            (index::SKIN_TINT, params.skin_tint),
             (index::FACE_BRIGHT, params.face_bright),
             (index::FACE_SKIN_UNIFORM, params.face_skin_uniform),
             (index::BODY_SKIN_UNIFORM, params.body_skin_uniform),
@@ -452,6 +454,9 @@ fn pack_local_record(block: &mut RenderParameterBlock, record: usize, slot: usiz
 }
 
 pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
+    anyhow::ensure!([params.skin_temperature, params.skin_tint]
+        .iter().all(|value| value.is_finite() && (-100.0..=100.0).contains(value)),
+        "skin temperature and tint must be finite within -100..100");
     anyhow::ensure!([params.teeth_brightness, params.teeth_desaturation]
         .iter().all(|value| (0.0..=100.0).contains(value)), "invalid teeth color settings");
     anyhow::ensure!((0.0..=5.0).contains(&params.hdr_max_ev) && [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,
@@ -496,6 +501,64 @@ pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skin_color_defaults_signed_values_and_packing_are_compatible() {
+        let legacy: AdjustParams = serde_json::from_str(r#"{"skinWhiten":55,"futurePortraitField":42}"#).unwrap();
+        assert_eq!((legacy.skin_temperature, legacy.skin_tint), (0.0, 0.0));
+        let default_block = HalideParameterSnapshot::new(1, legacy, []).unwrap().render_parameters();
+        assert_eq!(default_block.get(indices::SKIN_TEMPERATURE).to_bits(), 0.0f32.to_bits());
+        assert_eq!(default_block.get(indices::SKIN_TINT).to_bits(), 0.0f32.to_bits());
+        for (temperature, tint) in [(-100.0, 100.0), (100.0, -100.0), (-37.5, 18.25)] {
+            let params: AdjustParams = serde_json::from_value(serde_json::json!({
+                "skinTemperature": temperature, "skinTint": tint
+            })).unwrap();
+            let json = serde_json::to_value(params).unwrap();
+            assert_eq!(json["skinTemperature"], temperature);
+            assert_eq!(json["skinTint"], tint);
+            let block = HalideParameterSnapshot::new(1, params, []).unwrap().render_parameters();
+            assert_eq!(block.get(indices::SKIN_TEMPERATURE), temperature);
+            assert_eq!(block.get(indices::SKIN_TINT), tint);
+            assert_eq!(block.get(indices::TEETH_BRIGHTNESS), 70.0);
+            assert_eq!(block.get(indices::TEETH_DESATURATION), 70.0);
+            assert_eq!(block.get(indices::NEUTRAL_GRAY_STEREOSCOPIC), 0.0);
+            assert_eq!(block.as_flat_vec().len(), 1792);
+            block.validate().unwrap();
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -100.01, 100.01] {
+            assert!(HalideParameterSnapshot::new(1, AdjustParams { skin_temperature: value, ..Default::default() }, []).is_err());
+            assert!(HalideParameterSnapshot::new(1, AdjustParams { skin_tint: value, ..Default::default() }, []).is_err());
+        }
+    }
+
+    #[test]
+    fn skin_color_project_snapshots_and_general_presets_preserve_photo_state() {
+        let mut project: crate::project::Project = serde_json::from_value(serde_json::json!({
+            "version": 1, "current": 1, "photos": [
+                {"path": "legacy.jpg", "params": {"futurePortrait": {"enabled": true}}},
+                {"path": "signed.jpg", "params": {"skinTemperature": -65, "skinTint": -23,
+                    "futurePortrait": {"strength": 7}}, "futurePhoto": [1, 2]}
+            ]
+        })).unwrap();
+        assert_eq!((project.photos[0].params.skin_temperature, project.photos[0].params.skin_tint), (0.0, 0.0));
+        let photo = &mut project.photos[1];
+        let snapshot = photo.editor_snapshot();
+        photo.params.skin_temperature = 100.0;
+        photo.params.skin_tint = 100.0;
+        photo.restore_snapshot(&snapshot);
+        let preset = crate::presets::EditPreset::capture("skin excluded".into(), photo.params, photo.curves.clone()).unwrap();
+        assert!(!preset.adjustments.contains_key("skinTemperature"));
+        assert!(!preset.adjustments.contains_key("skinTint"));
+        let (applied, _) = preset.apply(photo.params).unwrap();
+        assert_eq!((applied.skin_temperature, applied.skin_tint), (-65.0, -23.0));
+        let saved = serde_json::to_value(&project).unwrap();
+        assert_eq!(saved["current"], 1);
+        assert_eq!(saved["photos"][0]["params"]["futurePortrait"]["enabled"], true);
+        assert_eq!(saved["photos"][1]["params"]["futurePortrait"]["strength"], 7);
+        assert_eq!(saved["photos"][1]["futurePhoto"], serde_json::json!([1, 2]));
+        let restored: crate::project::Project = serde_json::from_value(saved).unwrap();
+        assert_eq!((restored.photos[1].params.skin_temperature, restored.photos[1].params.skin_tint), (-65.0, -23.0));
+    }
 
     #[test]
     fn teeth_children_keep_legacy_defaults_and_pack_independently() {

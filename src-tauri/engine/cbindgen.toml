@@ -25,6 +25,8 @@ static_assert(offsetof(PmAdjustments, lt_curve_active) == PM_ADJUSTMENTS_LT_CURV
 static_assert(offsetof(PmAdjustments, neutral_gray_stereoscopic) == PM_ADJUSTMENTS_NEUTRAL_GRAY_STEREOSCOPIC_OFFSET);
 static_assert(offsetof(PmAdjustments, teeth_brightness) == 16280);
 static_assert(offsetof(PmAdjustments, teeth_desaturation) == 16284);
+static_assert(offsetof(PmAdjustments, skin_temperature) == 16288);
+static_assert(offsetof(PmAdjustments, skin_tint) == 16292);
 #endif
 """
 

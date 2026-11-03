@@ -866,6 +866,40 @@ fn source_rgb_statistics_contract_is_bounded_finite_and_identity_qualified() {
 }
 
 #[test]
+fn skin_color_slots_preserve_wire_layout_signed_values_and_identity() {
+    use pm_render_contract::{render_parameter_index as index, RenderParameterBlock,
+        RENDER_PARAMETER_FLOATS, RENDER_SCHEMA_REVISION, AOT_PIPELINE_REVISION};
+    assert_eq!((RENDER_SCHEMA_REVISION, AOT_PIPELINE_REVISION), (18, 33));
+    assert_eq!((index::SKIN_TEMPERATURE, index::SKIN_TINT), (1745, 1746));
+    let neutral = RenderParameterBlock::default();
+    assert_eq!(neutral.get(index::SKIN_TEMPERATURE).to_bits(), 0.0f32.to_bits());
+    assert_eq!(neutral.get(index::SKIN_TINT).to_bits(), 0.0f32.to_bits());
+    assert_eq!(RENDER_PARAMETER_FLOATS, 1792);
+    assert_eq!(std::mem::size_of::<RenderParameterBlock>(), 1792 * 4);
+    for slot in [index::SKIN_TEMPERATURE, index::SKIN_TINT] {
+        for value in [-100.0, -37.5, 100.0] {
+            let mut block = neutral;
+            block.set(slot, value);
+            block.validate().unwrap();
+            assert!(!block.bitwise_eq(&neutral), "each skin effect must change render identity");
+            let restored: RenderParameterBlock = serde_json::from_slice(&serde_json::to_vec(&block).unwrap()).unwrap();
+            assert!(block.bitwise_eq(&restored));
+            assert_eq!(restored.get(slot), value);
+            for index in 0..RENDER_PARAMETER_FLOATS {
+                if index != slot {
+                    assert_eq!(block.get(index).to_bits(), neutral.get(index).to_bits());
+                }
+            }
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -100.01, 100.01] {
+            let mut block = neutral;
+            block.set(slot, value);
+            assert!(block.validate().is_err());
+        }
+    }
+}
+
+#[test]
 fn render_parameter_block_default_matches_public_neutral_slots() {
     use pm_render_contract::render_parameter_index as index;
     use pm_render_contract::RenderParameterBlock;

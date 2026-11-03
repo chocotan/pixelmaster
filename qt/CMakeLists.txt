@@ -86,7 +86,7 @@ set(PM_ENGINE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../src-tauri/target/release"
 if(DEFINED ENV{PM_WORKER_DIR} AND NOT "$ENV{PM_WORKER_DIR}" STREQUAL "")
     set(PM_WORKER_DIR "$ENV{PM_WORKER_DIR}" CACHE PATH "sealed Halide worker directory" FORCE)
 else()
-    set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/backend-workers-v43"
+    set(PM_WORKER_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../build/backend-workers-v44"
         CACHE PATH "sealed Halide worker directory")
 endif()
 
