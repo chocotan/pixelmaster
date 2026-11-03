@@ -1,6 +1,6 @@
 # v43默认64寄存器与原PTX回退
 
-当前状态：源码修复、独立运行时/完整RAW稳态、正式canonical、三release worker、三后端Qt/RAW、两卡功能及Linux包实际解包资格全部通过；Debian13 CPU目标安装也通过。真实48小时仍在运行，不能提前签发长期资格。v42文件保持不变，并明确标记其CUDA持续性能未通过；不能将v42的功能通过写成性能通过。
+当前状态：源码修复、独立运行时/完整RAW稳态、正式canonical、三release worker、三后端Qt/RAW、两卡功能及Linux包实际解包资格全部通过；Debian13 CPU目标安装也通过。用户后续将持续验收标准指定为10分钟；v43已有连续2588秒、106轮有效记录满足该标准，48小时任务全部停止，不签发多日资格。v42文件保持不变，并明确标记其CUDA持续性能未通过；不能将v42的功能通过写成性能通过。
 
 ## 触发问题与修复
 
@@ -68,4 +68,4 @@ Debian13真包以apt安装配套LibRaw后安装应用，再 `apt-get check`；�
 
 最终CUDA worker SHA为 `35b4199f4c3ff2ce21f8e0d86e90e13f30b66c44abd0b4d6d86a36d4c9cf7f64`；CPU为 `32e9778c24f94f44fe56a9eeea01cdc0812fa8ecff0972d6b407eec8ffab2f49`；OpenCL为 `e31d69d25c070f6bfcb4dfae719c95f8ca357ffe96ae3232c1b8e502100c83b0`。逐套实际像素与包内执行字节都与这些值相符。
 
-物理旧CPU、旧GPU驱动、sm86及AMD没有新增资格。真实48小时任务按版本独立计时，未结束不标PASS。原194点/中性灰/layout/生产parsing被拒绝的恢复不继续，其余原美颜与亮眼输入缺口见 `full-completion-status.md`，本次加载优化不增加这些算法完成度。
+物理旧CPU、旧GPU驱动、sm86及AMD没有新增资格。连续10分钟验收已按v43现有43分钟实测重新核验，默认脚本改600秒，30秒自查仍不能签发。原48小时报告保留并以STOPPED记录主动停止，不称48小时通过。原194点/中性灰/layout/生产parsing被拒绝的恢复不继续，其余原美颜与亮眼输入缺口见 `full-completion-status.md`，本次加载优化不增加这些算法完成度。

@@ -48,7 +48,7 @@ v43随后匹配原SDK的64寄存器默认上限，并在原 `HL_CUDA_JIT_MAX_REG
 
 CPU候选改为显式 `x86-64-linux-sse41`。宿主及QEMU Penryn/Nehalem已执行SourceBuild全half、普通generator、custom mask和完整prepared Portraiture，两个仿真profile各176份输出与新SSE4.1宿主结果逐byte一致。与旧host编译的SDR最大通道差1byte，HDR最大绝对差7.7486e-7；小图同宿主合同耗时增加约33%–37%，不冒充物理旧CPU性能。无AVX的QEMU Penryn上，现有ORT1.29已实际完成公开SCRFD、106 landmark、YOLOv8n pose和ResNet18 face parsing的Session/Run及全部有限值回读；输出浮点最大差依次1.907e-6、1.192e-7、8.240e-4、2.861e-6，不宣称逐位一致。默认Sapiens2/SegNeXt22、其余模型和物理旧CPU仍未认证；新SSE4.1 worker的Debian13 Qt/RAW安装、AOT32接受/31拒绝及已安装worker Penryn probe/sourceRPC通过。见 `cpu-baseline-qualification.md`。
 
-真实48小时持久worker任务已启动：`b3355c855581c43d284d3e57f028fd615`，5090，冻结v41 worker及AOT身份，报告在 `build/evidence/soak-v41/elapsed48h-v41-01/`。测试器先通过16状态/四次暖机空闲恢复及3轮短自查，真实激活warp/repair、记录每PID显存/RSS/FD、有界参考、逐位回读并校验worker内嵌清单和自身二进制。v42任务 `bd07e8258b8a74f3baf28ec226f2d2a10` 对应功能候选，最终v43另开 `b56bf131db2e14be785b2f1305a1898c9`，分别在 `elapsed48h-v42-01/` 与 `elapsed48h-v43-01/`。三项目前只记录running；未连续elapsed172800秒不签发PASS，版本间不累计时间。工具会话关闭/重载会终止后台任务。见 `long-session-soak.md`。
+用户已明确连续验收10分钟即可。原三个48小时任务全部主动停止并留STOPPED记录，不计48小时通过。v43已有连续2588.482秒、106轮有效检查点，八类状态各13–14轮、106次空闲恢复、零重启、FD43不变、末次RSS较固定暖机基线增加约22.5MiB，按新600秒标准核验通过。worker/内嵌AOT清单SHA与正式交付相符。新脚本默认600秒，低于600秒仍只是三轮测试器自查；门槛边界自查通过。独立重评报告在 `build/evidence/soak-v43-ten-minute/report.json`，原运行报告未改写，多日稳定性不外推，见 `long-session-soak.md`。
 
 ## 后续已完成的原肤色算法核心
 
@@ -84,7 +84,7 @@ v40补齐该空槽遗漏：保留身体关联后将未关联人脸填入空语�
 | 其余美颜族 | 原皮肤子项、轮廓/眼鼻嘴网格、眉发、身体和妆容的完整算法/参数/素材输入与逐项golden仍缺；历史40/358是记录覆盖统计 |
 | 性能收尾 | 分块重复金字塔已实现并通过native/三后端实际worker、Qt RAW及最终Linux/Debian包验收。v42持续吞吐失败已保留；v43默认64寄存器修复后完整RAW持续中位数与原版约差0.27%/0.16%，实际像素/两卡/worker/Qt/RAW资格通过，包按实测验收；原核心14.4ms不代表端到端 |
 | 目标平台认证 | 本机NVIDIA OpenCL及最终Debian13CPU安装通过。新SSE4.1 AOT在无AVX的两个QEMU profile执行通过，正式worker/安装与四公开模型子集验收通过；AMD、物理旧CPU和旧驱动仍未认证，不外推 |
-| 长期稳定 | v41/v42/v43三项真实48h连续运行中，分别有每PID资源/完整回读及来源检查；结束前不标PASS，后续版本另开，不累计旧版本时间 |
+| 持续运行验收 | 用户要求连续10分钟；v43已完成43分钟/106轮有效检查并按600秒标准通过。旧48小时任务全停，不作为未完成交付条件，不外推多日稳定性 |
 | 原产品动态等价 | 仍需对应Windows原产品环境与确定输入/参数的framebuffer；Linux独立GL不代替整产品输出 |
 
 详细算法状态见 `pixcake-full-beauty-port.md`、模型记录见 `pixcake-model-recovery.md`。尚未完成原版所有美颜族、正确水润/中性灰生产替换、原194点保护输入、原程序动态逐像素对照；OpenCL本机NVIDIA真机已按上述范围验证，不据此外推未测试厂商/旧驱动或完整原产品等价。

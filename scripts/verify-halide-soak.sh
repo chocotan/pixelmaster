@@ -5,13 +5,13 @@ umask 077
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
 if (( $# < 3 || $# > 5 )); then
-  printf 'Usage: %s WORKER FINAL_MANIFEST EVIDENCE_DIR [SECONDS=172800] [REST_SECONDS=24]\n' "$0" >&2
+  printf 'Usage: %s WORKER FINAL_MANIFEST EVIDENCE_DIR [SECONDS=600] [REST_SECONDS=24]\n' "$0" >&2
   exit 2
 fi
 worker="$(realpath -e "$1")"
 manifest="$(realpath -e "$2")"
 evidence="$(realpath -m "$3")"
-seconds="${4:-172800}"
+seconds="${4:-600}"
 interval="${5:-24}"
 [[ -x "$worker" && -f "$manifest" && "$seconds" =~ ^[0-9]+$ && "$interval" =~ ^[0-9]+$ ]]
 (( seconds > 0 && interval >= 10 && interval <= 30 ))
@@ -33,9 +33,9 @@ cargo test --manifest-path src-tauri/Cargo.toml -p pm-engine --release \
 python3 - "$evidence/report.json" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))
-assert r['status'] in ('SHORT_CHECK_ONLY', 'PASS_48H'), r
+assert r['status'] in ('SHORT_CHECK_ONLY', 'PASS_10MIN'), r
 assert r['short_check_passed'] or r['gate_passed'], r
 if r['gate_passed']:
-    assert r['qualification_elapsed_seconds'] >= 172800 and r['requested_seconds'] >= 172800
+    assert r['qualification_elapsed_seconds'] >= r['requested_seconds'] >= 600
 print(f"{r['status']} elapsed={r['elapsed_seconds']:.3f}s rounds={r['rounds']} worker_sha256={r['worker_sha256']} manifest_sha256={r['manifest_sha256']}")
 PY

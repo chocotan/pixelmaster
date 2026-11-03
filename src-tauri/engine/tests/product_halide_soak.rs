@@ -1,4 +1,4 @@
-//! Opt-in real elapsed-time qualification; ordinary cargo suites explicitly SKIP.
+//! Opt-in real 10-minute qualification; ordinary cargo suites explicitly SKIP.
 use anyhow::{bail, ensure, Context, Result};
 use pm_engine::{AdjustParams, DecodedImage, ExifInfo, ProductHalideEngine, SourceEncoding};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const FULL_SECONDS: u64 = 48 * 3600;
+const FULL_SECONDS: u64 = 10 * 60;
 const MIB: u64 = 1024 * 1024;
 const W: u32 = 768;
 const H: u32 = 1024;
@@ -404,7 +404,7 @@ fn qualifies(requested: u64, elapsed: f64, rounds: u64) -> bool {
     requested >= FULL_SECONDS
         && elapsed >= FULL_SECONDS as f64
         && elapsed >= requested as f64
-        && rounds >= FULL_SECONDS / 60 * 2
+        && rounds >= requested / 60 * 2
 }
 fn validate_files(r: &Report) -> Result<()> {
     same(
@@ -654,7 +654,7 @@ fn run(r: &mut Report, evidence: &Path, start: Instant, short: bool) -> Result<(
         );
     r.short_check_passed = !r.gate_passed;
     r.status = if r.gate_passed {
-        "PASS_48H"
+        "PASS_10MIN"
     } else {
         "SHORT_CHECK_ONLY"
     }
@@ -667,7 +667,7 @@ fn number(name: &str, default: u64) -> Result<u64> {
 #[test]
 fn elapsed_product_worker_soak() -> Result<()> {
     if std::env::var("PM_HALIDE_RUN_SOAK").as_deref() != Ok("1") {
-        eprintln!("SKIP real 48h Halide soak: set PM_HALIDE_RUN_SOAK=1 explicitly");
+        eprintln!("SKIP real 10-minute Halide soak: set PM_HALIDE_RUN_SOAK=1 explicitly");
         return Ok(());
     }
     let start = Instant::now();
@@ -771,9 +771,11 @@ fn soak_driver_selfcheck() {
     assert!(continuous_clock(60.0, 60.9));
     assert!(!continuous_clock(60.0, 120.0));
     assert!(!continuous_clock(60.0, 0.0));
-    assert!(!qualifies(30, 172900.0, 20000));
-    assert!(!qualifies(FULL_SECONDS, 30.0, 20000));
-    assert!(qualifies(FULL_SECONDS, FULL_SECONDS as f64, 12000));
+    assert!(!qualifies(30, 600.0, 20000));
+    assert!(!qualifies(FULL_SECONDS, 599.0, 20000));
+    assert!(!qualifies(FULL_SECONDS, 600.0, 19));
+    assert!(qualifies(FULL_SECONDS, 600.0, 20));
+    assert!(!qualifies(900, 900.0, 29));
     let base = Sample {
         rss_bytes: 100 * MIB,
         fd_count: 20,
@@ -814,5 +816,7 @@ fn soak_driver_selfcheck() {
     let rounds = FULL_SECONDS / 24 + 2;
     assert!(256 + rounds * 8 + rounds.div_ceil(8) * 2 < 65_536);
     let rounds = FULL_SECONDS / 10 + 2;
+    assert!(256 + rounds * 8 + rounds.div_ceil(8) * 2 < 65_536);
+    let rounds: u64 = 65_536 / 8;
     assert!(256 + rounds * 8 + rounds.div_ceil(8) * 2 >= 65_536);
 }
