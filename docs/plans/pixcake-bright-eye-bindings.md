@@ -73,7 +73,7 @@
 
 ## 原高光重建内核
 
-`GetPupilHighLightMask` `0x143d30dc0` 明确使用边界255、内部0种子、8连通调用 `0x14575e340`，比较灰度差与MaskThreshold后生成byte mask；后续blur走byte专用分派。原函数会将灰度ROI用插值1缩放到调用者指定的N×N，再添加1像素边框；其灰度和byte blur实际核已在下文验证，ROI/resize量化仍未宣称闭合。差值比较明确为 `gray - reconstruction >= MaskThreshold`，等于8时保留255，不是比较原图亮度。
+`GetPupilHighLightMask` `0x143d30dc0` 明确使用边界255、内部0种子、8连通调用 `0x14575e340`，比较灰度差与MaskThreshold后生成byte mask；后续blur走byte专用分派。原函数会将灰度ROI用插值1缩放到调用者指定的N×N，再添加1像素边框；其灰度、resize数值核和byte blur已在下文验证，原ROI来源/完整resize入口及普通resize的原进程MXCSR仍未认证。差值比较明确为 `gray - reconstruction >= MaskThreshold`，等于8时保留255，不是比较原图亮度。
 
 为验证重建本身，只在隔离自有进程运行4569字节的原纯内核，用异常目录精确边界、无RIP数据引用检查、20个直接内存调用白名单限制：只有malloc/memcpy/memset/free适配；没有加载PE、DLL、原入口或其它线程/网络/账户功能，没有Wine。原字节与重定位清单均留在build，不进入git/发布包。
 
@@ -99,12 +99,60 @@
 - 原纵向：无外部调用，保留5个SIMD常量；7728组906962byte精确一致，200px行遍历全部2049组权重，并覆盖短行、尾部和不同对齐。不能将两个中间截断合并为一次浮点round。
 - 组合原横/纵核，坐标表依照已恢复的double→float32半像素位置、nearest-even 11位系数和边界规则构造：169份灰度图共547118byte（含200×200目标）。现有 `graph/hlfreq.h::resize_u8` 在CPU与CUDA分别逐字节一致，无需再写亮眼resize。日志 `resize-image-halide-{cpu,cuda}.log`。
 
-此图像oracle执行的是原横/纵数值核，坐标表由恢复规则构造，**没有执行原resize完整入口或原程序**。整两倍缩小的专用分派、原进程全局MXCSR及原ROI来源仍不因此获证；这些路径不混入上面的普通两tap精确计数。
+此图像oracle执行的是原横/纵数值核，坐标表由恢复规则构造，**没有执行原resize完整入口或原程序**。原进程全局MXCSR及原ROI来源仍不因此获证；整两倍灰度缩小另按下一节独立验证，不混入普通两tap精确计数。
+
+### 灰度整两倍缩小
+
+原插值1的整2倍分派通过u8函数表 `0x148cba450 → 0x141f41200`、执行器 `0x141f58f70` 到行核 `0x141f59420`；channels==1明确进入灰度标量 `0x141f59630..0x141f59657` 与SSE2 `0x141f59c20..0x141f59c6b`，都是四byte求和、加2、右移2。既有注释中的 `0x141f59580/0x141f59850` 实际是RGB路径，不能仅凭这两个地址证明灰度等价。
+
+隔离2112byte的白名单行核/SSE2与常量，原入口不执行。每个后端505份图、539437byte，原核、独立2×2平均、现有Halide CPU/CUDA分别逐byte一致；覆盖标量/SIMD/尾部、未对齐、行padding、全部0..510上下行和组合，原整数核四种MXCSR模式也均一致。仅限正尺寸单通道u8、严格整2倍，不能外推其它通道、accumulator或普通resize的MXCSR。完整入口仍未执行。见忽略目录 `resize2x-report.md`、`resize2x-{cpu,cuda}.log`。
+
+## BaseOption到已知消费接口
+
+基类读取 `0x145756570` 的配置与构造缺省已交叉核对。定义 `H=*(cell+0x270)`、`R=*(cell+0x340)`；二者是不同接口，R指向renderer outer+0x10。
+
+| 字段 | 存储 | 当前配置 | 新对象缺省 |
+| --- | --- | --- | --- |
+| ModelVersion | H+1c DWORD | 显式1 | 1 |
+| UseEyeGrid | H+18 BYTE | 显式true | false |
+| RoiSize | cell+284 DWORD | 显式200 | 200 |
+| ExtraMaskType | cell+28c DWORD | 显式1 | -1 |
+| ForceUseShelter | cell+298 BYTE | 缺项 | false |
+
+bool字段要求JSON bool；RoiSize接受bool/整数/double转int32；另两项接受整数/double转int32。缺项跳过赋值；H在每次基类读取中新建，另三项则保留cell此前值，不能把重读行为一概当作新建缺省。
+
+ExtraMaskType派生cell+288，并复制到R+2b8/+2bc；单眼把宿主额外资源绑定到接口参数槽3。HIGHLIGHT_SCREEN检查的是R+2d0（outer+2e0），创建时false；不能将它与R+2b8（outer+2c8）的额外蒙版开关混淆。原render只有在 `!ExtraMaskEnabled || ForceUseShelter` 时再乘左右遮挡系数；新对象读当前配置会跳过该相乘。这是所读创建/渲染链的静态推导，不是Windows运行时观测，也不证明生命周期没有后续写入。
+
+RoiSize请求N×N目标及检查高光缓存宽高，single-eye使用传入目标的实际宽高，不能据此推导眼部ROI几何。UseEyeGrid=true/version1到达已知双眼可用性检查接口；止于该输入边界，没有恢复原模型、网格或受限194点路径。详细转换地址、15处原字节断言与范围SHA见忽略目录 `build/runtime/bright-eye-binding/base-option-binding.md`，均为普通静态证据。
+
+## 额外蒙版与vertex消费端
+
+原选项文本函数 `0x140bf5850` 的跳表 `0x148bfb4a8` 第1项进入 `0x140bf5991`，原即时字节拼成 `EXTRA_MASK_G`。已恢复的额外蒙版WithPupil短fragment为2868byte，SHA256 `93fa05ad85925f6e58c755f6c329ad487c728b7449269ab09ae3fca1cf4340cf`；静态指针 `0x14b9650c0 → 0x1493ed712` 与原文精确匹配。其额外权重来自独立UV的绿色通道，严格 `>0` 才执行，最终权重按原顺序为 `E * extraGreen * eyeGreen`。
+
+原extra vertex位于 `0x1493e37e4`，142byte，SHA256 `57b3d4bb54856e3ee8138343306b76e86cc6390bd74ae413657a9e8eb2b3fce2`；`u=ap`，没有extra专用矩阵。single-eye将ROI四角按float32倒数乘法归一化成ap，局部眼mask的M则单独覆盖0..1。位置矩阵m为列主序 `[2/W,0,0,0, 0,2/H,0,0, 0,0,-1,0, -1,-1,-0,1]`，W/H已追到传入目标的实际宽高。
+
+消费端实数表达 `u=(X/W,Y/H)`，不额外翻转Y、加半像素或clamp；它要求ROI与目标宽高采用同一坐标基准。CPU倒数乘法与GPU矩阵计算不能宣称逐bit恒等。原字节/指针/常量及人工ROI的float32数学探针通过，详见忽略目录 `extra-vertex-binding.md` 与 `extra-vertex-probe.py`。
+
+随后实际编译执行上述142byte原vertex，对7组人工ROI核对g/r/u：全图、局部、平移、越界、分数坐标共172032个float比较，最大5.96046e-8，33618个区域外像素全部保持严格零，日志 `extra-vertex-gl.log`。这是原投影消费算法的实际GL验证，不是原真实ROI或网格生产者验证。
+
+### 55号注册绑定闭合
+
+当前ExtraMaskEnabled使原shader请求程序编号55，随后已沿显式注册块核实 `0x140bb381a/3821` 取原fragment/vertex指针，`0x140bb38c8 → 0x140bf3fc0` 将其写到描述符+40/+48；`0x140bb38cd` 写编号55，`0x140bb393b → 0x140bf52e0` 把编号/描述符写到factory+88树的节点+20/+28，源码指针位于节点+68/+70。selector `0x140bf2910` 从同一树读取相同字段并传给编译消费接口。原路径精确为 `glsl/BrightEye/BrightEyeWithExtraMask.vert` 和 `glsl/BrightEye/BrightEyeCurveWithPupilAndExtraMask.frag`。
+
+55→上述原文字串的注册路径现已静态闭合，不再只凭指针邻接推断；447条指令/续行字节、路径重建及SHA检查通过，见 `extra-shader-registration.md`、`extra-shader-registration-self-check.md`。这仍是普通PE静态证据，未执行整个factory、观察原Windows缓存或排除运行时改写。
+
+### extra分支图像与采样边界
+
+独立执行原2868byte片段，使用3张原曲线、原饱和度atlas、4组独立extra UV、两种HIGHLIGHT_SCREEN、各4种总强度和子项组合。使用同一批实际GL extra绿色采样值时，Halide CPU/CUDA各524288个RGBA比较通过，最大误差均2.69413e-5（原阈值5e-5）；alpha精确，额外非正值/总强度0/零眼mask合计260288个通道精确保持源值。见 `extra-captured-{cpu,cuda}-final.log`。此合同明确验证采样后的原算法，不宣称额外采样器等价。
+
+初次CUDA逐阶段对照发现曲线从文件直接写data后未标记host dirty，GPU读到零LUT；已在共享读取函数修正，新增中间曲线与最终颜色回归断言，`extra-stage-cpu-cuda-upload.log`通过。该问题仅在忽略目录独立合同中，未改生产renderer。
+
+**理想浮点双线性采样与当前原GL extra采样的严格浮点合同仍失败。** 完整统计每后端524288个RGBA值，最大0.00196779，超过5e-5的CPU/CUDA通道分别17039/17038；显式clamp并量化到8bit时最大差均1byte。后一个输出量化结果不能抹去前一个浮点失败。简单8位系数舍入推断未获证，未据此改算法或放宽原阈值。日志 `extra-output-{cpu,cuda}.log`、初始输入/精度失败均保留。测试GL环境包括本机NVIDIA615.71.09和软件Mesa26.2.4；上述最终计数来自本机上下文，不代表Windows原上下文或所有GPU。
 
 ## 仍未闭合
 
-- 原眼部素材与瞳孔material经过原EyeMaterialInfo网格/ROI渲染，现有106语义mask不能直接宣称等价。原网格输入和遮挡/extra-mask投影仍缺，未恢复被拒绝的194点路径。
-- 高光原ROI来源、整两倍缩小特殊分支及原进程MXCSR仍未核实；RGBA→灰度、普通resize数值核、8连通重建和byte blur已验证，不能把尚未知的ROI输入用亮度阈值猜替。
-- 原8个左右眼control的用户宿主父项处理、完整curve/extra-mask运行时分支，以及整个Windows产品动态对照仍未认证。
+- 原眼部素材与瞳孔material经过原EyeMaterialInfo网格/ROI渲染，现有106语义mask不能直接宣称等价。原网格输入、extra资源生产者及真实方向仍缺；消费端投影另已核对，未恢复被拒绝的194点路径。
+- 高光原ROI来源及普通resize的原进程MXCSR仍未核实；RGBA→灰度、普通resize/灰度整2倍缩小数值核、8连通重建和byte blur已验证，不能把尚未知的ROI输入用亮度阈值猜替。
+- 原8个左右眼control的完整宿主父项、extra资源内容/方向及采样精度、原对象运行时改写，以及整个Windows产品动态对照仍未认证；55号shader静态注册绑定已闭合。
 
 这些恢复结果继续留在忽略build中，不把产品旧 `eyeBright` 公式改名为原版。本页是可复核进展记录，原亮眼生产替换保持未完成。

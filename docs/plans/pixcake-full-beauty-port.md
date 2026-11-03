@@ -40,7 +40,7 @@
 
 ## 其他可读原算法的实际推进
 
-用户追加要求其他美颜也直接移植算法，详见 `pixcake-readable-beauty-ports.md`。原`SKIN_RUDDY`与`ruddy_new.png`已替换生产源码中的线性加红公式，在同一sRGB域严格执行美白→红润；v35 CPU/CUDA原色表/顺序/HDR/像素、真实RAW及最终签发已通过：各5项原肤色合同、9项现有人像、3项源图与canonical8/8，通过39项来源和双色表字节校验。v36牙齿美白也已用原 `WhitenTeethV3.frag` 与原Whiten/Bright atlas替换产品自研去饱和/增白公式，并以项目牙齿语义蒙版、主项和两个默认70子项显式适配；CPU/CUDA独立参考最大1 byte、真实RAW+27控件、6项Qt回归、9/9 Halide合同、43项来源和独立包解包运行均通过。原host109/110绑定与ROI仍未认证，见 `pixcake-teeth-whiten-port.md`。亮眼WithPupil的原配置/uniform/3曲线已闭合，真实GLSL与Halide143360RGBA对照、原灰度/8连通重建/byte模糊CPU/CUDA逐字节golden均通过；原网格/ROI/resize、父项与运行时variant绑定仍缺，尚未生产替换，详见 `pixcake-bright-eye-bindings.md`；不会把原算法核心适配宣称为原产品整功能输入等价。
+用户追加要求其他美颜也直接移植算法，详见 `pixcake-readable-beauty-ports.md`。原`SKIN_RUDDY`与`ruddy_new.png`已替换生产源码中的线性加红公式，在同一sRGB域严格执行美白→红润；v35 CPU/CUDA原色表/顺序/HDR/像素、真实RAW及最终签发已通过：各5项原肤色合同、9项现有人像、3项源图与canonical8/8，通过39项来源和双色表字节校验。v36牙齿美白也已用原 `WhitenTeethV3.frag` 与原Whiten/Bright atlas替换产品自研去饱和/增白公式，并以项目牙齿语义蒙版、主项和两个默认70子项显式适配；CPU/CUDA独立参考最大1 byte、真实RAW+27控件、6项Qt回归、9/9 Halide合同、43项来源和独立包解包运行均通过。原host109/110绑定与ROI仍未认证，见 `pixcake-teeth-whiten-port.md`。亮眼WithPupil的原配置/uniform/3曲线已闭合，真实GLSL与Halide143360RGBA对照、原灰度/8连通重建/byte模糊CPU/CUDA逐字节golden均通过；后续55号extra shader注册、原投影消费端与灰度2x缩小已核对；原网格/ROI、extra资源与采样精度、完整父项及运行时仍缺，尚未生产替换，详见 `pixcake-bright-eye-bindings.md`；不会把原算法核心适配宣称为原产品整功能输入等价。
 
 ## 逐组移植与验收
 
