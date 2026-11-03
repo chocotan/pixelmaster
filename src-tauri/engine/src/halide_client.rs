@@ -273,7 +273,14 @@ impl HalideClient {
                     if self.lifecycle.active_snapshot().is_none() {
                         return Err(error);
                     }
-                    let action = self.record_failure_and_restart_before(deadline)?;
+                    let action = match self.record_failure_and_restart_before(deadline) {
+                        Ok(action) => action,
+                        Err(recovery_error) => {
+                            return Err(error).context(format!(
+                                "Halide worker health failed and recovery failed: {recovery_error:#}"
+                            ));
+                        }
+                    };
                     if action != FailureAction::RestartAndReplay {
                         return Err(error).context("Halide worker health failed terminally");
                     }
@@ -958,7 +965,14 @@ impl HalideClient {
                         error
                     }
                 };
-                let action = self.record_failure_and_restart_before(deadline)?;
+                let action = match self.record_failure_and_restart_before(deadline) {
+                    Ok(action) => action,
+                    Err(recovery_error) => {
+                        return Err(first_error).context(format!(
+                            "{operation} failed and recovery failed: {recovery_error:#}"
+                        ));
+                    }
+                };
                 if action != FailureAction::RestartAndReplay {
                     return Err(first_error).context(format!("{operation} failed terminally"));
                 }

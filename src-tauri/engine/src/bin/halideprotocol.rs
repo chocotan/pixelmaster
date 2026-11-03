@@ -1,7 +1,7 @@
 use anyhow::{bail, Context, Result};
 use pm_engine::{HalideClient, HalideEngine, ShutdownOutcome};
 use pm_render_contract::{
-    ElementType, ErrorCode, FailureAction, MappingDescriptor, MappingRole, RendererState,
+    ElementType, ErrorCode, FailureAction, MappingDescriptor, MappingRole, ProtocolError, RendererState,
     RevisionSnapshot, SealedMemfd, SidecarKind, SidecarRevisions, WireWorkerState,
     AOT_PIPELINE_REVISION, RENDER_SCHEMA_REVISION,
 };
@@ -104,13 +104,13 @@ fn main() -> Result<()> {
     drop(engine);
     let temp_root = protocol_temp_root()?;
     let deadline_detection = verify_stopped_preview_deadline(Path::new(&worker_path))?;
+    verify_restart_spawn_failure(Path::new(&worker_path), &temp_root)?;
     let (recovery_elapsed, exit_detection) =
         verify_automatic_restart_and_sidecar_replay(Path::new(&worker_path), &temp_root)?;
     verify_graceful_shutdown(Path::new(&worker_path))?;
     verify_initial_source_retry(Path::new(&worker_path))?;
     verify_transactional_source_replacement(Path::new(&worker_path))?;
     verify_live_terminal_kill(Path::new(&worker_path))?;
-    verify_restart_spawn_failure(Path::new(&worker_path), &temp_root)?;
 
     println!(
         "{}",
@@ -118,6 +118,7 @@ fn main() -> Result<()> {
             "aot_render": "passed",
             "automatic_restart": "passed",
             "deadline_classification": "passed",
+            "original_failure_preserved": "passed",
             "deadline_detection_ms": deadline_detection.as_secs_f64() * 1000.0,
             "exit_detection_ms": exit_detection.as_secs_f64() * 1000.0,
             "explicit_retry": "passed",
@@ -194,6 +195,9 @@ fn verify_stopped_preview_deadline(worker_path: &Path) -> Result<Duration> {
         )
         .expect_err("a stopped AOT worker must exhaust the original preview deadline");
     let elapsed = started.elapsed();
+    if !matches!(error.downcast_ref::<ProtocolError>(), Some(ProtocolError::Deadline { operation }) if operation == "warmed preview") {
+        bail!("initial preview timeout was replaced by recovery: {error:#}");
+    }
     if !format!("{error:#}")
         .to_ascii_lowercase()
         .contains("deadline")
@@ -564,8 +568,14 @@ fn verify_restart_spawn_failure(worker_path: &Path, temp_root: &Path) -> Result<
     )?;
     std::fs::remove_file(&copy_path)?;
     signal(engine.worker_pid()?, libc::SIGKILL)?;
-    if engine.health().is_ok() || engine.state()? != RendererState::Unavailable {
-        bail!("restart spawn failure did not become terminally Unavailable");
+    let error = engine.health().expect_err("missing worker must fail its restart");
+    let text = format!("{error:#}");
+    if !text.contains("health")
+        || !text.contains("recovery failed")
+        || !text.contains("restart/replay failed")
+        || engine.state()? != RendererState::Unavailable
+    {
+        bail!("restart spawn failure lost the initial health transport error: {error:#}");
     }
     Ok(())
 }
