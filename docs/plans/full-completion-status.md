@@ -76,6 +76,16 @@ v36牙齿旧去饱和/增白公式已替换为原 `WhitenTeethV3.frag` 的Whiten
 
 `bb743cab`错误链修复的debug worker全协议现已补齐，包括实际注入重启与重放、SIGSTOP保留首因、缺失worker、事务替换与显式重试；恢复8.23ms、原300ms门槛不变。49项协议合同、83项无native-capi引擎测试通过（2项原忽略），此前release/native-capi95项结果另留。没有新增48小时任务。
 
+眼白净化/祛红血丝的实际material派发也已补追到三个末端RGB子算子，完成16个原函数、13条调用边和3个vtable绑定核对，以及262,144组供参数值自检。两次mask混合之间的byte截断、有序float加法和第四通道保持已确定；原目标平面/mask/程度/ROI/MXCSR与完整合成仍缺，供参测试不当作原运行时等价。证据见 `build/evidence/next-original-beauty/eye-whiten/pixel-operator/REPORT.md`。
+
+## v45：错误链修复包与同版本更新
+
+v45实际编译了当前engine/AI/Qt，包含 `bb743cab` 原错误保留修复；Linux482份Qt/Rust输入、Debian523份生产/构建输入留证。Linux三后端18/18 Qt、同分析缓存旧/新neutral/signed/reset全RAW JPEG及预览逐字节一致，实际stage/tar/deb解包运行通过。Debian13实际4CPU/HL4/Rayon4的neutral、Portraiture85、冷暖/色调组合、重复neutral导出通过（约25/33/25/25秒），一次prepare、35块计划和release worker health/render错误链检查通过。
+
+新Linux包在 `build/pixelmaster-qt-release-client-errors-v45-final/`，Debian13 CPU包及LibRaw在 `build/debian-native/v45-trixie-client-errors-final/release/`。包版本仍0.1.0，额外实际测试了旧v44→新v45的 `apt-get install --reinstall`，安装文件SHA变为新值，依赖、JPEG/PNG、loader/ORT/sealed worker通过；原八份交付文件和既有校验索引未改。详情见 `v45-release.md`。
+
+本次图、参数17/render18/AOT33、ABI16296和29控件不变；卧蚕/清晰度仍未启用。v44的610秒标准与当前源码包的验收范围分别保留，不声称新功能或旧初始化超时根因已解决。逐条剩余任务见 `remaining-beauty-work.md`，398条记录清单在对应忽略证据目录。
+
 ## 美颜定位更正
 
 v37的局部场/归零验收没有证明人脸点位正确。v38随后发现并修正SCRFD网格半步长偏移、106点模型错误裁剪与二次归一化，以及Qt身体B未填/眼下A恒255导致黑眼圈作用全脸的问题。真实五官人工窗、106点与独立虹膜、八类语义在四组裁剪旋转翻转拉直下的位置合同，以及CPU/CUDA各11项4096实际效果区域检查通过；空间回归中区域外单字节量化差独立记录，没有算作逐字节完全相等。Qt/GPUI共享模型修复，旧AI缓存自动失效。详见 `beauty-coordinate-fix.md`，这仍不等于所有原版算法已移植。
@@ -99,7 +109,7 @@ v40补齐该空槽遗漏：保留身体关联后将未关联人脸填入空语�
 | --- | --- |
 | 原亮眼生产替换 | 已恢复核已入库；仍需经过认证的原grid/ROI、extra资源内容/方向、完整宿主参数与采样契约 |
 | 正确水润/原中性灰/HFLF及原分割输入 | 原194点/姿态/保护图及分割数值等价未完成，相关恢复按上述自动审查拒绝保持停止 |
-| 其余美颜族 | 原卧蚕与8070清晰度数值核、原shader及标量绑定已移入源码并完成三后端/GL合同，但真实模板/face数据、mask/grid/UV/采样或宿主状态仍缺；眼白尚未闭合像素核。HairGloss恢复被自动审查拒绝后停止，不能扩张为所有头发族都被同一次拒绝。历史40/358是记录覆盖统计 |
+| 其余美颜族 | 原卧蚕与8070清晰度数值核、原shader及标量绑定已移入源码并完成三后端/GL合同，但真实模板/face数据、mask/grid/UV/采样或宿主状态仍缺；眼白已定位末端像素子算子，原输入/完整合成仍未闭合。HairGloss恢复被自动审查拒绝后停止，不能扩张为所有头发族都被同一次拒绝。历史40/358是记录覆盖统计 |
 | 性能收尾 | 分块重复金字塔已实现并通过native/三后端实际worker、Qt RAW及最终Linux/Debian包验收。v42持续吞吐失败已保留；v43默认64寄存器修复后完整RAW持续中位数与原版约差0.27%/0.16%，实际像素/两卡/worker/Qt/RAW资格通过，包按实测验收；原核心14.4ms不代表端到端 |
 | 目标平台认证 | 本机NVIDIA OpenCL及最终Debian13CPU安装通过。新SSE4.1 AOT在无AVX的两个QEMU profile执行通过，正式worker/安装与四公开模型子集验收通过；AMD、物理旧CPU和旧驱动仍未认证，不外推 |
 | 持续运行验收 | 用户要求连续10分钟；v43已有43分钟/106轮，新v44自身610秒/25轮均按600秒标准通过。旧48小时任务全停，不作为未完成交付条件，不外推多日稳定性 |
