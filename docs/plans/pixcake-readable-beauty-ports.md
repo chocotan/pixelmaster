@@ -10,9 +10,19 @@
 | 皮肤红润 | 同shader的`SKIN_RUDDY`紧随美白、`RuddyPath= ruddy_new.png`，原512RGB atlas | v35生产接入，CPU/CUDA独立参考、顺序、HDR与实际RAW通过；旧线性红色增量公式删除 |
 | 牙齿美白 | 原`WhitenTeethV3.frag`、原Bright/Whiten两张LUT、`UseGrayFuse=false`、`SoftLightAlpha=0` | 已替换产品旧去饱和/增白公式，添加默认70的祛黄/明度子项；显式使用项目牙齿语义蒙版和强度适配；v36 CPU/CUDA独立参考、真实RAW+27控件、6项Qt回归及独立包解包运行通过；原host dispatch/109/110绑定及ROI仍未认证 |
 | 肤色冷暖/色调 | 原 `SKIN_TEMP` / `SKIN_TINT`、配置选中的cold/warm/TintGreen/TintMagenta四张512RGB LUT | v44实际参数、C ABI、Qt/GPUI两控件接入；原GLSL浮点分支与Halide、CPU/CUDA/OpenCL实际worker9套/新6项及真实RAW15支持区通过，默认0旧v43全字节兼容；signed方向与现有skin mask为明确目标适配，原host上传/正负选择未认证。完整包/600秒资格见新交付记录 |
+| 卧蚕 SilkWorm | 精确原工厂/Program0x3e注册、ChannelType1→G/2→B、原1.14/1.29直接上传、原可读与压缩GLSL | 新 `graph/silkworm.h` 与独立三后端合同完成；每后端589,824RGBA、256通道组合与原GL对照通过。左右181×91mask已解码，真实13顶点/26三角形网格消费契约已找到；原模板/face输入、下缘尾段和宿主状态仍缺，不新增生产控件。见 `pixcake-silkworm-port.md` |
+| 皮肤清晰度 8070 | 精确SharpnessSkin构造、Program0x88/0x22、Count468→4.68、Threshold/255及Radius步长；原红mask unsharp与9点SimpleGauss | 新 `graph/skin_sharpness.h` 三后端各22,528值、原GL数值对照通过；硬件采样与理想插值不相等单独保留，不能冒充全图输入等价。原mask/grid/UV/缩放状态仍缺，既有8069 skinTexture不改。见 `pixcake-skin-sharpness-port.md` |
 | 亮眼 | 已核验7个明文shader、完整BrightEyeWithPupil配置与4张原素材；后续闭合原uniform/3张实际256曲线 | 原GLSL与Halide真实纹理143360RGBA对照通过；原15位灰度、高光8连通重建及byte三角模糊CPU/CUDA对照原纯内核golden逐字节一致；另已核对灰度2x缩小、55号extra shader注册及投影消费端；原核现已纳入正式 `graph/bright_eye.h` 与CPU/CUDA合同；原grid/ROI/extra来源与完整宿主仍缺，尚未替换`eyeBright`/`eyeRed` |
 
 美白仍只声明原`SKIN_WHITEN`分支+原色表的移植；可选`SKIN_GREY`原运行时开关、完整原mask和整管线排序未认证。原程序Windows framebuffer逐字节差分未执行。
+
+## 后续原核与实际输入边界
+
+新增卧蚕与皮肤清晰度使用同一Halide，独立合同入口为 `halide/tests/readable/CMakeLists.txt`，完整源码/原shader SHA与复现命令见两份新计划。生产根CMake、AOT清单、协议/ABI与v44 worker均不改；没有第二像素引擎或未接线控件。原生与可读shader都实际渲染核对，但合成采样一致不能替代真实照片的区域定位。
+
+此前“配置名不等于文件名”或“日志字符串没有LEA引用”的结果仅是有限搜索；本轮从精确名称比较和SSE字符串拷贝找到实际工厂，已闭合两项shader/标量绑定。眉形DeformPoints也已纠正为18个平铺标量，不能称作18组三元组或原人脸关键点编号。
+
+错误链修复 `bb743cab` 的完整debug worker协议已补齐：49项协议合同、83项引擎库测试通过（另2项原忽略）；注入重启/PID变化、sidecar replay、SIGSTOP首因保留、缺失worker、显式重试和事务替换全部通过，恢复8.23ms低于原300ms。它不代表新增生产美颜功能。
 
 ## 新增肤色冷暖与色调
 
@@ -54,4 +64,4 @@ CUDA同一RAW的2732×4096实测也通过：两项归零、原蒙版、背景与
 - `build/runtime/pixcake-teeth-readable-port/`与`binding-audit/`
 - `build/runtime/pixcake-eye-readable-port/`
 
-未通过重新委派绕过此前原194点、中性灰、backend layout和生产分割恢复的自动审查拒绝；这批工作只使用已可读源码与已取得素材。全量原版美颜仍未完成，状态详见 `pixcake-full-beauty-port.md`。
+未通过重新委派绕过此前原194点、中性灰、backend layout和生产分割恢复的自动审查拒绝；后来HairGloss原工厂绑定恢复也被拒绝并保持停止。本轮两项从各自新的精确工厂入口推进，没有恢复这些停止分支；原模板/模型/元数据仅保留消费接口。全量原版美颜仍未完成，状态详见 `pixcake-full-beauty-port.md`。

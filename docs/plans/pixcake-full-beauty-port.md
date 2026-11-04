@@ -48,6 +48,14 @@ v44已进一步取得原SkinAdjust明确选择的cold/warm/TintGreen/TintMagenta
 
 正负色表选择及现有源空间skin mask是明确PixelMaster适配；原host正负映射、纹理上传格式和完整原mask输入仍未认证，既不把原LUT核心进展抹去，也不拿它扩张整功能输入链完成数。原GLSL浮点色表分支实测通过，RGB8硬件采样未满足同一严格浮点门槛的失败保留。详情及最终包/600秒验收见 `pixcake-skin-temperature-tint-port.md`。
 
+## 原卧蚕与皮肤清晰度的组件推进
+
+原 `SilkWorm` 已沿精确工厂和Program0x3e注册闭合G/B通道、直接1.14/1.29上传、alpha与两次混合顺序，移入 `graph/silkworm.h`；三后端各589,824RGBA、256通道组合和原可读/原生GL对照通过。左右原mask和13顶点/26三角形消费契约已取得；模板/face数据、下缘修正尾段及宿主状态仍缺，不新增生产卧蚕控制。见 `pixcake-silkworm-port.md`。
+
+原8070 `SharpnessSkin` 的实际Program0x88/0x22、Count→4.68、Threshold/255、Radius步长和固定面积缩放已辨明，原红mask unsharp与9点模糊核移入 `graph/skin_sharpness.h`。三后端各22,528RGBA、原GL锐化/同采样模糊通过；理想插值与硬件采样不一致的初次失败保留，mask/grid/UV/base采样生产输入仍未闭合，8069 `skinTexture` 不改。见 `pixcake-skin-sharpness-port.md`。
+
+两项独立合同在 `halide/tests/readable`，完整6/6通过；v44生产AOT、ABI/协议、资源预算及旧包不变。它们是实际原数值代码进展，不增加上表“完整原输入链”的计数。此前仅依据文件名或日志LEA引用的阴性结论不再作为不可恢复判断；后续按明确工厂和数据流推进。
+
 ## 逐组移植与验收
 
 - [ ] 皮肤与瑕疵：质感磨皮、高低频、脸/身体水润、皮肤纹理、祛斑祛痘及子项、油光、肤色统一、美白/红润及皱纹等。

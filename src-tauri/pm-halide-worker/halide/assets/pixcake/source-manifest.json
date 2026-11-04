@@ -54,6 +54,46 @@
       {"asset": "skin-tint-magenta.rgb", "member": "pixcake_2/Resources/effect/config/SkinAdjust/TintMagenta.png", "config_field": "TintMagentaPath", "png_sha256": "258c3ffe83f3e3065a9402e85dd5fbb86e846686e73fe0fed44bf03605a549e0", "pixels_sha256": "da9d4ecb87b34e50fed98f0966bad8d6ca72e385aebfc7984e46a0c235e5f4d4"}
     ]
   },
+  "silkworm_component": {
+    "fragment": "SilkWorm.frag",
+    "fragment_record": "glsl/glsl/SilkWorm/SilkWorm.frag",
+    "fragment_sha256": "60b0064706258fb5c45fd8719f262a9f762172e86778a72b31a4aa4b18eaafca",
+    "vertex": "SilkWorm.vert",
+    "vertex_record": "glsl/glsl/SilkWorm/SilkWorm.vert",
+    "vertex_sha256": "98381b580bb713a61c017d106bb4acb6c03e0a483708eaa9655748307711fa11",
+    "native_program": 62,
+    "native_fragment_sha256": "89316958980224895e2e984f5b34b200b6242467336ac61591548aed19b814f4",
+    "native_vertex_sha256": "c65ff4324268cb6acc8e07d9d66a2d0ae3f0b3da8ce012017300e18934b38975",
+    "selected_config": "Makeups/Suit/MU00000002/Eyemakeup/effect.json:Effects[2]",
+    "native_channel_types": {"1": "G", "2": "B"},
+    "normal_factor": 1.1399999856948853,
+    "gamma_factor": 1.2899999618530273,
+    "scope": "original sampled arithmetic, native define/uniform and static program-registration binding; current production does not call this component",
+    "production_enabled": false,
+    "missing_inputs": ["native face and template geometry", "corrected eye-ring math tail", "runtime degree and face attenuation state", "texture crop/sampler/framebuffer contract"],
+    "mask_assets_embedded": false,
+    "private_decoder_material_included": false
+  },
+  "skin_sharpness_component": {
+    "scope": "original non-fetch MASK_R sharpening and nine supplied SimpleGauss samples; current production does not call this component",
+    "production_enabled": false,
+    "native_effect": "SharpnessSkin",
+    "native_param_flag": 8070,
+    "native_programs": {"sharpen": 136, "gauss": 34},
+    "count": 468,
+    "factor": 4.679999828338623,
+    "threshold": 0,
+    "radius": 0.7300000190734863,
+    "fixed_size_contract": "constant area, not longest edge; production sampling/rounding adapter is not implemented",
+    "shaders": [
+      {"asset": "SharpnessWithMask.frag", "record": "glsl/glsl/Sharpness/SharpnessWithMask.frag", "sha256": "08e2b5f0a7f54dd1866336a2889277221575c1225cb8944907fc99ea985c0653"},
+      {"asset": "SharpnessWithMask.vert", "record": "glsl/glsl/Sharpness/SharpnessWithMask.vert", "sha256": "ffe10136b11abca35023b15f324567cabac4d38f10b1d7153a491a52b6649830"},
+      {"asset": "SimpleGauss.frag", "record": "glsl/glsl/Gauss/SimpleGauss.frag", "sha256": "3df0b37445f3acfb4977e84dcf865bb24ceadddaedffde06b3072eb428ea743f"},
+      {"asset": "SimpleGauss.vert", "record": "glsl/glsl/Gauss/SimpleGauss.vert", "sha256": "da9f83c6e74d908ee5b4ba8c7779e633b4a118c28749fb58f250e0ab92b624ca"}
+    ],
+    "missing_inputs": ["native semantic mask and per-face/global grid producer", "source/base/mask UV mapping", "base resize and sampler/framebuffer state", "runtime degree writes"],
+    "private_decoder_material_included": false
+  },
   "teeth": {
     "teeth-whiten.rgb": {
       "member": "pixcake_2/Resources/effect/config/TeethWhitenV3/Whiten.png",

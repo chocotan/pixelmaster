@@ -2,3 +2,9 @@
 *.rgb -text
 SkinAdjustV2.frag -text whitespace=cr-at-eol
 WhitenTeethV3.frag -text whitespace=-blank-at-eol,cr-at-eol
+SilkWorm.frag -text whitespace=cr-at-eol
+SilkWorm.vert -text whitespace=-blank-at-eol,cr-at-eol
+SharpnessWithMask.frag -text whitespace=cr-at-eol
+SharpnessWithMask.vert -text whitespace=cr-at-eol
+SimpleGauss.frag -text whitespace=cr-at-eol
+SimpleGauss.vert -text whitespace=cr-at-eol
