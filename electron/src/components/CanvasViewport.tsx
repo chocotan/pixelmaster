@@ -63,7 +63,12 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    const afterImg = new ImageData(new Uint8ClampedArray(rgba), width, height);
+    const toClamped = (src: Uint8Array): Uint8ClampedArray<ArrayBuffer> =>
+      src.buffer instanceof ArrayBuffer
+        ? new Uint8ClampedArray(src.buffer, src.byteOffset, src.byteLength)
+        : new Uint8ClampedArray(src);
+
+    const afterImg = new ImageData(toClamped(rgba), width, height);
     ctx.putImageData(afterImg, 0, 0);
 
     if (
@@ -75,7 +80,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     ) {
       const splitPx = Math.round(width * splitPos);
       if (splitPx > 0) {
-        const beforeImg = new ImageData(new Uint8ClampedArray(beforeFrame.rgba), width, height);
+        const beforeImg = new ImageData(toClamped(beforeFrame.rgba), width, height);
         const tmp = document.createElement('canvas');
         tmp.width = width;
         tmp.height = height;
@@ -91,7 +96,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       tmp.width = overlayFrame.width;
       tmp.height = overlayFrame.height;
       tmp.getContext('2d')?.putImageData(
-        new ImageData(new Uint8ClampedArray(overlayFrame.rgba), overlayFrame.width, overlayFrame.height),
+        new ImageData(toClamped(overlayFrame.rgba), overlayFrame.width, overlayFrame.height),
         0,
         0,
       );

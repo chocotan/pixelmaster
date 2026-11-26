@@ -524,13 +524,42 @@ impl PixelMasterBridge {
             let (out_w, out_h) = engine
                 .output_size(&params)
                 .unwrap_or((max_width.max(1), max_height.max(1)));
-            let scale = (max_width.max(1) as f64 / out_w.max(1) as f64)
-                .min(max_height.max(1) as f64 / out_h.max(1) as f64)
-                .min(1.0);
-            let target_w = ((out_w as f64 * scale).round() as u32).max(1);
-            let target_h = ((out_h as f64 * scale).round() as u32).max(1);
-
-            let frame = engine.render_rgba(target_w, target_h, &params)?;
+            let full_res = (max_width == 0 && max_height == 0)
+                || (max_width >= out_w && max_height >= out_h);
+            let frame = if full_res {
+                let exceeds_preview = out_w > pm_render_contract::MAX_PREVIEW_WIDTH
+                    || out_h > pm_render_contract::MAX_PREVIEW_HEIGHT
+                    || u64::from(out_w) * u64::from(out_h) > pm_render_contract::MAX_PREVIEW_PIXELS;
+                if exceeds_preview {
+                    engine.export_rgba(&params)?
+                } else {
+                    engine.render_rgba(out_w, out_h, &params)?
+                }
+            } else {
+                let cap_w = if max_width == 0 {
+                    pm_render_contract::MAX_PREVIEW_WIDTH
+                } else {
+                    max_width.min(pm_render_contract::MAX_PREVIEW_WIDTH)
+                };
+                let cap_h = if max_height == 0 {
+                    pm_render_contract::MAX_PREVIEW_HEIGHT
+                } else {
+                    max_height.min(pm_render_contract::MAX_PREVIEW_HEIGHT)
+                };
+                let mut scale = (cap_w as f64 / out_w.max(1) as f64)
+                    .min(cap_h as f64 / out_h.max(1) as f64)
+                    .min(1.0);
+                let est_pixels = (out_w as f64 * scale) * (out_h as f64 * scale);
+                if est_pixels > pm_render_contract::MAX_PREVIEW_PIXELS as f64 {
+                    scale *= (pm_render_contract::MAX_PREVIEW_PIXELS as f64 / est_pixels).sqrt()
+                        * 0.999;
+                }
+                let target_w = ((out_w as f64 * scale).floor() as u32)
+                    .clamp(1, pm_render_contract::MAX_PREVIEW_WIDTH);
+                let target_h = ((out_h as f64 * scale).floor() as u32)
+                    .clamp(1, pm_render_contract::MAX_PREVIEW_HEIGHT);
+                engine.render_rgba(target_w, target_h, &params)?
+            };
             let (hist_r, hist_g, hist_b, hist_luma) =
                 masks::histogram_rgba_bins(&frame.rgba, frame.width, frame.height);
             Ok(RenderOutput {

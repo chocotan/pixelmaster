@@ -71,7 +71,9 @@ export const App: React.FC = () => {
     curves: CurveBank;
     localCurves: Record<string, CurveBank>;
     compare: 'none' | 'before' | 'split';
+    fullRes: boolean;
   } | null>(null);
+  const fullResTimer = useRef<number | null>(null);
   const photoEpoch = useRef(0);
 
   useEffect(() => {
@@ -113,8 +115,8 @@ export const App: React.FC = () => {
             paramsJson: JSON.stringify(initial.params),
             curvesJson: JSON.stringify(initial.curves),
             localCurvesJson: null,
-            maxWidth: 1600,
-            maxHeight: 1080,
+            maxWidth: 0,
+            maxHeight: 0,
             neutralCompare: false,
           });
           setAfterFrame(frame);
@@ -131,12 +133,24 @@ export const App: React.FC = () => {
       nextCurves: CurveBank,
       mode: 'none' | 'before' | 'split',
       nextLocalCurves: Record<string, CurveBank> = localCurves,
+      fullRes = true,
     ) => {
+      if (fullResTimer.current !== null) {
+        window.clearTimeout(fullResTimer.current);
+        fullResTimer.current = null;
+      }
+      if (!fullRes) {
+        fullResTimer.current = window.setTimeout(() => {
+          fullResTimer.current = null;
+          void scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
+        }, 180);
+      }
       pendingRender.current = {
         params: nextParams,
         curves: nextCurves,
         localCurves: nextLocalCurves,
         compare: mode,
+        fullRes,
       };
       if (renderInFlight.current) return;
       renderInFlight.current = true;
@@ -150,12 +164,14 @@ export const App: React.FC = () => {
           const cJson = JSON.stringify(req.curves);
           const lcJson =
             Object.keys(req.localCurves).length > 0 ? JSON.stringify(req.localCurves) : null;
+          const reqMaxW = req.fullRes ? 0 : 2560;
+          const reqMaxH = req.fullRes ? 0 : 2048;
           const after = await window.pixelmaster.renderPreview({
             paramsJson: pJson,
             curvesJson: cJson,
             localCurvesJson: lcJson,
-            maxWidth: 1600,
-            maxHeight: 1080,
+            maxWidth: reqMaxW,
+            maxHeight: reqMaxH,
             neutralCompare: false,
           });
           if (epoch !== photoEpoch.current) break;
@@ -166,8 +182,8 @@ export const App: React.FC = () => {
               paramsJson: pJson,
               curvesJson: cJson,
               localCurvesJson: null,
-              maxWidth: 1600,
-              maxHeight: 1080,
+              maxWidth: reqMaxW,
+              maxHeight: reqMaxH,
               neutralCompare: true,
             });
             if (epoch === photoEpoch.current) {
@@ -272,7 +288,7 @@ export const App: React.FC = () => {
             };
           });
         }
-        void scheduleRender(nextParams, nextCurves, compareMode, localCurves);
+        void scheduleRender(nextParams, nextCurves, compareMode, localCurves, commit);
       }
     },
     [activePhoto, activeIndex, compareMode, localCurves, scheduleRender],
@@ -285,9 +301,7 @@ export const App: React.FC = () => {
         setPhotos((prev) =>
           prev.map((item, i) => (i === activeIndex ? { ...item, localCurves: nextLocal } : item)),
         );
-        if (commit || true) {
-          void scheduleRender(params, curves, compareMode, nextLocal);
-        }
+        void scheduleRender(params, curves, compareMode, nextLocal, commit);
       }
     },
     [activePhoto, activeIndex, params, curves, compareMode, scheduleRender],

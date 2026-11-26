@@ -42,7 +42,7 @@ app.whenReady().then(async () => {
 
       const canvas = await waitFor(() => {
         const c = document.querySelector('canvas');
-        return c && c.width > 0 && c.height > 0 ? c : null;
+        return c && c.width > 500 && c.height > 500 ? c : null;
       });
       const ctx = canvas.getContext('2d');
       const baselinePx = Array.from(ctx.getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data);
