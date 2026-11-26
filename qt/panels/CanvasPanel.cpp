@@ -16,6 +16,7 @@
 #include <QJsonObject>
 #include <QMetaObject>
 #include <QResizeEvent>
+#include <QShortcut>
 #include <QThreadPool>
 #include <QTimer>
 #include <QToolButton>
@@ -75,10 +76,28 @@ CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
     loadingLabel_->setAlignment(Qt::AlignCenter);
     loadingLabel_->setAttribute(Qt::WA_TransparentForMouseEvents);
     loadingLabel_->hide();
+    splitCompareButton_ = new QToolButton(image_);
+    splitCompareButton_->setObjectName(QStringLiteral("splitCompareButton"));
+    splitCompareButton_->setText(tr("分屏对比"));
+    splitCompareButton_->setToolTip(tr("拖动分割线实时对比原图与精修效果 (\\)"));
+    splitCompareButton_->setCheckable(true);
+    splitCompareButton_->setAutoRaise(false);
+    splitCompareButton_->hide();
+    connect(splitCompareButton_, &QToolButton::toggled, this, [this](bool checked) {
+        image_->setSplitCompare(checked);
+        emit statusMessage(checked ? tr("已开启分屏对比（拖动黄色分割线对比原图与精修后）")
+                                   : tr("已关闭分屏对比"));
+    });
+    auto *splitShortcut = new QShortcut(QKeySequence(Qt::Key_Backslash), this);
+    connect(splitShortcut, &QShortcut::activated, this, [this] {
+        if (hasPhoto() && splitCompareButton_->isEnabled()) {
+            splitCompareButton_->toggle();
+        }
+    });
     originalButton_ = new QToolButton(image_);
     originalButton_->setObjectName(QStringLiteral("originalButton"));
-    originalButton_->setText(tr("原图"));
-    originalButton_->setToolTip(tr("按住查看原图"));
+    originalButton_->setText(tr("按住原图"));
+    originalButton_->setToolTip(tr("按住查看完整原图"));
     originalButton_->setAutoRaise(false);
     originalButton_->hide();
     connect(originalButton_, &QToolButton::pressed, this, [this] {
@@ -173,6 +192,7 @@ CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
         geometryFaces_ = 0;
         geometryValues_.clear();
         originalFrame_ = result.original;
+        image_->setComparisonImage(originalFrame_);
         showOriginal_ = false;
         image_->resetView();
         updateZoomLabel();
@@ -238,6 +258,11 @@ void CanvasPanel::clearPhoto() {
     lastFrame_ = originalFrame_ = {};
     sourceMapping_ = lastFrameMapping_ = {};
     image_->setSourceMapping({});
+    image_->setComparisonImage({});
+    if (splitCompareButton_ != nullptr) {
+        splitCompareButton_->setChecked(false);
+    }
+    image_->setSplitCompare(false);
     showOriginal_ = false;
     customBank_.clear();
     customBankWidth_ = customBankHeight_ = 0;
@@ -885,8 +910,14 @@ void CanvasPanel::setCropMode(bool active) {
     if (active) {
         showOriginal_ = false;
         originalButton_->setChecked(false);
+        if (splitCompareButton_ != nullptr) {
+            splitCompareButton_->setChecked(false);
+        }
     }
     originalButton_->setEnabled(!active);
+    if (splitCompareButton_ != nullptr) {
+        splitCompareButton_->setEnabled(!active);
+    }
 }
 
 void CanvasPanel::setMaskOverlay(const QImage &overlay) {
@@ -1012,6 +1043,7 @@ void CanvasPanel::updateZoomLabel() {
     if (sourceWidth_ == 0 || sourceHeight_ == 0 || image_->width() <= 1) {
         zoomLabel_->hide();
         if (originalButton_ != nullptr) originalButton_->hide();
+        if (splitCompareButton_ != nullptr) splitCompareButton_->hide();
         return;
     }
     const int percent = zoomPercent();
@@ -1024,12 +1056,21 @@ void CanvasPanel::updateZoomLabel() {
                      image_->height() - zoomLabel_->height() - 14);
     zoomLabel_->show();
     zoomLabel_->raise();
+    int rightEdge = zoomLabel_->x();
     if (originalButton_ != nullptr) {
         originalButton_->adjustSize();
-        originalButton_->move(zoomLabel_->x() - originalButton_->width() - 8,
+        originalButton_->move(rightEdge - originalButton_->width() - 8,
                               zoomLabel_->y());
         originalButton_->show();
         originalButton_->raise();
+        rightEdge = originalButton_->x();
+    }
+    if (splitCompareButton_ != nullptr) {
+        splitCompareButton_->adjustSize();
+        splitCompareButton_->move(rightEdge - splitCompareButton_->width() - 6,
+                                  zoomLabel_->y());
+        splitCompareButton_->show();
+        splitCompareButton_->raise();
     }
 }
 

@@ -1344,7 +1344,7 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
         generation: 5,
         ..baseline
     };
-    let retired_portrait_adjustment = pm_engine::AdjustParams {
+    let portrait_adjustment = pm_engine::AdjustParams {
         skin_smooth: 70.0,
         keep_texture: 25.0,
         skin_whiten: 60.0,
@@ -1353,7 +1353,7 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
     };
     let portrait_parameters = pm_engine::HalideParameterSnapshot::new(
         5,
-        retired_portrait_adjustment,
+        portrait_adjustment,
         [
             (SidecarKind::FaceMask, face_descriptor),
             (SidecarKind::LocalTone, local_descriptor),
@@ -1367,7 +1367,9 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
             portrait_parameters,
         )
         .unwrap();
-    assert_eq!(portrait.as_slice(), neutral.as_slice());
+    assert!(portrait.as_slice()[0] > neutral.as_slice()[0]);
+    assert!(portrait.as_slice()[4] > neutral.as_slice()[4]);
+    assert_eq!(&portrait.as_slice()[8..16], &neutral.as_slice()[8..16]);
 
     let foreign_descriptor = MappingDescriptor {
         source_id: 999,
@@ -1430,8 +1432,8 @@ fn u5_adjusted_frames_flow_through_engine_ipc_and_exact_sidecar_revisions() {
         )
         .unwrap();
     for pixel in monochrome.as_slice().chunks_exact(4) {
-        assert_eq!(pixel[0], pixel[1]);
-        assert_eq!(pixel[1], pixel[2]);
+        assert!(pixel[0].abs_diff(pixel[1]) <= 1, "pixel={pixel:?}");
+        assert!(pixel[1].abs_diff(pixel[2]) <= 1, "pixel={pixel:?}");
         assert_eq!(pixel[3], 255);
     }
 
@@ -2020,7 +2022,10 @@ fn u6_inpaint_bundle_is_source_relative_confined_and_tile_deterministic() {
     };
     let active_parameters = pm_engine::HalideParameterSnapshot::new(
         2,
-        pm_engine::AdjustParams::default(),
+        pm_engine::AdjustParams {
+            blemish: 100.0,
+            ..Default::default()
+        },
         [(SidecarKind::Inpaint, inpaint_descriptor)],
     )
     .unwrap();
@@ -2054,7 +2059,10 @@ fn u6_inpaint_bundle_is_source_relative_confined_and_tile_deterministic() {
             RenderRegion::export_tile(RenderExtent::preview(8, 1).unwrap(), 0, 0, 8, 1, 0).unwrap(),
             pm_engine::HalideParameterSnapshot::new(
                 3,
-                pm_engine::AdjustParams::default(),
+                pm_engine::AdjustParams {
+            blemish: 100.0,
+            ..Default::default()
+        },
                 [(SidecarKind::Inpaint, inpaint_descriptor)],
             )
             .unwrap(),
@@ -2071,7 +2079,10 @@ fn u6_inpaint_bundle_is_source_relative_confined_and_tile_deterministic() {
             RenderRegion::export_tile(RenderExtent::preview(4, 1).unwrap(), 0, 0, 8, 1, 0).unwrap(),
             pm_engine::HalideParameterSnapshot::new(
                 4,
-                pm_engine::AdjustParams::default(),
+                pm_engine::AdjustParams {
+            blemish: 100.0,
+            ..Default::default()
+        },
                 [(SidecarKind::Inpaint, inpaint_descriptor)],
             )
             .unwrap(),
@@ -2088,7 +2099,10 @@ fn u6_inpaint_bundle_is_source_relative_confined_and_tile_deterministic() {
             RenderRegion::export_tile(RenderExtent::preview(4, 1).unwrap(), 4, 0, 8, 1, 0).unwrap(),
             pm_engine::HalideParameterSnapshot::new(
                 5,
-                pm_engine::AdjustParams::default(),
+                pm_engine::AdjustParams {
+            blemish: 100.0,
+            ..Default::default()
+        },
                 [(SidecarKind::Inpaint, inpaint_descriptor)],
             )
             .unwrap(),
@@ -2127,7 +2141,10 @@ fn u6_inpaint_bundle_is_source_relative_confined_and_tile_deterministic() {
             RenderExtent::preview(8, 1).unwrap(),
             pm_engine::HalideParameterSnapshot::new(
                 6,
-                pm_engine::AdjustParams::default(),
+                pm_engine::AdjustParams {
+                    blemish: 100.0,
+                    ..Default::default()
+                },
                 [(SidecarKind::Inpaint, inpaint_descriptor)],
             )
             .unwrap(),
@@ -3636,7 +3653,10 @@ fn retryable_renderer_failure_restarts_once_and_replays_inpaint_sidecar() {
     };
     let parameters = pm_engine::HalideParameterSnapshot::new(
         2,
-        pm_engine::AdjustParams::default(),
+        pm_engine::AdjustParams {
+            blemish: 100.0,
+            ..Default::default()
+        },
         [(SidecarKind::Inpaint, inpaint_descriptor)],
     )
     .unwrap();

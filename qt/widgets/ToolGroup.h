@@ -34,6 +34,7 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    QLabel *dot_ = nullptr;
     QToolButton *chevron_ = nullptr;
     QToolButton *reset_ = nullptr;
     QWidget *header_ = nullptr;

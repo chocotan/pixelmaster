@@ -21,6 +21,8 @@ private:
     void deleteSelected();
     QJsonObject photo_;
     QListWidget *list_ = nullptr;
+    QLabel *countLabel_ = nullptr;
+    QLabel *emptyHint_ = nullptr;
     QLabel *status_ = nullptr;
     QPushButton *save_ = nullptr;
     QPushButton *load_ = nullptr;

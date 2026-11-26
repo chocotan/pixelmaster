@@ -26,7 +26,7 @@ const RETOUCH_DETECTION_MODEL: &str = "skin_retouch_detection.onnx";
 const RETOUCH_INPAINTING_MODEL: &str = "skin_retouch_inpainting.onnx";
 const RETOUCH_ABPN_MODEL: &str = "skin_retouch_abpn.onnx";
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+sapiens2-pose308+sapiens2-seg1b-logits29+segnext22-protected+modelscope-retouch-b011563+eye-white-iris-v1+sapiens2-matting1b+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v32";
+    "scrfd_2.5g+lm106+sapiens2-pose308+sapiens2-seg1b-logits29+segnext22-protected+modelscope-retouch-b011563+eye-white-iris-v1+sapiens2-matting1b+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v33";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]
@@ -148,7 +148,9 @@ impl NativePhotoAnalyzer {
         // feature exclusions can be baked into its alpha once.
         let retouch_patches = local_tone_bank
             .as_deref()
-            .map(|bank| self.build_retouch_patches(&proxy, &faces, bank, slot_faces, transform))
+            .map(|bank| {
+                self.build_retouch_patches(decoded, &proxy, &faces, bank, slot_faces, transform)
+            })
             .unwrap_or_default();
         self.retoucher = OptionalModel::Unloaded;
 
@@ -306,6 +308,7 @@ impl NativePhotoAnalyzer {
 
     fn build_retouch_patches(
         &mut self,
+        decoded: &pm_engine::DecodedImage,
         image: &image::RgbImage,
         faces: &[Face],
         bank: &[u8],
@@ -328,7 +331,7 @@ impl NativePhotoAnalyzer {
             };
             let patch =
                 compose_retouch_patch(prediction, rect, bank, image.width(), image.height(), slot);
-            patches.push(retouch_patch_to_source(patch, transform));
+            patches.push(retouch_patch_to_source(patch, image, decoded, transform));
         }
         patches
     }
@@ -443,7 +446,12 @@ fn compose_retouch_patch(
     }
 }
 
-fn retouch_patch_to_source(patch: RetouchPatch, transform: ProxyTransform) -> RetouchPatch {
+fn retouch_patch_to_source(
+    patch: RetouchPatch,
+    _proxy: &image::RgbImage,
+    decoded: &pm_engine::DecodedImage,
+    transform: ProxyTransform,
+) -> RetouchPatch {
     if (transform.scale_x - 1.0).abs() < f32::EPSILON
         && (transform.scale_y - 1.0).abs() < f32::EPSILON
     {
@@ -452,8 +460,10 @@ fn retouch_patch_to_source(patch: RetouchPatch, transform: ProxyTransform) -> Re
     let [x, y, width, height] = patch.source_rect;
     let source_x = transform.source_x(x as f32).floor().max(0.0) as u32;
     let source_y = transform.source_y(y as f32).floor().max(0.0) as u32;
-    let source_right = transform.source_x((x + width - 1) as f32).ceil() as u32 + 1;
-    let source_bottom = transform.source_y((y + height - 1) as f32).ceil() as u32 + 1;
+    let source_right = (transform.source_x((x + width - 1) as f32).ceil() as u32 + 1)
+        .min(decoded.width);
+    let source_bottom = (transform.source_y((y + height - 1) as f32).ceil() as u32 + 1)
+        .min(decoded.height);
     let source_width = source_right.saturating_sub(source_x).max(1);
     let source_height = source_bottom.saturating_sub(source_y).max(1);
     let image = image::RgbaImage::from_raw(width, height, patch.rgba).expect("retouch RGBA extent");
@@ -461,7 +471,7 @@ fn retouch_patch_to_source(patch: RetouchPatch, transform: ProxyTransform) -> Re
         &image,
         source_width,
         source_height,
-        image::imageops::FilterType::Triangle,
+        image::imageops::FilterType::CatmullRom,
     );
     RetouchPatch {
         source_rect: [source_x, source_y, source_width, source_height],

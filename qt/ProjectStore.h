@@ -21,6 +21,7 @@ class ProjectStore {
 public:
     static QList<ProjectSummary> listProjects();
     static QString create(const QString &name, QString *error = nullptr);
+    static QString rename(const QString &path, const QString &newName, QString *error = nullptr);
     static bool remove(const QString &path, QString *error = nullptr);
 
     bool load(const QString &path, QString *error = nullptr);
@@ -34,6 +35,7 @@ public:
     QJsonObject photoObject(int index) const;
     QJsonDocument snapshot() const { return document_; }
     bool appendPhotos(const QStringList &paths, QString *error = nullptr);
+    bool removePhoto(int index, QString *error = nullptr);
     void setCurrentIndex(int index);
     void setParam(int index, const QString &key, double value);
     void setObjectParam(int index, const QString &key, const QJsonObject &value);
@@ -43,6 +45,7 @@ public:
     bool isLoaded() const { return !path_.isEmpty(); }
     void clear();
     QString path() const { return path_; }
+    void setPath(const QString &path) { path_ = path; }
     QString name() const;
     int photoCount() const;
     int currentIndex() const;

@@ -885,8 +885,8 @@ extern "C" int pm_u4_source_cache_load_geometry(void *opaque_handle,
     anchor_buffer.fill(0.0f);
     std::memcpy(anchor_buffer.data(), anchors, anchor_values * sizeof(float));
     anchor_buffer.set_host_dirty();
-    const int field_width = std::max(1, (cache->linear.width() + 7) / 8);
-    const int field_height = std::max(1, (cache->linear.height() + 7) / 8);
+    const int field_width = std::max(1, (cache->linear.width() + 3) / 4);
+    const int field_height = std::max(1, (cache->linear.height() + 3) / 4);
     Buffer<float> replacement =
         Buffer<float>::make_interleaved(field_width, field_height, 2);
     int status = pm_u4_warp_build(anchor_buffer.raw_buffer(), anchor_count,
@@ -1202,9 +1202,16 @@ extern "C" int pm_u5_source_cache_render_region(
     Buffer<> frame=hdr ? Buffer<>(Buffer<float>::make_interleaved(int(width),int(height),4))
         : Buffer<>(Buffer<uint32_t>(reinterpret_cast<uint32_t *>(rgba8),int(width),int(height)));
     if (hdr && std::getenv("PM_HALIDE_WORKER_LOG")) std::fprintf(stderr,"[pm-worker] HDR dispatch %ux%u bytes=%zu\n",width,height,byte_len);
-    const bool use_pixcake = canvas_width > 49 && canvas_height > 49 &&
-        (std::abs(parameters[154]) > 0.00001f ||
-         std::abs(parameters[1742]) > 0.00001f);
+    auto active_beauty = [&](int slot) {
+      const float value = parameters[slot];
+      return std::isfinite(value) && std::abs(value) <= 65504.0f &&
+             std::abs(value) > 0.00001f;
+    };
+    const bool use_pixcake = canvas_width >= 4 && canvas_height >= 4 &&
+        (active_beauty(154) || active_beauty(155) || active_beauty(157) ||
+         active_beauty(158) || active_beauty(159) || active_beauty(162) ||
+         active_beauty(163) || active_beauty(1605) || active_beauty(1606) ||
+         active_beauty(1608) || active_beauty(1609) || active_beauty(1742));
     auto render_preview = use_pixcake ? pm_u5_render_pixcake_preview : pm_u5_render_preview;
     auto render_export = use_pixcake ? pm_u5_render_pixcake_export : pm_u5_render_export;
     auto render_hdr = use_pixcake ? pm_u5_render_pixcake_hdr : pm_u5_render_hdr;

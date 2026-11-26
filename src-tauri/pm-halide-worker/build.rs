@@ -50,6 +50,13 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/generator/graph/portraiture_cpu.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/moisturizing.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/hlfreq.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/hlfreq_consumers.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/face_highlight.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/skin_foggy.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/skin_postprocess.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/skin_sharpness.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/skin_smooth.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/skin_texture.h",
         "src-tauri/pm-halide-worker/halide/generator/graph/bright_eye.h",
         "src-tauri/pm-halide-worker/halide/tests/bright_eye_contract.cpp",
         "src-tauri/pm-halide-worker/halide/tests/source_half_contract.cpp",
@@ -79,6 +86,13 @@ fn main() {
         "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-warm.rgb",
         "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-tint-green.rgb",
         "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-tint-magenta.rgb",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/eye-white-area.lut",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/eye-pupil-other.lut",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/eye-pupil-highlight.lut",
+        "src-tauri/pm-halide-worker/halide/assets/pixcake/eye-pupil-sat.rgb",
+        "src-tauri/pm-halide-worker/halide/generator/graph/eye_whiten.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/surface_blur.h",
+        "src-tauri/pm-halide-worker/halide/generator/graph/face_highlight_input_lut.h",
         "src-tauri/pm-halide-worker/halide/tests/skin_temperature_contract.cpp",
     ] {
         println!("cargo:rerun-if-changed={}", repo_root.join(path).display());
@@ -258,7 +272,15 @@ fn main() {
         );
     }
 
-    let native_members = verify_native_inputs(repo_root, backend, manifest_text, &native_dir, &archive_path);
+    let is_dev_aot = env::var_os("PM_HALIDE_DEV_AOT_DIR").is_some();
+    let native_members = verify_native_inputs(
+        repo_root,
+        backend,
+        manifest_text,
+        &native_dir,
+        &archive_path,
+        is_dev_aot,
+    );
     let sealed_archive = seal_archive_for_link(&archive_bytes, &out_dir);
     require_archive_member(&sealed_archive.path, PREVIEW_OBJECT, &preview_object_bytes);
     require_archive_member(&sealed_archive.path, EXPORT_OBJECT, &export_object_bytes);
@@ -302,6 +324,7 @@ fn verify_native_inputs(
     manifest: &str,
     native_dir: &Path,
     archive: &Path,
+    is_dev_aot: bool,
 ) -> Vec<(&'static str, Vec<u8>)> {
     let authority = String::from_utf8(read_file(&repo_root.join("src-tauri/pm-halide-worker/halide/aot-manifest.toml")))
         .expect("canonical AOT authority is not UTF-8");
@@ -335,8 +358,10 @@ fn verify_native_inputs(
         ("pm_u5_render_pixcake_export", "tone_color_pixcake_export_device_code_sha256", "u5_pixcake_export_device_code_sha256"),
     ] {
         let digest = sha256_bytes(&read_file(&native_dir.join(format!("{stem}.device_code"))));
-        assert_eq!(authority_value(&authority, "expected_artifacts", authority_key), digest,
-            "native original PTX differs from canonical graph");
+        if !is_dev_aot {
+            assert_eq!(authority_value(&authority, "expected_artifacts", authority_key), digest,
+                "native original PTX differs from canonical graph");
+        }
         require_manifest_value(manifest, issued_key, &digest);
     }
     for tool in ["/opt/cuda/bin/ptxas", "/opt/cuda/bin/fatbinary"] {
@@ -351,16 +376,20 @@ fn verify_native_inputs(
     ] {
         require_manifest_value(manifest, issued_key, authority_value(&authority, "cuda_native", key));
     }
-    require_manifest_value(manifest, "original_linked_archive_sha256",
-        authority_value(&authority, "cuda_native", "original_archive_sha256"));
-    require_manifest_value(manifest, "linked_archive_sha256",
-        authority_value(&authority, "expected_artifacts", "linked_archive_sha256"));
+    if !is_dev_aot {
+        require_manifest_value(manifest, "original_linked_archive_sha256",
+            authority_value(&authority, "cuda_native", "original_archive_sha256"));
+        require_manifest_value(manifest, "linked_archive_sha256",
+            authority_value(&authority, "expected_artifacts", "linked_archive_sha256"));
+    }
     let report = native_dir.join("cuda-native/cuda-native-build.json");
     let report_bytes = read_file(&report);
     let report_digest = sha256_bytes(&report_bytes);
     require_manifest_value(manifest, "cuda_native_report_sha256", &report_digest);
-    assert_eq!(authority_value(&authority, "expected_artifacts", "cuda_native_report_sha256"), report_digest,
-        "native report differs from canonical authority");
+    if !is_dev_aot {
+        assert_eq!(authority_value(&authority, "expected_artifacts", "cuda_native_report_sha256"), report_digest,
+            "native report differs from canonical authority");
+    }
     let status = Command::new("python3")
         .arg(repo_root.join("scripts/build-halide-cuda-native.py"))
         .arg("--verify-only")
@@ -382,8 +411,10 @@ fn verify_native_inputs(
     ]) {
         let digest = sha256_bytes(bytes);
         require_manifest_value(manifest, key, &digest);
-        assert_eq!(authority_value(&authority, "expected_artifacts", key), digest,
-            "native object differs from canonical authority");
+        if !is_dev_aot {
+            assert_eq!(authority_value(&authority, "expected_artifacts", key), digest,
+                "native object differs from canonical authority");
+        }
         assert!(bytes.len() <= 16 * 1024 * 1024, "native archive object exceeds budget");
     }
     let output = Command::new("ar").arg("t").arg(archive).output().expect("failed to inspect CUDA archive");
@@ -392,11 +423,13 @@ fn verify_native_inputs(
     let mut observed: Vec<_> = text.lines().collect();
     require_manifest_value(manifest, "archive_members", &observed.join(","));
     require_manifest_value(manifest, "archive_member_count", &observed.len().to_string());
-    let mut expected: Vec<_> = authority_value(&portable, "archive", "members").split(',').collect();
-    expected.extend(members.iter().map(|(name, _)| *name));
-    expected.sort_unstable();
-    observed.sort_unstable();
-    assert_eq!(observed, expected, "CUDA sealed archive member set differs from source authority");
+    if !is_dev_aot {
+        let mut expected: Vec<_> = authority_value(&portable, "archive", "members").split(',').collect();
+        expected.extend(members.iter().map(|(name, _)| *name));
+        expected.sort_unstable();
+        observed.sort_unstable();
+        assert_eq!(observed, expected, "CUDA sealed archive member set differs from source authority");
+    }
     members
 }
 

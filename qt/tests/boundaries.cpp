@@ -7,10 +7,13 @@
 #define private public
 #include "MainWindow.h"
 #include "panels/CanvasPanel.h"
+#include "panels/LocalTonePanel.h"
+#include "widgets/CanvasView.h"
 #undef private
 #include "PortraitControls.h"
 #include "PortraitMask.h"
 #include "widgets/ResetSlider.h"
+#include "widgets/ToolGroup.h"
 #include "panels/PortraitPanel.h"
 
 #include <atomic>
@@ -64,11 +67,18 @@ int main(int argc, char **argv) {
         auto *slim = panel.findChild<QSpinBox *>("faceSlimValue");
         auto *temperature = panel.findChild<QSpinBox *>("skinTemperatureValue");
         auto *tint = panel.findChild<QSpinBox *>("skinTintValue");
-        require(target && skin && slim && temperature && tint, "actual face availability controls");
-        require(kPortraitControls.size() == 29 &&
+        auto *keepTexture = panel.findChild<QSpinBox *>("keepTextureValue");
+        auto *keepTextureSlider = panel.findChild<ResetSlider *>("keepTextureSlider");
+        require(target && skin && slim && temperature && tint && keepTexture && keepTextureSlider,
+                "actual face availability controls");
+        require(kPortraitControls.size() == 30 &&
                 kPortraitControls[27].member == &PmAdjustments::skin_temperature &&
-                kPortraitControls[28].member == &PmAdjustments::skin_tint,
+                kPortraitControls[28].member == &PmAdjustments::skin_tint &&
+                kPortraitControls[29].member == &PmAdjustments::keep_texture,
                 "new skin controls append after all original portrait indices");
+        require(kPortraitControls[29].group == 1 && keepTexture->minimum() == 0 &&
+                keepTexture->maximum() == 100 && keepTexture->value() == 50,
+                "keepTexture defaults and group");
         QSignalSpy changes(&panel, &PortraitPanel::portraitChanged);
         for (int index : {27, 28}) {
             const auto &control = kPortraitControls[size_t(index)];
@@ -87,22 +97,34 @@ int main(int argc, char **argv) {
             slider->resetRequested();
             require(spin->value() == 0, "skin slider reset returns to zero");
         }
+        {
+            const qsizetype before = changes.size();
+            keepTexture->setValue(85);
+            require(keepTextureSlider->value() == 85 && changes.size() == before + 1 &&
+                    changes.last()[0].toInt() == 29 && changes.last()[1].toInt() == 85,
+                    "keepTexture dispatches index 29 and value");
+            keepTextureSlider->resetRequested();
+            require(keepTexture->value() == 50, "keepTexture slider reset returns to 50");
+        }
         temperature->setValue(-38);
         tint->setValue(52);
+        keepTexture->setValue(15);
         auto *sections = panel.findChild<QStackedWidget *>();
         auto *reset = sections->widget(1)->findChild<QPushButton *>("portraitReset");
         require(reset != nullptr, "actual skin group reset action");
         reset->click();
-        require(temperature->value() == 0 && tint->value() == 0 &&
+        require(temperature->value() == 0 && tint->value() == 0 && keepTexture->value() == 50 &&
                 panel.findChild<QSpinBox *>("teethBrightnessValue")->value() == 70 &&
                 panel.findChild<QSpinBox *>("teethDesaturationValue")->value() == 70,
                 "skin group reset restores new controls and preserves teeth defaults");
         target->setCurrentIndex(target->findData(5));
-        require(!skin->isEnabled() && !temperature->isEnabled() && !tint->isEnabled() && slim->isEnabled() &&
+        require(!skin->isEnabled() && !temperature->isEnabled() && !tint->isEnabled() &&
+                !keepTexture->isEnabled() && slim->isEnabled() &&
                 target->currentText().contains(QStringLiteral("仅塑形")),
                 "unmapped face explicitly offers only supported reshape controls");
         target->setCurrentIndex(target->findData(0));
-        require(skin->isEnabled() && temperature->isEnabled() && tint->isEnabled() && slim->isEnabled(),
+        require(skin->isEnabled() && temperature->isEnabled() && tint->isEnabled() &&
+                keepTexture->isEnabled() && slim->isEnabled(),
                 "mapped face restores skin and geometry controls");
         target->setCurrentIndex(target->findData(-1));
         require(panel.findChild<QLabel *>("analysisStatus")->text().contains(QStringLiteral("4/6")),
@@ -328,5 +350,41 @@ int main(int argc, char **argv) {
         delete canvas;
         require(onWorker.load(), "destructor drains engine pool before accessing queued future");
     }
-    std::puts("QT_BOUNDARIES_PASS: save failure, close guard, empty/missing source, import sequencing, faceSlim, detail zero, deletion, queued destructor, pending AI result");
+
+    {
+        MainWindow window;
+        if (window.analyzer_) {
+            window.ai_.destroy(window.analyzer_);
+            window.analyzer_ = nullptr;
+        }
+        window.show();
+        require(window.openPhotoFromCli(image) && window.waitForReady(20000),
+                "single-photo open succeeds without loaded project");
+        require(!window.project_.isLoaded() && window.currentPhotoIndex_ < 0,
+                "single-photo mode leaves project unloaded");
+        const QImage baselineSingle = window.canvasFrame_;
+        window.setRightTabFromCli(1);
+        auto *lt = window.localTone_;
+        require(lt != nullptr && lt->toolActions_.size() == 3, "local tone tools exist");
+        lt->scopeChips_[0]->click();
+        require(window.currentLtMask_ == 1, "subject chip activates AI mask in single-photo mode");
+        lt->toolActions_[0]->trigger();
+        require(lt->activeTool() == 0 && window.currentLtMask_ == 0,
+                "arming radial tool clears prior AI mask selection");
+        require(!lt->toneGroup_->isVisible(),
+                "tone sliders remain hidden before a custom mask is created on canvas");
+        auto *view = window.canvas_->image_;
+        const QPoint center = view->imageRect().center().toPoint();
+        QTest::mousePress(view, Qt::LeftButton, Qt::NoModifier, center);
+        QTest::mouseRelease(view, Qt::LeftButton, Qt::NoModifier, center);
+        require(window.waitForReady(20000), "custom mask creation bank finishes");
+        require(window.currentLtMask_ == 7 && lt->toneGroup_->isVisible(),
+                "clicking canvas creates default-sized custom mask and shows tone sliders");
+        lt->sliders_[0]->setValue(85);
+        require(window.waitForReady(20000), "single-photo custom mask tone render settles");
+        require(window.canvasFrame_ != baselineSingle,
+                "custom mask exposure change updates left canvas in single-photo mode");
+        window.close();
+    }
+    std::puts("QT_BOUNDARIES_PASS: save failure, close guard, empty/missing source, import sequencing, faceSlim, detail zero, deletion, queued destructor, pending AI result, single-photo custom mask");
 }

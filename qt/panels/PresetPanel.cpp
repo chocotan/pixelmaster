@@ -17,18 +17,38 @@ PresetPanel::PresetPanel(QWidget *parent) : QWidget(parent) {
     setObjectName(QStringLiteral("presetPanel"));
     auto *layout = new QVBoxLayout(this);
     layout->setContentsMargins(14, 14, 14, 14);
-    layout->setSpacing(8);
+    layout->setSpacing(10);
+    auto *header = new QHBoxLayout;
     auto *title = new QLabel(tr("效果预设"), this);
-    title->setObjectName(QStringLiteral("sectionCaption"));
-    layout->addWidget(title);
-    auto *description = new QLabel(tr("保存全局调色和曲线；保留照片的裁剪、人像与局部蒙版。"), this);
+    title->setObjectName(QStringLiteral("portraitSectionTitle"));
+    countLabel_ = new QLabel(tr("0 项"), this);
+    countLabel_->setObjectName(QStringLiteral("cardMeta"));
+    header->addWidget(title);
+    header->addStretch();
+    header->addWidget(countLabel_);
+    layout->addLayout(header);
+    auto *description = new QLabel(tr("保存全局调色与曲线，智能保留当前照片的裁剪、人像及局部蒙版。"), this);
+    description->setObjectName(QStringLiteral("sectionCaption"));
     description->setWordWrap(true);
     layout->addWidget(description);
     list_ = new QListWidget(this);
     list_->setObjectName(QStringLiteral("presetList"));
     list_->setAccessibleName(tr("已保存的效果预设"));
+    auto *vpLayout = new QVBoxLayout(list_->viewport());
+    vpLayout->setContentsMargins(18, 24, 18, 24);
+    vpLayout->addStretch();
+    emptyHint_ = new QLabel(
+        tr("暂无已保存预设\n\n在「调色」完成影调与曲线调整后\n点击下方「保存当前…」沉淀专属风格"),
+        list_->viewport());
+    emptyHint_->setObjectName(QStringLiteral("emptyStateCard"));
+    emptyHint_->setAlignment(Qt::AlignCenter);
+    emptyHint_->setWordWrap(true);
+    emptyHint_->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    vpLayout->addWidget(emptyHint_);
+    vpLayout->addStretch();
     layout->addWidget(list_, 1);
     auto *row = new QHBoxLayout;
+    row->setSpacing(8);
     save_ = new QPushButton(tr("保存当前…"), this);
     save_->setObjectName(QStringLiteral("presetSave"));
     load_ = new QPushButton(tr("载入文件…"), this);
@@ -37,7 +57,8 @@ PresetPanel::PresetPanel(QWidget *parent) : QWidget(parent) {
     row->addWidget(load_);
     layout->addLayout(row);
     row = new QHBoxLayout;
-    apply_ = new QPushButton(tr("应用"), this);
+    row->setSpacing(8);
+    apply_ = new QPushButton(tr("应用预设"), this);
     apply_->setObjectName(QStringLiteral("presetApply"));
     remove_ = new QPushButton(tr("删除"), this);
     remove_->setObjectName(QStringLiteral("presetDelete"));
@@ -87,6 +108,8 @@ void PresetPanel::refresh() {
         item->setToolTip(preset.isEmpty() ? error : file.absoluteFilePath());
         if (file.absoluteFilePath() == selected) list_->setCurrentItem(item);
     }
+    if (countLabel_) countLabel_->setText(tr("%1 项").arg(list_->count()));
+    if (emptyHint_) emptyHint_->setVisible(list_->count() == 0);
     setPhoto(photo_);
 }
 

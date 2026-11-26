@@ -496,6 +496,38 @@ pub fn list_projects() -> Result<Vec<ProjectSummary>> {
     Ok(projects)
 }
 
+pub fn rename_project(path: &Path, new_name: &str) -> Result<PathBuf> {
+    let root = project_root()?.canonicalize()?;
+    let file = path.canonicalize()?;
+    if file.parent() != Some(root.as_path())
+        || file
+            .extension()
+            .and_then(|v| v.to_str())
+            .map(|v| v.eq_ignore_ascii_case("pmp"))
+            != Some(true)
+    {
+        bail!("only .pmp files inside ~/PixelMaster may be renamed");
+    }
+    let mut safe = new_name
+        .trim()
+        .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    if safe.is_empty() {
+        bail!("project name must not be empty");
+    }
+    let current_stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    if safe == current_stem {
+        return Ok(file);
+    }
+    let mut target = root.join(format!("{safe}.pmp"));
+    let mut suffix = 2;
+    while target.exists() && target.canonicalize().ok().as_ref() != Some(&file) {
+        target = root.join(format!("{safe}-{suffix}.pmp"));
+        suffix += 1;
+    }
+    fs::rename(&file, &target)?;
+    Ok(target)
+}
+
 pub fn remove_project(path: &Path) -> Result<()> {
     let root = project_root()?.canonicalize()?;
     let file = path.canonicalize()?;

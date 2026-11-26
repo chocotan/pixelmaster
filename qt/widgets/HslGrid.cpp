@@ -11,6 +11,8 @@
 #include <QTabBar>
 #include <QVBoxLayout>
 
+#include <QStyle>
+
 namespace {
 const QStringList kColorNames = {QStringLiteral("红色"), QStringLiteral("橙色"),
                                  QStringLiteral("黄色"), QStringLiteral("绿色"),
@@ -22,36 +24,25 @@ constexpr int kHues[8] = {0, 30, 60, 120, 180, 240, 275, 320};
 QColor hueColor(double degrees) {
     int wrapped = qRound(degrees) % 360;
     if (wrapped < 0) wrapped += 360;
-    return QColor::fromHsl(wrapped, 255, 128);
+    return QColor::fromHsl(wrapped, 235, 122);
 }
 
-QString stop(double position, const QColor &color) {
-    return QStringLiteral("stop:%1 %2").arg(position).arg(color.name());
+ResetSlider::TrackMode hslTrackMode(int component) {
+    if (component == 0) return ResetSlider::TrackMode::HslHue;
+    if (component == 1) return ResetSlider::TrackMode::HslSaturation;
+    return ResetSlider::TrackMode::HslLuminance;
 }
 
-// Same tinted-groove styling as the global HSL rows in AdjustmentPanel.
-QString sliderStyle(int component, int hueDegrees) {
-    QStringList stops;
-    if (component == 0) {
-        for (int step = 0; step <= 4; ++step)
-            stops << stop(step / 4.0, hueColor(hueDegrees - 35.0 + step * 17.5));
-    } else if (component == 1) {
-        stops << stop(0.0, QColor::fromHsl(hueDegrees, 0, 128))
-              << stop(1.0, QColor::fromHsl(hueDegrees, 255, 128));
-    } else {
-        stops << stop(0.0, QColor(Qt::black))
-              << stop(0.5, QColor::fromHsl(hueDegrees, 255, 128))
-              << stop(1.0, QColor(Qt::white));
+void updateHslValueBadge(QLabel *label, int value) {
+    label->setText(QString::number(value));
+    const bool mod = (value != 0);
+    if (label->property("modified").toBool() != mod) {
+        label->setProperty("modified", mod);
+        if (auto *style = label->style()) {
+            style->unpolish(label);
+            style->polish(label);
+        }
     }
-    return QStringLiteral(
-               "QSlider::groove:horizontal{height:6px;border-radius:3px;"
-               "background:qlineargradient(x1:0,y1:0,x2:1,y2:0,%1);}"
-               "QSlider::handle:horizontal{width:14px;height:14px;margin:-5px "
-               "0;border-radius:7px;background:%2;border:1px solid %3;}"
-               "QSlider::sub-page:horizontal{background:transparent;}")
-        .arg(stops.join(QLatin1Char(' ')))
-        .arg(QLatin1String(Theme::Colors::kText))
-        .arg(QLatin1String(Theme::Colors::kLineStrong));
 }
 } // namespace
 
@@ -74,18 +65,20 @@ HslGrid::HslGrid(QWidget *parent) : QWidget(parent) {
         row->setSpacing(8);
         auto *swatch = new QLabel(rowWidget);
         swatch->setObjectName(QStringLiteral("hslSwatch"));
-        swatch->setFixedSize(16, 16);
+        swatch->setFixedSize(14, 14);
         swatch->setStyleSheet(
-            QStringLiteral("background:%1;")
+            QStringLiteral("background:%1;border:1.5px solid #141418;border-radius:7px;")
                 .arg(hueColor(kHues[sector]).name()));
         auto *label = new QLabel(kColorNames[sector], rowWidget);
         label->setObjectName(QStringLiteral("rowLabel"));
-        label->setFixedWidth(46);
+        label->setFixedWidth(44);
         auto *valueLabel = new QLabel(QStringLiteral("0"), rowWidget);
         valueLabel->setObjectName(QStringLiteral("hslValue"));
-        valueLabel->setFixedWidth(42);
+        valueLabel->setFixedWidth(44);
         valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
         auto *slider = new ResetSlider(Qt::Horizontal, rowWidget);
+        slider->setFixedHeight(20);
+        slider->setHueDegrees(kHues[sector]);
         row->addWidget(swatch);
         row->addWidget(label);
         row->addWidget(slider, 1);
@@ -97,7 +90,7 @@ HslGrid::HslGrid(QWidget *parent) : QWidget(parent) {
                 [this, sector, valueLabel](int value) {
                     const int component = componentTabs_->currentIndex();
                     values_[sector][component] = value;
-                    valueLabel->setText(QString::number(value));
+                    updateHslValueBadge(valueLabel, value);
                     emit changed(sector, component, value);
                 });
     }
@@ -117,7 +110,7 @@ void HslGrid::setValue(int sector, int component, int value) {
     if (component == componentTabs_->currentIndex()) {
         const QSignalBlocker blocker(sliders_[sector]);
         sliders_[sector]->setValue(values_[sector][component]);
-        valueLabels_[sector]->setText(QString::number(values_[sector][component]));
+        updateHslValueBadge(valueLabels_[sector], values_[sector][component]);
     }
 }
 
@@ -130,10 +123,11 @@ void HslGrid::reset() {
 
 void HslGrid::loadComponent(int component) {
     if (component < 0 || component >= 3) return;
+    const auto mode = hslTrackMode(component);
     for (int sector = 0; sector < 8; ++sector) {
         const QSignalBlocker blocker(sliders_[sector]);
         sliders_[sector]->setValue(values_[sector][component]);
-        sliders_[sector]->setStyleSheet(sliderStyle(component, kHues[sector]));
-        valueLabels_[sector]->setText(QString::number(values_[sector][component]));
+        sliders_[sector]->setTrackMode(mode);
+        updateHslValueBadge(valueLabels_[sector], values_[sector][component]);
     }
 }

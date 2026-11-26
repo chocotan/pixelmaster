@@ -454,6 +454,77 @@ int main() {
   require(padded_warp(44, 56, 0) > 1.0f && padded_warp(57, 56, 0) < -1.0f,
           "negative slim expands cheeks instead of reusing a stale positive field");
 
+  anchors.fill(0.0f);
+  int mls_pin_count = 0;
+  for (float yy : {0.4f, 0.45f, 0.5f}) {
+    // Move only the left cheek while pinning nose midline and right cheek.
+    anchors(0, mls_pin_count) = 0.35f;
+    anchors(1, mls_pin_count) = yy;
+    anchors(2, mls_pin_count) = 0.348f;
+    anchors(3, mls_pin_count++) = yy;
+    for (float pin_x : {0.40f, 0.45f}) {
+      anchors(0, mls_pin_count) = pin_x;
+      anchors(1, mls_pin_count) = yy;
+      anchors(2, mls_pin_count) = pin_x;
+      anchors(3, mls_pin_count++) = yy;
+    }
+  }
+  anchors.set_host_dirty();
+  require(pm_u4_warp_build(anchors.raw_buffer(), mls_pin_count, 1024, 1024,
+                           local_warp.raw_buffer()) == 0 &&
+              local_warp.copy_to_host() == 0,
+          "PixCake Rigid MLS asymmetric pinned field executes");
+  require(local_warp(44, 56, 0) < -1.4f &&
+              std::abs(local_warp(51, 56, 0)) < 0.25f &&
+              std::abs(local_warp(57, 56, 0)) < 0.20f,
+          "PixCake Rigid MLS moves active cheek while holding pinned nose and opposite cheek stationary");
+
+  // Mode B (PixCake analytical EyeRefine + Local_Warp + protected organs).
+  anchors.fill(0.0f);
+  anchors(0, 0) = -10.0f;
+  anchors(1, 0) = 2.0f;
+  anchors(2, 0) = 1.0f;
+  anchors(3, 0) = 0.0f;
+  anchors(0, 1) = 0.35f;
+  anchors(1, 1) = 0.50f;
+  anchors(2, 1) = 0.08f;
+  anchors(3, 1) = 0.07f;
+  anchors(0, 3) = 0.50f;
+  anchors(1, 3) = 0.65f;
+  anchors(2, 3) = 0.08f;
+  anchors(3, 3) = 0.05f;
+  // Op 0: EyeRefine radial magnification at (0.35, 0.50).
+  anchors(0, 4) = 1.0f;
+  anchors(1, 4) = 0.35f;
+  anchors(2, 4) = 0.50f;
+  anchors(3, 4) = 0.0f;
+  anchors(0, 5) = 0.06f;
+  anchors(1, 5) = 0.06f;
+  anchors(2, 5) = 0.16f;
+  anchors(3, 5) = 0.0f;
+  // Op 1: Cheek push at (0.28, 0.65) with eye + mouth protection.
+  anchors(0, 6) = 2.0f;
+  anchors(1, 6) = 0.28f;
+  anchors(2, 6) = 0.65f;
+  anchors(3, 6) = 5.0f;
+  anchors(0, 7) = 0.26f;
+  anchors(1, 7) = 0.20f;
+  anchors(2, 7) = 0.02f;
+  anchors(3, 7) = 0.0f;
+  anchors.set_host_dirty();
+  require(pm_u4_warp_build(anchors.raw_buffer(), 64, 1024, 1024,
+                           local_warp.raw_buffer()) == 0 &&
+              local_warp.copy_to_host() == 0,
+          "Mode B PixCake analytical warp builds cleanly");
+  require(local_warp(42, 64, 0) > 1.0f && local_warp(47, 64, 0) < -1.0f,
+          "Mode B eye magnification pulls radially toward pupil center");
+  require(local_warp(38, 83, 0) < -5.0f,
+          "Mode B cheek push moves outer cheek contour");
+  require(std::abs(local_warp(64, 83, 0)) < 1e-4f &&
+              std::abs(local_warp(64, 83, 1)) < 1e-4f &&
+              local_warp(0, 0, 0) == 0.0f && local_warp(127, 127, 1) == 0.0f,
+          "Mode B keeps protected mouth and distant background strictly stationary");
+
   Buffer<uint8_t> byte_input(5), byte_output(5);
   for (int index = 0; index < 5; ++index)
     byte_input(index) = static_cast<uint8_t>(index * 51);

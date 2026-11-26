@@ -24,6 +24,22 @@ public:
     };
 
     void setImage(const QImage &image);
+    void setComparisonImage(const QImage &before) {
+        comparisonImage_ = before;
+        update();
+    }
+    void setSplitCompare(bool enabled) {
+        if (splitCompare_ == enabled) return;
+        splitCompare_ = enabled;
+        splitDragging_ = false;
+        if (!enabled) unsetCursor();
+        update();
+    }
+    bool isSplitCompare() const { return splitCompare_; }
+    void setSplitRatio(qreal ratio) {
+        splitRatio_ = qBound(0.05, ratio, 0.95);
+        update();
+    }
     void setSourceMapping(const QTransform &outputToSource) {
         outputToSource_ = outputToSource;
         update();
@@ -80,10 +96,16 @@ private:
     QPointF toImage(const QPointF &widgetPos) const;
     QPointF toEditImage(const QPointF &widgetPos) const;
 
+    bool nearSplitDivider(const QPointF &widgetPos) const;
+
     QImage image_;
+    QImage comparisonImage_;
     QImage overlay_;
     QTransform outputToSource_;
     qreal zoom_ = 1.0;
+    qreal splitRatio_ = 0.5;
+    bool splitCompare_ = false;
+    bool splitDragging_ = false;
     QPointF pan_;
     QPointF dragStart_;
     QPointF panStart_;

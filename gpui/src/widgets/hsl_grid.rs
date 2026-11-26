@@ -60,20 +60,28 @@ impl Render for HslGrid {
                         .enumerate()
                         .map(|(index, label)| {
                             let view = view.clone();
+                            let active = self.component == index;
                             div()
                                 .id(("hsl-component", index))
                                 .flex_1()
                                 .h(px(28.0))
+                                .rounded(px(5.0))
+                                .border_1()
+                                .border_color(theme::rgb(if active {
+                                    theme::ACCENT
+                                } else {
+                                    theme::CARD_BORDER
+                                }))
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .text_sm()
-                                .text_color(theme::rgb(if self.component == index {
+                                .text_color(theme::rgb(if active {
                                     theme::ON_ACCENT
                                 } else {
                                     theme::TEXT_SECONDARY
                                 }))
-                                .bg(theme::rgb(if self.component == index {
+                                .bg(theme::rgb(if active {
                                     theme::ACCENT
                                 } else {
                                     theme::RAISED_BG

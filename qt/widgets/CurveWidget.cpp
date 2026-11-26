@@ -2,10 +2,13 @@
 
 #include "Theme.h"
 
+#include <QLinearGradient>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPainterPath>
 
 #include <algorithm>
+#include <cmath>
 
 namespace {
 constexpr int kHitRadius = 8;
@@ -13,11 +16,17 @@ constexpr int kDeleteMargin = 40; // px dragged outside the plot to delete
 
 QColor channelColor(int channel) {
     switch (channel) {
-    case 1: return QColor(Theme::Colors::kDanger);
-    case 2: return QColor(Theme::Colors::kSuccess);
-    case 3: return QColor(Theme::Colors::kHistogramBlue);
+    case 1: return QColor(Theme::Colors::kHistRed);
+    case 2: return QColor(Theme::Colors::kHistGreen);
+    case 3: return QColor(Theme::Colors::kHistBlue);
     default: return QColor(Theme::Colors::kText);
     }
+}
+
+bool isIdentityCurve(const QVector<QPointF> &pts) {
+    return pts.size() == 2 &&
+           std::abs(pts[0].x()) < 1e-4 && std::abs(pts[0].y()) < 1e-4 &&
+           std::abs(pts[1].x() - 1.0) < 1e-4 && std::abs(pts[1].y() - 1.0) < 1e-4;
 }
 
 // Monotone cubic Hermite (Fritsch-Carlson); must stay in lockstep with
@@ -151,58 +160,141 @@ int CurveWidget::pointAt(const QPointF &pos) const {
 
 void CurveWidget::paintEvent(QPaintEvent *) {
     QPainter painter(this);
-    painter.fillRect(rect(), QColor(Theme::Colors::kSurface));
-    const QRectF plot = plotRect();
-    painter.fillRect(plot, QColor(Theme::Colors::kBg));
+    painter.setRenderHint(QPainter::Antialiasing, true);
 
+    const QRectF plot = plotRect();
+    QLinearGradient bgGrad(plot.topLeft(), plot.bottomLeft());
+    bgGrad.setColorAt(0.0, QColor(0x11, 0x11, 0x14));
+    bgGrad.setColorAt(1.0, QColor(0x16, 0x16, 0x1A));
+    painter.setPen(Qt::NoPen);
+    painter.setBrush(bgGrad);
+    painter.drawRoundedRect(plot, 4.0, 4.0);
+
+    // Smooth background histogram silhouette
     if (!histogram_.isEmpty()) {
-        const int peak = *std::max_element(histogram_.begin(), histogram_.end());
+        int peak = 0;
+        for (int i = 2; i < 254 && i < histogram_.size(); ++i) {
+            peak = std::max(peak, histogram_[i]);
+        }
+        if (peak <= 0) peak = *std::max_element(histogram_.begin(), histogram_.end());
         if (peak > 0) {
-            painter.setPen(Qt::NoPen);
-            QColor histogramColor(Theme::Colors::kMuted);
-            histogramColor.setAlpha(87);
-            painter.setBrush(histogramColor);
-            const qreal binWidth = plot.width() / 256.0;
+            QPainterPath histArea;
+            QPainterPath histCrest;
+            histArea.moveTo(plot.left(), plot.bottom());
             for (int bin = 0; bin < 256; ++bin) {
-                const qreal height =
-                    plot.height() * std::sqrt(histogram_[bin] / static_cast<qreal>(peak));
-                painter.drawRect(QRectF(plot.left() + bin * binWidth,
-                                        plot.bottom() - height,
-                                        binWidth + 0.5, height));
+                const double prev = histogram_[std::max(0, bin - 1)];
+                const double curr = histogram_[bin];
+                const double next = histogram_[std::min<int>(histogram_.size() - 1, bin + 1)];
+                const double smoothed = 0.22 * prev + 0.56 * curr + 0.22 * next;
+                const qreal x = plot.left() + plot.width() * (bin / 255.0);
+                const qreal hNorm = std::min(1.0, std::sqrt(smoothed / static_cast<double>(peak)));
+                const qreal y = plot.bottom() - (plot.height() - 6.0) * hNorm;
+                if (bin == 0) histCrest.moveTo(x, y);
+                else histCrest.lineTo(x, y);
+                histArea.lineTo(x, y);
             }
+            histArea.lineTo(plot.right(), plot.bottom());
+            histArea.closeSubpath();
+
+            QLinearGradient hGrad(0, plot.top(), 0, plot.bottom());
+            hGrad.setColorAt(0.0, QColor(162, 162, 178, 52));
+            hGrad.setColorAt(1.0, QColor(162, 162, 178, 10));
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(hGrad);
+            painter.drawPath(histArea);
+
+            painter.setPen(QPen(QColor(162, 162, 178, 70), 1.0));
+            painter.setBrush(Qt::NoBrush);
+            painter.drawPath(histCrest);
         }
     }
 
-    painter.setPen(QPen(QColor(Theme::Colors::kLine), 1));
+    // Quarter-grid hairlines & 1:1 diagonal reference
+    painter.setPen(QPen(QColor(0x24, 0x24, 0x2B), 1.0));
     for (int i = 1; i < 4; ++i) {
         const qreal t = plot.left() + plot.width() * i / 4.0;
         painter.drawLine(QPointF(t, plot.top()), QPointF(t, plot.bottom()));
         const qreal v = plot.top() + plot.height() * i / 4.0;
         painter.drawLine(QPointF(plot.left(), v), QPointF(plot.right(), v));
     }
-    painter.setPen(QPen(QColor(Theme::Colors::kLineStrong), 1, Qt::DashLine));
+    painter.setPen(QPen(QColor(0x3A, 0x3A, 0x44), 1.0, Qt::DashLine));
     painter.drawLine(plot.bottomLeft(), plot.topRight());
 
+    // Subtle input/output tonal gradient strips along bottom and left edges
+    {
+        QLinearGradient inGrad(plot.bottomLeft(), plot.bottomRight());
+        inGrad.setColorAt(0.0, QColor(0x0A, 0x0A, 0x0C, 200));
+        inGrad.setColorAt(1.0, QColor(0xE8, 0xE8, 0xF0, 180));
+        painter.fillRect(QRectF(plot.left() + 1, plot.bottom() - 2.5, plot.width() - 2, 2.0), inGrad);
+    }
+
+    // Draw inactive modified channels as subtle ghost curves (Lightroom style)
+    for (int ch = 0; ch < 4; ++ch) {
+        if (ch == channel_ || isIdentityCurve(points_[ch])) continue;
+        QPolygonF ghost;
+        ghost.reserve(128);
+        for (int i = 0; i < 128; ++i) {
+            const qreal x = i / 127.0;
+            ghost << toWidget({x, qBound(0.0, splineEval(points_[ch], x), 1.0)});
+        }
+        QColor ghostColor = channelColor(ch);
+        ghostColor.setAlpha(95);
+        painter.setPen(QPen(ghostColor, 1.3));
+        painter.setBrush(Qt::NoBrush);
+        painter.drawPolyline(ghost);
+    }
+
+    // Active channel curve + subtle under-curve area tint
     const auto &points = points_[channel_];
+    const QColor activeCol = channelColor(channel_);
     QPolygonF line;
+    line.reserve(256);
+    QPainterPath underPath;
+    underPath.moveTo(plot.bottomLeft());
     for (int i = 0; i < 256; ++i) {
         const qreal x = i / 255.0;
-        line << toWidget({x, qBound(0.0, splineEval(points, x), 1.0)});
+        const QPointF pt = toWidget({x, qBound(0.0, splineEval(points, x), 1.0)});
+        line << pt;
+        underPath.lineTo(pt);
     }
-    painter.setRenderHint(QPainter::Antialiasing, true);
-    painter.setPen(QPen(channelColor(channel_), 2.4));
+    underPath.lineTo(plot.bottomRight());
+    underPath.closeSubpath();
+
+    if (!isIdentityCurve(points)) {
+        QLinearGradient curveFill(0, plot.top(), 0, plot.bottom());
+        QColor cTop = activeCol;
+        cTop.setAlpha(34);
+        QColor cBot = activeCol;
+        cBot.setAlpha(4);
+        curveFill.setColorAt(0.0, cTop);
+        curveFill.setColorAt(1.0, cBot);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(curveFill);
+        painter.drawPath(underPath);
+    }
+
+    painter.setPen(QPen(activeCol, 2.2));
     painter.setBrush(Qt::NoBrush);
     painter.drawPolyline(line);
 
-    painter.setBrush(QColor(Theme::Colors::kBg));
-    painter.setPen(QPen(channelColor(channel_), 2));
-    for (const QPointF &point : points) {
-        painter.drawEllipse(toWidget(point), 4.5, 4.5);
+    // Control point handles with active/drag PixCake gold ring
+    for (int i = 0; i < points.size(); ++i) {
+        const QPointF wpt = toWidget(points[i]);
+        const bool isDragged = (i == dragIndex_);
+        if (isDragged) {
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(QColor(255, 221, 76, 65));
+            painter.drawEllipse(wpt, 8.0, 8.0);
+        }
+        painter.setBrush(isDragged ? QColor(Theme::Colors::kAccent) : QColor(0x14, 0x14, 0x18));
+        painter.setPen(QPen(isDragged ? QColor(0x14, 0x14, 0x18) : activeCol, 2.0));
+        painter.drawEllipse(wpt, 4.8, 4.8);
     }
-    painter.setRenderHint(QPainter::Antialiasing, false);
-    painter.setPen(QPen(QColor(Theme::Colors::kLineStrong), 1));
+
+    // Crisp outer frame
+    painter.setPen(QPen(QColor(Theme::Colors::kLineStrong), 1.0));
     painter.setBrush(Qt::NoBrush);
-    painter.drawRect(plot);
+    painter.drawRoundedRect(plot, 4.0, 4.0);
 }
 
 void CurveWidget::mousePressEvent(QMouseEvent *event) {

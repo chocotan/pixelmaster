@@ -904,8 +904,8 @@ impl Render for ResetSlider {
         let view_for_reset = view.clone();
         let view_for_keys = view.clone();
         let (track_start, track_end) = match self.field {
-            ParamField::Kelvin => (0x3274BD, 0xC6AD42),
-            ParamField::Tint => (0x5A945C, 0xAA4DA3),
+            ParamField::Kelvin | ParamField::SkinTemperature => (0x3274BD, 0xC6AD42),
+            ParamField::Tint | ParamField::SkinTint => (0x5A945C, 0xAA4DA3),
             ParamField::Vibrance => (0x727272, 0xD75680),
             ParamField::Saturation => (0x727272, 0xD26251),
             _ => (0x5E5E5E, 0x939393),
@@ -914,6 +914,16 @@ impl Render for ResetSlider {
             ParamField::Hsl {sector,component}=>mixer_track_colors(sector,component),
             _=>vec![track_start,track_end],
         };
+        let is_modified = if self.field == ParamField::Kelvin {
+            !as_shot
+        } else {
+            (current_value - self.field.default()).abs() > 1e-3
+        };
+        let value_color = if is_modified {
+            theme::ACCENT
+        } else {
+            theme::TEXT_PRIMARY
+        };
         let always_input = matches!(self.field, ParamField::Kelvin | ParamField::Tint);
         let value_width = if always_input { 64.0 } else { 84.0 };
         let value_element = if self.editing || always_input {
@@ -921,7 +931,7 @@ impl Render for ResetSlider {
                 .appearance(always_input)
                 .bordered(always_input)
                 .focus_bordered(always_input)
-                .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                .text_color(theme::rgb(value_color))
                 .font_family("monospace")
                 .text_size(px(13.0))
                 .w(px(value_width))
@@ -933,7 +943,7 @@ impl Render for ResetSlider {
                 .w(px(value_width))
                 .flex_shrink_0()
                 .text_right()
-                .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                .text_color(theme::rgb(value_color))
                 .font_family("monospace")
                 .text_size(px(13.0))
                 .whitespace_nowrap()

@@ -803,21 +803,14 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
         if active_face >= 0 && active_face as usize != face_index {
             continue;
         }
-        for (anchor_index, (origin, target)) in warp::build_anchors(face, &parameters)
-            .into_iter()
-            .take(64)
-            .enumerate()
-        {
-            if !origin.iter().chain(target.iter()).all(|value| value.is_finite()) {
+        let table = warp::build_geometry_table(face, &parameters, *source_width, *source_height);
+        for (anchor_index, row) in table.iter().enumerate() {
+            if !row.iter().all(|value| value.is_finite()) {
                 analyzer.last_error = Some(cstring("non-finite geometry anchor"));
                 return std::ptr::null_mut();
             }
             let offset = (face_index * 64 + anchor_index) * 4;
-            // Halide samples destination UV -> source UV, opposite the forward landmark edit.
-            values[offset] = target[0] / *source_width as f32;
-            values[offset + 1] = target[1] / *source_height as f32;
-            values[offset + 2] = origin[0] / *source_width as f32;
-            values[offset + 3] = origin[1] / *source_height as f32;
+            values[offset..offset + 4].copy_from_slice(row);
         }
     }
     let (pointer, len) = leak_floats(values);
@@ -1014,6 +1007,8 @@ mod tests {
         };
         let anchors = warp::build_anchors(&face, &params);
         assert!(anchors.iter().any(|(origin, target)| origin != target));
+        let expected_table = warp::build_geometry_table(&face, &params, 100, 200);
+        assert_eq!(expected_table[0][0], warp::PIXCAKE_MODE_SENTINEL);
         let handle = Box::into_raw(Box::new(AnalyzerBox {
             analyzer: NativePhotoAnalyzer::new("/no-models-needed"),
             last_context: Some((AIContext { faces: vec![face], ..Default::default() }, 100, 200)),
@@ -1025,9 +1020,8 @@ mod tests {
             let geometry = pm_analyzer_build_geometry(handle, -1, &reshape);
             assert!(!geometry.is_null());
             let values = std::slice::from_raw_parts((*geometry).values, (*geometry).len);
-            let (origin, target) = anchors[0];
-            assert_eq!(&values[..4], &[target[0] / 100.0, target[1] / 200.0,
-                origin[0] / 100.0, origin[1] / 200.0]);
+            assert_eq!(&values[..4], &expected_table[0]);
+            assert_eq!(&values[16..20], &expected_table[4]);
             pm_geometry_free(geometry);
             assert!(pm_analyzer_build_geometry(handle, 7, &reshape).is_null());
             reshape.face_small = f32::NAN;

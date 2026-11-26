@@ -15,36 +15,63 @@
 namespace Theme {
 namespace Colors {
 const char *kBg = "#141414";
-const char *kSurface = "#202124";
-const char *kSurface2 = "#272727";
-const char *kSurface3 = "#363636";
-const char *kCanvas = "#000000";
-const char *kLine = "#303030";
-const char *kLineStrong = "#424242";
-const char *kText = "#D9D9D9";
-const char *kMuted = "#B3B3B3";
-const char *kDisabled = "#737373";
+const char *kSurface = "#1C1C20";
+const char *kSurface2 = "#242429";
+const char *kSurface3 = "#303037";
+const char *kCanvas = "#0F0F12";
+const char *kCanvasMat = "#17171B";
+const char *kLine = "#2C2C32";
+const char *kLineStrong = "#3E3E47";
+const char *kText = "#ECECEF";
+const char *kMuted = "#A2A2AD";
+const char *kDisabled = "#686873";
 const char *kAccent = "#FFDD4C";
-const char *kAccentSoft = "#363636";
+const char *kAccentHover = "#FFE66D";
+const char *kAccentInk = "#141414";
+const char *kAccentSoft = "#332F1F";
 const char *kAccentText = "#FFDD4C";
 const char *kAi = "#FFDD4C";
-const char *kAiSoft = "#363636";
-const char *kSuccess = "#1CB95A";
-const char *kWarning = "#FF9900";
+const char *kAiSoft = "#2E2B1E";
+const char *kSuccess = "#24C96B";
+const char *kWarning = "#FFA629";
 const char *kDanger = "#FC5555";
-const char *kHistogramBlue = "#3083FF";
+const char *kHistogramBlue = "#4A90E8";
+const char *kHistRed = "#E8554E";
+const char *kHistGreen = "#4BC475";
+const char *kHistBlue = "#4A90E8";
+const char *kKelvinCool = "#3878C8";
+const char *kKelvinWarm = "#F2B441";
+const char *kTintGreen = "#46A862";
+const char *kTintMagenta = "#C852A6";
 } // namespace Colors
 
 QIcon monochromeIcon(const QString &path, int size) {
-    QPixmap pixmap(size, size);
-    pixmap.fill(Qt::transparent);
-    QPainter painter(&pixmap);
     QSvgRenderer renderer(path);
-    renderer.render(&painter);
-    painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
-    painter.fillRect(pixmap.rect(), QColor(Colors::kText));
-    painter.end();
-    return QIcon(pixmap);
+    auto renderTinted = [&](const QColor &color) {
+        QPixmap pixmap(size * 2, size * 2);
+        pixmap.setDevicePixelRatio(2.0);
+        pixmap.fill(Qt::transparent);
+        QPainter painter(&pixmap);
+        painter.setRenderHint(QPainter::Antialiasing, true);
+        renderer.render(&painter, QRectF(0, 0, size, size));
+        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
+        painter.fillRect(QRect(0, 0, size * 2, size * 2), color);
+        painter.end();
+        return pixmap;
+    };
+    QIcon icon;
+    const QPixmap normalOff = renderTinted(QColor(Colors::kMuted));
+    const QPixmap activeOff = renderTinted(QColor(Colors::kText));
+    const QPixmap checkedOn = renderTinted(QColor(Colors::kAccent));
+    const QPixmap disabled = renderTinted(QColor(Colors::kDisabled));
+    icon.addPixmap(normalOff, QIcon::Normal, QIcon::Off);
+    icon.addPixmap(activeOff, QIcon::Active, QIcon::Off);
+    icon.addPixmap(checkedOn, QIcon::Normal, QIcon::On);
+    icon.addPixmap(checkedOn, QIcon::Active, QIcon::On);
+    icon.addPixmap(checkedOn, QIcon::Selected, QIcon::On);
+    icon.addPixmap(disabled, QIcon::Disabled, QIcon::Off);
+    icon.addPixmap(disabled, QIcon::Disabled, QIcon::On);
+    return icon;
 }
 
 QString styleSheet() {

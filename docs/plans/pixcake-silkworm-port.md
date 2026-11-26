@@ -1,5 +1,7 @@
 # 原卧蚕 SilkWorm：数值核与输入接线
 
+最新数值核见 [Whole batch137 ASCII edge striations and lensblur py blend consumers](pixcake-readable-beauty-ports.md#whole-batch137-ascii-edge-striations-and-lensblur-py-blend-consumers)：当前246＝历史240＋新注册6，fresh6（至此pixcake_2.zip全部待移植.frag消费批batch-128..137完成）；字符画/边缘条纹（ASCIIArt/ASCIILab/ASCIILabSubject/EdgeStriations）与镜头模糊金字塔遮罩/上采样混合/背景反射/光晕丝带（LB_PyMask/LB_UpSampleBlend/BgReflection/GlowBlendRibbon，以及GL2.1下LB_PySum 4条EXPECTED_RAW_REJECTION）9个非PRNG源码组件（108 GL profile＝104条活动绘制＋4条raw编译拒绝）仅限定提供RGBA纹理、双组UV与gl_FragCoord/供参uniform；Glow_ScreenBlendOrgColor.frag在GLOW_SCREEN_BLEND_ORG_COLOR_FRONTIER.json显式密封为未合格GPU sin/fract PRNG边界不予推广，完整美颜、生产和真实照片位置仍false，模型保持项目既有开源／自训练，历史正文数值见新节指针。
+
 ## 已完成
 
 原 `SilkWorm.frag/.vert` 已逐字节保存，数值核位于 `halide/generator/graph/silkworm.h`。它使用现有 Halide；没有第二生产渲染器，也没有新增人像控件。
@@ -57,18 +59,55 @@ HL_GPU_DEVICE=1 HL_OCL_DEVICE_TYPE=gpu ctest \
 
 GPU编号只适用于本机；测试失败不会静默算通过。原GL复现工具和数据记录在 `build/evidence/next-original-beauty/silkworm/component/`。
 
-## 已找到的网格与剩余输入
+## 已实现的供参CPU网格与剩余输入
 
 原网格生产函数 `0x145731990` 已定位。它生成13个顶点、26个三角形，使用五个原人脸/模板控制点和八个矩形环点；左右眼各有固定控制索引，原78项uint16拓扑完整留证。它先做五控制点的加权局部仿射，再修正下缘。position经过MVP；源UV按图像尺寸归一化，mask UV由模板眼矩形归一化，直接传入vertex输出。此前“没有日志引用就无法找到网格”的判断已撤回，SSE字符串拷贝不能用单一LEA搜索排除。
 
-生产接线仍缺以下真实输入，当前图未调用此组件：
+下缘三处间接调用现已通过文件内新旧IAT记录和标准导入描述符静态对应：旧槽 `0x1497a0470→atan2f`、`0x1497a04b8→cosf`、`0x1497a0600→sinf`。这是预期导入名称的闭合，不是原Windows CRT运行时或完整曲线的数值认证。补充证据在 `build/evidence/next-original-beauty/eye-whiten/degree-expression/import-remap.json` 与 `verify-import-remap.py`（同批还核对原眼白expf），没有执行、修补或解包原程序。
 
-- 原人脸点表、模板点表与模板眼矩形的实际数据；不能以现有106点猜对应关系。
-- 下缘修正尾段的三个间接数学调用和完整数值契约；该消费接口已找到，但尚无已验证可执行网格移植。
-- 运行时参数回调填入的有效degree，以及backlight/face-blur状态。原代码是条件乘法，并非在缺失元数据时默认全1。
-- 资源裁切、上传方向、采样和framebuffer格式/混合行为。
+`graph/silkworm_mesh.h` 与 `tests/silkworm_mesh_contract.cpp` 现已实现完整供参CPU几何：五控制点MLS→13个position、精确atan2f/cosf/sinf下缘式、原78项uint16/26三角形，以及两套13×2 UV的先求倒数再乘法。canonical五点、actual五点、未变换13点分别显式供参；第四actual点用于下缘投影，不能误当模板点。`template_vertices`仅将供参int32矩形按原端点/中点顺序转换，不提供默认模板或PM106映射。
+
+固定类型数组与有限/维度/canonical可逆性/运算域校验拒绝不支持输入；仅canonical p协方差求逆，actual q只需有限且变换后top edge非零，可共线。新增两侧uniform/nonuniform共4组共线actual正例与SSE逐项精确，4组coincident actual仍由tail零边拒绝；canonical/有限/FP检查保留，修复前回归及四种compiler/sanitizer profile通过结果见mesh报告。每个F32/F64阶段及原顺序保留，无正则化、identity fallback或新gain选项。原native曾读但未参与五控制拟合的point57不是此selected-controls接口的参数，未来native adapter仍须另核对。position和source UV使用修正后的点，mask UV始终用未变换模板点；原重复/反向三角形全部保留。
+
+128组完整mesh与512组相似变换、独立SSE2分阶段代数/控制点插值/UV/拓扑及拒绝域检查通过；GCC strict/native/ASan+UBSan、Clang strict均通过。实际平台std float三角函数不认证原Windows CRT末位，host要求IEEE RNE且FTZ/DAZ关闭。CPU几何准备不是第二像素引擎；新13点mesh也不是整项卧蚕完成或真实照片位置证明。
+
+原下缘公式与可执行移植不再是缺口；生产接线仍缺以下真实输入，当前图未调用此组件：
+
+- 原人脸点表、模板五点和模板眼矩形的实际数据；不能以现有106点猜对应关系。
+- 原Windows CRT数学库行为、原运行时浮点状态与实际照片位置。
+- 实际运行时degree、backlight/face-blur元数据与真实调用时序；有界callback/setter与供参alpha算法已闭合，但没有生成这些状态或补参数map默认值。
+- 资源裁切、上传方向、GL采样、MVP和framebuffer格式/混合行为。
+
+新公式证据：[ring-tail/REPORT.md](../../newbuild/evidence/next-original-beauty/silkworm/ring-tail/REPORT.md)；实现及检查：[mesh-component/REPORT.md](../../newbuild/evidence/next-original-beauty/silkworm/mesh-component/REPORT.md)。旧报告与旧GL容差保持不变。
 
 原mask只留忽略目录，未嵌入生产；不拿“像素变化”或合成GL通过证明照片位置。Standalone `Makeups/Silkworm/SILK00000001` 是另一条 `SymEyeImageMakeupAdjustMaterial` 路径，不与本节点混用。
+
+## 选定90033运行时标量与crop request
+
+[runtime-binding报告](../../newbuild/evidence/next-original-beauty/silkworm/runtime-binding/REPORT.md) 的58段/43见证绑定实际callbacks：face map命中优先于global fallback；空face列表清除完整cell map，非空仅更新current face；参数tree查询miss用 `param+0xe0` default。此为source consumer证明，不是实际session状态。
+
+`graph/silkworm_runtime.h` / `tests/silkworm_runtime_contract.cpp` 已直接实现本选定MU00000002、90033节点的CPU供参函数，见 [runtime-component报告](../../newbuild/evidence/next-original-beauty/silkworm/runtime-component/REPORT.md)：
+
+- `effective_alpha_nearest_even(resolved_degree, backlight, blur)` 按key0后key3独立F32乘法；metadata<1才乘factor×metadata，blur恰为1绕过0.7；最后opacity `75*float32(.01)=.75`。所选demographic/small-face因子全1、shelter关闭，不能扩张到其它profile；没有metadata生成或参数map/default替代。
+- `mask_crop_request(R,T)` 保留不对称端点：R.xy+wh−1、T.xy+wh。contained或disjoint均返回原R/false，否则返回交集起点及差+1/true；正尺寸及int32运算域显式校验。它不是texture loader。
+
+每build 34,113个alpha与26,576个crop独立SSE/整数检查，加非法域/FP拒绝，GCC strict/native、Clang及ASan/UBSan均通过；只验证严格RNE、无FTZ/DAZ的CPU供参算术。新增host target [ctest23.log](../../newbuild/evidence/next-original-beauty/runtime-component-ctest/ctest23.log) 单项PASS，合计旧19+另3+新1=23；既有22源码合同不变且未重跑，不是fresh23或功能数。
+
+实际fresh mask请求LINEAR/clamp、unsized RGBA/U8、无mipmap，源纹理d=unit0、mask h=unit1。path-only缓存命中可能在新crop之前返回旧纹理，因此crop公式不能证明实际纹理内容。SourceTexture具体状态、cache history、optional transform、FBO/blend/dither与原Windows GL仍未知。
+
+模板T与纹理crop C不能混用：原mesh入口仍读取template对象+0x6c44/+0x6c54，未改用cell中的crop请求。`template_vertices`与`prepare`均传T，只有loader接收R/C。独立错误接线反例在两侧各改变20个UV分量与3个位置分量；见 [矩形角色与回归](../../newbuild/evidence/next-original-beauty/silkworm/rectangle-roles/REPORT.md)。该合成反例不提供原T实际值，也不是照片位置验收。
+
+### 新参数入口报告的限定范围
+
+已就绪的 [parameter-entry报告](../../newbuild/evidence/next-original-beauty/silkworm/parameter-entry/REPORT.md) 以27段source、两份实际vtable、33见证及723次合成状态转换绑定native scalar/per-face collection setters、clear和global reset：输入F32原样存储，无÷100/clamp；顺序为dirty=1→写值/tree/currentID/list→dispatch，dispatcher正常callback返回后清dirty。直接face mutator只改状态、不自行dispatch，pending ID可重复、currentID/tree更新，显式0保留override；clear先清parameter tree/list，再由callback清完整cell map。外层per-face wrapper交换selector/faceID参数顺序。选定90033的解析range/default归一化与setter原样存储是两回事。
+
+此报告不证明外部host/Qt API、scalar-value getter、live collection选择或跨event时序；12槽vtable没有scalar value setter/getter，不把邻类槽当本类接口。不将100005接到SilkWorm，不把90033子节点计为整套Suit完成，也不据此创建public参数适配器。
+
+### 实际模板依赖与有界素材盘点
+
+[template-assets报告](../../newbuild/evidence/next-original-beauty/silkworm/template-assets/REPORT.md) 只盘点该Suit前缀29成员；所选两配置与左右181×91 PNG未建立canonical五点/模板eyeRect资产。两PNG仅IHDR/IDAT/IEND且CRC有效，没有ancillary metadata；这是有界负结果，不是全局缺失证明。
+
+runtime模板T取自context `+0x50`，canonical表由virtual `+0x38`供应，眼矩形为 `T+0x6c44/+0x6c54`，不同于配置R。没有追producer，**未证明其是originalFaceTemplate或194服务**；不能自动归为194，也不能用PM106猜值。此前停止的模型/194/backend-layout工作保持停止。
 
 ## 来源与旧产物
 
@@ -76,4 +115,4 @@ GPU编号只适用于本机；测试失败不会静默算通过。原GL复现工
 
 原生绑定来源 `build/tmp/pix-worker.exe` SHA `509d22938469906d353d44c355f4aa1e445f81ea56ca288a540ae5553cc96b84`，函数/表/指令和素材验证在 `build/evidence/next-original-beauty/silkworm/native-binding/`；Program `0x3e`补充登记证据在上级 `program-registration.json`。这些均为离线静态证据，无原PE/Wine运行。
 
-新源码组件不代表整项卧蚕已经生产可用。v44 worker、归档、安装包和原窗口保持不变；此前被拒绝的194/中性灰/backend-layout/生产parsing/HairGloss恢复均未重试。
+新源码组件不代表整项卧蚕已经生产可用，也不代表90033整个主题妆容完成。v44/v45 worker、归档、安装包和原窗口保持不变；HEAD仍为62d2afdc，此后的未提交数值/静态证据不改写旧包构建身份。此前被拒绝的194/中性灰/backend-layout/生产parsing/HairGloss恢复均未重试。

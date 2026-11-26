@@ -5,17 +5,19 @@
 #include "ProjectStore.h"
 
 class QComboBox;
+class QDragEnterEvent;
+class QDropEvent;
 class QGridLayout;
 class QLabel;
 class QLineEdit;
+class QPushButton;
 class QScrollArea;
 class ProjectStore;
 
-// Library page mirroring the prototype: 48px toolbar (全部照片 + search +
-// sort), a responsive card grid (min 155px cards, 16px gap, 18px padding)
+// Library page mirroring the prototype: 48px toolbar (全部图库/文件夹 + actions +
+// search + sort), a responsive card grid (min 155px cards, 16px gap, 18px padding)
 // and a 30px status line. With a project loaded the cards are its real
-// photos; without one they are the real project list (no fake data either
-// way).
+// photos; without one they are the real project/folder list.
 class GalleryPanel final : public QWidget {
     Q_OBJECT
 
@@ -30,11 +32,20 @@ public:
 signals:
     void projectActivated(const QString &path);
     void deleteProjectRequested(const QString &path);
+    void renameProjectRequested(const QString &path);
     void newProjectRequested();
+    void importFolderAsProjectRequested();
+    void importPhotosRequested(const QString &projectPath);
+    void importFolderRequested(const QString &projectPath);
+    void showAllProjectsRequested();
     void photoActivated(int index);
+    void removePhotoRequested(int index);
+    void droppedPaths(const QStringList &paths);
 
 protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
+    void dragEnterEvent(QDragEnterEvent *event) override;
+    void dropEvent(QDropEvent *event) override;
 
 private:
     void rebuildCards();
@@ -43,7 +54,12 @@ private:
     int columns() const;
 
     const ProjectStore *project_ = nullptr; // not owned; MainWindow member
+    QPushButton *backToAllButton_ = nullptr;
     QLabel *title_ = nullptr;
+    QPushButton *renameCurrentButton_ = nullptr;
+    QPushButton *newFolderButton_ = nullptr;
+    QPushButton *importFolderButton_ = nullptr;
+    QPushButton *addPhotosButton_ = nullptr;
     QLineEdit *search_ = nullptr;
     QComboBox *sort_ = nullptr;
     QScrollArea *scroll_ = nullptr;

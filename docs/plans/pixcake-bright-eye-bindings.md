@@ -1,5 +1,7 @@
 # 原WithPupil亮眼输入与图像合同
 
+最新数值核见 [Whole batch137 ASCII edge striations and lensblur py blend consumers](pixcake-readable-beauty-ports.md#whole-batch137-ascii-edge-striations-and-lensblur-py-blend-consumers)：当前246＝历史240＋新注册6，fresh6（至此pixcake_2.zip全部待移植.frag消费批batch-128..137完成）；字符画/边缘条纹（ASCIIArt/ASCIILab/ASCIILabSubject/EdgeStriations）与镜头模糊金字塔遮罩/上采样混合/背景反射/光晕丝带（LB_PyMask/LB_UpSampleBlend/BgReflection/GlowBlendRibbon，以及GL2.1下LB_PySum 4条EXPECTED_RAW_REJECTION）9个非PRNG源码组件（108 GL profile＝104条活动绘制＋4条raw编译拒绝）仅限定提供RGBA纹理、双组UV与gl_FragCoord/供参uniform；Glow_ScreenBlendOrgColor.frag在GLOW_SCREEN_BLEND_ORG_COLOR_FRONTIER.json显式密封为未合格GPU sin/fract PRNG边界不予推广，完整美颜、生产和真实照片位置仍false，模型保持项目既有开源／自训练，历史正文数值见新节指针。
+
 本轮在v40人物区域修复之后继续原算法移植。原亮眼此前只有采样值级算术组件；现在新增实际配置字段→cell→shader字段→uniform的交叉引用、原3张256字节曲线及实际GLSL图像对照。已将验证后的原图像核与灰度/重建step移入正式 `generator/graph/bright_eye.h` 并纳入CMake/CTest。现有产品 `eyeBright` 仍是旧公式，本文不将恢复合同或独立通过冒充整项生产完成。
 
 ## 范围和来源
@@ -28,7 +30,7 @@
 
 ## 原8个control与uniform
 
-构造 `0x143d2ad30` 明确把cell+490..+4ac设为0..7。配置8条ParamFlag8034..8041和ControlIndex0..7与该顺序一致。render `0x143d31d90` 经真实degree向量构建器 `0x14575c390`，左眼读取0..3、右眼读取4..7；父项还经过原年龄/性别/遮挡系数路径，尚未把这些参数全等价映射到项目单滑杆。
+构造 `0x143d2ad30` 明确把cell+490..+4ac设为0..7。配置8条ParamFlag8034..8041和ControlIndex0..7与该顺序一致。render `0x143d31d90` 经真实degree向量构建器 `0x14575c390`，左眼读取0..3、右眼读取4..7；选定配置的供参控制与父alpha现已实现，见 [Task53](#task53供参控制与task52宿主enable)，完整宿主输入仍未映射到项目单滑杆。
 
 原查询 `0x143dcfab0..0x143dcfbad`（真实虚表+90）使用逐人物flag→全局flag→调用者默认值的优先级，查找按“存在”判断，显式0不触发回退。原degree构建 `0x14575c390..0x14575c5f2` 先拷贝DefaultDegreeList，再查询、映射范围、应用年龄/性别系数并按ControlIndex写回。当前配置范围是0..1的identity，四类系数全1；这与原UI子项默认值是不同层。
 
@@ -148,6 +150,138 @@ RoiSize请求N×N目标及检查高光缓存宽高，single-eye使用传入目�
 初次CUDA逐阶段对照发现曲线从文件直接写data后未标记host dirty，GPU读到零LUT；已在共享读取函数修正，新增中间曲线与最终颜色回归断言，`extra-stage-cpu-cuda-upload.log`通过。该问题仅在忽略目录独立合同中，未改生产renderer。
 
 **理想浮点双线性采样与当前原GL extra采样的严格浮点合同仍失败。** 完整统计每后端524288个RGBA值，最大0.00196779，超过5e-5的CPU/CUDA通道分别17039/17038；显式clamp并量化到8bit时最大差均1byte。后一个输出量化结果不能抹去前一个浮点失败。简单8位系数舍入推断未获证，未据此改算法或放宽原阈值。日志 `extra-output-{cpu,cuda}.log`、初始输入/精度失败均保留。测试GL环境包括本机NVIDIA615.71.09和软件Mesa26.2.4；上述最终计数来自本机上下文，不代表Windows原上下文或所有GPU。
+
+## Task49输入边界与Task50供参host几何
+
+[输入边界报告](../../newnewbuild/evidence/next-original-beauty/bright-eye-input-frontier/REPORT.md)（[JSON](../../newnewbuild/evidence/next-original-beauty/bright-eye-input-frontier/REPORT.json)）与 [几何组件报告](../../newnewbuild/evidence/next-original-beauty/bright-eye-geometry-component/REPORT.md)（[JSON](../../newnewbuild/evidence/next-original-beauty/bright-eye-geometry-component/REPORT.json)）均已由父级独立只读复核PASS。**几何报告末段“program55-to-shader registration unresolved”为过时文字；以上 [55号注册绑定闭合](#55号注册绑定闭合) 仍为CLOSED。** 不修改固定child报告/seal/receipt；此校正不升级原运行时GL、实际输入或整项语义资格。
+
+Task49正向绑定opaque接口，未进入grid/ROI helper内部：
+
+| 输入 | 已证静态边界 | 尚未知 |
+| --- | --- | --- |
+| 配置UseEyeGrid=true、ModelVersion=1 | `0x141f01c10(person,true/false,0)`检查；`0x141f02590`返回对象+8分别存H+0x108/+0x120；另有`0x141f03550/0x141f038d0`门控 | per-person service、grid点数/布局及实际值 |
+| ROI | `0x14575dbd0/0x14575df70(H,person,int32[D+0],int32[D+4])`经16-byte临时值写cell+0x430/+0x450缓存；key为person+0x162c；render取四F32且w/h严格>5 | helper内部/实际ROI producer；D的两个整数未独立认证为current-image尺寸 |
+| 当前图像 | T+0x28经copy接口准备T+0x30，其virtual+0x38结果存R+0x18→sampler `f`/unit0 | 原host writer、payload、动态texture类与copy方向 |
+| extra资源 | byte[S+0x6027]==1，P=*(S+0x61f0)，byte[P+0x61/+0x62]==1；P+0x50 texture→mask参数3→R+0x120→**sampler `U`/unit7** | payload/PNG身份、生产方向、filter/wrap、原Windows状态 |
+
+extra `U` 与pupil `n`/unit2、生成highlight `W`/unit3分开；mask参数3不是纹理unit3。条件HIGHLIGHT_SCREEN的 `H`/unit9 生命周期 image writer仍未知；选定普通初始流程的禁用结论另见 [Task57](#task57初始screen与纹理setter边界)。原vertex明确 `r=M,u=ap,g=(gl_Position.st+1.)*.5`：u消费ap无额外flip，但producer上下行方向未证明。Task49独立核对19个窗口/10,717原字节、16 data range、2 vtable、8 semantic edge及10项负例PASS；该报告的CMake SHA `f800d80ea47cd928241dbddde01422bda37b076114b0251d42252a8aff498bae` 指 **生产根halide/CMakeLists.txt**，不是下述readable CMake。它固定的旧本文整页hash是编辑前历史pin；本轮获准更新本文后不刷新旧pins，也不将历史文档hash等同于当前源码回放。
+
+### Task57初始screen与纹理setter边界
+
+[Task57原报告](../../newnewbuild/evidence/next-original-beauty/bright-eye-screen-binding/REPORT.md) 已由父级独立 pure verifier复核PASS。实际 allocation A 的+0x2e0写0，即 renderer R=A+0x10的 **R+0x2d0=0**；同一字段等于1才追加HIGHLIGHT_SCREEN，并把R+0x128绑定为H/unit9。因此在普通可见初始流程、无opaque callback隐藏改写的限定下screen禁用；不是全生命周期不能启用，也不是实际GL观测。
+
+实际texture setter写 `R+0x108+8*signed_index`；完整single-eye只调用index0/1/2/3，index4的真实H image writer仍为有界UNKNOWN。host extra U/unit7独立于H；初始化零值fill调用参数不等于已独立证明memset语义或R+0x128的null写入。既有screen=true供参fixture继续只验证条件分支，不代表selected host默认。原八函数/71固定断言/三项data pin及17负例PASS不扩大payload资格；完整亮眼输入仍缺。8068独立点shader与曲线进展见 [canonical记录](pixcake-face-highlight-port.md)。
+
+### 供参ROI几何API与舍入顺序
+
+新增 [bright_eye_geometry.h](../../src-tauri/pm-halide-worker/halide/generator/graph/bright_eye_geometry.h) 仅暴露 `ROI{x,y,width,height}`、`Point2`、`PreparedQuad{positions,local_uv,full_uv}` 和 `prepare_nearest_even(ROI,int32_t width,int32_t height)`；唯一consumer是 [host合同](../../src-tauri/pm-halide-worker/halide/tests/bright_eye_geometry_contract.cpp)。这是供参CPU几何准备，不是像素引擎；不生成原ROI、106点替代、模型/grid、warp/crop或GPU输入。
+
+原 `0x143d32782..0x143d32843` 先ADDPS将x+w/y+h舍入为F32，再CVTDQ2PS将正I32尺寸转F32，使用原ones常量DIVPS求倒数，最后MULPS乘角点。四点顺序及独立UV为：
+
+| index | positions（像素坐标） | local_uv（M） | full_uv（ap） |
+| --- | --- | --- | --- |
+| 0 | (x,y+h) | (0,1) | (x·invW,(y+h)·invH) |
+| 1 | (x+w,y+h) | (1,1) | ((x+w)·invW,(y+h)·invH) |
+| 2 | (x,y) | (0,0) | (x·invW,y·invH) |
+| 3 | (x+w,y) | (1,0) | ((x+w)·invW,y·invH) |
+
+每步各自F32舍入，不分配加法、不直接角点除尺寸，不flip/clamp。`t/M/ap` 绑定分别接受紧密排列的四个2D float pair，normalized=false、stride0；triangle strip mode5/first0/count4。API没有z坐标；vec3位置声明接收两分量时的GL默认z=0只属GL上下文。**full_uv不是shader source UV**：source坐标g经MVP/gl_Position生成，组件不执行MVP、光栅插值或GL。
+
+支持域为finite x/y/w/h、w/h严格>5（原caller gate，不是UI范围）、正signed-I32尺寸、finite角点及UV；negative/off-frame坐标原样保留。非有限/角点overflow拒绝；原零尺寸fallback在所选profile之外。要求IEEE binary32、无excess evaluation、SSE2、fenv与MXCSR均RNE、FTZ/DAZ关闭；fast-math拒编，使用 `-ffp-contract=off -fno-fast-math -frounding-math`。原Windows运行FP状态仍未观察。
+
+GCC strict、GCC native/NDEBUG、Clang/NDEBUG、Clang ASan+UBSan四profile各 **241,344个F32 lane逐bitPASS**；含56 boundary quads、2 arithmetic witnesses、1 strict gate boundary及9,997 finite seeded quads。10,000个seed候选另3个source-oracle overflow明确拒绝。独立packed-SSE oracle保留原shuffle/store；literal power-of-two几何、signed zero/subnormal、越界UV、2^24+1/I32MAX尺寸均覆盖。固定反例：x=.1f,w=6.1f,W=7的右UV源bits `3f62be2c`，分配加法为`3f62be2d`；x=3,W=7倒数乘为`3edb6db8`，直接除为`3edb6db7`。9个不兼容FP mode拒绝并恢复状态，NDEBUG下检查仍有效。
+
+Task50历史fresh CMake仅build/CTest新 `pm_bright_eye_geometry_contract` **1项PASS**；当时直接解析生成注册文件得 **历史34 registered＝33 inherited＋新host1**，当时旧33未重跑，不是fresh34矩阵、34功能或新增UI控件。Task47的33＝30＋export3、Task45的30与Task43的29均保留为历史快照。readable CMake完整旧prefix SHA `912abd95017457034bed532f460a8fc73079ba05cfb4c64d0263be0c133555af` 保持，只追加395 bytes；Task50历史SHA `a330d541bddc1b296a6e803c4e3241ad8d4f952e6d38550031b59b5296d4b8f3`。header SHA `a487d1720e61f5d4860d90886501d6cb1b6a11baf238a981ada4671cceca562b`；test SHA `a446e5ccc92ae6c5ca29c55f0d217f88f752744d7b250e780d9f37d5f9e23737`。
+
+源证据回放3个完整函数/3个短gate共3,061 bytes；固定manifest含46文件、368项preservation及4项tamper拒绝。几何算法/源码/测试数据PASS保留；旧FixedSize strict **77/78 FAIL** 与fresh manifest `34b8ca556ff2d5183bd6315f27bf081c2f708128fc1842fa3362a3c38c71eb92` 均未改。新CMake追加不触发旧snapshot重验；本轮文档不运行CTest或旧writer verifier。正式 `bright_eye.h` SHA `f7fe46870e7620773fb3fcfad2ce62774b508f55b0f0e41e51771385d28695ac` 不变；无production graph/AOT/ABI、29控件、公开资产、398分类或旧包变化。真实grid/ROI/纹理、生产方向与原照片效果仍未认证。
+
+[continuation-48-50父级接收](../../newnewbuild/evidence/next-original-beauty/continuation-48-50/REPORT.md) 已实际通过 `PASS_SUPPLIED_BRIGHTEYE_GEOMETRY_WITH_OPAQUE_SCALAR_AND_IMAGE_INPUT_FRONTIERS`：新host合同及原静态输入指令分别重放，61份AOT输入、82份发布文件、170份历史眼白证据与4份v45包保持。固定child几何报告中“历史55注册仍未闭合”一句为旧描述，父级不采用；55静态注册此前已闭合，运行时输入和照片资格仍未证明。原child报告及seal不改，不重发已被本轮授权文档/CMake增量取代的历史整页hash保全结果。
+
+## Task51供参CPU投影与Task52额外资源writer
+
+[投影报告](../../newnewbuild/evidence/next-original-beauty/bright-eye-projection-component/REPORT.md) 与 [verification.json](../../newnewbuild/evidence/next-original-beauty/bright-eye-projection-component/verification.json) 记录CPU矩阵组件PASS，父级已独立运行该verifier PASS。[bright_eye_projection.h](../../src-tauri/pm-halide-worker/halide/generator/graph/bright_eye_projection.h) 的 `orthographic_nearest_even(int32_t W,int32_t H)` 返回原列主序F32矩阵 `[2/Wf,+0,+0,+0, +0,2/Hf,+0,+0, +0,+0,-1,+0, -1,-1,-0,+1]`。正I32尺寸先分别窄化成F32再做F32除法；index14为负零，不能直接用F64尺寸除法替代。
+
+支持域仅正I32尺寸、IEEE binary32/SSE2、fenv与MXCSR均nearest-even、FTZ/DAZ关闭及strict无收缩编译；原Windows FP状态未知。四个GCC/Clang含native与ASan+UBSan profile各192,960个lane逐bit一致，独立packed-SSE oracle覆盖10,000随机对、2,050小尺寸对、边界与窄化见证；每profile另有9项FP拒绝、6项非法尺寸拒绝。固定验收回放3,787 instruction bytes、95文件及5项tamper controls PASS。
+
+Task51历史 **35 registered＝34 inherited＋新projection host1**；仅新 `pm_bright_eye_projection_contract` 一项fresh CTest PASS，旧34未重跑。Task50的34、Task47的33与Task45的30均为历史快照，UI仍29控件。header SHA `aabc035ce90d14e80656b19adc7ff5d2d916d73b1ae9086803315cb48a0e901c`；test SHA `6f7edd2b14c8acff648ba759d8e14f96883b88928fef9dd8f392d6532ae72cce`；Task51历史readable CMake SHA `70d556ac62a96223a8aca746639277fb55954e8784398b3a8cef8ad73a18af93`；accepted manifest SHA `f9941bac25e2d96f46bde1e5f5ee88979946a002c79f42c45427943fe5e67187`。旧geometry header/test保持不变。该API仅实现CPU矩阵setup，不执行GPU g、光栅插值或原ROI producer；旧manifest按冻结prefix保留，不在后续追加注册的CMake上重发旧整体验证。
+
+[Task52 writer报告](../../newnewbuild/evidence/next-original-beauty/bright-eye-extra-writers/REPORT.md) 为 **PARTIAL**：`0x140c0d22d` 将0x70-byte P安装到S+0x61f0；`0x141f11f10(P,1)` 写vptr `0x148cb1b90`；`0x141f124ec` 把generic texture helper `0x140c09d60` 的返回值存P+0x50。allocation可置P+0x61=1，但共同出口清P+0x62=0，不能据此证明payload已填充。S+0x6027的enable writer现已静态闭合（见下节），Task52当时P+0x62 writer未知；现由 [Task55](#task54-selected-uniforms-and-task55-readiness) 静态Boolean写入/清零闭合，仍不证明payload已填充或有效。
+
+Task52当时population边界停在opaque `0x141f12960(P,originalHostArg2,originalHostArg3,0)` 及resize `0x141f126f0`；Task55仅补充下节白名单状态指令/目标来源，不解释opaque输入/helper或source/model layout。8个有界窗口/6,095 bytes、37 instruction checks、5 calls与13 tamper PASS，`source_created=0`；未认证PNG、row方向、sampler或actual frame。55号静态注册继续CLOSED，早期报告的unknown文字已过时。
+
+[composition报告](../../newnewbuild/evidence/next-original-beauty/bright-eye-geometry-projection-composition-5090/REPORT.md)（[JSON](../../newnewbuild/evidence/next-original-beauty/bright-eye-geometry-projection-composition-5090/REPORT.json)）现为 **PASS_FINITE_COORDINATE_COMPOSITION_RTX5090_615**，accepted `attempt-20261106T083205097297Z`。实际helper＋原142-byte vertex的15组供参ROI（7 discovery＋8 fresh）、30份RGBA32F诊断capture共682,272 components，最大绝对误差2.384185791015625e−7≤原2e−6；119,198个outside pixel-pass全部精确零。15项actual-helper packing与30项tamper拒绝通过；父级独立pure `verify --attempt` PASS，无GPU/context重跑，92文件receipt seal写入关闭后固定。
+
+原4080冻结attempt缺Qt6OpenGL编译module失败；qt6 variant编译成功但在所有capture前被5090 device guard拒绝，0张图，两次失败及旧plan保留。显式5090 variant的plan SHA `6bc0a47bc2677767ac2a518d15ec422b52ae242d5f5336bdcf2480b7944aec5c` 在首次capture前固定，45份预测与原preregistered plan `d468a1cbc476662932d70c330f6339adce209276829b9b31653d2d0fa041367b` 全部逐byte相同；新目录仅适配installed Qt6OpenGL module与device guard。资格仅实际RTX5090/615，不扩展到4080、Windows、source color、byte-chain或photo parity；不推导GPU插值平面规则，不修复Sharpness失败。composition新增 **0** 注册，历史35来自Task51 projection host1。[continuation-51-52父级汇总](../../newnewbuild/evidence/next-original-beauty/continuation-51-52/REPORT.md) 已实际通过 `PASS_HOST_PROJECTION_AND_FINITE_VERTEX_COMPOSITION_WITH_EXTRA_PAYLOAD_FRONTIER`；35项注册中只新增host1，原ROI、extra载荷与原Windows资格仍未闭合。
+
+61/82/170/4保护集合、旧strict77/78 FAIL、fresh FixedSize `34b8ca556ff2d5183bd6315f27bf081c2f708128fc1842fa3362a3c38c71eb92` 与398分类保持。fullSharpness仍32/36、5,864 byte/max3 FAIL、8 subnormal unknown；main scalar writer/worker及实际ROI/extra producer仍未知。194/pose/NN layout/production semantic parsing/SkinDB/HairGloss等既有停止边界不变。
+
+## Task53供参控制与Task52宿主enable
+
+[Task53完整报告](../../newnewbuild/evidence/next-original-beauty/bright-eye-controls-component/REPORT.md) 与 [Task52 enable报告的最终结果](../../newnewbuild/evidence/next-original-beauty/bright-eye-extra-enable/REPORT.md#bounded-result--source-exploration-stopped) 均已由父级独立运行各自新verifier **PASS**。enable报告开头IN PROGRESS是历史checkpoint，已由最终PASS取代。此次有实际新 [88行公共头文件](../../src-tauri/pm-halide-worker/halide/generator/graph/bright_eye_controls.h)、[host测试](../../src-tauri/pm-halide-worker/halide/tests/bright_eye_controls_contract.cpp) 及一次readable CMake追加；并非renderer或原输入恢复。[父级continuation-53汇总](../../newnewbuild/evidence/next-original-beauty/continuation-53/REPORT.md) 已实际通过 `PASS_SELECTED_BRIGHTEYE_CONTROLS_WITH_STATIC_ENABLE_AND_PAYLOAD_FRONTIER`。111份固定accepted产物、原指令及数值结果重验通过；已授权的本文/README修改单列历史与当前SHA，不刷新旧input manifest或重发历史整页hash保全结论。
+
+### 八个供参控制与左右父alpha
+
+`build_selected_degrees_nearest_even(const OptionalDegrees &face,const OptionalDegrees &global)` 使用两个8项optional数组，flags8034..8041对应lanes0..7，按存在性取person→global→ControlContent default；显式±0存在，不回退。效果fallback bits严格为 `[3f800000,3f4ccccc,3f800000,3f4ccccc,3f800000,3f4ccccc,3f4ccccc,3f4ccccc]`，其中 `3f4ccccc` 是约 **.799999952**，不是float `.8`。初始DefaultDegreeList八个零均被覆盖，不作fallback；UI子项 `.8/.8/.4` 是独立层。
+
+0..1内保留原SUBSS、DIVSS、MULSS、ADDSS各F32阶段；区间内−0成为+0，有限区间外值保留bits。四类demographic系数全1，有限multiply-by-1与zero-skip等价，无需年龄/性别生成；不添加clamp或用户归一化。
+
+`selected_parent_alphas_nearest_even(const Degrees &,FactorMetadata{left_backlight,right_backlight,blur},ParentAlphas shelter,bool extra_mask_enabled,bool force_use_shelter)` 返回左右alpha，仅读degree indices0/4，六个child值独立。**来源校正：左侧map是keys1、3，右侧2、3，不是generic key0。** parser `0x145757133/2e5` 实写key1/2；generic key0位于另一张cell+0x1a0 map。key1/2/3分别读原scalar+0x167c/+0x1680/+0x1684；这些offset仅标识原数据读取，不是公开face布局或模型producer。
+
+选定左右backlight factor各1、shared blur factor为float32(.7)；map顺序先各侧backlight后blur，仅metadata<1才先算factor×metadata，再以alpha乘已舍入factor。**blur==1完全绕过.7**，无opacity .75。仅 `!extra_mask_enabled || force_use_shelter` 消费遮挡scalar，否则不读取或校验shelter。所消费输入与各乘积必须有限，非有限/overflow拒绝属于本组件profile，不是原UI政策。要求IEEE binary32/SSE2、fenv与MXCSR RNE、FTZ/DAZ关闭、strict无收缩；原Windows FP状态未知。
+
+GCC strict/native、Clang、Clang ASan+UBSan四最终profile各 **606,848 control lanes＋68,124 parent lanes逐bit零差异**，2,562 overflow拒绝、全部2,601项拒绝。覆盖全部256×256存在mask、10,000随机control、metadata门限/符号零/subnormal、四种shelter组合与FP状态恢复。原指令回放15,620 bytes/34 positive assertions；所选完整`.pdata`函数及对齐leaf/prefix窗口有界保留，非原程序执行。选定config SHA `25afa185c6c1f60283c9a5136fd23a45d0567542e66bbcc26d2c84383d457510`，4项固定tamper拒绝通过。最初算术已PASS但GCC/Clang随机fixture因函数实参求值顺序产生不同receipt cases；旧attempt保留，最终冻结前显式排列随机draw顺序，无算法拟合或容差修改。
+
+Task53历史 **36 registered＝35 inherited＋新controls host1**；仅新 `pm_bright_eye_controls_contract` fresh CTest **1/1 PASS**，旧35未重跑，不是fresh36矩阵、36功能或新增UI。历史projection35、geometry34、export33等保持；composition仍新增0。header SHA `3a9fae8d279f1f100b14c34afc301a509b7892eb32881b18c12ea6c5d0b78397`；test SHA `a732a6e2edbb24757f96703af0c1e2a2ebeeae080e4f0d3fb39e89d14b1b2d23`；readable CMake SHA `1d148bc3f07693246f9e99bbe6d4fcff1786453c54e72fbdc39f5c4c15a0233f`，完整旧prefix SHA `70d556ac62a96223a8aca746639277fb55954e8784398b3a8cef8ad73a18af93`；accepted manifest SHA `20084862dd860eb449592053deedc8e5a011ddd5aca6e75543c5e8b00f687441`。
+
+### 宿主enable字节静态闭合与载荷边界
+
+worker **`0x140b9fe9a` 写S+0x6027**，来源是HOSTOPTION整数key20所存byte，不做bool归一化；missing key路径默认插入byte0。定义holder D、U=*(D+0x90)、U+0x10=D、S=*(D+8)，原constructor、具体vptr及attachment把同一对象链闭合，非offset巧合。generic setter `0x140b9f640(U,key)` 在 `0x140b9f6f8` 给entry+0x20写**literal1**，key不是Boolean参数。selected caller `0x143eff9e0` 在整数C+0x29c为6..19（含端点）或21时传key20；这些值的语义名、上游字段writer与用户switch来源未知。
+
+setter→后续update flag→getter==1仅是需要的调用顺序，未观察实际调度/instance/state，不是完整enable路径或用户偏好。8个窗口/5,633 bytes、59固定指令、8 direct calls、15负例和6旧receipt均PASS，`source_created=0`，无新公开code/API。getter之外仍需P+0x61/+0x62==1：allocation P+0x61=1与P+0x62清0须分开；**Task52历史P+0x62 writer UNKNOWN已由下节Task55静态Boolean写入/清零闭合**，但opaque输入/helper语义与真实路径可行性仍未知，不证明filled payload。不推导PNG身份、semantic mask、row/filter/frame。
+
+controls render使用的cell+0x288 ExtraMaskEnabled与此host S+0x6027是两个不同flag。当前config使前者true、ForceUseShelter缺项新建false可静态跳过遮挡相乘，但实际source producer、runtime state与整生命周期未证，不能用host writer证明它们。
+
+61/82/170/4保护集合、旧strict77/78 FAIL、fresh FixedSize `34b8ca556ff2d5183bd6315f27bf081c2f708128fc1842fa3362a3c38c71eb92`、398分类、29 UI控件与原source-manifest的28项HEAD SHA叶及公开源资产保持。既有5090 composition只认证finite坐标，不认证colour/byte chain；GPU Sharpness仍32/36、5,864 byte/max3 FAIL及8 subnormal未知。main scalar writer/worker delivery、原per-face/global输入、左右metadata/遮挡producer、实际ROI/grid、extra payload及Windows照片均未闭合，BrightEye与master goal仍未完成。194/pose/NN layout/production semantic parsing/SkinDB/SkinUnify/HairGloss停止边界不改；本轮不运行历史writer/CTest。
+
+## Task54 selected uniforms and Task55 readiness
+
+batch73–78历史 **51 registered＝47 inherited＋input-LUT host1＋histogram三后端3**，仅新增4项fresh CTest单次调用全部PASS，旧47未重建、执行或列举，无fresh51矩阵或51功能；[Whole batch73-78 mask image chain](pixcake-face-highlight-port.md#whole-batch73-78-mask-image-chain) 集中记录五路准备和依赖P全部完成后的6来源gate、17数值任务与36组/37变体负例整批PASS，无数值bugfix轮，4文件统一promote/CMake一次append。供参图像整链三后端各24,000,000 byte零差异；局部CV8UC1与format1 byte blur条件闭合，bit0更正为外部R9=-1，两份mask保持独立，原producer/ROI、native step/continuity、Windows/GL采样与照片仍未认证。完整mask/production/full-beauty false，BrightEye旧结果未重跑。以下是Task72历史47与reader修复，不刷新旧收据：[Whole batch69-71 acceptance](pixcake-face-highlight-port.md#whole-batch69-71-acceptance) 集中记录整批17项private PASS、6文件一起promote/CMake一次append、公共5项PASS后的CTest4.4彩色summary reader故障与修复、ENTIRE original17＋public5 records只读重验和4项reader负例PASS；无numeric/CTest重跑或fit/tolerance变化。最新工作流为全部开发完成→whole-batch acceptance收集全部失败→batch bugfix→whole-batch reacceptance→重复，不逐项A→B→C验收。Task67历史42＝41＋factor1及[batch65–67历史](pixcake-face-highlight-port.md#parallel-batch65-67)、Task64历史41、Task60历史40与以下Task54/55的37/CMake SHA保持历史；whole-mask/production仍false，无UI/AOT/adapter或feature状态升级，不重发旧child preservation为current PASS。
+
+[Task54完整报告](../../newnewbuild/evidence/next-original-beauty/bright-eye-uniforms-component/REPORT.md) 与实际 [41行公共头文件](../../src-tauri/pm-halide-worker/halide/generator/graph/bright_eye_uniforms.h) 已由父级独立只读审阅、pure verifier在文档同步前历史PASS。child `public-source-before.json` 的220项含assets/pixcake/README.md与source-manifest.json；当时授权同步仅改变这两份历史文档身份。不同步旧pin、不运行或修改child旧清单/verify/收据，不将同步后冻结检查称current PASS。[父级continuation-54-55](../../newnewbuild/evidence/next-original-beauty/continuation-54-55/REPORT.md) 已PASS：单列old/current文档SHA，并独立重新核对实际算法/测试/CMake/数值日志、原字节和61/82/170/4；未重发旧whole-snapshot验收。`prepare_selected_uniforms_nearest_even(Degrees,ParentAlphas,int32_t width,int32_t height)` 返回左右两个 `ScalarUniforms`：每眼8个具名F32 pupil字段＋`normalizedSharpStep[2]`，共10 scalar slots；每case双眼20 bit lanes。parents由调用者预先解析，raw degrees0/4不读取、不验证，不增加父子相乘或UI clamp。
+
+| 字段 | 原uniform | 选定F32供参映射 |
+| --- | --- | --- |
+| alpha | E | 已解析parent直接复制 |
+| white | ad | 左degree1 / 右degree5 |
+| other | P | 左degree2 / 右degree6 |
+| sharp_alpha | L | other × SharpFactor .660000026 |
+| highlight | V | 左degree3 / 右degree7 × Factor1.78999996 |
+| sat | K | PupilSaturation .50999999 |
+| sharp_threshold | a | INT13→F32，再除F32(255) |
+| sharp_factor | o | INT211→F32，再乘原F32(.01)，count bits `40070a3d` |
+| normalizedSharpStep[0/1] | i / I | F32(8) / F32(output width/height) |
+
+字段含义与既有 `PupilUniforms` 一致；`sharp_factor` 是sharp count，不是用于L的原config SharpFactor .66。上传归一化尺寸明确来自 **renderer R+200/+204**，另一路orthographic用 **R+208/+20c**；选定setter把两组都复制，不将不同读取源合并。只接受正signed-I32尺寸、finite被消费scalar及已舍入乘积；IEEE binary32/SSE2、fenv与MXCSR RNE、FTZ/DAZ off、strict无收缩。有限负值/超UI范围值不clamp，alpha≤0仍仅属local helper域，不宣称原render调用资格。原Windows FP未知；不生成draw eligibility、metadata、ROI/grid、texture或source callbacks。
+
+四个GCC/Clang（含native/NDEBUG、ASan+UBSan）profile各10,208 accepted cases、204,160 bit lanes全部精确零差异；各139 overflow、178 total invalid拒绝。原source为14,592 instruction bytes/11 windows、25 data pins、137 positive assertions；151 accepted files与4 tamper PASS。新host CTest仅 **1/1 PASS**；Task54历史 **37 registered＝36 inherited＋新uniform host1**，旧36 **NOT RERUN**，无fresh37矩阵或37 features，UI仍29。历史controls36、projection35及其acceptance保留；composition新增0。
+
+header SHA `02b4504723f8f3c9e9cae12a372ad9a9835ac38e7ee272efab5926044d0c91b5`；test SHA `50d0bde8bde014a39e48c468570801dd52b2fde18a76982615144b556e79e353`；accepted manifest `d823a7cf5b7d5e97288c5c9cae4a50fc90f41c0314f03b2bb252bf14e869c956`。readable CMake完整7,130-byte旧prefix SHA `1d148bc3f07693246f9e99bbe6d4fcff1786453c54e72fbdc39f5c4c15a0233f` 不变，只追加393 bytes，Task54历史SHA `bffaac9515f63e00ad2cb3a744ebfff5ef1f64950d11cc53e9d88fe52b391663`。旧36 snapshot不重发为历史37或历史51验收；历史CMake11,180B身份与10,174B历史prefix＋1,006B一次append见 [Whole batch73-78 mask image chain](pixcake-face-highlight-port.md#whole-batch73-78-mask-image-chain)。
+
+### Actual supplied composition
+
+实际私有目录在 **newbuild**，见 [postrun报告](../../newbuild/evidence/next-original-beauty/bright-eye-control-consumer-composition/REPORT.md) / [JSON](../../newbuild/evidence/next-original-beauty/bright-eye-control-consumer-composition/REPORT.json)：**CPU/CUDA/OpenCL实际执行及父级pure verification均PASS**。调用actual public controls→parent helper→新uniform helper→既有Halide `highlight_weight/pupil_before_sat/pupil_finish`，输入仅供参sampled colors/masks。32 control profiles×1024 tuples×2 eyes×2 screen variants，每backend131,072 RGBA：98,304 positive-parent是selected original called-compatible，32,768 zero-parent仅helper/no-effect（原render跳过），negative-parent为0。
+
+每backend393,216 RGB比较沿用原absolute **5e−5**；最大CPU `3.2793075677162165e−7`、CUDA `3.083901836120617e−7`、OpenCL `2.5346170873241647e−7`。各1,310,720 uniform bits与131,072 source第四alpha bits全部EXACT；另640 host golden uniform checks、reverse-profile/no-state-bleed及2 FP拒绝测试已执行。CUDA physical1、OpenCL device1实际RTX4080SUPER/615；graph F32 StrictFloat，无F64/U8或byte-chain资格。normalized sharp steps **仅exposed/uploaded/bit-checked**，供参neighbor算术不用它们采样，不转换成raw pixel半径。
+
+131,072 independent double-reference goldens在backend前冻结，父级source PASS gate与header匹配后才执行compiled harness；三个backend首次执行均PASS。45份postrun sealed files与实际receipt独立于原 `e2102ae5e597faa3a35f62cb5b154815ada088bdd441bd19353ce34853c50439` freeze；初始NOTRUN报告及checkpoint保留为历史。最初reference-only selfcheck错误预期211×F32(.01)与literal2.11f不同，修正assert为同bits `40070a3d`；旧source/binary/error保留，**没有backend数值失败或放宽阈值**。不移动newbuild目录或改写旧pins。没有actual curve LUT/source assets、mask NN或image sampling、ROI/grid/extra producer、Windows/photos资格。
+
+### Extra readiness static write closure
+
+[Task55报告](../../newnewbuild/evidence/next-original-beauty/bright-eye-extra-readiness/REPORT.md) 当前为 **静态Boolean-state writer/reset PASS**，31 fixed byte checks与18 tamper拒绝，不是actual payload资格。worker `0x141f12f3b` 的 `88 46 62` 实际写 **P+0x62=EDI&1**；entry RCX=P→RSI→`rbp+0x288` spill→临时RSI复用→restore的目标来源已证。条件local路径 `0x141f12ac0` 写literal DIL=1，另一local status为0；11 direct edges、474 abstract states仅得到entryP+0x62/low-bit0或1。opaque predicates/helpers的真实路径可行性 **NOT PROVEN**，不称为successful payload。
+
+entry P+0x61!=1或opaque R8 signed test≤0直接return0、**NO STORE**；已有非零P+0x62直接return1、**NO STORE**，不能把return1当fresh fill。reset `0x141f126e0` 恰5B `c6416200c3` 清P+0x62并ret，无.pdata，不伪造bounds。保留两body共1,611 bytes/348 update instructions、6旧receipt PASS，`source_created=0`。旧Task52/enable报告的writer UNKNOWN属不可改的历史，由此窄静态结论取代；**payload identity/validity、real frame、producer inputs与actual runtime P+0x62=1仍UNKNOWN**。
+
+host S+0x6027/key20 enable、cell+0x288 config bool与P+0x62 readiness是三个不同state。此次仅解释普通状态转移；opaque输入operands已redact，不恢复model/NN layout/194/pose。61 production/82 published/170 history/4 v45、398分类及原asset28 HEAD SHA leaves不变；旧strict77/78 FAIL、fresh FixedSize `34b8ca556ff2d5183bd6315f27bf081c2f708128fc1842fa3362a3c38c71eb92` 保持。GPU Sharpness仍32/36、5,864 byte/max3 FAIL、8 subnormal unknown；Task42 opaque service virtual+B8及+20/+38 writer仍未知，不称worker-linked。BrightEye生产及master goal仍未完成；[Task54/55历史父级汇总](../../newnewbuild/evidence/next-original-beauty/continuation-54-55/REPORT.md) 已实际通过selected uniforms、供参composition和静态Boolean状态验收，保留opaque payload边界。本轮文档不运行CTest、旧writer verifier或新RE。
 
 ## 正式源码与可重复合同
 

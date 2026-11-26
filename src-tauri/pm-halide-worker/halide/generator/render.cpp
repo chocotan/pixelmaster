@@ -153,8 +153,11 @@ public:
             return finite_or_zero(lerp(top, bottom, wty));
         };
 
-        Expr full_x = base_x + warp_sample(0);
-        Expr full_y = base_y + warp_sample(1);
+        Expr wdx = warp_sample(0);
+        Expr wdy = warp_sample(1);
+        Expr has_warp = wdx != 0.0f || wdy != 0.0f;
+        Expr full_x = base_x + wdx;
+        Expr full_y = base_y + wdy;
         Expr sx = (full_x + 0.5f) * cast<float>(source.dim(0).extent()) /
                       cast<float>(source_full_width) -
                   0.5f;
@@ -165,12 +168,31 @@ public:
         Expr sy0 = cast<int>(floor(sy));
         Expr stx = sx - floor(sx);
         Expr sty = sy - floor(sy);
+        // PixCake SampleTextureCatmullRom (FacialRefine_NormalWarp.frag / Local_Warp.frag)
+        Expr cwx0 = stx * (-0.5f + stx * (1.0f - 0.5f * stx));
+        Expr cwx1 = 1.0f + stx * stx * (-2.5f + 1.5f * stx);
+        Expr cwx2 = stx * (0.5f + stx * (2.0f - 1.5f * stx));
+        Expr cwx3 = stx * stx * (-0.5f + 0.5f * stx);
+        Expr cwy0 = sty * (-0.5f + sty * (1.0f - 0.5f * sty));
+        Expr cwy1 = 1.0f + sty * sty * (-2.5f + 1.5f * sty);
+        Expr cwy2 = sty * (0.5f + sty * (2.0f - 1.5f * sty));
+        Expr cwy3 = sty * sty * (-0.5f + 0.5f * sty);
         auto source_sample = [&](int channel) {
             Expr top = lerp(bounded_source(sx0, sy0, channel),
                             bounded_source(sx0 + 1, sy0, channel), stx);
             Expr bottom = lerp(bounded_source(sx0, sy0 + 1, channel),
                                bounded_source(sx0 + 1, sy0 + 1, channel), stx);
-            return finite_or_zero(lerp(top, bottom, sty));
+            Expr bilinear = finite_or_zero(lerp(top, bottom, sty));
+            auto row_catmull = [&](Expr row_y) {
+                return bounded_source(sx0 - 1, row_y, channel) * cwx0 +
+                       bounded_source(sx0, row_y, channel) * cwx1 +
+                       bounded_source(sx0 + 1, row_y, channel) * cwx2 +
+                       bounded_source(sx0 + 2, row_y, channel) * cwx3;
+            };
+            Expr catmull = finite_or_zero(
+                row_catmull(sy0 - 1) * cwy0 + row_catmull(sy0) * cwy1 +
+                row_catmull(sy0 + 1) * cwy2 + row_catmull(sy0 + 2) * cwy3);
+            return select(has_warp, max(catmull, 0.0f), bilinear);
         };
 
         Expr r = cast<uint32_t>(clamp(linear_to_srgb(source_sample(0)), 0.0f, 1.0f) * 255.0f + 0.5f);

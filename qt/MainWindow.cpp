@@ -454,11 +454,14 @@ void MainWindow::exportPhoto() {
 }
 
 void MainWindow::applyAdjustmentFromCli(int field, int value) {
+    if (adjustments_ != nullptr) adjustments_->setFieldValue(field, value);
     canvas_->setAdjustment(field, value);
     persistAdjustment(field, value);
+    updateCameraMeta();
 }
 
 void MainWindow::applyHslFromCli(int sector, int component, int value) {
+    if (adjustments_ != nullptr) adjustments_->setHslValue(sector, component, value);
     canvas_->setHslAdjustment(sector, component, value);
     persistHsl(sector, component, value);
 }
@@ -487,8 +490,9 @@ void MainWindow::previewMaskFromCli(int mask, int semantic) {
 }
 
 void MainWindow::applyCurveFromCli(int channel, double midY) {
-    canvas_->setCurvePoints(
-        channel, {{0.0, 0.0}, {0.5, midY}, {1.0, 1.0}});
+    const QVector<QPointF> pts{{0.0, 0.0}, {0.5, midY}, {1.0, 1.0}};
+    if (adjustments_ != nullptr) adjustments_->setCurvePoints(channel, pts);
+    canvas_->setCurvePoints(channel, pts);
 }
 
 void MainWindow::applyCustomFromCli(int type) {
@@ -534,7 +538,7 @@ void MainWindow::setRightTabFromCli(int index) {
     if (crop_ && crop_->isActive() && index != 3) crop_->cancel();
     if (index == 3 && !beginCrop()) index = 0;
     if (rightStack_ != nullptr) rightStack_->setCurrentIndex(index);
-    if (histogramBox_ != nullptr) histogramBox_->setVisible(index == 0);
+    if (histogramBox_ != nullptr) histogramBox_->setVisible(index <= 2);
     for (int i = 0; i < 6; ++i)
         if (tabButtons_[i] != nullptr) tabButtons_[i]->setChecked(i == index);
     updateMaskOverlay();
@@ -603,23 +607,57 @@ bool MainWindow::openPhotoFromCli(const QString &path) {
     return true;
 }
 
+namespace {
+QStringList collectPhotosInDirectory(const QString &dirPath) {
+    if (dirPath.isEmpty()) return {};
+    const QDir dir(dirPath);
+    if (!dir.exists()) return {};
+    static const QStringList kFilters = {
+        QStringLiteral("*.arw"), QStringLiteral("*.cr2"), QStringLiteral("*.cr3"),
+        QStringLiteral("*.nef"), QStringLiteral("*.nrw"), QStringLiteral("*.dng"),
+        QStringLiteral("*.orf"), QStringLiteral("*.raf"), QStringLiteral("*.rw2"),
+        QStringLiteral("*.pef"), QStringLiteral("*.srw"), QStringLiteral("*.jpg"),
+        QStringLiteral("*.jpeg"), QStringLiteral("*.png"), QStringLiteral("*.tif"),
+        QStringLiteral("*.tiff"), QStringLiteral("*.webp")};
+    QStringList result;
+    for (const QFileInfo &info : dir.entryInfoList(kFilters, QDir::Files | QDir::Readable, QDir::Name))
+        result.append(info.absoluteFilePath());
+    return result;
+}
+} // namespace
+
 void MainWindow::openPhoto() {
     const QStringList paths = QFileDialog::getOpenFileNames(
         this, tr("导入照片"), QString(),
         tr("照片 (*.arw *.cr2 *.cr3 *.nef *.nrw *.dng *.orf *.raf *.rw2 *.pef *.srw *.jpg *.jpeg *.png *.tif *.tiff *.webp)"));
     if (paths.isEmpty()) return;
     if (!project_.isLoaded()) {
-        openPhotoFromCli(paths.first());
-        return;
+        if (paths.size() == 1 && pages_ != nullptr && pages_->currentWidget() == editorPage_) {
+            openPhotoFromCli(paths.first());
+            return;
+        }
+        QString folderName = QFileInfo(paths.first()).dir().dirName().trimmed();
+        if (folderName.isEmpty() || folderName == QStringLiteral("."))
+            folderName = tr("新建图库");
+        QString error;
+        const QString created = ProjectStore::create(folderName, &error);
+        if (created.isEmpty() || !loadProjectInView(created, true)) {
+            openPhotoFromCli(paths.first());
+            return;
+        }
     }
     if (!importPhotosFromCli(paths))
-        QMessageBox::warning(this, tr("导入失败"), tr("无法写入当前工程"));
+        QMessageBox::warning(this, tr("导入失败"), tr("无法写入当前图库/工程"));
+    else
+        refreshSidebar();
 }
 
 void MainWindow::createProject() {
     bool accepted = false;
-    const QString name = QInputDialog::getText(this, tr("新建项目"), tr("项目名称"),
-                                               QLineEdit::Normal, QString(), &accepted);
+    const QString name = QInputDialog::getText(
+        this, tr("新建图库 / 项目 / 文件夹"),
+        tr("名称（图库、项目与文件夹等价）："),
+        QLineEdit::Normal, tr("新建图库"), &accepted);
     if (!accepted) return;
     QString error;
     const QString path = ProjectStore::create(name, &error);
@@ -628,7 +666,178 @@ void MainWindow::createProject() {
         return;
     }
     refreshSidebar();
-    loadProject(path);
+    loadProjectInView(path, true);
+}
+
+void MainWindow::renameProject(const QString &path) {
+    if (path.isEmpty()) return;
+    const QString currentName = QFileInfo(path).completeBaseName();
+    bool accepted = false;
+    const QString newName = QInputDialog::getText(
+        this, tr("重命名图库 / 项目 / 文件夹"),
+        tr("新名称："), QLineEdit::Normal, currentName, &accepted);
+    if (!accepted || newName.trimmed().isEmpty() || newName.trimmed() == currentName)
+        return;
+    if (!saveProjectNow()) return;
+    QString error;
+    const QString renamedPath = ProjectStore::rename(path, newName, &error);
+    if (renamedPath.isEmpty()) {
+        QMessageBox::warning(this, tr("重命名失败"), error);
+        return;
+    }
+    if (project_.isLoaded() &&
+        QFileInfo(project_.path()).absoluteFilePath() == QFileInfo(path).absoluteFilePath()) {
+        project_.setPath(renamedPath);
+    }
+    refreshSidebar();
+    if (gallery_ != nullptr) gallery_->refresh();
+    updateTopBar();
+    statusLabel_->setText(tr("已重命名为 %1").arg(QFileInfo(renamedPath).completeBaseName()));
+}
+
+void MainWindow::importPhotosToProject(const QString &projectPath) {
+    const QStringList paths = QFileDialog::getOpenFileNames(
+        this, tr("添加照片到图库"), QString(),
+        tr("照片 (*.arw *.cr2 *.cr3 *.nef *.nrw *.dng *.orf *.raf *.rw2 *.pef *.srw *.jpg *.jpeg *.png *.tif *.tiff *.webp)"));
+    if (paths.isEmpty()) return;
+    const bool stayInGallery = pages_ != nullptr && pages_->currentWidget() == gallery_;
+    if (!projectPath.isEmpty()) {
+        if (!project_.isLoaded() ||
+            QFileInfo(project_.path()).absoluteFilePath() != QFileInfo(projectPath).absoluteFilePath()) {
+            if (!loadProjectInView(projectPath, true)) return;
+        }
+    } else if (!project_.isLoaded()) {
+        QString folderName = QFileInfo(paths.first()).dir().dirName().trimmed();
+        if (folderName.isEmpty() || folderName == QStringLiteral("."))
+            folderName = tr("新建图库");
+        QString error;
+        const QString created = ProjectStore::create(folderName, &error);
+        if (created.isEmpty() || !loadProjectInView(created, true)) return;
+    }
+    QString error;
+    if (!project_.appendPhotos(paths, &error)) {
+        QMessageBox::warning(this, tr("添加照片失败"), error);
+        return;
+    }
+    refreshSidebar();
+    filmstrip_->setProject(project_);
+    gallery_->setProject(&project_);
+    updateTopBar();
+    statusLabel_->setText(tr("已向“%1”添加 %2 张照片").arg(project_.name()).arg(paths.size()));
+    if (!stayInGallery) selectPhoto(project_.currentIndex());
+}
+
+void MainWindow::importFolderToProject(const QString &projectPath) {
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, tr("选择要添加照片的文件夹"), QString(),
+        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+    if (dir.isEmpty()) return;
+    const QStringList photos = collectPhotosInDirectory(dir);
+    if (photos.isEmpty()) {
+        QMessageBox::information(this, tr("未找到照片"), tr("所选文件夹内没有受支持的照片格式。"));
+        return;
+    }
+    if (!projectPath.isEmpty()) {
+        if (!project_.isLoaded() ||
+            QFileInfo(project_.path()).absoluteFilePath() != QFileInfo(projectPath).absoluteFilePath()) {
+            if (!loadProjectInView(projectPath, true)) return;
+        }
+    } else if (!project_.isLoaded()) {
+        QString error;
+        const QString created = ProjectStore::create(QFileInfo(dir).fileName(), &error);
+        if (created.isEmpty() || !loadProjectInView(created, true)) return;
+    }
+    QString error;
+    if (!project_.appendPhotos(photos, &error)) {
+        QMessageBox::warning(this, tr("导入文件夹失败"), error);
+        return;
+    }
+    refreshSidebar();
+    filmstrip_->setProject(project_);
+    gallery_->setProject(&project_);
+    updateTopBar();
+    statusLabel_->setText(tr("已从文件夹导入 %1 张照片到“%2”").arg(photos.size()).arg(project_.name()));
+}
+
+void MainWindow::importFolderAsProject() {
+    const QString dir = QFileDialog::getExistingDirectory(
+        this, tr("选择本地文件夹创建图库"), QString(),
+        QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+    if (dir.isEmpty()) return;
+    const QStringList photos = collectPhotosInDirectory(dir);
+    QString folderName = QFileInfo(dir).fileName().trimmed();
+    if (folderName.isEmpty()) folderName = tr("新建图库");
+    QString error;
+    const QString created = ProjectStore::create(folderName, &error);
+    if (created.isEmpty()) {
+        QMessageBox::warning(this, tr("新建图库失败"), error);
+        return;
+    }
+    if (!loadProjectInView(created, true)) return;
+    if (!photos.isEmpty()) {
+        project_.appendPhotos(photos, &error);
+        filmstrip_->setProject(project_);
+        gallery_->setProject(&project_);
+    }
+    refreshSidebar();
+    updateTopBar();
+    statusLabel_->setText(photos.isEmpty()
+                              ? tr("已创建图库“%1”").arg(project_.name())
+                              : tr("已创建图库“%1”并导入 %2 张照片").arg(project_.name()).arg(photos.size()));
+}
+
+void MainWindow::removePhotoFromProject(int index) {
+    if (!project_.isLoaded() || index < 0 || index >= project_.photoCount()) return;
+    const QString name = project_.photoName(index);
+    QString error;
+    if (!project_.removePhoto(index, &error)) {
+        if (!error.isEmpty()) QMessageBox::warning(this, tr("移除失败"), error);
+        return;
+    }
+    if (currentPhotoIndex_ == index) {
+        currentPhotoIndex_ = -1;
+        currentPhotoPath_.clear();
+        canvas_->clearPhoto();
+        canvasFrame_ = {};
+    } else if (currentPhotoIndex_ > index) {
+        --currentPhotoIndex_;
+    }
+    refreshSidebar();
+    filmstrip_->setProject(project_);
+    gallery_->setProject(&project_);
+    updateTopBar();
+    statusLabel_->setText(tr("已从图库移除 %1（原片未删除）").arg(name));
+}
+
+void MainWindow::handleDroppedPaths(const QStringList &paths) {
+    if (paths.isEmpty()) return;
+    QStringList files;
+    QString firstDirName;
+    for (const QString &p : paths) {
+        const QFileInfo info(p);
+        if (info.isDir()) {
+            if (firstDirName.isEmpty()) firstDirName = info.fileName();
+            files.append(collectPhotosInDirectory(info.absoluteFilePath()));
+        } else if (info.isFile()) {
+            files.append(info.absoluteFilePath());
+        }
+    }
+    if (files.isEmpty()) return;
+    if (!project_.isLoaded() || (gallery_ != nullptr && !gallery_->photoMode())) {
+        QString name = firstDirName;
+        if (name.isEmpty()) name = QFileInfo(files.first()).dir().dirName();
+        if (name.isEmpty() || name == QStringLiteral(".")) name = tr("新建图库");
+        QString error;
+        const QString created = ProjectStore::create(name, &error);
+        if (created.isEmpty() || !loadProjectInView(created, true)) return;
+    }
+    QString error;
+    if (!project_.appendPhotos(files, &error)) return;
+    refreshSidebar();
+    filmstrip_->setProject(project_);
+    gallery_->setProject(&project_);
+    updateTopBar();
+    statusLabel_->setText(tr("已向“%1”添加 %2 张照片").arg(project_.name()).arg(files.size()));
 }
 
 void MainWindow::deleteProject(const QString &path) {
@@ -713,12 +922,43 @@ void MainWindow::updateTopBar() {
         topTitle_->setText(QFileInfo(currentPhotoPath_).completeBaseName());
         topMeta_->clear();
     } else {
-        topTitle_->setText(tr("项目库"));
+        topTitle_->setText(tr("图库管理"));
         topMeta_->clear();
     }
+    if (topMeta_ != nullptr) {
+        topMeta_->setVisible(!topMeta_->text().isEmpty());
+    }
+    updateCameraMeta();
+}
+
+void MainWindow::updateCameraMeta() {
+    const bool editing = pages_ != nullptr && pages_->currentWidget() == editorPage_;
+    if (!editing || canvas_ == nullptr || !canvas_->hasPhoto() || currentPhotoPath_.isEmpty()) {
+        if (cameraMeta_ != nullptr) cameraMeta_->setText(QStringLiteral("RGB"));
+        if (statusMetaLabel_ != nullptr) statusMetaLabel_->clear();
+        return;
+    }
+    const QString ext = QFileInfo(currentPhotoPath_).suffix().toUpper();
+    const QSize sz = canvas_->sourceSize();
+    const int kelvin = adjustments_ != nullptr ? qRound(adjustments_->effectiveKelvin()) : 0;
+    QStringList parts;
+    if (!ext.isEmpty()) parts << ext;
+    if (sz.width() > 0 && sz.height() > 0)
+        parts << QStringLiteral("%1×%2").arg(sz.width()).arg(sz.height());
+    if (kelvin > 0)
+        parts << QStringLiteral("%1K").arg(kelvin);
+    const QString summary = parts.join(QStringLiteral(" · "));
+    if (cameraMeta_ != nullptr)
+        cameraMeta_->setText(summary.isEmpty() ? QStringLiteral("RGB") : summary);
+    if (statusMetaLabel_ != nullptr)
+        statusMetaLabel_->setText(summary);
 }
 
 bool MainWindow::loadProject(const QString &path) {
+    return loadProjectInView(path, false);
+}
+
+bool MainWindow::loadProjectInView(const QString &path, bool stayInLibrary) {
     if (crop_ && crop_->isActive()) crop_->cancel();
     if (!project_.endEdit() || !saveProjectNow()) return false;
     QString error;
@@ -734,16 +974,28 @@ bool MainWindow::loadProject(const QString &path) {
     pendingPhotoPath_.clear();
     pendingPhotoPage_ = nullptr;
     currentPhotoPath_.clear();
+    singlePhotoParams_ = {};
+    uploadedLocalCurves_.clear();
     canvasFrame_ = {};
     canvas_->clearPhoto();
     if (exportAction_ != nullptr) exportAction_->setEnabled(false);
     if (inspector_ != nullptr) inspector_->setEnabled(false);
     gallery_->setProject(&project_);
     refreshSidebar();
-    showEditor();
     filmstrip_->setProject(project_);
     currentPhotoIndex_ = -1;
     refreshHistory();
+    if (stayInLibrary) {
+        pages_->setCurrentWidget(gallery_);
+        backButton_->setVisible(false);
+        updateTopBar();
+        statusLabel_->setText(
+            project_.photoCount() > 0
+                ? tr("图库 %1 · 共 %2 张照片").arg(project_.name()).arg(project_.photoCount())
+                : tr("图库 %1：请点击“＋ 添加照片”或“📁 导入文件夹”").arg(project_.name()));
+        return true;
+    }
+    showEditor();
     if (project_.photoCount() > 0) {
         const int index = qBound(0, project_.currentIndex(), project_.photoCount() - 1);
         selectPhoto(index);
@@ -794,11 +1046,35 @@ void MainWindow::completePhotoOpen(const QString &path, bool success) {
         return;
     }
     if (index < 0) {
+        currentPhotoIndex_ = -1;
         currentPhotoPath_ = path;
+        singlePhotoParams_ = {};
+        activeFace_ = -1;
+        localMaskBank_.clear();
+        retouchRects_.clear();
+        retouchRgba_.clear();
+        localMaskWidth_ = localMaskHeight_ = 0;
+        customMaskBank_.clear();
+        customMaskWidth_ = customMaskHeight_ = 0;
+        ++customBankGeneration_;
+        dragSlot_ = DragMode::Idle;
+        brushStroke_.clear();
+        uploadedLocalCurves_.clear();
+        canvas_->setMaskEditHooks({});
+        canvas_->setEditPaintHook(nullptr);
+        localTone_->setActiveTool(-1);
+        canvas_->setMaskOverlay(QImage());
+        faceBoxes_.clear();
+        for (int slot = 0; slot < 4; ++slot) slotFaces_[slot] = -1;
+        faceThumbsDirty_ = false;
+        localTone_->setPersons({});
+        restoreCurrentPhoto(false);
+        portrait_->setAnalysisState(0, tr("等待 AI 分析"));
         filmstrip_->setSinglePhoto(path);
         showEditor();
         startAnalysis(path);
         statusLabel_->setText(tr("已打开 %1").arg(QFileInfo(path).fileName()));
+        updateTopBar();
         return;
     }
     if (!project_.isLoaded() || index >= project_.photoCount() ||
@@ -810,6 +1086,7 @@ void MainWindow::completePhotoOpen(const QString &path, bool success) {
 void MainWindow::finishPhotoSelection(int index, const QString &path) {
     currentPhotoIndex_ = index;
     currentPhotoPath_ = path;
+    singlePhotoParams_ = {};
     project_.setCurrentIndex(index);
     activeFace_ = -1;
     localMaskBank_.clear();
@@ -821,6 +1098,7 @@ void MainWindow::finishPhotoSelection(int index, const QString &path) {
     ++customBankGeneration_;
     dragSlot_ = DragMode::Idle;
     brushStroke_.clear();
+    uploadedLocalCurves_.clear();
     canvas_->setMaskEditHooks({});
     canvas_->setEditPaintHook(nullptr);
     localTone_->setActiveTool(-1);
@@ -839,9 +1117,68 @@ void MainWindow::finishPhotoSelection(int index, const QString &path) {
     updateTopBar();
 }
 
+bool MainWindow::hasProjectPhoto() const {
+    return project_.isLoaded() && currentPhotoIndex_ >= 0;
+}
+
+bool MainWindow::hasActivePhoto() const {
+    return hasProjectPhoto() ||
+           (!project_.isLoaded() && !currentPhotoPath_.isEmpty() &&
+            canvas_ != nullptr && canvas_->hasPhoto());
+}
+
+QJsonObject MainWindow::activePhotoParams() const {
+    if (hasProjectPhoto()) return project_.photoParams(currentPhotoIndex_);
+    if (!currentPhotoPath_.isEmpty()) return singlePhotoParams_;
+    return {};
+}
+
+void MainWindow::setActivePhotoParam(const QString &key, double value) {
+    if (hasProjectPhoto()) {
+        project_.setParam(currentPhotoIndex_, key, value);
+    } else if (hasActivePhoto()) {
+        singlePhotoParams_.insert(key, value);
+    }
+}
+
+void MainWindow::setActivePhotoObjectParam(const QString &key, const QJsonObject &value) {
+    if (hasProjectPhoto()) {
+        project_.setObjectParam(currentPhotoIndex_, key, value);
+    } else if (hasActivePhoto()) {
+        singlePhotoParams_.insert(key, value);
+    }
+}
+
+void MainWindow::setActivePhotoHsl(int sector, int component, double value) {
+    if (sector < 0 || sector >= 8 || component < 0 || component >= 3) return;
+    if (hasProjectPhoto()) {
+        project_.setHsl(currentPhotoIndex_, sector, component, value);
+    } else if (hasActivePhoto()) {
+        QJsonArray hsl = singlePhotoParams_.value(QStringLiteral("hsl")).toArray();
+        while (hsl.size() < 8) hsl.append(QJsonArray({0.0, 0.0, 0.0}));
+        QJsonArray row = hsl[sector].toArray();
+        while (row.size() < 3) row.append(0.0);
+        row[component] = value;
+        hsl[sector] = row;
+        singlePhotoParams_.insert(QStringLiteral("hsl"), hsl);
+    }
+}
+
+void MainWindow::setActivePhotoCurve(int channel, const QJsonArray &points) {
+    if (channel < 0 || channel >= 4) return;
+    if (hasProjectPhoto()) {
+        project_.setCurve(currentPhotoIndex_, channel, points);
+    } else if (hasActivePhoto()) {
+        QJsonArray curves = singlePhotoParams_.value(QStringLiteral("curves")).toArray();
+        while (curves.size() < 4) curves.append(QJsonArray());
+        curves[channel] = points;
+        singlePhotoParams_.insert(QStringLiteral("curves"), curves);
+    }
+}
+
 void MainWindow::restoreCurrentPhoto(bool replayAnalysis) {
-    if (currentPhotoIndex_ < 0 || !canvas_->hasPhoto()) return;
-    const auto parameters = project_.photoParams(currentPhotoIndex_);
+    if (!hasActivePhoto() || !canvas_->hasPhoto()) return;
+    const auto parameters = activePhotoParams();
     auto adjustments = adjustmentsFromJson(parameters);
     const auto masks = parameters["localMasks"].toObject();
     currentLtMask_ = qBound(0, qRound(adjustments.lt_mask), 14);
@@ -891,32 +1228,29 @@ void MainWindow::restoreCurrentPhoto(bool replayAnalysis) {
     }
     updateMaskOverlay();
     refreshHistory();
+    updateCameraMeta();
 }
 
 void MainWindow::persistAdjustment(int field, int value) {
-    if (!project_.isLoaded() || currentPhotoIndex_ < 0 || field < 0 ||
-        field >= kAdjustmentKeys.size())
-        return;
-    project_.setParam(currentPhotoIndex_, kAdjustmentKeys[field],
-                      persistentAdjustment(field, value));
+    if (!hasActivePhoto() || field < 0 || field >= kAdjustmentKeys.size()) return;
+    setActivePhotoParam(kAdjustmentKeys[field], persistentAdjustment(field, value));
     scheduleProjectSave();
 }
 
 void MainWindow::persistHsl(int sector, int component, int value) {
-    if (!project_.isLoaded() || currentPhotoIndex_ < 0) return;
-    project_.setHsl(currentPhotoIndex_, sector, component, value);
+    if (!hasActivePhoto()) return;
+    setActivePhotoHsl(sector, component, value);
     scheduleProjectSave();
 }
 
 void MainWindow::persistLocal(int field, int) {
-    if (!project_.isLoaded() || currentPhotoIndex_ < 0 || field < 2 || field >= 14)
-        return;
+    if (!hasActivePhoto() || field < 2 || field >= 14) return;
     persistCurrentLocalSlot();
     scheduleProjectSave();
 }
 
 void MainWindow::persistCurrentLocalSlot() {
-    if (!project_.isLoaded() || currentPhotoIndex_ < 0 || canvas_ == nullptr) return;
+    if (!hasActivePhoto() || canvas_ == nullptr) return;
     if (currentLtMask_ < 1 || currentLtMask_ > 14) return; // no record selected
     const PmAdjustments local = canvas_->currentLocalAdjustments();
     QJsonObject localMasks = localMasksObject();
@@ -944,13 +1278,12 @@ void MainWindow::persistCurrentLocalSlot() {
     slot.insert(QStringLiteral("hsl"), hsl);
     if (currentLtMask_ <= 6 && !existing && !localSlotHasAdjustments(slot)) return;
     localMasks.insert(key, slot);
-    project_.setObjectParam(currentPhotoIndex_, QStringLiteral("localMasks"),
-                            localMasks);
+    setActivePhotoObjectParam(QStringLiteral("localMasks"), localMasks);
     refreshCustomList();
 }
 
 void MainWindow::loadLocalSelection(int mask, int semantic) {
-    if (!project_.isLoaded() || currentPhotoIndex_ < 0 || canvas_ == nullptr) return;
+    if (!hasActivePhoto() || canvas_ == nullptr) return;
     const bool custom = mask >= 7 && mask <= 14;
     if (custom) {
         semantic = 0;
@@ -959,7 +1292,7 @@ void MainWindow::loadLocalSelection(int mask, int semantic) {
     }
     const QJsonObject localMasks = localMasksObject();
     if (custom && !localMasks.contains(CustomMasks::slotKey(mask - 7))) return;
-    PmAdjustments target = adjustmentsFromJson(project_.photoParams(currentPhotoIndex_));
+    PmAdjustments target = adjustmentsFromJson(activePhotoParams());
     target.lt_mask = static_cast<float>(mask);
     target.lt_semantic = static_cast<float>(semantic);
     const QJsonObject slot =
@@ -975,8 +1308,8 @@ void MainWindow::loadLocalSelection(int mask, int semantic) {
         for (int component = 0; component < 3; ++component)
             localTone_->setHslValue(sector, component,
                                     CustomMasks::hslValue(slot, sector, component));
-    project_.setParam(currentPhotoIndex_, QStringLiteral("ltMask"), mask);
-    project_.setParam(currentPhotoIndex_, QStringLiteral("ltSemantic"), semantic);
+    setActivePhotoParam(QStringLiteral("ltMask"), mask);
+    setActivePhotoParam(QStringLiteral("ltSemantic"), semantic);
     scheduleProjectSave();
     if (custom) {
         const QString type = CustomMasks::typeOf(slot);
@@ -1000,16 +1333,15 @@ void MainWindow::loadLocalSelection(int mask, int semantic) {
 }
 
 QJsonObject MainWindow::localMasksObject() const {
-    if (!project_.isLoaded() || currentPhotoIndex_ < 0) return {};
-    return project_.photoParams(currentPhotoIndex_)
+    if (!hasActivePhoto()) return {};
+    return activePhotoParams()
         .value(QStringLiteral("localMasks"))
         .toObject();
 }
 
 void MainWindow::storeLocalMasksObject(const QJsonObject &localMasks) {
-    if (!project_.isLoaded() || currentPhotoIndex_ < 0) return;
-    project_.setObjectParam(currentPhotoIndex_, QStringLiteral("localMasks"),
-                            localMasks);
+    if (!hasActivePhoto()) return;
+    setActivePhotoObjectParam(QStringLiteral("localMasks"), localMasks);
     scheduleProjectSave();
 }
 
@@ -1056,8 +1388,7 @@ void MainWindow::selectCustomSlot(int slot) {
 }
 
 void MainWindow::createCustomMask(int type, const QJsonObject &seed) {
-    if (!project_.isLoaded() || currentPhotoIndex_ < 0 || type < 0 || type > 2)
-        return;
+    if (!hasActivePhoto() || type < 0 || type > 2) return;
     QJsonObject localMasks = localMasksObject();
     int slot = -1;
     for (int candidate = 0; candidate < CustomMasks::kMaxSlots; ++candidate) {
@@ -1102,8 +1433,10 @@ void MainWindow::deleteCustomMask(int slot) {
     if (currentLtMask_ == 7 + slot) {
         currentLtMask_ = 0;
         currentLtSemantic_ = 0;
-        project_.setParam(currentPhotoIndex_, QStringLiteral("ltMask"), 0);
-        project_.setParam(currentPhotoIndex_, QStringLiteral("ltSemantic"), 0);
+        setActivePhotoParam(QStringLiteral("ltMask"), 0);
+        setActivePhotoParam(QStringLiteral("ltSemantic"), 0);
+        canvas_->setLocalAdjustment(0, 0);
+        canvas_->setLocalAdjustment(1, 0);
         localTone_->setSelection(0, 0);
         canvas_->setMaskEditHooks({});
         canvas_->setEditPaintHook(nullptr);
@@ -1310,6 +1643,19 @@ void MainWindow::armCustomTool(int tool) {
     if (tool >= 0) {
         // Mask drawing wins over the targeted-HSL canvas drag.
         adjustments_->setHslTargetChecked(false);
+        if (currentLtMask_ != 0 && (tool != 2 || currentLtMask_ < 7)) {
+            persistCurrentLocalSlot();
+            currentLtMask_ = 0;
+            currentLtSemantic_ = 0;
+            setActivePhotoParam(QStringLiteral("ltMask"), 0);
+            setActivePhotoParam(QStringLiteral("ltSemantic"), 0);
+            if (canvas_ != nullptr) {
+                canvas_->setLocalAdjustment(0, 0);
+                canvas_->setLocalAdjustment(1, 0);
+            }
+            refreshCustomList();
+            updateMaskOverlay();
+        }
     }
     installCustomEditHooks();
 }
@@ -1474,9 +1820,20 @@ void MainWindow::installCustomEditHooks() {
         if (dragSlot_ == DragMode::Creating) {
             QJsonObject seed;
             if (tool == 1) {
-                CustomMasks::setLinear(seed, dragAnchor_, dragPoint_);
+                const qreal span = std::hypot(dragPoint_.x() - dragAnchor_.x(),
+                                              dragPoint_.y() - dragAnchor_.y());
+                const QPointF p0 =
+                    span < 0.008 ? QPointF(dragAnchor_.x(), std::max(0.0, dragAnchor_.y() - 0.18))
+                                 : dragAnchor_;
+                const QPointF p1 =
+                    span < 0.008 ? QPointF(dragAnchor_.x(), std::min(1.0, dragAnchor_.y() + 0.18))
+                                 : dragPoint_;
+                CustomMasks::setLinear(seed, p0, p1);
             } else {
-                CustomMasks::setRadial(seed, dragAnchor_, dragRadius_);
+                const bool tiny = dragRadius_.width() <= kMinDragRadius + 1e-6 &&
+                                  dragRadius_.height() <= kMinDragRadius + 1e-6;
+                const QSizeF radius = tiny ? QSizeF(0.22, 0.22) : dragRadius_;
+                CustomMasks::setRadial(seed, dragAnchor_, radius);
             }
             seed.insert(QStringLiteral("feather"), localTone_->toolFeather());
             seed.insert(QStringLiteral("invert"), localTone_->toolInvert());
@@ -1623,10 +1980,10 @@ void MainWindow::installCustomEditHooks() {
 }
 
 void MainWindow::persistPortrait(int field, int value) {
-    if (!project_.isLoaded() || currentPhotoIndex_ < 0 || field < 0 ||
+    if (!hasActivePhoto() || field < 0 ||
         field >= int(kPortraitControls.size()))
         return;
-    project_.setParam(currentPhotoIndex_, QString::fromLatin1(kPortraitControls[size_t(field)].key), value);
+    setActivePhotoParam(QString::fromLatin1(kPortraitControls[size_t(field)].key), value);
     scheduleProjectSave();
 }
 
@@ -1934,33 +2291,52 @@ QWidget *MainWindow::buildSidebar() {
     brandLayout->addStretch();
     layout->addWidget(brand);
 
-    auto *create = new QPushButton(tr("新建项目"), bar);
+    auto *create = new QPushButton(tr("＋ 新建图库 / 文件夹"), bar);
     create->setObjectName(QStringLiteral("newProjectButton"));
     create->setCursor(Qt::PointingHandCursor);
-    create->setToolTip(tr("创建一个新的工程文件"));
+    create->setToolTip(tr("创建新的图库 / 项目 / 文件夹（三者等价）"));
+    auto *importFolder = new QPushButton(tr("📁 导入本地文件夹"), bar);
+    importFolder->setObjectName(QStringLiteral("actionButton"));
+    importFolder->setCursor(Qt::PointingHandCursor);
+    importFolder->setToolTip(tr("选择本地文件夹，自动创建同名图库并导入照片"));
     auto *createHost = new QWidget(bar);
     auto *createLayout = new QVBoxLayout(createHost);
     createLayout->setContentsMargins(14, 14, 14, 10);
+    createLayout->setSpacing(6);
     createLayout->addWidget(create);
+    createLayout->addWidget(importFolder);
     layout->addWidget(createHost);
     connect(create, &QPushButton::clicked, this, &MainWindow::createProject);
+    connect(importFolder, &QPushButton::clicked, this, &MainWindow::importFolderAsProject);
 
     auto *searchHost = new QWidget(bar);
     auto *searchLayout = new QVBoxLayout(searchHost);
     searchLayout->setContentsMargins(14, 0, 14, 12);
     projectSearch_ = new QLineEdit(searchHost);
-    projectSearch_->setPlaceholderText(tr("搜索项目"));
+    projectSearch_->setPlaceholderText(tr("搜索图库 / 文件夹"));
     projectSearch_->setClearButtonEnabled(true);
     searchLayout->addWidget(projectSearch_);
     layout->addWidget(searchHost);
 
     auto *captionHost = new QWidget(bar);
-    auto *captionLayout = new QVBoxLayout(captionHost);
-    captionLayout->setContentsMargins(16, 2, 0, 6);
-    auto *captionLabel = new QLabel(tr("项目"), captionHost);
+    auto *captionLayout = new QHBoxLayout(captionHost);
+    captionLayout->setContentsMargins(16, 2, 12, 6);
+    auto *captionLabel = new QLabel(tr("图库 / 文件夹"), captionHost);
     captionLabel->setObjectName(QStringLiteral("sideSection"));
+    auto *allGalleriesBtn = new QPushButton(tr("全部总览"), captionHost);
+    allGalleriesBtn->setObjectName(QStringLiteral("quietButton"));
+    allGalleriesBtn->setCursor(Qt::PointingHandCursor);
+    allGalleriesBtn->setToolTip(tr("返回全部图库/文件夹卡片总览"));
     captionLayout->addWidget(captionLabel);
+    captionLayout->addStretch();
+    captionLayout->addWidget(allGalleriesBtn);
     layout->addWidget(captionHost);
+    connect(allGalleriesBtn, &QPushButton::clicked, this, [this] {
+        gallery_->setProject(nullptr);
+        pages_->setCurrentWidget(gallery_);
+        backButton_->setVisible(false);
+        updateTopBar();
+    });
 
     projectList_ = new QListWidget(bar);
     projectList_->setObjectName(QStringLiteral("projectList"));
@@ -1974,9 +2350,23 @@ QWidget *MainWindow::buildSidebar() {
     layout->addWidget(projectList_, 1);
     connect(projectList_, &QListWidget::itemClicked, this,
             [this](QListWidgetItem *item) {
+                if (item == nullptr) return;
                 const QString path = item->data(Qt::UserRole).toString();
-                if (!path.isEmpty() && path != project_.path())
-                    loadProject(path);
+                if (!path.isEmpty()) {
+                    QTimer::singleShot(0, this, [this, path] {
+                        loadProjectInView(path, true);
+                    });
+                }
+            });
+    connect(projectList_, &QListWidget::itemDoubleClicked, this,
+            [this](QListWidgetItem *item) {
+                if (item == nullptr) return;
+                const QString path = item->data(Qt::UserRole).toString();
+                if (!path.isEmpty()) {
+                    QTimer::singleShot(0, this, [this, path] {
+                        loadProjectInView(path, false);
+                    });
+                }
             });
     connect(projectList_, &QListWidget::customContextMenuRequested, this,
             [this](const QPoint &pos) {
@@ -1984,8 +2374,19 @@ QWidget *MainWindow::buildSidebar() {
                 if (item == nullptr) return;
                 const QString path = item->data(Qt::UserRole).toString();
                 QMenu menu(this);
-                QAction *remove = menu.addAction(tr("删除项目"));
-                if (menu.exec(projectList_->viewport()->mapToGlobal(pos)) == remove)
+                QAction *addPhotos = menu.addAction(tr("＋ 添加照片到此图库"));
+                QAction *addFolder = menu.addAction(tr("📁 导入文件夹照片"));
+                QAction *renameAct = menu.addAction(tr("✎ 重命名图库/文件夹"));
+                menu.addSeparator();
+                QAction *remove = menu.addAction(tr("🗑 删除图库/文件夹"));
+                QAction *chosen = menu.exec(projectList_->viewport()->mapToGlobal(pos));
+                if (chosen == addPhotos)
+                    importPhotosToProject(path);
+                else if (chosen == addFolder)
+                    importFolderToProject(path);
+                else if (chosen == renameAct)
+                    renameProject(path);
+                else if (chosen == remove)
                     deleteProject(path);
             });
     connect(projectSearch_, &QLineEdit::textChanged, this,
@@ -2001,24 +2402,24 @@ QWidget *MainWindow::buildSidebar() {
                     item->setHidden(!match);
                     if (match) ++visible;
                 }
-                sidebarCount_->setText(tr("%1 个项目").arg(visible));
+                sidebarCount_->setText(tr("%1 个图库").arg(visible));
             });
 
     auto *footer = new QWidget(bar);
     footer->setObjectName(QStringLiteral("sidebarFooter"));
     auto *footerLayout = new QHBoxLayout(footer);
     footerLayout->setContentsMargins(14, 6, 14, 6);
-    sidebarCount_ = new QLabel(tr("0 个项目"), footer);
+    sidebarCount_ = new QLabel(tr("0 个图库"), footer);
     sidebarCount_->setObjectName(QStringLiteral("sidebarCount"));
     footerLayout->addWidget(sidebarCount_);
     footerLayout->addStretch();
-    auto *settings = new QPushButton(tr("设置"), footer);
+    auto *settings = new QPushButton(tr("全部图库"), footer);
     settings->setObjectName(QStringLiteral("quietButton"));
-    settings->setToolTip(tr("打开项目库（管理全部工程）"));
+    settings->setToolTip(tr("打开图库总览（管理全部图库/项目/文件夹）"));
     footerLayout->addWidget(settings);
     layout->addWidget(footer);
     connect(settings, &QPushButton::clicked, this, [this] {
-        // 设置/管理: show the project grid in the library view.
+        // 全部图库/管理: show the project grid in the library view.
         gallery_->setProject(nullptr);
         pages_->setCurrentWidget(gallery_);
         backButton_->setVisible(false);
@@ -2083,7 +2484,7 @@ void MainWindow::refreshSidebar() {
                 }));
         }
     }
-    sidebarCount_->setText(tr("%1 个项目").arg(projects.size()));
+    sidebarCount_->setText(tr("%1 个图库").arg(projects.size()));
     if (projectSearch_ != nullptr && !projectSearch_->text().isEmpty())
         projectSearch_->clear();
 }
@@ -2132,7 +2533,7 @@ QWidget *MainWindow::buildTopBar() {
     connect(backButton_, &QPushButton::clicked, backAction_, &QAction::trigger);
     layout->addWidget(backButton_);
 
-    topTitle_ = new QLabel(tr("项目库"), bar);
+    topTitle_ = new QLabel(tr("图库管理"), bar);
     topTitle_->setObjectName(QStringLiteral("topBarTitle"));
     layout->addWidget(topTitle_);
     topMeta_ = new QLabel(bar);
@@ -2157,8 +2558,14 @@ QWidget *MainWindow::buildTopBar() {
     libraryMode_->setChecked(true);
     connect(libraryMode_, &QPushButton::clicked, this, &MainWindow::showLibraryView);
     connect(refineMode_, &QPushButton::clicked, this, [this] {
-        if (!canvas_->sourceSize().isEmpty()) showEditor();
-        else openPhoto();
+        if (!canvas_->sourceSize().isEmpty()) {
+            showEditor();
+        } else if (project_.isLoaded() && project_.photoCount() > 0) {
+            const int idx = qBound(0, project_.currentIndex(), project_.photoCount() - 1);
+            selectPhoto(idx);
+        } else {
+            openPhoto();
+        }
     });
     layout->addWidget(modes);
     layout->addStretch();
@@ -2220,6 +2627,8 @@ QWidget *MainWindow::buildEditorPage() {
     };
     auto *fit = addTool(tr("适合"), QStringLiteral(":/resources/theme/icons/zoom_fit_md_outline.svg"), QStringLiteral("fitView"));
     connect(fit, &QToolButton::clicked, this, [this] { canvas_->setZoom(1.0); });
+    auto *oneToOne = addTool(tr("1:1"), QStringLiteral(":/resources/theme/icons/zoom_in_sm_outline.svg"), QStringLiteral("oneToOneView"));
+    connect(oneToOne, &QToolButton::clicked, this, [this] { canvas_->setZoom(2.0); });
     auto *larger = addTool(tr("放大"), QStringLiteral(":/resources/theme/icons/zoom_in_sm_outline.svg"), QStringLiteral("zoomIn"));
     connect(larger, &QToolButton::clicked, this, [this] { canvas_->setZoom(canvas_->zoom() * 1.25); });
     auto *smaller = addTool(tr("缩小"), QStringLiteral(":/resources/theme/icons/zoom_out_sm_outline.svg"), QStringLiteral("zoomOut"));
@@ -2227,9 +2636,9 @@ QWidget *MainWindow::buildEditorPage() {
     toolLayout->addStretch();
     auto *identify = addTool(tr("重新识别"), QStringLiteral(":/resources/icons/refine/refresh_sm_outline.svg"), QStringLiteral("reanalyzePhoto"));
     connect(identify, &QToolButton::clicked, reanalyzeAction_, &QAction::trigger);
-    stageLayout->addWidget(tools);
     filmstrip_ = new FilmstripPanel(stage);
     stageLayout->addWidget(canvas_, 1);
+    stageLayout->addWidget(tools);
     stageLayout->addWidget(filmstrip_);
     layout->addWidget(stage, 1);
 
@@ -2251,11 +2660,11 @@ QWidget *MainWindow::buildEditorPage() {
     auto *captionRow = new QHBoxLayout;
     auto *captionTitle = new QLabel(tr("直方图"), histogramBox);
     captionTitle->setObjectName(QStringLiteral("histogramCaption"));
-    auto *captionMode = new QLabel(tr("RGB"), histogramBox);
-    captionMode->setObjectName(QStringLiteral("histogramCaption"));
+    cameraMeta_ = new QLabel(tr("RGB"), histogramBox);
+    cameraMeta_->setObjectName(QStringLiteral("cameraMeta"));
     captionRow->addWidget(captionTitle);
     captionRow->addStretch();
-    captionRow->addWidget(captionMode);
+    captionRow->addWidget(cameraMeta_);
     histogramLayout->addLayout(captionRow);
     histogram_ = new HistogramWidget(histogramBox);
     histogramLayout->addWidget(histogram_, 1);
@@ -2340,18 +2749,44 @@ void MainWindow::buildCentral() {
     updateTopBar();
 
     connect(gallery_, &GalleryPanel::newProjectRequested, this, &MainWindow::createProject);
-    connect(gallery_, &GalleryPanel::projectActivated, this, &MainWindow::loadProject);
+    connect(gallery_, &GalleryPanel::projectActivated, this, [this](const QString &path) {
+        QTimer::singleShot(0, this, [this, path] {
+            loadProjectInView(path, true);
+        });
+    });
+    connect(gallery_, &GalleryPanel::renameProjectRequested, this, &MainWindow::renameProject);
     connect(gallery_, &GalleryPanel::deleteProjectRequested, this,
             &MainWindow::deleteProject);
+    connect(gallery_, &GalleryPanel::importPhotosRequested, this,
+            &MainWindow::importPhotosToProject);
+    connect(gallery_, &GalleryPanel::importFolderRequested, this,
+            &MainWindow::importFolderToProject);
+    connect(gallery_, &GalleryPanel::importFolderAsProjectRequested, this,
+            &MainWindow::importFolderAsProject);
+    connect(gallery_, &GalleryPanel::showAllProjectsRequested, this, [this] {
+        QTimer::singleShot(0, this, [this] {
+            gallery_->setProject(nullptr);
+            pages_->setCurrentWidget(gallery_);
+            backButton_->setVisible(false);
+            updateTopBar();
+        });
+    });
+    connect(gallery_, &GalleryPanel::removePhotoRequested, this,
+            &MainWindow::removePhotoFromProject);
+    connect(gallery_, &GalleryPanel::droppedPaths, this,
+            &MainWindow::handleDroppedPaths);
     connect(gallery_, &GalleryPanel::photoActivated, this, [this](int index) {
-        showEditor();
-        selectPhoto(index);
+        QTimer::singleShot(0, this, [this, index] {
+            showEditor();
+            selectPhoto(index);
+        });
     });
     connect(filmstrip_, &FilmstripPanel::photoActivated, this, &MainWindow::selectPhoto);
     connect(adjustments_, &AdjustmentPanel::sliderChanged, this,
             [this](int field, int value, const QString &name) {
                 canvas_->setAdjustment(field, value);
                 persistAdjustment(field, value);
+                if (field == 6) updateCameraMeta();
                 statusLabel_->setText(tr("%1 = %2").arg(name).arg(value));
             });
     connect(adjustments_, &AdjustmentPanel::hslChanged, this,
@@ -2442,8 +2877,10 @@ void MainWindow::buildCentral() {
         persistCurrentLocalSlot();
         currentLtMask_ = 0;
         currentLtSemantic_ = 0;
-        project_.setParam(currentPhotoIndex_, QStringLiteral("ltMask"), 0);
-        project_.setParam(currentPhotoIndex_, QStringLiteral("ltSemantic"), 0);
+        setActivePhotoParam(QStringLiteral("ltMask"), 0);
+        setActivePhotoParam(QStringLiteral("ltSemantic"), 0);
+        canvas_->setLocalAdjustment(0, 0);
+        canvas_->setLocalAdjustment(1, 0);
         scheduleProjectSave();
         canvas_->setMaskEditHooks({});
         canvas_->setEditPaintHook(nullptr);
@@ -2529,7 +2966,14 @@ void MainWindow::buildCentral() {
         uploadReshapeGeometry();
     });
     connect(canvas_, &CanvasPanel::rendered, this, [this](double gpuMs) {
-        statusBar()->showMessage(tr("渲染 %1 ms").arg(gpuMs, 0, 'f', 1), 2000);
+        updateCameraMeta();
+        if (statusMetaLabel_ != nullptr) {
+            const QString base = statusMetaLabel_->text();
+            const QString renderText = tr("渲染 %1 ms").arg(gpuMs, 0, 'f', 1);
+            statusMetaLabel_->setText(base.isEmpty()
+                                          ? renderText
+                                          : QStringLiteral("%1 · %2").arg(base, renderText));
+        }
     });
     connect(canvas_, &CanvasPanel::histogramReady, this,
             [this](const QImage &image) { histogram_->setImage(image); });
@@ -2540,13 +2984,13 @@ void MainWindow::buildCentral() {
     connect(canvas_, &CanvasPanel::sourceWhiteBalance, this,
             [this](float kelvin, float tint) {
                 adjustments_->setAsShotWhiteBalance(kelvin, tint);
+                updateCameraMeta();
             });
     connect(adjustments_, &AdjustmentPanel::curveChanged, this,
             [this](int channel, const QVector<QPointF> &points) {
                 canvas_->setCurvePoints(channel, points);
-                if (project_.isLoaded() && currentPhotoIndex_ >= 0) {
-                    project_.setCurve(currentPhotoIndex_, channel,
-                                      curvePointsToJson(points));
+                if (hasActivePhoto()) {
+                    setActivePhotoCurve(channel, curvePointsToJson(points));
                     scheduleProjectSave();
                 }
                 statusLabel_->setText(tr("曲线 %1").arg(channel));
@@ -2573,7 +3017,12 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
 }
 
 void MainWindow::buildStatusBar() {
-    statusLabel_ = new QLabel(tr("就绪"), this);
-    statusBar()->addPermanentWidget(statusLabel_, 1);
-    statusBar()->showMessage(tr("PixelMaster"));
+    statusBar()->setSizeGripEnabled(false);
+    statusBar()->setContentsMargins(12, 0, 12, 0);
+    statusLabel_ = new QLabel(tr("PixelMaster · 就绪"), this);
+    statusLabel_->setObjectName(QStringLiteral("statusBarText"));
+    statusMetaLabel_ = new QLabel(this);
+    statusMetaLabel_->setObjectName(QStringLiteral("statusBarMeta"));
+    statusBar()->addWidget(statusLabel_, 1);
+    statusBar()->addPermanentWidget(statusMetaLabel_);
 }

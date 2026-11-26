@@ -72,6 +72,36 @@ QString ProjectStore::create(const QString &name, QString *error) {
     return path;
 }
 
+QString ProjectStore::rename(const QString &path, const QString &newName, QString *error) {
+    const QFileInfo file(path);
+    const QString root = QFileInfo(projectRoot()).canonicalFilePath();
+    const QString parent = file.dir().canonicalPath();
+    if (file.suffix().compare(QStringLiteral("pmp"), Qt::CaseInsensitive) != 0 ||
+        root.isEmpty() || parent != root || !file.exists()) {
+        if (error) *error = QStringLiteral("只能重命名 ~/PixelMaster 内的工程/图库文件");
+        return {};
+    }
+    QString safe = newName.trimmed();
+    safe.replace(QRegularExpression(QStringLiteral(R"([\\/:*?"<>|])")), QStringLiteral("_"));
+    if (safe.isEmpty()) {
+        if (error) *error = QStringLiteral("名称不能为空");
+        return {};
+    }
+    if (safe == file.completeBaseName()) return file.absoluteFilePath();
+    const QDir dir(projectRoot());
+    QString target = dir.filePath(safe + QStringLiteral(".pmp"));
+    for (int suffix = 2; QFileInfo::exists(target) &&
+                         QFileInfo(target).absoluteFilePath() != file.absoluteFilePath();
+         ++suffix) {
+        target = dir.filePath(QStringLiteral("%1-%2.pmp").arg(safe).arg(suffix));
+    }
+    if (!QFile::rename(file.absoluteFilePath(), target)) {
+        if (error) *error = QStringLiteral("无法重命名图库/工程文件");
+        return {};
+    }
+    return QFileInfo(target).absoluteFilePath();
+}
+
 bool ProjectStore::remove(const QString &path, QString *error) {
     const QFileInfo file(path);
     const QString root = QFileInfo(projectRoot()).canonicalFilePath();
@@ -136,6 +166,21 @@ bool ProjectStore::appendPhotos(const QStringList &paths, QString *error) {
     }
     setPhotos(items);
     setCurrentIndex(items.isEmpty() ? -1 : items.size() - 1);
+    return save(error);
+}
+
+bool ProjectStore::removePhoto(int index, QString *error) {
+    if (!endEdit(error)) return false;
+    QJsonArray items = photos();
+    if (index < 0 || index >= items.size()) return false;
+    items.removeAt(index);
+    setPhotos(items);
+    const int cur = currentIndex();
+    if (items.isEmpty()) {
+        setCurrentIndex(-1);
+    } else if (cur >= items.size()) {
+        setCurrentIndex(items.size() - 1);
+    }
     return save(error);
 }
 

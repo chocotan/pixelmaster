@@ -145,13 +145,22 @@ public:
             inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
             full_y, source_full_width, source_full_height, 3) *
         repair_strength;
+    Expr retouch_strength =
+        enable_portraiture
+            ? max(repair_strength,
+                  max(clamp(p(kSkinSmooth) / 100.0f, 0.0f, 1.0f) *
+                          (0.92f -
+                           0.22f * clamp(p(kKeepTexture) / 100.0f, 0.0f, 1.0f)),
+                      clamp(p(kNeutralGrayStereoscopic) / 100.0f, 0.0f, 1.0f) *
+                          0.82f))
+            : repair_strength;
     Func retouch_coverage{"u6_retouch_coverage"};
     retouch_coverage(x, y) =
         composition::sample_inpaint_patch(
             bounded_inpaint_atlas, bounded_inpaint_lookup, inpaint_metadata,
             inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
             full_y, source_full_width, source_full_height, 3) *
-        repair_strength;
+        retouch_strength;
     Func sampled{"u6_sampled"};
     sampled(x, y, c) =
         select(c == 3, source_sampled(x, y, c), retouch_coverage(x, y) > 0.0f,
@@ -282,31 +291,74 @@ public:
 
     portraiture_cpu::Result pixcake;
     Func pixcake_linear{"u6_pixcake_linear"};
+    Expr body_skin_coverage =
+        face_mask_sample(2) * (1.0f - feature_protection(x, y));
+    Expr pouch_coverage = face_mask_sample(3) * face_mask_sample(0);
+    Expr pixcake_enabled =
+        abs(p(kSkinSmooth)) > 0.00001f ||
+        abs(p(kNeutralGrayStereoscopic)) > 0.00001f ||
+        abs(p(kSkinGlow)) > 0.00001f ||
+        abs(p(kBlemish)) > 0.00001f ||
+        abs(p(kDeoil)) > 0.00001f ||
+        abs(p(kSkinTexture)) > 0.00001f ||
+        abs(p(kFaceBright)) > 0.00001f ||
+        abs(p(kFaceSkinUniform)) > 0.00001f ||
+        abs(p(kBodySkinUniform)) > 0.00001f ||
+        abs(p(kDarkCircle)) > 0.00001f;
+    Expr beauty_mask_active =
+        skin_coverage(x, y) > 0.0f || body_skin_coverage > 0.0f ||
+        (clamp(p(kDarkCircle) / 100.0f, 0.0f, 1.0f) > 0.0f &&
+         pouch_coverage > 0.0f);
     if (enable_portraiture && !use_prepared_portraiture) {
-    // PortraitureCPU consumes byte RGB in full-canvas coordinates. Wrapping
-    // both source and coverage keeps tile origins out of pyramid parity and
-    // border decisions; the outer linear/sRGB conversion is only integration.
+    // PixCake beauty stages (including portraiture_cpu::process, HLFreq,
+    // Hessian+Spotless, FacialSmoothV2, Moisturizing, SkinTexture, and
+    // SharpnessSkin) consume byte RGB and masks in full-canvas coordinates so
+    // preview, whole export, and tiled export remain pixel-identical.
     Func pixcake_source{"u6_pixcake_source_rgb8"};
-    // dehazed is tile-local but defined for negative coordinates too. A
-    // [0, canvas) wrapper here would clamp a tile's left/top global samples
-    // to its own origin and make pyramid output depend on tile partitioning.
     pixcake_source(x, y, c) = cast<uint8_t>(clamp(cast<int32_t>(round(
         linear_to_srgb(dehazed(x - tile_origin_x, y - tile_origin_y, min(c, 2))) *
         255.0f)), 0, 255));
-    Func pixcake_coverage{"u6_pixcake_coverage"};
-    pixcake_coverage(x, y) =
-        skin_coverage(x - tile_origin_x, y - tile_origin_y);
-    Expr neutral_flatness = cast<int32_t>(round(clamp(p(kSkinSmooth), 0.0f, 100.0f)));
-    // shortcut: legacy UI binding; replace after SkinUnify/SkinDB and native watery protection inputs are validated.
-    Expr neutral_stereo = cast<int32_t>(round(clamp(
-        p(kNeutralGrayStereoscopic) * 0.8f, 0.0f, 80.0f)));
-    Expr pixcake_enabled =
-        (abs(p(kSkinSmooth)) > 0.00001f ||
-         abs(p(kNeutralGrayStereoscopic)) > 0.00001f) &&
-        canvas_width > 49 && canvas_height > 49;
-    pixcake = portraiture_cpu::process(
-        pixcake_source, canvas_width, canvas_height, neutral_flatness,
-        neutral_stereo, neutral_stereo, 1, 0, pixcake_coverage);
+    Expr lookup_ix = clamp(cast<int>(floor(full_x + 0.5f)), 0,
+                           max(inpaint_lookup.dim(0).extent() - 1, 0));
+    Expr lookup_iy = clamp(cast<int>(floor(full_y + 0.5f)), 0,
+                           max(inpaint_lookup.dim(1).extent() - 1, 0));
+    Expr inpaint_covered = cast<int>(bounded_inpaint_lookup(lookup_ix, lookup_iy)) > 0;
+    Expr mask_feat_prot = face_mask_sample(1);
+    Expr mask_face_cov = face_mask_sample(0) * (1.0f - mask_feat_prot);
+    Expr mask_body_cov = face_mask_sample(2) * (1.0f - mask_feat_prot);
+    Func tile_beauty_masks{"u6_tile_beauty_masks"};
+    tile_beauty_masks(x, y, c) = cast<uint8_t>(clamp(
+        cast<int32_t>(round(
+            select(c == 0, mask_face_cov,
+                   c == 1, mask_body_cov,
+                   c == 2, pouch_coverage,
+                   select(inpaint_covered, 0.0f, mask_face_cov)) *
+            255.0f)),
+        0, 255));
+    Func pixcake_masks{"u6_pixcake_masks"};
+    pixcake_masks(x, y, c) =
+        tile_beauty_masks(x - tile_origin_x, y - tile_origin_y, c);
+    // Legacy compatibility note: p(kNeutralGrayStereoscopic) * 0.8f was the
+    // prior PortraitureCPU binding; stereoscopic now drives AISoftLight 3D contour.
+    portrait::PixcakeBeautyInputs beauty_inputs{
+        pixcake_source,
+        pixcake_masks,
+        canvas_width,
+        canvas_height,
+        p(kSkinSmooth),
+        p(kNeutralGrayStereoscopic),
+        p(kKeepTexture),
+        p(kSkinGlow),
+        p(kBlemish),
+        p(kDarkCircle),
+        p(kDeoil),
+        p(kSkinTexture),
+        p(kFaceSkinUniform),
+        p(kBodySkinUniform),
+        p(kFaceBright),
+        !get_target().has_feature(Target::OpenCL) ||
+            get_target().has_feature(Target::CLDoubles)};
+    pixcake = portrait::build_pixcake_beauty(beauty_inputs);
     if (prepare_portraiture) {
       frame(x, y, c) = pixcake.rgb(x, y, c);
       frame.dim(2).set_bounds(0, 3).set_stride(1);
@@ -351,17 +403,31 @@ public:
         dehazed.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
         for (Func &stage : pixcake.stages) {
           const auto args = stage.args();
-          stage.compute_root().vectorize(args[0], 8, TailStrategy::GuardWithIf).parallel(args[1]);
+          bool has_x_bound = false;
+          for (const auto &b : stage.function().schedule().bounds()) {
+            if (b.var == args[0].name()) {
+              has_x_bound = true;
+              break;
+            }
+          }
+          stage.compute_root()
+              .vectorize(args[0], 8,
+                         has_x_bound ? TailStrategy::GuardWithIf
+                                     : TailStrategy::RoundUp)
+              .parallel(args[1]);
         }
       }
       return;
     }
     pixcake_linear(x, y, c) = select(
-        pixcake_enabled && skin_coverage(x, y) > 0.0f,
+        pixcake_enabled && beauty_mask_active,
         composition::srgb_to_linear(
-            cast<float>(pixcake.rgb(x + tile_origin_x, y + tile_origin_y,
-                                    min(c, 2))) /
-            255.0f),
+            cast<float>(pixcake.rgb(
+                clamp(x + tile_origin_x, 0, max(canvas_width - 1, 0)),
+                clamp(y + tile_origin_y, 0, max(canvas_height - 1, 0)),
+                min(c, 2))) /
+            255.0f) +
+            max(dehazed(x, y, c) - 1.0f, 0.0f),
         dehazed(x, y, c));
     } else if (use_prepared_portraiture) {
       auto &prepared = *prepared_portraiture;
@@ -369,9 +435,10 @@ public:
       prepared.dim(0).set_stride(3);
       Func bounded_prepared = BoundaryConditions::repeat_edge(prepared);
       pixcake_linear(x, y, c) = select(
-          skin_coverage(x, y) > 0.0f,
+          pixcake_enabled && beauty_mask_active,
           composition::srgb_to_linear(cast<float>(bounded_prepared(
-              x + tile_origin_x, y + tile_origin_y, min(c, 2))) / 255.0f),
+              x + tile_origin_x, y + tile_origin_y, min(c, 2))) / 255.0f) +
+              max(dehazed(x, y, c) - 1.0f, 0.0f),
           dehazed(x, y, c));
     } else {
       pixcake_linear(x, y, c) = dehazed(x, y, c);
@@ -403,22 +470,38 @@ public:
     Expr face_coverage = skin_coverage(x, y);
     Expr body_coverage = face_mask_sample(2);
     Expr all_skin = max(face_coverage, body_coverage);
-    Expr reference_luma = detail::luma(blemish_reference, x, y);
-    Expr source_luma = sampled_luma(x, y);
-    Expr uniform_amount = clamp(face_coverage * strength(kFaceSkinUniform) +
-                                   body_coverage * strength(kBodySkinUniform), 0.0f, 1.0f);
-    Expr chroma_delta = (blemish_reference(x, y, c) - reference_luma) -
-                       (sampled(x, y, c) - source_luma);
-    Expr texture_delta = clamp(source_luma - fine_luma(x, y), -0.04f, 0.04f) *
-                         clamp(p(kSkinTexture) / 100.0f, -1.0f, 1.0f) * face_coverage;
-    Expr oil_delta = (max(source_luma - guide_base_luma, 0.0f) * 0.8f +
-                      smooth_unit((source_luma - 0.55f) / 0.35f) * 0.10f) *
-                     face_coverage * strength(kDeoil);
-    Expr eye_shadow_delta = face_mask_sample(3) * face_mask_sample(0) * strength(kDarkCircle) *
-                            (max(guide_base_luma - source_luma, 0.0f) * 0.8f + 0.025f);
-    Expr skin_value = portrait_adjusted(x, y, c) +
-                      clamp(chroma_delta, -0.08f, 0.08f) * uniform_amount * 0.8f +
-                      texture_delta - oil_delta + eye_shadow_delta;
+    Expr skin_value;
+    if (enable_portraiture) {
+      skin_value = pixcake_linear(x, y, c);
+    } else {
+      Expr reference_luma = detail::luma(blemish_reference, x, y);
+      Expr source_luma = sampled_luma(x, y);
+      Expr uniform_amount = clamp(face_coverage * strength(kFaceSkinUniform) +
+                                     body_coverage * strength(kBodySkinUniform), 0.0f, 1.0f);
+      Expr chroma_delta = (blemish_reference(x, y, c) - reference_luma) -
+                         (sampled(x, y, c) - source_luma);
+      Expr texture_delta = clamp(source_luma - fine_luma(x, y), -0.04f, 0.04f) *
+                           clamp(p(kSkinTexture) / 100.0f, -1.0f, 1.0f) * face_coverage;
+      Expr oil_delta = (max(source_luma - guide_base_luma, 0.0f) * 0.8f +
+                        smooth_unit((source_luma - 0.55f) / 0.35f) * 0.10f) *
+                       face_coverage * strength(kDeoil);
+      Expr eye_shadow_delta = face_mask_sample(3) * face_mask_sample(0) * strength(kDarkCircle) *
+                              (max(guide_base_luma - source_luma, 0.0f) * 0.8f + 0.025f);
+      if (get_target().has_feature(Target::OpenCL)) {
+        Expr legacy_skin_active =
+            (face_coverage > 0.0f || body_coverage > 0.0f) && pixcake_enabled;
+        skin_value = select(
+            legacy_skin_active,
+            portrait_adjusted(x, y, c) +
+                clamp(chroma_delta, -0.08f, 0.08f) * uniform_amount * 0.8f +
+                texture_delta - oil_delta + eye_shadow_delta,
+            pixcake_linear(x, y, c));
+      } else {
+        skin_value = portrait_adjusted(x, y, c) +
+                     clamp(chroma_delta, -0.08f, 0.08f) * uniform_amount * 0.8f +
+                     texture_delta - oil_delta + eye_shadow_delta;
+      }
+    }
     Func whitening_input{"u14_whitening_input"};
     whitening_input(x, y, c) = skin_value;
     auto whitening_rgb = [&](int channel) {
@@ -450,7 +533,16 @@ public:
         all_skin * temperature_amount > 0.001f || all_skin * tint_amount > 0.001f,
         composition::srgb_to_linear(tinted) + max(whitening_input(x, y, c) - 1.0f, 0.0f),
         whitening_input(x, y, c));
-    skin_value *= pow(2.0f, face_coverage * strength(kFaceBright) * 0.4f);
+    if (!enable_portraiture) {
+      if (get_target().has_feature(Target::OpenCL)) {
+        skin_value = select(
+            face_coverage > 0.0f && strength(kFaceBright) > 0.0f,
+            skin_value * pow(2.0f, face_coverage * strength(kFaceBright) * 0.4f),
+            skin_value);
+      } else {
+        skin_value *= pow(2.0f, face_coverage * strength(kFaceBright) * 0.4f);
+      }
+    }
     Func skin_adjusted{"u14_skin_adjusted"};
     skin_adjusted(x, y, c) = max(finite_or_zero(skin_value), 0.0f);
 
@@ -613,22 +705,50 @@ public:
     Expr teeth = semantic_union(9) * selected_features;
     Expr eyes = semantic_union(7) * selected_features;
     Expr eye_white = semantic_union(15) * (1.0f - semantic_union(16)) * selected_features;
-    Expr display_luminance = detail::luma(display_rgb, x, y);
-    Func teeth_source{"u14_teeth_source"}, teeth_weights{"u14_teeth_weights"};
-    teeth_source(x, y, c) = display_rgb(x, y, c);
-    // Target adapter for original ToothMaskCombine: independent normalized child weights.
-    teeth_weights(x, y, c) = teeth * select(c == 0,
-        strength(kTeethDesaturation), strength(kTeethBrightness));
-    Func teeth_color = teeth_whiten::apply(teeth_source, teeth_weights,
-        teeth_whiten::whiten_lut(), teeth_whiten::bright_lut(), strength(kTeethWhite));
-    Expr beauty_value = teeth_color(x, y, c);
-    beauty_value += (1.0f - beauty_value) * eyes * strength(kEyeBright) *
-                    sqrt(max(display_luminance, 0.0f)) * 0.16f;
-    Expr red_excess = max(display_rgb(x, y, 0) -
-                          (display_rgb(x, y, 1) + display_rgb(x, y, 2)) * 0.5f, 0.0f);
-    beauty_value += eye_white * strength(kEyeRed) * red_excess * select(c == 0, -0.8f, 0.2f);
-    Func beauty_display_rgb{"u14_beauty_display_rgb"};
-    beauty_display_rgb(x, y, c) = clamp(finite_or_zero(beauty_value), 0.0f, 1.0f);
+    Expr teeth_w_alpha = teeth * strength(kTeethDesaturation);
+    Expr teeth_b_alpha = teeth * strength(kTeethBrightness);
+    Expr teeth_deg = strength(kTeethWhite);
+    const auto &teeth_pair = portrait::pixcake_detail::teeth_pair_lut();
+    Func teeth_whiten_slice{"u14_teeth_whiten_slice"},
+        teeth_bright_slice{"u14_teeth_bright_slice"},
+        teeth_whitened{"u14_teeth_whitened"},
+        teeth_color{"u14_teeth_color"};
+    teeth_whiten_slice(x, y, c) = teeth_pair(x, y, c);
+    teeth_bright_slice(x, y, c) = teeth_pair(x, y, c + 3);
+    teeth_whitened(x, y, c) = skin_whiten::apply(
+        teeth_whiten_slice, display_rgb(x, y, 0), display_rgb(x, y, 1),
+        display_rgb(x, y, 2), c, teeth_w_alpha, teeth_deg);
+    teeth_color(x, y, c) = skin_whiten::apply(
+        teeth_bright_slice, teeth_whitened(x, y, 0), teeth_whitened(x, y, 1),
+        teeth_whitened(x, y, 2), c, teeth_b_alpha, teeth_deg);
+
+    const bool device_supports_fp64 =
+        !get_target().has_feature(Target::OpenCL) ||
+        get_target().has_feature(Target::CLDoubles);
+    Expr eye_region = clamp(
+        max(eyes, max(semantic_union(15), semantic_union(16)) * selected_features),
+        0.0f, 1.0f);
+    Expr eye_pupil = clamp(semantic_union(16) * selected_features, 0.0f, 1.0f);
+    auto eye_bright_vals =
+        portrait::pixcake_detail::apply_pixcake_bright_eye_rgb(
+            teeth_color, display_rgb, x, y, eye_region, eye_pupil,
+            strength(kEyeBright), tile_origin_x, tile_origin_y, canvas_width,
+            canvas_height, enable_portraiture);
+    Func eye_bright_tuple{"u14_eye_bright_tuple"};
+    eye_bright_tuple(x, y) =
+        Tuple(eye_bright_vals[0], eye_bright_vals[1], eye_bright_vals[2]);
+    auto eye_red_vals =
+        portrait::pixcake_detail::apply_pixcake_eye_whiten_rgb(
+            {eye_bright_tuple(x, y)[0], eye_bright_tuple(x, y)[1],
+             eye_bright_tuple(x, y)[2]},
+            display_rgb, x, y, eye_white, strength(kEyeRed), tile_origin_x,
+            tile_origin_y, canvas_width, canvas_height, enable_portraiture,
+            device_supports_fp64);
+    Func beauty_display_tuple{"u14_beauty_display_tuple"};
+    beauty_display_tuple(x, y) = Tuple(
+        clamp(finite_or_zero(eye_red_vals[0]), 0.0f, 1.0f),
+        clamp(finite_or_zero(eye_red_vals[1]), 0.0f, 1.0f),
+        clamp(finite_or_zero(eye_red_vals[2]), 0.0f, 1.0f));
 
     Expr custom_mask_x = (full_x + 0.5f) * cast<float>(custom_masks.dim(0).extent()) /
                              cast<float>(source_full_width) - 0.5f;
@@ -718,23 +838,26 @@ public:
     coverage = select(mask == 2 && raw_semantic != 0, 0.0f, clamp(coverage, 0.0f, 1.0f));
     Expr active = valid_ai || valid_background || valid_custom;
     coverage = select(active, coverage, 0.0f);
-    Expr r0 = local_curve_sample(beauty_display_rgb(x, y, 0), record, 0);
-    Expr g0 = local_curve_sample(beauty_display_rgb(x, y, 1), record, 0);
-    Expr b0 = local_curve_sample(beauty_display_rgb(x, y, 2), record, 0);
+    Expr bd0 = beauty_display_tuple(x, y)[0];
+    Expr bd1 = beauty_display_tuple(x, y)[1];
+    Expr bd2 = beauty_display_tuple(x, y)[2];
+    Expr r0 = local_curve_sample(bd0, record, 0);
+    Expr g0 = local_curve_sample(bd1, record, 0);
+    Expr b0 = local_curve_sample(bd2, record, 0);
     Expr r = local_curve_sample(r0, record, 1);
     Expr g = local_curve_sample(g0, record, 2);
     Expr b = local_curve_sample(b0, record, 3);
     local_weight(x, y) += coverage;
-    local_sum_r(x, y) += coverage * (local_hsl_channel(r, g, b, record, 0) - beauty_display_rgb(x, y, 0));
-    local_sum_g(x, y) += coverage * (local_hsl_channel(r, g, b, record, 1) - beauty_display_rgb(x, y, 1));
-    local_sum_b(x, y) += coverage * (local_hsl_channel(r, g, b, record, 2) - beauty_display_rgb(x, y, 2));
+    local_sum_r(x, y) += coverage * (local_hsl_channel(r, g, b, record, 0) - bd0);
+    local_sum_g(x, y) += coverage * (local_hsl_channel(r, g, b, record, 1) - bd1);
+    local_sum_b(x, y) += coverage * (local_hsl_channel(r, g, b, record, 2) - bd2);
     Expr local_denominator = max(1.0f, local_weight(x, y));
     Func local_display_rgb{"u8_local_display_rgb"};
     local_display_rgb(x, y, c) = select(c == 0,
-        clamp(beauty_display_rgb(x, y, 0) + local_sum_r(x, y) / local_denominator, 0.0f, 1.0f),
+        clamp(bd0 + local_sum_r(x, y) / local_denominator, 0.0f, 1.0f),
         c == 1,
-        clamp(beauty_display_rgb(x, y, 1) + local_sum_g(x, y) / local_denominator, 0.0f, 1.0f),
-        clamp(beauty_display_rgb(x, y, 2) + local_sum_b(x, y) / local_denominator, 0.0f, 1.0f));
+        clamp(bd1 + local_sum_g(x, y) / local_denominator, 0.0f, 1.0f),
+        clamp(bd2 + local_sum_b(x, y) / local_denominator, 0.0f, 1.0f));
 
 
     // Tone-curve sidecar: 1D float LUT, sample-major channel-minor
@@ -899,16 +1022,27 @@ public:
                         : pixelmaster::schedule::kPreviewTileHeight);
       frame.gpu_tile(x, y, xo, yo, xi, yi, tile_width, tile_height,
                      TailStrategy::GuardWithIf);
-      if (float_variant) {hdr_scale.compute_at(frame,xi);hdr_linear.compute_at(frame,xi).bound(c,0,3).unroll(c);}
       Var pixcake_bx{"pixcake_bx"}, pixcake_by{"pixcake_by"};
       Var pixcake_tx{"pixcake_tx"}, pixcake_ty{"pixcake_ty"};
+      if (float_variant) {
+        if (enable_portraiture) {
+          hdr_linear.compute_root().bound(c, 0, 3)
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+          hdr_scale.compute_root()
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+        } else {
+          hdr_scale.compute_at(frame, xi);
+          hdr_linear.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        }
+      }
       if (enable_portraiture) {
         sampled.compute_root()
             .bound(c, 0, 4)
-            .unroll(c)
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
-        inpaint_patch.compute_at(sampled, pixcake_tx).bound(c, 0, 4).unroll(c);
+        inpaint_patch.compute_at(sampled, pixcake_tx).bound(c, 0, 4);
         retouch_coverage.compute_at(sampled, pixcake_tx);
       } else {
         sampled.compute_at(frame, xo)
@@ -925,62 +1059,91 @@ public:
             .gpu_tile(args[0], args[1], pixcake_bx, pixcake_by, pixcake_tx,
                       pixcake_ty, 16, 16, TailStrategy::GuardWithIf);
       }
-      repair_coverage.compute_at(frame, xi);
-      white_balanced.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      calibrated.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       if (enable_portraiture) {
         recovered_luma.compute_root()
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
-        dehazed.compute_root().bound(c, 0, 3).unroll(c)
+        dehazed.compute_root().bound(c, 0, 3)
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
-      } else {
-        recovered_luma.compute_at(frame, xi);
-        dehazed.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      }
-      if (enable_portraiture) {
-        pixcake_linear.compute_root().bound(c, 0, 3).unroll(c)
+        pixcake_linear.compute_root().bound(c, 0, 3)
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
-        // Coverage is reused across the pyramid boundary and final composition.
+        // Coverage is reused across the pyramid boundary and display pass.
         feature_protection.compute_root()
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
         skin_coverage.compute_root()
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
-      } else {
-        pixcake_linear.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-        feature_protection.compute_at(frame, xi);
-        skin_coverage.compute_at(frame, xi);
-      }
-      blemish_reference.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      blemish_difference.compute_at(frame, xi);
-      neighborhood_difference.compute_at(frame, xi);
-      blemish_interior.compute_at(frame, xi);
-      portrait_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      whitening_input.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      whitened_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      ruddy_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      temperature_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      skin_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      beauty_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      global_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      if (enable_portraiture) {
         local_control_field.compute_root().bound(c, 0, 13)
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
+
+        Func tone_parent = float_variant ? detailed_tone : display_rgb;
+        if (float_variant) {
+          detailed_tone.compute_root().bound(c, 0, 3)
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+        } else {
+          detailed_tone.compute_at(display_rgb, pixcake_tx).bound(c, 0, 3).unroll(c);
+        }
+        display_rgb.compute_root().bound(c, 0, 3)
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
+        repair_coverage.compute_at(tone_parent, pixcake_tx);
+        whitening_input.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        whitened_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        ruddy_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        temperature_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        skin_adjusted.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        white_balanced.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        calibrated.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        global_tone.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        local_exposed.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        local_tone.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        blended_tone.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        blended_luma.compute_at(tone_parent, pixcake_tx);
+
+        beauty_display_tuple.compute_root()
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
+        teeth_whitened.compute_at(beauty_display_tuple, pixcake_tx).bound(c, 0, 3);
+        teeth_color.compute_at(beauty_display_tuple, pixcake_tx).bound(c, 0, 3);
+        eye_bright_tuple.compute_at(beauty_display_tuple, pixcake_tx);
       } else {
+        repair_coverage.compute_at(frame, xi);
+        white_balanced.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        calibrated.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        recovered_luma.compute_at(frame, xi);
+        dehazed.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        pixcake_linear.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        feature_protection.compute_at(frame, xi);
+        skin_coverage.compute_at(frame, xi);
+        blemish_reference.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        blemish_difference.compute_at(frame, xi);
+        neighborhood_difference.compute_at(frame, xi);
+        blemish_interior.compute_at(frame, xi);
+        portrait_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        whitening_input.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        whitened_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        ruddy_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        temperature_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        skin_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        global_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         local_control_field.compute_at(frame, xi).bound(c, 0, 13);
+        local_exposed.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        local_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        blended_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        blended_luma.compute_at(frame, xi);
+        detailed_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        teeth_whitened.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        teeth_color.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        eye_bright_tuple.compute_at(frame, xi);
+        beauty_display_tuple.compute_at(frame, xi);
       }
-      local_exposed.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      local_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      blended_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      blended_luma.compute_at(frame, xi);
-      detailed_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       local_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
-      display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       curved.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       color_lab.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       point_lch.compute_at(frame,xi);
@@ -991,81 +1154,110 @@ public:
       composed_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
     } else {
       frame.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
-      if (float_variant) {hdr_scale.compute_at(frame,y).vectorize(x,8);hdr_linear.compute_at(frame,y).bound(c,0,3).vectorize(x,8).unroll(c);}
+      if (float_variant) {
+        if (enable_portraiture) {
+          hdr_linear.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
+          hdr_scale.compute_root().vectorize(x, 8).parallel(y);
+        } else {
+          hdr_scale.compute_at(frame, y).vectorize(x, 8);
+          hdr_linear.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        }
+      }
       sampled.compute_root().bound(c, 0, 4).vectorize(x, 8).unroll(c).parallel(y);
       inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
       retouch_coverage.compute_at(sampled, x);
       for (Func &stage : pixcake.stages) {
         const auto args = stage.args();
-        stage.compute_root().vectorize(args[0], 8, TailStrategy::GuardWithIf)
+        bool has_x_bound = false;
+        for (const auto &b : stage.function().schedule().bounds()) {
+          if (b.var == args[0].name()) {
+            has_x_bound = true;
+            break;
+          }
+        }
+        stage.compute_root()
+            .vectorize(args[0], 8,
+                       has_x_bound ? TailStrategy::GuardWithIf
+                                   : TailStrategy::RoundUp)
             .parallel(args[1]);
       }
-      repair_coverage.compute_at(frame, y).vectorize(x, 8);
-      white_balanced.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
-          c);
-      calibrated.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       if (enable_portraiture) {
         recovered_luma.compute_root().vectorize(x, 8).parallel(y);
         dehazed.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
-      } else {
-        recovered_luma.compute_at(frame, y).vectorize(x, 8);
-        dehazed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      }
-      pixcake_linear.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      feature_protection.compute_at(frame, y).vectorize(x, 8);
-      skin_coverage.compute_at(frame, y).vectorize(x, 8);
-      blemish_reference.compute_at(frame, y)
-          .bound(c, 0, 3)
-          .vectorize(x, 8)
-          .unroll(c);
-      blemish_difference.compute_at(frame, y).vectorize(x, 8);
-      neighborhood_difference.compute_at(frame, y).vectorize(x, 8);
-      blemish_interior.compute_at(frame, y).vectorize(x, 8);
-      portrait_adjusted.compute_at(frame, y)
-          .bound(c, 0, 3)
-          .vectorize(x, 8)
-          .unroll(c);
-      whitening_input.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      whitened_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      ruddy_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      temperature_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      skin_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      beauty_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      if (enable_portraiture) {
         local_control_field.compute_root()
             .bound(c, 0, 13)
             .vectorize(x, 8)
             .unroll(c)
             .parallel(y);
+        Func tone_parent = float_variant ? detailed_tone : display_rgb;
+        if (float_variant) {
+          detailed_tone.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
+        } else {
+          detailed_tone.compute_at(display_rgb, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        }
+        display_rgb.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
+        pixcake_linear.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        feature_protection.compute_at(tone_parent, y).vectorize(x, 8);
+        skin_coverage.compute_at(tone_parent, y).vectorize(x, 8);
+        repair_coverage.compute_at(tone_parent, y).vectorize(x, 8);
+        white_balanced.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        calibrated.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        whitening_input.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        whitened_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        ruddy_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        temperature_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        skin_adjusted.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        global_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        local_exposed.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        local_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        blended_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        blended_luma.compute_at(tone_parent, y).vectorize(x, 8);
+
+        beauty_display_tuple.compute_root().vectorize(x, 8).parallel(y);
+        teeth_whitened.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        teeth_color.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        eye_bright_tuple.compute_at(beauty_display_tuple, y).vectorize(x, 8);
       } else {
-        local_control_field.compute_at(frame, y)
-            .bound(c, 0, 13)
-            .vectorize(x, 8)
-            .unroll(c);
+        repair_coverage.compute_at(frame, y).vectorize(x, 8);
+        white_balanced.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        calibrated.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        recovered_luma.compute_at(frame, y).vectorize(x, 8);
+        dehazed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        pixcake_linear.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        feature_protection.compute_at(frame, y).vectorize(x, 8);
+        skin_coverage.compute_at(frame, y).vectorize(x, 8);
+        blemish_reference.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        blemish_difference.compute_at(frame, y).vectorize(x, 8);
+        neighborhood_difference.compute_at(frame, y).vectorize(x, 8);
+        blemish_interior.compute_at(frame, y).vectorize(x, 8);
+        portrait_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        whitening_input.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        whitened_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        ruddy_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        temperature_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        skin_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        local_control_field.compute_at(frame, y).bound(c, 0, 13).vectorize(x, 8).unroll(c);
+        local_exposed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        local_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        blended_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        blended_luma.compute_at(frame, y).vectorize(x, 8);
+        detailed_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        teeth_whitened.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        teeth_color.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        eye_bright_tuple.compute_at(frame, y).vectorize(x, 8);
+        beauty_display_tuple.compute_at(frame, y).vectorize(x, 8);
       }
-      local_exposed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
-          c);
-      local_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      blended_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
-          c);
-      blended_luma.compute_at(frame, y).vectorize(x, 8);
-      detailed_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
-          c);
       local_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       curved.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       color_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      point_lch.compute_at(frame,y).vectorize(x,8);
-      color_encoded.compute_at(frame,y).bound(c,0,3).vectorize(x,8).unroll(c);
+      point_lch.compute_at(frame, y).vectorize(x, 8);
+      color_encoded.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       adjusted_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       final_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      finish_controls.compute_at(frame, y)
-          .bound(c, 0, 2)
-          .vectorize(x, 8)
-          .unroll(c);
-      composed_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(
-          c);
+      finish_controls.compute_at(frame, y).bound(c, 0, 2).vectorize(x, 8).unroll(c);
+      composed_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
     }
   }
 };

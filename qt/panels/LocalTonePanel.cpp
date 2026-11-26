@@ -114,14 +114,17 @@ LocalTonePanel::LocalTonePanel(QWidget *parent) : QWidget(parent) {
         connect(action, &QAction::toggled, this, [this, tool](bool checked) {
             if (checked) {
                 activeTool_ = tool;
+                if (tool != 2) currentCustomSlot_ = -1;
                 syncToolMenu();
                 setScope(2); // drawing always lands in the custom scope
                 setToolContext(tool);
+                updateSectionVisibility();
                 emit customToolArmed(tool);
             } else if (activeTool_ == tool) {
                 activeTool_ = -1;
                 syncToolMenu();
                 setToolContext(-1);
+                updateSectionVisibility();
                 emit customToolArmed(-1);
             }
         });
@@ -264,9 +267,10 @@ LocalTonePanel::LocalTonePanel(QWidget *parent) : QWidget(parent) {
     customListLayout_->setContentsMargins(0, 0, 0, 0);
     customListLayout_->setSpacing(6);
     topLayout->addWidget(listHost);
-    maskEmpty_ = new QLabel(tr("还没有蒙版"), top);
-    maskEmpty_->setObjectName(QStringLiteral("maskEmpty"));
+    maskEmpty_ = new QLabel(tr("暂无自定义蒙版 · 点击右上角「创建蒙版」拖绘"), top);
+    maskEmpty_->setObjectName(QStringLiteral("emptyStateCard"));
     maskEmpty_->setAlignment(Qt::AlignCenter);
+    maskEmpty_->setWordWrap(true);
     topLayout->addWidget(maskEmpty_);
 
     contextLabel_ = new QLabel(top);
@@ -453,14 +457,19 @@ void LocalTonePanel::addSlider(const QString &name, int field) {
     auto *rowWidget = new QWidget;
     auto *row = new QHBoxLayout(rowWidget);
     row->setContentsMargins(0, 0, 0, 0);
-    row->setSpacing(9);
+    row->setSpacing(8);
     auto *label = new QLabel(name, rowWidget);
     label->setObjectName(QStringLiteral("rowLabel"));
-    label->setFixedWidth(76);
+    label->setFixedWidth(68);
     auto *slider = new ResetSlider(Qt::Horizontal, rowWidget);
+    if (field - 2 == 10) {
+        slider->setTrackMode(ResetSlider::TrackMode::Vibrance);
+    } else if (field - 2 == 11) {
+        slider->setTrackMode(ResetSlider::TrackMode::Saturation);
+    }
     auto *valueLabel = new QLabel(QStringLiteral("0"), rowWidget);
     valueLabel->setObjectName(QStringLiteral("valueOutput"));
-    valueLabel->setFixedWidth(52);
+    valueLabel->setFixedWidth(54);
     valueLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
     row->addWidget(label);
     row->addWidget(slider, 1);
@@ -470,6 +479,12 @@ void LocalTonePanel::addSlider(const QString &name, int field) {
     valueLabels_[field - 2] = valueLabel;
     connect(slider, &QSlider::valueChanged, this,
             [this, field, valueLabel](int value) {
+                const bool mod = (value != 0);
+                if (valueLabel->property("modified").toBool() != mod) {
+                    valueLabel->setProperty("modified", mod);
+                    valueLabel->style()->unpolish(valueLabel);
+                    valueLabel->style()->polish(valueLabel);
+                }
                 valueLabel->setText(value == 0
                                         ? QStringLiteral("0")
                                         : QStringLiteral("%1%2")
@@ -508,7 +523,7 @@ void LocalTonePanel::updateSectionVisibility() {
     personRow_->setVisible(subject);
     semanticSection_->setVisible(subject);
     if (!scopeChips_[2]->isChecked() && activeTool_ < 0) setToolContext(-1);
-    const bool hasSelection = currentMask() != 0 || activeTool_ >= 0;
+    const bool hasSelection = currentMask() != 0;
     toneGroup_->setVisible(hasSelection);
     curveGroup_->setVisible(hasSelection);
     hslGroup_->setVisible(hasSelection);
@@ -523,6 +538,12 @@ void LocalTonePanel::updateContext() {
             if (entry.slot == currentCustomSlot_) name = entry.name;
         if (name.isEmpty()) name = tr("蒙版 %1").arg(currentCustomSlot_ + 1);
         text = tr("正在调整：%1").arg(name);
+    } else if (scopeChips_[2]->isChecked() && activeTool_ >= 0) {
+        static const QStringList prompts = {
+            tr("请在左侧照片拖动或点击以创建径向渐变蒙版"),
+            tr("请在左侧照片拖动或点击以创建线性渐变蒙版"),
+            tr("请在左侧照片涂抹以创建画笔蒙版")};
+        text = prompts.value(activeTool_);
     } else if (scopeChips_[1]->isChecked()) {
         text = tr("正在调整：背景");
     } else if (scopeChips_[0]->isChecked()) {
@@ -749,6 +770,7 @@ void LocalTonePanel::setActiveTool(int tool) {
     activeTool_ = tool;
     syncToolMenu();
     setToolContext(tool);
+    updateSectionVisibility();
 }
 
 void LocalTonePanel::setToolContext(int type) {
@@ -1064,6 +1086,12 @@ void LocalTonePanel::setAdjustments(const PmAdjustments &adjustments) {
         const QSignalBlocker blocker(sliders_[index]);
         const int value = qBound(-100, values[index], 100);
         sliders_[index]->setValue(value);
+        const bool mod = (value != 0);
+        if (valueLabels_[index]->property("modified").toBool() != mod) {
+            valueLabels_[index]->setProperty("modified", mod);
+            valueLabels_[index]->style()->unpolish(valueLabels_[index]);
+            valueLabels_[index]->style()->polish(valueLabels_[index]);
+        }
         valueLabels_[index]->setText(
             value == 0 ? QStringLiteral("0")
                        : QStringLiteral("%1%2")

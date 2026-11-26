@@ -31,6 +31,58 @@ pub struct GalleryPanel {
     pub selected: Option<PathBuf>,
 }
 
+fn is_supported_photo(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "arw"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "nrw"
+            | "dng"
+            | "orf"
+            | "raf"
+            | "rw2"
+            | "pef"
+            | "srw"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "tif"
+            | "tiff"
+            | "webp"
+    )
+}
+
+fn expand_photo_paths(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Option<String>) {
+    let mut out = Vec::new();
+    let mut first_dir_name = None;
+    for path in paths {
+        if path.is_dir() {
+            if first_dir_name.is_none() {
+                first_dir_name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned);
+            }
+            if let Ok(entries) = std::fs::read_dir(&path) {
+                let mut dir_files: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.is_file() && is_supported_photo(p))
+                    .collect();
+                dir_files.sort();
+                out.extend(dir_files);
+            }
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    (out, first_dir_name)
+}
+
 impl GalleryPanel {
     pub fn new(
         cx: &mut Context<Self>,
@@ -173,12 +225,14 @@ impl GalleryPanel {
     /// Append photos to `target` (or the loaded project, or a new project) and
     /// open the first added photo for editing.
     pub fn import_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let (paths, dir_name) = expand_photo_paths(paths);
         if paths.is_empty() {
             return;
         }
         let mut loaded = self.project.read(cx).store.clone();
         if loaded.is_none() {
-            loaded = match Project::create("未命名工程") {
+            let default_name = dir_name.unwrap_or_else(|| "未命名工程".into());
+            loaded = match Project::create(&default_name) {
                 Ok(project) => Some(project),
                 Err(error) => {
                     self.error = Some(format!("创建失败：{error:#}"));
@@ -283,6 +337,56 @@ impl GalleryPanel {
         .detach();
     }
 
+    pub fn choose_folder(&self, target: Option<PathBuf>, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择文件夹导入图库".into()),
+        });
+        cx.spawn(async move |view, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = view.update(cx, |panel, cx| {
+                    if paths.is_empty() || !panel.flush_saves(cx) {
+                        return;
+                    }
+                    if let Some(path) = target {
+                        if let Ok(store) = Project::load(&path) {
+                            panel.project.update(cx, |state, _| {
+                                state.store = Some(store);
+                                state.current = None;
+                                state.source_path = None;
+                            });
+                        }
+                    } else if let Some(first_dir) = paths.first() {
+                        let name = first_dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("未命名工程");
+                        if let Ok(store) = Project::create(name) {
+                            panel.selected = store.path.clone();
+                            panel.project.update(cx, |state, _| {
+                                state.store = Some(store);
+                                state.current = None;
+                                state.source_path = None;
+                            });
+                        }
+                    }
+                    panel.import_paths(paths, cx);
+                    panel.refresh(cx);
+                });
+            }
+            Ok(Ok(None)) => {}
+            error => {
+                let _ = view.update(cx, |panel, cx| {
+                    panel.error = Some(format!("无法打开文件夹选择器：{error:?}"));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         match project::list_projects() {
             Ok(summaries) => self.project.update(cx, |state, cx| {
@@ -299,13 +403,15 @@ impl GalleryPanel {
     /// Files dropped on the overview go to the selected project; without a
     /// selection they start a new project instead of a hidden historical one.
     pub fn import_dropped(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if paths.is_empty() {
+        let (expanded, dir_name) = expand_photo_paths(paths);
+        if expanded.is_empty() {
             return;
         }
         let target = self.selected.clone();
         if !self.flush_saves(cx) {
             return;
         }
+        let default_name = dir_name.as_deref().unwrap_or("未命名工程");
         let store = match target {
             Some(path) => match Project::load(&path) {
                 Ok(store) => store,
@@ -315,7 +421,7 @@ impl GalleryPanel {
                     return;
                 }
             },
-            None => match Project::create("未命名工程") {
+            None => match Project::create(default_name) {
                 Ok(store) => store,
                 Err(error) => {
                     self.error = Some(format!("创建失败：{error:#}"));
@@ -329,7 +435,7 @@ impl GalleryPanel {
             state.current = None;
             state.source_path = None;
         });
-        self.import_paths(paths, cx);
+        self.import_paths(expanded, cx);
     }
 
     fn delete_or_confirm(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -419,6 +525,7 @@ impl Render for GalleryPanel {
             let view_delete = view.clone();
             let view_right_delete = view.clone();
             let view_add = view.clone();
+            let view_add_extra = view.clone();
             let path = summary.path.clone();
             let select_path = path.clone();
             let name = summary.name.clone();
@@ -431,6 +538,7 @@ impl Render for GalleryPanel {
             let delete_path = path.clone();
             let right_path = path.clone();
             let add_path = path.clone();
+            let add_extra_path = path.clone();
             let is_selected = selected.as_ref() == Some(&path);
             let is_loaded = loaded.as_ref() == Some(&path);
             let confirmed = self
@@ -506,7 +614,7 @@ impl Render for GalleryPanel {
                                 .text_color(theme::rgb(theme::TEXT_SECONDARY))
                                 .text_xs()
                                 .child(match cover_path.as_ref() {
-                                    None => "暂无封面",
+                                    None => "空图库 · 点击添加照片",
                                     Some(path) if self.thumbnails.is_failed(path) => "预览不可用",
                                     _ => "缩略图加载中",
                                 })
@@ -520,11 +628,24 @@ impl Render for GalleryPanel {
                         .justify_between()
                         .text_xs()
                         .text_color(theme::rgb(theme::TEXT_SECONDARY))
-                        .child(format!("{} 张照片", photo_count))
+                        .child(format!("{} 张", photo_count))
+                        .children((photo_count > 0).then(|| {
+                            div()
+                                .id(("project-add", index))
+                                .px_1()
+                                .text_color(theme::rgb(theme::ACCENT))
+                                .child("＋加图")
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    view_add_extra.update(cx, |panel, cx| {
+                                        panel.choose_photos(Some(add_extra_path.clone()), cx)
+                                    });
+                                })
+                        }))
                         .child(
                             div()
                                 .id(("project-open", index))
-                                .px_2()
+                                .px_1()
                                 .text_color(theme::rgb(theme::ACCENT))
                                 .child(if photo_count == 0 {
                                     "添加照片"
@@ -546,7 +667,7 @@ impl Render for GalleryPanel {
                         .child(
                             div()
                                 .id(("project-delete", index))
-                                .px_2()
+                                .px_1()
                                 .text_color(theme::rgb(if confirmed {
                                     theme::HISTO_R
                                 } else {
@@ -581,7 +702,10 @@ impl Render for GalleryPanel {
         });
         let view = view.clone();
         let choose = view.clone();
+        let choose_dir = view.clone();
+        let choose_files = view.clone();
         let drop_view = view.clone();
+        let selected_for_add = self.selected.clone();
         div()
             .id("gallery-scroll")
             .size_full()
@@ -614,28 +738,71 @@ impl Render for GalleryPanel {
                                 div()
                                     .text_color(theme::rgb(theme::TEXT_PRIMARY))
                                     .text_lg()
-                                    .child("全部工程"),
+                                    .child("全部图库 / 文件夹"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(theme::rgb(theme::TEXT_SECONDARY))
-                                    .child("单击选择 · 双击或“打开”进入编辑"),
+                                    .child("图库、项目与文件夹等价 · 单击选择 · 双击打开 · 支持拖入照片或文件夹"),
                             ),
                     )
                     .child(
                         div()
-                            .id("new-project")
-                            .cursor_pointer()
-                            .rounded(px(4.0))
-                            .px_3()
-                            .py_2()
-                            .bg(theme::rgb(theme::ACCENT))
-                            .text_color(theme::rgb(theme::ON_ACCENT))
-                            .on_click(move |_, _, cx| {
-                                choose.update(cx, |panel, cx| panel.create_project(cx))
-                            })
-                            .child("新建工程"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("import-folder-project")
+                                    .cursor_pointer()
+                                    .rounded(px(4.0))
+                                    .px_3()
+                                    .py_2()
+                                    .bg(theme::rgb(theme::CARD_SURFACE))
+                                    .border_1()
+                                    .border_color(theme::rgb(theme::RAISED_BORDER))
+                                    .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                                    .on_click(move |_, _, cx| {
+                                        choose_dir.update(cx, |panel, cx| {
+                                            panel.choose_folder(None, cx)
+                                        })
+                                    })
+                                    .child("📁 导入文件夹"),
+                            )
+                            .child(
+                                div()
+                                    .id("add-photos-project")
+                                    .cursor_pointer()
+                                    .rounded(px(4.0))
+                                    .px_3()
+                                    .py_2()
+                                    .bg(theme::rgb(theme::CARD_SURFACE))
+                                    .border_1()
+                                    .border_color(theme::rgb(theme::RAISED_BORDER))
+                                    .text_color(theme::rgb(theme::TEXT_PRIMARY))
+                                    .on_click(move |_, _, cx| {
+                                        let target = selected_for_add.clone();
+                                        choose_files.update(cx, |panel, cx| {
+                                            panel.choose_photos(target, cx)
+                                        })
+                                    })
+                                    .child("＋ 添加照片"),
+                            )
+                            .child(
+                                div()
+                                    .id("new-project")
+                                    .cursor_pointer()
+                                    .rounded(px(4.0))
+                                    .px_3()
+                                    .py_2()
+                                    .bg(theme::rgb(theme::ACCENT))
+                                    .text_color(theme::rgb(theme::ON_ACCENT))
+                                    .on_click(move |_, _, cx| {
+                                        choose.update(cx, |panel, cx| panel.create_project(cx))
+                                    })
+                                    .child("＋ 新建图库/文件夹"),
+                            ),
                     ),
             )
             .children(error.map(|message| {
@@ -653,7 +820,7 @@ impl Render for GalleryPanel {
                     .justify_center()
                     .gap_2()
                     .text_color(theme::rgb(theme::TEXT_SECONDARY))
-                    .child("还没有工程")
+                    .child("还没有图库 / 文件夹")
                     .child(
                         div()
                             .id("gallery-empty-import")
@@ -664,7 +831,7 @@ impl Render for GalleryPanel {
                             .on_click(move |_, _, cx| {
                                 view.update(cx, |panel, cx| panel.choose_photos(None, cx))
                             })
-                            .child("打开照片"),
+                            .child("打开照片并创建图库"),
                     )
             }))
             .children((!empty).then(|| {

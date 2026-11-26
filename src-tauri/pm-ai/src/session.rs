@@ -62,8 +62,13 @@ fn build_session(model_path: &str, cuda: bool) -> Result<Session> {
         .map_err(|e| anyhow::anyhow!("load model {model_path}: {e:?}"))
 }
 
-/// Create a session for `model_path`, preferring CUDA unless PM_AI_CPU=1.
+/// Load only a project-registered model, preferring CUDA unless PM_AI_CPU=1.
 pub fn pm_session(model_path: &str) -> Result<Session> {
+    let filename = std::path::Path::new(model_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("模型路径缺少有效文件名")?;
+    crate::model_manifest::verify_model_path(filename, model_path)?;
     ensure_ort_dylib()?;
     if std::env::var_os("PM_AI_CPU").is_none() {
         match build_session(model_path, true) {

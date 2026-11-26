@@ -134,6 +134,7 @@ private:
     QLabel *zoomLabel_ = nullptr;
     QLabel *loadingLabel_ = nullptr;
     QToolButton *originalButton_ = nullptr;
+    QToolButton *splitCompareButton_ = nullptr;
     QTimer *renderTimer_ = nullptr;
     QTimer *zoomRenderTimer_ = nullptr;
     QTimer *histogramTimer_ = nullptr;

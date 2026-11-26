@@ -1,5 +1,9 @@
 # PixCake 完整美颜移植清单
 
+最新数值核见 [Whole batch137 ASCII edge striations and lensblur py blend consumers](pixcake-readable-beauty-ports.md#whole-batch137-ascii-edge-striations-and-lensblur-py-blend-consumers)：当前246＝历史240＋新注册6，fresh6（至此pixcake_2.zip全部待移植.frag消费批batch-128..137完成）；字符画/边缘条纹（ASCIIArt/ASCIILab/ASCIILabSubject/EdgeStriations）与镜头模糊金字塔遮罩/上采样混合/背景反射/光晕丝带（LB_PyMask/LB_UpSampleBlend/BgReflection/GlowBlendRibbon，以及GL2.1下LB_PySum 4条EXPECTED_RAW_REJECTION）9个非PRNG源码组件（108 GL profile＝104条活动绘制＋4条raw编译拒绝）仅限定提供RGBA纹理、双组UV与gl_FragCoord/供参uniform；Glow_ScreenBlendOrgColor.frag在GLOW_SCREEN_BLEND_ORG_COLOR_FRONTIER.json显式密封为未合格GPU sin/fract PRNG边界不予推广，完整美颜、生产和真实照片位置仍false，模型保持项目既有开源／自训练，历史正文数值见新节指针。
+
+8068历史资格见 [Whole batch85-88 supplied control and canvas GL chain](pixcake-face-highlight-port.md#whole-batch85-88-supplied-control-and-canvas-gl-chain)：四路开发全部闭合后首轮17项统一PASS，无失败、阻塞或新修复轮。选定callback输入和原画布投影复用现有helper，24供参实际GL及三后端直接比较通过；fetch宿主初始化仍PARTIAL。nonfetch/metadata/坐标明确供参，原Web/current/events、真实输入/ROI/geometry/mask、Windows状态和照片位置仍未认证。51注册不变，本批公共源码/CMake/注册/CTest均0，旧51未重建/运行/列举；历史注册批次47＋4/fresh4与全部旧SHA/收据保持，whole-mask/production/full-beauty仍false。详细计数集中见canonical和manifest。
+
 ## 目标与口径
 
 目标是把 `pixcake_2.zip` 中美颜相关的真实算法逐项接入 PixelMaster 现有 GPUI、Halide 像素引擎和 AI runtime，而不是把现有自研近似重命名为 PixCake。背景替换、会员、挑图、衣物和宠物等非人像美颜功能单独记录，不用它们混淆美颜完成数。
@@ -46,15 +50,17 @@
 
 v44已进一步取得原SkinAdjust明确选择的cold/warm/TintGreen/TintMagenta四张512RGB色表，并将同一原 `SKIN_TEMP` / `SKIN_TINT` 两分支接入现有Halide。新增signed−100..100的 `skinTemperature` / `skinTint`，旧项目缺省0；Qt/GPUI共29控件、匹配C ABI与新AOT33。原shader顺序美白→红润→温度→色调保留，默认0旧v43直接C ABI完整约7.41GB回读逐byte一致，三后端实际worker九套合同和RAW十五项源mask/alpha/精确归零通过。
 
-正负色表选择及现有源空间skin mask是明确PixelMaster适配；原host正负映射、纹理上传格式和完整原mask输入仍未认证，既不把原LUT核心进展抹去，也不拿它扩张整功能输入链完成数。原GLSL浮点色表分支实测通过，RGB8硬件采样未满足同一严格浮点门槛的失败保留。详情及最终包/600秒验收见 `pixcake-skin-temperature-tint-port.md`。
+signed控件及现有源空间skin mask是明确PixelMaster适配；原consumer方向与cold-load上传请求已证，上游handoff、实际GPU状态及完整原mask仍未认证，详见 [canonical输入证据](pixcake-skin-temperature-tint-port.md#条件observer与intended-resource输入)。独立 [六位export scalar](pixcake-skin-temperature-tint-port.md#skinadjust-export-scalar-component) 不闭合UI→worker F32链，不扩张整功能输入链完成数。原GLSL浮点色表分支实测通过，RGB8硬件采样未满足同一严格浮点门槛的失败保留。详情及最终包/600秒验收见 `pixcake-skin-temperature-tint-port.md`。
 
 ## 原卧蚕与皮肤清晰度的组件推进
 
-原 `SilkWorm` 已沿精确工厂和Program0x3e注册闭合G/B通道、直接1.14/1.29上传、alpha与两次混合顺序，移入 `graph/silkworm.h`；三后端各589,824RGBA、256通道组合和原可读/原生GL对照通过。左右原mask和13顶点/26三角形消费契约已取得；模板/face数据、下缘修正尾段及宿主状态仍缺，不新增生产卧蚕控制。见 `pixcake-silkworm-port.md`。
+原 `SilkWorm` 已沿精确工厂和Program0x3e注册闭合G/B通道、直接1.14/1.29上传、alpha与两次混合顺序，移入 `graph/silkworm.h`；三后端各589,824RGBA、256通道组合和原可读/原生GL对照通过。左右原mask和13顶点/26三角形消费契约已取得；下缘公式与完整供参mesh已实现，实际template/face点值、Windows CRT/FP及宿主状态仍缺，不新增生产卧蚕控制，见 [canonical卧蚕记录](pixcake-silkworm-port.md)。
 
 原8070 `SharpnessSkin` 的实际Program0x88/0x22、Count→4.68、Threshold/255、Radius步长和固定面积缩放已辨明，原红mask unsharp与9点模糊核移入 `graph/skin_sharpness.h`。三后端各22,528RGBA、原GL锐化/同采样模糊通过；理想插值与硬件采样不一致的初次失败保留，mask/grid/UV/base采样生产输入仍未闭合，8069 `skinTexture` 不改。见 `pixcake-skin-sharpness-port.md`。
 
-两项独立合同在 `halide/tests/readable`，完整6/6通过；v44生产AOT、ABI/协议、资源预算及旧包不变。它们是实际原数值代码进展，不增加上表“完整原输入链”的计数。此前仅依据文件名或日志LEA引用的阴性结论不再作为不可恢复判断；后续按明确工厂和数据流推进。
+历史 [Whole batch79-84 supplied GL composition](pixcake-face-highlight-port.md#whole-batch79-84-supplied-gl-composition) 已完成源选定NOWARPMASK/cG、明确供参nonfetch的Linux GL实际组合资格。全部准备完成后首轮整批5来源PASS、私有caller U8→Int32导致draw前FAIL/三比较BLOCKED；完整保留失败轮，新sibling一次显式cast修复后，整批第二轮5来源/30组36变体＋捕获＋三后端PASS。每后端27,648直接literal RGB max5.960464477539063e-8（5e-5不变）、36,864 alpha bits精确，实际h mask独立3,000,000 byte回归零差异。Qt5静态GL请求名与条件standard allocator已闭合，live allocator、原source/ROI/mask producer、Windows loaded Qt5/driver/fetch/ambient state、upload/cache/lifecycle及照片位置仍缺；whole-mask/production/full-beauty false。历史注册51，本批公共源码/CMake/新注册/CTest均0，旧51未重建/执行/列举；全部做完→整批验收→批量修bug→整批重验流程与停止边界保持。
+
+以下为batch73–78注册批次及更早历史；旧GL未知项指当时边界，最新供参资格见上。两项独立合同在 `halide/tests/readable` 的6/6为当时历史结果；Task47历史33＝继承30＋export三后端3、当时旧30未重跑；Task51历史35＝继承34＋新BrightEye projection host1、当时旧34未重跑；Task54历史37＝36＋uniform host1保留；历史 **51＝继承47＋input-LUT host1＋histogram三后端3**，仅新4项fresh CTest单次调用全PASS，旧47未重建/执行/列举，无fresh51矩阵或51功能，见 [Whole batch73-78 mask image chain](pixcake-face-highlight-port.md#whole-batch73-78-mask-image-chain)。五路准备和依赖P全部完成后，6来源gate＋17数值任务及36组/37变体负例整批PASS，无数值bugfix轮；4文件一起promote、CMake一次append，供参整链三后端各24,000,000 byte零差异。局部CV8UC1与format1 byte路径已条件闭合，bit0更正为外部R9=-1，两mask保持独立；原producer/ROI、backing/color、allocator step/continuity、Windows FP/import/thread、GL采样与照片仍缺，whole-mask/production/full-beauty false。以下是Task72历史47与reader修复：三路并行全部READY后首轮17项private jobs全PASS，6文件一起promote、CMake一次append；公共5项PASS后summary reader因CTest4.4彩色格式FAIL，保留raw run/旧reader，修复后ENTIRE original17＋public5 records只读重验与4项reader负例PASS，无numeric/CTest重跑、fit或tolerance修改。最新工作流为全部开发完成→WHOLE BATCH acceptance收集全部失败→batch bugfix→whole-batch reacceptance→重复，不逐项A→B→C验收；Task67历史42＝41＋factor1、[batch65–67历史](pixcake-face-highlight-port.md#parallel-batch65-67)、Task64历史41、Task60历史40保留；历史34/33/30与 [BrightEye组件验收](pixcake-bright-eye-bindings.md#task54-selected-uniforms-and-task55-readiness) 保留。GPU完整链仍FAIL、24个rsqrt候选未通过旧22且新holdout gate CLOSED，见 [canonical清晰度记录](pixcake-skin-sharpness-port.md#完整受控shader链的实际反例与诊断)；v44生产AOT、ABI/协议、资源预算及旧包不变。它们是实际原数值代码进展，不增加上表“完整原输入链”的计数。此前仅依据文件名或日志LEA引用的阴性结论不再作为不可恢复判断；后续按明确工厂和数据流推进。
 
 ## 逐组移植与验收
 
@@ -82,8 +88,9 @@ v44已进一步取得原SkinAdjust明确选择的cold/warm/TintGreen/TintMagenta
 - `SkinDBResult::apply`：`0x146b01c90/0x146b02380`，差值混合 helper `0x1437970d0`。共用后处理不能冒充各肤色功能的完整核心。
 - `MoisturizingSkin`：真实准备链已恢复为半尺寸取偶数、LumaToAlpha（R 系数 `.2989`）、间距 `1.5/1.5/1/1` 的四轮 Gaussian，各轮独立 RGBA8 量化。`bZ.a` 是模糊亮度而非皮肤 mask；`ag=degree`，不是羽化间隔 `1.5`。WeightData 和 Process GLSL、256 字节静态曲线及 256×256 整数 LUT 已转为 `generator/graph/moisturizing.h`，但没有接入生产；该旧GPU分支剩余关键输入是外部 `BeautyMap` 曲线的真实路径、尺寸、通道和像素，不能拿静态 S 曲线或 identity 替代；后来已恢复768份配置，并确认当前水润配置选择CPU路径，因此该图不能作为当前水润CPU的已证必要输入。
 - `HLFreqRetouch`：`generator/graph/hlfreq.h` 已移植亮度校正的精确三点自然样条、float32 控制点→float64 求解、原步长 `0x1.0101010101027p-8`、截断后 LOW8 回绕，以及主强度 remap 和高频最终两次截断混合。主/H/L 分别对应 30021/31/32（Face）、30022/33/34（Body）；SurfaceBlur 已移入 Halide：复制边缘、按 byte 值域递增的直方图、原 float32 权重和有序归一化，并保留分母零回退。当前逐像素直方图为恢复合同实现，需完成滑动窗口调度才能用于全分辨率生产。公共低通早先“中值”判断已撤回并纠正为逐遍 byte floor 的可分离三角核，现已移入 Halide。已实现完整分层基底：两次 resize（原 2048 定点量化及精确二倍缩小 `(sum+2)>>2` 分派）、无条件偶数化加 2、9MP 缩放、三角低通及高频 byte 编码。Face 几何 mask 的 drawContours/8连通边线/奇偶填充及默认 Scalar 转 byte 规则也已静态恢复；但 PixCake 动态 N×2 关键点与 PM106 的点序/模型对应未证明，不能同号索引接线。默认 parsing 从 21 图 AIC 序列槽 2/12 做 OR、5×5 腐蚀、7×7 REFLECT_101 boxFilter，再按原仿射输出软 mask；槽号不等于已证模型 label，缺真实载荷/语义与附加保护图。默认 SurfaceBlur 两边都启用，但 Body 的内部低频混合 mask 为全零，不能统一套用 Face 路径。
-- `HighlightShadowEnhancer::process`：`0x147f026e0` 为 `s=T3[c]`、`h=T1[s]`、`c*(1-a-b)+h*a+s*b` 的 float32/nearest-even 字节算法；T1/T3 已完整读取。外层另用向零截断和独立 ROI mask，`0.65` 缩放只属于条件分支。已见调用者为 `21105 AIBodyComplexion` 的参数数组，完整 task 动态分发仍有缺口；与 `8068 EnhanceFaceHighLight`、8/9 立体光影参数的关系未证明，禁止按名字接到光泽度滑杆。
-- 亮眼早期949字节shader属于Normal分支。当前WithPupil原fragment为1957byte，extra fragment为2868byte、vertex为142byte；配置/uniform/三曲线及55号注册已闭合。已验证算术、显式采样、灰度、8连通step和残差阈值已纳入 `generator/graph/bright_eye.h` 与正式CPU/CUDA合同；原grid/ROI/extra来源及完整宿主仍缺，不据此改写生产 `eye_bright`。
+- `HighlightShadowEnhancer::process`：`0x147f026e0` 为 `s=T3[c]`、`h=T1[s]`、`c*(1-a-b)+h*a+s*b` 的 float32/nearest-even 字节算法；T1/T3 已完整读取。外层另用向零截断和独立 ROI mask，`0.65` 缩放只属于条件分支。已见调用者为 `21105 AIBodyComplexion` 的参数数组，完整 task 动态分发仍有缺口；尚无证据将它绑定到8068或8/9立体光影参数。
+- 8068实际 `FaceHighLightEnhance` 工厂/filter已闭合program28；Task58 PARTIAL、三曲线、点核及局部handoff/remap/factor、batch73–78供参mask和batch79–84的12-case GL/cast修复保持独立历史。batch85–88首轮17项整批PASS，复用选定callback current/remap与原公式画布矩阵，24供参GL及三后端直接比较通过；fetch宿主初始化仍PARTIAL。原Web/current/events/demographics/global metadata、source/backing/color/stride/live allocator、实际canvas/ROI/geometry/mask值/producer、Windows FP/global tables/loaded Qt5/driver、successful upload/cache/lifecycle与照片仍缺；whole-mask/production false，见 [canonical8068记录](pixcake-face-highlight-port.md#whole-batch85-88-supplied-control-and-canvas-gl-chain)。历史注册51，本批公共源码/CMake/注册/CTest均0、旧51未重建/执行/列举；不按名字接光泽度滑杆或提升完整功能计数。
+- 亮眼早期949字节shader属于Normal分支。当前WithPupil原fragment为1957byte，extra fragment为2868byte、vertex为142byte；配置/uniform/三曲线及55号注册已闭合。已验证算术、显式采样、灰度、8连通step和残差阈值已纳入 `generator/graph/bright_eye.h` 与正式CPU/CUDA合同；供参几何/CPU投影已逐bitPASS，extra allocation writer部分闭合，见 [canonical投影与writer边界](pixcake-bright-eye-bindings.md#task51供参cpu投影与task52额外资源writer)。Task51历史独立注册35＝34继承＋projection host1、当时旧34未重跑；历史51＝47继承＋input-LUT host1＋histogram三后端3，仅新4项fresh CTest单次调用全部PASS，旧47未重建/执行/列举，无fresh51矩阵或51功能，见 [Whole batch73-78 mask image chain](pixcake-face-highlight-port.md#whole-batch73-78-mask-image-chain)；Task67历史42、Task64历史41及历史37/36/35/34/33/30保留，UI仍29；原grid/ROI/extra填充来源及完整宿主仍缺，不据此改写生产 `eye_bright`。
 - 五官/身体 warp、牙齿、妆容和发色另有明确 GLSL/素材路径；只有模块名字或参数表时不计为算法已恢复。
 - 检测、对齐和分割模型只作为 AI 边界。现有 SCRFD、2D106、SegNeXt、Sapiens 与 PixCake 模型不是已证明等价的替代品。
 
@@ -106,4 +113,4 @@ v44已进一步取得原SkinAdjust明确选择的cold/warm/TintGreen/TintMagenta
 - `PortraitureCPU` 内核已完成静态恢复、CPU/CUDA 像素合同及旧绑定下的预览/导出/分块和 RAW UI 测试；这些验证未证明正确功能绑定，不能继续当作原版中性灰验收。正确水润的固定参数、7层强度、ROI严格下一个64倍数、`degree` 与最终 `/256` 蒙版混合已恢复，待原194点/保护图接线。旧5.8秒记录包含冷启动；新隔离AOT的核心稳态基准约109ms→14.4ms，详见 `pixcake-portraiture-performance.md`，不代表完整Qt/AI/导出耗时。
 - 现有皮肤、肤色、眼部和几何自研近似尚未被上述真实算法逐项替换，不能计为完整美颜。
 - 尚未运行 Windows PixCake 做整产品动态差分。用户本轮“全部完成”覆盖所列美颜必需的本地素材/配置恢复；已恢复768份效果JSON及6份眼/牙素材，不涉及账户或云端。原194点模型、中性灰、backend layout和生产分割模块的后续委派被自动安全审查拒绝，返回可能涉及网络安全风险；相关工作未完成，也未绕过拒绝继续委派。
-- 完成条件是全组逐项勾选并有证据，不是当前27个控件都有可见变化。
+- 完成条件是全组逐项勾选并有证据；当前29个UI控件的可见变化不能代替完整原输入链认证，见 [当前交付状态](full-completion-status.md)。

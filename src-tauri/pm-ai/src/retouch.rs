@@ -63,16 +63,12 @@ impl SkinRetoucher {
             .map(|index| {
                 let x = index % width;
                 let y = index / width;
-                let sx = x * DETECTION_SIZE / width;
-                let sy = y * DETECTION_SIZE / height;
-                let probability = 1.0 / (1.0 + (-logits[sy * DETECTION_SIZE + sx]).exp());
-                if probability < 0.35 {
-                    1.0
-                } else if probability >= 0.5 {
-                    0.0
-                } else {
-                    1.0 - probability
-                }
+                let logit =
+                    bilinear_planar(logits, DETECTION_SIZE, DETECTION_SIZE, 0, x, y, width, height);
+                let probability = 1.0 / (1.0 + (-logit).exp());
+                let t = ((probability - 0.28) / (0.52 - 0.28)).clamp(0.0, 1.0);
+                let blemish_w = t * t * (3.0 - 2.0 * t);
+                1.0 - blemish_w
             })
             .collect::<Vec<_>>();
         drop(outputs);
@@ -150,6 +146,8 @@ impl SkinRetoucher {
         }
 
         let local_u8 = planar_to_rgb(&local, width, height);
+        let pore_sigma = (width.max(height) as f32 / 240.0).clamp(1.2, 3.2);
+        let low_u8 = image::imageops::blur(&local_u8, pore_sigma);
         let abpn_input = normalized_resize_input(&local_u8, ABPN_SIZE);
         let abpn_value = ort::value::Value::from_array(abpn_input)
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -180,19 +178,28 @@ impl SkinRetoucher {
                 let diffuse_y = ((y as f32 + 0.5) / height as f32 / 0.04)
                     .min(((height - y) as f32 - 0.5) / height as f32 / 0.04);
                 let diffuse = diffuse_x.min(diffuse_y).clamp(0.0, 1.0);
-                let index = y * width + x;
                 let source = local_u8.get_pixel(x as u32, y as u32).0;
+                let low_px = low_u8.get_pixel(x as u32, y as u32).0;
+                let dm = [
+                    bilinear_planar(mg, ABPN_SIZE, ABPN_SIZE, 0, x, y, width, height) - 0.5,
+                    bilinear_planar(mg, ABPN_SIZE, ABPN_SIZE, 1, x, y, width, height) - 0.5,
+                    bilinear_planar(mg, ABPN_SIZE, ABPN_SIZE, 2, x, y, width, height) - 0.5,
+                ];
+                let dm_luma = 0.299 * dm[0] + 0.587 * dm[1] + 0.114 * dm[2];
                 let mut pixel = [0u8; 3];
                 for channel in 0..3 {
-                    let magnitude =
-                        bilinear_planar(mg, ABPN_SIZE, ABPN_SIZE, channel, x, y, width, height);
-                    let magnitude = (magnitude - 0.5) * diffuse + 0.5;
+                    let dm_chroma = dm[channel] - dm_luma;
+                    let delta = (1.35 * dm_luma + 0.85 * dm_chroma) * diffuse;
+                    let m1 = (0.5 + delta).clamp(0.06, 0.94);
+                    let m2 = (0.5 + 0.42 * delta).clamp(0.12, 0.88);
                     let value = source[channel] as f32 / 255.0;
-                    let predicted =
-                        (1.0 - 2.0 * magnitude) * value * value + 2.0 * magnitude * value;
+                    let base = low_px[channel] as f32 / 255.0;
+                    let pore_detail = (value - base).clamp(-0.12, 0.12);
+                    let b1 = (1.0 - 2.0 * m1) * base * base + 2.0 * m1 * base;
+                    let b2 = (1.0 - 2.0 * m2) * b1 * b1 + 2.0 * m2 * b1;
+                    let predicted = b2 + pore_detail * 0.92;
                     pixel[channel] = (predicted.clamp(0.0, 1.0) * 255.0).round() as u8;
                 }
-                let _ = index;
                 result.put_pixel(x as u32, y as u32, image::Rgb(pixel));
             }
         }

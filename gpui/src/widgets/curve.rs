@@ -323,7 +323,18 @@ impl Render for CurveEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let points = self.points(cx);
+        let all_curves: [Vec<(f32, f32)>; 4] = if let Some(record) = self.local_record {
+            self.editor
+                .read(cx)
+                .local_curves
+                .get(&record)
+                .cloned()
+                .unwrap_or_else(|| std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)]))
+        } else {
+            self.editor.read(cx).curves.clone()
+        };
         let active = self.active;
+        let dragging_idx = self.dragging;
         let curve_color = match active {
             1 => theme::HISTO_R,
             2 => theme::HISTO_G,
@@ -334,11 +345,13 @@ impl Render for CurveEditor {
         let plot = canvas(
             move |bounds, _, cx| {
                 bounds_view.update(cx, |curve, _| curve.bounds = bounds);
-                (bounds, points.clone(), curve_color)
+                (bounds, points.clone(), all_curves.clone(), curve_color, active, dragging_idx)
             },
-            move |bounds, (bounds2, points, color), window, _| {
-                let plot = bounds2;
-                let grid = theme::rgb(theme::HAIRLINE);
+            move |bounds, (plot, points, all_curves, color, active_ch, dragging_idx), window, _| {
+                let grid_c = {
+                    let c = theme::rgb(theme::HAIRLINE);
+                    gpui_kit::hsla(c.h, c.s, c.l, 0.72)
+                };
                 for i in 1..4 {
                     let x = plot.origin.x + plot.size.width * (i as f32 / 4.0);
                     let y = plot.origin.y + plot.size.height * (i as f32 / 4.0);
@@ -349,18 +362,62 @@ impl Render for CurveEditor {
                     horizontal.move_to(point(plot.origin.x, y));
                     horizontal.line_to(point(plot.origin.x + plot.size.width, y));
                     if let Ok(path) = vertical.build() {
-                        window.paint_path(path, grid);
+                        window.paint_path(path, grid_c);
                     }
                     if let Ok(path) = horizontal.build() {
-                        window.paint_path(path, grid);
+                        window.paint_path(path, grid_c);
                     }
                 }
+                // 1:1 identity diagonal from bottom-left to top-right
                 let mut diagonal = PathBuilder::stroke(px(1.0));
-                diagonal.move_to(plot.origin);
+                diagonal.move_to(point(plot.origin.x, plot.origin.y + plot.size.height));
                 diagonal.line_to(point(plot.origin.x + plot.size.width, plot.origin.y));
                 if let Ok(path) = diagonal.build() {
-                    window.paint_path(path, theme::rgb(theme::TEXT_DISABLED));
+                    let c = theme::rgb(theme::TEXT_DISABLED);
+                    window.paint_path(path, gpui_kit::hsla(c.h, c.s, c.l, 0.55));
                 }
+                // Inactive modified ghost curves
+                let ch_colors = [
+                    theme::TEXT_PRIMARY,
+                    theme::HISTO_R,
+                    theme::HISTO_G,
+                    theme::HISTO_B,
+                ];
+                for ch in 0..4 {
+                    if ch == active_ch {
+                        continue;
+                    }
+                    let ch_pts = &all_curves[ch];
+                    let is_identity = ch_pts.len() == 2
+                        && (ch_pts[0].0).abs() < 1e-4
+                        && (ch_pts[0].1).abs() < 1e-4
+                        && (ch_pts[1].0 - 1.0).abs() < 1e-4
+                        && (ch_pts[1].1 - 1.0).abs() < 1e-4;
+                    if is_identity {
+                        continue;
+                    }
+                    let mut ghost = PathBuilder::stroke(px(1.25));
+                    for sample in 0..=96 {
+                        let x = sample as f32 / 96.0;
+                        let y = spline_eval(ch_pts, x).clamp(0.0, 1.0);
+                        let p = point(
+                            plot.origin.x + plot.size.width * x,
+                            plot.origin.y + plot.size.height * (1.0 - y),
+                        );
+                        if sample == 0 {
+                            ghost.move_to(p);
+                        } else {
+                            ghost.line_to(p);
+                        }
+                    }
+                    if let Ok(path) = ghost.build() {
+                        let c = theme::rgb(ch_colors[ch]);
+                        window.paint_path(path, gpui_kit::hsla(c.h, c.s, c.l, 0.38));
+                    }
+                }
+                // Translucent under-curve fill for active channel
+                let mut fill_area = PathBuilder::fill();
+                fill_area.move_to(point(plot.origin.x, plot.origin.y + plot.size.height));
                 let mut line = PathBuilder::stroke(px(2.0));
                 for sample in 0..=128 {
                     let x = sample as f32 / 128.0;
@@ -369,29 +426,54 @@ impl Render for CurveEditor {
                         plot.origin.x + plot.size.width * x,
                         plot.origin.y + plot.size.height * (1.0 - y),
                     );
+                    fill_area.line_to(p);
                     if sample == 0 {
                         line.move_to(p);
                     } else {
                         line.line_to(p);
                     }
                 }
+                fill_area.line_to(point(
+                    plot.origin.x + plot.size.width,
+                    plot.origin.y + plot.size.height,
+                ));
+                fill_area.close();
+                if let Ok(path) = fill_area.build() {
+                    let c = theme::rgb(color);
+                    window.paint_path(path, gpui_kit::hsla(c.h, c.s, c.l, 0.10));
+                }
                 if let Ok(path) = line.build() {
                     window.paint_path(path, theme::rgb(color));
                 }
-                for (x, y) in points {
+                for (idx, (x, y)) in points.into_iter().enumerate() {
                     let center = point(
                         plot.origin.x + plot.size.width * x,
                         plot.origin.y + plot.size.height * (1.0 - y),
                     );
+                    let is_drag = dragging_idx == Some(idx);
+                    if is_drag {
+                        let gold = theme::rgb(theme::ACCENT);
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(center.x - px(7.0), center.y - px(7.0)),
+                                size(px(14.0), px(14.0)),
+                            ),
+                            px(7.0),
+                            gpui_kit::hsla(gold.h, gold.s, gold.l, 0.25),
+                            px(1.0),
+                            gpui_kit::hsla(gold.h, gold.s, gold.l, 0.75),
+                            Default::default(),
+                        ));
+                    }
                     window.paint_quad(quad(
                         Bounds::new(
-                            point(center.x - px(4.0), center.y - px(4.0)),
-                            size(px(8.0), px(8.0)),
+                            point(center.x - px(4.5), center.y - px(4.5)),
+                            size(px(9.0), px(9.0)),
                         ),
-                        px(4.0),
-                        theme::rgb(theme::RAISED_BG),
-                        px(1.0),
-                        theme::rgb(color),
+                        px(4.5),
+                        theme::rgb(if is_drag { theme::ACCENT } else { theme::RAISED_BG }),
+                        px(1.5),
+                        theme::rgb(if is_drag { theme::APP_BG } else { color }),
                         Default::default(),
                     ));
                 }

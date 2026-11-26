@@ -27,6 +27,8 @@ public:
     // Pre-curve frame histogram for the curve editor background.
     void setCurveHistogram(const QImage &image);
     void setAdjustments(const PmAdjustments &adjustments);
+    void setFieldValue(int field, int value);
+    float effectiveKelvin() const;
     // RAW sources additionally expose the camera white-balance preset; all
     // sources retain editable temperature and tint controls.
     void setRawSource(bool raw);

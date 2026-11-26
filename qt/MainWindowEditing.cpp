@@ -25,10 +25,23 @@ QWidget *MainWindow::buildHistoryPanel() {
     auto *panel = new QWidget(rightStack_);
     panel->setObjectName(QStringLiteral("historyPanel"));
     auto *layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(14, 14, 14, 14);
+    layout->setSpacing(10);
+    auto *header = new QHBoxLayout;
     auto *heading = new QLabel(tr("编辑历史"), panel);
     heading->setObjectName(QStringLiteral("portraitSectionTitle"));
-    layout->addWidget(heading);
+    historyCountLabel_ = new QLabel(tr("初始"), panel);
+    historyCountLabel_->setObjectName(QStringLiteral("cardMeta"));
+    header->addWidget(heading);
+    header->addStretch();
+    header->addWidget(historyCountLabel_);
+    layout->addLayout(header);
+    auto *subtitle = new QLabel(tr("点击任意历史节点可无损回溯调整步骤。"), panel);
+    subtitle->setObjectName(QStringLiteral("sectionCaption"));
+    subtitle->setWordWrap(true);
+    layout->addWidget(subtitle);
     auto *buttons = new QHBoxLayout;
+    buttons->setSpacing(8);
     auto *undo = new QPushButton(tr("撤销"), panel);
     auto *redo = new QPushButton(tr("重做"), panel);
     undo->setObjectName(QStringLiteral("historyUndo"));
@@ -65,12 +78,19 @@ void MainWindow::refreshHistory() {
     undoAction_->setEnabled(!photo.isEmpty() && cursor > 0);
     redoAction_->setEnabled(!photo.isEmpty() && cursor + 1 < steps.size());
     batchExportAction_->setEnabled(project_.isLoaded() && project_.photoCount() > 0);
+    if (historyCountLabel_) {
+        historyCountLabel_->setText(steps.isEmpty()
+                                        ? tr("初始")
+                                        : tr("%1 / %2 步").arg(cursor + 1).arg(steps.size()));
+    }
     if (historyList_) {
         const QSignalBlocker blocker(historyList_);
         historyList_->clear();
-        if (steps.isEmpty()) historyList_->addItem(tr("初始状态"));
-        for (const auto &step : steps)
-            historyList_->addItem(step.toObject()["label"].toString(tr("参数调整")));
+        if (steps.isEmpty()) historyList_->addItem(tr("● 初始原片状态"));
+        for (int idx = 0; idx < steps.size(); ++idx) {
+            const QString label = steps[idx].toObject()["label"].toString(tr("参数调整"));
+            historyList_->addItem(QStringLiteral("%1. %2").arg(idx + 1).arg(label));
+        }
         historyList_->setCurrentRow(steps.isEmpty() ? 0 : cursor);
         historyList_->setEnabled(!steps.isEmpty());
     }
@@ -101,7 +121,7 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         if ((key->key() == Qt::Key_Escape || !qobject_cast<QLineEdit *>(widget)) && crop_->handleKey(key->key()))
             return true;
     }
-    if ((!canvas && !inspector) || !project_.isLoaded() || currentPhotoIndex_ < 0)
+    if ((!canvas && !inspector) || !hasProjectPhoto())
         return QMainWindow::eventFilter(watched, event);
     const bool press = event->type() == QEvent::MouseButtonPress &&
         static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton;
@@ -124,10 +144,12 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
 
 bool MainWindow::beginCrop() {
     if (crop_->isActive()) return true;
-    if (!canvas_->hasPhoto() || currentPhotoIndex_ < 0) return false;
-    QString error;
-    if (!project_.endEdit(&error)) { statusLabel_->setText(error); return false; }
-    const auto parameters = project_.photoParams(currentPhotoIndex_);
+    if (!canvas_->hasPhoto() || !hasActivePhoto()) return false;
+    if (hasProjectPhoto()) {
+        QString error;
+        if (!project_.endEdit(&error)) { statusLabel_->setText(error); return false; }
+    }
+    const auto parameters = activePhotoParams();
     if (!crop_->begin(canvas_->sourceSize(), parameters["crop"].toObject())) return false;
     cropPreviewReady_ = false;
     canvas_->setCropMode(true);
@@ -161,17 +183,19 @@ bool MainWindow::beginCrop() {
 }
 
 void MainWindow::finishCrop(bool apply, const QJsonObject &crop) {
-    if (apply && currentPhotoIndex_ >= 0) {
-        project_.setObjectParam(currentPhotoIndex_, QStringLiteral("crop"), crop);
-        QString error;
-        if (!project_.endEdit(&error)) statusLabel_->setText(error);
+    if (apply && hasActivePhoto()) {
+        setActivePhotoObjectParam(QStringLiteral("crop"), crop);
+        if (hasProjectPhoto()) {
+            QString error;
+            if (!project_.endEdit(&error)) statusLabel_->setText(error);
+        }
     }
     cropPreviewReady_ = false;
     canvas_->setCropMode(false);
     canvas_->setMaskEditHooks({});
     canvas_->setEditPaintHook(nullptr);
     canvas_->setEditCursor(Qt::ArrowCursor);
-    canvas_->setParamsDocument(project_.photoParams(currentPhotoIndex_));
+    canvas_->setParamsDocument(activePhotoParams());
     canvas_->refresh();
     if (rightStack_->currentIndex() == 3) setRightTabFromCli(0);
     installCustomEditHooks();

@@ -2815,6 +2815,7 @@ fn replace_automatic_inpaint_patches(
     product.replace_automatic_inpaint_patches(patches)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn sampling_anchor(origin: [f32; 2], target: [f32; 2], width: u32, height: u32) -> [f32; 4] {
     // The warp maps destination UV to source UV; landmark edits are forward pixels.
     [
@@ -2864,18 +2865,12 @@ fn upload_geometry(
         if active_face.is_some_and(|selected| selected != index) {
             continue;
         }
-        for (anchor, (origin, target)) in pm_ai::warp::build_anchors(face, &liquify)
-            .into_iter()
-            .take(64)
-            .enumerate()
-        {
-            faces[index][anchor] = sampling_anchor(
-                origin,
-                target,
-                analysis.source_width,
-                analysis.source_height,
-            );
-        }
+        faces[index] = pm_ai::warp::build_geometry_table(
+            face,
+            &liquify,
+            analysis.source_width,
+            analysis.source_height,
+        );
     }
     if faces
         .iter()

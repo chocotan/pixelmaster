@@ -111,8 +111,9 @@ fn blemish_graph_is_selective_mask_confined_and_fused() {
     assert!(TONE_GENERATOR.contains("blemish_difference(x, y), 0.0f"));
     assert!(TONE_GENERATOR.contains("portrait::adjusted_channel"));
     assert!(TONE_GENERATOR.contains("p(kSkinSmooth)"));
-    assert!(TONE_GENERATOR.contains("p(kNeutralGrayStereoscopic) * 0.8f"));
-    assert!(TONE_GENERATOR.contains("portraiture_cpu::process"));
+    assert!(TONE_GENERATOR.contains("p(kNeutralGrayStereoscopic)"));
+    assert!(TONE_GENERATOR.contains("portrait::build_pixcake_beauty"));
+    assert!(PORTRAIT_GRAPH.contains("portraiture_cpu::process"));
     assert!(!TONE_GENERATOR.contains("blemish_band_delta"));
     assert!(PIXCAKE_GRAPH.contains("kGetInitY"));
     assert!(PIXCAKE_GRAPH.contains("kChromaY[16]"));
@@ -454,3 +455,404 @@ fn pixcake_preview_export_and_tiling_are_pixel_identical() {
         differences.len(),
     );
 }
+
+#[test]
+fn pixcake_beauty_graph_wires_all_recovered_algorithms_into_halide() {
+    for required in [
+        "hlfreq::triangular_lowpass",
+        "hlfreq_consumers::simple",
+        "hlfreq::apply",
+        "skin_smooth::hessian_blur",
+        "skin_smooth::retouch_hessian_process",
+        "skin_postprocess::spotless_process_with_skin_mask",
+        "skin_smooth::facial_smooth_box_blur",
+        "skin_smooth::facial_smooth_process_v2",
+        "skin_postprocess::ai_soft_light",
+        "portraiture_cpu::process",
+        "moisturizing::weight",
+        "moisturizing::process",
+        "skin_foggy::variance",
+        "skin_foggy::process_simple_with_mask",
+        "face_highlight::apply_sampled",
+        "skin_texture::guide",
+        "skin_texture::process_with_mask",
+        "skin_sharpness::simple_gauss",
+        "skin_sharpness::enhance",
+        "skin_postprocess::skin_retune_brightness",
+    ] {
+        assert!(
+            PORTRAIT_GRAPH.contains(required),
+            "missing PixCake beauty stage {required} in portrait.h"
+        );
+    }
+    assert!(TONE_GENERATOR.contains("portrait::build_pixcake_beauty"));
+}
+
+#[test]
+fn standalone_hessian_spotless_repairs_blemish_without_inpaint_patch() {
+    let Some(worker) = worker_path() else { return };
+    let engine = ProductHalideEngine::spawn(&worker).unwrap();
+    engine.load_source(&blemish_source()).unwrap();
+    let mut mask = vec![0u8; 64 * 48 * 4];
+    for y in 8..40 {
+        for x in 8..36 {
+            let offset = (y * 64 + x) * 4;
+            mask[offset] = 255;
+        }
+    }
+    engine.set_face_mask_rgba(64, 48, &mask).unwrap();
+
+    let neutral = engine
+        .render_rgba(64, 48, &AdjustParams::default())
+        .unwrap();
+    let repaired = engine
+        .render_rgba(
+            64,
+            48,
+            &AdjustParams {
+                blemish: 100.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+
+    let inside = (24 * 64 + 20) * 4;
+    let outside = (24 * 64 + 48) * 4;
+    assert!(
+        repaired.rgba[inside] > neutral.rgba[inside] + 12,
+        "Hessian+Spotless must lift dark acne spot without cached LaMa patch: neutral={} repaired={}",
+        neutral.rgba[inside],
+        repaired.rgba[inside]
+    );
+    assert_eq!(
+        &repaired.rgba[outside..outside + 3],
+        &neutral.rgba[outside..outside + 3],
+        "non-skin spot outside mask must remain unchanged"
+    );
+}
+
+#[test]
+fn keep_texture_modulates_hlfreq_detail_and_stays_dormant_when_smooth_is_zero() {
+    let Some(worker) = worker_path() else { return };
+    let engine = ProductHalideEngine::spawn(&worker).unwrap();
+    engine.load_source(&smoothing_source()).unwrap();
+    load_full_skin_mask(&engine);
+
+    let neutral = engine
+        .render_rgba(64, 64, &AdjustParams::default())
+        .unwrap();
+    let dormant = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                keep_texture: 95.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        dormant.rgba, neutral.rgba,
+        "keep_texture modifier alone must not alter pixels when skin_smooth is 0"
+    );
+
+    let variation = |frame: &pm_engine::Frame| -> u32 {
+        (12..36)
+            .flat_map(|y| (13..52).map(move |x| (y, x)))
+            .map(|(y, x)| {
+                let current = frame.rgba[(y * 64 + x) * 4] as i32;
+                let previous = frame.rgba[(y * 64 + x - 1) * 4] as i32;
+                current.abs_diff(previous)
+            })
+            .sum()
+    };
+    let smooth_no_tex = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                skin_smooth: 90.0,
+                keep_texture: 0.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    let smooth_mid_tex = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                skin_smooth: 90.0,
+                keep_texture: 50.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    let smooth_high_tex = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                skin_smooth: 90.0,
+                keep_texture: 100.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    let v0 = variation(&smooth_no_tex);
+    let v50 = variation(&smooth_mid_tex);
+    let v100 = variation(&smooth_high_tex);
+    assert!(
+        v0 < v50 && v50 < v100,
+        "expected monotonic HLFreq pore retention: v0={v0} v50={v50} v100={v100}"
+    );
+}
+
+#[test]
+fn dark_circle_deoil_texture_uniform_and_bright_follow_pixcake_contracts() {
+    let Some(worker) = worker_path() else { return };
+    let engine = ProductHalideEngine::spawn(&worker).unwrap();
+
+    let width = 64u32;
+    let height = 64u32;
+    let mut pixels = Vec::with_capacity((width * height * 8) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let pore = if (x + y) % 2 == 0 { -0.028f32 } else { 0.028f32 };
+            let pouch_trough = (18..=30).contains(&x) && (20..=23).contains(&y);
+            let skin_oil = (36..=42).contains(&x) && (22..=28).contains(&y);
+            let bg_oil = (58..=61).contains(&x) && (22..=28).contains(&y);
+            let red_blotch = (16..=26).contains(&x) && (30..=38).contains(&y);
+            let body_blotch = (20..=32).contains(&x) && (50..=58).contains(&y);
+
+            let rgb = if skin_oil || bg_oil {
+                [0.94, 0.88, 0.84]
+            } else if pouch_trough {
+                [0.24 + pore, 0.14 + pore, 0.11 + pore]
+            } else if red_blotch {
+                [0.64 + pore, 0.24 + pore, 0.22 + pore]
+            } else if body_blotch {
+                [0.36 + pore, 0.22 + pore, 0.17 + pore]
+            } else {
+                [0.52 + pore, 0.35 + pore, 0.28 + pore]
+            };
+            for value in [rgb[0], rgb[1], rgb[2], 1.0] {
+                pixels.extend_from_slice(&half::f16::from_f32(value).to_bits().to_le_bytes());
+            }
+        }
+    }
+    engine
+        .load_source(&DecodedImage {
+            width,
+            height,
+            pixels_f16: pixels,
+            encoding: SourceEncoding::GammaSrgb,
+            as_shot_wb: None,
+            format: "pixcake-stages".into(),
+            exif: ExifInfo::default(),
+        })
+        .unwrap();
+
+    let mut mask = vec![0u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let offset = (y * 64 + x) * 4;
+            if (8..52).contains(&x) && (8..42).contains(&y) {
+                mask[offset] = 255; // face skin
+            }
+            if (10..50).contains(&x) && (46..62).contains(&y) {
+                mask[offset + 2] = 255; // body skin
+            }
+            if (14..34).contains(&x) && (18..26).contains(&y) {
+                mask[offset + 3] = 255; // under-eye pouch ROI
+            }
+        }
+    }
+    engine.set_face_mask_rgba(64, 64, &mask).unwrap();
+
+    let neutral = engine
+        .render_rgba(64, 64, &AdjustParams::default())
+        .unwrap();
+    let bg_oil_px = (25 * 64 + 59) * 4;
+
+    // 1. Dark circle (FacialSmoothV2) lifts pouch trough without touching cheek blotch or background.
+    let pouch_fixed = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                dark_circle: 100.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    let pouch_px = (21 * 64 + 24) * 4;
+    let cheek_px = (34 * 64 + 21) * 4;
+    assert!(
+        pouch_fixed.rgba[pouch_px] > neutral.rgba[pouch_px] + 8,
+        "dark_circle must lift under-eye trough: {} -> {}",
+        neutral.rgba[pouch_px],
+        pouch_fixed.rgba[pouch_px]
+    );
+    assert_eq!(
+        &pouch_fixed.rgba[cheek_px..cheek_px + 3],
+        &neutral.rgba[cheek_px..cheek_px + 3],
+        "dark_circle must remain confined to pouch mask"
+    );
+
+    // 2. Deoil (FaceHighlight) suppresses oily specular shine on skin while preserving background highlight.
+    let deoiled = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                deoil: 100.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    let skin_oil_px = (25 * 64 + 39) * 4;
+    assert!(
+        deoiled.rgba[skin_oil_px] + 8 < neutral.rgba[skin_oil_px],
+        "deoil must suppress specular shine on skin: {} -> {}",
+        neutral.rgba[skin_oil_px],
+        deoiled.rgba[skin_oil_px]
+    );
+    assert_eq!(
+        &deoiled.rgba[bg_oil_px..bg_oil_px + 3],
+        &neutral.rgba[bg_oil_px..bg_oil_px + 3],
+        "deoil must not touch highlights outside skin"
+    );
+
+    // 3. Bidirectional skin_texture: negative softens pores, positive sharpens pores.
+    let pore_var = |frame: &pm_engine::Frame| -> u32 {
+        (10..17)
+            .flat_map(|y| (11..48).map(move |x| (y, x)))
+            .map(|(y, x)| {
+                let a = frame.rgba[(y * 64 + x) * 4] as i32;
+                let b = frame.rgba[(y * 64 + x - 1) * 4] as i32;
+                a.abs_diff(b)
+            })
+            .sum()
+    };
+    let tex_soft = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                skin_texture: -85.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    let tex_sharp = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                skin_texture: 85.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        pore_var(&tex_soft) < pore_var(&neutral) && pore_var(&neutral) < pore_var(&tex_sharp),
+        "bidirectional skin_texture failed: soft={} neutral={} sharp={}",
+        pore_var(&tex_soft),
+        pore_var(&neutral),
+        pore_var(&tex_sharp)
+    );
+
+    // 4. Face & body skin uniform reduce chromatic/luminance blotch disparity independently.
+    let face_uni = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                face_skin_uniform: 100.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    let neutral_rg_gap =
+        neutral.rgba[cheek_px] as i32 - neutral.rgba[cheek_px + 1] as i32;
+    let uni_rg_gap =
+        face_uni.rgba[cheek_px] as i32 - face_uni.rgba[cheek_px + 1] as i32;
+    let body_px = (54 * 64 + 26) * 4;
+    assert!(
+        uni_rg_gap + 6 < neutral_rg_gap,
+        "face_skin_uniform must homogenize red blotch chroma: {neutral_rg_gap} -> {uni_rg_gap}"
+    );
+    assert_eq!(
+        &face_uni.rgba[body_px..body_px + 3],
+        &neutral.rgba[body_px..body_px + 3],
+        "face_skin_uniform must not alter body-only mask pixels"
+    );
+
+    let body_uni = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                body_skin_uniform: 100.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        body_uni.rgba[body_px] > neutral.rgba[body_px] + 4,
+        "body_skin_uniform must homogenize shadowed body blotch toward surrounding body tone"
+    );
+
+    // 5. Skin brightness (SkinRetuneBrightness) lifts midtone skin radiance while preserving background.
+    let bright = engine
+        .render_rgba(
+            64,
+            64,
+            &AdjustParams {
+                face_bright: 85.0,
+                ..AdjustParams::default()
+            },
+        )
+        .unwrap();
+    let mid_skin_px = (14 * 64 + 24) * 4;
+    assert!(
+        bright.rgba[mid_skin_px] > neutral.rgba[mid_skin_px] + 5,
+        "face_bright must lift midtone skin radiance"
+    );
+    assert_eq!(
+        &bright.rgba[bg_oil_px..bg_oil_px + 3],
+        &neutral.rgba[bg_oil_px..bg_oil_px + 3]
+    );
+
+    // 6. Full 10-stage PixCake pipeline preview == export == tiled(16) == tiled(23) pixel-exact!
+    let all_stages = AdjustParams {
+        skin_smooth: 75.0,
+        keep_texture: 65.0,
+        neutral_gray_stereoscopic: 55.0,
+        blemish: 80.0,
+        dark_circle: 70.0,
+        skin_glow: 60.0,
+        deoil: 65.0,
+        face_skin_uniform: 55.0,
+        body_skin_uniform: 50.0,
+        skin_texture: 40.0,
+        face_bright: 35.0,
+        skin_whiten: 30.0,
+        skin_ruddy: 25.0,
+        ..AdjustParams::default()
+    };
+    let preview_all = engine.render_region_rgba(0, 0, 64, 64, &all_stages).unwrap();
+    let export_all = engine.export_rgba(&all_stages).unwrap();
+    let tiled_16 = engine.export_rgba_with_tile_edge(&all_stages, 16).unwrap();
+    let tiled_23 = engine.export_rgba_with_tile_edge(&all_stages, 23).unwrap();
+    assert_eq!(preview_all.rgba, export_all.rgba, "all-stage preview == export");
+    assert_eq!(export_all.rgba, tiled_16.rgba, "all-stage export == 16x16 tiled");
+    assert_eq!(export_all.rgba, tiled_23.rgba, "all-stage export == 23x23 unaligned tiled");
+    assert_eq!(
+        &export_all.rgba[bg_oil_px..bg_oil_px + 3],
+        &neutral.rgba[bg_oil_px..bg_oil_px + 3],
+        "all-stage PixCake beauty must leave non-skin background untouched"
+    );
+}
+

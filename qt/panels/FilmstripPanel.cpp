@@ -10,6 +10,7 @@
 #include <QImage>
 #include <QImageReader>
 #include <QListWidgetItem>
+#include <QPainter>
 #include <QSignalBlocker>
 #include <QtConcurrent>
 
@@ -26,6 +27,31 @@ QImage photoImage(const QString &path) {
     QImageReader reader(&buffer, "JPG");
     reader.setAutoTransform(true);
     return reader.read();
+}
+
+QIcon contactSheetIcon(const QImage &image) {
+    if (image.isNull()) return {};
+    constexpr int kLogicalW = 82;
+    constexpr int kLogicalH = 58;
+    constexpr int kScale = 2;
+    QPixmap mat(kLogicalW * kScale, kLogicalH * kScale);
+    mat.setDevicePixelRatio(kScale);
+    mat.fill(Qt::transparent);
+    QPainter painter(&mat);
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setRenderHint(QPainter::SmoothPixmapTransform);
+    const QRectF frame(0.5, 0.5, kLogicalW - 1.0, kLogicalH - 1.0);
+    painter.setBrush(QColor(0x11, 0x11, 0x15));
+    painter.setPen(QPen(QColor(0x2D, 0x2D, 0x36), 1.0));
+    painter.drawRoundedRect(frame, 4.0, 4.0);
+
+    const QSize targetPx((kLogicalW - 6) * kScale, (kLogicalH - 6) * kScale);
+    const QImage scaled = image.scaled(targetPx, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    const qreal drawW = scaled.width() / qreal(kScale);
+    const qreal drawH = scaled.height() / qreal(kScale);
+    const QRectF targetRect((kLogicalW - drawW) * 0.5, (kLogicalH - drawH) * 0.5, drawW, drawH);
+    painter.drawImage(targetRect, scaled);
+    return QIcon(mat);
 }
 } // namespace
 
@@ -69,7 +95,7 @@ void FilmstripPanel::setSinglePhoto(const QString &path) {
         const QImage image = watcher->result();
         watcher->deleteLater();
         if (thumbs_->count() == 1 && thumbs_->item(0)->data(Qt::UserRole).toString() == path &&
-            !image.isNull()) thumbs_->item(0)->setIcon(QPixmap::fromImage(image));
+            !image.isNull()) thumbs_->item(0)->setIcon(contactSheetIcon(image));
     });
     watcher->setFuture(QtConcurrent::run(photoImage, path));
 }
@@ -93,7 +119,7 @@ void FilmstripPanel::setProject(const ProjectStore &project) {
                     if (index < thumbs_->count() &&
                         thumbs_->item(index)->data(Qt::UserRole).toString() == path &&
                         !image.isNull())
-                        thumbs_->item(index)->setIcon(QIcon(QPixmap::fromImage(image)));
+                        thumbs_->item(index)->setIcon(contactSheetIcon(image));
                 });
         watcher->setFuture(QtConcurrent::run(photoImage, path));
     }

@@ -11,24 +11,34 @@ namespace Theme {
 
 namespace Colors {
 extern const char *kBg;             // #141414 shell/title background
-extern const char *kSurface;        // #202124 panel background
-extern const char *kSurface2;       // #272727 section surface
-extern const char *kSurface3;       // #363636 raised/subsection surface
-extern const char *kCanvas;         // #000000 mainStack/canvas
-extern const char *kLine;           // #303030 hairlines
-extern const char *kLineStrong;     // #424242 borders/popups
-extern const char *kText;           // #D9D9D9 primary text (white 85%)
-extern const char *kMuted;          // #B3B3B3 secondary text (white 70%)
-extern const char *kDisabled;       // #737373 disabled text
-extern const char *kAccent;         // #FFDD4C primary accent
-extern const char *kAccentSoft;     // #363636 neutral selection surface
+extern const char *kSurface;        // #1C1C20 panel background
+extern const char *kSurface2;       // #242429 section surface
+extern const char *kSurface3;       // #303037 raised/subsection surface
+extern const char *kCanvas;         // #0F0F12 darkroom canvas stage
+extern const char *kCanvasMat;      // #17171B darkroom mat surround
+extern const char *kLine;           // #2C2C32 hairlines
+extern const char *kLineStrong;     // #3E3E47 borders/popups
+extern const char *kText;           // #ECECEF primary text
+extern const char *kMuted;          // #A2A2AD secondary text
+extern const char *kDisabled;       // #686873 disabled text
+extern const char *kAccent;         // #FFDD4C primary PixCake gold accent
+extern const char *kAccentHover;    // #FFE66D hover gold accent
+extern const char *kAccentInk;      // #141414 dark ink on gold accent
+extern const char *kAccentSoft;     // #332F1F warm gold selection surface
 extern const char *kAccentText;     // #FFDD4C selected text
-extern const char *kAi;             // #FFDD4C shared PixCake accent
-extern const char *kAiSoft;         // #363636 neutral selection surface
-extern const char *kSuccess;        // #1CB95A
-extern const char *kWarning;        // #FF9900
+extern const char *kAi;             // #FFDD4C shared PixCake AI accent
+extern const char *kAiSoft;         // #2E2B1E AI card surface
+extern const char *kSuccess;        // #24C96B
+extern const char *kWarning;        // #FFA629
 extern const char *kDanger;         // #FC5555
-extern const char *kHistogramBlue;  // #3083FF
+extern const char *kHistogramBlue;  // #4A90E8
+extern const char *kHistRed;        // #E8554E
+extern const char *kHistGreen;      // #4BC475
+extern const char *kHistBlue;       // #4A90E8
+extern const char *kKelvinCool;     // #3878C8
+extern const char *kKelvinWarm;     // #F2B441
+extern const char *kTintGreen;      // #46A862
+extern const char *kTintMagenta;    // #C852A6
 } // namespace Colors
 
 QIcon monochromeIcon(const QString &path, int size = 24);

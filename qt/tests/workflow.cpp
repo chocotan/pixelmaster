@@ -280,5 +280,5 @@ int main(int argc, char **argv) {
     require(mappings.open(QIODevice::ReadOnly), "read native runtime lifetime evidence");
     require(!mappings.readAll().contains("/libpm_ai.so"),
             "AI library and ORT environment finalized before process exit callbacks");
-    std::puts("QT_PIXCAKE_WORKFLOW_PASS: RAW, AI, 29 controls, keyboard, pixels, reset, JSON, photo switch, crop/export, runtime teardown");
+    std::puts("QT_PIXCAKE_WORKFLOW_PASS: RAW, AI, 30 controls, keyboard, pixels, reset, JSON, photo switch, crop/export, runtime teardown");
 }
