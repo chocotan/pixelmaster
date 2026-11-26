@@ -171,7 +171,7 @@ pub mod crop_capi;
 // Fixed 64-bit native ABI; Qt headers assert these layouts independently.
 pub const PM_FRAME_SIZE: usize = 32;
 pub const PM_BYTES_SIZE: usize = 16;
-pub const PM_ADJUSTMENTS_SIZE: usize = 16296;
+pub const PM_ADJUSTMENTS_SIZE: usize = 16548;
 pub const PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET: usize = 220;
 pub const PM_ADJUSTMENTS_LT_HSL_BANK_OFFSET: usize = 5500;
 pub const PM_ADJUSTMENTS_LT_CURVE_ACTIVE_OFFSET: usize = 16060;
@@ -353,6 +353,14 @@ pub struct AdjustParams {
     pub color_noise_smoothness: f32,
     pub sharpen_masking: f32,
     pub ai_denoise_amount:f32,
+    pub silkworm: f32,
+    pub body_slim: f32,
+    pub long_legs: f32,
+    pub fade: f32,
+    pub soft_glow: f32,
+    pub portrait_blur: f32,
+    pub color_dispersion: f32,
+    pub radial_blur: f32,
 }
 
 impl Default for AdjustParams {
@@ -476,6 +484,14 @@ impl Default for AdjustParams {
             vignette_roundness:0.0,
             vignette_highlights:0.0,
             grain_roughness:50.0,
+            silkworm: 0.0,
+            body_slim: 0.0,
+            long_legs: 0.0,
+            fade: 0.0,
+            soft_glow: 0.0,
+            portrait_blur: 0.0,
+            color_dispersion: 0.0,
+            radial_blur: 0.0,
         }
     }
 }

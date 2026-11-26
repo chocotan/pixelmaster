@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AdjustmentControls.h"
 #include "PortraitControls.h"
 
 #include "CanvasView.h"
@@ -166,6 +167,7 @@ private:
     quint64 activeHistogramSourceSerial_ = 0;
     QFutureWatcher<QPair<QImage, QImage>> *histogramWatcher_ = nullptr;
     float adjustments_[14] = {0};
+    std::array<float, kExtendedAdjustmentControls.size()> extendedAdjustments_ = {};
     float detail_[3] = {0, 1, 25};
     float hsl_[8][3] = {{0}};
     float local_[14] = {0};

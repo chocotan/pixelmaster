@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 
+#include "AdjustmentControls.h"
 #include "CustomMasks.h"
 #include "LocalRecords.h"
 #include "PortraitControls.h"
@@ -217,7 +218,7 @@ void applyLocalAdjustmentBank(PmAdjustments &adjustments, const QJsonObject &loc
 void applyLocalHslAndCurveFlags(PmAdjustments &adjustments, const QJsonObject &localMasks);
 
 PmAdjustments adjustmentsFromJson(const QJsonObject &params) {
-    PmAdjustments adjustments = {};
+    PmAdjustments adjustments = pm_adjustments_default();
     adjustments.exposure = number(params, "exposure");
     adjustments.contrast = number(params, "contrast");
     adjustments.highlights = number(params, "highlights");
@@ -232,13 +233,26 @@ PmAdjustments adjustmentsFromJson(const QJsonObject &params) {
     adjustments.texture = number(params, "texture");
     adjustments.clarity = number(params, "clarity");
     adjustments.dehaze = number(params, "dehaze");
-    adjustments.sharpen = number(params, "sharpen");
-    adjustments.sharpen_radius = params.contains(QStringLiteral("sharpenRadius"))
-                                     ? number(params, "sharpenRadius")
-                                     : 1.0f;
-    adjustments.sharpen_detail = params.contains(QStringLiteral("sharpenDetail"))
-                                     ? number(params, "sharpenDetail")
-                                     : 25.0f;
+    for (const auto &spec : kExtendedAdjustmentControls) {
+        if (spec.array_kind == 0) {
+            if (params.contains(QString::fromLatin1(spec.json_key))) {
+                writeExtendedAdjustment(adjustments, spec, number(params, spec.json_key));
+            }
+        }
+    }
+    auto loadFloatArray = [&](const char *key, auto &arr, size_t n) {
+        const QJsonArray values = params.value(QString::fromLatin1(key)).toArray();
+        for (size_t i = 0; i < n && i < size_t(values.size()); ++i)
+            arr[i] = static_cast<float>(values[qsizetype(i)].toDouble());
+    };
+    loadFloatArray("parametricRegions", adjustments.parametric_regions, 4);
+    loadFloatArray("bwMix", adjustments.bw_mix, 8);
+    const QJsonArray grading = params.value(QStringLiteral("colorGrading")).toArray();
+    for (int w = 0; w < 4 && w < grading.size(); ++w) {
+        const QJsonArray wheel = grading[w].toArray();
+        for (int c = 0; c < 3 && c < wheel.size(); ++c)
+            adjustments.color_grading[w * 3 + c] = static_cast<float>(wheel[c].toDouble());
+    }
     const QJsonArray hsl = params.value(QStringLiteral("hsl")).toArray();
     for (int sector = 0; sector < qMin(8, hsl.size()); ++sector) {
         const QJsonArray row = hsl[sector].toArray();
@@ -521,6 +535,7 @@ void MainWindow::applyPortraitFromCli(int field, int value) {
 
 void MainWindow::applyReshapeFromCli(int field, int value) {
     if (field >= 0 && field < 10) applyPortraitFromCli(field + 15, value);
+    else if (field == 10) applyPortraitFromCli(31, value);
 }
 
 bool MainWindow::exportFromCli(const QString &path) {
@@ -1149,6 +1164,14 @@ void MainWindow::setActivePhotoObjectParam(const QString &key, const QJsonObject
     }
 }
 
+void MainWindow::setActivePhotoArrayParam(const QString &key, const QJsonArray &value) {
+    if (hasProjectPhoto()) {
+        project_.setArrayParam(currentPhotoIndex_, key, value);
+    } else if (hasActivePhoto()) {
+        singlePhotoParams_.insert(key, value);
+    }
+}
+
 void MainWindow::setActivePhotoHsl(int sector, int component, double value) {
     if (sector < 0 || sector >= 8 || component < 0 || component >= 3) return;
     if (hasProjectPhoto()) {
@@ -1213,6 +1236,7 @@ void MainWindow::restoreCurrentPhoto(bool replayAnalysis) {
     portrait_->setAdjustments(adjustments);
     for (size_t i = 0; i < kReshapeMembers.size(); ++i)
         reshape_.*(kReshapeMembers[i]) = adjustments.*(kPortraitControls[i + 15].member);
+    reshape_.body_slim = adjustments.body_slim;
     canvas_->setAdjustments(adjustments);
     refreshCustomList();
     rebuildCustomBank();
@@ -1232,8 +1256,33 @@ void MainWindow::restoreCurrentPhoto(bool replayAnalysis) {
 }
 
 void MainWindow::persistAdjustment(int field, int value) {
-    if (!hasActivePhoto() || field < 0 || field >= kAdjustmentKeys.size()) return;
-    setActivePhotoParam(kAdjustmentKeys[field], persistentAdjustment(field, value));
+    if (!hasActivePhoto() || field < 0 || field >= kTotalAdjustmentFields) return;
+    if (field < kAdjustmentKeys.size()) {
+        setActivePhotoParam(kAdjustmentKeys[field], persistentAdjustment(field, value));
+    } else {
+        const auto &spec = kExtendedAdjustmentControls[size_t(field - kBaseAdjustmentCount)];
+        const double stored = double(qBound(spec.minimum, value, spec.maximum)) / double(spec.scale);
+        const QString key = QString::fromLatin1(spec.json_key);
+        if (spec.array_kind == 0) {
+            setActivePhotoParam(key, stored);
+        } else if (spec.array_kind == 1 || spec.array_kind == 2) {
+            const int len = spec.array_kind == 1 ? 4 : 8;
+            QJsonArray arr = activePhotoParams().value(key).toArray();
+            while (arr.size() < len) arr.append(0.0);
+            arr[spec.array_index] = stored;
+            setActivePhotoArrayParam(key, arr);
+        } else if (spec.array_kind == 3) {
+            QJsonArray grading = activePhotoParams().value(key).toArray();
+            while (grading.size() < 4) grading.append(QJsonArray({0.0, 0.0, 0.0}));
+            const int wheel = spec.array_index / 3;
+            const int comp = spec.array_index % 3;
+            QJsonArray row = grading[wheel].toArray();
+            while (row.size() < 3) row.append(0.0);
+            row[comp] = stored;
+            grading[wheel] = row;
+            setActivePhotoArrayParam(key, grading);
+        }
+    }
     scheduleProjectSave();
 }
 
@@ -2955,6 +3004,9 @@ void MainWindow::buildCentral() {
                 persistPortrait(field, value);
                 if (field >= 15 && field < 25) {
                     reshape_.*(kReshapeMembers[size_t(field - 15)]) = float(value);
+                    uploadReshapeGeometry();
+                } else if (field == 31) {
+                    reshape_.body_slim = float(value);
                     uploadReshapeGeometry();
                 }
                 statusLabel_->setText(tr("%1 = %2")

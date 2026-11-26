@@ -94,7 +94,7 @@ impl RemoveOperation {
     }
 }
 
-pub const RENDER_SCHEMA_REVISION: u64 = 18;
+pub const RENDER_SCHEMA_REVISION: u64 = 19;
 
 /// Read-only Remove diagnostics. Dust returns candidate metadata; visualization
 /// consumes a sealed, encoded preview after tone/color and returns display RGBA.
@@ -194,7 +194,7 @@ mod remove_tests {
         assert!(Message::RemoveDiagnosticsReady { operation:RemoveDiagnostic { source_id:2,..operation },descriptor }.validate().is_err());
     }
 }
-pub const AOT_PIPELINE_REVISION: u64 = 33;
+pub const AOT_PIPELINE_REVISION: u64 = 34;
 pub const RENDER_PARAMETER_FLOATS: usize = 1792;
 
 pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
@@ -215,6 +215,14 @@ pub mod render_parameter_index {
     pub const TEETH_DESATURATION: usize = 1744;
     pub const SKIN_TEMPERATURE: usize = 1745;
     pub const SKIN_TINT: usize = 1746;
+    pub const SILKWORM: usize = 1747;
+    pub const BODY_SLIM: usize = 1748;
+    pub const LONG_LEGS: usize = 1749;
+    pub const FADE: usize = 1750;
+    pub const SOFT_GLOW: usize = 1751;
+    pub const PORTRAIT_BLUR: usize = 1752;
+    pub const COLOR_DISPERSION: usize = 1753;
+    pub const RADIAL_BLUR: usize = 1754;
     pub const EXPOSURE: usize = 0;
     pub const CONTRAST: usize = 1;
     pub const HIGHLIGHTS: usize = 2;

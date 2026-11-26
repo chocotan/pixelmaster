@@ -2842,6 +2842,7 @@ fn upload_geometry(
         nose_size: params.nose_size,
         mouth_size: params.mouth_size,
         mouth_width: params.mouth_width,
+        body_slim: params.body_slim,
     };
     if !liquify.any_active() {
         return product.set_geometry_anchors(&[]);
@@ -2871,6 +2872,25 @@ fn upload_geometry(
             analysis.source_width,
             analysis.source_height,
         );
+    }
+    if params.body_slim.abs() > 0.01 {
+        for pose in &analysis.context.poses {
+            if faces.len() >= 8 {
+                break;
+            }
+            if active_face.is_some_and(|selected| pose.face_index != Some(selected)) {
+                continue;
+            }
+            let table = pm_ai::warp::build_body_geometry_table(
+                pose,
+                params.body_slim,
+                analysis.source_width,
+                analysis.source_height,
+            );
+            if table.iter().any(|row| row != &[0.0; 4]) {
+                faces.push(table);
+            }
+        }
     }
     if faces
         .iter()

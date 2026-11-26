@@ -47,7 +47,7 @@
 
 #define PM_BYTES_SIZE 16
 
-#define PM_ADJUSTMENTS_SIZE 16296
+#define PM_ADJUSTMENTS_SIZE 16548
 
 #define PM_ADJUSTMENTS_LT_ADJUSTMENT_BANK_OFFSET 220
 
@@ -144,6 +144,48 @@ typedef struct PmAdjustments {
   float teeth_desaturation;
   float skin_temperature;
   float skin_tint;
+  uint32_t extended_flags;
+  float sharpen_masking;
+  float noise_reduction;
+  float noise_reduction_detail;
+  float noise_reduction_contrast;
+  float color_noise;
+  float color_noise_detail;
+  float color_noise_smoothness;
+  float ai_denoise_amount;
+  float vignette;
+  float vignette_mid;
+  float vignette_style;
+  float vignette_feather;
+  float vignette_roundness;
+  float vignette_highlights;
+  float grain_amount;
+  float grain_size;
+  float grain_roughness;
+  float calib_rh;
+  float calib_rs;
+  float calib_gh;
+  float calib_gs;
+  float calib_bh;
+  float calib_bs;
+  float bw_enabled;
+  float bw_mix[8];
+  float color_grading[12];
+  float grading_blending;
+  float grading_balance;
+  float parametric_regions[4];
+  float distortion;
+  float chromatic_aberration;
+  float keystone_v;
+  float keystone_h;
+  float silkworm;
+  float body_slim;
+  float long_legs;
+  float fade;
+  float soft_glow;
+  float portrait_blur;
+  float color_dispersion;
+  float radial_blur;
 } PmAdjustments;
 
 typedef struct PmBytes {
@@ -154,6 +196,8 @@ typedef struct PmBytes {
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
+
+struct PmAdjustments pm_adjustments_default(void);
 
 /*
  Spawn the engine with automatic backend selection (CUDA → OpenCL → CPU).
@@ -404,4 +448,6 @@ static_assert(offsetof(PmAdjustments, teeth_brightness) == 16280);
 static_assert(offsetof(PmAdjustments, teeth_desaturation) == 16284);
 static_assert(offsetof(PmAdjustments, skin_temperature) == 16288);
 static_assert(offsetof(PmAdjustments, skin_tint) == 16292);
+static_assert(offsetof(PmAdjustments, extended_flags) == 16296);
+static_assert(offsetof(PmAdjustments, radial_blur) == 16544);
 #endif

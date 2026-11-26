@@ -57,6 +57,7 @@ pub struct PmReshape {
     pub nose_size: f32,
     pub mouth_size: f32,
     pub mouth_width: f32,
+    pub body_slim: f32,
 }
 
 #[repr(C)]
@@ -70,7 +71,7 @@ const _: () = {
     assert!(std::mem::size_of::<PmAnalysisResult>() == 120);
     assert!(std::mem::offset_of!(PmAnalysisResult, face_mask) == 24);
     assert!(std::mem::offset_of!(PmAnalysisResult, slot_faces) == 104);
-    assert!(std::mem::size_of::<PmReshape>() == 40);
+    assert!(std::mem::size_of::<PmReshape>() == 44);
     assert!(std::mem::size_of::<PmGeometry>() == 24);
 };
 
@@ -772,7 +773,8 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
             .any(|value| !value.is_finite()))
         || ![reshape.face_slim, reshape.face_small, reshape.v_face, reshape.chin_len,
             reshape.chin_sharp, reshape.eye_size, reshape.eye_dist, reshape.nose_size,
-            reshape.mouth_size, reshape.mouth_width].iter().all(|value| (-100.0..=100.0).contains(value))
+            reshape.mouth_size, reshape.mouth_width, reshape.body_slim]
+            .iter().all(|value| (-100.0..=100.0).contains(value))
     {
         analyzer.last_error = Some(cstring("invalid geometry source, face, or reshape parameters"));
         return std::ptr::null_mut();
@@ -789,6 +791,7 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
         nose_size: reshape.nose_size,
         mouth_size: reshape.mouth_size,
         mouth_width: reshape.mouth_width,
+        body_slim: reshape.body_slim,
     };
     if !parameters.any_active() {
         return Box::into_raw(Box::new(PmGeometry {
@@ -797,19 +800,48 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
             faces: 0,
         }));
     }
+    let mut slot_tables: Vec<[[f32; 4]; 64]> = Vec::new();
     let faces = context.faces.len().min(8);
-    let mut values = vec![0.0f32; faces * 64 * 4];
     for (face_index, face) in context.faces.iter().take(faces).enumerate() {
         if active_face >= 0 && active_face as usize != face_index {
+            slot_tables.push([[0.0f32; 4]; 64]);
             continue;
         }
-        let table = warp::build_geometry_table(face, &parameters, *source_width, *source_height);
+        slot_tables.push(warp::build_geometry_table(
+            face,
+            &parameters,
+            *source_width,
+            *source_height,
+        ));
+    }
+    if reshape.body_slim.abs() > 0.01 {
+        for pose in &context.poses {
+            if slot_tables.len() >= 8 {
+                break;
+            }
+            if active_face >= 0 && pose.face_index != Some(active_face as usize) {
+                continue;
+            }
+            let table = warp::build_body_geometry_table(
+                pose,
+                reshape.body_slim,
+                *source_width,
+                *source_height,
+            );
+            if table.iter().any(|row| row != &[0.0; 4]) {
+                slot_tables.push(table);
+            }
+        }
+    }
+    let total_slots = slot_tables.len();
+    let mut values = vec![0.0f32; total_slots * 64 * 4];
+    for (slot_index, table) in slot_tables.iter().enumerate() {
         for (anchor_index, row) in table.iter().enumerate() {
             if !row.iter().all(|value| value.is_finite()) {
                 analyzer.last_error = Some(cstring("non-finite geometry anchor"));
                 return std::ptr::null_mut();
             }
-            let offset = (face_index * 64 + anchor_index) * 4;
+            let offset = (slot_index * 64 + anchor_index) * 4;
             values[offset..offset + 4].copy_from_slice(row);
         }
     }
@@ -817,7 +849,7 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
     Box::into_raw(Box::new(PmGeometry {
         values: pointer,
         len,
-        faces: faces as u32,
+        faces: total_slots as u32,
     }))
 }
 
@@ -1003,7 +1035,7 @@ mod tests {
         let params = LiquifyParams {
             face_slim: 0.0, face_small: 80.0, v_face: 0.0, chin_len: 0.0,
             chin_sharp: 0.0, eye_size: 0.0, eye_dist: 0.0, nose_size: 0.0,
-            mouth_size: 0.0, mouth_width: 0.0,
+            mouth_size: 0.0, mouth_width: 0.0, body_slim: 0.0,
         };
         let anchors = warp::build_anchors(&face, &params);
         assert!(anchors.iter().any(|(origin, target)| origin != target));

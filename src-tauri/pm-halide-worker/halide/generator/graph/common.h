@@ -88,6 +88,14 @@ inline constexpr int kTeethBrightness = 1743;
 inline constexpr int kTeethDesaturation = 1744;
 inline constexpr int kSkinTemperature = 1745;
 inline constexpr int kSkinTint = 1746;
+inline constexpr int kSilkworm = 1747;
+inline constexpr int kBodySlim = 1748;
+inline constexpr int kLongLegs = 1749;
+inline constexpr int kFade = 1750;
+inline constexpr int kSoftGlow = 1751;
+inline constexpr int kPortraitBlur = 1752;
+inline constexpr int kColorDispersion = 1753;
+inline constexpr int kRadialBlur = 1754;
 
 inline Expr finite_or_zero(Expr value) {
   return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);

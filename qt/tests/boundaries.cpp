@@ -71,11 +71,14 @@ int main(int argc, char **argv) {
         auto *keepTextureSlider = panel.findChild<ResetSlider *>("keepTextureSlider");
         require(target && skin && slim && temperature && tint && keepTexture && keepTextureSlider,
                 "actual face availability controls");
-        require(kPortraitControls.size() == 30 &&
+        require(kPortraitControls.size() == 33 &&
                 kPortraitControls[27].member == &PmAdjustments::skin_temperature &&
                 kPortraitControls[28].member == &PmAdjustments::skin_tint &&
-                kPortraitControls[29].member == &PmAdjustments::keep_texture,
-                "new skin controls append after all original portrait indices");
+                kPortraitControls[29].member == &PmAdjustments::keep_texture &&
+                kPortraitControls[30].member == &PmAdjustments::silkworm &&
+                kPortraitControls[31].member == &PmAdjustments::body_slim &&
+                kPortraitControls[32].member == &PmAdjustments::long_legs,
+                "new skin and portrait controls append after all original portrait indices");
         require(kPortraitControls[29].group == 1 && keepTexture->minimum() == 0 &&
                 keepTexture->maximum() == 100 && keepTexture->value() == 50,
                 "keepTexture defaults and group");

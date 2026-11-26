@@ -17,7 +17,7 @@ pub struct PortraitPanel {
     editor: Entity<EditorState>,
     render_state: Entity<RenderState>,
     bridge: Arc<RenderBridge>,
-    fields: [ParamField; 30],
+    fields: [ParamField; 33],
     rows: Vec<Entity<ResetSlider>>,
     open: [bool; 4],
     _subscriptions: Vec<gpui_kit::Subscription>,
@@ -48,14 +48,15 @@ impl PortraitPanel {
             ParamField::BodySkinUniform,
             ParamField::SkinTemperature,
             ParamField::SkinTint,
-            // 14..20: 眼部与牙齿
+            // 14..21: 眼部与牙齿
             ParamField::DarkCircle,
             ParamField::TeethWhite,
             ParamField::TeethBrightness,
             ParamField::TeethDesaturation,
             ParamField::EyeBright,
             ParamField::EyeRed,
-            // 20..30: 面部形体
+            ParamField::Silkworm,
+            // 21..33: 面部与身形重塑
             ParamField::FaceSlim,
             ParamField::FaceSmall,
             ParamField::VFace,
@@ -66,6 +67,8 @@ impl PortraitPanel {
             ParamField::NoseSize,
             ParamField::MouthSize,
             ParamField::MouthWidth,
+            ParamField::BodySlim,
+            ParamField::LongLegs,
         ];
         let rows = fields
             .into_iter()
@@ -412,8 +415,8 @@ impl Render for PortraitPanel {
         let groups: [(&'static str, &'static str, &'static str, std::ops::Range<usize>); 4] = [
             ("skin-section", "portrait-reset-skin", "高低频磨皮与祛瑕", 0..7),
             ("skin-color-section", "portrait-reset-tone", "肤色与光影统一", 7..14),
-            ("features-section", "portrait-reset-features", "眼部与牙齿", 14..20),
-            ("geometry-section", "portrait-reset-geometry", "面部重塑", 20..30),
+            ("features-section", "portrait-reset-features", "眼部与牙齿", 14..21),
+            ("geometry-section", "portrait-reset-geometry", "面部与身形重塑", 21..33),
         ];
 
         div()
@@ -455,7 +458,7 @@ impl Render for PortraitPanel {
                             .text_color(theme::rgb(theme::ACCENT))
                             .child("重置全部")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.reset_range(0..30, cx);
+                                this.reset_range(0..33, cx);
                             }))
                     })),
             )

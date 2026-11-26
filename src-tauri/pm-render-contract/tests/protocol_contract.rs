@@ -869,8 +869,21 @@ fn source_rgb_statistics_contract_is_bounded_finite_and_identity_qualified() {
 fn skin_color_slots_preserve_wire_layout_signed_values_and_identity() {
     use pm_render_contract::{render_parameter_index as index, RenderParameterBlock,
         RENDER_PARAMETER_FLOATS, RENDER_SCHEMA_REVISION, AOT_PIPELINE_REVISION};
-    assert_eq!((RENDER_SCHEMA_REVISION, AOT_PIPELINE_REVISION), (18, 33));
+    assert_eq!((RENDER_SCHEMA_REVISION, AOT_PIPELINE_REVISION), (19, 34));
     assert_eq!((index::SKIN_TEMPERATURE, index::SKIN_TINT), (1745, 1746));
+    assert_eq!(
+        (
+            index::SILKWORM,
+            index::BODY_SLIM,
+            index::LONG_LEGS,
+            index::FADE,
+            index::SOFT_GLOW,
+            index::PORTRAIT_BLUR,
+            index::COLOR_DISPERSION,
+            index::RADIAL_BLUR
+        ),
+        (1747, 1748, 1749, 1750, 1751, 1752, 1753, 1754)
+    );
     let neutral = RenderParameterBlock::default();
     assert_eq!(neutral.get(index::SKIN_TEMPERATURE).to_bits(), 0.0f32.to_bits());
     assert_eq!(neutral.get(index::SKIN_TINT).to_bits(), 0.0f32.to_bits());

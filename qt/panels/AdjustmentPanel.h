@@ -1,5 +1,6 @@
 #pragma once
 
+#include "AdjustmentControls.h"
 #include "pm_engine.h"
 
 #include <QImage>
@@ -81,7 +82,7 @@ private:
     QComboBox *wbPreset_ = nullptr;
     Row *kelvinRow_ = nullptr;
     Row *tintRow_ = nullptr;
-    Row rows_[14];
+    Row rows_[kTotalAdjustmentFields];
     float asShotKelvin_ = 0.0f;
     float asShotTint_ = 0.0f;
     CurveWidget *curve_ = nullptr;

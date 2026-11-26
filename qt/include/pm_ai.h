@@ -11,7 +11,7 @@
  * are borrowed until the next call on that analyzer. All free functions accept NULL.
  */
 #define PM_ANALYSIS_RESULT_SIZE 120
-#define PM_RESHAPE_SIZE 40
+#define PM_RESHAPE_SIZE 44
 #define PM_GEOMETRY_SIZE 24
 
 #ifdef __cplusplus
@@ -53,6 +53,7 @@ typedef struct PmReshape {
     float nose_size;
     float mouth_size;
     float mouth_width;
+    float body_slim;
 } PmReshape;
 
 typedef struct PmGeometry {

@@ -5,6 +5,7 @@
 #include "graph/detail.h"
 #include "graph/portrait.h"
 #include "graph/portraiture_cpu.h"
+#include "graph/silkworm.h"
 #include "graph/skin_whiten.h"
 #include "graph/teeth_whiten.h"
 
@@ -82,8 +83,43 @@ public:
     Expr crop_y = p(1774)*u + p(1775)*v + p(1776);
     Expr base_x = select(cropped, crop_x,
         global_x*cast<float>(source_full_width)/cast<float>(canvas_width)) - 0.5f;
-    Expr base_y = select(cropped, crop_y,
+    Func base_y_fn{"u6_base_y"};
+    base_y_fn(x, y) = select(cropped, crop_y,
         global_y*cast<float>(source_full_height)/cast<float>(canvas_height)) - 0.5f;
+
+    // GlobalStretch.frag cubic vertical stretch for kLongLegs (-100..100).
+    Expr leg_k = clamp(p(kLongLegs) / 100.0f, -1.0f, 1.0f);
+    Expr v_norm = clamp((base_y_fn(x, y) + 0.5f) / max(cast<float>(source_full_height), 1.0f), 0.0f, 1.0f);
+    constexpr float kOrgMin = 0.48f;
+    constexpr float kOrgMax = 0.92f;
+    constexpr float kStretchFactor = 0.65f;
+    Expr res_min = kOrgMin - 0.045f * leg_k;
+    Expr res_max = kOrgMax + 0.030f * leg_k;
+    Expr len_inv = (res_max - res_min) / (kOrgMax - kOrgMin);
+    Expr start_inv = res_min / kOrgMin;
+    Expr end_inv = (1.0f - res_max) / (1.0f - kOrgMax);
+    Expr more_val = (end_inv - len_inv) - 0.25f * (len_inv - start_inv);
+    Expr less_val = (len_inv - start_inv) - 0.25f * more_val;
+    Expr ref_more = more_val;
+    Expr ref_less = (kStretchFactor * 0.5f * less_val) / kOrgMax;
+    auto get_cubic = [](Expr x_t) { return (x_t * x_t - 1.0f) * x_t; };
+    Expr ratio_less = v_norm / kOrgMin;
+    Expr res_less = ratio_less * res_min + (kOrgMin * kOrgMin / kStretchFactor) * get_cubic(ratio_less) * ref_less;
+    Expr pad_val = 1.0f - kOrgMax;
+    Expr ratio_more = (v_norm - kOrgMax) / pad_val;
+    Expr inv_more = 1.0f - ratio_more;
+    Expr res_more = inv_more * res_max + ratio_more + (pad_val * pad_val / kStretchFactor) * get_cubic(inv_more) * ref_more;
+    Expr seg_len = kOrgMax - kOrgMin;
+    Expr ratio_mid = (v_norm - kOrgMin) / seg_len;
+    Expr inv_mid = 1.0f - ratio_mid;
+    Expr res_mid = inv_mid * res_min + ratio_mid * res_max +
+                   (seg_len * seg_len / kStretchFactor) * (get_cubic(inv_mid) * ref_less + get_cubic(ratio_mid) * ref_more);
+    Expr mapped = clamp(select(v_norm < kOrgMin, res_less, v_norm > kOrgMax, res_more, res_mid), 0.0f, 1.0f);
+    Expr leg_offset = (mapped - v_norm) * cast<float>(source_full_height);
+    Func stretched_y{"u6_stretched_y"};
+    stretched_y(x, y) = select(abs(leg_k) > 1e-4f, base_y_fn(x, y) + leg_offset, base_y_fn(x, y));
+    Expr base_y = stretched_y(x, y);
+
     Expr warp_x = (base_x + 0.5f) * cast<float>(warp.dim(0).extent()) /
                       cast<float>(source_full_width) -
                   0.5f;
@@ -103,32 +139,114 @@ public:
       return finite_or_zero(lerp(top, bottom, warp_ty));
     };
 
-    Expr full_x = base_x + warp_sample(0);
-    Expr full_y = base_y + warp_sample(1);
-    Expr sample_x = (full_x + 0.5f) * cast<float>(source.dim(0).extent()) /
-                        cast<float>(source_full_width) -
-                    0.5f;
-    Expr sample_y = (full_y + 0.5f) * cast<float>(source.dim(1).extent()) /
-                        cast<float>(source_full_height) -
-                    0.5f;
-    Expr sample_x0 = cast<int>(floor(sample_x));
-    Expr sample_y0 = cast<int>(floor(sample_y));
-    Expr sample_tx = sample_x - floor(sample_x);
-    Expr sample_ty = sample_y - floor(sample_y);
-    auto source_sample = [&](Expr channel) {
-      Expr top =
-          lerp(bounded_source(sample_x0, sample_y0, channel),
-               bounded_source(sample_x0 + 1, sample_y0, channel), sample_tx);
-      Expr bottom = lerp(bounded_source(sample_x0, sample_y0 + 1, channel),
-                         bounded_source(sample_x0 + 1, sample_y0 + 1, channel),
-                         sample_tx);
-      return finite_or_zero(lerp(top, bottom, sample_ty));
+    Expr raw_full_x = base_x + warp_sample(0);
+    Expr raw_full_y = base_y + warp_sample(1);
+    Expr raw_sample_x = (raw_full_x + 0.5f) * cast<float>(source.dim(0).extent()) /
+                            cast<float>(source_full_width) -
+                        0.5f;
+    Expr raw_sample_y = (raw_full_y + 0.5f) * cast<float>(source.dim(1).extent()) /
+                            cast<float>(source_full_height) -
+                        0.5f;
+    Func warp_grid{"u6_warp_grid"};
+    warp_grid(x, y) = Tuple(raw_full_x, raw_full_y, raw_sample_x, raw_sample_y);
+    Expr full_x = warp_grid(x, y)[0];
+    Expr full_y = warp_grid(x, y)[1];
+    Expr sample_x = warp_grid(x, y)[2];
+    Expr sample_y = warp_grid(x, y)[3];
+    Expr src_min_x = source.dim(0).min();
+    Expr src_max_x = source.dim(0).min() + max(source.dim(0).extent() - 1, 0);
+    Expr src_min_y = source.dim(1).min();
+    Expr src_max_y = source.dim(1).min() + max(source.dim(1).extent() - 1, 0);
+    auto clamped_source = [&](Expr ix, Expr iy, Expr channel) {
+      return source(clamp(ix, src_min_x, src_max_x),
+                    clamp(iy, src_min_y, src_max_y), channel);
     };
+    auto source_sample_at = [&](Expr sx, Expr sy, Expr channel) {
+      Expr sx0 = cast<int>(floor(sx));
+      Expr sy0 = cast<int>(floor(sy));
+      Expr stx = sx - floor(sx);
+      Expr sty = sy - floor(sy);
+      Expr top =
+          lerp(clamped_source(sx0, sy0, channel),
+               clamped_source(sx0 + 1, sy0, channel), stx);
+      Expr bottom = lerp(clamped_source(sx0, sy0 + 1, channel),
+                         clamped_source(sx0 + 1, sy0 + 1, channel),
+                         stx);
+      return finite_or_zero(lerp(top, bottom, sty));
+    };
+    auto source_sample = [&](Expr channel) {
+      return source_sample_at(sample_x, sample_y, channel);
+    };
+
+    // Optional lens bokeh (portrait_blur), color dispersion (ColorDispersion.frag),
+    // and radial blur (RadialBlur.frag) directly over source mip buffer; 0 = exact identity.
+    Expr src_w_f = max(cast<float>(source.dim(0).extent()), 1.0f);
+    Expr src_h_f = max(cast<float>(source.dim(1).extent()), 1.0f);
+    Expr src_min_f = min(src_w_f, src_h_f);
+    Expr pb_k = clamp(p(kPortraitBlur) / 100.0f, 0.0f, 1.0f);
+    Expr cd_k = clamp(p(kColorDispersion) / 100.0f, 0.0f, 1.0f);
+    Expr rb_k = clamp(p(kRadialBlur) / 100.0f, 0.0f, 1.0f);
+    Expr du_src = (sample_x + 0.5f) / src_w_f - 0.5f;
+    Expr dv_src = (sample_y + 0.5f) / src_h_f - 0.5f;
+    Expr rb_r = max(sqrt(du_src * du_src + dv_src * dv_src) - 0.08f, 0.0f);
+    Expr rb_step = rb_k * 0.14f * rb_r * src_min_f;
+    // Portrait bokeh uses local_masks person union (channels 0, 17, 34, 51).
+    Expr src_lm_x = clamp(cast<int>(floor((full_x + 0.5f) * cast<float>(local_masks.dim(0).extent()) / cast<float>(source_full_width))), 0, max(local_masks.dim(0).extent() - 1, 0));
+    Expr src_lm_y = clamp(cast<int>(floor((full_y + 0.5f) * cast<float>(local_masks.dim(1).extent()) / cast<float>(source_full_height))), 0, max(local_masks.dim(1).extent() - 1, 0));
+    Expr person_cov = clamp(cast<float>(max(bounded_local_masks(src_lm_x, src_lm_y, 0),
+                              max(bounded_local_masks(src_lm_x, src_lm_y, 17),
+                              max(bounded_local_masks(src_lm_x, src_lm_y, 34),
+                                  bounded_local_masks(src_lm_x, src_lm_y, 51))))) / 255.0f, 0.0f, 1.0f);
+    Expr bg_hint = cast<float>(bounded_local_masks(src_lm_x, src_lm_y, 11)) / 255.0f;
+    Expr bg_mask = select(person_cov > 0.01f || bg_hint > 0.01f, 1.0f - person_cov,
+                          smooth_unit((sqrt(du_src * du_src + dv_src * dv_src) - 0.22f) / 0.38f));
+    Expr raw_bokeh_rad = pb_k * 0.014f * src_min_f * bg_mask;
+    Func source_fx_geom{"u6_source_fx_geom"};
+    source_fx_geom(x, y) = Tuple(
+        du_src * src_min_f,
+        dv_src * src_min_f,
+        du_src * rb_step,
+        dv_src * rb_step,
+        raw_bokeh_rad);
+    Expr cd_dx = source_fx_geom(x, y)[0];
+    Expr cd_dy = source_fx_geom(x, y)[1];
+    Expr rb_dx = source_fx_geom(x, y)[2];
+    Expr rb_dy = source_fx_geom(x, y)[3];
+    Expr bokeh_rad = source_fx_geom(x, y)[4];
+
+    auto source_fx_tap = [&](Expr sx, Expr sy, Expr channel) {
+      Expr ix = cast<int>(floor(sx + 0.5f));
+      Expr iy = cast<int>(floor(sy + 0.5f));
+      return finite_or_zero(clamped_source(ix, iy, channel));
+    };
+
+    Expr base_val = source_sample(c);
+    Expr cd_shift = select(c == 0, -cd_k * 0.025f, c == 2, cd_k * 0.025f, 0.0f);
+    Expr cd_val = source_fx_tap(sample_x + cd_dx * cd_shift,
+                                sample_y + cd_dy * cd_shift, c);
+    Expr rb_t1 = source_fx_tap(sample_x - rb_dx * 0.5f, sample_y - rb_dy * 0.5f, c);
+    Expr rb_t2 = source_fx_tap(sample_x - rb_dx, sample_y - rb_dy, c);
+    Expr rb_val = (base_val + rb_t1 + rb_t2) * (1.0f / 3.0f);
+
+    Expr bokeh_t0 = source_fx_tap(sample_x + bokeh_rad, sample_y, c);
+    Expr bokeh_t1 = source_fx_tap(sample_x - bokeh_rad, sample_y, c);
+    Expr bokeh_t2 = source_fx_tap(sample_x, sample_y + bokeh_rad, c);
+    Expr bokeh_t3 = source_fx_tap(sample_x, sample_y - bokeh_rad, c);
+    Expr pb_val = select(bokeh_rad > 0.25f,
+                         (base_val + bokeh_t0 + bokeh_t1 + bokeh_t2 + bokeh_t3) * 0.2f,
+                         base_val);
+
+    Expr w_pb = select(pb_k > 0.001f, 1.0f, 0.0f);
+    Expr w_cd = select(cd_k > 0.001f, 1.0f, 0.0f);
+    Expr w_rb = select(rb_k > 0.001f, 1.0f, 0.0f);
+    Expr w_sum = w_pb + w_cd + w_rb;
+    Expr fx_blend = (w_pb * pb_val + w_cd * cd_val + w_rb * rb_val) / max(w_sum, 1.0f);
+    Expr final_src = select(c < 3 && w_sum > 0.5f, fx_blend, base_val);
 
     // Every stage below is explicitly scheduled inside the output tile. These
     // are lowering boundaries, not extra GPU kernels.
     Func source_sampled{"u6_source_sampled"};
-    source_sampled(x, y, c) = source_sample(c);
+    source_sampled(x, y, c) = final_src;
     Func inpaint_patch{"u6_inpaint_patch"};
     inpaint_patch(x, y, c) = composition::sample_inpaint_patch(
         bounded_inpaint_atlas, bounded_inpaint_lookup, inpaint_metadata,
@@ -377,14 +495,21 @@ public:
       warp.dim(0).set_stride(2);
       local_controls.dim(2).set_bounds(0, 13).set_stride(1);
       local_controls.dim(0).set_stride(13);
+      local_masks.dim(2).set_bounds(0, kLocalToneChannels).set_stride(1);
+      local_masks.dim(0).set_stride(kLocalToneChannels);
       params.dim(0).set_bounds(0, kRenderParameterFloats);
       // Inline controls and coverage: preparation must replace, not extend,
       // the full-canvas render scratch lifetime.
       if (get_target().has_gpu_feature()) {
         Var bx{"prepare_bx"}, by{"prepare_by"}, tx{"prepare_tx"}, ty{"prepare_ty"};
         frame.bound(c, 0, 3).unroll(c).gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        warp_grid.compute_root().gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        stretched_y.compute_at(warp_grid, tx);
+        base_y_fn.compute_at(stretched_y, x);
         sampled.compute_root().bound(c, 0, 4).unroll(c)
             .gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        source_fx_geom.compute_at(sampled, tx);
+        source_sampled.compute_at(sampled, tx).bound(c, 0, 4);
         inpaint_patch.compute_at(sampled, tx).bound(c, 0, 4).unroll(c);
         retouch_coverage.compute_at(sampled, tx);
         recovered_luma.compute_root().gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
@@ -396,7 +521,12 @@ public:
         }
       } else {
         frame.bound(c, 0, 3).unroll(c).vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
+        warp_grid.compute_root().vectorize(x, 8).parallel(y);
+        stretched_y.compute_at(warp_grid, x);
+        base_y_fn.compute_at(stretched_y, x);
         sampled.compute_root().bound(c, 0, 4).vectorize(x, 8).unroll(c).parallel(y);
+        source_fx_geom.compute_at(sampled, x);
+        source_sampled.compute_at(sampled, x).bound(c, 0, 4);
         inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
         retouch_coverage.compute_at(sampled, x);
         recovered_luma.compute_root().vectorize(x, 8).parallel(y);
@@ -744,11 +874,27 @@ public:
             display_rgb, x, y, eye_white, strength(kEyeRed), tile_origin_x,
             tile_origin_y, canvas_width, canvas_height, enable_portraiture,
             device_supports_fp64);
-    Func beauty_display_tuple{"u14_beauty_display_tuple"};
-    beauty_display_tuple(x, y) = Tuple(
+    Func eye_red_tuple{"u14_eye_red_tuple"};
+    eye_red_tuple(x, y) = Tuple(
         clamp(finite_or_zero(eye_red_vals[0]), 0.0f, 1.0f),
         clamp(finite_or_zero(eye_red_vals[1]), 0.0f, 1.0f),
         clamp(finite_or_zero(eye_red_vals[2]), 0.0f, 1.0f));
+    Expr silkworm_deg = strength(kSilkworm);
+    Expr sw_mask = clamp(pouch_coverage, 0.0f, 1.0f);
+    silkworm::RGBA er_rgba{
+        eye_red_tuple(x, y)[0],
+        eye_red_tuple(x, y)[1],
+        eye_red_tuple(x, y)[2],
+        Expr(1.0f)};
+    silkworm::Uniforms sw_u{
+        silkworm_deg * 0.75f, Expr(1.14f), {Expr(1.29f), Expr(1.29f), Expr(1.29f)}};
+    silkworm::RGBA sw_out = silkworm::enhance(er_rgba, sw_mask, sw_mask, sw_u);
+    Expr sw_active = silkworm_deg > 0.001f && sw_mask > 0.0f;
+    Func beauty_display_tuple{"u14_beauty_display_tuple"};
+    beauty_display_tuple(x, y) = Tuple(
+        clamp(finite_or_zero(select(sw_active, sw_out[0], er_rgba[0])), 0.0f, 1.0f),
+        clamp(finite_or_zero(select(sw_active, sw_out[1], er_rgba[1])), 0.0f, 1.0f),
+        clamp(finite_or_zero(select(sw_active, sw_out[2], er_rgba[2])), 0.0f, 1.0f));
 
     Expr custom_mask_x = (full_x + 0.5f) * cast<float>(custom_masks.dim(0).extent()) /
                              cast<float>(source_full_width) - 0.5f;
@@ -931,8 +1077,19 @@ public:
     Func curved{"u5_curved"};
     curved(x,y,c)=select(p(kApplyCurve)>0.5f,
         clamp(curve_sample(curve_sample(curve_input,0),c+1),0.0f,1.0f),color_encoded(x,y,c));
+    // Fade.frag polynomial film fade + GlowOverlay.frag soft highlight glow; 0 = exact identity.
+    Expr curved_c = curved(x, y, c);
+    Expr fade_k = clamp(p(kFade) / 100.0f, 0.0f, 1.0f);
+    Expr fade_curve = ((-0.87f * curved_c + 1.515f) * curved_c) * curved_c + 0.24f;
+    Func faded_rgb{"u5_faded_rgb"};
+    faded_rgb(x, y, c) = select(fade_k > 0.001f, lerp(curved_c, fade_curve, fade_k), curved_c);
+    Expr faded_c = faded_rgb(x, y, c);
+    Expr glow_k = clamp(p(kSoftGlow) / 100.0f, 0.0f, 1.0f);
+    Expr glow_env = smooth_unit((clamp(linear_to_srgb(guide_sample(0, 0, 1)), 0.0f, 1.0f) - 0.30f) / 0.55f);
+    Expr glow_val = clamp(faded_c * glow_env * glow_k * 0.85f, 0.0f, 1.0f);
+    Expr glowed_c = select(glow_k > 0.001f, clamp(faded_c + glow_val - faded_c * glow_val, 0.0f, 1.0f), faded_c);
     Func final_rgb{"u5_final_rgb"};
-    final_rgb(x,y,c)=curved(x,y,c);
+    final_rgb(x,y,c)=glowed_c;
 
     Expr final_luma = final_rgb(x, y, 0) * 0.2126f +
                       final_rgb(x, y, 1) * 0.7152f +
@@ -1038,18 +1195,32 @@ public:
         }
       }
       if (enable_portraiture) {
+        warp_grid.compute_root()
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
+        stretched_y.compute_at(warp_grid, pixcake_tx);
+        base_y_fn.compute_at(stretched_y, x);
         sampled.compute_root()
             .bound(c, 0, 4)
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
+        source_fx_geom.compute_at(sampled, pixcake_tx);
+        source_sampled.compute_at(sampled, pixcake_tx).bound(c, 0, 4);
         inpaint_patch.compute_at(sampled, pixcake_tx).bound(c, 0, 4);
         retouch_coverage.compute_at(sampled, pixcake_tx);
       } else {
+        warp_grid.compute_root()
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
+        stretched_y.compute_at(warp_grid, pixcake_tx);
+        base_y_fn.compute_at(stretched_y, x);
         sampled.compute_at(frame, xo)
             .store_in(MemoryType::GPUShared)
             .bound(c, 0, 4)
             .unroll(c)
             .gpu_threads(x, y);
+        source_fx_geom.compute_at(sampled, x);
+        source_sampled.compute_at(sampled, x).bound(c, 0, 4);
         inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
         retouch_coverage.compute_at(sampled, x);
       }
@@ -1111,6 +1282,7 @@ public:
         teeth_whitened.compute_at(beauty_display_tuple, pixcake_tx).bound(c, 0, 3);
         teeth_color.compute_at(beauty_display_tuple, pixcake_tx).bound(c, 0, 3);
         eye_bright_tuple.compute_at(beauty_display_tuple, pixcake_tx);
+        eye_red_tuple.compute_at(beauty_display_tuple, pixcake_tx);
       } else {
         repair_coverage.compute_at(frame, xi);
         white_balanced.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -1141,6 +1313,7 @@ public:
         teeth_whitened.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         teeth_color.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         eye_bright_tuple.compute_at(frame, xi);
+        eye_red_tuple.compute_at(frame, xi);
         beauty_display_tuple.compute_at(frame, xi);
       }
       local_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -1149,6 +1322,7 @@ public:
       point_lch.compute_at(frame,xi);
       color_encoded.compute_at(frame,xi).bound(c,0,3).unroll(c);
       adjusted_lab.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      faded_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       final_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       finish_controls.compute_at(frame, xi).bound(c, 0, 2).unroll(c);
       composed_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -1163,7 +1337,12 @@ public:
           hdr_linear.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         }
       }
+      warp_grid.compute_root().vectorize(x, 8).parallel(y);
+      stretched_y.compute_at(warp_grid, x);
+      base_y_fn.compute_at(stretched_y, x);
       sampled.compute_root().bound(c, 0, 4).vectorize(x, 8).unroll(c).parallel(y);
+      source_fx_geom.compute_at(sampled, x);
+      source_sampled.compute_at(sampled, x).bound(c, 0, 4);
       inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
       retouch_coverage.compute_at(sampled, x);
       for (Func &stage : pixcake.stages) {
@@ -1217,6 +1396,7 @@ public:
         teeth_whitened.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         teeth_color.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         eye_bright_tuple.compute_at(beauty_display_tuple, y).vectorize(x, 8);
+        eye_red_tuple.compute_at(beauty_display_tuple, y).vectorize(x, 8);
       } else {
         repair_coverage.compute_at(frame, y).vectorize(x, 8);
         white_balanced.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
@@ -1247,6 +1427,7 @@ public:
         teeth_whitened.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         teeth_color.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         eye_bright_tuple.compute_at(frame, y).vectorize(x, 8);
+        eye_red_tuple.compute_at(frame, y).vectorize(x, 8);
         beauty_display_tuple.compute_at(frame, y).vectorize(x, 8);
       }
       local_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
@@ -1255,6 +1436,7 @@ public:
       point_lch.compute_at(frame, y).vectorize(x, 8);
       color_encoded.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       adjusted_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      faded_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       final_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       finish_controls.compute_at(frame, y).bound(c, 0, 2).vectorize(x, 8).unroll(c);
       composed_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);

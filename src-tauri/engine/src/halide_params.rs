@@ -6,7 +6,7 @@ use pm_render_contract::{
 
 pub use pm_render_contract::render_parameter_index as indices;
 
-pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 17;
+pub const HALIDE_PARAMETER_SCHEMA_REVISION: u64 = 18;
 
 // 1605..1609 already belong to body skin / eyes / teeth; preserve their owner.
 pub const BW_ENABLED: usize = 1610;
@@ -346,6 +346,14 @@ impl HalideParameterSnapshot {
             (index::TEETH_DESATURATION, params.teeth_desaturation),
             (index::EYE_BRIGHT, params.eye_bright),
             (index::EYE_RED, params.eye_red),
+            (index::SILKWORM, params.silkworm),
+            (index::BODY_SLIM, params.body_slim),
+            (index::LONG_LEGS, params.long_legs),
+            (index::FADE, params.fade),
+            (index::SOFT_GLOW, params.soft_glow),
+            (index::PORTRAIT_BLUR, params.portrait_blur),
+            (index::COLOR_DISPERSION, params.color_dispersion),
+            (index::RADIAL_BLUR, params.radial_blur),
         ] {
             block.set(slot, value);
         }
@@ -454,9 +462,12 @@ fn pack_local_record(block: &mut RenderParameterBlock, record: usize, slot: usiz
 }
 
 pub(crate) fn validate_finite_params(params: &AdjustParams) -> Result<()> {
-    anyhow::ensure!([params.skin_temperature, params.skin_tint]
+    anyhow::ensure!([params.skin_temperature, params.skin_tint, params.body_slim, params.long_legs]
         .iter().all(|value| value.is_finite() && (-100.0..=100.0).contains(value)),
-        "skin temperature and tint must be finite within -100..100");
+        "signed skin and body reshape controls must be finite within -100..100");
+    anyhow::ensure!([params.silkworm, params.fade, params.soft_glow, params.portrait_blur, params.color_dispersion, params.radial_blur]
+        .iter().all(|value| value.is_finite() && (0.0..=100.0).contains(value)),
+        "silkworm and optical/film effect controls must be finite within 0..100");
     anyhow::ensure!([params.teeth_brightness, params.teeth_desaturation]
         .iter().all(|value| (0.0..=100.0).contains(value)), "invalid teeth color settings");
     anyhow::ensure!((0.0..=5.0).contains(&params.hdr_max_ev) && [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,

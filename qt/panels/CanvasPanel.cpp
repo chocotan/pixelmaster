@@ -58,6 +58,10 @@ void storeLocalSlot(
 CanvasPanel::CanvasPanel(QWidget *parent) : QWidget(parent) {
     for (size_t i = 0; i < kPortraitControls.size(); ++i)
         portraitAdjustments_[i] = float(kPortraitControls[i].default_value);
+    for (size_t i = 0; i < kExtendedAdjustmentControls.size(); ++i) {
+        const auto &spec = kExtendedAdjustmentControls[i];
+        extendedAdjustments_[i] = float(spec.default_value) / spec.scale;
+    }
     setObjectName(QStringLiteral("stage"));
     image_ = new CanvasView(this);
     image_->setZoomCallback([this](qreal) {
@@ -550,14 +554,22 @@ void CanvasPanel::setGeometryAnchors(unsigned faces, const QVector<float> &value
 }
 
 void CanvasPanel::setAdjustment(int field, int value) {
-    if (field < 0 || field >= 14) {
+    if (field < 0 || field >= kTotalAdjustmentFields) {
         return;
     }
     // Kelvin maps the -100..100 slider onto 2500..9500 K with 0 = as-shot.
     if (field == FieldKelvin) {
         adjustments_[field] = value == 0 ? 0.0f : 2500.0f + (value + 100.0f) * 35.0f;
-    } else {
+    } else if (field < kBaseAdjustmentCount) {
         adjustments_[field] = static_cast<float>(value);
+    } else {
+        const size_t extIdx = size_t(field - kBaseAdjustmentCount);
+        const auto &spec = kExtendedAdjustmentControls[extIdx];
+        const float scaled = float(qBound(spec.minimum, value, spec.maximum)) / spec.scale;
+        extendedAdjustments_[extIdx] = scaled;
+        if (field == 27) detail_[0] = scaled;
+        else if (field == 28) detail_[1] = scaled;
+        else if (field == 29) detail_[2] = scaled;
     }
     curveHistogramDirty_ = true;
     topHistogramDirty_ = true;
@@ -582,6 +594,10 @@ void CanvasPanel::setAdjustments(const PmAdjustments &adjustments) {
     detail_[0] = adjustments.sharpen;
     detail_[1] = adjustments.sharpen_radius > 0.0f ? adjustments.sharpen_radius : 1.0f;
     detail_[2] = adjustments.sharpen_detail;
+    for (size_t i = 0; i < kExtendedAdjustmentControls.size(); ++i) {
+        extendedAdjustments_[i] =
+            readExtendedAdjustment(adjustments, kExtendedAdjustmentControls[i]);
+    }
     for (int sector = 0; sector < 8; ++sector)
         for (int component = 0; component < 3; ++component)
             hsl_[sector][component] = adjustments.hsl[sector * 3 + component];
@@ -687,8 +703,7 @@ void CanvasPanel::setHslAdjustment(int sector, int component, int value) {
 }
 
 PmAdjustments CanvasPanel::currentAdjustments() const {
-    PmAdjustments adj = {};
-    adj.apply_curve = 1.0f;
+    PmAdjustments adj = pm_adjustments_default();
     adj.exposure = adjustments_[FieldExposure] / 100.0f * 5.0f;
     adj.contrast = adjustments_[FieldContrast];
     adj.highlights = adjustments_[FieldHighlights];
@@ -706,6 +721,10 @@ PmAdjustments CanvasPanel::currentAdjustments() const {
     adj.sharpen = detail_[0];
     adj.sharpen_radius = detail_[1];
     adj.sharpen_detail = detail_[2];
+    for (size_t i = 0; i < kExtendedAdjustmentControls.size(); ++i) {
+        writeExtendedAdjustment(adj, kExtendedAdjustmentControls[i],
+                                extendedAdjustments_[i]);
+    }
     for (int sector = 0; sector < 8; ++sector) {
         for (int component = 0; component < 3; ++component) {
             adj.hsl[sector * 3 + component] = hsl_[sector][component];

@@ -115,6 +115,49 @@ pub struct PmAdjustments {
     pub teeth_desaturation: f32,
     pub skin_temperature: f32,
     pub skin_tint: f32,
+    /// Non-zero (1) when initialized via `pm_adjustments_default()`, authorizing overlay of extended fields.
+    pub extended_flags: u32,
+    pub sharpen_masking: f32,
+    pub noise_reduction: f32,
+    pub noise_reduction_detail: f32,
+    pub noise_reduction_contrast: f32,
+    pub color_noise: f32,
+    pub color_noise_detail: f32,
+    pub color_noise_smoothness: f32,
+    pub ai_denoise_amount: f32,
+    pub vignette: f32,
+    pub vignette_mid: f32,
+    pub vignette_style: f32,
+    pub vignette_feather: f32,
+    pub vignette_roundness: f32,
+    pub vignette_highlights: f32,
+    pub grain_amount: f32,
+    pub grain_size: f32,
+    pub grain_roughness: f32,
+    pub calib_rh: f32,
+    pub calib_rs: f32,
+    pub calib_gh: f32,
+    pub calib_gs: f32,
+    pub calib_bh: f32,
+    pub calib_bs: f32,
+    pub bw_enabled: f32,
+    pub bw_mix: [f32; 8],
+    pub color_grading: [f32; 12],
+    pub grading_blending: f32,
+    pub grading_balance: f32,
+    pub parametric_regions: [f32; 4],
+    pub distortion: f32,
+    pub chromatic_aberration: f32,
+    pub keystone_v: f32,
+    pub keystone_h: f32,
+    pub silkworm: f32,
+    pub body_slim: f32,
+    pub long_legs: f32,
+    pub fade: f32,
+    pub soft_glow: f32,
+    pub portrait_blur: f32,
+    pub color_dispersion: f32,
+    pub radial_blur: f32,
 }
 
 // Compile-time ABI layout guard: any field added/resized on PmAdjustments must
@@ -130,9 +173,33 @@ const _: () = {
     assert!(std::mem::offset_of!(PmAdjustments, teeth_desaturation) == 16284);
     assert!(std::mem::offset_of!(PmAdjustments, skin_temperature) == 16288);
     assert!(std::mem::offset_of!(PmAdjustments, skin_tint) == 16292);
+    assert!(std::mem::offset_of!(PmAdjustments, extended_flags) == 16296);
+    assert!(std::mem::offset_of!(PmAdjustments, radial_blur) == 16544);
     assert!(std::mem::size_of::<PmFrame>() == crate::PM_FRAME_SIZE);
     assert!(std::mem::size_of::<PmBytes>() == crate::PM_BYTES_SIZE);
 };
+
+#[no_mangle]
+pub extern "C" fn pm_adjustments_default() -> PmAdjustments {
+    let mut adj: PmAdjustments = unsafe { std::mem::zeroed() };
+    let d = AdjustParams::default();
+    adj.extended_flags = 1;
+    adj.apply_curve = d.apply_curve;
+    adj.sharpen_radius = d.sharpen_radius;
+    adj.sharpen_detail = d.sharpen_detail;
+    adj.keep_texture = d.keep_texture;
+    adj.teeth_brightness = d.teeth_brightness;
+    adj.teeth_desaturation = d.teeth_desaturation;
+    adj.noise_reduction_detail = d.noise_reduction_detail;
+    adj.color_noise_detail = d.color_noise_detail;
+    adj.color_noise_smoothness = d.color_noise_smoothness;
+    adj.vignette_mid = d.vignette_mid;
+    adj.vignette_feather = d.vignette_feather;
+    adj.grain_size = d.grain_size;
+    adj.grain_roughness = d.grain_roughness;
+    adj.grading_blending = d.grading_blending;
+    adj
+}
 
 struct EngineBox {
     engine: ProductHalideEngine,
@@ -245,6 +312,53 @@ unsafe fn params_from_adjustments(adjustments: *const PmAdjustments, mut params:
     params.teeth_desaturation = adj.teeth_desaturation;
     params.skin_temperature = adj.skin_temperature;
     params.skin_tint = adj.skin_tint;
+    if (adj.extended_flags & 1) != 0 {
+        params.sharpen_masking = adj.sharpen_masking;
+        params.noise_reduction = adj.noise_reduction;
+        params.noise_reduction_detail = adj.noise_reduction_detail;
+        params.noise_reduction_contrast = adj.noise_reduction_contrast;
+        params.color_noise = adj.color_noise;
+        params.color_noise_detail = adj.color_noise_detail;
+        params.color_noise_smoothness = adj.color_noise_smoothness;
+        params.ai_denoise_amount = adj.ai_denoise_amount;
+        params.vignette = adj.vignette;
+        params.vignette_mid = adj.vignette_mid;
+        params.vignette_style = adj.vignette_style;
+        params.vignette_feather = adj.vignette_feather;
+        params.vignette_roundness = adj.vignette_roundness;
+        params.vignette_highlights = adj.vignette_highlights;
+        params.grain_amount = adj.grain_amount;
+        params.grain_size = adj.grain_size;
+        params.grain_roughness = adj.grain_roughness;
+        params.calib_rh = adj.calib_rh;
+        params.calib_rs = adj.calib_rs;
+        params.calib_gh = adj.calib_gh;
+        params.calib_gs = adj.calib_gs;
+        params.calib_bh = adj.calib_bh;
+        params.calib_bs = adj.calib_bs;
+        params.bw_enabled = adj.bw_enabled;
+        params.bw_mix = adj.bw_mix;
+        for w in 0..4 {
+            for c in 0..3 {
+                params.color_grading[w][c] = adj.color_grading[w * 3 + c];
+            }
+        }
+        params.grading_blending = adj.grading_blending;
+        params.grading_balance = adj.grading_balance;
+        params.parametric_regions = adj.parametric_regions;
+        params.distortion = adj.distortion;
+        params.chromatic_aberration = adj.chromatic_aberration;
+        params.keystone_v = adj.keystone_v;
+        params.keystone_h = adj.keystone_h;
+        params.silkworm = adj.silkworm;
+        params.body_slim = adj.body_slim;
+        params.long_legs = adj.long_legs;
+        params.fade = adj.fade;
+        params.soft_glow = adj.soft_glow;
+        params.portrait_blur = adj.portrait_blur;
+        params.color_dispersion = adj.color_dispersion;
+        params.radial_blur = adj.radial_blur;
+    }
     params
 }
 

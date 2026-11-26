@@ -91,6 +91,7 @@ private:
     QJsonObject activePhotoParams() const;
     void setActivePhotoParam(const QString &key, double value);
     void setActivePhotoObjectParam(const QString &key, const QJsonObject &value);
+    void setActivePhotoArrayParam(const QString &key, const QJsonArray &value);
     void setActivePhotoHsl(int sector, int component, double value);
     void setActivePhotoCurve(int channel, const QJsonArray &points);
     void persistAdjustment(int field, int value);

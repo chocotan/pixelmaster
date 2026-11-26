@@ -70,6 +70,7 @@ pub struct LiquifyParams {
     pub nose_size: f32,
     pub mouth_size: f32,
     pub mouth_width: f32,
+    pub body_slim: f32,
 }
 
 impl LiquifyParams {
@@ -85,6 +86,7 @@ impl LiquifyParams {
             self.nose_size,
             self.mouth_size,
             self.mouth_width,
+            self.body_slim,
         ]
         .iter()
         .any(|v| v.abs() > 0.01)
@@ -673,26 +675,17 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
     ops
 }
 
-/// Build the 64-row Halide geometry sidecar block (`[f32; 4] x 64`) for one face
-/// using PixCake `EyeRefine_Liquid` + `Local_Warp` kernels and protection zones.
-pub fn build_geometry_table(
-    face: &Face,
-    p: &LiquifyParams,
+fn encode_pixcake_ops_table(
+    ops: &[WarpOp],
+    ex: [f32; 2],
+    zones: [[f32; 4]; 3],
     source_width: u32,
     source_height: u32,
 ) -> [[f32; 4]; 64] {
     let mut table = [[0.0f32; 4]; 64];
-    if !p.any_active() || source_width == 0 || source_height == 0 {
+    if ops.is_empty() || source_width == 0 || source_height == 0 {
         return table;
     }
-    let Some(frame) = FaceFrame::from_face(face) else {
-        return table;
-    };
-    let ops = collect_pixcake_ops(face, &frame, p);
-    if ops.is_empty() {
-        return table;
-    }
-
     let sw = source_width as f32;
     let sh = source_height as f32;
     let min_ext = sw.min(sh).max(1.0);
@@ -700,13 +693,10 @@ pub fn build_geometry_table(
     table[0] = [
         PIXCAKE_MODE_SENTINEL,
         ops.len().min(PIXCAKE_MAX_OPS) as f32,
-        frame.ex[0],
-        frame.ex[1],
+        ex[0],
+        ex[1],
     ];
-    for (slot, zone) in [frame.prot_eyes, frame.prot_nose, frame.prot_mouth]
-        .into_iter()
-        .enumerate()
-    {
+    for (slot, zone) in zones.into_iter().enumerate() {
         table[1 + slot] = [
             zone[0] / sw,
             zone[1] / sh,
@@ -740,6 +730,119 @@ pub fn build_geometry_table(
         }
     }
     table
+}
+
+/// Build the 64-row Halide geometry sidecar block (`[f32; 4] x 64`) for one face
+/// using PixCake `EyeRefine_Liquid` + `Local_Warp` kernels and protection zones.
+pub fn build_geometry_table(
+    face: &Face,
+    p: &LiquifyParams,
+    source_width: u32,
+    source_height: u32,
+) -> [[f32; 4]; 64] {
+    if !p.any_active() || source_width == 0 || source_height == 0 {
+        return [[0.0f32; 4]; 64];
+    }
+    let Some(frame) = FaceFrame::from_face(face) else {
+        return [[0.0f32; 4]; 64];
+    };
+    let ops = collect_pixcake_ops(face, &frame, p);
+    encode_pixcake_ops_table(
+        &ops,
+        frame.ex,
+        [frame.prot_eyes, frame.prot_nose, frame.prot_mouth],
+        source_width,
+        source_height,
+    )
+}
+
+/// Build a 64-row Halide body-contour warp block from `PoseInstance` COCO-17
+/// keypoints (`Sapiens2` / `YOLOv8` open pose producer) driving smooth
+/// `PIXCAKE_OP_PUSH` waist/hip/thigh sculpting (`-100..100`).
+pub fn build_body_geometry_table(
+    pose: &crate::pose::PoseInstance,
+    body_slim: f32,
+    source_width: u32,
+    source_height: u32,
+) -> [[f32; 4]; 64] {
+    let strength = (body_slim / 100.0).clamp(-1.0, 1.0) * pose.reliability.clamp(0.0, 1.0);
+    if strength.abs() <= 1e-4 || source_width == 0 || source_height == 0 {
+        return [[0.0f32; 4]; 64];
+    }
+    let kp = &pose.keypoints;
+    // COCO-17 indices: 5=LShoulder, 6=RShoulder, 11=LHip, 12=RHip, 13=LKnee, 14=RKnee.
+    let valid_kp = |idx: usize| -> Option<[f32; 2]> {
+        let k = kp[idx];
+        (k[2] > 0.20 && k[0].is_finite() && k[1].is_finite()).then_some([k[0], k[1]])
+    };
+    let (Some(ls), Some(rs), Some(lh), Some(rh)) =
+        (valid_kp(5), valid_kp(6), valid_kp(11), valid_kp(12))
+    else {
+        return [[0.0f32; 4]; 64];
+    };
+    let mid_sh = mul(add2(ls, rs), 0.5);
+    let mid_hip = mul(add2(lh, rh), 0.5);
+    let spine = sub(mid_hip, mid_sh);
+    let torso_h = len(spine);
+    let sh_w = len(sub(rs, ls));
+    let hip_w = len(sub(rh, lh));
+    if !torso_h.is_finite() || torso_h < 8.0 || !sh_w.is_finite() || !hip_w.is_finite() {
+        return [[0.0f32; 4]; 64];
+    }
+    // Orthonormal frame aligned with torso axis.
+    let down = [spine[0] / torso_h, spine[1] / torso_h];
+    let right = [-down[1], down[0]];
+    let body_w = sh_w.max(hip_w).max(torso_h * 0.35);
+
+    let mut ops = Vec::with_capacity(6);
+    let push_pair = |ops: &mut Vec<WarpOp>, center_mid: [f32; 2], half_span: f32, ry: f32, push_frac: f32| {
+        let rx = (half_span * 1.15).max(8.0);
+        let ry = ry.max(8.0);
+        for side in [-1.0f32, 1.0f32] {
+            let edge_pt = add2(center_mid, mul(right, side * half_span));
+            // Inward contour move when body_slim > 0; negative widens smoothly.
+            let delta = mul(right, -side * push_frac * body_w * strength);
+            ops.push(WarpOp {
+                kind: PIXCAKE_OP_PUSH,
+                center: edge_pt,
+                rx,
+                ry,
+                dx_or_strength: delta[0],
+                dy: delta[1],
+                protect_mask: PROTECT_NONE,
+            });
+        }
+    };
+
+    // Waist band (62% from mid-shoulder to mid-hip).
+    let waist_mid = add2(mid_sh, mul(spine, 0.62));
+    let waist_half = 0.5 * (sh_w * 0.42 + hip_w * 0.58);
+    push_pair(&mut ops, waist_mid, waist_half * 1.05, torso_h * 0.34, 0.085);
+
+    // Hip band.
+    push_pair(&mut ops, mid_hip, hip_w * 0.62, torso_h * 0.30, 0.070);
+
+    // Optional upper thigh narrowing when knees are detected.
+    if let (Some(lk), Some(rk)) = (valid_kp(13), valid_kp(14)) {
+        let thigh_l = mul(add2(lh, lk), 0.5);
+        let thigh_r = mul(add2(rh, rk), 0.5);
+        let thigh_mid = mul(add2(thigh_l, thigh_r), 0.5);
+        let thigh_half = (0.5 * len(sub(thigh_r, thigh_l))).max(hip_w * 0.36);
+        let thigh_len = len(sub(thigh_mid, mid_hip)).max(torso_h * 0.35);
+        push_pair(&mut ops, thigh_mid, thigh_half * 1.08, thigh_len * 0.55, 0.055);
+    }
+
+    // Protect head/face center (COCO nose = 0) from unintended torso pulls.
+    let head_zone = valid_kp(0)
+        .map(|nose| [nose[0], nose[1], body_w * 0.40, body_w * 0.45])
+        .unwrap_or([0.0; 4]);
+    encode_pixcake_ops_table(
+        &ops,
+        right,
+        [head_zone, [0.0; 4], [0.0; 4]],
+        source_width,
+        source_height,
+    )
 }
 
 /// Evaluate PixCake's analytical forward landmark displacement `(origin, target)` pairs
@@ -962,6 +1065,7 @@ mod tests {
             nose_size: -45.0,
             mouth_size: 30.0,
             mouth_width: -20.0,
+            body_slim: 0.0,
         };
         let table = build_geometry_table(&face, &all_active, 1000, 1200);
         assert_eq!(table[0][0], PIXCAKE_MODE_SENTINEL);
@@ -1060,5 +1164,31 @@ mod tests {
         assert!(l_alar[0] > 1.0 && r_alar[0] < -1.0, "nose alars contract inward");
         let lip = find_shift(face.landmarks[63]);
         assert!(lip[0].hypot(lip[1]) < 0.5, "upper lip stays protected during nose shrink");
+    }
+
+    #[test]
+    fn body_slim_builds_finite_waist_and_hip_push_ops_from_pose() {
+        let mut keypoints = [[0.0f32; 3]; 17];
+        keypoints[0] = [500.0, 200.0, 0.95];
+        keypoints[5] = [420.0, 320.0, 0.95];
+        keypoints[6] = [580.0, 320.0, 0.95];
+        keypoints[11] = [440.0, 540.0, 0.95];
+        keypoints[12] = [560.0, 540.0, 0.95];
+        keypoints[13] = [445.0, 760.0, 0.90];
+        keypoints[14] = [555.0, 760.0, 0.90];
+        let pose = crate::pose::PoseInstance {
+            person_id: 0,
+            instance_id: None,
+            bbox: [360.0, 150.0, 640.0, 920.0],
+            score: 0.95,
+            keypoints,
+            face_index: Some(0),
+            reliability: 1.0,
+        };
+        assert_eq!(build_body_geometry_table(&pose, 0.0, 1000, 1000)[0][0], 0.0);
+        let active = build_body_geometry_table(&pose, 75.0, 1000, 1000);
+        assert_eq!(active[0][0], PIXCAKE_MODE_SENTINEL);
+        assert_eq!(active[0][1] as usize, 6);
+        assert!(active.iter().flatten().all(|v| v.is_finite()));
     }
 }

@@ -105,7 +105,7 @@ PortraitPanel::PortraitPanel(QWidget *parent) : QWidget(parent) {
     tabs_->setUsesScrollButtons(true);
     tabs_->setElideMode(Qt::ElideNone);
     const QStringList names = {tr("祛除瑕疵"), tr("皮肤调整"),
-                               tr("眼部牙齿"), tr("面部重塑")};
+                               tr("眼部牙齿"), tr("面部与身形")};
     for (const auto &name : names) tabs_->addTab(name);
     layout->addWidget(tabs_);
     sections_ = new QStackedWidget(this);
@@ -134,12 +134,13 @@ PortraitPanel::PortraitPanel(QWidget *parent) : QWidget(parent) {
         }
         for (size_t index : displayOrder) {
             const auto &control = kPortraitControls[index];
-            if (index == 0 || index == 6 || index == 27 || index == 25 || index == 20) {
+            if (index == 0 || index == 6 || index == 27 || index == 25 || index == 15 || index == 31) {
                 const QString subTitle =
                     index == 0  ? tr("高低频中性灰与磨皮")
                   : index == 6  ? tr("肤色与光影统一")
                   : index == 27 ? tr("肤色冷暖与色调")
                   : index == 25 ? tr("美牙子项权重")
+                  : index == 31 ? tr("全身美体塑形")
                                 : tr("五官精细比例");
                 auto *sub = new QLabel(subTitle, page);
                 sub->setObjectName(QStringLiteral("subSectionCaption"));
@@ -268,7 +269,7 @@ void PortraitPanel::applyRecipe(int recipeIndex) {
 
 void PortraitPanel::refreshGroupModifiedIndicators() {
     static const std::array<QString, 4> kBaseNames = {
-        tr("祛除瑕疵"), tr("皮肤调整"), tr("眼部牙齿"), tr("面部重塑")};
+        tr("祛除瑕疵"), tr("皮肤调整"), tr("眼部牙齿"), tr("面部与身形")};
     std::array<int, 4> counts = {0, 0, 0, 0};
     int totalModified = 0;
     for (size_t i = 0; i < kPortraitControls.size(); ++i) {

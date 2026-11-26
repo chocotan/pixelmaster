@@ -18,7 +18,8 @@ fn edit_key(key: &str) -> bool {
         "sharpen"|"noiseReduction"|"sharpenRadius"|"sharpenDetail"|"colorNoise"|"grainAmount"|"grainSize"|
         "vignette"|"vignetteMid"|"distortion"|"chromaticAberration"|"applyCurve"|"hsl"|"bwEnabled"|"bwMix"|
         "colorGrading"|"gradingBlending"|"gradingBalance"|"profileId"|"profileAmount"|"pointCount"|"pointColors"|
-        "vignetteStyle"|"vignetteFeather"|"vignetteRoundness"|"vignetteHighlights"|"grainRoughness")
+        "vignetteStyle"|"vignetteFeather"|"vignetteRoundness"|"vignetteHighlights"|"grainRoughness"|
+        "fade"|"softGlow"|"portraitBlur"|"colorDispersion"|"radialBlur")
         || key.starts_with("parametric") || key.starts_with("hdr") || key.starts_with("sdr")
         || key.starts_with("noiseReduction") || key.starts_with("colorNoise") || key.starts_with("sharpen")
 }
@@ -63,7 +64,8 @@ impl EditPreset {
                     "hdrMaxEv"=>(0.0,5.0),
                     "noiseReduction"|"noiseReductionDetail"|"noiseReductionContrast"|"colorNoise"|"colorNoiseDetail"|
                     "colorNoiseSmoothness"|"sharpenDetail"|"sharpenMasking"|"grainAmount"|"vignetteMid"|
-                    "vignetteFeather"|"vignetteRoundness"|"vignetteHighlights"|"grainRoughness"|"gradingBlending"=>(0.0,100.0),
+                    "vignetteFeather"|"vignetteRoundness"|"vignetteHighlights"|"grainRoughness"|"gradingBlending"|
+                    "fade"|"softGlow"|"portraitBlur"|"colorDispersion"|"radialBlur"=>(0.0,100.0),
                     _ => (-100.0,100.0),
                 };
                 anyhow::ensure!(number>=low && number<=high,"预设 {key} 超出范围");

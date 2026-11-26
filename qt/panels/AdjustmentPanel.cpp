@@ -146,23 +146,70 @@ AdjustmentPanel::AdjustmentPanel(QWidget *parent) : QWidget(parent) {
         }
     }
 
-    addGroup(tr("RGB 曲线"), [this] {
+    addGroup(tr("色调与参数曲线"), [this] {
         const QVector<QPointF> linear{{0.0, 0.0}, {1.0, 1.0}};
         for (int channel = 0; channel < 4; ++channel) {
             curve_->setPoints(channel, linear);
             emit curveChanged(channel, linear);
         }
+        for (const auto &spec : kExtendedAdjustmentControls) {
+            if (spec.group == 2 && rows_[spec.field].slider != nullptr)
+                rows_[spec.field].slider->setValue(spec.default_value);
+        }
     }, [this] {
-        if (curve_ == nullptr) return false;
-        const QVector<QPointF> linear{{0.0, 0.0}, {1.0, 1.0}};
-        for (int channel = 0; channel < 4; ++channel) {
-            if (curve_->points(channel) != linear) return true;
+        if (curve_ != nullptr) {
+            const QVector<QPointF> linear{{0.0, 0.0}, {1.0, 1.0}};
+            for (int channel = 0; channel < 4; ++channel) {
+                if (curve_->points(channel) != linear) return true;
+            }
+        }
+        for (const auto &spec : kExtendedAdjustmentControls) {
+            if (spec.group == 2 && rows_[spec.field].slider != nullptr &&
+                rows_[spec.field].slider->value() != spec.default_value)
+                return true;
         }
         return false;
     });
     addCurveControls();
+    for (const auto &spec : kExtendedAdjustmentControls) {
+        if (spec.group != 2) continue;
+        Row *created = addRow(tr(spec.label), spec.field);
+        created->slider->setRange(spec.minimum, spec.maximum);
+        created->slider->setDefaultValue(spec.default_value);
+        created->slider->setValue(spec.default_value);
+    }
 
     addHslControls();
+
+    auto addExtendedGroup = [this](int groupId, const QString &title) {
+        addGroup(title, [this, groupId] {
+            for (const auto &spec : kExtendedAdjustmentControls) {
+                if (spec.group == groupId && rows_[spec.field].slider != nullptr)
+                    rows_[spec.field].slider->setValue(spec.default_value);
+            }
+        }, [this, groupId] {
+            for (const auto &spec : kExtendedAdjustmentControls) {
+                if (spec.group == groupId && rows_[spec.field].slider != nullptr &&
+                    rows_[spec.field].slider->value() != spec.default_value)
+                    return true;
+            }
+            return false;
+        });
+        for (const auto &spec : kExtendedAdjustmentControls) {
+            if (spec.group != groupId) continue;
+            Row *created = addRow(tr(spec.label), spec.field);
+            created->slider->setRange(spec.minimum, spec.maximum);
+            created->slider->setDefaultValue(spec.default_value);
+            created->slider->setValue(spec.default_value);
+        }
+    };
+    addExtendedGroup(3, tr("黑白混色"));
+    addExtendedGroup(4, tr("色彩分级"));
+    addExtendedGroup(1, tr("锐化与降噪"));
+    addExtendedGroup(0, tr("效果与胶片"));
+    addExtendedGroup(5, tr("相机校准"));
+    addExtendedGroup(6, tr("镜头与透视校正"));
+
     layout->addStretch();
 
     // Reset buttons appear only while their group has modifications.
@@ -235,6 +282,15 @@ void AdjustmentPanel::setAdjustments(const PmAdjustments &adjustments) {
     for (int field = 0; field < 14; ++field) {
         Row &row = rows_[field];
         const int value = qBound(-100, values[field], 100);
+        const QSignalBlocker blocker(row.slider);
+        row.slider->setValue(value);
+        updateRowValue(row, value);
+    }
+    for (const auto &spec : kExtendedAdjustmentControls) {
+        Row &row = rows_[spec.field];
+        if (row.slider == nullptr) continue;
+        const int raw = qRound(readExtendedAdjustment(adjustments, spec) * spec.scale);
+        const int value = qBound(spec.minimum, raw, spec.maximum);
         const QSignalBlocker blocker(row.slider);
         row.slider->setValue(value);
         updateRowValue(row, value);
@@ -332,7 +388,14 @@ AdjustmentPanel::Row *AdjustmentPanel::addRow(const QString &name, int field) {
 }
 
 void AdjustmentPanel::updateRowValue(Row &row, int value) {
-    const bool mod = (value != 0);
+    int defaultValue = 0;
+    float scale = 1.0f;
+    if (row.field >= kBaseAdjustmentCount && row.field < kTotalAdjustmentFields) {
+        const auto &spec = kExtendedAdjustmentControls[size_t(row.field - kBaseAdjustmentCount)];
+        defaultValue = spec.default_value;
+        scale = spec.scale;
+    }
+    const bool mod = (value != defaultValue);
     if (row.value->property("modified").toBool() != mod) {
         row.value->setProperty("modified", mod);
         row.value->style()->unpolish(row.value);
@@ -354,6 +417,8 @@ void AdjustmentPanel::updateRowValue(Row &row, int value) {
                                            .arg(ev > 0 ? QLatin1Char('+')
                                                        : QLatin1Char('-'))
                                            .arg(std::abs(ev), 0, 'f', 2));
+    } else if (scale > 1.0f) {
+        row.value->setText(QString::number(double(value) / double(scale), 'f', 2));
     } else {
         row.value->setText(value == 0 ? QStringLiteral("0")
                                       : QStringLiteral("%1%2")
@@ -481,9 +546,9 @@ void AdjustmentPanel::addHslControls() {
 }
 
 void AdjustmentPanel::setFieldValue(int field, int value) {
-    if (field < 0 || field >= 14 || rows_[field].slider == nullptr) return;
+    if (field < 0 || field >= kTotalAdjustmentFields || rows_[field].slider == nullptr) return;
     Row &row = rows_[field];
-    const int clamped = qBound(-100, value, 100);
+    const int clamped = qBound(row.slider->minimum(), value, row.slider->maximum());
     const QSignalBlocker blocker(row.slider);
     row.slider->setValue(clamped);
     updateRowValue(row, clamped);

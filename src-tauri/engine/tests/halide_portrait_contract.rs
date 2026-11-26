@@ -33,9 +33,9 @@ fn supported_beauty_controls_pack_into_their_current_parameter_slots() {
     let block = snapshot.render_parameters();
 
     assert_eq!(snapshot.schema_revision, HALIDE_PARAMETER_SCHEMA_REVISION);
-    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 17);
-    assert_eq!(RENDER_SCHEMA_REVISION, 18);
-    assert_eq!(AOT_PIPELINE_REVISION, 33);
+    assert_eq!(HALIDE_PARAMETER_SCHEMA_REVISION, 18);
+    assert_eq!(RENDER_SCHEMA_REVISION, 19);
+    assert_eq!(AOT_PIPELINE_REVISION, 34);
     assert_eq!(block.as_flat_vec().len(), RENDER_PARAMETER_FLOATS);
     assert_eq!(block.get(indices::SKIN_SMOOTH), 91.0);
     assert_eq!(block.get(indices::BLEMISH), 82.0);
@@ -855,4 +855,124 @@ fn dark_circle_deoil_texture_uniform_and_bright_follow_pixcake_contracts() {
         "all-stage PixCake beauty must leave non-skin background untouched"
     );
 }
+
+#[test]
+fn newly_wired_silkworm_stretch_and_fx_follow_contracts() {
+    let Some(worker) = worker_path() else { return };
+    let engine = ProductHalideEngine::spawn(&worker).unwrap();
+
+    let width = 64u32;
+    let height = 64u32;
+    let mut pixels = Vec::with_capacity((width * height * 8) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let checker = if ((x / 2) + (y / 2)) % 2 == 0 { 0.14f32 } else { -0.14f32 };
+            let dark_band = (8..=20).contains(&x) && (8..=16).contains(&y);
+            let bright_band = (40..=56).contains(&x) && (8..=18).contains(&y);
+            let pouch_band = (22..=34).contains(&x) && (22..=26).contains(&y);
+            let leg_stripe = (40..=54).contains(&y) && (y % 4 < 2);
+            let rgb = if dark_band {
+                [0.14, 0.12, 0.11]
+            } else if bright_band {
+                [0.84, 0.80, 0.76]
+            } else if pouch_band {
+                [0.42, 0.28, 0.23]
+            } else if leg_stripe {
+                [0.25, 0.25, 0.25]
+            } else {
+                [(0.48 + checker).clamp(0.05, 0.95), (0.45 + checker * 0.6).clamp(0.05, 0.95), (0.42 - checker * 0.5).clamp(0.05, 0.95)]
+            };
+            for value in [rgb[0], rgb[1], rgb[2], 1.0] {
+                pixels.extend_from_slice(&half::f16::from_f32(value).to_bits().to_le_bytes());
+            }
+        }
+    }
+    engine
+        .load_source(&DecodedImage {
+            width,
+            height,
+            pixels_f16: pixels,
+            encoding: SourceEncoding::GammaSrgb,
+            as_shot_wb: None,
+            format: "new-wiring".into(),
+            exif: ExifInfo::default(),
+        })
+        .unwrap();
+
+    let mut mask = vec![0u8; 64 * 64 * 4];
+    for y in 20..28usize {
+        for x in 20..36usize {
+            let offset = (y * 64 + x) * 4;
+            mask[offset] = 255;
+            mask[offset + 3] = 255;
+        }
+    }
+    engine.set_face_mask_rgba(64, 64, &mask).unwrap();
+
+    let neutral = engine.render_rgba(64, 64, &AdjustParams::default()).unwrap();
+
+    // 1. Silkworm lifts/enhances under-eye pouch ROI while sparing distant non-mask pixels.
+    let sw = engine
+        .render_rgba(64, 64, &AdjustParams { silkworm: 100.0, ..AdjustParams::default() })
+        .unwrap();
+    let pouch_px = (24 * 64 + 28) * 4;
+    let far_px = (5 * 64 + 5) * 4;
+    assert_ne!(&sw.rgba[pouch_px..pouch_px + 3], &neutral.rgba[pouch_px..pouch_px + 3]);
+    assert_eq!(&sw.rgba[far_px..far_px + 3], &neutral.rgba[far_px..far_px + 3]);
+
+    // 2. Long legs vertically stretches lower region without altering top edge.
+    let legs = engine
+        .render_rgba(64, 64, &AdjustParams { long_legs: 90.0, ..AdjustParams::default() })
+        .unwrap();
+    let leg_diff: u32 = (40..56)
+        .flat_map(|y| (10..54).map(move |x| (y, x)))
+        .map(|(y, x)| {
+            let i = (y * 64 + x) * 4;
+            legs.rgba[i].abs_diff(neutral.rgba[i]) as u32
+        })
+        .sum();
+    assert!(leg_diff > 50, "long_legs must displace lower vertical region: {leg_diff}");
+
+    // 3. Fade lifts deep shadows.
+    let faded = engine
+        .render_rgba(64, 64, &AdjustParams { fade: 80.0, ..AdjustParams::default() })
+        .unwrap();
+    let dark_px = (12 * 64 + 14) * 4;
+    assert!(faded.rgba[dark_px] > neutral.rgba[dark_px] + 15);
+
+    // 4. Soft glow blooms bright highlights cleanly.
+    let glow = engine
+        .render_rgba(64, 64, &AdjustParams { soft_glow: 90.0, ..AdjustParams::default() })
+        .unwrap();
+    let bright_px = (12 * 64 + 48) * 4;
+    assert!(glow.rgba[bright_px] > neutral.rgba[bright_px] + 5);
+
+    // 5. Portrait blur, color dispersion, and radial blur each modify outer textured zones.
+    for (name, params) in [
+        ("portrait_blur", AdjustParams { portrait_blur: 90.0, ..AdjustParams::default() }),
+        ("color_dispersion", AdjustParams { color_dispersion: 90.0, ..AdjustParams::default() }),
+        ("radial_blur", AdjustParams { radial_blur: 90.0, ..AdjustParams::default() }),
+    ] {
+        let fx = engine.render_rgba(64, 64, &params).unwrap();
+        assert_ne!(fx.rgba, neutral.rgba, "{name} must alter pixels cleanly");
+    }
+
+    // 6. Combined preview == export == tiled(16) parity.
+    let combined = AdjustParams {
+        silkworm: 50.0,
+        long_legs: 45.0,
+        fade: 35.0,
+        soft_glow: 40.0,
+        portrait_blur: 30.0,
+        color_dispersion: 25.0,
+        radial_blur: 20.0,
+        ..AdjustParams::default()
+    };
+    let preview = engine.render_region_rgba(0, 0, 64, 64, &combined).unwrap();
+    let export = engine.export_rgba(&combined).unwrap();
+    let tiled_16 = engine.export_rgba_with_tile_edge(&combined, 16).unwrap();
+    assert_eq!(preview.rgba, export.rgba, "combined new FX preview == export");
+    assert_eq!(export.rgba, tiled_16.rgba, "combined new FX export == tiled(16)");
+}
+
 

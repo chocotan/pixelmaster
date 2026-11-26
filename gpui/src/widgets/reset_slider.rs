@@ -56,6 +56,7 @@ pub enum ParamField {
     AiDenoiseAmount,
     Hdr {index:u8},
     BwMix { sector: u8 },
+    BwEnabled,
     Grading { wheel: u8, component: u8 },
     GradingBlending,
     GradingBalance,
@@ -87,6 +88,7 @@ pub enum ParamField {
     TeethDesaturation,
     EyeBright,
     EyeRed,
+    Silkworm,
     FaceSlim,
     FaceSmall,
     VFace,
@@ -97,6 +99,13 @@ pub enum ParamField {
     NoseSize,
     MouthSize,
     MouthWidth,
+    BodySlim,
+    LongLegs,
+    Fade,
+    SoftGlow,
+    PortraitBlur,
+    ColorDispersion,
+    RadialBlur,
     Hsl { sector: u8, component: u8 },
     Local { record: u8, index: u8 },
 }
@@ -149,6 +158,7 @@ impl ParamField {
             Self::BwMix { sector } => [
                 "红色", "橙色", "黄色", "绿色", "青色", "蓝色", "紫色", "洋红",
             ][sector as usize],
+            Self::BwEnabled => "黑白转换",
             Self::Grading { component: 0, .. } => "色相",
             Self::Grading { component: 1, .. } => "饱和度",
             Self::Grading {wheel:0,..} => "阴影",
@@ -191,6 +201,7 @@ impl ParamField {
             Self::TeethDesaturation => "牙齿祛黄",
             Self::EyeBright => "亮眼",
             Self::EyeRed => "祛红血丝",
+            Self::Silkworm => "卧蚕提亮",
             Self::FaceSlim => "瘦脸",
             Self::FaceSmall => "小脸",
             Self::VFace => "V脸",
@@ -201,6 +212,13 @@ impl ParamField {
             Self::NoseSize => "鼻子大小",
             Self::MouthSize => "嘴巴大小",
             Self::MouthWidth => "嘴宽",
+            Self::BodySlim => "AI 瘦身",
+            Self::LongLegs => "大长腿",
+            Self::Fade => "胶片褪色",
+            Self::SoftGlow => "梦幻柔光",
+            Self::PortraitBlur => "人像虚化",
+            Self::ColorDispersion => "光学色散",
+            Self::RadialBlur => "径向模糊",
             Self::Hsl { sector, .. } => [
                 "红色",
                 "橙色",
@@ -229,6 +247,7 @@ impl ParamField {
 
     pub const fn range(self) -> (f32, f32, f32) {
         match self {
+            Self::BwEnabled => (0.0, 1.0, 1.0),
             Self::AiDenoiseAmount=>(0.0,100.0,1.0),
             Self::Hdr {index:0}=>(0.0,5.0,0.1),
             Self::NoiseDetail { .. } => (0.0,100.0,1.0),
@@ -252,7 +271,13 @@ impl ParamField {
             | Self::NoiseReduction
             | Self::ColorNoise
             | Self::GrainAmount
-            | Self::VignetteMid => (0.0, 100.0, 1.0),
+            | Self::VignetteMid
+            | Self::Silkworm
+            | Self::Fade
+            | Self::SoftGlow
+            | Self::PortraitBlur
+            | Self::ColorDispersion
+            | Self::RadialBlur => (0.0, 100.0, 1.0),
             Self::SkinSmooth
             | Self::Blemish
             | Self::KeepTexture
@@ -318,6 +343,7 @@ impl ParamField {
             Self::VignetteHighlights => p.vignette_highlights,
             Self::GrainRoughness => p.grain_roughness,
             Self::BwMix { sector } => p.bw_mix[sector as usize],
+            Self::BwEnabled => p.bw_enabled,
             Self::Grading { wheel, component } => {
                 p.color_grading[wheel as usize][component as usize]
             }
@@ -363,6 +389,7 @@ impl ParamField {
             Self::TeethDesaturation => p.teeth_desaturation,
             Self::EyeBright => p.eye_bright,
             Self::EyeRed => p.eye_red,
+            Self::Silkworm => p.silkworm,
             Self::FaceSlim => p.face_slim,
             Self::FaceSmall => p.face_small,
             Self::VFace => p.v_face,
@@ -373,6 +400,13 @@ impl ParamField {
             Self::NoseSize => p.nose_size,
             Self::MouthSize => p.mouth_size,
             Self::MouthWidth => p.mouth_width,
+            Self::BodySlim => p.body_slim,
+            Self::LongLegs => p.long_legs,
+            Self::Fade => p.fade,
+            Self::SoftGlow => p.soft_glow,
+            Self::PortraitBlur => p.portrait_blur,
+            Self::ColorDispersion => p.color_dispersion,
+            Self::RadialBlur => p.radial_blur,
             Self::Hsl { sector, component } => p.hsl[sector as usize][component as usize],
             Self::Local { record, index } => {
                 p.lt_adjustment_bank[record as usize * 12 + index as usize]
@@ -435,6 +469,7 @@ impl ParamField {
             Self::VignetteHighlights => p.vignette_highlights = value,
             Self::GrainRoughness => p.grain_roughness = value,
             Self::BwMix { sector } => p.bw_mix[sector as usize] = value,
+            Self::BwEnabled => p.bw_enabled = if value >= 0.5 { 1.0 } else { 0.0 },
             Self::Grading { wheel, component } => {
                 p.color_grading[wheel as usize][component as usize] = value
             }
@@ -480,6 +515,7 @@ impl ParamField {
             Self::TeethDesaturation => p.teeth_desaturation = value,
             Self::EyeBright => p.eye_bright = value,
             Self::EyeRed => p.eye_red = value,
+            Self::Silkworm => p.silkworm = value.clamp(0.0, 100.0),
             Self::FaceSlim => p.face_slim = value,
             Self::FaceSmall => p.face_small = value,
             Self::VFace => p.v_face = value,
@@ -490,6 +526,13 @@ impl ParamField {
             Self::NoseSize => p.nose_size = value,
             Self::MouthSize => p.mouth_size = value,
             Self::MouthWidth => p.mouth_width = value,
+            Self::BodySlim => p.body_slim = value.clamp(-100.0, 100.0),
+            Self::LongLegs => p.long_legs = value.clamp(-100.0, 100.0),
+            Self::Fade => p.fade = value.clamp(0.0, 100.0),
+            Self::SoftGlow => p.soft_glow = value.clamp(0.0, 100.0),
+            Self::PortraitBlur => p.portrait_blur = value.clamp(0.0, 100.0),
+            Self::ColorDispersion => p.color_dispersion = value.clamp(0.0, 100.0),
+            Self::RadialBlur => p.radial_blur = value.clamp(0.0, 100.0),
             Self::Hsl { sector, component } => p.hsl[sector as usize][component as usize] = value,
             Self::Local { record, index } => {
                 p.lt_adjustment_bank[record as usize * 12 + index as usize] = value
@@ -510,6 +553,7 @@ impl ParamField {
                 | Self::NoseSize
                 | Self::MouthSize
                 | Self::MouthWidth
+                | Self::BodySlim
         )
     }
     pub const fn is_ai(self) -> bool {
@@ -535,6 +579,7 @@ impl ParamField {
                 | Self::TeethDesaturation
                 | Self::EyeBright
                 | Self::EyeRed
+                | Self::Silkworm
                 | Self::FaceSlim
                 | Self::FaceSmall
                 | Self::VFace
@@ -545,6 +590,7 @@ impl ParamField {
                 | Self::NoseSize
                 | Self::MouthSize
                 | Self::MouthWidth
+                | Self::BodySlim
         )
     }
 
@@ -1115,5 +1161,37 @@ mod tests {
         assert_eq!(Kelvin.slider_value(&p, Some(5600.0)), 4200.0);
         Kelvin.set_ui(&mut p, 12500.0);
         assert_eq!(p.kelvin, 12500.0);
+    }
+
+    #[test]
+    fn extended_and_newly_wired_fields_map_independently() {
+        use super::ParamField;
+        let mut p = pm_engine::AdjustParams::default();
+        for (field, val) in [
+            (ParamField::Silkworm, 42.0),
+            (ParamField::BodySlim, 33.0),
+            (ParamField::LongLegs, -25.0),
+            (ParamField::Fade, 55.0),
+            (ParamField::SoftGlow, 48.0),
+            (ParamField::PortraitBlur, 64.0),
+            (ParamField::ColorDispersion, 37.0),
+            (ParamField::RadialBlur, 28.0),
+            (ParamField::Sharpen, 60.0),
+            (ParamField::Vignette, -30.0),
+            (ParamField::GrainAmount, 45.0),
+            (ParamField::CalibRh, -15.0),
+            (ParamField::Distortion, 12.0),
+        ] {
+            field.set_ui(&mut p, val);
+            assert_eq!(field.get(&p), val);
+            let def = field.default();
+            field.set(&mut p, def);
+            assert_eq!(field.get(&p), def);
+        }
+        assert!(ParamField::BodySlim.is_geometry());
+        assert!(!ParamField::LongLegs.is_geometry());
+        assert!(ParamField::Silkworm.is_ai());
+        ParamField::BwEnabled.set_ui(&mut p, 1.0);
+        assert_eq!(p.bw_enabled, 1.0);
     }
 }
