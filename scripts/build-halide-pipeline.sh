@@ -730,9 +730,13 @@ for mode in preview export; do
   # Match each actual embedded planar buffer to its original asset.
   u5_embedded_lut_buffers="$(python3 - "$build_dir/pm_u5_render_${mode}.halide_generated.cpp" \
       "$source_dir/assets/pixcake/skin-whiten.rgb" "$source_dir/assets/pixcake/skin-ruddy.rgb" \
-      "$source_dir/assets/pixcake/teeth-whiten.rgb" "$source_dir/assets/pixcake/teeth-bright.rgb" \
+      "$source_dir/assets/pixcake/eye-pupil-sat.rgb" \
       "$source_dir/assets/pixcake/skin-cold.rgb" "$source_dir/assets/pixcake/skin-warm.rgb" \
-      "$source_dir/assets/pixcake/skin-tint-green.rgb" "$source_dir/assets/pixcake/skin-tint-magenta.rgb" <<'PY'
+      "$source_dir/assets/pixcake/skin-tint-green.rgb" "$source_dir/assets/pixcake/skin-tint-magenta.rgb" \
+      "$source_dir/assets/pixcake/teeth-whiten.rgb" "$source_dir/assets/pixcake/teeth-bright.rgb" \
+      "$source_dir/assets/pixcake/eye-white-area.lut" "$source_dir/assets/pixcake/eye-pupil-other.lut" \
+      "$source_dir/assets/pixcake/eye-pupil-highlight.lut" \
+      "$source_dir/generator/graph/moisturizing.h" "$source_dir/generator/graph/face_highlight_input_lut.h" <<'PY'
 from pathlib import Path
 import re
 import sys
@@ -741,22 +745,40 @@ def planar(path):
     raw = path.read_bytes()
     assert len(raw) == 512 * 512 * 3, 'color atlas size changed'
     return b''.join(raw[channel::3] for channel in range(3))
+def curve256(path):
+    raw = path.read_bytes()
+    assert len(raw) == 256, f'curve LUT size changed: {path}'
+    return raw
+def header_u8_256(path, sym):
+    txt = path.read_text()
+    m = re.search(rf'\b{sym}\b[^{{]*\{{+(.*?)\}}+;', txt, re.S)
+    assert m, f'missing {sym} in {path}'
+    vals = bytes(int(v, 0) for v in re.findall(r'\b\d+\b', m.group(1)))
+    assert len(vals) == 256, f'unexpected length for {sym}: {len(vals)}'
+    return vals
 paths = list(map(Path, sys.argv[2:]))
-assert len(paths) == 8, 'original color atlas source set changed'
-expected = [(planar(path), 3) for path in paths[:4]]
-expected += [(planar(paths[4]) + planar(paths[5]), 6),
-             (planar(paths[6]) + planar(paths[7]), 6)]
+assert len(paths) == 14, 'original color atlas source set changed'
+expected = [
+    (planar(paths[0]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
+    (planar(paths[1]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
+    (planar(paths[2]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
+    (planar(paths[3]) + planar(paths[4]), [('0', '512', '1'), ('0', '512', '512'), ('0', '6', '262144')]),
+    (planar(paths[5]) + planar(paths[6]), [('0', '512', '1'), ('0', '512', '512'), ('0', '6', '262144')]),
+    (planar(paths[7]) + planar(paths[8]), [('0', '512', '1'), ('0', '512', '512'), ('0', '6', '262144')]),
+    (curve256(paths[9]) + curve256(paths[10]) + curve256(paths[11]) +
+     header_u8_256(paths[12], 'kMixCurve') + header_u8_256(paths[13], 'table_nearest_even'),
+     [('0', '256', '1'), ('0', '5', '256')]),
+]
 arrays = list(re.finditer(r'static const HALIDE_ATTRIBUTE_ALIGN\(32\) uint8_t (_\w+)_data\[\] = \{(.*?)\};', stub, re.S))
-assert len(arrays) == len(expected), 'unexpected embedded color atlas count'
+assert len(arrays) == len(expected), f'unexpected embedded color atlas count: {len(arrays)} vs {len(expected)}'
 for array in arrays:
     name, values = array.groups()
     actual = bytes(int(value) for value in re.findall(r'\d+', values))
     match = next((item for item in expected if item[0] == actual), None)
-    assert match is not None, 'embedded color atlas differs from original RGB assets'
+    assert match is not None, f'embedded color atlas differs from original RGB/curve assets ({name}, {len(actual)} bytes)'
     expected.remove(match)
     shape = re.search(re.escape(name) + r'_buffer_shape\[\] = \{(.*?)\};', stub, re.S)
-    assert shape and re.findall(r'halide_dimension_t\((\d+), (\d+), (\d+)\)', shape[1]) == [
-        ('0', '512', '1'), ('0', '512', '512'), ('0', str(match[1]), '262144')], 'embedded color atlas layout changed'
+    assert shape and re.findall(r'halide_dimension_t\((\d+), (\d+), (\d+)\)', shape[1]) == match[1], 'embedded color atlas layout changed'
 assert not expected, 'original color atlas missing from generated module'
 print(len(arrays))
 PY

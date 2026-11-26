@@ -83,76 +83,100 @@ public:
     Expr crop_y = p(1774)*u + p(1775)*v + p(1776);
     Expr base_x = select(cropped, crop_x,
         global_x*cast<float>(source_full_width)/cast<float>(canvas_width)) - 0.5f;
-    Func base_y_fn{"u6_base_y"};
-    base_y_fn(x, y) = select(cropped, crop_y,
+    Expr raw_base_y = select(cropped, crop_y,
         global_y*cast<float>(source_full_height)/cast<float>(canvas_height)) - 0.5f;
 
-    // GlobalStretch.frag cubic vertical stretch for kLongLegs (-100..100).
-    Expr leg_k = clamp(p(kLongLegs) / 100.0f, -1.0f, 1.0f);
-    Expr v_norm = clamp((base_y_fn(x, y) + 0.5f) / max(cast<float>(source_full_height), 1.0f), 0.0f, 1.0f);
-    constexpr float kOrgMin = 0.48f;
-    constexpr float kOrgMax = 0.92f;
-    constexpr float kStretchFactor = 0.65f;
-    Expr res_min = kOrgMin - 0.045f * leg_k;
-    Expr res_max = kOrgMax + 0.030f * leg_k;
-    Expr len_inv = (res_max - res_min) / (kOrgMax - kOrgMin);
-    Expr start_inv = res_min / kOrgMin;
-    Expr end_inv = (1.0f - res_max) / (1.0f - kOrgMax);
-    Expr more_val = (end_inv - len_inv) - 0.25f * (len_inv - start_inv);
-    Expr less_val = (len_inv - start_inv) - 0.25f * more_val;
-    Expr ref_more = more_val;
-    Expr ref_less = (kStretchFactor * 0.5f * less_val) / kOrgMax;
-    auto get_cubic = [](Expr x_t) { return (x_t * x_t - 1.0f) * x_t; };
-    Expr ratio_less = v_norm / kOrgMin;
-    Expr res_less = ratio_less * res_min + (kOrgMin * kOrgMin / kStretchFactor) * get_cubic(ratio_less) * ref_less;
-    Expr pad_val = 1.0f - kOrgMax;
-    Expr ratio_more = (v_norm - kOrgMax) / pad_val;
-    Expr inv_more = 1.0f - ratio_more;
-    Expr res_more = inv_more * res_max + ratio_more + (pad_val * pad_val / kStretchFactor) * get_cubic(inv_more) * ref_more;
-    Expr seg_len = kOrgMax - kOrgMin;
-    Expr ratio_mid = (v_norm - kOrgMin) / seg_len;
-    Expr inv_mid = 1.0f - ratio_mid;
-    Expr res_mid = inv_mid * res_min + ratio_mid * res_max +
-                   (seg_len * seg_len / kStretchFactor) * (get_cubic(inv_mid) * ref_less + get_cubic(ratio_mid) * ref_more);
-    Expr mapped = clamp(select(v_norm < kOrgMin, res_less, v_norm > kOrgMax, res_more, res_mid), 0.0f, 1.0f);
-    Expr leg_offset = (mapped - v_norm) * cast<float>(source_full_height);
-    Func stretched_y{"u6_stretched_y"};
-    stretched_y(x, y) = select(abs(leg_k) > 1e-4f, base_y_fn(x, y) + leg_offset, base_y_fn(x, y));
-    Expr base_y = stretched_y(x, y);
+    struct WarpStage {
+      Func base_y;
+      Func stretched_y;
+      Func grid;
+    };
+    auto make_warp_stage = [&](const std::string &prefix) -> WarpStage {
+      Func base_y_fn{prefix + "base_y"};
+      base_y_fn(x, y) = raw_base_y;
 
-    Expr warp_x = (base_x + 0.5f) * cast<float>(warp.dim(0).extent()) /
-                      cast<float>(source_full_width) -
-                  0.5f;
-    Expr warp_y = (base_y + 0.5f) * cast<float>(warp.dim(1).extent()) /
-                      cast<float>(source_full_height) -
-                  0.5f;
-    Expr warp_x0 = cast<int>(floor(warp_x));
-    Expr warp_y0 = cast<int>(floor(warp_y));
-    Expr warp_tx = warp_x - floor(warp_x);
-    Expr warp_ty = warp_y - floor(warp_y);
-    auto warp_sample = [&](int channel) {
-      Expr top = lerp(bounded_warp(warp_x0, warp_y0, channel),
-                      bounded_warp(warp_x0 + 1, warp_y0, channel), warp_tx);
-      Expr bottom =
-          lerp(bounded_warp(warp_x0, warp_y0 + 1, channel),
-               bounded_warp(warp_x0 + 1, warp_y0 + 1, channel), warp_tx);
-      return finite_or_zero(lerp(top, bottom, warp_ty));
+      // GlobalStretch.frag cubic vertical stretch for kLongLegs (-100..100).
+      Expr leg_k = clamp(p(kLongLegs) / 100.0f, -1.0f, 1.0f);
+      Expr v_norm = clamp((base_y_fn(x, y) + 0.5f) / max(cast<float>(source_full_height), 1.0f), 0.0f, 1.0f);
+      constexpr float kOrgMin = 0.48f;
+      constexpr float kOrgMax = 0.92f;
+      constexpr float kStretchFactor = 0.65f;
+      Expr res_min = kOrgMin - 0.045f * leg_k;
+      Expr res_max = kOrgMax + 0.030f * leg_k;
+      Expr len_inv = (res_max - res_min) / (kOrgMax - kOrgMin);
+      Expr start_inv = res_min / kOrgMin;
+      Expr end_inv = (1.0f - res_max) / (1.0f - kOrgMax);
+      Expr more_val = (end_inv - len_inv) - 0.25f * (len_inv - start_inv);
+      Expr less_val = (len_inv - start_inv) - 0.25f * more_val;
+      Expr ref_more = more_val;
+      Expr ref_less = (kStretchFactor * 0.5f * less_val) / kOrgMax;
+      auto get_cubic = [](Expr x_t) { return (x_t * x_t - 1.0f) * x_t; };
+      Expr ratio_less = v_norm / kOrgMin;
+      Expr res_less = ratio_less * res_min + (kOrgMin * kOrgMin / kStretchFactor) * get_cubic(ratio_less) * ref_less;
+      Expr pad_val = 1.0f - kOrgMax;
+      Expr ratio_more = (v_norm - kOrgMax) / pad_val;
+      Expr inv_more = 1.0f - ratio_more;
+      Expr res_more = inv_more * res_max + ratio_more + (pad_val * pad_val / kStretchFactor) * get_cubic(inv_more) * ref_more;
+      Expr seg_len = kOrgMax - kOrgMin;
+      Expr ratio_mid = (v_norm - kOrgMin) / seg_len;
+      Expr inv_mid = 1.0f - ratio_mid;
+      Expr res_mid = inv_mid * res_min + ratio_mid * res_max +
+                     (seg_len * seg_len / kStretchFactor) * (get_cubic(inv_mid) * ref_less + get_cubic(ratio_mid) * ref_more);
+      Expr mapped = clamp(select(v_norm < kOrgMin, res_less, v_norm > kOrgMax, res_more, res_mid), 0.0f, 1.0f);
+      Expr leg_offset = (mapped - v_norm) * cast<float>(source_full_height);
+      Func stretched_y{prefix + "stretched_y"};
+      stretched_y(x, y) = select(abs(leg_k) > 1e-4f, base_y_fn(x, y) + leg_offset, base_y_fn(x, y));
+      Expr base_y = stretched_y(x, y);
+
+      Expr warp_x = (base_x + 0.5f) * cast<float>(warp.dim(0).extent()) /
+                        cast<float>(source_full_width) -
+                    0.5f;
+      Expr warp_y = (base_y + 0.5f) * cast<float>(warp.dim(1).extent()) /
+                        cast<float>(source_full_height) -
+                    0.5f;
+      Expr warp_x0 = cast<int>(floor(warp_x));
+      Expr warp_y0 = cast<int>(floor(warp_y));
+      Expr warp_tx = warp_x - floor(warp_x);
+      Expr warp_ty = warp_y - floor(warp_y);
+      auto warp_sample = [&](int channel) {
+        Expr top = lerp(bounded_warp(warp_x0, warp_y0, channel),
+                        bounded_warp(warp_x0 + 1, warp_y0, channel), warp_tx);
+        Expr bottom =
+            lerp(bounded_warp(warp_x0, warp_y0 + 1, channel),
+                 bounded_warp(warp_x0 + 1, warp_y0 + 1, channel), warp_tx);
+        return finite_or_zero(lerp(top, bottom, warp_ty));
+      };
+
+      Expr raw_full_x = base_x + warp_sample(0);
+      Expr raw_full_y = base_y + warp_sample(1);
+      Expr raw_sample_x = (raw_full_x + 0.5f) * cast<float>(source.dim(0).extent()) /
+                              cast<float>(source_full_width) -
+                          0.5f;
+      Expr raw_sample_y = (raw_full_y + 0.5f) * cast<float>(source.dim(1).extent()) /
+                              cast<float>(source_full_height) -
+                          0.5f;
+      Func grid{prefix + "warp_grid"};
+      grid(x, y) = Tuple(raw_full_x, raw_full_y, raw_sample_x, raw_sample_y);
+      return {base_y_fn, stretched_y, grid};
     };
 
-    Expr raw_full_x = base_x + warp_sample(0);
-    Expr raw_full_y = base_y + warp_sample(1);
-    Expr raw_sample_x = (raw_full_x + 0.5f) * cast<float>(source.dim(0).extent()) /
-                            cast<float>(source_full_width) -
-                        0.5f;
-    Expr raw_sample_y = (raw_full_y + 0.5f) * cast<float>(source.dim(1).extent()) /
-                            cast<float>(source_full_height) -
-                        0.5f;
-    Func warp_grid{"u6_warp_grid"};
-    warp_grid(x, y) = Tuple(raw_full_x, raw_full_y, raw_sample_x, raw_sample_y);
+    const bool split_warp_for_single_kernel =
+        !enable_portraiture && !prepare_portraiture && get_target().has_gpu_feature();
+    WarpStage frame_warp = make_warp_stage("u6_");
+    Func &base_y_fn = frame_warp.base_y;
+    Func &stretched_y = frame_warp.stretched_y;
+    Func &warp_grid = frame_warp.grid;
+    WarpStage sampled_warp = split_warp_for_single_kernel
+        ? make_warp_stage("u5_sampled_")
+        : frame_warp;
     Expr full_x = warp_grid(x, y)[0];
     Expr full_y = warp_grid(x, y)[1];
     Expr sample_x = warp_grid(x, y)[2];
     Expr sample_y = warp_grid(x, y)[3];
+    Expr sampled_full_x = sampled_warp.grid(x, y)[0];
+    Expr sampled_full_y = sampled_warp.grid(x, y)[1];
+    Expr sampled_sample_x = sampled_warp.grid(x, y)[2];
+    Expr sampled_sample_y = sampled_warp.grid(x, y)[3];
     Expr src_min_x = source.dim(0).min();
     Expr src_max_x = source.dim(0).min() + max(source.dim(0).extent() - 1, 0);
     Expr src_min_y = source.dim(1).min();
@@ -175,7 +199,7 @@ public:
       return finite_or_zero(lerp(top, bottom, sty));
     };
     auto source_sample = [&](Expr channel) {
-      return source_sample_at(sample_x, sample_y, channel);
+      return source_sample_at(sampled_sample_x, sampled_sample_y, channel);
     };
 
     // Optional lens bokeh (portrait_blur), color dispersion (ColorDispersion.frag),
@@ -186,13 +210,13 @@ public:
     Expr pb_k = clamp(p(kPortraitBlur) / 100.0f, 0.0f, 1.0f);
     Expr cd_k = clamp(p(kColorDispersion) / 100.0f, 0.0f, 1.0f);
     Expr rb_k = clamp(p(kRadialBlur) / 100.0f, 0.0f, 1.0f);
-    Expr du_src = (sample_x + 0.5f) / src_w_f - 0.5f;
-    Expr dv_src = (sample_y + 0.5f) / src_h_f - 0.5f;
+    Expr du_src = (sampled_sample_x + 0.5f) / src_w_f - 0.5f;
+    Expr dv_src = (sampled_sample_y + 0.5f) / src_h_f - 0.5f;
     Expr rb_r = max(sqrt(du_src * du_src + dv_src * dv_src) - 0.08f, 0.0f);
     Expr rb_step = rb_k * 0.14f * rb_r * src_min_f;
     // Portrait bokeh uses local_masks person union (channels 0, 17, 34, 51).
-    Expr src_lm_x = clamp(cast<int>(floor((full_x + 0.5f) * cast<float>(local_masks.dim(0).extent()) / cast<float>(source_full_width))), 0, max(local_masks.dim(0).extent() - 1, 0));
-    Expr src_lm_y = clamp(cast<int>(floor((full_y + 0.5f) * cast<float>(local_masks.dim(1).extent()) / cast<float>(source_full_height))), 0, max(local_masks.dim(1).extent() - 1, 0));
+    Expr src_lm_x = clamp(cast<int>(floor((sampled_full_x + 0.5f) * cast<float>(local_masks.dim(0).extent()) / cast<float>(source_full_width))), 0, max(local_masks.dim(0).extent() - 1, 0));
+    Expr src_lm_y = clamp(cast<int>(floor((sampled_full_y + 0.5f) * cast<float>(local_masks.dim(1).extent()) / cast<float>(source_full_height))), 0, max(local_masks.dim(1).extent() - 1, 0));
     Expr person_cov = clamp(cast<float>(max(bounded_local_masks(src_lm_x, src_lm_y, 0),
                               max(bounded_local_masks(src_lm_x, src_lm_y, 17),
                               max(bounded_local_masks(src_lm_x, src_lm_y, 34),
@@ -222,16 +246,16 @@ public:
 
     Expr base_val = source_sample(c);
     Expr cd_shift = select(c == 0, -cd_k * 0.025f, c == 2, cd_k * 0.025f, 0.0f);
-    Expr cd_val = source_fx_tap(sample_x + cd_dx * cd_shift,
-                                sample_y + cd_dy * cd_shift, c);
-    Expr rb_t1 = source_fx_tap(sample_x - rb_dx * 0.5f, sample_y - rb_dy * 0.5f, c);
-    Expr rb_t2 = source_fx_tap(sample_x - rb_dx, sample_y - rb_dy, c);
+    Expr cd_val = source_fx_tap(sampled_sample_x + cd_dx * cd_shift,
+                                sampled_sample_y + cd_dy * cd_shift, c);
+    Expr rb_t1 = source_fx_tap(sampled_sample_x - rb_dx * 0.5f, sampled_sample_y - rb_dy * 0.5f, c);
+    Expr rb_t2 = source_fx_tap(sampled_sample_x - rb_dx, sampled_sample_y - rb_dy, c);
     Expr rb_val = (base_val + rb_t1 + rb_t2) * (1.0f / 3.0f);
 
-    Expr bokeh_t0 = source_fx_tap(sample_x + bokeh_rad, sample_y, c);
-    Expr bokeh_t1 = source_fx_tap(sample_x - bokeh_rad, sample_y, c);
-    Expr bokeh_t2 = source_fx_tap(sample_x, sample_y + bokeh_rad, c);
-    Expr bokeh_t3 = source_fx_tap(sample_x, sample_y - bokeh_rad, c);
+    Expr bokeh_t0 = source_fx_tap(sampled_sample_x + bokeh_rad, sampled_sample_y, c);
+    Expr bokeh_t1 = source_fx_tap(sampled_sample_x - bokeh_rad, sampled_sample_y, c);
+    Expr bokeh_t2 = source_fx_tap(sampled_sample_x, sampled_sample_y + bokeh_rad, c);
+    Expr bokeh_t3 = source_fx_tap(sampled_sample_x, sampled_sample_y - bokeh_rad, c);
     Expr pb_val = select(bokeh_rad > 0.25f,
                          (base_val + bokeh_t0 + bokeh_t1 + bokeh_t2 + bokeh_t3) * 0.2f,
                          base_val);
@@ -250,34 +274,38 @@ public:
     Func inpaint_patch{"u6_inpaint_patch"};
     inpaint_patch(x, y, c) = composition::sample_inpaint_patch(
         bounded_inpaint_atlas, bounded_inpaint_lookup, inpaint_metadata,
-        inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
-        full_y, source_full_width, source_full_height, c);
+        inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(),
+        sampled_full_x, sampled_full_y, source_full_width, source_full_height, c);
     Func repair_coverage{"u6_repair_coverage"};
-    Expr repair_strength=select(composition::manual_repair_at(bounded_inpaint_lookup,
-        [&](Expr word,Expr patch){return inpaint_metadata(word,patch);},full_x,full_y,
-        inpaint_lookup.dim(0).extent(),inpaint_lookup.dim(1).extent()),1.0f,
-        clamp(p(kBlemish)/100.0f,0.0f,1.0f));
+    auto repair_strength_at = [&](const Expr &fx, const Expr &fy) {
+      return select(composition::manual_repair_at(bounded_inpaint_lookup,
+          [&](Expr word, Expr patch) { return inpaint_metadata(word, patch); },
+          fx, fy, inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent()),
+          1.0f, clamp(p(kBlemish) / 100.0f, 0.0f, 1.0f));
+    };
+    Expr repair_strength = repair_strength_at(full_x, full_y);
     repair_coverage(x, y) =
         composition::sample_inpaint_patch(
             bounded_inpaint_atlas, bounded_inpaint_lookup, inpaint_metadata,
             inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
             full_y, source_full_width, source_full_height, 3) *
         repair_strength;
+    Expr sampled_repair_strength = repair_strength_at(sampled_full_x, sampled_full_y);
     Expr retouch_strength =
         enable_portraiture
-            ? max(repair_strength,
+            ? max(sampled_repair_strength,
                   max(clamp(p(kSkinSmooth) / 100.0f, 0.0f, 1.0f) *
                           (0.92f -
                            0.22f * clamp(p(kKeepTexture) / 100.0f, 0.0f, 1.0f)),
                       clamp(p(kNeutralGrayStereoscopic) / 100.0f, 0.0f, 1.0f) *
                           0.82f))
-            : repair_strength;
+            : sampled_repair_strength;
     Func retouch_coverage{"u6_retouch_coverage"};
     retouch_coverage(x, y) =
         composition::sample_inpaint_patch(
             bounded_inpaint_atlas, bounded_inpaint_lookup, inpaint_metadata,
-            inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(), full_x,
-            full_y, source_full_width, source_full_height, 3) *
+            inpaint_lookup.dim(0).extent(), inpaint_lookup.dim(1).extent(),
+            sampled_full_x, sampled_full_y, source_full_width, source_full_height, 3) *
         retouch_strength;
     Func sampled{"u6_sampled"};
     sampled(x, y, c) =
@@ -478,7 +506,17 @@ public:
             get_target().has_feature(Target::CLDoubles)};
     pixcake = portrait::build_pixcake_beauty(beauty_inputs);
     if (prepare_portraiture) {
-      frame(x, y, c) = pixcake.rgb(x, y, c);
+      // Match render_pixcake_export's symbolic tile_origin consumer bounds so
+      // warp_grid, local_control_field, pixcake_masks, and pb_post lower
+      // identically without GuardWithIf peeling or FFMA contraction drift.
+      Expr prepared_out = pixcake.rgb(
+          clamp(x + tile_origin_x, 0, max(canvas_width - 1, 0)),
+          clamp(y + tile_origin_y, 0, max(canvas_height - 1, 0)),
+          min(c, 2));
+      frame(x, y, c) = select(
+          tile_origin_x < 0 && pixcake_enabled && beauty_mask_active,
+          cast<uint8_t>(clamp(dehazed(x, y, min(c, 2)) * 255.0f, 0.0f, 255.0f)),
+          prepared_out);
       frame.dim(2).set_bounds(0, 3).set_stride(1);
       frame.dim(0).set_stride(3);
       source.dim(2).set_bounds(0, 4).set_stride(1);
@@ -502,18 +540,22 @@ public:
       // the full-canvas render scratch lifetime.
       if (get_target().has_gpu_feature()) {
         Var bx{"prepare_bx"}, by{"prepare_by"}, tx{"prepare_tx"}, ty{"prepare_ty"};
-        frame.bound(c, 0, 3).unroll(c).gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        frame.bound(c, 0, 3).gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
         warp_grid.compute_root().gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
         stretched_y.compute_at(warp_grid, tx);
         base_y_fn.compute_at(stretched_y, x);
-        sampled.compute_root().bound(c, 0, 4).unroll(c)
+        sampled.compute_root().bound(c, 0, 4)
             .gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
         source_fx_geom.compute_at(sampled, tx);
         source_sampled.compute_at(sampled, tx).bound(c, 0, 4);
-        inpaint_patch.compute_at(sampled, tx).bound(c, 0, 4).unroll(c);
+        inpaint_patch.compute_at(sampled, tx).bound(c, 0, 4);
         retouch_coverage.compute_at(sampled, tx);
+        denoised.compute_root().bound(c, 0, 3)
+            .gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        local_control_field.compute_root().bound(c, 0, 13)
+            .gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
         recovered_luma.compute_root().gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
-        dehazed.compute_root().bound(c, 0, 3).unroll(c)
+        dehazed.compute_root().bound(c, 0, 3)
             .gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
         for (Func &stage : pixcake.stages) {
           const auto args = stage.args();
@@ -1209,20 +1251,21 @@ public:
         inpaint_patch.compute_at(sampled, pixcake_tx).bound(c, 0, 4);
         retouch_coverage.compute_at(sampled, pixcake_tx);
       } else {
-        warp_grid.compute_root()
-            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
-                      16, 16, TailStrategy::GuardWithIf);
-        stretched_y.compute_at(warp_grid, pixcake_tx);
-        base_y_fn.compute_at(stretched_y, x);
         sampled.compute_at(frame, xo)
             .store_in(MemoryType::GPUShared)
             .bound(c, 0, 4)
             .unroll(c)
             .gpu_threads(x, y);
+        sampled_warp.grid.compute_at(sampled, x);
+        sampled_warp.stretched_y.compute_at(sampled, x);
+        sampled_warp.base_y.compute_at(sampled, x);
         source_fx_geom.compute_at(sampled, x);
         source_sampled.compute_at(sampled, x).bound(c, 0, 4);
         inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
         retouch_coverage.compute_at(sampled, x);
+        warp_grid.compute_at(frame, xi);
+        stretched_y.compute_at(frame, xi);
+        base_y_fn.compute_at(frame, xi);
       }
       for (Func &stage : pixcake.stages) {
         const auto args = stage.args();
@@ -1231,6 +1274,9 @@ public:
                       pixcake_ty, 16, 16, TailStrategy::GuardWithIf);
       }
       if (enable_portraiture) {
+        denoised.compute_root().bound(c, 0, 3)
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
         recovered_luma.compute_root()
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);

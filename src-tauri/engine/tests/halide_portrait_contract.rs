@@ -107,7 +107,7 @@ fn blemish_graph_is_selective_mask_confined_and_fused() {
     assert!(TONE_GENERATOR.contains("face_mask_sample(0)"));
     assert!(TONE_GENERATOR.contains("face_mask_sample(1)"));
     assert!(TONE_GENERATOR.contains("repair_coverage(x, y)"));
-    assert!(TONE_GENERATOR.contains("clamp(p(kBlemish)/100.0f"));
+    assert!(TONE_GENERATOR.contains("clamp(p(kBlemish) / 100.0f"));
     assert!(TONE_GENERATOR.contains("blemish_difference(x, y), 0.0f"));
     assert!(TONE_GENERATOR.contains("portrait::adjusted_channel"));
     assert!(TONE_GENERATOR.contains("p(kSkinSmooth)"));

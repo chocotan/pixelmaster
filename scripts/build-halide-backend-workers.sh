@@ -37,7 +37,8 @@ build_one_worker() {
   local backend="$1" features="$2"
   local target_dir="$build_root/target-$backend"
   local log="$out_dir/build-$backend.log"
-  CARGO_BUILD_JOBS=8 PM_HALIDE_BUILD_JOBS="$pm_worker_jobs" \
+  local cargo_jobs="${PM_WORKER_CARGO_JOBS:-8}"
+  CARGO_BUILD_JOBS="$cargo_jobs" PM_HALIDE_BUILD_JOBS="$pm_worker_jobs" \
     CARGO_TARGET_DIR="$target_dir" cargo build \
       --manifest-path "$repo_root/src-tauri/Cargo.toml" \
       -p pm-halide-worker --no-default-features --features "$features" \
@@ -50,17 +51,23 @@ build_one_worker() {
   [[ -x "$worker" && ! -L "$worker" ]] || { printf 'missing %s worker\n' "$backend" >&2; exit 3; }
 }
 pm_worker_jobs="${PM_HALIDE_BUILD_JOBS:-4}"
-build_one_worker cuda halide-aot &
-cuda_pid=$!
-build_one_worker opencl halide-opencl &
-opencl_pid=$!
-build_one_worker cpu halide-cpu &
-cpu_pid=$!
-fail=0
-wait "$cuda_pid" || fail=1
-wait "$opencl_pid" || fail=1
-wait "$cpu_pid" || fail=1
-(( fail == 0 )) || exit 3
+if [[ "${PM_HALIDE_SERIAL_BACKENDS:-0}" == "1" ]]; then
+  build_one_worker cuda halide-aot
+  build_one_worker opencl halide-opencl
+  build_one_worker cpu halide-cpu
+else
+  build_one_worker cuda halide-aot &
+  cuda_pid=$!
+  build_one_worker opencl halide-opencl &
+  opencl_pid=$!
+  build_one_worker cpu halide-cpu &
+  cpu_pid=$!
+  fail=0
+  wait "$cuda_pid" || fail=1
+  wait "$opencl_pid" || fail=1
+  wait "$cpu_pid" || fail=1
+  (( fail == 0 )) || exit 3
+fi
 for backend in cuda opencl cpu; do
   target_dir="$build_root/target-$backend"
   worker="$target_dir/release/pm-halide-worker"

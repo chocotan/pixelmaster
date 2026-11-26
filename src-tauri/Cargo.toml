@@ -1,5 +1,5 @@
 [workspace]
-members = ["engine", "pm-ai", "pm-domain", "pm-render-contract", "pm-halide-worker"]
+members = ["engine", "pm-ai", "pm-domain", "pm-render-contract", "pm-halide-worker", "pm-napi"]
 resolver = "2"
 
 # 开发迭代优先编译速度（单机 16 核并行），发布时再换回 lto=true + codegen-units=1
