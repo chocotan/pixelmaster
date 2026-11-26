@@ -1,6 +1,7 @@
 const { app, BrowserWindow } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
+process.env.PM_ELECTRON_LIBRARY_ONLY = '1';
 const { registerIpc } = require('../dist-electron/main.js');
 
 const repoRoot = path.resolve(__dirname, '../..');

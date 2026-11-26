@@ -139,10 +139,23 @@ function createWindow() {
 }
 
 export function registerIpc() {
+  const imageExts = new Set([
+    '.arw', '.nef', '.cr2', '.cr3', '.dng', '.raf', '.orf', '.rw2',
+    '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp',
+  ]);
   ipcMain.handle('pm:getStartupPhoto', () => {
     const arg = process.argv.find((a) => a.startsWith('--open='));
     if (arg) return arg.slice('--open='.length);
-    const bare = process.argv.slice(2).find((a) => !a.startsWith('-') && fs.existsSync(a));
+    const bare = process.argv.slice(1).find((a) => {
+      if (a.startsWith('-')) return false;
+      const ext = path.extname(a).toLowerCase();
+      if (!imageExts.has(ext)) return false;
+      try {
+        return fs.statSync(a).isFile();
+      } catch {
+        return false;
+      }
+    });
     return bare ?? null;
   });
 
@@ -305,7 +318,7 @@ export function registerIpc() {
   });
 }
 
-if (require.main === module) {
+if (process.env.PM_ELECTRON_LIBRARY_ONLY !== '1') {
   void app.whenReady().then(() => {
     registerIpc();
     createWindow();
