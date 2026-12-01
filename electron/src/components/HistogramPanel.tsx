@@ -31,27 +31,23 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({ histR, histG, hi
       ...histLuma.slice(2, 254),
     );
     return {
-      pathR: buildPath(histR, peak, 276, 68),
-      pathG: buildPath(histG, peak, 276, 68),
-      pathB: buildPath(histB, peak, 276, 68),
-      pathL: buildPath(histLuma, peak, 276, 68),
+      pathR: buildPath(histR, peak, 280, 72),
+      pathG: buildPath(histG, peak, 280, 72),
+      pathB: buildPath(histB, peak, 280, 72),
+      pathL: buildPath(histLuma, peak, 280, 72),
     };
   }, [histR, histG, histB, histLuma]);
 
   return (
-    <div className="bg-[#141418] border border-[#2A2A34] rounded-lg p-2">
-      <div className="flex items-center justify-between text-[10px] text-[#8B8B98] mb-1">
-        <span>直方图 (RGB / Luma)</span>
-        <span className="font-mono">sRGB</span>
-      </div>
-      <svg viewBox="0 0 276 68" className="w-full h-[68px] block overflow-hidden rounded bg-[#101013]">
-        <line x1="69" y1="0" x2="69" y2="68" stroke="#22222B" strokeWidth="1" />
-        <line x1="138" y1="0" x2="138" y2="68" stroke="#22222B" strokeWidth="1" />
-        <line x1="207" y1="0" x2="207" y2="68" stroke="#22222B" strokeWidth="1" />
-        <path d={pathL} fill="rgba(220,220,232,0.16)" />
-        <path d={pathR} fill="rgba(224,108,106,0.34)" stroke="rgba(224,108,106,0.75)" strokeWidth="0.9" />
-        <path d={pathG} fill="rgba(123,196,139,0.32)" stroke="rgba(123,196,139,0.75)" strokeWidth="0.9" />
-        <path d={pathB} fill="rgba(116,162,222,0.34)" stroke="rgba(116,162,222,0.75)" strokeWidth="0.9" />
+    <div className="bg-[#0B0B0D] border border-[#242429] rounded overflow-hidden">
+      <svg viewBox="0 0 280 72" className="w-full h-[76px] block">
+        <line x1="70" y1="0" x2="70" y2="72" stroke="#18181D" strokeWidth="1" />
+        <line x1="140" y1="0" x2="140" y2="72" stroke="#18181D" strokeWidth="1" />
+        <line x1="210" y1="0" x2="210" y2="72" stroke="#18181D" strokeWidth="1" />
+        <path d={pathL} fill="rgba(210,210,220,0.14)" />
+        <path d={pathR} fill="rgba(225,58,68,0.34)" stroke="rgba(240,75,85,0.85)" strokeWidth="1" />
+        <path d={pathG} fill="rgba(68,196,95,0.30)" stroke="rgba(84,218,112,0.85)" strokeWidth="1" />
+        <path d={pathB} fill="rgba(56,120,238,0.34)" stroke="rgba(78,142,250,0.85)" strokeWidth="1" />
       </svg>
     </div>
   );

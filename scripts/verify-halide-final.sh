@@ -103,10 +103,10 @@ done
 [[ "$(kv "$protocol_manifest" head_commit)" == "$head_commit" ]] || fail "protocol evidence is from another commit"
 require_line "$REVIEW_FILE" "head_commit=$head_commit"
 
-release_tonecheck="$repo_root/src-tauri/target/release/tonecheck"
+release_tonecheck="$repo_root/rust/target/release/tonecheck"
 release_app="$PM_BUILD_ROOT/pixelmaster-gpui/pixelmaster-gpui"
-debug_worker="$repo_root/src-tauri/target/debug/pm-halide-worker"
-protocol_client="$repo_root/src-tauri/target/debug/halideprotocol"
+debug_worker="$repo_root/rust/target/debug/pm-halide-worker"
+protocol_client="$repo_root/rust/target/debug/halideprotocol"
 aot_manifest="$AOT_BUILD_DIR/aot-build-manifest.txt"
 for file in "$release_tonecheck" "$release_app" "$debug_worker" "$protocol_client" "$aot_manifest" \
   "$RELEASE_DIR/worker.sha256" "$RELEASE_DIR/worker-opencl.sha256" "$RELEASE_DIR/worker-cpu.sha256" \
@@ -261,7 +261,7 @@ if nm -an "$RELEASE_DIR/backend-workers/pm-halide-worker-cpu" | grep -E 'halide_
   fail "release CPU worker unexpectedly contains a GPU runtime"
 fi
 if rg -n '(^|[^[:alnum:]_-])(wgpu|wgpu-hal|pollster)([^[:alnum:]_-]|$)' \
-  src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/*/Cargo.toml >/dev/null; then
+  rust/Cargo.toml rust/Cargo.lock rust/*/Cargo.toml >/dev/null; then
   fail "retired renderer dependency remains in Cargo manifests/lock"
 fi
 [[ -z "$(git ls-files '*.wgsl')" ]] || fail "tracked WGSL files remain"

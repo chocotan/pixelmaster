@@ -26,8 +26,8 @@ cleanup() { rm -rf "$build_root"; }
 trap cleanup EXIT
 export CARGO_TARGET_DIR="$build_root/target"
 
-# Rust compilation uses four jobs; qualified OpenCL AOT generation remains serial.
-CARGO_BUILD_JOBS=4 PM_HALIDE_BUILD_JOBS=1 cargo build --manifest-path src-tauri/Cargo.toml \
+# Rust compilation and OpenCL AOT generation use four jobs.
+CARGO_BUILD_JOBS=4 PM_HALIDE_BUILD_JOBS=4 cargo build --manifest-path rust/Cargo.toml \
   -p pm-halide-worker --no-default-features --features halide-opencl \
   --release --bin pm-halide-worker >"$EVIDENCE_DIR/build.log" 2>&1 || {
   tail -100 "$EVIDENCE_DIR/build.log" >&2
@@ -87,7 +87,7 @@ jq -e '
   exit 4
 }
 
-PM_HALIDE_WORKER="$worker" cargo test --manifest-path src-tauri/Cargo.toml \
+PM_HALIDE_WORKER="$worker" cargo test --manifest-path rust/Cargo.toml \
   -p pm-engine --release --test product_halide_smoke \
   -- --nocapture --test-threads=1 >"$EVIDENCE_DIR/product-smoke.log" 2>&1 || {
   tail -100 "$EVIDENCE_DIR/product-smoke.log" >&2

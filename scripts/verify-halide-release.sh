@@ -117,7 +117,7 @@ backend_workers="$EVIDENCE_DIR/backend-workers"
 if ! scripts/build-halide-backend-workers.sh \
   --out "$backend_workers" --cuda-authority "$AOT_BUILD_DIR" \
   >"$EVIDENCE_DIR/worker-build.log" 2>&1 \
-  || ! cargo build --manifest-path src-tauri/Cargo.toml \
+  || ! cargo build --manifest-path rust/Cargo.toml \
     -p pm-engine --release --bin tonecheck \
     >>"$EVIDENCE_DIR/worker-build.log" 2>&1; then
   tail -100 "$EVIDENCE_DIR/worker-build.log" >&2
@@ -148,7 +148,7 @@ jq -e \
 worker="$backend_workers/pm-halide-worker-cuda"
 opencl_worker="$backend_workers/pm-halide-worker-opencl"
 cpu_worker="$backend_workers/pm-halide-worker-cpu"
-tonecheck="$repo_root/src-tauri/target/release/tonecheck"
+tonecheck="$repo_root/rust/target/release/tonecheck"
 for binary in "$worker" "$opencl_worker" "$cpu_worker" "$tonecheck"; do
   [[ -x "$binary" ]] || fail "release binary missing: $binary"
 done
@@ -394,7 +394,7 @@ log "[u8] feature-on worker process smoke (fault/protocol contracts)"
 # binary above remains the packaging authority.
 export PM_HALIDE_WORKER="$worker"
 export PM_HALIDE_AOT_BUILD_DIR="$AOT_BUILD_DIR"
-if ! cargo test --manifest-path src-tauri/Cargo.toml \
+if ! cargo test --manifest-path rust/Cargo.toml \
   -p pm-halide-worker --features halide-aot --test worker_smoke \
   -- --nocapture --test-threads=1 \
   >"$EVIDENCE_DIR/worker-smoke.log" 2>&1; then
@@ -408,7 +408,7 @@ fi
 log "[u8] worker smoke passed"
 
 log "[u8] CUDA product Halide process smoke"
-if ! cargo test --manifest-path src-tauri/Cargo.toml \
+if ! cargo test --manifest-path rust/Cargo.toml \
   -p pm-engine --release --test product_halide_smoke \
   -- --nocapture --test-threads=1 \
   >"$EVIDENCE_DIR/product-smoke.log" 2>&1; then
@@ -419,7 +419,7 @@ chmod 600 "$EVIDENCE_DIR/product-smoke.log"
 log "[u8] CUDA product smoke passed"
 
 log "[u8] CPU product preview/export smoke"
-if ! PM_HALIDE_WORKER="$cpu_worker" cargo test --manifest-path src-tauri/Cargo.toml \
+if ! PM_HALIDE_WORKER="$cpu_worker" cargo test --manifest-path rust/Cargo.toml \
   -p pm-engine --release --test product_halide_smoke \
   -- --nocapture --test-threads=1 \
   >"$EVIDENCE_DIR/product-smoke-cpu.log" 2>&1; then
@@ -431,7 +431,7 @@ log "[u8] CPU product smoke passed"
 
 if [[ "$opencl_runtime_available" == true ]]; then
   log "[u8] OpenCL product preview/export smoke"
-  if ! PM_HALIDE_WORKER="$opencl_worker" cargo test --manifest-path src-tauri/Cargo.toml \
+  if ! PM_HALIDE_WORKER="$opencl_worker" cargo test --manifest-path rust/Cargo.toml \
     -p pm-engine --release --test product_halide_smoke \
     -- --nocapture --test-threads=1 \
     >"$EVIDENCE_DIR/product-smoke-opencl.log" 2>&1; then

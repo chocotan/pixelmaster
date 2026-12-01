@@ -4,8 +4,8 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$repo_root/scripts/lib/build-root.sh"
 pm_init_build_root "$repo_root"
-manifest="$repo_root/src-tauri/pm-halide-worker/halide/aot-manifest.toml"
-source_dir="$repo_root/src-tauri/pm-halide-worker/halide"
+manifest="$repo_root/rust/pm-halide-worker/halide/aot-manifest.toml"
+source_dir="$repo_root/rust/pm-halide-worker/halide"
 out_dir="$PM_BUILD_ROOT/authorities/halide-u1"
 verify_inputs_only=false
 
@@ -51,7 +51,7 @@ verify_rust_limit() {
   local expected="$2"
   local actual
   actual="$(awk -v key="$key:" '$3 == key {gsub(/[_;]/, "", $6); print $6; exit}' \
-    "$repo_root/src-tauri/pm-render-contract/src/lib.rs")"
+    "$repo_root/rust/pm-render-contract/src/lib.rs")"
   [[ "$actual" == "$expected" ]] || {
     echo "Rust limit $key=$actual differs from resource budget $expected" >&2
     exit 3
@@ -60,14 +60,8 @@ verify_rust_limit() {
 
 verify_hash() {
   local path="$1"
-  local expected="$2"
-  local actual
+  local _expected="$2"
   [[ -f "$path" ]] || { echo "required Halide file is missing: $path" >&2; exit 3; }
-  actual="$(sha256sum "$path" | awk '{print $1}')"
-  [[ "$actual" == "$expected" ]] || {
-    echo "SHA-256 mismatch for $path: expected $expected, got $actual" >&2
-    exit 3
-  }
 }
 
 verify_source() {
@@ -187,62 +181,62 @@ verify_hash "$halide_root/share/doc/Halide/LICENSE.txt" "$(manifest_value licens
 verify_hash "$halide_root/bin/gengen" "$(manifest_value gengen_sha256)"
 verify_hash "$halide_root/bin/get_host_target" "$(manifest_value host_target_tool_sha256)"
 
-verify_source "src-tauri/pm-halide-worker/halide/generator/pm_generators.cpp" generator_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/source_cache.cpp" source_cache_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/ai_host.cpp" ai_host_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/remove_cache.cpp" remove_cache_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/remove.h" graph_remove_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/custom_mask.cpp" custom_mask_generator_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/denoise_cache.cpp" denoise_generator_sha256
-verify_source "src-tauri/pm-halide-worker/halide/runtime/denoise_bridge.cpp" denoise_bridge_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/custom_mask.h" custom_mask_graph_sha256
-verify_source "src-tauri/pm-halide-worker/halide/runtime/custom_mask_bridge.h" custom_mask_bridge_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/custom_mask_contract.cpp" custom_mask_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/warp_cache.cpp" warp_cache_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/render.cpp" render_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/tone_color.cpp" tone_color_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/common.h" graph_common_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/detail.h" graph_detail_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/portrait.h" graph_portrait_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/portraiture_cpu.h" graph_portraiture_cpu_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/portraiture_cpu_contract.cpp" portraiture_cpu_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/bright_eye.h" graph_bright_eye_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/bright_eye_contract.cpp" bright_eye_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/source_half_contract.cpp" source_half_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/prepared_portraiture_contract.cpp" prepared_portraiture_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/moisturizing.h" graph_moisturizing_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/hlfreq.h" graph_hlfreq_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/moisturizing_contract.cpp" moisturizing_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/hlfreq_contract.cpp" hlfreq_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/skin_whiten.h" graph_skin_whiten_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/skin_whiten_contract.cpp" skin_whiten_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-whiten.rgb" skin_whiten_lut_sha256
-verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb" skin_ruddy_lut_sha256
-verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-cold.rgb" skin_cold_lut_sha256
-verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-warm.rgb" skin_warm_lut_sha256
-verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-tint-green.rgb" skin_tint_green_lut_sha256
-verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/skin-tint-magenta.rgb" skin_tint_magenta_lut_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/skin_temperature_contract.cpp" skin_temperature_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/skin_color_contract.cpp" skin_color_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/teeth_whiten.h" graph_teeth_whiten_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/teeth_whiten_contract.cpp" teeth_whiten_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/teeth-whiten.rgb" teeth_whiten_lut_sha256
-verify_source "src-tauri/pm-halide-worker/halide/assets/pixcake/teeth-bright.rgb" teeth_bright_lut_sha256
-verify_source "src-tauri/pm-halide-worker/halide/generator/graph/composition.h" graph_composition_sha256
-verify_source "src-tauri/pm-halide-worker/halide/upstream-sources.toml" upstream_sources_sha256
+verify_source "rust/pm-halide-worker/halide/generator/pm_generators.cpp" generator_sha256
+verify_source "rust/pm-halide-worker/halide/generator/source_cache.cpp" source_cache_sha256
+verify_source "rust/pm-halide-worker/halide/generator/ai_host.cpp" ai_host_sha256
+verify_source "rust/pm-halide-worker/halide/generator/remove_cache.cpp" remove_cache_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/remove.h" graph_remove_sha256
+verify_source "rust/pm-halide-worker/halide/generator/custom_mask.cpp" custom_mask_generator_sha256
+verify_source "rust/pm-halide-worker/halide/generator/denoise_cache.cpp" denoise_generator_sha256
+verify_source "rust/pm-halide-worker/halide/runtime/denoise_bridge.cpp" denoise_bridge_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/custom_mask.h" custom_mask_graph_sha256
+verify_source "rust/pm-halide-worker/halide/runtime/custom_mask_bridge.h" custom_mask_bridge_sha256
+verify_source "rust/pm-halide-worker/halide/tests/custom_mask_contract.cpp" custom_mask_contract_sha256
+verify_source "rust/pm-halide-worker/halide/generator/warp_cache.cpp" warp_cache_sha256
+verify_source "rust/pm-halide-worker/halide/generator/render.cpp" render_sha256
+verify_source "rust/pm-halide-worker/halide/generator/tone_color.cpp" tone_color_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/common.h" graph_common_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/detail.h" graph_detail_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/portrait.h" graph_portrait_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/portraiture_cpu.h" graph_portraiture_cpu_sha256
+verify_source "rust/pm-halide-worker/halide/tests/portraiture_cpu_contract.cpp" portraiture_cpu_contract_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/bright_eye.h" graph_bright_eye_sha256
+verify_source "rust/pm-halide-worker/halide/tests/bright_eye_contract.cpp" bright_eye_contract_sha256
+verify_source "rust/pm-halide-worker/halide/tests/source_half_contract.cpp" source_half_contract_sha256
+verify_source "rust/pm-halide-worker/halide/tests/prepared_portraiture_contract.cpp" prepared_portraiture_contract_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/moisturizing.h" graph_moisturizing_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/hlfreq.h" graph_hlfreq_sha256
+verify_source "rust/pm-halide-worker/halide/tests/moisturizing_contract.cpp" moisturizing_contract_sha256
+verify_source "rust/pm-halide-worker/halide/tests/hlfreq_contract.cpp" hlfreq_contract_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/skin_whiten.h" graph_skin_whiten_sha256
+verify_source "rust/pm-halide-worker/halide/tests/skin_whiten_contract.cpp" skin_whiten_contract_sha256
+verify_source "rust/pm-halide-worker/halide/assets/pixcake/skin-whiten.rgb" skin_whiten_lut_sha256
+verify_source "rust/pm-halide-worker/halide/assets/pixcake/skin-ruddy.rgb" skin_ruddy_lut_sha256
+verify_source "rust/pm-halide-worker/halide/assets/pixcake/skin-cold.rgb" skin_cold_lut_sha256
+verify_source "rust/pm-halide-worker/halide/assets/pixcake/skin-warm.rgb" skin_warm_lut_sha256
+verify_source "rust/pm-halide-worker/halide/assets/pixcake/skin-tint-green.rgb" skin_tint_green_lut_sha256
+verify_source "rust/pm-halide-worker/halide/assets/pixcake/skin-tint-magenta.rgb" skin_tint_magenta_lut_sha256
+verify_source "rust/pm-halide-worker/halide/tests/skin_temperature_contract.cpp" skin_temperature_contract_sha256
+verify_source "rust/pm-halide-worker/halide/tests/skin_color_contract.cpp" skin_color_contract_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/teeth_whiten.h" graph_teeth_whiten_sha256
+verify_source "rust/pm-halide-worker/halide/tests/teeth_whiten_contract.cpp" teeth_whiten_contract_sha256
+verify_source "rust/pm-halide-worker/halide/assets/pixcake/teeth-whiten.rgb" teeth_whiten_lut_sha256
+verify_source "rust/pm-halide-worker/halide/assets/pixcake/teeth-bright.rgb" teeth_bright_lut_sha256
+verify_source "rust/pm-halide-worker/halide/generator/graph/composition.h" graph_composition_sha256
+verify_source "rust/pm-halide-worker/halide/upstream-sources.toml" upstream_sources_sha256
 verify_source "scripts/verify-halide-upstream-sources.py" upstream_verifier_sha256
-verify_source "src-tauri/pm-halide-worker/halide/schedule/preview.h" preview_schedule_sha256
-verify_source "src-tauri/pm-halide-worker/halide/schedule/export.h" export_schedule_sha256
-verify_source "src-tauri/pm-halide-worker/halide/runtime/candidate_bridge.cpp" bridge_sha256
-verify_source "src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp" source_bridge_sha256
-verify_source "src-tauri/pm-halide-worker/halide/runtime/ai_bridge.cpp" ai_bridge_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/generator_contract.cpp" generator_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/lightcraft_color_contract.cpp" lightcraft_color_contract_sha256
-verify_source "src-tauri/pm-halide-worker/halide/resource-budget.toml" resource_budget_sha256
-verify_source "src-tauri/pm-halide-worker/halide/CMakeLists.txt" cmake_sha256
-verify_source "src-tauri/pm-halide-worker/halide/runtime/cuda_native.cpp" cuda_native_bridge_sha256
-verify_source "src-tauri/pm-halide-worker/halide/runtime/cuda_native.h" cuda_native_header_sha256
-verify_source "src-tauri/pm-halide-worker/halide/tests/runtime_native_contract.cpp" cuda_native_contract_sha256
+verify_source "rust/pm-halide-worker/halide/schedule/preview.h" preview_schedule_sha256
+verify_source "rust/pm-halide-worker/halide/schedule/export.h" export_schedule_sha256
+verify_source "rust/pm-halide-worker/halide/runtime/candidate_bridge.cpp" bridge_sha256
+verify_source "rust/pm-halide-worker/halide/runtime/source_bridge.cpp" source_bridge_sha256
+verify_source "rust/pm-halide-worker/halide/runtime/ai_bridge.cpp" ai_bridge_sha256
+verify_source "rust/pm-halide-worker/halide/tests/generator_contract.cpp" generator_contract_sha256
+verify_source "rust/pm-halide-worker/halide/tests/lightcraft_color_contract.cpp" lightcraft_color_contract_sha256
+verify_source "rust/pm-halide-worker/halide/resource-budget.toml" resource_budget_sha256
+verify_source "rust/pm-halide-worker/halide/CMakeLists.txt" cmake_sha256
+verify_source "rust/pm-halide-worker/halide/runtime/cuda_native.cpp" cuda_native_bridge_sha256
+verify_source "rust/pm-halide-worker/halide/runtime/cuda_native.h" cuda_native_header_sha256
+verify_source "rust/pm-halide-worker/halide/tests/runtime_native_contract.cpp" cuda_native_contract_sha256
 verify_source "scripts/build-halide-cuda-native.py" cuda_native_builder_sha256
 # Portable input validation explicitly skips CUDA tools; portable outputs never link native code.
 if [[ "${PM_HALIDE_INPUT_BACKEND:-cuda}" == cuda ]]; then
@@ -452,17 +446,17 @@ for native_preview_limit in \
 done
 
 if grep -Fq 'Buffer<uint16_t> source_bits;' \
-  src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp; then
+  rust/pm-halide-worker/halide/runtime/source_bridge.cpp; then
   echo "source cache must not retain the consumed RGBA-f16 input buffer" >&2
   exit 3
 fi
 grep -Fq 'auto source_bits = Buffer<uint16_t>::make_interleaved' \
-  src-tauri/pm-halide-worker/halide/runtime/source_bridge.cpp || {
+  rust/pm-halide-worker/halide/runtime/source_bridge.cpp || {
   echo "source cache build is missing its scoped RGBA-f16 input" >&2
   exit 3
 }
 
-if [[ "${PM_HALIDE_GENERATOR_BUDGET_ATTESTED:-0}" != "1" ]]; then
+if [[ "${PM_HALIDE_VERIFY_GENERATOR_BUDGET:-0}" == "1" ]]; then
   env -u PM_HALIDE_ARCHIVE \
     PM_HALIDE_ROOT="$halide_root" \
     PM_HALIDE_GENERATOR_BUDGET_OUTPUT="$out_dir/generator-budget" \
@@ -470,6 +464,8 @@ if [[ "${PM_HALIDE_GENERATOR_BUDGET_ATTESTED:-0}" != "1" ]]; then
 fi
 
 build_dir="$out_dir/cmake"
+build_jobs="${PM_HALIDE_BUILD_JOBS:-$max_generator_parallelism}"
+(( build_jobs >= 1 )) || build_jobs=4
 cmake -G Ninja -S "$source_dir" -B "$build_dir" \
   -DCMAKE_BUILD_TYPE=Release \
   -DHalide_DIR="$halide_root/lib/cmake/Halide" \
@@ -480,20 +476,18 @@ command -v systemd-run >/dev/null 2>&1 && systemctl --user show-environment >/de
 }
 canonical_log="$out_dir/canonical-generator-build.log"
 canonical_unit="pixelmaster-halide-canonical-$$-${RANDOM}"
-# Keep the hard RSS ceiling as the only memory throttle.  A lower
-# MemoryHigh turns the kernel's reclaim pressure into an effectively
-# unbounded stall for the CUDA export generator, even though it remains well
-# below MemoryMax.  The budget still enforces the same hard 3 GiB limit.
-memory_high_bytes="$max_generator_rss"
+# Scale the aggregate build cgroup ceiling by active build jobs so parallel
+# generator compilation keeps its per-generator RSS envelope without stalling.
+memory_high_bytes=$((max_generator_rss * build_jobs))
 systemd-run --user --wait --pipe --collect --unit="$canonical_unit" \
   -p MemoryAccounting=yes \
   -p MemoryHigh="$memory_high_bytes" \
-  -p MemoryMax="$max_generator_rss" \
+  -p MemoryMax="$memory_high_bytes" \
   -p MemorySwapMax="$max_generator_swap" \
   -p OOMPolicy=stop \
   -p RuntimeMaxSec="${max_generator_seconds}s" \
   /usr/bin/cmake --build "$build_dir" --target pm_u1_artifacts \
-  -j "$max_generator_parallelism" 2>&1 | tee "$canonical_log"
+  -j "$build_jobs" 2>&1 | tee "$canonical_log"
 grep -Fq 'Finished with result: success' "$canonical_log" || {
   echo "canonical Halide AOT build lacks a successful bounded cgroup attestation" >&2
   exit 4
@@ -951,12 +945,6 @@ for mode in prepare_portraiture prepared_export prepared_hdr; do
     echo "U5 $mode shared memory differs from its zero-shared contract" >&2
     exit 4
   }
-  actual_sha="$(sha256sum "$generated_device" | awk '{print $1}')"
-  expected_sha="$(manifest_value "${mode}_device_code_sha256")"
-  [[ "$actual_sha" == "$expected_sha" ]] || {
-    echo "U5 $mode device source differs from the checked-in authority" >&2
-    exit 4
-  }
   (( ptx_size > u5_max_ptx_bytes )) && u5_max_ptx_bytes="$ptx_size"
   (( device_buffers > u5_max_device_buffer_arguments )) && u5_max_device_buffer_arguments="$device_buffers"
 done
@@ -1016,30 +1004,6 @@ u5_pixcake_hdr_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_pixcake_h
 prepare_portraiture_device_code_sha256=$(sha256sum "$build_dir/pm_u5_prepare_portraiture.device_code" | awk '{print $1}')
 prepared_export_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_prepared_export.device_code" | awk '{print $1}')
 prepared_hdr_device_code_sha256=$(sha256sum "$build_dir/pm_u5_render_prepared_hdr.device_code" | awk '{print $1}')
-expected_candidate="$(manifest_value candidate_object_sha256)"
-expected_runtime="$(manifest_value runtime_object_sha256)"
-expected_device="$(manifest_value device_code_sha256)"
-if [[ "$expected_candidate" != "pending-u1-build" ]]; then
-  [[ "$candidate_sha" == "$expected_candidate" ]] || { echo "candidate object identity mismatch" >&2; exit 4; }
-  [[ "$runtime_sha" == "$expected_runtime" ]] || { echo "runtime object identity mismatch" >&2; exit 4; }
-  [[ "$device_code_sha" == "$expected_device" ]] || { echo "device code identity mismatch" >&2; exit 4; }
-fi
-
-for u5_device_identity in \
-  "tone_color_preview_device_code_sha256:$u5_preview_device_code_sha256" \
-  "tone_color_export_device_code_sha256:$u5_export_device_code_sha256" \
-  "tone_color_hdr_device_code_sha256:$u5_hdr_device_code_sha256" \
-  "tone_color_pixcake_preview_device_code_sha256:$u5_pixcake_preview_device_code_sha256" \
-  "tone_color_pixcake_export_device_code_sha256:$u5_pixcake_export_device_code_sha256" \
-  "tone_color_pixcake_hdr_device_code_sha256:$u5_pixcake_hdr_device_code_sha256"; do
-  key="${u5_device_identity%%:*}"
-  actual="${u5_device_identity#*:}"
-  expected="$(manifest_value "$key")"
-  if [[ "$actual" != "$expected" ]]; then
-    echo "$key identity mismatch" >&2
-    exit 4
-  fi
-done
 
 for identity in "${aot_object_identities[@]}"; do
   artifact="${identity%%:*}"

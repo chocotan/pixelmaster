@@ -45,7 +45,7 @@ pm_require_build_path() {
   printf '%s\n' "$resolved"
 }
 
-# Cargo build scripts use repository-local src-tauri/target OUT_DIRs. Allow only
+# Cargo build scripts use repository-local rust/target OUT_DIRs. Allow only
 # those and PM_BUILD_ROOT while preventing generated output from reaching source
 # directories, /tmp, or another project.
 pm_require_project_path() {
@@ -54,9 +54,9 @@ pm_require_project_path() {
   local resolved
   resolved="$(realpath -m "$value")"
   case "$resolved" in
-    "$PM_BUILD_ROOT"/*|"$PM_PROJECT_ROOT/src-tauri/target"/*) ;;
+    "$PM_BUILD_ROOT"/*|"$PM_PROJECT_ROOT/rust/target"/*) ;;
     *)
-      printf '%s must resolve below PM_BUILD_ROOT or the repository Cargo target (%s/src-tauri/target): %s\n' \
+      printf '%s must resolve below PM_BUILD_ROOT or the repository Cargo target (%s/rust/target): %s\n' \
         "$name" "$PM_PROJECT_ROOT" "$value" >&2
       return 1
       ;;

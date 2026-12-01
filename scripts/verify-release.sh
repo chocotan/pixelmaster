@@ -17,29 +17,23 @@ if [[ ! -d "$PM_RAW_CORPUS" || ! -f "$PM_RAW_CORPUS/manifest.json" ]]; then
 fi
 export PM_RAW_CORPUS
 
-printf '%s\n' '[release] native Qt6 UI build'
-pnpm build
-
-printf '%s\n' '[release] Rust workspace, including mandatory manifested RAW goldens'
-cargo test --manifest-path src-tauri/Cargo.toml --workspace
+printf '%s\n' '[release] Rust workspace tests, including mandatory manifested RAW goldens'
+cargo test --manifest-path rust/Cargo.toml --workspace
 
 printf '%s\n' '[release] product Halide process smoke (requires PM_HALIDE_WORKER + Halide root)'
 if [[ -z "${PM_HALIDE_WORKER:-}" || -z "${PM_HALIDE_ROOT:-}" ]]; then
   echo "verify:release requires PM_HALIDE_WORKER and PM_HALIDE_ROOT; refusing to silently skip the Halide smoke gate" >&2
   exit 2
 fi
-cargo test --manifest-path src-tauri/Cargo.toml -p pm-engine --release --test product_halide_smoke -- --nocapture
+cargo test --manifest-path rust/Cargo.toml -p pm-engine --release --test product_halide_smoke -- --nocapture
 
-printf '%s\n' '[release] native pm-engine release library'
-cargo build --manifest-path src-tauri/Cargo.toml -p pm-engine --release
+printf '%s\n' '[release] Electron N-API, typecheck, unit tests, and frontend bundle'
+pnpm run electron:build:napi
+pnpm run electron:test
+pnpm run electron:build
 
-if [[ -z "${PM_QT_SMOKE_RAW:-}" ]]; then
-  echo "verify:release requires PM_QT_SMOKE_RAW to point at a real RAW file; refusing to silently skip the Qt smoke gate" >&2
-  exit 2
-fi
-printf '%s\n' '[release] Qt real RAW smoke'
-QT_QPA_PLATFORM=offscreen ./build/qt-build/pixelmaster-qt \
-  "$PM_QT_SMOKE_RAW" --grab "$PM_BUILD_ROOT/validation/qt-release-smoke.png"
+printf '%s\n' '[release] Electron headless E2E smoke'
+xvfb-run -a ./electron/node_modules/.bin/electron ./electron/scripts/smoke-e2e.cjs
 
 git diff --check
 printf '%s\n' '[release] all mandatory gates passed'

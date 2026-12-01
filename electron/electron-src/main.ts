@@ -3,10 +3,10 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 interface NativeAddon {
-  PixelMasterBridge: new () => {
+  PixelMasterBridge: new (configJson?: string) => {
     probeBackend(): Promise<unknown>;
     loadPhoto(photoPath: string): Promise<unknown>;
-    analyzeCurrentPhoto(): Promise<unknown>;
+    analyzeCurrentPhoto(force?: boolean): Promise<unknown>;
     renderPreview(
       paramsJson: string,
       curvesJson: string | null,
@@ -24,6 +24,25 @@ interface NativeAddon {
       histB: number[];
       histLuma: number[];
     }>;
+    renderRegion(
+      paramsJson: string,
+      curvesJson: string | null,
+      localCurvesJson: string | null,
+      originX: number,
+      originY: number,
+      width: number,
+      height: number,
+      neutralCompare: boolean | null,
+    ): Promise<{
+      originX: number;
+      originY: number;
+      width: number;
+      height: number;
+      fullWidth: number;
+      fullHeight: number;
+      rgba: Buffer;
+      gpuMs: number;
+    }>;
     getLocalOverlay(mask: number, semantic: number): Promise<{ width: number; height: number; rgba: Buffer } | null>;
     applyCustomMasks(documentJson: string, cropJson: string | null): Promise<boolean>;
     applyRemoveOperation(operationJson: string): Promise<number>;
@@ -36,7 +55,9 @@ interface NativeAddon {
       localCurvesJson: string | null,
       format: string,
       quality: number,
+      dcpProfilePath?: string | null,
     ): Promise<unknown>;
+    setDcpProfile(dcpPath: string | null, amount: number): Promise<boolean>;
   };
   defaultAdjustParamsJson(): string;
   readThumbnailJpeg(photoPath: string, maxEdge: number): Buffer;
@@ -51,6 +72,11 @@ interface NativeAddon {
   savePresetFile(name: string, paramsJson: string, curvesJson: string | null): unknown;
   applyPresetFile(presetPath: string, currentParamsJson: string): unknown;
   deletePresetFile(presetPath: string): boolean;
+  listDcpProfileDirs(): string[];
+  addDcpProfileDir(dir: string): string[];
+  removeDcpProfileDir(dir: string): string[];
+  importDcpProfileFiles(paths: string[]): unknown[];
+  listDcpProfiles(cameraMake: string | null, cameraModel: string | null): unknown[];
 }
 
 function loadNativeAddon(): NativeAddon {
@@ -91,6 +117,35 @@ function configureRuntimeEnv() {
         }
       }
       if (process.env.ORT_DYLIB_PATH) break;
+    }
+  }
+  if (!process.env.PM_RUNTIME_DIR && !process.env.PM_HALIDE_WORKER) {
+    for (const r of roots) {
+      const candidates = [
+        path.resolve(r, 'runtime'),
+        path.resolve(r, 'build/backend-workers-v50'),
+        path.resolve(r, 'build/backend-workers-v49'),
+        path.resolve(r, 'build/halide-workers'),
+      ];
+      const runtime = candidates.find((dir) =>
+        ['cuda', 'opencl', 'cpu'].some((backend) =>
+          fs.existsSync(path.join(dir, `pm-halide-worker-${backend}`)) ||
+          fs.existsSync(path.join(dir, 'workers', `pm-halide-worker-${backend}`)),
+        ),
+      );
+      if (runtime) {
+        process.env.PM_RUNTIME_DIR = runtime;
+        break;
+      }
+    }
+  }
+  if (!app.isPackaged && !process.env.PM_STUDENT_MODELS) {
+    for (const r of roots) {
+      const exports = path.resolve(r, 'ml/exports');
+      if (fs.existsSync(path.join(exports, 'student-models-strength100.json'))) {
+        process.env.PM_STUDENT_MODELS = exports;
+        break;
+      }
     }
   }
   if (!process.env.PM_MODELS) {
@@ -174,9 +229,9 @@ export function registerIpc() {
     return b.loadPhoto(photoPath);
   });
 
-  ipcMain.handle('pm:analyzePhoto', async () => {
+  ipcMain.handle('pm:analyzePhoto', async (_e, force?: boolean) => {
     const { bridge: b } = ensureBridge();
-    return b.analyzeCurrentPhoto();
+    return b.analyzeCurrentPhoto(force ?? false);
   });
 
   ipcMain.handle(
@@ -210,6 +265,45 @@ export function registerIpc() {
         histG: out.histG,
         histB: out.histB,
         histLuma: out.histLuma,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    'pm:renderRegion',
+    async (
+      _e,
+      req: {
+        paramsJson: string;
+        curvesJson: string | null;
+        localCurvesJson: string | null;
+        originX: number;
+        originY: number;
+        width: number;
+        height: number;
+        neutralCompare: boolean;
+      },
+    ) => {
+      const { bridge: b } = ensureBridge();
+      const out = await b.renderRegion(
+        req.paramsJson,
+        req.curvesJson,
+        req.localCurvesJson,
+        req.originX,
+        req.originY,
+        req.width,
+        req.height,
+        req.neutralCompare,
+      );
+      return {
+        originX: out.originX,
+        originY: out.originY,
+        width: out.width,
+        height: out.height,
+        fullWidth: out.fullWidth,
+        fullHeight: out.fullHeight,
+        rgba: new Uint8Array(out.rgba.buffer, out.rgba.byteOffset, out.rgba.byteLength),
+        gpuMs: out.gpuMs,
       };
     },
   );
@@ -256,6 +350,7 @@ export function registerIpc() {
         localCurvesJson: string | null;
         format: string;
         quality: number;
+        dcpProfilePath?: string | null;
       },
     ) => {
       const { bridge: b } = ensureBridge();
@@ -266,9 +361,26 @@ export function registerIpc() {
         req.localCurvesJson,
         req.format,
         req.quality,
+        req.dcpProfilePath ?? null,
       );
     },
   );
+
+  ipcMain.handle('pm:profiles:list', (_e, cameraMake: string | null, cameraModel: string | null) =>
+    ensureBridge().addon.listDcpProfiles(cameraMake ?? null, cameraModel ?? null),
+  );
+  ipcMain.handle('pm:profiles:dirs', () => ensureBridge().addon.listDcpProfileDirs());
+  ipcMain.handle('pm:profiles:addDir', (_e, dir: string) => ensureBridge().addon.addDcpProfileDir(dir));
+  ipcMain.handle('pm:profiles:removeDir', (_e, dir: string) =>
+    ensureBridge().addon.removeDcpProfileDir(dir),
+  );
+  ipcMain.handle('pm:profiles:importFiles', (_e, paths: string[]) =>
+    ensureBridge().addon.importDcpProfileFiles(paths),
+  );
+  ipcMain.handle('pm:profiles:setDcp', async (_e, dcpPath: string | null, amount: number) => {
+    const { bridge: b } = ensureBridge();
+    return b.setDcpProfile(dcpPath ?? null, amount);
+  });
 
   ipcMain.handle('pm:readThumbnail', (_e, photoPath: string, maxEdge: number) => {
     const { addon: a } = ensureBridge();
@@ -309,9 +421,42 @@ export function registerIpc() {
     return res.canceled ? [] : res.filePaths;
   });
 
+  ipcMain.handle('pm:dialog:openPhotosFolder', async () => {
+    const res = await dialog.showOpenDialog({
+      title: '导入图片文件夹',
+      properties: ['openDirectory'],
+    });
+    if (res.canceled || !res.filePaths[0]) return [];
+    const exts = new Set(['.arw', '.nef', '.cr2', '.cr3', '.dng', '.raf', '.orf', '.rw2', '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp']);
+    const dir = res.filePaths[0];
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      return entries
+        .filter((e) => e.isFile() && exts.has(path.extname(e.name).toLowerCase()))
+        .map((e) => path.join(dir, e.name))
+        .sort();
+    } catch {
+      return [];
+    }
+  });
+
+  ipcMain.handle('pm:dialog:openDcpFiles', async () => {
+    const res = await dialog.showOpenDialog({
+      title: '导入 DNG 相机配置文件 (.dcp)',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        {
+          name: 'DNG Camera Profiles',
+          extensions: ['dcp'],
+        },
+      ],
+    });
+    return res.canceled ? [] : res.filePaths;
+  });
+
   ipcMain.handle('pm:dialog:pickFolder', async () => {
     const res = await dialog.showOpenDialog({
-      title: '选择导出目录',
+      title: '选择目录',
       properties: ['openDirectory', 'createDirectory'],
     });
     return res.canceled ? null : res.filePaths[0] ?? null;

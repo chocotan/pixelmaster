@@ -114,6 +114,14 @@ export interface AdjustParams {
   blemish: number;
   keepTexture: number;
   neutralGrayStereoscopic: number;
+  studentTextured: number;
+  studentNeutralGray: number;
+  studentBlemish: number;
+  studentFlw: number;
+  studentFaceSkinUnify: number;
+  studentBodyHLSmooth: number;
+  studentBodyNeutralGray: number;
+  studentEyeHxs: number;
   deoil: number;
   skinTexture: number;
   skinGlow: number;
@@ -186,6 +194,9 @@ export interface LoadedPhotoInfo {
   height: number;
   format: string;
   camera: string;
+  cameraMake: string;
+  cameraModel: string;
+  isRaw: boolean;
   lens: string;
   iso: string;
   aperture: string;
@@ -193,6 +204,20 @@ export interface LoadedPhotoInfo {
   focal: string;
   exposureBias: number;
   asShotWb: number[] | null;
+  /** Analysis restored from the persistent cache for this photo, if any. */
+  aiAnalysis?: AiAnalysisSummary | null;
+}
+
+export interface DcpProfileInfo {
+  id: string;
+  name: string;
+  cameraModel: string;
+  path: string;
+  matched: boolean;
+  dualIlluminant: boolean;
+  hasHueSat: boolean;
+  hasLookTable: boolean;
+  hasToneCurve: boolean;
 }
 
 export interface AiAnalysisSummary {
@@ -203,6 +228,8 @@ export interface AiAnalysisSummary {
   facesCount: number;
   posesCount: number;
   hasMasks: boolean;
+  /** True when no model ran and the result came from the persistent cache. */
+  fromCache: boolean;
   warnings: string[];
 }
 
@@ -215,6 +242,17 @@ export interface RenderFrame {
   histG: number[];
   histB: number[];
   histLuma: number[];
+}
+
+export interface RegionFrame {
+  originX: number;
+  originY: number;
+  width: number;
+  height: number;
+  fullWidth: number;
+  fullHeight: number;
+  rgba: Uint8Array;
+  gpuMs: number;
 }
 
 export interface ProjectSummary {
@@ -236,16 +274,35 @@ export interface PhotoRecord {
   params: AdjustParams;
   curves: CurveBank;
   localCurves?: Record<string, CurveBank>;
+  dcpProfilePath?: string | null;
+  customMasks?: unknown;
 }
 
-export type InspectorTab = 'adjust' | 'portrait' | 'local' | 'crop' | 'remove';
+export type InspectorTab = 'adjust' | 'portrait' | 'clothes' | 'background' | 'crop' | 'history';
+export type AdjustSubMode = 'full' | 'local';
+export type CanvasToolMode = 'none' | 'liquify' | 'remove';
+export type WorkspaceMode = 'library' | 'retouch';
+export type PhotoPickFlag = 'pending' | 'picked' | 'rejected';
+
+export interface PhotoMetaState {
+  rating: number;
+  flag: PhotoPickFlag;
+}
+
+export interface ExportTaskRecord {
+  id: string;
+  fileName: string;
+  status: 'running' | 'done' | 'error';
+  detail: string;
+}
 
 export interface PixelMasterElectronApi {
   getStartupPhoto(): Promise<string | null>;
   probeBackend(): Promise<BackendInfo>;
   defaultParamsJson(): Promise<string>;
   loadPhoto(photoPath: string): Promise<LoadedPhotoInfo>;
-  analyzePhoto(): Promise<AiAnalysisSummary>;
+  /** `force` re-runs the models and overwrites the cached analysis. */
+  analyzePhoto(force?: boolean): Promise<AiAnalysisSummary>;
   renderPreview(req: {
     paramsJson: string;
     curvesJson: string | null;
@@ -254,6 +311,16 @@ export interface PixelMasterElectronApi {
     maxHeight: number;
     neutralCompare: boolean;
   }): Promise<RenderFrame>;
+  renderRegion(req: {
+    paramsJson: string;
+    curvesJson: string | null;
+    localCurvesJson: string | null;
+    originX: number;
+    originY: number;
+    width: number;
+    height: number;
+    neutralCompare: boolean;
+  }): Promise<RegionFrame>;
   getLocalOverlay(mask: number, semantic: number): Promise<{ width: number; height: number; rgba: Uint8Array } | null>;
   applyCustomMasks(docJson: string, cropJson: string | null): Promise<boolean>;
   applyRemove(opJson: string): Promise<number>;
@@ -266,7 +333,14 @@ export interface PixelMasterElectronApi {
     localCurvesJson: string | null;
     format: string;
     quality: number;
+    dcpProfilePath?: string | null;
   }): Promise<{ outPath: string; width: number; height: number; ms: number; bytesWritten: number }>;
+  listDcpProfiles(cameraMake?: string | null, cameraModel?: string | null): Promise<DcpProfileInfo[]>;
+  listDcpProfileDirs(): Promise<string[]>;
+  addDcpProfileDir(dir: string): Promise<string[]>;
+  removeDcpProfileDir(dir: string): Promise<string[]>;
+  importDcpProfileFiles(paths: string[]): Promise<DcpProfileInfo[]>;
+  setDcpProfile(dcpPath: string | null, amount: number): Promise<boolean>;
   readThumbnail(photoPath: string, maxEdge?: number): Promise<string>;
   listProjects(): Promise<ProjectSummary[]>;
   createProject(name: string): Promise<string>;
@@ -280,6 +354,8 @@ export interface PixelMasterElectronApi {
   applyPreset(presetPath: string, currentParamsJson: string): Promise<PresetItem>;
   deletePreset(presetPath: string): Promise<boolean>;
   openPhotosDialog(): Promise<string[]>;
+  openPhotosFolderDialog(): Promise<string[]>;
+  openDcpFilesDialog(): Promise<string[]>;
   pickFolderDialog(): Promise<string | null>;
 }
 

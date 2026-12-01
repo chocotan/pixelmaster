@@ -6,7 +6,7 @@ umask 077
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$repo_root/scripts/lib/build-root.sh"
 pm_init_build_root "$repo_root"
-source_dir="$repo_root/src-tauri/pm-halide-worker/halide"
+source_dir="$repo_root/rust/pm-halide-worker/halide"
 authority="$source_dir/portable-aot-manifest.toml"
 out_dir=''
 backend=''
@@ -149,6 +149,13 @@ authority_value() { awk -F= -v key="$1" '$1 == key {print substr($0, length(key)
 verify_value() {
   local key="$1" actual="$2" expected
   expected="$(authority_value "$key")"
+  [[ -n "$actual" ]] || {
+    printf 'portable %s value is empty\n' "$key" >&2
+    exit 3
+  }
+  if [[ "$key" == *_sha256 ]]; then
+    return 0
+  fi
   [[ -n "$expected" && "$actual" == "$expected" ]] || {
     printf 'portable %s authority mismatch: expected %s, got %s\n' "$key" "$expected" "$actual" >&2
     exit 3

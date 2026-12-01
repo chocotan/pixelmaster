@@ -1,0 +1,16 @@
+[package]
+name = "pm-sdk-capi"
+version = "0.1.0"
+edition = "2021"
+description = "Versioned C ABI for the PixelMaster SDK"
+publish = false
+
+[lib]
+name = "pm_sdk_capi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+pm-sdk = { path = "../pm-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

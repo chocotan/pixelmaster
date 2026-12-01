@@ -26,9 +26,9 @@ export PM_HALIDE_SOAK_REPORT_DIR="$evidence" PM_HALIDE_SOAK_SECONDS="$seconds"
 export PM_HALIDE_SOAK_INTERVAL_SECONDS="$interval" PM_HALIDE_RUN_SOAK=1
 unset PM_HALIDE_WORKER_LOG PM_HALIDE_DEV_AOT_DIR PM_HALIDE_TEST_MAPPING_CAPACITY PM_HALIDE_TEST_RENDER_FAILURES
 # Only build the Rust client/test; the supplied final worker and its manifest are immutable inputs.
-cargo test --manifest-path src-tauri/Cargo.toml -p pm-engine --release \
+cargo test --manifest-path rust/Cargo.toml -p pm-engine --release \
   --test product_halide_soak --no-run >"$evidence/build.log" 2>&1
-cargo test --manifest-path src-tauri/Cargo.toml -p pm-engine --release \
+cargo test --manifest-path rust/Cargo.toml -p pm-engine --release \
   --test product_halide_soak -- --nocapture --test-threads=1 >"$evidence/test.log" 2>&1
 python3 - "$evidence/report.json" <<'PY'
 import json, sys

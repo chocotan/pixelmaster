@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { RotateCcw } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, Info, Link2, RotateCcw } from 'lucide-react';
 
 interface ResetSliderProps {
   label: string;
@@ -10,7 +10,15 @@ interface ResetSliderProps {
   defaultValue: number;
   unit?: string;
   isAi?: boolean;
+  badge?: string;
+  hint?: string;
+  isModified?: boolean;
+  onReset?: () => void;
   trackColors?: string[];
+  hasSubPanel?: boolean;
+  subPanelOpen?: boolean;
+  onToggleSubPanel?: () => void;
+  disabled?: boolean;
   onChange: (value: number, commit: boolean) => void;
 }
 
@@ -23,15 +31,43 @@ export const ResetSlider: React.FC<ResetSliderProps> = ({
   defaultValue,
   unit,
   isAi,
+  badge,
+  hint,
+  isModified,
+  onReset,
   trackColors,
+  hasSubPanel,
+  subPanelOpen,
+  onToggleSubPanel,
+  disabled,
   onChange,
 }) => {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const suppressNextChangeRef = useRef(false);
+  const lastResetAtRef = useRef(0);
   const span = Math.max(max - min, 1e-6);
   const pct = Math.min(100, Math.max(0, ((value - min) / span) * 100));
   const defPct = Math.min(100, Math.max(0, ((defaultValue - min) / span) * 100));
-  const changed = Math.abs(value - defaultValue) > Math.max(step * 0.25, 1e-4);
+  const changed = isModified ?? Math.abs(value - defaultValue) > Math.max(step * 0.25, 1e-4);
+
+  const triggerReset = () => {
+    if (disabled) return;
+    lastResetAtRef.current = Date.now();
+    suppressNextChangeRef.current = false;
+    if (onReset) {
+      onReset();
+    } else {
+      onChange(defaultValue, true);
+    }
+  };
+
+  const handleDoubleClickReset = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (Date.now() - lastResetAtRef.current > 80) {
+      triggerReset();
+    }
+  };
 
   const formatted =
     step < 0.2
@@ -53,31 +89,46 @@ export const ResetSlider: React.FC<ResetSliderProps> = ({
     : undefined;
 
   return (
-    <div className="group py-1.5 select-none">
-      <div className="flex items-center justify-between text-[11px] mb-1">
-        <div className="flex items-center gap-1.5 min-w-0">
+    <div className={`group py-1 select-none ${disabled ? 'opacity-50' : ''}`}>
+      <div
+        className="flex items-center justify-between text-[11px] leading-tight mb-1"
+        onDoubleClick={handleDoubleClickReset}
+      >
+        <div className="flex items-center gap-1 min-w-0">
           <span
-            className="truncate text-[#D2D2DA] group-hover:text-[#ECECEF] cursor-pointer"
-            onDoubleClick={() => onChange(defaultValue, true)}
-            title="双击重置为默认值"
+            className={`truncate cursor-pointer transition-colors ${
+              changed ? 'text-[#F3F3F7]' : 'text-[#A6A6B0] group-hover:text-[#E6E6EC]'
+            }`}
+            title={hint ?? '双击滑块或名称重置为默认值'}
           >
             {label}
           </span>
-          {isAi && (
-            <span className="px-1 py-px text-[9px] leading-none rounded bg-[#2D2818] text-[#FFDD4C] border border-[#6E5F28]/70 font-medium shrink-0">
+          {badge && (
+            <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#44444E] text-[#9A9AA6] bg-[#141416] shrink-0">
+              {badge}
+            </span>
+          )}
+          {!badge && isAi && (
+            <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#4E3C22] text-[#E5A93B] bg-[#241E14] shrink-0">
               AI
             </span>
           )}
+          {hint && (
+            <span title={hint} className="text-[#6E6E78] hover:text-[#B4B4C0] shrink-0 cursor-help">
+              <Info className="w-2.5 h-2.5" />
+            </span>
+          )}
         </div>
+
         <div className="flex items-center gap-1 shrink-0">
-          {changed && (
+          {changed && !disabled && (
             <button
               type="button"
-              onClick={() => onChange(defaultValue, true)}
-              className="opacity-0 group-hover:opacity-100 text-[#8B8B98] hover:text-[#FFDD4C] transition-opacity"
+              onClick={triggerReset}
+              className="opacity-0 group-hover:opacity-100 text-[#7A7A86] hover:text-[#EE2B5B] transition-opacity"
               title="重置"
             >
-              <RotateCcw className="w-3 h-3" />
+              <RotateCcw className="w-2.5 h-2.5" />
             </button>
           )}
           {editing ? (
@@ -91,33 +142,58 @@ export const ResetSlider: React.FC<ResetSliderProps> = ({
                 if (e.key === 'Enter') commitText();
                 if (e.key === 'Escape') setEditing(false);
               }}
-              className="w-14 bg-[#121215] border border-[#FFDD4C] rounded px-1 py-0 text-right text-[11px] text-[#ECECEF] outline-none font-mono"
+              className="w-12 bg-[#101012] border border-[#EE2B5B] rounded px-1 py-0 text-right text-[11px] text-[#F2F2F5] outline-none font-mono"
             />
           ) : (
             <button
               type="button"
+              disabled={disabled}
               onClick={() => {
                 setDraft(formatted);
                 setEditing(true);
               }}
-              className={`min-w-[44px] text-right font-mono tabular-nums px-1 rounded hover:bg-[#2A2A34] ${
-                changed ? 'text-[#FFDD4C]' : 'text-[#8B8B98]'
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                setEditing(false);
+                triggerReset();
+              }}
+              className={`min-w-[32px] text-right font-mono tabular-nums px-0.5 rounded hover:bg-[#26262C] ${
+                changed ? 'text-[#F3F3F7]' : 'text-[#8C8C96]'
               }`}
             >
               {formatted}
-              {unit ? ` ${unit}` : ''}
+              {unit ? `${unit}` : ''}
+            </button>
+          )}
+          {hasSubPanel && onToggleSubPanel && (
+            <button
+              type="button"
+              onClick={onToggleSubPanel}
+              className="text-[#7E7E8A] hover:text-[#F2F2F5] p-0.5 -mr-1"
+              title={subPanelOpen ? '收起子项' : '展开子项'}
+            >
+              {subPanelOpen ? (
+                <ChevronDown className="w-3 h-3" />
+              ) : (
+                <ChevronRight className="w-3 h-3" />
+              )}
             </button>
           )}
         </div>
       </div>
-      <div className="relative h-4 flex items-center">
+
+      <div
+        className="relative h-3.5 flex items-center"
+        onDoubleClick={handleDoubleClickReset}
+        title="双击滑块重置为默认值"
+      >
         <div
-          className="w-full h-1 rounded-full relative overflow-hidden bg-[#2C2C36]"
+          className="w-full h-[2px] rounded-full relative overflow-hidden bg-[#35353C]"
           style={trackBg ? { background: trackBg } : undefined}
         >
           {!trackBg && (
             <div
-              className="absolute top-0 bottom-0 bg-[#FFDD4C]/85"
+              className="absolute top-0 bottom-0 bg-[#E6E6EC]"
               style={{
                 left: `${Math.min(pct, defPct)}%`,
                 width: `${Math.abs(pct - defPct)}%`,
@@ -131,12 +207,196 @@ export const ResetSlider: React.FC<ResetSliderProps> = ({
           max={max}
           step={step}
           value={value}
-          onChange={(e) => onChange(Number.parseFloat(e.target.value), false)}
-          onMouseUp={(e) => onChange(Number.parseFloat((e.target as HTMLInputElement).value), true)}
+          disabled={disabled}
+          onMouseDown={(e) => {
+            if (e.detail >= 2) {
+              suppressNextChangeRef.current = true;
+            }
+          }}
+          onChange={(e) => {
+            if (!suppressNextChangeRef.current) {
+              onChange(Number.parseFloat(e.target.value), false);
+            }
+          }}
+          onMouseUp={(e) => {
+            if (e.detail >= 2 || suppressNextChangeRef.current) {
+              triggerReset();
+              return;
+            }
+            onChange(Number.parseFloat((e.target as HTMLInputElement).value), true);
+          }}
           onKeyUp={(e) => onChange(Number.parseFloat((e.target as HTMLInputElement).value), true)}
-          onDoubleClick={() => onChange(defaultValue, true)}
+          onDoubleClick={handleDoubleClickReset}
           className="pm-range absolute inset-0 w-full h-full"
         />
+      </div>
+    </div>
+  );
+};
+
+interface TuringSwitchProps {
+  label: string;
+  checked: boolean;
+  badge?: string;
+  hint?: string;
+  expandable?: boolean;
+  expanded?: boolean;
+  onToggleExpand?: () => void;
+  onChange: (next: boolean) => void;
+}
+
+export const TuringSwitch: React.FC<TuringSwitchProps> = ({
+  label,
+  checked,
+  badge,
+  hint,
+  expandable,
+  expanded,
+  onToggleExpand,
+  onChange,
+}) => (
+  <div className="flex items-center justify-between py-1.5 select-none">
+    <div
+      className="flex items-center gap-1 min-w-0 cursor-pointer"
+      onClick={() => expandable && onToggleExpand?.()}
+    >
+      {expandable && (
+        <span className="text-[#8C8C96]">
+          {expanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
+        </span>
+      )}
+      <span className="text-[11px] text-[#C4C4CE] truncate">{label}</span>
+      {badge && (
+        <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#44444E] text-[#9A9AA6] bg-[#141416] shrink-0">
+          {badge}
+        </span>
+      )}
+      {hint && (
+        <span title={hint} className="text-[#6E6E78] hover:text-[#B4B4C0] shrink-0 cursor-help">
+          <Info className="w-2.5 h-2.5" />
+        </span>
+      )}
+    </div>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      onClick={() => onChange(!checked)}
+      className={`relative w-7 h-3.5 rounded-full transition-colors shrink-0 ${
+        checked ? 'bg-[#EE2B5B]' : 'bg-[#3A3A42]'
+      }`}
+    >
+      <span
+        className={`absolute top-0.5 w-2.5 h-2.5 rounded-full bg-white transition-transform ${
+          checked ? 'left-[16px]' : 'left-0.5'
+        }`}
+      />
+    </button>
+  </div>
+);
+
+interface LinkedPairSliderProps {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  defaultValue: number;
+  badge?: string;
+  isAi?: boolean;
+  onChange: (value: number, commit: boolean) => void;
+}
+
+export const LinkedPairSlider: React.FC<LinkedPairSliderProps> = ({
+  label,
+  value,
+  min,
+  max,
+  step,
+  defaultValue,
+  badge,
+  isAi,
+  onChange,
+}) => {
+  const [linked, setLinked] = useState(true);
+  const [rightOffset, setRightOffset] = useState(0);
+  const rightVal = linked ? value : Math.min(max, Math.max(min, value + rightOffset));
+
+  const span = Math.max(max - min, 1e-6);
+  const renderMini = (sideLabel: string, curVal: number, onSideChange: (v: number, commit: boolean) => void) => {
+    const pct = Math.min(100, Math.max(0, ((curVal - min) / span) * 100));
+    const defPct = Math.min(100, Math.max(0, ((defaultValue - min) / span) * 100));
+    return (
+      <div className="flex-1 min-w-0">
+        <div className="flex items-center justify-between text-[10px] text-[#8E8E98] mb-0.5">
+          <span>{sideLabel}</span>
+          <span className="font-mono tabular-nums text-[#C4C4CE]">{Math.round(curVal)}</span>
+        </div>
+        <div className="relative h-3.5 flex items-center" onDoubleClick={() => onSideChange(defaultValue, true)}>
+          <div className="w-full h-[2px] rounded-full relative overflow-hidden bg-[#35353C]">
+            <div
+              className="absolute top-0 bottom-0 bg-[#E6E6EC]"
+              style={{
+                left: `${Math.min(pct, defPct)}%`,
+                width: `${Math.abs(pct - defPct)}%`,
+              }}
+            />
+          </div>
+          <input
+            type="range"
+            min={min}
+            max={max}
+            step={step}
+            value={curVal}
+            onChange={(e) => onSideChange(Number.parseFloat(e.target.value), false)}
+            onMouseUp={(e) => onSideChange(Number.parseFloat((e.target as HTMLInputElement).value), true)}
+            className="pm-range absolute inset-0 w-full h-full"
+          />
+        </div>
+      </div>
+    );
+  };
+
+  return (
+    <div className="py-1 select-none">
+      <div className="flex items-center gap-1 text-[11px] text-[#A6A6B0] mb-0.5">
+        <span className="truncate">{label}</span>
+        {badge && (
+          <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#44444E] text-[#9A9AA6] bg-[#141416] shrink-0">
+            {badge}
+          </span>
+        )}
+        {!badge && isAi && (
+          <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#4E3C22] text-[#E5A93B] bg-[#241E14] shrink-0">
+            AI
+          </span>
+        )}
+      </div>
+      <div className="flex items-end gap-1.5">
+        {renderMini('左', value, onChange)}
+        <button
+          type="button"
+          onClick={() => {
+            if (!linked) setRightOffset(0);
+            setLinked((v) => !v);
+          }}
+          title={linked ? '取消左右联动' : '开启左右联动'}
+          className={`mb-0.5 p-1 rounded border text-[10px] transition shrink-0 ${
+            linked
+              ? 'border-[#383842] bg-[#24242A] text-[#E6E6EC]'
+              : 'border-[#2A2A30] bg-[#161618] text-[#6E6E78]'
+          }`}
+        >
+          <Link2 className="w-3 h-3" />
+        </button>
+        {renderMini('右', rightVal, (v, commit) => {
+          if (linked) {
+            onChange(v, commit);
+          } else {
+            setRightOffset(v - value);
+            if (commit) onChange(value, true);
+          }
+        })}
       </div>
     </div>
   );

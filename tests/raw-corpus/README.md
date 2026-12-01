@@ -38,7 +38,7 @@ Generate the measurements for one licensed RAW file:
 
 ```bash
 PM_RAW_CORPUS=/absolute/path/to/photo.ARW \
-  cargo test --manifest-path src-tauri/Cargo.toml -p pm-engine \
+  cargo test --manifest-path rust/Cargo.toml -p pm-engine \
   print_raw_golden_manifest_case -- --ignored --nocapture
 ```
 
@@ -46,7 +46,7 @@ Place the printed case under `cases`, set `decoderRevision` to the current `SOUR
 
 ```bash
 PM_RAW_CORPUS=/absolute/path/to/raw-corpus \
-  cargo test --manifest-path src-tauri/Cargo.toml -p pm-engine \
+  cargo test --manifest-path rust/Cargo.toml -p pm-engine \
   configured_raw_golden_corpus_matches_manifest -- --nocapture
 ```
 

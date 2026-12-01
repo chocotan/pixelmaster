@@ -44,8 +44,26 @@ app.whenReady().then(async () => {
         const c = document.querySelector('canvas');
         return c && c.width > 500 && c.height > 500 ? c : null;
       });
-      const ctx = canvas.getContext('2d');
-      const baselinePx = Array.from(ctx.getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data);
+      const gl = canvas.getContext('webgl2');
+      let baselinePx;
+      if (gl) {
+        const px = new Uint8Array(4);
+        gl.readPixels(
+          Math.floor(canvas.width / 2),
+          canvas.height - 1 - Math.floor(canvas.height / 2),
+          1,
+          1,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          px,
+        );
+        baselinePx = Array.from(px);
+      } else {
+        const ctx = canvas.getContext('2d');
+        baselinePx = Array.from(
+          ctx.getImageData(Math.floor(canvas.width / 2), Math.floor(canvas.height / 2), 1, 1).data,
+        );
+      }
 
       // Run real AI face/pose/mask analysis
       const ai = await window.pixelmaster.analyzePhoto();
@@ -71,6 +89,17 @@ app.whenReady().then(async () => {
         neutralCompare: false,
       });
 
+      const region = await window.pixelmaster.renderRegion({
+        paramsJson: JSON.stringify(adjusted),
+        curvesJson: null,
+        localCurvesJson: null,
+        originX: 512,
+        originY: 512,
+        width: 512,
+        height: 512,
+        neutralCompare: false,
+      });
+
       const exp = await window.pixelmaster.exportPhoto({
         outPath: ${JSON.stringify(outJpg)},
         paramsJson: JSON.stringify(adjusted),
@@ -83,6 +112,7 @@ app.whenReady().then(async () => {
       return {
         canvasWidth: canvas.width,
         canvasHeight: canvas.height,
+        renderer: gl ? 'webgl2' : '2d',
         baselinePx,
         ai,
         hasBodySlim,
@@ -92,6 +122,9 @@ app.whenReady().then(async () => {
         adjHeight: adjFrame.height,
         adjRgbaLen: adjFrame.rgba.length,
         adjGpuMs: adjFrame.gpuMs,
+        regionWidth: region.width,
+        regionHeight: region.height,
+        regionGpuMs: region.gpuMs,
         exp,
       };
     })()

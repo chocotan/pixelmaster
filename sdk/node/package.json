@@ -1,0 +1,10 @@
+{
+  "name": "@pixelmaster/sdk",
+  "version": "0.1.0",
+  "description": "Headless PixelMaster Node SDK backed by the shared Rust processing session",
+  "main": "index.cjs",
+  "types": "index.d.ts",
+  "engines": { "node": ">=18" },
+  "files": ["index.cjs", "index.d.ts", "native", "README.md", "examples", "test"],
+  "scripts": { "test": "node --test test/*.test.cjs" }
+}

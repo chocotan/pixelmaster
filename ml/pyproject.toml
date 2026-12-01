@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "turing-retouch-sdk"
+version = "0.1.0"
+description = "图灵精修 (Turing) retouch SDK over recovered ONNX models: 中性灰 / 质感磨皮 / 祛瑕疵 / 均肤, plus dataset pair generation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Research use only — see README (model provenance & limitations)"}
+dependencies = [
+  "numpy>=1.24",
+  "opencv-python>=4.8",
+  "onnxruntime>=1.16",
+  "onnx>=1.14",
+]
+
+[project.scripts]
+turing-retouch = "turing_sdk.cli:main"
+
+[tool.setuptools]
+packages = ["turing_sdk"]
+
+[tool.setuptools.package-data]
+turing_sdk = ["py.typed"]

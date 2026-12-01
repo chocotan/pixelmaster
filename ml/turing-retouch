@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Thin wrapper so `./turing-retouch …` works from the repo without installing the package.
+# Equivalent to `python3 -m turing_sdk.cli …`. Models are resolved relative to the repo root.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export PYTHONPATH="$HERE${PYTHONPATH:+:$PYTHONPATH}"
+exec python3 -m turing_sdk.cli "$@"

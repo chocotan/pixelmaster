@@ -49,7 +49,7 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
   };
 
   return (
-    <div className="space-y-2.5">
+    <div className="space-y-2">
       <div className="flex items-center justify-between gap-2">
         <button
           type="button"
@@ -57,8 +57,8 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
           onClick={onTogglePicking}
           className={`flex-1 py-1.5 px-2.5 rounded border text-xs flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
             picking
-              ? 'border-[#FFDD4C] bg-[#2D2818] text-[#FFDD4C]'
-              : 'border-[#323240] bg-[#23232C] text-[#D2D2DA] hover:bg-[#2B2B36]'
+              ? 'border-[#EE2B5B] bg-[#2D1820] text-[#EE2B5B]'
+              : 'border-[#2E2E36] bg-[#222226] text-[#D2D2DA] hover:bg-[#2A2A30]'
           }`}
         >
           <Pipette className="w-3.5 h-3.5" />
@@ -79,8 +79,8 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
                   onClick={() => setSelectedIdx(idx)}
                   className={`flex items-center gap-1.5 px-2 py-1 rounded border text-[10px] cursor-pointer ${
                     idx === activeIdx
-                      ? 'border-[#FFDD4C] bg-[#2B2616] text-[#ECECEF]'
-                      : 'border-[#2E2E3A] bg-[#141418] text-[#9E9EAA]'
+                      ? 'border-[#EE2B5B] bg-[#2B1920] text-[#ECECEF]'
+                      : 'border-[#2E2E36] bg-[#141416] text-[#9E9EAA]'
                   }`}
                 >
                   <span
@@ -94,7 +94,7 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
                       e.stopPropagation();
                       removePoint(idx);
                     }}
-                    className="text-[#888894] hover:text-[#E06C6A]"
+                    className="text-[#888894] hover:text-[#EE2B5B]"
                     title="移除该点颜色选区"
                   >
                     <Trash2 className="w-3 h-3" />
@@ -105,7 +105,7 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
           </div>
 
           {activePoint && (
-            <div className="pt-1 border-t border-[#262630]">
+            <div className="pt-1 border-t border-[#26262C]">
               <ResetSlider
                 label="色相偏移"
                 value={activePoint.hueShift}
@@ -134,13 +134,40 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
                 onChange={(val, commit) => updatePoint(activeIdx, { lumShift: val }, commit)}
               />
               <ResetSlider
-                label="选区容差范围"
+                label="选区总范围"
                 value={activePoint.range}
                 min={0}
                 max={100}
                 step={1}
                 defaultValue={50}
                 onChange={(val, commit) => updatePoint(activeIdx, { range: val }, commit)}
+              />
+              <ResetSlider
+                label="色相容差"
+                value={activePoint.hueRange}
+                min={0}
+                max={100}
+                step={1}
+                defaultValue={50}
+                onChange={(val, commit) => updatePoint(activeIdx, { hueRange: val }, commit)}
+              />
+              <ResetSlider
+                label="饱和度容差"
+                value={activePoint.satRange}
+                min={0}
+                max={100}
+                step={1}
+                defaultValue={50}
+                onChange={(val, commit) => updatePoint(activeIdx, { satRange: val }, commit)}
+              />
+              <ResetSlider
+                label="明度容差"
+                value={activePoint.lumRange}
+                min={0}
+                max={100}
+                step={1}
+                defaultValue={50}
+                onChange={(val, commit) => updatePoint(activeIdx, { lumRange: val }, commit)}
               />
             </div>
           )}

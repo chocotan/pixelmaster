@@ -100,7 +100,7 @@ export PM_HALIDE_WORKER PM_HALIDE_CANONICAL_AOT_DIR
 export PM_VISUAL_BACKEND="$backend"
 export PM_TONECHECK_SAVE_FRAMES=1
 
-cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin tonecheck -- \
+cargo run --manifest-path rust/Cargo.toml -p pm-engine --release --bin tonecheck -- \
   --preset-manifest "$manifest" "$raw" "$actual_dir"
 
 find "$run_dir" -type d -exec chmod 700 {} +
@@ -132,15 +132,15 @@ common=(
 
 case "$mode" in
   compare)
-    cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin visualcheck -- \
+    cargo run --manifest-path rust/Cargo.toml -p pm-engine --release --bin visualcheck -- \
       compare "${common[@]}"
     ;;
   approve)
-    cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin visualcheck -- \
+    cargo run --manifest-path rust/Cargo.toml -p pm-engine --release --bin visualcheck -- \
       approve "${common[@]}" --reason "$PM_VISUAL_APPROVAL_REASON"
     ;;
   reapprove)
-    cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin visualcheck -- \
+    cargo run --manifest-path rust/Cargo.toml -p pm-engine --release --bin visualcheck -- \
       approve "${common[@]}" --reason "$PM_VISUAL_APPROVAL_REASON" --replace --rebind
     ;;
 esac

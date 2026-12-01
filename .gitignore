@@ -1,7 +1,9 @@
 node_modules/
 /build/
-src-tauri/target/
+rust/target/
+rust/build/
 *.log
+*.zip
 models/
 example-raw/
 example-arw/
@@ -9,9 +11,17 @@ example-arw/
 .pi-subagents/
 .pi/
 .learnings/
+.ralph/
 tests/visual-artifacts/
-
-# engine debug artifacts
-src-tauri/build/
-gpui/target/
 **/target/
+**/__pycache__/
+.pytest_cache/
+ml/.pytest_cache/
+ml/data/
+ml/models/
+ml/exports/
+ml/runs/
+ml/runs-*/
+ml/evaluations/
+ml/logs/
+ml/build/

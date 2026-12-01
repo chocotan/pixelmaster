@@ -23,7 +23,7 @@ fi
 
 if [[ "${1:-}" != "--release" ]]; then
   PM_RAW_CORPUS="$raw_path" \
-    cargo test --manifest-path src-tauri/Cargo.toml -p pm-engine decode::tests -- --nocapture
+    cargo test --manifest-path rust/Cargo.toml -p pm-engine decode::tests -- --nocapture
   exit 0
 fi
 
@@ -36,5 +36,5 @@ PM_RAW_CORPUS="$corpus_dir" pnpm verify:release
 output_dir="${PM_TONECHECK_OUTPUT:-$build_root/tonecheck}"
 output_dir="$(pm_require_mutable_build_path PM_TONECHECK_OUTPUT "$output_dir")"
 rm -rf "$output_dir"
-cargo run --manifest-path src-tauri/Cargo.toml -p pm-engine --release --bin tonecheck -- \
+cargo run --manifest-path rust/Cargo.toml -p pm-engine --release --bin tonecheck -- \
   "$raw_path" "$output_dir"

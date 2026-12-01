@@ -6,7 +6,7 @@ umask 077
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$repo_root/scripts/lib/build-root.sh"
 pm_init_build_root "$repo_root"
-source_dir="$repo_root/src-tauri/pm-halide-worker/halide"
+source_dir="$repo_root/rust/pm-halide-worker/halide"
 out_dir="$PM_BUILD_ROOT/dev/halide-cuda"
 skip_tests="${PM_HALIDE_DEV_SKIP_TESTS:-false}"
 while (($#)); do
@@ -186,7 +186,7 @@ cargo_target="$out_dir/cargo"
 PM_HALIDE_DEV_AOT_DIR="$out_dir" \
 PM_HALIDE_ROOT="$halide_root" \
 CARGO_TARGET_DIR="$cargo_target" \
-  cargo build --manifest-path "$repo_root/src-tauri/Cargo.toml" \
+  cargo build --manifest-path "$repo_root/rust/Cargo.toml" \
     -p pm-halide-worker --no-default-features --features halide-aot \
     --bin pm-halide-worker
 worker="$cargo_target/debug/pm-halide-worker"

@@ -2,50 +2,74 @@
 
 :root {
   color-scheme: dark;
+  --pm-bg-canvas: #000000;
+  --pm-bg-chrome: #18181a;
+  --pm-bg-panel: #1a1a1c;
+  --pm-bg-elevated: #222226;
+  --pm-border: #26262b;
+  --pm-accent: #ee2b5b;
+  --pm-accent-hover: #ff3c6d;
+  --pm-gold: #e5a93b;
 }
 
 * {
   box-sizing: border-box;
 }
 
+body {
+  margin: 0;
+  background: #111113;
+  color: #eaeaf0;
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 4px;
+  height: 4px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #141418;
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #30303a;
-  border-radius: 3px;
+  background: #33333a;
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #464656;
+  background: #4b4b56;
 }
 
+/* Turing-style hairline slider with hollow ring thumb */
 input[type='range'].pm-range {
   -webkit-appearance: none;
   appearance: none;
   background: transparent;
   cursor: pointer;
+  margin: 0;
+}
+
+input[type='range'].pm-range:focus {
+  outline: none;
 }
 
 input[type='range'].pm-range::-webkit-slider-thumb {
   -webkit-appearance: none;
   appearance: none;
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   border-radius: 9999px;
-  background: #ececef;
-  border: 2px solid #141418;
-  box-shadow: 0 0 0 1px rgba(255, 221, 76, 0.55);
-  transition: transform 0.1s ease, background-color 0.1s ease;
+  background: #1a1a1c;
+  border: 2px solid #f2f2f5;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
+  transition: transform 0.1s ease, border-color 0.1s ease, background-color 0.1s ease;
 }
 
-input[type='range'].pm-range::-webkit-slider-thumb:hover {
-  transform: scale(1.15);
-  background: #ffdd4c;
+input[type='range'].pm-range:hover::-webkit-slider-thumb,
+input[type='range'].pm-range:active::-webkit-slider-thumb {
+  transform: scale(1.22);
+  border-color: #ffffff;
+  box-shadow: 0 0 0 2px rgba(238, 43, 91, 0.35);
 }

@@ -40,7 +40,7 @@ build_one_worker() {
   local cargo_jobs="${PM_WORKER_CARGO_JOBS:-8}"
   CARGO_BUILD_JOBS="$cargo_jobs" PM_HALIDE_BUILD_JOBS="$pm_worker_jobs" \
     CARGO_TARGET_DIR="$target_dir" cargo build \
-      --manifest-path "$repo_root/src-tauri/Cargo.toml" \
+      --manifest-path "$repo_root/rust/Cargo.toml" \
       -p pm-halide-worker --no-default-features --features "$features" \
       --release --bin pm-halide-worker >"$log" 2>&1 || {
         tail -100 "$log" >&2

@@ -8,8 +8,8 @@ unset PM_HALIDE_DEV_AOT_DIR
 EVIDENCE_DIR="${PM_HALIDE_U2_EVIDENCE_DIR:-$PM_BUILD_ROOT/evidence/protocol}"
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:?PM_HALIDE_AOT_BUILD_DIR is required for the final feature-on protocol gate}"
 HALIDE_ROOT="${PM_HALIDE_ROOT:?PM_HALIDE_ROOT is required for the final feature-on protocol gate}"
-CARGO_MANIFEST="$ROOT/src-tauri/Cargo.toml"
-TARGET_DIR="$ROOT/src-tauri/target/debug"
+CARGO_MANIFEST="$ROOT/rust/Cargo.toml"
+TARGET_DIR="$ROOT/rust/target/debug"
 
 umask 077
 EVIDENCE_DIR="$(pm_require_mutable_build_path PM_HALIDE_U2_EVIDENCE_DIR "$EVIDENCE_DIR")"
@@ -112,27 +112,27 @@ if [[ ! -s "$EVIDENCE_DIR/test-inventory.txt" ]]; then
 fi
 source_digest="$(
   sha256sum \
-    "$ROOT/src-tauri/pm-render-contract/src/lib.rs" \
-    "$ROOT/src-tauri/pm-render-contract/src/error.rs" \
-    "$ROOT/src-tauri/pm-render-contract/src/lifecycle.rs" \
-    "$ROOT/src-tauri/pm-render-contract/src/mapping.rs" \
-    "$ROOT/src-tauri/pm-render-contract/src/protocol.rs" \
-    "$ROOT/src-tauri/pm-render-contract/tests/protocol_contract.rs" \
-    "$ROOT/src-tauri/pm-render-contract/Cargo.toml" \
-    "$ROOT/src-tauri/pm-halide-worker/src/lib.rs" \
-    "$ROOT/src-tauri/pm-halide-worker/src/main.rs" \
-    "$ROOT/src-tauri/pm-halide-worker/src/runtime.rs" \
-    "$ROOT/src-tauri/pm-halide-worker/src/service.rs" \
-    "$ROOT/src-tauri/pm-halide-worker/tests/worker_smoke.rs" \
-    "$ROOT/src-tauri/pm-halide-worker/build.rs" \
-    "$ROOT/src-tauri/pm-halide-worker/Cargo.toml" \
-    "$ROOT/src-tauri/engine/src/halide_client.rs" \
-    "$ROOT/src-tauri/engine/src/halide_engine.rs" \
-    "$ROOT/src-tauri/engine/src/lib.rs" \
-    "$ROOT/src-tauri/engine/src/bin/halideprotocol.rs" \
-    "$ROOT/src-tauri/engine/Cargo.toml" \
-    "$ROOT/src-tauri/Cargo.toml" \
-    "$ROOT/src-tauri/Cargo.lock" \
+    "$ROOT/rust/pm-render-contract/src/lib.rs" \
+    "$ROOT/rust/pm-render-contract/src/error.rs" \
+    "$ROOT/rust/pm-render-contract/src/lifecycle.rs" \
+    "$ROOT/rust/pm-render-contract/src/mapping.rs" \
+    "$ROOT/rust/pm-render-contract/src/protocol.rs" \
+    "$ROOT/rust/pm-render-contract/tests/protocol_contract.rs" \
+    "$ROOT/rust/pm-render-contract/Cargo.toml" \
+    "$ROOT/rust/pm-halide-worker/src/lib.rs" \
+    "$ROOT/rust/pm-halide-worker/src/main.rs" \
+    "$ROOT/rust/pm-halide-worker/src/runtime.rs" \
+    "$ROOT/rust/pm-halide-worker/src/service.rs" \
+    "$ROOT/rust/pm-halide-worker/tests/worker_smoke.rs" \
+    "$ROOT/rust/pm-halide-worker/build.rs" \
+    "$ROOT/rust/pm-halide-worker/Cargo.toml" \
+    "$ROOT/rust/engine/src/halide_client.rs" \
+    "$ROOT/rust/engine/src/halide_engine.rs" \
+    "$ROOT/rust/engine/src/lib.rs" \
+    "$ROOT/rust/engine/src/bin/halideprotocol.rs" \
+    "$ROOT/rust/engine/Cargo.toml" \
+    "$ROOT/rust/Cargo.toml" \
+    "$ROOT/rust/Cargo.lock" \
     "$ROOT/package.json" \
     "$ROOT/pnpm-lock.yaml" \
     "$ROOT/scripts/verify-halide-protocol.sh" \

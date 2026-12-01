@@ -28,5 +28,5 @@ esac
 output_dir="$(pm_require_mutable_build_path PM_TONECHECK_OUTPUT "$output_dir")"
 raw_file="${PM_RAW_FILE:-$repo_root/example-arw/DSC08947.ARW}"
 
-exec cargo run --manifest-path "$repo_root/src-tauri/Cargo.toml" \
+exec cargo run --manifest-path "$repo_root/rust/Cargo.toml" \
   -p pm-engine --release --bin tonecheck -- "$raw_file" "$output_dir"

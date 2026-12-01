@@ -23,7 +23,7 @@ chmod 600 "$EVIDENCE_DIR/gate.log"
 
 HALIDE_ROOT="${PM_HALIDE_ROOT:-}"
 AOT_BUILD_DIR="${PM_HALIDE_AOT_BUILD_DIR:-}"
-WORKER="${PM_HALIDE_WORKER:-$repo_root/src-tauri/target/release/pm-halide-worker}"
+WORKER="${PM_HALIDE_WORKER:-$repo_root/rust/target/release/pm-halide-worker}"
 
 for entry in \
   "PM_HALIDE_ROOT:$HALIDE_ROOT" \
@@ -88,7 +88,7 @@ if [[ -n "${PM_HALIDE_SOURCE_ROOT:-}" ]]; then
   export PM_HALIDE_SOURCE_ROOT
 fi
 
-if ! cargo test --manifest-path src-tauri/Cargo.toml \
+if ! cargo test --manifest-path rust/Cargo.toml \
   -p pm-engine --release --test product_halide_long_session \
   product_halide_survives_fifty_photos_and_five_hundred_seeded_updates -- --exact --nocapture >"$raw_log" 2>&1; then
   tail -120 "$raw_log" >&2
@@ -97,14 +97,14 @@ fi
 if ! grep -F 'test result: ok. 1 passed; 0 failed' "$raw_log" >/dev/null; then
   fail "long-session Cargo log lacks the exact one-test pass marker"
 fi
-debug_worker="$repo_root/src-tauri/target/debug/pm-halide-worker"
-if ! cargo build --manifest-path src-tauri/Cargo.toml \
+debug_worker="$repo_root/rust/target/debug/pm-halide-worker"
+if ! cargo build --manifest-path rust/Cargo.toml \
   -p pm-halide-worker --features halide-aot --bin pm-halide-worker >>"$sidecar_log" 2>&1; then
   tail -120 "$sidecar_log" >&2
   fail "feature-on debug worker build for sidecar recovery failed"
 fi
 if ! PM_HALIDE_WORKER="$debug_worker" PM_HALIDE_RUN_SIDECAR_RECOVERY=1 \
-  cargo test --manifest-path src-tauri/Cargo.toml \
+  cargo test --manifest-path rust/Cargo.toml \
   -p pm-engine --test product_halide_long_session \
   rejected_sidecar_revision_does_not_poison_explicit_retry -- --exact --nocapture >"$sidecar_log" 2>&1; then
   tail -120 "$sidecar_log" >&2

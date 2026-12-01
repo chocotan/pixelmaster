@@ -29,13 +29,13 @@ cleanup() {
 trap cleanup EXIT INT TERM
 scripts/build-halide-pipeline.sh --out "$preflight_dir"
 
-cargo build --manifest-path src-tauri/Cargo.toml \
+cargo build --manifest-path rust/Cargo.toml \
   -p pm-halide-worker --features halide-aot --release
-cargo build --manifest-path src-tauri/Cargo.toml \
+cargo build --manifest-path rust/Cargo.toml \
   -p pm-engine --bin halidecandidate --release
 
-worker="$repo_root/src-tauri/target/release/pm-halide-worker"
-candidate="$repo_root/src-tauri/target/release/halidecandidate"
+worker="$repo_root/rust/target/release/pm-halide-worker"
+candidate="$repo_root/rust/target/release/halidecandidate"
 build_dir="$(HL_GPU_DEVICE=0 "$worker" aot-build-dir)"
 cmp "$preflight_dir/aot-build-manifest.txt" "$build_dir/aot-build-manifest.txt"
 

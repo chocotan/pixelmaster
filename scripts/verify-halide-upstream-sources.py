@@ -154,7 +154,7 @@ def validate_ledger(
         fail("upstream ledger must contain the exact approved reference set")
     seen: set[str] = set()
     repo_root = project_root
-    halide_dir = repo_root / "src-tauri/pm-halide-worker/halide"
+    halide_dir = repo_root / "rust/pm-halide-worker/halide"
     if not halide_dir.is_dir():
         fail("project root does not contain the PixelMaster Halide source tree")
     for source in sources:

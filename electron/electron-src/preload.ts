@@ -5,7 +5,7 @@ export const api = {
   probeBackend: () => ipcRenderer.invoke('pm:probeBackend'),
   defaultParamsJson: () => ipcRenderer.invoke('pm:defaultParamsJson'),
   loadPhoto: (photoPath: string) => ipcRenderer.invoke('pm:loadPhoto', photoPath),
-  analyzePhoto: () => ipcRenderer.invoke('pm:analyzePhoto'),
+  analyzePhoto: (force?: boolean) => ipcRenderer.invoke('pm:analyzePhoto', force ?? false),
   renderPreview: (req: {
     paramsJson: string;
     curvesJson: string | null;
@@ -14,6 +14,16 @@ export const api = {
     maxHeight: number;
     neutralCompare: boolean;
   }) => ipcRenderer.invoke('pm:renderPreview', req),
+  renderRegion: (req: {
+    paramsJson: string;
+    curvesJson: string | null;
+    localCurvesJson: string | null;
+    originX: number;
+    originY: number;
+    width: number;
+    height: number;
+    neutralCompare: boolean;
+  }) => ipcRenderer.invoke('pm:renderRegion', req),
   getLocalOverlay: (mask: number, semantic: number) =>
     ipcRenderer.invoke('pm:getLocalOverlay', mask, semantic),
   applyCustomMasks: (docJson: string, cropJson: string | null) =>
@@ -29,7 +39,16 @@ export const api = {
     localCurvesJson: string | null;
     format: string;
     quality: number;
+    dcpProfilePath?: string | null;
   }) => ipcRenderer.invoke('pm:exportPhoto', req),
+  listDcpProfiles: (cameraMake?: string | null, cameraModel?: string | null) =>
+    ipcRenderer.invoke('pm:profiles:list', cameraMake ?? null, cameraModel ?? null),
+  listDcpProfileDirs: () => ipcRenderer.invoke('pm:profiles:dirs'),
+  addDcpProfileDir: (dir: string) => ipcRenderer.invoke('pm:profiles:addDir', dir),
+  removeDcpProfileDir: (dir: string) => ipcRenderer.invoke('pm:profiles:removeDir', dir),
+  importDcpProfileFiles: (paths: string[]) => ipcRenderer.invoke('pm:profiles:importFiles', paths),
+  setDcpProfile: (dcpPath: string | null, amount: number) =>
+    ipcRenderer.invoke('pm:profiles:setDcp', dcpPath, amount),
   readThumbnail: (photoPath: string, maxEdge = 240) =>
     ipcRenderer.invoke('pm:readThumbnail', photoPath, maxEdge),
   listProjects: () => ipcRenderer.invoke('pm:projects:list'),
@@ -49,6 +68,8 @@ export const api = {
     ipcRenderer.invoke('pm:presets:apply', presetPath, currentParamsJson),
   deletePreset: (presetPath: string) => ipcRenderer.invoke('pm:presets:delete', presetPath),
   openPhotosDialog: () => ipcRenderer.invoke('pm:dialog:openPhotos'),
+  openPhotosFolderDialog: () => ipcRenderer.invoke('pm:dialog:openPhotosFolder'),
+  openDcpFilesDialog: () => ipcRenderer.invoke('pm:dialog:openDcpFiles'),
   pickFolderDialog: () => ipcRenderer.invoke('pm:dialog:pickFolder'),
 };
 
