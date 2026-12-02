@@ -68,11 +68,16 @@ fn main() {
     for dir in &lib_dirs {
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
-    let raw_lib_name = if target_os == "windows"
-        && lib_dirs.iter().any(|d| d.join("libraw.lib").exists())
-        && !lib_dirs.iter().any(|d| d.join("raw.lib").exists())
-    {
-        "libraw"
+    let raw_lib_name = if target_os == "windows" {
+        if lib_dirs.iter().any(|d| d.join("raw.lib").exists()) {
+            "raw"
+        } else if lib_dirs.iter().any(|d| d.join("raw_r.lib").exists()) {
+            "raw_r"
+        } else if lib_dirs.iter().any(|d| d.join("libraw.lib").exists()) {
+            "libraw"
+        } else {
+            "raw_r"
+        }
     } else {
         "raw"
     };
