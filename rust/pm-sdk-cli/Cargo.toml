@@ -1,0 +1,17 @@
+[package]
+name = "pm-sdk-cli"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone PixelMaster image processing command line client"
+publish = false
+
+[[bin]]
+name = "pixelmaster"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff"] }
+pm-sdk = { path = "../pm-sdk" }
+serde = "1"
+serde_json = "1"

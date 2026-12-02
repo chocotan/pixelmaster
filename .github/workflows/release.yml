@@ -1,0 +1,245 @@
+name: Release (Linux / macOS / Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag override (e.g. v0.1.0); empty uses ref name"
+        type: string
+        default: ""
+      draft:
+        description: "Publish as draft GitHub Release (manual dispatch only)"
+        type: boolean
+        default: false
+      bundle_models:
+        description: "Bundle AI models from Hugging Face (chocotan2026/pixelmaster) into installers"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  HF_MODEL_REPO: chocotan2026/pixelmaster
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            rust_target: x86_64-unknown-linux-gnu
+            eb_flags: --linux --x64
+          - label: macOS Apple Silicon (arm64)
+            os: macos-14
+            platform: macos
+            arch: arm64
+            rust_target: aarch64-apple-darwin
+            eb_flags: --mac --arm64
+          - label: macOS Intel (x64)
+            os: macos-13
+            platform: macos
+            arch: x64
+            rust_target: x86_64-apple-darwin
+            eb_flags: --mac --x64
+          - label: Windows x64
+            os: windows-latest
+            platform: windows
+            arch: x64
+            rust_target: x86_64-pc-windows-msvc
+            eb_flags: --win --x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native dependencies (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake rpm
+
+      - name: Install native dependencies (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          brew install libraw jpeg-turbo llvm cmake
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
+
+      - name: Install native dependencies (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          vcpkg install libraw:x64-windows libjpeg-turbo:x64-windows
+          echo "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
+          echo "VCPKG_DEFAULT_TRIPLET=x64-windows" >> $env:GITHUB_ENV
+          echo "LIBRAW_DIR=$env:VCPKG_ROOT\installed\x64-windows" >> $env:GITHUB_ENV
+          $env:VCPKG_ROOT + "\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: electron/pnpm-lock.yaml
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Sync version from tag or input
+        shell: bash
+        run: |
+          RAW_TAG="${{ inputs.version || github.ref_name }}"
+          VER="${RAW_TAG#v}"
+          if [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            node -e "
+              const fs = require('fs');
+              for (const p of ['package.json', 'electron/package.json']) {
+                const pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
+                pkg.version = process.argv[1];
+                fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
+              }
+            " "$VER"
+            echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
+          else
+            VER=$(node -p "require('./electron/package.json').version")
+            echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download runtime AI models from Hugging Face
+        if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        shell: bash
+        run: |
+          python3 -m pip install --quiet --upgrade "huggingface_hub>=0.26"
+          python3 - <<'PY'
+          import os
+          from huggingface_hub import snapshot_download
+
+          repo_id = os.environ["HF_MODEL_REPO"]
+          token = os.environ.get("HF_TOKEN") or None
+          # Full active offline runtime pack (~1.03 GB, 47 ONNX models — zero unused fallbacks):
+          #   - 2 first-party parsers: ConvNeXt29 29-class body + SegNeXt22 face
+          #   - 4 open-source foundation models: SCRFD, 2D106, YOLOv8n-Pose, RawNIND Bayer
+          #   - 41 first-party FP32 retouch ONNX models + export SHA-256 contracts
+          allow_patterns = [
+              "models/custom/*.onnx",
+              "models/pretrained/face/scrfd_2.5g_bnkps.onnx",
+              "models/pretrained/face/landmark_2d106.onnx",
+              "models/pretrained/face/yolov8n_pose.onnx",
+              "models/pretrained/raw/rawnind_bayer.onnx",
+              "ml/exports/retouch/*.onnx",
+              "ml/exports/retouch/*.onnx.export.json",
+          ]
+          snapshot_download(
+              repo_id=repo_id,
+              local_dir=".",
+              allow_patterns=allow_patterns,
+              token=token,
+          )
+          print("Downloaded core AI runtime models from", repo_id)
+          PY
+          ls -lh models/custom/ models/pretrained/face/
+          echo "Retouch ONNX count: $(ls ml/exports/retouch/*.onnx | wc -l)"
+
+      - name: Build Rust N-API addon & headless CLI
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.rust_target }}
+        run: |
+          cargo build --release --manifest-path rust/Cargo.toml --target ${{ matrix.rust_target }} -p pm-napi -p pm-sdk-cli
+          node electron/scripts/copy-napi.cjs
+
+      - name: Bundle Windows LibRaw DLL alongside native addon
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          Copy-Item "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll" electron\native\ -ErrorAction SilentlyContinue
+
+      - name: Install Electron dependencies & build UI
+        run: |
+          pnpm --dir electron install --frozen-lockfile
+          pnpm --dir electron run typecheck
+          pnpm --dir electron run test
+          pnpm --dir electron run build
+
+      - name: Package Electron desktop installer (${{ matrix.label }})
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: ${{ matrix.platform == 'macos' && secrets.APPLE_CERTIFICATE != '' && 'true' || 'false' }}
+        run: |
+          pnpm --dir electron exec dlx electron-builder@25 ${{ matrix.eb_flags }} --publish never
+
+      - name: Package headless CLI archive
+        shell: bash
+        run: |
+          mkdir -p electron/release/cli
+          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            cp "$BIN_DIR/pixelmaster.exe" electron/release/cli/
+            (cd electron/release/cli && 7z a "../PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.zip" pixelmaster.exe)
+          else
+            cp "$BIN_DIR/pixelmaster" electron/release/cli/
+            tar -czf "electron/release/PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C electron/release/cli pixelmaster
+          fi
+          rm -rf electron/release/cli
+
+      - name: Upload platform release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            electron/release/*.AppImage
+            electron/release/*.deb
+            electron/release/*.dmg
+            electron/release/*.exe
+            electron/release/*.zip
+            electron/release/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Create GitHub Release & Upload Artifacts
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release & upload all platform artifacts
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.version || github.ref_name }}
+          name: PixelMaster Studio ${{ inputs.version || github.ref_name }}
+          draft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          generate_release_notes: true
+          files: release-artifacts/*

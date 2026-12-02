@@ -1,0 +1,322 @@
+import React from 'react';
+import {
+  ChevronRight,
+  Clock,
+  Crop,
+  Image as ImageIcon,
+  Shirt,
+  SlidersHorizontal,
+  Smile,
+} from 'lucide-react';
+import type {
+  AdjustParams,
+  AdjustSubMode,
+  AiAnalysisSummary,
+  CurveBank,
+  DcpProfileInfo,
+  InspectorTab,
+  LoadedPhotoInfo,
+  RenderFrame,
+} from '../types/editor';
+import type { EditorHistoryState } from '../state/history';
+import type { TuringUiState } from '../state/turingUiState';
+import type {
+  CustomMaskGeometry,
+  CustomMaskToolKind,
+  CustomMaskUiState,
+  LOCAL_FIELD_KEYS,
+} from '../state/customMasks';
+import { AdjustTab } from './inspector/AdjustTab';
+import { PortraitTab } from './inspector/PortraitTab';
+import { BackgroundTab, ClothesTab, CropTab, HistoryTab } from './inspector/ClothesAndBgTabs';
+import { BottomPresetBar } from './inspector/InspectorCommon';
+
+interface RightInspectorProps {
+  tab: InspectorTab;
+  params: AdjustParams;
+  activeMeta: LoadedPhotoInfo | null;
+  curves: CurveBank;
+  localCurves: Record<string, CurveBank>;
+  frame: RenderFrame | null;
+  originalHist?: { histR: number[]; histG: number[]; histB: number[]; histLuma: number[] } | null;
+  aiSummary: AiAnalysisSummary | null;
+  aiBusy: boolean;
+  faceThumbnails: Record<number, string>;
+  hasPhoto: boolean;
+  pointPicking: boolean;
+  adjustSubMode: AdjustSubMode;
+  customMaskUi: CustomMaskUiState;
+  history?: EditorHistoryState;
+  dcpProfilePath: string | null;
+  dcpProfiles: DcpProfileInfo[];
+  dcpDirs: string[];
+  dcpBusy: boolean;
+  turingUi: TuringUiState;
+  onAdjustSubModeChange: (mode: AdjustSubMode) => void;
+  onPreviewAiMaskOverlay: (
+    target: { kind: 'ai'; personSlot: number; semanticId: number } | { kind: 'bg' } | null,
+  ) => void;
+  onUpdateCustomMaskUi: (
+    updater: (prev: CustomMaskUiState) => CustomMaskUiState,
+    applyToEngine?: boolean,
+  ) => void;
+  onLocalFieldChange: (
+    record: number,
+    key: (typeof LOCAL_FIELD_KEYS)[number],
+    val: number,
+    commit: boolean,
+    ltMask: number,
+    ltSemantic: number,
+  ) => void;
+  onLocalHslChange: (record: number, nextBank: number[], commit: boolean) => void;
+  onResetLocalRecord: (record: number) => void;
+  onDeleteAllMasks: () => void;
+  onSelectAiScope: (personSlot: number, semanticId: number) => void;
+  onSelectOtherTarget: (target: 'bg' | 'shadows' | 'midtones' | 'highlights') => void;
+  onCreateCustomSlot: (initialTool: CustomMaskToolKind) => void;
+  onDeleteCustomSlot: (slot: number) => void;
+  onDeleteCustomComponent: (slot: number, compIdx: number) => void;
+  onCommitDirectGeometry: (slot: number, geometry: CustomMaskGeometry) => void;
+  onLocalCurveRecordChange: (record: number, nextBank: CurveBank, commit: boolean) => void;
+  onToggleMaskOverlay: (show: boolean) => void;
+  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
+  onTogglePointPicking: () => void;
+  onTabChange: (tab: InspectorTab) => void;
+  onParamsChange: (next: AdjustParams, commit: boolean, field?: string) => void;
+  onCurvesChange: (next: CurveBank, commit: boolean) => void;
+  onSelectBuiltinProfile: (profileId: number) => void;
+  onSelectDcpProfile: (dcpPath: string) => void;
+  onProfileAmountChange: (amount: number, commit: boolean) => void;
+  onImportDcpFiles: () => void;
+  onAddDcpDir: () => void;
+  onRemoveDcpDir: (dir: string) => void;
+  onRunAiAnalysis: () => void;
+  onAutoStraighten: () => void;
+  onJumpHistory: (cursor: number) => void;
+  onSavePreset: (name: string) => void;
+  onSyncSelected: () => void;
+  onActivateRepairTool: () => void;
+}
+
+const RAIL_ITEMS: Array<{
+  id: InspectorTab;
+  label: string;
+  icon: React.ReactNode;
+  dividerBefore?: boolean;
+}> = [
+  { id: 'adjust', label: '图像调整', icon: <SlidersHorizontal className="w-4 h-4" /> },
+  { id: 'portrait', label: '人像美化', icon: <Smile className="w-4 h-4" /> },
+  { id: 'clothes', label: '衣服调整', icon: <Shirt className="w-4 h-4" /> },
+  { id: 'background', label: '背景调整', icon: <ImageIcon className="w-4 h-4" /> },
+  { id: 'crop', label: '裁剪工具', icon: <Crop className="w-4 h-4" /> },
+  { id: 'history', label: '历史记录', icon: <Clock className="w-4 h-4" />, dividerBefore: true },
+];
+
+export const RightInspector: React.FC<RightInspectorProps> = ({
+  tab,
+  params,
+  activeMeta,
+  curves,
+  localCurves,
+  frame,
+  originalHist,
+  aiSummary,
+  aiBusy,
+  faceThumbnails,
+  hasPhoto,
+  pointPicking,
+  adjustSubMode,
+  customMaskUi,
+  history,
+  dcpProfilePath,
+  dcpProfiles,
+  dcpDirs,
+  dcpBusy,
+  turingUi,
+  onAdjustSubModeChange,
+  onPreviewAiMaskOverlay,
+  onUpdateCustomMaskUi,
+  onLocalFieldChange,
+  onLocalHslChange,
+  onResetLocalRecord,
+  onDeleteAllMasks,
+  onSelectAiScope,
+  onSelectOtherTarget,
+  onCreateCustomSlot,
+  onDeleteCustomSlot,
+  onDeleteCustomComponent,
+  onCommitDirectGeometry,
+  onLocalCurveRecordChange,
+  onToggleMaskOverlay,
+  onUpdateTuringUi,
+  onTogglePointPicking,
+  onTabChange,
+  onParamsChange,
+  onCurvesChange,
+  onSelectBuiltinProfile,
+  onSelectDcpProfile,
+  onProfileAmountChange,
+  onImportDcpFiles,
+  onAddDcpDir,
+  onRemoveDcpDir,
+  onRunAiAnalysis,
+  onAutoStraighten,
+  onJumpHistory,
+  onSavePreset,
+  onSyncSelected,
+  onActivateRepairTool,
+}) => {
+  const [collapsed, setCollapsed] = React.useState(false);
+
+  return (
+    <div className="flex h-full shrink-0">
+      {/* Main Inspector Body (316px) */}
+      {!collapsed && (
+        <aside className="w-[316px] bg-[#1A1A1C] border-l border-[#252529] flex flex-col shrink-0 min-h-0">
+          <div className="flex-1 overflow-y-auto min-h-0">
+            {tab === 'adjust' && (
+              <AdjustTab
+                params={params}
+                activeMeta={activeMeta}
+                aiSummary={aiSummary}
+                aiBusy={aiBusy}
+                faceThumbnails={faceThumbnails}
+                curves={curves}
+                localCurves={localCurves}
+                frame={frame}
+                originalHist={originalHist}
+                hasPhoto={hasPhoto}
+                pointPicking={pointPicking}
+                subMode={adjustSubMode}
+                customMaskUi={customMaskUi}
+                dcpProfilePath={dcpProfilePath}
+                dcpProfiles={dcpProfiles}
+                dcpDirs={dcpDirs}
+                dcpBusy={dcpBusy}
+                turingUi={turingUi}
+                onSubModeChange={onAdjustSubModeChange}
+                onRunAiAnalysis={onRunAiAnalysis}
+                onPreviewAiMaskOverlay={onPreviewAiMaskOverlay}
+                onUpdateCustomMaskUi={onUpdateCustomMaskUi}
+                onLocalFieldChange={onLocalFieldChange}
+                onLocalHslChange={onLocalHslChange}
+                onResetLocalRecord={onResetLocalRecord}
+                onDeleteAllMasks={onDeleteAllMasks}
+                onSelectAiScope={onSelectAiScope}
+                onSelectOtherTarget={onSelectOtherTarget}
+                onCreateCustomSlot={onCreateCustomSlot}
+                onDeleteCustomSlot={onDeleteCustomSlot}
+                onDeleteCustomComponent={onDeleteCustomComponent}
+                onCommitDirectGeometry={onCommitDirectGeometry}
+                onLocalCurveRecordChange={onLocalCurveRecordChange}
+                onToggleMaskOverlay={onToggleMaskOverlay}
+                onUpdateTuringUi={onUpdateTuringUi}
+                onTogglePointPicking={onTogglePointPicking}
+                onParamsChange={onParamsChange}
+                onCurvesChange={onCurvesChange}
+                onSelectBuiltinProfile={onSelectBuiltinProfile}
+                onSelectDcpProfile={onSelectDcpProfile}
+                onProfileAmountChange={onProfileAmountChange}
+                onImportDcpFiles={onImportDcpFiles}
+                onAddDcpDir={onAddDcpDir}
+                onRemoveDcpDir={onRemoveDcpDir}
+              />
+            )}
+
+            {tab === 'portrait' && (
+              <PortraitTab
+                params={params}
+                aiSummary={aiSummary}
+                aiBusy={aiBusy}
+                hasPhoto={hasPhoto}
+                turingUi={turingUi}
+                onUpdateTuringUi={onUpdateTuringUi}
+                onParamsChange={onParamsChange}
+                onRunAiAnalysis={onRunAiAnalysis}
+              />
+            )}
+
+            {tab === 'clothes' && (
+              <ClothesTab
+                params={params}
+                onParamsChange={onParamsChange}
+              />
+            )}
+
+            {tab === 'background' && (
+              <BackgroundTab
+                turingUi={turingUi}
+                onUpdateTuringUi={onUpdateTuringUi}
+                onOpenBgBrush={onActivateRepairTool}
+              />
+            )}
+
+            {tab === 'crop' && (
+              <CropTab
+                params={params}
+                activeMeta={activeMeta}
+                hasPhoto={hasPhoto}
+                onParamsChange={onParamsChange}
+                onAutoStraighten={onAutoStraighten}
+                onConfirmCrop={() => onTabChange('adjust')}
+              />
+            )}
+
+            {tab === 'history' && (
+              <HistoryTab history={history} onJumpHistory={onJumpHistory} />
+            )}
+          </div>
+
+          {tab !== 'crop' && tab !== 'history' && (
+            <BottomPresetBar
+              hasPhoto={hasPhoto}
+              onSavePreset={onSavePreset}
+              onSyncSelected={onSyncSelected}
+            />
+          )}
+        </aside>
+      )}
+
+      {/* Far-Right Vertical Icon Rail (42px) */}
+      <nav className="w-[42px] bg-[#18181A] border-l border-[#252529] py-2 flex flex-col items-center justify-between shrink-0 select-none">
+        <div className="flex flex-col items-center gap-1.5 w-full px-1">
+          {RAIL_ITEMS.map((item) => {
+            const active = tab === item.id && !collapsed;
+            return (
+              <React.Fragment key={item.id}>
+                {item.dividerBefore && <div className="w-5 h-px bg-[#2A2A32] my-1" />}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (collapsed) setCollapsed(false);
+                    onTabChange(item.id);
+                  }}
+                  title={item.label}
+                  className={`w-8 h-8 rounded-md flex items-center justify-center transition ${
+                    active
+                      ? 'bg-[#2C2C33] text-white'
+                      : 'text-[#848490] hover:bg-[#232328] hover:text-[#E2E2EA]'
+                  }`}
+                >
+                  {item.icon}
+                  <span className="sr-only">{item.label}</span>
+                </button>
+              </React.Fragment>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setCollapsed((v) => !v)}
+          title={collapsed ? '展开右侧面板' : '收起右侧面板'}
+          className="w-7 h-7 rounded hover:bg-[#24242A] text-[#7E7E8A] hover:text-white flex items-center justify-center transition"
+        >
+          <ChevronRight
+            className={`w-3.5 h-3.5 transition-transform ${collapsed ? 'rotate-180' : ''}`}
+          />
+        </button>
+      </nav>
+    </div>
+  );
+};

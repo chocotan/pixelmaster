@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  electron:
+    name: Electron Typecheck & Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: electron/pnpm-lock.yaml
+      - name: Install Electron dependencies
+        run: pnpm --dir electron install --frozen-lockfile
+      - name: Typecheck
+        run: pnpm --dir electron run typecheck
+      - name: Unit tests
+        run: pnpm --dir electron run test
+      - name: Production Vite & Electron main build
+        run: pnpm --dir electron run build
+
+  rust:
+    name: Rust Core (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+          - os: macos-14
+            platform: macos
+          - os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native dependencies (Linux)
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake
+
+      - name: Install native dependencies (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          brew install libraw jpeg-turbo llvm cmake
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
+
+      - name: Install native dependencies (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          vcpkg install libraw:x64-windows libjpeg-turbo:x64-windows
+          echo "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
+          echo "VCPKG_DEFAULT_TRIPLET=x64-windows" >> $env:GITHUB_ENV
+          echo "LIBRAW_DIR=$env:VCPKG_ROOT\installed\x64-windows" >> $env:GITHUB_ENV
+          $env:VCPKG_ROOT + "\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Run Rust library tests (pm-ai, pm-sdk)
+        run: cargo test --manifest-path rust/Cargo.toml -p pm-ai -p pm-sdk --lib
+
+      - name: Check pm-napi & pm-sdk-cli compilation
+        run: cargo check --manifest-path rust/Cargo.toml -p pm-napi -p pm-sdk-cli

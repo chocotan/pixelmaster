@@ -1,0 +1,234 @@
+{
+  "schemaVersion": 1,
+  "modelsDir": "models",
+  "pretrained": {
+    "scrfd": {
+      "category": "face",
+      "filename": "scrfd_2.5g_bnkps.onnx",
+      "path": "pretrained/face/scrfd_2.5g_bnkps.onnx",
+      "required": true,
+      "manifestId": "scrfd-2.5g-bnkps"
+    },
+    "landmark_2d106": {
+      "category": "face",
+      "filename": "landmark_2d106.onnx",
+      "path": "pretrained/face/landmark_2d106.onnx",
+      "required": true,
+      "manifestId": "insightface-2d106"
+    },
+    "yolov8n_pose": {
+      "category": "face",
+      "filename": "yolov8n_pose.onnx",
+      "path": "pretrained/face/yolov8n_pose.onnx",
+      "required": true,
+      "manifestId": "yolov8n-pose"
+    },
+    "rawnind_bayer": {
+      "category": "raw",
+      "filename": "rawnind_bayer.onnx",
+      "path": "pretrained/raw/rawnind_bayer.onnx",
+      "required": false,
+      "manifestId": "rawnind-utnet2-bayer"
+    }
+  },
+  "custom": {
+    "face_parsing_segnext22": {
+      "category": "face_parsing",
+      "filename": "face_parsing_segnext22.onnx",
+      "path": "custom/face_parsing_segnext22.onnx",
+      "required": true,
+      "manifestId": "face-parsing-segnext22-protected"
+    },
+    "body_parsing_convnext29": {
+      "category": "body_parsing",
+      "filename": "body_parsing_convnext29.onnx",
+      "path": "custom/body_parsing_convnext29.onnx",
+      "required": true,
+      "manifestId": "body-parsing-convnext29"
+    }
+  },
+  "retouchModelsDir": "ml/exports",
+  "evaluationsDir": "ml/evaluations",
+  "retouchModels": {
+    "blemish": {
+      "model": "retouch/blemish.onnx",
+      "report": "retouch/blemish.onnx.export.json",
+      "legacyModel": "blemish-v6-strength100-effectcrop128-3080.onnx",
+      "referenceManifest": "../data/models/blemish/pairs/v5-blemish100-ffhq10k-t2/manifest.json"
+    },
+    "textured": {
+      "model": "retouch/textured.onnx",
+      "report": "retouch/textured.onnx.export.json",
+      "legacyModel": "textured-v4-strength100-10k-5090.onnx",
+      "referenceManifest": "../data/shared/pairs-v4-strength100-10k/manifest.json"
+    },
+    "neutral_gray": {
+      "model": "retouch/neutral_gray.onnx",
+      "report": "retouch/neutral_gray.onnx.export.json",
+      "legacyModel": "neutral_gray-v4-strength100-10k-5090.onnx",
+      "referenceManifest": "../data/shared/pairs-v4-strength100-10k/manifest.json"
+    },
+    "flw": {
+      "model": "retouch/flw.onnx",
+      "report": "retouch/flw.onnx.export.json",
+      "legacyModel": "../runs/v12-flw100-head-roi-mask4-5090/masked-flw.onnx",
+      "referenceManifest": "../data/models/flw/pairs/v12-flw100-head-roi-mask4/manifest.json"
+    },
+    "face_skin_unify": {
+      "model": "retouch/face_skin_unify.onnx",
+      "report": "retouch/face_skin_unify.onnx.export.json",
+      "legacyModel": "face-skin-unify-v7-strength100-ffhq10k.onnx",
+      "referenceManifest": "../data/models/face_skin_unify/pairs/v7-face-skin-unify100-ffhq10k/manifest.json"
+    },
+    "body_hlsmooth": {
+      "model": "retouch/body_hlsmooth.onnx",
+      "report": "retouch/body_hlsmooth.onnx.export.json",
+      "legacyModel": "../runs/v13-body-hlsmooth-mask4-3080/masked-hlsmooth.onnx",
+      "referenceManifest": "../data/models/body_hlsmooth/pairs/v13-body-hlsmooth100-crhd229/manifest.json"
+    },
+    "body_neutral_gray": {
+      "model": "retouch/body_neutral_gray.onnx",
+      "report": "retouch/body_neutral_gray.onnx.export.json",
+      "legacyModel": "../runs/v10-body-neutral100-rgb-mask4-3080/masked-body.onnx",
+      "referenceManifest": "../data/models/body_neutral_gray/pairs/v8-body-neutral100-skin-crosscheck/manifest.json"
+    },
+    "eye_hxs": {
+      "model": "retouch/eye_hxs.onnx",
+      "report": "retouch/eye_hxs.onnx.export.json",
+      "legacyModel": "eye-hxs-v8-strength100-ffhq3k.onnx",
+      "referenceManifest": "../data/models/eye_hxs/pairs/v8-eye-hxs100-ffhq3k/manifest.json"
+    },
+    "body_blemish": {
+      "model": "retouch/body_blemish.onnx",
+      "report": "retouch/body_blemish.onnx.export.json"
+    },
+    "body_blemish_deep": {
+      "model": "retouch/body_blemish_deep.onnx",
+      "report": "retouch/body_blemish_deep.onnx.export.json"
+    },
+    "quzhi": {
+      "model": "retouch/quzhi.onnx",
+      "report": "retouch/quzhi.onnx.export.json"
+    },
+    "ttw": {
+      "model": "retouch/ttw.onnx",
+      "report": "retouch/ttw.onnx.export.json"
+    },
+    "yzw": {
+      "model": "retouch/yzw.onnx",
+      "report": "retouch/yzw.onnx.export.json"
+    },
+    "hyq": {
+      "model": "retouch/hyq.onnx",
+      "report": "retouch/hyq.onnx.export.json"
+    },
+    "qyd": {
+      "model": "retouch/qyd.onnx",
+      "report": "retouch/qyd.onnx.export.json"
+    },
+    "qwc": {
+      "model": "retouch/qwc.onnx",
+      "report": "retouch/qwc.onnx.export.json"
+    },
+    "cw": {
+      "model": "retouch/cw.onnx",
+      "report": "retouch/cw.onnx.export.json"
+    },
+    "mow": {
+      "model": "retouch/mow.onnx",
+      "report": "retouch/mow.onnx.export.json"
+    },
+    "czw": {
+      "model": "retouch/czw.onnx",
+      "report": "retouch/czw.onnx.export.json"
+    },
+    "qhq": {
+      "model": "retouch/qhq.onnx",
+      "report": "retouch/qhq.onnx.export.json"
+    },
+    "qhz": {
+      "model": "retouch/qhz.onnx",
+      "report": "retouch/qhz.onnx.export.json"
+    },
+    "jw": {
+      "model": "retouch/jw.onnx",
+      "report": "retouch/jw.onnx.export.json"
+    },
+    "sxb": {
+      "model": "retouch/sxb.onnx",
+      "report": "retouch/sxb.onnx.export.json"
+    },
+    "furu": {
+      "model": "retouch/furu.onnx",
+      "report": "retouch/furu.onnx.export.json"
+    },
+    "wg": {
+      "model": "retouch/wg.onnx",
+      "report": "retouch/wg.onnx.export.json"
+    },
+    "lk": {
+      "model": "retouch/lk.onnx",
+      "report": "retouch/lk.onnx.export.json"
+    },
+    "ycxc": {
+      "model": "retouch/ycxc.onnx",
+      "report": "retouch/ycxc.onnx.export.json"
+    },
+    "ycby": {
+      "model": "retouch/ycby.onnx",
+      "report": "retouch/ycby.onnx.export.json"
+    },
+    "qsf": {
+      "model": "retouch/qsf.onnx",
+      "report": "retouch/qsf.onnx.export.json"
+    },
+    "hair_smooth": {
+      "model": "retouch/hair_smooth.onnx",
+      "report": "retouch/hair_smooth.onnx.export.json"
+    },
+    "hair_gloss": {
+      "model": "retouch/hair_gloss.onnx",
+      "report": "retouch/hair_gloss.onnx.export.json"
+    },
+    "hair_gray": {
+      "model": "retouch/hair_gray.onnx",
+      "report": "retouch/hair_gray.onnx.export.json"
+    },
+    "hair_part": {
+      "model": "retouch/hair_part.onnx",
+      "report": "retouch/hair_part.onnx.export.json"
+    },
+    "hair_strand": {
+      "model": "retouch/hair_strand.onnx",
+      "report": "retouch/hair_strand.onnx.export.json"
+    },
+    "hair_col_pos": {
+      "model": "retouch/hair_col_pos.onnx",
+      "report": "retouch/hair_col_pos.onnx.export.json"
+    },
+    "hair_col_neg": {
+      "model": "retouch/hair_col_neg.onnx",
+      "report": "retouch/hair_col_neg.onnx.export.json"
+    },
+    "clothes_detail": {
+      "model": "retouch/clothes_detail.onnx",
+      "report": "retouch/clothes_detail.onnx.export.json"
+    },
+    "clothes_coarse": {
+      "model": "retouch/clothes_coarse.onnx",
+      "report": "retouch/clothes_coarse.onnx.export.json"
+    },
+    "qyg": {
+      "model": "retouch/qyg.onnx",
+      "report": "retouch/qyg.onnx.export.json"
+    },
+    "hand_veins": {
+      "model": "retouch/hand_veins.onnx",
+      "report": "retouch/hand_veins.onnx.export.json"
+    },
+    "hand_neutral": {
+      "model": "retouch/hand_neutral.onnx",
+      "report": "retouch/hand_neutral.onnx.export.json"
+    }
+  }
+}

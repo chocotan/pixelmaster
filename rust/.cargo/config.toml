@@ -1,0 +1,4 @@
+# Link libjpeg-turbo from the system (SIMD encoder for preview frames)
+# instead of building the bundled copy (requires NASM).
+[env]
+TURBOJPEG_SOURCE = "pkg-config"

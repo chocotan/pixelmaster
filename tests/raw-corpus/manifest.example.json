@@ -1,0 +1,18 @@
+{
+  "decoderRevision": "pm-engine-source-decode-v5",
+  "cases": [
+    {
+      "file": "licensed-camera-sample.DNG",
+      "sha256": "replace-with-64-lowercase-hex-characters",
+      "width": 4000,
+      "height": 6000,
+      "asShotKelvin": 5200.0,
+      "asShotKelvinTolerance": 75.0,
+      "asShotTint": 0.0,
+      "asShotTintTolerance": 1.0,
+      "medianLuma": 0.08,
+      "medianLumaTolerance": 0.005,
+      "maxClippedFraction": 0.01
+    }
+  ]
+}

@@ -1,0 +1,369 @@
+//! SCRFD face detector (insightface) — ONNX CPU inference.
+//! Post-process per insightface scrfd.py: strides 8/16/32, distance-decoded
+//! bboxes, optional 5-point landmarks, NMS 0.4.
+
+use anyhow::{bail, Context, Result};
+use ndarray::Array4;
+use ort::session::Session;
+use pm_engine::{HalideAiArtifact, HalideAiArtifactPayload};
+use pm_render_contract::{AiArtifactKind, TensorDirection, TensorModel};
+
+use crate::{tensor_boundary::ModelTensorBundle, Face};
+
+const INPUT: u32 = 640;
+const SCORE_THRESH: f32 = 0.5;
+const NMS_THRESH: f32 = 0.4;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScrfdDecodeGeometry {
+    pub prepared_width: u32,
+    pub prepared_height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    /// Row-major affine from prepared-model pixel coordinates to source pixels.
+    pub source_from_prepared: [f32; 6],
+}
+
+impl ScrfdDecodeGeometry {
+    pub fn halide_letterbox(source_width: u32, source_height: u32) -> Result<Self> {
+        if source_width == 0 || source_height == 0 {
+            bail!("SCRFD source extent must be non-zero");
+        }
+        let scale = (INPUT as f32 / source_width as f32).min(INPUT as f32 / source_height as f32);
+        let scaled_width = ((source_width as f32 * scale + 0.5).floor() as u32).clamp(1, INPUT);
+        let scaled_height = ((source_height as f32 * scale + 0.5).floor() as u32).clamp(1, INPUT);
+        let offset_x = (INPUT - scaled_width) / 2;
+        let offset_y = (INPUT - scaled_height) / 2;
+        let scale_x = source_width as f32 / scaled_width as f32;
+        let scale_y = source_height as f32 / scaled_height as f32;
+        Ok(Self {
+            prepared_width: INPUT,
+            prepared_height: INPUT,
+            source_width,
+            source_height,
+            source_from_prepared: [
+                scale_x,
+                0.0,
+                -(offset_x as f32) * scale_x,
+                0.0,
+                scale_y,
+                -(offset_y as f32) * scale_y,
+            ],
+        })
+    }
+
+    fn validate(self) -> Result<Self> {
+        if self.prepared_width == 0
+            || self.prepared_height == 0
+            || self.source_width == 0
+            || self.source_height == 0
+            || !self.prepared_width.is_multiple_of(32)
+            || !self.prepared_height.is_multiple_of(32)
+            || self
+                .source_from_prepared
+                .iter()
+                .any(|value| !value.is_finite())
+        {
+            bail!("SCRFD decode geometry is invalid");
+        }
+        Ok(self)
+    }
+
+    fn source_point(self, x: f32, y: f32) -> [f32; 2] {
+        [
+            self.source_from_prepared[0] * x
+                + self.source_from_prepared[1] * y
+                + self.source_from_prepared[2],
+            self.source_from_prepared[3] * x
+                + self.source_from_prepared[4] * y
+                + self.source_from_prepared[5],
+        ]
+    }
+}
+
+struct ScrfdTensor {
+    shape: Vec<usize>,
+    values: Vec<f32>,
+}
+
+pub struct Scrfd {
+    session: Session,
+}
+
+impl Scrfd {
+    pub fn new(model_path: &str) -> Result<Self> {
+        let session = crate::session::pm_session(model_path)?;
+        Ok(Self { session })
+    }
+
+    /// Detect faces in an RGB image. Returns boxes in original-image pixels.
+    pub fn detect(&mut self, img: &image::RgbImage) -> Result<Vec<Face>> {
+        let (w, h) = (img.width() as f32, img.height() as f32);
+        // scrfd.py: scale so max side <= INPUT, pad bottom/right to multiple of 32
+        let ratio = (INPUT as f32 / w).min(INPUT as f32 / h).min(1.0);
+        let (nw, nh) = ((w * ratio) as u32, (h * ratio) as u32);
+        let resized = image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle);
+        let pw = nw.div_ceil(32) * 32;
+        let ph = nh.div_ceil(32) * 32;
+
+        let mut input = Array4::<f32>::zeros((1, 3, ph as usize, pw as usize));
+        for y in 0..nh {
+            for x in 0..nw {
+                let p = resized.get_pixel(x, y);
+                // (x - 127.5) / 128, RGB order (insightface feeds RGB)
+                input[[0, 0, y as usize, x as usize]] = (p[0] as f32 - 127.5) / 128.0;
+                input[[0, 1, y as usize, x as usize]] = (p[1] as f32 - 127.5) / 128.0;
+                input[[0, 2, y as usize, x as usize]] = (p[2] as f32 - 127.5) / 128.0;
+            }
+        }
+
+        let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let outputs = self
+            .session
+            .run(ort::inputs![value])
+            .map_err(|e| anyhow::anyhow!("run: {e:?}"))?;
+        let tensors = outputs
+            .iter()
+            .map(|(_, value)| {
+                let (shape, data) = value
+                    .try_extract_tensor::<f32>()
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                Ok(ScrfdTensor {
+                    shape: shape.iter().map(|dimension| *dimension as usize).collect(),
+                    values: data.to_vec(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let inverse_ratio = 1.0 / ratio;
+        decode_scrfd_outputs(
+            &tensors,
+            ScrfdDecodeGeometry {
+                prepared_width: pw,
+                prepared_height: ph,
+                source_width: w as u32,
+                source_height: h as u32,
+                source_from_prepared: [inverse_ratio, 0.0, 0.0, 0.0, inverse_ratio, 0.0],
+            },
+        )
+    }
+}
+
+pub fn decode_halide_artifact(
+    artifact: HalideAiArtifact,
+    geometry: ScrfdDecodeGeometry,
+) -> Result<Vec<Face>> {
+    if artifact.descriptor.kind != AiArtifactKind::DetectionTensors
+        || artifact.descriptor.transaction.model != TensorModel::Scrfd
+    {
+        bail!("Halide artifact is not an SCRFD tensor result");
+    }
+    let request_id = artifact.descriptor.transaction.request_id;
+    let mapping = match artifact.payload {
+        HalideAiArtifactPayload::Tensor(mapping) => mapping,
+        HalideAiArtifactPayload::Mapping(_) => {
+            bail!("SCRFD artifact payload is not a tensor bundle")
+        }
+    };
+    let mut slots = mapping.descriptor().slots.clone();
+    slots.sort_by_key(|slot| slot.slot);
+    let bundle = ModelTensorBundle::from_mapping(mapping);
+    let tensors = slots
+        .iter()
+        .map(|slot| {
+            let view = bundle.f32(
+                TensorModel::Scrfd,
+                TensorDirection::Output,
+                request_id,
+                slot.slot,
+            )?;
+            Ok(ScrfdTensor {
+                shape: view.shape().to_vec(),
+                values: view.iter().copied().collect(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    decode_scrfd_outputs(&tensors, geometry)
+}
+
+fn decode_scrfd_outputs(
+    tensors: &[ScrfdTensor],
+    geometry: ScrfdDecodeGeometry,
+) -> Result<Vec<Face>> {
+    let geometry = geometry.validate()?;
+    let mut scores = Vec::new();
+    let mut bboxes = Vec::new();
+    let mut keypoints = Vec::new();
+    for tensor in tensors {
+        match tensor.shape.last().copied().unwrap_or(0) {
+            1 => scores.push(&tensor.values),
+            4 => bboxes.push(&tensor.values),
+            10 => keypoints.push(&tensor.values),
+            _ => {}
+        }
+    }
+    anyhow::ensure!(
+        scores.len() == 3 && bboxes.len() == 3,
+        "unexpected SCRFD outputs"
+    );
+
+    let mut order: Vec<usize> = (0..scores.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(scores[index].len()));
+    let strides = [8u32, 16, 32];
+    let mut faces = Vec::new();
+    for (rank, &score_index) in order.iter().enumerate() {
+        let stride = strides[rank];
+        let feature_height = (geometry.prepared_height / stride) as usize;
+        let feature_width = (geometry.prepared_width / stride) as usize;
+        let score = scores[score_index];
+        anyhow::ensure!(
+            score.len() == feature_width * feature_height * 2,
+            "SCRFD score tensor does not match its stride geometry"
+        );
+        let bbox = bboxes
+            .iter()
+            .find(|candidate| candidate.len() == score.len() * 4)
+            .context("bbox tensor mismatch")?;
+        let points = keypoints
+            .iter()
+            .find(|candidate| candidate.len() == score.len() * 10);
+        for anchor_y in 0..feature_height {
+            for anchor_x in 0..feature_width {
+                for anchor in 0..2usize {
+                    let index = (anchor_y * feature_width + anchor_x) * 2 + anchor;
+                    let confidence = score[index];
+                    if !confidence.is_finite() || confidence < SCORE_THRESH {
+                        continue;
+                    }
+                    // SCRFD regresses from integer grid origins, not cell centers.
+                    let center_x = anchor_x as f32 * stride as f32;
+                    let center_y = anchor_y as f32 * stride as f32;
+                    let distance = &bbox[index * 4..index * 4 + 4];
+                    let prepared_box = [
+                        center_x - distance[0] * stride as f32,
+                        center_y - distance[1] * stride as f32,
+                        center_x + distance[2] * stride as f32,
+                        center_y + distance[3] * stride as f32,
+                    ];
+                    let corners = [
+                        geometry.source_point(prepared_box[0], prepared_box[1]),
+                        geometry.source_point(prepared_box[2], prepared_box[1]),
+                        geometry.source_point(prepared_box[0], prepared_box[3]),
+                        geometry.source_point(prepared_box[2], prepared_box[3]),
+                    ];
+                    let mut x_min = f32::INFINITY;
+                    let mut y_min = f32::INFINITY;
+                    let mut x_max = f32::NEG_INFINITY;
+                    let mut y_max = f32::NEG_INFINITY;
+                    for [x, y] in corners {
+                        x_min = x_min.min(x);
+                        y_min = y_min.min(y);
+                        x_max = x_max.max(x);
+                        y_max = y_max.max(y);
+                    }
+                    let mut kps = [[0.0f32; 2]; 5];
+                    if let Some(points) = points {
+                        for point in 0..5 {
+                            kps[point] = geometry.source_point(
+                                center_x + points[index * 10 + point * 2] * stride as f32,
+                                center_y + points[index * 10 + point * 2 + 1] * stride as f32,
+                            );
+                        }
+                    }
+                    faces.push(Face {
+                        bbox: [
+                            x_min.clamp(0.0, geometry.source_width as f32),
+                            y_min.clamp(0.0, geometry.source_height as f32),
+                            x_max.clamp(0.0, geometry.source_width as f32),
+                            y_max.clamp(0.0, geometry.source_height as f32),
+                        ],
+                        score: confidence,
+                        kps,
+                        landmarks: Vec::new(),
+                        skin_tone: [0.0; 3],
+                        regions: None,
+                        person_id: None,
+                        instance_id: None,
+                    });
+                }
+            }
+        }
+    }
+    Ok(nms(faces, NMS_THRESH))
+}
+
+impl crate::tensor_boundary::PreparedModelExecutor for Scrfd {
+    fn model(&self) -> pm_render_contract::TensorModel {
+        pm_render_contract::TensorModel::Scrfd
+    }
+
+    fn execute_prepared(
+        &mut self,
+        prepared: pm_engine::PreparedAiInput,
+    ) -> Result<pm_render_contract::SealedTensorBundle> {
+        crate::tensor_boundary::execute_single_input_session(
+            &mut self.session,
+            pm_render_contract::TensorModel::Scrfd,
+            prepared,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detector_grid_origins_and_keypoints_map_to_the_same_source_pixels() {
+        for (rank, expected) in [(0, [160.0, 240.0]), (1, [320.0, 480.0]), (2, [640.0, 960.0])] {
+            let mut tensors = Vec::new();
+            for (level, stride) in [8usize, 16, 32].into_iter().enumerate() {
+                let side = 128 / stride;
+                let count = side * side * 2;
+                let index = (3 * side + 2) * 2 + 1;
+                let mut scores = vec![0.0; count];
+                if level == rank { scores[index] = 0.9; }
+                let mut boxes = vec![0.0; count * 4];
+                boxes[index * 4..index * 4 + 4].copy_from_slice(&[1.0, 1.0, 1.0, 1.0]);
+                let mut points = vec![0.0; count * 10];
+                points[index * 10..index * 10 + 10].copy_from_slice(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, -1.0, 0.0, 0.0, -1.0]);
+                tensors.push(ScrfdTensor { shape: vec![1, count, 1], values: scores });
+                tensors.push(ScrfdTensor { shape: vec![1, count, 4], values: boxes });
+                tensors.push(ScrfdTensor { shape: vec![1, count, 10], values: points });
+            }
+            let faces = decode_scrfd_outputs(&tensors, ScrfdDecodeGeometry {
+                prepared_width: 128, prepared_height: 128, source_width: 1280, source_height: 1280,
+                source_from_prepared: [10.0, 0.0, 0.0, 0.0, 10.0, 0.0],
+            }).unwrap();
+            assert_eq!(faces.len(), 1);
+            assert_eq!(faces[0].kps[0], expected, "stride {} grid starts at zero", [8, 16, 32][rank]);
+            let step = [80.0, 160.0, 320.0][rank];
+            assert_eq!(faces[0].bbox, [expected[0] - step, expected[1] - step, expected[0] + step, expected[1] + step]);
+            assert_eq!(faces[0].kps[1], [expected[0] + step, expected[1]]);
+            assert_eq!(faces[0].kps[2], [expected[0], expected[1] + step]);
+        }
+    }
+}
+
+fn nms(mut faces: Vec<Face>, thresh: f32) -> Vec<Face> {
+    faces.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut keep: Vec<Face> = Vec::new();
+    'outer: for f in faces {
+        for k in &keep {
+            if iou(&f.bbox, &k.bbox) > thresh {
+                continue 'outer;
+            }
+        }
+        keep.push(f);
+    }
+    keep
+}
+
+fn iou(a: &[f32; 4], b: &[f32; 4]) -> f32 {
+    let x1 = a[0].max(b[0]);
+    let y1 = a[1].max(b[1]);
+    let x2 = a[2].min(b[2]);
+    let y2 = a[3].min(b[3]);
+    let inter = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+    let area = |r: &[f32; 4]| (r[2] - r[0]).max(0.0) * (r[3] - r[1]).max(0.0);
+    inter / (area(a) + area(b) - inter).max(1e-6)
+}

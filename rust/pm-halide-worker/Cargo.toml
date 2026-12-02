@@ -1,0 +1,28 @@
+[package]
+name = "pm-halide-worker"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[features]
+default = []
+# Backend features are variants, not additive capabilities. Do not use --all-features;
+# scripts/build-halide-backend-workers.sh owns the supported CUDA/OpenCL/CPU matrix.
+halide-aot = []
+halide-cpu = ["halide-aot"]
+halide-opencl = ["halide-aot"]
+
+[build-dependencies]
+libc = "0.2"
+sha2 = "0.10"
+
+[dependencies]
+anyhow = "1"
+half = "2"
+libc = "0.2"
+pm-render-contract = { path = "../pm-render-contract" }
+serde_json = "1"
+
+[dev-dependencies]
+pm-ai = { path = "../pm-ai" }
+pm-engine = { path = "../engine" }

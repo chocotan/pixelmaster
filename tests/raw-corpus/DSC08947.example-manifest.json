@@ -1,0 +1,18 @@
+{
+  "decoderRevision": "pm-engine-source-decode-v5",
+  "cases": [
+    {
+      "file": "DSC08947.ARW",
+      "sha256": "f9540f40f384425ac4d8e983c21803c8210aa595ed2dc9b00792c7ac5cac1088",
+      "width": 4688,
+      "height": 7028,
+      "asShotKelvin": 5769.0,
+      "asShotKelvinTolerance": 75.0,
+      "asShotTint": 5.633019,
+      "asShotTintTolerance": 1.0,
+      "medianLuma": 0.019970087,
+      "medianLumaTolerance": 0.005,
+      "maxClippedFraction": 0.01
+    }
+  ]
+}

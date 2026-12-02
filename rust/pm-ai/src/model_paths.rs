@@ -1,0 +1,299 @@
+//! Central runtime lookup for model paths defined in `config/model-paths.json`.
+//!
+//! Resolves both organized subdirectories (`models/pretrained/...`, `models/custom/...`,
+//! `ml/exports/retouch/...`) and legacy flat layouts (`models/<filename>`) so
+//! tests and custom `--models` directories continue to work without hardcoded paths.
+
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+const DEFAULT_MODEL_PATHS_JSON: &str = include_str!("../../../config/model-paths.json");
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelPathsConfig {
+    pub schema_version: u32,
+    pub models_dir: String,
+    pub pretrained: BTreeMap<String, RuntimeModelEntry>,
+    #[serde(default)]
+    pub custom: BTreeMap<String, RuntimeModelEntry>,
+    pub retouch_models_dir: String,
+    #[serde(default)]
+    pub evaluations_dir: Option<String>,
+    pub retouch_models: BTreeMap<String, RetouchModelEntry>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeModelEntry {
+    pub category: String,
+    pub filename: String,
+    pub path: String,
+    #[serde(default)]
+    pub data_path: Option<String>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub manifest_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetouchModelEntry {
+    pub model: String,
+    pub report: String,
+    #[serde(default)]
+    pub legacy_model: Option<String>,
+    #[serde(default)]
+    pub reference_manifest: Option<String>,
+}
+
+fn cached_default() -> Result<&'static ModelPathsConfig> {
+    static CONFIG: OnceLock<Result<ModelPathsConfig, String>> = OnceLock::new();
+    match CONFIG.get_or_init(|| {
+        serde_json::from_str(DEFAULT_MODEL_PATHS_JSON).map_err(|e| format!("parse model-paths.json: {e}"))
+    }) {
+        Ok(cfg) => Ok(cfg),
+        Err(msg) => anyhow::bail!("{msg}"),
+    }
+}
+
+/// Load `config/model-paths.json`, honoring `PM_MODEL_PATHS_CONFIG` when set.
+pub fn load_config() -> Result<ModelPathsConfig> {
+    if let Some(custom_path) = std::env::var_os("PM_MODEL_PATHS_CONFIG") {
+        let path = PathBuf::from(custom_path);
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("read PM_MODEL_PATHS_CONFIG {}", path.display()))?;
+        return serde_json::from_str(&text)
+            .with_context(|| format!("parse PM_MODEL_PATHS_CONFIG {}", path.display()));
+    }
+    Ok(cached_default()?.clone())
+}
+
+fn find_runtime_entry<'a>(
+    cfg: &'a ModelPathsConfig,
+    key_or_filename: &str,
+) -> Option<&'a RuntimeModelEntry> {
+    cfg.pretrained
+        .get(key_or_filename)
+        .or_else(|| cfg.custom.get(key_or_filename))
+        .or_else(|| {
+            cfg.pretrained
+                .values()
+                .chain(cfg.custom.values())
+                .find(|entry| entry.filename == key_or_filename || entry.path == key_or_filename)
+        })
+}
+
+/// Resolve a runtime model (pretrained or custom) underneath `models_dir`.
+///
+/// Prefers the organized path configured in `config/model-paths.json`
+/// (e.g. `pretrained/face/scrfd_2.5g_bnkps.onnx`), falling back to a flat
+/// `models_dir/<filename>` layout when present on disk.
+pub fn resolve_model_file(models_dir: &Path, key_or_filename: &str) -> PathBuf {
+    if let Ok(cfg) = load_config() {
+        if let Some(entry) = find_runtime_entry(&cfg, key_or_filename) {
+            let organized = models_dir.join(&entry.path);
+            if organized.is_file() {
+                return organized;
+            }
+            let flat = models_dir.join(&entry.filename);
+            if flat.is_file() {
+                return flat;
+            }
+            return organized;
+        }
+    }
+    models_dir.join(key_or_filename)
+}
+
+/// Return the target organized path underneath `models_dir` (even if absent on disk),
+/// used by fetch/verify tools when populating a clean directory tree.
+pub fn target_model_file(models_dir: &Path, key_or_filename: &str) -> PathBuf {
+    if let Ok(cfg) = load_config() {
+        if let Some(entry) = find_runtime_entry(&cfg, key_or_filename) {
+            return models_dir.join(&entry.path);
+        }
+    }
+    models_dir.join(key_or_filename)
+}
+
+/// Resolve a retouch model preset (`textured`, `blemish`, `flw`, ...) under `retouch_models_dir`.
+pub fn resolve_retouch_paths(
+    retouch_models_dir: &Path,
+    preset_key: &str,
+) -> crate::retouch_endpoint::RetouchPaths {
+    if let Ok(cfg) = load_config() {
+        if let Some(entry) = cfg.retouch_models.get(preset_key) {
+            let organized_model = retouch_models_dir.join(&entry.model);
+            let organized_report = retouch_models_dir.join(&entry.report);
+            let reference_manifest =
+                resolve_reference_manifest(retouch_models_dir, entry.reference_manifest.as_deref());
+            if organized_model.is_file() {
+                return crate::retouch_endpoint::RetouchPaths {
+                    model: organized_model,
+                    report: organized_report,
+                    reference_manifest,
+                };
+            }
+            if let Some(legacy) = &entry.legacy_model {
+                let legacy_model = retouch_models_dir.join(legacy);
+                if legacy_model.is_file() {
+                    let mut p = crate::retouch_endpoint::RetouchPaths::from_model(&legacy_model);
+                    p.reference_manifest = reference_manifest;
+                    return p;
+                }
+            }
+            return crate::retouch_endpoint::RetouchPaths {
+                model: organized_model,
+                report: organized_report,
+                reference_manifest,
+            };
+        }
+    }
+    crate::retouch_endpoint::RetouchPaths::from_model(
+        retouch_models_dir.join(format!("{preset_key}.onnx")),
+    )
+}
+
+fn resolve_reference_manifest(
+    retouch_models_dir: &Path,
+    configured_rel: Option<&str>,
+) -> Option<PathBuf> {
+    let rel = configured_rel?;
+    let primary = retouch_models_dir.join(rel);
+    if primary.is_file() {
+        return Some(primary);
+    }
+    // Support older `../data/pairs/<slug>/manifest.json` or `../data/pairs-<slug>/manifest.json` layouts.
+    if let Some(suffix) = rel.rsplit("pairs/").next() {
+        for fallback in [
+            retouch_models_dir.join(format!("../data/pairs/{suffix}")),
+            retouch_models_dir.join(format!("../data/pairs-{suffix}")),
+        ] {
+            if fallback.is_file() {
+                return Some(fallback);
+            }
+        }
+    }
+    Some(primary)
+}
+
+/// Relocate legacy absolute paths saved inside immutable SHA-locked manifests/reports
+/// (e.g. `/home/choco/Downloads/pixelmaster2/evaluations/...` or `.../data/pairs-...`)
+/// into the active repository/ML workspace without touching the hashed JSON bytes.
+pub fn relocate_legacy_ml_path(recorded: &str, hints: &[&Path]) -> PathBuf {
+    let raw = Path::new(recorded);
+    if raw.is_file() {
+        return raw.to_path_buf();
+    }
+
+    if let Some(idx) = recorded.find("evaluations/") {
+        let suffix = &recorded[idx + "evaluations/".len()..];
+        for hint in hints {
+            for ancestor in hint.ancestors().take(6) {
+                for prefix in ["evaluations", "ml/evaluations"] {
+                    let cand = ancestor.join(prefix).join(suffix);
+                    if cand.is_file() {
+                        return cand;
+                    }
+                }
+            }
+        }
+        if let Ok(cfg) = load_config() {
+            if let Some(ev_dir) = &cfg.evaluations_dir {
+                let cand = PathBuf::from(ev_dir).join(suffix);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+    }
+
+    if let Some(idx) = recorded.find("data/pairs-") {
+        let suffix = &recorded[idx + "data/pairs-".len()..];
+        for hint in hints {
+            for ancestor in hint.ancestors().take(6) {
+                for prefix in ["data/pairs", "ml/data/pairs"] {
+                    let cand = ancestor.join(prefix).join(suffix);
+                    if cand.is_file() {
+                        return cand;
+                    }
+                }
+                for shared in ["data/shared", "ml/data/shared"] {
+                    let cand = ancestor.join(shared).join(format!("pairs-{suffix}"));
+                    if cand.is_file() {
+                        return cand;
+                    }
+                }
+                for models_base in ["data/models", "ml/data/models"] {
+                    let dir = ancestor.join(models_base);
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let cand = entry.path().join("pairs").join(suffix);
+                            if cand.is_file() {
+                                return cand;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    raw.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_model_paths_config_validates_all_models_and_retouch_entries() {
+        let cfg = load_config().expect("load embedded model-paths.json");
+        assert_eq!(cfg.schema_version, 1);
+        assert!(cfg.pretrained.contains_key("scrfd"));
+        assert!(cfg.pretrained.contains_key("yolov8n_pose"));
+        assert!(cfg.custom.contains_key("body_parsing_convnext29"));
+        assert!(cfg.custom.contains_key("face_parsing_segnext22"));
+        assert_eq!(cfg.retouch_models.len(), 41);
+        for key in [
+            "blemish",
+            "textured",
+            "neutral_gray",
+            "flw",
+            "face_skin_unify",
+            "body_hlsmooth",
+            "body_neutral_gray",
+            "eye_hxs",
+            "qyg",
+            "hand_veins",
+            "hand_neutral",
+        ] {
+            assert!(
+                cfg.retouch_models.contains_key(key),
+                "missing retouch model entry {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_organized_then_flat_fallback() {
+        let tmp = std::env::temp_dir().join(format!("pm-model-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let organized = tmp.join("pretrained/face/scrfd_2.5g_bnkps.onnx");
+        std::fs::create_dir_all(organized.parent().unwrap()).unwrap();
+        std::fs::write(&organized, b"ok").unwrap();
+        assert_eq!(
+            resolve_model_file(&tmp, "scrfd_2.5g_bnkps.onnx"),
+            organized
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

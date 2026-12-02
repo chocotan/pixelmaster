@@ -1,0 +1,190 @@
+{
+ "schemaVersion": 1,
+ "reviewedAt": "2026-12-02",
+ "policy": {
+  "productionApproval": "只有 approval=approved 且 commercialUse=allowed、redistribution=allowed 的模型可随正式商业安装包发布。",
+  "developmentApproval": "第三方开源预训练模型严格遵循各自上游原始开源协议与权重条款。",
+  "integrity": "运行时在创建 ONNX Session 前校验文件大小和 SHA-256；下载使用临时文件，校验通过后原子替换。"
+ },
+ "models": [
+  {
+   "id": "rawnind-utnet2-bayer",
+   "filename": "rawnind_bayer.onnx",
+   "task": "RawNIND Bayer RAW AI 降噪与去马赛克",
+   "required": false,
+   "source": {
+    "project": "darktable-org/darktable-ai (RawNIND UtNet2)",
+    "revision": "release-5.6.0",
+    "url": "https://github.com/darktable-org/darktable-ai/releases/download/release-5.6.0/rawdenoise-nind.dtmodel",
+    "upstream": "https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind"
+   },
+   "artifact": {
+    "bytes": 31056425,
+    "sha256": "da27509dab6a2915da67e988acd86cf71f9d5bbc8d1aa0ed32933578a887b901"
+   },
+   "compliance": {
+    "codeLicense": "GPL-3.0",
+    "modelLicense": "GPL-3.0",
+    "trainingData": "RawNIND 同场景噪声/干净照片；Wikimedia Commons 与 University of Louvain",
+    "trainingDataLicense": "CC BY 4.0 与 CC0，按各图条款保留归属",
+    "commercialUse": "review_required",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/darktable-org/darktable-ai/tree/master/models/rawdenoise-nind",
+     "https://www.gnu.org/licenses/gpl-3.0.html",
+     "https://arxiv.org/abs/2501.08924"
+    ],
+    "notes": "输入黑电平扣除、未白平衡 RGGB [1,4,512,512]，输出相机 RGB [1,3,1024,1024]。"
+   }
+  },
+  {
+   "id": "scrfd-2.5g-bnkps",
+   "filename": "scrfd_2.5g_bnkps.onnx",
+   "task": "人脸检测与五点定位",
+   "required": true,
+   "source": {
+    "project": "deepinsight/insightface (SCRFD-2.5G)",
+    "revision": "759114855cc22a3bc522164feb56647db934b9de",
+    "url": "https://huggingface.co/MonsterMMORPG/files1/resolve/759114855cc22a3bc522164feb56647db934b9de/scrfd_2.5g_bnkps.onnx",
+    "upstream": "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
+   },
+   "artifact": {
+    "bytes": 3290207,
+    "sha256": "bc24bb349491481c3ca793cf89306723162c280cb284c5a5e49df3760bf5c2ce"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
+    "trainingData": "InsightFace 上游训练集",
+    "trainingDataLicense": "按 InsightFace 原协议执行",
+    "commercialUse": "blocked",
+    "redistribution": "blocked",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/deepinsight/insightface#license",
+     "https://github.com/deepinsight/insightface/tree/master/detection/scrfd"
+    ],
+    "notes": "第三方开源预训练模型，严格遵循 InsightFace 原有协议。"
+   }
+  },
+  {
+   "id": "insightface-2d106",
+   "filename": "landmark_2d106.onnx",
+   "task": "106 点人脸关键点",
+   "required": true,
+   "source": {
+    "project": "deepinsight/insightface (2d106det)",
+    "revision": "3afa7ed1e216412044ae91974dddf25dcb8f79d7",
+    "url": "https://huggingface.co/hayashiLin/deepfacelivemodels/resolve/3afa7ed1e216412044ae91974dddf25dcb8f79d7/InsightFace2D106.onnx",
+    "upstream": "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
+   },
+   "artifact": {
+    "bytes": 5030888,
+    "sha256": "f001b856447c413801ef5c42091ed0cd516fcd21f2d6b79635b1e733a7109dbf"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "InsightFace 预训练模型政策：仅限非商业研究",
+    "trainingData": "InsightFace 上游训练集",
+    "trainingDataLicense": "按 InsightFace 原协议执行",
+    "commercialUse": "blocked",
+    "redistribution": "blocked",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/deepinsight/insightface#license",
+     "https://github.com/deepinsight/insightface/tree/master/alignment/coordinate_reg"
+    ],
+    "notes": "第三方开源预训练模型，严格遵循 InsightFace 原有协议。"
+   }
+  },
+  {
+   "id": "yolov8n-pose",
+   "filename": "yolov8n_pose.onnx",
+   "task": "人体 COCO-17 骨骼关键点检测（640x640 单阶段）",
+   "required": true,
+   "source": {
+    "project": "ultralytics/ultralytics (YOLOv8n-Pose)",
+    "revision": "8.2.0",
+    "url": "https://github.com/ultralytics/assets/releases/download/v8.2.0/yolov8n-pose.pt",
+    "upstream": "https://github.com/ultralytics/ultralytics"
+   },
+   "artifact": {
+    "bytes": 13484153,
+    "sha256": "04f6d2416266f2aba6c5ba8b26de33ed9eba3279f972ac02e33f9f1366547586"
+   },
+   "compliance": {
+    "codeLicense": "AGPL-3.0",
+    "modelLicense": "AGPL-3.0 / Ultralytics Enterprise License",
+    "trainingData": "COCO 2017 Keypoints",
+    "trainingDataLicense": "CC BY 4.0",
+    "commercialUse": "review_required",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/ultralytics/ultralytics"
+    ],
+    "notes": "第三方开源预训练模型，单阶段 640x640 输入，输出 [1,56,8400]。严格遵循 AGPL-3.0 原协议。"
+   }
+  },
+  {
+   "id": "face-parsing-segnext22-protected",
+   "filename": "face_parsing_segnext22.onnx",
+   "task": "自训练 SegNeXt 22 类高分辨率面部语义解析",
+   "required": true,
+   "source": {
+    "project": "PixelMaster FaceParsing-SegNeXt (基于开源 SegNeXt)",
+    "revision": "checkpoint-c56bcfd70876c257-state-dict-f0161264f47ed495",
+    "url": "https://github.com/Visual-Attention-Network/SegNeXt",
+    "upstream": "https://github.com/Visual-Attention-Network/SegNeXt"
+   },
+   "artifact": {
+    "bytes": 110638153,
+    "sha256": "03400e4e3266df56c8f1ab6eca2bce90965b8d553f651999415f0072b2684eab"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "GPL-3.0 (训练数据遵循 CelebAMask-HQ 非商业研究条款)",
+    "trainingData": "CelebAMask-HQ 22 类扩展",
+    "trainingDataLicense": "CelebA/CelebAMask-HQ 仅限非商业研究",
+    "commercialUse": "blocked",
+    "redistribution": "blocked",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/Visual-Attention-Network/SegNeXt",
+     "https://mmlab.ie.cuhk.edu.hk/projects/CelebA/CelebAMask_HQ.html"
+    ],
+    "notes": "固定输入 NCHW RGB 512x512，输出 22 类面部保护 logits。"
+   }
+  },
+  {
+   "id": "body-parsing-convnext29",
+   "filename": "body_parsing_convnext29.onnx",
+   "task": "自研轻量 29 类人体语义解析（ConvNeXt-Tiny + UPerNet）",
+   "required": true,
+   "source": {
+    "project": "PixelMaster body-parsing-convnext29 (基于开源 ConvNeXt)",
+    "revision": "v1",
+    "url": "https://github.com/facebookresearch/ConvNeXt",
+    "upstream": "https://github.com/facebookresearch/ConvNeXt"
+   },
+   "artifact": {
+    "bytes": 118914622,
+    "sha256": "a02b2c466d38ad65989fd43581b27181464b70a6bafc4ae800166c4fa3b8d989"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "GPL-3.0",
+    "trainingData": "PPR10K + EasyPortrait + ATR + CIHP 公开人像数据集",
+    "trainingDataLicense": "遵循公开数据集各自条款",
+    "commercialUse": "approved",
+    "redistribution": "approved",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/facebookresearch/ConvNeXt"
+    ],
+    "notes": "单文件 113.4 MB FP32 ONNX；输入 768x1024，输出 [1,29,1024,768] logits。"
+   }
+  }
+ ]
+}

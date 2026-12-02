@@ -1,0 +1,30 @@
+diff --git a/src-tauri/pm-halide-worker/halide/generator/tone_color.cpp b/src-tauri/pm-halide-worker/halide/generator/tone_color.cpp
+--- a/src-tauri/pm-halide-worker/halide/generator/tone_color.cpp
++++ b/src-tauri/pm-halide-worker/halide/generator/tone_color.cpp
+@@ -57,10 +57,20 @@
+     Expr global_x = cast<float>(tile_origin_x + x) + 0.5f;
+     Expr global_y = cast<float>(tile_origin_y + y) + 0.5f;
+-    Expr base_x =
+-        global_x * cast<float>(source_full_width) / cast<float>(canvas_width) -
+-        0.5f;
+-    Expr base_y = global_y * cast<float>(source_full_height) /
+-                      cast<float>(canvas_height) -
+-                  0.5f;
++    // LightCraft crop/rotation geometry convention (MIT), adapted to Halide.
++    // Source: b70ae1741e8236757377ca85eecaafb8788a82ab,
++    // geom/crop.rs and pipeline/geometry.rs. Copyright (c) 2026 ArtCraft Team
++    // and the LightCraft contributors; docs/third-party/lightcraft-LICENSE-MIT.txt.
++    // Output global coordinates include tile origin and pixel centers. The
++    // affine maps unit output to EXIF-oriented source pixel boundaries, then
++    // the existing AI displacement is sampled at that source position.
++    Expr u = global_x / cast<float>(canvas_width);
++    Expr v = global_y / cast<float>(canvas_height);
++    constexpr int crop_active = 1610;
++    constexpr int crop_affine = 1611;
++    Expr active = p(crop_active) > 0.5f;
++    Expr crop_x = p(crop_affine) * u + p(crop_affine + 1) * v + p(crop_affine + 2);
++    Expr crop_y = p(crop_affine + 3) * u + p(crop_affine + 4) * v + p(crop_affine + 5);
++    Expr base_x = select(active, crop_x, u * cast<float>(source_full_width)) - 0.5f;
++    Expr base_y = select(active, crop_y, v * cast<float>(source_full_height)) - 0.5f;
+     Expr warp_x = (base_x + 0.5f) * cast<float>(warp.dim(0).extent()) /
+                       cast<float>(source_full_width) -
