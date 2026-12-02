@@ -3,6 +3,8 @@
   "private": true,
   "version": "0.1.0",
   "license": "GPL-3.0-or-later",
+  "author": "PixelMaster Contributors <pixelmaster@users.noreply.github.com>",
+  "homepage": "https://github.com/chocotan/pixelmaster",
   "description": "PixelMaster Electron commercial retouching desktop workbench powered by Halide & pm-ai via N-API",
   "main": "dist-electron/main.js",
   "scripts": {

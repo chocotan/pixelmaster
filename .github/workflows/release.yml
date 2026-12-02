@@ -1,4 +1,4 @@
-name: Release (Linux / macOS / Windows)
+name: Release
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag override (e.g. v0.1.0); empty uses ref name"
+        description: "Release version tag override (e.g. v0.1.1); empty uses ref name"
         type: string
         default: ""
       draft:
@@ -37,56 +37,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Note: pm-render-contract / pm-halide-worker currently rely on Linux memfd/SCM_RIGHTS.
+          # macOS and Windows targets will be added once cross-platform IPC & Halide AOT workers land.
           - label: Linux x64
             os: ubuntu-latest
             platform: linux
             arch: x64
             rust_target: x86_64-unknown-linux-gnu
             eb_flags: --linux --x64
-          - label: macOS Apple Silicon (arm64)
-            os: macos-14
-            platform: macos
-            arch: arm64
-            rust_target: aarch64-apple-darwin
-            eb_flags: --mac --arm64
-          - label: macOS Intel (x64)
-            os: macos-13
-            platform: macos
-            arch: x64
-            rust_target: x86_64-apple-darwin
-            eb_flags: --mac --x64
-          - label: Windows x64
-            os: windows-latest
-            platform: windows
-            arch: x64
-            rust_target: x86_64-pc-windows-msvc
-            eb_flags: --win --x64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install native dependencies (Linux)
-        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake rpm
-
-      - name: Install native dependencies (macOS)
-        if: matrix.platform == 'macos'
-        run: |
-          brew install libraw jpeg-turbo llvm cmake
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
-          echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
-
-      - name: Install native dependencies (Windows)
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          vcpkg install libraw:x64-windows libjpeg-turbo:x64-windows
-          echo "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
-          echo "VCPKG_DEFAULT_TRIPLET=x64-windows" >> $env:GITHUB_ENV
-          echo "LIBRAW_DIR=$env:VCPKG_ROOT\installed\x64-windows" >> $env:GITHUB_ENV
-          $env:VCPKG_ROOT + "\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake nasm rpm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -141,7 +107,7 @@ jobs:
 
           repo_id = os.environ["HF_MODEL_REPO"]
           token = os.environ.get("HF_TOKEN") or None
-          # Full active offline runtime pack (~1.03 GB, 47 ONNX models — zero unused fallbacks):
+          # Active offline runtime pack (~1.03 GB, 47 ONNX models):
           #   - 2 first-party parsers: ConvNeXt29 29-class body + SegNeXt22 face
           #   - 4 open-source foundation models: SCRFD, 2D106, YOLOv8n-Pose, RawNIND Bayer
           #   - 41 first-party FP32 retouch ONNX models + export SHA-256 contracts
@@ -160,9 +126,9 @@ jobs:
               allow_patterns=allow_patterns,
               token=token,
           )
-          print("Downloaded core AI runtime models from", repo_id)
+          print("Downloaded active AI runtime models from", repo_id)
           PY
-          ls -lh models/custom/ models/pretrained/face/
+          ls -lh models/custom/ models/pretrained/face/ models/pretrained/raw/
           echo "Retouch ONNX count: $(ls ml/exports/retouch/*.onnx | wc -l)"
 
       - name: Build Rust N-API addon & headless CLI
@@ -172,12 +138,6 @@ jobs:
           cargo build --release --manifest-path rust/Cargo.toml --target ${{ matrix.rust_target }} -p pm-napi -p pm-sdk-cli
           node electron/scripts/copy-napi.cjs
 
-      - name: Bundle Windows LibRaw DLL alongside native addon
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          Copy-Item "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll" electron\native\ -ErrorAction SilentlyContinue
-
       - name: Install Electron dependencies & build UI
         run: |
           pnpm --dir electron install --frozen-lockfile
@@ -186,24 +146,21 @@ jobs:
           pnpm --dir electron run build
 
       - name: Package Electron desktop installer (${{ matrix.label }})
+        working-directory: electron
         env:
-          CSC_IDENTITY_AUTO_DISCOVERY: ${{ matrix.platform == 'macos' && secrets.APPLE_CERTIFICATE != '' && 'true' || 'false' }}
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
         run: |
-          pnpm --dir electron exec dlx electron-builder@25 ${{ matrix.eb_flags }} --publish never
+          npx --yes electron-builder@25 ${{ matrix.eb_flags }} --publish never
 
       - name: Package headless CLI archive
         shell: bash
         run: |
           mkdir -p electron/release/cli
           BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
-          if [ "${{ matrix.platform }}" = "windows" ]; then
-            cp "$BIN_DIR/pixelmaster.exe" electron/release/cli/
-            (cd electron/release/cli && 7z a "../PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.zip" pixelmaster.exe)
-          else
-            cp "$BIN_DIR/pixelmaster" electron/release/cli/
-            tar -czf "electron/release/PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C electron/release/cli pixelmaster
-          fi
+          cp "$BIN_DIR/pixelmaster" electron/release/cli/
+          tar -czf "electron/release/PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C electron/release/cli pixelmaster
           rm -rf electron/release/cli
+          ls -lh electron/release/
 
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
@@ -212,9 +169,6 @@ jobs:
           path: |
             electron/release/*.AppImage
             electron/release/*.deb
-            electron/release/*.dmg
-            electron/release/*.exe
-            electron/release/*.zip
             electron/release/*.tar.gz
           if-no-files-found: error
 

@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    branches: [main]
   pull_request:
 
 concurrency:
@@ -36,43 +36,15 @@ jobs:
         run: pnpm --dir electron run build
 
   rust:
-    name: Rust Core (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            platform: linux
-          - os: macos-14
-            platform: macos
-          - os: windows-latest
-            platform: windows
-    runs-on: ${{ matrix.os }}
+    name: Rust Core (Linux x64)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install native dependencies (Linux)
-        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake
-
-      - name: Install native dependencies (macOS)
-        if: matrix.platform == 'macos'
-        run: |
-          brew install libraw jpeg-turbo llvm cmake
-          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
-          echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
-
-      - name: Install native dependencies (Windows)
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          vcpkg install libraw:x64-windows libjpeg-turbo:x64-windows
-          echo "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
-          echo "VCPKG_DEFAULT_TRIPLET=x64-windows" >> $env:GITHUB_ENV
-          echo "LIBRAW_DIR=$env:VCPKG_ROOT\installed\x64-windows" >> $env:GITHUB_ENV
-          $env:VCPKG_ROOT + "\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake nasm
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
