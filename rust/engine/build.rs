@@ -43,13 +43,20 @@ fn main() {
             }
         }
     } else if target_os == "windows" {
-        if let Ok(vcpkg) = env::var("VCPKG_ROOT") {
+        for candidate in [
+            env::var("VCPKG_ROOT").ok(),
+            env::var("VCPKG_INSTALLATION_ROOT").ok(),
+            Some(r"C:\vcpkg".to_string()),
+        ]
+        .into_iter()
+        .flatten()
+        {
             let triplet = env::var("VCPKG_DEFAULT_TRIPLET")
                 .unwrap_or_else(|_| "x64-windows".to_string());
-            let installed = PathBuf::from(vcpkg).join("installed").join(triplet);
+            let installed = PathBuf::from(&candidate).join("installed").join(triplet);
             let inc = installed.join("include");
             let lib = installed.join("lib");
-            if inc.exists() {
+            if inc.join("libraw/libraw.h").exists() {
                 include_dirs.push(inc);
             }
             if lib.exists() {
@@ -61,7 +68,15 @@ fn main() {
     for dir in &lib_dirs {
         println!("cargo:rustc-link-search=native={}", dir.display());
     }
-    println!("cargo:rustc-link-lib=raw");
+    let raw_lib_name = if target_os == "windows"
+        && lib_dirs.iter().any(|d| d.join("libraw.lib").exists())
+        && !lib_dirs.iter().any(|d| d.join("raw.lib").exists())
+    {
+        "libraw"
+    } else {
+        "raw"
+    };
+    println!("cargo:rustc-link-lib={raw_lib_name}");
 
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let mut builder = bindgen::Builder::default()
