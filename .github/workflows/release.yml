@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version tag override (e.g. v0.1.2); empty uses ref name"
+        description: "Release version tag override (e.g. v0.1.3); empty uses ref name"
         type: string
         default: ""
       draft:
@@ -29,6 +29,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   HF_MODEL_REPO: chocotan2026/pixelmaster
+  HALIDE_VERSION: "21.0.0"
+  HALIDE_COMMIT: "b629c80de18f1534ec71fddd8b567aa7027a0876"
 
 jobs:
   build:
@@ -43,32 +45,41 @@ jobs:
             arch: x64
             rust_target: x86_64-unknown-linux-gnu
             eb_flags: --linux --x64
+            halide_archive: Halide-21.0.0-x86-64-linux-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz
           - label: macOS Apple Silicon (arm64)
             os: macos-15
             platform: macos
             arch: arm64
             rust_target: aarch64-apple-darwin
             eb_flags: --mac --arm64
+            halide_archive: Halide-21.0.0-arm-64-osx-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz
           - label: Windows x64
             os: windows-latest
             platform: windows
             arch: x64
             rust_target: x86_64-pc-windows-msvc
             eb_flags: --win --x64
+            halide_archive: Halide-21.0.0-x86-64-windows-b629c80de18f1534ec71fddd8b567aa7027a0876.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Configure MSVC developer environment (Windows)
+        if: matrix.platform == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
       - name: Install native dependencies (Linux)
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake nasm rpm
+          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake ninja-build nasm zlib1g-dev rpm
 
       - name: Install native dependencies (macOS)
         if: matrix.platform == 'macos'
         run: |
-          brew install libraw jpeg-turbo llvm cmake nasm
+          brew install libraw jpeg-turbo llvm cmake ninja nasm
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
           echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
 
@@ -79,6 +90,9 @@ jobs:
           if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
             choco install nasm -y --no-progress
             "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
           }
           $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } elseif ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
           & "$vcpkgRoot\vcpkg.exe" install libraw:x64-windows libjpeg-turbo:x64-windows
@@ -130,6 +144,82 @@ jobs:
             echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
           fi
 
+      - name: Cache & download official Halide 21.0.0 SDK
+        id: halide_cache
+        uses: actions/cache@v4
+        with:
+          path: build/halide-sdk-21
+          key: halide-${{ env.HALIDE_VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}
+
+      - name: Extract official Halide 21.0.0 SDK
+        if: steps.halide_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p build/halide-sdk-21
+          URL="https://github.com/halide/Halide/releases/download/v${HALIDE_VERSION}/${{ matrix.halide_archive }}"
+          echo "Downloading $URL"
+          curl -fsSL "$URL" -o "build/${{ matrix.halide_archive }}"
+          if [[ "${{ matrix.halide_archive }}" == *.zip ]]; then
+            unzip -q "build/${{ matrix.halide_archive }}" -d build/halide-extract
+          else
+            mkdir -p build/halide-extract
+            tar -xzf "build/${{ matrix.halide_archive }}" -C build/halide-extract
+          fi
+          SUBDIR=$(find build/halide-extract -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          cp -R "$SUBDIR"/* build/halide-sdk-21/
+          rm -rf build/halide-extract "build/${{ matrix.halide_archive }}"
+          ls -la build/halide-sdk-21/lib/cmake/Halide/
+
+      - name: Build Halide 21 Worker (CPU — Linux / macOS / Windows)
+        shell: bash
+        run: |
+          mkdir -p electron/runtime
+          python3 scripts/build-halide-aot-cross.py \
+            --halide-root build/halide-sdk-21 \
+            --backend cpu \
+            --out build/aot-cpu
+          AOT_CPU_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-cpu"))')
+          PM_HALIDE_CROSS_AOT_DIR="$AOT_CPU_ABS" \
+            cargo build --release --manifest-path rust/Cargo.toml \
+            --target ${{ matrix.rust_target }} \
+            -p pm-halide-worker --features halide-cpu
+          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            cp "$BIN_DIR/pm-halide-worker.exe" electron/runtime/pm-halide-worker-cpu.exe
+            ./electron/runtime/pm-halide-worker-cpu.exe probe
+          else
+            cp "$BIN_DIR/pm-halide-worker" electron/runtime/pm-halide-worker-cpu
+            chmod +x electron/runtime/pm-halide-worker-cpu
+            strip electron/runtime/pm-halide-worker-cpu || true
+            ./electron/runtime/pm-halide-worker-cpu probe
+          fi
+          rm -rf build/aot-cpu
+
+      - name: Build Halide 21 Worker (CUDA — Linux x64)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          python3 -m pip install --quiet nvidia-cuda-nvcc-cu12
+          CUDA_BIN=$(python3 -c 'import nvidia.cuda_nvcc, pathlib; print(pathlib.Path(nvidia.cuda_nvcc.__file__).parent / "bin")')
+          chmod +x "$CUDA_BIN/ptxas" "$CUDA_BIN/fatbinary"
+          "$CUDA_BIN/ptxas" --version
+          python3 scripts/build-halide-aot-cross.py \
+            --halide-root build/halide-sdk-21 \
+            --backend cuda \
+            --cuda-bin "$CUDA_BIN" \
+            --out build/aot-cuda
+          AOT_CUDA_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-cuda"))')
+          PM_HALIDE_CROSS_AOT_DIR="$AOT_CUDA_ABS" \
+            cargo build --release --manifest-path rust/Cargo.toml \
+            --target ${{ matrix.rust_target }} \
+            -p pm-halide-worker --features halide-aot
+          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
+          cp "$BIN_DIR/pm-halide-worker" electron/runtime/pm-halide-worker-cuda
+          chmod +x electron/runtime/pm-halide-worker-cuda
+          strip electron/runtime/pm-halide-worker-cuda || true
+          ls -lh electron/runtime/
+          rm -rf build/aot-cuda
+
       - name: Download runtime AI models from Hugging Face
         if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
         env:
@@ -170,11 +260,18 @@ jobs:
           cargo build --release --manifest-path rust/Cargo.toml --target ${{ matrix.rust_target }} -p pm-napi -p pm-sdk-cli
           node electron/scripts/copy-napi.cjs
 
+      - name: Bundle ONNX Runtime (CUDA GPU / CoreML) alongside native addon
+        shell: bash
+        run: |
+          python3 scripts/fetch-ort-runtime.py --platform ${{ matrix.platform }} --out electron/native
+          ls -lh electron/native/
+
       - name: Bundle Windows LibRaw DLL alongside native addon
         if: matrix.platform == 'windows'
         shell: pwsh
         run: |
           Copy-Item "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll" electron\native\ -ErrorAction SilentlyContinue
+          Get-ChildItem electron\native\ | Select-Object Name, Length
 
       - name: Install Electron dependencies & build UI
         run: |

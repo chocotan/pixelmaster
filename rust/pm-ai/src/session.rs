@@ -87,14 +87,18 @@ pub(crate) fn ensure_ort_dylib() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-fn build_session(model_path: &str, cuda: bool) -> Result<Session> {
+fn build_session(model_path: &str, accelerated: bool) -> Result<Session> {
     let builder = Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let builder = if cuda {
+    let builder = if accelerated {
+        #[cfg(target_os = "macos")]
+        let ep = ort::ep::CoreML::default().build();
+        #[cfg(not(target_os = "macos"))]
+        let ep = ort::ep::CUDA::default()
+            .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+            .with_conv_max_workspace(false)
+            .build();
         builder
-            .with_execution_providers([ort::ep::CUDA::default()
-                .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
-                .with_conv_max_workspace(false)
-                .build()])
+            .with_execution_providers([ep])
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
     } else {
         builder

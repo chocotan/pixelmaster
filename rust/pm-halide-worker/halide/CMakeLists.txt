@@ -32,7 +32,9 @@ if(NOT PM_HALIDE_TARGET STREQUAL _pm_default_target)
     "PixelMaster ${PM_HALIDE_BACKEND} backend requires ${_pm_default_target}, got ${PM_HALIDE_TARGET}")
 endif()
 if(MSVC)
-  set(PM_WARN_FLAGS /W3 /bigobj)
+  set(PM_WARN_FLAGS /W3 /bigobj /utf-8)
+  add_compile_options(/bigobj /utf-8)
+  add_compile_definitions(_USE_MATH_DEFINES NOMINMAX)
 else()
   set(PM_WARN_FLAGS -Wall -Wextra -Wpedantic)
 endif()
@@ -412,6 +414,25 @@ if(PM_HALIDE_BACKEND STREQUAL "cuda")
 elseif(PM_HALIDE_BACKEND STREQUAL "opencl")
   add_test(NAME pm_bright_eye_opencl_contract COMMAND pm_bright_eye_contract opencl)
 endif()
+
+add_custom_target(pm_worker_aot_libs
+  DEPENDS pm_runtime pm_u1_candidate pm_candidate_bridge pm_source_bridge pm_ai_bridge
+          pm_denoise_prepare pm_denoise_gain pm_denoise_finish pm_denoise_accumulate pm_denoise_develop pm_denoise_blend
+          pm_custom_mask_raster pm_custom_mask_overlay
+          pm_u3_source_build pm_u3_source_mip pm_u6_detail_guide
+          pm_u6_inpaint_lookup pm_u3_source_analysis pm_u8_tone_statistics
+          pm_remove_patch pm_remove_scores pm_remove_preview pm_remove_eye pm_remove_dust pm_remove_visualize
+          pm_u8_source_rgb_statistics
+          pm_u3_source_preview pm_u3_source_preview_affine
+          pm_u3_ai_prepare pm_u3_ai_prepare_affine pm_u3_ai_finite_copy pm_u3_lama_mask_prepare
+          pm_u3_ai_argmax pm_u3_mask_resample pm_u3_skin_chroma_reference
+          pm_u3_skin_morphology pm_u3_stroke_raster pm_u3_lama_compose
+          pm_u3_lama_restore_compose pm_u3_semantic_mask
+          pm_u4_warp_build pm_u4_byte_sidecar_cache pm_u4_float_sidecar_cache
+          pm_u4_mask_cache pm_u4_render_geometry
+          pm_u5_render_preview pm_u5_render_export pm_u5_render_hdr
+          pm_u5_render_pixcake_preview pm_u5_render_pixcake_export pm_u5_render_pixcake_hdr
+          pm_u5_prepare_portraiture pm_u5_render_prepared_export pm_u5_render_prepared_hdr)
 
 add_custom_target(pm_u1_artifacts ALL
   DEPENDS pm_prepared_portraiture_contract pm_source_half_contract pm_custom_mask_raster pm_custom_mask_overlay pm_custom_mask_contract

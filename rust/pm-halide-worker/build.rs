@@ -116,6 +116,7 @@ fn main() {
         println!("cargo:rerun-if-changed={}", repo_root.join(path).display());
     }
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ARCHIVE");
+    println!("cargo:rerun-if-env-changed=PM_HALIDE_CROSS_AOT_DIR");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_DEV_AOT_DIR");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_PORTABLE_AOT_DIR");
     println!("cargo:rerun-if-env-changed=PM_HALIDE_ROOT");
@@ -168,6 +169,58 @@ fn main() {
     } else {
         ("cuda", "host-cuda-cuda_capability_86")
     };
+    if let Some(cross_dir) = env::var_os("PM_HALIDE_CROSS_AOT_DIR") {
+        let cross_dir = PathBuf::from(cross_dir);
+        if !cross_dir.is_dir() {
+            panic!(
+                "PM_HALIDE_CROSS_AOT_DIR is not a directory: {}",
+                cross_dir.display()
+            );
+        }
+        println!("cargo:rerun-if-changed={}", cross_dir.display());
+        let native_dir = cross_dir.join("cmake");
+        let archive_path = native_dir.join(LINKED_ARCHIVE);
+        let manifest = cross_dir.join("aot-build-manifest.txt");
+        require_file(&archive_path);
+        require_file(&manifest);
+        let manifest_sha256 = sha256_bytes(&read_file(&manifest));
+        let linked_archive_sha256 = sha256_bytes(&read_file(&archive_path));
+        if target_os == "linux" {
+            if backend == "cuda" {
+                println!("cargo:rustc-link-arg=-Wl,--wrap=halide_cuda_initialize_kernels");
+                println!("cargo:rustc-link-arg=-Wl,--wrap=halide_set_error_handler");
+                println!("cargo:rustc-link-arg=-Wl,--undefined=__wrap_halide_cuda_initialize_kernels");
+                println!("cargo:rustc-link-arg=-Wl,--undefined=__wrap_halide_set_error_handler");
+                println!("cargo:rustc-link-lib=dylib=z");
+            }
+            println!("cargo:rustc-link-arg={}", archive_path.display());
+            println!("cargo:rustc-link-lib=dylib=stdc++");
+            println!("cargo:rustc-link-lib=dylib=dl");
+            println!("cargo:rustc-link-lib=dylib=pthread");
+            println!("cargo:rustc-link-lib=dylib=m");
+            println!("cargo:rustc-link-arg=-Wl,--exclude-libs,ALL");
+        } else if target_os == "macos" {
+            println!("cargo:rustc-link-arg={}", archive_path.display());
+            println!("cargo:rustc-link-lib=dylib=c++");
+        } else {
+            println!("cargo:rustc-link-search=native={}", native_dir.display());
+            println!("cargo:rustc-link-lib=static=pm_halide_u1");
+        }
+        println!("cargo:rustc-env=PM_HALIDE_BACKEND={backend}");
+        println!("cargo:rustc-env=PM_HALIDE_TARGET={target}");
+        println!(
+            "cargo:rustc-env=PM_HALIDE_AOT_BUILD_DIR={}",
+            cross_dir.display()
+        );
+        println!("cargo:rustc-env=PM_HALIDE_AOT_MANIFEST_SHA256={manifest_sha256}");
+        println!("cargo:rustc-env=PM_HALIDE_U5_PREVIEW_OBJECT_SHA256=cross");
+        println!("cargo:rustc-env=PM_HALIDE_U5_EXPORT_OBJECT_SHA256=cross");
+        println!("cargo:rustc-env=PM_HALIDE_U5_PREVIEW_DEVICE_CODE_SHA256=cross");
+        println!("cargo:rustc-env=PM_HALIDE_U5_EXPORT_DEVICE_CODE_SHA256=cross");
+        println!("cargo:rustc-env=PM_HALIDE_LINKED_ARCHIVE_SHA256={linked_archive_sha256}");
+        return;
+    }
+
     let portable_dir = env::var_os("PM_HALIDE_PORTABLE_AOT_DIR");
     if portable_dir.is_some() {
         if backend == "cuda" {

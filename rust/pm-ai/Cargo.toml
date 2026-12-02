@@ -22,3 +22,6 @@ sha2 = "0.10"
 pm-engine = { path = "../engine" }
 pm-domain = { path = "../pm-domain" }
 pm-render-contract = { path = "../pm-render-contract" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "2.0.0-rc.13", features = ["load-dynamic", "ndarray", "coreml"] }
