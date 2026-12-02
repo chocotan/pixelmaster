@@ -199,10 +199,14 @@ jobs:
         if: matrix.platform == 'linux'
         shell: bash
         run: |
-          python3 -m pip install --quiet nvidia-cuda-nvcc-cu12
-          CUDA_BIN=$(python3 -c 'import nvidia.cuda_nvcc, pathlib; print(pathlib.Path(next(iter(nvidia.cuda_nvcc.__path__))) / "bin")')
-          chmod +x "$CUDA_BIN/ptxas" "$CUDA_BIN/fatbinary"
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cuda-nvcc-12-8
+          CUDA_BIN=/usr/local/cuda-12.8/bin
           "$CUDA_BIN/ptxas" --version
+          "$CUDA_BIN/fatbinary" --version
           python3 scripts/build-halide-aot-cross.py \
             --halide-root build/halide-sdk-21 \
             --backend cuda \

@@ -142,6 +142,10 @@ add_halide_generator(pm_generators
     generator/warp_cache.cpp
     generator/render.cpp
     generator/tone_color.cpp)
+if(MSVC)
+  # Match Linux/macOS 8MB+ default thread stack (Windows defaults to 1MB, causing deep Halide AST lowering to overflow).
+  target_link_options(pm_generators PRIVATE /STACK:33554432)
+endif()
 
 add_halide_runtime(pm_runtime TARGETS ${PM_HALIDE_TARGET})
 
