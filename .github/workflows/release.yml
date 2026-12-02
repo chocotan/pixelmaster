@@ -94,8 +94,8 @@ jobs:
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
             choco install ninja -y --no-progress
           }
-          $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } elseif ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          & "$vcpkgRoot\vcpkg.exe" install libraw:x64-windows libjpeg-turbo:x64-windows
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe")) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install libraw:x64-windows libjpeg-turbo:x64-windows
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCPKG_DEFAULT_TRIPLET=x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBRAW_DIR=$vcpkgRoot\installed\x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -200,7 +200,7 @@ jobs:
         shell: bash
         run: |
           python3 -m pip install --quiet nvidia-cuda-nvcc-cu12
-          CUDA_BIN=$(python3 -c 'import nvidia.cuda_nvcc, pathlib; print(pathlib.Path(nvidia.cuda_nvcc.__file__).parent / "bin")')
+          CUDA_BIN=$(python3 -c 'import nvidia.cuda_nvcc, pathlib; print(pathlib.Path(next(iter(nvidia.cuda_nvcc.__path__))) / "bin")')
           chmod +x "$CUDA_BIN/ptxas" "$CUDA_BIN/fatbinary"
           "$CUDA_BIN/ptxas" --version
           python3 scripts/build-halide-aot-cross.py \
