@@ -20,6 +20,7 @@ pub enum ProtocolError {
     State(String),
     #[error("system I/O failed: {0}")]
     Io(#[from] std::io::Error),
+    #[cfg(target_os = "linux")]
     #[error("Linux syscall failed: {0}")]
     Errno(#[from] rustix::io::Errno),
     #[error("message serialization failed: {0}")]
@@ -36,6 +37,7 @@ impl ProtocolError {
                 error.kind(),
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
             ),
+            #[cfg(target_os = "linux")]
             Self::Errno(error) => {
                 *error == rustix::io::Errno::AGAIN || *error == rustix::io::Errno::TIMEDOUT
             }

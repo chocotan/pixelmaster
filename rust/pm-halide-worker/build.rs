@@ -1,19 +1,37 @@
 use sha2::{Digest, Sha256};
 use std::env;
-use std::fs::{self, File};
+use std::fs;
+#[cfg(target_os = "linux")]
+use std::fs::File;
+#[cfg(target_os = "linux")]
 use std::io::{Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 const ARCHIVE_HOLDER_COMMAND: &str = "--hold-sealed-link-archive";
+#[cfg(not(target_os = "windows"))]
 const LINKED_ARCHIVE: &str = "libpm_halide_u1.a";
+#[cfg(target_os = "windows")]
+const LINKED_ARCHIVE: &str = "pm_halide_u1.lib";
+#[cfg(not(target_os = "windows"))]
 const PREVIEW_OBJECT: &str = "pm_u5_render_preview.o";
+#[cfg(target_os = "windows")]
+const PREVIEW_OBJECT: &str = "pm_u5_render_preview.obj";
+#[cfg(not(target_os = "windows"))]
 const EXPORT_OBJECT: &str = "pm_u5_render_export.o";
+#[cfg(target_os = "windows")]
+const EXPORT_OBJECT: &str = "pm_u5_render_export.obj";
 const PORTABLE_AUTHORITY: &str = "rust/pm-halide-worker/halide/portable-aot-manifest.toml";
 
 fn main() {
+    #[cfg(target_os = "linux")]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(ARCHIVE_HOLDER_COMMAND)) {
         hold_sealed_link_archive();
         return;
@@ -134,8 +152,17 @@ fn main() {
         return;
     }
 
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let cpu_target: &'static str = match (target_os.as_str(), target_arch.as_str()) {
+        ("linux", "x86_64") => "x86-64-linux-sse41",
+        ("macos", "aarch64") => "arm-64-osx",
+        ("macos", "x86_64") => "x86-64-osx-sse41",
+        ("windows", "x86_64") => "x86-64-windows-sse41",
+        _ => "host",
+    };
     let (backend, target) = if cpu {
-        ("cpu", "x86-64-linux-sse41")
+        ("cpu", cpu_target)
     } else if opencl {
         ("opencl", "host-opencl")
     } else {
@@ -261,7 +288,7 @@ fn main() {
         "linked_archive_sha256",
         &linked_archive_sha256,
     );
-    if backend != "cuda" {
+    if backend != "cuda" && target_os == "linux" {
         verify_portable_authority(
             repo_root,
             backend,
@@ -281,26 +308,39 @@ fn main() {
         &archive_path,
         is_dev_aot,
     );
-    let sealed_archive = seal_archive_for_link(&archive_bytes, &out_dir);
-    require_archive_member(&sealed_archive.path, PREVIEW_OBJECT, &preview_object_bytes);
-    require_archive_member(&sealed_archive.path, EXPORT_OBJECT, &export_object_bytes);
-    for (member, bytes) in &native_members {
-        require_archive_member(&sealed_archive.path, member, bytes);
+    #[cfg(target_os = "linux")]
+    {
+        let sealed_archive = seal_archive_for_link(&archive_bytes, &out_dir);
+        require_archive_member(&sealed_archive.path, PREVIEW_OBJECT, &preview_object_bytes);
+        require_archive_member(&sealed_archive.path, EXPORT_OBJECT, &export_object_bytes);
+        for (member, bytes) in &native_members {
+            require_archive_member(&sealed_archive.path, member, bytes);
+        }
+        if backend == "cuda" {
+            println!("cargo:rustc-link-arg=-Wl,--wrap=halide_cuda_initialize_kernels");
+            println!("cargo:rustc-link-arg=-Wl,--wrap=halide_set_error_handler");
+            // Weak Halide imports do not extract wrapper objects from the sealed archive.
+            println!("cargo:rustc-link-arg=-Wl,--undefined=__wrap_halide_cuda_initialize_kernels");
+            println!("cargo:rustc-link-arg=-Wl,--undefined=__wrap_halide_set_error_handler");
+            println!("cargo:rustc-link-lib=dylib=z");
+        }
+        println!("cargo:rustc-link-arg={}", sealed_archive.path.display());
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+        println!("cargo:rustc-link-lib=dylib=dl");
+        println!("cargo:rustc-link-lib=dylib=pthread");
+        println!("cargo:rustc-link-lib=dylib=m");
+        println!("cargo:rustc-link-arg=-Wl,--exclude-libs,ALL");
+        drop(sealed_archive);
     }
-    if backend == "cuda" {
-        println!("cargo:rustc-link-arg=-Wl,--wrap=halide_cuda_initialize_kernels");
-        println!("cargo:rustc-link-arg=-Wl,--wrap=halide_set_error_handler");
-        // Weak Halide imports do not extract wrapper objects from the sealed archive.
-        println!("cargo:rustc-link-arg=-Wl,--undefined=__wrap_halide_cuda_initialize_kernels");
-        println!("cargo:rustc-link-arg=-Wl,--undefined=__wrap_halide_set_error_handler");
-        println!("cargo:rustc-link-lib=dylib=z");
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (&native_members, &preview_object_bytes, &export_object_bytes);
+        println!("cargo:rustc-link-search=native={}", native_dir.display());
+        println!("cargo:rustc-link-lib=static=pm_halide_u1");
+        if target_os == "macos" {
+            println!("cargo:rustc-link-lib=dylib=c++");
+        }
     }
-    println!("cargo:rustc-link-arg={}", sealed_archive.path.display());
-    println!("cargo:rustc-link-lib=dylib=stdc++");
-    println!("cargo:rustc-link-lib=dylib=dl");
-    println!("cargo:rustc-link-lib=dylib=pthread");
-    println!("cargo:rustc-link-lib=dylib=m");
-    println!("cargo:rustc-link-arg=-Wl,--exclude-libs,ALL");
     println!("cargo:rustc-env=PM_HALIDE_BACKEND={backend}");
     println!("cargo:rustc-env=PM_HALIDE_TARGET={target}");
     println!(
@@ -315,7 +355,6 @@ fn main() {
     );
     println!("cargo:rustc-env=PM_HALIDE_U5_EXPORT_DEVICE_CODE_SHA256={export_device_code_sha256}");
     println!("cargo:rustc-env=PM_HALIDE_LINKED_ARCHIVE_SHA256={linked_archive_sha256}");
-    drop(sealed_archive);
 }
 
 fn verify_native_inputs(
@@ -492,6 +531,7 @@ fn require_file(path: &Path) {
     }
 }
 
+#[cfg(target_os = "linux")]
 struct SealedLinkArchive {
     _file: File,
     path: PathBuf,
@@ -499,6 +539,7 @@ struct SealedLinkArchive {
 
 // The holder must outlive this build script and exits when Cargo's pidfd signals;
 // after reparenting, init reaps it.
+#[cfg(target_os = "linux")]
 #[allow(clippy::zombie_processes)]
 fn seal_archive_for_link(bytes: &[u8], out_dir: &Path) -> SealedLinkArchive {
     let name = b"pixelmaster-halide-link\0";
@@ -572,6 +613,7 @@ fn seal_archive_for_link(bytes: &[u8], out_dir: &Path) -> SealedLinkArchive {
     SealedLinkArchive { _file: file, path }
 }
 
+#[cfg(target_os = "linux")]
 fn require_archive_member(archive: &Path, member: &str, expected: &[u8]) {
     let output = Command::new("ar")
         .arg("p")
@@ -592,6 +634,7 @@ fn require_archive_member(archive: &Path, member: &str, expected: &[u8]) {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn hold_sealed_link_archive() {
     let mut arguments = env::args_os().skip(2);
     let raw_fd = arguments
@@ -613,6 +656,7 @@ fn hold_sealed_link_archive() {
     let _ = fs::remove_file(marker);
 }
 
+#[cfg(target_os = "linux")]
 fn wait_for_process_exit(pid: i32) {
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) as i32 };
     if pidfd >= 0 {

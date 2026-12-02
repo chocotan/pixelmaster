@@ -1,16 +1,24 @@
 use crate::{ProtocolError, ProtocolResult, RenderExtent, MAX_SOURCE_DIMENSION, MAX_SOURCE_PIXELS};
+#[cfg(target_os = "linux")]
 use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(target_os = "linux")]
 use rustix::fs::{
     fcntl_add_seals, fcntl_get_seals, fstat, ftruncate, memfd_create, MemfdFlags, SealFlags,
 };
+#[cfg(target_os = "linux")]
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
 use std::ffi::c_void;
+#[cfg(target_os = "linux")]
 use std::fs::File;
+#[cfg(target_os = "linux")]
 use std::io::Write;
+#[cfg(target_os = "linux")]
 use std::ptr::NonNull;
 
 pub const MAX_MAPPING_BYTES: u64 = 4_800_000_000;
+#[cfg(target_os = "linux")]
 const REQUIRED_SEALS: SealFlags = SealFlags::GROW
     .union(SealFlags::SHRINK)
     .union(SealFlags::WRITE)
@@ -187,6 +195,7 @@ pub struct MappingIdentity {
     pub inode: u64,
 }
 
+#[cfg(target_os = "linux")]
 pub fn mapping_identity(fd: BorrowedFd<'_>) -> ProtocolResult<MappingIdentity> {
     let stat = fstat(fd)?;
     Ok(MappingIdentity {
@@ -195,12 +204,14 @@ pub fn mapping_identity(fd: BorrowedFd<'_>) -> ProtocolResult<MappingIdentity> {
     })
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct SealedMemfd {
     descriptor: MappingDescriptor,
     fd: OwnedFd,
 }
 
+#[cfg(target_os = "linux")]
 impl SealedMemfd {
     /// Adopt a checked sealed worker result without copying its pixels.
     pub fn from_received(fd:OwnedFd,descriptor:MappingDescriptor)->ProtocolResult<Self> {
@@ -280,12 +291,14 @@ impl SealedMemfd {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub fn validate_received_fd(fd: OwnedFd, descriptor: MappingDescriptor) -> ProtocolResult<OwnedFd> {
     descriptor.validate()?;
     validate_fd(&fd, descriptor)?;
     Ok(fd)
 }
 
+#[cfg(target_os = "linux")]
 fn validate_fd(fd: &OwnedFd, descriptor: MappingDescriptor) -> ProtocolResult<()> {
     let seals = fcntl_get_seals(fd)?;
     if !seals.contains(REQUIRED_SEALS) {
@@ -305,6 +318,7 @@ fn validate_fd(fd: &OwnedFd, descriptor: MappingDescriptor) -> ProtocolResult<()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct ReadOnlyMapping {
     descriptor: MappingDescriptor,
@@ -313,6 +327,7 @@ pub struct ReadOnlyMapping {
     len: usize,
 }
 
+#[cfg(target_os = "linux")]
 impl ReadOnlyMapping {
     pub fn from_received(fd: OwnedFd, descriptor: MappingDescriptor) -> ProtocolResult<Self> {
         let fd = validate_received_fd(fd, descriptor)?;
@@ -350,6 +365,7 @@ impl ReadOnlyMapping {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for ReadOnlyMapping {
     fn drop(&mut self) {
         unsafe {
@@ -357,6 +373,163 @@ impl Drop for ReadOnlyMapping {
         }
     }
 }
+
+#[cfg(not(target_os = "linux"))]
+mod non_linux {
+    use super::{MappingDescriptor, MappingIdentity};
+    use crate::{ProtocolError, ProtocolResult, SharedHandle, SharedHandleRef};
+    use memmap2::{Mmap, MmapMut};
+    use std::io::Write;
+
+    pub fn mapping_identity(handle: SharedHandleRef<'_>) -> ProtocolResult<MappingIdentity> {
+        let (device, inode) = handle.identity_pair();
+        Ok(MappingIdentity { device, inode })
+    }
+
+    fn validate_handle(handle: &SharedHandle, descriptor: MappingDescriptor) -> ProtocolResult<()> {
+        let actual_len = handle.file_len()?;
+        if actual_len != descriptor.byte_len {
+            return Err(ProtocolError::InvalidMapping(format!(
+                "shared mapping size mismatch: expected {}, received {actual_len}",
+                descriptor.byte_len
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn validate_received_fd(
+        fd: SharedHandle,
+        descriptor: MappingDescriptor,
+    ) -> ProtocolResult<SharedHandle> {
+        descriptor.validate()?;
+        validate_handle(&fd, descriptor)?;
+        Ok(fd)
+    }
+
+    #[derive(Debug)]
+    pub struct SealedMemfd {
+        descriptor: MappingDescriptor,
+        handle: SharedHandle,
+    }
+
+    impl SealedMemfd {
+        pub fn from_received(
+            fd: SharedHandle,
+            descriptor: MappingDescriptor,
+        ) -> ProtocolResult<Self> {
+            Ok(Self {
+                handle: validate_received_fd(fd, descriptor)?,
+                descriptor,
+            })
+        }
+
+        pub fn create(
+            name: &str,
+            descriptor: MappingDescriptor,
+            data: &[u8],
+        ) -> ProtocolResult<Self> {
+            descriptor.validate()?;
+            if data.len() != descriptor.byte_len_usize()? {
+                return Err(ProtocolError::InvalidMapping(
+                    "payload length does not match its descriptor".into(),
+                ));
+            }
+            let (path, mut file) = SharedHandle::create_file(name, descriptor.byte_len)?;
+            file.write_all(data)?;
+            file.flush()?;
+            drop(file);
+            let ro = std::fs::File::open(&path)?;
+            let handle = SharedHandle::from_created(path, ro);
+            validate_handle(&handle, descriptor)?;
+            Ok(Self { descriptor, handle })
+        }
+
+        pub fn create_with<E, F>(
+            name: &str,
+            descriptor: MappingDescriptor,
+            fill: F,
+        ) -> Result<Self, E>
+        where
+            E: From<ProtocolError>,
+            F: FnOnce(&mut [u8]) -> Result<(), E>,
+        {
+            descriptor.validate().map_err(E::from)?;
+            let _len = descriptor.byte_len_usize().map_err(E::from)?;
+            let (path, file) =
+                SharedHandle::create_file(name, descriptor.byte_len).map_err(E::from)?;
+            let mut mmap = unsafe { MmapMut::map_mut(&file) }
+                .map_err(ProtocolError::from)
+                .map_err(E::from)?;
+            fill(&mut mmap[..])?;
+            mmap.flush().map_err(ProtocolError::from).map_err(E::from)?;
+            drop(mmap);
+            drop(file);
+            let ro = std::fs::File::open(&path)
+                .map_err(ProtocolError::from)
+                .map_err(E::from)?;
+            let handle = SharedHandle::from_created(path, ro);
+            validate_handle(&handle, descriptor).map_err(E::from)?;
+            Ok(Self { descriptor, handle })
+        }
+
+        pub fn descriptor(&self) -> MappingDescriptor {
+            self.descriptor
+        }
+
+        pub fn as_fd(&self) -> SharedHandleRef<'_> {
+            self.handle.as_fd()
+        }
+
+        pub fn duplicate_fd(&self) -> ProtocolResult<SharedHandle> {
+            self.handle.duplicate()
+        }
+
+        pub fn into_fd(self) -> SharedHandle {
+            self.handle
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct ReadOnlyMapping {
+        descriptor: MappingDescriptor,
+        // Drop Mmap before SharedHandle so Windows closes the file mapping before closing/unlinking.
+        mmap: Mmap,
+        handle: SharedHandle,
+    }
+
+    impl ReadOnlyMapping {
+        pub fn from_received(
+            fd: SharedHandle,
+            descriptor: MappingDescriptor,
+        ) -> ProtocolResult<Self> {
+            let mut handle = validate_received_fd(fd, descriptor)?;
+            let mmap = unsafe { Mmap::map(handle.file())? };
+            if descriptor.role == super::MappingRole::Frame {
+                handle.mark_delete_on_drop();
+            }
+            Ok(Self {
+                descriptor,
+                mmap,
+                handle,
+            })
+        }
+
+        pub fn descriptor(&self) -> MappingDescriptor {
+            self.descriptor
+        }
+
+        pub fn as_slice(&self) -> &[u8] {
+            &self.mmap[..]
+        }
+
+        pub fn as_fd(&self) -> SharedHandleRef<'_> {
+            self.handle.as_fd()
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub use non_linux::{mapping_identity, validate_received_fd, ReadOnlyMapping, SealedMemfd};
 
 #[cfg(test)]
 mod tests {
@@ -375,6 +548,7 @@ mod tests {
         let mapping =
             ReadOnlyMapping::from_received(sealed.duplicate_fd().unwrap(), descriptor).unwrap();
         assert_eq!(mapping.as_slice(), &[1, 2, 3, 4, 5, 6, 7, 8]);
+        #[cfg(target_os = "linux")]
         assert!(ftruncate(sealed.as_fd(), 1).is_err());
     }
 }

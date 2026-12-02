@@ -36,23 +36,61 @@ jobs:
         run: pnpm --dir electron run build
 
   rust:
-    name: Rust Core (Linux x64)
-    runs-on: ubuntu-latest
+    name: Rust Core (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-latest
+            platform: linux
+          - label: macOS arm64
+            os: macos-15
+            platform: macos
+          - label: Windows x64
+            os: windows-latest
+            platform: windows
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - name: Install native dependencies (Linux)
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake nasm
+
+      - name: Install native dependencies (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          brew install libraw jpeg-turbo llvm cmake nasm
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
+
+      - name: Install native dependencies (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+          vcpkg install libraw:x64-windows libjpeg-turbo:x64-windows
+          echo "VCPKG_ROOT=$env:VCPKG_ROOT" >> $env:GITHUB_ENV
+          echo "VCPKG_DEFAULT_TRIPLET=x64-windows" >> $env:GITHUB_ENV
+          echo "LIBRAW_DIR=$env:VCPKG_ROOT\installed\x64-windows" >> $env:GITHUB_ENV
+          if (Test-Path "C:\Program Files\LLVM\bin") {
+            echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          }
+          $env:VCPKG_ROOT + "\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
 
-      - name: Run Rust library tests (pm-ai, pm-sdk)
-        run: cargo test --manifest-path rust/Cargo.toml -p pm-ai -p pm-sdk --lib
+      - name: Run Rust library tests (pm-render-contract, pm-ai, pm-sdk, pm-halide-worker)
+        run: cargo test --manifest-path rust/Cargo.toml -p pm-render-contract -p pm-ai -p pm-sdk -p pm-halide-worker --lib
 
-      - name: Check pm-napi & pm-sdk-cli compilation
-        run: cargo check --manifest-path rust/Cargo.toml -p pm-napi -p pm-sdk-cli
+      - name: Check pm-napi, pm-sdk-cli & pm-halide-worker compilation
+        run: cargo check --manifest-path rust/Cargo.toml -p pm-napi -p pm-sdk-cli -p pm-halide-worker

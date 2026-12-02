@@ -145,6 +145,7 @@ function configureRuntimeEnv() {
     }
   }
   if (!process.env.PM_RUNTIME_DIR && !process.env.PM_HALIDE_WORKER) {
+    const exe = process.platform === 'win32' ? '.exe' : '';
     for (const r of roots) {
       const candidates = [
         path.resolve(r, 'runtime'),
@@ -154,8 +155,8 @@ function configureRuntimeEnv() {
       ];
       const runtime = candidates.find((dir) =>
         ['cuda', 'opencl', 'cpu'].some((backend) =>
-          fs.existsSync(path.join(dir, `pm-halide-worker-${backend}`)) ||
-          fs.existsSync(path.join(dir, 'workers', `pm-halide-worker-${backend}`)),
+          fs.existsSync(path.join(dir, `pm-halide-worker-${backend}${exe}`)) ||
+          fs.existsSync(path.join(dir, 'workers', `pm-halide-worker-${backend}${exe}`)),
         ),
       );
       if (runtime) {

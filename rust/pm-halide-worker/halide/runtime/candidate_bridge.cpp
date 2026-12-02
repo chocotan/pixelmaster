@@ -8,11 +8,46 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <limits>
 #include <vector>
 
 namespace {
+
+#ifdef _WIN32
+using DynLib = HMODULE;
+inline DynLib pm_dlopen(const char *name) { return LoadLibraryA(name); }
+inline void *pm_dlsym(DynLib lib, const char *sym) {
+  return reinterpret_cast<void *>(GetProcAddress(lib, sym));
+}
+inline void pm_dlclose(DynLib lib) { FreeLibrary(lib); }
+inline const char *pm_dlerror() { return "LoadLibraryA failed"; }
+constexpr const char *CUDA_LIB_NAME = "nvcuda.dll";
+constexpr const char *OPENCL_LIB_NAME = "OpenCL.dll";
+#else
+using DynLib = void *;
+inline DynLib pm_dlopen(const char *name) { return dlopen(name, RTLD_NOW | RTLD_LOCAL); }
+inline void *pm_dlsym(DynLib lib, const char *sym) { return dlsym(lib, sym); }
+inline void pm_dlclose(DynLib lib) { dlclose(lib); }
+inline const char *pm_dlerror() {
+  const char *err = dlerror();
+  return err ? err : "dlopen failed";
+}
+constexpr const char *CUDA_LIB_NAME = "libcuda.so.1";
+#ifdef __APPLE__
+constexpr const char *OPENCL_LIB_NAME =
+    "/System/Library/Frameworks/OpenCL.framework/OpenCL";
+#else
+constexpr const char *OPENCL_LIB_NAME = "libOpenCL.so.1";
+#endif
+#endif
 
 using Clock = std::chrono::steady_clock;
 using Halide::Runtime::Buffer;
@@ -92,9 +127,9 @@ void set_cuda_error(char *error, size_t capacity, const char *operation,
 }
 
 template <typename Function>
-Function load_symbol(void *library, const char *library_name, const char *name,
+Function load_symbol(DynLib library, const char *library_name, const char *name,
                      char *error, size_t capacity) {
-  void *symbol = dlsym(library, name);
+  void *symbol = pm_dlsym(library, name);
   if (symbol == nullptr) {
     if (error != nullptr && capacity != 0) {
       std::snprintf(error, capacity, "%s is missing %s", library_name, name);
@@ -105,9 +140,9 @@ Function load_symbol(void *library, const char *library_name, const char *name,
 }
 
 template <typename Function>
-Function load_cuda_symbol(void *library, const char *name, char *error,
+Function load_cuda_symbol(DynLib library, const char *name, char *error,
                           size_t capacity) {
-  return load_symbol<Function>(library, "libcuda.so.1", name, error, capacity);
+  return load_symbol<Function>(library, CUDA_LIB_NAME, name, error, capacity);
 }
 
 double milliseconds(Clock::time_point begin, Clock::time_point end) {
@@ -159,9 +194,9 @@ extern "C" int pm_u1_probe(PmU1GpuIdentity *identity, char *error,
     set_error(error, error_capacity, "identity output is null");
     return 1;
   }
-  void *library = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
+  DynLib library = pm_dlopen(CUDA_LIB_NAME);
   if (library == nullptr) {
-    set_error(error, error_capacity, dlerror());
+    set_error(error, error_capacity, pm_dlerror());
     return 2;
   }
 
@@ -188,7 +223,7 @@ extern "C" int pm_u1_probe(PmU1GpuIdentity *identity, char *error,
   }
   if (!init || !device_get || !device_get_name || !compute_capability ||
       !driver_version || !device_uuid) {
-    dlclose(library);
+    pm_dlclose(library);
     return 3;
   }
 
@@ -211,7 +246,7 @@ extern "C" int pm_u1_probe(PmU1GpuIdentity *identity, char *error,
     result = device_uuid(&uuid, device);
   if (result != CUDA_SUCCESS) {
     set_cuda_error(error, error_capacity, "CUDA device attestation", result);
-    dlclose(library);
+    pm_dlclose(library);
     return 4;
   }
   size_t cursor = 0;
@@ -220,7 +255,7 @@ extern "C" int pm_u1_probe(PmU1GpuIdentity *identity, char *error,
                                                 sizeof(identity->uuid) - cursor,
                                                 "%02x", byte));
   }
-  dlclose(library);
+  pm_dlclose(library);
   return 0;
 }
 
@@ -230,9 +265,9 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
     set_error(error, error_capacity, "identity output is null");
     return 1;
   }
-  void *library = dlopen("libOpenCL.so.1", RTLD_NOW | RTLD_LOCAL);
+  DynLib library = pm_dlopen(OPENCL_LIB_NAME);
   if (library == nullptr) {
-    set_error(error, error_capacity, dlerror());
+    set_error(error, error_capacity, pm_dlerror());
     return 2;
   }
   using GetPlatformIds = ClInt (*)(ClUint, ClPlatform *, ClUint *);
@@ -242,16 +277,16 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
       ClInt (*)(ClPlatform, ClUlong, ClUint, ClDevice *, ClUint *);
   using GetDeviceInfo = ClInt (*)(ClDevice, ClUint, size_t, void *, size_t *);
   auto get_platform_ids = load_symbol<GetPlatformIds>(
-      library, "libOpenCL.so.1", "clGetPlatformIDs", error, error_capacity);
+      library, OPENCL_LIB_NAME, "clGetPlatformIDs", error, error_capacity);
   auto get_platform_info = load_symbol<GetPlatformInfo>(
-      library, "libOpenCL.so.1", "clGetPlatformInfo", error, error_capacity);
+      library, OPENCL_LIB_NAME, "clGetPlatformInfo", error, error_capacity);
   auto get_device_ids = load_symbol<GetDeviceIds>(
-      library, "libOpenCL.so.1", "clGetDeviceIDs", error, error_capacity);
+      library, OPENCL_LIB_NAME, "clGetDeviceIDs", error, error_capacity);
   auto get_device_info = load_symbol<GetDeviceInfo>(
-      library, "libOpenCL.so.1", "clGetDeviceInfo", error, error_capacity);
+      library, OPENCL_LIB_NAME, "clGetDeviceInfo", error, error_capacity);
   if (!get_platform_ids || !get_platform_info || !get_device_ids ||
       !get_device_info) {
-    dlclose(library);
+    pm_dlclose(library);
     return 3;
   }
 
@@ -260,14 +295,14 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
   if (result != CL_SUCCESS || platform_count == 0 || platform_count > 4) {
     set_error(error, error_capacity,
               "OpenCL platform count exceeds the stock Halide envelope");
-    dlclose(library);
+    pm_dlclose(library);
     return 4;
   }
   std::vector<ClPlatform> platforms(platform_count);
   result = get_platform_ids(platform_count, platforms.data(), nullptr);
   if (result != CL_SUCCESS) {
     set_error(error, error_capacity, "OpenCL platform discovery failed");
-    dlclose(library);
+    pm_dlclose(library);
     return 4;
   }
   const char *requested_platform = std::getenv("HL_OCL_PLATFORM_NAME");
@@ -292,7 +327,7 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
   }
   if (platform == nullptr) {
     set_error(error, error_capacity, "requested OpenCL platform was not found");
-    dlclose(library);
+    pm_dlclose(library);
     return 5;
   }
 
@@ -314,7 +349,7 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
   if (result != CL_SUCCESS || device_count == 0 || device_count > 128) {
     set_error(error, error_capacity,
               "OpenCL device count exceeds the stock Halide envelope");
-    dlclose(library);
+    pm_dlclose(library);
     return 6;
   }
   std::vector<ClDevice> devices(device_count);
@@ -322,7 +357,7 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
                           nullptr);
   if (result != CL_SUCCESS) {
     set_error(error, error_capacity, "OpenCL device discovery failed");
-    dlclose(library);
+    pm_dlclose(library);
     return 6;
   }
   const char *selected = std::getenv("HL_GPU_DEVICE");
@@ -345,7 +380,7 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
   if (identity->device_index < 0 ||
       static_cast<ClUint>(identity->device_index) >= device_count) {
     set_error(error, error_capacity, "OpenCL device selection failed");
-    dlclose(library);
+    pm_dlclose(library);
     return 6;
   }
   char device_name[256]{};
@@ -359,7 +394,7 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
       get_device_info(device, CL_DEVICE_TYPE, sizeof(actual_device_type),
                       &actual_device_type, nullptr) != CL_SUCCESS) {
     set_error(error, error_capacity, "OpenCL device identity query failed");
-    dlclose(library);
+    pm_dlclose(library);
     return 7;
   }
   std::snprintf(identity->name, sizeof(identity->name), "%s", device_name);
@@ -377,7 +412,7 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
                                                                : "other";
   std::snprintf(identity->device_type, sizeof(identity->device_type), "%s",
                 type_name);
-  dlclose(library);
+  pm_dlclose(library);
   return 0;
 }
 

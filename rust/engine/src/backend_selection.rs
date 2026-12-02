@@ -2,12 +2,18 @@ use anyhow::{bail, Context, Result};
 use pm_render_contract::{GpuIdentity, WorkerResponse, CONTRACT_VERSION};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(target_os = "linux")]
 use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(target_os = "linux")]
+use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::io::Read;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -40,10 +46,21 @@ impl HalideBackend {
     pub const ORDERED: [Self; 3] = [Self::Cuda, Self::Opencl, Self::Cpu];
 
     pub const fn worker_name(self) -> &'static str {
-        match self {
-            Self::Cuda => "pm-halide-worker-cuda",
-            Self::Opencl => "pm-halide-worker-opencl",
-            Self::Cpu => "pm-halide-worker-cpu",
+        #[cfg(windows)]
+        {
+            match self {
+                Self::Cuda => "pm-halide-worker-cuda.exe",
+                Self::Opencl => "pm-halide-worker-opencl.exe",
+                Self::Cpu => "pm-halide-worker-cpu.exe",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match self {
+                Self::Cuda => "pm-halide-worker-cuda",
+                Self::Opencl => "pm-halide-worker-opencl",
+                Self::Cpu => "pm-halide-worker-cpu",
+            }
         }
     }
 
@@ -51,7 +68,33 @@ impl HalideBackend {
         match self {
             Self::Cuda => "host-cuda-cuda_capability_86",
             Self::Opencl => "host-opencl",
-            Self::Cpu => "x86-64-linux-sse41",
+            Self::Cpu => {
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    "x86-64-linux-sse41"
+                }
+                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                {
+                    "arm-64-osx"
+                }
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                {
+                    "x86-64-osx-sse41"
+                }
+                #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                {
+                    "x86-64-windows-sse41"
+                }
+                #[cfg(not(any(
+                    all(target_os = "linux", target_arch = "x86_64"),
+                    all(target_os = "macos", target_arch = "aarch64"),
+                    all(target_os = "macos", target_arch = "x86_64"),
+                    all(target_os = "windows", target_arch = "x86_64"),
+                )))]
+                {
+                    "host"
+                }
+            }
         }
     }
 }
@@ -77,7 +120,10 @@ pub struct ResolvedHalideWorker {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct PinnedWorkerExecutable {
+    #[cfg(target_os = "linux")]
     file: File,
+    #[cfg(not(target_os = "linux"))]
+    path: PathBuf,
     sha256: String,
 }
 
@@ -92,11 +138,18 @@ impl PinnedWorkerExecutable {
     }
 
     pub(crate) fn execution_path(&self) -> PathBuf {
-        PathBuf::from(format!(
-            "/proc/{}/fd/{}",
-            std::process::id(),
-            self.file.as_raw_fd()
-        ))
+        #[cfg(target_os = "linux")]
+        {
+            PathBuf::from(format!(
+                "/proc/{}/fd/{}",
+                std::process::id(),
+                self.file.as_raw_fd()
+            ))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.path.clone()
+        }
     }
 
     #[doc(hidden)]
@@ -109,15 +162,18 @@ impl PinnedWorkerExecutable {
 
     #[doc(hidden)]
     pub fn verify_seals(&self) -> Result<()> {
-        let seals = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GET_SEALS) };
-        if seals < 0 {
-            return Err(std::io::Error::last_os_error())
-                .context("read sealed Halide worker executable seals");
-        }
-        let required =
-            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
-        if seals & required != required {
-            bail!("sealed Halide worker executable is missing required seals");
+        #[cfg(target_os = "linux")]
+        {
+            let seals = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_GET_SEALS) };
+            if seals < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("read sealed Halide worker executable seals");
+            }
+            let required =
+                libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+            if seals & required != required {
+                bail!("sealed Halide worker executable is missing required seals");
+            }
         }
         self.verify()
     }
@@ -248,6 +304,7 @@ pub(crate) fn resolve_explicit_worker(
     })
 }
 
+#[cfg(target_os = "linux")]
 fn pin_worker_executable(path: &Path) -> Result<PinnedWorkerExecutable> {
     let mut source = File::open(path)
         .with_context(|| format!("open Halide worker executable {}", path.display()))?;
@@ -303,8 +360,41 @@ fn pin_worker_executable(path: &Path) -> Result<PinnedWorkerExecutable> {
     Ok(PinnedWorkerExecutable { file, sha256 })
 }
 
+#[cfg(not(target_os = "linux"))]
+fn pin_worker_executable(path: &Path) -> Result<PinnedWorkerExecutable> {
+    let mut source = File::open(path)
+        .with_context(|| format!("open Halide worker executable {}", path.display()))?;
+    let metadata = source
+        .metadata()
+        .with_context(|| format!("inspect Halide worker executable {}", path.display()))?;
+    #[cfg(unix)]
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        bail!(
+            "Halide worker must be a regular executable: {}",
+            path.display()
+        );
+    }
+    #[cfg(not(unix))]
+    if !metadata.is_file() {
+        bail!(
+            "Halide worker must be a regular executable: {}",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::with_capacity(metadata.len().try_into().unwrap_or(0));
+    source
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("snapshot Halide worker executable {}", path.display()))?;
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    Ok(PinnedWorkerExecutable {
+        path: path.to_path_buf(),
+        sha256,
+    })
+}
+
 struct ProbeChild {
     child: Child,
+    #[cfg(target_os = "linux")]
     process_group: libc::pid_t,
 }
 
@@ -315,22 +405,30 @@ impl ProbeChild {
             .arg("probe")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
+        #[cfg(target_os = "linux")]
+        command.process_group(0);
         let child = command.spawn().context("failed to launch backend probe")?;
+        #[cfg(target_os = "linux")]
         let process_group = child
             .id()
             .try_into()
             .context("backend probe PID overflow")?;
         Ok(Self {
             child,
+            #[cfg(target_os = "linux")]
             process_group,
         })
     }
 
-    fn kill_group(&self) {
+    fn kill_group(&mut self) {
+        #[cfg(target_os = "linux")]
         unsafe {
             libc::kill(-self.process_group, libc::SIGKILL);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = self.child.kill();
         }
     }
 }
@@ -348,41 +446,76 @@ pub fn probe_worker(path: &Path, expected: Option<HalideBackend>) -> Result<GpuI
 }
 
 fn probe_execution_path(path: &Path, expected: Option<HalideBackend>) -> Result<GpuIdentity> {
-    let mut child = ProbeChild::spawn(&path)?;
-    let mut stdout = child
+    let mut child = ProbeChild::spawn(path)?;
+    let stdout = child
         .child
         .stdout
         .take()
         .context("backend probe stdout was not captured")?;
-    let mut stderr = child
+    let stderr = child
         .child
         .stderr
         .take()
         .context("backend probe stderr was not captured")?;
-    set_nonblocking(&stdout)?;
-    set_nonblocking(&stderr)?;
     let budget = probe_deadline(expected);
     let deadline = Instant::now() + budget;
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    let status = loop {
-        drain_pipe(&mut stdout, &mut stdout_bytes, "stdout", deadline, budget)?;
-        drain_pipe(&mut stderr, &mut stderr_bytes, "stderr", deadline, budget)?;
-        if let Some(status) = child.child.try_wait().context("poll backend probe")? {
-            child.kill_group();
+
+    #[cfg(target_os = "linux")]
+    let (status, stdout_bytes) = {
+        let mut stdout = stdout;
+        let mut stderr = stderr;
+        set_nonblocking(&stdout)?;
+        set_nonblocking(&stderr)?;
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+        let status = loop {
             drain_pipe(&mut stdout, &mut stdout_bytes, "stdout", deadline, budget)?;
             drain_pipe(&mut stderr, &mut stderr_bytes, "stderr", deadline, budget)?;
-            break status;
-        }
-        if Instant::now() >= deadline {
-            child.kill_group();
-            let _ = child.child.wait();
-            bail!(
-                "backend probe exceeded the {}-second deadline",
-                budget.as_secs()
-            );
-        }
-        thread::sleep(PROBE_POLL_INTERVAL);
+            if let Some(status) = child.child.try_wait().context("poll backend probe")? {
+                child.kill_group();
+                drain_pipe(&mut stdout, &mut stdout_bytes, "stdout", deadline, budget)?;
+                drain_pipe(&mut stderr, &mut stderr_bytes, "stderr", deadline, budget)?;
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill_group();
+                let _ = child.child.wait();
+                bail!(
+                    "backend probe exceeded the {}-second deadline",
+                    budget.as_secs()
+                );
+            }
+            thread::sleep(PROBE_POLL_INTERVAL);
+        };
+        (status, stdout_bytes)
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let (status, stdout_bytes) = {
+        let out_handle = thread::spawn(move || read_bounded(stdout, PROBE_OUTPUT_LIMIT));
+        let err_handle = thread::spawn(move || read_bounded(stderr, PROBE_OUTPUT_LIMIT));
+        let status = loop {
+            if let Some(status) = child.child.try_wait().context("poll backend probe")? {
+                child.kill_group();
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill_group();
+                let _ = child.child.wait();
+                bail!(
+                    "backend probe exceeded the {}-second deadline",
+                    budget.as_secs()
+                );
+            }
+            thread::sleep(PROBE_POLL_INTERVAL);
+        };
+        let stdout_bytes = out_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("backend probe stdout reader panicked"))??;
+        let _stderr_bytes = err_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("backend probe stderr reader panicked"))??;
+        (status, stdout_bytes)
     };
     if !status.success() {
         bail!("backend probe exited with {status}");
@@ -466,6 +599,23 @@ fn parse_backend(value: &str) -> Result<HalideBackend> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn read_bounded<R: Read>(mut reader: R, limit: usize) -> Result<Vec<u8>> {
+    let mut retained = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(retained);
+        }
+        if retained.len().saturating_add(count) > limit {
+            bail!("backend probe exceeded the {limit}-byte output limit");
+        }
+        retained.extend_from_slice(&buffer[..count]);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn set_nonblocking<T: AsRawFd>(stream: &T) -> Result<()> {
     let fd = stream.as_raw_fd();
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -478,6 +628,7 @@ fn set_nonblocking<T: AsRawFd>(stream: &T) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn drain_pipe<R: Read>(
     reader: &mut R,
     retained: &mut Vec<u8>,
@@ -516,7 +667,7 @@ fn drain_pipe<R: Read>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

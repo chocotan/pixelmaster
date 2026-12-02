@@ -1,19 +1,23 @@
 use crate::backend_selection::{HalideBackend, PinnedWorkerExecutable};
 use anyhow::{anyhow, bail, Context, Result};
 use pm_render_contract::{
-    AiArtifactDescriptor, AiArtifactPayloadDescriptor, AiTransaction, AiTransform, ErrorCode,
-    FailureAction, Lifecycle, MappingDescriptor, MappingRole, ElementType, Message, Packet, ProtocolError, ProtocolSocket, ReadOnlyMapping,
-    ReadOnlyTensorBundle, RenderExtent, RenderParameterBlock, RenderPurpose, RenderRegion,
-    RendererState, RevisionSnapshot, SealedMemfd, SealedTensorBundle, SidecarKind, SourceEncoding,
-    SourceMetadata, TensorModel, WireWorkerState,
+    as_shared_handle, AiArtifactDescriptor, AiArtifactPayloadDescriptor, AiTransaction,
+    AiTransform, ElementType, ErrorCode, FailureAction, Lifecycle, MappingDescriptor, MappingRole,
+    Message, Packet, ProtocolError, ProtocolSocket, ReadOnlyMapping, ReadOnlyTensorBundle,
+    RenderExtent, RenderParameterBlock, RenderPurpose, RenderRegion, RendererState,
+    RevisionSnapshot, SealedMemfd, SealedTensorBundle, SharedHandle, SharedHandleRef, SidecarKind,
+    SourceEncoding, SourceMetadata, TensorModel, WireWorkerState,
 };
 use std::collections::BTreeMap;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
 const CHILD_PROTOCOL_FD: i32 = 3;
 const STARTUP_DEADLINE: Duration = Duration::from_secs(2);
 const CACHE_DEADLINE: Duration = Duration::from_secs(2);
@@ -1179,7 +1183,7 @@ impl HalideClient {
                 };
                 Ok((message, entry.mapping.duplicate_fd()?))
             })
-            .collect::<Result<Vec<(Message, OwnedFd)>>>()?;
+            .collect::<Result<Vec<(Message, SharedHandle)>>>()?;
 
         force_terminate_child_before(&mut self.child, deadline);
         self.verify_pinned_worker()?;
@@ -1187,7 +1191,7 @@ impl HalideClient {
         self.socket = socket;
         self.child = child;
         for (message, fd) in replay {
-            self.expect_ack_once(&message, &[fd.as_fd()], deadline, "restart replay")
+            self.expect_ack_once(&message, &[as_shared_handle(&fd)], deadline, "restart replay")
                 .map_err(AttemptError::into_error)?;
         }
         self.lifecycle.worker_ready()?;
@@ -1233,7 +1237,7 @@ impl HalideClient {
     fn expect_ack_once(
         &mut self,
         message: &Message,
-        fds: &[BorrowedFd<'_>],
+        fds: &[SharedHandleRef<'_>],
         deadline: Instant,
         operation: &str,
     ) -> AttemptResult<()> {
@@ -1263,7 +1267,7 @@ impl HalideClient {
     fn round_trip_once(
         &mut self,
         message: &Message,
-        fds: &[BorrowedFd<'_>],
+        fds: &[SharedHandleRef<'_>],
         deadline: Instant,
         operation: &str,
     ) -> AttemptResult<Message> {
@@ -1291,7 +1295,7 @@ impl HalideClient {
         &self,
         request_id: u64,
         message: &Message,
-        fds: &[BorrowedFd<'_>],
+        fds: &[SharedHandleRef<'_>],
         deadline: Instant,
         operation: &str,
     ) -> AttemptResult<()> {
@@ -1437,6 +1441,7 @@ fn protocol_transport_error(operation: &str, error: ProtocolError) -> anyhow::Er
     }
 }
 
+#[cfg(target_os = "linux")]
 fn spawn_transport(worker_path: &Path) -> Result<(ProtocolSocket, Child)> {
     if !worker_path.is_file() {
         bail!("Halide worker binary is missing: {}", worker_path.display());
@@ -1473,6 +1478,87 @@ fn spawn_transport(worker_path: &Path) -> Result<(ProtocolSocket, Child)> {
     Ok((parent_socket, child))
 }
 
+#[cfg(not(target_os = "linux"))]
+fn spawn_transport(worker_path: &Path) -> Result<(ProtocolSocket, Child)> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    if !worker_path.is_file() {
+        bail!("Halide worker binary is missing: {}", worker_path.display());
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("bind loopback listener for Halide worker")?;
+    let addr = listener.local_addr()?;
+    listener.set_nonblocking(true)?;
+
+    let seq = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    let digest = hasher.finalize();
+    let token: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let shm_dir = pm_render_contract::shm_dir()?;
+
+    let mut command = Command::new(worker_path);
+    command
+        .arg("serve")
+        .arg("--addr")
+        .arg(addr.to_string())
+        .env("PM_PROTOCOL_TOKEN", &token)
+        .env("PM_SHM_DIR", &shm_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(if std::env::var_os("PM_HALIDE_WORKER_LOG").is_some() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        });
+    let mut child = command.spawn().context("failed to spawn Halide worker")?;
+
+    let deadline = Instant::now() + STARTUP_DEADLINE;
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Some(status) = child.try_wait()? {
+                    bail!("Halide worker exited before connecting: {status}");
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("Halide worker failed to connect within startup deadline");
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context("accept Halide worker connection");
+            }
+        }
+    };
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(STARTUP_DEADLINE))?;
+    let mut received_token = [0u8; 32];
+    (&stream)
+        .read_exact(&mut received_token)
+        .context("read Halide worker auth token")?;
+    if received_token.as_slice() != token.as_bytes() {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("Halide worker presented invalid session token");
+    }
+    Ok((ProtocolSocket::from_tcp_stream(stream), child))
+}
+
 fn next_request_id(next: &mut u64) -> Result<u64> {
     let request_id = *next;
     *next = next.checked_add(1).context("request ID overflow")?;
@@ -1495,21 +1581,30 @@ fn wait_for_child_until(child: &mut Child, deadline: Instant) -> bool {
 }
 
 fn force_terminate_child_before(child: &mut Child, deadline: Instant) {
-    let pid = child.id() as libc::pid_t;
-    unsafe {
-        libc::kill(-pid, libc::SIGKILL);
+    #[cfg(target_os = "linux")]
+    {
+        let pid = child.id() as libc::pid_t;
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+        }
+        let reap_deadline = (Instant::now() + FORCE_REAP_GRACE).min(deadline);
+        if wait_for_child_until(child, reap_deadline) {
+            return;
+        }
+        std::thread::spawn(move || unsafe {
+            let mut status = 0;
+            let _ = libc::waitpid(pid, &mut status, 0);
+        });
     }
-    let reap_deadline = (Instant::now() + FORCE_REAP_GRACE).min(deadline);
-    if wait_for_child_until(child, reap_deadline) {
-        return;
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = child.kill();
+        let reap_deadline = (Instant::now() + FORCE_REAP_GRACE).min(deadline);
+        let _ = wait_for_child_until(child, reap_deadline);
     }
-    std::thread::spawn(move || unsafe {
-        let mut status = 0;
-        let _ = libc::waitpid(pid, &mut status, 0);
-    });
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
     use pm_render_contract::{ElementType, MappingDescriptor, MappingRole};

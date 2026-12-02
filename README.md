@@ -1,10 +1,10 @@
 # PixelMaster Studio
 
-本地离线运行的 AI 人像精修与 RAW 调色工具（桌面端 + CLI + Node.js / C SDK）。
+本地离线运行的跨平台 AI 人像精修与 RAW 调色工具（桌面端 + CLI + Node.js / C SDK）。
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square)](LICENSE)
 [![Models on Hugging Face](https://img.shields.io/badge/HuggingFace-47%20ONNX%20Models%20(~1.03%20GB)-ffd21e?style=flat-square&logo=huggingface&logoColor=black)](https://huggingface.co/chocotan2026/pixelmaster)
-[![Platforms](https://img.shields.io/badge/Platform-Linux%20x64-2b2b34?style=flat-square)](#下载安装)
+[![Platforms](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-2b2b34?style=flat-square)](#下载安装)
 [![Stack](https://img.shields.io/badge/Core-Rust%20%2B%20Halide%2021%20%2B%20ONNX%20Runtime-ee2b5b?style=flat-square)](#架构与目录结构)
 
 > 界面截图将在获得模特肖像权授权后补充。
@@ -43,12 +43,13 @@
 
 ## 下载安装
 
-前往 **[GitHub Releases](../../releases)** 下载预构建包（Release 安装包已内置全套 47 个 ONNX 模型，开箱即用）：
+前往 **[GitHub Releases](../../releases)** 下载对应平台的预构建包（Release 安装包已内置全套 47 个 ONNX 模型，开箱即用）：
 
-| 平台 | 桌面安装包 | 命令行工具（CLI） | 状态 |
-|---|---|---|---|
-| **Linux (x64)** | `.AppImage` / `.deb` | `PixelMaster-CLI-*-linux-x64.tar.gz` | 已发布 |
-| **macOS / Windows** | — | — | 规划中（底层 Halide worker IPC 当前依赖 Linux `memfd`） |
+| 平台 | 桌面安装包 | 命令行工具（CLI） |
+|---|---|---|
+| **Linux (x64)** | `.AppImage` / `.deb` | `PixelMaster-CLI-*-linux-x64.tar.gz` |
+| **macOS (Apple Silicon arm64)** | `.dmg` / `.zip` | `PixelMaster-CLI-*-macos-arm64.tar.gz` |
+| **Windows (x64)** | `.exe` (NSIS) / `.zip` | `PixelMaster-CLI-*-windows-x64.zip` |
 
 > **硬件建议**：支持纯 CPU 运行；推荐 NVIDIA CUDA 显卡（8 GB+ 显存）以获得交互级 AI 推理速度。
 
@@ -56,9 +57,12 @@
 
 ## 从源码构建
 
-### 1. 系统依赖（Linux x64）
+### 1. 系统依赖
 - **Rust**（stable）与 **Node.js 22+ / pnpm 10+**
-- 原生依赖库：`sudo apt install libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake nasm`
+- 原生依赖库：`libraw`、`libturbojpeg`、`libclang`、`cmake`、`nasm`
+  - **Ubuntu / Debian**：`sudo apt install libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake nasm`
+  - **macOS (Homebrew)**：`brew install libraw jpeg-turbo llvm cmake nasm`
+  - **Windows (vcpkg)**：`vcpkg install libraw:x64-windows libjpeg-turbo:x64-windows` + `choco install nasm`
 
 ### 2. 下载运行模型（47 个 ONNX，约 1.03 GB）
 运行时所需的全部模型托管于 Hugging Face：**[`chocotan2026/pixelmaster`](https://huggingface.co/chocotan2026/pixelmaster)**：

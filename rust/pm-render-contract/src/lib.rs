@@ -2,6 +2,7 @@ mod error;
 mod denoise;
 pub use denoise::BayerMetadata;
 mod custom_mask;
+mod handle;
 mod inpaint;
 mod lifecycle;
 mod mapping;
@@ -11,6 +12,9 @@ mod tensor;
 
 pub use error::{ProtocolError, ProtocolResult};
 pub use custom_mask::*;
+pub use handle::{as_shared_handle, SharedHandle, SharedHandleRef};
+#[cfg(not(target_os = "linux"))]
+pub use handle::shm_dir;
 pub use inpaint::{
     build_inpaint_bundle_with_flags,
     build_inpaint_bundle, validate_inpaint_bundle, BuiltInpaintBundle, InpaintBundleHeader,

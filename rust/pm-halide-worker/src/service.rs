@@ -6,10 +6,11 @@ use anyhow::{Context, Result as AnyResult};
 #[cfg(feature = "halide-aot")]
 use pm_render_contract::AiArtifactPayloadDescriptor;
 use pm_render_contract::{
-    mapping_identity, AiArtifactDescriptor, AiArtifactKind, AiTransaction, ErrorCode,
-    MappingDescriptor, MappingIdentity, MappingRole, ElementType, SealedMemfd, Message, Packet, ProtocolError, ProtocolResult,
-    ProtocolSocket, ReadOnlyMapping, ReadOnlyTensorBundle, RevisionDomain, RevisionSnapshot,
-    SidecarKind, TensorBundleDescriptor, TensorModel, WireWorkerState, AOT_PIPELINE_REVISION,
+    as_shared_handle, mapping_identity, AiArtifactDescriptor, AiArtifactKind, AiTransaction,
+    ElementType, ErrorCode, MappingDescriptor, MappingIdentity, MappingRole, Message, Packet,
+    ProtocolError, ProtocolResult, ProtocolSocket, ReadOnlyMapping, ReadOnlyTensorBundle,
+    RevisionDomain, RevisionSnapshot, SealedMemfd, SharedHandle, SharedHandleRef, SidecarKind,
+    TensorBundleDescriptor, TensorModel, WireWorkerState, AOT_PIPELINE_REVISION,
     RENDER_SCHEMA_REVISION,
 };
 #[cfg(feature = "halide-aot")]
@@ -18,7 +19,8 @@ use pm_render_contract::{
     TensorSlotDescriptor, TENSOR_ALIGNMENT,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
 const MAX_IN_FLIGHT_AI: usize = 8;
@@ -29,6 +31,7 @@ const MAX_USED_MAPPINGS: usize = 65_536;
 // no pending work for 3 seconds, then trim once until the next request.
 const IDLE_TRIM: Duration = pm_render_contract::memory::IDLE_TRIM;
 
+#[cfg(target_os = "linux")]
 fn wait_for_request(socket: &ProtocolSocket, timeout: Duration) -> ProtocolResult<bool> {
     let started = Instant::now();
     loop {
@@ -58,6 +61,11 @@ fn wait_for_request(socket: &ProtocolSocket, timeout: Duration) -> ProtocolResul
             return Err(error.into());
         }
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn wait_for_request(socket: &ProtocolSocket, timeout: Duration) -> ProtocolResult<bool> {
+    socket.wait_readable(timeout)
 }
 
 fn recv_when_idle(
@@ -1211,10 +1219,11 @@ fn seal_prepared_input(
 
 fn receive_unique_tensor(
     state: &mut ServiceState,
-    fd: OwnedFd,
+    fd: SharedHandle,
     descriptor: TensorBundleDescriptor,
 ) -> Result<ReadOnlyTensorBundle, MappingReceiveError> {
-    let identity = mapping_identity(fd.as_fd()).map_err(MappingReceiveError::protocol)?;
+    let identity =
+        mapping_identity(as_shared_handle(&fd)).map_err(MappingReceiveError::protocol)?;
     let mapping = ReadOnlyTensorBundle::from_received(fd, descriptor)
         .map_err(MappingReceiveError::protocol)?;
     state.remember_mapping(identity)?;
@@ -1241,7 +1250,7 @@ impl BuiltAiArtifact {
         }
     }
 
-    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+    fn as_fd(&self) -> SharedHandleRef<'_> {
         match self {
             Self::Mapping { sealed, .. } => sealed.as_fd(),
             Self::Tensor { sealed, .. } => sealed.as_fd(),
@@ -1469,17 +1478,18 @@ fn send_error(
 
 fn receive_unique_mapping(
     state: &mut ServiceState,
-    fd: OwnedFd,
+    fd: SharedHandle,
     descriptor: MappingDescriptor,
 ) -> Result<ReadOnlyMapping, MappingReceiveError> {
-    let identity = mapping_identity(fd.as_fd()).map_err(MappingReceiveError::protocol)?;
+    let identity =
+        mapping_identity(as_shared_handle(&fd)).map_err(MappingReceiveError::protocol)?;
     let mapping =
         ReadOnlyMapping::from_received(fd, descriptor).map_err(MappingReceiveError::protocol)?;
     state.remember_mapping(identity)?;
     Ok(mapping)
 }
 
-fn take_one_fd(fds: &mut Vec<std::os::fd::OwnedFd>) -> ProtocolResult<std::os::fd::OwnedFd> {
+fn take_one_fd(fds: &mut Vec<SharedHandle>) -> ProtocolResult<SharedHandle> {
     fds.pop().ok_or(ProtocolError::DescriptorCount {
         expected: 1,
         actual: 0,

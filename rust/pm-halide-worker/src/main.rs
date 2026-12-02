@@ -5,6 +5,7 @@ use pm_render_contract::{
     CandidateCase, ProtocolSocket, RenderExtent, WorkerResponse, CONTRACT_VERSION,
 };
 use std::env;
+#[cfg(target_os = "linux")]
 use std::os::fd::FromRawFd;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -90,17 +91,38 @@ fn render_command(arguments: &[String]) -> Result<()> {
 }
 
 fn serve_command(arguments: &[String]) -> Result<()> {
-    let raw_fd = required_option(arguments, "--fd")?
-        .parse::<i32>()
-        .context("invalid --fd")?;
-    if raw_fd < 3 {
-        bail!("protocol fd must be at least 3");
-    }
-    if unsafe { libc::fcntl(raw_fd, libc::F_GETFD) } < 0 {
-        return Err(std::io::Error::last_os_error()).context("--fd is not open");
-    }
-    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
-    let socket = ProtocolSocket::from_owned_fd(fd);
+    #[cfg(target_os = "linux")]
+    let socket = {
+        let raw_fd = required_option(arguments, "--fd")?
+            .parse::<i32>()
+            .context("invalid --fd")?;
+        if raw_fd < 3 {
+            bail!("protocol fd must be at least 3");
+        }
+        if unsafe { libc::fcntl(raw_fd, libc::F_GETFD) } < 0 {
+            return Err(std::io::Error::last_os_error()).context("--fd is not open");
+        }
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw_fd) };
+        ProtocolSocket::from_owned_fd(fd)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let socket = {
+        use std::io::Write;
+        let addr = required_option(arguments, "--addr")?;
+        let token = env::var("PM_PROTOCOL_TOKEN")
+            .context("missing PM_PROTOCOL_TOKEN for serve --addr")?;
+        if token.len() != 32 {
+            bail!("PM_PROTOCOL_TOKEN must be 32 ASCII hex bytes");
+        }
+        let mut stream = std::net::TcpStream::connect(addr)
+            .with_context(|| format!("connect to parent protocol socket at {addr}"))?;
+        let _ = stream.set_nodelay(true);
+        stream
+            .write_all(token.as_bytes())
+            .context("send protocol auth token")?;
+        stream.flush().context("flush protocol auth token")?;
+        ProtocolSocket::from_tcp_stream(stream)
+    };
     if cfg!(debug_assertions) {
         let mapping_capacity = env::var_os("PM_HALIDE_TEST_MAPPING_CAPACITY")
             .map(|capacity| {
