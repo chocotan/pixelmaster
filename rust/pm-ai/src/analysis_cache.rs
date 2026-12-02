@@ -146,8 +146,12 @@ fn cache_root() -> Option<PathBuf> {
         .or_else(|| {
             std::env::var_os("XDG_CACHE_HOME")
                 .map(PathBuf::from)
+                .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
                 .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-                .map(|dir| dir.join("pixelmaster/ai"))
+                .or_else(|| {
+                    std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".cache"))
+                })
+                .map(|dir| dir.join("pixelmaster").join("ai"))
         })
 }
 
@@ -674,7 +678,7 @@ mod tests {
         );
         assert!(read(&photo_key(&photo)).is_none());
         let model_file = std::fs::File::options().write(true).open(&model).unwrap();
-        let modified = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 11);
+        let modified = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, 1_000);
         model_file
             .set_times(std::fs::FileTimes::new().set_modified(modified))
             .unwrap();
@@ -684,9 +688,10 @@ mod tests {
         model_file
             .set_times(
                 std::fs::FileTimes::new()
-                    .set_modified(modified + std::time::Duration::from_nanos(1)),
+                    .set_modified(modified + std::time::Duration::from_micros(1)),
             )
             .unwrap();
+        drop(model_file);
         assert_ne!(
             before.modelset,
             photo_key(&photo).modelset,
