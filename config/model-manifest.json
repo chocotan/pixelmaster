@@ -160,22 +160,22 @@
   {
    "id": "body-parsing-convnext29",
    "filename": "body_parsing_convnext29.onnx",
-   "task": "自研轻量 29 类人体语义解析（ConvNeXt-Tiny + UPerNet）",
+   "task": "自研轻量 29 类人体语义解析（ConvNeXt-Small + Global Self-Attention FPN v2）",
    "required": true,
    "source": {
     "project": "PixelMaster body-parsing-convnext29 (基于开源 ConvNeXt)",
-    "revision": "v1",
+    "revision": "v2",
     "url": "https://github.com/facebookresearch/ConvNeXt",
     "upstream": "https://github.com/facebookresearch/ConvNeXt"
    },
    "artifact": {
-    "bytes": 118914622,
-    "sha256": "a02b2c466d38ad65989fd43581b27181464b70a6bafc4ae800166c4fa3b8d989"
+    "bytes": 227510257,
+    "sha256": "50204c393edb8f2a0550bef6ecdd99eb4beb3e5113530403fcb6bc92307c0f6f"
    },
    "compliance": {
     "codeLicense": "MIT",
     "modelLicense": "GPL-3.0",
-    "trainingData": "PPR10K + EasyPortrait + ATR + CIHP 公开人像数据集",
+    "trainingData": "PPR10K + EasyPortrait + ATR + CIHP + FFHQ 公开人像数据集",
     "trainingDataLicense": "遵循公开数据集各自条款",
     "commercialUse": "approved",
     "redistribution": "approved",
@@ -183,7 +183,37 @@
     "evidenceUrls": [
      "https://github.com/facebookresearch/ConvNeXt"
     ],
-    "notes": "单文件 113.4 MB FP32 ONNX；输入 768x1024，输出 [1,29,1024,768] logits。"
+    "notes": "单文件 217.0 MB FP32 ONNX；输入 768x1024，输出 [1,29,256,192] logits（mIoU29=56.88%, WholePerson=95.55%, Clothes=91.83%, HoleBG=88.46%）。"
+   }
+  },
+  {
+   "id": "birefnet-portrait",
+   "filename": "birefnet_portrait.onnx",
+   "task": "可选高精度人像前景抠图门控（BiRefNet-Portrait，消除手臂/头部等封闭背景空洞误判）",
+   "required": false,
+   "source": {
+    "project": "ZhengPeng7/BiRefNet (Portrait Matting)",
+    "revision": "birefnet-portrait-v1",
+    "url": "https://github.com/ZhengPeng7/BiRefNet",
+    "upstream": "https://huggingface.co/ZhengPeng7/BiRefNet-portrait"
+   },
+   "artifact": {
+    "bytes": 972666916,
+    "sha256": "1ba1c8ff5a7bbfadc8d8d13fb11d7be793f91f23d9d466549e37a854f6668f99"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT",
+    "trainingData": "P3M-10k / Portrait Matting public benchmarks",
+    "trainingDataLicense": "遵循开源数据集协议",
+    "commercialUse": "approved",
+    "redistribution": "approved",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/ZhengPeng7/BiRefNet",
+     "https://huggingface.co/ZhengPeng7/BiRefNet-portrait"
+    ],
+    "notes": "可选模型：输入 [1,3,1024,1024] ImageNet 归一化 RGB，输出 [1,1,1024,1024] 前景 alpha。"
    }
   }
  ]

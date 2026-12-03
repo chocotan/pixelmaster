@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 6);
+        assert_eq!(manifest.models.len(), 7);
         assert_eq!(
             manifest
                 .models
@@ -271,6 +271,10 @@ mod tests {
                 .count(),
             5
         );
+        assert!(manifest
+            .models
+            .iter()
+            .any(|model| model.id == "birefnet-portrait" && !model.required));
         assert!(manifest
             .models
             .iter()
