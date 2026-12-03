@@ -45,7 +45,7 @@ sys.path.insert(0, str(HERE))
 from masked_body_unet import MaskedBodyUNet
 from train_unet import ssim_loss, weighted_retouch_l1
 
-ROOT = Path("/home/choco/Downloads/pixelmaster")
+ROOT = Path(__file__).resolve().parents[2]
 ML_ROOT = ROOT / "ml"
 EXPORTS_DIR = ML_ROOT / "exports/retouch"
 RUNS_ROOT = ML_ROOT / "runs/beauty_batch_v1"

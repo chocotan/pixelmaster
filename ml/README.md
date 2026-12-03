@@ -1,113 +1,127 @@
-# PixelMaster ML — Portrait Retouching & Body Parsing Training Guide
+# PixelMaster ML — 43 模型完整训练文档、脚本与源码指南
 
-本目录包含 PixelMaster 本地 AI 精修网络与人体语义解析网络的 **PyTorch 训练架构、方法论与可运行训练示例脚本**（最终导出为标准 FP32 ONNX，供 `pm-ai` / ONNX Runtime 本地推理）。
+本目录包含 PixelMaster 全部 **43 个本地 AI 模型**（2 个高精度语义解析模型 + 41 个部位精修模型）的**完整训练源码、数据下载与预处理脚本、开源教师管线、可视化对比评估脚本，以及逐模型的独立训练手册（`ml/models/<model_id>/README.md`）**。
 
 ---
 
-## 1. 训练方法论
+## 一、端到端四步训练流程
 
-### 1.1 四通道严格掩码隔离 U-Net（`MaskedFaceUNet` / `MaskedBodyUNet`）
+每个模型目录（`ml/models/<model_id>/README.md`）都严格包含以下 4 个可执行章节：
 
-商业人像精修最核心的工程约束是 **“改该改的，保护区一像素不动”**（例如祛痘与磨皮绝不模糊瞳孔、睫毛、唇纹或背景）。
+1. **数据集下载与命名规范**：使用 [`scripts/download_datasets.py`](scripts/download_datasets.py) 查询公开数据集来源、本地存放路径（统一位于 `ml/data/shared/<dataset>/`）及命名规范。
+2. **数据预处理（ROI 裁剪、背景策略与掩码生成）**：使用 [`scripts/preprocess_retouch_dataset.py`](scripts/preprocess_retouch_dataset.py) / [`scripts/prepare_face_parsing_22.py`](scripts/prepare_face_parsing_22.py) 自动生成与 Rust 生产管线一致的输入切片与语义掩码。
+3. **教师模型 / 目标真值准备**：
+   - **开源教师 / 算法模型**（`face_parsing_segnext22`、`body_parsing_convnext29`、`body_hlsmooth`）：直接提供完整开源蒸馏/算法生成脚本与公开标注说明；
+   - **成对精修任务**（其余 40 个局部精修模型）：不提供闭源教师，统一约定 `inputs/`、`targets/`、`masks/` 文件名对齐契约，并用 [`scripts/build_pair_manifest.py`](scripts/build_pair_manifest.py) 校验构建 `manifest.json`。
+   - **纯开源 ComfyUI 合成成对图训练方案（推荐补充/零闭源依赖）**：也可以使用开源 **ComfyUI** 搭建两阶段成对数据生成工作流——**第一步**用文生图模型（如 Z-Image Turbo / FLUX / SDXL）批量生成带明确目标症状的高清人像原图（如重度双下巴、强油光、明显黑眼圈/眼袋、干裂唇纹、眼部红血丝、银发等）；**第二步**在 ComfyUI 中固定随机种子与构图，用图像编辑 / 局部重绘工作流（如 FLUX Kontext、Qwen-Image-Edit 或配合 `face_parsing_segnext22` 掩码的局部 Inpaint）对同一张原图生成**“已精修干净”的目标图**（保持五官身份、背景与光照严格一致，仅消除目标症状）。随后将原图与 ComfyUI 精修图分别放入 `inputs/<id>.png` 与 `targets/<id>.png`，运行 `preprocess_retouch_dataset.py`（提取一致 ROI 与掩码）和 `build_pair_manifest.py`，即可直接喂给 `train_retouch_v2.py` 训练或与公开真实人像数据集按权重混合训练！
+4. **训练、ONNX 导出与对比图评估**：使用 [`train/train_retouch_v2.py`](train/train_retouch_v2.py) / [`train/train_body_parsing.py`](train/train_body_parsing.py) / [`train/train_face_parsing.py`](train/train_face_parsing.py) 启动训练并导出 ONNX，再用 [`scripts/eval_compare_grid.py`](scripts/eval_compare_grid.py) 生成 **`原图 | Teacher/目标 | Student | Teacher Δ×N | Student Δ×N`** 对比图及量化指标。
 
-PixelMaster 的全部部位精修模型采用统一的 **4 通道残差 U-Net 架构**（见 [`train/masked_body_unet.py`](train/masked_body_unet.py) 与 [`train/unet.py`](train/unet.py)）：
+---
 
-- **输入张量**：`[1, 4, H, W]`（`float32`，通道为 `[R, G, B, mask]`，范围 `[0, 1]`，空间尺寸需为 16 的倍数）。
-- **输入隔离**：编码器前执行 `rgb_isolated = where(mask > 0, rgb, 0)`，防止掩码外背景纹理通过卷积感受野渗漏进目标区域。
-- **输出硬直通**：输出前执行 `out = where(mask > 0, repaired, rgb)`，在数学层面保证 **掩码外 `max_abs_diff == 0.0`**。
-- **残差零初始化**：最终输出卷积零初始化（`out = rgb + delta`），Step 0 严格恒等映射，避免早期训练色偏。
-- **单端点无级调参**：模型统一训练到 `degree = 100` 满强度目标，运行时仅需缓存单次推理结果并做线性插值 `S + (E - S) * (degree / 100)`，滑块拖动无需重复跑神经网络。
+## 二、核心源码与脚本索引
 
-### 1.2 稀疏特征聚焦采样与损失函数
-
-局部精修任务（如祛痘、祛斑、祛皱、手部祛青筋、AI 祛油光）在整张 ROI 中通常只有 1%–8% 的像素发生变化。若使用均匀随机裁剪与普通 L1 损失，模型极易坍缩为恒等映射。
-
-示例训练脚本 [`train/train_masked_feature.py`](train/train_masked_feature.py) 采用三项关键策略：
-
-1. **80% 活跃像素聚焦裁剪**：每次训练有 80% 概率以 `|target - input| > threshold` 的活跃像素为中心随机裁剪（`256×256` 或 `128×128` 稀疏模式），20% 保持均匀裁剪与水平翻转增强。
-2. **正负样本混合**：每个数据集混入 10%–25% 无需修改的干净负样本（`target == input`），抑制误修与过平滑。
-3. **效应加权 L1 + SSIM 损失**：对活跃变化区域施加高权重（`eff_w = 32.0`），配合 `0.02 * (1 - SSIM)` 维持皮肤微纹理与高频清晰度。
-
-### 1.3 自动化质量门禁与视觉审计
-
-每个模型在导出 ONNX 后必须同时通过以下四项自动门禁与人工拼图检查：
-
-| 检查项 | 通过阈值 |
+| 路径 | 用途 |
 |---|---|
-| 正样本活跃像素误差下降率 (`effect_reduction_pct`) | `>= 30%`（典型达到 `50%–85%`） |
-| 干净负样本误修 MAE (`neg_false_pos_mae`) | `< 0.008` |
-| 掩码外像素最大绝对误差 (`zero_mask_max_abs`) | `== 0.0`（严格零侵入） |
-| PyTorch vs ONNX Runtime 数值一致误差 | `<= 1e-4` |
-| 视觉拼图核验 (`contact.jpg` / `eval_contact.jpg`) | 原图 / 目标 / 预测 / `diff × 8` 四列并排目视无色偏、无边界伪影 |
+| [`train/train_retouch_v2.py`](train/train_retouch_v2.py) | 统一 3/4 通道局部精修训练器（`RetouchUNetV2`：SE 注意力 + 多尺度空洞瓶颈 + 4/5 级下采样 + EMA + 掩码零泄露硬隔离 + ONNX 导出） |
+| [`train/train_masked_feature.py`](train/train_masked_feature.py) | 轻量 4 通道 `MaskedFaceUNet` / `MaskedBodyUNet` 训练器 |
+| [`train/masked_body_unet.py`](train/masked_body_unet.py) | 4 通道隔离残差 U-Net 骨架 |
+| [`train/unet.py`](train/unet.py) | 3 通道轻量全卷积残差 U-Net 骨架 |
+| [`train/train_face_parsing.py`](train/train_face_parsing.py) | 22 类面部语义解析（SegNeXt / MSCAN）独立训练与 ONNX 导出源码 |
+| [`train/train_body_parsing.py`](train/train_body_parsing.py) | 29 类人体语义解析 v2（ConvNeXt-Small + Global Self-Attention FPN）训练与 ONNX 导出源码 |
+| [`scripts/download_datasets.py`](scripts/download_datasets.py) | 公开数据集目录清单、下载引导与本地完整性核验 |
+| [`scripts/preprocess_retouch_dataset.py`](scripts/preprocess_retouch_dataset.py) | 生产级 9 种 ROI 预设（头部/头颈/双下巴/眼部/头发/身体/肩腋/手部/服装）与 11 种语义掩码预处理脚本 |
+| [`scripts/prepare_face_parsing_22.py`](scripts/prepare_face_parsing_22.py) | CelebAMask-HQ 22 类面部解析标签构建脚本（含巩膜/虹膜/牙齿细分） |
+| [`scripts/distill_body_parsing_sapiens.py`](scripts/distill_body_parsing_sapiens.py) | 开源双教师（Meta Sapiens2-1B-Seg + BiRefNet-Portrait）人体解析高清蒸馏脚本 |
+| [`scripts/gen_body_hlsmooth_teacher.py`](scripts/gen_body_hlsmooth_teacher.py) | `body_hlsmooth` 开源保边双边滤波高低频分离算法教师脚本 |
+| [`scripts/build_pair_manifest.py`](scripts/build_pair_manifest.py) | 成对精修数据集校验、正负样本统计与 `manifest.json` 构建脚本 |
+| [`scripts/eval_compare_grid.py`](scripts/eval_compare_grid.py) | 通用对比图（原图 / Teacher / Student / Delta×N）与量化指标（`Cos`, `r`, `ActiveMAE`, `ZeroMaskLeak`, `fg_iou`）生成脚本 |
+| [`tools/ort_smoke.py`](tools/ort_smoke.py) | ONNX Runtime 推理冒烟测试脚本 |
 
 ---
 
-## 2. 标准配对数据集目录格式
+## 三、43 个独立模型训练目录索引
 
-准备自己的配对精修数据集（例如人工精修前后对比图、合成瑕疵退化对或已有标注管线输出）时，按如下目录结构组织即可直接复用训练脚本：
+### 1. 语义解析模型（2 个，全开源教师/标注）
 
-```text
-ml/data/models/<feature_name>/pairs/v1-filtered/
-├── inputs/          # 原图 RGB PNG (如 512x512)
-│   ├── 00001.png
-│   └── ...
-├── targets/         # 精修后目标图 RGB PNG (与 inputs 同尺寸同名)
-│   ├── 00001.png
-│   └── ...
-├── masks/           # 灰度允许区域掩码 PNG (0=严格保护, 255=允许修改)
-│   ├── 00001.png
-│   └── ...
-└── manifest.json    # train / val 样本 ID 划分列表
-```
+| 模型 ID | 中文名称 | 输入 → 输出 | 训练手册 |
+|---|---|---|---|
+| `face_parsing_segnext22` | 22 类面部语义解析 | `[1,3,512,512]` → `[1,22,512,512]` | [`models/face_parsing_segnext22/README.md`](models/face_parsing_segnext22/README.md) |
+| `body_parsing_convnext29` | 29 类人体语义解析 v2 | `[1,3,1024,768]` → `[1,29,256,192]` | [`models/body_parsing_convnext29/README.md`](models/body_parsing_convnext29/README.md) |
 
-`manifest.json` 最小示例：
+### 2. 面部、肤质、眼部与轮廓精修（22 个）
 
-```json
-{
-  "feature": "my_retouch_feature",
-  "size": 512,
-  "mask_kind": "face_skin",
-  "train_ids": ["00001", "00002", "..."],
-  "val_ids": ["00901", "00902", "..."],
-  "val_pos_ids": ["00901", "..."],
-  "val_neg_ids": ["00950", "..."]
-}
-```
+| 模型 ID | 中文名称 | 通道 / 分辨率 | ROI / 掩码 | 训练手册 |
+|---|---|---|---|---|
+| `blemish` | 面部祛痘祛斑 | 3ch / 512 | `face_head` / `none` | [`models/blemish/README.md`](models/blemish/README.md) |
+| `textured` | 质感磨皮 | 3ch / 512 | `face_head` / `none` | [`models/textured/README.md`](models/textured/README.md) |
+| `neutral_gray` | 中性灰磨皮 | 3ch / 512 | `face_head` / `none` | [`models/neutral_gray/README.md`](models/neutral_gray/README.md) |
+| `face_skin_unify` | 面部肤色统一 | 3ch / 512 | `face_head` / `none` | [`models/face_skin_unify/README.md`](models/face_skin_unify/README.md) |
+| `eye_hxs` | 眼部去红血丝 | 3ch / 256 | `eye_roi` / `none` | [`models/eye_hxs/README.md`](models/eye_hxs/README.md) |
+| `quzhi` | 去痣 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/quzhi/README.md`](models/quzhi/README.md) |
+| `qyg` | 面部去油光 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/qyg/README.md`](models/qyg/README.md) |
+| `flw` | 去法令纹 (5-Stage) | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/flw/README.md`](models/flw/README.md) |
+| `ttw` | 去抬头纹 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/ttw/README.md`](models/ttw/README.md) |
+| `czw` | 去川字纹 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/czw/README.md`](models/czw/README.md) |
+| `yzw` | 去眼皱纹 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/yzw/README.md`](models/yzw/README.md) |
+| `hyq` | 去黑眼圈 (5-Stage) | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/hyq/README.md`](models/hyq/README.md) |
+| `qyd` | 去眼袋 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/qyd/README.md`](models/qyd/README.md) |
+| `qwc` | 去卧蚕 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/qwc/README.md`](models/qwc/README.md) |
+| `cw` | 去唇纹 | 4ch / 512 | `face_head` / `face_seg` | [`models/cw/README.md`](models/cw/README.md) |
+| `mow` | 去木偶纹 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/mow/README.md`](models/mow/README.md) |
+| `qhq` | 去嘴角黑气 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/qhq/README.md`](models/qhq/README.md) |
+| `qhz` | 去胡渣 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/qhz/README.md`](models/qhz/README.md) |
+| `wg` | 面部五官微修 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/wg/README.md`](models/wg/README.md) |
+| `lk` | 面部轮廓柔化 | 4ch / 512 | `face_head` / `skin_face_seg` | [`models/lk/README.md`](models/lk/README.md) |
+| `jw` | 去颈纹 | 4ch / 512 | `head_neck` / `skin_full_seg` | [`models/jw/README.md`](models/jw/README.md) |
+| `sxb` | 去双下巴 | 4ch / 512 | `sxb_tight` / `skin_full_seg` | [`models/sxb/README.md`](models/sxb/README.md) |
+
+### 3. 牙齿精修（2 个）
+
+| 模型 ID | 中文名称 | 通道 / 分辨率 | ROI / 掩码 | 训练手册 |
+|---|---|---|---|---|
+| `ycxc` | 牙齿祛瑕疵 | 4ch / 512 | `face_head` / `teeth_seg_dil11` | [`models/ycxc/README.md`](models/ycxc/README.md) |
+| `ycby` | 牙齿边缘补齐 | 4ch / 512 | `face_head` / `teeth_seg_dil11` | [`models/ycby/README.md`](models/ycby/README.md) |
+
+> 注：牙齿美白 / 明度 / 祛黄由 PixelMaster 原生 `face_parsing_segnext22` 牙齿掩码 + 色彩管线实时完成，无需单独神经网络。
+
+### 4. 头发精修（8 个）
+
+| 模型 ID | 中文名称 | 通道 / 分辨率 | ROI / 掩码 | 训练手册 |
+|---|---|---|---|---|
+| `hair_smooth` | 头发柔顺 | 4ch / 512 | `hair_head` / `hair_seg` | [`models/hair_smooth/README.md`](models/hair_smooth/README.md) |
+| `hair_gloss` | 头发光泽 | 4ch / 512 | `hair_head` / `hair_seg` | [`models/hair_gloss/README.md`](models/hair_gloss/README.md) |
+| `hair_gray` | 白发变黑 | 4ch / 512 | `hair_head` / `hair_seg` | [`models/hair_gray/README.md`](models/hair_gray/README.md) |
+| `hair_part` | 填补发缝 | 4ch / 512 | `hair_head` / `hair_dil9` | [`models/hair_part/README.md`](models/hair_part/README.md) |
+| `hair_strand` | 蓬松发丝 | 4ch / 512 | `hair_head` / `hair_dil15` | [`models/hair_strand/README.md`](models/hair_strand/README.md) |
+| `hair_col_pos` | 发色提亮 | 4ch / 512 | `hair_head` / `hair_seg` | [`models/hair_col_pos/README.md`](models/hair_col_pos/README.md) |
+| `hair_col_neg` | 发色压暗 | 4ch / 512 | `hair_head` / `hair_seg` | [`models/hair_col_neg/README.md`](models/hair_col_neg/README.md) |
+| `qsf` | 去碎发 | 4ch / 512 | `hair_head` / `hair_halo` | [`models/qsf/README.md`](models/qsf/README.md) |
+
+### 5. 身体、手部与服装精修（9 个）
+
+| 模型 ID | 中文名称 | 通道 / 分辨率 | ROI / 掩码 | 训练手册 |
+|---|---|---|---|---|
+| `body_hlsmooth` | 身体高低频磨皮（开源算法教师） | 4ch / 512 | `body_skin` / `body_only_seg` | [`models/body_hlsmooth/README.md`](models/body_hlsmooth/README.md) |
+| `body_neutral_gray` | 身体中性灰 | 4ch / 512 | `body_skin` / `body_only_seg` | [`models/body_neutral_gray/README.md`](models/body_neutral_gray/README.md) |
+| `body_blemish` | 身体去瑕疵 | 4ch / 512 | `body_skin` / `body_only_seg` | [`models/body_blemish/README.md`](models/body_blemish/README.md) |
+| `body_blemish_deep` | 身体深度去瑕疵 | 4ch / 512 | `body_skin` / `body_only_seg` | [`models/body_blemish_deep/README.md`](models/body_blemish_deep/README.md) |
+| `furu` | 去副乳 | 4ch / 256 | `armpit_roi` / `skin_full_seg` | [`models/furu/README.md`](models/furu/README.md) |
+| `hand_veins` | 手部去青筋 | 4ch / 512 | `hand_roi` / `skin_full_seg` | [`models/hand_veins/README.md`](models/hand_veins/README.md) |
+| `hand_neutral` | 手部中性灰 | 4ch / 512 | `hand_roi` / `skin_full_seg` | [`models/hand_neutral/README.md`](models/hand_neutral/README.md) |
+| `clothes_coarse` | 服装去大褶皱 | 4ch / 512 | `clothes_roi` / `cloth_seg` | [`models/clothes_coarse/README.md`](models/clothes_coarse/README.md) |
+| `clothes_detail` | 服装精细除皱 | 4ch / 512 | `clothes_roi` / `cloth_seg` | [`models/clothes_detail/README.md`](models/clothes_detail/README.md) |
 
 ---
 
-## 3. 快速上手示例
-
-### 3.1 训练一个 4 通道部位精修模型并导出 ONNX
+## 四、环境安装与快速验证
 
 ```bash
-# 安装依赖
+# 1. 安装 ML 依赖
 pip install -e ml/
 
-# 训练单个或多个精修模型（自动评估质量门禁、生成 eval_contact.jpg 并导出 ONNX）
-CUDA_VISIBLE_DEVICES=0 python3 ml/train/train_masked_feature.py \
-  --features qyg \
-  --epochs 24 \
-  --batch 16 \
-  --lr 3e-4 \
-  --auto-sparse
+# 2. 下载运行与预处理所需的开源基础模型
+python3 scripts/download-models.py --required-only
+
+# 3. 核验本地公开数据集目录
+python3 ml/scripts/download_datasets.py --verify
 ```
-
-导出的模型及校验报告（包含 SHA-256 与张量契约）会输出到 `ml/exports/retouch/<feature>.onnx` 与 `<feature>.onnx.export.json`。
-
-### 3.2 自定义网络训练与 ONNX 导出结构
-
-基础网络骨架定义于 [`train/unet.py`](train/unet.py)（3 通道全图残差 U-Net）与 [`train/masked_body_unet.py`](train/masked_body_unet.py)（4 通道 `[RGB + Mask]` 隔离残差 U-Net）。
-
-29 类人体语义解析网络采用 `ConvNeXt-Tiny + UPerNet` 编码-解码结构（输入 `768×1024`，输出 `[1, 29, 1024, 768]` logits），使用 ONNX 兼容的多尺度池化与 Cross-Entropy + Lovász 组合损失在公开人像分割数据集（PPR10K / EasyPortrait / ATR / CIHP）上端到端训练并导出为单文件 FP32 ONNX (`models/custom/body_parsing_convnext29.onnx`)。
-
----
-
-## 4. 目录索引
-
-| 文件 | 说明 |
-|---|---|
-| [`train/unet.py`](train/unet.py) | 轻量 3 通道全卷积残差 U-Net 模型定义 |
-| [`train/masked_body_unet.py`](train/masked_body_unet.py) | 4 通道 `[RGB + Mask]` 隔离精修 U-Net 模型定义 |
-| [`train/train_masked_feature.py`](train/train_masked_feature.py) | 统一的部位精修训练、视觉审计拼图、质量门禁与 ONNX 导出示例脚本 |
-| [`tools/ort_smoke.py`](tools/ort_smoke.py) | ONNX Runtime 推理冒烟测试脚本 |

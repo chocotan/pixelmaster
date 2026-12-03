@@ -4,7 +4,7 @@ rust/target/
 rust/build/
 *.log
 *.zip
-models/
+/models/
 example-raw/
 example-arw/
 .mcp.json
@@ -18,7 +18,13 @@ tests/visual-artifacts/
 .pytest_cache/
 ml/.pytest_cache/
 ml/data/
-ml/models/
+ml/models/**/*.onnx
+ml/models/**/*.pt
+ml/models/**/*.pth
+ml/models/**/*.png
+ml/models/**/*.jpg
+ml/models/**/*.jpeg
+ml/models/**/*.npz
 ml/reference/
 ml/exports/
 ml/runs/

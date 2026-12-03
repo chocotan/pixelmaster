@@ -1230,17 +1230,17 @@ fn resized_source_cached(
 
 fn stage_gain(stage: usize) -> f32 {
     match stage {
-        3 => 1.45,  // flw (去法令纹)
+        3 => 1.10,  // flw (去法令纹, 5-stage 2-pass v4)
         8 => 1.45,  // body_blemish (身体去瑕疵)
         9 => 1.55,  // body_blemish_deep (身体去瑕疵深度)
-        10 => 1.15, // quzhi (去痣, PixCake v2)
+        10 => 1.15, // quzhi (去痣 v2)
         11 => 1.25, // ttw (去抬头纹)
         12 => 1.25, // yzw (去眼皱纹)
-        13 => 0.75, // hyq (去黑眼圈, paired with vascular color-cast neutralization)
-        14 => 1.65, // qyd (去眼袋, paired with lower tear-trough structural lift)
+        13 => 0.85, // hyq (去黑眼圈, 5-stage 3-pass v3 + gentle cheek-tone neutralization)
+        14 => 1.15, // qyd (去眼袋 v2 + lower tear-trough structural lift)
         17 => 1.55, // mow (去木偶纹)
-        22 => 1.55, // sxb (去双下巴, paired with tight ROI + submental contour tuck)
-        38 => 1.15, // qyg (面部去油光, PixCake v2)
+        22 => 1.20, // sxb (去双下巴 v3, paired with tight submental ROI)
+        38 => 0.85, // qyg (面部去油光 v3, calibrated + upper-eyelid soft protection)
         _ => 1.0,
     }
 }
@@ -1535,9 +1535,10 @@ fn box_blur_rgb_2d(rgb: &[f32], edge: usize, r: usize) -> Vec<f32> {
     dst
 }
 
-/// Apply calibrated stage gain plus anatomical differentiation for `hyq` (vascular/pigment
-/// dark-circle neutralization) and `qyd` (lower tear-trough structural lift) directly onto
-/// `delta_512`. Returns optional `wocan_512` protection weights for stages `13, 14, 15`.
+/// Apply calibrated stage gain plus anatomical safety-belt refinement:
+/// - `qyg` (38): soft upper-eyelid darkening protection between eye and brow so bright eyelids stay clean.
+/// - `hyq` (13) / `qyd` (14): smooth above-brow safety belt (prevents any residual forehead/hairline spill)
+///   + gentle cheek-matched vascular neutralization (`hyq`) / tear-trough lift (`qyd`) + `wocan` protection.
 fn refine_stage_delta_512(
     stage: usize,
     context: &Context,
@@ -1556,9 +1557,87 @@ fn refine_stage_delta_512(
         }
     }
 
+    // Soft upper-eyelid darkening protection for `qyg` (stage 38: facial shine removal)
+    // so naturally bright/matte eyelids directly below eyebrows are never darkened.
+    if stage == 38 {
+        if let Some(lm) = face_landmarks_in_roi(context, roi, rect, edge) {
+            let mut lid_prot = vec![0.0f32; edge * edge];
+            let pairs: [(&[usize], &[usize]); 2] = [
+                (&[35, 36, 37, 38, 39, 40, 41, 42], &[43, 44, 45, 46, 47, 48, 49, 50, 51]),
+                (&[89, 90, 91, 92, 93, 94, 95, 96], &[97, 98, 99, 100, 101, 102, 103, 104, 105]),
+            ];
+            for (eye_idx, brow_idx) in pairs {
+                let (mut ex0, mut ex1, mut ey_top) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY);
+                for &i in eye_idx {
+                    ex0 = ex0.min(lm[i][0]);
+                    ex1 = ex1.max(lm[i][0]);
+                    ey_top = ey_top.min(lm[i][1]);
+                }
+                let mut by_bot = f32::NEG_INFINITY;
+                for &i in brow_idx {
+                    by_bot = by_bot.max(lm[i][1]);
+                }
+                let eye_w = (ex1 - ex0).max(8.0);
+                let cx = 0.5 * (ex0 + ex1);
+                let cy = 0.5 * (ey_top + by_bot.min(ey_top));
+                let rx = eye_w * 0.68;
+                let ry = ((ey_top - by_bot).abs() * 0.65).max(eye_w * 0.24);
+                fill_smooth_ellipse(&mut lid_prot, edge, cx, cy, rx, ry, 0.78);
+            }
+            for i in 0..edge * edge {
+                let w = lid_prot[i];
+                if w <= 1e-4 {
+                    continue;
+                }
+                let p = i * 3;
+                let dy = 0.299 * delta_512[p] + 0.587 * delta_512[p + 1] + 0.114 * delta_512[p + 2];
+                if dy < 0.0 {
+                    let keep = 1.0 - w;
+                    delta_512[p] *= keep;
+                    delta_512[p + 1] *= keep;
+                    delta_512[p + 2] *= keep;
+                }
+            }
+        }
+        return None;
+    }
+
     if !matches!(stage, 13 | 14 | 15) {
         return None;
     }
+
+    // Smooth above-brow anatomical safety belt for under-eye models (`hyq` / `qyd` / `qwc`):
+    // smoothly tapers any residual neural delta above the eyebrow arch down to 0.0 so forehead
+    // and hairline shadows are 100% untouched.
+    if let Some(lm) = face_landmarks_in_roi(context, roi, rect, edge) {
+        let brow_y = [43, 44, 45, 46, 47, 48, 49, 50, 51, 97, 98, 99, 100, 101, 102, 103, 104, 105]
+            .iter()
+            .map(|&i| lm[i][1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let eye_y = 0.5 * (lm[33][1] + lm[87][1]);
+        let band = (eye_y - brow_y).abs().max(12.0);
+        let y_zero = brow_y;
+        let y_full = brow_y + band * 0.65;
+        if y_full > y_zero + 1.0 {
+            for y in 0..edge {
+                let yf = y as f32 + 0.5;
+                if yf >= y_full {
+                    break;
+                }
+                let keep = if yf <= y_zero {
+                    0.0
+                } else {
+                    let t = ((yf - y_zero) / (y_full - y_zero)).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                let row = y * edge * 3;
+                for x in 0..edge * 3 {
+                    delta_512[row + x] *= keep;
+                }
+            }
+        }
+    }
+
     let zones = build_under_eye_zones_512(context, roi, rect, edge)?;
 
     if stage == 13 || stage == 14 {
@@ -1591,8 +1670,8 @@ fn refine_stage_delta_512(
             let ref_bn = ref_b / ref_y;
 
             if stage == 13 {
-                // `去黑眼圈` (darkCircle / hyq): neutralize cool/purple/blue/brown vascular tint
-                // toward clean mid-cheek skin chromaticity + lift darkened pigment smoothly.
+                // `去黑眼圈` (darkCircle / hyq): gentle cheek-matched vascular neutralization
+                // complementing the 5-stage 3-pass neural model.
                 for i in 0..edge * edge {
                     let w = zones.dark_circle[i] * mask_px[i];
                     if w <= 1e-4 {
@@ -1602,12 +1681,11 @@ fn refine_stage_delta_512(
                     let lg = low_rgb[i * 3 + 1];
                     let lb = low_rgb[i * 3 + 2];
                     let ly = (0.299 * lr + 0.587 * lg + 0.114 * lb).max(0.05);
-                    let target_y = ly + (ref_y - ly).clamp(0.0, 0.24) * 0.34;
+                    let target_y = ly + (ref_y - ly).clamp(0.0, 0.20) * 0.20;
                     let tr = (target_y * ref_rn).clamp(0.0, 1.0);
                     let tg = (target_y * ref_gn).clamp(0.0, 1.0);
                     let tb = (target_y * ref_bn).clamp(0.0, 1.0);
-                    // Blend 68% toward cheek-matched tone (stronger when discolored/darker)
-                    let blend = (w * 0.68).clamp(0.0, 0.80);
+                    let blend = (w * 0.38).clamp(0.0, 0.45);
                     let add_r = (tr - lr) * blend;
                     let add_g = (tg - lg) * blend;
                     let add_b = (tb - lb) * blend;
@@ -1631,13 +1709,11 @@ fn refine_stage_delta_512(
                     let lg = low_rgb[i * 3 + 1];
                     let lb = low_rgb[i * 3 + 2];
                     let ly = (0.299 * lr + 0.587 * lg + 0.114 * lb).max(0.05);
-                    // 1) Flatten low-frequency structural pouch relief (mid-freq shadow/highlight roll)
                     let wr = wide_rgb[i * 3];
                     let wg = wide_rgb[i * 3 + 1];
                     let wb = wide_rgb[i * 3 + 2];
-                    let flat_w = (w * 0.58).clamp(0.0, 0.68);
-                    // 2) Lift dark tear-trough crease up toward cheek plane luminance
-                    let shadow_lift = (ref_y - ly).clamp(0.0, 0.22) * 0.52 * w;
+                    let flat_w = (w * 0.35).clamp(0.0, 0.45);
+                    let shadow_lift = (ref_y - ly).clamp(0.0, 0.20) * 0.30 * w;
                     let add_r = (wr - lr) * flat_w + shadow_lift * ref_rn;
                     let add_g = (wg - lg) * flat_w + shadow_lift * ref_gn;
                     let add_b = (wb - lb) * flat_w + shadow_lift * ref_bn;
