@@ -94,6 +94,10 @@ public:
   void generate() {
     Var x{"x"}, y{"y"}, c{"c"};
     Func bounded = BoundaryConditions::repeat_edge(source);
+    // PixCake CPUDehazeInit: compute 3x3 dark channel then guided-filter it against luma
+    // on the <=512 detail guide mip so Dehaze transmission is smooth and edge-preserving
+    // with zero haloing or artificial oversharpening.
+    Func base_fields{"u6_detail_base"};
     Expr dark = 1.0f;
     for (int offset_y = -1; offset_y <= 1; ++offset_y) {
       for (int offset_x = -1; offset_x <= 1; ++offset_x) {
@@ -103,9 +107,64 @@ public:
         dark = min(dark, clamp(finite_or_zero(sample_min), 0.0f, 1.0f));
       }
     }
-    Expr luma = bounded(x, y, 0) * 0.2126f + bounded(x, y, 1) * 0.7152f +
-                bounded(x, y, 2) * 0.0722f;
-    guide(x, y, c) = select(c == 0, dark, max(finite_or_zero(luma), 0.0f));
+    Expr luma = clamp(finite_or_zero(bounded(x, y, 0) * 0.2126f +
+                                     bounded(x, y, 1) * 0.7152f +
+                                     bounded(x, y, 2) * 0.0722f),
+                      0.0f, 1.0f);
+    base_fields(x, y) = Tuple(dark, luma, luma * luma, luma * dark);
+
+    // Separable radius-4 (9x9) box stats for guided filter (a, b) with eps = 0.015.
+    constexpr int kR = 4;
+    constexpr float kInvSpan = 1.0f / static_cast<float>(2 * kR + 1);
+    Func box_h{"u6_detail_box_h"};
+    Expr h0 = 0.0f, h1 = 0.0f, h2 = 0.0f, h3 = 0.0f;
+    for (int dx = -kR; dx <= kR; ++dx) {
+      h0 += base_fields(x + dx, y)[0];
+      h1 += base_fields(x + dx, y)[1];
+      h2 += base_fields(x + dx, y)[2];
+      h3 += base_fields(x + dx, y)[3];
+    }
+    box_h(x, y) = Tuple(h0 * kInvSpan, h1 * kInvSpan, h2 * kInvSpan, h3 * kInvSpan);
+
+    Func ab_field{"u6_detail_ab"};
+    Expr m_p = 0.0f, m_i = 0.0f, m_ii = 0.0f, m_ip = 0.0f;
+    for (int dy = -kR; dy <= kR; ++dy) {
+      m_p += box_h(x, y + dy)[0];
+      m_i += box_h(x, y + dy)[1];
+      m_ii += box_h(x, y + dy)[2];
+      m_ip += box_h(x, y + dy)[3];
+    }
+    m_p *= kInvSpan;
+    m_i *= kInvSpan;
+    m_ii *= kInvSpan;
+    m_ip *= kInvSpan;
+    Expr var_i = max(m_ii - m_i * m_i, 0.0f);
+    Expr cov_ip = m_ip - m_i * m_p;
+    Expr gf_a = cov_ip / (var_i + 0.015f);
+    Expr gf_b = m_p - gf_a * m_i;
+    ab_field(x, y) = Tuple(gf_a, gf_b);
+
+    Func ab_h{"u6_detail_ab_h"};
+    Expr ah = 0.0f, bh = 0.0f;
+    for (int dx = -kR; dx <= kR; ++dx) {
+      ah += ab_field(x + dx, y)[0];
+      bh += ab_field(x + dx, y)[1];
+    }
+    ab_h(x, y) = Tuple(ah * kInvSpan, bh * kInvSpan);
+
+    Expr mean_a = 0.0f, mean_b = 0.0f;
+    for (int dy = -kR; dy <= kR; ++dy) {
+      mean_a += ab_h(x, y + dy)[0];
+      mean_b += ab_h(x, y + dy)[1];
+    }
+    mean_a *= kInvSpan;
+    mean_b *= kInvSpan;
+    Expr guided_dark = clamp(mean_a * base_fields(x, y)[1] + mean_b, 0.0f, 1.0f);
+    Expr raw_luma = max(finite_or_zero(bounded(x, y, 0) * 0.2126f +
+                                       bounded(x, y, 1) * 0.7152f +
+                                       bounded(x, y, 2) * 0.0722f),
+                        0.0f);
+    guide(x, y, c) = select(c == 0, guided_dark, raw_luma);
 
     source.dim(2).set_bounds(0, 4).set_stride(1);
     source.dim(0).set_stride(4);
@@ -118,9 +177,17 @@ public:
 
     if (get_target().has_gpu_feature()) {
       Var xo{"xo"}, yo{"yo"}, xi{"xi"}, yi{"yi"};
+      base_fields.compute_root().gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      box_h.compute_root().gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      ab_field.compute_root().gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf);
+      ab_h.compute_root().gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf);
       guide.gpu_tile(x, y, xo, yo, xi, yi, 16, 16, TailStrategy::GuardWithIf)
           .unroll(c);
     } else {
+      base_fields.compute_root().vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
+      box_h.compute_root().vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
+      ab_field.compute_root().vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
+      ab_h.compute_root().vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
       guide.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y).unroll(c);
     }
   }

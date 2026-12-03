@@ -13,3 +13,4 @@ pm-engine = { path = "../engine", features = ["turbo"] }
 pm-ai = { path = "../pm-ai" }
 pm-render-contract = { path = "../pm-render-contract" }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
+rayon = "1.10"

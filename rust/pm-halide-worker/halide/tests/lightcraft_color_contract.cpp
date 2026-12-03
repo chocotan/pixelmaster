@@ -41,7 +41,13 @@ int main() {
   adjusted_stage.compute_root().bound(c,0,3).unroll(c);
   input.set(rgb);
   p.set(parameters);
-  Func parametric=composition::parametric_curve([&](Expr i){return p(i);});
+  std::vector<Func> parametric_intermediates;
+  Func parametric=composition::parametric_curve([&](Expr i){return p(i);}, &parametric_intermediates);
+  if (parametric_intermediates.size() == 3) {
+    parametric_intermediates[0].compute_root().bound(parametric_intermediates[0].args()[0], 0, 13);
+    parametric_intermediates[1].compute_root().bound(parametric_intermediates[1].args()[0], 0, 1024);
+    parametric_intermediates[2].compute_root().bound(parametric_intermediates[2].args()[0], 0, 1024);
+  }
   parametric.compute_root();
   for (int region=0;region<4;++region) {
     parameters.fill(0.0f);

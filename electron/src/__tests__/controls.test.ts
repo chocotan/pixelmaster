@@ -246,9 +246,9 @@ describe('Electron control catalog and history state', () => {
     ].map((c) => c.id);
 
     expect(new Set(allIds).size).toBe(allIds.length);
-    expect(PORTRAIT_GROUPS.flatMap((g) => g.controls)).toHaveLength(117);
+    expect(PORTRAIT_GROUPS.flatMap((g) => g.controls)).toHaveLength(115);
     const legacyControls = PORTRAIT_GROUPS.filter((g) => g.id !== 'retouchSkin').flatMap((g) => g.controls);
-    expect(legacyControls).toHaveLength(75);
+    expect(legacyControls).toHaveLength(74);
     const base = makeStubParams();
     for (const ctrl of legacyControls) {
       expect(ctrl.get(base)).toBe(ctrl.defaultValue);
@@ -257,10 +257,10 @@ describe('Electron control catalog and history state', () => {
     }
     for (const field of RETOUCH_FIELDS) expect(allIds).toContain(field);
 
-    for (const id of ['faceRetouch', 'silkworm', 'bodySlim', 'longLegs', 'fade', 'softGlow', 'colorDispersion', 'radialBlur', 'aiDenoiseAmount', 'sharpen', 'vignette']) {
+    for (const id of ['faceRetouch', 'bodySlim', 'longLegs', 'fade', 'softGlow', 'colorDispersion', 'radialBlur', 'aiDenoiseAmount', 'sharpen', 'vignette']) {
       expect(allIds).toContain(id);
     }
-    for (const hiddenId of ['blemish', 'portraitBlur']) {
+    for (const hiddenId of ['blemish', 'portraitBlur', 'silkworm', 'makeupProtect']) {
       expect(allIds).not.toContain(hiddenId);
     }
   });
@@ -477,7 +477,9 @@ describe('Electron control catalog and history state', () => {
     expect(path.startsWith('M 0.00 256.00')).toBe(true);
     expect(path.split('L ').length).toBeGreaterThan(100);
 
-    const { removeInteriorCurvePoint } = await import('../components/CurveEditor');
+    const { removeInteriorCurvePoint, evalParametricCurve, buildParametricCurvePath } = await import(
+      '../components/CurveEditor'
+    );
     expect(removeInteriorCurvePoint(pts, 0)).toHaveLength(4);
     expect(removeInteriorCurvePoint(pts, 3)).toHaveLength(4);
     expect(removeInteriorCurvePoint(pts, 1)).toEqual([
@@ -485,6 +487,26 @@ describe('Electron control catalog and history state', () => {
       [0.75, 0.65],
       [1, 1],
     ]);
+
+    const splits: [number, number, number] = [25, 50, 75];
+    expect(evalParametricCurve([0, 0, 0, 0], splits, 0.37)).toBeCloseTo(0.37, 6);
+    for (let r = 0; r < 4; r += 1) {
+      const regions: [number, number, number, number] = [0, 0, 0, 0];
+      regions[r] = 80;
+      expect(evalParametricCurve(regions, splits, 0)).toBe(0);
+      expect(evalParametricCurve(regions, splits, 1)).toBe(1);
+      let prevP = -1;
+      let maxDiff = 0;
+      for (let i = 0; i <= 128; i += 1) {
+        const x = i / 128;
+        const y = evalParametricCurve(regions, splits, x);
+        expect(y).toBeGreaterThanOrEqual(prevP - 1e-6);
+        prevP = y;
+        maxDiff = Math.max(maxDiff, Math.abs(y - x));
+      }
+      expect(maxDiff).toBeGreaterThan(0.03);
+      expect(buildParametricCurvePath(regions, splits).startsWith('M 0.00 256.00')).toBe(true);
+    }
   });
 
   it('always pads pointColors to length 8 while honoring pointCount', async () => {

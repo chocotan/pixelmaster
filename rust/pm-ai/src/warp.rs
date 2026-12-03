@@ -120,6 +120,8 @@ pub struct LiquifyParams {
     pub thigh: f32,
     pub calf: f32,
     pub pregnant_protect: f32,
+    // Submental double-chin contour tuck (driven by retouch_sxb / retouch_sxb_cd)
+    pub double_chin: f32,
 }
 
 impl LiquifyParams {
@@ -141,6 +143,7 @@ impl LiquifyParams {
             self.dianxiaba,
             self.shouxiaba,
             self.sym_liquify,
+            self.double_chin,
         ]
         .iter()
         .any(|v| v.abs() > 0.01)
@@ -257,6 +260,7 @@ impl LiquifyParams {
             self.thigh,
             self.calf,
             self.pregnant_protect,
+            self.double_chin,
         ]
     }
 }
@@ -1031,15 +1035,15 @@ fn encode_pixcake_ops_table(
     table
 }
 
-/// Collect PixCake Rigid Moving Least Squares (`MovePointMLS` Mode A) contour
-/// control pairs `(origin_px, target_px)` for smooth continuous facial contour
-/// sculpting (`face_slim`, `v_face`, `chin_len`, `chin_sharp`), anchored by
-/// stationary pins over eyes, brows, nose, mouth, and upper forehead bounds.
-fn collect_mls_contour_pairs(
-    face: &Face,
-    frame: &FaceFrame,
-    p: &LiquifyParams,
-) -> Vec<([f32; 2], [f32; 2])> {
+/// Collect smooth, locally-supported Mode B (`Local_WarpTranslate` `OP_PUSH`)
+/// facial contour ops (`face_slim`, `v_face`, `chin_len`, `chin_sharp`, `quangu`,
+/// `hegu`, `face_width`, `temple`, `dianxiaba`, `shouxiaba`, `sym_liquify`) with
+/// built-in two-sided eye/nose/mouth organ protection (`USE_MASK_SRC_PROTECT`).
+///
+/// Using overlapping vertically-elongated push kernels instead of Rigid MLS allows
+/// true non-rigid horizontal cheek/jaw compression with zero background warping,
+/// zero rigid-length-lock bulging, and full organ protection.
+fn collect_contour_push_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<WarpOp> {
     if !p.contour_active() {
         return Vec::new();
     }
@@ -1061,139 +1065,246 @@ fn collect_mls_contour_pairs(
     let sxb_t = (p.shouxiaba / 100.0).clamp(-1.0, 1.0);
     let sym_t = (p.sym_liquify / 100.0).clamp(0.0, 1.0);
 
-    let slim_amp = slim_t * 0.036 * bw;
+    // Calibrated for smooth constructive overlap across adjacent contour stations along the
+    // jawline inward normal: peak inward+upward sculpting sits squarely on the jaw angle &
+    // lower mandible (下颌角 + 下颚) while staying smoothly convex even at 100.
+    let slim_amp = slim_t * 0.032 * bw;
     let v_amp = v_t * 0.034 * bw;
-    let cl_amp = cl_t * 0.048 * fh;
-    let cs_amp = cs_t * 0.034 * bw;
-    let qg_amp = qg_t * 0.036 * bw;
-    let hg_amp = hg_t * 0.038 * bw;
-    let fw_amp = -fw_t * 0.038 * bw; // +face_width widens outward => negative inward
-    let tp_amp = -tp_t * 0.036 * bw; // +temple fills sunken temple outward => negative inward
-    let dxb_amp = dxb_t * 0.046 * fh; // +dianxiaba projects chin downward
-    let sxb_amp = sxb_t * 0.036 * bw; // +shouxiaba slims chin width inward
+    let cl_amp = cl_t * 0.052 * fh;
+    let cs_amp = cs_t * 0.036 * bw;
+    let qg_amp = qg_t * 0.042 * bw;
+    let hg_amp = hg_t * 0.040 * bw;
+    let fw_amp = -fw_t * 0.044 * bw; // +face_width widens outward => negative inward
+    let tp_amp = -tp_t * 0.044 * bw; // +temple fills sunken temple outward => negative inward
+    let dxb_amp = dxb_t * 0.054 * fh; // +dianxiaba projects chin downward
+    let sxb_amp = sxb_t * 0.046 * bw; // +shouxiaba slims chin width inward
 
     let inner_mid = mul(add2(lm[39], lm[89]), 0.5);
     let midline = add2(mul(inner_mid, 0.6), mul(lm[73], 0.4));
+    let protect = PROTECT_EYES | PROTECT_NOSE | PROTECT_MOUTH;
 
-    // Symmetric contour profile:
-    // (li, ri, w_slim, w_v, w_cl, w_cs, w_qg, w_hg, w_fw, w_tp, w_sxb)
-    const CONTOUR_WEIGHTS: [(usize, usize, f32, f32, f32, f32, f32, f32, f32, f32, f32); 14] = [
-        (1,  17, 0.00, 0.00, 0.00, 0.00, 0.10, 0.00, 0.35, 1.00, 0.00),
-        (9,  25, 0.00, 0.00, 0.00, 0.00, 0.32, 0.00, 0.55, 0.85, 0.00),
-        (10, 26, 0.14, 0.00, 0.00, 0.00, 0.78, 0.00, 0.78, 0.40, 0.00),
-        (12, 28, 0.40, 0.05, 0.00, 0.00, 1.00, 0.12, 0.94, 0.05, 0.00),
-        (13, 29, 0.66, 0.14, 0.00, 0.00, 0.76, 0.45, 1.00, 0.00, 0.00),
-        (14, 30, 0.88, 0.28, 0.00, 0.00, 0.36, 0.82, 1.00, 0.00, 0.00),
-        (15, 31, 1.00, 0.52, 0.00, 0.00, 0.10, 1.00, 0.95, 0.00, 0.00),
-        (16, 32, 0.92, 0.78, 0.00, 0.05, 0.00, 0.88, 0.84, 0.00, 0.10),
-        (2,  18, 0.72, 0.96, 0.00, 0.12, 0.00, 0.54, 0.68, 0.00, 0.24),
-        (3,  19, 0.46, 1.00, 0.08, 0.22, 0.00, 0.22, 0.50, 0.00, 0.46),
-        (4,  20, 0.24, 0.86, 0.22, 0.42, 0.00, 0.04, 0.32, 0.00, 0.74),
-        (5,  21, 0.10, 0.62, 0.45, 0.72, 0.00, 0.00, 0.16, 0.00, 0.94),
-        (6,  22, 0.03, 0.36, 0.68, 0.92, 0.00, 0.00, 0.06, 0.00, 1.00),
-        (7,  24, 0.00, 0.15, 0.86, 0.65, 0.00, 0.00, 0.00, 0.00, 0.62),
+    struct Station {
+        l_pts: [usize; 2],
+        r_pts: [usize; 2],
+        l_prev: usize,
+        l_next: usize,
+        r_prev: usize,
+        r_next: usize,
+        rx_bw: f32,
+        ry_fh: f32,
+        normal_blend: f32, // 0 = pure horizontal inward (ex); 1 = true inward contour normal (inward + upward on lower jaw)
+        w_slim: f32,
+        w_v: f32,
+        w_cs: f32,
+        w_qg: f32,
+        w_hg: f32,
+        w_fw: f32,
+        w_tp: f32,
+        w_sxb: f32,
+        w_cl: f32,
+    }
+
+    // 7 overlapping anatomical stations along the 106-point face contour (top -> chin):
+    // Left:  1,9 (temple) -> 11,12 (cheekbone) -> 13,14 (mid-cheek) -> 15,16 (jaw angle)
+    //        -> 2,3 (upper mandible) -> 4,5 (lower jaw / 下颚) -> 6,7 (chin side)
+    // Right: 17,25 -> 27,28 -> 29,30 -> 31,32 -> 18,19 -> 20,21 -> 22,23
+    const STATIONS: [Station; 7] = [
+        Station {
+            l_pts: [1, 9], r_pts: [17, 25],
+            l_prev: 1, l_next: 10, r_prev: 17, r_next: 26,
+            rx_bw: 0.28, ry_fh: 0.22, normal_blend: 0.0,
+            w_slim: 0.00, w_v: 0.00, w_cs: 0.00, w_qg: 0.20, w_hg: 0.00, w_fw: 0.48, w_tp: 1.00, w_sxb: 0.00, w_cl: 0.00,
+        },
+        Station {
+            l_pts: [11, 12], r_pts: [27, 28],
+            l_prev: 10, l_next: 13, r_prev: 26, r_next: 29,
+            rx_bw: 0.30, ry_fh: 0.24, normal_blend: 0.0,
+            w_slim: 0.00, w_v: 0.00, w_cs: 0.00, w_qg: 1.00, w_hg: 0.00, w_fw: 0.85, w_tp: 0.22, w_sxb: 0.00, w_cl: 0.00,
+        },
+        Station {
+            l_pts: [13, 14], r_pts: [29, 30],
+            l_prev: 12, l_next: 15, r_prev: 28, r_next: 31,
+            rx_bw: 0.32, ry_fh: 0.26, normal_blend: 0.35,
+            w_slim: 0.25, w_v: 0.06, w_cs: 0.00, w_qg: 0.45, w_hg: 0.35, w_fw: 0.90, w_tp: 0.00, w_sxb: 0.00, w_cl: 0.00,
+        },
+        Station {
+            l_pts: [15, 16], r_pts: [31, 32],
+            l_prev: 14, l_next: 2, r_prev: 30, r_next: 18,
+            rx_bw: 0.35, ry_fh: 0.30, normal_blend: 0.65,
+            w_slim: 0.90, w_v: 0.42, w_cs: 0.00, w_qg: 0.00, w_hg: 0.95, w_fw: 0.74, w_tp: 0.00, w_sxb: 0.00, w_cl: 0.00,
+        },
+        Station {
+            l_pts: [2, 3], r_pts: [18, 19],
+            l_prev: 16, l_next: 4, r_prev: 32, r_next: 20,
+            rx_bw: 0.35, ry_fh: 0.30, normal_blend: 0.80,
+            w_slim: 1.00, w_v: 0.88, w_cs: 0.16, w_qg: 0.00, w_hg: 1.00, w_fw: 0.50, w_tp: 0.00, w_sxb: 0.28, w_cl: 0.04,
+        },
+        Station {
+            l_pts: [4, 5], r_pts: [20, 21],
+            l_prev: 3, l_next: 6, r_prev: 19, r_next: 22,
+            rx_bw: 0.33, ry_fh: 0.28, normal_blend: 0.78,
+            w_slim: 0.78, w_v: 1.00, w_cs: 0.62, w_qg: 0.00, w_hg: 0.58, w_fw: 0.24, w_tp: 0.00, w_sxb: 0.78, w_cl: 0.24,
+        },
+        Station {
+            l_pts: [6, 7], r_pts: [22, 23],
+            l_prev: 5, l_next: 0, r_prev: 21, r_next: 0,
+            rx_bw: 0.30, ry_fh: 0.25, normal_blend: 0.65,
+            w_slim: 0.30, w_v: 0.78, w_cs: 1.00, w_qg: 0.00, w_hg: 0.15, w_fw: 0.08, w_tp: 0.00, w_sxb: 1.00, w_cl: 0.56,
+        },
     ];
 
-    let mut pairs = Vec::with_capacity(56);
-    for (li, ri, w_slim, w_v, w_cl, w_cs, w_qg, w_hg, w_fw, w_tp, w_sxb) in CONTOUR_WEIGHTS {
-        let sym_in_l;
-        let sym_in_r;
-        if sym_t > 1e-4 {
-            let d_l = dot(sub(midline, lm[li]), ex);
-            let d_r = dot(sub(lm[ri], midline), ex);
-            let target_d = 0.5 * (d_l + d_r);
-            let max_shift = 0.06 * bw;
-            sym_in_l = ((d_l - target_d) * sym_t).clamp(-max_shift, max_shift);
-            sym_in_r = ((d_r - target_d) * sym_t).clamp(-max_shift, max_shift);
+    let contour_normal = |p_prev: [f32; 2], p_next: [f32; 2], is_left: bool, blend: f32| -> [f32; 2] {
+        let base = if is_left { ex } else { mul(ex, -1.0) };
+        if blend <= 1e-4 {
+            return base;
+        }
+        let t = sub(p_next, p_prev);
+        let tlen = len(t);
+        if !tlen.is_finite() || tlen < 1e-3 {
+            return base;
+        }
+        let tx = t[0] / tlen;
+        let ty = t[1] / tlen;
+        // Image coords (+x right, +y down): tangent goes top->bottom along contour.
+        // Left contour inward normal is (+ty, -tx); right contour inward normal is (-ty, +tx).
+        let n_raw = if is_left { [ty, -tx] } else { [-ty, tx] };
+        // Ensure inward normal always points toward face interior (dot with base > 0)
+        // and never pushes downward on lower jaw.
+        let n_in = dot(n_raw, base).max(0.35);
+        let n_up = (-dot(n_raw, ey)).clamp(0.0, 0.72);
+        let dir = add2(mul(base, n_in), mul(ey, -n_up));
+        let blended = add2(mul(base, 1.0 - blend), mul(dir, blend));
+        let blen = len(blended);
+        if blen > 1e-4 {
+            mul(blended, 1.0 / blen)
         } else {
-            sym_in_l = 0.0;
-            sym_in_r = 0.0;
+            base
         }
-        let lift = slim_amp * w_slim * 0.08 + v_amp * w_v * 0.10;
-        let base_in = slim_amp * w_slim
-            + v_amp * w_v
-            + cs_amp * w_cs
-            + qg_amp * w_qg
-            + hg_amp * w_hg
-            + fw_amp * w_fw
-            + tp_amp * w_tp
-            + sxb_amp * w_sxb;
+    };
+
+    let mut ops = Vec::with_capacity(16);
+    for st in &STATIONS {
+        let pt_l = mul(add2(lm[st.l_pts[0]], lm[st.l_pts[1]]), 0.5);
+        let pt_r = mul(add2(lm[st.r_pts[0]], lm[st.r_pts[1]]), 0.5);
+
+        let (sym_in_l, sym_in_r) = if sym_t > 1e-4 {
+            let d_l = dot(sub(midline, lm[st.l_pts[0]]), ex)
+                .max(dot(sub(midline, lm[st.l_pts[1]]), ex));
+            let d_r = dot(sub(lm[st.r_pts[0]], midline), ex)
+                .max(dot(sub(lm[st.r_pts[1]], midline), ex));
+            let target_d = 0.5 * (d_l + d_r);
+            let max_shift = 0.08 * bw;
+            (
+                ((d_l - target_d) * sym_t).clamp(-max_shift, max_shift),
+                ((d_r - target_d) * sym_t).clamp(-max_shift, max_shift),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let base_in = slim_amp * st.w_slim
+            + v_amp * st.w_v
+            + cs_amp * st.w_cs
+            + qg_amp * st.w_qg
+            + hg_amp * st.w_hg
+            + fw_amp * st.w_fw
+            + tp_amp * st.w_tp
+            + sxb_amp * st.w_sxb;
         let in_l = base_in * frame.left_scale + sym_in_l;
-        let dy_chin = (cl_amp + dxb_amp * 0.85) * w_cl - lift;
-        let dl = add2(mul(ex, in_l), mul(ey, dy_chin));
-        pairs.push((lm[li], add2(lm[li], dl)));
-
         let in_r = base_in * frame.right_scale + sym_in_r;
-        let dr = add2(mul(ex, -in_r), mul(ey, dy_chin));
-        pairs.push((lm[ri], add2(lm[ri], dr)));
-    }
 
-    // Center chin tip (`lm[0]`): vertical shift for `chin_len` & `dianxiaba`, mild taper for `v_face`/`chin_sharp`.
-    let chin_dy = cl_amp + dxb_amp + v_amp * 0.18 + cs_t * 0.018 * fh;
-    pairs.push((lm[0], add2(lm[0], mul(ey, chin_dy))));
+        let dy_chin = (cl_amp + dxb_amp * 0.85) * st.w_cl;
+        let dir_l = contour_normal(lm[st.l_prev], lm[st.l_next], true, st.normal_blend);
+        let dir_r = contour_normal(lm[st.r_prev], lm[st.r_next], false, st.normal_blend);
 
-    // Stationary rigid anchor pins protecting inner facial organs and upper temple frame.
-    let eye_mid = mul(add2(frame.le, frame.re), 0.5);
-    let forehead_y = -0.34 * fh;
-    let rigid_pins = [
-        frame.le,
-        lm[35],
-        lm[39],
-        frame.re,
-        lm[89],
-        lm[93],
-        lm[44],
-        lm[46],
-        lm[97],
-        lm[99],
-        lm[72],
-        lm[73],
-        lm[77],
-        lm[83],
-        lm[86],
-        lm[52],
-        lm[61],
-        lm[63],
-        lm[66],
-        add2(eye_mid, mul(ey, forehead_y)),
-        add2(eye_mid, add2(mul(ex, -0.38 * bw), mul(ey, forehead_y * 0.85))),
-        add2(eye_mid, add2(mul(ex, 0.38 * bw), mul(ey, forehead_y * 0.85))),
-    ];
-    for pin in rigid_pins {
-        if pairs.len() < 64 {
-            pairs.push((pin, pin));
+        let dl = add2(mul(dir_l, in_l), mul(ey, dy_chin));
+        if dl[0].hypot(dl[1]) > 0.25 {
+            ops.push(WarpOp {
+                kind: PIXCAKE_OP_PUSH,
+                center: pt_l,
+                rx: st.rx_bw * bw,
+                ry: st.ry_fh * fh,
+                dx_or_strength: dl[0],
+                dy: dl[1],
+                protect_mask: protect,
+            });
+        }
+
+        let dr = add2(mul(dir_r, in_r), mul(ey, dy_chin));
+        if dr[0].hypot(dr[1]) > 0.25 {
+            ops.push(WarpOp {
+                kind: PIXCAKE_OP_PUSH,
+                center: pt_r,
+                rx: st.rx_bw * bw,
+                ry: st.ry_fh * fh,
+                dx_or_strength: dr[0],
+                dy: dr[1],
+                protect_mask: protect,
+            });
         }
     }
 
-    pairs
+    // Center chin tip (`lm[0]`): vertical sculpting for `chin_len` & `dianxiaba`, subtle V-taper.
+    let chin_dy = cl_amp + dxb_amp + v_amp * 0.14 + cs_t * 0.022 * fh;
+    if chin_dy.abs() > 0.25 {
+        let dc = mul(ey, chin_dy);
+        ops.push(WarpOp {
+            kind: PIXCAKE_OP_PUSH,
+            center: lm[0],
+            rx: 0.32 * bw,
+            ry: 0.24 * fh,
+            dx_or_strength: dc[0],
+            dy: dc[1],
+            protect_mask: protect,
+        });
+    }
+
+    // Submental double-chin contour tuck (`double_chin`, 0..100):
+    // Gently lifts sagging submental fullness directly beneath the lower jawline & chin tip
+    // upward toward the mandible while strictly locking mouth/lips via `PROTECT_MOUTH`.
+    let dc_t = (p.double_chin / 100.0).clamp(0.0, 1.0);
+    if dc_t > 1e-4 {
+        let lift_c = dc_t * 0.062 * fh;
+        let sub_c = add2(lm[0], mul(ey, 0.12 * fh));
+        let dc_center = mul(ey, -lift_c);
+        ops.push(WarpOp {
+            kind: PIXCAKE_OP_PUSH,
+            center: sub_c,
+            rx: 0.36 * bw,
+            ry: 0.24 * fh,
+            dx_or_strength: dc_center[0],
+            dy: dc_center[1],
+            protect_mask: protect,
+        });
+        let sub_l = add2(mul(add2(lm[5], lm[7]), 0.5), mul(ey, 0.09 * fh));
+        let sub_r = add2(mul(add2(lm[21], lm[23]), 0.5), mul(ey, 0.09 * fh));
+        let dl_sub = add2(mul(ey, -lift_c * 0.78), mul(ex, dc_t * 0.020 * bw));
+        let dr_sub = add2(mul(ey, -lift_c * 0.78), mul(ex, -dc_t * 0.020 * bw));
+        ops.push(WarpOp {
+            kind: PIXCAKE_OP_PUSH,
+            center: sub_l,
+            rx: 0.28 * bw,
+            ry: 0.20 * fh,
+            dx_or_strength: dl_sub[0],
+            dy: dl_sub[1],
+            protect_mask: protect,
+        });
+        ops.push(WarpOp {
+            kind: PIXCAKE_OP_PUSH,
+            center: sub_r,
+            rx: 0.28 * bw,
+            ry: 0.20 * fh,
+            dx_or_strength: dr_sub[0],
+            dy: dr_sub[1],
+            protect_mask: protect,
+        });
+    }
+
+    ops
 }
 
-fn encode_mls_table(
-    pairs: &[([f32; 2], [f32; 2])],
-    source_width: u32,
-    source_height: u32,
-) -> [[f32; 4]; 64] {
-    let mut table = [[0.0f32; 4]; 64];
-    if pairs.len() < 3 || source_width == 0 || source_height == 0 {
-        return table;
-    }
-    let sw = source_width as f32;
-    let sh = source_height as f32;
-    for (idx, &(origin, target)) in pairs.iter().take(64).enumerate() {
-        // Mode A expects `[dst_u, dst_v, src_u, src_v]` with normalized coordinates >= 0.
-        table[idx] = [
-            (target[0] / sw).clamp(0.0005, 0.9995),
-            (target[1] / sh).clamp(0.0005, 0.9995),
-            (origin[0] / sw).clamp(0.0005, 0.9995),
-            (origin[1] / sh).clamp(0.0005, 0.9995),
-        ];
-    }
-    table
-}
-
-/// Build all 64-row Halide geometry sidecar blocks for one face:
-/// - Mode A (`MovePointMLS` Rigid MLS) when any contour control is active;
-/// - Mode B (`EyeRefine_Liquid` / `Local_Warp`) when any inner-organ control is active.
+/// Build all 64-row Halide geometry sidecar blocks for one face using Mode B
+/// (`EyeRefine_Liquid` / `Local_WarpTranslate` + two-sided organ protection).
 pub fn build_geometry_tables(
     face: &Face,
     p: &LiquifyParams,
@@ -1206,12 +1317,12 @@ pub fn build_geometry_tables(
     let Some(frame) = FaceFrame::from_face(face) else {
         return Vec::new();
     };
-    let mut tables = Vec::with_capacity(2);
-    let mls_pairs = collect_mls_contour_pairs(face, &frame, p);
-    if mls_pairs.len() >= 3 {
-        tables.push(encode_mls_table(&mls_pairs, source_width, source_height));
+    let mut ops = collect_contour_push_ops(face, &frame, p);
+    ops.extend(collect_pixcake_ops(face, &frame, p));
+    if ops.is_empty() {
+        return Vec::new();
     }
-    let ops = collect_pixcake_ops(face, &frame, p);
+    let mut tables = Vec::with_capacity((ops.len() + PIXCAKE_MAX_OPS - 1) / PIXCAKE_MAX_OPS);
     for chunk in ops.chunks(PIXCAKE_MAX_OPS) {
         tables.push(encode_pixcake_ops_table(
             chunk,
@@ -1575,7 +1686,7 @@ pub fn build_body_geometry_table(
 }
 
 /// Evaluate forward landmark displacement `(origin, target)` pairs for diagnostics
-/// and unit tests, combining Mode A Rigid MLS contour anchors and Mode B organ ops.
+/// and unit tests across contour + inner-organ Mode B ops.
 pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])> {
     if !p.any_active() {
         return Vec::new();
@@ -1583,24 +1694,14 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
     let Some(frame) = FaceFrame::from_face(face) else {
         return Vec::new();
     };
-    let mls_pairs = collect_mls_contour_pairs(face, &frame, p);
-    let ops = collect_pixcake_ops(face, &frame, p);
-    if mls_pairs.is_empty() && ops.is_empty() {
+    let mut ops = collect_contour_push_ops(face, &frame, p);
+    ops.extend(collect_pixcake_ops(face, &frame, p));
+    if ops.is_empty() {
         return Vec::new();
     }
 
     let lm = &face.landmarks;
     let mut disp = [[0.0f32; 2]; 106];
-
-    for &(origin, target) in &mls_pairs {
-        if let Some((idx, _)) = lm
-            .iter()
-            .enumerate()
-            .find(|(_, pt)| (pt[0] - origin[0]).hypot(pt[1] - origin[1]) < 1e-3)
-        {
-            disp[idx] = add2(disp[idx], sub(target, origin));
-        }
-    }
 
     let protect_keep = |pt: [f32; 2], mask: u32| -> f32 {
         if mask == 0 {
@@ -1809,14 +1910,12 @@ mod tests {
             ..LiquifyParams::default()
         };
         let tables = build_geometry_tables(&face, &all_active, 1000, 1200);
-        assert_eq!(tables.len(), 2);
-        // Block 0: Mode A Rigid MLS contour anchors (>= 0).
-        assert!(tables[0][0][0] > 0.0);
-        // Block 1: Mode B PixCake EyeRefine/Local_Warp ops.
-        assert_eq!(tables[1][0][0], PIXCAKE_MODE_SENTINEL);
-        let op_count = tables[1][0][1] as usize;
-        assert!(op_count >= 8 && op_count <= PIXCAKE_MAX_OPS);
-        assert!((tables[1][0][2] - 1.0).abs() < 1e-4 && tables[1][0][3].abs() < 1e-4);
+        assert!(!tables.is_empty());
+        // Mode B PixCake EyeRefine/Local_Warp ops (contour + inner organs).
+        assert_eq!(tables[0][0][0], PIXCAKE_MODE_SENTINEL);
+        let op_count: usize = tables.iter().map(|t| t[0][1] as usize).sum();
+        assert!(op_count >= 16);
+        assert!((tables[0][0][2] - 1.0).abs() < 1e-4 && tables[0][0][3].abs() < 1e-4);
 
         let mut rotated = face.clone();
         let angle = 0.55f32;
@@ -1827,9 +1926,10 @@ mod tests {
             *pt = [500.0 + dx * c - dy * s, 500.0 + dx * s + dy * c];
         }
         let rot_tables = build_geometry_tables(&rotated, &all_active, 1000, 1200);
-        assert_eq!(rot_tables.len(), 2);
-        assert_eq!(rot_tables[1][0][1] as usize, op_count);
-        assert!((rot_tables[1][0][2] - c).abs() < 1e-3 && (rot_tables[1][0][3] - s).abs() < 1e-3);
+        assert_eq!(rot_tables.len(), tables.len());
+        let rot_op_count: usize = rot_tables.iter().map(|t| t[0][1] as usize).sum();
+        assert_eq!(rot_op_count, op_count);
+        assert!((rot_tables[0][0][2] - c).abs() < 1e-3 && (rot_tables[0][0][3] - s).abs() < 1e-3);
         assert!(rot_tables.iter().flatten().flatten().all(|v| v.is_finite()));
     }
 
@@ -1887,14 +1987,17 @@ mod tests {
             );
         }
 
-        // Contour profile along jaw should vary smoothly across neighbors without localized spikes.
-        let cheek_chain = [10usize, 12, 13, 14, 15, 16, 2, 3, 4, 5];
+        // Contour profile along jaw peaks on the jaw angle & lower mandible (16/2/3/4),
+        // tapering smoothly toward the upper cheekbone (12) and chin tip (7).
+        let cheek_chain = [10usize, 12, 13, 14, 15, 16, 2, 3, 4, 5, 6, 7];
         let shifts: Vec<f32> = cheek_chain
             .iter()
             .map(|&idx| find_shift(face.landmarks[idx])[0])
             .collect();
         assert!(shifts.iter().all(|&dx| dx >= 0.0));
-        assert!(shifts[4] >= shifts[1] && shifts[4] >= shifts[8]);
+        let lower_jaw_peak = shifts[5].max(shifts[6]).max(shifts[7]);
+        assert!(lower_jaw_peak > shifts[1] && lower_jaw_peak > shifts[11]);
+        assert!(shifts[8] > 5.0, "lower jaw lm[4] slims noticeably inward: {}", shifts[8]);
     }
 
     #[test]

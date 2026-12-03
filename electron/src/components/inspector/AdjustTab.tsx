@@ -27,7 +27,7 @@ import { HistogramPanel } from '../HistogramPanel';
 import { CameraProfilePanel } from '../CameraProfilePanel';
 import { CurveEditor } from '../CurveEditor';
 import { HslGrid } from '../HslGrid';
-import { ColorGradingPanel } from '../ColorWheel';
+// import { ColorGradingPanel } from '../ColorWheel';
 // import { PointColorPanel, writeActivePointColors } from '../PointColorPanel';
 import { AccordionSection } from './InspectorCommon';
 import { LocalMaskSection } from './LocalMaskSection';
@@ -151,6 +151,8 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
 }) => {
   // const [aiExpand, setAiExpand] = useState(false);
   // const [aiMatchModal, setAiMatchModal] = useState(false);
+  const [curveTab, setCurveTab] = useState<'param' | number>(0);
+  const [hoverParamRegion, setHoverParamRegion] = useState<number | null>(null);
   const [open, setOpen] = useState<Record<string, boolean>>({
     profile: false,
     filter: false,
@@ -555,6 +557,8 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
                   shadows: 0,
                   whites: 0,
                   blacks: 0,
+                  clarity: 0,
+                  dehaze: 0,
                 },
                 true,
                 'tone',
@@ -625,6 +629,24 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
               defaultValue={0}
               onChange={(v, c) => onParamsChange({ ...params, blacks: v }, c, 'blacks')}
             />
+            <ResetSlider
+              label="清晰度"
+              value={params.clarity}
+              min={-100}
+              max={100}
+              step={1}
+              defaultValue={0}
+              onChange={(v, c) => onParamsChange({ ...params, clarity: v }, c, 'clarity')}
+            />
+            <ResetSlider
+              label="去雾"
+              value={params.dehaze}
+              min={-100}
+              max={100}
+              step={1}
+              defaultValue={0}
+              onChange={(v, c) => onParamsChange({ ...params, dehaze: v }, c, 'dehaze')}
+            />
           </AccordionSection>
 
           {/* 曲线 (REAL) */}
@@ -648,37 +670,61 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
               histB={originalHist?.histB ?? frame?.histB}
               histLuma={originalHist?.histLuma ?? frame?.histLuma}
               onChange={onCurvesChange}
+              tab={curveTab}
+              onTabChange={setCurveTab}
+              parametric={{
+                regions: params.parametricRegions,
+                splits: params.parametricSplits,
+                activeRegion: hoverParamRegion,
+                onActiveRegionChange: setHoverParamRegion,
+                onChangeRegions: (next, commit) =>
+                  onParamsChange({ ...params, parametricRegions: next }, commit, 'parametricRegions'),
+                onReset: () =>
+                  onParamsChange(
+                    { ...params, parametricRegions: [0, 0, 0, 0], parametricSplits: [25, 50, 75] },
+                    true,
+                    'parametric',
+                  ),
+              }}
             />
-            <div className="pt-1 border-t border-[#242429]">
-              {(
-                [
-                  { label: '高光', idx: 3 },
-                  { label: '亮调', idx: 2 },
-                  { label: '暗调', idx: 1 },
-                  { label: '阴影', idx: 0 },
-                ] as const
-              ).map((r) => (
-                <ResetSlider
-                  key={r.label}
-                  label={r.label}
-                  value={params.parametricRegions[r.idx] ?? 0}
-                  min={-100}
-                  max={100}
-                  step={1}
-                  defaultValue={0}
-                  onChange={(v, c) => {
-                    const next: [number, number, number, number] = [...params.parametricRegions] as [
-                      number,
-                      number,
-                      number,
-                      number,
-                    ];
-                    next[r.idx] = v;
-                    onParamsChange({ ...params, parametricRegions: next }, c, 'parametricRegions');
-                  }}
-                />
-              ))}
-            </div>
+            {curveTab === 'param' && (
+              <div className="pt-1 border-t border-[#242429]">
+                {(
+                  [
+                    { label: '高光', idx: 3 },
+                    { label: '亮调', idx: 2 },
+                    { label: '暗调', idx: 1 },
+                    { label: '阴影', idx: 0 },
+                  ] as const
+                ).map((r) => (
+                  <div
+                    key={r.label}
+                    onMouseEnter={() => setHoverParamRegion(r.idx)}
+                    onMouseLeave={() => setHoverParamRegion((cur) => (cur === r.idx ? null : cur))}
+                  >
+                    <ResetSlider
+                      label={r.label}
+                      value={params.parametricRegions[r.idx] ?? 0}
+                      min={-100}
+                      max={100}
+                      step={1}
+                      defaultValue={0}
+                      onChange={(v, c) => {
+                        setHoverParamRegion(c ? null : r.idx);
+                        const next: [number, number, number, number] = [...params.parametricRegions] as [
+                          number,
+                          number,
+                          number,
+                          number,
+                        ];
+                        next[r.idx] = v;
+                        onParamsChange({ ...params, parametricRegions: next }, c, 'parametricRegions');
+                      }}
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
           </AccordionSection>
 
           {/* HSL (REAL) */}
@@ -936,7 +982,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
           </AccordionSection>
           */}
 
-          {/* 一级校色轮 (REAL) */}
+          {/* 一级校色轮 (REAL)
           <AccordionSection
             title="一级校色轮"
             open={open.wheel}
@@ -959,6 +1005,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
               onChange={(n, c) => onParamsChange(n, c, 'colorGrading')}
             />
           </AccordionSection>
+          */}
 
           {/* 细节 (REAL) */}
           <AccordionSection
@@ -973,9 +1020,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
                   sharpenRadius: 1,
                   sharpenDetail: 25,
                   sharpenMasking: 0,
-                  clarity: 0,
                   texture: 0,
-                  dehaze: 0,
                   colorNoise: activeMeta?.isRaw ? 25 : 0,
                   colorNoiseDetail: 50,
                   colorNoiseSmoothness: 50,
@@ -1026,15 +1071,6 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
               onChange={(v, c) => onParamsChange({ ...params, sharpenMasking: v }, c, 'sharpenMasking')}
             />
             <ResetSlider
-              label="清晰度"
-              value={params.clarity}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, clarity: v }, c, 'clarity')}
-            />
-            <ResetSlider
               label="纹理"
               value={params.texture}
               min={-100}
@@ -1042,15 +1078,6 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
               step={1}
               defaultValue={0}
               onChange={(v, c) => onParamsChange({ ...params, texture: v }, c, 'texture')}
-            />
-            <ResetSlider
-              label="去朦胧"
-              value={params.dehaze}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, dehaze: v }, c, 'dehaze')}
             />
             <ResetSlider
               label="祛颜色噪点"

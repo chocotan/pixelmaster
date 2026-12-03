@@ -22,7 +22,7 @@ interface ResetSliderProps {
   onChange: (value: number, commit: boolean) => void;
 }
 
-export const ResetSlider: React.FC<ResetSliderProps> = ({
+export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
   label,
   value,
   min,
@@ -232,7 +232,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = ({
       </div>
     </div>
   );
-};
+});
 
 interface TuringSwitchProps {
   label: string;

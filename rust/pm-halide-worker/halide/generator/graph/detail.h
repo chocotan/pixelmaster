@@ -95,37 +95,41 @@ denoised_channel(const Halide::Func &source, const Halide::Func &source_luma,
 inline Halide::Expr dehazed_luma(Halide::Expr luma, Halide::Expr minimum_rgb,
                                  Halide::Expr dark_ratio, Halide::Expr amount,
                                  Halide::Expr scene_median_ev) {
-  Halide::Expr normalized = Halide::clamp(amount / 100.0f, -1.0f, 1.0f);
-  constexpr float kMaximumTransmissionRecovery = 0.85f;
-  Halide::Expr transmission = Halide::clamp(
-      1.0f - kMaximumTransmissionRecovery * Halide::abs(normalized) *
-                 Halide::clamp(dark_ratio, 0.0f, 1.0f),
-      0.12f, 1.0f);
-  Halide::Expr nonnegative_floor =
-      Halide::clamp(1.001f - minimum_rgb, 0.12f, 1.0f);
-  transmission = Halide::max(transmission, nonnegative_floor);
-  // Reconstruct only luminance, then let the caller apply one RGB gain. This
-  // is independently implemented; RawTherapee's color-preserving branch
-  // motivates the separation of luminance recovery from RGB reconstruction.
-  Halide::Expr removed = (luma - (1.0f - transmission)) / transmission;
-  Halide::Expr added = luma * transmission + (1.0f - transmission);
-  Halide::Expr pivot =
-      Halide::pow(2.0f, Halide::clamp(scene_median_ev, -16.0f, 8.0f));
-  constexpr float kMaximumContrastSlopeChange = 0.30f;
-  Halide::Expr contrast_slope = 1.0f + normalized * kMaximumContrastSlopeChange;
-  auto restore_contrast = [&](Halide::Expr value) {
-    Halide::Expr finite =
-        Halide::max(pixelmaster::graph::finite_or_zero(value), 0.0f);
-    return Halide::select(
-        finite <= 1.0f / 65536.0f, finite,
-        Halide::max(pivot + (finite - pivot) * contrast_slope, 0.0f));
-  };
-  removed = restore_contrast(removed);
-  added = restore_contrast(added);
-  return Halide::select(
-      Halide::abs(normalized) <= 0.00001f, luma, normalized > 0.0f,
-      Halide::max(pixelmaster::graph::finite_or_zero(removed), 0.0f),
-      Halide::max(pixelmaster::graph::finite_or_zero(added), 0.0f));
+  // Smooth atmospheric dark-channel transmission matching PixCake/Tuling LrDehaze:
+  // Positive dehaze: t = max(0.25, 1 - 0.72 * w * D_srgb) (clean contrast without halo oversharpening).
+  // Negative dehaze: atmospheric veil lerp alpha = clamp(|w| * 0.55 * (0.35 + 0.65 * D_srgb), 0, 0.75)
+  // expressed as denom = 1 / (1 - alpha) so (c - A)/denom + A == lerp(c, A, alpha).
+  (void)luma;
+  (void)minimum_rgb;
+  (void)scene_median_ev;
+  Halide::Expr w = Halide::clamp(amount / 100.0f, -1.0f, 1.0f);
+  Halide::Expr dark_srgb = pixelmaster::graph::linear_to_srgb(
+      Halide::clamp(pixelmaster::graph::finite_or_zero(dark_ratio), 0.0f, 1.0f));
+  Halide::Expr pos_t = Halide::max(0.25f, 1.0f - 0.72f * w * dark_srgb);
+  Halide::Expr haze_alpha =
+      Halide::clamp((-w) * 0.55f * (0.35f + 0.65f * dark_srgb), 0.0f, 0.75f);
+  Halide::Expr neg_denom = 1.0f / Halide::max(1.0f - haze_alpha, 0.25f);
+  return Halide::select(Halide::abs(w) <= 1e-5f, 1.0f, w > 0.0f, pos_t, neg_denom);
+}
+
+inline Halide::Expr pixcake_dehaze_channel(Halide::Expr linear_value,
+                                           Halide::Expr denom,
+                                           Halide::Expr amount,
+                                           Halide::Expr high_ev) {
+  Halide::Expr w = Halide::clamp(amount / 100.0f, -1.0f, 1.0f);
+  Halide::Expr airlight = Halide::clamp(
+      pixelmaster::graph::linear_to_srgb(
+          Halide::pow(2.0f, Halide::clamp(high_ev, -8.0f, 4.0f))),
+      0.72f, 0.96f);
+  Halide::Expr v = Halide::max(pixelmaster::graph::finite_or_zero(linear_value), 0.0f);
+  Halide::Expr encoded = pixelmaster::graph::linear_to_srgb(Halide::clamp(v, 0.0f, 1.0f));
+  Halide::Expr recovered =
+      Halide::clamp((encoded - airlight) / Halide::max(denom, 0.25f) + airlight,
+                    0.0f, 1.0f);
+  Halide::Expr out_lin =
+      Halide::select(v > 1.0f, v, pixelmaster::graph::srgb_to_linear(recovered));
+  return Halide::select(Halide::abs(w) <= 1e-5f, v,
+                        Halide::max(pixelmaster::graph::finite_or_zero(out_lin), 0.0f));
 }
 
 inline Halide::Expr structure_correction_ev(
@@ -139,30 +143,62 @@ inline Halide::Expr structure_correction_ev(
   Halide::Expr medium_detail_ev =
       pixelmaster::graph::positive_log2(guide_luma) -
       pixelmaster::graph::positive_log2(guide_base_luma);
+  Halide::Expr micro_detail_ev =
+      pixelmaster::graph::positive_log2(center_luma) -
+      pixelmaster::graph::positive_log2(guide_luma);
   Halide::Expr anti_halo = 1.0f / (1.0f + Halide::abs(medium_detail_ev) * 2.5f);
   // Texture amplifies the fine (pixel-band) luma residual. Lightroom's
   // texture is plainly visible at full travel, so the gain must be well
   // above the typical +/-0.2 EV residual magnitude.
   Halide::Expr texture_ev =
       fine_detail_ev * texture_response * 1.25f * anti_halo;
-  Halide::Expr midtone_weight =
-      pixelmaster::graph::smooth_unit(post_tone_luma / 0.18f) *
-      (1.0f -
-       pixelmaster::graph::smooth_unit((post_tone_luma - 0.55f) / 0.45f));
+  // Multi-scale midtone local contrast in log-luminance with smooth (1 - u^8)
+  // endpoint protection so highlights do not clip and shadows do not crush.
+  Halide::Expr u = pixelmaster::graph::linear_to_srgb(
+      Halide::clamp(pixelmaster::graph::finite_or_zero(post_tone_luma), 0.0f, 1.0f));
+  Halide::Expr u2 = u * u;
+  Halide::Expr u4 = u2 * u2;
+  Halide::Expr u8 = u4 * u4;
+  Halide::Expr iu = 1.0f - u;
+  Halide::Expr iu2 = iu * iu;
+  Halide::Expr iu4 = iu2 * iu2;
+  Halide::Expr iu8 = iu4 * iu4;
+  Halide::Expr clarity_window = (1.0f - u8) * (1.0f - iu8);
+  Halide::Expr clarity_band = medium_detail_ev * 0.72f + micro_detail_ev * 0.28f;
+  Halide::Expr clarity_halo = 1.0f / (1.0f + Halide::abs(clarity_band) * 1.8f);
   Halide::Expr clarity_ev =
-      medium_detail_ev * clarity_response * 1.0f * midtone_weight * anti_halo;
+      clarity_band * clarity_response * 1.45f * clarity_window * clarity_halo;
+  // Exact PixCake SharpnessRawCompose.frag multi-scale perceptual luminance detail boost:
+  // d = clamp((d1 * b1_w + d2 * b2_w + sign(d1) * min(|d1|, 0.06)/0.06 * db_detail) * 0.25, -0.20, 0.20) * strength.
+  Halide::Expr y_srgb = pixelmaster::graph::linear_to_srgb(
+      Halide::clamp(pixelmaster::graph::finite_or_zero(center_luma), 0.0f, 1.0f));
+  Halide::Expr b1_srgb = pixelmaster::graph::linear_to_srgb(
+      Halide::clamp(pixelmaster::graph::finite_or_zero(fine_luma), 0.0f, 1.0f));
+  Halide::Expr b2_srgb = pixelmaster::graph::linear_to_srgb(
+      Halide::clamp(pixelmaster::graph::finite_or_zero(guide_luma), 0.0f, 1.0f));
+  Halide::Expr d1 = y_srgb - b1_srgb;
+  Halide::Expr d2 = y_srgb - b2_srgb;
   Halide::Expr radius_mix =
       Halide::clamp((sharpen_radius - 0.5f) / 2.5f, 0.0f, 1.0f);
-  Halide::Expr sharpen_detail_value =
-      Halide::lerp(fine_detail_ev, medium_detail_ev, radius_mix);
-  Halide::Expr threshold =
-      (1.0f - Halide::clamp(sharpen_detail / 100.0f, 0.0f, 1.0f)) * 0.12f;
-  Halide::Expr keep = pixelmaster::graph::smooth_unit(
-      (Halide::abs(sharpen_detail_value) - threshold) /
-      Halide::max(threshold * 1.5f, 0.01f));
-  Halide::Expr sharpen_ev = sharpen_detail_value * keep *
-                            Halide::clamp(sharpen / 150.0f, 0.0f, 1.0f) *
-                            0.75f * anti_halo;
+  Halide::Expr db_detail =
+      0.08f * Halide::clamp(sharpen_detail / 100.0f, 0.0f, 1.0f);
+  Halide::Expr d1_sign = Halide::select(d1 >= 0.0f, 1.0f, -1.0f);
+  Halide::Expr detail_val =
+      d1_sign * (Halide::min(Halide::abs(d1), 0.06f) / 0.06f) * db_detail;
+  Halide::Expr raw_d =
+      (d1 * Halide::lerp(3.4f, 2.2f, radius_mix) +
+       d2 * Halide::lerp(0.8f, 2.2f, radius_mix) + detail_val) *
+      0.25f;
+  Halide::Expr sh_strength =
+      Halide::clamp(sharpen / 100.0f, 0.0f, 1.5f) * 1.6f;
+  Halide::Expr sh_delta = Halide::clamp(raw_d, -0.20f, 0.20f) * sh_strength;
+  Halide::Expr sh_y_out = Halide::clamp(y_srgb + sh_delta, 0.0f, 1.0f);
+  Halide::Expr sh_lin_out = pixelmaster::graph::srgb_to_linear(sh_y_out);
+  Halide::Expr sharpen_ev = Halide::select(
+      sharpen > 1e-4f,
+      pixelmaster::graph::positive_log2(sh_lin_out) -
+          pixelmaster::graph::positive_log2(center_luma),
+      0.0f);
   return Halide::clamp(
       pixelmaster::graph::finite_or_zero(texture_ev + clarity_ev + sharpen_ev),
       -2.0f, 2.0f);

@@ -3,6 +3,7 @@
 #include "graph/common.h"
 #include "graph/composition.h"
 #include "graph/detail.h"
+#include "graph/pixcake_lut_data.h"
 #include "graph/portrait.h"
 #include "graph/portraiture_cpu.h"
 #include "graph/silkworm.h"
@@ -447,29 +448,21 @@ public:
          guide_sample(-6, 0, 1) + guide_sample(6, 0, 1) +
          guide_sample(0, -6, 1) + guide_sample(0, 6, 1)) /
         12.0f;
-    Expr guide_dark = guide_sample(0, 0, 0);
-    Expr guide_difference = guide_luma - full_luma;
-    Expr range_weight =
-        1.0f / (1.0f + guide_difference * guide_difference / (0.06f * 0.06f));
+    Expr guide_dark = clamp(guide_sample(0, 0, 0), 0.0f, 1.0f);
     Expr minimum_rgb =
         min(denoised(x, y, 0), min(denoised(x, y, 1), denoised(x, y, 2)));
-    Expr dark_ratio =
-        clamp(lerp(clamp(minimum_rgb, 0.0f, 1.0f), guide_dark, range_weight),
-              0.0f, 1.0f);
+    // PixCake CPUDehaze: use the smooth guided-filtered dark channel directly
+    // (no unsmoothed per-pixel minimum_rgb lerp, eliminating edge halos/oversharpening).
+    Expr dark_ratio = guide_dark;
     Expr effective_dehaze =
         clamp(p(kDehaze) + local_value(9), -100.0f, 100.0f);
     Func recovered_luma{"u13_dehazed_luma"};
     recovered_luma(x, y) = detail::dehazed_luma(
         full_luma, minimum_rgb, dark_ratio, effective_dehaze, p(kToneMedianEv));
-    Expr dehaze_ratio = select(full_luma > 1.0f / 65536.0f,
-                               recovered_luma(x, y) / full_luma, 0.0f);
     Func dehazed{"u6_dehazed"};
-    dehazed(x, y, c) =
-        select(abs(effective_dehaze) <= 0.00001f, denoised(x, y, c),
-               full_luma > 1.0f / 65536.0f,
-               max(finite_or_zero(denoised(x, y, c) * dehaze_ratio), 0.0f),
-               recovered_luma(x, y));
-    Expr dehazed_luma = recovered_luma(x, y);
+    dehazed(x, y, c) = detail::pixcake_dehaze_channel(
+        denoised(x, y, c), recovered_luma(x, y), effective_dehaze,
+        p(kToneHighEv));
 
     portraiture_cpu::Result pixcake;
     Func pixcake_linear{"u6_pixcake_linear"};
@@ -754,14 +747,140 @@ public:
     Func skin_adjusted{"u14_skin_adjusted"};
     skin_adjusted(x, y, c) = max(finite_or_zero(skin_value), 0.0f);
 
-    Expr exposure_gain = pow(2.0f, clamp(p(kExposure)+sdr(0)/100.0f, -5.0f, 5.0f));
-    Expr exposed_red = max(skin_adjusted(x, y, 0), 0.0f) * exposure_gain;
-    Expr exposed_green = max(skin_adjusted(x, y, 1), 0.0f) * exposure_gain;
-    Expr exposed_blue = max(skin_adjusted(x, y, 2), 0.0f) * exposure_gain;
+    std::vector<Func> tone_stages;
+    auto build_hue_preserve_stage = [&](const std::string &prefix, Expr r,
+                                        Expr g, Expr b, auto scalar_fn) {
+      Expr cr = max(finite_or_zero(r), 0.0f);
+      Expr cg = max(finite_or_zero(g), 0.0f);
+      Expr cb = max(finite_or_zero(b), 0.0f);
+      Expr mn = min(cr, min(cg, cb));
+      Expr mx = max(cr, max(cg, cb));
+      Func mm{prefix + "_mm"};
+      mm(x, y) = Tuple(mn, mx, scalar_fn(mn), scalar_fn(mx));
+      Func mapped{prefix};
+      Expr mm_mn = mm(x, y)[0];
+      Expr mm_mx = mm(x, y)[1];
+      Expr mn1 = mm(x, y)[2];
+      Expr mx1 = mm(x, y)[3];
+      Expr span = mm_mx - mm_mn;
+      Expr slope = select(span > 1e-6f, (mx1 - mn1) / max(span, 1e-6f), 0.0f);
+      auto ch = [&](Expr c_val) {
+        return max(
+            finite_or_zero(select(span > 1e-6f, mn1 + (c_val - mm_mn) * slope, mx1)),
+            0.0f);
+      };
+      mapped(x, y) = Tuple(ch(cr), ch(cg), ch(cb));
+      tone_stages.push_back(mm);
+      tone_stages.push_back(mapped);
+      return mapped;
+    };
+
+    auto build_hue_preserve_lut_stage = [&](const std::string &prefix, Expr r,
+                                            Expr g, Expr b,
+                                            const Halide::Buffer<float, 1> &lut,
+                                            std::vector<Func> &stage_list) {
+      Expr cr = clamp(finite_or_zero(r), 0.0f, 1.0f);
+      Expr cg = clamp(finite_or_zero(g), 0.0f, 1.0f);
+      Expr cb = clamp(finite_or_zero(b), 0.0f, 1.0f);
+      Expr mn = min(cr, min(cg, cb));
+      Expr mx = max(cr, max(cg, cb));
+      Func mm{prefix + "_mm"};
+      mm(x, y) = Tuple(mn, mx, pixcake_lut::sample_lut_257(lut, mn),
+                       pixcake_lut::sample_lut_257(lut, mx));
+      Func mapped{prefix};
+      Expr mm_mn = mm(x, y)[0];
+      Expr mm_mx = mm(x, y)[1];
+      Expr mn1 = mm(x, y)[2];
+      Expr mx1 = mm(x, y)[3];
+      Expr span = mm_mx - mm_mn;
+      Expr slope = select(span > 1e-6f, (mx1 - mn1) / max(span, 1e-6f), 0.0f);
+      auto ch = [&](Expr c_val) {
+        return clamp(
+            finite_or_zero(select(span > 1e-6f, mn1 + (c_val - mm_mn) * slope, mx1)),
+            0.0f, 1.0f);
+      };
+      mapped(x, y) = Tuple(ch(cr), ch(cg), ch(cb));
+      stage_list.push_back(mm);
+      stage_list.push_back(mapped);
+      return mapped;
+    };
+
+    Expr exposure_ev = clamp(p(kExposure) + sdr(0) / 100.0f, -5.0f, 5.0f);
+    Expr exp_active = abs(exposure_ev) > 1e-5f;
+
+    // RAW Kelvin white balance (identity when non-RAW PixCake TempTint is active).
+    Func raw_wb_tuple{"u8_raw_wb_tuple"};
+    raw_wb_tuple(x, y) = Tuple(
+        white_balance_channel(skin_adjusted(x, y, 0), skin_adjusted(x, y, 1),
+                              skin_adjusted(x, y, 2), 0, p(kKelvin),
+                              p(kTemperature), p(kTint)),
+        white_balance_channel(skin_adjusted(x, y, 0), skin_adjusted(x, y, 1),
+                              skin_adjusted(x, y, 2), 1, p(kKelvin),
+                              p(kTemperature), p(kTint)),
+        white_balance_channel(skin_adjusted(x, y, 0), skin_adjusted(x, y, 1),
+                              skin_adjusted(x, y, 2), 2, p(kKelvin),
+                              p(kTemperature), p(kTint)));
+    tone_stages.push_back(raw_wb_tuple);
+
+    // Exact PixCake SIMDExposure (0x14671fef0 / 0x1453d4100) + TempTint.frag (0x940247c):
+    // linear sRGB -> ProPhoto -> inv_contrast (ei) -> Exposure -> TempTint M_wb ->
+    // contrast (ek) -> linear sRGB. Zero extra conversion passes when both are active.
+    Expr pc_wb_enabled = p(kPixCakeWbEnabled) > 0.5f;
+    Expr pc_exp_wb_enabled = pc_wb_enabled || exp_active;
+    Func wb_pp_in{"u8_wb_pp_in"};
+    Expr wr0 = clamp(raw_wb_tuple(x, y)[0], 0.0f, 1.0f);
+    Expr wg0 = clamp(raw_wb_tuple(x, y)[1], 0.0f, 1.0f);
+    Expr wb0 = clamp(raw_wb_tuple(x, y)[2], 0.0f, 1.0f);
+    wb_pp_in(x, y) = Tuple(
+        wr0 * 0.52925831f + wg0 * 0.33015621f + wb0 * 0.14058548f,
+        wr0 * 0.098386407f + wg0 * 0.87345207f + wb0 * 0.028161526f,
+        wr0 * 0.016864598f + wg0 * 0.11764175f + wb0 * 0.86549366f);
+    tone_stages.push_back(wb_pp_in);
+    Func wb_pp_ei = build_hue_preserve_lut_stage(
+        "u8_wb_pp_ei", wb_pp_in(x, y)[0], wb_pp_in(x, y)[1], wb_pp_in(x, y)[2],
+        pixcake_lut::inv_contrast_lut(), tone_stages);
+    Func wb_pp_exp = build_hue_preserve_stage(
+        "u8_wb_pp_exp", wb_pp_ei(x, y)[0], wb_pp_ei(x, y)[1], wb_pp_ei(x, y)[2],
+        [&](Expr v) { return pixcake_exposure_scalar(v, exposure_ev); });
+    Func wb_pp_mat{"u8_wb_pp_mat"};
+    Expr e0 = select(exp_active, wb_pp_exp(x, y)[0], wb_pp_ei(x, y)[0]);
+    Expr e1 = select(exp_active, wb_pp_exp(x, y)[1], wb_pp_ei(x, y)[1]);
+    Expr e2 = select(exp_active, wb_pp_exp(x, y)[2], wb_pp_ei(x, y)[2]);
+    wb_pp_mat(x, y) = Tuple(
+        select(pc_wb_enabled,
+               clamp(e0 * p(kPixCakeWbMatrixBase + 0) + e1 * p(kPixCakeWbMatrixBase + 1) +
+                         e2 * p(kPixCakeWbMatrixBase + 2),
+                     0.0f, 1.0f),
+               e0),
+        select(pc_wb_enabled,
+               clamp(e0 * p(kPixCakeWbMatrixBase + 3) + e1 * p(kPixCakeWbMatrixBase + 4) +
+                         e2 * p(kPixCakeWbMatrixBase + 5),
+                     0.0f, 1.0f),
+               e1),
+        select(pc_wb_enabled,
+               clamp(e0 * p(kPixCakeWbMatrixBase + 6) + e1 * p(kPixCakeWbMatrixBase + 7) +
+                         e2 * p(kPixCakeWbMatrixBase + 8),
+                     0.0f, 1.0f),
+               e2));
+    tone_stages.push_back(wb_pp_mat);
+    Func wb_pp_ek = build_hue_preserve_lut_stage(
+        "u8_wb_pp_ek", wb_pp_mat(x, y)[0], wb_pp_mat(x, y)[1], wb_pp_mat(x, y)[2],
+        pixcake_lut::contrast_lut(), tone_stages);
+    Expr k0 = wb_pp_ek(x, y)[0], k1 = wb_pp_ek(x, y)[1], k2 = wb_pp_ek(x, y)[2];
+    Expr pc_wb_r = max(k0 * 2.03448720f - k1 * 0.72769541f - k2 * 0.30679179f, 0.0f);
+    Expr pc_wb_g = max(-k0 * 0.22889137f + k1 * 1.23179183f - k2 * 0.00290047f, 0.0f);
+    Expr pc_wb_b = max(-k0 * 0.00853112f - k1 * 0.15325110f + k2 * 1.16178221f, 0.0f);
     Func white_balanced{"u8_white_balanced"};
-    white_balanced(x, y, c) =
-        white_balance_channel(exposed_red, exposed_green, exposed_blue, c,
-                              p(kKelvin), p(kTemperature), p(kTint));
+    auto finish_exp_wb = [&](Expr orig_c, Expr pc_c) {
+      Expr hdr_scaled = orig_c * pow(2.0f, exposure_ev);
+      return select(pc_exp_wb_enabled,
+                    select(hdr && orig_c > 1.0f, hdr_scaled, pc_c),
+                    orig_c);
+    };
+    white_balanced(x, y, c) = select(
+        c == 0, finish_exp_wb(raw_wb_tuple(x, y)[0], pc_wb_r),
+        c == 1, finish_exp_wb(raw_wb_tuple(x, y)[1], pc_wb_g),
+        finish_exp_wb(raw_wb_tuple(x, y)[2], pc_wb_b));
     Expr calibration_enabled = p(kCalibrationMatrixEnabled) > 0.5f;
     Expr calibrated_value =
         white_balanced(x, y, 0) * p(kCalibrationMatrixBase + c * 3) +
@@ -773,37 +892,170 @@ public:
                                   white_balanced(x, y, c))),
             0.0f);
 
-    auto tone_channel = [&](Func color, Expr channel, Expr contrast,
-                            Expr highlights, Expr shadows, Expr whites,
-                            Expr blacks, Expr brightness) {
-      Expr luma = color(x, y, 0) * 0.2126f + color(x, y, 1) * 0.7152f +
-                  color(x, y, 2) * 0.0722f;
-      Expr brightness_luma = brightness_mapped_luma(luma, brightness);
-      Expr contrast_luma = contrast_mapped_luma(brightness_luma, contrast);
-      Expr correction_ev = tone_zone_correction_ev(
-          guide_luma, p(kToneLowEv), p(kToneMedianEv), p(kToneHighEv),
-          highlights, shadows, whites, blacks);
-      Expr mapped_luma = contrast_luma * pow(2.0f, correction_ev);
-      Expr ratio = select(luma > 1.0f / 65536.0f, mapped_luma / luma, 0.0f);
-      return max(select(luma > 1.0f / 65536.0f, color(x, y, channel) * ratio,
-                        mapped_luma),
-                 0.0f);
+    // Split each PixCake tone stage into small Tuple Funcs scheduled compute_at
+    // alongside the caller so Halide Simplifier / PTX lowering sees a shallow
+    // linear pipeline rather than nested exponential Expr trees.
+    auto tone_rgb_stages = [&](const std::string &prefix, Func color,
+                               Expr contrast, Expr highlights, Expr shadows,
+                               Expr whites, Expr blacks, Expr brightness) {
+      Expr cr = max(finite_or_zero(color(x, y, 0)), 0.0f);
+      Expr cg = max(finite_or_zero(color(x, y, 1)), 0.0f);
+      Expr cb = max(finite_or_zero(color(x, y, 2)), 0.0f);
+      // 1. Highlights & Shadows in log-luminance with local-contrast retention.
+      Expr luma = cr * 0.30f + cg * 0.59f + cb * 0.11f;
+      Func hl_sh_luma_f{prefix + "_hl_sh_luma"};
+      hl_sh_luma_f(x, y) = Tuple(
+          luma, pixcake_tonemap_hl_sh_luma(
+                    luma, guide_luma, guide_base_luma, p(kToneLowEv),
+                    p(kToneMedianEv), p(kToneHighEv), highlights, shadows));
+      Func hl_sh_rgb{prefix + "_hl_sh_rgb"};
+      Expr hl_in = hl_sh_luma_f(x, y)[0];
+      Expr hl_out = hl_sh_luma_f(x, y)[1];
+      Expr hl_active = hl_in > 1.0f / 65536.0f;
+      Expr hl_ratio =
+          select(hl_active, hl_out / max(hl_in, 1.0f / 65536.0f), 0.0f);
+      hl_sh_rgb(x, y) = Tuple(select(hl_active, cr * hl_ratio, hl_out),
+                              select(hl_active, cg * hl_ratio, hl_out),
+                              select(hl_active, cb * hl_ratio, hl_out));
+      tone_stages.push_back(hl_sh_luma_f);
+      tone_stages.push_back(hl_sh_rgb);
+
+      // 2. Whites -> Blacks -> Contrast in ProPhoto ei space (exact PixCake/Tuling ACR3 working space).
+      Expr wr_lin = max(finite_or_zero(hl_sh_rgb(x, y)[0]), 0.0f);
+      Expr wg_lin = max(finite_or_zero(hl_sh_rgb(x, y)[1]), 0.0f);
+      Expr wb_lin = max(finite_or_zero(hl_sh_rgb(x, y)[2]), 0.0f);
+      Expr wbc_active = abs(whites) > 1e-4f || abs(blacks) > 1e-4f || abs(contrast) > 1e-4f;
+      Func wbc_pp_in{prefix + "_wbc_pp_in"};
+      Expr w0 = clamp(wr_lin, 0.0f, 1.0f);
+      Expr w1 = clamp(wg_lin, 0.0f, 1.0f);
+      Expr w2 = clamp(wb_lin, 0.0f, 1.0f);
+      wbc_pp_in(x, y) = Tuple(
+          w0 * 0.52925831f + w1 * 0.33015621f + w2 * 0.14058548f,
+          w0 * 0.098386407f + w1 * 0.87345207f + w2 * 0.028161526f,
+          w0 * 0.016864598f + w1 * 0.11764175f + w2 * 0.86549366f);
+      tone_stages.push_back(wbc_pp_in);
+      Func wbc_pp_ei = build_hue_preserve_lut_stage(
+          prefix + "_wbc_pp_ei", wbc_pp_in(x, y)[0], wbc_pp_in(x, y)[1],
+          wbc_pp_in(x, y)[2], pixcake_lut::inv_contrast_lut(), tone_stages);
+
+      // 2a. Whites (Tuling p610_1 / PixCake luminance-ratio L = 0.25*R + 0.5*G + 0.25*B in ei space).
+      Expr wr = wbc_pp_ei(x, y)[0];
+      Expr wg = wbc_pp_ei(x, y)[1];
+      Expr wb = wbc_pp_ei(x, y)[2];
+      Expr w_luma = wr * 0.25f + wg * 0.50f + wb * 0.25f;
+      Func whites_luma{prefix + "_whites_luma"};
+      whites_luma(x, y) = Tuple(w_luma, pixcake_whites_scalar(w_luma, whites));
+      Func whites_rgb{prefix + "_whites"};
+      Expr wl_in = whites_luma(x, y)[0];
+      Expr wl_out = whites_luma(x, y)[1];
+      Expr wl_active = abs(whites) > 1e-4f;
+      Expr wl_scale = select(wl_in > 1e-6f, wl_out / max(wl_in, 1e-6f), 1.0f);
+      whites_rgb(x, y) = Tuple(
+          select(wl_active, clamp(finite_or_zero(wr * wl_scale), 0.0f, 1.0f), wr),
+          select(wl_active, clamp(finite_or_zero(wg * wl_scale), 0.0f, 1.0f), wg),
+          select(wl_active, clamp(finite_or_zero(wb * wl_scale), 0.0f, 1.0f), wb));
+      tone_stages.push_back(whites_luma);
+      tone_stages.push_back(whites_rgb);
+
+      // 2b. Blacks -> Contrast in ei-ProPhoto space.
+      Func blacks_rgb = build_hue_preserve_stage(
+          prefix + "_blacks", whites_rgb(x, y)[0], whites_rgb(x, y)[1],
+          whites_rgb(x, y)[2],
+          [&](Expr v) { return pixcake_blacks_scalar(v, blacks); });
+      Func contrast_ei = build_hue_preserve_stage(
+          prefix + "_contrast_ei", blacks_rgb(x, y)[0], blacks_rgb(x, y)[1],
+          blacks_rgb(x, y)[2],
+          [&](Expr v) { return pixcake_contrast_scalar(v, contrast); });
+      Func wbc_pp_ek = build_hue_preserve_lut_stage(
+          prefix + "_wbc_pp_ek", contrast_ei(x, y)[0], contrast_ei(x, y)[1],
+          contrast_ei(x, y)[2], pixcake_lut::contrast_lut(), tone_stages);
+      Expr wk0 = wbc_pp_ek(x, y)[0], wk1 = wbc_pp_ek(x, y)[1], wk2 = wbc_pp_ek(x, y)[2];
+      Expr wbc_r = max(wk0 * 2.03448720f - wk1 * 0.72769541f - wk2 * 0.30679179f, 0.0f);
+      Expr wbc_g = max(-wk0 * 0.22889137f + wk1 * 1.23179183f - wk2 * 0.00290047f, 0.0f);
+      Expr wbc_b = max(-wk0 * 0.00853112f - wk1 * 0.15325110f + wk2 * 1.16178221f, 0.0f);
+      Func contrast_rgb{prefix + "_contrast"};
+      contrast_rgb(x, y) = Tuple(
+          select(wbc_active && (!hdr || wr_lin <= 1.0f), wbc_r, wr_lin),
+          select(wbc_active && (!hdr || wg_lin <= 1.0f), wbc_g, wg_lin),
+          select(wbc_active && (!hdr || wb_lin <= 1.0f), wbc_b, wb_lin));
+      tone_stages.push_back(contrast_rgb);
+
+      // 3. Brightness: endpoint-locked Möbius curve with HSV saturation preservation.
+      Expr b_norm = clamp(brightness / 100.0f, -1.0f, 1.0f);
+      Expr b_active = abs(b_norm) > 1e-5f;
+      Expr b_k = exp(b_norm * 1.8f);
+      Expr b_km1 = b_k - 1.0f;
+      Expr c0 = contrast_rgb(x, y)[0];
+      Expr c1 = contrast_rgb(x, y)[1];
+      Expr c2 = contrast_rgb(x, y)[2];
+      Expr sr = linear_to_srgb(clamp(c0, 0.0f, 1.0f));
+      Expr sg = linear_to_srgb(clamp(c1, 0.0f, 1.0f));
+      Expr sb = linear_to_srgb(clamp(c2, 0.0f, 1.0f));
+      Expr r1 = (b_k * sr) / max(b_km1 * sr + 1.0f, 1e-5f);
+      Expr g1 = (b_k * sg) / max(b_km1 * sg + 1.0f, 1e-5f);
+      Expr b1 = (b_k * sb) / max(b_km1 * sb + 1.0f, 1e-5f);
+      Expr mx0 = max(sr, max(sg, sb));
+      Expr mn0 = min(sr, min(sg, sb));
+      Expr mx1 = max(r1, max(g1, b1));
+      Expr mn1 = min(r1, min(g1, b1));
+      Expr sat0 = 1.0f - mn0 / (mx0 + 1e-6f);
+      Expr sat1 = 1.0f - mn1 / (mx1 + 1e-6f);
+      Expr sat_out = 0.75f * sat1 + 0.25f * sat0;
+      Expr span0 = mx0 - mn0;
+      Func bright_prep{prefix + "_bright_prep"};
+      bright_prep(x, y) = Tuple(sr, sg, sb, mx0, span0, mx1, sat_out);
+      auto bright_ch = [&](Expr orig_c, Expr sc) {
+        Expr pmx0 = bright_prep(x, y)[3];
+        Expr pspan0 = bright_prep(x, y)[4];
+        Expr pmx1 = bright_prep(x, y)[5];
+        Expr psat = bright_prep(x, y)[6];
+        Expr out_s = clamp(
+            select(pspan0 > 1e-6f,
+                   pmx1 * (1.0f - psat * (pmx0 - sc) / max(pspan0, 1e-6f)),
+                   pmx1),
+            0.0f, 1.0f);
+        Expr out_lin = select(hdr && orig_c > 1.0f, orig_c, srgb_to_linear(out_s));
+        return select(b_active, max(finite_or_zero(out_lin), 0.0f), orig_c);
+      };
+      Func bright_rgb{prefix + "_tone_tuple"};
+      bright_rgb(x, y) = Tuple(bright_ch(c0, bright_prep(x, y)[0]),
+                               bright_ch(c1, bright_prep(x, y)[1]),
+                               bright_ch(c2, bright_prep(x, y)[2]));
+      tone_stages.push_back(bright_prep);
+      tone_stages.push_back(bright_rgb);
+      return bright_rgb;
     };
 
+    Func global_tone_tuple = tone_rgb_stages(
+        "u5_global", calibrated, clamp(p(kContrast) + sdr(1), -100.0f, 100.0f),
+        clamp(p(kHighlights) + sdr(2), -100.0f, 100.0f),
+        clamp(p(kShadows) + sdr(3), -100.0f, 100.0f),
+        clamp(p(kWhites) + sdr(4), -100.0f, 100.0f), p(kBlacks),
+        p(kBrightness));
     Func global_tone{"u5_global_tone"};
     global_tone(x, y, c) =
-        tone_channel(calibrated,c,clamp(p(kContrast)+sdr(1),-100.0f,100.0f),
-            clamp(p(kHighlights)+sdr(2),-100.0f,100.0f),clamp(p(kShadows)+sdr(3),-100.0f,100.0f),
-            clamp(p(kWhites)+sdr(4),-100.0f,100.0f),p(kBlacks),p(kBrightness));
+        select(c == 0, global_tone_tuple(x, y)[0],
+               c == 1, global_tone_tuple(x, y)[1],
+               global_tone_tuple(x, y)[2]);
 
-    Expr local_exposure_gain =
-        pow(2.0f, clamp(local_value(0), -10.0f, 10.0f));
+    Expr local_exposure_ev = clamp(local_value(0), -5.0f, 5.0f);
+    Func local_exposed_tuple = build_hue_preserve_stage(
+        "u5_local_exposed_tuple", global_tone(x, y, 0), global_tone(x, y, 1),
+        global_tone(x, y, 2),
+        [&](Expr v) { return pixcake_exposure_scalar(v, local_exposure_ev); });
     Func local_exposed{"u5_local_exposed"};
-    local_exposed(x, y, c) = global_tone(x, y, c) * local_exposure_gain;
+    local_exposed(x, y, c) =
+        select(c == 0, local_exposed_tuple(x, y)[0],
+               c == 1, local_exposed_tuple(x, y)[1],
+               local_exposed_tuple(x, y)[2]);
+    Func local_tone_tuple = tone_rgb_stages(
+        "u5_local", local_exposed, local_value(1), local_value(3),
+        local_value(4), local_value(5), local_value(6), local_value(2));
     Func local_tone{"u5_local_tone"};
-    local_tone(x, y, c) = tone_channel(
-        local_exposed, c, local_value(1), local_value(3), local_value(4),
-        local_value(5), local_value(6), local_value(2));
+    local_tone(x, y, c) =
+        select(c == 0, local_tone_tuple(x, y)[0],
+               c == 1, local_tone_tuple(x, y)[1],
+               local_tone_tuple(x, y)[2]);
     Expr local_luma = local_tone(x, y, 0) * 0.2126f +
                       local_tone(x, y, 1) * 0.7152f +
                       local_tone(x, y, 2) * 0.0722f;
@@ -828,7 +1080,7 @@ public:
     // values remove the legacy global term, not the added global response;
     // local-only behavior and mask coverage remain unchanged at global zero.
     constexpr float kGlobalTextureResponseBoost = 2.0f;
-    constexpr float kGlobalClarityResponseBoost = 3.0f;
+    constexpr float kGlobalClarityResponseBoost = 0.35f;
     Expr texture_response =
         slider_response(clamp(p(kTexture) + local_value(7), -100.0f, 100.0f));
     texture_response +=
@@ -852,9 +1104,7 @@ public:
     detailed_tone(x, y, c) =
         max(blended_tone(x, y, c) * pow(2.0f, structure_ev), 0.0f);
     Expr detailed_luma = detail::luma(detailed_tone, x, y);
-    Expr effective_exposure_gain = exposure_gain;
-    Expr display_luma =
-        exposure_highlight_luma(detailed_luma, effective_exposure_gain);
+    Expr display_luma = exposure_highlight_luma(detailed_luma, Expr(1.0f));
     Expr display_ratio = select(detailed_luma > 1.0f / 65536.0f,
                                 display_luma / detailed_luma, 0.0f);
     Expr display_linear = select(detailed_luma > 1.0f / 65536.0f,
@@ -991,65 +1241,86 @@ public:
     };
     Expr global_hsl_active = p(kHslBase) != 0.0f;
     for (int i = 1; i < 24; ++i) global_hsl_active = global_hsl_active || p(kHslBase + i) != 0.0f;
-    auto smooth_display_hsl_channel = [&](Expr red, Expr green, Expr blue,
-                                          const auto &read_hsl, Expr channel) {
-      Expr maximum = max(red, max(green, blue));
-      Expr minimum = min(red, min(green, blue));
-      Expr chroma = maximum - minimum;
-      Expr lightness = (maximum + minimum) * 0.5f;
-      Expr saturation = select(chroma <= 1e-6f, 0.0f,
-                              chroma / max(1.0f - abs(lightness * 2.0f - 1.0f), 1e-6f));
-      Expr hue_numerator = select(chroma <= 1e-6f, 0.0f, maximum == red,
-          (green - blue) / chroma, maximum == green,
-          2.0f + (blue - red) / chroma, 4.0f + (red - green) / chroma);
-      Expr hue = wrap_unit(hue_numerator / 6.0f);
-      Expr hue_shift = 0.0f;
-      Expr sat_gain = 1.0f;
-      Expr light_delta = 0.0f;
-      constexpr float centers[8] = {0.0f, 30.0f, 60.0f, 120.0f, 180.0f, 240.0f, 275.0f, 320.0f};
-      // Partition adjacent sectors cleanly so Red stops before Orange/skin/warm walls and does not
-      // pull in neighboring hues (consistent with LightCraft band_weights and PixCake/Mojing LUTs).
-      constexpr float left_spans[8] = {36.0f, 28.0f, 30.0f, 55.0f, 55.0f, 55.0f, 35.0f, 45.0f};
-      constexpr float right_spans[8] = {26.0f, 30.0f, 55.0f, 55.0f, 55.0f, 35.0f, 45.0f, 36.0f};
+    auto smooth_display_hsl_rgb = [&](Expr red, Expr green, Expr blue,
+                                      const auto &read_hsl) -> std::array<Expr, 3> {
+      GraphLets lets;
+      Expr r_in = lets.bind(red, "hsl_r");
+      Expr g_in = lets.bind(green, "hsl_g");
+      Expr b_in = lets.bind(blue, "hsl_b");
+      Expr maximum = lets.bind(max(r_in, max(g_in, b_in)), "hsl_max");
+      Expr minimum = lets.bind(min(r_in, min(g_in, b_in)), "hsl_min");
+      Expr chroma = lets.bind(maximum - minimum, "hsl_chroma");
+      Expr hue_numerator = select(chroma <= 1e-6f, 0.0f, maximum == r_in,
+          (g_in - b_in) / chroma, maximum == g_in,
+          2.0f + (b_in - r_in) / chroma, 4.0f + (r_in - g_in) / chroma);
+      Expr hue = lets.bind(wrap_unit(hue_numerator / 6.0f), "hsl_hue");
+      // PixCake HSL sector model: 8 non-uniform centers {0, 30, 55, 95, 160, 230, 275, 330}
+      // with piecewise-linear adjacent sector interpolation, sign-dependent hue shifts,
+      // chroma-gated twice-iterated quadratic lightness lift, and asymmetric saturation.
+      constexpr float centers[8] = {0.0f, 30.0f, 55.0f, 95.0f, 160.0f, 230.0f, 275.0f, 330.0f};
+      constexpr float left_gaps[8] = {30.0f, 30.0f, 25.0f, 40.0f, 65.0f, 70.0f, 45.0f, 55.0f};
+      constexpr float right_gaps[8] = {30.0f, 25.0f, 40.0f, 65.0f, 70.0f, 45.0f, 55.0f, 30.0f};
+      constexpr float neg_spans[8] = {30.0f, 30.0f, 30.0f, 36.0f, 58.5f, 63.0f, 40.5f, 49.5f};
+      constexpr float pos_spans[8] = {30.0f, 30.0f, 36.0f, 58.5f, 63.0f, 40.5f, 49.5f, 30.0f};
+      Expr hue_shift_acc = 0.0f;
+      Expr sat_acc = 0.0f;
+      Expr light_acc = 0.0f;
       for (int sector = 0; sector < 8; ++sector) {
-        Expr center = centers[sector] / 360.0f;
-        Expr raw_diff = hue - center;
-        Expr signed_distance = raw_diff - round(raw_diff);
-        Expr distance = abs(signed_distance);
-        Expr span = select(signed_distance < 0.0f, left_spans[sector] / 360.0f,
-                           right_spans[sector] / 360.0f);
-        Expr weight = smooth_unit(1.0f - distance / span);
-        hue_shift += weight * clamp(read_hsl(sector, 0), -100.0f, 100.0f) * 0.35f / 360.0f;
-        sat_gain += weight * clamp(read_hsl(sector, 1), -100.0f, 100.0f) / 100.0f;
-        light_delta += weight * clamp(read_hsl(sector, 2), -100.0f, 100.0f) / 100.0f * 0.25f;
+        Expr raw_diff = hue - centers[sector] / 360.0f;
+        Expr signed_deg = lets.bind((raw_diff - round(raw_diff)) * 360.0f, "hsl_deg");
+        Expr gap = select(signed_deg < 0.0f, left_gaps[sector], right_gaps[sector]);
+        Expr weight = lets.bind(max(0.0f, 1.0f - abs(signed_deg) / gap), "hsl_w");
+        Expr h_s = lets.bind(clamp(read_hsl(sector, 0), -100.0f, 100.0f) / 100.0f, "hsl_hs");
+        Expr s_s = clamp(read_hsl(sector, 1), -100.0f, 100.0f) / 100.0f;
+        Expr l_s = clamp(read_hsl(sector, 2), -100.0f, 100.0f) / 100.0f;
+        Expr span = select(h_s < 0.0f, neg_spans[sector], pos_spans[sector]);
+        hue_shift_acc += weight * h_s * span;
+        sat_acc += weight * s_s;
+        light_acc += weight * l_s;
       }
-      // Combined chroma + saturation gate + PixCake [-0.25, +0.25] endpoint-locked lightness curve
-      // protects low-saturation backgrounds/shadows and keeps dark skin free of noise exaggeration.
-      Expr gate = smooth_unit((chroma - 0.03f) / 0.16f) * smooth_unit((saturation - 0.06f) / 0.34f);
-      Expr adj_s = clamp(saturation * max(1.0f + gate * (sat_gain - 1.0f), 0.0f), 0.0f, 1.0f);
-      Expr hs_rgb = clamp(hsl_to_rgb_channel(wrap_unit(hue + gate * hue_shift),
-          adj_s, lightness, channel), 0.0f, 1.0f);
-      Expr half_c = adj_s * min(lightness, 1.0f - lightness);
-      Expr mn = lightness - half_c;
-      Expr mx = lightness + half_c;
-      Expr k = clamp(gate * light_delta, -0.28f, 0.28f);
-      Expr mn1 = mn * ((1.0f - mn) * k + 1.0f);
-      Expr mx1 = mx * ((1.0f - mx) * k + 1.0f);
-      Expr span_out = mx1 - mn1;
-      Expr lifted = select(mx - mn > 1e-6f,
-          mn1 + (hs_rgb - mn) * (span_out / max(mx - mn, 1e-6f)),
-          clamp(lightness * ((1.0f - lightness) * k + 1.0f), 0.0f, 1.0f));
-      Expr fallback = select(channel == 0, red, channel == 1, green, blue);
-      return select(chroma <= 1e-6f, fallback, clamp(lifted, 0.0f, 1.0f));
+      Expr hue_shift_deg = lets.bind(hue_shift_acc, "hsl_hshift");
+      Expr sat_delta = lets.bind(sat_acc, "hsl_sdelta");
+      Expr light_delta = lets.bind(light_acc, "hsl_ldelta");
+      Expr c2 = lets.bind(chroma * (2.0f - chroma), "hsl_c2");
+      Expr c4 = lets.bind(c2 * (2.0f - c2), "hsl_c4");
+      Expr c8 = lets.bind(c4 * (2.0f - c4), "hsl_c8");
+      Expr l_eff = lets.bind(light_delta * c8, "hsl_leff");
+      auto lift_step = [](Expr v, Expr k) { return v * (1.0f + k * (1.0f - v)); };
+      Expr lo1 = lets.bind(lift_step(minimum, l_eff), "hsl_lo1");
+      Expr hi1 = lets.bind(lift_step(maximum, l_eff), "hsl_hi1");
+      Expr use_l = lets.bind(abs(l_eff) > 1e-6f, "hsl_usel");
+      Expr lo_l = lets.bind(select(use_l, clamp(lift_step(lo1, l_eff), 0.0f, 1.0f), minimum), "hsl_lol");
+      Expr hi_l = lets.bind(select(use_l, clamp(lift_step(hi1, l_eff), 0.0f, 1.0f), maximum), "hsl_hil");
+      Expr chroma_l = lets.bind(hi_l - lo_l, "hsl_chl");
+      Expr s_after_l = lets.bind(select(hi_l > 1e-6f, chroma_l / max(hi_l, 1e-6f), 0.0f), "hsl_sal");
+      Expr t_hi = lets.bind(clamp(hi_l * 16.0f, 0.0f, 1.0f), "hsl_thi");
+      Expr fade_hi = lets.bind(t_hi * (2.0f - t_hi), "hsl_fhi");
+      Expr sat_k = lets.bind(0.8333333f * sat_delta * fade_hi * (1.0f - s_after_l), "hsl_sk");
+      Expr den = lets.bind(max(1.0f - (1.0f - lo_l) * sat_k, 1e-4f), "hsl_den");
+      Expr lo_pos = hi_l - chroma_l / den;
+      Expr mid_l = lets.bind(0.5f * (lo_l + hi_l), "hsl_mid");
+      Expr lo_neg = lo_l - (mid_l - lo_l) * sat_delta;
+      Expr hi_neg = hi_l + (hi_l - mid_l) * sat_delta;
+      Expr lo_out = lets.bind(clamp(select(sat_delta > 0.0f, lo_pos, lo_neg), 0.0f, 1.0f), "hsl_loo");
+      Expr hi_out = lets.bind(clamp(select(sat_delta > 0.0f, hi_l, hi_neg), 0.0f, 1.0f), "hsl_hio");
+      Expr h6 = lets.bind(wrap_unit(hue + hue_shift_deg / 360.0f) * 6.0f, "hsl_h6");
+      Expr span_out = lets.bind(hi_out - lo_out, "hsl_span");
+      Expr zero_chroma = lets.bind(chroma <= 1e-6f, "hsl_zc");
+      auto emit_ch = [&](float offset, Expr fallback) {
+        Expr rk = h6 + offset;
+        Expr k = rk - floor(rk / 6.0f) * 6.0f;
+        Expr ramp = 1.0f - clamp(min(k, 4.0f - k), 0.0f, 1.0f);
+        Expr rgb_out = lo_out + span_out * ramp;
+        return lets.finish(select(zero_chroma, fallback, clamp(rgb_out, 0.0f, 1.0f)));
+      };
+      return {emit_ch(5.0f, r_in), emit_ch(3.0f, g_in), emit_ch(1.0f, b_in)};
     };
-    auto local_hsl_channel = [&](Expr red, Expr green, Expr blue, Expr record,
-                                 Expr channel) {
-      return smooth_display_hsl_channel(
+    auto local_hsl_rgb = [&](Expr red, Expr green, Expr blue, Expr record) {
+      return smooth_display_hsl_rgb(
           red, green, blue,
           [&](int sector, int comp) {
             return local_hsl(record * 24 + sector * 3 + comp);
-          },
-          channel);
+          });
     };
 
     RDom local_record_domain(
@@ -1057,13 +1328,9 @@ public:
         "local_record_domain");
     Expr dense = local_record_domain.x;
     Func local_weight{"u8_local_effect_weight"};
-    Func local_sum_r{"u8_local_effect_sum_r"};
-    Func local_sum_g{"u8_local_effect_sum_g"};
-    Func local_sum_b{"u8_local_effect_sum_b"};
+    Func local_sum{"u8_local_effect_sum"};
     local_weight(x, y) = 0.0f;
-    local_sum_r(x, y) = 0.0f;
-    local_sum_g(x, y) = 0.0f;
-    local_sum_b(x, y) = 0.0f;
+    local_sum(x, y) = Tuple(0.0f, 0.0f, 0.0f);
     Expr packed = cast<int>(round(p(kLocalAdjustmentBank + dense * kLocalAdjustmentRecordValues)));
     Expr mask = packed / 32;
     Expr raw_semantic = packed % 32;
@@ -1096,17 +1363,18 @@ public:
     Expr r = local_curve_sample(r0, record, 1);
     Expr g = local_curve_sample(g0, record, 2);
     Expr b = local_curve_sample(b0, record, 3);
+    auto local_adj = local_hsl_rgb(r, g, b, record);
     local_weight(x, y) += coverage;
-    local_sum_r(x, y) += coverage * (local_hsl_channel(r, g, b, record, 0) - bd0);
-    local_sum_g(x, y) += coverage * (local_hsl_channel(r, g, b, record, 1) - bd1);
-    local_sum_b(x, y) += coverage * (local_hsl_channel(r, g, b, record, 2) - bd2);
+    local_sum(x, y) += Tuple(coverage * (local_adj[0] - bd0),
+                             coverage * (local_adj[1] - bd1),
+                             coverage * (local_adj[2] - bd2));
     Expr local_denominator = max(1.0f, local_weight(x, y));
     Func local_display_rgb{"u8_local_display_rgb"};
     local_display_rgb(x, y, c) = select(c == 0,
-        clamp(bd0 + local_sum_r(x, y) / local_denominator, 0.0f, 1.0f),
+        clamp(bd0 + local_sum(x, y)[0] / local_denominator, 0.0f, 1.0f),
         c == 1,
-        clamp(bd1 + local_sum_g(x, y) / local_denominator, 0.0f, 1.0f),
-        clamp(bd2 + local_sum_b(x, y) / local_denominator, 0.0f, 1.0f));
+        clamp(bd1 + local_sum(x, y)[1] / local_denominator, 0.0f, 1.0f),
+        clamp(bd2 + local_sum(x, y)[2] / local_denominator, 0.0f, 1.0f));
 
 
     // Tone-curve sidecar: 1D float LUT, sample-major channel-minor
@@ -1122,17 +1390,204 @@ public:
       Expr hi = clamp(base + 1, 0, curve_samples - 1) * 4 + channel;
       return finite_or_zero(lerp(curves(lo), curves(hi), frac));
     };
-    // LightCraft's perceptual color tools, evaluated in linear light. Keep
-    // PixelMaster's AI/local composition and public slider units.
+    // Exact PixCake HSLTuner.frag + CPUHSLTuner (0x1473700f0) Vibrance + CPUSaturation (0x147394860):
+    // sRGB -> linear -> ProPhoto -> inv_contrast (ei) -> [Vibrance -> HSL] -> contrast (ek)
+    // -> ProPhoto Y-preserving Saturation -> linear sRGB -> sRGB.
+    std::vector<Func> color_stages;
+    Expr vib_active = abs(p(kVibrance)) > 1e-4f;
+    Expr sat_active = abs(p(kSaturation)) > 1e-4f;
+    Expr pixcake_color_active = global_hsl_active || vib_active || sat_active;
+
+    Func color_pp_in{"u26_color_pp_in"};
+    Expr lr_in = composition::srgb_to_linear(local_display_rgb(x, y, 0));
+    Expr lg_in = composition::srgb_to_linear(local_display_rgb(x, y, 1));
+    Expr lb_in = composition::srgb_to_linear(local_display_rgb(x, y, 2));
+    color_pp_in(x, y) = Tuple(
+        clamp(lr_in * 0.52925831f + lg_in * 0.33015621f + lb_in * 0.14058548f, 0.0f, 1.0f),
+        clamp(lr_in * 0.098386407f + lg_in * 0.87345207f + lb_in * 0.028161526f, 0.0f, 1.0f),
+        clamp(lr_in * 0.016864598f + lg_in * 0.11764175f + lb_in * 0.86549366f, 0.0f, 1.0f));
+    color_stages.push_back(color_pp_in);
+
+    Func color_pp_ei = build_hue_preserve_lut_stage(
+        "u26_color_pp_ei", color_pp_in(x, y)[0], color_pp_in(x, y)[1], color_pp_in(x, y)[2],
+        pixcake_lut::inv_contrast_lut(), color_stages);
+
+    // PixCake CPUHSLTuner (0x1473700f0) skin-protected HSV Vibrance in ei-ProPhoto space.
+    Func color_pp_vib_stats{"u26_color_pp_vib_stats"};
+    Expr vr = color_pp_ei(x, y)[0], vg = color_pp_ei(x, y)[1], vb = color_pp_ei(x, y)[2];
+    Expr v_mx = max(vr, max(vg, vb));
+    Expr v_mn = min(vr, min(vg, vb));
+    Expr v_ch = v_mx - v_mn;
+    Expr v_sat = select(v_mx > 1e-6f, v_ch / max(v_mx, 1e-6f), 0.0f);
+    Expr v_hnum = select(v_ch <= 1e-6f, 0.0f,
+                         v_mx == vr, (vg - vb) / max(v_ch, 1e-6f),
+                         v_mx == vg, 2.0f + (vb - vr) / max(v_ch, 1e-6f),
+                         4.0f + (vr - vg) / max(v_ch, 1e-6f));
+    Expr v_h6 = wrap_unit(v_hnum / 6.0f) * 6.0f;
+    color_pp_vib_stats(x, y) = Tuple(v_mn, v_mx, v_ch, v_sat, v_h6);
+    color_stages.push_back(color_pp_vib_stats);
+
+    Func color_pp_vib_bounds{"u26_color_pp_vib_bounds"};
+    Expr smn = color_pp_vib_stats(x, y)[0];
+    Expr smx = color_pp_vib_stats(x, y)[1];
+    Expr ssat = color_pp_vib_stats(x, y)[3];
+    Expr sh6 = color_pp_vib_stats(x, y)[4];
+    Expr vv = clamp(p(kVibrance) / 100.0f, -1.0f, 1.0f);
+    Expr m16 = clamp(smx * 16.0f, 0.0f, 1.0f);
+    Expr g_sh = m16 * (2.0f - m16);
+    Expr t_mid = ssat * (1.0f - ssat);
+    Expr w_mid = t_mid * (2.0f - t_mid);
+    Expr h_skin_raw = sh6 + 1.0f;
+    Expr h_skin = select(h_skin_raw < 6.0f, h_skin_raw, h_skin_raw - 6.0f);
+    Expr skin_w = clamp(min(h_skin, 1.0f - 4.0f * (h_skin - 1.5f)), 0.0f, 1.0f);
+    Expr s_guard = (1.0f - ssat * ssat) * skin_w;
+    Expr v_skin = vv * (1.0f - s_guard + s_guard * vv);
+    Expr mx_pos = smx * (1.0f + (1.0f - smx) * (0.25f * w_mid * g_sh * v_skin));
+    Expr boost_pos = (0.8333333f - 0.404762f * s_guard) * g_sh * v_skin;
+    Expr den_pos = max(1.0f - (1.0f - smn) * boost_pos * (1.0f - ssat), 1e-4f);
+    Expr mn_pos = mx_pos * (1.0f - ssat / den_pos);
+    Expr mx_neg = smx * (1.0f + (1.0f - smx) * (w_mid * g_sh * vv));
+    Expr neg_term = (1.0f + 0.25f * vv) * ssat * (1.0f + vv - vv * ssat * 0.5f * (ssat + 1.0f) * g_sh);
+    Expr mn_neg = mx_neg * (1.0f - neg_term);
+    Expr out_mn = clamp(select(vv > 0.0f, mn_pos, mn_neg), 0.0f, 1.0f);
+    Expr out_mx = clamp(select(vv > 0.0f, mx_pos, mx_neg), 0.0f, 1.0f);
+    color_pp_vib_bounds(x, y) = Tuple(out_mn, out_mx);
+    color_stages.push_back(color_pp_vib_bounds);
+
+    Func color_pp_vib{"u26_color_pp_vib"};
+    Expr v_orig_mn = color_pp_vib_stats(x, y)[0];
+    Expr v_orig_ch = color_pp_vib_stats(x, y)[2];
+    Expr v_new_mn = color_pp_vib_bounds(x, y)[0];
+    Expr v_new_mx = color_pp_vib_bounds(x, y)[1];
+    Expr v_slope = select(v_orig_ch > 1e-6f, (v_new_mx - v_new_mn) / max(v_orig_ch, 1e-6f), 0.0f);
+    auto v_apply = [&](Expr c_val) {
+      Expr mapped = clamp(select(v_orig_ch > 1e-6f, v_new_mn + (c_val - v_orig_mn) * v_slope, c_val), 0.0f, 1.0f);
+      return select(vib_active, mapped, c_val);
+    };
+    color_pp_vib(x, y) = Tuple(v_apply(vr), v_apply(vg), v_apply(vb));
+    color_stages.push_back(color_pp_vib);
+
+    // PixCake HSLTuner.frag 8-sector HSL in ei-ProPhoto space.
+    Func color_pp_hsl{"u26_color_pp_hsl"};
+    auto global_hsl_adj = smooth_display_hsl_rgb(
+        color_pp_vib(x, y)[0],
+        color_pp_vib(x, y)[1],
+        color_pp_vib(x, y)[2],
+        [&](int sector, int comp) { return p(kHslBase + sector * 3 + comp); });
+    color_pp_hsl(x, y) = Tuple(
+        select(global_hsl_active, global_hsl_adj[0], color_pp_vib(x, y)[0]),
+        select(global_hsl_active, global_hsl_adj[1], color_pp_vib(x, y)[1]),
+        select(global_hsl_active, global_hsl_adj[2], color_pp_vib(x, y)[2]));
+    color_stages.push_back(color_pp_hsl);
+
+    // Exact Tuling ETEffect_11_9_0_LrSaturation (p1488_1.dxbc) in ei-ProPhoto space
+    // BEFORE contrast_lut (ek): Y = 0.288086*R + 0.711914*G.
+    Func color_pp_sat{"u26_color_pp_sat"};
+    Expr sr_p = color_pp_hsl(x, y)[0], sg_p = color_pp_hsl(x, y)[1], sb_p = color_pp_hsl(x, y)[2];
+    Expr sat_scale = 1.0f + clamp(p(kSaturation) / 100.0f, -1.0f, 1.0f);
+    Expr pp_y = sr_p * 0.28808594f + sg_p * 0.71191406f;
+    Expr sat_r = clamp(pp_y + (sr_p - pp_y) * sat_scale, 0.0f, 1.0f);
+    Expr sat_g = clamp(pp_y + (sg_p - pp_y) * sat_scale, 0.0f, 1.0f);
+    Expr sat_b = clamp(pp_y + (sb_p - pp_y) * sat_scale, 0.0f, 1.0f);
+    color_pp_sat(x, y) = Tuple(
+        select(sat_active, sat_r, sr_p),
+        select(sat_active, sat_g, sg_p),
+        select(sat_active, sat_b, sb_p));
+    color_stages.push_back(color_pp_sat);
+
+    Func color_pp_ek = build_hue_preserve_lut_stage(
+        "u26_color_pp_ek", color_pp_sat(x, y)[0], color_pp_sat(x, y)[1], color_pp_sat(x, y)[2],
+        pixcake_lut::contrast_lut(), color_stages);
+
+    Expr pr_o = color_pp_ek(x, y)[0], pg_o = color_pp_ek(x, y)[1], pb_o = color_pp_ek(x, y)[2];
+    Expr out_lin_r = clamp(pr_o * 2.03448720f - pg_o * 0.72769541f - pb_o * 0.30679179f, 0.0f, 1.0f);
+    Expr out_lin_g = clamp(-pr_o * 0.22889137f + pg_o * 1.23179183f - pb_o * 0.00290047f, 0.0f, 1.0f);
+    Expr out_lin_b = clamp(-pr_o * 0.00853112f - pg_o * 0.15325110f + pb_o * 1.16178221f, 0.0f, 1.0f);
+    Func color_pre_calib{"u26_color_pre_calib"};
+    color_pre_calib(x, y) = Tuple(
+        select(pixcake_color_active, linear_to_srgb(out_lin_r), local_display_rgb(x, y, 0)),
+        select(pixcake_color_active, linear_to_srgb(out_lin_g), local_display_rgb(x, y, 1)),
+        select(pixcake_color_active, linear_to_srgb(out_lin_b), local_display_rgb(x, y, 2)));
+    color_stages.push_back(color_pre_calib);
+
+    // Exact Tuling ETEffect_11_1_0_LrCalibration pass 2 (p565_2.dxbc):
+    // Primary saturation (calib_rs/gs/bs) with exact HSV primary weighting & neutral preservation.
+    Expr crs_in = clamp(p(kCalibrationBase + 1) / 100.0f, -1.0f, 1.0f);
+    Expr cgs_in = clamp(p(kCalibrationBase + 3) / 100.0f, -1.0f, 1.0f);
+    Expr cbs_in = clamp(p(kCalibrationBase + 5) / 100.0f, -1.0f, 1.0f);
+    Expr calib_sat_active = abs(crs_in) > 1e-4f || abs(cgs_in) > 1e-4f || abs(cbs_in) > 1e-4f;
+    Func calib_sat_hsv{"u26_calib_sat_hsv"};
+    Expr csr = color_pre_calib(x, y)[0], csg = color_pre_calib(x, y)[1], csb = color_pre_calib(x, y)[2];
+    Expr cs_mx = max(csr, max(csg, csb));
+    Expr cs_mn = min(csr, min(csg, csb));
+    Expr cs_d = cs_mx - cs_mn;
+    Expr cs_sat = cs_d / (cs_mx + 1e-10f);
+    Expr cs_hraw = select(cs_d <= 1e-10f, 0.0f,
+                          cs_mx == csr, wrap_unit((csg - csb) / (6.0f * cs_d + 1e-10f)),
+                          cs_mx == csg, (csb - csr) / (6.0f * cs_d + 1e-10f) + (1.0f / 3.0f),
+                          (csr - csg) / (6.0f * cs_d + 1e-10f) + (2.0f / 3.0f));
+    Expr cs_h = abs(cs_hraw);
+    calib_sat_hsv(x, y) = Tuple(cs_h, cs_sat);
+    color_stages.push_back(calib_sat_hsv);
+
+    Func hsl_display_tuple{"u26_hsl_display_tuple"};
+    {
+      GraphLets cl;
+      Expr h = cl.bind(calib_sat_hsv(x, y)[0], "cs_h");
+      Expr sat = cl.bind(calib_sat_hsv(x, y)[1], "cs_s");
+      Expr r2x = cl.bind(crs_in * select(crs_in < 0.0f, 0.8f, 1.0f), "cs_r2x");
+      Expr r2y = cl.bind(cgs_in * select(cgs_in < 0.0f, 0.8f, 1.0f), "cs_r2y");
+      Expr r2z = cl.bind(cbs_in * select(cbs_in < 0.0f, 0.8f, 1.0f), "cs_r2z");
+      Expr s_sum = cl.bind(r2x + r2y + r2z, "cs_sum");
+      Expr r1x = cl.bind(clamp((s_sum + 1.6f) * (-2.5f), 0.0f, 1.0f), "cs_r1x");
+      Expr r1y = clamp((s_sum + 2.0f) * 2.5f, 0.0f, 1.0f);
+      Expr adj_r = cl.bind((-r2x - 1.0f) * r1x + r2x, "cs_ar");
+      Expr adj_g = cl.bind((-r2y - 1.0f) * r1x + r2y, "cs_ag");
+      Expr adj_b = cl.bind((-r2z - 1.0f) * r1x + r2z, "cs_ab");
+      Expr eff_s = cl.bind(select(s_sum < -1.6f, (sat - 1.0f) * r1y + 1.0f, sat), "cs_es");
+      Expr tr0 = min(h * 6.06061f, 1.0f);
+      Expr r6x = clamp((h - 0.839f) * 6.21118f, 0.0f, 1.0f);
+      Expr r6y = clamp((h - 0.333f) * (-5.95238f), 0.0f, 1.0f);
+      Expr r6z = clamp((h - 0.165f) * 5.95238f, 0.0f, 1.0f);
+      Expr r6w = max((h - 0.165f) * (-6.06061f), 0.0f);
+      Expr r4x = clamp((h - 0.498f) * (-6.06061f), 0.0f, 1.0f);
+      Expr r4y = clamp((h - 0.333f) * 6.06061f, 0.0f, 1.0f);
+      Expr r4z = clamp((h - 0.498f) * 5.78035f, 0.0f, 1.0f);
+      Expr r4w = clamp((h - 0.839f) * (-5.95238f), 0.0f, 1.0f);
+      Expr r3x = clamp((h - 0.671f) * (-5.78035f), 0.0f, 1.0f);
+      Expr r3z = clamp((h - 0.671f) * 5.95238f, 0.0f, 1.0f);
+      Expr r3w = clamp((h - 1.0f) * (-6.21118f), 0.0f, 1.0f);
+      Expr a_r0 = cl.bind(r6x + r6w, "cs_ar0");
+      Expr a_m  = cl.bind(r3z * r3w, "cs_am");
+      Expr a_ry = cl.bind(tr0 * r6y, "cs_ary");
+      Expr a_yg = cl.bind(r4x * r6z, "cs_ayg");
+      Expr a_gc = cl.bind(r4y * r3x, "cs_agc");
+      Expr a_cb = cl.bind(r4w * r4z, "cs_acb");
+      Expr r7x = a_ry + a_m + a_r0;
+      Expr r7y = a_ry + a_yg + a_gc;
+      Expr r7z = a_cb + a_gc + a_m;
+      Expr m_r = (1.0f - r7x) * 0.52f + r7x;
+      Expr m_g = (1.0f - r7y) * 0.10f + r7y;
+      Expr m_b = (1.0f - r7z) * 0.38f + r7z;
+      Expr l_r = (a_r0 * 0.543f + a_ry * 0.349f + a_m * 0.38f) + (1.0f - sat) * 0.165f;
+      Expr l_g = (a_yg * 0.642f + a_ry * 0.349f + a_gc * 0.321f) + (1.0f - sat) * 0.165f;
+      Expr l_b = (a_cb * 0.55f + a_gc * 0.321f + a_m * 0.38f) + (1.0f - sat) * 0.165f;
+      Expr Y = cl.bind(csr * l_r + csg * l_g + csb * l_b, "cs_Y");
+      Expr kr = cl.bind(adj_r * eff_s * m_r, "cs_kr");
+      Expr kg = cl.bind(adj_g * eff_s * m_g, "cs_kg");
+      Expr kb = cl.bind(adj_b * eff_s * m_b, "cs_kb");
+      auto apply_cs = [&](Expr c_in) {
+        Expr v1 = c_in - kr * (Y - c_in);
+        Expr v2 = v1 - kg * (Y - v1);
+        Expr v3 = clamp(v2 - kb * (Y - v2), 0.0f, 1.0f);
+        return cl.finish(select(calib_sat_active, v3, c_in));
+      };
+      hsl_display_tuple(x, y) = Tuple(apply_cs(csr), apply_cs(csg), apply_cs(csb));
+    }
     Func hsl_display_rgb{"u26_hsl_display_rgb"};
-    hsl_display_rgb(x, y, c) = select(global_hsl_active,
-        smooth_display_hsl_channel(
-            local_display_rgb(x, y, 0),
-            local_display_rgb(x, y, 1),
-            local_display_rgb(x, y, 2),
-            [&](int sector, int comp) { return p(kHslBase + sector * 3 + comp); },
-            c),
-        local_display_rgb(x, y, c));
+    hsl_display_rgb(x, y, c) = select(c == 0, hsl_display_tuple(x, y)[0],
+                                      c == 1, hsl_display_tuple(x, y)[1],
+                                      hsl_display_tuple(x, y)[2]);
 
     auto lab = composition::lightcraft_lab(
         composition::srgb_to_linear(hsl_display_rgb(x, y, 0)),
@@ -1140,10 +1595,10 @@ public:
         composition::srgb_to_linear(hsl_display_rgb(x, y, 2)));
     Func color_lab{"u26_color_lab"};
     color_lab(x, y, c) = select(c == 0, lab[0], c == 1, lab[1], lab[2]);
-    Expr color_active = p(kVibrance) != 0.0f || p(kSaturation) != 0.0f ||
-                        p(kSourceRawDefaults) > 0.5f ||
-                         p(composition::kBwEnabled)>0.5f || p(composition::kColorGradingEnabled)>0.5f;
-    color_active=color_active||p(1634)>0.5f;
+    Expr color_active = p(kSourceRawDefaults) > 0.5f ||
+                        p(composition::kBwEnabled) > 0.5f ||
+                        p(composition::kColorGradingEnabled) > 0.5f ||
+                        p(1634) > 0.5f;
     Func point_lch{"edit_point_lch"};
     point_lch(x,y)=Tuple(color_lab(x, y, 0),
         sqrt(color_lab(x, y, 1)*color_lab(x, y, 1) + color_lab(x, y, 2)*color_lab(x, y, 2)),
@@ -1152,7 +1607,7 @@ public:
     point_index.where(point_index.x<clamp(cast<int>(round(p(1634))),0,8)&&p(composition::kBwEnabled)<=0.5f);
     auto point_adjusted=composition::lightcraft_point_lch(point_lch(x,y)[0],point_lch(x,y)[1],point_lch(x,y)[2],point_index.x,p);
     point_lch(x,y)=Tuple(point_adjusted[0],point_adjusted[1],point_adjusted[2]);
-    auto adjusted=composition::lightcraft_finish_lch(point_lch(x,y)[0],point_lch(x,y)[1],point_lch(x,y)[2],p);
+    auto adjusted=composition::lightcraft_finish_lch(point_lch(x,y)[0],point_lch(x,y)[1],point_lch(x,y)[2],p,false);
     Func adjusted_lab{"u26_adjusted_lab"};
     adjusted_lab(x, y, c) = select(c == 0, adjusted[0], c == 1, adjusted[1], adjusted[2]);
     auto color = composition::lightcraft_rgb(
@@ -1176,7 +1631,13 @@ public:
     // ArtCraft Team and the LightCraft contributors. Region cosine windows,
     // endpoint envelope and cumulative maximum precede master/RGB point curves.
     Var curve_index{"parametric_index"};
-    Func region_monotone=composition::parametric_curve(p);
+    std::vector<Func> parametric_intermediates;
+    Func region_monotone=composition::parametric_curve(p, &parametric_intermediates);
+    if (parametric_intermediates.size() == 3) {
+      parametric_intermediates[0].compute_root().bound(parametric_intermediates[0].args()[0], 0, 13);
+      parametric_intermediates[1].compute_root().bound(parametric_intermediates[1].args()[0], 0, 1024);
+      parametric_intermediates[2].compute_root().bound(parametric_intermediates[2].args()[0], 0, 1024);
+    }
     curve_index=region_monotone.args()[0];
     region_monotone.compute_root().bound(curve_index,0,1024);
     Expr parametric_active=p(1720)!=0.0f || p(1721)!=0.0f || p(1722)!=0.0f || p(1723)!=0.0f;
@@ -1391,6 +1852,9 @@ public:
         whitened_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
         ruddy_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
         temperature_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        for (Func &stage : tone_stages) {
+          stage.compute_at(tone_parent, pixcake_tx);
+        }
         skin_adjusted.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
         white_balanced.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
         calibrated.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
@@ -1409,6 +1873,9 @@ public:
         eye_red_tuple.compute_at(beauty_display_tuple, pixcake_tx);
       } else {
         repair_coverage.compute_at(frame, xi);
+        for (Func &stage : tone_stages) {
+          stage.compute_at(frame, xi);
+        }
         white_balanced.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         calibrated.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         recovered_luma.compute_at(frame, xi);
@@ -1442,6 +1909,10 @@ public:
       }
 
       local_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+      for (Func &stage : color_stages) {
+        stage.compute_at(frame, xi);
+      }
+      hsl_display_tuple.compute_at(frame, xi);
       hsl_display_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       curved.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
       color_lab.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
@@ -1512,6 +1983,9 @@ public:
         whitened_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         ruddy_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         temperature_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        for (Func &stage : tone_stages) {
+          stage.compute_at(tone_parent, y).vectorize(x, 8);
+        }
         skin_adjusted.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         global_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         local_exposed.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
@@ -1526,6 +2000,9 @@ public:
         eye_red_tuple.compute_at(beauty_display_tuple, y).vectorize(x, 8);
       } else {
         repair_coverage.compute_at(frame, y).vectorize(x, 8);
+        for (Func &stage : tone_stages) {
+          stage.compute_at(frame, y).vectorize(x, 8);
+        }
         white_balanced.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         calibrated.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
         recovered_luma.compute_at(frame, y).vectorize(x, 8);
@@ -1558,6 +2035,10 @@ public:
         beauty_display_tuple.compute_at(frame, y).vectorize(x, 8);
       }
       local_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      for (Func &stage : color_stages) {
+        stage.compute_at(frame, y).vectorize(x, 8);
+      }
+      hsl_display_tuple.compute_at(frame, y).vectorize(x, 8);
       hsl_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       curved.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
       color_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);

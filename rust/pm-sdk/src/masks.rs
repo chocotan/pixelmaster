@@ -174,17 +174,21 @@ pub fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams {
         thigh: params.thigh,
         calf: params.calf,
         pregnant_protect: params.pregnant_protect,
+        double_chin: {
+            let a = params.retouch_sxb.clamp(0.0, 100.0);
+            let b = (params.retouch_sxb_cd * 0.85).clamp(0.0, 100.0);
+            (100.0 - (100.0 - a) * (100.0 - b) / 100.0).clamp(0.0, 100.0)
+        },
     }
 }
 
-pub fn upload_geometry_anchors(
-    engine: &ProductHalideEngine,
+pub fn build_geometry_tables_for_params(
     analysis: &PhotoAnalysis,
     params: &AdjustParams,
-) -> Result<()> {
+) -> Vec<[[f32; 4]; 64]> {
     let liquify = liquify_params_from_adjust(params);
     if !liquify.any_active() {
-        return engine.set_geometry_anchors(&[]);
+        return Vec::new();
     }
     let active_face = if params.active_face >= 0.0 {
         Some(params.active_face as usize)
@@ -240,9 +244,203 @@ pub fn upload_geometry_anchors(
         .iter()
         .all(|face| face.iter().all(|anchor| anchor == &[0.0; 4]))
     {
-        return engine.set_geometry_anchors(&[]);
+        return Vec::new();
     }
+    faces
+}
+
+pub fn upload_geometry_anchors(
+    engine: &ProductHalideEngine,
+    analysis: &PhotoAnalysis,
+    params: &AdjustParams,
+) -> Result<()> {
+    let faces = build_geometry_tables_for_params(analysis, params);
     engine.set_geometry_anchors(&faces)
+}
+
+/// Exact CPU mirror of Halide `warp_cache.cpp` Mode B (PixCake `OP_SCALE` + `OP_PUSH` with
+/// two-sided organ protection) for generating real-time WebGL2 preview displacement grids.
+fn eval_mode_b_inverse_warp(
+    tables: &[[[f32; 4]; 64]],
+    gx: f32,
+    gy: f32,
+    sw: f32,
+    sh: f32,
+) -> (f32, f32) {
+    if tables.is_empty() {
+        return (0.0, 0.0);
+    }
+    let min_ext = sw.min(sh).max(1.0);
+    let mut px = gx;
+    let mut py = gy;
+    for table in tables {
+        let hdr = table[0];
+        if hdr[0] >= -5.0 {
+            continue;
+        }
+        let n_ops = (hdr[1].round() as i32).clamp(0, 30) as usize;
+        if n_ops == 0 {
+            continue;
+        }
+        let rlen = hdr[2].hypot(hdr[3]);
+        let (cos_t, sin_t) = if rlen > 1e-4 {
+            (hdr[2] / rlen, hdr[3] / rlen)
+        } else {
+            (1.0, 0.0)
+        };
+        for op_idx in 0..n_ops {
+            let row_a = table[4 + 2 * op_idx];
+            let row_b = table[5 + 2 * op_idx];
+            let op_type = row_a[0];
+            let op_is_scale = (op_type - 1.0).abs() < 0.25;
+            let op_is_push = (op_type - 2.0).abs() < 0.25;
+            if !op_is_scale && !op_is_push {
+                continue;
+            }
+            let cx = row_a[1] * sw;
+            let cy = row_a[2] * sh;
+            let pmask = (row_a[3].round() as i32).clamp(0, 15);
+            let rx = (row_b[0].abs() * min_ext).max(1e-3);
+            let ry = (row_b[1].abs() * min_ext).max(1e-3);
+            let dxp = px - cx;
+            let dyp = py - cy;
+            let lx = dxp * cos_t + dyp * sin_t;
+            let ly = -dxp * sin_t + dyp * cos_t;
+            let inv_rx = 1.0 / rx;
+            let inv_ry = 1.0 / ry;
+            let u = lx * inv_rx;
+            let v = ly * inv_ry;
+            let r2 = u * u + v * v;
+            if r2 >= 1.0 {
+                continue;
+            }
+            let (rdx, rdy) = if op_is_scale {
+                let strength = row_b[2].clamp(-0.25, 0.25);
+                let edge_s = (1.0 - r2).max(0.0);
+                let scale_delta = -strength * edge_s * edge_s;
+                (dxp * scale_delta, dyp * scale_delta)
+            } else {
+                let push_dx = row_b[2] * min_ext;
+                let push_dy = row_b[3] * min_ext;
+                let plx = push_dx * cos_t + push_dy * sin_t;
+                let ply = -push_dx * sin_t + push_dy * cos_t;
+                let du = (plx * inv_rx).clamp(-0.40, 0.40);
+                let dv = (ply * inv_ry).clamp(-0.40, 0.40);
+                let edge_p = (1.0 - r2).max(0.0);
+                let msq = (u - du) * (u - du) + (v - dv) * (v - dv);
+                let factor = edge_p / (msq + edge_p + 1e-6);
+                let w_push = factor * factor;
+                (-w_push * push_dx, -w_push * push_dy)
+            };
+            let w_eff = if pmask % 8 != 0 {
+                let eval_keep = |sx: f32, sy: f32| -> f32 {
+                    let mut prod = 1.0f32;
+                    for z in 0..3 {
+                        if ((pmask >> z) & 1) == 0 {
+                            continue;
+                        }
+                        let zrow = table[1 + z];
+                        let zrx = zrow[2] * min_ext;
+                        let zry = zrow[3] * min_ext;
+                        if zrx <= 1e-4 || zry <= 1e-4 {
+                            continue;
+                        }
+                        let zcx = zrow[0] * sw;
+                        let zcy = zrow[1] * sh;
+                        let zlx = (sx - zcx) * cos_t + (sy - zcy) * sin_t;
+                        let zly = -(sx - zcx) * sin_t + (sy - zcy) * cos_t;
+                        let zd2 = (zlx / zrx).powi(2) + (zly / zry).powi(2);
+                        let zt = ((zd2 - 0.8464) / (2.0164 - 0.8464)).clamp(0.0, 1.0);
+                        prod *= zt * zt * (3.0 - 2.0 * zt);
+                    }
+                    let prot_strength = if pmask >= 8 { 0.65 } else { 1.0 };
+                    1.0 - prot_strength * (1.0 - prod)
+                };
+                let w_dst = eval_keep(px, py);
+                let w_src = eval_keep(px + rdx * w_dst, py + rdy * w_dst);
+                w_dst * w_src
+            } else {
+                1.0
+            };
+            let ddx = rdx * w_eff;
+            let ddy = rdy * w_eff;
+            if ddx.is_finite() && ddy.is_finite() {
+                px += ddx;
+                py += ddy;
+            }
+        }
+    }
+    let edge_pad = 16.0f32.min(min_ext * 0.015).max(1.0);
+    let border_dist = gx.min(sw - 1.0 - gx).min(gy.min(sh - 1.0 - gy));
+    let border_t = (border_dist / edge_pad).clamp(0.0, 1.0);
+    let border_smooth = border_t * border_t * (3.0 - 2.0 * border_t);
+    let raw_dx = (px - gx) * border_smooth;
+    let raw_dy = (py - gy) * border_smooth;
+    let mag = raw_dx.hypot(raw_dy);
+    let max_move = (min_ext * 0.12).max(2.0);
+    let scale = if mag > max_move { max_move / mag } else { 1.0 };
+    (raw_dx * scale, raw_dy * scale)
+}
+
+/// Compute a compact `grid_w x grid_h` relative UV displacement field (`[du, dv]` pairs)
+/// that warps an already-rendered `base_params` preview texture directly into `live_params`
+/// in WebGL2 at 120 FPS without re-running ONNX or transferring full RGBA frames.
+pub fn compute_relative_warp_grid(
+    analysis: &PhotoAnalysis,
+    base_params: &AdjustParams,
+    live_params: &AdjustParams,
+    grid_w: u32,
+    grid_h: u32,
+) -> Result<Vec<f32>> {
+    use rayon::prelude::*;
+    let gw = grid_w.clamp(16, 256) as usize;
+    let gh = grid_h.clamp(16, 256) as usize;
+    let base_tables = build_geometry_tables_for_params(analysis, base_params);
+    let live_tables = build_geometry_tables_for_params(analysis, live_params);
+    if base_tables.is_empty() && live_tables.is_empty() {
+        return Ok(vec![0.0f32; gw * gh * 2]);
+    }
+    let sw = analysis.source_width.max(1) as f32;
+    let sh = analysis.source_height.max(1) as f32;
+    let crop = live_params
+        .crop
+        .frame(pm_engine::crop::SourceSize {
+            width: analysis.source_width,
+            height: analysis.source_height,
+        })
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut out = vec![0.0f32; gw * gh * 2];
+    out.par_chunks_exact_mut(gw * 2)
+        .enumerate()
+        .for_each(|(gy_i, row)| {
+            let v = (gy_i as f64 + 0.5) / gh as f64;
+            for gx_i in 0..gw {
+                let u = (gx_i as f64 + 0.5) / gw as f64;
+                let src_xy = crop.output_to_source([u, v]);
+                let sx = src_xy[0] as f32;
+                let sy = src_xy[1] as f32;
+                let (ldx, ldy) = eval_mode_b_inverse_warp(&live_tables, sx, sy, sw, sh);
+                let tx = sx + ldx;
+                let ty = sy + ldy;
+                let (bx, by) = if base_tables.is_empty() {
+                    (tx, ty)
+                } else {
+                    // 2-step fixed-point inversion: find `b` in base-warped image such that
+                    // `b + base_warp(b) == sx + live_warp(sx)`.
+                    let (bdx0, bdy0) = eval_mode_b_inverse_warp(&base_tables, sx, sy, sw, sh);
+                    let b0x = (tx - bdx0).clamp(0.0, sw - 1.0);
+                    let b0y = (ty - bdy0).clamp(0.0, sh - 1.0);
+                    let (bdx1, bdy1) = eval_mode_b_inverse_warp(&base_tables, b0x, b0y, sw, sh);
+                    ((tx - bdx1).clamp(0.0, sw - 1.0), (ty - bdy1).clamp(0.0, sh - 1.0))
+                };
+                let uv_from = crop.source_to_output([bx as f64, by as f64]);
+                let du = (uv_from[0] - u) as f32;
+                let dv = (uv_from[1] - v) as f32;
+                row[gx_i * 2] = if du.is_finite() { du } else { 0.0 };
+                row[gx_i * 2 + 1] = if dv.is_finite() { dv } else { 0.0 };
+            }
+        });
+    Ok(out)
 }
 
 pub fn histogram_rgba_bins(

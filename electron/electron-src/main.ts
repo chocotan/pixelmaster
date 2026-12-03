@@ -50,6 +50,12 @@ interface NativeAddon {
     applyRemoveOperation(operationJson: string): Promise<number>;
     liquifyCommand(commandJson: string): Promise<string>;
     liquifyFreezeOverlay(): Promise<{ width: number; height: number; rgba: Buffer } | null>;
+    computeWarpGrid(
+      baseParamsJson: string,
+      liveParamsJson: string,
+      gridW: number,
+      gridH: number,
+    ): Promise<{ width: number; height: number; data: Buffer } | null>;
     repairCommand(commandJson: string): Promise<string>;
     autoStraighten(paramsJson: string): Promise<number>;
     pickPointColor(nx: number, ny: number, paramsJson: string): Promise<number[]>;
@@ -377,6 +383,28 @@ export function registerIpc() {
       rgba: new Uint8Array(out.rgba.buffer, out.rgba.byteOffset, out.rgba.byteLength),
     };
   });
+
+  ipcMain.handle(
+    'pm:computeWarpGrid',
+    async (
+      _e,
+      req: { baseParamsJson: string; liveParamsJson: string; gridW?: number; gridH?: number },
+    ) => {
+      const { bridge: b } = ensureBridge();
+      const out = await b.computeWarpGrid(
+        req.baseParamsJson,
+        req.liveParamsJson,
+        req.gridW ?? 96,
+        req.gridH ?? 96,
+      );
+      if (!out) return null;
+      return {
+        width: out.width,
+        height: out.height,
+        data: new Uint8Array(out.data.buffer, out.data.byteOffset, out.data.byteLength),
+      };
+    },
+  );
 
   ipcMain.handle('pm:repairCommand', async (_e, cmdJson: string) => {
     const { bridge: b } = ensureBridge();

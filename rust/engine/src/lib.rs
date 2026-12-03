@@ -216,6 +216,7 @@ pub mod decode;
 pub mod halide_client;
 pub mod halide_engine;
 pub mod halide_params;
+pub mod pixcake_wb_tables;
 pub mod hdr;
 pub mod product_halide;
 pub mod profiles;
@@ -771,8 +772,10 @@ pub(crate) fn calibration_matrix(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
         [0.0556434, -0.2040259, 1.0572252],
     ];
     let hs = [p.calib_rh, p.calib_gh, p.calib_bh];
-    let ss = [p.calib_rs, p.calib_gs, p.calib_bs];
-    if hs.iter().chain(ss.iter()).all(|v| v.abs() < 1e-4) {
+    // Primary saturations (calib_rs/gs/bs) are executed directly in Halide via
+    // exact Tuling ETEffect_11_1_0_LrCalibration pass 2 (HSV primary weighting);
+    // keep the linear-RGB chromaticity matrix focused on primary hue rotations.
+    if hs.iter().all(|v| v.abs() < 1e-4) {
         return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 0.0);
     }
     // 修改后的原色 xy → XYZ（Y=1），作为矩阵列
@@ -782,9 +785,8 @@ pub(crate) fn calibration_matrix(p: &AdjustParams) -> ([[f32; 3]; 3], f32) {
         let dy = PRIM[i][1] - W[1];
         let ang = hs[i] / 100.0 * 30.0f32.to_radians();
         let (sin, cos) = ang.sin_cos();
-        let scale = (1.0 + ss[i] / 100.0 * 0.7).max(0.05);
-        let x = W[0] + (dx * cos - dy * sin) * scale;
-        let y = (W[1] + (dx * sin + dy * cos) * scale).max(0.001);
+        let x = W[0] + (dx * cos - dy * sin);
+        let y = (W[1] + (dx * sin + dy * cos)).max(0.001);
         cols[i] = [x / y, 1.0, (1.0 - x - y) / y];
     }
     // P（列为原色 XYZ）

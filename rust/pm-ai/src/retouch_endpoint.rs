@@ -585,14 +585,28 @@ pub struct RetouchEndpointModel {
     prefer_cuda: bool,
     execution_provider: Option<RetouchExecutionProvider>,
     cuda_fallback_reason: Option<String>,
+    verified_stamp: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, Option<std::time::SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
 }
 
 impl RetouchEndpointModel {
     /// Unchanged CPU-only, four-thread numerical baseline.
     pub fn new_research(preset: RetouchPreset, paths: RetouchPaths) -> Result<Self> {
         verify_artifacts(&paths, preset)?;
-        Ok(Self { preset, paths, session: None, prefer_cuda: false,
-            execution_provider: None, cuda_fallback_reason: None })
+        let verified_stamp = file_stamp(&paths.model);
+        Ok(Self {
+            preset,
+            paths,
+            session: None,
+            prefer_cuda: false,
+            execution_provider: None,
+            cuda_fallback_reason: None,
+            verified_stamp,
+        })
     }
 
     /// Prefer CUDA device 0, falling back to CPU if CUDA session creation fails.
@@ -608,6 +622,12 @@ impl RetouchEndpointModel {
         Ok(model)
     }
 
+    /// Release the underlying ONNX Runtime session (and its GPU VRAM arena) while keeping
+    /// verified path metadata so future calls can lazily reload without re-hashing unchanged files.
+    pub fn unload_session(&mut self) {
+        self.session = None;
+    }
+
     pub fn identity(&self) -> RetouchIdentity { self.preset.identity() }
     pub fn session_loaded(&self) -> bool { self.session.is_some() }
     /// None until the first nonzero inference initializes a session.
@@ -617,11 +637,15 @@ impl RetouchEndpointModel {
 
     fn session(&mut self) -> Result<&mut Session> {
         if self.session.is_none() {
-            // Detect changed on-disk model before ORT sees any unqualified bytes.
-            if matches!(self.preset, RetouchPreset::Textured | RetouchPreset::NeutralGray | RetouchPreset::Blemish) {
-                verify_model(&self.paths.model, self.preset)?;
-            } else {
-                verify_artifacts(&self.paths, self.preset)?;
+            // Re-verify on-disk bytes only if the file size or mtime changed since initial verification.
+            let cur_stamp = file_stamp(&self.paths.model);
+            if self.verified_stamp.is_none() || self.verified_stamp != cur_stamp {
+                if matches!(self.preset, RetouchPreset::Textured | RetouchPreset::NeutralGray | RetouchPreset::Blemish) {
+                    verify_model(&self.paths.model, self.preset)?;
+                } else {
+                    verify_artifacts(&self.paths, self.preset)?;
+                }
+                self.verified_stamp = file_stamp(&self.paths.model);
             }
             crate::session::ensure_ort_dylib()?;
             if self.prefer_cuda {
@@ -720,8 +744,27 @@ impl RetouchEndpointModel {
         let value = ort::value::Value::from_array(tensor).map_err(|e| anyhow::anyhow!("retouch tensor: {e:?}"))?;
         let preset = self.preset;
         let (input_name, output_name) = if channels == 4 { ("rgb_mask", "rgb") } else { ("input", "output") };
-        let outputs = self.session()?.run(ort::inputs![input_name => value])
-            .map_err(|e| anyhow::anyhow!("research retouch inference: {e:?}"))?;
+        let is_cuda = self.execution_provider == Some(RetouchExecutionProvider::Cuda);
+        let run_options = if is_cuda {
+            // Release per-session CUDA activation workspace back to the driver after each run
+            // while keeping model weights resident on GPU, preventing 15-24 concurrent retouch
+            // sessions from hoarding >15 GB of idle activation arenas.
+            let mut opts = ort::session::RunOptions::new()
+                .map_err(|e| anyhow::anyhow!("retouch run options: {e:?}"))?;
+            let _ = opts.set("memory.enable_memory_arena_shrinkage", "gpu:0");
+            Some(opts)
+        } else {
+            None
+        };
+        let outputs = if let Some(opts) = &run_options {
+            self.session()?
+                .run_with_options(ort::inputs![input_name => value], opts)
+                .map_err(|e| anyhow::anyhow!("research retouch inference: {e:?}"))?
+        } else {
+            self.session()?
+                .run(ort::inputs![input_name => value])
+                .map_err(|e| anyhow::anyhow!("research retouch inference: {e:?}"))?
+        };
         ensure!(outputs.len() == 1, "retouch model must return one output");
         let output = outputs.get(output_name).context("retouch output name mismatch")?;
         let (shape, data) = output.try_extract_tensor::<f32>()
@@ -894,7 +937,8 @@ mod tests {
             for prefer_cuda in [false, true] {
                 let mut model = RetouchEndpointModel { preset,
                     paths: RetouchPaths::from_model("/nonexistent/not-a-model.onnx"), session: None,
-                    prefer_cuda, execution_provider: None, cuda_fallback_reason: None };
+                    prefer_cuda, execution_provider: None, cuda_fallback_reason: None,
+                    verified_stamp: None };
                 let src = source();
                 assert_eq!(model.process(&src, 0.0).unwrap(), src);
                 assert!(!model.session_loaded());

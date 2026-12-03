@@ -119,6 +119,6 @@ fn detail_guide_is_source_owned_and_composition_remains_fused() {
     assert!(TONE_GENERATOR.contains("detail::dehazed_luma"));
     assert!(TONE_GENERATOR.contains("detail::structure_correction_ev"));
     assert!(SOURCE_GENERATOR.contains("pm_u8_tone_statistics"));
-    assert!(SOURCE_BRIDGE.contains("parameter_buffer(168)=(*render_statistics)(0)"),
+    assert!(SOURCE_BRIDGE.contains("tone_parameters(168)=(*render_statistics)(0)"),
         "tone statistics follow the selected original or accepted denoise source");
 }

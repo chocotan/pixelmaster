@@ -33,6 +33,12 @@ export const api = {
   applyRemove: (opJson: string) => ipcRenderer.invoke('pm:applyRemove', opJson),
   liquifyCommand: (cmdJson: string) => ipcRenderer.invoke('pm:liquifyCommand', cmdJson),
   liquifyFreezeOverlay: () => ipcRenderer.invoke('pm:liquifyFreezeOverlay'),
+  computeWarpGrid: (req: {
+    baseParamsJson: string;
+    liveParamsJson: string;
+    gridW?: number;
+    gridH?: number;
+  }) => ipcRenderer.invoke('pm:computeWarpGrid', req),
   repairCommand: (cmdJson: string) => ipcRenderer.invoke('pm:repairCommand', cmdJson),
   autoStraighten: (paramsJson: string) => ipcRenderer.invoke('pm:autoStraighten', paramsJson),
   pickPointColor: (nx: number, ny: number, paramsJson: string) =>

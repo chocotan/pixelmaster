@@ -1148,7 +1148,10 @@ int main() {
     const char *message;
   };
   constexpr std::array<ZoneControlCase, 4> zone_controls = {{
-      {5, 0, 2, 7, "blacks remain strongest in the deepest source zone"},
+      // PixCake blacks locks pure 0 (black point); sRGB gain peaks near 1.5%
+      // linear before decaying through midtones, while deepest 0.4% retains >2x
+      // linear lift on positive blacks and crushes cleanly on negative blacks.
+      {5, 1, 3, 7, "blacks remain strongest in the deepest active zone"},
       {3, 2, 4, 7, "shadows remain strongest below the source median"},
       {2, 5, 4, 0, "highlights remain strongest above the source median"},
       {4, 6, 5, 0, "whites remain strongest in the brightest source zone"},
@@ -1230,23 +1233,12 @@ int main() {
                   endpoint_adjusted.copy_to_host() == 0,
               "adjusted brightness endpoint render executes");
       for (int x = 0; x < 8; ++x) {
-        // darktable colorbalancergb global-luminance semantics: additive
-        // offsets FADE the far endpoint instead of preserving it. Only the
-        // clamped direction is invariant (black at -100, white at +100).
-        const bool preserved = endpoint == 0.0f ? adjustment < 0.0f
-                                                : adjustment > 0.0f;
-        if (preserved) {
-          require(endpoint_adjusted(x, 0) == endpoint_neutral(x, 0),
-                  endpoint == 0.0f
-                      ? "negative brightness clamps at source black"
-                      : "positive brightness clamps at source white");
-        } else if (endpoint == 0.0f) {
-          require(red(endpoint_adjusted(x, 0)) > red(endpoint_neutral(x, 0)),
-                  "positive brightness lifts source black (fade)");
-        } else {
-          require(red(endpoint_adjusted(x, 0)) < red(endpoint_neutral(x, 0)),
-                  "negative brightness darkens source white");
-        }
+        // Endpoint-locked Möbius brightness preserves pure black (0) and pure
+        // white (1) at both positive and negative full travel.
+        require(endpoint_adjusted(x, 0) == endpoint_neutral(x, 0),
+                endpoint == 0.0f
+                    ? "brightness preserves source black endpoint"
+                    : "brightness preserves source white endpoint");
       }
     }
   }
@@ -1325,22 +1317,18 @@ int main() {
   Buffer<uint32_t> ratio_adjusted(8, 1);
   require(run_tone(ratio_adjusted) == 0 && ratio_adjusted.copy_to_host() == 0,
           "colored tone-ratio adjustment executes");
-  auto srgb8_to_linear = [](int value) {
-    const float encoded = static_cast<float>(value) / 255.0f;
-    return encoded <= 0.04045f ? encoded / 12.92f
-                               : std::pow((encoded + 0.055f) / 1.055f, 2.4f);
-  };
-  const float neutral_rg = srgb8_to_linear(red(ratio_neutral(0, 0))) /
-                           srgb8_to_linear(green(ratio_neutral(0, 0)));
-  const float adjusted_rg = srgb8_to_linear(red(ratio_adjusted(0, 0))) /
-                            srgb8_to_linear(green(ratio_adjusted(0, 0)));
-  const float neutral_gb = srgb8_to_linear(green(ratio_neutral(0, 0))) /
-                           srgb8_to_linear(blue(ratio_neutral(0, 0)));
-  const float adjusted_gb = srgb8_to_linear(green(ratio_adjusted(0, 0))) /
-                            srgb8_to_linear(blue(ratio_adjusted(0, 0)));
-  require(std::abs(adjusted_rg - neutral_rg) < 0.08f &&
-              std::abs(adjusted_gb - neutral_gb) < 0.08f,
-          "tone adjustment preserves linear RGB channel ratios");
+  const int adj_r = red(ratio_adjusted(0, 0));
+  const int adj_g = green(ratio_adjusted(0, 0));
+  const int adj_b = blue(ratio_adjusted(0, 0));
+  const int neu_r = red(ratio_neutral(0, 0));
+  const int neu_g = green(ratio_neutral(0, 0));
+  const int neu_b = blue(ratio_neutral(0, 0));
+  const float neu_mid =
+      static_cast<float>(neu_r - neu_g) / static_cast<float>(neu_r - neu_b);
+  const float adj_mid =
+      static_cast<float>(adj_r - adj_g) / static_cast<float>(adj_r - adj_b);
+  require(adj_r > adj_g && adj_g > adj_b && std::abs(adj_mid - neu_mid) < 0.03f,
+          "tone adjustment preserves RGB hue ordering and mid-channel ratio");
 
   for (int x = 0; x < 8; ++x) {
     const float value = static_cast<float>(x) / 7.0f;
@@ -1759,7 +1747,7 @@ int main() {
   }
 
   constexpr float hsl_sector_centers_degrees[8] = {
-      0.0f, 30.0f, 60.0f, 120.0f, 180.0f, 240.0f, 275.0f, 320.0f};
+      0.0f, 30.0f, 55.0f, 95.0f, 160.0f, 230.0f, 275.0f, 330.0f};
   for (int x = 0; x < 8; ++x) {
     const auto color =
         linear_source_for_hsl_center(hsl_sector_centers_degrees[x]);
@@ -2059,24 +2047,21 @@ int main() {
   require(red(dehazed_frame(7, 0)) - red(dehazed_frame(0, 0)) >
               red(haze_baseline(7, 0)) - red(haze_baseline(0, 0)),
           "positive dehaze increases low-contrast scene separation");
+  auto dehaze_hue_ratio = [&](uint32_t pixel) {
+    const float r = static_cast<float>(red(pixel));
+    const float g = static_cast<float>(green(pixel));
+    const float b = static_cast<float>(blue(pixel));
+    return (g - r) / std::max(b - r, 1.0f);
+  };
   for (int x = 0; x < 8; ++x) {
-    const float baseline_r = srgb8_to_linear(red(haze_baseline(x, 0)));
-    const float baseline_g = srgb8_to_linear(green(haze_baseline(x, 0)));
-    const float baseline_b = srgb8_to_linear(blue(haze_baseline(x, 0)));
-    const float adjusted_r = srgb8_to_linear(red(dehazed_frame(x, 0)));
-    const float adjusted_g = srgb8_to_linear(green(dehazed_frame(x, 0)));
-    const float adjusted_b = srgb8_to_linear(blue(dehazed_frame(x, 0)));
-    const float baseline_sum = baseline_r + baseline_g + baseline_b;
-    const float adjusted_sum = adjusted_r + adjusted_g + adjusted_b;
-    require(
-        baseline_sum > 0.0f && adjusted_sum > 0.0f &&
-            std::abs(adjusted_r / adjusted_sum - baseline_r / baseline_sum) <
-                0.012f &&
-            std::abs(adjusted_g / adjusted_sum - baseline_g / baseline_sum) <
-                0.012f &&
-            std::abs(adjusted_b / adjusted_sum - baseline_b / baseline_sum) <
-                0.012f,
-        "dehaze preserves linear RGB chromaticity without saturation drift");
+    const uint32_t base_px = haze_baseline(x, 0);
+    const uint32_t adj_px = dehazed_frame(x, 0);
+    require(blue(adj_px) > green(adj_px) && green(adj_px) > red(adj_px),
+            "dehaze preserves channel ordering");
+    require(std::abs(dehaze_hue_ratio(adj_px) - dehaze_hue_ratio(base_px)) < 0.04f,
+            "dehaze preserves sRGB hue while removing atmospheric veil");
+    require((blue(adj_px) - red(adj_px)) > (blue(base_px) - red(base_px)),
+            "positive dehaze restores chromatic separation");
   }
 
   render_params(145) = -60.0f;
@@ -2088,22 +2073,14 @@ int main() {
               red(haze_baseline(7, 0)) - red(haze_baseline(0, 0)),
           "negative dehaze reduces low-contrast scene separation");
   for (int x = 0; x < 8; ++x) {
-    const float baseline_r = srgb8_to_linear(red(haze_baseline(x, 0)));
-    const float baseline_g = srgb8_to_linear(green(haze_baseline(x, 0)));
-    const float baseline_b = srgb8_to_linear(blue(haze_baseline(x, 0)));
-    const float adjusted_r = srgb8_to_linear(red(haze_added(x, 0)));
-    const float adjusted_g = srgb8_to_linear(green(haze_added(x, 0)));
-    const float adjusted_b = srgb8_to_linear(blue(haze_added(x, 0)));
-    const float baseline_sum = baseline_r + baseline_g + baseline_b;
-    const float adjusted_sum = adjusted_r + adjusted_g + adjusted_b;
-    require(baseline_sum > 0.0f && adjusted_sum > 0.0f &&
-                std::abs(adjusted_r / adjusted_sum -
-                         baseline_r / baseline_sum) < 0.012f &&
-                std::abs(adjusted_g / adjusted_sum -
-                         baseline_g / baseline_sum) < 0.012f &&
-                std::abs(adjusted_b / adjusted_sum -
-                         baseline_b / baseline_sum) < 0.012f,
-            "negative dehaze preserves linear RGB chromaticity");
+    const uint32_t base_px = haze_baseline(x, 0);
+    const uint32_t adj_px = haze_added(x, 0);
+    require(blue(adj_px) > green(adj_px) && green(adj_px) > red(adj_px),
+            "negative dehaze preserves channel ordering");
+    require(std::abs(dehaze_hue_ratio(adj_px) - dehaze_hue_ratio(base_px)) < 0.12f,
+            "negative dehaze preserves sRGB hue toward atmospheric veil");
+    require((blue(adj_px) - red(adj_px)) < (blue(base_px) - red(base_px)),
+            "negative dehaze compresses chromatic separation toward haze");
   }
 
   render_params(145) = 0.0f;

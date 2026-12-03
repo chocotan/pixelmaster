@@ -21,7 +21,7 @@ function buildPath(bins: number[], maxVal: number, width: number, height: number
   return parts.join(' ');
 }
 
-export const HistogramPanel: React.FC<HistogramPanelProps> = ({ histR, histG, histB, histLuma }) => {
+export const HistogramPanel: React.FC<HistogramPanelProps> = React.memo(({ histR, histG, histB, histLuma }) => {
   const { pathR, pathG, pathB, pathL } = useMemo(() => {
     const peak = Math.max(
       1,
@@ -51,4 +51,4 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = ({ histR, histG, hi
       </svg>
     </div>
   );
-};
+});

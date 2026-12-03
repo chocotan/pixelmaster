@@ -730,9 +730,11 @@ for mode in preview export; do
       "$source_dir/assets/pixcake/teeth-whiten.rgb" "$source_dir/assets/pixcake/teeth-bright.rgb" \
       "$source_dir/assets/pixcake/eye-white-area.lut" "$source_dir/assets/pixcake/eye-pupil-other.lut" \
       "$source_dir/assets/pixcake/eye-pupil-highlight.lut" \
-      "$source_dir/generator/graph/moisturizing.h" "$source_dir/generator/graph/face_highlight_input_lut.h" <<'PY'
+      "$source_dir/generator/graph/moisturizing.h" "$source_dir/generator/graph/face_highlight_input_lut.h" \
+      "$source_dir/generator/graph/pixcake_lut_data.h" <<'PY'
 from pathlib import Path
 import re
+import struct
 import sys
 stub = Path(sys.argv[1]).read_text()
 def planar(path):
@@ -750,8 +752,19 @@ def header_u8_256(path, sym):
     vals = bytes(int(v, 0) for v in re.findall(r'\b\d+\b', m.group(1)))
     assert len(vals) == 256, f'unexpected length for {sym}: {len(vals)}'
     return vals
+def header_f32_257_pair(path):
+    txt = path.read_text()
+    blocks = re.findall(r'static const float kData\[257\]\s*=\s*\{(.*?)\};', txt, re.S)
+    assert len(blocks) == 2, f'expected 2 float[257] LUTs in {path}, got {len(blocks)}'
+    out = []
+    for blk in blocks:
+        nums = [float(v.rstrip('fF')) for v in re.findall(r'[-+]?\d+\.\d+(?:[eE][-+]?\d+)?[fF]?', blk)]
+        assert len(nums) == 257, f'unexpected float LUT len: {len(nums)}'
+        out.append(struct.pack('<257f', *nums))
+    return out
 paths = list(map(Path, sys.argv[2:]))
-assert len(paths) == 14, 'original color atlas source set changed'
+assert len(paths) == 15, 'original color atlas source set changed'
+pixcake_inv_lut, pixcake_fwd_lut = header_f32_257_pair(paths[14])
 expected = [
     (planar(paths[0]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
     (planar(paths[1]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
@@ -762,6 +775,8 @@ expected = [
     (curve256(paths[9]) + curve256(paths[10]) + curve256(paths[11]) +
      header_u8_256(paths[12], 'kMixCurve') + header_u8_256(paths[13], 'table_nearest_even'),
      [('0', '256', '1'), ('0', '5', '256')]),
+    (pixcake_inv_lut, [('0', '257', '1')]),
+    (pixcake_fwd_lut, [('0', '257', '1')]),
 ]
 arrays = list(re.finditer(r'static const HALIDE_ATTRIBUTE_ALIGN\(32\) uint8_t (_\w+)_data\[\] = \{(.*?)\};', stub, re.S))
 assert len(arrays) == len(expected), f'unexpected embedded color atlas count: {len(arrays)} vs {len(expected)}'

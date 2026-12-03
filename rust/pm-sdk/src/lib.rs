@@ -654,6 +654,24 @@ impl Session {
             gpu_ms: frame.gpu_ms,
         })
     }
+    /// Compute a compact `grid_w x grid_h` relative UV displacement field (`[du, dv]` f32 pairs)
+    /// from `base_params` to `live_params` so WebGL2 can smoothly warp an already-retouched
+    /// preview texture at 120 FPS while dragging face/body liquify sliders.
+    pub fn compute_warp_grid(
+        &self,
+        base_params: &AdjustParams,
+        live_params: &AdjustParams,
+        grid_w: u32,
+        grid_h: u32,
+    ) -> Result<Option<(u32, u32, Vec<f32>)>> {
+        let Some(analysis) = self.analysis.as_deref() else {
+            return Ok(None);
+        };
+        let gw = grid_w.clamp(16, 256);
+        let gh = grid_h.clamp(16, 256);
+        let data = masks::compute_relative_warp_grid(analysis, base_params, live_params, gw, gh)?;
+        Ok(Some((gw, gh, data)))
+    }
     pub fn export(&mut self, recipe: &Recipe, options: ExportOptions) -> Result<ExportResult> {
         recipe.validate()?;
         self.cancel.check()?;

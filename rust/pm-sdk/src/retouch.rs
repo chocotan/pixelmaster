@@ -1,5 +1,6 @@
 use super::*;
 use pm_ai::retouch_endpoint::{RetouchEndpointModel, RetouchPreset, SourceRgb};
+use rayon::prelude::*;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 #[path = "retouch_features.rs"]
@@ -52,8 +53,62 @@ const PRESETS: [RetouchPreset; COUNT] = [
 const CORE: u32 = 512;
 // Keep pooling grids aligned and supply context beyond this fixed U-Net's receptive radius.
 const HALO: u32 = 160;
-const PREVIEW_EDGE: u32 = 1280;
+const PREVIEW_EDGE: u32 = 2048;
 pub(crate) const REGION_EDGE: u32 = 1536;
+const DEFAULT_MAX_RESIDENT_RETOUCH_SESSIONS: usize = 24;
+
+fn coarse_upstream_bucket(v: f32) -> f32 {
+    if v <= 0.0 {
+        0.0
+    } else if v <= 35.0 {
+        25.0
+    } else if v <= 70.0 {
+        50.0
+    } else {
+        85.0
+    }
+}
+
+fn feature_upstream_for_view(strengths: &[f32], stage: usize, view: View) -> Vec<f32> {
+    if stage < 3 {
+        return strengths[..stage.min(strengths.len())].to_vec();
+    }
+    let base = &strengths[..3.min(strengths.len())];
+    if matches!(view, View::Full) {
+        return base.to_vec();
+    }
+    // On interactive Preview / Region views, quantize base-skin upstream strengths into coarse
+    // buckets so tweaking textured/neutral-gray sliders does not cascade-rerun 15+ downstream
+    // feature ONNX models on every slider increment. Full exports always use exact upstream.
+    base.iter().map(|&v| coarse_upstream_bucket(v)).collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FeatureDeltaKey {
+    geom_key: String,
+    upstream: [i32; 3],
+    stage: usize,
+}
+
+fn feature_delta_key(geom_key: &str, strengths: &[f32; COUNT], stage: usize) -> FeatureDeltaKey {
+    FeatureDeltaKey {
+        geom_key: geom_key.to_string(),
+        upstream: [
+            (coarse_upstream_bucket(strengths[0]) * 100.0).round() as i32,
+            (coarse_upstream_bucket(strengths[1]) * 100.0).round() as i32,
+            (coarse_upstream_bucket(strengths[2]) * 100.0).round() as i32,
+        ],
+        stage,
+    }
+}
+
+fn max_resident_retouch_sessions() -> usize {
+    std::env::var("PM_RETOUCH_MAX_SESSIONS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1 && n <= COUNT)
+        .unwrap_or(DEFAULT_MAX_RESIDENT_RETOUCH_SESSIONS)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum View {
@@ -89,27 +144,33 @@ const REGION_CACHE_LIMIT: usize = 16;
 
 pub(crate) struct RetouchRuntime {
     models: [Option<RetouchEndpointModel>; COUNT],
+    model_lru: Vec<usize>,
     caches: [Option<Cache>; 4],
     region_caches: Vec<Cache>,
+    feature_delta_cache: HashMap<FeatureDeltaKey, Vec<features::CachedFeatureDelta512>>,
 }
 impl Default for RetouchRuntime {
     fn default() -> Self {
         Self {
             models: std::array::from_fn(|_| None),
+            model_lru: Vec::new(),
             caches: std::array::from_fn(|_| None),
             region_caches: Vec::new(),
+            feature_delta_cache: HashMap::new(),
         }
     }
 }
 struct Cache {
     key: String,
     geom_key: String,
+    mask_key: String,
+    non_face_l1_key: String,
     origin: [u32; 2],
     base: Frame,
     stages: [Option<Stage>; COUNT],
     features: Option<features::Context>,
     skin_masks: [Option<Pixels>; 2],
-    composed_l2: Option<([f32; COUNT], Vec<u8>)>,
+    composed_l2: Option<([f32; COUNT], u32, Vec<u8>)>,
     /// Materialized `base + stages[0..3]` flat RGB f32 buffer for fast shared ROI cropping & composition.
     skin_base_rgb: Option<(Vec<f32>, Vec<f32>)>,
     /// Shared resized ROI RGB inputs `(rect, edge) -> SourceRgb` valid for `roi_inputs_upstream`.
@@ -122,6 +183,8 @@ pub(super) struct SparseDeltaPatch {
     pub(super) rect: [u32; 4],
     pub(super) delta: Vec<f32>,
     pub(super) body_mask: Option<Vec<f32>>,
+    /// Pretarsal `卧蚕` protection weight in `[0, 1]` for dynamic `retouch_wocan_keep` preservation.
+    pub(super) wocan_mask: Option<Vec<f32>>,
 }
 enum StageData {
     Full(Pixels),
@@ -222,7 +285,7 @@ pub(crate) fn degrees(p: &AdjustParams) -> [f32; COUNT] {
 pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; COUNT] {
     let qyd = p.retouch_qyd;
     let qwc = if qyd > 0.0 {
-        (qyd * (1.0 - (p.retouch_wocan_keep / 100.0).clamp(0.0, 1.0))).clamp(0.0, 100.0)
+        (qyd * 0.65 * (1.0 - (p.retouch_wocan_keep / 100.0).clamp(0.0, 1.0))).clamp(0.0, 100.0)
     } else {
         0.0
     };
@@ -370,6 +433,8 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
         calf: p.calf,
         pregnant_protect: p.pregnant_protect,
         long_legs: p.long_legs,
+        retouch_sxb: p.retouch_sxb,
+        retouch_sxb_cd: p.retouch_sxb_cd,
         ai_denoise_amount: p.ai_denoise_amount,
         profile_amount: p.profile_amount,
         ..AdjustParams::default()
@@ -398,8 +463,7 @@ fn without_retouch_model_params(
     p.retouch_wocan_keep = 0.0;
     p.retouch_cw = 0.0;
     p.retouch_jw = 0.0;
-    p.retouch_sxb = 0.0;
-    p.retouch_sxb_cd = 0.0;
+    // Keep `retouch_sxb` and `retouch_sxb_cd` because they drive L1 submental contour warp.
     p.retouch_sxb_yy = 0.0;
     p.retouch_huxu = 0.0;
     p.retouch_qhq = 0.0;
@@ -430,6 +494,54 @@ fn without_retouch_model_params(
     }
     p
 }
+fn non_face_l1_params(p: &AdjustParams) -> AdjustParams {
+    let mut nf = l1_params(p);
+    // Zero face-local contour/feature warp sliders so body/hand/hair/clothes stages can be
+    // carried over without re-running ONNX when only face sculpting sliders change.
+    nf.face_slim = 0.0;
+    nf.face_small = 0.0;
+    nf.v_face = 0.0;
+    nf.chin_len = 0.0;
+    nf.chin_sharp = 0.0;
+    nf.eye_size = 0.0;
+    nf.eye_dist = 0.0;
+    nf.nose_size = 0.0;
+    nf.mouth_size = 0.0;
+    nf.mouth_width = 0.0;
+    nf.quangu = 0.0;
+    nf.hegu = 0.0;
+    nf.face_width = 0.0;
+    nf.temple = 0.0;
+    nf.dianxiaba = 0.0;
+    nf.shouxiaba = 0.0;
+    nf.eye_width = 0.0;
+    nf.eye_height = 0.0;
+    nf.eye_tilt = 0.0;
+    nf.eye_corner_in = 0.0;
+    nf.eye_corner_out = 0.0;
+    nf.eye_lid_down = 0.0;
+    nf.nose_len = 0.0;
+    nf.nose_tip = 0.0;
+    nf.nose_wing = 0.0;
+    nf.nose_bridge = 0.0;
+    nf.nose_root = 0.0;
+    nf.mouth_pos = 0.0;
+    nf.upper_lip = 0.0;
+    nf.lower_lip = 0.0;
+    nf.brow_height = 0.0;
+    nf.brow_thick = 0.0;
+    nf.brow_len = 0.0;
+    nf.brow_tilt = 0.0;
+    nf.brow_tail = 0.0;
+    nf.sym_liquify = 0.0;
+    nf.smile = 0.0;
+    nf.retouch_sxb = 0.0;
+    nf.retouch_sxb_cd = 0.0;
+    nf
+}
+fn is_non_face_feature_stage(stage: usize) -> bool {
+    matches!(stage, 5 | 6 | 8 | 9 | 23 | 28..=37 | 39 | 40)
+}
 fn l1_cache_key(params: &AdjustParams, dcp_profile_path: Option<&Path>) -> Result<String> {
     Ok(serde_json::to_string(&(l1_params(params), dcp_profile_path))?)
 }
@@ -450,6 +562,22 @@ impl RetouchRuntime {
     pub(crate) fn clear(&mut self) {
         self.caches = std::array::from_fn(|_| None);
         self.region_caches.clear();
+        self.feature_delta_cache.clear();
+    }
+    fn touch_model(&mut self, index: usize) {
+        if let Some(pos) = self.model_lru.iter().position(|&i| i == index) {
+            self.model_lru.remove(pos);
+        }
+        self.model_lru.push(index);
+        let limit = max_resident_retouch_sessions();
+        while self.model_lru.len() > limit {
+            let evict = self.model_lru.remove(0);
+            if evict != index {
+                if let Some(model) = self.models[evict].as_mut() {
+                    model.unload_session();
+                }
+            }
+        }
     }
     fn cache_mut(&mut self, view: View) -> Option<&mut Cache> {
         match view {
@@ -519,58 +647,61 @@ fn transfer_l3_after_l2(
     let srgb_to_lin = &*SRGB_TO_LIN;
     let base_stride = base_w * 4;
     let out_stride = out_w * 4;
-    for row in 0..out_h {
-        let b_start = (oy + row) * base_stride + ox * 4;
-        let o_start = row * out_stride;
-        let b1_row = &base_l1.rgba[b_start..b_start + out_stride];
-        let r2_row = &l2_rgba[b_start..b_start + out_stride];
-        let g3_row = &mut live_l3.rgba[o_start..o_start + out_stride];
-        for i in (0..out_stride).step_by(4) {
-            let (r1, g1, b1) = (b1_row[i], b1_row[i + 1], b1_row[i + 2]);
-            let (r2, g2, b2) = (r2_row[i], r2_row[i + 1], r2_row[i + 2]);
-            if r2 == r1 && g2 == g1 && b2 == b1 {
-                continue;
+    let base_rgba = &base_l1.rgba;
+    live_l3
+        .rgba
+        .par_chunks_exact_mut(out_stride)
+        .enumerate()
+        .for_each(|(row, g3_row)| {
+            let b_start = (oy + row) * base_stride + ox * 4;
+            let b1_row = &base_rgba[b_start..b_start + out_stride];
+            let r2_row = &l2_rgba[b_start..b_start + out_stride];
+            for i in (0..out_stride).step_by(4) {
+                let (r1, g1, b1) = (b1_row[i], b1_row[i + 1], b1_row[i + 2]);
+                let (r2, g2, b2) = (r2_row[i], r2_row[i + 1], r2_row[i + 2]);
+                if r2 == r1 && g2 == g1 && b2 == b1 {
+                    continue;
+                }
+                let (r3, g3, b3) = (g3_row[i], g3_row[i + 1], g3_row[i + 2]);
+                if r3 == r1 && g3 == g1 && b3 == b1 {
+                    g3_row[i] = r2;
+                    g3_row[i + 1] = g2;
+                    g3_row[i + 2] = b2;
+                    continue;
+                }
+                let l1r = srgb_to_lin[r1 as usize];
+                let l1g = srgb_to_lin[g1 as usize];
+                let l1b = srgb_to_lin[b1 as usize];
+                let l2r = srgb_to_lin[r2 as usize];
+                let l2g = srgb_to_lin[g2 as usize];
+                let l2b = srgb_to_lin[b2 as usize];
+                let l3r = srgb_to_lin[r3 as usize];
+                let l3g = srgb_to_lin[g3 as usize];
+                let l3b = srgb_to_lin[b3 as usize];
+
+                let mr = ((l3r + EPS) / (l1r + EPS)).min(16.0);
+                let mg = ((l3g + EPS) / (l1g + EPS)).min(16.0);
+                let mb = ((l3b + EPS) / (l1b + EPS)).min(16.0);
+
+                let mut or = (l2r + EPS) * mr - EPS;
+                let mut og = (l2g + EPS) * mg - EPS;
+                let mut ob = (l2b + EPS) * mb - EPS;
+
+                let c1 = l1r.max(l1g).max(l1b) - l1r.min(l1g).min(l1b);
+                let c3 = l3r.max(l3g).max(l3b) - l3r.min(l3g).min(l3b);
+                if c1 > 0.004 && c3 < c1 * 0.25 {
+                    let sat_ratio = (c3 / (c1 * 0.25)).clamp(0.0, 1.0);
+                    let y_out = 0.2126 * or + 0.7152 * og + 0.0722 * ob;
+                    or = y_out + (or - y_out) * sat_ratio;
+                    og = y_out + (og - y_out) * sat_ratio;
+                    ob = y_out + (ob - y_out) * sat_ratio;
+                }
+
+                g3_row[i] = lin_to_srgb_u8(or);
+                g3_row[i + 1] = lin_to_srgb_u8(og);
+                g3_row[i + 2] = lin_to_srgb_u8(ob);
             }
-            let (r3, g3, b3) = (g3_row[i], g3_row[i + 1], g3_row[i + 2]);
-            if r3 == r1 && g3 == g1 && b3 == b1 {
-                g3_row[i] = r2;
-                g3_row[i + 1] = g2;
-                g3_row[i + 2] = b2;
-                continue;
-            }
-            let l1r = srgb_to_lin[r1 as usize];
-            let l1g = srgb_to_lin[g1 as usize];
-            let l1b = srgb_to_lin[b1 as usize];
-            let l2r = srgb_to_lin[r2 as usize];
-            let l2g = srgb_to_lin[g2 as usize];
-            let l2b = srgb_to_lin[b2 as usize];
-            let l3r = srgb_to_lin[r3 as usize];
-            let l3g = srgb_to_lin[g3 as usize];
-            let l3b = srgb_to_lin[b3 as usize];
-
-            let mr = ((l3r + EPS) / (l1r + EPS)).min(16.0);
-            let mg = ((l3g + EPS) / (l1g + EPS)).min(16.0);
-            let mb = ((l3b + EPS) / (l1b + EPS)).min(16.0);
-
-            let mut or = (l2r + EPS) * mr - EPS;
-            let mut og = (l2g + EPS) * mg - EPS;
-            let mut ob = (l2b + EPS) * mb - EPS;
-
-            let c1 = l1r.max(l1g).max(l1b) - l1r.min(l1g).min(l1b);
-            let c3 = l3r.max(l3g).max(l3b) - l3r.min(l3g).min(l3b);
-            if c1 > 0.004 && c3 < c1 * 0.25 {
-                let sat_ratio = (c3 / (c1 * 0.25)).clamp(0.0, 1.0);
-                let y_out = 0.2126 * or + 0.7152 * og + 0.0722 * ob;
-                or = y_out + (or - y_out) * sat_ratio;
-                og = y_out + (og - y_out) * sat_ratio;
-                ob = y_out + (ob - y_out) * sat_ratio;
-            }
-
-            g3_row[i] = lin_to_srgb_u8(or);
-            g3_row[i + 1] = lin_to_srgb_u8(og);
-            g3_row[i + 2] = lin_to_srgb_u8(ob);
-        }
-    }
+        });
     Ok(live_l3)
 }
 fn crop_rgba_slice(rgba: &[u8], full_w: u32, rect: [u32; 4]) -> Vec<u8> {
@@ -585,7 +716,11 @@ fn crop_rgba_slice(rgba: &[u8], full_w: u32, rect: [u32; 4]) -> Vec<u8> {
     }
     out
 }
-fn ensure_skin_base_rgb(cache: &mut Cache, base_strengths: &[f32]) -> Result<bool> {
+fn ensure_skin_base_rgb(
+    cache: &mut Cache,
+    base_strengths: &[f32],
+    strict_upstream: bool,
+) -> Result<bool> {
     let w = cache.base.width as usize;
     let h = cache.base.height as usize;
     let len = w.saturating_mul(h).saturating_mul(3);
@@ -600,31 +735,47 @@ fn ensure_skin_base_rgb(cache: &mut Cache, base_strengths: &[f32]) -> Result<boo
     }
     let mut rgb = vec![0.0f32; len];
     let inv = 1.0f32 / 255.0;
-    for (dst, src) in rgb.chunks_exact_mut(3).zip(cache.base.rgba.chunks_exact(4)) {
-        dst[0] = src[0] as f32 * inv;
-        dst[1] = src[1] as f32 * inv;
-        dst[2] = src[2] as f32 * inv;
-    }
+    const CHUNK_PX: usize = 8192;
+    rgb.par_chunks_mut(CHUNK_PX * 3)
+        .zip(cache.base.rgba.par_chunks(CHUNK_PX * 4))
+        .for_each(|(dst_chunk, src_chunk)| {
+            for (dst, src) in dst_chunk.chunks_exact_mut(3).zip(src_chunk.chunks_exact(4)) {
+                dst[0] = src[0] as f32 * inv;
+                dst[1] = src[1] as f32 * inv;
+                dst[2] = src[2] as f32 * inv;
+            }
+        });
     if base_strengths.iter().any(|&d| d != 0.0) {
         let base_n = base_strengths.len().min(3);
-        apply_full_stages(
+        apply_full_stages_inner(
             &mut rgb,
             &mut cache.stages[..base_n],
             &mut cache.skin_masks,
             &base_strengths[..base_n],
             0,
+            strict_upstream,
         )?;
     }
     cache.skin_base_rgb = Some((base_strengths.to_vec(), rgb));
     Ok(true)
 }
-fn ensure_composed_l2(cache: &mut Cache, strengths: [f32; COUNT]) -> Result<Vec<u8>> {
-    if let Some((cached_strengths, cached_rgba)) = &cache.composed_l2 {
-        if *cached_strengths == strengths && cached_rgba.len() == cache.base.rgba.len() {
+fn ensure_composed_l2(
+    cache: &mut Cache,
+    strengths: [f32; COUNT],
+    wocan_keep: f32,
+    feature_upstream: &[f32],
+    strict_upstream: bool,
+) -> Result<Vec<u8>> {
+    let wocan_q = (wocan_keep.clamp(0.0, 1.0) * 1000.0).round() as u32;
+    if let Some((cached_strengths, cached_wocan, cached_rgba)) = &cache.composed_l2 {
+        if *cached_strengths == strengths
+            && *cached_wocan == wocan_q
+            && cached_rgba.len() == cache.base.rgba.len()
+        {
             return Ok(cached_rgba.clone());
         }
     }
-    let has_mem_base = ensure_skin_base_rgb(cache, &strengths[..3])?;
+    let has_mem_base = ensure_skin_base_rgb(cache, &strengths[..3], strict_upstream)?;
     let composed = if has_mem_base {
         let mut rgb = cache.skin_base_rgb.as_ref().unwrap().1.clone();
         apply_sparse_stages(
@@ -632,14 +783,21 @@ fn ensure_composed_l2(cache: &mut Cache, strengths: [f32; COUNT]) -> Result<Vec<
             cache.base.width as usize,
             &cache.stages[3..],
             &strengths[3..],
-            &strengths[..3],
+            wocan_keep,
+            feature_upstream,
+            strict_upstream,
         )?;
         let mut out = cache.base.rgba.clone();
-        for (pixel, src) in out.chunks_exact_mut(4).zip(rgb.chunks_exact(3)) {
-            pixel[0] = (src[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixel[1] = (src[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-            pixel[2] = (src[2].clamp(0.0, 1.0) * 255.0).round() as u8;
-        }
+        const CHUNK_PX: usize = 8192;
+        out.par_chunks_mut(CHUNK_PX * 4)
+            .zip(rgb.par_chunks(CHUNK_PX * 3))
+            .for_each(|(out_chunk, src_chunk)| {
+                for (pixel, src) in out_chunk.chunks_exact_mut(4).zip(src_chunk.chunks_exact(3)) {
+                    pixel[0] = (src[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    pixel[1] = (src[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                    pixel[2] = (src[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+                }
+            });
         out
     } else {
         compose_sized(
@@ -648,10 +806,11 @@ fn ensure_composed_l2(cache: &mut Cache, strengths: [f32; COUNT]) -> Result<Vec<
             &mut cache.stages,
             &mut cache.skin_masks,
             strengths,
+            wocan_keep,
         )?
     };
     if composed.len() <= L2_COMPOSED_CACHE_MAX_BYTES {
-        cache.composed_l2 = Some((strengths, composed.clone()));
+        cache.composed_l2 = Some((strengths, wocan_q, composed.clone()));
     } else {
         cache.composed_l2 = None;
     }
@@ -685,6 +844,7 @@ impl Session {
         let any_features = strengths[3..].iter().any(|&d| d != 0.0);
         let hyq_active = strengths[13] > 0.0;
         let qyg_active = strengths[38] > 0.0;
+        let wocan_keep = (params.retouch_wocan_keep / 100.0).clamp(0.0, 1.0);
         let makeup_protect = params.makeup_protect > 0.5;
         if any_enabled && dir.is_none() {
             bail!("AI 精修模型未配置：请设置 retouchModelsDir 或 PM_RETOUCH_MODELS，指向 ml/exports");
@@ -703,30 +863,11 @@ impl Session {
         let l1_p = l1_params(params);
         let mp_flag = u8::from(makeup_protect);
         let l1_key_str = l1_cache_key(&l1_p, recipe.dcp_profile_path.as_deref())?;
-        let preview_cached_features = !matches!(view, View::Region { .. })
-            && self.retouch.caches[slot].as_ref().is_some_and(|c| {
-                let expected_key = format!(
-                    "{revision}:{mp_flag}:0:0:{}:{}:{l1_key_str}",
-                    canvas.0, canvas.1
-                );
-                c.key == expected_key && c.features.is_some()
-            });
-        let feature_context = if preview_cached_features {
-            None
-        } else if any_features {
-            Some(features::Context::new(
-                self.analysis.clone().context("局部精修模型需要人像蒙版分析")?,
-                params,
-                canvas,
-            )?)
-        } else if any_enabled {
-            self.analysis
-                .clone()
-                .and_then(|analysis| features::Context::new(analysis, params, canvas).ok())
-        } else {
-            None
-        };
-        let (mut x, mut y, mut width, mut height) = match view {
+        let non_face_l1_key = format!(
+            "{revision}:{mp_flag}:{}",
+            l1_cache_key(&non_face_l1_params(params), recipe.dcp_profile_path.as_deref())?
+        );
+        let (x, y, width, height) = match view {
             View::Full => (0, 0, full_w, full_h),
             View::Preview | View::Comparison => {
                 let (w, h) = preview_extent(full_w, full_h);
@@ -739,7 +880,9 @@ impl Session {
                 height,
             } => {
                 // Only expand by HALO per active whole-image tiled stage so single-stage
-                // presets (e.g. blemish only) avoid 3x padding overhead.
+                // presets (e.g. blemish only) avoid 3x padding overhead. Feature stages (3..41)
+                // project cached 512x512 ROI deltas directly onto this clipped region instead of
+                // ballooning the region bbox to cover whole-head/body ROIs.
                 let tiled = &strengths[..3];
                 let layers = tiled.iter().filter(|&&d| d != 0.0).count() as u32;
                 let context = HALO * layers;
@@ -753,36 +896,34 @@ impl Session {
                 )
             }
         };
-        if matches!(view, View::Region { .. }) && any_features {
-            if let Some(context) = &feature_context {
-                // Only expand for ROIs that actually intersect the requested region tile so
-                // panning over non-face areas does not pull face/eye networks into unrelated tiles.
-                let mut right = x + width;
-                let mut bottom = y + height;
-                for rect in context.rects_for_strengths(&strengths) {
-                    if rect[2] <= x || rect[0] >= right || rect[3] <= y || rect[1] >= bottom {
-                        continue;
-                    }
-                    x = x.min(rect[0].saturating_sub(HALO * 3) / 16 * 16);
-                    y = y.min(rect[1].saturating_sub(HALO * 3) / 16 * 16);
-                    right = right.max((rect[2] + HALO * 3).min(full_w));
-                    bottom = bottom.max((rect[3] + HALO * 3).min(full_h));
-                }
-                width = right - x;
-                height = bottom - y;
-            }
-        }
         let key = format!("{revision}:{mp_flag}:{x}:{y}:{width}:{height}:{l1_key_str}");
         let geom_key = format!(
             "{mp_flag}:{}",
             geometry_cache_key(&l1_p, revision, recipe.dcp_profile_path.as_deref())?
         );
+        let mask_key = format!(
+            "{revision}:{mp_flag}:{}:{}:{}:{}:{}:{}:{:?}",
+            params.active_face.to_bits(),
+            u8::from(features::shape_warp_active(params)),
+            x,
+            y,
+            width,
+            height,
+            params.crop
+        );
         let has_l3 = recipe_has_l3_grading(recipe, params, hyq_active, qyg_active)?;
+        let feature_up_ref = feature_upstream_for_view(&strengths, 3, view);
         let stages_ready = |c: &Cache| {
-            strengths
-                .iter()
-                .enumerate()
-                .all(|(i, &d)| d == 0.0 || stage_matches(&c.stages[i], stage_upstream(&strengths, i)))
+            strengths.iter().enumerate().all(|(i, &d)| {
+                if d == 0.0 {
+                    return true;
+                }
+                if interactive && c.stages[i].is_some() {
+                    return true;
+                }
+                let expected = feature_upstream_for_view(&strengths, i, view);
+                stage_matches(&c.stages[i], &expected)
+            })
         };
         let exact_pos = match view {
             View::Region { .. } => self.retouch.region_caches.iter().position(|c| c.key == key),
@@ -791,6 +932,65 @@ impl Session {
                 .filter(|c| c.key == key)
                 .map(|_| 0),
         };
+        // Fast interactive L1-geometry drag path: while dragging faceSlim/hegu/eyeSize/bodySlim/crop
+        // on Preview or zoomed Region with AI retouch active, render the live GPU-warped frame
+        // immediately (~15-35ms) instead of blocking the UI by re-running 15+ ONNX models on every
+        // drag tick. Only trigger when L1 geometry actually changed from the cached preview/region
+        // so panning/zooming into a new Region tile with the same L1 geometry still renders exact AI.
+        let l1_geom_changed = match view {
+            View::Region { .. } => {
+                self.retouch.caches[0]
+                    .as_ref()
+                    .is_some_and(|c| c.geom_key != geom_key)
+                    || self
+                        .retouch
+                        .region_caches
+                        .last()
+                        .is_some_and(|c| c.geom_key != geom_key)
+            }
+            View::Preview | View::Comparison => self.retouch.caches[slot]
+                .as_ref()
+                .is_some_and(|c| c.key != key),
+            View::Full => false,
+        };
+        if interactive && exact_pos.is_none() && l1_geom_changed {
+            let mut l3_p = *params;
+            if hyq_active {
+                l3_p.dark_circle = 0.0;
+            }
+            if qyg_active {
+                l3_p.deoil = 0.0;
+            }
+            if has_l3 {
+                apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
+            }
+            let mut live = run_with_renderer_retry(self, &l3_p, |engine| match view {
+                View::Region {
+                    x: ox,
+                    y: oy,
+                    width: rw,
+                    height: rh,
+                } => render_base_region(engine, ox, oy, rw, rh, &l3_p),
+                _ => engine.render_rgba(width, height, &l3_p),
+            })?;
+            live.gpu_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(live);
+        }
+        // For zoomed Region tiles with feature stages (3..41), prewarm the shared 512x512
+        // feature deltas via View::Preview once so region tiles stay tiny and seamless without
+        // running multi-megapixel tiled U-Nets across the entire head/body bbox.
+        if matches!(view, View::Region { .. }) && any_features {
+            let missing_feature_delta = (3..COUNT).any(|i| {
+                strengths[i] != 0.0
+                    && !self
+                        .retouch
+                        .feature_delta_cache
+                        .contains_key(&feature_delta_key(&geom_key, &strengths, i))
+            });
+            if missing_feature_delta {
+                let _ = self.render_retouch_models_with_mode(recipe, params, View::Preview, false)?;
+            }
+        }
         if let Some(pos) = exact_pos {
             if matches!(view, View::Region { .. }) && pos + 1 < self.retouch.region_caches.len() {
                 let item = self.retouch.region_caches.remove(pos);
@@ -818,7 +1018,7 @@ impl Session {
             if let Some(idx) = contain_idx {
                 let (cx, cy, l2_rgba, base_l1_w, base_l1_h, base_l1_rgba) = {
                     let cache = &mut self.retouch.region_caches[idx];
-                    let l2 = ensure_composed_l2(cache, strengths)?;
+                    let l2 = ensure_composed_l2(cache, strengths, wocan_keep, &feature_up_ref, !interactive)?;
                     (
                         cache.origin[0],
                         cache.origin[1],
@@ -869,9 +1069,21 @@ impl Session {
                 out.gpu_ms = started.elapsed().as_secs_f64() * 1000.0;
                 return Ok(out);
             }
-            if !matches!(view, View::Region { .. }) {
-                self.retouch.caches[slot] = None;
-            }
+            // Carry over crop/mask-invariant semantic caches (features, skin_masks, roi_masks)
+            // across face/body warp slider adjustments so geometry settles skip CPU mask rebuild.
+            // When only face-local warp sliders changed (non_face_l1_key matches), also carry over
+            // body/hand/hair/clothes feature stages without re-running those ONNX models.
+            let carried = if !matches!(view, View::Region { .. }) {
+                self.retouch.caches[slot]
+                    .take()
+                    .filter(|old| old.mask_key == mask_key)
+            } else {
+                self.retouch
+                    .region_caches
+                    .iter()
+                    .rposition(|old| old.mask_key == mask_key)
+                    .map(|idx| self.retouch.region_caches.remove(idx))
+            };
             self.notify("render", "retouch-base", 0.1);
             if has_l3 {
                 let neutral_curves = Recipe::default().curves;
@@ -884,19 +1096,43 @@ impl Session {
                 View::Region { .. } => render_base_region(engine, x, y, width, height, &l1_p),
             })?;
             self.cancel.check()?;
+            let mut carried_stages: [Option<Stage>; COUNT] = std::array::from_fn(|_| None);
+            let (carried_features, carried_skin_masks, carried_roi_masks) = match carried {
+                Some(mut old) => {
+                    if old.non_face_l1_key == non_face_l1_key {
+                        for i in 3..COUNT {
+                            if is_non_face_feature_stage(i) && old.stages[i].is_some() {
+                                carried_stages[i] = old.stages[i].take();
+                                if matches!(view, View::Preview | View::Comparison) {
+                                    let old_dk = feature_delta_key(&old.geom_key, &strengths, i);
+                                    if let Some(d) = self.retouch.feature_delta_cache.get(&old_dk).cloned() {
+                                        self.retouch
+                                            .feature_delta_cache
+                                            .insert(feature_delta_key(&geom_key, &strengths, i), d);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (old.features, old.skin_masks, old.roi_masks)
+                }
+                None => (None, [None, None], HashMap::new()),
+            };
             let entry = Cache {
                 key,
-                geom_key,
+                geom_key: geom_key.clone(),
+                mask_key,
+                non_face_l1_key,
                 origin: [x, y],
                 base,
-                stages: std::array::from_fn(|_| None),
-                features: None,
-                skin_masks: [None, None],
+                stages: carried_stages,
+                features: carried_features,
+                skin_masks: carried_skin_masks,
                 composed_l2: None,
                 skin_base_rgb: None,
                 roi_inputs_upstream: Vec::new(),
                 roi_inputs: HashMap::new(),
-                roi_masks: HashMap::new(),
+                roi_masks: carried_roi_masks,
             };
             match view {
                 View::Region { .. } => {
@@ -910,11 +1146,26 @@ impl Session {
                 }
             }
         }
-        // Only invalidate downstream ONNX stage outputs if upstream stages changed (never on L3 color edits).
-        if let Some(mut context) = feature_context {
-            context.origin = [x, y];
-            let cache = self.retouch.cache_mut(view).unwrap();
-            cache.features = Some(context);
+        // Lazily initialize semantic feature context ONLY when this cache lacks one.
+        if self.retouch.cache_mut(view).unwrap().features.is_none() {
+            let feature_context = if any_features {
+                Some(features::Context::new(
+                    self.analysis.clone().context("局部精修模型需要人像蒙版分析")?,
+                    params,
+                    canvas,
+                )?)
+            } else if any_enabled {
+                self.analysis
+                    .clone()
+                    .and_then(|analysis| features::Context::new(analysis, params, canvas).ok())
+            } else {
+                None
+            };
+            if let Some(mut context) = feature_context {
+                let cache = self.retouch.cache_mut(view).unwrap();
+                context.origin = [x, y];
+                cache.features = Some(context);
+            }
         }
         {
             let cache = self.retouch.cache_mut(view).unwrap();
@@ -937,11 +1188,32 @@ impl Session {
             }
         }
         for (i, degree) in strengths.into_iter().enumerate() {
-            let expected_up = stage_upstream(&strengths, i);
+            let expected_up = feature_upstream_for_view(&strengths, i, view);
             if degree == 0.0
-                || stage_matches(&self.retouch.cache_mut(view).unwrap().stages[i], expected_up)
+                || stage_matches(&self.retouch.cache_mut(view).unwrap().stages[i], &expected_up)
+                || (interactive && self.retouch.cache_mut(view).unwrap().stages[i].is_some())
             {
                 continue;
+            }
+            if i >= 3 && matches!(view, View::Region { .. }) {
+                let dkey = feature_delta_key(&geom_key, &strengths, i);
+                if let Some(cached_deltas) = self.retouch.feature_delta_cache.get(&dkey).cloned() {
+                    let cache = self.retouch.region_caches.last_mut().unwrap();
+                    cache.stages[i] = None;
+                    cache.composed_l2 = None;
+                    let patches = features::sparse_deltas_from_cached(
+                        cache,
+                        i,
+                        &cached_deltas,
+                        &self.cancel,
+                    )?;
+                    self.cancel.check()?;
+                    cache.stages[i] = Some(Stage {
+                        upstream: expected_up.to_vec(),
+                        data: StageData::Sparse(patches),
+                    });
+                    continue;
+                }
             }
             self.configure_ai_runtime()?;
             if self.retouch.models[i].is_none() {
@@ -954,6 +1226,7 @@ impl Session {
                     .with_context(|| format!("load retouch model {}", PRESETS[i].key()))?,
                 );
             }
+            self.retouch.touch_model(i);
             self.notify("render", PRESETS[i].key(), 0.2 + (i as f32 / COUNT as f32) * 0.7);
             let model = self.retouch.models[i].as_mut().unwrap();
             let cache = match view {
@@ -965,14 +1238,20 @@ impl Session {
             if i < 3 {
                 cache.skin_base_rgb = None;
             }
+            let mut exported_feature_deltas = None;
             let data = if i >= 3 {
                 // Materialize shared `base + stages[0..3]` RGB once before running any feature models!
-                ensure_skin_base_rgb(cache, &strengths[..3])?;
+                ensure_skin_base_rgb(cache, &strengths[..3], !interactive)?;
                 if cache.roi_inputs_upstream.as_slice() != &strengths[..3] {
                     cache.roi_inputs.clear();
                     cache.roi_inputs_upstream = strengths[..3].to_vec();
                 }
-                StageData::Sparse(features::sparse_deltas(model, cache, i, &strengths, &self.cancel)?)
+                let (patches, cached_512) =
+                    features::sparse_deltas(model, cache, i, &strengths, &self.cancel)?;
+                if matches!(view, View::Preview | View::Comparison) {
+                    exported_feature_deltas = Some(cached_512);
+                }
+                StageData::Sparse(patches)
             } else {
                 StageData::Full(match view {
                         View::Preview | View::Comparison => {
@@ -992,7 +1271,7 @@ impl Session {
                                     y: oy,
                                     width: w,
                                     height: h,
-                                } if !any_features => {
+                                } => {
                                     // Reserve HALO only for active downstream whole-image stages.
                                     let remaining = strengths[i + 1..3]
                                         .iter()
@@ -1018,7 +1297,7 @@ impl Session {
                             } else {
                                 0
                             };
-                            let feature_rects = if any_features {
+                            let feature_rects = if any_features && matches!(view, View::Full) {
                                 cache
                                     .features
                                     .as_ref()
@@ -1041,16 +1320,20 @@ impl Session {
                     })
             };
             self.cancel.check()?;
+            if let Some(cached_512) = exported_feature_deltas {
+                self.retouch
+                    .feature_delta_cache
+                    .insert(feature_delta_key(&geom_key, &strengths, i), cached_512);
+            }
             let cache = self.retouch.cache_mut(view).unwrap();
             cache.stages[i] = Some(Stage {
                 upstream: expected_up.to_vec(),
                 data,
             });
         }
-        let _ = interactive;
         let (cache_origin, base_w, base_h, base_rgba, l2_rgba) = {
             let cache = self.retouch.cache_mut(view).unwrap();
-            let l2 = ensure_composed_l2(cache, strengths)?;
+            let l2 = ensure_composed_l2(cache, strengths, wocan_keep, &feature_up_ref, !interactive)?;
             (
                 cache.origin,
                 cache.base.width,
@@ -1182,7 +1465,18 @@ fn apply_full_stages(
     strengths: &[f32],
     offset: usize,
 ) -> Result<()> {
-    let mut endpoint = vec![0.0; source.len()];
+    apply_full_stages_inner(source, stages, skin_masks, strengths, offset, true)
+}
+fn apply_full_stages_inner(
+    source: &mut [f32],
+    stages: &mut [Option<Stage>],
+    skin_masks: &mut [Option<Pixels>; 2],
+    strengths: &[f32],
+    offset: usize,
+    strict_upstream: bool,
+) -> Result<()> {
+    let mut disk_endpoint = Vec::new();
+    let mut disk_mask = Vec::new();
     for (i, degree) in strengths.iter().copied().enumerate() {
         anyhow::ensure!(
             degree.is_finite() && (0.0..=100.0).contains(&degree),
@@ -1194,37 +1488,83 @@ fn apply_full_stages(
         let stage = stages[i]
             .as_mut()
             .context("missing retouch stage endpoint")?;
-        let expected = stage_upstream(strengths, i);
-        anyhow::ensure!(
-            stage.upstream.as_slice() == expected,
-            "stale downstream retouch endpoint"
-        );
+        if strict_upstream {
+            let expected = stage_upstream(strengths, i);
+            anyhow::ensure!(
+                stage.upstream.as_slice() == expected,
+                "stale downstream retouch endpoint"
+            );
+        }
         let StageData::Full(ep) = &mut stage.data else {
             continue;
         };
-        ep.read(offset, &mut endpoint)?;
+        let ep_slice: &[f32] = match ep {
+            Pixels::Memory(v) => {
+                anyhow::ensure!(
+                    offset <= v.len() && source.len() <= v.len() - offset,
+                    "retouch delta read outside extent"
+                );
+                &v[offset..offset + source.len()]
+            }
+            Pixels::Disk { .. } => {
+                disk_endpoint.resize(source.len(), 0.0);
+                ep.read(offset, &mut disk_endpoint)?;
+                &disk_endpoint
+            }
+        };
+        let deg = degree / 100.0;
         if let Some(mask) = match i {
             0 | 1 => skin_masks[0].as_mut(),
             2 => skin_masks[1].as_mut(),
             _ => None,
         } {
-            let mut values = vec![0.0; source.len() / 3];
-            mask.read(offset / 3, &mut values)?;
-            let deg = degree / 100.0;
-            for ((s, e), m) in source
-                .chunks_exact_mut(3)
-                .zip(endpoint.chunks_exact(3))
-                .zip(values)
-            {
-                if m > 0.0 {
-                    let ratio = (deg * m).clamp(0.0, 1.0);
-                    for c in 0..3 {
-                        s[c] = (s[c] + (e[c] - s[c]) * ratio).clamp(0.0, 1.0);
-                    }
+            let mask_off = offset / 3;
+            let mask_len = source.len() / 3;
+            let m_slice: &[f32] = match mask {
+                Pixels::Memory(v) => {
+                    anyhow::ensure!(
+                        mask_off <= v.len() && mask_len <= v.len() - mask_off,
+                        "retouch mask read outside extent"
+                    );
+                    &v[mask_off..mask_off + mask_len]
                 }
-            }
+                Pixels::Disk { .. } => {
+                    disk_mask.resize(mask_len, 0.0);
+                    mask.read(mask_off, &mut disk_mask)?;
+                    &disk_mask
+                }
+            };
+            const CHUNK_PX: usize = 8192;
+            source
+                .par_chunks_mut(CHUNK_PX * 3)
+                .zip(ep_slice.par_chunks(CHUNK_PX * 3))
+                .zip(m_slice.par_chunks(CHUNK_PX))
+                .for_each(|((s_chunk, e_chunk), m_chunk)| {
+                    for ((s, e), &m) in s_chunk
+                        .chunks_exact_mut(3)
+                        .zip(e_chunk.chunks_exact(3))
+                        .zip(m_chunk)
+                    {
+                        if m > 0.0 {
+                            let ratio = (deg * m).clamp(0.0, 1.0);
+                            s[0] = (s[0] + (e[0] - s[0]) * ratio).clamp(0.0, 1.0);
+                            s[1] = (s[1] + (e[1] - s[1]) * ratio).clamp(0.0, 1.0);
+                            s[2] = (s[2] + (e[2] - s[2]) * ratio).clamp(0.0, 1.0);
+                        }
+                    }
+                });
+        } else if degree == 100.0 {
+            source.copy_from_slice(ep_slice);
         } else {
-            mix_stage(source, &endpoint, degree);
+            const CHUNK_F: usize = 16384;
+            source
+                .par_chunks_mut(CHUNK_F)
+                .zip(ep_slice.par_chunks(CHUNK_F))
+                .for_each(|(s_chunk, e_chunk)| {
+                    for (s, &e) in s_chunk.iter_mut().zip(e_chunk) {
+                        *s = (*s + (e - *s) * deg).clamp(0.0, 1.0);
+                    }
+                });
         }
     }
     Ok(())
@@ -1234,8 +1574,11 @@ fn apply_sparse_stages(
     width: usize,
     feature_stages: &[Option<Stage>],
     feature_strengths: &[f32],
+    wocan_keep: f32,
     base_upstream: &[f32],
+    strict_upstream: bool,
 ) -> Result<()> {
+    let wk = wocan_keep.clamp(0.0, 1.0);
     for (rel_i, degree) in feature_strengths.iter().copied().enumerate() {
         anyhow::ensure!(
             degree.is_finite() && (0.0..=100.0).contains(&degree),
@@ -1247,10 +1590,12 @@ fn apply_sparse_stages(
         let stage = feature_stages[rel_i]
             .as_ref()
             .context("missing retouch stage endpoint")?;
-        anyhow::ensure!(
-            stage.upstream.as_slice() == base_upstream,
-            "stale downstream retouch endpoint"
-        );
+        if strict_upstream {
+            anyhow::ensure!(
+                stage.upstream.as_slice() == base_upstream,
+                "stale downstream retouch endpoint"
+            );
+        }
         let StageData::Sparse(patches) = &stage.data else {
             continue;
         };
@@ -1258,10 +1603,17 @@ fn apply_sparse_stages(
         for patch in patches {
             let [l, t, r, b] = patch.rect;
             let pw = (r - l) as usize;
+            let ph = (b - t) as usize;
+            if pw == 0 || ph == 0 {
+                continue;
+            }
+            let row_stride = width * 3;
+            let l_off = l as usize * 3;
+            let delta = &patch.delta;
             if let Some(bmask) = &patch.body_mask {
-                for y in t..b {
-                    let ly = (y - t) as usize;
-                    let dst_row = (y as usize * width + l as usize) * 3;
+                for ly in 0..ph {
+                    let dst = &mut rgb[(t as usize + ly) * row_stride + l_off
+                        ..(t as usize + ly) * row_stride + l_off + pw * 3];
                     let src_row = ly * pw * 3;
                     let m_row = ly * pw;
                     for lx in 0..pw {
@@ -1269,29 +1621,52 @@ fn apply_sparse_stages(
                         let denom = (2.0 * m).clamp(0.0, 1.0);
                         if denom > 0.0 {
                             let ratio = (2.0 * m * deg).clamp(0.0, 1.0) / denom;
-                            let d = dst_row + lx * 3;
-                            let s = src_row + lx * 3;
-                            rgb[d] = (rgb[d] + patch.delta[s] * ratio).clamp(0.0, 1.0);
-                            rgb[d + 1] = (rgb[d + 1] + patch.delta[s + 1] * ratio).clamp(0.0, 1.0);
-                            rgb[d + 2] = (rgb[d + 2] + patch.delta[s + 2] * ratio).clamp(0.0, 1.0);
+                            let d = lx * 3;
+                            let s = src_row + d;
+                            dst[d] = (dst[d] + delta[s] * ratio).clamp(0.0, 1.0);
+                            dst[d + 1] = (dst[d + 1] + delta[s + 1] * ratio).clamp(0.0, 1.0);
+                            dst[d + 2] = (dst[d + 2] + delta[s + 2] * ratio).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            } else if let Some(wmask) = patch.wocan_mask.as_deref().filter(|_| wk > 0.0) {
+                for ly in 0..ph {
+                    let dst = &mut rgb[(t as usize + ly) * row_stride + l_off
+                        ..(t as usize + ly) * row_stride + l_off + pw * 3];
+                    let src_row = ly * pw * 3;
+                    let w_row = ly * pw;
+                    for lx in 0..pw {
+                        let d = lx * 3;
+                        let s = src_row + d;
+                        let dr = delta[s];
+                        let dg = delta[s + 1];
+                        let db = delta[s + 2];
+                        if dr != 0.0 || dg != 0.0 || db != 0.0 {
+                            let keep_scale = (1.0 - wk * wmask[w_row + lx]).clamp(0.0, 1.0);
+                            let eff = deg * keep_scale;
+                            if eff > 0.0 {
+                                dst[d] = (dst[d] + dr * eff).clamp(0.0, 1.0);
+                                dst[d + 1] = (dst[d + 1] + dg * eff).clamp(0.0, 1.0);
+                                dst[d + 2] = (dst[d + 2] + db * eff).clamp(0.0, 1.0);
+                            }
                         }
                     }
                 }
             } else {
-                for y in t..b {
-                    let ly = (y - t) as usize;
-                    let dst_row = (y as usize * width + l as usize) * 3;
+                for ly in 0..ph {
+                    let dst = &mut rgb[(t as usize + ly) * row_stride + l_off
+                        ..(t as usize + ly) * row_stride + l_off + pw * 3];
                     let src_row = ly * pw * 3;
                     for lx in 0..pw {
-                        let s = src_row + lx * 3;
-                        let dr = patch.delta[s];
-                        let dg = patch.delta[s + 1];
-                        let db = patch.delta[s + 2];
+                        let d = lx * 3;
+                        let s = src_row + d;
+                        let dr = delta[s];
+                        let dg = delta[s + 1];
+                        let db = delta[s + 2];
                         if dr != 0.0 || dg != 0.0 || db != 0.0 {
-                            let d = dst_row + lx * 3;
-                            rgb[d] = (rgb[d] + dr * deg).clamp(0.0, 1.0);
-                            rgb[d + 1] = (rgb[d + 1] + dg * deg).clamp(0.0, 1.0);
-                            rgb[d + 2] = (rgb[d + 2] + db * deg).clamp(0.0, 1.0);
+                            dst[d] = (dst[d] + dr * deg).clamp(0.0, 1.0);
+                            dst[d + 1] = (dst[d + 1] + dg * deg).clamp(0.0, 1.0);
+                            dst[d + 2] = (dst[d + 2] + db * deg).clamp(0.0, 1.0);
                         }
                     }
                 }
@@ -1393,6 +1768,67 @@ fn tiled_endpoint(
     );
     let mut pixels = Pixels::new(n * 3)?;
     let mask_idx = if stage == 2 { 1 } else { 0 };
+    // Single-pass fast path for bounded zoomed regions (<= 2048x2048 padded pixels):
+    // runs 1 seamless GPU inference pass instead of 9-16 overlapping 832x832 tiles.
+    let [nl, nt, nr, nb] = need_rect.unwrap_or([0, 0, width, height]);
+    let pad_l = nl.saturating_sub(HALO);
+    let pad_t = nt.saturating_sub(HALO);
+    let pad_r = (nr + HALO).min(width);
+    let pad_b = (nb + HALO).min(height);
+    let pad_area = (pad_r.saturating_sub(pad_l) as u64) * (pad_b.saturating_sub(pad_t) as u64);
+    if nr > nl && nb > nt && pad_area <= (PREVIEW_EDGE as u64) * (PREVIEW_EDGE as u64) {
+        cancel.check()?;
+        let active = block_has_active_mask(
+            &cache.skin_masks[mask_idx],
+            width as usize,
+            height as usize,
+            cache.origin,
+            nl,
+            nt,
+            nr,
+            nb,
+            future_halo,
+            feature_rects,
+        );
+        if !active {
+            let passthrough = stage_input(
+                &cache.base,
+                &mut cache.stages[..stage],
+                &mut cache.skin_masks,
+                &strengths[..stage],
+                [nl, nt, nr, nb],
+            )?;
+            let len = (nr - nl) as usize;
+            let src = passthrough.pixels();
+            for py in nt..nb {
+                let from = (py - nt) as usize * len * 3;
+                pixels.write(
+                    (py as usize * width as usize + nl as usize) * 3,
+                    &src[from..from + len * 3],
+                )?;
+            }
+            return Ok(pixels);
+        }
+        let source = stage_input(
+            &cache.base,
+            &mut cache.stages[..stage],
+            &mut cache.skin_masks,
+            &strengths[..stage],
+            [pad_l, pad_t, pad_r, pad_b],
+        )?;
+        let prepared = model.prepare(&source)?;
+        let endpoint = prepared.endpoint().pixels();
+        let tile_width = (pad_r - pad_l) as usize;
+        let len = (nr - nl) as usize;
+        for py in nt..nb {
+            let from = ((py - pad_t) as usize * tile_width + (nl - pad_l) as usize) * 3;
+            pixels.write(
+                (py as usize * width as usize + nl as usize) * 3,
+                &endpoint[from..from + len * 3],
+            )?;
+        }
+        return Ok(pixels);
+    }
     for y in (0..height).step_by(CORE as usize) {
         let y_end = (y + CORE).min(height);
         if let Some([_, nt, _, nb]) = need_rect {
@@ -1476,12 +1912,14 @@ fn compose_sized<const N: usize>(
     stages: &mut [Option<Stage>; N],
     skin_masks: &mut [Option<Pixels>; 2],
     strengths: [f32; N],
+    wocan_keep: f32,
 ) -> Result<Vec<u8>> {
     anyhow::ensure!(base.len() % 4 == 0, "invalid retouch RGBA frame");
     let mut out = base.to_vec();
     if strengths.iter().all(|&d| d == 0.0) {
         return Ok(out);
     }
+    let wk = wocan_keep.clamp(0.0, 1.0);
     let height = (base.len() / 4) / width.max(1);
     let base_n = N.min(3);
     for y in 0..height {
@@ -1542,6 +1980,23 @@ fn compose_sized<const N: usize>(
                             rgb[d + 2] = (rgb[d + 2] + patch.delta[s + 2] * ratio).clamp(0.0, 1.0);
                         }
                     }
+                } else if let Some(wmask) = patch.wocan_mask.as_deref().filter(|_| wk > 0.0) {
+                    let w_row = ly * pw;
+                    for lx in 0..pw {
+                        let s = src_row + lx * 3;
+                        let dr = patch.delta[s];
+                        let dg = patch.delta[s + 1];
+                        let db = patch.delta[s + 2];
+                        if dr != 0.0 || dg != 0.0 || db != 0.0 {
+                            let eff = deg * (1.0 - wk * wmask[w_row + lx]).clamp(0.0, 1.0);
+                            if eff > 0.0 {
+                                let d = (l as usize + lx) * 3;
+                                rgb[d] = (rgb[d] + dr * eff).clamp(0.0, 1.0);
+                                rgb[d + 1] = (rgb[d + 1] + dg * eff).clamp(0.0, 1.0);
+                                rgb[d + 2] = (rgb[d + 2] + db * eff).clamp(0.0, 1.0);
+                            }
+                        }
+                    }
                 } else {
                     for lx in 0..pw {
                         let s = src_row + lx * 3;
@@ -1573,7 +2028,7 @@ fn compose<const N: usize>(
     skin_masks: &mut [Option<Pixels>; 2],
     strengths: [f32; N],
 ) -> Result<Vec<u8>> {
-    compose_sized(base, (base.len() / 4).max(1), stages, skin_masks, strengths)
+    compose_sized(base, (base.len() / 4).max(1), stages, skin_masks, strengths, 0.0)
 }
 pub(crate) fn full_preview(w: u32, h: u32, options: PreviewOptions) -> bool {
     (options.max_width == 0 && options.max_height == 0)
@@ -1787,7 +2242,7 @@ mod tests {
     }
     #[test]
     fn preview_work_is_bounded_and_independent_of_the_viewport() {
-        assert_eq!(preview_extent(8000, 12000), (853, 1280));
+        assert_eq!(preview_extent(8000, 12000), (1365, 2048));
         assert_eq!(preview_extent(577, 529), (577, 529));
         assert_ne!(View::Preview.slot(), View::Full.slot());
         assert_ne!(View::Preview.slot(), View::Comparison.slot());
@@ -1807,6 +2262,8 @@ mod tests {
         let mut cache = Cache {
             key: "k".into(),
             geom_key: "g".into(),
+            mask_key: "m".into(),
+            non_face_l1_key: "nf".into(),
             origin: [0, 0],
             base: Frame {
                 width: 3,
@@ -1842,7 +2299,7 @@ mod tests {
         });
         let mut strengths = [0.0f32; COUNT];
         strengths[0] = 100.0;
-        let l2 = ensure_composed_l2(&mut cache, strengths)?;
+        let l2 = ensure_composed_l2(&mut cache, strengths, 0.0, &strengths[..3], true)?;
         assert!(cache.composed_l2.is_some());
 
         // Case 1: L3 darkening (-1.5 EV-ish), pixel 1 stays bit-identical to live_l3; pixel 0 scales proportionally

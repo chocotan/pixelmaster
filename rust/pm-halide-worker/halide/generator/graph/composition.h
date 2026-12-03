@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "pixcake_lut_data.h"
 
 #include <array>
 #include <cstdint>
@@ -297,15 +298,17 @@ inline std::array<Halide::Expr,3> lightcraft_point_lch(Halide::Expr l,Halide::Ex
 
 template <typename ParameterReader>
 inline std::array<Halide::Expr,3> lightcraft_finish_lch(Halide::Expr l,Halide::Expr chroma,Halide::Expr hue,
-    const ParameterReader &parameter){
+    const ParameterReader &parameter, bool apply_vib_sat = true){
   using namespace Halide;
-  Expr vibrance = clamp(parameter(kVibrance)/100.0f, -1.0f, 1.0f);
-  Expr low = 1.0f - clamp(chroma/0.22f, 0.0f, 1.0f);
-  Expr skin_distance = lightcraft_wrap(hue - 0.7826611996f)/0.35f;
-  Expr skin = select(vibrance > 0.0f,
-                     1.0f - 0.6f*exp(-skin_distance*skin_distance), 1.0f);
-  chroma *= max(1.0f + vibrance*low*low*skin*1.2f, 0.0f);
-  chroma *= max(1.0f + clamp(parameter(kSaturation)/100.0f, -1.0f, 1.0f), 0.0f);
+  if (apply_vib_sat) {
+    Expr vibrance = clamp(parameter(kVibrance)/100.0f, -1.0f, 1.0f);
+    Expr low = 1.0f - clamp(chroma/0.22f, 0.0f, 1.0f);
+    Expr skin_distance = lightcraft_wrap(hue - 0.7826611996f)/0.35f;
+    Expr skin = select(vibrance > 0.0f,
+                       1.0f - 0.6f*exp(-skin_distance*skin_distance), 1.0f);
+    chroma *= max(1.0f + vibrance*low*low*skin*1.2f, 0.0f);
+    chroma *= max(1.0f + clamp(parameter(kSaturation)/100.0f, -1.0f, 1.0f), 0.0f);
+  }
   // Retain PixelMaster's RAW default look as a chroma multiplier.
   chroma *= select(parameter(kSourceRawDefaults) > 0.5f, 0.88f, 1.0f);
   Expr bw=parameter(kBwEnabled)>0.5f;
@@ -382,18 +385,37 @@ inline Halide::Expr lightcraft_vignette(Halide::Expr r,Halide::Expr g,Halide::Ex
     Expr lut_neg=1.0f-(1.0f-srgb_to_linear(max(1.0f-raw,0.0f)))*(1.0f-srgb_to_linear(max(amount+1.0f,0.0f)));
     Expr lut=select(amount>=0.0f,lut_pos,lut_neg);
 
-    Expr max_rgb=max(clamp(r,0.0f,1.0f),max(clamp(g,0.0f,1.0f),clamp(b,0.0f,1.0f)));
-    Expr t_hl=clamp((max_rgb-0.18f)/0.82f,0.0f,1.0f);
-    Expr eff_hl=select(style<0.5f,max(hl,0.35f),hl);
-    Expr neg_gain=lut+eff_hl*t_hl*(1.0f-lut);
+    // Exact PixCake PostCropVignetting.frag (lines 987-1002):
+    // linear sRGB -> ProPhoto -> per-channel acr3_inv -> vignette -> acr3_fwd -> linear sRGB.
+    Expr cr = clamp(r, 0.0f, 1.0f);
+    Expr cg = clamp(g, 0.0f, 1.0f);
+    Expr cb = clamp(b, 0.0f, 1.0f);
+    Expr pp_r = clamp(cr * 0.529360f + cg * 0.330103f + cb * 0.140661f, 0.0f, 1.0f);
+    Expr pp_g = clamp(cr * 0.098388f + cg * 0.873463f + cb * 0.028098f, 0.0f, 1.0f);
+    Expr pp_b = clamp(cr * 0.016851f + cg * 0.117711f + cb * 0.865681f, 0.0f, 1.0f);
+    Expr sc_r = pixelmaster::graph::pixcake_lut::inv_contrast(pp_r);
+    Expr sc_g = pixelmaster::graph::pixcake_lut::inv_contrast(pp_g);
+    Expr sc_b = pixelmaster::graph::pixcake_lut::inv_contrast(pp_b);
+    Expr max_sc = max(sc_r, max(sc_g, sc_b));
+    Expr t_hl = clamp((max_sc - 0.18f) / 0.82f, 0.0f, 1.0f);
+    Expr neg_gain = lut + hl * t_hl * (1.0f - lut);
+    Expr out_sc_r = clamp(select(amount < 0.0f, sc_r * neg_gain, 1.0f - (1.0f - sc_r) * lut), 0.0f, 1.0f);
+    Expr out_sc_g = clamp(select(amount < 0.0f, sc_g * neg_gain, 1.0f - (1.0f - sc_g) * lut), 0.0f, 1.0f);
+    Expr out_sc_b = clamp(select(amount < 0.0f, sc_b * neg_gain, 1.0f - (1.0f - sc_b) * lut), 0.0f, 1.0f);
+    Expr out_pp_r = pixelmaster::graph::pixcake_lut::contrast(out_sc_r);
+    Expr out_pp_g = pixelmaster::graph::pixcake_lut::contrast(out_sc_g);
+    Expr out_pp_b = pixelmaster::graph::pixcake_lut::contrast(out_sc_b);
+    Expr lin_r = max(out_pp_r * 2.034030f - out_pp_g * 0.727352f - out_pp_b * 0.306893f, 0.0f);
+    Expr lin_g = max(-out_pp_r * 0.228844f + out_pp_g * 1.231730f - out_pp_b * 0.002795f, 0.0f);
+    Expr lin_b = max(-out_pp_r * 0.008475f - out_pp_g * 0.153327f + out_pp_b * 1.161514f, 0.0f);
+    Expr priority_lin = select(c == 0, lin_r, c == 1, lin_g, lin_b);
 
-    Expr value=select(c==0,r,c==1,g,b);
-    Expr srgb_val=pixelmaster::graph::linear_to_srgb(max(value,0.0f));
-    Expr paint_srgb=select(amount<0.0f,srgb_val*lut,srgb_val+(1.0f-srgb_val)*(1.0f-lut));
-    Expr paint_lin=srgb_to_linear(clamp(paint_srgb,0.0f,1.0f));
-    Expr priority_lin=select(amount<0.0f,value*neg_gain,1.0f-(1.0f-value)*lut);
-    Expr out_val=select(style>1.5f,paint_lin,priority_lin);
-    return select(abs(amount)>1e-4f,out_val,value);
+    Expr value = select(c == 0, r, c == 1, g, b);
+    Expr srgb_val = pixelmaster::graph::linear_to_srgb(max(value, 0.0f));
+    Expr paint_srgb = select(amount < 0.0f, srgb_val * lut, srgb_val + (1.0f - srgb_val) * (1.0f - lut));
+    Expr paint_lin = srgb_to_linear(clamp(paint_srgb, 0.0f, 1.0f));
+    Expr out_val = select(style > 1.5f, paint_lin, priority_lin);
+    return select(abs(amount) > 1e-4f, out_val, value);
 }
 
 inline Halide::Expr lightcraft_grain_noise(Halide::Expr x,Halide::Expr y,Halide::Expr seed){
@@ -423,21 +445,102 @@ inline Halide::Expr lightcraft_grain_offset(Halide::Expr x,Halide::Expr y,Halide
 // ArtCraft Team and the LightCraft contributors. Shared by product AOT and
 // contract tests so endpoint/monotonic checks exercise the production graph.
 template<typename ParameterReader>
-inline Halide::Func parametric_curve(const ParameterReader &p) {
+// PixCake ParamCurve linear-light Schlick-biased dual-Hermite parametric spline.
+inline Halide::Func parametric_curve(
+    const ParameterReader &p,
+    std::vector<Halide::Func> *intermediates = nullptr) {
     using namespace Halide;
-    Var i{"parametric_index"};
-    Expr x=cast<float>(i)/1023.0f,delta=0.0f;
-    for (int region=0;region<4;++region) {
-        Expr a=region==0 ? Expr(0.0f) : p(1723+region);
-        Expr b=region==3 ? Expr(1.0f) : p(1724+region);
-        Expr t=clamp((x-(a+b)*0.5f)/max((b-a)*0.75f+0.05f,0.001f),-1.0f,1.0f);
-        delta+=p(1720+region)*0.0022f*(0.5f+0.5f*cos(t*3.141592653589793f));
+    Var i{"parametric_index"}, k{"parametric_scalar_idx"};
+    struct SlopePair { Expr first; Expr second; };
+    auto quad = [](Expr t) { return 0.5f * t * t + 1.5f * t + 1.0f; };
+    auto dark_slopes = [&](Expr v) {
+        Expr vc = clamp(v, -100.0f, 100.0f);
+        Expr a = select(vc >= 0.0f, quad(vc / 100.0f),
+                        vc >= -50.0f, quad(vc * 1.8f / 100.0f),
+                        quad(((vc + 50.0f) * 0.2f - 90.0f) / 100.0f));
+        Expr b = select(vc < -50.0f, quad((2.0f * vc + 100.0f) / 100.0f), 1.0f);
+        return SlopePair{a, b};
+    };
+    auto light_slopes = [&](Expr v) {
+        Expr vc = clamp(v, -100.0f, 100.0f);
+        Expr a = select(vc <= 0.0f, quad(-vc / 100.0f),
+                        vc <= 50.0f, quad(-vc * 1.8f / 100.0f),
+                        quad(((50.0f - vc) * 0.2f - 90.0f) / 100.0f));
+        Expr b = select(vc > 50.0f, quad((100.0f - 2.0f * vc) / 100.0f), 1.0f);
+        return SlopePair{a, b};
+    };
+    auto hermite = [&](Expr tb, Expr m0b, Expr m1b) {
+        return tb * (tb * tb + (1.0f - tb) * (m0b + (3.0f - m0b - m1b) * tb));
+    };
+
+    // Materialize scalar spline parameters in a tiny root Func so bounds
+    // inference never expands parameter sanitization through the 1024-entry LUT.
+    Func cfg{"parametric_cfg"};
+    Expr sh = p(1720), dk = p(1721), lt = p(1722), hi = p(1723);
+    Expr active_flag = select(sh != 0.0f || dk != 0.0f || lt != 0.0f || hi != 0.0f, 1.0f, 0.0f);
+    Expr s0 = max(srgb_to_linear(clamp(p(1724), 0.01f, 0.96f)), 1e-4f);
+    Expr s1 = clamp(srgb_to_linear(clamp(p(1725), 0.02f, 0.98f)), s0 + 1e-4f, 1.0f - 2e-4f);
+    Expr s2 = clamp(srgb_to_linear(clamp(p(1726), 0.03f, 0.99f)), s1 + 1e-4f, 1.0f - 1e-4f);
+    Expr r0 = clamp(s0 / s1, 1e-4f, 1.0f - 1e-4f);
+    Expr r2 = clamp((s2 - s1) / (1.0f - s1), 1e-4f, 1.0f - 1e-4f);
+    SlopePair ms = dark_slopes(sh);
+    SlopePair md = dark_slopes(dk);
+    SlopePair ml = light_slopes(lt);
+    SlopePair mh = light_slopes(hi);
+    Expr table[13] = {
+        active_flag,
+        s1,
+        (1.0f - r0) / r0,
+        (1.0f - s1) / s1,
+        (1.0f - r2) / r2,
+        ms.first, ms.second,
+        md.first, md.second,
+        ml.first, ml.second,
+        mh.first, mh.second,
+    };
+    Expr cfg_expr = table[12];
+    for (int idx = 11; idx >= 0; --idx) {
+        cfg_expr = select(k == idx, table[idx], cfg_expr);
     }
-    Func raw{"parametric_raw"},monotone{"parametric_monotone"};
-    raw(i)=clamp(x+delta*4.0f*x*(1.0f-x),0.0f,1.0f);
-    monotone(i)=raw(i);
-    RDom scan(1,1023,"parametric_scan");
-    monotone(scan)=max(monotone(scan-1),raw(scan));
+    cfg(k) = cfg_expr;
+
+    Expr x_srgb = cast<float>(i) / 1023.0f;
+    Expr x = srgb_to_linear(x_srgb);
+    Expr cs1 = cfg(1), ck0 = cfg(2), ck1 = cfg(3), ck2 = cfg(4);
+    Expr u_lo = clamp(x / cs1, 0.0f, 1.0f);
+    Expr ub_lo = (ck0 * u_lo) / max(ck0 * u_lo + (1.0f - u_lo), 1e-6f);
+    Expr u_hi = clamp((x - cs1) / (1.0f - cs1), 0.0f, 1.0f);
+    Expr ub_hi = (ck2 * u_hi) / max(ck2 * u_hi + (1.0f - u_hi), 1e-6f);
+
+    Func stage1{"parametric_stage1"};
+    Expr y_lo1 = hermite(ub_lo, cfg(5), 1.0f);
+    Expr y_hi1 = hermite(ub_hi, 1.0f, cfg(11));
+    stage1(i) = Tuple(y_lo1, y_hi1);
+
+    Func stage2{"parametric_stage2"};
+    Expr y_lo = hermite(stage1(i)[0], cfg(6), 1.0f);
+    Expr y_hi = hermite(stage1(i)[1], 1.0f, cfg(12));
+    Expr lower = (y_lo / max(ck0 * (1.0f - y_lo) + y_lo, 1e-6f)) * cs1;
+    Expr upper = cs1 + (y_hi / max(ck2 * (1.0f - y_hi) + y_hi, 1e-6f)) * (1.0f - cs1);
+    Expr y = clamp(select(x < cs1, lower, upper), 0.0f, 1.0f);
+    Expr yb = (ck1 * y) / max(ck1 * y + (1.0f - y), 1e-6f);
+    Expr z1 = hermite(yb, cfg(7), cfg(9));
+    stage2(i) = z1;
+    if (intermediates != nullptr) {
+        intermediates->push_back(cfg);
+        intermediates->push_back(stage1);
+        intermediates->push_back(stage2);
+    }
+
+    Expr z = hermite(stage2(i), cfg(8), cfg(10));
+    Expr zu = clamp(z / max(ck1 * (1.0f - z) + z, 1e-6f), 0.0f, 1.0f);
+    Expr srgb_out = select(i <= 0, 0.0f, i >= 1023, 1.0f,
+                           clamp(pixelmaster::graph::linear_to_srgb(zu), 0.0f, 1.0f));
+
+    Func monotone{"parametric_monotone"};
+    monotone(i) = select(cfg(0) > 0.5f, srgb_out, x_srgb);
+    RDom scan(1, 1023, "parametric_scan");
+    monotone(scan) = max(monotone(scan - 1), monotone(scan));
     return monotone;
 }
 

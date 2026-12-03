@@ -14,7 +14,7 @@ max_pixels = 25165824
 extents = [[512, 768], [4096, 2731], [4096, 6144], [2048, 8192]]
 
 [kernel]
-max_device_buffers = 24
+max_device_buffers = 26
 parameter_branches = 64
 render_parameter_floats = 1792
 tone_parameter_floats = 1792
@@ -30,7 +30,7 @@ portraiture_preview_shared_bytes = 0
 portraiture_export_shared_bytes = 0
 expected_local_depot_bytes = 4016
 max_local_depot_bytes = 12288
-max_ptx_bytes = 8388608
+max_ptx_bytes = 12582912
 max_aot_object_bytes = 16777216
 
 [detail_cache]

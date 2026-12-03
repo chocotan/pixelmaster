@@ -48,6 +48,11 @@ import { createDefaultTuringUiState, type TuringUiState } from './state/turingUi
 import { createRenderScheduler } from './state/renderScheduler';
 import { comparisonFrameKey, createComparisonFrameCache } from './state/comparisonFrame';
 import {
+  classifyLiveDelta,
+  shouldUseLiveGpuColorShader,
+} from './state/liveGpuPreview';
+import type { LiveGpuPreview } from './components/CanvasViewport';
+import {
   readActivePointColors,
   writeActivePointColors,
 } from './components/PointColorPanel';
@@ -419,6 +424,19 @@ export const App: React.FC = () => {
     height: number;
     rgba: Uint8Array;
   } | null>(null);
+  const [liveGpuPreview, setLiveGpuPreview] = useState<LiveGpuPreview | null>(null);
+  const settledFrameParamsRef = useRef<AdjustParams | null>(null);
+  const settledFrameCurvesRef = useRef<CurveBank | null>(null);
+  const settledFrameLocalCurvesRef = useRef<Record<string, CurveBank> | null>(null);
+  const warpGridBusyRef = useRef(false);
+  const pendingWarpReqRef = useRef<{ epoch: number; baseJson: string; liveJson: string } | null>(null);
+  const retouchBlendCacheRef = useRef<{
+    key: string;
+    frame0: RenderFrame;
+    frame100: RenderFrame;
+  } | null>(null);
+  const retouchBlendWarmingKeyRef = useRef<string | null>(null);
+  const retouchBlendLatestValRef = useRef(0);
   const [liquifyStatus, setLiquifyStatus] = useState({
     active: false,
     hasFreeze: false,
@@ -467,6 +485,8 @@ export const App: React.FC = () => {
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const panRef = useRef(pan);
   panRef.current = pan;
+  const backendRef = useRef(backend);
+  backendRef.current = backend;
   const activeMetaRef = useRef(activeMeta);
   activeMetaRef.current = activeMeta;
   const afterFrameRef = useRef(afterFrame);
@@ -584,6 +604,7 @@ export const App: React.FC = () => {
   const regionRecipeSeq = useRef(0);
   const regionTilesSeqRef = useRef(0);
   const regionTileCacheRef = useRef<Map<string, RegionFrame>>(new Map());
+  const regionTileSeqsRef = useRef<Map<string, number>>(new Map());
   const regionCoordKeyRef = useRef<string | null>(null);
   const lastRenderedRegionSigRef = useRef<string | null>(null);
   const lastExactRetouchSigRef = useRef<string | null>(null);
@@ -606,23 +627,28 @@ export const App: React.FC = () => {
   const clearRegionTiles = useCallback(() => {
     regionTilesSeqRef.current = 0;
     regionTileCacheRef.current.clear();
+    regionTileSeqsRef.current.clear();
+    regionTileSeqsRef.current.clear();
     lastRenderedRegionSigRef.current = null;
     setRegionTiles([]);
   }, []);
   const upsertRegionTiles = useCallback((incoming: RegionFrame[], seq: number, replaceExisting: boolean) => {
-    if (replaceExisting || regionTilesSeqRef.current !== seq) {
+    if (replaceExisting) {
       regionTileCacheRef.current.clear();
-      regionTilesSeqRef.current = seq;
+      regionTileSeqsRef.current.clear();
     }
+    regionTilesSeqRef.current = seq;
     for (const tile of incoming) {
       const k = `${tile.originX},${tile.originY},${tile.width},${tile.height}`;
       regionTileCacheRef.current.delete(k);
       regionTileCacheRef.current.set(k, tile);
+      regionTileSeqsRef.current.set(k, seq);
     }
     while (regionTileCacheRef.current.size > 64) {
       const oldest = regionTileCacheRef.current.keys().next().value;
       if (oldest === undefined) break;
       regionTileCacheRef.current.delete(oldest);
+      regionTileSeqsRef.current.delete(oldest);
     }
     setRegionTiles(Array.from(regionTileCacheRef.current.values()));
   }, []);
@@ -632,6 +658,7 @@ export const App: React.FC = () => {
     regionRecipeSeq.current += 1;
     regionTilesSeqRef.current = 0;
     regionTileCacheRef.current.clear();
+    regionTileSeqsRef.current.clear();
     regionCoordKeyRef.current = null;
     lastRenderedRegionSigRef.current = null;
     lastExactRetouchSigRef.current = null;
@@ -661,6 +688,14 @@ export const App: React.FC = () => {
     setRegionLoading(false);
     setPhotoLoading(false);
     setOverlayFrame(null);
+    setLiveGpuPreview(null);
+    settledFrameParamsRef.current = null;
+    settledFrameCurvesRef.current = null;
+    settledFrameLocalCurvesRef.current = null;
+    warpGridBusyRef.current = false;
+    pendingWarpReqRef.current = null;
+    retouchBlendCacheRef.current = null;
+    retouchBlendWarmingKeyRef.current = null;
     setOriginalHist(null);
     if (dcpAmountTimer.current !== null) {
       window.clearTimeout(dcpAmountTimer.current);
@@ -694,18 +729,24 @@ export const App: React.FC = () => {
   const viewportSizeRef = useRef(viewportSize);
   viewportSizeRef.current = viewportSize;
 
-  const getSettledMaxEdge = useCallback((nextParams?: AdjustParams | null, zoomed = false) => {
+  const getSettledMaxEdge = useCallback((nextParams?: AdjustParams | null, _zoomed = false) => {
     if (nextParams && hasAiRetouchParams(nextParams)) {
-      return 1280;
+      return 2048;
     }
-    return zoomed ? 1536 : 2560;
+    return 2560;
   }, []);
 
-  const getDraftMaxEdge = useCallback(() => {
-    if (lastDraftMsRef.current > 60) {
-      return 1024;
+  const getDraftMaxEdge = useCallback((nextParams?: AdjustParams | null) => {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const vpEdge = Math.max(viewportSizeRef.current.width, viewportSizeRef.current.height) * dpr;
+    const clampedEdge = Math.min(1536, Math.max(1024, Math.ceil(vpEdge / 64) * 64));
+    if (nextParams && hasAiRetouchParams(nextParams)) {
+      return Math.min(1280, clampedEdge);
     }
-    return 1280;
+    if (lastDraftMsRef.current > 45) {
+      return Math.min(1024, clampedEdge);
+    }
+    return clampedEdge;
   }, []);
 
   const refreshDcpProfiles = useCallback(async (meta?: LoadedPhotoInfo | null) => {
@@ -756,7 +797,7 @@ export const App: React.FC = () => {
       if (nativeReadyEpoch.current !== epoch) return;
       const revision = ++effectRevision.current;
       afterDirty.current = true;
-      const beforeEdge = 2048;
+      const beforeEdge = 2560;
       const beforeKey = comparisonFrameKey(epoch, nextParams, beforeEdge, dcpProfilePathRef.current);
       wantedBeforeKey.current = beforeKey;
       setBeforeFrame(comparisonFrames.peek(beforeKey) ?? null);
@@ -767,6 +808,179 @@ export const App: React.FC = () => {
       const needsBefore = compareModeRef.current !== 'none';
       renderQueue.cancelSettled();
       regionSeq.current += 1;
+      if (settled) {
+        pendingWarpReqRef.current = null;
+        retouchBlendWarmingKeyRef.current = null;
+      }
+
+      // WebGL2 GPU Real-Time Interactive Preview Layer (0-IPC / <1ms 120 FPS drag):
+      // For basic color/tone sliders, face/body warp sliders, and single AI retouch sliders,
+      // render live on GPU in CanvasViewport without 11 MB RGBA IPC round-trips, then settle
+      // to exact Halide + ONNX on mouse release or pause.
+      if (
+        !settled &&
+        afterFrameRef.current &&
+        settledFrameParamsRef.current &&
+        compareModeRef.current !== 'before' &&
+        nextCurves === settledFrameCurvesRef.current &&
+        nextLocalCurves === settledFrameLocalCurvesRef.current
+      ) {
+        const liveDelta = classifyLiveDelta(settledFrameParamsRef.current, nextParams);
+        if (liveDelta.kind === 'none') {
+          setLiveGpuPreview(null);
+          return;
+        }
+        if (liveDelta.kind === 'color') {
+          if (
+            shouldUseLiveGpuColorShader(
+              backendRef.current?.backend,
+              activeMetaRef.current?.isRaw,
+            )
+          ) {
+            setLiveGpuPreview({ colorDelta: liveDelta.delta });
+            renderQueue.settle(epoch, () => {
+              scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
+            });
+            return;
+          }
+          setLiveGpuPreview((prev) => (prev ? null : prev));
+        }
+        if (liveDelta.kind === 'warp') {
+          const baseJson = JSON.stringify(settledFrameParamsRef.current);
+          const liveJson = JSON.stringify(nextParams);
+          pendingWarpReqRef.current = { epoch, baseJson, liveJson };
+          if (!warpGridBusyRef.current) {
+            warpGridBusyRef.current = true;
+            const flushWarp = async () => {
+              try {
+                while (pendingWarpReqRef.current) {
+                  const req = pendingWarpReqRef.current;
+                  pendingWarpReqRef.current = null;
+                  if (req.epoch !== photoEpoch.current || nativeReadyEpoch.current !== req.epoch) {
+                    continue;
+                  }
+                  const grid = await window.pixelmaster.computeWarpGrid({
+                    baseParamsJson: req.baseJson,
+                    liveParamsJson: req.liveJson,
+                    gridW: 96,
+                    gridH: 96,
+                  });
+                  if (
+                    !grid ||
+                    req.epoch !== photoEpoch.current ||
+                    nativeReadyEpoch.current !== req.epoch ||
+                    settledFrameParamsRef.current === null
+                  ) {
+                    continue;
+                  }
+                  // Skip stale warp grid if user already settled the same params
+                  if (paramsRef.current === settledFrameParamsRef.current) {
+                    continue;
+                  }
+                  const aligned =
+                    grid.data.byteOffset % 4 === 0
+                      ? new Float32Array(grid.data.buffer, grid.data.byteOffset, grid.data.byteLength / 4)
+                      : new Float32Array(
+                          grid.data.buffer.slice(
+                            grid.data.byteOffset,
+                            grid.data.byteOffset + grid.data.byteLength,
+                          ),
+                        );
+                  setLiveGpuPreview({
+                    warpGrid: { width: grid.width, height: grid.height, data: aligned },
+                  });
+                }
+              } catch {
+                // Fall through cleanly to settled render on release
+              } finally {
+                warpGridBusyRef.current = false;
+              }
+            };
+            void flushWarp();
+          }
+          renderQueue.settle(epoch, () => {
+            scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
+          });
+          return;
+        }
+        if (liveDelta.kind === 'retouchSingle' && regionTilesRef.current.length === 0) {
+          const field = liveDelta.field;
+          const settledBase = settledFrameParamsRef.current;
+          const baseZero = { ...settledBase, [field]: 0 };
+          const blendKey = `${epoch}:${String(field)}:${JSON.stringify(baseZero)}`;
+          retouchBlendLatestValRef.current = liveDelta.value;
+          const cached = retouchBlendCacheRef.current;
+          if (cached && cached.key === blendKey) {
+            setLiveGpuPreview({
+              blend: {
+                frame0: cached.frame0,
+                frame100: cached.frame100,
+                t: liveDelta.value / 100,
+              },
+            });
+            renderQueue.settle(epoch, () => {
+              scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
+            });
+            return;
+          }
+          if (retouchBlendWarmingKeyRef.current !== blendKey) {
+            retouchBlendWarmingKeyRef.current = blendKey;
+            const cJsonWarm = JSON.stringify(nextCurves);
+            const lcJsonWarm =
+              Object.keys(nextLocalCurves).length > 0 ? JSON.stringify(nextLocalCurves) : null;
+            const edgeWarm = getDraftMaxEdge(nextParams);
+            const p0Json = JSON.stringify(baseZero);
+            const p100Json = JSON.stringify({ ...settledBase, [field]: 100 });
+            void (async () => {
+              try {
+                const f0 = await window.pixelmaster.renderPreview({
+                  paramsJson: p0Json,
+                  curvesJson: cJsonWarm,
+                  localCurvesJson: lcJsonWarm,
+                  maxWidth: edgeWarm,
+                  maxHeight: edgeWarm,
+                  neutralCompare: false,
+                  interactive: true,
+                });
+                if (epoch !== photoEpoch.current || retouchBlendWarmingKeyRef.current !== blendKey) {
+                  return;
+                }
+                const f100 = await window.pixelmaster.renderPreview({
+                  paramsJson: p100Json,
+                  curvesJson: cJsonWarm,
+                  localCurvesJson: lcJsonWarm,
+                  maxWidth: edgeWarm,
+                  maxHeight: edgeWarm,
+                  neutralCompare: false,
+                  interactive: true,
+                });
+                if (epoch !== photoEpoch.current || retouchBlendWarmingKeyRef.current !== blendKey) {
+                  return;
+                }
+                retouchBlendCacheRef.current = { key: blendKey, frame0: f0, frame100: f100 };
+                setLiveGpuPreview({
+                  blend: {
+                    frame0: f0,
+                    frame100: f100,
+                    t: retouchBlendLatestValRef.current / 100,
+                  },
+                });
+              } catch {
+                // Settled render on release will still update exact frame
+              } finally {
+                if (retouchBlendWarmingKeyRef.current === blendKey) {
+                  retouchBlendWarmingKeyRef.current = null;
+                }
+              }
+            })();
+          }
+          renderQueue.settle(epoch, () => {
+            scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
+          });
+          return;
+        }
+      }
+
       const pJson = JSON.stringify(nextParams);
       const cJson = JSON.stringify(nextCurves);
       const lcJson =
@@ -828,15 +1042,16 @@ export const App: React.FC = () => {
           if (!settled) {
             const canDragTiles =
               Boolean(zoomedRegion) &&
-              (!hasAiRetouchParams(nextParams) || colorOnlyDelta || lastRegionMsRef.current <= 300);
+              (!hasAiRetouchParams(nextParams) || colorOnlyDelta || lastRegionMsRef.current <= 600);
             if (zoomedRegion && canDragTiles) {
               const dragCells =
-                !hasAiRetouchParams(nextParams) || colorOnlyDelta
+                !hasAiRetouchParams(nextParams) || colorOnlyDelta || lastRegionMsRef.current <= 120
                   ? zoomedRegion.visibleCells.slice(0, 4)
                   : [zoomedRegion.visibleCells[0] ?? zoomedRegion.dragTile];
-              const dragBatch: RegionFrame[] = [];
               const tRegStart = performance.now();
-              for (const cell of dragCells) {
+              let renderedCount = 0;
+              for (let idx = 0; idx < dragCells.length; idx++) {
+                const cell = dragCells[idx];
                 const tile = await window.pixelmaster.renderRegion({
                   paramsJson: pJson,
                   curvesJson: cJson,
@@ -855,22 +1070,20 @@ export const App: React.FC = () => {
                 ) {
                   return;
                 }
-                dragBatch.push(tile);
+                renderedCount += 1;
+                upsertRegionTiles([tile], recipeSeq, false);
               }
-              lastRegionMsRef.current = (performance.now() - tRegStart) / Math.max(1, dragBatch.length);
+              lastRegionMsRef.current = (performance.now() - tRegStart) / Math.max(1, renderedCount);
               lastRenderedRegionSigRef.current = recipeSig;
               failedRegionKeyRef.current = null;
-              upsertRegionTiles(
-                dragBatch,
-                recipeSeq,
-                dragBatch.length >= zoomedRegion.visibleCells.length,
-              );
               return;
             }
-            if (regionTilesRef.current.length > 0 && hasAiRetouchParams(nextParams) && !colorOnlyDelta) {
-              clearRegionTiles();
+            if (zoomedRegion && regionTilesRef.current.length > 0) {
+              // Keep existing high-res tiles visible while dragging until settled tiles arrive
+              // instead of clearing them and flashing low-res full-frame preview.
+              return;
             }
-            const edge = getDraftMaxEdge();
+            const edge = getDraftMaxEdge(nextParams);
             const draft = await window.pixelmaster.renderPreview({
               paramsJson: pJson,
               curvesJson: cJson,
@@ -882,7 +1095,11 @@ export const App: React.FC = () => {
             });
             if (epoch !== photoEpoch.current) return;
             lastDraftMsRef.current = draft.gpuMs;
+            settledFrameParamsRef.current = nextParams;
+            settledFrameCurvesRef.current = nextCurves;
+            settledFrameLocalCurvesRef.current = nextLocalCurves;
             setAfterFrame(draft);
+            setLiveGpuPreview(null);
             setPhotoLoading(false);
             if (revision === effectRevision.current) afterDirty.current = false;
             return;
@@ -890,9 +1107,10 @@ export const App: React.FC = () => {
 
           if (zoomedRegion && !skipRegionBump) {
             const targetCells = zoomedRegion.visibleCells.slice(0, 12);
-            const renderedBatch: RegionFrame[] = [];
             const tRegStart = performance.now();
-            for (const cell of targetCells) {
+            let renderedCount = 0;
+            for (let idx = 0; idx < targetCells.length; idx++) {
+              const cell = targetCells[idx];
               const tile = await window.pixelmaster.renderRegion({
                 paramsJson: pJson,
                 curvesJson: cJson,
@@ -911,12 +1129,12 @@ export const App: React.FC = () => {
               ) {
                 return;
               }
-              renderedBatch.push(tile);
+              renderedCount += 1;
+              upsertRegionTiles([tile], recipeSeq, false);
             }
-            lastRegionMsRef.current = (performance.now() - tRegStart) / Math.max(1, renderedBatch.length);
+            lastRegionMsRef.current = (performance.now() - tRegStart) / Math.max(1, renderedCount);
             lastRenderedRegionSigRef.current = recipeSig;
             failedRegionKeyRef.current = null;
-            upsertRegionTiles(renderedBatch, recipeSeq, true);
             if (!useInteractive && hasAiRetouchParams(nextParams)) {
               lastExactRetouchSigRef.current = curRetouchSig;
             }
@@ -936,7 +1154,15 @@ export const App: React.FC = () => {
           if (!useInteractive && hasAiRetouchParams(nextParams)) {
             lastExactRetouchSigRef.current = curRetouchSig;
           }
+          settledFrameParamsRef.current = nextParams;
+          settledFrameCurvesRef.current = nextCurves;
+          settledFrameLocalCurvesRef.current = nextLocalCurves;
+          pendingWarpReqRef.current = null;
+          retouchBlendWarmingKeyRef.current = null;
           setAfterFrame(after);
+          if (paramsRef.current === nextParams) {
+            setLiveGpuPreview(null);
+          }
           setPhotoLoading(false);
           if (revision === effectRevision.current) afterDirty.current = false;
           if (!comparisonFrames.peek(beforeKey)) {
@@ -962,7 +1188,7 @@ export const App: React.FC = () => {
     }
     if (mode !== 'none') {
       const epoch = photoEpoch.current;
-      const edge = 2048;
+      const edge = 2560;
       const key = comparisonFrameKey(epoch, params, edge, dcpProfilePathRef.current);
       wantedBeforeKey.current = key;
       const cached = comparisonFrames.peek(key);
@@ -1021,9 +1247,8 @@ export const App: React.FC = () => {
           setDcpProfilePath(null);
           if (isRawPhotoPath(startupPhoto)) {
             void window.pixelmaster
-              .readThumbnail(startupPhoto, 640)
+              .readThumbnail(startupPhoto, 1600)
               .then((url) => {
-                setThumbnails((prev) => ({ ...prev, [startupPhoto]: url }));
                 if (epoch === photoEpoch.current) setLoadingThumbUrl(url);
               })
               .catch(() => {});
@@ -1064,17 +1289,13 @@ export const App: React.FC = () => {
       setActiveMeta(null);
       setAfterFrame(null);
       setPhotoLoading(true);
-      const cachedThumb = thumbnailsRef.current[target.path] ?? null;
-      setLoadingThumbUrl(cachedThumb);
-      if (!cachedThumb && isRawPhotoPath(target.path)) {
-        void window.pixelmaster
-          .readThumbnail(target.path, 640)
-          .then((url) => {
-            setThumbnails((prev) => (prev[target.path] ? prev : { ...prev, [target.path]: url }));
-            if (epoch === photoEpoch.current) setLoadingThumbUrl(url);
-          })
-          .catch(() => {});
-      }
+      setLoadingThumbUrl(null);
+      void window.pixelmaster
+        .readThumbnail(target.path, 1600)
+        .then((url) => {
+          if (epoch === photoEpoch.current) setLoadingThumbUrl(url);
+        })
+        .catch(() => {});
       setAiSummary(null);
       setFaceThumbnails({});
       hoverPreviewSeqRef.current += 1;
@@ -1150,7 +1371,7 @@ export const App: React.FC = () => {
         if (epoch !== photoEpoch.current) return;
         nativeReadyEpoch.current = epoch;
         if (compareMode !== 'none') {
-          const edge = 2048;
+          const edge = 2560;
           const key = comparisonFrameKey(epoch, target.params, edge, dcpProfilePathRef.current);
           wantedBeforeKey.current = key;
           void prepareBeforeFrame(target.params, epoch, edge).catch(err => {
@@ -1318,7 +1539,11 @@ export const App: React.FC = () => {
     const geom = computeRegionViewport(photoExtent, refFrame, params, viewportSize, zoom, pan, dpr);
     if (!geom) return null;
 
-    const currentTiles = regionTilesSeqRef.current === regionRecipeSeq.current ? regionTiles : [];
+    const currentTiles = regionTiles.filter(
+      (t) =>
+        regionTileSeqsRef.current.get(`${t.originX},${t.originY},${t.width},${t.height}`) ===
+        regionRecipeSeq.current,
+    );
     const missingCells = geom.visibleCells.filter(
       (cell) => !tilesCoverCell(currentTiles, cell, geom.estFullW, geom.estFullH),
     );
@@ -1383,8 +1608,11 @@ export const App: React.FC = () => {
           if (!geom) break;
 
           const recipeSeq = regionRecipeSeq.current;
-          const currentTiles =
-            regionTilesSeqRef.current === recipeSeq ? regionTilesRef.current : [];
+          const currentTiles = regionTilesRef.current.filter(
+            (t) =>
+              regionTileSeqsRef.current.get(`${t.originX},${t.originY},${t.width},${t.height}`) ===
+              recipeSeq,
+          );
           const missingCells = geom.visibleCells.filter(
             (cell) => !tilesCoverCell(currentTiles, cell, geom.estFullW, geom.estFullH),
           );
@@ -3059,6 +3287,7 @@ export const App: React.FC = () => {
             regionTiles={regionViewportInfo ? regionTiles : []}
             beforeRegionFrame={regionViewportInfo ? beforeRegionFrame : null}
             overlayFrame={overlayFrame}
+            liveGpuPreview={liveGpuPreview}
             compareMode={compareMode}
             activeTab={tab}
             canvasTool={canvasTool}
@@ -3199,7 +3428,7 @@ export const App: React.FC = () => {
                         true,
                       );
                     } else {
-                      const edge = getDraftMaxEdge();
+                      const edge = getDraftMaxEdge(params);
                       const draft = await window.pixelmaster.renderPreview({
                         paramsJson: JSON.stringify(params),
                         curvesJson: JSON.stringify(curves),

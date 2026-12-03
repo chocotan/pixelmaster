@@ -24,6 +24,19 @@ pub const PARAMETRIC_REGIONS: usize = indices::PARAMETRIC_REGIONS;
 pub const PARAMETRIC_SPLITS: usize = indices::PARAMETRIC_SPLITS;
 pub const NOISE_DETAIL_BASE: usize = indices::NOISE_DETAIL_BASE;
 
+/// Luminance-preserving linear-RGB white-balance gains calibrated to match
+/// PixCake / Lightroom / Turing temperature (-100..100) and tint (-100..100) strength
+/// without negative-channel clipping at extreme corners.
+pub fn wb_linear_gains(temperature: f32, tint: f32) -> [f32; 3] {
+    let t = (temperature / 100.0).clamp(-1.0, 1.0);
+    let g = (tint / 100.0).clamp(-1.0, 1.0);
+    let rr = (0.62 * t + 0.30 * g).exp();
+    let gr = (0.04 * t - 0.34 * g).exp();
+    let br = (-0.88 * t + 0.28 * g).exp();
+    let norm = 1.0 / (0.2126 * rr + 0.7152 * gr + 0.0722 * br);
+    [rr * norm, gr * norm, br * norm]
+}
+
 // LightCraft wheel() (MIT, b70ae174): resolve HSV -> OkLCh hue once per render,
 // using the same composed sRGB matrices as the Halide color stage.
 pub fn grading_wheel([hue, sat, lum]: [f32; 3]) -> [f32; 3] {
@@ -189,6 +202,13 @@ impl HalideParameterSnapshot {
                 block.set(crate::crop::CROP_AFFINE + offset, value);
             }
         }
+        let wb_temp = if params.kelvin > 0.0 {
+            0.0
+        } else {
+            params.temperature
+        };
+        let wb_tint = params.tint;
+        let wb_override_active = wb_temp.abs() > 1e-5 || wb_tint.abs() > 1e-5;
         for (slot, value) in [
             params.exposure,
             params.contrast,
@@ -197,8 +217,12 @@ impl HalideParameterSnapshot {
             params.whites,
             params.blacks,
             params.kelvin,
-            params.temperature,
-            params.tint,
+            if wb_override_active && params.kelvin <= 0.0 {
+                0.0
+            } else {
+                params.temperature
+            },
+            if wb_override_active { 0.0 } else { params.tint },
             params.levels_in_black,
             params.levels_in_white,
             params.levels_gamma,
@@ -243,6 +267,13 @@ impl HalideParameterSnapshot {
             }
         }
         let (calibration, calibration_enabled) = crate::calibration_matrix(params);
+        if wb_override_active {
+            let wb_mat = crate::pixcake_wb_tables::pixcake_wb_matrix(wb_temp, wb_tint);
+            for (offset, value) in wb_mat.into_iter().enumerate() {
+                block.set(index::PIXCAKE_WB_MATRIX_BASE + offset, value);
+            }
+            block.set(index::PIXCAKE_WB_ENABLED, 1.0);
+        }
         for (row, values) in calibration.iter().enumerate() {
             for (column, value) in values.iter().copied().enumerate() {
                 block.set(index::CALIBRATION_MATRIX_BASE + row * 3 + column, value);

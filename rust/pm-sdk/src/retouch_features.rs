@@ -9,7 +9,7 @@ pub(crate) fn features_enabled(p: &AdjustParams) -> bool {
 pub(crate) fn features_enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
     degrees_with_dir(p, dir)[3..].iter().any(|&d| d != 0.0)
 }
-fn shape_warp_active(p: &AdjustParams) -> bool {
+pub(super) fn shape_warp_active(p: &AdjustParams) -> bool {
     crate::masks::liquify_params_from_adjust(p).any_active()
         || p.long_legs != 0.0
         || p.body_height != 0.0
@@ -21,6 +21,7 @@ pub(crate) fn validate_feature_geometry(_p: &AdjustParams) -> Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum MaskMode {
     Standard,
+    StrictMole,
     IncludeLips,
     TeethDilated,
     HairDilated(usize),
@@ -61,10 +62,13 @@ pub(super) struct Context {
     makeup_protect: bool,
     makeup_proxy: Vec<f32>,
     heads: Vec<Roi>,
+    quzhi_heads: Vec<Roi>,
     lip_heads: Vec<Roi>,
     teeth_heads: Vec<Roi>,
     full_heads: Vec<Roi>,
+    sxb_heads: Vec<Roi>,
     bodies: Vec<Roi>,
+    body_blemish_rois: Vec<Roi>,
     upper_bodies: Vec<Roi>,
     hands: Vec<Roi>,
     eyes: Vec<Roi>,
@@ -111,10 +115,13 @@ impl Context {
             makeup_protect,
             makeup_proxy,
             heads: vec![],
+            quzhi_heads: vec![],
             lip_heads: vec![],
             teeth_heads: vec![],
             full_heads: vec![],
+            sxb_heads: vec![],
             bodies: vec![],
+            body_blemish_rois: vec![],
             upper_bodies: vec![],
             hands: vec![],
             eyes: vec![],
@@ -129,18 +136,45 @@ impl Context {
         let full_head_exp = if warp_active { 1.95 } else { 1.8 };
         let hair_exp = if warp_active { 1.45 } else { 1.35 };
         let body_exp = if warp_active { 1.2 } else { 1.1 };
+        // Single-pass scan over the semantic bank for all 4 slots and 4 needed classes (1,3,4,5),
+        // replacing up to 28 redundant full-bank scans (~2.5 GB -> ~100 MB memory traffic).
+        let raw_bounds = context.scan_semantic_bounds();
+        let project_raw = |ctx: &Context, slot: usize, cls_idx: usize, exp: f64| -> Option<[u32; 4]> {
+            let [l, t, r, b] = raw_bounds[slot][cls_idx];
+            if r <= l || b <= t {
+                return None;
+            }
+            let a = &ctx.analysis;
+            let (w, h) = (a.proxy_width as f64, a.proxy_height as f64);
+            ctx.project(
+                [
+                    l as f64 * a.source_width as f64 / w,
+                    t as f64 * a.source_height as f64 / h,
+                    r as f64 * a.source_width as f64 / w,
+                    b as f64 * a.source_height as f64 / h,
+                ],
+                exp,
+            )
+        };
         for slot in 0..4 {
             let face_id = context.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
             if p.active_face >= 0.0 && face_id != p.active_face as i32 {
                 continue;
             }
-            if let Some(rect) = context.semantic_bounds(slot, 3, head_exp) {
+            if let Some(rect) = project_raw(&context, slot, 1, head_exp) {
                 context.heads.push(Roi {
                     rect,
                     slot,
                     semantic: 3,
                     iris: false,
                     mode: MaskMode::Standard,
+                });
+                context.quzhi_heads.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 3,
+                    iris: false,
+                    mode: MaskMode::StrictMole,
                 });
                 context.lip_heads.push(Roi {
                     rect,
@@ -157,7 +191,7 @@ impl Context {
                     mode: MaskMode::TeethDilated,
                 });
             }
-            if let Some(rect) = context.semantic_bounds(slot, 3, full_head_exp) {
+            if let Some(rect) = project_raw(&context, slot, 1, full_head_exp) {
                 context.full_heads.push(Roi {
                     rect,
                     slot,
@@ -166,7 +200,32 @@ impl Context {
                     mode: MaskMode::Standard,
                 });
             }
-            if let Some(rect) = context.semantic_bounds(slot, 5, hair_exp) {
+            // Dedicated tighter submental ROI for double-chin (`sxb`, stage 22) matching FFHQ crop scale
+            // (~1.42x centered slightly below FaceSkin so jawline + under-chin fill the 512x512 network).
+            {
+                let [l, t, r, b] = raw_bounds[slot][1];
+                if r > l && b > t {
+                    let a = &context.analysis;
+                    let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
+                    let sl = l as f64 * a.source_width as f64 / pw;
+                    let st = t as f64 * a.source_height as f64 / ph;
+                    let sr = r as f64 * a.source_width as f64 / pw;
+                    let sb = b as f64 * a.source_height as f64 / ph;
+                    let shift_y = (sb - st) * 0.12;
+                    let sxb_exp = if warp_active { 1.52 } else { 1.42 };
+                    if let Some(rect) = context.project([sl, st + shift_y, sr, sb + shift_y], sxb_exp)
+                    {
+                        context.sxb_heads.push(Roi {
+                            rect,
+                            slot,
+                            semantic: 2,
+                            iris: false,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                }
+            }
+            if let Some(rect) = project_raw(&context, slot, 3, hair_exp) {
                 context.hairs.push(Roi {
                     rect,
                     slot,
@@ -196,7 +255,7 @@ impl Context {
                     mode: MaskMode::HairHalo,
                 });
             }
-            if let Some(rect) = context.semantic_bounds(slot, 1, body_exp) {
+            if let Some(rect) = project_raw(&context, slot, 0, body_exp) {
                 context.clothes.push(Roi {
                     rect,
                     slot,
@@ -205,8 +264,29 @@ impl Context {
                     mode: MaskMode::Standard,
                 });
             }
-            if let Some(rect) = context.semantic_bounds(slot, 4, body_exp) {
+            let body_rect = project_raw(&context, slot, 2, body_exp);
+            if let Some(rect) = body_rect {
                 context.bodies.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 4,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+            }
+            let body_blemish_rects = context.body_blemish_rois_for_slot(slot);
+            if !body_blemish_rects.is_empty() {
+                for rect in body_blemish_rects {
+                    context.body_blemish_rois.push(Roi {
+                        rect,
+                        slot,
+                        semantic: 4,
+                        iris: false,
+                        mode: MaskMode::Standard,
+                    });
+                }
+            } else if let Some(rect) = body_rect {
+                context.body_blemish_rois.push(Roi {
                     rect,
                     slot,
                     semantic: 4,
@@ -225,7 +305,7 @@ impl Context {
                         mode: MaskMode::Standard,
                     });
                 }
-            } else if let Some(rect) = context.semantic_bounds(slot, 4, body_exp) {
+            } else if let Some(rect) = body_rect {
                 // Fallback when no pose shoulders are detected (e.g. tight close-up without head/pose).
                 let bh = rect[3].saturating_sub(rect[1]);
                 let upper_bottom =
@@ -249,7 +329,7 @@ impl Context {
                         mode: MaskMode::Standard,
                     });
                 }
-            } else if let Some(rect) = context.semantic_bounds(slot, 4, body_exp) {
+            } else if let Some(rect) = body_rect {
                 context.hands.push(Roi {
                     rect,
                     slot,
@@ -302,11 +382,14 @@ impl Context {
     }
     fn rois(&self, stage: usize) -> &[Roi] {
         match stage {
-            3 | 4 | 10 | 11 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20 | 24 | 25 | 38 => &self.heads,
+            3 | 4 | 11 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20 | 24 | 25 | 38 => &self.heads,
+            10 => &self.quzhi_heads,
             16 => &self.lip_heads,
             26 | 27 => &self.teeth_heads,
-            21 | 22 => &self.full_heads,
-            5 | 6 | 8 | 9 => &self.bodies,
+            21 => &self.full_heads,
+            22 => &self.sxb_heads,
+            5 | 6 => &self.bodies,
+            8 | 9 => &self.body_blemish_rois,
             23 => &self.upper_bodies,
             39 | 40 => &self.hands,
             7 => &self.eyes,
@@ -317,6 +400,108 @@ impl Context {
             36 | 37 => &self.clothes,
             _ => &[],
         }
+    }
+    /// Connected-component exposed body-skin ROIs (`BodySkin[4] \ AllFace[12]`) matching
+    /// `prepare_exposed_skin_inputs.py` so arms, neck/chest, and legs are inferred at crisp
+    /// local resolution rather than crushed inside one full-person bounding box.
+    fn body_blemish_rois_for_slot(&self, slot: usize) -> Vec<[u32; 4]> {
+        let a = &self.analysis;
+        let Some(bank) = a.local_tone_bank.as_deref() else {
+            return Vec::new();
+        };
+        let pw = a.proxy_width as usize;
+        let ph = a.proxy_height as usize;
+        if pw == 0 || ph == 0 {
+            return Vec::new();
+        }
+        let mut active = vec![false; pw * ph];
+        for i in 0..pw * ph {
+            let sbase = i * 68 + slot * 17;
+            if bank[sbase + 4] > 24 && bank[sbase + 12] <= 24 {
+                active[i] = true;
+            }
+        }
+        let min_area = ((pw * ph) / 1500).max(20);
+        let mut visited = vec![false; pw * ph];
+        let mut queue = Vec::with_capacity(256);
+        let mut comps: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+        for sy in 0..ph {
+            for sx in 0..pw {
+                let start = sy * pw + sx;
+                if !active[start] || visited[start] {
+                    continue;
+                }
+                visited[start] = true;
+                queue.clear();
+                queue.push((sx, sy));
+                let mut head = 0usize;
+                let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx + 1, sy + 1);
+                while head < queue.len() {
+                    let (cx, cy) = queue[head];
+                    head += 1;
+                    x0 = x0.min(cx);
+                    y0 = y0.min(cy);
+                    x1 = x1.max(cx + 1);
+                    y1 = y1.max(cy + 1);
+                    let ny0 = cy.saturating_sub(1);
+                    let ny1 = (cy + 1).min(ph - 1);
+                    let nx0 = cx.saturating_sub(1);
+                    let nx1 = (cx + 1).min(pw - 1);
+                    for ny in ny0..=ny1 {
+                        let row = ny * pw;
+                        for nx in nx0..=nx1 {
+                            let ni = row + nx;
+                            if active[ni] && !visited[ni] {
+                                visited[ni] = true;
+                                queue.push((nx, ny));
+                            }
+                        }
+                    }
+                }
+                if queue.len() >= min_area {
+                    comps.push((queue.len(), x0, y0, x1, y1));
+                }
+            }
+        }
+        comps.sort_by(|a, b| b.0.cmp(&a.0));
+        let sx_scale = a.source_width as f64 / pw as f64;
+        let sy_scale = a.source_height as f64 / ph as f64;
+        let src_max = (a.source_width.max(a.source_height) as f64).max(1.0);
+        let mut rects = Vec::new();
+        for (_, x0, y0, x1, y1) in comps.into_iter().take(4) {
+            let sl = x0 as f64 * sx_scale;
+            let st = y0 as f64 * sy_scale;
+            let sr = x1 as f64 * sx_scale;
+            let sb = y1 as f64 * sy_scale;
+            let cw = (sr - sl).max(1.0);
+            let ch = (sb - st).max(1.0);
+            let oversized = cw.max(ch) > 0.42 * src_max || cw / ch > 1.9 || ch / cw > 1.9;
+            if oversized && rects.len() <= 4 {
+                if cw >= ch {
+                    let mid0 = sl + cw * 0.58;
+                    let mid1 = sl + cw * 0.42;
+                    for sub_box in [[sl, st, mid0, sb], [mid1, st, sr, sb]] {
+                        if let Some(rect) = self.project(sub_box, 1.25) {
+                            rects.push(rect);
+                        }
+                    }
+                } else {
+                    let mid0 = st + ch * 0.58;
+                    let mid1 = st + ch * 0.42;
+                    for sub_box in [[sl, st, sr, mid0], [sl, mid1, sr, sb]] {
+                        if let Some(rect) = self.project(sub_box, 1.25) {
+                            rects.push(rect);
+                        }
+                    }
+                }
+            } else if let Some(rect) = self.project([sl, st, sr, sb], 1.35) {
+                rects.push(rect);
+            }
+            if rects.len() >= 6 {
+                break;
+            }
+        }
+        rects
     }
     /// Pose-wrist-guided square hand/forearm ROIs matching `gen_batch3_pairs.py::detect_hand_crops` 1:1.
     fn hand_rois_for_slot(&self, slot: usize, face_id: i32) -> Vec<[u32; 4]> {
@@ -476,33 +661,43 @@ impl Context {
         rects
     }
 
-    fn semantic_bounds(&self, slot: usize, semantic: usize, expansion: f64) -> Option<[u32; 4]> {
+    /// Scan `local_tone_bank` once for all 4 slots and the 4 semantic classes `[1, 3, 4, 5]`
+    /// (clothes, face, body, hair) so `Context::new` avoids 24+ full-bank passes.
+    fn scan_semantic_bounds(&self) -> [[[usize; 4]; 4]; 4] {
         let a = &self.analysis;
-        let bank = a.local_tone_bank.as_deref()?;
         let (w, h) = (a.proxy_width as usize, a.proxy_height as usize);
-        let (mut l, mut t, mut r, mut b) = (w, h, 0, 0);
+        let mut bounds = [[[w, h, 0, 0]; 4]; 4];
+        let Some(bank) = a.local_tone_bank.as_deref() else {
+            return bounds;
+        };
+        const CLASSES: [usize; 4] = [1, 3, 4, 5];
         for y in 0..h {
+            let row = y * w * 68;
             for x in 0..w {
-                if bank[(y * w + x) * 68 + slot * 17 + semantic] > 12 {
-                    l = l.min(x);
-                    t = t.min(y);
-                    r = r.max(x + 1);
-                    b = b.max(y + 1);
+                let px = row + x * 68;
+                for slot in 0..4 {
+                    let sbase = px + slot * 17;
+                    for (ci, &sem) in CLASSES.iter().enumerate() {
+                        if bank[sbase + sem] > 12 {
+                            let b = &mut bounds[slot][ci];
+                            if x < b[0] {
+                                b[0] = x;
+                            }
+                            if y < b[1] {
+                                b[1] = y;
+                            }
+                            if x + 1 > b[2] {
+                                b[2] = x + 1;
+                            }
+                            if y + 1 > b[3] {
+                                b[3] = y + 1;
+                            }
+                        }
+                    }
                 }
             }
         }
-        if r <= l || b <= t {
-            return None;
-        }
-        self.project(
-            [
-                l as f64 * a.source_width as f64 / w as f64,
-                t as f64 * a.source_height as f64 / h as f64,
-                r as f64 * a.source_width as f64 / w as f64,
-                b as f64 * a.source_height as f64 / h as f64,
-            ],
-            expansion,
-        )
+        bounds
     }
     fn project(&self, source: [f64; 4], expansion: f64) -> Option<[u32; 4]> {
         let [l, t, r, b] = source;
@@ -599,14 +794,19 @@ impl Context {
             MaskMode::TeethDilated | MaskMode::HairDilated(_) | MaskMode::HairHalo => {
                 return m.clamp(0.0, 1.0);
             }
-            MaskMode::Standard => {}
+            MaskMode::Standard | MaskMode::StrictMole => {}
         }
         if (roi.iris && self.mask(x, y, roi.slot, 16) > 0.0)
             || (roi.semantic == 4 && self.mask(x, y, roi.slot, 12) > 0.0)
         {
             0.0
         } else if roi.semantic == 3 || roi.semantic == 2 {
-            let prot = self.protection(x, y, roi.slot);
+            let prot_raw = self.protection(x, y, roi.slot);
+            let prot = if roi.mode == MaskMode::StrictMole {
+                (prot_raw * 2.0).clamp(0.0, 1.0)
+            } else {
+                (prot_raw * 1.35).clamp(0.0, 1.0)
+            };
             let mp = if self.makeup_protect {
                 self.makeup_protection(x, y)
             } else {
@@ -690,32 +890,73 @@ impl Context {
         } else {
             None
         };
-        let mut row_all = if need_all_skin { vec![0.0f32; w as usize] } else { Vec::new() };
-        let mut row_face = if need_face_skin { vec![0.0f32; w as usize] } else { Vec::new() };
-        for py in 0..h {
-            let cy = (py + self.origin[1]) as f64;
-            for px in 0..w {
-                let cx = (px + self.origin[0]) as f64;
-                let xy = self.crop.output_to_source([
-                    (cx + 0.5) / self.canvas.0 as f64,
-                    (cy + 0.5) / self.canvas.1 as f64,
-                ]);
-                let mx = xy[0] * pw as f64 / a.source_width as f64 - 0.5;
-                let my = xy[1] * ph as f64 / a.source_height as f64 - 0.5;
-                if need_all_skin {
-                    row_all[px as usize] =
-                        bilinear(mx, my, pw, ph, |x, y| proxy_all[y * pw + x]);
-                }
-                if need_face_skin {
-                    row_face[px as usize] =
-                        bilinear(mx, my, pw, ph, |x, y| proxy_face[y * pw + x]);
-                }
+        let all_in_mem = matches!(out_all, None | Some(Pixels::Memory(_)));
+        let face_in_mem = matches!(out_face, None | Some(Pixels::Memory(_)));
+        if all_in_mem && face_in_mem {
+            let wu = w as usize;
+            let crop = self.crop;
+            let canvas = self.canvas;
+            let origin = self.origin;
+            let src_w = a.source_width as f64;
+            let src_h = a.source_height as f64;
+            if let Some(Pixels::Memory(ref mut buf)) = out_all {
+                buf.par_chunks_exact_mut(wu).enumerate().for_each(|(py, row)| {
+                    let cy = (py as u32 + origin[1]) as f64;
+                    for px in 0..wu {
+                        let cx = (px as u32 + origin[0]) as f64;
+                        let xy = crop.output_to_source([
+                            (cx + 0.5) / canvas.0 as f64,
+                            (cy + 0.5) / canvas.1 as f64,
+                        ]);
+                        let mx = xy[0] * pw as f64 / src_w - 0.5;
+                        let my = xy[1] * ph as f64 / src_h - 0.5;
+                        row[px] = bilinear(mx, my, pw, ph, |x, y| proxy_all[y * pw + x]);
+                    }
+                });
             }
-            if let Some(m) = &mut out_all {
-                m.write(py as usize * w as usize, &row_all)?;
+            if let Some(Pixels::Memory(ref mut buf)) = out_face {
+                buf.par_chunks_exact_mut(wu).enumerate().for_each(|(py, row)| {
+                    let cy = (py as u32 + origin[1]) as f64;
+                    for px in 0..wu {
+                        let cx = (px as u32 + origin[0]) as f64;
+                        let xy = crop.output_to_source([
+                            (cx + 0.5) / canvas.0 as f64,
+                            (cy + 0.5) / canvas.1 as f64,
+                        ]);
+                        let mx = xy[0] * pw as f64 / src_w - 0.5;
+                        let my = xy[1] * ph as f64 / src_h - 0.5;
+                        row[px] = bilinear(mx, my, pw, ph, |x, y| proxy_face[y * pw + x]);
+                    }
+                });
             }
-            if let Some(m) = &mut out_face {
-                m.write(py as usize * w as usize, &row_face)?;
+        } else {
+            let mut row_all = if need_all_skin { vec![0.0f32; w as usize] } else { Vec::new() };
+            let mut row_face = if need_face_skin { vec![0.0f32; w as usize] } else { Vec::new() };
+            for py in 0..h {
+                let cy = (py + self.origin[1]) as f64;
+                for px in 0..w {
+                    let cx = (px + self.origin[0]) as f64;
+                    let xy = self.crop.output_to_source([
+                        (cx + 0.5) / self.canvas.0 as f64,
+                        (cy + 0.5) / self.canvas.1 as f64,
+                    ]);
+                    let mx = xy[0] * pw as f64 / a.source_width as f64 - 0.5;
+                    let my = xy[1] * ph as f64 / a.source_height as f64 - 0.5;
+                    if need_all_skin {
+                        row_all[px as usize] =
+                            bilinear(mx, my, pw, ph, |x, y| proxy_all[y * pw + x]);
+                    }
+                    if need_face_skin {
+                        row_face[px as usize] =
+                            bilinear(mx, my, pw, ph, |x, y| proxy_face[y * pw + x]);
+                    }
+                }
+                if let Some(m) = &mut out_all {
+                    m.write(py as usize * w as usize, &row_all)?;
+                }
+                if let Some(m) = &mut out_face {
+                    m.write(py as usize * w as usize, &row_face)?;
+                }
             }
         }
         Ok([out_all, out_face])
@@ -931,30 +1172,32 @@ fn resized_source_cached(
         }
         let rh_f = rh as f64;
         let max_y = rh - 1;
-        for y in 0..edge {
-            let fy = ((y as f64 + 0.5) * rh_f / edge_f - 0.5).clamp(0.0, max_y as f64);
-            let iy0 = fy.floor() as usize;
-            let iy1 = (iy0 + 1).min(max_y);
-            let ty = (fy - iy0 as f64) as f32;
-            let ity = 1.0 - ty;
-            let row0 = (t as usize + iy0) * full_w * 3;
-            let row1 = (t as usize + iy1) * full_w * 3;
-            let dst_row = y * edge * 3;
-            for x in 0..edge {
-                let tx = x_t[x];
-                let itx = 1.0 - tx;
-                let p00 = row0 + x_idx0[x];
-                let p10 = row0 + x_idx1[x];
-                let p01 = row1 + x_idx0[x];
-                let p11 = row1 + x_idx1[x];
-                let d = dst_row + x * 3;
-                for c in 0..3 {
-                    let top = full_rgb[p00 + c] * itx + full_rgb[p10 + c] * tx;
-                    let bot = full_rgb[p01 + c] * itx + full_rgb[p11 + c] * tx;
-                    pixels[d + c] = top * ity + bot * ty;
+        pixels
+            .par_chunks_exact_mut(edge * 3)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let fy = ((y as f64 + 0.5) * rh_f / edge_f - 0.5).clamp(0.0, max_y as f64);
+                let iy0 = fy.floor() as usize;
+                let iy1 = (iy0 + 1).min(max_y);
+                let ty = (fy - iy0 as f64) as f32;
+                let ity = 1.0 - ty;
+                let row0 = (t as usize + iy0) * full_w * 3;
+                let row1 = (t as usize + iy1) * full_w * 3;
+                for x in 0..edge {
+                    let tx = x_t[x];
+                    let itx = 1.0 - tx;
+                    let p00 = row0 + x_idx0[x];
+                    let p10 = row0 + x_idx1[x];
+                    let p01 = row1 + x_idx0[x];
+                    let p11 = row1 + x_idx1[x];
+                    let d = x * 3;
+                    for c in 0..3 {
+                        let top = full_rgb[p00 + c] * itx + full_rgb[p10 + c] * tx;
+                        let bot = full_rgb[p01 + c] * itx + full_rgb[p11 + c] * tx;
+                        dst_row[d + c] = top * ity + bot * ty;
+                    }
                 }
-            }
-        }
+            });
     } else {
         // Streaming fallback for giant exports (> DELTA_MEMORY_BYTES)
         let mut out_idx = 0usize;
@@ -985,6 +1228,439 @@ fn resized_source_cached(
     Ok(arc)
 }
 
+fn stage_gain(stage: usize) -> f32 {
+    match stage {
+        3 => 1.45,  // flw (去法令纹)
+        8 => 1.45,  // body_blemish (身体去瑕疵)
+        9 => 1.55,  // body_blemish_deep (身体去瑕疵深度)
+        10 => 1.15, // quzhi (去痣, PixCake v2)
+        11 => 1.25, // ttw (去抬头纹)
+        12 => 1.25, // yzw (去眼皱纹)
+        13 => 0.75, // hyq (去黑眼圈, paired with vascular color-cast neutralization)
+        14 => 1.65, // qyd (去眼袋, paired with lower tear-trough structural lift)
+        17 => 1.55, // mow (去木偶纹)
+        22 => 1.55, // sxb (去双下巴, paired with tight ROI + submental contour tuck)
+        38 => 1.15, // qyg (面部去油光, PixCake v2)
+        _ => 1.0,
+    }
+}
+
+/// Project a face's 106 landmarks into the `edge x edge` ROI pixel coordinate frame.
+fn face_landmarks_in_roi(
+    context: &Context,
+    roi: Roi,
+    rect: [u32; 4],
+    edge: usize,
+) -> Option<Vec<[f32; 2]>> {
+    let face_id = context.analysis.slot_faces.get(roi.slot).copied().unwrap_or(-1);
+    let fid = usize::try_from(face_id).ok()?;
+    let face = context.analysis.context.faces.get(fid)?;
+    if face.landmarks.len() != 106 {
+        return None;
+    }
+    let [l, t, r, b] = rect;
+    let rw = (r.saturating_sub(l)).max(1) as f64;
+    let rh = (b.saturating_sub(t)).max(1) as f64;
+    let edge_f = edge as f64;
+    let ox = (l + context.origin[0]) as f64;
+    let oy = (t + context.origin[1]) as f64;
+    let mut pts = Vec::with_capacity(106);
+    for &[sx, sy] in &face.landmarks {
+        if !sx.is_finite() || !sy.is_finite() {
+            return None;
+        }
+        let out_uv = context.crop.source_to_output([sx as f64, sy as f64]);
+        let gx = out_uv[0] * context.canvas.0 as f64;
+        let gy = out_uv[1] * context.canvas.1 as f64;
+        let rx = ((gx - ox) * edge_f / rw) as f32;
+        let ry = ((gy - oy) * edge_f / rh) as f32;
+        pts.push([rx, ry]);
+    }
+    Some(pts)
+}
+
+fn fill_smooth_ellipse(
+    grid: &mut [f32],
+    edge: usize,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    peak: f32,
+) {
+    if rx <= 0.5 || ry <= 0.5 {
+        return;
+    }
+    let pad = 1.25f32;
+    let x0 = ((cx - rx * pad).floor() as isize).max(0) as usize;
+    let x1 = ((cx + rx * pad).ceil() as isize).min(edge as isize - 1) as usize;
+    let y0 = ((cy - ry * pad).floor() as isize).max(0) as usize;
+    let y1 = ((cy + ry * pad).ceil() as isize).min(edge as isize - 1) as usize;
+    for y in y0..=y1 {
+        let dy = (y as f32 + 0.5 - cy) / ry;
+        let row = y * edge;
+        for x in x0..=x1 {
+            let dx = (x as f32 + 0.5 - cx) / rx;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d < 1.22 {
+                let w = if d <= 0.85 {
+                    peak
+                } else {
+                    let t = ((1.22 - d) / 0.37).clamp(0.0, 1.0);
+                    peak * t * t * (3.0 - 2.0 * t)
+                };
+                if w > grid[row + x] {
+                    grid[row + x] = w;
+                }
+            }
+        }
+    }
+}
+
+/// Rasterize strict landmark-based exclusion zones for `quzhi` (nostrils, septum, radix,
+/// eyes + lashes, eyebrows, and mouth/lips) so dark anatomical features are never erased.
+fn rasterize_strict_mole_landmark_protection(lm: &[[f32; 2]], edge: usize) -> Vec<f32> {
+    let mut prot = vec![0.0f32; edge * edge];
+    if lm.len() != 106 {
+        return prot;
+    }
+    let nose_w = (lm[83][0] - lm[77][0]).hypot(lm[83][1] - lm[77][1]).max(10.0);
+    // Left nostril (`78,79`), right nostril (`84,85`), septum (`80`), and radix (`72`).
+    let nl = [(lm[78][0] + lm[79][0]) * 0.5, (lm[78][1] + lm[79][1]) * 0.5];
+    let nr = [(lm[84][0] + lm[85][0]) * 0.5, (lm[84][1] + lm[85][1]) * 0.5];
+    let ns = lm[80];
+    let n_rx = (nose_w * 0.30).max(5.0);
+    let n_ry = (nose_w * 0.22).max(4.0);
+    fill_smooth_ellipse(&mut prot, edge, nl[0], nl[1], n_rx, n_ry, 1.0);
+    fill_smooth_ellipse(&mut prot, edge, nr[0], nr[1], n_rx, n_ry, 1.0);
+    fill_smooth_ellipse(&mut prot, edge, ns[0], ns[1], n_rx * 0.85, n_ry * 0.85, 1.0);
+    fill_smooth_ellipse(&mut prot, edge, lm[72][0], lm[72][1], (nose_w * 0.22).max(4.0), (nose_w * 0.22).max(4.0), 1.0);
+
+    // Eyes + eyelashes, eyebrows, and mouth/lips bounding ellipses with generous margin.
+    let groups: [(&[usize], f32, f32); 5] = [
+        (&[33, 34, 35, 36, 37, 38, 39, 40, 41, 42], 1.32, 1.55), // left eye + lashes
+        (&[87, 88, 89, 90, 91, 92, 93, 94, 95, 96], 1.32, 1.55), // right eye + lashes
+        (&[43, 44, 45, 46, 47, 48, 49, 50, 51], 1.24, 1.55),     // left brow
+        (&[97, 98, 99, 100, 101, 102, 103, 104, 105], 1.24, 1.55), // right brow
+        (&[52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71], 1.18, 1.28), // mouth
+    ];
+    for (idxs, sx, sy) in groups {
+        let (mut x0, mut x1, mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+        for &i in idxs {
+            x0 = x0.min(lm[i][0]);
+            x1 = x1.max(lm[i][0]);
+            y0 = y0.min(lm[i][1]);
+            y1 = y1.max(lm[i][1]);
+        }
+        let cx = 0.5 * (x0 + x1);
+        let cy = 0.5 * (y0 + y1);
+        let rx = (0.5 * (x1 - x0) * sx).max(6.0);
+        let ry = (0.5 * (y1 - y0) * sy).max(5.0);
+        fill_smooth_ellipse(&mut prot, edge, cx, cy, rx, ry, 1.0);
+    }
+    prot
+}
+
+struct UnderEyeZones {
+    wocan: Vec<f32>,
+    eyebag: Vec<f32>,
+    dark_circle: Vec<f32>,
+    cheek_ref: Vec<f32>,
+}
+
+/// Build anatomically separated under-eye masks in ROI `edge x edge` coordinates:
+/// - `wocan`: pretarsal roll directly beneath the lower lash line (`0.03..0.25 * eye_w`)
+/// - `eyebag`: structural eye-bag / tear-trough fold below the 卧蚕 (`0.22..0.64 * eye_w`)
+/// - `dark_circle`: infraorbital vascular/pigment discoloration crescent (`0.05..0.58 * eye_w`)
+/// - `cheek_ref`: clean adjacent upper-cheek skin reference (`0.68..0.98 * eye_w`)
+fn build_under_eye_zones_512(
+    context: &Context,
+    roi: Roi,
+    rect: [u32; 4],
+    edge: usize,
+) -> Option<UnderEyeZones> {
+    let lm = face_landmarks_in_roi(context, roi, rect, edge)?;
+    let n = edge * edge;
+    let mut wocan = vec![0.0f32; n];
+    let mut eyebag = vec![0.0f32; n];
+    let mut dark_circle = vec![0.0f32; n];
+    let mut cheek_ref = vec![0.0f32; n];
+
+    // Left eye: outer=35, lower_mid=33, inner=39, upper_mid=40
+    // Right eye: inner=89, lower_mid=87, outer=93, upper_mid=94
+    let eyes = [
+        (lm[35], lm[33], lm[39], lm[40], true),
+        (lm[89], lm[87], lm[93], lm[94], false),
+    ];
+    for (p_a, p_low, p_b, p_up, is_left) in eyes {
+        let (p_left, p_right) = if p_a[0] <= p_b[0] { (p_a, p_b) } else { (p_b, p_a) };
+        let vx = p_right[0] - p_left[0];
+        let vy = p_right[1] - p_left[1];
+        let eye_w = vx.hypot(vy);
+        if !eye_w.is_finite() || eye_w < 8.0 {
+            continue;
+        }
+        let ex = [vx / eye_w, vy / eye_w];
+        // Downward perpendicular in image coordinates (+y is down)
+        let mut ey = [-ex[1], ex[0]];
+        if (p_low[0] - p_up[0]) * ey[0] + (p_low[1] - p_up[1]) * ey[1] < 0.0 {
+            ey = [-ey[0], -ey[1]];
+        }
+        let c_mid = [(p_left[0] + p_right[0]) * 0.5, (p_left[1] + p_right[1]) * 0.5];
+        let half_w = eye_w * 0.5;
+        let low_sag = ((p_low[0] - c_mid[0]) * ey[0] + (p_low[1] - c_mid[1]) * ey[1]).max(0.0);
+
+        let pad = eye_w * 1.25;
+        let x0 = ((c_mid[0] - pad).floor() as isize).max(0) as usize;
+        let x1 = ((c_mid[0] + pad).ceil() as isize).min(edge as isize - 1) as usize;
+        let y0 = ((c_mid[1] - eye_w * 0.3).floor() as isize).max(0) as usize;
+        let y1 = ((c_mid[1] + eye_w * 1.35).ceil() as isize).min(edge as isize - 1) as usize;
+
+        for y in y0..=y1 {
+            let row = y * edge;
+            for x in x0..=x1 {
+                let dx = x as f32 + 0.5 - c_mid[0];
+                let dy = y as f32 + 0.5 - c_mid[1];
+                let u = (dx * ex[0] + dy * ex[1]) / half_w; // [-1, +1] across eye
+                if u.abs() > 1.20 {
+                    continue;
+                }
+                let v = dx * ey[0] + dy * ey[1];
+                // Lower eyelid curved bowl: sag at u=0, 0 at corners |u|=1
+                let y_lid = low_sag * (1.0 - (u * u).min(1.0));
+                let d_rel = (v - y_lid) / eye_w;
+                if d_rel <= 0.0 || d_rel > 1.05 {
+                    continue;
+                }
+                // Inner tear-trough bias: inner corner is u>0 for left eye, u<0 for right eye
+                let inner_side = if is_left { u } else { -u };
+                let u_env = |limit: f32| -> f32 {
+                    let t = (1.0 - (u / limit).powi(2)).clamp(0.0, 1.0);
+                    t * t * (3.0 - 2.0 * t)
+                };
+                // 1. Pretarsal `卧蚕` crescent directly below lower lash line
+                if u.abs() < 0.94 && d_rel < 0.30 {
+                    let g = (-((d_rel - 0.13) / 0.085).powi(2)).exp();
+                    let w = (g * u_env(0.94)).clamp(0.0, 1.0);
+                    if w > wocan[row + x] {
+                        wocan[row + x] = w;
+                    }
+                }
+                // 2. Structural eye-bag / tear-trough bulge BELOW 卧蚕
+                if u.abs() < 1.12 && d_rel > 0.16 && d_rel < 0.72 {
+                    let center_d = 0.39 - 0.04 * inner_side.clamp(-1.0, 1.0);
+                    let g = (-((d_rel - center_d) / 0.145).powi(2)).exp();
+                    let inner_boost = (1.0 + 0.15 * inner_side.clamp(-0.5, 1.0)).clamp(0.85, 1.15);
+                    let w = (g * u_env(1.12) * inner_boost).clamp(0.0, 1.0);
+                    if w > eyebag[row + x] {
+                        eyebag[row + x] = w;
+                    }
+                }
+                // 3. Vascular / pigment dark-circle crescent (strongest inner + infraorbital)
+                if u.abs() < 1.08 && d_rel > 0.03 && d_rel < 0.64 {
+                    let center_d = 0.28 - 0.05 * inner_side.clamp(-1.0, 1.0);
+                    let g = (-((d_rel - center_d) / 0.17).powi(2)).exp();
+                    let inner_boost = (1.0 + 0.20 * inner_side.clamp(-0.5, 1.0)).clamp(0.85, 1.2);
+                    let w = (g * u_env(1.08) * inner_boost).clamp(0.0, 1.0);
+                    if w > dark_circle[row + x] {
+                        dark_circle[row + x] = w;
+                    }
+                }
+                // 4. Clean upper-cheek skin reference band directly below tear trough
+                if u.abs() < 0.85 && d_rel > 0.66 && d_rel < 0.98 {
+                    let w = u_env(0.85);
+                    if w > cheek_ref[row + x] {
+                        cheek_ref[row + x] = w;
+                    }
+                }
+            }
+        }
+    }
+    Some(UnderEyeZones {
+        wocan,
+        eyebag,
+        dark_circle,
+        cheek_ref,
+    })
+}
+
+fn box_blur_rgb_2d(rgb: &[f32], edge: usize, r: usize) -> Vec<f32> {
+    let mut tmp = vec![0.0f32; edge * edge * 3];
+    let mut dst = vec![0.0f32; edge * edge * 3];
+    for y in 0..edge {
+        let row = y * edge;
+        for c in 0..3 {
+            let mut sum = 0.0f32;
+            let init_end = r.min(edge - 1);
+            for x in 0..=init_end {
+                sum += rgb[(row + x) * 3 + c];
+            }
+            for x in 0..edge {
+                let x0 = x.saturating_sub(r);
+                let x1 = (x + r).min(edge - 1);
+                if x > 0 {
+                    if x + r < edge {
+                        sum += rgb[(row + x + r) * 3 + c];
+                    }
+                    if x > r {
+                        sum -= rgb[(row + x - r - 1) * 3 + c];
+                    }
+                }
+                tmp[(row + x) * 3 + c] = sum / (x1 - x0 + 1) as f32;
+            }
+        }
+    }
+    for x in 0..edge {
+        for c in 0..3 {
+            let mut sum = 0.0f32;
+            let init_end = r.min(edge - 1);
+            for y in 0..=init_end {
+                sum += tmp[(y * edge + x) * 3 + c];
+            }
+            for y in 0..edge {
+                let y0 = y.saturating_sub(r);
+                let y1 = (y + r).min(edge - 1);
+                if y > 0 {
+                    if y + r < edge {
+                        sum += tmp[((y + r) * edge + x) * 3 + c];
+                    }
+                    if y > r {
+                        sum -= tmp[((y - r - 1) * edge + x) * 3 + c];
+                    }
+                }
+                dst[(y * edge + x) * 3 + c] = sum / (y1 - y0 + 1) as f32;
+            }
+        }
+    }
+    dst
+}
+
+/// Apply calibrated stage gain plus anatomical differentiation for `hyq` (vascular/pigment
+/// dark-circle neutralization) and `qyd` (lower tear-trough structural lift) directly onto
+/// `delta_512`. Returns optional `wocan_512` protection weights for stages `13, 14, 15`.
+fn refine_stage_delta_512(
+    stage: usize,
+    context: &Context,
+    roi: Roi,
+    rect: [u32; 4],
+    edge: usize,
+    input_px: &[f32],
+    mask_px: &[f32],
+    delta_512: &mut [f32],
+) -> Option<Vec<f32>> {
+    let gain = stage_gain(stage);
+    if (gain - 1.0).abs() > 1e-4 {
+        for (d, &s) in delta_512.iter_mut().zip(input_px.iter()) {
+            let scaled = *d * gain;
+            *d = (s + scaled).clamp(0.0, 1.0) - s;
+        }
+    }
+
+    if !matches!(stage, 13 | 14 | 15) {
+        return None;
+    }
+    let zones = build_under_eye_zones_512(context, roi, rect, edge)?;
+
+    if stage == 13 || stage == 14 {
+        // Compute current post-ONNX RGB and its low-frequency base so skin pores stay sharp.
+        let mut cur_rgb = vec![0.0f32; edge * edge * 3];
+        for i in 0..cur_rgb.len() {
+            cur_rgb[i] = (input_px[i] + delta_512[i]).clamp(0.0, 1.0);
+        }
+        let low_rgb = box_blur_rgb_2d(&cur_rgb, edge, 7);
+
+        // Measure clean upper-cheek reference skin RGB from `cheek_ref` pixels.
+        let (mut sum_r, mut sum_g, mut sum_b, mut sum_w) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for i in 0..edge * edge {
+            let w = zones.cheek_ref[i] * mask_px[i];
+            if w > 0.25 {
+                let wf = w as f64;
+                sum_r += low_rgb[i * 3] as f64 * wf;
+                sum_g += low_rgb[i * 3 + 1] as f64 * wf;
+                sum_b += low_rgb[i * 3 + 2] as f64 * wf;
+                sum_w += wf;
+            }
+        }
+        if sum_w > 20.0 {
+            let ref_r = (sum_r / sum_w) as f32;
+            let ref_g = (sum_g / sum_w) as f32;
+            let ref_b = (sum_b / sum_w) as f32;
+            let ref_y = (0.299 * ref_r + 0.587 * ref_g + 0.114 * ref_b).max(0.08);
+            let ref_rn = ref_r / ref_y;
+            let ref_gn = ref_g / ref_y;
+            let ref_bn = ref_b / ref_y;
+
+            if stage == 13 {
+                // `去黑眼圈` (darkCircle / hyq): neutralize cool/purple/blue/brown vascular tint
+                // toward clean mid-cheek skin chromaticity + lift darkened pigment smoothly.
+                for i in 0..edge * edge {
+                    let w = zones.dark_circle[i] * mask_px[i];
+                    if w <= 1e-4 {
+                        continue;
+                    }
+                    let lr = low_rgb[i * 3];
+                    let lg = low_rgb[i * 3 + 1];
+                    let lb = low_rgb[i * 3 + 2];
+                    let ly = (0.299 * lr + 0.587 * lg + 0.114 * lb).max(0.05);
+                    let target_y = ly + (ref_y - ly).clamp(0.0, 0.24) * 0.34;
+                    let tr = (target_y * ref_rn).clamp(0.0, 1.0);
+                    let tg = (target_y * ref_gn).clamp(0.0, 1.0);
+                    let tb = (target_y * ref_bn).clamp(0.0, 1.0);
+                    // Blend 68% toward cheek-matched tone (stronger when discolored/darker)
+                    let blend = (w * 0.68).clamp(0.0, 0.80);
+                    let add_r = (tr - lr) * blend;
+                    let add_g = (tg - lg) * blend;
+                    let add_b = (tb - lb) * blend;
+                    let p = i * 3;
+                    delta_512[p] = (input_px[p] + delta_512[p] + add_r).clamp(0.0, 1.0) - input_px[p];
+                    delta_512[p + 1] =
+                        (input_px[p + 1] + delta_512[p + 1] + add_g).clamp(0.0, 1.0) - input_px[p + 1];
+                    delta_512[p + 2] =
+                        (input_px[p + 2] + delta_512[p + 2] + add_b).clamp(0.0, 1.0) - input_px[p + 2];
+                }
+            } else {
+                // `去眼袋` (qyd): structural tear-trough shadow lift & bulge flattening strictly
+                // in the lower eye-bag zone (below the pretarsal 卧蚕) while preserving skin texture.
+                let wide_rgb = box_blur_rgb_2d(&cur_rgb, edge, 15);
+                for i in 0..edge * edge {
+                    let w = zones.eyebag[i] * mask_px[i];
+                    if w <= 1e-4 {
+                        continue;
+                    }
+                    let lr = low_rgb[i * 3];
+                    let lg = low_rgb[i * 3 + 1];
+                    let lb = low_rgb[i * 3 + 2];
+                    let ly = (0.299 * lr + 0.587 * lg + 0.114 * lb).max(0.05);
+                    // 1) Flatten low-frequency structural pouch relief (mid-freq shadow/highlight roll)
+                    let wr = wide_rgb[i * 3];
+                    let wg = wide_rgb[i * 3 + 1];
+                    let wb = wide_rgb[i * 3 + 2];
+                    let flat_w = (w * 0.58).clamp(0.0, 0.68);
+                    // 2) Lift dark tear-trough crease up toward cheek plane luminance
+                    let shadow_lift = (ref_y - ly).clamp(0.0, 0.22) * 0.52 * w;
+                    let add_r = (wr - lr) * flat_w + shadow_lift * ref_rn;
+                    let add_g = (wg - lg) * flat_w + shadow_lift * ref_gn;
+                    let add_b = (wb - lb) * flat_w + shadow_lift * ref_bn;
+                    let p = i * 3;
+                    delta_512[p] = (input_px[p] + delta_512[p] + add_r).clamp(0.0, 1.0) - input_px[p];
+                    delta_512[p + 1] =
+                        (input_px[p + 1] + delta_512[p + 1] + add_g).clamp(0.0, 1.0) - input_px[p + 1];
+                    delta_512[p + 2] =
+                        (input_px[p + 2] + delta_512[p + 2] + add_b).clamp(0.0, 1.0) - input_px[p + 2];
+                }
+            }
+        }
+    }
+
+    // Return `wocan_512` protection mask (full weight for `qyd`/`qwc`, gentle 0.55 for `hyq`).
+    let w_scale = if stage == 13 { 0.55f32 } else { 1.0f32 };
+    if (w_scale - 1.0).abs() > 1e-4 {
+        Some(zones.wocan.into_iter().map(|v| v * w_scale).collect())
+    } else {
+        Some(zones.wocan)
+    }
+}
+
 fn roi_mask_cached(
     cache: &mut Cache,
     roi: Roi,
@@ -1011,7 +1687,19 @@ fn roi_mask_cached(
     let rw = (r - l) as usize;
     let rh = (b - t) as usize;
 
+    let need_prot_dilation = matches!(roi.mode, MaskMode::StrictMole)
+        || (roi.mode == MaskMode::Standard && (roi.semantic == 3 || roi.semantic == 2));
     let mut mask = Vec::with_capacity(edge * edge);
+    let mut raw_skin = if need_prot_dilation {
+        Vec::with_capacity(edge * edge)
+    } else {
+        Vec::new()
+    };
+    let mut raw_prot = if need_prot_dilation {
+        Vec::with_capacity(edge * edge)
+    } else {
+        Vec::new()
+    };
     let mut preserved = if roi.iris {
         Vec::with_capacity(edge * edge)
     } else {
@@ -1026,7 +1714,18 @@ fn roi_mask_cached(
         let py = (t + origin[1]) as f64 + (y as f64 + 0.5) * rh as f64 / edge as f64 - 0.5;
         for x in 0..edge {
             let px = (l + origin[0]) as f64 + (x as f64 + 0.5) * rw as f64 / edge as f64 - 0.5;
-            mask.push(context.allowed(px, py, roi));
+            if need_prot_dilation {
+                let s = context.mask(px, py, roi.slot, roi.semantic);
+                let mp = if context.makeup_protect {
+                    context.makeup_protection(px, py)
+                } else {
+                    0.0
+                };
+                raw_skin.push((s * (1.0 - mp)).clamp(0.0, 1.0));
+                raw_prot.push(context.protection(px, py, roi.slot));
+            } else {
+                mask.push(context.allowed(px, py, roi));
+            }
             if roi.mode == MaskMode::HairHalo {
                 face_skin_roi.push(context.mask(px, py, roi.slot, 3));
             }
@@ -1036,6 +1735,30 @@ fn roi_mask_cached(
         }
     }
     let mask_grid = match roi.mode {
+        MaskMode::StrictMole => {
+            let prot_dil = dilate_blur_2d(&raw_prot, edge, 9, 4);
+            let lm_prot = face_landmarks_in_roi(context, roi, rect, edge)
+                .map(|lm| rasterize_strict_mole_landmark_protection(&lm, edge));
+            let mut out = Vec::with_capacity(edge * edge);
+            for i in 0..edge * edge {
+                let p_seg = (prot_dil[i] * 2.0).clamp(0.0, 1.0);
+                let p_lm = lm_prot.as_ref().map_or(0.0, |v| v[i]);
+                let p = p_seg.max(p_lm);
+                let v = (raw_skin[i] * (1.0 - p)).clamp(0.0, 1.0);
+                out.push(if v < (1.0 / 255.0) { 0.0 } else { v });
+            }
+            out
+        }
+        MaskMode::Standard if need_prot_dilation => {
+            let prot_dil = dilate_blur_2d(&raw_prot, edge, 3, 2);
+            let mut out = Vec::with_capacity(edge * edge);
+            for i in 0..edge * edge {
+                let p = (prot_dil[i] * 1.35).clamp(0.0, 1.0);
+                let v = (raw_skin[i] * (1.0 - p)).clamp(0.0, 1.0);
+                out.push(if v < (1.0 / 255.0) { 0.0 } else { v });
+            }
+            out
+        }
         MaskMode::TeethDilated => dilate_blur_2d(&mask, edge, 5, 4),
         MaskMode::HairDilated(rad) => dilate_blur_2d(&mask, edge, rad, 4),
         MaskMode::HairHalo => {
@@ -1049,10 +1772,11 @@ fn roi_mask_cached(
         MaskMode::Standard | MaskMode::IncludeLips => mask,
     };
     let any_nonzero = mask_grid.iter().any(|&m| m > 0.0);
-    let use_grid_gate = matches!(
-        roi.mode,
-        MaskMode::TeethDilated | MaskMode::HairDilated(_) | MaskMode::HairHalo
-    );
+    let use_grid_gate = need_prot_dilation
+        || matches!(
+            roi.mode,
+            MaskMode::TeethDilated | MaskMode::HairDilated(_) | MaskMode::HairHalo
+        );
     let mut gate_roi = vec![0u8; rw * rh];
     if any_nonzero {
         let edge_f = edge as f64;
@@ -1092,13 +1816,22 @@ fn roi_mask_cached(
     Ok(arc)
 }
 
+#[derive(Clone)]
+pub(super) struct CachedFeatureDelta512 {
+    pub(super) roi_idx: usize,
+    pub(super) edge: usize,
+    pub(super) delta_512: Vec<f32>,
+    pub(super) mask_512: Vec<f32>,
+    pub(super) wocan_512: Option<Vec<f32>>,
+}
+
 pub(super) fn sparse_deltas(
     model: &mut RetouchEndpointModel,
     cache: &mut Cache,
     stage: usize,
     strengths: &[f32; COUNT],
     cancel: &CancellationToken,
-) -> Result<Vec<SparseDeltaPatch>> {
+) -> Result<(Vec<SparseDeltaPatch>, Vec<CachedFeatureDelta512>)> {
     let (w, h) = (cache.base.width, cache.base.height);
     let (rois, origin) = {
         let context = cache
@@ -1107,9 +1840,12 @@ pub(super) fn sparse_deltas(
             .context("missing feature mask context")?;
         (context.rois(stage).to_vec(), context.origin)
     };
+    let rois_len = rois.len();
+    let do_feather = stage == 23 || ((stage == 8 || stage == 9) && rois_len > 1);
     let edge = if stage == 7 || stage == 23 { 256 } else { 512 };
-    let mut patches = Vec::with_capacity(rois.len());
-    for roi in rois {
+    let mut patches = Vec::with_capacity(rois_len);
+    let mut cached_512 = Vec::with_capacity(rois_len);
+    for (roi_idx, roi) in rois.into_iter().enumerate() {
         cancel.check()?;
         let rect = [
             roi.rect[0].saturating_sub(origin[0]),
@@ -1131,18 +1867,39 @@ pub(super) fn sparse_deltas(
             &cached_mask.mask_512,
             cached_mask.preserved_512.as_ref(),
         )?;
-        let delta_512: Vec<f32> = prepared
+        let mut delta_512: Vec<f32> = prepared
             .endpoint()
             .pixels()
             .iter()
             .zip(input.pixels())
             .map(|(e, s)| e - s)
             .collect();
+        let wocan_512 = {
+            let context = cache
+                .features
+                .as_ref()
+                .context("missing feature mask context")?;
+            refine_stage_delta_512(
+                stage,
+                context,
+                roi,
+                rect,
+                edge,
+                input.pixels(),
+                cached_mask.mask_512.pixels(),
+                &mut delta_512,
+            )
+        };
 
         let rw = (r - l) as usize;
         let rh = (b - t) as usize;
         let mut delta_roi = vec![0.0f32; rw * rh * 3];
         let mut body_mask_roi = if stage == 6 {
+            Some(vec![0.0f32; rw * rh])
+        } else {
+            None
+        };
+        let mut wocan_mask_roi = if wocan_512.is_some() {
             Some(vec![0.0f32; rw * rh])
         } else {
             None
@@ -1167,60 +1924,413 @@ pub(super) fn sparse_deltas(
         let bw_f = (rw as f32 * 0.12).max(2.0);
         let bh_f = (rh as f32 * 0.12).max(2.0);
 
-        for ly in 0..rh {
-            let fy = ((ly as f64 + 0.5) * edge_f / rh_f - 0.5).clamp(0.0, max_e as f64);
-            let iy0 = fy.floor() as usize;
-            let iy1 = (iy0 + 1).min(max_e);
-            let ty = (fy - iy0 as f64) as f32;
-            let ity = 1.0 - ty;
-            let row0 = iy0 * edge;
-            let row1 = iy1 * edge;
-            let gate_row = ly * rw;
-            let wy = if stage == 23 {
-                let dy = (ly as f32 + 0.5).min((rh - ly) as f32 - 0.5);
-                let t_y = (dy / bh_f).clamp(0.0, 1.0);
-                t_y * t_y * (3.0 - 2.0 * t_y)
+        let gate_roi = &cached_mask.gate_roi;
+        let delta_512_ref = &delta_512;
+        if let Some(bm) = &mut body_mask_roi {
+            delta_roi
+                .par_chunks_exact_mut(rw * 3)
+                .zip(bm.par_chunks_exact_mut(rw))
+                .enumerate()
+                .for_each(|(ly, (d_row, bm_row))| {
+                    let fy = ((ly as f64 + 0.5) * edge_f / rh_f - 0.5).clamp(0.0, max_e as f64);
+                    let iy0 = fy.floor() as usize;
+                    let iy1 = (iy0 + 1).min(max_e);
+                    let ty = (fy - iy0 as f64) as f32;
+                    let ity = 1.0 - ty;
+                    let row0 = iy0 * edge;
+                    let row1 = iy1 * edge;
+                    let gate_row = ly * rw;
+                    for lx in 0..rw {
+                        if gate_roi[gate_row + lx] == 0 {
+                            continue;
+                        }
+                        let ix0 = x0s[lx];
+                        let ix1 = x1s[lx];
+                        let tx = xts[lx];
+                        let itx = 1.0 - tx;
+                        let i00 = (row0 + ix0) * 3;
+                        let i10 = (row0 + ix1) * 3;
+                        let i01 = (row1 + ix0) * 3;
+                        let i11 = (row1 + ix1) * 3;
+                        let dst = lx * 3;
+                        for c in 0..3 {
+                            let top = delta_512_ref[i00 + c] * itx + delta_512_ref[i10 + c] * tx;
+                            let bot = delta_512_ref[i01 + c] * itx + delta_512_ref[i11 + c] * tx;
+                            d_row[dst + c] = top * ity + bot * ty;
+                        }
+                        let m00 = mask_px[row0 + ix0];
+                        let m10 = mask_px[row0 + ix1];
+                        let m01 = mask_px[row1 + ix0];
+                        let m11 = mask_px[row1 + ix1];
+                        bm_row[lx] = (m00 * itx + m10 * tx) * ity + (m01 * itx + m11 * tx) * ty;
+                    }
+                });
+        } else {
+            let wocan_512_ref = wocan_512.as_deref();
+            if let Some(wm) = &mut wocan_mask_roi {
+                let w_src = wocan_512_ref.unwrap();
+                delta_roi
+                    .par_chunks_exact_mut(rw * 3)
+                    .zip(wm.par_chunks_exact_mut(rw))
+                    .enumerate()
+                    .for_each(|(ly, (d_row, w_row))| {
+                        let fy = ((ly as f64 + 0.5) * edge_f / rh_f - 0.5).clamp(0.0, max_e as f64);
+                        let iy0 = fy.floor() as usize;
+                        let iy1 = (iy0 + 1).min(max_e);
+                        let ty = (fy - iy0 as f64) as f32;
+                        let ity = 1.0 - ty;
+                        let row0 = iy0 * edge;
+                        let row1 = iy1 * edge;
+                        let gate_row = ly * rw;
+                        for lx in 0..rw {
+                            if gate_roi[gate_row + lx] == 0 {
+                                continue;
+                            }
+                            let ix0 = x0s[lx];
+                            let ix1 = x1s[lx];
+                            let tx = xts[lx];
+                            let itx = 1.0 - tx;
+                            let m00 = mask_px[row0 + ix0];
+                            let m10 = mask_px[row0 + ix1];
+                            let m01 = mask_px[row1 + ix0];
+                            let m11 = mask_px[row1 + ix1];
+                            let mask_val =
+                                (m00 * itx + m10 * tx) * ity + (m01 * itx + m11 * tx) * ty;
+                            let alpha = (mask_val / 0.80).clamp(0.0, 1.0);
+                            if alpha <= 0.0 {
+                                continue;
+                            }
+                            let i00 = (row0 + ix0) * 3;
+                            let i10 = (row0 + ix1) * 3;
+                            let i01 = (row1 + ix0) * 3;
+                            let i11 = (row1 + ix1) * 3;
+                            let dst = lx * 3;
+                            for c in 0..3 {
+                                let top = delta_512_ref[i00 + c] * itx + delta_512_ref[i10 + c] * tx;
+                                let bot = delta_512_ref[i01 + c] * itx + delta_512_ref[i11 + c] * tx;
+                                d_row[dst + c] = (top * ity + bot * ty) * alpha;
+                            }
+                            let w00 = w_src[row0 + ix0];
+                            let w10 = w_src[row0 + ix1];
+                            let w01 = w_src[row1 + ix0];
+                            let w11 = w_src[row1 + ix1];
+                            w_row[lx] =
+                                ((w00 * itx + w10 * tx) * ity + (w01 * itx + w11 * tx) * ty)
+                                    .clamp(0.0, 1.0);
+                        }
+                    });
             } else {
-                1.0
-            };
-            for lx in 0..rw {
-                if cached_mask.gate_roi[gate_row + lx] == 0 {
-                    continue;
-                }
-                let feather = if stage == 23 {
-                    let dx = (lx as f32 + 0.5).min((rw - lx) as f32 - 0.5);
-                    let t_x = (dx / bw_f).clamp(0.0, 1.0);
-                    (t_x * t_x * (3.0 - 2.0 * t_x)) * wy
-                } else {
-                    1.0
-                };
-                let ix0 = x0s[lx];
-                let ix1 = x1s[lx];
-                let tx = xts[lx];
-                let itx = 1.0 - tx;
-                let i00 = (row0 + ix0) * 3;
-                let i10 = (row0 + ix1) * 3;
-                let i01 = (row1 + ix0) * 3;
-                let i11 = (row1 + ix1) * 3;
-                let dst = (gate_row + lx) * 3;
-                for c in 0..3 {
-                    let top = delta_512[i00 + c] * itx + delta_512[i10 + c] * tx;
-                    let bot = delta_512[i01 + c] * itx + delta_512[i11 + c] * tx;
-                    delta_roi[dst + c] = (top * ity + bot * ty) * feather;
-                }
-                if let Some(bm) = &mut body_mask_roi {
-                    let m00 = mask_px[row0 + ix0];
-                    let m10 = mask_px[row0 + ix1];
-                    let m01 = mask_px[row1 + ix0];
-                    let m11 = mask_px[row1 + ix1];
-                    bm[gate_row + lx] = (m00 * itx + m10 * tx) * ity + (m01 * itx + m11 * tx) * ty;
-                }
+                delta_roi
+                    .par_chunks_exact_mut(rw * 3)
+                    .enumerate()
+                    .for_each(|(ly, d_row)| {
+                        let fy = ((ly as f64 + 0.5) * edge_f / rh_f - 0.5).clamp(0.0, max_e as f64);
+                        let iy0 = fy.floor() as usize;
+                        let iy1 = (iy0 + 1).min(max_e);
+                        let ty = (fy - iy0 as f64) as f32;
+                        let ity = 1.0 - ty;
+                        let row0 = iy0 * edge;
+                        let row1 = iy1 * edge;
+                        let gate_row = ly * rw;
+                        let wy = if do_feather {
+                            let dy = (ly as f32 + 0.5).min((rh - ly) as f32 - 0.5);
+                            let t_y = (dy / bh_f).clamp(0.0, 1.0);
+                            t_y * t_y * (3.0 - 2.0 * t_y)
+                        } else {
+                            1.0
+                        };
+                        for lx in 0..rw {
+                            if gate_roi[gate_row + lx] == 0 {
+                                continue;
+                            }
+                            let ix0 = x0s[lx];
+                            let ix1 = x1s[lx];
+                            let tx = xts[lx];
+                            let itx = 1.0 - tx;
+                            let m00 = mask_px[row0 + ix0];
+                            let m10 = mask_px[row0 + ix1];
+                            let m01 = mask_px[row1 + ix0];
+                            let m11 = mask_px[row1 + ix1];
+                            let mask_val =
+                                (m00 * itx + m10 * tx) * ity + (m01 * itx + m11 * tx) * ty;
+                            let alpha = (mask_val / 0.80).clamp(0.0, 1.0);
+                            if alpha <= 0.0 {
+                                continue;
+                            }
+                            let feather = if do_feather {
+                                let dx = (lx as f32 + 0.5).min((rw - lx) as f32 - 0.5);
+                                let t_x = (dx / bw_f).clamp(0.0, 1.0);
+                                (t_x * t_x * (3.0 - 2.0 * t_x)) * wy
+                            } else {
+                                1.0
+                            };
+                            let weight = alpha * feather;
+                            let i00 = (row0 + ix0) * 3;
+                            let i10 = (row0 + ix1) * 3;
+                            let i01 = (row1 + ix0) * 3;
+                            let i11 = (row1 + ix1) * 3;
+                            let dst = lx * 3;
+                            for c in 0..3 {
+                                let top = delta_512_ref[i00 + c] * itx + delta_512_ref[i10 + c] * tx;
+                                let bot = delta_512_ref[i01 + c] * itx + delta_512_ref[i11 + c] * tx;
+                                d_row[dst + c] = (top * ity + bot * ty) * weight;
+                            }
+                        }
+                    });
             }
         }
+        cached_512.push(CachedFeatureDelta512 {
+            roi_idx,
+            edge,
+            delta_512,
+            mask_512: mask_px.to_vec(),
+            wocan_512,
+        });
         patches.push(SparseDeltaPatch {
             rect,
             delta: delta_roi,
             body_mask: body_mask_roi,
+            wocan_mask: wocan_mask_roi,
+        });
+    }
+    Ok((patches, cached_512))
+}
+
+/// Project cached 512x512 (or 256x256) feature deltas onto a clipped full-resolution region tile.
+/// Samples using full-ROI UV coordinates so adjacent tiles are sub-pixel seamless without
+/// expanding the region cache beyond its requested viewport bounds.
+pub(super) fn sparse_deltas_from_cached(
+    cache: &Cache,
+    stage: usize,
+    cached_deltas: &[CachedFeatureDelta512],
+    cancel: &CancellationToken,
+) -> Result<Vec<SparseDeltaPatch>> {
+    let context = cache
+        .features
+        .as_ref()
+        .context("missing feature mask context")?;
+    let rois = context.rois(stage);
+    let do_feather = stage == 23 || ((stage == 8 || stage == 9) && rois.len() > 1);
+    let origin = context.origin;
+    let (w, h) = (cache.base.width, cache.base.height);
+    let reg_x0 = origin[0];
+    let reg_y0 = origin[1];
+    let reg_x1 = reg_x0 + w;
+    let reg_y1 = reg_y0 + h;
+    let mut patches = Vec::new();
+    for entry in cached_deltas {
+        cancel.check()?;
+        let Some(&roi) = rois.get(entry.roi_idx) else {
+            continue;
+        };
+        let [rl, rt, rr, rb] = roi.rect;
+        if rr <= rl || rb <= rt {
+            continue;
+        }
+        let cl = rl.max(reg_x0);
+        let ct = rt.max(reg_y0);
+        let cr = rr.min(reg_x1);
+        let cb = rb.min(reg_y1);
+        if cr <= cl || cb <= ct {
+            continue;
+        }
+        let edge = entry.edge;
+        let edge_f = edge as f64;
+        let max_e = edge.saturating_sub(1);
+        let full_rw = (rr - rl) as usize;
+        let full_rh = (rb - rt) as usize;
+        let full_rw_f = full_rw as f64;
+        let full_rh_f = full_rh as f64;
+        let cw = (cr - cl) as usize;
+        let ch = (cb - ct) as usize;
+        let off_x = (cl - rl) as usize;
+        let off_y = (ct - rt) as usize;
+
+        let mut x0s = Vec::with_capacity(cw);
+        let mut x1s = Vec::with_capacity(cw);
+        let mut xts = Vec::with_capacity(cw);
+        for dx in 0..cw {
+            let full_lx = off_x + dx;
+            let fx = ((full_lx as f64 + 0.5) * edge_f / full_rw_f - 0.5).clamp(0.0, max_e as f64);
+            let ix0 = fx.floor() as usize;
+            x0s.push(ix0);
+            x1s.push((ix0 + 1).min(max_e));
+            xts.push((fx - ix0 as f64) as f32);
+        }
+        let bw_f = (full_rw as f32 * 0.12).max(2.0);
+        let bh_f = (full_rh as f32 * 0.12).max(2.0);
+        let delta_512 = &entry.delta_512;
+        let mask_px = &entry.mask_512;
+
+        let mut delta_clip = vec![0.0f32; cw * ch * 3];
+        let mut body_mask_clip = if stage == 6 {
+            Some(vec![0.0f32; cw * ch])
+        } else {
+            None
+        };
+        let mut wocan_mask_clip = if entry.wocan_512.is_some() {
+            Some(vec![0.0f32; cw * ch])
+        } else {
+            None
+        };
+        if let Some(bm) = &mut body_mask_clip {
+            delta_clip
+                .par_chunks_exact_mut(cw * 3)
+                .zip(bm.par_chunks_exact_mut(cw))
+                .enumerate()
+                .for_each(|(dy, (d_row, bm_row))| {
+                    let full_ly = off_y + dy;
+                    let fy = ((full_ly as f64 + 0.5) * edge_f / full_rh_f - 0.5).clamp(0.0, max_e as f64);
+                    let iy0 = fy.floor() as usize;
+                    let iy1 = (iy0 + 1).min(max_e);
+                    let ty = (fy - iy0 as f64) as f32;
+                    let ity = 1.0 - ty;
+                    let row0 = iy0 * edge;
+                    let row1 = iy1 * edge;
+                    for dx in 0..cw {
+                        let ix0 = x0s[dx];
+                        let ix1 = x1s[dx];
+                        let m00 = mask_px[row0 + ix0];
+                        let m10 = mask_px[row0 + ix1];
+                        let m01 = mask_px[row1 + ix0];
+                        let m11 = mask_px[row1 + ix1];
+                        if m00 <= 0.0 && m10 <= 0.0 && m01 <= 0.0 && m11 <= 0.0 {
+                            continue;
+                        }
+                        let tx = xts[dx];
+                        let itx = 1.0 - tx;
+                        let mask_val = (m00 * itx + m10 * tx) * ity + (m01 * itx + m11 * tx) * ty;
+                        if mask_val <= 0.0 {
+                            continue;
+                        }
+                        let i00 = (row0 + ix0) * 3;
+                        let i10 = (row0 + ix1) * 3;
+                        let i01 = (row1 + ix0) * 3;
+                        let i11 = (row1 + ix1) * 3;
+                        let dst = dx * 3;
+                        for c in 0..3 {
+                            let top = delta_512[i00 + c] * itx + delta_512[i10 + c] * tx;
+                            let bot = delta_512[i01 + c] * itx + delta_512[i11 + c] * tx;
+                            d_row[dst + c] = top * ity + bot * ty;
+                        }
+                        bm_row[dx] = mask_val;
+                    }
+                });
+        } else if let Some(wm) = &mut wocan_mask_clip {
+            let w_src = entry.wocan_512.as_deref().unwrap();
+            delta_clip
+                .par_chunks_exact_mut(cw * 3)
+                .zip(wm.par_chunks_exact_mut(cw))
+                .enumerate()
+                .for_each(|(dy, (d_row, w_row))| {
+                    let full_ly = off_y + dy;
+                    let fy = ((full_ly as f64 + 0.5) * edge_f / full_rh_f - 0.5).clamp(0.0, max_e as f64);
+                    let iy0 = fy.floor() as usize;
+                    let iy1 = (iy0 + 1).min(max_e);
+                    let ty = (fy - iy0 as f64) as f32;
+                    let ity = 1.0 - ty;
+                    let row0 = iy0 * edge;
+                    let row1 = iy1 * edge;
+                    for dx in 0..cw {
+                        let ix0 = x0s[dx];
+                        let ix1 = x1s[dx];
+                        let m00 = mask_px[row0 + ix0];
+                        let m10 = mask_px[row0 + ix1];
+                        let m01 = mask_px[row1 + ix0];
+                        let m11 = mask_px[row1 + ix1];
+                        if m00 <= 0.0 && m10 <= 0.0 && m01 <= 0.0 && m11 <= 0.0 {
+                            continue;
+                        }
+                        let tx = xts[dx];
+                        let itx = 1.0 - tx;
+                        let mask_val = (m00 * itx + m10 * tx) * ity + (m01 * itx + m11 * tx) * ty;
+                        let alpha = (mask_val / 0.80).clamp(0.0, 1.0);
+                        if alpha <= 0.0 {
+                            continue;
+                        }
+                        let i00 = (row0 + ix0) * 3;
+                        let i10 = (row0 + ix1) * 3;
+                        let i01 = (row1 + ix0) * 3;
+                        let i11 = (row1 + ix1) * 3;
+                        let dst = dx * 3;
+                        for c in 0..3 {
+                            let top = delta_512[i00 + c] * itx + delta_512[i10 + c] * tx;
+                            let bot = delta_512[i01 + c] * itx + delta_512[i11 + c] * tx;
+                            d_row[dst + c] = (top * ity + bot * ty) * alpha;
+                        }
+                        let w00 = w_src[row0 + ix0];
+                        let w10 = w_src[row0 + ix1];
+                        let w01 = w_src[row1 + ix0];
+                        let w11 = w_src[row1 + ix1];
+                        w_row[dx] =
+                            ((w00 * itx + w10 * tx) * ity + (w01 * itx + w11 * tx) * ty)
+                                .clamp(0.0, 1.0);
+                    }
+                });
+        } else {
+            delta_clip
+                .par_chunks_exact_mut(cw * 3)
+                .enumerate()
+                .for_each(|(dy, d_row)| {
+                    let full_ly = off_y + dy;
+                    let fy = ((full_ly as f64 + 0.5) * edge_f / full_rh_f - 0.5).clamp(0.0, max_e as f64);
+                    let iy0 = fy.floor() as usize;
+                    let iy1 = (iy0 + 1).min(max_e);
+                    let ty = (fy - iy0 as f64) as f32;
+                    let ity = 1.0 - ty;
+                    let row0 = iy0 * edge;
+                    let row1 = iy1 * edge;
+                    let wy = if do_feather {
+                        let d_edge = (full_ly as f32 + 0.5).min((full_rh - full_ly) as f32 - 0.5);
+                        let t_y = (d_edge / bh_f).clamp(0.0, 1.0);
+                        t_y * t_y * (3.0 - 2.0 * t_y)
+                    } else {
+                        1.0
+                    };
+                    for dx in 0..cw {
+                        let ix0 = x0s[dx];
+                        let ix1 = x1s[dx];
+                        let m00 = mask_px[row0 + ix0];
+                        let m10 = mask_px[row0 + ix1];
+                        let m01 = mask_px[row1 + ix0];
+                        let m11 = mask_px[row1 + ix1];
+                        if m00 <= 0.0 && m10 <= 0.0 && m01 <= 0.0 && m11 <= 0.0 {
+                            continue;
+                        }
+                        let tx = xts[dx];
+                        let itx = 1.0 - tx;
+                        let mask_val = (m00 * itx + m10 * tx) * ity + (m01 * itx + m11 * tx) * ty;
+                        let alpha = (mask_val / 0.80).clamp(0.0, 1.0);
+                        if alpha <= 0.0 {
+                            continue;
+                        }
+                        let feather = if do_feather {
+                            let full_lx = off_x + dx;
+                            let d_edge = (full_lx as f32 + 0.5).min((full_rw - full_lx) as f32 - 0.5);
+                            let t_x = (d_edge / bw_f).clamp(0.0, 1.0);
+                            (t_x * t_x * (3.0 - 2.0 * t_x)) * wy
+                        } else {
+                            1.0
+                        };
+                        let weight = alpha * feather;
+                        let i00 = (row0 + ix0) * 3;
+                        let i10 = (row0 + ix1) * 3;
+                        let i01 = (row1 + ix0) * 3;
+                        let i11 = (row1 + ix1) * 3;
+                        let dst = dx * 3;
+                        for c in 0..3 {
+                            let top = delta_512[i00 + c] * itx + delta_512[i10 + c] * tx;
+                            let bot = delta_512[i01 + c] * itx + delta_512[i11 + c] * tx;
+                            d_row[dst + c] = (top * ity + bot * ty) * weight;
+                        }
+                    }
+                });
+        }
+        patches.push(SparseDeltaPatch {
+            rect: [cl - reg_x0, ct - reg_y0, cr - reg_x0, cb - reg_y0],
+            delta: delta_clip,
+            body_mask: body_mask_clip,
+            wocan_mask: wocan_mask_clip,
         });
     }
     Ok(patches)
@@ -1521,11 +2631,12 @@ mod tests {
                 rect: [0, 0, 4, 1],
                 delta: vec![0.6; 12],
                 body_mask: Some(masks.to_vec()),
+                wocan_mask: None,
             }]),
         })];
         for degree in 0..=100 {
             let mut source = vec![0.2; 12];
-            apply_sparse_stages(&mut source, 4, &stages, &[degree as f32], &[])?;
+            apply_sparse_stages(&mut source, 4, &stages, &[degree as f32], 0.0, &[], true)?;
             for (i, m) in masks.iter().copied().enumerate() {
                 let ratio = if m == 0.0 {
                     0.0
@@ -1623,5 +2734,78 @@ mod tests {
         assert_eq!(bilinear(0.5, 0.5, 2, 2, |x, y| a[y * 2 + x]), 1.5);
         assert_eq!(bilinear(-9.0, 9.0, 2, 2, |x, y| a[y * 2 + x]), 2.0);
         assert_eq!(bilinear(0.3, 0.8, 2, 2, |_, _| 0.375), 0.375);
+    }
+
+    #[test]
+    fn wocan_keep_protects_pretarsal_pixels_while_removing_eyebag() -> Result<()> {
+        // 2 pixels: pixel 0 is pretarsal 卧蚕 (wocan=1.0), pixel 1 is lower eye-bag (wocan=0.0)
+        let stages = [Some(Stage {
+            upstream: vec![],
+            data: StageData::Sparse(vec![SparseDeltaPatch {
+                rect: [0, 0, 2, 1],
+                delta: vec![0.30; 6],
+                body_mask: None,
+                wocan_mask: Some(vec![1.0, 0.0]),
+            }]),
+        })];
+        let mut src_no_keep = vec![0.40; 6];
+        apply_sparse_stages(&mut src_no_keep, 2, &stages, &[100.0], 0.0, &[], true)?;
+        assert!((src_no_keep[0] - 0.70).abs() < 1e-5);
+        assert!((src_no_keep[3] - 0.70).abs() < 1e-5);
+
+        let mut src_keep = vec![0.40; 6];
+        apply_sparse_stages(&mut src_keep, 2, &stages, &[100.0], 1.0, &[], true)?;
+        assert!((src_keep[0] - 0.40).abs() < 1e-5, "wocan pixel must stay preserved");
+        assert!((src_keep[3] - 0.70).abs() < 1e-5, "lower eyebag pixel must stay removed");
+        Ok(())
+    }
+
+    #[test]
+    fn body_blemish_extracts_separate_connected_component_rois() -> Result<()> {
+        let (w, h) = (160u32, 200u32);
+        let mut a = (*analysis(w, h)).clone();
+        let mut bank = vec![0u8; w as usize * h as usize * 68];
+        // Two separated exposed arms: left (x 10..40, y 70..140) and right (x 120..150, y 70..140)
+        for y in 70..140 {
+            for x in 10..40 {
+                bank[(y * w as usize + x) * 68 + 4] = 220;
+            }
+            for x in 120..150 {
+                bank[(y * w as usize + x) * 68 + 4] = 220;
+            }
+        }
+        a.local_tone_bank = Some(bank);
+        let c = Context::new(Arc::new(a), &AdjustParams::default(), (w, h))?;
+        let rois = c.rois(8);
+        assert!(rois.len() >= 2, "expected separate connected-component body blemish ROIs, got {}", rois.len());
+        assert!(rois[0].rect[2] - rois[0].rect[0] < 120, "body blemish ROI should be tight local crop");
+        Ok(())
+    }
+
+    #[test]
+    fn strict_mole_landmark_protection_blocks_nostrils_and_eyes() {
+        let mut lm = vec![[128.0f32, 128.0f32]; 106];
+        // Nose wings & nostrils
+        lm[72] = [128.0, 96.0];
+        lm[77] = [110.0, 140.0];
+        lm[78] = [118.0, 144.0];
+        lm[79] = [122.0, 145.0];
+        lm[80] = [128.0, 146.0];
+        lm[83] = [146.0, 140.0];
+        lm[84] = [134.0, 145.0];
+        lm[85] = [138.0, 144.0];
+        // Left & right eyes
+        for i in 33..43 {
+            lm[i] = [92.0 + (i - 33) as f32 * 2.0, 96.0 + ((i % 2) as f32) * 8.0];
+        }
+        for i in 87..97 {
+            lm[i] = [148.0 + (i - 87) as f32 * 2.0, 96.0 + ((i % 2) as f32) * 8.0];
+        }
+        let prot = rasterize_strict_mole_landmark_protection(&lm, 256);
+        // Left & right nostrils must be fully protected
+        assert!(prot[144 * 256 + 120] > 0.95, "left nostril must be protected");
+        assert!(prot[144 * 256 + 136] > 0.95, "right nostril must be protected");
+        // Cheek far from organs must remain unprotected (0.0) so real cheek moles are removed
+        assert_eq!(prot[165 * 256 + 70], 0.0, "clean cheek skin must allow mole removal");
     }
 }

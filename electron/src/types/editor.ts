@@ -406,6 +406,12 @@ export interface PixelMasterElectronApi {
   applyRemove(opJson: string): Promise<number>;
   liquifyCommand(cmdJson: string): Promise<string>;
   liquifyFreezeOverlay(): Promise<{ width: number; height: number; rgba: Uint8Array } | null>;
+  computeWarpGrid(req: {
+    baseParamsJson: string;
+    liveParamsJson: string;
+    gridW?: number;
+    gridH?: number;
+  }): Promise<{ width: number; height: number; data: Uint8Array } | null>;
   repairCommand(cmdJson: string): Promise<string>;
   autoStraighten(paramsJson: string): Promise<number>;
   pickPointColor(nx: number, ny: number, paramsJson: string): Promise<number[]>;

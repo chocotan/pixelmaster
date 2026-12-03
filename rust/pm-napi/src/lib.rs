@@ -154,6 +154,13 @@ pub struct OverlayOutput {
 }
 
 #[napi(object)]
+pub struct WarpGridOutput {
+    pub width: u32,
+    pub height: u32,
+    pub data: Buffer,
+}
+
+#[napi(object)]
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResult {
@@ -440,6 +447,33 @@ impl PixelMasterBridge {
                 height: f.height,
                 rgba: Buffer::from(f.rgba),
             }))
+        })
+        .await
+    }
+    #[napi]
+    pub async fn compute_warp_grid(
+        &self,
+        base_params_json: String,
+        live_params_json: String,
+        grid_w: u32,
+        grid_h: u32,
+    ) -> Result<Option<WarpGridOutput>> {
+        self.with_session(move |s| {
+            let base_p = parse_params(&base_params_json)?;
+            let live_p = parse_params(&live_params_json)?;
+            Ok(s.compute_warp_grid(&base_p, &live_p, grid_w, grid_h)?.map(
+                |(width, height, floats)| {
+                    let mut bytes = Vec::with_capacity(floats.len() * 4);
+                    for v in floats {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    WarpGridOutput {
+                        width,
+                        height,
+                        data: Buffer::from(bytes),
+                    }
+                },
+            ))
         })
         .await
     }

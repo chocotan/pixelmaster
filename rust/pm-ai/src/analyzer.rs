@@ -398,16 +398,26 @@ fn refine_tone_bank(bank: &mut [u8], envelope: &[u8]) {
     }
 }
 
+static F16_SRGB_LUT: std::sync::LazyLock<[f32; 65536]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|bits| {
+        let v = half::f16::from_bits(bits as u16).to_f32().clamp(0.0, 1.0);
+        pm_engine::linear_to_srgb(v)
+    })
+});
+
+static F16_DIRECT_LUT: std::sync::LazyLock<[f32; 65536]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|bits| half::f16::from_bits(bits as u16).to_f32().clamp(0.0, 1.0))
+});
+
+#[inline]
 fn decoded_rgb_channel(decoded: &pm_engine::DecodedImage, x: u32, y: u32, channel: usize) -> f32 {
     let offset = (y as usize * decoded.width as usize + x as usize) * 8 + channel * 2;
-    let mut value =
-        half::f16::from_le_bytes([decoded.pixels_f16[offset], decoded.pixels_f16[offset + 1]])
-            .to_f32()
-            .clamp(0.0, 1.0);
+    let bits = u16::from_le_bytes([decoded.pixels_f16[offset], decoded.pixels_f16[offset + 1]]) as usize;
     if decoded.is_linear() {
-        value = pm_engine::linear_to_srgb(value);
+        F16_SRGB_LUT[bits]
+    } else {
+        F16_DIRECT_LUT[bits]
     }
-    value
 }
 
 fn proxy_dimensions(source_width: u32, source_height: u32) -> Result<(u32, u32)> {
@@ -491,29 +501,56 @@ fn analysis_proxy(decoded: &pm_engine::DecodedImage) -> Result<image::RgbImage> 
                 / destination_len.saturating_sub(1) as f32
         }
     };
-    let mut rgb = image::RgbImage::new(width, height);
+    let lut: &[f32; 65536] = if decoded.is_linear() {
+        &*F16_SRGB_LUT
+    } else {
+        &*F16_DIRECT_LUT
+    };
+    let src_bytes = &decoded.pixels_f16;
+    let src_w = source_width as usize;
+    let dst_w = width as usize;
+    let mut x0s = Vec::with_capacity(dst_w);
+    let mut x1s = Vec::with_capacity(dst_w);
+    let mut txs = Vec::with_capacity(dst_w);
+    for x in 0..width {
+        let sx = source_coordinate(x, width, source_width);
+        let x0 = sx.floor() as usize;
+        let x1 = (x0 + 1).min(src_w - 1);
+        x0s.push(x0 * 8);
+        x1s.push(x1 * 8);
+        txs.push(sx - x0 as f32);
+    }
+    let mut raw = vec![0u8; dst_w * height as usize * 3];
     for y in 0..height {
-        let source_y = source_coordinate(y, height, source_height);
-        let y0 = source_y.floor() as u32;
-        let y1 = (y0 + 1).min(source_height - 1);
-        let ty = source_y - y0 as f32;
-        for x in 0..width {
-            let source_x = source_coordinate(x, width, source_width);
-            let x0 = source_x.floor() as u32;
-            let x1 = (x0 + 1).min(source_width - 1);
-            let tx = source_x - x0 as f32;
-            let mut pixel = [0u8; 3];
-            for (channel, output) in pixel.iter_mut().enumerate() {
-                let top = decoded_rgb_channel(decoded, x0, y0, channel) * (1.0 - tx)
-                    + decoded_rgb_channel(decoded, x1, y0, channel) * tx;
-                let bottom = decoded_rgb_channel(decoded, x0, y1, channel) * (1.0 - tx)
-                    + decoded_rgb_channel(decoded, x1, y1, channel) * tx;
-                *output = ((top * (1.0 - ty) + bottom * ty) * 255.0).round() as u8;
+        let sy = source_coordinate(y, height, source_height);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(source_height as usize - 1);
+        let ty = sy - y0 as f32;
+        let ity = 1.0 - ty;
+        let row0 = y0 * src_w * 8;
+        let row1 = y1 * src_w * 8;
+        let dst_row = y as usize * dst_w * 3;
+        for x in 0..dst_w {
+            let tx = txs[x];
+            let itx = 1.0 - tx;
+            let p00 = row0 + x0s[x];
+            let p10 = row0 + x1s[x];
+            let p01 = row1 + x0s[x];
+            let p11 = row1 + x1s[x];
+            let d = dst_row + x * 3;
+            for c in 0..3 {
+                let off = c * 2;
+                let v00 = lut[u16::from_le_bytes([src_bytes[p00 + off], src_bytes[p00 + off + 1]]) as usize];
+                let v10 = lut[u16::from_le_bytes([src_bytes[p10 + off], src_bytes[p10 + off + 1]]) as usize];
+                let v01 = lut[u16::from_le_bytes([src_bytes[p01 + off], src_bytes[p01 + off + 1]]) as usize];
+                let v11 = lut[u16::from_le_bytes([src_bytes[p11 + off], src_bytes[p11 + off + 1]]) as usize];
+                let top = v00 * itx + v10 * tx;
+                let bot = v01 * itx + v11 * tx;
+                raw[d + c] = ((top * ity + bot * ty) * 255.0).round() as u8;
             }
-            rgb.put_pixel(x, y, image::Rgb(pixel));
         }
     }
-    Ok(rgb)
+    image::RgbImage::from_raw(width, height, raw).context("analysis proxy extent mismatch")
 }
 
 #[derive(Debug, Clone, Copy)]

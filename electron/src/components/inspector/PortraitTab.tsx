@@ -261,12 +261,6 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           checked={params.retouchQuzhi > 0.5}
           onChange={(v) => onParamsChange({ ...params, retouchQuzhi: v ? 100 : 0 }, true, 'retouchQuzhi')}
         />
-        <TuringSwitch
-          label="妆容保护"
-          hint="祛除瑕疵时自动避开眼影、腮红与眉眼唇妆区域"
-          checked={params.makeupProtect > 0.5}
-          onChange={(v) => onParamsChange({ ...params, makeupProtect: v ? 100 : 0 }, true, 'makeupProtect')}
-        />
         <ResetSlider
           label="祛抬头纹"
           isAi
@@ -312,16 +306,6 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
         />
         {subExpand.yandai && (
           <div className="pl-3 border-l border-[#2A2A32]">
-            <ResetSlider
-              label="卧蚕提亮"
-              isAi
-              value={params.silkworm}
-              min={0}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, silkworm: v }, c, 'silkworm')}
-            />
             <ResetSlider
               label="卧蚕保留"
               isAi

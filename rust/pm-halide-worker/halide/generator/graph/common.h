@@ -100,6 +100,8 @@ inline constexpr int kDistortion = 1755;
 inline constexpr int kChromaticAberration = 1756;
 inline constexpr int kKeystoneV = 1757;
 inline constexpr int kKeystoneH = 1758;
+inline constexpr int kPixCakeWbMatrixBase = 1759;
+inline constexpr int kPixCakeWbEnabled = 1768;
 
 inline Expr finite_or_zero(Expr value) {
   return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);
@@ -109,6 +111,12 @@ inline Expr linear_to_srgb(Expr value) {
   value = max(value, 0.0f);
   return select(value <= 0.0031308f, value * 12.92f,
                 1.055f * pow(value, 1.0f / 2.4f) - 0.055f);
+}
+
+inline Expr srgb_to_linear(Expr value) {
+  value = clamp(value, 0.0f, 1.0f);
+  return select(value <= 0.04045f, value / 12.92f,
+                pow(max((value + 0.055f) / 1.055f, 0.0f), 2.4f));
 }
 
 inline Expr smooth_unit(Expr value) {
@@ -379,6 +387,259 @@ inline Expr exposure_highlight_luma(Expr luma, Expr gain) {
   Expr shaped = clamp(lightcraft_display_shoulder(value) / 0.9875f, 0.0f, 1.0f);
   // Fade the endpoint-normalized shoulder in continuously at EV=0.
   return lerp(value, shaped, clamp(gain - 1.0f, 0.0f, 1.0f));
+}
+
+// Hue-preserving RGB tone mapping helper returning 3 channel Exprs from a single
+// scalar curve so max/min evaluations are never duplicated across R/G/B.
+template <typename MapFn>
+inline std::array<Expr, 3> pixcake_hue_preserve_rgb(Expr r, Expr g, Expr b,
+                                                    MapFn &&map_scalar) {
+  Expr cr = max(finite_or_zero(r), 0.0f);
+  Expr cg = max(finite_or_zero(g), 0.0f);
+  Expr cb = max(finite_or_zero(b), 0.0f);
+  Expr mx = max(cr, max(cg, cb));
+  Expr mn = min(cr, min(cg, cb));
+  Expr mx1 = map_scalar(mx);
+  Expr mn1 = map_scalar(mn);
+  Expr span = mx - mn;
+  Expr slope = select(span > 1e-6f, (mx1 - mn1) / max(span, 1e-6f), 0.0f);
+  Expr r1 = max(finite_or_zero(select(span > 1e-6f, mn1 + (cr - mn) * slope, mx1)), 0.0f);
+  Expr g1 = max(finite_or_zero(select(span > 1e-6f, mn1 + (cg - mn) * slope, mx1)), 0.0f);
+  Expr b1 = max(finite_or_zero(select(span > 1e-6f, mn1 + (cb - mn) * slope, mx1)), 0.0f);
+  return {r1, g1, b1};
+}
+
+// Linear Let-binding builder so closed-form tone curve helpers remain small DAGs
+// instead of duplicating parameter subtrees inside Halide Simplifier / PTX codegen.
+struct GraphLets {
+  std::vector<std::pair<std::string, Expr>> defs;
+  Expr bind(Expr e, const char *prefix = "pm_let") {
+    std::string name = Internal::unique_name(prefix);
+    Type ty = e.type();
+    defs.emplace_back(std::move(name), std::move(e));
+    return Internal::Variable::make(ty, defs.back().first);
+  }
+  Expr finish(Expr e) const {
+    for (auto it = defs.rbegin(); it != defs.rend(); ++it) {
+      e = Internal::Let::make(it->first, it->second, e);
+    }
+    return e;
+  }
+};
+
+// Single 0..2 EV PixCake SIMDExposure Hermite shoulder pass in ProPhoto ei space.
+inline Expr pixcake_hermite_2ev_pass(Expr x, Expr seg_ev) {
+  GraphLets lets;
+  Expr xc = lets.bind(clamp(finite_or_zero(x), 0.0f, 1.0f), "h2_x");
+  Expr ev = lets.bind(clamp(seg_ev, 0.0f, 2.0f), "h2_ev");
+  Expr g = lets.bind(pow(1.37035096f, ev), "h2_g");
+  Expr xk = lets.bind(0.5f / max(g, 1.0f), "h2_xk");
+  Expr dx = lets.bind(max(1.0f - xk, 1e-4f), "h2_dx");
+  Expr s_end = max(0.10f, 1.0f / (1.0f + 12.0f * (g - 1.0f)));
+  Expr u = lets.bind(pow(xc, 0.45454544f), "h2_u");
+  Expr t = lets.bind(clamp((u - xk) / dx, 0.0f, 1.0f), "h2_t");
+  Expr omt = lets.bind(1.0f - t, "h2_omt");
+  Expr h = omt * omt * (0.5f * (1.0f + 2.0f * t) + g * dx * t) +
+           t * t * ((3.0f - 2.0f * t) - s_end * dx * omt);
+  Expr yg = select(u <= xk, g * u, h);
+  Expr mapped = pow(clamp(yg, 0.0f, 1.0f), 2.2f);
+  return lets.finish(select(ev <= 1e-5f, xc, mapped));
+}
+
+// Exact PixCake SIMDExposure (0x14671fef0 & 0x1453d4100) in ProPhoto ei space:
+// positive EV chains up to three 2-EV Hermite shoulder passes; negative EV inverts
+// up to 1 EV of the Hermite curve via 4 Newton steps followed by linear 2^-(|ev|-1).
+inline Expr pixcake_exposure_scalar(Expr x, Expr ev) {
+  GraphLets lets;
+  Expr x_in = lets.bind(max(finite_or_zero(x), 0.0f), "exp_x");
+  Expr xc = lets.bind(clamp(x_in, 0.0f, 1.0f), "exp_xc");
+  Expr cev = lets.bind(clamp(ev, -5.0f, 5.0f), "exp_cev");
+  // Positive EV: chained 2-EV Hermite shoulder passes (exact 0x14671fef0).
+  Expr s1 = clamp(cev, 0.0f, 2.0f);
+  Expr s2 = clamp(cev - 2.0f, 0.0f, 2.0f);
+  Expr s3 = clamp(cev - 4.0f, 0.0f, 2.0f);
+  Expr p1 = lets.bind(pixcake_hermite_2ev_pass(xc, s1), "exp_p1");
+  Expr p2 = lets.bind(select(s2 > 1e-5f, pixcake_hermite_2ev_pass(p1, s2), p1), "exp_p2");
+  Expr pos_val = select(s3 > 1e-5f, pixcake_hermite_2ev_pass(p2, s3), p2);
+  // Negative EV: invert Hermite pass for min(1, -ev), then linear scale for remainder.
+  Expr abs_neg = lets.bind(max(-cev, 0.0f), "exp_an");
+  Expr inv_seg = lets.bind(min(abs_neg, 1.0f), "exp_is");
+  Expr lin_seg = max(abs_neg - 1.0f, 0.0f);
+  Expr g_inv = pow(1.37035096f, inv_seg);
+  Expr y = lets.bind(clamp(xc / max(pow(g_inv, 2.2f), 1.0f), 0.0f, 1.0f), "exp_y0");
+  for (int it = 0; it < 4; ++it) {
+    Expr fy = lets.bind(pixcake_hermite_2ev_pass(y, inv_seg), "exp_fy");
+    Expr y_hi = lets.bind(min(y + 1e-4f, 1.0f), "exp_yh");
+    Expr fy_hi = pixcake_hermite_2ev_pass(y_hi, inv_seg);
+    Expr df = max((fy_hi - fy) / max(y_hi - y, 1e-6f), 0.05f);
+    y = lets.bind(clamp(y - (fy - xc) / df, 0.0f, 1.0f), "exp_yn");
+  }
+  Expr neg_val = y * pow(2.0f, -lin_seg);
+  return lets.finish(
+      select(abs(cev) <= 1e-5f, x_in, cev > 0.0f, pos_val, neg_val));
+}
+
+// Exact PixCake / Tuling Whites curve in ProPhoto ei space:
+// negative whites: p = sqrt(3)^(-2w), y = x + (x^p - x) * x;
+// positive whites: white-point stretch y = clamp(x * (1 + 1.25 * w * x^0.80), 0, 1).
+inline Expr pixcake_whites_scalar(Expr x, Expr whites) {
+  GraphLets lets;
+  Expr x_in = lets.bind(max(finite_or_zero(x), 0.0f), "wh_x");
+  Expr w = lets.bind(clamp(whites / 100.0f, -1.0f, 1.0f), "wh_w");
+  Expr xc = lets.bind(clamp(x_in, 0.0f, 1.0f), "wh_xc");
+  Expr p_neg = pow(1.7320508f, max(-2.0f * w, 0.0f));
+  Expr y_neg = xc + (pow(max(xc, 1e-7f), p_neg) - xc) * xc;
+  Expr y_pos =
+      clamp(xc * (1.0f + 1.25f * max(w, 0.0f) * pow(max(xc, 1e-7f), 0.80f)),
+            0.0f, 1.0f);
+  Expr mapped = select(w < 0.0f, y_neg, y_pos);
+  return lets.finish(select(abs(w) <= 1e-5f || x_in > 1.0f, x_in, mapped));
+}
+
+// Exact PixCake (0x14671fdad) / Tuling (p610_1 LrPreProcess) Blacks curve in ProPhoto ei:
+// positive blacks: exp2 rational shadow lift; negative blacks: C1 quadratic toe (t = 0.04*|b|).
+inline Expr pixcake_blacks_scalar(Expr x, Expr blacks) {
+  GraphLets lets;
+  Expr x_in = lets.bind(max(finite_or_zero(x), 0.0f), "bk_x");
+  Expr bk = lets.bind(clamp(blacks / 100.0f, -1.0f, 1.0f), "bk_n");
+  Expr xc = lets.bind(clamp(x_in, 0.0f, 1.0f), "bk_xc");
+  Expr t_pos = lets.bind(max(bk, 0.0f), "bk_tp");
+  Expr bp = min(3.0f, 4.0f - 2.0f * t_pos);
+  Expr p = pow(2.0f, -bp);
+  Expr q = pow(2.0f, -(4.0f * t_pos + bp));
+  Expr r = ((xc + p) / (1.0f + p)) / max((xc + q) / (1.0f + q), 1e-6f) * xc;
+  Expr y_pos = r + (xc - r) * xc;
+  Expr bn = lets.bind(max(-bk, 0.0f), "bk_bn");
+  Expr t_neg = lets.bind(0.04f * bn, "bk_tn");
+  Expr m_neg = lets.bind(min(t_neg, 0.05f), "bk_mn");
+  Expr s_neg = lets.bind(max(1.0f - t_neg, 1e-4f), "bk_sn");
+  Expr k_neg = 1.0f / (4.0f * max(m_neg, 0.0004f) * s_neg);
+  Expr pivot = 2.0f * m_neg;
+  Expr y_neg = select(xc >= pivot, max((xc - t_neg) / s_neg, 0.0f),
+                      k_neg * xc * xc);
+  Expr mapped = clamp(select(bk > 0.0f, y_pos, y_neg), 0.0f, 1.0f);
+  return lets.finish(select(abs(bk) <= 1e-5f || x_in > 1.0f, x_in, mapped));
+}
+
+inline Expr pixcake_contrast_scalar(Expr x, Expr contrast) {
+  GraphLets lets;
+  Expr x_in = lets.bind(x, "con_x");
+  Expr c = lets.bind(clamp(contrast / 100.0f, -1.0f, 1.0f), "con_c");
+  // Pivot 0.18 middle gray: gamma_mid = -ln(2)/ln(0.18), inv_gamma_mid = 1/gamma_mid.
+  constexpr float kGammaMid = 0.40421566f;
+  constexpr float kInvGammaMid = 2.4739269f;
+  Expr xc = clamp(x_in, 0.0f, 1.0f);
+  Expr u = lets.bind(pow(max(xc, 0.0f), kGammaMid), "con_u");
+  Expr lo_half = lets.bind(u <= 0.5f, "con_lo");
+  // Positive contrast: C1 piecewise quadratic S-curve locked at 0, 0.5, 1.
+  Expr d_quad = select(lo_half, 4.0f * (u - 0.25f), 4.0f * (u - 0.75f));
+  Expr s_quad = select(lo_half, d_quad * d_quad - 1.0f, 1.0f - d_quad * d_quad);
+  Expr u_pos = u + 0.095f * c * s_quad;
+  // Negative contrast: hyperbolic compression toward 0.5 pivot locked at 0, 0.5, 1.
+  Expr a = lets.bind(exp(min(c, 0.0f)), "con_a");
+  Expr du = lets.bind(select(lo_half, u, u - 0.5f), "con_du");
+  Expr base = select(lo_half, 0.0f, 0.5f);
+  Expr num = select(lo_half, 0.5f, 0.5f * a) * du;
+  Expr den =
+      select(lo_half, 0.5f * a - (a - 1.0f) * du, (a - 1.0f) * du + 0.5f);
+  Expr u_neg = base + num / max(den, 1e-5f);
+  Expr u_out = clamp(select(c > 0.0f, u_pos, u_neg), 0.0f, 1.0f);
+  Expr mapped = pow(u_out, kInvGammaMid);
+  return lets.finish(select(abs(c) <= 1e-5f || x_in > 1.0f, x_in, mapped));
+}
+
+// Endpoint-locked Möbius brightness in display-encoded space with HSV
+// saturation preservation (75% mapped saturation + 25% original saturation).
+inline std::array<Expr, 3> pixcake_brightness_rgb(Expr r, Expr g, Expr b,
+                                                  Expr brightness) {
+  GraphLets lets;
+  Expr r_in = lets.bind(r, "br_r");
+  Expr g_in = lets.bind(g, "br_g");
+  Expr b_in = lets.bind(b, "br_b");
+  Expr b_norm = lets.bind(clamp(brightness / 100.0f, -1.0f, 1.0f), "br_bn");
+  Expr active = lets.bind(abs(b_norm) > 1e-5f, "br_act");
+  Expr k = lets.bind(exp(b_norm * 1.8f), "br_k");
+  Expr km1 = lets.bind(k - 1.0f, "br_km1");
+  Expr sr = lets.bind(linear_to_srgb(clamp(r_in, 0.0f, 1.0f)), "br_sr");
+  Expr sg = lets.bind(linear_to_srgb(clamp(g_in, 0.0f, 1.0f)), "br_sg");
+  Expr sb = lets.bind(linear_to_srgb(clamp(b_in, 0.0f, 1.0f)), "br_sb");
+  Expr r1 = lets.bind((k * sr) / max(km1 * sr + 1.0f, 1e-5f), "br_r1");
+  Expr g1 = lets.bind((k * sg) / max(km1 * sg + 1.0f, 1e-5f), "br_g1");
+  Expr b1 = lets.bind((k * sb) / max(km1 * sb + 1.0f, 1e-5f), "br_b1");
+  Expr mx0 = lets.bind(max(sr, max(sg, sb)), "br_mx0");
+  Expr mn0 = min(sr, min(sg, sb));
+  Expr mx1 = lets.bind(max(r1, max(g1, b1)), "br_mx1");
+  Expr mn1 = min(r1, min(g1, b1));
+  Expr sat0 = 1.0f - mn0 / (mx0 + 1e-6f);
+  Expr sat1 = 1.0f - mn1 / (mx1 + 1e-6f);
+  Expr sat_out = lets.bind(0.75f * sat1 + 0.25f * sat0, "br_sat");
+  Expr span0 = lets.bind(mx0 - mn0, "br_sp0");
+  auto finish_ch = [&](Expr orig_c, Expr sc) {
+    Expr out_s = clamp(
+        select(span0 > 1e-6f,
+               mx1 * (1.0f - sat_out * (mx0 - sc) / max(span0, 1e-6f)), mx1),
+        0.0f, 1.0f);
+    Expr out_lin = select(orig_c > 1.0f, orig_c, srgb_to_linear(out_s));
+    return lets.finish(
+        select(active, max(finite_or_zero(out_lin), 0.0f), orig_c));
+  };
+  return {finish_ch(r_in, sr), finish_ch(g_in, sg), finish_ch(b_in, sb)};
+}
+
+// Log-luminance Highlights and Shadows mapping with soft boundary rolloff
+// near black/white, matching live WebGL2 preview curves cleanly without halos.
+inline Expr pixcake_tonemap_hl_sh_luma(Expr luma, Expr guide_luma,
+                                       Expr guide_base_luma, Expr low_ev,
+                                       Expr median_ev, Expr high_ev,
+                                       Expr highlights, Expr shadows) {
+  (void)guide_base_luma;
+  GraphLets lets;
+  Expr l_in = lets.bind(luma, "hl_l");
+  Expr h = lets.bind(clamp(highlights / 100.0f, -1.0f, 1.0f), "hl_h");
+  Expr s = lets.bind(clamp(shadows / 100.0f, -1.0f, 1.0f), "hl_s");
+  constexpr float kEps = 1.0f / 4096.0f;
+  constexpr float kLn2 = 0.69314718056f;
+  Expr log_l = lets.bind(log(max(finite_or_zero(l_in), 0.0f) + kEps), "hl_ll");
+  Expr log_g =
+      lets.bind(log(max(finite_or_zero(guide_luma), 0.0f) + kEps), "hl_lg");
+
+  Expr low_a = min(low_ev, median_ev - 2.0f) * kLn2;
+  Expr med_a = lets.bind(median_ev * kLn2, "hl_ma");
+  Expr high_a = max(high_ev, median_ev + 2.0f) * kLn2;
+  Expr u = lets.bind(
+      select(log_g <= med_a,
+             0.5f * clamp((log_g - low_a) / max(med_a - low_a, 1e-4f), 0.0f,
+                          1.0f),
+             0.5f + 0.5f * clamp((log_g - med_a) / max(high_a - med_a, 1e-4f),
+                                 0.0f, 1.0f)),
+      "hl_u");
+  Expr u2 = lets.bind(u * u, "hl_u2");
+  Expr u4 = u2 * u2;
+  Expr u8 = u4 * u4;
+  Expr iu = lets.bind(1.0f - u, "hl_iu");
+  Expr iu2 = lets.bind(iu * iu, "hl_iu2");
+  Expr iu3 = lets.bind(iu * iu2, "hl_iu3");
+  Expr iu4 = iu2 * iu2;
+  Expr iu8 = iu4 * iu4;
+
+  Expr w_hi = lets.bind(select(h < 0.0f, u2 * (1.0f - 0.35f * u8), u2), "hl_wh");
+  Expr w_sh =
+      lets.bind(select(s > 0.0f, iu3 * (0.5f + 0.5f * (1.0f - iu8)), iu3),
+                "hl_ws");
+  Expr delta = lets.bind(h * 0.95f * w_hi + s * 1.35f * w_sh, "hl_d");
+
+  // Soft log-space boundary damping near logL=0 (white) and logL=-12 (black).
+  Expr pos_t =
+      clamp((log_l + 1.35f * delta) / max(1.35f * delta, 1e-5f), 0.0f, 1.0f);
+  Expr neg_t = clamp(
+      (-12.0f - 1.35f * delta - log_l) / max(-1.35f * delta, 1e-5f), 0.0f, 1.0f);
+  Expr damped = select(delta > 0.0f && log_l > -1.35f * delta,
+                       delta * (1.0f - pos_t * pos_t),
+                       delta < 0.0f && log_l < -12.0f - 1.35f * delta,
+                       delta * (1.0f - neg_t * neg_t), delta);
+  Expr mapped = max(exp(log_l + damped) - kEps, 0.0f);
+  return lets.finish(
+      select(abs(h) <= 1e-5f && abs(s) <= 1e-5f, l_in, mapped));
 }
 
 } // namespace pixelmaster::graph
