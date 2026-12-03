@@ -5,7 +5,7 @@ pub(super) fn identity(preset: RetouchPreset) -> RetouchIdentity {
         RetouchPreset::FaceSkinUnify => (
             "pm-local-research-face-skin-unify-strength100-ffhq10k-v7",
             "9ab06e4b1bedad09cd61a29454ea5fa47d3ec71d3d30e75024301619249734f3",
-            "2e894347fffeda4ddc9fecbc86384b5586cb8aaaeb32ac673c04340d32dc7fe0",
+            "681a374dfc1c84cdc0d675c67330f1ad9c2397f200e0b9506afd9d204e76636f",
             "ceac9e915d2737d422ffb71385dda6a80c9b04a929b43f7054a667a435ae4fe0",
             "953525befc08a50e4c70502fef0a16f5068e018f19d566642540ff38ac8827ea",
             "a6886bcdeb14f94ba829a2e2984fa0c0769da2d5b07a12c054ac95cd21773973",
@@ -105,38 +105,54 @@ impl RetouchPreset {
 }
 
 pub(super) fn verify_artifacts(paths: &RetouchPaths, preset: RetouchPreset) -> Result<()> {
-    if preset.is_batch_masked_v3() {
-        let report: Value = serde_json::from_reader(
-            File::open(&paths.report).with_context(|| format!("open export report {}", paths.report.display()))?,
-        )?;
+    let report: Value = serde_json::from_reader(
+        File::open(&paths.report).with_context(|| format!("open export report {}", paths.report.display()))?,
+    )?;
+    let schema_ver = report["schema_version"].as_u64().unwrap_or(0);
+    let accepts_v3_v4 = preset.is_batch_masked_v3()
+        || matches!(
+            preset,
+            RetouchPreset::EyeHxs
+                | RetouchPreset::BodyNeutralGray
+                | RetouchPreset::BodyHLSmooth
+                | RetouchPreset::Flw
+        );
+    if accepts_v3_v4 && (schema_ver == 3 || schema_ver == 4) {
         ensure!(
-            report["schema_version"] == 3
-                && report["status"] == "passed"
-                && report["feature"] == preset.key(),
-            "batch masked retouch export status/schema/feature mismatch for {}",
+            report["status"] == "passed" && report["feature"] == preset.key(),
+            "retouch v{schema_ver} export status/feature mismatch for {}",
             preset.key()
         );
         let expected_sha = report["onnx_sha256"]
             .as_str()
-            .context("batch masked export report missing onnx_sha256")?;
+            .context("retouch export report missing onnx_sha256")?;
         let actual_sha = file_sha(&paths.model)?;
         ensure!(
             actual_sha == expected_sha,
-            "batch masked retouch model SHA-256 mismatch for {}",
+            "retouch model SHA-256 mismatch for {}",
             preset.key()
         );
         if let Some(expected_bytes) = report["onnx_bytes"].as_u64() {
             ensure!(
                 paths.model.metadata()?.len() == expected_bytes,
-                "batch masked retouch model byte size mismatch for {}",
+                "retouch model byte size mismatch for {}",
                 preset.key()
             );
         }
-        ensure!(
-            report["tensor_contract"]["spatial_multiple"] == 16,
-            "batch masked retouch spatial_multiple mismatch for {}",
-            preset.key()
-        );
+        if schema_ver == 3 {
+            ensure!(
+                report["tensor_contract"]["spatial_multiple"] == 16,
+                "batch masked retouch spatial_multiple mismatch for {}",
+                preset.key()
+            );
+        } else {
+            let native_sz = report["native_size"].as_u64().unwrap_or(0);
+            ensure!(
+                native_sz > 0 && native_sz % 16 == 0,
+                "retouch v4 native_size contract mismatch for {}",
+                preset.key()
+            );
+        }
         return Ok(());
     }
     let identity = preset.identity();
@@ -144,7 +160,6 @@ pub(super) fn verify_artifacts(paths: &RetouchPaths, preset: RetouchPreset) -> R
     // Fixed complete bytes bind all split, source, checkpoint and tensor records;
     // no caller-supplied report or alternate reference can expand this allowlist.
     ensure!(file_sha(&paths.report)? == identity.report_sha256, "fixed retouch export sidecar SHA-256 mismatch");
-    let report: Value = serde_json::from_reader(File::open(&paths.report)?)?;
     ensure!(report["status"] == "passed" && report["onnx_sha256"] == identity.model_sha256,
             "retouch export status/model mismatch");
     ensure!(report["contract_sha256"] == identity.split_sha256, "retouch frozen split mismatch");

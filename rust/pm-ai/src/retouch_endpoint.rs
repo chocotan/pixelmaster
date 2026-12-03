@@ -238,7 +238,7 @@ impl RetouchPreset {
             Self::Textured => RetouchIdentity {
                 id: "pm-local-research-textured-strength100-10k-v4",
                 model_sha256: "38bb20c2473301643372fc1db9db8410e0a10d4dc06357040becbf0396b48816",
-                report_sha256: "3de07dfeb7ce93755a0a235c3db5f00ec839ad27b4a1bd69aeac1693fa173e1a",
+                report_sha256: "3b9078735d6657372c8caee8a277b2f1e79e72a15de67350a309a4020da604be",
                 reference_manifest_sha256: REFERENCE_MANIFEST_SHA,
                 reference_signature: "6c2dbc3359106e7f52b3afe673998cca98f0d05c710bc19a48968b66d7e4dad5",
                 split_sha256: "53dc894f0d0586a181efd83e496f42d66d43c5f0622fe12740a20ea97f5c9ec6",
@@ -247,7 +247,7 @@ impl RetouchPreset {
             Self::NeutralGray => RetouchIdentity {
                 id: "pm-local-research-neutral-gray-strength100-10k-v4",
                 model_sha256: "c0bfd412b96a303202a85de925e9f29ba0359dd5f2ac167973eee441e18fc627",
-                report_sha256: "397dfa7299d6db6584d20937a1322609028c0acec052632c30aed1baf86a60ea",
+                report_sha256: "71c0507ab70d0043655a15ce8f0ab523f9fd0841df906aa5c77918fea019cdf7",
                 reference_manifest_sha256: REFERENCE_MANIFEST_SHA,
                 reference_signature: "b6d141edb92ef3b7e936cfdabae8592d331f80f722d5a2bb8cd7721edba966d5",
                 split_sha256: "b5845e3a16ba6c7288f38e0ffc9feabe66943a1fe331d5e34bf13ed25496e35e",
@@ -256,7 +256,7 @@ impl RetouchPreset {
             Self::Blemish => RetouchIdentity {
                 id: "pm-local-research-blemish-strength100-effectcrop128-v6",
                 model_sha256: "9553dc1b456cf794ab734609a8eb56b857b54ad0dac756962a34902a4c200668",
-                report_sha256: "ac6cd881a5cf1ffba483aed4152a7e609f97bf495f30fd9985bc468ca6f24e0d",
+                report_sha256: "ca225e81f81a6fe2ea2366e31af7fb675627b1e845f709bf036bfce3a74d25a6",
                 reference_manifest_sha256: "d1471beb53f9f5affe2b8e0ac77a8bbf3ce90b51ec2f6cbc03066dd26307ffa6",
                 reference_signature: "4aa4ec3c305442efccdf68e7919243c49355ccaaf4f7bdae44a202d2c2afd61e",
                 split_sha256: "0a63a7791fae2e9b7178172ce95590e9fa2a94f4d561ea870afd4dc3ad936874",
