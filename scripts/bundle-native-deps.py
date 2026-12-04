@@ -95,7 +95,15 @@ def bundle_linux(binary: Path, out_dir: Path) -> None:
         raise RuntimeError(f"Expected $ORIGIN in RPATH of {binary}, got: {rpath_out}")
 
 
+def get_macos_install_id(binary: Path) -> str | None:
+    out = run(["otool", "-D", str(binary)], capture=True)
+    lines = [ln.strip() for ln in out.splitlines() if ln.strip()]
+    # Line 0 is "<path>:", line 1 (if present) is the LC_ID_DYLIB install name.
+    return lines[1] if len(lines) >= 2 else None
+
+
 def parse_otool(binary: Path) -> list[str]:
+    self_id = get_macos_install_id(binary)
     out = run(["otool", "-L", str(binary)], capture=True)
     deps: list[str] = []
     for line in out.splitlines()[1:]:
@@ -103,6 +111,8 @@ def parse_otool(binary: Path) -> list[str]:
         if not line:
             continue
         path = line.split(" (", 1)[0].strip()
+        if self_id and path == self_id:
+            continue
         deps.append(path)
     return deps
 
@@ -143,6 +153,8 @@ def bundle_macos(binary: Path, out_dir: Path) -> None:
                 queue.append(dst)
 
     all_targets = [binary, *copied.values()]
+    if get_macos_install_id(binary):
+        run(["install_name_tool", "-id", f"@loader_path/{binary.name}", str(binary)])
     for name, dst in copied.items():
         run(["install_name_tool", "-id", f"@loader_path/{name}", str(dst)])
 
