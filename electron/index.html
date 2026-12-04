@@ -4,6 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>PixelMaster Studio</title>
+    <script>
+      (function () {
+        try {
+          var t = localStorage.getItem('pixelmaster.theme');
+          var r = t === 'light' || (t === 'system' && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+          document.documentElement.dataset.theme = r;
+          document.documentElement.style.colorScheme = r;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="bg-[#121215] text-[#ECECEF] antialiased selection:bg-[#FFDD4C]/30 selection:text-[#ECECEF] overflow-hidden">
     <div id="root"></div>

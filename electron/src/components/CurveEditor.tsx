@@ -28,8 +28,8 @@ const CHANNELS = [
   {
     id: 0,
     label: 'RGB',
-    color: '#F0F0F4',
-    histFill: 'rgba(255,255,255,0.15)',
+    color: 'var(--pm-curve-rgb)',
+    histFill: 'var(--pm-curve-hist)',
     tintTopLeft: 'rgba(0,0,0,0)',
     tintBottomRight: 'rgba(0,0,0,0)',
   },
@@ -567,16 +567,16 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
           {histPaths && (
             <>
               <path d={histPaths.fill} fill={activeChannel.histFill} />
-              <path d={histPaths.stroke} fill="none" stroke="rgba(255,255,255,0.26)" strokeWidth="1" />
+              <path d={histPaths.stroke} fill="none" stroke="var(--pm-curve-diag)" strokeWidth="1" />
             </>
           )}
-          {paramEnvelopeD && <path d={paramEnvelopeD} fill="rgba(255,255,255,0.09)" />}
-          <line x1="64" y1="0" x2="64" y2="256" stroke="rgba(255,255,255,0.09)" />
-          <line x1="128" y1="0" x2="128" y2="256" stroke="rgba(255,255,255,0.09)" />
-          <line x1="192" y1="0" x2="192" y2="256" stroke="rgba(255,255,255,0.09)" />
-          <line x1="0" y1="64" x2="256" y2="64" stroke="rgba(255,255,255,0.09)" />
-          <line x1="0" y1="128" x2="256" y2="128" stroke="rgba(255,255,255,0.09)" />
-          <line x1="0" y1="192" x2="256" y2="192" stroke="rgba(255,255,255,0.09)" />
+          {paramEnvelopeD && <path d={paramEnvelopeD} fill="var(--pm-curve-grid)" />}
+          <line x1="64" y1="0" x2="64" y2="256" stroke="var(--pm-curve-grid)" />
+          <line x1="128" y1="0" x2="128" y2="256" stroke="var(--pm-curve-grid)" />
+          <line x1="192" y1="0" x2="192" y2="256" stroke="var(--pm-curve-grid)" />
+          <line x1="0" y1="64" x2="256" y2="64" stroke="var(--pm-curve-grid)" />
+          <line x1="0" y1="128" x2="256" y2="128" stroke="var(--pm-curve-grid)" />
+          <line x1="0" y1="192" x2="256" y2="192" stroke="var(--pm-curve-grid)" />
           {isParam &&
             parametric &&
             parametric.splits.map((sp, i) => {
@@ -588,16 +588,16 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
                   y1="0"
                   x2={sx}
                   y2="256"
-                  stroke="rgba(255,255,255,0.20)"
+                  stroke="var(--pm-curve-diag)"
                   strokeDasharray="2 3"
                 />
               );
             })}
-          <line x1="0" y1="256" x2="256" y2="0" stroke="rgba(255,255,255,0.14)" strokeDasharray="3 3" />
+          <line x1="0" y1="256" x2="256" y2="0" stroke="var(--pm-curve-diag)" strokeDasharray="3 3" />
           <path
             d={pathD}
             fill="none"
-            stroke={isParam ? '#F0F0F4' : activeChannel.color}
+            stroke={isParam ? 'var(--pm-curve-rgb)' : activeChannel.color}
             strokeWidth="1.75"
           />
           {!isParam &&
@@ -607,8 +607,8 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
                 cx={px * SIZE}
                 cy={(1 - py) * SIZE}
                 r="4"
-                fill="#1A1A1C"
-                stroke="#FFFFFF"
+                fill="var(--pm-bg-panel)"
+                stroke="var(--pm-curve-rgb)"
                 strokeWidth="1.5"
                 onDoubleClick={(e) => {
                   e.stopPropagation();

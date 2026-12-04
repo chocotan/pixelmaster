@@ -29,6 +29,7 @@ import {
   type EditorHistoryState,
 } from './state/history';
 import { createDefaultTuringUiState, type TuringUiState } from './state/turingUiState';
+import { useTheme } from './state/theme';
 import { useRenderPipeline } from './hooks/useRenderPipeline';
 import { useManualTools } from './hooks/useManualTools';
 import { useAiCreative } from './hooks/useAiCreative';
@@ -64,6 +65,7 @@ const LibraryGridOverlay = React.lazy(() =>
 );
 
 export const App: React.FC = () => {
+  const { resolvedTheme, toggleTheme } = useTheme();
   const [view, setView] = useState<'home' | 'workspace'>('home');
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('retouch');
   const [canvasTool, setCanvasTool] = useState<CanvasToolMode>('none');
@@ -675,9 +677,11 @@ export const App: React.FC = () => {
       <Suspense fallback={<div className="h-screen w-screen bg-[#111113]" />}>
         <ProjectHome
           backend={backend}
+          theme={resolvedTheme}
           projects={projects}
           thumbnails={thumbnails}
           errorMsg={errorMsg}
+          onToggleTheme={toggleTheme}
           onDismissError={() => setErrorMsg(null)}
           onCreateProject={(name) => void handleCreateProject(name)}
           onOpenProject={(projPath) => void handleSelectProject(projPath)}
@@ -698,6 +702,7 @@ export const App: React.FC = () => {
         projects={projects}
         activeProjectPath={activeProjectPath}
         workspaceMode={workspaceMode}
+        theme={resolvedTheme}
         canUndo={Boolean(activeHistory && activeHistory.cursor > 0)}
         canRedo={Boolean(activeHistory && activeHistory.cursor < activeHistory.steps.length - 1)}
         hasPhoto={Boolean(activePhoto)}
@@ -707,6 +712,7 @@ export const App: React.FC = () => {
         exporting={exporting}
         tasks={tasks}
         onGoHome={() => void handleGoHome()}
+        onToggleTheme={toggleTheme}
         onWorkspaceModeChange={setWorkspaceMode}
         onSelectProject={(p) => void handleSelectProject(p)}
         onUndo={handleUndo}

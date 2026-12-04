@@ -1,16 +1,13 @@
 import React, { useState } from 'react';
 import {
-  ArrowLeft,
   Brush,
   Circle,
   Eye,
   EyeOff,
   Layers,
   Minus,
-  MoreHorizontal,
   Pipette,
   Plus,
-  RotateCcw,
   Sliders,
   Sparkles,
   SquareSplitHorizontal,
@@ -19,7 +16,6 @@ import {
   User,
 } from 'lucide-react';
 import type { AdjustParams, AiAnalysisSummary, CurveBank } from '../../types/editor';
-import { defaultCurves, LOCAL_CONTROLS } from '../../schema/controls';
 import {
   type CustomMaskGeometry,
   type CustomMaskOperation,
@@ -29,18 +25,15 @@ import {
   describeRecordName,
   listActiveAiMaskRecords,
   LOCAL_FIELD_KEYS,
-  readRecordHslRows,
   readRecordValues,
   resolveActiveLocalRecord,
   TURING_ALL_PEOPLE_SEMANTICS,
   TURING_OTHER_TARGETS,
   TURING_SINGLE_FACE_SEMANTICS,
-  writeRecordHslRows,
 } from '../../state/customMasks';
-import { CurveEditor } from '../CurveEditor';
-import { HslGrid } from '../HslGrid';
 import { ResetSlider, TuringSwitch } from '../ResetSlider';
-import { AccordionSection } from './InspectorCommon';
+import { LocalMaskLayersView } from './LocalMaskLayersView';
+import { LocalMaskAdjustPanel } from './LocalMaskAdjustPanel';
 
 interface LocalMaskSectionProps {
   params: AdjustParams;
@@ -113,16 +106,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
   onLocalCurveChange,
   onToggleOverlay,
 }) => {
-  const [deleteMenuOpen, setDeleteMenuOpen] = useState(false);
   const [semanticAddPerson, setSemanticAddPerson] = useState(0);
-  const [localOpen, setLocalOpen] = useState<Record<string, boolean>>({
-    color: true,
-    tone: true,
-    curves: false,
-    hsl: false,
-  });
-  const toggleLocalSection = (key: string) =>
-    setLocalOpen((prev) => ({ ...prev, [key]: !prev[key] }));
   const [semanticAddPart, setSemanticAddPart] = useState(3);
 
   const { record, ltMask, ltSemantic } = resolveActiveLocalRecord(customMaskUi);
@@ -141,207 +125,23 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
   const semanticOptions =
     customMaskUi.personSlot === 0 ? TURING_ALL_PEOPLE_SEMANTICS : TURING_SINGLE_FACE_SEMANTICS;
 
-  // Turing `Adjust_Area_Layers` View
   if (customMaskUi.layersViewOpen) {
     return (
-      <div className="p-3 space-y-2.5">
-        <div className="flex items-center justify-between pb-1.5 border-b border-[#25252A]">
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onUpdateCustomMaskUi((p) => ({ ...p, layersViewOpen: false }), false)}
-              title="返回局部调色"
-              className="w-6 h-6 rounded hover:bg-[#25252B] text-[#D8D8E0] flex items-center justify-center"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-            </button>
-            <span className="text-xs font-semibold text-white">蒙板列表</span>
-          </div>
-
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setDeleteMenuOpen((v) => !v)}
-              className="w-6 h-6 rounded hover:bg-[#25252B] text-[#9A9AA6] hover:text-white flex items-center justify-center"
-              title="蒙版菜单"
-            >
-              <MoreHorizontal className="w-3.5 h-3.5" />
-            </button>
-            {deleteMenuOpen && (
-              <div
-                className="absolute right-0 top-7 w-32 rounded-lg bg-[#222226] border border-[#32323A] shadow-2xl py-1 z-50 text-[11px]"
-                onMouseLeave={() => setDeleteMenuOpen(false)}
-              >
-                <button
-                  type="button"
-                  disabled={record === null}
-                  onClick={() => {
-                    if (record !== null) {
-                      if (record >= 102 && selectedSlot !== null) {
-                        onDeleteCustomSlot(selectedSlot);
-                      } else {
-                        onResetRecord(record);
-                      }
-                    }
-                    setDeleteMenuOpen(false);
-                  }}
-                  className="w-full px-3 py-1.5 text-left text-[#E4E4EA] hover:bg-[#2D2D35] disabled:opacity-40"
-                >
-                  删除当前蒙板
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onDeleteAllMasks();
-                    setDeleteMenuOpen(false);
-                  }}
-                  className="w-full px-3 py-1.5 text-left text-[#EE2B5B] hover:bg-[#2D2D35]"
-                >
-                  删除所有蒙板
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="space-y-1.5">
-          {/* 全图 base item */}
-          <button
-            type="button"
-            onClick={() => {
-              onUpdateCustomMaskUi((p) => ({ ...p, layersViewOpen: false }), false);
-              onBackToFull();
-            }}
-            className="w-full px-2.5 py-2 rounded-md bg-[#141416] hover:bg-[#202026] border border-[#26262C] flex items-center justify-between text-xs text-[#E4E4EA]"
-          >
-            <span>全图</span>
-            <span className="text-[10px] text-[#7E7E8A]">基础图层</span>
-          </button>
-
-          {/* Active AI semantic layers */}
-          {activeAiRecords.map((rec) => {
-            const isSelected = record === rec;
-            const hoverTarget =
-              rec === 17
-                ? ({ kind: 'bg' } as const)
-                : ({
-                    kind: 'ai',
-                    personSlot: Math.floor(rec / 17) + 1 === 1 ? 0 : Math.floor(rec / 17) - 1,
-                    semanticId: rec % 17,
-                  } as const);
-            return (
-              <div
-                key={`ai-${rec}`}
-                onMouseEnter={() => onPreviewAiMaskOverlay(hoverTarget)}
-                onMouseLeave={() => onPreviewAiMaskOverlay(null)}
-                className={`px-2.5 py-2 rounded-md border flex items-center justify-between gap-2 text-xs ${
-                  isSelected
-                    ? 'border-[#EE2B5B] bg-[#26181E] text-white'
-                    : 'border-[#26262C] bg-[#141416] hover:bg-[#1E1E24] text-[#D8D8E0]'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    onPreviewAiMaskOverlay(null);
-                    if (rec === 17) {
-                      onSelectOtherTarget('bg');
-                    } else {
-                      const mask = Math.floor(rec / 17) + 1;
-                      const sem = rec % 17;
-                      onSelectAiScope(mask === 1 ? 0 : mask - 2, sem);
-                    }
-                    onUpdateCustomMaskUi((p) => ({ ...p, layersViewOpen: false }), false);
-                  }}
-                  className="flex-1 text-left flex items-center gap-1.5 min-w-0"
-                >
-                  <span className="px-1 py-px text-[9px] rounded border border-[#4E3C22] text-[#E5A93B] bg-[#241E14]">
-                    AI
-                  </span>
-                  <span className="truncate">{describeRecordName(rec)}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onPreviewAiMaskOverlay(null);
-                    onResetRecord(rec);
-                  }}
-                  title="删除此 AI 蒙版"
-                  className="text-[#7E7E8A] hover:text-[#EE2B5B] p-0.5"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            );
-          })}
-
-          {/* Active Custom mask layers */}
-          {activeCustomSlots.map((slotIdx) => {
-            const slot = customMaskUi.document.slots[slotIdx];
-            const isSelected = customMaskUi.areaScope === 'custom' && selectedSlot === slotIdx;
-            return (
-              <div
-                key={`custom-${slotIdx}`}
-                className={`px-2.5 py-2 rounded-md border flex items-center justify-between gap-2 text-xs ${
-                  isSelected
-                    ? 'border-[#EE2B5B] bg-[#26181E] text-white'
-                    : 'border-[#26262C] bg-[#141416] hover:bg-[#1E1E24] text-[#D8D8E0]'
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    onUpdateCustomMaskUi(
-                      (p) => ({
-                        ...p,
-                        areaScope: 'custom',
-                        selectedSlot: slotIdx,
-                        layersViewOpen: false,
-                      }),
-                      false,
-                    );
-                  }}
-                  className="flex-1 text-left flex items-center gap-1.5 min-w-0"
-                >
-                  <span className="px-1 py-px text-[9px] rounded border border-[#3E3E48] text-[#9A9AA6]">
-                    自定义
-                  </span>
-                  <span className="truncate">{customMaskUi.names[slotIdx]}</span>
-                  <span className="text-[10px] text-[#7E7E8A]">({slot.components.length})</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onUpdateCustomMaskUi((p) => {
-                      const nextSlots = [...p.document.slots] as typeof p.document.slots;
-                      nextSlots[slotIdx] = { ...nextSlots[slotIdx], visible: !nextSlots[slotIdx].visible };
-                      return { ...p, document: { ...p.document, slots: nextSlots } };
-                    }, true);
-                  }}
-                  title={slot.visible ? '隐藏蒙版' : '显示蒙版'}
-                  className="text-[#9A9AA6] hover:text-white p-0.5"
-                >
-                  {slot.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5 text-[#555560]" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDeleteCustomSlot(slotIdx)}
-                  title="删除自定义蒙版"
-                  className="text-[#7E7E8A] hover:text-[#EE2B5B] p-0.5"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            );
-          })}
-
-          {activeAiRecords.length === 0 && activeCustomSlots.length === 0 && (
-            <div className="py-6 text-center text-[11px] text-[#6E6E78]">
-              暂无已激活的局部蒙版图层
-            </div>
-          )}
-        </div>
-      </div>
+      <LocalMaskLayersView
+        record={record}
+        selectedSlot={selectedSlot}
+        activeAiRecords={activeAiRecords}
+        activeCustomSlots={activeCustomSlots}
+        customMaskUi={customMaskUi}
+        onBackToFull={onBackToFull}
+        onPreviewAiMaskOverlay={onPreviewAiMaskOverlay}
+        onUpdateCustomMaskUi={onUpdateCustomMaskUi}
+        onResetRecord={onResetRecord}
+        onDeleteAllMasks={onDeleteAllMasks}
+        onSelectAiScope={onSelectAiScope}
+        onSelectOtherTarget={onSelectOtherTarget}
+        onDeleteCustomSlot={onDeleteCustomSlot}
+      />
     );
   }
 
@@ -1086,124 +886,21 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
         </div>
       )}
 
-      {/* Active Record Adjustments: 颜色 | 影调 | 曲线 | HSL */}
-      {record !== null && activeValues && (() => {
-        const colorIds = new Set(['ltVibrance', 'ltSaturation']);
-        const colorControls = LOCAL_CONTROLS.filter((c) => colorIds.has(c.id));
-        const toneControls = LOCAL_CONTROLS.filter((c) => !colorIds.has(c.id));
-        const hslRows = readRecordHslRows(params, record);
-
-        const renderControlRow = (ctrl: (typeof LOCAL_CONTROLS)[number]) => {
-          const key = ctrl.id as (typeof LOCAL_FIELD_KEYS)[number];
-          return (
-            <ResetSlider
-              key={ctrl.id}
-              label={ctrl.label}
-              value={activeValues[key] ?? ctrl.defaultValue}
-              min={ctrl.min}
-              max={ctrl.max}
-              step={ctrl.step}
-              defaultValue={ctrl.defaultValue}
-              unit={ctrl.unit}
-              onChange={(val, commit) =>
-                onLocalFieldChange(record, key, val, commit, ltMask, ltSemantic)
-              }
-            />
-          );
-        };
-
-        return (
-          <div className="pt-2 border-t border-[#25252A] -mx-3">
-            <div className="flex items-center justify-between px-3 pb-2 border-b border-[#25252A]">
-              <span className="text-[11px] font-medium text-[#E4E4EA] truncate">
-                局部调节 · {describeRecordName(record)}
-              </span>
-              <button
-                type="button"
-                onClick={() => onResetRecord(record)}
-                title="重置当前蒙版局部参数"
-                className="text-[#7E7E8A] hover:text-[#EE2B5B] p-0.5 flex items-center gap-1 text-[10px]"
-              >
-                <RotateCcw className="w-3 h-3" />
-                <span>重置</span>
-              </button>
-            </div>
-
-            <AccordionSection
-              title="颜色"
-              open={localOpen.color}
-              onToggle={() => toggleLocalSection('color')}
-              onReset={() => {
-                for (const ctrl of colorControls) {
-                  onLocalFieldChange(
-                    record,
-                    ctrl.id as (typeof LOCAL_FIELD_KEYS)[number],
-                    ctrl.defaultValue,
-                    true,
-                    ltMask,
-                    ltSemantic,
-                  );
-                }
-              }}
-            >
-              {colorControls.map(renderControlRow)}
-            </AccordionSection>
-
-            <AccordionSection
-              title="影调"
-              open={localOpen.tone}
-              onToggle={() => toggleLocalSection('tone')}
-              onReset={() => {
-                for (const ctrl of toneControls) {
-                  onLocalFieldChange(
-                    record,
-                    ctrl.id as (typeof LOCAL_FIELD_KEYS)[number],
-                    ctrl.defaultValue,
-                    true,
-                    ltMask,
-                    ltSemantic,
-                  );
-                }
-              }}
-            >
-              {toneControls.map(renderControlRow)}
-            </AccordionSection>
-
-            <AccordionSection
-              title="曲线"
-              open={localOpen.curves}
-              onToggle={() => toggleLocalSection('curves')}
-              onReset={() => onLocalCurveChange(record, defaultCurves(), true)}
-            >
-              <CurveEditor
-                curves={localCurves[String(record)] ?? defaultCurves()}
-                histR={originalHist?.histR}
-                histG={originalHist?.histG}
-                histB={originalHist?.histB}
-                histLuma={originalHist?.histLuma}
-                onChange={(nextBank, commit) => onLocalCurveChange(record, nextBank, commit)}
-              />
-            </AccordionSection>
-
-            <AccordionSection
-              title="HSL"
-              open={localOpen.hsl}
-              onToggle={() => toggleLocalSection('hsl')}
-              onReset={() => {
-                const zeroRows = Array.from({ length: 8 }, () => [0, 0, 0]);
-                onLocalHslChange(record, writeRecordHslRows(params, record, zeroRows), true);
-              }}
-            >
-              <HslGrid
-                hslRows={hslRows}
-                onHslChange={(nextRows, commit) =>
-                  onLocalHslChange(record, writeRecordHslRows(params, record, nextRows), commit)
-                }
-              />
-            </AccordionSection>
-          </div>
-        );
-      })()}
+      {record !== null && activeValues && (
+        <LocalMaskAdjustPanel
+          record={record}
+          ltMask={ltMask}
+          ltSemantic={ltSemantic}
+          params={params}
+          activeValues={activeValues}
+          localCurves={localCurves}
+          originalHist={originalHist}
+          onLocalFieldChange={onLocalFieldChange}
+          onLocalHslChange={onLocalHslChange}
+          onLocalCurveChange={onLocalCurveChange}
+          onResetRecord={onResetRecord}
+        />
+      )}
 
       {/* Quick Layer button at bottom if user wants list */}
       <div className="pt-1 flex justify-end">

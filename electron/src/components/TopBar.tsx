@@ -5,8 +5,10 @@ import {
   Download,
   Home,
   ListChecks,
+  Moon,
   Redo2,
   RotateCcw,
+  Sun,
   Undo2,
 } from 'lucide-react';
 import type {
@@ -15,6 +17,7 @@ import type {
   ProjectSummary,
   WorkspaceMode,
 } from '../types/editor';
+import type { ResolvedTheme } from '../state/theme';
 import { MOD_KEY_LABEL } from '../utils/platform';
 
 interface TopBarProps {
@@ -23,6 +26,7 @@ interface TopBarProps {
   projects: ProjectSummary[];
   activeProjectPath: string | null;
   workspaceMode: WorkspaceMode;
+  theme: ResolvedTheme;
   canUndo: boolean;
   canRedo: boolean;
   hasPhoto: boolean;
@@ -32,6 +36,7 @@ interface TopBarProps {
   exporting: boolean;
   tasks: ExportTaskRecord[];
   onGoHome: () => void;
+  onToggleTheme: () => void;
   onWorkspaceModeChange: (mode: WorkspaceMode) => void;
   onSelectProject: (projectPath: string) => void;
   onUndo: () => void;
@@ -47,6 +52,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   projects,
   activeProjectPath,
   workspaceMode,
+  theme,
   canUndo,
   canRedo,
   hasPhoto,
@@ -56,6 +62,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   exporting,
   tasks,
   onGoHome,
+  onToggleTheme,
   onWorkspaceModeChange,
   onSelectProject,
   onUndo,
@@ -275,6 +282,15 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          title={theme === 'dark' ? '切换至亮色主题' : '切换至暗色主题'}
+          className="h-7 w-7 rounded-md bg-[#222226] hover:bg-[#2B2B31] border border-[#2E2E36] text-[#D8D8E0] hover:text-white flex items-center justify-center transition"
+        >
+          {theme === 'dark' ? <Sun className="w-3.5 h-3.5 text-[#E5A93B]" /> : <Moon className="w-3.5 h-3.5 text-[#595968]" />}
+        </button>
 
         <button
           type="button"

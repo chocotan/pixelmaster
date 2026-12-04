@@ -12,6 +12,7 @@ import type {
 import type { TuringUiState } from '../state/turingUiState';
 import type { CustomMaskGeometry, CustomMaskUiState } from '../state/customMasks';
 import { displayStraightenDeg } from '../state/cropMath';
+import { THEME_CHANGE_EVENT } from '../state/theme';
 import { CropOverlay } from './canvas/CropOverlay';
 import { AiCreativeOverlay } from './canvas/AiCreativeOverlay';
 import { MaskAndBrushOverlay } from './canvas/MaskAndBrushOverlay';
@@ -282,6 +283,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     onMaskColorPick,
   });
 
+  const [themeTick, setThemeTick] = useState(0);
+  useEffect(() => {
+    const onTheme = () => setThemeTick((t) => t + 1);
+    window.addEventListener(THEME_CHANGE_EVENT, onTheme);
+    return () => window.removeEventListener(THEME_CHANGE_EVENT, onTheme);
+  }, []);
+
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas || !primaryFrame) return;
@@ -318,6 +326,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     photoExtent,
     zoom,
     pan,
+    themeTick,
   ]);
 
   return (
@@ -329,7 +338,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       onMouseMove={ix.onMouseMove}
       onMouseUp={ix.onMouseUp}
       onMouseLeave={ix.onMouseLeave}
-      className="flex-1 relative bg-black overflow-hidden flex items-center justify-center select-none"
+      className="flex-1 relative pm-canvas-stage bg-[#121214] overflow-hidden flex items-center justify-center select-none"
     >
       {primaryFrame && (
         <TopLeftToolbars

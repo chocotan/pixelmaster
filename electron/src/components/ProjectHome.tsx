@@ -6,19 +6,24 @@ import {
   FolderPlus,
   Image as ImageIcon,
   ImagePlus,
+  Moon,
   Pencil,
   Plus,
   Sparkles,
+  Sun,
   Trash2,
   X,
 } from 'lucide-react';
 import type { BackendInfo, ProjectSummary } from '../types/editor';
+import type { ResolvedTheme } from '../state/theme';
 
 interface ProjectHomeProps {
   backend: BackendInfo | null;
+  theme: ResolvedTheme;
   projects: ProjectSummary[];
   thumbnails: Record<string, string>;
   errorMsg: string | null;
+  onToggleTheme: () => void;
   onDismissError: () => void;
   onCreateProject: (name: string) => void;
   onOpenProject: (projectPath: string) => void;
@@ -30,9 +35,11 @@ interface ProjectHomeProps {
 
 export const ProjectHome: React.FC<ProjectHomeProps> = ({
   backend: _backend,
+  theme,
   projects,
   thumbnails,
   errorMsg,
+  onToggleTheme,
   onDismissError,
   onCreateProject,
   onOpenProject,
@@ -68,6 +75,24 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
             PixelMaster Studio
           </h1>
         </div>
+        <button
+          type="button"
+          onClick={onToggleTheme}
+          title={theme === 'dark' ? '切换至亮色主题' : '切换至暗色主题'}
+          className="h-7 px-2.5 rounded-md bg-[#222226] hover:bg-[#2B2B31] border border-[#2E2E36] text-xs text-[#D8D8E0] flex items-center gap-1.5 transition"
+        >
+          {theme === 'dark' ? (
+            <>
+              <Sun className="w-3.5 h-3.5 text-[#E5A93B]" />
+              <span>亮色</span>
+            </>
+          ) : (
+            <>
+              <Moon className="w-3.5 h-3.5 text-[#595968]" />
+              <span>暗色</span>
+            </>
+          )}
+        </button>
       </header>
 
       {errorMsg && (
