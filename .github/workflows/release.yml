@@ -29,12 +29,17 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   HF_MODEL_REPO: chocotan2026/pixelmaster
-  HALIDE_VERSION: "21.0.0"
-  HALIDE_COMMIT: "b629c80de18f1534ec71fddd8b567aa7027a0876"
 
 jobs:
+  build-halide:
+    name: Halide 21 Workers (Parallel & Cached)
+    uses: ./.github/workflows/build-halide-workers.yml
+    with:
+      upload_artifacts: true
+
   build:
     name: Build ${{ matrix.label }}
+    needs: build-halide
     strategy:
       fail-fast: false
       matrix:
@@ -45,24 +50,27 @@ jobs:
             arch: x64
             rust_target: x86_64-unknown-linux-gnu
             eb_flags: --linux --x64
-            halide_archive: Halide-21.0.0-x86-64-linux-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz
           - label: macOS Apple Silicon (arm64)
             os: macos-15
             platform: macos
             arch: arm64
             rust_target: aarch64-apple-darwin
             eb_flags: --mac --arm64
-            halide_archive: Halide-21.0.0-arm-64-osx-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz
           - label: Windows x64
             os: windows-latest
             platform: windows
             arch: x64
             rust_target: x86_64-pc-windows-msvc
             eb_flags: --win --x64
-            halide_archive: Halide-21.0.0-x86-64-windows-b629c80de18f1534ec71fddd8b567aa7027a0876.zip
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Exclude build directories from Windows Defender
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "C:\vcpkg" -ErrorAction SilentlyContinue
 
       - name: Configure MSVC developer environment (Windows)
         if: matrix.platform == 'windows'
@@ -70,11 +78,18 @@ jobs:
         with:
           arch: x64
 
+      - name: Cache vcpkg binary packages (Windows)
+        if: matrix.platform == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: build/.vcpkg-bincache
+          key: vcpkg-bincache-win-x64-libraw-jpegturbo-v1
+
       - name: Install native dependencies (Linux)
         if: matrix.platform == 'linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake ninja-build nasm zlib1g-dev rpm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake ninja-build nasm zlib1g-dev rpm
 
       - name: Install native dependencies (macOS)
         if: matrix.platform == 'macos'
@@ -91,10 +106,10 @@ jobs:
             choco install nasm -y --no-progress
             "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
           }
-          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
-            choco install ninja -y --no-progress
-          }
           $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe")) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          $binCache = Join-Path $env:GITHUB_WORKSPACE "build\.vcpkg-bincache"
+          New-Item -ItemType Directory -Force -Path $binCache | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = $binCache
           & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install libraw:x64-windows libjpeg-turbo:x64-windows
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCPKG_DEFAULT_TRIPLET=x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
@@ -112,7 +127,6 @@ jobs:
           if ($msvcLink) {
             Write-Host "Pinned MSVC linker: $msvcLink"
             "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Append
-            "MSVC_LINK_DIR=$(Split-Path $msvcLink -Parent)" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
 
       - uses: dtolnay/rust-toolchain@stable
@@ -121,6 +135,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+          shared-key: release-app-${{ matrix.platform }}-${{ matrix.arch }}
 
       - uses: pnpm/action-setup@v4
         with:
@@ -155,130 +170,25 @@ jobs:
             echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
           fi
 
-      - name: Cache & download official Halide 21.0.0 SDK
-        id: halide_cache
-        uses: actions/cache@v4
+      - name: Download compiled Halide 21 workers
+        uses: actions/download-artifact@v4
         with:
-          path: build/halide-sdk-21
-          key: halide-${{ env.HALIDE_VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}
+          pattern: halide-worker-${{ matrix.platform }}-${{ matrix.arch }}-*
+          path: electron/runtime
+          merge-multiple: true
 
-      - name: Extract official Halide 21.0.0 SDK
-        if: steps.halide_cache.outputs.cache-hit != 'true'
+      - name: Verify bundled Halide 21 workers
         shell: bash
         run: |
-          mkdir -p build/halide-sdk-21
-          URL="https://github.com/halide/Halide/releases/download/v${HALIDE_VERSION}/${{ matrix.halide_archive }}"
-          echo "Downloading $URL"
-          curl -fsSL "$URL" -o "build/${{ matrix.halide_archive }}"
-          if [[ "${{ matrix.halide_archive }}" == *.zip ]]; then
-            unzip -q "build/${{ matrix.halide_archive }}" -d build/halide-extract
-          else
-            mkdir -p build/halide-extract
-            tar -xzf "build/${{ matrix.halide_archive }}" -C build/halide-extract
+          if [ "${{ matrix.platform }}" != "windows" ]; then
+            chmod +x electron/runtime/pm-halide-worker-*
           fi
-          SUBDIR=$(find build/halide-extract -mindepth 1 -maxdepth 1 -type d | head -n 1)
-          cp -R "$SUBDIR"/* build/halide-sdk-21/
-          rm -rf build/halide-extract "build/${{ matrix.halide_archive }}"
-          ls -la build/halide-sdk-21/lib/cmake/Halide/
-
-      - name: Build Halide 21 Worker (CPU — Linux / macOS / Windows)
-        shell: bash
-        run: |
-          mkdir -p electron/runtime
-          python3 scripts/build-halide-aot-cross.py \
-            --halide-root build/halide-sdk-21 \
-            --backend cpu \
-            --out build/aot-cpu
-          AOT_CPU_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-cpu"))')
-          if [ "${{ matrix.platform }}" = "windows" ] && [ -n "${MSVC_LINK_DIR:-}" ]; then
-            export PATH="$(cygpath -u "$MSVC_LINK_DIR"):$PATH"
-          fi
-          PM_HALIDE_CROSS_AOT_DIR="$AOT_CPU_ABS" \
-            cargo build --release --manifest-path rust/Cargo.toml \
-            --target ${{ matrix.rust_target }} \
-            -p pm-halide-worker --features halide-cpu
-          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
-          if [ "${{ matrix.platform }}" = "windows" ]; then
-            cp "$BIN_DIR/pm-halide-worker.exe" electron/runtime/pm-halide-worker-cpu.exe
-            ./electron/runtime/pm-halide-worker-cpu.exe probe
-          else
-            cp "$BIN_DIR/pm-halide-worker" electron/runtime/pm-halide-worker-cpu
-            chmod +x electron/runtime/pm-halide-worker-cpu
-            strip electron/runtime/pm-halide-worker-cpu || true
-            ./electron/runtime/pm-halide-worker-cpu probe
-          fi
-          rm -rf build/aot-cpu
-
-      - name: Build Halide 21 Worker (CUDA — Linux x64)
-        if: matrix.platform == 'linux'
-        shell: bash
-        run: |
-          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
-          sudo dpkg -i cuda-keyring_1.1-1_all.deb
-          rm -f cuda-keyring_1.1-1_all.deb
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq cuda-nvcc-12-8
-          CUDA_BIN=/usr/local/cuda-12.8/bin
-          "$CUDA_BIN/ptxas" --version
-          "$CUDA_BIN/fatbinary" --version
-          python3 scripts/build-halide-aot-cross.py \
-            --halide-root build/halide-sdk-21 \
-            --backend cuda \
-            --cuda-bin "$CUDA_BIN" \
-            --out build/aot-cuda
-          AOT_CUDA_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-cuda"))')
-          PM_HALIDE_CROSS_AOT_DIR="$AOT_CUDA_ABS" \
-            cargo build --release --manifest-path rust/Cargo.toml \
-            --target ${{ matrix.rust_target }} \
-            -p pm-halide-worker --features halide-aot
-          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
-          cp "$BIN_DIR/pm-halide-worker" electron/runtime/pm-halide-worker-cuda
-          chmod +x electron/runtime/pm-halide-worker-cuda
-          strip electron/runtime/pm-halide-worker-cuda || true
           ls -lh electron/runtime/
-          rm -rf build/aot-cuda
-
-      - name: Build Halide 21 Worker (Metal — macOS)
-        if: matrix.platform == 'macos'
-        shell: bash
-        run: |
-          python3 scripts/build-halide-aot-cross.py \
-            --halide-root build/halide-sdk-21 \
-            --backend metal \
-            --out build/aot-metal
-          AOT_METAL_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-metal"))')
-          PM_HALIDE_CROSS_AOT_DIR="$AOT_METAL_ABS" \
-            cargo build --release --manifest-path rust/Cargo.toml \
-            --target ${{ matrix.rust_target }} \
-            -p pm-halide-worker --features halide-metal
-          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
-          cp "$BIN_DIR/pm-halide-worker" electron/runtime/pm-halide-worker-metal
-          chmod +x electron/runtime/pm-halide-worker-metal
-          strip -x electron/runtime/pm-halide-worker-metal || true
-          ./electron/runtime/pm-halide-worker-metal probe || echo "CI VM has no Metal GPU; worker binary verified"
-          ls -lh electron/runtime/
-          rm -rf build/aot-metal
-
-      - name: Build Halide 21 Worker (CUDA — Windows x64)
-        if: matrix.platform == 'windows'
-        shell: bash
-        run: |
-          python3 scripts/build-halide-aot-cross.py \
-            --halide-root build/halide-sdk-21 \
-            --backend cuda \
-            --out build/aot-cuda
-          AOT_CUDA_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-cuda"))')
-          if [ -n "${MSVC_LINK_DIR:-}" ]; then
-            export PATH="$(cygpath -u "$MSVC_LINK_DIR"):$PATH"
+          COUNT=$(ls -1 electron/runtime/pm-halide-worker-* | wc -l)
+          if [ "$COUNT" -lt 2 ]; then
+            echo "Expected 2 Halide workers (CPU + GPU), found $COUNT" >&2
+            exit 1
           fi
-          PM_HALIDE_CROSS_AOT_DIR="$AOT_CUDA_ABS" \
-            cargo build --release --manifest-path rust/Cargo.toml \
-            --target ${{ matrix.rust_target }} \
-            -p pm-halide-worker --features halide-aot
-          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
-          cp "$BIN_DIR/pm-halide-worker.exe" electron/runtime/pm-halide-worker-cuda.exe
-          ls -lh electron/runtime/
-          rm -rf build/aot-cuda
 
       - name: Download runtime AI models from Hugging Face
         if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
@@ -383,6 +293,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: dist-*
           path: release-artifacts
           merge-multiple: true
 

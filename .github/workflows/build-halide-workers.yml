@@ -1,0 +1,266 @@
+name: Build Halide 21 Workers (Cached / Parallel)
+
+on:
+  workflow_call:
+    inputs:
+      upload_artifacts:
+        description: "Upload compiled Halide worker binaries as workflow artifacts"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - "rust/pm-halide-worker/**"
+      - "rust/render-contract/**"
+      - "rust/Cargo.toml"
+      - "rust/Cargo.lock"
+      - "scripts/build-halide-aot-cross.py"
+      - "scripts/build-halide-cuda-native.py"
+      - ".github/workflows/build-halide-workers.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: halide-workers-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  HALIDE_VERSION: "21.0.0"
+  HALIDE_COMMIT: "b629c80de18f1534ec71fddd8b567aa7027a0876"
+
+jobs:
+  worker:
+    name: Halide Worker — ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64 (CPU)
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            backend: cpu
+            rust_target: x86_64-unknown-linux-gnu
+            cargo_feature: halide-cpu
+            worker_filename: pm-halide-worker-cpu
+            halide_archive: Halide-21.0.0-x86-64-linux-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz
+          - label: Linux x64 (CUDA)
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            backend: cuda
+            rust_target: x86_64-unknown-linux-gnu
+            cargo_feature: halide-aot
+            worker_filename: pm-halide-worker-cuda
+            halide_archive: Halide-21.0.0-x86-64-linux-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz
+          - label: macOS arm64 (CPU)
+            os: macos-15
+            platform: macos
+            arch: arm64
+            backend: cpu
+            rust_target: aarch64-apple-darwin
+            cargo_feature: halide-cpu
+            worker_filename: pm-halide-worker-cpu
+            halide_archive: Halide-21.0.0-arm-64-osx-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz
+          - label: macOS arm64 (Metal)
+            os: macos-15
+            platform: macos
+            arch: arm64
+            backend: metal
+            rust_target: aarch64-apple-darwin
+            cargo_feature: halide-metal
+            worker_filename: pm-halide-worker-metal
+            halide_archive: Halide-21.0.0-arm-64-osx-b629c80de18f1534ec71fddd8b567aa7027a0876.tar.gz
+          - label: Windows x64 (CPU)
+            os: windows-latest
+            platform: windows
+            arch: x64
+            backend: cpu
+            rust_target: x86_64-pc-windows-msvc
+            cargo_feature: halide-cpu
+            worker_filename: pm-halide-worker-cpu.exe
+            halide_archive: Halide-21.0.0-x86-64-windows-b629c80de18f1534ec71fddd8b567aa7027a0876.zip
+          - label: Windows x64 (CUDA)
+            os: windows-latest
+            platform: windows
+            arch: x64
+            backend: cuda
+            rust_target: x86_64-pc-windows-msvc
+            cargo_feature: halide-aot
+            worker_filename: pm-halide-worker-cuda.exe
+            halide_archive: Halide-21.0.0-x86-64-windows-b629c80de18f1534ec71fddd8b567aa7027a0876.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached Halide worker binary
+        id: worker_cache
+        uses: actions/cache@v4
+        with:
+          path: build/worker-out
+          key: halide-worker-v1-${{ env.HALIDE_VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.backend }}-${{ hashFiles('rust/pm-halide-worker/**', 'rust/render-contract/**', 'rust/Cargo.toml', 'rust/Cargo.lock', 'scripts/build-halide-aot-cross.py', 'scripts/build-halide-cuda-native.py') }}
+
+      - name: Exclude build directories from Windows Defender
+        if: steps.worker_cache.outputs.cache-hit != 'true' && matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup" -ErrorAction SilentlyContinue
+
+      - name: Configure MSVC developer environment (Windows)
+        if: steps.worker_cache.outputs.cache-hit != 'true' && matrix.platform == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install minimal Halide build tools (Linux)
+        if: steps.worker_cache.outputs.cache-hit != 'true' && matrix.platform == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build zlib1g-dev
+
+      - name: Install CUDA nvcc 12.8 tools (Linux CUDA)
+        if: steps.worker_cache.outputs.cache-hit != 'true' && matrix.platform == 'linux' && matrix.backend == 'cuda'
+        shell: bash
+        run: |
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm -f cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cuda-nvcc-12-8
+          /usr/local/cuda-12.8/bin/ptxas --version
+          /usr/local/cuda-12.8/bin/fatbinary --version
+
+      - name: Install minimal Halide build tools (macOS)
+        if: steps.worker_cache.outputs.cache-hit != 'true' && matrix.platform == 'macos'
+        run: brew install cmake ninja
+
+      - name: Install minimal Halide build tools & pin MSVC linker (Windows)
+        if: steps.worker_cache.outputs.cache-hit != 'true' && matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          $msvcLink = (Get-Command link.exe -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -like '*Microsoft Visual Studio*' } | Select-Object -First 1).Source
+          if (-not $msvcLink -and $env:VCToolsInstallDir) {
+            $cand = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
+            if (Test-Path $cand) { $msvcLink = $cand }
+          }
+          if ($msvcLink) {
+            Write-Host "Pinned MSVC linker: $msvcLink"
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "MSVC_LINK_DIR=$(Split-Path $msvcLink -Parent)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
+
+      - name: Setup Rust toolchain
+        if: steps.worker_cache.outputs.cache-hit != 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Cache Rust build artifacts
+        if: steps.worker_cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+          shared-key: halide-worker-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.backend }}
+
+      - name: Setup Python
+        if: steps.worker_cache.outputs.cache-hit != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache official Halide 21.0.0 SDK
+        if: steps.worker_cache.outputs.cache-hit != 'true'
+        id: halide_cache
+        uses: actions/cache@v4
+        with:
+          path: build/halide-sdk-21
+          key: halide-${{ env.HALIDE_VERSION }}-${{ matrix.platform }}-${{ matrix.arch }}
+
+      - name: Download & extract official Halide 21.0.0 SDK
+        if: steps.worker_cache.outputs.cache-hit != 'true' && steps.halide_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p build/halide-sdk-21
+          URL="https://github.com/halide/Halide/releases/download/v${HALIDE_VERSION}/${{ matrix.halide_archive }}"
+          echo "Downloading $URL"
+          curl -fsSL "$URL" -o "build/${{ matrix.halide_archive }}"
+          if [[ "${{ matrix.halide_archive }}" == *.zip ]]; then
+            unzip -q "build/${{ matrix.halide_archive }}" -d build/halide-extract
+          else
+            mkdir -p build/halide-extract
+            tar -xzf "build/${{ matrix.halide_archive }}" -C build/halide-extract
+          fi
+          SUBDIR=$(find build/halide-extract -mindepth 1 -maxdepth 1 -type d | head -n 1)
+          cp -R "$SUBDIR"/* build/halide-sdk-21/
+          rm -rf build/halide-extract "build/${{ matrix.halide_archive }}"
+          ls -la build/halide-sdk-21/lib/cmake/Halide/
+
+      - name: Build Halide 21 AOT & Rust worker (${{ matrix.label }})
+        if: steps.worker_cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p build/worker-out
+          EXTRA_ARGS=()
+          if [ "${{ matrix.platform }}" = "linux" ] && [ "${{ matrix.backend }}" = "cuda" ]; then
+            EXTRA_ARGS+=(--cuda-bin /usr/local/cuda-12.8/bin)
+          fi
+          python3 scripts/build-halide-aot-cross.py \
+            --halide-root build/halide-sdk-21 \
+            --backend "${{ matrix.backend }}" \
+            "${EXTRA_ARGS[@]}" \
+            --out "build/aot-${{ matrix.backend }}"
+          AOT_ABS=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "build/aot-${{ matrix.backend }}")
+          if [ "${{ matrix.platform }}" = "windows" ] && [ -n "${MSVC_LINK_DIR:-}" ]; then
+            export PATH="$(cygpath -u "$MSVC_LINK_DIR"):$PATH"
+          fi
+          PM_HALIDE_CROSS_AOT_DIR="$AOT_ABS" \
+            cargo build --release --manifest-path rust/Cargo.toml \
+            --target "${{ matrix.rust_target }}" \
+            -p pm-halide-worker --features "${{ matrix.cargo_feature }}"
+          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
+          OUT_BIN="build/worker-out/${{ matrix.worker_filename }}"
+          if [ "${{ matrix.platform }}" = "windows" ]; then
+            cp "$BIN_DIR/pm-halide-worker.exe" "$OUT_BIN"
+            if [ "${{ matrix.backend }}" = "cpu" ]; then
+              "./$OUT_BIN" probe
+            fi
+          else
+            cp "$BIN_DIR/pm-halide-worker" "$OUT_BIN"
+            chmod +x "$OUT_BIN"
+            if [ "${{ matrix.platform }}" = "macos" ]; then
+              strip -x "$OUT_BIN" || true
+            else
+              strip "$OUT_BIN" || true
+            fi
+            if [ "${{ matrix.backend }}" = "cpu" ]; then
+              "./$OUT_BIN" probe
+            elif [ "${{ matrix.backend }}" = "metal" ]; then
+              "./$OUT_BIN" probe || echo "CI VM has no Metal GPU; worker binary verified"
+            fi
+          fi
+          ls -lh "$OUT_BIN"
+          rm -rf "build/aot-${{ matrix.backend }}"
+
+      - name: Verify cached worker binary
+        if: steps.worker_cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          if [ "${{ matrix.platform }}" != "windows" ]; then
+            chmod +x "build/worker-out/${{ matrix.worker_filename }}"
+          fi
+          ls -lh "build/worker-out/${{ matrix.worker_filename }}"
+
+      - name: Upload compiled Halide worker artifact
+        if: github.event_name == 'workflow_call' && inputs.upload_artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: halide-worker-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.backend }}
+          path: build/worker-out/${{ matrix.worker_filename }}
+          retention-days: 1
+          if-no-files-found: error

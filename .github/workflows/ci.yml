@@ -67,6 +67,19 @@ jobs:
           echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
           echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
 
+      - name: Exclude build directories from Windows Defender
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "C:\vcpkg" -ErrorAction SilentlyContinue
+
+      - name: Cache vcpkg binary packages (Windows)
+        if: matrix.platform == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: build/.vcpkg-bincache
+          key: vcpkg-bincache-win-x64-libraw-jpegturbo-v1
+
       - name: Install native dependencies (Windows)
         if: matrix.platform == 'windows'
         shell: pwsh
@@ -75,8 +88,11 @@ jobs:
             choco install nasm -y --no-progress
             "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
           }
-          $vcpkgRoot = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } elseif ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
-          & "$vcpkgRoot\vcpkg.exe" install libraw:x64-windows libjpeg-turbo:x64-windows
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe")) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          $binCache = Join-Path $env:GITHUB_WORKSPACE "build\.vcpkg-bincache"
+          New-Item -ItemType Directory -Force -Path $binCache | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = $binCache
+          & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install libraw:x64-windows libjpeg-turbo:x64-windows
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCPKG_DEFAULT_TRIPLET=x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBRAW_DIR=$vcpkgRoot\installed\x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
