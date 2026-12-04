@@ -309,8 +309,18 @@ public:
                               rb_on, rb_val,
                               pb_on, pb_val,
                               disp_val);
+    Expr no_lens_fx =
+        params(kPortraitBlur) == 0.0f &&
+        params(kRadialBlur) == 0.0f &&
+        params(kColorDispersion) == 0.0f &&
+        params(kChromaticAberration) == 0.0f;
     Expr fx_src = select(c < 3, finite_or_zero(blurred_src) * fx_lens_bounds, base_val);
     Expr final_src = select(c < 3 && (rb_on || pb_on || disp_active || lens_active), fx_src, base_val);
+    if (get_target().has_gpu_feature()) {
+      Expr lens_only_src =
+          select(c < 3 && lens_active, finite_or_zero(base_val) * fx_lens_bounds, base_val);
+      final_src = select(no_lens_fx, lens_only_src, final_src);
+    }
 
     // Every stage below is explicitly scheduled inside the output tile. These
     // are lowering boundaries, not extra GPU kernels.
@@ -574,8 +584,10 @@ public:
         warp_grid.compute_root().gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
         stretched_y.compute_at(warp_grid, tx);
         base_y_fn.compute_at(stretched_y, x);
-        sampled.compute_root().bound(c, 0, 4)
+        sampled.compute_root().bound(c, 0, 4);
+        sampled.specialize(no_lens_fx)
             .gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
+        sampled.gpu_tile(x, y, bx, by, tx, ty, 16, 16, TailStrategy::GuardWithIf);
         source_fx_geom.compute_at(sampled, tx);
         source_sampled.compute_at(sampled, tx).bound(c, 0, 4);
         inpaint_patch.compute_at(sampled, tx).bound(c, 0, 4);
@@ -1221,10 +1233,27 @@ public:
     silkworm::RGBA sw_out = silkworm::enhance(er_rgba, sw_mask, sw_mask, sw_u);
     Expr sw_active = silkworm_deg > 0.001f && sw_mask > 0.0f;
     Func beauty_display_tuple{"u14_beauty_display_tuple"};
-    beauty_display_tuple(x, y) = Tuple(
-        clamp(finite_or_zero(select(sw_active, sw_out[0], er_rgba[0])), 0.0f, 1.0f),
-        clamp(finite_or_zero(select(sw_active, sw_out[1], er_rgba[1])), 0.0f, 1.0f),
-        clamp(finite_or_zero(select(sw_active, sw_out[2], er_rgba[2])), 0.0f, 1.0f));
+    if (get_target().has_gpu_feature()) {
+      Expr no_beauty_display =
+          params(kTeethDesaturation) == 0.0f &&
+          params(kTeethBrightness) == 0.0f &&
+          params(kTeethWhite) == 0.0f &&
+          params(kEyeBright) == 0.0f &&
+          params(kEyeRed) == 0.0f &&
+          params(kSilkworm) == 0.0f;
+      beauty_display_tuple(x, y) = Tuple(
+          clamp(finite_or_zero(select(no_beauty_display, display_rgb(x, y, 0),
+                                      select(sw_active, sw_out[0], er_rgba[0]))), 0.0f, 1.0f),
+          clamp(finite_or_zero(select(no_beauty_display, display_rgb(x, y, 1),
+                                      select(sw_active, sw_out[1], er_rgba[1]))), 0.0f, 1.0f),
+          clamp(finite_or_zero(select(no_beauty_display, display_rgb(x, y, 2),
+                                      select(sw_active, sw_out[2], er_rgba[2]))), 0.0f, 1.0f));
+    } else {
+      beauty_display_tuple(x, y) = Tuple(
+          clamp(finite_or_zero(select(sw_active, sw_out[0], er_rgba[0])), 0.0f, 1.0f),
+          clamp(finite_or_zero(select(sw_active, sw_out[1], er_rgba[1])), 0.0f, 1.0f),
+          clamp(finite_or_zero(select(sw_active, sw_out[2], er_rgba[2])), 0.0f, 1.0f));
+    }
 
     Expr custom_mask_x = (full_x + 0.5f) * cast<float>(custom_masks.dim(0).extent()) /
                              cast<float>(source_full_width) - 0.5f;
@@ -1784,9 +1813,12 @@ public:
         stretched_y.compute_at(warp_grid, pixcake_tx);
         base_y_fn.compute_at(stretched_y, x);
         sampled.compute_root()
-            .bound(c, 0, 4)
+            .bound(c, 0, 4);
+        sampled.specialize(no_lens_fx)
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
+        sampled.gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                         16, 16, TailStrategy::GuardWithIf);
         source_fx_geom.compute_at(sampled, pixcake_tx);
         source_sampled.compute_at(sampled, pixcake_tx).bound(c, 0, 4);
         inpaint_patch.compute_at(sampled, pixcake_tx).bound(c, 0, 4);
