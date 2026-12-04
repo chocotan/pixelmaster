@@ -1,0 +1,214 @@
+//! Cohesive internal state aggregates extracted from `Session` (Phase R3.1).
+//!
+//! Splitting `Session`'s 23 flat fields into three lifecycle-aligned structs ensures
+//! photo switches and `Session::close()` reset all dependent state atomically without
+//! missing individual cache or dirty-tracking fields.
+
+use crate::{ai_remove, liquify, repair};
+use anyhow::{Context, Result};
+use pm_ai::analyzer::PhotoAnalysis;
+use pm_engine::dcp::{DcpProfile, RawColorMeta};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
+
+/// Currently opened photograph, decoded pixel buffer, RAW metadata, and AI analysis.
+#[derive(Default)]
+pub(crate) struct LoadedDocument {
+    pub path: Option<PathBuf>,
+    pub decoded: Option<Arc<pm_engine::DecodedImage>>,
+    pub source_stamp: Option<(u64, std::time::SystemTime)>,
+    pub raw_color_meta: Option<RawColorMeta>,
+    pub analysis: Option<Arc<PhotoAnalysis>>,
+}
+
+impl LoadedDocument {
+    pub fn clear(&mut self) {
+        self.path = None;
+        self.decoded = None;
+        self.source_stamp = None;
+        self.raw_color_meta = None;
+        self.analysis = None;
+    }
+
+    pub fn source_dimensions(&self) -> Result<(u32, u32)> {
+        self.decoded
+            .as_ref()
+            .map(|d| (d.width, d.height))
+            .context("no photo loaded")
+    }
+}
+
+/// Dirty-tracking signatures, DCP profile cache, and base preview frame cache
+/// kept synchronized with the active Halide renderer session.
+pub(crate) struct RendererSyncState {
+    pub active_dcp_key: Option<(String, i32)>,
+    pub dcp_cache: HashMap<String, Arc<DcpProfile>>,
+    pub last_active_face: f32,
+    pub last_geometry_sig: Vec<f32>,
+    pub last_curves_sig: String,
+    pub last_local_curve_keys: Vec<u8>,
+    pub denoise_ready: Option<(u64, u64)>,
+    pub base_preview_cache: Option<(String, u32, u32, Vec<u8>)>,
+}
+
+impl Default for RendererSyncState {
+    fn default() -> Self {
+        Self {
+            active_dcp_key: None,
+            dcp_cache: HashMap::new(),
+            last_active_face: -2.0,
+            last_geometry_sig: Vec::new(),
+            last_curves_sig: String::new(),
+            last_local_curve_keys: Vec::new(),
+            denoise_ready: None,
+            base_preview_cache: None,
+        }
+    }
+}
+
+impl RendererSyncState {
+    /// Reset per-photo dirty signatures and preview cache while retaining parsed DCP files.
+    pub fn reset_for_photo(&mut self) {
+        self.active_dcp_key = None;
+        self.last_active_face = -2.0;
+        self.last_geometry_sig.clear();
+        self.last_curves_sig.clear();
+        self.last_local_curve_keys.clear();
+        self.denoise_ready = None;
+        self.base_preview_cache = None;
+    }
+
+    /// Release all cached DCP profiles as well (used on `Session::close()`).
+    pub fn reset_all(&mut self) {
+        self.reset_for_photo();
+        self.dcp_cache.clear();
+    }
+}
+
+/// Interactive manual editing tools (Liquify, Clone/Repair/Poisson Heal, AI Object/Passerby Removal).
+#[derive(Default)]
+pub(crate) struct ManualToolsState {
+    pub liquify: liquify::LiquifyState,
+    pub repair: repair::RepairState,
+    pub ai_remove: ai_remove::AiRemoveRuntime,
+}
+
+impl ManualToolsState {
+    pub fn reset_for_source(&mut self, width: u32, height: u32) {
+        self.liquify.reset_for_source(width, height);
+        self.repair.reset();
+        self.ai_remove.reset_photo();
+    }
+
+    pub fn reset_all(&mut self) {
+        self.liquify = liquify::LiquifyState::default();
+        self.repair = repair::RepairState::default();
+        self.ai_remove.reset_all();
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.repair.is_active() || self.liquify.is_active()
+    }
+
+    /// Apply active repair strokes/AI patches followed by manual Liquify warp to a full frame.
+    pub fn apply_full(&mut self, rgba: &mut Vec<u8>, width: u32, height: u32, high_quality: bool) {
+        if self.repair.is_active() {
+            self.repair.apply_full(rgba, width, height);
+        }
+        if self.liquify.is_active() {
+            *rgba = self.liquify.warp_rgba_full(rgba, width, height, high_quality);
+        }
+    }
+
+    /// Apply active repair strokes/AI patches followed by manual Liquify warp to a region tile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_region(
+        &mut self,
+        rgba: &mut Vec<u8>,
+        width: u32,
+        height: u32,
+        origin_x: u32,
+        origin_y: u32,
+        full_w: u32,
+        full_h: u32,
+        high_quality: bool,
+    ) {
+        if self.repair.is_active() {
+            self.repair
+                .apply_region(rgba, width, height, origin_x, origin_y, full_w, full_h);
+        }
+        if self.liquify.is_active() {
+            *rgba = self.liquify.warp_rgba_region(
+                rgba,
+                width,
+                height,
+                origin_x,
+                origin_y,
+                full_w,
+                full_h,
+                high_quality,
+            );
+        }
+    }
+
+    /// Compute combined asymmetric pixel padding `(pad_l, pad_t, pad_r, pad_b)` for a 100% zoom
+    /// region tile so cross-boundary clone sampling and liquify displacements stay artifact-free.
+    #[allow(clippy::too_many_arguments)]
+    pub fn padding_for_region(
+        &self,
+        ox: u32,
+        oy: u32,
+        w: u32,
+        h: u32,
+        full_w: u32,
+        full_h: u32,
+        cap_w: u32,
+        cap_h: u32,
+    ) -> (u32, u32, u32, u32) {
+        let (mut pad_l, mut pad_t, mut pad_r, mut pad_b) = (0u32, 0u32, 0u32, 0u32);
+        if self.repair.is_active() {
+            let (rl, rt, rr, rb) = self.repair.padding_for_region(ox, oy, w, h, full_w, full_h);
+            pad_l = pad_l.max(rl.min(384));
+            pad_t = pad_t.max(rt.min(384));
+            pad_r = pad_r.max(rr.min(384));
+            pad_b = pad_b.max(rb.min(384));
+        }
+        if self.liquify.is_active() {
+            let (max_du, max_dv) = self.liquify.max_displacement_uv();
+            if max_du > 1e-6 || max_dv > 1e-6 {
+                let px = ((max_du * full_w as f32).ceil() as u32 + 4).min(192);
+                let py = ((max_dv * full_h as f32).ceil() as u32 + 4).min(192);
+                pad_l = pad_l.max(px);
+                pad_r = pad_r.max(px);
+                pad_t = pad_t.max(py);
+                pad_b = pad_b.max(py);
+            }
+        }
+        pad_l = pad_l.min(ox);
+        pad_t = pad_t.min(oy);
+        pad_r = pad_r.min(full_w.saturating_sub(ox + w));
+        pad_b = pad_b.min(full_h.saturating_sub(oy + h));
+
+        let max_extra_w = cap_w.saturating_sub(w);
+        if pad_l + pad_r > max_extra_w {
+            let scale = max_extra_w as f64 / (pad_l + pad_r).max(1) as f64;
+            pad_l = ((pad_l as f64) * scale).floor() as u32;
+            pad_r = max_extra_w.saturating_sub(pad_l).min(pad_r);
+        }
+        let max_extra_h = cap_h.saturating_sub(h);
+        if pad_t + pad_b > max_extra_h {
+            let scale = max_extra_h as f64 / (pad_t + pad_b).max(1) as f64;
+            pad_t = ((pad_t as f64) * scale).floor() as u32;
+            pad_b = max_extra_h.saturating_sub(pad_t).min(pad_b);
+        }
+        while u64::from(w + pad_l + pad_r) * u64::from(h + pad_t + pad_b)
+            > pm_render_contract::MAX_PREVIEW_PIXELS
+            && (pad_l > 0 || pad_r > 0 || pad_t > 0 || pad_b > 0)
+        {
+            pad_l /= 2;
+            pad_r /= 2;
+            pad_t /= 2;
+            pad_b /= 2;
+        }
+        (pad_l, pad_t, pad_r, pad_b)
+    }
+}

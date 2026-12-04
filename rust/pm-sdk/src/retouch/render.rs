@@ -18,8 +18,8 @@ impl Session {
     ) -> Result<Frame> {
         let started = Instant::now();
         self.cancel.check()?;
-        let path = self.current_path.as_ref().context("no photo loaded")?;
-        if Some(source_stamp(path)?) != self.source_stamp {
+        let path = self.doc.path.as_ref().context("no photo loaded")?;
+        if Some(source_stamp(path)?) != self.doc.source_stamp {
             bail!("source changed since open; reopen before retouch");
         }
         let dir = self.config.retouch_models_dir.clone();
@@ -335,12 +335,12 @@ impl Session {
         if self.retouch.cache_mut(view).unwrap().features.is_none() {
             let feature_context = if any_features {
                 Some(features::Context::new(
-                    self.analysis.clone().context("局部精修模型需要人像蒙版分析")?,
+                    self.doc.analysis.clone().context("局部精修模型需要人像蒙版分析")?,
                     params,
                     canvas,
                 )?)
             } else if any_enabled {
-                self.analysis
+                self.doc.analysis
                     .clone()
                     .and_then(|analysis| features::Context::new(analysis, params, canvas).ok())
             } else {
@@ -411,7 +411,7 @@ impl Session {
                     .with_context(|| format!("load retouch model {}", PRESETS[i].key()))?,
                 );
             }
-            self.ai_remove.unload_heavy_models();
+            self.tools.ai_remove.unload_heavy_models();
             self.retouch.touch_model(i);
             self.notify("render", PRESETS[i].key(), 0.2 + (i as f32 / COUNT as f32) * 0.7);
             let model = self.retouch.models[i].as_mut().unwrap();

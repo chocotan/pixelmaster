@@ -9,11 +9,13 @@ mod masks;
 mod pipeline;
 pub mod repair;
 mod retouch;
+mod session_state;
 mod tools;
 mod types;
 use anyhow::{anyhow, bail, Context, Result};
 pub use config::{Backend, SdkConfig};
 use pipeline::*;
+use session_state::{LoadedDocument, ManualToolsState, RendererSyncState};
 use pm_ai::{
     analysis_cache::{self, AnalysisCacheKey},
     analyzer::{NativePhotoAnalyzer, PhotoAnalysis},
@@ -21,7 +23,7 @@ use pm_ai::{
 use pm_engine::{
     auto_geometry,
     crop::CropSettings,
-    dcp::{self, DcpProfile, RawColorMeta},
+    dcp,
     decode::decode_file_with_meta,
     encode_jpeg_turbo,
     point_color::PointColor,
@@ -71,26 +73,13 @@ pub struct Session {
     config: SdkConfig,
     engine: Option<ProductHalideEngine>,
     worker_path: String,
-    current_path: Option<PathBuf>,
-    current_decoded: Option<Arc<pm_engine::DecodedImage>>,
-    source_stamp: Option<(u64, std::time::SystemTime)>,
-    raw_color_meta: Option<RawColorMeta>,
-    active_dcp_key: Option<(String, i32)>,
-    dcp_cache: HashMap<String, Arc<DcpProfile>>,
-    analysis: Option<Arc<PhotoAnalysis>>,
-    last_active_face: f32,
-    last_geometry_sig: Vec<f32>,
-    last_curves_sig: String,
-    denoise_ready: Option<(u64, u64)>,
-    last_local_curve_keys: Vec<u8>,
+    doc: LoadedDocument,
+    sync: RendererSyncState,
+    tools: ManualToolsState,
     cancel: CancellationToken,
     progress: Option<ProgressHandler>,
     retouch: retouch::RetouchRuntime,
     retouch_revision: AtomicU64,
-    liquify: liquify::LiquifyState,
-    repair: repair::RepairState,
-    ai_remove: ai_remove::AiRemoveRuntime,
-    base_preview_cache: Option<(String, u32, u32, Vec<u8>)>,
 }
 impl Session {
     /// Construction is lazy. Worker probing/decoding happens on the first use.
@@ -99,26 +88,13 @@ impl Session {
             config: config.normalize()?,
             engine: None,
             worker_path: String::new(),
-            current_path: None,
-            current_decoded: None,
-            source_stamp: None,
-            raw_color_meta: None,
-            active_dcp_key: None,
-            dcp_cache: HashMap::new(),
-            analysis: None,
-            last_active_face: -2.0,
-            last_geometry_sig: Vec::new(),
-            last_curves_sig: String::new(),
-            denoise_ready: None,
-            last_local_curve_keys: Vec::new(),
+            doc: LoadedDocument::default(),
+            sync: RendererSyncState::default(),
+            tools: ManualToolsState::default(),
             cancel: CancellationToken::default(),
             progress: None,
             retouch: retouch::RetouchRuntime::default(),
             retouch_revision: AtomicU64::new(0),
-            liquify: liquify::LiquifyState::default(),
-            repair: repair::RepairState::default(),
-            ai_remove: ai_remove::AiRemoveRuntime::default(),
-            base_preview_cache: None,
         })
     }
     pub fn config(&self) -> &SdkConfig {
@@ -242,26 +218,18 @@ impl Session {
         }
         engine.load_source(&decoded)?;
         let (src_w, src_h) = (decoded.width, decoded.height);
-        self.current_path = Some(path);
-        self.current_decoded = Some(Arc::new(decoded));
-        self.source_stamp = Some(before);
-        self.raw_color_meta = raw_meta;
-        self.active_dcp_key = None;
-        self.analysis = None;
+        self.doc.path = Some(path);
+        self.doc.decoded = Some(Arc::new(decoded));
+        self.doc.source_stamp = Some(before);
+        self.doc.raw_color_meta = raw_meta;
+        self.doc.analysis = None;
         self.retouch.clear();
-        self.liquify.reset_for_source(src_w, src_h);
-        self.repair.reset();
-        self.ai_remove.reset_photo();
-        self.base_preview_cache = None;
-        self.last_active_face = -2.0;
-        self.last_geometry_sig.clear();
-        self.last_curves_sig.clear();
-        self.last_local_curve_keys.clear();
-        self.denoise_ready = None;
+        self.tools.reset_for_source(src_w, src_h);
+        self.sync.reset_for_photo();
         if let (Some(cache), Some(models), Some(path)) = (
             &self.config.cache_dir,
             &self.config.models_dir,
-            &self.current_path,
+            &self.doc.path,
         ) {
             if let Some(key) = AnalysisCacheKey::for_photo(path, models) {
                 if let Some(analysis) = analysis_cache::read_in(&key, cache) {
@@ -269,7 +237,7 @@ impl Session {
                     match install_analysis(self, Arc::new(analysis)) {
                         Ok(()) => info.ai_analysis = Some(summary),
                         Err(error) => {
-                            self.analysis = None;
+                            self.doc.analysis = None;
                             return Err(error.context("restore cached analysis sidecars"));
                         }
                     }
@@ -281,9 +249,9 @@ impl Session {
     }
     pub fn analyze(&mut self, force: bool) -> Result<AnalysisSummary> {
         self.cancel.check()?;
-        let path = self.current_path.clone().context("no photo loaded")?;
+        let path = self.doc.path.clone().context("no photo loaded")?;
         let stamp = source_stamp(&path)?;
-        if Some(stamp) != self.source_stamp {
+        if Some(stamp) != self.doc.source_stamp {
             bail!("source changed since open; reopen before analysis");
         }
         let models = self.config.models()?.to_path_buf();
@@ -306,7 +274,7 @@ impl Session {
             self.configure_ai_runtime()?;
             self.notify("analyze", "inference", 0.15);
             let decoded = self
-                .current_decoded
+                .doc.decoded
                 .as_ref()
                 .context("no decoded photo loaded")?;
             let fresh = NativePhotoAnalyzer::new(&models).analyze(decoded)?;
@@ -336,12 +304,12 @@ impl Session {
         )
     }
     pub fn selected_dcp_profile(&self) -> Option<PathBuf> {
-        self.active_dcp_key.as_ref().map(|(p, _)| PathBuf::from(p))
+        self.sync.active_dcp_key.as_ref().map(|(p, _)| PathBuf::from(p))
     }
     fn prepare_recipe(&mut self, recipe: &Recipe, neutral: bool) -> Result<AdjustParams> {
         self.cancel.check()?;
         recipe.validate()?;
-        if self.current_path.is_none() {
+        if self.doc.path.is_none() {
             bail!("no photo loaded");
         }
         self.set_dcp_profile(
@@ -372,18 +340,18 @@ impl Session {
         let retouch_dir = self.config.retouch_models_dir.as_deref();
         if retouch::features_enabled_with_dir(&params, retouch_dir) {
             retouch::validate_feature_geometry(&params)?;
-            if self.analysis.is_none() {
+            if self.doc.analysis.is_none() {
                 self.analyze(false)?;
             }
         } else if !neutral
             && retouch::enabled_with_dir(&params, retouch_dir)
-            && self.analysis.is_none()
+            && self.doc.analysis.is_none()
             && self.config.models_dir.is_some()
         {
             let _ = self.analyze(false);
         }
-        if let Some(analysis) = self.analysis.clone() {
-            let face_changed = (params.active_face - self.last_active_face).abs() > 0.1;
+        if let Some(analysis) = self.doc.analysis.clone() {
+            let face_changed = (params.active_face - self.sync.last_active_face).abs() > 0.1;
             let sig = geometry_sig(&params);
             let engine = self.engine.as_ref().context("renderer unavailable")?;
             if face_changed {
@@ -393,11 +361,11 @@ impl Session {
                     engine.set_face_mask_rgba(w, h, &mask)?;
                 }
             }
-            if sig != self.last_geometry_sig {
+            if sig != self.sync.last_geometry_sig {
                 masks::upload_geometry_anchors(engine, &analysis, &params)?;
-                self.last_geometry_sig = sig;
+                self.sync.last_geometry_sig = sig;
             }
-            self.last_active_face = params.active_face;
+            self.sync.last_active_face = params.active_face;
         }
         Ok(params)
     }
@@ -427,23 +395,23 @@ impl Session {
             let recipe_key = serde_json::to_string(recipe).unwrap_or_default();
             Some(format!(
                 "{}:{}:{}:{}:{}:{}:{}:{:?}",
-                self.current_path
+                self.doc.path
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default(),
                 self.retouch_revision.load(Ordering::Acquire),
-                self.analysis.is_some() as u8,
+                self.doc.analysis.is_some() as u8,
                 out_w,
                 out_h,
                 max_width,
                 max_height,
-                (&self.active_dcp_key, recipe_key),
+                (&self.sync.active_dcp_key, recipe_key),
             ))
         } else {
             None
         };
         let mut frame = if let (Some(key), Some((ck, cw, ch, cbuf))) =
-            (cache_key.as_deref(), self.base_preview_cache.as_ref())
+            (cache_key.as_deref(), self.sync.base_preview_cache.as_ref())
         {
             if ck == key {
                 pm_engine::Frame {
@@ -457,7 +425,7 @@ impl Session {
                 let rendered = self.render_base_preview_frame(
                     recipe, &params, options, out_w, out_h, full, interactive,
                 )?;
-                self.base_preview_cache = Some((
+                self.sync.base_preview_cache = Some((
                     key.to_string(),
                     rendered.width,
                     rendered.height,
@@ -470,7 +438,7 @@ impl Session {
                 recipe, &params, options, out_w, out_h, full, interactive,
             )?;
             if let Some(key) = cache_key {
-                self.base_preview_cache = Some((
+                self.sync.base_preview_cache = Some((
                     key,
                     rendered.width,
                     rendered.height,
@@ -479,23 +447,11 @@ impl Session {
             }
             rendered
         };
-        if !options.neutral_compare {
+        if !options.neutral_compare && self.tools.is_active() {
             let t_manual = Instant::now();
-            if self.repair.is_active() {
-                self.repair
-                    .apply_full(&mut frame.rgba, frame.width, frame.height);
-            }
-            if self.liquify.is_active() {
-                frame.rgba = self.liquify.warp_rgba_full(
-                    &frame.rgba,
-                    frame.width,
-                    frame.height,
-                    !interactive,
-                );
-            }
-            if self.repair.is_active() || self.liquify.is_active() {
-                frame.gpu_ms += t_manual.elapsed().as_secs_f64() * 1000.0;
-            }
+            self.tools
+                .apply_full(&mut frame.rgba, frame.width, frame.height, !interactive);
+            frame.gpu_ms += t_manual.elapsed().as_secs_f64() * 1000.0;
         }
         self.cancel.check()?;
         let (histogram_r, histogram_g, histogram_b, histogram_luma) =
@@ -555,56 +511,12 @@ impl Session {
             w = ((w as f64 * scale).floor() as u32).clamp(1, max_w);
             h = ((h as f64 * scale).floor() as u32).clamp(1, max_h);
         }
-        // Pad the fetched region by BOTH manual repair source reach (asymmetric) AND manual
-        // liquify displacement (symmetric) so 100% zoom tiles sample across tile boundaries
-        // seamlessly without edge clamping artifacts.
-        let (mut pad_l, mut pad_t, mut pad_r, mut pad_b) = (0u32, 0u32, 0u32, 0u32);
-        if !neutral && self.repair.is_active() {
-            let (rl, rt, rr, rb) =
-                self.repair
-                    .padding_for_region(ox, oy, w, h, full_width, full_height);
-            pad_l = pad_l.max(rl.min(384));
-            pad_t = pad_t.max(rt.min(384));
-            pad_r = pad_r.max(rr.min(384));
-            pad_b = pad_b.max(rb.min(384));
-        }
-        if !neutral && self.liquify.is_active() {
-            let (max_du, max_dv) = self.liquify.max_displacement_uv();
-            if max_du > 1e-6 || max_dv > 1e-6 {
-                let px = ((max_du * full_width as f32).ceil() as u32 + 4).min(192);
-                let py = ((max_dv * full_height as f32).ceil() as u32 + 4).min(192);
-                pad_l = pad_l.max(px);
-                pad_r = pad_r.max(px);
-                pad_t = pad_t.max(py);
-                pad_b = pad_b.max(py);
-            }
-        }
-        // Clamp asymmetric padding cleanly within image bounds, cap_w/cap_h, and MAX_PREVIEW_PIXELS.
-        pad_l = pad_l.min(ox);
-        pad_t = pad_t.min(oy);
-        pad_r = pad_r.min(full_width.saturating_sub(ox + w));
-        pad_b = pad_b.min(full_height.saturating_sub(oy + h));
-        let max_extra_w = cap_w.saturating_sub(w);
-        if pad_l + pad_r > max_extra_w {
-            let scale = max_extra_w as f64 / (pad_l + pad_r).max(1) as f64;
-            pad_l = ((pad_l as f64) * scale).floor() as u32;
-            pad_r = max_extra_w.saturating_sub(pad_l).min(pad_r);
-        }
-        let max_extra_h = cap_h.saturating_sub(h);
-        if pad_t + pad_b > max_extra_h {
-            let scale = max_extra_h as f64 / (pad_t + pad_b).max(1) as f64;
-            pad_t = ((pad_t as f64) * scale).floor() as u32;
-            pad_b = max_extra_h.saturating_sub(pad_t).min(pad_b);
-        }
-        while u64::from(w + pad_l + pad_r) * u64::from(h + pad_t + pad_b)
-            > pm_render_contract::MAX_PREVIEW_PIXELS
-            && (pad_l > 0 || pad_r > 0 || pad_t > 0 || pad_b > 0)
-        {
-            pad_l /= 2;
-            pad_r /= 2;
-            pad_t /= 2;
-            pad_b /= 2;
-        }
+        let (pad_l, pad_t, pad_r, pad_b) = if !neutral {
+            self.tools
+                .padding_for_region(ox, oy, w, h, full_width, full_height, cap_w, cap_h)
+        } else {
+            (0, 0, 0, 0)
+        };
         let fetch_ox = ox - pad_l;
         let fetch_oy = oy - pad_t;
         let fetch_x1 = (ox + w + pad_r).min(full_width);
@@ -631,29 +543,16 @@ impl Session {
             })?
         };
         if !neutral {
-            if self.repair.is_active() {
-                self.repair.apply_region(
-                    &mut frame.rgba,
-                    frame.width,
-                    frame.height,
-                    fetch_ox,
-                    fetch_oy,
-                    full_width,
-                    full_height,
-                );
-            }
-            if self.liquify.is_active() {
-                frame.rgba = self.liquify.warp_rgba_region(
-                    &frame.rgba,
-                    frame.width,
-                    frame.height,
-                    fetch_ox,
-                    fetch_oy,
-                    full_width,
-                    full_height,
-                    !interactive,
-                );
-            }
+            self.tools.apply_region(
+                &mut frame.rgba,
+                frame.width,
+                frame.height,
+                fetch_ox,
+                fetch_oy,
+                full_width,
+                full_height,
+                !interactive,
+            );
         }
         if padded && frame.width >= w && frame.height >= h {
             let rel_x = (ox - fetch_ox).min(frame.width - w) as usize;
@@ -693,7 +592,7 @@ impl Session {
         grid_w: u32,
         grid_h: u32,
     ) -> Result<Option<(u32, u32, Vec<f32>)>> {
-        let Some(analysis) = self.analysis.as_deref() else {
+        let Some(analysis) = self.doc.analysis.as_deref() else {
             return Ok(None);
         };
         let gw = grid_w.clamp(16, 256);
@@ -712,7 +611,7 @@ impl Session {
             bail!("export path is empty");
         }
         if let (Some(source), Ok(destination)) =
-            (&self.current_path, fs::canonicalize(&options.path))
+            (&self.doc.path, fs::canonicalize(&options.path))
         {
             if *source == destination {
                 bail!("export cannot overwrite the source photograph");
@@ -730,15 +629,8 @@ impl Session {
         } else {
             run_with_renderer_retry(self, &params, |engine| engine.export_rgba(&params))?
         };
-        if self.repair.is_active() {
-            self.repair
-                .apply_full(&mut frame.rgba, frame.width, frame.height);
-        }
-        if self.liquify.is_active() {
-            frame.rgba = self
-                .liquify
-                .warp_rgba_full(&frame.rgba, frame.width, frame.height, true);
-        }
+        self.tools
+            .apply_full(&mut frame.rgba, frame.width, frame.height, true);
         self.cancel.check()?;
         self.notify("export", "encode", 0.9);
         let bytes = if format == "jpg" || format == "jpeg" {
@@ -775,23 +667,10 @@ impl Session {
     /// Release native resources promptly; the session can subsequently open a photo again.
     pub fn close(&mut self) {
         self.engine = None;
-        self.current_decoded = None;
-        self.current_path = None;
+        self.doc.clear();
+        self.sync.reset_all();
+        self.tools.reset_all();
         self.retouch = retouch::RetouchRuntime::default();
-        self.ai_remove.reset_all();
-        self.liquify = liquify::LiquifyState::default();
-        self.repair = repair::RepairState::default();
-        self.base_preview_cache = None;
-        self.source_stamp = None;
-        self.raw_color_meta = None;
-        self.analysis = None;
-        self.active_dcp_key = None;
-        self.dcp_cache.clear();
-        self.denoise_ready = None;
-        self.last_active_face = -2.0;
-        self.last_geometry_sig.clear();
-        self.last_curves_sig.clear();
-        self.last_local_curve_keys.clear();
     }
 }
 fn source_stamp(path: &Path) -> Result<(u64, std::time::SystemTime)> {

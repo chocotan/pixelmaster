@@ -7,7 +7,7 @@ impl Session {
             bail!("local mask or semantic index out of range");
         }
         Ok(self
-            .analysis
+            .doc.analysis
             .as_ref()
             .and_then(|a| masks::build_local_overlay_rgba(a, mask as u8, semantic as u8))
             .map(|(width, height, rgba)| OverlayFrame {
@@ -105,7 +105,7 @@ impl Session {
                 .context("no photo loaded")?
                 .apply_remove_operation(&op)?;
             self.retouch_revision.fetch_add(1, Ordering::AcqRel);
-            self.base_preview_cache = None;
+            self.sync.base_preview_cache = None;
             return Ok(revision);
         }
         // Friendly fallback for `{ kind: "spotHeal", source: [nx, ny], radius }` or `RepairStroke`
@@ -132,20 +132,16 @@ impl Session {
             }
         };
         let ref_buf = self
-            .base_preview_cache
+            .sync.base_preview_cache
             .as_ref()
             .map(|(_, w, h, buf)| (buf.clone(), *w, *h));
         let ref_slice = ref_buf.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
-        self.repair.push_stroke(stroke, ref_slice);
-        Ok(self.repair.revision())
+        self.tools.repair.push_stroke(stroke, ref_slice);
+        Ok(self.tools.repair.revision())
     }
     pub fn liquify_command(&mut self, json: &str) -> Result<String> {
         self.cancel.check()?;
-        let (src_w, src_h) = self
-            .current_decoded
-            .as_ref()
-            .map(|d| (d.width, d.height))
-            .context("no photo loaded")?;
+        let (src_w, src_h) = self.doc.source_dimensions()?;
         #[derive(serde::Deserialize)]
         #[serde(tag = "action", rename_all = "camelCase")]
         enum Cmd {
@@ -170,74 +166,74 @@ impl Session {
         let mut exported_state: Option<Option<String>> = None;
         let mut warning: Option<String> = None;
         match cmd {
-            Cmd::BeginSession => self.liquify.begin_session(src_w, src_h),
-            Cmd::CommitSession => self.liquify.commit_session(),
+            Cmd::BeginSession => self.tools.liquify.begin_session(src_w, src_h),
+            Cmd::CommitSession => self.tools.liquify.commit_session(),
             Cmd::CancelSession => {
-                self.liquify.cancel_session();
+                self.tools.liquify.cancel_session();
             }
-            Cmd::BeginStroke => self.liquify.begin_stroke(src_w, src_h),
+            Cmd::BeginStroke => self.tools.liquify.begin_stroke(src_w, src_h),
             Cmd::Dab { dab } => {
-                self.liquify.apply_dab(src_w, src_h, &dab);
+                self.tools.liquify.apply_dab(src_w, src_h, &dab);
             }
             Cmd::Dabs { dabs } => {
                 for dab in &dabs {
-                    self.liquify.apply_dab(src_w, src_h, dab);
+                    self.tools.liquify.apply_dab(src_w, src_h, dab);
                 }
             }
-            Cmd::SetPinEdges { pin_edges } => self.liquify.set_pin_edges(pin_edges),
+            Cmd::SetPinEdges { pin_edges } => self.tools.liquify.set_pin_edges(pin_edges),
             Cmd::FreezeFace => {
-                if self.analysis.is_none() {
+                if self.doc.analysis.is_none() {
                     let _ = self.analyze(false);
                 }
                 if let Some((mw, mh, mask)) = self
-                    .analysis
+                    .doc.analysis
                     .as_deref()
                     .and_then(masks::build_face_freeze_mask)
                 {
-                    self.liquify
+                    self.tools.liquify
                         .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
                 } else {
                     warning = Some("未检测到人脸区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
                 }
             }
             Cmd::FreezeBackground => {
-                if self.analysis.is_none() {
+                if self.doc.analysis.is_none() {
                     let _ = self.analyze(false);
                 }
                 if let Some((mw, mh, mask)) = self
-                    .analysis
+                    .doc.analysis
                     .as_deref()
                     .and_then(masks::build_background_freeze_mask)
                 {
-                    self.liquify
+                    self.tools.liquify
                         .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
                 } else {
                     warning = Some("未检测到背景分割区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
                 }
             }
-            Cmd::ClearFreeze => self.liquify.clear_freeze(),
+            Cmd::ClearFreeze => self.tools.liquify.clear_freeze(),
             Cmd::Undo => {
-                self.liquify.undo();
+                self.tools.liquify.undo();
             }
             Cmd::Redo => {
-                self.liquify.redo();
+                self.tools.liquify.redo();
             }
-            Cmd::Reset => self.liquify.clear(),
+            Cmd::Reset => self.tools.liquify.clear(),
             Cmd::ExportState => {
-                exported_state = Some(self.liquify.export_state_json());
+                exported_state = Some(self.tools.liquify.export_state_json());
             }
             Cmd::ImportState { state } => {
-                self.liquify
+                self.tools.liquify
                     .import_state_json(src_w, src_h, state.as_deref())?;
             }
             Cmd::Status => {}
         }
         let mut payload = serde_json::json!({
-            "active": self.liquify.is_active(),
-            "hasFreeze": self.liquify.has_freeze_mask(),
-            "canUndo": self.liquify.can_undo(),
-            "canRedo": self.liquify.can_redo(),
-            "revision": self.liquify.revision(),
+            "active": self.tools.liquify.is_active(),
+            "hasFreeze": self.tools.liquify.has_freeze_mask(),
+            "canUndo": self.tools.liquify.can_undo(),
+            "canRedo": self.tools.liquify.can_redo(),
+            "revision": self.tools.liquify.revision(),
         });
         if let Some(st) = exported_state {
             payload["state"] = serde_json::to_value(st)?;
@@ -251,7 +247,7 @@ impl Session {
     pub fn liquify_freeze_overlay(&self) -> Result<Option<OverlayFrame>> {
         self.cancel.check()?;
         Ok(self
-            .liquify
+            .tools.liquify
             .freeze_overlay_rgba()
             .map(|(width, height, rgba)| OverlayFrame {
                 width,
@@ -264,20 +260,20 @@ impl Session {
     /// for 120 FPS WebGL2 GPU preview and mesh visualization.
     pub fn liquify_warp_grid(&self, max_edge: u32) -> Result<Option<(u32, u32, Vec<f32>)>> {
         self.cancel.check()?;
-        Ok(self.liquify.export_warp_grid(max_edge))
+        Ok(self.tools.liquify.export_warp_grid(max_edge))
     }
 
     /// Return the pre-liquify preview RGBA frame (cached base + repair strokes, NO manual liquify)
     /// so the WebGL2 renderer can warp it directly on the GPU at 120 FPS without double-warping.
     pub fn liquify_base_frame(&mut self) -> Result<Option<OverlayFrame>> {
         self.cancel.check()?;
-        let Some((_, w, h, buf)) = self.base_preview_cache.as_ref() else {
+        let Some((_, w, h, buf)) = self.sync.base_preview_cache.as_ref() else {
             return Ok(None);
         };
         let (width, height) = (*w, *h);
         let mut rgba = buf.clone();
-        if self.repair.is_active() {
-            self.repair.apply_full(&mut rgba, width, height);
+        if self.tools.repair.is_active() {
+            self.tools.repair.apply_full(&mut rgba, width, height);
         }
         Ok(Some(OverlayFrame {
             width,
@@ -305,38 +301,38 @@ impl Session {
                 // Build a current-state reference buffer (base + existing strokes) so auto-spot
                 // source search sees prior repairs too!
                 let mut ref_buf = self
-                    .base_preview_cache
+                    .sync.base_preview_cache
                     .as_ref()
                     .map(|(_, w, h, buf)| (buf.clone(), *w, *h));
                 if let Some((ref mut buf, w, h)) = ref_buf {
-                    self.repair.apply_full(buf, w, h);
+                    self.tools.repair.apply_full(buf, w, h);
                 }
                 let ref_slice = ref_buf.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
-                self.repair.push_stroke(stroke, ref_slice);
+                self.tools.repair.push_stroke(stroke, ref_slice);
             }
             Cmd::Undo => {
-                self.repair.undo();
+                self.tools.repair.undo();
             }
             Cmd::Redo => {
-                self.repair.redo();
+                self.tools.repair.redo();
             }
             Cmd::Clear => {
-                self.repair.clear();
+                self.tools.repair.clear();
             }
             Cmd::ExportState => {
-                exported_state = Some(self.repair.export_state_json());
+                exported_state = Some(self.tools.repair.export_state_json());
             }
             Cmd::ImportState { state } => {
-                self.repair.import_state_json(state.as_deref())?;
+                self.tools.repair.import_state_json(state.as_deref())?;
             }
             Cmd::Status => {}
         }
         let mut payload = serde_json::json!({
-            "active": self.repair.is_active(),
-            "count": self.repair.count(),
-            "canUndo": self.repair.can_undo(),
-            "canRedo": self.repair.can_redo(),
-            "revision": self.repair.revision(),
+            "active": self.tools.repair.is_active(),
+            "count": self.tools.repair.count(),
+            "canUndo": self.tools.repair.can_undo(),
+            "canRedo": self.tools.repair.can_redo(),
+            "revision": self.tools.repair.revision(),
         });
         if let Some(st) = exported_state {
             payload["state"] = serde_json::to_value(st)?;
@@ -347,10 +343,10 @@ impl Session {
     /// Build a current-state sRGB image (including prior repair strokes & AI erasures)
     /// for AI Object Removal (SAM 2 + LaMa) and One-Click Passerby Removal (Depth V2 + SAM 2 + LaMa).
     fn current_rgb_for_ai_remove(&mut self) -> Result<image::RgbImage> {
-        if let Some((_, w, h, buf)) = &self.base_preview_cache {
+        if let Some((_, w, h, buf)) = &self.sync.base_preview_cache {
             let (w, h) = (*w, *h);
             let mut rgba = buf.clone();
-            self.repair.apply_full(&mut rgba, w, h);
+            self.tools.repair.apply_full(&mut rgba, w, h);
             let mut rgb = image::RgbImage::new(w, h);
             for y in 0..h {
                 for x in 0..w {
@@ -361,11 +357,11 @@ impl Session {
             return Ok(rgb);
         }
         let decoded = self
-            .current_decoded
+            .doc.decoded
             .as_ref()
             .context("no photo loaded")?;
         let mut rgb = pm_ai::f16_to_rgb8(decoded.width, decoded.height, &decoded.pixels_f16);
-        if self.repair.is_active() {
+        if self.tools.repair.is_active() {
             let (w, h) = rgb.dimensions();
             let mut rgba = vec![255u8; (w * h * 4) as usize];
             for y in 0..h {
@@ -377,7 +373,7 @@ impl Session {
                     rgba[i + 2] = p[2];
                 }
             }
-            self.repair.apply_full(&mut rgba, w, h);
+            self.tools.repair.apply_full(&mut rgba, w, h);
             for y in 0..h {
                 for x in 0..w {
                     let i = ((y * w + x) * 4) as usize;
@@ -426,17 +422,17 @@ impl Session {
             )
             .to_string()),
             Cmd::ClearSelection => {
-                self.ai_remove.clear_selection();
+                self.tools.ai_remove.clear_selection();
                 Ok(serde_json::json!({ "ok": true }).to_string())
             }
             Cmd::SegmentObject { points, r#box } => {
                 self.configure_ai_runtime()?;
                 self.retouch.trim_resident_sessions(2);
                 let models_dir = self.config.models()?.to_path_buf();
-                let photo_path = self.current_path.clone().context("no photo loaded")?;
-                let repair_rev = self.repair.revision();
+                let photo_path = self.doc.path.clone().context("no photo loaded")?;
+                let repair_rev = self.tools.repair.revision();
                 let rgb = self.current_rgb_for_ai_remove()?;
-                let res = self.ai_remove.segment_object(
+                let res = self.tools.ai_remove.segment_object(
                     &models_dir,
                     &photo_path,
                     repair_rev,
@@ -451,15 +447,15 @@ impl Session {
                 self.retouch.trim_resident_sessions(2);
                 let models_dir = self.config.models()?.to_path_buf();
                 let rgb = self.current_rgb_for_ai_remove()?;
-                let patches = self.ai_remove.erase_object(&models_dir, &rgb, dilate_px)?;
+                let patches = self.tools.ai_remove.erase_object(&models_dir, &rgb, dilate_px)?;
                 let patch_count = patches.len();
-                self.repair.push_ai_patches(patches);
+                self.tools.repair.push_ai_patches(patches);
                 Ok(serde_json::json!({
-                    "active": self.repair.is_active(),
-                    "count": self.repair.count(),
-                    "canUndo": self.repair.can_undo(),
-                    "canRedo": self.repair.can_redo(),
-                    "revision": self.repair.revision(),
+                    "active": self.tools.repair.is_active(),
+                    "count": self.tools.repair.count(),
+                    "canUndo": self.tools.repair.can_undo(),
+                    "canRedo": self.tools.repair.can_redo(),
+                    "revision": self.tools.repair.revision(),
                     "erasedPatches": patch_count,
                 })
                 .to_string())
@@ -468,11 +464,11 @@ impl Session {
                 self.configure_ai_runtime()?;
                 self.retouch.trim_resident_sessions(1);
                 let models_dir = self.config.models()?.to_path_buf();
-                let photo_path = self.current_path.clone().context("no photo loaded")?;
-                let repair_rev = self.repair.revision();
+                let photo_path = self.doc.path.clone().context("no photo loaded")?;
+                let repair_rev = self.tools.repair.revision();
                 let rgb = self.current_rgb_for_ai_remove()?;
-                let ai_ctx = self.analysis.as_ref().map(|a| a.context.clone());
-                let res = self.ai_remove.detect_passersby(
+                let ai_ctx = self.doc.analysis.as_ref().map(|a| a.context.clone());
+                let res = self.tools.ai_remove.detect_passersby(
                     &models_dir,
                     &photo_path,
                     repair_rev,
@@ -483,7 +479,7 @@ impl Session {
             }
             Cmd::PreviewPasserbySelection { candidate_ids } => {
                 let rgb = self.current_rgb_for_ai_remove()?;
-                let overlay = self.ai_remove.render_passerby_overlay(
+                let overlay = self.tools.ai_remove.render_passerby_overlay(
                     rgb.width(),
                     rgb.height(),
                     &candidate_ids,
@@ -499,16 +495,16 @@ impl Session {
                 let models_dir = self.config.models()?.to_path_buf();
                 let rgb = self.current_rgb_for_ai_remove()?;
                 let patches =
-                    self.ai_remove
+                    self.tools.ai_remove
                         .erase_passersby(&models_dir, &rgb, &candidate_ids, dilate_px)?;
                 let patch_count = patches.len();
-                self.repair.push_ai_patches(patches);
+                self.tools.repair.push_ai_patches(patches);
                 Ok(serde_json::json!({
-                    "active": self.repair.is_active(),
-                    "count": self.repair.count(),
-                    "canUndo": self.repair.can_undo(),
-                    "canRedo": self.repair.can_redo(),
-                    "revision": self.repair.revision(),
+                    "active": self.tools.repair.is_active(),
+                    "count": self.tools.repair.count(),
+                    "canUndo": self.tools.repair.can_undo(),
+                    "canRedo": self.tools.repair.can_redo(),
+                    "revision": self.tools.repair.revision(),
                     "erasedPatches": patch_count,
                 })
                 .to_string())

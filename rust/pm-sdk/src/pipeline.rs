@@ -7,14 +7,14 @@ pub(crate) fn ensure_denoise_prepared(
         return Ok(());
     }
     let decoded = guard
-        .current_decoded
+        .doc.decoded
         .as_ref()
         .ok_or_else(|| anyhow!("no photograph loaded for AI denoise"))?;
     if decoded.as_shot_wb.is_none() {
         return Err(anyhow!("AI 原生降噪仅支持相机 RAW 原片，非 RAW 图片不支持"));
     }
     let path = guard
-        .current_path
+        .doc.path
         .clone()
         .ok_or_else(|| anyhow!("AI denoise source path is unavailable"))?;
     let (id, revision, width, height) = {
@@ -30,7 +30,7 @@ pub(crate) fn ensure_denoise_prepared(
             .ok_or_else(|| anyhow!("Halide source size missing"))?;
         (id, revision, width, height)
     };
-    if guard.denoise_ready == Some((id, revision)) {
+    if guard.sync.denoise_ready == Some((id, revision)) {
         return Ok(());
     }
     guard.configure_ai_runtime()?;
@@ -50,7 +50,7 @@ pub(crate) fn ensure_denoise_prepared(
             .ok_or_else(|| anyhow!("Halide engine missing"))?;
         executor.run_bayer_job(engine, id, revision, &raw, crop, guard.cancel.0.as_ref())?;
     }
-    guard.denoise_ready = Some((id, revision));
+    guard.sync.denoise_ready = Some((id, revision));
     Ok(())
 }
 
@@ -72,7 +72,7 @@ pub(crate) fn run_with_renderer_retry<T>(
         }
     };
     if was_unavailable {
-        guard.denoise_ready = None;
+        guard.sync.denoise_ready = None;
     }
     ensure_denoise_prepared(guard, params)?;
     let first_err = {
@@ -94,7 +94,7 @@ pub(crate) fn run_with_renderer_retry<T>(
             .explicit_retry_renderer()
             .map_err(|retry_err| anyhow!("{first_err}; retry failed: {retry_err}"))?;
     }
-    guard.denoise_ready = None;
+    guard.sync.denoise_ready = None;
     ensure_denoise_prepared(guard, params)?;
     let engine = guard
         .engine
@@ -116,7 +116,7 @@ pub(crate) fn apply_curves_if_changed(
 ) -> anyhow::Result<()> {
     let ordered: std::collections::BTreeMap<_, _> = local_curves.iter().collect();
     let sig = serde_json::to_string(&(curves, ordered))?;
-    if sig == state.last_curves_sig {
+    if sig == state.sync.last_curves_sig {
         return Ok(());
     }
     let engine = state
@@ -126,7 +126,7 @@ pub(crate) fn apply_curves_if_changed(
     for (channel, points) in curves.iter().enumerate() {
         engine.set_curve_points(channel as u8, points)?;
     }
-    for record in &state.last_local_curve_keys {
+    for record in &state.sync.last_local_curve_keys {
         if !local_curves.contains_key(record) {
             for channel in 0..4 {
                 engine.set_local_curve_points(*record, channel, &[(0.0, 0.0), (1.0, 1.0)])?;
@@ -138,8 +138,8 @@ pub(crate) fn apply_curves_if_changed(
             engine.set_local_curve_points(*record, channel as u8, points)?;
         }
     }
-    state.last_local_curve_keys = local_curves.keys().copied().collect();
-    state.last_curves_sig = sig;
+    state.sync.last_local_curve_keys = local_curves.keys().copied().collect();
+    state.sync.last_curves_sig = sig;
     Ok(())
 }
 
@@ -195,11 +195,11 @@ pub(crate) fn install_analysis(
 ) -> anyhow::Result<()> {
     if let Some(engine) = guard.engine.as_ref() {
         upload_analysis_to_engine(engine, &analysis, -1.0)?;
-        guard.last_active_face = -1.0;
+        guard.sync.last_active_face = -1.0;
     }
-    guard.last_geometry_sig.clear();
+    guard.sync.last_geometry_sig.clear();
     guard.retouch.clear();
-    guard.analysis = Some(analysis);
+    guard.doc.analysis = Some(analysis);
     Ok(())
 }
 
@@ -211,25 +211,25 @@ pub(crate) fn apply_dcp_to_session(
     let amt_i = amount.round().clamp(0.0, 200.0) as i32;
     let cleaned = dcp_path.map(str::trim).filter(|s| !s.is_empty());
     let target_key = cleaned.map(|p| (p.to_string(), amt_i));
-    if guard.active_dcp_key == target_key {
+    if guard.sync.active_dcp_key == target_key {
         return Ok(false);
     }
-    let Some(base) = guard.current_decoded.clone() else {
-        guard.active_dcp_key = target_key;
+    let Some(base) = guard.doc.decoded.clone() else {
+        guard.sync.active_dcp_key = target_key;
         return Ok(false);
     };
 
     let profiled = match target_key.as_ref() {
         None => None,
         Some((path, amt)) => {
-            let prof = if let Some(cached) = guard.dcp_cache.get(path) {
+            let prof = if let Some(cached) = guard.sync.dcp_cache.get(path) {
                 cached.clone()
             } else {
                 let loaded = Arc::new(dcp::load_dcp(Path::new(path))?);
-                guard.dcp_cache.insert(path.clone(), loaded.clone());
+                guard.sync.dcp_cache.insert(path.clone(), loaded.clone());
                 loaded
             };
-            Some(prof.apply_to_decoded(&base, guard.raw_color_meta.as_ref(), *amt as f32))
+            Some(prof.apply_to_decoded(&base, guard.doc.raw_color_meta.as_ref(), *amt as f32))
         }
     };
 
@@ -245,16 +245,16 @@ pub(crate) fn apply_dcp_to_session(
         }
     }
 
-    if let Some(analysis) = guard.analysis.clone() {
+    if let Some(analysis) = guard.doc.analysis.clone() {
         if let Some(engine) = guard.engine.as_ref() {
             upload_analysis_to_engine(engine, &analysis, -1.0)?;
         }
     }
-    guard.active_dcp_key = target_key;
+    guard.sync.active_dcp_key = target_key;
     guard.retouch.clear();
-    guard.last_active_face = -2.0;
-    guard.last_geometry_sig.clear();
-    guard.last_curves_sig.clear();
-    guard.denoise_ready = None;
+    guard.sync.last_active_face = -2.0;
+    guard.sync.last_geometry_sig.clear();
+    guard.sync.last_curves_sig.clear();
+    guard.sync.denoise_ready = None;
     Ok(true)
 }
