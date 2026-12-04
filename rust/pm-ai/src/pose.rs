@@ -61,6 +61,15 @@ impl PoseEstimator {
     }
 
     pub fn detect(&mut self, image: &image::RgbImage) -> Result<Vec<PoseInstance>> {
+        self.detect_with_limit(image, MAX_PERSONS, CONFIDENCE_THRESHOLD)
+    }
+
+    pub fn detect_with_limit(
+        &mut self,
+        image: &image::RgbImage,
+        max_persons: usize,
+        conf_threshold: f32,
+    ) -> Result<Vec<PoseInstance>> {
         let (input, letterbox) = prepare_input(image);
         let value =
             ort::value::Value::from_array(input).map_err(|error| anyhow::anyhow!("{error:?}"))?;
@@ -76,7 +85,7 @@ impl PoseEstimator {
             .try_extract_tensor::<f32>()
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let dimensions: Vec<usize> = shape.iter().map(|value| *value as usize).collect();
-        decode_output(&dimensions, data, letterbox)
+        decode_output_with_limit(&dimensions, data, letterbox, max_persons, conf_threshold)
     }
 
     /// Detect COCO-17 poses across the image using lightweight single-pass YOLOv8n-Pose.
@@ -331,6 +340,16 @@ fn decode_output(
     data: &[f32],
     letterbox: Letterbox,
 ) -> Result<Vec<PoseInstance>> {
+    decode_output_with_limit(dimensions, data, letterbox, MAX_PERSONS, CONFIDENCE_THRESHOLD)
+}
+
+fn decode_output_with_limit(
+    dimensions: &[usize],
+    data: &[f32],
+    letterbox: Letterbox,
+    max_persons: usize,
+    conf_threshold: f32,
+) -> Result<Vec<PoseInstance>> {
     anyhow::ensure!(
         dimensions.len() == 3 && dimensions[0] == 1,
         "unexpected pose output {dimensions:?}"
@@ -354,7 +373,7 @@ fn decode_output(
     let mut poses = Vec::new();
     for candidate in 0..candidates {
         let score = at(candidate, 4);
-        if score < CONFIDENCE_THRESHOLD || !score.is_finite() {
+        if score < conf_threshold || !score.is_finite() {
             continue;
         }
         let center_x = at(candidate, 0);
@@ -403,7 +422,7 @@ fn decode_output(
             continue;
         }
         kept.push(pose);
-        if kept.len() >= MAX_PERSONS {
+        if kept.len() >= max_persons.max(1) {
             break;
         }
     }

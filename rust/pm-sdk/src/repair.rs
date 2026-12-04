@@ -60,22 +60,39 @@ fn default_opacity() -> f32 {
     0.9
 }
 
+/// A precomputed feathered RGBA8 inpainting patch (from AI object / passerby removal),
+/// stored in resolution-independent normalized `[x0, y0, x1, y1]` coordinates so Preview,
+/// 100% Zoom Region, Undo/Redo, and Full-Res Export composite it in <1 ms without re-running ONNX.
+#[derive(Clone, Debug)]
+pub struct AiInpaintPatch {
+    pub rect_norm: [f32; 4],
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+enum RepairOp {
+    Stroke(RepairStroke),
+    AiPatches(Vec<AiInpaintPatch>),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RepairState {
-    strokes: Vec<RepairStroke>,
-    redo_stack: Vec<RepairStroke>,
+    ops: Vec<RepairOp>,
+    redo_ops: Vec<RepairOp>,
     revision: u64,
 }
 
 impl RepairState {
     pub fn reset(&mut self) {
-        self.strokes.clear();
-        self.redo_stack.clear();
+        self.ops.clear();
+        self.redo_ops.clear();
         self.revision = self.revision.wrapping_add(1);
     }
 
     pub fn is_active(&self) -> bool {
-        !self.strokes.is_empty()
+        !self.ops.is_empty()
     }
 
     pub fn revision(&self) -> u64 {
@@ -83,19 +100,39 @@ impl RepairState {
     }
 
     pub fn count(&self) -> usize {
-        self.strokes.len()
+        self.ops.len()
     }
 
     pub fn can_undo(&self) -> bool {
-        !self.strokes.is_empty()
+        !self.ops.is_empty()
     }
 
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
+        !self.redo_ops.is_empty()
     }
 
-    pub fn strokes(&self) -> &[RepairStroke] {
-        &self.strokes
+    pub fn strokes(&self) -> Vec<RepairStroke> {
+        self.ops
+            .iter()
+            .filter_map(|op| match op {
+                RepairOp::Stroke(s) => Some(s.clone()),
+                RepairOp::AiPatches(_) => None,
+            })
+            .collect()
+    }
+
+    /// Push a batch of AI inpaint patches as a single atomic undoable operation.
+    pub fn push_ai_patches(&mut self, patches: Vec<AiInpaintPatch>) -> bool {
+        if patches.is_empty() {
+            return false;
+        }
+        if self.ops.len() >= MAX_REPAIR_STROKES {
+            self.ops.remove(0);
+        }
+        self.ops.push(RepairOp::AiPatches(patches));
+        self.redo_ops.clear();
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 
     /// Add a repair stroke. If `source_offset` is `None` and a reference RGBA frame is available,
@@ -127,18 +164,18 @@ impl RepairState {
                 stroke.source_offset = Some(find_best_source_offset(rgba, w, h, &stroke));
             }
         }
-        if self.strokes.len() >= MAX_REPAIR_STROKES {
-            self.strokes.remove(0);
+        if self.ops.len() >= MAX_REPAIR_STROKES {
+            self.ops.remove(0);
         }
-        self.strokes.push(stroke);
-        self.redo_stack.clear();
+        self.ops.push(RepairOp::Stroke(stroke));
+        self.redo_ops.clear();
         self.revision = self.revision.wrapping_add(1);
         true
     }
 
     pub fn undo(&mut self) -> bool {
-        if let Some(last) = self.strokes.pop() {
-            self.redo_stack.push(last);
+        if let Some(last) = self.ops.pop() {
+            self.redo_ops.push(last);
             self.revision = self.revision.wrapping_add(1);
             return true;
         }
@@ -146,8 +183,8 @@ impl RepairState {
     }
 
     pub fn redo(&mut self) -> bool {
-        if let Some(next) = self.redo_stack.pop() {
-            self.strokes.push(next);
+        if let Some(next) = self.redo_ops.pop() {
+            self.ops.push(next);
             self.revision = self.revision.wrapping_add(1);
             return true;
         }
@@ -155,18 +192,19 @@ impl RepairState {
     }
 
     pub fn clear(&mut self) -> bool {
-        if self.strokes.is_empty() {
+        if self.ops.is_empty() {
             return false;
         }
-        self.strokes.clear();
-        self.redo_stack.clear();
+        self.ops.clear();
+        self.redo_ops.clear();
         self.revision = self.revision.wrapping_add(1);
         true
     }
 
     /// Export repair strokes as compact JSON for `.pmproj` persistence and cross-photo sync.
     pub fn export_state_json(&self) -> Option<String> {
-        if self.strokes.is_empty() {
+        let strokes = self.strokes();
+        if strokes.is_empty() {
             return None;
         }
         #[derive(Serialize)]
@@ -177,7 +215,7 @@ impl RepairState {
         }
         serde_json::to_string(&Saved {
             version: 1,
-            strokes: &self.strokes,
+            strokes: &strokes,
         })
         .ok()
     }
@@ -202,20 +240,20 @@ impl RepairState {
         for stroke in strokes.into_iter().take(MAX_REPAIR_STROKES) {
             self.push_stroke(stroke, None);
         }
-        self.redo_stack.clear();
+        self.redo_ops.clear();
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
-    /// Apply all repair strokes sequentially in-place to a full RGBA8 image.
+    /// Apply all repair operations sequentially in-place to a full RGBA8 image.
     pub fn apply_full(&mut self, rgba: &mut [u8], width: u32, height: u32) {
-        if self.strokes.is_empty() || width < 2 || height < 2 {
+        if self.ops.is_empty() || width < 2 || height < 2 {
             return;
         }
         self.apply_region(rgba, width, height, 0, 0, width, height);
     }
 
-    /// Apply all repair strokes sequentially to a region `[origin_x..origin_x+w, origin_y..origin_y+h]`
+    /// Apply all repair operations sequentially to a region `[origin_x..origin_x+w, origin_y..origin_y+h]`
     /// inside a frame of full dimensions `(full_w, full_h)`.
     pub fn apply_region(
         &mut self,
@@ -227,14 +265,107 @@ impl RepairState {
         full_w: u32,
         full_h: u32,
     ) {
-        if self.strokes.is_empty() || width < 2 || height < 2 || full_w < 2 || full_h < 2 {
+        if self.ops.is_empty() || width < 2 || height < 2 || full_w < 2 || full_h < 2 {
             return;
         }
-        for stroke in &mut self.strokes {
-            if stroke.source_offset.is_none() && origin_x == 0 && origin_y == 0 && width == full_w && height == full_h {
-                stroke.source_offset = Some(find_best_source_offset(rgba, width, height, stroke));
+        for op in &mut self.ops {
+            match op {
+                RepairOp::Stroke(stroke) => {
+                    if stroke.source_offset.is_none()
+                        && origin_x == 0
+                        && origin_y == 0
+                        && width == full_w
+                        && height == full_h
+                    {
+                        stroke.source_offset = Some(find_best_source_offset(rgba, width, height, stroke));
+                    }
+                    apply_single_stroke(rgba, width, height, origin_x, origin_y, full_w, full_h, stroke);
+                }
+                RepairOp::AiPatches(patches) => {
+                    for patch in patches.iter() {
+                        apply_ai_patch_region(rgba, width, height, origin_x, origin_y, full_w, full_h, patch);
+                    }
+                }
             }
-            apply_single_stroke(rgba, width, height, origin_x, origin_y, full_w, full_h, stroke);
+        }
+    }
+}
+
+fn apply_ai_patch_region(
+    rgba: &mut [u8],
+    width: u32,
+    height: u32,
+    origin_x: u32,
+    origin_y: u32,
+    full_w: u32,
+    full_h: u32,
+    patch: &AiInpaintPatch,
+) {
+    if patch.width == 0 || patch.height == 0 || patch.rgba.len() < (patch.width * patch.height * 4) as usize {
+        return;
+    }
+    let [nx0, ny0, nx1, ny1] = patch.rect_norm;
+    let dx0 = (nx0 * full_w as f32).floor() as i64;
+    let dy0 = (ny0 * full_h as f32).floor() as i64;
+    let dx1 = (nx1 * full_w as f32).ceil() as i64;
+    let dy1 = (ny1 * full_h as f32).ceil() as i64;
+    let dw = (dx1 - dx0).max(1) as f32;
+    let dh = (dy1 - dy0).max(1) as f32;
+
+    let rx0 = origin_x as i64;
+    let ry0 = origin_y as i64;
+    let rx1 = rx0 + width as i64;
+    let ry1 = ry0 + height as i64;
+
+    let ix0 = dx0.max(rx0);
+    let iy0 = dy0.max(ry0);
+    let ix1 = dx1.min(rx1);
+    let iy1 = dy1.min(ry1);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return;
+    }
+
+    let pw = patch.width as usize;
+    let ph = patch.height as usize;
+    let pw_f = patch.width as f32;
+    let ph_f = patch.height as f32;
+
+    for gy in iy0..iy1 {
+        let ly = (gy - ry0) as usize;
+        let fy = (((gy - dy0) as f32 + 0.5) * ph_f / dh - 0.5).clamp(0.0, (ph - 1) as f32);
+        let py0 = fy.floor() as usize;
+        let py1 = (py0 + 1).min(ph - 1);
+        let ty = fy - py0 as f32;
+        let ity = 1.0 - ty;
+        for gx in ix0..ix1 {
+            let lx = (gx - rx0) as usize;
+            let fx = (((gx - dx0) as f32 + 0.5) * pw_f / dw - 0.5).clamp(0.0, (pw - 1) as f32);
+            let px0 = fx.floor() as usize;
+            let px1 = (px0 + 1).min(pw - 1);
+            let tx = fx - px0 as f32;
+            let itx = 1.0 - tx;
+
+            let i00 = (py0 * pw + px0) * 4;
+            let i10 = (py0 * pw + px1) * 4;
+            let i01 = (py1 * pw + px0) * 4;
+            let i11 = (py1 * pw + px1) * 4;
+
+            let a00 = patch.rgba[i00 + 3] as f32;
+            let a10 = patch.rgba[i10 + 3] as f32;
+            let a01 = patch.rgba[i01 + 3] as f32;
+            let a11 = patch.rgba[i11 + 3] as f32;
+            let alpha = ((a00 * itx + a10 * tx) * ity + (a01 * itx + a11 * tx) * ty) / 255.0;
+            if alpha <= 1e-4 {
+                continue;
+            }
+            let di = (ly * width as usize + lx) * 4;
+            let inv = 1.0 - alpha;
+            for c in 0..3 {
+                let top = patch.rgba[i00 + c] as f32 * itx + patch.rgba[i10 + c] as f32 * tx;
+                let bot = patch.rgba[i01 + c] as f32 * itx + patch.rgba[i11 + c] as f32 * tx;
+                let pv = top * ity + bot * ty;
+                rgba[di + c] = (rgba[di + c] as f32 * inv + pv * alpha).round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
 }

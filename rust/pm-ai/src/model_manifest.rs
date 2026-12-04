@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 7);
+        assert_eq!(manifest.models.len(), 11);
         assert_eq!(
             manifest
                 .models

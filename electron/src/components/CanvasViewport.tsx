@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronLeft,
@@ -126,6 +126,7 @@ interface CanvasViewportProps {
     sourceOffset?: [number, number];
   }) => void;
   onRepairAction?: (action: 'undo' | 'redo' | 'clear') => void;
+  onAiRemoveCommand?: (cmd: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
   onPointColorPick: (nx: number, ny: number) => void;
   onCommitMaskGeometry: (geometry: CustomMaskGeometry) => void;
   onMaskColorPick: (nx: number, ny: number) => void;
@@ -905,6 +906,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onLiquifyAction,
   onRepairStroke,
   onRepairAction,
+  onAiRemoveCommand,
   onPointColorPick,
   onCommitMaskGeometry,
   onMaskColorPick,
@@ -949,6 +951,95 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     points: Array<[number, number]>;
     offset?: [number, number];
   } | null>(null);
+  const [aiRemoveBusy, setAiRemoveBusy] = useState(false);
+  const [aiRemoveHint, setAiRemoveHint] = useState<string | null>(null);
+  const [aiOverlayUrl, setAiOverlayUrl] = useState<string | null>(null);
+  const [aiObjPoints, setAiObjPoints] = useState<Array<{ x: number; y: number; positive: boolean }>>([]);
+  const [aiBoxDrag, setAiBoxDrag] = useState<{ start: [number, number]; end: [number, number] } | null>(null);
+  const [passerbyCandidates, setPasserbyCandidates] = useState<
+    Array<{
+      id: number;
+      bboxNorm: [number, number, number, number];
+      subjectScore: number;
+      isPasserby: boolean;
+      depthScore: number;
+      areaRatio: number;
+      hasFace: boolean;
+    }>
+  >([]);
+  const [selectedPasserbyIds, setSelectedPasserbyIds] = useState<number[]>([]);
+
+  const clearAiRemoveSelection = useCallback(() => {
+    setAiOverlayUrl(null);
+    setAiObjPoints([]);
+    setAiBoxDrag(null);
+    setPasserbyCandidates([]);
+    setSelectedPasserbyIds([]);
+    setAiRemoveHint(null);
+    void onAiRemoveCommand?.({ action: 'clearSelection' });
+  }, [onAiRemoveCommand]);
+
+  const runPasserbyDetect = useCallback(async () => {
+    if (!onAiRemoveCommand) return;
+    setAiRemoveBusy(true);
+    setAiRemoveHint('正在识别前景主角与背景路人...');
+    try {
+      const res = await onAiRemoveCommand({ action: 'detectPassersby' });
+      if (!res) {
+        setAiRemoveHint(null);
+        return;
+      }
+      const cands = (Array.isArray(res.candidates) ? res.candidates : []) as Array<{
+        id: number;
+        bboxNorm: [number, number, number, number];
+        subjectScore: number;
+        isPasserby: boolean;
+        depthScore: number;
+        areaRatio: number;
+        hasFace: boolean;
+      }>;
+      setPasserbyCandidates(cands);
+      const initSelected = cands.filter((c) => c.isPasserby).map((c) => c.id);
+      setSelectedPasserbyIds(initSelected);
+      setAiOverlayUrl(typeof res.overlayDataUrl === 'string' ? res.overlayDataUrl : null);
+      if (cands.length === 0) {
+        setAiRemoveHint('未在画面中检测到人物');
+      } else if (initSelected.length === 0) {
+        setAiRemoveHint(`检测到 ${cands.length} 位主人物，可点击人物切换为待消除`);
+      } else {
+        setAiRemoveHint(`已自动标记 ${initSelected.length} 位路人（红色），保护 ${cands.length - initSelected.length} 位主角（绿色）`);
+      }
+    } finally {
+      setAiRemoveBusy(false);
+    }
+  }, [onAiRemoveCommand]);
+
+  const togglePasserbyId = useCallback(
+    async (id: number) => {
+      if (!onAiRemoveCommand) return;
+      const next = selectedPasserbyIds.includes(id)
+        ? selectedPasserbyIds.filter((x) => x !== id)
+        : [...selectedPasserbyIds, id];
+      setSelectedPasserbyIds(next);
+      const res = await onAiRemoveCommand({ action: 'previewPasserbySelection', candidateIds: next });
+      if (res && typeof res.overlayDataUrl === 'string') {
+        setAiOverlayUrl(res.overlayDataUrl);
+      }
+    },
+    [onAiRemoveCommand, selectedPasserbyIds],
+  );
+
+  // Clear AI selection overlay when leaving remove tool
+  useEffect(() => {
+    if (canvasTool !== 'remove') {
+      setAiOverlayUrl(null);
+      setAiObjPoints([]);
+      setAiBoxDrag(null);
+      setPasserbyCandidates([]);
+      setSelectedPasserbyIds([]);
+      setAiRemoveHint(null);
+    }
+  }, [canvasTool]);
   const liquifyDragRef = useRef<{
     lastX: number;
     lastY: number;
@@ -1423,6 +1514,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     <main
       ref={containerRef}
       onWheel={handleWheel}
+      onContextMenu={(e) => {
+        if (canvasTool === 'remove' && turingUi.repairMode === 'aiObject') {
+          e.preventDefault();
+        }
+      }}
       onMouseDown={(e) => {
         if (maskDrawArmed && imageBoxRef.current && e.button === 0) {
           const box = imageBoxRef.current.getBoundingClientRect();
@@ -1483,11 +1579,44 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             return;
           }
         }
-        if (canvasTool === 'remove' && imageBoxRef.current && e.button === 0) {
+        if (canvasTool === 'remove' && imageBoxRef.current) {
           const box = imageBoxRef.current.getBoundingClientRect();
           if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
             const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
             const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
+            if (turingUi.repairMode === 'aiObject') {
+              if (aiRemoveBusy) return;
+              if (e.button === 0) {
+                setAiBoxDrag({ start: [nx, ny], end: [nx, ny] });
+                return;
+              }
+              if (e.button === 2) {
+                e.preventDefault();
+                const nextPts = [...aiObjPoints, { x: nx, y: ny, positive: false }];
+                setAiObjPoints(nextPts);
+                setAiRemoveBusy(true);
+                void onAiRemoveCommand?.({ action: 'segmentObject', points: nextPts })
+                  .then((res) => {
+                    if (res && typeof res.overlayDataUrl === 'string') {
+                      setAiOverlayUrl(res.overlayDataUrl);
+                      setAiRemoveHint('已排除点击区域；可继续点选或点击「确认消除」');
+                    }
+                  })
+                  .finally(() => setAiRemoveBusy(false));
+                return;
+              }
+            }
+            if (turingUi.repairMode === 'aiPasserby' && e.button === 0) {
+              if (aiRemoveBusy) return;
+              const hit = passerbyCandidates.find(
+                (c) => nx >= c.bboxNorm[0] && nx <= c.bboxNorm[2] && ny >= c.bboxNorm[1] && ny <= c.bboxNorm[3],
+              );
+              if (hit) {
+                void togglePasserbyId(hit.id);
+              }
+              return;
+            }
+            if (e.button !== 0) return;
             if (e.altKey && (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch')) {
               setRepairSource([nx, ny]);
               setRepairSourceHint(null);
@@ -1527,6 +1656,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         setPanDrag({ startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y });
       }}
       onMouseMove={(e) => {
+        if (aiBoxDrag && imageBoxRef.current) {
+          const box = imageBoxRef.current.getBoundingClientRect();
+          const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
+          const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
+          setAiBoxDrag({ ...aiBoxDrag, end: [nx, ny] });
+          return;
+        }
         if (maskDrawArmed && imageBoxRef.current) {
           const box = imageBoxRef.current.getBoundingClientRect();
           const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
@@ -1631,12 +1767,55 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           // Trigger final settled high-quality Catmull-Rom pass + freeze overlay refresh
           onLiquifyDabs?.([], false);
         }
+        if (aiBoxDrag) {
+          const committedBox = aiBoxDrag;
+          setAiBoxDrag(null);
+          const dx = Math.abs(committedBox.end[0] - committedBox.start[0]);
+          const dy = Math.abs(committedBox.end[1] - committedBox.start[1]);
+          setAiRemoveBusy(true);
+          if (dx > 0.015 || dy > 0.015) {
+            const boxArr: [number, number, number, number] = [
+              Math.min(committedBox.start[0], committedBox.end[0]),
+              Math.min(committedBox.start[1], committedBox.end[1]),
+              Math.max(committedBox.start[0], committedBox.end[0]),
+              Math.max(committedBox.start[1], committedBox.end[1]),
+            ];
+            setAiObjPoints([]);
+            void onAiRemoveCommand?.({ action: 'segmentObject', points: [], box: boxArr })
+              .then((res) => {
+                if (res && typeof res.overlayDataUrl === 'string') {
+                  setAiOverlayUrl(res.overlayDataUrl);
+                  setAiRemoveHint('已框选吸附目标边缘；可点击「确认消除」或左/右键增删区域');
+                }
+              })
+              .finally(() => setAiRemoveBusy(false));
+          } else {
+            const nextPts = [
+              ...aiObjPoints,
+              { x: committedBox.start[0], y: committedBox.start[1], positive: true },
+            ];
+            setAiObjPoints(nextPts);
+            void onAiRemoveCommand?.({ action: 'segmentObject', points: nextPts })
+              .then((res) => {
+                if (res && typeof res.overlayDataUrl === 'string') {
+                  setAiOverlayUrl(res.overlayDataUrl);
+                  setAiRemoveHint('已吸附目标边缘；点击「确认消除」执行无痕擦除（右键可排除误选）');
+                }
+              })
+              .finally(() => setAiRemoveBusy(false));
+          }
+          return;
+        }
         if (repairDrag && repairDrag.points.length > 0) {
           const committed = repairDrag;
           setRepairDrag(null);
+          const manualMode: 'spot' | 'patch' | 'stamp' =
+            turingUi.repairMode === 'patch' || turingUi.repairMode === 'stamp'
+              ? turingUi.repairMode
+              : 'spot';
           if (onRepairStroke) {
             onRepairStroke({
-              mode: turingUi.repairMode,
+              mode: manualMode,
               blendMode: turingUi.repairBlendMode,
               points: committed.points,
               radius: repairRadiusNorm,
@@ -1893,6 +2072,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     onClick={() => {
                       onUpdateTuringUi({ repairMode: m.id });
                       setRepairSourceHint(null);
+                      clearAiRemoveSelection();
                     }}
                     className={`py-1 rounded text-[10px] border transition ${
                       turingUi.repairMode === m.id
@@ -1904,6 +2084,131 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   </button>
                 ))}
               </div>
+              <div className="grid grid-cols-2 gap-1">
+                {(
+                  [
+                    { id: 'aiObject', label: 'AI 去杂物' },
+                    { id: 'aiPasserby', label: 'AI 去路人' },
+                  ] as const
+                ).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      onUpdateTuringUi({ repairMode: m.id });
+                      setRepairSourceHint(null);
+                      clearAiRemoveSelection();
+                      if (m.id === 'aiPasserby') {
+                        void runPasserbyDetect();
+                      }
+                    }}
+                    className={`py-1 rounded text-[10px] font-medium border transition ${
+                      turingUi.repairMode === m.id
+                        ? 'border-[#EE2B5B] bg-[#EE2B5B]/20 text-white'
+                        : 'border-[#3A222B] bg-[#181316] text-[#D89AAA] hover:text-white'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+              {turingUi.repairMode === 'aiObject' && (
+                <div className="space-y-1.5 pt-0.5">
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      disabled={aiRemoveBusy || !aiOverlayUrl}
+                      onClick={() => {
+                        if (!onAiRemoveCommand) return;
+                        setAiRemoveBusy(true);
+                        setAiRemoveHint('正在使用 AI 重建背景...');
+                        void onAiRemoveCommand({ action: 'eraseObject' })
+                          .then((res) => {
+                            if (res) {
+                              setAiOverlayUrl(null);
+                              setAiObjPoints([]);
+                              setAiRemoveHint('已无痕消除杂物（支持撤销）');
+                            }
+                          })
+                          .finally(() => setAiRemoveBusy(false));
+                      }}
+                      className="py-1.5 rounded bg-[#EE2B5B] hover:bg-[#D82350] disabled:opacity-40 text-white text-[11px] font-medium"
+                    >
+                      {aiRemoveBusy ? '处理中...' : '确认消除'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={aiRemoveBusy || (!aiOverlayUrl && aiObjPoints.length === 0)}
+                      onClick={clearAiRemoveSelection}
+                      className="py-1.5 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 text-[#D2D2DA] text-[11px]"
+                    >
+                      清除选区
+                    </button>
+                  </div>
+                </div>
+              )}
+              {turingUi.repairMode === 'aiPasserby' && (
+                <div className="space-y-1.5 pt-0.5">
+                  <button
+                    type="button"
+                    disabled={aiRemoveBusy}
+                    onClick={() => void runPasserbyDetect()}
+                    className="w-full py-1 rounded bg-[#24242C] hover:bg-[#30303A] disabled:opacity-50 text-[#E2E2EA] text-[10px] border border-[#343440]"
+                  >
+                    {aiRemoveBusy ? '检测中...' : '重新检测路人 (Depth + SAM2)'}
+                  </button>
+                  {passerbyCandidates.length > 0 && (
+                    <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
+                      {passerbyCandidates.map((c, idx) => {
+                        const chosen = selectedPasserbyIds.includes(c.id);
+                        return (
+                          <button
+                            key={c.id}
+                            type="button"
+                            onClick={() => void togglePasserbyId(c.id)}
+                            className={`px-1.5 py-0.5 rounded text-[10px] border transition ${
+                              chosen
+                                ? 'border-[#EE2B5B] bg-[#EE2B5B]/25 text-white'
+                                : 'border-[#2ECC71]/60 bg-[#14261C] text-[#7CE5A5]'
+                            }`}
+                          >
+                            {chosen ? `路人 #${idx + 1}` : `主角 #${idx + 1}`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    disabled={aiRemoveBusy || selectedPasserbyIds.length === 0}
+                    onClick={() => {
+                      if (!onAiRemoveCommand) return;
+                      setAiRemoveBusy(true);
+                      setAiRemoveHint(`正在消除 ${selectedPasserbyIds.length} 位路人并保护主角...`);
+                      void onAiRemoveCommand({
+                        action: 'erasePassersby',
+                        candidateIds: selectedPasserbyIds,
+                      })
+                        .then((res) => {
+                          if (res) {
+                            setAiOverlayUrl(null);
+                            setPasserbyCandidates([]);
+                            setSelectedPasserbyIds([]);
+                            setAiRemoveHint('已一键消除路人（支持撤销）');
+                          }
+                        })
+                        .finally(() => setAiRemoveBusy(false));
+                    }}
+                    className="w-full py-1.5 rounded bg-[#EE2B5B] hover:bg-[#D82350] disabled:opacity-40 text-white text-[11px] font-medium"
+                  >
+                    {aiRemoveBusy
+                      ? '消除中...'
+                      : `一键消除已选路人 (${selectedPasserbyIds.length})`}
+                  </button>
+                </div>
+              )}
+              {turingUi.repairMode !== 'aiObject' && turingUi.repairMode !== 'aiPasserby' && (
+                <>
               {turingUi.repairMode === 'stamp' && (
                 <div className="space-y-1">
                   <div className="text-[10px] text-[#8E8E98]">混合模式</div>
@@ -1965,6 +2270,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 checked={turingUi.repairShowGuides}
                 onChange={(v) => onUpdateTuringUi({ repairShowGuides: v })}
               />
+                </>
+              )}
               <div className="grid grid-cols-3 gap-1 pt-0.5">
                 <button
                   type="button"
@@ -1991,13 +2298,19 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   清空
                 </button>
               </div>
-              {repairSourceHint ? (
+              {aiRemoveHint ? (
+                <p className="text-[10px] text-[#F28EA8] leading-snug">{aiRemoveHint}</p>
+              ) : repairSourceHint ? (
                 <p className="text-[10px] text-[#F5B041] leading-snug">{repairSourceHint}</p>
               ) : (
                 <p className="text-[10px] text-[#8E8E98] leading-snug">
-                  {turingUi.repairMode === 'spot'
-                    ? '点按或涂抹瑕疵即可自动寻找最优纹理并无痕融合；[ / ] 调画笔大小。'
-                    : '按住 Alt + 点击设置取样源点，再涂抹目标区域（修补自动匹配光影，图章直接复制纹理）。'}
+                  {turingUi.repairMode === 'aiObject'
+                    ? '左键点击或拖拽框选杂物（SAM 2 自动吸附边缘，右键排除），再点「确认消除」。'
+                    : turingUi.repairMode === 'aiPasserby'
+                      ? '自动识别前景主角（绿色保护）与背景路人（红色待删），点击人物可切换状态。'
+                      : turingUi.repairMode === 'spot'
+                        ? '点按或涂抹瑕疵即可自动寻找最优纹理并无痕融合；[ / ] 调画笔大小。'
+                        : '按住 Alt + 点击设置取样源点，再涂抹目标区域（修补自动匹配光影，图章直接复制纹理）。'}
                 </p>
               )}
             </div>
@@ -2178,6 +2491,47 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               height: `${imgRect.height}px`,
             }}
           >
+          {canvasTool === 'remove' && aiOverlayUrl && (
+            <img
+              src={aiOverlayUrl}
+              alt=""
+              className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+            />
+          )}
+          {canvasTool === 'remove' && (turingUi.repairMode === 'aiObject' || turingUi.repairMode === 'aiPasserby') && (
+            <svg
+              viewBox={`0 0 ${primaryFrame.width} ${primaryFrame.height}`}
+              className="absolute inset-0 w-full h-full pointer-events-none"
+            >
+              {aiBoxDrag && (
+                <rect
+                  x={Math.min(aiBoxDrag.start[0], aiBoxDrag.end[0]) * primaryFrame.width}
+                  y={Math.min(aiBoxDrag.start[1], aiBoxDrag.end[1]) * primaryFrame.height}
+                  width={Math.abs(aiBoxDrag.end[0] - aiBoxDrag.start[0]) * primaryFrame.width}
+                  height={Math.abs(aiBoxDrag.end[1] - aiBoxDrag.start[1]) * primaryFrame.height}
+                  fill="rgba(238, 43, 91, 0.14)"
+                  stroke="#EE2B5B"
+                  strokeWidth={Math.max(2, Math.min(primaryFrame.width, primaryFrame.height) * 0.0025)}
+                  strokeDasharray="8 6"
+                />
+              )}
+              {aiObjPoints.map((pt, i) => {
+                const r = Math.max(5, Math.min(primaryFrame.width, primaryFrame.height) * 0.0065);
+                return (
+                  <g key={i}>
+                    <circle
+                      cx={pt.x * primaryFrame.width}
+                      cy={pt.y * primaryFrame.height}
+                      r={r}
+                      fill={pt.positive ? '#EE2B5B' : '#F59E0B'}
+                      stroke="#FFFFFF"
+                      strokeWidth={Math.max(1.5, r * 0.25)}
+                    />
+                  </g>
+                );
+              })}
+            </svg>
+          )}
 
           {/* Liquify / Clone Stamp / Heal Live Brush Cursor, Stroke Ribbon & Source Guides */}
           {(canvasTool === 'liquify' || canvasTool === 'remove') && (() => {

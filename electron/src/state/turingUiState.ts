@@ -63,7 +63,7 @@ export interface TuringUiState {
   liquifyPressure: number;
   liquifyRate: number;
   liquifyPinEdges: boolean;
-  repairMode: 'patch' | 'stamp' | 'spot';
+  repairMode: 'patch' | 'stamp' | 'spot' | 'aiObject' | 'aiPasserby';
   repairBlendMode: 'normal' | 'multiply' | 'screen' | 'darken' | 'lighten';
   repairSize: number;
   repairDensity: number;

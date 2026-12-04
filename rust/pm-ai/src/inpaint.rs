@@ -58,6 +58,269 @@ impl LamaInpaint {
             restore_prediction(&prediction_512, image.width(), image.height(), transform);
         Ok(compose_patch(image, &prediction, mask))
     }
+
+    /// Adaptive connected-component full-image inpainting:
+    /// 1. Dilates the input mask by `dilate_px` (to cover soft edges & cast shadows) and
+    ///    optionally subtracts `protect_mask` (e.g., hero portrait subjects).
+    /// 2. Splits distant disconnected masked objects into separate local ROIs so each
+    ///    object/passerby receives full 512x512 LaMa resolution instead of being shrunk.
+    /// 3. Expands each ROI by ~2.0x context (minimum 256px window) for natural background
+    ///    continuation, composites with inward-only feathered alpha, and leaves every pixel
+    ///    outside the mask untouched at original resolution.
+    pub fn inpaint_adaptive(
+        &mut self,
+        full_image: &RgbImage,
+        full_mask: &GrayImage,
+        protect_mask: Option<&GrayImage>,
+        dilate_px: u32,
+    ) -> Result<Vec<AdaptivePatch>> {
+        let (fw, fh) = full_image.dimensions();
+        anyhow::ensure!(full_mask.dimensions() == (fw, fh), "mask size mismatch");
+        if let Some(pm) = protect_mask {
+            anyhow::ensure!(pm.dimensions() == (fw, fh), "protect_mask size mismatch");
+        }
+        let mut work_mask = if dilate_px > 0 {
+            dilate_mask(full_mask, dilate_px)
+        } else {
+            full_mask.clone()
+        };
+        if let Some(pm) = protect_mask {
+            for y in 0..fh {
+                for x in 0..fw {
+                    if pm.get_pixel(x, y)[0] > 127 {
+                        work_mask.put_pixel(x, y, image::Luma([0]));
+                    }
+                }
+            }
+        }
+        let components = extract_mask_components(&work_mask, 16);
+        if components.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut working_rgb = full_image.clone();
+        let mut patches = Vec::with_capacity(components.len());
+        for comp_box in components {
+            let [bx0, by0, bx1, by1] = comp_box;
+            let bw = (bx1 - bx0).max(1);
+            let bh = (by1 - by0).max(1);
+            let ctx_w = ((bw as f32 * 2.1).round() as u32).max(256).min(fw);
+            let ctx_h = ((bh as f32 * 2.1).round() as u32).max(256).min(fh);
+            // Keep context aspect ratio sane (at most 2.2:1) so LaMa 512 letterbox stays sharp
+            let ctx_w = ctx_w.max((ctx_h as f32 / 2.2) as u32).min(fw);
+            let ctx_h = ctx_h.max((ctx_w as f32 / 2.2) as u32).min(fh);
+
+            let cx = (bx0 + bx1) / 2;
+            let cy = (by0 + by1) / 2;
+            let mut rx0 = cx.saturating_sub(ctx_w / 2);
+            let mut ry0 = cy.saturating_sub(ctx_h / 2);
+            if rx0 + ctx_w > fw {
+                rx0 = fw.saturating_sub(ctx_w);
+            }
+            if ry0 + ctx_h > fh {
+                ry0 = fh.saturating_sub(ctx_h);
+            }
+            let rw = ctx_w.min(fw - rx0);
+            let rh = ctx_h.min(fh - ry0);
+
+            let roi_img = image::imageops::crop_imm(&working_rgb, rx0, ry0, rw, rh).to_image();
+            // Build local mask restricted to this component's bbox (so nearby unrelated objects stay intact)
+            let mut roi_mask = GrayImage::new(rw, rh);
+            let mut has_fg = false;
+            for y in by0.max(ry0)..by1.min(ry0 + rh) {
+                for x in bx0.max(rx0)..bx1.min(rx0 + rw) {
+                    if work_mask.get_pixel(x, y)[0] > 127 {
+                        roi_mask.put_pixel(x - rx0, y - ry0, image::Luma([255]));
+                        has_fg = true;
+                    }
+                }
+            }
+            if !has_fg {
+                continue;
+            }
+
+            let patch_rgba = self.infer(&roi_img, &roi_mask)?;
+
+            // Blend into `working_rgb` so subsequent overlapping ROIs see already-erased background
+            for y in 0..rh {
+                for x in 0..rw {
+                    let p = patch_rgba.get_pixel(x, y).0;
+                    if p[3] == 0 {
+                        continue;
+                    }
+                    let a = p[3] as f32 / 255.0;
+                    let dst = working_rgb.get_pixel_mut(rx0 + x, ry0 + y).0;
+                    let blended = [
+                        (dst[0] as f32 * (1.0 - a) + p[0] as f32 * a).round().clamp(0.0, 255.0) as u8,
+                        (dst[1] as f32 * (1.0 - a) + p[1] as f32 * a).round().clamp(0.0, 255.0) as u8,
+                        (dst[2] as f32 * (1.0 - a) + p[2] as f32 * a).round().clamp(0.0, 255.0) as u8,
+                    ];
+                    *working_rgb.get_pixel_mut(rx0 + x, ry0 + y) = image::Rgb(blended);
+                }
+            }
+
+            // Trim output patch tightly to the non-zero alpha bounding box (saves RAM & speeds compositing)
+            let px0 = bx0.max(rx0) - rx0;
+            let py0 = by0.max(ry0) - ry0;
+            let px1 = bx1.min(rx0 + rw) - rx0;
+            let py1 = by1.min(ry0 + rh) - ry0;
+            let tw = (px1 - px0).max(1);
+            let th = (py1 - py0).max(1);
+            let tight = image::imageops::crop_imm(&patch_rgba, px0, py0, tw, th).to_image();
+            patches.push(AdaptivePatch {
+                rect_norm: [
+                    (rx0 + px0) as f32 / fw as f32,
+                    (ry0 + py0) as f32 / fh as f32,
+                    (rx0 + px0 + tw) as f32 / fw as f32,
+                    (ry0 + py0 + th) as f32 / fh as f32,
+                ],
+                rgba: tight,
+            });
+        }
+        Ok(patches)
+    }
+}
+
+/// One tight feathered RGBA patch produced by `LamaInpaint::inpaint_adaptive`.
+#[derive(Debug, Clone)]
+pub struct AdaptivePatch {
+    pub rect_norm: [f32; 4],
+    pub rgba: RgbaImage,
+}
+
+/// Separable fast disk-like morphological dilation on a binary mask.
+pub fn dilate_mask(mask: &GrayImage, radius: u32) -> GrayImage {
+    if radius == 0 {
+        return mask.clone();
+    }
+    let (w, h) = mask.dimensions();
+    let r = radius as i32;
+    let mut horiz = GrayImage::new(w, h);
+    for y in 0..h {
+        let mut last_fg = -100_000i32;
+        for x in 0..w as i32 {
+            if mask.get_pixel(x as u32, y)[0] > 127 {
+                last_fg = x;
+            }
+            if x - last_fg <= r {
+                horiz.put_pixel(x as u32, y, image::Luma([255]));
+            }
+        }
+        last_fg = 100_000_000i32;
+        for x in (0..w as i32).rev() {
+            if mask.get_pixel(x as u32, y)[0] > 127 {
+                last_fg = x;
+            }
+            if last_fg - x <= r {
+                horiz.put_pixel(x as u32, y, image::Luma([255]));
+            }
+        }
+    }
+    let mut out = GrayImage::new(w, h);
+    for x in 0..w {
+        let mut last_fg = -100_000i32;
+        for y in 0..h as i32 {
+            if horiz.get_pixel(x, y as u32)[0] > 127 {
+                last_fg = y;
+            }
+            if y - last_fg <= r {
+                out.put_pixel(x, y as u32, image::Luma([255]));
+            }
+        }
+        last_fg = 100_000_000i32;
+        for y in (0..h as i32).rev() {
+            if horiz.get_pixel(x, y as u32)[0] > 127 {
+                last_fg = y;
+            }
+            if last_fg - y <= r {
+                out.put_pixel(x, y as u32, image::Luma([255]));
+            }
+        }
+    }
+    out
+}
+
+/// Extract connected-component bounding boxes `[x0, y0, x1, y1]` (on a 4x downscaled grid for speed)
+/// and merge boxes that are very close together (`merge_gap` px).
+fn extract_mask_components(mask: &GrayImage, min_pixels: u32) -> Vec<[u32; 4]> {
+    let (w, h) = mask.dimensions();
+    if w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let stride = (w.max(h) / 256).clamp(1, 8);
+    let gw = (w + stride - 1) / stride;
+    let gh = (h + stride - 1) / stride;
+    let mut grid = vec![0u8; (gw * gh) as usize];
+    for y in 0..h {
+        let gy = y / stride;
+        for x in 0..w {
+            if mask.get_pixel(x, y)[0] > 127 {
+                grid[(gy * gw + x / stride) as usize] = 1;
+            }
+        }
+    }
+    let mut visited = vec![false; (gw * gh) as usize];
+    let mut boxes: Vec<[u32; 4]> = Vec::new();
+    let mut queue = std::collections::VecDeque::new();
+    for sy in 0..gh {
+        for sx in 0..gw {
+            let si = (sy * gw + sx) as usize;
+            if grid[si] == 0 || visited[si] {
+                continue;
+            }
+            visited[si] = true;
+            queue.push_back((sx, sy));
+            let (mut x0, mut y0, mut x1, mut y1) = (sx, sy, sx, sy);
+            let mut cnt = 0u32;
+            while let Some((cx, cy)) = queue.pop_front() {
+                cnt += 1;
+                x0 = x0.min(cx);
+                y0 = y0.min(cy);
+                x1 = x1.max(cx);
+                y1 = y1.max(cy);
+                for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = cx as i32 + dx;
+                    let ny = cy as i32 + dy;
+                    if nx >= 0 && ny >= 0 && (nx as u32) < gw && (ny as u32) < gh {
+                        let ni = (ny as u32 * gw + nx as u32) as usize;
+                        if grid[ni] != 0 && !visited[ni] {
+                            visited[ni] = true;
+                            queue.push_back((nx as u32, ny as u32));
+                        }
+                    }
+                }
+            }
+            if cnt * stride * stride >= min_pixels {
+                boxes.push([
+                    x0 * stride,
+                    y0 * stride,
+                    ((x1 + 1) * stride).min(w),
+                    ((y1 + 1) * stride).min(h),
+                ]);
+            }
+        }
+    }
+    // Merge nearby boxes within 24px gap so fragmented mask pieces stay coherent
+    let gap = 24u32;
+    let mut merged = true;
+    while merged {
+        merged = false;
+        'outer: for i in 0..boxes.len() {
+            for j in (i + 1)..boxes.len() {
+                let a = boxes[i];
+                let b = boxes[j];
+                let overlap_x = a[0] <= b[2].saturating_add(gap) && b[0] <= a[2].saturating_add(gap);
+                let overlap_y = a[1] <= b[3].saturating_add(gap) && b[1] <= a[3].saturating_add(gap);
+                if overlap_x && overlap_y {
+                    boxes[i] = [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])];
+                    boxes.remove(j);
+                    merged = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    boxes
 }
 
 impl crate::tensor_boundary::PreparedModelExecutor for LamaInpaint {

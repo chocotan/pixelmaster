@@ -2,6 +2,7 @@
 //! One Session owns one current photo and worker; use separate sessions for
 //! independent photos. No GUI toolkit, Electron runtime, or project store needed.
 #![allow(clippy::too_many_arguments)]
+mod ai_remove;
 mod config;
 pub mod liquify;
 mod masks;
@@ -87,6 +88,7 @@ pub struct Session {
     retouch_revision: AtomicU64,
     liquify: liquify::LiquifyState,
     repair: repair::RepairState,
+    ai_remove: ai_remove::AiRemoveRuntime,
     base_preview_cache: Option<(String, u32, u32, Vec<u8>)>,
 }
 impl Session {
@@ -114,6 +116,7 @@ impl Session {
             retouch_revision: AtomicU64::new(0),
             liquify: liquify::LiquifyState::default(),
             repair: repair::RepairState::default(),
+            ai_remove: ai_remove::AiRemoveRuntime::default(),
             base_preview_cache: None,
         })
     }
@@ -247,6 +250,7 @@ impl Session {
         self.retouch.clear();
         self.liquify.reset_for_source(src_w, src_h);
         self.repair.reset();
+        self.ai_remove.reset_photo();
         self.base_preview_cache = None;
         self.last_active_face = -2.0;
         self.last_geometry_sig.clear();
@@ -951,6 +955,7 @@ impl Session {
         }
         Ok(payload.to_string())
     }
+
     pub fn liquify_freeze_overlay(&self) -> Result<Option<OverlayFrame>> {
         self.cancel.check()?;
         Ok(self
@@ -1019,6 +1024,174 @@ impl Session {
             payload["state"] = serde_json::to_value(st)?;
         }
         Ok(payload.to_string())
+    }
+
+    /// Build a current-state sRGB image (including prior repair strokes & AI erasures)
+    /// for AI Object Removal (SAM 2 + LaMa) and One-Click Passerby Removal (Depth V2 + SAM 2 + LaMa).
+    fn current_rgb_for_ai_remove(&mut self) -> Result<image::RgbImage> {
+        if let Some((_, w, h, buf)) = &self.base_preview_cache {
+            let (w, h) = (*w, *h);
+            let mut rgba = buf.clone();
+            self.repair.apply_full(&mut rgba, w, h);
+            let mut rgb = image::RgbImage::new(w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgb.put_pixel(x, y, image::Rgb([rgba[i], rgba[i + 1], rgba[i + 2]]));
+                }
+            }
+            return Ok(rgb);
+        }
+        let decoded = self
+            .current_decoded
+            .as_ref()
+            .context("no photo loaded")?;
+        let mut rgb = pm_ai::f16_to_rgb8(decoded.width, decoded.height, &decoded.pixels_f16);
+        if self.repair.is_active() {
+            let (w, h) = rgb.dimensions();
+            let mut rgba = vec![255u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let p = rgb.get_pixel(x, y).0;
+                    let i = ((y * w + x) * 4) as usize;
+                    rgba[i] = p[0];
+                    rgba[i + 1] = p[1];
+                    rgba[i + 2] = p[2];
+                }
+            }
+            self.repair.apply_full(&mut rgba, w, h);
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    rgb.put_pixel(x, y, image::Rgb([rgba[i], rgba[i + 1], rgba[i + 2]]));
+                }
+            }
+        }
+        Ok(rgb)
+    }
+
+    /// Execute AI Object Removal (SAM 2 + Adaptive LaMa) and One-Click Passerby Removal
+    /// (YOLOv8n-Pose + Depth Anything V2 + SAM 2 + Adaptive LaMa) commands.
+    pub fn ai_remove_command(&mut self, json: &str) -> Result<String> {
+        self.cancel.check()?;
+        #[derive(serde::Deserialize)]
+        #[serde(tag = "action", rename_all = "camelCase")]
+        enum Cmd {
+            Status,
+            ClearSelection,
+            SegmentObject {
+                #[serde(default)]
+                points: Vec<pm_ai::sam2::Sam2Point>,
+                #[serde(default)]
+                r#box: Option<[f32; 4]>,
+            },
+            EraseObject {
+                #[serde(default, rename = "dilatePx")]
+                dilate_px: Option<u32>,
+            },
+            DetectPassersby,
+            PreviewPasserbySelection {
+                #[serde(rename = "candidateIds")]
+                candidate_ids: Vec<usize>,
+            },
+            ErasePassersby {
+                #[serde(rename = "candidateIds")]
+                candidate_ids: Vec<usize>,
+                #[serde(default, rename = "dilatePx")]
+                dilate_px: Option<u32>,
+            },
+        }
+        let cmd: Cmd = serde_json::from_str(json).context("parse ai_remove command")?;
+        match cmd {
+            Cmd::Status => Ok(ai_remove::AiRemoveRuntime::capabilities(
+                self.config.models_dir.as_deref(),
+            )
+            .to_string()),
+            Cmd::ClearSelection => {
+                self.ai_remove.clear_selection();
+                Ok(serde_json::json!({ "ok": true }).to_string())
+            }
+            Cmd::SegmentObject { points, r#box } => {
+                self.configure_ai_runtime()?;
+                let models_dir = self.config.models()?.to_path_buf();
+                let photo_path = self.current_path.clone().context("no photo loaded")?;
+                let repair_rev = self.repair.revision();
+                let rgb = self.current_rgb_for_ai_remove()?;
+                let res = self.ai_remove.segment_object(
+                    &models_dir,
+                    &photo_path,
+                    repair_rev,
+                    &rgb,
+                    &points,
+                    r#box,
+                )?;
+                Ok(res.to_string())
+            }
+            Cmd::EraseObject { dilate_px } => {
+                self.configure_ai_runtime()?;
+                let models_dir = self.config.models()?.to_path_buf();
+                let rgb = self.current_rgb_for_ai_remove()?;
+                let patches = self.ai_remove.erase_object(&models_dir, &rgb, dilate_px)?;
+                let patch_count = patches.len();
+                self.repair.push_ai_patches(patches);
+                Ok(serde_json::json!({
+                    "active": self.repair.is_active(),
+                    "count": self.repair.count(),
+                    "canUndo": self.repair.can_undo(),
+                    "canRedo": self.repair.can_redo(),
+                    "revision": self.repair.revision(),
+                    "erasedPatches": patch_count,
+                })
+                .to_string())
+            }
+            Cmd::DetectPassersby => {
+                self.configure_ai_runtime()?;
+                let models_dir = self.config.models()?.to_path_buf();
+                let photo_path = self.current_path.clone().context("no photo loaded")?;
+                let repair_rev = self.repair.revision();
+                let rgb = self.current_rgb_for_ai_remove()?;
+                let ai_ctx = self.analysis.as_ref().map(|a| a.context.clone());
+                let res = self.ai_remove.detect_passersby(
+                    &models_dir,
+                    &photo_path,
+                    repair_rev,
+                    &rgb,
+                    ai_ctx.as_ref(),
+                )?;
+                Ok(res.to_string())
+            }
+            Cmd::PreviewPasserbySelection { candidate_ids } => {
+                let rgb = self.current_rgb_for_ai_remove()?;
+                let overlay = self.ai_remove.render_passerby_overlay(
+                    rgb.width(),
+                    rgb.height(),
+                    &candidate_ids,
+                )?;
+                Ok(serde_json::json!({ "overlayDataUrl": overlay }).to_string())
+            }
+            Cmd::ErasePassersby {
+                candidate_ids,
+                dilate_px,
+            } => {
+                self.configure_ai_runtime()?;
+                let models_dir = self.config.models()?.to_path_buf();
+                let rgb = self.current_rgb_for_ai_remove()?;
+                let patches =
+                    self.ai_remove
+                        .erase_passersby(&models_dir, &rgb, &candidate_ids, dilate_px)?;
+                let patch_count = patches.len();
+                self.repair.push_ai_patches(patches);
+                Ok(serde_json::json!({
+                    "active": self.repair.is_active(),
+                    "count": self.repair.count(),
+                    "canUndo": self.repair.can_undo(),
+                    "canRedo": self.repair.can_redo(),
+                    "revision": self.repair.revision(),
+                    "erasedPatches": patch_count,
+                })
+                .to_string())
+            }
+        }
     }
     pub fn auto_straighten(&mut self, recipe: &Recipe) -> Result<f64> {
         let f = self.render_preview(

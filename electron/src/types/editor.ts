@@ -413,6 +413,7 @@ export interface PixelMasterElectronApi {
     gridH?: number;
   }): Promise<{ width: number; height: number; data: Uint8Array } | null>;
   repairCommand(cmdJson: string): Promise<string>;
+  aiRemoveCommand(cmdJson: string): Promise<string>;
   autoStraighten(paramsJson: string): Promise<number>;
   pickPointColor(nx: number, ny: number, paramsJson: string): Promise<number[]>;
   exportPhoto(req: {

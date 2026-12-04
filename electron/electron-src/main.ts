@@ -57,6 +57,7 @@ interface NativeAddon {
       gridH: number,
     ): Promise<{ width: number; height: number; data: Buffer } | null>;
     repairCommand(commandJson: string): Promise<string>;
+    aiRemoveCommand(commandJson: string): Promise<string>;
     autoStraighten(paramsJson: string): Promise<number>;
     pickPointColor(nx: number, ny: number, paramsJson: string): Promise<number[]>;
     exportPhoto(
@@ -409,6 +410,11 @@ export function registerIpc() {
   ipcMain.handle('pm:repairCommand', async (_e, cmdJson: string) => {
     const { bridge: b } = ensureBridge();
     return b.repairCommand(cmdJson);
+  });
+
+  ipcMain.handle('pm:aiRemoveCommand', async (_e, cmdJson: string) => {
+    const { bridge: b } = ensureBridge();
+    return b.aiRemoveCommand(cmdJson);
   });
 
   ipcMain.handle('pm:autoStraighten', async (_e, paramsJson: string) => {

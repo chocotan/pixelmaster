@@ -3553,6 +3553,35 @@ export const App: React.FC = () => {
                 }
               })();
             }}
+            onAiRemoveCommand={async (cmd) => {
+              if (!params) return null;
+              const epoch = photoEpoch.current;
+              try {
+                const raw = await window.pixelmaster.aiRemoveCommand(JSON.stringify(cmd));
+                if (epoch !== photoEpoch.current) return null;
+                const parsed = JSON.parse(raw) as Record<string, unknown>;
+                if (cmd.action === 'eraseObject' || cmd.action === 'erasePassersby') {
+                  setRepairStatus({
+                    active: Boolean(parsed.active),
+                    count: Number(parsed.count ?? 0),
+                    canUndo: Boolean(parsed.canUndo),
+                    canRedo: Boolean(parsed.canRedo),
+                  });
+                  clearRegionTiles();
+                  void scheduleRender(
+                    params,
+                    curves,
+                    compareModeRef.current,
+                    localCurvesRef.current,
+                    true,
+                  );
+                }
+                return parsed;
+              } catch (err) {
+                if (epoch === photoEpoch.current) setErrorMsg(String(err));
+                return null;
+              }
+            }}
             onCycleCompare={switchCompare}
             onZoomChange={setZoom}
             onZoomFit={() => {

@@ -40,6 +40,7 @@ export const api = {
     gridH?: number;
   }) => ipcRenderer.invoke('pm:computeWarpGrid', req),
   repairCommand: (cmdJson: string) => ipcRenderer.invoke('pm:repairCommand', cmdJson),
+  aiRemoveCommand: (cmdJson: string) => ipcRenderer.invoke('pm:aiRemoveCommand', cmdJson),
   autoStraighten: (paramsJson: string) => ipcRenderer.invoke('pm:autoStraighten', paramsJson),
   pickPointColor: (nx: number, ny: number, paramsJson: string) =>
     ipcRenderer.invoke('pm:pickPointColor', nx, ny, paramsJson),

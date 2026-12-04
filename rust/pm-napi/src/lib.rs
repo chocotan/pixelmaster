@@ -482,6 +482,10 @@ impl PixelMasterBridge {
         self.with_session(move |s| s.repair_command(&json)).await
     }
     #[napi]
+    pub async fn ai_remove_command(&self, json: String) -> Result<String> {
+        self.with_session(move |s| s.ai_remove_command(&json)).await
+    }
+    #[napi]
     pub async fn auto_straighten(&self, params_json: String) -> Result<f64> {
         self.with_session(move |s| {
             s.auto_straighten(&legacy_recipe(

@@ -215,6 +215,125 @@
     ],
     "notes": "可选模型：输入 [1,3,1024,1024] ImageNet 归一化 RGB，输出 [1,1,1024,1024] 前景 alpha。"
    }
+  },
+  {
+   "id": "lama-fp32-512",
+   "filename": "lama_fp32_512.onnx",
+   "task": "AI 去杂物 / 去路人局部背景重建（Big-LaMa 512x512 FP32）",
+   "required": false,
+   "source": {
+    "project": "advimman/lama (Big-LaMa ONNX)",
+    "revision": "main",
+    "url": "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx",
+    "upstream": "https://github.com/advimman/lama"
+   },
+   "artifact": {
+    "bytes": 208044816,
+    "sha256": "1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "Apache-2.0",
+    "trainingData": "Places2",
+    "trainingDataLicense": "遵循 Places2 学术与开源权重协议",
+    "commercialUse": "approved",
+    "redistribution": "approved",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/advimman/lama"
+    ],
+    "notes": "单步前馈傅里叶卷积修复网络，输入 image [1,3,512,512] + mask [1,1,512,512]，输出 [1,3,512,512]。"
+   }
+  },
+  {
+   "id": "sam2-hiera-tiny-encoder",
+   "filename": "sam2_hiera_tiny_encoder.onnx",
+   "task": "AI 点选/框选精准抠边图像编码器（SAM 2 Hiera-Tiny）",
+   "required": false,
+   "source": {
+    "project": "facebookresearch/sam2 (onnx-community/sam2-hiera-tiny)",
+    "revision": "main",
+    "url": "https://huggingface.co/onnx-community/sam2-hiera-tiny/resolve/main/onnx/vision_encoder.onnx",
+    "upstream": "https://github.com/facebookresearch/sam2"
+   },
+   "artifact": {
+    "bytes": 134261339,
+    "sha256": "fecccb8e954751e63020123f554951c15ca5bff6351b2c7c5a16967062ee53dd"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "Apache-2.0",
+    "trainingData": "SA-V / SA-1B",
+    "trainingDataLicense": "Apache-2.0 开源权重",
+    "commercialUse": "approved",
+    "redistribution": "approved",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/facebookresearch/sam2",
+     "https://huggingface.co/onnx-community/sam2-hiera-tiny"
+    ],
+    "notes": "输入 pixel_values [1,3,1024,1024]，输出 high_res_feats_0/1 与 image_embeddings [1,256,64,64]。"
+   }
+  },
+  {
+   "id": "sam2-hiera-tiny-decoder",
+   "filename": "sam2_hiera_tiny_decoder.onnx",
+   "task": "AI 点选/框选精准抠边提示解码器（SAM 2 Hiera-Tiny）",
+   "required": false,
+   "source": {
+    "project": "facebookresearch/sam2 (onnx-community/sam2-hiera-tiny)",
+    "revision": "main",
+    "url": "https://huggingface.co/onnx-community/sam2-hiera-tiny/resolve/main/onnx/prompt_encoder_mask_decoder.onnx",
+    "upstream": "https://github.com/facebookresearch/sam2"
+   },
+   "artifact": {
+    "bytes": 20657357,
+    "sha256": "ca28fac6340e2429cb6412690bfac68b8c1a98b828ef611ab252a25827eb325c"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "Apache-2.0",
+    "trainingData": "SA-V / SA-1B",
+    "trainingDataLicense": "Apache-2.0 开源权重",
+    "commercialUse": "approved",
+    "redistribution": "approved",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/facebookresearch/sam2",
+     "https://huggingface.co/onnx-community/sam2-hiera-tiny"
+    ],
+    "notes": "接收点/框提示输出 3 档候选掩码 pred_masks [1,3,256,256] 与 iou_scores [1,3]。"
+   }
+  },
+  {
+   "id": "depth-anything-v2-small",
+   "filename": "depth_anything_v2_small.onnx",
+   "task": "单目相对景深估计（用于一键去路人区分前景主角与背景路人）",
+   "required": false,
+   "source": {
+    "project": "DepthAnything/Depth-Anything-V2 (Small ONNX)",
+    "revision": "main",
+    "url": "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx",
+    "upstream": "https://github.com/DepthAnything/Depth-Anything-V2"
+   },
+   "artifact": {
+    "bytes": 99060839,
+    "sha256": "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"
+   },
+   "compliance": {
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "Apache-2.0",
+    "trainingData": "Depth Anything V2 synthetic + pseudo-labeled datasets",
+    "trainingDataLicense": "Apache-2.0 开源权重",
+    "commercialUse": "approved",
+    "redistribution": "approved",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/DepthAnything/Depth-Anything-V2",
+     "https://huggingface.co/onnx-community/depth-anything-v2-small"
+    ],
+    "notes": "输入 pixel_values [1,3,518,518]，输出 predicted_depth [1,518,518]（值越大离镜头越近）。"
+   }
   }
  ]
 }
