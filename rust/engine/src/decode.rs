@@ -92,43 +92,124 @@ fn encode_jpeg(rgb: &[u8], w: u32, h: u32, quality: u8) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
-/// Small JPEG thumbnail for a photo path.
+fn thumbnail_cache_dir() -> Option<std::path::PathBuf> {
+    if let Ok(explicit) = std::env::var("PM_THUMB_CACHE_DIR") {
+        if !explicit.is_empty() {
+            return Some(std::path::PathBuf::from(explicit));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            std::path::PathBuf::from(h)
+                .join("Library")
+                .join("Caches")
+                .join("pixelmaster")
+                .join("thumbs")
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(|d| std::path::PathBuf::from(d).join("pixelmaster").join("thumbs"))
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")))
+            .map(|d| d.join("pixelmaster").join("thumbs"))
+    }
+}
+
+fn thumbnail_cache_key(path: &Path, max_dim: u32) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // 128-bit dual FNV-1a digest for collision-free, zero-dependency cache filenames.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 ^= b as u64;
+            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ (b as u64).wrapping_add(0x9e37);
+        }
+    };
+    feed(canonical.to_string_lossy().as_bytes());
+    feed(&len.to_le_bytes());
+    feed(&mtime.0.to_le_bytes());
+    feed(&mtime.1.to_le_bytes());
+    feed(&max_dim.to_le_bytes());
+    Some(format!("{h1:016x}{h2:016x}.jpg"))
+}
+
+/// Small JPEG thumbnail for a photo path with persistent cross-platform disk caching.
 /// RAW: embedded preview first, full decode + nearest downscale as fallback.
 pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
+    let cache_path = thumbnail_cache_dir()
+        .zip(thumbnail_cache_key(path, max_dim))
+        .map(|(dir, key)| dir.join(key));
+    if let Some(cp) = &cache_path {
+        if let Ok(bytes) = std::fs::read(cp) {
+            if bytes.len() > 2 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+                return Ok(bytes);
+            }
+        }
+    }
     let _permit = decode_permit();
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
-    if RAW_EXTS.contains(&ext.as_str()) {
+    let jpg = if RAW_EXTS.contains(&ext.as_str()) {
         if let Some(jpg) = crate::raw::extract_thumb_jpeg(path) {
-            return Ok(jpg);
-        }
-        let d = decode_raw(path, ExifInfo::default())?;
-        let scale = (d.width.max(d.height) + max_dim - 1) / max_dim;
-        let (tw, th) = (d.width / scale, d.height / scale);
-        let px = &d.pixels_f16;
-        let mut rgb = vec![0u8; (tw * th * 3) as usize];
-        for y in 0..th {
-            for x in 0..tw {
-                let sx = ((x * scale).min(d.width - 1)) as usize;
-                let sy = ((y * scale).min(d.height - 1)) as usize;
-                let si = (sy * d.width as usize + sx) * 8;
-                let di = ((y * tw + x) * 3) as usize;
-                for c in 0..3 {
-                    let v = half::f16::from_le_bytes([px[si + c * 2], px[si + c * 2 + 1]]).to_f32();
-                    // LibRaw fallback pixels are linear; JPEG previews are display sRGB.
-                    rgb[di + c] = (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+            jpg
+        } else {
+            let d = decode_raw(path, ExifInfo::default())?;
+            let scale = (d.width.max(d.height) + max_dim - 1) / max_dim;
+            let (tw, th) = (d.width / scale, d.height / scale);
+            let px = &d.pixels_f16;
+            let mut rgb = vec![0u8; (tw * th * 3) as usize];
+            for y in 0..th {
+                for x in 0..tw {
+                    let sx = ((x * scale).min(d.width - 1)) as usize;
+                    let sy = ((y * scale).min(d.height - 1)) as usize;
+                    let si = (sy * d.width as usize + sx) * 8;
+                    let di = ((y * tw + x) * 3) as usize;
+                    for c in 0..3 {
+                        let v = half::f16::from_le_bytes([px[si + c * 2], px[si + c * 2 + 1]]).to_f32();
+                        // LibRaw fallback pixels are linear; JPEG previews are display sRGB.
+                        rgb[di + c] = (linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
+                    }
                 }
             }
+            encode_jpeg(&rgb, tw, th, 82)?
         }
-        encode_jpeg(&rgb, tw, th, 82)
     } else {
         let img = image::ImageReader::open(path)?.decode()?;
         let t = img.thumbnail(max_dim, max_dim).to_rgb8();
-        encode_jpeg(t.as_raw(), t.width(), t.height(), 82)
+        encode_jpeg(t.as_raw(), t.width(), t.height(), 82)?
+    };
+    if let Some(cp) = cache_path {
+        if let Some(parent) = cp.parent() {
+            if std::fs::create_dir_all(parent).is_ok() {
+                let tmp = cp.with_extension(format!("tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, &jpg).is_ok() {
+                    let _ = std::fs::rename(&tmp, &cp);
+                }
+            }
+        }
     }
+    Ok(jpg)
 }
 
 pub fn decode_file(path: &Path) -> Result<DecodedImage> {

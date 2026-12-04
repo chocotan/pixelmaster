@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense } from 'react';
 import {
   ChevronRight,
   Clock,
@@ -32,9 +32,14 @@ import type {
 import { AdjustTab } from './inspector/AdjustTab';
 import { PortraitTab } from './inspector/PortraitTab';
 import { BackgroundTab, ClothesTab, HistoryTab } from './inspector/ClothesAndBgTabs';
-import { CompositionTab } from './inspector/CompositionTab';
-import { AiCreativeTab } from './inspector/AiCreativeTab';
 import { BottomPresetBar } from './inspector/InspectorCommon';
+
+const CompositionTab = React.lazy(() =>
+  import('./inspector/CompositionTab').then((m) => ({ default: m.CompositionTab })),
+);
+const AiCreativeTab = React.lazy(() =>
+  import('./inspector/AiCreativeTab').then((m) => ({ default: m.AiCreativeTab })),
+);
 
 interface RightInspectorProps {
   tab: InspectorTab;
@@ -286,37 +291,41 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             )}
 
             {tab === 'crop' && (
-              <CompositionTab
-                params={params}
-                activeMeta={activeMeta}
-                hasPhoto={hasPhoto}
-                turingUi={turingUi}
-                onUpdateTuringUi={onUpdateTuringUi}
-                onParamsChange={onParamsChange}
-                onAutoStraighten={onAutoStraighten}
-                onAutoPerspective={onAutoPerspective}
-                onResetComposition={onResetComposition}
-                onCancelComposition={onCancelComposition}
-                onConfirmComposition={onConfirmComposition}
-              />
+              <Suspense fallback={<div className="p-4 text-xs text-[#7E7E8A]">加载构图工具...</div>}>
+                <CompositionTab
+                  params={params}
+                  activeMeta={activeMeta}
+                  hasPhoto={hasPhoto}
+                  turingUi={turingUi}
+                  onUpdateTuringUi={onUpdateTuringUi}
+                  onParamsChange={onParamsChange}
+                  onAutoStraighten={onAutoStraighten}
+                  onAutoPerspective={onAutoPerspective}
+                  onResetComposition={onResetComposition}
+                  onCancelComposition={onCancelComposition}
+                  onConfirmComposition={onConfirmComposition}
+                />
+              </Suspense>
             )}
 
             {tab === 'aiCreative' && (
-              <AiCreativeTab
-                hasPhoto={hasPhoto}
-                turingUi={turingUi}
-                aiState={aiCreativeState}
-                repairStatus={repairStatus}
-                onUpdateTuringUi={onUpdateTuringUi}
-                onSelectMode={onAiCreativeSelectMode}
-                onEraseObject={onAiCreativeEraseObject}
-                onClearSelection={onAiCreativeClearSelection}
-                onDetectPassersby={onAiCreativeDetectPassersby}
-                onTogglePasserby={onAiCreativeTogglePasserby}
-                onSelectAllPassersby={onAiCreativeSelectAllPassersby}
-                onErasePassersby={onAiCreativeErasePassersby}
-                onRepairAction={onRepairAction}
-              />
+              <Suspense fallback={<div className="p-4 text-xs text-[#7E7E8A]">加载 AI 创意...</div>}>
+                <AiCreativeTab
+                  hasPhoto={hasPhoto}
+                  turingUi={turingUi}
+                  aiState={aiCreativeState}
+                  repairStatus={repairStatus}
+                  onUpdateTuringUi={onUpdateTuringUi}
+                  onSelectMode={onAiCreativeSelectMode}
+                  onEraseObject={onAiCreativeEraseObject}
+                  onClearSelection={onAiCreativeClearSelection}
+                  onDetectPassersby={onAiCreativeDetectPassersby}
+                  onTogglePasserby={onAiCreativeTogglePasserby}
+                  onSelectAllPassersby={onAiCreativeSelectAllPassersby}
+                  onErasePassersby={onAiCreativeErasePassersby}
+                  onRepairAction={onRepairAction}
+                />
+              </Suspense>
             )}
 
             {tab === 'history' && (

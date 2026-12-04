@@ -1,9 +1,12 @@
 import type { AdjustParams, CurveBank } from '../types/editor';
 import { defaultCurves } from '../schema/controls';
 
+export type HistoryStepKind = 'params' | 'repair' | 'liquify';
+
 export interface HistorySnapshot {
   label: string;
   field?: string;
+  kind?: HistoryStepKind;
   params: AdjustParams;
   curves: CurveBank;
 }
@@ -13,9 +16,14 @@ export interface EditorHistoryState {
   cursor: number;
 }
 
-export function createInitialHistory(params: AdjustParams, curves: CurveBank = defaultCurves()): EditorHistoryState {
+export const MAX_HISTORY_STEPS = 80;
+
+export function createInitialHistory(
+  params: AdjustParams,
+  curves: CurveBank = defaultCurves(),
+): EditorHistoryState {
   return {
-    steps: [{ label: '原始状态', params, curves }],
+    steps: [{ label: '原始状态', kind: 'params', params, curves }],
     cursor: 0,
   };
 }
@@ -27,19 +35,37 @@ export function pushHistoryStep(
 ): EditorHistoryState {
   const active = history.steps.slice(0, history.cursor + 1);
   const current = active[active.length - 1];
+  const kind = snapshot.kind ?? 'params';
+
+  // Only deduplicate pure parameter snapshots; repair/liquify steps mutate native stacks.
   if (
+    kind === 'params' &&
     current &&
+    (current.kind ?? 'params') === 'params' &&
     JSON.stringify(current.params) === JSON.stringify(snapshot.params) &&
     JSON.stringify(current.curves) === JSON.stringify(snapshot.curves)
   ) {
     return history;
   }
-  if (mergeGesture && snapshot.field && current && current.field === snapshot.field && active.length > 1) {
-    active[active.length - 1] = snapshot;
+
+  if (
+    kind === 'params' &&
+    mergeGesture &&
+    snapshot.field &&
+    current &&
+    (current.kind ?? 'params') === 'params' &&
+    current.field === snapshot.field &&
+    active.length > 1
+  ) {
+    active[active.length - 1] = { ...snapshot, kind };
     return { steps: active, cursor: active.length - 1 };
   }
-  const bounded = active.length >= 200 ? active.slice(active.length - 199) : active;
-  bounded.push(snapshot);
+
+  const bounded =
+    active.length >= MAX_HISTORY_STEPS
+      ? active.slice(active.length - (MAX_HISTORY_STEPS - 1))
+      : active;
+  bounded.push({ ...snapshot, kind });
   return { steps: bounded, cursor: bounded.length - 1 };
 }
 
@@ -51,4 +77,25 @@ export function stepUndo(history: EditorHistoryState): EditorHistoryState {
 export function stepRedo(history: EditorHistoryState): EditorHistoryState {
   if (history.cursor >= history.steps.length - 1) return history;
   return { ...history, cursor: history.cursor + 1 };
+}
+
+/** Count net native steps of `kind` crossed when moving from `fromCursor` to `toCursor`. */
+export function countNativeStepsCrossed(
+  steps: HistorySnapshot[],
+  fromCursor: number,
+  toCursor: number,
+  kind: HistoryStepKind,
+): number {
+  if (toCursor === fromCursor) return 0;
+  let delta = 0;
+  if (toCursor > fromCursor) {
+    for (let i = fromCursor + 1; i <= toCursor; i++) {
+      if (steps[i]?.kind === kind) delta += 1;
+    }
+  } else {
+    for (let i = fromCursor; i > toCursor; i--) {
+      if (steps[i]?.kind === kind) delta -= 1;
+    }
+  }
+  return delta;
 }

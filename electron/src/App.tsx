@@ -1,10 +1,8 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AdjustParams,
   AdjustSubMode,
   AiAnalysisSummary,
-  AiCreativeRuntimeState,
-  AiCreativeSubMode,
   BackendInfo,
   CanvasToolMode,
   CropSettings,
@@ -13,7 +11,6 @@ import type {
   ExportTaskRecord,
   InspectorTab,
   LoadedPhotoInfo,
-  PasserbyCandidate,
   PhotoMetaState,
   PhotoRecord,
   PointColorSelection,
@@ -25,6 +22,7 @@ import type {
 } from './types/editor';
 import { constrainCrop } from './state/cropMath';
 import { pathBasename, pathStem } from './utils/platform';
+import { useAiCreative } from './hooks/useAiCreative';
 import { defaultCurves } from './schema/controls';
 import {
   clearRecord,
@@ -44,6 +42,7 @@ import {
   type OtherMaskTarget,
 } from './state/customMasks';
 import {
+  countNativeStepsCrossed,
   createInitialHistory,
   pushHistoryStep,
   stepRedo,
@@ -63,13 +62,22 @@ import {
   writeActivePointColors,
 } from './components/PointColorPanel';
 import { TopBar } from './components/TopBar';
-import { ProjectHome } from './components/ProjectHome';
 import { BottomFilmstrip } from './components/BottomFilmstrip';
 import { CanvasViewport } from './components/CanvasViewport';
 import { RightInspector } from './components/RightInspector';
-import { BatchExportModal } from './components/BatchExportModal';
-import { SyncSettingsModal } from './components/SyncSettingsModal';
-import { LibraryGridOverlay } from './components/LibraryGridOverlay';
+
+const ProjectHome = React.lazy(() =>
+  import('./components/ProjectHome').then((m) => ({ default: m.ProjectHome })),
+);
+const BatchExportModal = React.lazy(() =>
+  import('./components/BatchExportModal').then((m) => ({ default: m.BatchExportModal })),
+);
+const SyncSettingsModal = React.lazy(() =>
+  import('./components/SyncSettingsModal').then((m) => ({ default: m.SyncSettingsModal })),
+);
+const LibraryGridOverlay = React.lazy(() =>
+  import('./components/LibraryGridOverlay').then((m) => ({ default: m.LibraryGridOverlay })),
+);
 import {
   applySyncSettings,
   DEFAULT_SYNC_GROUPS,
@@ -77,6 +85,26 @@ import {
   type SyncGroups,
   type SyncScope,
 } from './utils/syncSettings';
+
+const MAX_RENDERER_THUMBS = 160;
+function putBoundedThumbnail(
+  prev: Record<string, string>,
+  key: string,
+  url: string,
+): Record<string, string> {
+  if (prev[key] === url) return prev;
+  const keys = Object.keys(prev);
+  if (keys.length < MAX_RENDERER_THUMBS) {
+    return { ...prev, [key]: url };
+  }
+  const next: Record<string, string> = {};
+  const dropCount = keys.length - MAX_RENDERER_THUMBS + 1;
+  for (let i = dropCount; i < keys.length; i++) {
+    next[keys[i]] = prev[keys[i]];
+  }
+  next[key] = url;
+  return next;
+}
 
 const isRawPhotoPath = (filePath: string): boolean =>
   /\.(arw|cr2|cr3|nef|nrw|dng|orf|raf|rw2|pef|srw|x3f|rwl|iiq)$/i.test(filePath);
@@ -269,18 +297,6 @@ function toPreviewParams(p: AdjustParams, cropEditing: boolean): AdjustParams {
       flipH: p.crop.flipH,
       flipV: p.crop.flipV,
     },
-  };
-}
-
-function createEmptyAiCreativeState(): AiCreativeRuntimeState {
-  return {
-    busy: false,
-    hint: null,
-    overlayDataUrl: null,
-    objectPoints: [],
-    objectIou: null,
-    passerbyCandidates: [],
-    selectedPasserbyIds: [],
   };
 }
 
@@ -508,11 +524,6 @@ export const App: React.FC = () => {
     keystoneH: number;
     distortion: number;
   } | null>(null);
-  const [aiCreativeState, setAiCreativeState] = useState<AiCreativeRuntimeState>(
-    createEmptyAiCreativeState,
-  );
-  const aiCreativeStateRef = useRef<AiCreativeRuntimeState>(aiCreativeState);
-  aiCreativeStateRef.current = aiCreativeState;
   const [adjustSubMode, setAdjustSubMode] = useState<AdjustSubMode>('full');
   const [customMaskUi, setCustomMaskUiState] = useState<CustomMaskUiState>(
     createDefaultCustomMaskUiState,
@@ -761,7 +772,7 @@ export const App: React.FC = () => {
         if (!item || thumbnailsRef.current[item.path]) continue;
         try {
           const url = await window.pixelmaster.readThumbnail(item.path, maxEdge);
-          setThumbnails((prev) => (prev[item.path] ? prev : { ...prev, [item.path]: url }));
+          setThumbnails((prev) => putBoundedThumbnail(prev, item.path, url));
         } catch {
           // ignore thumbnail failure
         }
@@ -1278,7 +1289,7 @@ export const App: React.FC = () => {
           if (proj.coverPath) {
             window.pixelmaster
               .readThumbnail(proj.coverPath, 360)
-              .then((url) => setThumbnails((prev) => ({ ...prev, [proj.coverPath!]: url })))
+              .then((url) => setThumbnails((prev) => putBoundedThumbnail(prev, proj.coverPath!, url)))
               .catch(() => {});
           }
         }
@@ -1457,7 +1468,7 @@ export const App: React.FC = () => {
         if (proj.coverPath) {
           window.pixelmaster
             .readThumbnail(proj.coverPath, 360)
-            .then((url) => setThumbnails((prev) => ({ ...prev, [proj.coverPath!]: url })))
+            .then((url) => setThumbnails((prev) => putBoundedThumbnail(prev, proj.coverPath!, url)))
             .catch(() => {});
         }
       }
@@ -2449,10 +2460,49 @@ export const App: React.FC = () => {
     [activePhoto, aiSummary, aiBusy, params, setCustomMaskUi],
   );
 
+  const syncNativeRepairDelta = useCallback(
+    async (delta: number, snapParams: AdjustParams, snapCurves: CurveBank) => {
+      if (delta === 0) {
+        void scheduleRender(snapParams, snapCurves, compareMode);
+        return;
+      }
+      const epoch = photoEpoch.current;
+      const action = delta > 0 ? 'redo' : 'undo';
+      const steps = Math.abs(delta);
+      try {
+        let lastSt: Record<string, unknown> | null = null;
+        for (let i = 0; i < steps; i++) {
+          const raw = await window.pixelmaster.repairCommand(JSON.stringify({ action }));
+          if (epoch !== photoEpoch.current) return;
+          lastSt = JSON.parse(raw) as Record<string, unknown>;
+        }
+        if (lastSt) {
+          setRepairStatus({
+            active: Boolean(lastSt.active),
+            count: Number(lastSt.count ?? 0),
+            canUndo: Boolean(lastSt.canUndo),
+            canRedo: Boolean(lastSt.canRedo),
+          });
+        }
+        clearRegionTiles();
+        void scheduleRender(snapParams, snapCurves, compareMode, localCurvesRef.current, true);
+      } catch (err) {
+        if (epoch === photoEpoch.current) setErrorMsg(String(err));
+      }
+    },
+    [clearRegionTiles, compareMode, scheduleRender],
+  );
+
   const handleUndo = useCallback(() => {
     if (!activePhoto || !activeHistory) return;
     const next = stepUndo(activeHistory);
     if (next === activeHistory) return;
+    const repairDelta = countNativeStepsCrossed(
+      activeHistory.steps,
+      activeHistory.cursor,
+      next.cursor,
+      'repair',
+    );
     const snap = next.steps[next.cursor];
     setHistoryByPhoto((prev) => ({ ...prev, [activePhoto.path]: next }));
     setParams(snap.params);
@@ -2460,13 +2510,19 @@ export const App: React.FC = () => {
     setPhotos((prev) =>
       prev.map((p, i) => (i === activeIndex ? { ...p, params: snap.params, curves: snap.curves } : p)),
     );
-    void scheduleRender(snap.params, snap.curves, compareMode);
-  }, [activePhoto, activeHistory, activeIndex, compareMode, scheduleRender]);
+    void syncNativeRepairDelta(repairDelta, snap.params, snap.curves);
+  }, [activePhoto, activeHistory, activeIndex, syncNativeRepairDelta]);
 
   const handleRedo = useCallback(() => {
     if (!activePhoto || !activeHistory) return;
     const next = stepRedo(activeHistory);
     if (next === activeHistory) return;
+    const repairDelta = countNativeStepsCrossed(
+      activeHistory.steps,
+      activeHistory.cursor,
+      next.cursor,
+      'repair',
+    );
     const snap = next.steps[next.cursor];
     setHistoryByPhoto((prev) => ({ ...prev, [activePhoto.path]: next }));
     setParams(snap.params);
@@ -2474,13 +2530,19 @@ export const App: React.FC = () => {
     setPhotos((prev) =>
       prev.map((p, i) => (i === activeIndex ? { ...p, params: snap.params, curves: snap.curves } : p)),
     );
-    void scheduleRender(snap.params, snap.curves, compareMode);
-  }, [activePhoto, activeHistory, activeIndex, compareMode, scheduleRender]);
+    void syncNativeRepairDelta(repairDelta, snap.params, snap.curves);
+  }, [activePhoto, activeHistory, activeIndex, syncNativeRepairDelta]);
 
   const handleJumpHistory = useCallback((targetCursor: number) => {
     if (!activePhoto || !activeHistory) return;
     const clamped = Math.max(0, Math.min(activeHistory.steps.length - 1, targetCursor));
     if (clamped === activeHistory.cursor) return;
+    const repairDelta = countNativeStepsCrossed(
+      activeHistory.steps,
+      activeHistory.cursor,
+      clamped,
+      'repair',
+    );
     const next = { ...activeHistory, cursor: clamped };
     const snap = next.steps[clamped];
     setHistoryByPhoto((prev) => ({ ...prev, [activePhoto.path]: next }));
@@ -2489,8 +2551,8 @@ export const App: React.FC = () => {
     setPhotos((prev) =>
       prev.map((p, i) => (i === activeIndex ? { ...p, params: snap.params, curves: snap.curves } : p)),
     );
-    void scheduleRender(snap.params, snap.curves, compareMode);
-  }, [activePhoto, activeHistory, activeIndex, compareMode, scheduleRender]);
+    void syncNativeRepairDelta(repairDelta, snap.params, snap.curves);
+  }, [activePhoto, activeHistory, activeIndex, syncNativeRepairDelta]);
 
   const handlePointColorPick = async (nx: number, ny: number) => {
     if (!params) return;
@@ -3247,6 +3309,21 @@ export const App: React.FC = () => {
             canUndo: Boolean(parsed.canUndo),
             canRedo: Boolean(parsed.canRedo),
           });
+          if (activePhoto) {
+            const label = cmd.action === 'erasePassersby' ? 'AI 去路人' : 'AI 去杂物';
+            setHistoryByPhoto((prev) => {
+              const cur =
+                prev[activePhoto.path] ?? createInitialHistory(curParams, curvesRef.current);
+              return {
+                ...prev,
+                [activePhoto.path]: pushHistoryStep(
+                  cur,
+                  { label, kind: 'repair', params: curParams, curves: curvesRef.current },
+                  false,
+                ),
+              };
+            });
+          }
           clearRegionTiles();
           void scheduleRender(
             curParams,
@@ -3262,7 +3339,7 @@ export const App: React.FC = () => {
         return null;
       }
     },
-    [clearRegionTiles, scheduleRender],
+    [activePhoto, clearRegionTiles, scheduleRender],
   );
 
   const handleRepairAction = useCallback(
@@ -3298,195 +3375,23 @@ export const App: React.FC = () => {
     [clearRegionTiles, persistManualRepair, scheduleRender],
   );
 
-  const handleAiCreativeClearSelection = useCallback(() => {
-    setAiCreativeState(createEmptyAiCreativeState());
-    void runAiRemoveCmd({ action: 'clearSelection' });
-  }, [runAiRemoveCmd]);
-
-  const handleAiDetectPassersby = useCallback(async () => {
-    setAiCreativeState((prev) => ({
-      ...prev,
-      busy: true,
-      hint: '正在识别前景主角与背景路人 (Depth + SAM 2)...',
-    }));
-    try {
-      const res = await runAiRemoveCmd({ action: 'detectPassersby' });
-      if (!res) {
-        setAiCreativeState((prev) => ({ ...prev, busy: false, hint: null }));
-        return;
-      }
-      const cands = (Array.isArray(res.candidates) ? res.candidates : []) as PasserbyCandidate[];
-      const initSelected = cands.filter((c) => c.isPasserby).map((c) => c.id);
-      const overlayDataUrl = typeof res.overlayDataUrl === 'string' ? res.overlayDataUrl : null;
-      const hint =
-        cands.length === 0
-          ? '未在画面中检测到人物'
-          : initSelected.length === 0
-            ? `检测到 ${cands.length} 位人物（均判定为主角），可点击切换为待消除`
-            : `已自动标记 ${initSelected.length} 位背景路人（红框），保护 ${cands.length - initSelected.length} 位主角（绿框）`;
-      setAiCreativeState({
-        busy: false,
-        hint,
-        overlayDataUrl,
-        objectPoints: [],
-        objectIou: null,
-        passerbyCandidates: cands,
-        selectedPasserbyIds: initSelected,
-      });
-    } finally {
-      setAiCreativeState((prev) => ({ ...prev, busy: false }));
-    }
-  }, [runAiRemoveCmd]);
-
-  const handleAiCreativeSelectMode = useCallback(
-    (mode: AiCreativeSubMode) => {
-      updateTuringUi({ aiCreativeMode: mode });
-      setAiCreativeState(createEmptyAiCreativeState());
-      void runAiRemoveCmd({ action: 'clearSelection' });
-      if (mode === 'passerby') {
-        void handleAiDetectPassersby();
-      }
-    },
-    [updateTuringUi, runAiRemoveCmd, handleAiDetectPassersby],
-  );
-
-  const handleAiObjectPoint = useCallback(
-    async (nx: number, ny: number, positive: boolean) => {
-      const nextPts = [...aiCreativeStateRef.current.objectPoints, { x: nx, y: ny, positive }];
-      setAiCreativeState((prev) => ({
-        ...prev,
-        busy: true,
-        objectPoints: nextPts,
-        hint: positive ? '正在吸附杂物边缘...' : '正在排除点击区域...',
-      }));
-      try {
-        const res = await runAiRemoveCmd({ action: 'segmentObject', points: nextPts });
-        if (res && typeof res.overlayDataUrl === 'string') {
-          setAiCreativeState((prev) => ({
-            ...prev,
-            busy: false,
-            overlayDataUrl: res.overlayDataUrl as string,
-            objectIou: typeof res.iou === 'number' ? res.iou : prev.objectIou,
-            hint: positive
-              ? '已吸附目标边缘；可继续左键加选、右键排除，或点击「一键消除」'
-              : '已排除误选区域；点击「一键消除」执行无痕擦除',
-          }));
-        }
-      } finally {
-        setAiCreativeState((prev) => ({ ...prev, busy: false }));
-      }
-    },
-    [runAiRemoveCmd],
-  );
-
-  const handleAiObjectBox = useCallback(
-    async (box: [number, number, number, number]) => {
-      setAiCreativeState((prev) => ({
-        ...prev,
-        busy: true,
-        objectPoints: [],
-        hint: '正在框选识别目标物体...',
-      }));
-      try {
-        const res = await runAiRemoveCmd({ action: 'segmentObject', points: [], box });
-        if (res && typeof res.overlayDataUrl === 'string') {
-          setAiCreativeState((prev) => ({
-            ...prev,
-            busy: false,
-            overlayDataUrl: res.overlayDataUrl as string,
-            objectIou: typeof res.iou === 'number' ? res.iou : prev.objectIou,
-            hint: '已框选吸附目标边缘；可左/右键微调选区，或点击「一键消除」',
-          }));
-        }
-      } finally {
-        setAiCreativeState((prev) => ({ ...prev, busy: false }));
-      }
-    },
-    [runAiRemoveCmd],
-  );
-
-  const handleAiEraseObject = useCallback(async () => {
-    setAiCreativeState((prev) => ({
-      ...prev,
-      busy: true,
-      hint: '正在使用自适应 AI 引擎重建背景...',
-    }));
-    try {
-      const res = await runAiRemoveCmd({
-        action: 'eraseObject',
-        dilatePx: turingUi.aiObjectDilatePx,
-      });
-      if (res) {
-        setAiCreativeState({
-          ...createEmptyAiCreativeState(),
-          hint: '已无痕消除杂物（可在下方撤销或继续点选）',
-        });
-      }
-    } finally {
-      setAiCreativeState((prev) => ({ ...prev, busy: false }));
-    }
-  }, [runAiRemoveCmd, turingUi.aiObjectDilatePx]);
-
-  const handleAiTogglePasserby = useCallback(
-    async (id: number) => {
-      const cur = aiCreativeStateRef.current.selectedPasserbyIds;
-      const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
-      setAiCreativeState((prev) => ({ ...prev, selectedPasserbyIds: next }));
-      const res = await runAiRemoveCmd({ action: 'previewPasserbySelection', candidateIds: next });
-      if (res && typeof res.overlayDataUrl === 'string') {
-        setAiCreativeState((prev) => ({
-          ...prev,
-          overlayDataUrl: res.overlayDataUrl as string,
-        }));
-      }
-    },
-    [runAiRemoveCmd],
-  );
-
-  const handleAiSelectAllPassersby = useCallback(
-    async (selectAll: boolean) => {
-      const next = selectAll ? aiCreativeStateRef.current.passerbyCandidates.map((c) => c.id) : [];
-      setAiCreativeState((prev) => ({ ...prev, selectedPasserbyIds: next }));
-      const res = await runAiRemoveCmd({ action: 'previewPasserbySelection', candidateIds: next });
-      if (res && typeof res.overlayDataUrl === 'string') {
-        setAiCreativeState((prev) => ({
-          ...prev,
-          overlayDataUrl: res.overlayDataUrl as string,
-        }));
-      }
-    },
-    [runAiRemoveCmd],
-  );
-
-  const handleAiErasePassersby = useCallback(async () => {
-    const ids = aiCreativeStateRef.current.selectedPasserbyIds;
-    if (ids.length === 0) return;
-    setAiCreativeState((prev) => ({
-      ...prev,
-      busy: true,
-      hint: `正在消除 ${ids.length} 位路人并严格保护前景主角...`,
-    }));
-    try {
-      const res = await runAiRemoveCmd({
-        action: 'erasePassersby',
-        candidateIds: ids,
-        dilatePx: turingUi.aiPasserbyDilatePx,
-      });
-      if (res) {
-        setAiCreativeState({
-          ...createEmptyAiCreativeState(),
-          hint: `已一键消除 ${ids.length} 位路人（支持随时撤销）`,
-        });
-      }
-    } finally {
-      setAiCreativeState((prev) => ({ ...prev, busy: false }));
-    }
-  }, [runAiRemoveCmd, turingUi.aiPasserbyDilatePx]);
-
-  // Clear AI Creative overlay whenever switching photos
-  useEffect(() => {
-    setAiCreativeState(createEmptyAiCreativeState());
-  }, [activePhoto?.path]);
+  const {
+    aiCreativeState,
+    clearSelection: handleAiCreativeClearSelection,
+    detectPassersby: handleAiDetectPassersby,
+    selectMode: handleAiCreativeSelectMode,
+    addObjectPoint: handleAiObjectPoint,
+    selectObjectBox: handleAiObjectBox,
+    eraseObject: handleAiEraseObject,
+    togglePasserby: handleAiTogglePasserby,
+    selectAllPassersby: handleAiSelectAllPassersby,
+    erasePassersby: handleAiErasePassersby,
+  } = useAiCreative({
+    activePhotoPath: activePhoto?.path ?? null,
+    turingUi,
+    updateTuringUi,
+    runAiRemoveCmd,
+  });
 
   const handleTabChange = useCallback(
     (nextTab: InspectorTab) => {
@@ -3516,8 +3421,7 @@ export const App: React.FC = () => {
 
       // Leaving AI Creative mode: clear active overlay selection
       if (prevTab === 'aiCreative') {
-        setAiCreativeState(createEmptyAiCreativeState());
-        void runAiRemoveCmd({ action: 'clearSelection' });
+        handleAiCreativeClearSelection();
       }
 
       tabRef.current = nextTab;
@@ -3570,7 +3474,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [clearRegionTiles, runAiRemoveCmd, scheduleRender, updateTuringUi],
+    [clearRegionTiles, handleAiCreativeClearSelection, scheduleRender, updateTuringUi],
   );
 
   const handleResetComposition = useCallback(() => {
@@ -3698,19 +3602,21 @@ export const App: React.FC = () => {
 
   if (view === 'home') {
     return (
-      <ProjectHome
-        backend={backend}
-        projects={projects}
-        thumbnails={thumbnails}
-        errorMsg={errorMsg}
-        onDismissError={() => setErrorMsg(null)}
-        onCreateProject={(name) => void handleCreateProject(name)}
-        onOpenProject={(projPath) => void handleSelectProject(projPath)}
-        onRenameProject={(projPath, newName) => void handleRenameProject(projPath, newName)}
-        onDeleteProject={(projPath) => void handleDeleteProject(projPath)}
-        onImportPhotosProject={() => void handleImportPhotosProject()}
-        onImportFolderProject={() => void handleImportFolderProject()}
-      />
+      <Suspense fallback={<div className="h-screen w-screen bg-[#111113]" />}>
+        <ProjectHome
+          backend={backend}
+          projects={projects}
+          thumbnails={thumbnails}
+          errorMsg={errorMsg}
+          onDismissError={() => setErrorMsg(null)}
+          onCreateProject={(name) => void handleCreateProject(name)}
+          onOpenProject={(projPath) => void handleSelectProject(projPath)}
+          onRenameProject={(projPath, newName) => void handleRenameProject(projPath, newName)}
+          onDeleteProject={(projPath) => void handleDeleteProject(projPath)}
+          onImportPhotosProject={() => void handleImportPhotosProject()}
+          onImportFolderProject={() => void handleImportFolderProject()}
+        />
+      </Suspense>
     );
   }
 
@@ -3797,21 +3703,23 @@ export const App: React.FC = () => {
       )}
 
       {workspaceMode === 'library' ? (
-        <LibraryGridOverlay
-          photos={photos}
-          activeIndex={activeIndex}
-          thumbnails={thumbnails}
-          photoMetaMap={photoMetaMap}
-          onSelectPhoto={(i) => void selectPhoto(i)}
-          onEnterRetouch={(i) => {
-            void selectPhoto(i);
-            setWorkspaceMode('retouch');
-          }}
-          onAddPhotos={() => void handleOpenPhotos(true)}
-          onAddFolder={() => void handleOpenFolder(true)}
-          onRemovePhoto={(i) => void handleRemovePhoto(i)}
-          onSetPhotoMeta={handleSetPhotoMeta}
-        />
+        <Suspense fallback={<div className="flex-1 bg-[#111113]" />}>
+          <LibraryGridOverlay
+            photos={photos}
+            activeIndex={activeIndex}
+            thumbnails={thumbnails}
+            photoMetaMap={photoMetaMap}
+            onSelectPhoto={(i) => void selectPhoto(i)}
+            onEnterRetouch={(i) => {
+              void selectPhoto(i);
+              setWorkspaceMode('retouch');
+            }}
+            onAddPhotos={() => void handleOpenPhotos(true)}
+            onAddFolder={() => void handleOpenFolder(true)}
+            onRemovePhoto={(i) => void handleRemovePhoto(i)}
+            onSetPhotoMeta={handleSetPhotoMeta}
+          />
+        </Suspense>
       ) : (
         <div className="flex-1 flex min-h-0">
           <CanvasViewport
@@ -4042,6 +3950,25 @@ export const App: React.FC = () => {
                     canUndo: Boolean(st.canUndo),
                     canRedo: Boolean(st.canRedo),
                   });
+                  if (activePhoto) {
+                    const label =
+                      stroke.mode === 'stamp'
+                        ? '仿制图章'
+                        : stroke.mode === 'patch'
+                          ? '修补画笔'
+                          : '智能消除笔';
+                    setHistoryByPhoto((prev) => {
+                      const cur = prev[activePhoto.path] ?? createInitialHistory(params, curves);
+                      return {
+                        ...prev,
+                        [activePhoto.path]: pushHistoryStep(
+                          cur,
+                          { label, kind: 'repair', params, curves },
+                          false,
+                        ),
+                      };
+                    });
+                  }
                   clearRegionTiles();
                   void persistManualRepair(epoch);
                   void scheduleRender(
@@ -4214,37 +4141,45 @@ export const App: React.FC = () => {
         onSetPhotoMeta={handleSetPhotoMeta}
       />
 
-      <SyncSettingsModal
-        open={syncOpen}
-        sourceName={activePhoto ? pathBasename(activePhoto.path) : ''}
-        totalPhotos={photos.length}
-        activeIndex={activeIndex}
-        selectedOtherCount={
-          Array.from(selectedPhotoIndices).filter((i) => i !== activeIndex && i >= 0 && i < photos.length)
-            .length
-        }
-        followingCount={activeIndex >= 0 ? Math.max(0, photos.length - 1 - activeIndex) : 0}
-        scope={syncScope}
-        groups={syncGroups}
-        autoSync={autoSync}
-        onScopeChange={setSyncScope}
-        onGroupsChange={setSyncGroups}
-        onAutoSyncChange={(enabled) => {
-          setAutoSync(enabled);
-          showToast(enabled ? '已开启自动同步：后续修改将自动同步至目标照片' : '已关闭自动同步');
-        }}
-        onConfirm={executeSyncSettings}
-        onClose={() => setSyncOpen(false)}
-      />
+      {syncOpen && (
+        <Suspense fallback={null}>
+          <SyncSettingsModal
+            open={syncOpen}
+            sourceName={activePhoto ? pathBasename(activePhoto.path) : ''}
+            totalPhotos={photos.length}
+            activeIndex={activeIndex}
+            selectedOtherCount={
+              Array.from(selectedPhotoIndices).filter((i) => i !== activeIndex && i >= 0 && i < photos.length)
+                .length
+            }
+            followingCount={activeIndex >= 0 ? Math.max(0, photos.length - 1 - activeIndex) : 0}
+            scope={syncScope}
+            groups={syncGroups}
+            autoSync={autoSync}
+            onScopeChange={setSyncScope}
+            onGroupsChange={setSyncGroups}
+            onAutoSyncChange={(enabled) => {
+              setAutoSync(enabled);
+              showToast(enabled ? '已开启自动同步：后续修改将自动同步至目标照片' : '已关闭自动同步');
+            }}
+            onConfirm={executeSyncSettings}
+            onClose={() => setSyncOpen(false)}
+          />
+        </Suspense>
+      )}
 
-      <BatchExportModal
-        open={exportOpen}
-        photoCount={photos.length}
-        exporting={exporting}
-        progressText={exportProgress}
-        onClose={() => setExportOpen(false)}
-        onExport={(opts) => void handleExport(opts)}
-      />
+      {exportOpen && (
+        <Suspense fallback={null}>
+          <BatchExportModal
+            open={exportOpen}
+            photoCount={photos.length}
+            exporting={exporting}
+            progressText={exportProgress}
+            onClose={() => setExportOpen(false)}
+            onExport={(opts) => void handleExport(opts)}
+          />
+        </Suspense>
+      )}
 
       {toastMsg && (
         <div className="pointer-events-none fixed bottom-28 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-[#1F2428]/95 border border-[#3B424D] shadow-2xl text-xs text-[#ECEFF4]">
