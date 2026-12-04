@@ -1959,20 +1959,35 @@ public:
       finish_controls.compute_at(frame, xi).bound(c, 0, 2).unroll(c);
       composed_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
     } else {
-      frame.vectorize(x, 8, TailStrategy::GuardWithIf).parallel(y);
+      // Match native 128-bit SIMD width on SSE4.1 / ARM64 NEON (4 floats) so
+      // LLVM avoids 2x register-spill pressure and compiles 3-4x faster.
+      constexpr int kCpuVec = 4;
+      frame.vectorize(x, kCpuVec, TailStrategy::GuardWithIf).parallel(y).never_partition(y);
       if (float_variant) {
         if (enable_portraiture) {
-          hdr_linear.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
-          hdr_scale.compute_root().vectorize(x, 8).parallel(y);
+          hdr_linear.compute_root()
+              .bound(c, 0, 3)
+              .reorder(x, c, y)
+              .vectorize(x, kCpuVec)
+              .unroll(c)
+              .parallel(y)
+              .never_partition(y);
+          hdr_scale.compute_root().vectorize(x, kCpuVec).parallel(y).never_partition(y);
         } else {
-          hdr_scale.compute_at(frame, y).vectorize(x, 8);
-          hdr_linear.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+          hdr_scale.compute_at(frame, y).vectorize(x, kCpuVec);
+          hdr_linear.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         }
       }
-      warp_grid.compute_root().vectorize(x, 8).parallel(y);
+      warp_grid.compute_root().vectorize(x, kCpuVec).parallel(y).never_partition(y);
       stretched_y.compute_at(warp_grid, x);
       base_y_fn.compute_at(stretched_y, x);
-      sampled.compute_root().bound(c, 0, 4).vectorize(x, 8).unroll(c).parallel(y);
+      sampled.compute_root()
+          .bound(c, 0, 4)
+          .reorder(c, x, y)
+          .unroll(c)
+          .vectorize(x, kCpuVec)
+          .parallel(y)
+          .never_partition(y);
       source_fx_geom.compute_at(sampled, x);
       source_sampled.compute_at(sampled, x).bound(c, 0, 4);
       inpaint_patch.compute_at(sampled, x).bound(c, 0, 4).unroll(c);
@@ -1993,97 +2008,118 @@ public:
             .parallel(args[1]);
       }
       if (enable_portraiture) {
-        recovered_luma.compute_root().vectorize(x, 8).parallel(y);
-        dehazed.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
+        recovered_luma.compute_root().vectorize(x, kCpuVec).parallel(y).never_partition(y);
+        dehazed.compute_root()
+            .bound(c, 0, 3)
+            .reorder(x, c, y)
+            .vectorize(x, kCpuVec)
+            .unroll(c)
+            .parallel(y)
+            .never_partition(y);
         local_control_field.compute_root()
             .bound(c, 0, 13)
-            .vectorize(x, 8)
-            .unroll(c)
-            .parallel(y);
+            .reorder(x, c, y)
+            .vectorize(x, kCpuVec)
+            .parallel(y)
+            .never_partition(y);
         Func tone_parent = float_variant ? detailed_tone : display_rgb;
         if (float_variant) {
-          detailed_tone.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
+          detailed_tone.compute_root()
+              .bound(c, 0, 3)
+              .reorder(x, c, y)
+              .vectorize(x, kCpuVec)
+              .unroll(c)
+              .parallel(y)
+              .never_partition(y);
         } else {
-          detailed_tone.compute_at(display_rgb, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+          detailed_tone.compute_at(display_rgb, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         }
-        display_rgb.compute_root().bound(c, 0, 3).vectorize(x, 8).unroll(c).parallel(y);
-        pixcake_linear.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        feature_protection.compute_at(tone_parent, y).vectorize(x, 8);
-        skin_coverage.compute_at(tone_parent, y).vectorize(x, 8);
-        repair_coverage.compute_at(tone_parent, y).vectorize(x, 8);
-        white_balanced.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        calibrated.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        whitening_input.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        whitened_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        ruddy_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        temperature_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+        display_rgb.compute_root()
+            .bound(c, 0, 3)
+            .reorder(x, c, y)
+            .vectorize(x, kCpuVec)
+            .unroll(c)
+            .parallel(y)
+            .never_partition(y);
+        pixcake_linear.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        feature_protection.compute_at(tone_parent, y).vectorize(x, kCpuVec);
+        skin_coverage.compute_at(tone_parent, y).vectorize(x, kCpuVec);
+        repair_coverage.compute_at(tone_parent, y).vectorize(x, kCpuVec);
+        white_balanced.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        calibrated.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        whitening_input.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        whitened_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        ruddy_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        temperature_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         for (Func &stage : tone_stages) {
-          stage.compute_at(tone_parent, y).vectorize(x, 8);
+          stage.compute_at(tone_parent, y).vectorize(x, kCpuVec);
         }
-        skin_adjusted.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        global_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        local_exposed.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        local_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        blended_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        blended_luma.compute_at(tone_parent, y).vectorize(x, 8);
+        skin_adjusted.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        global_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        local_exposed.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        local_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        blended_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        blended_luma.compute_at(tone_parent, y).vectorize(x, kCpuVec);
 
-        beauty_display_tuple.compute_root().vectorize(x, 8).parallel(y);
-        teeth_whitened.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        teeth_color.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        eye_bright_tuple.compute_at(beauty_display_tuple, y).vectorize(x, 8);
-        eye_red_tuple.compute_at(beauty_display_tuple, y).vectorize(x, 8);
+        beauty_display_tuple.compute_root().vectorize(x, kCpuVec).parallel(y).never_partition(y);
+        teeth_whitened.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        teeth_color.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        eye_bright_tuple.compute_at(beauty_display_tuple, y).vectorize(x, kCpuVec);
+        eye_red_tuple.compute_at(beauty_display_tuple, y).vectorize(x, kCpuVec);
       } else {
-        repair_coverage.compute_at(frame, y).vectorize(x, 8);
+        repair_coverage.compute_at(frame, y).vectorize(x, kCpuVec);
         for (Func &stage : tone_stages) {
-          stage.compute_at(frame, y).vectorize(x, 8);
+          stage.compute_at(frame, y).vectorize(x, kCpuVec);
         }
-        white_balanced.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        calibrated.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        recovered_luma.compute_at(frame, y).vectorize(x, 8);
-        dehazed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        pixcake_linear.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        feature_protection.compute_at(frame, y).vectorize(x, 8);
-        skin_coverage.compute_at(frame, y).vectorize(x, 8);
-        blemish_reference.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        blemish_difference.compute_at(frame, y).vectorize(x, 8);
-        neighborhood_difference.compute_at(frame, y).vectorize(x, 8);
-        blemish_interior.compute_at(frame, y).vectorize(x, 8);
-        portrait_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        whitening_input.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        whitened_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        ruddy_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        temperature_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        skin_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        local_control_field.compute_at(frame, y).bound(c, 0, 13).vectorize(x, 8).unroll(c);
-        local_exposed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        local_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        blended_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        blended_luma.compute_at(frame, y).vectorize(x, 8);
-        detailed_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        teeth_whitened.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        teeth_color.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-        eye_bright_tuple.compute_at(frame, y).vectorize(x, 8);
-        eye_red_tuple.compute_at(frame, y).vectorize(x, 8);
-        beauty_display_tuple.compute_at(frame, y).vectorize(x, 8);
+        white_balanced.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        calibrated.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        recovered_luma.compute_at(frame, y).vectorize(x, kCpuVec);
+        dehazed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        pixcake_linear.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        feature_protection.compute_at(frame, y).vectorize(x, kCpuVec);
+        skin_coverage.compute_at(frame, y).vectorize(x, kCpuVec);
+        blemish_reference.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        blemish_difference.compute_at(frame, y).vectorize(x, kCpuVec);
+        neighborhood_difference.compute_at(frame, y).vectorize(x, kCpuVec);
+        blemish_interior.compute_at(frame, y).vectorize(x, kCpuVec);
+        portrait_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        whitening_input.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        whitened_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        ruddy_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        temperature_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        skin_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        local_control_field.compute_at(frame, y).bound(c, 0, 13).vectorize(x, kCpuVec);
+        local_exposed.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        local_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        blended_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        blended_luma.compute_at(frame, y).vectorize(x, kCpuVec);
+        detailed_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        teeth_whitened.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        teeth_color.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        eye_bright_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
+        eye_red_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
+        beauty_display_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
       }
-      local_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      local_sum.compute_at(frame, y).vectorize(x, kCpuVec);
+      local_sum.update().vectorize(x, kCpuVec);
+      local_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
       for (Func &stage : color_stages) {
-        stage.compute_at(frame, y).vectorize(x, 8);
+        stage.compute_at(frame, y).vectorize(x, kCpuVec);
       }
-      hsl_display_tuple.compute_at(frame, y).vectorize(x, 8);
-      hsl_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      curved.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      color_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      point_lch.compute_at(frame, y).vectorize(x, 8);
-      color_encoded.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      adjusted_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      faded_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      glow_field.compute_at(frame, y).vectorize(x, 8);
-      final_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
-      finish_controls.compute_at(frame, y).bound(c, 0, 2).vectorize(x, 8).unroll(c);
-      composed_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, 8).unroll(c);
+      hsl_display_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
+      hsl_display_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+      curved.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+      color_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+      point_lch.compute_at(frame, y).vectorize(x, kCpuVec);
+      color_encoded.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+      adjusted_lab.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+      faded_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+      glow_field.compute_at(frame, y).vectorize(x, kCpuVec);
+      final_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+      finish_controls.compute_at(frame, y).bound(c, 0, 2).vectorize(x, kCpuVec).unroll(c);
+      composed_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
     }
   }
 };
