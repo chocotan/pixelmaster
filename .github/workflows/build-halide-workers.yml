@@ -24,7 +24,7 @@ permissions:
 
 concurrency:
   group: halide-workers-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  cancel-in-progress: ${{ github.ref == 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -257,7 +257,7 @@ jobs:
           ls -lh "build/worker-out/${{ matrix.worker_filename }}"
 
       - name: Upload compiled Halide worker artifact
-        if: github.event_name == 'workflow_call' && inputs.upload_artifacts
+        if: inputs.upload_artifacts == true
         uses: actions/upload-artifact@v4
         with:
           name: halide-worker-${{ matrix.platform }}-${{ matrix.arch }}-${{ matrix.backend }}
