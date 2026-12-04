@@ -13,6 +13,12 @@ import {
 } from '../state/history';
 import { type SyncGroups, type SyncScope } from '../utils/syncSettings';
 import { updateActivePhotoWithSync } from '../state/photoSyncMutation';
+import {
+  nativeClient,
+  type LiquifyCommand,
+  type LiquifyDabPayload,
+  type RepairStrokePayload,
+} from '../services/nativeClient';
 import type { TuringUiState } from '../state/turingUiState';
 import type { LiveGpuPreview, LiveGpuWarpGrid } from '../components/CanvasViewport';
 
@@ -113,7 +119,7 @@ export function useManualTools({
     canRedo: false,
   });
   const [liquifyMeshGrid, setLiquifyMeshGrid] = useState<LiveGpuWarpGrid | null>(null);
-  const liquifyDabQueueRef = useRef<Array<Record<string, unknown>>>([]);
+  const liquifyDabQueueRef = useRef<LiquifyDabPayload[]>([]);
   const liquifyFlushBusyRef = useRef(false);
   const liquifySettledWantedRef = useRef(false);
   const liquifyBaseFrameRef = useRef<{ width: number; height: number; rgba: Uint8Array } | null>(
@@ -134,15 +140,8 @@ export function useManualTools({
   const fetchLiquifyWarpGrid = useCallback(
     async (epoch: number, maxEdge = 128): Promise<LiveGpuWarpGrid | null> => {
       try {
-        const raw = await window.pixelmaster.liquifyWarpGrid(maxEdge);
-        if (epoch !== photoEpoch.current || !raw) return null;
-        const copy = new Uint8Array(raw.data.byteLength);
-        copy.set(raw.data);
-        const grid: LiveGpuWarpGrid = {
-          width: raw.width,
-          height: raw.height,
-          data: new Float32Array(copy.buffer),
-        };
+        const grid = await nativeClient.liquifyWarpGrid(maxEdge);
+        if (epoch !== photoEpoch.current || !grid) return null;
         setLiquifyMeshGrid(grid);
         return grid;
       } catch {
@@ -155,12 +154,11 @@ export function useManualTools({
   const persistManualToolState = useCallback(
     async (epoch: number, kind: 'liquify' | 'repair') => {
       try {
-        const raw =
+        const st =
           kind === 'liquify'
-            ? await window.pixelmaster.liquifyCommand(JSON.stringify({ action: 'exportState' }))
-            : await window.pixelmaster.repairCommand(JSON.stringify({ action: 'exportState' }));
+            ? await nativeClient.liquify({ action: 'exportState' })
+            : await nativeClient.repair({ action: 'exportState' });
         if (epoch !== photoEpoch.current) return;
-        const st = JSON.parse(raw) as { state?: string | null };
         const saved = st.state ?? null;
         const idx = activeIndexRef.current;
         if (idx < 0) return;
@@ -214,9 +212,8 @@ export function useManualTools({
       if (!curParams) return null;
       const epoch = photoEpoch.current;
       try {
-        const raw = await window.pixelmaster.aiRemoveCommand(JSON.stringify(cmd));
+        const parsed = await nativeClient.aiRemove(cmd);
         if (epoch !== photoEpoch.current) return null;
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
         if (cmd.action === 'eraseObject' || cmd.action === 'erasePassersby') {
           setRepairStatus({
             active: Boolean(parsed.active),
@@ -278,20 +275,17 @@ export function useManualTools({
       if (nextTool === 'liquify' && prevTool !== 'liquify') {
         void (async () => {
           try {
-            const raw = await window.pixelmaster.liquifyCommand(
-              JSON.stringify({ action: 'beginSession' }),
-            );
+            const st = await nativeClient.liquify({ action: 'beginSession' });
             if (epoch !== photoEpoch.current) return;
-            const st = JSON.parse(raw);
             setLiquifyStatus({
-              active: Boolean(st.active),
-              hasFreeze: Boolean(st.hasFreeze),
-              canUndo: Boolean(st.canUndo),
-              canRedo: Boolean(st.canRedo),
+              active: st.active,
+              hasFreeze: st.hasFreeze,
+              canUndo: st.canUndo,
+              canRedo: st.canRedo,
             });
-            const ov = await window.pixelmaster.liquifyFreezeOverlay();
+            const ov = await nativeClient.liquifyFreezeOverlay();
             if (epoch === photoEpoch.current) setOverlayFrame(ov);
-            const base = await window.pixelmaster.liquifyBaseFrame();
+            const base = await nativeClient.liquifyBaseFrame();
             if (epoch === photoEpoch.current) {
               liquifyBaseFrameRef.current = base;
             }
@@ -307,36 +301,42 @@ export function useManualTools({
         setOverlayFrame(null);
       }
       if (nextTool === 'remove' && prevTool !== 'remove') {
-        void window.pixelmaster
-          .repairCommand(JSON.stringify({ action: 'status' }))
-          .then((raw) => {
+        void nativeClient
+          .repair({ action: 'status' })
+          .then((st) => {
             if (epoch !== photoEpoch.current) return;
-            const st = JSON.parse(raw);
             setRepairStatus({
-              active: Boolean(st.active),
-              count: Number(st.count ?? 0),
-              canUndo: Boolean(st.canUndo),
-              canRedo: Boolean(st.canRedo),
+              active: st.active,
+              count: st.count,
+              canUndo: st.canUndo,
+              canRedo: st.canRedo,
             });
           })
           .catch(() => {});
       }
     },
-    [canvasTool, setCanvasTool, photoEpoch, setOverlayFrame, setErrorMsg],
+    [
+      canvasTool,
+      setCanvasTool,
+      photoEpoch,
+      setOverlayFrame,
+      setLiveGpuPreview,
+      fetchLiquifyWarpGrid,
+      setErrorMsg,
+    ],
   );
 
   const handleLiquifyStrokeBegin = useCallback(() => {
     const epoch = photoEpoch.current;
-    void window.pixelmaster
-      .liquifyCommand(JSON.stringify({ action: 'beginStroke' }))
-      .then((raw) => {
+    void nativeClient
+      .liquify({ action: 'beginStroke' })
+      .then((st) => {
         if (epoch !== photoEpoch.current) return;
-        const st = JSON.parse(raw);
         setLiquifyStatus({
-          active: Boolean(st.active),
-          hasFreeze: Boolean(st.hasFreeze),
-          canUndo: Boolean(st.canUndo),
-          canRedo: Boolean(st.canRedo),
+          active: st.active,
+          hasFreeze: st.hasFreeze,
+          canUndo: st.canUndo,
+          canRedo: st.canRedo,
         });
       })
       .catch((err) => {
@@ -345,7 +345,7 @@ export function useManualTools({
   }, [photoEpoch, setErrorMsg]);
 
   const handleLiquifyDabs = useCallback(
-    (dabs: Array<Record<string, unknown>>, interactive: boolean) => {
+    (dabs: LiquifyDabPayload[], interactive: boolean) => {
       const curParams = paramsRef.current;
       if (!curParams) return;
       if (dabs.length > 0) {
@@ -364,23 +364,18 @@ export function useManualTools({
             const settle =
               liquifyDabQueueRef.current.length === 0 && liquifySettledWantedRef.current;
             if (settle) liquifySettledWantedRef.current = false;
-            let hasFreeze = liquifyStatus.hasFreeze;
             if (batch.length > 0) {
-              const raw = await window.pixelmaster.liquifyCommand(
-                JSON.stringify({ action: 'dabs', dabs: batch }),
-              );
+              const st = await nativeClient.liquify({ action: 'dabs', dabs: batch });
               if (epoch !== photoEpoch.current) return;
-              const st = JSON.parse(raw);
-              hasFreeze = Boolean(st.hasFreeze);
               setLiquifyStatus({
-                active: Boolean(st.active),
-                hasFreeze,
-                canUndo: Boolean(st.canUndo),
-                canRedo: Boolean(st.canRedo),
+                active: st.active,
+                hasFreeze: st.hasFreeze,
+                canUndo: st.canUndo,
+                canRedo: st.canRedo,
               });
             }
             if (batch.some((d) => d.mode === 'freeze' || d.mode === 'thaw') || settle) {
-              const ov = await window.pixelmaster.liquifyFreezeOverlay();
+              const ov = await nativeClient.liquifyFreezeOverlay();
               if (epoch === photoEpoch.current) setOverlayFrame(ov);
             }
             clearRegionTiles();
@@ -395,8 +390,7 @@ export function useManualTools({
               if (epoch !== photoEpoch.current) return;
               if (activePhoto) {
                 setHistoryByPhoto((prev) => {
-                  const cur =
-                    prev[activePhoto.path] ?? createInitialHistory(pNow, cNow);
+                  const cur = prev[activePhoto.path] ?? createInitialHistory(pNow, cNow);
                   return {
                     ...prev,
                     [activePhoto.path]: pushHistoryStep(
@@ -411,9 +405,8 @@ export function useManualTools({
               setLiveGpuPreview(null);
               void scheduleRender(pNow, cNow, compareModeRef.current, localCurvesRef.current, true);
             } else {
-              // Fast path: 120 FPS WebGL2 GPU warp using compact RG32F grid (~128 KB) + cached pre-liquify base!
               if (!liquifyBaseFrameRef.current) {
-                const base = await window.pixelmaster.liquifyBaseFrame();
+                const base = await nativeClient.liquifyBaseFrame();
                 if (epoch !== photoEpoch.current) return;
                 liquifyBaseFrameRef.current = base;
               }
@@ -454,7 +447,6 @@ export function useManualTools({
       compareModeRef,
       localCurvesRef,
       photoEpoch,
-      liquifyStatus.hasFreeze,
       setOverlayFrame,
       setLiveGpuPreview,
       setHistoryByPhoto,
@@ -473,7 +465,7 @@ export function useManualTools({
       const curParams = paramsRef.current;
       if (!curParams) return;
       const epoch = photoEpoch.current;
-      const payload =
+      const cmd: LiquifyCommand =
         action === 'cancel'
           ? { action: 'cancelSession' }
           : action === 'commit'
@@ -483,23 +475,14 @@ export function useManualTools({
               : { action };
       void (async () => {
         try {
-          const raw = await window.pixelmaster.liquifyCommand(JSON.stringify(payload));
+          const st = await nativeClient.liquify(cmd);
           if (epoch !== photoEpoch.current) return;
-          const st = JSON.parse(raw) as {
-            active?: boolean;
-            hasFreeze?: boolean;
-            canUndo?: boolean;
-            canRedo?: boolean;
-            warning?: string;
-          };
-          if (st.warning) {
-            setErrorMsg(st.warning);
-          }
+          if (st.warning) setErrorMsg(st.warning);
           setLiquifyStatus({
-            active: Boolean(st.active),
-            hasFreeze: Boolean(st.hasFreeze),
-            canUndo: Boolean(st.canUndo),
-            canRedo: Boolean(st.canRedo),
+            active: st.active,
+            hasFreeze: st.hasFreeze,
+            canUndo: st.canUndo,
+            canRedo: st.canRedo,
           });
           setLiveGpuPreview(null);
           if (action === 'cancel' || action === 'commit') {
@@ -507,7 +490,7 @@ export function useManualTools({
             setLiquifyMeshGrid(null);
             setOverlayFrame(null);
           } else {
-            const ov = await window.pixelmaster.liquifyFreezeOverlay();
+            const ov = await nativeClient.liquifyFreezeOverlay();
             if (epoch === photoEpoch.current) setOverlayFrame(ov);
             await fetchLiquifyWarpGrid(epoch, 128);
           }
@@ -542,30 +525,19 @@ export function useManualTools({
   );
 
   const handleRepairStroke = useCallback(
-    (stroke: {
-      mode: 'spot' | 'patch' | 'stamp';
-      blendMode: 'normal' | 'multiply' | 'screen' | 'darken' | 'lighten';
-      points: Array<[number, number]>;
-      radius: number;
-      feather: number;
-      opacity: number;
-      sourceOffset?: [number, number];
-    }) => {
+    (stroke: RepairStrokePayload) => {
       const curParams = paramsRef.current;
       if (!curParams) return;
       const epoch = photoEpoch.current;
       void (async () => {
         try {
-          const raw = await window.pixelmaster.repairCommand(
-            JSON.stringify({ action: 'addStroke', stroke }),
-          );
+          const st = await nativeClient.repair({ action: 'addStroke', stroke });
           if (epoch !== photoEpoch.current) return;
-          const st = JSON.parse(raw);
           setRepairStatus({
-            active: Boolean(st.active),
-            count: Number(st.count ?? 0),
-            canUndo: Boolean(st.canUndo),
-            canRedo: Boolean(st.canRedo),
+            active: st.active,
+            count: st.count,
+            canUndo: st.canUndo,
+            canRedo: st.canRedo,
           });
           if (activePhoto) {
             const label =
@@ -623,14 +595,13 @@ export function useManualTools({
       const epoch = photoEpoch.current;
       void (async () => {
         try {
-          const raw = await window.pixelmaster.repairCommand(JSON.stringify({ action }));
+          const st = await nativeClient.repair({ action });
           if (epoch !== photoEpoch.current) return;
-          const st = JSON.parse(raw);
           setRepairStatus({
-            active: Boolean(st.active),
-            count: Number(st.count ?? 0),
-            canUndo: Boolean(st.canUndo),
-            canRedo: Boolean(st.canRedo),
+            active: st.active,
+            count: st.count,
+            canUndo: st.canUndo,
+            canRedo: st.canRedo,
           });
           clearRegionTiles();
           void persistManualRepair(epoch);

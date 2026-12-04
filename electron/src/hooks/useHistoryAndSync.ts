@@ -32,6 +32,7 @@ import {
   type SyncScope,
 } from '../utils/syncSettings';
 import type { LiquifyStatus, RepairStatus } from './useManualTools';
+import { nativeClient } from '../services/nativeClient';
 
 export interface UseHistoryAndSyncOptions {
   defaultParams: AdjustParams | null;
@@ -148,37 +149,28 @@ export function useHistoryAndSync({
       try {
         if (repairDelta !== 0) {
           const action = repairDelta > 0 ? 'redo' : 'undo';
-          let lastSt: Record<string, unknown> | null = null;
+          let lastSt: RepairStatus | null = null;
           for (let i = 0; i < Math.abs(repairDelta); i++) {
-            const raw = await window.pixelmaster.repairCommand(JSON.stringify({ action }));
+            const st = await nativeClient.repair({ action });
             if (epoch !== photoEpoch.current) return;
-            lastSt = JSON.parse(raw) as Record<string, unknown>;
+            lastSt = { active: st.active, count: st.count, canUndo: st.canUndo, canRedo: st.canRedo };
           }
-          if (lastSt) {
-            setRepairStatus({
-              active: Boolean(lastSt.active),
-              count: Number(lastSt.count ?? 0),
-              canUndo: Boolean(lastSt.canUndo),
-              canRedo: Boolean(lastSt.canRedo),
-            });
-          }
+          if (lastSt) setRepairStatus(lastSt);
         }
         if (liquifyDelta !== 0) {
           const action = liquifyDelta > 0 ? 'redo' : 'undo';
-          let lastSt: Record<string, unknown> | null = null;
+          let lastSt: LiquifyStatus | null = null;
           for (let i = 0; i < Math.abs(liquifyDelta); i++) {
-            const raw = await window.pixelmaster.liquifyCommand(JSON.stringify({ action }));
+            const st = await nativeClient.liquify({ action });
             if (epoch !== photoEpoch.current) return;
-            lastSt = JSON.parse(raw) as Record<string, unknown>;
+            lastSt = {
+              active: st.active,
+              hasFreeze: st.hasFreeze,
+              canUndo: st.canUndo,
+              canRedo: st.canRedo,
+            };
           }
-          if (lastSt) {
-            setLiquifyStatus({
-              active: Boolean(lastSt.active),
-              hasFreeze: Boolean(lastSt.hasFreeze),
-              canUndo: Boolean(lastSt.canUndo),
-              canRedo: Boolean(lastSt.canRedo),
-            });
-          }
+          if (lastSt) setLiquifyStatus(lastSt);
         }
         clearRegionTiles();
         void scheduleRender(snapParams, snapCurves, compareMode, localCurvesRef.current, true);
