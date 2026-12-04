@@ -9,7 +9,11 @@ const COMPOSITION_GRAPH: &str =
 const TONE_GENERATOR: &str = include_str!("../../pm-halide-worker/halide/generator/tone_color.cpp");
 const SOURCE_CACHE: &str = include_str!("../../pm-halide-worker/halide/generator/source_cache.cpp");
 const SOURCE_BRIDGE: &str = include_str!("../../pm-halide-worker/halide/runtime/source_bridge.cpp");
-const SERVICE: &str = include_str!("../../pm-halide-worker/src/service.rs");
+const SERVICE: &str = concat!(
+    include_str!("../../pm-halide-worker/src/service/mod.rs"),
+    include_str!("../../pm-halide-worker/src/service/dispatch.rs"),
+    include_str!("../../pm-halide-worker/src/service/ai.rs"),
+);
 const RESOURCE_BUDGET: &str = include_str!("../../pm-halide-worker/halide/resource-budget.toml");
 
 #[test]

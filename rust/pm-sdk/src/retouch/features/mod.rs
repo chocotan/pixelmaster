@@ -1,0 +1,383 @@
+use super::*;
+use anyhow::Context as _;
+use pm_ai::{analyzer::PhotoAnalysis, retouch_endpoint::SourceMask};
+use pm_engine::crop::{CropFrame, SourceSize};
+
+mod delta;
+mod refine;
+mod rois;
+#[cfg(test)]
+mod tests;
+
+pub(super) use delta::{sparse_deltas, sparse_deltas_from_cached, CachedFeatureDelta512};
+use refine::*;
+
+pub(crate) fn features_enabled(p: &AdjustParams) -> bool {
+    degrees(p)[3..].iter().any(|&d| d != 0.0)
+}
+pub(crate) fn features_enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
+    degrees_with_dir(p, dir)[3..].iter().any(|&d| d != 0.0)
+}
+pub(super) fn shape_warp_active(p: &AdjustParams) -> bool {
+    crate::masks::liquify_params_from_adjust(p).any_active()
+        || p.long_legs != 0.0
+        || p.body_height != 0.0
+}
+pub(crate) fn validate_feature_geometry(_p: &AdjustParams) -> Result<()> {
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum MaskMode {
+    Standard,
+    StrictMole,
+    IncludeLips,
+    TeethDilated,
+    HairDilated(usize),
+    HairHalo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RoiMaskKey {
+    rect: [u32; 4],
+    edge: usize,
+    slot: usize,
+    semantic: usize,
+    iris: bool,
+    mode: MaskMode,
+}
+
+pub(super) struct CachedRoiMask {
+    mask_512: SourceMask,
+    preserved_512: Option<SourceMask>,
+    any_nonzero: bool,
+    /// Per-pixel allow gate (`1` = allowed, `0` = strictly protected) at exact ROI dimensions `(r-l)x(b-t)`.
+    gate_roi: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Roi {
+    rect: [u32; 4],
+    slot: usize,
+    semantic: usize,
+    iris: bool,
+    mode: MaskMode,
+}
+pub(super) struct Context {
+    analysis: Arc<PhotoAnalysis>,
+    crop: CropFrame,
+    canvas: (u32, u32),
+    pub(super) origin: [u32; 2],
+    makeup_protect: bool,
+    makeup_proxy: Vec<f32>,
+    heads: Vec<Roi>,
+    quzhi_heads: Vec<Roi>,
+    lip_heads: Vec<Roi>,
+    teeth_heads: Vec<Roi>,
+    full_heads: Vec<Roi>,
+    sxb_heads: Vec<Roi>,
+    bodies: Vec<Roi>,
+    body_blemish_rois: Vec<Roi>,
+    upper_bodies: Vec<Roi>,
+    hands: Vec<Roi>,
+    eyes: Vec<Roi>,
+    hairs: Vec<Roi>,
+    hair_parts: Vec<Roi>,
+    hair_strands: Vec<Roi>,
+    hair_halos: Vec<Roi>,
+    clothes: Vec<Roi>,
+}
+impl Context {
+    pub(super) fn new(
+        analysis: Arc<PhotoAnalysis>,
+        p: &AdjustParams,
+        canvas: (u32, u32),
+    ) -> Result<Self> {
+        validate_feature_geometry(p)?;
+        let expected = analysis.proxy_width as usize * analysis.proxy_height as usize * 68;
+        anyhow::ensure!(
+            expected > 0
+                && analysis
+                    .local_tone_bank
+                    .as_ref()
+                    .is_some_and(|b| b.len() == expected),
+            "当前局部精修模型需要有效的人像语义蒙版，请重新执行AI分析"
+        );
+        let crop = p
+            .crop
+            .frame(SourceSize {
+                width: analysis.source_width,
+                height: analysis.source_height,
+            })
+            .map_err(|e| anyhow!(e))?;
+        let makeup_protect = p.makeup_protect > 0.5;
+        let makeup_proxy = if makeup_protect {
+            build_makeup_protect_proxy(&analysis, p.active_face)
+        } else {
+            Vec::new()
+        };
+        let mut context = Self {
+            analysis,
+            crop,
+            canvas,
+            origin: [0, 0],
+            makeup_protect,
+            makeup_proxy,
+            heads: vec![],
+            quzhi_heads: vec![],
+            lip_heads: vec![],
+            teeth_heads: vec![],
+            full_heads: vec![],
+            sxb_heads: vec![],
+            bodies: vec![],
+            body_blemish_rois: vec![],
+            upper_bodies: vec![],
+            hands: vec![],
+            eyes: vec![],
+            hairs: vec![],
+            hair_parts: vec![],
+            hair_strands: vec![],
+            hair_halos: vec![],
+            clothes: vec![],
+        };
+        let warp_active = shape_warp_active(p);
+        let head_exp = if warp_active { 1.55 } else { 1.4 };
+        let full_head_exp = if warp_active { 1.95 } else { 1.8 };
+        let hair_exp = if warp_active { 1.45 } else { 1.35 };
+        let body_exp = if warp_active { 1.2 } else { 1.1 };
+        // Single-pass scan over the semantic bank for all 4 slots and 4 needed classes (1,3,4,5),
+        // replacing up to 28 redundant full-bank scans (~2.5 GB -> ~100 MB memory traffic).
+        let raw_bounds = context.scan_semantic_bounds();
+        let project_raw = |ctx: &Context, slot: usize, cls_idx: usize, exp: f64| -> Option<[u32; 4]> {
+            let [l, t, r, b] = raw_bounds[slot][cls_idx];
+            if r <= l || b <= t {
+                return None;
+            }
+            let a = &ctx.analysis;
+            let (w, h) = (a.proxy_width as f64, a.proxy_height as f64);
+            ctx.project(
+                [
+                    l as f64 * a.source_width as f64 / w,
+                    t as f64 * a.source_height as f64 / h,
+                    r as f64 * a.source_width as f64 / w,
+                    b as f64 * a.source_height as f64 / h,
+                ],
+                exp,
+            )
+        };
+        for slot in 0..4 {
+            let face_id = context.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+            if p.active_face >= 0.0 && face_id != p.active_face as i32 {
+                continue;
+            }
+            if let Some(rect) = project_raw(&context, slot, 1, head_exp) {
+                context.heads.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 3,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+                context.quzhi_heads.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 3,
+                    iris: false,
+                    mode: MaskMode::StrictMole,
+                });
+                context.lip_heads.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 3,
+                    iris: false,
+                    mode: MaskMode::IncludeLips,
+                });
+                context.teeth_heads.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 9,
+                    iris: false,
+                    mode: MaskMode::TeethDilated,
+                });
+            }
+            if let Some(rect) = project_raw(&context, slot, 1, full_head_exp) {
+                context.full_heads.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 2,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+            }
+            // Dedicated tighter submental ROI for double-chin (`sxb`, stage 22) matching FFHQ crop scale
+            // (~1.42x centered slightly below FaceSkin so jawline + under-chin fill the 512x512 network).
+            {
+                let [l, t, r, b] = raw_bounds[slot][1];
+                if r > l && b > t {
+                    let a = &context.analysis;
+                    let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
+                    let sl = l as f64 * a.source_width as f64 / pw;
+                    let st = t as f64 * a.source_height as f64 / ph;
+                    let sr = r as f64 * a.source_width as f64 / pw;
+                    let sb = b as f64 * a.source_height as f64 / ph;
+                    let shift_y = (sb - st) * 0.12;
+                    let sxb_exp = if warp_active { 1.52 } else { 1.42 };
+                    if let Some(rect) = context.project([sl, st + shift_y, sr, sb + shift_y], sxb_exp)
+                    {
+                        context.sxb_heads.push(Roi {
+                            rect,
+                            slot,
+                            semantic: 2,
+                            iris: false,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                }
+            }
+            if let Some(rect) = project_raw(&context, slot, 3, hair_exp) {
+                context.hairs.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 5,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+                context.hair_parts.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 5,
+                    iris: false,
+                    mode: MaskMode::HairDilated(4),
+                });
+                context.hair_strands.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 5,
+                    iris: false,
+                    mode: MaskMode::HairDilated(7),
+                });
+                context.hair_halos.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 5,
+                    iris: false,
+                    mode: MaskMode::HairHalo,
+                });
+            }
+            if let Some(rect) = project_raw(&context, slot, 0, body_exp) {
+                context.clothes.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 1,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+            }
+            let body_rect = project_raw(&context, slot, 2, body_exp);
+            if let Some(rect) = body_rect {
+                context.bodies.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 4,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+            }
+            let body_blemish_rects = context.body_blemish_rois_for_slot(slot);
+            if !body_blemish_rects.is_empty() {
+                for rect in body_blemish_rects {
+                    context.body_blemish_rois.push(Roi {
+                        rect,
+                        slot,
+                        semantic: 4,
+                        iris: false,
+                        mode: MaskMode::Standard,
+                    });
+                }
+            } else if let Some(rect) = body_rect {
+                context.body_blemish_rois.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 4,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+            }
+            let armpit_rects = context.armpit_rois_for_slot(slot, face_id);
+            if !armpit_rects.is_empty() {
+                for rect in armpit_rects {
+                    context.upper_bodies.push(Roi {
+                        rect,
+                        slot,
+                        semantic: 2,
+                        iris: false,
+                        mode: MaskMode::Standard,
+                    });
+                }
+            } else if let Some(rect) = body_rect {
+                // Fallback when no pose shoulders are detected (e.g. tight close-up without head/pose).
+                let bh = rect[3].saturating_sub(rect[1]);
+                let upper_bottom =
+                    (rect[1] + ((bh as f64 * 0.55).ceil() as u32).max(64)).min(rect[3]);
+                context.upper_bodies.push(Roi {
+                    rect: [rect[0], rect[1], rect[2], upper_bottom],
+                    slot,
+                    semantic: 2,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+            }
+            let hand_rects = context.hand_rois_for_slot(slot, face_id);
+            if !hand_rects.is_empty() {
+                for rect in hand_rects {
+                    context.hands.push(Roi {
+                        rect,
+                        slot,
+                        semantic: 4,
+                        iris: false,
+                        mode: MaskMode::Standard,
+                    });
+                }
+            } else if let Some(rect) = body_rect {
+                context.hands.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 4,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+            }
+            if let Some(regions) = usize::try_from(face_id)
+                .ok()
+                .and_then(|id| context.analysis.context.faces.get(id))
+                .and_then(|f| f.regions)
+            {
+                for [cx, cy, radius] in [regions.eye_l, regions.eye_r] {
+                    if radius <= 0.0 {
+                        continue;
+                    }
+                    // The current 106-landmark eye regions replace training's 68-point eye crop.
+                    let r = radius as f64 * 2.0;
+                    if let Some(rect) = context.project(
+                        [
+                            cx as f64 + 0.5 - r,
+                            cy as f64 + 0.5 - r,
+                            cx as f64 + 0.5 + r,
+                            cy as f64 + 0.5 + r,
+                        ],
+                        1.0,
+                    ) {
+                        context.eyes.push(Roi {
+                            rect,
+                            slot,
+                            semantic: 15,
+                            iris: true,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(context)
+    }
+}
