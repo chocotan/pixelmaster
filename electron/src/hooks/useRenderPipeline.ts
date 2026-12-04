@@ -17,6 +17,7 @@ import {
   shouldUseLiveGpuColorShader,
 } from '../state/liveGpuPreview';
 import {
+  computeAdaptiveDraftEdge,
   computePhotoExtent,
   computeRegionViewport,
   hasAiRetouchParams,
@@ -227,16 +228,13 @@ export function useRenderPipeline({
   }, []);
 
   const getDraftMaxEdge = useCallback((nextParams?: AdjustParams | null) => {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const vpEdge = Math.max(viewportSizeRef.current.width, viewportSizeRef.current.height) * dpr;
-    const clampedEdge = Math.min(1536, Math.max(1024, Math.ceil(vpEdge / 64) * 64));
-    if (nextParams && hasAiRetouchParams(nextParams)) {
-      return Math.min(1280, clampedEdge);
-    }
-    if (lastDraftMsRef.current > 45) {
-      return Math.min(1024, clampedEdge);
-    }
-    return clampedEdge;
+    return computeAdaptiveDraftEdge(
+      viewportSizeRef.current.width,
+      viewportSizeRef.current.height,
+      window.devicePixelRatio || 1,
+      Boolean(nextParams && hasAiRetouchParams(nextParams)),
+      lastDraftMsRef.current,
+    );
   }, []);
 
   const prepareBeforeFrame = useCallback(
@@ -577,6 +575,7 @@ export function useRenderPipeline({
               return;
             }
             const edge = getDraftMaxEdge(nextParams);
+            const tDraftStart = performance.now();
             const draft = await window.pixelmaster.renderPreview({
               paramsJson: pJson,
               curvesJson: cJson,
@@ -587,7 +586,11 @@ export function useRenderPipeline({
               interactive: true,
             });
             if (epoch !== photoEpoch.current) return;
-            lastDraftMsRef.current = draft.gpuMs;
+            const wallMs = performance.now() - tDraftStart;
+            lastDraftMsRef.current =
+              lastDraftMsRef.current > 0
+                ? lastDraftMsRef.current * 0.6 + wallMs * 0.4
+                : wallMs;
             settledFrameParamsRef.current = nextParams;
             settledFrameCurvesRef.current = nextCurves;
             settledFrameLocalCurvesRef.current = nextLocalCurves;

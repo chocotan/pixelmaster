@@ -346,3 +346,25 @@ export function computeRegionViewport(
     visY1,
   };
 }
+
+export function computeAdaptiveDraftEdge(
+  viewportWidth: number,
+  viewportHeight: number,
+  dpr: number,
+  hasAiRetouch: boolean,
+  emaDraftWallMs: number,
+): number {
+  const safeDpr = Math.min(Math.max(dpr || 1, 1), 2);
+  const vpEdge = Math.max(viewportWidth, viewportHeight) * safeDpr;
+  const clampedEdge = Math.min(1536, Math.max(1024, Math.ceil(vpEdge / 64) * 64));
+  if (emaDraftWallMs > 75) {
+    return 768;
+  }
+  if (emaDraftWallMs > 35) {
+    return Math.min(1024, clampedEdge);
+  }
+  if (hasAiRetouch) {
+    return Math.min(1280, clampedEdge);
+  }
+  return clampedEdge;
+}

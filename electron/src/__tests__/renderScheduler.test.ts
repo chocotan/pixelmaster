@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRenderScheduler } from '../state/renderScheduler';
+import { computeAdaptiveDraftEdge } from '../state/renderHelpers';
 
 function deferred() {
   let resolve!: () => void;
@@ -218,5 +219,15 @@ describe('render scheduler', () => {
 
     first.resolve();
     await flush();
+  });
+
+  it('adapts interactive draft maxEdge cleanly to end-to-end wall-clock latency', () => {
+    // Fast GPU (< 35ms): full clamped viewport edge up to 1536px (1280px with AI retouch)
+    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 18)).toBe(1536);
+    expect(computeAdaptiveDraftEdge(1200, 800, 2, true, 18)).toBe(1280);
+    // Medium latency (35-75ms): cap to 1024px
+    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 52)).toBe(1024);
+    // Slow / CPU fallback (> 75ms): drop to 768px to cut compute & IPC readback ~4x
+    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 110)).toBe(768);
   });
 });
