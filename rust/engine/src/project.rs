@@ -536,7 +536,7 @@ pub fn rename_project(path: &Path, new_name: &str) -> Result<PathBuf> {
     {
         bail!("only .pmp files inside ~/PixelMaster may be renamed");
     }
-    let mut safe = new_name
+    let safe = new_name
         .trim()
         .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
     if safe.is_empty() {

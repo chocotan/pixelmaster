@@ -1,12 +1,13 @@
 const { app, BrowserWindow } = require('electron');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 process.env.PM_ELECTRON_LIBRARY_ONLY = '1';
 const { registerIpc } = require('../dist-electron/main.js');
 
 const repoRoot = path.resolve(__dirname, '../..');
 const rawPath = path.join(repoRoot, 'example-arw/DSC08947.ARW');
-const outJpg = '/tmp/pm-electron-smoke-export.jpg';
+const outJpg = path.join(os.tmpdir(), 'pm-electron-smoke-export.jpg');
 
 app.commandLine.appendSwitch('no-sandbox');
 app.commandLine.appendSwitch('disable-gpu-sandbox');

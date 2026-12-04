@@ -41,6 +41,25 @@ impl AiRemoveRuntime {
         self.sam2_emb = None;
         self.last_object_mask = None;
         self.last_passersby.clear();
+        // Release heavy transient GPU models on photo switch while keeping SAM2 ready if needed.
+        self.depth = None;
+        self.pose = None;
+    }
+
+    /// Drop heavy GPU sessions (LaMa/Depth/Pose) when VRAM is needed by other pipelines.
+    pub fn unload_heavy_models(&mut self) {
+        self.lama = None;
+        self.depth = None;
+        self.pose = None;
+    }
+
+    /// Release all cached state and all ONNX Runtime sessions (used on `Session::close`).
+    pub fn reset_all(&mut self) {
+        self.reset_photo();
+        self.sam2 = None;
+        self.lama = None;
+        self.depth = None;
+        self.pose = None;
     }
 
     pub fn clear_selection(&mut self) {
@@ -254,6 +273,9 @@ impl AiRemoveRuntime {
         let depth_map = self
             .ensure_depth(models_dir)
             .and_then(|d| d.estimate(rgb).ok());
+        // Release one-shot Depth & Pose sessions immediately to keep VRAM free for SAM 2 & LaMa.
+        self.depth = None;
+        self.pose = None;
         let scored = classify_passersby(rgb, &detections, depth_map.as_ref());
 
         self.last_passersby.clear();

@@ -87,18 +87,71 @@ pub(crate) fn ensure_ort_dylib() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
-fn build_session(model_path: &str, accelerated: bool) -> Result<Session> {
-    let builder = Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    let builder = if accelerated {
-        #[cfg(target_os = "macos")]
-        let ep = ort::ep::CoreML::default().build();
-        #[cfg(not(target_os = "macos"))]
-        let ep = ort::ep::CUDA::default()
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceleratedProvider {
+    Cuda,
+    CoreMl,
+    DirectMl,
+}
+
+impl AcceleratedProvider {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cuda => "CUDA",
+            Self::CoreMl => "CoreML",
+            Self::DirectMl => "DirectML",
+        }
+    }
+}
+
+/// Platform-ordered list of GPU execution providers to attempt before CPU fallback.
+/// - macOS: CoreML
+/// - Windows: CUDA (NVIDIA) -> DirectML (AMD/Intel/NVIDIA universal)
+/// - Linux: CUDA
+pub(crate) fn accelerated_providers(
+    strict_fp32: bool,
+) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
+    let mut eps = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        let _ = strict_fp32;
+        eps.push((
+            AcceleratedProvider::CoreMl,
+            ort::ep::CoreML::default().build().error_on_failure(),
+        ));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cuda = ort::ep::CUDA::default()
             .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
-            .with_conv_max_workspace(false)
-            .build();
+            .with_conv_max_workspace(false);
+        if strict_fp32 {
+            cuda = cuda
+                .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
+                .with_tf32(false);
+        }
+        eps.push((AcceleratedProvider::Cuda, cuda.build().error_on_failure()));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        eps.push((
+            AcceleratedProvider::DirectMl,
+            ort::ep::DirectML::default().build().error_on_failure(),
+        ));
+    }
+    eps
+}
+
+fn build_session_with_provider(
+    model_path: &str,
+    ep: Option<ort::execution_providers::ExecutionProviderDispatch>,
+) -> Result<Session> {
+    let builder = Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let builder = if let Some(provider) = ep {
         builder
-            .with_execution_providers([ep])
+            .with_no_environment_execution_providers()
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .with_execution_providers([provider])
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
     } else {
         builder
@@ -112,7 +165,7 @@ fn build_session(model_path: &str, accelerated: bool) -> Result<Session> {
         .map_err(|e| anyhow::anyhow!("load model {model_path}: {e:?}"))
 }
 
-/// Load only a project-registered model, preferring CUDA unless PM_AI_CPU=1.
+/// Load only a project-registered model, preferring platform GPU acceleration unless PM_AI_CPU=1.
 pub fn pm_session(model_path: &str) -> Result<Session> {
     let filename = std::path::Path::new(model_path)
         .file_name()
@@ -121,12 +174,18 @@ pub fn pm_session(model_path: &str) -> Result<Session> {
     crate::model_manifest::verify_model_path(filename, model_path)?;
     ensure_ort_dylib()?;
     if std::env::var_os("PM_AI_CPU").is_none() {
-        match build_session(model_path, true) {
-            Ok(session) => return Ok(session),
-            Err(error) => {
-                eprintln!("[pm-ai] CUDA session failed, falling back to CPU: {error:#}");
+        for (kind, ep) in accelerated_providers(false) {
+            match build_session_with_provider(model_path, Some(ep)) {
+                Ok(session) => return Ok(session),
+                Err(error) => {
+                    eprintln!(
+                        "[pm-ai] {} session failed for {filename}, trying next provider: {error:#}",
+                        kind.label()
+                    );
+                }
             }
         }
     }
-    build_session(model_path, false).with_context(|| format!("load model {model_path}"))
+    build_session_with_provider(model_path, None)
+        .with_context(|| format!("load model {model_path}"))
 }

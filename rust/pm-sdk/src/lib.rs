@@ -1113,6 +1113,7 @@ impl Session {
             }
             Cmd::SegmentObject { points, r#box } => {
                 self.configure_ai_runtime()?;
+                self.retouch.trim_resident_sessions(2);
                 let models_dir = self.config.models()?.to_path_buf();
                 let photo_path = self.current_path.clone().context("no photo loaded")?;
                 let repair_rev = self.repair.revision();
@@ -1129,6 +1130,7 @@ impl Session {
             }
             Cmd::EraseObject { dilate_px } => {
                 self.configure_ai_runtime()?;
+                self.retouch.trim_resident_sessions(2);
                 let models_dir = self.config.models()?.to_path_buf();
                 let rgb = self.current_rgb_for_ai_remove()?;
                 let patches = self.ai_remove.erase_object(&models_dir, &rgb, dilate_px)?;
@@ -1146,6 +1148,7 @@ impl Session {
             }
             Cmd::DetectPassersby => {
                 self.configure_ai_runtime()?;
+                self.retouch.trim_resident_sessions(1);
                 let models_dir = self.config.models()?.to_path_buf();
                 let photo_path = self.current_path.clone().context("no photo loaded")?;
                 let repair_rev = self.repair.revision();
@@ -1174,6 +1177,7 @@ impl Session {
                 dilate_px,
             } => {
                 self.configure_ai_runtime()?;
+                self.retouch.trim_resident_sessions(1);
                 let models_dir = self.config.models()?.to_path_buf();
                 let rgb = self.current_rgb_for_ai_remove()?;
                 let patches =
@@ -1258,6 +1262,10 @@ impl Session {
         self.current_decoded = None;
         self.current_path = None;
         self.retouch = retouch::RetouchRuntime::default();
+        self.ai_remove.reset_all();
+        self.liquify = liquify::LiquifyState::default();
+        self.repair = repair::RepairState::default();
+        self.base_preview_cache = None;
         self.source_stamp = None;
         self.raw_color_meta = None;
         self.analysis = None;

@@ -141,6 +141,7 @@ fn preview_extent(w: u32, h: u32) -> (u32, u32) {
 }
 
 const REGION_CACHE_LIMIT: usize = 16;
+const FEATURE_DELTA_CACHE_LIMIT: usize = 64;
 
 pub(crate) struct RetouchRuntime {
     models: [Option<RetouchEndpointModel>; COUNT],
@@ -148,6 +149,7 @@ pub(crate) struct RetouchRuntime {
     caches: [Option<Cache>; 4],
     region_caches: Vec<Cache>,
     feature_delta_cache: HashMap<FeatureDeltaKey, Vec<features::CachedFeatureDelta512>>,
+    feature_delta_order: std::collections::VecDeque<FeatureDeltaKey>,
 }
 impl Default for RetouchRuntime {
     fn default() -> Self {
@@ -157,6 +159,7 @@ impl Default for RetouchRuntime {
             caches: std::array::from_fn(|_| None),
             region_caches: Vec::new(),
             feature_delta_cache: HashMap::new(),
+            feature_delta_order: std::collections::VecDeque::new(),
         }
     }
 }
@@ -563,6 +566,33 @@ impl RetouchRuntime {
         self.caches = std::array::from_fn(|_| None);
         self.region_caches.clear();
         self.feature_delta_cache.clear();
+        self.feature_delta_order.clear();
+    }
+    pub(crate) fn insert_feature_delta(
+        &mut self,
+        key: FeatureDeltaKey,
+        deltas: Vec<features::CachedFeatureDelta512>,
+    ) {
+        if !self.feature_delta_cache.contains_key(&key) {
+            self.feature_delta_order.push_back(key.clone());
+        }
+        self.feature_delta_cache.insert(key, deltas);
+        while self.feature_delta_cache.len() > FEATURE_DELTA_CACHE_LIMIT {
+            if let Some(evict) = self.feature_delta_order.pop_front() {
+                self.feature_delta_cache.remove(&evict);
+            } else {
+                break;
+            }
+        }
+    }
+    /// Trim resident GPU retouch sessions down to `max_keep` to coordinate VRAM with heavy tools.
+    pub(crate) fn trim_resident_sessions(&mut self, max_keep: usize) {
+        while self.model_lru.len() > max_keep {
+            let evict = self.model_lru.remove(0);
+            if let Some(model) = self.models[evict].as_mut() {
+                model.unload_session();
+            }
+        }
     }
     fn touch_model(&mut self, index: usize) {
         if let Some(pos) = self.model_lru.iter().position(|&i| i == index) {
@@ -1106,9 +1136,10 @@ impl Session {
                                 if matches!(view, View::Preview | View::Comparison) {
                                     let old_dk = feature_delta_key(&old.geom_key, &strengths, i);
                                     if let Some(d) = self.retouch.feature_delta_cache.get(&old_dk).cloned() {
-                                        self.retouch
-                                            .feature_delta_cache
-                                            .insert(feature_delta_key(&geom_key, &strengths, i), d);
+                                        self.retouch.insert_feature_delta(
+                                            feature_delta_key(&geom_key, &strengths, i),
+                                            d,
+                                        );
                                     }
                                 }
                             }
@@ -1226,6 +1257,7 @@ impl Session {
                     .with_context(|| format!("load retouch model {}", PRESETS[i].key()))?,
                 );
             }
+            self.ai_remove.unload_heavy_models();
             self.retouch.touch_model(i);
             self.notify("render", PRESETS[i].key(), 0.2 + (i as f32 / COUNT as f32) * 0.7);
             let model = self.retouch.models[i].as_mut().unwrap();
@@ -1321,9 +1353,10 @@ impl Session {
             };
             self.cancel.check()?;
             if let Some(cached_512) = exported_feature_deltas {
-                self.retouch
-                    .feature_delta_cache
-                    .insert(feature_delta_key(&geom_key, &strengths, i), cached_512);
+                self.retouch.insert_feature_delta(
+                    feature_delta_key(&geom_key, &strengths, i),
+                    cached_512,
+                );
             }
             let cache = self.retouch.cache_mut(view).unwrap();
             cache.stages[i] = Some(Stage {

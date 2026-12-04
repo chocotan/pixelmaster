@@ -161,8 +161,12 @@ function configureRuntimeEnv() {
         path.resolve(r, 'build/backend-workers-v49'),
         path.resolve(r, 'build/halide-workers'),
       ];
+      const backends =
+        process.platform === 'darwin'
+          ? ['metal', 'opencl', 'cpu']
+          : ['cuda', 'opencl', 'cpu'];
       const runtime = candidates.find((dir) =>
-        ['cuda', 'opencl', 'cpu'].some((backend) =>
+        backends.some((backend) =>
           fs.existsSync(path.join(dir, `pm-halide-worker-${backend}${exe}`)) ||
           fs.existsSync(path.join(dir, 'workers', `pm-halide-worker-${backend}${exe}`)),
         ),

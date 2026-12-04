@@ -24,6 +24,7 @@ import type {
   WorkspaceMode,
 } from './types/editor';
 import { constrainCrop } from './state/cropMath';
+import { pathBasename, pathStem } from './utils/platform';
 import { defaultCurves } from './schema/controls';
 import {
   clearRecord,
@@ -2903,7 +2904,7 @@ export const App: React.FC = () => {
       const targets = opts.allPhotos ? photos : [activePhoto];
       for (let i = 0; i < targets.length; i += 1) {
         const item = targets[i];
-        const stem = (item.path.split('/').pop() ?? 'photo').replace(/\.[^.]+$/, '');
+        const stem = pathStem(item.path, 'photo');
         const outPath = `${opts.dir.replace(/\/+$/, '')}/${stem}_pm.${opts.format}`;
         const taskId = `${Date.now()}-${i}`;
         setTasks((prev) => [
@@ -3717,7 +3718,7 @@ export const App: React.FC = () => {
     <div className="h-screen w-screen flex flex-col bg-[#111113] text-[#ECECEF] overflow-hidden">
       <TopBar
         backend={backend}
-        projectTitle={activePhoto ? activePhoto.path.split('/').pop() ?? '' : '未打开照片'}
+        projectTitle={activePhoto ? pathBasename(activePhoto.path) : '未打开照片'}
         projects={projects}
         activeProjectPath={activeProjectPath}
         workspaceMode={workspaceMode}
@@ -4215,7 +4216,7 @@ export const App: React.FC = () => {
 
       <SyncSettingsModal
         open={syncOpen}
-        sourceName={activePhoto ? activePhoto.path.split('/').pop() ?? '' : ''}
+        sourceName={activePhoto ? pathBasename(activePhoto.path) : ''}
         totalPhotos={photos.length}
         activeIndex={activeIndex}
         selectedOtherCount={

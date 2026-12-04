@@ -45,6 +45,7 @@ pub(crate) fn typed_params(document: &Value) -> anyhow::Result<AdjustParams> {
     Ok(params)
 }
 
+#[allow(dead_code)]
 pub(crate) fn normalized_params_json(json: &[u8]) -> anyhow::Result<Value> {
     anyhow::ensure!(json.len() <= 16 * 1024 * 1024, "parameter JSON exceeds 16 MiB");
     let mut document: Value = serde_json::from_slice(json)?;

@@ -15,6 +15,7 @@ import type {
   ProjectSummary,
   WorkspaceMode,
 } from '../types/editor';
+import { MOD_KEY_LABEL } from '../utils/platform';
 
 interface TopBarProps {
   backend: BackendInfo | null;
@@ -147,7 +148,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
             type="button"
             disabled={!canUndo}
             onClick={onUndo}
-            title="撤销 (Ctrl+Z)"
+            title={`撤销 (${MOD_KEY_LABEL}+Z)`}
             className="h-7 px-2 rounded-l hover:bg-[#25252B] disabled:opacity-35 text-[#D8D8E0] flex items-center transition"
           >
             <Undo2 className="w-3.5 h-3.5" />
@@ -179,7 +180,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
                   <Undo2 className="w-3.5 h-3.5" />
                   撤销
                 </span>
-                <span className="text-[10px] text-[#7E7E8A]">Ctrl+Z</span>
+                <span className="text-[10px] text-[#7E7E8A]">{MOD_KEY_LABEL}+Z</span>
               </button>
               <button
                 type="button"
@@ -194,7 +195,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
                   <Redo2 className="w-3.5 h-3.5" />
                   重做
                 </span>
-                <span className="text-[10px] text-[#7E7E8A]">Ctrl+Y</span>
+                <span className="text-[10px] text-[#7E7E8A]">{MOD_KEY_LABEL}+Y</span>
               </button>
               <div className="my-1 border-t border-[#2E2E36]" />
               <button
@@ -279,7 +280,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           type="button"
           disabled={!canSync}
           onClick={onOpenSync}
-          title={autoSync ? '同步配置（自动同步已启用）(Ctrl+Shift+S)' : '同步当前照片配置到其他照片 (Ctrl+Shift+S)'}
+          title={
+            autoSync
+              ? `同步配置（自动同步已启用）(${MOD_KEY_LABEL}+Shift+S)`
+              : `同步当前照片配置到其他照片 (${MOD_KEY_LABEL}+Shift+S)`
+          }
           className={`h-7 px-2.5 rounded-md border text-xs flex items-center gap-1.5 transition disabled:opacity-40 ${
             autoSync
               ? 'bg-[#1D2B22] hover:bg-[#233629] border-[#356445] text-[#8CE6AA]'

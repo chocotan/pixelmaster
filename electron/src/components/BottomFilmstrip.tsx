@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { LoadedPhotoInfo, PhotoMetaState, PhotoPickFlag, PhotoRecord } from '../types/editor';
+import { MOD_KEY_LABEL, pathBasename } from '../utils/platform';
 
 interface BottomFilmstripProps {
   photos: PhotoRecord[];
@@ -69,7 +70,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
     const items = photos.map((p, idx) => ({
       idx,
       photo: p,
-      name: p.path.split('/').pop() ?? p.path,
+      name: pathBasename(p.path),
       meta: photoMetaMap[p.path] ?? { rating: 0, flag: 'pending' as PhotoPickFlag },
     }));
     const filtered = items.filter((item) => {
@@ -85,7 +86,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
     return filtered;
   }, [photos, photoMetaMap, filterMode, sortMode]);
 
-  const activeName = activePhoto ? activePhoto.path.split('/').pop() ?? activePhoto.path : '';
+  const activeName = activePhoto ? pathBasename(activePhoto.path) : '';
 
   return (
     <footer className="bg-[#18181A] border-t border-[#252529] shrink-0 select-none flex flex-col relative z-20">
@@ -236,7 +237,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
             <button
               type="button"
               onClick={onOpenSync}
-              title="将当前照片的修图配置同步至其他照片 (Ctrl+Shift+S)"
+              title={`将当前照片的修图配置同步至其他照片 (${MOD_KEY_LABEL}+Shift+S)`}
               className={`h-5 px-2 rounded border flex items-center gap-1 text-[11px] transition ${
                 autoSync
                   ? 'bg-[#1D2B22] border-[#356445] text-[#8CE6AA]'

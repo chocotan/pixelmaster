@@ -1,6 +1,7 @@
 import React from 'react';
 import { FolderOpen, Image as ImageIcon, ImagePlus, Star, Trash2 } from 'lucide-react';
 import type { PhotoMetaState, PhotoRecord } from '../types/editor';
+import { pathBasename } from '../utils/platform';
 
 interface LibraryGridOverlayProps {
   photos: PhotoRecord[];
@@ -63,7 +64,7 @@ export const LibraryGridOverlay: React.FC<LibraryGridOverlayProps> = ({
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3.5">
             {photos.map((photo, idx) => {
-              const name = photo.path.split('/').pop() ?? photo.path;
+              const name = pathBasename(photo.path);
               const thumb = thumbnails[photo.path];
               const meta = photoMetaMap[photo.path] ?? { rating: 0, flag: 'pending' };
               const active = idx === activeIndex;

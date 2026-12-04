@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Camera, FolderOpen, Plus, Trash2, Upload } from 'lucide-react';
 import type { DcpProfileInfo, LoadedPhotoInfo } from '../types/editor';
+import { pathBasename } from '../utils/platform';
 import { ResetSlider } from './ResetSlider';
 
 export const BUILTIN_PROFILES = [
@@ -182,7 +183,7 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
           {dcpProfilePath && !activeDcp && (
             <optgroup label="当前已选 .dcp">
               <option value={`dcp:${dcpProfilePath}`}>
-                {dcpProfilePath.split('/').pop() ?? dcpProfilePath}
+                {pathBasename(dcpProfilePath)}
               </option>
             </optgroup>
           )}

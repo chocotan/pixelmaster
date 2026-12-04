@@ -25,3 +25,6 @@ pm-render-contract = { path = "../pm-render-contract" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ort = { version = "2.0.0-rc.13", features = ["load-dynamic", "ndarray", "coreml"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { version = "2.0.0-rc.13", features = ["load-dynamic", "ndarray", "directml"] }

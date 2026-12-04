@@ -1,6 +1,6 @@
 //! Node adaptation only: all image processing is owned by pm-sdk::Session.
 #![allow(clippy::too_many_arguments)]
-use anyhow::{anyhow, Context};
+use anyhow::anyhow;
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
 use pm_engine::{

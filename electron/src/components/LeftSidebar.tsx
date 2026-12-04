@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Image as ImageIcon, Sparkles, Plus, Trash2 } from 'lucide-react';
 import type { LoadedPhotoInfo, PhotoRecord, PresetItem } from '../types/editor';
+import { pathBasename } from '../utils/platform';
 
 interface LeftSidebarProps {
   photos: PhotoRecord[];
@@ -73,7 +74,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           <div className="space-y-1.5">
             {photos.map((photo, idx) => {
               const active = idx === activeIndex;
-              const name = photo.path.split('/').pop() ?? photo.path;
+              const name = pathBasename(photo.path);
               const thumb = thumbnails[photo.path];
               return (
                 <button

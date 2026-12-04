@@ -548,19 +548,15 @@ fn unpack_endpoint(source: &SourceRgb, h: usize, w: usize, data: &[f32]) -> Resu
 pub enum RetouchExecutionProvider {
     Cpu,
     Cuda,
+    CoreMl,
+    DirectMl,
 }
 
-fn retouch_session_builder(cuda: bool) -> Result<ort::session::builder::SessionBuilder> {
-    let provider = if cuda {
-        ort::ep::CUDA::default()
-            .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
-            .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
-            .with_conv_max_workspace(false)
-            .with_tf32(false)
-            .build().error_on_failure()
-    } else {
-        ort::ep::CPU::default().build().error_on_failure()
-    };
+fn retouch_session_builder_with_ep(
+    ep: Option<ort::execution_providers::ExecutionProviderDispatch>,
+) -> Result<ort::session::builder::SessionBuilder> {
+    let is_gpu = ep.is_some();
+    let provider = ep.unwrap_or_else(|| ort::ep::CPU::default().build().error_on_failure());
     let builder = Session::builder().map_err(|e| anyhow::anyhow!("ORT builder: {e:?}"))?
         .with_no_environment_execution_providers()
         .map_err(|e| anyhow::anyhow!("disable global GPU providers: {e:?}"))?
@@ -568,7 +564,7 @@ fn retouch_session_builder(cuda: bool) -> Result<ort::session::builder::SessionB
         .map_err(|e| anyhow::anyhow!("retouch provider registration: {e:?}"))?
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
         .map_err(|e| anyhow::anyhow!("ORT optimization: {e:?}"))?
-        .with_intra_threads(if cuda { 1 } else { 4 })
+        .with_intra_threads(if is_gpu { 1 } else { 4 })
         .map_err(|e| anyhow::anyhow!("ORT threads: {e:?}"))?;
     Ok(builder)
 }
@@ -653,24 +649,37 @@ impl RetouchEndpointModel {
                 if std::env::var_os("PM_AI_CPU").is_some() {
                     self.cuda_fallback_reason = Some("PM_AI_CPU is set".into());
                 } else {
-                    let cuda = retouch_session_builder(true).and_then(|mut builder| {
-                        builder.commit_from_file(&self.paths.model)
-                            .map_err(|e| anyhow::anyhow!("load CUDA retouch model: {e:?}"))
-                    });
-                    match cuda {
-                        Ok(session) => {
-                            self.session = Some(session);
-                            self.execution_provider = Some(RetouchExecutionProvider::Cuda);
+                    let mut last_err: Option<String> = None;
+                    for (kind, ep) in crate::session::accelerated_providers(true) {
+                        let attempt = retouch_session_builder_with_ep(Some(ep)).and_then(|mut builder| {
+                            builder
+                                .commit_from_file(&self.paths.model)
+                                .map_err(|e| anyhow::anyhow!("load {} retouch model: {e:?}", kind.label()))
+                        });
+                        match attempt {
+                            Ok(session) => {
+                                self.session = Some(session);
+                                self.execution_provider = Some(match kind {
+                                    crate::session::AcceleratedProvider::Cuda => RetouchExecutionProvider::Cuda,
+                                    crate::session::AcceleratedProvider::CoreMl => RetouchExecutionProvider::CoreMl,
+                                    crate::session::AcceleratedProvider::DirectMl => RetouchExecutionProvider::DirectMl,
+                                });
+                                last_err = None;
+                                break;
+                            }
+                            Err(error) => {
+                                last_err = Some(format!("{error:#}"));
+                            }
                         }
-                        Err(error) => self.cuda_fallback_reason = Some(format!("{error:#}")),
                     }
+                    self.cuda_fallback_reason = last_err;
                 }
                 if let Some(reason) = &self.cuda_fallback_reason {
-                    eprintln!("[pm-ai] retouch {} CUDA unavailable, using CPU: {reason}", self.preset.key());
+                    eprintln!("[pm-ai] retouch {} GPU unavailable, using CPU: {reason}", self.preset.key());
                 }
             }
             if self.session.is_none() {
-                self.session = Some(retouch_session_builder(false)?
+                self.session = Some(retouch_session_builder_with_ep(None)?
                     .commit_from_file(&self.paths.model)
                     .map_err(|e| anyhow::anyhow!("load CPU retouch model: {e:?}"))?);
                 self.execution_provider = Some(RetouchExecutionProvider::Cpu);
@@ -874,7 +883,12 @@ mod tests {
             // Profile the identical production builder separately from timings.
             // First inference above exercises the unmodified public constructor.
             accelerated.session.take();
-            accelerated.session = Some(retouch_session_builder(cuda)?
+            let ep = if cuda {
+                crate::session::accelerated_providers(true).into_iter().next().map(|(_, p)| p)
+            } else {
+                None
+            };
+            accelerated.session = Some(retouch_session_builder_with_ep(ep)?
                 .with_profiling(output.join(preset.key())).map_err(|e| anyhow::anyhow!("profiling: {e:?}"))?
                 .commit_from_file(&paths.model).map_err(|e| anyhow::anyhow!("profile session: {e:?}"))?);
             let profiled = accelerated.prepare(&src)?;
