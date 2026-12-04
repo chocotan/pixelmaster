@@ -11,11 +11,8 @@ import {
   pushHistoryStep,
   type EditorHistoryState,
 } from '../state/history';
-import {
-  resolveSyncTargetIndices,
-  type SyncGroups,
-  type SyncScope,
-} from '../utils/syncSettings';
+import { type SyncGroups, type SyncScope } from '../utils/syncSettings';
+import { updateActivePhotoWithSync } from '../state/photoSyncMutation';
 import type { TuringUiState } from '../state/turingUiState';
 import type { LiveGpuPreview, LiveGpuWarpGrid } from '../components/CanvasViewport';
 
@@ -155,35 +152,37 @@ export function useManualTools({
     [photoEpoch],
   );
 
-  const persistManualLiquify = useCallback(
-    async (epoch: number) => {
+  const persistManualToolState = useCallback(
+    async (epoch: number, kind: 'liquify' | 'repair') => {
       try {
-        const raw = await window.pixelmaster.liquifyCommand(
-          JSON.stringify({ action: 'exportState' }),
-        );
+        const raw =
+          kind === 'liquify'
+            ? await window.pixelmaster.liquifyCommand(JSON.stringify({ action: 'exportState' }))
+            : await window.pixelmaster.repairCommand(JSON.stringify({ action: 'exportState' }));
         if (epoch !== photoEpoch.current) return;
         const st = JSON.parse(raw) as { state?: string | null };
         const saved = st.state ?? null;
         const idx = activeIndexRef.current;
         if (idx < 0) return;
-        setPhotos((prev) => {
-          if (!prev[idx]) return prev;
-          const updatedActive: PhotoRecord = { ...prev[idx], manualLiquify: saved };
-          if (!autoSyncRef.current || !syncGroupsRef.current.manual) {
-            return prev.map((item, i) => (i === idx ? updatedActive : item));
-          }
-          const targets = new Set(
-            resolveSyncTargetIndices(
-              prev.length,
-              idx,
-              syncScopeRef.current,
-              selectedPhotoIndicesRef.current,
-            ),
-          );
-          return prev.map((item, i) =>
-            i === idx ? updatedActive : targets.has(i) ? { ...item, manualLiquify: saved } : item,
-          );
-        });
+        const patch: Partial<PhotoRecord> =
+          kind === 'liquify' ? { manualLiquify: saved } : { manualRepair: saved };
+        setPhotos((prev) =>
+          updateActivePhotoWithSync(
+            prev,
+            idx,
+            patch,
+            {
+              autoSync: autoSyncRef.current,
+              syncScope: syncScopeRef.current,
+              syncGroups: syncGroupsRef.current,
+              selectedIndices: selectedPhotoIndicesRef.current,
+            },
+            {
+              requiredGroup: 'manual',
+              applyToTarget: (_src, dst) => ({ ...dst, ...patch }),
+            },
+          ),
+        );
       } catch {
         // ignore exportState error if session closed
       }
@@ -199,48 +198,14 @@ export function useManualTools({
     ],
   );
 
+  const persistManualLiquify = useCallback(
+    (epoch: number) => persistManualToolState(epoch, 'liquify'),
+    [persistManualToolState],
+  );
+
   const persistManualRepair = useCallback(
-    async (epoch: number) => {
-      try {
-        const raw = await window.pixelmaster.repairCommand(
-          JSON.stringify({ action: 'exportState' }),
-        );
-        if (epoch !== photoEpoch.current) return;
-        const st = JSON.parse(raw) as { state?: string | null };
-        const saved = st.state ?? null;
-        const idx = activeIndexRef.current;
-        if (idx < 0) return;
-        setPhotos((prev) => {
-          if (!prev[idx]) return prev;
-          const updatedActive: PhotoRecord = { ...prev[idx], manualRepair: saved };
-          if (!autoSyncRef.current || !syncGroupsRef.current.manual) {
-            return prev.map((item, i) => (i === idx ? updatedActive : item));
-          }
-          const targets = new Set(
-            resolveSyncTargetIndices(
-              prev.length,
-              idx,
-              syncScopeRef.current,
-              selectedPhotoIndicesRef.current,
-            ),
-          );
-          return prev.map((item, i) =>
-            i === idx ? updatedActive : targets.has(i) ? { ...item, manualRepair: saved } : item,
-          );
-        });
-      } catch {
-        // ignore exportState error if session closed
-      }
-    },
-    [
-      photoEpoch,
-      activeIndexRef,
-      setPhotos,
-      autoSyncRef,
-      syncScopeRef,
-      syncGroupsRef,
-      selectedPhotoIndicesRef,
-    ],
+    (epoch: number) => persistManualToolState(epoch, 'repair'),
+    [persistManualToolState],
   );
 
   const runAiRemoveCmd = useCallback(

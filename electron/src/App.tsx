@@ -44,12 +44,11 @@ import { BottomFilmstrip } from './components/BottomFilmstrip';
 import { CanvasViewport } from './components/CanvasViewport';
 import { RightInspector } from './components/RightInspector';
 import {
-  applySyncSettings,
   DEFAULT_SYNC_GROUPS,
-  resolveSyncTargetIndices,
   type SyncGroups,
   type SyncScope,
 } from './utils/syncSettings';
+import { updateActivePhotoWithSync } from './state/photoSyncMutation';
 
 const ProjectHome = React.lazy(() =>
   import('./components/ProjectHome').then((m) => ({ default: m.ProjectHome })),
@@ -378,33 +377,19 @@ export const App: React.FC = () => {
       setCurves(nextCurves);
       if (activePhoto) {
         if (commit) {
-          setPhotos((prev) => {
-            const curItem = prev[activeIndex];
-            if (!curItem) return prev;
-            const updatedSource: PhotoRecord = {
-              ...curItem,
-              params: nextParams,
-              curves: nextCurves,
-            };
-            if (!autoSyncRef.current || prev.length <= 1) {
-              return prev.map((item, i) => (i === activeIndex ? updatedSource : item));
-            }
-            const targets = new Set(
-              resolveSyncTargetIndices(
-                prev.length,
-                activeIndex,
-                syncScopeRef.current,
-                selectedPhotoIndicesRef.current,
-              ),
-            );
-            return prev.map((item, i) =>
-              i === activeIndex
-                ? updatedSource
-                : targets.has(i)
-                  ? applySyncSettings(updatedSource, item, syncGroupsRef.current)
-                  : item,
-            );
-          });
+          setPhotos((prev) =>
+            updateActivePhotoWithSync(
+              prev,
+              activeIndex,
+              { params: nextParams, curves: nextCurves },
+              {
+                autoSync: autoSyncRef.current,
+                syncScope: syncScopeRef.current,
+                syncGroups: syncGroupsRef.current,
+                selectedIndices: selectedPhotoIndicesRef.current,
+              },
+            ),
+          );
           setHistoryByPhoto((prev) => {
             const cur = prev[activePhoto.path] ?? createInitialHistory(nextParams, nextCurves);
             return {

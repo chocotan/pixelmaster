@@ -3,15 +3,6 @@ use super::*;
 pub(super) fn stage_matches(stage: &Option<Stage>, upstream: &[f32]) -> bool {
     stage.as_ref().is_some_and(|s| s.upstream == upstream)
 }
-pub(super) fn mix_stage(source: &mut [f32], endpoint: &[f32], degree: f32) {
-    for (s, &e) in source.iter_mut().zip(endpoint) {
-        *s = if degree == 100.0 {
-            e
-        } else {
-            (*s + (e - *s) * (degree / 100.0)).clamp(0.0, 1.0)
-        };
-    }
-}
 pub(super) fn apply_full_stages(
     source: &mut [f32],
     stages: &mut [Option<Stage>],

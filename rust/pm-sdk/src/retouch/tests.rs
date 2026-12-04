@@ -1,6 +1,5 @@
 use super::*;
 use super::stages::*;
-    use super::*;
     #[test]
     fn cascade_uses_previous_mixed_result_and_preserves_alpha() {
         let base = vec![100, 120, 140, 17, 10, 20, 30, 255];

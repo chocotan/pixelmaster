@@ -24,12 +24,8 @@ import {
   type CustomMaskUiState,
   type OtherMaskTarget,
 } from '../state/customMasks';
-import {
-  applySyncSettings,
-  resolveSyncTargetIndices,
-  type SyncGroups,
-  type SyncScope,
-} from '../utils/syncSettings';
+import { type SyncGroups, type SyncScope } from '../utils/syncSettings';
+import { updateActivePhotoWithSync } from '../state/photoSyncMutation';
 
 export interface UseLocalMasksOptions {
   activePhoto: PhotoRecord | null;
@@ -110,37 +106,31 @@ export function useLocalMasks({
       setLocalCurves(nextLocal);
       if (activePhoto && params) {
         if (commit) {
-          setPhotos((prev) => {
-            const curItem = prev[activeIndex];
-            if (!curItem) return prev;
-            const updatedSource: PhotoRecord = { ...curItem, localCurves: nextLocal };
-            if (!autoSyncRef.current || !syncGroupsRef.current.localMasks || prev.length <= 1) {
-              return prev.map((item, i) => (i === activeIndex ? updatedSource : item));
-            }
-            const targets = new Set(
-              resolveSyncTargetIndices(
-                prev.length,
-                activeIndex,
-                syncScopeRef.current,
-                selectedPhotoIndicesRef.current,
-              ),
-            );
-            return prev.map((item, i) =>
-              i === activeIndex
-                ? updatedSource
-                : targets.has(i)
-                  ? applySyncSettings(updatedSource, item, {
-                      ...syncGroupsRef.current,
-                      color: false,
-                      retouch: false,
-                      geometry: false,
-                      crop: false,
-                      manual: false,
-                      localMasks: true,
-                    })
-                  : item,
-            );
-          });
+          setPhotos((prev) =>
+            updateActivePhotoWithSync(
+              prev,
+              activeIndex,
+              { localCurves: nextLocal },
+              {
+                autoSync: autoSyncRef.current,
+                syncScope: syncScopeRef.current,
+                syncGroups: syncGroupsRef.current,
+                selectedIndices: selectedPhotoIndicesRef.current,
+              },
+              {
+                requiredGroup: 'localMasks',
+                groupsOverride: {
+                  ...syncGroupsRef.current,
+                  color: false,
+                  retouch: false,
+                  geometry: false,
+                  crop: false,
+                  manual: false,
+                  localMasks: true,
+                },
+              },
+            ),
+          );
         }
         void scheduleRender(params, curves, compareMode, nextLocal, commit);
       }

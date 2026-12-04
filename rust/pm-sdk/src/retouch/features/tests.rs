@@ -1,6 +1,5 @@
 use super::*;
 use super::refine::*;
-    use super::*;
     fn analysis(w: u32, h: u32) -> Arc<PhotoAnalysis> {
         let mut bank = vec![0; w as usize * h as usize * 68];
         for y in 0..h as usize {

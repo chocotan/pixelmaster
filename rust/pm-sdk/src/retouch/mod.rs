@@ -122,6 +122,7 @@ fn max_resident_retouch_sessions() -> usize {
 #[derive(Clone, Copy)]
 pub(crate) enum View {
     Preview,
+    #[cfg_attr(not(test), allow(dead_code))]
     Comparison,
     Full,
     Region {
@@ -370,9 +371,6 @@ pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
         }
     }
     out
-}
-pub(crate) fn enabled(p: &AdjustParams) -> bool {
-    degrees(p).iter().any(|&d| d != 0.0)
 }
 pub(crate) fn enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
     degrees_with_dir(p, dir).iter().any(|&d| d != 0.0)

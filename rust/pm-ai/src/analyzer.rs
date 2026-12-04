@@ -301,83 +301,7 @@ fn load_optional_model<'a, T>(
     }
 }
 
-fn compose_retouch_alpha(
-    rect: [u32; 4],
-    bank: &[u8],
-    image_width: u32,
-    image_height: u32,
-    slot: usize,
-) -> image::GrayImage {
-    let [x0, y0, width, height] = rect;
-    let pixels = width as usize * height as usize;
-    let mut skin = vec![0u8; pixels];
-    let mut protection = vec![0u8; pixels];
-    for y in 0..height {
-        for x in 0..width {
-            let source = ((y0 + y) * image_width + x0 + x) as usize
-                * body_parser::LOCAL_TONE_CHANNELS
-                + slot * body_parser::LOCAL_TONE_SEMANTICS;
-            let target = (y * width + x) as usize;
-            skin[target] = bank[source + body_parser::LocalToneSemantic::FaceSkin as usize];
-            protection[target] = [
-                body_parser::LocalToneSemantic::Brows,
-                body_parser::LocalToneSemantic::Eyes,
-                body_parser::LocalToneSemantic::Lips,
-                body_parser::LocalToneSemantic::Teeth,
-                body_parser::LocalToneSemantic::Mouth,
-                body_parser::LocalToneSemantic::OralCavity,
-            ]
-            .into_iter()
-            .map(|semantic| bank[source + semantic as usize])
-            .max()
-            .unwrap_or(0);
-        }
-    }
-    let radius = ((image_width.max(image_height) as f32 / 4096.0) * 24.0)
-        .round()
-        .clamp(8.0, 64.0) as usize;
-    let protection =
-        crate::matting::dilate_max(&protection, width as usize, height as usize, radius);
-    let raw_alpha = skin
-        .iter()
-        .zip(&protection)
-        .map(|(skin, protection)| ((*skin as u16 * (255 - *protection as u16) + 127) / 255) as u8)
-        .collect::<Vec<_>>();
-    let alpha = image::GrayImage::from_raw(width, height, raw_alpha).expect("retouch alpha extent");
-    let alpha = image::imageops::blur(&alpha, 2.5);
-    image::GrayImage::from_fn(width, height, |x, y| {
-        let index = (y * width + x) as usize;
-        image::Luma([alpha.as_raw()[index].min(255 - protection[index])])
-    })
-}
-
-fn retouch_source_rect(
-    rect: [u32; 4],
-    decoded: &pm_engine::DecodedImage,
-    transform: ProxyTransform,
-) -> [u32; 4] {
-    let [x, y, width, height] = rect;
-    let source_x = transform.source_x(x as f32).floor().max(0.0) as u32;
-    let source_y = transform.source_y(y as f32).floor().max(0.0) as u32;
-    let right = (transform.source_x((x + width - 1) as f32).ceil() as u32 + 1).min(decoded.width);
-    let bottom =
-        (transform.source_y((y + height - 1) as f32).ceil() as u32 + 1).min(decoded.height);
-    [
-        source_x,
-        source_y,
-        right.saturating_sub(source_x).max(1),
-        bottom.saturating_sub(source_y).max(1),
-    ]
-}
-
-fn decoded_rgb_roi(decoded: &pm_engine::DecodedImage, rect: [u32; 4]) -> image::RgbImage {
-    image::RgbImage::from_fn(rect[2], rect[3], |x, y| {
-        image::Rgb(std::array::from_fn(|c| {
-            (decoded_rgb_channel(decoded, rect[0] + x, rect[1] + y, c) * 255.0).round() as u8
-        }))
-    })
-}
-
+#[cfg(test)]
 fn native_retouch_patch(
     prediction: image::RgbImage,
     rect: [u32; 4],
@@ -490,17 +414,6 @@ static F16_SRGB_LUT: std::sync::LazyLock<[f32; 65536]> = std::sync::LazyLock::ne
 static F16_DIRECT_LUT: std::sync::LazyLock<[f32; 65536]> = std::sync::LazyLock::new(|| {
     std::array::from_fn(|bits| half::f16::from_bits(bits as u16).to_f32().clamp(0.0, 1.0))
 });
-
-#[inline]
-fn decoded_rgb_channel(decoded: &pm_engine::DecodedImage, x: u32, y: u32, channel: usize) -> f32 {
-    let offset = (y as usize * decoded.width as usize + x as usize) * 8 + channel * 2;
-    let bits = u16::from_le_bytes([decoded.pixels_f16[offset], decoded.pixels_f16[offset + 1]]) as usize;
-    if decoded.is_linear() {
-        F16_SRGB_LUT[bits]
-    } else {
-        F16_DIRECT_LUT[bits]
-    }
-}
 
 fn proxy_dimensions(source_width: u32, source_height: u32) -> Result<(u32, u32)> {
     anyhow::ensure!(

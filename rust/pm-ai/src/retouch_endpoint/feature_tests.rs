@@ -70,9 +70,3 @@ fn feature_degree_zero_does_not_initialize_any_provider() -> Result<()> {
     }
     Ok(())
 }
-
-fn float_sha(pixels: &[f32]) -> String {
-    let mut h = Sha256::new();
-    for value in pixels { h.update(value.to_le_bytes()); }
-    format!("{:x}", h.finalize())
-}

@@ -1,9 +1,6 @@
 use super::*;
 
 impl Context {
-    pub(in crate::retouch) fn rects(&self, p: &AdjustParams) -> Vec<[u32; 4]> {
-        self.rects_for_strengths(&degrees(p))
-    }
     pub(in crate::retouch) fn rects_for_strengths(&self, strengths: &[f32; COUNT]) -> Vec<[u32; 4]> {
         (3..COUNT)
             .filter(|&i| strengths[i] != 0.0)

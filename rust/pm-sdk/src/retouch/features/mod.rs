@@ -12,9 +12,6 @@ mod tests;
 pub(super) use delta::{sparse_deltas, sparse_deltas_from_cached, CachedFeatureDelta512};
 use refine::*;
 
-pub(crate) fn features_enabled(p: &AdjustParams) -> bool {
-    degrees(p)[3..].iter().any(|&d| d != 0.0)
-}
 pub(crate) fn features_enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
     degrees_with_dir(p, dir)[3..].iter().any(|&d| d != 0.0)
 }

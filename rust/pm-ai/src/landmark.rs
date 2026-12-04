@@ -9,20 +9,9 @@ use ort::session::Session;
 const SIZE: u32 = 192;
 
 // InsightFace2D106 topology, also documented by DeepFaceLive's 106-to-68 mapping.
-pub(crate) const OUTLINE: std::ops::Range<usize> = 0..33;
 pub(crate) const LEFT_EYE: std::ops::Range<usize> = 33..43;
 pub(crate) const MOUTH: std::ops::Range<usize> = 52..72;
-pub(crate) const NOSE: std::ops::Range<usize> = 72..87;
 pub(crate) const RIGHT_EYE: std::ops::Range<usize> = 87..97;
-
-/// arcface reference 5-kps template (112x112) — same reference insightface uses.
-pub(crate) const ARCFACE_DST: [[f32; 2]; 5] = [
-    [38.2946, 51.6963],
-    [73.5318, 51.5014],
-    [56.0252, 71.7366],
-    [41.5493, 92.3655],
-    [70.7299, 92.2041],
-];
 
 /// Similarity transform params: dst = w * src + t, w = a + bi (complex).
 pub(crate) struct Sim {
@@ -41,67 +30,6 @@ impl Sim {
         let q = [p[0] - self.tx, p[1] - self.ty];
         [ia * q[0] - ib * q[1], ib * q[0] + ia * q[1]]
     }
-    pub(crate) fn fwd(&self, p: [f32; 2]) -> [f32; 2] {
-        [
-            self.a * p[0] - self.b * p[1] + self.tx,
-            self.b * p[0] + self.a * p[1] + self.ty,
-        ]
-    }
-}
-
-/// Umeyama similarity estimate src -> dst (no reflection).
-pub(crate) fn estimate(src: &[[f32; 2]; 5], dst: &[[f32; 2]; 5]) -> Sim {
-    let mean = |pts: &[[f32; 2]; 5]| {
-        let mut m = [0.0f32; 2];
-        for p in pts {
-            m[0] += p[0] / 5.0;
-            m[1] += p[1] / 5.0;
-        }
-        m
-    };
-    let ms = mean(src);
-    let md = mean(dst);
-    let (mut re, mut im, mut denom) = (0.0f32, 0.0f32, 0.0f32);
-    for i in 0..5 {
-        let sx = src[i][0] - ms[0];
-        let sy = src[i][1] - ms[1];
-        let dx = dst[i][0] - md[0];
-        let dy = dst[i][1] - md[1];
-        // z_dst * conj(z_src) = (dx+idy)(sx-isy)
-        re += dx * sx + dy * sy;
-        im += dy * sx - dx * sy;
-        denom += sx * sx + sy * sy;
-    }
-    let a = re / denom.max(1e-12);
-    let b = im / denom.max(1e-12);
-    Sim {
-        a,
-        b,
-        tx: md[0] - (a * ms[0] - b * ms[1]),
-        ty: md[1] - (b * ms[0] + a * ms[1]),
-    }
-}
-
-pub(crate) fn sample_bilinear(img: &image::RgbImage, x: f32, y: f32) -> [f32; 3] {
-    let x0 = x.floor().max(0.0) as u32;
-    let y0 = y.floor().max(0.0) as u32;
-    let x1 = (x0 + 1).min(img.width() - 1);
-    let y1 = (y0 + 1).min(img.height() - 1);
-    let fx = (x - x0 as f32).clamp(0.0, 1.0);
-    let fy = (y - y0 as f32).clamp(0.0, 1.0);
-    let p = |xx: u32, yy: u32| {
-        img.get_pixel(xx.min(img.width() - 1), yy.min(img.height() - 1))
-            .0
-    };
-    let [p00, p10, p01, p11] = [p(x0, y0), p(x1, y0), p(x0, y1), p(x1, y1)];
-    let mut out = [0.0f32; 3];
-    for (c, value) in out.iter_mut().enumerate() {
-        *value = p00[c] as f32 * (1.0 - fx) * (1.0 - fy)
-            + p10[c] as f32 * fx * (1.0 - fy)
-            + p01[c] as f32 * (1.0 - fx) * fy
-            + p11[c] as f32 * fx * fy;
-    }
-    out
 }
 
 pub struct Landmark106 {

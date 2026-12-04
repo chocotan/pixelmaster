@@ -9,13 +9,13 @@ use pm_render_contract::{
     as_shared_handle, mapping_identity, AiArtifactDescriptor, AiArtifactKind, AiTransaction,
     ElementType, ErrorCode, MappingDescriptor, MappingIdentity, MappingRole, Message, Packet,
     ProtocolError, ProtocolResult, ProtocolSocket, ReadOnlyMapping, ReadOnlyTensorBundle,
-    RevisionDomain, RevisionSnapshot, SealedMemfd, SharedHandle, SharedHandleRef, SidecarKind,
+    RevisionDomain, RevisionSnapshot, SealedMemfd, SharedHandle, SidecarKind,
     TensorBundleDescriptor, TensorModel, WireWorkerState, AOT_PIPELINE_REVISION,
     RENDER_SCHEMA_REVISION,
 };
 #[cfg(feature = "halide-aot")]
 use pm_render_contract::{
-    SealedTensorBundle, TensorDirection,
+    SealedTensorBundle, SharedHandleRef, TensorDirection,
     TensorSlotDescriptor, TENSOR_ALIGNMENT,
 };
 use std::collections::{HashMap, HashSet, VecDeque};

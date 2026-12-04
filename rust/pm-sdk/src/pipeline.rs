@@ -103,23 +103,6 @@ pub(crate) fn run_with_renderer_retry<T>(
     op(engine).map_err(|second| anyhow!("{first_err}; retry failed: {second}"))
 }
 
-pub(crate) fn parse_params(params_json: &str) -> anyhow::Result<AdjustParams> {
-    if params_json.trim().is_empty() {
-        return Ok(AdjustParams::default());
-    }
-    serde_json::from_str(params_json).context("parse AdjustParams JSON")
-}
-
-pub(crate) fn parse_curves(curves_json: Option<&str>) -> anyhow::Result<CurveBank> {
-    let Some(raw) = curves_json else {
-        return Ok(std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)]));
-    };
-    if raw.trim().is_empty() {
-        return Ok(std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)]));
-    }
-    serde_json::from_str(raw).context("parse CurveBank JSON")
-}
-
 pub(crate) fn geometry_sig(params: &AdjustParams) -> Vec<f32> {
     let mut sig = vec![params.active_face];
     sig.extend(crate::masks::liquify_params_from_adjust(params).as_sig_vec());

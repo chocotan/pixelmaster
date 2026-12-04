@@ -4,6 +4,7 @@ use pm_render_contract::{AiTransaction,BayerMetadata,ReadOnlyMapping};
 use std::ffi::{c_char,c_void,CStr};
 
 pub struct BayerCache {
+    #[cfg_attr(not(feature = "halide-aot"), allow(dead_code))]
     pub metadata:BayerMetadata,
     pub tiles:Vec<[u32;2]>,
     pub mapping:ReadOnlyMapping,

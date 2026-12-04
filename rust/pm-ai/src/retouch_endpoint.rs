@@ -30,12 +30,6 @@ mod feature_tests;
 const MODEL_BYTES: u64 = 19_616_960;
 const REFERENCE_MANIFEST_SHA: &str =
     "035d899f36a0a9767e27366daa7d9a2d3e9ea283040e21ee65905b5deab8fe8f";
-const BLEMISH_BASE_REFERENCE_SIGNATURE: &str =
-    "6caf3d944f552127703881e3216d6db2ae7ecaf278d14684db8747171b9927d5";
-const EFFECT_FIELDS: &[&str] = &[
-    "neutral_gray", "textured_smooth", "blemish", "qxc",
-    "hand_neutral_gray", "uniform_skin_tone",
-];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetouchPreset {
