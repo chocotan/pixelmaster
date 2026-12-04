@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 using Halide::Runtime::Buffer;
 namespace {
 struct DenoiseCache {
