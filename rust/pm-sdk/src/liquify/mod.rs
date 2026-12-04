@@ -261,6 +261,118 @@ impl LiquifyState {
         }
     }
 
+    /// Clear only the freeze mask while keeping the accumulated warp displacement intact.
+    pub fn clear_freeze(&mut self) {
+        if !self.has_freeze || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let snap = self.snapshot();
+        if self.undo_stack.len() >= MAX_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snap);
+        self.redo_stack.clear();
+        self.freeze.fill(1.0);
+        self.has_freeze = false;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Populate the freeze mask from an external single-channel `0..255` alpha mask
+    /// (e.g. AI face or subject silhouette). When `invert == false`, high alpha freezes pixels;
+    /// when `invert == true`, low alpha freezes pixels (protect background).
+    pub fn freeze_from_mask(
+        &mut self,
+        source_w: u32,
+        source_h: u32,
+        mask: &[u8],
+        mw: u32,
+        mh: u32,
+        invert: bool,
+    ) -> bool {
+        if mw == 0 || mh == 0 || mask.len() < (mw as usize) * (mh as usize) {
+            return false;
+        }
+        self.ensure_initialized(source_w, source_h);
+        let snap = self.snapshot();
+        if self.undo_stack.len() >= MAX_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snap);
+        self.redo_stack.clear();
+
+        let fw = self.width as usize;
+        let fh = self.height as usize;
+        let mwf = mw as f32;
+        let mhf = mh as f32;
+        let mw_u = mw as usize;
+        let mh_u = mh as usize;
+
+        for y in 0..fh {
+            let v = (y as f32 + 0.5) / fh as f32;
+            let fy = (v * mhf - 0.5).clamp(0.0, (mh_u - 1) as f32);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(mh_u - 1);
+            let ty = fy - y0 as f32;
+            for x in 0..fw {
+                let u = (x as f32 + 0.5) / fw as f32;
+                let fx = (u * mwf - 0.5).clamp(0.0, (mw_u - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(mw_u - 1);
+                let tx = fx - x0 as f32;
+                let m00 = mask[y0 * mw_u + x0] as f32;
+                let m10 = mask[y0 * mw_u + x1] as f32;
+                let m01 = mask[y1 * mw_u + x0] as f32;
+                let m11 = mask[y1 * mw_u + x1] as f32;
+                let top = m00 + (m10 - m00) * tx;
+                let bot = m01 + (m11 - m01) * tx;
+                let alpha = ((top + (bot - top) * ty) / 255.0).clamp(0.0, 1.0);
+                let frozen_strength = if invert { 1.0 - alpha } else { alpha };
+                let movable = (1.0 - frozen_strength).clamp(0.0, 1.0);
+                let idx = y * fw + x;
+                // Union with existing freeze protection so combining presets or manual freeze works.
+                self.freeze[idx] = self.freeze[idx].min(movable);
+            }
+        }
+        self.has_freeze = self.freeze.iter().any(|&v| v < 0.995);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// Export a compact interleaved `(du, dv)` RG32F warp grid suitable for real-time WebGL2
+    /// preview and mesh visualization. Returns `None` only when uninitialized.
+    pub fn export_warp_grid(&self, max_edge: u32) -> Option<(u32, u32, Vec<f32>)> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let cap = max_edge.clamp(16, 256);
+        let long_edge = self.width.max(self.height);
+        let (gw, gh) = if long_edge <= cap {
+            (self.width, self.height)
+        } else {
+            let scale = cap as f64 / long_edge as f64;
+            (
+                (self.width as f64 * scale).round().clamp(16.0, cap as f64) as u32,
+                (self.height as f64 * scale).round().clamp(16.0, cap as f64) as u32,
+            )
+        };
+        let mut out = vec![0.0f32; (gw as usize) * (gh as usize) * 2];
+        if self.is_active() {
+            let inv_w = 1.0 / gw as f32;
+            let inv_h = 1.0 / gh as f32;
+            for y in 0..gh as usize {
+                let v = (y as f32 + 0.5) * inv_h;
+                for x in 0..gw as usize {
+                    let u = (x as f32 + 0.5) * inv_w;
+                    let (du, dv) = self.sample_field_bilinear(u, v);
+                    let off = (y * gw as usize + x) * 2;
+                    out[off] = du;
+                    out[off + 1] = dv;
+                }
+            }
+        }
+        Some((gw, gh, out))
+    }
+
     /// Maximum absolute UV displacement across the warp field, used to pad 100% region tiles
     /// so cross-tile pixels are sampled seamlessly without clamping artifacts.
     pub fn max_displacement_uv(&self) -> (f32, f32) {
@@ -785,211 +897,4 @@ fn sample_rgba_catmull_rom(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> [u
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn checkerboard(w: u32, h: u32) -> Vec<u8> {
-        let mut rgba = vec![0u8; (w * h * 4) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let v = if ((x / 8) + (y / 8)) % 2 == 0 { 220 } else { 40 };
-                let off = ((y * w + x) * 4) as usize;
-                rgba[off..off + 4].copy_from_slice(&[v, (x % 256) as u8, (y % 256) as u8, 255]);
-            }
-        }
-        rgba
-    }
-
-    #[test]
-    fn liquify_modes_freeze_reconstruct_undo_and_cancel() {
-        let w = 128;
-        let h = 128;
-        let img = checkerboard(w, h);
-        let mut st = LiquifyState::default();
-        st.begin_session(w, h);
-        assert!(!st.is_active());
-        assert_eq!(st.warp_rgba_full(&img, w, h, true), img);
-
-        // Freeze left half center
-        st.begin_stroke(w, h);
-        st.apply_dab(
-            w,
-            h,
-            &LiquifyDab {
-                mode: LiquifyBrushMode::Freeze,
-                x: 0.25,
-                y: 0.5,
-                dx: 0.0,
-                dy: 0.0,
-                radius: 0.15,
-                pressure: 1.0,
-                rate: 1.0,
-                direction: 1.0,
-                pin_edges: false,
-            },
-        );
-        assert!(st.has_freeze_mask());
-        assert!(st.freeze_overlay_rgba().is_some());
-
-        // Push on frozen area should produce minimal displacement compared to unfrozen push
-        st.begin_stroke(w, h);
-        st.apply_dab(
-            w,
-            h,
-            &LiquifyDab {
-                mode: LiquifyBrushMode::Push,
-                x: 0.5,
-                y: 0.5,
-                dx: 0.08,
-                dy: 0.0,
-                radius: 0.2,
-                pressure: 0.9,
-                rate: 0.8,
-                direction: 1.0,
-                pin_edges: true,
-            },
-        );
-        assert!(st.is_active());
-        let warped = st.warp_rgba_full(&img, w, h, true);
-        assert_ne!(warped, img, "Push stroke must visibly warp pixels");
-
-        // Bloat, Pucker, Twirl all execute cleanly and keep finite values
-        for mode in [
-            LiquifyBrushMode::Bloat,
-            LiquifyBrushMode::Pucker,
-            LiquifyBrushMode::Twirl,
-            LiquifyBrushMode::Reconstruct,
-        ] {
-            st.apply_dab(
-                w,
-                h,
-                &LiquifyDab {
-                    mode,
-                    x: 0.55,
-                    y: 0.5,
-                    dx: 0.0,
-                    dy: 0.0,
-                    radius: 0.15,
-                    pressure: 0.8,
-                    rate: 0.7,
-                    direction: 1.0,
-                    pin_edges: true,
-                },
-            );
-        }
-        assert!(st.dx.iter().all(|v| v.is_finite()));
-        assert!(st.dy.iter().all(|v| v.is_finite()));
-
-        // Undo restores previous state, Cancel restores full pre-session clean state
-        assert!(st.undo());
-        assert!(st.redo());
-        assert!(st.cancel_session());
-        assert!(!st.is_active());
-        assert!(!st.has_freeze_mask());
-    }
-
-    #[test]
-    fn liquify_export_import_roundtrip_and_padded_region_parity() {
-        let w = 160;
-        let h = 160;
-        let img = checkerboard(w, h);
-        let mut st = LiquifyState::default();
-        st.begin_session(w, h);
-        st.begin_stroke(w, h);
-        st.apply_dab(
-            w,
-            h,
-            &LiquifyDab {
-                mode: LiquifyBrushMode::Freeze,
-                x: 0.2,
-                y: 0.2,
-                dx: 0.0,
-                dy: 0.0,
-                radius: 0.12,
-                pressure: 0.9,
-                rate: 0.8,
-                direction: 1.0,
-                pin_edges: true,
-            },
-        );
-        st.apply_dab(
-            w,
-            h,
-            &LiquifyDab {
-                mode: LiquifyBrushMode::Push,
-                x: 0.5,
-                y: 0.5,
-                dx: 0.09,
-                dy: -0.04,
-                radius: 0.22,
-                pressure: 0.85,
-                rate: 0.8,
-                direction: 1.0,
-                pin_edges: true,
-            },
-        );
-        st.apply_dab(
-            w,
-            h,
-            &LiquifyDab {
-                mode: LiquifyBrushMode::Bloat,
-                x: 0.52,
-                y: 0.48,
-                dx: 0.0,
-                dy: 0.0,
-                radius: 0.16,
-                pressure: 0.7,
-                rate: 0.7,
-                direction: 1.0,
-                pin_edges: true,
-            },
-        );
-        let full_warped = st.warp_rgba_full(&img, w, h, true);
-        let exported = st.export_state_json().expect("non-empty liquify export");
-
-        let mut restored = LiquifyState::default();
-        restored
-            .import_state_json(w, h, Some(&exported))
-            .expect("import liquify state");
-        assert!(restored.is_active());
-        assert!(restored.has_freeze_mask());
-        let restored_warped = restored.warp_rgba_full(&img, w, h, true);
-        assert_eq!(
-            full_warped, restored_warped,
-            "export/import round-trip must produce bit-identical warp output"
-        );
-
-        // Verify padded region warp on an interior tile matches full-frame warp bit-for-bit!
-        let (max_du, max_dv) = restored.max_displacement_uv();
-        assert!(max_du > 0.005);
-        let pad_x = ((max_du * w as f32).ceil() as u32 + 4).min(64);
-        let pad_y = ((max_dv * h as f32).ceil() as u32 + 4).min(64);
-        let (ox, oy, rw, rh) = (48u32, 48u32, 64u32, 64u32);
-        let fx0 = ox.saturating_sub(pad_x);
-        let fy0 = oy.saturating_sub(pad_y);
-        let fx1 = (ox + rw + pad_x).min(w);
-        let fy1 = (oy + rh + pad_y).min(h);
-        let fw = fx1 - fx0;
-        let fh = fy1 - fy0;
-        let mut padded_src = vec![0u8; (fw * fh * 4) as usize];
-        for row in 0..fh {
-            let s0 = (((fy0 + row) * w + fx0) * 4) as usize;
-            let d0 = (row * fw * 4) as usize;
-            padded_src[d0..d0 + (fw * 4) as usize]
-                .copy_from_slice(&img[s0..s0 + (fw * 4) as usize]);
-        }
-        let padded_warped =
-            restored.warp_rgba_region(&padded_src, fw, fh, fx0, fy0, w, h, true);
-        let dx0 = ox - fx0;
-        let dy0 = oy - fy0;
-        for row in 0..rh {
-            let tile_s = (((dy0 + row) * fw + dx0) * 4) as usize;
-            let full_s = (((oy + row) * w + ox) * 4) as usize;
-            assert_eq!(
-                &padded_warped[tile_s..tile_s + (rw * 4) as usize],
-                &full_warped[full_s..full_s + (rw * 4) as usize],
-                "padded tile row {row} must match full-frame warp bit-for-bit"
-            );
-        }
-    }
-}
+mod tests;

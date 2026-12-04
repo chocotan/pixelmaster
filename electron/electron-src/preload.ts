@@ -33,6 +33,8 @@ export const api = {
   applyRemove: (opJson: string) => ipcRenderer.invoke('pm:applyRemove', opJson),
   liquifyCommand: (cmdJson: string) => ipcRenderer.invoke('pm:liquifyCommand', cmdJson),
   liquifyFreezeOverlay: () => ipcRenderer.invoke('pm:liquifyFreezeOverlay'),
+  liquifyWarpGrid: (maxEdge?: number) => ipcRenderer.invoke('pm:liquifyWarpGrid', maxEdge ?? 128),
+  liquifyBaseFrame: () => ipcRenderer.invoke('pm:liquifyBaseFrame'),
   computeWarpGrid: (req: {
     baseParamsJson: string;
     liveParamsJson: string;

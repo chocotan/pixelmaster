@@ -17,6 +17,18 @@ import {
   type SyncScope,
 } from '../utils/syncSettings';
 import type { TuringUiState } from '../state/turingUiState';
+import type { LiveGpuPreview, LiveGpuWarpGrid } from '../components/CanvasViewport';
+
+export type LiquifyAction =
+  | 'undo'
+  | 'redo'
+  | 'reset'
+  | 'clearFreeze'
+  | 'freezeFace'
+  | 'freezeBackground'
+  | 'pinEdges'
+  | 'cancel'
+  | 'commit';
 
 export interface LiquifyStatus {
   active: boolean;
@@ -53,6 +65,7 @@ export interface UseManualToolsOptions {
   setOverlayFrame: React.Dispatch<
     React.SetStateAction<{ width: number; height: number; rgba: Uint8Array } | null>
   >;
+  setLiveGpuPreview: React.Dispatch<React.SetStateAction<LiveGpuPreview | null>>;
   setErrorMsg: React.Dispatch<React.SetStateAction<string | null>>;
   clearRegionTiles: () => void;
   getDraftMaxEdge: (nextParams?: AdjustParams | null) => number;
@@ -84,6 +97,7 @@ export function useManualTools({
   setHistoryByPhoto,
   setAfterFrame,
   setOverlayFrame,
+  setLiveGpuPreview,
   setErrorMsg,
   clearRegionTiles,
   getDraftMaxEdge,
@@ -101,17 +115,45 @@ export function useManualTools({
     canUndo: false,
     canRedo: false,
   });
+  const [liquifyMeshGrid, setLiquifyMeshGrid] = useState<LiveGpuWarpGrid | null>(null);
   const liquifyDabQueueRef = useRef<Array<Record<string, unknown>>>([]);
   const liquifyFlushBusyRef = useRef(false);
   const liquifySettledWantedRef = useRef(false);
+  const liquifyBaseFrameRef = useRef<{ width: number; height: number; rgba: Uint8Array } | null>(
+    null,
+  );
 
   const resetManualToolsState = useCallback(() => {
     liquifyDabQueueRef.current = [];
     liquifyFlushBusyRef.current = false;
     liquifySettledWantedRef.current = false;
+    liquifyBaseFrameRef.current = null;
+    setLiquifyMeshGrid(null);
+    setLiveGpuPreview(null);
     setLiquifyStatus({ active: false, hasFreeze: false, canUndo: false, canRedo: false });
     setRepairStatus({ active: false, count: 0, canUndo: false, canRedo: false });
-  }, []);
+  }, [setLiveGpuPreview]);
+
+  const fetchLiquifyWarpGrid = useCallback(
+    async (epoch: number, maxEdge = 128): Promise<LiveGpuWarpGrid | null> => {
+      try {
+        const raw = await window.pixelmaster.liquifyWarpGrid(maxEdge);
+        if (epoch !== photoEpoch.current || !raw) return null;
+        const copy = new Uint8Array(raw.data.byteLength);
+        copy.set(raw.data);
+        const grid: LiveGpuWarpGrid = {
+          width: raw.width,
+          height: raw.height,
+          data: new Float32Array(copy.buffer),
+        };
+        setLiquifyMeshGrid(grid);
+        return grid;
+      } catch {
+        return null;
+      }
+    },
+    [photoEpoch],
+  );
 
   const persistManualLiquify = useCallback(
     async (epoch: number) => {
@@ -284,11 +326,19 @@ export function useManualTools({
             });
             const ov = await window.pixelmaster.liquifyFreezeOverlay();
             if (epoch === photoEpoch.current) setOverlayFrame(ov);
+            const base = await window.pixelmaster.liquifyBaseFrame();
+            if (epoch === photoEpoch.current) {
+              liquifyBaseFrameRef.current = base;
+            }
+            await fetchLiquifyWarpGrid(epoch, 128);
           } catch (err) {
             if (epoch === photoEpoch.current) setErrorMsg(String(err));
           }
         })();
       } else if (prevTool === 'liquify' && nextTool !== 'liquify') {
+        liquifyBaseFrameRef.current = null;
+        setLiquifyMeshGrid(null);
+        setLiveGpuPreview(null);
         setOverlayFrame(null);
       }
       if (nextTool === 'remove' && prevTool !== 'remove') {
@@ -371,22 +421,58 @@ export function useManualTools({
             clearRegionTiles();
             const pNow = paramsRef.current ?? curParams;
             const cNow = curvesRef.current;
+            const localCurvesArg =
+              Object.keys(localCurvesRef.current).length > 0
+                ? JSON.stringify(localCurvesRef.current)
+                : null;
             if (settle) {
+              await fetchLiquifyWarpGrid(epoch, 128);
+              if (epoch !== photoEpoch.current) return;
+              if (activePhoto) {
+                setHistoryByPhoto((prev) => {
+                  const cur =
+                    prev[activePhoto.path] ?? createInitialHistory(pNow, cNow);
+                  return {
+                    ...prev,
+                    [activePhoto.path]: pushHistoryStep(
+                      cur,
+                      { label: '手动液化', kind: 'liquify', params: pNow, curves: cNow },
+                      false,
+                    ),
+                  };
+                });
+              }
               void persistManualLiquify(epoch);
+              setLiveGpuPreview(null);
               void scheduleRender(pNow, cNow, compareModeRef.current, localCurvesRef.current, true);
             } else {
-              const edge = getDraftMaxEdge(pNow);
-              const draft = await window.pixelmaster.renderPreview({
-                paramsJson: JSON.stringify(pNow),
-                curvesJson: JSON.stringify(cNow),
-                localCurvesJson: JSON.stringify(localCurvesRef.current),
-                maxWidth: edge,
-                maxHeight: edge,
-                neutralCompare: false,
-                interactive: true,
-              });
+              // Fast path: 120 FPS WebGL2 GPU warp using compact RG32F grid (~128 KB) + cached pre-liquify base!
+              if (!liquifyBaseFrameRef.current) {
+                const base = await window.pixelmaster.liquifyBaseFrame();
+                if (epoch !== photoEpoch.current) return;
+                liquifyBaseFrameRef.current = base;
+              }
+              const grid = await fetchLiquifyWarpGrid(epoch, 128);
               if (epoch !== photoEpoch.current) return;
-              setAfterFrame(draft);
+              if (grid && liquifyBaseFrameRef.current) {
+                setLiveGpuPreview({
+                  warpGrid: grid,
+                  warpBase: liquifyBaseFrameRef.current,
+                });
+              } else {
+                const edge = getDraftMaxEdge(pNow);
+                const draft = await window.pixelmaster.renderPreview({
+                  paramsJson: JSON.stringify(pNow),
+                  curvesJson: JSON.stringify(cNow),
+                  localCurvesJson: localCurvesArg,
+                  maxWidth: edge,
+                  maxHeight: edge,
+                  neutralCompare: false,
+                  interactive: true,
+                });
+                if (epoch !== photoEpoch.current) return;
+                setAfterFrame(draft);
+              }
             }
           }
         } catch (err) {
@@ -397,6 +483,7 @@ export function useManualTools({
       })();
     },
     [
+      activePhoto,
       paramsRef,
       curvesRef,
       compareModeRef,
@@ -404,6 +491,9 @@ export function useManualTools({
       photoEpoch,
       liquifyStatus.hasFreeze,
       setOverlayFrame,
+      setLiveGpuPreview,
+      setHistoryByPhoto,
+      fetchLiquifyWarpGrid,
       clearRegionTiles,
       persistManualLiquify,
       scheduleRender,
@@ -414,7 +504,7 @@ export function useManualTools({
   );
 
   const handleLiquifyAction = useCallback(
-    (action: 'undo' | 'redo' | 'reset' | 'clearFreeze' | 'pinEdges' | 'cancel' | 'commit', pinEdges?: boolean) => {
+    (action: LiquifyAction, pinEdges?: boolean) => {
       const curParams = paramsRef.current;
       if (!curParams) return;
       const epoch = photoEpoch.current;
@@ -430,18 +520,31 @@ export function useManualTools({
         try {
           const raw = await window.pixelmaster.liquifyCommand(JSON.stringify(payload));
           if (epoch !== photoEpoch.current) return;
-          const st = JSON.parse(raw);
+          const st = JSON.parse(raw) as {
+            active?: boolean;
+            hasFreeze?: boolean;
+            canUndo?: boolean;
+            canRedo?: boolean;
+            warning?: string;
+          };
+          if (st.warning) {
+            setErrorMsg(st.warning);
+          }
           setLiquifyStatus({
             active: Boolean(st.active),
             hasFreeze: Boolean(st.hasFreeze),
             canUndo: Boolean(st.canUndo),
             canRedo: Boolean(st.canRedo),
           });
+          setLiveGpuPreview(null);
           if (action === 'cancel' || action === 'commit') {
+            liquifyBaseFrameRef.current = null;
+            setLiquifyMeshGrid(null);
             setOverlayFrame(null);
           } else {
             const ov = await window.pixelmaster.liquifyFreezeOverlay();
             if (epoch === photoEpoch.current) setOverlayFrame(ov);
+            await fetchLiquifyWarpGrid(epoch, 128);
           }
           clearRegionTiles();
           void persistManualLiquify(epoch);
@@ -464,6 +567,8 @@ export function useManualTools({
       localCurvesRef,
       photoEpoch,
       setOverlayFrame,
+      setLiveGpuPreview,
+      fetchLiquifyWarpGrid,
       clearRegionTiles,
       persistManualLiquify,
       scheduleRender,
@@ -613,6 +718,7 @@ export function useManualTools({
   return {
     liquifyStatus,
     setLiquifyStatus,
+    liquifyMeshGrid,
     repairStatus,
     setRepairStatus,
     resetManualToolsState,

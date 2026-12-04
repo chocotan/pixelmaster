@@ -441,6 +441,8 @@ export interface PixelMasterElectronApi {
   applyRemove(opJson: string): Promise<number>;
   liquifyCommand(cmdJson: string): Promise<string>;
   liquifyFreezeOverlay(): Promise<{ width: number; height: number; rgba: Uint8Array } | null>;
+  liquifyWarpGrid(maxEdge?: number): Promise<{ width: number; height: number; data: Uint8Array } | null>;
+  liquifyBaseFrame(): Promise<{ width: number; height: number; rgba: Uint8Array } | null>;
   computeWarpGrid(req: {
     baseParamsJson: string;
     liveParamsJson: string;

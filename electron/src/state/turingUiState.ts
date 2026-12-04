@@ -58,17 +58,21 @@ export interface TuringUiState {
   bgSkyFgColor: number;
   bgSkySubjColor: number;
   // 液化与修补工具参数
-  liquifyTool: 'push' | 'reconstruct' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
+  liquifyTool: 'push' | 'pushLeft' | 'reconstruct' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
   liquifySize: number;
   liquifyPressure: number;
   liquifyRate: number;
   liquifyPinEdges: boolean;
+  liquifyShowMesh: boolean;
   repairMode: 'patch' | 'stamp' | 'spot';
   repairBlendMode: 'normal' | 'multiply' | 'screen' | 'darken' | 'lighten';
   repairSize: number;
   repairDensity: number;
   repairPressure: number;
   repairShowGuides: boolean;
+  repairAligned: boolean;
+  repairShowOverlay: boolean;
+  repairOverlayOpacity: number;
   // AI 创意右侧面板参数
   aiCreativeMode: 'object' | 'passerby';
   aiObjectPromptMode: 'point' | 'box';
@@ -146,12 +150,16 @@ export function createDefaultTuringUiState(): TuringUiState {
     liquifyPressure: 50,
     liquifyRate: 60,
     liquifyPinEdges: false,
+    liquifyShowMesh: false,
     repairMode: 'spot',
     repairBlendMode: 'normal',
     repairSize: 28,
     repairDensity: 65,
     repairPressure: 85,
-    repairShowGuides: false,
+    repairShowGuides: true,
+    repairAligned: true,
+    repairShowOverlay: true,
+    repairOverlayOpacity: 55,
     aiCreativeMode: 'object',
     aiObjectPromptMode: 'point',
     aiObjectDilatePx: 8,

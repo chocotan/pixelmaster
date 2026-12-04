@@ -156,6 +156,9 @@ impl Session {
             Dab { dab: liquify::LiquifyDab },
             Dabs { dabs: Vec<liquify::LiquifyDab> },
             SetPinEdges { pin_edges: bool },
+            FreezeFace,
+            FreezeBackground,
+            ClearFreeze,
             Undo,
             Redo,
             Reset,
@@ -165,6 +168,7 @@ impl Session {
         }
         let cmd: Cmd = serde_json::from_str(json).context("parse liquify command")?;
         let mut exported_state: Option<Option<String>> = None;
+        let mut warning: Option<String> = None;
         match cmd {
             Cmd::BeginSession => self.liquify.begin_session(src_w, src_h),
             Cmd::CommitSession => self.liquify.commit_session(),
@@ -181,6 +185,37 @@ impl Session {
                 }
             }
             Cmd::SetPinEdges { pin_edges } => self.liquify.set_pin_edges(pin_edges),
+            Cmd::FreezeFace => {
+                if self.analysis.is_none() {
+                    let _ = self.analyze(false);
+                }
+                if let Some((mw, mh, mask)) = self
+                    .analysis
+                    .as_deref()
+                    .and_then(masks::build_face_freeze_mask)
+                {
+                    self.liquify
+                        .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
+                } else {
+                    warning = Some("未检测到人脸区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
+                }
+            }
+            Cmd::FreezeBackground => {
+                if self.analysis.is_none() {
+                    let _ = self.analyze(false);
+                }
+                if let Some((mw, mh, mask)) = self
+                    .analysis
+                    .as_deref()
+                    .and_then(masks::build_background_freeze_mask)
+                {
+                    self.liquify
+                        .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
+                } else {
+                    warning = Some("未检测到背景分割区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
+                }
+            }
+            Cmd::ClearFreeze => self.liquify.clear_freeze(),
             Cmd::Undo => {
                 self.liquify.undo();
             }
@@ -207,6 +242,9 @@ impl Session {
         if let Some(st) = exported_state {
             payload["state"] = serde_json::to_value(st)?;
         }
+        if let Some(w) = warning {
+            payload["warning"] = serde_json::Value::String(w);
+        }
         Ok(payload.to_string())
     }
 
@@ -220,6 +258,32 @@ impl Session {
                 height,
                 rgba,
             }))
+    }
+
+    /// Export compact interleaved `(du, dv)` RG32F warp grid of the manual Liquify field
+    /// for 120 FPS WebGL2 GPU preview and mesh visualization.
+    pub fn liquify_warp_grid(&self, max_edge: u32) -> Result<Option<(u32, u32, Vec<f32>)>> {
+        self.cancel.check()?;
+        Ok(self.liquify.export_warp_grid(max_edge))
+    }
+
+    /// Return the pre-liquify preview RGBA frame (cached base + repair strokes, NO manual liquify)
+    /// so the WebGL2 renderer can warp it directly on the GPU at 120 FPS without double-warping.
+    pub fn liquify_base_frame(&mut self) -> Result<Option<OverlayFrame>> {
+        self.cancel.check()?;
+        let Some((_, w, h, buf)) = self.base_preview_cache.as_ref() else {
+            return Ok(None);
+        };
+        let (width, height) = (*w, *h);
+        let mut rgba = buf.clone();
+        if self.repair.is_active() {
+            self.repair.apply_full(&mut rgba, width, height);
+        }
+        Ok(Some(OverlayFrame {
+            width,
+            height,
+            rgba,
+        }))
     }
     pub fn repair_command(&mut self, json: &str) -> Result<String> {
         self.cancel.check()?;

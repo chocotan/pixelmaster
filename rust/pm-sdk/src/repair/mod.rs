@@ -325,6 +325,82 @@ impl RepairState {
         Ok(())
     }
 
+    /// Compute asymmetric pixel padding `(pad_left, pad_top, pad_right, pad_bottom)` required
+    /// when rendering a 100% region tile `[origin_x..origin_x+w, origin_y..origin_y+h]` so
+    /// repair/clone strokes overlapping the tile can sample their source pixels across tile
+    /// boundaries without edge clamping artifacts.
+    pub fn padding_for_region(
+        &self,
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        full_w: u32,
+        full_h: u32,
+    ) -> (u32, u32, u32, u32) {
+        if self.ops.is_empty() || width == 0 || height == 0 || full_w == 0 || full_h == 0 {
+            return (0, 0, 0, 0);
+        }
+        let fw = full_w as f32;
+        let fh = full_h as f32;
+        let min_dim = fw.min(fh);
+        let rx0 = origin_x as f32;
+        let ry0 = origin_y as f32;
+        let rx1 = (origin_x + width) as f32;
+        let ry1 = (origin_y + height) as f32;
+
+        let mut pad_l = 0u32;
+        let mut pad_t = 0u32;
+        let mut pad_r = 0u32;
+        let mut pad_b = 0u32;
+
+        for op in &self.ops {
+            let RepairOp::Stroke(stroke) = op else {
+                continue;
+            };
+            if stroke.points.is_empty() {
+                continue;
+            }
+            let r = (stroke.radius * min_dim).max(1.5);
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for p in &stroke.points {
+                let px = p[0] * fw;
+                let py = p[1] * fh;
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+            let heal_margin = if stroke.mode != RepairMode::Stamp {
+                (r * 0.5 + 8.0).min(48.0)
+            } else {
+                4.0
+            };
+            let reach = r + heal_margin;
+            if max_x + reach < rx0 || min_x - reach > rx1 || max_y + reach < ry0 || min_y - reach > ry1 {
+                continue;
+            }
+            let [off_u, off_v] = stroke.source_offset.unwrap_or([2.4 * stroke.radius, 0.0]);
+            let dx = off_u * fw;
+            let dy = off_v * fh;
+
+            // Source pixels needed for this stroke cover [min_x-reach+dx .. max_x+reach+dx].
+            let need_l = (rx0 - ((min_x - reach).min(min_x - reach + dx))).ceil().max(0.0) as u32;
+            let need_t = (ry0 - ((min_y - reach).min(min_y - reach + dy))).ceil().max(0.0) as u32;
+            let need_r = (((max_x + reach).max(max_x + reach + dx)) - rx1).ceil().max(0.0) as u32;
+            let need_b = (((max_y + reach).max(max_y + reach + dy)) - ry1).ceil().max(0.0) as u32;
+
+            pad_l = pad_l.max(need_l);
+            pad_t = pad_t.max(need_t);
+            pad_r = pad_r.max(need_r);
+            pad_b = pad_b.max(need_b);
+        }
+        (pad_l, pad_t, pad_r, pad_b)
+    }
+
     /// Apply all repair operations sequentially in-place to a full RGBA8 image.
     pub fn apply_full(&mut self, rgba: &mut [u8], width: u32, height: u32) {
         if self.ops.is_empty() || width < 2 || height < 2 {
@@ -497,6 +573,13 @@ pub fn find_best_source_offset(rgba: &[u8], w: u32, h: u32, stroke: &RepairStrok
     }
     let target_mean = target_luma_sum / target_ring.len().max(1) as f32;
 
+    // Precompute polyline points in pixel space for self-overlap rejection
+    let stroke_px: Vec<[f32; 2]> = stroke
+        .points
+        .iter()
+        .map(|p| [p[0] * wf, p[1] * hf])
+        .collect();
+
     let mut best_score = f32::INFINITY;
     let mut best_dx = (2.4 * search_r).min(wf * 0.25);
     let mut best_dy = 0.0f32;
@@ -517,6 +600,10 @@ pub fn find_best_source_offset(rgba: &[u8], w: u32, h: u32, stroke: &RepairStrok
             {
                 continue;
             }
+            // Reject candidates whose patch overlaps the stroke's own damaged region.
+            if dist_to_polyline(sx, sy, &stroke_px) < r * 1.45 {
+                continue;
+            }
             let mut err = 0.0f32;
             for &(ox, oy, tc) in &target_ring {
                 let sc = sample_rgb_f32(rgba, w as usize, h as usize, sx + ox, sy + oy);
@@ -525,23 +612,27 @@ pub fn find_best_source_offset(rgba: &[u8], w: u32, h: u32, stroke: &RepairStrok
                 let d2 = tc[2] - sc[2].sqrt();
                 err += d0 * d0 + d1 * d1 + d2 * d2;
             }
-            // Prefer smooth interiors that match target border luminance (avoid copying another spot!)
+            // Prefer smooth interiors that match target border luminance AND penalize strong
+            // internal edges (avoids copying eyebrows, eyelashes, or crisp clothing seams).
             let mut inner_pen = 0.0f32;
+            let mut grad_pen = 0.0f32;
+            let g_step = (r * 0.18).clamp(1.0, 4.0);
             for &ir in &inner_radii {
                 for b in 0..12 {
                     let bang = (b as f32) * std::f32::consts::TAU / 12.0;
-                    let sc = sample_rgb_f32(
-                        rgba,
-                        w as usize,
-                        h as usize,
-                        sx + bang.cos() * ir,
-                        sy + bang.sin() * ir,
-                    );
+                    let px = sx + bang.cos() * ir;
+                    let py = sy + bang.sin() * ir;
+                    let sc = sample_rgb_f32(rgba, w as usize, h as usize, px, py);
                     let dl = sc[1].sqrt() - target_mean;
                     inner_pen += dl * dl;
+                    let sc_x = sample_rgb_f32(rgba, w as usize, h as usize, px + g_step, py);
+                    let sc_y = sample_rgb_f32(rgba, w as usize, h as usize, px, py + g_step);
+                    let gx = sc_x[1] - sc[1];
+                    let gy = sc_y[1] - sc[1];
+                    grad_pen += gx * gx + gy * gy;
                 }
             }
-            let score = err + inner_pen * 0.5;
+            let score = err + inner_pen * 0.5 + grad_pen * 0.85;
             if score < best_score {
                 best_score = score;
                 best_dx = dx;
@@ -598,9 +689,8 @@ fn apply_single_stroke(
     }
 
     let heal_mode = stroke.mode != RepairMode::Stamp;
-    let sigma_full = (r * 0.55).max(1.5);
     let pad = if heal_mode {
-        (r + (sigma_full * 2.5).min(96.0)).ceil()
+        (r + (r * 0.45 + 6.0).min(48.0)).ceil()
     } else {
         (r + 2.0).ceil()
     };
@@ -673,37 +763,12 @@ fn apply_single_stroke(
         return;
     }
 
-    // Seamless Healing (Spot / Patch):
-    // Compute outside-ring color difference `diff = (dst - sampled) * outside` and smoothly
-    // interpolate it across the masked interior via separable Gaussian blur (exact `remove.h` math).
-    // Downsample the blur grid when `sigma_full > 16` so large full-res brushes remain < 5ms.
-    let ds = ((sigma_full / 14.0).ceil() as usize).clamp(1, 8);
-    let bw = rw.div_ceil(ds).max(1);
-    let bh = rh.div_ceil(ds).max(1);
-    let mut diff_r = vec![0.0f32; bw * bh];
-    let mut diff_g = vec![0.0f32; bw * bh];
-    let mut diff_b = vec![0.0f32; bw * bh];
-    let mut diff_w = vec![0.0f32; bw * bh];
-
-    for ly in 0..rh {
-        let by = ly / ds;
-        for lx in 0..rw {
-            let idx = ly * rw + lx;
-            if alpha[idx] < 0.02 {
-                let bidx = by * bw + (lx / ds);
-                diff_r[bidx] += dest_orig[idx][0] - sampled[idx][0];
-                diff_g[bidx] += dest_orig[idx][1] - sampled[idx][1];
-                diff_b[bidx] += dest_orig[idx][2] - sampled[idx][2];
-                diff_w[bidx] += 1.0;
-            }
-        }
-    }
-
-    let sigma_b = (sigma_full / ds as f32).max(1.2);
-    gaussian_blur_2d(&mut diff_r, bw, bh, sigma_b);
-    gaussian_blur_2d(&mut diff_g, bw, bh, sigma_b);
-    gaussian_blur_2d(&mut diff_b, bw, bh, sigma_b);
-    gaussian_blur_2d(&mut diff_w, bw, bh, sigma_b);
+    // Seamless Poisson Healing (Spot / Patch):
+    // Solve Laplace's equation Delta(C) = 0 on the masked interior with exact Dirichlet boundary
+    // C = (dest - sampled) on the surrounding ring (Membrane Interpolation / Poisson Cloning).
+    // Preserves 100% of high-frequency source texture with zero halo across sharp lighting gradients.
+    let (ds, gw, gh, c_field) =
+        poisson::solve_harmonic_correction(rw, rh, &alpha, &dest_orig, &sampled, r);
 
     for ly in 0..rh {
         let fy = (ly as f32 + 0.5) / ds as f32 - 0.5;
@@ -713,16 +778,16 @@ fn apply_single_stroke(
             if a <= 1e-4 {
                 continue;
             }
-            let fx = (lx as f32 + 0.5) / ds as f32 - 0.5;
-            let w_val = sample_f32_bilinear(&diff_w, bw, bh, fx, fy).max(1e-4);
-            let cr = sample_f32_bilinear(&diff_r, bw, bh, fx, fy) / w_val;
-            let cg = sample_f32_bilinear(&diff_g, bw, bh, fx, fy) / w_val;
-            let cb = sample_f32_bilinear(&diff_b, bw, bh, fx, fy) / w_val;
-
+            let corr = if ds == 1 {
+                c_field[ly * gw + lx]
+            } else {
+                let fx = (lx as f32 + 0.5) / ds as f32 - 0.5;
+                poisson::sample_rgb3_bilinear(&c_field, gw, gh, fx, fy)
+            };
             let rep = [
-                (sampled[idx][0] + cr).clamp(0.0, 1.0),
-                (sampled[idx][1] + cg).clamp(0.0, 1.0),
-                (sampled[idx][2] + cb).clamp(0.0, 1.0),
+                (sampled[idx][0] + corr[0]).clamp(0.0, 1.0),
+                (sampled[idx][1] + corr[1]).clamp(0.0, 1.0),
+                (sampled[idx][2] + corr[2]).clamp(0.0, 1.0),
             ];
             let dst = dest_orig[idx];
             let out_off = ((by0 + ly) * w + (bx0 + lx)) * 4;
@@ -812,65 +877,8 @@ fn sample_rgb_f32(rgba: &[u8], w: usize, h: usize, x: f32, y: f32) -> [f32; 3] {
     out
 }
 
-#[inline]
-fn sample_f32_bilinear(buf: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
-    let sx = x.clamp(0.0, (w - 1) as f32);
-    let sy = y.clamp(0.0, (h - 1) as f32);
-    let x0 = sx.floor() as usize;
-    let y0 = sy.floor() as usize;
-    let x1 = (x0 + 1).min(w - 1);
-    let y1 = (y0 + 1).min(h - 1);
-    let tx = sx - x0 as f32;
-    let ty = sy - y0 as f32;
-    let top = buf[y0 * w + x0] + (buf[y0 * w + x1] - buf[y0 * w + x0]) * tx;
-    let bot = buf[y1 * w + x0] + (buf[y1 * w + x1] - buf[y1 * w + x0]) * tx;
-    top + (bot - top) * ty
-}
-
-fn gaussian_blur_2d(buf: &mut [f32], w: usize, h: usize, sigma: f32) {
-    let radius = ((sigma * 2.5).ceil() as usize).clamp(1, 48);
-    let mut kernel = Vec::with_capacity(radius * 2 + 1);
-    let inv2s2 = 1.0 / (2.0 * sigma * sigma);
-    let mut sum = 0.0f32;
-    for i in -(radius as i32)..=(radius as i32) {
-        let v = (-(i * i) as f32 * inv2s2).exp();
-        kernel.push(v);
-        sum += v;
-    }
-    for v in &mut kernel {
-        *v /= sum;
-    }
-
-    let mut tmp = vec![0.0f32; w * h];
-    let max_x = (w as i32) - 1;
-    let max_y = (h as i32) - 1;
-    let r = radius as i32;
-
-    for y in 0..h {
-        let row = y * w;
-        for x in 0..w {
-            let mut acc = 0.0f32;
-            for k in -r..=r {
-                let sx = (x as i32 + k).clamp(0, max_x) as usize;
-                acc += buf[row + sx] * kernel[(k + r) as usize];
-            }
-            tmp[row + x] = acc;
-        }
-    }
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = 0.0f32;
-            for k in -r..=r {
-                let sy = (y as i32 + k).clamp(0, max_y) as usize;
-                acc += tmp[sy * w + x] * kernel[(k + r) as usize];
-            }
-            buf[y * w + x] = acc;
-        }
-    }
-}
-
-
 mod codec;
+mod poisson;
 use codec::{decode_rgba_png_b64, encode_rgba_png_b64};
 
 #[cfg(test)]

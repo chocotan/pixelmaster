@@ -34,6 +34,8 @@ export interface LiveGpuBlend {
 export interface LiveGpuPreview {
   colorDelta?: LiveGpuColorDelta | null;
   warpGrid?: LiveGpuWarpGrid | null;
+  /** Optional pre-warp RGBA base frame used by manual Liquify so multi-stroke GPU preview never double-warps. */
+  warpBase?: { width: number; height: number; rgba: Uint8Array } | null;
   blend?: LiveGpuBlend | null;
 }
 
@@ -272,6 +274,7 @@ export function initWebGl2(canvas: HTMLCanvasElement): GlState | null {
 
 export const LIQUIFY_MODES = [
   { id: 'push', label: '推拉' },
+  { id: 'pushLeft', label: '向左推' },
   { id: 'reconstruct', label: '重建' },
   { id: 'twirl', label: '旋转' },
   { id: 'pucker', label: '缩小' },
@@ -367,7 +370,15 @@ export function drawViewportCanvas(opts: DrawViewportOptions): void {
     gl.useProgram(st.program);
     gl.bindVertexArray(st.vao);
 
-    if (afterFrame && afterFrame.rgba.length === afterFrame.width * afterFrame.height * 4) {
+    const warpBase = liveGpuPreview?.warpBase ?? null;
+    const useWarpBase = Boolean(
+      warpBase &&
+        liveGpuPreview?.warpGrid &&
+        warpBase.rgba.length === warpBase.width * warpBase.height * 4,
+    );
+    if (useWarpBase && warpBase) {
+      uploadSlot(gl, 0, st.after, warpBase.width, warpBase.height, warpBase.rgba, magFilter);
+    } else if (afterFrame && afterFrame.rgba.length === afterFrame.width * afterFrame.height * 4) {
       uploadSlot(gl, 0, st.after, afterFrame.width, afterFrame.height, afterFrame.rgba, magFilter);
     } else {
       uploadSlot(gl, 0, st.after, width, height, rgba, magFilter);
@@ -494,7 +505,7 @@ export function drawViewportCanvas(opts: DrawViewportOptions): void {
     gl.disable(gl.SCISSOR_TEST);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    if (compareMode !== 'before' && regionTiles.length > 0 && !hasBlend) {
+    if (compareMode !== 'before' && regionTiles.length > 0 && !hasBlend && !useWarpBase) {
       const activeKeys = new Set<string>();
       gl.enable(gl.SCISSOR_TEST);
       gl.uniform1i(st.uHasRegion, 1);

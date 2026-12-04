@@ -1,7 +1,9 @@
 import React from 'react';
-import type { CanvasToolMode } from '../../types/editor';
+import type { CanvasToolMode, RenderFrame } from '../../types/editor';
 import type { TuringUiState } from '../../state/turingUiState';
 import type { CustomMaskUiState } from '../../state/customMasks';
+import type { LiveGpuWarpGrid } from './webglRenderer';
+import { LiveBrushPreviewCanvas } from './LiveBrushPreviewCanvas';
 
 export type MaskDragState =
   | { kind: 'brush'; points: Array<[number, number]> }
@@ -10,6 +12,7 @@ export type MaskDragState =
   | null;
 
 interface BrushAndMaskOverlayProps {
+  afterFrame: RenderFrame | null;
   frameWidth: number;
   frameHeight: number;
   canvasTool: CanvasToolMode;
@@ -18,6 +21,8 @@ interface BrushAndMaskOverlayProps {
   repairRadiusNorm: number;
   repairDrag: { points: Array<[number, number]>; offset?: [number, number] } | null;
   repairSource: [number, number] | null;
+  activeRepairOffset: [number, number] | null;
+  liquifyWarpGrid: LiveGpuWarpGrid | null;
   toolHover: [number, number] | null;
   maskDrawArmed: boolean;
   customMaskUi: CustomMaskUiState;
@@ -27,6 +32,7 @@ interface BrushAndMaskOverlayProps {
 
 export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.memo(
   ({
+    afterFrame,
     frameWidth,
     frameHeight,
     canvasTool,
@@ -35,6 +41,8 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
     repairRadiusNorm,
     repairDrag,
     repairSource,
+    activeRepairOffset,
+    liquifyWarpGrid,
     toolHover,
     maskDrawArmed,
     customMaskUi,
@@ -62,30 +70,47 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
       (canvasTool === 'liquify' ? liquifyRadiusNorm : repairRadiusNorm) * minEdge;
     const liveSourcePt =
       canvasTool === 'remove' && (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch')
-        ? repairDrag?.offset && toolHover
-          ? ([toolHover[0] + repairDrag.offset[0], toolHover[1] + repairDrag.offset[1]] as [number, number])
+        ? activeRepairOffset && toolHover
+          ? ([toolHover[0] + activeRepairOffset[0], toolHover[1] + activeRepairOffset[1]] as [number, number])
           : repairSource
         : null;
 
     return (
       <>
         {showBrush && (
+          <LiveBrushPreviewCanvas
+            afterFrame={afterFrame}
+            frameWidth={svgW}
+            frameHeight={svgH}
+            canvasTool={canvasTool}
+            turingUi={turingUi}
+            repairRadiusNorm={repairRadiusNorm}
+            repairDrag={repairDrag}
+            activeRepairOffset={activeRepairOffset}
+            toolHover={toolHover}
+            liquifyWarpGrid={liquifyWarpGrid}
+          />
+        )}
+        {showBrush && (
           <svg
             viewBox={`0 0 ${svgW} ${svgH}`}
             className="absolute inset-0 w-full h-full pointer-events-none"
           >
-            {canvasTool === 'remove' && repairDrag && repairDrag.points.length > 0 && (
-              <path
-                d={repairDrag.points
-                  .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt[0] * svgW} ${pt[1] * svgH}`)
-                  .join(' ')}
-                fill="none"
-                stroke="rgba(238, 43, 91, 0.50)"
-                strokeWidth={Math.max(4, repairRadiusNorm * 2 * minEdge)}
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            )}
+            {canvasTool === 'remove' &&
+              turingUi.repairMode === 'spot' &&
+              repairDrag &&
+              repairDrag.points.length > 0 && (
+                <path
+                  d={repairDrag.points
+                    .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt[0] * svgW} ${pt[1] * svgH}`)
+                    .join(' ')}
+                  fill="none"
+                  stroke="rgba(238, 43, 91, 0.28)"
+                  strokeWidth={Math.max(2, repairRadiusNorm * 2 * minEdge)}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
             {canvasTool === 'remove' && turingUi.repairShowGuides && liveSourcePt && (
               <g>
                 {toolHover && (

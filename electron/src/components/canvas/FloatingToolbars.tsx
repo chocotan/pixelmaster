@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import type { CanvasToolMode, PresetItem } from '../../types/editor';
 import type { TuringUiState } from '../../state/turingUiState';
+import type { LiquifyAction } from '../../hooks/useManualTools';
 import { ResetSlider, TuringSwitch } from '../ResetSlider';
 import { LIQUIFY_MODES } from './webglRenderer';
 
@@ -28,10 +29,7 @@ interface TopLeftToolbarsProps {
   onClearRepairHint: () => void;
   onCanvasToolChange: (tool: CanvasToolMode) => void;
   onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
-  onLiquifyAction?: (
-    action: 'undo' | 'redo' | 'reset' | 'cancel' | 'commit' | 'pinEdges',
-    pinEdges?: boolean,
-  ) => void;
+  onLiquifyAction?: (action: LiquifyAction, pinEdges?: boolean) => void;
   onRepairAction?: (action: 'undo' | 'redo' | 'clear') => void;
   onOpenAiCreativeTab?: () => void;
 }
@@ -145,6 +143,38 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               onLiquifyAction?.('pinEdges', v);
             }}
           />
+          <TuringSwitch
+            label="显示网格"
+            checked={turingUi.liquifyShowMesh}
+            onChange={(v) => onUpdateTuringUi({ liquifyShowMesh: v })}
+          />
+          <div className="space-y-1 pt-0.5">
+            <div className="text-[10px] text-[#8E8E98]">AI 一键保护</div>
+            <div className="grid grid-cols-3 gap-1">
+              <button
+                type="button"
+                onClick={() => onLiquifyAction?.('freezeFace')}
+                className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] border border-[#2D2D36] text-[#D2D2DA] text-[10px]"
+              >
+                保护人脸
+              </button>
+              <button
+                type="button"
+                onClick={() => onLiquifyAction?.('freezeBackground')}
+                className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] border border-[#2D2D36] text-[#D2D2DA] text-[10px]"
+              >
+                保护背景
+              </button>
+              <button
+                type="button"
+                disabled={!liquifyStatus?.hasFreeze}
+                onClick={() => onLiquifyAction?.('clearFreeze')}
+                className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 border border-[#2D2D36] text-[#D2D2DA] text-[10px]"
+              >
+                清除冻结
+              </button>
+            </div>
+          </div>
           <div className="grid grid-cols-3 gap-1 pt-0.5">
             <button
               type="button"
@@ -302,6 +332,31 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
             defaultValue={85}
             onChange={(v) => onUpdateTuringUi({ repairPressure: v })}
           />
+          {(turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch') && (
+            <>
+              <TuringSwitch
+                label="对齐取样"
+                checked={turingUi.repairAligned}
+                onChange={(v) => onUpdateTuringUi({ repairAligned: v })}
+              />
+              <TuringSwitch
+                label="源纹理预览"
+                checked={turingUi.repairShowOverlay}
+                onChange={(v) => onUpdateTuringUi({ repairShowOverlay: v })}
+              />
+              {turingUi.repairShowOverlay && (
+                <ResetSlider
+                  label="预览透明度"
+                  value={turingUi.repairOverlayOpacity}
+                  min={15}
+                  max={90}
+                  step={5}
+                  defaultValue={55}
+                  onChange={(v) => onUpdateTuringUi({ repairOverlayOpacity: v })}
+                />
+              )}
+            </>
+          )}
           <TuringSwitch
             label="显示取样参考线"
             checked={turingUi.repairShowGuides}

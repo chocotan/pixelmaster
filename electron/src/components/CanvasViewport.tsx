@@ -13,6 +13,7 @@ import type { TuringUiState } from '../state/turingUiState';
 import type { CustomMaskGeometry, CustomMaskUiState } from '../state/customMasks';
 import { displayStraightenDeg } from '../state/cropMath';
 import { THEME_CHANGE_EVENT } from '../state/theme';
+import type { LiquifyAction } from '../hooks/useManualTools';
 import { CropOverlay } from './canvas/CropOverlay';
 import { AiCreativeOverlay } from './canvas/AiCreativeOverlay';
 import { MaskAndBrushOverlay } from './canvas/MaskAndBrushOverlay';
@@ -73,6 +74,7 @@ interface CanvasViewportProps {
   onAiPasserbyToggle?: (id: number) => void;
   onRemoveClick: (nx: number, ny: number) => void;
   liquifyStatus?: { active: boolean; hasFreeze: boolean; canUndo: boolean; canRedo: boolean };
+  liquifyMeshGrid?: LiveGpuWarpGrid | null;
   repairStatus?: { active: boolean; count: number; canUndo: boolean; canRedo: boolean };
   onLiquifyStrokeBegin?: () => void;
   onLiquifyDabs?: (
@@ -90,10 +92,7 @@ interface CanvasViewportProps {
     }>,
     interactive: boolean,
   ) => void;
-  onLiquifyAction?: (
-    action: 'undo' | 'redo' | 'reset' | 'cancel' | 'commit' | 'pinEdges',
-    pinEdges?: boolean,
-  ) => void;
+  onLiquifyAction?: (action: LiquifyAction, pinEdges?: boolean) => void;
   onRepairStroke?: (stroke: {
     mode: 'spot' | 'patch' | 'stamp';
     blendMode: 'normal' | 'multiply' | 'screen' | 'darken' | 'lighten';
@@ -154,6 +153,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onAiPasserbyToggle,
   onRemoveClick,
   liquifyStatus,
+  liquifyMeshGrid = null,
   repairStatus,
   onLiquifyStrokeBegin,
   onLiquifyDabs,
@@ -475,6 +475,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               )}
 
               <MaskAndBrushOverlay
+                afterFrame={afterFrame}
                 frameWidth={primaryFrame.width}
                 frameHeight={primaryFrame.height}
                 canvasTool={canvasTool}
@@ -483,6 +484,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 repairRadiusNorm={ix.repairRadiusNorm}
                 repairDrag={ix.repairDrag}
                 repairSource={ix.repairSource}
+                activeRepairOffset={ix.activeRepairOffset}
+                liquifyWarpGrid={liveGpuPreview?.warpGrid ?? liquifyMeshGrid}
                 toolHover={ix.toolHover}
                 maskDrawArmed={maskDrawArmed}
                 customMaskUi={customMaskUi}

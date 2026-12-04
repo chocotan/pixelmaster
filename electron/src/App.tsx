@@ -186,6 +186,7 @@ export const App: React.FC = () => {
     regionLoading,
     setRegionLoading,
     liveGpuPreview,
+    setLiveGpuPreview,
     originalHist,
     setOriginalHist,
     rendering,
@@ -240,6 +241,7 @@ export const App: React.FC = () => {
   const {
     liquifyStatus,
     setLiquifyStatus,
+    liquifyMeshGrid,
     repairStatus,
     setRepairStatus,
     resetManualToolsState,
@@ -270,6 +272,7 @@ export const App: React.FC = () => {
     setHistoryByPhoto,
     setAfterFrame,
     setOverlayFrame,
+    setLiveGpuPreview,
     setErrorMsg,
     clearRegionTiles,
     getDraftMaxEdge,
@@ -655,6 +658,7 @@ export const App: React.FC = () => {
     setLocalCurves,
     setPhotos,
     setRepairStatus,
+    setLiquifyStatus,
     setPointPicking,
     setSyncScope,
     setSyncOpen,
@@ -790,6 +794,7 @@ export const App: React.FC = () => {
             onUpdateTuringUi={updateTuringUi}
             onCanvasToolChange={handleCanvasToolChange}
             liquifyStatus={liquifyStatus}
+            liquifyMeshGrid={liquifyMeshGrid}
             repairStatus={repairStatus}
             onLiquifyStrokeBegin={handleLiquifyStrokeBegin}
             onLiquifyDabs={handleLiquifyDabs}

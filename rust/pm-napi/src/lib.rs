@@ -451,6 +451,35 @@ impl PixelMasterBridge {
         .await
     }
     #[napi]
+    pub async fn liquify_warp_grid(&self, max_edge: Option<u32>) -> Result<Option<WarpGridOutput>> {
+        self.with_session(move |s| {
+            Ok(s.liquify_warp_grid(max_edge.unwrap_or(128))?
+                .map(|(width, height, floats)| {
+                    let mut bytes = Vec::with_capacity(floats.len() * 4);
+                    for v in floats {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    WarpGridOutput {
+                        width,
+                        height,
+                        data: Buffer::from(bytes),
+                    }
+                }))
+        })
+        .await
+    }
+    #[napi]
+    pub async fn liquify_base_frame(&self) -> Result<Option<OverlayOutput>> {
+        self.with_session(move |s| {
+            Ok(s.liquify_base_frame()?.map(|f| OverlayOutput {
+                width: f.width,
+                height: f.height,
+                rgba: Buffer::from(f.rgba),
+            }))
+        })
+        .await
+    }
+    #[napi]
     pub async fn compute_warp_grid(
         &self,
         base_params_json: String,

@@ -119,6 +119,63 @@ pub fn build_local_overlay_rgba(
     Some((analysis.proxy_width, analysis.proxy_height, rgba))
 }
 
+/// Build single-channel `0..255` alpha mask covering all detected faces (skin + facial features)
+/// for one-click AI Face Freeze inside manual Liquify.
+pub fn build_face_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u32, Vec<u8>)> {
+    let w = analysis.proxy_width as usize;
+    let h = analysis.proxy_height as usize;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    if let Some(bank) = analysis.local_tone_bank.as_deref() {
+        if bank.len() == w * h * 68 {
+            let mut mask = vec![0u8; w * h];
+            for (i, pixel) in bank.chunks_exact(68).enumerate() {
+                let mut v = 0u8;
+                for slot in 0..4 {
+                    let base = slot * 17;
+                    for sem in [3usize, 6, 7, 8, 9, 10, 13, 14, 15, 16] {
+                        v = v.max(pixel[base + sem]);
+                    }
+                }
+                mask[i] = v;
+            }
+            if mask.iter().any(|&v| v > 8) {
+                return Some((analysis.proxy_width, analysis.proxy_height, mask));
+            }
+        }
+    }
+    if let Some(rgba) = analysis.face_mask_rgba.as_deref() {
+        if rgba.len() == w * h * 4 {
+            let mask: Vec<u8> = rgba
+                .chunks_exact(4)
+                .map(|p| p[0].max(p[1]))
+                .collect();
+            if mask.iter().any(|&v| v > 8) {
+                return Some((analysis.proxy_width, analysis.proxy_height, mask));
+            }
+        }
+    }
+    None
+}
+
+/// Build single-channel `0..255` alpha mask covering the background (channel 11 in `local_tone_bank`)
+/// for one-click AI Background Freeze inside manual Liquify.
+pub fn build_background_freeze_mask(analysis: &PhotoAnalysis) -> Option<(u32, u32, Vec<u8>)> {
+    let bank = analysis.local_tone_bank.as_deref()?;
+    let w = analysis.proxy_width as usize;
+    let h = analysis.proxy_height as usize;
+    if w == 0 || h == 0 || bank.len() != w * h * 68 {
+        return None;
+    }
+    let mask: Vec<u8> = bank.chunks_exact(68).map(|p| p[11]).collect();
+    if mask.iter().any(|&v| v > 8) {
+        Some((analysis.proxy_width, analysis.proxy_height, mask))
+    } else {
+        None
+    }
+}
+
 pub fn liquify_params_from_adjust(params: &AdjustParams) -> LiquifyParams {
     LiquifyParams {
         face_slim: params.face_slim,

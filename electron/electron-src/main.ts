@@ -50,6 +50,8 @@ interface NativeAddon {
     applyRemoveOperation(operationJson: string): Promise<number>;
     liquifyCommand(commandJson: string): Promise<string>;
     liquifyFreezeOverlay(): Promise<{ width: number; height: number; rgba: Buffer } | null>;
+    liquifyWarpGrid(maxEdge?: number | null): Promise<{ width: number; height: number; data: Buffer } | null>;
+    liquifyBaseFrame(): Promise<{ width: number; height: number; rgba: Buffer } | null>;
     computeWarpGrid(
       baseParamsJson: string,
       liveParamsJson: string,
@@ -382,6 +384,28 @@ export function registerIpc() {
   ipcMain.handle('pm:liquifyFreezeOverlay', async () => {
     const { bridge: b } = ensureBridge();
     const out = await b.liquifyFreezeOverlay();
+    if (!out) return null;
+    return {
+      width: out.width,
+      height: out.height,
+      rgba: new Uint8Array(out.rgba.buffer, out.rgba.byteOffset, out.rgba.byteLength),
+    };
+  });
+
+  ipcMain.handle('pm:liquifyWarpGrid', async (_e, maxEdge?: number) => {
+    const { bridge: b } = ensureBridge();
+    const out = await b.liquifyWarpGrid(maxEdge ?? 128);
+    if (!out) return null;
+    return {
+      width: out.width,
+      height: out.height,
+      data: new Uint8Array(out.data.buffer, out.data.byteOffset, out.data.byteLength),
+    };
+  });
+
+  ipcMain.handle('pm:liquifyBaseFrame', async () => {
+    const { bridge: b } = ensureBridge();
+    const out = await b.liquifyBaseFrame();
     if (!out) return null;
     return {
       width: out.width,

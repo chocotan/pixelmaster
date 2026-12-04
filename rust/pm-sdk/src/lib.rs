@@ -555,36 +555,60 @@ impl Session {
             w = ((w as f64 * scale).floor() as u32).clamp(1, max_w);
             h = ((h as f64 * scale).floor() as u32).clamp(1, max_h);
         }
-        // Pad the fetched region by the maximum manual liquify displacement so 100% zoom tiles
-        // sample across tile boundaries seamlessly without edge clamping artifacts.
-        let (pad_x, pad_y) = if !neutral && self.liquify.is_active() {
+        // Pad the fetched region by BOTH manual repair source reach (asymmetric) AND manual
+        // liquify displacement (symmetric) so 100% zoom tiles sample across tile boundaries
+        // seamlessly without edge clamping artifacts.
+        let (mut pad_l, mut pad_t, mut pad_r, mut pad_b) = (0u32, 0u32, 0u32, 0u32);
+        if !neutral && self.repair.is_active() {
+            let (rl, rt, rr, rb) =
+                self.repair
+                    .padding_for_region(ox, oy, w, h, full_width, full_height);
+            pad_l = pad_l.max(rl.min(384));
+            pad_t = pad_t.max(rt.min(384));
+            pad_r = pad_r.max(rr.min(384));
+            pad_b = pad_b.max(rb.min(384));
+        }
+        if !neutral && self.liquify.is_active() {
             let (max_du, max_dv) = self.liquify.max_displacement_uv();
             if max_du > 1e-6 || max_dv > 1e-6 {
-                let mut px = ((max_du * full_width as f32).ceil() as u32 + 4).min(192);
-                let mut py = ((max_dv * full_height as f32).ceil() as u32 + 4).min(192);
-                // Keep padded dimensions within cap_w / cap_h and MAX_PREVIEW_PIXELS.
-                let max_extra_w = cap_w.saturating_sub(w) / 2;
-                let max_extra_h = cap_h.saturating_sub(h) / 2;
-                px = px.min(max_extra_w);
-                py = py.min(max_extra_h);
-                while u64::from(w + px * 2) * u64::from(h + py * 2)
-                    > pm_render_contract::MAX_PREVIEW_PIXELS
-                    && (px > 0 || py > 0)
-                {
-                    px /= 2;
-                    py /= 2;
-                }
-                (px, py)
-            } else {
-                (0, 0)
+                let px = ((max_du * full_width as f32).ceil() as u32 + 4).min(192);
+                let py = ((max_dv * full_height as f32).ceil() as u32 + 4).min(192);
+                pad_l = pad_l.max(px);
+                pad_r = pad_r.max(px);
+                pad_t = pad_t.max(py);
+                pad_b = pad_b.max(py);
             }
-        } else {
-            (0, 0)
-        };
-        let fetch_ox = ox.saturating_sub(pad_x);
-        let fetch_oy = oy.saturating_sub(pad_y);
-        let fetch_x1 = (ox + w + pad_x).min(full_width);
-        let fetch_y1 = (oy + h + pad_y).min(full_height);
+        }
+        // Clamp asymmetric padding cleanly within image bounds, cap_w/cap_h, and MAX_PREVIEW_PIXELS.
+        pad_l = pad_l.min(ox);
+        pad_t = pad_t.min(oy);
+        pad_r = pad_r.min(full_width.saturating_sub(ox + w));
+        pad_b = pad_b.min(full_height.saturating_sub(oy + h));
+        let max_extra_w = cap_w.saturating_sub(w);
+        if pad_l + pad_r > max_extra_w {
+            let scale = max_extra_w as f64 / (pad_l + pad_r).max(1) as f64;
+            pad_l = ((pad_l as f64) * scale).floor() as u32;
+            pad_r = max_extra_w.saturating_sub(pad_l).min(pad_r);
+        }
+        let max_extra_h = cap_h.saturating_sub(h);
+        if pad_t + pad_b > max_extra_h {
+            let scale = max_extra_h as f64 / (pad_t + pad_b).max(1) as f64;
+            pad_t = ((pad_t as f64) * scale).floor() as u32;
+            pad_b = max_extra_h.saturating_sub(pad_t).min(pad_b);
+        }
+        while u64::from(w + pad_l + pad_r) * u64::from(h + pad_t + pad_b)
+            > pm_render_contract::MAX_PREVIEW_PIXELS
+            && (pad_l > 0 || pad_r > 0 || pad_t > 0 || pad_b > 0)
+        {
+            pad_l /= 2;
+            pad_r /= 2;
+            pad_t /= 2;
+            pad_b /= 2;
+        }
+        let fetch_ox = ox - pad_l;
+        let fetch_oy = oy - pad_t;
+        let fetch_x1 = (ox + w + pad_r).min(full_width);
+        let fetch_y1 = (oy + h + pad_b).min(full_height);
         let fetch_w = (fetch_x1 - fetch_ox).clamp(1, cap_w);
         let fetch_h = (fetch_y1 - fetch_oy).clamp(1, cap_h);
         let padded = fetch_ox != ox || fetch_oy != oy || fetch_w != w || fetch_h != h;

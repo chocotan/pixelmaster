@@ -31,7 +31,7 @@ import {
   type SyncGroups,
   type SyncScope,
 } from '../utils/syncSettings';
-import type { RepairStatus } from './useManualTools';
+import type { LiquifyStatus, RepairStatus } from './useManualTools';
 
 export interface UseHistoryAndSyncOptions {
   defaultParams: AdjustParams | null;
@@ -58,6 +58,7 @@ export interface UseHistoryAndSyncOptions {
   setLocalCurves: React.Dispatch<React.SetStateAction<Record<string, CurveBank>>>;
   setPhotos: React.Dispatch<React.SetStateAction<PhotoRecord[]>>;
   setRepairStatus: React.Dispatch<React.SetStateAction<RepairStatus>>;
+  setLiquifyStatus: React.Dispatch<React.SetStateAction<LiquifyStatus>>;
   setPointPicking: React.Dispatch<React.SetStateAction<boolean>>;
   setSyncScope: React.Dispatch<React.SetStateAction<SyncScope>>;
   setSyncOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -115,6 +116,7 @@ export function useHistoryAndSync({
   setLocalCurves,
   setPhotos,
   setRepairStatus,
+  setLiquifyStatus,
   setPointPicking,
   setSyncScope,
   setSyncOpen,
@@ -131,29 +133,52 @@ export function useHistoryAndSync({
   selectPhoto,
   showToast,
 }: UseHistoryAndSyncOptions) {
-  const syncNativeRepairDelta = useCallback(
-    async (delta: number, snapParams: AdjustParams, snapCurves: CurveBank) => {
-      if (delta === 0) {
+  const syncNativeManualDeltas = useCallback(
+    async (
+      repairDelta: number,
+      liquifyDelta: number,
+      snapParams: AdjustParams,
+      snapCurves: CurveBank,
+    ) => {
+      if (repairDelta === 0 && liquifyDelta === 0) {
         void scheduleRender(snapParams, snapCurves, compareMode);
         return;
       }
       const epoch = photoEpoch.current;
-      const action = delta > 0 ? 'redo' : 'undo';
-      const steps = Math.abs(delta);
       try {
-        let lastSt: Record<string, unknown> | null = null;
-        for (let i = 0; i < steps; i++) {
-          const raw = await window.pixelmaster.repairCommand(JSON.stringify({ action }));
-          if (epoch !== photoEpoch.current) return;
-          lastSt = JSON.parse(raw) as Record<string, unknown>;
+        if (repairDelta !== 0) {
+          const action = repairDelta > 0 ? 'redo' : 'undo';
+          let lastSt: Record<string, unknown> | null = null;
+          for (let i = 0; i < Math.abs(repairDelta); i++) {
+            const raw = await window.pixelmaster.repairCommand(JSON.stringify({ action }));
+            if (epoch !== photoEpoch.current) return;
+            lastSt = JSON.parse(raw) as Record<string, unknown>;
+          }
+          if (lastSt) {
+            setRepairStatus({
+              active: Boolean(lastSt.active),
+              count: Number(lastSt.count ?? 0),
+              canUndo: Boolean(lastSt.canUndo),
+              canRedo: Boolean(lastSt.canRedo),
+            });
+          }
         }
-        if (lastSt) {
-          setRepairStatus({
-            active: Boolean(lastSt.active),
-            count: Number(lastSt.count ?? 0),
-            canUndo: Boolean(lastSt.canUndo),
-            canRedo: Boolean(lastSt.canRedo),
-          });
+        if (liquifyDelta !== 0) {
+          const action = liquifyDelta > 0 ? 'redo' : 'undo';
+          let lastSt: Record<string, unknown> | null = null;
+          for (let i = 0; i < Math.abs(liquifyDelta); i++) {
+            const raw = await window.pixelmaster.liquifyCommand(JSON.stringify({ action }));
+            if (epoch !== photoEpoch.current) return;
+            lastSt = JSON.parse(raw) as Record<string, unknown>;
+          }
+          if (lastSt) {
+            setLiquifyStatus({
+              active: Boolean(lastSt.active),
+              hasFreeze: Boolean(lastSt.hasFreeze),
+              canUndo: Boolean(lastSt.canUndo),
+              canRedo: Boolean(lastSt.canRedo),
+            });
+          }
         }
         clearRegionTiles();
         void scheduleRender(snapParams, snapCurves, compareMode, localCurvesRef.current, true);
@@ -168,6 +193,7 @@ export function useHistoryAndSync({
       photoEpoch,
       localCurvesRef,
       setRepairStatus,
+      setLiquifyStatus,
       setErrorMsg,
     ],
   );
@@ -181,6 +207,12 @@ export function useHistoryAndSync({
         next.cursor,
         'repair',
       );
+      const liquifyDelta = countNativeStepsCrossed(
+        activeHistory.steps,
+        activeHistory.cursor,
+        next.cursor,
+        'liquify',
+      );
       const snap = next.steps[next.cursor];
       setHistoryByPhoto((prev) => ({ ...prev, [activePhoto.path]: next }));
       setParams(snap.params);
@@ -190,7 +222,7 @@ export function useHistoryAndSync({
           i === activeIndex ? { ...p, params: snap.params, curves: snap.curves } : p,
         ),
       );
-      void syncNativeRepairDelta(repairDelta, snap.params, snap.curves);
+      void syncNativeManualDeltas(repairDelta, liquifyDelta, snap.params, snap.curves);
     },
     [
       activePhoto,
@@ -200,7 +232,7 @@ export function useHistoryAndSync({
       setParams,
       setCurves,
       setPhotos,
-      syncNativeRepairDelta,
+      syncNativeManualDeltas,
     ],
   );
 

@@ -125,11 +125,19 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
   const [maskHover, setMaskHover] = useState<[number, number] | null>(null);
   const [toolHover, setToolHover] = useState<[number, number] | null>(null);
   const [repairSource, setRepairSource] = useState<[number, number] | null>(null);
+  const [repairAlignedOffset, setRepairAlignedOffset] = useState<[number, number] | null>(null);
   const [repairSourceHint, setRepairSourceHint] = useState<string | null>(null);
   const [repairDrag, setRepairDrag] = useState<{
     points: Array<[number, number]>;
     offset?: [number, number];
   } | null>(null);
+
+  // Reset locked aligned offset whenever user switches aligned mode or exits remove tool
+  useEffect(() => {
+    if (!turingUi.repairAligned || canvasTool !== 'remove') {
+      setRepairAlignedOffset(null);
+    }
+  }, [turingUi.repairAligned, canvasTool]);
   const [aiBoxDrag, setAiBoxDrag] = useState<{ start: [number, number]; end: [number, number] } | null>(null);
   const [maskDrag, setMaskDrag] = useState<MaskDragState>(null);
   const liquifyDragRef = useRef<{
@@ -314,13 +322,24 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
         const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
         onLiquifyStrokeBegin?.();
-        const mode: 'push' | 'reconstruct' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw' =
+        const mode:
+          | 'push'
+          | 'pushLeft'
+          | 'reconstruct'
+          | 'twirl'
+          | 'pucker'
+          | 'bloat'
+          | 'freeze'
+          | 'thaw' =
           e.altKey && turingUi.liquifyTool === 'bloat'
             ? 'pucker'
             : e.altKey && turingUi.liquifyTool === 'pucker'
               ? 'bloat'
               : turingUi.liquifyTool;
-        const dir = e.altKey && turingUi.liquifyTool === 'twirl' ? -1 : 1;
+        const dir =
+          e.altKey && (turingUi.liquifyTool === 'twirl' || turingUi.liquifyTool === 'pushLeft')
+            ? -1
+            : 1;
         const makeDab = (x: number, y: number, dx: number, dy: number) => ({
           mode,
           x,
@@ -333,7 +352,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
           direction: dir,
           pinEdges: turingUi.liquifyPinEdges,
         });
-        if (mode !== 'push') onLiquifyDabs?.([makeDab(nx, ny, 0, 0)], true);
+        if (mode !== 'push' && mode !== 'pushLeft') onLiquifyDabs?.([makeDab(nx, ny, 0, 0)], true);
         const timer =
           mode === 'twirl' || mode === 'pucker' || mode === 'bloat'
             ? window.setInterval(() => {
@@ -354,6 +373,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         if (e.button !== 0) return;
         if (e.altKey && (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch')) {
           setRepairSource([nx, ny]);
+          setRepairAlignedOffset(null);
           setRepairSourceHint(null);
           return;
         }
@@ -362,10 +382,17 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
           return;
         }
         setRepairSourceHint(null);
-        const offset: [number, number] | undefined =
-          repairSource && (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch')
-            ? [repairSource[0] - nx, repairSource[1] - ny]
-            : undefined;
+        let offset: [number, number] | undefined = undefined;
+        if (repairSource && (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch')) {
+          if (turingUi.repairAligned && repairAlignedOffset) {
+            offset = repairAlignedOffset;
+          } else {
+            offset = [repairSource[0] - nx, repairSource[1] - ny];
+            if (turingUi.repairAligned) {
+              setRepairAlignedOffset(offset);
+            }
+          }
+        }
         setRepairDrag({ points: [[nx, ny]], offset });
         setToolHover([nx, ny]);
         return;
@@ -452,7 +479,10 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
                 : drag.altKey && turingUi.liquifyTool === 'pucker'
                   ? 'bloat'
                   : turingUi.liquifyTool;
-            const dir = drag.altKey && turingUi.liquifyTool === 'twirl' ? -1 : 1;
+            const dir =
+              drag.altKey && (turingUi.liquifyTool === 'twirl' || turingUi.liquifyTool === 'pushLeft')
+                ? -1
+                : 1;
             const dabs = [];
             for (let k = 1; k <= nSteps; k++) {
               dabs.push({
@@ -627,6 +657,14 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     setStraightenLine(null);
   };
 
+  const activeRepairOffset: [number, number] | null =
+    repairDrag?.offset ??
+    (turingUi.repairAligned && repairAlignedOffset
+      ? repairAlignedOffset
+      : repairSource && toolHover
+        ? [repairSource[0] - toolHover[0], repairSource[1] - toolHover[1]]
+        : null);
+
   return {
     splitPos,
     panDrag,
@@ -635,6 +673,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     maskHover,
     toolHover,
     repairSource,
+    activeRepairOffset,
     repairSourceHint,
     setRepairSourceHint,
     repairDrag,
