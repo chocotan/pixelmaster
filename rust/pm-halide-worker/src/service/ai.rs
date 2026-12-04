@@ -127,13 +127,13 @@ pub(super) enum BuiltAiArtifact {
 
 #[cfg(feature = "halide-aot")]
 impl BuiltAiArtifact {
-    fn descriptor(&self) -> &AiArtifactDescriptor {
+    pub(super) fn descriptor(&self) -> &AiArtifactDescriptor {
         match self {
             Self::Mapping { descriptor, .. } | Self::Tensor { descriptor, .. } => descriptor,
         }
     }
 
-    fn as_fd(&self) -> SharedHandleRef<'_> {
+    pub(super) fn as_fd(&self) -> SharedHandleRef<'_> {
         match self {
             Self::Mapping { sealed, .. } => sealed.as_fd(),
             Self::Tensor { sealed, .. } => sealed.as_fd(),

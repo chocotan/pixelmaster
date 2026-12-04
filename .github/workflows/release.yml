@@ -103,6 +103,17 @@ jobs:
             "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           }
           "$vcpkgRoot\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          # Pin MSVC link.exe so Git Bash /usr/bin/link.exe never shadows it in bash steps.
+          $msvcLink = (Get-Command link.exe -All -ErrorAction SilentlyContinue | Where-Object { $_.Source -like '*Microsoft Visual Studio*' } | Select-Object -First 1).Source
+          if (-not $msvcLink -and $env:VCToolsInstallDir) {
+            $cand = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
+            if (Test-Path $cand) { $msvcLink = $cand }
+          }
+          if ($msvcLink) {
+            Write-Host "Pinned MSVC linker: $msvcLink"
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Append
+            "MSVC_LINK_DIR=$(Split-Path $msvcLink -Parent)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          }
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -179,6 +190,9 @@ jobs:
             --backend cpu \
             --out build/aot-cpu
           AOT_CPU_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-cpu"))')
+          if [ "${{ matrix.platform }}" = "windows" ] && [ -n "${MSVC_LINK_DIR:-}" ]; then
+            export PATH="$(cygpath -u "$MSVC_LINK_DIR"):$PATH"
+          fi
           PM_HALIDE_CROSS_AOT_DIR="$AOT_CPU_ABS" \
             cargo build --release --manifest-path rust/Cargo.toml \
             --target ${{ matrix.rust_target }} \
@@ -254,6 +268,9 @@ jobs:
             --backend cuda \
             --out build/aot-cuda
           AOT_CUDA_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-cuda"))')
+          if [ -n "${MSVC_LINK_DIR:-}" ]; then
+            export PATH="$(cygpath -u "$MSVC_LINK_DIR"):$PATH"
+          fi
           PM_HALIDE_CROSS_AOT_DIR="$AOT_CUDA_ABS" \
             cargo build --release --manifest-path rust/Cargo.toml \
             --target ${{ matrix.rust_target }} \

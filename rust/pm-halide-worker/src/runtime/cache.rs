@@ -1,6 +1,6 @@
 use super::*;
 #[cfg(feature = "halide-aot")]
-use super::ops::{char_array, check_native, metrics_from_native};
+use super::ops::check_native;
 
 #[cfg(feature = "halide-aot")]
 pub struct NativeSourceCache {
