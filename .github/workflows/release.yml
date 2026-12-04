@@ -89,7 +89,7 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake ninja-build nasm zlib1g-dev rpm
+          sudo apt-get install -y -qq libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake ninja-build nasm zlib1g-dev rpm patchelf
 
       - name: Install native dependencies (macOS)
         if: matrix.platform == 'macos'
@@ -236,12 +236,14 @@ jobs:
           python3 scripts/fetch-ort-runtime.py --platform ${{ matrix.platform }} --out electron/native
           ls -lh electron/native/
 
-      - name: Bundle Windows LibRaw DLL alongside native addon
-        if: matrix.platform == 'windows'
-        shell: pwsh
+      - name: Bundle native shared libraries (LibRaw + transitive deps) alongside native addon
+        shell: bash
         run: |
-          Copy-Item "$env:VCPKG_ROOT\installed\x64-windows\bin\*.dll" electron\native\ -ErrorAction SilentlyContinue
-          Get-ChildItem electron\native\ | Select-Object Name, Length
+          python3 scripts/bundle-native-deps.py \
+            --platform ${{ matrix.platform }} \
+            --binary electron/native/pm_napi.node \
+            --out electron/native
+          ls -lh electron/native/
 
       - name: Install Electron dependencies & build UI
         run: |
@@ -264,10 +266,18 @@ jobs:
           BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
           if [ "${{ matrix.platform }}" = "windows" ]; then
             cp "$BIN_DIR/pixelmaster.exe" electron/release/cli/
-            (cd electron/release/cli && 7z a "../PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.zip" pixelmaster.exe)
+            python3 scripts/bundle-native-deps.py \
+              --platform windows \
+              --binary electron/release/cli/pixelmaster.exe \
+              --out electron/release/cli
+            (cd electron/release/cli && 7z a "../PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.zip" .)
           else
             cp "$BIN_DIR/pixelmaster" electron/release/cli/
-            tar -czf "electron/release/PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C electron/release/cli pixelmaster
+            python3 scripts/bundle-native-deps.py \
+              --platform ${{ matrix.platform }} \
+              --binary electron/release/cli/pixelmaster \
+              --out electron/release/cli
+            tar -czf "electron/release/PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C electron/release/cli .
           fi
           rm -rf electron/release/cli
           ls -lh electron/release/
