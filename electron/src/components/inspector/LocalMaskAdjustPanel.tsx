@@ -81,16 +81,16 @@ export const LocalMaskAdjustPanel: React.FC<LocalMaskAdjustPanelProps> = React.m
   };
 
   return (
-    <div className="pt-2 border-t border-[#25252A] -mx-3">
-      <div className="flex items-center justify-between px-3 pb-2 border-b border-[#25252A]">
-        <span className="text-[11px] font-medium text-[#E4E4EA] truncate">
+    <div className="pt-2 border-t border-pm-border -mx-3">
+      <div className="flex items-center justify-between px-3 pb-2 border-b border-pm-border">
+        <span className="text-[11px] font-medium text-pm-text-1 truncate">
           局部调节 · {describeRecordName(record)}
         </span>
         <button
           type="button"
           onClick={() => onResetRecord(record)}
           title="重置当前蒙版局部参数"
-          className="text-[#7E7E8A] hover:text-[#EE2B5B] p-0.5 flex items-center gap-1 text-[10px]"
+          className="text-pm-text-muted hover:text-pm-accent p-0.5 flex items-center gap-1 text-[10px]"
         >
           <RotateCcw className="w-3 h-3" />
           <span>重置</span>

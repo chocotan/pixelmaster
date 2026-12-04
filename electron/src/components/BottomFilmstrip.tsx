@@ -89,9 +89,9 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
   const activeName = activePhoto ? pathBasename(activePhoto.path) : '';
 
   return (
-    <footer className="bg-[#18181A] border-t border-[#252529] shrink-0 select-none flex flex-col relative z-20">
+    <footer className="bg-pm-surface-2 border-t border-pm-border shrink-0 select-none flex flex-col relative z-20">
       {/* Toolbar Row */}
-      <div className="h-8 border-b border-[#232328] px-3 flex items-center justify-between gap-2 text-[11px] text-[#A6A6B2]">
+      <div className="h-8 border-b border-pm-border px-3 flex items-center justify-between gap-2 text-[11px] text-pm-text-2">
         <div className="flex items-center gap-1.5">
           {/* + Import Choice Popover */}
           <div className="relative">
@@ -101,8 +101,8 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
               title="添加图片或文件夹"
               className={`h-5 w-6 rounded flex items-center justify-center border transition ${
                 importMenuOpen
-                  ? 'bg-[#2C2C33] border-[#EE2B5B] text-white'
-                  : 'bg-[#242429] hover:bg-[#2E2E35] border-[#303038] text-[#D8D8E0]'
+                  ? 'bg-pm-hover border-pm-accent text-white'
+                  : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border-strong text-pm-text-1'
               }`}
             >
               <Plus className="w-3.5 h-3.5" />
@@ -110,7 +110,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
 
             {importMenuOpen && (
               <div
-                className="absolute left-0 bottom-7 w-36 rounded-lg bg-[#232328] border border-[#34343E] shadow-2xl py-1 z-50"
+                className="absolute left-0 bottom-7 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50"
                 onMouseLeave={() => setImportMenuOpen(false)}
               >
                 <button
@@ -119,9 +119,9 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                     setImportMenuOpen(false);
                     onAddPhotos();
                   }}
-                  className="w-full px-3 py-2 text-left text-xs text-[#ECECEF] hover:bg-[#303038] flex items-center gap-2"
+                  className="w-full px-3 py-2 text-left text-xs text-pm-text-1 hover:bg-pm-hover flex items-center gap-2"
                 >
-                  <ImagePlus className="w-3.5 h-3.5 text-[#EE2B5B]" />
+                  <ImagePlus className="w-3.5 h-3.5 text-pm-accent" />
                   <span>导入图片</span>
                 </button>
                 <button
@@ -130,9 +130,9 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                     setImportMenuOpen(false);
                     onAddFolder();
                   }}
-                  className="w-full px-3 py-2 text-left text-xs text-[#ECECEF] hover:bg-[#303038] flex items-center gap-2"
+                  className="w-full px-3 py-2 text-left text-xs text-pm-text-1 hover:bg-pm-hover flex items-center gap-2"
                 >
-                  <FolderOpen className="w-3.5 h-3.5 text-[#E5A93B]" />
+                  <FolderOpen className="w-3.5 h-3.5 text-pm-gold" />
                   <span>导入文件夹</span>
                 </button>
               </div>
@@ -144,9 +144,9 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
             <button
               type="button"
               onClick={() => setFilterMenuOpen((v) => !v)}
-              className="h-5 px-2 rounded bg-[#242429] hover:bg-[#2E2E35] border border-[#303038] flex items-center gap-1 text-[11px] text-[#D2D2DA]"
+              className="h-5 px-2 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border-strong flex items-center gap-1 text-[11px] text-pm-text-1"
             >
-              <Filter className="w-2.5 h-2.5 text-[#8E8E98]" />
+              <Filter className="w-2.5 h-2.5 text-pm-text-3" />
               <span>
                 {filterMode === 'all'
                   ? '所有'
@@ -157,7 +157,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
             </button>
             {filterMenuOpen && (
               <div
-                className="absolute left-0 bottom-6 w-24 rounded bg-[#222226] border border-[#32323A] shadow-xl py-1 z-50"
+                className="absolute left-0 bottom-6 w-24 rounded bg-pm-surface-3 border border-pm-border-strong shadow-xl py-1 z-50"
                 onMouseLeave={() => setFilterMenuOpen(false)}
               >
                 {(
@@ -176,8 +176,8 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                       setFilterMode(opt.id);
                       setFilterMenuOpen(false);
                     }}
-                    className={`w-full px-2.5 py-1 text-left text-[11px] hover:bg-[#2E2E35] ${
-                      filterMode === opt.id ? 'text-[#EE2B5B]' : 'text-[#D2D2DA]'
+                    className={`w-full px-2.5 py-1 text-left text-[11px] hover:bg-pm-hover ${
+                      filterMode === opt.id ? 'text-pm-accent' : 'text-pm-text-1'
                     }`}
                   >
                     {opt.label}
@@ -192,16 +192,16 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
             <button
               type="button"
               onClick={() => setSortMenuOpen((v) => !v)}
-              className="h-5 px-2 rounded bg-[#242429] hover:bg-[#2E2E35] border border-[#303038] flex items-center gap-1 text-[11px] text-[#D2D2DA]"
+              className="h-5 px-2 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border-strong flex items-center gap-1 text-[11px] text-pm-text-1"
             >
-              <ArrowUpDown className="w-2.5 h-2.5 text-[#8E8E98]" />
+              <ArrowUpDown className="w-2.5 h-2.5 text-pm-text-3" />
               <span>
                 {sortMode === 'name' ? '文件名' : sortMode === 'rating' ? '评分' : '导入顺序'}
               </span>
             </button>
             {sortMenuOpen && (
               <div
-                className="absolute left-0 bottom-6 w-24 rounded bg-[#222226] border border-[#32323A] shadow-xl py-1 z-50"
+                className="absolute left-0 bottom-6 w-24 rounded bg-pm-surface-3 border border-pm-border-strong shadow-xl py-1 z-50"
                 onMouseLeave={() => setSortMenuOpen(false)}
               >
                 {(
@@ -218,8 +218,8 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                       setSortMode(opt.id);
                       setSortMenuOpen(false);
                     }}
-                    className={`w-full px-2.5 py-1 text-left text-[11px] hover:bg-[#2E2E35] ${
-                      sortMode === opt.id ? 'text-[#EE2B5B]' : 'text-[#D2D2DA]'
+                    className={`w-full px-2.5 py-1 text-left text-[11px] hover:bg-pm-hover ${
+                      sortMode === opt.id ? 'text-pm-accent' : 'text-pm-text-1'
                     }`}
                   >
                     {opt.label}
@@ -229,7 +229,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
             )}
           </div>
 
-          <span className="text-[11px] text-[#7E7E88] pl-1">
+          <span className="text-[11px] text-pm-text-3 pl-1">
             已选 {selectedIndices.size > 0 ? selectedIndices.size : activeIndex >= 0 ? 1 : 0} 张 / 总数{photos.length}张
           </span>
 
@@ -240,8 +240,8 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
               title={`将当前照片的修图配置同步至其他照片 (${MOD_KEY_LABEL}+Shift+S)`}
               className={`h-5 px-2 rounded border flex items-center gap-1 text-[11px] transition ${
                 autoSync
-                  ? 'bg-[#1D2B22] border-[#356445] text-[#8CE6AA]'
-                  : 'bg-[#242429] hover:bg-[#2E2E35] border-[#303038] text-[#D2D2DA]'
+                  ? 'bg-pm-surface-3 border-[#356445] text-[#8CE6AA]'
+                  : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border-strong text-pm-text-1'
               }`}
             >
               <CopyCheck className="w-3 h-3" />
@@ -270,7 +270,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
               >
                 <Star
                   className={`w-3.5 h-3.5 ${
-                    filled ? 'fill-[#E5A93B] text-[#E5A93B]' : 'text-[#555560]'
+                    filled ? 'fill-[#E5A93B] text-pm-gold' : 'text-pm-text-muted'
                   }`}
                 />
               </button>
@@ -281,20 +281,20 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
         {/* Right: Filename + 选片 flag + EXIF + collapse */}
         <div className="flex items-center gap-2 min-w-0">
           {activeMeta && (
-            <span className="text-[10px] text-[#6E6E78] hidden xl:inline font-mono">
+            <span className="text-[10px] text-pm-text-muted hidden xl:inline font-mono">
               {activeMeta.width}×{activeMeta.height}
               {activeMeta.iso ? ` · ISO ${activeMeta.iso}` : ''}
             </span>
           )}
 
           {activeName && (
-            <span className="text-[11px] text-[#A6A6B2] truncate max-w-[150px]" title={activeName}>
+            <span className="text-[11px] text-pm-text-2 truncate max-w-[150px]" title={activeName}>
               {activeName}
             </span>
           )}
 
           {activePhoto && (
-            <div className="flex items-center bg-[#141416] border border-[#2C2C34] rounded p-0.5 gap-0.5">
+            <div className="flex items-center bg-pm-surface-1 border border-pm-border rounded p-0.5 gap-0.5">
               {(['picked', 'pending', 'rejected'] as PhotoPickFlag[]).map((f) => {
                 const selected = activeMetaState.flag === f;
                 return (
@@ -304,8 +304,8 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                     onClick={() => onSetPhotoMeta(activePhoto.path, { flag: f })}
                     className={`h-4 px-2 rounded text-[10px] transition ${
                       selected
-                        ? 'bg-[#282830] font-medium'
-                        : 'text-[#7E7E8A] hover:text-[#D2D2DA]'
+                        ? 'bg-pm-hover font-medium'
+                        : 'text-pm-text-muted hover:text-pm-text-1'
                     }`}
                     style={selected ? { color: FLAG_LABELS[f].color } : undefined}
                   >
@@ -320,7 +320,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
             type="button"
             onClick={() => setCollapsed((v) => !v)}
             title={collapsed ? '展开底部缩略图栏' : '收起底部缩略图栏'}
-            className="w-5 h-5 rounded hover:bg-[#26262C] flex items-center justify-center text-[#8E8E98] hover:text-white"
+            className="w-5 h-5 rounded hover:bg-pm-surface-3 flex items-center justify-center text-pm-text-3 hover:text-white"
           >
             {collapsed ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
           </button>
@@ -338,7 +338,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
           className="h-[82px] px-3 flex items-center gap-2 overflow-x-auto overflow-y-hidden"
         >
           {visibleIndices.length === 0 ? (
-            <div className="flex items-center gap-2 text-xs text-[#6C6C76]">
+            <div className="flex items-center gap-2 text-xs text-pm-text-muted">
               <span>
                 {photos.length === 0
                   ? '暂无照片，点击左侧「+」按钮导入图片或文件夹'
@@ -355,11 +355,11 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                   key={photo.path}
                   className={`group relative w-[64px] h-[64px] shrink-0 rounded overflow-hidden border-2 transition ${
                     active
-                      ? 'border-[#EE2B5B]'
+                      ? 'border-pm-accent'
                       : multiSelected
                         ? 'border-[#4A9EFF]'
-                        : 'border-transparent hover:border-[#4A4A54]'
-                  } bg-[#111113]`}
+                        : 'border-transparent hover:border-pm-border-strong'
+                  } bg-pm-surface-0`}
                 >
                   <button
                     type="button"
@@ -375,7 +375,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                     {thumb ? (
                       <img src={thumb} alt={name} className="w-full h-full object-cover" />
                     ) : (
-                      <ImageIcon className="w-5 h-5 text-[#40404E]" />
+                      <ImageIcon className="w-5 h-5 text-pm-text-muted" />
                     )}
                   </button>
                   {multiSelected && (
@@ -386,7 +386,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                   {(photo.manualLiquify || photo.manualRepair) && (
                     <span
                       title="包含手动液化/修补"
-                      className="pointer-events-none absolute bottom-1 right-1 w-1.5 h-1.5 rounded-full bg-[#E5A93B]"
+                      className="pointer-events-none absolute bottom-1 right-1 w-1.5 h-1.5 rounded-full bg-pm-gold"
                     />
                   )}
                   <span className="absolute bottom-0.5 left-1 text-[10px] font-mono text-white/90 drop-shadow">
@@ -399,7 +399,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                       onRemovePhoto(idx);
                     }}
                     title="移除照片"
-                    className="opacity-0 group-hover:opacity-100 absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/80 hover:bg-[#EE2B5B] text-white flex items-center justify-center transition"
+                    className="opacity-0 group-hover:opacity-100 absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/80 hover:bg-pm-accent text-white flex items-center justify-center transition"
                   >
                     <X className="w-2.5 h-2.5" />
                   </button>

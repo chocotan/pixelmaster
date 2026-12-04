@@ -191,11 +191,11 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
   return (
     <div className="flex flex-col">
       {/* Header + Histogram + Full/Local segmented switch */}
-      <div className="p-3 space-y-2.5 border-b border-[#25252A]">
+      <div className="p-3 space-y-2.5 border-b border-pm-border">
         <div className="flex items-center justify-between">
-          <h2 className="text-xs font-semibold text-[#F2F2F5]">图像调整</h2>
+          <h2 className="text-xs font-semibold text-pm-text-1">图像调整</h2>
           {frame && (
-            <span className="text-[10px] font-mono text-[#6E6E78]">{frame.gpuMs.toFixed(1)} ms</span>
+            <span className="text-[10px] font-mono text-pm-text-muted">{frame.gpuMs.toFixed(1)} ms</span>
           )}
         </div>
 
@@ -207,7 +207,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
         />
 
         <div className="flex items-center gap-1.5">
-          <div className="flex-1 grid grid-cols-2 bg-[#121214] border border-[#26262C] rounded p-0.5">
+          <div className="flex-1 grid grid-cols-2 bg-pm-stage border border-pm-border rounded p-0.5">
             <button
               type="button"
               onClick={() => {
@@ -217,8 +217,8 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
               }}
               className={`py-1 rounded text-[11px] transition ${
                 subMode === 'full'
-                  ? 'bg-[#2C2C33] text-white font-medium'
-                  : 'text-[#8C8C96] hover:text-[#D8D8E0]'
+                  ? 'bg-pm-hover text-white font-medium'
+                  : 'text-pm-text-3 hover:text-pm-text-1'
               }`}
             >
               全图调色
@@ -228,8 +228,8 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
               onClick={() => onSubModeChange('local')}
               className={`py-1 rounded text-[11px] transition ${
                 subMode === 'local'
-                  ? 'bg-[#2C2C33] text-white font-medium'
-                  : 'text-[#8C8C96] hover:text-[#D8D8E0]'
+                  ? 'bg-pm-hover text-white font-medium'
+                  : 'text-pm-text-3 hover:text-pm-text-1'
               }`}
             >
               局部调色
@@ -249,13 +249,13 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
                 title="蒙板列表 (Button_Layer)"
                 className={`relative w-7 h-7 rounded border flex items-center justify-center transition ${
                   subMode === 'local' && customMaskUi.layersViewOpen
-                    ? 'border-[#EE2B5B] bg-[#2D1820] text-[#EE2B5B]'
-                    : 'border-[#2A2A32] bg-[#141416] text-[#8C8C96] hover:text-white'
+                    ? 'border-pm-accent bg-pm-accent-soft text-pm-accent'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
                 }`}
               >
                 <Layers className="w-3.5 h-3.5" />
                 {totalMasks > 0 && (
-                  <span className="absolute -top-1.5 -right-1.5 min-w-[14px] h-[14px] px-0.5 rounded-full bg-[#EE2B5B] text-[9px] leading-[14px] text-white font-semibold text-center">
+                  <span className="absolute -top-1.5 -right-1.5 min-w-[14px] h-[14px] px-0.5 rounded-full bg-pm-accent text-[9px] leading-[14px] text-white font-semibold text-center">
                     {totalMasks}
                   </span>
                 )}
@@ -295,9 +295,9 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
       ) : (
         <div className="flex flex-col">
           {/* AI 智能调整（已暂时隐藏，详见根目录 ROADMAP.md）
-          <div className="px-3 py-2.5 border-b border-[#25252A] space-y-2">
+          <div className="px-3 py-2.5 border-b border-pm-border space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-[#D2D2DC]">AI 智能调整</span>
+              <span className="text-[11px] font-medium text-pm-text-1">AI 智能调整</span>
             </div>
 
             <TuringSwitch
@@ -319,8 +319,8 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
                       onClick={() => onUpdateTuringUi({ aiColorMode: m })}
                       className={`py-1 rounded text-[11px] border ${
                         turingUi.aiColorMode === m
-                          ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
-                          : 'border-[#2A2A32] bg-[#141416] text-[#9A9AA6]'
+                          ? 'border-pm-accent bg-pm-accent-soft text-white'
+                          : 'border-pm-border bg-pm-surface-1 text-pm-text-2'
                       }`}
                     >
                       {m === 'original' ? '偏好原图' : '标准'}
@@ -341,23 +341,23 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
 
             <div className="flex items-center justify-between pt-0.5">
               <div className="flex items-center gap-1.5">
-                <span className="text-[11px] text-[#B4B4C0]">AI对样追色</span>
+                <span className="text-[11px] text-pm-text-2">AI对样追色</span>
               </div>
               <button
                 type="button"
                 onClick={() => setAiMatchModal((v) => !v)}
-                className="h-6 px-3 rounded border border-[#EE2B5B] text-[11px] text-[#EAEAEF] hover:bg-[#EE2B5B]/15 transition"
+                className="h-6 px-3 rounded border border-pm-accent text-[11px] text-pm-text-1 hover:bg-pm-accent/15 transition"
               >
                 立即体验
               </button>
             </div>
             {aiMatchModal && (
-              <div className="rounded bg-[#141416] border border-[#EE2B5B]/45 p-2 text-[10px] text-[#B4B4C0] space-y-1.5">
+              <div className="rounded bg-pm-surface-1 border border-pm-accent/45 p-2 text-[10px] text-pm-text-2 space-y-1.5">
                 <div className="flex items-center gap-1 text-white font-medium">
-                  <Sparkles className="w-3 h-3 text-[#EE2B5B]" />
+                  <Sparkles className="w-3 h-3 text-pm-accent" />
                   <span>AI 对样追色</span>
                 </div>
-                <p className="text-[#8E8E98] leading-snug">
+                <p className="text-pm-text-3 leading-snug">
                   可导入参考样片，自动提取影调与色彩风格。
                 </p>
               </div>
@@ -396,14 +396,14 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
             onReset={() => onUpdateTuringUi({ filterId: 'none', filterIntensity: 80 })}
           >
             <div className="space-y-2 pt-1">
-              <div className="grid grid-cols-2 bg-[#121214] border border-[#26262C] rounded p-0.5">
+              <div className="grid grid-cols-2 bg-pm-stage border border-pm-border rounded p-0.5">
                 {(['recommended', 'recent'] as const).map((t) => (
                   <button
                     key={t}
                     type="button"
                     onClick={() => onUpdateTuringUi({ filterTab: t })}
                     className={`py-1 rounded text-[11px] ${
-                      turingUi.filterTab === t ? 'bg-[#2C2C33] text-white' : 'text-[#8C8C96]'
+                      turingUi.filterTab === t ? 'bg-pm-hover text-white' : 'text-pm-text-3'
                     }`}
                   >
                     {t === 'recommended' ? '推荐' : '最近使用'}
@@ -418,8 +418,8 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
                     onClick={() => onUpdateTuringUi({ filterCategory: cat })}
                     className={`px-2 py-0.5 rounded text-[10px] border transition ${
                       turingUi.filterCategory === cat
-                        ? 'border-[#52525E] bg-[#26262C] text-white'
-                        : 'border-[#25252A] bg-[#141416] text-[#8E8E98] hover:text-white'
+                        ? 'border-pm-border-strong bg-pm-surface-3 text-white'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
                     }`}
                   >
                     {cat}
@@ -430,26 +430,26 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
                 <button
                   type="button"
                   onClick={() => onUpdateTuringUi({ filterId: 'none' })}
-                  className={`rounded overflow-hidden border p-1 flex flex-col items-center gap-1 bg-[#141416] ${
-                    turingUi.filterId === 'none' ? 'border-[#EE2B5B]' : 'border-[#26262C]'
+                  className={`rounded overflow-hidden border p-1 flex flex-col items-center gap-1 bg-pm-surface-1 ${
+                    turingUi.filterId === 'none' ? 'border-pm-accent' : 'border-pm-border'
                   }`}
                 >
-                  <div className="w-full aspect-square rounded bg-[#1D1D22] flex items-center justify-center text-[#7E7E8A] text-sm">
+                  <div className="w-full aspect-square rounded bg-pm-surface-2 flex items-center justify-center text-pm-text-muted text-sm">
                     ⊘
                   </div>
-                  <span className="text-[10px] text-[#C4C4CE]">无</span>
+                  <span className="text-[10px] text-pm-text-2">无</span>
                 </button>
                 {(FILTER_PRESETS[turingUi.filterCategory] ?? []).map((item) => (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => onUpdateTuringUi({ filterId: item.id })}
-                    className={`rounded overflow-hidden border p-1 flex flex-col items-center gap-1 bg-[#141416] ${
-                      turingUi.filterId === item.id ? 'border-[#EE2B5B]' : 'border-[#26262C]'
+                    className={`rounded overflow-hidden border p-1 flex flex-col items-center gap-1 bg-pm-surface-1 ${
+                      turingUi.filterId === item.id ? 'border-pm-accent' : 'border-pm-border'
                     }`}
                   >
                     <div className="w-full aspect-square rounded" style={{ background: item.gradient }} />
-                    <span className="text-[10px] text-[#C4C4CE] truncate w-full text-center">
+                    <span className="text-[10px] text-pm-text-2 truncate w-full text-center">
                       {item.name}
                     </span>
                   </button>
@@ -689,7 +689,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
               }}
             />
             {curveTab === 'param' && (
-              <div className="pt-1 border-t border-[#242429]">
+              <div className="pt-1 border-t border-pm-border">
                 {(
                   [
                     { label: '高光', idx: 3 },

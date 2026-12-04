@@ -77,7 +77,7 @@ export const HslGrid: React.FC<HslGridProps> = ({ params, hslRows, onChange, onH
 
   return (
     <div className="space-y-1.5">
-      <div className="grid grid-cols-3 gap-1 bg-[#121214] p-0.5 rounded border border-[#26262C]">
+      <div className="grid grid-cols-3 gap-1 bg-pm-stage p-0.5 rounded border border-pm-border">
         {COMP_TABS.map((t) => {
           const active = compIdx === t.idx;
           return (
@@ -87,8 +87,8 @@ export const HslGrid: React.FC<HslGridProps> = ({ params, hslRows, onChange, onH
               onClick={() => setCompIdx(t.idx)}
               className={`py-1 rounded text-[11px] transition ${
                 active
-                  ? 'bg-[#2C2C33] text-white font-medium border border-[#44444F]'
-                  : 'text-[#8C8C96] hover:text-[#E6E6EC] border border-transparent'
+                  ? 'bg-pm-hover text-white font-medium border border-pm-border-strong'
+                  : 'text-pm-text-3 hover:text-pm-text-1 border border-transparent'
               }`}
             >
               {t.label}

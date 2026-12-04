@@ -189,7 +189,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
     <div className="flex h-full shrink-0">
       {/* Main Inspector Body (316px) */}
       {!collapsed && (
-        <aside className="w-[316px] bg-[#1A1A1C] border-l border-[#252529] flex flex-col shrink-0 min-h-0">
+        <aside className="w-[316px] bg-pm-surface-2 border-l border-pm-border flex flex-col shrink-0 min-h-0">
           <div className="flex-1 overflow-y-auto min-h-0">
             {tab === 'adjust' && (
               <AdjustTab
@@ -269,7 +269,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             )}
 
             {tab === 'crop' && (
-              <Suspense fallback={<div className="p-4 text-xs text-[#7E7E8A]">加载构图工具...</div>}>
+              <Suspense fallback={<div className="p-4 text-xs text-pm-text-muted">加载构图工具...</div>}>
                 <CompositionTab
                   params={params}
                   activeMeta={activeMeta}
@@ -287,7 +287,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             )}
 
             {tab === 'aiCreative' && (
-              <Suspense fallback={<div className="p-4 text-xs text-[#7E7E8A]">加载 AI 创意...</div>}>
+              <Suspense fallback={<div className="p-4 text-xs text-pm-text-muted">加载 AI 创意...</div>}>
                 <AiCreativeTab
                   hasPhoto={hasPhoto}
                   turingUi={turingUi}
@@ -322,13 +322,13 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       )}
 
       {/* Far-Right Vertical Icon Rail (42px) */}
-      <nav className="w-[42px] bg-[#18181A] border-l border-[#252529] py-2 flex flex-col items-center justify-between shrink-0 select-none">
+      <nav className="w-[42px] bg-pm-surface-2 border-l border-pm-border py-2 flex flex-col items-center justify-between shrink-0 select-none">
         <div className="flex flex-col items-center gap-1.5 w-full px-1">
           {RAIL_ITEMS.map((item) => {
             const active = tab === item.id && !collapsed;
             return (
               <React.Fragment key={item.id}>
-                {item.dividerBefore && <div className="w-5 h-px bg-[#2A2A32] my-1" />}
+                {item.dividerBefore && <div className="w-5 h-px bg-pm-hover my-1" />}
                 <button
                   type="button"
                   onClick={() => {
@@ -338,8 +338,8 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   title={item.label}
                   className={`w-8 h-8 rounded-md flex items-center justify-center transition ${
                     active
-                      ? 'bg-[#2C2C33] text-white'
-                      : 'text-[#848490] hover:bg-[#232328] hover:text-[#E2E2EA]'
+                      ? 'bg-pm-hover text-white'
+                      : 'text-pm-text-3 hover:bg-pm-surface-3 hover:text-pm-text-1'
                   }`}
                 >
                   {item.icon}
@@ -354,7 +354,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
           type="button"
           onClick={() => setCollapsed((v) => !v)}
           title={collapsed ? '展开右侧面板' : '收起右侧面板'}
-          className="w-7 h-7 rounded hover:bg-[#24242A] text-[#7E7E8A] hover:text-white flex items-center justify-center transition"
+          className="w-7 h-7 rounded hover:bg-pm-surface-3 text-pm-text-muted hover:text-white flex items-center justify-center transition"
         >
           <ChevronRight
             className={`w-3.5 h-3.5 transition-transform ${collapsed ? 'rotate-180' : ''}`}

@@ -46,13 +46,13 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
 
   return (
     <div className="p-3 space-y-2.5">
-      <div className="flex items-center justify-between pb-1.5 border-b border-[#25252A]">
+      <div className="flex items-center justify-between pb-1.5 border-b border-pm-border">
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={() => onUpdateCustomMaskUi((p) => ({ ...p, layersViewOpen: false }), false)}
             title="返回局部调色"
-            className="w-6 h-6 rounded hover:bg-[#25252B] text-[#D8D8E0] flex items-center justify-center"
+            className="w-6 h-6 rounded hover:bg-pm-surface-3 text-pm-text-1 flex items-center justify-center"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
           </button>
@@ -63,14 +63,14 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
           <button
             type="button"
             onClick={() => setDeleteMenuOpen((v) => !v)}
-            className="w-6 h-6 rounded hover:bg-[#25252B] text-[#9A9AA6] hover:text-white flex items-center justify-center"
+            className="w-6 h-6 rounded hover:bg-pm-surface-3 text-pm-text-2 hover:text-white flex items-center justify-center"
             title="蒙版菜单"
           >
             <MoreHorizontal className="w-3.5 h-3.5" />
           </button>
           {deleteMenuOpen && (
             <div
-              className="absolute right-0 top-7 w-32 rounded-lg bg-[#222226] border border-[#32323A] shadow-2xl py-1 z-50 text-[11px]"
+              className="absolute right-0 top-7 w-32 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]"
               onMouseLeave={() => setDeleteMenuOpen(false)}
             >
               <button
@@ -86,7 +86,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                   }
                   setDeleteMenuOpen(false);
                 }}
-                className="w-full px-3 py-1.5 text-left text-[#E4E4EA] hover:bg-[#2D2D35] disabled:opacity-40"
+                className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover disabled:opacity-40"
               >
                 删除当前蒙板
               </button>
@@ -96,7 +96,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                   onDeleteAllMasks();
                   setDeleteMenuOpen(false);
                 }}
-                className="w-full px-3 py-1.5 text-left text-[#EE2B5B] hover:bg-[#2D2D35]"
+                className="w-full px-3 py-1.5 text-left text-pm-accent hover:bg-pm-hover"
               >
                 删除所有蒙板
               </button>
@@ -113,10 +113,10 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
             onUpdateCustomMaskUi((p) => ({ ...p, layersViewOpen: false }), false);
             onBackToFull();
           }}
-          className="w-full px-2.5 py-2 rounded-md bg-[#141416] hover:bg-[#202026] border border-[#26262C] flex items-center justify-between text-xs text-[#E4E4EA]"
+          className="w-full px-2.5 py-2 rounded-md bg-pm-surface-1 hover:bg-pm-surface-3 border border-pm-border flex items-center justify-between text-xs text-pm-text-1"
         >
           <span>全图</span>
-          <span className="text-[10px] text-[#7E7E8A]">基础图层</span>
+          <span className="text-[10px] text-pm-text-muted">基础图层</span>
         </button>
 
         {/* Active AI semantic layers */}
@@ -137,8 +137,8 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
               onMouseLeave={() => onPreviewAiMaskOverlay(null)}
               className={`px-2.5 py-2 rounded-md border flex items-center justify-between gap-2 text-xs ${
                 isSelected
-                  ? 'border-[#EE2B5B] bg-[#26181E] text-white'
-                  : 'border-[#26262C] bg-[#141416] hover:bg-[#1E1E24] text-[#D8D8E0]'
+                  ? 'border-pm-accent bg-pm-surface-2 text-white'
+                  : 'border-pm-border bg-pm-surface-1 hover:bg-pm-surface-3 text-pm-text-1'
               }`}
             >
               <button
@@ -156,7 +156,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                 }}
                 className="flex-1 text-left flex items-center gap-1.5 min-w-0"
               >
-                <span className="px-1 py-px text-[9px] rounded border border-[#4E3C22] text-[#E5A93B] bg-[#241E14]">
+                <span className="px-1 py-px text-[9px] rounded border border-[#4E3C22] text-pm-gold bg-pm-surface-2">
                   AI
                 </span>
                 <span className="truncate">{describeRecordName(rec)}</span>
@@ -168,7 +168,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                   onResetRecord(rec);
                 }}
                 title="删除此 AI 蒙版"
-                className="text-[#7E7E8A] hover:text-[#EE2B5B] p-0.5"
+                className="text-pm-text-muted hover:text-pm-accent p-0.5"
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
@@ -185,8 +185,8 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
               key={`custom-${slotIdx}`}
               className={`px-2.5 py-2 rounded-md border flex items-center justify-between gap-2 text-xs ${
                 isSelected
-                  ? 'border-[#EE2B5B] bg-[#26181E] text-white'
-                  : 'border-[#26262C] bg-[#141416] hover:bg-[#1E1E24] text-[#D8D8E0]'
+                  ? 'border-pm-accent bg-pm-surface-2 text-white'
+                  : 'border-pm-border bg-pm-surface-1 hover:bg-pm-surface-3 text-pm-text-1'
               }`}
             >
               <button
@@ -204,11 +204,11 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                 }}
                 className="flex-1 text-left flex items-center gap-1.5 min-w-0"
               >
-                <span className="px-1 py-px text-[9px] rounded border border-[#3E3E48] text-[#9A9AA6]">
+                <span className="px-1 py-px text-[9px] rounded border border-pm-border-strong text-pm-text-2">
                   自定义
                 </span>
                 <span className="truncate">{customMaskUi.names[slotIdx]}</span>
-                <span className="text-[10px] text-[#7E7E8A]">({slot.components.length})</span>
+                <span className="text-[10px] text-pm-text-muted">({slot.components.length})</span>
               </button>
               <button
                 type="button"
@@ -220,19 +220,19 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                   }, true);
                 }}
                 title={slot.visible ? '隐藏蒙版' : '显示蒙版'}
-                className="text-[#9A9AA6] hover:text-white p-0.5"
+                className="text-pm-text-2 hover:text-white p-0.5"
               >
                 {slot.visible ? (
                   <Eye className="w-3.5 h-3.5" />
                 ) : (
-                  <EyeOff className="w-3.5 h-3.5 text-[#555560]" />
+                  <EyeOff className="w-3.5 h-3.5 text-pm-text-muted" />
                 )}
               </button>
               <button
                 type="button"
                 onClick={() => onDeleteCustomSlot(slotIdx)}
                 title="删除自定义蒙版"
-                className="text-[#7E7E8A] hover:text-[#EE2B5B] p-0.5"
+                className="text-pm-text-muted hover:text-pm-accent p-0.5"
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
@@ -241,7 +241,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
         })}
 
         {activeAiRecords.length === 0 && activeCustomSlots.length === 0 && (
-          <div className="py-6 text-center text-[11px] text-[#6E6E78]">
+          <div className="py-6 text-center text-[11px] text-pm-text-muted">
             暂无已激活的局部蒙版图层
           </div>
         )}

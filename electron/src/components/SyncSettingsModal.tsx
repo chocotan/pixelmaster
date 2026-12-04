@@ -93,16 +93,16 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-[500px] rounded-xl bg-[#1A1A1E] border border-[#2F2F38] shadow-2xl overflow-hidden flex flex-col"
+        className="w-full max-w-[500px] rounded-xl bg-pm-surface-2 border border-pm-border shadow-2xl overflow-hidden flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="px-4 py-3 border-b border-[#282830] flex items-center justify-between">
+        <div className="px-4 py-3 border-b border-pm-border flex items-center justify-between">
           <div className="flex items-center gap-2 min-w-0">
-            <CopyCheck className="w-4 h-4 text-[#EE2B5B] shrink-0" />
+            <CopyCheck className="w-4 h-4 text-pm-accent shrink-0" />
             <div className="min-w-0">
               <h3 className="text-sm font-semibold text-white">同步修图配置</h3>
-              <p className="text-[11px] text-[#8E8E98] truncate">
+              <p className="text-[11px] text-pm-text-3 truncate">
                 来源照片：{sourceName || `第 ${activeIndex + 1} 张`}
               </p>
             </div>
@@ -110,7 +110,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="w-7 h-7 rounded-md hover:bg-[#2A2A32] text-[#9A9AA6] hover:text-white flex items-center justify-center transition"
+            className="w-7 h-7 rounded-md hover:bg-pm-hover text-pm-text-2 hover:text-white flex items-center justify-center transition"
           >
             <X className="w-4 h-4" />
           </button>
@@ -118,20 +118,20 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
         <div className="p-4 space-y-4 max-h-[75vh] overflow-y-auto">
           {/* Auto-Sync toggle card */}
-          <div className="rounded-lg bg-[#141417] border border-[#2B2B33] p-3 flex items-center justify-between gap-3">
+          <div className="rounded-lg bg-pm-surface-1 border border-pm-border p-3 flex items-center justify-between gap-3">
             <div className="space-y-0.5">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-[#ECECEF]">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-pm-text-1">
                 <RefreshCw
-                  className={`w-3.5 h-3.5 ${autoSync ? 'text-[#4EC978]' : 'text-[#8E8E98]'}`}
+                  className={`w-3.5 h-3.5 ${autoSync ? 'text-pm-success' : 'text-pm-text-3'}`}
                 />
                 <span>开启自动同步</span>
                 {autoSync && (
-                  <span className="px-1.5 py-0.5 rounded bg-[#4EC978]/15 text-[#4EC978] text-[10px]">
+                  <span className="px-1.5 py-0.5 rounded bg-pm-success/15 text-pm-success text-[10px]">
                     已启用
                   </span>
                 )}
               </div>
-              <p className="text-[11px] text-[#848490]">
+              <p className="text-[11px] text-pm-text-3">
                 启用后，当前照片每次提交修图修改时，自动按下方勾选配置同步至目标照片
               </p>
             </div>
@@ -141,7 +141,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               aria-checked={autoSync}
               onClick={() => onAutoSyncChange(!autoSync)}
               className={`w-10 h-5 rounded-full transition relative shrink-0 ${
-                autoSync ? 'bg-[#4EC978]' : 'bg-[#32323C]'
+                autoSync ? 'bg-pm-success' : 'bg-pm-hover'
               }`}
             >
               <span
@@ -154,7 +154,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
 
           {/* Scope selector */}
           <div className="space-y-2">
-            <div className="text-xs font-medium text-[#D8D8E2]">同步目标范围</div>
+            <div className="text-xs font-medium text-pm-text-1">同步目标范围</div>
             <div className="grid grid-cols-3 gap-2">
               {(
                 [
@@ -173,17 +173,17 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     onClick={() => onScopeChange(opt.id)}
                     className={`rounded-lg border px-2.5 py-2 text-left transition ${
                       active
-                        ? 'bg-[#EE2B5B]/15 border-[#EE2B5B] text-white'
-                        : 'bg-[#141417] border-[#2A2A32] text-[#C8C8D4] hover:border-[#42424E]'
+                        ? 'bg-pm-accent/15 border-pm-accent text-white'
+                        : 'bg-pm-surface-1 border-pm-border text-pm-text-1 hover:border-pm-border-strong'
                     } disabled:opacity-40 disabled:cursor-not-allowed`}
                   >
                     <div className="text-xs font-medium">{opt.label}</div>
-                    <div className="text-[10px] text-[#8E8E98] mt-0.5">{opt.count} 张</div>
+                    <div className="text-[10px] text-pm-text-3 mt-0.5">{opt.count} 张</div>
                   </button>
                 );
               })}
             </div>
-            <p className="text-[10px] text-[#787884]">
+            <p className="text-[10px] text-pm-text-muted">
               提示：在底部缩略图栏按住 Ctrl / Shift 点击缩略图可多选照片
             </p>
           </div>
@@ -191,7 +191,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
           {/* Sync content checkboxes */}
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-xs font-medium text-[#D8D8E2]">同步内容</span>
+              <span className="text-xs font-medium text-pm-text-1">同步内容</span>
               <div className="flex items-center gap-2 text-[11px]">
                 <button
                   type="button"
@@ -205,11 +205,11 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       manual: true,
                     })
                   }
-                  className="text-[#A8A8B6] hover:text-white transition"
+                  className="text-pm-text-2 hover:text-white transition"
                 >
                   全选
                 </button>
-                <span className="text-[#3C3C46]">·</span>
+                <span className="text-pm-text-muted">·</span>
                 <button
                   type="button"
                   onClick={() =>
@@ -222,7 +222,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                       manual: false,
                     })
                   }
-                  className="text-[#A8A8B6] hover:text-white transition"
+                  className="text-pm-text-2 hover:text-white transition"
                 >
                   推荐默认
                 </button>
@@ -239,22 +239,22 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
                     onClick={() => toggleGroup(item.key)}
                     className={`w-full rounded-lg border px-3 py-2 text-left flex items-start gap-2.5 transition ${
                       checked
-                        ? 'bg-[#212128] border-[#3E3E4C]'
-                        : 'bg-[#141417] border-[#25252D] hover:border-[#343440]'
+                        ? 'bg-pm-surface-3 border-pm-border-strong'
+                        : 'bg-pm-surface-1 border-pm-border hover:border-pm-border-strong'
                     }`}
                   >
                     <span
                       className={`mt-0.5 w-4 h-4 rounded flex items-center justify-center shrink-0 border transition ${
                         checked
-                          ? 'bg-[#EE2B5B] border-[#EE2B5B] text-white'
-                          : 'bg-transparent border-[#4B4B58]'
+                          ? 'bg-pm-accent border-pm-accent text-white'
+                          : 'bg-transparent border-pm-border-strong'
                       }`}
                     >
                       {checked && <Check className="w-3 h-3 stroke-[2.5]" />}
                     </span>
                     <div className="min-w-0">
-                      <div className="text-xs font-medium text-[#ECECEF]">{item.label}</div>
-                      <div className="text-[10px] text-[#848490] leading-relaxed">{item.desc}</div>
+                      <div className="text-xs font-medium text-pm-text-1">{item.label}</div>
+                      <div className="text-[10px] text-pm-text-3 leading-relaxed">{item.desc}</div>
                     </div>
                   </button>
                 );
@@ -264,15 +264,15 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-4 py-3 border-t border-[#282830] bg-[#16161A] flex items-center justify-between gap-3">
-          <span className="text-[11px] text-[#8E8E98]">
+        <div className="px-4 py-3 border-t border-pm-border bg-pm-surface-1 flex items-center justify-between gap-3">
+          <span className="text-[11px] text-pm-text-3">
             {targetCount > 0 ? `将覆盖目标照片对应分组的参数` : '当前范围内无可同步的目标照片'}
           </span>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="h-8 px-3 rounded-md bg-[#26262E] hover:bg-[#32323C] text-xs text-[#D8D8E0] transition"
+              className="h-8 px-3 rounded-md bg-pm-surface-3 hover:bg-pm-hover text-xs text-pm-text-1 transition"
             >
               取消
             </button>
@@ -280,7 +280,7 @@ export const SyncSettingsModal: React.FC<SyncSettingsModalProps> = ({
               type="button"
               disabled={targetCount === 0 || !anyGroupSelected}
               onClick={onConfirm}
-              className="h-8 px-4 rounded-md bg-[#EE2B5B] hover:bg-[#FF3D6D] disabled:opacity-40 text-xs font-medium text-white transition"
+              className="h-8 px-4 rounded-md bg-pm-accent hover:bg-[#FF3D6D] disabled:opacity-40 text-xs font-medium text-white transition"
             >
               立即同步 ({targetCount} 张)
             </button>

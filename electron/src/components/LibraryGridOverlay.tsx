@@ -29,26 +29,26 @@ export const LibraryGridOverlay: React.FC<LibraryGridOverlayProps> = ({
   onSetPhotoMeta,
 }) => {
   return (
-    <div className="flex-1 bg-[#111113] overflow-y-auto p-6 select-none">
+    <div className="flex-1 bg-pm-surface-0 overflow-y-auto p-6 select-none">
       <div className="max-w-7xl mx-auto space-y-5">
         <div className="flex items-center justify-between">
           <div>
             <h2 className="text-sm font-semibold text-white">图库视图 · 共 {photos.length} 张照片</h2>
-            <p className="text-[11px] text-[#7E7E8A] mt-0.5">单击选中照片，双击照片卡片立即进入精修工作台</p>
+            <p className="text-[11px] text-pm-text-muted mt-0.5">单击选中照片，双击照片卡片立即进入精修工作台</p>
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onAddFolder}
-              className="h-8 px-3 rounded-md bg-[#202025] hover:bg-[#2A2A32] border border-[#2E2E36] text-xs text-[#D8D8E0] flex items-center gap-1.5"
+              className="h-8 px-3 rounded-md bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-xs text-pm-text-1 flex items-center gap-1.5"
             >
-              <FolderOpen className="w-3.5 h-3.5 text-[#E5A93B]" />
+              <FolderOpen className="w-3.5 h-3.5 text-pm-gold" />
               <span>导入文件夹</span>
             </button>
             <button
               type="button"
               onClick={onAddPhotos}
-              className="h-8 px-3.5 rounded-md bg-[#EE2B5B] hover:bg-[#FF3B6B] text-white text-xs font-medium flex items-center gap-1.5"
+              className="h-8 px-3.5 rounded-md bg-pm-accent hover:bg-pm-accent-hover text-white text-xs font-medium flex items-center gap-1.5"
             >
               <ImagePlus className="w-3.5 h-3.5" />
               <span>导入图片</span>
@@ -57,7 +57,7 @@ export const LibraryGridOverlay: React.FC<LibraryGridOverlayProps> = ({
         </div>
 
         {photos.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-[#2C2C34] bg-[#161618] py-24 flex flex-col items-center justify-center gap-3 text-[#7E7E8A]">
+          <div className="rounded-xl border border-dashed border-pm-border bg-pm-surface-1 py-24 flex flex-col items-center justify-center gap-3 text-pm-text-muted">
             <ImageIcon className="w-10 h-10 opacity-50" />
             <p className="text-xs">当前图库为空，请点击右上角导入图片或文件夹</p>
           </div>
@@ -73,15 +73,15 @@ export const LibraryGridOverlay: React.FC<LibraryGridOverlayProps> = ({
                   key={photo.path}
                   onClick={() => onSelectPhoto(idx)}
                   onDoubleClick={() => onEnterRetouch(idx)}
-                  className={`group rounded-lg overflow-hidden border-2 bg-[#18181A] cursor-pointer transition flex flex-col ${
-                    active ? 'border-[#EE2B5B]' : 'border-[#26262C] hover:border-[#4B4B58]'
+                  className={`group rounded-lg overflow-hidden border-2 bg-pm-surface-2 cursor-pointer transition flex flex-col ${
+                    active ? 'border-pm-accent' : 'border-pm-border hover:border-pm-border-strong'
                   }`}
                 >
-                  <div className="relative aspect-[4/3] bg-[#0B0B0D] flex items-center justify-center overflow-hidden">
+                  <div className="relative aspect-[4/3] bg-pm-surface-0 flex items-center justify-center overflow-hidden">
                     {thumb ? (
                       <img src={thumb} alt={name} className="w-full h-full object-cover" />
                     ) : (
-                      <ImageIcon className="w-6 h-6 text-[#40404E]" />
+                      <ImageIcon className="w-6 h-6 text-pm-text-muted" />
                     )}
                     <span className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded bg-black/70 text-[10px] font-mono text-white">
                       {idx + 1}
@@ -92,14 +92,14 @@ export const LibraryGridOverlay: React.FC<LibraryGridOverlayProps> = ({
                         e.stopPropagation();
                         onRemovePhoto(idx);
                       }}
-                      className="opacity-0 group-hover:opacity-100 absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 hover:bg-[#EE2B5B] text-white flex items-center justify-center transition"
+                      className="opacity-0 group-hover:opacity-100 absolute top-1.5 right-1.5 w-6 h-6 rounded-full bg-black/75 hover:bg-pm-accent text-white flex items-center justify-center transition"
                       title="移除"
                     >
                       <Trash2 className="w-3 h-3" />
                     </button>
                   </div>
                   <div className="p-2 space-y-1">
-                    <div className="text-[11px] text-[#EAEAEF] truncate" title={name}>
+                    <div className="text-[11px] text-pm-text-1 truncate" title={name}>
                       {name}
                     </div>
                     <div className="flex items-center justify-between">
@@ -115,7 +115,7 @@ export const LibraryGridOverlay: React.FC<LibraryGridOverlayProps> = ({
                           >
                             <Star
                               className={`w-2.5 h-2.5 ${
-                                star <= meta.rating ? 'fill-[#E5A93B] text-[#E5A93B]' : 'text-[#484854]'
+                                star <= meta.rating ? 'fill-[#E5A93B] text-pm-gold' : 'text-pm-text-muted'
                               }`}
                             />
                           </button>
@@ -124,10 +124,10 @@ export const LibraryGridOverlay: React.FC<LibraryGridOverlayProps> = ({
                       <span
                         className={`text-[10px] ${
                           meta.flag === 'picked'
-                            ? 'text-[#4EC978]'
+                            ? 'text-pm-success'
                             : meta.flag === 'rejected'
-                              ? 'text-[#EE2B5B]'
-                              : 'text-[#E5A93B]'
+                              ? 'text-pm-accent'
+                              : 'text-pm-gold'
                         }`}
                       >
                         {meta.flag === 'picked' ? '入选' : meta.flag === 'rejected' ? '淘汰' : '待定'}

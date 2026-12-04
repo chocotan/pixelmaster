@@ -1,18 +1,34 @@
 /* ============================================================================
  * PixelMaster Studio — Light Theme (Neutral Pro Photo Studio Palette)
  * Activated via <html data-theme="light">
+ *
+ * Surface, border, and text colors are driven natively by CSS custom properties
+ * mapped into Tailwind v4 `@theme inline` tokens in `index.css`.
  * ============================================================================ */
 
 :root[data-theme='light'] {
   color-scheme: light;
+  --pm-stage: #e6e6ec;
+  --pm-surface-0: #ebebf1;
+  --pm-surface-1: #f4f4f8;
+  --pm-surface-2: #ffffff;
+  --pm-surface-3: #ededf3;
+  --pm-hover: #e1e1eb;
+  --pm-border: #dcdce5;
+  --pm-border-strong: #c8c8d6;
+  --pm-text-1: #181820;
+  --pm-text-2: #484858;
+  --pm-text-3: #646476;
+  --pm-text-muted: #7c7c90;
   --pm-bg-canvas: #e6e6ec;
   --pm-bg-chrome: #ffffff;
   --pm-bg-panel: #f7f7fa;
   --pm-bg-elevated: #ffffff;
-  --pm-border: #dcdce5;
   --pm-accent: #ee2b5b;
   --pm-accent-hover: #d8204f;
+  --pm-accent-soft: #fdecef;
   --pm-gold: #b87c14;
+  --pm-success: #1f9d55;
   --pm-curve-grid: rgba(24, 24, 34, 0.11);
   --pm-curve-diag: rgba(24, 24, 34, 0.22);
   --pm-curve-rgb: #242430;
@@ -22,8 +38,8 @@
 }
 
 :root[data-theme='light'] body {
-  background: #f3f3f7;
-  color: #18181e;
+  background: var(--pm-surface-1);
+  color: var(--pm-text-1);
 }
 
 :root[data-theme='light'] ::-webkit-scrollbar-thumb {
@@ -43,7 +59,7 @@
 
 :root[data-theme='light'] input[type='range'].pm-range:hover::-webkit-slider-thumb,
 :root[data-theme='light'] input[type='range'].pm-range:active::-webkit-slider-thumb {
-  border-color: #ee2b5b;
+  border-color: var(--pm-accent);
   box-shadow: 0 0 0 2px rgba(238, 43, 91, 0.25);
 }
 
@@ -53,328 +69,24 @@
   color: #18181e;
 }
 
-/* ----------------------------------------------------------------------------
- * 1. Deep / Recessed Surfaces (#0B0B0D .. #141418)
- * ---------------------------------------------------------------------------- */
-[data-theme='light'] .bg-\[\#0B0B0D\],
-[data-theme='light'] .bg-\[\#0E0E10\],
-[data-theme='light'] .bg-\[\#101012\] {
-  background-color: #f0f0f5;
-}
-
-[data-theme='light'] .bg-\[\#111113\],
-[data-theme='light'] .bg-\[\#111114\],
-[data-theme='light'] .bg-\[\#121214\],
-[data-theme='light'] .bg-\[\#121215\],
-[data-theme='light'] .bg-\[\#131315\],
-[data-theme='light'] .bg-\[\#131316\] {
-  background-color: #ebebf1;
-}
-
-[data-theme='light'] .bg-\[\#141416\],
-[data-theme='light'] .bg-\[\#141417\],
-[data-theme='light'] .bg-\[\#141418\] {
-  background-color: #f2f2f6;
-}
-
 /* Main canvas stage in light mode: color-neutral studio gray */
 [data-theme='light'] .pm-canvas-stage {
-  background-color: #e6e6ec;
+  background-color: var(--pm-stage);
 }
 
-/* ----------------------------------------------------------------------------
- * 2. Chrome & Panel Surfaces (#151517 .. #1E1E25)
- * ---------------------------------------------------------------------------- */
-[data-theme='light'] .bg-\[\#151517\],
-[data-theme='light'] .bg-\[\#161618\],
-[data-theme='light'] .bg-\[\#16161A\],
-[data-theme='light'] .bg-\[\#17171C\] {
-  background-color: #f7f7fa;
-}
-
-[data-theme='light'] .bg-\[\#18181A\],
-[data-theme='light'] .bg-\[\#18181B\],
-[data-theme='light'] .bg-\[\#18181C\],
-[data-theme='light'] .bg-\[\#1A1A1C\],
-[data-theme='light'] .bg-\[\#1A1A1D\],
-[data-theme='light'] .bg-\[\#1A1A1E\] {
-  background-color: #ffffff;
-}
-
-[data-theme='light'] .bg-\[\#1C1C20\],
-[data-theme='light'] .bg-\[\#1C1C22\],
-[data-theme='light'] .bg-\[\#1D1D22\],
-[data-theme='light'] .bg-\[\#1D1D24\],
-[data-theme='light'] .bg-\[\#1E1E22\],
-[data-theme='light'] .bg-\[\#1E1E25\] {
-  background-color: #ffffff;
-}
-
-/* ----------------------------------------------------------------------------
- * 3. Elevated Controls / Pills / Cards / Popovers (#1F2428 .. #3A3A42)
- * ---------------------------------------------------------------------------- */
-[data-theme='light'] .bg-\[\#1F2428\],
-[data-theme='light'] .bg-\[\#202024\],
-[data-theme='light'] .bg-\[\#202025\],
-[data-theme='light'] .bg-\[\#212128\],
-[data-theme='light'] .bg-\[\#222226\],
-[data-theme='light'] .bg-\[\#222227\],
-[data-theme='light'] .bg-\[\#222228\],
-[data-theme='light'] .bg-\[\#22222A\],
-[data-theme='light'] .bg-\[\#232328\],
-[data-theme='light'] .bg-\[\#232329\],
-[data-theme='light'] .bg-\[\#242429\],
-[data-theme='light'] .bg-\[\#24242A\],
-[data-theme='light'] .bg-\[\#24242D\] {
-  background-color: #f4f4f8;
-}
-
-[data-theme='light'] .bg-\[\#25252B\],
-[data-theme='light'] .bg-\[\#25252C\],
-[data-theme='light'] .bg-\[\#25252D\],
-[data-theme='light'] .bg-\[\#26262C\],
-[data-theme='light'] .bg-\[\#26262E\],
-[data-theme='light'] .bg-\[\#282830\],
-[data-theme='light'] .bg-\[\#292930\],
-[data-theme='light'] .bg-\[\#2A2A32\],
-[data-theme='light'] .bg-\[\#2B2B31\],
-[data-theme='light'] .bg-\[\#2B2B32\],
-[data-theme='light'] .bg-\[\#2C2C33\],
-[data-theme='light'] .bg-\[\#2D2D33\],
-[data-theme='light'] .bg-\[\#2E2E36\],
-[data-theme='light'] .bg-\[\#32323C\],
-[data-theme='light'] .bg-\[\#35353C\],
-[data-theme='light'] .bg-\[\#3A3A42\] {
-  background-color: #e6e6ee;
-}
-
-/* Semi-transparent dark popovers (e.g. bg-[#18181A]/90, bg-[#1A1A1D]/92, bg-[#1F2428]/95) */
-[data-theme='light'] [class*='bg-[#18181A]/'],
-[data-theme='light'] [class*='bg-[#1A1A1C]/'],
-[data-theme='light'] [class*='bg-[#1A1A1D]/'],
-[data-theme='light'] [class*='bg-[#1E1E22]/'],
-[data-theme='light'] [class*='bg-[#1F2428]/'],
-[data-theme='light'] [class*='bg-[#141416]/'] {
-  background-color: rgba(255, 255, 255, 0.94);
-  box-shadow: 0 8px 24px rgba(18, 18, 28, 0.12);
-}
-
-/* ----------------------------------------------------------------------------
- * 4. Tinted Accent Surfaces (Rose / Amber / Emerald)
- * ---------------------------------------------------------------------------- */
-[data-theme='light'] .bg-\[\#1E1418\],
-[data-theme='light'] .bg-\[\#23171D\],
-[data-theme='light'] .bg-\[\#26181E\],
-[data-theme='light'] .bg-\[\#2A1820\],
-[data-theme='light'] .bg-\[\#2A1920\],
-[data-theme='light'] .bg-\[\#2B1720\],
-[data-theme='light'] .bg-\[\#2B1920\],
-[data-theme='light'] .bg-\[\#2C1A20\],
-[data-theme='light'] .bg-\[\#2D1820\],
-[data-theme='light'] .bg-\[\#311D27\],
-[data-theme='light'] .bg-\[\#381A22\],
-[data-theme='light'] .bg-\[\#381A24\],
-[data-theme='light'] .bg-\[\#3A202A\] {
-  background-color: #fdeaf0;
-}
-
-[data-theme='light'] .bg-\[\#241E14\],
-[data-theme='light'] .bg-\[\#2B1F16\] {
-  background-color: #fdf4e3;
-}
-
-[data-theme='light'] .bg-\[\#14231A\],
-[data-theme='light'] .bg-\[\#1A2B22\],
-[data-theme='light'] .bg-\[\#1D2B22\],
-[data-theme='light'] .bg-\[\#233629\] {
-  background-color: #e8f7ee;
-}
-
-/* ----------------------------------------------------------------------------
- * 5. Hover Backgrounds
- * ---------------------------------------------------------------------------- */
-[data-theme='light'] .hover\:bg-\[\#1E1E24\]:hover,
-[data-theme='light'] .hover\:bg-\[\#202024\]:hover,
-[data-theme='light'] .hover\:bg-\[\#202026\]:hover,
-[data-theme='light'] .hover\:bg-\[\#212125\]:hover,
-[data-theme='light'] .hover\:bg-\[\#222226\]:hover,
-[data-theme='light'] .hover\:bg-\[\#232328\]:hover,
-[data-theme='light'] .hover\:bg-\[\#24242A\]:hover,
-[data-theme='light'] .hover\:bg-\[\#25252A\]:hover,
-[data-theme='light'] .hover\:bg-\[\#25252B\]:hover,
-[data-theme='light'] .hover\:bg-\[\#26262C\]:hover,
-[data-theme='light'] .hover\:bg-\[\#26262E\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2A2A30\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2A2A32\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2B2B31\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2B2B32\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2C2C32\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2C2C33\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2C2C34\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2D2D35\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2E2E35\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2E2E36\]:hover,
-[data-theme='light'] .hover\:bg-\[\#2F2F38\]:hover,
-[data-theme='light'] .hover\:bg-\[\#303038\]:hover,
-[data-theme='light'] .hover\:bg-\[\#31313B\]:hover,
-[data-theme='light'] .hover\:bg-\[\#32323A\]:hover,
-[data-theme='light'] .hover\:bg-\[\#32323C\]:hover {
-  background-color: #e6e6ef;
-}
-
-[data-theme='light'] .hover\:bg-\[\#311D27\]:hover,
-[data-theme='light'] .hover\:bg-\[\#3A202A\]:hover {
-  background-color: #fbd8e4;
-}
-
-[data-theme='light'] .hover\:bg-\[\#233629\]:hover {
-  background-color: #d6f0e1;
-}
-
-/* ----------------------------------------------------------------------------
- * 6. Borders
- * ---------------------------------------------------------------------------- */
-[data-theme='light'] .border-\[\#232328\],
-[data-theme='light'] .border-\[\#242429\],
-[data-theme='light'] .border-\[\#24242A\],
-[data-theme='light'] .border-\[\#24242B\],
-[data-theme='light'] .border-\[\#252529\],
-[data-theme='light'] .border-\[\#25252A\],
-[data-theme='light'] .border-\[\#25252C\],
-[data-theme='light'] .border-\[\#25252D\],
-[data-theme='light'] .border-\[\#26262C\],
-[data-theme='light'] .border-\[\#26262E\],
-[data-theme='light'] .border-\[\#272731\],
-[data-theme='light'] .border-\[\#28282F\],
-[data-theme='light'] .border-\[\#282830\] {
-  border-color: #e2e2eb;
-}
-
-[data-theme='light'] .border-\[\#2A2A30\],
-[data-theme='light'] .border-\[\#2A2A32\],
-[data-theme='light'] .border-\[\#2B2B32\],
-[data-theme='light'] .border-\[\#2B2B33\],
-[data-theme='light'] .border-\[\#2B2B35\],
-[data-theme='light'] .border-\[\#2B2B36\],
-[data-theme='light'] .border-\[\#2C2C34\],
-[data-theme='light'] .border-\[\#2C2C35\],
-[data-theme='light'] .border-\[\#2D2D35\],
-[data-theme='light'] .border-\[\#2D2D36\],
-[data-theme='light'] .border-\[\#2D2D38\],
-[data-theme='light'] .border-\[\#2E2E36\],
-[data-theme='light'] .border-\[\#2E2E38\],
-[data-theme='light'] .border-\[\#2F2F37\],
-[data-theme='light'] .border-\[\#2F2F38\],
-[data-theme='light'] .border-\[\#2F2F3B\],
-[data-theme='light'] .border-\[\#303038\],
-[data-theme='light'] .border-\[\#30303A\],
-[data-theme='light'] .border-\[\#32323A\],
-[data-theme='light'] .border-\[\#34343E\],
-[data-theme='light'] .border-\[\#363644\],
-[data-theme='light'] .border-\[\#383842\],
-[data-theme='light'] .border-\[\#3B3B48\],
-[data-theme='light'] .border-\[\#3B424D\],
-[data-theme='light'] .border-\[\#3E3E48\],
-[data-theme='light'] .border-\[\#3E3E4C\],
-[data-theme='light'] .border-\[\#42424C\],
-[data-theme='light'] .border-\[\#44444E\],
-[data-theme='light'] .border-\[\#44444F\],
-[data-theme='light'] .border-\[\#4B4B58\],
-[data-theme='light'] .border-\[\#52525E\] {
-  border-color: #d2d2de;
-}
-
-[data-theme='light'] .border-\[\#462332\],
-[data-theme='light'] .border-\[\#663042\],
-[data-theme='light'] .border-\[\#803044\] {
-  border-color: #f1a7be;
+/* Soft semantic tinted status badges on light backgrounds */
+[data-theme='light'] .bg-\[\#241E14\] {
+  background-color: #fef7e6;
 }
 
 [data-theme='light'] .border-\[\#4E3C22\] {
-  border-color: #e6c68a;
+  border-color: #ebd29b;
 }
 
-[data-theme='light'] .border-\[\#356445\] {
-  border-color: #93d6ac;
+[data-theme='light'] .border-\[\#462332\] {
+  border-color: #f3c1cf;
 }
 
-[data-theme='light'] .hover\:border-\[\#343440\]:hover,
-[data-theme='light'] .hover\:border-\[\#3D3D4D\]:hover,
-[data-theme='light'] .hover\:border-\[\#3E3E4A\]:hover,
-[data-theme='light'] .hover\:border-\[\#42424E\]:hover,
-[data-theme='light'] .hover\:border-\[\#4A4A54\]:hover,
-[data-theme='light'] .hover\:border-\[\#4B4B58\]:hover {
-  border-color: #b4b4c6;
-}
-
-/* ----------------------------------------------------------------------------
- * 7. Text Colors (High-Contrast Charcoal Hierarchy)
- * ---------------------------------------------------------------------------- */
-[data-theme='light'] .text-\[\#F3F3F7\],
-[data-theme='light'] .text-\[\#F2F2F5\],
-[data-theme='light'] .text-\[\#ECEFF4\],
-[data-theme='light'] .text-\[\#ECECEF\],
-[data-theme='light'] .text-\[\#EAEAEF\],
-[data-theme='light'] .text-\[\#E8E8EE\],
-[data-theme='light'] .text-\[\#E6E6EC\],
-[data-theme='light'] .text-\[\#E6E6EB\],
-[data-theme='light'] .text-\[\#E4E4EA\],
-[data-theme='light'] .text-\[\#E2E2EA\] {
-  color: #18181e;
-}
-
-[data-theme='light'] .text-\[\#D8D8E2\],
-[data-theme='light'] .text-\[\#D8D8E0\],
-[data-theme='light'] .text-\[\#D2D2DC\],
-[data-theme='light'] .text-\[\#D2D2DA\],
-[data-theme='light'] .text-\[\#C8C8D4\],
-[data-theme='light'] .text-\[\#C8C8D2\],
-[data-theme='light'] .text-\[\#C4C4CE\],
-[data-theme='light'] .text-\[\#B8B8C2\],
-[data-theme='light'] .text-\[\#B4B4C0\] {
-  color: #343440;
-}
-
-[data-theme='light'] .text-\[\#A8A8B6\],
-[data-theme='light'] .text-\[\#A8A8B4\],
-[data-theme='light'] .text-\[\#A6A6B2\],
-[data-theme='light'] .text-\[\#A6A6B0\],
-[data-theme='light'] .text-\[\#A2A2AD\],
-[data-theme='light'] .text-\[\#9E9EAA\],
-[data-theme='light'] .text-\[\#9A9AA6\],
-[data-theme='light'] .text-\[\#8E8E9A\],
-[data-theme='light'] .text-\[\#8E8E98\],
-[data-theme='light'] .text-\[\#8C8C96\],
-[data-theme='light'] .text-\[\#8B8B98\],
-[data-theme='light'] .text-\[\#888894\],
-[data-theme='light'] .text-\[\#848490\] {
-  color: #595968;
-}
-
-[data-theme='light'] .text-\[\#7E7E8A\],
-[data-theme='light'] .text-\[\#7E7E88\],
-[data-theme='light'] .text-\[\#7D7D8C\],
-[data-theme='light'] .text-\[\#7A7A86\],
-[data-theme='light'] .text-\[\#787886\],
-[data-theme='light'] .text-\[\#787884\],
-[data-theme='light'] .text-\[\#787882\],
-[data-theme='light'] .text-\[\#6E6E78\],
-[data-theme='light'] .text-\[\#6C6C76\],
-[data-theme='light'] .text-\[\#686873\] {
-  color: #6e6e7e;
-}
-
-[data-theme='light'] .text-\[\#5C5C66\],
-[data-theme='light'] .text-\[\#555560\],
-[data-theme='light'] .text-\[\#50505F\],
-[data-theme='light'] .text-\[\#484854\],
-[data-theme='light'] .text-\[\#464652\],
-[data-theme='light'] .text-\[\#40404E\],
-[data-theme='light'] .text-\[\#3C3C46\] {
-  color: #8c8c9c;
-}
-
-/* Soft semantic text colors adjusted for crisp contrast on light surfaces */
 [data-theme='light'] .text-\[\#F5B0C0\],
 [data-theme='light'] .text-\[\#F29CB5\],
 [data-theme='light'] .text-\[\#F2A0B8\],
@@ -384,12 +96,10 @@
   color: #b81843;
 }
 
-[data-theme='light'] .text-\[\#E5A93B\],
 [data-theme='light'] .text-\[\#F5B041\] {
   color: #a86e0c;
 }
 
-[data-theme='light'] .text-\[\#4EC978\],
 [data-theme='light'] .text-\[\#7CE5A5\],
 [data-theme='light'] .text-\[\#7ED496\],
 [data-theme='light'] .text-\[\#8CE6AA\],
@@ -397,44 +107,22 @@
   color: #157347;
 }
 
-/* Hover text colors */
-[data-theme='light'] .hover\:text-white:hover,
-[data-theme='light'] .hover\:text-\[\#F2F2F5\]:hover,
-[data-theme='light'] .hover\:text-\[\#ECECEF\]:hover,
-[data-theme='light'] .hover\:text-\[\#E6E6EC\]:hover,
-[data-theme='light'] .hover\:text-\[\#E2E2EA\]:hover,
-[data-theme='light'] .hover\:text-\[\#D8D8E0\]:hover,
-[data-theme='light'] .hover\:text-\[\#D2D2DC\]:hover,
-[data-theme='light'] .hover\:text-\[\#D2D2DA\]:hover,
-[data-theme='light'] .hover\:text-\[\#B4B4C0\]:hover,
-[data-theme='light'] .group:hover .group-hover\:text-\[\#E6E6EC\] {
-  color: #111116;
-}
-
 /* Map text-white on light chrome/cards to charcoal, while keeping white on solid brand/photo badges */
-[data-theme='light'] .text-white {
-  color: #18181e;
+[data-theme='light'] .text-white,
+[data-theme='light'] .hover\:text-white:hover {
+  color: var(--pm-text-1);
 }
 
-[data-theme='light'] .text-white.bg-\[\#EE2B5B\],
-[data-theme='light'] .text-white.bg-\[\#FF3B6B\],
+[data-theme='light'] .text-white.bg-pm-accent,
+[data-theme='light'] .text-white.bg-pm-accent-hover,
+[data-theme='light'] .text-white.bg-pm-success,
 [data-theme='light'] .text-white.bg-\[\#4A9EFF\],
-[data-theme='light'] .text-white.bg-\[\#4EC978\],
 [data-theme='light'] .text-white[class*='bg-gradient-'],
 [data-theme='light'] .text-white[class*='bg-black'],
-[data-theme='light'] .bg-\[\#EE2B5B\] .text-white,
-[data-theme='light'] .bg-\[\#FF3B6B\] .text-white,
+[data-theme='light'] .bg-pm-accent .text-white,
+[data-theme='light'] .bg-pm-accent-hover .text-white,
 [data-theme='light'] [class*='bg-black'] .text-white,
 [data-theme='light'] .pm-keep-white,
 [data-theme='light'] .pm-keep-white:hover {
   color: #ffffff;
-}
-
-/* Active rose pill text-white becomes deep rose for crisp contrast on #FDEAF0 */
-[data-theme='light'] .bg-\[\#2D1820\].text-white,
-[data-theme='light'] .bg-\[\#26181E\].text-white,
-[data-theme='light'] .bg-\[\#2A1820\].text-white,
-[data-theme='light'] .bg-\[\#2B1720\].text-white,
-[data-theme='light'] .bg-\[\#2C1A20\].text-white {
-  color: #b81843;
 }

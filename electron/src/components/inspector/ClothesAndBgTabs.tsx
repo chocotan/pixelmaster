@@ -18,7 +18,7 @@ export const ClothesTab: React.FC<{
 }> = ({ params, onParamsChange }) => (
   <div className="p-3 space-y-2">
     <div className="flex items-center justify-between pb-1">
-      <h2 className="text-xs font-semibold text-[#F2F2F5]">衣服调整</h2>
+      <h2 className="text-xs font-semibold text-pm-text-1">衣服调整</h2>
       <ClearSectionIcon
         onClick={() =>
           onParamsChange(
@@ -66,8 +66,8 @@ export const BackgroundTab: React.FC<{
 
   return (
     <div className="flex flex-col">
-      <div className="px-3 py-2.5 border-b border-[#25252A] flex items-center justify-between">
-        <h2 className="text-xs font-semibold text-[#F2F2F5]">背景</h2>
+      <div className="px-3 py-2.5 border-b border-pm-border flex items-center justify-between">
+        <h2 className="text-xs font-semibold text-pm-text-1">背景</h2>
       </div>
 
       {/* 1. 背景调整 */}
@@ -119,13 +119,13 @@ export const BackgroundTab: React.FC<{
         <button
           type="button"
           onClick={onOpenBgBrush}
-          className="mt-1.5 w-full h-8 px-3 rounded bg-[#222227] hover:bg-[#2C2C33] border border-[#2F2F38] text-xs text-[#E4E4EA] flex items-center justify-between transition"
+          className="mt-1.5 w-full h-8 px-3 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-xs text-pm-text-1 flex items-center justify-between transition"
         >
           <span className="flex items-center gap-2">
-            <Paintbrush className="w-3.5 h-3.5 text-[#E4E4EA]" />
+            <Paintbrush className="w-3.5 h-3.5 text-pm-text-1" />
             <span>背景修复笔</span>
           </span>
-          <span className="text-[#8E8E98]">›</span>
+          <span className="text-pm-text-3">›</span>
         </button>
       </AccordionSection>
 
@@ -143,14 +143,14 @@ export const BackgroundTab: React.FC<{
         }
       >
         <div className="space-y-2.5 pt-1">
-          <div className="grid grid-cols-2 bg-[#121214] border border-[#26262C] rounded p-0.5">
+          <div className="grid grid-cols-2 bg-pm-stage border border-pm-border rounded p-0.5">
             {(['recommended', 'mine'] as const).map((t) => (
               <button
                 key={t}
                 type="button"
                 onClick={() => onUpdateTuringUi({ bgIdTab: t })}
                 className={`py-1 rounded text-[11px] ${
-                  turingUi.bgIdTab === t ? 'bg-[#2C2C33] text-white' : 'text-[#8C8C96]'
+                  turingUi.bgIdTab === t ? 'bg-pm-hover text-white' : 'text-pm-text-3'
                 }`}
               >
                 {t === 'recommended' ? '推荐' : '我的'}
@@ -164,17 +164,17 @@ export const BackgroundTab: React.FC<{
                 key={c.id}
                 type="button"
                 onClick={() => onUpdateTuringUi({ bgIdColor: c.id })}
-                className={`rounded border p-1 flex flex-col items-center gap-1 bg-[#141416] ${
-                  turingUi.bgIdColor === c.id ? 'border-[#EE2B5B]' : 'border-[#26262C]'
+                className={`rounded border p-1 flex flex-col items-center gap-1 bg-pm-surface-1 ${
+                  turingUi.bgIdColor === c.id ? 'border-pm-accent' : 'border-pm-border'
                 }`}
               >
                 <div
-                  className="w-full aspect-square rounded flex items-center justify-center text-[#7E7E8A]"
+                  className="w-full aspect-square rounded flex items-center justify-center text-pm-text-muted"
                   style={{ background: c.bg }}
                 >
                   {'isNone' in c && c.isNone ? '⊘' : null}
                 </div>
-                <span className="text-[10px] text-[#C4C4CE] truncate w-full text-center">
+                <span className="text-[10px] text-pm-text-2 truncate w-full text-center">
                   {c.label}
                 </span>
               </button>
@@ -182,11 +182,11 @@ export const BackgroundTab: React.FC<{
           </div>
 
           <div className="space-y-1">
-            <div className="text-[11px] text-[#A6A6B0]">抠像保留范围</div>
+            <div className="text-[11px] text-pm-text-2">抠像保留范围</div>
             <select
               value={turingUi.bgIdMattingScope}
               onChange={(e) => onUpdateTuringUi({ bgIdMattingScope: e.target.value })}
-              className="w-full h-7 bg-[#121214] border border-[#2C2C34] rounded px-2 text-xs text-[#E4E4EA] outline-none"
+              className="w-full h-7 bg-pm-stage border border-pm-border rounded px-2 text-xs text-pm-text-1 outline-none"
             >
               <option value="主体+关联物品">主体+关联物品</option>
               <option value="仅人物主体">仅人物主体</option>
@@ -242,14 +242,14 @@ export const BackgroundTab: React.FC<{
         }
       >
         <div className="space-y-2.5 pt-1">
-          <div className="grid grid-cols-2 bg-[#121214] border border-[#26262C] rounded p-0.5">
+          <div className="grid grid-cols-2 bg-pm-stage border border-pm-border rounded p-0.5">
             {(['recommended', 'mine'] as const).map((t) => (
               <button
                 key={t}
                 type="button"
                 onClick={() => onUpdateTuringUi({ bgSkyTab: t })}
                 className={`py-1 rounded text-[11px] ${
-                  turingUi.bgSkyTab === t ? 'bg-[#2C2C33] text-white' : 'text-[#8C8C96]'
+                  turingUi.bgSkyTab === t ? 'bg-pm-hover text-white' : 'text-pm-text-3'
                 }`}
               >
                 {t === 'recommended' ? '推荐' : '我的'}
@@ -265,8 +265,8 @@ export const BackgroundTab: React.FC<{
                 onClick={() => onUpdateTuringUi({ bgSkyCategory: cat })}
                 className={`px-2 py-0.5 rounded text-[10px] border ${
                   turingUi.bgSkyCategory === cat
-                    ? 'border-[#ECECEF] bg-[#2B2B32] text-white'
-                    : 'border-[#26262C] bg-[#141416] text-[#8E8E98]'
+                    ? 'border-[#ECECEF] bg-pm-hover text-white'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-3'
                 }`}
               >
                 {cat}
@@ -278,33 +278,33 @@ export const BackgroundTab: React.FC<{
             <button
               type="button"
               onClick={() => onUpdateTuringUi({ bgSkyId: 'none' })}
-              className={`rounded border p-1 flex flex-col items-center gap-1 bg-[#141416] ${
-                turingUi.bgSkyId === 'none' ? 'border-[#EE2B5B]' : 'border-[#26262C]'
+              className={`rounded border p-1 flex flex-col items-center gap-1 bg-pm-surface-1 ${
+                turingUi.bgSkyId === 'none' ? 'border-pm-accent' : 'border-pm-border'
               }`}
             >
-              <div className="w-full aspect-square rounded bg-[#1E1E22] flex items-center justify-center text-[#7E7E8A]">
+              <div className="w-full aspect-square rounded bg-pm-surface-2 flex items-center justify-center text-pm-text-muted">
                 ⊘
               </div>
-              <span className="text-[10px] text-[#C4C4CE]">无</span>
+              <span className="text-[10px] text-pm-text-2">无</span>
             </button>
             {(SKY_PRESETS[turingUi.bgSkyCategory] ?? []).map((item) => (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => onUpdateTuringUi({ bgSkyId: item.id })}
-                className={`rounded border p-1 flex flex-col items-center gap-1 bg-[#141416] ${
-                  turingUi.bgSkyId === item.id ? 'border-[#EE2B5B]' : 'border-[#26262C]'
+                className={`rounded border p-1 flex flex-col items-center gap-1 bg-pm-surface-1 ${
+                  turingUi.bgSkyId === item.id ? 'border-pm-accent' : 'border-pm-border'
                 }`}
               >
                 <div className="w-full aspect-square rounded" style={{ background: item.gradient }} />
-                <span className="text-[10px] text-[#C4C4CE] truncate w-full text-center">
+                <span className="text-[10px] text-pm-text-2 truncate w-full text-center">
                   {item.name}
                 </span>
               </button>
             ))}
           </div>
 
-          <div className="text-[11px] font-medium text-[#E4E4EA] pt-1">天空调整</div>
+          <div className="text-[11px] font-medium text-pm-text-1 pt-1">天空调整</div>
           <ResetSlider label="水平位置" value={turingUi.bgSkyPosX} min={-100} max={100} step={1} defaultValue={0} onChange={(v) => onUpdateTuringUi({ bgSkyPosX: v })} />
           <ResetSlider label="垂直位置" value={turingUi.bgSkyPosY} min={-100} max={100} step={1} defaultValue={0} onChange={(v) => onUpdateTuringUi({ bgSkyPosY: v })} />
           <TuringSwitch label="水平翻转天空" checked={turingUi.bgSkyFlipH} onChange={(v) => onUpdateTuringUi({ bgSkyFlipH: v })} />
@@ -324,7 +324,7 @@ export const BackgroundTab: React.FC<{
           <ResetSlider label="天空虚化" value={turingUi.bgSkyBlur} min={0} max={100} step={1} defaultValue={0} onChange={(v) => onUpdateTuringUi({ bgSkyBlur: v })} />
           <ResetSlider label="不透明度" value={turingUi.bgSkyOpacity} min={0} max={100} step={1} defaultValue={100} onChange={(v) => onUpdateTuringUi({ bgSkyOpacity: v })} />
 
-          <div className="text-[11px] font-medium text-[#E4E4EA] pt-1">前景调整</div>
+          <div className="text-[11px] font-medium text-pm-text-1 pt-1">前景调整</div>
           <ResetSlider label="前景色彩（偏向天空）" value={turingUi.bgSkyFgColor} min={0} max={100} step={1} defaultValue={0} onChange={(v) => onUpdateTuringUi({ bgSkyFgColor: v })} />
           <ResetSlider label="主体色彩（偏向天空）" value={turingUi.bgSkySubjColor} min={0} max={100} step={1} defaultValue={0} onChange={(v) => onUpdateTuringUi({ bgSkySubjColor: v })} />
         </div>
@@ -343,12 +343,12 @@ export const HistoryTab: React.FC<{
 
   return (
     <div className="flex flex-col h-full">
-      <div className="px-3 py-2.5 border-b border-[#25252A]">
-        <h2 className="text-xs font-semibold text-[#F2F2F5]">历史记录</h2>
+      <div className="px-3 py-2.5 border-b border-pm-border">
+        <h2 className="text-xs font-semibold text-pm-text-1">历史记录</h2>
       </div>
       <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
         {steps.length === 0 ? (
-          <div className="px-2 py-2 text-xs text-[#EE2B5B]">原图</div>
+          <div className="px-2 py-2 text-xs text-pm-accent">原图</div>
         ) : (
           steps.map((step, idx) => {
             const active = idx === cursor;
@@ -359,14 +359,14 @@ export const HistoryTab: React.FC<{
                 onClick={() => onJumpHistory(idx)}
                 className={`w-full px-2.5 py-1.5 rounded text-left text-xs flex items-center justify-between transition ${
                   active
-                    ? 'bg-[#26181E] text-[#EE2B5B] font-medium'
+                    ? 'bg-pm-surface-2 text-pm-accent font-medium'
                     : idx > cursor
-                      ? 'text-[#5C5C66] hover:bg-[#202024]'
-                      : 'text-[#C8C8D2] hover:bg-[#202024]'
+                      ? 'text-pm-text-muted hover:bg-pm-surface-3'
+                      : 'text-pm-text-2 hover:bg-pm-surface-3'
                 }`}
               >
                 <span className="truncate">{idx === 0 ? '原图' : step.label}</span>
-                {idx > 0 && <span className="text-[10px] text-[#6E6E78] font-mono">#{idx}</span>}
+                {idx > 0 && <span className="text-[10px] text-pm-text-muted font-mono">#{idx}</span>}
               </button>
             );
           })

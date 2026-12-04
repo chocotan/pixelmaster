@@ -174,13 +174,13 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
   return (
     <div className="flex flex-col h-full">
       {/* Header */}
-      <div className="px-3 py-2.5 border-b border-[#25252A] flex items-center justify-between">
-        <h2 className="text-xs font-semibold text-[#F2F2F5]">构图调整</h2>
+      <div className="px-3 py-2.5 border-b border-pm-border flex items-center justify-between">
+        <h2 className="text-xs font-semibold text-pm-text-1">构图调整</h2>
         <button
           type="button"
           disabled={!hasPhoto}
           onClick={onResetComposition}
-          className="text-[11px] text-[#9A9AA6] hover:text-white disabled:opacity-40 transition"
+          className="text-[11px] text-pm-text-2 hover:text-white disabled:opacity-40 transition"
         >
           全部重置
         </button>
@@ -206,8 +206,8 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                     onClick={() => applyAspect(preset.aspect)}
                     className={`h-7 rounded text-[11px] border transition disabled:opacity-40 ${
                       active
-                        ? 'border-[#EE2B5B] bg-[#2D1820] text-white font-medium'
-                        : 'border-[#2A2A32] bg-[#141416] text-[#A8A8B4] hover:border-[#3E3E4A] hover:text-white'
+                        ? 'border-pm-accent bg-pm-accent-soft text-white font-medium'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:border-pm-border-strong hover:text-white'
                     }`}
                   >
                     {preset.label}
@@ -226,7 +226,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                   applyAspect({ kind: 'custom', width: found.width, height: found.height });
                 }
               }}
-              className="w-full h-7 bg-[#121214] border border-[#2C2C34] focus:border-[#EE2B5B] rounded px-2 text-[11px] text-[#D8D8E0] outline-none disabled:opacity-40"
+              className="w-full h-7 bg-pm-stage border border-pm-border focus:border-pm-accent rounded px-2 text-[11px] text-pm-text-1 outline-none disabled:opacity-40"
             >
               <option value="">证件照 / 冲印尺寸预设...</option>
               {ID_PRINT_PRESETS.map((p) => (
@@ -239,7 +239,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
             {/* Custom Ratio / Live Pixel Dimensions + Swap */}
             <div className="flex items-end gap-1.5">
               <div className="flex-1">
-                <div className="text-[10px] text-[#8E8E98] mb-1">
+                <div className="text-[10px] text-pm-text-3 mb-1">
                   宽 ({activeMeta ? `${cropW}px` : '--'})
                 </div>
                 <input
@@ -273,11 +273,11 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                   }}
-                  className="w-full h-7 bg-[#121214] border border-[#2A2A32] focus:border-[#EE2B5B] rounded px-2 text-xs font-mono text-[#E4E4EA] outline-none"
+                  className="w-full h-7 bg-pm-stage border border-pm-border focus:border-pm-accent rounded px-2 text-xs font-mono text-pm-text-1 outline-none"
                 />
               </div>
               <div className="flex-1">
-                <div className="text-[10px] text-[#8E8E98] mb-1">
+                <div className="text-[10px] text-pm-text-3 mb-1">
                   高 ({activeMeta ? `${cropH}px` : '--'})
                 </div>
                 <input
@@ -311,7 +311,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
                   }}
-                  className="w-full h-7 bg-[#121214] border border-[#2A2A32] focus:border-[#EE2B5B] rounded px-2 text-xs font-mono text-[#E4E4EA] outline-none"
+                  className="w-full h-7 bg-pm-stage border border-pm-border focus:border-pm-accent rounded px-2 text-xs font-mono text-pm-text-1 outline-none"
                 />
               </div>
               <button
@@ -319,7 +319,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 disabled={!hasPhoto}
                 title="横竖比例互换"
                 onClick={swapOrientation}
-                className="w-7 h-7 rounded bg-[#222226] hover:bg-[#2C2C33] disabled:opacity-40 border border-[#2E2E36] text-[#B4B4C0] hover:text-white flex items-center justify-center shrink-0"
+                className="w-7 h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-2 hover:text-white flex items-center justify-center shrink-0"
               >
                 <ArrowLeftRight className="w-3.5 h-3.5" />
               </button>
@@ -350,9 +350,9 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 type="button"
                 disabled={!hasPhoto}
                 onClick={onAutoStraighten}
-                className="h-7 rounded bg-[#222227] hover:bg-[#2C2C34] disabled:opacity-40 border border-[#30303A] text-[11px] text-[#E4E4EA] flex items-center justify-center gap-1.5 transition"
+                className="h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-[11px] text-pm-text-1 flex items-center justify-center gap-1.5 transition"
               >
-                <Scan className="w-3.5 h-3.5 text-[#EE2B5B]" />
+                <Scan className="w-3.5 h-3.5 text-pm-accent" />
                 <span>AI 水平校正</span>
               </button>
               <button
@@ -364,8 +364,8 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 title="在画布沿地平线或竖直边拉一条直线自动拉直"
                 className={`h-7 rounded border text-[11px] flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
                   turingUi.cropStraightenTool
-                    ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
-                    : 'border-[#30303A] bg-[#222227] hover:bg-[#2C2C34] text-[#E4E4EA]'
+                    ? 'border-pm-accent bg-pm-accent-soft text-white'
+                    : 'border-pm-border-strong bg-pm-surface-3 hover:bg-pm-hover text-pm-text-1'
                 }`}
               >
                 <Ruler className="w-3.5 h-3.5" />
@@ -385,7 +385,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                     true,
                   )
                 }
-                className="h-8 rounded bg-[#202024] hover:bg-[#2B2B31] disabled:opacity-40 border border-[#2C2C34] text-[#D8D8E0] flex items-center justify-center"
+                className="h-8 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-1 flex items-center justify-center"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </button>
@@ -399,7 +399,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                     true,
                   )
                 }
-                className="h-8 rounded bg-[#202024] hover:bg-[#2B2B31] disabled:opacity-40 border border-[#2C2C34] text-[#D8D8E0] flex items-center justify-center"
+                className="h-8 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-1 flex items-center justify-center"
               >
                 <RotateCw className="w-3.5 h-3.5" />
               </button>
@@ -412,8 +412,8 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 }
                 className={`h-8 rounded border flex items-center justify-center disabled:opacity-40 ${
                   params.crop.flipH
-                    ? 'bg-[#2D1820] border-[#EE2B5B] text-[#EE2B5B]'
-                    : 'bg-[#202024] hover:bg-[#2B2B31] border-[#2C2C34] text-[#D8D8E0]'
+                    ? 'bg-pm-accent-soft border-pm-accent text-pm-accent'
+                    : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border text-pm-text-1'
                 }`}
               >
                 <FlipHorizontal2 className="w-3.5 h-3.5" />
@@ -427,8 +427,8 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 }
                 className={`h-8 rounded border flex items-center justify-center disabled:opacity-40 ${
                   params.crop.flipV
-                    ? 'bg-[#2D1820] border-[#EE2B5B] text-[#EE2B5B]'
-                    : 'bg-[#202024] hover:bg-[#2B2B31] border-[#2C2C34] text-[#D8D8E0]'
+                    ? 'bg-pm-accent-soft border-pm-accent text-pm-accent'
+                    : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border text-pm-text-1'
                 }`}
               >
                 <FlipVertical2 className="w-3.5 h-3.5" />
@@ -474,9 +474,9 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 disabled={!hasPhoto}
                 onClick={() => onAutoPerspective('auto')}
                 title="智能平衡水平与竖向透视"
-                className="h-7 rounded bg-[#222227] hover:bg-[#2C2C34] disabled:opacity-40 border border-[#30303A] text-[10px] text-[#E4E4EA] flex items-center justify-center gap-1"
+                className="h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-[10px] text-pm-text-1 flex items-center justify-center gap-1"
               >
-                <Sparkles className="w-3 h-3 text-[#EE2B5B]" />
+                <Sparkles className="w-3 h-3 text-pm-accent" />
                 <span>AI 智能</span>
               </button>
               <button
@@ -484,7 +484,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 disabled={!hasPhoto}
                 onClick={() => onAutoPerspective('vertical')}
                 title="自动校正竖直建筑倒楼"
-                className="h-7 rounded bg-[#222227] hover:bg-[#2C2C34] disabled:opacity-40 border border-[#30303A] text-[10px] text-[#E4E4EA] flex items-center justify-center gap-1"
+                className="h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-[10px] text-pm-text-1 flex items-center justify-center gap-1"
               >
                 <MoveVertical className="w-3 h-3" />
                 <span>竖向校正</span>
@@ -494,7 +494,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 disabled={!hasPhoto}
                 onClick={() => onAutoPerspective('horizontal')}
                 title="自动校正横向倾斜与透视"
-                className="h-7 rounded bg-[#222227] hover:bg-[#2C2C34] disabled:opacity-40 border border-[#30303A] text-[10px] text-[#E4E4EA] flex items-center justify-center gap-1"
+                className="h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-[10px] text-pm-text-1 flex items-center justify-center gap-1"
               >
                 <MoveHorizontal className="w-3 h-3" />
                 <span>横向校正</span>
@@ -545,8 +545,8 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 onClick={() => onUpdateTuringUi({ cropGuide: g.id })}
                 className={`h-7 rounded text-[11px] border flex items-center justify-center gap-1 transition ${
                   turingUi.cropGuide === g.id
-                    ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
-                    : 'border-[#2A2A32] bg-[#141416] text-[#9A9AA6] hover:text-white'
+                    ? 'border-pm-accent bg-pm-accent-soft text-white'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
                 }`}
               >
                 {g.id !== 'none' && <Grid3X3 className="w-3 h-3" />}
@@ -558,26 +558,26 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
       </div>
 
       {/* Bottom Reset / Cancel / Confirm Bar */}
-      <div className="p-3 border-t border-[#25252A] bg-[#18181A] grid grid-cols-3 gap-1.5 shrink-0">
+      <div className="p-3 border-t border-pm-border bg-pm-surface-2 grid grid-cols-3 gap-1.5 shrink-0">
         <button
           type="button"
           disabled={!hasPhoto}
           onClick={onResetComposition}
-          className="h-8 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 border border-[#303038] text-xs text-[#C8C8D2]"
+          className="h-8 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-xs text-pm-text-2"
         >
           重置
         </button>
         <button
           type="button"
           onClick={onCancelComposition}
-          className="h-8 rounded bg-[#26262C] hover:bg-[#32323A] text-xs text-[#D8D8E0]"
+          className="h-8 rounded bg-pm-surface-3 hover:bg-pm-hover text-xs text-pm-text-1"
         >
           取消
         </button>
         <button
           type="button"
           onClick={onConfirmComposition}
-          className="h-8 rounded bg-[#EE2B5B] hover:bg-[#FF3B6B] text-xs font-medium text-white"
+          className="h-8 rounded bg-pm-accent hover:bg-pm-accent-hover text-xs font-medium text-white"
         >
           确认
         </button>

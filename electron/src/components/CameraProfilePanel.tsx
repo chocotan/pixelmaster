@@ -73,16 +73,16 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
     <div className="space-y-2">
       <div className="flex items-center justify-between gap-1.5">
         <div className="flex items-center gap-1.5 min-w-0">
-          <Camera className="w-3.5 h-3.5 text-[#EE2B5B] shrink-0" />
+          <Camera className="w-3.5 h-3.5 text-pm-accent shrink-0" />
           {cameraLabel ? (
             <span
-              className="text-[10px] px-1.5 py-0.5 rounded bg-[#141416] border border-[#2B2B32] text-[#A8A8B6] truncate"
+              className="text-[10px] px-1.5 py-0.5 rounded bg-pm-surface-1 border border-pm-border text-pm-text-2 truncate"
               title={cameraLabel}
             >
               {cameraLabel}
             </span>
           ) : (
-            <span className="text-[11px] text-[#8E8E98]">RAW / 相机配置文件</span>
+            <span className="text-[11px] text-pm-text-3">RAW / 相机配置文件</span>
           )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
@@ -90,7 +90,7 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
             type="button"
             onClick={onImportDcpFiles}
             title="导入 .dcp 相机配置文件"
-            className="h-6 px-1.5 rounded bg-[#222226] hover:bg-[#2C2C32] border border-[#32323A] text-[10px] text-[#D2D2DA] hover:text-white flex items-center gap-1 transition"
+            className="h-6 px-1.5 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border-strong text-[10px] text-pm-text-1 hover:text-white flex items-center gap-1 transition"
           >
             <Upload className="w-3 h-3" />
             <span>导入 .dcp</span>
@@ -101,8 +101,8 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
             title="管理 .dcp 配置文件目录"
             className={`h-6 px-1.5 rounded border text-[10px] flex items-center gap-1 transition ${
               dirsOpen
-                ? 'bg-[#2C1A20] border-[#EE2B5B] text-[#EE2B5B]'
-                : 'bg-[#222226] hover:bg-[#2C2C32] border-[#32323A] text-[#A2A2AD]'
+                ? 'bg-pm-surface-3 border-pm-accent text-pm-accent'
+                : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border-strong text-pm-text-2'
             }`}
           >
             <FolderOpen className="w-3 h-3" />
@@ -111,13 +111,13 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
       </div>
 
       {dirsOpen && (
-        <div className="rounded bg-[#121214] border border-[#28282F] p-2 space-y-1.5 text-[10px]">
+        <div className="rounded bg-pm-stage border border-pm-border p-2 space-y-1.5 text-[10px]">
           <div className="flex items-center justify-between">
-            <span className="text-[#A2A2AD]">DCP 扫描目录 ({dcpDirs.length})</span>
+            <span className="text-pm-text-2">DCP 扫描目录 ({dcpDirs.length})</span>
             <button
               type="button"
               onClick={onAddDcpDir}
-              className="px-1.5 py-0.5 rounded bg-[#EE2B5B] text-white font-medium flex items-center gap-0.5"
+              className="px-1.5 py-0.5 rounded bg-pm-accent text-white font-medium flex items-center gap-0.5"
             >
               <Plus className="w-3 h-3" />
               <span>添加目录</span>
@@ -127,7 +127,7 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
             {dcpDirs.map((dir, idx) => (
               <div
                 key={dir}
-                className="flex items-center justify-between gap-1 bg-[#1A1A1D] rounded px-1.5 py-1 text-[#C8C8D2]"
+                className="flex items-center justify-between gap-1 bg-pm-surface-2 rounded px-1.5 py-1 text-pm-text-2"
               >
                 <span className="truncate font-mono" title={dir}>
                   {dir}
@@ -136,7 +136,7 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
                   <button
                     type="button"
                     onClick={() => onRemoveDcpDir(dir)}
-                    className="text-[#787886] hover:text-[#EE2B5B] shrink-0"
+                    className="text-pm-text-muted hover:text-pm-accent shrink-0"
                     title="移除该扫描目录"
                   >
                     <Trash2 className="w-3 h-3" />
@@ -160,7 +160,7 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
               onSelectBuiltin(Number(val.slice(8)));
             }
           }}
-          className="w-full h-7 bg-[#121214] border border-[#2C2C34] focus:border-[#EE2B5B] rounded px-2 text-xs text-[#ECECEF] outline-none disabled:opacity-50"
+          className="w-full h-7 bg-pm-stage border border-pm-border focus:border-pm-accent rounded px-2 text-xs text-pm-text-1 outline-none disabled:opacity-50"
         >
           {matchedDcp.length > 0 && (
             <optgroup label={`★ 匹配当前相机 .dcp (${matchedDcp.length})`}>
@@ -199,7 +199,7 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
           )}
         </select>
 
-        <div className="flex items-center justify-between text-[10px] text-[#7D7D8C]">
+        <div className="flex items-center justify-between text-[10px] text-pm-text-3">
           <span>
             {dcpBusy
               ? '正在应用 .dcp 配置文件...'
@@ -210,7 +210,7 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
                   : '支持导入 Adobe / 相机 .dcp'}
           </span>
           {otherDcp.length > 0 && (
-            <label className="flex items-center gap-1 cursor-pointer select-none text-[#9E9EAA] hover:text-[#ECECEF]">
+            <label className="flex items-center gap-1 cursor-pointer select-none text-pm-text-2 hover:text-pm-text-1">
               <input
                 type="checkbox"
                 checked={showAllModels}
@@ -225,31 +225,31 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
         {activeDcp && (
           <div className="flex flex-wrap items-center gap-1 pt-0.5">
             {activeDcp.matched ? (
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#1A2B22] text-[#7ED496]">
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-pm-surface-3 text-[#7ED496]">
                 机型匹配
               </span>
             ) : (
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#2B1F16] text-[#E5A93B]">
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-pm-surface-3 text-pm-gold">
                 跨机型: {activeDcp.cameraModel || '通用'}
               </span>
             )}
             {activeDcp.dualIlluminant && (
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#222228] text-[#A8A8B6]">
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-pm-surface-3 text-pm-text-2">
                 双光源
               </span>
             )}
             {activeDcp.hasHueSat && (
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#222228] text-[#A8A8B6]">
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-pm-surface-3 text-pm-text-2">
                 HueSat
               </span>
             )}
             {activeDcp.hasLookTable && (
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#222228] text-[#A8A8B6]">
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-pm-surface-3 text-pm-text-2">
                 LookTable
               </span>
             )}
             {activeDcp.hasToneCurve && (
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-[#222228] text-[#A8A8B6]">
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-pm-surface-3 text-pm-text-2">
                 基调曲线
               </span>
             )}

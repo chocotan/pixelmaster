@@ -49,28 +49,28 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
     onOpenAiCreativeTab,
   }) => (
     <div className="absolute top-3 left-3 z-20 flex flex-col items-start gap-2">
-      <div className="flex items-center bg-[#1C1C20]/95 border border-[#2C2C34] rounded-lg p-1 gap-1 shadow-lg">
+      <div className="flex items-center bg-pm-surface-2/95 border border-pm-border rounded-lg p-1 gap-1 shadow-lg">
         <button
           type="button"
           onClick={() => onCanvasToolChange(canvasTool === 'liquify' ? 'none' : 'liquify')}
           title="液化工具"
           className={`w-7 h-7 rounded flex items-center justify-center transition ${
             canvasTool === 'liquify'
-              ? 'bg-[#EE2B5B] text-white'
-              : 'text-[#B4B4C0] hover:bg-[#2A2A32] hover:text-white'
+              ? 'bg-pm-accent text-white'
+              : 'text-pm-text-2 hover:bg-pm-hover hover:text-white'
           }`}
         >
           <Droplet className="w-3.5 h-3.5" />
         </button>
-        <div className="w-px h-4 bg-[#2E2E36]" />
+        <div className="w-px h-4 bg-pm-hover" />
         <button
           type="button"
           onClick={() => onCanvasToolChange(canvasTool === 'remove' ? 'none' : 'remove')}
           title="污点消除 / 修补画笔"
           className={`w-7 h-7 rounded flex items-center justify-center transition ${
             canvasTool === 'remove'
-              ? 'bg-[#EE2B5B] text-white'
-              : 'text-[#B4B4C0] hover:bg-[#2A2A32] hover:text-white'
+              ? 'bg-pm-accent text-white'
+              : 'text-pm-text-2 hover:bg-pm-hover hover:text-white'
           }`}
         >
           <Eraser className="w-3.5 h-3.5" />
@@ -80,14 +80,14 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
       {canvasTool === 'liquify' && (
         <div
           onMouseDown={(e) => e.stopPropagation()}
-          className="w-60 rounded-lg bg-[#1A1A1E]/95 border border-[#2D2D36] shadow-2xl p-3 space-y-2.5 text-xs backdrop-blur"
+          className="w-60 rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-3 space-y-2.5 text-xs backdrop-blur"
         >
           <div className="flex items-center justify-between">
             <span className="font-medium text-white">液化</span>
             <button
               type="button"
               onClick={() => onCanvasToolChange('none')}
-              className="text-[#7E7E8A] hover:text-white"
+              className="text-pm-text-muted hover:text-white"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -100,8 +100,8 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 onClick={() => onUpdateTuringUi({ liquifyTool: m.id })}
                 className={`py-1 rounded text-[10px] border transition ${
                   turingUi.liquifyTool === m.id
-                    ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
-                    : 'border-[#2A2A32] bg-[#131315] text-[#9A9AA6] hover:text-white'
+                    ? 'border-pm-accent bg-pm-accent-soft text-white'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
                 }`}
               >
                 {m.label}
@@ -149,19 +149,19 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
             onChange={(v) => onUpdateTuringUi({ liquifyShowMesh: v })}
           />
           <div className="space-y-1 pt-0.5">
-            <div className="text-[10px] text-[#8E8E98]">AI 一键保护</div>
+            <div className="text-[10px] text-pm-text-3">AI 一键保护</div>
             <div className="grid grid-cols-3 gap-1">
               <button
                 type="button"
                 onClick={() => onLiquifyAction?.('freezeFace')}
-                className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] border border-[#2D2D36] text-[#D2D2DA] text-[10px]"
+                className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 text-[10px]"
               >
                 保护人脸
               </button>
               <button
                 type="button"
                 onClick={() => onLiquifyAction?.('freezeBackground')}
-                className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] border border-[#2D2D36] text-[#D2D2DA] text-[10px]"
+                className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 text-[10px]"
               >
                 保护背景
               </button>
@@ -169,7 +169,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 type="button"
                 disabled={!liquifyStatus?.hasFreeze}
                 onClick={() => onLiquifyAction?.('clearFreeze')}
-                className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 border border-[#2D2D36] text-[#D2D2DA] text-[10px]"
+                className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-1 text-[10px]"
               >
                 清除冻结
               </button>
@@ -180,7 +180,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               type="button"
               disabled={!liquifyStatus?.canUndo}
               onClick={() => onLiquifyAction?.('undo')}
-              className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 text-[#D2D2DA] text-[10px]"
+              className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 text-pm-text-1 text-[10px]"
             >
               撤销
             </button>
@@ -188,7 +188,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               type="button"
               disabled={!liquifyStatus?.canRedo}
               onClick={() => onLiquifyAction?.('redo')}
-              className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 text-[#D2D2DA] text-[10px]"
+              className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 text-pm-text-1 text-[10px]"
             >
               重做
             </button>
@@ -196,12 +196,12 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               type="button"
               disabled={!liquifyStatus?.active && !liquifyStatus?.hasFreeze}
               onClick={() => onLiquifyAction?.('reset')}
-              className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 text-[#D2D2DA] text-[10px]"
+              className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 text-pm-text-1 text-[10px]"
             >
               重置
             </button>
           </div>
-          <p className="text-[10px] text-[#7E7E8A] leading-snug">
+          <p className="text-[10px] text-pm-text-muted leading-snug">
             快捷键：[ / ] 调大小，按住 Alt 反向旋转/缩放。
           </p>
           <div className="grid grid-cols-2 gap-1.5 pt-0.5">
@@ -211,7 +211,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 onLiquifyAction?.('cancel');
                 onCanvasToolChange('none');
               }}
-              className="py-1 rounded bg-[#24242A] hover:bg-[#2F2F38] text-[#D2D2DA] text-[11px]"
+              className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover text-pm-text-1 text-[11px]"
             >
               取消
             </button>
@@ -221,7 +221,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 onLiquifyAction?.('commit');
                 onCanvasToolChange('none');
               }}
-              className="py-1 rounded bg-[#EE2B5B] hover:bg-[#FF3B6B] text-white font-medium text-[11px]"
+              className="py-1 rounded bg-pm-accent hover:bg-pm-accent-hover text-white font-medium text-[11px]"
             >
               确认
             </button>
@@ -232,13 +232,13 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
       {canvasTool === 'remove' && (
         <div
           onMouseDown={(e) => e.stopPropagation()}
-          className="w-60 rounded-lg bg-[#1A1A1E]/95 border border-[#2D2D36] shadow-2xl p-3 space-y-2 text-xs backdrop-blur"
+          className="w-60 rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-3 space-y-2 text-xs backdrop-blur"
         >
           <div className="flex items-center justify-between">
             <span className="font-medium text-white">
               修补 / 仿制图章
               {repairStatus && repairStatus.count > 0 && (
-                <span className="ml-1.5 text-[10px] text-[#EE2B5B] font-normal">
+                <span className="ml-1.5 text-[10px] text-pm-accent font-normal">
                   ({repairStatus.count})
                 </span>
               )}
@@ -246,7 +246,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
             <button
               type="button"
               onClick={() => onCanvasToolChange('none')}
-              className="text-[#7E7E8A] hover:text-white"
+              className="text-pm-text-muted hover:text-white"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -268,8 +268,8 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 }}
                 className={`py-1 rounded text-[10px] border transition ${
                   turingUi.repairMode === m.id
-                    ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
-                    : 'border-[#2A2A32] bg-[#131315] text-[#9A9AA6]'
+                    ? 'border-pm-accent bg-pm-accent-soft text-white'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2'
                 }`}
               >
                 {m.label}
@@ -278,7 +278,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
           </div>
           {turingUi.repairMode === 'stamp' && (
             <div className="space-y-1">
-              <div className="text-[10px] text-[#8E8E98]">混合模式</div>
+              <div className="text-[10px] text-pm-text-3">混合模式</div>
               <div className="grid grid-cols-5 gap-1">
                 {(
                   [
@@ -295,8 +295,8 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                     onClick={() => onUpdateTuringUi({ repairBlendMode: b.id })}
                     className={`py-0.5 rounded text-[10px] border transition ${
                       turingUi.repairBlendMode === b.id
-                        ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
-                        : 'border-[#2A2A32] bg-[#131315] text-[#9A9AA6]'
+                        ? 'border-pm-accent bg-pm-accent-soft text-white'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2'
                     }`}
                   >
                     {b.label}
@@ -367,7 +367,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               type="button"
               disabled={!repairStatus?.canUndo}
               onClick={() => onRepairAction?.('undo')}
-              className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 text-[#D2D2DA] text-[10px]"
+              className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 text-pm-text-1 text-[10px]"
             >
               撤销
             </button>
@@ -375,7 +375,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               type="button"
               disabled={!repairStatus?.canRedo}
               onClick={() => onRepairAction?.('redo')}
-              className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 text-[#D2D2DA] text-[10px]"
+              className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 text-pm-text-1 text-[10px]"
             >
               重做
             </button>
@@ -383,7 +383,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               type="button"
               disabled={!repairStatus?.active}
               onClick={() => onRepairAction?.('clear')}
-              className="py-1 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 text-[#D2D2DA] text-[10px]"
+              className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 text-pm-text-1 text-[10px]"
             >
               清空
             </button>
@@ -395,7 +395,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 onCanvasToolChange('none');
                 onOpenAiCreativeTab();
               }}
-              className="w-full py-1.5 rounded bg-[#23171D] hover:bg-[#311D27] border border-[#462332] text-[10px] text-[#F29CB5] flex items-center justify-center gap-1 transition"
+              className="w-full py-1.5 rounded bg-pm-accent-soft hover:bg-pm-accent-soft border border-[#462332] text-[10px] text-[#F29CB5] flex items-center justify-center gap-1 transition"
             >
               <Sparkles className="w-3 h-3" />
               <span>大面积去杂物 / 去路人 → AI 创意</span>
@@ -404,7 +404,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
           {repairSourceHint ? (
             <p className="text-[10px] text-[#F5B041] leading-snug">{repairSourceHint}</p>
           ) : (
-            <p className="text-[10px] text-[#8E8E98] leading-snug">
+            <p className="text-[10px] text-pm-text-3 leading-snug">
               {turingUi.repairMode === 'spot'
                 ? '点按或涂抹瑕疵即可自动寻找最优纹理并无痕融合；[ / ] 调画笔大小。'
                 : '按住 Alt + 点击设置取样源点，再涂抹目标区域（修补自动匹配光影，图章直接复制纹理）。'}
@@ -433,7 +433,7 @@ export const TopRightPresets: React.FC<TopRightPresetsProps> = React.memo(
         onMouseDown={(e) => e.stopPropagation()}
         className="absolute top-3 right-3 z-20 flex flex-col items-end"
       >
-        <div className="h-8 px-2.5 rounded-md bg-[#1C1C20]/95 border border-[#2C2C34] flex items-center gap-3 text-xs text-[#E2E2EA] shadow-lg">
+        <div className="h-8 px-2.5 rounded-md bg-pm-surface-2/95 border border-pm-border flex items-center gap-3 text-xs text-pm-text-1 shadow-lg">
           <button
             type="button"
             onClick={() => setPresetOpen((v) => !v)}
@@ -444,7 +444,7 @@ export const TopRightPresets: React.FC<TopRightPresetsProps> = React.memo(
           <button
             type="button"
             onClick={() => setPresetOpen((v) => !v)}
-            className="text-[#8E8E98] hover:text-white"
+            className="text-pm-text-3 hover:text-white"
             title="管理预设"
           >
             <MoreHorizontal className="w-3.5 h-3.5" />
@@ -452,7 +452,7 @@ export const TopRightPresets: React.FC<TopRightPresetsProps> = React.memo(
           <button
             type="button"
             onClick={() => setPresetOpen((v) => !v)}
-            className="text-[#8E8E98] hover:text-white"
+            className="text-pm-text-3 hover:text-white"
             title={presetOpen ? '收起预设面板' : '展开预设面板'}
           >
             {presetOpen ? (
@@ -464,7 +464,7 @@ export const TopRightPresets: React.FC<TopRightPresetsProps> = React.memo(
         </div>
 
         {presetOpen && (
-          <div className="mt-1.5 w-60 rounded-lg bg-[#1A1A1E]/95 border border-[#2E2E36] shadow-2xl p-2.5 space-y-2.5 backdrop-blur">
+          <div className="mt-1.5 w-60 rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-2.5 space-y-2.5 backdrop-blur">
             <form
               className="flex gap-1"
               onSubmit={(e) => {
@@ -479,11 +479,11 @@ export const TopRightPresets: React.FC<TopRightPresetsProps> = React.memo(
                 value={presetName}
                 onChange={(e) => setPresetName(e.target.value)}
                 placeholder="新预设名称..."
-                className="flex-1 min-w-0 bg-[#111113] border border-[#2C2C34] focus:border-[#EE2B5B] rounded px-2 py-1 text-xs outline-none text-white"
+                className="flex-1 min-w-0 bg-pm-surface-0 border border-pm-border focus:border-pm-accent rounded px-2 py-1 text-xs outline-none text-white"
               />
               <button
                 type="submit"
-                className="px-2 py-1 rounded bg-[#EE2B5B] hover:bg-[#FF3B6B] text-white text-xs font-medium flex items-center gap-0.5 shrink-0"
+                className="px-2 py-1 rounded bg-pm-accent hover:bg-pm-accent-hover text-white text-xs font-medium flex items-center gap-0.5 shrink-0"
               >
                 <Plus className="w-3 h-3" />
                 <span>保存</span>
@@ -492,26 +492,26 @@ export const TopRightPresets: React.FC<TopRightPresetsProps> = React.memo(
 
             <div className="max-h-56 overflow-y-auto space-y-1">
               {presets.length === 0 ? (
-                <div className="text-[11px] text-[#6E6E78] text-center py-4">
+                <div className="text-[11px] text-pm-text-muted text-center py-4">
                   暂无本地预设，可输入名称保存当前参数
                 </div>
               ) : (
                 presets.map((preset) => (
                   <div
                     key={preset.path}
-                    className="flex items-center justify-between gap-1 bg-[#141416] border border-[#26262E] hover:border-[#EE2B5B]/70 rounded px-2 py-1.5"
+                    className="flex items-center justify-between gap-1 bg-pm-surface-1 border border-pm-border hover:border-pm-accent/70 rounded px-2 py-1.5"
                   >
                     <button
                       type="button"
                       onClick={() => onApplyPreset(preset.path)}
-                      className="flex-1 text-left text-xs text-[#E8E8EE] hover:text-white truncate"
+                      className="flex-1 text-left text-xs text-pm-text-1 hover:text-white truncate"
                     >
                       {preset.name}
                     </button>
                     <button
                       type="button"
                       onClick={() => onDeletePreset(preset.path)}
-                      className="text-[#787882] hover:text-[#EE2B5B] p-0.5"
+                      className="text-pm-text-muted hover:text-pm-accent p-0.5"
                       title="删除预设"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
@@ -542,12 +542,12 @@ export const BottomZoomPill: React.FC<BottomZoomPillProps> = React.memo(
         onMouseDown={(e) => e.stopPropagation()}
         className="absolute bottom-3 left-3 z-20"
       >
-        <div className="h-7 px-2 rounded-md bg-[#1C1C20]/95 border border-[#2C2C34] flex items-center gap-1.5 text-[11px] text-[#D8D8E0] shadow-lg">
+        <div className="h-7 px-2 rounded-md bg-pm-surface-2/95 border border-pm-border flex items-center gap-1.5 text-[11px] text-pm-text-1 shadow-lg">
           <button
             type="button"
             onClick={onZoomFit}
             title="适应窗口"
-            className="text-[#A6A6B2] hover:text-white"
+            className="text-pm-text-2 hover:text-white"
           >
             <Maximize2 className="w-3 h-3" />
           </button>
@@ -557,13 +557,13 @@ export const BottomZoomPill: React.FC<BottomZoomPillProps> = React.memo(
             className="flex items-center gap-1 font-mono tabular-nums hover:text-white"
           >
             <span>{Math.round(zoom * 100)}%</span>
-            <ChevronDown className="w-3 h-3 text-[#8E8E98]" />
+            <ChevronDown className="w-3 h-3 text-pm-text-3" />
           </button>
         </div>
 
         {zoomMenuOpen && (
           <div
-            className="absolute left-0 bottom-8 w-28 rounded-lg bg-[#1E1E22] border border-[#303038] shadow-2xl py-1 text-xs z-50"
+            className="absolute left-0 bottom-8 w-28 rounded-lg bg-pm-surface-2 border border-pm-border-strong shadow-2xl py-1 text-xs z-50"
             onMouseLeave={() => setZoomMenuOpen(false)}
           >
             {[
@@ -580,7 +580,7 @@ export const BottomZoomPill: React.FC<BottomZoomPillProps> = React.memo(
                   item.action();
                   setZoomMenuOpen(false);
                 }}
-                className="w-full px-3 py-1 text-left text-[#D8D8E0] hover:bg-[#2A2A32] hover:text-white"
+                className="w-full px-3 py-1 text-left text-pm-text-1 hover:bg-pm-hover hover:text-white"
               >
                 {item.label}
               </button>
@@ -641,8 +641,8 @@ export const BottomCompareButton: React.FC<BottomCompareButtonProps> = React.mem
         title="按住查看原图，松开恢复效果图"
         className={`h-7 min-w-[78px] px-2.5 rounded-md border text-[11px] flex items-center justify-center gap-1.5 transition shadow-lg select-none ${
           compareMode === 'before'
-            ? 'bg-[#2D1820] border-[#EE2B5B] text-[#EE2B5B]'
-            : 'bg-[#1C1C20]/95 border-[#2C2C34] text-[#D8D8E0] hover:bg-[#26262C]'
+            ? 'bg-pm-accent-soft border-pm-accent text-pm-accent'
+            : 'bg-pm-surface-2/95 border-pm-border text-pm-text-1 hover:bg-pm-surface-3'
         }`}
       >
         {compareMode === 'before' ? (

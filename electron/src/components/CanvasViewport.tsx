@@ -311,7 +311,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       onMouseMove={ix.onMouseMove}
       onMouseUp={ix.onMouseUp}
       onMouseLeave={ix.onMouseLeave}
-      className="flex-1 relative pm-canvas-stage bg-[#121214] overflow-hidden flex items-center justify-center select-none"
+      className="flex-1 relative pm-canvas-stage bg-pm-stage overflow-hidden flex items-center justify-center select-none"
     >
       {primaryFrame && (
         <TopLeftToolbars
@@ -349,18 +349,18 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 className="max-w-[calc(100%-24px)] max-h-[calc(100%-24px)] object-contain opacity-85"
               />
             )}
-            <div className="absolute bottom-5 px-3 py-1.5 rounded-md bg-black/75 border border-white/10 text-xs text-[#D8D8E0]">
+            <div className="absolute bottom-5 px-3 py-1.5 rounded-md bg-black/75 border border-white/10 text-xs text-pm-text-1">
               正在显影照片...
             </div>
           </div>
         ) : (
           <div className="text-center space-y-4 max-w-sm px-6">
-            <div className="w-16 h-16 mx-auto rounded-2xl bg-[#18181B] border border-[#282830] flex items-center justify-center">
-              <Sparkles className="w-8 h-8 text-[#EE2B5B]" />
+            <div className="w-16 h-16 mx-auto rounded-2xl bg-pm-surface-2 border border-pm-border flex items-center justify-center">
+              <Sparkles className="w-8 h-8 text-pm-accent" />
             </div>
             <div>
               <h2 className="text-base font-semibold text-white">打开 RAW 或图片开始精修</h2>
-              <p className="text-xs text-[#8E8E98] mt-1">
+              <p className="text-xs text-pm-text-3 mt-1">
                 支持 Sony ARW · Canon CR2/CR3 · Nikon NEF · DNG · JPG · PNG · TIFF
               </p>
             </div>
@@ -368,7 +368,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               <button
                 type="button"
                 onClick={onAddPhotos}
-                className="h-8 px-3.5 rounded-md bg-[#EE2B5B] hover:bg-[#FF3B6B] text-white text-xs font-medium flex items-center gap-1.5 transition"
+                className="h-8 px-3.5 rounded-md bg-pm-accent hover:bg-pm-accent-hover text-white text-xs font-medium flex items-center gap-1.5 transition"
               >
                 <ImagePlus className="w-3.5 h-3.5" />
                 <span>导入图片</span>
@@ -376,9 +376,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               <button
                 type="button"
                 onClick={onAddFolder}
-                className="h-8 px-3.5 rounded-md bg-[#202025] hover:bg-[#2A2A32] border border-[#2E2E36] text-[#D8D8E0] text-xs flex items-center gap-1.5 transition"
+                className="h-8 px-3.5 rounded-md bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 text-xs flex items-center gap-1.5 transition"
               >
-                <FolderOpen className="w-3.5 h-3.5 text-[#E5A93B]" />
+                <FolderOpen className="w-3.5 h-3.5 text-pm-gold" />
                 <span>导入文件夹</span>
               </button>
             </div>

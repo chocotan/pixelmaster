@@ -148,7 +148,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
   return (
     <div className="p-3 space-y-3">
       {/* Contain_Mode: 主体 | 其他 | 自定义 */}
-      <div className="grid grid-cols-3 gap-1 bg-[#121214] p-0.5 rounded border border-[#26262C]">
+      <div className="grid grid-cols-3 gap-1 bg-pm-stage p-0.5 rounded border border-pm-border">
         {(
           [
             { id: 'main', label: '主体' },
@@ -178,8 +178,8 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
             }}
             className={`py-1 rounded text-[11px] transition ${
               customMaskUi.areaScope === m.id
-                ? 'bg-[#2C2C33] text-white font-medium'
-                : 'text-[#8C8C96] hover:text-[#D8D8E0]'
+                ? 'bg-pm-hover text-white font-medium'
+                : 'text-pm-text-3 hover:text-pm-text-1'
             }`}
           >
             {m.label}
@@ -202,7 +202,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
           <div className="space-y-2.5">
             {/* Peoples Row */}
             <div className="flex items-center justify-between gap-1">
-              <span className="text-[10px] text-[#8E8E98]">
+              <span className="text-[10px] text-pm-text-3">
                 {aiBusy
                   ? 'AI 识别人物与部位中...'
                   : aiSummary
@@ -214,7 +214,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                   type="button"
                   disabled={aiBusy}
                   onClick={onRunAiAnalysis}
-                  className="text-[10px] text-[#E5A93B] hover:text-white disabled:opacity-40 shrink-0"
+                  className="text-[10px] text-pm-gold hover:text-white disabled:opacity-40 shrink-0"
                 >
                   {aiBusy ? '识别中' : aiSummary ? '重识别' : 'AI识别'}
                 </button>
@@ -237,13 +237,13 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                     onClick={() => onSelectAiScope(p.slot, targetSem)}
                     className={`flex flex-col items-center gap-1 px-2 py-1.5 rounded-md border shrink-0 transition ${
                       active
-                        ? 'border-[#EE2B5B] bg-[#26181E] text-white'
-                        : 'border-[#282830] bg-[#141416] text-[#A6A6B2] hover:text-white'
+                        ? 'border-pm-accent bg-pm-surface-2 text-white'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
                     }`}
                   >
                     <div
                       className={`w-7 h-7 rounded-full overflow-hidden flex items-center justify-center border ${
-                        active ? 'border-[#EE2B5B] bg-[#381A24]' : 'border-[#303038] bg-[#1C1C20]'
+                        active ? 'border-pm-accent bg-[#381A24]' : 'border-pm-border-strong bg-pm-surface-2'
                       }`}
                     >
                       {thumb ? (
@@ -261,14 +261,14 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
             {/* PartsSelect: 选择区域 + Part-Manual + DropDown_PartSelect */}
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <span className="text-[11px] text-[#A6A6B0]">选择部位（悬停预览 / 点击添加蒙版）</span>
+                <span className="text-[11px] text-pm-text-2">选择部位（悬停预览 / 点击添加蒙版）</span>
                 <button
                   type="button"
                   onClick={() => onToggleOverlay(!customMaskUi.overlay)}
                   className={`px-2 py-0.5 rounded text-[10px] border flex items-center gap-1 transition ${
                     customMaskUi.overlay
-                      ? 'border-[#EE2B5B] bg-[#2D1820] text-[#EE2B5B]'
-                      : 'border-[#2C2C34] bg-[#161618] text-[#8E8E98] hover:text-white'
+                      ? 'border-pm-accent bg-pm-accent-soft text-pm-accent'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
                   }`}
                 >
                   <Eye className="w-2.5 h-2.5" />
@@ -279,7 +279,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
               <select
                 value={customMaskUi.semanticId}
                 onChange={(e) => onSelectAiScope(customMaskUi.personSlot, Number.parseInt(e.target.value, 10))}
-                className="w-full h-8 bg-[#121214] border border-[#2C2C34] focus:border-[#EE2B5B] rounded px-2.5 text-xs text-[#ECECEF] outline-none"
+                className="w-full h-8 bg-pm-stage border border-pm-border focus:border-pm-accent rounded px-2.5 text-xs text-pm-text-1 outline-none"
               >
                 {semanticOptions.map((opt) => (
                   <option key={opt.semantic} value={opt.semantic}>
@@ -309,13 +309,13 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                       onClick={() => onSelectAiScope(customMaskUi.personSlot, opt.semantic)}
                       className={`px-2 py-0.5 rounded text-[10px] border flex items-center gap-1 transition ${
                         isSelected
-                          ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
+                          ? 'border-pm-accent bg-pm-accent-soft text-white'
                           : isAdded
-                            ? 'border-[#663042] bg-[#1E1418] text-[#F2DCE2] hover:border-[#EE2B5B]'
-                            : 'border-[#26262C] bg-[#141416] text-[#8E8E98] hover:text-white'
+                            ? 'border-[#663042] bg-pm-surface-2 text-pm-text-1 hover:border-pm-accent'
+                            : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
                       }`}
                     >
-                      {isAdded && <span className="w-1.5 h-1.5 rounded-full bg-[#EE2B5B] shrink-0" />}
+                      {isAdded && <span className="w-1.5 h-1.5 rounded-full bg-pm-accent shrink-0" />}
                       <span>{opt.label}</span>
                     </button>
                   );
@@ -330,14 +330,14 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
       {customMaskUi.areaScope === 'other' && (
         <div className="space-y-2">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] text-[#A6A6B0]">选择区域（点击自动添加蒙版）</span>
+            <span className="text-[11px] text-pm-text-2">选择区域（点击自动添加蒙版）</span>
             <button
               type="button"
               onClick={() => onToggleOverlay(!customMaskUi.overlay)}
               className={`px-2 py-0.5 rounded text-[10px] border flex items-center gap-1 transition ${
                 customMaskUi.overlay
-                  ? 'border-[#EE2B5B] bg-[#2D1820] text-[#EE2B5B]'
-                  : 'border-[#2C2C34] bg-[#161618] text-[#8E8E98] hover:text-white'
+                  ? 'border-pm-accent bg-pm-accent-soft text-pm-accent'
+                  : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
               }`}
             >
               <Eye className="w-2.5 h-2.5" />
@@ -358,8 +358,8 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                 onClick={() => onSelectOtherTarget(item.id)}
                 className={`py-2 px-2.5 rounded border text-xs text-left transition ${
                   customMaskUi.otherTarget === item.id
-                    ? 'border-[#EE2B5B] bg-[#26181E] text-white font-medium'
-                    : 'border-[#26262C] bg-[#141416] text-[#A6A6B2] hover:text-white'
+                    ? 'border-pm-accent bg-pm-surface-2 text-white font-medium'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
                 }`}
               >
                 {item.label}
@@ -373,15 +373,15 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
       {customMaskUi.areaScope === 'custom' && (
         <div className="space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="text-[11px] text-[#A6A6B0]">自定义 ({activeCustomSlots.length}/8)</span>
+            <span className="text-[11px] text-pm-text-2">自定义 ({activeCustomSlots.length}/8)</span>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => onToggleOverlay(!customMaskUi.overlay)}
                 className={`px-2 py-0.5 rounded text-[10px] border flex items-center gap-1 ${
                   customMaskUi.overlay
-                    ? 'border-[#EE2B5B] bg-[#2D1820] text-[#EE2B5B]'
-                    : 'border-[#2C2C34] bg-[#161618] text-[#8E8E98]'
+                    ? 'border-pm-accent bg-pm-accent-soft text-pm-accent'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-3'
                 }`}
               >
                 <Eye className="w-2.5 h-2.5" />
@@ -392,23 +392,23 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                 disabled={!hasPhoto || activeCustomSlots.length >= 8}
                 onClick={() => onCreateCustomSlot('brush')}
                 title="新建自定义蒙版"
-                className="h-6 px-2 rounded bg-[#222226] hover:bg-[#2C2C33] disabled:opacity-40 border border-[#303038] text-[10px] text-white flex items-center gap-1"
+                className="h-6 px-2 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-[10px] text-white flex items-center gap-1"
               >
-                <Plus className="w-3 h-3 text-[#EE2B5B]" />
+                <Plus className="w-3 h-3 text-pm-accent" />
                 <span>新建</span>
               </button>
             </div>
           </div>
 
           {activeCustomSlots.length === 0 ? (
-            <div className="rounded-lg border border-dashed border-[#30303A] bg-[#141416] p-4 flex flex-col items-center gap-2.5 text-center">
+            <div className="rounded-lg border border-dashed border-pm-border-strong bg-pm-surface-1 p-4 flex flex-col items-center gap-2.5 text-center">
               <button
                 type="button"
                 disabled={!hasPhoto}
                 onClick={() => onCreateCustomSlot('brush')}
-                className="px-3.5 py-2 rounded-md bg-[#232328] hover:bg-[#2D2D35] disabled:opacity-40 border border-[#34343E] text-xs text-white flex items-center gap-1.5 transition"
+                className="px-3.5 py-2 rounded-md bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-xs text-white flex items-center gap-1.5 transition"
               >
-                <Plus className="w-3.5 h-3.5 text-[#EE2B5B]" />
+                <Plus className="w-3.5 h-3.5 text-pm-accent" />
                 <span>创建自定义蒙版</span>
               </button>
               <div className="grid grid-cols-3 gap-1 w-full">
@@ -418,7 +418,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                     type="button"
                     disabled={!hasPhoto}
                     onClick={() => onCreateCustomSlot(t.id)}
-                    className="py-1.5 px-1 rounded bg-[#1A1A1D] hover:bg-[#24242A] disabled:opacity-40 border border-[#282830] text-[10px] text-[#B4B4C0] hover:text-white flex items-center justify-center gap-1"
+                    className="py-1.5 px-1 rounded bg-pm-surface-2 hover:bg-pm-surface-3 disabled:opacity-40 border border-pm-border text-[10px] text-pm-text-2 hover:text-white flex items-center justify-center gap-1"
                   >
                     {t.icon}
                     <span>{t.label}</span>
@@ -441,8 +441,8 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                       }
                       className={`px-2 py-1 rounded text-[11px] border flex items-center gap-1 transition ${
                         sel
-                          ? 'border-[#EE2B5B] bg-[#2D1820] text-white font-medium'
-                          : 'border-[#282830] bg-[#141416] text-[#9A9AA6] hover:text-white'
+                          ? 'border-pm-accent bg-pm-accent-soft text-white font-medium'
+                          : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
                       }`}
                     >
                       <span>{customMaskUi.names[slotIdx]}</span>
@@ -452,7 +452,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
               </div>
 
               {currentSlot && selectedSlot !== null && (
-                <div className="rounded-lg bg-[#141416] border border-[#26262C] p-2.5 space-y-2">
+                <div className="rounded-lg bg-pm-surface-1 border border-pm-border p-2.5 space-y-2">
                   {/* Slot Header Controls */}
                   <div className="flex items-center justify-between text-[11px]">
                     <span className="font-medium text-white">{customMaskUi.names[selectedSlot]}</span>
@@ -469,7 +469,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                             return { ...p, document: { ...p.document, slots: nextSlots } };
                           }, true)
                         }
-                        className="text-[#A6A6B2] hover:text-white"
+                        className="text-pm-text-2 hover:text-white"
                         title={currentSlot.visible ? '隐藏蒙版' : '显示蒙版'}
                       >
                         {currentSlot.visible ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
@@ -477,7 +477,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                       <button
                         type="button"
                         onClick={() => onDeleteCustomSlot(selectedSlot)}
-                        className="text-[#8E8E98] hover:text-[#EE2B5B]"
+                        className="text-pm-text-3 hover:text-pm-accent"
                         title="删除该蒙版"
                       >
                         <Trash2 className="w-3.5 h-3.5" />
@@ -529,8 +529,8 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                         onClick={() => onUpdateCustomMaskUi((p) => ({ ...p, operation: item.op }), false)}
                         className={`py-1 rounded text-[10px] border transition ${
                           customMaskUi.operation === item.op
-                            ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
-                            : 'border-[#282830] bg-[#1A1A1D] text-[#8E8E98]'
+                            ? 'border-pm-accent bg-pm-accent-soft text-white'
+                            : 'border-pm-border bg-pm-surface-2 text-pm-text-3'
                         }`}
                       >
                         {item.label}
@@ -554,8 +554,8 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                           }
                           className={`py-1 rounded text-[10px] border flex items-center justify-center gap-1 transition ${
                             armed
-                              ? 'border-[#EE2B5B] bg-[#EE2B5B] text-white font-medium'
-                              : 'border-[#282830] bg-[#1A1A1D] text-[#C4C4CE] hover:text-white'
+                              ? 'border-pm-accent bg-pm-accent text-white font-medium'
+                              : 'border-pm-border bg-pm-surface-2 text-pm-text-2 hover:text-white'
                           }`}
                         >
                           {t.icon}
@@ -567,7 +567,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
 
                   {/* Armed Tool Parameters */}
                   {customMaskUi.armedTool === 'brush' && (
-                    <div className="pt-1 border-t border-[#24242A] space-y-0.5">
+                    <div className="pt-1 border-t border-pm-border space-y-0.5">
                       <ResetSlider
                         label="画笔大小"
                         value={Math.round(customMaskUi.brushRadius * 1000)}
@@ -595,12 +595,12 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                         defaultValue={100}
                         onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, density: v / 100 }), false)}
                       />
-                      <div className="text-[10px] text-[#7E7E8A]">在左侧照片画布上涂抹以添加画笔区域</div>
+                      <div className="text-[10px] text-pm-text-muted">在左侧照片画布上涂抹以添加画笔区域</div>
                     </div>
                   )}
 
                   {(customMaskUi.armedTool === 'linear' || customMaskUi.armedTool === 'radial') && (
-                    <div className="pt-1 border-t border-[#24242A] space-y-0.5">
+                    <div className="pt-1 border-t border-pm-border space-y-0.5">
                       <ResetSlider
                         label="羽化"
                         value={Math.round(customMaskUi.feather * 100)}
@@ -619,7 +619,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                         defaultValue={100}
                         onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, density: v / 100 }), false)}
                       />
-                      <div className="text-[10px] text-[#7E7E8A]">
+                      <div className="text-[10px] text-pm-text-muted">
                         {customMaskUi.armedTool === 'linear'
                           ? '在左侧照片上按住拖拽绘制线性渐变'
                           : '在左侧照片上按住拖拽绘制椭圆径向蒙版'}
@@ -628,7 +628,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                   )}
 
                   {customMaskUi.armedTool === 'luminance-range' && (
-                    <div className="pt-1 border-t border-[#24242A] space-y-1">
+                    <div className="pt-1 border-t border-pm-border space-y-1">
                       <ResetSlider
                         label="亮度下限"
                         value={Math.round(customMaskUi.lumLower * 100)}
@@ -679,7 +679,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                             density: customMaskUi.density,
                           })
                         }
-                        className="w-full py-1.5 rounded bg-[#EE2B5B] hover:bg-[#FF3B6B] text-white text-[11px] font-medium"
+                        className="w-full py-1.5 rounded bg-pm-accent hover:bg-pm-accent-hover text-white text-[11px] font-medium"
                       >
                         添加到当前蒙版
                       </button>
@@ -687,7 +687,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                   )}
 
                   {customMaskUi.armedTool === 'color-range' && (
-                    <div className="pt-1 border-t border-[#24242A] space-y-0.5">
+                    <div className="pt-1 border-t border-pm-border space-y-0.5">
                       <ResetSlider
                         label="颜色容差"
                         value={Math.round(customMaskUi.colorTolerance * 100)}
@@ -706,17 +706,17 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                         defaultValue={50}
                         onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, feather: v / 100 }), false)}
                       />
-                      <div className="text-[10px] text-[#EE2B5B]">点击左侧照片画布直接吸取目标颜色范围</div>
+                      <div className="text-[10px] text-pm-accent">点击左侧照片画布直接吸取目标颜色范围</div>
                     </div>
                   )}
 
                   {customMaskUi.armedTool === 'semantic' && (
-                    <div className="pt-1 border-t border-[#24242A] space-y-1.5">
+                    <div className="pt-1 border-t border-pm-border space-y-1.5">
                       <div className="grid grid-cols-2 gap-1.5">
                         <select
                           value={semanticAddPerson}
                           onChange={(e) => setSemanticAddPerson(Number.parseInt(e.target.value, 10))}
-                          className="h-7 bg-[#1A1A1D] border border-[#2C2C34] rounded px-1.5 text-[11px] text-white outline-none"
+                          className="h-7 bg-pm-surface-2 border border-pm-border rounded px-1.5 text-[11px] text-white outline-none"
                         >
                           <option value={0}>所有人</option>
                           <option value={1}>背景</option>
@@ -728,7 +728,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                         <select
                           value={semanticAddPart}
                           onChange={(e) => setSemanticAddPart(Number.parseInt(e.target.value, 10))}
-                          className="h-7 bg-[#1A1A1D] border border-[#2C2C34] rounded px-1.5 text-[11px] text-white outline-none"
+                          className="h-7 bg-pm-surface-2 border border-pm-border rounded px-1.5 text-[11px] text-white outline-none"
                         >
                           {TURING_ALL_PEOPLE_SEMANTICS.map((s) => (
                             <option key={s.semantic} value={s.semantic}>
@@ -746,7 +746,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                             semantic: semanticAddPerson === 1 ? 11 : semanticAddPart,
                           })
                         }
-                        className="w-full py-1.5 rounded bg-[#EE2B5B] hover:bg-[#FF3B6B] text-white text-[11px] font-medium"
+                        className="w-full py-1.5 rounded bg-pm-accent hover:bg-pm-accent-hover text-white text-[11px] font-medium"
                       >
                         叠加 AI 语义组件
                       </button>
@@ -755,18 +755,18 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
 
                   {/* Component Stack */}
                   {currentSlot.components.length > 0 && (
-                    <div className="pt-1.5 border-t border-[#24242A] space-y-1">
-                      <div className="text-[10px] text-[#7E7E8A]">已包含蒙版组件</div>
+                    <div className="pt-1.5 border-t border-pm-border space-y-1">
+                      <div className="text-[10px] text-pm-text-muted">已包含蒙版组件</div>
                       {currentSlot.components.map((comp, idx) => (
                         <div
                           key={idx}
-                          className="flex items-center justify-between px-2 py-1 rounded bg-[#1A1A1E] border border-[#282830] text-[10px] text-[#D2D2DA]"
+                          className="flex items-center justify-between px-2 py-1 rounded bg-pm-surface-2 border border-pm-border text-[10px] text-pm-text-1"
                         >
                           <span className="truncate">{describeComponent(comp)}</span>
                           <button
                             type="button"
                             onClick={() => onDeleteCustomComponent(selectedSlot, idx)}
-                            className="text-[#7E7E8A] hover:text-[#EE2B5B] ml-1 shrink-0"
+                            className="text-pm-text-muted hover:text-pm-accent ml-1 shrink-0"
                             title="移除组件"
                           >
                             <Minus className="w-3 h-3" />
@@ -784,13 +784,13 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
 
       {/* Quick Added Masks Bar (shows AI + Custom masks auto-added by clicking parts) */}
       {(activeAiRecords.length > 0 || activeCustomSlots.length > 0) && (
-        <div className="pt-2 border-t border-[#25252A] space-y-1.5">
-          <div className="flex items-center justify-between text-[10px] text-[#8E8E98]">
+        <div className="pt-2 border-t border-pm-border space-y-1.5">
+          <div className="flex items-center justify-between text-[10px] text-pm-text-3">
             <span>已添加蒙版 ({activeAiRecords.length + activeCustomSlots.length})</span>
             <button
               type="button"
               onClick={() => onUpdateCustomMaskUi((p) => ({ ...p, layersViewOpen: true }), false)}
-              className="text-[#B4B4C0] hover:text-white flex items-center gap-1"
+              className="text-pm-text-2 hover:text-white flex items-center gap-1"
             >
               <Layers className="w-3 h-3" />
               <span>管理列表</span>
@@ -814,8 +814,8 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                   onMouseLeave={() => onPreviewAiMaskOverlay(null)}
                   className={`flex items-center rounded border text-[10px] ${
                     sel
-                      ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
-                      : 'border-[#2C2C34] bg-[#141416] text-[#B8B8C2] hover:text-white'
+                      ? 'border-pm-accent bg-pm-accent-soft text-white'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
                   }`}
                 >
                   <button
@@ -841,7 +841,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                       onResetRecord(rec);
                     }}
                     title="移除该蒙版"
-                    className="pr-1.5 pl-0.5 text-[#7E7E8A] hover:text-[#EE2B5B]"
+                    className="pr-1.5 pl-0.5 text-pm-text-muted hover:text-pm-accent"
                   >
                     <Minus className="w-2.5 h-2.5" />
                   </button>
@@ -855,8 +855,8 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                   key={`chip-custom-${slotIdx}`}
                   className={`flex items-center rounded border text-[10px] ${
                     sel
-                      ? 'border-[#EE2B5B] bg-[#2D1820] text-white'
-                      : 'border-[#2C2C34] bg-[#141416] text-[#B8B8C2] hover:text-white'
+                      ? 'border-pm-accent bg-pm-accent-soft text-white'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
                   }`}
                 >
                   <button
@@ -875,7 +875,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                     type="button"
                     onClick={() => onDeleteCustomSlot(slotIdx)}
                     title="删除自定义蒙版"
-                    className="pr-1.5 pl-0.5 text-[#7E7E8A] hover:text-[#EE2B5B]"
+                    className="pr-1.5 pl-0.5 text-pm-text-muted hover:text-pm-accent"
                   >
                     <Minus className="w-2.5 h-2.5" />
                   </button>
@@ -907,7 +907,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
         <button
           type="button"
           onClick={() => onUpdateCustomMaskUi((p) => ({ ...p, layersViewOpen: true }), false)}
-          className="text-[10px] text-[#8E8E98] hover:text-white flex items-center gap-1"
+          className="text-[10px] text-pm-text-3 hover:text-white flex items-center gap-1"
         >
           <Layers className="w-3 h-3" />
           <span>打开蒙板列表</span>

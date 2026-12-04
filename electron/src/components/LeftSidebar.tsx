@@ -32,15 +32,15 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const [presetName, setPresetName] = useState('');
 
   return (
-    <aside className="w-60 bg-[#17171C] border-r border-[#2B2B35] flex flex-col shrink-0 select-none">
-      <div className="grid grid-cols-2 border-b border-[#2B2B35] text-xs font-medium">
+    <aside className="w-60 bg-pm-surface-1 border-r border-pm-border flex flex-col shrink-0 select-none">
+      <div className="grid grid-cols-2 border-b border-pm-border text-xs font-medium">
         <button
           type="button"
           onClick={() => setSection('gallery')}
           className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition ${
             section === 'gallery'
-              ? 'border-[#FFDD4C] text-[#FFDD4C] bg-[#1E1E25]'
-              : 'border-transparent text-[#8B8B98] hover:text-[#ECECEF]'
+              ? 'border-[#FFDD4C] text-[#FFDD4C] bg-pm-surface-2'
+              : 'border-transparent text-pm-text-3 hover:text-pm-text-1'
           }`}
         >
           <ImageIcon className="w-3.5 h-3.5" />
@@ -51,8 +51,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           onClick={() => setSection('presets')}
           className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition ${
             section === 'presets'
-              ? 'border-[#FFDD4C] text-[#FFDD4C] bg-[#1E1E25]'
-              : 'border-transparent text-[#8B8B98] hover:text-[#ECECEF]'
+              ? 'border-[#FFDD4C] text-[#FFDD4C] bg-pm-surface-2'
+              : 'border-transparent text-pm-text-3 hover:text-pm-text-1'
           }`}
         >
           <Sparkles className="w-3.5 h-3.5" />
@@ -65,7 +65,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           <button
             type="button"
             onClick={onAddPhotos}
-            className="w-full py-1.5 rounded border border-dashed border-[#3B3B48] hover:border-[#FFDD4C] text-xs text-[#A2A2AD] hover:text-[#FFDD4C] flex items-center justify-center gap-1 transition"
+            className="w-full py-1.5 rounded border border-dashed border-pm-border-strong hover:border-[#FFDD4C] text-xs text-pm-text-2 hover:text-[#FFDD4C] flex items-center justify-center gap-1 transition"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>导入照片到工作区</span>
@@ -83,19 +83,19 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   onClick={() => onSelectPhoto(idx)}
                   className={`w-full text-left rounded-lg overflow-hidden border transition ${
                     active
-                      ? 'border-[#FFDD4C] bg-[#24242D]'
-                      : 'border-[#272731] bg-[#1C1C22] hover:border-[#3D3D4D]'
+                      ? 'border-[#FFDD4C] bg-pm-surface-3'
+                      : 'border-pm-border bg-pm-surface-2 hover:border-pm-border-strong'
                   }`}
                 >
-                  <div className="h-28 bg-[#111114] flex items-center justify-center overflow-hidden">
+                  <div className="h-28 bg-pm-surface-0 flex items-center justify-center overflow-hidden">
                     {thumb ? (
                       <img src={thumb} alt={name} className="w-full h-full object-cover" />
                     ) : (
-                      <ImageIcon className="w-6 h-6 text-[#40404E]" />
+                      <ImageIcon className="w-6 h-6 text-pm-text-muted" />
                     )}
                   </div>
                   <div className="px-2 py-1.5 flex items-center justify-between gap-1">
-                    <span className="text-[11px] text-[#ECECEF] truncate">{name}</span>
+                    <span className="text-[11px] text-pm-text-1 truncate">{name}</span>
                     {active && <span className="w-1.5 h-1.5 rounded-full bg-[#FFDD4C] shrink-0" />}
                   </div>
                 </button>
@@ -119,7 +119,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               value={presetName}
               onChange={(e) => setPresetName(e.target.value)}
               placeholder="输入新预设名称..."
-              className="flex-1 min-w-0 bg-[#121215] border border-[#2F2F3B] focus:border-[#FFDD4C] rounded px-2 py-1 text-xs outline-none"
+              className="flex-1 min-w-0 bg-pm-stage border border-pm-border-strong focus:border-[#FFDD4C] rounded px-2 py-1 text-xs outline-none"
             />
             <button
               type="submit"
@@ -131,26 +131,26 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
           <div className="space-y-1.5">
             {presets.length === 0 ? (
-              <div className="text-[11px] text-[#686873] text-center py-8">
+              <div className="text-[11px] text-pm-text-muted text-center py-8">
                 暂无预设，可保存当前全部调色与曲线配置
               </div>
             ) : (
               presets.map((preset) => (
                 <div
                   key={preset.path}
-                  className="flex items-center justify-between gap-1 bg-[#1D1D24] border border-[#2B2B36] hover:border-[#FFDD4C]/70 rounded px-2 py-1.5"
+                  className="flex items-center justify-between gap-1 bg-pm-surface-2 border border-pm-border hover:border-[#FFDD4C]/70 rounded px-2 py-1.5"
                 >
                   <button
                     type="button"
                     onClick={() => onApplyPreset(preset.path)}
-                    className="flex-1 text-left text-xs text-[#ECECEF] hover:text-[#FFDD4C] truncate"
+                    className="flex-1 text-left text-xs text-pm-text-1 hover:text-[#FFDD4C] truncate"
                   >
                     {preset.name}
                   </button>
                   <button
                     type="button"
                     onClick={() => onDeletePreset(preset.path)}
-                    className="text-[#686873] hover:text-[#E06C6A] p-0.5"
+                    className="text-pm-text-muted hover:text-[#E06C6A] p-0.5"
                     title="删除预设"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
@@ -163,8 +163,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       )}
 
       {activeMeta && (
-        <div className="border-t border-[#2B2B35] p-2.5 text-[10px] text-[#8B8B98] space-y-0.5 bg-[#141418]">
-          <div className="text-[#D2D2DA] font-medium truncate">{activeMeta.format}</div>
+        <div className="border-t border-pm-border p-2.5 text-[10px] text-pm-text-3 space-y-0.5 bg-pm-surface-1">
+          <div className="text-pm-text-1 font-medium truncate">{activeMeta.format}</div>
           <div className="font-mono">
             {activeMeta.width} × {activeMeta.height}
           </div>
@@ -173,7 +173,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               .filter(Boolean)
               .join(' · ')}
           </div>
-          {activeMeta.lens && <div className="truncate text-[#686873]">{activeMeta.lens}</div>}
+          {activeMeta.lens && <div className="truncate text-pm-text-muted">{activeMeta.lens}</div>}
         </div>
       )}
     </aside>

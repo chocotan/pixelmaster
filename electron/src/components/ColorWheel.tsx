@@ -59,8 +59,8 @@ export const ColorGradingPanel: React.FC<ColorWheelProps> = ({ params, onChange 
             onClick={() => setActive(w.idx)}
             className={`py-1 text-[11px] rounded border transition ${
               active === w.idx
-                ? 'border-[#52525E] bg-[#292930] text-white font-medium'
-                : 'border-[#26262C] bg-[#161618] text-[#8E8E98] hover:text-[#D2D2DA]'
+                ? 'border-pm-border-strong bg-pm-hover text-white font-medium'
+                : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-pm-text-1'
             }`}
           >
             {w.label}
@@ -119,7 +119,7 @@ export const ColorGradingPanel: React.FC<ColorWheelProps> = ({ params, onChange 
             { tag: 'B', val: bVal, bg: '#2563EB', fg: '#FFFFFF' },
           ].map((ch) => (
             <div key={ch.tag} className="flex flex-col items-center gap-0.5">
-              <div className="w-full py-0.5 text-center rounded bg-[#141416] border border-[#2A2A32] text-[10px] font-mono tabular-nums text-[#D2D2DA]">
+              <div className="w-full py-0.5 text-center rounded bg-pm-surface-1 border border-pm-border text-[10px] font-mono tabular-nums text-pm-text-1">
                 {ch.val}
               </div>
               <div
@@ -133,7 +133,7 @@ export const ColorGradingPanel: React.FC<ColorWheelProps> = ({ params, onChange 
         </div>
       </div>
 
-      <div className="pt-1 border-t border-[#242429]">
+      <div className="pt-1 border-t border-pm-border">
         <ResetSlider
           label="明度"
           value={cur[2] ?? 0}

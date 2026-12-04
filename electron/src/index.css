@@ -1,16 +1,49 @@
 @import "tailwindcss";
 @import "./styles/lightTheme.css";
 
+@theme inline {
+  --color-pm-stage: var(--pm-stage);
+  --color-pm-surface-0: var(--pm-surface-0);
+  --color-pm-surface-1: var(--pm-surface-1);
+  --color-pm-surface-2: var(--pm-surface-2);
+  --color-pm-surface-3: var(--pm-surface-3);
+  --color-pm-hover: var(--pm-hover);
+  --color-pm-border: var(--pm-border);
+  --color-pm-border-strong: var(--pm-border-strong);
+  --color-pm-text-1: var(--pm-text-1);
+  --color-pm-text-2: var(--pm-text-2);
+  --color-pm-text-3: var(--pm-text-3);
+  --color-pm-text-muted: var(--pm-text-muted);
+  --color-pm-accent: var(--pm-accent);
+  --color-pm-accent-hover: var(--pm-accent-hover);
+  --color-pm-accent-soft: var(--pm-accent-soft);
+  --color-pm-gold: var(--pm-gold);
+  --color-pm-success: var(--pm-success);
+}
+
 :root {
   color-scheme: dark;
+  --pm-stage: #121214;
+  --pm-surface-0: #111113;
+  --pm-surface-1: #141416;
+  --pm-surface-2: #1a1a1d;
+  --pm-surface-3: #222228;
+  --pm-hover: #2c2c34;
+  --pm-border: #26262c;
+  --pm-border-strong: #32323a;
+  --pm-text-1: #ececef;
+  --pm-text-2: #b4b4c0;
+  --pm-text-3: #8e8e98;
+  --pm-text-muted: #767682;
   --pm-bg-canvas: #000000;
   --pm-bg-chrome: #18181a;
   --pm-bg-panel: #1a1a1c;
   --pm-bg-elevated: #222226;
-  --pm-border: #26262b;
   --pm-accent: #ee2b5b;
-  --pm-accent-hover: #ff3c6d;
+  --pm-accent-hover: #ff3b6b;
+  --pm-accent-soft: #2d1820;
   --pm-gold: #e5a93b;
+  --pm-success: #4ec978;
   --pm-curve-grid: rgba(255, 255, 255, 0.09);
   --pm-curve-diag: rgba(255, 255, 255, 0.14);
   --pm-curve-rgb: #f0f0f4;

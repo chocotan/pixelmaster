@@ -39,7 +39,7 @@ export const HistogramPanel: React.FC<HistogramPanelProps> = React.memo(({ histR
   }, [histR, histG, histB, histLuma]);
 
   return (
-    <div className="bg-[#0B0B0D] border border-[#242429] rounded overflow-hidden">
+    <div className="bg-pm-surface-0 border border-pm-border rounded overflow-hidden">
       <svg viewBox="0 0 280 72" className="w-full h-[76px] block">
         <line x1="70" y1="0" x2="70" y2="72" stroke="var(--pm-hist-grid)" strokeWidth="1" />
         <line x1="140" y1="0" x2="140" y2="72" stroke="var(--pm-hist-grid)" strokeWidth="1" />

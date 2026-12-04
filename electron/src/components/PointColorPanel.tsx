@@ -92,8 +92,8 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
           onClick={onTogglePicking}
           className={`flex-1 py-1.5 px-2.5 rounded border text-xs flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
             picking
-              ? 'border-[#EE2B5B] bg-[#2D1820] text-[#EE2B5B]'
-              : 'border-[#2E2E36] bg-[#222226] text-[#D2D2DA] hover:bg-[#2A2A30]'
+              ? 'border-pm-accent bg-pm-accent-soft text-pm-accent'
+              : 'border-pm-border bg-pm-surface-3 text-pm-text-1 hover:bg-pm-hover'
           }`}
         >
           <Pipette className="w-3.5 h-3.5" />
@@ -114,8 +114,8 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
                   onClick={() => setSelectedIdx(idx)}
                   className={`flex items-center gap-1.5 px-2 py-1 rounded border text-[10px] cursor-pointer ${
                     idx === activeIdx
-                      ? 'border-[#EE2B5B] bg-[#2B1920] text-[#ECECEF]'
-                      : 'border-[#2E2E36] bg-[#141416] text-[#9E9EAA]'
+                      ? 'border-pm-accent bg-pm-surface-3 text-pm-text-1'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2'
                   }`}
                 >
                   <span
@@ -129,7 +129,7 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
                       e.stopPropagation();
                       removePoint(idx);
                     }}
-                    className="text-[#888894] hover:text-[#EE2B5B]"
+                    className="text-pm-text-3 hover:text-pm-accent"
                     title="移除该点颜色选区"
                   >
                     <Trash2 className="w-3 h-3" />
@@ -140,7 +140,7 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
           </div>
 
           {activePoint && (
-            <div className="pt-1 border-t border-[#26262C]">
+            <div className="pt-1 border-t border-pm-border">
               <ResetSlider
                 label="色相偏移"
                 value={activePoint.hueShift}

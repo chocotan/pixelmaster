@@ -476,13 +476,13 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
   return (
     <div className="select-none space-y-2">
       <div className="flex items-center justify-between gap-1">
-        <div className="flex items-center gap-0.5 bg-[#121214] p-0.5 rounded border border-[#26262C]">
+        <div className="flex items-center gap-0.5 bg-pm-stage p-0.5 rounded border border-pm-border">
           {parametric && (
             <button
               type="button"
               onClick={() => selectTab('param')}
               className={`px-1.5 py-0.5 text-[10px] rounded font-medium transition whitespace-nowrap ${
-                isParam ? 'bg-[#282830] text-white' : 'text-[#7E7E8A] hover:text-[#D2D2DA]'
+                isParam ? 'bg-pm-hover text-white' : 'text-pm-text-muted hover:text-pm-text-1'
               }`}
             >
               参数曲线
@@ -495,8 +495,8 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
               onClick={() => selectTab(c.id)}
               className={`px-1.5 py-0.5 text-[10px] rounded font-medium transition whitespace-nowrap ${
                 !isParam && channel === c.id
-                  ? 'bg-[#282830] text-white'
-                  : 'text-[#7E7E8A] hover:text-[#D2D2DA]'
+                  ? 'bg-pm-hover text-white'
+                  : 'text-pm-text-muted hover:text-pm-text-1'
               }`}
               style={{ color: !isParam && channel === c.id ? c.color : undefined }}
             >
@@ -519,7 +519,7 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
               );
             }
           }}
-          className="text-[10px] text-[#7E7E8A] hover:text-[#EE2B5B] whitespace-nowrap shrink-0"
+          className="text-[10px] text-pm-text-muted hover:text-pm-accent whitespace-nowrap shrink-0"
         >
           {isParam ? '重置参数' : '重置当前通道'}
         </button>
@@ -529,7 +529,7 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
         <svg
           ref={svgRef}
           viewBox="0 0 256 256"
-          className={`w-full aspect-square bg-[#18181B] rounded border border-[#2A2A30] block ${
+          className={`w-full aspect-square bg-pm-surface-2 rounded border border-pm-border block ${
             isParam ? 'cursor-ns-resize' : 'cursor-crosshair'
           }`}
           onMouseDown={handleMouseDown}
@@ -617,7 +617,7 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
               />
             ))}
         </svg>
-        <div className="flex items-center justify-between text-[10px] text-[#7E7E8A] px-0.5 leading-none">
+        <div className="flex items-center justify-between text-[10px] text-pm-text-muted px-0.5 leading-none">
           <span>阴影</span>
           <span>中间调</span>
           <span>高光</span>

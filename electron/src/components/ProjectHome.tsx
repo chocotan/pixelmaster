@@ -65,8 +65,8 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
   };
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#111113] text-[#ECECEF] overflow-hidden select-none">
-      <header className="h-12 bg-[#18181A] border-b border-[#252529] px-6 flex items-center justify-between gap-4 shrink-0">
+    <div className="h-screen w-screen flex flex-col bg-pm-surface-0 text-pm-text-1 overflow-hidden select-none">
+      <header className="h-12 bg-pm-surface-2 border-b border-pm-border px-6 flex items-center justify-between gap-4 shrink-0">
         <div className="flex items-center gap-3">
           <div className="w-7 h-7 rounded-lg bg-gradient-to-br from-[#EE2B5B] via-[#8B5CF6] to-[#38BDF8] text-white flex items-center justify-center shadow">
             <Sparkles className="w-3.5 h-3.5" />
@@ -79,16 +79,16 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
           type="button"
           onClick={onToggleTheme}
           title={theme === 'dark' ? '切换至亮色主题' : '切换至暗色主题'}
-          className="h-7 px-2.5 rounded-md bg-[#222226] hover:bg-[#2B2B31] border border-[#2E2E36] text-xs text-[#D8D8E0] flex items-center gap-1.5 transition"
+          className="h-7 px-2.5 rounded-md bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-xs text-pm-text-1 flex items-center gap-1.5 transition"
         >
           {theme === 'dark' ? (
             <>
-              <Sun className="w-3.5 h-3.5 text-[#E5A93B]" />
+              <Sun className="w-3.5 h-3.5 text-pm-gold" />
               <span>亮色</span>
             </>
           ) : (
             <>
-              <Moon className="w-3.5 h-3.5 text-[#595968]" />
+              <Moon className="w-3.5 h-3.5 text-pm-text-muted" />
               <span>暗色</span>
             </>
           )}
@@ -113,7 +113,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
               setImportMenuOpen(false);
               setCreateModalOpen(true);
             }}
-            className="h-9 px-4 rounded-lg bg-[#EE2B5B] hover:bg-[#FF3B6B] text-white font-medium text-xs flex items-center gap-1.5 transition shadow-sm"
+            className="h-9 px-4 rounded-lg bg-pm-accent hover:bg-pm-accent-hover text-white font-medium text-xs flex items-center gap-1.5 transition shadow-sm"
           >
             <Plus className="w-4 h-4" />
             <span>新建项目</span>
@@ -123,16 +123,16 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
             <button
               type="button"
               onClick={() => setImportMenuOpen((v) => !v)}
-              className="h-9 px-4 rounded-lg bg-[#1C1C20] hover:bg-[#26262C] border border-[#2E2E36] text-xs text-[#ECECEF] font-medium flex items-center gap-1.5 transition"
+              className="h-9 px-4 rounded-lg bg-pm-surface-2 hover:bg-pm-surface-3 border border-pm-border text-xs text-pm-text-1 font-medium flex items-center gap-1.5 transition"
             >
-              <ImagePlus className="w-4 h-4 text-[#EE2B5B]" />
+              <ImagePlus className="w-4 h-4 text-pm-accent" />
               <span>导入图片</span>
-              <ChevronDown className="w-3.5 h-3.5 text-[#8E8E98]" />
+              <ChevronDown className="w-3.5 h-3.5 text-pm-text-3" />
             </button>
 
             {importMenuOpen && (
               <div
-                className="absolute left-0 top-10 w-52 rounded-lg bg-[#202025] border border-[#32323A] shadow-2xl py-1 z-40"
+                className="absolute left-0 top-10 w-52 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-40"
                 onMouseLeave={() => setImportMenuOpen(false)}
               >
                 <button
@@ -141,12 +141,12 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                     setImportMenuOpen(false);
                     onImportPhotosProject();
                   }}
-                  className="w-full px-3 py-2 text-left text-xs text-[#ECECEF] hover:bg-[#2C2C34] flex items-center gap-2"
+                  className="w-full px-3 py-2 text-left text-xs text-pm-text-1 hover:bg-pm-hover flex items-center gap-2"
                 >
-                  <ImagePlus className="w-3.5 h-3.5 text-[#EE2B5B] shrink-0" />
+                  <ImagePlus className="w-3.5 h-3.5 text-pm-accent shrink-0" />
                   <div>
                     <div>选择图片</div>
-                    <div className="text-[10px] text-[#8E8E98]">多选图片直接创建项目</div>
+                    <div className="text-[10px] text-pm-text-3">多选图片直接创建项目</div>
                   </div>
                 </button>
                 <button
@@ -155,12 +155,12 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                     setImportMenuOpen(false);
                     onImportFolderProject();
                   }}
-                  className="w-full px-3 py-2 text-left text-xs text-[#ECECEF] hover:bg-[#2C2C34] flex items-center gap-2"
+                  className="w-full px-3 py-2 text-left text-xs text-pm-text-1 hover:bg-pm-hover flex items-center gap-2"
                 >
-                  <FolderOpen className="w-3.5 h-3.5 text-[#E5A93B] shrink-0" />
+                  <FolderOpen className="w-3.5 h-3.5 text-pm-gold shrink-0" />
                   <div>
                     <div>选择文件夹</div>
-                    <div className="text-[10px] text-[#8E8E98]">扫描文件夹内图片创建项目</div>
+                    <div className="text-[10px] text-pm-text-3">扫描文件夹内图片创建项目</div>
                   </div>
                 </button>
               </div>
@@ -170,16 +170,16 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
 
         <section className="space-y-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-[#ECECEF]">
+            <h2 className="text-sm font-semibold text-pm-text-1">
               全部项目 ({projects.length})
             </h2>
           </div>
 
           {projects.length === 0 ? (
-            <div className="rounded-xl border border-dashed border-[#2C2C34] bg-[#151517] py-16 flex flex-col items-center justify-center gap-3 text-center">
-              <FolderPlus className="w-10 h-10 text-[#464652]" />
-              <p className="text-sm text-[#A2A2AD]">还没有项目</p>
-              <p className="text-xs text-[#6E6E78]">
+            <div className="rounded-xl border border-dashed border-pm-border bg-pm-surface-1 py-16 flex flex-col items-center justify-center gap-3 text-center">
+              <FolderPlus className="w-10 h-10 text-pm-text-muted" />
+              <p className="text-sm text-pm-text-2">还没有项目</p>
+              <p className="text-xs text-pm-text-muted">
                 点击上方「新建项目」或「导入图片」开始
               </p>
             </div>
@@ -193,12 +193,12 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                 return (
                   <div
                     key={proj.path}
-                    className="group rounded-xl bg-[#18181A] border border-[#26262C] hover:border-[#EE2B5B]/80 overflow-hidden transition flex flex-col"
+                    className="group rounded-xl bg-pm-surface-2 border border-pm-border hover:border-pm-accent/80 overflow-hidden transition flex flex-col"
                   >
                     <button
                       type="button"
                       onClick={() => onOpenProject(proj.path)}
-                      className="relative aspect-[16/10] w-full bg-[#0E0E10] overflow-hidden flex items-center justify-center text-left"
+                      className="relative aspect-[16/10] w-full bg-pm-surface-0 overflow-hidden flex items-center justify-center text-left"
                     >
                       {coverThumb ? (
                         <img
@@ -207,17 +207,17 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                           className="w-full h-full object-cover group-hover:scale-[1.02] transition-transform duration-200"
                         />
                       ) : (
-                        <div className="flex flex-col items-center gap-1.5 text-[#50505F]">
+                        <div className="flex flex-col items-center gap-1.5 text-pm-text-muted">
                           <ImageIcon className="w-8 h-8 opacity-60" />
                           <span className="text-[11px]">暂无照片</span>
                         </div>
                       )}
-                      <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-black/75 border border-[#2F2F3B] text-[10px] text-[#ECECEF] font-mono">
+                      <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-black/75 border border-pm-border-strong text-[10px] text-pm-text-1 font-mono">
                         {proj.photoCount} 张
                       </span>
                     </button>
 
-                    <div className="p-3 flex items-center justify-between gap-2 bg-[#18181A]">
+                    <div className="p-3 flex items-center justify-between gap-2 bg-pm-surface-2">
                       {isEditing ? (
                         <div className="flex items-center gap-1.5 flex-1 min-w-0">
                           <input
@@ -233,7 +233,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                                 setEditingPath(null);
                               }
                             }}
-                            className="flex-1 min-w-0 h-7 bg-[#111113] border border-[#EE2B5B] rounded px-2 text-xs text-[#ECECEF] outline-none"
+                            className="flex-1 min-w-0 h-7 bg-pm-surface-0 border border-pm-accent rounded px-2 text-xs text-pm-text-1 outline-none"
                           />
                           <button
                             type="button"
@@ -243,7 +243,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                               }
                               setEditingPath(null);
                             }}
-                            className="p-1 text-[#4EC978] hover:bg-[#24242A] rounded"
+                            className="p-1 text-pm-success hover:bg-pm-surface-3 rounded"
                             title="确认"
                           >
                             <Check className="w-3.5 h-3.5" />
@@ -251,7 +251,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                           <button
                             type="button"
                             onClick={() => setEditingPath(null)}
-                            className="p-1 text-[#8B8B98] hover:bg-[#24242A] rounded"
+                            className="p-1 text-pm-text-3 hover:bg-pm-surface-3 rounded"
                             title="取消"
                           >
                             <X className="w-3.5 h-3.5" />
@@ -267,14 +267,14 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                                 onDeleteProject(proj.path);
                                 setConfirmDeletePath(null);
                               }}
-                              className="px-2 py-0.5 rounded bg-[#EE2B5B] hover:bg-[#FF3B6B] text-white text-[11px]"
+                              className="px-2 py-0.5 rounded bg-pm-accent hover:bg-pm-accent-hover text-white text-[11px]"
                             >
                               删除
                             </button>
                             <button
                               type="button"
                               onClick={() => setConfirmDeletePath(null)}
-                              className="px-2 py-0.5 rounded bg-[#25252C] text-[#D2D2DA] text-[11px]"
+                              className="px-2 py-0.5 rounded bg-pm-surface-3 text-pm-text-1 text-[11px]"
                             >
                               取消
                             </button>
@@ -287,7 +287,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                             onClick={() => onOpenProject(proj.path)}
                             className="flex-1 text-left min-w-0"
                           >
-                            <div className="text-xs font-medium text-[#ECECEF] group-hover:text-[#EE2B5B] truncate">
+                            <div className="text-xs font-medium text-pm-text-1 group-hover:text-pm-accent truncate">
                               {proj.name}
                             </div>
                           </button>
@@ -301,7 +301,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                                 setEditingName(proj.name);
                               }}
                               title="重命名项目"
-                              className="p-1.5 rounded bg-[#202025] hover:bg-[#2B2B32] text-[#9E9EAA] hover:text-white"
+                              className="p-1.5 rounded bg-pm-surface-3 hover:bg-pm-hover text-pm-text-2 hover:text-white"
                             >
                               <Pencil className="w-3.5 h-3.5" />
                             </button>
@@ -312,7 +312,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                                 setConfirmDeletePath(proj.path);
                               }}
                               title="删除项目"
-                              className="p-1.5 rounded bg-[#202025] hover:bg-[#2B2B32] text-[#9E9EAA] hover:text-[#EE2B5B]"
+                              className="p-1.5 rounded bg-pm-surface-3 hover:bg-pm-hover text-pm-text-2 hover:text-pm-accent"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -336,14 +336,14 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
           <form
             onSubmit={handleCreateSubmit}
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-sm rounded-xl bg-[#18181C] border border-[#2C2C35] shadow-2xl p-5 space-y-4"
+            className="w-full max-w-sm rounded-xl bg-pm-surface-2 border border-pm-border-strong shadow-2xl p-5 space-y-4"
           >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-white">新建项目</h3>
               <button
                 type="button"
                 onClick={() => setCreateModalOpen(false)}
-                className="p-1 rounded hover:bg-[#26262E] text-[#8E8E98] hover:text-white"
+                className="p-1 rounded hover:bg-pm-surface-3 text-pm-text-3 hover:text-white"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -358,20 +358,20 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                 if (e.key === 'Escape') setCreateModalOpen(false);
               }}
               placeholder={`项目名称（默认：${defaultProjectName}）`}
-              className="h-9 w-full bg-[#111113] border border-[#2E2E36] focus:border-[#EE2B5B] rounded-lg px-3 text-xs text-[#ECECEF] outline-none"
+              className="h-9 w-full bg-pm-surface-0 border border-pm-border focus:border-pm-accent rounded-lg px-3 text-xs text-pm-text-1 outline-none"
             />
 
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
                 onClick={() => setCreateModalOpen(false)}
-                className="h-8 px-3.5 rounded-lg bg-[#232329] hover:bg-[#2E2E36] text-xs text-[#D2D2DA]"
+                className="h-8 px-3.5 rounded-lg bg-pm-surface-3 hover:bg-pm-hover text-xs text-pm-text-1"
               >
                 取消
               </button>
               <button
                 type="submit"
-                className="h-8 px-4 rounded-lg bg-[#EE2B5B] hover:bg-[#FF3B6B] text-white font-medium text-xs"
+                className="h-8 px-4 rounded-lg bg-pm-accent hover:bg-pm-accent-hover text-white font-medium text-xs"
               >
                 创建
               </button>

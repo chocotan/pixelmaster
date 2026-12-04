@@ -523,7 +523,7 @@ export const App: React.FC = () => {
 
   if (view === 'home') {
     return (
-      <Suspense fallback={<div className="h-screen w-screen bg-[#111113]" />}>
+      <Suspense fallback={<div className="h-screen w-screen bg-pm-surface-0" />}>
         <ProjectHome
           backend={backend}
           theme={resolvedTheme}
@@ -544,7 +544,7 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="h-screen w-screen flex flex-col bg-[#111113] text-[#ECECEF] overflow-hidden">
+    <div className="h-screen w-screen flex flex-col bg-pm-surface-0 text-pm-text-1 overflow-hidden">
       <TopBar
         backend={backend}
         projectTitle={activePhoto ? pathBasename(activePhoto.path) : '未打开照片'}
@@ -584,7 +584,7 @@ export const App: React.FC = () => {
       )}
 
       {workspaceMode === 'library' ? (
-        <Suspense fallback={<div className="flex-1 bg-[#111113]" />}>
+        <Suspense fallback={<div className="flex-1 bg-pm-surface-0" />}>
           <LibraryGridOverlay
             photos={photos}
             activeIndex={activeIndex}
@@ -770,7 +770,7 @@ export const App: React.FC = () => {
       )}
 
       {toastMsg && (
-        <div className="pointer-events-none fixed bottom-28 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-[#1F2428]/95 border border-[#3B424D] shadow-2xl text-xs text-[#ECEFF4]">
+        <div className="pointer-events-none fixed bottom-28 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-pm-surface-3/95 border border-pm-border-strong shadow-2xl text-xs text-pm-text-1">
           {toastMsg}
         </div>
       )}

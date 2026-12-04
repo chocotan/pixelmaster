@@ -187,13 +187,13 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       }
     >
       <div className="flex items-center justify-between py-1">
-        <span className="text-[11px] text-[#C4C4CE]">暗角样式</span>
+        <span className="text-[11px] text-pm-text-2">暗角样式</span>
         <select
           value={Math.round(params.vignetteStyle ?? 0)}
           onChange={(e) =>
             onParamsChange({ ...params, vignetteStyle: Number(e.target.value) }, true, 'vignetteStyle')
           }
-          className="h-6 bg-[#121214] border border-[#2C2C34] rounded px-2 text-[11px] text-[#E6E6EB] outline-none"
+          className="h-6 bg-pm-stage border border-pm-border rounded px-2 text-[11px] text-pm-text-1 outline-none"
         >
           <option value={0}>高光优先</option>
           <option value={1}>色彩优先</option>

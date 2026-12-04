@@ -97,24 +97,24 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
         <div className="flex items-center gap-1 min-w-0">
           <span
             className={`truncate cursor-pointer transition-colors ${
-              changed ? 'text-[#F3F3F7]' : 'text-[#A6A6B0] group-hover:text-[#E6E6EC]'
+              changed ? 'text-pm-text-1' : 'text-pm-text-2 group-hover:text-pm-text-1'
             }`}
             title={hint ?? '双击滑块或名称重置为默认值'}
           >
             {label}
           </span>
           {badge && (
-            <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#44444E] text-[#9A9AA6] bg-[#141416] shrink-0">
+            <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-pm-border-strong text-pm-text-2 bg-pm-surface-1 shrink-0">
               {badge}
             </span>
           )}
           {!badge && isAi && (
-            <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#4E3C22] text-[#E5A93B] bg-[#241E14] shrink-0">
+            <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#4E3C22] text-pm-gold bg-pm-surface-2 shrink-0">
               AI
             </span>
           )}
           {hint && (
-            <span title={hint} className="text-[#6E6E78] hover:text-[#B4B4C0] shrink-0 cursor-help">
+            <span title={hint} className="text-pm-text-muted hover:text-pm-text-2 shrink-0 cursor-help">
               <Info className="w-2.5 h-2.5" />
             </span>
           )}
@@ -125,7 +125,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
             <button
               type="button"
               onClick={triggerReset}
-              className="opacity-0 group-hover:opacity-100 text-[#7A7A86] hover:text-[#EE2B5B] transition-opacity"
+              className="opacity-0 group-hover:opacity-100 text-pm-text-muted hover:text-pm-accent transition-opacity"
               title="重置"
             >
               <RotateCcw className="w-2.5 h-2.5" />
@@ -142,7 +142,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
                 if (e.key === 'Enter') commitText();
                 if (e.key === 'Escape') setEditing(false);
               }}
-              className="w-12 bg-[#101012] border border-[#EE2B5B] rounded px-1 py-0 text-right text-[11px] text-[#F2F2F5] outline-none font-mono"
+              className="w-12 bg-pm-surface-0 border border-pm-accent rounded px-1 py-0 text-right text-[11px] text-pm-text-1 outline-none font-mono"
             />
           ) : (
             <button
@@ -157,8 +157,8 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
                 setEditing(false);
                 triggerReset();
               }}
-              className={`min-w-[32px] text-right font-mono tabular-nums px-0.5 rounded hover:bg-[#26262C] ${
-                changed ? 'text-[#F3F3F7]' : 'text-[#8C8C96]'
+              className={`min-w-[32px] text-right font-mono tabular-nums px-0.5 rounded hover:bg-pm-surface-3 ${
+                changed ? 'text-pm-text-1' : 'text-pm-text-3'
               }`}
             >
               {formatted}
@@ -169,7 +169,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
             <button
               type="button"
               onClick={onToggleSubPanel}
-              className="text-[#7E7E8A] hover:text-[#F2F2F5] p-0.5 -mr-1"
+              className="text-pm-text-muted hover:text-pm-text-1 p-0.5 -mr-1"
               title={subPanelOpen ? '收起子项' : '展开子项'}
             >
               {subPanelOpen ? (
@@ -188,7 +188,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
         title="双击滑块重置为默认值"
       >
         <div
-          className="w-full h-[2px] rounded-full relative overflow-hidden bg-[#35353C]"
+          className="w-full h-[2px] rounded-full relative overflow-hidden bg-pm-hover"
           style={trackBg ? { background: trackBg } : undefined}
         >
           {!trackBg && (
@@ -261,18 +261,18 @@ export const TuringSwitch: React.FC<TuringSwitchProps> = ({
       onClick={() => expandable && onToggleExpand?.()}
     >
       {expandable && (
-        <span className="text-[#8C8C96]">
+        <span className="text-pm-text-3">
           {expanded ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
         </span>
       )}
-      <span className="text-[11px] text-[#C4C4CE] truncate">{label}</span>
+      <span className="text-[11px] text-pm-text-2 truncate">{label}</span>
       {badge && (
-        <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#44444E] text-[#9A9AA6] bg-[#141416] shrink-0">
+        <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-pm-border-strong text-pm-text-2 bg-pm-surface-1 shrink-0">
           {badge}
         </span>
       )}
       {hint && (
-        <span title={hint} className="text-[#6E6E78] hover:text-[#B4B4C0] shrink-0 cursor-help">
+        <span title={hint} className="text-pm-text-muted hover:text-pm-text-2 shrink-0 cursor-help">
           <Info className="w-2.5 h-2.5" />
         </span>
       )}
@@ -283,7 +283,7 @@ export const TuringSwitch: React.FC<TuringSwitchProps> = ({
       aria-checked={checked}
       onClick={() => onChange(!checked)}
       className={`relative w-7 h-3.5 rounded-full transition-colors shrink-0 ${
-        checked ? 'bg-[#EE2B5B]' : 'bg-[#3A3A42]'
+        checked ? 'bg-pm-accent' : 'bg-pm-hover'
       }`}
     >
       <span
@@ -328,12 +328,12 @@ export const LinkedPairSlider: React.FC<LinkedPairSliderProps> = ({
     const defPct = Math.min(100, Math.max(0, ((defaultValue - min) / span) * 100));
     return (
       <div className="flex-1 min-w-0">
-        <div className="flex items-center justify-between text-[10px] text-[#8E8E98] mb-0.5">
+        <div className="flex items-center justify-between text-[10px] text-pm-text-3 mb-0.5">
           <span>{sideLabel}</span>
-          <span className="font-mono tabular-nums text-[#C4C4CE]">{Math.round(curVal)}</span>
+          <span className="font-mono tabular-nums text-pm-text-2">{Math.round(curVal)}</span>
         </div>
         <div className="relative h-3.5 flex items-center" onDoubleClick={() => onSideChange(defaultValue, true)}>
-          <div className="w-full h-[2px] rounded-full relative overflow-hidden bg-[#35353C]">
+          <div className="w-full h-[2px] rounded-full relative overflow-hidden bg-pm-hover">
             <div
               className="absolute top-0 bottom-0 bg-[#E6E6EC]"
               style={{
@@ -359,15 +359,15 @@ export const LinkedPairSlider: React.FC<LinkedPairSliderProps> = ({
 
   return (
     <div className="py-1 select-none">
-      <div className="flex items-center gap-1 text-[11px] text-[#A6A6B0] mb-0.5">
+      <div className="flex items-center gap-1 text-[11px] text-pm-text-2 mb-0.5">
         <span className="truncate">{label}</span>
         {badge && (
-          <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#44444E] text-[#9A9AA6] bg-[#141416] shrink-0">
+          <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-pm-border-strong text-pm-text-2 bg-pm-surface-1 shrink-0">
             {badge}
           </span>
         )}
         {!badge && isAi && (
-          <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#4E3C22] text-[#E5A93B] bg-[#241E14] shrink-0">
+          <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#4E3C22] text-pm-gold bg-pm-surface-2 shrink-0">
             AI
           </span>
         )}
@@ -383,8 +383,8 @@ export const LinkedPairSlider: React.FC<LinkedPairSliderProps> = ({
           title={linked ? '取消左右联动' : '开启左右联动'}
           className={`mb-0.5 p-1 rounded border text-[10px] transition shrink-0 ${
             linked
-              ? 'border-[#383842] bg-[#24242A] text-[#E6E6EC]'
-              : 'border-[#2A2A30] bg-[#161618] text-[#6E6E78]'
+              ? 'border-pm-border-strong bg-pm-surface-3 text-pm-text-1'
+              : 'border-pm-border bg-pm-surface-1 text-pm-text-muted'
           }`}
         >
           <Link2 className="w-3 h-3" />

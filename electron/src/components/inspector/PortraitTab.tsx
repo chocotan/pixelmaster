@@ -38,18 +38,18 @@ const ROLE_BUTTONS: Array<{ id: RoleCategory; label: string }> = [
 
 const SubGroupLabel: React.FC<{ title: string; first?: boolean }> = ({ title, first }) => (
   <div
-    className={`text-[10px] font-medium tracking-wide text-[#8E8E9A] flex items-center gap-1.5 ${
-      first ? 'pt-0.5 pb-1' : 'pt-2.5 pb-1 mt-1 border-t border-[#24242B]'
+    className={`text-[10px] font-medium tracking-wide text-pm-text-3 flex items-center gap-1.5 ${
+      first ? 'pt-0.5 pb-1' : 'pt-2.5 pb-1 mt-1 border-t border-pm-border'
     }`}
   >
-    <span className="w-1 h-2.5 rounded-full bg-[#EE2B5B]/75" />
+    <span className="w-1 h-2.5 rounded-full bg-pm-accent/75" />
     <span>{title}</span>
   </div>
 );
 
 const SectionBadge: React.FC<{ count: number }> = ({ count }) =>
   count > 0 ? (
-    <span className="px-1.5 py-0.2 rounded-full bg-[#EE2B5B]/20 text-[#FF85A5] text-[9px] font-mono">
+    <span className="px-1.5 py-0.2 rounded-full bg-pm-accent/20 text-[#FF85A5] text-[9px] font-mono">
       {count}
     </span>
   ) : null;
@@ -155,7 +155,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             onChange={(v, c) => onParamsChange({ ...params, [ctrl.key]: v }, c, ctrl.key)}
           />
           {hasChildren && subOpen && (
-            <div className="pl-3 border-l border-[#2A2A32]">
+            <div className="pl-3 border-l border-pm-border">
               {ctrl.children!.map((child) => renderControl(child))}
             </div>
           )}
@@ -196,14 +196,14 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
     return (
       <div className="flex flex-col">
         {/* Header + Role Selector + AI Analysis */}
-        <div className="p-3 space-y-2.5 border-b border-[#25252A]">
+        <div className="p-3 space-y-2.5 border-b border-pm-border">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold text-[#F2F2F5]">人像美化</h2>
+            <h2 className="text-xs font-semibold text-pm-text-1">人像美化</h2>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => setRoleFixTip((v) => !v)}
-                className="h-6 px-2 rounded bg-[#222226] hover:bg-[#2C2C32] border border-[#2E2E36] text-[10px] text-[#B4B4C0] flex items-center gap-1"
+                className="h-6 px-2 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-[10px] text-pm-text-2 flex items-center gap-1"
               >
                 <SlidersHorizontal className="w-2.5 h-2.5" />
                 <span>人物状态</span>
@@ -212,7 +212,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
                 type="button"
                 disabled={!hasPhoto || aiBusy}
                 onClick={onRunAiAnalysis}
-                className="h-6 px-2 rounded bg-[#2A1920] hover:bg-[#3A202A] disabled:opacity-40 border border-[#EE2B5B]/70 text-[#EE2B5B] text-[10px] font-medium flex items-center gap-1 transition"
+                className="h-6 px-2 rounded bg-pm-surface-3 hover:bg-[#3A202A] disabled:opacity-40 border border-pm-accent/70 text-pm-accent text-[10px] font-medium flex items-center gap-1 transition"
               >
                 <Wand2 className="w-2.5 h-2.5" />
                 <span>{aiBusy ? '分析中...' : aiSummary ? '重新分析' : 'AI 分析'}</span>
@@ -221,7 +221,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
           </div>
 
           {roleFixTip && (
-            <div className="rounded bg-[#131315] border border-[#282830] px-2 py-1.5 text-[10px] text-[#8E8E98]">
+            <div className="rounded bg-pm-surface-1 border border-pm-border px-2 py-1.5 text-[10px] text-pm-text-3">
               {aiSummary
                 ? `当前已识别 ${aiSummary.facesCount} 张人脸、${aiSummary.posesCount} 个人体姿态${aiSummary.fromCache ? '（来自本地缓存）' : ''}。`
                 : '提示：点击右上角「AI 分析」可识别画面中的人脸关键点与人体姿态。'}
@@ -238,8 +238,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
                   onClick={() => onUpdateTuringUi({ roleCategory: r.id })}
                   className={`py-1 rounded text-[11px] border transition ${
                     active
-                      ? 'border-[#ECECEF] bg-[#2B2B32] text-white font-medium'
-                      : 'border-[#282830] bg-[#161618] text-[#8E8E98] hover:text-[#D2D2DC]'
+                      ? 'border-[#ECECEF] bg-pm-hover text-white font-medium'
+                      : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-pm-text-1'
                   }`}
                 >
                   {r.label}
@@ -252,8 +252,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
               title="联动人物角色参数"
               className={`py-1 rounded border flex items-center justify-center transition ${
                 turingUi.roleLinked
-                  ? 'border-[#EE2B5B] bg-[#2D1820] text-[#EE2B5B]'
-                  : 'border-[#282830] bg-[#161618] text-[#8E8E98] hover:text-white'
+                  ? 'border-pm-accent bg-pm-accent-soft text-pm-accent'
+                  : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
               }`}
             >
               <Link2 className="w-3 h-3" />
@@ -262,12 +262,12 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
 
           <div className="flex items-center justify-between text-[10px] pt-0.5">
             {aiSummary ? (
-              <span className="text-[#4EC978]">
+              <span className="text-pm-success">
                 已识别 {aiSummary.facesCount} 人脸 · {aiSummary.posesCount} 姿态
                 {aiSummary.fromCache ? ' · 已缓存' : ''}
               </span>
             ) : (
-              <span className="text-[#787882]">未运行 AI 分析，部分人像功能需先分析</span>
+              <span className="text-pm-text-muted">未运行 AI 分析，部分人像功能需先分析</span>
             )}
             {aiSummary && aiSummary.facesCount > 0 && (
               <select
@@ -279,7 +279,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
                     'activeFace',
                   )
                 }
-                className="h-5 bg-[#121214] border border-[#2C2C34] rounded px-1.5 text-[10px] text-[#ECECEF] outline-none"
+                className="h-5 bg-pm-stage border border-pm-border rounded px-1.5 text-[10px] text-pm-text-1 outline-none"
               >
                 <option value={-1}>全部人脸 ({aiSummary.facesCount})</option>
                 {Array.from({ length: aiSummary.facesCount }).map((_, idx) => (
@@ -319,8 +319,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
                 onClick={() => setFaceSubTab(t.id)}
                 className={`py-1 rounded text-[11px] border transition ${
                   faceSubTab === t.id
-                    ? 'border-[#EE2B5B] bg-[#2D1820] text-white font-medium'
-                    : 'border-[#26262C] bg-[#141416] text-[#8E8E98] hover:text-white'
+                    ? 'border-pm-accent bg-pm-accent-soft text-white font-medium'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
                 }`}
               >
                 {t.label}
@@ -330,7 +330,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
 
           <div className="space-y-0.5">{activeFaceTab.controls.map(renderControl)}</div>
 
-          <div className="pt-1.5 mt-1 border-t border-[#242429]">
+          <div className="pt-1.5 mt-1 border-t border-pm-border">
             <TuringSwitch
               label="对称液化（适用证件照）"
               hint="自动对称修正左右脸颊与五官比例"
