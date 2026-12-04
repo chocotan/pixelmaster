@@ -1,15 +1,9 @@
 import { useCallback, useEffect } from 'react';
 import type {
   AdjustParams,
-  AiAnalysisSummary,
-  BackendInfo,
-  CanvasToolMode,
   CurveBank,
-  DcpProfileInfo,
   LoadedPhotoInfo,
   PhotoRecord,
-  PresetItem,
-  ProjectSummary,
   RegionFrame,
   RenderFrame,
 } from '../types/editor';
@@ -19,20 +13,16 @@ import {
   serializeCustomMaskDocumentForCrop,
   type CustomMaskUiState,
 } from '../state/customMasks';
-import { createInitialHistory, type EditorHistoryState } from '../state/history';
+import { createInitialHistory } from '../state/history';
 import { comparisonFrameKey } from '../state/comparisonFrame';
 import {
   defaultParamsForPhoto,
   isRawPhotoPath,
   putBoundedThumbnail,
 } from '../state/renderHelpers';
-import type { LiquifyStatus, RepairStatus } from './useManualTools';
+import { editorActions, useEditorStore } from '../store/editorStore';
 
 export interface UsePhotoSessionOptions {
-  defaultParams: AdjustParams | null;
-  photos: PhotoRecord[];
-  activeIndex: number;
-  activeProjectPath: string | null;
   compareMode: 'none' | 'before' | 'split';
   photoEpoch: React.MutableRefObject<number>;
   nativeReadyEpoch: React.MutableRefObject<number>;
@@ -43,40 +33,14 @@ export interface UsePhotoSessionOptions {
   localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
   thumbnailsRef: React.MutableRefObject<Record<string, string>>;
   hoverPreviewSeqRef: React.MutableRefObject<number>;
-  setView: React.Dispatch<React.SetStateAction<'home' | 'workspace'>>;
-  setBackend: React.Dispatch<React.SetStateAction<BackendInfo | null>>;
-  setDefaultParams: React.Dispatch<React.SetStateAction<AdjustParams | null>>;
-  setPresets: React.Dispatch<React.SetStateAction<PresetItem[]>>;
-  setProjects: React.Dispatch<React.SetStateAction<ProjectSummary[]>>;
-  setPhotos: React.Dispatch<React.SetStateAction<PhotoRecord[]>>;
-  setActiveIndex: React.Dispatch<React.SetStateAction<number>>;
-  setThumbnails: React.Dispatch<React.SetStateAction<Record<string, string>>>;
-  setActiveMeta: React.Dispatch<React.SetStateAction<LoadedPhotoInfo | null>>;
-  setHistoryByPhoto: React.Dispatch<React.SetStateAction<Record<string, EditorHistoryState>>>;
-  setParams: React.Dispatch<React.SetStateAction<AdjustParams | null>>;
-  setCurves: React.Dispatch<React.SetStateAction<CurveBank>>;
-  setLocalCurves: React.Dispatch<React.SetStateAction<Record<string, CurveBank>>>;
-  setDcpDirs: React.Dispatch<React.SetStateAction<string[]>>;
-  setDcpProfiles: React.Dispatch<React.SetStateAction<DcpProfileInfo[]>>;
   setDcpProfilePath: (path: string | null) => void;
+  setCustomMaskUi: (
+    updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState),
+  ) => void;
   setAfterFrame: React.Dispatch<React.SetStateAction<RenderFrame | null>>;
   setBeforeFrame: React.Dispatch<React.SetStateAction<RenderFrame | null>>;
   setBeforeRegionFrame: React.Dispatch<React.SetStateAction<RegionFrame | null>>;
   setRegionLoading: React.Dispatch<React.SetStateAction<boolean>>;
-  setPhotoLoading: React.Dispatch<React.SetStateAction<boolean>>;
-  setLoadingThumbUrl: React.Dispatch<React.SetStateAction<string | null>>;
-  setOverlayFrame: React.Dispatch<
-    React.SetStateAction<{ width: number; height: number; rgba: Uint8Array } | null>
-  >;
-  setAiSummary: React.Dispatch<React.SetStateAction<AiAnalysisSummary | null>>;
-  setFaceThumbnails: React.Dispatch<React.SetStateAction<Record<number, string>>>;
-  setCanvasTool: React.Dispatch<React.SetStateAction<CanvasToolMode>>;
-  setCustomMaskUi: (
-    updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState),
-  ) => void;
-  setLiquifyStatus: React.Dispatch<React.SetStateAction<LiquifyStatus>>;
-  setRepairStatus: React.Dispatch<React.SetStateAction<RepairStatus>>;
-  setErrorMsg: React.Dispatch<React.SetStateAction<string | null>>;
   clearRegionTiles: () => void;
   invalidateRenderPipeline: () => number;
   resetManualToolsState: () => void;
@@ -95,10 +59,6 @@ export interface UsePhotoSessionOptions {
 }
 
 export function usePhotoSession({
-  defaultParams,
-  photos,
-  activeIndex,
-  activeProjectPath,
   compareMode,
   photoEpoch,
   nativeReadyEpoch,
@@ -109,42 +69,48 @@ export function usePhotoSession({
   localCurvesRef,
   thumbnailsRef,
   hoverPreviewSeqRef,
-  setView,
-  setBackend,
-  setDefaultParams,
-  setPresets,
-  setProjects,
-  setPhotos,
-  setActiveIndex,
-  setThumbnails,
-  setActiveMeta,
-  setHistoryByPhoto,
-  setParams,
-  setCurves,
-  setLocalCurves,
-  setDcpDirs,
-  setDcpProfiles,
   setDcpProfilePath,
+  setCustomMaskUi,
   setAfterFrame,
   setBeforeFrame,
   setBeforeRegionFrame,
   setRegionLoading,
-  setPhotoLoading,
-  setLoadingThumbUrl,
-  setOverlayFrame,
-  setAiSummary,
-  setFaceThumbnails,
-  setCanvasTool,
-  setCustomMaskUi,
-  setLiquifyStatus,
-  setRepairStatus,
-  setErrorMsg,
   clearRegionTiles,
   invalidateRenderPipeline,
   resetManualToolsState,
   prepareBeforeFrame,
   scheduleRender,
 }: UsePhotoSessionOptions) {
+  const defaultParams = useEditorStore((s) => s.defaultParams);
+  const photos = useEditorStore((s) => s.photos);
+  const activeIndex = useEditorStore((s) => s.activeIndex);
+  const activeProjectPath = useEditorStore((s) => s.activeProjectPath);
+  const {
+    setView,
+    setBackend,
+    setDefaultParams,
+    setPresets,
+    setProjects,
+    setPhotos,
+    setActiveIndex,
+    setThumbnails,
+    setActiveMeta,
+    setHistoryByPhoto,
+    setParams,
+    setCurves,
+    setLocalCurves,
+    setDcpDirs,
+    setDcpProfiles,
+    setPhotoLoading,
+    setLoadingThumbUrl,
+    setOverlayFrame,
+    setAiSummary,
+    setFaceThumbnails,
+    setCanvasTool,
+    setLiquifyStatus,
+    setRepairStatus,
+    setErrorMsg,
+  } = editorActions;
   const invalidatePhoto = useCallback(() => {
     const epoch = invalidateRenderPipeline();
     resetManualToolsState();

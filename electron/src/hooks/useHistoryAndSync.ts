@@ -10,7 +10,6 @@ import { defaultCurves } from '../schema/controls';
 import {
   createDefaultCustomMaskUiState,
   serializeCustomMaskDocumentForCrop,
-  type CustomMaskUiState,
 } from '../state/customMasks';
 import {
   countNativeStepsCrossed,
@@ -25,55 +24,16 @@ import {
   readActivePointColors,
   writeActivePointColors,
 } from '../components/PointColorPanel';
-import {
-  applySyncSettings,
-  resolveSyncTargetIndices,
-  type SyncGroups,
-  type SyncScope,
-} from '../utils/syncSettings';
+import { applySyncSettings, resolveSyncTargetIndices } from '../utils/syncSettings';
 import type { LiquifyStatus, RepairStatus } from './useManualTools';
 import { nativeClient } from '../services/nativeClient';
+import { editorActions, editorStore, selectActivePhoto } from '../store/editorStore';
 
 export interface UseHistoryAndSyncOptions {
-  defaultParams: AdjustParams | null;
-  activePhoto: PhotoRecord | null;
-  activeHistory: EditorHistoryState | undefined;
-  activeIndex: number;
-  photos: PhotoRecord[];
-  params: AdjustParams | null;
-  curves: CurveBank;
-  dcpProfilePath: string | null;
-  compareMode: 'none' | 'before' | 'split';
-  syncScope: SyncScope;
-  syncGroups: SyncGroups;
-  selectedPhotoIndices: Set<number>;
   photoEpoch: React.MutableRefObject<number>;
-  localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
-  dcpProfilePathRef: React.MutableRefObject<string | null>;
-  customMaskUiRef: React.MutableRefObject<CustomMaskUiState>;
-  selectedPhotoIndicesRef: React.MutableRefObject<Set<number>>;
-  syncScopeRef: React.MutableRefObject<SyncScope>;
-  setHistoryByPhoto: React.Dispatch<React.SetStateAction<Record<string, EditorHistoryState>>>;
-  setParams: React.Dispatch<React.SetStateAction<AdjustParams | null>>;
-  setCurves: React.Dispatch<React.SetStateAction<CurveBank>>;
-  setLocalCurves: React.Dispatch<React.SetStateAction<Record<string, CurveBank>>>;
-  setPhotos: React.Dispatch<React.SetStateAction<PhotoRecord[]>>;
-  setRepairStatus: React.Dispatch<React.SetStateAction<RepairStatus>>;
-  setLiquifyStatus: React.Dispatch<React.SetStateAction<LiquifyStatus>>;
-  setPointPicking: React.Dispatch<React.SetStateAction<boolean>>;
-  setSyncScope: React.Dispatch<React.SetStateAction<SyncScope>>;
-  setSyncOpen: React.Dispatch<React.SetStateAction<boolean>>;
-  setSelectedPhotoIndices: React.Dispatch<React.SetStateAction<Set<number>>>;
-  setPhotoMetaMap: React.Dispatch<React.SetStateAction<Record<string, PhotoMetaState>>>;
-  setCustomMaskUi: (
-    updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState),
-  ) => void;
-  setOverlayFrame: React.Dispatch<
-    React.SetStateAction<{ width: number; height: number; rgba: Uint8Array } | null>
-  >;
-  setDcpProfilePath: (path: string | null) => void;
-  setErrorMsg: React.Dispatch<React.SetStateAction<string | null>>;
+  compareMode: 'none' | 'before' | 'split';
   clearRegionTiles: () => void;
+  setDcpProfilePath: (path: string | null) => void;
   commitState: (
     nextParams: AdjustParams,
     nextCurves: CurveBank,
@@ -93,41 +53,10 @@ export interface UseHistoryAndSyncOptions {
 }
 
 export function useHistoryAndSync({
-  defaultParams,
-  activePhoto,
-  activeHistory,
-  activeIndex,
-  photos,
-  params,
-  curves,
-  dcpProfilePath,
-  compareMode,
-  syncScope,
-  syncGroups,
-  selectedPhotoIndices,
   photoEpoch,
-  localCurvesRef,
-  dcpProfilePathRef,
-  customMaskUiRef,
-  selectedPhotoIndicesRef,
-  syncScopeRef,
-  setHistoryByPhoto,
-  setParams,
-  setCurves,
-  setLocalCurves,
-  setPhotos,
-  setRepairStatus,
-  setLiquifyStatus,
-  setPointPicking,
-  setSyncScope,
-  setSyncOpen,
-  setSelectedPhotoIndices,
-  setPhotoMetaMap,
-  setCustomMaskUi,
-  setOverlayFrame,
-  setDcpProfilePath,
-  setErrorMsg,
+  compareMode,
   clearRegionTiles,
+  setDcpProfilePath,
   commitState,
   scheduleRender,
   switchCompare,
@@ -155,7 +84,7 @@ export function useHistoryAndSync({
             if (epoch !== photoEpoch.current) return;
             lastSt = { active: st.active, count: st.count, canUndo: st.canUndo, canRedo: st.canRedo };
           }
-          if (lastSt) setRepairStatus(lastSt);
+          if (lastSt) editorActions.setRepairStatus(lastSt);
         }
         if (liquifyDelta !== 0) {
           const action = liquifyDelta > 0 ? 'redo' : 'undo';
@@ -170,28 +99,28 @@ export function useHistoryAndSync({
               canRedo: st.canRedo,
             };
           }
-          if (lastSt) setLiquifyStatus(lastSt);
+          if (lastSt) editorActions.setLiquifyStatus(lastSt);
         }
         clearRegionTiles();
-        void scheduleRender(snapParams, snapCurves, compareMode, localCurvesRef.current, true);
+        void scheduleRender(
+          snapParams,
+          snapCurves,
+          compareMode,
+          editorStore.getState().localCurves,
+          true,
+        );
       } catch (err) {
-        if (epoch === photoEpoch.current) setErrorMsg(String(err));
+        if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
       }
     },
-    [
-      clearRegionTiles,
-      compareMode,
-      scheduleRender,
-      photoEpoch,
-      localCurvesRef,
-      setRepairStatus,
-      setLiquifyStatus,
-      setErrorMsg,
-    ],
+    [clearRegionTiles, compareMode, scheduleRender, photoEpoch],
   );
 
   const applyHistoryTransition = useCallback(
     (next: EditorHistoryState) => {
+      const s = editorStore.getState();
+      const activePhoto = selectActivePhoto(s);
+      const activeHistory = activePhoto ? s.historyByPhoto[activePhoto.path] : undefined;
       if (!activePhoto || !activeHistory || next === activeHistory) return;
       const repairDelta = countNativeStepsCrossed(
         activeHistory.steps,
@@ -206,136 +135,135 @@ export function useHistoryAndSync({
         'liquify',
       );
       const snap = next.steps[next.cursor];
-      setHistoryByPhoto((prev) => ({ ...prev, [activePhoto.path]: next }));
-      setParams(snap.params);
-      setCurves(snap.curves);
-      setPhotos((prev) =>
+      editorActions.setHistoryByPhoto((prev) => ({ ...prev, [activePhoto.path]: next }));
+      editorActions.setParams(snap.params);
+      editorActions.setCurves(snap.curves);
+      editorActions.setPhotos((prev) =>
         prev.map((p, i) =>
-          i === activeIndex ? { ...p, params: snap.params, curves: snap.curves } : p,
+          i === s.activeIndex ? { ...p, params: snap.params, curves: snap.curves } : p,
         ),
       );
       void syncNativeManualDeltas(repairDelta, liquifyDelta, snap.params, snap.curves);
     },
-    [
-      activePhoto,
-      activeHistory,
-      activeIndex,
-      setHistoryByPhoto,
-      setParams,
-      setCurves,
-      setPhotos,
-      syncNativeManualDeltas,
-    ],
+    [syncNativeManualDeltas],
   );
 
   const handleUndo = useCallback(() => {
+    const s = editorStore.getState();
+    const activePhoto = selectActivePhoto(s);
+    const activeHistory = activePhoto ? s.historyByPhoto[activePhoto.path] : undefined;
     if (activeHistory) applyHistoryTransition(stepUndo(activeHistory));
-  }, [activeHistory, applyHistoryTransition]);
+  }, [applyHistoryTransition]);
 
   const handleRedo = useCallback(() => {
+    const s = editorStore.getState();
+    const activePhoto = selectActivePhoto(s);
+    const activeHistory = activePhoto ? s.historyByPhoto[activePhoto.path] : undefined;
     if (activeHistory) applyHistoryTransition(stepRedo(activeHistory));
-  }, [activeHistory, applyHistoryTransition]);
+  }, [applyHistoryTransition]);
 
   const handleJumpHistory = useCallback(
     (targetCursor: number) => {
+      const s = editorStore.getState();
+      const activePhoto = selectActivePhoto(s);
+      const activeHistory = activePhoto ? s.historyByPhoto[activePhoto.path] : undefined;
       if (!activeHistory) return;
       const clamped = Math.max(0, Math.min(activeHistory.steps.length - 1, targetCursor));
       if (clamped === activeHistory.cursor) return;
       applyHistoryTransition({ ...activeHistory, cursor: clamped });
     },
-    [activeHistory, applyHistoryTransition],
+    [applyHistoryTransition],
   );
 
-  const handlePointColorPick = async (nx: number, ny: number) => {
-    if (!params) return;
-    const epoch = photoEpoch.current;
-    try {
-      const picked = await window.pixelmaster.pickPointColor(nx, ny, JSON.stringify(params));
-      if (epoch !== photoEpoch.current || picked.length < 3) return;
-      const newPoint: PointColorSelection = {
-        lum: picked[0],
-        chroma: picked[1],
-        hue: picked[2],
-        hueShift: 0,
-        satShift: 0,
-        lumShift: 0,
-        variance: 0,
-        range: 50,
-        hueRange: 50,
-        satRange: 50,
-        lumRange: 50,
-      };
-      const nextPoints = [...readActivePointColors(params), newPoint].slice(0, 8);
-      commitState(
-        {
-          ...params,
-          pointCount: nextPoints.length,
-          pointColors: writeActivePointColors(nextPoints),
-        },
-        curves,
-        true,
-        '取样点颜色',
-      );
-      setPointPicking(false);
-    } catch (err) {
-      if (epoch === photoEpoch.current) setErrorMsg(String(err));
-    }
-  };
+  const handlePointColorPick = useCallback(
+    async (nx: number, ny: number) => {
+      const s = editorStore.getState();
+      if (!s.params) return;
+      const curParams = s.params;
+      const epoch = photoEpoch.current;
+      try {
+        const picked = await window.pixelmaster.pickPointColor(nx, ny, JSON.stringify(curParams));
+        if (epoch !== photoEpoch.current || picked.length < 3) return;
+        const newPoint: PointColorSelection = {
+          lum: picked[0],
+          chroma: picked[1],
+          hue: picked[2],
+          hueShift: 0,
+          satShift: 0,
+          lumShift: 0,
+          variance: 0,
+          range: 50,
+          hueRange: 50,
+          satRange: 50,
+          lumRange: 50,
+        };
+        const nextPoints = [...readActivePointColors(curParams), newPoint].slice(0, 8);
+        commitState(
+          {
+            ...curParams,
+            pointCount: nextPoints.length,
+            pointColors: writeActivePointColors(nextPoints),
+          },
+          editorStore.getState().curves,
+          true,
+          '取样点颜色',
+        );
+        editorActions.setPointPicking(false);
+      } catch (err) {
+        if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
+      }
+    },
+    [photoEpoch, commitState],
+  );
 
   const handleSyncSelected = useCallback(() => {
-    if (!params || photos.length <= 1) return;
-    const otherSelected = Array.from(selectedPhotoIndicesRef.current).filter(
-      (i) => i !== activeIndex && i >= 0 && i < photos.length,
+    const s = editorStore.getState();
+    if (!s.params || s.photos.length <= 1) return;
+    const otherSelected = Array.from(s.selectedPhotoIndices).filter(
+      (i) => i !== s.activeIndex && i >= 0 && i < s.photos.length,
     );
-    if (otherSelected.length > 0) setSyncScope('selected');
-    else if (syncScopeRef.current === 'selected') setSyncScope('all');
-    setSyncOpen(true);
-  }, [
-    params,
-    photos.length,
-    activeIndex,
-    selectedPhotoIndicesRef,
-    syncScopeRef,
-    setSyncScope,
-    setSyncOpen,
-  ]);
+    if (otherSelected.length > 0) editorActions.setSyncScope('selected');
+    else if (s.syncScope === 'selected') editorActions.setSyncScope('all');
+    editorActions.setSyncOpen(true);
+  }, []);
 
   const executeSyncSettings = useCallback(() => {
-    if (!params || activeIndex < 0 || photos.length <= 1) return;
+    const s = editorStore.getState();
+    if (!s.params || s.activeIndex < 0 || s.photos.length <= 1) return;
     const sourceRecord: PhotoRecord = {
-      ...(photos[activeIndex] ?? { path: '', params, curves }),
-      params,
-      curves,
-      localCurves: localCurvesRef.current,
-      dcpProfilePath: dcpProfilePathRef.current,
-      customMasks: customMaskUiRef.current,
+      ...(s.photos[s.activeIndex] ?? { path: '', params: s.params, curves: s.curves }),
+      params: s.params,
+      curves: s.curves,
+      localCurves: s.localCurves,
+      dcpProfilePath: s.dcpProfilePath,
+      customMasks: s.customMaskUi,
     };
     const targets = resolveSyncTargetIndices(
-      photos.length,
-      activeIndex,
-      syncScope,
-      selectedPhotoIndices,
+      s.photos.length,
+      s.activeIndex,
+      s.syncScope,
+      s.selectedPhotoIndices,
     );
     if (targets.length === 0) {
-      setSyncOpen(false);
+      editorActions.setSyncOpen(false);
       return;
     }
     const targetSet = new Set(targets);
-    setPhotos((prev) =>
+    editorActions.setPhotos((prev) =>
       prev.map((item, idx) =>
-        idx === activeIndex
+        idx === s.activeIndex
           ? sourceRecord
           : targetSet.has(idx)
-            ? applySyncSettings(sourceRecord, item, syncGroups)
+            ? applySyncSettings(sourceRecord, item, s.syncGroups)
             : item,
       ),
     );
-    setHistoryByPhoto((prev) => {
+    editorActions.setHistoryByPhoto((prev) => {
       const next = { ...prev };
       for (const idx of targets) {
-        const targetPhoto = photos[idx];
+        const targetPhoto = s.photos[idx];
         if (!targetPhoto) continue;
-        const synced = applySyncSettings(sourceRecord, targetPhoto, syncGroups);
+        const synced = applySyncSettings(sourceRecord, targetPhoto, s.syncGroups);
         const cur = next[targetPhoto.path] ?? createInitialHistory(synced.params, synced.curves);
         next[targetPhoto.path] = pushHistoryStep(
           cur,
@@ -345,29 +273,15 @@ export function useHistoryAndSync({
       }
       return next;
     });
-    setSyncOpen(false);
+    editorActions.setSyncOpen(false);
     showToast(`已将修图配置同步至 ${targets.length} 张照片`);
-  }, [
-    params,
-    curves,
-    activeIndex,
-    photos,
-    syncScope,
-    selectedPhotoIndices,
-    syncGroups,
-    localCurvesRef,
-    dcpProfilePathRef,
-    customMaskUiRef,
-    setSyncOpen,
-    setPhotos,
-    setHistoryByPhoto,
-    showToast,
-  ]);
+  }, [showToast]);
 
   const handleFilmstripSelect = useCallback(
     (idx: number, modifiers?: { ctrlKey?: boolean; shiftKey?: boolean }) => {
+      const activeIndex = editorStore.getState().activeIndex;
       if (modifiers?.ctrlKey) {
-        setSelectedPhotoIndices((prev) => {
+        editorActions.setSelectedPhotoIndices((prev) => {
           const next = new Set(prev);
           if (next.has(idx)) next.delete(idx);
           else next.add(idx);
@@ -378,57 +292,58 @@ export function useHistoryAndSync({
       if (modifiers?.shiftKey && activeIndex >= 0) {
         const lo = Math.min(activeIndex, idx);
         const hi = Math.max(activeIndex, idx);
-        setSelectedPhotoIndices((prev) => {
+        editorActions.setSelectedPhotoIndices((prev) => {
           const next = new Set(prev);
           for (let i = lo; i <= hi; i += 1) next.add(i);
           return next;
         });
         return;
       }
-      setSelectedPhotoIndices(new Set());
+      editorActions.setSelectedPhotoIndices(new Set());
       void selectPhoto(idx);
     },
-    [activeIndex, selectPhoto, setSelectedPhotoIndices],
+    [selectPhoto],
   );
 
   const handleSetPhotoMeta = useCallback(
     (photoPath: string, patch: Partial<PhotoMetaState>) => {
-      setPhotoMetaMap((prev) => {
+      editorActions.setPhotoMetaMap((prev) => {
         const cur = prev[photoPath] ?? { rating: 0, flag: 'pending' as const };
         return { ...prev, [photoPath]: { ...cur, ...patch } };
       });
     },
-    [setPhotoMetaMap],
+    [],
   );
 
   const handleResetAll = useCallback(() => {
-    if (!defaultParams) return;
+    const s = editorStore.getState();
+    if (!s.defaultParams) return;
+    const activePhoto = selectActivePhoto(s);
     const emptyUi = createDefaultCustomMaskUiState();
-    setCustomMaskUi(emptyUi);
-    setOverlayFrame(null);
-    localCurvesRef.current = {};
-    setLocalCurves({});
+    editorActions.setCustomMaskUi(emptyUi);
+    editorActions.setOverlayFrame(null);
+    editorActions.setLocalCurves({});
     const freshParams = activePhoto
-      ? defaultParamsForPhoto(defaultParams, activePhoto.path)
-      : structuredClone(defaultParams);
+      ? defaultParamsForPhoto(s.defaultParams, activePhoto.path)
+      : structuredClone(s.defaultParams);
     const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
       emptyUi.document,
       freshParams.crop,
     );
     void window.pixelmaster.applyCustomMasks(docJson, cropJson).catch(() => {});
-    setPhotos((prev) =>
+    editorActions.setPhotos((prev) =>
       prev.map((item, i) =>
-        i === activeIndex
+        i === s.activeIndex
           ? {
               ...item,
               localCurves: {},
               customMasks: emptyUi,
-              ...(dcpProfilePath ? { dcpProfilePath: null } : {}),
+              ...(s.dcpProfilePath ? { dcpProfilePath: null } : {}),
             }
           : item,
       ),
     );
-    if (dcpProfilePath) {
+    if (s.dcpProfilePath) {
       const epoch = photoEpoch.current;
       setDcpProfilePath(null);
       void window.pixelmaster
@@ -439,32 +354,19 @@ export function useHistoryAndSync({
           }
         })
         .catch((err) => {
-          if (epoch === photoEpoch.current) setErrorMsg(String(err));
+          if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
         });
     } else {
       commitState(freshParams, defaultCurves(), true, '全部重置');
     }
-  }, [
-    defaultParams,
-    activePhoto,
-    activeIndex,
-    dcpProfilePath,
-    photoEpoch,
-    localCurvesRef,
-    setCustomMaskUi,
-    setOverlayFrame,
-    setLocalCurves,
-    setPhotos,
-    setDcpProfilePath,
-    setErrorMsg,
-    commitState,
-  ]);
+  }, [photoEpoch, setDcpProfilePath, commitState]);
 
   // Global keyboard shortcuts (Undo / Redo / Sync / Hold \ Compare)
   const keyHoldPrevModeRef = useRef<'none' | 'split' | null>(null);
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      const s = editorStore.getState();
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -475,7 +377,7 @@ export function useHistoryAndSync({
       } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 's') {
         e.preventDefault();
         handleSyncSelected();
-      } else if (e.key === '\\' && !e.repeat && activePhoto && params) {
+      } else if (e.key === '\\' && !e.repeat && selectActivePhoto(s) && s.params) {
         if (keyHoldPrevModeRef.current === null) {
           keyHoldPrevModeRef.current = compareMode === 'before' ? 'none' : compareMode;
         }
@@ -499,7 +401,7 @@ export function useHistoryAndSync({
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', releaseKeyHold);
     };
-  }, [handleUndo, handleRedo, handleSyncSelected, activePhoto, params, compareMode, switchCompare]);
+  }, [handleUndo, handleRedo, handleSyncSelected, compareMode, switchCompare]);
 
   return {
     handleUndo,

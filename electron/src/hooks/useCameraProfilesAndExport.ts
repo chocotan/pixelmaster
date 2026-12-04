@@ -1,13 +1,5 @@
 import { useEffect } from 'react';
-import type {
-  AdjustParams,
-  AiAnalysisSummary,
-  CurveBank,
-  ExportTaskRecord,
-  LoadedPhotoInfo,
-  PhotoRecord,
-  RenderFrame,
-} from '../types/editor';
+import type { AdjustParams, CurveBank, LoadedPhotoInfo, RenderFrame } from '../types/editor';
 import {
   createDefaultCustomMaskUiState,
   serializeCustomMaskDocumentForCrop,
@@ -15,20 +7,10 @@ import {
 } from '../state/customMasks';
 import { pathStem } from '../utils/platform';
 import type { OriginalHist } from './useRenderPipeline';
+import { editorActions, selectActivePhoto, useEditorStore } from '../store/editorStore';
 
 export interface UseCameraProfilesAndExportOptions {
-  activePhoto: PhotoRecord | null;
-  activeIndex: number;
-  activeMeta: LoadedPhotoInfo | null;
-  photos: PhotoRecord[];
-  params: AdjustParams | null;
-  curves: CurveBank;
-  localCurves: Record<string, CurveBank>;
   afterFrame: RenderFrame | null;
-  aiSummary: AiAnalysisSummary | null;
-  aiBusy: boolean;
-  faceThumbnails: Record<number, string>;
-  dcpProfilePath: string | null;
   compareMode: 'none' | 'before' | 'split';
   compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
   photoEpoch: React.MutableRefObject<number>;
@@ -41,21 +23,8 @@ export interface UseCameraProfilesAndExportOptions {
   runAiRef: React.MutableRefObject<(() => Promise<void>) | null>;
   renderQueue: { clear: () => void };
   comparisonFrames: { clear: () => void };
-  setParams: React.Dispatch<React.SetStateAction<AdjustParams | null>>;
-  setPhotos: React.Dispatch<React.SetStateAction<PhotoRecord[]>>;
-  setAiBusy: React.Dispatch<React.SetStateAction<boolean>>;
-  setAiSummary: React.Dispatch<React.SetStateAction<AiAnalysisSummary | null>>;
-  setFaceThumbnails: React.Dispatch<React.SetStateAction<Record<number, string>>>;
-  setDcpBusy: React.Dispatch<React.SetStateAction<boolean>>;
   setDcpProfilePath: (path: string | null) => void;
-  setOverlayFrame: React.Dispatch<
-    React.SetStateAction<{ width: number; height: number; rgba: Uint8Array } | null>
-  >;
   setOriginalHist: React.Dispatch<React.SetStateAction<OriginalHist | null>>;
-  setExporting: React.Dispatch<React.SetStateAction<boolean>>;
-  setExportProgress: React.Dispatch<React.SetStateAction<string>>;
-  setTasks: React.Dispatch<React.SetStateAction<ExportTaskRecord[]>>;
-  setErrorMsg: React.Dispatch<React.SetStateAction<string | null>>;
   refreshDcpProfiles: (meta?: LoadedPhotoInfo | null) => Promise<void>;
   commitState: (
     nextParams: AdjustParams,
@@ -73,18 +42,7 @@ export interface UseCameraProfilesAndExportOptions {
 }
 
 export function useCameraProfilesAndExport({
-  activePhoto,
-  activeIndex,
-  activeMeta,
-  photos,
-  params,
-  curves,
-  localCurves,
   afterFrame,
-  aiSummary,
-  aiBusy,
-  faceThumbnails,
-  dcpProfilePath,
   compareMode,
   compareModeRef,
   photoEpoch,
@@ -97,23 +55,36 @@ export function useCameraProfilesAndExport({
   runAiRef,
   renderQueue,
   comparisonFrames,
-  setParams,
-  setPhotos,
-  setAiBusy,
-  setAiSummary,
-  setFaceThumbnails,
-  setDcpBusy,
   setDcpProfilePath,
-  setOverlayFrame,
   setOriginalHist,
-  setExporting,
-  setExportProgress,
-  setTasks,
-  setErrorMsg,
   refreshDcpProfiles,
   commitState,
   scheduleRender,
 }: UseCameraProfilesAndExportOptions) {
+  const activePhoto = useEditorStore(selectActivePhoto);
+  const activeIndex = useEditorStore((s) => s.activeIndex);
+  const activeMeta = useEditorStore((s) => s.activeMeta);
+  const photos = useEditorStore((s) => s.photos);
+  const params = useEditorStore((s) => s.params);
+  const curves = useEditorStore((s) => s.curves);
+  const localCurves = useEditorStore((s) => s.localCurves);
+  const aiSummary = useEditorStore((s) => s.aiSummary);
+  const aiBusy = useEditorStore((s) => s.aiBusy);
+  const faceThumbnails = useEditorStore((s) => s.faceThumbnails);
+  const dcpProfilePath = useEditorStore((s) => s.dcpProfilePath);
+  const {
+    setParams,
+    setPhotos,
+    setAiBusy,
+    setAiSummary,
+    setFaceThumbnails,
+    setDcpBusy,
+    setOverlayFrame,
+    setExporting,
+    setExportProgress,
+    setTasks,
+    setErrorMsg,
+  } = editorActions;
   const handleRunAiAnalysis = async () => {
     if (!activePhoto || aiBusy) return;
     const epoch = photoEpoch.current;

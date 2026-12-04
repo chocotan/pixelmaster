@@ -49,6 +49,11 @@ import {
   type SyncScope,
 } from './utils/syncSettings';
 import { updateActivePhotoWithSync } from './state/photoSyncMutation';
+import {
+  editorActions,
+  editorStore,
+  useEditorStore,
+} from './store/editorStore';
 
 const ProjectHome = React.lazy(() =>
   import('./components/ProjectHome').then((m) => ({ default: m.ProjectHome })),
@@ -65,95 +70,102 @@ const LibraryGridOverlay = React.lazy(() =>
 
 export const App: React.FC = () => {
   const { resolvedTheme, toggleTheme } = useTheme();
-  const [view, setView] = useState<'home' | 'workspace'>('home');
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('retouch');
-  const [canvasTool, setCanvasTool] = useState<CanvasToolMode>('none');
-  const [pointPicking, setPointPicking] = useState(false);
-  const [turingUi, setTuringUi] = useState<TuringUiState>(createDefaultTuringUiState);
-  const [photoMetaMap, setPhotoMetaMap] = useState<Record<string, PhotoMetaState>>({});
-  const [tasks, setTasks] = useState<ExportTaskRecord[]>([]);
-  const [backend, setBackend] = useState<BackendInfo | null>(null);
-  const [defaultParams, setDefaultParams] = useState<AdjustParams | null>(null);
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [activeProjectPath, setActiveProjectPath] = useState<string | null>(null);
-  const [photos, setPhotos] = useState<PhotoRecord[]>([]);
-  const [activeIndex, setActiveIndex] = useState<number>(-1);
-  const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
-  const [activeMeta, setActiveMeta] = useState<LoadedPhotoInfo | null>(null);
-  const [presets, setPresets] = useState<PresetItem[]>([]);
+  const view = useEditorStore((s) => s.view);
+  const workspaceMode = useEditorStore((s) => s.workspaceMode);
+  const canvasTool = useEditorStore((s) => s.canvasTool);
+  const pointPicking = useEditorStore((s) => s.pointPicking);
+  const turingUi = useEditorStore((s) => s.turingUi);
+  const photoMetaMap = useEditorStore((s) => s.photoMetaMap);
+  const tasks = useEditorStore((s) => s.tasks);
+  const backend = useEditorStore((s) => s.backend);
+  const defaultParams = useEditorStore((s) => s.defaultParams);
+  const projects = useEditorStore((s) => s.projects);
+  const activeProjectPath = useEditorStore((s) => s.activeProjectPath);
+  const photos = useEditorStore((s) => s.photos);
+  const activeIndex = useEditorStore((s) => s.activeIndex);
+  const thumbnails = useEditorStore((s) => s.thumbnails);
+  const activeMeta = useEditorStore((s) => s.activeMeta);
+  const presets = useEditorStore((s) => s.presets);
 
-  const [historyByPhoto, setHistoryByPhoto] = useState<Record<string, EditorHistoryState>>({});
-  const [params, setParams] = useState<AdjustParams | null>(null);
-  const [curves, setCurves] = useState<CurveBank>(defaultCurves);
-  const [localCurves, setLocalCurves] = useState<Record<string, CurveBank>>({});
+  const historyByPhoto = useEditorStore((s) => s.historyByPhoto);
+  const params = useEditorStore((s) => s.params);
+  const curves = useEditorStore((s) => s.curves);
+  const localCurves = useEditorStore((s) => s.localCurves);
   const localCurvesRef = useRef(localCurves);
   localCurvesRef.current = localCurves;
-  const [dcpProfilePath, setDcpProfilePathState] = useState<string | null>(null);
-  const dcpProfilePathRef = useRef<string | null>(null);
-  const [dcpProfiles, setDcpProfiles] = useState<DcpProfileInfo[]>([]);
-  const [dcpDirs, setDcpDirs] = useState<string[]>([]);
-  const [dcpBusy, setDcpBusy] = useState(false);
+  const dcpProfilePath = useEditorStore((s) => s.dcpProfilePath);
+  const dcpProfilePathRef = useRef<string | null>(dcpProfilePath);
+  dcpProfilePathRef.current = dcpProfilePath;
+  const dcpProfiles = useEditorStore((s) => s.dcpProfiles);
+  const dcpDirs = useEditorStore((s) => s.dcpDirs);
+  const dcpBusy = useEditorStore((s) => s.dcpBusy);
   const dcpAmountTimer = useRef<number | null>(null);
 
   const [viewportSize, setViewportSize] = useState({ width: 1280, height: 800 });
-  const [overlayFrame, setOverlayFrame] = useState<{
-    width: number;
-    height: number;
-    rgba: Uint8Array;
-  } | null>(null);
+  const overlayFrame = useEditorStore((s) => s.overlayFrame);
 
-  const [tab, setTab] = useState<InspectorTab>('adjust');
-  const tabRef = useRef<InspectorTab>('adjust');
+  const tab = useEditorStore((s) => s.tab);
+  const tabRef = useRef<InspectorTab>(tab);
   tabRef.current = tab;
-  const [adjustSubMode, setAdjustSubMode] = useState<AdjustSubMode>('full');
-  const [customMaskUi, setCustomMaskUiState] = useState<CustomMaskUiState>(
-    createDefaultCustomMaskUiState,
-  );
+  const adjustSubMode = useEditorStore((s) => s.adjustSubMode);
+  const customMaskUi = useEditorStore((s) => s.customMaskUi);
   const customMaskUiRef = useRef<CustomMaskUiState>(customMaskUi);
+  customMaskUiRef.current = customMaskUi;
   const setCustomMaskUi = useCallback(
     (updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState)) => {
-      const next = typeof updater === 'function' ? updater(customMaskUiRef.current) : updater;
-      customMaskUiRef.current = next;
-      setCustomMaskUiState(next);
+      editorActions.setCustomMaskUi(updater);
+      customMaskUiRef.current = editorStore.getState().customMaskUi;
     },
     [],
   );
 
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const [photoLoading, setPhotoLoading] = useState(false);
-  const [loadingThumbUrl, setLoadingThumbUrl] = useState<string | null>(null);
+  const zoom = useEditorStore((s) => s.zoom);
+  const pan = useEditorStore((s) => s.pan);
+  const photoLoading = useEditorStore((s) => s.photoLoading);
+  const loadingThumbUrl = useEditorStore((s) => s.loadingThumbUrl);
   const thumbnailsRef = useRef(thumbnails);
   thumbnailsRef.current = thumbnails;
 
-  const [aiSummary, setAiSummary] = useState<AiAnalysisSummary | null>(null);
-  const [aiBusy, setAiBusy] = useState(false);
-  const [faceThumbnails, setFaceThumbnails] = useState<Record<number, string>>({});
+  const aiSummary = useEditorStore((s) => s.aiSummary);
+  const aiBusy = useEditorStore((s) => s.aiBusy);
+  const faceThumbnails = useEditorStore((s) => s.faceThumbnails);
   const hoverPreviewSeqRef = useRef(0);
   const runAiRef = useRef<(() => Promise<void>) | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const errorMsg = useEditorStore((s) => s.errorMsg);
 
-  const [exportOpen, setExportOpen] = useState(false);
-  const [exporting, setExporting] = useState(false);
-  const [exportProgress, setExportProgress] = useState('');
+  const exportOpen = useEditorStore((s) => s.exportOpen);
+  const exporting = useEditorStore((s) => s.exporting);
+  const exportProgress = useEditorStore((s) => s.exportProgress);
 
-  const [syncOpen, setSyncOpen] = useState(false);
-  const [syncScope, setSyncScope] = useState<SyncScope>('all');
-  const [syncGroups, setSyncGroups] = useState<SyncGroups>(DEFAULT_SYNC_GROUPS);
-  const [autoSync, setAutoSync] = useState(false);
-  const [selectedPhotoIndices, setSelectedPhotoIndices] = useState<Set<number>>(() => new Set());
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const syncOpen = useEditorStore((s) => s.syncOpen);
+  const syncScope = useEditorStore((s) => s.syncScope);
+  const syncGroups = useEditorStore((s) => s.syncGroups);
+  const autoSync = useEditorStore((s) => s.autoSync);
+  const selectedPhotoIndices = useEditorStore((s) => s.selectedPhotoIndices);
+  const toastMsg = useEditorStore((s) => s.toastMsg);
   const toastTimerRef = useRef<number | null>(null);
-  const activeIndexRef = useRef(activeIndex);
-  activeIndexRef.current = activeIndex;
-  const autoSyncRef = useRef(autoSync);
-  autoSyncRef.current = autoSync;
-  const syncScopeRef = useRef(syncScope);
-  syncScopeRef.current = syncScope;
-  const syncGroupsRef = useRef(syncGroups);
-  syncGroupsRef.current = syncGroups;
-  const selectedPhotoIndicesRef = useRef(selectedPhotoIndices);
-  selectedPhotoIndicesRef.current = selectedPhotoIndices;
+
+  const {
+    setWorkspaceMode,
+    setCanvasTool,
+    setPointPicking,
+    setPhotos,
+    setHistoryByPhoto,
+    setParams,
+    setCurves,
+    setZoom,
+    setPan,
+    setPhotoLoading,
+    setErrorMsg,
+    setExportOpen,
+    setExportProgress,
+    setSyncOpen,
+    setSyncScope,
+    setSyncGroups,
+    setAutoSync,
+    setToastMsg,
+    updateTuringUi,
+  } = editorActions;
 
   const activePhoto = photos[activeIndex] ?? null;
   const activeHistory = activePhoto ? historyByPhoto[activePhoto.path] : undefined;
@@ -167,11 +179,7 @@ export const App: React.FC = () => {
       setToastMsg(null);
       toastTimerRef.current = null;
     }, 2800);
-  }, []);
-
-  const updateTuringUi = useCallback((patch: Partial<TuringUiState>) => {
-    setTuringUi((prev) => ({ ...prev, ...patch }));
-  }, []);
+  }, [setToastMsg]);
 
   // 1. Core Render Pipeline (WebGL2 live GPU preview + Halide preview + 100% tile pump)
   const {
@@ -231,7 +239,7 @@ export const App: React.FC = () => {
       dcpProfilePathRef.current = path;
       beforeRegionKeyRef.current = null;
       setBeforeRegionFrame(null);
-      setDcpProfilePathState(path);
+      editorActions.setDcpProfilePath(path);
     },
     [beforeRegionKeyRef, setBeforeRegionFrame],
   );
@@ -239,10 +247,8 @@ export const App: React.FC = () => {
   // 2. Manual Liquify, Repair/Clone & AI-Remove native bridge
   const {
     liquifyStatus,
-    setLiquifyStatus,
     liquifyMeshGrid,
     repairStatus,
-    setRepairStatus,
     resetManualToolsState,
     runAiRemoveCmd,
     handleCanvasToolChange,
@@ -253,26 +259,10 @@ export const App: React.FC = () => {
     handleRepairAction,
     handleRemoveClick,
   } = useManualTools({
-    activePhoto,
-    canvasTool,
-    turingUi,
-    paramsRef,
-    curvesRef,
-    compareModeRef,
-    localCurvesRef,
     photoEpoch,
-    activeIndexRef,
-    autoSyncRef,
-    syncScopeRef,
-    syncGroupsRef,
-    selectedPhotoIndicesRef,
-    setCanvasTool,
-    setPhotos,
-    setHistoryByPhoto,
+    compareModeRef,
     setAfterFrame,
-    setOverlayFrame,
     setLiveGpuPreview,
-    setErrorMsg,
     clearRegionTiles,
     getDraftMaxEdge,
     scheduleRender,
@@ -308,10 +298,6 @@ export const App: React.FC = () => {
     handleOpenFolder,
     handleRemovePhoto,
   } = usePhotoSession({
-    defaultParams,
-    photos,
-    activeIndex,
-    activeProjectPath,
     compareMode,
     photoEpoch,
     nativeReadyEpoch,
@@ -322,36 +308,12 @@ export const App: React.FC = () => {
     localCurvesRef,
     thumbnailsRef,
     hoverPreviewSeqRef,
-    setView,
-    setBackend,
-    setDefaultParams,
-    setPresets,
-    setProjects,
-    setPhotos,
-    setActiveIndex,
-    setThumbnails,
-    setActiveMeta,
-    setHistoryByPhoto,
-    setParams,
-    setCurves,
-    setLocalCurves,
-    setDcpDirs,
-    setDcpProfiles,
     setDcpProfilePath,
+    setCustomMaskUi,
     setAfterFrame,
     setBeforeFrame,
     setBeforeRegionFrame,
     setRegionLoading,
-    setPhotoLoading,
-    setLoadingThumbUrl,
-    setOverlayFrame,
-    setAiSummary,
-    setFaceThumbnails,
-    setCanvasTool,
-    setCustomMaskUi,
-    setLiquifyStatus,
-    setRepairStatus,
-    setErrorMsg,
     clearRegionTiles,
     invalidateRenderPipeline,
     resetManualToolsState,
@@ -361,10 +323,11 @@ export const App: React.FC = () => {
 
   const commitState = useCallback(
     (nextParams: AdjustParams, nextCurves: CurveBank, commit: boolean, field?: string) => {
-      const prevParams = params;
+      const s = editorStore.getState();
+      const prevParams = s.params;
       const cropChanged = prevParams ? nextParams.crop !== prevParams.crop : false;
       const cropOverlayOnlyInCropTab =
-        tabRef.current === 'crop' &&
+        s.tab === 'crop' &&
         Boolean(prevParams) &&
         cropChanged &&
         prevParams!.crop.quarterTurns === nextParams.crop.quarterTurns &&
@@ -383,10 +346,10 @@ export const App: React.FC = () => {
               activeIndex,
               { params: nextParams, curves: nextCurves },
               {
-                autoSync: autoSyncRef.current,
-                syncScope: syncScopeRef.current,
-                syncGroups: syncGroupsRef.current,
-                selectedIndices: selectedPhotoIndicesRef.current,
+                autoSync: s.autoSync,
+                syncScope: s.syncScope,
+                syncGroups: s.syncGroups,
+                selectedIndices: s.selectedPhotoIndices,
               },
             ),
           );
@@ -403,30 +366,30 @@ export const App: React.FC = () => {
           });
         }
         if (cropOverlayOnlyInCropTab) return;
-        if (cropChanged && tabRef.current !== 'crop' && customMaskUiRef.current.active.some(Boolean)) {
+        if (cropChanged && s.tab !== 'crop' && s.customMaskUi.active.some(Boolean)) {
           const epoch = photoEpoch.current;
           const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-            customMaskUiRef.current.document,
+            s.customMaskUi.document,
             nextParams.crop,
           );
           void window.pixelmaster
             .applyCustomMasks(docJson, cropJson)
             .then(() => {
               if (epoch === photoEpoch.current) {
-                void scheduleRender(nextParams, nextCurves, compareMode, localCurvesRef.current, commit);
+                void scheduleRender(nextParams, nextCurves, compareMode, editorStore.getState().localCurves, commit);
               }
             })
             .catch(() => {
               if (epoch === photoEpoch.current) {
-                void scheduleRender(nextParams, nextCurves, compareMode, localCurvesRef.current, commit);
+                void scheduleRender(nextParams, nextCurves, compareMode, editorStore.getState().localCurves, commit);
               }
             });
           return;
         }
-        void scheduleRender(nextParams, nextCurves, compareMode, localCurvesRef.current, commit);
+        void scheduleRender(nextParams, nextCurves, compareMode, s.localCurves, commit);
       }
     },
-    [activePhoto, activeIndex, compareMode, params, scheduleRender, photoEpoch],
+    [activePhoto, activeIndex, compareMode, scheduleRender, photoEpoch, setParams, setCurves, setPhotos, setHistoryByPhoto],
   );
 
   // 4. Local Masks & Custom Mask Geometry
@@ -449,13 +412,7 @@ export const App: React.FC = () => {
     handleLocalCurveRecordChange,
     handleAdjustSubModeChange,
   } = useLocalMasks({
-    activePhoto,
-    activeIndex,
-    params,
-    curves,
     afterFrame,
-    aiSummary,
-    aiBusy,
     compareMode,
     compareModeRef,
     photoEpoch,
@@ -463,17 +420,7 @@ export const App: React.FC = () => {
     customMaskUiRef,
     hoverPreviewSeqRef,
     runAiRef,
-    autoSyncRef,
-    syncScopeRef,
-    syncGroupsRef,
-    selectedPhotoIndicesRef,
-    setParams,
-    setPhotos,
-    setLocalCurves,
-    setAdjustSubMode,
     setCustomMaskUi,
-    setOverlayFrame,
-    setErrorMsg,
     commitState,
     scheduleRender,
   });
@@ -489,18 +436,7 @@ export const App: React.FC = () => {
     handleRemoveDcpDir,
     handleExport,
   } = useCameraProfilesAndExport({
-    activePhoto,
-    activeIndex,
-    activeMeta,
-    photos,
-    params,
-    curves,
-    localCurves,
     afterFrame,
-    aiSummary,
-    aiBusy,
-    faceThumbnails,
-    dcpProfilePath,
     compareMode,
     compareModeRef,
     photoEpoch,
@@ -513,19 +449,8 @@ export const App: React.FC = () => {
     runAiRef,
     renderQueue,
     comparisonFrames,
-    setParams,
-    setPhotos,
-    setAiBusy,
-    setAiSummary,
-    setFaceThumbnails,
-    setDcpBusy,
     setDcpProfilePath,
-    setOverlayFrame,
     setOriginalHist,
-    setExporting,
-    setExportProgress,
-    setTasks,
-    setErrorMsg,
     refreshDcpProfiles,
     commitState,
     scheduleRender,
@@ -544,30 +469,10 @@ export const App: React.FC = () => {
     handleSavePreset,
     handleDeletePreset,
   } = useProjectsAndPresets({
-    defaultParams,
-    params,
-    curves,
-    photos,
-    activeIndex,
-    activeProjectPath,
     photoEpoch,
     localCurvesRef,
-    setView,
-    setActiveProjectPath,
-    setPhotos,
-    setActiveIndex,
-    setActiveMeta,
     setAfterFrame,
     setBeforeFrame,
-    setOverlayFrame,
-    setAiSummary,
-    setFaceThumbnails,
-    setParams,
-    setCurves,
-    setLocalCurves,
-    setPresets,
-    setCustomMaskUi,
-    setErrorMsg,
     invalidatePhoto,
     selectPhoto,
     loadThumbnailsQueue,
@@ -584,22 +489,8 @@ export const App: React.FC = () => {
     handleAutoStraighten,
     handleAutoPerspective,
   } = useComposition({
-    view,
-    workspaceMode,
-    activePhoto,
-    tabRef,
-    paramsRef,
-    curvesRef,
-    activeMetaRef,
-    compareModeRef,
-    localCurvesRef,
-    customMaskUiRef,
     photoEpoch,
-    setTab,
-    setParams,
-    setCanvasTool,
-    setErrorMsg,
-    updateTuringUi,
+    compareModeRef,
     clearRegionTiles,
     handleAiCreativeClearSelection,
     commitState,
@@ -619,41 +510,10 @@ export const App: React.FC = () => {
     handleSetPhotoMeta,
     handleResetAll,
   } = useHistoryAndSync({
-    defaultParams,
-    activePhoto,
-    activeHistory,
-    activeIndex,
-    photos,
-    params,
-    curves,
-    dcpProfilePath,
-    compareMode,
-    syncScope,
-    syncGroups,
-    selectedPhotoIndices,
     photoEpoch,
-    localCurvesRef,
-    dcpProfilePathRef,
-    customMaskUiRef,
-    selectedPhotoIndicesRef,
-    syncScopeRef,
-    setHistoryByPhoto,
-    setParams,
-    setCurves,
-    setLocalCurves,
-    setPhotos,
-    setRepairStatus,
-    setLiquifyStatus,
-    setPointPicking,
-    setSyncScope,
-    setSyncOpen,
-    setSelectedPhotoIndices,
-    setPhotoMetaMap,
-    setCustomMaskUi,
-    setOverlayFrame,
-    setDcpProfilePath,
-    setErrorMsg,
+    compareMode,
     clearRegionTiles,
+    setDcpProfilePath,
     commitState,
     scheduleRender,
     switchCompare,
@@ -748,14 +608,8 @@ export const App: React.FC = () => {
             beforeFrame={beforeFrame}
             regionTiles={regionViewportInfo ? regionTiles : []}
             beforeRegionFrame={regionViewportInfo ? beforeRegionFrame : null}
-            overlayFrame={overlayFrame}
             liveGpuPreview={liveGpuPreview}
             compareMode={compareMode}
-            activeTab={tab}
-            canvasTool={canvasTool}
-            pointPicking={pointPicking}
-            localModeActive={adjustSubMode === 'local'}
-            customMaskUi={customMaskUi}
             crop={
               params?.crop ?? {
                 rect: { x: 0, y: 0, width: 1, height: 1 },
@@ -766,21 +620,8 @@ export const App: React.FC = () => {
                 flipV: false,
               }
             }
-            zoom={zoom}
-            pan={pan}
-            rendering={rendering}
-            photoLoading={photoLoading}
-            loadingThumbUrl={loadingThumbUrl}
-            regionLoading={regionLoading}
-            regionHighResReady={regionHighResReady}
             photoExtent={photoExtent}
-            presets={presets}
-            turingUi={turingUi}
-            onUpdateTuringUi={updateTuringUi}
             onCanvasToolChange={handleCanvasToolChange}
-            liquifyStatus={liquifyStatus}
-            liquifyMeshGrid={liquifyMeshGrid}
-            repairStatus={repairStatus}
             onLiquifyStrokeBegin={handleLiquifyStrokeBegin}
             onLiquifyDabs={handleLiquifyDabs}
             onLiquifyAction={handleLiquifyAction}
@@ -792,12 +633,10 @@ export const App: React.FC = () => {
             onAiObjectBox={(box) => void handleAiObjectBox(box)}
             onAiPasserbyToggle={(id) => void handleAiTogglePasserby(id)}
             onCycleCompare={switchCompare}
-            onZoomChange={setZoom}
             onZoomFit={() => {
               setZoom(1);
               setPan({ x: 0, y: 0 });
             }}
-            onPanChange={setPan}
             onViewportSize={setViewportSize}
             sourceDimensions={
               activeMeta ? { width: activeMeta.width, height: activeMeta.height } : null
@@ -819,26 +658,11 @@ export const App: React.FC = () => {
 
           {params && (
             <RightInspector
-              tab={tab}
               params={params}
-              activeMeta={activeMeta}
-              curves={curves}
-              localCurves={localCurves}
               frame={afterFrame}
               originalHist={originalHist}
-              aiSummary={aiSummary}
-              aiBusy={aiBusy}
-              faceThumbnails={faceThumbnails}
               hasPhoto={Boolean(activePhoto)}
-              pointPicking={pointPicking}
-              adjustSubMode={adjustSubMode}
-              customMaskUi={customMaskUi}
               history={activeHistory}
-              dcpProfilePath={dcpProfilePath}
-              dcpProfiles={dcpProfiles}
-              dcpDirs={dcpDirs}
-              dcpBusy={dcpBusy}
-              turingUi={turingUi}
               onAdjustSubModeChange={handleAdjustSubModeChange}
               onPreviewAiMaskOverlay={handlePreviewAiMaskOverlay}
               onUpdateCustomMaskUi={handleUpdateCustomMaskUi}
@@ -854,8 +678,6 @@ export const App: React.FC = () => {
               onCommitDirectGeometry={handleCommitDirectGeometry}
               onLocalCurveRecordChange={handleLocalCurveRecordChange}
               onToggleMaskOverlay={handleToggleMaskOverlay}
-              onUpdateTuringUi={updateTuringUi}
-              onTogglePointPicking={() => setPointPicking((v) => !v)}
               onTabChange={handleTabChange}
               onParamsChange={(next, commit, field) => commitState(next, curves, commit, field)}
               onCurvesChange={(nextCurves, commit) => commitState(params, nextCurves, commit, 'curves')}
@@ -872,7 +694,6 @@ export const App: React.FC = () => {
               onCancelComposition={handleCancelComposition}
               onConfirmComposition={handleConfirmComposition}
               aiCreativeState={aiCreativeState}
-              repairStatus={repairStatus}
               onAiCreativeSelectMode={handleAiCreativeSelectMode}
               onAiCreativeEraseObject={() => void handleAiEraseObject()}
               onAiCreativeClearSelection={handleAiCreativeClearSelection}
@@ -884,7 +705,6 @@ export const App: React.FC = () => {
               onJumpHistory={handleJumpHistory}
               onSavePreset={(name) => void handleSavePreset(name)}
               onSyncSelected={handleSyncSelected}
-              onActivateRepairTool={() => setCanvasTool('remove')}
             />
           )}
         </div>

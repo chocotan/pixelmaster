@@ -12,23 +12,20 @@ import {
 import type {
   AdjustParams,
   AdjustSubMode,
-  AiAnalysisSummary,
   AiCreativeRuntimeState,
   AiCreativeSubMode,
   CurveBank,
-  DcpProfileInfo,
   InspectorTab,
-  LoadedPhotoInfo,
   RenderFrame,
 } from '../types/editor';
 import type { EditorHistoryState } from '../state/history';
-import type { TuringUiState } from '../state/turingUiState';
 import type {
   CustomMaskGeometry,
   CustomMaskToolKind,
   CustomMaskUiState,
   LOCAL_FIELD_KEYS,
 } from '../state/customMasks';
+import { editorActions, useEditorStore } from '../store/editorStore';
 import { AdjustTab } from './inspector/AdjustTab';
 import { PortraitTab } from './inspector/PortraitTab';
 import { BackgroundTab, ClothesTab, HistoryTab } from './inspector/ClothesAndBgTabs';
@@ -42,26 +39,11 @@ const AiCreativeTab = React.lazy(() =>
 );
 
 interface RightInspectorProps {
-  tab: InspectorTab;
   params: AdjustParams;
-  activeMeta: LoadedPhotoInfo | null;
-  curves: CurveBank;
-  localCurves: Record<string, CurveBank>;
   frame: RenderFrame | null;
   originalHist?: { histR: number[]; histG: number[]; histB: number[]; histLuma: number[] } | null;
-  aiSummary: AiAnalysisSummary | null;
-  aiBusy: boolean;
-  faceThumbnails: Record<number, string>;
   hasPhoto: boolean;
-  pointPicking: boolean;
-  adjustSubMode: AdjustSubMode;
-  customMaskUi: CustomMaskUiState;
   history?: EditorHistoryState;
-  dcpProfilePath: string | null;
-  dcpProfiles: DcpProfileInfo[];
-  dcpDirs: string[];
-  dcpBusy: boolean;
-  turingUi: TuringUiState;
   onAdjustSubModeChange: (mode: AdjustSubMode) => void;
   onPreviewAiMaskOverlay: (
     target: { kind: 'ai'; personSlot: number; semanticId: number } | { kind: 'bg' } | null,
@@ -89,8 +71,6 @@ interface RightInspectorProps {
   onCommitDirectGeometry: (slot: number, geometry: CustomMaskGeometry) => void;
   onLocalCurveRecordChange: (record: number, nextBank: CurveBank, commit: boolean) => void;
   onToggleMaskOverlay: (show: boolean) => void;
-  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
-  onTogglePointPicking: () => void;
   onTabChange: (tab: InspectorTab) => void;
   onParamsChange: (next: AdjustParams, commit: boolean, field?: string) => void;
   onCurvesChange: (next: CurveBank, commit: boolean) => void;
@@ -107,7 +87,6 @@ interface RightInspectorProps {
   onCancelComposition: () => void;
   onConfirmComposition: () => void;
   aiCreativeState: AiCreativeRuntimeState;
-  repairStatus: { count: number; canUndo: boolean; canRedo: boolean; active: boolean } | null;
   onAiCreativeSelectMode: (mode: AiCreativeSubMode) => void;
   onAiCreativeEraseObject: () => void;
   onAiCreativeClearSelection: () => void;
@@ -119,7 +98,6 @@ interface RightInspectorProps {
   onJumpHistory: (cursor: number) => void;
   onSavePreset: (name: string) => void;
   onSyncSelected: () => void;
-  onActivateRepairTool: () => void;
 }
 
 const RAIL_ITEMS: Array<{
@@ -138,26 +116,11 @@ const RAIL_ITEMS: Array<{
 ];
 
 export const RightInspector: React.FC<RightInspectorProps> = ({
-  tab,
   params,
-  activeMeta,
-  curves,
-  localCurves,
   frame,
   originalHist,
-  aiSummary,
-  aiBusy,
-  faceThumbnails,
   hasPhoto,
-  pointPicking,
-  adjustSubMode,
-  customMaskUi,
   history,
-  dcpProfilePath,
-  dcpProfiles,
-  dcpDirs,
-  dcpBusy,
-  turingUi,
   onAdjustSubModeChange,
   onPreviewAiMaskOverlay,
   onUpdateCustomMaskUi,
@@ -173,8 +136,6 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onCommitDirectGeometry,
   onLocalCurveRecordChange,
   onToggleMaskOverlay,
-  onUpdateTuringUi,
-  onTogglePointPicking,
   onTabChange,
   onParamsChange,
   onCurvesChange,
@@ -191,7 +152,6 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onCancelComposition,
   onConfirmComposition,
   aiCreativeState,
-  repairStatus,
   onAiCreativeSelectMode,
   onAiCreativeEraseObject,
   onAiCreativeClearSelection,
@@ -203,8 +163,26 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onJumpHistory,
   onSavePreset,
   onSyncSelected,
-  onActivateRepairTool,
 }) => {
+  const tab = useEditorStore((s) => s.tab);
+  const activeMeta = useEditorStore((s) => s.activeMeta);
+  const curves = useEditorStore((s) => s.curves);
+  const localCurves = useEditorStore((s) => s.localCurves);
+  const aiSummary = useEditorStore((s) => s.aiSummary);
+  const aiBusy = useEditorStore((s) => s.aiBusy);
+  const faceThumbnails = useEditorStore((s) => s.faceThumbnails);
+  const pointPicking = useEditorStore((s) => s.pointPicking);
+  const adjustSubMode = useEditorStore((s) => s.adjustSubMode);
+  const customMaskUi = useEditorStore((s) => s.customMaskUi);
+  const dcpProfilePath = useEditorStore((s) => s.dcpProfilePath);
+  const dcpProfiles = useEditorStore((s) => s.dcpProfiles);
+  const dcpDirs = useEditorStore((s) => s.dcpDirs);
+  const dcpBusy = useEditorStore((s) => s.dcpBusy);
+  const turingUi = useEditorStore((s) => s.turingUi);
+  const repairStatus = useEditorStore((s) => s.repairStatus);
+  const onUpdateTuringUi = editorActions.updateTuringUi;
+  const onTogglePointPicking = () => editorActions.setPointPicking((p) => !p);
+  const onActivateRepairTool = () => editorActions.setCanvasTool('remove');
   const [collapsed, setCollapsed] = React.useState(false);
 
   return (

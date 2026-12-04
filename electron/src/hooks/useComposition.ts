@@ -1,39 +1,13 @@
 import { useCallback, useEffect, useRef } from 'react';
-import type {
-  AdjustParams,
-  CanvasToolMode,
-  CropSettings,
-  CurveBank,
-  InspectorTab,
-  LoadedPhotoInfo,
-  PhotoRecord,
-  WorkspaceMode,
-} from '../types/editor';
+import type { AdjustParams, CropSettings, CurveBank, InspectorTab } from '../types/editor';
 import { constrainCrop } from '../state/cropMath';
-import {
-  serializeCustomMaskDocumentForCrop,
-  type CustomMaskUiState,
-} from '../state/customMasks';
+import { serializeCustomMaskDocumentForCrop } from '../state/customMasks';
 import { toPreviewParams } from '../state/renderHelpers';
-import type { TuringUiState } from '../state/turingUiState';
+import { editorActions, editorStore, selectActivePhoto } from '../store/editorStore';
 
 export interface UseCompositionOptions {
-  view: 'home' | 'workspace';
-  workspaceMode: WorkspaceMode;
-  activePhoto: PhotoRecord | null;
-  tabRef: React.MutableRefObject<InspectorTab>;
-  paramsRef: React.MutableRefObject<AdjustParams | null>;
-  curvesRef: React.MutableRefObject<CurveBank>;
-  activeMetaRef: React.MutableRefObject<LoadedPhotoInfo | null>;
-  compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
-  localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
-  customMaskUiRef: React.MutableRefObject<CustomMaskUiState>;
   photoEpoch: React.MutableRefObject<number>;
-  setTab: React.Dispatch<React.SetStateAction<InspectorTab>>;
-  setParams: React.Dispatch<React.SetStateAction<AdjustParams | null>>;
-  setCanvasTool: React.Dispatch<React.SetStateAction<CanvasToolMode>>;
-  setErrorMsg: React.Dispatch<React.SetStateAction<string | null>>;
-  updateTuringUi: (patch: Partial<TuringUiState>) => void;
+  compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
   clearRegionTiles: () => void;
   handleAiCreativeClearSelection: () => void;
   commitState: (
@@ -53,22 +27,8 @@ export interface UseCompositionOptions {
 }
 
 export function useComposition({
-  view,
-  workspaceMode,
-  activePhoto,
-  tabRef,
-  paramsRef,
-  curvesRef,
-  activeMetaRef,
-  compareModeRef,
-  localCurvesRef,
-  customMaskUiRef,
   photoEpoch,
-  setTab,
-  setParams,
-  setCanvasTool,
-  setErrorMsg,
-  updateTuringUi,
+  compareModeRef,
   clearRegionTiles,
   handleAiCreativeClearSelection,
   commitState,
@@ -85,71 +45,71 @@ export function useComposition({
 
   const handleTabChange = useCallback(
     (nextTab: InspectorTab) => {
-      const prevTab = tabRef.current;
+      const s = editorStore.getState();
+      const prevTab = s.tab;
       if (prevTab === nextTab) return;
 
       if (nextTab === 'crop') {
         prevNonCropTabRef.current = prevTab;
-        const curParams = paramsRef.current;
-        if (curParams) {
+        if (s.params) {
           cropSnapshotRef.current = {
             crop: {
-              ...curParams.crop,
-              rect: { ...curParams.crop.rect },
-              aspect: { ...curParams.crop.aspect },
+              ...s.params.crop,
+              rect: { ...s.params.crop.rect },
+              aspect: { ...s.params.crop.aspect },
             },
-            keystoneV: curParams.keystoneV,
-            keystoneH: curParams.keystoneH,
-            distortion: curParams.distortion,
+            keystoneV: s.params.keystoneV,
+            keystoneH: s.params.keystoneH,
+            distortion: s.params.distortion,
           };
         }
-        setCanvasTool('none');
-        updateTuringUi({ cropStraightenTool: false });
+        editorActions.setCanvasTool('none');
+        editorActions.updateTuringUi({ cropStraightenTool: false });
       }
 
       if (nextTab === 'aiCreative') {
-        setCanvasTool('none');
+        editorActions.setCanvasTool('none');
       }
 
       if (prevTab === 'aiCreative') {
         handleAiCreativeClearSelection();
       }
 
-      tabRef.current = nextTab;
-      setTab(nextTab);
+      editorActions.setTab(nextTab);
 
-      const curParams = paramsRef.current;
+      const curParams = s.params;
       if (!curParams) return;
 
       if (prevTab === 'crop' && nextTab !== 'crop') {
-        updateTuringUi({ cropStraightenTool: false });
-        const meta = activeMetaRef.current;
+        editorActions.updateTuringUi({ cropStraightenTool: false });
+        const meta = s.activeMeta;
         const safeCrop = meta
           ? constrainCrop(curParams.crop, meta.width, meta.height)
           : curParams.crop;
         const finalParams = { ...curParams, crop: safeCrop };
-        setParams(finalParams);
+        editorActions.setParams(finalParams);
         clearRegionTiles();
-        if (customMaskUiRef.current.active.some(Boolean)) {
+        if (s.customMaskUi.active.some(Boolean)) {
           const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-            customMaskUiRef.current.document,
+            s.customMaskUi.document,
             finalParams.crop,
           );
           void window.pixelmaster.applyCustomMasks(docJson, cropJson).finally(() => {
+            const latest = editorStore.getState();
             void scheduleRender(
               finalParams,
-              curvesRef.current,
+              latest.curves,
               compareModeRef.current,
-              localCurvesRef.current,
+              latest.localCurves,
               true,
             );
           });
         } else {
           void scheduleRender(
             finalParams,
-            curvesRef.current,
+            s.curves,
             compareModeRef.current,
-            localCurvesRef.current,
+            s.localCurves,
             true,
           );
         }
@@ -157,37 +117,22 @@ export function useComposition({
         clearRegionTiles();
         void scheduleRender(
           curParams,
-          curvesRef.current,
+          s.curves,
           compareModeRef.current,
-          localCurvesRef.current,
+          s.localCurves,
           true,
         );
       }
     },
-    [
-      tabRef,
-      paramsRef,
-      curvesRef,
-      activeMetaRef,
-      compareModeRef,
-      localCurvesRef,
-      customMaskUiRef,
-      setTab,
-      setParams,
-      setCanvasTool,
-      clearRegionTiles,
-      handleAiCreativeClearSelection,
-      scheduleRender,
-      updateTuringUi,
-    ],
+    [compareModeRef, clearRegionTiles, handleAiCreativeClearSelection, scheduleRender],
   );
 
   const handleResetComposition = useCallback(() => {
-    const curParams = paramsRef.current;
-    if (!curParams) return;
+    const s = editorStore.getState();
+    if (!s.params) return;
     commitState(
       {
-        ...curParams,
+        ...s.params,
         crop: {
           rect: { x: 0, y: 0, width: 1, height: 1 },
           aspect: { kind: 'free' },
@@ -200,49 +145,37 @@ export function useComposition({
         keystoneH: 0,
         distortion: 0,
       },
-      curvesRef.current,
+      s.curves,
       true,
       'resetComposition',
     );
-  }, [commitState, paramsRef, curvesRef]);
+  }, [commitState]);
 
   const handleCancelComposition = useCallback(() => {
-    const curParams = paramsRef.current;
+    const s = editorStore.getState();
     const snap = cropSnapshotRef.current;
     const targetTab = prevNonCropTabRef.current === 'crop' ? 'adjust' : prevNonCropTabRef.current;
-    updateTuringUi({ cropStraightenTool: false });
-    tabRef.current = targetTab;
-    setTab(targetTab);
-    if (curParams && snap) {
+    editorActions.updateTuringUi({ cropStraightenTool: false });
+    editorActions.setTab(targetTab);
+    if (s.params && snap) {
       const restored: AdjustParams = {
-        ...curParams,
+        ...s.params,
         crop: snap.crop,
         keystoneV: snap.keystoneV,
         keystoneH: snap.keystoneH,
         distortion: snap.distortion,
       };
-      setParams(restored);
+      editorActions.setParams(restored);
       clearRegionTiles();
       void scheduleRender(
         restored,
-        curvesRef.current,
+        s.curves,
         compareModeRef.current,
-        localCurvesRef.current,
+        s.localCurves,
         true,
       );
     }
-  }, [
-    tabRef,
-    paramsRef,
-    curvesRef,
-    compareModeRef,
-    localCurvesRef,
-    setTab,
-    setParams,
-    clearRegionTiles,
-    scheduleRender,
-    updateTuringUi,
-  ]);
+  }, [compareModeRef, clearRegionTiles, scheduleRender]);
 
   const handleConfirmComposition = useCallback(() => {
     const targetTab = prevNonCropTabRef.current === 'crop' ? 'adjust' : prevNonCropTabRef.current;
@@ -250,9 +183,10 @@ export function useComposition({
   }, [handleTabChange]);
 
   const handleAutoStraighten = useCallback(async () => {
-    const curParams = paramsRef.current;
-    const meta = activeMetaRef.current;
-    if (!curParams) return;
+    const s = editorStore.getState();
+    if (!s.params) return;
+    const curParams = s.params;
+    const meta = s.activeMeta;
     const epoch = photoEpoch.current;
     try {
       const neutral = toPreviewParams(curParams, true);
@@ -265,17 +199,23 @@ export function useComposition({
             meta.height,
           )
         : { ...curParams.crop, straighten: Math.round(angle * 10) / 10 };
-      commitState({ ...curParams, crop: nextCrop }, curvesRef.current, true, 'autoStraighten');
+      commitState(
+        { ...curParams, crop: nextCrop },
+        editorStore.getState().curves,
+        true,
+        'autoStraighten',
+      );
     } catch (err) {
-      if (epoch === photoEpoch.current) setErrorMsg(String(err));
+      if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
     }
-  }, [paramsRef, curvesRef, activeMetaRef, photoEpoch, commitState, setErrorMsg]);
+  }, [photoEpoch, commitState]);
 
   const handleAutoPerspective = useCallback(
     async (mode: 'auto' | 'vertical' | 'horizontal') => {
-      const curParams = paramsRef.current;
-      const meta = activeMetaRef.current;
-      if (!curParams) return;
+      const s = editorStore.getState();
+      if (!s.params) return;
+      const curParams = s.params;
+      const meta = s.activeMeta;
       const epoch = photoEpoch.current;
       try {
         const res = await window.pixelmaster.autoPerspective(JSON.stringify(curParams), mode);
@@ -294,7 +234,7 @@ export function useComposition({
             keystoneV: res.keystoneV,
             keystoneH: res.keystoneH,
           },
-          curvesRef.current,
+          editorStore.getState().curves,
           true,
           'autoPerspective',
         );
@@ -302,10 +242,10 @@ export function useComposition({
           `透视校正完成：水平 ${res.straighten.toFixed(1)}° · 竖向 ${res.keystoneV.toFixed(0)} · 横向 ${res.keystoneH.toFixed(0)}`,
         );
       } catch (err) {
-        if (epoch === photoEpoch.current) setErrorMsg(String(err));
+        if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
       }
     },
-    [paramsRef, curvesRef, activeMetaRef, photoEpoch, commitState, showToast, setErrorMsg],
+    [photoEpoch, commitState, showToast],
   );
 
   // Composition keyboard shortcuts: C toggles composition, Enter confirms, Escape cancels
@@ -318,33 +258,23 @@ export function useComposition({
       ) {
         return;
       }
-      if (view !== 'workspace' || workspaceMode !== 'retouch' || !activePhoto) return;
+      const s = editorStore.getState();
+      if (s.view !== 'workspace' || s.workspaceMode !== 'retouch' || !selectActivePhoto(s)) return;
       if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
         e.preventDefault();
-        if (tabRef.current === 'crop') {
-          handleConfirmComposition();
-        } else {
-          handleTabChange('crop');
-        }
-      } else if (tabRef.current === 'crop' && e.key === 'Enter') {
+        if (s.tab === 'crop') handleConfirmComposition();
+        else handleTabChange('crop');
+      } else if (s.tab === 'crop' && e.key === 'Enter') {
         e.preventDefault();
         handleConfirmComposition();
-      } else if (tabRef.current === 'crop' && e.key === 'Escape') {
+      } else if (s.tab === 'crop' && e.key === 'Escape') {
         e.preventDefault();
         handleCancelComposition();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    view,
-    workspaceMode,
-    activePhoto,
-    tabRef,
-    handleTabChange,
-    handleConfirmComposition,
-    handleCancelComposition,
-  ]);
+  }, [handleTabChange, handleConfirmComposition, handleCancelComposition]);
 
   return {
     handleTabChange,

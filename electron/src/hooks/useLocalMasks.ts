@@ -1,12 +1,5 @@
 import { useCallback } from 'react';
-import type {
-  AdjustParams,
-  AdjustSubMode,
-  AiAnalysisSummary,
-  CurveBank,
-  PhotoRecord,
-  RenderFrame,
-} from '../types/editor';
+import type { AdjustParams, AdjustSubMode, CurveBank, RenderFrame } from '../types/editor';
 import {
   clearRecord,
   createDefaultCustomMaskUiState,
@@ -24,17 +17,11 @@ import {
   type CustomMaskUiState,
   type OtherMaskTarget,
 } from '../state/customMasks';
-import { type SyncGroups, type SyncScope } from '../utils/syncSettings';
 import { updateActivePhotoWithSync } from '../state/photoSyncMutation';
+import { editorActions, editorStore, selectActivePhoto, useEditorStore } from '../store/editorStore';
 
 export interface UseLocalMasksOptions {
-  activePhoto: PhotoRecord | null;
-  activeIndex: number;
-  params: AdjustParams | null;
-  curves: CurveBank;
   afterFrame: RenderFrame | null;
-  aiSummary: AiAnalysisSummary | null;
-  aiBusy: boolean;
   compareMode: 'none' | 'before' | 'split';
   compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
   photoEpoch: React.MutableRefObject<number>;
@@ -42,21 +29,9 @@ export interface UseLocalMasksOptions {
   customMaskUiRef: React.MutableRefObject<CustomMaskUiState>;
   hoverPreviewSeqRef: React.MutableRefObject<number>;
   runAiRef: React.MutableRefObject<(() => Promise<void>) | null>;
-  autoSyncRef: React.MutableRefObject<boolean>;
-  syncScopeRef: React.MutableRefObject<SyncScope>;
-  syncGroupsRef: React.MutableRefObject<SyncGroups>;
-  selectedPhotoIndicesRef: React.MutableRefObject<Set<number>>;
-  setParams: React.Dispatch<React.SetStateAction<AdjustParams | null>>;
-  setPhotos: React.Dispatch<React.SetStateAction<PhotoRecord[]>>;
-  setLocalCurves: React.Dispatch<React.SetStateAction<Record<string, CurveBank>>>;
-  setAdjustSubMode: React.Dispatch<React.SetStateAction<AdjustSubMode>>;
   setCustomMaskUi: (
     updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState),
   ) => void;
-  setOverlayFrame: React.Dispatch<
-    React.SetStateAction<{ width: number; height: number; rgba: Uint8Array } | null>
-  >;
-  setErrorMsg: React.Dispatch<React.SetStateAction<string | null>>;
   commitState: (
     nextParams: AdjustParams,
     nextCurves: CurveBank,
@@ -73,13 +48,7 @@ export interface UseLocalMasksOptions {
 }
 
 export function useLocalMasks({
-  activePhoto,
-  activeIndex,
-  params,
-  curves,
   afterFrame,
-  aiSummary,
-  aiBusy,
   compareMode,
   compareModeRef,
   photoEpoch,
@@ -87,40 +56,40 @@ export function useLocalMasks({
   customMaskUiRef,
   hoverPreviewSeqRef,
   runAiRef,
-  autoSyncRef,
-  syncScopeRef,
-  syncGroupsRef,
-  selectedPhotoIndicesRef,
-  setParams,
-  setPhotos,
-  setLocalCurves,
-  setAdjustSubMode,
   setCustomMaskUi,
-  setOverlayFrame,
-  setErrorMsg,
   commitState,
   scheduleRender,
 }: UseLocalMasksOptions) {
+  const activePhoto = useEditorStore(selectActivePhoto);
+  const activeIndex = useEditorStore((s) => s.activeIndex);
+  const params = useEditorStore((s) => s.params);
+  const curves = useEditorStore((s) => s.curves);
+  const aiSummary = useEditorStore((s) => s.aiSummary);
+  const aiBusy = useEditorStore((s) => s.aiBusy);
+  const { setParams, setPhotos, setLocalCurves, setAdjustSubMode, setOverlayFrame, setErrorMsg } =
+    editorActions;
+
   const commitLocalCurves = useCallback(
     (nextLocal: Record<string, CurveBank>, commit: boolean) => {
       setLocalCurves(nextLocal);
       if (activePhoto && params) {
         if (commit) {
+          const s = editorStore.getState();
           setPhotos((prev) =>
             updateActivePhotoWithSync(
               prev,
               activeIndex,
               { localCurves: nextLocal },
               {
-                autoSync: autoSyncRef.current,
-                syncScope: syncScopeRef.current,
-                syncGroups: syncGroupsRef.current,
-                selectedIndices: selectedPhotoIndicesRef.current,
+                autoSync: s.autoSync,
+                syncScope: s.syncScope,
+                syncGroups: s.syncGroups,
+                selectedIndices: s.selectedPhotoIndices,
               },
               {
                 requiredGroup: 'localMasks',
                 groupsOverride: {
-                  ...syncGroupsRef.current,
+                  ...s.syncGroups,
                   color: false,
                   retouch: false,
                   geometry: false,
@@ -135,20 +104,7 @@ export function useLocalMasks({
         void scheduleRender(params, curves, compareMode, nextLocal, commit);
       }
     },
-    [
-      activePhoto,
-      activeIndex,
-      params,
-      curves,
-      compareMode,
-      scheduleRender,
-      setLocalCurves,
-      setPhotos,
-      autoSyncRef,
-      syncScopeRef,
-      syncGroupsRef,
-      selectedPhotoIndicesRef,
-    ],
+    [activePhoto, activeIndex, params, curves, compareMode, scheduleRender, setLocalCurves, setPhotos],
   );
 
   const persistPhotoMaskState = useCallback(

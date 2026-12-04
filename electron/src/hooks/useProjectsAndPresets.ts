@@ -1,46 +1,15 @@
 import { useEffect } from 'react';
-import type {
-  AdjustParams,
-  AiAnalysisSummary,
-  CurveBank,
-  LoadedPhotoInfo,
-  PhotoRecord,
-  PresetItem,
-  RenderFrame,
-} from '../types/editor';
+import type { AdjustParams, CurveBank, PhotoRecord, RenderFrame } from '../types/editor';
 import { defaultCurves } from '../schema/controls';
-import { createDefaultCustomMaskUiState, type CustomMaskUiState } from '../state/customMasks';
+import { createDefaultCustomMaskUiState } from '../state/customMasks';
 import { defaultParamsForPhoto } from '../state/renderHelpers';
+import { editorActions, useEditorStore } from '../store/editorStore';
 
 export interface UseProjectsAndPresetsOptions {
-  defaultParams: AdjustParams | null;
-  params: AdjustParams | null;
-  curves: CurveBank;
-  photos: PhotoRecord[];
-  activeIndex: number;
-  activeProjectPath: string | null;
   photoEpoch: React.MutableRefObject<number>;
   localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
-  setView: React.Dispatch<React.SetStateAction<'home' | 'workspace'>>;
-  setActiveProjectPath: React.Dispatch<React.SetStateAction<string | null>>;
-  setPhotos: React.Dispatch<React.SetStateAction<PhotoRecord[]>>;
-  setActiveIndex: React.Dispatch<React.SetStateAction<number>>;
-  setActiveMeta: React.Dispatch<React.SetStateAction<LoadedPhotoInfo | null>>;
   setAfterFrame: React.Dispatch<React.SetStateAction<RenderFrame | null>>;
   setBeforeFrame: React.Dispatch<React.SetStateAction<RenderFrame | null>>;
-  setOverlayFrame: React.Dispatch<
-    React.SetStateAction<{ width: number; height: number; rgba: Uint8Array } | null>
-  >;
-  setAiSummary: React.Dispatch<React.SetStateAction<AiAnalysisSummary | null>>;
-  setFaceThumbnails: React.Dispatch<React.SetStateAction<Record<number, string>>>;
-  setParams: React.Dispatch<React.SetStateAction<AdjustParams | null>>;
-  setCurves: React.Dispatch<React.SetStateAction<CurveBank>>;
-  setLocalCurves: React.Dispatch<React.SetStateAction<Record<string, CurveBank>>>;
-  setPresets: React.Dispatch<React.SetStateAction<PresetItem[]>>;
-  setCustomMaskUi: (
-    updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState),
-  ) => void;
-  setErrorMsg: React.Dispatch<React.SetStateAction<string | null>>;
   invalidatePhoto: () => number;
   selectPhoto: (idx: number, listOverride?: PhotoRecord[]) => Promise<void>;
   loadThumbnailsQueue: (items: PhotoRecord[], maxEdge?: number) => void;
@@ -54,36 +23,38 @@ export interface UseProjectsAndPresetsOptions {
 }
 
 export function useProjectsAndPresets({
-  defaultParams,
-  params,
-  curves,
-  photos,
-  activeIndex,
-  activeProjectPath,
   photoEpoch,
   localCurvesRef,
-  setView,
-  setActiveProjectPath,
-  setPhotos,
-  setActiveIndex,
-  setActiveMeta,
   setAfterFrame,
   setBeforeFrame,
-  setOverlayFrame,
-  setAiSummary,
-  setFaceThumbnails,
-  setParams,
-  setCurves,
-  setLocalCurves,
-  setPresets,
-  setCustomMaskUi,
-  setErrorMsg,
   invalidatePhoto,
   selectPhoto,
   loadThumbnailsQueue,
   refreshProjects,
   commitState,
 }: UseProjectsAndPresetsOptions) {
+  const defaultParams = useEditorStore((s) => s.defaultParams);
+  const params = useEditorStore((s) => s.params);
+  const curves = useEditorStore((s) => s.curves);
+  const photos = useEditorStore((s) => s.photos);
+  const activeIndex = useEditorStore((s) => s.activeIndex);
+  const activeProjectPath = useEditorStore((s) => s.activeProjectPath);
+  const {
+    setView,
+    setActiveProjectPath,
+    setPhotos,
+    setActiveIndex,
+    setActiveMeta,
+    setOverlayFrame,
+    setAiSummary,
+    setFaceThumbnails,
+    setParams,
+    setCurves,
+    setLocalCurves,
+    setPresets,
+    setCustomMaskUi,
+    setErrorMsg,
+  } = editorActions;
   useEffect(() => {
     if (!activeProjectPath) return;
     const timer = window.setTimeout(() => {

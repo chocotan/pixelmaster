@@ -4,16 +4,14 @@ import type {
   AiCreativeRuntimeState,
   CanvasToolMode,
   CropSettings,
-  InspectorTab,
-  PresetItem,
   RegionFrame,
   RenderFrame,
 } from '../types/editor';
-import type { TuringUiState } from '../state/turingUiState';
-import type { CustomMaskGeometry, CustomMaskUiState } from '../state/customMasks';
+import type { CustomMaskGeometry } from '../state/customMasks';
 import { displayStraightenDeg } from '../state/cropMath';
 import { THEME_CHANGE_EVENT } from '../state/theme';
 import type { LiquifyAction } from '../hooks/useManualTools';
+import { editorActions, useEditorStore } from '../store/editorStore';
 import { CropOverlay } from './canvas/CropOverlay';
 import { AiCreativeOverlay } from './canvas/AiCreativeOverlay';
 import { MaskAndBrushOverlay } from './canvas/MaskAndBrushOverlay';
@@ -39,31 +37,13 @@ interface CanvasViewportProps {
   beforeFrame: RenderFrame | null;
   regionTiles: RegionFrame[];
   beforeRegionFrame: RegionFrame | null;
-  overlayFrame: { width: number; height: number; rgba: Uint8Array } | null;
   liveGpuPreview?: LiveGpuPreview | null;
   compareMode: 'none' | 'before' | 'split';
-  activeTab: InspectorTab;
-  canvasTool: CanvasToolMode;
-  pointPicking: boolean;
-  localModeActive: boolean;
-  customMaskUi: CustomMaskUiState;
   crop: CropSettings;
-  zoom: number;
-  pan: { x: number; y: number };
-  rendering: boolean;
-  photoLoading?: boolean;
-  loadingThumbUrl?: string | null;
-  regionLoading?: boolean;
-  regionHighResReady?: boolean;
   photoExtent?: { width: number; height: number } | null;
-  presets: PresetItem[];
-  turingUi: TuringUiState;
-  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
   onCanvasToolChange: (tool: CanvasToolMode) => void;
   onCycleCompare: (mode: 'none' | 'before' | 'split') => void;
-  onZoomChange: (nextZoom: number) => void;
   onZoomFit: () => void;
-  onPanChange: (nextPan: { x: number; y: number }) => void;
   onViewportSize?: (size: { width: number; height: number }) => void;
   sourceDimensions?: { width: number; height: number } | null;
   onCropChange: (nextCrop: CropSettings, commit: boolean) => void;
@@ -73,9 +53,6 @@ interface CanvasViewportProps {
   onAiObjectBox?: (box: [number, number, number, number]) => void;
   onAiPasserbyToggle?: (id: number) => void;
   onRemoveClick: (nx: number, ny: number) => void;
-  liquifyStatus?: { active: boolean; hasFreeze: boolean; canUndo: boolean; canRedo: boolean };
-  liquifyMeshGrid?: LiveGpuWarpGrid | null;
-  repairStatus?: { active: boolean; count: number; canUndo: boolean; canRedo: boolean };
   onLiquifyStrokeBegin?: () => void;
   onLiquifyDabs?: (
     dabs: Array<{
@@ -118,31 +95,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   beforeFrame,
   regionTiles,
   beforeRegionFrame,
-  overlayFrame,
   liveGpuPreview = null,
   compareMode,
-  activeTab,
-  canvasTool,
-  pointPicking,
-  localModeActive,
-  customMaskUi,
   crop,
-  zoom,
-  pan,
-  rendering: _rendering,
-  photoLoading = false,
-  loadingThumbUrl = null,
-  regionLoading: _regionLoading = false,
-  regionHighResReady: _regionHighResReady = false,
   photoExtent = null,
-  presets,
-  turingUi,
-  onUpdateTuringUi,
   onCanvasToolChange,
   onCycleCompare,
-  onZoomChange,
   onZoomFit,
-  onPanChange,
   onViewportSize,
   sourceDimensions = null,
   onCropChange,
@@ -152,9 +111,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onAiObjectBox,
   onAiPasserbyToggle,
   onRemoveClick,
-  liquifyStatus,
-  liquifyMeshGrid = null,
-  repairStatus,
   onLiquifyStrokeBegin,
   onLiquifyDabs,
   onLiquifyAction,
@@ -169,6 +125,23 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onAddPhotos,
   onAddFolder,
 }) => {
+  const overlayFrame = useEditorStore((s) => s.overlayFrame);
+  const activeTab = useEditorStore((s) => s.tab);
+  const canvasTool = useEditorStore((s) => s.canvasTool);
+  const pointPicking = useEditorStore((s) => s.pointPicking);
+  const localModeActive = useEditorStore((s) => s.adjustSubMode === 'local');
+  const customMaskUi = useEditorStore((s) => s.customMaskUi);
+  const zoom = useEditorStore((s) => s.zoom);
+  const pan = useEditorStore((s) => s.pan);
+  const photoLoading = useEditorStore((s) => s.photoLoading);
+  const loadingThumbUrl = useEditorStore((s) => s.loadingThumbUrl);
+  const presets = useEditorStore((s) => s.presets);
+  const turingUi = useEditorStore((s) => s.turingUi);
+  const liquifyStatus = useEditorStore((s) => s.liquifyStatus);
+  const liquifyMeshGrid = useEditorStore((s) => s.liquifyMeshGrid);
+  const repairStatus = useEditorStore((s) => s.repairStatus);
+  const { updateTuringUi: onUpdateTuringUi, setZoom: onZoomChange, setPan: onPanChange } =
+    editorActions;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imageBoxRef = useRef<HTMLDivElement | null>(null);
