@@ -531,8 +531,9 @@ public:
         p(kFaceSkinUniform),
         p(kBodySkinUniform),
         p(kFaceBright),
-        !get_target().has_feature(Target::OpenCL) ||
-            get_target().has_feature(Target::CLDoubles)};
+        !get_target().has_feature(Target::Metal) &&
+            (!get_target().has_feature(Target::OpenCL) ||
+             get_target().has_feature(Target::CLDoubles))};
     pixcake = portrait::build_pixcake_beauty(beauty_inputs);
     if (prepare_portraiture) {
       // Match render_pixcake_export's symbolic tile_origin consumer bounds so
@@ -1181,8 +1182,9 @@ public:
         teeth_whitened(x, y, 2), c, teeth_b_alpha, teeth_deg);
 
     const bool device_supports_fp64 =
-        !get_target().has_feature(Target::OpenCL) ||
-        get_target().has_feature(Target::CLDoubles);
+        !get_target().has_feature(Target::Metal) &&
+        (!get_target().has_feature(Target::OpenCL) ||
+         get_target().has_feature(Target::CLDoubles));
     Expr eye_region = clamp(
         max(eyes, max(semantic_union(15), semantic_union(16)) * selected_features),
         0.0f, 1.0f);

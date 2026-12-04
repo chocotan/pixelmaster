@@ -51,6 +51,17 @@
             device_type,
         ) = match backend {
             HalideBackend::Cuda => (0, "test CUDA", 12, 0, "sm_86", "", "", "NVIDIA", "gpu"),
+            HalideBackend::Metal => (
+                0,
+                "Apple M3 Max",
+                0,
+                0,
+                "",
+                "Metal",
+                "Apple",
+                "Apple",
+                "gpu",
+            ),
             HalideBackend::Opencl => (
                 0,
                 "test OpenCL",
@@ -386,14 +397,36 @@
             HalideBackend::ORDERED,
             [
                 HalideBackend::Cuda,
+                HalideBackend::Metal,
                 HalideBackend::Opencl,
                 HalideBackend::Cpu
             ]
         );
         assert_eq!(HalideBackend::Cuda.worker_name(), "pm-halide-worker-cuda");
+        assert_eq!(HalideBackend::Metal.worker_name(), "pm-halide-worker-metal");
         assert_eq!(
             HalideBackend::Opencl.worker_name(),
             "pm-halide-worker-opencl"
         );
         assert_eq!(HalideBackend::Cpu.worker_name(), "pm-halide-worker-cpu");
+    }
+
+    #[test]
+    fn metal_backend_is_selected_before_cpu_and_validates_identity() {
+        let root = temp_root();
+        worker(
+            &root,
+            HalideBackend::Metal,
+            &successful_probe(HalideBackend::Metal),
+        );
+        worker(
+            &root,
+            HalideBackend::Cpu,
+            &successful_probe(HalideBackend::Cpu),
+        );
+        let resolved = resolve_from_roots(std::slice::from_ref(&root)).unwrap();
+        assert_eq!(resolved.backend, HalideBackend::Metal);
+        assert_eq!(resolved.path, root.join("pm-halide-worker-metal"));
+        assert_eq!(resolved.identity.platform_name, "Metal");
+        std::fs::remove_dir_all(root).unwrap();
     }

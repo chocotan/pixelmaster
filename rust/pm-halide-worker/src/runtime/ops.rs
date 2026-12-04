@@ -222,6 +222,10 @@ pub fn probe() -> Result<GpuIdentity> {
         // Pin stock Halide to the exact device selected and attested above before
         // its OpenCL runtime performs its first lazy context initialization.
         std::env::set_var("HL_GPU_DEVICE", native.device_index.to_string());
+    } else if backend == "metal" {
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe { pm_u1_probe_metal(&mut native, error.as_mut_ptr(), error.len()) };
+        check_native(status, &error, "Metal identity probe")?;
     }
 
     // Every selectable backend must execute both a representative render and

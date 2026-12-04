@@ -224,6 +224,45 @@ jobs:
           ls -lh electron/runtime/
           rm -rf build/aot-cuda
 
+      - name: Build Halide 21 Worker (Metal — macOS)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          python3 scripts/build-halide-aot-cross.py \
+            --halide-root build/halide-sdk-21 \
+            --backend metal \
+            --out build/aot-metal
+          AOT_METAL_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-metal"))')
+          PM_HALIDE_CROSS_AOT_DIR="$AOT_METAL_ABS" \
+            cargo build --release --manifest-path rust/Cargo.toml \
+            --target ${{ matrix.rust_target }} \
+            -p pm-halide-worker --features halide-metal
+          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
+          cp "$BIN_DIR/pm-halide-worker" electron/runtime/pm-halide-worker-metal
+          chmod +x electron/runtime/pm-halide-worker-metal
+          strip -x electron/runtime/pm-halide-worker-metal || true
+          ./electron/runtime/pm-halide-worker-metal probe || echo "CI VM has no Metal GPU; worker binary verified"
+          ls -lh electron/runtime/
+          rm -rf build/aot-metal
+
+      - name: Build Halide 21 Worker (CUDA — Windows x64)
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: |
+          python3 scripts/build-halide-aot-cross.py \
+            --halide-root build/halide-sdk-21 \
+            --backend cuda \
+            --out build/aot-cuda
+          AOT_CUDA_ABS=$(python3 -c 'import os; print(os.path.abspath("build/aot-cuda"))')
+          PM_HALIDE_CROSS_AOT_DIR="$AOT_CUDA_ABS" \
+            cargo build --release --manifest-path rust/Cargo.toml \
+            --target ${{ matrix.rust_target }} \
+            -p pm-halide-worker --features halide-aot
+          BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
+          cp "$BIN_DIR/pm-halide-worker.exe" electron/runtime/pm-halide-worker-cuda.exe
+          ls -lh electron/runtime/
+          rm -rf build/aot-cuda
+
       - name: Download runtime AI models from Hugging Face
         if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
         env:

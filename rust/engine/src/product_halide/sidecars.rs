@@ -453,7 +453,7 @@ mod patch_tests {
     #[test]
     fn cpu_export_tiles_fit_the_existing_deadline_work_budget() {
         assert_eq!(choose_export_tile_size(4688, 7028, 4096, HalideBackend::Cpu).unwrap(), (1024, 1024));
-        for backend in [HalideBackend::Cuda, HalideBackend::Opencl] {
+        for backend in [HalideBackend::Cuda, HalideBackend::Metal, HalideBackend::Opencl] {
             assert_eq!(choose_export_tile_size(4688, 7028, 4096, backend).unwrap(), (4096, 4096));
         }
         assert_eq!(choose_export_tile_size(127, 95, 4096, HalideBackend::Cpu).unwrap(), (127, 95));

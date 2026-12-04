@@ -46,7 +46,7 @@ fn adjusted_render_deadline(
     timeout: Duration,
 ) -> Duration {
     use pm_render_contract::render_parameter_index as index;
-    if backend == Some(HalideBackend::Opencl)
+    if matches!(backend, Some(HalideBackend::Opencl | HalideBackend::Metal))
         && region.canvas_width > 49 && region.canvas_height > 49
         && (parameters.get(index::SKIN_SMOOTH).abs() > 0.00001
             || parameters.get(index::NEUTRAL_GRAY_STEREOSCOPIC).abs() > 0.00001)

@@ -79,6 +79,11 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn pm_u1_probe_metal(
+        identity: *mut NativeGpuIdentity,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
     fn pm_u1_run(
         width: u32,
         height: u32,

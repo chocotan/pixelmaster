@@ -9,6 +9,7 @@ pub enum Backend {
     #[default]
     Auto,
     Cuda,
+    Metal,
     Opencl,
     Cpu,
 }
@@ -114,6 +115,9 @@ impl SdkConfig {
                 Backend::Cuda => {
                     ProductHalideEngine::spawn_with_backend(worker, HalideBackend::Cuda)
                 }
+                Backend::Metal => {
+                    ProductHalideEngine::spawn_with_backend(worker, HalideBackend::Metal)
+                }
                 Backend::Opencl => {
                     ProductHalideEngine::spawn_with_backend(worker, HalideBackend::Opencl)
                 }
@@ -130,10 +134,12 @@ impl SdkConfig {
         let candidates: &[(&str, HalideBackend)] = match self.backend {
             Backend::Auto => &[
                 ("cuda", HalideBackend::Cuda),
+                ("metal", HalideBackend::Metal),
                 ("opencl", HalideBackend::Opencl),
                 ("cpu", HalideBackend::Cpu),
             ],
             Backend::Cuda => &[("cuda", HalideBackend::Cuda)],
+            Backend::Metal => &[("metal", HalideBackend::Metal)],
             Backend::Opencl => &[("opencl", HalideBackend::Opencl)],
             Backend::Cpu => &[("cpu", HalideBackend::Cpu)],
         };

@@ -28,9 +28,10 @@ const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(5);
 fn probe_deadline(expected: Option<HalideBackend>) -> Duration {
     match expected {
         Some(HalideBackend::Cpu | HalideBackend::Cuda) => PROBE_DEADLINE,
-        // Cold OpenCL compilation measured 8.1s; overrides lack trusted backend
-        // metadata before probe completes, so they need the same allowance.
-        Some(HalideBackend::Opencl) | None => OPENCL_PROBE_DEADLINE,
+        // Cold OpenCL/Metal pipeline compilation may take several seconds;
+        // overrides lack trusted backend metadata before probe completes, so
+        // they need the same allowance.
+        Some(HalideBackend::Metal | HalideBackend::Opencl) | None => OPENCL_PROBE_DEADLINE,
     }
 }
 
@@ -38,18 +39,20 @@ fn probe_deadline(expected: Option<HalideBackend>) -> Duration {
 #[serde(rename_all = "lowercase")]
 pub enum HalideBackend {
     Cuda,
+    Metal,
     Opencl,
     Cpu,
 }
 
 impl HalideBackend {
-    pub const ORDERED: [Self; 3] = [Self::Cuda, Self::Opencl, Self::Cpu];
+    pub const ORDERED: [Self; 4] = [Self::Cuda, Self::Metal, Self::Opencl, Self::Cpu];
 
     pub const fn worker_name(self) -> &'static str {
         #[cfg(windows)]
         {
             match self {
                 Self::Cuda => "pm-halide-worker-cuda.exe",
+                Self::Metal => "pm-halide-worker-metal.exe",
                 Self::Opencl => "pm-halide-worker-opencl.exe",
                 Self::Cpu => "pm-halide-worker-cpu.exe",
             }
@@ -58,6 +61,7 @@ impl HalideBackend {
         {
             match self {
                 Self::Cuda => "pm-halide-worker-cuda",
+                Self::Metal => "pm-halide-worker-metal",
                 Self::Opencl => "pm-halide-worker-opencl",
                 Self::Cpu => "pm-halide-worker-cpu",
             }
@@ -67,6 +71,16 @@ impl HalideBackend {
     const fn target(self) -> &'static str {
         match self {
             Self::Cuda => "host-cuda-cuda_capability_86",
+            Self::Metal => {
+                #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                {
+                    "x86-64-osx-sse41-metal"
+                }
+                #[cfg(not(all(target_os = "macos", target_arch = "x86_64")))]
+                {
+                    "arm-64-osx-metal"
+                }
+            }
             Self::Opencl => "host-opencl",
             Self::Cpu => {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -103,6 +117,7 @@ impl fmt::Display for HalideBackend {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::Cuda => "cuda",
+            Self::Metal => "metal",
             Self::Opencl => "opencl",
             Self::Cpu => "cpu",
         })
@@ -568,6 +583,17 @@ fn validate_backend_identity(backend: HalideBackend, identity: &GpuIdentity) -> 
                 bail!("CUDA backend returned an incomplete device identity");
             }
         }
+        HalideBackend::Metal => {
+            if identity.device_index < 0
+                || identity.name.is_empty()
+                || identity.platform_name != "Metal"
+                || identity.platform_vendor.is_empty()
+                || identity.device_vendor.is_empty()
+                || identity.device_type != "gpu"
+            {
+                bail!("Metal backend returned an incomplete device identity");
+            }
+        }
         HalideBackend::Opencl => {
             if identity.name.is_empty()
                 || identity.platform_name.is_empty()
@@ -593,6 +619,7 @@ fn validate_backend_identity(backend: HalideBackend, identity: &GpuIdentity) -> 
 fn parse_backend(value: &str) -> Result<HalideBackend> {
     match value {
         "cuda" => Ok(HalideBackend::Cuda),
+        "metal" => Ok(HalideBackend::Metal),
         "opencl" => Ok(HalideBackend::Opencl),
         "cpu" => Ok(HalideBackend::Cpu),
         _ => bail!("unknown Halide backend identity: {value}"),

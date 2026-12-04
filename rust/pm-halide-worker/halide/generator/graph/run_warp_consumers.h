@@ -60,7 +60,9 @@ inline Expr extern2(const char *name, Expr a, Expr b) {
 // lowerings differ by a few ULP at these large coordinates; the GPU paths
 // already agree and keep the native Halide intrinsics.
 inline Expr gpu_intrinsic() {
-  return Halide::target_has_feature(Halide::Target::CUDA) || Halide::target_has_feature(Halide::Target::OpenCL);
+  return Halide::target_has_feature(Halide::Target::CUDA) ||
+         Halide::target_has_feature(Halide::Target::OpenCL) ||
+         Halide::target_has_feature(Halide::Target::Metal);
 }
 inline Expr power(Stage &s, Expr base, Expr exponent) {
   // GLSL pow has an undefined negative-base domain, even for integral exponents.

@@ -182,7 +182,7 @@ PixelMaster 内置 **43 个自研 ONNX 模型**（2 个语义分割 + 41 个人�
 | **macOS (Apple Silicon)** | `.dmg` / `.zip` | `PixelMaster-CLI-*-macos-arm64.tar.gz` |
 | **Windows (x64)** | `.exe` / `.zip` | `PixelMaster-CLI-*-windows-x64.zip` |
 
-> 支持纯 CPU 运行；有 NVIDIA GPU（CUDA）时自动启用硬件加速。
+> 支持纯 CPU 运行；Linux / Windows 配备 NVIDIA GPU 时自动启用 **CUDA** 加速，macOS 自动启用 **Apple Metal** 加速。
 
 ---
 

@@ -15,6 +15,10 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#ifdef __APPLE__
+#include <objc/message.h>
+#include <objc/runtime.h>
+#endif
 #endif
 #include <limits>
 #include <vector>
@@ -414,6 +418,80 @@ extern "C" int pm_u1_probe_opencl(PmU1GpuIdentity *identity, char *error,
                 type_name);
   pm_dlclose(library);
   return 0;
+}
+
+extern "C" int pm_u1_probe_metal(PmU1GpuIdentity *identity, char *error,
+                                 size_t error_capacity) {
+  if (identity == nullptr) {
+    set_error(error, error_capacity, "identity output is null");
+    return 1;
+  }
+#ifndef __APPLE__
+  set_error(error, error_capacity, "Metal backend is only supported on macOS");
+  return 2;
+#else
+  DynLib metal_lib = pm_dlopen("/System/Library/Frameworks/Metal.framework/Metal");
+  if (metal_lib == nullptr) {
+    set_error(error, error_capacity, pm_dlerror());
+    return 2;
+  }
+  using CreateDeviceFn = void *(*)();
+  auto create_device = load_symbol<CreateDeviceFn>(
+      metal_lib, "Metal.framework", "MTLCreateSystemDefaultDevice", error,
+      error_capacity);
+  if (create_device == nullptr) {
+    pm_dlclose(metal_lib);
+    return 3;
+  }
+  void *device = create_device();
+  if (device == nullptr) {
+    set_error(error, error_capacity, "MTLCreateSystemDefaultDevice returned null");
+    pm_dlclose(metal_lib);
+    return 4;
+  }
+  using IdMsgSend = void *(*)(void *, SEL);
+  using Utf8MsgSend = const char *(*)(void *, SEL);
+  using U64MsgSend = uint64_t (*)(void *, SEL);
+  using VoidMsgSend = void (*)(void *, SEL);
+
+  auto send_id = reinterpret_cast<IdMsgSend>(objc_msgSend);
+  auto send_utf8 = reinterpret_cast<Utf8MsgSend>(objc_msgSend);
+  auto send_u64 = reinterpret_cast<U64MsgSend>(objc_msgSend);
+  auto send_void = reinterpret_cast<VoidMsgSend>(objc_msgSend);
+
+  const char *device_name = "Apple Metal GPU";
+  void *ns_name = send_id(device, sel_registerName("name"));
+  if (ns_name != nullptr) {
+    const char *utf8 = send_utf8(ns_name, sel_registerName("UTF8String"));
+    if (utf8 != nullptr && utf8[0] != '\0') {
+      device_name = utf8;
+    }
+  }
+  const uint64_t registry_id = send_u64(device, sel_registerName("registryID"));
+
+  identity->device_index = 0;
+  std::snprintf(identity->name, sizeof(identity->name), "%s", device_name);
+  std::snprintf(identity->uuid, sizeof(identity->uuid), "%016llx",
+                static_cast<unsigned long long>(registry_id));
+  std::snprintf(identity->platform_name, sizeof(identity->platform_name),
+                "Metal");
+  std::snprintf(identity->platform_vendor, sizeof(identity->platform_vendor),
+                "Apple");
+  const char *vendor = "Apple";
+  if (std::strstr(device_name, "AMD") != nullptr ||
+      std::strstr(device_name, "Radeon") != nullptr) {
+    vendor = "AMD";
+  } else if (std::strstr(device_name, "Intel") != nullptr) {
+    vendor = "Intel";
+  }
+  std::snprintf(identity->device_vendor, sizeof(identity->device_vendor), "%s",
+                vendor);
+  std::snprintf(identity->device_type, sizeof(identity->device_type), "gpu");
+
+  send_void(device, sel_registerName("release"));
+  pm_dlclose(metal_lib);
+  return 0;
+#endif
 }
 
 int run_candidate(uint32_t width, uint32_t height, uint32_t candidate_case,

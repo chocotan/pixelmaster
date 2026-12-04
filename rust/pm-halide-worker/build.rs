@@ -123,8 +123,9 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PM_HALIDE_SOURCE_ROOT");
     let cpu = env::var_os("CARGO_FEATURE_HALIDE_CPU").is_some();
     let opencl = env::var_os("CARGO_FEATURE_HALIDE_OPENCL").is_some();
-    if cpu && opencl {
-        panic!("halide-cpu and halide-opencl are mutually exclusive");
+    let metal = env::var_os("CARGO_FEATURE_HALIDE_METAL").is_some();
+    if usize::from(cpu) + usize::from(opencl) + usize::from(metal) > 1 {
+        panic!("halide-cpu, halide-opencl, and halide-metal are mutually exclusive");
     }
     if let Some(archive) = env::var_os("PM_HALIDE_ARCHIVE") {
         println!(
@@ -162,10 +163,17 @@ fn main() {
         ("windows", "x86_64") => "x86-64-windows-sse41",
         _ => "host",
     };
+    let metal_target: &'static str = match (target_os.as_str(), target_arch.as_str()) {
+        ("macos", "aarch64") => "arm-64-osx-metal",
+        ("macos", "x86_64") => "x86-64-osx-sse41-metal",
+        _ => "arm-64-osx-metal",
+    };
     let (backend, target) = if cpu {
         ("cpu", cpu_target)
     } else if opencl {
         ("opencl", "host-opencl")
+    } else if metal {
+        ("metal", metal_target)
     } else {
         ("cuda", "host-cuda-cuda_capability_86")
     };
@@ -202,6 +210,11 @@ fn main() {
         } else if target_os == "macos" {
             println!("cargo:rustc-link-arg={}", archive_path.display());
             println!("cargo:rustc-link-lib=dylib=c++");
+            if backend == "metal" {
+                println!("cargo:rustc-link-lib=framework=Metal");
+                println!("cargo:rustc-link-lib=framework=Foundation");
+                println!("cargo:rustc-link-lib=dylib=objc");
+            }
         } else {
             println!("cargo:rustc-link-search=native={}", native_dir.display());
             println!("cargo:rustc-link-lib=static=pm_halide_u1");

@@ -80,6 +80,11 @@ def default_cpu_target() -> str:
     return "x86-64-linux-sse41"
 
 
+def default_metal_target() -> str:
+    machine = platform.machine().lower()
+    return "arm-64-osx-metal" if machine in ("arm64", "aarch64") else "x86-64-osx-sse41-metal"
+
+
 def find_static_lib(build_dir: Path, name: str, is_win: bool) -> Path:
     candidates = (
         [
@@ -119,7 +124,7 @@ def run(cmd: list[str], env: dict[str, str] | None = None, input_text: str | Non
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--halide-root", required=True, help="Path to extracted Halide 21.0.0 SDK")
-    ap.add_argument("--backend", choices=["cpu", "cuda"], default="cpu")
+    ap.add_argument("--backend", choices=["cpu", "cuda", "metal"], default="cpu")
     ap.add_argument("--target", default="", help="Halide target override")
     ap.add_argument("--cuda-bin", default="", help="Path to CUDA bin dir (ptxas/fatbinary) for CUDA backend")
     ap.add_argument("--out", required=True, help="Output AOT directory")
@@ -141,6 +146,8 @@ def main() -> int:
         target = args.target
     elif args.backend == "cuda":
         target = "host-cuda-cuda_capability_86"
+    elif args.backend == "metal":
+        target = default_metal_target()
     else:
         target = default_cpu_target()
 
@@ -188,7 +195,7 @@ def main() -> int:
     run(build_cmd, env=env)
 
     lib_names = list(AOT_LIBS)
-    if args.backend == "cuda":
+    if args.backend == "cuda" and not is_win and not is_mac and target == "host-cuda-cuda_capability_86":
         lib_names.append("pm_cuda_native")
     libs = [find_static_lib(build_dir, name, is_win) for name in lib_names]
 

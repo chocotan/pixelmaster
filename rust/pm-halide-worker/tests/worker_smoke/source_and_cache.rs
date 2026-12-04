@@ -1,6 +1,6 @@
 use super::*;
 
-#[cfg(all(feature = "halide-aot", not(any(feature = "halide-cpu", feature = "halide-opencl"))))]
+#[cfg(all(feature = "halide-aot", not(any(feature = "halide-cpu", feature = "halide-opencl", feature = "halide-metal"))))]
 #[test]
 fn cuda_binary_probe_links_and_initializes_the_wrapped_runtime() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_pm-halide-worker"))
