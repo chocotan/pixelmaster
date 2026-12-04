@@ -7,11 +7,14 @@ import {
   Shirt,
   SlidersHorizontal,
   Smile,
+  Sparkles,
 } from 'lucide-react';
 import type {
   AdjustParams,
   AdjustSubMode,
   AiAnalysisSummary,
+  AiCreativeRuntimeState,
+  AiCreativeSubMode,
   CurveBank,
   DcpProfileInfo,
   InspectorTab,
@@ -28,7 +31,9 @@ import type {
 } from '../state/customMasks';
 import { AdjustTab } from './inspector/AdjustTab';
 import { PortraitTab } from './inspector/PortraitTab';
-import { BackgroundTab, ClothesTab, CropTab, HistoryTab } from './inspector/ClothesAndBgTabs';
+import { BackgroundTab, ClothesTab, HistoryTab } from './inspector/ClothesAndBgTabs';
+import { CompositionTab } from './inspector/CompositionTab';
+import { AiCreativeTab } from './inspector/AiCreativeTab';
 import { BottomPresetBar } from './inspector/InspectorCommon';
 
 interface RightInspectorProps {
@@ -92,6 +97,20 @@ interface RightInspectorProps {
   onRemoveDcpDir: (dir: string) => void;
   onRunAiAnalysis: () => void;
   onAutoStraighten: () => void;
+  onAutoPerspective: (mode: 'auto' | 'vertical' | 'horizontal') => void;
+  onResetComposition: () => void;
+  onCancelComposition: () => void;
+  onConfirmComposition: () => void;
+  aiCreativeState: AiCreativeRuntimeState;
+  repairStatus: { count: number; canUndo: boolean; canRedo: boolean; active: boolean } | null;
+  onAiCreativeSelectMode: (mode: AiCreativeSubMode) => void;
+  onAiCreativeEraseObject: () => void;
+  onAiCreativeClearSelection: () => void;
+  onAiCreativeDetectPassersby: () => void;
+  onAiCreativeTogglePasserby: (id: number) => void;
+  onAiCreativeSelectAllPassersby: (selectAll: boolean) => void;
+  onAiCreativeErasePassersby: () => void;
+  onRepairAction: (action: 'undo' | 'redo' | 'clear') => void;
   onJumpHistory: (cursor: number) => void;
   onSavePreset: (name: string) => void;
   onSyncSelected: () => void;
@@ -108,7 +127,8 @@ const RAIL_ITEMS: Array<{
   { id: 'portrait', label: '人像美化', icon: <Smile className="w-4 h-4" /> },
   { id: 'clothes', label: '衣服调整', icon: <Shirt className="w-4 h-4" /> },
   { id: 'background', label: '背景调整', icon: <ImageIcon className="w-4 h-4" /> },
-  { id: 'crop', label: '裁剪工具', icon: <Crop className="w-4 h-4" /> },
+  { id: 'crop', label: '构图调整', icon: <Crop className="w-4 h-4" /> },
+  { id: 'aiCreative', label: 'AI 创意', icon: <Sparkles className="w-4 h-4" /> },
   { id: 'history', label: '历史记录', icon: <Clock className="w-4 h-4" />, dividerBefore: true },
 ];
 
@@ -161,6 +181,20 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onRemoveDcpDir,
   onRunAiAnalysis,
   onAutoStraighten,
+  onAutoPerspective,
+  onResetComposition,
+  onCancelComposition,
+  onConfirmComposition,
+  aiCreativeState,
+  repairStatus,
+  onAiCreativeSelectMode,
+  onAiCreativeEraseObject,
+  onAiCreativeClearSelection,
+  onAiCreativeDetectPassersby,
+  onAiCreativeTogglePasserby,
+  onAiCreativeSelectAllPassersby,
+  onAiCreativeErasePassersby,
+  onRepairAction,
   onJumpHistory,
   onSavePreset,
   onSyncSelected,
@@ -252,13 +286,36 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             )}
 
             {tab === 'crop' && (
-              <CropTab
+              <CompositionTab
                 params={params}
                 activeMeta={activeMeta}
                 hasPhoto={hasPhoto}
+                turingUi={turingUi}
+                onUpdateTuringUi={onUpdateTuringUi}
                 onParamsChange={onParamsChange}
                 onAutoStraighten={onAutoStraighten}
-                onConfirmCrop={() => onTabChange('adjust')}
+                onAutoPerspective={onAutoPerspective}
+                onResetComposition={onResetComposition}
+                onCancelComposition={onCancelComposition}
+                onConfirmComposition={onConfirmComposition}
+              />
+            )}
+
+            {tab === 'aiCreative' && (
+              <AiCreativeTab
+                hasPhoto={hasPhoto}
+                turingUi={turingUi}
+                aiState={aiCreativeState}
+                repairStatus={repairStatus}
+                onUpdateTuringUi={onUpdateTuringUi}
+                onSelectMode={onAiCreativeSelectMode}
+                onEraseObject={onAiCreativeEraseObject}
+                onClearSelection={onAiCreativeClearSelection}
+                onDetectPassersby={onAiCreativeDetectPassersby}
+                onTogglePasserby={onAiCreativeTogglePasserby}
+                onSelectAllPassersby={onAiCreativeSelectAllPassersby}
+                onErasePassersby={onAiCreativeErasePassersby}
+                onRepairAction={onRepairAction}
               />
             )}
 
@@ -267,7 +324,7 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
             )}
           </div>
 
-          {tab !== 'crop' && tab !== 'history' && (
+          {tab !== 'crop' && tab !== 'history' && tab !== 'aiCreative' && (
             <BottomPresetBar
               hasPhoto={hasPhoto}
               onSavePreset={onSavePreset}

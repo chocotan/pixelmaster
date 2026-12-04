@@ -1204,6 +1204,24 @@ impl Session {
         )?;
         auto_geometry::straighten_angle(&f.rgba, f.width, f.height)
     }
+    pub fn auto_perspective(&mut self, recipe: &Recipe, mode: &str) -> Result<String> {
+        let mut neutral = recipe.clone();
+        neutral.params.crop.straighten = 0.0;
+        neutral.params.crop.rect = pm_engine::crop::CropRect::default();
+        neutral.params.crop.aspect = pm_engine::crop::CropAspect::Free;
+        neutral.params.keystone_v = 0.0;
+        neutral.params.keystone_h = 0.0;
+        let f = self.render_preview(
+            &neutral,
+            PreviewOptions {
+                max_width: 512,
+                max_height: 512,
+                neutral_compare: false,
+            },
+        )?;
+        let est = auto_geometry::estimate_perspective(&f.rgba, f.width, f.height, mode)?;
+        Ok(serde_json::to_string(&est)?)
+    }
     pub fn pick_point_color(&mut self, x: f64, y: f64, recipe: &Recipe) -> Result<Vec<f64>> {
         if !x.is_finite() || !y.is_finite() {
             bail!("point coordinates must be finite");

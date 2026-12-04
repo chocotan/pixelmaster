@@ -1,12 +1,7 @@
 import React, { useState } from 'react';
-import { Link2, SlidersHorizontal, Sparkles, Wand2 } from 'lucide-react';
+import { Link2, SlidersHorizontal, Wand2 } from 'lucide-react';
 import type { AdjustParams, AiAnalysisSummary } from '../../types/editor';
-import {
-  MAKEUP_CATEGORIES,
-  MAKEUP_ITEMS,
-  type RoleCategory,
-  type TuringUiState,
-} from '../../state/turingUiState';
+import { type RoleCategory, type TuringUiState } from '../../state/turingUiState';
 import { LinkedPairSlider, ResetSlider, TuringSwitch } from '../ResetSlider';
 import { AccordionSection, ClearSectionIcon } from './InspectorCommon';
 
@@ -31,7 +26,27 @@ const ROLE_BUTTONS: Array<{ id: RoleCategory; label: string }> = [
   { id: 'all', label: '全选' },
 ];
 
-const SKIN_SWATCHES = ['#F7EBE3', '#F2D8CA', '#EBC4B0', '#DDA98E', '#C98F73', '#9F6D56', '#724E3E'];
+const SubGroupLabel: React.FC<{ title: string; first?: boolean }> = ({ title, first }) => (
+  <div
+    className={`text-[10px] font-medium tracking-wide text-[#8E8E9A] flex items-center gap-1.5 ${
+      first ? 'pt-0.5 pb-1' : 'pt-2.5 pb-1 mt-1 border-t border-[#24242B]'
+    }`}
+  >
+    <span className="w-1 h-2.5 rounded-full bg-[#EE2B5B]/75" />
+    <span>{title}</span>
+  </div>
+);
+
+function countActive(values: Array<[number, number?]>): number {
+  return values.reduce((acc, [v, def = 0]) => acc + (Math.abs(v - def) > 0.01 ? 1 : 0), 0);
+}
+
+const SectionBadge: React.FC<{ count: number }> = ({ count }) =>
+  count > 0 ? (
+    <span className="px-1.5 py-0.2 rounded-full bg-[#EE2B5B]/20 text-[#FF85A5] text-[9px] font-mono">
+      {count}
+    </span>
+  ) : null;
 
 export const PortraitTab: React.FC<PortraitTabProps> = ({
   params,
@@ -47,19 +62,21 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
     blemish: true,
     skin: true,
     face: false,
-    expression: false,
-    teeth: false,
     eye: false,
-    makeup: false,
+    teethExpr: false,
     hair: false,
     hand: false,
-    body: true,
+    body: false,
   });
   const [faceSubTab, setFaceSubTab] = useState<'face' | 'eyes' | 'nose' | 'mouth' | 'eyebrow'>('face');
   const [subExpand, setSubExpand] = useState<Record<string, boolean>>({
-    yandai: true,
-    teethWhite: true,
-    eyeBright: false,
+    bodyBlemish: false,
+    yandai: false,
+    sxb: false,
+    huxu: false,
+    neutralGray: false,
+    teethFix: false,
+    teethWhite: false,
     bodySlim: false,
     longLegs: false,
   });
@@ -68,12 +85,135 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
   const toggle = (k: string) => setOpen((p) => ({ ...p, [k]: !p[k] }));
   const toggleSub = (k: string) => setSubExpand((p) => ({ ...p, [k]: !p[k] }));
 
-  const uiVal = (k: string, def = 0) => turingUi.extraValues[k] ?? def;
-  const setUiVal = (k: string, v: number) =>
-    onUpdateTuringUi({ extraValues: { ...turingUi.extraValues, [k]: v } });
-  const uiSw = (k: string, def = false) => turingUi.extraSwitches[k] ?? def;
-  const setUiSw = (k: string, v: boolean) =>
-    onUpdateTuringUi({ extraSwitches: { ...turingUi.extraSwitches, [k]: v } });
+  const blemishCount = countActive([
+    [params.retouchBlemish],
+    [params.retouchQuzhi],
+    [params.makeupProtect],
+    [params.retouchBodyBlemish],
+    [params.retouchBodyBlemishDeep],
+    [params.retouchFuru],
+    [params.darkCircle],
+    [params.retouchQyd],
+    [params.retouchWocanKeep],
+    [params.retouchYzw],
+    [params.retouchTtw],
+    [params.retouchCzw],
+    [params.retouchFlw],
+    [params.retouchMow],
+    [params.retouchCw],
+    [params.retouchJw],
+    [params.retouchSxb],
+    [params.retouchSxbCd],
+    [params.retouchSxbYy],
+    [params.retouchHuxu],
+    [params.retouchQhq],
+    [params.retouchQhz],
+  ]);
+
+  const skinCount = countActive([
+    [params.retouchTextured],
+    [params.retouchNeutralGray],
+    [params.skinSmooth],
+    [params.keepTexture, 50],
+    [params.neutralGrayStereoscopic],
+    [params.retouchWg],
+    [params.retouchLk],
+    [params.retouchBodyHLSmooth],
+    [params.retouchBodyNeutralGray],
+    [params.deoil],
+    [params.skinTexture],
+    [params.skinGlow],
+    [params.skinWhiten],
+    [params.skinRuddy],
+    [params.skinTemperature],
+    [params.skinTint],
+    [params.faceBright],
+    [params.retouchFaceSkinUnify],
+    [params.faceSkinUniform],
+    [params.bodySkinUniform],
+  ]);
+
+  const faceCount = countActive([
+    [params.faceSlim],
+    [params.faceSmall],
+    [params.vFace],
+    [params.chinLen],
+    [params.chinSharp],
+    [params.quangu],
+    [params.hegu],
+    [params.faceWidth],
+    [params.temple],
+    [params.dianxiaba],
+    [params.shouxiaba],
+    [params.eyeSize],
+    [params.eyeDist],
+    [params.eyeWidth],
+    [params.eyeHeight],
+    [params.eyeTilt],
+    [params.eyeCornerIn],
+    [params.eyeCornerOut],
+    [params.eyeLidDown],
+    [params.noseSize],
+    [params.noseLen],
+    [params.noseTip],
+    [params.noseWing],
+    [params.noseBridge],
+    [params.noseRoot],
+    [params.mouthSize],
+    [params.mouthWidth],
+    [params.mouthPos],
+    [params.upperLip],
+    [params.lowerLip],
+    [params.browHeight],
+    [params.browThick],
+    [params.browLen],
+    [params.browTilt],
+    [params.browTail],
+    [params.symLiquify],
+  ]);
+
+  const eyeCount = countActive([[params.eyeBright], [params.retouchEyeHxs]]);
+
+  const teethExprCount = countActive([
+    [params.smile],
+    [params.retouchYcxc],
+    [params.retouchYcby],
+    [params.teethWhite],
+    [params.teethBrightness, 70],
+    [params.teethDesaturation, 70],
+  ]);
+
+  const hairCount = countActive([
+    [params.retouchHairPart],
+    [params.retouchHairStrand],
+    [params.retouchQsf],
+    [params.retouchHairSmooth],
+    [params.retouchHairGloss],
+    [params.retouchHairGray],
+    [params.retouchHairColorUnify],
+    [params.hairline],
+    [params.hairCrown],
+  ]);
+
+  const handCount = countActive([[params.retouchHandNeutral], [params.retouchHandVeins]]);
+
+  const bodyCount = countActive([
+    [params.pregnantProtect],
+    [params.bodySlim],
+    [params.bodySlimInc],
+    [params.bodyHeight],
+    [params.littleHead],
+    [params.neckLen],
+    [params.slimNeck],
+    [params.swanNeck],
+    [params.rightShoulder],
+    [params.slimArm],
+    [params.slimWaist],
+    [params.hips],
+    [params.longLegs],
+    [params.thigh],
+    [params.calf],
+  ]);
 
   return (
     <div className="flex flex-col">
@@ -88,7 +228,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
               className="h-6 px-2 rounded bg-[#222226] hover:bg-[#2C2C32] border border-[#2E2E36] text-[10px] text-[#B4B4C0] flex items-center gap-1"
             >
               <SlidersHorizontal className="w-2.5 h-2.5" />
-              <span>角色修正</span>
+              <span>人物状态</span>
             </button>
             <button
               type="button"
@@ -110,7 +250,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           </div>
         )}
 
-        {/* Role Selector Grid (matches r2-portrait-overview.png) */}
+        {/* Role Selector Grid */}
         <div className="grid grid-cols-4 gap-1">
           {ROLE_BUTTONS.map((r) => {
             const active = turingUi.roleCategory === r.id;
@@ -182,43 +322,47 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
         open={open.blemish}
         onToggle={() => toggle('blemish')}
         rightSlot={
-          <ClearSectionIcon
-            onClick={() =>
-              onParamsChange(
-                {
-                  ...params,
-                  retouchBlemish: 0,
-                  retouchBodyBlemish: 0,
-                  retouchBodyBlemishDeep: 0,
-                  retouchQuzhi: 0,
-                  makeupProtect: 0,
-                  retouchTtw: 0,
-                  retouchYzw: 0,
-                  darkCircle: 0,
-                  retouchQyd: 0,
-                  silkworm: 0,
-                  retouchWocanKeep: 0,
-                  retouchFlw: 0,
-                  retouchCw: 0,
-                  retouchJw: 0,
-                  retouchSxb: 0,
-                  retouchSxbCd: 0,
-                  retouchSxbYy: 0,
-                  retouchHuxu: 0,
-                  retouchQhq: 0,
-                  retouchQhz: 0,
-                  retouchMow: 0,
-                  retouchCzw: 0,
-                  retouchFuru: 0,
-                  blemish: 0,
-                },
-                true,
-                'blemish',
-              )
-            }
-          />
+          <div className="flex items-center gap-1.5">
+            <SectionBadge count={blemishCount} />
+            <ClearSectionIcon
+              onClick={() =>
+                onParamsChange(
+                  {
+                    ...params,
+                    retouchBlemish: 0,
+                    retouchBodyBlemish: 0,
+                    retouchBodyBlemishDeep: 0,
+                    retouchQuzhi: 0,
+                    makeupProtect: 0,
+                    retouchTtw: 0,
+                    retouchYzw: 0,
+                    darkCircle: 0,
+                    retouchQyd: 0,
+                    silkworm: 0,
+                    retouchWocanKeep: 0,
+                    retouchFlw: 0,
+                    retouchCw: 0,
+                    retouchJw: 0,
+                    retouchSxb: 0,
+                    retouchSxbCd: 0,
+                    retouchSxbYy: 0,
+                    retouchHuxu: 0,
+                    retouchQhq: 0,
+                    retouchQhz: 0,
+                    retouchMow: 0,
+                    retouchCzw: 0,
+                    retouchFuru: 0,
+                    blemish: 0,
+                  },
+                  true,
+                  'blemish',
+                )
+              }
+            />
+          </div>
         }
       >
+        <SubGroupLabel title="痘印与体表瑕疵" first />
         <ResetSlider
           label="祛斑祛痘"
           isAi
@@ -228,6 +372,17 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           step={1}
           defaultValue={0}
           onChange={(v, c) => onParamsChange({ ...params, retouchBlemish: v }, c, 'retouchBlemish')}
+        />
+        <TuringSwitch
+          label="祛痣"
+          checked={params.retouchQuzhi > 0.5}
+          onChange={(v) => onParamsChange({ ...params, retouchQuzhi: v ? 100 : 0 }, true, 'retouchQuzhi')}
+        />
+        <TuringSwitch
+          label="妆容保护"
+          hint="祛瑕疵时自动保护眼影、腮红与口红等彩妆区域"
+          checked={params.makeupProtect > 0.5}
+          onChange={(v) => onParamsChange({ ...params, makeupProtect: v ? 100 : 0 }, true, 'makeupProtect')}
         />
         <ResetSlider
           label="身体祛瑕疵"
@@ -252,35 +407,24 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
               max={100}
               step={1}
               defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, retouchBodyBlemishDeep: v }, c, 'retouchBodyBlemishDeep')}
+              onChange={(v, c) =>
+                onParamsChange({ ...params, retouchBodyBlemishDeep: v }, c, 'retouchBodyBlemishDeep')
+              }
             />
           </div>
         )}
-        <TuringSwitch
-          label="祛痣"
-          checked={params.retouchQuzhi > 0.5}
-          onChange={(v) => onParamsChange({ ...params, retouchQuzhi: v ? 100 : 0 }, true, 'retouchQuzhi')}
-        />
         <ResetSlider
-          label="祛抬头纹"
+          label="祛副乳"
           isAi
-          value={params.retouchTtw}
+          value={params.retouchFuru}
           min={0}
           max={100}
           step={1}
           defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchTtw: v }, c, 'retouchTtw')}
+          onChange={(v, c) => onParamsChange({ ...params, retouchFuru: v }, c, 'retouchFuru')}
         />
-        <ResetSlider
-          label="祛眼周纹"
-          isAi
-          value={params.retouchYzw}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchYzw: v }, c, 'retouchYzw')}
-        />
+
+        <SubGroupLabel title="眼周与面部纹路" />
         <ResetSlider
           label="祛黑眼圈"
           isAi
@@ -319,6 +463,36 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           </div>
         )}
         <ResetSlider
+          label="祛眼周纹"
+          isAi
+          value={params.retouchYzw}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) => onParamsChange({ ...params, retouchYzw: v }, c, 'retouchYzw')}
+        />
+        <ResetSlider
+          label="祛抬头纹"
+          isAi
+          value={params.retouchTtw}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) => onParamsChange({ ...params, retouchTtw: v }, c, 'retouchTtw')}
+        />
+        <ResetSlider
+          label="祛川字纹"
+          isAi
+          value={params.retouchCzw}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) => onParamsChange({ ...params, retouchCzw: v }, c, 'retouchCzw')}
+        />
+        <ResetSlider
           label="祛法令纹"
           isAi
           value={params.retouchFlw}
@@ -327,6 +501,16 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           step={1}
           defaultValue={0}
           onChange={(v, c) => onParamsChange({ ...params, retouchFlw: v }, c, 'retouchFlw')}
+        />
+        <ResetSlider
+          label="祛木偶纹"
+          isAi
+          value={params.retouchMow}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) => onParamsChange({ ...params, retouchMow: v }, c, 'retouchMow')}
         />
         <ResetSlider
           label="唇纹修整"
@@ -338,6 +522,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           defaultValue={0}
           onChange={(v, c) => onParamsChange({ ...params, retouchCw: v }, c, 'retouchCw')}
         />
+
+        <SubGroupLabel title="颈部、下颌与胡须" />
         <ResetSlider
           label="祛颈纹"
           isAi
@@ -422,81 +608,53 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
             />
           </div>
         )}
-        <ResetSlider
-          label="祛木偶纹"
-          isAi
-          value={params.retouchMow}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchMow: v }, c, 'retouchMow')}
-        />
-        <ResetSlider
-          label="祛川字纹"
-          isAi
-          value={params.retouchCzw}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchCzw: v }, c, 'retouchCzw')}
-        />
-        <ResetSlider
-          label="祛副乳"
-          isAi
-          value={params.retouchFuru}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchFuru: v }, c, 'retouchFuru')}
-        />
       </AccordionSection>
 
-      {/* 2. 皮肤美化 */}
+      {/* 2. 皮肤调整 */}
       <AccordionSection
-        title="皮肤美化"
+        title="皮肤调整"
         open={open.skin}
         onToggle={() => toggle('skin')}
         rightSlot={
-          <ClearSectionIcon
-            onClick={() =>
-              onParamsChange(
-                {
-                  ...params,
-                  retouchTextured: 0,
-                  retouchNeutralGray: 0,
-                  retouchFaceSkinUnify: 0,
-                  retouchBodyHLSmooth: 0,
-                  retouchBodyNeutralGray: 0,
-                  retouchHandVeins: 0,
-                  retouchHandNeutral: 0,
-                  retouchWg: 0,
-                  retouchLk: 0,
-                  skinSmooth: 0,
-                  keepTexture: 50,
-                  neutralGrayStereoscopic: 0,
-                  deoil: 0,
-                  skinTexture: 0,
-                  skinGlow: 0,
-                  skinWhiten: 0,
-                  skinRuddy: 0,
-                  skinTemperature: 0,
-                  skinTint: 0,
-                  faceBright: 0,
-                  faceSkinUniform: 0,
-                  bodySkinUniform: 0,
-                },
-                true,
-                'skin',
-              )
-            }
-          />
+          <div className="flex items-center gap-1.5">
+            <SectionBadge count={skinCount} />
+            <ClearSectionIcon
+              onClick={() =>
+                onParamsChange(
+                  {
+                    ...params,
+                    retouchTextured: 0,
+                    retouchNeutralGray: 0,
+                    retouchFaceSkinUnify: 0,
+                    retouchBodyHLSmooth: 0,
+                    retouchBodyNeutralGray: 0,
+                    retouchWg: 0,
+                    retouchLk: 0,
+                    skinSmooth: 0,
+                    keepTexture: 50,
+                    neutralGrayStereoscopic: 0,
+                    deoil: 0,
+                    skinTexture: 0,
+                    skinGlow: 0,
+                    skinWhiten: 0,
+                    skinRuddy: 0,
+                    skinTemperature: 0,
+                    skinTint: 0,
+                    faceBright: 0,
+                    faceSkinUniform: 0,
+                    bodySkinUniform: 0,
+                  },
+                  true,
+                  'skin',
+                )
+              }
+            />
+          </div>
         }
       >
+        <SubGroupLabel title="磨皮与光影重塑" first />
         <ResetSlider
-          label="质感磨皮"
+          label="质感磨皮（面部）"
           isAi
           value={params.retouchTextured}
           min={0}
@@ -506,103 +664,54 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           onChange={(v, c) => onParamsChange({ ...params, retouchTextured: v }, c, 'retouchTextured')}
         />
         <ResetSlider
-          label="面部中性灰"
+          label="中性灰磨皮（面部）"
           isAi
           value={params.retouchNeutralGray}
           min={0}
           max={100}
           step={1}
           defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchNeutralGray: v }, c, 'retouchNeutralGray')}
-        />
-        <ResetSlider
-          label="身体高低频磨皮"
-          isAi
-          value={params.retouchBodyHLSmooth}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchBodyHLSmooth: v }, c, 'retouchBodyHLSmooth')}
-        />
-        <ResetSlider
-          label="身体中性灰"
-          isAi
-          value={params.retouchBodyNeutralGray}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchBodyNeutralGray: v }, c, 'retouchBodyNeutralGray')}
-        />
-        <ResetSlider
-          label="手部祛青筋"
-          isAi
-          value={params.retouchHandVeins}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchHandVeins: v }, c, 'retouchHandVeins')}
-        />
-        <ResetSlider
-          label="手部中性灰"
-          isAi
-          value={params.retouchHandNeutral}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchHandNeutral: v }, c, 'retouchHandNeutral')}
-        />
-        <ResetSlider
-          label="光影平整 (中性灰)"
-          isAi
-          value={params.skinSmooth}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, skinSmooth: v }, c, 'skinSmooth')}
-        />
-        <ResetSlider
-          label="质感保留磨皮"
-          isAi
-          value={params.keepTexture}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={50}
-          onChange={(v, c) => onParamsChange({ ...params, keepTexture: v }, c, 'keepTexture')}
-        />
-        <ResetSlider
-          label="中性灰立体"
-          isAi
-          value={params.neutralGrayStereoscopic}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
+          hasSubPanel
+          subPanelOpen={subExpand.neutralGray}
+          onToggleSubPanel={() => toggleSub('neutralGray')}
           onChange={(v, c) =>
-            onParamsChange({ ...params, neutralGrayStereoscopic: v }, c, 'neutralGrayStereoscopic')
+            onParamsChange({ ...params, retouchNeutralGray: v }, c, 'retouchNeutralGray')
           }
         />
-        <ResetSlider
-          label="高低频磨皮(脸部)"
-          value={uiVal('hlFace')}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          hasSubPanel
-          subPanelOpen={subExpand.hlFace}
-          onToggleSubPanel={() => toggleSub('hlFace')}
-          onChange={(v) => setUiVal('hlFace', v)}
-        />
-        {subExpand.hlFace && (
+        {subExpand.neutralGray && (
           <div className="pl-3 border-l border-[#2A2A32]">
-            <ResetSlider label="高频增强(脸部)" value={uiVal('hlFaceH')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('hlFaceH', v)} />
-            <ResetSlider label="低频平整(脸部)" value={uiVal('hlFaceL')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('hlFaceL', v)} />
+            <ResetSlider
+              label="光影平整"
+              isAi
+              value={params.skinSmooth}
+              min={0}
+              max={100}
+              step={1}
+              defaultValue={0}
+              onChange={(v, c) => onParamsChange({ ...params, skinSmooth: v }, c, 'skinSmooth')}
+            />
+            <ResetSlider
+              label="质感保留"
+              isAi
+              value={params.keepTexture}
+              min={0}
+              max={100}
+              step={1}
+              defaultValue={50}
+              onChange={(v, c) => onParamsChange({ ...params, keepTexture: v }, c, 'keepTexture')}
+            />
+            <ResetSlider
+              label="中性灰立体"
+              isAi
+              value={params.neutralGrayStereoscopic}
+              min={0}
+              max={100}
+              step={1}
+              defaultValue={0}
+              onChange={(v, c) =>
+                onParamsChange({ ...params, neutralGrayStereoscopic: v }, c, 'neutralGrayStereoscopic')
+              }
+            />
           </div>
         )}
         <ResetSlider
@@ -625,10 +734,32 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           defaultValue={0}
           onChange={(v, c) => onParamsChange({ ...params, retouchLk: v }, c, 'retouchLk')}
         />
-        <ResetSlider label="匀肤磨皮(面部)" value={uiVal('yunfuFace')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('yunfuFace', v)} />
-        <ResetSlider label="匀肤磨皮(身体)" value={uiVal('yunfuBody')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('yunfuBody', v)} />
+        <ResetSlider
+          label="身体高低频磨皮"
+          isAi
+          value={params.retouchBodyHLSmooth}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) =>
+            onParamsChange({ ...params, retouchBodyHLSmooth: v }, c, 'retouchBodyHLSmooth')
+          }
+        />
+        <ResetSlider
+          label="身体中性灰"
+          isAi
+          value={params.retouchBodyNeutralGray}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) =>
+            onParamsChange({ ...params, retouchBodyNeutralGray: v }, c, 'retouchBodyNeutralGray')
+          }
+        />
 
-        <div className="text-[11px] font-medium text-[#E4E4EA] pt-2 pb-0.5">皮肤质感</div>
+        <SubGroupLabel title="皮肤质感" />
         <ResetSlider
           label="面部祛油光"
           isAi
@@ -659,14 +790,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           defaultValue={0}
           onChange={(v, c) => onParamsChange({ ...params, skinGlow: v }, c, 'skinGlow')}
         />
-        <ResetSlider label="皮肤光泽" value={uiVal('skinLuster')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('skinLuster', v)} />
-        <ResetSlider label="皮肤高光" value={uiVal('skinHighlight')} min={-100} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('skinHighlight', v)} />
-        <ResetSlider label="皮肤阴影" value={uiVal('skinShadow')} min={-100} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('skinShadow', v)} />
-        <ResetSlider label="清晰度" value={uiVal('skinClarity')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('skinClarity', v)} />
-        <ResetSlider label="质感增强(面部)" value={uiVal('texEnhanceFace')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('texEnhanceFace', v)} />
-        <ResetSlider label="质感增强(身体)" value={uiVal('texEnhanceBody')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('texEnhanceBody', v)} />
 
-        <div className="text-[11px] font-medium text-[#E4E4EA] pt-2 pb-0.5">皮肤颜色</div>
+        <SubGroupLabel title="肤色调整与统一" />
         <ResetSlider
           label="皮肤美白"
           isAi
@@ -686,16 +811,6 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           step={1}
           defaultValue={0}
           onChange={(v, c) => onParamsChange({ ...params, skinRuddy: v }, c, 'skinRuddy')}
-        />
-        <ResetSlider
-          label="祛黄疸"
-          badge="NEW"
-          value={uiVal('deJaundice')}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v) => setUiVal('deJaundice', v)}
         />
         <ResetSlider
           label="皮肤冷暖"
@@ -737,7 +852,9 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           max={100}
           step={1}
           defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchFaceSkinUnify: v }, c, 'retouchFaceSkinUnify')}
+          onChange={(v, c) =>
+            onParamsChange({ ...params, retouchFaceSkinUnify: v }, c, 'retouchFaceSkinUnify')
+          }
         />
         <ResetSlider
           label="面部匀肤提亮"
@@ -759,31 +876,6 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           defaultValue={0}
           onChange={(v, c) => onParamsChange({ ...params, bodySkinUniform: v }, c, 'bodySkinUniform')}
         />
-        <div className="pt-1.5">
-          <div className="text-[11px] text-[#A6A6B0] mb-1.5">肤色选择</div>
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => onUpdateTuringUi({ skinColorSwatch: null })}
-              className={`w-6 h-6 rounded border text-xs flex items-center justify-center bg-[#141416] text-[#8E8E98] ${
-                turingUi.skinColorSwatch === null ? 'border-[#EE2B5B]' : 'border-[#2E2E36]'
-              }`}
-            >
-              ⊘
-            </button>
-            {SKIN_SWATCHES.map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                onClick={() => onUpdateTuringUi({ skinColorSwatch: hex })}
-                className={`w-6 h-6 rounded border-2 transition ${
-                  turingUi.skinColorSwatch === hex ? 'border-[#EE2B5B]' : 'border-transparent'
-                }`}
-                style={{ backgroundColor: hex }}
-              />
-            ))}
-          </div>
-        </div>
       </AccordionSection>
 
       {/* 3. 面部重塑 */}
@@ -791,56 +883,60 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
         title="面部重塑"
         open={open.face}
         onToggle={() => toggle('face')}
-        onReset={() =>
-          onParamsChange(
-            {
-              ...params,
-              faceSlim: 0,
-              faceSmall: 0,
-              vFace: 0,
-              chinLen: 0,
-              chinSharp: 0,
-              quangu: 0,
-              hegu: 0,
-              faceWidth: 0,
-              temple: 0,
-              dianxiaba: 0,
-              shouxiaba: 0,
-              eyeSize: 0,
-              eyeDist: 0,
-              eyeWidth: 0,
-              eyeHeight: 0,
-              eyeTilt: 0,
-              eyeCornerIn: 0,
-              eyeCornerOut: 0,
-              eyeLidDown: 0,
-              noseSize: 0,
-              noseLen: 0,
-              noseTip: 0,
-              noseWing: 0,
-              noseBridge: 0,
-              noseRoot: 0,
-              mouthSize: 0,
-              mouthWidth: 0,
-              mouthPos: 0,
-              upperLip: 0,
-              lowerLip: 0,
-              browHeight: 0,
-              browThick: 0,
-              browLen: 0,
-              browTilt: 0,
-              browTail: 0,
-              symLiquify: 0,
-            },
-            true,
-            'reshape',
-          )
+        rightSlot={
+          <div className="flex items-center gap-1.5">
+            <SectionBadge count={faceCount} />
+            <ClearSectionIcon
+              onClick={() =>
+                onParamsChange(
+                  {
+                    ...params,
+                    faceSlim: 0,
+                    faceSmall: 0,
+                    vFace: 0,
+                    chinLen: 0,
+                    chinSharp: 0,
+                    quangu: 0,
+                    hegu: 0,
+                    faceWidth: 0,
+                    temple: 0,
+                    dianxiaba: 0,
+                    shouxiaba: 0,
+                    eyeSize: 0,
+                    eyeDist: 0,
+                    eyeWidth: 0,
+                    eyeHeight: 0,
+                    eyeTilt: 0,
+                    eyeCornerIn: 0,
+                    eyeCornerOut: 0,
+                    eyeLidDown: 0,
+                    noseSize: 0,
+                    noseLen: 0,
+                    noseTip: 0,
+                    noseWing: 0,
+                    noseBridge: 0,
+                    noseRoot: 0,
+                    mouthSize: 0,
+                    mouthWidth: 0,
+                    mouthPos: 0,
+                    upperLip: 0,
+                    lowerLip: 0,
+                    browHeight: 0,
+                    browThick: 0,
+                    browLen: 0,
+                    browTilt: 0,
+                    browTail: 0,
+                    symLiquify: 0,
+                  },
+                  true,
+                  'reshape',
+                )
+              }
+            />
+          </div>
         }
       >
-        <ResetSlider label="AI面部流畅" value={uiVal('aiFaceFluency')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('aiFaceFluency', v)} />
-        <ResetSlider label="AI面部重塑" value={uiVal('aiFaceReshape')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('aiFaceReshape', v)} />
-
-        <div className="grid grid-cols-5 gap-1 pt-1 pb-1.5">
+        <div className="grid grid-cols-5 gap-1 pt-0.5 pb-1.5">
           {(
             [
               { id: 'face', label: '脸型' },
@@ -856,8 +952,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
               onClick={() => setFaceSubTab(t.id)}
               className={`py-1 rounded text-[11px] border transition ${
                 faceSubTab === t.id
-                  ? 'border-[#52525E] bg-[#2B2B32] text-white font-medium'
-                  : 'border-[#26262C] bg-[#141416] text-[#8E8E98]'
+                  ? 'border-[#EE2B5B] bg-[#2D1820] text-white font-medium'
+                  : 'border-[#26262C] bg-[#141416] text-[#8E8E98] hover:text-white'
               }`}
             >
               {t.label}
@@ -867,60 +963,15 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
 
         {faceSubTab === 'face' && (
           <div className="space-y-0.5">
-            <LinkedPairSlider
-              label="自然瘦脸"
-              isAi
-              value={params.faceSlim}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, faceSlim: v }, c, 'faceSlim')}
-            />
+            <LinkedPairSlider label="自然瘦脸" isAi value={params.faceSlim} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, faceSlim: v }, c, 'faceSlim')} />
             <ResetSlider label="颧骨" isAi value={params.quangu} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, quangu: v }, c, 'quangu')} />
             <ResetSlider label="颌骨" isAi value={params.hegu} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, hegu: v }, c, 'hegu')} />
-            <ResetSlider
-              label="精致小脸"
-              isAi
-              value={params.faceSmall}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, faceSmall: v }, c, 'faceSmall')}
-            />
-            <ResetSlider
-              label="V 脸塑形"
-              isAi
-              value={params.vFace}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, vFace: v }, c, 'vFace')}
-            />
+            <ResetSlider label="精致小脸" isAi value={params.faceSmall} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, faceSmall: v }, c, 'faceSmall')} />
+            <ResetSlider label="V 脸塑形" isAi value={params.vFace} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, vFace: v }, c, 'vFace')} />
             <ResetSlider label="脸宽" isAi value={params.faceWidth} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, faceWidth: v }, c, 'faceWidth')} />
             <ResetSlider label="太阳穴" isAi value={params.temple} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, temple: v }, c, 'temple')} />
-            <ResetSlider
-              label="下巴长度"
-              isAi
-              value={params.chinLen}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, chinLen: v }, c, 'chinLen')}
-            />
-            <ResetSlider
-              label="下巴尖锐"
-              isAi
-              value={params.chinSharp}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, chinSharp: v }, c, 'chinSharp')}
-            />
+            <ResetSlider label="下巴长度" isAi value={params.chinLen} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, chinLen: v }, c, 'chinLen')} />
+            <ResetSlider label="下巴尖锐" isAi value={params.chinSharp} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, chinSharp: v }, c, 'chinSharp')} />
             <ResetSlider label="垫下巴" isAi value={params.dianxiaba} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, dianxiaba: v }, c, 'dianxiaba')} />
             <ResetSlider label="瘦下巴" isAi value={params.shouxiaba} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, shouxiaba: v }, c, 'shouxiaba')} />
           </div>
@@ -928,26 +979,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
 
         {faceSubTab === 'eyes' && (
           <div className="space-y-0.5">
-            <ResetSlider
-              label="眼距微调"
-              isAi
-              value={params.eyeDist}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, eyeDist: v }, c, 'eyeDist')}
-            />
-            <LinkedPairSlider
-              label="明亮大眼"
-              isAi
-              value={params.eyeSize}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, eyeSize: v }, c, 'eyeSize')}
-            />
+            <LinkedPairSlider label="明亮大眼" isAi value={params.eyeSize} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, eyeSize: v }, c, 'eyeSize')} />
+            <ResetSlider label="眼距微调" isAi value={params.eyeDist} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, eyeDist: v }, c, 'eyeDist')} />
             <LinkedPairSlider label="眼宽" isAi value={params.eyeWidth} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, eyeWidth: v }, c, 'eyeWidth')} />
             <LinkedPairSlider label="眼高" isAi value={params.eyeHeight} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, eyeHeight: v }, c, 'eyeHeight')} />
             <LinkedPairSlider label="眼倾斜" isAi value={params.eyeTilt} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, eyeTilt: v }, c, 'eyeTilt')} />
@@ -959,16 +992,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
 
         {faceSubTab === 'nose' && (
           <div className="space-y-0.5">
-            <ResetSlider
-              label="鼻型精修"
-              isAi
-              value={params.noseSize}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, noseSize: v }, c, 'noseSize')}
-            />
+            <ResetSlider label="鼻型精修" isAi value={params.noseSize} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, noseSize: v }, c, 'noseSize')} />
             <ResetSlider label="鼻长短" isAi value={params.noseLen} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, noseLen: v }, c, 'noseLen')} />
             <ResetSlider label="鼻尖大小" isAi value={params.noseTip} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, noseTip: v }, c, 'noseTip')} />
             <ResetSlider label="鼻翼宽度" isAi value={params.noseWing} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, noseWing: v }, c, 'noseWing')} />
@@ -979,26 +1003,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
 
         {faceSubTab === 'mouth' && (
           <div className="space-y-0.5">
-            <ResetSlider
-              label="嘴型大小"
-              isAi
-              value={params.mouthSize}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, mouthSize: v }, c, 'mouthSize')}
-            />
-            <ResetSlider
-              label="嘴角宽窄"
-              isAi
-              value={params.mouthWidth}
-              min={-100}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, mouthWidth: v }, c, 'mouthWidth')}
-            />
+            <ResetSlider label="嘴型大小" isAi value={params.mouthSize} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, mouthSize: v }, c, 'mouthSize')} />
+            <ResetSlider label="嘴角宽窄" isAi value={params.mouthWidth} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, mouthWidth: v }, c, 'mouthWidth')} />
             <ResetSlider label="嘴高低" isAi value={params.mouthPos} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, mouthPos: v }, c, 'mouthPos')} />
             <ResetSlider label="丰上唇" isAi value={params.upperLip} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, upperLip: v }, c, 'upperLip')} />
             <ResetSlider label="丰下唇" isAi value={params.lowerLip} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, lowerLip: v }, c, 'lowerLip')} />
@@ -1015,7 +1021,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           </div>
         )}
 
-        <div className="pt-1 border-t border-[#242429]">
+        <div className="pt-1.5 mt-1 border-t border-[#242429]">
           <TuringSwitch
             label="对称液化（适用证件照）"
             hint="自动对称修正左右脸颊与五官比例"
@@ -1025,36 +1031,82 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
         </div>
       </AccordionSection>
 
-      {/* 4. 表情管理 */}
+      {/* 4. 眼睛增强 */}
       <AccordionSection
-        title="表情管理"
-        open={open.expression}
-        onToggle={() => toggle('expression')}
-        onReset={() => onParamsChange({ ...params, smile: 0 }, true, 'smile')}
-      >
-        <ResetSlider label="微笑嘴角" isAi value={params.smile} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, smile: v }, c, 'smile')} />
-      </AccordionSection>
-
-      {/* 5. 牙齿美化 */}
-      <AccordionSection
-        title="牙齿美化"
-        open={open.teeth}
-        onToggle={() => toggle('teeth')}
-        onReset={() =>
-          onParamsChange(
-            {
-              ...params,
-              retouchYcxc: 0,
-              retouchYcby: 0,
-              teethWhite: 0,
-              teethBrightness: 70,
-              teethDesaturation: 70,
-            },
-            true,
-            'teeth',
-          )
+        title="眼睛增强"
+        open={open.eye}
+        onToggle={() => toggle('eye')}
+        rightSlot={
+          <div className="flex items-center gap-1.5">
+            <SectionBadge count={eyeCount} />
+            <ClearSectionIcon
+              onClick={() =>
+                onParamsChange({ ...params, eyeBright: 0, eyeRed: 0, retouchEyeHxs: 0 }, true, 'eye')
+              }
+            />
+          </div>
         }
       >
+        <LinkedPairSlider
+          label="自然亮眼"
+          isAi
+          value={params.eyeBright}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) => onParamsChange({ ...params, eyeBright: v }, c, 'eyeBright')}
+        />
+        <LinkedPairSlider
+          label="祛眼睛红血丝"
+          isAi
+          value={params.retouchEyeHxs}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) => onParamsChange({ ...params, retouchEyeHxs: v }, c, 'retouchEyeHxs')}
+        />
+      </AccordionSection>
+
+      {/* 5. 牙齿与表情 */}
+      <AccordionSection
+        title="牙齿与表情"
+        open={open.teethExpr}
+        onToggle={() => toggle('teethExpr')}
+        rightSlot={
+          <div className="flex items-center gap-1.5">
+            <SectionBadge count={teethExprCount} />
+            <ClearSectionIcon
+              onClick={() =>
+                onParamsChange(
+                  {
+                    ...params,
+                    smile: 0,
+                    retouchYcxc: 0,
+                    retouchYcby: 0,
+                    teethWhite: 0,
+                    teethBrightness: 70,
+                    teethDesaturation: 70,
+                  },
+                  true,
+                  'teeth',
+                )
+              }
+            />
+          </div>
+        }
+      >
+        <ResetSlider
+          label="微笑嘴角"
+          isAi
+          value={params.smile}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) => onParamsChange({ ...params, smile: v }, c, 'smile')}
+        />
         <ResetSlider
           label="牙齿祛瑕疵"
           isAi
@@ -1113,183 +1165,46 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
               max={100}
               step={1}
               defaultValue={70}
-              onChange={(v, c) => onParamsChange({ ...params, teethDesaturation: v }, c, 'teethDesaturation')}
+              onChange={(v, c) =>
+                onParamsChange({ ...params, teethDesaturation: v }, c, 'teethDesaturation')
+              }
             />
           </div>
         )}
-        <TuringSwitch label="修复" checked={uiSw('teethRepair')} onChange={(v) => setUiSw('teethRepair', v)} />
       </AccordionSection>
 
-      {/* 6. 眼睛增强 */}
-      <AccordionSection
-        title="眼睛增强"
-        open={open.eye}
-        onToggle={() => toggle('eye')}
-        onReset={() =>
-          onParamsChange({ ...params, eyeBright: 0, eyeRed: 0, retouchEyeHxs: 0 }, true, 'eye')
-        }
-      >
-        <LinkedPairSlider
-          label="自然亮眼"
-          isAi
-          value={params.eyeBright}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, eyeBright: v }, c, 'eyeBright')}
-        />
-        <LinkedPairSlider
-          label="祛眼睛红血丝"
-          isAi
-          value={params.retouchEyeHxs}
-          min={0}
-          max={100}
-          step={1}
-          defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchEyeHxs: v }, c, 'retouchEyeHxs')}
-        />
-        <LinkedPairSlider label="眼瞳增强" value={uiVal('eyePupil')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('eyePupil', v)} />
-        <LinkedPairSlider label="眼白提亮" value={uiVal('eyeWhite')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('eyeWhite', v)} />
-        <LinkedPairSlider label="祛双眼皮贴" value={uiVal('doubleEyelid')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('doubleEyelid', v)} />
-        <ResetSlider label="祛眼镜反光" value={uiVal('glassGlare')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('glassGlare', v)} />
-
-        <div className="pt-1.5 space-y-1.5">
-          <div className="text-[11px] text-[#A6A6B0]">眼神光</div>
-          <div className="flex gap-1">
-            {(['universal', 'studio'] as const).map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                onClick={() => onUpdateTuringUi({ catchlightCategory: cat })}
-                className={`px-2.5 py-0.5 rounded text-[10px] border ${
-                  turingUi.catchlightCategory === cat
-                    ? 'border-[#52525E] bg-[#292930] text-white'
-                    : 'border-[#25252A] bg-[#141416] text-[#8E8E98]'
-                }`}
-              >
-                {cat === 'universal' ? '通用' : '棚拍'}
-              </button>
-            ))}
-          </div>
-          <div className="grid grid-cols-4 gap-1.5">
-            {[
-              { id: 'none', grad: '#1A1A1E', none: true },
-              { id: 'cl1', grad: 'radial-gradient(circle at 35% 35%, #fff 0%, #2a2a32 40%, #0d0d10 100%)', none: false },
-              { id: 'cl2', grad: 'radial-gradient(ellipse at 65% 30%, #fff 0%, #3a3a45 35%, #0d0d10 100%)', none: false },
-              { id: 'cl3', grad: 'radial-gradient(circle at 50% 25%, #fff 0%, #505060 30%, #0d0d10 100%)', none: false },
-            ].map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onUpdateTuringUi({ catchlightId: item.id })}
-                className={`aspect-square rounded border flex items-center justify-center text-[#7E7E8A] ${
-                  turingUi.catchlightId === item.id ? 'border-[#EE2B5B]' : 'border-[#282830]'
-                }`}
-                style={{ background: item.grad }}
-              >
-                {item.none && '⊘'}
-              </button>
-            ))}
-          </div>
-        </div>
-      </AccordionSection>
-
-      {/* 7. 妆容调整 */}
-      <AccordionSection
-        title="妆容调整"
-        open={open.makeup}
-        onToggle={() => toggle('makeup')}
-        onReset={() => onUpdateTuringUi({ makeupItemId: 'none', makeupIntensity: 65 })}
-      >
-        <ResetSlider label="高光立体" value={uiVal('mkHighlight')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('mkHighlight', v)} />
-        <ResetSlider label="阴影立体" value={uiVal('mkShadow')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('mkShadow', v)} />
-        <LinkedPairSlider label="眉毛增强" value={uiVal('mkEyebrow')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('mkEyebrow', v)} />
-        <LinkedPairSlider label="眼妆增强" value={uiVal('mkEyes')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('mkEyes', v)} />
-        <ResetSlider label="腮红增强" value={uiVal('mkBlush')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('mkBlush', v)} />
-        <ResetSlider label="唇妆增强" value={uiVal('mkLip')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('mkLip', v)} />
-
-        <div className="flex flex-wrap gap-1 pt-1.5">
-          {MAKEUP_CATEGORIES.map((cat) => (
-            <button
-              key={cat}
-              type="button"
-              onClick={() => onUpdateTuringUi({ makeupCategory: cat })}
-              className={`px-2 py-0.5 rounded text-[10px] border ${
-                turingUi.makeupCategory === cat
-                  ? 'border-[#ECECEF] bg-[#2B2B32] text-white'
-                  : 'border-[#26262C] bg-[#141416] text-[#8E8E98]'
-              }`}
-            >
-              {cat}
-            </button>
-          ))}
-        </div>
-
-        <div className="grid grid-cols-4 gap-1.5 pt-1.5 max-h-48 overflow-y-auto">
-          <button
-            type="button"
-            onClick={() => onUpdateTuringUi({ makeupItemId: 'none' })}
-            className={`rounded border p-1 flex flex-col items-center gap-1 bg-[#141416] ${
-              turingUi.makeupItemId === 'none' ? 'border-[#EE2B5B]' : 'border-[#26262C]'
-            }`}
-          >
-            <div className="w-full aspect-square rounded bg-[#1E1E22] flex items-center justify-center text-[#7E7E8A]">
-              ⊘
-            </div>
-            <span className="text-[10px] text-[#C4C4CE]">无</span>
-          </button>
-          {(MAKEUP_ITEMS[turingUi.makeupCategory] ?? []).map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onUpdateTuringUi({ makeupItemId: item.id })}
-              className={`rounded border p-1 flex flex-col items-center gap-1 bg-[#141416] ${
-                turingUi.makeupItemId === item.id ? 'border-[#EE2B5B]' : 'border-[#26262C]'
-              }`}
-            >
-              <div className="w-full aspect-square rounded" style={{ background: item.color }} />
-              <span className="text-[10px] text-[#C4C4CE] truncate w-full text-center">{item.name}</span>
-            </button>
-          ))}
-        </div>
-        {turingUi.makeupItemId !== 'none' && (
-          <ResetSlider
-            label="妆容程度"
-            value={turingUi.makeupIntensity}
-            min={0}
-            max={100}
-            step={1}
-            defaultValue={65}
-            onChange={(v) => onUpdateTuringUi({ makeupIntensity: v })}
-          />
-        )}
-      </AccordionSection>
-
-      {/* 8. 头发调整 */}
+      {/* 6. 头发调整 */}
       <AccordionSection
         title="头发调整"
         open={open.hair}
         onToggle={() => toggle('hair')}
-        onReset={() =>
-          onParamsChange(
-            {
-              ...params,
-              retouchHairPart: 0,
-              retouchHairStrand: 0,
-              retouchQsf: 0,
-              retouchHairSmooth: 0,
-              hairline: 0,
-              hairCrown: 0,
-              retouchHairGray: 0,
-              retouchHairColorUnify: 0,
-              retouchHairGloss: 0,
-            },
-            true,
-            'hair',
-          )
+        rightSlot={
+          <div className="flex items-center gap-1.5">
+            <SectionBadge count={hairCount} />
+            <ClearSectionIcon
+              onClick={() =>
+                onParamsChange(
+                  {
+                    ...params,
+                    retouchHairPart: 0,
+                    retouchHairStrand: 0,
+                    retouchQsf: 0,
+                    retouchHairSmooth: 0,
+                    hairline: 0,
+                    hairCrown: 0,
+                    retouchHairGray: 0,
+                    retouchHairColorUnify: 0,
+                    retouchHairGloss: 0,
+                  },
+                  true,
+                  'hair',
+                )
+              }
+            />
+          </div>
         }
       >
+        <SubGroupLabel title="碎发与发缝" first />
         <ResetSlider
           label="发缝填充"
           isAi
@@ -1308,7 +1223,9 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           max={100}
           step={1}
           defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchHairStrand: v }, c, 'retouchHairStrand')}
+          onChange={(v, c) =>
+            onParamsChange({ ...params, retouchHairStrand: v }, c, 'retouchHairStrand')
+          }
         />
         <ResetSlider
           label="祛背景碎发"
@@ -1320,6 +1237,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           defaultValue={0}
           onChange={(v, c) => onParamsChange({ ...params, retouchQsf: v }, c, 'retouchQsf')}
         />
+
+        <SubGroupLabel title="发质与发色" />
         <ResetSlider
           label="头发柔顺"
           isAi
@@ -1328,27 +1247,22 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           max={100}
           step={1}
           defaultValue={0}
-          hasSubPanel
-          subPanelOpen={subExpand.hairSmooth}
-          onToggleSubPanel={() => toggleSub('hairSmooth')}
-          onChange={(v, c) => onParamsChange({ ...params, retouchHairSmooth: v }, c, 'retouchHairSmooth')}
+          onChange={(v, c) =>
+            onParamsChange({ ...params, retouchHairSmooth: v }, c, 'retouchHairSmooth')
+          }
         />
-        {subExpand.hairSmooth && (
-          <div className="pl-3 border-l border-[#2A2A32]">
-            <ResetSlider
-              label="发丝调整"
-              isAi
-              value={params.retouchHairStrand}
-              min={0}
-              max={100}
-              step={1}
-              defaultValue={0}
-              onChange={(v, c) => onParamsChange({ ...params, retouchHairStrand: v }, c, 'retouchHairStrand')}
-            />
-          </div>
-        )}
-        <ResetSlider label="发际线" isAi value={params.hairline} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, hairline: v }, c, 'hairline')} />
-        <ResetSlider label="颅顶" isAi value={params.hairCrown} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, hairCrown: v }, c, 'hairCrown')} />
+        <ResetSlider
+          label="头发光泽"
+          isAi
+          value={params.retouchHairGloss}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) =>
+            onParamsChange({ ...params, retouchHairGloss: v }, c, 'retouchHairGloss')
+          }
+        />
         <ResetSlider
           label="祛白发"
           isAi
@@ -1367,66 +1281,127 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
           max={100}
           step={1}
           defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchHairColorUnify: v }, c, 'retouchHairColorUnify')}
+          onChange={(v, c) =>
+            onParamsChange({ ...params, retouchHairColorUnify: v }, c, 'retouchHairColorUnify')
+          }
+        />
+
+        <SubGroupLabel title="发型轮廓" />
+        <ResetSlider
+          label="发际线"
+          isAi
+          value={params.hairline}
+          min={-100}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) => onParamsChange({ ...params, hairline: v }, c, 'hairline')}
         />
         <ResetSlider
-          label="头发光泽"
+          label="颅顶增高"
           isAi
-          value={params.retouchHairGloss}
+          value={params.hairCrown}
           min={0}
           max={100}
           step={1}
           defaultValue={0}
-          onChange={(v, c) => onParamsChange({ ...params, retouchHairGloss: v }, c, 'retouchHairGloss')}
+          onChange={(v, c) => onParamsChange({ ...params, hairCrown: v }, c, 'hairCrown')}
         />
       </AccordionSection>
 
-      {/* 9. 手部美化 */}
+      {/* 7. 手部美化 (直接绑定真实 AI 手部模型) */}
       <AccordionSection
         title="手部美化"
         open={open.hand}
         onToggle={() => toggle('hand')}
+        rightSlot={
+          <div className="flex items-center gap-1.5">
+            <SectionBadge count={handCount} />
+            <ClearSectionIcon
+              onClick={() =>
+                onParamsChange(
+                  { ...params, retouchHandNeutral: 0, retouchHandVeins: 0 },
+                  true,
+                  'hand',
+                )
+              }
+            />
+          </div>
+        }
       >
-        <ResetSlider label="手部中性灰" value={uiVal('handNeutral')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('handNeutral', v)} />
-        <ResetSlider label="手部祛青筋" value={uiVal('handVeins')} min={0} max={100} step={1} defaultValue={0} onChange={(v) => setUiVal('handVeins', v)} />
+        <ResetSlider
+          label="手部中性灰"
+          isAi
+          value={params.retouchHandNeutral}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) =>
+            onParamsChange({ ...params, retouchHandNeutral: v }, c, 'retouchHandNeutral')
+          }
+        />
+        <ResetSlider
+          label="手部祛青筋"
+          isAi
+          value={params.retouchHandVeins}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) =>
+            onParamsChange({ ...params, retouchHandVeins: v }, c, 'retouchHandVeins')
+          }
+        />
       </AccordionSection>
 
-      {/* 10. 全身美型 */}
+      {/* 8. 全身美型 */}
       <AccordionSection
         title="全身美型"
         open={open.body}
         onToggle={() => toggle('body')}
-        onReset={() =>
-          onParamsChange(
-            {
-              ...params,
-              bodySlim: 0,
-              bodySlimInc: 0,
-              bodyHeight: 0,
-              littleHead: 0,
-              neckLen: 0,
-              slimNeck: 0,
-              swanNeck: 0,
-              rightShoulder: 0,
-              slimArm: 0,
-              slimWaist: 0,
-              hips: 0,
-              thigh: 0,
-              calf: 0,
-              pregnantProtect: 0,
-              longLegs: 0,
-            },
-            true,
-            'body',
-          )
+        rightSlot={
+          <div className="flex items-center gap-1.5">
+            <SectionBadge count={bodyCount} />
+            <ClearSectionIcon
+              onClick={() =>
+                onParamsChange(
+                  {
+                    ...params,
+                    bodySlim: 0,
+                    bodySlimInc: 0,
+                    bodyHeight: 0,
+                    littleHead: 0,
+                    neckLen: 0,
+                    slimNeck: 0,
+                    swanNeck: 0,
+                    rightShoulder: 0,
+                    slimArm: 0,
+                    slimWaist: 0,
+                    hips: 0,
+                    thigh: 0,
+                    calf: 0,
+                    pregnantProtect: 0,
+                    longLegs: 0,
+                  },
+                  true,
+                  'body',
+                )
+              }
+            />
+          </div>
         }
       >
         <TuringSwitch
           label="孕肚保护"
           hint="开启后自动跳过腹部与瘦腰液化，保护孕肚轮廓"
           checked={params.pregnantProtect > 0.5}
-          onChange={(v) => onParamsChange({ ...params, pregnantProtect: v ? 100 : 0 }, true, 'pregnantProtect')}
+          onChange={(v) =>
+            onParamsChange({ ...params, pregnantProtect: v ? 100 : 0 }, true, 'pregnantProtect')
+          }
         />
+
+        <SubGroupLabel title="全身比例" first />
         <ResetSlider
           label="AI 全身瘦身"
           isAi
@@ -1442,18 +1417,27 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
         />
         {subExpand.bodySlim && (
           <div className="pl-3 border-l border-[#2A2A32]">
-            <ResetSlider label="程度增强" isAi value={params.bodySlimInc} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, bodySlimInc: v }, c, 'bodySlimInc')} />
+            <ResetSlider
+              label="程度增强"
+              isAi
+              value={params.bodySlimInc}
+              min={0}
+              max={100}
+              step={1}
+              defaultValue={0}
+              onChange={(v, c) => onParamsChange({ ...params, bodySlimInc: v }, c, 'bodySlimInc')}
+            />
           </div>
         )}
-        <ResetSlider label="身高" value={params.bodyHeight} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, bodyHeight: v }, c, 'bodyHeight')} />
-        <ResetSlider label="小头" isAi value={params.littleHead} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, littleHead: v }, c, 'littleHead')} />
-        <ResetSlider label="脖子长度" isAi value={params.neckLen} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, neckLen: v }, c, 'neckLen')} />
-        <LinkedPairSlider label="瘦脖子" isAi value={params.slimNeck} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, slimNeck: v }, c, 'slimNeck')} />
-        <LinkedPairSlider label="天鹅颈" isAi value={params.swanNeck} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, swanNeck: v }, c, 'swanNeck')} />
-        <LinkedPairSlider label="直角肩" isAi value={params.rightShoulder} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, rightShoulder: v }, c, 'rightShoulder')} />
-        <ResetSlider label="瘦手臂" isAi value={params.slimArm} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, slimArm: v }, c, 'slimArm')} />
-        <ResetSlider label="瘦腰" isAi value={params.slimWaist} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, slimWaist: v }, c, 'slimWaist')} />
-        <ResetSlider label="美臀" isAi value={params.hips} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, hips: v }, c, 'hips')} />
+        <ResetSlider
+          label="增高"
+          value={params.bodyHeight}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          onChange={(v, c) => onParamsChange({ ...params, bodyHeight: v }, c, 'bodyHeight')}
+        />
         <ResetSlider
           label="大长腿"
           value={params.longLegs}
@@ -1468,10 +1452,38 @@ export const PortraitTab: React.FC<PortraitTabProps> = ({
         />
         {subExpand.longLegs && (
           <div className="pl-3 border-l border-[#2A2A32]">
-            <ResetSlider label="大腿" isAi value={params.thigh} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, thigh: v }, c, 'thigh')} />
-            <ResetSlider label="小腿" isAi value={params.calf} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, calf: v }, c, 'calf')} />
+            <ResetSlider
+              label="瘦大腿"
+              isAi
+              value={params.thigh}
+              min={0}
+              max={100}
+              step={1}
+              defaultValue={0}
+              onChange={(v, c) => onParamsChange({ ...params, thigh: v }, c, 'thigh')}
+            />
+            <ResetSlider
+              label="瘦小腿"
+              isAi
+              value={params.calf}
+              min={0}
+              max={100}
+              step={1}
+              defaultValue={0}
+              onChange={(v, c) => onParamsChange({ ...params, calf: v }, c, 'calf')}
+            />
           </div>
         )}
+
+        <SubGroupLabel title="头颈肩与局部塑形" />
+        <ResetSlider label="小头" isAi value={params.littleHead} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, littleHead: v }, c, 'littleHead')} />
+        <ResetSlider label="脖子长度" isAi value={params.neckLen} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, neckLen: v }, c, 'neckLen')} />
+        <LinkedPairSlider label="瘦脖子" isAi value={params.slimNeck} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, slimNeck: v }, c, 'slimNeck')} />
+        <LinkedPairSlider label="天鹅颈" isAi value={params.swanNeck} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, swanNeck: v }, c, 'swanNeck')} />
+        <LinkedPairSlider label="直角肩" isAi value={params.rightShoulder} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, rightShoulder: v }, c, 'rightShoulder')} />
+        <ResetSlider label="瘦手臂" isAi value={params.slimArm} min={-100} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, slimArm: v }, c, 'slimArm')} />
+        <ResetSlider label="瘦腰" isAi value={params.slimWaist} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, slimWaist: v }, c, 'slimWaist')} />
+        <ResetSlider label="美臀" isAi value={params.hips} min={0} max={100} step={1} defaultValue={0} onChange={(v, c) => onParamsChange({ ...params, hips: v }, c, 'hips')} />
       </AccordionSection>
     </div>
   );

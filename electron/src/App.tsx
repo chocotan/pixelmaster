@@ -3,13 +3,17 @@ import type {
   AdjustParams,
   AdjustSubMode,
   AiAnalysisSummary,
+  AiCreativeRuntimeState,
+  AiCreativeSubMode,
   BackendInfo,
   CanvasToolMode,
+  CropSettings,
   CurveBank,
   DcpProfileInfo,
   ExportTaskRecord,
   InspectorTab,
   LoadedPhotoInfo,
+  PasserbyCandidate,
   PhotoMetaState,
   PhotoRecord,
   PointColorSelection,
@@ -19,6 +23,7 @@ import type {
   RenderFrame,
   WorkspaceMode,
 } from './types/editor';
+import { constrainCrop } from './state/cropMath';
 import { defaultCurves } from './schema/controls';
 import {
   clearRecord,
@@ -251,6 +256,33 @@ function retouchModelSig(
   ]);
 }
 
+function toPreviewParams(p: AdjustParams, cropEditing: boolean): AdjustParams {
+  if (!cropEditing) return p;
+  return {
+    ...p,
+    crop: {
+      rect: { x: 0, y: 0, width: 1, height: 1 },
+      aspect: { kind: 'free' },
+      quarterTurns: p.crop.quarterTurns,
+      straighten: 0,
+      flipH: p.crop.flipH,
+      flipV: p.crop.flipV,
+    },
+  };
+}
+
+function createEmptyAiCreativeState(): AiCreativeRuntimeState {
+  return {
+    busy: false,
+    hint: null,
+    overlayDataUrl: null,
+    objectPoints: [],
+    objectIou: null,
+    passerbyCandidates: [],
+    selectedPasserbyIds: [],
+  };
+}
+
 function computePhotoExtent(
   activeMeta: LoadedPhotoInfo | null,
   params: AdjustParams | null,
@@ -466,6 +498,20 @@ export const App: React.FC = () => {
     setCompareModeState(mode);
   }, []);
   const [tab, setTab] = useState<InspectorTab>('adjust');
+  const tabRef = useRef<InspectorTab>('adjust');
+  tabRef.current = tab;
+  const prevNonCropTabRef = useRef<InspectorTab>('adjust');
+  const cropSnapshotRef = useRef<{
+    crop: CropSettings;
+    keystoneV: number;
+    keystoneH: number;
+    distortion: number;
+  } | null>(null);
+  const [aiCreativeState, setAiCreativeState] = useState<AiCreativeRuntimeState>(
+    createEmptyAiCreativeState,
+  );
+  const aiCreativeStateRef = useRef<AiCreativeRuntimeState>(aiCreativeState);
+  aiCreativeStateRef.current = aiCreativeState;
   const [adjustSubMode, setAdjustSubMode] = useState<AdjustSubMode>('full');
   const [customMaskUi, setCustomMaskUiState] = useState<CustomMaskUiState>(
     createDefaultCustomMaskUiState,
@@ -981,14 +1027,15 @@ export const App: React.FC = () => {
         }
       }
 
-      const pJson = JSON.stringify(nextParams);
+      const effectiveParams = toPreviewParams(nextParams, tabRef.current === 'crop');
+      const pJson = JSON.stringify(effectiveParams);
       const cJson = JSON.stringify(nextCurves);
       const lcJson =
         Object.keys(nextLocalCurves).length > 0 ? JSON.stringify(nextLocalCurves) : null;
       const recipeSig = `${epoch}:${pJson}:${cJson}:${lcJson ?? ''}`;
-      const curRetouchSig = retouchModelSig(nextParams, dcpProfilePathRef.current);
+      const curRetouchSig = retouchModelSig(effectiveParams, dcpProfilePathRef.current);
       const colorOnlyDelta =
-        hasAiRetouchParams(nextParams) && lastExactRetouchSigRef.current === curRetouchSig;
+        hasAiRetouchParams(effectiveParams) && lastExactRetouchSigRef.current === curRetouchSig;
       const useInteractive = !settled || colorOnlyDelta;
       const skipRegionBump =
         settled &&
@@ -997,13 +1044,13 @@ export const App: React.FC = () => {
         lastRenderedRegionSigRef.current === recipeSig;
       const recipeSeq = skipRegionBump ? regionRecipeSeq.current : ++regionRecipeSeq.current;
       failedRegionKeyRef.current = null;
-      const nextRegionCoordKey = comparisonFrameKey(epoch, nextParams, 0, null);
+      const nextRegionCoordKey = comparisonFrameKey(epoch, effectiveParams, 0, null);
       if (regionCoordKeyRef.current !== nextRegionCoordKey) {
         regionCoordKeyRef.current = nextRegionCoordKey;
         clearRegionTiles();
       }
       setRegionLoading(false);
-      const nextBeforeRegionKey = comparisonFrameKey(epoch, nextParams, 0, dcpProfilePathRef.current);
+      const nextBeforeRegionKey = comparisonFrameKey(epoch, effectiveParams, 0, dcpProfilePathRef.current);
       if (beforeRegionKeyRef.current !== nextBeforeRegionKey) {
         beforeRegionKeyRef.current = nextBeforeRegionKey;
         setBeforeRegionFrame(null);
@@ -1022,7 +1069,7 @@ export const App: React.FC = () => {
         run: async () => {
           if (nativeReadyEpoch.current !== epoch) return;
           if (needsBefore) {
-            const before = await prepareBeforeFrame(nextParams, epoch, beforeEdge);
+            const before = await prepareBeforeFrame(effectiveParams, epoch, beforeEdge);
             if (epoch !== photoEpoch.current || nativeReadyEpoch.current !== epoch) return;
             if (wantedBeforeKey.current === beforeKey) {
               setAfterFrame(previous => previous ?? before);
@@ -1030,15 +1077,18 @@ export const App: React.FC = () => {
             if (compareModeRef.current === 'before') return;
           }
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
-          const zoomedRegion = computeRegionViewport(
-            computePhotoExtent(activeMetaRef.current, nextParams),
-            afterFrameRef.current,
-            nextParams,
-            viewportSizeRef.current,
-            zoomRef.current,
-            panRef.current,
-            dpr,
-          );
+          const zoomedRegion =
+            tabRef.current === 'crop'
+              ? null
+              : computeRegionViewport(
+                  computePhotoExtent(activeMetaRef.current, effectiveParams),
+                  afterFrameRef.current,
+                  effectiveParams,
+                  viewportSizeRef.current,
+                  zoomRef.current,
+                  panRef.current,
+                  dpr,
+                );
           if (!settled) {
             const canDragTiles =
               Boolean(zoomedRegion) &&
@@ -1515,7 +1565,10 @@ export const App: React.FC = () => {
   const curvesRef = useRef(curves);
   curvesRef.current = curves;
 
-  const photoExtent = computePhotoExtent(activeMeta, params);
+  const photoExtent = computePhotoExtent(
+    activeMeta,
+    params ? toPreviewParams(params, tab === 'crop') : null,
+  );
 
   const tilesCoverCell = (
     tiles: RegionFrame[],
@@ -1576,7 +1629,7 @@ export const App: React.FC = () => {
     if (!activePhoto || nativeReadyEpoch.current !== epoch) {
       return;
     }
-    if (rendering || !activeMeta || !params || !regionViewportInfo) {
+    if (rendering || !activeMeta || !params || !regionViewportInfo || tab === 'crop') {
       return;
     }
     if (!regionViewportInfo.needAfter && !regionViewportInfo.needBefore) {
@@ -1730,7 +1783,18 @@ export const App: React.FC = () => {
 
   const commitState = useCallback(
     (nextParams: AdjustParams, nextCurves: CurveBank, commit: boolean, field?: string) => {
-      const cropChanged = params ? nextParams.crop !== params.crop : false;
+      const prevParams = params;
+      const cropChanged = prevParams ? nextParams.crop !== prevParams.crop : false;
+      const cropOverlayOnlyInCropTab =
+        tabRef.current === 'crop' &&
+        Boolean(prevParams) &&
+        cropChanged &&
+        prevParams!.crop.quarterTurns === nextParams.crop.quarterTurns &&
+        prevParams!.crop.flipH === nextParams.crop.flipH &&
+        prevParams!.crop.flipV === nextParams.crop.flipV &&
+        prevParams!.keystoneV === nextParams.keystoneV &&
+        prevParams!.keystoneH === nextParams.keystoneH &&
+        prevParams!.distortion === nextParams.distortion;
       setParams(nextParams);
       setCurves(nextCurves);
       if (activePhoto) {
@@ -1774,7 +1838,10 @@ export const App: React.FC = () => {
             };
           });
         }
-        if (cropChanged && customMaskUiRef.current.active.some(Boolean)) {
+        if (cropOverlayOnlyInCropTab) {
+          return;
+        }
+        if (cropChanged && tabRef.current !== 'crop' && customMaskUiRef.current.active.some(Boolean)) {
           const epoch = photoEpoch.current;
           const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
             customMaskUiRef.current.document,
@@ -3163,6 +3230,471 @@ export const App: React.FC = () => {
     setTuringUi((prev) => ({ ...prev, ...patch }));
   }, []);
 
+  const runAiRemoveCmd = useCallback(
+    async (cmd: Record<string, unknown>): Promise<Record<string, unknown> | null> => {
+      const curParams = paramsRef.current;
+      if (!curParams) return null;
+      const epoch = photoEpoch.current;
+      try {
+        const raw = await window.pixelmaster.aiRemoveCommand(JSON.stringify(cmd));
+        if (epoch !== photoEpoch.current) return null;
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (cmd.action === 'eraseObject' || cmd.action === 'erasePassersby') {
+          setRepairStatus({
+            active: Boolean(parsed.active),
+            count: Number(parsed.count ?? 0),
+            canUndo: Boolean(parsed.canUndo),
+            canRedo: Boolean(parsed.canRedo),
+          });
+          clearRegionTiles();
+          void scheduleRender(
+            curParams,
+            curvesRef.current,
+            compareModeRef.current,
+            localCurvesRef.current,
+            true,
+          );
+        }
+        return parsed;
+      } catch (err) {
+        if (epoch === photoEpoch.current) setErrorMsg(String(err));
+        return null;
+      }
+    },
+    [clearRegionTiles, scheduleRender],
+  );
+
+  const handleRepairAction = useCallback(
+    (action: 'undo' | 'redo' | 'clear') => {
+      const curParams = paramsRef.current;
+      if (!curParams) return;
+      const epoch = photoEpoch.current;
+      void (async () => {
+        try {
+          const raw = await window.pixelmaster.repairCommand(JSON.stringify({ action }));
+          if (epoch !== photoEpoch.current) return;
+          const st = JSON.parse(raw);
+          setRepairStatus({
+            active: Boolean(st.active),
+            count: Number(st.count ?? 0),
+            canUndo: Boolean(st.canUndo),
+            canRedo: Boolean(st.canRedo),
+          });
+          clearRegionTiles();
+          void persistManualRepair(epoch);
+          void scheduleRender(
+            curParams,
+            curvesRef.current,
+            compareModeRef.current,
+            localCurvesRef.current,
+            true,
+          );
+        } catch (err) {
+          if (epoch === photoEpoch.current) setErrorMsg(String(err));
+        }
+      })();
+    },
+    [clearRegionTiles, persistManualRepair, scheduleRender],
+  );
+
+  const handleAiCreativeClearSelection = useCallback(() => {
+    setAiCreativeState(createEmptyAiCreativeState());
+    void runAiRemoveCmd({ action: 'clearSelection' });
+  }, [runAiRemoveCmd]);
+
+  const handleAiDetectPassersby = useCallback(async () => {
+    setAiCreativeState((prev) => ({
+      ...prev,
+      busy: true,
+      hint: '正在识别前景主角与背景路人 (Depth + SAM 2)...',
+    }));
+    try {
+      const res = await runAiRemoveCmd({ action: 'detectPassersby' });
+      if (!res) {
+        setAiCreativeState((prev) => ({ ...prev, busy: false, hint: null }));
+        return;
+      }
+      const cands = (Array.isArray(res.candidates) ? res.candidates : []) as PasserbyCandidate[];
+      const initSelected = cands.filter((c) => c.isPasserby).map((c) => c.id);
+      const overlayDataUrl = typeof res.overlayDataUrl === 'string' ? res.overlayDataUrl : null;
+      const hint =
+        cands.length === 0
+          ? '未在画面中检测到人物'
+          : initSelected.length === 0
+            ? `检测到 ${cands.length} 位人物（均判定为主角），可点击切换为待消除`
+            : `已自动标记 ${initSelected.length} 位背景路人（红框），保护 ${cands.length - initSelected.length} 位主角（绿框）`;
+      setAiCreativeState({
+        busy: false,
+        hint,
+        overlayDataUrl,
+        objectPoints: [],
+        objectIou: null,
+        passerbyCandidates: cands,
+        selectedPasserbyIds: initSelected,
+      });
+    } finally {
+      setAiCreativeState((prev) => ({ ...prev, busy: false }));
+    }
+  }, [runAiRemoveCmd]);
+
+  const handleAiCreativeSelectMode = useCallback(
+    (mode: AiCreativeSubMode) => {
+      updateTuringUi({ aiCreativeMode: mode });
+      setAiCreativeState(createEmptyAiCreativeState());
+      void runAiRemoveCmd({ action: 'clearSelection' });
+      if (mode === 'passerby') {
+        void handleAiDetectPassersby();
+      }
+    },
+    [updateTuringUi, runAiRemoveCmd, handleAiDetectPassersby],
+  );
+
+  const handleAiObjectPoint = useCallback(
+    async (nx: number, ny: number, positive: boolean) => {
+      const nextPts = [...aiCreativeStateRef.current.objectPoints, { x: nx, y: ny, positive }];
+      setAiCreativeState((prev) => ({
+        ...prev,
+        busy: true,
+        objectPoints: nextPts,
+        hint: positive ? '正在吸附杂物边缘...' : '正在排除点击区域...',
+      }));
+      try {
+        const res = await runAiRemoveCmd({ action: 'segmentObject', points: nextPts });
+        if (res && typeof res.overlayDataUrl === 'string') {
+          setAiCreativeState((prev) => ({
+            ...prev,
+            busy: false,
+            overlayDataUrl: res.overlayDataUrl as string,
+            objectIou: typeof res.iou === 'number' ? res.iou : prev.objectIou,
+            hint: positive
+              ? '已吸附目标边缘；可继续左键加选、右键排除，或点击「一键消除」'
+              : '已排除误选区域；点击「一键消除」执行无痕擦除',
+          }));
+        }
+      } finally {
+        setAiCreativeState((prev) => ({ ...prev, busy: false }));
+      }
+    },
+    [runAiRemoveCmd],
+  );
+
+  const handleAiObjectBox = useCallback(
+    async (box: [number, number, number, number]) => {
+      setAiCreativeState((prev) => ({
+        ...prev,
+        busy: true,
+        objectPoints: [],
+        hint: '正在框选识别目标物体...',
+      }));
+      try {
+        const res = await runAiRemoveCmd({ action: 'segmentObject', points: [], box });
+        if (res && typeof res.overlayDataUrl === 'string') {
+          setAiCreativeState((prev) => ({
+            ...prev,
+            busy: false,
+            overlayDataUrl: res.overlayDataUrl as string,
+            objectIou: typeof res.iou === 'number' ? res.iou : prev.objectIou,
+            hint: '已框选吸附目标边缘；可左/右键微调选区，或点击「一键消除」',
+          }));
+        }
+      } finally {
+        setAiCreativeState((prev) => ({ ...prev, busy: false }));
+      }
+    },
+    [runAiRemoveCmd],
+  );
+
+  const handleAiEraseObject = useCallback(async () => {
+    setAiCreativeState((prev) => ({
+      ...prev,
+      busy: true,
+      hint: '正在使用自适应 AI 引擎重建背景...',
+    }));
+    try {
+      const res = await runAiRemoveCmd({
+        action: 'eraseObject',
+        dilatePx: turingUi.aiObjectDilatePx,
+      });
+      if (res) {
+        setAiCreativeState({
+          ...createEmptyAiCreativeState(),
+          hint: '已无痕消除杂物（可在下方撤销或继续点选）',
+        });
+      }
+    } finally {
+      setAiCreativeState((prev) => ({ ...prev, busy: false }));
+    }
+  }, [runAiRemoveCmd, turingUi.aiObjectDilatePx]);
+
+  const handleAiTogglePasserby = useCallback(
+    async (id: number) => {
+      const cur = aiCreativeStateRef.current.selectedPasserbyIds;
+      const next = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
+      setAiCreativeState((prev) => ({ ...prev, selectedPasserbyIds: next }));
+      const res = await runAiRemoveCmd({ action: 'previewPasserbySelection', candidateIds: next });
+      if (res && typeof res.overlayDataUrl === 'string') {
+        setAiCreativeState((prev) => ({
+          ...prev,
+          overlayDataUrl: res.overlayDataUrl as string,
+        }));
+      }
+    },
+    [runAiRemoveCmd],
+  );
+
+  const handleAiSelectAllPassersby = useCallback(
+    async (selectAll: boolean) => {
+      const next = selectAll ? aiCreativeStateRef.current.passerbyCandidates.map((c) => c.id) : [];
+      setAiCreativeState((prev) => ({ ...prev, selectedPasserbyIds: next }));
+      const res = await runAiRemoveCmd({ action: 'previewPasserbySelection', candidateIds: next });
+      if (res && typeof res.overlayDataUrl === 'string') {
+        setAiCreativeState((prev) => ({
+          ...prev,
+          overlayDataUrl: res.overlayDataUrl as string,
+        }));
+      }
+    },
+    [runAiRemoveCmd],
+  );
+
+  const handleAiErasePassersby = useCallback(async () => {
+    const ids = aiCreativeStateRef.current.selectedPasserbyIds;
+    if (ids.length === 0) return;
+    setAiCreativeState((prev) => ({
+      ...prev,
+      busy: true,
+      hint: `正在消除 ${ids.length} 位路人并严格保护前景主角...`,
+    }));
+    try {
+      const res = await runAiRemoveCmd({
+        action: 'erasePassersby',
+        candidateIds: ids,
+        dilatePx: turingUi.aiPasserbyDilatePx,
+      });
+      if (res) {
+        setAiCreativeState({
+          ...createEmptyAiCreativeState(),
+          hint: `已一键消除 ${ids.length} 位路人（支持随时撤销）`,
+        });
+      }
+    } finally {
+      setAiCreativeState((prev) => ({ ...prev, busy: false }));
+    }
+  }, [runAiRemoveCmd, turingUi.aiPasserbyDilatePx]);
+
+  // Clear AI Creative overlay whenever switching photos
+  useEffect(() => {
+    setAiCreativeState(createEmptyAiCreativeState());
+  }, [activePhoto?.path]);
+
+  const handleTabChange = useCallback(
+    (nextTab: InspectorTab) => {
+      const prevTab = tabRef.current;
+      if (prevTab === nextTab) return;
+
+      // Entering Composition (crop) mode: snapshot geometry and render full uncropped canvas
+      if (nextTab === 'crop') {
+        prevNonCropTabRef.current = prevTab;
+        const curParams = paramsRef.current;
+        if (curParams) {
+          cropSnapshotRef.current = {
+            crop: { ...curParams.crop, rect: { ...curParams.crop.rect }, aspect: { ...curParams.crop.aspect } },
+            keystoneV: curParams.keystoneV,
+            keystoneH: curParams.keystoneH,
+            distortion: curParams.distortion,
+          };
+        }
+        setCanvasTool('none');
+        updateTuringUi({ cropStraightenTool: false });
+      }
+
+      // Entering AI Creative mode: dismiss manual canvas tools so SAM2 / passerby clicks work directly
+      if (nextTab === 'aiCreative') {
+        setCanvasTool('none');
+      }
+
+      // Leaving AI Creative mode: clear active overlay selection
+      if (prevTab === 'aiCreative') {
+        setAiCreativeState(createEmptyAiCreativeState());
+        void runAiRemoveCmd({ action: 'clearSelection' });
+      }
+
+      tabRef.current = nextTab;
+      setTab(nextTab);
+
+      const curParams = paramsRef.current;
+      if (!curParams) return;
+
+      // Leaving Composition mode: constrain & apply final crop + refresh custom masks
+      if (prevTab === 'crop' && nextTab !== 'crop') {
+        updateTuringUi({ cropStraightenTool: false });
+        const meta = activeMetaRef.current;
+        const safeCrop = meta
+          ? constrainCrop(curParams.crop, meta.width, meta.height)
+          : curParams.crop;
+        const finalParams = { ...curParams, crop: safeCrop };
+        setParams(finalParams);
+        clearRegionTiles();
+        if (customMaskUiRef.current.active.some(Boolean)) {
+          const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
+            customMaskUiRef.current.document,
+            finalParams.crop,
+          );
+          void window.pixelmaster.applyCustomMasks(docJson, cropJson).finally(() => {
+            void scheduleRender(
+              finalParams,
+              curvesRef.current,
+              compareModeRef.current,
+              localCurvesRef.current,
+              true,
+            );
+          });
+        } else {
+          void scheduleRender(
+            finalParams,
+            curvesRef.current,
+            compareModeRef.current,
+            localCurvesRef.current,
+            true,
+          );
+        }
+      } else if (nextTab === 'crop') {
+        clearRegionTiles();
+        void scheduleRender(
+          curParams,
+          curvesRef.current,
+          compareModeRef.current,
+          localCurvesRef.current,
+          true,
+        );
+      }
+    },
+    [clearRegionTiles, runAiRemoveCmd, scheduleRender, updateTuringUi],
+  );
+
+  const handleResetComposition = useCallback(() => {
+    const curParams = paramsRef.current;
+    if (!curParams) return;
+    commitState(
+      {
+        ...curParams,
+        crop: {
+          rect: { x: 0, y: 0, width: 1, height: 1 },
+          aspect: { kind: 'free' },
+          quarterTurns: 0,
+          straighten: 0,
+          flipH: false,
+          flipV: false,
+        },
+        keystoneV: 0,
+        keystoneH: 0,
+        distortion: 0,
+      },
+      curvesRef.current,
+      true,
+      'resetComposition',
+    );
+  }, [commitState]);
+
+  const handleCancelComposition = useCallback(() => {
+    const curParams = paramsRef.current;
+    const snap = cropSnapshotRef.current;
+    const targetTab = prevNonCropTabRef.current === 'crop' ? 'adjust' : prevNonCropTabRef.current;
+    updateTuringUi({ cropStraightenTool: false });
+    tabRef.current = targetTab;
+    setTab(targetTab);
+    if (curParams && snap) {
+      const restored: AdjustParams = {
+        ...curParams,
+        crop: snap.crop,
+        keystoneV: snap.keystoneV,
+        keystoneH: snap.keystoneH,
+        distortion: snap.distortion,
+      };
+      setParams(restored);
+      clearRegionTiles();
+      void scheduleRender(
+        restored,
+        curvesRef.current,
+        compareModeRef.current,
+        localCurvesRef.current,
+        true,
+      );
+    }
+  }, [clearRegionTiles, scheduleRender, updateTuringUi]);
+
+  const handleConfirmComposition = useCallback(() => {
+    const targetTab = prevNonCropTabRef.current === 'crop' ? 'adjust' : prevNonCropTabRef.current;
+    handleTabChange(targetTab);
+  }, [handleTabChange]);
+
+  const handleAutoPerspective = useCallback(
+    async (mode: 'auto' | 'vertical' | 'horizontal') => {
+      const curParams = paramsRef.current;
+      const meta = activeMetaRef.current;
+      if (!curParams) return;
+      const epoch = photoEpoch.current;
+      try {
+        const res = await window.pixelmaster.autoPerspective(JSON.stringify(curParams), mode);
+        if (epoch !== photoEpoch.current) return;
+        const nextCrop = meta
+          ? constrainCrop(
+              { ...curParams.crop, straighten: res.straighten },
+              meta.width,
+              meta.height,
+            )
+          : { ...curParams.crop, straighten: res.straighten };
+        commitState(
+          {
+            ...curParams,
+            crop: nextCrop,
+            keystoneV: res.keystoneV,
+            keystoneH: res.keystoneH,
+          },
+          curvesRef.current,
+          true,
+          'autoPerspective',
+        );
+        showToast(
+          `透视校正完成：水平 ${res.straighten.toFixed(1)}° · 竖向 ${res.keystoneV.toFixed(0)} · 横向 ${res.keystoneH.toFixed(0)}`,
+        );
+      } catch (err) {
+        if (epoch === photoEpoch.current) setErrorMsg(String(err));
+      }
+    },
+    [commitState, showToast],
+  );
+
+  // Composition keyboard shortcuts: C toggles 构图调整, Enter confirms, Escape cancels
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      ) {
+        return;
+      }
+      if (view !== 'workspace' || workspaceMode !== 'retouch' || !activePhoto) return;
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && (e.key === 'c' || e.key === 'C')) {
+        e.preventDefault();
+        if (tabRef.current === 'crop') {
+          handleConfirmComposition();
+        } else {
+          handleTabChange('crop');
+        }
+      } else if (tabRef.current === 'crop' && e.key === 'Enter') {
+        e.preventDefault();
+        handleConfirmComposition();
+      } else if (tabRef.current === 'crop' && e.key === 'Escape') {
+        e.preventDefault();
+        handleCancelComposition();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [view, workspaceMode, activePhoto, handleTabChange, handleConfirmComposition, handleCancelComposition]);
+
   if (view === 'home') {
     return (
       <ProjectHome
@@ -3523,65 +4055,12 @@ export const App: React.FC = () => {
                 }
               })();
             }}
-            onRepairAction={(action) => {
-              if (!params) return;
-              const epoch = photoEpoch.current;
-              void (async () => {
-                try {
-                  const raw = await window.pixelmaster.repairCommand(
-                    JSON.stringify({ action }),
-                  );
-                  if (epoch !== photoEpoch.current) return;
-                  const st = JSON.parse(raw);
-                  setRepairStatus({
-                    active: Boolean(st.active),
-                    count: Number(st.count ?? 0),
-                    canUndo: Boolean(st.canUndo),
-                    canRedo: Boolean(st.canRedo),
-                  });
-                  clearRegionTiles();
-                  void persistManualRepair(epoch);
-                  void scheduleRender(
-                    params,
-                    curves,
-                    compareModeRef.current,
-                    localCurvesRef.current,
-                    true,
-                  );
-                } catch (err) {
-                  if (epoch === photoEpoch.current) setErrorMsg(String(err));
-                }
-              })();
-            }}
-            onAiRemoveCommand={async (cmd) => {
-              if (!params) return null;
-              const epoch = photoEpoch.current;
-              try {
-                const raw = await window.pixelmaster.aiRemoveCommand(JSON.stringify(cmd));
-                if (epoch !== photoEpoch.current) return null;
-                const parsed = JSON.parse(raw) as Record<string, unknown>;
-                if (cmd.action === 'eraseObject' || cmd.action === 'erasePassersby') {
-                  setRepairStatus({
-                    active: Boolean(parsed.active),
-                    count: Number(parsed.count ?? 0),
-                    canUndo: Boolean(parsed.canUndo),
-                    canRedo: Boolean(parsed.canRedo),
-                  });
-                  clearRegionTiles();
-                  void scheduleRender(
-                    params,
-                    curves,
-                    compareModeRef.current,
-                    localCurvesRef.current,
-                    true,
-                  );
-                }
-                return parsed;
-              } catch (err) {
-                if (epoch === photoEpoch.current) setErrorMsg(String(err));
-                return null;
-              }
-            }}
+            onRepairAction={handleRepairAction}
+            onOpenAiCreativeTab={() => handleTabChange('aiCreative')}
+            aiCreativeState={aiCreativeState}
+            onAiObjectPoint={(nx, ny, pos) => void handleAiObjectPoint(nx, ny, pos)}
+            onAiObjectBox={(box) => void handleAiObjectBox(box)}
+            onAiPasserbyToggle={(id) => void handleAiTogglePasserby(id)}
             onCycleCompare={switchCompare}
             onZoomChange={setZoom}
             onZoomFit={() => {
@@ -3590,9 +4069,12 @@ export const App: React.FC = () => {
             }}
             onPanChange={setPan}
             onViewportSize={setViewportSize}
-            onCropRectChange={(rect, commit) => {
+            sourceDimensions={
+              activeMeta ? { width: activeMeta.width, height: activeMeta.height } : null
+            }
+            onCropChange={(nextCrop, commit) => {
               if (!params) return;
-              commitState({ ...params, crop: { ...params.crop, rect } }, curves, commit, 'crop');
+              commitState({ ...params, crop: nextCrop }, curves, commit, 'crop');
             }}
             onRemoveClick={async (nx, ny) => {
               if (!params) return;
@@ -3659,7 +4141,7 @@ export const App: React.FC = () => {
               onToggleMaskOverlay={handleToggleMaskOverlay}
               onUpdateTuringUi={updateTuringUi}
               onTogglePointPicking={() => setPointPicking((v) => !v)}
-              onTabChange={setTab}
+              onTabChange={handleTabChange}
               onParamsChange={(next, commit, field) => commitState(next, curves, commit, field)}
               onCurvesChange={(nextCurves, commit) => commitState(params, nextCurves, commit, 'curves')}
               onSelectBuiltinProfile={(id) => void handleSelectBuiltinProfile(id)}
@@ -3672,10 +4154,18 @@ export const App: React.FC = () => {
               onAutoStraighten={async () => {
                 const epoch = photoEpoch.current;
                 try {
-                  const angle = await window.pixelmaster.autoStraighten(JSON.stringify(params));
+                  const neutral = toPreviewParams(params, true);
+                  const angle = await window.pixelmaster.autoStraighten(JSON.stringify(neutral));
                   if (epoch !== photoEpoch.current) return;
+                  const nextCrop = activeMeta
+                    ? constrainCrop(
+                        { ...params.crop, straighten: Math.round(angle * 10) / 10 },
+                        activeMeta.width,
+                        activeMeta.height,
+                      )
+                    : { ...params.crop, straighten: Math.round(angle * 10) / 10 };
                   commitState(
-                    { ...params, crop: { ...params.crop, straighten: angle } },
+                    { ...params, crop: nextCrop },
                     curves,
                     true,
                     'autoStraighten',
@@ -3684,6 +4174,20 @@ export const App: React.FC = () => {
                   if (epoch === photoEpoch.current) setErrorMsg(String(err));
                 }
               }}
+              onAutoPerspective={(mode) => void handleAutoPerspective(mode)}
+              onResetComposition={handleResetComposition}
+              onCancelComposition={handleCancelComposition}
+              onConfirmComposition={handleConfirmComposition}
+              aiCreativeState={aiCreativeState}
+              repairStatus={repairStatus}
+              onAiCreativeSelectMode={handleAiCreativeSelectMode}
+              onAiCreativeEraseObject={() => void handleAiEraseObject()}
+              onAiCreativeClearSelection={handleAiCreativeClearSelection}
+              onAiCreativeDetectPassersby={() => void handleAiDetectPassersby()}
+              onAiCreativeTogglePasserby={(id) => void handleAiTogglePasserby(id)}
+              onAiCreativeSelectAllPassersby={(sel) => void handleAiSelectAllPassersby(sel)}
+              onAiCreativeErasePassersby={() => void handleAiErasePassersby()}
+              onRepairAction={handleRepairAction}
               onJumpHistory={handleJumpHistory}
               onSavePreset={(name) => void handleSavePreset(name)}
               onSyncSelected={handleSyncSelected}

@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AiCreativeRuntimeState,
   CanvasToolMode,
   CropSettings,
   InspectorTab,
@@ -26,6 +27,13 @@ import type {
 } from '../types/editor';
 import type { TuringUiState } from '../state/turingUiState';
 import type { CustomMaskGeometry, CustomMaskUiState } from '../state/customMasks';
+import {
+  constrainCrop,
+  displayStraightenDeg,
+  dragCropInDisplaySpace,
+  sourceRectToDisplayRect,
+  type CropDragHandle,
+} from '../state/cropMath';
 import { ResetSlider, TuringSwitch } from './ResetSlider';
 
 export interface LiveGpuColorDelta {
@@ -95,7 +103,13 @@ interface CanvasViewportProps {
   onZoomFit: () => void;
   onPanChange: (nextPan: { x: number; y: number }) => void;
   onViewportSize?: (size: { width: number; height: number }) => void;
-  onCropRectChange: (rect: CropSettings['rect'], commit: boolean) => void;
+  sourceDimensions?: { width: number; height: number } | null;
+  onCropChange: (nextCrop: CropSettings, commit: boolean) => void;
+  onOpenAiCreativeTab?: () => void;
+  aiCreativeState?: AiCreativeRuntimeState;
+  onAiObjectPoint?: (nx: number, ny: number, positive: boolean) => void;
+  onAiObjectBox?: (box: [number, number, number, number]) => void;
+  onAiPasserbyToggle?: (id: number) => void;
   onRemoveClick: (nx: number, ny: number) => void;
   liquifyStatus?: { active: boolean; hasFreeze: boolean; canUndo: boolean; canRedo: boolean };
   repairStatus?: { active: boolean; count: number; canUndo: boolean; canRedo: boolean };
@@ -126,7 +140,6 @@ interface CanvasViewportProps {
     sourceOffset?: [number, number];
   }) => void;
   onRepairAction?: (action: 'undo' | 'redo' | 'clear') => void;
-  onAiRemoveCommand?: (cmd: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
   onPointColorPick: (nx: number, ny: number) => void;
   onCommitMaskGeometry: (geometry: CustomMaskGeometry) => void;
   onMaskColorPick: (nx: number, ny: number) => void;
@@ -897,7 +910,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onZoomFit,
   onPanChange,
   onViewportSize,
-  onCropRectChange,
+  sourceDimensions = null,
+  onCropChange,
+  onOpenAiCreativeTab,
+  aiCreativeState,
+  onAiObjectPoint,
+  onAiObjectBox,
+  onAiPasserbyToggle,
   onRemoveClick,
   liquifyStatus,
   repairStatus,
@@ -906,7 +925,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onLiquifyAction,
   onRepairStroke,
   onRepairAction,
-  onAiRemoveCommand,
   onPointColorPick,
   onCommitMaskGeometry,
   onMaskColorPick,
@@ -933,10 +951,20 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     null,
   );
   const [cropDrag, setCropDrag] = useState<{
-    mode: 'move' | 'nw' | 'ne' | 'sw' | 'se';
+    mode: CropDragHandle;
     startX: number;
     startY: number;
-    origRect: CropSettings['rect'];
+    origCrop: CropSettings;
+  } | null>(null);
+  const [cropRotateDrag, setCropRotateDrag] = useState<{
+    centerX: number;
+    centerY: number;
+    startAngleDeg: number;
+    origCrop: CropSettings;
+  } | null>(null);
+  const [straightenLine, setStraightenLine] = useState<{
+    start: [number, number];
+    end: [number, number];
   } | null>(null);
 
   const [presetOpen, setPresetOpen] = useState(false);
@@ -951,95 +979,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     points: Array<[number, number]>;
     offset?: [number, number];
   } | null>(null);
-  const [aiRemoveBusy, setAiRemoveBusy] = useState(false);
-  const [aiRemoveHint, setAiRemoveHint] = useState<string | null>(null);
-  const [aiOverlayUrl, setAiOverlayUrl] = useState<string | null>(null);
-  const [aiObjPoints, setAiObjPoints] = useState<Array<{ x: number; y: number; positive: boolean }>>([]);
   const [aiBoxDrag, setAiBoxDrag] = useState<{ start: [number, number]; end: [number, number] } | null>(null);
-  const [passerbyCandidates, setPasserbyCandidates] = useState<
-    Array<{
-      id: number;
-      bboxNorm: [number, number, number, number];
-      subjectScore: number;
-      isPasserby: boolean;
-      depthScore: number;
-      areaRatio: number;
-      hasFace: boolean;
-    }>
-  >([]);
-  const [selectedPasserbyIds, setSelectedPasserbyIds] = useState<number[]>([]);
-
-  const clearAiRemoveSelection = useCallback(() => {
-    setAiOverlayUrl(null);
-    setAiObjPoints([]);
-    setAiBoxDrag(null);
-    setPasserbyCandidates([]);
-    setSelectedPasserbyIds([]);
-    setAiRemoveHint(null);
-    void onAiRemoveCommand?.({ action: 'clearSelection' });
-  }, [onAiRemoveCommand]);
-
-  const runPasserbyDetect = useCallback(async () => {
-    if (!onAiRemoveCommand) return;
-    setAiRemoveBusy(true);
-    setAiRemoveHint('正在识别前景主角与背景路人...');
-    try {
-      const res = await onAiRemoveCommand({ action: 'detectPassersby' });
-      if (!res) {
-        setAiRemoveHint(null);
-        return;
-      }
-      const cands = (Array.isArray(res.candidates) ? res.candidates : []) as Array<{
-        id: number;
-        bboxNorm: [number, number, number, number];
-        subjectScore: number;
-        isPasserby: boolean;
-        depthScore: number;
-        areaRatio: number;
-        hasFace: boolean;
-      }>;
-      setPasserbyCandidates(cands);
-      const initSelected = cands.filter((c) => c.isPasserby).map((c) => c.id);
-      setSelectedPasserbyIds(initSelected);
-      setAiOverlayUrl(typeof res.overlayDataUrl === 'string' ? res.overlayDataUrl : null);
-      if (cands.length === 0) {
-        setAiRemoveHint('未在画面中检测到人物');
-      } else if (initSelected.length === 0) {
-        setAiRemoveHint(`检测到 ${cands.length} 位主人物，可点击人物切换为待消除`);
-      } else {
-        setAiRemoveHint(`已自动标记 ${initSelected.length} 位路人（红色），保护 ${cands.length - initSelected.length} 位主角（绿色）`);
-      }
-    } finally {
-      setAiRemoveBusy(false);
-    }
-  }, [onAiRemoveCommand]);
-
-  const togglePasserbyId = useCallback(
-    async (id: number) => {
-      if (!onAiRemoveCommand) return;
-      const next = selectedPasserbyIds.includes(id)
-        ? selectedPasserbyIds.filter((x) => x !== id)
-        : [...selectedPasserbyIds, id];
-      setSelectedPasserbyIds(next);
-      const res = await onAiRemoveCommand({ action: 'previewPasserbySelection', candidateIds: next });
-      if (res && typeof res.overlayDataUrl === 'string') {
-        setAiOverlayUrl(res.overlayDataUrl);
-      }
-    },
-    [onAiRemoveCommand, selectedPasserbyIds],
-  );
-
-  // Clear AI selection overlay when leaving remove tool
-  useEffect(() => {
-    if (canvasTool !== 'remove') {
-      setAiOverlayUrl(null);
-      setAiObjPoints([]);
-      setAiBoxDrag(null);
-      setPasserbyCandidates([]);
-      setSelectedPasserbyIds([]);
-      setAiRemoveHint(null);
-    }
-  }, [canvasTool]);
   const liquifyDragRef = useRef<{
     lastX: number;
     lastY: number;
@@ -1462,16 +1402,31 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     onZoomChange(nextZoom);
   };
 
-  const handleCropPointerDown = (
-    e: React.MouseEvent,
-    mode: 'move' | 'nw' | 'ne' | 'sw' | 'se',
-  ) => {
+  const srcW = sourceDimensions?.width ?? primaryFrame?.width ?? 1000;
+  const srcH = sourceDimensions?.height ?? primaryFrame?.height ?? 1000;
+
+  const handleCropPointerDown = (e: React.MouseEvent, mode: CropDragHandle) => {
     e.stopPropagation();
     setCropDrag({
       mode,
       startX: e.clientX,
       startY: e.clientY,
-      origRect: { ...crop.rect },
+      origCrop: { ...crop, rect: { ...crop.rect } },
+    });
+  };
+
+  const handleCropRotateDown = (e: React.MouseEvent) => {
+    if (!imageBoxRef.current) return;
+    e.stopPropagation();
+    const box = imageBoxRef.current.getBoundingClientRect();
+    const cx = box.left + box.width * 0.5;
+    const cy = box.top + box.height * 0.5;
+    const startAngleDeg = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI;
+    setCropRotateDrag({
+      centerX: cx,
+      centerY: cy,
+      startAngleDeg,
+      origCrop: { ...crop, rect: { ...crop.rect } },
     });
   };
 
@@ -1480,34 +1435,30 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const box = imageBoxRef.current.getBoundingClientRect();
     const dx = (clientX - cropDrag.startX) / Math.max(box.width, 1);
     const dy = (clientY - cropDrag.startY) / Math.max(box.height, 1);
-    const o = cropDrag.origRect;
-    let { x, y, width, height } = o;
+    const nextCrop = dragCropInDisplaySpace(cropDrag.origCrop, cropDrag.mode, dx, dy, srcW, srcH);
+    onCropChange(nextCrop, commit);
+  };
 
-    if (cropDrag.mode === 'move') {
-      x = Math.min(1 - width, Math.max(0, o.x + dx));
-      y = Math.min(1 - height, Math.max(0, o.y + dy));
-    } else if (cropDrag.mode === 'nw') {
-      const nx = Math.min(o.x + o.width - 0.08, Math.max(0, o.x + dx));
-      const ny = Math.min(o.y + o.height - 0.08, Math.max(0, o.y + dy));
-      width = o.x + o.width - nx;
-      height = o.y + o.height - ny;
-      x = nx;
-      y = ny;
-    } else if (cropDrag.mode === 'ne') {
-      const ny = Math.min(o.y + o.height - 0.08, Math.max(0, o.y + dy));
-      width = Math.min(1 - o.x, Math.max(0.08, o.width + dx));
-      height = o.y + o.height - ny;
-      y = ny;
-    } else if (cropDrag.mode === 'sw') {
-      const nx = Math.min(o.x + o.width - 0.08, Math.max(0, o.x + dx));
-      width = o.x + o.width - nx;
-      height = Math.min(1 - o.y, Math.max(0.08, o.height + dy));
-      x = nx;
-    } else if (cropDrag.mode === 'se') {
-      width = Math.min(1 - o.x, Math.max(0.08, o.width + dx));
-      height = Math.min(1 - o.y, Math.max(0.08, o.height + dy));
-    }
-    onCropRectChange({ x, y, width, height }, commit);
+  const updateCropRotate = (clientX: number, clientY: number, commit: boolean) => {
+    if (!cropRotateDrag) return;
+    const curAngleDeg =
+      (Math.atan2(clientY - cropRotateDrag.centerY, clientX - cropRotateDrag.centerX) * 180) /
+      Math.PI;
+    let delta = curAngleDeg - cropRotateDrag.startAngleDeg;
+    if (delta > 180) delta -= 360;
+    if (delta < -180) delta += 360;
+    const flipped = (cropRotateDrag.origCrop.flipH ? 1 : 0) ^ (cropRotateDrag.origCrop.flipV ? 1 : 0);
+    const signedDelta = flipped ? -delta : delta;
+    const nextStraighten = Math.max(
+      -45,
+      Math.min(45, Math.round((cropRotateDrag.origCrop.straighten + signedDelta) * 10) / 10),
+    );
+    const nextCrop = constrainCrop(
+      { ...cropRotateDrag.origCrop, straighten: nextStraighten },
+      srcW,
+      srcH,
+    );
+    onCropChange(nextCrop, commit);
   };
 
   return (
@@ -1515,11 +1466,49 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ref={containerRef}
       onWheel={handleWheel}
       onContextMenu={(e) => {
-        if (canvasTool === 'remove' && turingUi.repairMode === 'aiObject') {
+        if (activeTab === 'aiCreative' && turingUi.aiCreativeMode === 'object') {
           e.preventDefault();
         }
       }}
       onMouseDown={(e) => {
+        if (activeTab === 'crop' && turingUi.cropStraightenTool && imageBoxRef.current && e.button === 0) {
+          const box = imageBoxRef.current.getBoundingClientRect();
+          if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
+            const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
+            const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
+            setStraightenLine({ start: [nx, ny], end: [nx, ny] });
+            return;
+          }
+        }
+        if (activeTab === 'aiCreative' && canvasTool === 'none' && imageBoxRef.current) {
+          const box = imageBoxRef.current.getBoundingClientRect();
+          if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
+            const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
+            const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
+            if (turingUi.aiCreativeMode === 'object') {
+              if (aiCreativeState?.busy) return;
+              if (e.button === 0) {
+                setAiBoxDrag({ start: [nx, ny], end: [nx, ny] });
+                return;
+              }
+              if (e.button === 2) {
+                e.preventDefault();
+                onAiObjectPoint?.(nx, ny, false);
+                return;
+              }
+            }
+            if (turingUi.aiCreativeMode === 'passerby' && e.button === 0) {
+              if (aiCreativeState?.busy) return;
+              const hit = aiCreativeState?.passerbyCandidates.find(
+                (c) => nx >= c.bboxNorm[0] && nx <= c.bboxNorm[2] && ny >= c.bboxNorm[1] && ny <= c.bboxNorm[3],
+              );
+              if (hit) {
+                onAiPasserbyToggle?.(hit.id);
+              }
+              return;
+            }
+          }
+        }
         if (maskDrawArmed && imageBoxRef.current && e.button === 0) {
           const box = imageBoxRef.current.getBoundingClientRect();
           if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
@@ -1584,38 +1573,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
             const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
             const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
-            if (turingUi.repairMode === 'aiObject') {
-              if (aiRemoveBusy) return;
-              if (e.button === 0) {
-                setAiBoxDrag({ start: [nx, ny], end: [nx, ny] });
-                return;
-              }
-              if (e.button === 2) {
-                e.preventDefault();
-                const nextPts = [...aiObjPoints, { x: nx, y: ny, positive: false }];
-                setAiObjPoints(nextPts);
-                setAiRemoveBusy(true);
-                void onAiRemoveCommand?.({ action: 'segmentObject', points: nextPts })
-                  .then((res) => {
-                    if (res && typeof res.overlayDataUrl === 'string') {
-                      setAiOverlayUrl(res.overlayDataUrl);
-                      setAiRemoveHint('已排除点击区域；可继续点选或点击「确认消除」');
-                    }
-                  })
-                  .finally(() => setAiRemoveBusy(false));
-                return;
-              }
-            }
-            if (turingUi.repairMode === 'aiPasserby' && e.button === 0) {
-              if (aiRemoveBusy) return;
-              const hit = passerbyCandidates.find(
-                (c) => nx >= c.bboxNorm[0] && nx <= c.bboxNorm[2] && ny >= c.bboxNorm[1] && ny <= c.bboxNorm[3],
-              );
-              if (hit) {
-                void togglePasserbyId(hit.id);
-              }
-              return;
-            }
             if (e.button !== 0) return;
             if (e.altKey && (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch')) {
               setRepairSource([nx, ny]);
@@ -1656,6 +1613,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         setPanDrag({ startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y });
       }}
       onMouseMove={(e) => {
+        if (straightenLine && imageBoxRef.current) {
+          const box = imageBoxRef.current.getBoundingClientRect();
+          const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
+          const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
+          setStraightenLine({ ...straightenLine, end: [nx, ny] });
+          return;
+        }
         if (aiBoxDrag && imageBoxRef.current) {
           const box = imageBoxRef.current.getBoundingClientRect();
           const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
@@ -1749,6 +1713,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         if (draggingSplit && imageBoxRef.current) {
           const box = imageBoxRef.current.getBoundingClientRect();
           setSplitPos(Math.min(0.98, Math.max(0.02, (e.clientX - box.left) / box.width)));
+        } else if (cropRotateDrag) {
+          updateCropRotate(e.clientX, e.clientY, false);
         } else if (cropDrag) {
           updateCropDrag(e.clientX, e.clientY, false);
         } else if (panDrag) {
@@ -1767,42 +1733,42 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           // Trigger final settled high-quality Catmull-Rom pass + freeze overlay refresh
           onLiquifyDabs?.([], false);
         }
+        if (straightenLine && imageBoxRef.current) {
+          const line = straightenLine;
+          setStraightenLine(null);
+          const box = imageBoxRef.current.getBoundingClientRect();
+          const dxPx = (line.end[0] - line.start[0]) * box.width;
+          const dyPx = (line.end[1] - line.start[1]) * box.height;
+          if (Math.hypot(dxPx, dyPx) > 12) {
+            let deg = (Math.atan2(dyPx, dxPx) * 180) / Math.PI;
+            // Snap to nearest horizontal (0 / ±180) or vertical (±90) axis
+            while (deg > 45) deg -= 90;
+            while (deg < -45) deg += 90;
+            const flipped = (crop.flipH ? 1 : 0) ^ (crop.flipV ? 1 : 0);
+            const delta = flipped ? deg : -deg;
+            const nextAngle = Math.max(
+              -45,
+              Math.min(45, Math.round((crop.straighten + delta) * 10) / 10),
+            );
+            onCropChange(constrainCrop({ ...crop, straighten: nextAngle }, srcW, srcH), true);
+            onUpdateTuringUi({ cropStraightenTool: false });
+          }
+          return;
+        }
         if (aiBoxDrag) {
           const committedBox = aiBoxDrag;
           setAiBoxDrag(null);
           const dx = Math.abs(committedBox.end[0] - committedBox.start[0]);
           const dy = Math.abs(committedBox.end[1] - committedBox.start[1]);
-          setAiRemoveBusy(true);
           if (dx > 0.015 || dy > 0.015) {
-            const boxArr: [number, number, number, number] = [
+            onAiObjectBox?.([
               Math.min(committedBox.start[0], committedBox.end[0]),
               Math.min(committedBox.start[1], committedBox.end[1]),
               Math.max(committedBox.start[0], committedBox.end[0]),
               Math.max(committedBox.start[1], committedBox.end[1]),
-            ];
-            setAiObjPoints([]);
-            void onAiRemoveCommand?.({ action: 'segmentObject', points: [], box: boxArr })
-              .then((res) => {
-                if (res && typeof res.overlayDataUrl === 'string') {
-                  setAiOverlayUrl(res.overlayDataUrl);
-                  setAiRemoveHint('已框选吸附目标边缘；可点击「确认消除」或左/右键增删区域');
-                }
-              })
-              .finally(() => setAiRemoveBusy(false));
+            ]);
           } else {
-            const nextPts = [
-              ...aiObjPoints,
-              { x: committedBox.start[0], y: committedBox.start[1], positive: true },
-            ];
-            setAiObjPoints(nextPts);
-            void onAiRemoveCommand?.({ action: 'segmentObject', points: nextPts })
-              .then((res) => {
-                if (res && typeof res.overlayDataUrl === 'string') {
-                  setAiOverlayUrl(res.overlayDataUrl);
-                  setAiRemoveHint('已吸附目标边缘；点击「确认消除」执行无痕擦除（右键可排除误选）');
-                }
-              })
-              .finally(() => setAiRemoveBusy(false));
+            onAiObjectPoint?.(committedBox.start[0], committedBox.start[1], true);
           }
           return;
         }
@@ -1860,12 +1826,16 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           }
           setMaskDrag(null);
         }
+        if (cropRotateDrag) {
+          updateCropRotate(e.clientX, e.clientY, true);
+        }
         if (cropDrag) {
           updateCropDrag(e.clientX, e.clientY, true);
         }
         setDraggingSplit(false);
         setPanDrag(null);
         setCropDrag(null);
+        setCropRotateDrag(null);
       }}
       onMouseLeave={() => {
         if (liquifyDragRef.current) {
@@ -1882,6 +1852,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         setDraggingSplit(false);
         setPanDrag(null);
         setCropDrag(null);
+        setCropRotateDrag(null);
+        setStraightenLine(null);
       }}
       className="flex-1 relative bg-black overflow-hidden flex items-center justify-center select-none"
     >
@@ -2072,7 +2044,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     onClick={() => {
                       onUpdateTuringUi({ repairMode: m.id });
                       setRepairSourceHint(null);
-                      clearAiRemoveSelection();
                     }}
                     className={`py-1 rounded text-[10px] border transition ${
                       turingUi.repairMode === m.id
@@ -2084,131 +2055,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   </button>
                 ))}
               </div>
-              <div className="grid grid-cols-2 gap-1">
-                {(
-                  [
-                    { id: 'aiObject', label: 'AI 去杂物' },
-                    { id: 'aiPasserby', label: 'AI 去路人' },
-                  ] as const
-                ).map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    onClick={() => {
-                      onUpdateTuringUi({ repairMode: m.id });
-                      setRepairSourceHint(null);
-                      clearAiRemoveSelection();
-                      if (m.id === 'aiPasserby') {
-                        void runPasserbyDetect();
-                      }
-                    }}
-                    className={`py-1 rounded text-[10px] font-medium border transition ${
-                      turingUi.repairMode === m.id
-                        ? 'border-[#EE2B5B] bg-[#EE2B5B]/20 text-white'
-                        : 'border-[#3A222B] bg-[#181316] text-[#D89AAA] hover:text-white'
-                    }`}
-                  >
-                    {m.label}
-                  </button>
-                ))}
-              </div>
-              {turingUi.repairMode === 'aiObject' && (
-                <div className="space-y-1.5 pt-0.5">
-                  <div className="grid grid-cols-2 gap-1">
-                    <button
-                      type="button"
-                      disabled={aiRemoveBusy || !aiOverlayUrl}
-                      onClick={() => {
-                        if (!onAiRemoveCommand) return;
-                        setAiRemoveBusy(true);
-                        setAiRemoveHint('正在使用 AI 重建背景...');
-                        void onAiRemoveCommand({ action: 'eraseObject' })
-                          .then((res) => {
-                            if (res) {
-                              setAiOverlayUrl(null);
-                              setAiObjPoints([]);
-                              setAiRemoveHint('已无痕消除杂物（支持撤销）');
-                            }
-                          })
-                          .finally(() => setAiRemoveBusy(false));
-                      }}
-                      className="py-1.5 rounded bg-[#EE2B5B] hover:bg-[#D82350] disabled:opacity-40 text-white text-[11px] font-medium"
-                    >
-                      {aiRemoveBusy ? '处理中...' : '确认消除'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={aiRemoveBusy || (!aiOverlayUrl && aiObjPoints.length === 0)}
-                      onClick={clearAiRemoveSelection}
-                      className="py-1.5 rounded bg-[#222228] hover:bg-[#2C2C34] disabled:opacity-40 text-[#D2D2DA] text-[11px]"
-                    >
-                      清除选区
-                    </button>
-                  </div>
-                </div>
-              )}
-              {turingUi.repairMode === 'aiPasserby' && (
-                <div className="space-y-1.5 pt-0.5">
-                  <button
-                    type="button"
-                    disabled={aiRemoveBusy}
-                    onClick={() => void runPasserbyDetect()}
-                    className="w-full py-1 rounded bg-[#24242C] hover:bg-[#30303A] disabled:opacity-50 text-[#E2E2EA] text-[10px] border border-[#343440]"
-                  >
-                    {aiRemoveBusy ? '检测中...' : '重新检测路人 (Depth + SAM2)'}
-                  </button>
-                  {passerbyCandidates.length > 0 && (
-                    <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
-                      {passerbyCandidates.map((c, idx) => {
-                        const chosen = selectedPasserbyIds.includes(c.id);
-                        return (
-                          <button
-                            key={c.id}
-                            type="button"
-                            onClick={() => void togglePasserbyId(c.id)}
-                            className={`px-1.5 py-0.5 rounded text-[10px] border transition ${
-                              chosen
-                                ? 'border-[#EE2B5B] bg-[#EE2B5B]/25 text-white'
-                                : 'border-[#2ECC71]/60 bg-[#14261C] text-[#7CE5A5]'
-                            }`}
-                          >
-                            {chosen ? `路人 #${idx + 1}` : `主角 #${idx + 1}`}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    disabled={aiRemoveBusy || selectedPasserbyIds.length === 0}
-                    onClick={() => {
-                      if (!onAiRemoveCommand) return;
-                      setAiRemoveBusy(true);
-                      setAiRemoveHint(`正在消除 ${selectedPasserbyIds.length} 位路人并保护主角...`);
-                      void onAiRemoveCommand({
-                        action: 'erasePassersby',
-                        candidateIds: selectedPasserbyIds,
-                      })
-                        .then((res) => {
-                          if (res) {
-                            setAiOverlayUrl(null);
-                            setPasserbyCandidates([]);
-                            setSelectedPasserbyIds([]);
-                            setAiRemoveHint('已一键消除路人（支持撤销）');
-                          }
-                        })
-                        .finally(() => setAiRemoveBusy(false));
-                    }}
-                    className="w-full py-1.5 rounded bg-[#EE2B5B] hover:bg-[#D82350] disabled:opacity-40 text-white text-[11px] font-medium"
-                  >
-                    {aiRemoveBusy
-                      ? '消除中...'
-                      : `一键消除已选路人 (${selectedPasserbyIds.length})`}
-                  </button>
-                </div>
-              )}
-              {turingUi.repairMode !== 'aiObject' && turingUi.repairMode !== 'aiPasserby' && (
-                <>
               {turingUi.repairMode === 'stamp' && (
                 <div className="space-y-1">
                   <div className="text-[10px] text-[#8E8E98]">混合模式</div>
@@ -2270,8 +2116,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 checked={turingUi.repairShowGuides}
                 onChange={(v) => onUpdateTuringUi({ repairShowGuides: v })}
               />
-                </>
-              )}
               <div className="grid grid-cols-3 gap-1 pt-0.5">
                 <button
                   type="button"
@@ -2298,19 +2142,26 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   清空
                 </button>
               </div>
-              {aiRemoveHint ? (
-                <p className="text-[10px] text-[#F28EA8] leading-snug">{aiRemoveHint}</p>
-              ) : repairSourceHint ? (
+              {onOpenAiCreativeTab && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCanvasToolChange('none');
+                    onOpenAiCreativeTab();
+                  }}
+                  className="w-full py-1.5 rounded bg-[#23171D] hover:bg-[#311D27] border border-[#462332] text-[10px] text-[#F29CB5] flex items-center justify-center gap-1 transition"
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>大面积去杂物 / 去路人 → AI 创意</span>
+                </button>
+              )}
+              {repairSourceHint ? (
                 <p className="text-[10px] text-[#F5B041] leading-snug">{repairSourceHint}</p>
               ) : (
                 <p className="text-[10px] text-[#8E8E98] leading-snug">
-                  {turingUi.repairMode === 'aiObject'
-                    ? '左键点击或拖拽框选杂物（SAM 2 自动吸附边缘，右键排除），再点「确认消除」。'
-                    : turingUi.repairMode === 'aiPasserby'
-                      ? '自动识别前景主角（绿色保护）与背景路人（红色待删），点击人物可切换状态。'
-                      : turingUi.repairMode === 'spot'
-                        ? '点按或涂抹瑕疵即可自动寻找最优纹理并无痕融合；[ / ] 调画笔大小。'
-                        : '按住 Alt + 点击设置取样源点，再涂抹目标区域（修补自动匹配光影，图章直接复制纹理）。'}
+                  {turingUi.repairMode === 'spot'
+                    ? '点按或涂抹瑕疵即可自动寻找最优纹理并无痕融合；[ / ] 调画笔大小。'
+                    : '按住 Alt + 点击设置取样源点，再涂抹目标区域（修补自动匹配光影，图章直接复制纹理）。'}
                 </p>
               )}
             </div>
@@ -2467,18 +2318,32 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             cursor:
               canvasTool === 'liquify' || canvasTool === 'remove'
                 ? 'none'
-                : maskDrawArmed || pointPicking
-                  ? customMaskUi.armedTool === 'brush'
-                    ? 'none'
-                    : 'crosshair'
-                  : panDrag
-                    ? 'grabbing'
-                    : 'grab',
+                : activeTab === 'crop' && turingUi.cropStraightenTool
+                  ? 'crosshair'
+                  : activeTab === 'aiCreative' && canvasTool === 'none'
+                    ? turingUi.aiCreativeMode === 'passerby'
+                      ? 'pointer'
+                      : 'crosshair'
+                    : maskDrawArmed || pointPicking
+                      ? customMaskUi.armedTool === 'brush'
+                        ? 'none'
+                        : 'crosshair'
+                      : panDrag
+                        ? 'grabbing'
+                        : 'grab',
           }}
         >
           <canvas
             ref={canvasRef}
             className="absolute inset-0 w-full h-full block"
+            style={
+              activeTab === 'crop' && Math.abs(crop.straighten) > 1e-4
+                ? {
+                    transform: `rotate(${displayStraightenDeg(crop)}deg)`,
+                    transformOrigin: `${imgRect.left + imgRect.width * 0.5}px ${imgRect.top + imgRect.height * 0.5}px`,
+                  }
+                : undefined
+            }
           />
 
           <div
@@ -2491,14 +2356,16 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               height: `${imgRect.height}px`,
             }}
           >
-          {canvasTool === 'remove' && aiOverlayUrl && (
-            <img
-              src={aiOverlayUrl}
-              alt=""
-              className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
-            />
-          )}
-          {canvasTool === 'remove' && (turingUi.repairMode === 'aiObject' || turingUi.repairMode === 'aiPasserby') && (
+          {activeTab === 'aiCreative' &&
+            turingUi.aiShowMaskOverlay &&
+            aiCreativeState?.overlayDataUrl && (
+              <img
+                src={aiCreativeState.overlayDataUrl}
+                alt=""
+                className="absolute inset-0 w-full h-full object-fill pointer-events-none select-none"
+              />
+            )}
+          {activeTab === 'aiCreative' && (
             <svg
               viewBox={`0 0 ${primaryFrame.width} ${primaryFrame.height}`}
               className="absolute inset-0 w-full h-full pointer-events-none"
@@ -2515,21 +2382,64 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   strokeDasharray="8 6"
                 />
               )}
-              {aiObjPoints.map((pt, i) => {
-                const r = Math.max(5, Math.min(primaryFrame.width, primaryFrame.height) * 0.0065);
-                return (
-                  <g key={i}>
-                    <circle
-                      cx={pt.x * primaryFrame.width}
-                      cy={pt.y * primaryFrame.height}
-                      r={r}
-                      fill={pt.positive ? '#EE2B5B' : '#F59E0B'}
-                      stroke="#FFFFFF"
-                      strokeWidth={Math.max(1.5, r * 0.25)}
-                    />
-                  </g>
-                );
-              })}
+              {turingUi.aiCreativeMode === 'object' &&
+                (aiCreativeState?.objectPoints ?? []).map((pt, i) => {
+                  const r = Math.max(5, Math.min(primaryFrame.width, primaryFrame.height) * 0.0065);
+                  return (
+                    <g key={i}>
+                      <circle
+                        cx={pt.x * primaryFrame.width}
+                        cy={pt.y * primaryFrame.height}
+                        r={r}
+                        fill={pt.positive ? '#EE2B5B' : '#F59E0B'}
+                        stroke="#FFFFFF"
+                        strokeWidth={Math.max(1.5, r * 0.25)}
+                      />
+                    </g>
+                  );
+                })}
+              {turingUi.aiCreativeMode === 'passerby' &&
+                (aiCreativeState?.passerbyCandidates ?? []).map((cand, idx) => {
+                  const selected = aiCreativeState?.selectedPasserbyIds.includes(cand.id) ?? false;
+                  const x = cand.bboxNorm[0] * primaryFrame.width;
+                  const y = cand.bboxNorm[1] * primaryFrame.height;
+                  const w = (cand.bboxNorm[2] - cand.bboxNorm[0]) * primaryFrame.width;
+                  const h = (cand.bboxNorm[3] - cand.bboxNorm[1]) * primaryFrame.height;
+                  const sw = Math.max(2, Math.min(primaryFrame.width, primaryFrame.height) * 0.0024);
+                  const color = selected ? '#EE2B5B' : '#4EC978';
+                  const fontSize = Math.max(12, Math.min(primaryFrame.width, primaryFrame.height) * 0.018);
+                  return (
+                    <g key={cand.id}>
+                      <rect
+                        x={x}
+                        y={y}
+                        width={w}
+                        height={h}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth={sw}
+                        strokeDasharray={selected ? undefined : '8 5'}
+                      />
+                      <rect
+                        x={x}
+                        y={Math.max(0, y - fontSize * 1.45)}
+                        width={fontSize * 4.5}
+                        height={fontSize * 1.4}
+                        rx={3}
+                        fill={color}
+                      />
+                      <text
+                        x={x + fontSize * 0.35}
+                        y={Math.max(fontSize, y - fontSize * 0.38)}
+                        fill="#FFFFFF"
+                        fontSize={fontSize * 0.85}
+                        fontWeight="600"
+                      >
+                        {selected ? `路人#${idx + 1}` : `主角#${idx + 1}`}
+                      </text>
+                    </g>
+                  );
+                })}
             </svg>
           )}
 
@@ -2766,39 +2676,174 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             );
           })()}
 
-          {activeTab === 'crop' && (
-            <div
-              onMouseDown={(e) => handleCropPointerDown(e, 'move')}
-              className="absolute border-2 border-white shadow-[0_0_0_9999px_rgba(0,0,0,0.52)] cursor-move pointer-events-auto"
-              style={{
-                left: `${crop.rect.x * 100}%`,
-                top: `${crop.rect.y * 100}%`,
-                width: `${crop.rect.width * 100}%`,
-                height: `${crop.rect.height * 100}%`,
-              }}
-            >
-              <div className="absolute inset-0 grid grid-cols-3 grid-rows-3 pointer-events-none">
-                {Array.from({ length: 9 }).map((_, idx) => (
-                  <div key={idx} className="border border-white/30" />
-                ))}
-              </div>
-              {(['nw', 'ne', 'sw', 'se'] as const).map((corner) => (
+          {activeTab === 'crop' && (() => {
+            const dispRect = sourceRectToDisplayRect(
+              crop.rect,
+              crop.quarterTurns,
+              crop.flipH,
+              crop.flipV,
+            );
+            const activeGuide = cropRotateDrag ? 'grid' : turingUi.cropGuide;
+            return (
+              <>
+                {/* Straighten reference line overlay */}
+                {straightenLine && (
+                  <svg
+                    viewBox={`0 0 ${primaryFrame.width} ${primaryFrame.height}`}
+                    className="absolute inset-0 w-full h-full pointer-events-none z-30"
+                  >
+                    <line
+                      x1={straightenLine.start[0] * primaryFrame.width}
+                      y1={straightenLine.start[1] * primaryFrame.height}
+                      x2={straightenLine.end[0] * primaryFrame.width}
+                      y2={straightenLine.end[1] * primaryFrame.height}
+                      stroke="#EE2B5B"
+                      strokeWidth={Math.max(2, Math.min(primaryFrame.width, primaryFrame.height) * 0.003)}
+                      strokeDasharray="6 4"
+                    />
+                    <circle
+                      cx={straightenLine.start[0] * primaryFrame.width}
+                      cy={straightenLine.start[1] * primaryFrame.height}
+                      r={Math.max(4, Math.min(primaryFrame.width, primaryFrame.height) * 0.005)}
+                      fill="#FFFFFF"
+                      stroke="#EE2B5B"
+                      strokeWidth={2}
+                    />
+                    <circle
+                      cx={straightenLine.end[0] * primaryFrame.width}
+                      cy={straightenLine.end[1] * primaryFrame.height}
+                      r={Math.max(4, Math.min(primaryFrame.width, primaryFrame.height) * 0.005)}
+                      fill="#FFFFFF"
+                      stroke="#EE2B5B"
+                      strokeWidth={2}
+                    />
+                  </svg>
+                )}
+
                 <div
-                  key={corner}
-                  onMouseDown={(e) => handleCropPointerDown(e, corner)}
-                  className={`absolute w-3 h-3 bg-white border border-black ${
-                    corner === 'nw'
-                      ? '-top-1.5 -left-1.5 cursor-nwse-resize'
-                      : corner === 'ne'
-                        ? '-top-1.5 -right-1.5 cursor-nesw-resize'
-                        : corner === 'sw'
-                          ? '-bottom-1.5 -left-1.5 cursor-nesw-resize'
-                          : '-bottom-1.5 -right-1.5 cursor-nwse-resize'
+                  onMouseDown={(e) => {
+                    if (turingUi.cropStraightenTool) return;
+                    handleCropPointerDown(e, 'move');
+                  }}
+                  className={`absolute border border-white/95 shadow-[0_0_0_9999px_rgba(0,0,0,0.58)] ${
+                    turingUi.cropStraightenTool
+                      ? 'pointer-events-none'
+                      : 'cursor-move pointer-events-auto'
                   }`}
-                />
-              ))}
-            </div>
-          )}
+                  style={{
+                    left: `${dispRect.x * 100}%`,
+                    top: `${dispRect.y * 100}%`,
+                    width: `${dispRect.width * 100}%`,
+                    height: `${dispRect.height * 100}%`,
+                  }}
+                >
+                  {/* Composition Guide Overlay */}
+                  {activeGuide === 'thirds' && (
+                    <div className="absolute inset-0 grid grid-cols-3 grid-rows-3 pointer-events-none">
+                      {Array.from({ length: 9 }).map((_, idx) => (
+                        <div key={idx} className="border border-white/30" />
+                      ))}
+                    </div>
+                  )}
+                  {activeGuide === 'grid' && (
+                    <div className="absolute inset-0 grid grid-cols-6 grid-rows-6 pointer-events-none">
+                      {Array.from({ length: 36 }).map((_, idx) => (
+                        <div key={idx} className="border border-white/25" />
+                      ))}
+                    </div>
+                  )}
+                  {activeGuide === 'diagonal' && (
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      className="absolute inset-0 w-full h-full pointer-events-none"
+                    >
+                      <line x1="0" y1="0" x2="100" y2="100" stroke="rgba(255,255,255,0.35)" strokeWidth="0.4" />
+                      <line x1="100" y1="0" x2="0" y2="100" stroke="rgba(255,255,255,0.35)" strokeWidth="0.4" />
+                    </svg>
+                  )}
+                  {activeGuide === 'golden' && (
+                    <svg
+                      viewBox="0 0 100 100"
+                      preserveAspectRatio="none"
+                      className="absolute inset-0 w-full h-full pointer-events-none"
+                    >
+                      <line x1="38.2" y1="0" x2="38.2" y2="100" stroke="rgba(255,255,255,0.35)" strokeWidth="0.4" />
+                      <line x1="61.8" y1="0" x2="61.8" y2="100" stroke="rgba(255,255,255,0.35)" strokeWidth="0.4" />
+                      <line x1="0" y1="38.2" x2="100" y2="38.2" stroke="rgba(255,255,255,0.35)" strokeWidth="0.4" />
+                      <line x1="0" y1="61.8" x2="100" y2="61.8" stroke="rgba(255,255,255,0.35)" strokeWidth="0.4" />
+                    </svg>
+                  )}
+
+                  {/* Outside-corner free rotation hit zones */}
+                  {!turingUi.cropStraightenTool &&
+                    (['nw', 'ne', 'sw', 'se'] as const).map((corner) => (
+                      <div
+                        key={`rot-${corner}`}
+                        title="拖动自由旋转角度"
+                        onMouseDown={handleCropRotateDown}
+                        className={`absolute w-6 h-6 cursor-grab active:cursor-grabbing ${
+                          corner === 'nw'
+                            ? '-top-6 -left-6'
+                            : corner === 'ne'
+                              ? '-top-6 -right-6'
+                              : corner === 'sw'
+                                ? '-bottom-6 -left-6'
+                                : '-bottom-6 -right-6'
+                        }`}
+                      />
+                    ))}
+
+                  {/* 4 Edge Midpoint Handles */}
+                  {!turingUi.cropStraightenTool && (
+                    <>
+                      <div
+                        onMouseDown={(e) => handleCropPointerDown(e, 'n')}
+                        className="absolute -top-1 left-1/2 -translate-x-1/2 w-7 h-2 bg-white rounded-sm shadow cursor-ns-resize"
+                      />
+                      <div
+                        onMouseDown={(e) => handleCropPointerDown(e, 's')}
+                        className="absolute -bottom-1 left-1/2 -translate-x-1/2 w-7 h-2 bg-white rounded-sm shadow cursor-ns-resize"
+                      />
+                      <div
+                        onMouseDown={(e) => handleCropPointerDown(e, 'w')}
+                        className="absolute -left-1 top-1/2 -translate-y-1/2 w-2 h-7 bg-white rounded-sm shadow cursor-ew-resize"
+                      />
+                      <div
+                        onMouseDown={(e) => handleCropPointerDown(e, 'e')}
+                        className="absolute -right-1 top-1/2 -translate-y-1/2 w-2 h-7 bg-white rounded-sm shadow cursor-ew-resize"
+                      />
+                    </>
+                  )}
+
+                  {/* 4 Bold L-Corner Handles */}
+                  {!turingUi.cropStraightenTool &&
+                    (['nw', 'ne', 'sw', 'se'] as const).map((corner) => (
+                      <div
+                        key={corner}
+                        onMouseDown={(e) => handleCropPointerDown(e, corner)}
+                        className={`absolute w-4 h-4 ${
+                          corner === 'nw'
+                            ? '-top-1 -left-1 border-t-[3px] border-l-[3px] border-white cursor-nwse-resize'
+                            : corner === 'ne'
+                              ? '-top-1 -right-1 border-t-[3px] border-r-[3px] border-white cursor-nesw-resize'
+                              : corner === 'sw'
+                                ? '-bottom-1 -left-1 border-b-[3px] border-l-[3px] border-white cursor-nesw-resize'
+                                : '-bottom-1 -right-1 border-b-[3px] border-r-[3px] border-white cursor-nwse-resize'
+                        }`}
+                      />
+                    ))}
+
+                  {/* Live angle badge while rotating */}
+                  {cropRotateDrag && (
+                    <div className="absolute top-2 left-1/2 -translate-x-1/2 px-2 py-0.5 rounded bg-black/75 border border-white/25 text-[11px] font-mono text-white pointer-events-none">
+                      {crop.straighten.toFixed(1)}°
+                    </div>
+                  )}
+                </div>
+              </>
+            );
+          })()}
           </div>
         </div>
         );

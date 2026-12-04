@@ -498,6 +498,16 @@ impl PixelMasterBridge {
         .await
     }
     #[napi]
+    pub async fn auto_perspective(&self, params_json: String, mode: String) -> Result<String> {
+        self.with_session(move |s| {
+            s.auto_perspective(
+                &legacy_recipe(&params_json, None, None, s.selected_dcp_profile())?,
+                &mode,
+            )
+        })
+        .await
+    }
+    #[napi]
     pub async fn pick_point_color(
         &self,
         nx: f64,

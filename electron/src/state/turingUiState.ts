@@ -63,12 +63,21 @@ export interface TuringUiState {
   liquifyPressure: number;
   liquifyRate: number;
   liquifyPinEdges: boolean;
-  repairMode: 'patch' | 'stamp' | 'spot' | 'aiObject' | 'aiPasserby';
+  repairMode: 'patch' | 'stamp' | 'spot';
   repairBlendMode: 'normal' | 'multiply' | 'screen' | 'darken' | 'lighten';
   repairSize: number;
   repairDensity: number;
   repairPressure: number;
   repairShowGuides: boolean;
+  // AI 创意右侧面板参数
+  aiCreativeMode: 'object' | 'passerby';
+  aiObjectPromptMode: 'point' | 'box';
+  aiObjectDilatePx: number;
+  aiPasserbyDilatePx: number;
+  aiShowMaskOverlay: boolean;
+  // 构图调整辅助状态
+  cropGuide: 'thirds' | 'grid' | 'diagonal' | 'golden' | 'none';
+  cropStraightenTool: boolean;
   // 额外人像仅 UI 滑杆/开关映射
   extraValues: Record<string, number>;
   extraSwitches: Record<string, boolean>;
@@ -143,6 +152,13 @@ export function createDefaultTuringUiState(): TuringUiState {
     repairDensity: 65,
     repairPressure: 85,
     repairShowGuides: false,
+    aiCreativeMode: 'object',
+    aiObjectPromptMode: 'point',
+    aiObjectDilatePx: 8,
+    aiPasserbyDilatePx: 12,
+    aiShowMaskOverlay: true,
+    cropGuide: 'thirds',
+    cropStraightenTool: false,
     extraValues: {},
     extraSwitches: {},
   };

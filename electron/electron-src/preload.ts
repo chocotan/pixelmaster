@@ -42,6 +42,8 @@ export const api = {
   repairCommand: (cmdJson: string) => ipcRenderer.invoke('pm:repairCommand', cmdJson),
   aiRemoveCommand: (cmdJson: string) => ipcRenderer.invoke('pm:aiRemoveCommand', cmdJson),
   autoStraighten: (paramsJson: string) => ipcRenderer.invoke('pm:autoStraighten', paramsJson),
+  autoPerspective: (paramsJson: string, mode: string) =>
+    ipcRenderer.invoke('pm:autoPerspective', paramsJson, mode),
   pickPointColor: (nx: number, ny: number, paramsJson: string) =>
     ipcRenderer.invoke('pm:pickPointColor', nx, ny, paramsJson),
   exportPhoto: (req: {
