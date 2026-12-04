@@ -568,7 +568,7 @@ impl RetouchRuntime {
         self.feature_delta_cache.clear();
         self.feature_delta_order.clear();
     }
-    pub(crate) fn insert_feature_delta(
+    fn insert_feature_delta(
         &mut self,
         key: FeatureDeltaKey,
         deltas: Vec<features::CachedFeatureDelta512>,

@@ -3325,6 +3325,7 @@ export const App: React.FC = () => {
             });
           }
           clearRegionTiles();
+          void persistManualRepair(epoch);
           void scheduleRender(
             curParams,
             curvesRef.current,
@@ -3339,7 +3340,7 @@ export const App: React.FC = () => {
         return null;
       }
     },
-    [activePhoto, clearRegionTiles, scheduleRender],
+    [activePhoto, clearRegionTiles, persistManualRepair, scheduleRender],
   );
 
   const handleRepairAction = useCallback(

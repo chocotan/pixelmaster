@@ -201,26 +201,62 @@ impl RepairState {
         true
     }
 
-    /// Export repair strokes as compact JSON for `.pmproj` persistence and cross-photo sync.
+    /// Export all repair operations (manual strokes + AI inpaint patches in chronological order)
+    /// as compact JSON (`version: 2`, lossless PNG-compressed patches) for `.pmproj` persistence.
     pub fn export_state_json(&self) -> Option<String> {
-        let strokes = self.strokes();
-        if strokes.is_empty() {
+        if self.ops.is_empty() {
             return None;
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct SavedAiPatch {
+            rect_norm: [f32; 4],
+            width: u32,
+            height: u32,
+            png_b64: String,
+        }
+        #[derive(Serialize)]
+        #[serde(tag = "kind", rename_all = "camelCase")]
+        enum SavedOp<'a> {
+            Stroke { stroke: &'a RepairStroke },
+            AiPatches { patches: Vec<SavedAiPatch> },
         }
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Saved<'a> {
             version: u32,
-            strokes: &'a [RepairStroke],
+            ops: Vec<SavedOp<'a>>,
         }
-        serde_json::to_string(&Saved {
-            version: 1,
-            strokes: &strokes,
-        })
-        .ok()
+
+        let mut ops = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            match op {
+                RepairOp::Stroke(stroke) => ops.push(SavedOp::Stroke { stroke }),
+                RepairOp::AiPatches(patches) => {
+                    let mut saved = Vec::with_capacity(patches.len());
+                    for p in patches {
+                        if let Some(png_b64) = encode_rgba_png_b64(p.width, p.height, &p.rgba) {
+                            saved.push(SavedAiPatch {
+                                rect_norm: p.rect_norm,
+                                width: p.width,
+                                height: p.height,
+                                png_b64,
+                            });
+                        }
+                    }
+                    if !saved.is_empty() {
+                        ops.push(SavedOp::AiPatches { patches: saved });
+                    }
+                }
+            }
+        }
+        if ops.is_empty() {
+            return None;
+        }
+        serde_json::to_string(&Saved { version: 2, ops }).ok()
     }
 
-    /// Restore repair strokes from compact JSON (or clear when `None`/empty).
+    /// Restore repair operations from compact JSON (supports both v2 chronological ops and v1 strokes).
     pub fn import_state_json(&mut self, json: Option<&str>) -> anyhow::Result<()> {
         self.reset();
         let Some(raw) = json.map(str::trim).filter(|s| !s.is_empty()) else {
@@ -228,17 +264,61 @@ impl RepairState {
         };
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
+        struct SavedAiPatch {
+            rect_norm: [f32; 4],
+            width: u32,
+            height: u32,
+            png_b64: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "camelCase")]
+        enum SavedOp {
+            Stroke { stroke: RepairStroke },
+            AiPatches { patches: Vec<SavedAiPatch> },
+        }
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
         struct Saved {
+            #[serde(default)]
+            ops: Vec<SavedOp>,
             #[serde(default)]
             strokes: Vec<RepairStroke>,
         }
-        let strokes: Vec<RepairStroke> = if let Ok(saved) = serde_json::from_str::<Saved>(raw) {
-            saved.strokes
+        if let Ok(saved) = serde_json::from_str::<Saved>(raw) {
+            if !saved.ops.is_empty() {
+                for op in saved.ops.into_iter().take(MAX_REPAIR_STROKES) {
+                    match op {
+                        SavedOp::Stroke { stroke } => {
+                            self.push_stroke(stroke, None);
+                        }
+                        SavedOp::AiPatches { patches } => {
+                            let mut decoded = Vec::with_capacity(patches.len());
+                            for p in patches {
+                                if let Some((w, h, rgba)) = decode_rgba_png_b64(&p.png_b64) {
+                                    if w == p.width && h == p.height {
+                                        decoded.push(AiInpaintPatch {
+                                            rect_norm: p.rect_norm,
+                                            width: w,
+                                            height: h,
+                                            rgba,
+                                        });
+                                    }
+                                }
+                            }
+                            self.push_ai_patches(decoded);
+                        }
+                    }
+                }
+            } else {
+                for stroke in saved.strokes.into_iter().take(MAX_REPAIR_STROKES) {
+                    self.push_stroke(stroke, None);
+                }
+            }
         } else {
-            serde_json::from_str(raw)?
-        };
-        for stroke in strokes.into_iter().take(MAX_REPAIR_STROKES) {
-            self.push_stroke(stroke, None);
+            let strokes: Vec<RepairStroke> = serde_json::from_str(raw)?;
+            for stroke in strokes.into_iter().take(MAX_REPAIR_STROKES) {
+                self.push_stroke(stroke, None);
+            }
         }
         self.redo_ops.clear();
         self.revision = self.revision.wrapping_add(1);
@@ -880,4 +960,108 @@ mod tests {
         assert!(st.clear());
         assert!(!st.is_active());
     }
+
+    #[test]
+    fn ai_patches_persist_losslessly_in_v2_roundtrip() {
+        let mut st = RepairState::default();
+        st.push_stroke(
+            RepairStroke {
+                mode: RepairMode::Spot,
+                blend_mode: CloneBlendMode::Normal,
+                points: vec![[0.2, 0.2]],
+                radius: 0.05,
+                feather: 0.3,
+                opacity: 0.9,
+                source_offset: Some([0.1, 0.0]),
+            },
+            None,
+        );
+        let patch_rgba = vec![120u8, 180, 90, 255, 40, 60, 200, 128, 10, 20, 30, 0, 250, 240, 230, 255];
+        st.push_ai_patches(vec![AiInpaintPatch {
+            rect_norm: [0.25, 0.25, 0.5, 0.5],
+            width: 2,
+            height: 2,
+            rgba: patch_rgba.clone(),
+        }]);
+        let exported = st.export_state_json().expect("v2 export");
+        assert!(exported.contains("\"version\":2"));
+        let mut restored = RepairState::default();
+        restored
+            .import_state_json(Some(&exported))
+            .expect("v2 import");
+        assert_eq!(restored.count(), 2);
+        let mut canvas_a = vec![100u8; 32 * 32 * 4];
+        let mut canvas_b = canvas_a.clone();
+        st.apply_full(&mut canvas_a, 32, 32);
+        restored.apply_full(&mut canvas_b, 32, 32);
+        assert_eq!(canvas_a, canvas_b, "v2 AI patch + stroke roundtrip must be bit-identical");
+    }
+}
+
+fn encode_rgba_png_b64(width: u32, height: u32, rgba: &[u8]) -> Option<String> {
+    let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, image::ImageFormat::Png).ok()?;
+    Some(base64_encode(buf.get_ref()))
+}
+
+fn decode_rgba_png_b64(b64: &str) -> Option<(u32, u32, Vec<u8>)> {
+    let bytes = base64_decode(b64)?;
+    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    Some((w, h, img.into_raw()))
+}
+
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.len() % 4 != 0 {
+        return None;
+    }
+    let val = |b: u8| -> Option<u32> {
+        match b {
+            b'A'..=b'Z' => Some((b - b'A') as u32),
+            b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        let c = if chunk[2] == b'=' { 0 } else { val(chunk[2])? };
+        let d = if chunk[3] == b'=' { 0 } else { val(chunk[3])? };
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xFF) as u8);
+        if chunk[2] != b'=' {
+            out.push(((n >> 8) & 0xFF) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Some(out)
 }
