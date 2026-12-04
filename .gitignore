@@ -33,6 +33,7 @@ ml/evaluations/
 ml/logs/
 ml/build/
 MODEL_PROGRESS.md
+MODEL_QUALITY_STATUS.md
 
 # Local-only offline research scripts, portraits & internal planning docs
 # (kept on local disk for offline R&D, never committed or published)

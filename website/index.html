@@ -40,7 +40,6 @@
         <a href="#demo" data-i18n="navDemo">效果对比</a>
         <a href="#workspace" data-i18n="navWorkspace">界面预览</a>
         <a href="#features" data-i18n="navFeatures">核心功能</a>
-        <a href="#models" data-i18n="navModels">AI 模型</a>
         <a href="#sdk" data-i18n="navSdk">架构与 SDK</a>
         <a href="#download" data-i18n="navDownload">下载</a>
       </nav>
@@ -361,42 +360,8 @@
       </div>
     </section>
 
-    <!-- Transparent 43-Model Quality Matrix -->
-    <section class="section section-alt" id="models">
-      <div class="container">
-        <div class="section-header reveal">
-          <div class="section-kicker" data-i18n="modelsKicker">Transparent Model Engineering</div>
-          <h2 data-i18n="modelsTitle">43 个自研 ONNX 模型质量完全公开</h2>
-          <p data-i18n="modelsDesc">
-            公开每个自研模型的真实质量验收评级、Hugging Face 权重仓库以及完整 ComfyUI 合成成对数据训练方案，欢迎社区共同迭代。
-          </p>
-        </div>
-
-        <div class="model-summary-bar reveal">
-          <div class="filter-pills" id="model-filters" role="tablist" aria-label="Model Categories">
-            <button type="button" class="filter-pill active" data-cat="all" data-i18n="catAll">全部 (43)</button>
-            <button type="button" class="filter-pill" data-cat="face" data-i18n="catFace">面部肤质与皱纹</button>
-            <button type="button" class="filter-pill" data-cat="eyes" data-i18n="catEyes">眼唇美牙</button>
-            <button type="button" class="filter-pill" data-cat="hair" data-i18n="catHair">智能美发</button>
-            <button type="button" class="filter-pill" data-cat="body" data-i18n="catBody">身体与手部</button>
-            <button type="button" class="filter-pill" data-cat="cloth" data-i18n="catCloth">服装与分割</button>
-          </div>
-
-          <div class="tier-legend">
-            <span class="tier-dot good"><i></i><span data-i18n="tierGood">好 (21)</span></span>
-            <span class="tier-dot fine"><i></i><span data-i18n="tierFine">良好 (14)</span></span>
-            <span class="tier-dot fair"><i></i><span data-i18n="tierFair">一般 (4)</span></span>
-            <span class="tier-dot poor"><i></i><span data-i18n="tierPoor">较差 (3)</span></span>
-            <span class="tier-dot pending"><i></i><span data-i18n="tierPending">待确认 (1)</span></span>
-          </div>
-        </div>
-
-        <div class="model-grid reveal" id="model-grid"></div>
-      </div>
-    </section>
-
     <!-- Architecture & SDK -->
-    <section class="section" id="sdk">
+    <section class="section section-alt" id="sdk">
       <div class="container">
         <div class="section-header reveal">
           <div class="section-kicker" data-i18n="sdkKicker">Architecture & Developer SDK</div>
@@ -451,7 +416,7 @@
     </section>
 
     <!-- Downloads -->
-    <section class="section section-alt" id="download">
+    <section class="section" id="download">
       <div class="container">
         <div class="section-header centered reveal">
           <div class="section-kicker" data-i18n="dlKicker">Download PixelMaster Studio</div>

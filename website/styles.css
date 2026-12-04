@@ -772,126 +772,6 @@ button {
   color: var(--text-secondary);
 }
 
-/* AI Model Matrix */
-.model-summary-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 16px;
-  margin-bottom: 20px;
-}
-
-.filter-pills {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.filter-pill {
-  min-height: 36px;
-  padding: 0 14px;
-  border-radius: 999px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  color: var(--text-secondary);
-  font-size: 0.84rem;
-  font-weight: 600;
-  transition: all 0.18s ease;
-}
-
-.filter-pill:hover {
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
-.filter-pill.active {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: #ffffff;
-}
-
-.tier-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  font-size: 0.8rem;
-  color: var(--text-secondary);
-}
-
-.tier-dot {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-}
-
-.tier-dot i {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  display: inline-block;
-}
-
-.tier-dot.good i { background: var(--success); }
-.tier-dot.fine i { background: var(--info); }
-.tier-dot.fair i { background: var(--gold); }
-.tier-dot.poor i { background: var(--danger); }
-.tier-dot.pending i { background: var(--text-muted); }
-
-.model-grid {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
-}
-
-.model-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  transition: border-color 0.16s ease;
-}
-
-.model-item:hover {
-  border-color: var(--border-strong);
-}
-
-.model-name {
-  font-size: 0.87rem;
-  font-weight: 600;
-  color: var(--text-primary);
-}
-
-.model-cat {
-  font-size: 0.72rem;
-  color: var(--text-muted);
-  display: block;
-  margin-top: 2px;
-}
-
-.grade-badge {
-  font-size: 0.74rem;
-  font-weight: 700;
-  padding: 3px 9px;
-  border-radius: 999px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.grade-badge.good { background: var(--success-soft); color: var(--success); }
-.grade-badge.fine { background: var(--info-soft); color: var(--info); }
-.grade-badge.fair { background: var(--gold-soft); color: var(--gold); }
-.grade-badge.poor { background: var(--danger-soft); color: var(--danger); }
-.grade-badge.pending { background: var(--bg-elevated); color: var(--text-muted); }
-
 /* Architecture & SDK */
 .arch-pipeline {
   display: grid;
@@ -1161,10 +1041,6 @@ button {
     grid-column: span 6;
   }
 
-  .model-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-
   .arch-pipeline {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -1196,10 +1072,6 @@ button {
     grid-column: span 12;
   }
 
-  .model-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .arch-pipeline {
     grid-template-columns: 1fr;
   }
@@ -1222,10 +1094,6 @@ button {
   .brand-tag,
   .nav-download-btn {
     display: none;
-  }
-
-  .model-grid {
-    grid-template-columns: 1fr;
   }
 
   .hero-actions .btn {

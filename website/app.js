@@ -1,9 +1,8 @@
 (() => {
-  const { repo, defaultVersion, i18n, models, codeSnippets } = window.PM_DATA;
+  const { repo, defaultVersion, i18n, codeSnippets } = window.PM_DATA;
 
   let currentLang = localStorage.getItem("pm_site_lang") || "zh";
   let currentTheme = localStorage.getItem("pm_site_theme") || "dark";
-  let currentModelCat = "all";
   let currentShot = "retouch";
   let currentCodeTab = "cli";
 
@@ -65,7 +64,6 @@
     });
 
     updateStudioCaption();
-    renderModels();
   }
 
   document.getElementById("lang-toggle")?.addEventListener("click", () => {
@@ -163,50 +161,6 @@
       document.getElementById("shot-retouch")?.classList.toggle("active", currentShot === "retouch");
       document.getElementById("shot-mask")?.classList.toggle("active", currentShot === "mask");
       updateStudioCaption();
-    });
-  });
-
-  /* ── 43-Model Quality Matrix ──────────────────────────── */
-  const catNames = {
-    zh: { face: "面部", eyes: "眼唇美牙", hair: "美发", body: "身体与手部", cloth: "服装与分割" },
-    en: { face: "Face", eyes: "Eyes & Teeth", hair: "Hair", body: "Body & Hands", cloth: "Garment & Parsing" },
-  };
-
-  function renderModels() {
-    const grid = document.getElementById("model-grid");
-    if (!grid) return;
-    const labels = i18n[currentLang].gradeLabels;
-    const filtered = currentModelCat === "all" ? models : models.filter((m) => m.cat === currentModelCat);
-    grid.innerHTML = "";
-    filtered.forEach((m) => {
-      const card = document.createElement("div");
-      card.className = "model-item";
-
-      const left = document.createElement("div");
-      const name = document.createElement("span");
-      name.className = "model-name";
-      name.textContent = currentLang === "zh" ? m.zh : m.en;
-      const cat = document.createElement("span");
-      cat.className = "model-cat";
-      cat.textContent = catNames[currentLang][m.cat] || "";
-      left.append(name, cat);
-
-      const badge = document.createElement("span");
-      badge.className = `grade-badge ${m.grade}`;
-      badge.textContent = labels[m.grade] || m.grade;
-
-      card.append(left, badge);
-      grid.appendChild(card);
-    });
-  }
-
-  document.querySelectorAll("#model-filters .filter-pill").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      currentModelCat = btn.getAttribute("data-cat") || "all";
-      document.querySelectorAll("#model-filters .filter-pill").forEach((b) => {
-        b.classList.toggle("active", b === btn);
-      });
-      renderModels();
     });
   });
 
