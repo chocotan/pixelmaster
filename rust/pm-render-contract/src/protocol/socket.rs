@@ -1,5 +1,165 @@
 use super::*;
 
+/// Header flag indicating binary wire encoding for `Message::RenderAdjusted`
+/// (7,885 bytes fixed layout instead of ~18 KB JSON float text).
+const FLAG_BINARY_RENDER_ADJUSTED: u16 = 1;
+const BINARY_RENDER_ADJUSTED_LEN: usize = 22 * 8 + 7 * 4 + 1 + RENDER_PARAMETER_FLOATS * 4;
+
+fn encode_binary_render_adjusted(
+    snapshot: &RevisionSnapshot,
+    region: &RenderRegion,
+    purpose: RenderPurpose,
+    parameters: &RenderParameterBlock,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BINARY_RENDER_ADJUSTED_LEN);
+    for v in [
+        snapshot.source_id,
+        snapshot.source_revision,
+        snapshot.source_analysis_revision,
+        snapshot.ai_revision,
+        snapshot.geometry_revision,
+        snapshot.curve_revision,
+        snapshot.sidecars.ai_mask,
+        snapshot.sidecars.geometry,
+        snapshot.sidecars.face_mask,
+        snapshot.sidecars.subject_mask,
+        snapshot.sidecars.body_mask,
+        snapshot.sidecars.local_tone,
+        snapshot.sidecars.local_curve,
+        snapshot.sidecars.local_hsl,
+        snapshot.sidecars.custom_mask,
+        snapshot.sidecars.curve,
+        snapshot.sidecars.color_editor,
+        snapshot.sidecars.inpaint,
+        snapshot.schema_revision,
+        snapshot.aot_revision,
+        snapshot.params_revision,
+        snapshot.generation,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [
+        region.extent.width,
+        region.extent.height,
+        region.origin_x,
+        region.origin_y,
+        region.canvas_width,
+        region.canvas_height,
+        region.halo,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.push(match purpose {
+        RenderPurpose::Preview => 0u8,
+        RenderPurpose::ExportTile => 1u8,
+    });
+    for block in &parameters.blocks {
+        for lane in block {
+            for &v in lane {
+                out.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+    }
+    debug_assert_eq!(out.len(), BINARY_RENDER_ADJUSTED_LEN);
+    out
+}
+
+fn decode_binary_render_adjusted(payload: &[u8]) -> ProtocolResult<Message> {
+    if payload.len() != BINARY_RENDER_ADJUSTED_LEN {
+        return Err(ProtocolError::InvalidPacket(
+            "binary RenderAdjusted payload has invalid length".into(),
+        ));
+    }
+    let mut pos = 0usize;
+    let next_u64 = |pos: &mut usize| {
+        let v = u64::from_le_bytes(payload[*pos..*pos + 8].try_into().unwrap());
+        *pos += 8;
+        v
+    };
+    let next_u32 = |pos: &mut usize| {
+        let v = u32::from_le_bytes(payload[*pos..*pos + 4].try_into().unwrap());
+        *pos += 4;
+        v
+    };
+    let snapshot = RevisionSnapshot {
+        source_id: next_u64(&mut pos),
+        source_revision: next_u64(&mut pos),
+        source_analysis_revision: next_u64(&mut pos),
+        ai_revision: next_u64(&mut pos),
+        geometry_revision: next_u64(&mut pos),
+        curve_revision: next_u64(&mut pos),
+        sidecars: SidecarRevisions {
+            ai_mask: next_u64(&mut pos),
+            geometry: next_u64(&mut pos),
+            face_mask: next_u64(&mut pos),
+            subject_mask: next_u64(&mut pos),
+            body_mask: next_u64(&mut pos),
+            local_tone: next_u64(&mut pos),
+            local_curve: next_u64(&mut pos),
+            local_hsl: next_u64(&mut pos),
+            custom_mask: next_u64(&mut pos),
+            curve: next_u64(&mut pos),
+            color_editor: next_u64(&mut pos),
+            inpaint: next_u64(&mut pos),
+        },
+        schema_revision: next_u64(&mut pos),
+        aot_revision: next_u64(&mut pos),
+        params_revision: next_u64(&mut pos),
+        generation: next_u64(&mut pos),
+    };
+    let region = RenderRegion {
+        extent: crate::RenderExtent::unchecked(next_u32(&mut pos), next_u32(&mut pos)),
+        origin_x: next_u32(&mut pos),
+        origin_y: next_u32(&mut pos),
+        canvas_width: next_u32(&mut pos),
+        canvas_height: next_u32(&mut pos),
+        halo: next_u32(&mut pos),
+    };
+    let purpose = match payload[pos] {
+        0 => RenderPurpose::Preview,
+        1 => RenderPurpose::ExportTile,
+        _ => {
+            return Err(ProtocolError::InvalidPacket(
+                "binary RenderAdjusted has invalid render purpose".into(),
+            ));
+        }
+    };
+    pos += 1;
+    let parameters = Box::new(RenderParameterBlock::from_canonical_bytes(&payload[pos..])?);
+    Ok(Message::RenderAdjusted {
+        snapshot,
+        region,
+        purpose,
+        parameters,
+    })
+}
+
+pub(super) fn encode_wire_payload(message: &Message) -> ProtocolResult<(u16, Vec<u8>)> {
+    if let Message::RenderAdjusted {
+        snapshot,
+        region,
+        purpose,
+        parameters,
+    } = message
+    {
+        return Ok((
+            FLAG_BINARY_RENDER_ADJUSTED,
+            encode_binary_render_adjusted(snapshot, region, *purpose, parameters),
+        ));
+    }
+    Ok((0u16, serde_json::to_vec(message)?))
+}
+
+pub(super) fn decode_wire_payload(flags: u16, payload: &[u8]) -> ProtocolResult<Message> {
+    match flags {
+        0 => deserialize_message(payload),
+        FLAG_BINARY_RENDER_ADJUSTED => decode_binary_render_adjusted(payload),
+        _ => Err(ProtocolError::InvalidPacket(
+            "unsupported packet encoding flags".into(),
+        )),
+    }
+}
+
 #[derive(Debug)]
 pub struct Packet {
     pub request_id: u64,
@@ -62,7 +222,7 @@ impl ProtocolSocket {
                 actual: fds.len(),
             });
         }
-        let payload = serde_json::to_vec(message)?;
+        let (flags, payload) = encode_wire_payload(message)?;
         if payload.len() > MAX_PROTOCOL_PAYLOAD {
             return Err(ProtocolError::InvalidPacket(
                 "message payload exceeds the protocol envelope".into(),
@@ -74,7 +234,7 @@ impl ProtocolSocket {
         packet.extend_from_slice(&(HEADER_LEN as u16).to_le_bytes());
         packet.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         packet.extend_from_slice(&(fds.len() as u16).to_le_bytes());
-        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.extend_from_slice(&flags.to_le_bytes());
         packet.extend_from_slice(&request_id.to_le_bytes());
         packet.extend_from_slice(&payload);
 
@@ -132,7 +292,7 @@ impl ProtocolSocket {
             }
         }
         let parsed = parse_packet(&packet, fds.len())?;
-        let message = deserialize_message(parsed.payload)?;
+        let message = decode_wire_payload(parsed.flags, parsed.payload)?;
         message.validate()?;
         let expected_fds = message.expected_fds();
         if parsed.fd_count != fds.len() || expected_fds != fds.len() {
@@ -236,7 +396,7 @@ impl ProtocolSocket {
                 actual: fds.len(),
             });
         }
-        let payload = serde_json::to_vec(message)?;
+        let (flags, payload) = encode_wire_payload(message)?;
         if payload.len() > MAX_PROTOCOL_PAYLOAD {
             return Err(ProtocolError::InvalidPacket(
                 "message payload exceeds the protocol envelope".into(),
@@ -249,7 +409,7 @@ impl ProtocolSocket {
         frame.extend_from_slice(&(HEADER_LEN as u16).to_le_bytes());
         frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         frame.extend_from_slice(&(fds.len() as u16).to_le_bytes());
-        frame.extend_from_slice(&0u16.to_le_bytes());
+        frame.extend_from_slice(&flags.to_le_bytes());
         frame.extend_from_slice(&request_id.to_le_bytes());
         frame.extend_from_slice(&payload);
         for handle in fds {
@@ -302,7 +462,7 @@ impl ProtocolSocket {
         if header_len != HEADER_LEN
             || payload_len > MAX_PROTOCOL_PAYLOAD
             || fd_count > MAX_PROTOCOL_FDS
-            || flags != 0
+            || (flags != 0 && flags != FLAG_BINARY_RENDER_ADJUSTED)
             || request_id == 0
         {
             return Err(ProtocolError::InvalidPacket(
@@ -333,7 +493,7 @@ impl ProtocolSocket {
             ))?);
         }
 
-        let message = deserialize_message(&payload)?;
+        let message = decode_wire_payload(flags, &payload)?;
         message.validate()?;
         let expected_fds = message.expected_fds();
         if fd_count != fds.len() || expected_fds != fds.len() {
@@ -352,6 +512,7 @@ impl ProtocolSocket {
 
 pub(super) fn deserialize_message(payload: &[u8]) -> ProtocolResult<Message> {
     let message: Message = serde_json::from_slice(payload)?;
+    #[cfg(test)]
     if serde_json::to_vec(&message)? != payload {
         return Err(ProtocolError::InvalidPacket(
             "message is not in the canonical wire encoding".into(),
@@ -364,6 +525,7 @@ pub(super) fn deserialize_message(payload: &[u8]) -> ProtocolResult<Message> {
 pub(super) struct ParsedPacket<'a> {
     pub(super) request_id: u64,
     pub(super) fd_count: usize,
+    pub(super) flags: u16,
     pub(super) payload: &'a [u8],
 }
 
@@ -389,7 +551,7 @@ pub(super) fn parse_packet(packet: &[u8], actual_fds: usize) -> ProtocolResult<P
     if header_len != HEADER_LEN
         || payload_len > MAX_PROTOCOL_PAYLOAD
         || fd_count > MAX_PROTOCOL_FDS
-        || flags != 0
+        || (flags != 0 && flags != FLAG_BINARY_RENDER_ADJUSTED)
         || request_id == 0
         || header_len.checked_add(payload_len) != Some(packet.len())
     {
@@ -406,6 +568,7 @@ pub(super) fn parse_packet(packet: &[u8], actual_fds: usize) -> ProtocolResult<P
     Ok(ParsedPacket {
         request_id,
         fd_count,
+        flags,
         payload: &packet[HEADER_LEN..],
     })
 }

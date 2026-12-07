@@ -29,10 +29,18 @@
   --pm-accent-soft: #fdecef;
   --pm-gold: #b87c14;
   --pm-success: #1f9d55;
+  --pm-curve-bg-0: #f7f7fb;
+  --pm-curve-bg-1: #efeef5;
+  --pm-curve-bg-2: #e6e6f0;
+  --pm-curve-zone: rgba(24, 24, 34, 0.06);
   --pm-curve-grid: rgba(24, 24, 34, 0.11);
-  --pm-curve-diag: rgba(24, 24, 34, 0.22);
-  --pm-curve-rgb: #242430;
+  --pm-curve-diag: rgba(24, 24, 34, 0.24);
+  --pm-curve-rgb: #1c1c28;
   --pm-curve-hist: rgba(24, 24, 34, 0.12);
+  --pm-curve-hist-ch: rgba(24, 24, 34, 0.13);
+  --pm-wheel-core: #f4f4f8;
+  --pm-wheel-line: rgba(24, 24, 34, 0.18);
+  --pm-wheel-ray: rgba(24, 24, 34, 0.72);
   --pm-hist-grid: #dcdce5;
   --pm-hist-luma: rgba(36, 36, 48, 0.16);
 }
@@ -79,12 +87,39 @@
   background-color: #fef7e6;
 }
 
+[data-theme='light'] .bg-\[\#381A22\],
+[data-theme='light'] .bg-\[\#381A24\] {
+  background-color: #fdecef;
+}
+
+[data-theme='light'] .hover\:bg-\[\#3A202A\]:hover {
+  background-color: #fdecef;
+}
+
 [data-theme='light'] .border-\[\#4E3C22\] {
   border-color: #ebd29b;
 }
 
-[data-theme='light'] .border-\[\#462332\] {
+[data-theme='light'] .border-\[\#462332\],
+[data-theme='light'] .border-\[\#663042\],
+[data-theme='light'] .border-\[\#803044\] {
   border-color: #f3c1cf;
+}
+
+[data-theme='light'] .text-\[\#E06C6A\] {
+  color: #c23634;
+}
+
+[data-theme='light'] .text-\[\#7BC48B\] {
+  color: #1f7a3d;
+}
+
+[data-theme='light'] .text-\[\#74A2DE\] {
+  color: #255bb5;
+}
+
+[data-theme='light'] .border-\[\#356445\] {
+  border-color: #8fd1a8;
 }
 
 [data-theme='light'] .text-\[\#F5B0C0\],
@@ -107,7 +142,9 @@
   color: #157347;
 }
 
-/* Map text-white on light chrome/cards to charcoal, while keeping white on solid brand/photo badges */
+/* Map text-white on light chrome/cards to charcoal, while keeping white on solid brand/photo badges.
+ * NOTE: Never use a descendant `[class*='bg-black'] .text-white` selector because modal backdrops
+ * carry `bg-black/70` and would turn light modal titles/buttons invisible white-on-white. */
 [data-theme='light'] .text-white,
 [data-theme='light'] .hover\:text-white:hover {
   color: var(--pm-text-1);
@@ -121,7 +158,6 @@
 [data-theme='light'] .text-white[class*='bg-black'],
 [data-theme='light'] .bg-pm-accent .text-white,
 [data-theme='light'] .bg-pm-accent-hover .text-white,
-[data-theme='light'] [class*='bg-black'] .text-white,
 [data-theme='light'] .pm-keep-white,
 [data-theme='light'] .pm-keep-white:hover {
   color: #ffffff;

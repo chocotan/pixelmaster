@@ -33,7 +33,7 @@ fn main() -> Result<()> {
             .ok()
             .map(|value| value.parse::<usize>())
             .transpose()?
-            .unwrap_or(1792);
+            .unwrap_or(1920);
         let extent = RenderExtent::preview(4096, 6144)?;
         let region = RenderRegion::preview(extent);
         let source = if let Some(path) = std::env::var_os("PM_U5_BENCH_SOURCE_FILE") {

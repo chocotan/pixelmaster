@@ -103,7 +103,7 @@ pub struct ProductHalideEngine {
     face_mask: Mutex<Option<(u32, u32)>>,
     local_mask: Mutex<Option<(u32, u32, u16)>>,
     custom_mask: Mutex<Option<(u32, u32, u16)>>,
-    geometry: Mutex<Option<(u32, Vec<u8>)>>,
+    geometry: Mutex<Option<(u32, u32, u16, Vec<u8>)>>,
     inpaint: Mutex<Option<(u64, Vec<u8>, MappingDescriptor)>>,
     automatic_inpaint: Mutex<Vec<([u32; 4], Vec<u8>, bool)>>,
     next_source_id: AtomicU64,

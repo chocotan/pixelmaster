@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import type { AdjustParams, CropSettings, CurveBank, InspectorTab } from '../types/editor';
 import { constrainCrop } from '../state/cropMath';
 import { serializeCustomMaskDocumentForCrop } from '../state/customMasks';
-import { toPreviewParams } from '../state/renderHelpers';
+import { isDefaultUncroppedRect, toPreviewParams } from '../state/renderHelpers';
 import { editorActions, editorStore, selectActivePhoto } from '../store/editorStore';
 
 export interface UseCompositionOptions {
@@ -115,13 +115,17 @@ export function useComposition({
         }
       } else if (nextTab === 'crop') {
         clearRegionTiles();
-        void scheduleRender(
-          curParams,
-          s.curves,
-          compareModeRef.current,
-          s.localCurves,
-          true,
-        );
+        // If the photo is already uncropped (rect={0,0,1,1} & straighten=0),
+        // the current `afterFrame` already matches the crop-editing view — skip redundant AI re-render!
+        if (!isDefaultUncroppedRect(curParams.crop)) {
+          void scheduleRender(
+            curParams,
+            s.curves,
+            compareModeRef.current,
+            s.localCurves,
+            true,
+          );
+        }
       }
     },
     [compareModeRef, clearRegionTiles, handleAiCreativeClearSelection, scheduleRender],

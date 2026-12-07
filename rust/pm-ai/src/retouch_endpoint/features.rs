@@ -42,6 +42,14 @@ pub(super) fn identity(preset: RetouchPreset) -> RetouchIdentity {
             "ca34233a2becdaba877efdc520f393e25007c61b079cf08401f03373e0a9c2f7",
             "8bfc91ccac2bd589a8a41ecae7cbb91baaecaa81f2bf2aedea34d99f58e11bc9",
             "flw"),
+        RetouchPreset::EyeWhiten => (
+            "pm-eye-whiten-v2-rgb3",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "eye_whiten"),
         other if other.is_batch_masked_v3() => (
             "pm-beauty-batch-v1-rgbmask4",
             "",
@@ -62,6 +70,7 @@ impl RetouchPreset {
             Self::Textured => "exports/retouch/textured.onnx",
             Self::NeutralGray => "exports/retouch/neutral_gray.onnx",
             Self::Blemish => "exports/retouch/blemish.onnx",
+            Self::BlemishMultiHead => "exports/retouch/blemish_multihead.onnx",
             Self::FaceSkinUnify => "exports/retouch/face_skin_unify.onnx",
             Self::EyeHxs => "exports/retouch/eye_hxs.onnx",
             Self::BodyNeutralGray => "exports/retouch/body_neutral_gray.onnx",
@@ -100,6 +109,22 @@ impl RetouchPreset {
             Self::Qyg => "exports/retouch/qyg.onnx",
             Self::HandVeins => "exports/retouch/hand_veins.onnx",
             Self::HandNeutral => "exports/retouch/hand_neutral.onnx",
+            Self::Bbw => "exports/retouch/bbw.onnx",
+            Self::Ljw => "exports/retouch/ljw.onnx",
+            Self::Zzw => "exports/retouch/zzw.onnx",
+            Self::Yjfg => "exports/retouch/yjfg.onnx",
+            Self::Sypt => "exports/retouch/sypt.onnx",
+            Self::EyeWhiten => "exports/retouch/eye_whiten.onnx",
+            Self::BodySkinUnify => "exports/retouch/body_skin_unify.onnx",
+            Self::FootVeins => "exports/retouch/foot_veins.onnx",
+            Self::StretchMarks => "exports/retouch/stretch_marks.onnx",
+            Self::ToothRepair => "exports/retouch/tooth_repair.onnx",
+            Self::EyelidGen => "exports/retouch/eyelid_gen.onnx",
+            Self::MakeupRemoval => "exports/retouch/makeup_removal.onnx",
+            Self::ClavicleEnhance => "exports/retouch/clavicle_enhance.onnx",
+            Self::Plump => "exports/retouch/plump.onnx",
+            Self::JawlineEnhance => "exports/retouch/jawline_enhance.onnx",
+            Self::TattooRemove => "exports/retouch/tattoo_remove.onnx",
         }
     }
 }
@@ -113,6 +138,7 @@ pub(super) fn verify_artifacts(paths: &RetouchPaths, preset: RetouchPreset) -> R
         || matches!(
             preset,
             RetouchPreset::EyeHxs
+                | RetouchPreset::EyeWhiten
                 | RetouchPreset::BodyNeutralGray
                 | RetouchPreset::BodyHLSmooth
                 | RetouchPreset::Flw

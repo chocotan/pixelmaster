@@ -204,7 +204,15 @@ impl CacheManager {
         let descriptor = mapping.descriptor();
         match kind {
             SidecarKind::Geometry => {
-                source.native.load_geometry(mapping.as_slice())?;
+                if descriptor.channels == 2 {
+                    source.native.load_warp_field(
+                        mapping.as_slice(),
+                        descriptor.width,
+                        descriptor.height,
+                    )?;
+                } else {
+                    source.native.load_geometry(mapping.as_slice())?;
+                }
                 self.counters.geometry_builds = self.counters.geometry_builds.saturating_add(1);
             }
             SidecarKind::SubjectMask | SidecarKind::LocalTone => {

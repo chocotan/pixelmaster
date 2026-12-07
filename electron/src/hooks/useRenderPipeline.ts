@@ -2,6 +2,7 @@ import { useCallback, useRef, useState } from 'react';
 import type {
   AdjustParams,
   BackendInfo,
+  CropSettings,
   CurveBank,
   InspectorTab,
   LoadedPhotoInfo,
@@ -10,12 +11,12 @@ import type {
   RenderFrame,
 } from '../types/editor';
 import type { LiveGpuPreview } from '../components/CanvasViewport';
+import { editorStore } from '../store/editorStore';
 import { createRenderScheduler } from '../state/renderScheduler';
 import { comparisonFrameKey, createComparisonFrameCache } from '../state/comparisonFrame';
-import {
-  classifyLiveDelta,
-  shouldUseLiveGpuColorShader,
-} from '../state/liveGpuPreview';
+import { classifyLiveDelta } from '../state/liveGpuPreview';
+import { selectPreviewStrategy } from '../state/previewStrategies';
+import { editorEventBus } from '../state/eventBus';
 import {
   computeAdaptiveDraftEdge,
   computePhotoExtent,
@@ -25,6 +26,9 @@ import {
   toPreviewParams,
 } from '../state/renderHelpers';
 import { useRegionTilePump } from './useRegionTilePump';
+import { useLiveWarpGrid } from './render/useLiveWarpGrid';
+import { useRetouchBlend } from './render/useRetouchBlend';
+import { photoPreviewCache } from '../state/photoPreviewCache';
 
 export interface OriginalHist {
   histR: number[];
@@ -67,6 +71,7 @@ export function useRenderPipeline({
   setErrorMsg,
 }: UseRenderPipelineOptions) {
   const [afterFrame, setAfterFrame] = useState<RenderFrame | null>(null);
+  const [afterFrameCrop, setAfterFrameCrop] = useState<CropSettings | null>(null);
   const [beforeFrame, setBeforeFrame] = useState<RenderFrame | null>(null);
   const [regionTiles, setRegionTiles] = useState<RegionFrame[]>([]);
   const [beforeRegionFrame, setBeforeRegionFrame] = useState<RegionFrame | null>(null);
@@ -95,6 +100,8 @@ export function useRenderPipeline({
   backendRef.current = backend;
   const activeMetaRef = useRef(activeMeta);
   activeMetaRef.current = activeMeta;
+  const activePhotoPathRef = useRef(activePhoto?.path ?? null);
+  activePhotoPathRef.current = activePhoto?.path ?? null;
   const afterFrameRef = useRef(afterFrame);
   afterFrameRef.current = afterFrame;
   const beforeFrameRef = useRef(beforeFrame);
@@ -126,7 +133,13 @@ export function useRenderPipeline({
   const afterDirty = useRef(true);
   const nativeReadyEpoch = useRef(-1);
   const [renderQueue] = useState(() =>
-    createRenderScheduler(() => photoEpoch.current, () => setRendering(false)),
+    createRenderScheduler(
+      () => photoEpoch.current,
+      () => setRendering(false),
+      () => {
+        void window.pixelmaster?.cancelRender?.().catch(() => {});
+      },
+    ),
   );
   const lastDraftMsRef = useRef(0);
   const lastRegionMsRef = useRef(0);
@@ -136,15 +149,40 @@ export function useRenderPipeline({
   const settledFrameParamsRef = useRef<AdjustParams | null>(null);
   const settledFrameCurvesRef = useRef<CurveBank | null>(null);
   const settledFrameLocalCurvesRef = useRef<Record<string, CurveBank> | null>(null);
-  const warpGridBusyRef = useRef(false);
-  const pendingWarpReqRef = useRef<{ epoch: number; baseJson: string; liveJson: string } | null>(null);
-  const retouchBlendCacheRef = useRef<{
-    key: string;
-    frame0: RenderFrame;
-    frame100: RenderFrame;
-  } | null>(null);
-  const retouchBlendWarmingKeyRef = useRef<string | null>(null);
-  const retouchBlendLatestValRef = useRef(0);
+
+  const getDraftMaxEdge = useCallback((nextParams?: AdjustParams | null) => {
+    return computeAdaptiveDraftEdge(
+      viewportSizeRef.current.width,
+      viewportSizeRef.current.height,
+      window.devicePixelRatio || 1,
+      Boolean(nextParams && hasAiRetouchParams(nextParams)),
+      lastDraftMsRef.current,
+    );
+  }, []);
+
+  const {
+    enqueueLiveWarpGrid,
+    rebaseWarpAfterSettle,
+    cancelPendingWarp,
+    resetWarpState,
+  } = useLiveWarpGrid({
+    photoEpoch,
+    nativeReadyEpoch,
+    settledFrameParamsRef,
+    paramsRef,
+    setLiveGpuPreview,
+  });
+
+  const {
+    applyOrWarmRetouchBlend,
+    cancelWarming: cancelRetouchBlendWarming,
+    resetBlendCache: invalidateRetouchBlendCache,
+  } = useRetouchBlend({
+    photoEpoch,
+    afterFrameRef,
+    getDraftMaxEdge,
+    setLiveGpuPreview,
+  });
 
   const clearRegionTiles = useCallback(() => {
     regionTilesSeqRef.current = 0;
@@ -159,6 +197,27 @@ export function useRenderPipeline({
       if (replaceExisting) {
         regionTileCacheRef.current.clear();
         regionTileSeqsRef.current.clear();
+      } else if (incoming.length > 0) {
+        // Prune any older-recipe tiles whose geometry overlaps incoming tiles so mixed
+        // gridStep (1536 vs 1024) or mixed retouch states can NEVER coexist side-by-side.
+        for (const [existingKey, existingTile] of Array.from(regionTileCacheRef.current.entries())) {
+          if (regionTileSeqsRef.current.get(existingKey) === seq) continue;
+          const ex0 = existingTile.originX;
+          const ey0 = existingTile.originY;
+          const ex1 = ex0 + existingTile.width;
+          const ey1 = ey0 + existingTile.height;
+          const overlaps = incoming.some((inc) => {
+            const ix0 = inc.originX;
+            const iy0 = inc.originY;
+            const ix1 = ix0 + inc.width;
+            const iy1 = iy0 + inc.height;
+            return ex0 < ix1 && ex1 > ix0 && ey0 < iy1 && ey1 > iy0;
+          });
+          if (overlaps) {
+            regionTileCacheRef.current.delete(existingKey);
+            regionTileSeqsRef.current.delete(existingKey);
+          }
+        }
       }
       regionTilesSeqRef.current = seq;
       for (const tile of incoming) {
@@ -208,33 +267,23 @@ export function useRenderPipeline({
     setRegionLoading(false);
     setPhotoLoading(false);
     setLiveGpuPreview(null);
+    setAfterFrameCrop(null);
     settledFrameParamsRef.current = null;
     settledFrameCurvesRef.current = null;
     settledFrameLocalCurvesRef.current = null;
-    warpGridBusyRef.current = false;
-    pendingWarpReqRef.current = null;
-    retouchBlendCacheRef.current = null;
-    retouchBlendWarmingKeyRef.current = null;
+    resetWarpState();
+    invalidateRetouchBlendCache();
     setOriginalHist(null);
     setRendering(false);
+    editorEventBus.emit({ type: 'render:invalidated', epoch });
     return epoch;
-  }, [renderQueue, comparisonFrames, setPhotoLoading]);
+  }, [renderQueue, comparisonFrames, setPhotoLoading, resetWarpState, invalidateRetouchBlendCache]);
 
   const getSettledMaxEdge = useCallback((nextParams?: AdjustParams | null, _zoomed = false) => {
     if (nextParams && hasAiRetouchParams(nextParams)) {
       return 2048;
     }
     return 2560;
-  }, []);
-
-  const getDraftMaxEdge = useCallback((nextParams?: AdjustParams | null) => {
-    return computeAdaptiveDraftEdge(
-      viewportSizeRef.current.width,
-      viewportSizeRef.current.height,
-      window.devicePixelRatio || 1,
-      Boolean(nextParams && hasAiRetouchParams(nextParams)),
-      lastDraftMsRef.current,
-    );
   }, []);
 
   const prepareBeforeFrame = useCallback(
@@ -285,187 +334,97 @@ export function useRenderPipeline({
       if (nativeReadyEpoch.current !== epoch) return;
       const revision = ++effectRevision.current;
       afterDirty.current = true;
+      // Always read live tab directly from Zustand store so synchronous tab switches
+      // (e.g. exiting 'crop' -> immediate scheduleRender) never see stale React prop refs!
+      const isCropTab = editorStore.getState().tab === 'crop';
+      const effectiveParams = toPreviewParams(nextParams, isCropTab);
       const beforeEdge = 2560;
-      const beforeKey = comparisonFrameKey(epoch, nextParams, beforeEdge, dcpProfilePathRef.current);
+      const beforeKey = comparisonFrameKey(epoch, effectiveParams, beforeEdge, dcpProfilePathRef.current);
       wantedBeforeKey.current = beforeKey;
-      setBeforeFrame(comparisonFrames.peek(beforeKey) ?? null);
+      const needsBefore = compareModeRef.current !== 'none';
+      if (needsBefore) {
+        setBeforeFrame(comparisonFrames.peek(beforeKey) ?? null);
+      }
       if (beforePrewarmTimerRef.current !== null) {
         window.clearTimeout(beforePrewarmTimerRef.current);
         beforePrewarmTimerRef.current = null;
       }
-      const needsBefore = compareModeRef.current !== 'none';
       renderQueue.cancelSettled();
       regionSeq.current += 1;
-      if (settled) {
-        pendingWarpReqRef.current = null;
-        retouchBlendWarmingKeyRef.current = null;
-      }
-
-      // WebGL2 GPU Real-Time Interactive Preview Layer (0-IPC / <1ms 120 FPS drag):
-      if (
-        !settled &&
-        afterFrameRef.current &&
-        settledFrameParamsRef.current &&
+      const canUseLiveGpu =
+        Boolean(afterFrameRef.current) &&
+        Boolean(settledFrameParamsRef.current) &&
         compareModeRef.current !== 'before' &&
         nextCurves === settledFrameCurvesRef.current &&
-        nextLocalCurves === settledFrameLocalCurvesRef.current
-      ) {
-        const liveDelta = classifyLiveDelta(settledFrameParamsRef.current, nextParams);
-        if (liveDelta.kind === 'none') {
-          setLiveGpuPreview(null);
-          return;
+        nextLocalCurves === settledFrameLocalCurvesRef.current;
+
+      const decision = selectPreviewStrategy({
+        settled,
+        canUseLiveGpu,
+        settledBase: settledFrameParamsRef.current,
+        nextParams,
+        backend: backendRef.current,
+        activeMeta: activeMetaRef.current,
+        hasRegionTiles: regionTilesRef.current.length > 0,
+        zoomed: false,
+        canDragTiles: false,
+      });
+
+      if (settled) {
+        if (decision.liveDelta?.kind !== 'warp') {
+          cancelPendingWarp();
         }
-        if (liveDelta.kind === 'color') {
-          if (
-            shouldUseLiveGpuColorShader(
-              backendRef.current?.backend,
-              activeMetaRef.current?.isRaw,
-            )
-          ) {
-            setLiveGpuPreview({ colorDelta: liveDelta.delta });
-            renderQueue.settle(epoch, () => {
-              scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
-            });
-            return;
-          }
-          setLiveGpuPreview((prev) => (prev ? null : prev));
-        }
-        if (liveDelta.kind === 'warp') {
-          const baseJson = JSON.stringify(settledFrameParamsRef.current);
-          const liveJson = JSON.stringify(nextParams);
-          pendingWarpReqRef.current = { epoch, baseJson, liveJson };
-          if (!warpGridBusyRef.current) {
-            warpGridBusyRef.current = true;
-            const flushWarp = async () => {
-              try {
-                while (pendingWarpReqRef.current) {
-                  const req = pendingWarpReqRef.current;
-                  pendingWarpReqRef.current = null;
-                  if (req.epoch !== photoEpoch.current || nativeReadyEpoch.current !== req.epoch) {
-                    continue;
-                  }
-                  const grid = await window.pixelmaster.computeWarpGrid({
-                    baseParamsJson: req.baseJson,
-                    liveParamsJson: req.liveJson,
-                    gridW: 96,
-                    gridH: 96,
-                  });
-                  if (
-                    !grid ||
-                    req.epoch !== photoEpoch.current ||
-                    nativeReadyEpoch.current !== req.epoch ||
-                    settledFrameParamsRef.current === null
-                  ) {
-                    continue;
-                  }
-                  if (paramsRef.current === settledFrameParamsRef.current) {
-                    continue;
-                  }
-                  const aligned =
-                    grid.data.byteOffset % 4 === 0
-                      ? new Float32Array(grid.data.buffer, grid.data.byteOffset, grid.data.byteLength / 4)
-                      : new Float32Array(
-                          grid.data.buffer.slice(
-                            grid.data.byteOffset,
-                            grid.data.byteOffset + grid.data.byteLength,
-                          ),
-                        );
-                  setLiveGpuPreview({
-                    warpGrid: { width: grid.width, height: grid.height, data: aligned },
-                  });
-                }
-              } catch {
-                // Fall through cleanly to settled render on release
-              } finally {
-                warpGridBusyRef.current = false;
-              }
-            };
-            void flushWarp();
-          }
-          renderQueue.settle(epoch, () => {
-            scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
-          });
-          return;
-        }
-        if (liveDelta.kind === 'retouchSingle' && regionTilesRef.current.length === 0) {
-          const field = liveDelta.field;
-          const settledBase = settledFrameParamsRef.current;
-          const baseZero = { ...settledBase, [field]: 0 };
-          const blendKey = `${epoch}:${String(field)}:${JSON.stringify(baseZero)}`;
-          retouchBlendLatestValRef.current = liveDelta.value;
-          const cached = retouchBlendCacheRef.current;
-          if (cached && cached.key === blendKey) {
-            setLiveGpuPreview({
-              blend: {
-                frame0: cached.frame0,
-                frame100: cached.frame100,
-                t: liveDelta.value / 100,
-              },
-            });
-            renderQueue.settle(epoch, () => {
-              scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
-            });
-            return;
-          }
-          if (retouchBlendWarmingKeyRef.current !== blendKey) {
-            retouchBlendWarmingKeyRef.current = blendKey;
-            const cJsonWarm = JSON.stringify(nextCurves);
-            const lcJsonWarm =
-              Object.keys(nextLocalCurves).length > 0 ? JSON.stringify(nextLocalCurves) : null;
-            const edgeWarm = getDraftMaxEdge(nextParams);
-            const p0Json = JSON.stringify(baseZero);
-            const p100Json = JSON.stringify({ ...settledBase, [field]: 100 });
-            void (async () => {
-              try {
-                const f0 = await window.pixelmaster.renderPreview({
-                  paramsJson: p0Json,
-                  curvesJson: cJsonWarm,
-                  localCurvesJson: lcJsonWarm,
-                  maxWidth: edgeWarm,
-                  maxHeight: edgeWarm,
-                  neutralCompare: false,
-                  interactive: true,
-                });
-                if (epoch !== photoEpoch.current || retouchBlendWarmingKeyRef.current !== blendKey) {
-                  return;
-                }
-                const f100 = await window.pixelmaster.renderPreview({
-                  paramsJson: p100Json,
-                  curvesJson: cJsonWarm,
-                  localCurvesJson: lcJsonWarm,
-                  maxWidth: edgeWarm,
-                  maxHeight: edgeWarm,
-                  neutralCompare: false,
-                  interactive: true,
-                });
-                if (epoch !== photoEpoch.current || retouchBlendWarmingKeyRef.current !== blendKey) {
-                  return;
-                }
-                retouchBlendCacheRef.current = { key: blendKey, frame0: f0, frame100: f100 };
-                setLiveGpuPreview({
-                  blend: {
-                    frame0: f0,
-                    frame100: f100,
-                    t: retouchBlendLatestValRef.current / 100,
-                  },
-                });
-              } catch {
-                // Settled render on release will still update exact frame
-              } finally {
-                if (retouchBlendWarmingKeyRef.current === blendKey) {
-                  retouchBlendWarmingKeyRef.current = null;
-                }
-              }
-            })();
-          }
-          renderQueue.settle(epoch, () => {
-            scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
-          });
-          return;
-        }
+        cancelRetouchBlendWarming();
       }
 
-      const effectiveParams = toPreviewParams(nextParams, tabRef.current === 'crop');
+      if (decision.strategy === 'noop_unchanged') {
+        setLiveGpuPreview(null);
+        return;
+      }
+
+      if (decision.strategy === 'webgl_warp_grid' && settledFrameParamsRef.current) {
+        enqueueLiveWarpGrid(epoch, settledFrameParamsRef.current, nextParams);
+        if (decision.shortCircuit) {
+          renderQueue.settle(
+            epoch,
+            () => {
+              scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
+            },
+            220,
+          );
+          return;
+        }
+      } else if (
+        decision.strategy === 'webgl_color_delta' &&
+        decision.liveDelta?.kind === 'color'
+      ) {
+        setLiveGpuPreview({ colorDelta: decision.liveDelta.delta });
+        renderQueue.settle(epoch, () => {
+          scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
+        });
+        return;
+      } else if (
+        decision.strategy === 'webgl_retouch_blend' &&
+        decision.liveDelta?.kind === 'retouchSingle' &&
+        settledFrameParamsRef.current
+      ) {
+        applyOrWarmRetouchBlend(
+          epoch,
+          decision.liveDelta.field,
+          decision.liveDelta.value,
+          settledFrameParamsRef.current,
+          nextParams,
+          nextCurves,
+          nextLocalCurves,
+        );
+        renderQueue.settle(epoch, () => {
+          scheduleRender(nextParams, nextCurves, mode, nextLocalCurves, true);
+        });
+        return;
+      } else if (!settled && decision.liveDelta?.kind === 'color') {
+        setLiveGpuPreview((prev) => (prev ? null : prev));
+      }
+
       const pJson = JSON.stringify(effectiveParams);
       const cJson = JSON.stringify(nextCurves);
       const lcJson =
@@ -515,13 +474,17 @@ export function useRenderPipeline({
             const before = await prepareBeforeFrame(effectiveParams, epoch, beforeEdge);
             if (epoch !== photoEpoch.current || nativeReadyEpoch.current !== epoch) return;
             if (wantedBeforeKey.current === beforeKey) {
-              setAfterFrame((previous) => previous ?? before);
+              setAfterFrame((previous) => {
+                if (previous) return previous;
+                setAfterFrameCrop(effectiveParams.crop);
+                return before;
+              });
             }
             if (compareModeRef.current === 'before') return;
           }
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
           const zoomedRegion =
-            tabRef.current === 'crop'
+            isCropTab || editorStore.getState().tab === 'crop'
               ? null
               : computeRegionViewport(
                   computePhotoExtent(activeMetaRef.current, effectiveParams),
@@ -537,37 +500,41 @@ export function useRenderPipeline({
               Boolean(zoomedRegion) &&
               (!hasAiRetouchParams(nextParams) || colorOnlyDelta || lastRegionMsRef.current <= 600);
             if (zoomedRegion && canDragTiles) {
-              const dragCells =
-                !hasAiRetouchParams(nextParams) || colorOnlyDelta || lastRegionMsRef.current <= 120
-                  ? zoomedRegion.visibleCells.slice(0, 4)
-                  : [zoomedRegion.visibleCells[0] ?? zoomedRegion.dragTile];
+              // Single-ROI viewport drag (darktable / PixCake style): render ONE exact
+              // visible viewport ROI instead of awaiting 4 sequential 1536px tiles.
+              const cell = zoomedRegion.dragTile;
               const tRegStart = performance.now();
-              let renderedCount = 0;
-              for (let idx = 0; idx < dragCells.length; idx++) {
-                const cell = dragCells[idx];
-                const tile = await window.pixelmaster.renderRegion({
-                  paramsJson: pJson,
-                  curvesJson: cJson,
-                  localCurvesJson: lcJson,
-                  originX: cell.x0,
-                  originY: cell.y0,
-                  width: cell.w,
-                  height: cell.h,
-                  neutralCompare: false,
-                  interactive: true,
-                });
-                if (
-                  epoch !== photoEpoch.current ||
-                  nativeReadyEpoch.current !== epoch ||
-                  recipeSeq !== regionRecipeSeq.current
-                ) {
-                  return;
-                }
-                renderedCount += 1;
-                upsertRegionTiles([tile], recipeSeq, false);
+              const tile = await window.pixelmaster.renderRegion({
+                paramsJson: pJson,
+                curvesJson: cJson,
+                localCurvesJson: lcJson,
+                originX: cell.x0,
+                originY: cell.y0,
+                width: cell.w,
+                height: cell.h,
+                neutralCompare: false,
+                interactive: true,
+              });
+              if (
+                epoch !== photoEpoch.current ||
+                nativeReadyEpoch.current !== epoch ||
+                recipeSeq !== regionRecipeSeq.current
+              ) {
+                return;
               }
-              lastRegionMsRef.current = (performance.now() - tRegStart) / Math.max(1, renderedCount);
-              lastRenderedRegionSigRef.current = recipeSig;
+              upsertRegionTiles([tile], recipeSeq, true);
+              const regWallMs = performance.now() - tRegStart;
+              lastRegionMsRef.current = regWallMs;
+              editorEventBus.emit({
+                type: 'render:completed',
+                kind: 'region_draft',
+                strategy: 'halide_single_roi_zoom',
+                size: `${cell.w}x${cell.h}`,
+                wallMs: regWallMs,
+                gpuMs: tile.gpuMs,
+                ipcMs: regWallMs - tile.gpuMs,
+                retouch: hasAiRetouchParams(nextParams),
+              });
               failedRegionKeyRef.current = null;
               return;
             }
@@ -587,6 +554,16 @@ export function useRenderPipeline({
             });
             if (epoch !== photoEpoch.current) return;
             const wallMs = performance.now() - tDraftStart;
+            editorEventBus.emit({
+              type: 'render:completed',
+              kind: 'preview_draft',
+              strategy: 'halide_draft_preview',
+              size: `${draft.width}x${draft.height}`,
+              wallMs,
+              gpuMs: draft.gpuMs,
+              ipcMs: wallMs - draft.gpuMs,
+              retouch: hasAiRetouchParams(nextParams),
+            });
             lastDraftMsRef.current =
               lastDraftMsRef.current > 0
                 ? lastDraftMsRef.current * 0.6 + wallMs * 0.4
@@ -595,48 +572,19 @@ export function useRenderPipeline({
             settledFrameCurvesRef.current = nextCurves;
             settledFrameLocalCurvesRef.current = nextLocalCurves;
             setAfterFrame(draft);
+            setAfterFrameCrop(effectiveParams.crop);
             setLiveGpuPreview(null);
             setPhotoLoading(false);
             if (revision === effectRevision.current) afterDirty.current = false;
             return;
           }
 
-          if (zoomedRegion && !skipRegionBump) {
-            const targetCells = zoomedRegion.visibleCells.slice(0, 12);
-            const tRegStart = performance.now();
-            let renderedCount = 0;
-            for (let idx = 0; idx < targetCells.length; idx++) {
-              const cell = targetCells[idx];
-              const tile = await window.pixelmaster.renderRegion({
-                paramsJson: pJson,
-                curvesJson: cJson,
-                localCurvesJson: lcJson,
-                originX: cell.x0,
-                originY: cell.y0,
-                width: cell.w,
-                height: cell.h,
-                neutralCompare: false,
-                interactive: useInteractive,
-              });
-              if (
-                epoch !== photoEpoch.current ||
-                nativeReadyEpoch.current !== epoch ||
-                recipeSeq !== regionRecipeSeq.current
-              ) {
-                return;
-              }
-              renderedCount += 1;
-              upsertRegionTiles([tile], recipeSeq, false);
-            }
-            lastRegionMsRef.current = (performance.now() - tRegStart) / Math.max(1, renderedCount);
-            lastRenderedRegionSigRef.current = recipeSig;
-            failedRegionKeyRef.current = null;
-            if (!useInteractive && hasAiRetouchParams(nextParams)) {
-              lastExactRetouchSigRef.current = curRetouchSig;
-            }
-          }
-
+          // ALWAYS render the full-frame preview FIRST (~27-120ms) and atomically swap it on screen
+          // (dropping any stale zoomed tiles from the old recipe) so Reset and slider commits update
+          // the entire viewport instantaneously instead of blocking behind 12 sequential 100% tiles!
+          // The non-blocking background `useRegionTilePump` then streams crisp 100% tiles on demand.
           const edge = getSettledMaxEdge(nextParams, zoomedRegion !== null);
+          const tSettledStart = performance.now();
           const after = await window.pixelmaster.renderPreview({
             paramsJson: pJson,
             curvesJson: cJson,
@@ -647,17 +595,46 @@ export function useRenderPipeline({
             interactive: useInteractive,
           });
           if (epoch !== photoEpoch.current) return;
+          const settledWallMs = performance.now() - tSettledStart;
+          editorEventBus.emit({
+            type: 'render:completed',
+            kind: 'preview_settled',
+            strategy: 'halide_settled_preview',
+            size: `${after.width}x${after.height}`,
+            wallMs: settledWallMs,
+            gpuMs: after.gpuMs,
+            ipcMs: settledWallMs - after.gpuMs,
+            retouch: hasAiRetouchParams(nextParams),
+          });
+          if (!skipRegionBump && regionTilesRef.current.length > 0) {
+            clearRegionTiles();
+          }
           if (!useInteractive && hasAiRetouchParams(nextParams)) {
             lastExactRetouchSigRef.current = curRetouchSig;
           }
           settledFrameParamsRef.current = nextParams;
           settledFrameCurvesRef.current = nextCurves;
           settledFrameLocalCurvesRef.current = nextLocalCurves;
-          pendingWarpReqRef.current = null;
-          retouchBlendWarmingKeyRef.current = null;
+          cancelRetouchBlendWarming();
           setAfterFrame(after);
-          if (paramsRef.current === nextParams) {
+          setAfterFrameCrop(effectiveParams.crop);
+          if (activePhotoPathRef.current) {
+            photoPreviewCache.set(activePhotoPathRef.current, {
+              frame: after,
+              crop: effectiveParams.crop,
+            });
+          }
+          if (
+            paramsRef.current === nextParams ||
+            JSON.stringify(paramsRef.current) === JSON.stringify(nextParams)
+          ) {
+            cancelPendingWarp();
             setLiveGpuPreview(null);
+          } else if (
+            paramsRef.current &&
+            classifyLiveDelta(nextParams, paramsRef.current).kind === 'warp'
+          ) {
+            rebaseWarpAfterSettle(epoch, nextParams, paramsRef.current);
           }
           setPhotoLoading(false);
           if (revision === effectRevision.current) afterDirty.current = false;
@@ -668,7 +645,7 @@ export function useRenderPipeline({
                 revision === effectRevision.current &&
                 !comparisonFrames.peek(beforeKey)
               ) {
-                void prepareBeforeFrame(nextParams, epoch, beforeEdge).catch(() => {});
+                void prepareBeforeFrame(effectiveParams, epoch, beforeEdge).catch(() => {});
               }
             }, 800);
           }
@@ -683,6 +660,11 @@ export function useRenderPipeline({
       getDraftMaxEdge,
       clearRegionTiles,
       upsertRegionTiles,
+      enqueueLiveWarpGrid,
+      rebaseWarpAfterSettle,
+      cancelPendingWarp,
+      applyOrWarmRetouchBlend,
+      cancelRetouchBlendWarming,
       dcpProfilePathRef,
       localCurvesRef,
       setPhotoLoading,
@@ -693,6 +675,7 @@ export function useRenderPipeline({
   const switchCompare = useCallback(
     (mode: 'none' | 'before' | 'split') => {
       setCompareMode(mode);
+      editorEventBus.emit({ type: 'compare:changed', mode });
       regionSeq.current += 1;
       if (!params || nativeReadyEpoch.current !== photoEpoch.current) return;
       if (mode === 'before') {
@@ -786,6 +769,7 @@ export function useRenderPipeline({
 
   return {
     afterFrame,
+    afterFrameCrop,
     setAfterFrame,
     beforeFrame,
     setBeforeFrame,
@@ -796,6 +780,7 @@ export function useRenderPipeline({
     setRegionLoading,
     liveGpuPreview,
     setLiveGpuPreview,
+    invalidateRetouchBlendCache,
     originalHist,
     setOriginalHist,
     rendering,

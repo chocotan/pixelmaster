@@ -270,6 +270,29 @@ impl NativeSourceCache {
         check_native(status, &error, "Halide U4 warp cache build")
     }
 
+    pub fn load_warp_field(&mut self, bytes: &[u8], width: u32, height: u32) -> Result<()> {
+        let expected = usize::try_from(u64::from(width) * u64::from(height) * 2 * 4)
+            .map_err(|_| anyhow::anyhow!("dense warp field byte count overflow"))?;
+        if bytes.len() != expected || width == 0 || height == 0 {
+            bail!(
+                "dense warp field size mismatch: expected {expected} bytes for {width}x{height}x2 f32, got {}",
+                bytes.len()
+            );
+        }
+        let mut error = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            pm_u4_source_cache_load_warp_field(
+                self.handle,
+                bytes.as_ptr().cast::<f32>(),
+                width,
+                height,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        check_native(status, &error, "Halide U4 dense warp field load")
+    }
+
     pub fn load_custom_mask(
         &mut self,
         bytes: &[u8],
@@ -526,6 +549,10 @@ impl NativeSourceCache {
 
     pub fn load_geometry(&mut self, _anchors: &[u8]) -> Result<()> {
         bail!("geometry cache requires the development-only halide-aot feature")
+    }
+
+    pub fn load_warp_field(&mut self, _bytes: &[u8], _width: u32, _height: u32) -> Result<()> {
+        bail!("dense warp field requires the development-only halide-aot feature")
     }
 
     pub fn load_custom_mask(

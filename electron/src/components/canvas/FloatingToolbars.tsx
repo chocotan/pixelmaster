@@ -29,7 +29,7 @@ interface TopLeftToolbarsProps {
   onClearRepairHint: () => void;
   onCanvasToolChange: (tool: CanvasToolMode) => void;
   onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
-  onLiquifyAction?: (action: LiquifyAction, pinEdges?: boolean) => void;
+  onLiquifyAction?: (action: LiquifyAction, arg?: boolean | number) => void;
   onRepairAction?: (action: 'undo' | 'redo' | 'clear') => void;
   onOpenAiCreativeTab?: () => void;
 }
@@ -57,7 +57,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
           className={`w-7 h-7 rounded flex items-center justify-center transition ${
             canvasTool === 'liquify'
               ? 'bg-pm-accent text-white'
-              : 'text-pm-text-2 hover:bg-pm-hover hover:text-white'
+              : 'text-pm-text-2 hover:bg-pm-hover hover:text-pm-text-1'
           }`}
         >
           <Droplet className="w-3.5 h-3.5" />
@@ -70,7 +70,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
           className={`w-7 h-7 rounded flex items-center justify-center transition ${
             canvasTool === 'remove'
               ? 'bg-pm-accent text-white'
-              : 'text-pm-text-2 hover:bg-pm-hover hover:text-white'
+              : 'text-pm-text-2 hover:bg-pm-hover hover:text-pm-text-1'
           }`}
         >
           <Eraser className="w-3.5 h-3.5" />
@@ -80,14 +80,14 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
       {canvasTool === 'liquify' && (
         <div
           onMouseDown={(e) => e.stopPropagation()}
-          className="w-60 rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-3 space-y-2.5 text-xs backdrop-blur"
+          className="w-64 rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-3 space-y-2.5 text-xs backdrop-blur"
         >
           <div className="flex items-center justify-between">
-            <span className="font-medium text-white">液化</span>
+            <span className="font-medium text-pm-text-1">液化</span>
             <button
               type="button"
               onClick={() => onCanvasToolChange('none')}
-              className="text-pm-text-muted hover:text-white"
+              className="text-pm-text-muted hover:text-pm-text-1"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -100,8 +100,8 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 onClick={() => onUpdateTuringUi({ liquifyTool: m.id })}
                 className={`py-1 rounded text-[10px] border transition ${
                   turingUi.liquifyTool === m.id
-                    ? 'border-pm-accent bg-pm-accent-soft text-white'
-                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
+                    ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                 }`}
               >
                 {m.label}
@@ -135,21 +135,31 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
             defaultValue={60}
             onChange={(v) => onUpdateTuringUi({ liquifyRate: v })}
           />
-          <TuringSwitch
-            label="固定边缘"
-            checked={turingUi.liquifyPinEdges}
-            onChange={(v) => {
-              onUpdateTuringUi({ liquifyPinEdges: v });
-              onLiquifyAction?.('pinEdges', v);
-            }}
-          />
-          <TuringSwitch
-            label="显示网格"
-            checked={turingUi.liquifyShowMesh}
-            onChange={(v) => onUpdateTuringUi({ liquifyShowMesh: v })}
-          />
+          <div className="space-y-1">
+            <TuringSwitch
+              label="固定边缘"
+              checked={turingUi.liquifyPinEdges}
+              onChange={(v) => {
+                onUpdateTuringUi({ liquifyPinEdges: v });
+                onLiquifyAction?.('pinEdges', v);
+              }}
+            />
+            <TuringSwitch
+              label="显示保护蒙版"
+              checked={turingUi.liquifyShowMask}
+              onChange={(v) => {
+                onUpdateTuringUi({ liquifyShowMask: v });
+                onLiquifyAction?.('showMask');
+              }}
+            />
+            <TuringSwitch
+              label="显示变形网格"
+              checked={turingUi.liquifyShowMesh}
+              onChange={(v) => onUpdateTuringUi({ liquifyShowMesh: v })}
+            />
+          </div>
           <div className="space-y-1 pt-0.5">
-            <div className="text-[10px] text-pm-text-3">AI 一键保护</div>
+            <div className="text-[10px] text-pm-text-3">AI 一键保护 / 冻结蒙版</div>
             <div className="grid grid-cols-3 gap-1">
               <button
                 type="button"
@@ -160,10 +170,31 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               </button>
               <button
                 type="button"
+                onClick={() => onLiquifyAction?.('freezeOrgans')}
+                className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 text-[10px]"
+              >
+                保护五官
+              </button>
+              <button
+                type="button"
+                onClick={() => onLiquifyAction?.('freezePerson')}
+                className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 text-[10px]"
+              >
+                保护人物
+              </button>
+              <button
+                type="button"
                 onClick={() => onLiquifyAction?.('freezeBackground')}
                 className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 text-[10px]"
               >
                 保护背景
+              </button>
+              <button
+                type="button"
+                onClick={() => onLiquifyAction?.('invertFreeze')}
+                className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 text-[10px]"
+              >
+                反选冻结
               </button>
               <button
                 type="button"
@@ -174,6 +205,33 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 清除冻结
               </button>
             </div>
+          </div>
+          <div className="grid grid-cols-2 gap-1 pt-0.5">
+            <button
+              type="button"
+              disabled={!liquifyStatus?.active}
+              onClick={() => onLiquifyAction?.('scaleWarp', 0.5)}
+              title="将当前全部液化变形幅度等比减弱 50%"
+              className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-1 text-[10px]"
+            >
+              全局减弱 50%
+            </button>
+            <button
+              type="button"
+              disabled={!liquifyStatus?.active}
+              onPointerDown={(e) => {
+                if (e.button !== 0) return;
+                e.stopPropagation();
+                onLiquifyAction?.('compareStart');
+              }}
+              onPointerUp={() => onLiquifyAction?.('compareEnd')}
+              onPointerLeave={() => onLiquifyAction?.('compareEnd')}
+              onPointerCancel={() => onLiquifyAction?.('compareEnd')}
+              title="按住实时对比液化前原图（快捷键 \\）"
+              className="py-1 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-1 text-[10px] select-none"
+            >
+              按住对比
+            </button>
           </div>
           <div className="grid grid-cols-3 gap-1 pt-0.5">
             <button
@@ -202,7 +260,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
             </button>
           </div>
           <p className="text-[10px] text-pm-text-muted leading-snug">
-            快捷键：[ / ] 调大小，按住 Alt 反向旋转/缩放。
+            [ / ] 调大小 · Shift+[ / ] 调压力 · Space 抓手 · \ 对比 · Ctrl+Z 撤销 · Alt 反向
           </p>
           <div className="grid grid-cols-2 gap-1.5 pt-0.5">
             <button
@@ -235,7 +293,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
           className="w-60 rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-3 space-y-2 text-xs backdrop-blur"
         >
           <div className="flex items-center justify-between">
-            <span className="font-medium text-white">
+            <span className="font-medium text-pm-text-1">
               修补 / 仿制图章
               {repairStatus && repairStatus.count > 0 && (
                 <span className="ml-1.5 text-[10px] text-pm-accent font-normal">
@@ -246,7 +304,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
             <button
               type="button"
               onClick={() => onCanvasToolChange('none')}
-              className="text-pm-text-muted hover:text-white"
+              className="text-pm-text-muted hover:text-pm-text-1"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -268,8 +326,8 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 }}
                 className={`py-1 rounded text-[10px] border transition ${
                   turingUi.repairMode === m.id
-                    ? 'border-pm-accent bg-pm-accent-soft text-white'
-                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2'
+                    ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                 }`}
               >
                 {m.label}
@@ -295,8 +353,8 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                     onClick={() => onUpdateTuringUi({ repairBlendMode: b.id })}
                     className={`py-0.5 rounded text-[10px] border transition ${
                       turingUi.repairBlendMode === b.id
-                        ? 'border-pm-accent bg-pm-accent-soft text-white'
-                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2'
+                        ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                     }`}
                   >
                     {b.label}
@@ -479,7 +537,7 @@ export const TopRightPresets: React.FC<TopRightPresetsProps> = React.memo(
                 value={presetName}
                 onChange={(e) => setPresetName(e.target.value)}
                 placeholder="新预设名称..."
-                className="flex-1 min-w-0 bg-pm-surface-0 border border-pm-border focus:border-pm-accent rounded px-2 py-1 text-xs outline-none text-white"
+                className="flex-1 min-w-0 bg-pm-surface-0 border border-pm-border focus:border-pm-accent rounded px-2 py-1 text-xs outline-none text-pm-text-1"
               />
               <button
                 type="submit"

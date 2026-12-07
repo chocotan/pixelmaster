@@ -36,26 +36,26 @@ const CHANNELS = [
   {
     id: 1,
     label: 'R',
-    color: '#F2545B',
-    histFill: 'rgba(255,255,255,0.14)',
-    tintTopLeft: 'rgba(220,66,62,0.38)',
-    tintBottomRight: 'rgba(32,168,148,0.38)',
+    color: '#E5424A',
+    histFill: 'var(--pm-curve-hist-ch)',
+    tintTopLeft: 'rgba(220,66,62,0.28)',
+    tintBottomRight: 'rgba(32,168,148,0.28)',
   },
   {
     id: 2,
     label: 'G',
-    color: '#3FD068',
-    histFill: 'rgba(255,255,255,0.14)',
-    tintTopLeft: 'rgba(82,178,72,0.35)',
-    tintBottomRight: 'rgba(176,66,166,0.35)',
+    color: '#25B853',
+    histFill: 'var(--pm-curve-hist-ch)',
+    tintTopLeft: 'rgba(82,178,72,0.26)',
+    tintBottomRight: 'rgba(176,66,166,0.26)',
   },
   {
     id: 3,
     label: 'B',
-    color: '#4D90F8',
-    histFill: 'rgba(255,255,255,0.14)',
-    tintTopLeft: 'rgba(64,128,232,0.38)',
-    tintBottomRight: 'rgba(196,166,44,0.35)',
+    color: '#3478E8',
+    histFill: 'var(--pm-curve-hist-ch)',
+    tintTopLeft: 'rgba(64,128,232,0.28)',
+    tintBottomRight: 'rgba(196,166,44,0.26)',
   },
 ] as const;
 
@@ -541,9 +541,9 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
         >
           <defs>
             <linearGradient id={`${gradId}-base`} x1="0" y1="1" x2="1" y2="0">
-              <stop offset="0%" stopColor="#19191C" />
-              <stop offset="50%" stopColor="#26262B" />
-              <stop offset="100%" stopColor="#323238" />
+              <stop offset="0%" stopColor="var(--pm-curve-bg-0)" />
+              <stop offset="50%" stopColor="var(--pm-curve-bg-1)" />
+              <stop offset="100%" stopColor="var(--pm-curve-bg-2)" />
             </linearGradient>
             <linearGradient id={`${gradId}-tint`} x1="0" y1="0" x2="1" y2="1">
               <stop offset="0%" stopColor={activeChannel.tintTopLeft} />
@@ -561,7 +561,7 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
               y="0"
               width={zoneBounds.w}
               height="256"
-              fill="rgba(255,255,255,0.045)"
+              fill="var(--pm-curve-zone)"
             />
           )}
           {histPaths && (

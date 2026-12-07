@@ -1,17 +1,21 @@
 import React, { useMemo, useState } from 'react';
-import { Link2, SlidersHorizontal, Wand2 } from 'lucide-react';
+import { SlidersHorizontal, Wand2 } from 'lucide-react';
 import type { AdjustParams, AiAnalysisSummary } from '../../types/editor';
-import { type RoleCategory, type TuringUiState } from '../../state/turingUiState';
+import { type TuringUiState } from '../../state/turingUiState';
 import {
   collectControlDefaults,
   collectSectionDefaults,
+  EYELIGHT_PRESETS,
   FACE_RESHAPE_TABS,
+  HAIR_COLOR_PRESETS,
   PORTRAIT_SECTIONS_BOTTOM,
   PORTRAIT_SECTIONS_TOP,
+  SKIN_TONE_PRESETS,
   type NumericParamKey,
   type PortraitControlDef,
   type PortraitSectionDef,
 } from '../../schema/portraitSchema';
+import { applyFacialPreset, FACIAL_PRESETS } from '../../schema/facialPresets';
 import { LinkedPairSlider, ResetSlider, TuringSwitch } from '../ResetSlider';
 import { AccordionSection, ClearSectionIcon } from './InspectorCommon';
 
@@ -25,16 +29,6 @@ interface PortraitTabProps {
   onParamsChange: (next: AdjustParams, commit: boolean, field?: string) => void;
   onRunAiAnalysis: () => void;
 }
-
-const ROLE_BUTTONS: Array<{ id: RoleCategory; label: string }> = [
-  { id: 'female', label: '女' },
-  { id: 'male', label: '男' },
-  { id: 'child', label: '儿童' },
-  { id: 'elderFemale', label: '长辈女' },
-  { id: 'elderMale', label: '长辈男' },
-  { id: 'single', label: '单人' },
-  { id: 'all', label: '全选' },
-];
 
 const SubGroupLabel: React.FC<{ title: string; first?: boolean }> = ({ title, first }) => (
   <div
@@ -73,6 +67,9 @@ function resetPatch(entries: Array<[NumericParamKey, number]>): Partial<AdjustPa
 const FACE_ALL_DEFAULTS: Array<[NumericParamKey, number]> = [
   ...FACE_RESHAPE_TABS.flatMap((t) => collectControlDefaults(t.controls)),
   ['symLiquify', 0],
+  ['dianxiaba', 0],
+  ['shouxiaba', 0],
+  ['noseRoot', 0],
 ];
 
 export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
@@ -90,8 +87,10 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       blemish: true,
       skin: true,
       face: false,
+      makeup: false,
       eye: false,
-      teethExpr: false,
+      expression: false,
+      teeth: false,
       hair: false,
       hand: false,
       body: false,
@@ -99,6 +98,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
     const [faceSubTab, setFaceSubTab] = useState<'face' | 'eyes' | 'nose' | 'mouth' | 'eyebrow'>(
       'face',
     );
+    const [facePresetId, setFacePresetId] = useState<number>(0);
+    const [facePresetStrength, setFacePresetStrength] = useState<number>(100);
     const [subExpand, setSubExpand] = useState<Record<string, boolean>>({});
     const [roleFixTip, setRoleFixTip] = useState(false);
 
@@ -122,6 +123,273 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       const step = ctrl.step ?? 1;
       const hasChildren = Boolean(ctrl.children && ctrl.children.length > 0 && ctrl.subKey);
       const subOpen = ctrl.subKey ? Boolean(subExpand[ctrl.subKey]) : false;
+
+      if (ctrl.kind === 'skinPreset') {
+        const selectedId = Math.round(params.skinTonePreset);
+        return (
+          <div key={ctrl.key} className="py-1 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-pm-text-2">
+              <span>{ctrl.label}</span>
+              <span className="text-[10px] text-pm-text-3">
+                {SKIN_TONE_PRESETS.find((p) => p.id === selectedId)?.label ?? '原色'}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 gap-1">
+              {SKIN_TONE_PRESETS.map((preset) => {
+                const active = selectedId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      onParamsChange(
+                        {
+                          ...params,
+                          skinTonePreset: preset.id,
+                          skinTonePresetAmount:
+                            preset.id === 0
+                              ? 0
+                              : params.skinTonePresetAmount > 0
+                                ? params.skinTonePresetAmount
+                                : 50,
+                        },
+                        true,
+                        'skinTonePreset',
+                      )
+                    }
+                    className={`h-6 px-1.5 rounded text-[10px] border flex items-center gap-1 transition ${
+                      active
+                        ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
+                    }`}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
+                      style={{
+                        backgroundColor:
+                          preset.id === 0 ? 'transparent' : preset.swatch,
+                      }}
+                    />
+                    <span className="truncate">{preset.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      }
+
+      if (ctrl.kind === 'hairColorPreset') {
+        const selectedId = Math.round(params.hairColorPreset);
+        return (
+          <div key={ctrl.key} className="py-1 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-pm-text-2">
+              <span>{ctrl.label}</span>
+              <span className="text-[10px] text-pm-text-3">
+                {HAIR_COLOR_PRESETS.find((p) => p.id === selectedId)?.label ?? '原色'}
+              </span>
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {HAIR_COLOR_PRESETS.map((preset) => {
+                const active = selectedId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      onParamsChange(
+                        {
+                          ...params,
+                          hairColorPreset: preset.id,
+                          hairColorAmount:
+                            preset.id === 0
+                              ? 0
+                              : params.hairColorAmount > 0
+                                ? params.hairColorAmount
+                                : 60,
+                        },
+                        true,
+                        'hairColorPreset',
+                      )
+                    }
+                    className={`h-6 px-1 rounded text-[10px] border flex items-center gap-1 transition ${
+                      active
+                        ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
+                    }`}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
+                      style={{
+                        backgroundColor: preset.id === 0 ? 'transparent' : preset.swatch,
+                      }}
+                    />
+                    <span className="truncate">{preset.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      }
+
+      if (ctrl.kind === 'eyelightPreset') {
+        const selectedId = Math.round(params.eyelightPreset);
+        return (
+          <div key={ctrl.key} className="py-1 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-pm-text-2">
+              <span>{ctrl.label}</span>
+              <span className="text-[10px] text-pm-text-3">
+                {EYELIGHT_PRESETS.find((p) => p.id === selectedId)?.label ?? '无'}
+              </span>
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {EYELIGHT_PRESETS.map((preset) => {
+                const active = selectedId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      onParamsChange(
+                        {
+                          ...params,
+                          eyelightPreset: preset.id,
+                          eyelightAmount:
+                            preset.id === 0
+                              ? 0
+                              : params.eyelightAmount > 0
+                                ? params.eyelightAmount
+                                : 65,
+                        },
+                        true,
+                        'eyelightPreset',
+                      )
+                    }
+                    className={`h-6 px-1 rounded text-[10px] border transition truncate ${
+                      active
+                        ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            {selectedId > 0 && ctrl.children && (
+              <div className="pl-2.5 border-l border-pm-border space-y-0.5">
+                {ctrl.children.map((child) => renderControl(child))}
+              </div>
+            )}
+          </div>
+        );
+      }
+
+      if (ctrl.kind === 'skinPicker') {
+        const hex = `#${[params.skinPickerR, params.skinPickerG, params.skinPickerB]
+          .map((c) => Math.max(0, Math.min(255, Math.round(c))).toString(16).padStart(2, '0'))
+          .join('')}`;
+        return (
+          <div key={ctrl.key} className="py-1 space-y-1">
+            <div className="flex items-center justify-between text-[11px] text-pm-text-2">
+              <span>{ctrl.label}</span>
+              <label className="flex items-center gap-1.5 cursor-pointer text-[10px] text-pm-text-3">
+                <input
+                  type="color"
+                  value={hex}
+                  onChange={(e) => {
+                    const v = e.target.value.replace('#', '');
+                    const r = parseInt(v.slice(0, 2), 16) || 226;
+                    const g = parseInt(v.slice(2, 4), 16) || 184;
+                    const b = parseInt(v.slice(4, 6), 16) || 162;
+                    onParamsChange(
+                      {
+                        ...params,
+                        skinPickerR: r,
+                        skinPickerG: g,
+                        skinPickerB: b,
+                        skinPickerAmount: params.skinPickerAmount > 0 ? params.skinPickerAmount : 50,
+                      },
+                      true,
+                      'skinPicker',
+                    );
+                  }}
+                  className="w-5 h-5 rounded border border-pm-border bg-transparent cursor-pointer"
+                />
+                <span className="font-mono uppercase">{hex}</span>
+              </label>
+            </div>
+            <ResetSlider
+              label="吸管肤色统一"
+              isAi
+              value={params.skinPickerAmount}
+              min={0}
+              max={100}
+              step={1}
+              defaultValue={0}
+              onChange={(v, c) =>
+                onParamsChange({ ...params, skinPickerAmount: v }, c, 'skinPickerAmount')
+              }
+            />
+          </div>
+        );
+      }
+
+      if (ctrl.kind === 'makeupSwatch' && ctrl.swatches && ctrl.amountKey) {
+        const selectedId = Math.round(params[ctrl.key]);
+        const amountKey = ctrl.amountKey;
+        return (
+          <div key={ctrl.key} className="py-1 space-y-1.5">
+            <div className="flex items-center justify-between text-[11px] text-pm-text-2">
+              <span>{ctrl.label}</span>
+              <span className="text-[10px] text-pm-text-3">
+                {ctrl.swatches.find((p) => p.id === selectedId)?.label ?? '无'}
+              </span>
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {ctrl.swatches.map((preset) => {
+                const active = selectedId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      onParamsChange(
+                        {
+                          ...params,
+                          [ctrl.key]: preset.id,
+                          [amountKey]:
+                            preset.id === 0
+                              ? 0
+                              : params[amountKey] > 0
+                                ? params[amountKey]
+                                : 55,
+                        },
+                        true,
+                        ctrl.key,
+                      )
+                    }
+                    className={`h-6 px-1 rounded text-[10px] border flex items-center gap-1 transition ${
+                      active
+                        ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
+                    }`}
+                  >
+                    <span
+                      className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
+                      style={{
+                        backgroundColor: preset.id === 0 ? 'transparent' : preset.swatch,
+                      }}
+                    />
+                    <span className="truncate">{preset.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      }
 
       if (ctrl.kind === 'switch') {
         return (
@@ -212,7 +480,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
                 type="button"
                 disabled={!hasPhoto || aiBusy}
                 onClick={onRunAiAnalysis}
-                className="h-6 px-2 rounded bg-pm-surface-3 hover:bg-[#3A202A] disabled:opacity-40 border border-pm-accent/70 text-pm-accent text-[10px] font-medium flex items-center gap-1 transition"
+                className="h-6 px-2 rounded bg-pm-surface-3 hover:bg-pm-accent-soft disabled:opacity-40 border border-pm-accent/70 text-pm-accent text-[10px] font-medium flex items-center gap-1 transition"
               >
                 <Wand2 className="w-2.5 h-2.5" />
                 <span>{aiBusy ? '分析中...' : aiSummary ? '重新分析' : 'AI 分析'}</span>
@@ -228,36 +496,38 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             </div>
           )}
 
-          <div className="grid grid-cols-4 gap-1">
-            {ROLE_BUTTONS.map((r) => {
-              const active = turingUi.roleCategory === r.id;
-              return (
-                <button
-                  key={r.id}
-                  type="button"
-                  onClick={() => onUpdateTuringUi({ roleCategory: r.id })}
-                  className={`py-1 rounded text-[11px] border transition ${
-                    active
-                      ? 'border-[#ECECEF] bg-pm-hover text-white font-medium'
-                      : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-pm-text-1'
-                  }`}
-                >
-                  {r.label}
-                </button>
-              );
-            })}
+          <div className="flex flex-wrap items-center gap-1">
             <button
               type="button"
-              onClick={() => onUpdateTuringUi({ roleLinked: !turingUi.roleLinked })}
-              title="联动人物角色参数"
-              className={`py-1 rounded border flex items-center justify-center transition ${
-                turingUi.roleLinked
-                  ? 'border-pm-accent bg-pm-accent-soft text-pm-accent'
-                  : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
+              onClick={() => onParamsChange({ ...params, activeFace: -1 }, true, 'activeFace')}
+              className={`px-2 py-1 rounded text-[11px] border transition ${
+                Math.round(params.activeFace) < 0
+                  ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                  : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-pm-text-1'
               }`}
             >
-              <Link2 className="w-3 h-3" />
+              全部人物{aiSummary && aiSummary.facesCount > 0 ? ` (${aiSummary.facesCount})` : ''}
             </button>
+            {aiSummary &&
+              Array.from({ length: aiSummary.facesCount }).map((_, idx) => {
+                const active = Math.round(params.activeFace) === idx;
+                return (
+                  <button
+                    key={idx}
+                    type="button"
+                    onClick={() =>
+                      onParamsChange({ ...params, activeFace: idx }, true, 'activeFace')
+                    }
+                    className={`px-2 py-1 rounded text-[11px] border transition ${
+                      active
+                        ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-pm-text-1'
+                    }`}
+                  >
+                    人物 #{idx + 1}
+                  </button>
+                );
+              })}
           </div>
 
           <div className="flex items-center justify-between text-[10px] pt-0.5">
@@ -268,26 +538,6 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
               </span>
             ) : (
               <span className="text-pm-text-muted">未运行 AI 分析，部分人像功能需先分析</span>
-            )}
-            {aiSummary && aiSummary.facesCount > 0 && (
-              <select
-                value={Math.round(params.activeFace)}
-                onChange={(e) =>
-                  onParamsChange(
-                    { ...params, activeFace: Number.parseInt(e.target.value, 10) },
-                    true,
-                    'activeFace',
-                  )
-                }
-                className="h-5 bg-pm-stage border border-pm-border rounded px-1.5 text-[10px] text-pm-text-1 outline-none"
-              >
-                <option value={-1}>全部人脸 ({aiSummary.facesCount})</option>
-                {Array.from({ length: aiSummary.facesCount }).map((_, idx) => (
-                  <option key={idx} value={idx}>
-                    人脸 #{idx + 1}
-                  </option>
-                ))}
-              </select>
             )}
           </div>
         </div>
@@ -311,6 +561,55 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             </div>
           }
         >
+          <div className="pb-2 mb-1.5 border-b border-pm-border space-y-1.5">
+            <div className="flex items-center justify-between text-[10px] text-pm-text-3">
+              <span>脸型预设</span>
+              <span>{FACIAL_PRESETS.find((p) => p.id === facePresetId)?.label ?? '无'}</span>
+            </div>
+            <div className="grid grid-cols-4 gap-1">
+              {FACIAL_PRESETS.map((preset) => {
+                const active = facePresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => {
+                      const nextStrength = preset.id === 0 ? 100 : facePresetStrength;
+                      setFacePresetId(preset.id);
+                      if (preset.id === 0) setFacePresetStrength(100);
+                      onParamsChange(
+                        applyFacialPreset(params, preset.id, nextStrength),
+                        true,
+                        'facialPreset',
+                      );
+                    }}
+                    className={`h-6 px-1 rounded text-[10px] border transition truncate ${
+                      active
+                        ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                        : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+            {facePresetId > 0 && (
+              <ResetSlider
+                label="预设程度"
+                value={facePresetStrength}
+                min={0}
+                max={100}
+                step={1}
+                defaultValue={100}
+                onChange={(v, commit) => {
+                  setFacePresetStrength(v);
+                  onParamsChange(applyFacialPreset(params, facePresetId, v), commit, 'facialPreset');
+                }}
+              />
+            )}
+          </div>
+
           <div className="grid grid-cols-5 gap-1 pt-0.5 pb-1.5">
             {FACE_RESHAPE_TABS.map((t) => (
               <button
@@ -319,8 +618,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
                 onClick={() => setFaceSubTab(t.id)}
                 className={`py-1 rounded text-[11px] border transition ${
                   faceSubTab === t.id
-                    ? 'border-pm-accent bg-pm-accent-soft text-white font-medium'
-                    : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
+                    ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
+                    : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-pm-text-1'
                 }`}
               >
                 {t.label}
@@ -332,7 +631,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
 
           <div className="pt-1.5 mt-1 border-t border-pm-border">
             <TuringSwitch
-              label="对称液化（适用证件照）"
+              label="对称液化"
               hint="自动对称修正左右脸颊与五官比例"
               checked={params.symLiquify > 0.5}
               onChange={(v) =>

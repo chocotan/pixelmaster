@@ -69,6 +69,9 @@ pub struct AiInpaintPatch {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+    /// Optional original alpha snapshot (lazily populated on first erase-back stroke)
+    /// so post-apply mask erase-back supports both Subtract (restore original) and Add (restore erased).
+    pub base_alpha: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +136,108 @@ impl RepairState {
         self.redo_ops.clear();
         self.revision = self.revision.wrapping_add(1);
         true
+    }
+
+    /// True if the most recent repair op is a batch of AI inpaint patches.
+    pub fn has_recent_ai_patches(&self) -> bool {
+        matches!(self.ops.last(), Some(RepairOp::AiPatches(p)) if !p.is_empty())
+    }
+
+    /// Post-apply mask erase-back brush on the most recent AI inpaint patch batch:
+    /// - `restore == false`: paint back original photo pixels (reduce patch alpha toward 0)
+    /// - `restore == true`: bring back the AI-erased pixels (restore patch alpha toward `base_alpha`)
+    pub fn erase_back_last_ai_patch(
+        &mut self,
+        points: &[[f32; 2]],
+        radius: f32,
+        feather: f32,
+        opacity: f32,
+        restore: bool,
+    ) -> bool {
+        if points.is_empty() || !radius.is_finite() {
+            return false;
+        }
+        let Some(RepairOp::AiPatches(patches)) = self.ops.last_mut() else {
+            return false;
+        };
+        let r_norm = radius.clamp(0.002, 0.35);
+        let feather_c = feather.clamp(0.0, 1.0);
+        let opacity_c = opacity.clamp(0.01, 1.0);
+        let mut modified = false;
+
+        for patch in patches.iter_mut() {
+            if patch.width == 0 || patch.height == 0 {
+                continue;
+            }
+            let [nx0, ny0, nx1, ny1] = patch.rect_norm;
+            let nw = (nx1 - nx0).max(1e-6);
+            let nh = (ny1 - ny0).max(1e-6);
+
+            // Quick bounding check against stroke polyline
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for p in points {
+                min_x = min_x.min(p[0]);
+                min_y = min_y.min(p[1]);
+                max_x = max_x.max(p[0]);
+                max_y = max_y.max(p[1]);
+            }
+            if max_x + r_norm < nx0 || min_x - r_norm > nx1 || max_y + r_norm < ny0 || min_y - r_norm > ny1 {
+                continue;
+            }
+
+            if patch.base_alpha.is_none() {
+                let mut orig = Vec::with_capacity((patch.width * patch.height) as usize);
+                for chunk in patch.rgba.chunks_exact(4) {
+                    orig.push(chunk[3]);
+                }
+                patch.base_alpha = Some(orig);
+            }
+            let base_alpha = patch.base_alpha.as_ref().unwrap();
+            let pw = patch.width as usize;
+            let ph = patch.height as usize;
+            let inner_r = r_norm * (1.0 - feather_c * 0.85);
+
+            for py in 0..ph {
+                let ny = ny0 + ((py as f32 + 0.5) / ph as f32) * nh;
+                if ny + r_norm < min_y || ny - r_norm > max_y {
+                    continue;
+                }
+                for px in 0..pw {
+                    let nx = nx0 + ((px as f32 + 0.5) / pw as f32) * nw;
+                    if nx + r_norm < min_x || nx - r_norm > max_x {
+                        continue;
+                    }
+                    let d = dist_to_polyline(nx, ny, points);
+                    if d >= r_norm {
+                        continue;
+                    }
+                    let w = if feather_c <= 1e-4 {
+                        opacity_c
+                    } else {
+                        (1.0 - smoothstep(inner_r, r_norm, d)) * opacity_c
+                    };
+                    if w <= 1e-4 {
+                        continue;
+                    }
+                    let idx = py * pw + px;
+                    let cur = patch.rgba[idx * 4 + 3] as f32;
+                    let target = if restore { base_alpha[idx] as f32 } else { 0.0 };
+                    let next = (cur + (target - cur) * w).round().clamp(0.0, 255.0) as u8;
+                    if next != patch.rgba[idx * 4 + 3] {
+                        patch.rgba[idx * 4 + 3] = next;
+                        modified = true;
+                    }
+                }
+            }
+        }
+
+        if modified {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        modified
     }
 
     /// Add a repair stroke. If `source_offset` is `None` and a reference RGBA frame is available,
@@ -301,6 +406,7 @@ impl RepairState {
                                             width: w,
                                             height: h,
                                             rgba,
+                                            base_alpha: None,
                                         });
                                     }
                                 }

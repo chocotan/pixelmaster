@@ -25,7 +25,7 @@ int main() {
     {{0,0,1},0,0,5,-60,-40,20,{-.0397633314f,.1093084514f,.5152873993f}},
     {{.4f,.15f,.07f},0,0,1,20,40,-30,{.4156579077f,.1076852679f,.0149881691f}},
   };
-  Buffer<float> rgb(3), parameters(1792);
+  Buffer<float> rgb(3), parameters(1920);
   ImageParam input(Float(32), 1), p(Float(32), 1);
   auto lab = composition::lightcraft_lab(input(0), input(1), input(2));
   Var c;

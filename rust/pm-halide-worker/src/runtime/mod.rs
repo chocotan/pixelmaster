@@ -187,6 +187,14 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn pm_u4_source_cache_load_warp_field(
+        handle: *mut c_void,
+        warp_xy: *const f32,
+        width: u32,
+        height: u32,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
     fn pm_u4_source_cache_load_local_tone(
         handle: *mut c_void,
         slot: u32,

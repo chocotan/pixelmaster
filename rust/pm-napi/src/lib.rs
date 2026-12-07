@@ -17,16 +17,30 @@ use dto::{
 };
 use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use pm_sdk::{CancellationToken, ExportOptions, PreviewOptions, SdkConfig, Session};
+use pm_sdk::{
+    compute_warp_grid_for_analysis, CancellationToken, ExportOptions, PhotoAnalysisHandle,
+    PreviewOptions, SdkConfig, Session,
+};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, RwLock},
 };
+
+#[napi(object)]
+#[derive(Clone, Debug)]
+pub struct ProgressDto {
+    pub operation: String,
+    pub stage: String,
+    pub fraction: f64,
+    pub seq: u32,
+}
 
 #[napi]
 pub struct PixelMasterBridge {
     state: Arc<Mutex<Session>>,
+    analysis_snapshot: Arc<RwLock<Option<PhotoAnalysisHandle>>>,
     cancel: CancellationToken,
+    progress: Arc<Mutex<Option<ProgressDto>>>,
 }
 
 impl PixelMasterBridge {
@@ -35,11 +49,24 @@ impl PixelMasterBridge {
         op: impl FnOnce(&mut Session) -> anyhow::Result<T> + Send + 'static,
     ) -> Result<T> {
         let state = self.state.clone();
+        let snapshot = self.analysis_snapshot.clone();
         tokio::task::spawn_blocking(move || {
             let mut session = state
                 .lock()
                 .map_err(|_| anyhow!("SDK session lock poisoned"))?;
-            op(&mut session)
+            let result = op(&mut session);
+            let latest = session.analysis_snapshot();
+            if let Ok(mut guard) = snapshot.write() {
+                let same = match (guard.as_ref(), latest.as_ref()) {
+                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if !same {
+                    *guard = latest;
+                }
+            }
+            result
         })
         .await
         .map_err(napi_err)?
@@ -55,11 +82,27 @@ impl PixelMasterBridge {
             Some(json) => serde_json::from_str::<SdkConfig>(&json).map_err(napi_err)?,
             None => SdkConfig::from_environment(),
         };
-        let session = Session::new(config).map_err(napi_err)?;
+        let mut session = Session::new(config).map_err(napi_err)?;
         let cancel = session.cancellation_token();
+        let analysis_snapshot = Arc::new(RwLock::new(session.analysis_snapshot()));
+        let progress: Arc<Mutex<Option<ProgressDto>>> = Arc::new(Mutex::new(None));
+        let progress_writer = progress.clone();
+        session.set_progress_handler(Some(Arc::new(move |ev| {
+            if let Ok(mut guard) = progress_writer.lock() {
+                let next_seq = guard.as_ref().map(|p| p.seq.wrapping_add(1)).unwrap_or(1);
+                *guard = Some(ProgressDto {
+                    operation: ev.operation,
+                    stage: ev.stage,
+                    fraction: ev.fraction as f64,
+                    seq: next_seq,
+                });
+            }
+        })));
         Ok(Self {
             state: Arc::new(Mutex::new(session)),
+            analysis_snapshot,
             cancel,
+            progress,
         })
     }
 
@@ -71,6 +114,18 @@ impl PixelMasterBridge {
     #[napi]
     pub fn reset_cancellation(&self) {
         self.cancel.reset();
+    }
+
+    #[napi]
+    pub fn get_progress(&self) -> Option<ProgressDto> {
+        self.progress.lock().ok().and_then(|g| g.clone())
+    }
+
+    #[napi]
+    pub fn clear_progress(&self) {
+        if let Ok(mut g) = self.progress.lock() {
+            *g = None;
+        }
     }
 
     #[napi]
@@ -290,13 +345,23 @@ impl PixelMasterBridge {
         grid_w: u32,
         grid_h: u32,
     ) -> Result<Option<WarpGridOutput>> {
-        self.with_session(move |s| {
+        let analysis = self
+            .analysis_snapshot
+            .read()
+            .map_err(|_| napi_err("analysis snapshot lock poisoned"))?
+            .clone();
+        let Some(analysis) = analysis else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || {
             let base_p = parse_params(&base_params_json)?;
             let live_p = parse_params(&live_params_json)?;
-            Ok(s.compute_warp_grid(&base_p, &live_p, grid_w, grid_h)?
-                .map(warp_grid_output))
+            let grid = compute_warp_grid_for_analysis(&analysis, &base_p, &live_p, grid_w, grid_h)?;
+            Ok::<_, anyhow::Error>(Some(warp_grid_output(grid)))
         })
         .await
+        .map_err(napi_err)?
+        .map_err(|error| napi_err(format!("{error:#}")))
     }
 
     #[napi]

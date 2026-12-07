@@ -7,7 +7,9 @@
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
-pub const IDLE_TRIM: Duration = Duration::from_secs(3);
+// Keep active GPU caches warm for 3 minutes between edits (matches darktable/Lightroom)
+// instead of wiping source/mips/masks every 3 seconds of pause.
+pub const IDLE_TRIM: Duration = Duration::from_secs(180);
 pub const MIN_BUDGET: usize = 64 << 20;
 pub const DEFAULT_CAP: usize = 3 << 29;
 

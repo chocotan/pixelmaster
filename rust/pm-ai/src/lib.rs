@@ -12,6 +12,7 @@ pub mod analysis_cache;
 pub mod analyzer;
 pub mod body_parser;
 pub mod depth;
+pub mod face_flow;
 pub mod inpaint;
 pub mod denoise;
 pub mod landmark;

@@ -182,19 +182,26 @@ pub fn combine_passerby_masks(
     let mut combined = GrayImage::new(width, height);
     for (m, bbox) in passerby_masks {
         let (mw, mh) = m.dimensions();
-        let shadow_extra_y = (((bbox[3] - bbox[1]) * height as f32) * 0.045)
+        let shadow_extra_y = (((bbox[3] - bbox[1]) * height as f32) * 0.06)
             .round()
-            .clamp(3.0, 20.0) as u32;
+            .clamp(4.0, 28.0) as u32;
+        let shadow_extra_x = (((bbox[2] - bbox[0]) * width as f32) * 0.03)
+            .round()
+            .clamp(3.0, 14.0) as u32;
+        let foot_start = ((bbox[1] + (bbox[3] - bbox[1]) * 0.85) * height as f32) as u32;
         for y in 0..height.min(mh) {
             for x in 0..width.min(mw) {
                 if m.get_pixel(x, y)[0] > 127 {
                     combined.put_pixel(x, y, image::Luma([255]));
-                    // Extend slightly downward along feet/ground contact for cast shadow
-                    let foot_start = ((bbox[1] + (bbox[3] - bbox[1]) * 0.88) * height as f32) as u32;
+                    // Extend downward and slightly sideways along feet/ground contact for cast shadows
                     if y >= foot_start {
                         let y_end = (y + shadow_extra_y).min(height - 1);
+                        let x_lo = x.saturating_sub(shadow_extra_x);
+                        let x_hi = (x + shadow_extra_x).min(width - 1);
                         for sy in (y + 1)..=y_end {
-                            combined.put_pixel(x, sy, image::Luma([255]));
+                            for sx in x_lo..=x_hi {
+                                combined.put_pixel(sx, sy, image::Luma([255]));
+                            }
                         }
                     }
                 }

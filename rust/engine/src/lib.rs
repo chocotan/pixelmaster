@@ -338,6 +338,9 @@ pub struct AdjustParams {
     pub retouch_textured: f32,
     pub retouch_neutral_gray: f32,
     pub retouch_blemish: f32,
+    pub retouch_acne: f32,            // 0..100 祛痘子项（默认100）
+    pub retouch_spot: f32,            // 0..100 祛斑子项（默认100）
+    pub retouch_blemish_texture: f32, // 0..100 祛斑祛痘质感保留（默认0）
     pub retouch_flw: f32,
     pub retouch_face_skin_unify: f32,
     #[serde(rename = "retouchBodyHLSmooth")]
@@ -394,6 +397,12 @@ pub struct AdjustParams {
     pub eye_bright: f32,   // 0..100 亮眼
     pub eye_red: f32,      // 0..100 祛红血丝
     pub face_slim: f32,    // -100..100 瘦脸
+    #[serde(default)]
+    pub face_slim_left: f32, // -100..100 左脸独立瘦脸偏移
+    #[serde(default)]
+    pub face_slim_right: f32, // -100..100 右脸独立瘦脸偏移
+    #[serde(default)]
+    pub face_fluency: f32, // 0..100 面部流畅度
     pub face_small: f32,   // -100..100 小脸
     pub v_face: f32,       // -100..100 V脸
     pub chin_len: f32,     // -100..100 下巴长短
@@ -483,6 +492,165 @@ pub struct AdjustParams {
     pub portrait_blur: f32,
     pub color_dispersion: f32,
     pub radial_blur: f32,
+    // ---- Track A: Skin, Eye & Makeup Halide extensions ----
+    pub skin_clarity: f32,           // -100..100 皮肤质感-清晰度
+    pub skin_translucency: f32,      // 0..100 肤色透亮
+    pub skin_tone_preset: f32,       // 0..8 肤色选择 (0=无, 1..8=粉白皮..冷棕古铜)
+    pub skin_tone_preset_amount: f32, // 0..100 肤色选择程度
+    pub face_hl_smooth: f32,         // 0..100 高低频磨皮（脸部）
+    pub face_hl_high: f32,           // 0..100 高低频磨皮-高频 (default 55)
+    pub face_hl_low: f32,            // 0..100 高低频磨皮-低频 (default 50)
+    pub face_moisturize: f32,        // 0..100 水润磨皮（脸部）
+    pub body_moisturize: f32,        // 0..100 水润磨皮（身体）
+    pub stereo_highlight: f32,       // 0..100 高光立体
+    pub stereo_shadow: f32,          // 0..100 阴影立体
+    pub brow_enhance: f32,           // 0..100 眉毛增强
+    pub eye_makeup_enhance: f32,     // 0..100 眼妆增强
+    pub eye_makeup_sat: f32,         // -100..100 眼妆-饱和度
+    pub eye_makeup_luma: f32,        // -100..100 眼妆-明度
+    pub eye_makeup_stereo: f32,      // 0..100 眼妆-立体
+    pub lip_enhance: f32,            // 0..100 唇妆增强
+    pub lip_sat: f32,                // -100..100 唇妆-饱和度
+    pub lip_luma: f32,               // -100..100 唇妆-明度
+    pub lip_stereo: f32,             // 0..100 唇妆-立体
+    pub eye_bright_white: f32,       // 0..100 亮眼-眼白提亮 (default 100)
+    pub eye_bright_highlight: f32,   // 0..100 亮眼-眼神光 (default 100)
+    pub eye_bright_pupil: f32,       // 0..100 亮眼-瞳孔增强 (default 100)
+    // ---- Track B: Face Reshape left/right splits & extended face/body warps ----
+    pub v_face_left: f32,
+    pub v_face_right: f32,
+    pub temple_left: f32,
+    pub temple_right: f32,
+    pub face_width_left: f32,
+    pub face_width_right: f32,
+    pub quangu_left: f32,
+    pub quangu_right: f32,
+    pub hegu_left: f32,
+    pub hegu_right: f32,
+    pub chin_sharp_left: f32,
+    pub chin_sharp_right: f32,
+    pub short_face: f32,             // 0..100 短脸
+    pub chin_tuck: f32,              // 0..100 收下巴
+    pub philtrum: f32,               // -100..100 人中
+    pub mid_face: f32,               // -100..100 中庭
+    pub lower_face: f32,             // -100..100 下庭
+    pub forehead_width: f32,         // -100..100 额宽
+    pub forehead_height: f32,        // -100..100 额高
+    pub pupil_size: f32,             // 0..100 放大瞳孔
+    pub eye_pos: f32,                // -100..100 眼高低
+    pub nose_shift: f32,             // -100..100 鼻子偏移
+    pub mouth_shift: f32,            // -100..100 嘴部偏移
+    pub mouth_m: f32,                // 0..100 M唇
+    pub mouth_tilt: f32,             // -100..100 嘴部倾斜
+    pub brow_dist: f32,              // -100..100 眉间距
+    pub brow_shape: f32,             // -100..100 眉型
+    pub body_fluency: f32,           // 0..100 体态流畅
+    pub chest_enlarge: f32,          // -100..100 丰胸
+    pub chest_lift: f32,             // 0..100 挺胸
+    pub shoulder_width: f32,         // -100..100 肩宽
+    pub waist_len: f32,              // -100..100 腰长
+    pub upper_body_len: f32,         // -100..100 上半身长
+    pub long_legs_thigh: f32,        // -100..100 拉大腿
+    pub long_legs_calf: f32,         // -100..100 拉小腿
+    // ---- Track C: AI Retouch extensions (Batch-4) ----
+    pub retouch_bbw: f32,            // 0..100 祛鼻背纹
+    pub retouch_ljw: f32,            // 0..100 祛脸颊纹
+    pub retouch_zzw: f32,            // 0..100 祛嘴周纹
+    pub retouch_yjfg: f32,           // 0..100 眼镜祛反光
+    pub retouch_sypt: f32,           // 0..100 祛双眼皮贴
+    // ---- Track D: Body HLF sub-sliders, Retouch L/R splits & Beard protection, Eye/Brow L/R splits ----
+    pub body_hl_high: f32,           // 0..100 身体高低频-高频 (default 55)
+    pub body_hl_low: f32,            // 0..100 身体高低频-低频 (default 50)
+    pub retouch_flw_left: f32,       // 0..100 祛法令纹-左
+    pub retouch_flw_right: f32,      // 0..100 祛法令纹-右
+    pub retouch_sypt_left: f32,      // 0..100 祛双眼皮贴-左
+    pub retouch_sypt_right: f32,     // 0..100 祛双眼皮贴-右
+    pub retouch_huxu_protect: f32,   // 0..100 胡型保护开关
+    pub eye_size_left: f32,
+    pub eye_size_right: f32,
+    pub pupil_size_left: f32,
+    pub pupil_size_right: f32,
+    pub eye_height_left: f32,
+    pub eye_height_right: f32,
+    pub eye_width_left: f32,
+    pub eye_width_right: f32,
+    pub eye_pos_left: f32,
+    pub eye_pos_right: f32,
+    pub eye_corner_in_left: f32,
+    pub eye_corner_in_right: f32,
+    pub eye_corner_out_left: f32,
+    pub eye_corner_out_right: f32,
+    pub eye_lid_down_left: f32,
+    pub eye_lid_down_right: f32,
+    pub eye_tilt_left: f32,
+    pub eye_tilt_right: f32,
+    pub brow_thick_left: f32,
+    pub brow_thick_right: f32,
+    pub brow_tilt_left: f32,
+    pub brow_tilt_right: f32,
+    pub brow_height_left: f32,
+    pub brow_height_right: f32,
+    pub brow_shape_left: f32,
+    pub brow_shape_right: f32,
+    pub brow_len_left: f32,
+    pub brow_len_right: f32,
+    pub brow_tail_left: f32,
+    pub brow_tail_right: f32,
+    // ---- Track E (#84a): Upper/lower garment independent crease removal ----
+    pub retouch_clothes_top_coarse: f32,
+    pub retouch_clothes_top_detail: f32,
+    pub retouch_clothes_bottom_coarse: f32,
+    pub retouch_clothes_bottom_detail: f32,
+    // ---- Track F (#76a): Lateral Hair Volume (master + L/R) ----
+    pub hair_volume: f32,            // -100..100 发量调整
+    pub hair_volume_left: f32,       // -100..100 发量调整-左
+    pub hair_volume_right: f32,      // -100..100 发量调整-右
+    // ---- Track G (#58b/#68a): Gum Reduction L/R & Eye Symmetry ----
+    pub gum_reduce: f32,             // 0..100 露龈调整
+    pub gum_reduce_left: f32,        // 0..100 露龈调整-左
+    pub gum_reduce_right: f32,       // 0..100 露龈调整-右
+    pub eye_sym: f32,                // 0..100 眼睛对称总开关/强度
+    pub eye_sym_hori: f32,           // 0..100 水平对称 (default 100)
+    pub eye_sym_size: f32,           // 0..100 大小对称 (default 100)
+    pub eye_sym_ref: f32,            // 0=自动 / 1=参考左眼 / 2=参考右眼
+    // ---- Track H (#76b/#68d/#37c): Hair Color 13 presets, Catchlight 12 overlays, Skin Picker ----
+    pub hair_color_preset: f32,      // 0=原色, 1..13 13套发色
+    pub hair_color_amount: f32,      // 0..100 发色浓度
+    pub eyelight_preset: f32,        // 0=无, 1..12 12套眼神光
+    pub eyelight_amount: f32,        // 0..100 眼神光总强度
+    pub eyelight_left: f32,          // 0..100 左眼眼神光强度 (default 100)
+    pub eyelight_right: f32,         // 0..100 右眼眼神光强度 (default 100)
+    pub eyelight_rotation: f32,      // -90..90 旋转角度
+    pub eyelight_offset_x: f32,      // -50..50 水平偏移
+    pub eyelight_offset_y: f32,      // -50..50 垂直偏移
+    pub eyelight_flip: f32,          // 0/100 水平翻转
+    pub skin_picker_amount: f32,     // 0..100 肤色吸管目标统一强度
+    pub skin_picker_r: f32,          // 0..255 目标肤色 R
+    pub skin_picker_g: f32,          // 0..255 目标肤色 G
+    pub skin_picker_b: f32,          // 0..255 目标肤色 B
+    // ---- Track I (#58c/#62d/#42a): 3D Face Reshape, 3D Smile & Cosmetic Makeup Library ----
+    pub face3d_pitch: f32,           // -100..100 3D塑颜-上下仰俯
+    pub face3d_yaw: f32,             // -100..100 3D塑颜-左右转向
+    pub face3d_roll: f32,            // -100..100 3D塑颜-倾斜
+    pub smile_3d: f32,               // 0..100 3D微笑嘴角
+    pub makeup_lip_color: f32,       // 0=原色, 1..10 口红色号
+    pub makeup_lip_amount: f32,      // 0..100 口红浓度
+    pub makeup_blush_color: f32,     // 0=无, 1..8 腮红色号
+    pub makeup_blush_amount: f32,    // 0..100 腮红浓度
+    pub makeup_contact_preset: f32,  // 0=无, 1..8 美瞳色号
+    pub makeup_contact_amount: f32,  // 0..100 美瞳浓度
+    pub makeup_theme: f32,           // 0=无, 1..7 主题妆容套装
+    pub makeup_theme_amount: f32,    // 0..100 主题妆容总浓度
+    // ---- Track J (Phase 2 AI Models): Foot Veins, Stretch Marks, Tooth Repair, Eyelid, Makeup Removal, Clavicle, Plump ----
+    pub retouch_foot_veins: f32,     // 0..100 #79b 脚部祛青筋
+    pub retouch_stretch_marks: f32,  // 0..100 #20b 祛妊娠纹
+    pub retouch_tooth_repair: f32,   // 0..100 #62b 牙齿修复
+    pub retouch_eyelid: f32,         // 0..100 #68c 双眼皮生成
+    pub retouch_makeup_removal: f32, // 0..100 #42b 妆容减淡
+    pub retouch_clavicle: f32,       // 0..100 #37a 锁骨增强
+    pub retouch_plump: f32,          // 0..100 #58e 面部丰盈
+    pub retouch_jawline: f32,        // 0..100 #20a 下颌线增强
+    pub retouch_tattoo_remove: f32,  // 0..100 #20e AI 祛纹身
 }
 
 impl Default for AdjustParams {
@@ -571,6 +739,9 @@ impl Default for AdjustParams {
             retouch_textured: 0.0,
             retouch_neutral_gray: 0.0,
             retouch_blemish: 0.0,
+            retouch_acne: 100.0,
+            retouch_spot: 100.0,
+            retouch_blemish_texture: 0.0,
             retouch_flw: 0.0,
             retouch_face_skin_unify: 0.0,
             retouch_body_hlsmooth: 0.0,
@@ -624,6 +795,9 @@ impl Default for AdjustParams {
             eye_bright: 0.0,
             eye_red: 0.0,
             face_slim: 0.0,
+            face_slim_left: 0.0,
+            face_slim_right: 0.0,
+            face_fluency: 0.0,
             face_small: 0.0,
             v_face: 0.0,
             chin_len: 0.0,
@@ -698,6 +872,155 @@ impl Default for AdjustParams {
             portrait_blur: 0.0,
             color_dispersion: 0.0,
             radial_blur: 0.0,
+            skin_clarity: 0.0,
+            skin_translucency: 0.0,
+            skin_tone_preset: 0.0,
+            skin_tone_preset_amount: 0.0,
+            face_hl_smooth: 0.0,
+            face_hl_high: 55.0,
+            face_hl_low: 50.0,
+            face_moisturize: 0.0,
+            body_moisturize: 0.0,
+            stereo_highlight: 0.0,
+            stereo_shadow: 0.0,
+            brow_enhance: 0.0,
+            eye_makeup_enhance: 0.0,
+            eye_makeup_sat: 0.0,
+            eye_makeup_luma: 0.0,
+            eye_makeup_stereo: 0.0,
+            lip_enhance: 0.0,
+            lip_sat: 0.0,
+            lip_luma: 0.0,
+            lip_stereo: 0.0,
+            eye_bright_white: 80.0,
+            eye_bright_highlight: 80.0,
+            eye_bright_pupil: 100.0,
+            v_face_left: 0.0,
+            v_face_right: 0.0,
+            temple_left: 0.0,
+            temple_right: 0.0,
+            face_width_left: 0.0,
+            face_width_right: 0.0,
+            quangu_left: 0.0,
+            quangu_right: 0.0,
+            hegu_left: 0.0,
+            hegu_right: 0.0,
+            chin_sharp_left: 0.0,
+            chin_sharp_right: 0.0,
+            short_face: 0.0,
+            chin_tuck: 0.0,
+            philtrum: 0.0,
+            mid_face: 0.0,
+            lower_face: 0.0,
+            forehead_width: 0.0,
+            forehead_height: 0.0,
+            pupil_size: 0.0,
+            eye_pos: 0.0,
+            nose_shift: 0.0,
+            mouth_shift: 0.0,
+            mouth_m: 0.0,
+            mouth_tilt: 0.0,
+            brow_dist: 0.0,
+            brow_shape: 0.0,
+            body_fluency: 0.0,
+            chest_enlarge: 0.0,
+            chest_lift: 0.0,
+            shoulder_width: 0.0,
+            waist_len: 0.0,
+            upper_body_len: 0.0,
+            long_legs_thigh: 0.0,
+            long_legs_calf: 0.0,
+            retouch_bbw: 0.0,
+            retouch_ljw: 0.0,
+            retouch_zzw: 0.0,
+            retouch_yjfg: 0.0,
+            retouch_sypt: 0.0,
+            body_hl_high: 55.0,
+            body_hl_low: 50.0,
+            retouch_flw_left: 0.0,
+            retouch_flw_right: 0.0,
+            retouch_sypt_left: 0.0,
+            retouch_sypt_right: 0.0,
+            retouch_huxu_protect: 0.0,
+            eye_size_left: 0.0,
+            eye_size_right: 0.0,
+            pupil_size_left: 0.0,
+            pupil_size_right: 0.0,
+            eye_height_left: 0.0,
+            eye_height_right: 0.0,
+            eye_width_left: 0.0,
+            eye_width_right: 0.0,
+            eye_pos_left: 0.0,
+            eye_pos_right: 0.0,
+            eye_corner_in_left: 0.0,
+            eye_corner_in_right: 0.0,
+            eye_corner_out_left: 0.0,
+            eye_corner_out_right: 0.0,
+            eye_lid_down_left: 0.0,
+            eye_lid_down_right: 0.0,
+            eye_tilt_left: 0.0,
+            eye_tilt_right: 0.0,
+            brow_thick_left: 0.0,
+            brow_thick_right: 0.0,
+            brow_tilt_left: 0.0,
+            brow_tilt_right: 0.0,
+            brow_height_left: 0.0,
+            brow_height_right: 0.0,
+            brow_shape_left: 0.0,
+            brow_shape_right: 0.0,
+            brow_len_left: 0.0,
+            brow_len_right: 0.0,
+            brow_tail_left: 0.0,
+            brow_tail_right: 0.0,
+            retouch_clothes_top_coarse: 0.0,
+            retouch_clothes_top_detail: 0.0,
+            retouch_clothes_bottom_coarse: 0.0,
+            retouch_clothes_bottom_detail: 0.0,
+            hair_volume: 0.0,
+            hair_volume_left: 0.0,
+            hair_volume_right: 0.0,
+            gum_reduce: 0.0,
+            gum_reduce_left: 0.0,
+            gum_reduce_right: 0.0,
+            eye_sym: 0.0,
+            eye_sym_hori: 100.0,
+            eye_sym_size: 100.0,
+            eye_sym_ref: 0.0,
+            hair_color_preset: 0.0,
+            hair_color_amount: 0.0,
+            eyelight_preset: 0.0,
+            eyelight_amount: 0.0,
+            eyelight_left: 100.0,
+            eyelight_right: 100.0,
+            eyelight_rotation: 0.0,
+            eyelight_offset_x: 0.0,
+            eyelight_offset_y: 0.0,
+            eyelight_flip: 0.0,
+            skin_picker_amount: 0.0,
+            skin_picker_r: 226.0,
+            skin_picker_g: 184.0,
+            skin_picker_b: 162.0,
+            face3d_pitch: 0.0,
+            face3d_yaw: 0.0,
+            face3d_roll: 0.0,
+            smile_3d: 0.0,
+            makeup_lip_color: 0.0,
+            makeup_lip_amount: 0.0,
+            makeup_blush_color: 0.0,
+            makeup_blush_amount: 0.0,
+            makeup_contact_preset: 0.0,
+            makeup_contact_amount: 0.0,
+            makeup_theme: 0.0,
+            makeup_theme_amount: 0.0,
+            retouch_foot_veins: 0.0,
+            retouch_stretch_marks: 0.0,
+            retouch_tooth_repair: 0.0,
+            retouch_eyelid: 0.0,
+            retouch_makeup_removal: 0.0,
+            retouch_clavicle: 0.0,
+            retouch_plump: 0.0,
+            retouch_jawline: 0.0,
+            retouch_tattoo_remove: 0.0,
         }
     }
 }

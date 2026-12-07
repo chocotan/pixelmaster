@@ -29,8 +29,14 @@
 #include "pm_u6_inpaint_lookup.h"
 #include "pm_u8_source_rgb_statistics.h"
 #include "pm_u8_tone_statistics.h"
+#include "portraiture_water.h"
+#include "halide_slots.h"
+#include "cuda_host_pin.h"
+#include "local_controls.h"
+#include "portrait_host_stats.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -39,115 +45,23 @@
 #include <cstring>
 #include <map>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <utility>
 #include <vector>
-#if defined(PM_HALIDE_BACKEND_CUDA)
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
-#endif
 
 using Halide::Runtime::Buffer;
+using pixelmaster::runtime::CudaHostPin;
+using pixelmaster::runtime::PortraitHostAnalysis;
+using pixelmaster::runtime::ensure_portrait_host_analysis;
+using pixelmaster::runtime::prepare_local_controls;
+namespace S = pixelmaster::runtime::slots;
 
 namespace {
 
-#if defined(PM_HALIDE_BACKEND_CUDA)
-// Dynamic CUDA pinned host memory helper: turns repeated preview GPU->CPU
-// readbacks into DMA-accelerated transfers without requiring CUDA SDK headers.
-struct CudaHostPinApi {
-  using RegisterFn = int (*)(void *, size_t, unsigned int);
-  using UnregisterFn = int (*)(void *);
-  RegisterFn register_fn = nullptr;
-  UnregisterFn unregister_fn = nullptr;
-
-  static const CudaHostPinApi &get() {
-    static CudaHostPinApi api;
-    static std::once_flag once;
-    std::call_once(once, [] {
-#ifdef _WIN32
-      HMODULE lib = LoadLibraryA("nvcuda.dll");
-      if (!lib) return;
-      api.register_fn = reinterpret_cast<RegisterFn>(
-          GetProcAddress(lib, "cuMemHostRegister_v2"));
-      if (!api.register_fn) {
-        api.register_fn = reinterpret_cast<RegisterFn>(
-            GetProcAddress(lib, "cuMemHostRegister"));
-      }
-      api.unregister_fn = reinterpret_cast<UnregisterFn>(
-          GetProcAddress(lib, "cuMemHostUnregister"));
-#else
-      void *lib = dlopen("libcuda.so.1", RTLD_NOW | RTLD_LOCAL);
-      if (!lib) return;
-      api.register_fn = reinterpret_cast<RegisterFn>(
-          dlsym(lib, "cuMemHostRegister_v2"));
-      if (!api.register_fn) {
-        api.register_fn = reinterpret_cast<RegisterFn>(
-            dlsym(lib, "cuMemHostRegister"));
-      }
-      api.unregister_fn = reinterpret_cast<UnregisterFn>(
-          dlsym(lib, "cuMemHostUnregister"));
-#endif
-    });
-    return api;
-  }
-};
-
-class CudaHostPin {
- public:
-  CudaHostPin() = default;
-  CudaHostPin(const CudaHostPin &) = delete;
-  CudaHostPin &operator=(const CudaHostPin &) = delete;
-  ~CudaHostPin() { reset(); }
-
-  void pin(void *ptr, size_t bytes) {
-    if (ptr == pinned_ptr_ && bytes == pinned_bytes_) return;
-    reset();
-    if (ptr == nullptr || bytes == 0) return;
-    constexpr unsigned int kCuMemHostRegisterPortable = 1;
-    const auto &api = CudaHostPinApi::get();
-    if (api.register_fn && api.unregister_fn &&
-        api.register_fn(ptr, bytes, kCuMemHostRegisterPortable) == 0) {
-      pinned_ptr_ = ptr;
-      pinned_bytes_ = bytes;
-    }
-  }
-
-  void reset() {
-    if (pinned_ptr_ != nullptr) {
-      const auto &api = CudaHostPinApi::get();
-      if (api.unregister_fn) api.unregister_fn(pinned_ptr_);
-      pinned_ptr_ = nullptr;
-      pinned_bytes_ = 0;
-    }
-  }
-
- private:
-  void *pinned_ptr_ = nullptr;
-  size_t pinned_bytes_ = 0;
-};
-#else
-class CudaHostPin {
- public:
-  void pin(void *, size_t) {}
-  void reset() {}
-};
-#endif
-
-constexpr int kLocalAdjustmentSemantics = 17;
-constexpr int kLocalAdjustmentRecords = 110;
-constexpr int kLocalAdjustmentAiRecords = 102;
-constexpr int kLocalToneChannels = 68;
-constexpr int kRenderParameterFloats = 1792;
+constexpr int kLocalAdjustmentSemantics = S::kLocalAdjustmentSemantics;
+constexpr int kLocalAdjustmentRecords = S::kLocalAdjustmentRecords;
+constexpr int kLocalToneChannels = S::kLocalToneChannels;
+constexpr int kRenderParameterFloats = S::kRenderParameterFloats;
 
 struct InpaintCache {
   Buffer<uint8_t> atlas;
@@ -211,6 +125,7 @@ struct SourceCache {
   uint32_t prepared_geometry[4] = {};
   uint64_t mutation_generation = 0;
   uint64_t prepared_generation = 0;
+  PortraitHostAnalysis portrait_analysis;
 
   // Interactive preview GPU stage cache (LightCraft GpuStages style, LRU capacity 2)
   // keyed strictly on upstream geometry/denoise/dehaze/beauty inputs.
@@ -337,146 +252,6 @@ int trim_device_buffer(Buffer<T> &buffer, char *error, size_t capacity) {
   buffer.set_device_dirty(false);
   buffer.set_host_dirty();
   return 0;
-}
-
-Buffer<float> *prepare_local_controls(SourceCache *cache, Buffer<float> *masks,
-                                      Buffer<uint8_t> *local_masks,
-                                      Buffer<uint8_t> *custom_masks,
-                                      Buffer<float> &parameters,
-                                      int record_count, int target_width,
-                                      int target_height) {
-  const int key_values = 7 + record_count * 13;
-  std::vector<float> key(static_cast<size_t>(key_values));
-  key[0] = static_cast<float>(target_width);
-  key[1] = static_cast<float>(target_height);
-  key[2] = static_cast<float>(cache->local_mask_generation);
-  key[3] = static_cast<float>(cache->custom_mask_generation);
-  key[4] = static_cast<float>(cache->local_curve_generation);
-  key[5] = static_cast<float>(cache->local_hsl_generation);
-  key[6] = static_cast<float>(cache->local_controls_generation == UINT64_MAX ? 0 : 1);
-  for (int i = 0; i < key_values - 7; ++i)
-    key[static_cast<size_t>(i + 7)] = parameters(174 + i);
-  if (cache->local_control_key == key)
-    return &cache->local_controls;
-
-  if (record_count == 0) {
-    cache->local_controls = Buffer<float>::make_interleaved(1, 1, 13);
-    cache->local_controls.fill(0.0f);
-  } else {
-    if (local_masks == nullptr && masks->copy_to_host() != 0)
-      throw std::runtime_error("local mask readback failed");
-    const int ai_source_width =
-        local_masks != nullptr ? local_masks->width() : masks->width();
-    const int ai_source_height =
-        local_masks != nullptr ? local_masks->height() : masks->height();
-    const int custom_source_width =
-        custom_masks != nullptr ? custom_masks->width() : 1;
-    const int custom_source_height =
-        custom_masks != nullptr ? custom_masks->height() : 1;
-    const int requested_width = std::clamp(
-        target_width, 1, std::max(ai_source_width, custom_source_width));
-    const int requested_height = std::clamp(
-        target_height, 1, std::max(ai_source_height, custom_source_height));
-    constexpr float kMaximumControlEdge = 2048.0f;
-    const float control_scale = std::min(
-        1.0f, kMaximumControlEdge /
-                  static_cast<float>(std::max(requested_width, requested_height)));
-    const int width = std::max(
-        1, static_cast<int>(std::lround(requested_width * control_scale)));
-    const int height = std::max(
-        1, static_cast<int>(std::lround(requested_height * control_scale)));
-    const int channels =
-        local_masks != nullptr ? local_masks->channels() : masks->channels();
-    const int stride = std::max(channels / 4, 1);
-    cache->local_controls =
-        Buffer<float>::make_interleaved(width, height, 13);
-    for (int y = 0; y < height; ++y) {
-      const float source_y = std::clamp(
-          (static_cast<float>(y) + 0.5f) * ai_source_height / height - 0.5f,
-          0.0f, static_cast<float>(ai_source_height - 1));
-      const int source_y0 = static_cast<int>(std::floor(source_y));
-      const int source_y1 = std::min(source_y0 + 1, ai_source_height - 1);
-      const float ty = source_y - source_y0;
-      for (int x = 0; x < width; ++x) {
-        const float source_x = std::clamp(
-            (static_cast<float>(x) + 0.5f) * ai_source_width / width - 0.5f,
-            0.0f, static_cast<float>(ai_source_width - 1));
-        const int source_x0 = static_cast<int>(std::floor(source_x));
-        const int source_x1 = std::min(source_x0 + 1, ai_source_width - 1);
-        const float tx = source_x - source_x0;
-        float values[12] = {};
-        float weight = 0.0f;
-        auto sample = [&](int channel) {
-          if (channel < 0 || channel >= channels)
-            return 0.0f;
-          auto value = [&](int sx, int sy) {
-            return local_masks != nullptr
-                       ? static_cast<float>((*local_masks)(sx, sy, channel)) /
-                             255.0f
-                       : std::clamp((*masks)(sx, sy, channel), 0.0f, 1.0f);
-          };
-          const float top = value(source_x0, source_y0) * (1.0f - tx) +
-                            value(source_x1, source_y0) * tx;
-          const float bottom = value(source_x0, source_y1) * (1.0f - tx) +
-                               value(source_x1, source_y1) * tx;
-          return top * (1.0f - ty) + bottom * ty;
-        };
-        auto custom_sample = [&](int channel) {
-          if (custom_masks == nullptr || channel < 0 || channel >= custom_masks->channels())
-            return 0.0f;
-          const float cx = std::clamp((static_cast<float>(x) + 0.5f) * custom_masks->width() / width - 0.5f,
-                                      0.0f, static_cast<float>(custom_masks->width() - 1));
-          const float cy = std::clamp((static_cast<float>(y) + 0.5f) * custom_masks->height() / height - 0.5f,
-                                      0.0f, static_cast<float>(custom_masks->height() - 1));
-          const int x0 = static_cast<int>(std::floor(cx));
-          const int y0 = static_cast<int>(std::floor(cy));
-          const int x1 = std::min(x0 + 1, custom_masks->width() - 1);
-          const int y1 = std::min(y0 + 1, custom_masks->height() - 1);
-          const float tx = cx - x0;
-          const float ty = cy - y0;
-          auto value = [&](int sx, int sy) { return static_cast<float>((*custom_masks)(sx, sy, channel)) / 255.0f; };
-          const float top = value(x0, y0) * (1.0f - tx) + value(x1, y0) * tx;
-          const float bottom = value(x0, y1) * (1.0f - tx) + value(x1, y1) * tx;
-          return top * (1.0f - ty) + bottom * ty;
-        };
-        float whole_union = 0.0f;
-        for (int person = 0; person < 4; ++person)
-          whole_union = std::max(whole_union, sample(person * stride));
-        for (int record = 0; record < record_count; ++record) {
-          const int base = 175 + record * 13;
-          const int packed = static_cast<int>(std::lround(parameters(base)));
-          const int mask = packed / 32;
-          const int semantic = std::clamp(packed % 32, 0, kLocalAdjustmentSemantics - 1);
-          float coverage = 0.0f;
-          if (mask == 1) {
-            for (int person = 0; person < 4; ++person)
-              coverage = std::max(coverage,
-                                  sample(person * stride + semantic));
-          } else if (mask == 2 && semantic == 0) {
-            coverage = local_masks != nullptr && channels >= kLocalToneChannels
-                           ? sample(11)
-                           : 1.0f - whole_union;
-          } else if (mask >= 3 && mask <= 6) {
-            coverage = sample((mask - 3) * stride + semantic);
-          } else if (mask >= 7 && mask <= 14 && semantic == 0) {
-            coverage = custom_sample(mask - 7);
-          }
-          coverage = std::clamp(coverage, 0.0f, 1.0f);
-          weight += coverage;
-          for (int control = 0; control < 12; ++control)
-            values[control] += parameters(base + 1 + control) * coverage;
-        }
-        const float denominator = std::max(1.0f, weight);
-        for (int control = 0; control < 12; ++control)
-          cache->local_controls(x, y, control) = values[control] / denominator;
-        cache->local_controls(x, y, 12) = std::min(weight, 1.0f);
-      }
-    }
-  }
-  cache->local_controls.set_host_dirty();
-  cache->local_control_key = std::move(key);
-  cache->local_controls_generation = cache->local_mask_generation;
-  return &cache->local_controls;
 }
 
 constexpr size_t kInpaintHeaderBytes = 552;
@@ -756,6 +531,9 @@ extern "C" int pm_u3_source_cache_create(const uint8_t *rgba_f16,
     return 2;
   }
   try {
+    // Flush any pooled device scratch from a previous photo before building the new source
+    // pyramid, then enable Halide's GPU allocation reuse pool for interactive rendering.
+    halide_reuse_device_allocations(nullptr, false);
     auto cache = std::make_unique<SourceCache>();
     auto source_bits = Buffer<uint16_t>::make_interleaved(
         static_cast<int>(width), static_cast<int>(height), 4);
@@ -817,6 +595,18 @@ extern "C" int pm_u3_source_cache_create(const uint8_t *rgba_f16,
     cache->warp = Buffer<float>::make_interleaved(1, 1, 2);
     cache->warp.fill(0.0f);
     cache->warp.set_host_dirty();
+    // For high-MP photos (>16MP, e.g. 33MP-61MP RAW), offload full-res `cache->linear`
+    // (527-976 MiB) back to host RAM after building the mipmap pyramid + analysis.
+    // Normal 1024px/2560px previews only sample `mips[0..N]` (0ms penalty), while 100%
+    // zoom or export lazily re-uploads `linear` on demand.
+    if (static_cast<uint64_t>(width) * height > 16000000ULL) {
+      status = trim_device_buffer(cache->linear, error, error_capacity);
+      if (status != 0)
+        return status;
+    }
+    // Enable Halide's GPU device allocation reuse pool after source/mip build completes so
+    // interactive renders reuse intermediate compute_root buffers without ~14 cudaMalloc/cudaFree per frame.
+    halide_reuse_device_allocations(nullptr, true);
     *out_handle = cache.release();
     return 0;
   } catch (const std::exception &exception) {
@@ -1129,6 +919,36 @@ extern "C" int pm_u4_source_cache_load_geometry(void *opaque_handle,
   }
 }
 
+extern "C" int pm_u4_source_cache_load_warp_field(void *opaque_handle,
+                                                  const float *warp_xy,
+                                                  uint32_t width,
+                                                  uint32_t height,
+                                                  char *error,
+                                                  size_t error_capacity) {
+  auto *cache = static_cast<SourceCache *>(opaque_handle);
+  constexpr uint32_t kMaxDenseWarpExtent = 4096;
+  const uint64_t pixels = static_cast<uint64_t>(width) * height;
+  if (cache == nullptr || warp_xy == nullptr || width == 0 || height == 0 ||
+      width > kMaxDenseWarpExtent || height > kMaxDenseWarpExtent ||
+      pixels > 16777216ULL) {
+    set_error(error, error_capacity, "invalid U4 dense warp-field arguments");
+    return 10;
+  }
+  try {
+    Buffer<float> replacement = Buffer<float>::make_interleaved(
+        static_cast<int>(width), static_cast<int>(height), 2);
+    const size_t float_count = static_cast<size_t>(pixels) * 2;
+    std::memcpy(replacement.data(), warp_xy, float_count * sizeof(float));
+    replacement.set_host_dirty();
+    cache->invalidate_prepared();
+    cache->warp = std::move(replacement);
+    return 0;
+  } catch (const std::exception &exception) {
+    set_error(error, error_capacity, exception.what());
+    return 11;
+  }
+}
+
 extern "C" int pm_u4_source_cache_load_local_tone(
     void *opaque_handle, uint32_t slot, const uint8_t *coverage,
     size_t byte_len, uint32_t width, uint32_t height, uint32_t channels,
@@ -1264,11 +1084,16 @@ extern "C" int pm_u5_source_cache_render_region(
     uint32_t halo, uint8_t *rgba8, size_t byte_len, char *error,
     size_t error_capacity) {
   auto *cache = static_cast<SourceCache *>(opaque_handle);
-  const bool hdr=parameters!=nullptr && parameter_count==1792 && parameters[1741]==1.0f;
-  const uint64_t expected=uint64_t(width)*height*(hdr?16:4);
+  static_assert(S::kRenderParameterFloats == 1920, "RenderParameterBlock float count mismatch");
+  const bool hdr = parameters != nullptr && parameter_count == 1920 &&
+                   parameters[S::kHdrOutputEnabled] == 1.0f;
+  const uint64_t expected = uint64_t(width) * height * (hdr ? 16 : 4);
   if (cache == nullptr || parameters == nullptr ||
-      parameter_count != 1792 ||
-      (purpose != 0 && purpose != 1) || (hdr && (purpose!=1 || width>1024 || height>1024 || parameters[1733]!=1.0f)) || rgba8 == nullptr || width == 0 ||
+      parameter_count != 1920 ||
+      (purpose != 0 && purpose != 1) ||
+      (hdr && (purpose != 1 || width > 1024 || height > 1024 ||
+               parameters[S::kHdrAuthorized] != 1.0f)) ||
+      rgba8 == nullptr || width == 0 ||
       height == 0 || expected != byte_len || width > 4096 || height > 8192 ||
       static_cast<uint64_t>(width) * height > 25165824 || halo > 192 ||
       canvas_width == 0 || canvas_height == 0 ||
@@ -1338,9 +1163,9 @@ extern "C" int pm_u5_source_cache_render_region(
       color_selection_count = color_buffer->width() / 12;
     }
 
-    prepare_denoise_blend(cache,parameters[1732]);
+    prepare_denoise_blend(cache, parameters[S::kAiDenoiseAmount]);
     Buffer<float> *render_guide=&cache->detail_guide,*render_statistics=&cache->tone_statistics;
-    if (parameters[1732]>0) {
+    if (parameters[S::kAiDenoiseAmount] > 0) {
       level=&cache->blended;
       for (auto &mip:cache->blended_mips) {
         if (level->width()<=int(canvas_width)*2 && level->height()<=int(canvas_height)*2) break;
@@ -1348,28 +1173,34 @@ extern "C" int pm_u5_source_cache_render_region(
       }
       render_guide=&cache->blended_guide;render_statistics=&cache->blended_statistics;
     }
-    int local_adjustment_count = parameter_count > 174
-        ? std::clamp(static_cast<int>(std::lround(parameters[174])), 0,
+    int local_adjustment_count = parameter_count > S::kLocalAdjustmentCount
+        ? std::clamp(static_cast<int>(std::lround(parameters[S::kLocalAdjustmentCount])), 0,
                      kLocalAdjustmentRecords)
         : 0;
     Buffer<float> &tone_parameters = cache->tone_parameters;
     std::memcpy(tone_parameters.data(), parameters, parameter_count * sizeof(float));
-    tone_parameters(168)=(*render_statistics)(0);tone_parameters(169)=(*render_statistics)(1);tone_parameters(170)=(*render_statistics)(2);
+    tone_parameters(S::kToneLowEv) = (*render_statistics)(0);
+    tone_parameters(S::kToneMedianEv) = (*render_statistics)(1);
+    tone_parameters(S::kToneHighEv) = (*render_statistics)(2);
     if (local_adjustment_count == 0) {
-      const float legacy[12] = {parameters[19], parameters[20], parameters[25], parameters[21],
-                                parameters[22], parameters[23], parameters[24], parameters[151],
-                                parameters[152], parameters[153], parameters[26], parameters[27]};
-      const int mask = static_cast<int>(std::lround(parameters[18]));
-      const int semantic = static_cast<int>(std::lround(parameters[171]));
+      const float legacy[12] = {
+          parameters[S::kLocalExposure],   parameters[S::kLocalContrast],
+          parameters[S::kLocalBrightness], parameters[S::kLocalHighlights],
+          parameters[S::kLocalShadows],    parameters[S::kLocalWhites],
+          parameters[S::kLocalBlacks],     parameters[S::kLocalTexture],
+          parameters[S::kLocalClarity],    parameters[S::kLocalDehaze],
+          parameters[S::kLocalVibrance],   parameters[S::kLocalSaturation]};
+      const int mask = static_cast<int>(std::lround(parameters[S::kLocalMask]));
+      const int semantic = static_cast<int>(std::lround(parameters[S::kLocalSemantic]));
       bool active = false;
       for (float value : legacy) active = active || std::abs(value) > 0.000001f;
       if (active && mask >= 1 && mask <= 6 && semantic >= 0 &&
           semantic < kLocalAdjustmentSemantics) {
         local_adjustment_count = 1;
-        tone_parameters(174) = 1.0f;
-        tone_parameters(175) = static_cast<float>(mask * 32 + semantic);
+        tone_parameters(S::kLocalAdjustmentCount) = 1.0f;
+        tone_parameters(S::kLocalAdjustmentBank) = static_cast<float>(mask * 32 + semantic);
         for (int control = 0; control < 12; ++control)
-          tone_parameters(176 + control) = legacy[control];
+          tone_parameters(S::kLocalAdjustmentBank + 1 + control) = legacy[control];
       }
     }
     Buffer<uint8_t> *local_control_masks =
@@ -1379,15 +1210,57 @@ extern "C" int pm_u5_source_cache_render_region(
     Buffer<float> *local_controls = prepare_local_controls(
         cache, masks, local_control_masks, custom_control_masks, tone_parameters,
         local_adjustment_count, static_cast<int>(canvas_width),
-        static_cast<int>(canvas_height));
+        static_cast<int>(canvas_height), purpose);
+    auto active_beauty = [&](int slot) {
+      const float value = parameters[slot];
+      return std::isfinite(value) && std::abs(value) <= 65504.0f &&
+             std::abs(value) > 0.00001f;
+    };
+    const bool moist_active =
+        canvas_width >= 4 && canvas_height >= 4 &&
+        (active_beauty(S::kFaceMoisturize) || active_beauty(S::kBodyMoisturize));
+    const bool need_portrait_analysis =
+        active_beauty(S::kBodySkinUniform) || active_beauty(S::kSkinTranslucency) ||
+        active_beauty(S::kStereoHighlight) || active_beauty(S::kStereoShadow) ||
+        active_beauty(S::kEyeMakeupEnhance) || active_beauty(S::kEyeMakeupSat) ||
+        active_beauty(S::kEyeMakeupLuma) || active_beauty(S::kEyeMakeupStereo);
+    tone_parameters(S::kInternalSkinMeanLuma) = 160.0f;
+    tone_parameters(S::kInternalSkipClarity) = moist_active ? 1.0f : 0.0f;
+    for (int i = 0; i < 20; ++i) tone_parameters(S::kInternalBodyUnifyBase + i) = 0.0f;
+    for (int i = 0; i < 28; ++i) tone_parameters(S::kInternalFacePoseBase + i) = 0.0f;
+    if (need_portrait_analysis) {
+      ensure_portrait_host_analysis(cache, face_mask, parameters[S::kAiDenoiseAmount]);
+      const PortraitHostAnalysis &pa = cache->portrait_analysis;
+      tone_parameters(S::kInternalSkinMeanLuma) = pa.skin_mean_luma;
+      for (int slot = 0; slot < 5; ++slot) {
+        for (int j = 0; j < 4; ++j) {
+          tone_parameters(S::kInternalBodyUnifyBase + slot * 4 + j) =
+              pa.body_unify_deltas[slot][j];
+        }
+      }
+      for (int pid = 0; pid < 4; ++pid) {
+        for (int j = 0; j < 7; ++j) {
+          tone_parameters(S::kInternalFacePoseBase + pid * 7 + j) = pa.face_poses[pid][j];
+        }
+      }
+    }
     tone_parameters.set_host_dirty();
     if (reinterpret_cast<uintptr_t>(rgba8) % alignof(uint32_t) != 0) {
       set_error(error, error_capacity, "U5 RGBA8 readback target is not uint32 aligned");
       return 20;
     }
-    // CUDA readback owns its float staging buffer. Publish only the completed
-    // byte layout into the sealed mapping after the device copy succeeds.
-    const bool reuse_preview_output = (purpose == 0 && !hdr);
+    // Ensure Halide's GPU device allocation pool stays enabled during interactive
+    // previews (purpose==0) even after a 3-minute idle trim, while preserving the
+    // idle-trim allocation policy contract for explicit export calls (purpose==1).
+    if (purpose == 0 && !halide_can_reuse_device_allocations(nullptr)) {
+      halide_reuse_device_allocations(nullptr, true);
+    }
+    // Reuse a persistent CUDA-pinned host staging buffer for BOTH preview (purpose==0)
+    // and zoomed region tiles (purpose==1) whenever !hdr so DMA readback never hits
+    // slow pageable memfd memory.
+    const bool reuse_preview_output =
+        ((purpose == 0 || purpose == 1) && !hdr &&
+         static_cast<uint64_t>(width) * height <= 25165824);
     Buffer<> owned_frame;
     halide_buffer_t *output_raw = nullptr;
     if (reuse_preview_output) {
@@ -1409,19 +1282,19 @@ extern "C" int pm_u5_source_cache_render_region(
       output_raw = owned_frame.raw_buffer();
     }
     if (hdr && std::getenv("PM_HALIDE_WORKER_LOG")) std::fprintf(stderr,"[pm-worker] HDR dispatch %ux%u bytes=%zu\n",width,height,byte_len);
-    auto active_beauty = [&](int slot) {
-      const float value = parameters[slot];
-      return std::isfinite(value) && std::abs(value) <= 65504.0f &&
-             std::abs(value) > 0.00001f;
-    };
-    const bool use_pixcake = canvas_width >= 4 && canvas_height >= 4 &&
-        (active_beauty(154) || active_beauty(155) || active_beauty(157) ||
-         active_beauty(158) || active_beauty(159) || active_beauty(162) ||
-         active_beauty(163) || active_beauty(1605) || active_beauty(1606) ||
-         active_beauty(1608) || active_beauty(1609) || active_beauty(1742));
-    auto render_preview = use_pixcake ? pm_u5_render_pixcake_preview : pm_u5_render_preview;
-    auto render_export = use_pixcake ? pm_u5_render_pixcake_export : pm_u5_render_export;
-    auto render_hdr = use_pixcake ? pm_u5_render_pixcake_hdr : pm_u5_render_hdr;
+    const bool use_portraiture = canvas_width >= 4 && canvas_height >= 4 &&
+        (active_beauty(S::kSkinSmooth) || active_beauty(S::kBlemish) ||
+         active_beauty(S::kDeoil) || active_beauty(S::kSkinTexture) ||
+         active_beauty(S::kSkinGlow) || active_beauty(S::kFaceBright) ||
+         active_beauty(S::kFaceSkinUniform) || active_beauty(S::kBodySkinUniform) ||
+         active_beauty(S::kDarkCircle) || active_beauty(S::kEyeBright) ||
+         active_beauty(S::kEyeRed) || active_beauty(S::kNeutralGrayStereoscopic) ||
+         active_beauty(S::kSkinClarity) || active_beauty(S::kFaceHLSmooth) ||
+         active_beauty(S::kFaceMoisturize) || active_beauty(S::kBodyMoisturize) ||
+         active_beauty(S::kBodyHLSmooth));
+    auto render_preview = use_portraiture ? pm_u5_render_pixcake_preview : pm_u5_render_preview;
+    auto render_export = use_portraiture ? pm_u5_render_pixcake_export : pm_u5_render_export;
+    auto render_hdr = use_portraiture ? pm_u5_render_pixcake_hdr : pm_u5_render_hdr;
     auto invoke = [&](auto render, halide_buffer_t *output, int32_t ox, int32_t oy,
                       auto... prepared) {
       return render(level->raw_buffer(),render_guide->raw_buffer(),
@@ -1434,12 +1307,28 @@ extern "C" int pm_u5_source_cache_render_region(
           cache->linear.width(), cache->linear.height(), static_cast<int32_t>(canvas_width),
           static_cast<int32_t>(canvas_height), ox, oy, prepared..., output);
     };
+    auto apply_moist_to_prepared = [&](Buffer<uint8_t> &prepared) -> int {
+      if (!moist_active) return 0;
+      int st = prepared.copy_to_host();
+      if (st != 0) return st;
+      st = face_mask->copy_to_host();
+      if (st != 0) return st;
+      const float f_moist = std::clamp(parameters[S::kFaceMoisturize] / 100.0f, 0.0f, 1.0f);
+      const float b_moist = std::clamp(parameters[S::kBodyMoisturize] / 100.0f, 0.0f, 1.0f);
+      const float clarity = std::clamp(parameters[S::kSkinClarity] / 100.0f, -1.0f, 1.0f);
+      pixelmaster::runtime::portraiture_water::apply_in_place(
+          prepared.data(), prepared.width(), prepared.height(),
+          face_mask->data(), face_mask->width(), face_mask->height(),
+          f_moist, b_moist, clarity);
+      prepared.set_host_dirty();
+      return 0;
+    };
     // shortcut: keep preparation within the source's existing 100MP allocation
     // envelope; qualify larger canvases before extending this bound.
-    const bool tiled_portraiture = use_pixcake && purpose == 1 &&
+    const bool tiled_portraiture = use_portraiture && purpose == 1 &&
         (width != canvas_width || height != canvas_height) &&
         uint64_t(canvas_width) * canvas_height <= 100000000;
-    const bool preview_portraiture = use_pixcake && purpose == 0 && !hdr &&
+    const bool preview_portraiture = use_portraiture && purpose == 0 && !hdr &&
         uint64_t(canvas_width) * canvas_height <= 25165824;
     const uint32_t geometry[4] = {canvas_width, canvas_height,
         static_cast<uint32_t>(level->width()), static_cast<uint32_t>(level->height())};
@@ -1466,7 +1355,8 @@ extern "C" int pm_u5_source_cache_render_region(
         const int pool_status = halide_reuse_device_allocations(nullptr, false);
         const int prepare_status = pool_status == 0
             ? invoke(pm_u5_prepare_portraiture, prepared.raw_buffer(), 0, 0) : pool_status;
-        if (prepare_status == 0 && prepared.device_sync() == 0) {
+        if (prepare_status == 0 && prepared.device_sync() == 0 &&
+            apply_moist_to_prepared(prepared) == 0) {
           // Commit the key only after preparation succeeds. No previous RGB
           // allocation survives into preparation or a changed-parameter tile.
           cache->prepared_parameters.assign(parameters, parameters + parameter_count);
@@ -1492,9 +1382,18 @@ extern "C" int pm_u5_source_cache_render_region(
     Buffer<uint8_t> *preview_prepared_buf = nullptr;
     if (preview_portraiture) {
       static constexpr int kUpstreamSlots[] = {
-          145, 147, 150, 153, 154, 155, 156, 157, 158, 159, 162, 163, 169,
-          1605, 1606, 1727, 1728, 1729, 1730, 1732, 1742, 1749, 1752, 1753,
-          1754, 1770, 1771, 1772, 1773, 1774, 1775, 1776};
+          S::kDehaze, S::kNoiseReduction, S::kColorNoise, S::kLocalDehaze,
+          S::kSkinSmooth, S::kBlemish, S::kKeepTexture, S::kDeoil,
+          S::kSkinTexture, S::kSkinGlow, S::kFaceBright, S::kFaceSkinUniform,
+          S::kToneMedianEv, S::kBodySkinUniform, S::kDarkCircle,
+          S::kCropLeft, S::kCropTop, S::kCropRight, S::kCropBottom,
+          S::kAiDenoiseAmount, S::kNeutralGrayStereoscopic, S::kLongLegs,
+          S::kPortraitBlur, S::kColorDispersion, S::kRadialBlur,
+          S::kGeomExtra0, S::kGeomExtra1, S::kGeomExtra2, S::kGeomExtra3,
+          S::kGeomExtra4, S::kGeomExtra5, S::kGeomExtra6,
+          S::kSkinClarity, S::kFaceHLSmooth, S::kFaceHLHigh, S::kFaceHLLow,
+          S::kFaceMoisturize, S::kBodyMoisturize, S::kBodyHLSmooth,
+          S::kBodyHLHigh, S::kBodyHLLow};
       PreviewPreparedKey key;
       std::memcpy(key.geometry, geometry, sizeof(geometry));
       key.mutation_generation = cache->mutation_generation;
@@ -1524,7 +1423,7 @@ extern "C" int pm_u5_source_cache_render_region(
               static_cast<int>(canvas_width), static_cast<int>(canvas_height), 3);
           const int prepare_status =
               invoke(pm_u5_prepare_portraiture, prepared.raw_buffer(), 0, 0);
-          if (prepare_status == 0) {
+          if (prepare_status == 0 && apply_moist_to_prepared(prepared) == 0) {
             while (cache->preview_prepared_entries.size() >= 2) {
               cache->preview_prepared_entries.erase(
                   cache->preview_prepared_entries.begin());
@@ -1546,19 +1445,41 @@ extern "C" int pm_u5_source_cache_render_region(
       }
     }
 
+    Buffer<uint8_t> local_moist_prepared;
+    bool use_local_moist = false;
+    if (moist_active && !prepared_matches && preview_prepared_buf == nullptr &&
+        uint64_t(canvas_width) * canvas_height <= 100000000) {
+      local_moist_prepared = Buffer<uint8_t>::make_interleaved(
+          static_cast<int>(canvas_width), static_cast<int>(canvas_height), 3);
+      const int prep_st =
+          invoke(pm_u5_prepare_portraiture, local_moist_prepared.raw_buffer(), 0, 0);
+      if (prep_st == 0 && local_moist_prepared.device_sync() == 0 &&
+          apply_moist_to_prepared(local_moist_prepared) == 0) {
+        use_local_moist = true;
+      }
+    }
+
+    // Route BOTH preview (purpose==0) and zoomed region tiles (purpose==1) without
+    // portraiture through the precompiled register-bounded prepared_export pipeline
+    // (avoiding the uncompiled uber-kernel PTX spill path that made 1024px region tiles 6x slower).
     const bool fast_no_beauty_preview =
-        (purpose == 0 && !hdr && !use_pixcake && canvas_width >= 4 && canvas_height >= 4);
+        ((purpose == 0 || purpose == 1) && !hdr && !use_portraiture &&
+         canvas_width >= 4 && canvas_height >= 4);
     int status = prepared_matches
         ? invoke(hdr ? pm_u5_render_prepared_hdr : pm_u5_render_prepared_export,
                  output_raw, origin_x, origin_y, cache->prepared_portraiture.raw_buffer())
         : (preview_prepared_buf != nullptr
                ? invoke(pm_u5_render_prepared_export, output_raw, origin_x, origin_y,
                         preview_prepared_buf->raw_buffer())
-               : (fast_no_beauty_preview
-                      ? invoke(pm_u5_render_prepared_export, output_raw, origin_x, origin_y,
-                               cache->default_prepared.raw_buffer())
-                      : invoke(purpose == 0 ? render_preview : (hdr ? render_hdr : render_export),
-                               output_raw, origin_x, origin_y)));
+               : (use_local_moist
+                      ? invoke(hdr ? pm_u5_render_prepared_hdr : pm_u5_render_prepared_export,
+                               output_raw, origin_x, origin_y,
+                               local_moist_prepared.raw_buffer())
+                      : (fast_no_beauty_preview
+                             ? invoke(pm_u5_render_prepared_export, output_raw, origin_x, origin_y,
+                                      cache->default_prepared.raw_buffer())
+                             : invoke(purpose == 0 ? render_preview : (hdr ? render_hdr : render_export),
+                                      output_raw, origin_x, origin_y))));
     if (hdr && std::getenv("PM_HALIDE_WORKER_LOG")) std::fprintf(stderr,"[pm-worker] HDR AOT status=%d\n",status);
     if (status != 0)
       return pipeline_error(status, error, error_capacity, "U5 render");
@@ -1571,6 +1492,14 @@ extern "C" int pm_u5_source_cache_render_region(
       std::memcpy(rgba8, cache->preview_output.data(), byte_len);
     } else if (hdr) {
       std::memcpy(rgba8, owned_frame.data(), byte_len);
+    }
+    // After a large settled preview (>1536^2, e.g. 2560px = ~350-450 MiB intermediate pool),
+    // release the high-res Halide device scratch pool while keeping reuse enabled so the
+    // much smaller 1024px interactive drag pool (~110 MiB) stays fast without bloating VRAM.
+    if (purpose == 0 && !hdr && static_cast<uint64_t>(width) * height > 2359296ULL &&
+        halide_can_reuse_device_allocations(nullptr)) {
+      halide_reuse_device_allocations(nullptr, false);
+      halide_reuse_device_allocations(nullptr, true);
     }
     return 0;
   } catch (const std::exception &exception) {
@@ -1656,6 +1585,9 @@ extern "C" int pm_u3_source_cache_render_affine(void *opaque_handle,
 
 extern "C" void pm_u3_source_cache_destroy(void *opaque_handle) {
   delete static_cast<SourceCache *>(opaque_handle);
+  // Flush Halide's pooled device scratch when unloading/switching photos so VRAM
+  // does not accumulate across photos of different dimensions.
+  halide_reuse_device_allocations(nullptr, false);
 }
 
 #include "custom_mask_bridge.h"

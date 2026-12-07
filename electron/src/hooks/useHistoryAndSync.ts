@@ -319,18 +319,23 @@ export function useHistoryAndSync({
     const s = editorStore.getState();
     if (!s.defaultParams) return;
     const activePhoto = selectActivePhoto(s);
+    const hadCustomMasks = s.customMaskUi.active.some(Boolean);
     const emptyUi = createDefaultCustomMaskUiState();
+    // Wipe any stale zoomed 100% tiles immediately so the reset preview displays with zero lag
+    clearRegionTiles();
     editorActions.setCustomMaskUi(emptyUi);
     editorActions.setOverlayFrame(null);
     editorActions.setLocalCurves({});
     const freshParams = activePhoto
       ? defaultParamsForPhoto(s.defaultParams, activePhoto.path)
       : structuredClone(s.defaultParams);
-    const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-      emptyUi.document,
-      freshParams.crop,
-    );
-    void window.pixelmaster.applyCustomMasks(docJson, cropJson).catch(() => {});
+    if (hadCustomMasks) {
+      const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
+        emptyUi.document,
+        freshParams.crop,
+      );
+      void window.pixelmaster.applyCustomMasks(docJson, cropJson).catch(() => {});
+    }
     editorActions.setPhotos((prev) =>
       prev.map((item, i) =>
         i === s.activeIndex
@@ -359,7 +364,7 @@ export function useHistoryAndSync({
     } else {
       commitState(freshParams, defaultCurves(), true, '全部重置');
     }
-  }, [photoEpoch, setDcpProfilePath, commitState]);
+  }, [photoEpoch, clearRegionTiles, setDcpProfilePath, commitState]);
 
   // Global keyboard shortcuts (Undo / Redo / Sync / Hold \ Compare)
   const keyHoldPrevModeRef = useRef<'none' | 'split' | null>(null);
@@ -367,6 +372,8 @@ export function useHistoryAndSync({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const s = editorStore.getState();
+      // While the Manual Liquify session is active, yield Ctrl+Z / Ctrl+Y / \ to Liquify's own handler
+      if (s.canvasTool === 'liquify') return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();

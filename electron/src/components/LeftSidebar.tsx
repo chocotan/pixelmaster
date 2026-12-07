@@ -39,7 +39,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           onClick={() => setSection('gallery')}
           className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition ${
             section === 'gallery'
-              ? 'border-[#FFDD4C] text-[#FFDD4C] bg-pm-surface-2'
+              ? 'border-pm-accent text-pm-accent bg-pm-surface-2'
               : 'border-transparent text-pm-text-3 hover:text-pm-text-1'
           }`}
         >
@@ -51,7 +51,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           onClick={() => setSection('presets')}
           className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 transition ${
             section === 'presets'
-              ? 'border-[#FFDD4C] text-[#FFDD4C] bg-pm-surface-2'
+              ? 'border-pm-accent text-pm-accent bg-pm-surface-2'
               : 'border-transparent text-pm-text-3 hover:text-pm-text-1'
           }`}
         >
@@ -65,7 +65,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           <button
             type="button"
             onClick={onAddPhotos}
-            className="w-full py-1.5 rounded border border-dashed border-pm-border-strong hover:border-[#FFDD4C] text-xs text-pm-text-2 hover:text-[#FFDD4C] flex items-center justify-center gap-1 transition"
+            className="w-full py-1.5 rounded border border-dashed border-pm-border-strong hover:border-pm-accent text-xs text-pm-text-2 hover:text-pm-accent flex items-center justify-center gap-1 transition"
           >
             <Plus className="w-3.5 h-3.5" />
             <span>导入照片到工作区</span>
@@ -83,7 +83,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   onClick={() => onSelectPhoto(idx)}
                   className={`w-full text-left rounded-lg overflow-hidden border transition ${
                     active
-                      ? 'border-[#FFDD4C] bg-pm-surface-3'
+                      ? 'border-pm-accent bg-pm-surface-3'
                       : 'border-pm-border bg-pm-surface-2 hover:border-pm-border-strong'
                   }`}
                 >
@@ -96,7 +96,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   </div>
                   <div className="px-2 py-1.5 flex items-center justify-between gap-1">
                     <span className="text-[11px] text-pm-text-1 truncate">{name}</span>
-                    {active && <span className="w-1.5 h-1.5 rounded-full bg-[#FFDD4C] shrink-0" />}
+                    {active && <span className="w-1.5 h-1.5 rounded-full bg-pm-accent shrink-0" />}
                   </div>
                 </button>
               );
@@ -119,11 +119,11 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               value={presetName}
               onChange={(e) => setPresetName(e.target.value)}
               placeholder="输入新预设名称..."
-              className="flex-1 min-w-0 bg-pm-stage border border-pm-border-strong focus:border-[#FFDD4C] rounded px-2 py-1 text-xs outline-none"
+              className="flex-1 min-w-0 bg-pm-stage border border-pm-border-strong focus:border-pm-accent rounded px-2 py-1 text-xs outline-none"
             />
             <button
               type="submit"
-              className="px-2.5 py-1 rounded bg-[#FFDD4C] text-[#141418] text-xs font-medium shrink-0"
+              className="px-2.5 py-1 rounded bg-pm-accent hover:bg-pm-accent-hover text-white text-xs font-medium shrink-0"
             >
               保存
             </button>
@@ -138,12 +138,12 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
               presets.map((preset) => (
                 <div
                   key={preset.path}
-                  className="flex items-center justify-between gap-1 bg-pm-surface-2 border border-pm-border hover:border-[#FFDD4C]/70 rounded px-2 py-1.5"
+                  className="flex items-center justify-between gap-1 bg-pm-surface-2 border border-pm-border hover:border-pm-accent/70 rounded px-2 py-1.5"
                 >
                   <button
                     type="button"
                     onClick={() => onApplyPreset(preset.path)}
-                    className="flex-1 text-left text-xs text-pm-text-1 hover:text-[#FFDD4C] truncate"
+                    className="flex-1 text-left text-xs text-pm-text-1 hover:text-pm-accent truncate"
                   >
                     {preset.name}
                   </button>

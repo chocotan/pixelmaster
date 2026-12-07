@@ -150,38 +150,122 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                 />
               </g>
             )}
-            {toolHover && (
-              <g>
-                <circle
-                  cx={toolHover[0] * svgW}
-                  cy={toolHover[1] * svgH}
-                  r={Math.max(4, activeRadius)}
-                  fill="none"
-                  stroke="rgba(0, 0, 0, 0.65)"
-                  strokeWidth={unitStroke * 1.8}
-                />
-                <circle
-                  cx={toolHover[0] * svgW}
-                  cy={toolHover[1] * svgH}
-                  r={Math.max(4, activeRadius)}
-                  fill="none"
-                  stroke={
-                    canvasTool === 'liquify' && turingUi.liquifyTool === 'freeze'
-                      ? '#EE2B5B'
-                      : canvasTool === 'liquify' && turingUi.liquifyTool === 'thaw'
+            {toolHover &&
+              (() => {
+                const cx = toolHover[0] * svgW;
+                const cy = toolHover[1] * svgH;
+                const outerR = Math.max(4, activeRadius);
+                const isLiquify = canvasTool === 'liquify';
+                const strokeColor = isLiquify
+                  ? turingUi.liquifyTool === 'freeze'
+                    ? '#EE2B5B'
+                    : turingUi.liquifyTool === 'thaw'
+                      ? '#22C55E'
+                      : turingUi.liquifyTool === 'reconstruct'
                         ? '#38D9F5'
-                        : '#FFFFFF'
-                  }
-                  strokeWidth={unitStroke}
-                />
-                <circle
-                  cx={toolHover[0] * svgW}
-                  cy={toolHover[1] * svgH}
-                  r={Math.max(1.5, unitStroke * 1.1)}
-                  fill="#FFFFFF"
-                />
-              </g>
-            )}
+                        : turingUi.liquifyTool === 'twirl'
+                          ? '#F59E0B'
+                          : '#FFFFFF'
+                  : '#FFFFFF';
+                const innerR = isLiquify
+                  ? Math.max(2, outerR * (0.22 + 0.68 * (turingUi.liquifyPressure / 100)))
+                  : 0;
+                const crossLen = Math.max(3, Math.min(outerR * 0.22, unitStroke * 4.5));
+                const modeGlyph = isLiquify
+                  ? turingUi.liquifyTool === 'bloat'
+                    ? '+'
+                    : turingUi.liquifyTool === 'pucker'
+                      ? '−'
+                      : turingUi.liquifyTool === 'twirl'
+                        ? '↻'
+                        : turingUi.liquifyTool === 'pushLeft'
+                          ? '←'
+                          : null
+                  : null;
+                return (
+                  <g>
+                    {/* Outer feather ring */}
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={outerR}
+                      fill="none"
+                      stroke="rgba(0, 0, 0, 0.65)"
+                      strokeWidth={unitStroke * 1.8}
+                    />
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={outerR}
+                      fill="none"
+                      stroke={strokeColor}
+                      strokeWidth={unitStroke}
+                    />
+                    {/* Inner pressure indicator ring (Liquify) */}
+                    {isLiquify && innerR >= 4 && innerR < outerR - unitStroke * 2 && (
+                      <circle
+                        cx={cx}
+                        cy={cy}
+                        r={innerR}
+                        fill="none"
+                        stroke={strokeColor}
+                        strokeOpacity={0.55}
+                        strokeWidth={unitStroke * 0.75}
+                        strokeDasharray={`${unitStroke * 3} ${unitStroke * 2.5}`}
+                      />
+                    )}
+                    {/* Center crosshair */}
+                    <line
+                      x1={cx - crossLen}
+                      y1={cy}
+                      x2={cx + crossLen}
+                      y2={cy}
+                      stroke="rgba(0, 0, 0, 0.7)"
+                      strokeWidth={unitStroke * 1.7}
+                    />
+                    <line
+                      x1={cx}
+                      y1={cy - crossLen}
+                      x2={cx}
+                      y2={cy + crossLen}
+                      stroke="rgba(0, 0, 0, 0.7)"
+                      strokeWidth={unitStroke * 1.7}
+                    />
+                    <line
+                      x1={cx - crossLen}
+                      y1={cy}
+                      x2={cx + crossLen}
+                      y2={cy}
+                      stroke={strokeColor}
+                      strokeWidth={unitStroke * 0.85}
+                    />
+                    <line
+                      x1={cx}
+                      y1={cy - crossLen}
+                      x2={cx}
+                      y2={cy + crossLen}
+                      stroke={strokeColor}
+                      strokeWidth={unitStroke * 0.85}
+                    />
+                    {modeGlyph && outerR >= unitStroke * 12 && (
+                      <text
+                        x={cx + outerR * 0.68}
+                        y={cy - outerR * 0.68}
+                        fill={strokeColor}
+                        stroke="rgba(0, 0, 0, 0.75)"
+                        strokeWidth={unitStroke * 0.8}
+                        paintOrder="stroke"
+                        fontSize={Math.max(10, unitStroke * 7.5)}
+                        fontWeight={700}
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                      >
+                        {modeGlyph}
+                      </text>
+                    )}
+                  </g>
+                );
+              })()}
           </svg>
         )}
 
@@ -214,16 +298,26 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                 }
                 if (g.kind === 'radial') {
                   return (
-                    <ellipse
-                      key={idx}
-                      cx={g.center[0] * svgW}
-                      cy={g.center[1] * svgH}
-                      rx={g.radii[0] * svgW}
-                      ry={g.radii[1] * svgH}
-                      fill={fill}
-                      stroke="rgba(255, 255, 255, 0.75)"
-                      strokeWidth={maskUnitStroke}
-                    />
+                    <g key={idx}>
+                      <ellipse
+                        cx={g.center[0] * svgW}
+                        cy={g.center[1] * svgH}
+                        rx={g.radii[0] * svgW}
+                        ry={g.radii[1] * svgH}
+                        fill="none"
+                        stroke="rgba(0, 0, 0, 0.55)"
+                        strokeWidth={maskUnitStroke * 2.1}
+                      />
+                      <ellipse
+                        cx={g.center[0] * svgW}
+                        cy={g.center[1] * svgH}
+                        rx={g.radii[0] * svgW}
+                        ry={g.radii[1] * svgH}
+                        fill={fill}
+                        stroke="rgba(255, 255, 255, 0.9)"
+                        strokeWidth={maskUnitStroke}
+                      />
+                    </g>
                   );
                 }
                 if (g.kind === 'linear') {
@@ -265,37 +359,66 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                   y1={maskDrag.start[1] * svgH}
                   x2={maskDrag.end[0] * svgW}
                   y2={maskDrag.end[1] * svgH}
+                  stroke="rgba(0, 0, 0, 0.55)"
+                  strokeWidth={maskUnitStroke * 2.2}
+                />
+                <line
+                  x1={maskDrag.start[0] * svgW}
+                  y1={maskDrag.start[1] * svgH}
+                  x2={maskDrag.end[0] * svgW}
+                  y2={maskDrag.end[1] * svgH}
                   stroke="#FFFFFF"
                   strokeWidth={maskUnitStroke * 1.2}
                   strokeDasharray={`${ptR} ${ptR * 0.7}`}
                 />
-                <circle cx={maskDrag.start[0] * svgW} cy={maskDrag.start[1] * svgH} r={ptR} fill="#EE2B5B" />
-                <circle cx={maskDrag.end[0] * svgW} cy={maskDrag.end[1] * svgH} r={ptR} fill="#FFFFFF" />
+                <circle cx={maskDrag.start[0] * svgW} cy={maskDrag.start[1] * svgH} r={ptR} fill="#EE2B5B" stroke="rgba(0,0,0,0.5)" strokeWidth={maskUnitStroke * 0.7} />
+                <circle cx={maskDrag.end[0] * svgW} cy={maskDrag.end[1] * svgH} r={ptR} fill="#FFFFFF" stroke="rgba(0,0,0,0.65)" strokeWidth={maskUnitStroke * 0.8} />
               </g>
             )}
 
             {maskDrag?.kind === 'radial' && (
-              <ellipse
-                cx={maskDrag.center[0] * svgW}
-                cy={maskDrag.center[1] * svgH}
-                rx={Math.max(ptR * 3, Math.abs(maskDrag.edge[0] - maskDrag.center[0]) * svgW)}
-                ry={Math.max(ptR * 3, Math.abs(maskDrag.edge[1] - maskDrag.center[1]) * svgH)}
-                fill="rgba(238, 43, 91, 0.22)"
-                stroke="#FFFFFF"
-                strokeWidth={maskUnitStroke}
-                strokeDasharray={`${ptR} ${ptR * 0.7}`}
-              />
+              <g>
+                <ellipse
+                  cx={maskDrag.center[0] * svgW}
+                  cy={maskDrag.center[1] * svgH}
+                  rx={Math.max(ptR * 3, Math.abs(maskDrag.edge[0] - maskDrag.center[0]) * svgW)}
+                  ry={Math.max(ptR * 3, Math.abs(maskDrag.edge[1] - maskDrag.center[1]) * svgH)}
+                  fill="none"
+                  stroke="rgba(0, 0, 0, 0.55)"
+                  strokeWidth={maskUnitStroke * 2.1}
+                />
+                <ellipse
+                  cx={maskDrag.center[0] * svgW}
+                  cy={maskDrag.center[1] * svgH}
+                  rx={Math.max(ptR * 3, Math.abs(maskDrag.edge[0] - maskDrag.center[0]) * svgW)}
+                  ry={Math.max(ptR * 3, Math.abs(maskDrag.edge[1] - maskDrag.center[1]) * svgH)}
+                  fill="rgba(238, 43, 91, 0.22)"
+                  stroke="#FFFFFF"
+                  strokeWidth={maskUnitStroke}
+                  strokeDasharray={`${ptR} ${ptR * 0.7}`}
+                />
+              </g>
             )}
 
             {maskDrawArmed && customMaskUi.armedTool === 'brush' && maskHover && (
-              <circle
-                cx={maskHover[0] * svgW}
-                cy={maskHover[1] * svgH}
-                r={Math.max(4, customMaskUi.brushRadius * minEdge)}
-                fill="none"
-                stroke="#FFFFFF"
-                strokeWidth={maskUnitStroke}
-              />
+              <g>
+                <circle
+                  cx={maskHover[0] * svgW}
+                  cy={maskHover[1] * svgH}
+                  r={Math.max(4, customMaskUi.brushRadius * minEdge)}
+                  fill="none"
+                  stroke="rgba(0, 0, 0, 0.55)"
+                  strokeWidth={maskUnitStroke * 2.1}
+                />
+                <circle
+                  cx={maskHover[0] * svgW}
+                  cy={maskHover[1] * svgH}
+                  r={Math.max(4, customMaskUi.brushRadius * minEdge)}
+                  fill="none"
+                  stroke="#FFFFFF"
+                  strokeWidth={maskUnitStroke}
+                />
+              </g>
             )}
           </svg>
         )}

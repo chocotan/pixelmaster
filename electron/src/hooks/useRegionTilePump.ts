@@ -12,8 +12,6 @@ import { comparisonFrameKey } from '../state/comparisonFrame';
 import {
   computePhotoExtent,
   computeRegionViewport,
-  hasAiRetouchParams,
-  retouchModelSig,
 } from '../state/renderHelpers';
 
 export function tilesCoverCell(
@@ -179,7 +177,6 @@ export function useRegionTilePump({
     if (!regionViewportInfo.needAfter && !regionViewportInfo.needBefore) return;
     if (regionPumpRunningRef.current) return;
 
-    regionPumpRunningRef.current = true;
     const kickPump = async () => {
       try {
         while (epoch === photoEpoch.current && nativeReadyEpoch.current === epoch) {
@@ -241,9 +238,6 @@ export function useRegionTilePump({
           const lcJson = Object.keys(lcMap).length > 0 ? JSON.stringify(lcMap) : null;
           const pJson = JSON.stringify(curParams);
           const cJson = JSON.stringify(curvesRef.current);
-          const curRetouchSig = retouchModelSig(curParams, dcpProfilePathRef.current);
-          const useInteractive =
-            hasAiRetouchParams(curParams) && lastExactRetouchSigRef.current === curRetouchSig;
 
           const reqSeq = ++regionSeq.current;
           let completed = false;
@@ -274,7 +268,9 @@ export function useRegionTilePump({
                       width: target.w,
                       height: target.h,
                       neutralCompare: false,
-                      interactive: useInteractive,
+                      // Background tile pump always renders exact settled AI tiles (never the
+                      // unretouched fast-drag path) so adjacent tiles are always consistent.
+                      interactive: false,
                     });
                     if (
                       epoch === photoEpoch.current &&
@@ -326,7 +322,15 @@ export function useRegionTilePump({
         regionPumpRunningRef.current = false;
       }
     };
-    void kickPump();
+    const debounceTimer = window.setTimeout(() => {
+      if (epoch !== photoEpoch.current || nativeReadyEpoch.current !== epoch) return;
+      if (regionPumpRunningRef.current) return;
+      regionPumpRunningRef.current = true;
+      void kickPump();
+    }, 90);
+    return () => {
+      window.clearTimeout(debounceTimer);
+    };
   }, [
     zoom,
     pan,

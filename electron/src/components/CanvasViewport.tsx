@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { FolderOpen, ImagePlus, Sparkles } from 'lucide-react';
 import type {
   AiCreativeRuntimeState,
@@ -8,7 +8,8 @@ import type {
   RenderFrame,
 } from '../types/editor';
 import type { CustomMaskGeometry } from '../state/customMasks';
-import { displayStraightenDeg } from '../state/cropMath';
+import { displayStraightenDeg, sourceRectToDisplayRect } from '../state/cropMath';
+import { isDefaultUncroppedRect } from '../state/renderHelpers';
 import { THEME_CHANGE_EVENT } from '../state/theme';
 import type { LiquifyAction } from '../hooks/useManualTools';
 import { editorActions, useEditorStore } from '../store/editorStore';
@@ -27,6 +28,7 @@ import {
   type GlState,
   type LiveGpuBlend,
   type LiveGpuColorDelta,
+  type LiveGpuCropPreview,
   type LiveGpuPreview,
   type LiveGpuWarpGrid,
 } from './canvas/webglRenderer';
@@ -34,6 +36,7 @@ export type { LiveGpuBlend, LiveGpuColorDelta, LiveGpuPreview, LiveGpuWarpGrid }
 
 interface CanvasViewportProps {
   afterFrame: RenderFrame | null;
+  afterFrameCrop?: CropSettings | null;
   beforeFrame: RenderFrame | null;
   regionTiles: RegionFrame[];
   beforeRegionFrame: RegionFrame | null;
@@ -51,6 +54,10 @@ interface CanvasViewportProps {
   aiCreativeState?: AiCreativeRuntimeState;
   onAiObjectPoint?: (nx: number, ny: number, positive: boolean) => void;
   onAiObjectBox?: (box: [number, number, number, number]) => void;
+  onAiBrushStroke?: (points: Array<[number, number]>, add: boolean) => void;
+  onAiEraseBackStroke?: (points: Array<[number, number]>, restore: boolean) => void;
+  onAiInvertMask?: () => void;
+  onAiClearTargetMask?: () => void;
   onAiPasserbyToggle?: (id: number) => void;
   onRemoveClick: (nx: number, ny: number) => void;
   onLiquifyStrokeBegin?: () => void;
@@ -69,7 +76,7 @@ interface CanvasViewportProps {
     }>,
     interactive: boolean,
   ) => void;
-  onLiquifyAction?: (action: LiquifyAction, pinEdges?: boolean) => void;
+  onLiquifyAction?: (action: LiquifyAction, arg?: boolean | number) => void;
   onRepairStroke?: (stroke: {
     mode: 'spot' | 'patch' | 'stamp';
     blendMode: 'normal' | 'multiply' | 'screen' | 'darken' | 'lighten';
@@ -88,10 +95,12 @@ interface CanvasViewportProps {
   onDeletePreset: (presetPath: string) => void;
   onAddPhotos: () => void;
   onAddFolder: () => void;
+  onConfirmComposition?: () => void;
 }
 
 export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   afterFrame,
+  afterFrameCrop = null,
   beforeFrame,
   regionTiles,
   beforeRegionFrame,
@@ -109,6 +118,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   aiCreativeState,
   onAiObjectPoint,
   onAiObjectBox,
+  onAiBrushStroke,
+  onAiEraseBackStroke,
+  onAiInvertMask,
+  onAiClearTargetMask,
   onAiPasserbyToggle,
   onRemoveClick,
   onLiquifyStrokeBegin,
@@ -124,6 +137,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onDeletePreset,
   onAddPhotos,
   onAddFolder,
+  onConfirmComposition,
 }) => {
   const overlayFrame = useEditorStore((s) => s.overlayFrame);
   const activeTab = useEditorStore((s) => s.tab);
@@ -205,7 +219,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     };
   }, []);
 
-  const computedImgRect = (() => {
+  const computedImgRect = useMemo(() => {
     const aspectSrc =
       photoExtent && photoExtent.width > 0 && photoExtent.height > 0
         ? photoExtent
@@ -222,7 +236,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       width: dispW,
       height: dispH,
     };
-  })();
+  }, [photoExtent, primaryFrame, containerSize, zoom, pan.x, pan.y]);
 
   const ix = useCanvasInteractions({
     containerRef,
@@ -240,16 +254,20 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     pan,
     turingUi,
     aiCreativeState,
+    onCanvasToolChange,
     onUpdateTuringUi,
     onZoomChange,
     onPanChange,
     onCropChange,
     onAiObjectPoint,
     onAiObjectBox,
+    onAiBrushStroke,
+    onAiEraseBackStroke,
     onAiPasserbyToggle,
     onRemoveClick,
     onLiquifyStrokeBegin,
     onLiquifyDabs,
+    onLiquifyAction,
     onRepairStroke,
     onPointColorPick,
     onCommitMaskGeometry,
@@ -262,6 +280,29 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     window.addEventListener(THEME_CHANGE_EVENT, onTheme);
     return () => window.removeEventListener(THEME_CHANGE_EVENT, onTheme);
   }, []);
+
+  // Instant 0ms WebGL2 crop+straighten UV preview when exiting the Crop tab while the backend
+  // renders the crisp high-res cropped frame.
+  const liveCropPreview: LiveGpuCropPreview | null = useMemo(() => {
+    if (activeTab === 'crop' || !primaryFrame || !afterFrameCrop) return null;
+    if (!isDefaultUncroppedRect(afterFrameCrop) || isDefaultUncroppedRect(crop)) return null;
+    const sameOrientation =
+      ((afterFrameCrop.quarterTurns % 4) + 4) % 4 === ((crop.quarterTurns % 4) + 4) % 4 &&
+      afterFrameCrop.flipH === crop.flipH &&
+      afterFrameCrop.flipV === crop.flipV;
+    if (!sameOrientation) return null;
+    const dispRect = sourceRectToDisplayRect(
+      crop.rect,
+      crop.quarterTurns,
+      crop.flipH,
+      crop.flipV,
+    );
+    return {
+      rect: [dispRect.x, dispRect.y, dispRect.width, dispRect.height],
+      straightenRad: (displayStraightenDeg(crop) * Math.PI) / 180,
+      srcAspect: primaryFrame.width / Math.max(1, primaryFrame.height),
+    };
+  }, [activeTab, primaryFrame, afterFrameCrop, crop]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -277,6 +318,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       beforeRegionFrame,
       overlayFrame,
       liveGpuPreview,
+      cropPreview: liveCropPreview,
       compareMode,
       splitPos: ix.splitPos,
       containerSize,
@@ -292,6 +334,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     beforeRegionFrame,
     overlayFrame,
     liveGpuPreview,
+    liveCropPreview,
     compareMode,
     ix.splitPos,
     containerSize,
@@ -338,6 +381,166 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         />
       )}
 
+      {primaryFrame &&
+        activeTab === 'aiCreative' &&
+        canvasTool === 'none' &&
+        turingUi.aiCreativeMode === 'passerby' &&
+        (turingUi.aiPasserbyEditMask || turingUi.aiPasserbyEraseBack) && (
+          <div
+            onMouseDown={(e) => e.stopPropagation()}
+            className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#1E1E1E]/95 border border-white/15 shadow-2xl text-[11px] text-white backdrop-blur-sm"
+          >
+            {turingUi.aiPasserbyEditMask ? (
+              <>
+                <span className="text-pm-text-3 font-medium">编辑路人选区</span>
+                <div className="flex items-center bg-[#141414] rounded-lg p-0.5 border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => onUpdateTuringUi({ aiPasserbyBrushMode: 'add' })}
+                    className={`px-2 py-0.5 rounded text-[11px] transition ${
+                      turingUi.aiPasserbyBrushMode === 'add'
+                        ? 'bg-pm-accent text-white font-medium'
+                        : 'text-pm-text-3 hover:text-white'
+                    }`}
+                  >
+                    添加
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateTuringUi({ aiPasserbyBrushMode: 'sub' })}
+                    className={`px-2 py-0.5 rounded text-[11px] transition ${
+                      turingUi.aiPasserbyBrushMode === 'sub'
+                        ? 'bg-[#F59E0B] text-black font-medium'
+                        : 'text-pm-text-3 hover:text-white'
+                    }`}
+                  >
+                    减去
+                  </button>
+                </div>
+                <label className="flex items-center gap-1.5 text-pm-text-2">
+                  <span>大小</span>
+                  <input
+                    type="range"
+                    min={8}
+                    max={140}
+                    step={2}
+                    value={turingUi.aiPasserbyBrushSize}
+                    onChange={(e) =>
+                      onUpdateTuringUi({ aiPasserbyBrushSize: Number(e.target.value) })
+                    }
+                    className="w-20 accent-[#EE2B5B]"
+                  />
+                  <span className="w-7 text-right font-mono text-[10px] text-pm-text-3">
+                    {turingUi.aiPasserbyBrushSize}
+                  </span>
+                </label>
+                {onAiInvertMask && (
+                  <button
+                    type="button"
+                    onClick={onAiInvertMask}
+                    className="px-2 py-0.5 rounded bg-[#2A2A2A] hover:bg-[#383838] text-pm-text-1"
+                  >
+                    反选
+                  </button>
+                )}
+                {onAiClearTargetMask && (
+                  <button
+                    type="button"
+                    onClick={onAiClearTargetMask}
+                    className="px-2 py-0.5 rounded bg-[#2A2A2A] hover:bg-[#383838] text-pm-text-1"
+                  >
+                    清空
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onUpdateTuringUi({ aiPasserbyEditMask: false })}
+                  className="px-2.5 py-0.5 rounded bg-pm-accent hover:bg-pm-accent-hover text-white font-medium"
+                >
+                  完成
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="text-pm-success font-medium">蒙版精修</span>
+                <div className="flex items-center bg-[#141414] rounded-lg p-0.5 border border-white/10">
+                  <button
+                    type="button"
+                    onClick={() => onUpdateTuringUi({ aiPasserbyEraseBackRestore: false })}
+                    className={`px-2 py-0.5 rounded text-[11px] transition ${
+                      !turingUi.aiPasserbyEraseBackRestore
+                        ? 'bg-pm-success text-black font-medium'
+                        : 'text-pm-text-3 hover:text-white'
+                    }`}
+                  >
+                    擦回原图
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onUpdateTuringUi({ aiPasserbyEraseBackRestore: true })}
+                    className={`px-2 py-0.5 rounded text-[11px] transition ${
+                      turingUi.aiPasserbyEraseBackRestore
+                        ? 'bg-pm-accent text-white font-medium'
+                        : 'text-pm-text-3 hover:text-white'
+                    }`}
+                  >
+                    恢复消除
+                  </button>
+                </div>
+                <label className="flex items-center gap-1.5 text-pm-text-2">
+                  <span>大小</span>
+                  <input
+                    type="range"
+                    min={8}
+                    max={140}
+                    step={2}
+                    value={turingUi.aiPasserbyEraseBackSize}
+                    onChange={(e) =>
+                      onUpdateTuringUi({ aiPasserbyEraseBackSize: Number(e.target.value) })
+                    }
+                    className="w-16 accent-[#4EC978]"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-pm-text-2">
+                  <span>羽化</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={turingUi.aiPasserbyEraseBackFeather}
+                    onChange={(e) =>
+                      onUpdateTuringUi({ aiPasserbyEraseBackFeather: Number(e.target.value) })
+                    }
+                    className="w-14 accent-[#4EC978]"
+                  />
+                </label>
+                <label className="flex items-center gap-1.5 text-pm-text-2">
+                  <span>不透明度</span>
+                  <input
+                    type="range"
+                    min={10}
+                    max={100}
+                    step={5}
+                    value={turingUi.aiPasserbyEraseBackOpacity}
+                    onChange={(e) =>
+                      onUpdateTuringUi({ aiPasserbyEraseBackOpacity: Number(e.target.value) })
+                    }
+                    className="w-14 accent-[#4EC978]"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => onUpdateTuringUi({ aiPasserbyEraseBack: false })}
+                  className="px-2.5 py-0.5 rounded bg-pm-success/90 hover:bg-pm-success text-black font-semibold"
+                >
+                  完成
+                </button>
+              </>
+            )}
+          </div>
+        )}
+
       {/* Main Canvas or Loading / Empty Workspace */}
       {!primaryFrame ? (
         photoLoading ? (
@@ -349,7 +552,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 className="max-w-[calc(100%-24px)] max-h-[calc(100%-24px)] object-contain opacity-85"
               />
             )}
-            <div className="absolute bottom-5 px-3 py-1.5 rounded-md bg-black/75 border border-white/10 text-xs text-pm-text-1">
+            <div className="absolute bottom-5 px-3 py-1.5 rounded-md bg-black/75 border border-white/15 text-xs text-white">
               正在显影照片...
             </div>
           </div>
@@ -396,21 +599,25 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             className="absolute inset-0 overflow-hidden"
             style={{
               cursor:
-                canvasTool === 'liquify' || canvasTool === 'remove'
-                  ? 'none'
-                  : activeTab === 'crop' && turingUi.cropStraightenTool
-                    ? 'crosshair'
-                    : activeTab === 'aiCreative' && canvasTool === 'none'
-                      ? turingUi.aiCreativeMode === 'passerby'
-                        ? 'pointer'
-                        : 'crosshair'
-                      : maskDrawArmed || pointPicking
-                        ? customMaskUi.armedTool === 'brush'
-                          ? 'none'
+                ix.spacePanning
+                  ? ix.panDrag
+                    ? 'grabbing'
+                    : 'grab'
+                  : canvasTool === 'liquify' || canvasTool === 'remove' || ix.aiBrushActive
+                    ? 'none'
+                    : activeTab === 'crop' && turingUi.cropStraightenTool
+                      ? 'crosshair'
+                      : activeTab === 'aiCreative' && canvasTool === 'none'
+                        ? turingUi.aiCreativeMode === 'passerby'
+                          ? 'pointer'
                           : 'crosshair'
-                        : ix.panDrag
-                          ? 'grabbing'
-                          : 'grab',
+                        : maskDrawArmed || pointPicking
+                          ? customMaskUi.armedTool === 'brush'
+                            ? 'none'
+                            : 'crosshair'
+                          : ix.panDrag
+                            ? 'grabbing'
+                            : 'grab',
             }}
           >
             <canvas
@@ -442,6 +649,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   showMaskOverlay={turingUi.aiShowMaskOverlay}
                   state={aiCreativeState}
                   boxDrag={ix.aiBoxDrag}
+                  brushDrag={ix.aiBrushDrag}
+                  brushHover={ix.spacePanning ? null : ix.aiBrushHover}
                   frameWidth={primaryFrame.width}
                   frameHeight={primaryFrame.height}
                 />
@@ -459,7 +668,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 repairSource={ix.repairSource}
                 activeRepairOffset={ix.activeRepairOffset}
                 liquifyWarpGrid={liveGpuPreview?.warpGrid ?? liquifyMeshGrid}
-                toolHover={ix.toolHover}
+                toolHover={ix.spacePanning ? null : ix.toolHover}
                 maskDrawArmed={maskDrawArmed}
                 customMaskUi={customMaskUi}
                 maskDrag={ix.maskDrag}
@@ -477,6 +686,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   straightenLine={ix.straightenLine}
                   onHandleDown={ix.handleCropPointerDown}
                   onRotateDown={ix.handleCropRotateDown}
+                  onConfirm={onConfirmComposition}
                 />
               )}
             </div>

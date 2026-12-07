@@ -191,19 +191,61 @@ impl Sam2Segmenter {
         let num_masks = i_shape.last().copied().unwrap_or(1) as usize;
         let mh = m_shape.get(2).copied().unwrap_or(MASK_SIZE as i64) as usize;
         let mw = m_shape.get(3).copied().unwrap_or(MASK_SIZE as i64) as usize;
-        let mut best_idx = 0usize;
+        let plane = mh * mw;
+        // Slightly negative logit threshold avoids clipping anti-aliased rims and contact shadows
+        const LOGIT_THRESH: f32 = -0.35;
+
         let mut best_iou = f32::NEG_INFINITY;
+        let mut best_idx = 0usize;
+        let mut mask_ious = Vec::with_capacity(num_masks);
+        let mut mask_areas = Vec::with_capacity(num_masks);
         for k in 0..num_masks {
             let s = i_data.get(k).copied().unwrap_or(0.0);
+            mask_ious.push(s);
+            let off = k * plane;
+            let area = m_data[off..off + plane]
+                .iter()
+                .filter(|&&v| v > LOGIT_THRESH)
+                .count();
+            mask_areas.push(area);
             if s > best_iou {
                 best_iou = s;
                 best_idx = k;
             }
         }
-        let plane = mh * mw;
-        let offset = best_idx * plane;
 
-        // Upsample logits smoothly via bilinear interpolation to (out_width, out_height) before thresholding
+        // For single-click selection (no box, single positive point), SAM 2 outputs
+        // [sub-part, part, whole-object]. Prefer the largest coherent object whose IoU
+        // is close to `best_iou` and doesn't swallow the entire background (< 65% of image).
+        let single_pos_click = box_norm.is_none()
+            && points.len() == 1
+            && points[0].positive
+            && num_masks > 1;
+        if single_pos_click {
+            let max_reasonable = (plane as f32 * 0.65) as usize;
+            let mut chosen_area = 0usize;
+            for k in 0..num_masks {
+                let iou = mask_ious[k];
+                let area = mask_areas[k];
+                if iou >= best_iou - 0.06 && area > 0 && area <= max_reasonable && area > chosen_area {
+                    chosen_area = area;
+                    best_idx = k;
+                }
+            }
+            best_iou = mask_ious[best_idx];
+        }
+
+        let offset = best_idx * plane;
+        // Build cleaned binary mask at 256x256: morphological close (1-cell) + fill small interior holes (<3%)
+        let mut bin_small = vec![0u8; plane];
+        for i in 0..plane {
+            if m_data[offset + i] > LOGIT_THRESH {
+                bin_small[i] = 255;
+            }
+        }
+        let cleaned_small = clean_small_mask(&bin_small, mw, mh);
+
+        // Upsample logits smoothly via bilinear interpolation, unioned with cleaned interior fill
         let ow = out_width.max(1);
         let oh = out_height.max(1);
         let mut out = GrayImage::new(ow, oh);
@@ -218,6 +260,7 @@ impl Sam2Segmenter {
             let y0 = fy.floor() as usize;
             let y1 = (y0 + 1).min(mh - 1);
             let ty = fy - y0 as f32;
+            let yn = fy.round() as usize;
             for x in 0..ow {
                 let fx =
                     ((x as f32 + 0.5) * mw as f32 / ow as f32 - 0.5).clamp(0.0, (mw - 1) as f32);
@@ -232,7 +275,8 @@ impl Sam2Segmenter {
                 let top = v00 * (1.0 - tx) + v10 * tx;
                 let bot = v01 * (1.0 - tx) + v11 * tx;
                 let logit = top * (1.0 - ty) + bot * ty;
-                if logit > 0.0 {
+                let xn = fx.round() as usize;
+                if logit > LOGIT_THRESH || cleaned_small[yn * mw + xn] > 127 {
                     out.put_pixel(x, y, image::Luma([255]));
                     min_x = min_x.min(x);
                     min_y = min_y.min(y);
@@ -261,4 +305,125 @@ impl Sam2Segmenter {
             coverage: fg_count as f32 / (ow as f32 * oh as f32),
         })
     }
+}
+
+/// 1-cell morphological closing + flood-fill of small enclosed holes (< 3% of foreground area)
+/// on the 256x256 SAM 2 mask grid so interior gaps don't leak raw object pixels into LaMa.
+fn clean_small_mask(src: &[u8], w: usize, h: usize) -> Vec<u8> {
+    if w == 0 || h == 0 || src.len() != w * h {
+        return src.to_vec();
+    }
+    // 1. Morphological close (3x3 dilate then 3x3 erode)
+    let mut dilated = vec![0u8; w * h];
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut any = false;
+            'scan: for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if src[ny * w + nx] > 127 {
+                        any = true;
+                        break 'scan;
+                    }
+                }
+            }
+            if any {
+                dilated[y * w + x] = 255;
+            }
+        }
+    }
+    let mut closed = vec![0u8; w * h];
+    let mut fg_area = 0usize;
+    for y in 0..h {
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(h - 1);
+        for x in 0..w {
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            let mut all = true;
+            'scan2: for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if dilated[ny * w + nx] <= 127 {
+                        all = false;
+                        break 'scan2;
+                    }
+                }
+            }
+            if all {
+                closed[y * w + x] = 255;
+                fg_area += 1;
+            }
+        }
+    }
+    if fg_area == 0 {
+        return closed;
+    }
+
+    // 2. Flood-fill background connected to image border
+    let mut outside = vec![false; w * h];
+    let mut queue = std::collections::VecDeque::new();
+    let push_bg = |x: usize, y: usize, out: &mut [bool], q: &mut std::collections::VecDeque<(usize, usize)>| {
+        let idx = y * w + x;
+        if closed[idx] <= 127 && !out[idx] {
+            out[idx] = true;
+            q.push_back((x, y));
+        }
+    };
+    for x in 0..w {
+        push_bg(x, 0, &mut outside, &mut queue);
+        push_bg(x, h - 1, &mut outside, &mut queue);
+    }
+    for y in 0..h {
+        push_bg(0, y, &mut outside, &mut queue);
+        push_bg(w - 1, y, &mut outside, &mut queue);
+    }
+    while let Some((cx, cy)) = queue.pop_front() {
+        for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+            let nx = cx as isize + dx;
+            let ny = cy as isize + dy;
+            if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                push_bg(nx as usize, ny as usize, &mut outside, &mut queue);
+            }
+        }
+    }
+
+    // 3. Fill enclosed holes whose component area <= max(3% of fg_area, 36 cells)
+    let max_hole = ((fg_area as f32 * 0.03) as usize).max(36);
+    let mut hole_visited = vec![false; w * h];
+    let mut comp = Vec::new();
+    for sy in 0..h {
+        for sx in 0..w {
+            let si = sy * w + sx;
+            if closed[si] > 127 || outside[si] || hole_visited[si] {
+                continue;
+            }
+            comp.clear();
+            hole_visited[si] = true;
+            queue.push_back((sx, sy));
+            while let Some((cx, cy)) = queue.pop_front() {
+                let ci = cy * w + cx;
+                comp.push(ci);
+                for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = cx as isize + dx;
+                    let ny = cy as isize + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                        let ni = ny as usize * w + nx as usize;
+                        if closed[ni] <= 127 && !outside[ni] && !hole_visited[ni] {
+                            hole_visited[ni] = true;
+                            queue.push_back((nx as usize, ny as usize));
+                        }
+                    }
+                }
+            }
+            if comp.len() <= max_hole {
+                for &idx in &comp {
+                    closed[idx] = 255;
+                }
+            }
+        }
+    }
+    closed
 }

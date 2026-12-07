@@ -15,6 +15,8 @@ import {
 } from '../state/customMasks';
 import { createInitialHistory } from '../state/history';
 import { comparisonFrameKey } from '../state/comparisonFrame';
+import { photoPreviewCache } from '../state/photoPreviewCache';
+import { editorEventBus } from '../state/eventBus';
 import {
   defaultParamsForPhoto,
   isRawPhotoPath,
@@ -271,17 +273,25 @@ export function usePhotoSession({
             armedTool: 'none',
           }
         : createDefaultCustomMaskUiState();
+      const cachedPreview = photoPreviewCache.get(target.path);
+      editorEventBus.emit({
+        type: 'photo:selected',
+        photoPath: target.path,
+        cacheHit: Boolean(cachedPreview),
+      });
       setActiveIndex(idx);
       setActiveMeta(null);
-      setAfterFrame(null);
-      setPhotoLoading(true);
+      setAfterFrame(cachedPreview ? cachedPreview.frame : null);
+      setPhotoLoading(!cachedPreview);
       setLoadingThumbUrl(null);
-      void window.pixelmaster
-        .readThumbnail(target.path, 1600)
-        .then((url) => {
-          if (epoch === photoEpoch.current) setLoadingThumbUrl(url);
-        })
-        .catch(() => {});
+      if (!cachedPreview) {
+        void window.pixelmaster
+          .readThumbnail(target.path, 1600)
+          .then((url) => {
+            if (epoch === photoEpoch.current) setLoadingThumbUrl(url);
+          })
+          .catch(() => {});
+      }
       setAiSummary(null);
       setFaceThumbnails({});
       hoverPreviewSeqRef.current += 1;
@@ -363,7 +373,9 @@ export function usePhotoSession({
             }
           });
         }
-        void scheduleRender(target.params, target.curves, compareMode, target.localCurves ?? {});
+        // Render a fast draft first so photo switching clears `photoLoading` in ~150ms,
+        // then seamlessly settle full-resolution preview in the background.
+        void scheduleRender(target.params, target.curves, compareMode, target.localCurves ?? {}, false);
       } catch (err) {
         if (epoch === photoEpoch.current) {
           setPhotoLoading(false);

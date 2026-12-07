@@ -44,10 +44,18 @@
   --pm-accent-soft: #2d1820;
   --pm-gold: #e5a93b;
   --pm-success: #4ec978;
+  --pm-curve-bg-0: #19191c;
+  --pm-curve-bg-1: #26262b;
+  --pm-curve-bg-2: #323238;
+  --pm-curve-zone: rgba(255, 255, 255, 0.055);
   --pm-curve-grid: rgba(255, 255, 255, 0.09);
   --pm-curve-diag: rgba(255, 255, 255, 0.14);
   --pm-curve-rgb: #f0f0f4;
   --pm-curve-hist: rgba(255, 255, 255, 0.15);
+  --pm-curve-hist-ch: rgba(255, 255, 255, 0.14);
+  --pm-wheel-core: #1a1a1c;
+  --pm-wheel-line: rgba(255, 255, 255, 0.16);
+  --pm-wheel-ray: rgba(255, 255, 255, 0.65);
   --pm-hist-grid: #18181d;
   --pm-hist-luma: rgba(210, 210, 220, 0.14);
 }

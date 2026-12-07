@@ -1,17 +1,26 @@
 import React from 'react';
 import type { AiCreativeRuntimeState, AiCreativeSubMode } from '../../types/editor';
 
+export interface AiBrushStrokePreview {
+  points: Array<[number, number]>;
+  radiusNorm: number;
+  add: boolean;
+  kind: 'mask' | 'eraseBack';
+}
+
 interface AiCreativeOverlayProps {
   mode: AiCreativeSubMode;
   showMaskOverlay: boolean;
   state?: AiCreativeRuntimeState;
   boxDrag: { start: [number, number]; end: [number, number] } | null;
+  brushDrag?: AiBrushStrokePreview | null;
+  brushHover?: { pos: [number, number]; radiusNorm: number; add: boolean; kind: 'mask' | 'eraseBack' } | null;
   frameWidth: number;
   frameHeight: number;
 }
 
 export const AiCreativeOverlay: React.FC<AiCreativeOverlayProps> = React.memo(
-  ({ mode, showMaskOverlay, state, boxDrag, frameWidth, frameHeight }) => {
+  ({ mode, showMaskOverlay, state, boxDrag, brushDrag, brushHover, frameWidth, frameHeight }) => {
     const minEdge = Math.min(frameWidth, frameHeight);
     return (
       <>
@@ -38,6 +47,70 @@ export const AiCreativeOverlay: React.FC<AiCreativeOverlayProps> = React.memo(
               strokeDasharray="8 6"
             />
           )}
+
+          {/* Live brush trail while dragging */}
+          {brushDrag && brushDrag.points.length > 0 && (
+            <polyline
+              points={brushDrag.points
+                .map(([x, y]) => `${x * frameWidth},${y * frameHeight}`)
+                .join(' ')}
+              fill="none"
+              stroke={
+                brushDrag.kind === 'eraseBack'
+                  ? brushDrag.add
+                    ? 'rgba(238, 43, 91, 0.55)'
+                    : 'rgba(78, 201, 120, 0.65)'
+                  : brushDrag.add
+                    ? 'rgba(238, 43, 91, 0.6)'
+                    : 'rgba(245, 158, 11, 0.6)'
+              }
+              strokeWidth={Math.max(4, brushDrag.radiusNorm * minEdge * 2)}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
+
+          {/* Live circular brush cursor */}
+          {brushHover && (
+            <g>
+              <circle
+                cx={brushHover.pos[0] * frameWidth}
+                cy={brushHover.pos[1] * frameHeight}
+                r={Math.max(4, brushHover.radiusNorm * minEdge)}
+                fill="none"
+                stroke="#FFFFFF"
+                strokeWidth={Math.max(1.5, minEdge * 0.002)}
+              />
+              <circle
+                cx={brushHover.pos[0] * frameWidth}
+                cy={brushHover.pos[1] * frameHeight}
+                r={Math.max(3, brushHover.radiusNorm * minEdge - Math.max(1.5, minEdge * 0.002))}
+                fill="none"
+                stroke={
+                  brushHover.kind === 'eraseBack'
+                    ? brushHover.add
+                      ? '#EE2B5B'
+                      : '#4EC978'
+                    : brushHover.add
+                      ? '#EE2B5B'
+                      : '#F59E0B'
+                }
+                strokeWidth={Math.max(1.2, minEdge * 0.0016)}
+                strokeDasharray={brushHover.add ? undefined : '5 4'}
+              />
+              <text
+                x={brushHover.pos[0] * frameWidth}
+                y={brushHover.pos[1] * frameHeight + Math.max(4, minEdge * 0.006)}
+                textAnchor="middle"
+                fill="#FFFFFF"
+                fontSize={Math.max(11, minEdge * 0.014)}
+                fontWeight="700"
+              >
+                {brushHover.add ? '+' : '−'}
+              </text>
+            </g>
+          )}
+
           {mode === 'object' &&
             (state?.objectPoints ?? []).map((pt, i) => {
               const r = Math.max(5, minEdge * 0.0065);
@@ -53,6 +126,7 @@ export const AiCreativeOverlay: React.FC<AiCreativeOverlayProps> = React.memo(
                 />
               );
             })}
+
           {mode === 'passerby' &&
             (state?.passerbyCandidates ?? []).map((cand, idx) => {
               const selected = state?.selectedPasserbyIds.includes(cand.id) ?? false;

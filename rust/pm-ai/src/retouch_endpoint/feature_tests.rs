@@ -39,7 +39,7 @@ fn body_neutral_degree_uses_same_cached_mask_saturation() -> Result<()> {
 }
 
 #[test]
-fn feature_identities_parse_but_failed_body_skin_unify_is_not_allowed() {
+fn feature_identities_and_phase2_presets_parse_cleanly() {
     for preset in FEATURES {
         assert_eq!(RetouchPreset::parse(preset.key()).unwrap(), preset);
         assert_eq!(preset.identity().model_sha256.len(), 64);
@@ -47,7 +47,21 @@ fn feature_identities_parse_but_failed_body_skin_unify_is_not_allowed() {
         assert_eq!(preset.identity().reference_manifest_sha256.len(), 64);
         assert!(preset.relative_model_path().ends_with(".onnx"));
     }
-    assert!(RetouchPreset::parse("body_skin_unify").is_err());
+    for key in [
+        "body_skin_unify",
+        "foot_veins",
+        "stretch_marks",
+        "tooth_repair",
+        "eyelid_gen",
+        "makeup_removal",
+        "clavicle_enhance",
+        "plump",
+    ] {
+        let p = RetouchPreset::parse(key).unwrap();
+        assert_eq!(p.key(), key);
+        assert_eq!(p.input_channels(), 4);
+        assert!(p.relative_model_path().ends_with(".onnx"));
+    }
 }
 
 #[test]

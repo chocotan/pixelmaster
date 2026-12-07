@@ -16,19 +16,36 @@ impl Session {
         view: View,
         interactive: bool,
     ) -> Result<Frame> {
+        self.render_retouch_models_for_target(recipe, params, view, interactive, None)
+    }
+    pub(crate) fn render_retouch_models_for_target(
+        &mut self,
+        recipe: &Recipe,
+        params: &AdjustParams,
+        view: View,
+        interactive: bool,
+        target_extent: Option<(u32, u32)>,
+    ) -> Result<Frame> {
         let started = Instant::now();
         self.cancel.check()?;
         let path = self.doc.path.as_ref().context("no photo loaded")?;
-        if Some(source_stamp(path)?) != self.doc.source_stamp {
+        if !interactive && Some(source_stamp(path)?) != self.doc.source_stamp {
             bail!("source changed since open; reopen before retouch");
         }
         let dir = self.config.retouch_models_dir.clone();
         let strengths = degrees_with_dir(params, dir.as_deref());
         let any_enabled = strengths.iter().any(|&d| d != 0.0);
-        let any_features = strengths[3..].iter().any(|&d| d != 0.0);
-        let hyq_active = strengths[13] > 0.0;
-        let qyg_active = strengths[38] > 0.0;
-        let wocan_keep = (params.retouch_wocan_keep / 100.0).clamp(0.0, 1.0);
+        let any_features = strengths
+            .iter()
+            .enumerate()
+            .any(|(i, &d)| d != 0.0 && !is_tiled_stage(i));
+        let hyq_active = strengths[StageId::Hyq.index()] > 0.0;
+        let qyg_active = strengths[StageId::Qyg.index()] > 0.0;
+        let eye_whiten_active = strengths[StageId::EyeWhiten.index()] > 0.0;
+        let body_hl_active = strengths[StageId::BodyHlSmooth.index()] > 0.0;
+        let body_skin_unify_active = strengths[StageId::BodySkinUnify.index()] > 0.0;
+        let sub = SparseSubParams::from_params(params);
+        let wocan_keep = sub.wocan_keep;
         let makeup_protect = params.makeup_protect > 0.5;
         if any_enabled && dir.is_none() {
             bail!("AI 精修模型未配置：请设置 retouchModelsDir 或 PM_RETOUCH_MODELS，指向 ml/exports");
@@ -67,8 +84,9 @@ impl Session {
                 // presets (e.g. blemish only) avoid 3x padding overhead. Feature stages (3..41)
                 // project cached 512x512 ROI deltas directly onto this clipped region instead of
                 // ballooning the region bbox to cover whole-head/body ROIs.
-                let tiled = &strengths[..3];
-                let layers = tiled.iter().filter(|&&d| d != 0.0).count() as u32;
+                let layers = (0..COUNT)
+                    .filter(|&i| is_tiled_stage(i) && strengths[i] != 0.0)
+                    .count() as u32;
                 let context = HALO * layers;
                 let left = x.saturating_sub(context) / 16 * 16;
                 let top = y.saturating_sub(context) / 16 * 16;
@@ -88,15 +106,26 @@ impl Session {
         let mask_key = format!(
             "{revision}:{mp_flag}:{}:{}:{}:{}:{}:{}:{:?}",
             params.active_face.to_bits(),
-            u8::from(features::shape_warp_active(params)),
+            if features::shape_warp_active(params) {
+                geom_key.as_str()
+            } else {
+                "0"
+            },
             x,
             y,
             width,
             height,
             params.crop
         );
-        let has_l3 = recipe_has_l3_grading(recipe, params, hyq_active, qyg_active)?;
-        let feature_up_ref = feature_upstream_for_view(&strengths, 3, view);
+        let has_l3 = recipe_has_l3_grading(
+            recipe,
+            params,
+            hyq_active,
+            qyg_active,
+            eye_whiten_active,
+            body_hl_active,
+            body_skin_unify_active,
+        )?;
         let stages_ready = |c: &Cache| {
             strengths.iter().enumerate().all(|(i, &d)| {
                 if d == 0.0 {
@@ -105,7 +134,7 @@ impl Session {
                 if interactive && c.stages[i].is_some() {
                     return true;
                 }
-                let expected = feature_upstream_for_view(&strengths, i, view);
+                let expected = feature_upstream_for_view(&strengths, wocan_keep, i, view);
                 stage_matches(&c.stages[i], &expected)
             })
         };
@@ -123,14 +152,16 @@ impl Session {
         // so panning/zooming into a new Region tile with the same L1 geometry still renders exact AI.
         let l1_geom_changed = match view {
             View::Region { .. } => {
-                self.retouch.caches[0]
-                    .as_ref()
-                    .is_some_and(|c| c.geom_key != geom_key)
-                    || self
+                // Only treat a zoomed tile as an interactive geometry drag when NO cached region
+                // tile already matches `geom_key`, AND there is a prior region cache with a
+                // different geometry. Never let a stale `caches[0]` preview entry cause half of
+                // the visible tiles to drop AI retouch while panning/pumping settled tiles!
+                !self.retouch.region_caches.is_empty()
+                    && !self
                         .retouch
                         .region_caches
-                        .last()
-                        .is_some_and(|c| c.geom_key != geom_key)
+                        .iter()
+                        .any(|c| c.geom_key == geom_key)
             }
             View::Preview | View::Comparison => self.retouch.caches[slot]
                 .as_ref()
@@ -145,17 +176,30 @@ impl Session {
             if qyg_active {
                 l3_p.deoil = 0.0;
             }
+            if eye_whiten_active {
+                l3_p.eye_red = 0.0;
+            }
+            if body_hl_active {
+                l3_p.retouch_body_hlsmooth = 0.0;
+            }
+            if body_skin_unify_active {
+                l3_p.body_skin_uniform = 0.0;
+            }
             if has_l3 {
                 apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
             }
-            let mut live = run_with_renderer_retry(self, &l3_p, |engine| match view {
+            let l3_hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+                self.doc.analysis.as_deref(),
+                &l3_p,
+            );
+            let mut live = run_with_renderer_retry(self, &l3_hp, |engine| match view {
                 View::Region {
                     x: ox,
                     y: oy,
                     width: rw,
                     height: rh,
-                } => render_base_region(engine, ox, oy, rw, rh, &l3_p),
-                _ => engine.render_rgba(width, height, &l3_p),
+                } => render_base_region(engine, ox, oy, rw, rh, &l3_hp),
+                _ => engine.render_rgba(width, height, &l3_hp),
             })?;
             live.gpu_ms = started.elapsed().as_secs_f64() * 1000.0;
             return Ok(live);
@@ -164,12 +208,13 @@ impl Session {
         // feature deltas via View::Preview once so region tiles stay tiny and seamless without
         // running multi-megapixel tiled U-Nets across the entire head/body bbox.
         if matches!(view, View::Region { .. }) && any_features {
-            let missing_feature_delta = (3..COUNT).any(|i| {
-                strengths[i] != 0.0
+            let missing_feature_delta = (0..COUNT).any(|i| {
+                !is_tiled_stage(i)
+                    && strengths[i] != 0.0
                     && !self
                         .retouch
                         .feature_delta_cache
-                        .contains_key(&feature_delta_key(&geom_key, &strengths, i))
+                        .contains_key(&feature_delta_key(&geom_key, &strengths, wocan_keep, i))
             });
             if missing_feature_delta {
                 let _ = self.render_retouch_models_with_mode(recipe, params, View::Preview, false)?;
@@ -202,7 +247,15 @@ impl Session {
             if let Some(idx) = contain_idx {
                 let (cx, cy, l2_rgba, base_l1_w, base_l1_h, base_l1_rgba) = {
                     let cache = &mut self.retouch.region_caches[idx];
-                    let l2 = ensure_composed_l2(cache, strengths, wocan_keep, &feature_up_ref, !interactive)?;
+                    let keep_texture = (params.keep_texture / 100.0).clamp(0.0, 1.0);
+                    let l2 = ensure_composed_l2(
+                        cache,
+                        strengths,
+                        sub,
+                        keep_texture,
+                        view,
+                        !interactive,
+                    )?;
                     (
                         cache.origin[0],
                         cache.origin[1],
@@ -227,6 +280,15 @@ impl Session {
                 }
                 if qyg_active {
                     l3_p.deoil = 0.0;
+                }
+                if eye_whiten_active {
+                    l3_p.eye_red = 0.0;
+                }
+                if body_hl_active {
+                    l3_p.retouch_body_hlsmooth = 0.0;
+                }
+                if body_skin_unify_active {
+                    l3_p.body_skin_uniform = 0.0;
                 }
                 let mut out = if has_l3 {
                     let live_l3 = run_with_renderer_retry(self, &l3_p, |engine| {
@@ -274,24 +336,28 @@ impl Session {
                 let empty_local = HashMap::new();
                 apply_curves_if_changed(self, &neutral_curves, &empty_local)?;
             }
-            let base = run_with_renderer_retry(self, &l1_p, |engine| match view {
-                View::Full => engine.export_rgba(&l1_p),
-                View::Preview | View::Comparison => engine.render_rgba(width, height, &l1_p),
-                View::Region { .. } => render_base_region(engine, x, y, width, height, &l1_p),
+            let l1_hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+                self.doc.analysis.as_deref(),
+                &l1_p,
+            );
+            let base = run_with_renderer_retry(self, &l1_hp, |engine| match view {
+                View::Full => engine.export_rgba(&l1_hp),
+                View::Preview | View::Comparison => engine.render_rgba(width, height, &l1_hp),
+                View::Region { .. } => render_base_region(engine, x, y, width, height, &l1_hp),
             })?;
             self.cancel.check()?;
             let mut carried_stages: [Option<Stage>; COUNT] = std::array::from_fn(|_| None);
             let (carried_features, carried_skin_masks, carried_roi_masks) = match carried {
                 Some(mut old) => {
                     if old.non_face_l1_key == non_face_l1_key {
-                        for i in 3..COUNT {
+                        for i in 0..COUNT {
                             if is_non_face_feature_stage(i) && old.stages[i].is_some() {
                                 carried_stages[i] = old.stages[i].take();
                                 if matches!(view, View::Preview | View::Comparison) {
-                                    let old_dk = feature_delta_key(&old.geom_key, &strengths, i);
+                                    let old_dk = feature_delta_key(&old.geom_key, &strengths, wocan_keep, i);
                                     if let Some(d) = self.retouch.feature_delta_cache.get(&old_dk).cloned() {
                                         self.retouch.insert_feature_delta(
-                                            feature_delta_key(&geom_key, &strengths, i),
+                                            feature_delta_key(&geom_key, &strengths, wocan_keep, i),
                                             d,
                                         );
                                     }
@@ -314,8 +380,7 @@ impl Session {
                 features: carried_features,
                 skin_masks: carried_skin_masks,
                 composed_l2: None,
-                skin_base_rgb: None,
-                roi_inputs_upstream: Vec::new(),
+                base_rgb_f32: None,
                 roi_inputs: HashMap::new(),
                 roi_masks: carried_roi_masks,
             };
@@ -354,8 +419,11 @@ impl Session {
         }
         {
             let cache = self.retouch.cache_mut(view).unwrap();
-            let need_all = (strengths[0] != 0.0 || strengths[1] != 0.0) && cache.skin_masks[0].is_none();
-            let need_face = strengths[2] != 0.0 && cache.skin_masks[1].is_none();
+            let need_all = strengths[StageId::Blemish.index()] != 0.0
+                && cache.skin_masks[SkinMaskSlot::AllSkin.index()].is_none();
+            let need_face = (strengths[StageId::Textured.index()] != 0.0
+                || strengths[StageId::NeutralGray.index()] != 0.0)
+                && cache.skin_masks[SkinMaskSlot::FaceSkin.index()].is_none();
             if (need_all || need_face) && cache.features.is_some() {
                 let [all_m, face_m] = cache.features.as_ref().unwrap().build_skin_masks(
                     cache.base.width,
@@ -365,23 +433,30 @@ impl Session {
                     need_face,
                 )?;
                 if need_all {
-                    cache.skin_masks[0] = all_m;
+                    cache.skin_masks[SkinMaskSlot::AllSkin.index()] = all_m;
                 }
                 if need_face {
-                    cache.skin_masks[1] = face_m;
+                    cache.skin_masks[SkinMaskSlot::FaceSkin.index()] = face_m;
                 }
             }
         }
-        for (i, degree) in strengths.into_iter().enumerate() {
-            let expected_up = feature_upstream_for_view(&strengths, i, view);
+        // Unified lazily-materialized running composite over `EXEC_ORDER` (Option A):
+        // handles BOTH TiledFullFrame and RoiPatch stages in arbitrary anatomical order so
+        // wrinkles & deoil seamlessly cascade into Textured/NeutralGray smoothing and beyond.
+        let mut running_rgb: Option<Vec<f32>> = None;
+        let mut running_applied_until: usize = 0;
+        for (exec_pos, &i) in EXEC_ORDER.iter().enumerate() {
+            let degree = strengths[i];
+            let expected_up = feature_upstream_for_view(&strengths, wocan_keep, i, view);
             if degree == 0.0
                 || stage_matches(&self.retouch.cache_mut(view).unwrap().stages[i], &expected_up)
                 || (interactive && self.retouch.cache_mut(view).unwrap().stages[i].is_some())
             {
                 continue;
             }
-            if i >= 3 && matches!(view, View::Region { .. }) {
-                let dkey = feature_delta_key(&geom_key, &strengths, i);
+            let is_tiled = is_tiled_stage(i);
+            if !is_tiled && matches!(view, View::Region { .. }) {
+                let dkey = feature_delta_key(&geom_key, &strengths, wocan_keep, i);
                 if let Some(cached_deltas) = self.retouch.feature_delta_cache.get(&dkey).cloned() {
                     let cache = self.retouch.region_caches.last_mut().unwrap();
                     cache.stages[i] = None;
@@ -401,19 +476,20 @@ impl Session {
                 }
             }
             self.configure_ai_runtime()?;
+            let preset = STAGE_SPECS[i].preset;
             if self.retouch.models[i].is_none() {
                 let paths = pm_ai::model_paths::resolve_retouch_paths(
                     dir.as_ref().unwrap(),
-                    PRESETS[i].key(),
+                    preset.key(),
                 );
                 self.retouch.models[i] = Some(
-                    RetouchEndpointModel::new_accelerated(PRESETS[i], paths)
-                    .with_context(|| format!("load retouch model {}", PRESETS[i].key()))?,
+                    RetouchEndpointModel::new_accelerated(preset, paths)
+                        .with_context(|| format!("load retouch model {}", preset.key()))?,
                 );
             }
             self.tools.ai_remove.unload_heavy_models();
             self.retouch.touch_model(i);
-            self.notify("render", PRESETS[i].key(), 0.2 + (i as f32 / COUNT as f32) * 0.7);
+            self.notify("render", preset.key(), 0.2 + (exec_pos as f32 / COUNT as f32) * 0.7);
             let model = self.retouch.models[i].as_mut().unwrap();
             let cache = match view {
                 View::Region { .. } => self.retouch.region_caches.last_mut().unwrap(),
@@ -421,94 +497,126 @@ impl Session {
             };
             cache.stages[i] = None;
             cache.composed_l2 = None;
-            if i < 3 {
-                cache.skin_base_rgb = None;
-            }
-            let mut exported_feature_deltas = None;
-            let data = if i >= 3 {
-                // Materialize shared `base + stages[0..3]` RGB once before running any feature models!
-                ensure_skin_base_rgb(cache, &strengths[..3], !interactive)?;
-                if cache.roi_inputs_upstream.as_slice() != &strengths[..3] {
-                    cache.roi_inputs.clear();
-                    cache.roi_inputs_upstream = strengths[..3].to_vec();
+
+            let has_mem_base = ensure_base_rgb_f32(cache);
+            let need_running = has_mem_base && (is_tiled || has_active_earlier_dep(i, &strengths));
+            let stage_running_rgb: Option<&[f32]> = if need_running {
+                if running_rgb.is_none() {
+                    running_rgb = Some(cache.base_rgb_f32.as_ref().unwrap().clone());
+                    running_applied_until = 0;
                 }
-                let (patches, cached_512) =
-                    features::sparse_deltas(model, cache, i, &strengths, &self.cancel)?;
+                if let Some(buf) = running_rgb.as_mut() {
+                    let cw = cache.base.width as usize;
+                    for &prev in &EXEC_ORDER[running_applied_until..exec_pos] {
+                        if strengths[prev] != 0.0 {
+                            apply_single_stage_mem(
+                                buf,
+                                cw,
+                                prev,
+                                &mut cache.stages[prev],
+                                &mut cache.skin_masks,
+                                &strengths,
+                                sub,
+                                view,
+                                !interactive,
+                            )?;
+                        }
+                    }
+                    running_applied_until = exec_pos;
+                }
+                running_rgb.as_deref()
+            } else {
+                None
+            };
+
+            let mut exported_feature_deltas = None;
+            let data = if !is_tiled {
+                let (patches, cached_512) = features::sparse_deltas(
+                    model,
+                    cache,
+                    i,
+                    &strengths,
+                    sub,
+                    stage_running_rgb,
+                    &self.cancel,
+                )?;
                 if matches!(view, View::Preview | View::Comparison) {
                     exported_feature_deltas = Some(cached_512);
                 }
                 StageData::Sparse(patches)
             } else {
+                let remaining_tiled = EXEC_ORDER[exec_pos + 1..]
+                    .iter()
+                    .filter(|&&s| is_tiled_stage(s) && strengths[s] != 0.0)
+                    .count() as u32;
+                let future_halo = HALO * remaining_tiled;
                 StageData::Full(match view {
-                        View::Preview | View::Comparison => {
-                            let source = stage_input(
-                                &cache.base,
-                                &mut cache.stages[..i],
-                                &mut cache.skin_masks,
-                                &strengths[..i],
-                                [0, 0, cache.base.width, cache.base.height],
-                            )?;
-                            Pixels::Memory(model.prepare(&source)?.endpoint().pixels().to_vec())
-                        }
-                        _ => {
-                            let need_rect = match view {
-                                View::Region {
-                                    x: ox,
-                                    y: oy,
-                                    width: w,
-                                    height: h,
-                                } => {
-                                    // Reserve HALO only for active downstream whole-image stages.
-                                    let remaining = strengths[i + 1..3]
-                                        .iter()
-                                        .filter(|&&d| d != 0.0)
-                                        .count() as u32;
-                                    let future_halo = HALO * remaining;
-                                    let (cw, ch) = (cache.base.width, cache.base.height);
-                                    Some([
-                                        (ox - x).saturating_sub(future_halo),
-                                        (oy - y).saturating_sub(future_halo),
-                                        ((ox - x) + w + future_halo).min(cw),
-                                        ((oy - y) + h + future_halo).min(ch),
-                                    ])
-                                }
-                                _ => None,
-                            };
-                            let future_halo = if i < 2 {
-                                let remaining = strengths[i + 1..3]
-                                    .iter()
-                                    .filter(|&&d| d != 0.0)
-                                    .count() as u32;
-                                HALO * remaining
-                            } else {
-                                0
-                            };
-                            let feature_rects = if any_features && matches!(view, View::Full) {
-                                cache
-                                    .features
-                                    .as_ref()
-                                    .map(|f| f.rects_for_strengths(&strengths))
-                                    .unwrap_or_default()
-                            } else {
-                                Vec::new()
-                            };
-                            tiled_endpoint(
-                                model,
-                                cache,
-                                i,
-                                &strengths,
-                                need_rect,
-                                future_halo,
-                                &feature_rects,
-                                &self.cancel,
+                    View::Preview | View::Comparison => {
+                        let source = if let Some(buf) = stage_running_rgb {
+                            SourceRgb::new(
+                                cache.base.width as usize,
+                                cache.base.height as usize,
+                                buf.to_vec(),
                             )?
-                        }
-                    })
+                        } else {
+                            stage_input_ordered(
+                                &cache.base,
+                                &mut cache.stages,
+                                &mut cache.skin_masks,
+                                &strengths,
+                                sub,
+                                i,
+                                [0, 0, cache.base.width, cache.base.height],
+                            )?
+                        };
+                        Pixels::Memory(model.prepare(&source)?.endpoint().pixels().to_vec())
+                    }
+                    _ => {
+                        let need_rect = match view {
+                            View::Region {
+                                x: ox,
+                                y: oy,
+                                width: w,
+                                height: h,
+                            } => {
+                                let (cw, ch) = (cache.base.width, cache.base.height);
+                                Some([
+                                    (ox - x).saturating_sub(future_halo),
+                                    (oy - y).saturating_sub(future_halo),
+                                    ((ox - x) + w + future_halo).min(cw),
+                                    ((oy - y) + h + future_halo).min(ch),
+                                ])
+                            }
+                            _ => None,
+                        };
+                        let feature_rects = if any_features && matches!(view, View::Full) {
+                            cache
+                                .features
+                                .as_ref()
+                                .map(|f| f.rects_for_strengths(&strengths))
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                        tiled_endpoint(
+                            model,
+                            cache,
+                            i,
+                            &strengths,
+                            sub,
+                            stage_running_rgb,
+                            need_rect,
+                            future_halo,
+                            &feature_rects,
+                            &self.cancel,
+                        )?
+                    }
+                })
             };
             self.cancel.check()?;
             if let Some(cached_512) = exported_feature_deltas {
                 self.retouch.insert_feature_delta(
-                    feature_delta_key(&geom_key, &strengths, i),
+                    feature_delta_key(&geom_key, &strengths, wocan_keep, i),
                     cached_512,
                 );
             }
@@ -518,9 +626,106 @@ impl Session {
                 data,
             });
         }
+        let keep_texture = (params.keep_texture / 100.0).clamp(0.0, 1.0);
+        let sub_key = sub.cache_key();
+        let keep_tex_q = (keep_texture.clamp(0.0, 1.0) * 1000.0).round() as u32;
+        // Fast interactive L3 color-drag path when AI retouch is active:
+        // Instead of rendering Halide L3 at 2048px (~47ms) + 3x 11MB clones + 16-tap exp()
+        // + downscaling 2048->1024 on CPU, cache a downscaled (base_l1, l2) pair at the
+        // requested draft target size (e.g. 1024px) and run Halide L3 + linear transfer
+        // directly at draft resolution (~5-8ms total!).
+        let draft_l3_target = if interactive && has_l3 && matches!(view, View::Preview) {
+            target_extent.filter(|&(tw, th)| tw > 0 && th > 0 && (tw < width || th < height))
+        } else {
+            None
+        };
+        if let Some((tw, th)) = draft_l3_target {
+            let cache_key = self.retouch.cache_mut(view).unwrap().key.clone();
+            let (draft_base, draft_l2) = {
+                let hit = self.retouch.draft_l1_l2_cache.as_ref().filter(|d| {
+                    d.key == cache_key
+                        && d.strengths == strengths
+                        && d.sub_key == sub_key
+                        && d.keep_tex_q == keep_tex_q
+                        && d.width == tw
+                        && d.height == th
+                });
+                if let Some(d) = hit {
+                    (std::sync::Arc::clone(&d.base_rgba), std::sync::Arc::clone(&d.l2_rgba))
+                } else {
+                    let (bw, bh, base_full, l2_full) = {
+                        let cache = self.retouch.cache_mut(view).unwrap();
+                        let l2 = ensure_composed_l2(
+                            cache,
+                            strengths,
+                            sub,
+                            keep_texture,
+                            view,
+                            false,
+                        )?;
+                        (cache.base.width, cache.base.height, cache.base.rgba.clone(), l2)
+                    };
+                    let b_small = fit_frame_to(
+                        Frame { width: bw, height: bh, rgba: base_full, gpu_ms: 0.0, mip: 0 },
+                        tw,
+                        th,
+                    );
+                    let l2_small = fit_frame_to(
+                        Frame { width: bw, height: bh, rgba: l2_full, gpu_ms: 0.0, mip: 0 },
+                        tw,
+                        th,
+                    );
+                    let b_arc = std::sync::Arc::new(b_small.rgba);
+                    let l2_arc = std::sync::Arc::new(l2_small.rgba);
+                    self.retouch.draft_l1_l2_cache = Some(DraftL1L2Cache {
+                        key: cache_key,
+                        strengths,
+                        sub_key,
+                        keep_tex_q,
+                        width: tw,
+                        height: th,
+                        base_rgba: std::sync::Arc::clone(&b_arc),
+                        l2_rgba: std::sync::Arc::clone(&l2_arc),
+                    });
+                    (b_arc, l2_arc)
+                }
+            };
+            let mut l3_p = *params;
+            if hyq_active { l3_p.dark_circle = 0.0; }
+            if qyg_active { l3_p.deoil = 0.0; }
+            if eye_whiten_active { l3_p.eye_red = 0.0; }
+            if body_hl_active { l3_p.retouch_body_hlsmooth = 0.0; }
+            if body_skin_unify_active { l3_p.body_skin_uniform = 0.0; }
+            apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
+            let l3_hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+                self.doc.analysis.as_deref(),
+                &l3_p,
+            );
+            let live_l3 = run_with_renderer_retry(self, &l3_hp, |engine| {
+                engine.render_rgba(tw, th, &l3_hp)
+            })?;
+            let mut out = transfer_l3_after_l2_slices(
+                &draft_base,
+                tw,
+                th,
+                &draft_l2,
+                [0, 0],
+                live_l3,
+                true,
+            )?;
+            out.gpu_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(out);
+        }
         let (cache_origin, base_w, base_h, base_rgba, l2_rgba) = {
             let cache = self.retouch.cache_mut(view).unwrap();
-            let l2 = ensure_composed_l2(cache, strengths, wocan_keep, &feature_up_ref, !interactive)?;
+            let l2 = ensure_composed_l2(
+                cache,
+                strengths,
+                sub,
+                keep_texture,
+                view,
+                !interactive,
+            )?;
             (
                 cache.origin,
                 cache.base.width,
@@ -541,30 +746,44 @@ impl Session {
             if qyg_active {
                 l3_p.deoil = 0.0;
             }
+            if eye_whiten_active {
+                l3_p.eye_red = 0.0;
+            }
+            if body_hl_active {
+                l3_p.retouch_body_hlsmooth = 0.0;
+            }
+            if body_skin_unify_active {
+                l3_p.body_skin_uniform = 0.0;
+            }
             apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
-            let live_l3 = run_with_renderer_retry(self, &l3_p, |engine| match view {
-                View::Full => engine.export_rgba(&l3_p),
-                View::Preview | View::Comparison => engine.render_rgba(width, height, &l3_p),
+            let l3_hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+                self.doc.analysis.as_deref(),
+                &l3_p,
+            );
+            let live_l3 = run_with_renderer_retry(self, &l3_hp, |engine| match view {
+                View::Full => engine.export_rgba(&l3_hp),
+                View::Preview | View::Comparison => engine.render_rgba(width, height, &l3_hp),
                 View::Region {
                     x: ox,
                     y: oy,
                     width: w,
                     height: h,
-                } => render_base_region(engine, ox, oy, w, h, &l3_p),
+                } => render_base_region(engine, ox, oy, w, h, &l3_hp),
             })?;
             self.cancel.check()?;
             let l2_offset = match view {
                 View::Region { x: ox, y: oy, .. } => [ox - cache_origin[0], oy - cache_origin[1]],
                 _ => [0, 0],
             };
-            let base_frame = Frame {
-                width: base_w,
-                height: base_h,
-                rgba: base_rgba,
-                gpu_ms: 0.0,
-                mip: 0,
-            };
-            let mut out = transfer_l3_after_l2(&base_frame, &l2_rgba, l2_offset, live_l3)?;
+            let mut out = transfer_l3_after_l2_slices(
+                &base_rgba,
+                base_w,
+                base_h,
+                &l2_rgba,
+                l2_offset,
+                live_l3,
+                interactive,
+            )?;
             out.gpu_ms = started.elapsed().as_secs_f64() * 1000.0;
             Ok(out)
         } else {
@@ -638,7 +857,15 @@ pub(crate) fn full_preview(w: u32, h: u32, options: PreviewOptions) -> bool {
     (options.max_width == 0 && options.max_height == 0)
         || (options.max_width >= w && options.max_height >= h)
 }
-pub(crate) fn fit_frame(frame: Frame, options: PreviewOptions) -> Frame {
+
+/// Canonical preview target dimensions shared by BOTH Halide-only and AI-retouch preview paths
+/// so enabling/disabling AI retouch never shifts output size by 1px due to intermediate rounding.
+pub(crate) fn preview_dimensions(out_w: u32, out_h: u32, options: PreviewOptions) -> (u32, u32) {
+    let ow = out_w.max(1);
+    let oh = out_h.max(1);
+    if full_preview(ow, oh, options) {
+        return (ow, oh);
+    }
     let cap_w = if options.max_width == 0 {
         pm_render_contract::MAX_PREVIEW_WIDTH
     } else {
@@ -651,72 +878,27 @@ pub(crate) fn fit_frame(frame: Frame, options: PreviewOptions) -> Frame {
             .max_height
             .min(pm_render_contract::MAX_PREVIEW_HEIGHT)
     };
-    if full_preview(frame.width, frame.height, options) {
-        return frame;
-    }
-    let mut scale = (cap_w as f64 / frame.width as f64)
-        .min(cap_h as f64 / frame.height as f64)
+    let mut scale = (cap_w as f64 / ow as f64)
+        .min(cap_h as f64 / oh as f64)
         .min(1.0);
-    let pixels = frame.width as f64 * frame.height as f64 * scale * scale;
+    let pixels = (ow as f64 * scale) * (oh as f64 * scale);
     if pixels > pm_render_contract::MAX_PREVIEW_PIXELS as f64 {
         scale *= (pm_render_contract::MAX_PREVIEW_PIXELS as f64 / pixels).sqrt() * 0.999;
     }
-    let (w, h) = (
-        ((frame.width as f64 * scale).floor() as u32).max(1),
-        ((frame.height as f64 * scale).floor() as u32).max(1),
-    );
-    if (w, h) == (frame.width, frame.height) {
-        return frame;
-    }
-    let sw = frame.width as usize;
-    let sh = frame.height as usize;
-    let dw = w as usize;
-    let dh = h as usize;
-    let mut out = vec![0u8; dw * dh * 4];
-    let mut x0s = Vec::with_capacity(dw);
-    let mut x1s = Vec::with_capacity(dw);
-    let mut xws = Vec::with_capacity(dw);
-    let max_x = sw.saturating_sub(1);
-    for dx in 0..dw {
-        let fx = ((dx as f64 + 0.5) * sw as f64 / dw as f64 - 0.5).clamp(0.0, max_x as f64);
-        let ix = fx.floor() as usize;
-        x0s.push(ix * 4);
-        x1s.push((ix + 1).min(max_x) * 4);
-        xws.push(((fx - ix as f64) * 256.0).round() as u32);
-    }
-    let max_y = sh.saturating_sub(1);
-    let src = &frame.rgba;
-    for dy in 0..dh {
-        let fy = ((dy as f64 + 0.5) * sh as f64 / dh as f64 - 0.5).clamp(0.0, max_y as f64);
-        let iy = fy.floor() as usize;
-        let wy = ((fy - iy as f64) * 256.0).round() as u32;
-        let iwy = 256 - wy;
-        let row0 = iy * sw * 4;
-        let row1 = (iy + 1).min(max_y) * sw * 4;
-        let dst_row = dy * dw * 4;
-        for dx in 0..dw {
-            let wx = xws[dx];
-            let iwx = 256 - wx;
-            let p00 = row0 + x0s[dx];
-            let p10 = row0 + x1s[dx];
-            let p01 = row1 + x0s[dx];
-            let p11 = row1 + x1s[dx];
-            let d = dst_row + dx * 4;
-            for c in 0..4 {
-                let top = src[p00 + c] as u32 * iwx + src[p10 + c] as u32 * wx;
-                let bot = src[p01 + c] as u32 * iwx + src[p11 + c] as u32 * wx;
-                out[d + c] = ((top * iwy + bot * wy + 32768) >> 16) as u8;
-            }
-        }
-    }
-    Frame {
-        width: w,
-        height: h,
-        rgba: out,
-        gpu_ms: frame.gpu_ms,
-        mip: 0,
-    }
+    (
+        ((ow as f64 * scale).floor() as u32)
+            .clamp(1, pm_render_contract::MAX_PREVIEW_WIDTH),
+        ((oh as f64 * scale).floor() as u32)
+            .clamp(1, pm_render_contract::MAX_PREVIEW_HEIGHT),
+    )
 }
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fit_frame(frame: Frame, options: PreviewOptions) -> Frame {
+    let (w, h) = preview_dimensions(frame.width, frame.height, options);
+    fit_frame_to(frame, w, h)
+}
+
 #[cfg(test)]
 pub(crate) fn crop_frame(frame: &Frame, x: u32, y: u32, w: u32, h: u32) -> Frame {
     let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);

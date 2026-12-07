@@ -201,7 +201,7 @@ mod remove_tests {
     }
 }
 pub const AOT_PIPELINE_REVISION: u64 = 34;
-pub const RENDER_PARAMETER_FLOATS: usize = 1792;
+pub const RENDER_PARAMETER_FLOATS: usize = 1920;
 
 pub const LOCAL_ADJUSTMENT_RECORDS: usize = 110;
 pub const LOCAL_ADJUSTMENT_MASKS: usize = 6;
@@ -332,19 +332,45 @@ pub mod render_parameter_index {
     pub const NOISE_DETAIL_BASE:usize=1727;
     pub const CROP_ACTIVE:usize=1770;
     pub const CROP_AFFINE:usize=1771;
+    pub const SKIN_CLARITY: usize = 1792;
+    pub const SKIN_TRANSLUCENCY: usize = 1793;
+    pub const SKIN_TONE_PRESET: usize = 1794;
+    pub const SKIN_TONE_PRESET_AMOUNT: usize = 1795;
+    pub const FACE_HL_SMOOTH: usize = 1796;
+    pub const FACE_HL_HIGH: usize = 1797;
+    pub const FACE_HL_LOW: usize = 1798;
+    pub const FACE_MOISTURIZE: usize = 1799;
+    pub const BODY_MOISTURIZE: usize = 1800;
+    pub const STEREO_HIGHLIGHT: usize = 1801;
+    pub const STEREO_SHADOW: usize = 1802;
+    pub const BROW_ENHANCE: usize = 1803;
+    pub const EYE_MAKEUP_ENHANCE: usize = 1804;
+    pub const EYE_MAKEUP_SAT: usize = 1805;
+    pub const EYE_MAKEUP_LUMA: usize = 1806;
+    pub const EYE_MAKEUP_STEREO: usize = 1807;
+    pub const LIP_ENHANCE: usize = 1808;
+    pub const LIP_SAT: usize = 1809;
+    pub const LIP_LUMA: usize = 1810;
+    pub const LIP_STEREO: usize = 1811;
+    pub const EYE_BRIGHT_WHITE: usize = 1812;
+    pub const EYE_BRIGHT_HIGHLIGHT: usize = 1813;
+    pub const EYE_BRIGHT_PUPIL: usize = 1814;
+    pub const BODY_HL_SMOOTH: usize = 1815;
+    pub const BODY_HL_HIGH: usize = 1816;
+    pub const BODY_HL_LOW: usize = 1817;
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RenderParameterBlock {
-    pub blocks: [[[f32; 4]; 32]; 14],
+    pub blocks: [[[f32; 4]; 32]; 15],
 }
 
 impl Default for RenderParameterBlock {
     fn default() -> Self {
         use render_parameter_index as index;
         let mut block = Self {
-            blocks: [[[0.0; 4]; 32]; 14],
+            blocks: [[[0.0; 4]; 32]; 15],
         };
         block.set(index::LEVELS_IN_WHITE, 1.0);
         block.set(index::LEVELS_GAMMA, 1.0);
@@ -355,6 +381,13 @@ impl Default for RenderParameterBlock {
         block.set(index::KEEP_TEXTURE, 50.0);
         block.set(index::TEETH_BRIGHTNESS, 70.0);
         block.set(index::TEETH_DESATURATION, 70.0);
+        block.set(index::FACE_HL_HIGH, 55.0);
+        block.set(index::FACE_HL_LOW, 50.0);
+        block.set(index::BODY_HL_HIGH, 55.0);
+        block.set(index::BODY_HL_LOW, 50.0);
+        block.set(index::EYE_BRIGHT_WHITE, 100.0);
+        block.set(index::EYE_BRIGHT_HIGHLIGHT, 100.0);
+        block.set(index::EYE_BRIGHT_PUPIL, 100.0);
         block.set(index::GRAIN_SIZE, 1.0);
         block.set(index::VIGNETTE_MID, 50.0);
         block.set(index::EDIT_GRADING_BLENDING,0.5);
@@ -403,6 +436,22 @@ impl RenderParameterBlock {
             bytes[index * 4..(index + 1) * 4].copy_from_slice(&value.to_bits().to_le_bytes());
         }
         bytes
+    }
+
+    pub fn from_canonical_bytes(bytes: &[u8]) -> ProtocolResult<Self> {
+        if bytes.len() != RENDER_PARAMETER_FLOATS * 4 {
+            return Err(ProtocolError::InvalidPacket(
+                "binary render parameter block has wrong byte length".into(),
+            ));
+        }
+        let mut out = Self {
+            blocks: [[[0.0; 4]; 32]; 15],
+        };
+        for (index, chunk) in bytes.chunks_exact(4).enumerate() {
+            let value = f32::from_bits(u32::from_le_bytes(chunk.try_into().unwrap()));
+            out.blocks[index / 128][(index % 128) / 4][index % 4] = value;
+        }
+        Ok(out)
     }
 
     pub fn bitwise_eq(&self, other: &Self) -> bool {
@@ -724,8 +773,10 @@ impl SidecarKind {
             Self::Geometry => {
                 descriptor.role == MappingRole::Sidecar
                     && descriptor.element_type == crate::ElementType::F32
-                    && descriptor.channels == 4
-                    && descriptor.height == 1
+                    && ((descriptor.channels == 4 && descriptor.height == 1)
+                        || (descriptor.channels == 2
+                            && descriptor.width >= 1
+                            && descriptor.height >= 1))
             }
             Self::FaceMask | Self::BodyMask => {
                 descriptor.role == MappingRole::Sidecar
@@ -802,7 +853,13 @@ impl SidecarKind {
         self.validate_descriptor(descriptor)?;
         let pixels = u64::from(descriptor.width) * u64::from(descriptor.height);
         let within = match self {
-            Self::Geometry => descriptor.width <= MAX_WARP_ANCHORS,
+            Self::Geometry => {
+                if descriptor.channels == 4 {
+                    descriptor.width <= MAX_WARP_ANCHORS
+                } else {
+                    descriptor.width <= 4096 && descriptor.height <= 4096 && pixels <= 16_777_216
+                }
+            }
             Self::LocalCurve | Self::LocalHsl => {
                 u64::from(descriptor.width) * u64::from(descriptor.height)
                     <= u64::from(crate::LOCAL_ADJUSTMENT_RECORDS as u32)

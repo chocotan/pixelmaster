@@ -212,7 +212,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
                           <span className="text-[11px]">暂无照片</span>
                         </div>
                       )}
-                      <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-black/75 border border-pm-border-strong text-[10px] text-pm-text-1 font-mono">
+                      <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-full bg-black/65 backdrop-blur-xs border border-white/20 text-[10px] text-white font-mono">
                         {proj.photoCount} 张
                       </span>
                     </button>
@@ -339,7 +339,7 @@ export const ProjectHome: React.FC<ProjectHomeProps> = ({
             className="w-full max-w-sm rounded-xl bg-pm-surface-2 border border-pm-border-strong shadow-2xl p-5 space-y-4"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">新建项目</h3>
+              <h3 className="text-sm font-semibold text-pm-text-1">新建项目</h3>
               <button
                 type="button"
                 onClick={() => setCreateModalOpen(false)}

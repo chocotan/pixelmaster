@@ -33,9 +33,9 @@ interface BottomFilmstripProps {
 }
 
 const FLAG_LABELS: Record<PhotoPickFlag, { text: string; color: string }> = {
-  pending: { text: '待定', color: '#E5A93B' },
-  picked: { text: '入选', color: '#4EC978' },
-  rejected: { text: '淘汰', color: '#EE2B5B' },
+  pending: { text: '待定', color: 'var(--pm-gold)' },
+  picked: { text: '入选', color: 'var(--pm-success)' },
+  rejected: { text: '淘汰', color: 'var(--pm-accent)' },
 };
 
 export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
@@ -389,7 +389,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
                       className="pointer-events-none absolute bottom-1 right-1 w-1.5 h-1.5 rounded-full bg-pm-gold"
                     />
                   )}
-                  <span className="absolute bottom-0.5 left-1 text-[10px] font-mono text-white/90 drop-shadow">
+                  <span className="absolute bottom-0.5 left-0.5 px-1 py-px rounded bg-black/60 text-[10px] leading-none font-mono text-white pm-keep-white">
                     {orderIdx + 1}
                   </span>
                   <button

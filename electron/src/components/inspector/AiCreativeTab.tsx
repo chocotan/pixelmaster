@@ -1,25 +1,31 @@
 import React, { useState } from 'react';
 import {
+  Brush,
+  Check,
   CheckCircle2,
+  ChevronDown,
+  Contrast,
   Eraser,
   Eye,
   EyeOff,
   MousePointerClick,
+  Paintbrush2,
   Redo2,
   RotateCcw,
   ScanSearch,
+  Shield,
   Sparkles,
-  SquareDashedMousePointer,
   Trash2,
   Undo2,
   UserCheck,
   UserX,
   Users,
+  Wand2,
+  Zap,
 } from 'lucide-react';
 import type { AiCreativeRuntimeState, AiCreativeSubMode } from '../../types/editor';
 import type { TuringUiState } from '../../state/turingUiState';
 import { ResetSlider } from '../ResetSlider';
-import { AccordionSection } from './InspectorCommon';
 
 interface AiCreativeTabProps {
   hasPhoto: boolean;
@@ -30,10 +36,14 @@ interface AiCreativeTabProps {
   onSelectMode: (mode: AiCreativeSubMode) => void;
   onEraseObject: () => void;
   onClearSelection: () => void;
+  onInvertMask: () => void;
+  onClearTargetMask: () => void;
   onDetectPassersby: () => void;
   onTogglePasserby: (id: number) => void;
   onSelectAllPassersby: (selectAll: boolean) => void;
   onErasePassersby: () => void;
+  onCommitSession: () => void;
+  onCancelSession: () => void;
   onRepairAction: (action: 'undo' | 'redo' | 'clear') => void;
 }
 
@@ -46,34 +56,42 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
   onSelectMode,
   onEraseObject,
   onClearSelection,
+  onInvertMask,
+  onClearTargetMask,
   onDetectPassersby,
   onTogglePasserby,
   onSelectAllPassersby,
   onErasePassersby,
+  onCommitSession,
+  onCancelSession,
   onRepairAction,
 }) => {
-  const [futureOpen, setFutureOpen] = useState(false);
+  const [protectOpen, setProtectOpen] = useState(true);
 
   const activeMode = turingUi.aiCreativeMode;
   const selectedSet = new Set(aiState.selectedPasserbyIds);
   const protectedCount = aiState.passerbyCandidates.length - aiState.selectedPasserbyIds.length;
+  const hasObjectSelection = Boolean(aiState.hasMask || aiState.overlayDataUrl);
+  const canErasePasserby = aiState.selectedPasserbyIds.length > 0 || aiState.hasMask;
 
   return (
-    <div className="flex flex-col h-full">
+    <div className="flex flex-col h-full bg-[#141414]">
       {/* Header */}
-      <div className="px-3 py-2.5 border-b border-pm-border flex items-center justify-between">
+      <div className="px-3 py-2.5 border-b border-white/[0.08] flex items-center justify-between shrink-0">
         <div className="flex items-center gap-1.5">
           <Sparkles className="w-3.5 h-3.5 text-pm-accent" />
-          <h2 className="text-xs font-semibold text-pm-text-1">AI 创意</h2>
+          <h2 className="text-xs font-semibold text-white">
+            {activeMode === 'object' ? '智能消除' : 'AI 祛路人'}
+          </h2>
         </div>
         <button
           type="button"
           onClick={() => onUpdateTuringUi({ aiShowMaskOverlay: !turingUi.aiShowMaskOverlay })}
           title={turingUi.aiShowMaskOverlay ? '隐藏选区高亮' : '显示选区高亮'}
-          className={`h-6 px-2 rounded border text-[10px] flex items-center gap-1 transition ${
+          className={`h-6 px-2 rounded-md border text-[10px] flex items-center gap-1 transition ${
             turingUi.aiShowMaskOverlay
-              ? 'bg-pm-surface-3 border-pm-border-strong text-pm-text-1'
-              : 'bg-pm-surface-1 border-pm-border text-pm-text-muted'
+              ? 'bg-[#272727] border-white/15 text-white'
+              : 'bg-[#1C1C1C] border-white/[0.06] text-pm-text-muted'
           }`}
         >
           {turingUi.aiShowMaskOverlay ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
@@ -81,270 +99,540 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
         </button>
       </div>
 
-      {/* Mode Selector Cards */}
-      <div className="p-3 border-b border-pm-border space-y-2">
-        <div className="grid grid-cols-2 gap-1.5">
+      {/* Top Mode Switcher */}
+      <div className="px-3 pt-2.5 pb-2 shrink-0">
+        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#1E1E1E] border border-white/[0.06]">
           <button
             type="button"
             disabled={!hasPhoto}
             onClick={() => onSelectMode('object')}
-            className={`p-2 rounded-lg border text-left transition flex flex-col gap-1 disabled:opacity-40 ${
+            className={`h-8 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
               activeMode === 'object'
-                ? 'border-pm-accent bg-pm-surface-3 text-white'
-                : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:border-pm-border-strong hover:text-white'
+                ? 'bg-[#2E2E2E] text-white shadow-sm border border-white/10'
+                : 'text-pm-text-3 hover:text-white'
             }`}
           >
-            <div className="flex items-center gap-1.5 text-xs font-medium">
-              <Eraser className="w-3.5 h-3.5 text-pm-accent" />
-              <span>AI 去杂物</span>
-            </div>
-            <span className="text-[10px] text-pm-text-3 leading-tight">
-              点击/框选智能吸附消除
-            </span>
+            <Eraser className="w-3.5 h-3.5 text-pm-accent" />
+            <span>智能去杂物</span>
           </button>
-
           <button
             type="button"
             disabled={!hasPhoto}
             onClick={() => onSelectMode('passerby')}
-            className={`p-2 rounded-lg border text-left transition flex flex-col gap-1 disabled:opacity-40 ${
+            className={`h-8 rounded-lg text-xs font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
               activeMode === 'passerby'
-                ? 'border-pm-accent bg-pm-surface-3 text-white'
-                : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:border-pm-border-strong hover:text-white'
+                ? 'bg-[#2E2E2E] text-white shadow-sm border border-white/10'
+                : 'text-pm-text-3 hover:text-white'
             }`}
           >
-            <div className="flex items-center gap-1.5 text-xs font-medium">
-              <Users className="w-3.5 h-3.5 text-pm-accent" />
-              <span>AI 去路人</span>
-            </div>
-            <span className="text-[10px] text-pm-text-3 leading-tight">
-              保护主角一键清除背景人
-            </span>
+            <Users className="w-3.5 h-3.5 text-pm-accent" />
+            <span>AI 祛路人</span>
           </button>
         </div>
+      </div>
 
+      {/* Scrollable Dark-Card Content */}
+      <div className="flex-1 overflow-y-auto px-3 pb-3 space-y-2.5">
         {aiState.hint && (
-          <div className="rounded-md bg-pm-surface-1 border border-pm-border-strong px-2.5 py-1.5 text-[11px] text-[#F2A0B8] leading-snug">
+          <div className="rounded-xl bg-[#272727] border border-pm-accent/35 px-3 py-2 text-[11px] text-[#F5B0C0] leading-snug">
             {aiState.hint}
           </div>
         )}
-      </div>
 
-      {/* Active Mode Controls */}
-      <div className="flex-1 overflow-y-auto">
+        {/* ==================== SMART ERASE (去杂物) ==================== */}
         {activeMode === 'object' && (
-          <div className="p-3 space-y-3 border-b border-pm-border">
-            <div className="space-y-1.5">
-              <div className="text-[11px] font-medium text-pm-text-1">选取方式</div>
-              <div className="grid grid-cols-2 gap-1.5">
+          <>
+            {/* Card 1: Dual Engine Mode Cards + Auto-Erase Toggle */}
+            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
+              <div className="text-[11px] font-medium text-white/90">消除模式</div>
+              <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ aiObjectPromptMode: 'point' })}
-                  className={`h-8 rounded-md border text-[11px] flex items-center justify-center gap-1.5 transition ${
-                    turingUi.aiObjectPromptMode === 'point'
-                      ? 'border-pm-accent bg-pm-accent-soft text-white'
-                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
+                  onClick={() => onUpdateTuringUi({ aiEraseEngine: 'deep' })}
+                  className={`p-2.5 rounded-lg border text-left transition space-y-1 ${
+                    turingUi.aiEraseEngine === 'deep'
+                      ? 'border-pm-accent bg-pm-accent/15 text-white'
+                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:border-white/20'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold flex items-center gap-1">
+                      <Wand2 className="w-3.5 h-3.5 text-pm-accent" />
+                      深度消除
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-pm-accent/25 text-[#FF8EAA] text-[9px] font-semibold">
+                      AI
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-pm-text-3 leading-tight">
+                    防回生纹理重建 · 复杂背景首选
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onUpdateTuringUi({ aiEraseEngine: 'fast' })}
+                  className={`p-2.5 rounded-lg border text-left transition space-y-1 ${
+                    turingUi.aiEraseEngine === 'fast'
+                      ? 'border-pm-accent bg-pm-accent/15 text-white'
+                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:border-white/20'
+                  }`}
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold flex items-center gap-1">
+                      <Zap className="w-3.5 h-3.5 text-pm-gold" />
+                      快速消除
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-pm-gold/20 text-pm-gold text-[9px] font-semibold">
+                      极速
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-pm-text-3 leading-tight">
+                    毫秒级修补 · 杂点细线即涂即消
+                  </div>
+                </button>
+              </div>
+
+              <label className="flex items-center justify-between pt-1 border-t border-white/[0.06] cursor-pointer">
+                <span className="text-[11px] text-pm-text-2">每次涂抹笔触后自动消除</span>
+                <input
+                  type="checkbox"
+                  checked={turingUi.aiAutoEraseAfterStroke}
+                  onChange={(e) =>
+                    onUpdateTuringUi({ aiAutoEraseAfterStroke: e.target.checked })
+                  }
+                  className="accent-[#EE2B5B] w-3.5 h-3.5"
+                />
+              </label>
+            </div>
+
+            {/* Card 2: Smart Selection & Brush Range Editing */}
+            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-white/90">选区与画笔范围</span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={aiState.busy || !hasObjectSelection}
+                    onClick={onInvertMask}
+                    title="反选蒙版"
+                    className="h-6 px-1.5 rounded bg-[#1E1E1E] hover:bg-[#333] disabled:opacity-35 text-[10px] text-pm-text-2 hover:text-white flex items-center gap-1"
+                  >
+                    <Contrast className="w-3 h-3" />
+                    <span>反选</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={
+                      aiState.busy || (!hasObjectSelection && aiState.objectPoints.length === 0)
+                    }
+                    onClick={onClearTargetMask}
+                    title="清空当前选区"
+                    className="h-6 px-1.5 rounded bg-[#1E1E1E] hover:bg-[#333] disabled:opacity-35 text-[10px] text-pm-text-2 hover:text-white flex items-center gap-1"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>清空</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => onUpdateTuringUi({ aiObjectTool: 'select' })}
+                  className={`h-8 rounded-lg border text-[11px] flex items-center justify-center gap-1 transition ${
+                    turingUi.aiObjectTool === 'select'
+                      ? 'border-pm-accent bg-pm-accent/20 text-white font-medium'
+                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:text-white'
                   }`}
                 >
                   <MousePointerClick className="w-3.5 h-3.5" />
-                  <span>智能点选</span>
+                  <span>智能选物</span>
                 </button>
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ aiObjectPromptMode: 'box' })}
-                  className={`h-8 rounded-md border text-[11px] flex items-center justify-center gap-1.5 transition ${
-                    turingUi.aiObjectPromptMode === 'box'
-                      ? 'border-pm-accent bg-pm-accent-soft text-white'
-                      : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
+                  onClick={() => onUpdateTuringUi({ aiObjectTool: 'brush' })}
+                  className={`h-8 rounded-lg border text-[11px] flex items-center justify-center gap-1 transition ${
+                    turingUi.aiObjectTool === 'brush'
+                      ? 'border-pm-accent bg-pm-accent/20 text-white font-medium'
+                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:text-white'
                   }`}
                 >
-                  <SquareDashedMousePointer className="w-3.5 h-3.5" />
-                  <span>框选识别</span>
+                  <Brush className="w-3.5 h-3.5" />
+                  <span>添加画笔</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onUpdateTuringUi({ aiObjectTool: 'eraser' })}
+                  className={`h-8 rounded-lg border text-[11px] flex items-center justify-center gap-1 transition ${
+                    turingUi.aiObjectTool === 'eraser'
+                      ? 'border-[#F59E0B] bg-[#F59E0B]/20 text-white font-medium'
+                      : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:text-white'
+                  }`}
+                >
+                  <Eraser className="w-3.5 h-3.5" />
+                  <span>减去橡皮</span>
                 </button>
               </div>
-              <p className="text-[10px] text-pm-text-muted leading-relaxed">
-                {turingUi.aiObjectPromptMode === 'point'
-                  ? '在画布上左键点击加选杂物、右键点击排除误选（也可直接拖拽拉框），SAM 2 自动吸附边缘。'
-                  : '在画布上按住左键拖拽框住杂物，自动识别完整物体边界；右键可排除局部区域。'}
+
+              <p className="text-[10px] text-pm-text-3 leading-relaxed">
+                {turingUi.aiObjectTool === 'select'
+                  ? '左键点选或拖拽框选杂物（SAM 2 吸附边缘），右键点击排除局部误选。'
+                  : '在画布拖拽涂抹编辑范围；按住 Alt 临时切换加/减，按 [ / ] 调节画笔大小。'}
               </p>
+
+              {turingUi.aiObjectTool !== 'select' && (
+                <ResetSlider
+                  label="画笔大小"
+                  value={turingUi.aiBrushSize}
+                  min={8}
+                  max={140}
+                  step={2}
+                  defaultValue={36}
+                  unit="px"
+                  onChange={(v) => onUpdateTuringUi({ aiBrushSize: v })}
+                />
+              )}
+
+              <ResetSlider
+                label="边缘扩展（阴影覆盖）"
+                value={turingUi.aiObjectDilatePx}
+                min={0}
+                max={32}
+                step={1}
+                defaultValue={14}
+                unit="px"
+                onChange={(v) => onUpdateTuringUi({ aiObjectDilatePx: v })}
+              />
+
+              <ResetSlider
+                label="边缘羽化过渡"
+                value={turingUi.aiObjectFeatherPx}
+                min={1}
+                max={24}
+                step={1}
+                defaultValue={8}
+                unit="px"
+                onChange={(v) => onUpdateTuringUi({ aiObjectFeatherPx: v })}
+              />
             </div>
 
-            <ResetSlider
-              label="边缘扩展（阴影覆盖）"
-              value={turingUi.aiObjectDilatePx}
-              min={0}
-              max={24}
-              step={1}
-              defaultValue={8}
-              unit="px"
-              onChange={(v) => onUpdateTuringUi({ aiObjectDilatePx: v })}
-            />
+            {/* Card 3: Collapsible Subject Protection Card */}
+            <div className="rounded-xl bg-[#272727] border border-white/[0.06] overflow-hidden">
+              <div className="px-3 py-2.5 flex items-center justify-between">
+                <button
+                  type="button"
+                  onClick={() => setProtectOpen((v) => !v)}
+                  className="flex items-center gap-1.5 text-[11px] font-medium text-white/90"
+                >
+                  <Shield className="w-3.5 h-3.5 text-pm-success" />
+                  <span>主体保护</span>
+                  <ChevronDown
+                    className={`w-3 h-3 text-pm-text-3 transition-transform ${
+                      protectOpen ? '' : '-rotate-90'
+                    }`}
+                  />
+                </button>
+                <input
+                  type="checkbox"
+                  checked={turingUi.aiSubjectProtectEnabled}
+                  onChange={(e) =>
+                    onUpdateTuringUi({ aiSubjectProtectEnabled: e.target.checked })
+                  }
+                  className="accent-[#4EC978] w-3.5 h-3.5 cursor-pointer"
+                />
+              </div>
 
-            {/* Selection telemetry */}
-            <div className="rounded-md bg-pm-surface-1 border border-pm-border px-2.5 py-2 flex items-center justify-between text-[11px]">
-              <span className="text-pm-text-3">当前选区状态</span>
-              {aiState.overlayDataUrl ? (
-                <span className="text-pm-success flex items-center gap-1 font-medium">
-                  <CheckCircle2 className="w-3 h-3" />
-                  已就绪
-                  {aiState.objectIou !== null && ` (${Math.round(aiState.objectIou * 100)}%)`}
-                </span>
-              ) : (
-                <span className="text-pm-text-muted">请在画布点选或框选目标</span>
+              {protectOpen && (
+                <div className="px-3 pb-3 pt-1 border-t border-white/[0.06] space-y-2.5">
+                  <div className="space-y-1">
+                    <div className="text-[10px] text-pm-text-3">保护范围</div>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!turingUi.aiSubjectProtectEnabled}
+                        onClick={() => onUpdateTuringUi({ aiSubjectProtectScope: 'subject' })}
+                        className={`h-7 rounded-md border text-[11px] transition disabled:opacity-40 ${
+                          turingUi.aiSubjectProtectScope === 'subject'
+                            ? 'border-pm-success/70 bg-pm-success/15 text-[#9FF0BC] font-medium'
+                            : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2'
+                        }`}
+                      >
+                        仅主体
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!turingUi.aiSubjectProtectEnabled}
+                        onClick={() =>
+                          onUpdateTuringUi({ aiSubjectProtectScope: 'subjectRelated' })
+                        }
+                        className={`h-7 rounded-md border text-[11px] transition disabled:opacity-40 ${
+                          turingUi.aiSubjectProtectScope === 'subjectRelated'
+                            ? 'border-pm-success/70 bg-pm-success/15 text-[#9FF0BC] font-medium'
+                            : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2'
+                        }`}
+                      >
+                        主体及关联物品
+                      </button>
+                    </div>
+                  </div>
+                  <label className="flex items-center justify-between text-[11px] text-pm-text-2 cursor-pointer">
+                    <span className={!turingUi.aiSubjectProtectEnabled ? 'opacity-45' : ''}>
+                      外边缘优化（保护发丝/肩线）
+                    </span>
+                    <input
+                      type="checkbox"
+                      disabled={!turingUi.aiSubjectProtectEnabled}
+                      checked={turingUi.aiSubjectOuterEdgeOpt}
+                      onChange={(e) =>
+                        onUpdateTuringUi({ aiSubjectOuterEdgeOpt: e.target.checked })
+                      }
+                      className="accent-[#4EC978] w-3.5 h-3.5"
+                    />
+                  </label>
+                </div>
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-1.5">
+            {/* Card 4: Selection Status & Primary Action */}
+            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
+              <div className="flex items-center justify-between text-[11px]">
+                <span className="text-pm-text-3">当前选区</span>
+                {hasObjectSelection ? (
+                  <span className="text-pm-success flex items-center gap-1 font-medium">
+                    <CheckCircle2 className="w-3 h-3" />
+                    已就绪
+                    {aiState.objectIou !== null && ` (${Math.round(aiState.objectIou * 100)}%)`}
+                  </span>
+                ) : (
+                  <span className="text-pm-text-muted">请在画布点选或涂抹目标</span>
+                )}
+              </div>
+
               <button
                 type="button"
-                disabled={!hasPhoto || aiState.busy || !aiState.overlayDataUrl}
+                disabled={!hasPhoto || aiState.busy || !hasObjectSelection}
                 onClick={onEraseObject}
-                className="h-8 rounded-md bg-pm-accent hover:bg-pm-accent-hover disabled:opacity-40 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition"
+                className="w-full h-9 rounded-lg bg-pm-accent hover:bg-pm-accent-hover disabled:opacity-40 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition shadow-sm"
               >
                 <Eraser className="w-3.5 h-3.5" />
-                <span>{aiState.busy ? '消除中...' : '一键消除'}</span>
-              </button>
-              <button
-                type="button"
-                disabled={
-                  aiState.busy || (!aiState.overlayDataUrl && aiState.objectPoints.length === 0)
-                }
-                onClick={onClearSelection}
-                className="h-8 rounded-md bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border-strong text-xs text-pm-text-1 flex items-center justify-center gap-1"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                <span>清除选区</span>
+                <span>
+                  {aiState.busy
+                    ? turingUi.aiEraseEngine === 'fast'
+                      ? '极速消除中...'
+                      : 'AI 深度重建中...'
+                    : '开始消除'}
+                </span>
               </button>
             </div>
-          </div>
+          </>
         )}
 
+        {/* ==================== AI PASSERBY REMOVAL (AI 祛路人) ==================== */}
         {activeMode === 'passerby' && (
-          <div className="p-3 space-y-3 border-b border-pm-border">
-            <button
-              type="button"
-              disabled={!hasPhoto || aiState.busy}
-              onClick={onDetectPassersby}
-              className="w-full h-8 rounded-md bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-45 border border-pm-border-strong text-xs text-white font-medium flex items-center justify-center gap-1.5 transition"
-            >
-              <ScanSearch className="w-3.5 h-3.5 text-pm-accent" />
-              <span>
-                {aiState.busy
-                  ? '正在识别主角与路人...'
-                  : aiState.passerbyCandidates.length > 0
-                    ? '重新智能识别路人'
-                    : '一键智能识别路人'}
-              </span>
-            </button>
+          <>
+            {/* Top Dual Actions: 智能识别 | 编辑选区 */}
+            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={!hasPhoto || aiState.busy}
+                  onClick={onDetectPassersby}
+                  className="h-9 rounded-lg bg-[#323232] hover:bg-[#3C3C3C] disabled:opacity-45 border border-white/10 text-xs text-white font-medium flex items-center justify-center gap-1.5 transition"
+                >
+                  <ScanSearch className="w-3.5 h-3.5 text-pm-accent" />
+                  <span>{aiState.busy ? '识别中...' : '智能识别'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!hasPhoto || aiState.busy}
+                  onClick={() =>
+                    onUpdateTuringUi({
+                      aiPasserbyEditMask: !turingUi.aiPasserbyEditMask,
+                      aiPasserbyEraseBack: false,
+                    })
+                  }
+                  className={`h-9 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-45 ${
+                    turingUi.aiPasserbyEditMask
+                      ? 'border-pm-accent bg-pm-accent/20 text-white'
+                      : 'border-white/10 bg-[#1D1D1D] text-pm-text-1 hover:bg-[#2E2E2E]'
+                  }`}
+                >
+                  <Brush className="w-3.5 h-3.5 text-pm-accent" />
+                  <span>{turingUi.aiPasserbyEditMask ? '完成选区' : '编辑选区'}</span>
+                </button>
+              </div>
 
-            <ResetSlider
-              label="脚影与边缘扩展"
-              value={turingUi.aiPasserbyDilatePx}
-              min={0}
-              max={28}
-              step={1}
-              defaultValue={12}
-              unit="px"
-              onChange={(v) => onUpdateTuringUi({ aiPasserbyDilatePx: v })}
-            />
-
-            {aiState.passerbyCandidates.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="text-pm-text-2">
-                    共 {aiState.passerbyCandidates.length} 人 · 保护{' '}
-                    <span className="text-pm-success">{protectedCount}</span> · 待删{' '}
-                    <span className="text-pm-accent">{aiState.selectedPasserbyIds.length}</span>
-                  </span>
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => onSelectAllPassersby(true)}
-                      className="text-[10px] text-pm-text-2 hover:text-white px-1"
-                    >
-                      全选
-                    </button>
-                    <span className="text-pm-text-muted">|</span>
-                    <button
-                      type="button"
-                      onClick={() => onSelectAllPassersby(false)}
-                      className="text-[10px] text-pm-text-2 hover:text-white px-1"
-                    >
-                      全保护
-                    </button>
-                  </div>
+              {/* 3-State Guidance & Clickable Person Badges */}
+              {!aiState.passerbyScanned && !aiState.busy && (
+                <div className="rounded-lg bg-[#1C1C1C] border border-white/[0.05] px-2.5 py-2 text-[11px] text-pm-text-3 leading-relaxed">
+                  点击「智能识别」自动区分主角与背景路人，或点击「编辑选区」直接在画布涂抹待祛除区域。
                 </div>
+              )}
 
-                <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
-                  {aiState.passerbyCandidates.map((cand, idx) => {
-                    const willErase = selectedSet.has(cand.id);
-                    return (
+              {aiState.passerbyScanned && aiState.passerbyCandidates.length === 0 && !aiState.busy && (
+                <div className="rounded-lg bg-[#1C1C1C] border border-white/[0.06] px-2.5 py-2 text-[11px] text-pm-text-2 leading-relaxed">
+                  {aiState.passerbyApplied
+                    ? '已完成路人祛除。可开启下方「蒙版精修」擦回局部原图细节，或重新识别。'
+                    : '未检测到明显背景路人，请点击「编辑选区」使用画笔手动涂抹需要祛除的路人。'}
+                </div>
+              )}
+
+              {aiState.passerbyCandidates.length > 0 && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-pm-text-2">
+                      共 {aiState.passerbyCandidates.length} 人 · 保护{' '}
+                      <span className="text-pm-success">{protectedCount}</span> · 祛除{' '}
+                      <span className="text-pm-accent">{aiState.selectedPasserbyIds.length}</span>
+                    </span>
+                    <div className="flex items-center gap-1">
                       <button
-                        key={cand.id}
                         type="button"
-                        disabled={aiState.busy}
-                        onClick={() => onTogglePasserby(cand.id)}
-                        className={`w-full px-2.5 py-1.5 rounded-md border text-left flex items-center justify-between transition ${
-                          willErase
-                            ? 'border-pm-accent/75 bg-pm-surface-3 text-white'
-                            : 'border-[#2ECC71]/45 bg-pm-surface-2 text-[#C6F3D6]'
-                        }`}
+                        onClick={() => onSelectAllPassersby(true)}
+                        className="text-[10px] text-pm-text-2 hover:text-white px-1"
                       >
-                        <div className="flex items-center gap-2 min-w-0">
-                          {willErase ? (
-                            <UserX className="w-3.5 h-3.5 text-pm-accent shrink-0" />
-                          ) : (
-                            <UserCheck className="w-3.5 h-3.5 text-pm-success shrink-0" />
-                          )}
-                          <div className="min-w-0">
-                            <div className="text-[11px] font-medium truncate">
-                              人物 #{idx + 1} · {willErase ? '路人（待消除）' : '主角（已保护）'}
-                            </div>
-                            <div className="text-[9px] text-pm-text-3">
-                              占比 {(cand.areaRatio * 100).toFixed(1)}% · 景深{' '}
-                              {Math.round(cand.depthScore * 100)}
-                            </div>
-                          </div>
-                        </div>
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+                        全选
+                      </button>
+                      <span className="text-pm-text-muted">|</span>
+                      <button
+                        type="button"
+                        onClick={() => onSelectAllPassersby(false)}
+                        className="text-[10px] text-pm-text-2 hover:text-white px-1"
+                      >
+                        全保护
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1 max-h-44 overflow-y-auto pr-0.5">
+                    {aiState.passerbyCandidates.map((cand, idx) => {
+                      const willErase = selectedSet.has(cand.id);
+                      return (
+                        <button
+                          key={cand.id}
+                          type="button"
+                          disabled={aiState.busy}
+                          onClick={() => onTogglePasserby(cand.id)}
+                          className={`w-full px-2.5 py-1.5 rounded-lg border text-left flex items-center justify-between transition ${
                             willErase
-                              ? 'bg-pm-accent/25 text-[#FF8EAA]'
-                              : 'bg-pm-success/20 text-[#7CE5A5]'
+                              ? 'border-pm-accent/70 bg-pm-accent/15 text-white'
+                              : 'border-[#2ECC71]/40 bg-[#1D2621] text-[#C6F3D6]'
                           }`}
                         >
-                          {willErase ? '消除' : '保留'}
-                        </span>
-                      </button>
-                    );
-                  })}
+                          <div className="flex items-center gap-2 min-w-0">
+                            {willErase ? (
+                              <UserX className="w-3.5 h-3.5 text-pm-accent shrink-0" />
+                            ) : (
+                              <UserCheck className="w-3.5 h-3.5 text-pm-success shrink-0" />
+                            )}
+                            <div className="min-w-0">
+                              <div className="text-[11px] font-medium truncate">
+                                人物 #{idx + 1} · {willErase ? '路人（待祛除）' : '主角（已保护）'}
+                              </div>
+                              <div className="text-[9px] text-pm-text-3">
+                                占比 {(cand.areaRatio * 100).toFixed(1)}% · 景深{' '}
+                                {Math.round(cand.depthScore * 100)}
+                              </div>
+                            </div>
+                          </div>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded shrink-0 ${
+                              willErase
+                                ? 'bg-pm-accent/25 text-[#FF8EAA]'
+                                : 'bg-pm-success/20 text-[#7CE5A5]'
+                            }`}
+                          >
+                            {willErase ? '祛除' : '保留'}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-[10px] text-pm-text-3">
+                    点击列表或画布中的红/绿人物框可即时切换保护状态。
+                  </p>
                 </div>
-                <p className="text-[10px] text-pm-text-muted">
-                  提示：点击列表项或直接点击画布中的人物，即可在「保护主角 / 消除路人」间切换。
+              )}
+            </div>
+
+            {/* Fine-tune Sliders Card */}
+            <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
+              <ResetSlider
+                label="脚影与边缘扩展"
+                value={turingUi.aiPasserbyDilatePx}
+                min={0}
+                max={32}
+                step={1}
+                defaultValue={14}
+                unit="px"
+                onChange={(v) => onUpdateTuringUi({ aiPasserbyDilatePx: v })}
+              />
+              <ResetSlider
+                label="边缘羽化过渡"
+                value={turingUi.aiPasserbyFeatherPx}
+                min={1}
+                max={24}
+                step={1}
+                defaultValue={8}
+                unit="px"
+                onChange={(v) => onUpdateTuringUi({ aiPasserbyFeatherPx: v })}
+              />
+
+              <button
+                type="button"
+                disabled={!hasPhoto || aiState.busy || !canErasePasserby}
+                onClick={onErasePassersby}
+                className="w-full h-9 rounded-lg bg-pm-accent hover:bg-pm-accent-hover disabled:opacity-40 text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition shadow-sm"
+              >
+                <Eraser className="w-3.5 h-3.5" />
+                <span>
+                  {aiState.busy
+                    ? '正在祛除路人...'
+                    : aiState.selectedPasserbyIds.length > 0
+                      ? `开始祛除 (${aiState.selectedPasserbyIds.length} 人)`
+                      : '开始祛除选区'}
+                </span>
+              </button>
+            </div>
+
+            {/* Post-Apply Mask Erase-Back Card (蒙版精修 / 擦回原图) */}
+            {(aiState.passerbyApplied || (repairStatus?.count ?? 0) > 0) && (
+              <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5 text-[11px] font-medium text-white/90">
+                    <Paintbrush2 className="w-3.5 h-3.5 text-pm-success" />
+                    <span>蒙版精修（擦回原图）</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateTuringUi({
+                        aiPasserbyEraseBack: !turingUi.aiPasserbyEraseBack,
+                        aiPasserbyEditMask: false,
+                      })
+                    }
+                    className={`h-6 px-2.5 rounded-md text-[11px] font-medium transition ${
+                      turingUi.aiPasserbyEraseBack
+                        ? 'bg-pm-success/20 text-[#9FF0BC] border border-pm-success/60'
+                        : 'bg-[#1D1D1D] text-pm-text-2 hover:text-white border border-white/10'
+                    }`}
+                  >
+                    {turingUi.aiPasserbyEraseBack ? '精修中' : '开启画笔'}
+                  </button>
+                </div>
+                <p className="text-[10px] text-pm-text-3 leading-relaxed">
+                  若误擦了前景衣服或局部细节，开启画笔在画布涂抹即可无损擦回原图（按 Alt 可恢复消除）。
                 </p>
               </div>
             )}
-
-            <button
-              type="button"
-              disabled={!hasPhoto || aiState.busy || aiState.selectedPasserbyIds.length === 0}
-              onClick={onErasePassersby}
-              className="w-full h-8 rounded-md bg-pm-accent hover:bg-pm-accent-hover disabled:opacity-40 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition"
-            >
-              <Eraser className="w-3.5 h-3.5" />
-              <span>
-                {aiState.busy
-                  ? '正在消除路人...'
-                  : `一键消除选中路人 (${aiState.selectedPasserbyIds.length})`}
-              </span>
-            </button>
-          </div>
+          </>
         )}
 
-        {/* Undo / Redo / Reset history for AI & Repair patches */}
-        <div className="p-3 border-b border-pm-border space-y-2">
+        {/* Shared Undo / Redo / Clear Card */}
+        <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2">
           <div className="flex items-center justify-between text-[11px]">
-            <span className="text-pm-text-2 font-medium">消除记录</span>
+            <span className="text-white/85 font-medium">消除历史记录</span>
             <span className="text-[10px] text-pm-text-3">
               {repairStatus && repairStatus.count > 0
                 ? `已应用 ${repairStatus.count} 处无损修补`
@@ -356,7 +644,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
               type="button"
               disabled={!repairStatus?.canUndo || aiState.busy}
               onClick={() => onRepairAction('undo')}
-              className="h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-35 border border-pm-border-strong text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
+              className="h-7 rounded-lg bg-[#1D1D1D] hover:bg-[#333] disabled:opacity-35 border border-white/[0.08] text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
             >
               <Undo2 className="w-3 h-3" />
               <span>撤销</span>
@@ -365,7 +653,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
               type="button"
               disabled={!repairStatus?.canRedo || aiState.busy}
               onClick={() => onRepairAction('redo')}
-              className="h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-35 border border-pm-border-strong text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
+              className="h-7 rounded-lg bg-[#1D1D1D] hover:bg-[#333] disabled:opacity-35 border border-white/[0.08] text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
             >
               <Redo2 className="w-3 h-3" />
               <span>重做</span>
@@ -374,41 +662,37 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
               type="button"
               disabled={!repairStatus?.active || aiState.busy}
               onClick={() => onRepairAction('clear')}
-              className="h-7 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-35 border border-pm-border-strong text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
+              className="h-7 rounded-lg bg-[#1D1D1D] hover:bg-[#333] disabled:opacity-35 border border-white/[0.08] text-[11px] text-pm-text-1 flex items-center justify-center gap-1"
             >
               <RotateCcw className="w-3 h-3" />
               <span>清空</span>
             </button>
           </div>
         </div>
+      </div>
 
-        {/* Upcoming local creative capabilities */}
-        <AccordionSection
-          title="更多 AI 创意（规划中）"
-          open={futureOpen}
-          onToggle={() => setFutureOpen((v) => !v)}
+      {/* Transaction Footer: 取消退出 | 应用确定 */}
+      <div className="px-3 py-2.5 border-t border-white/[0.08] bg-[#1A1A1A] grid grid-cols-2 gap-2 shrink-0">
+        <button
+          type="button"
+          disabled={aiState.busy}
+          onClick={() => {
+            onClearSelection();
+            onCancelSession();
+          }}
+          className="h-8 rounded-lg bg-[#272727] hover:bg-[#333] disabled:opacity-40 border border-white/10 text-xs text-pm-text-1 font-medium transition"
         >
-          <div className="space-y-1.5 pt-1 text-[11px] text-pm-text-3">
-            <div className="rounded bg-pm-surface-1 border border-pm-border px-2.5 py-1.5 flex items-center justify-between">
-              <span>AI 仿色 / 样片迁移</span>
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-pm-surface-3 text-pm-text-3">
-                规划中
-              </span>
-            </div>
-            <div className="rounded bg-pm-surface-1 border border-pm-border px-2.5 py-1.5 flex items-center justify-between">
-              <span>AI 扩图 / 智能补边</span>
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-pm-surface-3 text-pm-text-3">
-                规划中
-              </span>
-            </div>
-            <div className="rounded bg-pm-surface-1 border border-pm-border px-2.5 py-1.5 flex items-center justify-between">
-              <span>高精度扩散消除扩展包</span>
-              <span className="text-[9px] px-1.5 py-0.5 rounded bg-pm-surface-3 text-pm-text-3">
-                规划中
-              </span>
-            </div>
-          </div>
-        </AccordionSection>
+          取消退出
+        </button>
+        <button
+          type="button"
+          disabled={aiState.busy}
+          onClick={onCommitSession}
+          className="h-8 rounded-lg bg-pm-accent hover:bg-pm-accent-hover disabled:opacity-40 text-xs text-white font-semibold flex items-center justify-center gap-1 transition"
+        >
+          <Check className="w-3.5 h-3.5" />
+          <span>应用确定</span>
+        </button>
       </div>
     </div>
   );

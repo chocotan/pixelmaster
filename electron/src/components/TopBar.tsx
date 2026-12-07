@@ -3,13 +3,19 @@ import {
   ChevronDown,
   CopyCheck,
   Download,
+  FileText,
+  FolderOpen,
   Home,
   ListChecks,
+  Loader2,
   Moon,
   Redo2,
   RotateCcw,
+  Search,
   Sun,
+  Trash2,
   Undo2,
+  X,
 } from 'lucide-react';
 import type {
   BackendInfo,
@@ -44,6 +50,9 @@ interface TopBarProps {
   onResetAll: () => void;
   onOpenSync: () => void;
   onOpenExport: () => void;
+  onCancelExportTask?: (id: string) => void;
+  onCancelAllExports?: () => void;
+  onClearFinishedExports?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = React.memo(({
@@ -70,11 +79,20 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   onResetAll,
   onOpenSync,
   onOpenExport,
+  onCancelExportTask,
+  onCancelAllExports,
+  onClearFinishedExports,
 }) => {
   const [historyMenuOpen, setHistoryMenuOpen] = useState(false);
   const [progressOpen, setProgressOpen] = useState(false);
 
-  const runningCount = (aiBusy ? 1 : 0) + (exporting ? 1 : 0) + tasks.filter((t) => t.status === 'running').length;
+  const activeTasks = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
+  const runningTask = tasks.find((t) => t.status === 'running');
+  const finishedCount = tasks.length - activeTasks.length;
+  const activeCount = (aiBusy ? 1 : 0) + activeTasks.length;
+  const completedInBatch = tasks.filter((t) => t.status === 'done').length;
+  const totalVisible = activeTasks.length + completedInBatch;
+  const runningPct = runningTask ? Math.round((runningTask.progress ?? 0) * 100) : 0;
 
   return (
     <header className="relative h-11 bg-pm-surface-2 border-b border-pm-border px-3 flex items-center justify-between gap-3 select-none shrink-0 z-30">
@@ -226,62 +244,184 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
             type="button"
             onClick={() => setProgressOpen((v) => !v)}
             className={`h-7 px-2.5 rounded-md border text-xs flex items-center gap-1.5 transition ${
-              progressOpen
-                ? 'bg-pm-surface-3 border-pm-border-strong text-white'
-                : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border text-pm-text-1'
+              activeTasks.length > 0 || exporting
+                ? 'bg-pm-accent/15 border-pm-accent/50 text-white'
+                : progressOpen
+                  ? 'bg-pm-surface-3 border-pm-border-strong text-white'
+                  : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border text-pm-text-1'
             }`}
           >
-            <ListChecks className="w-3.5 h-3.5 text-pm-text-2" />
-            <span>进度</span>
-            {runningCount > 0 && (
+            {activeTasks.length > 0 || aiBusy ? (
+              <Loader2 className="w-3.5 h-3.5 text-pm-accent animate-spin" />
+            ) : (
+              <ListChecks className="w-3.5 h-3.5 text-pm-text-2" />
+            )}
+            {activeTasks.length > 0 ? (
+              <span className="font-medium tabular-nums">
+                导出中 {Math.min(completedInBatch + 1, totalVisible)}/{totalVisible} · {runningPct}%
+              </span>
+            ) : (
+              <span>进度</span>
+            )}
+            {activeCount > 0 && activeTasks.length === 0 && (
               <span className="w-1.5 h-1.5 rounded-full bg-pm-accent animate-pulse" />
             )}
           </button>
 
           {progressOpen && (
-            <div className="absolute right-0 top-8 w-72 rounded-lg bg-pm-surface-2 border border-pm-border-strong shadow-2xl p-3 z-50 space-y-2 text-xs">
-              <div className="flex items-center justify-between text-pm-text-1 font-medium pb-1.5 border-b border-pm-border">
-                <span>任务进度</span>
-                <span className="text-[10px] text-pm-text-3">
-                  {backend ? `${backend.deviceName}` : '本地引擎'}
-                </span>
+            <div className="absolute right-0 top-8 w-96 rounded-xl bg-pm-surface-2 border border-pm-border-strong shadow-2xl p-3 z-50 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between pb-2 border-b border-pm-border">
+                <div className="flex items-center gap-2">
+                  <span className="text-pm-text-1 font-medium">后台任务队列</span>
+                  {activeTasks.length > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-pm-accent/20 text-pm-accent text-[10px]">
+                      进行中 {activeTasks.length}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {activeTasks.length > 0 && onCancelAllExports && (
+                    <button
+                      type="button"
+                      onClick={onCancelAllExports}
+                      className="text-[11px] text-pm-accent hover:underline"
+                    >
+                      全部取消
+                    </button>
+                  )}
+                  {finishedCount > 0 && onClearFinishedExports && (
+                    <button
+                      type="button"
+                      onClick={onClearFinishedExports}
+                      title="清除已完成记录"
+                      className="text-[11px] text-pm-text-3 hover:text-white flex items-center gap-0.5"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      <span>清空</span>
+                    </button>
+                  )}
+                </div>
               </div>
+
               {aiBusy && (
-                <div className="px-2 py-1.5 rounded bg-pm-surface-1 border border-pm-border text-[11px] text-pm-gold">
-                  正在运行 AI 人脸与姿态识别...
+                <div className="px-2.5 py-1.5 rounded-lg bg-pm-surface-1 border border-pm-border text-[11px] text-pm-gold flex items-center gap-2">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>正在运行 AI 人脸与姿态识别...</span>
                 </div>
               )}
+
               {tasks.length === 0 && !aiBusy ? (
-                <div className="text-[11px] text-pm-text-muted py-4 text-center">暂无进行中或历史导出任务</div>
+                <div className="text-[11px] text-pm-text-muted py-6 text-center space-y-1">
+                  <div>暂无进行中或历史导出任务</div>
+                  <div className="text-[10px] text-pm-text-3">
+                    {backend ? `当前引擎：${backend.deviceName}` : '本地渲染引擎就绪'}
+                  </div>
+                </div>
               ) : (
-                <div className="max-h-48 overflow-y-auto space-y-1.5">
-                  {tasks.map((t) => (
-                    <div
-                      key={t.id}
-                      className="px-2 py-1.5 rounded bg-pm-surface-1 border border-pm-border text-[11px] space-y-0.5"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-pm-text-1 truncate">{t.fileName}</span>
-                        <span
-                          className={
-                            t.status === 'done'
-                              ? 'text-pm-success'
-                              : t.status === 'error'
-                                ? 'text-pm-accent'
-                                : 'text-pm-gold'
-                          }
-                        >
-                          {t.status === 'done' ? '完成' : t.status === 'error' ? '失败' : '处理中'}
-                        </span>
+                <div className="max-h-72 overflow-y-auto space-y-1.5 pr-0.5">
+                  {tasks.map((t) => {
+                    const pct = Math.round((t.progress ?? (t.status === 'done' ? 1 : 0)) * 100);
+                    return (
+                      <div
+                        key={t.id}
+                        className="px-2.5 py-2 rounded-lg bg-pm-surface-1 border border-pm-border text-[11px] space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-pm-text-1 font-medium truncate" title={t.outPath ?? t.fileName}>
+                            {t.fileName}
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={
+                                t.status === 'done'
+                                  ? 'text-pm-success'
+                                  : t.status === 'error'
+                                    ? 'text-pm-accent'
+                                    : t.status === 'canceled'
+                                      ? 'text-pm-text-3'
+                                      : 'text-pm-gold tabular-nums'
+                              }
+                            >
+                              {t.status === 'done'
+                                ? '完成'
+                                : t.status === 'error'
+                                  ? '失败'
+                                  : t.status === 'canceled'
+                                    ? '已取消'
+                                    : t.status === 'queued'
+                                      ? '排队中'
+                                      : `${pct}%`}
+                            </span>
+                            {(t.status === 'queued' || t.status === 'running') && onCancelExportTask && (
+                              <button
+                                type="button"
+                                onClick={() => onCancelExportTask(t.id)}
+                                title="取消此任务"
+                                className="p-0.5 rounded hover:bg-pm-hover text-pm-text-3 hover:text-white"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            )}
+                            {t.status === 'done' && t.outPath && (
+                              <button
+                                type="button"
+                                onClick={() => void window.pixelmaster.showItemInFolder(t.outPath!)}
+                                title="在文件夹中定位文件"
+                                className="p-0.5 rounded hover:bg-pm-hover text-pm-text-3 hover:text-white"
+                              >
+                                <Search className="w-3 h-3" />
+                              </button>
+                            )}
+                            {t.status === 'done' && t.outDir && (
+                              <button
+                                type="button"
+                                onClick={() => void window.pixelmaster.openPath(t.outDir!)}
+                                title="打开导出目录"
+                                className="p-0.5 rounded hover:bg-pm-hover text-pm-text-3 hover:text-white"
+                              >
+                                <FolderOpen className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {(t.status === 'running' || t.status === 'queued') && (
+                          <div className="h-1 rounded-full bg-pm-surface-3 overflow-hidden">
+                            <div
+                              className={`h-full transition-all duration-200 ${
+                                t.status === 'queued' ? 'bg-pm-text-3/40 w-1/12' : 'bg-pm-accent'
+                              }`}
+                              style={t.status === 'running' ? { width: `${Math.max(4, pct)}%` } : undefined}
+                            />
+                          </div>
+                        )}
+
+                        <div className="text-[10px] text-pm-text-3 truncate" title={t.detail}>
+                          {t.detail}
+                        </div>
                       </div>
-                      <div className="text-[10px] text-pm-text-3 truncate">{t.detail}</div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
           )}
         </div>
+
+        <button
+          type="button"
+          onClick={(e) => {
+            if (e.shiftKey) {
+              void window.pixelmaster?.openLogsDir?.();
+            } else {
+              void window.pixelmaster?.exportDiagnosticLogs?.();
+            }
+          }}
+          title="导出诊断日志（点击导出日志文件，Shift+点击打开日志目录）"
+          className="h-7 w-7 rounded-md bg-pm-surface-3 hover:bg-pm-hover border border-pm-border text-pm-text-1 hover:text-white flex items-center justify-center transition"
+        >
+          <FileText className="w-3.5 h-3.5 text-pm-text-muted" />
+        </button>
 
         <button
           type="button"

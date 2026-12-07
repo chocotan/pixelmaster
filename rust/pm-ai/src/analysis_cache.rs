@@ -25,10 +25,11 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::analyzer::{PhotoAnalysis, MODEL_REVISION};
+use crate::face_flow::FaceFlowField;
 use crate::retouch::RetouchPatch;
 use crate::AIContext;
 
-const CACHE_MAGIC: &[u8; 8] = b"PMAIC4\0\0";
+const CACHE_MAGIC: &[u8; 8] = b"PMAIC7\0\0";
 const MODELSET_SALT: &[u8] = &*b"pm-ai-modelset-cache-v1\0";
 const MAX_BLOB_BYTES: usize = 512 * 1024 * 1024;
 const MAX_CONTEXT_BYTES: usize = 16 * 1024 * 1024;
@@ -38,12 +39,15 @@ const PREVIEW_SLOTS: usize = 4;
 const ANALYSIS_MAX_EDGE: u32 = 2048;
 
 // Keep in sync with the files loaded by NativePhotoAnalyzer::analyze.
-const ANALYSIS_MODEL_FILES: [&str; 5] = [
+const ANALYSIS_MODEL_FILES: [&str; 8] = [
     "scrfd_2.5g_bnkps.onnx",
     "landmark_2d106.onnx",
     "yolov8n_pose.onnx",
     "body_parsing_convnext29.onnx",
     "face_parsing_segnext22.onnx",
+    "face_slim_flow.onnx",
+    "face_smooth_flow.onnx",
+    "body_slim_flow.onnx",
 ];
 
 /// Identity of one cacheable analysis.
@@ -293,6 +297,10 @@ fn read_file(key: &AnalysisCacheKey, path: &Path) -> Option<PhotoAnalysis> {
         }
     }
 
+    let face_flows = read_flow_list(&mut reader, true)?;
+    let face_smooth_flows = read_flow_list(&mut reader, false)?;
+    let body_slim_flows = read_flow_list(&mut reader, false)?;
+
     let mut trailing = [0; 1];
     if reader.read(&mut trailing).ok()? != 0 {
         return None;
@@ -309,6 +317,9 @@ fn read_file(key: &AnalysisCacheKey, path: &Path) -> Option<PhotoAnalysis> {
         retouch_patches,
         slot_faces,
         person_previews,
+        face_flows,
+        face_smooth_flows,
+        body_slim_flows,
     })
 }
 
@@ -385,6 +396,9 @@ fn write_file(key: &AnalysisCacheKey, analysis: &PhotoAnalysis, file: &Path) {
             out.write_all(&(bytes.len() as u64).to_le_bytes())?;
             out.write_all(bytes)?;
         }
+        write_flow_list(&mut out, &analysis.face_flows, true)?;
+        write_flow_list(&mut out, &analysis.face_smooth_flows, false)?;
+    write_flow_list(&mut out, &analysis.body_slim_flows, false)?;
         out.flush()?;
         drop(out);
         std::fs::rename(&temporary, &file)
@@ -419,6 +433,111 @@ fn read_i32(reader: &mut impl Read) -> Option<i32> {
     let mut bytes = [0; 4];
     reader.read_exact(&mut bytes).ok()?;
     Some(i32::from_le_bytes(bytes))
+}
+
+fn read_f32(reader: &mut impl Read) -> Option<f32> {
+    let mut bytes = [0; 4];
+    reader.read_exact(&mut bytes).ok()?;
+    let v = f32::from_le_bytes(bytes);
+    v.is_finite().then_some(v)
+}
+
+const FLOW_QUANT_SCALE: f32 = 128.0;
+
+fn write_quantized_flow(out: &mut impl Write, values: &[f32]) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(values.len() * 2);
+    for &v in values {
+        let q = (v * FLOW_QUANT_SCALE).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        buf.extend_from_slice(&q.to_le_bytes());
+    }
+    out.write_all(&buf)
+}
+
+fn read_quantized_flow(reader: &mut impl Read, count: usize) -> Option<Vec<f32>> {
+    let raw = read_bytes(reader, count.checked_mul(2)?)?;
+    let mut out = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(2) {
+        let q = i16::from_le_bytes([chunk[0], chunk[1]]);
+        out.push(q as f32 / FLOW_QUANT_SCALE);
+    }
+    Some(out)
+}
+
+fn write_flow_list(
+    out: &mut impl Write,
+    flows: &[Option<FaceFlowField>],
+    with_subtle: bool,
+) -> std::io::Result<()> {
+    out.write_all(&(flows.len() as u32).to_le_bytes())?;
+    for flow_opt in flows {
+        match flow_opt {
+            None => out.write_all(&[0u8])?,
+            Some(flow) => {
+                out.write_all(&[1u8])?;
+                out.write_all(&flow.width.to_le_bytes())?;
+                out.write_all(&flow.height.to_le_bytes())?;
+                for v in flow.flow_from_source {
+                    out.write_all(&v.to_le_bytes())?;
+                }
+                for v in flow.source_from_flow_rot {
+                    out.write_all(&v.to_le_bytes())?;
+                }
+                write_quantized_flow(out, &flow.primary_xy)?;
+                if with_subtle {
+                    write_quantized_flow(out, &flow.subtle_xy)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_flow_list(
+    reader: &mut impl Read,
+    with_subtle: bool,
+) -> Option<Vec<Option<FaceFlowField>>> {
+    let flow_count = read_u32(reader)? as usize;
+    if flow_count > 64 {
+        return None;
+    }
+    let mut flows = Vec::with_capacity(flow_count);
+    for _ in 0..flow_count {
+        let mut present = [0u8; 1];
+        reader.read_exact(&mut present).ok()?;
+        if present[0] == 0 {
+            flows.push(None);
+            continue;
+        }
+        let width = read_u32(reader)?;
+        let height = read_u32(reader)?;
+        if width == 0 || height == 0 || width > 512 || height > 512 {
+            return None;
+        }
+        let mut flow_from_source = [0.0f32; 6];
+        for v in &mut flow_from_source {
+            *v = read_f32(reader)?;
+        }
+        let mut source_from_flow_rot = [0.0f32; 4];
+        for v in &mut source_from_flow_rot {
+            *v = read_f32(reader)?;
+        }
+        let count = (width as usize).checked_mul(height as usize)?.checked_mul(2)?;
+        let primary_xy = read_quantized_flow(reader, count)?;
+        let subtle_xy = if with_subtle {
+            read_quantized_flow(reader, count)?
+        } else {
+            Vec::new()
+        };
+        flows.push(Some(FaceFlowField {
+            width,
+            height,
+            flow_from_source,
+            source_from_flow_rot,
+            primary_xy,
+            subtle_xy,
+        }));
+    }
+    Some(flows)
 }
 
 fn read_bytes(reader: &mut impl Read, len: usize) -> Option<Vec<u8>> {
@@ -512,6 +631,9 @@ mod tests {
             } else {
                 [None, None, None, None]
             },
+            face_flows: Vec::new(),
+            face_smooth_flows: Vec::new(),
+            body_slim_flows: Vec::new(),
         }
     }
 

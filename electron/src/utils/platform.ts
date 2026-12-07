@@ -22,3 +22,25 @@ export function pathStem(filePath: string, fallback = 'photo'): string {
   if (!base) return fallback;
   return base.replace(/\.[^.]+$/, '') || fallback;
 }
+
+/** Extract parent directory preserving the path's native separator style. */
+export function pathDirname(filePath: string): string {
+  const winSep = filePath.includes('\\') && !filePath.includes('/');
+  const normalized = filePath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const idx = normalized.lastIndexOf('/');
+  if (idx < 0) return '';
+  const dir = idx === 0 ? '/' : normalized.slice(0, idx);
+  return winSep ? dir.replace(/\//g, '\\') : dir;
+}
+
+/** Join directory + child segments using the base directory's separator style. */
+export function pathJoin(baseDir: string, ...parts: string[]): string {
+  const winSep = baseDir.includes('\\') && !baseDir.includes('/');
+  const sep = winSep ? '\\' : '/';
+  const cleanBase = baseDir.replace(/[\\/]+$/, '');
+  const cleanParts = parts
+    .map((p) => p.replace(/^[\\/]+|[\\/]+$/g, ''))
+    .filter((p) => p.length > 0);
+  if (!cleanBase) return cleanParts.join(sep);
+  return [cleanBase, ...cleanParts].join(sep);
+}

@@ -50,6 +50,9 @@ uniform vec4 u_cd1; // whites, blacks, vignette, brightnessDelta
 uniform vec4 u_expCon; // baseContrast, liveContrast, 0, 0
 uniform vec3 u_wbGains; // relative linear-RGB WB gains
 uniform vec4 u_vibSat; // baseVibrance, liveVibrance, baseSaturation, liveSaturation
+uniform int u_hasCropPreview;
+uniform vec4 u_cropPreviewRect; // (x, y, w, h) in uncropped display UV space
+uniform vec3 u_cropPreviewRot;  // (cosA, sinA, srcAspect)
 
 vec2 sampleWarp(vec2 uv) {
   vec2 p = clamp(uv, 0.0, 1.0) * vec2(u_warpSize) - 0.5;
@@ -61,6 +64,41 @@ vec2 sampleWarp(vec2 uv) {
   vec2 d01 = texelFetch(u_warpGrid, ivec2(i0.x, i1.y), 0).rg;
   vec2 d11 = texelFetch(u_warpGrid, i1, 0).rg;
   return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
+}
+
+// 16-tap Catmull-Rom bicubic sampling for crisp pores & hair during live GPU warp & manual Liquify.
+vec4 sampleCatmullRom(sampler2D tex, vec2 uv) {
+  ivec2 sz = textureSize(tex, 0);
+  vec2 p = clamp(uv, 0.0, 1.0) * vec2(sz) - 0.5;
+  ivec2 i0 = ivec2(floor(p));
+  vec2 f = p - vec2(i0);
+  vec2 f2 = f * f;
+  vec2 f3 = f2 * f;
+  vec2 w0 = -0.5 * f + f2 - 0.5 * f3;
+  vec2 w1 = 1.0 - 2.5 * f2 + 1.5 * f3;
+  vec2 w2 = 0.5 * f + 2.0 * f2 - 1.5 * f3;
+  vec2 w3 = -0.5 * f2 + 0.5 * f3;
+  ivec2 mx = sz - 1;
+  int xs[4];
+  xs[0] = clamp(i0.x - 1, 0, mx.x);
+  xs[1] = clamp(i0.x,     0, mx.x);
+  xs[2] = clamp(i0.x + 1, 0, mx.x);
+  xs[3] = clamp(i0.x + 2, 0, mx.x);
+  float wx[4];
+  wx[0] = w0.x; wx[1] = w1.x; wx[2] = w2.x; wx[3] = w3.x;
+  float wy[4];
+  wy[0] = w0.y; wy[1] = w1.y; wy[2] = w2.y; wy[3] = w3.y;
+  vec4 acc = vec4(0.0);
+  for (int j = 0; j < 4; j++) {
+    int y = clamp(i0.y + j - 1, 0, mx.y);
+    vec4 row =
+      texelFetch(tex, ivec2(xs[0], y), 0) * wx[0] +
+      texelFetch(tex, ivec2(xs[1], y), 0) * wx[1] +
+      texelFetch(tex, ivec2(xs[2], y), 0) * wx[2] +
+      texelFetch(tex, ivec2(xs[3], y), 0) * wx[3];
+    acc += row * wy[j];
+  }
+  return clamp(acc, 0.0, 1.0);
 }
 
 vec3 srgbToLin(vec3 c) {
@@ -431,13 +469,25 @@ void main() {
   }
 
   vec2 sampleUv = imgUv;
-  if (u_hasWarp == 1) {
+  if (u_hasCropPreview == 1) {
+    vec2 pDisp = u_cropPreviewRect.xy + imgUv * u_cropPreviewRect.zw;
+    float aspect = max(u_cropPreviewRot.z, 1e-4);
+    float dx = (pDisp.x - 0.5) * aspect;
+    float dy = pDisp.y - 0.5;
+    float ux = u_cropPreviewRot.x * dx + u_cropPreviewRot.y * dy;
+    float uy = -u_cropPreviewRot.y * dx + u_cropPreviewRot.x * dy;
+    sampleUv = vec2(ux / aspect + 0.5, uy + 0.5);
+    if (sampleUv.x < 0.0 || sampleUv.x > 1.0 || sampleUv.y < 0.0 || sampleUv.y > 1.0) {
+      fragColor = vec4(u_bgColor, 1.0);
+      return;
+    }
+  } else if (u_hasWarp == 1) {
     sampleUv = clamp(imgUv + sampleWarp(imgUv), 0.0, 1.0);
   }
 
   vec4 afterCol = u_hasBlend == 1
     ? mix(texture(u_blend0, sampleUv), texture(u_blend100, sampleUv), clamp(u_blendT, 0.0, 1.0))
-    : texture(u_after, sampleUv);
+    : (u_hasWarp == 1 ? sampleCatmullRom(u_after, sampleUv) : texture(u_after, sampleUv));
   if (u_hasRegion == 1) {
     vec2 baseRuv = (imgUv - u_regionRect.xy) / max(u_regionRect.zw, vec2(1e-6));
     if (baseRuv.x < 0.0 || baseRuv.x > 1.0 || baseRuv.y < 0.0 || baseRuv.y > 1.0) {
@@ -452,7 +502,8 @@ void main() {
     afterCol.rgb = applyLiveColorDelta(afterCol.rgb, imgUv);
   }
 
-  vec4 beforeCol = u_hasBefore == 1 ? texture(u_before, imgUv) : afterCol;
+  vec2 beforeUv = u_hasCropPreview == 1 ? sampleUv : imgUv;
+  vec4 beforeCol = u_hasBefore == 1 ? texture(u_before, beforeUv) : afterCol;
   if (u_hasBeforeRegion == 1) {
     vec2 bruv = (imgUv - u_beforeRegionRect.xy) / max(u_beforeRegionRect.zw, vec2(1e-6));
     if (bruv.x >= 0.0 && bruv.x <= 1.0 && bruv.y >= 0.0 && bruv.y <= 1.0) {

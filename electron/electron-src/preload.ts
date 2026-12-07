@@ -87,7 +87,32 @@ export const api = {
   openPhotosFolderDialog: () => ipcRenderer.invoke('pm:dialog:openPhotosFolder'),
   pickFolderPhotos: () => ipcRenderer.invoke('pm:dialog:pickFolderPhotos'),
   openDcpFilesDialog: () => ipcRenderer.invoke('pm:dialog:openDcpFiles'),
-  pickFolderDialog: () => ipcRenderer.invoke('pm:dialog:pickFolder'),
+  cancelRender: () => ipcRenderer.invoke('pm:cancelRender'),
+  exportEnqueue: (jobs: unknown[]) => ipcRenderer.invoke('pm:export:enqueue', jobs),
+  exportCancel: (id: string) => ipcRenderer.invoke('pm:export:cancel', id),
+  exportCancelAll: () => ipcRenderer.invoke('pm:export:cancelAll'),
+  exportClearFinished: () => ipcRenderer.invoke('pm:export:clearFinished'),
+  exportGetState: () => ipcRenderer.invoke('pm:export:getState'),
+  onExportEvent: (cb: (snapshot: unknown) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, snapshot: unknown) => cb(snapshot);
+    ipcRenderer.on('pm:export:event', listener);
+    return () => {
+      ipcRenderer.removeListener('pm:export:event', listener);
+    };
+  },
+  openPath: (targetPath: string) => ipcRenderer.invoke('pm:shell:openPath', targetPath),
+  showItemInFolder: (targetPath: string) => ipcRenderer.invoke('pm:shell:showItemInFolder', targetPath),
+  pickFolderDialog: (defaultPath?: string) => ipcRenderer.invoke('pm:dialog:pickFolder', defaultPath),
+  logEvent: (payload: {
+    level?: 'INFO' | 'WARN' | 'ERROR';
+    category: string;
+    action: string;
+    detail?: Record<string, unknown> | string;
+    timestampMs?: number;
+  }) => ipcRenderer.send('pm:logEvent', payload),
+  getLogsInfo: () => ipcRenderer.invoke('pm:logs:getInfo'),
+  openLogsDir: () => ipcRenderer.invoke('pm:logs:openDir'),
+  exportDiagnosticLogs: () => ipcRenderer.invoke('pm:logs:export'),
 };
 
 contextBridge.exposeInMainWorld('pixelmaster', api);

@@ -1,8 +1,20 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+export interface NativeProgressSnapshot {
+  operation: string;
+  stage: string;
+  fraction: number;
+  seq: number;
+}
+
 export interface NativeAddon {
   PixelMasterBridge: new (configJson?: string) => {
+    cancel(): void;
+    resetCancellation(): void;
+    getProgress(): NativeProgressSnapshot | null;
+    clearProgress(): void;
+    close(): Promise<boolean>;
     probeBackend(): Promise<unknown>;
     loadPhoto(photoPath: string): Promise<unknown>;
     analyzeCurrentPhoto(force?: boolean): Promise<unknown>;
@@ -207,4 +219,13 @@ export function ensureBridge() {
     bridge = new addon.PixelMasterBridge();
   }
   return { addon, bridge };
+}
+
+/** Spawn an isolated native Session (used by the background export queue). */
+export function createBridgeInstance() {
+  configureRuntimeEnv();
+  if (!addon) {
+    addon = loadNativeAddon();
+  }
+  return new addon.PixelMasterBridge();
 }

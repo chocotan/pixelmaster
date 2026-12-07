@@ -122,13 +122,15 @@ pub(crate) fn accelerated_providers(
     }
     #[cfg(not(target_os = "macos"))]
     {
+        // Always prefer Heuristic cuDNN algorithm search + bounded workspace + exact-size
+        // arena growth so ORT CUDA does not burn hundreds of MB of workspace VRAM or stall
+        // 1-3s benchmarking EXHAUSTIVE algorithms on cold start.
         let mut cuda = ort::ep::CUDA::default()
             .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
-            .with_conv_max_workspace(false);
+            .with_conv_max_workspace(false)
+            .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic);
         if strict_fp32 {
-            cuda = cuda
-                .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Heuristic)
-                .with_tf32(false);
+            cuda = cuda.with_tf32(false);
         }
         eps.push((AcceleratedProvider::Cuda, cuda.build().error_on_failure()));
     }

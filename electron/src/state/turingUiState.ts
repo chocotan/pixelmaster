@@ -64,6 +64,7 @@ export interface TuringUiState {
   liquifyRate: number;
   liquifyPinEdges: boolean;
   liquifyShowMesh: boolean;
+  liquifyShowMask: boolean;
   repairMode: 'patch' | 'stamp' | 'spot';
   repairBlendMode: 'normal' | 'multiply' | 'screen' | 'darken' | 'lighten';
   repairSize: number;
@@ -75,9 +76,26 @@ export interface TuringUiState {
   repairOverlayOpacity: number;
   // AI 创意右侧面板参数
   aiCreativeMode: 'object' | 'passerby';
+  aiEraseEngine: 'deep' | 'fast';
+  aiAutoEraseAfterStroke: boolean;
+  aiObjectTool: 'select' | 'brush' | 'eraser';
   aiObjectPromptMode: 'point' | 'box';
+  aiBrushSize: number;
   aiObjectDilatePx: number;
+  aiObjectFeatherPx: number;
+  aiSubjectProtectEnabled: boolean;
+  aiSubjectProtectScope: 'subject' | 'subjectRelated';
+  aiSubjectOuterEdgeOpt: boolean;
   aiPasserbyDilatePx: number;
+  aiPasserbyFeatherPx: number;
+  aiPasserbyEditMask: boolean;
+  aiPasserbyBrushMode: 'add' | 'sub';
+  aiPasserbyBrushSize: number;
+  aiPasserbyEraseBack: boolean;
+  aiPasserbyEraseBackRestore: boolean;
+  aiPasserbyEraseBackSize: number;
+  aiPasserbyEraseBackFeather: number;
+  aiPasserbyEraseBackOpacity: number;
   aiShowMaskOverlay: boolean;
   // 构图调整辅助状态
   cropGuide: 'thirds' | 'grid' | 'diagonal' | 'golden' | 'none';
@@ -151,6 +169,7 @@ export function createDefaultTuringUiState(): TuringUiState {
     liquifyRate: 60,
     liquifyPinEdges: false,
     liquifyShowMesh: false,
+    liquifyShowMask: true,
     repairMode: 'spot',
     repairBlendMode: 'normal',
     repairSize: 28,
@@ -161,9 +180,26 @@ export function createDefaultTuringUiState(): TuringUiState {
     repairShowOverlay: true,
     repairOverlayOpacity: 55,
     aiCreativeMode: 'object',
+    aiEraseEngine: 'deep',
+    aiAutoEraseAfterStroke: false,
+    aiObjectTool: 'select',
     aiObjectPromptMode: 'point',
-    aiObjectDilatePx: 8,
-    aiPasserbyDilatePx: 12,
+    aiBrushSize: 36,
+    aiObjectDilatePx: 14,
+    aiObjectFeatherPx: 8,
+    aiSubjectProtectEnabled: false,
+    aiSubjectProtectScope: 'subject',
+    aiSubjectOuterEdgeOpt: true,
+    aiPasserbyDilatePx: 14,
+    aiPasserbyFeatherPx: 8,
+    aiPasserbyEditMask: false,
+    aiPasserbyBrushMode: 'add',
+    aiPasserbyBrushSize: 40,
+    aiPasserbyEraseBack: false,
+    aiPasserbyEraseBackRestore: false,
+    aiPasserbyEraseBackSize: 36,
+    aiPasserbyEraseBackFeather: 40,
+    aiPasserbyEraseBackOpacity: 100,
     aiShowMaskOverlay: true,
     cropGuide: 'thirds',
     cropStraightenTool: false,
@@ -315,7 +351,7 @@ export const SKY_PRESETS: Record<string, Array<{ id: string; name: string; gradi
 };
 
 export const ID_BG_COLORS = [
-  { id: 'none', label: '无', bg: '#161618', isNone: true },
+  { id: 'none', label: '无', bg: 'var(--pm-surface-2)', isNone: true },
   { id: 'white', label: '白色', bg: '#FFFFFF' },
   { id: 'judicialBlue', label: '司法蓝', bg: '#0D8CE0' },
   { id: 'regRed', label: '登记红', bg: '#A60C0C' },

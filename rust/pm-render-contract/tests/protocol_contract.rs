@@ -887,8 +887,8 @@ fn skin_color_slots_preserve_wire_layout_signed_values_and_identity() {
     let neutral = RenderParameterBlock::default();
     assert_eq!(neutral.get(index::SKIN_TEMPERATURE).to_bits(), 0.0f32.to_bits());
     assert_eq!(neutral.get(index::SKIN_TINT).to_bits(), 0.0f32.to_bits());
-    assert_eq!(RENDER_PARAMETER_FLOATS, 1792);
-    assert_eq!(std::mem::size_of::<RenderParameterBlock>(), 1792 * 4);
+    assert_eq!(RENDER_PARAMETER_FLOATS, 1920);
+    assert_eq!(std::mem::size_of::<RenderParameterBlock>(), 1920 * 4);
     for slot in [index::SKIN_TEMPERATURE, index::SKIN_TINT] {
         for value in [-100.0, -37.5, 100.0] {
             let mut block = neutral;

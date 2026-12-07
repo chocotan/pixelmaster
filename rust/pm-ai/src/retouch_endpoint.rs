@@ -36,6 +36,7 @@ pub enum RetouchPreset {
     Textured,
     NeutralGray,
     Blemish,
+    BlemishMultiHead,
     FaceSkinUnify,
     EyeHxs,
     BodyNeutralGray,
@@ -74,6 +75,22 @@ pub enum RetouchPreset {
     Qyg,
     HandVeins,
     HandNeutral,
+    Bbw,
+    Ljw,
+    Zzw,
+    Yjfg,
+    Sypt,
+    EyeWhiten,
+    BodySkinUnify,
+    FootVeins,
+    StretchMarks,
+    ToothRepair,
+    EyelidGen,
+    MakeupRemoval,
+    ClavicleEnhance,
+    Plump,
+    JawlineEnhance,
+    TattooRemove,
 }
 
 impl RetouchPreset {
@@ -82,6 +99,7 @@ impl RetouchPreset {
             "textured" => Ok(Self::Textured),
             "neutral_gray" => Ok(Self::NeutralGray),
             "blemish" => Ok(Self::Blemish),
+            "blemish_multihead" => Ok(Self::BlemishMultiHead),
             "face_skin_unify" => Ok(Self::FaceSkinUnify),
             "eye_hxs" => Ok(Self::EyeHxs),
             "body_neutral_gray" => Ok(Self::BodyNeutralGray),
@@ -120,6 +138,22 @@ impl RetouchPreset {
             "qyg" => Ok(Self::Qyg),
             "hand_veins" => Ok(Self::HandVeins),
             "hand_neutral" => Ok(Self::HandNeutral),
+            "bbw" => Ok(Self::Bbw),
+            "ljw" => Ok(Self::Ljw),
+            "zzw" => Ok(Self::Zzw),
+            "yjfg" => Ok(Self::Yjfg),
+            "sypt" => Ok(Self::Sypt),
+            "eye_whiten" => Ok(Self::EyeWhiten),
+            "body_skin_unify" => Ok(Self::BodySkinUnify),
+            "foot_veins" => Ok(Self::FootVeins),
+            "stretch_marks" => Ok(Self::StretchMarks),
+            "tooth_repair" => Ok(Self::ToothRepair),
+            "eyelid_gen" => Ok(Self::EyelidGen),
+            "makeup_removal" => Ok(Self::MakeupRemoval),
+            "clavicle_enhance" => Ok(Self::ClavicleEnhance),
+            "plump" => Ok(Self::Plump),
+            "jawline_enhance" => Ok(Self::JawlineEnhance),
+            "tattoo_remove" => Ok(Self::TattooRemove),
             _ => anyhow::bail!("unsupported fixed retouch preset: {value}"),
         }
     }
@@ -129,6 +163,7 @@ impl RetouchPreset {
             Self::Textured => "textured",
             Self::NeutralGray => "neutral_gray",
             Self::Blemish => "blemish",
+            Self::BlemishMultiHead => "blemish_multihead",
             Self::FaceSkinUnify => "face_skin_unify",
             Self::EyeHxs => "eye_hxs",
             Self::BodyNeutralGray => "body_neutral_gray",
@@ -167,13 +202,30 @@ impl RetouchPreset {
             Self::Qyg => "qyg",
             Self::HandVeins => "hand_veins",
             Self::HandNeutral => "hand_neutral",
+            Self::Bbw => "bbw",
+            Self::Ljw => "ljw",
+            Self::Zzw => "zzw",
+            Self::Yjfg => "yjfg",
+            Self::Sypt => "sypt",
+            Self::EyeWhiten => "eye_whiten",
+            Self::BodySkinUnify => "body_skin_unify",
+            Self::FootVeins => "foot_veins",
+            Self::StretchMarks => "stretch_marks",
+            Self::ToothRepair => "tooth_repair",
+            Self::EyelidGen => "eyelid_gen",
+            Self::MakeupRemoval => "makeup_removal",
+            Self::ClavicleEnhance => "clavicle_enhance",
+            Self::Plump => "plump",
+            Self::JawlineEnhance => "jawline_enhance",
+            Self::TattooRemove => "tattoo_remove",
         }
     }
 
     pub fn is_batch_masked_v3(self) -> bool {
         matches!(
             self,
-            Self::BodyBlemish
+            Self::BlemishMultiHead
+                | Self::BodyBlemish
                 | Self::BodyBlemishDeep
                 | Self::Quzhi
                 | Self::Ttw
@@ -206,6 +258,21 @@ impl RetouchPreset {
                 | Self::Qyg
                 | Self::HandVeins
                 | Self::HandNeutral
+                | Self::Bbw
+                | Self::Ljw
+                | Self::Zzw
+                | Self::Yjfg
+                | Self::Sypt
+                | Self::BodySkinUnify
+                | Self::FootVeins
+                | Self::StretchMarks
+                | Self::ToothRepair
+                | Self::EyelidGen
+                | Self::MakeupRemoval
+                | Self::ClavicleEnhance
+                | Self::Plump
+                | Self::JawlineEnhance
+                | Self::TattooRemove
         )
     }
 
@@ -712,6 +779,7 @@ impl RetouchEndpointModel {
                 self.preset,
                 RetouchPreset::FaceSkinUnify
                     | RetouchPreset::EyeHxs
+                    | RetouchPreset::EyeWhiten
                     | RetouchPreset::BodyNeutralGray
                     | RetouchPreset::BodyHLSmooth
                     | RetouchPreset::Flw
@@ -807,6 +875,96 @@ impl RetouchEndpointModel {
         if degree == 0.0 { return Ok(source.clone()); }
         self.prepare_masked(source, mask, preserved_mask)?.at(degree)
     }
+
+    /// Run a 6-channel multi-head blemish model (`[1,4,H,W] -> [1,6,H,W]`), returning
+    /// interleaved repaired RGB (`3 * W * H`) and `[blemish_m, acne_m, spot_m]` tri-masks (`3 * W * H`).
+    pub fn prepare_multihead_6ch(
+        &mut self,
+        source: &SourceRgb,
+        mask: &SourceMask,
+        preserved_mask: Option<&SourceMask>,
+    ) -> Result<PreparedMultiHead6Ch> {
+        ensure!(
+            self.preset == RetouchPreset::BlemishMultiHead,
+            "prepare_multihead_6ch requires RetouchPreset::BlemishMultiHead"
+        );
+        mask.validate_source(source)?;
+        if let Some(preserved) = preserved_mask {
+            preserved.validate_source(source)?;
+        }
+        let tensor = pack_masked_nchw(source, mask)?;
+        let (_, _, h, w) = tensor.dim();
+        self.session()?;
+        let value = ort::value::Value::from_array(tensor)
+            .map_err(|e| anyhow::anyhow!("multihead retouch tensor: {e:?}"))?;
+        let is_cuda = self.execution_provider == Some(RetouchExecutionProvider::Cuda);
+        let run_options = if is_cuda {
+            let mut opts = ort::session::RunOptions::new()
+                .map_err(|e| anyhow::anyhow!("retouch run options: {e:?}"))?;
+            let _ = opts.set("memory.enable_memory_arena_shrinkage", "gpu:0");
+            Some(opts)
+        } else {
+            None
+        };
+        let outputs = if let Some(opts) = &run_options {
+            self.session()?
+                .run_with_options(ort::inputs!["rgb_mask" => value], opts)
+                .map_err(|e| anyhow::anyhow!("multihead blemish inference: {e:?}"))?
+        } else {
+            self.session()?
+                .run(ort::inputs!["rgb_mask" => value])
+                .map_err(|e| anyhow::anyhow!("multihead blemish inference: {e:?}"))?
+        };
+        let output = outputs
+            .get("repair_and_masks")
+            .context("multihead blemish output name mismatch")?;
+        let (shape, data) = output
+            .try_extract_tensor::<f32>()
+            .map_err(|e| anyhow::anyhow!("multihead blemish output tensor: {e:?}"))?;
+        let dimensions: Vec<i64> = shape.iter().copied().collect();
+        ensure!(
+            dimensions == [1, 6, h as i64, w as i64],
+            "unexpected multihead blemish output {dimensions:?}"
+        );
+        let plane = h * w;
+        let sw = source.width;
+        let sh = source.height;
+        let mut repair_rgb = vec![0.0f32; sw * sh * 3];
+        let mut tri_masks = vec![0.0f32; sw * sh * 3];
+        for y in 0..sh {
+            let src_row = y * w;
+            let dst_row = y * sw;
+            for x in 0..sw {
+                let s_idx = src_row + x;
+                let d_px = dst_row + x;
+                let d3 = d_px * 3;
+                let m = mask.pixels[d_px].clamp(0.0, 1.0);
+                let blocked = m == 0.0 || preserved_mask.is_some_and(|p| p.pixels[d_px] > 0.0);
+                if blocked {
+                    repair_rgb[d3..d3 + 3].copy_from_slice(&source.pixels[d3..d3 + 3]);
+                } else {
+                    repair_rgb[d3] = data[s_idx].clamp(0.0, 1.0);
+                    repair_rgb[d3 + 1] = data[plane + s_idx].clamp(0.0, 1.0);
+                    repair_rgb[d3 + 2] = data[2 * plane + s_idx].clamp(0.0, 1.0);
+                    tri_masks[d3] = (data[3 * plane + s_idx].clamp(0.0, 1.0)) * m;
+                    tri_masks[d3 + 1] = (data[4 * plane + s_idx].clamp(0.0, 1.0)) * m;
+                    tri_masks[d3 + 2] = (data[5 * plane + s_idx].clamp(0.0, 1.0)) * m;
+                }
+            }
+        }
+        Ok(PreparedMultiHead6Ch {
+            repair_rgb,
+            tri_masks,
+        })
+    }
+}
+
+/// 6-channel multi-head blemish prediction at ROI resolution (`W x H`).
+pub struct PreparedMultiHead6Ch {
+    /// Interleaved repaired RGB (`3 * W * H`) in `[0, 1]`.
+    pub repair_rgb: Vec<f32>,
+    /// Interleaved `[blemish_m, acne_m, spot_m]` masks (`3 * W * H`) in `[0, 1]`.
+    pub tri_masks: Vec<f32>,
 }
 
 

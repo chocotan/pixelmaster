@@ -90,10 +90,14 @@ interface RightInspectorProps {
   onAiCreativeSelectMode: (mode: AiCreativeSubMode) => void;
   onAiCreativeEraseObject: () => void;
   onAiCreativeClearSelection: () => void;
+  onAiCreativeInvertMask: () => void;
+  onAiCreativeClearTargetMask: () => void;
   onAiCreativeDetectPassersby: () => void;
   onAiCreativeTogglePasserby: (id: number) => void;
   onAiCreativeSelectAllPassersby: (selectAll: boolean) => void;
   onAiCreativeErasePassersby: () => void;
+  onAiCreativeCommitSession: () => void;
+  onAiCreativeCancelSession: () => void;
   onRepairAction: (action: 'undo' | 'redo' | 'clear') => void;
   onJumpHistory: (cursor: number) => void;
   onSavePreset: (name: string) => void;
@@ -115,7 +119,7 @@ const RAIL_ITEMS: Array<{
   { id: 'history', label: '历史记录', icon: <Clock className="w-4 h-4" />, dividerBefore: true },
 ];
 
-export const RightInspector: React.FC<RightInspectorProps> = ({
+export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
   params,
   frame,
   originalHist,
@@ -155,10 +159,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
   onAiCreativeSelectMode,
   onAiCreativeEraseObject,
   onAiCreativeClearSelection,
+  onAiCreativeInvertMask,
+  onAiCreativeClearTargetMask,
   onAiCreativeDetectPassersby,
   onAiCreativeTogglePasserby,
   onAiCreativeSelectAllPassersby,
   onAiCreativeErasePassersby,
+  onAiCreativeCommitSession,
+  onAiCreativeCancelSession,
   onRepairAction,
   onJumpHistory,
   onSavePreset,
@@ -297,10 +305,14 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
                   onSelectMode={onAiCreativeSelectMode}
                   onEraseObject={onAiCreativeEraseObject}
                   onClearSelection={onAiCreativeClearSelection}
+                  onInvertMask={onAiCreativeInvertMask}
+                  onClearTargetMask={onAiCreativeClearTargetMask}
                   onDetectPassersby={onAiCreativeDetectPassersby}
                   onTogglePasserby={onAiCreativeTogglePasserby}
                   onSelectAllPassersby={onAiCreativeSelectAllPassersby}
                   onErasePassersby={onAiCreativeErasePassersby}
+                  onCommitSession={onAiCreativeCommitSession}
+                  onCancelSession={onAiCreativeCancelSession}
                   onRepairAction={onRepairAction}
                 />
               </Suspense>
@@ -363,4 +375,4 @@ export const RightInspector: React.FC<RightInspectorProps> = ({
       </nav>
     </div>
   );
-};
+});

@@ -143,6 +143,9 @@ fn analysis_into_result(analysis: PhotoAnalysis, started: Instant) -> PmAnalysis
         slot_faces,
         // Qt builds its own person thumbnails from the face boxes.
         person_previews: _,
+        face_flows: _,
+        face_smooth_flows: _,
+        body_slim_flows: _,
     } = analysis;
     let face_count = context.faces.len().min(u32::MAX as usize) as u32;
     let mut boxes = Vec::with_capacity(context.faces.len() * 4);
@@ -526,6 +529,9 @@ mod tests {
             person_count: 0, face_mask_rgba: None, local_tone_bank: None,
             retouch_patches: Vec::new(), slot_faces: [-1; 4],
             person_previews: [None, None, None, None],
+            face_flows: Vec::new(),
+            face_smooth_flows: Vec::new(),
+            body_slim_flows: Vec::new(),
         });
         let file = key.path().unwrap();
         let cached = std::fs::read(&file).unwrap();

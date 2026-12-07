@@ -1,5 +1,5 @@
-import React, { useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Info, Link2, RotateCcw } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, Info, RotateCcw } from 'lucide-react';
 
 interface ResetSliderProps {
   label: string;
@@ -44,15 +44,47 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
 }) => {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const [dragValue, setDragValue] = useState<number | null>(null);
   const suppressNextChangeRef = useRef(false);
   const lastResetAtRef = useRef(0);
+  const rafIdRef = useRef<number | null>(null);
+  const pendingValRef = useRef<number | null>(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  useEffect(() => {
+    return () => {
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
+  }, []);
+
+  const displayValue = dragValue ?? value;
   const span = Math.max(max - min, 1e-6);
-  const pct = Math.min(100, Math.max(0, ((value - min) / span) * 100));
+  const pct = Math.min(100, Math.max(0, ((displayValue - min) / span) * 100));
   const defPct = Math.min(100, Math.max(0, ((defaultValue - min) / span) * 100));
-  const changed = isModified ?? Math.abs(value - defaultValue) > Math.max(step * 0.25, 1e-4);
+  const changed = isModified ?? Math.abs(displayValue - defaultValue) > Math.max(step * 0.25, 1e-4);
+
+  const flushDragCommit = (finalVal: number) => {
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    pendingValRef.current = null;
+    setDragValue(null);
+    onChangeRef.current(finalVal, true);
+  };
 
   const triggerReset = () => {
     if (disabled) return;
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    pendingValRef.current = null;
+    setDragValue(null);
     lastResetAtRef.current = Date.now();
     suppressNextChangeRef.current = false;
     if (onReset) {
@@ -71,10 +103,10 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
 
   const formatted =
     step < 0.2
-      ? value.toFixed(2)
+      ? displayValue.toFixed(2)
       : step < 1
-        ? value.toFixed(1)
-        : Math.round(value).toString();
+        ? displayValue.toFixed(1)
+        : Math.round(displayValue).toString();
 
   const commitText = () => {
     setEditing(false);
@@ -193,7 +225,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
         >
           {!trackBg && (
             <div
-              className="absolute top-0 bottom-0 bg-[#E6E6EC]"
+              className="absolute top-0 bottom-0 bg-pm-text-1/80"
               style={{
                 left: `${Math.min(pct, defPct)}%`,
                 width: `${Math.abs(pct - defPct)}%`,
@@ -206,7 +238,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
           min={min}
           max={max}
           step={step}
-          value={value}
+          value={displayValue}
           disabled={disabled}
           onMouseDown={(e) => {
             if (e.detail >= 2) {
@@ -215,7 +247,19 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
           }}
           onChange={(e) => {
             if (!suppressNextChangeRef.current) {
-              onChange(Number.parseFloat(e.target.value), false);
+              const nextVal = Number.parseFloat(e.target.value);
+              setDragValue(nextVal);
+              pendingValRef.current = nextVal;
+              if (rafIdRef.current === null) {
+                rafIdRef.current = requestAnimationFrame(() => {
+                  rafIdRef.current = null;
+                  if (pendingValRef.current !== null) {
+                    const v = pendingValRef.current;
+                    pendingValRef.current = null;
+                    onChangeRef.current(v, false);
+                  }
+                });
+              }
             }
           }}
           onMouseUp={(e) => {
@@ -223,9 +267,16 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
               triggerReset();
               return;
             }
-            onChange(Number.parseFloat((e.target as HTMLInputElement).value), true);
+            flushDragCommit(Number.parseFloat((e.target as HTMLInputElement).value));
           }}
-          onKeyUp={(e) => onChange(Number.parseFloat((e.target as HTMLInputElement).value), true)}
+          onKeyUp={(e) => flushDragCommit(Number.parseFloat((e.target as HTMLInputElement).value))}
+          onBlur={() => {
+            if (pendingValRef.current !== null) {
+              flushDragCommit(pendingValRef.current);
+            } else if (dragValue !== null) {
+              setDragValue(null);
+            }
+          }}
           onDoubleClick={handleDoubleClickReset}
           className="pm-range absolute inset-0 w-full h-full"
         />
@@ -282,13 +333,15 @@ export const TuringSwitch: React.FC<TuringSwitchProps> = ({
       role="switch"
       aria-checked={checked}
       onClick={() => onChange(!checked)}
-      className={`relative w-7 h-3.5 rounded-full transition-colors shrink-0 ${
-        checked ? 'bg-pm-accent' : 'bg-pm-hover'
+      className={`relative w-7 h-3.5 rounded-full transition-colors shrink-0 border ${
+        checked
+          ? 'bg-pm-accent border-pm-accent'
+          : 'bg-pm-hover border-pm-border-strong'
       }`}
     >
       <span
-        className={`absolute top-0.5 w-2.5 h-2.5 rounded-full bg-white transition-transform ${
-          checked ? 'left-[16px]' : 'left-0.5'
+        className={`absolute top-[1px] w-2.5 h-2.5 rounded-full bg-white shadow-sm transition-all ${
+          checked ? 'left-[15px]' : 'left-[1px]'
         }`}
       />
     </button>
@@ -307,6 +360,10 @@ interface LinkedPairSliderProps {
   onChange: (value: number, commit: boolean) => void;
 }
 
+/**
+ * Symmetric facial-feature slider. Renders a single unified `ResetSlider` bound directly to the
+ * native symmetric warp parameter (avoiding unbacked left/right unlink offsets).
+ */
 export const LinkedPairSlider: React.FC<LinkedPairSliderProps> = ({
   label,
   value,
@@ -317,87 +374,16 @@ export const LinkedPairSlider: React.FC<LinkedPairSliderProps> = ({
   badge,
   isAi,
   onChange,
-}) => {
-  const [linked, setLinked] = useState(true);
-  const [rightOffset, setRightOffset] = useState(0);
-  const rightVal = linked ? value : Math.min(max, Math.max(min, value + rightOffset));
-
-  const span = Math.max(max - min, 1e-6);
-  const renderMini = (sideLabel: string, curVal: number, onSideChange: (v: number, commit: boolean) => void) => {
-    const pct = Math.min(100, Math.max(0, ((curVal - min) / span) * 100));
-    const defPct = Math.min(100, Math.max(0, ((defaultValue - min) / span) * 100));
-    return (
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center justify-between text-[10px] text-pm-text-3 mb-0.5">
-          <span>{sideLabel}</span>
-          <span className="font-mono tabular-nums text-pm-text-2">{Math.round(curVal)}</span>
-        </div>
-        <div className="relative h-3.5 flex items-center" onDoubleClick={() => onSideChange(defaultValue, true)}>
-          <div className="w-full h-[2px] rounded-full relative overflow-hidden bg-pm-hover">
-            <div
-              className="absolute top-0 bottom-0 bg-[#E6E6EC]"
-              style={{
-                left: `${Math.min(pct, defPct)}%`,
-                width: `${Math.abs(pct - defPct)}%`,
-              }}
-            />
-          </div>
-          <input
-            type="range"
-            min={min}
-            max={max}
-            step={step}
-            value={curVal}
-            onChange={(e) => onSideChange(Number.parseFloat(e.target.value), false)}
-            onMouseUp={(e) => onSideChange(Number.parseFloat((e.target as HTMLInputElement).value), true)}
-            className="pm-range absolute inset-0 w-full h-full"
-          />
-        </div>
-      </div>
-    );
-  };
-
-  return (
-    <div className="py-1 select-none">
-      <div className="flex items-center gap-1 text-[11px] text-pm-text-2 mb-0.5">
-        <span className="truncate">{label}</span>
-        {badge && (
-          <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-pm-border-strong text-pm-text-2 bg-pm-surface-1 shrink-0">
-            {badge}
-          </span>
-        )}
-        {!badge && isAi && (
-          <span className="px-1 py-[1px] text-[9px] leading-none rounded-[3px] border border-[#4E3C22] text-pm-gold bg-pm-surface-2 shrink-0">
-            AI
-          </span>
-        )}
-      </div>
-      <div className="flex items-end gap-1.5">
-        {renderMini('左', value, onChange)}
-        <button
-          type="button"
-          onClick={() => {
-            if (!linked) setRightOffset(0);
-            setLinked((v) => !v);
-          }}
-          title={linked ? '取消左右联动' : '开启左右联动'}
-          className={`mb-0.5 p-1 rounded border text-[10px] transition shrink-0 ${
-            linked
-              ? 'border-pm-border-strong bg-pm-surface-3 text-pm-text-1'
-              : 'border-pm-border bg-pm-surface-1 text-pm-text-muted'
-          }`}
-        >
-          <Link2 className="w-3 h-3" />
-        </button>
-        {renderMini('右', rightVal, (v, commit) => {
-          if (linked) {
-            onChange(v, commit);
-          } else {
-            setRightOffset(v - value);
-            if (commit) onChange(value, true);
-          }
-        })}
-      </div>
-    </div>
-  );
-};
+}) => (
+  <ResetSlider
+    label={label}
+    value={value}
+    min={min}
+    max={max}
+    step={step}
+    defaultValue={defaultValue}
+    badge={badge}
+    isAi={isAi}
+    onChange={onChange}
+  />
+);

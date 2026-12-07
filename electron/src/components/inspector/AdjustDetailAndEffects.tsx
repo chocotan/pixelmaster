@@ -367,7 +367,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       <div className="space-y-1">
         <div className="text-[11px] font-medium text-[#E06C6A] pt-1">红原色</div>
         <ResetSlider
-          label="色温"
+          label="色相"
           value={params.calibRh}
           min={-100}
           max={100}
@@ -388,7 +388,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
         />
         <div className="text-[11px] font-medium text-[#7BC48B] pt-1.5">绿原色</div>
         <ResetSlider
-          label="色温"
+          label="色相"
           value={params.calibGh}
           min={-100}
           max={100}
@@ -409,7 +409,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
         />
         <div className="text-[11px] font-medium text-[#74A2DE] pt-1.5">蓝原色</div>
         <ResetSlider
-          label="色温"
+          label="色相"
           value={params.calibBh}
           min={-100}
           max={100}

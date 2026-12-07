@@ -6,7 +6,11 @@ type RenderRequest = {
   onDrop?: () => void;
 };
 
-export function createRenderScheduler(getEpoch: () => number, onIdle: () => void) {
+export function createRenderScheduler(
+  getEpoch: () => number,
+  onIdle: () => void,
+  onCancelInFlight?: () => void,
+) {
   let inFlight = false;
   let pending: RenderRequest | null = null;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -25,6 +29,10 @@ export function createRenderScheduler(getEpoch: () => number, onIdle: () => void
         try {
           await request.run();
         } catch (error) {
+          const msg = String(error).toLowerCase();
+          if (msg.includes('cancelled') || msg.includes('canceled')) {
+            continue;
+          }
           if (request.epoch === getEpoch()) request.onError?.(error);
         }
       }
@@ -54,23 +62,31 @@ export function createRenderScheduler(getEpoch: () => number, onIdle: () => void
         pending.onDrop?.();
       }
       pending = request;
+      // NEVER cancel an in-flight preview render on the same photo: Halide cannot
+      // abort mid-kernel, so late cancellation only discards a completed frame and
+      // starves the viewport into a 0 FPS freeze during continuous slider dragging.
+      // Instead, let the in-flight frame paint and immediately drain `pending` next.
+      // `onCancelInFlight` is reserved for photo switches (`clear()`).
       void drain();
     },
     cancelSettled,
-    settle(epoch: number, render: () => void) {
+    settle(epoch: number, render: () => void, delayMs = 140) {
       if (epoch !== getEpoch()) return;
       cancelSettled();
       settleTimer = setTimeout(() => {
         if (epoch !== getEpoch()) return;
         settleTimer = null;
         render();
-      }, 140);
+      }, delayMs);
     },
     clear() {
       const prev = pending;
       pending = null;
       prev?.onDrop?.();
       cancelSettled();
+      if (inFlight) {
+        onCancelInFlight?.();
+      }
     },
   };
 }

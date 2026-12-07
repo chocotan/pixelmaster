@@ -6,16 +6,23 @@ mod ai_remove;
 mod config;
 pub mod liquify;
 mod masks;
+pub mod overlays;
 mod pipeline;
 pub mod repair;
 mod retouch;
+pub mod runtime;
 mod session_state;
 mod tools;
 mod types;
 use anyhow::{anyhow, bail, Context, Result};
 pub use config::{Backend, SdkConfig};
 use pipeline::*;
-use session_state::{LoadedDocument, ManualToolsState, RendererSyncState};
+use runtime::{
+    CancelGuardInterceptor, DomainEvent, EventBus, InterceptorChain, RenderContext,
+    RenderInterceptor, RenderKind, RenderMetricsSnapshot, RenderOutcome,
+    SlowFrameMetricsInterceptor, VramBudgetStrategy,
+};
+use session_state::{DecodedLruCache, LoadedDocument, ManualToolsState, RendererSyncState};
 use pm_ai::{
     analysis_cache::{self, AnalysisCacheKey},
     analyzer::{NativePhotoAnalyzer, PhotoAnalysis},
@@ -69,39 +76,84 @@ pub struct Progress {
 }
 pub type ProgressHandler = Arc<dyn Fn(Progress) + Send + Sync>;
 
+pub type PhotoAnalysisHandle = Arc<pm_ai::analyzer::PhotoAnalysis>;
+
+/// Pure stateless warp-grid evaluation using an immutable `PhotoAnalysisHandle`.
+/// Safe to execute concurrently while `Session` is busy running a settled render.
+pub fn compute_warp_grid_for_analysis(
+    analysis: &pm_ai::analyzer::PhotoAnalysis,
+    base_params: &AdjustParams,
+    live_params: &AdjustParams,
+    grid_w: u32,
+    grid_h: u32,
+) -> Result<(u32, u32, Vec<f32>)> {
+    let gw = grid_w.clamp(16, 256);
+    let gh = grid_h.clamp(16, 256);
+    let data = masks::compute_relative_warp_grid(analysis, base_params, live_params, gw, gh)?;
+    Ok((gw, gh, data))
+}
+
 pub struct Session {
     config: SdkConfig,
     engine: Option<ProductHalideEngine>,
     worker_path: String,
     doc: LoadedDocument,
+    decoded_cache: DecodedLruCache,
     sync: RendererSyncState,
     tools: ManualToolsState,
     cancel: CancellationToken,
     progress: Option<ProgressHandler>,
     retouch: retouch::RetouchRuntime,
     retouch_revision: AtomicU64,
+    interceptors: InterceptorChain,
+    metrics_interceptor: Arc<SlowFrameMetricsInterceptor>,
+    events: EventBus,
 }
 impl Session {
     /// Construction is lazy. Worker probing/decoding happens on the first use.
     pub fn new(config: SdkConfig) -> Result<Self> {
+        let cancel = CancellationToken::default();
+        let metrics_interceptor = Arc::new(SlowFrameMetricsInterceptor::default());
+        let mut interceptors = InterceptorChain::new();
+        interceptors.push(Arc::new(CancelGuardInterceptor::new(cancel.clone())));
+        interceptors.push(metrics_interceptor.clone());
         Ok(Self {
             config: config.normalize()?,
             engine: None,
             worker_path: String::new(),
             doc: LoadedDocument::default(),
+            decoded_cache: DecodedLruCache::default(),
             sync: RendererSyncState::default(),
             tools: ManualToolsState::default(),
-            cancel: CancellationToken::default(),
+            cancel,
             progress: None,
             retouch: retouch::RetouchRuntime::default(),
             retouch_revision: AtomicU64::new(0),
+            interceptors,
+            metrics_interceptor,
+            events: EventBus::new(),
         })
+    }
+    pub fn add_interceptor(&mut self, interceptor: Arc<dyn RenderInterceptor>) {
+        self.interceptors.push(interceptor);
+    }
+    pub fn subscribe_events(&mut self, listener: runtime::events::EventListener) {
+        self.events.subscribe(listener);
+    }
+    pub fn set_vram_strategy(&mut self, strategy: Arc<dyn VramBudgetStrategy>) {
+        self.retouch.set_vram_strategy(strategy);
+    }
+    pub fn render_metrics(&self) -> RenderMetricsSnapshot {
+        self.metrics_interceptor.snapshot()
     }
     pub fn config(&self) -> &SdkConfig {
         &self.config
     }
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancel.clone()
+    }
+    pub fn analysis_snapshot(&self) -> Option<PhotoAnalysisHandle> {
+        self.doc.analysis.clone()
     }
     pub fn set_progress_handler(&mut self, handler: Option<ProgressHandler>) {
         self.progress = handler;
@@ -177,10 +229,18 @@ impl Session {
         let path = fs::canonicalize(path.as_ref())
             .with_context(|| format!("open {}", path.as_ref().display()))?;
         let before = source_stamp(&path)?;
-        let (decoded, raw_meta) = decode_file_with_meta(&path)?;
-        if source_stamp(&path)? != before {
-            bail!("source changed during decode; reopen the photo");
-        }
+        let (decoded, raw_meta) = if let Some(cached) = self.decoded_cache.get(&path, before) {
+            cached
+        } else {
+            let (fresh_decoded, fresh_meta) = decode_file_with_meta(&path)?;
+            if source_stamp(&path)? != before {
+                bail!("source changed during decode; reopen the photo");
+            }
+            let arc = Arc::new(fresh_decoded);
+            self.decoded_cache
+                .insert(path.clone(), before, arc.clone(), fresh_meta.clone());
+            (arc, fresh_meta)
+        };
         self.cancel.check()?;
         let camera_make = raw_meta
             .as_ref()
@@ -218,12 +278,17 @@ impl Session {
         }
         engine.load_source(&decoded)?;
         let (src_w, src_h) = (decoded.width, decoded.height);
+        let prev_doc = self
+            .doc
+            .path
+            .take()
+            .zip(self.doc.source_stamp.take());
+        self.retouch.switch_photo(prev_doc, &path, before);
         self.doc.path = Some(path);
-        self.doc.decoded = Some(Arc::new(decoded));
+        self.doc.decoded = Some(decoded);
         self.doc.source_stamp = Some(before);
         self.doc.raw_color_meta = raw_meta;
         self.doc.analysis = None;
-        self.retouch.clear();
         self.tools.reset_for_source(src_w, src_h);
         self.sync.reset_for_photo();
         if let (Some(cache), Some(models), Some(path)) = (
@@ -245,6 +310,14 @@ impl Session {
             }
         }
         self.notify("open", "ready", 1.0);
+        if let Some(p) = self.doc.path.clone() {
+            self.events.emit(DomainEvent::PhotoOpened {
+                path: p,
+                width: info.width,
+                height: info.height,
+                is_raw: info.is_raw,
+            });
+        }
         Ok(info)
     }
     pub fn analyze(&mut self, force: bool) -> Result<AnalysisSummary> {
@@ -382,6 +455,47 @@ impl Session {
         options: PreviewOptions,
         interactive: bool,
     ) -> Result<RenderedFrame> {
+        let render_started = Instant::now();
+        let retouch_active = !options.neutral_compare
+            && retouch::enabled_with_dir(&recipe.params, self.config.retouch_models_dir.as_deref());
+        let ctx = RenderContext {
+            kind: RenderKind::Preview,
+            requested_width: options.max_width,
+            requested_height: options.max_height,
+            interactive,
+            neutral: options.neutral_compare,
+            retouch_active,
+        };
+        self.interceptors.run_before(&ctx)?;
+        let res = self.render_preview_with_mode_inner(recipe, options, interactive);
+        match &res {
+            Ok(frame) => {
+                let total_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+                let outcome = RenderOutcome {
+                    width: frame.width,
+                    height: frame.height,
+                    gpu_ms: frame.gpu_ms,
+                    total_ms,
+                };
+                self.interceptors.run_after(&ctx, &outcome);
+                self.events.emit(DomainEvent::RenderCompleted {
+                    kind: RenderKind::Preview,
+                    width: frame.width,
+                    height: frame.height,
+                    gpu_ms: frame.gpu_ms,
+                    total_ms,
+                });
+            }
+            Err(err) => self.interceptors.run_error(&ctx, err),
+        }
+        res
+    }
+    fn render_preview_with_mode_inner(
+        &mut self,
+        recipe: &Recipe,
+        options: PreviewOptions,
+        interactive: bool,
+    ) -> Result<RenderedFrame> {
         self.notify("render", "prepare", 0.0);
         let params = self.prepare_recipe(recipe, options.neutral_compare)?;
         let (out_w, out_h) = self
@@ -391,7 +505,7 @@ impl Session {
             .output_size(&params)?;
         let (max_width, max_height) = (options.max_width, options.max_height);
         let full = retouch::full_preview(out_w, out_h, options);
-        let cache_key = if !options.neutral_compare {
+        let cache_key = if !options.neutral_compare && !interactive {
             let recipe_key = serde_json::to_string(recipe).unwrap_or_default();
             Some(format!(
                 "{}:{}:{}:{}:{}:{}:{}:{:?}",
@@ -447,6 +561,21 @@ impl Session {
             }
             rendered
         };
+        if !options.neutral_compare {
+            overlays::apply_frame_overlays(
+                &mut frame.rgba,
+                frame.width,
+                frame.height,
+                0,
+                0,
+                out_w,
+                out_h,
+                out_w,
+                out_h,
+                self.doc.analysis.as_deref(),
+                &params,
+            );
+        }
         if !options.neutral_compare && self.tools.is_active() {
             let t_manual = Instant::now();
             self.tools
@@ -480,6 +609,53 @@ impl Session {
         self.render_region_with_mode(recipe, origin_x, origin_y, width, height, neutral, false)
     }
     pub fn render_region_with_mode(
+        &mut self,
+        recipe: &Recipe,
+        origin_x: u32,
+        origin_y: u32,
+        width: u32,
+        height: u32,
+        neutral: bool,
+        interactive: bool,
+    ) -> Result<RegionFrame> {
+        let render_started = Instant::now();
+        let retouch_active = !neutral
+            && retouch::enabled_with_dir(&recipe.params, self.config.retouch_models_dir.as_deref());
+        let ctx = RenderContext {
+            kind: RenderKind::Region,
+            requested_width: width,
+            requested_height: height,
+            interactive,
+            neutral,
+            retouch_active,
+        };
+        self.interceptors.run_before(&ctx)?;
+        let res = self.render_region_with_mode_inner(
+            recipe, origin_x, origin_y, width, height, neutral, interactive,
+        );
+        match &res {
+            Ok(frame) => {
+                let total_ms = render_started.elapsed().as_secs_f64() * 1000.0;
+                let outcome = RenderOutcome {
+                    width: frame.width,
+                    height: frame.height,
+                    gpu_ms: frame.gpu_ms,
+                    total_ms,
+                };
+                self.interceptors.run_after(&ctx, &outcome);
+                self.events.emit(DomainEvent::RenderCompleted {
+                    kind: RenderKind::Region,
+                    width: frame.width,
+                    height: frame.height,
+                    gpu_ms: frame.gpu_ms,
+                    total_ms,
+                });
+            }
+            Err(err) => self.interceptors.run_error(&ctx, err),
+        }
+        res
+    }
+    fn render_region_with_mode_inner(
         &mut self,
         recipe: &Recipe,
         origin_x: u32,
@@ -538,11 +714,28 @@ impl Session {
                 interactive,
             )?
         } else {
-            run_with_renderer_retry(self, &params, |engine| {
-                engine.render_region_rgba(fetch_ox, fetch_oy, fetch_w, fetch_h, &params)
+            let hp = masks::strip_halide_vertical_stretch_if_pose(
+                self.doc.analysis.as_deref(),
+                &params,
+            );
+            run_with_renderer_retry(self, &hp, |engine| {
+                engine.render_region_rgba(fetch_ox, fetch_oy, fetch_w, fetch_h, &hp)
             })?
         };
         if !neutral {
+            overlays::apply_frame_overlays(
+                &mut frame.rgba,
+                frame.width,
+                frame.height,
+                fetch_ox,
+                fetch_oy,
+                fetch_w,
+                fetch_h,
+                full_width,
+                full_height,
+                self.doc.analysis.as_deref(),
+                &params,
+            );
             self.tools.apply_region(
                 &mut frame.rgba,
                 frame.width,
@@ -618,17 +811,38 @@ impl Session {
             }
         }
         let started = Instant::now();
-        self.notify("export", "prepare", 0.0);
+        self.notify("export", "prepare", 0.05);
         self.set_dcp_profile(
             recipe.dcp_profile_path.as_deref(),
             recipe.params.profile_amount,
         )?;
         let params = self.prepare_recipe(recipe, false)?;
+        self.cancel.check()?;
+        self.notify("export", "render", 0.3);
         let mut frame = if retouch::enabled_with_dir(&params, self.config.retouch_models_dir.as_deref()) {
             self.render_retouch_models(recipe, &params, retouch::View::Full)?
         } else {
-            run_with_renderer_retry(self, &params, |engine| engine.export_rgba(&params))?
+            let hp = masks::strip_halide_vertical_stretch_if_pose(
+                self.doc.analysis.as_deref(),
+                &params,
+            );
+            run_with_renderer_retry(self, &hp, |engine| engine.export_rgba(&hp))?
         };
+        self.cancel.check()?;
+        self.notify("export", "finish", 0.8);
+        overlays::apply_frame_overlays(
+            &mut frame.rgba,
+            frame.width,
+            frame.height,
+            0,
+            0,
+            frame.width,
+            frame.height,
+            frame.width,
+            frame.height,
+            self.doc.analysis.as_deref(),
+            &params,
+        );
         self.tools
             .apply_full(&mut frame.rgba, frame.width, frame.height, true);
         self.cancel.check()?;
@@ -668,6 +882,7 @@ impl Session {
     pub fn close(&mut self) {
         self.engine = None;
         self.doc.clear();
+        self.decoded_cache.clear();
         self.sync.reset_all();
         self.tools.reset_all();
         self.retouch = retouch::RetouchRuntime::default();

@@ -1,30 +1,77 @@
 use super::*;
+use crate::retouch::dsp::bilinear;
 
 impl Context {
+    pub(crate) fn is_makeup_protect_enabled(&self) -> bool {
+        self.makeup_protect && !self.makeup_proxy.is_empty()
+    }
+
     pub(in crate::retouch) fn rects_for_strengths(&self, strengths: &[f32; COUNT]) -> Vec<[u32; 4]> {
-        (3..COUNT)
-            .filter(|&i| strengths[i] != 0.0)
+        (0..COUNT)
+            .filter(|&i| strengths[i] != 0.0 && !is_tiled_stage(i))
             .flat_map(|i| self.rois(i).iter().map(|roi| roi.rect))
             .collect()
     }
+
     pub(super) fn rois(&self, stage: usize) -> &[Roi] {
-        match stage {
-            3 | 4 | 11 | 12 | 13 | 14 | 15 | 17 | 18 | 19 | 20 | 24 | 25 | 38 => &self.heads,
-            10 => &self.quzhi_heads,
-            16 => &self.lip_heads,
-            26 | 27 => &self.teeth_heads,
-            21 => &self.full_heads,
-            22 => &self.sxb_heads,
-            5 | 6 => &self.bodies,
-            8 | 9 => &self.body_blemish_rois,
-            23 => &self.upper_bodies,
-            39 | 40 => &self.hands,
-            7 => &self.eyes,
-            28 => &self.hair_halos,
-            29 | 30 | 31 | 34 | 35 => &self.hairs,
-            32 => &self.hair_parts,
-            33 => &self.hair_strands,
-            36 | 37 => &self.clothes,
+        use StageId as S;
+        match StageId::from_index(stage) {
+            Some(
+                S::BlemishMultiHead
+                | S::Flw
+                | S::FaceSkinUnify
+                | S::Ttw
+                | S::Yzw
+                | S::Hyq
+                | S::Qyd
+                | S::Qwc
+                | S::Mow
+                | S::Czw
+                | S::Qhq
+                | S::Qhz
+                | S::Wg
+                | S::Lk
+                | S::Qyg
+                | S::Bbw
+                | S::Ljw
+                | S::Zzw
+                | S::MakeupRemoval
+                | S::Plump,
+            ) => &self.heads,
+            Some(S::Yjfg) => &self.eye_face_heads,
+            Some(S::Sypt) => &self.sypt_heads,
+            Some(S::Quzhi) => &self.quzhi_heads,
+            Some(S::Cw) => &self.lip_heads,
+            Some(S::ToothRepair | S::Ycxc | S::Ycby) => &self.teeth_heads,
+            Some(S::Jw) => &self.neck_heads,
+            Some(S::ClavicleEnhance) => &self.clavicles,
+            Some(S::Sxb | S::JawlineEnhance) => &self.sxb_heads,
+            Some(
+                S::BodyHlSmooth
+                | S::BodyNeutralGray
+                | S::BodySkinUnify
+                | S::BodyBlemish
+                | S::BodyBlemishDeep
+                | S::FootVeins
+                | S::StretchMarks
+                | S::TattooRemove,
+            ) => {
+                &self.body_blemish_rois
+            }
+            Some(S::Furu) => &self.upper_bodies,
+            Some(S::HandVeins | S::HandNeutral) => &self.hands,
+            Some(S::EyeHxs | S::EyeWhiten | S::EyelidGen) => &self.eyes,
+            Some(S::Qsf) => &self.hair_halos,
+            Some(
+                S::HairSmooth
+                | S::HairGloss
+                | S::HairGray
+                | S::HairColPos
+                | S::HairColNeg,
+            ) => &self.hairs,
+            Some(S::HairPart) => &self.hair_parts,
+            Some(S::HairStrand) => &self.hair_strands,
+            Some(S::ClothesDetail | S::ClothesCoarse) => &self.clothes,
             _ => &[],
         }
     }
@@ -183,15 +230,15 @@ impl Context {
         }
         rects
     }
-    pub(super) fn armpit_rois_for_slot(&self, slot: usize, face_id: i32) -> Vec<[u32; 4]> {
+    pub(crate) fn pose_for_slot(&self, slot: usize, face_id: i32) -> Option<&pm_ai::pose::PoseInstance> {
         let faces = &self.analysis.context.faces;
         let poses = &self.analysis.context.poses;
         if poses.is_empty() {
-            return Vec::new();
+            return None;
         }
         let face_idx = usize::try_from(face_id).ok();
         let face_opt = face_idx.and_then(|id| faces.get(id));
-        let pose = face_idx
+        face_idx
             .and_then(|fid| poses.iter().find(|p| p.face_index == Some(fid)))
             .or_else(|| {
                 face_opt
@@ -199,10 +246,15 @@ impl Context {
                     .and_then(|pid| poses.iter().find(|p| p.person_id == pid))
             })
             .or_else(|| poses.iter().find(|p| p.person_id as usize == slot))
-            .or_else(|| (poses.len() == 1 && slot == 0).then(|| &poses[0]));
-        let Some(pose) = pose else {
+            .or_else(|| (poses.len() == 1 && slot == 0).then(|| &poses[0]))
+    }
+    pub(super) fn armpit_rois_for_slot(&self, slot: usize, face_id: i32) -> Vec<[u32; 4]> {
+        let Some(pose) = self.pose_for_slot(slot, face_id) else {
             return Vec::new();
         };
+        let face_opt = usize::try_from(face_id)
+            .ok()
+            .and_then(|id| self.analysis.context.faces.get(id));
         let kps = &pose.keypoints;
         // COCO-17: 5=left_shoulder, 6=right_shoulder, 7=left_elbow, 8=right_elbow, 11=left_hip, 12=right_hip
         let l_sh = kps[5];
@@ -211,52 +263,91 @@ impl Context {
         let r_el = kps[8];
         let l_hip = kps[11];
         let r_hip = kps[12];
-        let l_ok = l_sh[2] >= 0.25 && l_sh[0].is_finite() && l_sh[1].is_finite();
-        let r_ok = r_sh[2] >= 0.25 && r_sh[0].is_finite() && r_sh[1].is_finite();
+        let kp_ok = |kp: [f32; 3], thr: f32| kp[2] >= thr && kp[0].is_finite() && kp[1].is_finite();
+        let l_ok = kp_ok(l_sh, 0.25);
+        let r_ok = kp_ok(r_sh, 0.25);
+        let lh_ok = kp_ok(l_hip, 0.20);
+        let rh_ok = kp_ok(r_hip, 0.20);
+        let le_ok = kp_ok(l_el, 0.25);
+        let re_ok = kp_ok(r_el, 0.25);
         let mut rects = Vec::new();
+        if !l_ok && !r_ok {
+            return rects;
+        }
 
-        if l_ok && r_ok {
-            let sh_dx = (r_sh[0] - l_sh[0]) as f64;
-            let sh_dy = (r_sh[1] - l_sh[1]) as f64;
-            let sh_w = sh_dx.hypot(sh_dy);
-            if sh_w < 16.0 {
-                return rects;
-            }
+        let (sh_mx, sh_my) = match (l_ok, r_ok) {
+            (true, true) => ((l_sh[0] + r_sh[0]) as f64 * 0.5, (l_sh[1] + r_sh[1]) as f64 * 0.5),
+            (true, false) => (l_sh[0] as f64, l_sh[1] as f64),
+            (false, true) => (r_sh[0] as f64, r_sh[1] as f64),
+            (false, false) => unreachable!(),
+        };
+        let hip_mid = match (lh_ok, rh_ok) {
+            (true, true) => Some(((l_hip[0] + r_hip[0]) as f64 * 0.5, (l_hip[1] + r_hip[1]) as f64 * 0.5)),
+            (true, false) => Some((l_hip[0] as f64, l_hip[1] as f64)),
+            (false, true) => Some((r_hip[0] as f64, r_hip[1] as f64)),
+            (false, false) => None,
+        };
+        let sh_dx = if l_ok && r_ok { (r_sh[0] - l_sh[0]) as f64 } else { 0.0 };
+        let sh_dy = if l_ok && r_ok { (r_sh[1] - l_sh[1]) as f64 } else { 0.0 };
+        let sh_w = sh_dx.hypot(sh_dy);
+
+        // Pose-angle-invariant anatomical torso scale (`ref_scale`) so side-profile poses where
+        // 2D `sh_w` collapses near zero still place the armpit ROI cleanly below the shoulder joint
+        // instead of shrinking onto the shoulder strap.
+        let torso_h = hip_mid.map_or(0.0, |(hx, hy)| (hx - sh_mx).hypot(hy - sh_my));
+        let torso_scale = torso_h * 0.66;
+        let l_arm = if l_ok && le_ok {
+            ((l_el[0] - l_sh[0]) as f64).hypot((l_el[1] - l_sh[1]) as f64)
+        } else {
+            0.0
+        };
+        let r_arm = if r_ok && re_ok {
+            ((r_el[0] - r_sh[0]) as f64).hypot((r_el[1] - r_sh[1]) as f64)
+        } else {
+            0.0
+        };
+        let arm_raw = l_arm.max(r_arm) * 1.15;
+        let arm_scale = if torso_scale > 16.0 {
+            arm_raw.min(torso_scale * 1.45)
+        } else {
+            arm_raw
+        };
+        let face_scale = face_opt.map_or(0.0, |f| (f.bbox[2] - f.bbox[0]).abs() as f64 * 2.1);
+        let mut ref_scale = sh_w.max(torso_scale).max(arm_scale);
+        if ref_scale < 16.0 {
+            ref_scale = face_scale;
+        }
+        if ref_scale < 16.0 {
+            return rects;
+        }
+
+        let (down_x, down_y) = if let Some((hx, hy)) = hip_mid {
+            let vx = hx - sh_mx;
+            let vy = hy - sh_my;
+            let len = vx.hypot(vy);
+            if len > 10.0 { (vx / len, vy / len) } else { (0.0, 1.0) }
+        } else if sh_w > 12.0 {
+            let (px, py) = (-sh_dy / sh_w, sh_dx / sh_w);
+            if py >= 0.0 { (px, py) } else { (-px, -py) }
+        } else {
+            (0.0, 1.0)
+        };
+
+        // Front / 3/4 pose: emit tight left & right armpit ROIs centered on the armpit crease
+        // (`0.34 * ref_scale` below each shoulder, `0.08 * sh_w` inward, `radius = 0.28 * ref_scale`)
+        // matching the 256x256 BreastRemoval teacher framing while staying clear of neck/collarbone.
+        if l_ok && r_ok && sh_w >= ref_scale * 0.42 {
             let in_x = sh_dx / sh_w;
             let in_y = sh_dy / sh_w;
-            // Compute downward torso unit vector from shoulder midpoint to hip midpoint (or orthogonal fallback).
-            let sh_mx = (l_sh[0] + r_sh[0]) as f64 * 0.5;
-            let sh_my = (l_sh[1] + r_sh[1]) as f64 * 0.5;
-            let (down_x, down_y) = {
-                let lh_ok = l_hip[2] >= 0.20 && l_hip[0].is_finite() && l_hip[1].is_finite();
-                let rh_ok = r_hip[2] >= 0.20 && r_hip[0].is_finite() && r_hip[1].is_finite();
-                let hip_mid = match (lh_ok, rh_ok) {
-                    (true, true) => Some(((l_hip[0] + r_hip[0]) as f64 * 0.5, (l_hip[1] + r_hip[1]) as f64 * 0.5)),
-                    (true, false) => Some((l_hip[0] as f64, l_hip[1] as f64)),
-                    (false, true) => Some((r_hip[0] as f64, r_hip[1] as f64)),
-                    (false, false) => None,
-                };
-                if let Some((hx, hy)) = hip_mid {
-                    let vx = hx - sh_mx;
-                    let vy = hy - sh_my;
-                    let len = vx.hypot(vy);
-                    if len > 10.0 { (vx / len, vy / len) } else { (0.0, 1.0) }
-                } else {
-                    // Perpendicular to shoulder line pointing toward +y
-                    let (px, py) = (-in_y, in_x);
-                    if py >= 0.0 { (px, py) } else { (-px, -py) }
-                }
-            };
-            let radius = sh_w * 0.36;
-            // Left & right armpit / accessory-breast centers: slightly below & inward from each shoulder joint.
+            let radius = ref_scale * 0.28;
             let centers = [
                 (
-                    l_sh[0] as f64 + down_x * sh_w * 0.28 + in_x * sh_w * 0.10,
-                    l_sh[1] as f64 + down_y * sh_w * 0.28 + in_y * sh_w * 0.10,
+                    l_sh[0] as f64 + down_x * ref_scale * 0.34 + in_x * sh_w * 0.08,
+                    l_sh[1] as f64 + down_y * ref_scale * 0.34 + in_y * sh_w * 0.08,
                 ),
                 (
-                    r_sh[0] as f64 + down_x * sh_w * 0.28 - in_x * sh_w * 0.10,
-                    r_sh[1] as f64 + down_y * sh_w * 0.28 - in_y * sh_w * 0.10,
+                    r_sh[0] as f64 + down_x * ref_scale * 0.34 - in_x * sh_w * 0.08,
+                    r_sh[1] as f64 + down_y * ref_scale * 0.34 - in_y * sh_w * 0.08,
                 ),
             ];
             for (cx, cy) in centers {
@@ -264,25 +355,14 @@ impl Context {
                     rects.push(rect);
                 }
             }
-        } else if l_ok || r_ok {
-            // Side-profile fallback when only one shoulder is visible.
-            let (sh, el, hip) = if l_ok { (l_sh, l_el, l_hip) } else { (r_sh, r_el, r_hip) };
-            let sh_w = if el[2] >= 0.20 {
-                ((el[0] - sh[0]) as f64).hypot((el[1] - sh[1]) as f64) * 1.15
-            } else if hip[2] >= 0.20 {
-                ((hip[0] - sh[0]) as f64).hypot((hip[1] - sh[1]) as f64) * 0.65
-            } else if let Some(f) = face_opt {
-                (f.bbox[2] - f.bbox[0]).abs() as f64 * 2.2
-            } else {
-                0.0
-            };
-            if sh_w >= 16.0 {
-                let radius = sh_w * 0.36;
-                let cx = sh[0] as f64;
-                let cy = sh[1] as f64 + sh_w * 0.26;
-                if let Some(rect) = self.project([cx - radius, cy - radius, cx + radius, cy + radius], 1.0) {
-                    rects.push(rect);
-                }
+        } else {
+            // Side-profile pose (collapsed `sh_w` or single visible shoulder): emit one centered
+            // armpit ROI using `ref_scale` so it lands on the actual armpit fold, not the shoulder strap.
+            let radius = ref_scale * 0.30;
+            let cx = sh_mx + down_x * ref_scale * 0.36;
+            let cy = sh_my + down_y * ref_scale * 0.36;
+            if let Some(rect) = self.project([cx - radius, cy - radius, cx + radius, cy + radius], 1.0) {
+                rects.push(rect);
             }
         }
         rects
@@ -355,13 +435,28 @@ impl Context {
         ];
         (rect[2] > rect[0] && rect[3] > rect[1]).then_some(rect)
     }
-    // x/y are output pixel indices in the full canvas, including region origin.
-    pub(super) fn mask(&self, x: f64, y: f64, slot: usize, semantic: usize) -> f32 {
-        let a = &self.analysis;
+    #[inline]
+    fn output_to_warped_source(&self, x: f64, y: f64) -> [f64; 2] {
         let xy = self.crop.output_to_source([
             (x + 0.5) / self.canvas.0 as f64,
             (y + 0.5) / self.canvas.1 as f64,
         ]);
+        let sy_s = crate::masks::eval_leg_stretch_y(
+            xy[1] as f32,
+            self.analysis.source_height.max(1) as f32,
+            self.leg_k,
+        );
+        if let Some(ref wf) = self.warp_field {
+            let (dx, dy) = wf.sample_at_source(xy[0] as f32, sy_s);
+            [xy[0] + dx as f64, sy_s as f64 + dy as f64]
+        } else {
+            [xy[0], sy_s as f64]
+        }
+    }
+    // x/y are output pixel indices in the full canvas, including region origin.
+    pub(crate) fn mask(&self, x: f64, y: f64, slot: usize, semantic: usize) -> f32 {
+        let a = &self.analysis;
+        let xy = self.output_to_warped_source(x, y);
         let mx = xy[0] * a.proxy_width as f64 / a.source_width as f64 - 0.5;
         let my = xy[1] * a.proxy_height as f64 / a.source_height as f64 - 0.5;
         let bank = a.local_tone_bank.as_deref().unwrap();
@@ -377,10 +472,7 @@ impl Context {
     }
     pub(super) fn protection(&self, x: f64, y: f64, slot: usize) -> f32 {
         let a = &self.analysis;
-        let xy = self.crop.output_to_source([
-            (x + 0.5) / self.canvas.0 as f64,
-            (y + 0.5) / self.canvas.1 as f64,
-        ]);
+        let xy = self.output_to_warped_source(x, y);
         let mx = xy[0] * a.proxy_width as f64 / a.source_width as f64 - 0.5;
         let my = xy[1] * a.proxy_height as f64 / a.source_height as f64 - 0.5;
         let bank = a.local_tone_bank.as_deref().unwrap();
@@ -394,15 +486,12 @@ impl Context {
             p as f32 / 255.0
         })
     }
-    pub(super) fn makeup_protection(&self, x: f64, y: f64) -> f32 {
+    pub(crate) fn makeup_protection(&self, x: f64, y: f64) -> f32 {
         if !self.makeup_protect || self.makeup_proxy.is_empty() {
             return 0.0;
         }
         let a = &self.analysis;
-        let xy = self.crop.output_to_source([
-            (x + 0.5) / self.canvas.0 as f64,
-            (y + 0.5) / self.canvas.1 as f64,
-        ]);
+        let xy = self.output_to_warped_source(x, y);
         let mx = xy[0] * a.proxy_width as f64 / a.source_width as f64 - 0.5;
         let my = xy[1] * a.proxy_height as f64 / a.source_height as f64 - 0.5;
         let pw = a.proxy_width as usize;
@@ -420,6 +509,50 @@ impl Context {
             }
             MaskMode::TeethDilated | MaskMode::HairDilated(_) | MaskMode::HairHalo => {
                 return m.clamp(0.0, 1.0);
+            }
+            MaskMode::UpperEyelidOnly => {
+                // Strictly gate eyelid-tape removal (`Sypt`) to the bilateral upper-eyelid arc
+                // above `regions.eye_l` / `regions.eye_r`, excluding sclera/iris/eyes/brows so
+                // mouth, beard, nose, and cheeks are guaranteed 0.0000 leakage.
+                let face_id = self
+                    .analysis
+                    .slot_faces
+                    .get(roi.slot)
+                    .copied()
+                    .unwrap_or(-1);
+                let Some(regions) = usize::try_from(face_id)
+                    .ok()
+                    .and_then(|id| self.analysis.context.faces.get(id))
+                    .and_then(|f| f.regions)
+                else {
+                    return 0.0;
+                };
+                let xy = self.output_to_warped_source(x, y);
+                let sx = xy[0] as f32;
+                let sy = xy[1] as f32;
+                let mut band = 0.0f32;
+                for [cx, cy, r] in [regions.eye_l, regions.eye_r] {
+                    if r <= 1.0 {
+                        continue;
+                    }
+                    let dx = (sx - cx).abs();
+                    let dy = sy - cy;
+                    // Smooth horizontal span |dx| <= 1.55*r, vertical span [-1.45*r, +0.18*r]
+                    let wx = 1.0 - crate::retouch::dsp::smoothstep(1.25 * r, 1.60 * r, dx);
+                    let wy_top = crate::retouch::dsp::smoothstep(-1.50 * r, -1.15 * r, dy);
+                    let wy_bot = 1.0 - crate::retouch::dsp::smoothstep(-0.08 * r, 0.20 * r, dy);
+                    band = band.max(wx * wy_top * wy_bot);
+                }
+                if band <= 1e-4 {
+                    return 0.0;
+                }
+                let eye_excl = self
+                    .mask(x, y, roi.slot, 7)
+                    .max(self.mask(x, y, roi.slot, 15))
+                    .max(self.mask(x, y, roi.slot, 16))
+                    .max(self.mask(x, y, roi.slot, 6));
+                let skin = m.max(self.mask(x, y, roi.slot, 12));
+                return (skin * band * (1.0 - (eye_excl * 1.35).clamp(0.0, 1.0))).clamp(0.0, 1.0);
             }
             MaskMode::Standard | MaskMode::StrictMole => {}
         }
@@ -521,8 +654,6 @@ impl Context {
         let face_in_mem = matches!(out_face, None | Some(Pixels::Memory(_)));
         if all_in_mem && face_in_mem {
             let wu = w as usize;
-            let crop = self.crop;
-            let canvas = self.canvas;
             let origin = self.origin;
             let src_w = a.source_width as f64;
             let src_h = a.source_height as f64;
@@ -531,10 +662,7 @@ impl Context {
                     let cy = (py as u32 + origin[1]) as f64;
                     for px in 0..wu {
                         let cx = (px as u32 + origin[0]) as f64;
-                        let xy = crop.output_to_source([
-                            (cx + 0.5) / canvas.0 as f64,
-                            (cy + 0.5) / canvas.1 as f64,
-                        ]);
+                        let xy = self.output_to_warped_source(cx, cy);
                         let mx = xy[0] * pw as f64 / src_w - 0.5;
                         let my = xy[1] * ph as f64 / src_h - 0.5;
                         row[px] = bilinear(mx, my, pw, ph, |x, y| proxy_all[y * pw + x]);
@@ -546,10 +674,7 @@ impl Context {
                     let cy = (py as u32 + origin[1]) as f64;
                     for px in 0..wu {
                         let cx = (px as u32 + origin[0]) as f64;
-                        let xy = crop.output_to_source([
-                            (cx + 0.5) / canvas.0 as f64,
-                            (cy + 0.5) / canvas.1 as f64,
-                        ]);
+                        let xy = self.output_to_warped_source(cx, cy);
                         let mx = xy[0] * pw as f64 / src_w - 0.5;
                         let my = xy[1] * ph as f64 / src_h - 0.5;
                         row[px] = bilinear(mx, my, pw, ph, |x, y| proxy_face[y * pw + x]);
@@ -563,10 +688,7 @@ impl Context {
                 let cy = (py + self.origin[1]) as f64;
                 for px in 0..w {
                     let cx = (px + self.origin[0]) as f64;
-                    let xy = self.crop.output_to_source([
-                        (cx + 0.5) / self.canvas.0 as f64,
-                        (cy + 0.5) / self.canvas.1 as f64,
-                    ]);
+                    let xy = self.output_to_warped_source(cx, cy);
                     let mx = xy[0] * pw as f64 / a.source_width as f64 - 0.5;
                     let my = xy[1] * ph as f64 / a.source_height as f64 - 0.5;
                     if need_all_skin {

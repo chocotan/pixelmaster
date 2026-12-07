@@ -283,3 +283,130 @@ use super::*;
         assert!(!st.has_freeze_mask());
         assert!(st.is_active());
     }
+
+    #[test]
+    fn liquify_push_left_aspect_ratio_symmetry_on_portrait() {
+        let (w, h) = (120u32, 180u32); // 2:3 portrait
+        let mut st_vert = LiquifyState::default();
+        st_vert.begin_session(w, h);
+        st_vert.begin_stroke(w, h);
+        // Move vertically by 18 pixels => dy = 18 / 180 = 0.10
+        st_vert.apply_dab(
+            w,
+            h,
+            &LiquifyDab {
+                mode: LiquifyBrushMode::PushLeft,
+                x: 0.5,
+                y: 0.5,
+                dx: 0.0,
+                dy: 0.10,
+                radius: 0.2,
+                pressure: 0.8,
+                rate: 0.8,
+                direction: 1.0,
+                pin_edges: false,
+            },
+        );
+        let (gw, gh, grid_v) = st_vert.export_warp_grid(256).expect("vert grid");
+        let cx = (gw / 2) as usize;
+        let cy = (gh / 2) as usize;
+        let disp_px_from_vert = grid_v[(cy * gw as usize + cx) * 2].abs() * w as f32;
+
+        let mut st_horiz = LiquifyState::default();
+        st_horiz.begin_session(w, h);
+        st_horiz.begin_stroke(w, h);
+        // Move horizontally by identical 18 pixels => dx = 18 / 120 = 0.15
+        st_horiz.apply_dab(
+            w,
+            h,
+            &LiquifyDab {
+                mode: LiquifyBrushMode::PushLeft,
+                x: 0.5,
+                y: 0.5,
+                dx: 0.15,
+                dy: 0.0,
+                radius: 0.2,
+                pressure: 0.8,
+                rate: 0.8,
+                direction: 1.0,
+                pin_edges: false,
+            },
+        );
+        let (_, _, grid_h) = st_horiz.export_warp_grid(256).expect("horiz grid");
+        let disp_px_from_horiz = grid_h[(cy * gw as usize + cx) * 2 + 1].abs() * h as f32;
+
+        assert!(
+            disp_px_from_vert > 2.0 && disp_px_from_horiz > 2.0,
+            "PushLeft must produce clear displacement: vert={disp_px_from_vert}, horiz={disp_px_from_horiz}"
+        );
+        let ratio = disp_px_from_vert / disp_px_from_horiz;
+        assert!(
+            (ratio - 1.0).abs() < 0.12,
+            "PushLeft physical pixel displacement must be aspect-ratio symmetric on portrait (ratio={ratio:.3}, vert={disp_px_from_vert:.3}, horiz={disp_px_from_horiz:.3})"
+        );
+    }
+
+    #[test]
+    fn liquify_invert_freeze_scale_warp_and_hd_grid() {
+        let (w, h) = (600u32, 400u32);
+        let mut st = LiquifyState::default();
+        st.begin_session(w, h);
+
+        // Freeze left half
+        let mut mask = vec![0u8; 40 * 30];
+        for y in 0..30 {
+            for x in 0..20 {
+                mask[y * 40 + x] = 255;
+            }
+        }
+        assert!(st.freeze_from_mask(w, h, &mask, 40, 30, false));
+        let (fw, fh) = st.field_dimensions();
+        assert_eq!(fw, 512);
+        assert!(fh > 300);
+        // Left frozen (0.0), right unfrozen (1.0)
+        assert!(st.freeze[(fh as usize / 2) * fw as usize + (fw as usize / 4)] < 0.05);
+        assert!(st.freeze[(fh as usize / 2) * fw as usize + (fw as usize * 3 / 4)] > 0.95);
+
+        // Invert freeze -> left unfrozen, right frozen
+        st.invert_freeze(w, h);
+        assert!(st.has_freeze_mask());
+        assert!(st.freeze[(fh as usize / 2) * fw as usize + (fw as usize / 4)] > 0.95);
+        assert!(st.freeze[(fh as usize / 2) * fw as usize + (fw as usize * 3 / 4)] < 0.05);
+        assert!(st.undo());
+        assert!(st.freeze[(fh as usize / 2) * fw as usize + (fw as usize / 4)] < 0.05);
+
+        // Push and test scale_warp + high-res 384 export grid
+        st.clear_freeze();
+        st.begin_stroke(w, h);
+        st.apply_dab(
+            w,
+            h,
+            &LiquifyDab {
+                mode: LiquifyBrushMode::Push,
+                x: 0.5,
+                y: 0.5,
+                dx: 0.08,
+                dy: 0.02,
+                radius: 0.2,
+                pressure: 0.9,
+                rate: 0.8,
+                direction: 1.0,
+                pin_edges: false,
+            },
+        );
+        let (gw, gh, _) = st.export_warp_grid(384).expect("384px warp grid");
+        assert_eq!(gw, 384, "export_warp_grid(384) must exceed the legacy 256 cap");
+        assert!(gh > 240);
+
+        let (before_du, _) = st.max_displacement_uv();
+        assert!(before_du > 0.01);
+        st.scale_warp(0.5);
+        let (half_du, _) = st.max_displacement_uv();
+        assert!(
+            ((half_du / before_du) - 0.5).abs() < 0.02,
+            "scale_warp(0.5) must halve displacement: before={before_du}, after={half_du}"
+        );
+        assert!(st.undo());
+        let (restored_du, _) = st.max_displacement_uv();
+        assert!((restored_du - before_du).abs() < 1e-5);
+    }

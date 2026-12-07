@@ -199,6 +199,14 @@ pub(crate) fn install_analysis(
     }
     guard.sync.last_geometry_sig.clear();
     guard.retouch.clear();
+    guard.events.emit(DomainEvent::RetouchInvalidated {
+        reason: "analysis_installed",
+    });
+    guard.events.emit(DomainEvent::AnalysisInstalled {
+        faces: analysis.context.faces.len() as u32,
+        poses: analysis.context.poses.len() as u32,
+        from_cache: false,
+    });
     guard.doc.analysis = Some(analysis);
     Ok(())
 }
@@ -252,6 +260,9 @@ pub(crate) fn apply_dcp_to_session(
     }
     guard.sync.active_dcp_key = target_key;
     guard.retouch.clear();
+    guard.events.emit(DomainEvent::RetouchInvalidated {
+        reason: "dcp_profile_changed",
+    });
     guard.sync.last_active_face = -2.0;
     guard.sync.last_geometry_sig.clear();
     guard.sync.last_curves_sig.clear();

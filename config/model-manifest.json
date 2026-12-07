@@ -334,6 +334,64 @@
     ],
     "notes": "输入 pixel_values [1,3,518,518]，输出 predicted_depth [1,518,518]（值越大离镜头越近）。"
    }
+  },
+  {
+   "id": "face-smooth-flow",
+   "filename": "face_smooth_flow.onnx",
+   "task": "AI 面部轮廓流畅稠密光流（256x256 对齐人脸 RGB+面部皮肤掩码 -> 2 通道逐像素反向位移场）",
+   "required": false,
+   "source": {
+    "project": "PixelMaster face-smooth-flow (自研 CoordConv-UNet 稠密位移场网络)",
+    "revision": "v1",
+    "url": "https://github.com/pixelmaster-studio/models",
+    "upstream": "https://github.com/pixelmaster-studio/models"
+   },
+   "artifact": {
+    "bytes": 16243898,
+    "sha256": "08a00461af8a0283aeddf7e98d7286fc7f65259bfc33cb5c25dfbb694aa1b4ef"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT",
+    "trainingData": "FFHQ / 公开人像对齐面部数据集",
+    "trainingDataLicense": "遵循公开数据集各自协议",
+    "commercialUse": "approved",
+    "redistribution": "approved",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/pixelmaster-studio/models"
+    ],
+    "notes": "可选自研模型：输入 [1,4,256,256] (RGB/255 + 面部皮肤掩码/255)，输出 [1,2,256,256] 归一化反向位移场（乘以 256 得像素位移）。"
+   }
+  },
+  {
+   "id": "body-slim-flow",
+   "filename": "body_slim_flow.onnx",
+   "task": "AI 全身美体瘦身锁背景稠密光流（256x256 RGB+前景人像掩码+14骨骼 -> 2 通道零背景畸变反向位移场）",
+   "required": false,
+   "source": {
+    "project": "PixelMaster body-slim-flow (自研前景掩码锁背景 ResUNet 稠密位移场网络)",
+    "revision": "v1",
+    "url": "https://github.com/pixelmaster-studio/models",
+    "upstream": "https://github.com/pixelmaster-studio/models"
+   },
+   "artifact": {
+    "bytes": 17526388,
+    "sha256": "44b3b15178ef08738703ea8cc60c64d30a807ab1fd4435e26965dbb9dfbb715d"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT",
+    "trainingData": "CIHP / LIP / ATR 公开人体解析数据集（22.6k 全身站姿）",
+    "trainingDataLicense": "遵循公开数据集各自协议",
+    "commercialUse": "approved",
+    "redistribution": "approved",
+    "approval": "approved",
+    "evidenceUrls": [
+     "https://github.com/pixelmaster-studio/models"
+    ],
+    "notes": "可选自研模型：输入 [1,18,256,256] (RGB[-1,1] + 羽化前景人像掩码 + 14通道骨骼热图)，输出 [1,2,256,256] px256 反向位移场，图内显式乘以前景掩码保证背景零畸变。"
+   }
   }
  ]
 }

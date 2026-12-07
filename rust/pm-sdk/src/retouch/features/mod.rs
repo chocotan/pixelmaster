@@ -4,16 +4,20 @@ use pm_ai::{analyzer::PhotoAnalysis, retouch_endpoint::SourceMask};
 use pm_engine::crop::{CropFrame, SourceSize};
 
 mod delta;
-mod refine;
+mod mask_cache;
 mod rois;
 #[cfg(test)]
 mod tests;
 
 pub(super) use delta::{sparse_deltas, sparse_deltas_from_cached, CachedFeatureDelta512};
-use refine::*;
+use crate::retouch::makeup_protect::build_makeup_protect_proxy;
+use crate::retouch::registry::{is_tiled_stage, StageId};
 
 pub(crate) fn features_enabled_with_dir(p: &AdjustParams, dir: Option<&Path>) -> bool {
-    degrees_with_dir(p, dir)[3..].iter().any(|&d| d != 0.0)
+    degrees_with_dir(p, dir)
+        .iter()
+        .enumerate()
+        .any(|(i, &d)| d != 0.0 && !is_tiled_stage(i))
 }
 pub(super) fn shape_warp_active(p: &AdjustParams) -> bool {
     crate::masks::liquify_params_from_adjust(p).any_active()
@@ -25,13 +29,14 @@ pub(crate) fn validate_feature_geometry(_p: &AdjustParams) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum MaskMode {
+pub(super) enum MaskMode {
     Standard,
     StrictMole,
     IncludeLips,
     TeethDilated,
     HairDilated(usize),
     HairHalo,
+    UpperEyelidOnly,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,26 +58,32 @@ pub(super) struct CachedRoiMask {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Roi {
-    rect: [u32; 4],
-    slot: usize,
-    semantic: usize,
-    iris: bool,
-    mode: MaskMode,
+pub(crate) struct Roi {
+    pub(crate) rect: [u32; 4],
+    pub(crate) slot: usize,
+    pub(crate) semantic: usize,
+    pub(crate) iris: bool,
+    pub(super) mode: MaskMode,
 }
-pub(super) struct Context {
-    analysis: Arc<PhotoAnalysis>,
-    crop: CropFrame,
-    canvas: (u32, u32),
-    pub(super) origin: [u32; 2],
+pub(crate) struct Context {
+    pub(crate) analysis: Arc<PhotoAnalysis>,
+    pub(crate) crop: CropFrame,
+    pub(crate) canvas: (u32, u32),
+    pub(crate) origin: [u32; 2],
+    warp_field: Option<pm_ai::warp::DenseWarpField>,
+    leg_k: f32,
     makeup_protect: bool,
     makeup_proxy: Vec<f32>,
     heads: Vec<Roi>,
+    eye_face_heads: Vec<Roi>,
+    sypt_heads: Vec<Roi>,
     quzhi_heads: Vec<Roi>,
     lip_heads: Vec<Roi>,
     teeth_heads: Vec<Roi>,
     full_heads: Vec<Roi>,
+    neck_heads: Vec<Roi>,
     sxb_heads: Vec<Roi>,
+    clavicles: Vec<Roi>,
     bodies: Vec<Roi>,
     body_blemish_rois: Vec<Roi>,
     upper_bodies: Vec<Roi>,
@@ -113,19 +124,33 @@ impl Context {
         } else {
             Vec::new()
         };
+        let warp_active = shape_warp_active(p);
+        let warp_field = if warp_active {
+            let wf = crate::masks::build_dense_warp_for_params(&analysis, p);
+            if wf.is_identity() { None } else { Some(wf) }
+        } else {
+            None
+        };
+        let leg_k = crate::masks::effective_leg_k_for_analysis(&analysis, p);
         let mut context = Self {
             analysis,
             crop,
             canvas,
             origin: [0, 0],
+            warp_field,
+            leg_k,
             makeup_protect,
             makeup_proxy,
             heads: vec![],
+            eye_face_heads: vec![],
+            sypt_heads: vec![],
             quzhi_heads: vec![],
             lip_heads: vec![],
             teeth_heads: vec![],
             full_heads: vec![],
+            neck_heads: vec![],
             sxb_heads: vec![],
+            clavicles: vec![],
             bodies: vec![],
             body_blemish_rois: vec![],
             upper_bodies: vec![],
@@ -137,7 +162,6 @@ impl Context {
             hair_halos: vec![],
             clothes: vec![],
         };
-        let warp_active = shape_warp_active(p);
         let head_exp = if warp_active { 1.55 } else { 1.4 };
         let full_head_exp = if warp_active { 1.95 } else { 1.8 };
         let hair_exp = if warp_active { 1.45 } else { 1.35 };
@@ -175,6 +199,20 @@ impl Context {
                     iris: false,
                     mode: MaskMode::Standard,
                 });
+                context.eye_face_heads.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 12,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
+                context.sypt_heads.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 3,
+                    iris: false,
+                    mode: MaskMode::UpperEyelidOnly,
+                });
                 context.quzhi_heads.push(Roi {
                     rect,
                     slot,
@@ -205,6 +243,15 @@ impl Context {
                     iris: false,
                     mode: MaskMode::Standard,
                 });
+                // Dedicated strict neck-only mask (`SEM_NECK_SKIN = 13`) for `StageId::Jw`
+                // so `jw_v2` erases neck creases with 0.0000 facial leakage.
+                context.neck_heads.push(Roi {
+                    rect,
+                    slot,
+                    semantic: 13,
+                    iris: false,
+                    mode: MaskMode::Standard,
+                });
             }
             // Dedicated tighter submental ROI for double-chin (`sxb`, stage 22) matching FFHQ crop scale
             // (~1.42x centered slightly below FaceSkin so jawline + under-chin fill the 512x512 network).
@@ -225,6 +272,22 @@ impl Context {
                             rect,
                             slot,
                             semantic: 2,
+                            iris: false,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                    // Clavicle ROI (#37a) centered directly below chin, matching gen_clavicle_full_dataset.py 1:1
+                    let fw = (sr - sl).max(1.0);
+                    let fh = (sb - st).max(1.0);
+                    let cx = (sl + sr) * 0.5;
+                    let side = fw.max(fh) * 2.2;
+                    let cy0 = (sb - fh * 0.15).max(0.0);
+                    if let Some(rect) = context.project([cx - side * 0.5, cy0, cx + side * 0.5, cy0 + side], 1.0)
+                    {
+                        context.clavicles.push(Roi {
+                            rect,
+                            slot,
+                            semantic: 4,
                             iris: false,
                             mode: MaskMode::Standard,
                         });
@@ -306,7 +369,7 @@ impl Context {
                     context.upper_bodies.push(Roi {
                         rect,
                         slot,
-                        semantic: 2,
+                        semantic: 4,
                         iris: false,
                         mode: MaskMode::Standard,
                     });
@@ -319,7 +382,7 @@ impl Context {
                 context.upper_bodies.push(Roi {
                     rect: [rect[0], rect[1], rect[2], upper_bottom],
                     slot,
-                    semantic: 2,
+                    semantic: 4,
                     iris: false,
                     mode: MaskMode::Standard,
                 });

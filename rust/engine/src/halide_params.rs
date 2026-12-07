@@ -381,6 +381,8 @@ impl HalideParameterSnapshot {
             (index::BODY_SLIM, params.body_slim),
             (
                 index::LONG_LEGS,
+                // Keep thigh/calf vertical stretching strictly in pose-driven `DenseWarpField`
+                // (`body.rs`) instead of double-stacking onto global vertical stretch.
                 (params.long_legs + params.body_height * 0.65).clamp(-100.0, 100.0),
             ),
             (index::FADE, params.fade),
@@ -392,6 +394,32 @@ impl HalideParameterSnapshot {
             (index::CHROMATIC_ABERRATION, params.chromatic_aberration),
             (index::KEYSTONE_V, params.keystone_v),
             (index::KEYSTONE_H, params.keystone_h),
+            (index::SKIN_CLARITY, params.skin_clarity),
+            (index::SKIN_TRANSLUCENCY, params.skin_translucency),
+            (index::SKIN_TONE_PRESET, params.skin_tone_preset),
+            (index::SKIN_TONE_PRESET_AMOUNT, params.skin_tone_preset_amount),
+            (index::FACE_HL_SMOOTH, params.face_hl_smooth),
+            (index::FACE_HL_HIGH, params.face_hl_high),
+            (index::FACE_HL_LOW, params.face_hl_low),
+            (index::FACE_MOISTURIZE, params.face_moisturize),
+            (index::BODY_MOISTURIZE, params.body_moisturize),
+            (index::STEREO_HIGHLIGHT, params.stereo_highlight),
+            (index::STEREO_SHADOW, params.stereo_shadow),
+            (index::BROW_ENHANCE, params.brow_enhance),
+            (index::EYE_MAKEUP_ENHANCE, params.eye_makeup_enhance),
+            (index::EYE_MAKEUP_SAT, params.eye_makeup_sat),
+            (index::EYE_MAKEUP_LUMA, params.eye_makeup_luma),
+            (index::EYE_MAKEUP_STEREO, params.eye_makeup_stereo),
+            (index::LIP_ENHANCE, params.lip_enhance),
+            (index::LIP_SAT, params.lip_sat),
+            (index::LIP_LUMA, params.lip_luma),
+            (index::LIP_STEREO, params.lip_stereo),
+            (index::EYE_BRIGHT_WHITE, params.eye_bright_white),
+            (index::EYE_BRIGHT_HIGHLIGHT, params.eye_bright_highlight),
+            (index::EYE_BRIGHT_PUPIL, params.eye_bright_pupil),
+            (index::BODY_HL_SMOOTH, params.retouch_body_hlsmooth),
+            (index::BODY_HL_HIGH, params.body_hl_high),
+            (index::BODY_HL_LOW, params.body_hl_low),
         ] {
             block.set(slot, value);
         }
@@ -572,7 +600,7 @@ mod tests {
             assert_eq!(block.get(indices::TEETH_BRIGHTNESS), 70.0);
             assert_eq!(block.get(indices::TEETH_DESATURATION), 70.0);
             assert_eq!(block.get(indices::NEUTRAL_GRAY_STEREOSCOPIC), 0.0);
-            assert_eq!(block.as_flat_vec().len(), 1792);
+            assert_eq!(block.as_flat_vec().len(), 1920);
             block.validate().unwrap();
         }
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -100.01, 100.01] {

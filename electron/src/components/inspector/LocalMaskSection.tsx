@@ -243,7 +243,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                   >
                     <div
                       className={`w-7 h-7 rounded-full overflow-hidden flex items-center justify-center border ${
-                        active ? 'border-pm-accent bg-[#381A24]' : 'border-pm-border-strong bg-pm-surface-2'
+                        active ? 'border-pm-accent bg-pm-accent-soft' : 'border-pm-border-strong bg-pm-surface-2'
                       }`}
                     >
                       {thumb ? (
@@ -311,7 +311,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                         isSelected
                           ? 'border-pm-accent bg-pm-accent-soft text-white'
                           : isAdded
-                            ? 'border-[#663042] bg-pm-surface-2 text-pm-text-1 hover:border-pm-accent'
+                            ? 'border-pm-accent/45 bg-pm-surface-2 text-pm-text-1 hover:border-pm-accent'
                             : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
                       }`}
                     >
@@ -726,15 +726,21 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                           <option value={5}>人物 4</option>
                         </select>
                         <select
-                          value={semanticAddPart}
+                          value={semanticAddPerson === 1 ? 11 : semanticAddPart}
+                          disabled={semanticAddPerson === 1}
                           onChange={(e) => setSemanticAddPart(Number.parseInt(e.target.value, 10))}
-                          className="h-7 bg-pm-surface-2 border border-pm-border rounded px-1.5 text-[11px] text-white outline-none"
+                          title={semanticAddPerson === 1 ? '背景选区默认覆盖整张背景区域' : undefined}
+                          className="h-7 bg-pm-surface-2 border border-pm-border rounded px-1.5 text-[11px] text-white outline-none disabled:opacity-50 disabled:cursor-not-allowed"
                         >
-                          {TURING_ALL_PEOPLE_SEMANTICS.map((s) => (
-                            <option key={s.semantic} value={s.semantic}>
-                              {s.label}
-                            </option>
-                          ))}
+                          {semanticAddPerson === 1 ? (
+                            <option value={11}>整体背景</option>
+                          ) : (
+                            TURING_ALL_PEOPLE_SEMANTICS.map((s) => (
+                              <option key={s.semantic} value={s.semantic}>
+                                {s.label}
+                              </option>
+                            ))
+                          )}
                         </select>
                       </div>
                       <button

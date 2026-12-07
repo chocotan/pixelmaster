@@ -149,7 +149,21 @@ struct PixcakeBeautyInputs {
   Halide::Expr face_uniform;
   Halide::Expr body_uniform;
   Halide::Expr face_bright;
+  Halide::Expr skin_clarity;
+  Halide::Expr face_hl_smooth;
+  Halide::Expr face_hl_high;
+  Halide::Expr face_hl_low;
+  Halide::Expr face_moisturize;
+  Halide::Expr body_moisturize;
   bool device_supports_fp64 = true;
+  Halide::Expr skip_clarity = Halide::Expr(0.0f);
+  // Per-person body-skin mask weights (x, y, p) for p in [0..3], normalized [0..1].
+  Halide::Func person_body_weights;
+  // 4 per-person + 1 global fallback CIELAB transfer deltas: {dL, da, db, conf}.
+  std::array<std::array<Halide::Expr, 4>, 5> body_unify_deltas{};
+  Halide::Expr body_hl_smooth = Halide::Expr(0.0f);
+  Halide::Expr body_hl_high = Halide::Expr(55.0f);
+  Halide::Expr body_hl_low = Halide::Expr(50.0f);
 };
 
 namespace pixcake_detail {
@@ -342,13 +356,101 @@ inline Halide::Expr curve_lut_row_byte(const Halide::Buffer<uint8_t> &curves,
   return cast<float>(curves(idx, row)) * (1.0f / 255.0f);
 }
 
-// PixCake BrightEyeCurveWithPupilAndExtraMask (bright_eye.h + bright_eye_uniforms.h).
+// Multi-scale directional dark-reference catchlight detector.
+// Traces 8 compass rays across radii {2, 4, 7, 11} * ms and takes the
+// upper-median (5th-smallest) ray minimum so solid catchlights fill completely
+// while broad light-colored irises adjacent to a dark pupil are never falsely triggered.
+inline Halide::Expr detect_eye_catchlight_raw(
+    const Halide::Func &neighbor_rgb, Halide::Expr x, Halide::Expr y,
+    Halide::Expr pupil_mask, Halide::Expr degree, Halide::Expr tile_ox,
+    Halide::Expr tile_oy, Halide::Expr canvas_w, Halide::Expr canvas_h) {
+  using namespace Halide;
+  ExprLets lets;
+
+  Expr deg = lets.bind(clamp(degree, 0.0f, 1.0f), "cl_deg");
+  Expr active = lets.bind(deg > 0.0f && pupil_mask > 0.05f, "cl_act");
+  Expr min_x = lets.bind(-tile_ox, "cl_minx");
+  Expr max_x = lets.bind(max(canvas_w - 1 - tile_ox, 0), "cl_maxx");
+  Expr min_y = lets.bind(-tile_oy, "cl_miny");
+  Expr max_y = lets.bind(max(canvas_h - 1 - tile_oy, 0), "cl_maxy");
+  auto safe_at = [&](Expr sx, Expr sy, int ch) {
+    return neighbor_rgb(clamp(sx, min_x, max_x), clamp(sy, min_y, max_y), ch);
+  };
+  auto gray_at = [&](Expr sx, Expr sy) {
+    return bright_eye::grayscale_u8(
+        byte_from_unit(safe_at(sx, sy, 0)),
+        byte_from_unit(safe_at(sx, sy, 1)),
+        byte_from_unit(safe_at(sx, sy, 2)));
+  };
+
+  Expr r0 = lets.bind(safe_at(x, y, 0), "cl_r0");
+  Expr g0 = lets.bind(safe_at(x, y, 1), "cl_g0");
+  Expr b0 = lets.bind(safe_at(x, y, 2), "cl_b0");
+  Expr g_center = lets.bind(
+      cast<int32_t>(bright_eye::grayscale_u8(
+          byte_from_unit(r0), byte_from_unit(g0), byte_from_unit(b0))),
+      "cl_gc");
+  Expr step = lets.bind(
+      clamp(min(cast<float>(canvas_w), cast<float>(canvas_h)) / 720.0f,
+            1.0f, 6.0f),
+      "cl_step");
+  Expr ms = lets.bind(clamp(cast<int32_t>(round(step)), 1, 5), "cl_ms");
+
+  // 8 compass directions with Euclidean-matched radii {2, 4, 7, 11} * ms.
+  static constexpr int kCardR[4] = {2, 4, 7, 11};
+  static constexpr int kDiagR[4] = {1, 3, 5, 8};
+  static constexpr int kDir[8][2] = {
+      {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+      {1, 1}, {-1, 1}, {1, -1}, {-1, -1}};
+  std::array<Expr, 8> ray_min;
+  for (int d = 0; d < 8; ++d) {
+    const int *radii = (d < 4) ? kCardR : kDiagR;
+    Expr mn = g_center;
+    for (int ri = 0; ri < 4; ++ri) {
+      Expr ox = lets.bind(x + kDir[d][0] * radii[ri] * ms, "cl_ox");
+      Expr oy = lets.bind(y + kDir[d][1] * radii[ri] * ms, "cl_oy");
+      Expr gn = lets.bind(cast<int32_t>(gray_at(ox, oy)), "cl_gn");
+      mn = lets.bind(min(mn, gn), "cl_rm");
+    }
+    ray_min[d] = mn;
+  }
+
+  // Exact 8-element sorting network to extract the 5th-smallest ray minimum (index 4).
+  auto cas = [&](int i, int j) {
+    Expr a = ray_min[i];
+    Expr b = ray_min[j];
+    ray_min[i] = lets.bind(min(a, b), "cl_sn");
+    ray_min[j] = lets.bind(max(a, b), "cl_sx");
+  };
+  cas(0, 1); cas(2, 3); cas(4, 5); cas(6, 7);
+  cas(0, 2); cas(1, 3); cas(4, 6); cas(5, 7);
+  cas(1, 2); cas(5, 6);
+  cas(0, 4); cas(1, 5); cas(2, 6); cas(3, 7);
+  cas(2, 4); cas(3, 5);
+  cas(1, 2); cas(3, 4); cas(5, 6);
+
+  Expr g_open = ray_min[5];
+  Expr residual = lets.bind(
+      clamp((cast<float>(g_center - g_open) - 18.0f) * (1.0f / 28.0f), 0.0f, 1.0f),
+      "cl_res");
+  Expr luma_src = lets.bind(0.299f * r0 + 0.587f * g0 + 0.114f * b0, "cl_ly");
+  // Smoothstep(0.32, 0.50) rejects dark/mid-gray iris rings while preserving bright catchlights.
+  Expr luma_t = lets.bind(clamp((luma_src - 0.32f) * (1.0f / 0.18f), 0.0f, 1.0f), "cl_lt");
+  Expr catchlight_gate = lets.bind(luma_t * luma_t * (3.0f - 2.0f * luma_t), "cl_cg");
+  return lets.finish(select(active, residual * catchlight_gate, 0.0f));
+}
+
+// Calibrated eye brightening (bright_eye.h + bright_eye_uniforms.h).
 inline std::array<Halide::Expr, 3> apply_pixcake_bright_eye_rgb(
     const Halide::Func &src_rgb, const Halide::Func &neighbor_rgb,
     Halide::Expr x, Halide::Expr y, Halide::Expr eye_mask,
     Halide::Expr pupil_mask, Halide::Expr degree, Halide::Expr tile_ox,
     Halide::Expr tile_oy, Halide::Expr canvas_w, Halide::Expr canvas_h,
-    bool spatial_neighbors) {
+    bool spatial_neighbors,
+    Halide::Expr white_scale = Halide::Expr(1.0f),
+    Halide::Expr highlight_scale = Halide::Expr(1.0f),
+    Halide::Expr pupil_scale = Halide::Expr(1.0f),
+    Halide::Expr precomputed_high_mask = Halide::Expr()) {
   using namespace Halide;
   const auto &curves = beauty_curves_lut();
   const auto &sat_atlas = eye_pupil_sat_lut();
@@ -403,49 +505,29 @@ inline std::array<Halide::Expr, 3> apply_pixcake_bright_eye_rgb(
         neighbors[i][k] = sample_bilin(cx, cy, k);
       }
     }
-    // Morphological catchlight white-top-hat detector (bright_eye::grayscale_u8).
-    Expr g_center = lets.bind(
-        bright_eye::grayscale_u8(byte_from_unit(src[0]),
-                                 byte_from_unit(src[1]),
-                                 byte_from_unit(src[2])),
-        "be_gc");
-    Expr ms = lets.bind(clamp(cast<int32_t>(round(step)), 1, 5), "be_ms");
-    Expr g_open = g_center;
-    const int kOff[8][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1},
-                            {-2, 0}, {2, 0}, {0, -2}, {0, 2}};
-    for (int k = 0; k < 8; ++k) {
-      Expr ox = lets.bind(x + kOff[k][0] * ms, "be_ox");
-      Expr oy = lets.bind(y + kOff[k][1] * ms, "be_oy");
-      Expr g_n = lets.bind(
-          bright_eye::grayscale_u8(byte_from_unit(safe_at(ox, oy, 0)),
-                                   byte_from_unit(safe_at(ox, oy, 1)),
-                                   byte_from_unit(safe_at(ox, oy, 2))),
-          "be_gn");
-      g_open = lets.bind(min(g_open, g_n), "be_go");
+    if (precomputed_high_mask.defined()) {
+      high_mask = lets.bind(clamp(precomputed_high_mask, 0.0f, 1.0f), "be_hm");
+    } else {
+      high_mask = lets.bind(
+          detect_eye_catchlight_raw(neighbor_rgb, x, y, pupil_m, deg,
+                                    tile_ox, tile_oy, canvas_w, canvas_h),
+          "be_hm");
     }
-    Expr catchlight_u8 = lets.bind(
-        bright_eye::highlight_residual(g_center, g_open, 8), "be_res");
-    Expr luma_src = lets.bind(
-        0.299f * src[0] + 0.587f * src[1] + 0.114f * src[2], "be_ly");
-    Expr catchlight_gate = lets.bind(
-        clamp((luma_src - 0.50f) * (1.0f / 0.22f), 0.0f, 1.0f), "be_cg");
-    high_mask = lets.bind(
-        clamp(cast<float>(catchlight_u8) * (1.0f / 255.0f), 0.0f, 1.0f) *
-            catchlight_gate,
-        "be_hm");
   } else {
     for (int i = 0; i < 8; ++i) neighbors[i] = src;
   }
 
-  // Calibrated natural eye brightening: sparkle true catchlights and clarify
-  // iris depth gently without bleaching medium/dark irises beige.
+  // Exact calibrated eye brightening uniforms.
+  Expr ws = lets.bind(clamp(white_scale, 0.0f, 1.0f), "be_ws");
+  Expr hs = lets.bind(clamp(highlight_scale, 0.0f, 1.0f), "be_hs_sc");
+  Expr ps = lets.bind(clamp(pupil_scale, 0.0f, 1.0f), "be_ps");
   bright_eye::PupilUniforms u{
-      deg * 0.68f,
-      Expr(0.48f),
-      Expr(0.34f),
-      Expr(0.72f),
-      Expr(0.24f),
-      spatial_neighbors ? Expr(0.40f) : Expr(0.0f),
+      deg * 1.0f,
+      Expr(1.00f) * ws,
+      Expr(0.85f) * ps,
+      Expr(1.79f) * hs,
+      Expr(0.51f) * max(ps, select(hs > 0.0f, Expr(0.5f), Expr(0.0f))),
+      spatial_neighbors ? Expr(0.66f) * ps : Expr(0.0f),
       Expr(13.0f / 255.0f),
       Expr(2.11f)};
   Expr hi_w = lets.bind(
@@ -931,7 +1013,15 @@ build_pixcake_beauty(const PixcakeBeautyInputs &in) {
   Expr tex_sharp_deg = clamp(in.skin_texture_amount / 100.0f, 0.0f, 1.0f);
   Expr face_unif_deg = clamp(in.face_uniform / 100.0f, 0.0f, 1.0f);
   Expr body_unif_deg = clamp(in.body_uniform / 100.0f, 0.0f, 1.0f);
-  Expr bright_deg = clamp(in.face_bright / 100.0f, 0.0f, 1.0f);
+  Expr bright_deg = Expr(0.0f);
+  Expr clarity_deg = clamp(in.skin_clarity / 100.0f, -1.0f, 1.0f);
+  Expr face_hl_deg = clamp(in.face_hl_smooth / 100.0f, 0.0f, 1.0f);
+  Expr face_hl_high_deg = clamp(in.face_hl_high / 100.0f, 0.0f, 1.0f);
+  Expr face_hl_low_deg = clamp(in.face_hl_low / 100.0f, 0.0f, 1.0f);
+  Expr body_hl_deg = clamp(in.body_hl_smooth / 100.0f, 0.0f, 1.0f);
+  Expr body_hl_high_deg = clamp(in.body_hl_high / 100.0f, 0.0f, 1.0f);
+  Expr body_hl_low_deg = clamp(in.body_hl_low / 100.0f, 0.0f, 1.0f);
+  Expr surface_blur_needed = tex_soft_deg > 0.0f;
 
   // 2. PixCake 7x7 Hessian blob & Spotless acne repair (skin_smooth.h + skin_postprocess.h).
   Func hessian_u8{"u6_pb_hessian"};
@@ -1228,110 +1318,159 @@ build_pixcake_beauty(const PixcakeBeautyInputs &in) {
   }
   push_stage_3d(pre_smooth_u8, cw, ch, 3);
 
-  // 6. PixCake Watery Skin Smoothing: PortraitureCPU (scale 20, class 3) +
-  // SkinFoggy tiny-canvas fallback + 0x1424ca7f0 Q/M compositor + Moisturizing.
-  Func pyr_src{"u6_pb_pyr_src"}, full_one_cov{"u6_pb_one_cov"};
-  pyr_src(x, y, c) =
-      pre_smooth_u8(bounded_coord(x, cw), bounded_coord(y, ch), clamp(c, 0, 2));
-  full_one_cov(x, y) = Expr(1.0f);
-  portraiture_cpu::Result water_pyr = portraiture_cpu::process(
-      pyr_src, cw, ch, Expr(0), Expr(0), Expr(0), Expr(20), Expr(3),
-      full_one_cov);
-  for (const Func &st : water_pyr.stages) {
-    stages.push_back(st);
-  }
-
-  Func foggy_u8{"u6_pb_foggy"};
+  // 6. Dewy Water-Glow Skin Radiance (skinGlow):
+  //    Pore-preserving dual-scale specular highlight glow (broad hydrated cheek/
+  //    forehead plane + focused specular nose-bridge/cheekbone sheen) with pearl-
+  //    balanced highlight roll-off and mask-normalized luminance sampling so pores,
+  //    eyelashes, bangs, and eyewear stay razor-sharp with zero blur or halo.
+  Func glow_luma_h_u8{"u6_pb_glow_lh"};
   {
     pixcake_detail::ExprLets lets;
-    Expr bx = lets.bind(bounded_coord(x, cw), "fg_bx");
-    Expr by = lets.bind(bounded_coord(y, ch), "fg_by");
-    Expr all_skin = lets.bind(
-        cast<float>(max(in.masks_u8(bx, by, 0), in.masks_u8(bx, by, 1))) *
-            (1.0f / 255.0f),
-        "fg_msk");
-    auto pre_f = lets.bind_array(load_rgb_f32(pre_smooth_u8, bx, by), "fg_pre");
-    auto fine_f = lets.bind_array(load_rgb_f32(fine_low.blurred, bx, by), "fg_fin");
-    auto base_sampler = [&](skin_foggy::Texture t, const Expr &,
-                            const Expr &) -> skin_foggy::RGBA {
-      if (t == skin_foggy::Texture::MeanBlur)
-        return fine_f;
-      if (t == skin_foggy::Texture::Mask)
-        return {all_skin, all_skin, all_skin, Expr(1.0f)};
-      return pre_f;
+    Expr bx = lets.bind(bounded_coord(x, cw), "glh_bx");
+    Expr by = lets.bind(bounded_coord(y, ch), "glh_by");
+    Expr skin_m_u8 = lets.bind(
+        max(in.masks_u8(bx, by, 0), in.masks_u8(bx, by, 1)), "glh_mu8");
+    Expr skin_m = lets.bind(cast<float>(skin_m_u8) * (1.0f / 255.0f), "glh_m");
+    Expr step = lets.bind(
+        clamp(sqrt(cast<float>(cw) * cast<float>(ch)) * (1.85f / 1024.0f),
+              1.1f, 3.6f),
+        "glh_step");
+    auto luma_px = [&](Expr px, Expr py) -> Expr {
+      return (0.299f * cast<float>(pre_smooth_u8(px, py, 0)) +
+              0.587f * cast<float>(pre_smooth_u8(px, py, 1)) +
+              0.114f * cast<float>(pre_smooth_u8(px, py, 2))) *
+             (1.0f / 255.0f);
     };
-    skin_foggy::RGBA fv_raw =
-        skin_foggy::variance(base_sampler, {Expr(0.5f), Expr(0.5f)}, Expr(6.0f));
-    skin_foggy::RGBA fv = {
-        lets.bind(cast<float>(byte_from_unit(fv_raw[0])) * (1.0f / 255.0f), "fg_v0"),
-        lets.bind(cast<float>(byte_from_unit(fv_raw[1])) * (1.0f / 255.0f), "fg_v1"),
-        lets.bind(cast<float>(byte_from_unit(fv_raw[2])) * (1.0f / 255.0f), "fg_v2"),
-        lets.bind(cast<float>(byte_from_unit(fv_raw[3])) * (1.0f / 255.0f), "fg_v3")};
-    auto sampler = [&](skin_foggy::Texture t, const Expr &,
-                       const Expr &) -> skin_foggy::RGBA {
-      if (t == skin_foggy::Texture::MeanBlur)
-        return fine_f;
-      if (t == skin_foggy::Texture::Variance)
-        return fv;
-      if (t == skin_foggy::Texture::Mask)
-        return {all_skin, all_skin, all_skin, Expr(1.0f)};
-      return pre_f;
-    };
-    skin_foggy::Uniforms foggy_u{
-        Expr(0.08f), Expr(0.05f), Expr(3.0f), Expr(1.0f), Expr(0.0f),
-        Expr(0.0f),  Expr(0.08f), Expr(0.85f), Expr(0.0f), Expr(0.0f),
-        Expr(0.06f), Expr(-0.06f), glow_deg * 0.85f};
-    skin_foggy::RGBA fb = skin_foggy::process_simple_with_mask(
-        sampler, {Expr(0.5f), Expr(0.5f)}, foggy_u);
-    foggy_u8(x, y, c) = lets.finish(
-        byte_from_unit(select(c == 0, fb[0], c == 1, fb[1], fb[2])));
+    Expr cy = lets.bind(luma_px(bx, by), "glh_cy");
+    constexpr float gw[5] = {1.0f, 0.8825f, 0.6065f, 0.3247f, 0.1353f};
+    Expr sum = cy * max(skin_m, 1e-4f);
+    Expr norm = max(skin_m, 1e-4f);
+    for (int d = 1; d <= 4; ++d) {
+      for (int sgn = -1; sgn <= 1; sgn += 2) {
+        Expr sx = bounded_coord(
+            cast<int32_t>(round(cast<float>(x) +
+                                Expr(static_cast<float>(sgn * d)) * step)),
+            cw);
+        Expr nb_m = cast<float>(max(in.masks_u8(sx, by, 0),
+                                    in.masks_u8(sx, by, 1))) *
+                    (1.0f / 255.0f);
+        Expr wt = Expr(gw[d]) * nb_m;
+        sum = sum + wt * luma_px(sx, by);
+        norm = norm + wt;
+      }
+    }
+    Expr out_y = sum / max(norm, 1e-4f);
+    glow_luma_h_u8(x, y, c) = lets.finish(select(
+        glow_deg > 0.0f && skin_m_u8 > 0, byte_from_unit(out_y),
+        byte_from_unit(cy)));
   }
-  push_stage_3d(foggy_u8, cw, ch, 3);
+  push_stage_3d(glow_luma_h_u8, cw, ch, 1);
 
   Func water_u8{"u6_pb_water"};
   {
-    Expr bx = bounded_coord(x, cw), by = bounded_coord(y, ch);
-    Expr all_skin_u8 = max(in.masks_u8(bx, by, 0), in.masks_u8(bx, by, 1));
-    Expr M = cast<int32_t>(all_skin_u8);
-    Expr all_skin = cast<float>(all_skin_u8) * (1.0f / 255.0f);
-    Expr pyramid_valid = in.canvas_width > 49 && in.canvas_height > 49;
+    pixcake_detail::ExprLets lets;
+    Expr bx = lets.bind(bounded_coord(x, cw), "wg_bx");
+    Expr by = lets.bind(bounded_coord(y, ch), "wg_by");
+    Expr face_m_u8 = lets.bind(in.masks_u8(bx, by, 0), "wg_fmu8");
+    Expr body_m_u8 = lets.bind(in.masks_u8(bx, by, 1), "wg_bmu8");
+    Expr all_skin_u8 = lets.bind(max(face_m_u8, body_m_u8), "wg_mu8");
+    Expr all_skin = lets.bind(cast<float>(all_skin_u8) * (1.0f / 255.0f), "wg_m");
+    Expr is_face = lets.bind(face_m_u8 >= body_m_u8, "wg_isf");
+    Expr dom_idx = select(is_face, 0, 1);
 
-    std::array<Expr, 3> base_glow;
-    for (int k = 0; k < 3; ++k) {
-      Expr O = pre_smooth_u8(bx, by, k);
-      Expr P = water_pyr.rgb(bx, by, k);
-      Expr Q = cast<int32_t>(trunc(strict_float(
-          strict_float(cast<float>(P) * glow_deg) +
-          strict_float(cast<float>(O) * strict_float(1.0f - glow_deg)))));
-      Expr comp_u8 = select(
-          glow_deg <= 0.0f || M == 0, O,
-          cast<uint8_t>((Q * M + cast<int32_t>(O) * (255 - M)) >> 8));
-      Expr pyr_f = cast<float>(comp_u8) * (1.0f / 255.0f);
-      Expr fog_f = cast<float>(foggy_u8(bx, by, k)) * (1.0f / 255.0f);
-      base_glow[k] = select(pyramid_valid, pyr_f, fog_f);
+    Expr r0 = lets.bind(
+        cast<float>(pre_smooth_u8(bx, by, 0)) * (1.0f / 255.0f), "wg_r0");
+    Expr g0 = lets.bind(
+        cast<float>(pre_smooth_u8(bx, by, 1)) * (1.0f / 255.0f), "wg_g0");
+    Expr b0 = lets.bind(
+        cast<float>(pre_smooth_u8(bx, by, 2)) * (1.0f / 255.0f), "wg_b0");
+    Expr Y = lets.bind(0.299f * r0 + 0.587f * g0 + 0.114f * b0, "wg_Y");
+
+    // Vertical pass of mask-normalized fine skin luminance (~5.5px effective sigma).
+    Expr step = lets.bind(
+        clamp(sqrt(cast<float>(cw) * cast<float>(ch)) * (1.85f / 1024.0f),
+              1.1f, 3.6f),
+        "wg_step");
+    constexpr float gw[5] = {1.0f, 0.8825f, 0.6065f, 0.3247f, 0.1353f};
+    Expr w0 = max(all_skin, 1e-4f);
+    Expr fy_sum = cast<float>(glow_luma_h_u8(bx, by, 0)) * (1.0f / 255.0f) * w0;
+    Expr fy_norm = w0;
+    for (int d = 1; d <= 4; ++d) {
+      for (int sgn = -1; sgn <= 1; sgn += 2) {
+        Expr sy = bounded_coord(
+            cast<int32_t>(round(cast<float>(y) +
+                                Expr(static_cast<float>(sgn * d)) * step)),
+            ch);
+        Expr nb_m = cast<float>(max(in.masks_u8(bx, sy, 0),
+                                    in.masks_u8(bx, sy, 1))) *
+                    (1.0f / 255.0f);
+        Expr wt = Expr(gw[d]) * nb_m;
+        fy_sum = fy_sum +
+                 wt * cast<float>(glow_luma_h_u8(bx, sy, 0)) * (1.0f / 255.0f);
+        fy_norm = fy_norm + wt;
+      }
     }
+    Expr Y_fine = lets.bind(fy_sum / max(fy_norm, 1e-4f), "wg_Yf");
 
-    Expr moist_w = moisturizing::weight(base_glow[0], base_glow[2]);
-    Expr coarse_luma = moisturizing::luma(
-        cast<float>(coarse_low.blurred(bx, by, 0)) * (1.0f / 255.0f),
-        cast<float>(coarse_low.blurred(bx, by, 1)) * (1.0f / 255.0f),
-        cast<float>(coarse_low.blurred(bx, by, 2)) * (1.0f / 255.0f));
-    Expr cur_luma = moisturizing::luma(base_glow[0], base_glow[1], base_glow[2]);
-    const auto &curves_tbl = pixcake_detail::beauty_curves_lut();
-    Expr c_mix =
-        min(1.0f, max(0.0f, cur_luma + 2.0f * (1.0f - coarse_luma) - 1.0f));
-    Expr u_mix = (c_mix + cur_luma) * 0.5f;
-    Expr s_mix = pixcake_detail::curve_lut_row_norm(curves_tbl, 3, u_mix);
-    Expr moist_mix = select(moist_w > 0.0f, 1.0f - s_mix, 0.0f);
-    Expr beauty_luma = clamp(cur_luma + (1.0f - cur_luma) * 0.08f, 0.0f, 1.0f);
-    Tuple hydrated = moisturizing::process(
-        base_glow[0], base_glow[1], base_glow[2], Expr(1.0f), moist_w,
-        moist_mix, beauty_luma, glow_deg * 0.28f, all_skin);
+    Expr Y_ref = lets.bind(
+        (0.299f * cast<float>(skin_ref_u8(bx, by, 0)) +
+         0.587f * cast<float>(skin_ref_u8(bx, by, 1)) +
+         0.114f * cast<float>(skin_ref_u8(bx, by, 2))) *
+            (1.0f / 255.0f),
+        "wg_Yr");
+    Expr Y_wide = lets.bind(
+        (0.299f * cast<float>(skin_wide_u8(bx, by, 0)) +
+         0.587f * cast<float>(skin_wide_u8(bx, by, 1)) +
+         0.114f * cast<float>(skin_wide_u8(bx, by, 2))) *
+            (1.0f / 255.0f),
+        "wg_Yw");
+    Expr Y_dom = lets.bind(
+        0.299f * skin_dom_f32(dom_idx, 0, 0) +
+            0.587f * skin_dom_f32(dom_idx, 0, 1) +
+            0.114f * skin_dom_f32(dom_idx, 0, 2),
+        "wg_Yd");
+    Expr dom_conf = lets.bind(skin_dom_f32(dom_idx, 0, 3), "wg_dc");
+    Expr Y_env = lets.bind(lerp(Y_wide, Y_dom, 0.30f * dom_conf), "wg_Ye");
 
-    Expr hyd_ch = select(c == 0, hydrated[0], c == 1, hydrated[1], hydrated[2]);
-    water_u8(x, y, c) = select(
-        glow_deg > 0.0f && all_skin_u8 > 0, byte_from_unit(hyd_ch),
-        pre_smooth_u8(bx, by, clamp(c, 0, 2)));
+    auto smoothstep_f = [](Expr e0, Expr e1, Expr v) -> Expr {
+      Expr t = clamp((v - e0) / (e1 - e0), 0.0f, 1.0f);
+      return t * t * (3.0f - 2.0f * t);
+    };
+    Expr hl_broad = lets.bind(
+        smoothstep_f(Expr(-0.005f), Expr(0.105f), Y_ref - Y_env) *
+            smoothstep_f(Expr(0.22f), Expr(0.62f), Y_ref),
+        "wg_hb");
+    Expr hl_spec = lets.bind(
+        smoothstep_f(Expr(0.025f), Expr(0.135f), Y_fine - Y_env) *
+            smoothstep_f(Expr(0.38f), Expr(0.78f), Y_fine),
+        "wg_hs");
+
+    Expr sh1 = lets.bind(clamp(1.0f - 0.52f * Y * Y, 0.08f, 1.0f), "wg_sh1");
+    Expr sh2 = lets.bind(clamp(1.0f - 0.68f * Y * Y, 0.05f, 1.0f), "wg_sh2");
+    Expr luma_lift = lets.bind(
+        (0.135f * hl_broad * sh1 + 0.110f * hl_spec * sh2 +
+         0.020f * Y * (1.0f - Y)) *
+            glow_deg,
+        "wg_ll");
+    Expr pos_micro = lets.bind(
+        max(Y - Y_fine, 0.0f) * (0.45f * hl_spec + 0.18f * hl_broad) *
+            glow_deg * sh2,
+        "wg_pm");
+    Expr total_lift = lets.bind(luma_lift + pos_micro, "wg_tl");
+    Expr ratio = lets.bind(clamp((Y + total_lift) / max(Y, 1e-3f), 1.0f, 1.45f),
+                           "wg_rat");
+    Expr pearl_w = lets.bind(clamp(0.28f + 0.32f * hl_spec, 0.0f, 0.65f),
+                             "wg_pw");
+
+    Expr cc = clamp(c, 0, 2);
+    Expr base_ch = select(cc == 0, r0, cc == 1, g0, b0);
+    Expr chroma_lit = clamp(base_ch * ratio, 0.0f, 1.0f);
+    Expr pearl_lit = clamp(base_ch + total_lift, 0.0f, 1.0f);
+    Expr lit = lerp(chroma_lit, pearl_lit, pearl_w);
+    Expr out_ch = lerp(base_ch, lit, all_skin);
+    water_u8(x, y, c) = lets.finish(select(
+        glow_deg > 0.0f && all_skin_u8 > 0, byte_from_unit(out_ch),
+        pre_smooth_u8(bx, by, cc)));
   }
   push_stage_3d(water_u8, cw, ch, 3);
 
@@ -1400,11 +1539,10 @@ build_pixcake_beauty(const PixcakeBeautyInputs &in) {
     }
 
     // Perceptual Skin Color Unification:
-    // 1) Separate low-freq base tone (fine_c) from micro-pore detail (deoiled - fine_c)
-    //    so skin texture stays 100% crisp.
-    // 2) Align low-freq chroma/hue toward healthy global FrameDominant + wide regional
-    //    skin target (and bridge body skin toward healthy face skin when present).
-    // 3) Softly level low-freq luminance unevenness against the wide skin envelope.
+    // - Face skin: preserve micro-pores while evening regional face blotches.
+    // - Body skin (#29): Per-Person Robust-Median CIELAB Face->Body transfer with
+    //   highlight/shadow bell guard, mild intra-body chroma blotch leveling, and
+    //   100% high-frequency pore retention.
     Expr fdom_r = lets.bind(skin_dom_f32(0, 0, 0), "du_fdr");
     Expr fdom_g = lets.bind(skin_dom_f32(0, 0, 1), "du_fdg");
     Expr fdom_b = lets.bind(skin_dom_f32(0, 0, 2), "du_fdb");
@@ -1415,18 +1553,9 @@ build_pixcake_beauty(const PixcakeBeautyInputs &in) {
     Expr bdom_conf = lets.bind(skin_dom_f32(1, 0, 3), "du_bdc");
     std::array<Expr, 3> face_dom{fdom_r, fdom_g, fdom_b};
     std::array<Expr, 3> body_dom_raw{bdom_r, bdom_g, bdom_b};
-    std::array<Expr, 3> body_dom_harm;
-    for (int k = 0; k < 3; ++k) {
-      body_dom_harm[k] = lets.bind(
-          lerp(body_dom_raw[k], face_dom[k], 0.58f * fdom_conf), "du_bdh");
-    }
     Expr fdom_y = lets.bind(
         0.299f * face_dom[0] + 0.587f * face_dom[1] + 0.114f * face_dom[2],
         "du_fdy");
-    Expr bharm_y = lets.bind(
-        0.299f * body_dom_harm[0] + 0.587f * body_dom_harm[1] +
-            0.114f * body_dom_harm[2],
-        "du_bhy");
     Expr wide_y = lets.bind(
         0.299f * wide_c[0] + 0.587f * wide_c[1] + 0.114f * wide_c[2],
         "du_wy");
@@ -1438,34 +1567,110 @@ build_pixcake_beauty(const PixcakeBeautyInputs &in) {
 
     Expr face_w = lets.bind(face_m * face_unif_deg, "du_fw");
     Expr body_w = lets.bind(body_m * body_unif_deg, "du_bw");
-    Expr unif_w = lets.bind(clamp(face_w + body_w, 0.0f, 1.0f), "du_uw");
-    Expr is_face_ratio = lets.bind(
-        select(face_w + body_w > 1e-5f,
-               face_w / max(face_w + body_w, 1e-5f), 0.5f),
-        "du_ifr");
 
-    Expr t_face_y =
-        lerp(lerp(ref_y, wide_y, 0.70f), fdom_y, 0.30f * fdom_conf);
-    Expr t_body_y =
-        lerp(lerp(ref_y, wide_y, 0.70f), bharm_y,
-             0.36f * max(bdom_conf, fdom_conf));
-    Expr target_y = lerp(t_body_y, t_face_y, is_face_ratio);
-    Expr unified_y = lets.bind(
-        base_y + clamp(target_y - base_y, -0.18f, 0.22f) * 0.68f, "du_uy");
+    auto srgb_to_lab = [&](const std::array<Expr, 3> &srgb) -> std::array<Expr, 3> {
+      Expr lr = lets.bind(to_linear(srgb[0]), "lb_lr");
+      Expr lg = lets.bind(to_linear(srgb[1]), "lb_lg");
+      Expr lb = lets.bind(to_linear(srgb[2]), "lb_lb");
+      Expr xn = lets.bind((0.412453f * lr + 0.357580f * lg + 0.180423f * lb) * (1.0f / 0.950456f), "lb_xn");
+      Expr yn = lets.bind( 0.212671f * lr + 0.715160f * lg + 0.072169f * lb, "lb_yn");
+      Expr zn = lets.bind((0.019334f * lr + 0.119193f * lg + 0.950227f * lb) * (1.0f / 1.088754f), "lb_zn");
+      auto f_lab = [&](Expr t) {
+        Expr tp = max(t, 0.0f);
+        return select(tp > 0.008856f, pow(max(tp, 1e-6f), 1.0f / 3.0f),
+                      7.787f * tp + (16.0f / 116.0f));
+      };
+      Expr fx = lets.bind(f_lab(xn), "lb_fx");
+      Expr fy = lets.bind(f_lab(yn), "lb_fy");
+      Expr fz = lets.bind(f_lab(zn), "lb_fz");
+      return {lets.bind(116.0f * fy - 16.0f, "lb_L"),
+              lets.bind(500.0f * (fx - fy), "lb_a"),
+              lets.bind(200.0f * (fy - fz), "lb_b")};
+    };
+    auto lab_to_srgb = [&](Expr L, Expr a, Expr b) -> std::array<Expr, 3> {
+      Expr fy = lets.bind((L + 16.0f) * (1.0f / 116.0f), "il_fy");
+      Expr fx = lets.bind(fy + a * (1.0f / 500.0f), "il_fx");
+      Expr fz = lets.bind(fy - b * (1.0f / 200.0f), "il_fz");
+      auto finv = [](Expr u) {
+        return select(u > 0.206893f, u * u * u, (u - 16.0f / 116.0f) * (1.0f / 7.787f));
+      };
+      Expr X = lets.bind(finv(fx) * 0.950456f, "il_X");
+      Expr Y = lets.bind(finv(fy), "il_Y");
+      Expr Z = lets.bind(finv(fz) * 1.088754f, "il_Z");
+      Expr lr = clamp( 3.240479f * X - 1.537150f * Y - 0.498535f * Z, 0.0f, 1.0f);
+      Expr lg = clamp(-0.969256f * X + 1.875992f * Y + 0.041556f * Z, 0.0f, 1.0f);
+      Expr lb = clamp( 0.055648f * X - 0.204043f * Y + 1.057311f * Z, 0.0f, 1.0f);
+      return {lets.bind(linear_to_srgb(lr), "il_sr"),
+              lets.bind(linear_to_srgb(lg), "il_sg"),
+              lets.bind(linear_to_srgb(lb), "il_sb")};
+    };
+
+    // Resolve per-person CIELAB transfer deltas (from host robust medians if provided,
+    // else fallback to in-graph CIELAB face/body dominant deltas).
+    Expr pair_conf = lets.bind(fdom_conf * bdom_conf, "du_pc");
+    auto fdom_lab = srgb_to_lab(face_dom);
+    auto bdom_lab = srgb_to_lab(body_dom_raw);
+    Expr fb_dL = lets.bind(clamp((fdom_lab[0] - bdom_lab[0]) * 0.72f, -14.12f, 14.12f) * pair_conf, "du_fdl");
+    Expr fb_da = lets.bind(clamp((fdom_lab[1] - bdom_lab[1]) * 0.85f, -18.0f, 18.0f) * pair_conf, "du_fda");
+    Expr fb_db = lets.bind(clamp((fdom_lab[2] - bdom_lab[2]) * 0.85f, -22.0f, 22.0f) * pair_conf, "du_fdb");
+
+    Expr host_g_conf = in.body_unify_deltas[4][3].defined() ? in.body_unify_deltas[4][3] : Expr(0.0f);
+    Expr host_g_dL = in.body_unify_deltas[4][0].defined() ? in.body_unify_deltas[4][0] : Expr(0.0f);
+    Expr host_g_da = in.body_unify_deltas[4][1].defined() ? in.body_unify_deltas[4][1] : Expr(0.0f);
+    Expr host_g_db = in.body_unify_deltas[4][2].defined() ? in.body_unify_deltas[4][2] : Expr(0.0f);
+
+    Expr p_wsum = Expr(0.0f);
+    Expr p_dL = Expr(0.0f), p_da = Expr(0.0f), p_db = Expr(0.0f);
+    if (in.person_body_weights.defined()) {
+      for (int p = 0; p < 4; ++p) {
+        if (in.body_unify_deltas[p][3].defined()) {
+          Expr wp = lets.bind(in.person_body_weights(bx, by, p) * in.body_unify_deltas[p][3], "du_wp");
+          p_wsum = lets.bind(p_wsum + wp, "du_ws");
+          p_dL = lets.bind(p_dL + wp * in.body_unify_deltas[p][0], "du_pdl");
+          p_da = lets.bind(p_da + wp * in.body_unify_deltas[p][1], "du_pda");
+          p_db = lets.bind(p_db + wp * in.body_unify_deltas[p][2], "du_pdb");
+        }
+      }
+    }
+    Expr use_person = lets.bind(p_wsum > 1e-4f, "du_up");
+    Expr use_host_g = lets.bind(host_g_conf > 0.5f, "du_uhg");
+    Expr inv_pw = lets.bind(1.0f / max(p_wsum, 1e-4f), "du_ipw");
+    Expr body_dL = lets.bind(select(use_person, p_dL * inv_pw, use_host_g, host_g_dL, fb_dL), "du_bdl");
+    Expr body_da = lets.bind(select(use_person, p_da * inv_pw, use_host_g, host_g_da, fb_da), "du_bda");
+    Expr body_db = lets.bind(select(use_person, p_db * inv_pw, use_host_g, host_g_db, fb_db), "du_bdb");
+
+    auto fine_lab = srgb_to_lab({fine_c[0], fine_c[1], fine_c[2]});
+    auto wide_lab = srgb_to_lab({wide_c[0], wide_c[1], wide_c[2]});
+    Expr Ln = lets.bind(clamp(fine_lab[0] * 0.01f, 0.0f, 1.0f), "du_ln");
+    Expr l_guard = lets.bind(clamp(4.0f * Ln * (1.0f - Ln), 0.25f, 1.0f), "du_lg");
+    Expr c_guard = lets.bind(0.40f + 0.60f * l_guard, "du_cg");
+    Expr out_L = lets.bind(clamp(fine_lab[0] + body_dL * l_guard, 0.0f, 100.0f), "du_oL");
+    Expr out_a = lets.bind(fine_lab[1] + body_da * c_guard + 0.22f * clamp(wide_lab[1] - fine_lab[1], -12.0f, 12.0f), "du_oa");
+    Expr out_b = lets.bind(fine_lab[2] + body_db * c_guard + 0.22f * clamp(wide_lab[2] - fine_lab[2], -14.0f, 14.0f), "du_ob");
+    auto body_low_rgb = lab_to_srgb(out_L, out_a, out_b);
+
+    // Face skin harmonization (existing shading-preserving regional evening).
+    Expr hl_guard = lets.bind(clamp(1.0f - 0.55f * base_y * base_y, 0.25f, 1.0f), "du_hlg");
+    Expr face_y_out = lets.bind(
+        clamp(base_y + 0.22f * clamp(lerp(ref_y, wide_y, 0.5f) - base_y, -0.08f, 0.10f) * hl_guard,
+              0.0f, 1.0f),
+        "du_fyo");
+    Expr safe_by = lets.bind(max(base_y, 0.06f), "du_sby");
+    Expr safe_wy = lets.bind(max(wide_y, 0.06f), "du_swy");
+    Expr safe_fy = lets.bind(max(fdom_y, 0.08f), "du_sfy");
 
     face_highlight::RGBA after_unif = deoiled;
     for (int k = 0; k < 3; ++k) {
-      Expr face_tc = lerp(wide_c[k] - wide_y, face_dom[k] - fdom_y,
-                          0.68f * fdom_conf);
-      Expr body_tc = lerp(wide_c[k] - wide_y, body_dom_harm[k] - bharm_y,
-                          0.72f * max(bdom_conf, fdom_conf));
-      Expr target_c = lerp(body_tc, face_tc, is_face_ratio);
-      Expr unified_chroma = lerp(fine_c[k] - base_y, target_c, 0.85f);
-      Expr pore = deoiled[k] - fine_c[k];
-      Expr unified_val = clamp(unified_y + unified_chroma + pore, 0.0f, 1.0f);
+      Expr pore = lets.bind(deoiled[k] - fine_c[k], "du_pr");
+      Expr body_val = clamp(body_low_rgb[k] + pore, 0.0f, 1.0f);
+      Expr px_norm = fine_c[k] / safe_by;
+      Expr wide_norm = wide_c[k] / safe_wy;
+      Expr f_norm = face_dom[k] / safe_fy;
+      Expr face_norm = lerp(px_norm, lerp(wide_norm, f_norm, 0.45f * fdom_conf), 0.50f);
+      Expr face_val = clamp(face_y_out * face_norm + pore, 0.0f, 1.0f);
+      Expr after_face = select(face_w > 0.0f, lerp(deoiled[k], face_val, face_w), deoiled[k]);
       after_unif[k] = lets.bind(
-          select(unif_w > 0.0f, lerp(deoiled[k], unified_val, unif_w),
-                 deoiled[k]),
+          select(body_w > 0.0f, lerp(after_face, body_val, body_w), after_face),
           "du_au");
     }
     deoil_unif_u8(x, y, c) = lets.finish(byte_from_unit(
@@ -1473,130 +1678,485 @@ build_pixcake_beauty(const PixcakeBeautyInputs &in) {
   }
   push_stage_3d(deoil_unif_u8, cw, ch, 3);
 
-  // 8. Bidirectional Skin Texture: Guided RetouchTexture (< 0) & SharpnessSkin (> 0).
-  Func tex_guide_u8{"u6_pb_tex_guide"};
+  // 8. Bidirectional Skin Texture:
+  //    - Negative (< 0): 2-pass separable mask-safe edge-preserving surface blur
+  //      for creamy pore softening while keeping facial features crisp.
+  //    - Positive (> 0): 2-pass separable mask-normalized Gaussian positive
+  //      micro-highlight boost for luminous, clean skin texture with zero
+  //      boundary halos and zero dark-dot artifacts.
+  Func tex_sb_h_u8{"u6_pb_tex_sb_h"};
   {
-    auto guide_sampler = [&](const skin_texture::Vec2 &uv) -> skin_texture::Vec4 {
-      Expr ix = bounded_coord(cast<int32_t>(floor(uv[0] + 0.5f)), cw);
-      Expr iy = bounded_coord(cast<int32_t>(floor(uv[1] + 0.5f)), ch);
-      Expr r = cast<float>(deoil_unif_u8(ix, iy, 0)) * (1.0f / 255.0f);
-      Expr g = cast<float>(deoil_unif_u8(ix, iy, 1)) * (1.0f / 255.0f);
-      Expr b = cast<float>(deoil_unif_u8(ix, iy, 2)) * (1.0f / 255.0f);
-      return {r, g, b, 0.299f * r + 0.587f * g + 0.114f * b};
-    };
-    skin_texture::Vec4 g_vec = skin_texture::guide(
-        guide_sampler, {cast<float>(x), cast<float>(y)}, Expr(0.065f),
-        {Expr(1.0f), Expr(1.0f)}, 3, Expr(1.0f / 9.0f));
-    tex_guide_u8(x, y, c) = byte_from_unit(
-        select(c == 0, g_vec[0], c == 1, g_vec[1], c == 2, g_vec[2], g_vec[3]));
+    pixcake_detail::ExprLets lets;
+    Expr bx = lets.bind(bounded_coord(x, cw), "sbh_bx");
+    Expr by = lets.bind(bounded_coord(y, ch), "sbh_by");
+    Expr skin_m_u8 = lets.bind(
+        max(in.masks_u8(bx, by, 0), in.masks_u8(bx, by, 1)), "sbh_mu8");
+    Expr cc = clamp(c, 0, 2);
+    Expr step = lets.bind(
+        clamp(sqrt(cast<float>(cw) * cast<float>(ch)) * (1.23f / 1024.0f),
+              0.95f, 1.95f),
+        "sbh_step");
+    Expr cv = lets.bind(
+        cast<float>(deoil_unif_u8(bx, by, cc)) * (1.0f / 255.0f), "sbh_cv");
+    Expr sum = cv;
+    Expr norm = Expr(1.0f);
+    for (int d = 1; d <= 4; ++d) {
+      for (int sgn = -1; sgn <= 1; sgn += 2) {
+        Expr fx = cast<float>(x) + Expr(static_cast<float>(sgn * d)) * step;
+        Expr ix = cast<int32_t>(floor(fx));
+        Expr tx = fx - floor(fx);
+        Expr x0 = bounded_coord(ix, cw);
+        Expr x1 = bounded_coord(ix + 1, cw);
+        Expr v0 = cast<float>(deoil_unif_u8(x0, by, cc)) * (1.0f / 255.0f);
+        Expr v1 = cast<float>(deoil_unif_u8(x1, by, cc)) * (1.0f / 255.0f);
+        Expr nb_v = lerp(v0, v1, tx);
+        Expr m0 = cast<float>(max(in.masks_u8(x0, by, 0), in.masks_u8(x0, by, 1))) *
+                  (1.0f / 255.0f);
+        Expr m1 = cast<float>(max(in.masks_u8(x1, by, 0), in.masks_u8(x1, by, 1))) *
+                  (1.0f / 255.0f);
+        Expr nb_m = lerp(m0, m1, tx);
+        Expr wt = nb_m * max(0.0f, 1.0f - abs(cv - nb_v) * 10.45f);
+        sum = sum + wt * nb_v;
+        norm = norm + wt;
+      }
+    }
+    Expr out_v = sum / max(norm, 1e-4f);
+    tex_sb_h_u8(x, y, c) = lets.finish(select(
+        surface_blur_needed && skin_m_u8 > 0, byte_from_unit(out_v),
+        deoil_unif_u8(bx, by, cc)));
   }
-  push_stage_3d(tex_guide_u8, cw, ch, 4);
+  push_stage_3d(tex_sb_h_u8, cw, ch, 3);
 
   Func tex_soft_u8{"u6_pb_tex_soft"};
   {
-    Expr bx = bounded_coord(x, cw), by = bounded_coord(y, ch);
-    Expr face_m_u8 = in.masks_u8(bx, by, 0);
-    Expr face_m = cast<float>(face_m_u8) * (1.0f / 255.0f);
-    auto base_vec4 = load_rgb_f32(deoil_unif_u8, bx, by);
-    auto mean_at = [&](const skin_texture::Vec2 &uv) -> skin_texture::Vec4 {
-      Expr ix = bounded_coord(cast<int32_t>(floor(uv[0] + 0.5f)), cw);
-      Expr iy = bounded_coord(cast<int32_t>(floor(uv[1] + 0.5f)), ch);
-      return load_rgb_f32(deoil_unif_u8, ix, iy);
-    };
-    skin_texture::Source tex_src{
-        [&](const skin_texture::Vec2 &) -> skin_texture::Vec4 { return base_vec4; },
-        base_vec4, base_vec4, skin_texture::Framebuffer::Texture};
-    auto guide_blur_sampler = [&](const skin_texture::Vec2 &) -> skin_texture::Vec4 {
-      return {cast<float>(tex_guide_u8(bx, by, 0)) * (1.0f / 255.0f),
-              cast<float>(tex_guide_u8(bx, by, 1)) * (1.0f / 255.0f),
-              cast<float>(tex_guide_u8(bx, by, 2)) * (1.0f / 255.0f),
-              cast<float>(tex_guide_u8(bx, by, 3)) * (1.0f / 255.0f)};
-    };
-    auto face_mask_sampler = [&](const skin_texture::Vec2 &) -> skin_texture::Vec4 {
-      return {face_m, face_m, face_m, Expr(1.0f)};
-    };
-    skin_texture::ProcessUniforms tex_u{
-        tex_soft_deg * 0.90f, Expr(0.0f), {Expr(0.5f), Expr(0.5f)},
-        Expr(0.0f), Expr(0.08f), Expr(-0.08f)};
-    skin_texture::Vec4 softened = skin_texture::process_with_mask(
-        tex_src, guide_blur_sampler, mean_at, face_mask_sampler,
-        {cast<float>(x), cast<float>(y)}, tex_u, skin_texture::MaskChannel::R);
-    Expr sv = select(c == 0, softened[0], c == 1, softened[1], softened[2]);
-    tex_soft_u8(x, y, c) = select(
-        tex_soft_deg > 0.0f && face_m_u8 > 0, byte_from_unit(sv),
-        deoil_unif_u8(bx, by, clamp(c, 0, 2)));
+    pixcake_detail::ExprLets lets;
+    Expr bx = lets.bind(bounded_coord(x, cw), "sbv_bx");
+    Expr by = lets.bind(bounded_coord(y, ch), "sbv_by");
+    Expr skin_m_u8 = lets.bind(
+        max(in.masks_u8(bx, by, 0), in.masks_u8(bx, by, 1)), "sbv_mu8");
+    Expr cc = clamp(c, 0, 2);
+    Expr step = lets.bind(
+        clamp(sqrt(cast<float>(cw) * cast<float>(ch)) * (1.23f / 1024.0f),
+              0.95f, 1.95f),
+        "sbv_step");
+    Expr cv = lets.bind(
+        cast<float>(tex_sb_h_u8(bx, by, cc)) * (1.0f / 255.0f), "sbv_cv");
+    Expr sum = cv;
+    Expr norm = Expr(1.0f);
+    for (int d = 1; d <= 4; ++d) {
+      for (int sgn = -1; sgn <= 1; sgn += 2) {
+        Expr fy = cast<float>(y) + Expr(static_cast<float>(sgn * d)) * step;
+        Expr iy = cast<int32_t>(floor(fy));
+        Expr ty = fy - floor(fy);
+        Expr y0 = bounded_coord(iy, ch);
+        Expr y1 = bounded_coord(iy + 1, ch);
+        Expr v0 = cast<float>(tex_sb_h_u8(bx, y0, cc)) * (1.0f / 255.0f);
+        Expr v1 = cast<float>(tex_sb_h_u8(bx, y1, cc)) * (1.0f / 255.0f);
+        Expr nb_v = lerp(v0, v1, ty);
+        Expr m0 = cast<float>(max(in.masks_u8(bx, y0, 0), in.masks_u8(bx, y0, 1))) *
+                  (1.0f / 255.0f);
+        Expr m1 = cast<float>(max(in.masks_u8(bx, y1, 0), in.masks_u8(bx, y1, 1))) *
+                  (1.0f / 255.0f);
+        Expr nb_m = lerp(m0, m1, ty);
+        Expr wt = nb_m * max(0.0f, 1.0f - abs(cv - nb_v) * 10.45f);
+        sum = sum + wt * nb_v;
+        norm = norm + wt;
+      }
+    }
+    Expr blurred_v = sum / max(norm, 1e-4f);
+    tex_soft_u8(x, y, c) = lets.finish(select(
+        surface_blur_needed && skin_m_u8 > 0, byte_from_unit(blurred_v),
+        deoil_unif_u8(bx, by, cc)));
   }
   push_stage_3d(tex_soft_u8, cw, ch, 3);
+
+  Func tex_hp_h_u8{"u6_pb_tex_hp_h"};
+  {
+    pixcake_detail::ExprLets lets;
+    Expr bx = lets.bind(bounded_coord(x, cw), "thh_bx");
+    Expr by = lets.bind(bounded_coord(y, ch), "thh_by");
+    Expr skin_m_u8 = lets.bind(
+        max(in.masks_u8(bx, by, 0), in.masks_u8(bx, by, 1)), "thh_mu8");
+    Expr skin_m = lets.bind(cast<float>(skin_m_u8) * (1.0f / 255.0f), "thh_m");
+    Expr cc = clamp(c, 0, 2);
+    Expr step = lets.bind(
+        clamp(sqrt(cast<float>(cw) * cast<float>(ch)) * (1.0f / 1200.0f),
+              0.80f, 1.45f),
+        "thh_step");
+    Expr cv = lets.bind(
+        cast<float>(deoil_unif_u8(bx, by, cc)) * (1.0f / 255.0f), "thh_cv");
+    constexpr float gw[7] = {1.0f, 0.9382f, 0.7748f, 0.5633f,
+                             0.3605f, 0.2030f, 0.1007f};
+    Expr sum = cv * max(skin_m, 1e-4f);
+    Expr norm = max(skin_m, 1e-4f);
+    for (int d = 1; d <= 6; ++d) {
+      for (int sgn = -1; sgn <= 1; sgn += 2) {
+        Expr fx = cast<float>(x) + Expr(static_cast<float>(sgn * d)) * step;
+        Expr ix = cast<int32_t>(floor(fx));
+        Expr tx = fx - floor(fx);
+        Expr x0 = bounded_coord(ix, cw);
+        Expr x1 = bounded_coord(ix + 1, cw);
+        Expr v0 = cast<float>(deoil_unif_u8(x0, by, cc)) * (1.0f / 255.0f);
+        Expr v1 = cast<float>(deoil_unif_u8(x1, by, cc)) * (1.0f / 255.0f);
+        Expr nb_v = lerp(v0, v1, tx);
+        Expr m0 = cast<float>(max(in.masks_u8(x0, by, 0), in.masks_u8(x0, by, 1))) *
+                  (1.0f / 255.0f);
+        Expr m1 = cast<float>(max(in.masks_u8(x1, by, 0), in.masks_u8(x1, by, 1))) *
+                  (1.0f / 255.0f);
+        Expr wt = Expr(gw[d]) * lerp(m0, m1, tx);
+        sum = sum + wt * nb_v;
+        norm = norm + wt;
+      }
+    }
+    Expr out_v = sum / max(norm, 1e-4f);
+    tex_hp_h_u8(x, y, c) = lets.finish(select(
+        tex_sharp_deg > 0.0f && skin_m_u8 > 0, byte_from_unit(out_v),
+        deoil_unif_u8(bx, by, cc)));
+  }
+  push_stage_3d(tex_hp_h_u8, cw, ch, 3);
 
   Func tex_sharp_u8{"u6_pb_tex_sharp"};
   {
     pixcake_detail::ExprLets lets;
     Expr bx = lets.bind(bounded_coord(x, cw), "ts_bx");
     Expr by = lets.bind(bounded_coord(y, ch), "ts_by");
-    Expr face_m_u8 = lets.bind(in.masks_u8(bx, by, 0), "ts_mu8");
-    Expr face_m = lets.bind(cast<float>(face_m_u8) * (1.0f / 255.0f), "ts_m");
-    // PixCake SharpnessSkin Count468 parameters & area-normalized step.
+    Expr skin_m_u8 = lets.bind(
+        max(in.masks_u8(bx, by, 0), in.masks_u8(bx, by, 1)), "ts_mu8");
+    Expr skin_m = lets.bind(cast<float>(skin_m_u8) * (1.0f / 255.0f), "ts_m");
     Expr step = lets.bind(
-        clamp(sqrt(cast<float>(cw) * cast<float>(ch)) * (0.73f / 1200.0f),
-              1.0f, 3.0f),
+        clamp(sqrt(cast<float>(cw) * cast<float>(ch)) * (1.0f / 1200.0f),
+              0.80f, 1.45f),
         "ts_step");
-    auto sample_bilin_rgba = [&](Expr fx, Expr fy) -> skin_sharpness::RGBA {
-      Expr ix = lets.bind(cast<int32_t>(floor(fx)), "ts_ix");
-      Expr iy = lets.bind(cast<int32_t>(floor(fy)), "ts_iy");
-      Expr tx = lets.bind(fx - floor(fx), "ts_tx");
-      Expr ty = lets.bind(fy - floor(fy), "ts_ty");
-      Expr x0 = lets.bind(bounded_coord(ix, cw), "ts_x0");
-      Expr x1 = lets.bind(bounded_coord(ix + 1, cw), "ts_x1");
-      Expr y0 = lets.bind(bounded_coord(iy, ch), "ts_y0");
-      Expr y1 = lets.bind(bounded_coord(iy + 1, ch), "ts_y1");
-      skin_sharpness::RGBA out;
-      for (int ch_idx = 0; ch_idx < 3; ++ch_idx) {
-        Expr t = lerp(cast<float>(deoil_unif_u8(x0, y0, ch_idx)),
-                      cast<float>(deoil_unif_u8(x1, y0, ch_idx)), tx);
-        Expr b = lerp(cast<float>(deoil_unif_u8(x0, y1, ch_idx)),
-                      cast<float>(deoil_unif_u8(x1, y1, ch_idx)), tx);
-        out[ch_idx] = lets.bind(lerp(t, b, ty) * (1.0f / 255.0f), "ts_s");
+    Expr cr = lets.bind(
+        cast<float>(deoil_unif_u8(bx, by, 0)) * (1.0f / 255.0f), "ts_cr");
+    Expr cg = lets.bind(
+        cast<float>(deoil_unif_u8(bx, by, 1)) * (1.0f / 255.0f), "ts_cg");
+    Expr cb = lets.bind(
+        cast<float>(deoil_unif_u8(bx, by, 2)) * (1.0f / 255.0f), "ts_cb");
+    Expr luma = lets.bind(0.299f * cr + 0.587f * cg + 0.114f * cb, "ts_l");
+    constexpr float gw[7] = {1.0f, 0.9382f, 0.7748f, 0.5633f,
+                             0.3605f, 0.2030f, 0.1007f};
+    Expr w0 = max(skin_m, 1e-4f);
+    Expr sr = cast<float>(tex_hp_h_u8(bx, by, 0)) * (1.0f / 255.0f) * w0;
+    Expr sg = cast<float>(tex_hp_h_u8(bx, by, 1)) * (1.0f / 255.0f) * w0;
+    Expr sb = cast<float>(tex_hp_h_u8(bx, by, 2)) * (1.0f / 255.0f) * w0;
+    Expr sn = w0;
+    for (int d = 1; d <= 6; ++d) {
+      for (int sgn = -1; sgn <= 1; sgn += 2) {
+        Expr fy = cast<float>(y) + Expr(static_cast<float>(sgn * d)) * step;
+        Expr iy = cast<int32_t>(floor(fy));
+        Expr ty = fy - floor(fy);
+        Expr y0 = bounded_coord(iy, ch);
+        Expr y1 = bounded_coord(iy + 1, ch);
+        Expr m0 = cast<float>(max(in.masks_u8(bx, y0, 0), in.masks_u8(bx, y0, 1))) *
+                  (1.0f / 255.0f);
+        Expr m1 = cast<float>(max(in.masks_u8(bx, y1, 0), in.masks_u8(bx, y1, 1))) *
+                  (1.0f / 255.0f);
+        Expr wt = Expr(gw[d]) * lerp(m0, m1, ty);
+        Expr vr = lerp(cast<float>(tex_hp_h_u8(bx, y0, 0)),
+                       cast<float>(tex_hp_h_u8(bx, y1, 0)), ty) *
+                  (1.0f / 255.0f);
+        Expr vg = lerp(cast<float>(tex_hp_h_u8(bx, y0, 1)),
+                       cast<float>(tex_hp_h_u8(bx, y1, 1)), ty) *
+                  (1.0f / 255.0f);
+        Expr vb = lerp(cast<float>(tex_hp_h_u8(bx, y0, 2)),
+                       cast<float>(tex_hp_h_u8(bx, y1, 2)), ty) *
+                  (1.0f / 255.0f);
+        sr = sr + wt * vr;
+        sg = sg + wt * vg;
+        sb = sb + wt * vb;
+        sn = sn + wt;
       }
-      out[3] = Expr(1.0f);
-      return out;
-    };
-    constexpr float dx9[9] = {0.f, -1.f, 1.f, 0.f, 0.f, 1.f, -1.f, -1.f, 1.f};
-    constexpr float dy9[9] = {0.f, 0.f, 0.f, -1.f, 1.f, 1.f, -1.f, 1.f, -1.f};
-    skin_sharpness::GaussSamples gauss_taps;
-    gauss_taps[0] = lets.bind_array(load_rgb_f32(deoil_unif_u8, bx, by), "ts_c");
-    for (int k = 1; k < 9; ++k) {
-      gauss_taps[k] = sample_bilin_rgba(cast<float>(x) + dx9[k] * step,
-                                        cast<float>(y) + dy9[k] * step);
     }
-    skin_sharpness::RGBA gauss_blur =
-        lets.bind_array(skin_sharpness::simple_gauss(gauss_taps), "ts_gb");
-    skin_sharpness::RGBA sharpened = skin_sharpness::enhance(
-        gauss_taps[0], gauss_taps[0], gauss_blur, face_m,
-        skin_sharpness::Uniforms{tex_sharp_deg * 0.85f, Expr(0.0f), Expr(4.68f)});
-    Expr sv = select(c == 0, sharpened[0], c == 1, sharpened[1], sharpened[2]);
+    Expr inv_sn = lets.bind(1.0f / max(sn, 1e-4f), "ts_isn");
+    Expr dr = lets.bind(cr - sr * inv_sn, "ts_dr");
+    Expr dg = lets.bind(cg - sg * inv_sn, "ts_dg");
+    Expr db = lets.bind(cb - sb * inv_sn, "ts_db");
+    Expr diff_l = lets.bind(0.299f * dr + 0.587f * dg + 0.114f * db, "ts_dl");
+    Expr diff_ch = select(c == 0, dr, c == 1, dg, db);
+    Expr diff_mix = lets.bind(0.55f * diff_l + 0.45f * diff_ch, "ts_dm");
+    // Asymmetric positive-dominant micro-ridge lift: bright skin micro-sheen pops
+    // cleanly while negative micro-shadows are heavily attenuated to prevent
+    // dark speckled pore artifacts.
+    Expr pos_d = max(diff_mix - 0.0010f, 0.0f);
+    Expr neg_d = max(-diff_mix - 0.0020f, 0.0f);
+    Expr edge_guard = lets.bind(
+        exp(-(diff_l * diff_l) * (1.0f / (0.095f * 0.095f))), "ts_eg");
+    Expr hl_guard = lets.bind(1.0f - 0.45f * luma * luma, "ts_hg");
+    Expr delta = lets.bind(
+        clamp(tex_sharp_deg * skin_m * edge_guard * hl_guard *
+                  (1.30f * pos_d - 0.08f * neg_d),
+              -0.025f, 0.095f),
+        "ts_del");
+    Expr base_v = select(c == 0, cr, c == 1, cg, cb);
+    Expr sv = clamp(base_v + delta, 0.0f, 1.0f);
     tex_sharp_u8(x, y, c) = lets.finish(select(
-        tex_sharp_deg > 0.0f && face_m_u8 > 0, byte_from_unit(sv),
+        tex_sharp_deg > 0.0f && skin_m_u8 > 0, byte_from_unit(sv),
         deoil_unif_u8(bx, by, clamp(c, 0, 2))));
   }
   push_stage_3d(tex_sharp_u8, cw, ch, 3);
 
-  // 9. SkinRetuneBrightness (SkinRetuneBrightness.frag) highlight-safe radiance.
+  // 9. Post-texture skin finishing:
+  //    (a) Merge skin texture output (tex_out_u8).
+  //    (b) High/Low Frequency Separation smooth (#22) using triangular decomposition
+  //        (decomp_r=6) + separable mask-safe edge-preserving surface blur (low_r=14,
+  //        low_range=15) + encoded-high detail reconstruction (hlfreq.h).
+  //    (c) Moisturizing (#24) runs via exact 5-level directional smooth in source_bridge.
+  //    (d) Micro-pore skin clarity (#27) via skin_sharpness.h (FixedSize=2000,
+  //        SimpleGauss R=0.73, factor=4.68, threshold=0.0025).
+  Func tex_out_u8{"u6_pb_tex_out"};
+  {
+    pixcake_detail::ExprLets lets;
+    Expr bx = lets.bind(bounded_coord(x, cw), "to_bx");
+    Expr by = lets.bind(bounded_coord(y, ch), "to_by");
+    Expr cc = clamp(c, 0, 2);
+    Expr skin_m_u8 = lets.bind(
+        max(in.masks_u8(bx, by, 0), in.masks_u8(bx, by, 1)), "to_smu8");
+    Expr skin_m = lets.bind(cast<float>(skin_m_u8) * (1.0f / 255.0f), "to_sm");
+    Expr d_k = cast<float>(deoil_unif_u8(bx, by, cc)) * (1.0f / 255.0f);
+    Expr s_k = cast<float>(tex_soft_u8(bx, by, cc)) * (1.0f / 255.0f);
+    Expr sh_k = cast<float>(tex_sharp_u8(bx, by, cc)) * (1.0f / 255.0f);
+    Expr tex_k = select(
+        skin_m_u8 == 0, d_k,
+        tex_soft_deg > 0.0f, lerp(d_k, s_k, skin_m * tex_soft_deg * 0.56f),
+        tex_sharp_deg > 0.0f, sh_k,
+        d_k);
+    tex_out_u8(x, y, c) = lets.finish(byte_from_unit(tex_k));
+  }
+  push_stage_3d(tex_out_u8, cw, ch, 3);
+
+  // Unified face (#22) + body (#23) high/low frequency separation smooth stage.
+  // Shares one separable decomposition + surface-blur pipeline (zero extra AOT bloat)
+  // while keeping face (ch=0) and body (ch=1) degrees and masks 100% independent.
+  auto build_hlfreq_stage = [&](const std::string &prefix, const Func &src_u8,
+                                float base_decomp_r, float base_low_r,
+                                float base_low_range) -> Func {
+    Expr any_hl = face_hl_deg > 0.0f || body_hl_deg > 0.0f;
+    Expr hl_scale = clamp(cast<float>(min(cw, ch)) * (1.0f / 1024.0f), 0.75f, 4.0f);
+    Expr dec_step = clamp(cast<float>(base_decomp_r) * (1.0f / 6.0f) * hl_scale, 0.75f, 4.5f);
+    auto hl_mask_at = [&](Expr px, Expr py) -> Expr {
+      Expr fm = select(face_hl_deg > 0.0f, in.masks_u8(px, py, 0), cast<uint8_t>(0));
+      Expr bm = select(body_hl_deg > 0.0f, in.masks_u8(px, py, 1), cast<uint8_t>(0));
+      return max(fm, bm);
+    };
+
+    // 1) Triangular lowpass decomposition (13-tap separable, radius=6 at 1024px).
+    Func dec_h{prefix + "_dec_h"};
+    {
+      pixcake_detail::ExprLets lets;
+      Expr bx = lets.bind(bounded_coord(x, cw), "dh_bx");
+      Expr by = lets.bind(bounded_coord(y, ch), "dh_by");
+      Expr cc = clamp(c, 0, 2);
+      Expr m_u8 = lets.bind(hl_mask_at(bx, by), "dh_m");
+      Expr active = lets.bind(any_hl && m_u8 > 0, "dh_act");
+      Expr num = Expr(0.0f);
+      for (int k = -6; k <= 6; ++k) {
+        const float w = static_cast<float>(7 - std::abs(k)) * (1.0f / 49.0f);
+        Expr sx = bounded_coord(cast<int32_t>(round(cast<float>(x) + Expr(static_cast<float>(k)) * dec_step)), cw);
+        num = num + Expr(w) * cast<float>(src_u8(sx, by, cc));
+      }
+      dec_h(x, y, c) = lets.finish(select(
+          active, cast<uint8_t>(clamp(cast<int32_t>(round(num)), 0, 255)),
+          src_u8(bx, by, cc)));
+    }
+    push_stage_3d(dec_h, cw, ch, 3);
+
+    Func dec_v{prefix + "_dec_v"};
+    {
+      pixcake_detail::ExprLets lets;
+      Expr bx = lets.bind(bounded_coord(x, cw), "dv_bx");
+      Expr by = lets.bind(bounded_coord(y, ch), "dv_by");
+      Expr cc = clamp(c, 0, 2);
+      Expr m_u8 = lets.bind(hl_mask_at(bx, by), "dv_m");
+      Expr active = lets.bind(any_hl && m_u8 > 0, "dv_act");
+      Expr num = Expr(0.0f);
+      for (int k = -6; k <= 6; ++k) {
+        const float w = static_cast<float>(7 - std::abs(k)) * (1.0f / 49.0f);
+        Expr sy = bounded_coord(cast<int32_t>(round(cast<float>(y) + Expr(static_cast<float>(k)) * dec_step)), ch);
+        num = num + Expr(w) * cast<float>(dec_h(bx, sy, cc));
+      }
+      dec_v(x, y, c) = lets.finish(select(
+          active, cast<uint8_t>(clamp(cast<int32_t>(round(num)), 0, 255)),
+          src_u8(bx, by, cc)));
+    }
+    push_stage_3d(dec_v, cw, ch, 3);
+
+    // 2) Edge-preserving mask-safe surface blur on the bandlimited lowpass layer:
+    //    eff_range = (1 + low_deg) * base_low_range, cutoff = 2.5 * eff_range,
+    //    eff_radius = (1 + low_deg) * base_low_r * hl_scale.
+    Func sb_h{prefix + "_sb_h"};
+    {
+      pixcake_detail::ExprLets lets;
+      Expr bx = lets.bind(bounded_coord(x, cw), "hsbh_bx");
+      Expr by = lets.bind(bounded_coord(y, ch), "hsbh_by");
+      Expr cc = clamp(c, 0, 2);
+      Expr fm_u8 = lets.bind(select(face_hl_deg > 0.0f, in.masks_u8(bx, by, 0), cast<uint8_t>(0)), "hsbh_fm");
+      Expr bm_u8 = lets.bind(select(body_hl_deg > 0.0f, in.masks_u8(bx, by, 1), cast<uint8_t>(0)), "hsbh_bm");
+      Expr m_u8 = lets.bind(max(fm_u8, bm_u8), "hsbh_m");
+      Expr px_low = lets.bind(select(fm_u8 >= bm_u8, face_hl_low_deg, body_hl_low_deg), "hsbh_lo");
+      Expr eff_range = (1.0f + px_low) * Expr(base_low_range);
+      Expr inv_cutoff = lets.bind(1.0f / max(2.5f * eff_range, 1.0f), "hsbh_ic");
+      Expr sb_step = lets.bind(clamp((1.0f + px_low) * Expr(base_low_r) * hl_scale * (1.0f / 7.0f), 1.0f, 12.0f), "hsbh_st");
+      Expr active = lets.bind(any_hl && m_u8 > 0, "hsbh_act");
+      Expr cv = lets.bind(cast<float>(dec_v(bx, by, cc)), "hsbh_cv");
+      Expr sum = cv;
+      Expr norm = Expr(1.0f);
+      for (int d = 1; d <= 7; ++d) {
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+          Expr sx = bounded_coord(cast<int32_t>(round(cast<float>(x) + Expr(static_cast<float>(sgn * d)) * sb_step)), cw);
+          Expr nb_v = cast<float>(dec_v(sx, by, cc));
+          Expr nb_m = cast<float>(hl_mask_at(sx, by)) * (1.0f / 255.0f);
+          Expr rw = max(0.0f, 1.0f - abs(cv - nb_v) * inv_cutoff);
+          Expr wt = (0.04f + 0.96f * nb_m) * rw;
+          sum = sum + wt * nb_v;
+          norm = norm + wt;
+        }
+      }
+      sb_h(x, y, c) = lets.finish(select(
+          active, cast<uint8_t>(clamp(cast<int32_t>(round(sum / max(norm, 1e-4f))), 0, 255)),
+          dec_v(bx, by, cc)));
+    }
+    push_stage_3d(sb_h, cw, ch, 3);
+
+    Func sb_v{prefix + "_sb_v"};
+    {
+      pixcake_detail::ExprLets lets;
+      Expr bx = lets.bind(bounded_coord(x, cw), "hsbv_bx");
+      Expr by = lets.bind(bounded_coord(y, ch), "hsbv_by");
+      Expr cc = clamp(c, 0, 2);
+      Expr fm_u8 = lets.bind(select(face_hl_deg > 0.0f, in.masks_u8(bx, by, 0), cast<uint8_t>(0)), "hsbv_fm");
+      Expr bm_u8 = lets.bind(select(body_hl_deg > 0.0f, in.masks_u8(bx, by, 1), cast<uint8_t>(0)), "hsbv_bm");
+      Expr m_u8 = lets.bind(max(fm_u8, bm_u8), "hsbv_m");
+      Expr px_low = lets.bind(select(fm_u8 >= bm_u8, face_hl_low_deg, body_hl_low_deg), "hsbv_lo");
+      Expr eff_range = (1.0f + px_low) * Expr(base_low_range);
+      Expr inv_cutoff = lets.bind(1.0f / max(2.5f * eff_range, 1.0f), "hsbv_ic");
+      Expr sb_step = lets.bind(clamp((1.0f + px_low) * Expr(base_low_r) * hl_scale * (1.0f / 7.0f), 1.0f, 12.0f), "hsbv_st");
+      Expr active = lets.bind(any_hl && m_u8 > 0, "hsbv_act");
+      Expr cv = lets.bind(cast<float>(sb_h(bx, by, cc)), "hsbv_cv");
+      Expr sum = cv;
+      Expr norm = Expr(1.0f);
+      for (int d = 1; d <= 7; ++d) {
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+          Expr sy = bounded_coord(cast<int32_t>(round(cast<float>(y) + Expr(static_cast<float>(sgn * d)) * sb_step)), ch);
+          Expr nb_v = cast<float>(sb_h(bx, sy, cc));
+          Expr nb_m = cast<float>(hl_mask_at(bx, sy)) * (1.0f / 255.0f);
+          Expr rw = max(0.0f, 1.0f - abs(cv - nb_v) * inv_cutoff);
+          Expr wt = (0.04f + 0.96f * nb_m) * rw;
+          sum = sum + wt * nb_v;
+          norm = norm + wt;
+        }
+      }
+      sb_v(x, y, c) = lets.finish(select(
+          active, cast<uint8_t>(clamp(cast<int32_t>(round(sum / max(norm, 1e-4f))), 0, 255)),
+          sb_h(bx, by, cc)));
+    }
+    push_stage_3d(sb_v, cw, ch, 3);
+
+    // 3) Encoded high-frequency detail reconstruction (hlfreq::apply convention).
+    Func hl_out{prefix + "_out"};
+    {
+      pixcake_detail::ExprLets lets;
+      Expr bx = lets.bind(bounded_coord(x, cw), "hlo_bx");
+      Expr by = lets.bind(bounded_coord(y, ch), "hlo_by");
+      Expr cc = clamp(c, 0, 2);
+      Expr fm_u8 = lets.bind(select(face_hl_deg > 0.0f, in.masks_u8(bx, by, 0), cast<uint8_t>(0)), "hlo_fm");
+      Expr bm_u8 = lets.bind(select(body_hl_deg > 0.0f, in.masks_u8(bx, by, 1), cast<uint8_t>(0)), "hlo_bm");
+      Expr m_u8 = lets.bind(max(fm_u8, bm_u8), "hlo_m");
+      Expr px_deg = lets.bind(select(fm_u8 >= bm_u8, face_hl_deg, body_hl_deg), "hlo_d");
+      Expr px_high = lets.bind(select(fm_u8 >= bm_u8, face_hl_high_deg, body_hl_high_deg), "hlo_hi");
+      Expr orig_u8 = lets.bind(src_u8(bx, by, cc), "hlo_o");
+      Expr base_u8 = lets.bind(dec_v(bx, by, cc), "hlo_b");
+      Expr low_u8 = lets.bind(sb_v(bx, by, cc), "hlo_l");
+      Expr high_u8 = lets.bind(
+          cast<uint8_t>(clamp(cast<int32_t>(round(
+              0.5f * (cast<float>(orig_u8) - cast<float>(base_u8)) + 128.0f)), 0, 255)),
+          "hlo_h");
+      Expr gain = lets.bind(1.0f + (2.0f * px_high - 1.0f), "hlo_g");
+      Expr recon = clamp(cast<float>(low_u8) + 2.0f * (cast<float>(high_u8) - 128.0f) * gain, 0.0f, 255.0f);
+      Expr blended = lerp(cast<float>(orig_u8), recon, px_deg);
+      Expr cov = cast<float>(m_u8) * (1.0f / 255.0f);
+      Expr out_val = lerp(cast<float>(orig_u8), blended, cov);
+      hl_out(x, y, c) = lets.finish(select(
+          px_deg > 0.0f && m_u8 > 0,
+          cast<uint8_t>(clamp(cast<int32_t>(round(out_val)), 0, 255)),
+          orig_u8));
+    }
+    push_stage_3d(hl_out, cw, ch, 3);
+    return hl_out;
+  };
+
+  Func hl_face_u8 = build_hlfreq_stage(
+      "u6_pb_hlf", tex_out_u8, 6.0f, 14.0f, 15.0f);
+
   Func post_u8{"u6_pb_post"};
   {
-    Expr bx = bounded_coord(x, cw), by = bounded_coord(y, ch);
+    pixcake_detail::ExprLets lets;
+    Expr bx = lets.bind(bounded_coord(x, cw), "ps_bx");
+    Expr by = lets.bind(bounded_coord(y, ch), "ps_by");
     Expr cc = clamp(c, 0, 2);
-    Expr face_m_u8 = in.masks_u8(bx, by, 0);
-    Expr body_m_u8 = in.masks_u8(bx, by, 1);
-    Expr pouch_m_u8 = in.masks_u8(bx, by, 2);
-    Expr face_m = cast<float>(face_m_u8) * (1.0f / 255.0f);
+    Expr face_m_u8 = lets.bind(in.masks_u8(bx, by, 0), "ps_fmu8");
+    Expr body_m_u8 = lets.bind(in.masks_u8(bx, by, 1), "ps_bmu8");
+    Expr pouch_m_u8 = lets.bind(in.masks_u8(bx, by, 2), "ps_pmu8");
+    Expr skin_m_u8 = lets.bind(max(face_m_u8, body_m_u8), "ps_smu8");
+    Expr face_m = lets.bind(cast<float>(face_m_u8) * (1.0f / 255.0f), "ps_fm");
+    Expr skin_m = lets.bind(cast<float>(skin_m_u8) * (1.0f / 255.0f), "ps_sm");
 
+    // Area-preserving skin clarity (#27) via skin_sharpness.h:
+    // FixedSize=2000, SimpleGauss R=0.730000019, factor=4.68, threshold=0.0025.
+    Expr run_clarity = lets.bind(
+        abs(clarity_deg) > 0.001f && skin_m_u8 > 0 &&
+            !(in.skip_clarity.defined() && in.skip_clarity > 0.5f),
+        "ps_cla");
+    Expr cl_area = cast<float>(cw) * cast<float>(ch);
+    Expr cl_scale = lets.bind(
+        select(cl_area > 4000000.0f, sqrt(cl_area * (1.0f / 4000000.0f)), 1.0f),
+        "ps_cls");
+    Expr cl_r = lets.bind(0.730000019f * cl_scale, "ps_clr");
+
+    auto bilin_hl = [&](Expr fx, Expr fy, int chan) -> Expr {
+      Expr ix = cast<int32_t>(floor(fx));
+      Expr iy = cast<int32_t>(floor(fy));
+      Expr tx = fx - floor(fx);
+      Expr ty = fy - floor(fy);
+      Expr x0 = bounded_coord(ix, cw), x1 = bounded_coord(ix + 1, cw);
+      Expr y0 = bounded_coord(iy, ch), y1 = bounded_coord(iy + 1, ch);
+      Expr v00 = cast<float>(hl_face_u8(x0, y0, chan));
+      Expr v10 = cast<float>(hl_face_u8(x1, y0, chan));
+      Expr v01 = cast<float>(hl_face_u8(x0, y1, chan));
+      Expr v11 = cast<float>(hl_face_u8(x1, y1, chan));
+      return lerp(lerp(v00, v10, tx), lerp(v01, v11, tx), ty) * (1.0f / 255.0f);
+    };
+
+    skin_sharpness::RGBA cur_rgba{
+        lets.bind(cast<float>(hl_face_u8(bx, by, 0)) * (1.0f / 255.0f), "ps_cr0"),
+        lets.bind(cast<float>(hl_face_u8(bx, by, 1)) * (1.0f / 255.0f), "ps_cr1"),
+        lets.bind(cast<float>(hl_face_u8(bx, by, 2)) * (1.0f / 255.0f), "ps_cr2"),
+        Expr(1.0f)};
+    Expr fx_c = cast<float>(x), fy_c = cast<float>(y);
+    skin_sharpness::GaussSamples g_taps;
+    g_taps[0] = cur_rgba;
+    const float kTapSign[8][2] = {
+        {-1.0f, 0.0f}, {1.0f, 0.0f}, {0.0f, -1.0f}, {0.0f, 1.0f},
+        {1.0f, 1.0f}, {-1.0f, -1.0f}, {-1.0f, 1.0f}, {1.0f, -1.0f}};
+    for (int t = 0; t < 8; ++t) {
+      Expr tx_f = lets.bind(fx_c + Expr(kTapSign[t][0]) * cl_r, "ps_tx");
+      Expr ty_f = lets.bind(fy_c + Expr(kTapSign[t][1]) * cl_r, "ps_ty");
+      g_taps[t + 1] = {
+          lets.bind(bilin_hl(tx_f, ty_f, 0), "ps_gr0"),
+          lets.bind(bilin_hl(tx_f, ty_f, 1), "ps_gr1"),
+          lets.bind(bilin_hl(tx_f, ty_f, 2), "ps_gr2"),
+          Expr(1.0f)};
+    }
+    skin_sharpness::RGBA blur_rgba = skin_sharpness::simple_gauss(g_taps);
+    skin_sharpness::RGBA sharp_rgba = skin_sharpness::enhance(
+        cur_rgba, cur_rgba, blur_rgba, skin_m,
+        {max(clarity_deg, 0.0f), Expr(0.0025f), Expr(4.68f)});
     skin_postprocess::RGBA after_tex;
+    Expr neg_cl_w = lets.bind(clamp(-clarity_deg, 0.0f, 1.0f) * skin_m, "ps_ncw");
     for (int k = 0; k < 3; ++k) {
-      Expr u8_k = select(face_m_u8 == 0, deoil_unif_u8(bx, by, k),
-                         tex_soft_deg > 0.0f, tex_soft_u8(bx, by, k),
-                         tex_sharp_deg > 0.0f, tex_sharp_u8(bx, by, k),
-                         deoil_unif_u8(bx, by, k));
-      after_tex[k] = cast<float>(u8_k) * (1.0f / 255.0f);
+      Expr cl_k = select(clarity_deg > 0.0f, sharp_rgba[k],
+                         lerp(cur_rgba[k], blur_rgba[k], neg_cl_w));
+      after_tex[k] = lets.bind(select(run_clarity, cl_k, cur_rgba[k]), "ps_cl");
     }
     after_tex[3] = Expr(1.0f);
 
@@ -1617,22 +2177,23 @@ build_pixcake_beauty(const PixcakeBeautyInputs &in) {
                        glow_deg > 0.0f || deoil_deg > 0.0f ||
                        tex_soft_deg > 0.0f || tex_sharp_deg > 0.0f ||
                        face_unif_deg > 0.0f || body_unif_deg > 0.0f ||
-                       bright_deg > 0.0f) &&
+                       bright_deg > 0.0f || face_hl_deg > 0.0f ||
+                       body_hl_deg > 0.0f ||
+                       abs(clarity_deg) > 0.001f) &&
                       (face_m_u8 > 0 || body_m_u8 > 0 || pouch_m_u8 > 0);
     Expr final_f =
         select(bright_deg > 0.0f && face_m_u8 > 0,
                select(c == 0, retuned[0], c == 1, retuned[1], retuned[2]),
                select(c == 0, after_tex[0], c == 1, after_tex[1], after_tex[2]));
-    post_u8(x, y, c) =
-        select(any_active, byte_from_unit(final_f), in.source_rgb8(bx, by, cc));
+    post_u8(x, y, c) = lets.finish(
+        select(any_active, byte_from_unit(final_f), in.source_rgb8(bx, by, cc)));
   }
   push_stage_3d(post_u8, cw, ch, 3);
 
   Func out_rgb{"u6_pb_out_rgb"};
   out_rgb(x, y, c) =
       post_u8(bounded_coord(x, cw), bounded_coord(y, ch), clamp(c, 0, 2));
-  return portraiture_cpu::Result{water_pyr.y, water_pyr.c1, water_pyr.c2,
-                                 out_rgb, stages};
+  return portraiture_cpu::Result{{}, {}, {}, out_rgb, stages};
 }
 
 } // namespace pixelmaster::graph::portrait

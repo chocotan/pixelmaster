@@ -119,7 +119,7 @@ export const PointColorPanel: React.FC<PointColorPanelProps> = ({
                   }`}
                 >
                   <span
-                    className="w-3 h-3 rounded-full border border-white/25 inline-block"
+                    className="w-3 h-3 rounded-full border border-pm-border-strong inline-block"
                     style={{ backgroundColor: `hsl(${hueDeg}deg ${satPct}% ${lightPct}%)` }}
                   />
                   <span>#{idx + 1}</span>

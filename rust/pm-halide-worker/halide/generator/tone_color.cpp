@@ -7,6 +7,7 @@
 #include "graph/portrait.h"
 #include "graph/portraiture_cpu.h"
 #include "graph/silkworm.h"
+#include "graph/skin_translucency_curves.h"
 #include "graph/skin_whiten.h"
 #include "graph/teeth_whiten.h"
 
@@ -134,8 +135,11 @@ public:
       constexpr float kOrgMin = 0.48f;
       constexpr float kOrgMax = 0.92f;
       constexpr float kStretchFactor = 0.65f;
-      Expr res_min = kOrgMin - 0.045f * leg_k;
-      Expr res_max = kOrgMax + 0.030f * leg_k;
+      // Backward mapping (output v_norm -> source mapped): positive leg_k (+100 = longer legs /
+      // taller) maps the output leg band [0.48, 0.92] onto a narrower source interval so legs
+      // stretch upward (~1.20x) rather than compressing.
+      Expr res_min = kOrgMin + 0.045f * leg_k;
+      Expr res_max = kOrgMax - 0.030f * leg_k;
       Expr len_inv = (res_max - res_min) / (kOrgMax - kOrgMin);
       Expr start_inv = res_min / kOrgMin;
       Expr end_inv = (1.0f - res_max) / (1.0f - kOrgMax);
@@ -224,6 +228,7 @@ public:
       return source(clamp(ix, src_min_x, src_max_x),
                     clamp(iy, src_min_y, src_max_y), channel);
     };
+    Expr has_warp = (warp.dim(0).extent() > 1) || (warp.dim(1).extent() > 1);
     auto source_sample_at = [&](Expr sx, Expr sy, Expr channel) {
       Expr sx0 = cast<int>(floor(sx));
       Expr sy0 = cast<int>(floor(sy));
@@ -237,8 +242,33 @@ public:
                          stx);
       return lerp(top, bottom, sty);
     };
+    auto source_sample_catmull = [&](Expr sx, Expr sy, Expr channel) {
+      Expr sx0 = cast<int>(floor(sx));
+      Expr sy0 = cast<int>(floor(sy));
+      Expr stx = sx - floor(sx);
+      Expr sty = sy - floor(sy);
+      Expr cwx0 = stx * (-0.5f + stx * (1.0f - 0.5f * stx));
+      Expr cwx1 = 1.0f + stx * stx * (-2.5f + 1.5f * stx);
+      Expr cwx2 = stx * (0.5f + stx * (2.0f - 1.5f * stx));
+      Expr cwx3 = stx * stx * (-0.5f + 0.5f * stx);
+      Expr cwy0 = sty * (-0.5f + sty * (1.0f - 0.5f * sty));
+      Expr cwy1 = 1.0f + sty * sty * (-2.5f + 1.5f * sty);
+      Expr cwy2 = sty * (0.5f + sty * (2.0f - 1.5f * sty));
+      Expr cwy3 = sty * sty * (-0.5f + 0.5f * sty);
+      auto row_catmull = [&](Expr row_y) {
+        return clamped_source(sx0 - 1, row_y, channel) * cwx0 +
+               clamped_source(sx0, row_y, channel) * cwx1 +
+               clamped_source(sx0 + 1, row_y, channel) * cwx2 +
+               clamped_source(sx0 + 2, row_y, channel) * cwx3;
+      };
+      Expr catmull = row_catmull(sy0 - 1) * cwy0 + row_catmull(sy0) * cwy1 +
+                     row_catmull(sy0 + 1) * cwy2 + row_catmull(sy0 + 2) * cwy3;
+      return max(catmull, 0.0f);
+    };
     auto source_sample = [&](Expr channel) {
-      return finite_or_zero(source_sample_at(sampled_sample_x, sampled_sample_y, channel));
+      Expr bilinear = source_sample_at(sampled_sample_x, sampled_sample_y, channel);
+      Expr cubic = source_sample_catmull(sampled_sample_x, sampled_sample_y, channel);
+      return finite_or_zero(select(has_warp, cubic, bilinear));
     };
 
     // Optional lens bokeh (portrait_blur), color dispersion (ColorDispersion.frag) +
@@ -474,6 +504,36 @@ public:
         denoised(x, y, c), recovered_luma(x, y), effective_dehaze,
         p(kToneHighEv));
 
+    Expr local_mask_x = (full_x + 0.5f) * cast<float>(local_masks.dim(0).extent()) /
+                            cast<float>(source_full_width) - 0.5f;
+    Expr local_mask_y = (full_y + 0.5f) * cast<float>(local_masks.dim(1).extent()) /
+                            cast<float>(source_full_height) - 0.5f;
+    auto sample_u8 = [&](Func bounded, Expr fx, Expr fy, Expr channel) {
+      Expr x0 = cast<int>(floor(fx));
+      Expr y0 = cast<int>(floor(fy));
+      Expr tx = fx - floor(fx);
+      Expr ty = fy - floor(fy);
+      Expr top = lerp(cast<float>(bounded(x0, y0, channel)),
+                      cast<float>(bounded(x0 + 1, y0, channel)), tx);
+      Expr bottom = lerp(cast<float>(bounded(x0, y0 + 1, channel)),
+                         cast<float>(bounded(x0 + 1, y0 + 1, channel)), tx);
+      return clamp(finite_or_zero(lerp(top, bottom, ty)) / 255.0f, 0.0f, 1.0f);
+    };
+    auto local_ai_sample = [&](Expr channel) {
+      return sample_u8(bounded_local_masks, local_mask_x, local_mask_y, channel);
+    };
+    auto semantic_union = [&](int semantic) {
+      return max(local_ai_sample(semantic),
+                 max(local_ai_sample(17 + semantic),
+                     max(local_ai_sample(34 + semantic), local_ai_sample(51 + semantic))));
+    };
+    auto semantic_union_at = [&](int semantic, Expr mx, Expr my) {
+      return max(sample_u8(bounded_local_masks, mx, my, semantic),
+                 max(sample_u8(bounded_local_masks, mx, my, 17 + semantic),
+                     max(sample_u8(bounded_local_masks, mx, my, 34 + semantic),
+                         sample_u8(bounded_local_masks, mx, my, 51 + semantic))));
+    };
+
     portraiture_cpu::Result pixcake;
     Func pixcake_linear{"u6_pixcake_linear"};
     Expr body_skin_coverage =
@@ -486,18 +546,20 @@ public:
         abs(p(kBlemish)) > 0.00001f ||
         abs(p(kDeoil)) > 0.00001f ||
         abs(p(kSkinTexture)) > 0.00001f ||
-        abs(p(kFaceBright)) > 0.00001f ||
         abs(p(kFaceSkinUniform)) > 0.00001f ||
         abs(p(kBodySkinUniform)) > 0.00001f ||
-        abs(p(kDarkCircle)) > 0.00001f;
+        abs(p(kDarkCircle)) > 0.00001f ||
+        abs(p(kSkinClarity)) > 0.00001f ||
+        abs(p(kFaceHLSmooth)) > 0.00001f ||
+        abs(p(kBodyHLSmooth)) > 0.00001f ||
+        abs(p(kFaceMoisturize)) > 0.00001f ||
+        abs(p(kBodyMoisturize)) > 0.00001f;
     Expr beauty_mask_active =
         skin_coverage(x, y) > 0.0f || body_skin_coverage > 0.0f ||
         (clamp(p(kDarkCircle) / 100.0f, 0.0f, 1.0f) > 0.0f &&
          pouch_coverage > 0.0f);
     if (enable_portraiture && !use_prepared_portraiture) {
-    // PixCake beauty stages (including portraiture_cpu::process, HLFreq,
-    // Hessian+Spotless, FacialSmoothV2, Moisturizing, SkinTexture, and
-    // SharpnessSkin) consume byte RGB and masks in full-canvas coordinates so
+    // Portrait beauty stages consume byte RGB and masks in full-canvas coordinates so
     // preview, whole export, and tiled export remain pixel-identical.
     Func pixcake_source{"u6_pixcake_source_rgb8"};
     pixcake_source(x, y, c) = cast<uint8_t>(clamp(cast<int32_t>(round(
@@ -523,8 +585,22 @@ public:
     Func pixcake_masks{"u6_pixcake_masks"};
     pixcake_masks(x, y, c) =
         tile_beauty_masks(x - tile_origin_x, y - tile_origin_y, c);
-    // Legacy compatibility note: p(kNeutralGrayStereoscopic) * 0.8f was the
-    // prior PortraitureCPU binding; stereoscopic now drives AISoftLight 3D contour.
+    Func tile_person_body_weights{"u6_tile_person_body_weights"};
+    tile_person_body_weights(x, y, c) = select(
+        p(kBodySkinUniform) > 0.00001f,
+        select(c == 0, max(local_ai_sample(4), local_ai_sample(13)),
+               c == 1, max(local_ai_sample(17 + 4), local_ai_sample(17 + 13)),
+               c == 2, max(local_ai_sample(34 + 4), local_ai_sample(34 + 13)),
+               max(local_ai_sample(51 + 4), local_ai_sample(51 + 13))),
+        0.0f);
+    Func person_body_weights{"u6_person_body_weights"};
+    person_body_weights(x, y, c) =
+        tile_person_body_weights(x - tile_origin_x, y - tile_origin_y, c);
+    std::array<std::array<Expr, 4>, 5> body_unify_deltas{};
+    for (int slot = 0; slot < 5; ++slot) {
+      const int base = kInternalBodyUnifyBase + slot * 4;
+      body_unify_deltas[slot] = {p(base + 0), p(base + 1), p(base + 2), p(base + 3)};
+    }
     portrait::PixcakeBeautyInputs beauty_inputs{
         pixcake_source,
         pixcake_masks,
@@ -541,9 +617,21 @@ public:
         p(kFaceSkinUniform),
         p(kBodySkinUniform),
         p(kFaceBright),
+        p(kSkinClarity),
+        p(kFaceHLSmooth),
+        p(kFaceHLHigh),
+        p(kFaceHLLow),
+        p(kFaceMoisturize),
+        p(kBodyMoisturize),
         !get_target().has_feature(Target::Metal) &&
             (!get_target().has_feature(Target::OpenCL) ||
-             get_target().has_feature(Target::CLDoubles))};
+             get_target().has_feature(Target::CLDoubles)),
+        p(kInternalSkipClarity),
+        person_body_weights,
+        body_unify_deltas,
+        p(kBodyHLSmooth),
+        p(kBodyHLHigh),
+        p(kBodyHLLow)};
     pixcake = portrait::build_pixcake_beauty(beauty_inputs);
     if (prepare_portraiture) {
       // Match render_pixcake_export's symbolic tile_origin consumer bounds so
@@ -731,6 +819,7 @@ public:
         whitened_srgb(x, y, 1), whitened_srgb(x, y, 2), c, all_skin, strength(kSkinRuddy));
     Expr temperature_amount = clamp(abs(p(kSkinTemperature)) / 100.0f, 0.0f, 1.0f);
     Expr tint_amount = clamp(abs(p(kSkinTint)) / 100.0f, 0.0f, 1.0f);
+    Expr lightness_amount = strength(kFaceBright);
     Func temperature_lut{"u14_temperature_lut"}, tint_lut{"u14_tint_lut"};
     // Target signed controls select the config's cold/warm and green/magenta LUTs.
     temperature_lut(x, y, c) = skin_whiten::temperature_lut()(
@@ -740,23 +829,284 @@ public:
     Func temperature_srgb{"u14_temperature_srgb"};
     temperature_srgb(x, y, c) = skin_whiten::apply(temperature_lut, ruddy_srgb(x, y, 0),
         ruddy_srgb(x, y, 1), ruddy_srgb(x, y, 2), c, all_skin, temperature_amount);
-    Expr tinted = skin_whiten::apply(tint_lut, temperature_srgb(x, y, 0),
+    Func tinted_srgb{"u14_tinted_srgb"};
+    tinted_srgb(x, y, c) = skin_whiten::apply(tint_lut, temperature_srgb(x, y, 0),
         temperature_srgb(x, y, 1), temperature_srgb(x, y, 2), c, all_skin, tint_amount);
+    Func lightened_srgb{"u14_lightened_srgb"};
+    lightened_srgb(x, y, c) = skin_whiten::apply(skin_whiten::lightness_lut(), tinted_srgb(x, y, 0),
+        tinted_srgb(x, y, 1), tinted_srgb(x, y, 2), c, all_skin, lightness_amount);
+    auto smooth_display_hsl_rgb = [&](Expr red, Expr green, Expr blue,
+                                      const auto &read_hsl) -> std::array<Expr, 3> {
+      GraphLets lets;
+      Expr r_in = lets.bind(red, "hsl_r");
+      Expr g_in = lets.bind(green, "hsl_g");
+      Expr b_in = lets.bind(blue, "hsl_b");
+      Expr maximum = lets.bind(max(r_in, max(g_in, b_in)), "hsl_max");
+      Expr minimum = lets.bind(min(r_in, min(g_in, b_in)), "hsl_min");
+      Expr chroma = lets.bind(maximum - minimum, "hsl_chroma");
+      Expr hue_numerator = select(chroma <= 1e-6f, 0.0f, maximum == r_in,
+          (g_in - b_in) / chroma, maximum == g_in,
+          2.0f + (b_in - r_in) / chroma, 4.0f + (r_in - g_in) / chroma);
+      Expr hue = lets.bind(wrap_unit(hue_numerator / 6.0f), "hsl_hue");
+      // 8-sector non-uniform HSL model {0, 30, 55, 95, 160, 230, 275, 330}
+      // with piecewise-linear adjacent sector interpolation, sign-dependent hue shifts,
+      // chroma-gated twice-iterated quadratic lightness lift, and asymmetric saturation.
+      constexpr float centers[8] = {0.0f, 30.0f, 55.0f, 95.0f, 160.0f, 230.0f, 275.0f, 330.0f};
+      constexpr float left_gaps[8] = {30.0f, 30.0f, 25.0f, 40.0f, 65.0f, 70.0f, 45.0f, 55.0f};
+      constexpr float right_gaps[8] = {30.0f, 25.0f, 40.0f, 65.0f, 70.0f, 45.0f, 55.0f, 30.0f};
+      constexpr float neg_spans[8] = {30.0f, 30.0f, 30.0f, 36.0f, 58.5f, 63.0f, 40.5f, 49.5f};
+      constexpr float pos_spans[8] = {30.0f, 30.0f, 36.0f, 58.5f, 63.0f, 40.5f, 49.5f, 30.0f};
+      Expr hue_shift_acc = 0.0f;
+      Expr sat_acc = 0.0f;
+      Expr light_acc = 0.0f;
+      for (int sector = 0; sector < 8; ++sector) {
+        Expr raw_diff = hue - centers[sector] / 360.0f;
+        Expr signed_deg = lets.bind((raw_diff - round(raw_diff)) * 360.0f, "hsl_deg");
+        Expr gap = select(signed_deg < 0.0f, left_gaps[sector], right_gaps[sector]);
+        Expr weight = lets.bind(max(0.0f, 1.0f - abs(signed_deg) / gap), "hsl_w");
+        Expr h_s = lets.bind(clamp(read_hsl(sector, 0), -100.0f, 100.0f) / 100.0f, "hsl_hs");
+        Expr s_s = clamp(read_hsl(sector, 1), -100.0f, 100.0f) / 100.0f;
+        Expr l_s = clamp(read_hsl(sector, 2), -100.0f, 100.0f) / 100.0f;
+        Expr span = select(h_s < 0.0f, neg_spans[sector], pos_spans[sector]);
+        hue_shift_acc += weight * h_s * span;
+        sat_acc += weight * s_s;
+        light_acc += weight * l_s;
+      }
+      Expr hue_shift_deg = lets.bind(hue_shift_acc, "hsl_hshift");
+      Expr sat_delta = lets.bind(sat_acc, "hsl_sdelta");
+      Expr light_delta = lets.bind(light_acc, "hsl_ldelta");
+      Expr c2 = lets.bind(chroma * (2.0f - chroma), "hsl_c2");
+      Expr c4 = lets.bind(c2 * (2.0f - c2), "hsl_c4");
+      Expr c8 = lets.bind(c4 * (2.0f - c4), "hsl_c8");
+      Expr l_eff = lets.bind(light_delta * c8, "hsl_leff");
+      auto lift_step = [](Expr v, Expr k) { return v * (1.0f + k * (1.0f - v)); };
+      Expr lo1 = lets.bind(lift_step(minimum, l_eff), "hsl_lo1");
+      Expr hi1 = lets.bind(lift_step(maximum, l_eff), "hsl_hi1");
+      Expr use_l = lets.bind(abs(l_eff) > 1e-6f, "hsl_usel");
+      Expr lo_l = lets.bind(select(use_l, clamp(lift_step(lo1, l_eff), 0.0f, 1.0f), minimum), "hsl_lol");
+      Expr hi_l = lets.bind(select(use_l, clamp(lift_step(hi1, l_eff), 0.0f, 1.0f), maximum), "hsl_hil");
+      Expr chroma_l = lets.bind(hi_l - lo_l, "hsl_chl");
+      Expr s_after_l = lets.bind(select(hi_l > 1e-6f, chroma_l / max(hi_l, 1e-6f), 0.0f), "hsl_sal");
+      Expr t_hi = lets.bind(clamp(hi_l * 16.0f, 0.0f, 1.0f), "hsl_thi");
+      Expr fade_hi = lets.bind(t_hi * (2.0f - t_hi), "hsl_fhi");
+      Expr sat_k = lets.bind(0.8333333f * sat_delta * fade_hi * (1.0f - s_after_l), "hsl_sk");
+      Expr den = lets.bind(max(1.0f - (1.0f - lo_l) * sat_k, 1e-4f), "hsl_den");
+      Expr lo_pos = hi_l - chroma_l / den;
+      Expr mid_l = lets.bind(0.5f * (lo_l + hi_l), "hsl_mid");
+      Expr lo_neg = lo_l - (mid_l - lo_l) * sat_delta;
+      Expr hi_neg = hi_l + (hi_l - mid_l) * sat_delta;
+      Expr lo_out = lets.bind(clamp(select(sat_delta > 0.0f, lo_pos, lo_neg), 0.0f, 1.0f), "hsl_loo");
+      Expr hi_out = lets.bind(clamp(select(sat_delta > 0.0f, hi_l, hi_neg), 0.0f, 1.0f), "hsl_hio");
+      Expr h6 = lets.bind(wrap_unit(hue + hue_shift_deg / 360.0f) * 6.0f, "hsl_h6");
+      Expr span_out = lets.bind(hi_out - lo_out, "hsl_span");
+      Expr zero_chroma = lets.bind(chroma <= 1e-6f, "hsl_zc");
+      auto emit_ch = [&](float offset, Expr fallback) {
+        Expr rk = h6 + offset;
+        Expr k = rk - floor(rk / 6.0f) * 6.0f;
+        Expr ramp = 1.0f - clamp(min(k, 4.0f - k), 0.0f, 1.0f);
+        Expr rgb_out = lo_out + span_out * ramp;
+        return lets.finish(select(zero_chroma, fallback, clamp(rgb_out, 0.0f, 1.0f)));
+      };
+      return {emit_ch(5.0f, r_in), emit_ch(3.0f, g_in), emit_ch(1.0f, b_in)};
+    };
+
+    // Masked sRGB -> linear -> ProPhoto -> inv_contrast (ei) -> 8-sector HSL
+    // -> contrast (ek) -> linear sRGB -> sRGB helper for portrait skin toning.
+    auto apply_skin_prophoto_hsl = [&](Expr sr, Expr sg, Expr sb,
+                                       const auto &read_hsl,
+                                       Expr mask) -> std::array<Expr, 3> {
+      GraphLets lets;
+      Expr r_c0 = lets.bind(clamp(sr, 0.0f, 1.0f), "sh_r0");
+      Expr g_c0 = lets.bind(clamp(sg, 0.0f, 1.0f), "sh_g0");
+      Expr b_c0 = lets.bind(clamp(sb, 0.0f, 1.0f), "sh_b0");
+      Expr lr = lets.bind(composition::srgb_to_linear(r_c0), "sh_lr");
+      Expr lg = lets.bind(composition::srgb_to_linear(g_c0), "sh_lg");
+      Expr lb = lets.bind(composition::srgb_to_linear(b_c0), "sh_lb");
+      Expr pr = lets.bind(clamp(lr * 0.5290189743f + lg * 0.3302165866f + lb * 0.1407644302f, 0.0f, 1.0f), "sh_pr");
+      Expr pg = lets.bind(clamp(lr * 0.0982636809f + lg * 0.8732445240f + lb * 0.0284917951f, 0.0f, 1.0f), "sh_pg");
+      Expr pb = lets.bind(clamp(lr * 0.0168586187f + lg * 0.1177721843f + lb * 0.8653692007f, 0.0f, 1.0f), "sh_pb");
+      auto tone_preserve = [&](Expr r_c, Expr g_c, Expr b_c,
+                               const Halide::Buffer<float, 1> &lut) -> std::array<Expr, 3> {
+        Expr hi = lets.bind(max(r_c, max(g_c, b_c)), "sh_hi");
+        Expr lo = lets.bind(min(r_c, min(g_c, b_c)), "sh_lo");
+        Expr n_hi = lets.bind(pixcake_lut::sample_lut_257(lut, hi), "sh_nhi");
+        Expr n_lo = lets.bind(pixcake_lut::sample_lut_257(lut, lo), "sh_nlo");
+        Expr span = lets.bind(hi - lo, "sh_sp");
+        Expr sc = lets.bind(select(span > 1e-6f, (n_hi - n_lo) / max(span, 1e-6f), 0.0f), "sh_sc");
+        auto mp = [&](Expr v) {
+          return clamp(select(span > 1e-6f, n_lo + (v - lo) * sc, n_hi), 0.0f, 1.0f);
+        };
+        return {lets.bind(mp(r_c), "sh_tr"),
+                lets.bind(mp(g_c), "sh_tg"),
+                lets.bind(mp(b_c), "sh_tb")};
+      };
+      auto ei = tone_preserve(pr, pg, pb, pixcake_lut::inv_contrast_lut());
+      auto tuned = smooth_display_hsl_rgb(ei[0], ei[1], ei[2], read_hsl);
+      Expr tr = lets.bind(tuned[0], "sh_hr");
+      Expr tg = lets.bind(tuned[1], "sh_hg");
+      Expr tb = lets.bind(tuned[2], "sh_hb");
+      auto ek = tone_preserve(tr, tg, tb, pixcake_lut::contrast_lut());
+      Expr olr = lets.bind(clamp( 2.0342894559f * ek[0] - 0.7273081487f * ek[1] - 0.3069813072f * ek[2], 0.0f, 1.0f), "sh_olr");
+      Expr olg = lets.bind(clamp(-0.2289247533f * ek[0] + 1.2317165835f * ek[1] - 0.0027918302f * ek[2], 0.0f, 1.0f), "sh_olg");
+      Expr olb = lets.bind(clamp(-0.0084694439f * ek[0] - 0.1533260005f * ek[1] + 1.1617954445f * ek[2], 0.0f, 1.0f), "sh_olb");
+      Expr osr = lets.bind(clamp(linear_to_srgb(olr), 0.0f, 1.0f), "sh_osr");
+      Expr osg = lets.bind(clamp(linear_to_srgb(olg), 0.0f, 1.0f), "sh_osg");
+      Expr osb = lets.bind(clamp(linear_to_srgb(olb), 0.0f, 1.0f), "sh_osb");
+      Expr m = lets.bind(clamp(mask, 0.0f, 1.0f), "sh_m");
+      return {
+          lets.finish(select(m > 0.001f, lerp(r_c0, osr, m), r_c0)),
+          lets.finish(select(m > 0.001f, lerp(g_c0, osg, m), g_c0)),
+          lets.finish(select(m > 0.001f, lerp(b_c0, osb, m), b_c0))};
+    };
+
+    // #30 Adaptive skin translucency: 11-row degree table + 7-knot mean-luma multiplier
+    // -> brightness/contrast curves (skin_postprocess::skin_retune_brightness)
+    // -> uniform 8-sector ProPhoto HSL.
+    Expr translucency_deg = clamp(p(kSkinTranslucency), 0.0f, 100.0f);
+    Expr translucency_amount = translucency_deg * 0.01f;
+    Func translucency_tuple{"u14_translucency_tuple"};
+    {
+      Expr sr = lightened_srgb(x, y, 0);
+      Expr sg = lightened_srgb(x, y, 1);
+      Expr sb = lightened_srgb(x, y, 2);
+      Expr tr_on = translucency_deg > 0.05f && all_skin > 0.001f;
+      Expr deg = translucency_deg;
+      Expr b_f = clamp((deg - 20.0f) * 0.1f, 0.0f, 1.0f) +
+                 clamp((deg - 50.0f) * 0.1f, 0.0f, 1.0f);
+      Expr c_f = -0.3f * deg;
+      Expr h_f = clamp(deg * 0.1f, 0.0f, 1.0f) +
+                 clamp((deg - 60.0f) * 0.1f, 0.0f, 1.0f);
+      Expr s_f = max(-5.0f, -0.1f * deg);
+      Expr l_f = select(deg <= 50.0f, 0.5f * deg, 25.0f + 0.6f * (deg - 50.0f));
+      Expr b_int = select(deg > 90.0f, 2, cast<int>(floor(b_f + 0.5f)));
+      Expr c_int = select(deg > 90.0f, -30, cast<int>(round(c_f)));
+      Expr h_val = cast<float>(select(deg > 90.0f, 2, cast<int>(floor(h_f + 0.5f))));
+      Expr s_val = cast<float>(select(deg > 90.0f, -5, cast<int>(round(s_f))));
+      Expr l_int = select(deg > 90.0f, 55, cast<int>(floor(l_f + 0.5f)));
+      Expr avg_y = select(p(kInternalSkinMeanLuma) > 1.0f,
+                          clamp(p(kInternalSkinMeanLuma), 0.0f, 255.0f), 160.0f);
+      Expr l_mul = select(
+          avg_y <= 130.0f, lerp(1.15f, 1.10f, avg_y * (1.0f / 130.0f)),
+          avg_y <= 140.0f, lerp(1.10f, 1.05f, (avg_y - 130.0f) * 0.1f),
+          avg_y <= 160.0f, lerp(1.05f, 1.00f, (avg_y - 140.0f) * 0.05f),
+          avg_y <= 180.0f, lerp(1.00f, 0.90f, (avg_y - 160.0f) * 0.05f),
+          avg_y <= 200.0f, lerp(0.90f, 0.95f, (avg_y - 180.0f) * 0.05f),
+                           lerp(0.95f, 0.80f, (avg_y - 200.0f) * (1.0f / 55.0f)));
+      Expr l_eff = clamp(floor(cast<float>(l_int) * l_mul), 0.0f, 100.0f);
+      Expr b_row = clamp(b_int, 0, 2);
+      Expr c_arg = select(c_int < 0,
+                          clamp(cast<int>(cast<float>(c_int) * 0.5f - 0.5f), -15, 0), 0);
+      Expr c_row = clamp(skin_translucency::kContrastRowOffset + 15 + c_arg,
+                         skin_translucency::kContrastRowOffset,
+                         skin_translucency::kNumCurveRows - 1);
+      const auto &tr_curves = skin_translucency::curves_lut();
+      auto sample_tr_curve = [&](Expr val, Expr row) -> Expr {
+        Expr pos = clamp(val, 0.0f, 1.0f) * 255.0f;
+        Expr i0 = clamp(cast<int>(floor(pos)), 0, 255);
+        Expr i1 = min(i0 + 1, 255);
+        Expr frac = pos - cast<float>(i0);
+        return lerp(cast<float>(tr_curves(i0, row)),
+                    cast<float>(tr_curves(i1, row)), frac) * (1.0f / 255.0f);
+      };
+      auto b_curve = [&](Expr val, Expr, int) -> Expr { return sample_tr_curve(val, b_row); };
+      auto c_curve = [&](Expr val, Expr, int) -> Expr { return sample_tr_curve(val, c_row); };
+      skin_postprocess::RGBA tr_step1 =
+          skin_postprocess::skin_retune_brightness<true, true, false>(
+              {sr, sg, sb, Expr(1.0f)},
+              {all_skin, Expr(0.0f), Expr(0.0f), Expr(1.0f)},
+              {Expr(0.0f), Expr(0.0f), Expr(0.0f), Expr(0.0f)},
+              {Expr(0.0f), Expr(0.0f), Expr(0.0f), Expr(0.0f)},
+              b_curve, c_curve);
+      auto tr_step2 = apply_skin_prophoto_hsl(
+          tr_step1[0], tr_step1[1], tr_step1[2],
+          [&](int, int comp) -> Expr {
+            return comp == 0 ? h_val : (comp == 1 ? s_val : l_eff);
+          },
+          all_skin);
+      translucency_tuple(x, y) = Tuple(
+          select(tr_on, tr_step2[0], sr),
+          select(tr_on, tr_step2[1], sg),
+          select(tr_on, tr_step2[2], sb));
+    }
+
+    // #33 8-preset portrait skin tone: packed 33^3 3D LUT + chained ProPhoto 8-sector HSL.
+    Expr skin_preset_id = cast<int>(round(p(kSkinTonePreset)));
+    Expr skin_preset_amount = select(skin_preset_id >= 1 && skin_preset_id <= 8,
+        strength(kSkinTonePresetAmount), 0.0f);
+    Expr skin_preset_teeth_excl = select(
+        skin_preset_id >= 1 && skin_preset_id <= 4,
+        1.0f - clamp(semantic_union(9) * face_mask_sample(1), 0.0f, 1.0f),
+        1.0f);
+    Expr skin_preset_mask = clamp(all_skin * skin_preset_teeth_excl, 0.0f, 1.0f);
+    Func skin_preset_lut_tuple{"u14_skin_preset_lut_tuple"};
+    {
+      Expr r1 = translucency_tuple(x, y)[0];
+      Expr g1 = translucency_tuple(x, y)[1];
+      Expr b1 = translucency_tuple(x, y)[2];
+      Expr p_idx = clamp(skin_preset_id - 1, 0, 7);
+      Expr p_alpha = skin_preset_mask * skin_preset_amount;
+      Expr p_on = skin_preset_amount > 0.001f && p_alpha > 0.001f;
+      Expr lr0 = skin_whiten::lookup_skin_tone_preset(r1, g1, b1, 0, p_idx);
+      Expr lg0 = skin_whiten::lookup_skin_tone_preset(r1, g1, b1, 1, p_idx);
+      Expr lb0 = skin_whiten::lookup_skin_tone_preset(r1, g1, b1, 2, p_idx);
+      skin_preset_lut_tuple(x, y) = Tuple(
+          select(p_on, lerp(r1, lr0, p_alpha), r1),
+          select(p_on, lerp(g1, lg0, p_alpha), g1),
+          select(p_on, lerp(b1, lb0, p_alpha), b1));
+    }
+    Func skin_preset_tuple{"u14_skin_preset_tuple"};
+    {
+      Expr r1 = skin_preset_lut_tuple(x, y)[0];
+      Expr g1 = skin_preset_lut_tuple(x, y)[1];
+      Expr b1 = skin_preset_lut_tuple(x, y)[2];
+      Expr pid = skin_preset_id;
+      Expr amt = skin_preset_amount;
+      Expr p_on = amt > 0.001f && skin_preset_mask > 0.001f;
+      // 8 skin-tone presets: only Red(0), Orange(1), Yellow(2) sectors are non-zero.
+      Expr h0 = select(pid == 1, 5.0f, pid == 2, -8.0f, pid == 3, 8.0f,
+                       pid == 4, -8.0f, pid == 7, 2.0f, 0.0f) * amt;
+      Expr h1 = select(pid == 1, 1.0f, pid == 2, 5.0f, pid == 4, 5.0f,
+                       pid == 5, 5.0f, pid == 6, -4.0f, pid == 7, -9.0f,
+                       pid == 8, -10.0f, 0.0f) * amt;
+      Expr h2 = select(pid == 5, -6.0f, pid == 7, -8.0f, pid == 8, -5.0f, 0.0f) * amt;
+      Expr s0 = select(pid == 1, 15.0f, pid == 2, 8.0f, pid == 3, 6.0f,
+                       pid == 4, 8.0f, pid == 5, 8.0f, pid == 6, 8.0f,
+                       pid == 8, 12.0f, 0.0f) * amt;
+      Expr s1 = select(pid == 1, -15.0f, pid == 2, -8.0f, pid == 3, -18.0f,
+                       pid == 4, -8.0f, pid == 5, 14.0f, pid == 6, 8.0f,
+                       pid == 7, 6.0f, pid == 8, 19.0f, 0.0f) * amt;
+      Expr s2 = select(pid == 1, -10.0f, pid == 7, -8.0f, 0.0f) * amt;
+      Expr l0 = select(pid == 1, -3.0f, pid == 2, -5.0f, pid == 4, -5.0f,
+                       pid == 7, -5.0f, 0.0f) * amt;
+      Expr l1 = select(pid == 1, 13.0f, pid == 2, 8.0f, pid == 3, 23.0f,
+                       pid == 4, 8.0f, pid == 5, -11.0f, pid == 6, -11.0f,
+                       pid == 7, -13.0f, pid == 8, -11.0f, 0.0f) * amt;
+      Expr l2 = select(pid == 1, 8.0f, 0.0f) * amt;
+      auto hsl_out = apply_skin_prophoto_hsl(
+          r1, g1, b1,
+          [&](int sector, int comp) -> Expr {
+            if (sector == 0) return comp == 0 ? h0 : (comp == 1 ? s0 : l0);
+            if (sector == 1) return comp == 0 ? h1 : (comp == 1 ? s1 : l1);
+            if (sector == 2) return comp == 0 ? h2 : (comp == 1 ? s2 : l2);
+            return Expr(0.0f);
+          },
+          skin_preset_mask);
+      skin_preset_tuple(x, y) = Tuple(
+          select(p_on, hsl_out[0], r1),
+          select(p_on, hsl_out[1], g1),
+          select(p_on, hsl_out[2], b1));
+    }
+    Expr skin_tone_srgb = select(
+        c == 0, skin_preset_tuple(x, y)[0],
+        c == 1, skin_preset_tuple(x, y)[1],
+        skin_preset_tuple(x, y)[2]);
     // Original LUTs run consecutively in sRGB; retain scene-linear HDR headroom once.
     skin_value = select(whitening_alpha > 0.001f || ruddy_alpha > 0.001f ||
-        all_skin * temperature_amount > 0.001f || all_skin * tint_amount > 0.001f,
-        composition::srgb_to_linear(tinted) + max(whitening_input(x, y, c) - 1.0f, 0.0f),
+        all_skin * temperature_amount > 0.001f || all_skin * tint_amount > 0.001f ||
+        all_skin * lightness_amount > 0.001f || all_skin * translucency_amount > 0.001f ||
+        all_skin * skin_preset_amount > 0.001f,
+        composition::srgb_to_linear(skin_tone_srgb) + max(whitening_input(x, y, c) - 1.0f, 0.0f),
         whitening_input(x, y, c));
-    if (!enable_portraiture) {
-      if (get_target().has_feature(Target::OpenCL)) {
-        skin_value = select(
-            face_coverage > 0.0f && strength(kFaceBright) > 0.0f,
-            skin_value * pow(2.0f, face_coverage * strength(kFaceBright) * 0.4f),
-            skin_value);
-      } else {
-        skin_value *= pow(2.0f, face_coverage * strength(kFaceBright) * 0.4f);
-      }
-    }
     Func skin_adjusted{"u14_skin_adjusted"};
     skin_adjusted(x, y, c) = max(finite_or_zero(skin_value), 0.0f);
 
@@ -1149,29 +1499,6 @@ public:
     display_rgb(x, y, c) =
         clamp(linear_to_srgb(display_linear), 0.0f, 1.0f);
 
-    Expr local_mask_x = (full_x + 0.5f) * cast<float>(local_masks.dim(0).extent()) /
-                            cast<float>(source_full_width) - 0.5f;
-    Expr local_mask_y = (full_y + 0.5f) * cast<float>(local_masks.dim(1).extent()) /
-                            cast<float>(source_full_height) - 0.5f;
-    auto sample_u8 = [&](Func bounded, Expr fx, Expr fy, Expr channel) {
-      Expr x0 = cast<int>(floor(fx));
-      Expr y0 = cast<int>(floor(fy));
-      Expr tx = fx - floor(fx);
-      Expr ty = fy - floor(fy);
-      Expr top = lerp(cast<float>(bounded(x0, y0, channel)),
-                      cast<float>(bounded(x0 + 1, y0, channel)), tx);
-      Expr bottom = lerp(cast<float>(bounded(x0, y0 + 1, channel)),
-                         cast<float>(bounded(x0 + 1, y0 + 1, channel)), tx);
-      return clamp(finite_or_zero(lerp(top, bottom, ty)) / 255.0f, 0.0f, 1.0f);
-    };
-    auto local_ai_sample = [&](Expr channel) {
-      return sample_u8(bounded_local_masks, local_mask_x, local_mask_y, channel);
-    };
-    auto semantic_union = [&](int semantic) {
-      return max(local_ai_sample(semantic),
-                 max(local_ai_sample(17 + semantic),
-                     max(local_ai_sample(34 + semantic), local_ai_sample(51 + semantic))));
-    };
     Expr selected_features = face_mask_sample(1);
     Expr teeth = semantic_union(9) * selected_features;
     Expr eyes = semantic_union(7) * selected_features;
@@ -1201,11 +1528,53 @@ public:
         max(eyes, max(semantic_union(15), semantic_union(16)) * selected_features),
         0.0f, 1.0f);
     Expr eye_pupil = clamp(semantic_union(16) * selected_features, 0.0f, 1.0f);
+    Expr eye_white_scale = clamp(p(kEyeBrightWhite) / 100.0f, 0.0f, 1.0f);
+    Expr eye_hl_scale = clamp(p(kEyeBrightHighlight) / 100.0f, 0.0f, 1.0f);
+    Expr eye_pupil_scale = clamp(p(kEyeBrightPupil) / 100.0f, 0.0f, 1.0f);
+    Func eye_catchlight_raw{"u14_eye_catchlight_raw"};
+    Func eye_catchlight_h{"u14_eye_catchlight_h"};
+    Expr eye_high_feathered;
+    if (enable_portraiture) {
+      Expr min_tx = -tile_origin_x;
+      Expr max_tx = max(canvas_width - 1 - tile_origin_x, 0);
+      Expr min_ty = -tile_origin_y;
+      Expr max_ty = max(canvas_height - 1 - tile_origin_y, 0);
+      Expr cl_raw_f = portrait::pixcake_detail::detect_eye_catchlight_raw(
+          display_rgb, x, y, eye_pupil, strength(kEyeBright), tile_origin_x,
+          tile_origin_y, canvas_width, canvas_height);
+      eye_catchlight_raw(x, y) = cast<uint8_t>(clamp(
+          cast<int32_t>(round(clamp(cl_raw_f, 0.0f, 1.0f) * 255.0f)), 0, 255));
+      static constexpr float kGauss7[7] = {
+          0.06f, 0.13f, 0.19f, 0.24f, 0.19f, 0.13f, 0.06f};
+      Expr f_step = clamp(
+          cast<int32_t>(round(min(cast<float>(canvas_width), cast<float>(canvas_height)) *
+                              (1.0f / 1024.0f))),
+          1, 3);
+      Expr cl_h_acc = Expr(0.0f);
+      for (int d = -3; d <= 3; ++d) {
+        Expr sx = clamp(x + d * f_step, min_tx, max_tx);
+        cl_h_acc = cl_h_acc + Expr(kGauss7[d + 3]) * cast<float>(eye_catchlight_raw(sx, y));
+      }
+      eye_catchlight_h(x, y) = select(
+          strength(kEyeBright) > 0.001f,
+          cast<uint8_t>(clamp(cast<int32_t>(round(cl_h_acc)), 0, 255)),
+          cast<uint8_t>(0));
+      Expr cl_v_acc = Expr(0.0f);
+      for (int d = -3; d <= 3; ++d) {
+        Expr sy = clamp(y + d * f_step, min_ty, max_ty);
+        cl_v_acc = cl_v_acc + Expr(kGauss7[d + 3]) * cast<float>(eye_catchlight_h(x, sy));
+      }
+      eye_high_feathered = select(
+          strength(kEyeBright) > 0.001f,
+          clamp(cl_v_acc * (1.0f / 255.0f), 0.0f, 1.0f),
+          0.0f);
+    }
     auto eye_bright_vals =
         portrait::pixcake_detail::apply_pixcake_bright_eye_rgb(
             teeth_color, display_rgb, x, y, eye_region, eye_pupil,
             strength(kEyeBright), tile_origin_x, tile_origin_y, canvas_width,
-            canvas_height, enable_portraiture);
+            canvas_height, enable_portraiture,
+            eye_white_scale, eye_hl_scale, eye_pupil_scale, eye_high_feathered);
     Func eye_bright_tuple{"u14_eye_bright_tuple"};
     eye_bright_tuple(x, y) =
         Tuple(eye_bright_vals[0], eye_bright_vals[1], eye_bright_vals[2]);
@@ -1232,27 +1601,241 @@ public:
         silkworm_deg * 0.75f, Expr(1.14f), {Expr(1.29f), Expr(1.29f), Expr(1.29f)}};
     silkworm::RGBA sw_out = silkworm::enhance(er_rgba, sw_mask, sw_mask, sw_u);
     Expr sw_active = silkworm_deg > 0.001f && sw_mask > 0.0f;
+
+    // Portrait makeup & 3D contour adjustment stages (eyebrows, eye makeup, lips, highlight/shadow).
+    Func eye_sat_lut{"u14_eye_sat_lut"}, eye_luma_lut{"u14_eye_luma_lut"},
+        lip_sat_lut{"u14_lip_sat_lut"}, lip_luma_lut{"u14_lip_luma_lut"};
+    eye_sat_lut(x, y, c) = skin_whiten::eye_sat_lut()(
+        x, y, c + select(p(kEyeMakeupSat) < 0.0f, 0, 3));
+    eye_luma_lut(x, y, c) = skin_whiten::eye_luma_lut()(
+        x, y, c + select(p(kEyeMakeupLuma) < 0.0f, 0, 3));
+    lip_sat_lut(x, y, c) = skin_whiten::lip_sat_lut()(
+        x, y, c + select(p(kLipSat) < 0.0f, 0, 3));
+    lip_luma_lut(x, y, c) = skin_whiten::lip_luma_lut()(
+        x, y, c + select(p(kLipLuma) < 0.0f, 0, 3));
+
+    auto blend_soft_light = [](Expr base, Expr blend) {
+      Expr b = clamp(base, 0.0f, 1.0f);
+      Expr s = clamp(blend, 0.0f, 1.0f);
+      Expr lo = 2.0f * b * s + b * b * (1.0f - 2.0f * s);
+      Expr hi = sqrt(max(b, 0.0f)) * (2.0f * s - 1.0f) + 2.0f * b * (1.0f - s);
+      return clamp(select(s < 0.5f, lo, hi), 0.0f, 1.0f);
+    };
+
+    Func makeup_eye_rgb{"u14_makeup_eye_rgb"};
+    {
+      GraphLets lets;
+      Expr r0 = lets.bind(select(sw_active, sw_out[0], er_rgba[0]), "mk_r0");
+      Expr g0 = lets.bind(select(sw_active, sw_out[1], er_rgba[1]), "mk_g0");
+      Expr b0 = lets.bind(select(sw_active, sw_out[2], er_rgba[2]), "mk_b0");
+
+      // Normalized source coordinates mapped to canonical portrait template per person.
+      Expr src_nx = lets.bind((full_x + 0.5f) / sw_full_f, "mk_nx");
+      Expr src_ny = lets.bind((full_y + 0.5f) / sh_full_f, "mk_ny");
+
+      Expr sh_hl_deg = strength(kStereoHighlight);
+      Expr sh_sd_deg = strength(kStereoShadow);
+      Expr contour_on = sh_hl_deg > 0.001f || sh_sd_deg > 0.001f;
+      Expr em_enh = strength(kEyeMakeupEnhance);
+      Expr em_sat = clamp(abs(p(kEyeMakeupSat)) / 100.0f, 0.0f, 1.0f);
+      Expr em_lum = clamp(abs(p(kEyeMakeupLuma)) / 100.0f, 0.0f, 1.0f);
+      Expr em_str = strength(kEyeMakeupStereo);
+      Expr em_any = em_enh > 0.001f || em_sat > 0.001f || em_lum > 0.001f || em_str > 0.001f;
+
+      std::array<Expr, 4> pose_valid;
+      std::array<Expr, 4> pose_sx;
+      std::array<Expr, 4> pose_sy;
+      for (int pid = 0; pid < 4; ++pid) {
+        const int pb = kInternalFacePoseBase + pid * 7;
+        pose_valid[pid] = lets.bind(p(pb + 6) > 0.5f, "mk_pv");
+        pose_sx[pid] = lets.bind(p(pb + 0) * src_nx + p(pb + 1) * src_ny + p(pb + 2), "mk_psx");
+        pose_sy[pid] = lets.bind(p(pb + 3) * src_nx + p(pb + 4) * src_ny + p(pb + 5), "mk_psy");
+      }
+      Expr any_pose_valid = lets.bind(
+          pose_valid[0] || pose_valid[1] || pose_valid[2] || pose_valid[3], "mk_apv");
+
+      // #38 Anatomical 3D facial highlight & shadow SoftLight contour.
+      Expr fskin_m = lets.bind(
+          clamp(semantic_union(3) * (1.0f - selected_features), 0.0f, 1.0f), "mk_fsm");
+      Expr hl_num = Expr(0.0f), sd_num = Expr(0.0f), fc_wsum = Expr(0.0f);
+      for (int pid = 0; pid < 4; ++pid) {
+        Expr u_f = (pose_sx[pid] - 95.0f) * (1.0f / 901.0f);
+        Expr v_f = (pose_sy[pid] - 40.0f) * (1.0f / 1081.0f);
+        Expr hl_p = select(contour_on && pose_valid[pid],
+                           skin_whiten::sample_contour_atlas(u_f, v_f, 0, 0.5f), 0.5f);
+        Expr sd_p = select(contour_on && pose_valid[pid],
+                           skin_whiten::sample_contour_atlas(u_f, v_f, 1, 0.5f), 0.5f);
+        Expr wp = lets.bind(
+            select(contour_on && pose_valid[pid],
+                   max(local_ai_sample(pid * 17 + 3), local_ai_sample(pid * 17 + 12)), 0.0f),
+            "mk_fcw");
+        hl_num = hl_num + wp * hl_p;
+        sd_num = sd_num + wp * sd_p;
+        fc_wsum = fc_wsum + wp;
+      }
+      Expr inv_fcw = 1.0f / max(fc_wsum, 1e-4f);
+      Expr hl_raw = lets.bind(select(fc_wsum > 1e-4f, hl_num * inv_fcw, 0.5f), "mk_hlr");
+      Expr sd_raw = lets.bind(select(fc_wsum > 1e-4f, sd_num * inv_fcw, 0.5f), "mk_sdr");
+      Expr hl_s = lets.bind(clamp(hl_raw - (128.0f / 255.0f - 0.5f), 0.0f, 1.0f), "mk_hls");
+      Expr sd_s = lets.bind(clamp(sd_raw - (128.0f / 255.0f - 0.5f), 0.0f, 1.0f), "mk_sds");
+      Expr hl_a = lets.bind(fskin_m * sh_hl_deg, "mk_hla");
+      Expr sd_a = lets.bind(fskin_m * sh_sd_deg, "mk_sda");
+      Expr r_hl = lets.bind(select(sh_hl_deg > 0.001f && hl_a > 0.001f,
+                                   lerp(r0, blend_soft_light(r0, hl_s), hl_a), r0), "mk_rhl");
+      Expr g_hl = lets.bind(select(sh_hl_deg > 0.001f && hl_a > 0.001f,
+                                   lerp(g0, blend_soft_light(g0, hl_s), hl_a), g0), "mk_ghl");
+      Expr b_hl = lets.bind(select(sh_hl_deg > 0.001f && hl_a > 0.001f,
+                                   lerp(b0, blend_soft_light(b0, hl_s), hl_a), b0), "mk_bhl");
+      Expr r1 = lets.bind(select(sh_sd_deg > 0.001f && sd_a > 0.001f,
+                                 lerp(r_hl, blend_soft_light(r_hl, sd_s), sd_a), r_hl), "mk_r1");
+      Expr g1 = lets.bind(select(sh_sd_deg > 0.001f && sd_a > 0.001f,
+                                 lerp(g_hl, blend_soft_light(g_hl, sd_s), sd_a), g_hl), "mk_g1");
+      Expr b1 = lets.bind(select(sh_sd_deg > 0.001f && sd_a > 0.001f,
+                                 lerp(b_hl, blend_soft_light(b_hl, sd_s), sd_a), b_hl), "mk_b1");
+
+      // Eyebrow enhancement LUT on brows semantic region.
+      Expr brow_deg = strength(kBrowEnhance);
+      Expr brow_m = lets.bind(semantic_union(6) * selected_features, "mk_bm");
+      Expr r2 = lets.bind(skin_whiten::apply(skin_whiten::eyebrow_lut(), r1, g1, b1, 0, brow_m, brow_deg), "mk_r2");
+      Expr g2 = lets.bind(skin_whiten::apply(skin_whiten::eyebrow_lut(), r1, g1, b1, 1, brow_m, brow_deg), "mk_g2");
+      Expr b2 = lets.bind(skin_whiten::apply(skin_whiten::eyebrow_lut(), r1, g1, b1, 2, brow_m, brow_deg), "mk_b2");
+
+      // #40 Anatomical eyelid makeup mask & SoftLight stereo contour (excluding sclera/pupil).
+      Expr warped_eye_m = Expr(0.0f);
+      Expr es_best_a = Expr(0.0f);
+      Expr es_best_v = Expr(0.5f);
+      for (int pid = 0; pid < 4; ++pid) {
+        Expr u_l = (pose_sx[pid] - 200.0f) * (1.0f / 300.0f);
+        Expr v_l = (pose_sy[pid] - 400.0f) * (1.0f / 300.0f);
+        Expr u_r = (pose_sx[pid] - 500.0f) * (1.0f / 300.0f);
+        Expr v_r = (pose_sy[pid] - 400.0f) * (1.0f / 300.0f);
+        Expr ml = select(em_any && pose_valid[pid],
+                         skin_whiten::sample_contour_atlas(u_l, v_l, 2, 0.0f), 0.0f);
+        Expr mr = select(em_any && pose_valid[pid],
+                         skin_whiten::sample_contour_atlas(u_r, v_r, 3, 0.0f), 0.0f);
+        warped_eye_m = max(warped_eye_m, max(ml, mr));
+        Expr esl_v = select(em_str > 0.001f && pose_valid[pid],
+                            skin_whiten::sample_contour_atlas(u_l, v_l, 4, 0.5f), 0.5f);
+        Expr esl_a = select(em_str > 0.001f && pose_valid[pid],
+                            skin_whiten::sample_contour_atlas(u_l, v_l, 5, 0.0f), 0.0f);
+        Expr esr_v = select(em_str > 0.001f && pose_valid[pid],
+                            skin_whiten::sample_contour_atlas(u_r, v_r, 6, 0.5f), 0.5f);
+        Expr esr_a = select(em_str > 0.001f && pose_valid[pid],
+                            skin_whiten::sample_contour_atlas(u_r, v_r, 7, 0.0f), 0.0f);
+        Expr esp_a = lets.bind(max(esl_a, esr_a), "mk_esa");
+        Expr esp_v = lets.bind(select(esl_a >= esr_a, esl_v, esr_v), "mk_esv");
+        Expr take_p = esp_a > es_best_a;
+        es_best_v = select(take_p, esp_v, es_best_v);
+        es_best_a = max(es_best_a, esp_a);
+      }
+      Expr eye_dil = max(
+          max(semantic_union_at(7, local_mask_x - 3.5f, local_mask_y - 2.5f),
+              semantic_union_at(7, local_mask_x + 3.5f, local_mask_y - 2.5f)),
+          max(semantic_union_at(7, local_mask_x, local_mask_y - 5.0f),
+              semantic_union_at(7, local_mask_x, local_mask_y + 3.0f)));
+      Expr face_sil = lets.bind(
+          clamp(semantic_union(3) + semantic_union(6) + semantic_union(7), 0.0f, 1.0f),
+          "mk_fsil");
+      Expr eyeball = lets.bind(clamp(max(semantic_union(15), semantic_union(16)), 0.0f, 1.0f), "mk_eb");
+      Expr raw_eyelid = select(any_pose_valid, warped_eye_m * face_sil, max(eyes, eye_dil * 0.85f));
+      Expr eyelid_m = lets.bind(
+          select(em_any, clamp(raw_eyelid * (1.0f - eyeball), 0.0f, 1.0f), 0.0f),
+          "mk_elm");
+      Expr r3 = lets.bind(skin_whiten::apply(skin_whiten::eyeshadow_lut(), r2, g2, b2, 0, eyelid_m, em_enh), "mk_r3");
+      Expr g3 = lets.bind(skin_whiten::apply(skin_whiten::eyeshadow_lut(), r2, g2, b2, 1, eyelid_m, em_enh), "mk_g3");
+      Expr b3 = lets.bind(skin_whiten::apply(skin_whiten::eyeshadow_lut(), r2, g2, b2, 2, eyelid_m, em_enh), "mk_b3");
+      Expr r4 = lets.bind(skin_whiten::apply(eye_sat_lut, r3, g3, b3, 0, eyelid_m, em_sat), "mk_r4");
+      Expr g4 = lets.bind(skin_whiten::apply(eye_sat_lut, r3, g3, b3, 1, eyelid_m, em_sat), "mk_g4");
+      Expr b4 = lets.bind(skin_whiten::apply(eye_sat_lut, r3, g3, b3, 2, eyelid_m, em_sat), "mk_b4");
+      Expr em_lum_eff = em_lum * 0.70f;
+      Expr r5 = lets.bind(skin_whiten::apply(eye_luma_lut, r4, g4, b4, 0, eyelid_m, em_lum_eff), "mk_r5");
+      Expr g5 = lets.bind(skin_whiten::apply(eye_luma_lut, r4, g4, b4, 1, eyelid_m, em_lum_eff), "mk_g5");
+      Expr b5 = lets.bind(skin_whiten::apply(eye_luma_lut, r4, g4, b4, 2, eyelid_m, em_lum_eff), "mk_b5");
+      Expr es_alpha = lets.bind(
+          clamp(es_best_a * face_sil * (1.0f - eyeball) * em_str, 0.0f, 1.0f),
+          "mk_esal");
+      Expr ch_in = select(c == 0, r5, c == 1, g5, b5);
+      Expr ch_out = select(em_str > 0.001f && es_alpha > 0.001f,
+                           lerp(ch_in, blend_soft_light(ch_in, es_best_v), es_alpha), ch_in);
+      makeup_eye_rgb(x, y, c) = lets.finish(clamp(finite_or_zero(ch_out), 0.0f, 1.0f));
+    }
+
+    Func makeup_lip_rgb{"u14_makeup_lip_rgb"};
+    {
+      GraphLets lets;
+      Expr r0 = lets.bind(makeup_eye_rgb(x, y, 0), "ml_r0");
+      Expr g0 = lets.bind(makeup_eye_rgb(x, y, 1), "ml_g0");
+      Expr b0 = lets.bind(makeup_eye_rgb(x, y, 2), "ml_b0");
+      Expr lip_enh = strength(kLipEnhance);
+      Expr lip_sat = clamp(abs(p(kLipSat)) / 100.0f, 0.0f, 1.0f);
+      Expr lip_lum = clamp(abs(p(kLipLuma)) / 100.0f, 0.0f, 1.0f);
+      Expr lip_str = strength(kLipStereo);
+      // #41 Soft thin-lip mask expansion (protecting teeth & oral cavity) + 0.80 opacity calibration.
+      Expr lip_raw = semantic_union(8);
+      Expr lip_dil = max(
+          max(semantic_union_at(8, local_mask_x - 1.2f, local_mask_y),
+              semantic_union_at(8, local_mask_x + 1.2f, local_mask_y)),
+          max(semantic_union_at(8, local_mask_x, local_mask_y - 1.2f),
+              semantic_union_at(8, local_mask_x, local_mask_y + 1.2f)));
+      Expr mouth_inner = clamp(max(semantic_union(9), semantic_union(14)), 0.0f, 1.0f);
+      Expr lips_m = lets.bind(
+          clamp(max(lip_raw, lip_dil * 0.65f) * (1.0f - mouth_inner) * selected_features,
+                0.0f, 1.0f),
+          "ml_lm");
+
+      // Lip enhance: healthy rose richness + gentle glossy plump contrast.
+      Expr r1 = lets.bind(skin_whiten::apply(skin_whiten::lip_sat_pos_lut(), r0, g0, b0, 0, lips_m, lip_enh * 0.65f), "ml_r1");
+      Expr g1 = lets.bind(skin_whiten::apply(skin_whiten::lip_sat_pos_lut(), r0, g0, b0, 1, lips_m, lip_enh * 0.65f), "ml_g1");
+      Expr b1 = lets.bind(skin_whiten::apply(skin_whiten::lip_sat_pos_lut(), r0, g0, b0, 2, lips_m, lip_enh * 0.65f), "ml_b1");
+      Expr r2 = lets.bind(skin_whiten::apply(lip_sat_lut, r1, g1, b1, 0, lips_m, lip_sat * 0.80f), "ml_r2");
+      Expr g2 = lets.bind(skin_whiten::apply(lip_sat_lut, r1, g1, b1, 1, lips_m, lip_sat * 0.80f), "ml_g2");
+      Expr b2 = lets.bind(skin_whiten::apply(lip_sat_lut, r1, g1, b1, 2, lips_m, lip_sat * 0.80f), "ml_b2");
+      Expr r3 = lets.bind(skin_whiten::apply(lip_luma_lut, r2, g2, b2, 0, lips_m, lip_lum * 0.80f), "ml_r3");
+      Expr g3 = lets.bind(skin_whiten::apply(lip_luma_lut, r2, g2, b2, 1, lips_m, lip_lum * 0.80f), "ml_g3");
+      Expr b3 = lets.bind(skin_whiten::apply(lip_luma_lut, r2, g2, b2, 2, lips_m, lip_lum * 0.80f), "ml_b3");
+      Expr yl = lets.bind(0.299f * r3 + 0.587f * g3 + 0.114f * b3, "ml_yl");
+      Expr stereo_w = lets.bind(clamp(lip_str + lip_enh * 0.30f, 0.0f, 1.0f) * lips_m, "ml_sw");
+      Expr l_hl = clamp((yl - 0.42f) / 0.38f, 0.0f, 1.0f);
+      Expr gloss = lets.bind(l_hl * l_hl * (3.0f - 2.0f * l_hl) * stereo_w * 0.14f, "ml_gl");
+      Expr depth = lets.bind(1.0f - clamp((0.40f - yl) / 0.30f, 0.0f, 1.0f) * stereo_w * 0.18f, "ml_dp");
+      Expr ch_in = select(c == 0, r3, c == 1, g3, b3);
+      Expr gloss_k = select(c == 0, gloss, c == 1, gloss * 0.88f, gloss * 0.85f);
+      Expr ch_out = select(stereo_w > 0.001f, clamp(ch_in * depth + gloss_k, 0.0f, 1.0f), ch_in);
+      makeup_lip_rgb(x, y, c) = lets.finish(clamp(finite_or_zero(ch_out), 0.0f, 1.0f));
+    }
+
     Func beauty_display_tuple{"u14_beauty_display_tuple"};
+    Expr no_beauty_display =
+        params(kTeethDesaturation) == 0.0f &&
+        params(kTeethBrightness) == 0.0f &&
+        params(kTeethWhite) == 0.0f &&
+        params(kEyeBright) == 0.0f &&
+        params(kEyeRed) == 0.0f &&
+        params(kSilkworm) == 0.0f &&
+        params(kStereoHighlight) == 0.0f &&
+        params(kStereoShadow) == 0.0f &&
+        params(kBrowEnhance) == 0.0f &&
+        params(kEyeMakeupEnhance) == 0.0f &&
+        params(kEyeMakeupSat) == 0.0f &&
+        params(kEyeMakeupLuma) == 0.0f &&
+        params(kEyeMakeupStereo) == 0.0f &&
+        params(kLipEnhance) == 0.0f &&
+        params(kLipSat) == 0.0f &&
+        params(kLipLuma) == 0.0f &&
+        params(kLipStereo) == 0.0f;
     if (get_target().has_gpu_feature()) {
-      Expr no_beauty_display =
-          params(kTeethDesaturation) == 0.0f &&
-          params(kTeethBrightness) == 0.0f &&
-          params(kTeethWhite) == 0.0f &&
-          params(kEyeBright) == 0.0f &&
-          params(kEyeRed) == 0.0f &&
-          params(kSilkworm) == 0.0f;
       beauty_display_tuple(x, y) = Tuple(
           clamp(finite_or_zero(select(no_beauty_display, display_rgb(x, y, 0),
-                                      select(sw_active, sw_out[0], er_rgba[0]))), 0.0f, 1.0f),
+                                      makeup_lip_rgb(x, y, 0))), 0.0f, 1.0f),
           clamp(finite_or_zero(select(no_beauty_display, display_rgb(x, y, 1),
-                                      select(sw_active, sw_out[1], er_rgba[1]))), 0.0f, 1.0f),
+                                      makeup_lip_rgb(x, y, 1))), 0.0f, 1.0f),
           clamp(finite_or_zero(select(no_beauty_display, display_rgb(x, y, 2),
-                                      select(sw_active, sw_out[2], er_rgba[2]))), 0.0f, 1.0f));
+                                      makeup_lip_rgb(x, y, 2))), 0.0f, 1.0f));
     } else {
       beauty_display_tuple(x, y) = Tuple(
-          clamp(finite_or_zero(select(sw_active, sw_out[0], er_rgba[0])), 0.0f, 1.0f),
-          clamp(finite_or_zero(select(sw_active, sw_out[1], er_rgba[1])), 0.0f, 1.0f),
-          clamp(finite_or_zero(select(sw_active, sw_out[2], er_rgba[2])), 0.0f, 1.0f));
+          clamp(finite_or_zero(makeup_lip_rgb(x, y, 0)), 0.0f, 1.0f),
+          clamp(finite_or_zero(makeup_lip_rgb(x, y, 1)), 0.0f, 1.0f),
+          clamp(finite_or_zero(makeup_lip_rgb(x, y, 2)), 0.0f, 1.0f));
     }
 
     Expr custom_mask_x = (full_x + 0.5f) * cast<float>(custom_masks.dim(0).extent()) /
@@ -1272,80 +1855,6 @@ public:
     };
     Expr global_hsl_active = p(kHslBase) != 0.0f;
     for (int i = 1; i < 24; ++i) global_hsl_active = global_hsl_active || p(kHslBase + i) != 0.0f;
-    auto smooth_display_hsl_rgb = [&](Expr red, Expr green, Expr blue,
-                                      const auto &read_hsl) -> std::array<Expr, 3> {
-      GraphLets lets;
-      Expr r_in = lets.bind(red, "hsl_r");
-      Expr g_in = lets.bind(green, "hsl_g");
-      Expr b_in = lets.bind(blue, "hsl_b");
-      Expr maximum = lets.bind(max(r_in, max(g_in, b_in)), "hsl_max");
-      Expr minimum = lets.bind(min(r_in, min(g_in, b_in)), "hsl_min");
-      Expr chroma = lets.bind(maximum - minimum, "hsl_chroma");
-      Expr hue_numerator = select(chroma <= 1e-6f, 0.0f, maximum == r_in,
-          (g_in - b_in) / chroma, maximum == g_in,
-          2.0f + (b_in - r_in) / chroma, 4.0f + (r_in - g_in) / chroma);
-      Expr hue = lets.bind(wrap_unit(hue_numerator / 6.0f), "hsl_hue");
-      // PixCake HSL sector model: 8 non-uniform centers {0, 30, 55, 95, 160, 230, 275, 330}
-      // with piecewise-linear adjacent sector interpolation, sign-dependent hue shifts,
-      // chroma-gated twice-iterated quadratic lightness lift, and asymmetric saturation.
-      constexpr float centers[8] = {0.0f, 30.0f, 55.0f, 95.0f, 160.0f, 230.0f, 275.0f, 330.0f};
-      constexpr float left_gaps[8] = {30.0f, 30.0f, 25.0f, 40.0f, 65.0f, 70.0f, 45.0f, 55.0f};
-      constexpr float right_gaps[8] = {30.0f, 25.0f, 40.0f, 65.0f, 70.0f, 45.0f, 55.0f, 30.0f};
-      constexpr float neg_spans[8] = {30.0f, 30.0f, 30.0f, 36.0f, 58.5f, 63.0f, 40.5f, 49.5f};
-      constexpr float pos_spans[8] = {30.0f, 30.0f, 36.0f, 58.5f, 63.0f, 40.5f, 49.5f, 30.0f};
-      Expr hue_shift_acc = 0.0f;
-      Expr sat_acc = 0.0f;
-      Expr light_acc = 0.0f;
-      for (int sector = 0; sector < 8; ++sector) {
-        Expr raw_diff = hue - centers[sector] / 360.0f;
-        Expr signed_deg = lets.bind((raw_diff - round(raw_diff)) * 360.0f, "hsl_deg");
-        Expr gap = select(signed_deg < 0.0f, left_gaps[sector], right_gaps[sector]);
-        Expr weight = lets.bind(max(0.0f, 1.0f - abs(signed_deg) / gap), "hsl_w");
-        Expr h_s = lets.bind(clamp(read_hsl(sector, 0), -100.0f, 100.0f) / 100.0f, "hsl_hs");
-        Expr s_s = clamp(read_hsl(sector, 1), -100.0f, 100.0f) / 100.0f;
-        Expr l_s = clamp(read_hsl(sector, 2), -100.0f, 100.0f) / 100.0f;
-        Expr span = select(h_s < 0.0f, neg_spans[sector], pos_spans[sector]);
-        hue_shift_acc += weight * h_s * span;
-        sat_acc += weight * s_s;
-        light_acc += weight * l_s;
-      }
-      Expr hue_shift_deg = lets.bind(hue_shift_acc, "hsl_hshift");
-      Expr sat_delta = lets.bind(sat_acc, "hsl_sdelta");
-      Expr light_delta = lets.bind(light_acc, "hsl_ldelta");
-      Expr c2 = lets.bind(chroma * (2.0f - chroma), "hsl_c2");
-      Expr c4 = lets.bind(c2 * (2.0f - c2), "hsl_c4");
-      Expr c8 = lets.bind(c4 * (2.0f - c4), "hsl_c8");
-      Expr l_eff = lets.bind(light_delta * c8, "hsl_leff");
-      auto lift_step = [](Expr v, Expr k) { return v * (1.0f + k * (1.0f - v)); };
-      Expr lo1 = lets.bind(lift_step(minimum, l_eff), "hsl_lo1");
-      Expr hi1 = lets.bind(lift_step(maximum, l_eff), "hsl_hi1");
-      Expr use_l = lets.bind(abs(l_eff) > 1e-6f, "hsl_usel");
-      Expr lo_l = lets.bind(select(use_l, clamp(lift_step(lo1, l_eff), 0.0f, 1.0f), minimum), "hsl_lol");
-      Expr hi_l = lets.bind(select(use_l, clamp(lift_step(hi1, l_eff), 0.0f, 1.0f), maximum), "hsl_hil");
-      Expr chroma_l = lets.bind(hi_l - lo_l, "hsl_chl");
-      Expr s_after_l = lets.bind(select(hi_l > 1e-6f, chroma_l / max(hi_l, 1e-6f), 0.0f), "hsl_sal");
-      Expr t_hi = lets.bind(clamp(hi_l * 16.0f, 0.0f, 1.0f), "hsl_thi");
-      Expr fade_hi = lets.bind(t_hi * (2.0f - t_hi), "hsl_fhi");
-      Expr sat_k = lets.bind(0.8333333f * sat_delta * fade_hi * (1.0f - s_after_l), "hsl_sk");
-      Expr den = lets.bind(max(1.0f - (1.0f - lo_l) * sat_k, 1e-4f), "hsl_den");
-      Expr lo_pos = hi_l - chroma_l / den;
-      Expr mid_l = lets.bind(0.5f * (lo_l + hi_l), "hsl_mid");
-      Expr lo_neg = lo_l - (mid_l - lo_l) * sat_delta;
-      Expr hi_neg = hi_l + (hi_l - mid_l) * sat_delta;
-      Expr lo_out = lets.bind(clamp(select(sat_delta > 0.0f, lo_pos, lo_neg), 0.0f, 1.0f), "hsl_loo");
-      Expr hi_out = lets.bind(clamp(select(sat_delta > 0.0f, hi_l, hi_neg), 0.0f, 1.0f), "hsl_hio");
-      Expr h6 = lets.bind(wrap_unit(hue + hue_shift_deg / 360.0f) * 6.0f, "hsl_h6");
-      Expr span_out = lets.bind(hi_out - lo_out, "hsl_span");
-      Expr zero_chroma = lets.bind(chroma <= 1e-6f, "hsl_zc");
-      auto emit_ch = [&](float offset, Expr fallback) {
-        Expr rk = h6 + offset;
-        Expr k = rk - floor(rk / 6.0f) * 6.0f;
-        Expr ramp = 1.0f - clamp(min(k, 4.0f - k), 0.0f, 1.0f);
-        Expr rgb_out = lo_out + span_out * ramp;
-        return lets.finish(select(zero_chroma, fallback, clamp(rgb_out, 0.0f, 1.0f)));
-      };
-      return {emit_ch(5.0f, r_in), emit_ch(3.0f, g_in), emit_ch(1.0f, b_in)};
-    };
     auto local_hsl_rgb = [&](Expr red, Expr green, Expr blue, Expr record) {
       return smooth_display_hsl_rgb(
           red, green, blue,
@@ -1847,28 +2356,42 @@ public:
                       pixcake_ty, 16, 16, TailStrategy::GuardWithIf);
       }
       if (enable_portraiture) {
-        denoised.compute_root().bound(c, 0, 3)
-            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
-                      16, 16, TailStrategy::GuardWithIf);
-        recovered_luma.compute_root()
-            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
-                      16, 16, TailStrategy::GuardWithIf);
-        dehazed.compute_root().bound(c, 0, 3)
-            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
-                      16, 16, TailStrategy::GuardWithIf);
-        pixcake_linear.compute_root().bound(c, 0, 3)
-            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
-                      16, 16, TailStrategy::GuardWithIf);
-        // Coverage is reused across the pyramid boundary and display pass.
-        feature_protection.compute_root()
-            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
-                      16, 16, TailStrategy::GuardWithIf);
-        skin_coverage.compute_root()
-            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
-                      16, 16, TailStrategy::GuardWithIf);
-        local_control_field.compute_root().bound(c, 0, 13)
-            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
-                      16, 16, TailStrategy::GuardWithIf);
+        if (use_prepared_portraiture) {
+          // Prepared-portraiture fast-path (`pm_u5_render_prepared_export` / `_hdr`):
+          // `pixcake.stages` is empty, so fuse point-wise denoise/dehaze/prepared-read
+          // into a single `pixcake_linear` kernel and keep `local_control_field`,
+          // `feature_protection`, and `skin_coverage` inline. This eliminates 6 full-frame
+          // GPU kernel launches and ~88 B/px (~385 MB at 2560px) of intermediate VRAM!
+          pixcake_linear.compute_root().bound(c, 0, 3)
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+          denoised.compute_at(pixcake_linear, pixcake_tx).bound(c, 0, 3).unroll(c);
+          recovered_luma.compute_at(pixcake_linear, pixcake_tx);
+          dehazed.compute_at(pixcake_linear, pixcake_tx).bound(c, 0, 3).unroll(c);
+        } else {
+          denoised.compute_root().bound(c, 0, 3)
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+          recovered_luma.compute_root()
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+          dehazed.compute_root().bound(c, 0, 3)
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+          pixcake_linear.compute_root().bound(c, 0, 3)
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+          // Coverage is reused across the pyramid boundary and display pass.
+          feature_protection.compute_root()
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+          skin_coverage.compute_root()
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+          local_control_field.compute_root().bound(c, 0, 13)
+              .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                        16, 16, TailStrategy::GuardWithIf);
+        }
 
         Func tone_parent = float_variant ? detailed_tone : display_rgb;
         if (float_variant) {
@@ -1886,6 +2409,11 @@ public:
         whitened_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
         ruddy_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
         temperature_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        tinted_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        lightened_srgb.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
+        translucency_tuple.compute_at(tone_parent, pixcake_tx);
+        skin_preset_lut_tuple.compute_at(tone_parent, pixcake_tx);
+        skin_preset_tuple.compute_at(tone_parent, pixcake_tx);
         for (Func &stage : tone_stages) {
           stage.compute_at(tone_parent, pixcake_tx);
         }
@@ -1898,6 +2426,12 @@ public:
         blended_tone.compute_at(tone_parent, pixcake_tx).bound(c, 0, 3).unroll(c);
         blended_luma.compute_at(tone_parent, pixcake_tx);
 
+        eye_catchlight_raw.compute_root()
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
+        eye_catchlight_h.compute_root()
+            .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
+                      16, 16, TailStrategy::GuardWithIf);
         beauty_display_tuple.compute_root()
             .gpu_tile(x, y, pixcake_bx, pixcake_by, pixcake_tx, pixcake_ty,
                       16, 16, TailStrategy::GuardWithIf);
@@ -1905,6 +2439,8 @@ public:
         teeth_color.compute_at(beauty_display_tuple, pixcake_tx).bound(c, 0, 3);
         eye_bright_tuple.compute_at(beauty_display_tuple, pixcake_tx);
         eye_red_tuple.compute_at(beauty_display_tuple, pixcake_tx);
+        makeup_eye_rgb.compute_at(beauty_display_tuple, pixcake_tx).bound(c, 0, 3).unroll(c);
+        makeup_lip_rgb.compute_at(beauty_display_tuple, pixcake_tx).bound(c, 0, 3).unroll(c);
       } else {
         repair_coverage.compute_at(frame, xi);
         for (Func &stage : tone_stages) {
@@ -1926,6 +2462,11 @@ public:
         whitened_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         ruddy_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         temperature_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        tinted_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        lightened_srgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        translucency_tuple.compute_at(frame, xi);
+        skin_preset_lut_tuple.compute_at(frame, xi);
+        skin_preset_tuple.compute_at(frame, xi);
         skin_adjusted.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         global_tone.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         local_control_field.compute_at(frame, xi).bound(c, 0, 13);
@@ -1939,6 +2480,8 @@ public:
         teeth_color.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         eye_bright_tuple.compute_at(frame, xi);
         eye_red_tuple.compute_at(frame, xi);
+        makeup_eye_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
+        makeup_lip_rgb.compute_at(frame, xi).bound(c, 0, 3).unroll(c);
         beauty_display_tuple.compute_at(frame, xi);
       }
 
@@ -2051,6 +2594,11 @@ public:
         whitened_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         ruddy_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         temperature_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        tinted_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        lightened_srgb.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        translucency_tuple.compute_at(tone_parent, y).vectorize(x, kCpuVec);
+        skin_preset_lut_tuple.compute_at(tone_parent, y).vectorize(x, kCpuVec);
+        skin_preset_tuple.compute_at(tone_parent, y).vectorize(x, kCpuVec);
         for (Func &stage : tone_stages) {
           stage.compute_at(tone_parent, y).vectorize(x, kCpuVec);
         }
@@ -2061,11 +2609,15 @@ public:
         blended_tone.compute_at(tone_parent, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         blended_luma.compute_at(tone_parent, y).vectorize(x, kCpuVec);
 
+        eye_catchlight_raw.compute_root().vectorize(x, kCpuVec).parallel(y).never_partition(y);
+        eye_catchlight_h.compute_root().vectorize(x, kCpuVec).parallel(y).never_partition(y);
         beauty_display_tuple.compute_root().vectorize(x, kCpuVec).parallel(y).never_partition(y);
         teeth_whitened.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         teeth_color.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         eye_bright_tuple.compute_at(beauty_display_tuple, y).vectorize(x, kCpuVec);
         eye_red_tuple.compute_at(beauty_display_tuple, y).vectorize(x, kCpuVec);
+        makeup_eye_rgb.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        makeup_lip_rgb.compute_at(beauty_display_tuple, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
       } else {
         repair_coverage.compute_at(frame, y).vectorize(x, kCpuVec);
         for (Func &stage : tone_stages) {
@@ -2087,6 +2639,11 @@ public:
         whitened_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         ruddy_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         temperature_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        tinted_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        lightened_srgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        translucency_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
+        skin_preset_lut_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
+        skin_preset_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
         skin_adjusted.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         global_tone.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         local_control_field.compute_at(frame, y).bound(c, 0, 13).vectorize(x, kCpuVec);
@@ -2100,6 +2657,8 @@ public:
         teeth_color.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         eye_bright_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
         eye_red_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
+        makeup_eye_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
+        makeup_lip_rgb.compute_at(frame, y).bound(c, 0, 3).vectorize(x, kCpuVec).unroll(c);
         beauty_display_tuple.compute_at(frame, y).vectorize(x, kCpuVec);
       }
       local_sum.compute_at(frame, y).vectorize(x, kCpuVec);

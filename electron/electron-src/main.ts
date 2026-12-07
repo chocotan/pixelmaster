@@ -1,5 +1,7 @@
 import { app, BrowserWindow } from 'electron';
 import path from 'node:path';
+import { appLogger } from './appLogger';
+import { exportQueue } from './exportQueue';
 import { registerIpc } from './ipcHandlers';
 
 export { registerIpc };
@@ -28,7 +30,16 @@ function createWindow() {
 }
 
 if (process.env.PM_ELECTRON_LIBRARY_ONLY !== '1') {
+  process.on('uncaughtException', (err) => {
+    appLogger.error('APP', 'uncaught_exception', { error: err?.stack || String(err) });
+    appLogger.flushSync();
+  });
+  process.on('unhandledRejection', (reason) => {
+    appLogger.error('APP', 'unhandled_rejection', { error: String(reason) });
+  });
+
   void app.whenReady().then(() => {
+    appLogger.logStartup();
     registerIpc();
     createWindow();
     app.on('activate', () => {
@@ -36,6 +47,12 @@ if (process.env.PM_ELECTRON_LIBRARY_ONLY !== '1') {
         createWindow();
       }
     });
+  });
+
+  app.on('before-quit', () => {
+    appLogger.info('APP', 'session_quit');
+    appLogger.flushSync();
+    exportQueue.shutdown();
   });
 
   app.on('window-all-closed', () => {

@@ -731,8 +731,21 @@ for mode in preview export; do
       "$source_dir/assets/pixcake/eye-white-area.lut" "$source_dir/assets/pixcake/eye-pupil-other.lut" \
       "$source_dir/assets/pixcake/eye-pupil-highlight.lut" \
       "$source_dir/generator/graph/moisturizing.h" "$source_dir/generator/graph/face_highlight_input_lut.h" \
-      "$source_dir/generator/graph/pixcake_lut_data.h" <<'PY'
+      "$source_dir/generator/graph/pixcake_lut_data.h" \
+      "$source_dir/assets/pixcake/skin-lightness.rgb" \
+      "$source_dir/assets/pixcake/eyebrow-lut.rgb" "$source_dir/assets/pixcake/eyeshadow-lut.rgb" \
+      "$source_dir/assets/pixcake/eye-sat-neg.rgb" "$source_dir/assets/pixcake/eye-sat-pos.rgb" \
+      "$source_dir/assets/pixcake/eye-luma-neg.rgb" "$source_dir/assets/pixcake/eye-luma-pos.rgb" \
+      "$source_dir/assets/pixcake/lip-sat-neg.rgb" "$source_dir/assets/pixcake/lip-sat-pos.rgb" \
+      "$source_dir/assets/pixcake/lip-luma-neg.rgb" "$source_dir/assets/pixcake/lip-luma-pos.rgb" \
+      "$source_dir/generator/graph/skin_translucency_curves.h" \
+      "$source_dir/assets/portrait/portrait-contour-maps.bin" \
+      "$source_dir/assets/portrait/skin-tone-preset-1.rgb" "$source_dir/assets/portrait/skin-tone-preset-2.rgb" \
+      "$source_dir/assets/portrait/skin-tone-preset-3.rgb" "$source_dir/assets/portrait/skin-tone-preset-4.rgb" \
+      "$source_dir/assets/portrait/skin-tone-preset-5.rgb" "$source_dir/assets/portrait/skin-tone-preset-6.rgb" \
+      "$source_dir/assets/portrait/skin-tone-preset-7.rgb" "$source_dir/assets/portrait/skin-tone-preset-8.rgb" <<'PY'
 from pathlib import Path
+import math
 import re
 import struct
 import sys
@@ -741,6 +754,53 @@ def planar(path):
     raw = path.read_bytes()
     assert len(raw) == 512 * 512 * 3, 'color atlas size changed'
     return b''.join(raw[channel::3] for channel in range(3))
+def planar_contour(path):
+    raw = path.read_bytes()
+    assert len(raw) == 128 * 128 * 8, 'portrait contour atlas size changed'
+    return b''.join(raw[channel::8] for channel in range(8))
+def header_u8_matrix(path, sym, rows, cols):
+    txt = path.read_text()
+    m = re.search(rf'\b{sym}\b[^=]*=\s*\{{(.*?)\}};', txt, re.S)
+    assert m, f'missing {sym} in {path}'
+    body = re.sub(r'//[^\n]*', '', m.group(1))
+    vals = bytes(int(v, 0) for v in re.findall(r'\b\d+\b', body))
+    assert len(vals) == rows * cols, f'unexpected matrix len for {sym}: {len(vals)}'
+    return vals
+def packed_skin_presets_33(preset_paths):
+    kGrid = 33
+    out = bytearray(kGrid * kGrid * kGrid * 24)
+    for preset, p in enumerate(preset_paths):
+        raw = p.read_bytes()
+        assert len(raw) == 512 * 512 * 3, f'preset LUT size changed: {p}'
+        def s64(r, g, b, c):
+            tx = (b % 8) * 64 + r
+            ty = (b // 8) * 64 + g
+            return float(raw[(ty * 512 + tx) * 3 + c])
+        for bi in range(kGrid):
+            bf = bi * (63.0 / 32.0)
+            b0 = max(0, min(63, int(math.floor(bf))))
+            b1 = min(b0 + 1, 63)
+            fb = bf - b0
+            for gi in range(kGrid):
+                gf = gi * (63.0 / 32.0)
+                g0 = max(0, min(63, int(math.floor(gf))))
+                g1 = min(g0 + 1, 63)
+                fg = gf - g0
+                row = bi * kGrid + gi
+                for ri in range(kGrid):
+                    rf = ri * (63.0 / 32.0)
+                    r0 = max(0, min(63, int(math.floor(rf))))
+                    r1 = min(r0 + 1, 63)
+                    fr = rf - r0
+                    for c in range(3):
+                        c00 = s64(r0, g0, b0, c) + (s64(r1, g0, b0, c) - s64(r0, g0, b0, c)) * fr
+                        c10 = s64(r0, g1, b0, c) + (s64(r1, g1, b0, c) - s64(r0, g1, b0, c)) * fr
+                        c01 = s64(r0, g0, b1, c) + (s64(r1, g0, b1, c) - s64(r0, g0, b1, c)) * fr
+                        c11 = s64(r0, g1, b1, c) + (s64(r1, g1, b1, c) - s64(r0, g1, b1, c)) * fr
+                        v = (c00 + (c10 - c00) * fg) + ((c01 + (c11 - c01) * fg) - (c00 + (c10 - c00) * fg)) * fb
+                        idx = (preset * 3 + c) * (kGrid * kGrid * kGrid) + row * kGrid + ri
+                        out[idx] = max(0, min(255, int(math.floor(v + 0.5))))
+    return bytes(out)
 def curve256(path):
     raw = path.read_bytes()
     assert len(raw) == 256, f'curve LUT size changed: {path}'
@@ -763,7 +823,7 @@ def header_f32_257_pair(path):
         out.append(struct.pack('<257f', *nums))
     return out
 paths = list(map(Path, sys.argv[2:]))
-assert len(paths) == 15, 'original color atlas source set changed'
+assert len(paths) == 36, f'original color atlas source set changed: {len(paths)}'
 pixcake_inv_lut, pixcake_fwd_lut = header_f32_257_pair(paths[14])
 expected = [
     (planar(paths[0]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
@@ -777,6 +837,17 @@ expected = [
      [('0', '256', '1'), ('0', '5', '256')]),
     (pixcake_inv_lut, [('0', '257', '1')]),
     (pixcake_fwd_lut, [('0', '257', '1')]),
+    (planar(paths[15]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
+    (planar(paths[16]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
+    (planar(paths[17]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
+    (planar(paths[18]) + planar(paths[19]), [('0', '512', '1'), ('0', '512', '512'), ('0', '6', '262144')]),
+    (planar(paths[20]) + planar(paths[21]), [('0', '512', '1'), ('0', '512', '512'), ('0', '6', '262144')]),
+    (planar(paths[22]) + planar(paths[23]), [('0', '512', '1'), ('0', '512', '512'), ('0', '6', '262144')]),
+    (planar(paths[23]), [('0', '512', '1'), ('0', '512', '512'), ('0', '3', '262144')]),
+    (planar(paths[24]) + planar(paths[25]), [('0', '512', '1'), ('0', '512', '512'), ('0', '6', '262144')]),
+    (header_u8_matrix(paths[26], 'kCurveRows', 19, 256), [('0', '256', '1'), ('0', '19', '256')]),
+    (planar_contour(paths[27]), [('0', '128', '1'), ('0', '128', '128'), ('0', '8', '16384')]),
+    (packed_skin_presets_33(paths[28:36]), [('0', '33', '1'), ('0', '1089', '33'), ('0', '24', '35937')]),
 ]
 arrays = list(re.finditer(r'static const HALIDE_ATTRIBUTE_ALIGN\(32\) uint8_t (_\w+)_data\[\] = \{(.*?)\};', stub, re.S))
 assert len(arrays) == len(expected), f'unexpected embedded color atlas count: {len(arrays)} vs {len(expected)}'

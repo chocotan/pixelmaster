@@ -43,7 +43,7 @@ pub fn serve_with_test_configuration(
             state.cache.trim_device_cache().map_err(|error| {
                 ProtocolError::State(format!("idle GPU-cache reclamation failed: {error:#}"))
             })?;
-            eprintln!("[pm-halide-worker] idle GPU-cache reclaimed after 3 seconds");
+            eprintln!("[pm-halide-worker] idle GPU-cache reclaimed after idle timeout");
             Ok(())
         })?;
         if !state.test_request_delay.is_zero() {

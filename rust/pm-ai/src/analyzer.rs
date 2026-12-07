@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 
 use crate::{
     body_parser::{self, BodyParser},
+    face_flow::{BodySlimFlow, FaceFlowField, FaceSlimFlow, FaceSmoothFlow},
     landmark::Landmark106,
     matting::BiRefNetMatting,
     parser::FaceParser,
@@ -22,8 +23,11 @@ const POSE_MODEL: &str = "yolov8n_pose.onnx";
 const BODY_PARSER_MODEL: &str = "body_parsing_convnext29.onnx";
 const MATTING_MODEL: &str = "birefnet_portrait.onnx";
 const FACE_PARSER_MODEL: &str = "face_parsing_segnext22.onnx";
+const FACE_SLIM_FLOW_MODEL: &str = "face_slim_flow.onnx";
+const FACE_SMOOTH_FLOW_MODEL: &str = "face_smooth_flow.onnx";
+const BODY_SLIM_FLOW_MODEL: &str = "body_slim_flow.onnx";
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+yolov8n-pose17+body-parsing-convnext29-v2+birefnet-gate-v1+segnext22-protected+eye-white-iris-v1+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v39";
+    "scrfd_2.5g+lm106+yolov8n-pose17+body-parsing-convnext29-v2+birefnet-gate-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v42";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]
@@ -45,6 +49,12 @@ pub struct PhotoAnalysis {
     pub slot_faces: [i32; 4],
     /// 64px JPEG face crops for person slots 0..3.
     pub person_previews: [Option<Vec<u8>>; 4],
+    /// Cached per-face neural dense optical flow fields (`len() == context.faces.len()` or empty).
+    pub face_flows: Vec<Option<FaceFlowField>>,
+    /// Cached per-face neural contour smoothing optical flow fields (`len() == context.faces.len()` or empty).
+    pub face_smooth_flows: Vec<Option<FaceFlowField>>,
+    /// Cached per-pose neural background-locked body slimming optical flow fields (`len() == context.poses.len()` or empty).
+    pub body_slim_flows: Vec<Option<FaceFlowField>>,
 }
 
 enum OptionalModel<T> {
@@ -62,6 +72,9 @@ pub struct NativePhotoAnalyzer {
     body_parser: OptionalModel<BodyParser>,
     matting: OptionalModel<BiRefNetMatting>,
     face_parser: OptionalModel<FaceParser>,
+    face_flow: OptionalModel<FaceSlimFlow>,
+    face_smooth_flow: OptionalModel<FaceSmoothFlow>,
+    body_slim_flow: OptionalModel<BodySlimFlow>,
 }
 
 impl NativePhotoAnalyzer {
@@ -74,6 +87,9 @@ impl NativePhotoAnalyzer {
             body_parser: OptionalModel::Unloaded,
             matting: OptionalModel::Unloaded,
             face_parser: OptionalModel::Unloaded,
+            face_flow: OptionalModel::Unloaded,
+            face_smooth_flow: OptionalModel::Unloaded,
+            body_slim_flow: OptionalModel::Unloaded,
         }
     }
 
@@ -145,9 +161,63 @@ impl NativePhotoAnalyzer {
             }
         }
         self.landmark = OptionalModel::Unloaded;
+        let mut face_flows: Vec<Option<FaceFlowField>> = if let Some(flow_model) = self.face_flow()
+        {
+            faces
+                .iter()
+                .map(|face| flow_model.infer(&proxy, face).ok())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.face_flow = OptionalModel::Unloaded;
+        let mut face_smooth_flows: Vec<Option<FaceFlowField>> =
+            if let Some(smooth_model) = self.face_smooth_flow() {
+                let bank_ref = local_tone_bank.as_deref();
+                let pixels = (proxy_width as usize) * (proxy_height as usize);
+                faces
+                    .iter()
+                    .enumerate()
+                    .map(|(face_idx, face)| {
+                        let mask = bank_ref.map(|bank| {
+                            extract_face_skin_plane(bank, pixels, slot_faces, face_idx)
+                        });
+                        smooth_model.infer(&proxy, face, mask.as_deref()).ok()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        self.face_smooth_flow = OptionalModel::Unloaded;
+        let mut body_slim_flows: Vec<Option<FaceFlowField>> =
+            if let Some(body_model) = self.body_slim_flow() {
+                let bank_ref = local_tone_bank.as_deref();
+                let pixels = (proxy_width as usize) * (proxy_height as usize);
+                poses
+                    .iter()
+                    .map(|pose| {
+                        let mask = bank_ref.map(|bank| {
+                            extract_person_plane(bank, pixels, slot_faces, pose.face_index)
+                        });
+                        body_model.infer(&proxy, pose, mask.as_deref()).ok()
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        self.body_slim_flow = OptionalModel::Unloaded;
         let person_previews = slot_previews(&proxy, &faces, slot_faces);
         for face in &mut faces {
             transform.face_to_source(face);
+        }
+        for flow in face_flows.iter_mut().flatten() {
+            flow.scale_to_source(transform.scale_x, transform.scale_y);
+        }
+        for flow in face_smooth_flows.iter_mut().flatten() {
+            flow.scale_to_source(transform.scale_x, transform.scale_y);
+        }
+        for flow in body_slim_flows.iter_mut().flatten() {
+            flow.scale_to_source(transform.scale_x, transform.scale_y);
         }
         for pose in &mut poses {
             transform.pose_to_source(pose);
@@ -171,6 +241,9 @@ impl NativePhotoAnalyzer {
             retouch_patches,
             slot_faces,
             person_previews,
+            face_flows,
+            face_smooth_flows,
+            body_slim_flows,
         })
     }
 
@@ -229,6 +302,33 @@ impl NativePhotoAnalyzer {
         )
     }
 
+    fn face_flow(&mut self) -> Option<&mut FaceSlimFlow> {
+        load_optional_model(
+            &self.models_dir,
+            FACE_SLIM_FLOW_MODEL,
+            &mut self.face_flow,
+            FaceSlimFlow::new,
+        )
+    }
+
+    fn face_smooth_flow(&mut self) -> Option<&mut FaceSmoothFlow> {
+        load_optional_model(
+            &self.models_dir,
+            FACE_SMOOTH_FLOW_MODEL,
+            &mut self.face_smooth_flow,
+            FaceSmoothFlow::new,
+        )
+    }
+
+    fn body_slim_flow(&mut self) -> Option<&mut BodySlimFlow> {
+        load_optional_model(
+            &self.models_dir,
+            BODY_SLIM_FLOW_MODEL,
+            &mut self.body_slim_flow,
+            BodySlimFlow::new,
+        )
+    }
+
     fn apply_face_details(
         &mut self,
         image: &image::RgbImage,
@@ -275,6 +375,76 @@ fn fill_face_slots(slots: &mut [i32; 4], face_count: usize) {
         *slot = face as i32;
         assigned[face] = true;
     }
+}
+
+/// Extract a proxy-sized single-channel `FaceSkin` mask for `face_idx` from the
+/// interleaved `local_tone_bank` (4 person slots × 17 semantics).
+fn extract_face_skin_plane(
+    bank: &[u8],
+    pixels: usize,
+    slot_faces: [i32; 4],
+    face_idx: usize,
+) -> Vec<u8> {
+    const CHANNELS: usize = body_parser::LOCAL_TONE_CHANNELS;
+    const SEMANTICS: usize = body_parser::LOCAL_TONE_SEMANTICS;
+    const FACE_SKIN: usize = body_parser::LocalToneSemantic::FaceSkin as usize;
+    let mut out = vec![0u8; pixels];
+    if bank.len() < pixels * CHANNELS {
+        return out;
+    }
+    let matched_slot = slot_faces
+        .iter()
+        .position(|&fi| fi >= 0 && fi as usize == face_idx);
+    if let Some(slot) = matched_slot {
+        let ch = slot * SEMANTICS + FACE_SKIN;
+        for (dst, chunk) in out.iter_mut().zip(bank.chunks_exact(CHANNELS)) {
+            *dst = chunk[ch];
+        }
+    } else {
+        for (dst, chunk) in out.iter_mut().zip(bank.chunks_exact(CHANNELS)) {
+            let mut v = 0u8;
+            for slot in 0..4 {
+                v = v.max(chunk[slot * SEMANTICS + FACE_SKIN]);
+            }
+            *dst = v;
+        }
+    }
+    out
+}
+
+fn extract_person_plane(
+    bank: &[u8],
+    pixels: usize,
+    slot_faces: [i32; 4],
+    face_index: Option<usize>,
+) -> Vec<u8> {
+    const CHANNELS: usize = body_parser::LOCAL_TONE_CHANNELS;
+    const SEMANTICS: usize = body_parser::LOCAL_TONE_SEMANTICS;
+    const PERSON: usize = body_parser::LocalToneSemantic::WholePerson as usize;
+    let mut out = vec![0u8; pixels];
+    if bank.len() < pixels * CHANNELS {
+        return out;
+    }
+    let matched_slot = face_index.and_then(|fi| {
+        slot_faces
+            .iter()
+            .position(|&sf| sf >= 0 && sf as usize == fi)
+    });
+    if let Some(slot) = matched_slot {
+        let ch = slot * SEMANTICS + PERSON;
+        for (dst, chunk) in out.iter_mut().zip(bank.chunks_exact(CHANNELS)) {
+            *dst = chunk[ch];
+        }
+    } else {
+        for (dst, chunk) in out.iter_mut().zip(bank.chunks_exact(CHANNELS)) {
+            let mut v = 0u8;
+            for slot in 0..4 {
+                v = v.max(chunk[slot * SEMANTICS + PERSON]);
+            }
+            *dst = v;
+        }
+    }
+    out
 }
 
 fn load_optional_model<'a, T>(

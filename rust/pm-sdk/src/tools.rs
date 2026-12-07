@@ -42,6 +42,7 @@ impl Session {
         interactive: bool,
     ) -> Result<pm_engine::Frame> {
         let (max_width, max_height) = (options.max_width, options.max_height);
+        let (target_w, target_h) = retouch::preview_dimensions(out_w, out_h, options);
         if !options.neutral_compare
             && retouch::enabled_with_dir(params, self.config.retouch_models_dir.as_deref())
         {
@@ -50,48 +51,41 @@ impl Session {
             } else {
                 retouch::View::Preview
             };
-            Ok(retouch::fit_frame(
-                self.render_retouch_models_with_mode(recipe, params, view, interactive)?,
-                options,
-            ))
+            let target_hint = if !full && interactive {
+                Some((target_w, target_h))
+            } else {
+                None
+            };
+            let rendered = self.render_retouch_models_for_target(
+                recipe,
+                params,
+                view,
+                interactive,
+                target_hint,
+            )?;
+            if full {
+                Ok(rendered)
+            } else {
+                Ok(retouch::fit_frame_to(rendered, target_w, target_h))
+            }
         } else {
-            run_with_renderer_retry(self, params, |engine| {
+            let hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+                self.doc.analysis.as_deref(),
+                params,
+            );
+            run_with_renderer_retry(self, &hp, |engine| {
                 if full {
                     if out_w > pm_render_contract::MAX_PREVIEW_WIDTH
                         || out_h > pm_render_contract::MAX_PREVIEW_HEIGHT
                         || u64::from(out_w) * u64::from(out_h)
                             > pm_render_contract::MAX_PREVIEW_PIXELS
                     {
-                        engine.export_rgba(params)
+                        engine.export_rgba(&hp)
                     } else {
-                        engine.render_rgba(out_w, out_h, params)
+                        engine.render_rgba(out_w, out_h, &hp)
                     }
                 } else {
-                    let cap_w = if max_width == 0 {
-                        pm_render_contract::MAX_PREVIEW_WIDTH
-                    } else {
-                        max_width.min(pm_render_contract::MAX_PREVIEW_WIDTH)
-                    };
-                    let cap_h = if max_height == 0 {
-                        pm_render_contract::MAX_PREVIEW_HEIGHT
-                    } else {
-                        max_height.min(pm_render_contract::MAX_PREVIEW_HEIGHT)
-                    };
-                    let mut scale = (cap_w as f64 / out_w.max(1) as f64)
-                        .min(cap_h as f64 / out_h.max(1) as f64)
-                        .min(1.0);
-                    let pixels = (out_w as f64 * scale) * (out_h as f64 * scale);
-                    if pixels > pm_render_contract::MAX_PREVIEW_PIXELS as f64 {
-                        scale *=
-                            (pm_render_contract::MAX_PREVIEW_PIXELS as f64 / pixels).sqrt() * 0.999;
-                    }
-                    engine.render_rgba(
-                        ((out_w as f64 * scale).floor() as u32)
-                            .clamp(1, pm_render_contract::MAX_PREVIEW_WIDTH),
-                        ((out_h as f64 * scale).floor() as u32)
-                            .clamp(1, pm_render_contract::MAX_PREVIEW_HEIGHT),
-                        params,
-                    )
+                    engine.render_rgba(target_w, target_h, &hp)
                 }
             })
         }
@@ -153,8 +147,12 @@ impl Session {
             Dabs { dabs: Vec<liquify::LiquifyDab> },
             SetPinEdges { pin_edges: bool },
             FreezeFace,
+            FreezeOrgans,
             FreezeBackground,
+            FreezePerson,
+            InvertFreeze,
             ClearFreeze,
+            ScaleWarp { factor: f32 },
             Undo,
             Redo,
             Reset,
@@ -196,6 +194,21 @@ impl Session {
                     warning = Some("未检测到人脸区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
                 }
             }
+            Cmd::FreezeOrgans => {
+                if self.doc.analysis.is_none() {
+                    let _ = self.analyze(false);
+                }
+                if let Some((mw, mh, mask)) = self
+                    .doc.analysis
+                    .as_deref()
+                    .and_then(masks::build_organs_freeze_mask)
+                {
+                    self.tools.liquify
+                        .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
+                } else {
+                    warning = Some("未检测到五官区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
+                }
+            }
             Cmd::FreezeBackground => {
                 if self.doc.analysis.is_none() {
                     let _ = self.analyze(false);
@@ -211,7 +224,24 @@ impl Session {
                     warning = Some("未检测到背景分割区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
                 }
             }
+            Cmd::FreezePerson => {
+                if self.doc.analysis.is_none() {
+                    let _ = self.analyze(false);
+                }
+                if let Some((mw, mh, mask)) = self
+                    .doc.analysis
+                    .as_deref()
+                    .and_then(masks::build_person_freeze_mask)
+                {
+                    self.tools.liquify
+                        .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
+                } else {
+                    warning = Some("未检测到人物主体区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
+                }
+            }
+            Cmd::InvertFreeze => self.tools.liquify.invert_freeze(src_w, src_h),
             Cmd::ClearFreeze => self.tools.liquify.clear_freeze(),
+            Cmd::ScaleWarp { factor } => self.tools.liquify.scale_warp(factor),
             Cmd::Undo => {
                 self.tools.liquify.undo();
             }
@@ -228,12 +258,16 @@ impl Session {
             }
             Cmd::Status => {}
         }
+        let (fw, fh) = self.tools.liquify.field_dimensions();
         let mut payload = serde_json::json!({
             "active": self.tools.liquify.is_active(),
             "hasFreeze": self.tools.liquify.has_freeze_mask(),
             "canUndo": self.tools.liquify.can_undo(),
             "canRedo": self.tools.liquify.can_redo(),
             "revision": self.tools.liquify.revision(),
+            "width": fw,
+            "height": fh,
+            "pinEdges": self.tools.liquify.pin_edges(),
         });
         if let Some(st) = exported_state {
             payload["state"] = serde_json::to_value(st)?;
@@ -384,7 +418,7 @@ impl Session {
         Ok(rgb)
     }
 
-    /// Execute AI Object Removal (SAM 2 + Adaptive LaMa) and One-Click Passerby Removal
+    /// Execute AI Object Removal (SAM 2 + Adaptive LaMa / Fast Harmonic) and One-Click Passerby Removal
     /// (YOLOv8n-Pose + Depth Anything V2 + SAM 2 + Adaptive LaMa) commands.
     pub fn ai_remove_command(&mut self, json: &str) -> Result<String> {
         self.cancel.check()?;
@@ -398,23 +432,106 @@ impl Session {
                 points: Vec<pm_ai::sam2::Sam2Point>,
                 #[serde(default)]
                 r#box: Option<[f32; 4]>,
+                #[serde(default, rename = "dilatePx")]
+                dilate_px: Option<u32>,
+                #[serde(default, rename = "subjectProtect")]
+                subject_protect: Option<String>,
+                #[serde(default, rename = "outerEdgeOptimize")]
+                outer_edge_optimize: Option<bool>,
+            },
+            BrushMaskStroke {
+                #[serde(default)]
+                target: Option<String>,
+                points: Vec<[f32; 2]>,
+                radius: f32,
+                #[serde(default = "default_true")]
+                add: bool,
+                #[serde(default, rename = "candidateIds")]
+                candidate_ids: Vec<usize>,
+                #[serde(default, rename = "dilatePx")]
+                dilate_px: Option<u32>,
+                #[serde(default, rename = "subjectProtect")]
+                subject_protect: Option<String>,
+                #[serde(default, rename = "outerEdgeOptimize")]
+                outer_edge_optimize: Option<bool>,
+            },
+            InvertMask {
+                #[serde(default)]
+                target: Option<String>,
+                #[serde(default, rename = "candidateIds")]
+                candidate_ids: Vec<usize>,
+                #[serde(default, rename = "dilatePx")]
+                dilate_px: Option<u32>,
+                #[serde(default, rename = "subjectProtect")]
+                subject_protect: Option<String>,
+                #[serde(default, rename = "outerEdgeOptimize")]
+                outer_edge_optimize: Option<bool>,
+            },
+            ClearMask {
+                #[serde(default)]
+                target: Option<String>,
+            },
+            PreviewMask {
+                #[serde(default)]
+                target: Option<String>,
+                #[serde(default, rename = "candidateIds")]
+                candidate_ids: Vec<usize>,
+                #[serde(default, rename = "dilatePx")]
+                dilate_px: Option<u32>,
+                #[serde(default, rename = "subjectProtect")]
+                subject_protect: Option<String>,
+                #[serde(default, rename = "outerEdgeOptimize")]
+                outer_edge_optimize: Option<bool>,
             },
             EraseObject {
                 #[serde(default, rename = "dilatePx")]
                 dilate_px: Option<u32>,
+                #[serde(default, rename = "featherPx")]
+                feather_px: Option<u32>,
+                #[serde(default)]
+                engine: Option<String>,
+                #[serde(default, rename = "subjectProtect")]
+                subject_protect: Option<String>,
+                #[serde(default, rename = "outerEdgeOptimize")]
+                outer_edge_optimize: Option<bool>,
             },
             DetectPassersby,
             PreviewPasserbySelection {
                 #[serde(rename = "candidateIds")]
                 candidate_ids: Vec<usize>,
+                #[serde(default, rename = "dilatePx")]
+                dilate_px: Option<u32>,
             },
             ErasePassersby {
                 #[serde(rename = "candidateIds")]
                 candidate_ids: Vec<usize>,
                 #[serde(default, rename = "dilatePx")]
                 dilate_px: Option<u32>,
+                #[serde(default, rename = "featherPx")]
+                feather_px: Option<u32>,
             },
+            EraseBackStroke {
+                points: Vec<[f32; 2]>,
+                radius: f32,
+                #[serde(default = "default_erase_back_feather")]
+                feather: f32,
+                #[serde(default = "default_erase_back_opacity")]
+                opacity: f32,
+                #[serde(default)]
+                restore: bool,
+            },
+            CommitSession,
         }
+        fn default_true() -> bool {
+            true
+        }
+        fn default_erase_back_feather() -> f32 {
+            0.35
+        }
+        fn default_erase_back_opacity() -> f32 {
+            1.0
+        }
+
         let cmd: Cmd = serde_json::from_str(json).context("parse ai_remove command")?;
         match cmd {
             Cmd::Status => Ok(ai_remove::AiRemoveRuntime::capabilities(
@@ -425,13 +542,26 @@ impl Session {
                 self.tools.ai_remove.clear_selection();
                 Ok(serde_json::json!({ "ok": true }).to_string())
             }
-            Cmd::SegmentObject { points, r#box } => {
+            Cmd::SegmentObject {
+                points,
+                r#box,
+                dilate_px,
+                subject_protect,
+                outer_edge_optimize,
+            } => {
                 self.configure_ai_runtime()?;
                 self.retouch.trim_resident_sessions(2);
                 let models_dir = self.config.models()?.to_path_buf();
                 let photo_path = self.doc.path.clone().context("no photo loaded")?;
                 let repair_rev = self.tools.repair.revision();
                 let rgb = self.current_rgb_for_ai_remove()?;
+                let protect = ai_remove::build_subject_protect_mask(
+                    self.doc.analysis.as_deref(),
+                    rgb.width(),
+                    rgb.height(),
+                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
+                    outer_edge_optimize.unwrap_or(true),
+                );
                 let res = self.tools.ai_remove.segment_object(
                     &models_dir,
                     &photo_path,
@@ -439,23 +569,140 @@ impl Session {
                     &rgb,
                     &points,
                     r#box,
+                    dilate_px.unwrap_or(14),
+                    protect.as_ref(),
                 )?;
                 Ok(res.to_string())
             }
-            Cmd::EraseObject { dilate_px } => {
+            Cmd::BrushMaskStroke {
+                target,
+                points,
+                radius,
+                add,
+                candidate_ids,
+                dilate_px,
+                subject_protect,
+                outer_edge_optimize,
+            } => {
+                let rgb = self.current_rgb_for_ai_remove()?;
+                let protect = ai_remove::build_subject_protect_mask(
+                    self.doc.analysis.as_deref(),
+                    rgb.width(),
+                    rgb.height(),
+                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
+                    outer_edge_optimize.unwrap_or(true),
+                );
+                let res = self.tools.ai_remove.brush_mask_stroke(
+                    ai_remove::MaskTarget::parse(target.as_deref()),
+                    rgb.width(),
+                    rgb.height(),
+                    &points,
+                    radius,
+                    add,
+                    &candidate_ids,
+                    dilate_px.unwrap_or(14),
+                    protect.as_ref(),
+                )?;
+                Ok(res.to_string())
+            }
+            Cmd::InvertMask {
+                target,
+                candidate_ids,
+                dilate_px,
+                subject_protect,
+                outer_edge_optimize,
+            } => {
+                let rgb = self.current_rgb_for_ai_remove()?;
+                let protect = ai_remove::build_subject_protect_mask(
+                    self.doc.analysis.as_deref(),
+                    rgb.width(),
+                    rgb.height(),
+                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
+                    outer_edge_optimize.unwrap_or(true),
+                );
+                let res = self.tools.ai_remove.invert_mask(
+                    ai_remove::MaskTarget::parse(target.as_deref()),
+                    rgb.width(),
+                    rgb.height(),
+                    &candidate_ids,
+                    dilate_px.unwrap_or(14),
+                    protect.as_ref(),
+                )?;
+                Ok(res.to_string())
+            }
+            Cmd::ClearMask { target } => {
+                self.tools
+                    .ai_remove
+                    .clear_target_mask(ai_remove::MaskTarget::parse(target.as_deref()));
+                Ok(serde_json::json!({ "ok": true, "overlayDataUrl": null, "hasMask": false })
+                    .to_string())
+            }
+            Cmd::PreviewMask {
+                target,
+                candidate_ids,
+                dilate_px,
+                subject_protect,
+                outer_edge_optimize,
+            } => {
+                let rgb = self.current_rgb_for_ai_remove()?;
+                let protect = ai_remove::build_subject_protect_mask(
+                    self.doc.analysis.as_deref(),
+                    rgb.width(),
+                    rgb.height(),
+                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
+                    outer_edge_optimize.unwrap_or(true),
+                );
+                let res = self.tools.ai_remove.preview_mask(
+                    ai_remove::MaskTarget::parse(target.as_deref()),
+                    rgb.width(),
+                    rgb.height(),
+                    &candidate_ids,
+                    dilate_px.unwrap_or(14),
+                    protect.as_ref(),
+                )?;
+                Ok(res.to_string())
+            }
+            Cmd::EraseObject {
+                dilate_px,
+                feather_px,
+                engine,
+                subject_protect,
+                outer_edge_optimize,
+            } => {
                 self.configure_ai_runtime()?;
                 self.retouch.trim_resident_sessions(2);
                 let models_dir = self.config.models()?.to_path_buf();
                 let rgb = self.current_rgb_for_ai_remove()?;
-                let patches = self.tools.ai_remove.erase_object(&models_dir, &rgb, dilate_px)?;
+                let protect = ai_remove::build_subject_protect_mask(
+                    self.doc.analysis.as_deref(),
+                    rgb.width(),
+                    rgb.height(),
+                    ai_remove::SubjectProtectMode::parse(subject_protect.as_deref()),
+                    outer_edge_optimize.unwrap_or(true),
+                );
+                let engine_mode = match engine.as_deref() {
+                    Some("fast") => pm_ai::inpaint::InpaintEngine::Fast,
+                    _ => pm_ai::inpaint::InpaintEngine::Deep,
+                };
+                let patches = self.tools.ai_remove.erase_object(
+                    &models_dir,
+                    &rgb,
+                    protect.as_ref(),
+                    dilate_px,
+                    feather_px,
+                    engine_mode,
+                )?;
                 let patch_count = patches.len();
                 self.tools.repair.push_ai_patches(patches);
+                self.retouch_revision
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(serde_json::json!({
                     "active": self.tools.repair.is_active(),
                     "count": self.tools.repair.count(),
                     "canUndo": self.tools.repair.can_undo(),
                     "canRedo": self.tools.repair.can_redo(),
                     "revision": self.tools.repair.revision(),
+                    "hasRecentAiPatch": self.tools.repair.has_recent_ai_patches(),
                     "erasedPatches": patch_count,
                 })
                 .to_string())
@@ -468,44 +715,97 @@ impl Session {
                 let repair_rev = self.tools.repair.revision();
                 let rgb = self.current_rgb_for_ai_remove()?;
                 let ai_ctx = self.doc.analysis.as_ref().map(|a| a.context.clone());
+                let ai_src_size = self
+                    .doc
+                    .analysis
+                    .as_ref()
+                    .map(|a| (a.source_width, a.source_height));
                 let res = self.tools.ai_remove.detect_passersby(
                     &models_dir,
                     &photo_path,
                     repair_rev,
                     &rgb,
                     ai_ctx.as_ref(),
+                    ai_src_size,
                 )?;
                 Ok(res.to_string())
             }
-            Cmd::PreviewPasserbySelection { candidate_ids } => {
+            Cmd::PreviewPasserbySelection {
+                candidate_ids,
+                dilate_px,
+            } => {
                 let rgb = self.current_rgb_for_ai_remove()?;
-                let overlay = self.tools.ai_remove.render_passerby_overlay(
+                let overlay = self.tools.ai_remove.render_passerby_overlay_with_edits(
                     rgb.width(),
                     rgb.height(),
                     &candidate_ids,
+                    dilate_px.unwrap_or(14),
                 )?;
                 Ok(serde_json::json!({ "overlayDataUrl": overlay }).to_string())
             }
             Cmd::ErasePassersby {
                 candidate_ids,
                 dilate_px,
+                feather_px,
             } => {
                 self.configure_ai_runtime()?;
                 self.retouch.trim_resident_sessions(1);
                 let models_dir = self.config.models()?.to_path_buf();
                 let rgb = self.current_rgb_for_ai_remove()?;
-                let patches =
-                    self.tools.ai_remove
-                        .erase_passersby(&models_dir, &rgb, &candidate_ids, dilate_px)?;
+                let patches = self.tools.ai_remove.erase_passersby(
+                    &models_dir,
+                    &rgb,
+                    &candidate_ids,
+                    dilate_px,
+                    feather_px,
+                )?;
                 let patch_count = patches.len();
                 self.tools.repair.push_ai_patches(patches);
+                self.retouch_revision
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(serde_json::json!({
                     "active": self.tools.repair.is_active(),
                     "count": self.tools.repair.count(),
                     "canUndo": self.tools.repair.can_undo(),
                     "canRedo": self.tools.repair.can_redo(),
                     "revision": self.tools.repair.revision(),
+                    "hasRecentAiPatch": self.tools.repair.has_recent_ai_patches(),
                     "erasedPatches": patch_count,
+                })
+                .to_string())
+            }
+            Cmd::EraseBackStroke {
+                points,
+                radius,
+                feather,
+                opacity,
+                restore,
+            } => {
+                let modified = self.tools.repair.erase_back_last_ai_patch(
+                    &points, radius, feather, opacity, restore,
+                );
+                if modified {
+                    self.retouch_revision
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Ok(serde_json::json!({
+                    "modified": modified,
+                    "active": self.tools.repair.is_active(),
+                    "count": self.tools.repair.count(),
+                    "canUndo": self.tools.repair.can_undo(),
+                    "canRedo": self.tools.repair.can_redo(),
+                    "revision": self.tools.repair.revision(),
+                    "hasRecentAiPatch": self.tools.repair.has_recent_ai_patches(),
+                })
+                .to_string())
+            }
+            Cmd::CommitSession => {
+                self.tools.ai_remove.clear_selection();
+                self.retouch_revision
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "revision": self.tools.repair.revision(),
                 })
                 .to_string())
             }

@@ -19,7 +19,7 @@ static void require(bool condition, const char *message) {
 }
 
 static std::vector<float> neutral_parameters() {
-  std::vector<float> p(1792, 0.0f);
+  std::vector<float> p(1920, 0.0f);
   for (int i : {10, 11, 13, 17, 148, 165}) p[i] = 1.0f;
   p[28]=220; p[34]=40; p[37]=50; p[149]=25; p[156]=50; p[167]=50; p[1719]=0.5f;
   for (int c=0;c<3;++c) {

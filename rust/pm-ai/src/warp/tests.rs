@@ -233,7 +233,7 @@ use super::face::*;
             ..LiquifyParams::default()
         };
         let table = build_geometry_table(&face, &nose, 1000, 1000);
-        assert_eq!(table[0][1] as usize, 3);
+        assert_eq!(table[0][1] as usize, 4);
         let anchors = build_anchors(&face, &nose);
         let find_shift = |pt: [f32; 2]| -> [f32; 2] {
             anchors
@@ -271,8 +271,135 @@ use super::face::*;
         assert_eq!(build_body_geometry_table(&pose, 0.0, 1000, 1000)[0][0], 0.0);
         let active = build_body_geometry_table(&pose, 75.0, 1000, 1000);
         assert_eq!(active[0][0], PIXCAKE_MODE_SENTINEL);
-        assert_eq!(active[0][1] as usize, 6);
+        // Full-body slimming without elbows/ankles covers upper torso (2), waist (2), hips (2), thighs (2) = 8 ops.
+        assert_eq!(active[0][1] as usize, 8);
         assert!(active.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn full_body_slim_covers_torso_arms_waist_hips_thighs_and_calves() {
+        let mut keypoints = [[0.0f32; 3]; 17];
+        keypoints[0] = [500.0, 160.0, 0.95];
+        keypoints[5] = [420.0, 280.0, 0.95];
+        keypoints[6] = [580.0, 280.0, 0.95];
+        keypoints[7] = [370.0, 410.0, 0.92];
+        keypoints[8] = [630.0, 410.0, 0.92];
+        keypoints[11] = [440.0, 520.0, 0.95];
+        keypoints[12] = [560.0, 520.0, 0.95];
+        keypoints[13] = [445.0, 720.0, 0.90];
+        keypoints[14] = [555.0, 720.0, 0.90];
+        keypoints[15] = [448.0, 920.0, 0.88];
+        keypoints[16] = [552.0, 920.0, 0.88];
+        let pose = crate::pose::PoseInstance {
+            person_id: 0,
+            instance_id: None,
+            bbox: [340.0, 100.0, 660.0, 960.0],
+            score: 0.95,
+            keypoints,
+            face_index: Some(0),
+            reliability: 1.0,
+        };
+        let p_slim = LiquifyParams {
+            body_slim: 80.0,
+            ..LiquifyParams::default()
+        };
+        let tables = build_body_geometry_tables(&pose, &p_slim, 1000, 1000);
+        assert_eq!(tables.len(), 1);
+        // Upper torso (2) + upper arms (4) + waist (2) + hips (2) + thighs (2) + calves (4/2=2) = 14 ops.
+        assert_eq!(tables[0][0][1] as usize, 14);
+
+        // `body_slim_inc` must work standalone (not a NO-OP when `body_slim == 0`) AND boost `body_slim`.
+        let p_inc_only = LiquifyParams {
+            body_slim_inc: 100.0,
+            ..LiquifyParams::default()
+        };
+        assert!(p_inc_only.body_active());
+        let inc_tables = build_body_geometry_tables(&pose, &p_inc_only, 1000, 1000);
+        assert_eq!(inc_tables.len(), 1);
+        assert_eq!(inc_tables[0][0][1] as usize, 14);
+
+        let p_boosted = LiquifyParams {
+            body_slim: 80.0,
+            body_slim_inc: 100.0,
+            ..LiquifyParams::default()
+        };
+        let boosted_tables = build_body_geometry_tables(&pose, &p_boosted, 1000, 1000);
+        // `row_b = [rx/min_ext, ry/min_ext, dx/min_ext, dy/min_ext]`
+        let mag = |t: &[[f32; 4]; 64]| t[5][2].hypot(t[5][3]);
+        assert!(
+            mag(&boosted_tables[0]) > mag(&tables[0]) * 1.35,
+            "body_slim_inc must amplify body_slim displacement: {} vs {}",
+            mag(&boosted_tables[0]),
+            mag(&tables[0])
+        );
+    }
+
+    #[test]
+    fn nose_root_narrows_radix_without_eye_protection_suppression() {
+        let face = synthetic_face(106);
+        let p = LiquifyParams {
+            nose_root: 100.0,
+            ..LiquifyParams::default()
+        };
+        let tables = build_geometry_tables(&face, &p, 1000, 1200);
+        assert_eq!(tables.len(), 1);
+        assert_eq!(tables[0][0][1] as usize, 2);
+        let min_ext = 1000.0f32;
+        for op_idx in 0..2 {
+            let row_a = tables[0][PIXCAKE_HEADER_ROWS + op_idx * 2];
+            let row_b = tables[0][PIXCAKE_HEADER_ROWS + op_idx * 2 + 1];
+            let protect_bits = row_a[3].round() as u32;
+            assert_eq!(
+                protect_bits & PROTECT_EYES,
+                0,
+                "nose_root op must not carry PROTECT_EYES which zeros radix lm[72]"
+            );
+            let shift_px = row_b[2].hypot(row_b[3]) * min_ext;
+            assert!(
+                shift_px > 4.0,
+                "nose_root must emit visible inward shift (> 4px), got {shift_px}"
+            );
+        }
+    }
+
+    #[test]
+    fn slim_neck_and_neck_len_are_visible_and_calibrated() {
+        let mut keypoints = [[0.0f32; 3]; 17];
+        keypoints[0] = [500.0, 180.0, 0.95];
+        keypoints[5] = [410.0, 320.0, 0.95];
+        keypoints[6] = [590.0, 320.0, 0.95];
+        keypoints[11] = [435.0, 560.0, 0.95];
+        keypoints[12] = [565.0, 560.0, 0.95];
+        let pose = crate::pose::PoseInstance {
+            person_id: 0,
+            instance_id: None,
+            bbox: [350.0, 110.0, 650.0, 880.0],
+            score: 0.95,
+            keypoints,
+            face_index: Some(0),
+            reliability: 1.0,
+        };
+        let sn = LiquifyParams { slim_neck: 100.0, ..LiquifyParams::default() };
+        let sn_tables = build_body_geometry_tables(&pose, &sn, 1000, 1000);
+        assert_eq!(sn_tables[0][0][1] as usize, 2);
+        // Check head_zone bottom edge lies above neck midpoint so slim_neck isn't killed by head protection.
+        let hz_cy = sn_tables[0][1][1] * 1000.0;
+        let hz_ry = sn_tables[0][1][3] * 1000.0;
+        let neck_mid_y = 320.0 + (180.0 - 320.0) * 0.42;
+        assert!(
+            hz_cy + hz_ry < neck_mid_y,
+            "head protection ellipse bottom ({}) must clear neck_mid_y ({neck_mid_y})",
+            hz_cy + hz_ry
+        );
+        // Check calibrated neck_len shift stays within 2%..4% of torso_h (no skull/collar distortion).
+        let nl = LiquifyParams { neck_len: 100.0, ..LiquifyParams::default() };
+        let nl_tables = build_body_geometry_tables(&pose, &nl, 1000, 1000);
+        let head_shift = nl_tables[0][5][2].hypot(nl_tables[0][5][3]) * 1000.0;
+        let torso_h = 560.0 - 320.0;
+        assert!(
+            head_shift > 0.02 * torso_h && head_shift <= 0.04 * torso_h,
+            "neck_len head shift should be calibrated within 2%..4% of torso_h, got {head_shift}"
+        );
     }
 
     #[test]
@@ -345,4 +472,94 @@ use super::face::*;
         let b_tables = build_body_geometry_tables(&pose, &all_body, 1000, 1000);
         assert!(!b_tables.is_empty());
         assert!(b_tables.iter().flatten().flatten().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn dense_field_uv_mesh_cranial_symmetry_and_rigid_organ_rotations_are_finite_and_safe() {
+        let face = synthetic_face(106);
+        let make_analysis = |f: Face| crate::analyzer::PhotoAnalysis {
+            context: crate::AIContext {
+                faces: vec![f],
+                poses: vec![],
+                ..Default::default()
+            },
+            source_width: 1000,
+            source_height: 1000,
+            proxy_width: 256,
+            proxy_height: 256,
+            person_count: 1,
+            face_mask_rgba: None,
+            local_tone_bank: None,
+            retouch_patches: vec![],
+            slot_faces: [0, -1, -1, -1],
+            person_previews: [None, None, None, None],
+            face_flows: vec![],
+            face_smooth_flows: vec![],
+            body_slim_flows: vec![],
+        };
+        let analysis = make_analysis(face.clone());
+
+        // 1. Canonical UV-atlas fields (v_face, short_face, shouxiaba, philtrum, mid_face, lower_face, mouth_m)
+        for p in [
+            LiquifyParams { v_face: 100.0, ..LiquifyParams::default() },
+            LiquifyParams { short_face: 100.0, ..LiquifyParams::default() },
+            LiquifyParams { shouxiaba: 100.0, ..LiquifyParams::default() },
+            LiquifyParams { philtrum: 100.0, mid_face: 50.0, lower_face: -50.0, ..LiquifyParams::default() },
+            LiquifyParams { mouth_m: 100.0, ..LiquifyParams::default() },
+            LiquifyParams { hairline: 100.0, hair_crown: 100.0, ..LiquifyParams::default() },
+            LiquifyParams { face_small: 100.0, ..LiquifyParams::default() },
+        ] {
+            let field = build_dense_warp_field_with_max_edge(&analysis, &p, None, 256);
+            assert!(!field.is_identity(), "expected active dense field for {p:?}");
+            assert!(field.xy.iter().all(|v| v.is_finite()));
+            let max_disp = field
+                .xy
+                .chunks_exact(2)
+                .map(|c| c[0].hypot(c[1]))
+                .fold(0.0f32, f32::max);
+            assert!(max_disp > 0.5 && max_disp < 90.0, "max_disp={max_disp} out of range for {p:?}");
+        }
+
+        // 2. Rigid rotation ops (eye_tilt, mouth_tilt, brow_tilt) & aniso scale (brow_thick, eye_height)
+        for p in [
+            LiquifyParams { eye_tilt: 100.0, ..LiquifyParams::default() },
+            LiquifyParams { mouth_tilt: 100.0, ..LiquifyParams::default() },
+            LiquifyParams { brow_tilt: 100.0, ..LiquifyParams::default() },
+            LiquifyParams { brow_thick: 100.0, ..LiquifyParams::default() },
+            LiquifyParams { eye_height: 100.0, ..LiquifyParams::default() },
+        ] {
+            let field = build_dense_warp_field_with_max_edge(&analysis, &p, None, 256);
+            assert!(!field.is_identity());
+            assert!(field.xy.iter().all(|v| v.is_finite()));
+            let max_disp = field
+                .xy
+                .chunks_exact(2)
+                .map(|c| c[0].hypot(c[1]))
+                .fold(0.0f32, f32::max);
+            assert!(max_disp > 0.5 && max_disp < 40.0, "max_disp={max_disp} for {p:?}");
+        }
+
+        // 3. nose_root must vanish strictly before inner eye corners lm[39] and lm[89]
+        let nr = LiquifyParams { nose_root: 100.0, ..LiquifyParams::default() };
+        let nr_field = build_dense_warp_field_with_max_edge(&analysis, &nr, None, 256);
+        let sample_px = |f: &DenseWarpField, sx: f32, sy: f32| -> f32 {
+            let (dx, dy) = f.sample_at_source(sx, sy);
+            dx.hypot(dy)
+        };
+        let ic_l = sample_px(&nr_field, face.landmarks[39][0], face.landmarks[39][1]);
+        let ic_r = sample_px(&nr_field, face.landmarks[89][0], face.landmarks[89][1]);
+        assert!(ic_l < 0.25 && ic_r < 0.25, "nose_root leaked onto inner eye corners: L={ic_l}, R={ic_r}");
+
+        // 4. TpsSymmetryField harmonizes asymmetric frontal eyes AND suppresses strongly on 3/4 profile
+        let mut asym_face = face.clone();
+        asym_face.landmarks[35][1] -= 10.0;
+        asym_face.landmarks[38][1] -= 10.0;
+        asym_face.landmarks[39][1] -= 10.0;
+        asym_face.landmarks[40][1] -= 10.0;
+        asym_face.landmarks[33][1] -= 10.0;
+        let asym_analysis = make_analysis(asym_face.clone());
+        let sym_p = LiquifyParams { sym_liquify: 100.0, ..LiquifyParams::default() };
+        let sym_field = build_dense_warp_field_with_max_edge(&asym_analysis, &sym_p, None, 256);
+        let le_disp = sample_px(&sym_field, asym_face.landmarks[38][0], asym_face.landmarks[38][1]);
+        assert!(le_disp > 1.0, "TpsSymmetryField must act on asymmetric frontal eyes, got {le_disp}");
     }

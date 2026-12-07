@@ -120,7 +120,7 @@ impl ProductHalideEngine {
     ) -> Result<Vec<(SidecarKind, MappingDescriptor)>> {
         let mut sidecars = Vec::new();
         if snapshot.sidecars.geometry != 0 {
-            if let Some((width, _)) = self
+            if let Some((width, height, channels, _)) = self
                 .geometry
                 .lock()
                 .expect("product halide geometry lock")
@@ -132,8 +132,8 @@ impl ProductHalideEngine {
                         MappingRole::Sidecar,
                         ElementType::F32,
                         width,
-                        1,
-                        4,
+                        height,
+                        channels,
                         source.source_id,
                         snapshot.sidecars.geometry,
                     )?,

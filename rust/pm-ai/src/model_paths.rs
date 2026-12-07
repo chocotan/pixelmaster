@@ -262,19 +262,36 @@ mod tests {
         assert!(cfg.pretrained.contains_key("yolov8n_pose"));
         assert!(cfg.custom.contains_key("body_parsing_convnext29"));
         assert!(cfg.custom.contains_key("face_parsing_segnext22"));
-        assert_eq!(cfg.retouch_models.len(), 41);
+        assert_eq!(cfg.retouch_models.len(), 58);
         for key in [
             "blemish",
+            "blemish_multihead",
             "textured",
             "neutral_gray",
             "flw",
             "face_skin_unify",
             "body_hlsmooth",
             "body_neutral_gray",
+            "body_skin_unify",
+            "foot_veins",
+            "stretch_marks",
+            "tooth_repair",
+            "eyelid_gen",
+            "makeup_removal",
+            "clavicle_enhance",
+            "plump",
+            "jawline_enhance",
+            "tattoo_remove",
             "eye_hxs",
+            "eye_whiten",
             "qyg",
             "hand_veins",
             "hand_neutral",
+            "bbw",
+            "ljw",
+            "zzw",
+            "yjfg",
+            "sypt",
         ] {
             assert!(
                 cfg.retouch_models.contains_key(key),

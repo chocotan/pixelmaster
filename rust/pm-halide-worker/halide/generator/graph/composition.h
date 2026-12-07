@@ -381,7 +381,7 @@ inline Halide::Expr lightcraft_vignette(Halide::Expr r,Halide::Expr g,Halide::Ex
                     t<=0.0f,pow(max(1.0f+t,1e-9f),v14)*0.5f,
                     t<1.0f,1.0f-pow(max(1.0f-t,1e-9f),v14)*0.5f,
                     1.0f);
-    Expr lut_pos=1.0f-srgb_to_linear(max(amount,0.0f))*srgb_to_linear(raw);
+    Expr lut_pos=1.0f-0.62f*srgb_to_linear(max(amount,0.0f))*srgb_to_linear(raw);
     Expr lut_neg=1.0f-(1.0f-srgb_to_linear(max(1.0f-raw,0.0f)))*(1.0f-srgb_to_linear(max(amount+1.0f,0.0f)));
     Expr lut=select(amount>=0.0f,lut_pos,lut_neg);
 

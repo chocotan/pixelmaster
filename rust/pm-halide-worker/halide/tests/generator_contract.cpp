@@ -59,7 +59,7 @@ int main() {
   Buffer<float> local_hsl(110 * 24);
   Buffer<float> curves(8);
   Buffer<float> color_editor(48);
-  Buffer<float> params(1792);
+  Buffer<float> params(1920);
   params.fill(0);
   params(154) = 100.0f;
   params(1742) = 80.0f;
@@ -741,7 +741,7 @@ int main() {
   }
   Buffer<float> no_editor(48);
   no_editor.fill(0.0f);
-  Buffer<float> render_params(1792);
+  Buffer<float> render_params(1920);
   auto neutral_params = [&]() {
     render_params.fill(0.0f);
     render_params(10) = 1.0f;

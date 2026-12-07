@@ -104,7 +104,7 @@ interface AdjustTabProps {
   { id: 8, label: '黑色', hex: '#141416' },
 ]; */
 
-export const AdjustTab: React.FC<AdjustTabProps> = ({
+export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
   params,
   activeMeta,
   aiSummary,
@@ -751,4 +751,4 @@ export const AdjustTab: React.FC<AdjustTabProps> = ({
       )}
     </div>
   );
-};
+});

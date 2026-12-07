@@ -17,6 +17,7 @@ import type {
   WorkspaceMode,
 } from './types/editor';
 import { pathBasename } from './utils/platform';
+import { editorEventBus } from './state/eventBus';
 import { defaultCurves } from './schema/controls';
 import {
   createDefaultCustomMaskUiState,
@@ -170,20 +171,30 @@ export const App: React.FC = () => {
   const activePhoto = photos[activeIndex] ?? null;
   const activeHistory = activePhoto ? historyByPhoto[activePhoto.path] : undefined;
 
-  const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setToastMsg(null);
-      toastTimerRef.current = null;
-    }, 2800);
-  }, [setToastMsg]);
+  const [toastAction, setToastAction] = useState<{ label: string; onClick: () => void } | null>(null);
+  const showToast = useCallback(
+    (msg: string, action: { label: string; onClick: () => void } | null = null) => {
+      setToastMsg(msg);
+      setToastAction(action);
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(
+        () => {
+          setToastMsg(null);
+          setToastAction(null);
+          toastTimerRef.current = null;
+        },
+        action ? 5200 : 2800,
+      );
+    },
+    [setToastMsg],
+  );
 
   // 1. Core Render Pipeline (WebGL2 live GPU preview + Halide preview + 100% tile pump)
   const {
     afterFrame,
+    afterFrameCrop,
     setAfterFrame,
     beforeFrame,
     setBeforeFrame,
@@ -194,6 +205,7 @@ export const App: React.FC = () => {
     setRegionLoading,
     liveGpuPreview,
     setLiveGpuPreview,
+    invalidateRetouchBlendCache,
     originalHist,
     setOriginalHist,
     rendering,
@@ -263,6 +275,7 @@ export const App: React.FC = () => {
     compareModeRef,
     setAfterFrame,
     setLiveGpuPreview,
+    invalidateRetouchBlendCache,
     clearRegionTiles,
     getDraftMaxEdge,
     scheduleRender,
@@ -277,9 +290,14 @@ export const App: React.FC = () => {
     addObjectPoint: handleAiObjectPoint,
     selectObjectBox: handleAiObjectBox,
     eraseObject: handleAiEraseObject,
+    brushMaskStroke: handleAiBrushStroke,
+    invertMask: handleAiInvertMask,
+    clearTargetMask: handleAiClearTargetMask,
     togglePasserby: handleAiTogglePasserby,
     selectAllPassersby: handleAiSelectAllPassersby,
     erasePassersby: handleAiErasePassersby,
+    eraseBackStroke: handleAiEraseBackStroke,
+    commitSession: handleAiCommitSession,
   } = useAiCreative({
     activePhotoPath: activePhoto?.path ?? null,
     turingUi,
@@ -340,6 +358,15 @@ export const App: React.FC = () => {
       setCurves(nextCurves);
       if (activePhoto) {
         if (commit) {
+          const val = field ? (nextParams as unknown as Record<string, unknown>)[field] : undefined;
+          editorEventBus.emit({
+            type: 'param:committed',
+            tab: s.tab,
+            field: field ?? 'adjust',
+            ...(typeof val === 'number' || typeof val === 'boolean' || typeof val === 'string'
+              ? { value: val }
+              : {}),
+          });
           setPhotos((prev) =>
             updateActivePhotoWithSync(
               prev,
@@ -435,6 +462,9 @@ export const App: React.FC = () => {
     handleAddDcpDir,
     handleRemoveDcpDir,
     handleExport,
+    handleCancelExportTask,
+    handleCancelAllExports,
+    handleClearFinishedExports,
   } = useCameraProfilesAndExport({
     afterFrame,
     compareMode,
@@ -454,6 +484,7 @@ export const App: React.FC = () => {
     refreshDcpProfiles,
     commitState,
     scheduleRender,
+    showToast,
   });
 
   // 6. Projects & Presets Management
@@ -569,9 +600,11 @@ export const App: React.FC = () => {
         onOpenSync={handleSyncSelected}
         onResetAll={handleResetAll}
         onOpenExport={() => {
-          setExportProgress('');
           setExportOpen(true);
         }}
+        onCancelExportTask={handleCancelExportTask}
+        onCancelAllExports={handleCancelAllExports}
+        onClearFinishedExports={handleClearFinishedExports}
       />
 
       {errorMsg && (
@@ -605,6 +638,7 @@ export const App: React.FC = () => {
         <div className="flex-1 flex min-h-0">
           <CanvasViewport
             afterFrame={afterFrame}
+            afterFrameCrop={afterFrameCrop}
             beforeFrame={beforeFrame}
             regionTiles={regionViewportInfo ? regionTiles : []}
             beforeRegionFrame={regionViewportInfo ? beforeRegionFrame : null}
@@ -631,6 +665,10 @@ export const App: React.FC = () => {
             aiCreativeState={aiCreativeState}
             onAiObjectPoint={(nx, ny, pos) => void handleAiObjectPoint(nx, ny, pos)}
             onAiObjectBox={(box) => void handleAiObjectBox(box)}
+            onAiBrushStroke={(pts, add) => void handleAiBrushStroke(pts, add)}
+            onAiEraseBackStroke={(pts, restore) => void handleAiEraseBackStroke(pts, restore)}
+            onAiInvertMask={() => void handleAiInvertMask()}
+            onAiClearTargetMask={() => void handleAiClearTargetMask()}
             onAiPasserbyToggle={(id) => void handleAiTogglePasserby(id)}
             onCycleCompare={switchCompare}
             onZoomFit={() => {
@@ -654,6 +692,7 @@ export const App: React.FC = () => {
             onDeletePreset={(presetPath) => void handleDeletePreset(presetPath)}
             onAddPhotos={() => void handleOpenPhotos(true)}
             onAddFolder={() => void handleOpenFolder(true)}
+            onConfirmComposition={handleConfirmComposition}
           />
 
           {params && (
@@ -697,10 +736,21 @@ export const App: React.FC = () => {
               onAiCreativeSelectMode={handleAiCreativeSelectMode}
               onAiCreativeEraseObject={() => void handleAiEraseObject()}
               onAiCreativeClearSelection={handleAiCreativeClearSelection}
+              onAiCreativeInvertMask={() => void handleAiInvertMask()}
+              onAiCreativeClearTargetMask={() => void handleAiClearTargetMask()}
               onAiCreativeDetectPassersby={() => void handleAiDetectPassersby()}
               onAiCreativeTogglePasserby={(id) => void handleAiTogglePasserby(id)}
               onAiCreativeSelectAllPassersby={(sel) => void handleAiSelectAllPassersby(sel)}
               onAiCreativeErasePassersby={() => void handleAiErasePassersby()}
+              onAiCreativeCommitSession={() => {
+                void handleAiCommitSession();
+                handleTabChange('adjust');
+                showToast('已应用智能消除');
+              }}
+              onAiCreativeCancelSession={() => {
+                handleAiCreativeClearSelection();
+                handleTabChange('adjust');
+              }}
               onRepairAction={handleRepairAction}
               onJumpHistory={handleJumpHistory}
               onSavePreset={(name) => void handleSavePreset(name)}
@@ -760,9 +810,12 @@ export const App: React.FC = () => {
         <Suspense fallback={null}>
           <BatchExportModal
             open={exportOpen}
+            activePhotoPath={activePhoto?.path ?? null}
             photoCount={photos.length}
+            selectedCount={selectedPhotoIndices.size}
             exporting={exporting}
             progressText={exportProgress}
+            tasks={tasks}
             onClose={() => setExportOpen(false)}
             onExport={(opts) => void handleExport(opts)}
           />
@@ -770,8 +823,25 @@ export const App: React.FC = () => {
       )}
 
       {toastMsg && (
-        <div className="pointer-events-none fixed bottom-28 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-pm-surface-3/95 border border-pm-border-strong shadow-2xl text-xs text-pm-text-1">
-          {toastMsg}
+        <div
+          className={`${
+            toastAction ? 'pointer-events-auto' : 'pointer-events-none'
+          } fixed bottom-28 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-lg bg-pm-surface-3/95 border border-pm-border-strong shadow-2xl text-xs text-pm-text-1 flex items-center gap-3`}
+        >
+          <span>{toastMsg}</span>
+          {toastAction && (
+            <button
+              type="button"
+              onClick={() => {
+                toastAction.onClick();
+                setToastMsg(null);
+                setToastAction(null);
+              }}
+              className="px-2 py-0.5 rounded bg-pm-accent hover:bg-pm-accent-hover text-white font-medium text-[11px]"
+            >
+              {toastAction.label}
+            </button>
+          )}
         </div>
       )}
     </div>

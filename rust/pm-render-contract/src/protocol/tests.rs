@@ -183,3 +183,41 @@ use super::socket::*;
         assert_eq!(next.request_id, 2);
         assert_eq!(next.message, Message::HealthCheck);
     }
+
+    #[test]
+    fn binary_render_adjusted_round_trips_bitwise_exact() {
+        let mut params = RenderParameterBlock::default();
+        params.set(render_parameter_index::EXPOSURE, 1.375);
+        params.set(render_parameter_index::CONTRAST, -24.5);
+        params.set(render_parameter_index::SKIN_SMOOTH, 65.0);
+        let msg = Message::RenderAdjusted {
+            snapshot: RevisionSnapshot {
+                source_id: 7,
+                source_revision: 3,
+                source_analysis_revision: 2,
+                ai_revision: 4,
+                geometry_revision: 5,
+                curve_revision: 6,
+                sidecars: SidecarRevisions {
+                    geometry: 5,
+                    curve: 6,
+                    face_mask: 9,
+                    ..SidecarRevisions::default()
+                },
+                schema_revision: RENDER_SCHEMA_REVISION,
+                aot_revision: AOT_PIPELINE_REVISION,
+                params_revision: 11,
+                generation: 12,
+            },
+            region: RenderRegion::preview(crate::RenderExtent::preview(1024, 682).unwrap()),
+            purpose: RenderPurpose::Preview,
+            parameters: Box::new(params),
+        };
+        let (flags, payload) = encode_wire_payload(&msg).unwrap();
+        assert_eq!(flags, 1);
+        assert_eq!(payload.len(), 7_885);
+        let decoded = decode_wire_payload(flags, &payload).unwrap();
+        assert_eq!(decoded, msg);
+        assert!(decode_wire_payload(2, &payload).is_err());
+        assert!(decode_wire_payload(flags, &payload[..100]).is_err());
+    }

@@ -21,6 +21,7 @@ import {
   selectActivePhoto,
   useEditorStore,
 } from '../store/editorStore';
+import { LocalLiquifyEngine } from '../components/canvas/localLiquifyEngine';
 
 export type LiquifyAction =
   | 'undo'
@@ -28,8 +29,15 @@ export type LiquifyAction =
   | 'reset'
   | 'clearFreeze'
   | 'freezeFace'
+  | 'freezeOrgans'
   | 'freezeBackground'
+  | 'freezePerson'
+  | 'invertFreeze'
   | 'pinEdges'
+  | 'scaleWarp'
+  | 'showMask'
+  | 'compareStart'
+  | 'compareEnd'
   | 'cancel'
   | 'commit';
 
@@ -52,6 +60,7 @@ export interface UseManualToolsOptions {
   compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
   setAfterFrame: React.Dispatch<React.SetStateAction<RenderFrame | null>>;
   setLiveGpuPreview: React.Dispatch<React.SetStateAction<LiveGpuPreview | null>>;
+  invalidateRetouchBlendCache: () => void;
   clearRegionTiles: () => void;
   getDraftMaxEdge: (nextParams?: AdjustParams | null) => number;
   scheduleRender: (
@@ -68,6 +77,7 @@ export function useManualTools({
   compareModeRef,
   setAfterFrame,
   setLiveGpuPreview,
+  invalidateRetouchBlendCache,
   clearRegionTiles,
   getDraftMaxEdge,
   scheduleRender,
@@ -76,18 +86,64 @@ export function useManualTools({
   const liquifyMeshGrid = useEditorStore((s) => s.liquifyMeshGrid);
   const repairStatus = useEditorStore((s) => s.repairStatus);
 
-  const liquifyDabQueueRef = useRef<LiquifyDabPayload[]>([]);
-  const liquifyFlushBusyRef = useRef(false);
-  const liquifySettledWantedRef = useRef(false);
+  const localLiquifyRef = useRef<LocalLiquifyEngine>(new LocalLiquifyEngine());
+  const pendingStrokeDabsRef = useRef<LiquifyDabPayload[]>([]);
+  const liquifyRafRef = useRef<number | null>(null);
+  const liquifySyncChainRef = useRef<Promise<void>>(Promise.resolve());
+  const liquifySessionSeqRef = useRef(0);
+  const liquifyCompareHeldRef = useRef(false);
+  const liquifyClosingByActionRef = useRef(false);
   const liquifyBaseFrameRef = useRef<{ width: number; height: number; rgba: Uint8Array } | null>(
     null,
   );
 
+  const pushLocalLiquifyGpuFrame = useCallback(
+    (pushOverlay: boolean) => {
+      const eng = localLiquifyRef.current;
+      const base = liquifyBaseFrameRef.current;
+      const ui = editorStore.getState().turingUi;
+      if (base && eng.width > 0 && eng.height > 0) {
+        if (liquifyCompareHeldRef.current) {
+          setLiveGpuPreview({ warpGrid: null, warpBase: base });
+        } else {
+          const grid: LiveGpuWarpGrid = {
+            width: eng.width,
+            height: eng.height,
+            data: eng.grid,
+            version: eng.warpVersion,
+          };
+          setLiveGpuPreview({ warpGrid: grid, warpBase: base });
+          if (ui.liquifyShowMesh) {
+            editorActions.setLiquifyMeshGrid(grid);
+          }
+        }
+      }
+      if (pushOverlay) {
+        if (ui.liquifyShowMask && eng.hasFreeze && eng.width > 0 && eng.height > 0) {
+          editorActions.setOverlayFrame({
+            width: eng.width,
+            height: eng.height,
+            rgba: eng.overlayRgba,
+            version: eng.overlayVersion,
+          });
+        } else {
+          editorActions.setOverlayFrame(null);
+        }
+      }
+    },
+    [setLiveGpuPreview],
+  );
+
   const resetManualToolsState = useCallback(() => {
-    liquifyDabQueueRef.current = [];
-    liquifyFlushBusyRef.current = false;
-    liquifySettledWantedRef.current = false;
+    liquifySessionSeqRef.current += 1;
+    pendingStrokeDabsRef.current = [];
+    liquifyCompareHeldRef.current = false;
+    if (liquifyRafRef.current !== null) {
+      window.cancelAnimationFrame(liquifyRafRef.current);
+      liquifyRafRef.current = null;
+    }
     liquifyBaseFrameRef.current = null;
+    invalidateRetouchBlendCache();
     editorActions.setLiquifyMeshGrid(null);
     setLiveGpuPreview(null);
     editorActions.setLiquifyStatus({
@@ -97,21 +153,7 @@ export function useManualTools({
       canRedo: false,
     });
     editorActions.setRepairStatus({ active: false, count: 0, canUndo: false, canRedo: false });
-  }, [setLiveGpuPreview]);
-
-  const fetchLiquifyWarpGrid = useCallback(
-    async (epoch: number, maxEdge = 128): Promise<LiveGpuWarpGrid | null> => {
-      try {
-        const grid = await nativeClient.liquifyWarpGrid(maxEdge);
-        if (epoch !== photoEpoch.current || !grid) return null;
-        editorActions.setLiquifyMeshGrid(grid);
-        return grid;
-      } catch {
-        return null;
-      }
-    },
-    [photoEpoch],
-  );
+  }, [setLiveGpuPreview, invalidateRetouchBlendCache]);
 
   const persistManualToolState = useCallback(
     async (epoch: number, kind: 'liquify' | 'repair') => {
@@ -160,7 +202,11 @@ export function useManualTools({
       try {
         const parsed = await nativeClient.aiRemove(cmd);
         if (epoch !== photoEpoch.current) return null;
-        if (cmd.action === 'eraseObject' || cmd.action === 'erasePassersby') {
+        if (
+          cmd.action === 'eraseObject' ||
+          cmd.action === 'erasePassersby' ||
+          (cmd.action === 'eraseBackStroke' && parsed.modified)
+        ) {
           editorActions.setRepairStatus({
             active: Boolean(parsed.active),
             count: Number(parsed.count ?? 0),
@@ -168,7 +214,7 @@ export function useManualTools({
             canRedo: Boolean(parsed.canRedo),
           });
           const latest = editorStore.getState();
-          if (activePhoto) {
+          if (activePhoto && cmd.action !== 'eraseBackStroke') {
             const label = cmd.action === 'erasePassersby' ? 'AI 去路人' : 'AI 去杂物';
             editorActions.setHistoryByPhoto((prev) => {
               const cur = prev[activePhoto.path] ?? createInitialHistory(curParams, latest.curves);
@@ -207,30 +253,85 @@ export function useManualTools({
       editorActions.setCanvasTool(nextTool);
       const epoch = photoEpoch.current;
       if (nextTool === 'liquify' && prevTool !== 'liquify') {
+        const sessionSeq = ++liquifySessionSeqRef.current;
+        liquifyCompareHeldRef.current = false;
+        pendingStrokeDabsRef.current = [];
         void (async () => {
           try {
             const st = await nativeClient.liquify({ action: 'beginSession' });
-            if (epoch !== photoEpoch.current) return;
+            if (epoch !== photoEpoch.current || sessionSeq !== liquifySessionSeqRef.current) return;
             editorActions.setLiquifyStatus({
               active: st.active,
               hasFreeze: st.hasFreeze,
               canUndo: st.canUndo,
               canRedo: st.canRedo,
             });
-            const ov = await nativeClient.liquifyFreezeOverlay();
-            if (epoch === photoEpoch.current) editorActions.setOverlayFrame(ov);
-            const base = await nativeClient.liquifyBaseFrame();
-            if (epoch === photoEpoch.current) liquifyBaseFrameRef.current = base;
-            await fetchLiquifyWarpGrid(epoch, 128);
+            const [ov, base, grid] = await Promise.all([
+              nativeClient.liquifyFreezeOverlay(),
+              nativeClient.liquifyBaseFrame(),
+              nativeClient.liquifyWarpGrid(384),
+            ]);
+            if (epoch !== photoEpoch.current || sessionSeq !== liquifySessionSeqRef.current) return;
+            liquifyBaseFrameRef.current = base;
+            localLiquifyRef.current.syncFromBackend(
+              grid,
+              ov,
+              st.pinEdges ?? editorStore.getState().turingUi.liquifyPinEdges,
+              { width: st.width, height: st.height },
+            );
+            clearRegionTiles();
+            pushLocalLiquifyGpuFrame(true);
           } catch (err) {
             if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
           }
         })();
       } else if (prevTool === 'liquify' && nextTool !== 'liquify') {
+        const closedByExplicitAction = liquifyClosingByActionRef.current;
+        liquifyClosingByActionRef.current = false;
+        liquifySessionSeqRef.current += 1;
+        pendingStrokeDabsRef.current = [];
+        liquifyCompareHeldRef.current = false;
+        if (liquifyRafRef.current !== null) {
+          window.cancelAnimationFrame(liquifyRafRef.current);
+          liquifyRafRef.current = null;
+        }
         liquifyBaseFrameRef.current = null;
         editorActions.setLiquifyMeshGrid(null);
         setLiveGpuPreview(null);
         editorActions.setOverlayFrame(null);
+        invalidateRetouchBlendCache();
+        if (!closedByExplicitAction) {
+          // User closed the Liquify panel via the toolbar toggle / X button: commit smoothly and render.
+          const s = editorStore.getState();
+          if (s.params) {
+            const curParams = s.params;
+            liquifySyncChainRef.current = liquifySyncChainRef.current
+              .then(async () => {
+                if (epoch !== photoEpoch.current) return;
+                const st = await nativeClient.liquify({ action: 'commitSession' });
+                if (epoch !== photoEpoch.current) return;
+                editorActions.setLiquifyStatus({
+                  active: st.active,
+                  hasFreeze: st.hasFreeze,
+                  canUndo: st.canUndo,
+                  canRedo: st.canRedo,
+                });
+                clearRegionTiles();
+                void persistManualToolState(epoch, 'liquify');
+                const latest = editorStore.getState();
+                void scheduleRender(
+                  latest.params ?? curParams,
+                  latest.curves,
+                  compareModeRef.current,
+                  latest.localCurves,
+                  true,
+                );
+              })
+              .catch((err) => {
+                if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
+              });
+          }
+        }
       }
       if (nextTool === 'remove' && prevTool !== 'remove') {
         void nativeClient
@@ -247,185 +348,220 @@ export function useManualTools({
           .catch(() => {});
       }
     },
-    [photoEpoch, setLiveGpuPreview, fetchLiquifyWarpGrid],
+    [
+      photoEpoch,
+      compareModeRef,
+      setLiveGpuPreview,
+      clearRegionTiles,
+      invalidateRetouchBlendCache,
+      pushLocalLiquifyGpuFrame,
+      persistManualToolState,
+      scheduleRender,
+    ],
   );
+
+  const enqueueLiquifySync = useCallback((fn: () => Promise<void>) => {
+    liquifySyncChainRef.current = liquifySyncChainRef.current
+      .then(fn)
+      .catch((err) => {
+        editorActions.setErrorMsg(String(err));
+      });
+  }, []);
 
   const handleLiquifyStrokeBegin = useCallback(() => {
     const epoch = photoEpoch.current;
-    void nativeClient
-      .liquify({ action: 'beginStroke' })
-      .then((st) => {
-        if (epoch !== photoEpoch.current) return;
-        editorActions.setLiquifyStatus({
-          active: st.active,
-          hasFreeze: st.hasFreeze,
-          canUndo: st.canUndo,
-          canRedo: st.canRedo,
-        });
-      })
-      .catch((err) => {
-        if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
+    const sessionSeq = liquifySessionSeqRef.current;
+    pendingStrokeDabsRef.current = [];
+    enqueueLiquifySync(async () => {
+      if (epoch !== photoEpoch.current || sessionSeq !== liquifySessionSeqRef.current) return;
+      const st = await nativeClient.liquify({ action: 'beginStroke' });
+      if (epoch !== photoEpoch.current) return;
+      editorActions.setLiquifyStatus({
+        active: st.active,
+        hasFreeze: st.hasFreeze,
+        canUndo: st.canUndo,
+        canRedo: st.canRedo,
       });
-  }, [photoEpoch]);
+    });
+  }, [photoEpoch, enqueueLiquifySync]);
 
   const handleLiquifyDabs = useCallback(
     (dabs: LiquifyDabPayload[], interactive: boolean) => {
       const curParams = editorStore.getState().params;
       if (!curParams) return;
-      if (dabs.length > 0) liquifyDabQueueRef.current.push(...dabs);
-      if (!interactive) liquifySettledWantedRef.current = true;
-      if (liquifyFlushBusyRef.current) return;
-      liquifyFlushBusyRef.current = true;
       const epoch = photoEpoch.current;
-      void (async () => {
-        try {
-          while (liquifyDabQueueRef.current.length > 0 || liquifySettledWantedRef.current) {
-            const batch = liquifyDabQueueRef.current.splice(0, 64);
-            const settle =
-              liquifyDabQueueRef.current.length === 0 && liquifySettledWantedRef.current;
-            if (settle) liquifySettledWantedRef.current = false;
-            if (batch.length > 0) {
-              const st = await nativeClient.liquify({ action: 'dabs', dabs: batch });
-              if (epoch !== photoEpoch.current) return;
-              editorActions.setLiquifyStatus({
-                active: st.active,
-                hasFreeze: st.hasFreeze,
-                canUndo: st.canUndo,
-                canRedo: st.canRedo,
-              });
-            }
-            if (batch.some((d) => d.mode === 'freeze' || d.mode === 'thaw') || settle) {
-              const ov = await nativeClient.liquifyFreezeOverlay();
-              if (epoch === photoEpoch.current) editorActions.setOverlayFrame(ov);
-            }
-            clearRegionTiles();
-            const s = editorStore.getState();
-            const pNow = s.params ?? curParams;
-            const cNow = s.curves;
-            const localCurvesArg =
-              Object.keys(s.localCurves).length > 0 ? JSON.stringify(s.localCurves) : null;
-            if (settle) {
-              await fetchLiquifyWarpGrid(epoch, 128);
-              if (epoch !== photoEpoch.current) return;
-              const activePhoto = selectActivePhoto(editorStore.getState());
-              if (activePhoto) {
-                editorActions.setHistoryByPhoto((prev) => {
-                  const cur = prev[activePhoto.path] ?? createInitialHistory(pNow, cNow);
-                  return {
-                    ...prev,
-                    [activePhoto.path]: pushHistoryStep(
-                      cur,
-                      { label: '手动液化', kind: 'liquify', params: pNow, curves: cNow },
-                      false,
-                    ),
-                  };
-                });
-              }
-              void persistManualToolState(epoch, 'liquify');
-              setLiveGpuPreview(null);
-              void scheduleRender(pNow, cNow, compareModeRef.current, s.localCurves, true);
-            } else {
-              if (!liquifyBaseFrameRef.current) {
-                const base = await nativeClient.liquifyBaseFrame();
-                if (epoch !== photoEpoch.current) return;
-                liquifyBaseFrameRef.current = base;
-              }
-              const grid = await fetchLiquifyWarpGrid(epoch, 128);
-              if (epoch !== photoEpoch.current) return;
-              if (grid && liquifyBaseFrameRef.current) {
-                setLiveGpuPreview({ warpGrid: grid, warpBase: liquifyBaseFrameRef.current });
-              } else {
-                const edge = getDraftMaxEdge(pNow);
-                const draft = await window.pixelmaster.renderPreview({
-                  paramsJson: JSON.stringify(pNow),
-                  curvesJson: JSON.stringify(cNow),
-                  localCurvesJson: localCurvesArg,
-                  maxWidth: edge,
-                  maxHeight: edge,
-                  neutralCompare: false,
-                  interactive: true,
-                });
-                if (epoch !== photoEpoch.current) return;
-                setAfterFrame(draft);
-              }
-            }
-          }
-        } catch (err) {
-          if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
-        } finally {
-          liquifyFlushBusyRef.current = false;
-        }
-      })();
-    },
-    [
-      photoEpoch,
-      compareModeRef,
-      setLiveGpuPreview,
-      fetchLiquifyWarpGrid,
-      clearRegionTiles,
-      persistManualToolState,
-      scheduleRender,
-      getDraftMaxEdge,
-      setAfterFrame,
-    ],
-  );
+      const sessionSeq = liquifySessionSeqRef.current;
 
-  const handleLiquifyAction = useCallback(
-    (action: LiquifyAction, pinEdges?: boolean) => {
-      const s = editorStore.getState();
-      if (!s.params) return;
-      const curParams = s.params;
-      const epoch = photoEpoch.current;
-      const cmd: LiquifyCommand =
-        action === 'cancel'
-          ? { action: 'cancelSession' }
-          : action === 'commit'
-            ? { action: 'commitSession' }
-            : action === 'pinEdges'
-              ? { action: 'setPinEdges', pinEdges: Boolean(pinEdges) }
-              : { action };
-      void (async () => {
-        try {
-          const st = await nativeClient.liquify(cmd);
+      if (dabs.length > 0) {
+        // 120 FPS zero-IPC local brush evaluation (~0.15 ms)
+        const res = localLiquifyRef.current.applyDabs(dabs);
+        pendingStrokeDabsRef.current.push(...dabs);
+        if (res.warpDirty || res.freezeDirty) {
+          const needOverlay = res.freezeDirty;
+          if (liquifyRafRef.current === null) {
+            liquifyRafRef.current = window.requestAnimationFrame(() => {
+              liquifyRafRef.current = null;
+              if (sessionSeq !== liquifySessionSeqRef.current || epoch !== photoEpoch.current) return;
+              pushLocalLiquifyGpuFrame(needOverlay);
+            });
+          } else if (needOverlay) {
+            pushLocalLiquifyGpuFrame(true);
+          }
+        }
+      }
+
+      // On mouseUp: keep the smooth GPU-warped preview alive (ZERO flash / ZERO Halide stall!)
+      // and asynchronously commit the stroke's dabs to Rust in one single IPC call.
+      if (!interactive) {
+        const strokeDabs = pendingStrokeDabsRef.current.splice(0);
+        if (strokeDabs.length === 0) return;
+        enqueueLiquifySync(async () => {
+          if (epoch !== photoEpoch.current || sessionSeq !== liquifySessionSeqRef.current) return;
+          const st = await nativeClient.liquify({ action: 'dabs', dabs: strokeDabs });
           if (epoch !== photoEpoch.current) return;
-          if (st.warning) editorActions.setErrorMsg(st.warning);
           editorActions.setLiquifyStatus({
             active: st.active,
             hasFreeze: st.hasFreeze,
             canUndo: st.canUndo,
             canRedo: st.canRedo,
           });
-          setLiveGpuPreview(null);
-          if (action === 'cancel' || action === 'commit') {
-            liquifyBaseFrameRef.current = null;
-            editorActions.setLiquifyMeshGrid(null);
-            editorActions.setOverlayFrame(null);
-          } else {
-            const ov = await nativeClient.liquifyFreezeOverlay();
-            if (epoch === photoEpoch.current) editorActions.setOverlayFrame(ov);
-            await fetchLiquifyWarpGrid(epoch, 128);
+          const s = editorStore.getState();
+          const pNow = s.params ?? curParams;
+          const cNow = s.curves;
+          const activePhoto = selectActivePhoto(s);
+          if (activePhoto) {
+            editorActions.setHistoryByPhoto((prev) => {
+              const cur = prev[activePhoto.path] ?? createInitialHistory(pNow, cNow);
+              return {
+                ...prev,
+                [activePhoto.path]: pushHistoryStep(
+                  cur,
+                  { label: '手动液化', kind: 'liquify', params: pNow, curves: cNow },
+                  false,
+                ),
+              };
+            });
           }
           clearRegionTiles();
+          invalidateRetouchBlendCache();
+          void persistManualToolState(epoch, 'liquify');
+        });
+      }
+    },
+    [
+      photoEpoch,
+      enqueueLiquifySync,
+      pushLocalLiquifyGpuFrame,
+      clearRegionTiles,
+      invalidateRetouchBlendCache,
+      persistManualToolState,
+    ],
+  );
+
+  const handleLiquifyAction = useCallback(
+    (action: LiquifyAction, arg?: boolean | number) => {
+      const s = editorStore.getState();
+      if (!s.params) return;
+      const curParams = s.params;
+      const epoch = photoEpoch.current;
+      const sessionSeq = liquifySessionSeqRef.current;
+
+      // Instant zero-IPC UI actions (compare hold, freeze mask visibility toggle)
+      if (action === 'compareStart') {
+        liquifyCompareHeldRef.current = true;
+        pushLocalLiquifyGpuFrame(false);
+        return;
+      }
+      if (action === 'compareEnd') {
+        liquifyCompareHeldRef.current = false;
+        pushLocalLiquifyGpuFrame(false);
+        return;
+      }
+      if (action === 'showMask') {
+        pushLocalLiquifyGpuFrame(true);
+        return;
+      }
+
+      const cmd: LiquifyCommand =
+        action === 'cancel'
+          ? { action: 'cancelSession' }
+          : action === 'commit'
+            ? { action: 'commitSession' }
+            : action === 'pinEdges'
+              ? { action: 'setPinEdges', pinEdges: Boolean(arg) }
+              : action === 'scaleWarp'
+                ? { action: 'scaleWarp', factor: typeof arg === 'number' ? arg : 0.5 }
+                : { action };
+
+      if (action === 'pinEdges') {
+        localLiquifyRef.current.setPinEdges(Boolean(arg));
+      }
+      if (action === 'cancel' || action === 'commit') {
+        liquifyClosingByActionRef.current = true;
+      }
+
+      enqueueLiquifySync(async () => {
+        const st = await nativeClient.liquify(cmd);
+        if (epoch !== photoEpoch.current) return;
+        if (st.warning) editorActions.setErrorMsg(st.warning);
+        editorActions.setLiquifyStatus({
+          active: st.active,
+          hasFreeze: st.hasFreeze,
+          canUndo: st.canUndo,
+          canRedo: st.canRedo,
+        });
+        if (action === 'cancel' || action === 'commit') {
+          liquifySessionSeqRef.current += 1;
+          pendingStrokeDabsRef.current = [];
+          liquifyCompareHeldRef.current = false;
+          if (liquifyRafRef.current !== null) {
+            window.cancelAnimationFrame(liquifyRafRef.current);
+            liquifyRafRef.current = null;
+          }
+          liquifyBaseFrameRef.current = null;
+          editorActions.setLiquifyMeshGrid(null);
+          setLiveGpuPreview(null);
+          editorActions.setOverlayFrame(null);
+          clearRegionTiles();
+          invalidateRetouchBlendCache();
           void persistManualToolState(epoch, 'liquify');
           const latest = editorStore.getState();
           void scheduleRender(
-            curParams,
+            latest.params ?? curParams,
             latest.curves,
             compareModeRef.current,
             latest.localCurves,
             true,
           );
-        } catch (err) {
-          if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
+        } else {
+          // Stay smoothly in 120 FPS WebGL2 preview without re-running Halide!
+          if (sessionSeq !== liquifySessionSeqRef.current) return;
+          const [ov, grid] = await Promise.all([
+            nativeClient.liquifyFreezeOverlay(),
+            nativeClient.liquifyWarpGrid(384),
+          ]);
+          if (epoch !== photoEpoch.current || sessionSeq !== liquifySessionSeqRef.current) return;
+          localLiquifyRef.current.syncFromBackend(
+            grid,
+            ov,
+            st.pinEdges ?? editorStore.getState().turingUi.liquifyPinEdges,
+            { width: st.width, height: st.height },
+          );
+          pushLocalLiquifyGpuFrame(true);
+          clearRegionTiles();
+          invalidateRetouchBlendCache();
+          void persistManualToolState(epoch, 'liquify');
         }
-      })();
+      });
     },
     [
       photoEpoch,
       compareModeRef,
       setLiveGpuPreview,
-      fetchLiquifyWarpGrid,
+      enqueueLiquifySync,
+      pushLocalLiquifyGpuFrame,
       clearRegionTiles,
+      invalidateRetouchBlendCache,
       persistManualToolState,
       scheduleRender,
     ],

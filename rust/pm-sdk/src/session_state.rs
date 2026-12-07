@@ -20,6 +20,119 @@ pub(crate) struct LoadedDocument {
     pub analysis: Option<Arc<PhotoAnalysis>>,
 }
 
+/// Capacity-bounded LRU cache for decoded photos so switching back and forth between
+/// recent photos skips LibRaw demosaic (~1.2s) while bounding resident RAM.
+pub(crate) struct DecodedLruCache {
+    entries: Vec<(
+        PathBuf,
+        (u64, std::time::SystemTime),
+        Arc<pm_engine::DecodedImage>,
+        Option<RawColorMeta>,
+    )>,
+    capacity: usize,
+}
+
+impl Default for DecodedLruCache {
+    fn default() -> Self {
+        Self::with_capacity(4)
+    }
+}
+
+impl DecodedLruCache {
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn get(
+        &mut self,
+        path: &std::path::Path,
+        stamp: (u64, std::time::SystemTime),
+    ) -> Option<(Arc<pm_engine::DecodedImage>, Option<RawColorMeta>)> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(p, s, _, _)| p == path && *s == stamp)?;
+        let item = self.entries.remove(pos);
+        let out = (item.2.clone(), item.3.clone());
+        self.entries.push(item);
+        Some(out)
+    }
+
+    pub fn insert(
+        &mut self,
+        path: PathBuf,
+        stamp: (u64, std::time::SystemTime),
+        decoded: Arc<pm_engine::DecodedImage>,
+        raw_meta: Option<RawColorMeta>,
+    ) {
+        self.entries.retain(|(p, _, _, _)| p != &path);
+        while self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push((path, stamp, decoded, raw_meta));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn fake_decoded(w: u32, h: u32) -> Arc<pm_engine::DecodedImage> {
+        Arc::new(pm_engine::DecodedImage {
+            width: w,
+            height: h,
+            pixels_f16: Vec::new(),
+            encoding: pm_render_contract::SourceEncoding::GammaSrgb,
+            format: "JPEG".into(),
+            exif: pm_engine::decode::ExifInfo::default(),
+            as_shot_wb: None,
+        })
+    }
+
+    #[test]
+    fn decoded_lru_cache_hits_promotes_mru_invalidates_stamp_and_evicts_oldest() {
+        let mut cache = DecodedLruCache::with_capacity(2);
+        let s1 = (100u64, UNIX_EPOCH + Duration::from_secs(1));
+        let s2 = (200u64, UNIX_EPOCH + Duration::from_secs(2));
+        let p1 = PathBuf::from("/tmp/a.arw");
+        let p2 = PathBuf::from("/tmp/b.arw");
+        let p3 = PathBuf::from("/tmp/c.arw");
+
+        cache.insert(p1.clone(), s1, fake_decoded(10, 10), None);
+        cache.insert(p2.clone(), s1, fake_decoded(20, 20), None);
+        assert_eq!(cache.len(), 2);
+
+        // Hit p1 -> promotes p1 to MRU so p2 becomes LRU
+        let (hit, _) = cache.get(&p1, s1).expect("p1 cache hit");
+        assert_eq!(hit.width, 10);
+        // Different stamp must miss
+        assert!(cache.get(&p1, s2).is_none());
+
+        // Inserting p3 evicts p2 (oldest), keeping p1 and p3
+        cache.insert(p3.clone(), s1, fake_decoded(30, 30), None);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&p2, s1).is_none());
+        assert!(cache.get(&p1, s1).is_some());
+        assert!(cache.get(&p3, s1).is_some());
+
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+}
+
 impl LoadedDocument {
     pub fn clear(&mut self) {
         self.path = None;

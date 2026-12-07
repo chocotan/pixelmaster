@@ -1,13 +1,21 @@
 import { useEffect } from 'react';
-import type { AdjustParams, CurveBank, LoadedPhotoInfo, RenderFrame } from '../types/editor';
+import type {
+  AdjustParams,
+  CurveBank,
+  ExportJobInput,
+  ExportQueueSnapshot,
+  LoadedPhotoInfo,
+  RenderFrame,
+} from '../types/editor';
+import type { BatchExportRequest } from '../components/BatchExportModal';
 import {
   createDefaultCustomMaskUiState,
   serializeCustomMaskDocumentForCrop,
   type CustomMaskUiState,
 } from '../state/customMasks';
-import { pathStem } from '../utils/platform';
+import { pathDirname, pathJoin } from '../utils/platform';
 import type { OriginalHist } from './useRenderPipeline';
-import { editorActions, selectActivePhoto, useEditorStore } from '../store/editorStore';
+import { editorActions, editorStore, selectActivePhoto, useEditorStore } from '../store/editorStore';
 
 export interface UseCameraProfilesAndExportOptions {
   afterFrame: RenderFrame | null;
@@ -39,6 +47,7 @@ export interface UseCameraProfilesAndExportOptions {
     nextLocalCurves?: Record<string, CurveBank>,
     settled?: boolean,
   ) => void;
+  showToast?: (msg: string, action?: { label: string; onClick: () => void } | null) => void;
 }
 
 export function useCameraProfilesAndExport({
@@ -60,6 +69,7 @@ export function useCameraProfilesAndExport({
   refreshDcpProfiles,
   commitState,
   scheduleRender,
+  showToast,
 }: UseCameraProfilesAndExportOptions) {
   const activePhoto = useEditorStore(selectActivePhoto);
   const activeIndex = useEditorStore((s) => s.activeIndex);
@@ -309,110 +319,148 @@ export function useCameraProfilesAndExport({
     }
   };
 
-  const handleExport = async (opts: {
-    dir: string;
-    format: 'jpg' | 'png' | 'tiff';
-    quality: number;
-    allPhotos: boolean;
-  }) => {
-    if (!activePhoto || !params) return;
-    const exportEpoch = photoEpoch.current;
-    nativeReadyEpoch.current = -1;
-    renderQueue.clear();
-    comparisonFrames.clear();
-    wantedBeforeKey.current = null;
-    setExporting(true);
-    try {
-      const targets = opts.allPhotos ? photos : [activePhoto];
-      for (let i = 0; i < targets.length; i += 1) {
-        const item = targets[i];
-        const stem = pathStem(item.path, 'photo');
-        const outPath = `${opts.dir.replace(/\/+$/, '')}/${stem}_pm.${opts.format}`;
-        const taskId = `${Date.now()}-${i}`;
-        setTasks((prev) => [
-          {
-            id: taskId,
-            fileName: `${stem}.${opts.format}`,
-            status: 'running',
-            detail: '正在渲染导出...',
-          },
-          ...prev.slice(0, 14),
-        ]);
-        setExportProgress(`正在导出 (${i + 1}/${targets.length}): ${stem}.${opts.format}`);
-        if (item.path !== activePhoto.path) {
-          await window.pixelmaster.loadPhoto(item.path);
-          const itemMaskUi = item.customMasks as CustomMaskUiState | undefined;
-          const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-            itemMaskUi?.document ?? createDefaultCustomMaskUiState().document,
-            item.params.crop,
-          );
-          await window.pixelmaster.applyCustomMasks(docJson, cropJson).catch(() => {});
-          await window.pixelmaster
-            .liquifyCommand(
-              JSON.stringify({ action: 'importState', state: item.manualLiquify ?? null }),
-            )
-            .catch(() => {});
-          await window.pixelmaster
-            .repairCommand(
-              JSON.stringify({ action: 'importState', state: item.manualRepair ?? null }),
-            )
-            .catch(() => {});
-        }
-        const res = await window.pixelmaster.exportPhoto({
-          outPath,
-          paramsJson: JSON.stringify(item.params),
-          curvesJson: JSON.stringify(item.curves),
-          localCurvesJson:
-            item.localCurves && Object.keys(item.localCurves).length > 0
-              ? JSON.stringify(item.localCurves)
+  // Subscribe to Electron Main background export queue events so progress stays live across UI views
+  useEffect(() => {
+    const applySnapshot = (snap: ExportQueueSnapshot) => {
+      setTasks(snap.items);
+      setExporting(snap.activeCount > 0);
+      const running = snap.items.find((t) => t.status === 'running');
+      if (running) {
+        const pct = Math.round((running.progress ?? 0) * 100);
+        setExportProgress(`${running.fileName} · ${running.stage ?? '处理中'} (${pct}%)`);
+      } else if (snap.activeCount === 0 && snap.batchCompleted) {
+        const { succeeded, failed, canceled, lastOutDir } = snap.batchCompleted;
+        const parts: string[] = [];
+        if (succeeded > 0) parts.push(`成功导出 ${succeeded} 张`);
+        if (failed > 0) parts.push(`失败 ${failed} 张`);
+        if (canceled > 0) parts.push(`已取消 ${canceled} 张`);
+        const summary = parts.join('，') || '导出任务已结束';
+        setExportProgress(summary);
+        if (showToast) {
+          showToast(
+            summary,
+            lastOutDir
+              ? {
+                  label: '打开目录',
+                  onClick: () => void window.pixelmaster.openPath(lastOutDir),
+                }
               : null,
-          format: opts.format,
-          quality: opts.quality,
-          dcpProfilePath: item.dcpProfilePath ?? null,
-        });
-        const detail = `${res.width}×${res.height} (${res.ms.toFixed(0)} ms)`;
-        setTasks((prev) =>
-          prev.map((t) => (t.id === taskId ? { ...t, status: 'done', detail } : t)),
-        );
-        setExportProgress(`完成 (${i + 1}/${targets.length}): ${detail}`);
-      }
-    } catch (err) {
-      setExportProgress(`导出失败: ${String(err)}`);
-    } finally {
-      if (exportEpoch === photoEpoch.current) {
-        try {
-          if (opts.allPhotos && photos.length > 1) {
-            await window.pixelmaster.loadPhoto(activePhoto.path);
-            await window.pixelmaster.setDcpProfile(
-              dcpProfilePathRef.current,
-              params.profileAmount ?? 100,
-            );
-            const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-              customMaskUiRef.current.document,
-              params.crop,
-            );
-            await window.pixelmaster.applyCustomMasks(docJson, cropJson).catch(() => {});
-            await window.pixelmaster
-              .liquifyCommand(
-                JSON.stringify({ action: 'importState', state: activePhoto.manualLiquify ?? null }),
-              )
-              .catch(() => {});
-            await window.pixelmaster
-              .repairCommand(
-                JSON.stringify({ action: 'importState', state: activePhoto.manualRepair ?? null }),
-              )
-              .catch(() => {});
-          }
-          if (exportEpoch === photoEpoch.current) {
-            nativeReadyEpoch.current = exportEpoch;
-            scheduleRender(params, curves, compareModeRef.current, localCurvesRef.current);
-          }
-        } catch (err) {
-          setExportProgress(`恢复当前照片失败: ${String(err)}`);
+          );
         }
       }
-      setExporting(false);
+    };
+
+    void window.pixelmaster
+      ?.exportGetState?.()
+      .then((snap) => {
+        if (snap) applySnapshot(snap);
+      })
+      .catch(() => {});
+
+    const unsub = window.pixelmaster?.onExportEvent?.((snap) => {
+      applySnapshot(snap);
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [setTasks, setExporting, setExportProgress, showToast]);
+
+  const handleExport = async (opts: BatchExportRequest) => {
+    if (!activePhoto || !params) return;
+    const state = editorStore.getState();
+
+    // Snapshot latest live manual liquify / repair state of the active photo without blocking editing
+    let activeLiquify = activePhoto.manualLiquify ?? null;
+    let activeRepair = activePhoto.manualRepair ?? null;
+    try {
+      const liqRes = JSON.parse(
+        await window.pixelmaster.liquifyCommand(JSON.stringify({ action: 'exportState' })),
+      ) as { state?: string | null };
+      if (typeof liqRes.state === 'string' || liqRes.state === null) {
+        activeLiquify = liqRes.state ?? null;
+      }
+    } catch {
+      // ignore if session has no liquify state
     }
+    try {
+      const repRes = JSON.parse(
+        await window.pixelmaster.repairCommand(JSON.stringify({ action: 'exportState' })),
+      ) as { state?: string | null };
+      if (typeof repRes.state === 'string' || repRes.state === null) {
+        activeRepair = repRes.state ?? null;
+      }
+    } catch {
+      // ignore if session has no repair state
+    }
+
+    const targets =
+      opts.scope === 'all'
+        ? state.photos
+        : opts.scope === 'selected'
+          ? Array.from(state.selectedPhotoIndices)
+              .sort((a, b) => a - b)
+              .map((idx) => state.photos[idx])
+              .filter((p): p is NonNullable<typeof p> => Boolean(p))
+          : [activePhoto];
+
+    if (targets.length === 0) return;
+
+    const jobs: ExportJobInput[] = targets.map((item) => {
+      const isCurrent = item.path === activePhoto.path;
+      const itemParams = isCurrent ? params : item.params;
+      const itemCurves = isCurrent ? curves : item.curves;
+      const itemLocalCurves = isCurrent ? localCurvesRef.current : (item.localCurves ?? {});
+      const itemDcp = isCurrent ? dcpProfilePathRef.current : (item.dcpProfilePath ?? null);
+      const itemMaskUi = isCurrent
+        ? customMaskUiRef.current
+        : ((item.customMasks as CustomMaskUiState | undefined) ?? createDefaultCustomMaskUiState());
+      const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
+        itemMaskUi.document,
+        itemParams.crop,
+      );
+      const outDir =
+        opts.dirMode === 'custom' && opts.customDir.trim().length > 0
+          ? opts.customDir.trim()
+          : pathJoin(pathDirname(item.path), 'pixelmaster_export');
+
+      return {
+        photoPath: item.path,
+        outDir,
+        format: opts.format,
+        quality: opts.quality,
+        paramsJson: JSON.stringify(itemParams),
+        curvesJson: JSON.stringify(itemCurves),
+        localCurvesJson:
+          Object.keys(itemLocalCurves).length > 0 ? JSON.stringify(itemLocalCurves) : null,
+        dcpProfilePath: itemDcp,
+        customMasksDocJson: docJson,
+        customMasksCropJson: cropJson,
+        manualLiquify: isCurrent ? activeLiquify : (item.manualLiquify ?? null),
+        manualRepair: isCurrent ? activeRepair : (item.manualRepair ?? null),
+      };
+    });
+
+    try {
+      const snap = await window.pixelmaster.exportEnqueue(jobs);
+      setTasks(snap.items);
+      setExporting(snap.activeCount > 0);
+      setExportProgress(`已加入后台导出队列 (${jobs.length} 张)`);
+      showToast?.(`已加入后台导出队列 (${jobs.length} 张)，可继续修图`);
+    } catch (err) {
+      setExportProgress(`提交导出任务失败: ${String(err)}`);
+    }
+  };
+
+  const handleCancelExportTask = (id: string) => {
+    void window.pixelmaster.exportCancel(id).catch(() => {});
+  };
+
+  const handleCancelAllExports = () => {
+    void window.pixelmaster.exportCancelAll().catch(() => {});
+  };
+
+  const handleClearFinishedExports = () => {
+    void window.pixelmaster.exportClearFinished().catch(() => {});
   };
 
   return {
@@ -424,5 +472,8 @@ export function useCameraProfilesAndExport({
     handleAddDcpDir,
     handleRemoveDcpDir,
     handleExport,
+    handleCancelExportTask,
+    handleCancelAllExports,
+    handleClearFinishedExports,
   };
 }

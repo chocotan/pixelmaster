@@ -221,13 +221,31 @@ describe('render scheduler', () => {
     await flush();
   });
 
+  it('does not cancel an in-flight preview on the same photo, only on clear()', async () => {
+    const first = deferred();
+    const cancelSpy = vi.fn();
+    let epoch = 0;
+    const queue = createRenderScheduler(() => epoch, vi.fn(), cancelSpy);
+
+    queue.enqueue({ kind: 'preview', epoch, run: () => first.promise });
+    queue.enqueue({ kind: 'preview', epoch, run: async () => {} });
+    // Same-photo coalescing must NOT cancel in-flight Halide work (avoids 0 FPS starvation)
+    expect(cancelSpy).not.toHaveBeenCalled();
+
+    queue.clear();
+    expect(cancelSpy).toHaveBeenCalledOnce();
+
+    first.resolve();
+    await flush();
+  });
+
   it('adapts interactive draft maxEdge cleanly to end-to-end wall-clock latency', () => {
-    // Fast GPU (< 35ms): full clamped viewport edge up to 1536px (1280px with AI retouch)
-    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 18)).toBe(1536);
-    expect(computeAdaptiveDraftEdge(1200, 800, 2, true, 18)).toBe(1280);
-    // Medium latency (35-75ms): cap to 1024px
-    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 52)).toBe(1024);
-    // Slow / CPU fallback (> 75ms): drop to 768px to cut compute & IPC readback ~4x
-    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 110)).toBe(768);
+    // Fast GPU (<= 28ms): 1024px draft edge for 60fps interactive drag
+    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 18)).toBe(1024);
+    expect(computeAdaptiveDraftEdge(1200, 800, 2, true, 18)).toBe(1024);
+    // Medium latency (28-60ms): drop to 768px
+    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 40)).toBe(768);
+    // Slow / CPU fallback (> 60ms): drop to 640px to keep drag responsive
+    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 85)).toBe(640);
   });
 });

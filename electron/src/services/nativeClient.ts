@@ -22,8 +22,12 @@ export type LiquifyCommand =
   | { action: 'dabs'; dabs: LiquifyDabPayload[] }
   | { action: 'setPinEdges'; pinEdges: boolean }
   | { action: 'freezeFace' }
+  | { action: 'freezeOrgans' }
   | { action: 'freezeBackground' }
+  | { action: 'freezePerson' }
+  | { action: 'invertFreeze' }
   | { action: 'clearFreeze' }
+  | { action: 'scaleWarp'; factor: number }
   | { action: 'undo' }
   | { action: 'redo' }
   | { action: 'reset' }
@@ -37,6 +41,9 @@ export interface LiquifyCommandResult {
   canUndo: boolean;
   canRedo: boolean;
   revision: number;
+  width?: number;
+  height?: number;
+  pinEdges?: boolean;
   state?: string | null;
   warning?: string;
 }
@@ -90,6 +97,9 @@ export function parseLiquifyResult(raw: string): LiquifyCommandResult {
     canUndo: Boolean(st.canUndo),
     canRedo: Boolean(st.canRedo),
     revision: Number(st.revision ?? 0),
+    width: typeof st.width === 'number' ? st.width : undefined,
+    height: typeof st.height === 'number' ? st.height : undefined,
+    pinEdges: typeof st.pinEdges === 'boolean' ? st.pinEdges : undefined,
     state: st.state === undefined ? undefined : (st.state as string | null),
     warning: typeof st.warning === 'string' ? st.warning : undefined,
   };

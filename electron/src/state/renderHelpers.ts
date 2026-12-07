@@ -78,7 +78,29 @@ export const hasAiRetouchParams = (p: AdjustParams): boolean =>
   p.retouchClothesCoarse > 0 ||
   p.deoil > 0 ||
   p.retouchHandVeins > 0 ||
-  p.retouchHandNeutral > 0;
+  p.retouchHandNeutral > 0 ||
+  p.retouchBbw > 0 ||
+  p.retouchLjw > 0 ||
+  p.retouchZzw > 0 ||
+  p.retouchYjfg > 0 ||
+  p.retouchSypt > 0 ||
+  p.retouchFlwLeft > 0 ||
+  p.retouchFlwRight > 0 ||
+  p.retouchSyptLeft > 0 ||
+  p.retouchSyptRight > 0 ||
+  p.retouchClothesTopCoarse > 0 ||
+  p.retouchClothesTopDetail > 0 ||
+  p.retouchClothesBottomCoarse > 0 ||
+  p.retouchClothesBottomDetail > 0 ||
+  p.retouchFootVeins > 0 ||
+  p.retouchStretchMarks > 0 ||
+  p.retouchToothRepair > 0 ||
+  p.retouchEyelid > 0 ||
+  p.retouchMakeupRemoval > 0 ||
+  p.retouchClavicle > 0 ||
+  p.retouchPlump > 0 ||
+  p.retouchJawline > 0 ||
+  p.retouchTattooRemove > 0;
 
 export interface RegionViewportInfo {
   estFullW: number;
@@ -103,6 +125,9 @@ export function retouchModelSig(
     p.zoom,
     p.activeFace,
     p.faceSlim,
+    p.faceSlimLeft,
+    p.faceSlimRight,
+    p.faceFluency,
     p.faceSmall,
     p.vFace,
     p.chinLen,
@@ -139,6 +164,42 @@ export function retouchModelSig(
     p.browTail,
     p.hairline,
     p.hairCrown,
+    p.hairVolume,
+    p.hairVolumeLeft,
+    p.hairVolumeRight,
+    p.gumReduce,
+    p.gumReduceLeft,
+    p.gumReduceRight,
+    p.eyeSym,
+    p.eyeSymHori,
+    p.eyeSymSize,
+    p.eyeSymRef,
+    p.hairColorPreset,
+    p.hairColorAmount,
+    p.eyelightPreset,
+    p.eyelightAmount,
+    p.eyelightLeft,
+    p.eyelightRight,
+    p.eyelightRotation,
+    p.eyelightOffsetX,
+    p.eyelightOffsetY,
+    p.eyelightFlip,
+    p.skinPickerAmount,
+    p.skinPickerR,
+    p.skinPickerG,
+    p.skinPickerB,
+    p.face3dPitch,
+    p.face3dYaw,
+    p.face3dRoll,
+    p.smile3d,
+    p.makeupLipColor,
+    p.makeupLipAmount,
+    p.makeupBlushColor,
+    p.makeupBlushAmount,
+    p.makeupContactPreset,
+    p.makeupContactAmount,
+    p.makeupTheme,
+    p.makeupThemeAmount,
     p.symLiquify,
     p.smile,
     p.bodySlim,
@@ -156,7 +217,45 @@ export function retouchModelSig(
     p.calf,
     p.pregnantProtect,
     p.longLegs,
+    p.vFaceLeft,
+    p.vFaceRight,
+    p.templeLeft,
+    p.templeRight,
+    p.faceWidthLeft,
+    p.faceWidthRight,
+    p.quanguLeft,
+    p.quanguRight,
+    p.heguLeft,
+    p.heguRight,
+    p.chinSharpLeft,
+    p.chinSharpRight,
+    p.shortFace,
+    p.chinTuck,
+    p.philtrum,
+    p.midFace,
+    p.lowerFace,
+    p.foreheadWidth,
+    p.foreheadHeight,
+    p.pupilSize,
+    p.eyePos,
+    p.noseShift,
+    p.mouthShift,
+    p.mouthM,
+    p.mouthTilt,
+    p.browDist,
+    p.browShape,
+    p.bodyFluency,
+    p.chestEnlarge,
+    p.chestLift,
+    p.shoulderWidth,
+    p.waistLen,
+    p.upperBodyLen,
+    p.longLegsThigh,
+    p.longLegsCalf,
     p.retouchBlemish,
+    p.retouchAcne,
+    p.retouchSpot,
+    p.retouchBlemishTexture,
     p.retouchTextured,
     p.retouchNeutralGray,
     p.retouchFlw,
@@ -200,6 +299,59 @@ export function retouchModelSig(
     p.deoil,
     p.retouchHandVeins,
     p.retouchHandNeutral,
+    p.retouchBbw,
+    p.retouchLjw,
+    p.retouchZzw,
+    p.retouchYjfg,
+    p.retouchSypt,
+    p.retouchFlwLeft,
+    p.retouchFlwRight,
+    p.retouchSyptLeft,
+    p.retouchSyptRight,
+    p.retouchHuxuProtect,
+    p.eyeSizeLeft,
+    p.eyeSizeRight,
+    p.pupilSizeLeft,
+    p.pupilSizeRight,
+    p.eyeHeightLeft,
+    p.eyeHeightRight,
+    p.eyeWidthLeft,
+    p.eyeWidthRight,
+    p.eyePosLeft,
+    p.eyePosRight,
+    p.eyeCornerInLeft,
+    p.eyeCornerInRight,
+    p.eyeCornerOutLeft,
+    p.eyeCornerOutRight,
+    p.eyeLidDownLeft,
+    p.eyeLidDownRight,
+    p.eyeTiltLeft,
+    p.eyeTiltRight,
+    p.browThickLeft,
+    p.browThickRight,
+    p.browTiltLeft,
+    p.browTiltRight,
+    p.browHeightLeft,
+    p.browHeightRight,
+    p.browShapeLeft,
+    p.browShapeRight,
+    p.browLenLeft,
+    p.browLenRight,
+    p.browTailLeft,
+    p.browTailRight,
+    p.retouchClothesTopCoarse,
+    p.retouchClothesTopDetail,
+    p.retouchClothesBottomCoarse,
+    p.retouchClothesBottomDetail,
+    p.retouchFootVeins,
+    p.retouchStretchMarks,
+    p.retouchToothRepair,
+    p.retouchEyelid,
+    p.retouchMakeupRemoval,
+    p.retouchClavicle,
+    p.retouchPlump,
+    p.retouchJawline,
+    p.retouchTattooRemove,
     dcpPath ?? '',
   ]);
 }
@@ -219,6 +371,16 @@ export function toPreviewParams(p: AdjustParams, cropEditing: boolean): AdjustPa
   };
 }
 
+export function isDefaultUncroppedRect(crop: AdjustParams['crop']): boolean {
+  return (
+    Math.abs(crop.rect.x) < 1e-4 &&
+    Math.abs(crop.rect.y) < 1e-4 &&
+    Math.abs(crop.rect.width - 1) < 1e-4 &&
+    Math.abs(crop.rect.height - 1) < 1e-4 &&
+    Math.abs(crop.straighten) < 1e-4
+  );
+}
+
 export function computePhotoExtent(
   activeMeta: LoadedPhotoInfo | null,
   params: AdjustParams | null,
@@ -227,9 +389,12 @@ export function computePhotoExtent(
   const turns = ((params.crop.quarterTurns % 4) + 4) % 4;
   const rotW = turns % 2 === 1 ? activeMeta.height : activeMeta.width;
   const rotH = turns % 2 === 1 ? activeMeta.width : activeMeta.height;
+  // `crop.rect` is in source coordinates (before quarterTurns), so swap width/height on 90°/270°.
+  const rectW = turns % 2 === 1 ? params.crop.rect.height : params.crop.rect.width;
+  const rectH = turns % 2 === 1 ? params.crop.rect.width : params.crop.rect.height;
   return {
-    width: Math.max(1, Math.round(rotW * params.crop.rect.width)),
-    height: Math.max(1, Math.round(rotH * params.crop.rect.height)),
+    width: Math.max(1, Math.round(rotW * rectW)),
+    height: Math.max(1, Math.round(rotH * rectH)),
   };
 }
 
@@ -356,15 +521,17 @@ export function computeAdaptiveDraftEdge(
 ): number {
   const safeDpr = Math.min(Math.max(dpr || 1, 1), 2);
   const vpEdge = Math.max(viewportWidth, viewportHeight) * safeDpr;
-  const clampedEdge = Math.min(1536, Math.max(1024, Math.ceil(vpEdge / 64) * 64));
-  if (emaDraftWallMs > 75) {
+  // Target 60fps (<12ms) during active slider dragging: 1024px cuts GPU + IPC
+  // bandwidth 2.25x vs 1536px while settling cleanly to 2560px on mouse release.
+  const clampedEdge = Math.min(1024, Math.max(768, Math.ceil(vpEdge / 64) * 64));
+  if (emaDraftWallMs > 60) {
+    return 640;
+  }
+  if (emaDraftWallMs > 28) {
     return 768;
   }
-  if (emaDraftWallMs > 35) {
-    return Math.min(1024, clampedEdge);
-  }
   if (hasAiRetouch) {
-    return Math.min(1280, clampedEdge);
+    return Math.min(1024, clampedEdge);
   }
   return clampedEdge;
 }

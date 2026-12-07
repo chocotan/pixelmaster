@@ -15,21 +15,32 @@ pub const PIXCAKE_HEADER_ROWS: usize = 4;
 pub const PIXCAKE_MAX_OPS: usize = 28;
 pub const PIXCAKE_OP_SCALE: f32 = 1.0;
 pub const PIXCAKE_OP_PUSH: f32 = 2.0;
+pub const PIXCAKE_OP_ROTATE: f32 = 3.0;
+pub const PIXCAKE_OP_ANISO_SCALE: f32 = 4.0;
 
 pub const PROTECT_NONE: u32 = 0;
 pub const PROTECT_EYES: u32 = 1 << 0;
 pub const PROTECT_NOSE: u32 = 1 << 1;
 pub const PROTECT_MOUTH: u32 = 1 << 2;
 pub const PROTECT_SOFT_65: u32 = 1 << 3;
+pub const PROTECT_SEM_TEETH: u32 = 1 << 4;
+pub const PROTECT_SEM_EYES: u32 = 1 << 5;
+pub const PROTECT_SEM_HEAD: u32 = 1 << 6;
 
 /// Fixed-layout metadata passed to the worker. `anchor_count` remains the actual
 /// number of rows; the native bridge pads this table to Halide's 4x512 input.
 mod body;
+pub mod dense;
 mod face;
+mod uv_mesh;
 #[cfg(test)]
 mod tests;
 
-pub use body::{build_body_geometry_table, build_body_geometry_tables};
+pub use body::{
+    build_body_geometry_table, build_body_geometry_tables, compute_pose_vertical_stretch,
+    PoseVerticalStretch,
+};
+pub use dense::{build_dense_warp_field, build_dense_warp_field_with_max_edge, DenseWarpField};
 pub use face::{build_anchors, build_geometry_table, build_geometry_tables};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +80,9 @@ impl WarpAnchorTable {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct LiquifyParams {
     pub face_slim: f32,
+    pub face_slim_left: f32,
+    pub face_slim_right: f32,
+    pub face_fluency: f32,
     pub face_small: f32,
     pub v_face: f32,
     pub chin_len: f32,
@@ -111,12 +125,16 @@ pub struct LiquifyParams {
     pub brow_len: f32,
     pub brow_tilt: f32,
     pub brow_tail: f32,
-    // Hairline & crown
+    // Hairline, crown & lateral volume
     pub hairline: f32,
     pub hair_crown: f32,
+    pub hair_volume: f32,
+    pub hair_volume_left: f32,
+    pub hair_volume_right: f32,
     // Extended body
     pub body_slim_inc: f32,
     pub body_height: f32,
+    pub long_legs: f32,
     pub little_head: f32,
     pub neck_len: f32,
     pub slim_neck: f32,
@@ -130,6 +148,88 @@ pub struct LiquifyParams {
     pub pregnant_protect: f32,
     // Submental double-chin contour tuck (driven by retouch_sxb / retouch_sxb_cd)
     pub double_chin: f32,
+    // Left/right facial contour splits
+    pub v_face_left: f32,
+    pub v_face_right: f32,
+    pub temple_left: f32,
+    pub temple_right: f32,
+    pub face_width_left: f32,
+    pub face_width_right: f32,
+    pub quangu_left: f32,
+    pub quangu_right: f32,
+    pub hegu_left: f32,
+    pub hegu_right: f32,
+    pub chin_sharp_left: f32,
+    pub chin_sharp_right: f32,
+    // Extended face proportions & features
+    pub short_face: f32,
+    pub chin_tuck: f32,
+    pub philtrum: f32,
+    pub mid_face: f32,
+    pub lower_face: f32,
+    pub forehead_width: f32,
+    pub forehead_height: f32,
+    pub pupil_size: f32,
+    pub eye_pos: f32,
+    pub nose_shift: f32,
+    pub mouth_shift: f32,
+    pub mouth_m: f32,
+    pub mouth_tilt: f32,
+    pub brow_dist: f32,
+    pub brow_shape: f32,
+    // Extended body sculpting
+    pub body_fluency: f32,
+    pub chest_enlarge: f32,
+    pub chest_lift: f32,
+    pub shoulder_width: f32,
+    pub waist_len: f32,
+    pub upper_body_len: f32,
+    pub long_legs_thigh: f32,
+    pub long_legs_calf: f32,
+    // Left/right independent eye & brow sculpting splits
+    pub eye_size_left: f32,
+    pub eye_size_right: f32,
+    pub pupil_size_left: f32,
+    pub pupil_size_right: f32,
+    pub eye_height_left: f32,
+    pub eye_height_right: f32,
+    pub eye_width_left: f32,
+    pub eye_width_right: f32,
+    pub eye_pos_left: f32,
+    pub eye_pos_right: f32,
+    pub eye_corner_in_left: f32,
+    pub eye_corner_in_right: f32,
+    pub eye_corner_out_left: f32,
+    pub eye_corner_out_right: f32,
+    pub eye_lid_down_left: f32,
+    pub eye_lid_down_right: f32,
+    pub eye_tilt_left: f32,
+    pub eye_tilt_right: f32,
+    pub brow_thick_left: f32,
+    pub brow_thick_right: f32,
+    pub brow_tilt_left: f32,
+    pub brow_tilt_right: f32,
+    pub brow_height_left: f32,
+    pub brow_height_right: f32,
+    pub brow_shape_left: f32,
+    pub brow_shape_right: f32,
+    pub brow_len_left: f32,
+    pub brow_len_right: f32,
+    pub brow_tail_left: f32,
+    pub brow_tail_right: f32,
+    // Gum reduction (#58b) & Eye symmetry (#68a)
+    pub gum_reduce: f32,
+    pub gum_reduce_left: f32,
+    pub gum_reduce_right: f32,
+    pub eye_sym: f32,
+    pub eye_sym_hori: f32,
+    pub eye_sym_size: f32,
+    pub eye_sym_ref: f32,
+    // 3D Face Reshape (#58c) & 3D Smile (#62d)
+    pub face3d_pitch: f32,
+    pub face3d_yaw: f32,
+    pub face3d_roll: f32,
+    pub smile_3d: f32,
 }
 
 impl LiquifyParams {
@@ -137,21 +237,53 @@ impl LiquifyParams {
         self.contour_active() || self.organ_active() || self.body_active()
     }
 
-    /// True when any jawline/contour deformation uses PixCake Rigid MLS (`MovePointMLS`).
+    /// True when any jawline/contour deformation is active.
     pub fn contour_active(&self) -> bool {
         [
             self.face_slim,
+            self.face_slim_left,
+            self.face_slim_right,
+            self.face_fluency,
+            self.face_small,
             self.v_face,
+            self.v_face_left,
+            self.v_face_right,
             self.chin_len,
             self.chin_sharp,
+            self.chin_sharp_left,
+            self.chin_sharp_right,
+            self.face3d_pitch,
+            self.face3d_yaw,
+            self.face3d_roll,
+            self.smile_3d,
             self.quangu,
+            self.quangu_left,
+            self.quangu_right,
             self.hegu,
+            self.hegu_left,
+            self.hegu_right,
             self.face_width,
+            self.face_width_left,
+            self.face_width_right,
             self.temple,
+            self.temple_left,
+            self.temple_right,
             self.dianxiaba,
             self.shouxiaba,
             self.sym_liquify,
             self.double_chin,
+            self.short_face,
+            self.chin_tuck,
+            self.philtrum,
+            self.mid_face,
+            self.lower_face,
+            self.mouth_m,
+            self.forehead_width,
+            self.hairline,
+            self.hair_crown,
+            self.hair_volume,
+            self.hair_volume_left,
+            self.hair_volume_right,
         ]
         .iter()
         .any(|v| v.abs() > 0.01)
@@ -160,7 +292,6 @@ impl LiquifyParams {
     /// True when any radial or local inner-feature warp uses Mode B analytic ops.
     pub fn organ_active(&self) -> bool {
         [
-            self.face_small,
             self.eye_size,
             self.eye_dist,
             self.eye_width,
@@ -169,25 +300,70 @@ impl LiquifyParams {
             self.eye_corner_in,
             self.eye_corner_out,
             self.eye_lid_down,
+            self.pupil_size,
+            self.eye_pos,
             self.nose_size,
             self.nose_len,
             self.nose_tip,
             self.nose_wing,
             self.nose_bridge,
             self.nose_root,
+            self.nose_shift,
             self.mouth_size,
             self.mouth_width,
             self.mouth_pos,
             self.upper_lip,
             self.lower_lip,
             self.smile,
+            self.mouth_shift,
+            self.mouth_tilt,
             self.brow_height,
             self.brow_thick,
             self.brow_len,
             self.brow_tilt,
             self.brow_tail,
-            self.hairline,
-            self.hair_crown,
+            self.brow_dist,
+            self.brow_shape,
+            self.forehead_width,
+            self.forehead_height,
+            self.eye_size_left,
+            self.eye_size_right,
+            self.pupil_size_left,
+            self.pupil_size_right,
+            self.eye_height_left,
+            self.eye_height_right,
+            self.eye_width_left,
+            self.eye_width_right,
+            self.eye_pos_left,
+            self.eye_pos_right,
+            self.eye_corner_in_left,
+            self.eye_corner_in_right,
+            self.eye_corner_out_left,
+            self.eye_corner_out_right,
+            self.eye_lid_down_left,
+            self.eye_lid_down_right,
+            self.eye_tilt_left,
+            self.eye_tilt_right,
+            self.brow_thick_left,
+            self.brow_thick_right,
+            self.brow_tilt_left,
+            self.brow_tilt_right,
+            self.brow_height_left,
+            self.brow_height_right,
+            self.brow_shape_left,
+            self.brow_shape_right,
+            self.brow_len_left,
+            self.brow_len_right,
+            self.brow_tail_left,
+            self.brow_tail_right,
+            self.gum_reduce,
+            self.gum_reduce_left,
+            self.gum_reduce_right,
+            self.eye_sym,
+            self.face3d_pitch,
+            self.face3d_yaw,
+            self.face3d_roll,
+            self.smile_3d,
         ]
         .iter()
         .any(|v| v.abs() > 0.01)
@@ -197,6 +373,9 @@ impl LiquifyParams {
     pub fn body_active(&self) -> bool {
         [
             self.body_slim,
+            self.body_slim_inc,
+            self.body_height,
+            self.long_legs,
             self.little_head,
             self.neck_len,
             self.slim_neck,
@@ -207,6 +386,14 @@ impl LiquifyParams {
             self.hips,
             self.thigh,
             self.calf,
+            self.body_fluency,
+            self.chest_enlarge,
+            self.chest_lift,
+            self.shoulder_width,
+            self.waist_len,
+            self.upper_body_len,
+            self.long_legs_thigh,
+            self.long_legs_calf,
         ]
         .iter()
         .any(|v| v.abs() > 0.01)
@@ -216,10 +403,17 @@ impl LiquifyParams {
     pub fn as_sig_vec(&self) -> Vec<f32> {
         vec![
             self.face_slim,
+            self.face_slim_left,
+            self.face_slim_right,
+            self.face_fluency,
             self.face_small,
             self.v_face,
+            self.v_face_left,
+            self.v_face_right,
             self.chin_len,
             self.chin_sharp,
+            self.chin_sharp_left,
+            self.chin_sharp_right,
             self.eye_size,
             self.eye_dist,
             self.nose_size,
@@ -227,9 +421,17 @@ impl LiquifyParams {
             self.mouth_width,
             self.body_slim,
             self.quangu,
+            self.quangu_left,
+            self.quangu_right,
             self.hegu,
+            self.hegu_left,
+            self.hegu_right,
             self.face_width,
+            self.face_width_left,
+            self.face_width_right,
             self.temple,
+            self.temple_left,
+            self.temple_right,
             self.dianxiaba,
             self.shouxiaba,
             self.sym_liquify,
@@ -239,24 +441,43 @@ impl LiquifyParams {
             self.eye_corner_in,
             self.eye_corner_out,
             self.eye_lid_down,
+            self.pupil_size,
+            self.eye_pos,
             self.nose_len,
             self.nose_tip,
             self.nose_wing,
             self.nose_bridge,
             self.nose_root,
+            self.nose_shift,
             self.mouth_pos,
             self.upper_lip,
             self.lower_lip,
             self.smile,
+            self.mouth_shift,
+            self.mouth_m,
+            self.mouth_tilt,
             self.brow_height,
             self.brow_thick,
             self.brow_len,
             self.brow_tilt,
             self.brow_tail,
+            self.brow_dist,
+            self.brow_shape,
             self.hairline,
             self.hair_crown,
+            self.hair_volume,
+            self.hair_volume_left,
+            self.hair_volume_right,
+            self.short_face,
+            self.chin_tuck,
+            self.philtrum,
+            self.mid_face,
+            self.lower_face,
+            self.forehead_width,
+            self.forehead_height,
             self.body_slim_inc,
             self.body_height,
+            self.long_legs,
             self.little_head,
             self.neck_len,
             self.slim_neck,
@@ -269,6 +490,55 @@ impl LiquifyParams {
             self.calf,
             self.pregnant_protect,
             self.double_chin,
+            self.body_fluency,
+            self.chest_enlarge,
+            self.chest_lift,
+            self.shoulder_width,
+            self.waist_len,
+            self.upper_body_len,
+            self.long_legs_thigh,
+            self.long_legs_calf,
+            self.eye_size_left,
+            self.eye_size_right,
+            self.pupil_size_left,
+            self.pupil_size_right,
+            self.eye_height_left,
+            self.eye_height_right,
+            self.eye_width_left,
+            self.eye_width_right,
+            self.eye_pos_left,
+            self.eye_pos_right,
+            self.eye_corner_in_left,
+            self.eye_corner_in_right,
+            self.eye_corner_out_left,
+            self.eye_corner_out_right,
+            self.eye_lid_down_left,
+            self.eye_lid_down_right,
+            self.eye_tilt_left,
+            self.eye_tilt_right,
+            self.brow_thick_left,
+            self.brow_thick_right,
+            self.brow_tilt_left,
+            self.brow_tilt_right,
+            self.brow_height_left,
+            self.brow_height_right,
+            self.brow_shape_left,
+            self.brow_shape_right,
+            self.brow_len_left,
+            self.brow_len_right,
+            self.brow_tail_left,
+            self.brow_tail_right,
+            self.gum_reduce,
+            self.gum_reduce_left,
+            self.gum_reduce_right,
+            self.eye_sym,
+            self.eye_sym_hori,
+            self.eye_sym_size,
+            self.eye_sym_ref,
+            self.face3d_pitch,
+            self.face3d_yaw,
+            self.face3d_roll,
+            self.smile_3d,
         ]
     }
 }
@@ -315,6 +585,9 @@ struct FaceFrame {
     fh: f32,
     left_scale: f32,
     right_scale: f32,
+    yaw_l: f32,
+    yaw_r: f32,
+    yaw_mid: f32,
     mouth_center: [f32; 2],
     mouth_half_w: f32,
     mouth_half_h: f32,
@@ -387,6 +660,17 @@ impl FaceFrame {
         let half_bw = 0.5 * bw;
         let left_scale = (w_left / half_bw).clamp(0.45, 1.35);
         let right_scale = (w_right / half_bw).clamp(0.45, 1.35);
+        let smooth_yaw = |r: f32| -> f32 {
+            let t = ((r - 0.35) / (0.85 - 0.35)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        let yaw_ratio_l = (w_left / half_bw).clamp(0.0, 1.5);
+        let yaw_ratio_r = (w_right / half_bw).clamp(0.0, 1.5);
+        let yaw_l = smooth_yaw(yaw_ratio_l).max(0.12);
+        let yaw_r = smooth_yaw(yaw_ratio_r).max(0.12);
+        let yaw_mid = (yaw_ratio_l.min(yaw_ratio_r) / yaw_ratio_l.max(yaw_ratio_r).max(1e-3))
+            .clamp(0.0, 1.0)
+            .sqrt();
 
         let chin_tip = mean_pts(lm, &[8, 0, 24]);
         let fh_eyes_chin = dot(sub(chin_tip, eye_mid), ey).max(0.75 * iod);
@@ -413,10 +697,11 @@ impl FaceFrame {
             ey1 = ey1.max(ly);
         }
         let pe_c = to_world(0.5 * (ex0 + ex1), 0.5 * (ey0 + ey1));
-        let pe_rx = (0.5 * (ex1 - ex0) * 1.14).clamp(0.45 * iod, 0.44 * bw);
-        let pe_ry = (0.5 * (ey1 - ey0) * 1.16).clamp(0.14 * fh, 0.26 * fh);
+        let pe_rx = (0.5 * (ex1 - ex0) * 1.04).clamp(0.45 * iod, 0.40 * bw);
+        let pe_ry = (0.5 * (ey1 - ey0) * 1.08).clamp(0.13 * fh, 0.24 * fh);
 
-        // Protect zone 1: nose bridge, tip, and alar wings, ending safely above upper lip.
+        // Protect zone 1: nose bridge, tip, and alar wings, ending strictly above upper lip
+        // even at the 1.42x outer feather boundary so mouth vertical translation never flattens lips.
         let (mut nx0, mut nx1, mut ny0, mut ny1) =
             (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
         for i in [73, 74, 76, 77, 78, 79, 80, 82, 83, 84, 85, 86] {
@@ -430,12 +715,13 @@ impl FaceFrame {
         let pn_cy_l = 0.5 * (ny0 + ny1);
         let gap_to_lip = (upper_lip_y - pn_cy_l).max(0.25 * nose_h);
         let pn_c = to_world(0.5 * (nx0 + nx1), pn_cy_l);
-        let pn_rx = (0.5 * (nx1 - nx0) * 1.15).clamp(0.45 * nose_w, 0.32 * bw);
-        let pn_ry = (0.5 * (ny1 - ny0) * 1.14)
-            .min(0.84 * gap_to_lip)
-            .clamp(0.25 * nose_h, 0.30 * fh);
+        let pn_rx = (0.5 * (nx1 - nx0) * 1.06).clamp(0.42 * nose_w, 0.28 * bw);
+        let pn_ry = (0.5 * (ny1 - ny0) * 1.05)
+            .min(0.54 * gap_to_lip)
+            .clamp(0.22 * nose_h, 0.26 * fh);
 
-        // Protect zone 2: mouth and lips, capped inside jaw contour and below septum.
+        // Protect zone 2: tight around mouth and lips so the outer feather finishes cleanly
+        // outside lip corners without creating a hard shear wall inside the cheeks.
         let (mut mx0, mut mx1, mut my0, mut my1) =
             (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
         for i in 52..=71 {
@@ -452,12 +738,12 @@ impl FaceFrame {
         let nose_bottom_y = to_local(lm[80])[1];
         let up_clear = (mc_l[1] - nose_bottom_y).max(mouth_half_h);
         let pm_c = to_world(mc_l[0], mc_l[1]);
-        let pm_rx = (0.5 * (mx1 - mx0) * 1.18)
-            .min(0.68 * cheek_clear)
-            .max(0.88 * mouth_half_w);
-        let pm_ry = (0.5 * (my1 - my0) * 1.24)
-            .min(0.82 * up_clear)
-            .max(1.05 * mouth_half_h);
+        let pm_rx = (0.5 * (mx1 - mx0) * 0.96)
+            .min(0.52 * cheek_clear)
+            .max(0.82 * mouth_half_w);
+        let pm_ry = (0.5 * (my1 - my0) * 1.02)
+            .min(0.65 * up_clear)
+            .max(0.92 * mouth_half_h);
 
         Some(Self {
             ex,
@@ -469,6 +755,9 @@ impl FaceFrame {
             fh,
             left_scale,
             right_scale,
+            yaw_l,
+            yaw_r,
+            yaw_mid,
             mouth_center,
             mouth_half_w,
             mouth_half_h,

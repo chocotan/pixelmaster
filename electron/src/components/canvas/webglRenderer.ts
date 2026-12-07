@@ -23,12 +23,23 @@ export interface LiveGpuWarpGrid {
   width: number;
   height: number;
   data: Float32Array;
+  /** Optional monotonic version so in-place Float32Array mutations trigger zero-GC GPU re-upload. */
+  version?: number;
 }
 
 export interface LiveGpuBlend {
   frame0: { width: number; height: number; rgba: Uint8Array };
   frame100: { width: number; height: number; rgba: Uint8Array };
   t: number;
+}
+
+export interface LiveGpuCropPreview {
+  /** Normalized [x, y, width, height] in the uncropped display texture space. */
+  rect: [number, number, number, number];
+  /** Display-space clockwise straighten angle in radians. */
+  straightenRad: number;
+  /** Aspect ratio (width / height) of the uncropped display texture. */
+  srcAspect: number;
 }
 
 export interface LiveGpuPreview {
@@ -45,6 +56,7 @@ export interface GlTexSlot {
   w: number;
   h: number;
   lastRef: Uint8Array | null;
+  lastVersion?: number;
 }
 
 interface GlWarpSlot {
@@ -52,6 +64,7 @@ interface GlWarpSlot {
   w: number;
   h: number;
   lastRef: Float32Array | null;
+  lastVersion?: number;
 }
 
 export interface GlState {
@@ -88,6 +101,9 @@ export interface GlState {
   uExpCon: WebGLUniformLocation | null;
   uWbGains: WebGLUniformLocation | null;
   uVibSat: WebGLUniformLocation | null;
+  uHasCropPreview: WebGLUniformLocation | null;
+  uCropPreviewRect: WebGLUniformLocation | null;
+  uCropPreviewRot: WebGLUniformLocation | null;
 }
 
 function createGlWarpTex(gl: WebGL2RenderingContext, unit: number): GlWarpSlot {
@@ -110,10 +126,16 @@ export function uploadWarpSlot(
   width: number,
   height: number,
   data: Float32Array,
+  version?: number,
 ) {
   gl.activeTexture(gl.TEXTURE0 + unit);
   gl.bindTexture(gl.TEXTURE_2D, slot.tex);
-  if (slot.lastRef === data && slot.w === width && slot.h === height) {
+  if (
+    slot.lastRef === data &&
+    slot.w === width &&
+    slot.h === height &&
+    (version === undefined || slot.lastVersion === version)
+  ) {
     return;
   }
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
@@ -125,6 +147,7 @@ export function uploadWarpSlot(
     slot.h = height;
   }
   slot.lastRef = data;
+  slot.lastVersion = version;
 }
 
 export function createGlTex(gl: WebGL2RenderingContext, unit: number): GlTexSlot {
@@ -148,14 +171,20 @@ export function uploadSlot(
   height: number,
   rgba: Uint8Array,
   magFilter: number,
+  version?: number,
 ) {
   gl.activeTexture(gl.TEXTURE0 + unit);
   gl.bindTexture(gl.TEXTURE_2D, slot.tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
-  if (slot.lastRef === rgba && slot.w === width && slot.h === height) {
+  if (
+    slot.lastRef === rgba &&
+    slot.w === width &&
+    slot.h === height &&
+    (version === undefined || slot.lastVersion === version)
+  ) {
     return;
   }
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
   if (slot.w === width && slot.h === height) {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
   } else {
@@ -174,6 +203,7 @@ export function uploadSlot(
     slot.h = height;
   }
   slot.lastRef = rgba;
+  slot.lastVersion = version;
 }
 
 export function initWebGl2(canvas: HTMLCanvasElement): GlState | null {
@@ -182,7 +212,7 @@ export function initWebGl2(canvas: HTMLCanvasElement): GlState | null {
     antialias: false,
     depth: false,
     stencil: false,
-    preserveDrawingBuffer: true,
+    preserveDrawingBuffer: false,
     powerPreference: 'high-performance',
   });
   if (!gl) return null;
@@ -269,6 +299,9 @@ export function initWebGl2(canvas: HTMLCanvasElement): GlState | null {
     uExpCon: gl.getUniformLocation(program, 'u_expCon'),
     uWbGains: gl.getUniformLocation(program, 'u_wbGains'),
     uVibSat: gl.getUniformLocation(program, 'u_vibSat'),
+    uHasCropPreview: gl.getUniformLocation(program, 'u_hasCropPreview'),
+    uCropPreviewRect: gl.getUniformLocation(program, 'u_cropPreviewRect'),
+    uCropPreviewRot: gl.getUniformLocation(program, 'u_cropPreviewRot'),
   };
 }
 
@@ -311,6 +344,7 @@ export interface DrawViewportOptions {
   } | null;
   overlayFrame: { width: number; height: number; rgba: Uint8Array } | null;
   liveGpuPreview?: LiveGpuPreview | null;
+  cropPreview?: LiveGpuCropPreview | null;
   compareMode: 'none' | 'before' | 'split';
   splitPos: number;
   containerSize: { width: number; height: number } | null;
@@ -331,6 +365,7 @@ export function drawViewportCanvas(opts: DrawViewportOptions): void {
     beforeRegionFrame,
     overlayFrame,
     liveGpuPreview,
+    cropPreview = null,
     compareMode,
     splitPos,
     containerSize,
@@ -426,7 +461,16 @@ export function drawViewportCanvas(opts: DrawViewportOptions): void {
       overlayFrame && overlayFrame.rgba.length === overlayFrame.width * overlayFrame.height * 4,
     );
     if (hasOverlay && overlayFrame) {
-      uploadSlot(gl, 3, st.overlay, overlayFrame.width, overlayFrame.height, overlayFrame.rgba, gl.LINEAR);
+      uploadSlot(
+        gl,
+        3,
+        st.overlay,
+        overlayFrame.width,
+        overlayFrame.height,
+        overlayFrame.rgba,
+        gl.LINEAR,
+        (overlayFrame as { version?: number }).version,
+      );
     }
 
     const warp = liveGpuPreview?.warpGrid ?? null;
@@ -434,7 +478,7 @@ export function drawViewportCanvas(opts: DrawViewportOptions): void {
       warp && warp.width > 0 && warp.height > 0 && warp.data.length === warp.width * warp.height * 2,
     );
     if (hasWarp && warp) {
-      uploadWarpSlot(gl, 5, st.warpGrid, warp.width, warp.height, warp.data);
+      uploadWarpSlot(gl, 5, st.warpGrid, warp.width, warp.height, warp.data, warp.version);
       gl.uniform2i(st.uWarpSize, warp.width, warp.height);
     }
     gl.uniform1i(st.uHasWarp, hasWarp ? 1 : 0);
@@ -484,6 +528,24 @@ export function drawViewportCanvas(opts: DrawViewportOptions): void {
     }
     gl.uniform1i(st.uHasColorDelta, hasColorDelta ? 1 : 0);
 
+    const hasCropPreview = Boolean(cropPreview);
+    if (hasCropPreview && cropPreview) {
+      gl.uniform4f(
+        st.uCropPreviewRect,
+        cropPreview.rect[0],
+        cropPreview.rect[1],
+        cropPreview.rect[2],
+        cropPreview.rect[3],
+      );
+      gl.uniform3f(
+        st.uCropPreviewRot,
+        Math.cos(cropPreview.straightenRad),
+        Math.sin(cropPreview.straightenRad),
+        cropPreview.srcAspect,
+      );
+    }
+    gl.uniform1i(st.uHasCropPreview, hasCropPreview ? 1 : 0);
+
     gl.uniform2f(st.uViewportCss, viewW, viewH);
     gl.uniform4f(st.uImgRectCss, imgRect.left, imgRect.top, imgRect.width, imgRect.height);
     gl.uniform1i(
@@ -505,7 +567,7 @@ export function drawViewportCanvas(opts: DrawViewportOptions): void {
     gl.disable(gl.SCISSOR_TEST);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    if (compareMode !== 'before' && regionTiles.length > 0 && !hasBlend && !useWarpBase) {
+    if (compareMode !== 'before' && regionTiles.length > 0 && !hasBlend && !useWarpBase && !hasWarp && !hasCropPreview) {
       const activeKeys = new Set<string>();
       gl.enable(gl.SCISSOR_TEST);
       gl.uniform1i(st.uHasRegion, 1);

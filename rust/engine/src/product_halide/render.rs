@@ -56,7 +56,58 @@ impl ProductHalideEngine {
         let mapping = SealedMemfd::create("pm-product-geometry", descriptor, &bytes)?;
         self.engine
             .load_sidecar(SidecarKind::Geometry, mapping, source.source_revision)?;
-        *self.geometry.lock().expect("product halide geometry lock") = Some((width, bytes));
+        *self.geometry.lock().expect("product halide geometry lock") = Some((width, 1, 4, bytes));
+        self.accepted_geometry_revision
+            .store(revision, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn set_warp_field(&self, width: u32, height: u32, warp_xy: &[f32]) -> Result<()> {
+        let _transition = self
+            .source_transition
+            .read()
+            .map_err(|_| anyhow::anyhow!("product source transition lock is poisoned"))?;
+        let _render_transaction = self
+            .render_transaction
+            .lock()
+            .map_err(|_| anyhow::anyhow!("product render transaction lock is poisoned"))?;
+        let source = self
+            .source
+            .lock()
+            .expect("product halide source lock")
+            .clone()
+            .context("no Halide source loaded")?;
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            bail!("dense warp field extent out of bounds: {width}x{height}");
+        }
+        let expected_floats =
+            usize::try_from(u64::from(width) * u64::from(height) * 2).context("warp size overflow")?;
+        if warp_xy.len() != expected_floats {
+            bail!(
+                "dense warp field float count mismatch: expected {expected_floats} for {width}x{height}x2, got {}",
+                warp_xy.len()
+            );
+        }
+        let mut bytes = Vec::with_capacity(expected_floats * 4);
+        for &v in warp_xy {
+            let safe = if v.is_finite() { v } else { 0.0 };
+            bytes.extend_from_slice(&safe.to_le_bytes());
+        }
+        let revision = self.next_geometry_revision.fetch_add(1, Ordering::Relaxed);
+        let descriptor = MappingDescriptor::tight(
+            MappingRole::Sidecar,
+            ElementType::F32,
+            width,
+            height,
+            2,
+            source.source_id,
+            revision,
+        )?;
+        let mapping = SealedMemfd::create("pm-product-warp-field", descriptor, &bytes)?;
+        self.engine
+            .load_sidecar(SidecarKind::Geometry, mapping, source.source_revision)?;
+        *self.geometry.lock().expect("product halide geometry lock") =
+            Some((width, height, 2, bytes));
         self.accepted_geometry_revision
             .store(revision, Ordering::Release);
         Ok(())

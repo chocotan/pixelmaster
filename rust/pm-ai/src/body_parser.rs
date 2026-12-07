@@ -728,6 +728,7 @@ pub fn compose_face_details(
             for (semantic, value) in [
                 (LocalToneSemantic::FaceSkin, face_skin),
                 (LocalToneSemantic::BodySkin, body_skin),
+                (LocalToneSemantic::NeckSkin, neck_skin),
                 (LocalToneSemantic::Brows, brows),
                 (LocalToneSemantic::Eyes, eyes),
                 (LocalToneSemantic::EyeWhite, eye_white),
@@ -883,7 +884,7 @@ mod tests {
         compose_face_details(&mut bank, 0, 1, 1, &face);
         assert_eq!(bank[LocalToneSemantic::AllFace as usize], 230);
         assert_eq!(bank[LocalToneSemantic::FaceSkin as usize], 200);
-        assert_eq!(bank[LocalToneSemantic::NeckSkin as usize], 0);
+        assert_eq!(bank[LocalToneSemantic::NeckSkin as usize], 180);
         assert_eq!(bank[LocalToneSemantic::BodySkin as usize], 180);
         assert_eq!(bank[LocalToneSemantic::Brows as usize], 160);
         assert_eq!(bank[LocalToneSemantic::Eyes as usize], 100);

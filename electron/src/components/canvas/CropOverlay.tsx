@@ -12,6 +12,7 @@ interface CropOverlayProps {
   straightenLine: { start: [number, number]; end: [number, number] } | null;
   onHandleDown: (e: React.MouseEvent, mode: CropDragHandle) => void;
   onRotateDown: (e: React.MouseEvent) => void;
+  onConfirm?: () => void;
 }
 
 export const CropOverlay: React.FC<CropOverlayProps> = React.memo(
@@ -25,6 +26,7 @@ export const CropOverlay: React.FC<CropOverlayProps> = React.memo(
     straightenLine,
     onHandleDown,
     onRotateDown,
+    onConfirm,
   }) => {
     const dispRect = sourceRectToDisplayRect(
       crop.rect,
@@ -73,6 +75,11 @@ export const CropOverlay: React.FC<CropOverlayProps> = React.memo(
           onMouseDown={(e) => {
             if (straightenToolActive) return;
             onHandleDown(e, 'move');
+          }}
+          onDoubleClick={(e) => {
+            if (straightenToolActive || !onConfirm) return;
+            e.stopPropagation();
+            onConfirm();
           }}
           className={`absolute border border-white/95 shadow-[0_0_0_9999px_rgba(0,0,0,0.58)] ${
             straightenToolActive ? 'pointer-events-none' : 'cursor-move pointer-events-auto'

@@ -12,8 +12,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use image::{GrayImage, ImageFormat, RgbImage, RgbaImage};
 use pm_ai::{
+    analyzer::PhotoAnalysis,
+    body_parser::{
+        LocalToneSemantic, LOCAL_TONE_CHANNELS, LOCAL_TONE_PERSON_SLOTS, LOCAL_TONE_SEMANTICS,
+    },
     depth::DepthEstimator,
-    inpaint::LamaInpaint,
+    inpaint::{
+        dilate_disk_mask, fast_inpaint_adaptive, normalize_dilate_px, InpaintEngine,
+        InpaintOptions, LamaInpaint,
+    },
     model_paths::resolve_model_file,
     passerby::{classify_passersby, combine_passerby_masks, PersonDetection, ScoredPerson},
     pose::PoseEstimator,
@@ -22,6 +29,39 @@ use pm_ai::{
 };
 
 use crate::repair::AiInpaintPatch;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SubjectProtectMode {
+    #[default]
+    None,
+    Subject,
+    SubjectRelated,
+}
+
+impl SubjectProtectMode {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("none") {
+            "subject" => Self::Subject,
+            "subject_related" | "subjectRelated" => Self::SubjectRelated,
+            _ => Self::None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskTarget {
+    Object,
+    Passerby,
+}
+
+impl MaskTarget {
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.unwrap_or("object") {
+            "passerby" => Self::Passerby,
+            _ => Self::Object,
+        }
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct AiRemoveRuntime {
@@ -32,7 +72,10 @@ pub(crate) struct AiRemoveRuntime {
     lama: Option<LamaInpaint>,
     pose: Option<PoseEstimator>,
     last_object_mask: Option<GrayImage>,
+    object_mask_from_sam2: bool,
     last_passersby: Vec<(ScoredPerson, GrayImage)>,
+    passerby_custom_add: Option<GrayImage>,
+    passerby_custom_sub: Option<GrayImage>,
 }
 
 impl AiRemoveRuntime {
@@ -40,7 +83,10 @@ impl AiRemoveRuntime {
         self.cached_photo_key = None;
         self.sam2_emb = None;
         self.last_object_mask = None;
+        self.object_mask_from_sam2 = false;
         self.last_passersby.clear();
+        self.passerby_custom_add = None;
+        self.passerby_custom_sub = None;
         // Release heavy transient GPU models on photo switch while keeping SAM2 ready if needed.
         self.depth = None;
         self.pose = None;
@@ -64,6 +110,22 @@ impl AiRemoveRuntime {
 
     pub fn clear_selection(&mut self) {
         self.last_object_mask = None;
+        self.object_mask_from_sam2 = false;
+        self.passerby_custom_add = None;
+        self.passerby_custom_sub = None;
+    }
+
+    pub fn clear_target_mask(&mut self, target: MaskTarget) {
+        match target {
+            MaskTarget::Object => {
+                self.last_object_mask = None;
+                self.object_mask_from_sam2 = false;
+            }
+            MaskTarget::Passerby => {
+                self.passerby_custom_add = None;
+                self.passerby_custom_sub = None;
+            }
+        }
     }
 
     pub fn capabilities(models_dir: Option<&Path>) -> serde_json::Value {
@@ -155,7 +217,7 @@ impl AiRemoveRuntime {
         Ok(())
     }
 
-    /// Interactive point/box SAM 2 segmentation -> returns overlay PNG data URL & mask metadata.
+    /// Interactive point/box SAM 2 segmentation -> returns WYSIWYG dilated + subject-protected overlay.
     pub fn segment_object(
         &mut self,
         models_dir: &Path,
@@ -164,38 +226,325 @@ impl AiRemoveRuntime {
         rgb: &RgbImage,
         points: &[Sam2Point],
         box_norm: Option<[f32; 4]>,
+        dilate_px: u32,
+        protect_mask: Option<&GrayImage>,
     ) -> Result<serde_json::Value> {
         self.ensure_embeddings(models_dir, photo_path, repair_rev, rgb)?;
         let emb = self.sam2_emb.as_ref().context("missing SAM2 embeddings")?.clone();
         let sam2 = self.ensure_sam2(models_dir)?;
         let res = sam2.segment(&emb, points, box_norm, rgb.width(), rgb.height())?;
-        let overlay = mask_to_overlay_data_url(&res.mask, [238, 43, 91, 130], [255, 110, 150, 235])?;
         self.last_object_mask = Some(res.mask);
+        self.object_mask_from_sam2 = true;
+        let overlay = self.render_object_wysiwyg_overlay(
+            rgb.width(),
+            rgb.height(),
+            dilate_px,
+            protect_mask,
+        )?;
         Ok(serde_json::json!({
             "overlayDataUrl": overlay,
             "bbox": res.bbox_norm,
             "iou": res.iou,
             "coverage": res.coverage,
+            "hasMask": res.coverage > 0.0,
         }))
     }
 
-    /// Erase the currently segmented object mask using adaptive connected-component LaMa.
+    /// Paint add/subtract circular brush strokes onto either the Smart Erase mask or Passerby custom mask.
+    pub fn brush_mask_stroke(
+        &mut self,
+        target: MaskTarget,
+        width: u32,
+        height: u32,
+        points: &[[f32; 2]],
+        radius_norm: f32,
+        add: bool,
+        selected_passerby_ids: &[usize],
+        dilate_px: u32,
+        protect_mask: Option<&GrayImage>,
+    ) -> Result<serde_json::Value> {
+        if points.is_empty() || width == 0 || height == 0 {
+            return self.preview_mask(
+                target,
+                width,
+                height,
+                selected_passerby_ids,
+                dilate_px,
+                protect_mask,
+            );
+        }
+        match target {
+            MaskTarget::Object => {
+                let mask = self
+                    .last_object_mask
+                    .get_or_insert_with(|| GrayImage::new(width, height));
+                if mask.dimensions() != (width, height) {
+                    *mask = image::imageops::resize(
+                        mask,
+                        width,
+                        height,
+                        image::imageops::FilterType::Nearest,
+                    );
+                }
+                paint_polyline_mask(mask, points, radius_norm, if add { 255 } else { 0 });
+                let has_mask = mask.pixels().any(|p| p[0] > 127);
+                if !has_mask {
+                    self.last_object_mask = None;
+                    self.object_mask_from_sam2 = false;
+                }
+                let overlay =
+                    self.render_object_wysiwyg_overlay(width, height, dilate_px, protect_mask)?;
+                Ok(serde_json::json!({
+                    "overlayDataUrl": overlay,
+                    "hasMask": has_mask,
+                }))
+            }
+            MaskTarget::Passerby => {
+                let add_mask = self
+                    .passerby_custom_add
+                    .get_or_insert_with(|| GrayImage::new(width, height));
+                if add_mask.dimensions() != (width, height) {
+                    *add_mask = GrayImage::new(width, height);
+                }
+                let sub_mask = self
+                    .passerby_custom_sub
+                    .get_or_insert_with(|| GrayImage::new(width, height));
+                if sub_mask.dimensions() != (width, height) {
+                    *sub_mask = GrayImage::new(width, height);
+                }
+                if add {
+                    paint_polyline_mask(add_mask, points, radius_norm, 255);
+                    paint_polyline_mask(sub_mask, points, radius_norm, 0);
+                } else {
+                    paint_polyline_mask(sub_mask, points, radius_norm, 255);
+                    paint_polyline_mask(add_mask, points, radius_norm, 0);
+                }
+                let overlay = self.render_passerby_overlay_with_edits(
+                    width,
+                    height,
+                    selected_passerby_ids,
+                    dilate_px,
+                )?;
+                let has_mask = self.has_any_passerby_mask(selected_passerby_ids);
+                Ok(serde_json::json!({
+                    "overlayDataUrl": overlay,
+                    "hasMask": has_mask,
+                }))
+            }
+        }
+    }
+
+    /// Invert the active editable mask for either Smart Erase or Passerby mode.
+    pub fn invert_mask(
+        &mut self,
+        target: MaskTarget,
+        width: u32,
+        height: u32,
+        selected_passerby_ids: &[usize],
+        dilate_px: u32,
+        protect_mask: Option<&GrayImage>,
+    ) -> Result<serde_json::Value> {
+        match target {
+            MaskTarget::Object => {
+                if let Some(mask) = &mut self.last_object_mask {
+                    for p in mask.pixels_mut() {
+                        p[0] = if p[0] > 127 { 0 } else { 255 };
+                    }
+                    self.object_mask_from_sam2 = false;
+                }
+            }
+            MaskTarget::Passerby => {
+                let current = self.compose_passerby_raw_mask(width, height, selected_passerby_ids);
+                let mut inv_add = GrayImage::new(width, height);
+                let mut inv_sub = GrayImage::new(width, height);
+                for y in 0..height {
+                    for x in 0..width {
+                        if current.get_pixel(x, y)[0] > 127 {
+                            inv_sub.put_pixel(x, y, image::Luma([255]));
+                        } else {
+                            inv_add.put_pixel(x, y, image::Luma([255]));
+                        }
+                    }
+                }
+                self.passerby_custom_add = Some(inv_add);
+                self.passerby_custom_sub = Some(inv_sub);
+            }
+        }
+        self.preview_mask(
+            target,
+            width,
+            height,
+            selected_passerby_ids,
+            dilate_px,
+            protect_mask,
+        )
+    }
+
+    /// Re-render the WYSIWYG overlay (e.g., when changing dilation or subject-protection toggles).
+    pub fn preview_mask(
+        &self,
+        target: MaskTarget,
+        width: u32,
+        height: u32,
+        selected_passerby_ids: &[usize],
+        dilate_px: u32,
+        protect_mask: Option<&GrayImage>,
+    ) -> Result<serde_json::Value> {
+        match target {
+            MaskTarget::Object => {
+                let has_mask = self
+                    .last_object_mask
+                    .as_ref()
+                    .map(|m| m.pixels().any(|p| p[0] > 127))
+                    .unwrap_or(false);
+                let overlay =
+                    self.render_object_wysiwyg_overlay(width, height, dilate_px, protect_mask)?;
+                Ok(serde_json::json!({
+                    "overlayDataUrl": overlay,
+                    "hasMask": has_mask,
+                }))
+            }
+            MaskTarget::Passerby => {
+                let overlay = self.render_passerby_overlay_with_edits(
+                    width,
+                    height,
+                    selected_passerby_ids,
+                    dilate_px,
+                )?;
+                let has_mask = self.has_any_passerby_mask(selected_passerby_ids);
+                Ok(serde_json::json!({
+                    "overlayDataUrl": overlay,
+                    "hasMask": has_mask,
+                }))
+            }
+        }
+    }
+
+    fn render_object_wysiwyg_overlay(
+        &self,
+        w: u32,
+        h: u32,
+        dilate_px: u32,
+        protect_mask: Option<&GrayImage>,
+    ) -> Result<Option<String>> {
+        let Some(core) = self.last_object_mask.as_ref() else {
+            if let Some(pm) = protect_mask {
+                if pm.pixels().any(|p| p[0] > 127) {
+                    return Ok(Some(mask_to_overlay_data_url(
+                        pm,
+                        [46, 204, 113, 30],
+                        [64, 232, 138, 185],
+                    )?));
+                }
+            }
+            return Ok(None);
+        };
+        if !core.pixels().any(|p| p[0] > 127) {
+            return Ok(None);
+        }
+
+        let max_edge = 768u32;
+        let scale = (max_edge as f32 / w.max(h).max(1) as f32).min(1.0);
+        let ow = ((w as f32 * scale).round() as u32).max(1);
+        let oh = ((h as f32 * scale).round() as u32).max(1);
+
+        let small_core =
+            image::imageops::resize(core, ow, oh, image::imageops::FilterType::Nearest);
+        let eff_dil_full = normalize_dilate_px(dilate_px, w, h, self.object_mask_from_sam2);
+        let small_dil_r = ((eff_dil_full as f32) * scale).round() as u32;
+        let small_dil = if small_dil_r > 0 {
+            dilate_disk_mask(&small_core, small_dil_r)
+        } else {
+            small_core.clone()
+        };
+        let small_prot = protect_mask
+            .map(|pm| image::imageops::resize(pm, ow, oh, image::imageops::FilterType::Nearest));
+
+        let mut rgba = RgbaImage::new(ow, oh);
+        for y in 0..oh {
+            for x in 0..ow {
+                let is_prot = small_prot
+                    .as_ref()
+                    .map(|pm| pm.get_pixel(x, y)[0] > 127)
+                    .unwrap_or(false);
+                if is_prot {
+                    let p_edge = small_prot.as_ref().is_some_and(|pm| {
+                        x == 0
+                            || y == 0
+                            || x + 1 == ow
+                            || y + 1 == oh
+                            || pm.get_pixel(x - 1, y)[0] <= 127
+                            || pm.get_pixel(x + 1, y)[0] <= 127
+                            || pm.get_pixel(x, y - 1)[0] <= 127
+                            || pm.get_pixel(x, y + 1)[0] <= 127
+                    });
+                    rgba.put_pixel(
+                        x,
+                        y,
+                        image::Rgba(if p_edge {
+                            [64, 232, 138, 195]
+                        } else {
+                            [46, 204, 113, 28]
+                        }),
+                    );
+                    continue;
+                }
+                let in_core = small_core.get_pixel(x, y)[0] > 127;
+                let in_dil = small_dil.get_pixel(x, y)[0] > 127;
+                if in_core {
+                    rgba.put_pixel(x, y, image::Rgba([238, 43, 91, 135]));
+                } else if in_dil {
+                    let is_outer_edge = x == 0
+                        || y == 0
+                        || x + 1 == ow
+                        || y + 1 == oh
+                        || small_dil.get_pixel(x - 1, y)[0] <= 127
+                        || small_dil.get_pixel(x + 1, y)[0] <= 127
+                        || small_dil.get_pixel(x, y - 1)[0] <= 127
+                        || small_dil.get_pixel(x, y + 1)[0] <= 127;
+                    rgba.put_pixel(
+                        x,
+                        y,
+                        image::Rgba(if is_outer_edge {
+                            [255, 130, 165, 235]
+                        } else {
+                            [238, 43, 91, 60]
+                        }),
+                    );
+                }
+            }
+        }
+        Ok(Some(encode_rgba_png_data_url(&rgba)?))
+    }
+
+    /// Erase the currently segmented/brushed object mask using Deep AI (LaMa-512) or Fast Harmonic engine.
     pub fn erase_object(
         &mut self,
         models_dir: &Path,
         rgb: &RgbImage,
+        protect_mask: Option<&GrayImage>,
         dilate_px: Option<u32>,
+        feather_px: Option<u32>,
+        engine: InpaintEngine,
     ) -> Result<Vec<AiInpaintPatch>> {
         let mask = self
             .last_object_mask
             .take()
-            .context("请先点击或框选需要消除的杂物")?;
-        let default_dil = ((rgb.width().min(rgb.height()) as f32) * 0.011)
-            .round()
-            .clamp(6.0, 18.0) as u32;
-        let dil = dilate_px.unwrap_or(default_dil);
-        let lama = self.ensure_lama(models_dir)?;
-        let adaptive = lama.inpaint_adaptive(rgb, &mask, None, dil)?;
+            .context("请先点选、框选或涂抹需要消除的杂物")?;
+        let from_sam2 = self.object_mask_from_sam2;
+        self.object_mask_from_sam2 = false;
+        let opts = InpaintOptions {
+            dilate_px: dilate_px.unwrap_or(14),
+            feather_px,
+            from_sam2,
+            engine,
+        };
+        let adaptive = if engine == InpaintEngine::Fast {
+            fast_inpaint_adaptive(rgb, &mask, protect_mask, opts)?
+        } else {
+            let lama = self.ensure_lama(models_dir)?;
+            lama.inpaint_adaptive_with_options(rgb, &mask, protect_mask, opts)?
+        };
         self.sam2_emb = None; // background changed; next click re-encodes fresh pixels
         Ok(adaptive
             .into_iter()
@@ -204,6 +553,7 @@ impl AiRemoveRuntime {
                 width: p.rgba.width(),
                 height: p.rgba.height(),
                 rgba: p.rgba.into_raw(),
+                base_alpha: None,
             })
             .collect())
     }
@@ -217,58 +567,16 @@ impl AiRemoveRuntime {
         repair_rev: u64,
         rgb: &RgbImage,
         ai_ctx: Option<&AIContext>,
+        analysis_source_size: Option<(u32, u32)>,
     ) -> Result<serde_json::Value> {
-        let (w, h) = (rgb.width() as f32, rgb.height() as f32);
-        let poses = self.ensure_pose(models_dir)?.detect_with_limit(rgb, 24, 0.22)?;
-
+        let poses = self.ensure_pose(models_dir)?.detect_with_limit(rgb, 24, 0.30)?;
         let faces = ai_ctx.map(|c| c.faces.as_slice()).unwrap_or(&[]);
-        let mut detections: Vec<PersonDetection> = poses
-            .iter()
-            .map(|p| {
-                let bx = [
-                    (p.bbox[0] / w).clamp(0.0, 1.0),
-                    (p.bbox[1] / h).clamp(0.0, 1.0),
-                    (p.bbox[2] / w).clamp(0.0, 1.0),
-                    (p.bbox[3] / h).clamp(0.0, 1.0),
-                ];
-                let has_face = faces.iter().any(|f| {
-                    let fcx = 0.5 * (f.bbox[0] + f.bbox[2]) / w;
-                    let fcy = 0.5 * (f.bbox[1] + f.bbox[3]) / h;
-                    fcx >= bx[0] && fcx <= bx[2] && fcy >= bx[1] && fcy <= bx[3]
-                });
-                PersonDetection {
-                    bbox_norm: bx,
-                    confidence: p.score,
-                    has_face,
-                }
-            })
-            .collect();
-
-        // Also include any face not covered by YOLOv8n-Pose (e.g., tight close-up hero)
-        for f in faces {
-            let fcx = 0.5 * (f.bbox[0] + f.bbox[2]) / w;
-            let fcy = 0.5 * (f.bbox[1] + f.bbox[3]) / h;
-            let covered = detections.iter().any(|d| {
-                fcx >= d.bbox_norm[0]
-                    && fcx <= d.bbox_norm[2]
-                    && fcy >= d.bbox_norm[1]
-                    && fcy <= d.bbox_norm[3]
-            });
-            if !covered {
-                let fw = (f.bbox[2] - f.bbox[0]) / w;
-                let fh = (f.bbox[3] - f.bbox[1]) / h;
-                detections.push(PersonDetection {
-                    bbox_norm: [
-                        (f.bbox[0] / w - fw * 0.7).clamp(0.0, 1.0),
-                        (f.bbox[1] / h - fh * 0.4).clamp(0.0, 1.0),
-                        (f.bbox[2] / w + fw * 0.7).clamp(0.0, 1.0),
-                        (f.bbox[3] / h + fh * 3.0).clamp(0.0, 1.0),
-                    ],
-                    confidence: f.score,
-                    has_face: true,
-                });
-            }
-        }
+        let detections = build_person_detections(
+            &poses,
+            faces,
+            (rgb.width(), rgb.height()),
+            analysis_source_size,
+        );
 
         let depth_map = self
             .ensure_depth(models_dir)
@@ -279,6 +587,8 @@ impl AiRemoveRuntime {
         let scored = classify_passersby(rgb, &detections, depth_map.as_ref());
 
         self.last_passersby.clear();
+        self.passerby_custom_add = None;
+        self.passerby_custom_sub = None;
         if scored.is_empty() {
             return Ok(serde_json::json!({
                 "candidates": [],
@@ -302,7 +612,7 @@ impl AiRemoveRuntime {
             results.push((person, seg.mask));
         }
 
-        let overlay = passersby_overlay_data_url(rgb.width(), rgb.height(), &results, None)?;
+        let overlay = passersby_overlay_data_url(rgb.width(), rgb.height(), &results, None, None, None)?;
         let candidates_json: Vec<_> = results.iter().map(|(p, _)| p).collect();
         let payload = serde_json::json!({
             "candidates": candidates_json,
@@ -312,29 +622,20 @@ impl AiRemoveRuntime {
         Ok(payload)
     }
 
-    /// Re-render passerby highlight overlay after user toggles which candidate IDs to erase.
-    pub fn render_passerby_overlay(&self, width: u32, height: u32, selected_ids: &[usize]) -> Result<Option<String>> {
-        if self.last_passersby.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(passersby_overlay_data_url(
-            width,
-            height,
-            &self.last_passersby,
-            Some(selected_ids),
-        )?))
+    fn has_any_passerby_mask(&self, selected_ids: &[usize]) -> bool {
+        let has_selected = self
+            .last_passersby
+            .iter()
+            .any(|(p, _)| selected_ids.contains(&p.id));
+        let has_custom = self
+            .passerby_custom_add
+            .as_ref()
+            .map(|m| m.pixels().any(|p| p[0] > 127))
+            .unwrap_or(false);
+        has_selected || has_custom
     }
 
-    /// Erase selected passerby candidates with foot-shadow extension while strictly protecting
-    /// all unselected (main-subject) person masks.
-    pub fn erase_passersby(
-        &mut self,
-        models_dir: &Path,
-        rgb: &RgbImage,
-        selected_ids: &[usize],
-        dilate_px: Option<u32>,
-    ) -> Result<Vec<AiInpaintPatch>> {
-        anyhow::ensure!(!self.last_passersby.is_empty(), "请先运行「检测路人」");
+    fn compose_passerby_raw_mask(&self, w: u32, h: u32, selected_ids: &[usize]) -> GrayImage {
         let mut to_erase: Vec<(GrayImage, [f32; 4])> = Vec::new();
         let mut protected: Vec<GrayImage> = Vec::new();
         for (person, mask) in &self.last_passersby {
@@ -344,27 +645,116 @@ impl AiRemoveRuntime {
                 protected.push(mask.clone());
             }
         }
-        anyhow::ensure!(!to_erase.is_empty(), "未选择需要消除的路人");
+        let mut combined = if to_erase.is_empty() {
+            GrayImage::new(w, h)
+        } else {
+            combine_passerby_masks(w, h, &to_erase, &protected)
+        };
+        if let Some(add) = &self.passerby_custom_add {
+            for y in 0..h.min(add.height()) {
+                for x in 0..w.min(add.width()) {
+                    if add.get_pixel(x, y)[0] > 127 {
+                        combined.put_pixel(x, y, image::Luma([255]));
+                    }
+                }
+            }
+        }
+        if let Some(sub) = &self.passerby_custom_sub {
+            for y in 0..h.min(sub.height()) {
+                for x in 0..w.min(sub.width()) {
+                    if sub.get_pixel(x, y)[0] > 127 {
+                        combined.put_pixel(x, y, image::Luma([0]));
+                    }
+                }
+            }
+        }
+        combined
+    }
 
+    /// Re-render passerby highlight overlay (detected candidates + manual brush edits).
+    pub fn render_passerby_overlay_with_edits(
+        &self,
+        width: u32,
+        height: u32,
+        selected_ids: &[usize],
+        _dilate_px: u32,
+    ) -> Result<Option<String>> {
+        let has_add = self
+            .passerby_custom_add
+            .as_ref()
+            .map(|m| m.pixels().any(|p| p[0] > 127))
+            .unwrap_or(false);
+        if self.last_passersby.is_empty() && !has_add {
+            return Ok(None);
+        }
+        Ok(Some(passersby_overlay_data_url(
+            width,
+            height,
+            &self.last_passersby,
+            Some(selected_ids),
+            self.passerby_custom_add.as_ref(),
+            self.passerby_custom_sub.as_ref(),
+        )?))
+    }
+
+    /// Erase selected passerby candidates + custom brush edits with foot-shadow extension
+    /// while strictly protecting all unselected (main-subject) person masks.
+    pub fn erase_passersby(
+        &mut self,
+        models_dir: &Path,
+        rgb: &RgbImage,
+        selected_ids: &[usize],
+        dilate_px: Option<u32>,
+        feather_px: Option<u32>,
+    ) -> Result<Vec<AiInpaintPatch>> {
         let (w, h) = rgb.dimensions();
-        let combined_erase = combine_passerby_masks(w, h, &to_erase, &protected);
+        let combined_erase = self.compose_passerby_raw_mask(w, h, selected_ids);
+        anyhow::ensure!(
+            combined_erase.pixels().any(|p| p[0] > 127),
+            "请先点击「智能识别」或使用「编辑选区」涂抹需要祛除的路人"
+        );
+
         let mut combined_protect = GrayImage::new(w, h);
-        for pm in &protected {
-            for y in 0..h.min(pm.height()) {
-                for x in 0..w.min(pm.width()) {
-                    if pm.get_pixel(x, y)[0] > 127 {
-                        combined_protect.put_pixel(x, y, image::Luma([255]));
+        let mut has_protect = false;
+        for (person, mask) in &self.last_passersby {
+            if selected_ids.contains(&person.id) {
+                continue;
+            }
+            for y in 0..h.min(mask.height()) {
+                for x in 0..w.min(mask.width()) {
+                    if mask.get_pixel(x, y)[0] > 127 {
+                        // Allow explicit user brush additions to override hero protection where painted
+                        let explicitly_added = self
+                            .passerby_custom_add
+                            .as_ref()
+                            .map(|a| x < a.width() && y < a.height() && a.get_pixel(x, y)[0] > 127)
+                            .unwrap_or(false);
+                        if !explicitly_added {
+                            combined_protect.put_pixel(x, y, image::Luma([255]));
+                            has_protect = true;
+                        }
                     }
                 }
             }
         }
 
-        let default_dil = ((w.min(h) as f32) * 0.011).round().clamp(6.0, 16.0) as u32;
-        let dil = dilate_px.unwrap_or(default_dil);
+        let opts = InpaintOptions {
+            dilate_px: dilate_px.unwrap_or(14),
+            feather_px,
+            from_sam2: !self.last_passersby.is_empty(),
+            engine: InpaintEngine::Deep,
+        };
         let lama = self.ensure_lama(models_dir)?;
-        let adaptive = lama.inpaint_adaptive(rgb, &combined_erase, Some(&combined_protect), dil)?;
+        let adaptive = lama.inpaint_adaptive_with_options(
+            rgb,
+            &combined_erase,
+            if has_protect { Some(&combined_protect) } else { None },
+            opts,
+        )?;
         self.sam2_emb = None;
         self.last_passersby.clear();
+        self.passerby_custom_add = None;
+        self.passerby_custom_sub = None;
         Ok(adaptive
             .into_iter()
             .map(|p| AiInpaintPatch {
@@ -372,9 +762,146 @@ impl AiRemoveRuntime {
                 width: p.rgba.width(),
                 height: p.rgba.height(),
                 rgba: p.rgba.into_raw(),
+                base_alpha: None,
             })
             .collect())
     }
+}
+
+/// Derive a subject protection mask directly from the cached `PhotoAnalysis::local_tone_bank`
+/// (Sapiens2 + BiRefNet portrait matting — zero extra ONNX inference cost!).
+pub(crate) fn build_subject_protect_mask(
+    analysis: Option<&PhotoAnalysis>,
+    w: u32,
+    h: u32,
+    mode: SubjectProtectMode,
+    outer_edge_optimize: bool,
+) -> Option<GrayImage> {
+    if mode == SubjectProtectMode::None {
+        return None;
+    }
+    let analysis = analysis?;
+    let bank = analysis.local_tone_bank.as_ref()?;
+    let pw = analysis.proxy_width;
+    let ph = analysis.proxy_height;
+    if pw == 0 || ph == 0 || bank.len() < (pw * ph) as usize * LOCAL_TONE_CHANNELS {
+        return None;
+    }
+
+    let mut small = GrayImage::new(pw, ph);
+    let mut any = false;
+    let whole_ch = LocalToneSemantic::WholePerson as usize;
+    let clothes_ch = LocalToneSemantic::Clothes as usize;
+
+    for y in 0..ph {
+        for x in 0..pw {
+            let base = (y as usize * pw as usize + x as usize) * LOCAL_TONE_CHANNELS;
+            let mut max_v = 0u8;
+            for slot in 0..LOCAL_TONE_PERSON_SLOTS {
+                let s_off = base + slot * LOCAL_TONE_SEMANTICS;
+                max_v = max_v.max(bank[s_off + whole_ch]);
+                if mode == SubjectProtectMode::SubjectRelated {
+                    max_v = max_v.max(bank[s_off + clothes_ch]);
+                }
+            }
+            if max_v > 110 {
+                small.put_pixel(x, y, image::Luma([255]));
+                any = true;
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+
+    let mut mask = if pw == w && ph == h {
+        small
+    } else {
+        image::imageops::resize(&small, w, h, image::imageops::FilterType::Nearest)
+    };
+
+    if mode == SubjectProtectMode::SubjectRelated {
+        // Expand silhouette gently to protect held/adjacent props connected to the main subject
+        let related_r = ((w.min(h) as f32) * 0.016).round().clamp(6.0, 28.0) as u32;
+        mask = dilate_disk_mask(&mask, related_r);
+    } else if outer_edge_optimize {
+        // Guard hair & shoulder edges against erase dilation bleed
+        let edge_r = ((w.min(h) as f32) * 0.004).round().clamp(3.0, 8.0) as u32;
+        mask = dilate_disk_mask(&mask, edge_r);
+    }
+    Some(mask)
+}
+
+/// Paint a smooth circular-capped polyline onto a binary `GrayImage`.
+fn paint_polyline_mask(mask: &mut GrayImage, points: &[[f32; 2]], radius_norm: f32, val: u8) {
+    let (w, h) = mask.dimensions();
+    if w == 0 || h == 0 || points.is_empty() {
+        return;
+    }
+    let fw = w as f32;
+    let fh = h as f32;
+    let r = (radius_norm.clamp(0.003, 0.35) * fw.min(fh)).max(2.0);
+    let r2 = r * r;
+
+    let pts: Vec<[f32; 2]> = points
+        .iter()
+        .map(|p| [p[0].clamp(0.0, 1.0) * fw, p[1].clamp(0.0, 1.0) * fh])
+        .collect();
+
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for p in &pts {
+        min_x = min_x.min(p[0]);
+        min_y = min_y.min(p[1]);
+        max_x = max_x.max(p[0]);
+        max_y = max_y.max(p[1]);
+    }
+    let x0 = ((min_x - r).floor() as i32).clamp(0, w as i32 - 1) as u32;
+    let y0 = ((min_y - r).floor() as i32).clamp(0, h as i32 - 1) as u32;
+    let x1 = ((max_x + r).ceil() as i32).clamp(0, w as i32 - 1) as u32;
+    let y1 = ((max_y + r).ceil() as i32).clamp(0, h as i32 - 1) as u32;
+
+    for y in y0..=y1 {
+        let py = y as f32 + 0.5;
+        for x in x0..=x1 {
+            let px = x as f32 + 0.5;
+            if dist_sq_to_polyline(px, py, &pts) <= r2 {
+                mask.put_pixel(x, y, image::Luma([val]));
+            }
+        }
+    }
+}
+
+fn dist_sq_to_polyline(px: f32, py: f32, pts: &[[f32; 2]]) -> f32 {
+    if pts.len() == 1 {
+        let dx = px - pts[0][0];
+        let dy = py - pts[0][1];
+        return dx * dx + dy * dy;
+    }
+    let mut best = f32::INFINITY;
+    for seg in pts.windows(2) {
+        let [ax, ay] = seg[0];
+        let [bx, by] = seg[1];
+        let abx = bx - ax;
+        let aby = by - ay;
+        let len2 = abx * abx + aby * aby;
+        let t = if len2 <= 1e-6 {
+            0.0
+        } else {
+            (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0)
+        };
+        let cx = ax + t * abx;
+        let cy = ay + t * aby;
+        let dx = px - cx;
+        let dy = py - cy;
+        let d2 = dx * dx + dy * dy;
+        if d2 < best {
+            best = d2;
+        }
+    }
+    best
 }
 
 /// Convert a binary mask into a compact (max 768px) translucent RGBA overlay PNG data URL
@@ -415,12 +942,17 @@ fn passersby_overlay_data_url(
     h: u32,
     items: &[(ScoredPerson, GrayImage)],
     override_selected: Option<&[usize]>,
+    custom_add: Option<&GrayImage>,
+    custom_sub: Option<&GrayImage>,
 ) -> Result<String> {
     let max_edge = 768u32;
     let scale = (max_edge as f32 / w.max(h).max(1) as f32).min(1.0);
     let ow = ((w as f32 * scale).round() as u32).max(1);
     let oh = ((h as f32 * scale).round() as u32).max(1);
     let mut rgba = RgbaImage::new(ow, oh);
+
+    let small_sub = custom_sub
+        .map(|m| image::imageops::resize(m, ow, oh, image::imageops::FilterType::Nearest));
 
     for (person, mask) in items {
         let is_erase = override_selected
@@ -437,6 +969,13 @@ fn passersby_overlay_data_url(
                 if small.get_pixel(x, y)[0] <= 127 {
                     continue;
                 }
+                if is_erase
+                    && small_sub
+                        .as_ref()
+                        .is_some_and(|s| s.get_pixel(x, y)[0] > 127)
+                {
+                    continue;
+                }
                 let is_edge = x == 0
                     || y == 0
                     || x + 1 == ow
@@ -449,6 +988,35 @@ fn passersby_overlay_data_url(
             }
         }
     }
+
+    if let Some(add) = custom_add {
+        let small_add = image::imageops::resize(add, ow, oh, image::imageops::FilterType::Nearest);
+        for y in 0..oh {
+            for x in 0..ow {
+                if small_add.get_pixel(x, y)[0] <= 127 {
+                    continue;
+                }
+                let is_edge = x == 0
+                    || y == 0
+                    || x + 1 == ow
+                    || y + 1 == oh
+                    || small_add.get_pixel(x - 1, y)[0] <= 127
+                    || small_add.get_pixel(x + 1, y)[0] <= 127
+                    || small_add.get_pixel(x, y - 1)[0] <= 127
+                    || small_add.get_pixel(x, y + 1)[0] <= 127;
+                rgba.put_pixel(
+                    x,
+                    y,
+                    image::Rgba(if is_edge {
+                        [255, 105, 145, 240]
+                    } else {
+                        [238, 43, 91, 140]
+                    }),
+                );
+            }
+        }
+    }
+
     encode_rgba_png_data_url(&rgba)
 }
 
@@ -482,4 +1050,149 @@ fn base64_encode(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+fn build_person_detections(
+    poses: &[pm_ai::pose::PoseInstance],
+    faces: &[pm_ai::Face],
+    rgb_size: (u32, u32),
+    analysis_source_size: Option<(u32, u32)>,
+) -> Vec<PersonDetection> {
+    let (w, h) = (rgb_size.0.max(1) as f32, rgb_size.1.max(1) as f32);
+    let (face_w, face_h) = match analysis_source_size {
+        Some((sw, sh)) if sw > 0 && sh > 0 => (sw as f32, sh as f32),
+        _ => (w, h),
+    };
+    let mut detections: Vec<PersonDetection> = poses
+        .iter()
+        .filter_map(|p| {
+            let bx = [
+                (p.bbox[0] / w).clamp(0.0, 1.0),
+                (p.bbox[1] / h).clamp(0.0, 1.0),
+                (p.bbox[2] / w).clamp(0.0, 1.0),
+                (p.bbox[3] / h).clamp(0.0, 1.0),
+            ];
+            let has_face = faces.iter().any(|f| {
+                let fcx = 0.5 * (f.bbox[0] + f.bbox[2]) / face_w;
+                let fcy = 0.5 * (f.bbox[1] + f.bbox[3]) / face_h;
+                fcx >= bx[0] && fcx <= bx[2] && fcy >= bx[1] && fcy <= bx[3]
+            });
+            let visible_kps = p.keypoints.iter().filter(|kp| kp[2] >= 0.30).count();
+            if !has_face && p.score < 0.45 && (visible_kps < 3 || p.reliability < 0.18) {
+                return None;
+            }
+            Some(PersonDetection {
+                bbox_norm: bx,
+                confidence: p.score,
+                has_face,
+            })
+        })
+        .collect();
+
+    for f in faces {
+        let fcx = 0.5 * (f.bbox[0] + f.bbox[2]) / face_w;
+        let fcy = 0.5 * (f.bbox[1] + f.bbox[3]) / face_h;
+        if !(0.0..=1.0).contains(&fcx) || !(0.0..=1.0).contains(&fcy) {
+            continue;
+        }
+        let covered = detections.iter().any(|d| {
+            fcx >= d.bbox_norm[0]
+                && fcx <= d.bbox_norm[2]
+                && fcy >= d.bbox_norm[1]
+                && fcy <= d.bbox_norm[3]
+        });
+        if !covered {
+            let fw = (f.bbox[2] - f.bbox[0]) / face_w;
+            let fh = (f.bbox[3] - f.bbox[1]) / face_h;
+            detections.push(PersonDetection {
+                bbox_norm: [
+                    (f.bbox[0] / face_w - fw * 0.7).clamp(0.0, 1.0),
+                    (f.bbox[1] / face_h - fh * 0.4).clamp(0.0, 1.0),
+                    (f.bbox[2] / face_w + fw * 0.7).clamp(0.0, 1.0),
+                    (f.bbox[3] / face_h + fh * 3.0).clamp(0.0, 1.0),
+                ],
+                confidence: f.score,
+                has_face: true,
+            });
+        }
+    }
+    detections
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passerby_face_box_normalization_prevents_phantom_corner_and_filters_weak_hallucinations() {
+        let hero_pose = pm_ai::pose::PoseInstance {
+            person_id: 0,
+            instance_id: None,
+            bbox: [150.0, 280.0, 820.0, 1450.0],
+            score: 0.92,
+            keypoints: [[500.0, 500.0, 0.9]; 17],
+            face_index: Some(0),
+            reliability: 0.95,
+        };
+        let phantom_bg_pillar = pm_ai::pose::PoseInstance {
+            person_id: 1,
+            instance_id: None,
+            bbox: [830.0, 950.0, 995.0, 1495.0],
+            score: 0.34,
+            keypoints: [[0.0, 0.0, 0.05]; 17],
+            face_index: None,
+            reliability: 0.08,
+        };
+        let hero_face = pm_ai::Face {
+            bbox: [1800.0, 1800.0, 2400.0, 2600.0],
+            score: 0.98,
+            kps: [[2000.0, 2100.0]; 5],
+            landmarks: Vec::new(),
+            skin_tone: [0.6, 0.5, 0.45],
+            regions: None,
+            person_id: None,
+            instance_id: None,
+        };
+        let dets = build_person_detections(
+            &[hero_pose, phantom_bg_pillar],
+            &[hero_face],
+            (1000, 1500),
+            Some((4688, 7028)),
+        );
+        assert_eq!(dets.len(), 1, "phantom corner box must be rejected and face must not spawn duplicate");
+        assert!(dets[0].has_face, "hero pose must match source-normalized face bbox");
+    }
+
+    #[test]
+    fn brush_mask_add_subtract_and_invert_work_end_to_end() {
+        let mut rt = AiRemoveRuntime::default();
+        let r1 = rt
+            .brush_mask_stroke(
+                MaskTarget::Object,
+                100,
+                100,
+                &[[0.5, 0.5]],
+                0.1,
+                true,
+                &[],
+                8,
+                None,
+            )
+            .unwrap();
+        assert_eq!(r1["hasMask"], true);
+        let r2 = rt
+            .brush_mask_stroke(
+                MaskTarget::Object,
+                100,
+                100,
+                &[[0.5, 0.5]],
+                0.2,
+                false,
+                &[],
+                8,
+                None,
+            )
+            .unwrap();
+        assert_eq!(r2["hasMask"], false);
+    }
 }

@@ -74,7 +74,7 @@ export const ColorGradingPanel: React.FC<ColorWheelProps> = ({ params, onChange 
             className="absolute inset-[10px] rounded-full pointer-events-none"
             style={{
               background:
-                'radial-gradient(circle, #1A1A1C 0%, #1A1A1C 76%, transparent 78%), conic-gradient(from 90deg, #ff3b3b, #ff45d8, #5c6bff, #38e2ff, #45e86a, #ffe245, #ff3b3b)',
+                'radial-gradient(circle, var(--pm-wheel-core) 0%, var(--pm-wheel-core) 76%, transparent 78%), conic-gradient(from 90deg, #ff3b3b, #ff45d8, #5c6bff, #38e2ff, #45e86a, #ffe245, #ff3b3b)',
               padding: '4px',
             }}
           />
@@ -103,10 +103,10 @@ export const ColorGradingPanel: React.FC<ColorWheelProps> = ({ params, onChange 
             }}
             onDoubleClick={() => setWheel(0, 0, 0, true)}
           >
-            <circle cx="64" cy="64" r="52" fill="none" stroke="rgba(255,255,255,0.16)" strokeWidth="1" />
-            <line x1="64" y1="12" x2="64" y2="116" stroke="rgba(255,255,255,0.12)" strokeWidth="1" />
-            <line x1="12" y1="64" x2="116" y2="64" stroke="rgba(255,255,255,0.12)" strokeWidth="1" />
-            <line x1="64" y1="64" x2={cx} y2={cy} stroke="rgba(255,255,255,0.65)" strokeWidth="1.2" />
+            <circle cx="64" cy="64" r="52" fill="none" stroke="var(--pm-wheel-line)" strokeWidth="1" />
+            <line x1="64" y1="12" x2="64" y2="116" stroke="var(--pm-wheel-line)" strokeWidth="1" />
+            <line x1="12" y1="64" x2="116" y2="64" stroke="var(--pm-wheel-line)" strokeWidth="1" />
+            <line x1="64" y1="64" x2={cx} y2={cy} stroke="var(--pm-wheel-ray)" strokeWidth="1.2" />
             <circle cx={cx} cy={cy} r="4" fill="#FFFFFF" stroke="#18181A" strokeWidth="1.5" />
           </svg>
         </div>

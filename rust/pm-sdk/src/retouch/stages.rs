@@ -3,6 +3,145 @@ use super::*;
 pub(super) fn stage_matches(stage: &Option<Stage>, upstream: &[f32]) -> bool {
     stage.as_ref().is_some_and(|s| s.upstream == upstream)
 }
+
+/// Apply a single full-frame tiled stage onto `source` at pixel-channel `offset`,
+/// reading its skin mask slot declaratively from [`StageSpec`].
+pub(super) fn apply_single_full_stage_slice(
+    source: &mut [f32],
+    stage_idx: usize,
+    stage: &mut Option<Stage>,
+    skin_masks: &mut [Option<Pixels>; 2],
+    degree: f32,
+    offset: usize,
+) -> Result<()> {
+    anyhow::ensure!(
+        degree.is_finite() && (0.0..=100.0).contains(&degree),
+        "invalid retouch degree"
+    );
+    if degree == 0.0 {
+        return Ok(());
+    }
+    let st = stage.as_mut().context("missing retouch stage endpoint")?;
+    let StageData::Full(ep) = &mut st.data else {
+        return Ok(());
+    };
+    let mut disk_endpoint = Vec::new();
+    let ep_slice: &[f32] = match ep {
+        Pixels::Memory(v) => {
+            anyhow::ensure!(
+                offset <= v.len() && source.len() <= v.len() - offset,
+                "retouch delta read outside extent"
+            );
+            &v[offset..offset + source.len()]
+        }
+        Pixels::Disk { .. } => {
+            disk_endpoint.resize(source.len(), 0.0);
+            ep.read(offset, &mut disk_endpoint)?;
+            &disk_endpoint
+        }
+    };
+    let deg = degree / 100.0;
+    let mask_slot = StageId::from_index(stage_idx).and_then(|id| match id.spec().exec {
+        ExecKind::TiledFullFrame { mask_slot } => Some(mask_slot.index()),
+        ExecKind::RoiPatch { .. } => None,
+    });
+    let mut disk_mask = Vec::new();
+    if let Some(mask) = mask_slot.and_then(|slot| skin_masks[slot].as_mut()) {
+        let mask_off = offset / 3;
+        let mask_len = source.len() / 3;
+        let m_slice: &[f32] = match mask {
+            Pixels::Memory(v) => {
+                anyhow::ensure!(
+                    mask_off <= v.len() && mask_len <= v.len() - mask_off,
+                    "retouch mask read outside extent"
+                );
+                &v[mask_off..mask_off + mask_len]
+            }
+            Pixels::Disk { .. } => {
+                disk_mask.resize(mask_len, 0.0);
+                mask.read(mask_off, &mut disk_mask)?;
+                &disk_mask
+            }
+        };
+        const CHUNK_PX: usize = 8192;
+        source
+            .par_chunks_mut(CHUNK_PX * 3)
+            .zip(ep_slice.par_chunks(CHUNK_PX * 3))
+            .zip(m_slice.par_chunks(CHUNK_PX))
+            .for_each(|((s_chunk, e_chunk), m_chunk)| {
+                for ((s, e), &m) in s_chunk
+                    .chunks_exact_mut(3)
+                    .zip(e_chunk.chunks_exact(3))
+                    .zip(m_chunk)
+                {
+                    if m > 0.0 {
+                        let ratio = (deg * m).clamp(0.0, 1.0);
+                        s[0] = (s[0] + (e[0] - s[0]) * ratio).clamp(0.0, 1.0);
+                        s[1] = (s[1] + (e[1] - s[1]) * ratio).clamp(0.0, 1.0);
+                        s[2] = (s[2] + (e[2] - s[2]) * ratio).clamp(0.0, 1.0);
+                    }
+                }
+            });
+    } else if degree == 100.0 {
+        source.copy_from_slice(ep_slice);
+    } else {
+        const CHUNK_F: usize = 16384;
+        source
+            .par_chunks_mut(CHUNK_F)
+            .zip(ep_slice.par_chunks(CHUNK_F))
+            .for_each(|(s_chunk, e_chunk)| {
+                for (s, &e) in s_chunk.iter_mut().zip(e_chunk) {
+                    *s = (*s + (e - *s) * deg).clamp(0.0, 1.0);
+                }
+            });
+    }
+    Ok(())
+}
+
+/// Apply ANY single stage (Full Tiled OR Sparse ROI) in-place onto a full-frame `rgb` buffer.
+pub(super) fn apply_single_stage_mem(
+    rgb: &mut [f32],
+    width: usize,
+    stage_idx: usize,
+    stage: &mut Option<Stage>,
+    skin_masks: &mut [Option<Pixels>; 2],
+    strengths: &[f32; COUNT],
+    sub: SparseSubParams,
+    view: View,
+    strict_upstream: bool,
+) -> Result<()> {
+    let degree = strengths[stage_idx];
+    anyhow::ensure!(
+        degree.is_finite() && (0.0..=100.0).contains(&degree),
+        "invalid retouch degree"
+    );
+    if degree == 0.0 {
+        return Ok(());
+    }
+    if strict_upstream {
+        let st = stage.as_ref().context("missing retouch stage endpoint")?;
+        let expected = feature_upstream_for_view(strengths, sub.wocan_keep, stage_idx, view);
+        anyhow::ensure!(
+            st.upstream == expected,
+            "stale downstream retouch endpoint"
+        );
+    }
+    let is_full = matches!(stage.as_ref().map(|s| &s.data), Some(StageData::Full(_)));
+    if is_full {
+        apply_single_full_stage_slice(rgb, stage_idx, stage, skin_masks, degree, 0)
+    } else if let Some(Stage {
+        data: StageData::Sparse(patches),
+        ..
+    }) = stage.as_ref()
+    {
+        apply_sparse_patches(rgb, width, stage_idx, patches, degree, sub);
+        Ok(())
+    } else {
+        anyhow::bail!("missing retouch stage endpoint");
+    }
+}
+
+#[cfg(test)]
 pub(super) fn apply_full_stages(
     source: &mut [f32],
     stages: &mut [Option<Stage>],
@@ -12,6 +151,8 @@ pub(super) fn apply_full_stages(
 ) -> Result<()> {
     apply_full_stages_inner(source, stages, skin_masks, strengths, offset, true)
 }
+
+#[cfg(test)]
 pub(super) fn apply_full_stages_inner(
     source: &mut [f32],
     stages: &mut [Option<Stage>],
@@ -20,8 +161,6 @@ pub(super) fn apply_full_stages_inner(
     offset: usize,
     strict_upstream: bool,
 ) -> Result<()> {
-    let mut disk_endpoint = Vec::new();
-    let mut disk_mask = Vec::new();
     for (i, degree) in strengths.iter().copied().enumerate() {
         anyhow::ensure!(
             degree.is_finite() && (0.0..=100.0).contains(&degree),
@@ -30,90 +169,329 @@ pub(super) fn apply_full_stages_inner(
         if degree == 0.0 {
             continue;
         }
-        let stage = stages[i]
-            .as_mut()
-            .context("missing retouch stage endpoint")?;
         if strict_upstream {
+            let st = stages[i].as_ref().context("missing retouch stage endpoint")?;
             let expected = stage_upstream(strengths, i);
             anyhow::ensure!(
-                stage.upstream.as_slice() == expected,
+                st.upstream.as_slice() == expected,
                 "stale downstream retouch endpoint"
             );
         }
-        let StageData::Full(ep) = &mut stage.data else {
-            continue;
-        };
-        let ep_slice: &[f32] = match ep {
-            Pixels::Memory(v) => {
-                anyhow::ensure!(
-                    offset <= v.len() && source.len() <= v.len() - offset,
-                    "retouch delta read outside extent"
-                );
-                &v[offset..offset + source.len()]
-            }
-            Pixels::Disk { .. } => {
-                disk_endpoint.resize(source.len(), 0.0);
-                ep.read(offset, &mut disk_endpoint)?;
-                &disk_endpoint
-            }
-        };
-        let deg = degree / 100.0;
-        if let Some(mask) = match i {
-            0 | 1 => skin_masks[0].as_mut(),
-            2 => skin_masks[1].as_mut(),
-            _ => None,
-        } {
-            let mask_off = offset / 3;
-            let mask_len = source.len() / 3;
-            let m_slice: &[f32] = match mask {
-                Pixels::Memory(v) => {
-                    anyhow::ensure!(
-                        mask_off <= v.len() && mask_len <= v.len() - mask_off,
-                        "retouch mask read outside extent"
-                    );
-                    &v[mask_off..mask_off + mask_len]
-                }
-                Pixels::Disk { .. } => {
-                    disk_mask.resize(mask_len, 0.0);
-                    mask.read(mask_off, &mut disk_mask)?;
-                    &disk_mask
-                }
-            };
-            const CHUNK_PX: usize = 8192;
-            source
-                .par_chunks_mut(CHUNK_PX * 3)
-                .zip(ep_slice.par_chunks(CHUNK_PX * 3))
-                .zip(m_slice.par_chunks(CHUNK_PX))
-                .for_each(|((s_chunk, e_chunk), m_chunk)| {
-                    for ((s, e), &m) in s_chunk
-                        .chunks_exact_mut(3)
-                        .zip(e_chunk.chunks_exact(3))
-                        .zip(m_chunk)
-                    {
-                        if m > 0.0 {
-                            let ratio = (deg * m).clamp(0.0, 1.0);
-                            s[0] = (s[0] + (e[0] - s[0]) * ratio).clamp(0.0, 1.0);
-                            s[1] = (s[1] + (e[1] - s[1]) * ratio).clamp(0.0, 1.0);
-                            s[2] = (s[2] + (e[2] - s[2]) * ratio).clamp(0.0, 1.0);
-                        }
-                    }
-                });
-        } else if degree == 100.0 {
-            source.copy_from_slice(ep_slice);
-        } else {
-            const CHUNK_F: usize = 16384;
-            source
-                .par_chunks_mut(CHUNK_F)
-                .zip(ep_slice.par_chunks(CHUNK_F))
-                .for_each(|(s_chunk, e_chunk)| {
-                    for (s, &e) in s_chunk.iter_mut().zip(e_chunk) {
-                        *s = (*s + (e - *s) * deg).clamp(0.0, 1.0);
-                    }
-                });
-        }
+        apply_single_full_stage_slice(source, i, &mut stages[i], skin_masks, degree, offset)?;
     }
     Ok(())
 }
+/// Blend a single row (`ly` within `patch`, spanning `lx_start..lx_end`) of a sparse delta patch
+/// into `rgb_row`, where `lx = lx_start` maps to `rgb_row[dst_x0 * 3..]`.
+#[inline]
+fn apply_sparse_patch_row(
+    rgb_row: &mut [f32],
+    dst_x0: usize,
+    stage_idx: usize,
+    patch: &SparseDeltaPatch,
+    ly: usize,
+    pw: usize,
+    lx_start: usize,
+    lx_end: usize,
+    deg: f32,
+    wk: f32,
+    sub: SparseSubParams,
+) {
+    let src_row = ly * pw * 3;
+    let m_row = ly * pw;
+    if stage_idx == StageId::BlemishMultiHead.index() {
+        if let Some(mm) = patch.multihead_masks.as_deref() {
+            let a_val = sub.blemish_acne.clamp(0.0, 1.0);
+            let f_val = sub.blemish_spot.clamp(0.0, 1.0);
+            let t_val = sub.blemish_texture.clamp(0.0, 1.0);
+            let hf = if t_val > 0.0 {
+                patch.high_freq_rgb.as_deref()
+            } else {
+                None
+            };
+            for lx in lx_start..lx_end {
+                let s = src_row + lx * 3;
+                let bm = mm[s];
+                let am = mm[s + 1];
+                let fm = mm[s + 2];
+                let base_u = am.max(fm);
+                let rem = (bm - base_u).max(0.0);
+                let alpha = (deg * ((am * a_val).max(fm * f_val) + rem * (a_val * f_val))).clamp(0.0, 1.0);
+                if alpha > 1e-4 {
+                    let d = (dst_x0 + (lx - lx_start)) * 3;
+                    let mut rr = rgb_row[d] + patch.delta[s] * alpha;
+                    let mut gg = rgb_row[d + 1] + patch.delta[s + 1] * alpha;
+                    let mut bb = rgb_row[d + 2] + patch.delta[s + 2] * alpha;
+                    if let Some(hf_buf) = hf {
+                        let tw = 0.45 * t_val * alpha;
+                        rr += hf_buf[s] * tw;
+                        gg += hf_buf[s + 1] * tw;
+                        bb += hf_buf[s + 2] * tw;
+                    }
+                    rgb_row[d] = rr.clamp(0.0, 1.0);
+                    rgb_row[d + 1] = gg.clamp(0.0, 1.0);
+                    rgb_row[d + 2] = bb.clamp(0.0, 1.0);
+                }
+            }
+            return;
+        }
+    }
+    if stage_idx == StageId::Sxb.index() {
+        // Double-chin (`sxb`):
+        // - `sxb_master` + `sxb_cd` (`祛除程度`): smoothly boosts crease/bulge removal up to 1.55x
+        //   even when master `retouch_sxb == 100`, or drives removal standalone when master == 0.
+        // - `sxb_yy` (`阴影程度`): sculpts a warm skin-preserving submental jawline shadow along
+        //   the cached mandible contour (`patch.wocan_mask`), working both standalone and with removal.
+        let rem = if sub.sxb_master > 0.0 {
+            sub.sxb_master * (1.0 + 0.55 * sub.sxb_cd)
+        } else {
+            sub.sxb_cd
+        };
+        let yy = sub.sxb_yy.clamp(0.0, 1.0);
+        let jmask = if yy > 0.0 {
+            patch.wocan_mask.as_deref()
+        } else {
+            None
+        };
+        for lx in lx_start..lx_end {
+            let d = (dst_x0 + (lx - lx_start)) * 3;
+            let s = src_row + lx * 3;
+            let mut rr = rgb_row[d];
+            let mut gg = rgb_row[d + 1];
+            let mut bb = rgb_row[d + 2];
+            let mut touched = false;
+            if rem > 0.0 {
+                let dr = patch.delta[s];
+                let dg = patch.delta[s + 1];
+                let db = patch.delta[s + 2];
+                if dr != 0.0 || dg != 0.0 || db != 0.0 {
+                    rr = (rr + dr * rem).clamp(0.0, 1.0);
+                    gg = (gg + dg * rem).clamp(0.0, 1.0);
+                    bb = (bb + db * rem).clamp(0.0, 1.0);
+                    touched = true;
+                }
+            }
+            if let Some(jm) = jmask {
+                let sw = (yy * jm[m_row + lx]).clamp(0.0, 1.0);
+                if sw > 1e-4 {
+                    rr = (rr * (1.0 - sw * 0.22)).clamp(0.0, 1.0);
+                    gg = (gg * (1.0 - sw * 0.25)).clamp(0.0, 1.0);
+                    bb = (bb * (1.0 - sw * 0.27)).clamp(0.0, 1.0);
+                    touched = true;
+                }
+            }
+            if touched {
+                rgb_row[d] = rr;
+                rgb_row[d + 1] = gg;
+                rgb_row[d + 2] = bb;
+            }
+        }
+    } else if (stage_idx == StageId::Flw.index()
+        && patch.body_mask.is_none()
+        && (sub.flw_left > 0.0 || sub.flw_right > 0.0))
+        || (stage_idx == StageId::Sypt.index()
+            && patch.body_mask.is_none()
+            && (sub.sypt_left > 0.0 || sub.sypt_right > 0.0))
+    {
+        let (left_deg, right_deg) = if stage_idx == StageId::Flw.index() {
+            (sub.flw_left, sub.flw_right)
+        } else {
+            (sub.sypt_left, sub.sypt_right)
+        };
+        let smask = patch.wocan_mask.as_deref();
+        for lx in lx_start..lx_end {
+            let s = src_row + lx * 3;
+            let dr = patch.delta[s];
+            let dg = patch.delta[s + 1];
+            let db = patch.delta[s + 2];
+            if dr != 0.0 || dg != 0.0 || db != 0.0 {
+                let eff = if let Some(sm) = smask {
+                    let sr = sm[m_row + lx].clamp(0.0, 1.0);
+                    (left_deg * (1.0 - sr) + right_deg * sr).clamp(0.0, 1.0)
+                } else {
+                    deg
+                };
+                if eff > 1e-4 {
+                    let d = (dst_x0 + (lx - lx_start)) * 3;
+                    rgb_row[d] = (rgb_row[d] + dr * eff).clamp(0.0, 1.0);
+                    rgb_row[d + 1] = (rgb_row[d + 1] + dg * eff).clamp(0.0, 1.0);
+                    rgb_row[d + 2] = (rgb_row[d + 2] + db * eff).clamp(0.0, 1.0);
+                }
+            }
+        }
+    } else if stage_idx == StageId::Qhq.index() || stage_idx == StageId::Qhz.index() {
+        let hp = sub.huxu_protect.clamp(0.0, 1.0);
+        let bcore = if hp > 0.005 {
+            patch.wocan_mask.as_deref()
+        } else {
+            None
+        };
+        for lx in lx_start..lx_end {
+            let s = src_row + lx * 3;
+            let dr = patch.delta[s];
+            let dg = patch.delta[s + 1];
+            let db = patch.delta[s + 2];
+            if dr != 0.0 || dg != 0.0 || db != 0.0 {
+                let eff = if let Some(bc) = bcore {
+                    deg * (1.0 - 0.88 * hp * bc[m_row + lx]).clamp(0.0, 1.0)
+                } else {
+                    deg
+                };
+                if eff > 1e-4 {
+                    let d = (dst_x0 + (lx - lx_start)) * 3;
+                    rgb_row[d] = (rgb_row[d] + dr * eff).clamp(0.0, 1.0);
+                    rgb_row[d + 1] = (rgb_row[d + 1] + dg * eff).clamp(0.0, 1.0);
+                    rgb_row[d + 2] = (rgb_row[d + 2] + db * eff).clamp(0.0, 1.0);
+                }
+            }
+        }
+    } else if (stage_idx == StageId::ClothesCoarse.index()
+        && (sub.clothes_coarse_top > 0.0 || sub.clothes_coarse_bottom > 0.0))
+        || (stage_idx == StageId::ClothesDetail.index()
+            && (sub.clothes_detail_top > 0.0 || sub.clothes_detail_bottom > 0.0))
+    {
+        let (top_deg, bot_deg) = if stage_idx == StageId::ClothesCoarse.index() {
+            (sub.clothes_coarse_top, sub.clothes_coarse_bottom)
+        } else {
+            (sub.clothes_detail_top, sub.clothes_detail_bottom)
+        };
+        let smask = patch.wocan_mask.as_deref();
+        let bmask = patch.body_mask.as_deref();
+        for lx in lx_start..lx_end {
+            let eff_deg = if let Some(sm) = smask {
+                let sv = sm[m_row + lx].clamp(0.0, 1.0);
+                (top_deg * (1.0 - sv) + bot_deg * sv).clamp(0.0, 1.0)
+            } else {
+                deg
+            };
+            if eff_deg <= 1e-4 {
+                continue;
+            }
+            let ratio = if let Some(bm) = bmask {
+                let m = bm[m_row + lx];
+                let denom = (2.0 * m).clamp(0.0, 1.0);
+                if denom > 0.0 {
+                    (2.0 * m * eff_deg).clamp(0.0, 1.0) / denom
+                } else {
+                    0.0
+                }
+            } else {
+                eff_deg
+            };
+            if ratio > 1e-4 {
+                let d = (dst_x0 + (lx - lx_start)) * 3;
+                let s = src_row + lx * 3;
+                rgb_row[d] = (rgb_row[d] + patch.delta[s] * ratio).clamp(0.0, 1.0);
+                rgb_row[d + 1] = (rgb_row[d + 1] + patch.delta[s + 1] * ratio).clamp(0.0, 1.0);
+                rgb_row[d + 2] = (rgb_row[d + 2] + patch.delta[s + 2] * ratio).clamp(0.0, 1.0);
+            }
+        }
+    } else if let Some(bmask) = &patch.body_mask {
+        for lx in lx_start..lx_end {
+            let m = bmask[m_row + lx];
+            let denom = (2.0 * m).clamp(0.0, 1.0);
+            if denom > 0.0 {
+                let ratio = (2.0 * m * deg).clamp(0.0, 1.0) / denom;
+                let d = (dst_x0 + (lx - lx_start)) * 3;
+                let s = src_row + lx * 3;
+                rgb_row[d] = (rgb_row[d] + patch.delta[s] * ratio).clamp(0.0, 1.0);
+                rgb_row[d + 1] = (rgb_row[d + 1] + patch.delta[s + 1] * ratio).clamp(0.0, 1.0);
+                rgb_row[d + 2] = (rgb_row[d + 2] + patch.delta[s + 2] * ratio).clamp(0.0, 1.0);
+            }
+        }
+    } else if let Some(wmask) = patch.wocan_mask.as_deref().filter(|_| wk > 0.0) {
+        for lx in lx_start..lx_end {
+            let s = src_row + lx * 3;
+            let dr = patch.delta[s];
+            let dg = patch.delta[s + 1];
+            let db = patch.delta[s + 2];
+            if dr != 0.0 || dg != 0.0 || db != 0.0 {
+                let eff = deg * (1.0 - wk * wmask[m_row + lx]).clamp(0.0, 1.0);
+                if eff > 0.0 {
+                    let d = (dst_x0 + (lx - lx_start)) * 3;
+                    rgb_row[d] = (rgb_row[d] + dr * eff).clamp(0.0, 1.0);
+                    rgb_row[d + 1] = (rgb_row[d + 1] + dg * eff).clamp(0.0, 1.0);
+                    rgb_row[d + 2] = (rgb_row[d + 2] + db * eff).clamp(0.0, 1.0);
+                }
+            }
+        }
+    } else {
+        for lx in lx_start..lx_end {
+            let s = src_row + lx * 3;
+            let dr = patch.delta[s];
+            let dg = patch.delta[s + 1];
+            let db = patch.delta[s + 2];
+            if dr != 0.0 || dg != 0.0 || db != 0.0 {
+                let d = (dst_x0 + (lx - lx_start)) * 3;
+                rgb_row[d] = (rgb_row[d] + dr * deg).clamp(0.0, 1.0);
+                rgb_row[d + 1] = (rgb_row[d + 1] + dg * deg).clamp(0.0, 1.0);
+                rgb_row[d + 2] = (rgb_row[d + 2] + db * deg).clamp(0.0, 1.0);
+            }
+        }
+    }
+}
+
+pub(super) fn apply_sparse_patches(
+    rgb: &mut [f32],
+    width: usize,
+    stage_idx: usize,
+    patches: &[SparseDeltaPatch],
+    degree: f32,
+    sub: SparseSubParams,
+) {
+    let deg = degree / 100.0;
+    let wk = sub.wocan_keep.clamp(0.0, 1.0);
+    let row_stride = width * 3;
+    for patch in patches {
+        let [l, t, r, b] = patch.rect;
+        let pw = (r - l) as usize;
+        let ph = (b - t) as usize;
+        if pw == 0 || ph == 0 {
+            continue;
+        }
+        let l_off = l as usize;
+        for ly in 0..ph {
+            let row_start = (t as usize + ly) * row_stride;
+            let dst_row = &mut rgb[row_start..row_start + row_stride];
+            apply_sparse_patch_row(
+                dst_row, l_off, stage_idx, patch, ly, pw, 0, pw, deg, wk, sub,
+            );
+        }
+    }
+}
+
+pub(super) fn apply_sparse_patches_row(
+    rgb_row: &mut [f32],
+    row_y: u32,
+    x_offset: u32,
+    row_w: usize,
+    stage_idx: usize,
+    patches: &[SparseDeltaPatch],
+    degree: f32,
+    sub: SparseSubParams,
+) {
+    let deg = degree / 100.0;
+    let wk = sub.wocan_keep.clamp(0.0, 1.0);
+    let x_end = x_offset + row_w as u32;
+    for patch in patches {
+        let [l, t, r, b] = patch.rect;
+        if row_y < t || row_y >= b || r <= x_offset || l >= x_end {
+            continue;
+        }
+        let ly = (row_y - t) as usize;
+        let pw = (r - l) as usize;
+        let cx0 = l.max(x_offset);
+        let cx1 = r.min(x_end);
+        let lx_start = (cx0 - l) as usize;
+        let lx_end = (cx1 - l) as usize;
+        let dst_x0 = (cx0 - x_offset) as usize;
+        apply_sparse_patch_row(
+            rgb_row, dst_x0, stage_idx, patch, ly, pw, lx_start, lx_end, deg, wk, sub,
+        );
+    }
+}
+
+#[cfg(test)]
 pub(super) fn apply_sparse_stages(
     rgb: &mut [f32],
     width: usize,
@@ -123,7 +501,10 @@ pub(super) fn apply_sparse_stages(
     base_upstream: &[f32],
     strict_upstream: bool,
 ) -> Result<()> {
-    let wk = wocan_keep.clamp(0.0, 1.0);
+    let sub = SparseSubParams {
+        wocan_keep,
+        ..SparseSubParams::default()
+    };
     for (rel_i, degree) in feature_strengths.iter().copied().enumerate() {
         anyhow::ensure!(
             degree.is_finite() && (0.0..=100.0).contains(&degree),
@@ -141,85 +522,13 @@ pub(super) fn apply_sparse_stages(
                 "stale downstream retouch endpoint"
             );
         }
-        let StageData::Sparse(patches) = &stage.data else {
-            continue;
-        };
-        let deg = degree / 100.0;
-        for patch in patches {
-            let [l, t, r, b] = patch.rect;
-            let pw = (r - l) as usize;
-            let ph = (b - t) as usize;
-            if pw == 0 || ph == 0 {
-                continue;
-            }
-            let row_stride = width * 3;
-            let l_off = l as usize * 3;
-            let delta = &patch.delta;
-            if let Some(bmask) = &patch.body_mask {
-                for ly in 0..ph {
-                    let dst = &mut rgb[(t as usize + ly) * row_stride + l_off
-                        ..(t as usize + ly) * row_stride + l_off + pw * 3];
-                    let src_row = ly * pw * 3;
-                    let m_row = ly * pw;
-                    for lx in 0..pw {
-                        let m = bmask[m_row + lx];
-                        let denom = (2.0 * m).clamp(0.0, 1.0);
-                        if denom > 0.0 {
-                            let ratio = (2.0 * m * deg).clamp(0.0, 1.0) / denom;
-                            let d = lx * 3;
-                            let s = src_row + d;
-                            dst[d] = (dst[d] + delta[s] * ratio).clamp(0.0, 1.0);
-                            dst[d + 1] = (dst[d + 1] + delta[s + 1] * ratio).clamp(0.0, 1.0);
-                            dst[d + 2] = (dst[d + 2] + delta[s + 2] * ratio).clamp(0.0, 1.0);
-                        }
-                    }
-                }
-            } else if let Some(wmask) = patch.wocan_mask.as_deref().filter(|_| wk > 0.0) {
-                for ly in 0..ph {
-                    let dst = &mut rgb[(t as usize + ly) * row_stride + l_off
-                        ..(t as usize + ly) * row_stride + l_off + pw * 3];
-                    let src_row = ly * pw * 3;
-                    let w_row = ly * pw;
-                    for lx in 0..pw {
-                        let d = lx * 3;
-                        let s = src_row + d;
-                        let dr = delta[s];
-                        let dg = delta[s + 1];
-                        let db = delta[s + 2];
-                        if dr != 0.0 || dg != 0.0 || db != 0.0 {
-                            let keep_scale = (1.0 - wk * wmask[w_row + lx]).clamp(0.0, 1.0);
-                            let eff = deg * keep_scale;
-                            if eff > 0.0 {
-                                dst[d] = (dst[d] + dr * eff).clamp(0.0, 1.0);
-                                dst[d + 1] = (dst[d + 1] + dg * eff).clamp(0.0, 1.0);
-                                dst[d + 2] = (dst[d + 2] + db * eff).clamp(0.0, 1.0);
-                            }
-                        }
-                    }
-                }
-            } else {
-                for ly in 0..ph {
-                    let dst = &mut rgb[(t as usize + ly) * row_stride + l_off
-                        ..(t as usize + ly) * row_stride + l_off + pw * 3];
-                    let src_row = ly * pw * 3;
-                    for lx in 0..pw {
-                        let d = lx * 3;
-                        let s = src_row + d;
-                        let dr = delta[s];
-                        let dg = delta[s + 1];
-                        let db = delta[s + 2];
-                        if dr != 0.0 || dg != 0.0 || db != 0.0 {
-                            dst[d] = (dst[d] + dr * deg).clamp(0.0, 1.0);
-                            dst[d + 1] = (dst[d + 1] + dg * deg).clamp(0.0, 1.0);
-                            dst[d + 2] = (dst[d + 2] + db * deg).clamp(0.0, 1.0);
-                        }
-                    }
-                }
-            }
+        if let StageData::Sparse(patches) = &stage.data {
+            apply_sparse_patches(rgb, width, rel_i + 3, patches, degree, sub);
         }
     }
     Ok(())
 }
+#[cfg(test)]
 pub(super) fn apply_stages(
     source: &mut [f32],
     stages: &mut [Option<Stage>],
@@ -229,6 +538,8 @@ pub(super) fn apply_stages(
 ) -> Result<()> {
     apply_full_stages(source, stages, skin_masks, strengths, offset)
 }
+
+#[cfg(test)]
 pub(super) fn stage_input(
     base: &Frame,
     stages: &mut [Option<Stage>],
@@ -252,6 +563,75 @@ pub(super) fn stage_input(
             strengths,
             (y as usize * base.width as usize + left as usize) * 3,
         )?;
+        rgb.extend(row);
+    }
+    SourceRgb::new(w, (bottom - top) as usize, rgb)
+}
+
+/// Crop a rectangle `[left, top, right, bottom]` directly from a live full-frame `running_rgb`.
+fn crop_running_rgb_rect(running_rgb: &[f32], full_w: usize, rect: [u32; 4]) -> Result<SourceRgb> {
+    let [left, top, right, bottom] = rect;
+    let w = (right - left) as usize;
+    let h = (bottom - top) as usize;
+    let mut rgb = Vec::with_capacity(w * h * 3);
+    for y in top..bottom {
+        let start = (y as usize * full_w + left as usize) * 3;
+        rgb.extend_from_slice(&running_rgb[start..start + w * 3]);
+    }
+    SourceRgb::new(w, h, rgb)
+}
+
+/// Streaming ordered input builder for giant >20MP exports: applies every active earlier
+/// same-domain stage in `EXEC_ORDER` (both Full Tiled and Sparse ROI) row-by-row up to `stop_stage`.
+pub(super) fn stage_input_ordered(
+    base: &Frame,
+    stages: &mut [Option<Stage>; COUNT],
+    skin_masks: &mut [Option<Pixels>; 2],
+    strengths: &[f32; COUNT],
+    sub: SparseSubParams,
+    stop_stage: usize,
+    rect: [u32; 4],
+) -> Result<SourceRgb> {
+    let [left, top, right, bottom] = rect;
+    let w = (right - left) as usize;
+    let stop_dom = stage_domains(stop_stage);
+    let mut rgb = Vec::with_capacity(w * (bottom - top) as usize * 3);
+    for y in top..bottom {
+        let start = (y as usize * base.width as usize + left as usize) * 4;
+        let mut row: Vec<f32> = base.rgba[start..start + w * 4]
+            .chunks_exact(4)
+            .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
+            .collect();
+        let row_off = (y as usize * base.width as usize + left as usize) * 3;
+        for &earlier in &EXEC_ORDER {
+            if earlier == stop_stage {
+                break;
+            }
+            let deg = strengths[earlier];
+            if deg == 0.0 || !stage_domains(earlier).intersects(stop_dom) {
+                continue;
+            }
+            let is_full = matches!(
+                stages[earlier].as_ref().map(|s| &s.data),
+                Some(StageData::Full(_))
+            );
+            if is_full {
+                apply_single_full_stage_slice(
+                    &mut row,
+                    earlier,
+                    &mut stages[earlier],
+                    skin_masks,
+                    deg,
+                    row_off,
+                )?;
+            } else if let Some(Stage {
+                data: StageData::Sparse(patches),
+                ..
+            }) = stages[earlier].as_ref()
+            {
+                apply_sparse_patches_row(&mut row, y, left, w, earlier, patches, deg, sub);
+            }
+        }
         rgb.extend(row);
     }
     SourceRgb::new(w, (bottom - top) as usize, rgb)
@@ -298,6 +678,8 @@ pub(super) fn tiled_endpoint(
     cache: &mut Cache,
     stage: usize,
     strengths: &[f32; COUNT],
+    sub: SparseSubParams,
+    running_rgb: Option<&[f32]>,
     need_rect: Option<[u32; 4]>,
     future_halo: u32,
     feature_rects: &[[u32; 4]],
@@ -312,7 +694,29 @@ pub(super) fn tiled_endpoint(
         "retouch frame extent mismatch"
     );
     let mut pixels = Pixels::new(n * 3)?;
-    let mask_idx = if stage == 2 { 1 } else { 0 };
+    let mask_idx = StageId::from_index(stage)
+        .and_then(|id| match id.spec().exec {
+            ExecKind::TiledFullFrame { mask_slot } => Some(mask_slot.index()),
+            ExecKind::RoiPatch { .. } => None,
+        })
+        .unwrap_or(SkinMaskSlot::FaceSkin.index());
+
+    let fetch_rect = |cache: &mut Cache, rect: [u32; 4]| -> Result<SourceRgb> {
+        if let Some(full) = running_rgb {
+            crop_running_rgb_rect(full, width as usize, rect)
+        } else {
+            stage_input_ordered(
+                &cache.base,
+                &mut cache.stages,
+                &mut cache.skin_masks,
+                strengths,
+                sub,
+                stage,
+                rect,
+            )
+        }
+    };
+
     // Single-pass fast path for bounded zoomed regions (<= 2048x2048 padded pixels):
     // runs 1 seamless GPU inference pass instead of 9-16 overlapping 832x832 tiles.
     let [nl, nt, nr, nb] = need_rect.unwrap_or([0, 0, width, height]);
@@ -336,13 +740,7 @@ pub(super) fn tiled_endpoint(
             feature_rects,
         );
         if !active {
-            let passthrough = stage_input(
-                &cache.base,
-                &mut cache.stages[..stage],
-                &mut cache.skin_masks,
-                &strengths[..stage],
-                [nl, nt, nr, nb],
-            )?;
+            let passthrough = fetch_rect(cache, [nl, nt, nr, nb])?;
             let len = (nr - nl) as usize;
             let src = passthrough.pixels();
             for py in nt..nb {
@@ -354,13 +752,7 @@ pub(super) fn tiled_endpoint(
             }
             return Ok(pixels);
         }
-        let source = stage_input(
-            &cache.base,
-            &mut cache.stages[..stage],
-            &mut cache.skin_masks,
-            &strengths[..stage],
-            [pad_l, pad_t, pad_r, pad_b],
-        )?;
+        let source = fetch_rect(cache, [pad_l, pad_t, pad_r, pad_b])?;
         let prepared = model.prepare(&source)?;
         let endpoint = prepared.endpoint().pixels();
         let tile_width = (pad_r - pad_l) as usize;
@@ -402,13 +794,7 @@ pub(super) fn tiled_endpoint(
                 feature_rects,
             );
             if !active {
-                let passthrough = stage_input(
-                    &cache.base,
-                    &mut cache.stages[..stage],
-                    &mut cache.skin_masks,
-                    &strengths[..stage],
-                    [x, y, x_end, y_end],
-                )?;
+                let passthrough = fetch_rect(cache, [x, y, x_end, y_end])?;
                 let len = (x_end - x) as usize;
                 let src = passthrough.pixels();
                 for py in y..y_end {
@@ -421,13 +807,7 @@ pub(super) fn tiled_endpoint(
                 continue;
             }
             let rect @ [left, top, right, _] = tile_bounds(width, height, x, y);
-            let source = stage_input(
-                &cache.base,
-                &mut cache.stages[..stage],
-                &mut cache.skin_masks,
-                &strengths[..stage],
-                rect,
-            )?;
+            let source = fetch_rect(cache, rect)?;
             let prepared = model.prepare(&source)?;
             let endpoint = prepared.endpoint().pixels();
             let tile_width = (right - left) as usize;
@@ -451,22 +831,50 @@ pub(super) fn tile_bounds(w: u32, h: u32, x: u32, y: u32) -> [u32; 4] {
         (y + CORE + HALO).min(h),
     ]
 }
-pub(super) fn compose_sized<const N: usize>(
+pub(super) fn compose_sized_with_view(
     base: &[u8],
     width: usize,
-    stages: &mut [Option<Stage>; N],
+    stages: &mut [Option<Stage>; COUNT],
     skin_masks: &mut [Option<Pixels>; 2],
-    strengths: [f32; N],
-    wocan_keep: f32,
+    context: Option<&features::Context>,
+    strengths: [f32; COUNT],
+    sub: SparseSubParams,
+    view: View,
+    strict_upstream: bool,
 ) -> Result<Vec<u8>> {
     anyhow::ensure!(base.len() % 4 == 0, "invalid retouch RGBA frame");
     let mut out = base.to_vec();
     if strengths.iter().all(|&d| d == 0.0) {
         return Ok(out);
     }
-    let wk = wocan_keep.clamp(0.0, 1.0);
     let height = (base.len() / 4) / width.max(1);
-    let base_n = N.min(3);
+    for &stage_idx in &EXEC_ORDER {
+        let degree = strengths[stage_idx];
+        anyhow::ensure!(
+            degree.is_finite() && (0.0..=100.0).contains(&degree),
+            "invalid retouch degree"
+        );
+        if degree == 0.0 {
+            continue;
+        }
+        let stage = stages[stage_idx]
+            .as_ref()
+            .context("missing retouch stage endpoint")?;
+        if strict_upstream {
+            let expected = feature_upstream_for_view(&strengths, sub.wocan_keep, stage_idx, view);
+            anyhow::ensure!(
+                stage.upstream == expected,
+                "stale downstream retouch endpoint"
+            );
+        }
+    }
+    let lk_idx = StageId::Lk.index();
+    let cw_idx = StageId::Cw.index();
+    let any_face_skin = EXEC_ORDER.iter().any(|&idx| {
+        strengths[idx] != 0.0
+            && idx != cw_idx
+            && stage_domains(idx).intersects(DomainMask::FACE_SKIN)
+    });
     for y in 0..height {
         let row_start = y * width;
         let byte_start = row_start * 4;
@@ -475,86 +883,44 @@ pub(super) fn compose_sized<const N: usize>(
             .chunks_exact(4)
             .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
             .collect();
-        apply_full_stages(
-            &mut rgb,
-            &mut stages[..base_n],
-            skin_masks,
-            &strengths[..base_n],
-            row_start * 3,
-        )?;
-        // Also apply any active sparse feature patches intersecting row `y`
-        for (rel_i, degree) in strengths[base_n..].iter().copied().enumerate() {
-            anyhow::ensure!(
-                degree.is_finite() && (0.0..=100.0).contains(&degree),
-                "invalid retouch degree"
-            );
-            if degree == 0.0 {
-                continue;
-            }
-            let stage = stages[base_n + rel_i]
-                .as_ref()
-                .context("missing retouch stage endpoint")?;
-            anyhow::ensure!(
-                stage.upstream.as_slice() == &strengths[..base_n],
-                "stale downstream retouch endpoint"
-            );
-            let StageData::Sparse(patches) = &stage.data else {
-                continue;
-            };
-            let deg = degree / 100.0;
-            let yu = y as u32;
-            for patch in patches {
-                let [l, t, r, b] = patch.rect;
-                if yu < t || yu >= b {
-                    continue;
+        for &stage_idx in &EXEC_ORDER {
+            let degree = strengths[stage_idx];
+            if degree != 0.0 {
+                let is_full = matches!(
+                    stages[stage_idx].as_ref().map(|s| &s.data),
+                    Some(StageData::Full(_))
+                );
+                if is_full {
+                    apply_single_full_stage_slice(
+                        &mut rgb,
+                        stage_idx,
+                        &mut stages[stage_idx],
+                        skin_masks,
+                        degree,
+                        row_start * 3,
+                    )?;
+                } else if let Some(Stage {
+                    data: StageData::Sparse(patches),
+                    ..
+                }) = stages[stage_idx].as_ref()
+                {
+                    apply_sparse_patches_row(
+                        &mut rgb,
+                        y as u32,
+                        0,
+                        width,
+                        stage_idx,
+                        patches,
+                        degree,
+                        sub,
+                    );
                 }
-                let ly = (yu - t) as usize;
-                let pw = (r - l) as usize;
-                let src_row = ly * pw * 3;
-                if let Some(bmask) = &patch.body_mask {
-                    let m_row = ly * pw;
-                    for lx in 0..pw {
-                        let m = bmask[m_row + lx];
-                        let denom = (2.0 * m).clamp(0.0, 1.0);
-                        if denom > 0.0 {
-                            let ratio = (2.0 * m * deg).clamp(0.0, 1.0) / denom;
-                            let d = (l as usize + lx) * 3;
-                            let s = src_row + lx * 3;
-                            rgb[d] = (rgb[d] + patch.delta[s] * ratio).clamp(0.0, 1.0);
-                            rgb[d + 1] = (rgb[d + 1] + patch.delta[s + 1] * ratio).clamp(0.0, 1.0);
-                            rgb[d + 2] = (rgb[d + 2] + patch.delta[s + 2] * ratio).clamp(0.0, 1.0);
-                        }
-                    }
-                } else if let Some(wmask) = patch.wocan_mask.as_deref().filter(|_| wk > 0.0) {
-                    let w_row = ly * pw;
-                    for lx in 0..pw {
-                        let s = src_row + lx * 3;
-                        let dr = patch.delta[s];
-                        let dg = patch.delta[s + 1];
-                        let db = patch.delta[s + 2];
-                        if dr != 0.0 || dg != 0.0 || db != 0.0 {
-                            let eff = deg * (1.0 - wk * wmask[w_row + lx]).clamp(0.0, 1.0);
-                            if eff > 0.0 {
-                                let d = (l as usize + lx) * 3;
-                                rgb[d] = (rgb[d] + dr * eff).clamp(0.0, 1.0);
-                                rgb[d + 1] = (rgb[d + 1] + dg * eff).clamp(0.0, 1.0);
-                                rgb[d + 2] = (rgb[d + 2] + db * eff).clamp(0.0, 1.0);
-                            }
-                        }
-                    }
-                } else {
-                    for lx in 0..pw {
-                        let s = src_row + lx * 3;
-                        let dr = patch.delta[s];
-                        let dg = patch.delta[s + 1];
-                        let db = patch.delta[s + 2];
-                        if dr != 0.0 || dg != 0.0 || db != 0.0 {
-                            let d = (l as usize + lx) * 3;
-                            rgb[d] = (rgb[d] + dr * deg).clamp(0.0, 1.0);
-                            rgb[d + 1] = (rgb[d + 1] + dg * deg).clamp(0.0, 1.0);
-                            rgb[d + 2] = (rgb[d + 2] + db * deg).clamp(0.0, 1.0);
-                        }
-                    }
+            }
+            if stage_idx == lk_idx && any_face_skin {
+                if let Some(ctx) = context.filter(|c| c.is_makeup_protect_enabled()) {
+                    makeup_protect::apply_global_makeup_restore_row(
+                        &mut rgb, chunk, y, width, ctx,
+                    );
                 }
             }
         }
@@ -573,5 +939,23 @@ pub(super) fn compose<const N: usize>(
     skin_masks: &mut [Option<Pixels>; 2],
     strengths: [f32; N],
 ) -> Result<Vec<u8>> {
-    compose_sized(base, (base.len() / 4).max(1), stages, skin_masks, strengths, 0.0)
+    anyhow::ensure!(base.len() % 4 == 0, "invalid retouch RGBA frame");
+    let mut out = base.to_vec();
+    if strengths.iter().all(|&d| d == 0.0) {
+        return Ok(out);
+    }
+    let width = (base.len() / 4).max(1);
+    let base_n = N.min(3);
+    let mut rgb: Vec<f32> = out
+        .chunks_exact(4)
+        .flat_map(|p| p[..3].iter().map(|&v| v as f32 / 255.0))
+        .collect();
+    apply_full_stages(&mut rgb, &mut stages[..base_n], skin_masks, &strengths[..base_n], 0)?;
+    for (i, pixel) in out.chunks_exact_mut(4).enumerate() {
+        for c in 0..3 {
+            pixel[c] = (rgb[i * 3 + c].clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    let _ = width;
+    Ok(out)
 }

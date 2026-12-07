@@ -123,6 +123,9 @@ export interface AdjustParams {
   retouchTextured: number;
   retouchNeutralGray: number;
   retouchBlemish: number;
+  retouchAcne: number;
+  retouchSpot: number;
+  retouchBlemishTexture: number;
   retouchFlw: number;
   retouchFaceSkinUnify: number;
   retouchBodyHLSmooth: number;
@@ -179,6 +182,9 @@ export interface AdjustParams {
   eyeBright: number;
   eyeRed: number;
   faceSlim: number;
+  faceSlimLeft: number;
+  faceSlimRight: number;
+  faceFluency: number;
   faceSmall: number;
   vFace: number;
   chinLen: number;
@@ -261,6 +267,165 @@ export interface AdjustParams {
   portraitBlur: number;
   colorDispersion: number;
   radialBlur: number;
+  // Track A: Skin, Eye & Makeup Halide extensions
+  skinClarity: number;
+  skinTranslucency: number;
+  skinTonePreset: number;
+  skinTonePresetAmount: number;
+  faceHlSmooth: number;
+  faceHlHigh: number;
+  faceHlLow: number;
+  faceMoisturize: number;
+  bodyMoisturize: number;
+  stereoHighlight: number;
+  stereoShadow: number;
+  browEnhance: number;
+  eyeMakeupEnhance: number;
+  eyeMakeupSat: number;
+  eyeMakeupLuma: number;
+  eyeMakeupStereo: number;
+  lipEnhance: number;
+  lipSat: number;
+  lipLuma: number;
+  lipStereo: number;
+  eyeBrightWhite: number;
+  eyeBrightHighlight: number;
+  eyeBrightPupil: number;
+  // Track B: Face left/right splits & extended face/body warps
+  vFaceLeft: number;
+  vFaceRight: number;
+  templeLeft: number;
+  templeRight: number;
+  faceWidthLeft: number;
+  faceWidthRight: number;
+  quanguLeft: number;
+  quanguRight: number;
+  heguLeft: number;
+  heguRight: number;
+  chinSharpLeft: number;
+  chinSharpRight: number;
+  shortFace: number;
+  chinTuck: number;
+  philtrum: number;
+  midFace: number;
+  lowerFace: number;
+  foreheadWidth: number;
+  foreheadHeight: number;
+  pupilSize: number;
+  eyePos: number;
+  noseShift: number;
+  mouthShift: number;
+  mouthM: number;
+  mouthTilt: number;
+  browDist: number;
+  browShape: number;
+  bodyFluency: number;
+  chestEnlarge: number;
+  chestLift: number;
+  shoulderWidth: number;
+  waistLen: number;
+  upperBodyLen: number;
+  longLegsThigh: number;
+  longLegsCalf: number;
+  // Track C: AI Retouch Batch-4
+  retouchBbw: number;
+  retouchLjw: number;
+  retouchZzw: number;
+  retouchYjfg: number;
+  retouchSypt: number;
+  // Track D: Body HLF sub-sliders, Retouch L/R splits & Beard protection, Eye/Brow L/R splits
+  bodyHlHigh: number;
+  bodyHlLow: number;
+  retouchFlwLeft: number;
+  retouchFlwRight: number;
+  retouchSyptLeft: number;
+  retouchSyptRight: number;
+  retouchHuxuProtect: number;
+  eyeSizeLeft: number;
+  eyeSizeRight: number;
+  pupilSizeLeft: number;
+  pupilSizeRight: number;
+  eyeHeightLeft: number;
+  eyeHeightRight: number;
+  eyeWidthLeft: number;
+  eyeWidthRight: number;
+  eyePosLeft: number;
+  eyePosRight: number;
+  eyeCornerInLeft: number;
+  eyeCornerInRight: number;
+  eyeCornerOutLeft: number;
+  eyeCornerOutRight: number;
+  eyeLidDownLeft: number;
+  eyeLidDownRight: number;
+  eyeTiltLeft: number;
+  eyeTiltRight: number;
+  browThickLeft: number;
+  browThickRight: number;
+  browTiltLeft: number;
+  browTiltRight: number;
+  browHeightLeft: number;
+  browHeightRight: number;
+  browShapeLeft: number;
+  browShapeRight: number;
+  browLenLeft: number;
+  browLenRight: number;
+  browTailLeft: number;
+  browTailRight: number;
+  // Track E (#84a): Upper/lower garment independent crease removal
+  retouchClothesTopCoarse: number;
+  retouchClothesTopDetail: number;
+  retouchClothesBottomCoarse: number;
+  retouchClothesBottomDetail: number;
+  // Track F (#76a): Lateral Hair Volume (master + L/R)
+  hairVolume: number;
+  hairVolumeLeft: number;
+  hairVolumeRight: number;
+  // Track G (#58b/#68a): Gum Reduction L/R & Eye Symmetry
+  gumReduce: number;
+  gumReduceLeft: number;
+  gumReduceRight: number;
+  eyeSym: number;
+  eyeSymHori: number;
+  eyeSymSize: number;
+  eyeSymRef: number;
+  // Track H (#76b/#68d/#37c): Hair Color 13 presets, Catchlight 12 overlays, Skin Picker
+  hairColorPreset: number;
+  hairColorAmount: number;
+  eyelightPreset: number;
+  eyelightAmount: number;
+  eyelightLeft: number;
+  eyelightRight: number;
+  eyelightRotation: number;
+  eyelightOffsetX: number;
+  eyelightOffsetY: number;
+  eyelightFlip: number;
+  skinPickerAmount: number;
+  skinPickerR: number;
+  skinPickerG: number;
+  skinPickerB: number;
+  // Track I (#58c/#62d/#42a): 3D Face Reshape, 3D Smile & Cosmetic Makeup Library
+  face3dPitch: number;
+  face3dYaw: number;
+  face3dRoll: number;
+  smile3d: number;
+  makeupLipColor: number;
+  makeupLipAmount: number;
+  makeupBlushColor: number;
+  makeupBlushAmount: number;
+  makeupContactPreset: number;
+  makeupContactAmount: number;
+  makeupTheme: number;
+  makeupThemeAmount: number;
+  // Track J (Phase 2 AI Models)
+  retouchFootVeins: number;
+  retouchStretchMarks: number;
+  retouchToothRepair: number;
+  retouchEyelid: number;
+  retouchMakeupRemoval: number;
+  retouchClavicle: number;
+  retouchPlump: number;
+  retouchJawline: number;
+  retouchTattooRemove: number;
 }
 
 export interface BackendInfo {
@@ -391,8 +556,12 @@ export interface AiCreativeRuntimeState {
   busy: boolean;
   hint: string | null;
   overlayDataUrl: string | null;
+  hasMask: boolean;
+  objectBox: [number, number, number, number] | null;
   objectPoints: Array<{ x: number; y: number; positive: boolean }>;
   objectIou: number | null;
+  passerbyScanned: boolean;
+  passerbyApplied: boolean;
   passerbyCandidates: PasserbyCandidate[];
   selectedPasserbyIds: number[];
 }
@@ -402,11 +571,50 @@ export interface PhotoMetaState {
   flag: PhotoPickFlag;
 }
 
+export interface ExportJobInput {
+  photoPath: string;
+  outDir: string;
+  format: 'jpg' | 'png' | 'tiff';
+  quality: number;
+  paramsJson: string;
+  curvesJson: string | null;
+  localCurvesJson: string | null;
+  dcpProfilePath: string | null;
+  customMasksDocJson: string | null;
+  customMasksCropJson: string | null;
+  manualLiquify: string | null;
+  manualRepair: string | null;
+}
+
 export interface ExportTaskRecord {
   id: string;
+  photoPath?: string;
   fileName: string;
-  status: 'running' | 'done' | 'error';
+  outDir?: string;
+  outPath?: string;
+  format?: 'jpg' | 'png' | 'tiff';
+  status: 'queued' | 'running' | 'done' | 'error' | 'canceled';
+  progress?: number;
+  stage?: string;
   detail: string;
+  width?: number;
+  height?: number;
+  ms?: number;
+  bytesWritten?: number;
+  createdAt?: number;
+}
+
+export interface ExportQueueSnapshot {
+  items: ExportTaskRecord[];
+  activeCount: number;
+  doneCount: number;
+  errorCount: number;
+  batchCompleted?: {
+    succeeded: number;
+    failed: number;
+    canceled: number;
+    lastOutDir: string | null;
+  } | null;
 }
 
 export interface PixelMasterElectronApi {
@@ -488,7 +696,26 @@ export interface PixelMasterElectronApi {
   openPhotosFolderDialog(): Promise<string[]>;
   pickFolderPhotos(): Promise<{ folderName: string; filePaths: string[] } | null>;
   openDcpFilesDialog(): Promise<string[]>;
-  pickFolderDialog(): Promise<string | null>;
+  pickFolderDialog(defaultPath?: string): Promise<string | null>;
+  cancelRender(): Promise<boolean>;
+  exportEnqueue(jobs: ExportJobInput[]): Promise<ExportQueueSnapshot>;
+  exportCancel(id: string): Promise<ExportQueueSnapshot>;
+  exportCancelAll(): Promise<ExportQueueSnapshot>;
+  exportClearFinished(): Promise<ExportQueueSnapshot>;
+  exportGetState(): Promise<ExportQueueSnapshot>;
+  onExportEvent(cb: (snapshot: ExportQueueSnapshot) => void): () => void;
+  openPath(targetPath: string): Promise<string>;
+  showItemInFolder(targetPath: string): Promise<boolean>;
+  logEvent?: (payload: {
+    level?: 'INFO' | 'WARN' | 'ERROR';
+    category: string;
+    action: string;
+    detail?: Record<string, unknown> | string;
+    timestampMs?: number;
+  }) => void;
+  getLogsInfo?: () => Promise<{ logsDir: string; currentLogFile: string }>;
+  openLogsDir?: () => Promise<string>;
+  exportDiagnosticLogs?: () => Promise<{ path: string; bytes: number } | null>;
 }
 
 declare global {

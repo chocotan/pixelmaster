@@ -14,10 +14,10 @@ max_pixels = 25165824
 extents = [[512, 768], [4096, 2731], [4096, 6144], [2048, 8192]]
 
 [kernel]
-max_device_buffers = 26
+max_device_buffers = 36
 parameter_branches = 64
-render_parameter_floats = 1792
-tone_parameter_floats = 1792
+render_parameter_floats = 1920
+tone_parameter_floats = 1920
 samples_per_output = 96
 # Five-level directional/mask/upsample chain: worst-case 191 source pixels.
 max_halo_pixels = 192
@@ -31,7 +31,7 @@ portraiture_export_shared_bytes = 0
 expected_local_depot_bytes = 4016
 max_local_depot_bytes = 12288
 max_ptx_bytes = 12582912
-max_aot_object_bytes = 16777216
+max_aot_object_bytes = 25165824
 
 [detail_cache]
 max_guide_width = 512

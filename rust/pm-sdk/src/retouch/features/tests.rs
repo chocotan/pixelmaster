@@ -1,5 +1,8 @@
 use super::*;
-use super::refine::*;
+use crate::retouch::dsp::bilinear;
+use crate::retouch::guards::rasterize_strict_mole_landmark_protection;
+use crate::retouch::refiners::refine_stage_delta;
+use crate::retouch::registry::StageId;
     fn analysis(w: u32, h: u32) -> Arc<PhotoAnalysis> {
         let mut bank = vec![0; w as usize * h as usize * 68];
         for y in 0..h as usize {
@@ -68,6 +71,9 @@ use super::refine::*;
             retouch_patches: vec![],
             slot_faces: [0, -1, -1, -1],
             person_previews: std::array::from_fn(|_| None),
+            face_flows: Vec::new(),
+            face_smooth_flows: Vec::new(),
+            body_slim_flows: Vec::new(),
         })
     }
     #[test]
@@ -224,7 +230,8 @@ use super::refine::*;
         {
             let degs = degrees(&cascade.params);
             if degs[i] != 0.0 {
-                assert!(stage_matches(stage, stage_upstream(&degs, i)));
+                let expected = feature_upstream_for_view(&degs, 0.0, i, View::Full);
+                assert!(stage_matches(stage, &expected));
             }
         }
         cascade.params.retouch_eye_hxs = 50.0;
@@ -293,6 +300,8 @@ use super::refine::*;
                 delta: vec![0.6; 12],
                 body_mask: Some(masks.to_vec()),
                 wocan_mask: None,
+                multihead_masks: None,
+                high_freq_rgb: None,
             }]),
         })];
         for degree in 0..=100 {
@@ -375,16 +384,41 @@ use super::refine::*;
         let c = Context::new(Arc::new(a), &AdjustParams::default(), (200, 300))?;
         let furu_rois = c.rois(23);
         assert_eq!(furu_rois.len(), 2, "expected distinct left & right armpit ROIs");
-        // Left armpit centered near (60 + 8 = 68, 120 + 22.4 = 142.4) with radius ~28.8
+        // Left armpit centered near (60 + 6.4 = 66.4, 120 + 27.2 = 147.2) with radius ~22.4
         let l = furu_rois[0].rect;
         let r = furu_rois[1].rect;
         let lcx = (l[0] + l[2]) as f32 * 0.5;
         let lcy = (l[1] + l[3]) as f32 * 0.5;
         let rcx = (r[0] + r[2]) as f32 * 0.5;
         let rcy = (r[1] + r[3]) as f32 * 0.5;
-        assert!((lcx - 68.0).abs() < 3.0 && (lcy - 142.4).abs() < 3.0, "left armpit center ({lcx},{lcy})");
-        assert!((rcx - 132.0).abs() < 3.0 && (rcy - 142.4).abs() < 3.0, "right armpit center ({rcx},{rcy})");
-        assert!(l[2] - l[0] < 70 && r[2] - r[0] < 70, "armpit ROIs must be tight local crops");
+        assert!((lcx - 66.4).abs() < 3.0 && (lcy - 147.2).abs() < 3.0, "left armpit center ({lcx},{lcy})");
+        assert!((rcx - 133.6).abs() < 3.0 && (rcy - 147.2).abs() < 3.0, "right armpit center ({rcx},{rcy})");
+        assert!(l[2] - l[0] < 60 && r[2] - r[0] < 60, "armpit ROIs must be tight local crops");
+
+        // Side-profile pose where 2D shoulder width collapses (`sh_w = 10`) must fall back to
+        // torso scale instead of collapsing onto the upper shoulder strap.
+        let mut a_side = (*analysis(200, 300)).clone();
+        let mut kps_side = [[0.0f32; 3]; 17];
+        kps_side[5] = [95.0, 100.0, 0.95];
+        kps_side[6] = [105.0, 100.0, 0.95]; // collapsed 2D sh_w = 10
+        kps_side[11] = [100.0, 220.0, 0.90]; // torso_h = 120 -> ref_scale ~79.2
+        kps_side[12] = [100.0, 220.0, 0.90];
+        a_side.context.poses.push(pm_ai::pose::PoseInstance {
+            person_id: 0,
+            instance_id: None,
+            bbox: [60.0, 40.0, 140.0, 280.0],
+            score: 0.95,
+            keypoints: kps_side,
+            face_index: Some(0),
+            reliability: 1.0,
+        });
+        let c_side = Context::new(Arc::new(a_side), &AdjustParams::default(), (200, 300))?;
+        let side_rois = c_side.rois(23);
+        assert_eq!(side_rois.len(), 1, "side-profile pose should emit 1 merged armpit ROI");
+        let sr = side_rois[0].rect;
+        let scy = (sr[1] + sr[3]) as f32 * 0.5;
+        assert!(scy > 122.0 && scy < 138.0, "side-profile armpit ROI must drop below shoulder (scy={scy})");
+        assert!(sr[2] - sr[0] >= 40, "side-profile armpit ROI must not collapse to tiny shoulder box");
         Ok(())
     }
 
@@ -407,6 +441,8 @@ use super::refine::*;
                 delta: vec![0.30; 6],
                 body_mask: None,
                 wocan_mask: Some(vec![1.0, 0.0]),
+                multihead_masks: None,
+                high_freq_rgb: None,
             }]),
         })];
         let mut src_no_keep = vec![0.40; 6];
@@ -468,4 +504,284 @@ use super::refine::*;
         assert!(prot[144 * 256 + 136] > 0.95, "right nostril must be protected");
         // Cheek far from organs must remain unprotected (0.0) so real cheek moles are removed
         assert_eq!(prot[165 * 256 + 70], 0.0, "clean cheek skin must allow mole removal");
+    }
+
+    #[test]
+    fn hair_gray_preserves_warm_sunlit_rim_light_and_darkens_achromatic_gray() -> Result<()> {
+        let c = Context::new(analysis(96, 128), &AdjustParams::default(), (96, 128))?;
+        let roi = Roi {
+            rect: [0, 0, 64, 64],
+            slot: 0,
+            semantic: 5,
+            iris: false,
+            mode: MaskMode::Standard,
+        };
+        let edge = 16usize;
+        let mut input = vec![0.0f32; edge * edge * 3];
+        let mask = vec![1.0f32; edge * edge];
+        let mut delta = vec![-0.30f32; edge * edge * 3];
+        for i in 0..edge * edge {
+            let p = i * 3;
+            if i % 2 == 0 {
+                // Warm golden sunlit hair rim-light (high sat, R > B)
+                input[p] = 0.92;
+                input[p + 1] = 0.68;
+                input[p + 2] = 0.32;
+            } else {
+                // True achromatic silver/white hair strand
+                input[p] = 0.86;
+                input[p + 1] = 0.86;
+                input[p + 2] = 0.87;
+            }
+        }
+        refine_stage_delta(StageId::HairGray, &c, roi, roi.rect, edge, &input, &mask, &mut delta);
+        // Warm sunlit rim-light darkening must be suppressed (< 5% residual)
+        assert!(delta[0].abs() < 0.015, "warm sunlit hair must not be darkened: {}", delta[0]);
+        // True neutral gray/white strand must retain > 90% darkening
+        assert!(delta[3] < -0.27, "achromatic gray hair must remain darkened: {}", delta[3]);
+        Ok(())
+    }
+
+    #[test]
+    fn qyg_deoil_preserves_matte_fair_skin_and_attenuates_specular_glare() -> Result<()> {
+        let c = Context::new(analysis(96, 128), &AdjustParams::default(), (96, 128))?;
+        let roi = Roi {
+            rect: [0, 0, 64, 64],
+            slot: 0,
+            semantic: 3,
+            iris: false,
+            mode: MaskMode::Standard,
+        };
+        let edge = 64usize;
+        let mut input = vec![0.0f32; edge * edge * 3];
+        let mask = vec![1.0f32; edge * edge];
+        let mut delta = vec![0.0f32; edge * edge * 3];
+        for y in 0..edge {
+            for x in 0..edge {
+                let p = (y * edge + x) * 3;
+                if x < 16 {
+                    // Normal matte skin with tiny sub-threshold neural float drift (-0.004)
+                    input[p] = 0.78;
+                    input[p + 1] = 0.66;
+                    input[p + 2] = 0.60;
+                    delta[p] = -0.004;
+                    delta[p + 1] = -0.004;
+                    delta[p + 2] = -0.004;
+                } else if x < 32 {
+                    // Genuine neural-predicted specular attenuation (-0.18) on nose/forehead shine
+                    input[p] = 0.94;
+                    input[p + 1] = 0.86;
+                    input[p + 2] = 0.84;
+                    delta[p] = -0.18;
+                    delta[p + 1] = -0.18;
+                    delta[p + 2] = -0.18;
+                } else if x < 48 {
+                    // Accidental brightening prediction (+0.08) -> must be strictly zeroed
+                    input[p] = 0.75;
+                    input[p + 1] = 0.62;
+                    input[p + 2] = 0.56;
+                    delta[p] = 0.08;
+                    delta[p + 1] = 0.08;
+                    delta[p + 2] = 0.08;
+                } else {
+                    // Vivid high-saturation pink cheek blush -> must be protected
+                    input[p] = 0.92;
+                    input[p + 1] = 0.42;
+                    input[p + 2] = 0.50;
+                    delta[p] = -0.15;
+                    delta[p + 1] = -0.15;
+                    delta[p + 2] = -0.15;
+                }
+            }
+        }
+        refine_stage_delta(StageId::Qyg, &c, roi, roi.rect, edge, &input, &mask, &mut delta);
+
+        let luma_at = |x: usize| {
+            let p = (32 * edge + x) * 3;
+            0.299 * delta[p] + 0.587 * delta[p + 1] + 0.114 * delta[p + 2]
+        };
+        assert!(
+            luma_at(8).abs() < 1e-6,
+            "sub-threshold neural drift must be zeroed by dead-zone: dy={}",
+            luma_at(8)
+        );
+        assert!(
+            luma_at(24) < -0.17,
+            "genuine neural specular attenuation must pass through unattenuated: dy={}",
+            luma_at(24)
+        );
+        assert!(
+            luma_at(40).abs() < 1e-6,
+            "brightening residual must be rejected by darkening-only guard: dy={}",
+            luma_at(40)
+        );
+        assert!(
+            luma_at(56).abs() < 0.01,
+            "high-saturation cheek blush must be protected: dy={}",
+            luma_at(56)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn body_hlsmooth_and_neutral_gray_use_exposed_body_rois_and_level_tone() -> Result<()> {
+        let (w, h) = (160u32, 200u32);
+        let mut a = (*analysis(w, h)).clone();
+        let mut bank = vec![0u8; w as usize * h as usize * 68];
+        for y in 70..140 {
+            for x in 10..40 {
+                bank[(y * w as usize + x) * 68 + 4] = 220;
+            }
+            for x in 120..150 {
+                bank[(y * w as usize + x) * 68 + 4] = 220;
+            }
+        }
+        a.local_tone_bank = Some(bank);
+        let c = Context::new(Arc::new(a), &AdjustParams::default(), (w, h))?;
+        assert!(c.rois(5).len() >= 2, "stage 5 (body_hlsmooth) must use body_blemish_rois");
+        assert!(c.rois(6).len() >= 2, "stage 6 (body_neutral_gray) must use body_blemish_rois");
+
+        // Verify stage 6 tonal leveling softens a dark blotch on uniform body skin.
+        let edge = 48usize;
+        let mut input = vec![0.0f32; edge * edge * 3];
+        let mask = vec![1.0f32; edge * edge];
+        let mut delta = vec![0.0f32; edge * edge * 3];
+        for y in 0..edge {
+            for x in 0..edge {
+                let p = (y * edge + x) * 3;
+                let blotch = (x as f32 - 24.0).hypot(y as f32 - 24.0) < 6.0;
+                input[p] = if blotch { 0.45 } else { 0.72 };
+                input[p + 1] = if blotch { 0.36 } else { 0.62 };
+                input[p + 2] = if blotch { 0.32 } else { 0.56 };
+            }
+        }
+        let roi = c.rois(6)[0];
+        refine_stage_delta(StageId::BodyNeutralGray, &c, roi, roi.rect, edge, &input, &mask, &mut delta);
+        let center_p = (24 * edge + 24) * 3;
+        assert!(
+            delta[center_p] > 0.03,
+            "body_neutral_gray must visibly lift uneven dark skin blotch: {}",
+            delta[center_p]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn keep_texture_modulates_neutral_gray_high_frequency_detail_and_preview_dims_match() {
+        let (w, h) = (16usize, 16usize);
+        let n = w * h;
+        let mut base_rgba = vec![0u8; n * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let v = if (x + y) % 2 == 0 { 190u8 } else { 150u8 };
+                let o = (y * w + x) * 4;
+                base_rgba[o] = v;
+                base_rgba[o + 1] = v;
+                base_rgba[o + 2] = v;
+                base_rgba[o + 3] = 255;
+            }
+        }
+        let smooth_rgb = vec![170.0 / 255.0; n * 3];
+        let mask = vec![1.0f32; n];
+
+        // keep_texture = 0.5 (default 50) is exact identity
+        let mut at50 = smooth_rgb.clone();
+        apply_neutral_gray_keep_texture(&mut at50, &base_rgba, Some(&mask), w, h, 100.0, 0.5);
+        assert_eq!(at50, smooth_rgb);
+
+        // keep_texture = 1.0 (100) restores pore high-frequency contrast from base
+        let mut at100 = smooth_rgb.clone();
+        apply_neutral_gray_keep_texture(&mut at100, &base_rgba, Some(&mask), w, h, 100.0, 1.0);
+        let c0 = (8 * w + 8) * 3;
+        let c1 = (8 * w + 9) * 3;
+        assert!(
+            (at100[c0] - at100[c1]).abs() > 0.04,
+            "keep_texture=100 must restore high-frequency texture on NeutralGray"
+        );
+
+        // Preview dimension parity: both Halide and AI retouch use `preview_dimensions`
+        for (ow, oh) in [(4688, 7028), (6000, 4000), (4032, 3024)] {
+            let opts = PreviewOptions {
+                max_width: 900,
+                max_height: 900,
+                neutral_compare: false,
+            };
+            let (tw, th) = preview_dimensions(ow, oh, opts);
+            let dummy = Frame {
+                width: 1366,
+                height: 2048,
+                rgba: vec![0; 1366 * 2048 * 4],
+                gpu_ms: 0.0,
+                mip: 0,
+            };
+            let fitted = fit_frame_to(dummy, tw, th);
+            assert_eq!((fitted.width, fitted.height), (tw, th));
+        }
+
+        // l1_params must not include retouch_sxb / retouch_sxb_cd
+        let mut a = AdjustParams::default();
+        let mut b = AdjustParams::default();
+        b.retouch_sxb = 100.0;
+        b.retouch_sxb_cd = 80.0;
+        a.retouch_sxb = 0.0;
+        assert_eq!(
+            serde_json::to_string(&l1_params(&a)).unwrap(),
+            serde_json::to_string(&l1_params(&b)).unwrap()
+        );
+    }
+
+    #[test]
+    fn skin_masks_follow_face_slim_warp_field() -> Result<()> {
+        let mut a = (*analysis(96, 128)).clone();
+        // Attach a synthetic neural face-slim flow shifting left cheek inward by 6px
+        let tpl = [
+            [97.0, 120.5],
+            [159.0, 120.5],
+            [128.0, 159.0],
+            [100.8, 185.0],
+            [155.2, 185.0],
+        ];
+        let kps = [[36.0, 36.0], [60.0, 36.0], [48.0, 46.0], [40.0, 54.0], [56.0, 54.0]];
+        a.context.faces[0].kps = kps;
+        let (m, rot) = pm_ai::face_flow::fit_similarity_2d(&kps, &tpl).unwrap();
+        let sz = pm_ai::face_flow::FLOW_SIZE as usize;
+        let mut primary = vec![0.0f32; sz * sz * 2];
+        for y in 0..sz {
+            for x in 0..sz {
+                if x < 128 {
+                    primary[(y * sz + x) * 2] = -18.0; // backward left shift pulls left cheek inward (right)
+                }
+            }
+        }
+        a.face_flows = vec![Some(pm_ai::face_flow::FaceFlowField {
+            width: pm_ai::face_flow::FLOW_SIZE,
+            height: pm_ai::face_flow::FLOW_SIZE,
+            flow_from_source: m,
+            source_from_flow_rot: rot,
+            primary_xy: primary.clone(),
+            subtle_xy: primary,
+        })];
+        let a = Arc::new(a);
+        let p0 = AdjustParams::default();
+        let mut p1 = AdjustParams::default();
+        p1.face_slim = 100.0;
+        let c0 = Context::new(a.clone(), &p0, (96, 128))?;
+        let c1 = Context::new(a, &p1, (96, 128))?;
+        let [_, m0] = c0.build_skin_masks(96, 128, -1.0, false, true)?;
+        let [_, m1] = c1.build_skin_masks(96, 128, -1.0, false, true)?;
+        let mut v0 = vec![0.0f32; 96 * 128];
+        let mut v1 = vec![0.0f32; 96 * 128];
+        m0.unwrap().read(0, &mut v0)?;
+        m1.unwrap().read(0, &mut v1)?;
+        // Right at the original left cheek edge (x=26, y=40), slimming pulls background inward,
+        // so the warped skin mask must drop significantly compared to the unwarped mask.
+        let idx = 40 * 96 + 26;
+        assert!(v0[idx] > 0.8, "unwarped left cheek edge should be skin: {}", v0[idx]);
+        assert!(
+            v1[idx] < v0[idx] - 0.3,
+            "warped L2 skin mask must shrink inward with face_slim: v0={} v1={}",
+            v0[idx],
+            v1[idx]
+        );
+        Ok(())
     }

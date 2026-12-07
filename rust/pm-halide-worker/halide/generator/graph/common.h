@@ -6,7 +6,7 @@ namespace pixelmaster::graph {
 
 using namespace Halide;
 
-inline constexpr int kRenderParameterFloats = 1792;
+inline constexpr int kRenderParameterFloats = 1920;
 inline constexpr int kExposure = 0;
 inline constexpr int kContrast = 1;
 inline constexpr int kHighlights = 2;
@@ -102,6 +102,41 @@ inline constexpr int kKeystoneV = 1757;
 inline constexpr int kKeystoneH = 1758;
 inline constexpr int kPixCakeWbMatrixBase = 1759;
 inline constexpr int kPixCakeWbEnabled = 1768;
+inline constexpr int kSkinClarity = 1792;
+inline constexpr int kSkinTranslucency = 1793;
+inline constexpr int kSkinTonePreset = 1794;
+inline constexpr int kSkinTonePresetAmount = 1795;
+inline constexpr int kFaceHLSmooth = 1796;
+inline constexpr int kFaceHLHigh = 1797;
+inline constexpr int kFaceHLLow = 1798;
+inline constexpr int kFaceMoisturize = 1799;
+inline constexpr int kBodyMoisturize = 1800;
+inline constexpr int kStereoHighlight = 1801;
+inline constexpr int kStereoShadow = 1802;
+inline constexpr int kBrowEnhance = 1803;
+inline constexpr int kEyeMakeupEnhance = 1804;
+inline constexpr int kEyeMakeupSat = 1805;
+inline constexpr int kEyeMakeupLuma = 1806;
+inline constexpr int kEyeMakeupStereo = 1807;
+inline constexpr int kLipEnhance = 1808;
+inline constexpr int kLipSat = 1809;
+inline constexpr int kLipLuma = 1810;
+inline constexpr int kLipStereo = 1811;
+inline constexpr int kEyeBrightWhite = 1812;
+inline constexpr int kEyeBrightHighlight = 1813;
+inline constexpr int kEyeBrightPupil = 1814;
+inline constexpr int kBodyHLSmooth = 1815;
+inline constexpr int kBodyHLHigh = 1816;
+inline constexpr int kBodyHLLow = 1817;
+// Internal host-computed slots inside the 1920-float parameter block
+// (populated by source_bridge.cpp; never part of external ABI).
+inline constexpr int kInternalSkinMeanLuma = 1820;
+inline constexpr int kInternalSkipClarity = 1821;
+// 5 x 4 floats (4 person slots + 1 global fallback): {dL, da, db, conf} in CIELAB.
+inline constexpr int kInternalBodyUnifyBase = 1824;
+// 4 x 7 floats (per-person inverse affine into canonical 1000x1500 face template):
+// {a00, a01, a02, a10, a11, a12, valid} mapping normalized image (nx, ny) -> (sx, sy).
+inline constexpr int kInternalFacePoseBase = 1848;
 
 inline Expr finite_or_zero(Expr value) {
   return select(is_nan(value) || abs(value) > 65504.0f, 0.0f, value);

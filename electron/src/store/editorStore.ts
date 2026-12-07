@@ -66,7 +66,7 @@ export interface EditorStoreState {
   beforeFrame: RenderFrame | null;
   regionTiles: RegionFrame[];
   beforeRegionFrame: RegionFrame | null;
-  overlayFrame: { width: number; height: number; rgba: Uint8Array } | null;
+  overlayFrame: { width: number; height: number; rgba: Uint8Array; version?: number } | null;
   liveGpuPreview: LiveGpuPreview | null;
   originalHist: { r: number[]; g: number[]; b: number[]; luma: number[] } | null;
   compareMode: 'none' | 'before' | 'split';

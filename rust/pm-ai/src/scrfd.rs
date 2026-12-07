@@ -98,22 +98,64 @@ impl Scrfd {
 
     /// Detect faces in an RGB image. Returns boxes in original-image pixels.
     pub fn detect(&mut self, img: &image::RgbImage) -> Result<Vec<Face>> {
+        let mut faces = self.detect_at_scale(img, 1.0, SCORE_THRESH)?;
+        let min_dim = (img.width().min(img.height()) as f32).max(1.0);
+        let has_large_face = faces.iter().any(|f| {
+            let bw = (f.bbox[2] - f.bbox[0]).max(0.0);
+            let bh = (f.bbox[3] - f.bbox[1]).max(0.0);
+            bw.max(bh) >= min_dim * 0.38
+        });
+        if faces.is_empty() || !has_large_face {
+            // Fallback for tight close-up headshots where a face fills >70% of the 640x640 input
+            // (exceeding SCRFD's largest stride-32 anchor receptive field): shrink into a centered
+            // 50%-scale padded canvas so large close-up faces land in the optimal anchor range.
+            // Also runs when only small background passersby were detected at 1.0x, merging any
+            // newly discovered large foreground face via NMS.
+            let thresh = if faces.is_empty() { 0.35 } else { SCORE_THRESH };
+            let extra = self.detect_at_scale(img, 0.5, thresh)?;
+            let keep_min_span = if faces.is_empty() { 0.0 } else { min_dim * 0.35 };
+            let mut merged = false;
+            for f in extra {
+                let bw = (f.bbox[2] - f.bbox[0]).max(0.0);
+                let bh = (f.bbox[3] - f.bbox[1]).max(0.0);
+                if bw.max(bh) >= keep_min_span {
+                    faces.push(f);
+                    merged = true;
+                }
+            }
+            if merged {
+                faces = nms(faces, NMS_THRESH);
+            }
+        }
+        Ok(faces)
+    }
+
+    fn detect_at_scale(
+        &mut self,
+        img: &image::RgbImage,
+        scale_factor: f32,
+        score_thresh: f32,
+    ) -> Result<Vec<Face>> {
         let (w, h) = (img.width() as f32, img.height() as f32);
-        // scrfd.py: scale so max side <= INPUT, pad bottom/right to multiple of 32
-        let ratio = (INPUT as f32 / w).min(INPUT as f32 / h).min(1.0);
-        let (nw, nh) = ((w * ratio) as u32, (h * ratio) as u32);
+        let max_side = INPUT as f32 * scale_factor;
+        let ratio = (max_side / w).min(max_side / h).min(1.0);
+        let nw = ((w * ratio) as u32).max(1);
+        let nh = ((h * ratio) as u32).max(1);
         let resized = image::imageops::resize(img, nw, nh, image::imageops::FilterType::Triangle);
-        let pw = nw.div_ceil(32) * 32;
-        let ph = nh.div_ceil(32) * 32;
+        let (pw, ph, ox, oy) = if scale_factor < 0.999 {
+            (INPUT, INPUT, (INPUT - nw) / 2, (INPUT - nh) / 2)
+        } else {
+            (nw.div_ceil(32) * 32, nh.div_ceil(32) * 32, 0, 0)
+        };
 
         let mut input = Array4::<f32>::zeros((1, 3, ph as usize, pw as usize));
         for y in 0..nh {
             for x in 0..nw {
                 let p = resized.get_pixel(x, y);
                 // (x - 127.5) / 128, RGB order (insightface feeds RGB)
-                input[[0, 0, y as usize, x as usize]] = (p[0] as f32 - 127.5) / 128.0;
-                input[[0, 1, y as usize, x as usize]] = (p[1] as f32 - 127.5) / 128.0;
-                input[[0, 2, y as usize, x as usize]] = (p[2] as f32 - 127.5) / 128.0;
+                input[[0, 0, (oy + y) as usize, (ox + x) as usize]] = (p[0] as f32 - 127.5) / 128.0;
+                input[[0, 1, (oy + y) as usize, (ox + x) as usize]] = (p[1] as f32 - 127.5) / 128.0;
+                input[[0, 2, (oy + y) as usize, (ox + x) as usize]] = (p[2] as f32 - 127.5) / 128.0;
             }
         }
 
@@ -135,15 +177,23 @@ impl Scrfd {
             })
             .collect::<Result<Vec<_>>>()?;
         let inverse_ratio = 1.0 / ratio;
-        decode_scrfd_outputs(
+        decode_scrfd_outputs_with_thresh(
             &tensors,
             ScrfdDecodeGeometry {
                 prepared_width: pw,
                 prepared_height: ph,
                 source_width: w as u32,
                 source_height: h as u32,
-                source_from_prepared: [inverse_ratio, 0.0, 0.0, 0.0, inverse_ratio, 0.0],
+                source_from_prepared: [
+                    inverse_ratio,
+                    0.0,
+                    -(ox as f32) * inverse_ratio,
+                    0.0,
+                    inverse_ratio,
+                    -(oy as f32) * inverse_ratio,
+                ],
             },
+            score_thresh,
         )
     }
 }
@@ -189,6 +239,14 @@ fn decode_scrfd_outputs(
     tensors: &[ScrfdTensor],
     geometry: ScrfdDecodeGeometry,
 ) -> Result<Vec<Face>> {
+    decode_scrfd_outputs_with_thresh(tensors, geometry, SCORE_THRESH)
+}
+
+fn decode_scrfd_outputs_with_thresh(
+    tensors: &[ScrfdTensor],
+    geometry: ScrfdDecodeGeometry,
+    score_thresh: f32,
+) -> Result<Vec<Face>> {
     let geometry = geometry.validate()?;
     let mut scores = Vec::new();
     let mut bboxes = Vec::new();
@@ -231,7 +289,7 @@ fn decode_scrfd_outputs(
                 for anchor in 0..2usize {
                     let index = (anchor_y * feature_width + anchor_x) * 2 + anchor;
                     let confidence = score[index];
-                    if !confidence.is_finite() || confidence < SCORE_THRESH {
+                    if !confidence.is_finite() || confidence < score_thresh {
                         continue;
                     }
                     // SCRFD regresses from integer grid origins, not cell centers.

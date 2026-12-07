@@ -277,6 +277,56 @@ impl LiquifyState {
         self.revision = self.revision.wrapping_add(1);
     }
 
+    /// Invert the freeze mask (`frozen <-> movable`).
+    pub fn invert_freeze(&mut self, source_w: u32, source_h: u32) {
+        self.ensure_initialized(source_w, source_h);
+        let snap = self.snapshot();
+        if self.undo_stack.len() >= MAX_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snap);
+        self.redo_stack.clear();
+        for f in &mut self.freeze {
+            *f = (1.0 - *f).clamp(0.0, 1.0);
+        }
+        self.has_freeze = self.freeze.iter().any(|&v| v < 0.995);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Uniformly scale the accumulated manual liquify displacement (`0.0` = reset, `1.0` = unchanged).
+    pub fn scale_warp(&mut self, factor: f32) {
+        if !self.is_active() {
+            return;
+        }
+        let k = factor.clamp(0.0, 2.0);
+        let snap = self.snapshot();
+        if self.undo_stack.len() >= MAX_HISTORY {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(snap);
+        self.redo_stack.clear();
+        for v in &mut self.dx {
+            *v *= k;
+        }
+        for v in &mut self.dy {
+            *v *= k;
+        }
+        self.dirty = self
+            .dx
+            .iter()
+            .zip(self.dy.iter())
+            .any(|(&a, &b)| a.abs() > 1e-6 || b.abs() > 1e-6);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn field_dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    pub fn pin_edges(&self) -> bool {
+        self.pin_edges
+    }
+
     /// Populate the freeze mask from an external single-channel `0..255` alpha mask
     /// (e.g. AI face or subject silhouette). When `invert == false`, high alpha freezes pixels;
     /// when `invert == true`, low alpha freezes pixels (protect background).
@@ -344,7 +394,7 @@ impl LiquifyState {
         if self.width == 0 || self.height == 0 {
             return None;
         }
-        let cap = max_edge.clamp(16, 256);
+        let cap = max_edge.clamp(16, 512);
         let long_edge = self.width.max(self.height);
         let (gw, gh) = if long_edge <= cap {
             (self.width, self.height)
@@ -500,8 +550,8 @@ impl LiquifyState {
 
         let point_diff_x = dab.dx * mesh_w;
         let point_diff_y = dab.dy * mesh_h;
-        // Scale pressure for smooth interactive per-dab feel.
-        let eff_pressure_push = 0.25 + 0.75 * pressure;
+        // Scale pressure for responsive elastic 1:1 cursor tracking.
+        let eff_pressure_push = (0.35 + 0.90 * pressure).clamp(0.10, 1.25);
         let eff_pressure_radial = (0.04 + 0.20 * pressure * rate).clamp(0.01, 0.35);
         let eff_pressure_twirl = (0.03 + 0.16 * pressure * rate).clamp(0.01, 0.25);
         let eff_pressure_reconstruct = (0.12 + 0.55 * pressure).clamp(0.05, 0.75);
@@ -560,8 +610,9 @@ impl LiquifyState {
                     }
                     LiquifyBrushMode::PushLeft => {
                         let scale2 = density * eff_pressure_push * mask;
-                        let dst_u = u - (point_diff_y * scale2 / mesh_h);
-                        let dst_v = v + (point_diff_x * scale2 / mesh_w);
+                        // Perpendicular (-dy, +dx) in pixel space converted cleanly to normalized (u, v).
+                        let dst_u = u - (point_diff_y * scale2 / mesh_w);
+                        let dst_v = v + (point_diff_x * scale2 / mesh_h);
                         let (res_u, res_v) = self.compose_warp(u, v, src_u, src_v, dst_u, dst_v);
                         next_dx[out_idx] = res_u - u;
                         next_dy[out_idx] = res_v - v;
@@ -762,29 +813,32 @@ impl LiquifyState {
         let fw_f = full_w as f32;
         let fh_f = full_h as f32;
 
-        for y in 0..h {
-            let v = (oy + y as f32 + 0.5) * inv_fh;
-            for x in 0..w {
-                let u = (ox + x as f32 + 0.5) * inv_fw;
-                let (du, dv) = self.sample_field_bilinear(u, v);
-                let dst_off = (y * w + x) * 4;
-                if du.abs() < 1e-6 && dv.abs() < 1e-6 {
-                    out[dst_off..dst_off + 4].copy_from_slice(&src[dst_off..dst_off + 4]);
-                    continue;
+        use rayon::prelude::*;
+        out.par_chunks_exact_mut(w * 4)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let v = (oy + y as f32 + 0.5) * inv_fh;
+                for x in 0..w {
+                    let u = (ox + x as f32 + 0.5) * inv_fw;
+                    let (du, dv) = self.sample_field_bilinear(u, v);
+                    let dst_off = x * 4;
+                    let src_off = (y * w + x) * 4;
+                    if du.abs() < 1e-6 && dv.abs() < 1e-6 {
+                        row[dst_off..dst_off + 4].copy_from_slice(&src[src_off..src_off + 4]);
+                        continue;
+                    }
+                    let su = (u + du).clamp(0.0, 1.0);
+                    let sv = (v + dv).clamp(0.0, 1.0);
+                    let lx = (su * fw_f - ox - 0.5).clamp(0.0, (w - 1) as f32);
+                    let ly = (sv * fh_f - oy - 0.5).clamp(0.0, (h - 1) as f32);
+                    let rgba = if high_quality {
+                        sample_rgba_catmull_rom(src, w, h, lx, ly)
+                    } else {
+                        sample_rgba_bilinear(src, w, h, lx, ly)
+                    };
+                    row[dst_off..dst_off + 4].copy_from_slice(&rgba);
                 }
-                let su = (u + du).clamp(0.0, 1.0);
-                let sv = (v + dv).clamp(0.0, 1.0);
-                // Convert back to local buffer pixel coordinates
-                let lx = (su * fw_f - ox - 0.5).clamp(0.0, (w - 1) as f32);
-                let ly = (sv * fh_f - oy - 0.5).clamp(0.0, (h - 1) as f32);
-                let rgba = if high_quality {
-                    sample_rgba_catmull_rom(src, w, h, lx, ly)
-                } else {
-                    sample_rgba_bilinear(src, w, h, lx, ly)
-                };
-                out[dst_off..dst_off + 4].copy_from_slice(&rgba);
-            }
-        }
+            });
         out
     }
 }
