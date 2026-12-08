@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -11,11 +12,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TURBOJPEG_SOURCE: pkg-config
 
 jobs:
   electron:
-    name: Electron Typecheck & Tests (Linux)
+    name: Electron Typecheck & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -40,23 +40,119 @@ jobs:
       - name: Production Vite & Electron main build
         run: pnpm --dir electron run build
 
-  # This acceptance cycle covers Linux; macOS and Windows remain unverified.
   rust:
-    name: Rust Core (Linux x64)
-    runs-on: ubuntu-latest
+    name: Native Rust (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x64
+            os: ubuntu-latest
+            platform: linux
+            arch: x64
+            target: x86_64-unknown-linux-gnu
+            turbo_source: vendor
+            cli: pixelmaster
+            capi: libpm_sdk_capi.so
+          - label: macOS arm64
+            os: macos-15
+            platform: macos
+            arch: arm64
+            target: aarch64-apple-darwin
+            turbo_source: pkg-config
+            cli: pixelmaster
+            capi: libpm_sdk_capi.dylib
+          - label: Windows x64
+            os: windows-latest
+            platform: windows
+            arch: x64
+            target: x86_64-pc-windows-msvc
+            turbo_source: explicit
+            cli: pixelmaster.exe
+            capi: pm_sdk_capi.dll
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_BUILD_TARGET: ${{ matrix.target }}
+      TURBOJPEG_SOURCE: ${{ matrix.turbo_source }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install native dependencies
+      - name: Configure MSVC developer environment (Windows)
+        if: matrix.platform == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Install native dependencies (Linux)
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libraw-dev libclang-dev libturbojpeg0-dev pkg-config
+          sudo apt-get install -y libraw-dev libclang-dev pkg-config cmake nasm
+      - name: Install native dependencies (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          brew install libraw jpeg-turbo llvm pkg-config
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix jpeg-turbo)/lib/pkgconfig" >> "$GITHUB_ENV"
+      - name: Cache native dependencies (Windows)
+        if: matrix.platform == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: build/.vcpkg-bincache
+          key: native-vcpkg-x64-windows-libraw-jpegturbo-v2
+      - name: Install native dependencies (Windows)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
+            $env:PATH = "C:\Program Files\NASM;$env:PATH"
+          }
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          $binCache = Join-Path $env:GITHUB_WORKSPACE "build\.vcpkg-bincache"
+          New-Item -ItemType Directory -Force -Path $binCache | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = $binCache
+          & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install libraw:x64-windows libjpeg-turbo:x64-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installed = Join-Path $vcpkgRoot "installed\x64-windows"
+          "LIBRAW_DIR=$installed" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TURBOJPEG_LIB_DIR=$installed\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TURBOJPEG_INCLUDE_DIR=$installed\include" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TURBOJPEG_DYNAMIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$installed\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          $msvcLink = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
+          if (-not (Test-Path $msvcLink)) { throw "MSVC linker not found: $msvcLink" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Append
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
-      - name: Run Rust library tests
+          shared-key: ci-native-${{ matrix.platform }}-${{ matrix.arch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run existing Linux library tests
+        if: matrix.platform == 'linux'
         run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-render-contract -p pm-ai -p pm-sdk --lib
-      - name: Check default SDK and N-API compilation
-        run: cargo check --locked --manifest-path rust/Cargo.toml -p pm-napi -p pm-sdk-cli -p pm-sdk-capi
+      - name: Build default SDK, N-API and CLI
+        run: cargo build --locked --release --manifest-path rust/Cargo.toml --target ${{ matrix.target }} -p pm-napi -p pm-sdk-cli -p pm-sdk-capi
+      - name: Publish native addon locally
+        run: node electron/scripts/copy-napi.cjs
+      - name: Check default native API (no GPU)
+        env:
+          PM_SDK_NATIVE_ADDON: ${{ github.workspace }}/electron/native/pm_napi.node
+        run: node --test sdk/node/test/default-native.test.cjs
       - name: Validate WGSL and uniform layouts (CPU only)
         run: cargo test --locked --manifest-path rust/Cargo.toml -p pm-gpu-engine --test shaders
+      - name: Upload native build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.platform }}-${{ matrix.arch }}
+          path: |
+            electron/native/pm_napi.node
+            rust/target/${{ matrix.target }}/release/${{ matrix.cli }}
+            rust/target/${{ matrix.target }}/release/${{ matrix.capi }}
+          if-no-files-found: error

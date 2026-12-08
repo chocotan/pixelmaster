@@ -1,4 +1,4 @@
-name: Release (Linux)
+name: Release (Linux / macOS / Windows)
 
 on:
   push:
@@ -10,6 +10,10 @@ on:
         description: "Release version tag override (e.g. v0.1.3); empty uses ref name"
         type: string
         default: ""
+      publish:
+        description: "Create or update a GitHub Release after building (manual dispatch only)"
+        type: boolean
+        default: false
       draft:
         description: "Publish as draft GitHub Release (manual dispatch only)"
         type: boolean
@@ -17,10 +21,10 @@ on:
       bundle_models:
         description: "Bundle AI models from Hugging Face (chocotan2026/pixelmaster) into installers"
         type: boolean
-        default: true
+        default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -28,11 +32,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  TURBOJPEG_SOURCE: pkg-config
   HF_MODEL_REPO: chocotan2026/pixelmaster
 
 jobs:
-  # macOS and Windows remain unverified and are outside this release cycle.
   build:
     name: Build ${{ matrix.label }}
     strategy:
@@ -45,14 +47,92 @@ jobs:
             arch: x64
             rust_target: x86_64-unknown-linux-gnu
             eb_flags: --linux --x64
+            shell: bash
+            turbojpeg_source: vendor
+          - label: macOS Apple Silicon (arm64)
+            os: macos-15
+            platform: macos
+            arch: arm64
+            rust_target: aarch64-apple-darwin
+            eb_flags: --mac --arm64
+            shell: bash
+            turbojpeg_source: pkg-config
+          - label: Windows x64
+            os: windows-latest
+            platform: windows
+            arch: x64
+            rust_target: x86_64-pc-windows-msvc
+            eb_flags: --win --x64
+            shell: pwsh
+            turbojpeg_source: explicit
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    env:
+      TURBOJPEG_SOURCE: ${{ matrix.turbojpeg_source }}
     steps:
       - uses: actions/checkout@v4
 
+      - name: Configure MSVC developer environment (Windows)
+        if: matrix.platform == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache vcpkg binary packages (Windows)
+        if: matrix.platform == 'windows'
+        uses: actions/cache@v4
+        with:
+          path: build/.vcpkg-bincache
+          key: vcpkg-bincache-win-x64-libraw-jpegturbo-v1
+
       - name: Install native dependencies (Linux)
+        if: matrix.platform == 'linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq libraw-dev libclang-dev libturbojpeg0-dev pkg-config zlib1g-dev rpm patchelf
+          sudo apt-get install -y -qq libraw-dev libclang-dev cmake nasm pkg-config zlib1g-dev rpm patchelf
+
+      - name: Install native dependencies (macOS)
+        if: matrix.platform == 'macos'
+        run: |
+          brew install libraw jpeg-turbo llvm pkg-config
+          echo "LIBCLANG_PATH=$(brew --prefix llvm)/lib" >> "$GITHUB_ENV"
+          echo "LIBRAW_DIR=$(brew --prefix libraw)" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$(brew --prefix jpeg-turbo)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+
+      - name: Install native dependencies (Windows)
+        if: matrix.platform == 'windows'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y --no-progress
+            $env:PATH = "C:\Program Files\CMake\bin;$env:PATH"
+          }
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            $env:PATH = "C:\Program Files\NASM;$env:PATH"
+          }
+          Get-Command cmake, nasm | Format-Table Name, Source
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT -and (Test-Path "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe")) { $env:VCPKG_INSTALLATION_ROOT } else { "C:\vcpkg" }
+          $binCache = Join-Path $env:GITHUB_WORKSPACE "build\.vcpkg-bincache"
+          New-Item -ItemType Directory -Force -Path $binCache | Out-Null
+          $env:VCPKG_DEFAULT_BINARY_CACHE = $binCache
+          & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install libraw:x64-windows libjpeg-turbo:x64-windows
+          "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VCPKG_DEFAULT_TRIPLET=x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIBRAW_DIR=$vcpkgRoot\installed\x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TURBOJPEG_LIB_DIR=$vcpkgRoot\installed\x64-windows\lib" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TURBOJPEG_INCLUDE_DIR=$vcpkgRoot\installed\x64-windows\include" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "TURBOJPEG_DYNAMIC=1" | Out-File -FilePath $env:GITHUB_ENV -Append
+          if (-not (Test-Path "C:\Program Files\LLVM\bin\libclang.dll")) {
+            throw "LLVM libclang.dll is required for LibRaw bindings"
+          }
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "$vcpkgRoot\installed\x64-windows\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          $msvcLink = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64\link.exe"
+          if (-not (Test-Path $msvcLink)) { throw "MSVC linker not found: $msvcLink" }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLink" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -76,105 +156,145 @@ jobs:
           python-version: "3.12"
 
       - name: Sync version from tag or input
-        shell: bash
+        env:
+          RAW_TAG: ${{ inputs.version || github.ref_name }}
+          PUBLISH_REQUESTED: ${{ github.event_name == 'push' || inputs.publish || false }}
         run: |
-          RAW_TAG="${{ inputs.version || github.ref_name }}"
-          VER="${RAW_TAG#v}"
-          if [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            node -e "
-              const fs = require('fs');
+          node -e "
+            const fs = require('fs');
+            const version = process.env.RAW_TAG.replace(/^v/, '');
+            const valid = /^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$/.test(version);
+            if (!valid && process.env.PUBLISH_REQUESTED === 'true') throw new Error('Publishing requires a version tag such as v0.1.3');
+            if (valid) {
               for (const p of ['package.json', 'electron/package.json']) {
                 const pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
-                pkg.version = process.argv[1];
+                pkg.version = version;
                 fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
               }
-            " "$VER"
-            echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
-          else
-            VER=$(node -p "require('./electron/package.json').version")
-            echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
-          fi
+            }
+            fs.appendFileSync(process.env.GITHUB_ENV, 'RELEASE_VERSION=' + require('./electron/package.json').version + '\n');
+          "
+
+      - name: Install optional model download client
+        if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
+        run: python -m pip install --quiet --upgrade "huggingface_hub>=0.26"
 
       - name: Download runtime AI models from Hugging Face
         if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
-        shell: bash
         run: |
-          python3 -m pip install --quiet --upgrade "huggingface_hub>=0.26"
-          python3 - <<'PY'
+          python -c "
+          import json
           import os
+          from pathlib import Path
           from huggingface_hub import snapshot_download
 
-          repo_id = os.environ["HF_MODEL_REPO"]
-          token = os.environ.get("HF_TOKEN") or None
+          repo_id = os.environ['HF_MODEL_REPO']
+          token = os.environ.get('HF_TOKEN') or None
           allow_patterns = [
-              "models/custom/*.onnx",
-              "models/pretrained/face/scrfd_2.5g_bnkps.onnx",
-              "models/pretrained/face/landmark_2d106.onnx",
-              "models/pretrained/face/yolov8n_pose.onnx",
-              "models/pretrained/raw/rawnind_bayer.onnx",
-              "ml/exports/retouch/*.onnx",
-              "ml/exports/retouch/*.onnx.export.json",
+              'models/custom/*.onnx',
+              'models/pretrained/face/scrfd_2.5g_bnkps.onnx',
+              'models/pretrained/face/landmark_2d106.onnx',
+              'models/pretrained/face/yolov8n_pose.onnx',
+              'models/pretrained/raw/rawnind_bayer.onnx',
+              'ml/exports/retouch/*.onnx',
+              'ml/exports/retouch/*.onnx.export.json',
           ]
           snapshot_download(
               repo_id=repo_id,
-              local_dir=".",
+              local_dir='.',
               allow_patterns=allow_patterns,
               token=token,
           )
-          print("Downloaded active AI runtime models from", repo_id)
-          PY
-          ls -lh models/custom/ models/pretrained/face/ models/pretrained/raw/
-          echo "Retouch ONNX count: $(ls ml/exports/retouch/*.onnx | wc -l)"
+          print('Downloaded active AI runtime models from', repo_id)
+          package_path = Path('electron/package.json')
+          package = json.loads(package_path.read_text(encoding='utf-8'))
+          package['build']['extraResources'].extend([
+              {'from': '../models', 'to': 'models', 'filter': ['**/*.onnx']},
+              {'from': '../ml/exports/retouch', 'to': 'ml/exports/retouch', 'filter': ['*.onnx', '*.onnx.export.json']},
+          ])
+          package_path.write_text(json.dumps(package, indent=2) + '\n', encoding='utf-8')
+          "
 
-      - name: Build Rust N-API addon & headless CLI
+      - name: Build Rust N-API addon, headless CLI and C API (default wgpu)
+        run: cargo build --locked --release --manifest-path rust/Cargo.toml --target ${{ matrix.rust_target }} -p pm-napi -p pm-sdk-cli -p pm-sdk-capi
+
+      - name: Copy native addon
         env:
           CARGO_BUILD_TARGET: ${{ matrix.rust_target }}
-        run: |
-          cargo build --locked --release --manifest-path rust/Cargo.toml --target ${{ matrix.rust_target }} -p pm-napi -p pm-sdk-cli
-          node electron/scripts/copy-napi.cjs
+        run: node electron/scripts/copy-napi.cjs
 
       - name: Bundle ONNX Runtime alongside native addon
-        shell: bash
-        run: |
-          python3 scripts/fetch-ort-runtime.py --platform ${{ matrix.platform }} --out electron/native
-          ls -lh electron/native/
+        run: python scripts/fetch-ort-runtime.py --platform ${{ matrix.platform }} --out electron/native
 
-      - name: Bundle native shared libraries (LibRaw + transitive deps) alongside native addon
-        shell: bash
-        run: |
-          python3 scripts/bundle-native-deps.py \
-            --platform ${{ matrix.platform }} \
-            --binary electron/native/pm_napi.node \
-            --out electron/native
-          ls -lh electron/native/
+      - name: Bundle native shared libraries alongside native addon
+        run: python scripts/bundle-native-deps.py --platform ${{ matrix.platform }} --binary electron/native/pm_napi.node --out electron/native
 
-      - name: Install Electron dependencies & build UI
-        run: |
-          pnpm --dir electron install --frozen-lockfile
-          pnpm --dir electron run typecheck
-          pnpm --dir electron run test
-          pnpm --dir electron run build
+      - name: Prepare ONNX Runtime install names (macOS)
+        if: matrix.platform == 'macos'
+        run: python scripts/bundle-native-deps.py --platform macos --binary electron/native/libonnxruntime.dylib --out electron/native
+
+      - name: Install Electron dependencies
+        run: pnpm --dir electron install --frozen-lockfile
+
+      - name: Typecheck Electron
+        run: pnpm --dir electron run typecheck
+
+      - name: Test Electron
+        run: pnpm --dir electron run test
+
+      - name: Build Electron UI
+        run: pnpm --dir electron run build
 
       - name: Package Electron desktop installer (${{ matrix.label }})
+        if: matrix.platform != 'macos'
         working-directory: electron
-        run: |
-          npx --yes electron-builder@25 ${{ matrix.eb_flags }} --publish never
+        run: npx --yes electron-builder@25 ${{ matrix.eb_flags }} --publish never
 
-      - name: Package headless CLI archive
-        shell: bash
+      - name: Package macOS app and disk image
+        if: matrix.platform == 'macos'
+        working-directory: electron
+        env:
+          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          if [ -n "$CSC_LINK" ] && [ -n "$CSC_KEY_PASSWORD" ]; then
+            CSC_IDENTITY_AUTO_DISCOVERY=true npx --yes electron-builder@25 ${{ matrix.eb_flags }} --publish never
+          else
+            unset CSC_LINK CSC_KEY_PASSWORD
+            echo "::notice::Building unsigned macOS app (no Developer ID credentials); native dylibs use local ad-hoc signatures only."
+            CSC_IDENTITY_AUTO_DISCOVERY=false npx --yes electron-builder@25 ${{ matrix.eb_flags }} --config.mac.identity=null --config.mac.notarize=false --publish never
+          fi
+
+      - name: Package headless CLI archive (Linux / macOS)
+        if: matrix.platform != 'windows'
         run: |
           mkdir -p electron/release/cli
           BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
           cp "$BIN_DIR/pixelmaster" electron/release/cli/
-          python3 scripts/bundle-native-deps.py \
+          if [ "${{ matrix.platform }}" = "macos" ]; then
+            cp electron/native/*.dylib electron/release/cli/
+          else
+            cp electron/native/*.so* electron/release/cli/
+          fi
+          python scripts/bundle-native-deps.py \
             --platform ${{ matrix.platform }} \
             --binary electron/release/cli/pixelmaster \
             --out electron/release/cli
           tar -czf "electron/release/PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C electron/release/cli .
           rm -rf electron/release/cli
-          ls -lh electron/release/
+
+      - name: Package headless CLI archive (Windows)
+        if: matrix.platform == 'windows'
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path electron/release/cli | Out-Null
+          Copy-Item "rust/target/${{ matrix.rust_target }}/release/pixelmaster.exe" electron/release/cli/
+          Copy-Item electron/native/*.dll electron/release/cli/
+          python scripts/bundle-native-deps.py --platform windows --binary electron/release/cli/pixelmaster.exe --out electron/release/cli
+          Compress-Archive -Path electron/release/cli/* -DestinationPath "electron/release/PixelMaster-CLI-$env:RELEASE_VERSION-windows-${{ matrix.arch }}.zip"
+          Remove-Item -Recurse -Force electron/release/cli
 
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
@@ -183,14 +303,19 @@ jobs:
           path: |
             electron/release/*.AppImage
             electron/release/*.deb
+            electron/release/*.dmg
+            electron/release/*.exe
+            electron/release/*.zip
             electron/release/*.tar.gz
           if-no-files-found: error
 
   publish:
     name: Create GitHub Release & Upload Artifacts
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish)
     steps:
       - uses: actions/download-artifact@v4
         with:

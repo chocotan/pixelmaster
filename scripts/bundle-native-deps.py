@@ -183,13 +183,14 @@ def bundle_windows(out_dir: Path) -> None:
     triplet = os.environ.get("VCPKG_DEFAULT_TRIPLET", "x64-windows")
     bin_dir = Path(vcpkg_root) / "installed" / triplet / "bin"
     if not bin_dir.is_dir():
-        print(f"Warning: vcpkg bin dir not found at {bin_dir}")
-        return
+        raise RuntimeError(f"vcpkg bin dir not found at {bin_dir}")
     count = 0
     for dll in sorted(bin_dir.glob("*.dll")):
         shutil.copy2(dll, out_dir / dll.name)
         print(f"  bundled {dll.name}")
         count += 1
+    if not count:
+        raise RuntimeError(f"No native DLLs found in {bin_dir}")
     print(f"Windows DLLs bundled into {out_dir}: {count}")
 
 

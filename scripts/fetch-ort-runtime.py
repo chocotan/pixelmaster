@@ -77,9 +77,17 @@ def main() -> int:
         if versioned:
             shutil.copy2(versioned[-1], out_dir / "libonnxruntime.so")
     elif args.platform == "macos" and not (out_dir / "libonnxruntime.dylib").exists():
-        versioned = sorted(out_dir.glob("libonnxruntime*.dylib"))
+        versioned = sorted(out_dir.glob("libonnxruntime.[0-9]*.dylib"))
         if versioned:
             shutil.copy2(versioned[-1], out_dir / "libonnxruntime.dylib")
+
+    entry_name = {
+        "linux": "libonnxruntime.so",
+        "macos": "libonnxruntime.dylib",
+        "windows": "onnxruntime.dll",
+    }[args.platform]
+    if not (out_dir / entry_name).is_file():
+        raise RuntimeError(f"Missing ONNX Runtime core library {entry_name} in {pkg} {args.version}")
 
     print(f"ONNX Runtime {args.version} ({args.platform}) ready in {out_dir}")
     return 0
