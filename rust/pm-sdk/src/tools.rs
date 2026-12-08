@@ -2,7 +2,7 @@ use super::*;
 
 impl Session {
     pub fn local_overlay(&self, mask: u32, semantic: u32) -> Result<Option<OverlayFrame>> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         if mask >= 6 || semantic >= 17 {
             bail!("local mask or semantic index out of range");
         }
@@ -17,7 +17,7 @@ impl Session {
             }))
     }
     pub fn apply_custom_masks(&self, document_json: &str, crop_json: Option<&str>) -> Result<bool> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         let doc: pm_render_contract::CustomMaskDocument = serde_json::from_str(document_json)?;
         doc.validate()?;
         let crop: Option<CropSettings> = crop_json
@@ -69,10 +69,11 @@ impl Session {
                 Ok(retouch::fit_frame_to(rendered, target_w, target_h))
             }
         } else {
-            let hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+            let native_p = retouch::native_params(params, self.config.retouch_models_dir.as_deref());
+            let hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
                 self.doc.analysis.as_deref(),
-                params,
-            );
+                &native_p,
+            ));
             run_with_renderer_retry(self, &hp, |engine| {
                 if full {
                     if out_w > pm_render_contract::MAX_PREVIEW_WIDTH
@@ -82,16 +83,16 @@ impl Session {
                     {
                         engine.export_rgba(&hp)
                     } else {
-                        engine.render_rgba(out_w, out_h, &hp)
+                        engine.render_preview_rgba(out_w, out_h, &hp)
                     }
                 } else {
-                    engine.render_rgba(target_w, target_h, &hp)
+                    engine.render_preview_rgba(target_w, target_h, &hp)
                 }
             })
         }
     }
     pub fn apply_remove_operation(&mut self, json: &str) -> Result<u64> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         if let Ok(op) = serde_json::from_str::<pm_render_contract::RemoveOperation>(json) {
             let revision = self
                 .engine
@@ -134,7 +135,7 @@ impl Session {
         Ok(self.tools.repair.revision())
     }
     pub fn liquify_command(&mut self, json: &str) -> Result<String> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         let (src_w, src_h) = self.doc.source_dimensions()?;
         #[derive(serde::Deserialize)]
         #[serde(tag = "action", rename_all = "camelCase")]
@@ -279,7 +280,7 @@ impl Session {
     }
 
     pub fn liquify_freeze_overlay(&self) -> Result<Option<OverlayFrame>> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         Ok(self
             .tools.liquify
             .freeze_overlay_rgba()
@@ -293,14 +294,14 @@ impl Session {
     /// Export compact interleaved `(du, dv)` RG32F warp grid of the manual Liquify field
     /// for 120 FPS WebGL2 GPU preview and mesh visualization.
     pub fn liquify_warp_grid(&self, max_edge: u32) -> Result<Option<(u32, u32, Vec<f32>)>> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         Ok(self.tools.liquify.export_warp_grid(max_edge))
     }
 
     /// Return the pre-liquify preview RGBA frame (cached base + repair strokes, NO manual liquify)
     /// so the WebGL2 renderer can warp it directly on the GPU at 120 FPS without double-warping.
     pub fn liquify_base_frame(&mut self) -> Result<Option<OverlayFrame>> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         let Some((_, w, h, buf)) = self.sync.base_preview_cache.as_ref() else {
             return Ok(None);
         };
@@ -316,7 +317,7 @@ impl Session {
         }))
     }
     pub fn repair_command(&mut self, json: &str) -> Result<String> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         #[derive(serde::Deserialize)]
         #[serde(tag = "action", rename_all = "camelCase")]
         enum Cmd {
@@ -421,7 +422,7 @@ impl Session {
     /// Execute AI Object Removal (SAM 2 + Adaptive LaMa / Fast Harmonic) and One-Click Passerby Removal
     /// (YOLOv8n-Pose + Depth Anything V2 + SAM 2 + Adaptive LaMa) commands.
     pub fn ai_remove_command(&mut self, json: &str) -> Result<String> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         #[derive(serde::Deserialize)]
         #[serde(tag = "action", rename_all = "camelCase")]
         enum Cmd {
@@ -812,6 +813,7 @@ impl Session {
         }
     }
     pub fn auto_straighten(&mut self, recipe: &Recipe) -> Result<f64> {
+        let _lease = self.cancel.enter(None)?;
         let f = self.render_preview(
             recipe,
             PreviewOptions {
@@ -823,6 +825,7 @@ impl Session {
         auto_geometry::straighten_angle(&f.rgba, f.width, f.height)
     }
     pub fn auto_perspective(&mut self, recipe: &Recipe, mode: &str) -> Result<String> {
+        let _lease = self.cancel.enter(None)?;
         let mut neutral = recipe.clone();
         neutral.params.crop.straighten = 0.0;
         neutral.params.crop.rect = pm_engine::crop::CropRect::default();
@@ -841,6 +844,7 @@ impl Session {
         Ok(serde_json::to_string(&est)?)
     }
     pub fn pick_point_color(&mut self, x: f64, y: f64, recipe: &Recipe) -> Result<Vec<f64>> {
+        let _lease = self.cancel.enter(None)?;
         if !x.is_finite() || !y.is_finite() {
             bail!("point coordinates must be finite");
         }

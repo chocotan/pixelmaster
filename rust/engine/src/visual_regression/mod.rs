@@ -335,7 +335,7 @@ fn validate_suite(suite: &VisualSuite) -> Result<()> {
 }
 
 fn adjustment_parameters_are_finite(params: &AdjustParams) -> Result<bool> {
-    Ok(crate::halide_params::validate_finite_params(params).is_ok())
+    Ok(crate::render_params::validate_finite_params(params).is_ok())
 }
 
 fn validate_identifier(label: &str, value: &str) -> Result<()> {

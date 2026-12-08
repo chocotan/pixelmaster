@@ -1,0 +1,227 @@
+// Port of tone_color.cpp:77-368. Input is the selected linear source mip.
+struct Params {
+    full_canvas: vec4<f32>,
+    tile_scale: vec4<f32>,
+    crop_x: vec4<f32>,
+    crop_y: vec4<f32>,
+    lens_leg: vec4<f32>,
+    effects: vec4<f32>,
+    resources: vec4<f32>,
+    reserved: vec4<f32>,
+    halo_fields: vec4<f32>,
+    mip_window: vec4<f32>,
+    render_window: vec4<f32>,
+}
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var output: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(2) var<uniform> params: Params;
+@group(0) @binding(3) var warp: texture_2d<f32>;
+// R = max(person channels 0,17,34,51)/255; G = background channel 11/255.
+@group(0) @binding(4) var person_mask: texture_2d<f32>;
+@group(0) @binding(5) var source_fields: texture_storage_2d<rgba32float, write>;
+
+fn finite4(v: vec4<f32>) -> vec4<f32> {
+    return select(vec4<f32>(0.0), v, abs(v) <= vec4<f32>(65504.0));
+}
+fn smooth_unit(v: f32) -> f32 {
+    let t = clamp(v, 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+fn native_divide(n:vec2<f32>,d:vec2<f32>)->vec2<f32> {
+    let q=n/d;return q+fma(-q,d,n)/d;
+}
+fn cubic(v: f32) -> f32 { return (v * v - 1.0) * v; }
+fn source_at(p: vec2<i32>) -> vec4<f32> {
+    let whole = clamp(p, vec2<i32>(0), vec2<i32>(params.mip_window.xy) - 1);
+    return textureLoad(source, whole - vec2<i32>(params.mip_window.zw), 0);
+}
+fn bilinear(p: vec2<f32>) -> vec4<f32> {
+    let i = vec2<i32>(floor(p));
+    let t = p - floor(p);
+    return mix(mix(source_at(i), source_at(i + vec2<i32>(1, 0)), t.x),
+               mix(source_at(i + vec2<i32>(0, 1)), source_at(i + vec2<i32>(1, 1)), t.x), t.y);
+}
+fn weights(t: f32) -> vec4<f32> {
+    return alpha_weights(t);
+}
+// Runtime +0 preserves Native SSE rounding when drivers fold constant-zero FMA.
+fn alpha_product(a: f32, b: f32) -> f32 { return fma(a, b, params.halo_fields.w); }
+fn alpha_weights(t: f32) -> vec4<f32> {
+    let t2 = alpha_product(t, t);
+    let half_t = alpha_product(0.5, t);
+    let three_halves_t = alpha_product(1.5, t);
+    return vec4<f32>(alpha_product(t, -0.5 + alpha_product(t, 1.0 - half_t)),
+        1.0 + alpha_product(t2, -2.5 + three_halves_t),
+        alpha_product(t, 0.5 + alpha_product(t, 2.0 - three_halves_t)),
+        alpha_product(t2, -0.5 + half_t));
+}
+fn catmull(p: vec2<f32>) -> vec4<f32> {
+    let i = vec2<i32>(floor(p));
+    let wx = weights(p.x - floor(p.x));
+    let wy = weights(p.y - floor(p.y));
+    let ax = alpha_weights(p.x - floor(p.x));
+    let ay = alpha_weights(p.y - floor(p.y));
+    var result = vec4<f32>(0.0);
+    var alpha = 0.0;
+    for (var row = 0; row < 4; row++) {
+        let y = i.y + row - 1;
+        let a = source_at(vec2<i32>(i.x - 1, y));
+        let b = source_at(vec2<i32>(i.x, y));
+        let c = source_at(vec2<i32>(i.x + 1, y));
+        let d = source_at(vec2<i32>(i.x + 2, y));
+        // The pinned SSE4.1 sampler rounds each RGB product, as for alpha below.
+        let r = fma(a,vec4f(wx.x),vec4f(0.)) + fma(b,vec4f(wx.y),vec4f(0.))
+              + fma(c,vec4f(wx.z),vec4f(0.)) + fma(d,vec4f(wx.w),vec4f(0.));
+        result += fma(r,vec4f(wy[row]),vec4f(0.));
+        let ar = alpha_product(a.a, ax.x) + alpha_product(b.a, ax.y)
+               + alpha_product(c.a, ax.z) + alpha_product(d.a, ax.w);
+        alpha += alpha_product(ar, ay[row]);
+    }
+    return max(vec4<f32>(result.rgb, alpha), vec4<f32>(0.0));
+}
+fn warp_at(p: vec2<i32>) -> vec2<f32> {
+    return textureLoad(warp, clamp(p, vec2<i32>(0), vec2<i32>(textureDimensions(warp)) - 1), 0).xy;
+}
+fn displacement(p: vec2<f32>) -> vec2<f32> {
+    let i = vec2<i32>(floor(p));
+    let t = p - floor(p);
+    let v = mix(mix(warp_at(i), warp_at(i + vec2<i32>(1, 0)), t.x),
+                mix(warp_at(i + vec2<i32>(0, 1)), warp_at(i + vec2<i32>(1, 1)), t.x), t.y);
+    return finite4(vec4<f32>(v, 0.0, 0.0)).xy;
+}
+// xyz: full-source pixel indices + pre-stretch lens edge coverage.
+fn coordinates(pixel: vec2<u32>) -> vec3<f32> {
+    let full = params.full_canvas.xy;
+    let global = vec2<f32>(pixel) + params.tile_scale.xy + 0.5;
+    let uv = native_divide(global,params.full_canvas.zw);
+    var base = native_divide(fma(global,full,vec2<f32>(0.0)),params.full_canvas.zw) - 0.5;
+    if params.crop_x.w > 0.5 {
+        base = vec2<f32>(dot(params.crop_x.xy, uv) + params.crop_x.z,
+                         dot(params.crop_y.xy, uv) + params.crop_y.z) - 0.5;
+    }
+    let kd = clamp(params.lens_leg.x / 100.0, -1.0, 1.0);
+    let kv = clamp(params.lens_leg.y / 100.0, -1.0, 1.0) * 0.35;
+    let kh = clamp(params.lens_leg.z / 100.0, -1.0, 1.0) * 0.35;
+    var bounds = 1.0;
+    if abs(kd) > 1e-4 || abs(kv) > 1e-4 || abs(kh) > 1e-4 {
+        let n = (base + 0.5) * params.reserved.zw * 2.0 - 1.0;
+        let denom = max(1.0 - kv * n.y - kh * n.x, 0.20);
+        let persp_scale = 1.0 / (1.0 + 0.35 * (abs(kv) + abs(kh)));
+        let pk = (n * persp_scale) / denom;
+        let aspect = full.x / full.y;
+        let a = pk * vec2<f32>(max(aspect, 1.0), max(1.0 / aspect, 1.0));
+        let max_r2 = 1.0 + max(aspect * aspect, 1.0 / (aspect * aspect));
+        let r2 = clamp(dot(a, a) / max(max_r2 * 0.5, 1.0), 0.0, 2.0);
+        let dist_scale = 1.0 / (1.0 + 0.25 * max(-kd, 0.0));
+        let radius = max(1.0 - 0.35 * kd * r2, 0.20) * dist_scale;
+        let warped = clamp((pk * radius + 1.0) * 0.5, vec2<f32>(-0.5), vec2<f32>(1.5));
+        base = warped * full - 0.5;
+        let feather = 1.5 / full;
+        bounds = smooth_unit((warped.x + feather.x) / feather.x)
+               * smooth_unit((1.0 + feather.x - warped.x) / feather.x)
+               * smooth_unit((warped.y + feather.y) / feather.y)
+               * smooth_unit((1.0 + feather.y - warped.y) / feather.y);
+    }
+    let leg = clamp(params.lens_leg.w / 100.0, -1.0, 1.0);
+    if abs(leg) > 1e-4 {
+        let v = clamp((base.y + 0.5) / full.y, 0.0, 1.0);
+        let res_min = 0.48 + 0.045 * leg;
+        let res_max = 0.92 - 0.030 * leg;
+        let len_inv = (res_max - res_min) / (0.92 - 0.48);
+        let start_inv = res_min / 0.48;
+        let end_inv = (1.0 - res_max) / (1.0 - 0.92);
+        let more = (end_inv - len_inv) - 0.25 * (len_inv - start_inv);
+        let less = (len_inv - start_inv) - 0.25 * more;
+        let ref_less = (0.65 * 0.5 * less) / 0.92;
+        var mapped: f32;
+        if v < 0.48 {
+            let r = v / 0.48;
+            mapped = r * res_min + (0.48 * 0.48 / 0.65) * cubic(r) * ref_less;
+        } else if v > 0.92 {
+            let pad = 1.0 - 0.92;
+            let r = (v - 0.92) / pad;
+            let inv = 1.0 - r;
+            mapped = inv * res_max + r + (pad * pad / 0.65) * cubic(inv) * more;
+        } else {
+            let seg = 0.92 - 0.48;
+            let r = (v - 0.48) / seg;
+            let inv = 1.0 - r;
+            mapped = inv * res_min + r * res_max + (seg * seg / 0.65)
+                   * (cubic(inv) * ref_less + cubic(r) * more);
+        }
+        base.y += (clamp(mapped, 0.0, 1.0) - v) * full.y;
+    }
+    let warp_p = native_divide(fma(base+0.5,vec2<f32>(textureDimensions(warp)),vec2<f32>(0.0)),full) - 0.5;
+    return vec3<f32>(base + displacement(warp_p), bounds);
+}
+
+fn sample_geometry(coord: vec3<f32>) -> vec4<f32> {
+    let sample_p = native_divide(fma(coord.xy+0.5,params.mip_window.xy,vec2<f32>(0.0)),params.full_canvas.xy) - 0.5;
+    var base = bilinear(sample_p);
+    // Even a zero grid selects Catmull when either warp dimension is >1.
+    if any(textureDimensions(warp) > vec2<u32>(1)) { base = catmull(sample_p); }
+    base = finite4(base);
+    if all(params.effects == vec4<f32>(0.0)) {
+        return vec4<f32>(base.rgb * coord.z, base.a);
+    }
+    let src_size = params.mip_window.xy;
+    let src_min = min(src_size.x, src_size.y);
+    let d = (sample_p + 0.5) / src_size - 0.5;
+    let pb = clamp(params.effects.x / 100.0, 0.0, 1.0);
+    let cd = clamp(params.effects.y / 100.0, 0.0, 1.0);
+    let ca = clamp(params.effects.z / 100.0, -1.0, 1.0);
+    let rb = clamp(params.effects.w / 100.0, 0.0, 1.0);
+    let mask_size = vec2<i32>(textureDimensions(person_mask));
+    let mask_p = clamp(vec2<i32>(floor((coord.xy + 0.5) * params.resources.xy)),
+                       vec2<i32>(0), mask_size - 1);
+    let mask = textureLoad(person_mask, mask_p, 0).rg;
+    var bg = smooth_unit((length(d) - 0.22) / 0.38);
+    if mask.r > 0.01 || mask.g > 0.01 { bg = 1.0 - clamp(mask.r, 0.0, 1.0); }
+    let bokeh = pb * 0.014 * src_min * bg;
+    let radial = d * (rb * 0.14 * max(length(d) - 0.08, 0.0) * src_min);
+    let lens_active = abs(clamp(params.lens_leg.x / 100.0, -1.0, 1.0)) > 1e-4
+        || abs(clamp(params.lens_leg.y / 100.0, -1.0, 1.0) * 0.35) > 1e-4
+        || abs(clamp(params.lens_leg.z / 100.0, -1.0, 1.0) * 0.35) > 1e-4;
+    var result = base;
+    for (var c = 0; c < 3; c++) {
+        let shift = select(select(0.0, cd * 0.025 - ca * 0.008, c == 2), -cd * 0.025 + ca * 0.008, c == 0);
+        let disp_active = abs(shift) > 1e-6;
+        var eff = sample_p;
+        var disp = base[c];
+        if disp_active { eff += d * src_min * shift; disp = bilinear(eff)[c]; }
+        let radial_value = (disp + bilinear(eff - radial * 0.333333)[c]
+            + bilinear(eff - radial * 0.666667)[c] + bilinear(eff - radial)[c]) * 0.25;
+        var portrait_value = disp;
+        if bokeh > 0.25 {
+            portrait_value = (disp + bilinear(eff + vec2<f32>(bokeh, 0.0))[c]
+                + bilinear(eff - vec2<f32>(bokeh, 0.0))[c]
+                + bilinear(eff + vec2<f32>(0.0, bokeh))[c]
+                + bilinear(eff - vec2<f32>(0.0, bokeh))[c]) * 0.2;
+        }
+        var blurred = disp;
+        if rb > 0.001 && pb > 0.001 { blurred = (portrait_value * pb + radial_value * rb) / max(pb + rb, 1e-4); }
+        else if rb > 0.001 { blurred = radial_value; }
+        else if pb > 0.001 { blurred = portrait_value; }
+        if rb > 0.001 || pb > 0.001 || disp_active || lens_active {
+            result[c] = finite4(vec4<f32>(blurred))[0] * coord.z;
+        }
+    }
+    return result;
+}
+
+@compute @workgroup_size(8, 8)
+fn main(@builtin(global_invocation_id) invocation: vec3<u32>) {
+    let size = textureDimensions(output);
+    if any(invocation.xy >= size) { return; }
+    let coord = coordinates(invocation.xy);
+    let halo = u32(params.halo_fields.x);
+    if params.halo_fields.y > 0.5 {
+        let full_fields = params.halo_fields.z > 0.5;
+        let core_pixel = select(invocation.xy - vec2<u32>(halo), invocation.xy, full_fields);
+        if (full_fields || all(invocation.xy >= vec2<u32>(halo))) && all(core_pixel < textureDimensions(source_fields)) {
+            textureStore(source_fields, vec2<i32>(core_pixel),
+                vec4<f32>((coord.xy + 0.5) * params.reserved.zw, 0.0, coord.z));
+        }
+    }
+    textureStore(output, vec2<i32>(invocation.xy), sample_geometry(coord));
+}

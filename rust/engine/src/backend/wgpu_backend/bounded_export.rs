@@ -1,0 +1,327 @@
+//! File encoders for a bounded typed raster. No full Frame or full output Vec.
+#[cfg(test)]
+#[path = "test_support/public_bounded_export.rs"]
+mod public_tests;
+use anyhow::{ensure, Context, Result};
+use pm_gpu_engine::export::{product_renderer::{execute_to_raster, ExportProductRenderer, TypedRaster, ExportPoint, ExportResult, JobSnapshot,
+    JobSnapshotCurrent, PrivateOutput, RasterReader, Reservation, TransactionalEncoder},
+    portrait_checkpoint::CheckpointMemory, ExportFormat, ExportJob, ExportReport, OutputContract,
+    SourceDescriptor, SourceReader, SourceWindow};
+use pm_render_contract::{ElementType, RenderExtent};
+use std::{cell::RefCell, io::{Seek, Write}, path::Path};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BoundedFileFormat { OpenExr, Jpeg { quality: u8 }, Png, Tiff }
+pub struct BoundedFileEncoder { pub format: BoundedFileFormat }
+#[derive(Clone,Copy,Debug)]
+pub struct BoundedSourceMetadata {pub as_shot_wb:Option<crate::AsShotWb>,pub exposure_bias:f32}
+impl super::WgpuBackend {
+    pub fn load_bounded_source_reader(&self,reader:RasterReader,
+        metadata:BoundedSourceMetadata)->Result<pm_gpu_engine::export::product_renderer::BoundedSourceOwner> {
+        let descriptor=reader.descriptor();descriptor.validate()?;
+        let info=super::wgpu_params::GpuSourceInfo {width:descriptor.extent.width,height:descriptor.extent.height,
+            encoding:descriptor.encoding,as_shot_wb:metadata.as_shot_wb,exposure_bias:metadata.exposure_bias};info.validate()?;
+        let mut state=self.state()?;
+        ensure!(state.private_file_cache.is_none(), "source replacement conflicts with private file export");
+        let owner=self.engine.load_bounded_source_reader(reader)?;
+        *state=super::state::BackendState {source:Some(info),..Default::default()};Ok(owner)
+    }
+}
+/// Object-safe bridge for RenderBackend/SDK. Implementations use the owner's publication
+/// lock and captured native witness; they must not re-enter backend/engine render locks.
+pub trait BoundedExportGuard {
+    fn validate_backend(&self, actual:&crate::backend::snapshot::BackendRevisionSnapshot)->Result<()>;
+    fn check(&self, expected: &JobSnapshot, point: ExportPoint) -> Result<()>;
+    fn commit(&self, expected: &JobSnapshot, publish: &mut dyn FnMut() -> Result<()>) -> Result<()>;
+}
+struct FileGuard<'a>(&'a dyn BoundedExportGuard);
+impl JobSnapshotCurrent for FileGuard<'_> {
+    fn check(&self, expected:&JobSnapshot, point:ExportPoint)->Result<()> {self.0.check(expected,point)}
+    fn commit<T>(&self, expected:&JobSnapshot, publish:impl FnOnce()->Result<T>)->Result<T> {
+        let mut publish=Some(publish);let mut value=None;
+        self.0.commit(expected,&mut || {value=Some(publish.take().context("file publication callback invoked twice")?()?);Ok(())})?;
+        value.context("file publication callback was not invoked")
+    }
+}
+pub struct BoundedExportRequest<'a> {
+    pub params: &'a crate::AdjustParams,
+    pub snapshot: &'a JobSnapshot,
+    pub current: &'a dyn BoundedExportGuard,
+    pub ledger: std::sync::Arc<dyn pm_gpu_engine::export::portrait_checkpoint::CheckpointLedger>,
+    pub source_owner: Option<&'a pm_gpu_engine::export::product_renderer::BoundedSourceOwner>,
+    pub target: &'a Path,
+    pub spool_directory: &'a Path,
+    pub format: BoundedFileFormat,
+    pub tile_edge: u32,
+    pub host_limit: u64,
+}
+impl super::WgpuBackend {
+    /// Public full native S1-S7 producer. SDK owns cancellation and final publication locking.
+    pub fn export_file_with_snapshot(&self, request: BoundedExportRequest<'_>) -> Result<ExportResult> {
+        use pm_gpu_engine::{export::{product_renderer::with_product_renderer,Halo,TilePlan},
+            passes::s5_tone_local::hdr::NativeHdrParams,uniforms::local::LocalControlRecord};
+        request.snapshot.validate()?;
+        ensure!((1..=512).contains(&request.tile_edge),"bounded production tile edge must be 1..512");
+        let current=FileGuard(request.current);JobSnapshotCurrent::check(&current,request.snapshot,ExportPoint::BeforeTile)?;
+        let state=self.state()?;
+        let source=state.source.context("no wgpu source loaded")?;
+        let params=state.source_params(request.params)?;
+        let (width,height)=params.crop.frame(crate::crop::SourceSize {width:source.width,height:source.height})
+            .map_err(anyhow::Error::msg)?.native_size();
+        let mut parameters=crate::HalideParameterSnapshot::new(request.snapshot.revisions.params_revision,params,[])?;
+        let hdr=request.format==BoundedFileFormat::OpenExr;
+        if hdr {ensure!(params.hdr_enabled,"EXR requires actual HDR controls");parameters=parameters.with_hdr_export()?;}
+        let parameters=parameters.render_parameters();let output=OutputContract::from_parameters(&parameters)?;
+        let packed=super::wgpu_params::pack_with_geometry_for_output(&params,source,width,height,self.engine.has_geometry_sidecar()?,output.format())?;
+        let records=super::wgpu_params::local_records(&params)?.into_iter().map(|r|LocalControlRecord {mask:u32::from(r.mask),semantic:u32::from(r.semantic),values:r.values}).collect::<Vec<_>>();
+        let local_color=super::wgpu_params::local_color_sidecars(&params)?;
+        let portrait=super::wgpu_params::portrait::pack(&params)?;
+        let native_hdr=hdr.then(||NativeHdrParams::new(params.hdr_enabled,params.hdr_max_ev,true,
+            [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,params.sdr_shadows,params.sdr_whites,params.sdr_clarity])).transpose()?;
+        self.engine.with_export_resources(request.ledger,|resources| {
+            use crate::backend::snapshot::{BackendRevisionSnapshot,AcceptedGraphNode,WgpuSidecarSnapshot};
+            let n=&resources.witness;let s=&n.sidecars;
+            let points=state.curves.channels.iter().map(Vec::len).sum::<usize>()
+                +state.local_curves.banks.iter().flat_map(|b|b.channels.iter()).map(Vec::len).sum::<usize>();
+            let _snapshot_host=Reservation::new(resources.ledger.clone(),CheckpointMemory {
+                host_bytes:n.graph_keys.len()as u64*std::mem::size_of::<AcceptedGraphNode>()as u64
+                    +state.local_curves.banks.len()as u64*std::mem::size_of::<[Vec<(f32,f32)>;4]>()as u64+points as u64*8,
+                ..Default::default()})?;
+            let actual=BackendRevisionSnapshot::Wgpu {source_content:n.source_content,sidecars:WgpuSidecarSnapshot {
+                source:s.source,mask_bank:s.mask_bank,ai_mask:s.ai_mask,portrait_mask:s.portrait_mask,active_face:s.active_face,
+                geometry:s.geometry,local_curve:s.local_curve,repair:s.repair,repair_strength_bits:s.repair_strength_bits,
+                analysis_key:s.analysis_key,statistics_key:s.statistics_key.map(|k|(k.source_id,k.source_revision,k.source_analysis_revision,k.mask_revision,k.semantic_revision,k.active_face,k.denoise_bits)),
+                custom_key:s.custom_key.map(|k|(k.source_id,k.source_revision,k.mask_revision,k.semantic_revision,k.controls_hash)),local_data_key:s.local_data_key},
+                accepted_graph:n.graph_keys.iter().map(|k|AcceptedGraphNode {node:k.node as u8,upstream:k.upstream,parameters:k.parameters,sidecars:k.sidecars,
+                    roi:[k.roi.origin_x,k.roi.origin_y,k.roi.width,k.roi.height,k.roi.canvas_width,k.roi.canvas_height,k.roi.mip]}).collect(),
+                curves:state.curves.channels.clone(),local_curves:state.local_curves.banks.iter().map(|b|b.channels.clone()).collect(),raw_amount:state.raw_amount};
+            request.current.validate_backend(&actual)?;
+            if resources.source.is_f32() && state.raw_amount.is_none() {
+                request.source_owner.context("reader-backed source requires its actual sealed source owner")?.require(&resources.witness,&resources.ledger)?;
+            }
+            ensure!(resources.witness.source_content.0==request.snapshot.revisions.source_id
+                && resources.witness.source_content.1==request.snapshot.revisions.source_revision,"actual backend source differs from snapshot");
+            let descriptor=resources.source_input_descriptor(&portrait,hdr);
+            let plan=TilePlan::new(RenderExtent::source(width,height)?,request.tile_edge,Halo::new(0)?)?;
+            let job=ExportJob::new(plan,descriptor,request.snapshot.revisions,parameters,
+                pm_gpu_engine::texture_pool::DEFAULT_TEXTURE_BUDGET,request.host_limit)?;
+            with_product_renderer(resources,&job,packed,portrait,native_hdr,&state.sidecars,&records,&local_color,
+                request.spool_directory,request.snapshot,&current,|source,renderer| {
+                    let revision=pm_gpu_engine::graph::node::fingerprint(&format!("{:?}{:?}{:?}",request.snapshot,params,request.format)).max(1);
+                    render_bounded_export(&job,request.snapshot,&current,source,renderer,revision,request.target,request.format)
+                })
+        })
+    }
+}
+impl TransactionalEncoder for BoundedFileEncoder {
+    fn output_limit(&self, d: SourceDescriptor, output: OutputContract) -> Result<u64> {
+        match (self.format, output.format()) {
+            (BoundedFileFormat::OpenExr, ExportFormat::HdrRgba32Float) => {
+                ensure!(d.element_type == ElementType::F32, "EXR requires actual final F32 raster");
+                Ok(d.extent.pixels() * 16 + u64::from(d.extent.height) * 32 + 65536)
+            },
+            (BoundedFileFormat::Jpeg { quality }, ExportFormat::SdrRgba8) => {
+                ensure!((1..=100).contains(&quality), "JPEG quality must be 1..100");
+                Ok(d.extent.pixels() * 24 + 65536)
+            },
+            (BoundedFileFormat::Png | BoundedFileFormat::Tiff, ExportFormat::SdrRgba8) => Ok(d.extent.pixels() * 4 + u64::from(d.extent.height) * 64 + 65536),
+            _ => anyhow::bail!("requested file format does not match native HDR/SDR output contract"),
+        }
+    }
+    fn encode(&mut self, pixels: &mut RasterReader, output: OutputContract,
+        file: &mut PrivateOutput, guard: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        ensure!(std::sync::Arc::ptr_eq(pixels.ledger(), file.ledger()), "encoder/raster use different ledgers");
+        self.output_limit(pixels.descriptor(), output)?;
+        pixels.verify()?; guard()?;
+        match self.format {
+            BoundedFileFormat::OpenExr => encode_exr(pixels, output, file, guard),
+            BoundedFileFormat::Jpeg { quality } => encode_jpeg(pixels, file, quality, guard),
+            BoundedFileFormat::Png => encode_png(pixels, file, guard),
+            BoundedFileFormat::Tiff => encode_tiff(pixels, file, guard),
+        }?;
+        pixels.verify()?; guard()?; file.flush()?; Ok(())
+    }
+}
+struct DeviceChecked<'a,C> {current:&'a C,device:&'a dyn Fn()->Result<()>}
+impl<C:JobSnapshotCurrent> JobSnapshotCurrent for DeviceChecked<'_,C> {
+    fn check(&self,s:&JobSnapshot,p:ExportPoint)->Result<()> {(self.device)()?;self.current.check(s,p)}
+    fn commit<T>(&self,s:&JobSnapshot,publish:impl FnOnce()->Result<T>)->Result<T> {
+        self.current.commit(s,||{(self.device)()?;publish()})
+    }
+}
+/// The production late-stage job entry. Originals, real S3 stream reader and all immutable
+/// global materials belong to the renderer's typed snapshot. No full output Frame/Vec exists.
+#[allow(clippy::too_many_arguments)]
+pub fn render_bounded_export<C: JobSnapshotCurrent, S: SourceReader + ?Sized>(
+    job: &ExportJob, snapshot: &JobSnapshot, current: &C, source: &mut S,
+    renderer: &mut ExportProductRenderer<'_, '_, C>, output_revision: u64,
+    target: &Path, format: BoundedFileFormat,
+) -> Result<ExportResult> {
+    snapshot.validate()?;
+    ensure!(output_revision != 0 && output_revision != snapshot.revisions.source_revision,
+        "final output producer is missing/aliases original source");
+    current.check(snapshot, ExportPoint::BeforeTile)?;
+    let output=job.output();
+    let descriptor=SourceDescriptor {extent:job.plan().output_extent(),identity:(snapshot.revisions.source_id,output_revision),
+        encoding:if output.format()==ExportFormat::HdrRgba32Float {pm_render_contract::SourceEncoding::LinearSrgb}
+            else {pm_render_contract::SourceEncoding::GammaSrgb},
+        element_type:if output.format()==ExportFormat::HdrRgba32Float {ElementType::F32}else{ElementType::U8}};
+    let ledger=renderer.ledger().clone();
+    let mut encoder=BoundedFileEncoder {format};
+    let limit=encoder.output_limit(descriptor,output)?;
+    let mut file=PrivateOutput::create(target,limit,ledger.clone())?;
+    let directory=target.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut raster=TypedRaster::create(directory,descriptor,job.plan(),ledger)?;
+    let windows=renderer.source_windows();
+    let (report,mut pixels)=execute_to_raster(job,snapshot,current,source,&windows,renderer,&mut raster)?;
+    let device=||renderer.check_device();let checked=DeviceChecked {current,device:&device};
+    encoder.encode(&mut pixels,output,&mut file,&mut ||JobSnapshotCurrent::check(&checked,snapshot,ExportPoint::EncodeBlock))?;
+    file.commit(snapshot,&checked,report,descriptor,output)
+}
+/// Entry for SDK/NAPI once the production renderer has sealed all exact final pixels.
+/// The owner performs the final current check AND rename under its publication lock.
+pub fn encode_bounded_export(pixels: &mut RasterReader, output: OutputContract,
+    report: ExportReport, snapshot: &JobSnapshot, current: &impl JobSnapshotCurrent,
+    target: &Path, format: BoundedFileFormat) -> Result<ExportResult> {
+    snapshot.validate()?; current.check(snapshot, ExportPoint::BeforeEncode)?;
+    let mut encoder = BoundedFileEncoder { format };
+    let limit = encoder.output_limit(pixels.descriptor(), output)?;
+    let mut file = PrivateOutput::create(target, limit, pixels.ledger().clone())?;
+    encoder.encode(pixels, output, &mut file, &mut || current.check(snapshot, ExportPoint::EncodeBlock))?;
+    file.commit(snapshot, current, report, pixels.descriptor(), output)
+}
+fn row(pixels: &mut RasterReader, y: u32, destination: &mut [u8]) -> Result<()> {
+    let d = pixels.descriptor();
+    pixels.read_window(SourceWindow { origin: [0,y], extent: RenderExtent { width: d.extent.width, height: 1 } }, destination)
+}
+fn encode_exr(pixels: &mut RasterReader, output: OutputContract, file: &mut PrivateOutput,
+    guard: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    use exr::{block::{self, UncompressedBlock, writer::ChunksWriter}, math::Vec2,
+        meta::{attribute::{AttributeValue, ChannelDescription, Chromaticities, Compression, LineOrder, SampleType, Text}, header::Header, BlockDescription}};
+    let d = pixels.descriptor(); let color = output.hdr().context("EXR has no native HDR metadata")?;
+    let mut header = Header::new(Text::from("PixelMaster"), (d.extent.width as usize,d.extent.height as usize),
+        ["A","B","G","R"].into_iter().map(|n| ChannelDescription::new(n, SampleType::F32, true)).collect());
+    // Sequential uncompressed scanline blocks are lossless and bound both codec and host scratch.
+    header = header.with_encoding(Compression::Uncompressed, BlockDescription::ScanLines, LineOrder::Increasing);
+    header.shared_attributes.chromaticities = Some(Chromaticities {
+        red: Vec2(color.primaries[0][0],color.primaries[0][1]), green: Vec2(color.primaries[1][0],color.primaries[1][1]),
+        blue: Vec2(color.primaries[2][0],color.primaries[2][1]), white: Vec2(color.white_xy[0],color.white_xy[1]),
+    });
+    header.own_attributes.white_luminance = Some(color.reference_white_nits);
+    header.own_attributes.other.insert(Text::from("pixelmasterPeakLinear"), AttributeValue::F32(color.peak_linear));
+    header.own_attributes.other.insert(Text::from("pixelmasterTransfer"), AttributeValue::Text(Text::from("linear")));
+    let row_bytes = d.extent.width as usize * 16;
+    // Input row + planar EXR block + the crate's lossless debug/check scratch + offset tables.
+    let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory {
+        host_bytes: row_bytes as u64 * 5 + u64::from(d.extent.height)*32 + 65536, ..Default::default()
+    })?;
+    let mut input = vec![0;row_bytes];
+    let mut failure = None;
+    block::write(file, std::iter::once(header).collect(), true, |meta, writer| {
+        for (index, at) in block::enumerate_ordered_header_block_indices(&meta.headers) {
+            let result = (|| -> Result<_> {
+                guard()?; pixels.verify()?;
+                ensure!(at.pixel_size.1 == 1 && at.pixel_size.0 == d.extent.width as usize, "EXR writer unexpectedly requested an unbounded block");
+                row(pixels, at.pixel_position.1 as u32, &mut input)?;
+                for pixel in input.chunks_exact(16) {
+                    let v: [f32;4] = std::array::from_fn(|c| f32::from_le_bytes(pixel[c*4..c*4+4].try_into().unwrap()));
+                    ensure!(v[..3].iter().all(|v| v.is_finite() && (0.0..=color.peak_linear).contains(v))
+                        && v[3].is_finite() && (0.0..=1.0).contains(&v[3]), "invalid final native HDR raster pixel");
+                }
+                let block = UncompressedBlock::from_lines(&meta.headers[0].channels, at, |line| {
+                    let channel = [3,2,1,0][line.location.channel];
+                    for (x, value) in line.value.chunks_exact_mut(4).enumerate() {
+                        value.copy_from_slice(&input[x*16+channel*4..x*16+channel*4+4]);
+                    }
+                });
+                guard()?; Ok(block)
+            })();
+            match result {
+                Ok(block) => writer.write_chunk(index, block.compress_to_chunk(&meta.headers)?)?,
+                Err(error) => { failure = Some(error); return Err(exr::error::Error::Aborted); },
+            }
+        }
+        Ok(())
+    }).map_err(|e| failure.take().unwrap_or_else(|| e.into()))?;
+    Ok(())
+}
+struct JpegRows<'a> { pixels: RefCell<&'a mut RasterReader>, row: RefCell<Vec<u8>>,
+    error: RefCell<Option<anyhow::Error>>, guard: RefCell<&'a mut dyn FnMut() -> Result<()>>, width: u16, height: u16 }
+impl jpeg_encoder::ImageBuffer for &JpegRows<'_> {
+    fn get_jpeg_color_type(&self) -> jpeg_encoder::JpegColorType { jpeg_encoder::JpegColorType::Ycbcr }
+    fn width(&self) -> u16 { self.width }
+    fn height(&self) -> u16 { self.height }
+    fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>;4]) {
+        let mut input = self.row.borrow_mut();
+        if self.error.borrow().is_none() {
+            let result = (|| { (self.guard.borrow_mut())()?; row(&mut self.pixels.borrow_mut(), u32::from(y), &mut input) })();
+            if let Err(e) = result { *self.error.borrow_mut() = Some(e); input.fill(0); }
+        }
+        for rgba in input.chunks_exact(4) {
+            let (y,cb,cr) = jpeg_encoder::rgb_to_ycbcr(rgba[0],rgba[1],rgba[2]);
+            buffers[0].push(y); buffers[1].push(cb); buffers[2].push(cr);
+        }
+    }
+}
+fn encode_jpeg(pixels: &mut RasterReader, file: &mut PrivateOutput, quality: u8,
+    guard: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    let d = pixels.descriptor();
+    let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory {
+        host_bytes: u64::from(d.extent.width)*128 + 1024*1024, ..Default::default()
+    })?;
+    let image = JpegRows { pixels: RefCell::new(pixels), row: RefCell::new(vec![0;d.extent.width as usize*4]),
+        error: RefCell::new(None), guard: RefCell::new(guard), width: d.extent.width.try_into()?, height: d.extent.height.try_into()? };
+    let mut encoder = jpeg_encoder::Encoder::new(file,quality);
+    // The installed crate's baseline interleaved path retains MCU rows; progressive/optimized paths retain a frame.
+    encoder.set_optimized_huffman_tables(false); encoder.set_progressive(false);
+    let result = encoder.encode_image(&image);
+    if let Some(e) = image.error.borrow_mut().take() { return Err(e); }
+    result?; Ok(())
+}
+// The installed image PNG/TIFF facades accept only whole slices. These lossless baseline
+// serializations use seek/row blocks and std IO, avoiding a new dependency or an image-sized buffer.
+fn png_chunk(file: &mut PrivateOutput, tag: &[u8;4], bytes: &[u8]) -> Result<()> {
+    file.write_all(&(bytes.len() as u32).to_be_bytes())?; file.write_all(tag)?; file.write_all(bytes)?;
+    let mut crc = !0u32;
+    for &byte in tag.iter().chain(bytes) { crc ^= u32::from(byte); for _ in 0..8 { crc = (crc>>1) ^ (0xedb88320 & 0u32.wrapping_sub(crc&1)); } }
+    file.write_all(&(!crc).to_be_bytes())?; Ok(())
+}
+fn encode_png(pixels: &mut RasterReader, file: &mut PrivateOutput, guard: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    let d = pixels.descriptor(); let row_bytes = d.extent.width as usize*4;
+    let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory { host_bytes: row_bytes as u64*3+65536, ..Default::default() })?;
+    file.write_all(b"\x89PNG\r\n\x1a\n")?;
+    let mut ihdr = [0;13]; ihdr[..4].copy_from_slice(&d.extent.width.to_be_bytes()); ihdr[4..8].copy_from_slice(&d.extent.height.to_be_bytes());
+    ihdr[8] = 8; ihdr[9] = 6; png_chunk(file,b"IHDR",&ihdr)?; png_chunk(file,b"sRGB",&[0])?;
+    png_chunk(file,b"IDAT",&[0x78,0x01])?;
+    let mut input = vec![0;row_bytes+1]; let (mut a,mut b) = (1u32,0u32);
+    for y in 0..d.extent.height {
+        guard()?; row(pixels,y,&mut input[1..])?;
+        for &byte in &input { a = (a+u32::from(byte))%65521; b = (b+a)%65521; }
+        let count = input.len().div_ceil(65535);
+        for (index, part) in input.chunks(65535).enumerate() {
+            let last = y+1 == d.extent.height && index+1 == count;
+            let n = part.len() as u16; let mut block = Vec::with_capacity(part.len()+5);
+            block.push(u8::from(last)); block.extend_from_slice(&n.to_le_bytes()); block.extend_from_slice(&(!n).to_le_bytes()); block.extend_from_slice(part);
+            png_chunk(file,b"IDAT",&block)?;
+        }
+    }
+    png_chunk(file,b"IDAT",&((b<<16)|a).to_be_bytes())?; png_chunk(file,b"IEND",&[])?; Ok(())
+}
+fn encode_tiff(pixels: &mut RasterReader, file: &mut PrivateOutput, guard: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+    let d = pixels.descriptor(); let row_bytes = d.extent.width as usize*4;
+    let _host = Reservation::new(pixels.ledger().clone(), CheckpointMemory { host_bytes: row_bytes as u64+65536, ..Default::default() })?;
+    // Baseline LE TIFF, a single uncompressed strip emitted row by row, straight RGBA8.
+    const TAGS: u16 = 12;
+    let extra = 8+2+u32::from(TAGS)*12+4; let start = extra+8;
+    file.write_all(b"II\x2a\0")?; file.write_all(&8u32.to_le_bytes())?; file.write_all(&TAGS.to_le_bytes())?;
+    let tags = [(256,4,1,d.extent.width),(257,4,1,d.extent.height),(258,3,4,extra),(259,3,1,1),
+        (262,3,1,2),(273,4,1,start),(274,3,1,1),(277,3,1,4),(278,4,1,d.extent.height),
+        (279,4,1,(d.extent.pixels()*4).try_into()?),(284,3,1,1),(338,3,1,2)];
+    for (tag,kind,count,value) in tags { file.write_all(&(tag as u16).to_le_bytes())?; file.write_all(&(kind as u16).to_le_bytes())?;
+        file.write_all(&(count as u32).to_le_bytes())?; file.write_all(&value.to_le_bytes())?; }
+    file.write_all(&0u32.to_le_bytes())?; for _ in 0..4 { file.write_all(&8u16.to_le_bytes())?; }
+    ensure!(file.stream_position()? == u64::from(start), "TIFF header layout mismatch");
+    let mut input = vec![0;row_bytes];
+    for y in 0..d.extent.height { guard()?; row(pixels,y,&mut input)?; file.write_all(&input)?; }
+    Ok(())
+}

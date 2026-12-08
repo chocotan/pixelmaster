@@ -57,6 +57,12 @@ impl FaceParser {
         })
     }
 
+    pub fn new_cpu(model_path: &str) -> Result<Self> {
+        Ok(Self {
+            session: crate::session::pm_session_cpu(model_path)?,
+        })
+    }
+
     pub fn parse(&mut self, img: &image::RgbImage, bbox: &[f32; 4]) -> Result<FaceMask> {
         let (iw, ih) = img.dimensions();
         let side = (((bbox[2] - bbox[0]).max(bbox[3] - bbox[1]) * 1.6).round() as u32)
@@ -159,19 +165,4 @@ impl FaceParser {
     }
 }
 
-impl crate::tensor_boundary::PreparedModelExecutor for FaceParser {
-    fn model(&self) -> pm_render_contract::TensorModel {
-        pm_render_contract::TensorModel::FaceParser
-    }
-
-    fn execute_prepared(
-        &mut self,
-        prepared: pm_engine::PreparedAiInput,
-    ) -> Result<pm_render_contract::SealedTensorBundle> {
-        crate::tensor_boundary::execute_single_input_session(
-            &mut self.session,
-            pm_render_contract::TensorModel::FaceParser,
-            prepared,
-        )
-    }
-}
+mod executor;

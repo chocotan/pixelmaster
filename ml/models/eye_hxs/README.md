@@ -5,126 +5,80 @@
 | 模型标识 | `eye_hxs` |
 | 中文功能 | 眼部去红血丝 |
 | 所属类别 | 面部与皮肤 |
-| 推荐架构 | 3 通道 `RetouchUNetV2` (`256×256`, SE 注意力 + 多尺度空洞瓶颈) |
-| 输入张量 | `[1, 3, 256, 256]` `float32`（[R, G, B]，范围 `[0, 1]`） |
-| 输出张量 | `[1, 3, 256, 256]` `float32`（RGB `[0, 1]`，满强度 `degree=100` 端点） |
-| 掩码类型 | `none` |
-| 导出路径 | `ml/exports/retouch/eye_hxs.onnx` + `eye_hxs.onnx.export.json` |
+| 通用训练架构 | `RetouchUNetV2`，4 级下采样；这是自备成对数据的训练配方 |
+| 输入张量 | `[N, 3, 256, 256]` `float32`，RGB 范围 `[0,1]` |
+| 输出张量 | `[N, 3, 256, 256]` `float32` 原始 RGB 端点；展示前裁到 `[0,1]` |
+| ONNX 张量名 | `input` → `output` |
+| 掩码语义 | `none`，定义见 [公共训练说明](../../README.md#成对数据与掩码约定) |
 
----
+## 1. 公共数据、官方获取方式与存放位置
 
-## 1. 训练集下载、存放位置与命名规范
-
-| 数据集 | 官方下载地址 | 推荐存放路径 | 命名规范 |
+| 数据集 | 官方入口 | 本地目录 | 原始命名 |
 |---|---|---|---|
 | **FFHQ (1024×1024)** | https://github.com/NVlabs/ffhq-dataset | `ml/data/shared/ffhq/images1024x1024/` | `00000.png ~ 69999.png` |
 | **CelebAMask-HQ (30K)** | https://github.com/switchablenorms/CelebAMask-HQ | `ml/data/shared/celebamask-hq/CelebAMask-HQ/` | `CelebA-HQ-img/{0..29999}.jpg` |
 
-> 若目标症状在公开通用人像集中出现频率较低，可在 `ml/data/shared/custom_eye_hxs/` 下补充对应高清正样本（任意 `.png` / `.jpg` 命名即可）。
+按官方入口申请访问并核对当前授权条款；公开可访问不代表允许重新分发或商业使用。上述数据提供原图或基础标注，不保证带有本任务的成对精修目标。
 
-下载与本地目录核验：
-
-```bash
-python3 ml/scripts/download_datasets.py --dataset ffhq
-python3 ml/scripts/download_datasets.py --verify
-```
-
----
-
-## 2. 训练集预处理（裁剪方式、背景策略与掩码生成）
-
-- **背景与掩码策略**：不需要去背景；必须以单眼为中心裁剪正方形 ROI（`2.6×` 眼宽，左/右眼分别导出为 `_eyeL` / `_eyeR`），确保瞳孔与左右眼白居中完整落入 256×256。
-- **ROI 预设与采样要点**：预处理预设 `--preset eye_roi`，输出分辨率 `256×256`，掩码类型 `--mask-kind none`。高红血丝眼部在通用人脸集中占比较低，建议过滤仅保留存在明显巩膜红丝的眼部正样本，并保持整张 256×256 眼部视野（`--crop 256`）避免局部裁剪丢失巩膜定位。
-- **前置开源模型准备**：预处理脚本依赖开源检测/解析模型，首次运行前执行：
-  ```bash
-  python3 scripts/download-models.py --required-only
-  ```
-- **预处理脚本**：[`ml/scripts/preprocess_retouch_dataset.py`](../../scripts/preprocess_retouch_dataset.py)
+在项目根目录查看获取指引（只打印说明，不联网下载）：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python3 ml/scripts/preprocess_retouch_dataset.py \
-  --src-dir ml/data/shared/ffhq/images1024x1024 \
-  --out-dir ml/data/models/eye_hxs/pairs/v2-dataset \
-  --preset eye_roi \
-  --mask-kind none \
-  --size 256 \
-  --bg-mode keep
+python3 ml/scripts/download_datasets.py --list
 ```
 
-脚本会在 `ml/data/models/eye_hxs/pairs/v2-dataset/` 下生成统一零填充命名的 `inputs/000001.png`。如需将掩码外像素强制置黑/置白，可将 `--bg-mode` 改为 `black` 或 `white`（默认 `keep` 效果最佳）。
+`--verify` 仅统计本地图片数量，不能证明标签或压缩包完整性。
 
----
+## 2. 预处理：裁剪、背景与输入标签
 
-## 3. 教师模型 / 目标图落地规范
+- **ROI 约定 `eye_roi`**：左右眼分别裁剪，参考眼部框扩展 2.6 倍；同一原图的两眼必须划入同一数据分区。输入、目标与掩码必须使用同一个裁剪变换，再同步缩放到 `256×256`。
+- **背景策略**：保留自然 RGB 背景。四通道网络读取完整 RGB 上下文，只在输出端对掩码为 0 的像素硬直通；训练入口不负责检测、分割或生成目标。
+- **样本选择**：高红血丝眼部在通用人脸集中占比较低，建议过滤仅保留存在明显巩膜红丝的眼部正样本，并保持整张 256×256 眼部视野（`--crop 256`）避免局部裁剪丢失巩膜定位。
+- **掩码约束**：本模型使用 RGB 三通道，不要求掩码；需要保护的背景、五官或纹理应在目标中保持原样。
 
-> 本任务不提供或说明任何闭源教师模型。你可以使用专业人工精修成对图、合规自研教师管线或合成退化对生成满强度（`degree = 100`）目标图，只需严格遵循以下目录与命名契约即可直接接入训练。
+公开配方从已经对齐的用户自备 PNG 开始。人工检查 ROI、左右方向、色彩空间与边界后再训练；同一原图、同一人物或其派生裁剪应按来源分组划分，不能跨训练/验证集。
 
-### 3.1 目标图输出位置与命名
-
-将每一张输入图 `inputs/<id>.png` 对应的满强度精修结果保存到同级 `targets/` 目录，要求 **文件名 `<id>.png` 完全一致、分辨率严格为 `256×256`、无损 RGB PNG（sRGB 8-bit）**：
+## 3. 自备目标数据 schema 与清单校验
 
 ```text
-ml/data/models/eye_hxs/pairs/v2-dataset/
-├── inputs/         # 000001.png, 000002.png, ... (预处理输出的 256×256 原图)
-├── targets/        # 000001.png, 000002.png, ... (满强度精修目标图, 与 inputs 同名同尺寸)
-└── manifest.json   # 由 build_pair_manifest.py 自动生成
+ml/data/models/eye_hxs/pairs/v1-custom/
+├── input/<id>.png   # 256×256，8-bit RGB，无损 PNG
+├── target/<id>.png  # 同名同尺寸的用户自备目标，表示完整修改强度
+└── manifest.json    # 仅在本地生成，train/val + items + 兼容划分字段
 ```
 
-- **掩码外严格保持原图**：对于 4 通道模型，目标图在 `masks/<id>.png == 0` 的像素应等于原图；
-- **正负样本配比**：建议保留约 `10%–20%` 无需修改的干净人像负样本（`target == input`），显著抑制模型误修与全局漂移。
-
-### 3.2 生成与校验 `manifest.json`
-
-目标图准备完成后，运行 [`ml/scripts/build_pair_manifest.py`](../../scripts/build_pair_manifest.py) 自动校验尺寸匹配、统计正负样本并生成训练/验证集划分：
+保留无需修改的样本（`target == input`），以检查误修。掩码范围与目标强度必须一致，软掩码不应在输出后重复乘到残差上。
 
 ```bash
 python3 ml/scripts/build_pair_manifest.py \
-  --pair-dir ml/data/models/eye_hxs/pairs/v2-dataset \
-  --feature eye_hxs \
-  --mask-kind none \
-  --val-ratio 0.08 \
-  --check-pixels
+  --pair-dir ml/data/models/eye_hxs/pairs/v1-custom \
+  --feature eye_hxs --mask-kind none --val-ratio 0.08 --check-pixels
 ```
 
----
+该脚本检查所有图像、尺寸、ID 对齐和掩码零区，错误时停止；默认按 ID 随机划分，**不会自动识别人物或原图分组**。存在关联样本时，须在本地清单中按分组同步设置 `train` / `val` 与兼容的 `train_ids` / `val_ids`，并同步校正 `val_pos_ids` / `val_neg_ids`。
 
-## 4. 开始训练、导出 ONNX 与生成对比图
+## 4. 训练目录、导出与验收
 
-### 4.1 启动训练与自动发布 ONNX
-
-统一训练脚本：[`ml/train/train_retouch_v2.py`](../../train/train_retouch_v2.py)（支持单/多数据源加权混合、SE 注意力、4/5 级下采样、EMA、严格掩码零泄露验证与自动 ONNX 导出）：
+从项目根目录切入 `ml/` 后训练；通用训练器要求支持 BF16 的 CUDA 环境：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python3 ml/train/train_retouch_v2.py \
-  --feature eye_hxs \
-  --sources ml/data/models/eye_hxs/pairs/v2-dataset:1.0 \
-  --in-ch 3 --base 32 --stages 4 --native-size 256 --crop 256 --mask-kind none --epochs 32 --steps-per-epoch 200 --batch 16 --lr 3e-4 --act-thr-u8 2.5 \
-  --publish
+cd ml
+CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
+  --feature eye_hxs --run-name eye_hxs-v1 \
+  --sources data/models/eye_hxs/pairs/v1-custom:1.0 \
+  --in-ch 3 --base 32 --stages 4 --native-size 256 --crop 256 --mask-kind none --epochs 32 --steps-per-epoch 200 --batch 16 --lr 3e-4 --act-thr-u8 2.5
 ```
 
-> 若同时混入多个数据目录（例如真实公开人像 + 专项补充样本），可用 `--sources dirA:0.7 dirB:0.3` 设定采样权重。加上 `--publish` 后会自动导出至 `ml/exports/retouch/eye_hxs.onnx` 并写入 `eye_hxs.onnx.export.json` 校验报告。
+网络使用 SE 注意力、多尺度瓶颈和 EMA；损失包含活跃像素加权 L1、残差方向/幅度、梯度与未修改区域约束。预处理与超参数应针对自己的数据验证，本配方不声明可复现任何既有权重。
 
-### 4.2 生成对比图与指标验收
+本地输出：
 
-评估与可视化对比脚本：[`ml/scripts/eval_compare_grid.py`](../../scripts/eval_compare_grid.py)
+- `ml/runs/retouch_v2/eye_hxs-v1/ckpt/best.pt`：验证复合分数最优的 EMA 参数。
+- `ml/runs/retouch_v2/eye_hxs-v1/eye_hxs.onnx` 与 `.onnx.export.json`：导出及数值校验报告。
+- `ml/runs/retouch_v2/eye_hxs-v1/evaluation.json`、`eval_contact.jpg`：验证指标与五列对比图。
+- 需要本地复制时再加 `--publish`，输出到 `ml/exports/retouch/eye_hxs.onnx`；该开关不会上传文件，也不代表质量验收通过。
 
-生成 5 列并排对比图（**`原图 | Teacher 目标图 | Student 预测图 | Teacher Delta ×8 | Student Delta ×8`**），并自动打印每张图与整体平均的 `Cosine 相似度`、`幅度比 r`、`活跃区 MAE (u8)` 与 `零掩码泄露 max|d|`：
+每次训练使用新的 `--run-name`，避免覆盖本地实验。导出会检查 ONNX 结构、两组动态尺寸、有限数值以及与 PyTorch 的最大误差 `≤ 1e-4`；四通道还检查全零掩码的逐像素直通。验证报告包含方向余弦、残差幅度比、活跃像素 MAE、无需修改样本误差与掩码零区误差。
 
-```bash
-CUDA_VISIBLE_DEVICES=0 python3 ml/scripts/eval_compare_grid.py \
-  --task retouch \
-  --onnx ml/exports/retouch/eye_hxs.onnx \
-  --pair-dir ml/data/models/eye_hxs/pairs/v2-dataset \
-  --out ml/evaluations/eye_hxs_compare.jpg \
-  --num 6 \
-  --delta-gain 8
-```
+内置 `eval_contact.jpg` 排列为原图、目标、预测、目标差值、预测差值，最多展示 6 个有明显变化的验证样本。完整人工验收另外保留两张长图：原图 / 新模型 / 自备目标，以及原图和两者的逐像素差值；必须另看无需修改样本和完整验证集。三通道无掩码硬保护，四通道掩码零区误差应为 0；其余阈值由任务验证集确定。
 
-### 4.3 推荐验收标准
-
-| 指标 | 建议达标线 |
-|---|---|
-| 方向余弦相似度 `Cosine` | `>= 0.88`（优秀 `>= 0.92`） |
-| 强度幅度比 `r` (`‖Δ_student‖ / ‖Δ_teacher‖`) | `0.85 ~ 1.15` |
-| 掩码外泄露 `Zero-Mask Leak` | `== 0.000000`（数学级硬隔离） |
-| 目视 Delta 对比图 | 仅在目标症状解剖位置有清晰响应，无额头/眼周/眉发/背景误触 |
+数据、权重、清单、图像及运行报告均保留在本地，不属于公共源码提交。

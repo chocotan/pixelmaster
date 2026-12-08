@@ -29,6 +29,8 @@ pub mod scrfd;
 pub mod session;
 pub mod retouch_endpoint;
 pub mod tensor_boundary;
+#[cfg(feature = "wgpu-backend")]
+pub mod owned_executor;
 pub mod warp;
 
 /// One detected face, coordinates in source-image pixels.

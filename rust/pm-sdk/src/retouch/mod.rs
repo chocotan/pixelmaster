@@ -14,8 +14,13 @@ mod makeup_protect;
 mod params;
 mod refiners;
 mod registry;
+mod snapshot;
+#[cfg(feature = "wgpu-backend")]
+mod export_cache;
 mod render;
 mod stages;
+mod validation;
+pub(crate) use validation::validate_strengths;
 #[cfg(test)]
 mod tests;
 
@@ -27,7 +32,7 @@ use l3_transfer::{
     apply_neutral_gray_keep_texture_with_source, crop_rgba_slice, transfer_l3_after_l2,
     transfer_l3_after_l2_slices,
 };
-pub(crate) use params::{degrees, degrees_with_dir, enabled_with_dir, l1_params};
+pub(crate) use params::{degrees, degrees_with_dir, enabled_with_dir, l1_params, native_params, without_retouch_model_params};
 use params::{
     geometry_cache_key, l1_cache_key, non_face_l1_params, recipe_has_l3_grading, SparseSubParams,
 };
@@ -213,6 +218,9 @@ pub(crate) struct RetouchRuntime {
     pub(super) draft_l1_l2_cache: Option<DraftL1L2Cache>,
     photo_l2_lru: Vec<StashedPhotoRetouch>,
     vram_strategy: Arc<dyn VramBudgetStrategy>,
+    #[cfg(feature = "wgpu-backend")]
+    export_accepted: Option<Box<RetouchRuntime>>,
+    export_shared_models: [bool; COUNT],
 }
 
 impl Default for RetouchRuntime {
@@ -233,6 +241,9 @@ impl RetouchRuntime {
             draft_l1_l2_cache: None,
             photo_l2_lru: Vec::new(),
             vram_strategy,
+            #[cfg(feature = "wgpu-backend")]
+            export_accepted: None,
+            export_shared_models: [false; COUNT],
         }
     }
 
@@ -321,7 +332,8 @@ impl RetouchRuntime {
     /// Trim resident GPU retouch sessions down to `max_keep` to coordinate VRAM with heavy tools.
     pub(crate) fn trim_resident_sessions(&mut self, max_keep: usize) {
         while self.model_lru.len() > max_keep {
-            let evict = self.model_lru.remove(0);
+            let Some(pos) = self.model_lru.iter().position(|&i| !self.export_shared_models[i]) else { break; };
+            let evict = self.model_lru.remove(pos);
             if let Some(model) = self.models[evict].as_mut() {
                 model.unload_session();
             }
@@ -335,7 +347,8 @@ impl RetouchRuntime {
         self.model_lru.push(index);
         let limit = self.vram_strategy.max_resident_retouch_sessions().clamp(1, COUNT);
         while self.model_lru.len() > limit {
-            let evict = self.model_lru.remove(0);
+            let Some(pos) = self.model_lru.iter().position(|&i| i != index && !self.export_shared_models[i]) else { break; };
+            let evict = self.model_lru.remove(pos);
             if evict != index {
                 if let Some(model) = self.models[evict].as_mut() {
                     model.unload_session();

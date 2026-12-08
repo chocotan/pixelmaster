@@ -1,3 +1,4 @@
+import { app } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -109,7 +110,22 @@ export function bufferToUint8Array(buf: Buffer): Uint8Array {
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
+export function resolveQaNativeAddon(override: string | undefined, packaged: boolean): string | null {
+  if (!override) return null;
+  if (packaged) throw new Error('PM_QA_NATIVE_ADDON is only available in unpackaged development/QA runs');
+  if (!path.isAbsolute(override) || path.extname(override) !== '.node' || !fs.statSync(override).isFile()) {
+    throw new Error('PM_QA_NATIVE_ADDON must be an existing absolute .node file');
+  }
+  return fs.realpathSync(override);
+}
+
 function loadNativeAddon(): NativeAddon {
+  const qaAddon = resolveQaNativeAddon(process.env.PM_QA_NATIVE_ADDON, app.isPackaged);
+  if (qaAddon) {
+    console.info(`[PixelMaster QA] native addon: ${qaAddon}`);
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    return require(qaAddon) as NativeAddon;
+  }
   const candidates = [
     path.resolve(__dirname, '../native/pm_napi.node'),
     ...(process.resourcesPath
@@ -158,30 +174,6 @@ function configureRuntimeEnv() {
         }
       }
       if (process.env.ORT_DYLIB_PATH) break;
-    }
-  }
-  if (!process.env.PM_RUNTIME_DIR && !process.env.PM_HALIDE_WORKER) {
-    const exe = process.platform === 'win32' ? '.exe' : '';
-    for (const r of roots) {
-      const candidates = [
-        path.resolve(r, 'runtime'),
-        path.resolve(r, 'build/backend-workers-v50'),
-        path.resolve(r, 'build/backend-workers-v49'),
-        path.resolve(r, 'build/halide-workers'),
-      ];
-      const backends =
-        process.platform === 'darwin' ? ['metal', 'opencl', 'cpu'] : ['cuda', 'opencl', 'cpu'];
-      const runtime = candidates.find((dir) =>
-        backends.some(
-          (backend) =>
-            fs.existsSync(path.join(dir, `pm-halide-worker-${backend}${exe}`)) ||
-            fs.existsSync(path.join(dir, 'workers', `pm-halide-worker-${backend}${exe}`)),
-        ),
-      );
-      if (runtime) {
-        process.env.PM_RUNTIME_DIR = runtime;
-        break;
-      }
     }
   }
   if (!process.env.PM_RETOUCH_MODELS) {

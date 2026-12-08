@@ -191,17 +191,3 @@
         assert_eq!(params.teeth_brightness, 69.0);
         assert_eq!(params.teeth_desaturation, 80.0);
     }
-}
-
-/// # Safety
-/// `frame` must originate from `pm_engine_render` and not be freed twice.
-#[no_mangle]
-pub unsafe extern "C" fn pm_frame_free(frame: *mut PmFrame) {
-    if frame.is_null() {
-        return;
-    }
-    let boxed = Box::from_raw(frame);
-    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
-        boxed.rgba,
-        (boxed.width as usize) * (boxed.height as usize) * 4,
-    )));

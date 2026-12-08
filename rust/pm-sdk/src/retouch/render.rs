@@ -1,5 +1,11 @@
 use super::*;
 
+pub(super) fn transfer_region([x, y, w, h]: [u32; 4], [full_w, full_h]: [u32; 2]) -> [u32; 4] {
+    let left = x.saturating_sub(16);
+    let top = y.saturating_sub(16);
+    [left, top, (x + w + 16).min(full_w) - left, (y + h + 16).min(full_h) - top]
+}
+
 impl Session {
     pub(crate) fn render_retouch_models(
         &mut self,
@@ -16,6 +22,17 @@ impl Session {
         view: View,
         interactive: bool,
     ) -> Result<Frame> {
+        if let View::Region { x, y, width, height } = view {
+            if !interactive {
+                let hp = backend_params(self, &native_params(params, self.config.retouch_models_dir.as_deref()));
+                let (full_w, full_h) = self.engine.as_ref().context("renderer unavailable")?.output_size(&hp)?;
+                let [fx, fy, fw, fh] = transfer_region([x, y, width, height], [full_w, full_h]);
+                let frame = self.render_retouch_models_for_target(recipe, params,
+                    View::Region { x: fx, y: fy, width: fw, height: fh }, false, None)?;
+                let rgba = crop_rgba_slice(&frame.rgba, frame.width, [x - fx, y - fy, width, height]);
+                return Ok(Frame { width, height, rgba, ..frame });
+            }
+        }
         self.render_retouch_models_for_target(recipe, params, view, interactive, None)
     }
     pub(crate) fn render_retouch_models_for_target(
@@ -50,11 +67,15 @@ impl Session {
         if any_enabled && dir.is_none() {
             bail!("AI 精修模型未配置：请设置 retouchModelsDir 或 PM_RETOUCH_MODELS，指向 ml/exports");
         }
+        let native_p = without_retouch_model_params(
+            *params, hyq_active, qyg_active, eye_whiten_active,
+            body_hl_active, body_skin_unify_active,
+        );
         let (full_w, full_h) = self
             .engine
             .as_ref()
             .context("renderer unavailable")?
-            .output_size(params)?;
+            .output_size(&backend_params(self, &native_p))?;
         let canvas = match view {
             View::Preview | View::Comparison => preview_extent(full_w, full_h),
             _ => (full_w, full_h),
@@ -169,29 +190,13 @@ impl Session {
             View::Full => false,
         };
         if interactive && exact_pos.is_none() && l1_geom_changed {
-            let mut l3_p = *params;
-            if hyq_active {
-                l3_p.dark_circle = 0.0;
-            }
-            if qyg_active {
-                l3_p.deoil = 0.0;
-            }
-            if eye_whiten_active {
-                l3_p.eye_red = 0.0;
-            }
-            if body_hl_active {
-                l3_p.retouch_body_hlsmooth = 0.0;
-            }
-            if body_skin_unify_active {
-                l3_p.body_skin_uniform = 0.0;
-            }
             if has_l3 {
                 apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
             }
-            let l3_hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+            let l3_hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
                 self.doc.analysis.as_deref(),
-                &l3_p,
-            );
+                &native_p,
+            ));
             let mut live = run_with_renderer_retry(self, &l3_hp, |engine| match view {
                 View::Region {
                     x: ox,
@@ -199,7 +204,7 @@ impl Session {
                     width: rw,
                     height: rh,
                 } => render_base_region(engine, ox, oy, rw, rh, &l3_hp),
-                _ => engine.render_rgba(width, height, &l3_hp),
+                _ => engine.render_preview_rgba(width, height, &l3_hp),
             })?;
             live.gpu_ms = started.elapsed().as_secs_f64() * 1000.0;
             return Ok(live);
@@ -274,23 +279,8 @@ impl Session {
                 else {
                     unreachable!()
                 };
-                let mut l3_p = *params;
-                if hyq_active {
-                    l3_p.dark_circle = 0.0;
-                }
-                if qyg_active {
-                    l3_p.deoil = 0.0;
-                }
-                if eye_whiten_active {
-                    l3_p.eye_red = 0.0;
-                }
-                if body_hl_active {
-                    l3_p.retouch_body_hlsmooth = 0.0;
-                }
-                if body_skin_unify_active {
-                    l3_p.body_skin_uniform = 0.0;
-                }
                 let mut out = if has_l3 {
+                    let l3_p = backend_params(self, &native_p);
                     let live_l3 = run_with_renderer_retry(self, &l3_p, |engine| {
                         render_base_region(engine, ox, oy, rw, rh, &l3_p)
                     })?;
@@ -336,13 +326,13 @@ impl Session {
                 let empty_local = HashMap::new();
                 apply_curves_if_changed(self, &neutral_curves, &empty_local)?;
             }
-            let l1_hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+            let l1_hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
                 self.doc.analysis.as_deref(),
                 &l1_p,
-            );
+            ));
             let base = run_with_renderer_retry(self, &l1_hp, |engine| match view {
                 View::Full => engine.export_rgba(&l1_hp),
-                View::Preview | View::Comparison => engine.render_rgba(width, height, &l1_hp),
+                View::Preview | View::Comparison => engine.render_preview_rgba(width, height, &l1_hp),
                 View::Region { .. } => render_base_region(engine, x, y, width, height, &l1_hp),
             })?;
             self.cancel.check()?;
@@ -482,9 +472,13 @@ impl Session {
                     dir.as_ref().unwrap(),
                     preset.key(),
                 );
-                self.retouch.models[i] = Some(
+                let model = if self.config.backend == crate::config::Backend::Cpu {
+                    RetouchEndpointModel::new_research(preset, paths)
+                } else {
                     RetouchEndpointModel::new_accelerated(preset, paths)
-                        .with_context(|| format!("load retouch model {}", preset.key()))?,
+                };
+                self.retouch.models[i] = Some(
+                    model.with_context(|| format!("load retouch model {}", preset.key()))?,
                 );
             }
             self.tools.ai_remove.unload_heavy_models();
@@ -690,19 +684,13 @@ impl Session {
                     (b_arc, l2_arc)
                 }
             };
-            let mut l3_p = *params;
-            if hyq_active { l3_p.dark_circle = 0.0; }
-            if qyg_active { l3_p.deoil = 0.0; }
-            if eye_whiten_active { l3_p.eye_red = 0.0; }
-            if body_hl_active { l3_p.retouch_body_hlsmooth = 0.0; }
-            if body_skin_unify_active { l3_p.body_skin_uniform = 0.0; }
             apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
-            let l3_hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+            let l3_hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
                 self.doc.analysis.as_deref(),
-                &l3_p,
-            );
+                &native_p,
+            ));
             let live_l3 = run_with_renderer_retry(self, &l3_hp, |engine| {
-                engine.render_rgba(tw, th, &l3_hp)
+                engine.render_preview_rgba(tw, th, &l3_hp)
             })?;
             let mut out = transfer_l3_after_l2_slices(
                 &draft_base,
@@ -739,30 +727,14 @@ impl Session {
             )
         };
         if has_l3 {
-            let mut l3_p = *params;
-            if hyq_active {
-                l3_p.dark_circle = 0.0;
-            }
-            if qyg_active {
-                l3_p.deoil = 0.0;
-            }
-            if eye_whiten_active {
-                l3_p.eye_red = 0.0;
-            }
-            if body_hl_active {
-                l3_p.retouch_body_hlsmooth = 0.0;
-            }
-            if body_skin_unify_active {
-                l3_p.body_skin_uniform = 0.0;
-            }
             apply_curves_if_changed(self, &recipe.curves, &recipe.local_curves)?;
-            let l3_hp = crate::masks::strip_halide_vertical_stretch_if_pose(
+            let l3_hp = backend_params(self, &crate::masks::strip_halide_vertical_stretch_if_pose(
                 self.doc.analysis.as_deref(),
-                &l3_p,
-            );
+                &native_p,
+            ));
             let live_l3 = run_with_renderer_retry(self, &l3_hp, |engine| match view {
                 View::Full => engine.export_rgba(&l3_hp),
-                View::Preview | View::Comparison => engine.render_rgba(width, height, &l3_hp),
+                View::Preview | View::Comparison => engine.render_preview_rgba(width, height, &l3_hp),
                 View::Region {
                     x: ox,
                     y: oy,
@@ -814,7 +786,7 @@ impl Session {
 }
 
 fn render_base_region(
-    engine: &ProductHalideEngine,
+    engine: &dyn RenderBackend,
     x: u32,
     y: u32,
     width: u32,

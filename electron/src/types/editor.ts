@@ -1,3 +1,6 @@
+import type { ExportFormat, ExportJobInput } from '../../electron-src/exportTypes';
+export type { ExportFormat, ExportJobInput } from '../../electron-src/exportTypes';
+
 export type CurvePoint = [number, number];
 export type CurveBank = [CurvePoint[], CurvePoint[], CurvePoint[], CurvePoint[]];
 
@@ -571,28 +574,13 @@ export interface PhotoMetaState {
   flag: PhotoPickFlag;
 }
 
-export interface ExportJobInput {
-  photoPath: string;
-  outDir: string;
-  format: 'jpg' | 'png' | 'tiff';
-  quality: number;
-  paramsJson: string;
-  curvesJson: string | null;
-  localCurvesJson: string | null;
-  dcpProfilePath: string | null;
-  customMasksDocJson: string | null;
-  customMasksCropJson: string | null;
-  manualLiquify: string | null;
-  manualRepair: string | null;
-}
-
 export interface ExportTaskRecord {
   id: string;
   photoPath?: string;
   fileName: string;
   outDir?: string;
   outPath?: string;
-  format?: 'jpg' | 'png' | 'tiff';
+  format?: ExportFormat;
   status: 'queued' | 'running' | 'done' | 'error' | 'canceled';
   progress?: number;
   stage?: string;

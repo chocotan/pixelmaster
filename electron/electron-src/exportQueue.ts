@@ -2,21 +2,8 @@ import { BrowserWindow } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createBridgeInstance, type NativeAddon } from './nativeBridge';
-
-export interface ExportJobInput {
-  photoPath: string;
-  outDir: string;
-  format: 'jpg' | 'png' | 'tiff';
-  quality: number;
-  paramsJson: string;
-  curvesJson: string | null;
-  localCurvesJson: string | null;
-  dcpProfilePath: string | null;
-  customMasksDocJson: string | null;
-  customMasksCropJson: string | null;
-  manualLiquify: string | null;
-  manualRepair: string | null;
-}
+import { EXR_HDR_REQUIREMENT, hasActiveHdr, isExportFormat, type ExportFormat, type ExportJobInput } from './exportTypes';
+export type { ExportJobInput } from './exportTypes';
 
 export interface ExportQueueItem {
   id: string;
@@ -24,7 +11,7 @@ export interface ExportQueueItem {
   fileName: string;
   outDir: string;
   outPath: string;
-  format: 'jpg' | 'png' | 'tiff';
+  format: ExportFormat;
   status: 'queued' | 'running' | 'done' | 'error' | 'canceled';
   progress: number;
   stage: string;
@@ -63,13 +50,17 @@ const STAGE_LABELS: Record<string, string> = {
   ready: '导出完成',
 };
 
-const IDLE_CLOSE_MS = 20_000;
 const MAX_HISTORY_ITEMS = 60;
+
+function isExportCancellation(error: unknown): boolean {
+  if (error && typeof error === 'object' && 'code' in error && error.code === 'Cancelled') return true;
+  return String(error).trim().replace(/^Error:\s*/, '').trim() === 'SDK operation cancelled';
+}
 
 function resolveUniqueOutPath(
   outDir: string,
   photoPath: string,
-  format: 'jpg' | 'png' | 'tiff',
+  format: ExportFormat,
   reserved: Set<string>,
 ): { outPath: string; fileName: string } {
   const parsed = path.parse(photoPath);
@@ -96,35 +87,8 @@ class BackgroundExportQueue {
   private running = false;
   private currentJob: InternalJob | null = null;
   private exportBridge: InstanceType<NativeAddon['PixelMasterBridge']> | null = null;
-  private lastLoadedPhotoPath: string | null = null;
-  private idleTimer: ReturnType<typeof setTimeout> | null = null;
   private seqCounter = 1;
   private batchStats = { succeeded: 0, failed: 0, canceled: 0, lastOutDir: null as string | null };
-
-  private ensureExportBridge() {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-    if (!this.exportBridge) {
-      this.exportBridge = createBridgeInstance();
-      this.lastLoadedPhotoPath = null;
-    }
-    return this.exportBridge;
-  }
-
-  private scheduleIdleClose() {
-    if (this.idleTimer) clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => {
-      this.idleTimer = null;
-      if (!this.running && this.exportBridge) {
-        const b = this.exportBridge;
-        this.exportBridge = null;
-        this.lastLoadedPhotoPath = null;
-        void b.close().catch(() => {});
-      }
-    }, IDLE_CLOSE_MS);
-  }
 
   private trimHistory() {
     if (this.jobs.length <= MAX_HISTORY_ITEMS) return;
@@ -158,6 +122,14 @@ class BackgroundExportQueue {
   }
 
   enqueue(inputs: ExportJobInput[]): ExportQueueSnapshot {
+    if (!Array.isArray(inputs) || inputs.some((input) => !input ||
+      typeof input.photoPath !== 'string' || !input.photoPath || typeof input.outDir !== 'string' ||
+      !isExportFormat(input.format) || !Number.isInteger(input.quality) || input.quality < 1 || input.quality > 100 ||
+      typeof input.paramsJson !== 'string' ||
+      ['curvesJson', 'localCurvesJson', 'dcpProfilePath', 'customMasksDocJson', 'customMasksCropJson', 'manualLiquify', 'manualRepair']
+        .some((key) => input[key as keyof ExportJobInput] !== null && typeof input[key as keyof ExportJobInput] !== 'string'))) {
+      throw new Error('无效的导出任务：请检查文件、格式和保存参数。');
+    }
     const reserved = new Set<string>();
     for (const j of this.jobs) {
       if (j.item.status === 'queued' || j.item.status === 'running') {
@@ -206,7 +178,7 @@ class BackgroundExportQueue {
     });
 
     // Put newest queued jobs at the top for visibility while preserving FIFO execution order
-    this.jobs = [...added, ...this.jobs];
+    this.jobs = [...added.reverse(), ...this.jobs];
     this.trimHistory();
     this.broadcast();
     void this.drain();
@@ -283,7 +255,6 @@ class BackgroundExportQueue {
     } finally {
       this.running = false;
       this.currentJob = null;
-      this.scheduleIdleClose();
       if (
         this.batchStats.succeeded > 0 ||
         this.batchStats.failed > 0 ||
@@ -307,14 +278,19 @@ class BackgroundExportQueue {
     this.broadcast();
 
     let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let bridge: InstanceType<NativeAddon['PixelMasterBridge']> | null = null;
     try {
-      const bridge = this.ensureExportBridge();
+      const params = JSON.parse(job.input.paramsJson) as Record<string, unknown>;
+      if (!params || typeof params !== 'object' || Array.isArray(params)) throw new Error('无效的导出调色参数');
+      if (job.input.format === 'exr' && !hasActiveHdr(params)) throw new Error(EXR_HDR_REQUIREMENT);
+      bridge = createBridgeInstance();
+      this.exportBridge = bridge;
       bridge.resetCancellation();
       bridge.clearProgress();
 
       let lastSeq = 0;
       pollTimer = setInterval(() => {
-        if (!this.exportBridge || job.item.status !== 'running') return;
+        if (!this.exportBridge || job.item.status !== 'running' || job.canceled) return;
         const p = this.exportBridge.getProgress();
         if (p && p.seq !== lastSeq) {
           lastSeq = p.seq;
@@ -328,28 +304,22 @@ class BackgroundExportQueue {
         }
       }, 120);
 
-      if (this.lastLoadedPhotoPath !== job.input.photoPath) {
-        await bridge.loadPhoto(job.input.photoPath);
-        this.lastLoadedPhotoPath = job.input.photoPath;
-      }
-      if (job.canceled) {
-        throw new Error('SDK operation cancelled');
-      }
+      await bridge.loadPhoto(job.input.photoPath);
+      if (job.canceled) throw Object.assign(new Error('SDK operation cancelled'), { code: 'Cancelled' });
+      await bridge.setDcpProfile(job.input.dcpProfilePath,
+        typeof params.profileAmount === 'number' ? params.profileAmount : 100);
 
       if (job.input.customMasksDocJson) {
         await bridge
-          .applyCustomMasks(job.input.customMasksDocJson, job.input.customMasksCropJson)
-          .catch(() => {});
+          .applyCustomMasks(job.input.customMasksDocJson, job.input.customMasksCropJson);
       }
       await bridge
-        .liquifyCommand(JSON.stringify({ action: 'importState', state: job.input.manualLiquify ?? null }))
-        .catch(() => {});
+        .liquifyCommand(JSON.stringify({ action: 'importState', state: job.input.manualLiquify ?? null }));
       await bridge
-        .repairCommand(JSON.stringify({ action: 'importState', state: job.input.manualRepair ?? null }))
-        .catch(() => {});
+        .repairCommand(JSON.stringify({ action: 'importState', state: job.input.manualRepair ?? null }));
 
       if (job.canceled) {
-        throw new Error('SDK operation cancelled');
+        throw Object.assign(new Error('SDK operation cancelled'), { code: 'Cancelled' });
       }
 
       job.item.progress = Math.max(job.item.progress, 0.12);
@@ -357,6 +327,7 @@ class BackgroundExportQueue {
       job.item.detail = '正在渲染成片...';
       this.broadcast();
 
+      fs.mkdirSync(job.item.outDir, { recursive: true });
       const res = (await bridge.exportPhoto(
         job.item.outPath,
         job.input.paramsJson,
@@ -386,7 +357,7 @@ class BackgroundExportQueue {
       this.batchStats.lastOutDir = job.item.outDir;
     } catch (err) {
       const msg = String(err);
-      if (job.canceled || msg.toLowerCase().includes('cancelled')) {
+      if (isExportCancellation(err)) {
         job.item.status = 'canceled';
         job.item.stage = '已取消';
         job.item.detail = '已取消导出';
@@ -399,22 +370,17 @@ class BackgroundExportQueue {
       }
     } finally {
       if (pollTimer) clearInterval(pollTimer);
+      this.exportBridge = null;
+      if (bridge) {
+        try { await bridge.close(); } catch (err) { console.error('Export Session close failed:', err); }
+      }
       this.currentJob = null;
       this.broadcast();
     }
   }
 
   shutdown() {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-    this.exportBridge?.cancel();
-    if (this.exportBridge) {
-      const b = this.exportBridge;
-      this.exportBridge = null;
-      void b.close().catch(() => {});
-    }
+    this.cancelAll();
   }
 }
 

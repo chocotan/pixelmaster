@@ -42,8 +42,8 @@ describe('editorStore', () => {
     editorActions.setActiveIndex(0);
     expect(selectActivePhoto(editorStore.getState())?.path).toBe('/demo.arw');
 
-    editorActions.updateTuringUi({ liquifyShowMesh: true, repairAligned: false });
-    const ui = editorStore.getState().turingUi;
+    editorActions.updateEditorUi({ liquifyShowMesh: true, repairAligned: false });
+    const ui = editorStore.getState().editorUi;
     expect(ui.liquifyShowMesh).toBe(true);
     expect(ui.repairAligned).toBe(false);
     expect(ui.liquifyTool).toBe('push');

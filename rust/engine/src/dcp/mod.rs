@@ -564,6 +564,10 @@ const PROPHOTO_TO_XYZ_D50: [[f64; 3]; 3] = [
 
 
 mod apply;
+#[cfg(feature = "wgpu-backend")]
+pub mod gpu;
+#[cfg(all(test,feature = "wgpu-backend"))]
+mod cleaned_gpu_tests;
 use apply::mat3_det;
 
 #[cfg(test)]

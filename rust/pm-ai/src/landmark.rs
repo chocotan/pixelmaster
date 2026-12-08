@@ -42,6 +42,11 @@ impl Landmark106 {
         Ok(Self { session })
     }
 
+    pub fn new_cpu(model_path: &str) -> Result<Self> {
+        let session = crate::session::pm_session_cpu(model_path)?;
+        Ok(Self { session })
+    }
+
     /// Infer 106 landmarks in `img` pixel coordinates from its SCRFD bbox.
     pub fn infer(&mut self, img: &image::RgbImage, bbox: &[f32; 4]) -> Result<Vec<[f32; 2]>> {
         let (input, m) = prepare_input(img, bbox)?;
@@ -69,22 +74,7 @@ impl Landmark106 {
     }
 }
 
-impl crate::tensor_boundary::PreparedModelExecutor for Landmark106 {
-    fn model(&self) -> pm_render_contract::TensorModel {
-        pm_render_contract::TensorModel::Landmark
-    }
-
-    fn execute_prepared(
-        &mut self,
-        prepared: pm_engine::PreparedAiInput,
-    ) -> Result<pm_render_contract::SealedTensorBundle> {
-        crate::tensor_boundary::execute_single_input_session(
-            &mut self.session,
-            pm_render_contract::TensorModel::Landmark,
-            prepared,
-        )
-    }
-}
+mod executor;
 
 fn prepare_input(img: &image::RgbImage, bbox: &[f32; 4]) -> Result<(Array4<f32>, Sim)> {
     anyhow::ensure!(img.width() > 0 && img.height() > 0 && bbox.iter().all(|v| v.is_finite())

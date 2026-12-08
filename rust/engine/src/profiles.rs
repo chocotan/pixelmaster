@@ -1,7 +1,7 @@
 //! LightCraft's original basic profile deltas, adapted to PixelMaster controls.
 //! Source: pipeline/profiles.rs, b70ae1741e8236757377ca85eecaafb8788a82ab (MIT).
 //! Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.
-//! See docs/third-party/lightcraft-LICENSE-MIT.txt.
+//! See docs/technical/licenses/algorithm-MIT.txt.
 use crate::AdjustParams;
 pub const PROFILES: [(&str, &str); 6] = [
     ("lc.color", "色彩"),

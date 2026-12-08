@@ -1,0 +1,76 @@
+//! Source-guarded sidecar and curve transactions.
+use super::*;
+impl WgpuBackend {
+    pub fn set_selected_face_mask_rgba(
+        &self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        active_face: f32,
+    ) -> Result<()> {
+        let state = self.state()?;
+        state
+            .source
+            .context("portrait masks require active source")?;
+        self.engine.set_selected_face_mask_rgba(
+            w,
+            h,
+            rgba,
+            wgpu_params::portrait::active_face(active_face)?,
+        )
+    }
+    pub(super) fn publish_local_mask(
+        &self,
+        w: u32,
+        h: u32,
+        channels: u16,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let state = self.state()?;
+        state.source.context("local masks require source")?;
+        ensure!(
+            matches!(channels, 1 | 20 | 48 | 68),
+            "local mask bank layout must have 1, 20, 48 or 68 channels"
+        );
+        self.engine
+            .set_local_mask_bank(w, h, u32::from(channels), bytes)
+    }
+    pub(super) fn publish_custom_mask(
+        &self,
+        w: u32,
+        h: u32,
+        channels: u16,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let state = self.state()?;
+        state.source.context("custom masks require source")?;
+        self.engine
+            .set_custom_mask_bank(w, h, u32::from(channels), bytes)
+    }
+    pub(super) fn publish_curve(&self, c: u8, points: &[(f32, f32)]) -> Result<()> {
+        crate::curves::validate_curve_points(c, points)?;
+        let mut state = self.state()?;
+        state.source.context("curves require source")?;
+        if let Some(saved) = &state.private_file_cache { saved.check_curve(&saved.curves, c, points)?; }
+        state.replace_curve(c, points)
+    }
+    pub(super) fn publish_local_curve(&self, r: u8, c: u8, points: &[(f32, f32)]) -> Result<()> {
+        let mut state = self.state()?;
+        state.source.context("local curves require source")?;
+        let candidate = state.local_curves.candidate(r, c, points)?;
+        if let Some(saved) = &state.private_file_cache { saved.check_curve(&saved.local_curves.banks[r as usize], c, points)?; }
+        self.engine.set_local_curve_lut(&candidate.samples())?;
+        state.local_curves = candidate;
+        Ok(())
+    }
+    pub(super) fn publish_anchors(&self, faces: &[[[f32; 4]; 64]]) -> Result<()> {
+        let state = self.state()?;
+        state.source.context("geometry requires source")?;
+        self.engine.set_geometry_anchors(faces)
+    }
+    pub(super) fn publish_warp(&self, w: u32, h: u32, xy: &[f32]) -> Result<()> {
+        let state = self.state()?;
+        state.source.context("warp requires source")?;
+        self.engine.set_warp_field(w, h, xy)
+    }
+}

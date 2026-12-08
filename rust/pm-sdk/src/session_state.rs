@@ -18,6 +18,7 @@ pub(crate) struct LoadedDocument {
     pub source_stamp: Option<(u64, std::time::SystemTime)>,
     pub raw_color_meta: Option<RawColorMeta>,
     pub analysis: Option<Arc<PhotoAnalysis>>,
+    pub analysis_payload_key: Option<String>,
 }
 
 /// Capacity-bounded LRU cache for decoded photos so switching back and forth between
@@ -75,6 +76,11 @@ impl DecodedLruCache {
         self.entries.push((path, stamp, decoded, raw_meta));
     }
 
+    #[cfg(feature = "wgpu-backend")]
+    pub(crate) fn export_sources(&self) -> Vec<Arc<pm_engine::DecodedImage>> {
+        self.entries.iter().map(|entry| entry.2.clone()).collect()
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
     }
@@ -100,6 +106,24 @@ mod tests {
             exif: pm_engine::decode::ExifInfo::default(),
             as_shot_wb: None,
         })
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn bounded_export_remote_clone_is_not_capped_to_interactive_halo() {
+        use crate::repair::{RepairStroke, RepairMode, CloneBlendMode};
+        let (w, h) = (2048, 1024);
+        let source: Vec<u8> = (0..w * h).flat_map(|i| if i % w < 600 { [255, 0, 0, 255] } else { [0, 0, 255, 255] }).collect();
+        let mut tools = crate::session_state::ManualToolsState::default();
+        tools.repair.push_stroke(RepairStroke { mode: RepairMode::Stamp, blend_mode: CloneBlendMode::Normal,
+            points: vec![[0.75, 0.5]], radius: 0.02, feather: 0., opacity: 1., source_offset: Some([-0.6, 0.]) }, None);
+        let mut full = source.clone(); tools.apply_full(&mut full, w, h, true);
+        let mut raster = crate::bounded_export::manual::MemoryRaster { width: w, height: h, pixels: source };
+        let host = pm_engine::backend::raw_owned::RawHostBudget::new(64 << 20);
+        crate::bounded_export::manual::apply(&tools, &host, &mut raster).unwrap();
+        let expected = ((512 * w + 1536) * 4) as usize;
+        assert_eq!(&raster.pixels[expected..expected + 4], &full[expected..expected + 4], "remote source x307 must remain red");
+        assert_eq!(host.used_bytes(), 0);
     }
 
     #[test]
@@ -140,6 +164,7 @@ impl LoadedDocument {
         self.source_stamp = None;
         self.raw_color_meta = None;
         self.analysis = None;
+        self.analysis_payload_key = None;
     }
 
     pub fn source_dimensions(&self) -> Result<(u32, u32)> {
@@ -154,6 +179,9 @@ impl LoadedDocument {
 /// kept synchronized with the active Halide renderer session.
 pub(crate) struct RendererSyncState {
     pub active_dcp_key: Option<(String, i32)>,
+    pub active_dcp_stamp: Option<(u64, std::time::SystemTime)>,
+    #[cfg(feature = "wgpu-backend")]
+    pub raw_owned: crate::pipeline::raw_owned::State,
     pub dcp_cache: HashMap<String, Arc<DcpProfile>>,
     pub last_active_face: f32,
     pub last_geometry_sig: Vec<f32>,
@@ -167,6 +195,9 @@ impl Default for RendererSyncState {
     fn default() -> Self {
         Self {
             active_dcp_key: None,
+            active_dcp_stamp: None,
+            #[cfg(feature = "wgpu-backend")]
+            raw_owned: crate::pipeline::raw_owned::State::default(),
             dcp_cache: HashMap::new(),
             last_active_face: -2.0,
             last_geometry_sig: Vec::new(),
@@ -182,6 +213,9 @@ impl RendererSyncState {
     /// Reset per-photo dirty signatures and preview cache while retaining parsed DCP files.
     pub fn reset_for_photo(&mut self) {
         self.active_dcp_key = None;
+        self.active_dcp_stamp = None;
+        #[cfg(feature = "wgpu-backend")]
+        self.raw_owned.reset_for_photo();
         self.last_active_face = -2.0;
         self.last_geometry_sig.clear();
         self.last_curves_sig.clear();
@@ -193,6 +227,8 @@ impl RendererSyncState {
     /// Release all cached DCP profiles as well (used on `Session::close()`).
     pub fn reset_all(&mut self) {
         self.reset_for_photo();
+        #[cfg(feature = "wgpu-backend")]
+        self.raw_owned.close();
         self.dcp_cache.clear();
     }
 }
@@ -228,7 +264,9 @@ impl ManualToolsState {
             self.repair.apply_full(rgba, width, height);
         }
         if self.liquify.is_active() {
-            *rgba = self.liquify.warp_rgba_full(rgba, width, height, high_quality);
+            *rgba = self
+                .liquify
+                .warp_rgba_full(rgba, width, height, high_quality);
         }
     }
 

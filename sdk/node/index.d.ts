@@ -1,6 +1,7 @@
 export interface SdkConfig {
-  /** Directory containing pm-halide-worker-{cuda,opencl,cpu}, or its workers/ child. */
+  /** Retired worker configuration, retained for JSON compatibility and ignored. */
   runtimeDir?: string;
+  /** Retired worker configuration, retained for JSON compatibility and ignored. */
   workerPath?: string;
   modelsDir?: string;
   retouchModelsDir?: string;
@@ -8,7 +9,10 @@ export interface SdkConfig {
   cacheDir?: string;
   /** ONNX Runtime is initialized once per process. */
   ortLibrary?: string;
-  backend?: 'auto' | 'cuda' | 'opencl' | 'cpu';
+  /** Defaults to cpu for analysis/retouch/RawNIND; rendering remains wgpu. Explicit auto is preserved; other values are retired and rejected. */
+  backend?: 'auto' | 'cuda' | 'metal' | 'opencl' | 'cpu';
+  /** Defaults to wgpu (compiled by default); explicit value overrides PM_RENDER_BACKEND. halide is retired and rejected. */
+  renderBackend?: 'halide' | 'wgpu';
   nativeAddonPath?: string;
 }
 export interface AnalysisSummary {
@@ -53,10 +57,94 @@ export interface RegionFrame {
   originX: number; originY: number; width: number; height: number;
   fullWidth: number; fullHeight: number; rgba: Uint8Array; gpuMs: number;
 }
-export interface ExportOptions { path: string; format?: 'jpg'|'jpeg'|'png'|'tif'|'tiff'; quality?: number; }
-export interface ExportResult { outPath: string; width: number; height: number; ms: number; bytesWritten: number; }
+export interface ExportOptions { path: string; format?: 'jpg'|'jpeg'|'png'|'tif'|'tiff'|'exr'; quality?: number; }
+export interface HdrColorMetadata {
+  primaries: [[number, number], [number, number], [number, number]];
+  whiteXy: [number, number]; referenceWhiteNits: number; peakLinear: number; transfer: string;
+}
+export interface ExportResult {
+  outPath: string; width: number; height: number; ms: number; bytesWritten: number;
+  /** Actual encoded HDR frame metadata; absent for SDR exports and older addons. */
+  hdrColorMetadata?: HdrColorMetadata | null;
+}
 export interface PhotoInfo { path: string; width: number; height: number; isRaw: boolean; format: string; aiAnalysis?: AnalysisSummary; [name: string]: unknown; }
-export interface Capabilities { sdkVersion: string; sdkAbiVersion: number; recipeVersion: number; pixelFormat: string; colorSpace: string; cacheEnabled: boolean; modelsConfigured: boolean; missingModels: string[]; }
+/** Native backend identity uses the render contract's existing snake_case keys. */
+export interface RendererIdentity {
+  backend: string; device_index: number; name: string; uuid: string;
+  compute_capability_major: number; compute_capability_minor: number;
+  cuda_driver_api_version: number; nvidia_kernel_driver: string; halide_target: string;
+  ptx_target: string; platform_name: string; platform_vendor: string; device_vendor: string; device_type: string;
+}
+export interface HdrExportCapabilities {
+  pixelFormat: 'rgba-f32'; colorSpace: 'linear-rec709-d65'; referenceWhiteNits: number;
+  alphaMode: 'straight'; sourceDecodePixelFormat: 'rgba-f16'; preview: false;
+  supportedScopes: string[]; limitations: string[];
+}
+export interface RenderBackendCapability {
+  backend: 'halide' | 'wgpu';
+  /** Build availability only; reading capabilities never probes hardware. */
+  compiled: boolean; supportedScopes: string[]; limitations: string[];
+}
+export interface Capabilities {
+  sdkVersion: string; sdkAbiVersion: number; recipeVersion: number;
+  renderSchemaRevision?: number; aotPipelineRevision?: number; analysisRevision?: string;
+  /** Existing preview fields retain their original meaning. */
+  pixelFormat: string; colorSpace: string; cacheEnabled: boolean; modelsConfigured: boolean; missingModels: string[];
+  /** Additive fields may be absent when using an older native addon. */
+  exportFormats?: Array<'jpg' | 'png' | 'tiff' | 'exr'>;
+  hdrExport?: HdrExportCapabilities;
+  rendererIdentity?: RendererIdentity | null;
+  renderBackends?: RenderBackendCapability[];
+}
+/** Native snapshot integers are exact decimal strings, including u64 keys above 2^53. */
+export type SnapshotInteger = string;
+export interface CancellationState { generation: SnapshotInteger; cancelled: boolean; }
+export interface AcceptedRevisionSnapshot {
+  source_id: SnapshotInteger; source_revision: SnapshotInteger; source_analysis_revision: SnapshotInteger;
+  ai_revision: SnapshotInteger; geometry_revision: SnapshotInteger; curve_revision: SnapshotInteger;
+  sidecars: Record<string, SnapshotInteger>; schema_revision: SnapshotInteger; aot_revision: SnapshotInteger;
+  params_revision: SnapshotInteger; generation: SnapshotInteger;
+}
+export interface WgpuRevisionSnapshot {
+  backend: 'wgpu'; source_content: [SnapshotInteger, SnapshotInteger, SnapshotInteger];
+  sidecars: {
+    source: [SnapshotInteger, SnapshotInteger]; mask_bank: SnapshotInteger; ai_mask: SnapshotInteger;
+    portrait_mask: SnapshotInteger; active_face: SnapshotInteger; geometry: SnapshotInteger;
+    local_curve: SnapshotInteger; repair: SnapshotInteger; repair_strength_bits: SnapshotInteger;
+    analysis_key: SnapshotInteger | null; statistics_key: SnapshotInteger[] | null;
+    custom_key: SnapshotInteger[] | null; local_data_key: SnapshotInteger | null;
+  };
+  accepted_graph: Array<{node: SnapshotInteger; upstream: SnapshotInteger; parameters: SnapshotInteger;
+    sidecars: SnapshotInteger; roi: SnapshotInteger[]}>;
+  curves: CurveBank; local_curves: CurveBank[]; raw_amount: number | null;
+}
+export interface OwnedRawSnapshot {
+  scope: 'sdk-owned-raw-accepted-lineage'; transaction: {
+    model: string; request_id: SnapshotInteger; source_id: SnapshotInteger; source_revision: SnapshotInteger;
+    source_analysis_revision: SnapshotInteger; tensor_revision: SnapshotInteger; ai_revision: SnapshotInteger;
+    auxiliary_revision: SnapshotInteger; transform: Record<string, unknown>;
+  };
+  raw: Record<string, unknown>; metadata: Record<string, unknown>; modelIdentity: Record<string, unknown>;
+  modelSession: SnapshotInteger; weightsSha256: SnapshotInteger[];
+  acceptedContent: [SnapshotInteger, SnapshotInteger, SnapshotInteger]; acceptedAuxiliary: SnapshotInteger;
+  amount: number; dcpKey: string;
+}
+/** A scoped readout, not a global epoch. Missing/nonparticipating producers stay null.
+ * Payload keys denote content identities; Rust capture/verify additionally retains the exact analysis Arc.
+ * No source returns null without GPU/worker/model initialization. */
+export interface SessionRevisionSnapshot {
+  backend: {backend: 'halide'; accepted: AcceptedRevisionSnapshot} | WgpuRevisionSnapshot | null;
+  sdk: {
+    scope: 'sdk-session-owned'; sourcePath: string | null; sourceStamp: unknown;
+    analysisPayloadKey: string | null; retouchRevision: SnapshotInteger;
+    manualRepairRevision: SnapshotInteger; manualLiquifyRevision: SnapshotInteger;
+    retouch: {cachePayloadKey: string; models: Array<{id: string; weightsSha256: string;
+      reportSha256: string; provider: string | null; sessionLoaded: boolean}>};
+    raw: OwnedRawSnapshot | null;
+  };
+}
+export interface Progress { operation: string; stage: string; fraction: number; /** Notification order only, never a source/AI/tensor/aux epoch. */ seq: number; /** Captured native operation generation, absent on older addons. */ cancellationGeneration?: SnapshotInteger | null; }
+export type ProgressCallback = (error: Error | null, progress?: Progress) => void;
 export class PixelMaster {
   static create(config: SdkConfig): Promise<PixelMaster>;
   readonly version: string;
@@ -66,6 +154,12 @@ export class PixelMaster {
 }
 export interface Photo {
   readonly info: PhotoInfo;
+  /** Read this photo's observed renderer identity without creating another session. */
+  capabilities(): Promise<Capabilities>;
+  revisionSnapshot(): Promise<SessionRevisionSnapshot | null>;
+  cancellationState(): CancellationState;
+  /** Error-first, nonblocking native notifications; null clears, close also clears. Older addons throw unsupported. */
+  onProgress(callback: ProgressCallback | null): void;
   analyze(options?: {force?: boolean}): Promise<AnalysisSummary>;
   setAdjustments(params: Adjustments): void;
   setRecipe(recipe: Recipe): void;

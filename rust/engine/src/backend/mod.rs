@@ -1,0 +1,231 @@
+//! Production render boundary for the in-process wgpu backend.
+//! Unsupported optional operations fail explicitly.
+
+pub mod snapshot;
+#[cfg(feature = "wgpu-backend")]
+pub mod export_file;
+mod raw_denoise;
+pub use raw_denoise::RawDenoiseBackend;
+#[cfg(feature = "wgpu-backend")]
+pub mod raw_owned;
+#[cfg(feature = "wgpu-backend")]
+mod wgpu_adapter;
+#[cfg(feature = "wgpu-backend")]
+pub(crate) mod wgpu_params;
+
+#[cfg(feature = "wgpu-backend")]
+pub use wgpu_adapter::WgpuBackend;
+#[cfg(feature = "wgpu-backend")]
+pub use wgpu_adapter::bounded_export::{
+    BoundedFileFormat, BoundedFileEncoder, encode_bounded_export, render_bounded_export,
+};
+#[cfg(feature = "wgpu-backend")]
+pub use raw_owned::{PreparedRawSource,RawAmountRequest,RawPublicationRequest,RawReauthorizationRequest,SourceLineage,
+    RawSourceStamp,RawImagePlan,RawHostBudget,RawResidentMemory,RawSessionMemory};
+
+use crate::{crop::CropSettings, hdr::HdrFrame, AdjustParams, DecodedImage, Frame};
+use anyhow::{bail, ensure, Result};
+use pm_render_contract::{
+    CustomMaskDocument, GpuIdentity, RemoveOperation, RendererState, SourceRgbStatistics,
+    SourceRgbStatisticsRegion,
+};
+
+pub trait RenderBackend: RawDenoiseBackend {
+    #[cfg(feature = "wgpu-backend")]
+    fn begin_private_file_cache(&self) -> Result<()> { unsupported("private file cache") }
+    #[cfg(feature = "wgpu-backend")]
+    fn end_private_file_cache(&self) -> Result<()> { unsupported("private file cache") }
+    #[cfg(feature = "wgpu-backend")]
+    fn export_file(&self, _request: export_file::ExportFileRequest<'_>) -> Result<export_file::ExportFileResult> {
+        unsupported("bounded file export")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn raw_source_stamp(&self)->Result<RawSourceStamp> {unsupported("owned RAW source stamp")}
+    #[cfg(feature = "wgpu-backend")]
+    fn reserve_raw_runtime(&self,_plan:&RawImagePlan,_host:&RawHostBudget)->Result<std::sync::Arc<RawSessionMemory>> {
+        unsupported("owned RAW runtime reservation")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn reserve_raw_for_runtime(&self,_plan:&RawImagePlan,_host:&RawHostBudget,_runtime:std::sync::Arc<RawSessionMemory>)->Result<std::sync::Arc<RawResidentMemory>> {
+        unsupported("owned RAW per-source reservation")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn reserve_raw_residents(&self,_plan:&RawImagePlan,_host:&RawHostBudget)->Result<std::sync::Arc<RawResidentMemory>> {
+        unsupported("owned RAW resident reservations")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn reauthorize_raw_source(&self,_request:RawReauthorizationRequest<'_>)->Result<SourceLineage> {
+        unsupported("owned RAW source reauthorization")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn prepare_raw_publication(&self,_request:RawPublicationRequest<'_>)->Result<PreparedRawSource<'_>> {
+        unsupported("owned RAW source preparation")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn prepare_raw_amount(&self,_request:RawAmountRequest<'_>)->Result<PreparedRawSource<'_>> {
+        unsupported("owned RAW amount replay")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn publish_raw_source(&self,_prepared:PreparedRawSource<'_>,_bridge:&pm_gpu_engine::aux::ai_region::HostTensorBridge,
+        _guard:&mut dyn FnMut(&pm_gpu_engine::aux::raw_denoise::image::ImageEpoch)->Result<()>)->Result<SourceLineage> {
+        unsupported("owned RAW source publication")
+    }
+
+    /// Read accepted state only. Unsupported/custom backends may report no witness.
+    fn revision_snapshot(&self) -> Result<Option<snapshot::BackendRevisionSnapshot>> { Ok(None) }
+    fn backend_identity(&self) -> &GpuIdentity;
+    fn renderer_state(&self) -> Result<RendererState>;
+    fn load_source(&self, decoded: &DecodedImage) -> Result<()>;
+    fn source_size(&self) -> Option<(u32, u32)>;
+    fn source_identity(&self) -> Option<(u64, u64)>;
+    fn output_size(&self, params: &AdjustParams) -> Result<(u32, u32)>;
+
+    /// Render at the exact requested dimensions, matching the existing product API.
+    fn render_preview_rgba(&self, width: u32, height: u32, params: &AdjustParams) -> Result<Frame>;
+
+    fn explicit_retry_renderer(&self) -> Result<()> {
+        unsupported("explicit renderer retry")
+    }
+    fn trim_vram(&self, _aggressive: bool) -> Result<()> {
+        unsupported("VRAM trimming")
+    }
+    fn source_rgb_statistics(
+        &self,
+        _region: SourceRgbStatisticsRegion,
+    ) -> Result<SourceRgbStatistics> {
+        unsupported("source RGB statistics")
+    }
+    fn set_curve_points(&self, _channel: u8, _points: &[(f32, f32)]) -> Result<()> {
+        unsupported("curves")
+    }
+    fn set_local_curve_points(
+        &self,
+        _record: u8,
+        _channel: u8,
+        _points: &[(f32, f32)],
+    ) -> Result<()> {
+        unsupported("local curves")
+    }
+    fn set_face_mask_rgba(&self, _width: u32, _height: u32, _rgba: &[u8]) -> Result<()> {
+        unsupported("face masks")
+    }
+    fn set_selected_face_mask_rgba(
+        &self,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+        _active_face: f32,
+    ) -> Result<()> {
+        unsupported("selected face masks")
+    }
+    fn set_local_mask_bank(
+        &self,
+        _width: u32,
+        _height: u32,
+        _channels: u16,
+        _bank: &[u8],
+    ) -> Result<()> {
+        unsupported("local masks")
+    }
+    fn set_custom_mask_bank(
+        &self,
+        _width: u32,
+        _height: u32,
+        _channels: u16,
+        _bank: &[u8],
+    ) -> Result<()> {
+        unsupported("custom mask banks")
+    }
+    fn set_custom_mask_document_for_crop(
+        &self,
+        _document: CustomMaskDocument,
+        _diagnostic_slot: Option<u8>,
+        _crop: Option<CropSettings>,
+    ) -> Result<Option<Vec<u8>>> {
+        unsupported("custom masks")
+    }
+    fn set_geometry_anchors(&self, _faces: &[[[f32; 4]; 64]]) -> Result<()> {
+        unsupported("geometry anchors")
+    }
+    fn set_warp_field(&self, _width: u32, _height: u32, _warp_xy: &[f32]) -> Result<()> {
+        unsupported("warp fields")
+    }
+    fn replace_automatic_inpaint_patches(&self, _patches: &[([u32; 4], &[u8])]) -> Result<()> {
+        unsupported("automatic inpainting")
+    }
+    fn render_region_rgba(
+        &self,
+        _origin_x: u32,
+        _origin_y: u32,
+        _width: u32,
+        _height: u32,
+        _params: &AdjustParams,
+    ) -> Result<Frame> {
+        unsupported("region rendering")
+    }
+    fn export_rgba(&self, _params: &AdjustParams) -> Result<Frame> {
+        unsupported("tiled export")
+    }
+    fn export_hdr_f32(&self, _params: &AdjustParams) -> Result<HdrFrame> {
+        unsupported("HDR export")
+    }
+    fn repair_state(&self) -> Result<(u64,u64,u64)> {unsupported("repair epoch")}
+    fn inpaint_patches_snapshot(&self) -> Result<Vec<([u32;4],Vec<u8>,bool)>> {unsupported("repair snapshot")}
+    fn automatic_inpaint_patches_snapshot(&self) -> Result<Vec<([u32;4],Vec<u8>,bool)>> {unsupported("automatic repair snapshot")}
+    fn replace_inpaint_patches(&self, _patches:&[([u32;4],Vec<u8>,bool)]) -> Result<()> {unsupported("repair replay")}
+    fn clear_inpaint_patches(&self) -> Result<()> {self.replace_inpaint_patches(&[])}
+    fn remove_diagnostics(&self, _width:u32,_height:u32,_sensitivity:u8,_input:Option<&[u8]>) -> Result<Vec<u8>> {unsupported("repair diagnostics")}
+    fn repaired_source_preview(&self, _rect:[u32;4]) -> Result<Vec<u8>> {unsupported("repaired source preview")}
+    fn apply_remove_operation(&self, _operation: &RemoveOperation) -> Result<u64> {
+        unsupported("repair publication")
+    }
+    fn remove_patch(&self, _operation: &RemoveOperation) -> Result<Vec<u8>> {
+        unsupported("repair patches")
+    }
+    fn remove_scores(&self, _operation: &RemoveOperation) -> Result<[f32; 48]> {
+        unsupported("repair scores")
+    }
+    fn install_cleaned_base(&self, _width: u32, _height: u32, _rgba_f32: &[f32]) -> Result<()> {
+        unsupported("cleaned base installation")
+    }
+}
+
+fn validate_face_selection(value: f32) -> Result<()> {
+    ensure!(
+        value.is_finite() && value.fract() == 0. && (-1.0..=3.0).contains(&value),
+        "activeFace must be -1 or an integer index 0..3"
+    );
+    Ok(())
+}
+
+fn unsupported<T>(operation: &str) -> Result<T> {
+    bail!("render backend does not support {operation}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn face_selection_rejects_nonfinite_fractional_and_out_of_range_values() {
+        for valid in [-1.0, 0.0, 1.0, 2.0, 3.0] {
+            assert!(validate_face_selection(valid).is_ok());
+        }
+        for invalid in [-2.0, 4.0, 0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(validate_face_selection(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn backends_are_object_safe_and_thread_safe() {
+        fn assert_backend<T: RenderBackend>() {}
+        fn accepts_trait_object(_: Option<Box<dyn RenderBackend>>) {}
+        #[cfg(feature = "wgpu-backend")]
+        assert_backend::<WgpuBackend>();
+        accepts_trait_object(None);
+        assert!(unsupported::<()>("curves")
+            .unwrap_err()
+            .to_string()
+            .contains("curves"));
+    }
+}

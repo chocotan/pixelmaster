@@ -1,96 +1,60 @@
-# `body_parsing_convnext29` — 29 类全局注意力人体语义解析模型训练指南
+# `body_parsing_convnext29` — 29 类人体语义解析接口与数据约定
 
 | 属性 | 说明 |
 |---|---|
-| 模型标识 | `body_parsing_convnext29` (v2) |
-| 所属类别 | 语义解析（核心全身皮肤/衣物/头发/前景抠图模型） |
-| 网络架构 | ConvNeXt-Small + Global Self-Attention (1/32 ViT + 1/16 SRA) + 160ch FPN + 高清 RGB 边缘 Stem |
-| 输入张量 | `input`: `[1, 3, 1024, 768]` `float32`（ImageNet 归一化 RGB，高 1024 × 宽 768） |
-| 输出张量 | `output`: `[1, 29, 256, 192]` `float32`（29 类 Goliath 语义 logits） |
-| 导出路径 | `models/custom/body_parsing_convnext29.onnx` |
+| 既有训练架构 | ConvNeXt-Small、全局注意力、多尺度 FPN 与 RGB 边缘特征 |
+| 输入 | `input`，`[1,3,1024,768]` `float32`，RGB/255 后减均值 `[0.485,0.456,0.406]`，除标准差 `[0.229,0.224,0.225]` |
+| 输出 | `output`，`[1,29,256,192]` `float32` 类别 logits |
+| 公开范围 | 数据 schema、方法与验收说明；本轮没有可独立发布的训练入口 |
 
-### 核心语义分组（与 `rust/pm-ai/src/body_parser.rs` 严格一致）
+既有实现的可视化与准备流程仍依赖本地专用模块，未纳入公共源码。此处保留接口说明，不能据此宣称公共源码已经提供完整、可直接复现的 29 类训练流程。
 
-- `0`: 背景 (`background`)
-- `3`: 面部与颈部 (`face_neck`)
-- `4`: 头发 (`hair`)
-- `1, 9, 10, 13, 18, 19, 23`: 服装与配饰 (`Clothes`)
-- `5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 20, 21, 22`: 躯干/手臂/腿部/手脚皮肤 (`BodySkin`)
-- `24..28`: 唇部、牙齿与口腔 (`MouthTeeth`)
+## 1. 公共数据与官方获取方式
 
----
+| 数据 | 官方入口 | 本地原始目录 |
+|---|---|---|
+| PPR10K | https://github.com/csjliang/PPR10K | `ml/data/shared/ppr10k/` |
+| EasyPortrait | https://github.com/hukenovs/easyportrait | `ml/data/shared/easyportrait/` |
+| ATR | https://github.com/lemondan/HumanParsing-Dataset | `ml/data/shared/atr/` |
+| CIHP | https://github.com/Engineering-Course/CIHP_PGN | `ml/data/shared/cihp/` |
+| LIP | https://github.com/Engineering-Course/LIP_JPPNet | `ml/data/shared/lip/` |
+| FFHQ | https://github.com/NVlabs/ffhq-dataset | `ml/data/shared/ffhq/` |
 
-## 1. 训练集下载、存放位置与命名规范
+通过官方入口申请访问并遵守当前条款，保留原始压缩包与命名。`download_datasets.py` 只提供指引，不负责取得权限或下载。`crhd3k/` 属于本地自备材料，缺少可核验的官方来源，不提供下载；现有 `ppr10k_all/`、原始照片及派生掩码不搬动、不当作独立公共集发布。
 
-本模型融合 6 个公开人像与人体解析域，覆盖全身、半身、多人与手臂封闭背景空洞（比心/叉腰/V 字手势）：
+这些数据集的原始标注不是同一类别体系，**均不能直接当作本接口完整的 29 类目标**。需要用户提供并核验统一类别表、左右映射和补充标注；不能仅改标签文件名或直接拼接不同数据集。
 
-| 数据集 | 官方下载地址 | 推荐存放路径 | 命名规范 |
-|---|---|---|---|
-| **PPR10K** | https://github.com/csjliang/PPR10K | `ml/data/shared/ppr10k/source.zip` 或 `source/` | `<group>_<idx>.tif` / `<id>.jpg` |
-| **EasyPortrait** | https://github.com/hukenovs/easyportrait | `ml/data/shared/easyportrait/extracted/images/train/` | `<uuid>.jpg` |
-| **ATR** | https://github.com/lemondan/HumanParsing-Dataset | `ml/data/shared/atr/extracted/humanparsing/JPEGImages/` | `<id>.jpg` |
-| **CIHP** | https://github.com/Engineering-Course/CIHP_PGN | `ml/data/shared/cihp/extracted/instance-level_human_parsing/Training/Images/` | `<id>.jpg` |
-| **CRHD-3K** | 公开高清人像集或自备高清棚拍原图 | `ml/data/shared/crhd3k/target_verified/CRHD-3K_gt/` | `<id>.png` / `<id>.jpg` |
-| **FFHQ** | https://github.com/NVlabs/ffhq-dataset | `ml/data/shared/ffhq/images1024x1024/` | `00000.png ~ 69999.png` |
+## 2. 预处理与背景策略
 
-检查下载完整性：
+既有 v2 数据读取逻辑将 RGB 调整到高 1024 × 宽 768，训练标签位于 1/4 尺度。缩放、裁剪、水平翻转与类别左右映射必须对齐；类标号图用最近邻插值。该历史方案包含固定长宽比缩放，不能把它描述为已验证的等比人体裁剪方案。
 
-```bash
-python3 ml/scripts/download_datasets.py --verify
-```
+保留原始背景。用户自备连续前景 alpha 时，可做随机背景替换增强；身体与手臂围成的背景孔洞需要保留为背景。先检查坐标、颜色归一化、类别映射、孔洞和边界，再考虑任何新训练。本公开范围不包含自动生成这些标签、概率目标或 alpha 的流程。
 
----
+## 3. 用户自备输入与标签 schema
 
-## 2. 训练集预处理与 3. 开源教师蒸馏说明
-
-- **是否需要去背景**：**不需要在预处理阶段删背景**；相反，脚本会生成开源 **BiRefNet-Portrait** 连续前景 Alpha 蒙版（`alpha/<id>.png`），在训练阶段以 50% 概率做 **随机背景 Alpha Copy-Paste 合成增强**，强迫模型区分手臂围成的封闭背景空洞（防止误判为衣服）。
-- **是否需要截取头部/人体**：自动做 `3:4`（`768×1024`）全图缩放 + 部分紧身人像 `3:4` 裁切，兼顾全身照与近景人像。
-- **完全开源的双教师体系**：
-  1. **Meta Sapiens2-1B-Seg**（开源 29 类 Goliath 人体分割大模型）：https://huggingface.co/facebook/sapiens2-seg-1b ，放置于 `models/pretrained/sapiens/sapiens2_1b_seg.onnx`（需同目录 companion `.onnx.data`）。
-  2. **BiRefNet-Portrait**（开源高精度发丝/空洞人像抠图）：https://huggingface.co/ZhengPeng7/BiRefNet-portrait ，可通过 `python3 scripts/download-models.py --group matting` 自动下载至 `models/pretrained/matting/birefnet_portrait.onnx`。
-
-运行开源蒸馏与预处理脚本 [`ml/scripts/distill_body_parsing_sapiens.py`](../../scripts/distill_body_parsing_sapiens.py)：
-
-```bash
-CUDA_VISIBLE_DEVICES=0 python3 ml/scripts/distill_body_parsing_sapiens.py \
-  --chunked --resume
-```
-
-输出目录与命名规范：
+下面描述既有 v2 读取接口，准备根目录通过显式 `--data` 选择；新准备集可放在 `ml/data/models/body_parsing_convnext29/<dataset_version>/`，旧准备集原地保留。
 
 ```text
-ml/data/models/body_seg_29/v2-sapiens1b-hires/
-├── images/         # <domain>_<id>.jpg  (768x1024 高清原图)
-├── labels/         # <domain>_<id>.png  (192x256 8-bit 29 类硬标签)
-├── alpha/          # <domain>_<id>.png  (384x512 BiRefNet 连续前景 Alpha)
-├── soft/           # <domain>_<id>.npz  (192x256 Top-3 软 logits 蒸馏目标)
-└── manifest.json   # train / val 划分索引
+<prepared_root>/
+├── images/<id>.jpg   # RGB 原图；训练时统一调整尺寸
+├── labels/<id>.png   # 单通道类别 ID 0..28，通常高 256 × 宽 192
+├── alpha/<id>.png    # 可选：8-bit 连续前景，读取后缩放到输入尺寸
+├── soft/<id>.npz     # 必需：idx / prob，形状 [3,256,192]
+└── manifest.json     # train / val，可选 flip_map；仅本地保存
 ```
 
----
+- `idx` 是三个候选类别 ID（`0..28`）；`prob` 按 `0..255` 量化，读取时除以 255。类别索引必须按自己的统一 schema 定义，不能把其他模型的原始输出直接视为匹配标签。
+- `flip_map` 是长度 29 的左右类别置换；缺省时历史读取逻辑不执行水平翻转。需要验证该置换为合法的自反映射。
+- `train` / `val` 为不含扩展名的 ID 列表，必须非空、互斥，同源照片、人物和派生裁剪不得跨分区。
+- 本接口没有 `255` ignore 标签支持，不能把无效区域写成 255 直接训练。原始数据中的未标注区域需要先按明确策略准备。
+- 29 类的含义及其合并分组必须跟随准备集与实际推理接口核对，不能根据“29”这个类别数量推断任意两套标签完全一致。
 
-## 4. 开始训练、导出 ONNX 与生成对比图
+## 4. 训练方法、输出目录与校验
 
-### 4.1 启动训练与导出
+既有 v2 方法使用边界/外背景/封闭孔洞加权交叉熵、`0.5 ×` 多类 Dice、主/辅助前景 BCE/Dice，以及温度 2 的 Top-3 概率交叉熵项（权重 `0.35`）。训练还使用 EMA、颜色扰动、裁剪和可选背景替换；本轮保留本地算法不变。
 
-训练脚本：[`ml/train/train_body_parsing.py`](../../train/train_body_parsing.py)（含封闭空洞 6× 难例加权 CE + Top-3 软蒸馏 KL + 前景 BCE/Dice + EMA + 自动 ONNX 导出与校验）：
+已有本地入口真实接受 `--data`、`--run`、`--export`、`--epochs-s1`、`--epochs-s2`、`--bs-s1`、`--bs-s2`、`--grad-accum-s1`、`--grad-accum-s2` 与 `--smoke-test`；没有单一的 `--epochs` / `--batch` / `--lr` 接口。本公开树不提供该入口，因此不列不能执行的训练命令。
 
-```bash
-CUDA_VISIBLE_DEVICES=0 python3 ml/train/train_body_parsing.py \
-  --epochs 36 --batch 8 --lr 2e-4
-```
+新运行应显式指向 `ml/runs/body_parsing_convnext29/<run_id>/`，部署候选显式写到 `ml/exports/custom/`，旧运行路径不搬动。需要检查固定张量名/形状、有限数值、ONNX 与原框架输出一致性，以及按类别计算的 IoU、人体前景 IoU、封闭背景孔洞准确率和边界表现。
 
-训练完成后会自动导出单文件 FP32 ONNX 至 `models/custom/body_parsing_convnext29.onnx`。
-
-### 4.2 生成对比图与量化验收
-
-对比评估脚本：[`ml/scripts/eval_compare_grid.py`](../../scripts/eval_compare_grid.py)（展示 `原图 | Sapiens 教师叠加 | Student 预测叠加 | 红色误差高亮`，并输出 `fg_iou`）：
-
-```bash
-python3 ml/scripts/eval_compare_grid.py \
-  --task body_parsing \
-  --onnx models/custom/body_parsing_convnext29.onnx \
-  --pair-dir ml/data/models/body_seg_29/v2-sapiens1b-hires \
-  --out ml/evaluations/body_parsing_compare.jpg \
-  --num 6
-```
+人工验收保留两张长图：原图 / 新模型类别叠加 / 自备标签叠加，以及两者逐像素类别差异。完整 29 类标注尚未准备和验证时，只能说明接口与方法，不能声称端到端训练可复现。所有数据、概率目标、权重、清单、内部汇总与对比图只留本地。

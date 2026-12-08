@@ -1,54 +1,17 @@
 use anyhow::{bail, Context, Result};
 use ndarray::{ArrayView4, ArrayViewD, Ix4, IxDyn};
 use ort::session::Session;
-use pm_engine::{HalideAiArtifact, HalideEngine, PreparedAiInput};
+use pm_engine::PreparedAiInput;
 use pm_render_contract::{
-    AiDiscardReason, AiTransform, ElementType, ReadOnlyTensorBundle, SealedTensorBundle,
+    ElementType, ReadOnlyTensorBundle, SealedTensorBundle,
     TensorBundleDescriptor, TensorDirection, TensorModel, TensorSlotDescriptor, TENSOR_ALIGNMENT,
 };
 
 pub trait PreparedModelExecutor {
     fn model(&self) -> TensorModel;
 
-    /// Executes ONNX only. Input resize/normalization and output pixel interpretation are worker
-    /// AOT responsibilities on this development path.
+    /// Executes ONNX on caller-prepared tensors without resizing or normalization.
     fn execute_prepared(&mut self, prepared: PreparedAiInput) -> Result<SealedTensorBundle>;
-}
-
-pub struct HalideAiRequest {
-    pub model: TensorModel,
-    pub source_analysis_revision: u64,
-    pub tensor_revision: u64,
-    pub ai_revision: u64,
-    pub auxiliary_revision: u64,
-    pub transform: AiTransform,
-}
-
-pub fn execute_halide_ai(
-    engine: &HalideEngine,
-    executor: &mut dyn PreparedModelExecutor,
-    request: HalideAiRequest,
-) -> Result<HalideAiArtifact> {
-    if executor.model() != request.model {
-        bail!("prepared executor model does not match the Halide AI request");
-    }
-    let prepared = engine.prepare_ai_input(
-        request.model,
-        request.source_analysis_revision,
-        request.tensor_revision,
-        request.ai_revision,
-        request.auxiliary_revision,
-        request.transform,
-    )?;
-    let transaction = prepared.transaction.clone();
-    let output = match executor.execute_prepared(prepared) {
-        Ok(output) => output,
-        Err(error) => {
-            let _ = engine.cancel_ai_transaction(transaction, AiDiscardReason::Cancelled);
-            return Err(error).context("prepared ONNX execution failed");
-        }
-    };
-    engine.postprocess_ai_output(transaction, output)
 }
 
 pub(crate) fn execute_single_input_session(
@@ -289,6 +252,7 @@ fn f32_bytes_for_test(values: &[f32]) -> &[u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_render_contract::AiTransform;
 
     struct FakeExecutor;
 

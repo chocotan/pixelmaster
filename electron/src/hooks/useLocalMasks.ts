@@ -9,7 +9,7 @@ import {
   resolveActiveLocalRecord,
   serializeCustomMaskDocumentForCrop,
   syncLegacyFieldsForRecord,
-  TURING_OTHER_TARGETS,
+  EDITOR_OTHER_TARGETS,
   writeRecordValue,
   type CustomMaskDocument,
   type CustomMaskGeometry,
@@ -320,7 +320,7 @@ export function useLocalMasks({
         return;
       }
 
-      const targetDef = TURING_OTHER_TARGETS.find((t) => t.id === target);
+      const targetDef = EDITOR_OTHER_TARGETS.find((t) => t.id === target);
       const targetLabel = targetDef?.label ?? '亮度区域';
       const lower = targetDef?.lower ?? 0;
       const upper = targetDef?.upper ?? 0.35;

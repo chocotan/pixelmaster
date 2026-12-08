@@ -1199,7 +1199,7 @@
           ]
         ]
       ],
-      "path": "/home/choco/Downloads/pixelmaster/example-arw/DSC08947.ARW",
+      "path": "../../example-arw/DSC08947.ARW",
       "params": {
         "exposure": 0.0,
         "contrast": 0.0,
@@ -6350,7 +6350,7 @@
     },
     {
       "curves": [],
-      "path": "/home/choco/Downloads/🌸👘_9_敢小姐_来自小红书网页版.jpg",
+      "path": "../../website/assets/demo-before.jpg",
       "params": {
         "exposure": 0.0,
         "contrast": 0.0,
@@ -11070,7 +11070,7 @@
     },
     {
       "curves": [],
-      "path": "/home/choco/Downloads/pixelmaster/example-arw/DSC08947_export_像素蛋糕.jpg",
+      "path": "example-arw/DSC08947_export_reference.jpg",
       "params": {
         "exposure": null,
         "contrast": null,

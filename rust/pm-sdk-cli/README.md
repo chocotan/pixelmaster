@@ -10,23 +10,23 @@ From the repository root:
 cargo build --release --manifest-path rust/Cargo.toml -p pm-sdk-cli
 ```
 
-The executable is `rust/target/release/pixelmaster`. SDK runtime assets and any requested models must be installed separately. The executable does not bundle model weights or a Halide worker.
+The executable is `rust/target/release/pixelmaster`. It builds the in-process wgpu renderer by default and needs a compatible GPU for probing/rendering. AI models and ONNX Runtime must be installed separately when requested.
 
 ## Configuration and recipe
 
-`--config` reads an SDK configuration JSON file. Omitting it uses `SdkConfig::default()`. Those defaults do not discover a repository or mutate environment variables: probing/rendering still requires a configured `runtimeDir` or `workerPath`. For reproducible third-party use, configure explicit asset/cache paths, for example:
+`--config` reads an SDK configuration JSON file. Omitting it uses `SdkConfig::default()`: wgpu rendering without a worker or runtime directory. Those defaults do not discover a repository or mutate environment variables. For reproducible AI use, configure explicit model/cache paths, for example:
 
 ```json
 {
-  "workerPath": "/opt/pixelmaster/runtime/pm-halide-worker-cuda",
+  "renderBackend": "wgpu",
   "modelsDir": "/opt/pixelmaster/models",
   "cacheDir": "/home/example/.cache/pixelmaster/ai",
   "ortLibrary": "/opt/pixelmaster/runtime/onnxruntime-gpu/lib/libonnxruntime.so",
-  "backend": "cuda"
+  "backend": "cpu"
 }
 ```
 
-The SDK also accepts `runtimeDir` and backend policies `auto`, `cuda`, `opencl`, and `cpu`. Runtime/model requirements are enforced by the SDK. Use a corresponding worker when selecting a fixed backend.
+`renderBackend` defaults to `wgpu`; an explicit value overrides `PM_RENDER_BACKEND`. Explicit `halide` returns a retirement error. `runtimeDir` and `workerPath` retain their JSON shape but are ignored, including stale runtime manifests. `backend` defaults to `cpu` for analysis, retouch and RawNIND while rendering remains wgpu. Explicit `auto` is preserved and can fail provider calibration/resource budgets; it is not silently rewritten to CPU. Legacy `cuda`, `metal` and `opencl` backend selections return errors.
 
 `--recipe` reads a versioned SDK recipe. Generate a complete default recipe instead of reproducing adjustment defaults in another application:
 
@@ -97,7 +97,7 @@ Output files use the requested destination and may overwrite an existing file. P
 
 ## Automation and argument handling
 
-Command results are JSON on stdout; errors are written to stderr and cause a nonzero exit status. SDK diagnostics can also appear on stderr. `defaults` and help do not initialize a worker or load models.
+Command results are JSON on stdout; errors are written to stderr and cause a nonzero exit status. SDK diagnostics can also appear on stderr. `defaults` and help do not initialize a GPU or load models.
 
 Unknown commands/options, duplicate options, missing input/value/output, extra input paths, unsupported output extensions, zero/negative/non-integer preview sizes, invalid JSON, missing files and SDK errors fail explicitly. Quote paths containing spaces. Input and configuration paths are retained as native OS paths, including non-UTF-8 paths on Unix.
 

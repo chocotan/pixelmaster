@@ -9,7 +9,7 @@ const MAX_CACHED_PHOTOS = 8;
 
 /**
  * Bounded host-RAM LRU cache of the latest rendered preview frame per photo path
- * (PixCake EffectCache style, 0 GPU VRAM) so switching back and forth between
+ * (Native EffectCache style, 0 GPU VRAM) so switching back and forth between
  * recently edited photos in the filmstrip shows the edited frame in 0 ms.
  */
 class PhotoPreviewLruCache {

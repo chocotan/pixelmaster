@@ -150,11 +150,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const photoLoading = useEditorStore((s) => s.photoLoading);
   const loadingThumbUrl = useEditorStore((s) => s.loadingThumbUrl);
   const presets = useEditorStore((s) => s.presets);
-  const turingUi = useEditorStore((s) => s.turingUi);
+  const editorUi = useEditorStore((s) => s.editorUi);
   const liquifyStatus = useEditorStore((s) => s.liquifyStatus);
   const liquifyMeshGrid = useEditorStore((s) => s.liquifyMeshGrid);
   const repairStatus = useEditorStore((s) => s.repairStatus);
-  const { updateTuringUi: onUpdateTuringUi, setZoom: onZoomChange, setPan: onPanChange } =
+  const { updateEditorUi: onUpdateEditorUi, setZoom: onZoomChange, setPan: onPanChange } =
     editorActions;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -252,10 +252,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     srcH,
     zoom,
     pan,
-    turingUi,
+    editorUi,
     aiCreativeState,
     onCanvasToolChange,
-    onUpdateTuringUi,
+    onUpdateEditorUi,
     onZoomChange,
     onPanChange,
     onCropChange,
@@ -359,13 +359,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       {primaryFrame && (
         <TopLeftToolbars
           canvasTool={canvasTool}
-          turingUi={turingUi}
+          editorUi={editorUi}
           liquifyStatus={liquifyStatus}
           repairStatus={repairStatus}
           repairSourceHint={ix.repairSourceHint}
           onClearRepairHint={() => ix.setRepairSourceHint(null)}
           onCanvasToolChange={onCanvasToolChange}
-          onUpdateTuringUi={onUpdateTuringUi}
+          onUpdateEditorUi={onUpdateEditorUi}
           onLiquifyAction={onLiquifyAction}
           onRepairAction={onRepairAction}
           onOpenAiCreativeTab={onOpenAiCreativeTab}
@@ -384,21 +384,21 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       {primaryFrame &&
         activeTab === 'aiCreative' &&
         canvasTool === 'none' &&
-        turingUi.aiCreativeMode === 'passerby' &&
-        (turingUi.aiPasserbyEditMask || turingUi.aiPasserbyEraseBack) && (
+        editorUi.aiCreativeMode === 'passerby' &&
+        (editorUi.aiPasserbyEditMask || editorUi.aiPasserbyEraseBack) && (
           <div
             onMouseDown={(e) => e.stopPropagation()}
             className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#1E1E1E]/95 border border-white/15 shadow-2xl text-[11px] text-white backdrop-blur-sm"
           >
-            {turingUi.aiPasserbyEditMask ? (
+            {editorUi.aiPasserbyEditMask ? (
               <>
                 <span className="text-pm-text-3 font-medium">编辑路人选区</span>
                 <div className="flex items-center bg-[#141414] rounded-lg p-0.5 border border-white/10">
                   <button
                     type="button"
-                    onClick={() => onUpdateTuringUi({ aiPasserbyBrushMode: 'add' })}
+                    onClick={() => onUpdateEditorUi({ aiPasserbyBrushMode: 'add' })}
                     className={`px-2 py-0.5 rounded text-[11px] transition ${
-                      turingUi.aiPasserbyBrushMode === 'add'
+                      editorUi.aiPasserbyBrushMode === 'add'
                         ? 'bg-pm-accent text-white font-medium'
                         : 'text-pm-text-3 hover:text-white'
                     }`}
@@ -407,9 +407,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onUpdateTuringUi({ aiPasserbyBrushMode: 'sub' })}
+                    onClick={() => onUpdateEditorUi({ aiPasserbyBrushMode: 'sub' })}
                     className={`px-2 py-0.5 rounded text-[11px] transition ${
-                      turingUi.aiPasserbyBrushMode === 'sub'
+                      editorUi.aiPasserbyBrushMode === 'sub'
                         ? 'bg-[#F59E0B] text-black font-medium'
                         : 'text-pm-text-3 hover:text-white'
                     }`}
@@ -424,14 +424,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     min={8}
                     max={140}
                     step={2}
-                    value={turingUi.aiPasserbyBrushSize}
+                    value={editorUi.aiPasserbyBrushSize}
                     onChange={(e) =>
-                      onUpdateTuringUi({ aiPasserbyBrushSize: Number(e.target.value) })
+                      onUpdateEditorUi({ aiPasserbyBrushSize: Number(e.target.value) })
                     }
                     className="w-20 accent-[#EE2B5B]"
                   />
                   <span className="w-7 text-right font-mono text-[10px] text-pm-text-3">
-                    {turingUi.aiPasserbyBrushSize}
+                    {editorUi.aiPasserbyBrushSize}
                   </span>
                 </label>
                 {onAiInvertMask && (
@@ -454,7 +454,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ aiPasserbyEditMask: false })}
+                  onClick={() => onUpdateEditorUi({ aiPasserbyEditMask: false })}
                   className="px-2.5 py-0.5 rounded bg-pm-accent hover:bg-pm-accent-hover text-white font-medium"
                 >
                   完成
@@ -466,9 +466,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 <div className="flex items-center bg-[#141414] rounded-lg p-0.5 border border-white/10">
                   <button
                     type="button"
-                    onClick={() => onUpdateTuringUi({ aiPasserbyEraseBackRestore: false })}
+                    onClick={() => onUpdateEditorUi({ aiPasserbyEraseBackRestore: false })}
                     className={`px-2 py-0.5 rounded text-[11px] transition ${
-                      !turingUi.aiPasserbyEraseBackRestore
+                      !editorUi.aiPasserbyEraseBackRestore
                         ? 'bg-pm-success text-black font-medium'
                         : 'text-pm-text-3 hover:text-white'
                     }`}
@@ -477,9 +477,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onUpdateTuringUi({ aiPasserbyEraseBackRestore: true })}
+                    onClick={() => onUpdateEditorUi({ aiPasserbyEraseBackRestore: true })}
                     className={`px-2 py-0.5 rounded text-[11px] transition ${
-                      turingUi.aiPasserbyEraseBackRestore
+                      editorUi.aiPasserbyEraseBackRestore
                         ? 'bg-pm-accent text-white font-medium'
                         : 'text-pm-text-3 hover:text-white'
                     }`}
@@ -494,9 +494,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     min={8}
                     max={140}
                     step={2}
-                    value={turingUi.aiPasserbyEraseBackSize}
+                    value={editorUi.aiPasserbyEraseBackSize}
                     onChange={(e) =>
-                      onUpdateTuringUi({ aiPasserbyEraseBackSize: Number(e.target.value) })
+                      onUpdateEditorUi({ aiPasserbyEraseBackSize: Number(e.target.value) })
                     }
                     className="w-16 accent-[#4EC978]"
                   />
@@ -508,9 +508,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     min={0}
                     max={100}
                     step={5}
-                    value={turingUi.aiPasserbyEraseBackFeather}
+                    value={editorUi.aiPasserbyEraseBackFeather}
                     onChange={(e) =>
-                      onUpdateTuringUi({ aiPasserbyEraseBackFeather: Number(e.target.value) })
+                      onUpdateEditorUi({ aiPasserbyEraseBackFeather: Number(e.target.value) })
                     }
                     className="w-14 accent-[#4EC978]"
                   />
@@ -522,16 +522,16 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     min={10}
                     max={100}
                     step={5}
-                    value={turingUi.aiPasserbyEraseBackOpacity}
+                    value={editorUi.aiPasserbyEraseBackOpacity}
                     onChange={(e) =>
-                      onUpdateTuringUi({ aiPasserbyEraseBackOpacity: Number(e.target.value) })
+                      onUpdateEditorUi({ aiPasserbyEraseBackOpacity: Number(e.target.value) })
                     }
                     className="w-14 accent-[#4EC978]"
                   />
                 </label>
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ aiPasserbyEraseBack: false })}
+                  onClick={() => onUpdateEditorUi({ aiPasserbyEraseBack: false })}
                   className="px-2.5 py-0.5 rounded bg-pm-success/90 hover:bg-pm-success text-black font-semibold"
                 >
                   完成
@@ -605,10 +605,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                     : 'grab'
                   : canvasTool === 'liquify' || canvasTool === 'remove' || ix.aiBrushActive
                     ? 'none'
-                    : activeTab === 'crop' && turingUi.cropStraightenTool
+                    : activeTab === 'crop' && editorUi.cropStraightenTool
                       ? 'crosshair'
                       : activeTab === 'aiCreative' && canvasTool === 'none'
-                        ? turingUi.aiCreativeMode === 'passerby'
+                        ? editorUi.aiCreativeMode === 'passerby'
                           ? 'pointer'
                           : 'crosshair'
                         : maskDrawArmed || pointPicking
@@ -645,8 +645,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
             >
               {activeTab === 'aiCreative' && (
                 <AiCreativeOverlay
-                  mode={turingUi.aiCreativeMode}
-                  showMaskOverlay={turingUi.aiShowMaskOverlay}
+                  mode={editorUi.aiCreativeMode}
+                  showMaskOverlay={editorUi.aiShowMaskOverlay}
                   state={aiCreativeState}
                   boxDrag={ix.aiBoxDrag}
                   brushDrag={ix.aiBrushDrag}
@@ -661,7 +661,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 frameWidth={primaryFrame.width}
                 frameHeight={primaryFrame.height}
                 canvasTool={canvasTool}
-                turingUi={turingUi}
+                editorUi={editorUi}
                 liquifyRadiusNorm={ix.liquifyRadiusNorm}
                 repairRadiusNorm={ix.repairRadiusNorm}
                 repairDrag={ix.repairDrag}
@@ -680,8 +680,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   crop={crop}
                   frameWidth={primaryFrame.width}
                   frameHeight={primaryFrame.height}
-                  guide={turingUi.cropGuide}
-                  straightenToolActive={turingUi.cropStraightenTool}
+                  guide={editorUi.cropGuide}
+                  straightenToolActive={editorUi.cropStraightenTool}
                   rotating={Boolean(ix.cropRotateDrag)}
                   straightenLine={ix.straightenLine}
                   onHandleDown={ix.handleCropPointerDown}

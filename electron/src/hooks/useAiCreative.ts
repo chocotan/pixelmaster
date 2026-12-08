@@ -4,7 +4,7 @@ import type {
   AiCreativeSubMode,
   PasserbyCandidate,
 } from '../types/editor';
-import type { TuringUiState } from '../state/turingUiState';
+import type { EditorUiState } from '../state/editorUiState';
 
 export function createEmptyAiCreativeState(): AiCreativeRuntimeState {
   return {
@@ -24,15 +24,15 @@ export function createEmptyAiCreativeState(): AiCreativeRuntimeState {
 
 interface UseAiCreativeOptions {
   activePhotoPath: string | null;
-  turingUi: TuringUiState;
-  updateTuringUi: (patch: Partial<TuringUiState>) => void;
+  editorUi: EditorUiState;
+  updateEditorUi: (patch: Partial<EditorUiState>) => void;
   runAiRemoveCmd: (cmd: Record<string, unknown>) => Promise<Record<string, unknown> | null>;
 }
 
 export function useAiCreative({
   activePhotoPath,
-  turingUi,
-  updateTuringUi,
+  editorUi,
+  updateEditorUi,
   runAiRemoveCmd,
 }: UseAiCreativeOptions) {
   const [aiCreativeState, setAiCreativeState] = useState<AiCreativeRuntimeState>(
@@ -40,13 +40,13 @@ export function useAiCreative({
   );
   const stateRef = useRef(aiCreativeState);
   stateRef.current = aiCreativeState;
-  const uiRef = useRef(turingUi);
-  uiRef.current = turingUi;
+  const uiRef = useRef(editorUi);
+  uiRef.current = editorUi;
 
   useEffect(() => {
     setAiCreativeState(createEmptyAiCreativeState());
-    updateTuringUi({ aiPasserbyEditMask: false, aiPasserbyEraseBack: false });
-  }, [activePhotoPath, updateTuringUi]);
+    updateEditorUi({ aiPasserbyEditMask: false, aiPasserbyEraseBack: false });
+  }, [activePhotoPath, updateEditorUi]);
 
   const currentSubjectProtect = () =>
     uiRef.current.aiSubjectProtectEnabled
@@ -61,9 +61,9 @@ export function useAiCreative({
       passerbyScanned: prev.passerbyScanned,
       passerbyApplied: prev.passerbyApplied,
     }));
-    updateTuringUi({ aiPasserbyEditMask: false });
+    updateEditorUi({ aiPasserbyEditMask: false });
     void runAiRemoveCmd({ action: 'clearSelection' });
-  }, [runAiRemoveCmd, updateTuringUi]);
+  }, [runAiRemoveCmd, updateEditorUi]);
 
   const refreshMaskPreview = useCallback(
     async (overrides?: {
@@ -104,7 +104,7 @@ export function useAiCreative({
   useEffect(() => {
     if (
       aiCreativeState.hasMask ||
-      (turingUi.aiCreativeMode === 'object' && turingUi.aiSubjectProtectEnabled)
+      (editorUi.aiCreativeMode === 'object' && editorUi.aiSubjectProtectEnabled)
     ) {
       const timer = window.setTimeout(() => {
         void refreshMaskPreview();
@@ -112,18 +112,18 @@ export function useAiCreative({
       return () => window.clearTimeout(timer);
     }
   }, [
-    turingUi.aiCreativeMode,
-    turingUi.aiObjectDilatePx,
-    turingUi.aiPasserbyDilatePx,
-    turingUi.aiSubjectProtectEnabled,
-    turingUi.aiSubjectProtectScope,
-    turingUi.aiSubjectOuterEdgeOpt,
+    editorUi.aiCreativeMode,
+    editorUi.aiObjectDilatePx,
+    editorUi.aiPasserbyDilatePx,
+    editorUi.aiSubjectProtectEnabled,
+    editorUi.aiSubjectProtectScope,
+    editorUi.aiSubjectOuterEdgeOpt,
     aiCreativeState.hasMask,
     refreshMaskPreview,
   ]);
 
   const detectPassersby = useCallback(async () => {
-    updateTuringUi({ aiPasserbyEditMask: false, aiPasserbyEraseBack: false });
+    updateEditorUi({ aiPasserbyEditMask: false, aiPasserbyEraseBack: false });
     setAiCreativeState((prev) => ({
       ...prev,
       busy: true,
@@ -160,11 +160,11 @@ export function useAiCreative({
     } finally {
       setAiCreativeState((prev) => ({ ...prev, busy: false }));
     }
-  }, [runAiRemoveCmd, updateTuringUi]);
+  }, [runAiRemoveCmd, updateEditorUi]);
 
   const selectMode = useCallback(
     (mode: AiCreativeSubMode) => {
-      updateTuringUi({
+      updateEditorUi({
         aiCreativeMode: mode,
         aiPasserbyEditMask: false,
         aiPasserbyEraseBack: false,
@@ -175,7 +175,7 @@ export function useAiCreative({
         void detectPassersby();
       }
     },
-    [updateTuringUi, runAiRemoveCmd, detectPassersby],
+    [updateEditorUi, runAiRemoveCmd, detectPassersby],
   );
 
   const addObjectPoint = useCallback(
@@ -430,7 +430,7 @@ export function useAiCreative({
     const ids = stateRef.current.selectedPasserbyIds;
     if (ids.length === 0 && !stateRef.current.hasMask) return;
     const ui = uiRef.current;
-    updateTuringUi({ aiPasserbyEditMask: false });
+    updateEditorUi({ aiPasserbyEditMask: false });
     setAiCreativeState((prev) => ({
       ...prev,
       busy: true,
@@ -457,7 +457,7 @@ export function useAiCreative({
     } finally {
       setAiCreativeState((prev) => ({ ...prev, busy: false }));
     }
-  }, [runAiRemoveCmd, updateTuringUi]);
+  }, [runAiRemoveCmd, updateEditorUi]);
 
   const eraseBackStroke = useCallback(
     async (points: Array<[number, number]>, restore: boolean) => {
@@ -478,9 +478,9 @@ export function useAiCreative({
 
   const commitSession = useCallback(async () => {
     await runAiRemoveCmd({ action: 'commitSession' });
-    updateTuringUi({ aiPasserbyEditMask: false, aiPasserbyEraseBack: false });
+    updateEditorUi({ aiPasserbyEditMask: false, aiPasserbyEraseBack: false });
     setAiCreativeState(createEmptyAiCreativeState());
-  }, [runAiRemoveCmd, updateTuringUi]);
+  }, [runAiRemoveCmd, updateEditorUi]);
 
   return {
     aiCreativeState,

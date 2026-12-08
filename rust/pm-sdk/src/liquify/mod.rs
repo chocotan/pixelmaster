@@ -774,6 +774,25 @@ impl LiquifyState {
 
     /// Warp an entire RGBA8 frame using the accumulated differential warp field.
     /// Uses Catmull-Rom 16-tap when `high_quality == true`, fast bilinear when interactive.
+    #[cfg(feature = "wgpu-backend")]
+    pub(crate) fn warp_rgba_sampled(&self, origin: [u32; 2], extent: [u32; 2], full: [u32; 2],
+        mut pixel: impl FnMut(u32, u32) -> anyhow::Result<[u8; 4]>) -> anyhow::Result<Vec<u8>> {
+        let mut out = vec![0; extent[0] as usize * extent[1] as usize * 4];
+        let inv_w = 1. / full[0] as f32; let inv_h = 1. / full[1] as f32;
+        for y in 0..extent[1] { for x in 0..extent[0] {
+            let gx = origin[0] + x; let gy = origin[1] + y;
+            let u = (gx as f32 + 0.5) * inv_w; let v = (gy as f32 + 0.5) * inv_h;
+            let (du, dv) = self.sample_field_bilinear(u, v);
+            let rgba = if du.abs() < 1e-6 && dv.abs() < 1e-6 { pixel(gx, gy)? } else {
+                let sx = ((u + du).clamp(0., 1.) * full[0] as f32 - 0.5).clamp(0., (full[0] - 1) as f32);
+                let sy = ((v + dv).clamp(0., 1.) * full[1] as f32 - 0.5).clamp(0., (full[1] - 1) as f32);
+                sample_rgba_catmull_rom_with(full[0] as usize, full[1] as usize, sx, sy, |x, y| pixel(x as u32, y as u32))?
+            };
+            let at = ((y * extent[0] + x) * 4) as usize; out[at..at + 4].copy_from_slice(&rgba);
+        }}
+        Ok(out)
+    }
+
     pub fn warp_rgba_full(
         &self,
         src: &[u8],
@@ -922,6 +941,12 @@ fn catmull_rom_weights(f: f32) -> [f32; 4] {
 
 #[inline]
 fn sample_rgba_catmull_rom(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> [u8; 4] {
+    sample_rgba_catmull_rom_with(w, h, x, y, |sx, sy| {
+        let at = (sy * w + sx) * 4; Ok(src[at..at + 4].try_into().unwrap())
+    }).expect("validated in-memory liquify samples")
+}
+fn sample_rgba_catmull_rom_with(w: usize, h: usize, x: f32, y: f32,
+    mut pixel: impl FnMut(usize, usize) -> anyhow::Result<[u8; 4]>) -> anyhow::Result<[u8; 4]> {
     let ix = x.floor() as i32;
     let iy = y.floor() as i32;
     let wx = catmull_rom_weights(x - ix as f32);
@@ -931,23 +956,22 @@ fn sample_rgba_catmull_rom(src: &[u8], w: usize, h: usize, x: f32, y: f32) -> [u
     let mut acc = [0.0f32; 4];
     for (ky, &wy_k) in wy.iter().enumerate() {
         let sy = (iy + ky as i32 - 1).clamp(0, max_y) as usize;
-        let row = sy * w;
         for (kx, &wx_k) in wx.iter().enumerate() {
             let sx = (ix + kx as i32 - 1).clamp(0, max_x) as usize;
             let weight = wx_k * wy_k;
-            let off = (row + sx) * 4;
-            acc[0] += src[off] as f32 * weight;
-            acc[1] += src[off + 1] as f32 * weight;
-            acc[2] += src[off + 2] as f32 * weight;
-            acc[3] += src[off + 3] as f32 * weight;
+            let rgba = pixel(sx, sy)?;
+            acc[0] += rgba[0] as f32 * weight;
+            acc[1] += rgba[1] as f32 * weight;
+            acc[2] += rgba[2] as f32 * weight;
+            acc[3] += rgba[3] as f32 * weight;
         }
     }
-    [
+    Ok([
         acc[0].round().clamp(0.0, 255.0) as u8,
         acc[1].round().clamp(0.0, 255.0) as u8,
         acc[2].round().clamp(0.0, 255.0) as u8,
         acc[3].round().clamp(0.0, 255.0) as u8,
-    ]
+    ])
 }
 
 #[cfg(test)]

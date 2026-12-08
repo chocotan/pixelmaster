@@ -27,11 +27,11 @@ import {
   LOCAL_FIELD_KEYS,
   readRecordValues,
   resolveActiveLocalRecord,
-  TURING_ALL_PEOPLE_SEMANTICS,
-  TURING_OTHER_TARGETS,
-  TURING_SINGLE_FACE_SEMANTICS,
+  EDITOR_ALL_PEOPLE_SEMANTICS,
+  EDITOR_OTHER_TARGETS,
+  EDITOR_SINGLE_FACE_SEMANTICS,
 } from '../../state/customMasks';
-import { ResetSlider, TuringSwitch } from '../ResetSlider';
+import { ResetSlider, EditorSwitch } from '../ResetSlider';
 import { LocalMaskLayersView } from './LocalMaskLayersView';
 import { LocalMaskAdjustPanel } from './LocalMaskAdjustPanel';
 
@@ -123,7 +123,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
       : null;
 
   const semanticOptions =
-    customMaskUi.personSlot === 0 ? TURING_ALL_PEOPLE_SEMANTICS : TURING_SINGLE_FACE_SEMANTICS;
+    customMaskUi.personSlot === 0 ? EDITOR_ALL_PEOPLE_SEMANTICS : EDITOR_SINGLE_FACE_SEMANTICS;
 
   if (customMaskUi.layersViewOpen) {
     return (
@@ -345,7 +345,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
             </button>
           </div>
           <div className="grid grid-cols-2 gap-1.5">
-            {TURING_OTHER_TARGETS.map((item) => (
+            {EDITOR_OTHER_TARGETS.map((item) => (
               <button
                 key={item.id}
                 type="button"
@@ -485,7 +485,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                     </div>
                   </div>
 
-                  <TuringSwitch
+                  <EditorSwitch
                     label="反相蒙版"
                     checked={currentSlot.invert}
                     onChange={(v) =>
@@ -735,7 +735,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                           {semanticAddPerson === 1 ? (
                             <option value={11}>整体背景</option>
                           ) : (
-                            TURING_ALL_PEOPLE_SEMANTICS.map((s) => (
+                            EDITOR_ALL_PEOPLE_SEMANTICS.map((s) => (
                               <option key={s.semantic} value={s.semantic}>
                                 {s.label}
                               </option>

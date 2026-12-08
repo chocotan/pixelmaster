@@ -2,7 +2,7 @@ import React from 'react';
 import { Paintbrush } from 'lucide-react';
 import type { AdjustParams } from '../../types/editor';
 import type { EditorHistoryState } from '../../state/history';
-import type { TuringUiState } from '../../state/turingUiState';
+import type { EditorUiState } from '../../state/editorUiState';
 import { ResetSlider } from '../ResetSlider';
 import { ClearSectionIcon } from './InspectorCommon';
 
@@ -126,8 +126,8 @@ export const ClothesTab: React.FC<{
 
 // ======================== 背景 Tab ========================
 export const BackgroundTab: React.FC<{
-  turingUi: TuringUiState;
-  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
+  editorUi: EditorUiState;
+  onUpdateEditorUi: (patch: Partial<EditorUiState>) => void;
   onOpenBgBrush: () => void;
 }> = ({ onOpenBgBrush }) => (
   <div className="flex flex-col">

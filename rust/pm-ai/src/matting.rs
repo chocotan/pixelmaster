@@ -86,6 +86,12 @@ impl BiRefNetMatting {
         })
     }
 
+    pub fn new_cpu(model_path: &str) -> Result<Self> {
+        Ok(Self {
+            session: crate::session::pm_session_cpu(model_path)?,
+        })
+    }
+
     /// Infer 1024x1024 foreground alpha matte (0..255) and resize bilinearly to `(dst_w, dst_h)`.
     pub fn matte_to_size(
         &mut self,

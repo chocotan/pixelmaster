@@ -96,6 +96,11 @@ impl Scrfd {
         Ok(Self { session })
     }
 
+    pub fn new_cpu(model_path: &str) -> Result<Self> {
+        let session = crate::session::pm_session_cpu(model_path)?;
+        Ok(Self { session })
+    }
+
     /// Detect faces in an RGB image. Returns boxes in original-image pixels.
     pub fn detect(&mut self, img: &image::RgbImage) -> Result<Vec<Face>> {
         let mut faces = self.detect_at_scale(img, 1.0, SCORE_THRESH)?;
@@ -349,22 +354,7 @@ fn decode_scrfd_outputs_with_thresh(
     Ok(nms(faces, NMS_THRESH))
 }
 
-impl crate::tensor_boundary::PreparedModelExecutor for Scrfd {
-    fn model(&self) -> pm_render_contract::TensorModel {
-        pm_render_contract::TensorModel::Scrfd
-    }
-
-    fn execute_prepared(
-        &mut self,
-        prepared: pm_engine::PreparedAiInput,
-    ) -> Result<pm_render_contract::SealedTensorBundle> {
-        crate::tensor_boundary::execute_single_input_session(
-            &mut self.session,
-            pm_render_contract::TensorModel::Scrfd,
-            prepared,
-        )
-    }
-}
+mod executor;
 
 #[cfg(test)]
 mod tests {

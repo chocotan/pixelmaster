@@ -1,0 +1,87 @@
+use super::*;
+use super::stages::{Operation, TextureRef};
+use crate::texture_pool::TextureKey;
+use anyhow::{ensure,Result};
+#[derive(Clone,Debug)]
+pub struct ImageLifetime {
+    pub name: &'static str,
+    pub key: TextureKey,
+    pub first_dispatch: usize,
+    pub last_dispatch: usize,
+    pub physical_slot: usize,
+}
+#[derive(Clone,Debug)]
+pub struct InternalStage {
+    pub name: &'static str,
+    pub reads: Vec<usize>,
+    pub writes: Vec<usize>,
+}
+#[derive(Clone,Debug)]
+pub struct CompositionPlan {
+    pub size: [u32;2],
+    pub stages: Vec<InternalStage>,
+    pub images: Vec<ImageLifetime>,
+    pub allocation_keys: Vec<TextureKey>,
+    pub moisture: super::super::moisture::MoisturePlan,
+    pub(super) operations: Vec<Operation>,
+    pub(super) params: BeautyParams,
+    pub(super) refs: [usize;8],
+    pub(super) final_byte: usize,
+    pub(super) uniform_bytes: u64,
+    pub(super) high_lut: bool,
+}
+impl CompositionPlan {
+    pub fn new(width:u32,height:u32,p:&BeautyParams,coverage:super::super::resource_plan::MaskCoverage)->Result<Self> {
+        p.validate()?;
+        ensure!(p.face_hl[3]==0. && p.body_hl[3]==0. && p.unify[3]==0. && p.moisturize[2..]==[0.,0.],"S3 composition reserved control lanes must be zero");
+        ensure!(width>0 && height>0,"S3 composition empty canvas");
+        let amount=super::super::moisture::MoistureParams {face_amount:p.moisturize[0].max(0.),body_amount:p.moisturize[1].max(0.),reserved:[0.;2]};
+        let active=coverage!=super::super::resource_plan::MaskCoverage::Empty && native_enabled(p);
+        let moisture=super::super::moisture::MoisturePlan::new(width,height,&amount,if active {coverage} else {super::super::resource_plan::MaskCoverage::Empty})?;
+        let mut out=Self {size:[width,height],stages:vec![],images:vec![],allocation_keys:vec![],moisture,operations:vec![],params:*p,refs:[0;8],final_byte:0,uniform_bytes:0,high_lut:false};
+        if !active {return Ok(out);}
+        ensure!(width.max(height)<=16384 && u64::from(width)*u64::from(height)<=100_000_000,"S3 composition exceeds full-source envelope");
+        super::stages::build(&mut out)?;
+        out.alias();
+        Ok(out)
+    }
+    /// Immutable production DAG metadata; bounded executors must consume this topology.
+    pub fn operations(&self)->&[Operation] {&self.operations}
+    pub fn params(&self)->&BeautyParams {&self.params}
+    pub fn references(&self)->[usize;8] {self.refs}
+    pub fn is_identity(&self)->bool {self.stages.is_empty()}
+    pub fn requires_full_canvas(&self)->bool {!self.is_identity()}
+    pub fn requires_global_reduction(&self)->bool {self.operations.iter().any(|o|matches!(o,Operation::Compute(c) if c.entry=="dominant_rows"))}
+    pub fn temporary_bytes(&self)->u64 {
+        self.allocation_keys.iter().map(|k|u64::from(k.width)*u64::from(k.height)*if k.format==wgpu::TextureFormat::Rgba32Float {16} else {4}).sum::<u64>()+self.moisture.temporary_bytes()
+    }
+    pub fn uniform_bytes(&self)->u64 {self.uniform_bytes}
+    pub fn asset_bytes(&self)->u64 {(if self.high_lut {65536} else {0})+self.moisture.asset_bytes()}
+    pub fn reserved_bytes(&self)->u64 {self.temporary_bytes()+self.uniform_bytes()+self.asset_bytes()}
+    pub fn final_byte_image(&self)->Option<usize> {(!self.is_identity()).then_some(self.final_byte)}
+    pub fn dispatch_count(&self)->usize {self.stages.len()}
+    pub(super) fn image(&mut self,name:&'static str,format:wgpu::TextureFormat,size:[u32;2])->usize {
+        let id=self.images.len();self.images.push(ImageLifetime {name,key:TextureKey {width:size[0],height:size[1],format},first_dispatch:usize::MAX,last_dispatch:0,physical_slot:0});id
+    }
+    pub(super) fn byte(&mut self,name:&'static str)->usize {self.image(name,wgpu::TextureFormat::Rgba8Uint,self.size)}
+    pub(super) fn record(&mut self,name:&'static str,reads:&[usize],writes:&[usize]) {
+        let index=self.stages.len();
+        for &id in reads.iter().chain(writes) {let image=&mut self.images[id];image.first_dispatch=image.first_dispatch.min(index);image.last_dispatch=index;}
+        self.stages.push(InternalStage {name,reads:reads.to_vec(),writes:writes.to_vec()});
+    }
+    pub(super) fn compute(&mut self,module:&'static str,entry:&'static str,textures:Vec<(u32,TextureRef)>,uniform_binding:u32,uniform:Vec<u8>,table:bool,workgroups:[u32;2]) {
+        let reads:Vec<_>=textures.iter().filter_map(|(_,r)|if let TextureRef::Image(i)=r {Some(*i)} else {None}).collect();
+        let writes:Vec<_>=textures.iter().filter_map(|(_,r)|if let TextureRef::Write(i)=r {Some(*i)} else {None}).collect();
+        self.record(entry,&reads,&writes);self.uniform_bytes+=uniform.len() as u64;
+        self.operations.push(Operation::Compute(super::stages::Compute {module,entry,textures,uniform_binding,uniform,table,workgroups}));
+    }
+    fn alias(&mut self) {
+        let mut order:Vec<_>=(0..self.images.len()).filter(|i|self.images[*i].first_dispatch!=usize::MAX).collect();order.sort_by_key(|i|self.images[*i].first_dispatch);
+        let mut ends=Vec::new();
+        for id in order {
+            let i=&mut self.images[id];
+            let slot=self.allocation_keys.iter().enumerate().position(|(s,k)|*k==i.key && ends[s]<i.first_dispatch).unwrap_or_else(|| {self.allocation_keys.push(i.key);ends.push(0);self.allocation_keys.len()-1});
+            i.physical_slot=slot;ends[slot]=i.last_dispatch;
+        }
+    }
+}

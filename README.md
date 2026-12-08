@@ -2,14 +2,14 @@
 
 <p align="center">
   <b>开源本地 AI 人像精修与 RAW 调色工作台</b><br>
-  支持 Linux、macOS 与 Windows · 全本地离线运行 · 提供桌面端、CLI 与多语言 SDK
+  当前交付验证 Linux · 全本地离线运行 · 提供桌面端、CLI 与多语言 SDK
 </p>
 
 <p align="center">
   <a href="LICENSE"><img alt="License: GPL-3.0" src="https://img.shields.io/badge/License-GPL--3.0-blue?style=flat-square"></a>
   <a href="https://huggingface.co/chocotan2026/pixelmaster"><img alt="Models on Hugging Face" src="https://img.shields.io/badge/HuggingFace-47%20Models%20(~1.03%20GB)-ffd21e?style=flat-square&logo=huggingface&logoColor=black"></a>
-  <img alt="Platforms" src="https://img.shields.io/badge/Platform-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-2b2b34?style=flat-square">
-  <img alt="Tech Stack" src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20Halide%20%C2%B7%20ONNX%20Runtime%20%C2%B7%20Electron-ee2b5b?style=flat-square">
+  <img alt="Platforms" src="https://img.shields.io/badge/Platform-Linux%20verified-2b2b34?style=flat-square">
+  <img alt="Tech Stack" src="https://img.shields.io/badge/Stack-Rust%20%C2%B7%20wgpu%20%C2%B7%20ONNX%20Runtime%20%C2%B7%20Electron-ee2b5b?style=flat-square">
 </p>
 
 <p align="center">
@@ -27,7 +27,7 @@
 ## 效果演示
 
 <p align="center">
-  <img src="docs/assets/retouch-before-after.gif" width="460" alt="PixelMaster Studio AI 人像精修前后对比（磨皮 / 祛法令纹 / 去红血丝 / 祛痘 / 牙齿美白 / 头发柔顺 / 衣服去褶皱）">
+  <img src="docs/user/assets/retouch-before-after.gif" width="460" alt="PixelMaster Studio AI 人像精修前后对比（磨皮 / 祛法令纹 / 去红血丝 / 祛痘 / 牙齿美白 / 头发柔顺 / 衣服去褶皱）">
 </p>
 <p align="center">
   <sub>全本地离线 AI 精修实机输出（ComfyUI 原始待修人像 → PixelMaster Studio 实时渲染）：<b>祛斑祛痘 · 质感/中性灰磨皮 · 祛法令纹 · 眼部去红血丝 · 牙齿美白 · 头发柔顺 · 衣服去褶皱</b></sub>
@@ -38,11 +38,11 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/assets/screenshot-retouch.jpg" alt="PixelMaster Studio AI 人像美化工作台"><br>
+      <img src="docs/user/assets/screenshot-retouch.jpg" alt="PixelMaster Studio AI 人像美化工作台"><br>
       <sub><b>AI 人像美化工作台</b>（人脸/姿态自动分析 + 41 项局部精修）</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/assets/screenshot-mask.jpg" alt="PixelMaster Studio AI 人物语义蒙版与局部调色"><br>
+      <img src="docs/user/assets/screenshot-mask.jpg" alt="PixelMaster Studio AI 人物语义蒙版与局部调色"><br>
       <sub><b>AI 人物语义蒙版与局部调色</b>（自动识别皮肤/五官/牙齿/头发/服饰）</sub>
     </td>
   </tr>
@@ -110,30 +110,28 @@
 
 ## 下载安装
 
-前往 **[GitHub Releases](../../releases)** 下载安装包（已内置全部 47 个运行模型，开箱即用）：
+已有安装包见 **[GitHub Releases](../../releases)**。本轮新的渲染后端以 Linux 源码构建为准；源码提交不包含模型权重、训练材料或运行输出。
 
-| 平台 | 桌面安装包 | 命令行工具（CLI） |
-|---|---|---|
-| **Linux (x64)** | `.AppImage` / `.deb` | `PixelMaster-CLI-*-linux-x64.tar.gz` |
-| **macOS (Apple Silicon)** | `.dmg` / `.zip` | `PixelMaster-CLI-*-macos-arm64.tar.gz` |
-| **Windows (x64)** | `.exe` / `.zip` | `PixelMaster-CLI-*-windows-x64.zip` |
+| 平台 | 本轮状态 |
+|---|---|
+| **Linux (x64)** | Vulkan 渲染、桌面端及 SDK 已实际验证，按下文构建 |
+| **macOS / Windows** | 待验证，不作为本轮交付阻塞，不声称已通过 |
 
-> 支持纯 CPU 运行；Linux / Windows 配备 NVIDIA GPU 时自动启用 **CUDA** 加速，macOS 自动启用 **Apple Metal** 加速。
+> 默认使用 wgpu/Vulkan 渲染，模型推理默认 CPU。渲染需要可用的 Vulkan 设备；可显式选择推理 Auto，但仍受资源校准和预算限制。
 
 ---
 
 ## 开发者快速开始
 
-核心技术栈：**Rust** + **Halide**（图像处理）+ **ONNX Runtime**（本地 AI 推理）+ **LibRaw**（RAW 解码）+ **Electron / React / TypeScript**（桌面端）。
+核心技术栈：**Rust + wgpu/WGSL**（图像处理）+ **ONNX Runtime**（本地 AI 推理）+ **LibRaw**（RAW 解码）+ **Electron / React / TypeScript**（桌面端）。旧渲染进程与 AOT 构建链已退出生产路径。
 
 ### 1. 环境准备
 安装 **Rust**（stable）、**Node.js 22+**、**pnpm 10+** 及系统构建依赖：
-- **Ubuntu / Debian**：`sudo apt install libraw-dev libclang-dev libturbojpeg0-dev pkg-config cmake nasm`
-- **macOS**：`brew install libraw jpeg-turbo llvm cmake nasm`
-- **Windows**：`vcpkg install libraw:x64-windows libjpeg-turbo:x64-windows` + `choco install nasm`
+- **Ubuntu / Debian**：`sudo apt install libraw-dev libclang-dev libturbojpeg0-dev pkg-config`
+- 另需可用的 Vulkan 驱动；其他平台构建条件尚待验证。
 
 ### 2. 下载模型
-全部 47 个运行模型托管在 Hugging Face [**`chocotan2026/pixelmaster`**](https://huggingface.co/chocotan2026/pixelmaster)：
+运行模型可从 Hugging Face [**`chocotan2026/pixelmaster`**](https://huggingface.co/chocotan2026/pixelmaster) 单独获取；基础调色不要求先加载 AI 模型：
 
 ```bash
 hf download chocotan2026/pixelmaster --local-dir .
@@ -151,15 +149,15 @@ pnpm dev
 
 ## 模型训练与 SDK
 
-- **模型训练与导出**：全部 43 个模型的逐目录训练手册（`ml/models/<model_id>/README.md`）、公开数据集下载、预处理脚本、训练源码与可视化对比图评估工具见 [**`ml/README.md`**](ml/README.md)
-  - 支持**纯开源 ComfyUI 合成成对图训练方案**：先用 ComfyUI 生成带目标症状的人像原图，再在 ComfyUI 中保持人物身份与构图一致生成对应的“已精修干净”目标图，直接组成 `inputs/` + `targets/` 成对数据集喂入 `ml/train/train_retouch_v2.py` 训练
+- **模型训练与导出**：通用训练入口、43 个模型的方法/接口说明与公共数据获取指引见 [**`ml/README.md`**](ml/README.md)。目录结构、数据准备、训练和提交边界统一见 [**`AGENTS.md`**](AGENTS.md)；权重、标签、运行产物及专用数据生成工具不随源码发布。
+  - 成对精修数据需自行准备并核验对齐、掩码与授权，公开训练入口读取符合合同的输入和目标；方法说明不代表附带训练材料或全部模型训练链。
 - **CLI 与多语言 SDK**：命令行工具、Node.js（`@pixelmaster/sdk`）与 C ABI 接入文档见 [**`sdk/README.md`**](sdk/README.md)
 
 ---
 
 ## 开源协议
 
-本项目源代码与自研模型权重采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**。
+本项目源代码采用 **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**；本次源码不附模型权重，单独获取的模型按其发布条款使用。
 
 运行时包含的 **4 个第三方开源预训练模型**（共 51 MB）均保留各自原有上游协议与条款：
 

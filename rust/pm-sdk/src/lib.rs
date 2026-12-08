@@ -1,21 +1,31 @@
 //! Headless PixelMaster SDK. All frontends share this processing session.
-//! One Session owns one current photo and worker; use separate sessions for
+//! One Session owns one current photo and renderer; use separate sessions for
 //! independent photos. No GUI toolkit, Electron runtime, or project store needed.
 #![allow(clippy::too_many_arguments)]
 mod ai_remove;
+#[cfg(test)]
+mod backend_tests;
 mod config;
+mod export_file;
+mod export_hdr;
+#[cfg(feature = "wgpu-backend")]
+mod bounded_export;
 pub mod liquify;
 mod masks;
 pub mod overlays;
+mod operation;
+#[cfg(test)]
+mod operation_tests;
 mod pipeline;
 pub mod repair;
 mod retouch;
 pub mod runtime;
+mod snapshot;
 mod session_state;
 mod tools;
 mod types;
 use anyhow::{anyhow, bail, Context, Result};
-pub use config::{Backend, SdkConfig};
+pub use config::{Backend, RenderBackendKind, SdkConfig};
 use pipeline::*;
 use runtime::{
     CancelGuardInterceptor, DomainEvent, EventBus, InterceptorChain, RenderContext,
@@ -34,45 +44,31 @@ use pm_engine::{
     decode::decode_file_with_meta,
     encode_jpeg_turbo,
     point_color::PointColor,
-    ProductHalideEngine,
+    RenderBackend,
 };
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
 };
+pub use snapshot::RevisionWitness;
 pub use types::*;
 
-#[derive(Clone, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
-impl CancellationToken {
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
-    }
-    pub fn reset(&self) {
-        self.0.store(false, Ordering::Release);
-    }
-    pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
-    }
-    fn check(&self) -> Result<()> {
-        if self.is_cancelled() {
-            bail!("SDK operation cancelled")
-        }
-        Ok(())
-    }
-}
+pub use operation::{CancellationToken, OperationStamp, SdkCancellation};
+
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
     pub operation: String,
     pub stage: String,
     pub fraction: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancellation_generation: Option<u64>,
 }
 pub type ProgressHandler = Arc<dyn Fn(Progress) + Send + Sync>;
 
@@ -95,7 +91,7 @@ pub fn compute_warp_grid_for_analysis(
 
 pub struct Session {
     config: SdkConfig,
-    engine: Option<ProductHalideEngine>,
+    engine: Option<Box<dyn RenderBackend>>,
     worker_path: String,
     doc: LoadedDocument,
     decoded_cache: DecodedLruCache,
@@ -110,7 +106,7 @@ pub struct Session {
     events: EventBus,
 }
 impl Session {
-    /// Construction is lazy. Worker probing/decoding happens on the first use.
+    /// Construction is lazy. GPU creation/decoding happens on the first use.
     pub fn new(config: SdkConfig) -> Result<Self> {
         let cancel = CancellationToken::default();
         let metrics_interceptor = Arc::new(SlowFrameMetricsInterceptor::default());
@@ -152,6 +148,11 @@ impl Session {
     pub fn cancellation_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
+    /// Execute a queued request using the stamp captured before waiting for this Session.
+    pub fn with_operation<T>(&mut self, stamp: OperationStamp, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let _lease = self.cancel.enter(Some(stamp))?;
+        op(self)
+    }
     pub fn analysis_snapshot(&self) -> Option<PhotoAnalysisHandle> {
         self.doc.analysis.clone()
     }
@@ -164,6 +165,7 @@ impl Session {
                 operation: operation.into(),
                 stage: stage.into(),
                 fraction,
+                cancellation_generation: Some(self.cancel.operation_stamp().cancellation_generation()),
             })
         }
     }
@@ -173,13 +175,13 @@ impl Session {
         }
         Ok(())
     }
-    fn ensure_engine(&mut self) -> Result<&ProductHalideEngine> {
+    fn ensure_engine(&mut self) -> Result<&dyn RenderBackend> {
         if self.engine.is_none() {
             let (engine, path) = self.config.spawn()?;
             self.engine = Some(engine);
             self.worker_path = path;
         }
-        self.engine.as_ref().context("SDK renderer unavailable")
+        self.engine.as_deref().context("SDK renderer unavailable")
     }
     pub fn capabilities(&self) -> Capabilities {
         let names = [
@@ -198,6 +200,38 @@ impl Session {
             analysis_revision: pm_ai::analyzer::MODEL_REVISION.into(),
             pixel_format: "rgba8".into(),
             color_space: "srgb".into(),
+            export_formats: ["jpg", "png", "tiff", "exr"].map(String::from).into(),
+            hdr_export: HdrExportCapabilities {
+                pixel_format: "rgba-f32".into(),
+                color_space: "linear-rec709-d65".into(),
+                reference_white_nits: 100.0,
+                alpha_mode: "straight".into(),
+                source_decode_pixel_format: "rgba-f16".into(),
+                preview: false,
+                supported_scopes: vec!["hdr-exr-export".into()],
+                limitations: [
+                    "HDR must be enabled; HDR preview remains tone-mapped RGBA8 sRGB",
+                    "Active float overlays, AI retouch and manual tool composition are unsupported",
+                    "Bounded 100MP file export requires wgpu, Linux private spools and sufficient resource budgets",
+                ].map(String::from).into(),
+            },
+            renderer_identity: self.engine.as_ref().map(|engine| engine.backend_identity().clone()),
+            render_backends: [
+                ("halide", false, vec!["Retired; renderBackend=halide returns an error".into()]),
+                ("wgpu", cfg!(feature = "wgpu-backend"), vec![
+                    "Requires a compatible GPU at first use".into(),
+                    format!("Full-frame pixel-buffer APIs are limited to {}x{} and {} pixels; bounded 100MP file export requires Linux private spools and sufficient resource budgets",
+                        pm_render_contract::MAX_PREVIEW_WIDTH, pm_render_contract::MAX_PREVIEW_HEIGHT,
+                        pm_render_contract::MAX_PREVIEW_PIXELS),
+                ]),
+            ].into_iter().map(|(backend, compiled, limitations)| RenderBackendCapability {
+                backend: backend.into(),
+                compiled,
+                supported_scopes: if compiled {
+                    ["sdr-preview", "sdr-region", "sdr-export", "hdr-exr-export"].map(String::from).into()
+                } else { Vec::new() },
+                limitations,
+            }).collect(),
             models_configured: self.config.models_dir.is_some(),
             cache_enabled: self.config.cache_dir.is_some(),
             missing_models: names
@@ -214,7 +248,7 @@ impl Session {
         }
     }
     pub fn probe_backend(&mut self) -> Result<BackendInfo> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         let id = self.ensure_engine()?.backend_identity().clone();
         Ok(BackendInfo {
             backend: id.backend,
@@ -224,12 +258,15 @@ impl Session {
         })
     }
     pub fn open(&mut self, path: impl AsRef<Path>) -> Result<LoadedPhotoInfo> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         self.notify("open", "decode", 0.0);
+        self.cancel.check()?;
         let path = fs::canonicalize(path.as_ref())
             .with_context(|| format!("open {}", path.as_ref().display()))?;
         let before = source_stamp(&path)?;
-        let (decoded, raw_meta) = if let Some(cached) = self.decoded_cache.get(&path, before) {
+        let cached = self.decoded_cache.get(&path, before);
+        let from_decode_cache = cached.is_some();
+        let (decoded, raw_meta) = if let Some(cached) = cached {
             cached
         } else {
             let (fresh_decoded, fresh_meta) = decode_file_with_meta(&path)?;
@@ -237,8 +274,7 @@ impl Session {
                 bail!("source changed during decode; reopen the photo");
             }
             let arc = Arc::new(fresh_decoded);
-            self.decoded_cache
-                .insert(path.clone(), before, arc.clone(), fresh_meta.clone());
+            self.cancel.check()?;
             (arc, fresh_meta)
         };
         self.cancel.check()?;
@@ -272,11 +308,17 @@ impl Session {
             ai_analysis: None,
         };
         self.notify("open", "upload", 0.6);
+        self.cancel.check()?;
+        let cancel = self.cancel.clone();
         let engine = self.ensure_engine()?;
         if engine.renderer_state()? == pm_render_contract::RendererState::Unavailable {
             engine.explicit_retry_renderer()?;
         }
+        cancel.check()?;
         engine.load_source(&decoded)?;
+        if !from_decode_cache {
+            self.decoded_cache.insert(path.clone(), before, decoded.clone(), raw_meta.clone());
+        }
         let (src_w, src_h) = (decoded.width, decoded.height);
         let prev_doc = self
             .doc
@@ -285,12 +327,15 @@ impl Session {
             .zip(self.doc.source_stamp.take());
         self.retouch.switch_photo(prev_doc, &path, before);
         self.doc.path = Some(path);
-        self.doc.decoded = Some(decoded);
+        self.doc.decoded = Some(decoded.clone());
         self.doc.source_stamp = Some(before);
         self.doc.raw_color_meta = raw_meta;
         self.doc.analysis = None;
+        self.doc.analysis_payload_key = None;
         self.tools.reset_for_source(src_w, src_h);
         self.sync.reset_for_photo();
+        #[cfg(feature = "wgpu-backend")]
+        self.sync.raw_owned.source_loaded(decoded);
         if let (Some(cache), Some(models), Some(path)) = (
             &self.config.cache_dir,
             &self.config.models_dir,
@@ -303,6 +348,7 @@ impl Session {
                         Ok(()) => info.ai_analysis = Some(summary),
                         Err(error) => {
                             self.doc.analysis = None;
+                            self.doc.analysis_payload_key = None;
                             return Err(error.context("restore cached analysis sidecars"));
                         }
                     }
@@ -321,7 +367,7 @@ impl Session {
         Ok(info)
     }
     pub fn analyze(&mut self, force: bool) -> Result<AnalysisSummary> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         let path = self.doc.path.clone().context("no photo loaded")?;
         let stamp = source_stamp(&path)?;
         if Some(stamp) != self.doc.source_stamp {
@@ -346,29 +392,39 @@ impl Session {
         } else {
             self.configure_ai_runtime()?;
             self.notify("analyze", "inference", 0.15);
+            self.cancel.check()?;
             let decoded = self
                 .doc.decoded
                 .as_ref()
                 .context("no decoded photo loaded")?;
-            let fresh = NativePhotoAnalyzer::new(&models).analyze(decoded)?;
+            let fresh = (if self.config.backend == Backend::Cpu {
+                NativePhotoAnalyzer::new_cpu(&models)
+            } else {
+                NativePhotoAnalyzer::new(&models)
+            })
+            .analyze(decoded)?;
             self.cancel.check()?;
             if source_stamp(&path)? != stamp || key != AnalysisCacheKey::for_photo(&path, &models) {
                 bail!("source or models changed during analysis; reopen and retry");
-            }
-            if let (Some(key), Some(root)) = (&key, &self.config.cache_dir) {
-                analysis_cache::write_in(key, &fresh, root);
             }
             fresh
         };
         self.cancel.check()?;
         self.notify("analyze", "upload", 0.9);
+        self.cancel.check()?;
         let summary = analysis_summary(&analysis, from_cache);
-        install_analysis(self, Arc::new(analysis))?;
+        let analysis = Arc::new(analysis);
+        install_analysis(self, analysis.clone())?;
+        if !from_cache {
+            if let (Some(key), Some(root)) = (&key, &self.config.cache_dir) {
+                analysis_cache::write_in(key, &analysis, root);
+            }
+        }
         self.notify("analyze", "ready", 1.0);
         Ok(summary)
     }
     pub fn set_dcp_profile(&mut self, path: Option<&Path>, amount: f32) -> Result<bool> {
-        self.cancel.check()?;
+        let _lease = self.cancel.enter(None)?;
         apply_dcp_to_session(
             self,
             path.map(|p| p.to_str().context("DCP path must be UTF-8"))
@@ -423,15 +479,16 @@ impl Session {
         {
             let _ = self.analyze(false);
         }
+        self.cancel.check()?;
         if let Some(analysis) = self.doc.analysis.clone() {
             let face_changed = (params.active_face - self.sync.last_active_face).abs() > 0.1;
             let sig = geometry_sig(&params);
-            let engine = self.engine.as_ref().context("renderer unavailable")?;
+            let engine = self.engine.as_deref().context("renderer unavailable")?;
             if face_changed {
                 if let Some((w, h, mask)) =
                     masks::build_portrait_mask_rgba(&analysis, params.active_face)
                 {
-                    engine.set_face_mask_rgba(w, h, &mask)?;
+                    engine.set_selected_face_mask_rgba(w, h, &mask, params.active_face)?;
                 }
             }
             if sig != self.sync.last_geometry_sig {
@@ -440,6 +497,7 @@ impl Session {
             }
             self.sync.last_active_face = params.active_face;
         }
+        ensure_denoise_prepared(self, &params)?;
         Ok(params)
     }
     pub fn render_preview(
@@ -455,6 +513,7 @@ impl Session {
         options: PreviewOptions,
         interactive: bool,
     ) -> Result<RenderedFrame> {
+        let _lease = self.cancel.enter(None)?;
         let render_started = Instant::now();
         let retouch_active = !options.neutral_compare
             && retouch::enabled_with_dir(&recipe.params, self.config.retouch_models_dir.as_deref());
@@ -502,7 +561,9 @@ impl Session {
             .engine
             .as_ref()
             .context("renderer unavailable")?
-            .output_size(&params)?;
+            .output_size(&backend_params(self, &retouch::native_params(
+                &params, self.config.retouch_models_dir.as_deref(),
+            )))?;
         let (max_width, max_height) = (options.max_width, options.max_height);
         let full = retouch::full_preview(out_w, out_h, options);
         let cache_key = if !options.neutral_compare && !interactive {
@@ -524,6 +585,7 @@ impl Session {
         } else {
             None
         };
+        let mut pending_cache = None;
         let mut frame = if let (Some(key), Some((ck, cw, ch, cbuf))) =
             (cache_key.as_deref(), self.sync.base_preview_cache.as_ref())
         {
@@ -539,7 +601,7 @@ impl Session {
                 let rendered = self.render_base_preview_frame(
                     recipe, &params, options, out_w, out_h, full, interactive,
                 )?;
-                self.sync.base_preview_cache = Some((
+                pending_cache = Some((
                     key.to_string(),
                     rendered.width,
                     rendered.height,
@@ -552,7 +614,7 @@ impl Session {
                 recipe, &params, options, out_w, out_h, full, interactive,
             )?;
             if let Some(key) = cache_key {
-                self.sync.base_preview_cache = Some((
+                pending_cache = Some((
                     key,
                     rendered.width,
                     rendered.height,
@@ -585,6 +647,8 @@ impl Session {
         self.cancel.check()?;
         let (histogram_r, histogram_g, histogram_b, histogram_luma) =
             masks::histogram_rgba_bins(&frame.rgba, frame.width, frame.height);
+        self.cancel.check()?;
+        if let Some(cache) = pending_cache { self.sync.base_preview_cache = Some(cache); }
         self.notify("render", "ready", 1.0);
         Ok(RenderedFrame {
             width: frame.width,
@@ -618,6 +682,7 @@ impl Session {
         neutral: bool,
         interactive: bool,
     ) -> Result<RegionFrame> {
+        let _lease = self.cancel.enter(None)?;
         let render_started = Instant::now();
         let retouch_active = !neutral
             && retouch::enabled_with_dir(&recipe.params, self.config.retouch_models_dir.as_deref());
@@ -631,7 +696,7 @@ impl Session {
         };
         self.interceptors.run_before(&ctx)?;
         let res = self.render_region_with_mode_inner(
-            recipe, origin_x, origin_y, width, height, neutral, interactive,
+            recipe, origin_x, origin_y, width, height, neutral, interactive, true,
         );
         match &res {
             Ok(frame) => {
@@ -664,13 +729,16 @@ impl Session {
         height: u32,
         neutral: bool,
         interactive: bool,
+        manual: bool,
     ) -> Result<RegionFrame> {
         let params = self.prepare_recipe(recipe, neutral)?;
         let (full_width, full_height) = self
             .engine
             .as_ref()
             .context("renderer unavailable")?
-            .output_size(&params)?;
+            .output_size(&backend_params(self, &retouch::native_params(
+                &params, self.config.retouch_models_dir.as_deref(),
+            )))?;
         let ox = origin_x.min(full_width.saturating_sub(1));
         let oy = origin_y.min(full_height.saturating_sub(1));
         let retouch_mode = !neutral
@@ -687,7 +755,7 @@ impl Session {
             w = ((w as f64 * scale).floor() as u32).clamp(1, max_w);
             h = ((h as f64 * scale).floor() as u32).clamp(1, max_h);
         }
-        let (pad_l, pad_t, pad_r, pad_b) = if !neutral {
+        let (pad_l, pad_t, pad_r, pad_b) = if !neutral && manual {
             self.tools
                 .padding_for_region(ox, oy, w, h, full_width, full_height, cap_w, cap_h)
         } else {
@@ -714,10 +782,11 @@ impl Session {
                 interactive,
             )?
         } else {
-            let hp = masks::strip_halide_vertical_stretch_if_pose(
+            let native_p = retouch::native_params(&params, self.config.retouch_models_dir.as_deref());
+            let hp = backend_params(self, &masks::strip_halide_vertical_stretch_if_pose(
                 self.doc.analysis.as_deref(),
-                &params,
-            );
+                &native_p,
+            ));
             run_with_renderer_retry(self, &hp, |engine| {
                 engine.render_region_rgba(fetch_ox, fetch_oy, fetch_w, fetch_h, &hp)
             })?
@@ -736,16 +805,18 @@ impl Session {
                 self.doc.analysis.as_deref(),
                 &params,
             );
-            self.tools.apply_region(
-                &mut frame.rgba,
-                frame.width,
-                frame.height,
-                fetch_ox,
-                fetch_oy,
-                full_width,
-                full_height,
-                !interactive,
-            );
+            if manual {
+                self.tools.apply_region(
+                    &mut frame.rgba,
+                    frame.width,
+                    frame.height,
+                    fetch_ox,
+                    fetch_oy,
+                    full_width,
+                    full_height,
+                    !interactive,
+                );
+            }
         }
         if padded && frame.width >= w && frame.height >= h {
             let rel_x = (ox - fetch_ox).min(frame.width - w) as usize;
@@ -794,10 +865,11 @@ impl Session {
         Ok(Some((gw, gh, data)))
     }
     pub fn export(&mut self, recipe: &Recipe, options: ExportOptions) -> Result<ExportResult> {
+        let _lease = self.cancel.enter(None)?;
         recipe.validate()?;
         self.cancel.check()?;
         let format = options.format.to_ascii_lowercase();
-        if !["jpg", "jpeg", "png", "tiff", "tif"].contains(&format.as_str()) {
+        if !["jpg", "jpeg", "png", "tiff", "tif", "exr"].contains(&format.as_str()) {
             bail!("unsupported export format: {format}");
         }
         if options.path.as_os_str().is_empty() {
@@ -810,6 +882,9 @@ impl Session {
                 bail!("export cannot overwrite the source photograph");
             }
         }
+        if format == "exr" {
+            return self.export_hdr(recipe, options);
+        }
         let started = Instant::now();
         self.notify("export", "prepare", 0.05);
         self.set_dcp_profile(
@@ -818,18 +893,25 @@ impl Session {
         )?;
         let params = self.prepare_recipe(recipe, false)?;
         self.cancel.check()?;
+        #[cfg(feature = "wgpu-backend")]
+        if self.uses_bounded_export() {
+            let hp = masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &params);
+            return self.export_bounded(recipe, &hp, options, started);
+        }
         self.notify("export", "render", 0.3);
         let mut frame = if retouch::enabled_with_dir(&params, self.config.retouch_models_dir.as_deref()) {
             self.render_retouch_models(recipe, &params, retouch::View::Full)?
         } else {
-            let hp = masks::strip_halide_vertical_stretch_if_pose(
+            let native_p = retouch::native_params(&params, self.config.retouch_models_dir.as_deref());
+            let hp = backend_params(self, &masks::strip_halide_vertical_stretch_if_pose(
                 self.doc.analysis.as_deref(),
-                &params,
-            );
+                &native_p,
+            ));
             run_with_renderer_retry(self, &hp, |engine| engine.export_rgba(&hp))?
         };
         self.cancel.check()?;
         self.notify("export", "finish", 0.8);
+        self.cancel.check()?;
         overlays::apply_frame_overlays(
             &mut frame.rgba,
             frame.width,
@@ -847,6 +929,7 @@ impl Session {
             .apply_full(&mut frame.rgba, frame.width, frame.height, true);
         self.cancel.check()?;
         self.notify("export", "encode", 0.9);
+        self.cancel.check()?;
         let bytes = if format == "jpg" || format == "jpeg" {
             encode_jpeg_turbo(&frame, options.quality.clamp(1, 100) as i32)?.0
         } else {
@@ -864,11 +947,10 @@ impl Session {
             cursor.into_inner()
         };
         self.cancel.check()?;
-        if let Some(parent) = options.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&options.path, &bytes)
-            .with_context(|| format!("write export {}", options.path.display()))?;
+        let operation = self.cancel.operation_stamp();
+        export_file::write(&options.path, &bytes, |temporary| {
+            self.cancel.with_current_operation_commit(&operation, || export_file::persist(&options.path, temporary))
+        })?;
         self.notify("export", "ready", 1.0);
         Ok(ExportResult {
             out_path: options.path.display().to_string(),
@@ -876,6 +958,7 @@ impl Session {
             height: frame.height,
             ms: started.elapsed().as_secs_f64() * 1000.0,
             bytes_written: bytes.len() as u64,
+            hdr_color_metadata: None,
         })
     }
     /// Release native resources promptly; the session can subsequently open a photo again.

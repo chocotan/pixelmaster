@@ -162,7 +162,7 @@ function hermite01(t: number, m0: number, m1: number): number {
   return t * (t * t + (1 - t) * (m0 + (3 - m0 - m1) * t));
 }
 
-/** PixCake linear-light Schlick-biased dual-Hermite parametric curve, matching composition::parametric_curve. */
+/** Native linear-light Schlick-biased dual-Hermite parametric curve, matching composition::parametric_curve. */
 export function evalParametricCurve(
   regions: readonly [number, number, number, number],
   splits: readonly [number, number, number],

@@ -249,13 +249,13 @@ pub(super) fn hsv_to_rgb(hue_deg: f32, s: f32, v: f32) -> [f32; 3] {
 
 /// Pre-baked 4096-entry monotone cubic spline LUT for DNG `ProfileToneCurve`.
 pub(super) struct ToneCurveLut {
-    lut: Vec<f32>,
+    pub(super) lut: Vec<f32>,
 }
 
 impl ToneCurveLut {
     const N: usize = 4096;
 
-    fn from_points(pts: &[[f32; 2]]) -> Self {
+    pub(super) fn from_points(pts: &[[f32; 2]]) -> Self {
         let n = pts.len();
         if n < 2 {
             return Self {
@@ -361,7 +361,7 @@ impl ToneCurveLut {
     /// Adobe/DNG hue-preserving RGB tone curve (maps min & max through curve,
     /// interpolates middle channel linearly to avoid hue shift).
     #[inline]
-    fn apply_hue_preserving(&self, rgb: [f32; 3]) -> [f32; 3] {
+    pub(super) fn apply_hue_preserving(&self, rgb: [f32; 3]) -> [f32; 3] {
         let mut idx = [0usize, 1, 2];
         if rgb[idx[0]] > rgb[idx[1]] {
             idx.swap(0, 1);
@@ -409,7 +409,7 @@ impl DcpProfile {
     }
 
     /// Build the 3×3 matrix from LibRaw's linear sRGB (D65) to DNG Linear ProPhoto RGB (D50).
-    fn srgb_to_prophoto_matrix(&self, raw_meta: Option<&RawColorMeta>, g: f64) -> [[f32; 3]; 3] {
+    pub(super) fn srgb_to_prophoto_matrix(&self, raw_meta: Option<&RawColorMeta>, g: f64) -> [[f32; 3]; 3] {
         let fallback_in = mat3_mul(
             XYZ_D50_TO_PROPHOTO,
             mat3_mul(BRADFORD_D65_TO_D50, SRGB_TO_XYZ_D65),
@@ -482,7 +482,7 @@ impl DcpProfile {
     }
 
     /// Apply this `.dcp` profile to `base` in parallel across CPU threads, returning a new
-    /// `DecodedImage` ready for `ProductHalideEngine::load_source`.
+    /// `DecodedImage` ready for `RenderBackend::load_source`.
     /// `amount` is `0..200` (`100` = 100% profile strength).
     pub fn apply_to_decoded(
         &self,

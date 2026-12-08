@@ -1,5 +1,19 @@
 use super::*;
 
+/// # Safety
+/// `frame` must originate from `pm_engine_render` and not be freed twice.
+#[no_mangle]
+pub unsafe extern "C" fn pm_frame_free(frame: *mut PmFrame) {
+    if frame.is_null() {
+        return;
+    }
+    let boxed = Box::from_raw(frame);
+    drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+        boxed.rgba,
+        (boxed.width as usize) * (boxed.height as usize) * 4,
+    )));
+}
+
 /// Upload tone-curve control points for one channel (0=master, 1=R, 2=G,
 /// 3=B). `xy` holds `pairs` interleaved (x, y) floats in 0..1. Fewer than 2
 /// points resets the channel to linear. Returns 0 on success.
@@ -36,7 +50,7 @@ pub unsafe extern "C" fn pm_engine_set_curve_points(
 }
 
 /// Upload one local canonical record's curve (record 0..109, channel 0=master,
-/// 1..3=RGB). The LUT remains fixed-size in the worker sidecar.
+/// 1..3=RGB). The LUT remains fixed-size in the renderer sidecar.
 #[no_mangle]
 pub unsafe extern "C" fn pm_engine_set_local_curve_points(
     handle: *mut PmEngine,
@@ -159,7 +173,7 @@ pub unsafe extern "C" fn pm_engine_render(
             return std::ptr::null_mut();
         }
     };
-    match boxed.engine.render_rgba(width, height, &params) {
+    match boxed.engine.render_preview_rgba(width, height, &params) {
         Ok(frame) => {
             let mut rgba = frame.rgba.into_boxed_slice();
             let ptr = rgba.as_mut_ptr();
@@ -316,7 +330,7 @@ pub unsafe extern "C" fn pm_engine_set_retouch_patches(
     }
     let boxed = engine_mut!(handle);
     if count == 0 {
-        return match boxed.engine.set_inpaint_patches(&[]) {
+        return match boxed.engine.clear_inpaint_patches() {
             Ok(()) => 0,
             Err(error) => {
                 store_error(boxed, error);
@@ -349,8 +363,9 @@ pub unsafe extern "C" fn pm_engine_set_retouch_patches(
     if offset != rgba_len {
         return -1;
     }
-    // ProductHalideEngine checks source bounds and performs bounded atlas tiling.
-    match boxed.engine.set_inpaint_patches(&patches) {
+    let patches = patches.into_iter().map(|(rect, rgba)| (rect, rgba.to_vec(), false)).collect::<Vec<_>>();
+    // Replace the complete automatic patch bank, preserving the C ABI's non-manual flags.
+    match boxed.engine.replace_inpaint_patches(&patches) {
         Ok(()) => 0,
         Err(error) => {
             store_error(boxed, error);
@@ -406,8 +421,8 @@ pub unsafe extern "C" fn pm_engine_clear_analysis_masks(handle: *mut PmEngine) -
     let boxed = engine_mut!(handle);
     let result = boxed
         .engine
-        .clear_face_mask()
-        .and_then(|_| boxed.engine.set_local_mask(1, 1, &[0]))
+        .set_face_mask_rgba(1, 1, &[0, 0, 0, 0])
+        .and_then(|_| boxed.engine.set_local_mask_bank(1, 1, 1, &[0]))
         .and_then(|_| boxed.engine.set_geometry_anchors(&[]));
     match result {
         Ok(()) => 0,
@@ -418,7 +433,7 @@ pub unsafe extern "C" fn pm_engine_clear_analysis_masks(handle: *mut PmEngine) -
     }
 }
 
-/// Extract a bounded JPEG thumbnail without loading a render worker.
+/// Extract a bounded JPEG thumbnail without creating a renderer.
 ///
 /// # Safety
 /// `path` must be valid UTF-8. Caller frees the result with `pm_bytes_free`.

@@ -1,0 +1,263 @@
+//! One source-owned portrait producer shared by S3/S4/S6.
+use super::{
+    masks::{reclaim_committed, reclaim_plan, upload_candidates, MaskSlot},
+    portrait_pose, SidecarStore,
+};
+use crate::{
+    aux::local_controls::{MaskMetadata, PackedMask},
+    graph::node::fingerprint,
+    passes::{beauty_makeup::FacePose, s0_source_pyramid::SourcePyramid},
+    texture_pool::TexturePool,
+    uniforms::skin::{ActiveFace, SkinToneStats},
+    GpuContext, Inner, WgpuRenderEngine,
+};
+use anyhow::{anyhow, ensure, Result};
+mod analysis;
+mod beauty;
+pub(crate) use beauty::BeautyFrame;
+use analysis::{Analysis, SourceMip};
+#[cfg(test)]
+mod tests;
+#[derive(Default)]
+pub(super) struct PortraitStore {
+    face: Option<MaskSlot>,
+    pub(super) active_face: ActiveFace,
+    pub(super) revision: u64,
+    pub(super) analysis: Option<Analysis>,
+    source_mip: Option<SourceMip>,
+    beauty: beauty::BeautyStore,
+}
+/// Owns cloned handles, never regenerated mask bytes. Source/selection/statistics share a key.
+pub(crate) struct PortraitFrame {
+    face: wgpu::Buffer,
+    face_metadata: MaskMetadata,
+    semantics: Option<(wgpu::Buffer, MaskMetadata)>,
+    pub active_face: ActiveFace,
+    pub statistics: Option<SkinToneStats>,
+    pub statistics_key: crate::passes::portrait_beauty::statistics::StatisticsKey,
+    pub beauty_statistics: Option<std::sync::Arc<crate::passes::portrait_beauty::statistics::PortraitStatistics>>,
+    pub mask_revision: u64,
+    pub poses: Option<[FacePose; 4]>,
+    pub version: u64,
+    pub has_skin: bool,
+    pub has_coverage: bool,
+}
+impl PortraitFrame {
+    pub fn masks(&self) -> (PackedMask<'_>, Option<PackedMask<'_>>) {
+        let packed = |buffer, metadata: MaskMetadata| PackedMask {
+            buffer,
+            metadata,
+            byte_len: metadata.byte_len().expect("validated portrait mask"),
+        };
+        (
+            packed(&self.face, self.face_metadata),
+            self.semantics.as_ref().map(|(b, m)| packed(b, *m)),
+        )
+    }
+}
+pub(super) struct PortraitCache {
+    analysis: Option<Analysis>,
+    source_mip: Option<SourceMip>,
+    beauty: beauty::BeautyStore,
+}
+impl PortraitCache {
+    pub(super) fn bytes(&self) -> u64 { self.beauty.bytes() }
+    pub(super) fn analysis_keys(&self) -> (Option<u64>, Option<crate::passes::portrait_beauty::statistics::StatisticsKey>) {
+        (self.analysis.as_ref().map(|a| a.key), self.analysis.as_ref().map(|a| a.statistics_key))
+    }
+}
+impl PortraitStore {
+    pub(super) fn take_cache(&mut self) -> PortraitCache {
+        PortraitCache { analysis: self.analysis.take(), source_mip: self.source_mip.take(), beauty: self.beauty.take_cache() }
+    }
+    pub(super) fn restore_cache(&mut self, saved: PortraitCache) {
+        self.analysis = saved.analysis;
+        self.source_mip = saved.source_mip;
+        self.beauty.restore_cache(saved.beauty);
+    }
+    pub(super) fn pending_mask_bytes(&self) -> u64 {
+        self.face.as_ref().map_or(0, MaskSlot::pending_bytes)
+    }
+    pub(super) fn bytes(&self) -> u64 {
+        self.face.as_ref().map_or(0, MaskSlot::bytes) + self.beauty.bytes()
+    }
+    pub(super) fn trim(&mut self) {
+        self.beauty.trim();
+        if let Some(face) = &mut self.face {
+            face.gpu = None;
+        }
+    }
+}
+pub(crate) struct PreparedRawAnalysis {
+    analysis: Option<Analysis>,
+    source_mip: Option<SourceMip>,
+}
+impl SidecarStore {
+    pub(crate) fn export_mask_banks(&self) -> (Option<(MaskMetadata, std::sync::Arc<[u8]>)>, (MaskMetadata, std::sync::Arc<[u8]>)) {
+        (self.portrait.face.as_ref().map(|m| (m.metadata, m.host.clone())),
+            (self.ai.metadata, self.ai.host.clone()))
+    }
+    pub(crate) fn export_extra_host_bytes(&self,source:&SourcePyramid)->u64 {
+        let analysis=if source.is_f32()&&source.retained_host_bytes()>0 {0}else{
+            self.portrait.source_mip.as_ref().map_or(0,|m|m.retained_host_bytes())};
+        let warp=self.warp.slot.content().map_or(0,|w|match w {
+            crate::passes::warp_build::WarpContent::Dense(w)=>w.required_bytes(),
+            crate::passes::warp_build::WarpContent::Anchors(a)=>a.rows().len()as u64*16});
+        analysis+warp+self.person.retained_host_bytes()+self.color.retained_host_bytes()
+            +self.custom.as_ref().map_or(0,|c|c.retained_host_bytes(&source.host))
+            +self.repair.automatic.iter().map(|(_,p,_)|p.len()as u64).sum::<u64>()
+    }
+    pub(crate) fn export_person_host_bytes(&self)->u64 {self.person.retained_host_bytes()}
+    pub(crate) fn raw_publication_revision(&self)->u64 {
+        fingerprint(&(self.revision(),self.portrait.revision,self.warp.slot.revision(),
+            self.repair.revision,self.repair.strength.to_bits()))
+    }
+    pub(crate) fn prepare_raw_analysis(&mut self, source:&SourcePyramid)->Result<PreparedRawAnalysis> {
+        let old_analysis=self.portrait.analysis.take();
+        let old_mip=self.portrait.source_mip.take();
+        let result=if self.portrait.face.is_some() {
+            self.portrait.analyze(source,&self.ai,self.ai_revision,self.portrait.active_face).map(|_|())
+        } else { Ok(()) };
+        let candidate=PreparedRawAnalysis { analysis:self.portrait.analysis.take(),source_mip:self.portrait.source_mip.take() };
+        self.portrait.analysis=old_analysis; self.portrait.source_mip=old_mip;
+        result?; Ok(candidate)
+    }
+    pub(crate) fn accept_raw_analysis(&mut self, candidate:PreparedRawAnalysis) {
+        self.portrait.analysis=candidate.analysis;
+        self.portrait.source_mip=candidate.source_mip;
+    }
+    pub fn replace_face(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        cache: &mut crate::graph::cache::NodeHashCache,
+        metadata: MaskMetadata,
+        rgba: &[u8],
+        active_face: ActiveFace,
+    ) -> Result<()> {
+        ensure!(
+            self.source.is_some(),
+            "portrait masks require a loaded source"
+        );
+        ensure!(
+            metadata.channels == 4,
+            "portrait mask requires RGBA skin/protection/body/underEye"
+        );
+        ensure!(
+            !matches!(active_face, ActiveFace::Index(i) if i >= 4),
+            "activeFace index must be below four"
+        );
+        let revision = self
+            .portrait
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("portrait revision exhausted"))?;
+        let mut face = MaskSlot::candidate(metadata, rgba, false)?;
+        let old = self.gpu_bytes();
+        let required = face.upload_bytes(ctx)?;
+        let reclaim = reclaim_plan(pool, Some(cache), old,
+            required + self.pending_mask_bytes() - self.portrait.pending_mask_bytes())?;
+        if reclaim == 0 {
+            face.gpu = Some(upload_candidates(ctx, pool, old, &[&face])?.remove(0));
+        } else {
+            ctx.check()?;
+        }
+        self.portrait = PortraitStore {
+            face: Some(face),
+            active_face,
+            revision,
+            analysis: None,
+            source_mip: self.portrait.source_mip.take(),
+            beauty: Default::default(),
+        };
+        pool.reserve_sidecars(self.gpu_bytes())?;
+        reclaim_committed(Some(cache), pool, reclaim);
+        Ok(())
+    }
+    pub fn portrait(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        source: &SourcePyramid,
+        active_face: ActiveFace,
+    ) -> Result<Option<PortraitFrame>> {
+        ensure!(
+            self.source == Some(source.identity),
+            "portrait inputs belong to another source revision"
+        );
+        if self.portrait.face.is_none() {
+            return Ok(None);
+        }
+        ensure!(self.portrait.active_face == active_face, "portrait face mask activeFace differs from requested selection; republish selected mask");
+        let analysis = self
+            .portrait
+            .analyze(source, &self.ai, self.ai_revision, active_face)?;
+        let need_face = self.portrait.face.as_ref().unwrap().gpu.is_none();
+        let need_ai = self.ai.metadata.channels == 68 && self.ai.gpu.is_none();
+        let slots: Vec<_> = need_face
+            .then(|| self.portrait.face.as_ref().unwrap())
+            .into_iter()
+            .chain(need_ai.then_some(&self.ai))
+            .collect();
+        if !slots.is_empty() {
+            let mut uploaded = upload_candidates(ctx, pool, self.gpu_bytes(), &slots)?.into_iter();
+            if need_face {
+                self.portrait.face.as_mut().unwrap().gpu = uploaded.next();
+            }
+            if need_ai {
+                self.ai.gpu = uploaded.next();
+            }
+            pool.reserve_sidecars(self.gpu_bytes())?;
+        }
+        let face = self.portrait.face.as_ref().unwrap();
+        let has_skin = face.host.chunks_exact(4).any(|p| p[0].max(p[2]) > 0 && p[1] < 255);
+        let has_coverage = face.host.iter().any(|v| *v > 0);
+        Ok(Some(PortraitFrame {
+            face: face.packed().buffer.clone(),
+            face_metadata: face.metadata,
+            semantics: (self.ai.metadata.channels == 68)
+                .then(|| (self.ai.packed().buffer.clone(), self.ai.metadata)),
+            active_face,
+            statistics: analysis.statistics,
+            statistics_key: analysis.statistics_key,
+            beauty_statistics: analysis.beauty_statistics,
+            mask_revision: self.portrait.revision,
+            poses: analysis.poses,
+            version: analysis.key,
+            has_skin,
+            has_coverage,
+        }))
+    }
+}
+impl WgpuRenderEngine {
+    /// The legacy RGBA setter publishes all-face coverage. Selected-face callers must attach its provenance explicitly.
+    pub fn set_face_mask_rgba(&self, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
+        self.set_selected_face_mask_rgba(width, height, rgba, ActiveFace::All)
+    }
+    pub fn set_selected_face_mask_rgba(
+        &self,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        active_face: ActiveFace,
+    ) -> Result<()> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let Inner { sidecars, pool, graph, .. } = &mut *inner;
+        sidecars.replace_face(
+            &self.context,
+            pool,
+            &mut graph.cache,
+            MaskMetadata {
+                width,
+                height,
+                channels: 4,
+            },
+            rgba,
+            active_face,
+        )
+    }
+}

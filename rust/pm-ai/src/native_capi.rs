@@ -572,7 +572,7 @@ mod tests {
         let anchors = warp::build_anchors(&face, &params);
         assert!(anchors.iter().any(|(origin, target)| origin != target));
         let expected_table = warp::build_geometry_table(&face, &params, 100, 200);
-        assert_eq!(expected_table[0][0], warp::PIXCAKE_MODE_SENTINEL);
+        assert_eq!(expected_table[0][0], warp::NATIVE_MODE_SENTINEL);
         let handle = Box::into_raw(Box::new(AnalyzerBox {
             analyzer: NativePhotoAnalyzer::new("/no-models-needed"),
             last_context: Some((AIContext { faces: vec![face], ..Default::default() }, 100, 200)),

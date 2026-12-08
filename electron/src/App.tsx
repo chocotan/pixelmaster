@@ -1,3 +1,4 @@
+import { hasActiveHdr } from '../electron-src/exportTypes';
 import React, { Suspense, useCallback, useRef, useState } from 'react';
 import type {
   AdjustParams,
@@ -29,7 +30,7 @@ import {
   pushHistoryStep,
   type EditorHistoryState,
 } from './state/history';
-import { createDefaultTuringUiState, type TuringUiState } from './state/turingUiState';
+import { createDefaultEditorUiState, type EditorUiState } from './state/editorUiState';
 import { useTheme } from './state/theme';
 import { useRenderPipeline } from './hooks/useRenderPipeline';
 import { useManualTools } from './hooks/useManualTools';
@@ -75,7 +76,7 @@ export const App: React.FC = () => {
   const workspaceMode = useEditorStore((s) => s.workspaceMode);
   const canvasTool = useEditorStore((s) => s.canvasTool);
   const pointPicking = useEditorStore((s) => s.pointPicking);
-  const turingUi = useEditorStore((s) => s.turingUi);
+  const editorUi = useEditorStore((s) => s.editorUi);
   const photoMetaMap = useEditorStore((s) => s.photoMetaMap);
   const tasks = useEditorStore((s) => s.tasks);
   const backend = useEditorStore((s) => s.backend);
@@ -165,7 +166,7 @@ export const App: React.FC = () => {
     setSyncGroups,
     setAutoSync,
     setToastMsg,
-    updateTuringUi,
+    updateEditorUi,
   } = editorActions;
 
   const activePhoto = photos[activeIndex] ?? null;
@@ -300,8 +301,8 @@ export const App: React.FC = () => {
     commitSession: handleAiCommitSession,
   } = useAiCreative({
     activePhotoPath: activePhoto?.path ?? null,
-    turingUi,
-    updateTuringUi,
+    editorUi,
+    updateEditorUi,
     runAiRemoveCmd,
   });
 
@@ -813,6 +814,15 @@ export const App: React.FC = () => {
             activePhotoPath={activePhoto?.path ?? null}
             photoCount={photos.length}
             selectedCount={selectedPhotoIndices.size}
+            hdrReady={{
+              current: Boolean(params && hasActiveHdr(params)),
+              selected: selectedPhotoIndices.size > 0 && [...selectedPhotoIndices].every((index) => {
+                const photo = photos[index];
+                return Boolean(photo && hasActiveHdr(photo.path === activePhoto?.path && params ? params : photo.params));
+              }),
+              all: photos.length > 0 && photos.every((photo) =>
+                hasActiveHdr(photo.path === activePhoto?.path && params ? params : photo.params)),
+            }}
             exporting={exporting}
             progressText={exportProgress}
             tasks={tasks}

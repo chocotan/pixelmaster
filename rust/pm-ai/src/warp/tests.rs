@@ -118,7 +118,7 @@ use super::face::*;
     }
 
     #[test]
-    fn geometry_table_encodes_mls_and_pixcake_ops_and_rotates_with_face() {
+    fn geometry_table_encodes_mls_and_native_ops_and_rotates_with_face() {
         let face = synthetic_face(106);
         let all_active = LiquifyParams {
             face_slim: 60.0,
@@ -136,8 +136,8 @@ use super::face::*;
         };
         let tables = build_geometry_tables(&face, &all_active, 1000, 1200);
         assert!(!tables.is_empty());
-        // Mode B PixCake EyeRefine/Local_Warp ops (contour + inner organs).
-        assert_eq!(tables[0][0][0], PIXCAKE_MODE_SENTINEL);
+        // Mode B Native EyeRefine/Local_Warp ops (contour + inner organs).
+        assert_eq!(tables[0][0][0], NATIVE_MODE_SENTINEL);
         let op_count: usize = tables.iter().map(|t| t[0][1] as usize).sum();
         assert!(op_count >= 16);
         assert!((tables[0][0][2] - 1.0).abs() < 1e-4 && tables[0][0][3].abs() < 1e-4);
@@ -270,7 +270,7 @@ use super::face::*;
         };
         assert_eq!(build_body_geometry_table(&pose, 0.0, 1000, 1000)[0][0], 0.0);
         let active = build_body_geometry_table(&pose, 75.0, 1000, 1000);
-        assert_eq!(active[0][0], PIXCAKE_MODE_SENTINEL);
+        assert_eq!(active[0][0], NATIVE_MODE_SENTINEL);
         // Full-body slimming without elbows/ankles covers upper torso (2), waist (2), hips (2), thighs (2) = 8 ops.
         assert_eq!(active[0][1] as usize, 8);
         assert!(active.iter().flatten().all(|v| v.is_finite()));
@@ -346,8 +346,8 @@ use super::face::*;
         assert_eq!(tables[0][0][1] as usize, 2);
         let min_ext = 1000.0f32;
         for op_idx in 0..2 {
-            let row_a = tables[0][PIXCAKE_HEADER_ROWS + op_idx * 2];
-            let row_b = tables[0][PIXCAKE_HEADER_ROWS + op_idx * 2 + 1];
+            let row_a = tables[0][NATIVE_HEADER_ROWS + op_idx * 2];
+            let row_b = tables[0][NATIVE_HEADER_ROWS + op_idx * 2 + 1];
             let protect_bits = row_a[3].round() as u32;
             assert_eq!(
                 protect_bits & PROTECT_EYES,
@@ -432,7 +432,7 @@ use super::face::*;
         };
         let tables = build_geometry_tables(&face, &full_organs, 1000, 1200);
         assert!(tables.len() >= 2, "many simultaneous organ ops split cleanly into multiple 28-op blocks");
-        assert!(tables.iter().all(|t| t[0][0] == PIXCAKE_MODE_SENTINEL));
+        assert!(tables.iter().all(|t| t[0][0] == NATIVE_MODE_SENTINEL));
         assert!(tables.iter().flatten().flatten().all(|v| v.is_finite()));
 
         // Smile lifts mouth corners upward (-y)

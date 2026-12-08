@@ -24,15 +24,15 @@ import {
   Zap,
 } from 'lucide-react';
 import type { AiCreativeRuntimeState, AiCreativeSubMode } from '../../types/editor';
-import type { TuringUiState } from '../../state/turingUiState';
+import type { EditorUiState } from '../../state/editorUiState';
 import { ResetSlider } from '../ResetSlider';
 
 interface AiCreativeTabProps {
   hasPhoto: boolean;
-  turingUi: TuringUiState;
+  editorUi: EditorUiState;
   aiState: AiCreativeRuntimeState;
   repairStatus: { count: number; canUndo: boolean; canRedo: boolean; active: boolean } | null;
-  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
+  onUpdateEditorUi: (patch: Partial<EditorUiState>) => void;
   onSelectMode: (mode: AiCreativeSubMode) => void;
   onEraseObject: () => void;
   onClearSelection: () => void;
@@ -49,10 +49,10 @@ interface AiCreativeTabProps {
 
 export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
   hasPhoto,
-  turingUi,
+  editorUi,
   aiState,
   repairStatus,
-  onUpdateTuringUi,
+  onUpdateEditorUi,
   onSelectMode,
   onEraseObject,
   onClearSelection,
@@ -68,7 +68,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
 }) => {
   const [protectOpen, setProtectOpen] = useState(true);
 
-  const activeMode = turingUi.aiCreativeMode;
+  const activeMode = editorUi.aiCreativeMode;
   const selectedSet = new Set(aiState.selectedPasserbyIds);
   const protectedCount = aiState.passerbyCandidates.length - aiState.selectedPasserbyIds.length;
   const hasObjectSelection = Boolean(aiState.hasMask || aiState.overlayDataUrl);
@@ -86,15 +86,15 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
         </div>
         <button
           type="button"
-          onClick={() => onUpdateTuringUi({ aiShowMaskOverlay: !turingUi.aiShowMaskOverlay })}
-          title={turingUi.aiShowMaskOverlay ? '隐藏选区高亮' : '显示选区高亮'}
+          onClick={() => onUpdateEditorUi({ aiShowMaskOverlay: !editorUi.aiShowMaskOverlay })}
+          title={editorUi.aiShowMaskOverlay ? '隐藏选区高亮' : '显示选区高亮'}
           className={`h-6 px-2 rounded-md border text-[10px] flex items-center gap-1 transition ${
-            turingUi.aiShowMaskOverlay
+            editorUi.aiShowMaskOverlay
               ? 'bg-[#272727] border-white/15 text-white'
               : 'bg-[#1C1C1C] border-white/[0.06] text-pm-text-muted'
           }`}
         >
-          {turingUi.aiShowMaskOverlay ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+          {editorUi.aiShowMaskOverlay ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
           <span>选区显示</span>
         </button>
       </div>
@@ -148,9 +148,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ aiEraseEngine: 'deep' })}
+                  onClick={() => onUpdateEditorUi({ aiEraseEngine: 'deep' })}
                   className={`p-2.5 rounded-lg border text-left transition space-y-1 ${
-                    turingUi.aiEraseEngine === 'deep'
+                    editorUi.aiEraseEngine === 'deep'
                       ? 'border-pm-accent bg-pm-accent/15 text-white'
                       : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:border-white/20'
                   }`}
@@ -171,9 +171,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
 
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ aiEraseEngine: 'fast' })}
+                  onClick={() => onUpdateEditorUi({ aiEraseEngine: 'fast' })}
                   className={`p-2.5 rounded-lg border text-left transition space-y-1 ${
-                    turingUi.aiEraseEngine === 'fast'
+                    editorUi.aiEraseEngine === 'fast'
                       ? 'border-pm-accent bg-pm-accent/15 text-white'
                       : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:border-white/20'
                   }`}
@@ -197,9 +197,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                 <span className="text-[11px] text-pm-text-2">每次涂抹笔触后自动消除</span>
                 <input
                   type="checkbox"
-                  checked={turingUi.aiAutoEraseAfterStroke}
+                  checked={editorUi.aiAutoEraseAfterStroke}
                   onChange={(e) =>
-                    onUpdateTuringUi({ aiAutoEraseAfterStroke: e.target.checked })
+                    onUpdateEditorUi({ aiAutoEraseAfterStroke: e.target.checked })
                   }
                   className="accent-[#EE2B5B] w-3.5 h-3.5"
                 />
@@ -239,9 +239,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
               <div className="grid grid-cols-3 gap-1.5">
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ aiObjectTool: 'select' })}
+                  onClick={() => onUpdateEditorUi({ aiObjectTool: 'select' })}
                   className={`h-8 rounded-lg border text-[11px] flex items-center justify-center gap-1 transition ${
-                    turingUi.aiObjectTool === 'select'
+                    editorUi.aiObjectTool === 'select'
                       ? 'border-pm-accent bg-pm-accent/20 text-white font-medium'
                       : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:text-white'
                   }`}
@@ -251,9 +251,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ aiObjectTool: 'brush' })}
+                  onClick={() => onUpdateEditorUi({ aiObjectTool: 'brush' })}
                   className={`h-8 rounded-lg border text-[11px] flex items-center justify-center gap-1 transition ${
-                    turingUi.aiObjectTool === 'brush'
+                    editorUi.aiObjectTool === 'brush'
                       ? 'border-pm-accent bg-pm-accent/20 text-white font-medium'
                       : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:text-white'
                   }`}
@@ -263,9 +263,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ aiObjectTool: 'eraser' })}
+                  onClick={() => onUpdateEditorUi({ aiObjectTool: 'eraser' })}
                   className={`h-8 rounded-lg border text-[11px] flex items-center justify-center gap-1 transition ${
-                    turingUi.aiObjectTool === 'eraser'
+                    editorUi.aiObjectTool === 'eraser'
                       ? 'border-[#F59E0B] bg-[#F59E0B]/20 text-white font-medium'
                       : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2 hover:text-white'
                   }`}
@@ -276,44 +276,44 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
               </div>
 
               <p className="text-[10px] text-pm-text-3 leading-relaxed">
-                {turingUi.aiObjectTool === 'select'
+                {editorUi.aiObjectTool === 'select'
                   ? '左键点选或拖拽框选杂物（SAM 2 吸附边缘），右键点击排除局部误选。'
                   : '在画布拖拽涂抹编辑范围；按住 Alt 临时切换加/减，按 [ / ] 调节画笔大小。'}
               </p>
 
-              {turingUi.aiObjectTool !== 'select' && (
+              {editorUi.aiObjectTool !== 'select' && (
                 <ResetSlider
                   label="画笔大小"
-                  value={turingUi.aiBrushSize}
+                  value={editorUi.aiBrushSize}
                   min={8}
                   max={140}
                   step={2}
                   defaultValue={36}
                   unit="px"
-                  onChange={(v) => onUpdateTuringUi({ aiBrushSize: v })}
+                  onChange={(v) => onUpdateEditorUi({ aiBrushSize: v })}
                 />
               )}
 
               <ResetSlider
                 label="边缘扩展（阴影覆盖）"
-                value={turingUi.aiObjectDilatePx}
+                value={editorUi.aiObjectDilatePx}
                 min={0}
                 max={32}
                 step={1}
                 defaultValue={14}
                 unit="px"
-                onChange={(v) => onUpdateTuringUi({ aiObjectDilatePx: v })}
+                onChange={(v) => onUpdateEditorUi({ aiObjectDilatePx: v })}
               />
 
               <ResetSlider
                 label="边缘羽化过渡"
-                value={turingUi.aiObjectFeatherPx}
+                value={editorUi.aiObjectFeatherPx}
                 min={1}
                 max={24}
                 step={1}
                 defaultValue={8}
                 unit="px"
-                onChange={(v) => onUpdateTuringUi({ aiObjectFeatherPx: v })}
+                onChange={(v) => onUpdateEditorUi({ aiObjectFeatherPx: v })}
               />
             </div>
 
@@ -335,9 +335,9 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                 </button>
                 <input
                   type="checkbox"
-                  checked={turingUi.aiSubjectProtectEnabled}
+                  checked={editorUi.aiSubjectProtectEnabled}
                   onChange={(e) =>
-                    onUpdateTuringUi({ aiSubjectProtectEnabled: e.target.checked })
+                    onUpdateEditorUi({ aiSubjectProtectEnabled: e.target.checked })
                   }
                   className="accent-[#4EC978] w-3.5 h-3.5 cursor-pointer"
                 />
@@ -350,10 +350,10 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                     <div className="grid grid-cols-2 gap-1.5">
                       <button
                         type="button"
-                        disabled={!turingUi.aiSubjectProtectEnabled}
-                        onClick={() => onUpdateTuringUi({ aiSubjectProtectScope: 'subject' })}
+                        disabled={!editorUi.aiSubjectProtectEnabled}
+                        onClick={() => onUpdateEditorUi({ aiSubjectProtectScope: 'subject' })}
                         className={`h-7 rounded-md border text-[11px] transition disabled:opacity-40 ${
-                          turingUi.aiSubjectProtectScope === 'subject'
+                          editorUi.aiSubjectProtectScope === 'subject'
                             ? 'border-pm-success/70 bg-pm-success/15 text-[#9FF0BC] font-medium'
                             : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2'
                         }`}
@@ -362,12 +362,12 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                       </button>
                       <button
                         type="button"
-                        disabled={!turingUi.aiSubjectProtectEnabled}
+                        disabled={!editorUi.aiSubjectProtectEnabled}
                         onClick={() =>
-                          onUpdateTuringUi({ aiSubjectProtectScope: 'subjectRelated' })
+                          onUpdateEditorUi({ aiSubjectProtectScope: 'subjectRelated' })
                         }
                         className={`h-7 rounded-md border text-[11px] transition disabled:opacity-40 ${
-                          turingUi.aiSubjectProtectScope === 'subjectRelated'
+                          editorUi.aiSubjectProtectScope === 'subjectRelated'
                             ? 'border-pm-success/70 bg-pm-success/15 text-[#9FF0BC] font-medium'
                             : 'border-white/[0.08] bg-[#1D1D1D] text-pm-text-2'
                         }`}
@@ -377,15 +377,15 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                     </div>
                   </div>
                   <label className="flex items-center justify-between text-[11px] text-pm-text-2 cursor-pointer">
-                    <span className={!turingUi.aiSubjectProtectEnabled ? 'opacity-45' : ''}>
+                    <span className={!editorUi.aiSubjectProtectEnabled ? 'opacity-45' : ''}>
                       外边缘优化（保护发丝/肩线）
                     </span>
                     <input
                       type="checkbox"
-                      disabled={!turingUi.aiSubjectProtectEnabled}
-                      checked={turingUi.aiSubjectOuterEdgeOpt}
+                      disabled={!editorUi.aiSubjectProtectEnabled}
+                      checked={editorUi.aiSubjectOuterEdgeOpt}
                       onChange={(e) =>
-                        onUpdateTuringUi({ aiSubjectOuterEdgeOpt: e.target.checked })
+                        onUpdateEditorUi({ aiSubjectOuterEdgeOpt: e.target.checked })
                       }
                       className="accent-[#4EC978] w-3.5 h-3.5"
                     />
@@ -418,7 +418,7 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                 <Eraser className="w-3.5 h-3.5" />
                 <span>
                   {aiState.busy
-                    ? turingUi.aiEraseEngine === 'fast'
+                    ? editorUi.aiEraseEngine === 'fast'
                       ? '极速消除中...'
                       : 'AI 深度重建中...'
                     : '开始消除'}
@@ -447,19 +447,19 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                   type="button"
                   disabled={!hasPhoto || aiState.busy}
                   onClick={() =>
-                    onUpdateTuringUi({
-                      aiPasserbyEditMask: !turingUi.aiPasserbyEditMask,
+                    onUpdateEditorUi({
+                      aiPasserbyEditMask: !editorUi.aiPasserbyEditMask,
                       aiPasserbyEraseBack: false,
                     })
                   }
                   className={`h-9 rounded-lg border text-xs font-medium flex items-center justify-center gap-1.5 transition disabled:opacity-45 ${
-                    turingUi.aiPasserbyEditMask
+                    editorUi.aiPasserbyEditMask
                       ? 'border-pm-accent bg-pm-accent/20 text-white'
                       : 'border-white/10 bg-[#1D1D1D] text-pm-text-1 hover:bg-[#2E2E2E]'
                   }`}
                 >
                   <Brush className="w-3.5 h-3.5 text-pm-accent" />
-                  <span>{turingUi.aiPasserbyEditMask ? '完成选区' : '编辑选区'}</span>
+                  <span>{editorUi.aiPasserbyEditMask ? '完成选区' : '编辑选区'}</span>
                 </button>
               </div>
 
@@ -560,23 +560,23 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
             <div className="rounded-xl bg-[#272727] border border-white/[0.06] p-3 space-y-2.5">
               <ResetSlider
                 label="脚影与边缘扩展"
-                value={turingUi.aiPasserbyDilatePx}
+                value={editorUi.aiPasserbyDilatePx}
                 min={0}
                 max={32}
                 step={1}
                 defaultValue={14}
                 unit="px"
-                onChange={(v) => onUpdateTuringUi({ aiPasserbyDilatePx: v })}
+                onChange={(v) => onUpdateEditorUi({ aiPasserbyDilatePx: v })}
               />
               <ResetSlider
                 label="边缘羽化过渡"
-                value={turingUi.aiPasserbyFeatherPx}
+                value={editorUi.aiPasserbyFeatherPx}
                 min={1}
                 max={24}
                 step={1}
                 defaultValue={8}
                 unit="px"
-                onChange={(v) => onUpdateTuringUi({ aiPasserbyFeatherPx: v })}
+                onChange={(v) => onUpdateEditorUi({ aiPasserbyFeatherPx: v })}
               />
 
               <button
@@ -607,18 +607,18 @@ export const AiCreativeTab: React.FC<AiCreativeTabProps> = ({
                   <button
                     type="button"
                     onClick={() =>
-                      onUpdateTuringUi({
-                        aiPasserbyEraseBack: !turingUi.aiPasserbyEraseBack,
+                      onUpdateEditorUi({
+                        aiPasserbyEraseBack: !editorUi.aiPasserbyEraseBack,
                         aiPasserbyEditMask: false,
                       })
                     }
                     className={`h-6 px-2.5 rounded-md text-[11px] font-medium transition ${
-                      turingUi.aiPasserbyEraseBack
+                      editorUi.aiPasserbyEraseBack
                         ? 'bg-pm-success/20 text-[#9FF0BC] border border-pm-success/60'
                         : 'bg-[#1D1D1D] text-pm-text-2 hover:text-white border border-white/10'
                     }`}
                   >
-                    {turingUi.aiPasserbyEraseBack ? '精修中' : '开启画笔'}
+                    {editorUi.aiPasserbyEraseBack ? '精修中' : '开启画笔'}
                   </button>
                 </div>
                 <p className="text-[10px] text-pm-text-3 leading-relaxed">

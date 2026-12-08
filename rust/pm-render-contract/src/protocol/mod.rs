@@ -233,8 +233,8 @@ pub mod render_parameter_index {
     pub const CHROMATIC_ABERRATION: usize = 1756;
     pub const KEYSTONE_V: usize = 1757;
     pub const KEYSTONE_H: usize = 1758;
-    pub const PIXCAKE_WB_MATRIX_BASE: usize = 1759;
-    pub const PIXCAKE_WB_ENABLED: usize = 1768;
+    pub const NATIVE_WB_MATRIX_BASE: usize = 1759;
+    pub const NATIVE_WB_ENABLED: usize = 1768;
     pub const EXPOSURE: usize = 0;
     pub const CONTRAST: usize = 1;
     pub const HIGHLIGHTS: usize = 2;

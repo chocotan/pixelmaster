@@ -312,6 +312,11 @@ impl FaceSlimFlow {
         Ok(Self { session })
     }
 
+    pub fn new_cpu(model_path: &str) -> Result<Self> {
+        let session = crate::session::pm_session_cpu(model_path)?;
+        Ok(Self { session })
+    }
+
     /// Infer the 256×256 dense backward flow field for one face in `proxy` pixel space.
     pub fn infer(&mut self, proxy: &image::RgbImage, face: &Face) -> Result<FaceFlowField> {
         let kps = face_five_points(face).context("missing valid 5-point landmarks for face flow")?;
@@ -407,6 +412,11 @@ pub struct FaceSmoothFlow {
 impl FaceSmoothFlow {
     pub fn new(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session(model_path)?;
+        Ok(Self { session })
+    }
+
+    pub fn new_cpu(model_path: &str) -> Result<Self> {
+        let session = crate::session::pm_session_cpu(model_path)?;
         Ok(Self { session })
     }
 
@@ -521,6 +531,12 @@ impl BodySlimFlow {
     pub fn new(model_path: &str) -> Result<Self> {
         Ok(Self {
             session: crate::session::pm_session(model_path)?,
+        })
+    }
+
+    pub fn new_cpu(model_path: &str) -> Result<Self> {
+        Ok(Self {
+            session: crate::session::pm_session_cpu(model_path)?,
         })
     }
 

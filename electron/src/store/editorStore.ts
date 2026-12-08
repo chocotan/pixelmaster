@@ -20,7 +20,7 @@ import type {
 import { defaultCurves } from '../schema/controls';
 import { createDefaultCustomMaskUiState, type CustomMaskUiState } from '../state/customMasks';
 import type { EditorHistoryState } from '../state/history';
-import { createDefaultTuringUiState, type TuringUiState } from '../state/turingUiState';
+import { createDefaultEditorUiState, type EditorUiState } from '../state/editorUiState';
 import { DEFAULT_SYNC_GROUPS, type SyncGroups, type SyncScope } from '../utils/syncSettings';
 import type { LiquifyStatus, RepairStatus } from '../hooks/useManualTools';
 import type { LiveGpuPreview, LiveGpuWarpGrid } from '../components/canvas/webglRenderer';
@@ -81,7 +81,7 @@ export interface EditorStoreState {
   tab: InspectorTab;
   canvasTool: CanvasToolMode;
   pointPicking: boolean;
-  turingUi: TuringUiState;
+  editorUi: EditorUiState;
   liquifyStatus: LiquifyStatus;
   liquifyMeshGrid: LiveGpuWarpGrid | null;
   repairStatus: RepairStatus;
@@ -145,7 +145,7 @@ export function createInitialEditorState(): EditorStoreState {
     tab: 'adjust',
     canvasTool: 'none',
     pointPicking: false,
-    turingUi: createDefaultTuringUiState(),
+    editorUi: createDefaultEditorUiState(),
     liquifyStatus: { active: false, hasFreeze: false, canUndo: false, canRedo: false },
     liquifyMeshGrid: null,
     repairStatus: { active: false, count: 0, canUndo: false, canRedo: false },
@@ -219,9 +219,9 @@ export const editorActions = {
   setTab: makeFieldSetter(editorStore, 'tab'),
   setCanvasTool: makeFieldSetter(editorStore, 'canvasTool'),
   setPointPicking: makeFieldSetter(editorStore, 'pointPicking'),
-  setTuringUi: makeFieldSetter(editorStore, 'turingUi'),
-  updateTuringUi: (patch: Partial<TuringUiState>) =>
-    editorStore.setState((prev) => ({ turingUi: { ...prev.turingUi, ...patch } })),
+  setEditorUi: makeFieldSetter(editorStore, 'editorUi'),
+  updateEditorUi: (patch: Partial<EditorUiState>) =>
+    editorStore.setState((prev) => ({ editorUi: { ...prev.editorUi, ...patch } })),
   setLiquifyStatus: makeFieldSetter(editorStore, 'liquifyStatus'),
   setLiquifyMeshGrid: makeFieldSetter(editorStore, 'liquifyMeshGrid'),
   setRepairStatus: makeFieldSetter(editorStore, 'repairStatus'),

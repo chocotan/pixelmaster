@@ -18,7 +18,7 @@ import type {
   CropOverlayGuide,
   LoadedPhotoInfo,
 } from '../../types/editor';
-import type { TuringUiState } from '../../state/turingUiState';
+import type { EditorUiState } from '../../state/editorUiState';
 import { constrainCrop, fitCropToAspect } from '../../state/cropMath';
 import { ResetSlider } from '../ResetSlider';
 import { AccordionSection, ClearSectionIcon } from './InspectorCommon';
@@ -27,8 +27,8 @@ interface CompositionTabProps {
   params: AdjustParams;
   activeMeta: LoadedPhotoInfo | null;
   hasPhoto: boolean;
-  turingUi: TuringUiState;
-  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
+  editorUi: EditorUiState;
+  onUpdateEditorUi: (patch: Partial<EditorUiState>) => void;
   onParamsChange: (next: AdjustParams, commit: boolean, field?: string) => void;
   onAutoStraighten: () => void;
   onAutoPerspective: (mode: 'auto' | 'vertical' | 'horizontal') => void;
@@ -81,8 +81,8 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
   params,
   activeMeta,
   hasPhoto,
-  turingUi,
-  onUpdateTuringUi,
+  editorUi,
+  onUpdateEditorUi,
   onParamsChange,
   onAutoStraighten,
   onAutoPerspective,
@@ -359,17 +359,17 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 type="button"
                 disabled={!hasPhoto}
                 onClick={() =>
-                  onUpdateTuringUi({ cropStraightenTool: !turingUi.cropStraightenTool })
+                  onUpdateEditorUi({ cropStraightenTool: !editorUi.cropStraightenTool })
                 }
                 title="在画布沿地平线或竖直边拉一条直线自动拉直"
                 className={`h-7 rounded border text-[11px] flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
-                  turingUi.cropStraightenTool
+                  editorUi.cropStraightenTool
                     ? 'border-pm-accent bg-pm-accent-soft text-white'
                     : 'border-pm-border-strong bg-pm-surface-3 hover:bg-pm-hover text-pm-text-1'
                 }`}
               >
                 <Ruler className="w-3.5 h-3.5" />
-                <span>{turingUi.cropStraightenTool ? '拉线中...' : '画线拉直'}</span>
+                <span>{editorUi.cropStraightenTool ? '拉线中...' : '画线拉直'}</span>
               </button>
             </div>
 
@@ -542,9 +542,9 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
               <button
                 key={g.id}
                 type="button"
-                onClick={() => onUpdateTuringUi({ cropGuide: g.id })}
+                onClick={() => onUpdateEditorUi({ cropGuide: g.id })}
                 className={`h-7 rounded text-[11px] border flex items-center justify-center gap-1 transition ${
-                  turingUi.cropGuide === g.id
+                  editorUi.cropGuide === g.id
                     ? 'border-pm-accent bg-pm-accent-soft text-white'
                     : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-white'
                 }`}

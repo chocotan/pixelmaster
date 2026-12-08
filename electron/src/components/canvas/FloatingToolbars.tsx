@@ -15,20 +15,20 @@ import {
   X,
 } from 'lucide-react';
 import type { CanvasToolMode, PresetItem } from '../../types/editor';
-import type { TuringUiState } from '../../state/turingUiState';
+import type { EditorUiState } from '../../state/editorUiState';
 import type { LiquifyAction } from '../../hooks/useManualTools';
-import { ResetSlider, TuringSwitch } from '../ResetSlider';
+import { ResetSlider, EditorSwitch } from '../ResetSlider';
 import { LIQUIFY_MODES } from './webglRenderer';
 
 interface TopLeftToolbarsProps {
   canvasTool: CanvasToolMode;
-  turingUi: TuringUiState;
+  editorUi: EditorUiState;
   liquifyStatus?: { active: boolean; hasFreeze: boolean; canUndo: boolean; canRedo: boolean };
   repairStatus?: { active: boolean; count: number; canUndo: boolean; canRedo: boolean };
   repairSourceHint: string | null;
   onClearRepairHint: () => void;
   onCanvasToolChange: (tool: CanvasToolMode) => void;
-  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
+  onUpdateEditorUi: (patch: Partial<EditorUiState>) => void;
   onLiquifyAction?: (action: LiquifyAction, arg?: boolean | number) => void;
   onRepairAction?: (action: 'undo' | 'redo' | 'clear') => void;
   onOpenAiCreativeTab?: () => void;
@@ -37,13 +37,13 @@ interface TopLeftToolbarsProps {
 export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
   ({
     canvasTool,
-    turingUi,
+    editorUi,
     liquifyStatus,
     repairStatus,
     repairSourceHint,
     onClearRepairHint,
     onCanvasToolChange,
-    onUpdateTuringUi,
+    onUpdateEditorUi,
     onLiquifyAction,
     onRepairAction,
     onOpenAiCreativeTab,
@@ -97,9 +97,9 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               <button
                 key={m.id}
                 type="button"
-                onClick={() => onUpdateTuringUi({ liquifyTool: m.id })}
+                onClick={() => onUpdateEditorUi({ liquifyTool: m.id })}
                 className={`py-1 rounded text-[10px] border transition ${
-                  turingUi.liquifyTool === m.id
+                  editorUi.liquifyTool === m.id
                     ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
                     : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                 }`}
@@ -110,52 +110,52 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
           </div>
           <ResetSlider
             label="大小"
-            value={turingUi.liquifySize}
+            value={editorUi.liquifySize}
             min={5}
             max={200}
             step={1}
             defaultValue={45}
-            onChange={(v) => onUpdateTuringUi({ liquifySize: v })}
+            onChange={(v) => onUpdateEditorUi({ liquifySize: v })}
           />
           <ResetSlider
             label="压力"
-            value={turingUi.liquifyPressure}
+            value={editorUi.liquifyPressure}
             min={1}
             max={100}
             step={1}
             defaultValue={50}
-            onChange={(v) => onUpdateTuringUi({ liquifyPressure: v })}
+            onChange={(v) => onUpdateEditorUi({ liquifyPressure: v })}
           />
           <ResetSlider
             label="速率"
-            value={turingUi.liquifyRate}
+            value={editorUi.liquifyRate}
             min={1}
             max={100}
             step={1}
             defaultValue={60}
-            onChange={(v) => onUpdateTuringUi({ liquifyRate: v })}
+            onChange={(v) => onUpdateEditorUi({ liquifyRate: v })}
           />
           <div className="space-y-1">
-            <TuringSwitch
+            <EditorSwitch
               label="固定边缘"
-              checked={turingUi.liquifyPinEdges}
+              checked={editorUi.liquifyPinEdges}
               onChange={(v) => {
-                onUpdateTuringUi({ liquifyPinEdges: v });
+                onUpdateEditorUi({ liquifyPinEdges: v });
                 onLiquifyAction?.('pinEdges', v);
               }}
             />
-            <TuringSwitch
+            <EditorSwitch
               label="显示保护蒙版"
-              checked={turingUi.liquifyShowMask}
+              checked={editorUi.liquifyShowMask}
               onChange={(v) => {
-                onUpdateTuringUi({ liquifyShowMask: v });
+                onUpdateEditorUi({ liquifyShowMask: v });
                 onLiquifyAction?.('showMask');
               }}
             />
-            <TuringSwitch
+            <EditorSwitch
               label="显示变形网格"
-              checked={turingUi.liquifyShowMesh}
-              onChange={(v) => onUpdateTuringUi({ liquifyShowMesh: v })}
+              checked={editorUi.liquifyShowMesh}
+              onChange={(v) => onUpdateEditorUi({ liquifyShowMesh: v })}
             />
           </div>
           <div className="space-y-1 pt-0.5">
@@ -321,11 +321,11 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                 key={m.id}
                 type="button"
                 onClick={() => {
-                  onUpdateTuringUi({ repairMode: m.id });
+                  onUpdateEditorUi({ repairMode: m.id });
                   onClearRepairHint();
                 }}
                 className={`py-1 rounded text-[10px] border transition ${
-                  turingUi.repairMode === m.id
+                  editorUi.repairMode === m.id
                     ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
                     : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                 }`}
@@ -334,7 +334,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               </button>
             ))}
           </div>
-          {turingUi.repairMode === 'stamp' && (
+          {editorUi.repairMode === 'stamp' && (
             <div className="space-y-1">
               <div className="text-[10px] text-pm-text-3">混合模式</div>
               <div className="grid grid-cols-5 gap-1">
@@ -350,9 +350,9 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
                   <button
                     key={b.id}
                     type="button"
-                    onClick={() => onUpdateTuringUi({ repairBlendMode: b.id })}
+                    onClick={() => onUpdateEditorUi({ repairBlendMode: b.id })}
                     className={`py-0.5 rounded text-[10px] border transition ${
-                      turingUi.repairBlendMode === b.id
+                      editorUi.repairBlendMode === b.id
                         ? 'border-pm-accent bg-pm-accent-soft text-pm-accent font-medium'
                         : 'border-pm-border bg-pm-surface-1 text-pm-text-2 hover:text-pm-text-1'
                     }`}
@@ -365,60 +365,60 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
           )}
           <ResetSlider
             label="大小"
-            value={turingUi.repairSize}
+            value={editorUi.repairSize}
             min={5}
             max={120}
             step={1}
             defaultValue={28}
-            onChange={(v) => onUpdateTuringUi({ repairSize: v })}
+            onChange={(v) => onUpdateEditorUi({ repairSize: v })}
           />
           <ResetSlider
             label="硬度/密度"
-            value={turingUi.repairDensity}
+            value={editorUi.repairDensity}
             min={0}
             max={100}
             step={1}
             defaultValue={65}
-            onChange={(v) => onUpdateTuringUi({ repairDensity: v })}
+            onChange={(v) => onUpdateEditorUi({ repairDensity: v })}
           />
           <ResetSlider
             label="不透明度"
-            value={turingUi.repairPressure}
+            value={editorUi.repairPressure}
             min={1}
             max={100}
             step={1}
             defaultValue={85}
-            onChange={(v) => onUpdateTuringUi({ repairPressure: v })}
+            onChange={(v) => onUpdateEditorUi({ repairPressure: v })}
           />
-          {(turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch') && (
+          {(editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch') && (
             <>
-              <TuringSwitch
+              <EditorSwitch
                 label="对齐取样"
-                checked={turingUi.repairAligned}
-                onChange={(v) => onUpdateTuringUi({ repairAligned: v })}
+                checked={editorUi.repairAligned}
+                onChange={(v) => onUpdateEditorUi({ repairAligned: v })}
               />
-              <TuringSwitch
+              <EditorSwitch
                 label="源纹理预览"
-                checked={turingUi.repairShowOverlay}
-                onChange={(v) => onUpdateTuringUi({ repairShowOverlay: v })}
+                checked={editorUi.repairShowOverlay}
+                onChange={(v) => onUpdateEditorUi({ repairShowOverlay: v })}
               />
-              {turingUi.repairShowOverlay && (
+              {editorUi.repairShowOverlay && (
                 <ResetSlider
                   label="预览透明度"
-                  value={turingUi.repairOverlayOpacity}
+                  value={editorUi.repairOverlayOpacity}
                   min={15}
                   max={90}
                   step={5}
                   defaultValue={55}
-                  onChange={(v) => onUpdateTuringUi({ repairOverlayOpacity: v })}
+                  onChange={(v) => onUpdateEditorUi({ repairOverlayOpacity: v })}
                 />
               )}
             </>
           )}
-          <TuringSwitch
+          <EditorSwitch
             label="显示取样参考线"
-            checked={turingUi.repairShowGuides}
-            onChange={(v) => onUpdateTuringUi({ repairShowGuides: v })}
+            checked={editorUi.repairShowGuides}
+            onChange={(v) => onUpdateEditorUi({ repairShowGuides: v })}
           />
           <div className="grid grid-cols-3 gap-1 pt-0.5">
             <button
@@ -463,7 +463,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
             <p className="text-[10px] text-[#F5B041] leading-snug">{repairSourceHint}</p>
           ) : (
             <p className="text-[10px] text-pm-text-3 leading-snug">
-              {turingUi.repairMode === 'spot'
+              {editorUi.repairMode === 'spot'
                 ? '点按或涂抹瑕疵即可自动寻找最优纹理并无痕融合；[ / ] 调画笔大小。'
                 : '按住 Alt + 点击设置取样源点，再涂抹目标区域（修补自动匹配光影，图章直接复制纹理）。'}
             </p>

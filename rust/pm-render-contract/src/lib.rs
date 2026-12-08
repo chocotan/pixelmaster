@@ -4,6 +4,7 @@ pub use denoise::BayerMetadata;
 mod custom_mask;
 mod handle;
 mod inpaint;
+pub mod inpaint_geometry;
 mod lifecycle;
 mod mapping;
 mod protocol;

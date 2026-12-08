@@ -64,7 +64,7 @@ export function useComposition({
           };
         }
         editorActions.setCanvasTool('none');
-        editorActions.updateTuringUi({ cropStraightenTool: false });
+        editorActions.updateEditorUi({ cropStraightenTool: false });
       }
 
       if (nextTab === 'aiCreative') {
@@ -81,7 +81,7 @@ export function useComposition({
       if (!curParams) return;
 
       if (prevTab === 'crop' && nextTab !== 'crop') {
-        editorActions.updateTuringUi({ cropStraightenTool: false });
+        editorActions.updateEditorUi({ cropStraightenTool: false });
         const meta = s.activeMeta;
         const safeCrop = meta
           ? constrainCrop(curParams.crop, meta.width, meta.height)
@@ -159,7 +159,7 @@ export function useComposition({
     const s = editorStore.getState();
     const snap = cropSnapshotRef.current;
     const targetTab = prevNonCropTabRef.current === 'crop' ? 'adjust' : prevNonCropTabRef.current;
-    editorActions.updateTuringUi({ cropStraightenTool: false });
+    editorActions.updateEditorUi({ cropStraightenTool: false });
     editorActions.setTab(targetTab);
     if (s.params && snap) {
       const restored: AdjustParams = {

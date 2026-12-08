@@ -4,7 +4,7 @@ use super::*;
 /// (`face_small`) and inner organs (`nose`, `mouth`, `eye`). Contour reshaping
 /// (`face_slim`, `v_face`, `chin_len`, `chin_sharp`) runs via Rigid MLS Mode A
 /// (`collect_mls_contour_pairs`) so cheeks slim smoothly without pinch craters.
-fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<WarpOp> {
+fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<WarpOp> {
     let lm = &face.landmarks;
     let ex = frame.ex;
     let ey = frame.ey;
@@ -46,7 +46,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_SCALE,
+                kind: NATIVE_OP_SCALE,
                 center: frame.nose_center,
                 rx: 0.92 * frame.nose_w,
                 ry: (0.62 * frame.nose_h).min(1.15 * nose_lip_gap),
@@ -58,7 +58,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_SCALE,
+                kind: NATIVE_OP_SCALE,
                 center: lm[74],
                 rx: 0.65 * frame.nose_w,
                 ry: 0.50 * frame.nose_h,
@@ -73,7 +73,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: lm[77],
                 rx: 0.65 * frame.nose_w,
                 ry: 0.48 * frame.nose_w,
@@ -86,7 +86,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: lm[83],
                 rx: 0.65 * frame.nose_w,
                 ry: 0.48 * frame.nose_w,
@@ -105,7 +105,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_SCALE,
+                kind: NATIVE_OP_SCALE,
                 center: frame.mouth_center,
                 rx: 1.85 * hw_m,
                 ry: (2.60 * hh_m).max(0.95 * hw_m),
@@ -126,7 +126,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: add2(lm[52], mul(ex, -0.14 * hw_m)),
                 rx: rx_m,
                 ry: ry_m,
@@ -139,7 +139,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: add2(lm[61], mul(ex, 0.14 * hw_m)),
                 rx: rx_m,
                 ry: ry_m,
@@ -157,7 +157,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: frame.le,
                 rx: 0.44 * iod,
                 ry: (0.34 * iod).min(0.95 * l_eye_brow_gap),
@@ -170,7 +170,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: frame.re,
                 rx: 0.44 * iod,
                 ry: (0.34 * iod).min(0.95 * r_eye_brow_gap),
@@ -201,7 +201,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_SCALE,
+                kind: NATIVE_OP_SCALE,
                 center: frame.le,
                 rx: (1.50 * l_hw).clamp(0.24 * iod, 0.44 * iod),
                 ry: (1.18 * l_hw).min(1.02 * l_eye_brow_gap).clamp(0.18 * iod, 0.36 * iod),
@@ -215,7 +215,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_SCALE,
+                kind: NATIVE_OP_SCALE,
                 center: frame.re,
                 rx: (1.50 * r_hw).clamp(0.24 * iod, 0.44 * iod),
                 ry: (1.18 * r_hw).min(1.02 * r_eye_brow_gap).clamp(0.18 * iod, 0.36 * iod),
@@ -247,7 +247,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 0.90 * hw,
                     ry: 0.80 * hw,
@@ -277,7 +277,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: c_up,
                     rx: 0.92 * hw,
                     ry: ry_up,
@@ -289,7 +289,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: c_dn,
                     rx: 0.92 * hw,
                     ry: ry_dn,
@@ -303,7 +303,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_ANISO_SCALE,
+                    kind: NATIVE_OP_ANISO_SCALE,
                     center: pupil,
                     rx: iris_r,
                     ry: iris_r,
@@ -328,7 +328,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_ROTATE,
+                    kind: NATIVE_OP_ROTATE,
                     center,
                     rx: (1.55 * hw).clamp(0.26 * iod, 0.44 * iod),
                     ry: (1.15 * hw).min(0.95 * bgap).clamp(0.20 * iod, 0.34 * iod),
@@ -353,7 +353,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: (0.15 * iod).min(0.85 * gap),
                     ry: 0.14 * iod,
@@ -378,7 +378,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 0.20 * iod,
                     ry: 0.16 * iod,
@@ -401,7 +401,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 0.20 * iod,
                     ry: 0.12 * iod,
@@ -420,7 +420,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: lm[86],
                 rx: 0.80 * frame.nose_w,
                 ry: (0.72 * frame.nose_h).min(0.78 * nose_lip_gap),
@@ -435,7 +435,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_SCALE,
+                kind: NATIVE_OP_SCALE,
                 center: lm[86],
                 rx: 0.60 * frame.nose_w,
                 ry: (0.52 * frame.nose_w).min(0.85 * nose_lip_gap),
@@ -453,7 +453,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 0.60 * frame.nose_w,
                     ry: 0.48 * frame.nose_w,
@@ -475,7 +475,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 0.44 * frame.nose_w,
                     ry: 0.52 * frame.nose_h,
@@ -498,7 +498,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx,
                     ry: 0.30 * frame.nose_h,
@@ -527,7 +527,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 1.10 * hw_m,
                     ry: mouth_apron_ry,
@@ -544,7 +544,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: upper_lip_center,
                 rx: 1.05 * hw_m,
                 ry: (1.55 * hh_m).max(0.45 * hw_m),
@@ -560,7 +560,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: lm[53],
                 rx: 1.05 * hw_m,
                 ry: (2.10 * hh_m).max(0.55 * hw_m),
@@ -585,7 +585,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: c_corner,
                     rx: 0.62 * hw_m,
                     ry: (1.35 * hh_m).max(0.46 * hw_m),
@@ -602,7 +602,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: c_cheek,
                     rx: 0.85 * hw_m,
                     ry: 0.75 * hw_m,
@@ -634,7 +634,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
                 push_op(
                     &mut ops,
                     WarpOp {
-                        kind: PIXCAKE_OP_PUSH,
+                        kind: NATIVE_OP_PUSH,
                         center: pt,
                         rx: 0.28 * iod,
                         ry: 0.32 * iod,
@@ -664,7 +664,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_ANISO_SCALE,
+                    kind: NATIVE_OP_ANISO_SCALE,
                     center: pt,
                     rx: 0.30 * iod,
                     ry: 0.19 * iod,
@@ -691,7 +691,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 0.24 * iod,
                     ry: 0.14 * iod,
@@ -716,7 +716,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_ROTATE,
+                    kind: NATIVE_OP_ROTATE,
                     center: pivot,
                     rx: 0.46 * iod,
                     ry: 0.24 * iod,
@@ -753,7 +753,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: tail,
                     rx: 0.22 * iod,
                     ry: 0.16 * iod,
@@ -780,7 +780,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_SCALE,
+                    kind: NATIVE_OP_SCALE,
                     center: pupil,
                     rx: pr,
                     ry: pr,
@@ -804,7 +804,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center,
                     rx: 0.42 * iod,
                     ry: (0.32 * iod).min(0.95 * bgap),
@@ -836,7 +836,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx,
                     ry,
@@ -859,7 +859,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 1.10 * hw_m,
                     ry: mouth_apron_ry,
@@ -877,7 +877,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_ROTATE,
+                kind: NATIVE_OP_ROTATE,
                 center: frame.mouth_center,
                 rx: 1.80 * hw_m,
                 ry: (2.40 * hh_m).max(0.95 * hw_m),
@@ -898,7 +898,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
                 push_op(
                     &mut ops,
                     WarpOp {
-                        kind: PIXCAKE_OP_PUSH,
+                        kind: NATIVE_OP_PUSH,
                         center: pt,
                         rx: 0.26 * iod,
                         ry: 0.18 * iod,
@@ -920,7 +920,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 0.38 * iod,
                     ry: 0.22 * iod,
@@ -957,7 +957,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
                 push_op(
                     &mut ops,
                     WarpOp {
-                        kind: PIXCAKE_OP_PUSH,
+                        kind: NATIVE_OP_PUSH,
                         center: c,
                         rx: 0.62 * hw_m,
                         ry: (0.85 * hh_m).max(0.10 * iod),
@@ -1003,7 +1003,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
                         push_op(
                             &mut ops,
                             WarpOp {
-                                kind: PIXCAKE_OP_PUSH,
+                                kind: NATIVE_OP_PUSH,
                                 center,
                                 rx: 0.42 * iod,
                                 ry: (0.32 * iod).min(0.95 * bgap),
@@ -1037,7 +1037,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
                     push_op(
                         &mut ops,
                         WarpOp {
-                            kind: PIXCAKE_OP_SCALE,
+                            kind: NATIVE_OP_SCALE,
                             center,
                             rx: (1.50 * hw).clamp(0.24 * iod, 0.44 * iod),
                             ry: (1.18 * hw).min(1.02 * bgap).clamp(0.18 * iod, 0.36 * iod),
@@ -1057,7 +1057,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: fh_center,
                 rx: 0.65 * bw,
                 ry: 0.36 * fh,
@@ -1077,7 +1077,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: pt,
                     rx: 0.34 * bw,
                     ry: 0.28 * fh,
@@ -1101,7 +1101,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: chin_pt,
                 rx: 0.68 * bw,
                 ry: 0.42 * fh,
@@ -1113,7 +1113,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: fore_pt,
                 rx: 0.72 * bw,
                 ry: 0.42 * fh,
@@ -1131,7 +1131,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: face_c,
                 rx: 0.62 * bw,
                 ry: 0.65 * fh,
@@ -1146,7 +1146,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: far_cheek,
                 rx: 0.36 * bw,
                 ry: 0.50 * fh,
@@ -1162,7 +1162,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
         push_op(
             &mut ops,
             WarpOp {
-                kind: PIXCAKE_OP_ROTATE,
+                kind: NATIVE_OP_ROTATE,
                 center: face_c,
                 rx: 0.78 * bw,
                 ry: 0.85 * fh,
@@ -1187,7 +1187,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: corner,
                     rx: 0.64 * hw_m,
                     ry: (1.40 * hh_m).max(0.48 * hw_m),
@@ -1202,7 +1202,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
             push_op(
                 &mut ops,
                 WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: apple,
                     rx: 0.28 * bw,
                     ry: 0.24 * fh,
@@ -1217,7 +1217,7 @@ fn collect_pixcake_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec
     ops
 }
 
-pub(super) fn encode_pixcake_ops_table(
+pub(super) fn encode_native_ops_table(
     ops: &[WarpOp],
     ex: [f32; 2],
     zones: [[f32; 4]; 3],
@@ -1233,8 +1233,8 @@ pub(super) fn encode_pixcake_ops_table(
     let min_ext = sw.min(sh).max(1.0);
 
     table[0] = [
-        PIXCAKE_MODE_SENTINEL,
-        ops.len().min(PIXCAKE_MAX_OPS) as f32,
+        NATIVE_MODE_SENTINEL,
+        ops.len().min(NATIVE_MAX_OPS) as f32,
         ex[0],
         ex[1],
     ];
@@ -1247,15 +1247,15 @@ pub(super) fn encode_pixcake_ops_table(
         ];
     }
 
-    for (idx, op) in ops.iter().take(PIXCAKE_MAX_OPS).enumerate() {
-        let row = PIXCAKE_HEADER_ROWS + idx * 2;
+    for (idx, op) in ops.iter().take(NATIVE_MAX_OPS).enumerate() {
+        let row = NATIVE_HEADER_ROWS + idx * 2;
         table[row] = [
             op.kind,
             op.center[0] / sw,
             op.center[1] / sh,
             op.protect_mask as f32,
         ];
-        if (op.kind - PIXCAKE_OP_PUSH).abs() < 0.5 {
+        if (op.kind - NATIVE_OP_PUSH).abs() < 0.5 {
             table[row + 1] = [
                 op.rx / min_ext,
                 op.ry / min_ext,
@@ -1483,7 +1483,7 @@ fn collect_contour_push_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -
         let dl = add2(mul(dir_l, in_l), mul(ey, dy_chin));
         if dl[0].hypot(dl[1]) > 0.25 {
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: st.pt_l,
                 rx: st.rx_bw * bw,
                 ry: st.ry_fh * fh,
@@ -1496,7 +1496,7 @@ fn collect_contour_push_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -
         let dr = add2(mul(dir_r, in_r), mul(ey, dy_chin));
         if dr[0].hypot(dr[1]) > 0.25 {
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: st.pt_r,
                 rx: st.rx_bw * bw,
                 ry: st.ry_fh * fh,
@@ -1515,7 +1515,7 @@ fn collect_contour_push_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -
     if chin_dy.abs() > 0.25 {
         let dc = mul(ey, chin_dy);
         ops.push(WarpOp {
-            kind: PIXCAKE_OP_PUSH,
+            kind: NATIVE_OP_PUSH,
             center: lm[0],
             rx: 0.44 * bw,
             ry: 0.30 * fh,
@@ -1534,7 +1534,7 @@ fn collect_contour_push_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -
         let sub_c = add2(lm[0], mul(ey, 0.12 * fh));
         let dc_center = mul(ey, -lift_c);
         ops.push(WarpOp {
-            kind: PIXCAKE_OP_PUSH,
+            kind: NATIVE_OP_PUSH,
             center: sub_c,
             rx: 0.36 * bw,
             ry: 0.24 * fh,
@@ -1547,7 +1547,7 @@ fn collect_contour_push_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -
         let dl_sub = add2(mul(ey, -lift_c * 0.78), mul(ex, dc_t * 0.020 * bw));
         let dr_sub = add2(mul(ey, -lift_c * 0.78), mul(ex, -dc_t * 0.020 * bw));
         ops.push(WarpOp {
-            kind: PIXCAKE_OP_PUSH,
+            kind: NATIVE_OP_PUSH,
             center: sub_l,
             rx: 0.28 * bw,
             ry: 0.20 * fh,
@@ -1556,7 +1556,7 @@ fn collect_contour_push_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -
             protect_mask: protect,
         });
         ops.push(WarpOp {
-            kind: PIXCAKE_OP_PUSH,
+            kind: NATIVE_OP_PUSH,
             center: sub_r,
             rx: 0.28 * bw,
             ry: 0.20 * fh,
@@ -1584,13 +1584,13 @@ pub(crate) fn build_organ_geometry_tables(
     let Some(frame) = FaceFrame::from_face(face) else {
         return Vec::new();
     };
-    let ops = collect_pixcake_ops(face, &frame, p);
+    let ops = collect_native_ops(face, &frame, p);
     if ops.is_empty() {
         return Vec::new();
     }
-    let mut tables = Vec::with_capacity((ops.len() + PIXCAKE_MAX_OPS - 1) / PIXCAKE_MAX_OPS);
-    for chunk in ops.chunks(PIXCAKE_MAX_OPS) {
-        tables.push(encode_pixcake_ops_table(
+    let mut tables = Vec::with_capacity((ops.len() + NATIVE_MAX_OPS - 1) / NATIVE_MAX_OPS);
+    for chunk in ops.chunks(NATIVE_MAX_OPS) {
+        tables.push(encode_native_ops_table(
             chunk,
             frame.ex,
             [frame.prot_eyes, frame.prot_nose, frame.prot_mouth],
@@ -1616,13 +1616,13 @@ pub fn build_geometry_tables(
         return Vec::new();
     };
     let mut ops = collect_contour_push_ops(face, &frame, p);
-    ops.extend(collect_pixcake_ops(face, &frame, p));
+    ops.extend(collect_native_ops(face, &frame, p));
     if ops.is_empty() {
         return Vec::new();
     }
-    let mut tables = Vec::with_capacity((ops.len() + PIXCAKE_MAX_OPS - 1) / PIXCAKE_MAX_OPS);
-    for chunk in ops.chunks(PIXCAKE_MAX_OPS) {
-        tables.push(encode_pixcake_ops_table(
+    let mut tables = Vec::with_capacity((ops.len() + NATIVE_MAX_OPS - 1) / NATIVE_MAX_OPS);
+    for chunk in ops.chunks(NATIVE_MAX_OPS) {
+        tables.push(encode_native_ops_table(
             chunk,
             frame.ex,
             [frame.prot_eyes, frame.prot_nose, frame.prot_mouth],
@@ -1659,7 +1659,7 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
         return Vec::new();
     };
     let mut ops = collect_contour_push_ops(face, &frame, p);
-    ops.extend(collect_pixcake_ops(face, &frame, p));
+    ops.extend(collect_native_ops(face, &frame, p));
     if ops.is_empty() {
         return Vec::new();
     }
@@ -1706,16 +1706,16 @@ pub fn build_anchors(face: &Face, p: &LiquifyParams) -> Vec<([f32; 2], [f32; 2])
             }
             let keep = protect_keep(shifted, op.protect_mask);
             let edge = 1.0 - r2;
-            if (op.kind - PIXCAKE_OP_SCALE).abs() < 0.5 {
+            if (op.kind - NATIVE_OP_SCALE).abs() < 0.5 {
                 let forward_s = op.dx_or_strength * edge * edge * keep;
                 shifted = add2(shifted, mul(dvec, forward_s));
-            } else if (op.kind - PIXCAKE_OP_ROTATE).abs() < 0.5 {
+            } else if (op.kind - NATIVE_OP_ROTATE).abs() < 0.5 {
                 let ang = op.dx_or_strength.clamp(-0.22, 0.22) * edge * edge * keep;
                 let (sa, ca) = ang.sin_cos();
                 let rlx = lx * ca - ly * sa - lx;
                 let rly = lx * sa + ly * ca - ly;
                 shifted = add2(shifted, add2(mul(frame.ex, rlx), mul(frame.ey, rly)));
-            } else if (op.kind - PIXCAKE_OP_ANISO_SCALE).abs() < 0.5 {
+            } else if (op.kind - NATIVE_OP_ANISO_SCALE).abs() < 0.5 {
                 let w = edge * edge * keep;
                 let dlx = lx * op.dx_or_strength.clamp(-0.32, 0.32) * w;
                 let dly = ly * op.dy.clamp(-0.32, 0.32) * w;

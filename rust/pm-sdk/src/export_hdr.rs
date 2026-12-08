@@ -1,0 +1,54 @@
+use super::*;
+
+impl Session {
+    pub(crate) fn export_hdr(
+        &mut self,
+        recipe: &Recipe,
+        options: ExportOptions,
+    ) -> Result<ExportResult> {
+        anyhow::ensure!(recipe.params.hdr_enabled, "EXR export requires HDR enabled");
+        anyhow::ensure!(
+            !retouch::enabled_with_dir(&recipe.params, self.config.retouch_models_dir.as_deref()),
+            "HDR export does not yet support active AI retouch composition"
+        );
+        anyhow::ensure!(
+            !overlays::has_active_overlays(&recipe.params),
+            "HDR export does not yet support active overlays"
+        );
+        anyhow::ensure!(
+            !self.tools.is_active(),
+            "HDR export does not yet support active manual tool composition"
+        );
+        let started = Instant::now();
+        self.notify("export", "prepare", 0.05);
+        let params = self.prepare_recipe(recipe, false)?;
+        self.cancel.check()?;
+        self.notify("export", "render", 0.3);
+        let params =
+            masks::strip_halide_vertical_stretch_if_pose(self.doc.analysis.as_deref(), &params);
+        #[cfg(feature = "wgpu-backend")]
+        if self.uses_bounded_export() {
+            return self.export_bounded(recipe, &params, options, started);
+        }
+        let frame =
+            run_with_renderer_retry(self, &params, |engine| engine.export_hdr_f32(&params))?;
+        self.cancel.check()?;
+        self.notify("export", "encode", 0.9);
+        self.cancel.check()?;
+        let operation = self.cancel.operation_stamp();
+        let bytes_written = export_file::encode(
+            &options.path,
+            |file| frame.write_exr_to(file),
+            |temporary| self.cancel.with_current_operation_commit(&operation, || export_file::persist(&options.path, temporary)),
+        )?;
+        self.notify("export", "ready", 1.0);
+        Ok(ExportResult {
+            out_path: options.path.display().to_string(),
+            width: frame.width,
+            height: frame.height,
+            ms: started.elapsed().as_secs_f64() * 1000.0,
+            bytes_written,
+            hdr_color_metadata: Some(frame.color.into()),
+        })
+    }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified v2 portrait/body/hair/hand retouching student trainer & ONNX exporter.
+"""Unified v2 supervised portrait/body/hair/hand retouching trainer & ONNX exporter.
 
 Key upgrades over v1 LightUNet / MaskedFaceUNet:
   1. Backbone: RetouchUNetV2 with Squeeze-and-Excitation channel attention and a
@@ -8,7 +8,7 @@ Key upgrades over v1 LightUNet / MaskedFaceUNet:
   2. Unclamped residual_scale=1.0 (small-std head init) eliminating the 0.1 ceiling
      on high-magnitude edits such as gray-hair darkening (-180 u8) and deep folds.
   3. Anti-shrinkage compound loss: magnitude-weighted active L1 + per-image delta
-     norm matching (drives S/T ratio -> 1.00) + active delta cosine loss + Sobel
+     norm matching (drives prediction/target ratio -> 1.00) + active delta cosine loss + Sobel
      texture gradient loss + strict inactive/negative zero-preservation L1.
   4. EMA weights with warmup + multi-source dataset fusion (real + synthetic aug).
   5. 100% drop-in ONNX ABI parity (4-ch rgb_mask->rgb with exact zero-mask bypass,
@@ -204,7 +204,7 @@ def load_mask_f32(path: Path | None, shape_hw: tuple[int, int]) -> np.ndarray:
 
 
 def discover_source_records(source_dir: Path, weight: float = 1.0, val_frac: float = 0.08, seed: int = 2026) -> tuple[list[dict], list[dict]]:
-    """Load train/val sample records from either v1-filtered/v2-aug layout or schema-2 nested layout."""
+    """Load user-supplied paired images and deterministic train/validation splits."""
     source_dir = source_dir.resolve()
     mp = source_dir / "manifest.json"
     train_recs: list[dict] = []
@@ -220,31 +220,36 @@ def discover_source_records(source_dir: Path, weight: float = 1.0, val_frac: flo
             "weight": float(weight),
         }
 
-    # Layout A: flat input/, target/, masks/ with manifest train/val lists
-    if (source_dir / "input").is_dir() and (source_dir / "target").is_dir():
+    # Layout A: flat input(s)/, target(s)/, masks/ with manifest train/val lists
+    input_dir = source_dir / ("input" if (source_dir / "input").is_dir() else "inputs")
+    target_dir = source_dir / ("target" if (source_dir / "target").is_dir() else "targets")
+    if input_dir.is_dir() and target_dir.is_dir():
         if mp.is_file():
             mf = json.loads(mp.read_text())
+            if "train" not in mf and isinstance(mf.get("train_ids"), list):
+                mf["train"] = mf["train_ids"]
+                mf["val"] = mf.get("val_ids", [])
             if isinstance(mf.get("train"), list):
                 items = mf.get("items", {})
                 for split_name, dst_list in (("train", train_recs), ("val", val_recs)):
                     for key in mf.get(split_name, []):
-                        inp = source_dir / "input" / f"{key}.png"
-                        tgt = source_dir / "target" / f"{key}.png"
+                        inp = input_dir / f"{key}.png"
+                        tgt = target_dir / f"{key}.png"
                         msk = source_dir / "masks" / f"{key}.png"
                         if inp.is_file() and tgt.is_file():
                             is_pos = bool(items.get(key, {}).get("is_positive", True))
                             dst_list.append(make_rec(inp, tgt, msk if msk.is_file() else None, key, is_pos))
                 return train_recs, val_recs
 
-        # Fallback: glob input/*.png and deterministic split
-        keys = sorted(p.stem for p in (source_dir / "input").glob("*.png") if (source_dir / "target" / f"{p.stem}.png").is_file())
+        # Fallback: glob PNG pairs and create a deterministic split
+        keys = sorted(p.stem for p in input_dir.glob("*.png") if (target_dir / f"{p.stem}.png").is_file())
         rng = random.Random(seed)
         rng.shuffle(keys)
         n_val = max(1, int(round(len(keys) * val_frac))) if len(keys) >= 10 else 0
         val_set = set(keys[:n_val])
         for key in keys:
-            inp = source_dir / "input" / f"{key}.png"
-            tgt = source_dir / "target" / f"{key}.png"
+            inp = input_dir / f"{key}.png"
+            tgt = target_dir / f"{key}.png"
             msk = source_dir / "masks" / f"{key}.png"
             rec = make_rec(inp, tgt, msk if msk.is_file() else None, key, True)
             (val_recs if key in val_set else train_recs).append(rec)
@@ -364,8 +369,10 @@ def anti_shrinkage_loss(
     w_cos: float = 0.12,
     w_bg: float = 0.65,
     w_grad: float = 0.08,
+    w_neg: float = 0.90,
+    darken_only_penalty: float = 0.0,
 ) -> torch.Tensor:
-    """Compound loss that preserves exact teacher edit magnitude & direction with strict zero-leak."""
+    """Compound loss that preserves target edit magnitude & direction with strict zero-leak."""
     dt = target - source
     ds = pred - source
     d_abs = dt.abs().amax(dim=1, keepdim=True)
@@ -374,7 +381,7 @@ def anti_shrinkage_loss(
     act = ((d_abs >= act_thr) & (valid > 0.5)).float()
     bg = (1.0 - act) * valid
 
-    # 1. Magnitude-weighted active L1 (gives strongest teacher edits higher priority)
+    # 1. Magnitude-weighted active L1 (gives strongest target edits higher priority)
     err = (pred - target).abs()
     px_w = act * (1.0 + 4.0 * (d_abs / 0.12).clamp(0.0, 2.5))
     px_w_sum = px_w.sum()
@@ -433,6 +440,11 @@ def anti_shrinkage_loss(
     loss_gy = ((py - ty).abs() * vy).sum() / (vy.sum().clamp(min=1.0) * 3.0)
     loss_grad = 0.5 * (loss_gx + loss_gy)
 
+    loss_lift = pred.new_tensor(0.0)
+    if darken_only_penalty > 0.0:
+        dy_pred = 0.299 * ds[:, 0:1] + 0.587 * ds[:, 1:2] + 0.114 * ds[:, 2:3]
+        loss_lift = (F.relu(dy_pred) * valid).sum() / valid.sum().clamp(min=1.0)
+
     return (
         w_act * loss_act
         + 0.40 * loss_peak
@@ -441,7 +453,8 @@ def anti_shrinkage_loss(
         + 0.020 * loss_mag
         + 0.030 * loss_cos
         + w_grad * loss_grad
-        + 0.90 * loss_neg
+        + w_neg * loss_neg
+        + darken_only_penalty * loss_lift
     )
 
 
@@ -523,10 +536,10 @@ def evaluate_val(
             ds6 = np.clip(np.abs(pred - src) * 6.0, 0.0, 1.0)
             for c, (arr, lbl) in enumerate([
                 (src, f"{key[:18]} orig"),
-                (tgt, "teacher"),
+                (tgt, "target"),
                 (pred, f"v2 cos={cos:.2f} r={ratio:.2f}"),
-                (dt6, "teacher delta x6"),
-                (ds6, "student delta x6"),
+                (dt6, "target delta x6"),
+                (ds6, "prediction delta x6"),
             ]):
                 x0 = c * tile
                 draw.text((x0 + 4, y0 + 2), lbl[:32], fill=(235, 235, 240))
@@ -636,6 +649,7 @@ def export_v2_onnx(
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--feature", required=True)
+    ap.add_argument("--run-name", default=None, help="Optional run subdir name under runs/retouch_v2 (defaults to --feature)")
     ap.add_argument("--sources", nargs="+", required=True, help="List of dir[:weight] dataset roots")
     ap.add_argument("--in-ch", type=int, default=4, choices=(3, 4))
     ap.add_argument("--base", type=int, default=32)
@@ -650,6 +664,9 @@ def main() -> None:
     ap.add_argument("--workers", type=int, default=6)
     ap.add_argument("--act-thr-u8", type=float, default=3.0)
     ap.add_argument("--effect-crop-prob", type=float, default=0.80)
+    ap.add_argument("--w-bg", type=float, default=0.65)
+    ap.add_argument("--w-neg", type=float, default=0.90)
+    ap.add_argument("--darken-only-penalty", type=float, default=0.0)
     ap.add_argument("--publish", action="store_true", help="Copy exported ONNX into ml/exports/retouch/<feature>.onnx")
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args()
@@ -680,7 +697,7 @@ def main() -> None:
     if not train_recs:
         raise RuntimeError(f"No training records found for {args.feature}")
 
-    run_dir = RUNS_V2_ROOT / args.feature
+    run_dir = RUNS_V2_ROOT / (args.run_name or args.feature)
     (run_dir / "ckpt").mkdir(parents=True, exist_ok=True)
 
     act_thr = args.act_thr_u8 / 255.0
@@ -736,7 +753,17 @@ def main() -> None:
             inp = torch.cat([x, m], dim=1) if args.in_ch == 4 else x
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
                 pred = model(inp)
-            loss = anti_shrinkage_loss(pred.float(), y, x, m, in_ch=args.in_ch, act_thr=act_thr)
+            loss = anti_shrinkage_loss(
+                pred.float(),
+                y,
+                x,
+                m,
+                in_ch=args.in_ch,
+                act_thr=act_thr,
+                w_bg=args.w_bg,
+                w_neg=args.w_neg,
+                darken_only_penalty=args.darken_only_penalty,
+            )
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

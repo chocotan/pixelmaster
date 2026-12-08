@@ -1,16 +1,17 @@
 use anyhow::{bail, Context, Result};
-use pm_engine::{HalideBackend, ProductHalideEngine};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+mod renderer;
+pub use renderer::RenderBackendKind;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Backend {
-    #[default]
     Auto,
     Cuda,
     Metal,
     Opencl,
+    #[default]
     Cpu,
 }
 
@@ -19,6 +20,7 @@ pub enum Backend {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SdkConfig {
+    /// Retired worker fields retained for JSON ABI compatibility; never used.
     pub runtime_dir: Option<PathBuf>,
     pub worker_path: Option<PathBuf>,
     pub models_dir: Option<PathBuf>,
@@ -27,7 +29,10 @@ pub struct SdkConfig {
     /// None disables disk caching. An explicit directory is session-local.
     pub cache_dir: Option<PathBuf>,
     pub ort_library: Option<PathBuf>,
+    /// CPU by default for analysis/retouch/RawNIND; rendering remains wgpu.
     pub backend: Backend,
+    /// None reads PM_RENDER_BACKEND; absence defaults to wgpu.
+    pub render_backend: Option<RenderBackendKind>,
 }
 impl SdkConfig {
     /// Load config with paths relative to the config file, independently of cwd.
@@ -73,13 +78,13 @@ impl SdkConfig {
             retouch_models_dir: env_path("PM_RETOUCH_MODELS"),
             cache_dir,
             ort_library: env_path("ORT_DYLIB_PATH"),
-            backend: Backend::Auto,
+            backend: Backend::default(),
+            render_backend: None,
         }
     }
     pub(crate) fn normalize(mut self) -> Result<Self> {
+        self.validate_renderer()?;
         for path in [
-            &mut self.runtime_dir,
-            &mut self.worker_path,
             &mut self.models_dir,
             &mut self.retouch_models_dir,
             &mut self.cache_dir,
@@ -94,74 +99,7 @@ impl SdkConfig {
                 }
             }
         }
-        if let Some(p) = &self.runtime_dir {
-            if !p.is_dir() {
-                bail!("runtimeDir is not a directory: {}", p.display());
-            }
-            let manifest = p.join("runtime.json");
-            if manifest.is_file() {
-                let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest)?)?;
-                if doc["sdkAbiVersion"].as_u64() != Some(1) {
-                    bail!("incompatible SDK runtime manifest: {}", manifest.display());
-                }
-            }
-        }
         Ok(self)
-    }
-    pub(crate) fn spawn(&self) -> Result<(ProductHalideEngine, String)> {
-        if let Some(worker) = &self.worker_path {
-            let engine = match self.backend {
-                Backend::Auto => ProductHalideEngine::spawn(worker),
-                Backend::Cuda => {
-                    ProductHalideEngine::spawn_with_backend(worker, HalideBackend::Cuda)
-                }
-                Backend::Metal => {
-                    ProductHalideEngine::spawn_with_backend(worker, HalideBackend::Metal)
-                }
-                Backend::Opencl => {
-                    ProductHalideEngine::spawn_with_backend(worker, HalideBackend::Opencl)
-                }
-                Backend::Cpu => ProductHalideEngine::spawn_with_backend(worker, HalideBackend::Cpu),
-            }
-            .with_context(|| format!("explicit SDK worker {}", worker.display()))?;
-            return Ok((engine, worker.display().to_string()));
-        }
-        let dir = self
-            .runtime_dir
-            .as_ref()
-            .context("set runtimeDir or workerPath in SdkConfig")?;
-        let suffix = std::env::consts::EXE_SUFFIX;
-        let candidates: &[(&str, HalideBackend)] = match self.backend {
-            Backend::Auto => &[
-                ("cuda", HalideBackend::Cuda),
-                ("metal", HalideBackend::Metal),
-                ("opencl", HalideBackend::Opencl),
-                ("cpu", HalideBackend::Cpu),
-            ],
-            Backend::Cuda => &[("cuda", HalideBackend::Cuda)],
-            Backend::Metal => &[("metal", HalideBackend::Metal)],
-            Backend::Opencl => &[("opencl", HalideBackend::Opencl)],
-            Backend::Cpu => &[("cpu", HalideBackend::Cpu)],
-        };
-        let mut errors = Vec::new();
-        for (name, backend) in candidates {
-            let file = format!("pm-halide-worker-{name}{suffix}");
-            for path in [dir.join(&file), dir.join("workers").join(&file)] {
-                if !path.is_file() {
-                    continue;
-                }
-                match ProductHalideEngine::spawn_with_backend(&path, *backend) {
-                    Ok(engine) => return Ok((engine, path.display().to_string())),
-                    Err(error) => errors.push(format!("{}: {error:#}", path.display())),
-                }
-            }
-        }
-        bail!(
-            "no usable {:?} SDK worker under {}: {}",
-            self.backend,
-            dir.display(),
-            errors.join("; ")
-        )
     }
     pub(crate) fn models(&self) -> Result<&Path> {
         self.models_dir

@@ -6,15 +6,14 @@ lightweight multi-scale FPN decoder that matches the exact PixelMaster ONNX runt
   - Input : `input`  [1, 3, 512, 512] float32 (ImageNet normalized RGB)
   - Output: `output` [1, 22, 512, 512] float32 (22-class logits)
 
-Production weights (`models/custom/face_parsing_segnext22.onnx`) may also be trained via the
-official open-source SegNeXt repository (`Visual-Attention-Network/SegNeXt`) using the same
-22-class dataset prepared by `ml/scripts/prepare_face_parsing_22.py`.
+Prepared labels are read from `images/`, `labels/` and a split manifest under the
+user-selected data directory. This implementation trains from random initialization.
 
 Usage:
   CUDA_VISIBLE_DEVICES=0 python3 ml/train/train_face_parsing.py \
     --data-dir ml/data/models/face_parsing/prepared \
     --epochs 40 --batch 16 --lr 3e-4 \
-    --export-onnx models/custom/face_parsing_segnext22.onnx
+    --export-onnx ml/exports/custom/face_parsing_segnext22.onnx
 """
 from __future__ import annotations
 
@@ -167,7 +166,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Train 22-class Face Parsing model & export ONNX.")
     ap.add_argument("--data-dir", type=Path, default=ROOT / "ml/data/models/face_parsing/prepared")
     ap.add_argument("--run-dir", type=Path, default=ROOT / "ml/runs/face_parsing_segnext22")
-    ap.add_argument("--export-onnx", type=Path, default=ROOT / "models/custom/face_parsing_segnext22.onnx")
+    ap.add_argument("--export-onnx", type=Path, default=ROOT / "ml/exports/custom/face_parsing_segnext22.onnx")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--lr", type=float, default=3e-4)

@@ -1,0 +1,78 @@
+{
+  "schema_version": "goliath29-v1",
+  "num_classes": 29,
+  "ignore_index": 255,
+  "classes": [
+    {"id": 0,  "name": "Background",  "rgb": [15, 17, 22]},
+    {"id": 1,  "name": "Apparel",     "rgb": [255, 50, 220]},
+    {"id": 2,  "name": "Eyeglass",    "rgb": [0, 240, 255]},
+    {"id": 3,  "name": "Face_Neck",   "rgb": [255, 205, 170]},
+    {"id": 4,  "name": "Hair",        "rgb": [130, 75, 210]},
+    {"id": 5,  "name": "L_Foot",      "rgb": [255, 255, 120]},
+    {"id": 6,  "name": "L_Hand",      "rgb": [255, 210, 40]},
+    {"id": 7,  "name": "L_LowArm",    "rgb": [240, 150, 90]},
+    {"id": 8,  "name": "L_LowLeg",    "rgb": [60, 240, 100]},
+    {"id": 9,  "name": "L_Shoe",      "rgb": [100, 170, 255]},
+    {"id": 10, "name": "L_Sock",      "rgb": [180, 70, 255]},
+    {"id": 11, "name": "L_UpArm",     "rgb": [220, 125, 75]},
+    {"id": 12, "name": "L_UpLeg",     "rgb": [255, 95, 75]},
+    {"id": 13, "name": "Lower_Cloth", "rgb": [35, 100, 230]},
+    {"id": 14, "name": "R_Foot",      "rgb": [220, 220, 80]},
+    {"id": 15, "name": "R_Hand",      "rgb": [245, 185, 30]},
+    {"id": 16, "name": "R_LowArm",    "rgb": [240, 175, 115]},
+    {"id": 17, "name": "R_LowLeg",    "rgb": [30, 195, 185]},
+    {"id": 18, "name": "R_Shoe",      "rgb": [60, 110, 215]},
+    {"id": 19, "name": "R_Sock",      "rgb": [255, 110, 190]},
+    {"id": 20, "name": "R_UpArm",     "rgb": [220, 150, 95]},
+    {"id": 21, "name": "R_UpLeg",     "rgb": [255, 155, 45]},
+    {"id": 22, "name": "Torso",       "rgb": [250, 180, 145]},
+    {"id": 23, "name": "Upper_Cloth", "rgb": [75, 195, 255]},
+    {"id": 24, "name": "Low_Lip",     "rgb": [235, 45, 100]},
+    {"id": 25, "name": "Up_Lip",      "rgb": [255, 80, 130]},
+    {"id": 26, "name": "Low_Teeth",   "rgb": [255, 250, 110]},
+    {"id": 27, "name": "Up_Teeth",    "rgb": [255, 240, 150]},
+    {"id": 28, "name": "Tongue",      "rgb": [200, 30, 30]}
+  ],
+  "flip_map": [
+    0, 1, 2, 3, 4,
+    14, 15, 16, 17, 18, 19, 20, 21,
+    13,
+    5, 6, 7, 8, 9, 10, 11, 12,
+    22, 23, 24, 25, 26, 27, 28
+  ],
+  "semantic_groups": {
+    "Person": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28],
+    "Clothes": [1, 9, 10, 13, 18, 19, 23],
+    "BodySkin": [5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 20, 21, 22],
+    "FaceNeck": [3],
+    "AllSkin": [3, 5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 20, 21, 22],
+    "Hair": [4],
+    "Legs": [5, 8, 9, 10, 12, 14, 17, 18, 19, 21],
+    "Socks": [10, 19],
+    "Teeth": [26, 27],
+    "Mouth": [24, 25, 26, 27, 28]
+  },
+  "label_encoding": {
+    "dtype": "uint8",
+    "valid_class_ids": [0, 28],
+    "ignore_index": 255,
+    "ignore_loss_rule": "CE, semantic SoftDice and full-distribution KL exclude ignore=255 from numerator and denominator; gradients at every ignored logit are exactly zero. Independent semantic validity=0 also excludes supervision."
+  },
+  "derived_task_schema": "legacy_goliath29_derived",
+  "retouch_contract": "retouch_mask_v1.json",
+  "legacy_body_skin": {
+    "includes_neck": false,
+    "excluded_class": 3,
+    "complete_retouch_v1": false,
+    "neck_resolution": "Class 3 mixes face and neck. A face parser or manual neck partition must supply neck ownership; summing legacy classes cannot produce complete retouch-mask-v1 BodySkin."
+  },
+  "output_schema": {
+    "layout": "NCHW",
+    "dtype": "float32",
+    "semantic_channels": 29,
+    "batch": 1,
+    "temperature": "finite and strictly positive",
+    "reference_order": "inverse warp logits -> stable softmax(logits/T) -> legacy group sum"
+  },
+  "notes": "Single source of truth for Sapiens2 Goliath-29 semantics. Shared soft-task encoding, quality rules and finalization are normative in retouch_mask_v1.json; legacy derived output must retain its distinct schema."
+}

@@ -53,6 +53,11 @@ impl PoseEstimator {
         Ok(Self { session })
     }
 
+    pub fn new_cpu(model_path: &str) -> Result<Self> {
+        let session = crate::session::pm_session_cpu(model_path)?;
+        Ok(Self { session })
+    }
+
     pub fn detect(&mut self, image: &image::RgbImage) -> Result<Vec<PoseInstance>> {
         self.detect_with_limit(image, MAX_PERSONS, CONFIDENCE_THRESHOLD)
     }
@@ -91,22 +96,7 @@ impl PoseEstimator {
     }
 }
 
-impl crate::tensor_boundary::PreparedModelExecutor for PoseEstimator {
-    fn model(&self) -> pm_render_contract::TensorModel {
-        pm_render_contract::TensorModel::Pose
-    }
-
-    fn execute_prepared(
-        &mut self,
-        prepared: pm_engine::PreparedAiInput,
-    ) -> Result<pm_render_contract::SealedTensorBundle> {
-        crate::tensor_boundary::execute_single_input_session(
-            &mut self.session,
-            pm_render_contract::TensorModel::Pose,
-            prepared,
-        )
-    }
-}
+mod executor;
 
 fn prepare_input(image: &image::RgbImage) -> (Array4<f32>, Letterbox) {
     let (width, height) = image.dimensions();

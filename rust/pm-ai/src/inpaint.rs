@@ -518,18 +518,7 @@ fn extract_mask_components(mask: &GrayImage, min_pixels: u32) -> Vec<[u32; 4]> {
     boxes
 }
 
-impl crate::tensor_boundary::PreparedModelExecutor for LamaInpaint {
-    fn model(&self) -> pm_render_contract::TensorModel {
-        pm_render_contract::TensorModel::Lama
-    }
-
-    fn execute_prepared(
-        &mut self,
-        prepared: pm_engine::PreparedAiInput,
-    ) -> Result<pm_render_contract::SealedTensorBundle> {
-        crate::tensor_boundary::execute_lama_session(&mut self.session, prepared)
-    }
-}
+mod executor;
 
 fn model_transform(width: u32, height: u32) -> ModelTransform {
     let scale = SIZE as f32 / width.max(height) as f32;

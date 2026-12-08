@@ -465,6 +465,29 @@ use super::stages::*;
     }
 
     #[test]
+    fn bounded_export_transfer_keeps_cross_tile_clean_neighbors() -> Result<()> {
+        let (w, h) = (1024, 64);
+        let make = |left: [u8; 4], right: [u8; 4]| Frame { width: w, height: h,
+            rgba: (0..w * h).flat_map(|i| if i % w < 512 { left } else { right }).collect(), gpu_ms: 0., mip: 0 };
+        let base = make([55, 38, 30, 255], [180, 140, 115, 255]);
+        let l2 = make([180, 140, 115, 255], [180, 140, 115, 255]);
+        let l3 = make([140, 105, 85, 255], [192, 150, 124, 255]);
+        let full = transfer_l3_after_l2(&base, &l2.rgba, [0, 0], crop_frame(&l3, 0, 0, w, h))?;
+        for x in [0, 512] {
+            let [fx, fy, fw, fh] = render::transfer_region([x, 0, 512, h], [w, h]);
+            let b = crop_frame(&base, fx, fy, fw, fh);
+            let c = crop_frame(&l2, fx, fy, fw, fh);
+            let o = crop_frame(&l3, fx, fy, fw, fh);
+            let padded = transfer_l3_after_l2(&b, &c.rgba, [0, 0], o)?;
+            let tile = crop_frame(&padded, x - fx, 0, 512, h);
+            let expected = crop_frame(&full, x, 0, 512, h);
+            let first = tile.rgba.iter().zip(&expected.rgba).position(|(a, b)| a != b);
+            assert!(first.is_none(), "F/C/O seam at x={x}, first differing byte {first:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn transfer_l3_after_l2_prevents_blemish_double_lift_white_dots() -> Result<()> {
         // 32x32 uniform warm skin (180, 140, 115) with a dark blemish at center (16,16) = (55, 38, 30).
         let (w, h) = (32u32, 32u32);

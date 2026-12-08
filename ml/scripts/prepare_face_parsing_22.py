@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare 22-class face parsing labels from CelebAMask-HQ (plus optional LaPa) for `face_parsing_segnext22`.
+"""Prepare 22-class face parsing labels from official CelebAMask-HQ masks for `face_parsing_segnext22`.
 
 PixelMaster 22-class semantic index contract (matches `models/custom/face_parsing_segnext22.onnx`
 and `rust/pm-ai/src/parser.rs`):
@@ -14,8 +14,8 @@ Note on classes 4/5 (sclera), 19/20 (iris), and 21 (teeth):
   Official CelebAMask-HQ provides `l_eye`, `r_eye`, and `mouth` polygons. This script merges
   all 19 official masks and optionally splits `l_eye/r_eye` into sclera vs iris (by dark-pupil
   luminance clustering inside the eye mask) and `mouth` into oral cavity vs teeth (by bright
-  low-saturation pixel clustering inside the mouth mask). For maximum boundary precision, you
-  may further refine sclera/iris/teeth masks with Segment Anything (SAM / SAM-2).
+  low-saturation pixel clustering inside the mouth mask). These extensions are heuristic
+  labels rather than official annotations; manually review and correct them before training.
 
 Usage:
   python3 ml/scripts/prepare_face_parsing_22.py \

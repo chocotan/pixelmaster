@@ -1,10 +1,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
+if (process.env.CARGO_TARGET_DIR === '') throw new Error('CARGO_TARGET_DIR must not be empty');
 const targetTriple = process.env.CARGO_BUILD_TARGET || '';
-const releaseDir = targetTriple
-  ? path.resolve(__dirname, '../../rust/target', targetTriple, 'release')
-  : path.resolve(__dirname, '../../rust/target/release');
+const targetDir = process.env.CARGO_TARGET_DIR
+  ? path.resolve(process.env.CARGO_TARGET_DIR)
+  : path.resolve(__dirname, '../../rust/target');
+const releaseDir = path.join(targetDir, targetTriple, 'release');
 
 const libName =
   process.platform === 'darwin'

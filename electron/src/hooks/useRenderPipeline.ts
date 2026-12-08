@@ -500,7 +500,7 @@ export function useRenderPipeline({
               Boolean(zoomedRegion) &&
               (!hasAiRetouchParams(nextParams) || colorOnlyDelta || lastRegionMsRef.current <= 600);
             if (zoomedRegion && canDragTiles) {
-              // Single-ROI viewport drag (darktable / PixCake style): render ONE exact
+              // Single-ROI viewport drag (darktable / Native style): render ONE exact
               // visible viewport ROI instead of awaiting 4 sequential 1536px tiles.
               const cell = zoomedRegion.dragTile;
               const tRegStart = performance.now();

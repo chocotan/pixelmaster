@@ -5,11 +5,11 @@ This package loads a Node N-API addon and the shared Rust SDK. It does not impor
 ```js
 const { PixelMaster } = require('@pixelmaster/sdk');
 const sdk = await PixelMaster.create({
-  runtimeDir: '/opt/pixelmaster-sdk/runtime',
+  renderBackend: 'wgpu', // Optional: wgpu is the default build and renderer.
   modelsDir: '/data/models',
   ortLibrary: '/opt/onnxruntime/lib/libonnxruntime.so',
   cacheDir: '/data/pixelmaster-cache',
-  backend: 'auto',
+  backend: 'cpu', // Optional: accepted Linux AI route; rendering remains wgpu GPU.
 });
 try {
   const photo = await sdk.open('/photos/portrait.ARW');
@@ -25,14 +25,14 @@ try {
 }
 ```
 
-Each `sdk.open()` owns an independent native session and worker. Avoid retaining many full-resolution photos simultaneously. Close photos promptly. Calls on a photo are serialized by its native session. Set adjustments/recipe before submitting a render; the wrapper snapshots JSON at submission. Pixel buffers remain valid after a photo is closed.
+Each `sdk.open()` owns an independent native session and in-process renderer. Avoid retaining many full-resolution photos simultaneously. Close photos promptly. Calls on a photo are serialized by its native session. Set adjustments/recipe before submitting a render; the wrapper snapshots JSON at submission. Pixel buffers remain valid after a photo is closed.
 
 `getRecipe()` returns a serializable version-1 recipe; `setRecipe()` replays it. Use `curves`, `localCurves`, and `dcpProfilePath` in the recipe for explicit color processing. A recipe without a DCP profile clears any previously selected profile for that render. `renderRegion()` uses output-canvas coordinates after crop/rotation.
 
-`cancel()` is cooperative: it checks operation boundaries, not individual ONNX/GPU kernels. Call `resetCancellation()` before reusing a cancelled session. `close()` always releases the worker and decoded source. A closed photo rejects further work.
+`cancel()` is cooperative: it checks operation boundaries, not individual ONNX/GPU kernels. Call `resetCancellation()` before reusing a cancelled session. `close()` always releases the renderer and decoded source. A closed photo rejects further work.
 
 `capabilities()` reports SDK/recipe/analysis versions, format, whether cache/models are configured, and missing model files. `AnalysisSummary.hasRetouchPatches` and `warnings` distinguish successful face detection from actual model repair. Basic color/crop/export do not require AI models; call `analyze()` before AI-dependent adjustments when the photo has no cached analysis.
 
-The current prebuilt distribution targets Linux x86-64 and Node with N-API 8 (Node 18+). GPU workers use CUDA → OpenCL → CPU for `backend: 'auto'`; explicit backend/worker requests never silently fall back to another selection. ONNX Runtime itself has one library per process; conflicting `ortLibrary` choices are rejected.
+The current prebuilt distribution targets Linux x86-64 and Node with N-API 8 (Node 18+). Wgpu is compiled and selected by default; first rendering/probing requires a compatible GPU. An explicit `renderBackend` overrides `PM_RENDER_BACKEND`; `halide` is retired and returns an error without fallback. `runtimeDir`/`workerPath` are retained JSON fields but ignored, including stale or absent workers/manifests. `backend` defaults to `'cpu'` for analysis/retouch/RawNIND while rendering stays on wgpu GPU. Explicit `'auto'` is preserved and may fail provider calibration or resource budgets; it is never silently rewritten to CPU. Legacy `cuda`/`metal`/`opencl` selections are rejected. ONNX Runtime itself has one library per process; conflicting `ortLibrary` choices are rejected.
 
 See `index.d.ts` for the public API and `examples/render.cjs` for a complete script.

@@ -5,10 +5,11 @@
   "license": "GPL-3.0-or-later",
   "author": "PixelMaster Contributors <pixelmaster@users.noreply.github.com>",
   "homepage": "https://github.com/chocotan/pixelmaster",
-  "description": "PixelMaster Electron commercial retouching desktop workbench powered by Halide & pm-ai via N-API",
+  "description": "PixelMaster Electron retouching desktop workbench powered by Rust/wgpu and pm-ai via N-API",
   "main": "dist-electron/main.js",
   "scripts": {
-    "build:napi": "cargo build --release --manifest-path ../rust/Cargo.toml -p pm-napi && node scripts/copy-napi.cjs",
+    "build:napi": "cd ../rust && cargo build --release -p pm-napi && node ../electron/scripts/copy-napi.cjs",
+    "build:napi:wgpu": "pnpm run build:napi",
     "dev": "concurrently -k \"vite\" \"tsc -p tsconfig.electron.json && wait-on http://127.0.0.1:5173 && electron .\"",
     "build": "vite build && tsc -p tsconfig.electron.json",
     "dist": "pnpm run build && electron-builder --publish never",
@@ -41,34 +42,11 @@
         ]
       },
       {
-        "from": "runtime",
-        "to": "runtime",
-        "filter": [
-          "pm-halide-worker*"
-        ]
-      },
-      {
         "from": "../config",
         "to": "config",
         "filter": [
           "model-paths.json",
           "model-manifest.json"
-        ]
-      },
-      {
-        "from": "../models",
-        "to": "models",
-        "filter": [
-          "custom/*.onnx",
-          "pretrained/**/*.onnx"
-        ]
-      },
-      {
-        "from": "../ml/exports/retouch",
-        "to": "ml/exports/retouch",
-        "filter": [
-          "*.onnx",
-          "*.onnx.export.json"
         ]
       }
     ],

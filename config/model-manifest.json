@@ -160,30 +160,31 @@
   {
    "id": "body-parsing-convnext29",
    "filename": "body_parsing_convnext29.onnx",
-   "task": "自研轻量 29 类人体语义解析（ConvNeXt-Small + Global Self-Attention FPN v2）",
+   "task": "自研 29 类高分辨率人体语义解析（DINOv2-Base/16 全层全局自注意力 + 多层 DPT + Stride-2 512x384 Refine v4.1）",
    "required": true,
    "source": {
-    "project": "PixelMaster body-parsing-convnext29 (基于开源 ConvNeXt)",
-    "revision": "v2",
-    "url": "https://github.com/facebookresearch/ConvNeXt",
-    "upstream": "https://github.com/facebookresearch/ConvNeXt"
+    "project": "PixelMaster body-parsing-v4.1 (基于开源 Apache-2.0 facebook/dinov2-base)",
+    "revision": "v4.1",
+    "url": "https://github.com/facebookresearch/dinov2",
+    "upstream": "https://huggingface.co/facebook/dinov2-base"
    },
    "artifact": {
-    "bytes": 227510257,
-    "sha256": "50204c393edb8f2a0550bef6ecdd99eb4beb3e5113530403fcb6bc92307c0f6f"
+    "bytes": 368595100,
+    "sha256": "37e59c5ce464b8d5cb243ae7398373404f763132d75c7528433bf6822e856475"
    },
    "compliance": {
-    "codeLicense": "MIT",
-    "modelLicense": "GPL-3.0",
-    "trainingData": "PPR10K + EasyPortrait + ATR + CIHP + FFHQ 公开人像数据集",
+    "codeLicense": "Apache-2.0",
+    "modelLicense": "Apache-2.0",
+    "trainingData": "ATR + CIHP(<=2人) + LIP + PPR10K + EasyPortrait + FFHQ（19.0k 原生 512x384 全身/丝袜精选集）",
     "trainingDataLicense": "遵循公开数据集各自条款",
     "commercialUse": "approved",
     "redistribution": "approved",
     "approval": "approved",
     "evidenceUrls": [
-     "https://github.com/facebookresearch/ConvNeXt"
+     "https://github.com/facebookresearch/dinov2",
+     "https://huggingface.co/facebook/dinov2-base"
     ],
-    "notes": "单文件 217.0 MB FP32 ONNX；输入 768x1024，输出 [1,29,256,192] logits（mIoU29=56.88%, WholePerson=95.55%, Clothes=91.83%, HoleBG=88.46%）。"
+    "notes": "单文件 351.5 MB FP32 ONNX（另有 176.0 MB FP16 归档于 ml/exports/custom/body_parsing_convnext29_fp16.onnx，精度完全无损）；输入 768x1024，输出 [1,29,512,384] 高清 logits（DINOv2-B/16 全 12 层全局注意力 + 19.0k 热启微调；789 图验证集 mIoU29=75.65% (+2.46%), Legs29=69.02% (+1.98%), BodySkin=89.39% (+1.07%), FaceSkin=92.18% (+0.75%), Hair=91.58% (+0.91%), Clothes=93.41% (+0.58%), WholePerson=96.12% (+0.50%), HoleBG=88.67%，RTX 5090 39.0ms）。"
    }
   },
   {
@@ -391,6 +392,64 @@
      "https://github.com/pixelmaster-studio/models"
     ],
     "notes": "可选自研模型：输入 [1,18,256,256] (RGB[-1,1] + 羽化前景人像掩码 + 14通道骨骼热图)，输出 [1,2,256,256] px256 反向位移场，图内显式乘以前景掩码保证背景零畸变。"
+   }
+  },
+  {
+   "id": "pm-landmark-142",
+   "filename": "pm_landmark_142.onnx",
+   "task": "自研 Stage-1 142 点高精度人脸关键点 + 逐点遮挡可见度 + 3D 头部欧拉姿态（EfficientNet-B0 FPN+DSNT）",
+   "required": false,
+   "source": {
+    "project": "PixelMaster pm-landmark-194 (Stage 1 Primary-142)",
+    "revision": "v1",
+    "url": "https://github.com/pixelmaster-studio/models",
+    "upstream": "https://github.com/pixelmaster-studio/models"
+   },
+   "artifact": {
+    "bytes": 24326027,
+    "sha256": "8ab8ef747a56e384cb25aa1f96912238004a1282fa088cf5a548bcb8651aa4c7"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT",
+    "trainingData": "FFHQ + EasyPortrait + LaPa + CelebAMask-HQ + CRHD-3K（38.9k 多姿态/遮挡/棚拍人像）",
+    "trainingDataLicense": "遵循公开数据集各自协议",
+    "commercialUse": "review_required",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/pixelmaster-studio/models"
+    ],
+    "notes": "输入 input [1,3,192,192] ImageNet 归一化 RGB（1.48x 人脸方框），输出 landmarks_142 [1,142,2] ([0,1])、visibility_142 [1,142] ([0,1])、pose_euler [1,3] (pitch/yaw/roll deg)。验证集 NME_iod=1.50% (0.91px), visMAE=0.043, poseMAE=0.84deg，GPU 1.64ms。"
+   }
+  },
+  {
+   "id": "pm-landmark-ext52",
+   "filename": "pm_landmark_ext52.onnx",
+   "task": "自研 Stage-2 52 点额头/发际线/颅顶/太阳穴扩展关键点（MobileNetV3-Large Umeyama 对齐 FPN+DSNT）",
+   "required": false,
+   "source": {
+    "project": "PixelMaster pm-landmark-194 (Stage 2 Extension-52)",
+    "revision": "v1",
+    "url": "https://github.com/pixelmaster-studio/models",
+    "upstream": "https://github.com/pixelmaster-studio/models"
+   },
+   "artifact": {
+    "bytes": 15393216,
+    "sha256": "dc738e91cbd5bcb6c3dca0d8a722eabde0081beeaab323df7caa4b24baf5bf22"
+   },
+   "compliance": {
+    "codeLicense": "MIT",
+    "modelLicense": "MIT",
+    "trainingData": "FFHQ + EasyPortrait + LaPa + CelebAMask-HQ + CRHD-3K（38.9k 多姿态/遮挡/棚拍人像）",
+    "trainingDataLicense": "遵循公开数据集各自协议",
+    "commercialUse": "review_required",
+    "redistribution": "review_required",
+    "approval": "development_only",
+    "evidenceUrls": [
+     "https://github.com/pixelmaster-studio/models"
+    ],
+    "notes": "输入 input [1,3,128,128] ImageNet 归一化 RGB（由主 142 点轮廓 109..141 做 Umeyama 相似变换对齐至 EXT_TARGET_33），输出 landmarks_ext52 [1,52,2] ([0,128] 像素坐标)，与 Stage-1 合并构成 194 点全头颅点位。验证集平均误差 0.97px (NME=1.61%)，GPU 1.13ms。"
    }
   }
  ]

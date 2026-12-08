@@ -1,0 +1,221 @@
+//! Source-owned sidecar host material, revisions, residency and transactional replacement.
+mod snapshot;
+pub(crate) mod private_file_cache;
+mod buffers;
+mod custom_document;
+mod engine;
+mod local_color;
+mod masks;
+mod person_mask;
+pub(crate) mod portrait;
+mod portrait_pose;
+pub(crate) mod repair;
+mod warp_engine;
+#[cfg(test)]
+#[path = "../../tests/warp_build/product_lifecycle.rs"]
+mod warp_product_tests;
+mod warp_runtime;
+use crate::{
+    aux::local_controls::{MaskMetadata, PackedMask},
+    texture_pool::TexturePool,
+    GpuContext,
+};
+use anyhow::{ensure, Result};
+use custom_document::CustomProducer;
+use masks::{reclaim_committed, reclaim_plan, upload_candidates, MaskSlot};
+
+pub(crate) struct SidecarStore {
+    source: Option<(u64, u64)>,
+    revision: u64,
+    ai: MaskSlot,
+    ai_revision: u64,
+    person: person_mask::PersonMask,
+    portrait: portrait::PortraitStore,
+    custom: Option<CustomProducer>,
+    color: local_color::ColorStore,
+    warp: warp_runtime::WarpRuntime,
+    repair: repair::RepairStore,
+}
+impl Default for SidecarStore {
+    fn default() -> Self {
+        Self {
+            source: None,
+            revision: 0,
+            ai: MaskSlot::fallback(),
+            ai_revision: 0,
+            person: person_mask::PersonMask::default(),
+            portrait: portrait::PortraitStore::default(),
+            custom: None,
+            color: local_color::ColorStore::default(),
+            warp: warp_runtime::WarpRuntime::default(),
+            repair: repair::RepairStore::default(),
+        }
+    }
+}
+impl SidecarStore {
+    pub fn revision(&self) -> ((u64, u64), u64) {
+        (self.source.unwrap_or_default(), self.revision)
+    }
+    pub fn gpu_bytes(&self) -> u64 {
+        self.ai.bytes()
+            + self.portrait.bytes()
+            + self.custom.as_ref().map_or(0, CustomProducer::bytes)
+            + self.color.bytes()
+            + self.repair.bytes()
+    }
+    pub fn reset(&mut self, source: (u64, u64), pool: &mut TexturePool) -> Result<()> {
+        self.trim(pool)?;
+        self.warp.slot.reset(source.0, pool)?;
+        self.source = Some(source);
+        self.revision = 0;
+        self.ai = MaskSlot::fallback();
+        self.ai_revision = 0;
+        self.person = person_mask::PersonMask::default();
+        self.portrait = portrait::PortraitStore::default();
+        self.custom = None;
+        self.color = local_color::ColorStore::default();
+        self.repair = repair::RepairStore::default();
+        Ok(())
+    }
+    pub fn trim(&mut self, pool: &mut TexturePool) -> Result<()> {
+        self.person.trim(pool);
+        self.portrait.trim();
+        self.warp.slot.trim(pool);
+        self.color.trim();
+        self.repair.gpu = None;
+        self.ai.gpu = None;
+        if let Some(custom) = &mut self.custom {
+            custom.trim();
+        }
+        pool.reserve_sidecars(0)
+    }
+    fn pending_mask_bytes(&self) -> u64 {
+        self.ai.pending_bytes() + self.portrait.pending_mask_bytes()
+            + match &self.custom {
+                Some(CustomProducer::Bank(bank)) => bank.pending_bytes(),
+                _ => 0,
+            }
+    }
+    #[cfg(test)]
+    pub fn replace(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        metadata: MaskMetadata,
+        bytes: &[u8],
+        custom: bool,
+    ) -> Result<()> {
+        self.replace_cached(ctx, pool, metadata, bytes, custom, None)
+    }
+    pub(super) fn replace_cached(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        metadata: MaskMetadata,
+        bytes: &[u8],
+        custom: bool,
+        cache: Option<&mut crate::graph::cache::NodeHashCache>,
+    ) -> Result<()> {
+        ensure!(self.source.is_some(), "mask bank requires a loaded source");
+        ensure!(
+            custom || matches!(metadata.channels, 1 | 20 | 48 | 68),
+            "local mask bank layout requires 1, 20, 48 or 68 channels"
+        );
+        let required = metadata.packed_byte_len()?;
+        ensure!(
+            required <= u64::from(ctx.device.limits().max_storage_buffer_binding_size)
+                && required <= ctx.device.limits().max_buffer_size,
+            "mask exceeds adapter storage capacity"
+        );
+        let mut candidate = MaskSlot::candidate(metadata, bytes, custom)?;
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("sidecar revision exhausted"))?;
+        let ai_revision = if custom {
+            self.ai_revision
+        } else {
+            self.ai_revision
+                .checked_add(1)
+                .ok_or_else(|| anyhow::anyhow!("AI mask revision exhausted"))?
+        };
+        let old = self.gpu_bytes();
+        let replaced_pending = if custom {
+            match &self.custom {
+                Some(CustomProducer::Bank(bank)) => bank.pending_bytes(),
+                _ => 0,
+            }
+        } else { self.ai.pending_bytes() };
+        let person_bytes = if custom { 0 } else { self.person.replacement_bytes(ctx, metadata)? };
+        let reclaim = reclaim_plan(pool, cache.as_deref(), old,
+            required + self.pending_mask_bytes() - replaced_pending + person_bytes)?;
+        if reclaim > 0 {
+            ctx.check()?;
+            // Host publication already supports lazy residency after trim; never evict on upload failure.
+            if custom {
+                self.custom = Some(CustomProducer::Bank(candidate));
+            } else {
+                self.ai = candidate;
+                self.ai_revision = ai_revision;
+                self.person.commit(Default::default(), pool);
+            }
+            self.revision = revision;
+            pool.reserve_sidecars(self.gpu_bytes()).expect("host commit only releases residency");
+            reclaim_committed(cache, pool, reclaim);
+            return Ok(());
+        }
+        candidate.gpu = Some(upload_candidates(ctx, pool, old, &[&candidate])?.remove(0));
+        let person = if custom {
+            None
+        } else {
+            match self
+                .person
+                .candidate(ctx, pool, self.source.unwrap(), ai_revision, &candidate)
+            {
+                Ok(person) => Some(person),
+                Err(error) => {
+                    pool.reserve_sidecars(old)?;
+                    return Err(error);
+                }
+            }
+        };
+        if custom {
+            self.custom = Some(CustomProducer::Bank(candidate));
+        } else {
+            self.ai = candidate;
+            self.ai_revision = ai_revision;
+            self.person.commit(person.unwrap(), pool);
+        }
+        self.revision = revision;
+        pool.reserve_sidecars(self.gpu_bytes())?;
+        Ok(())
+    }
+    pub fn ensure_resident(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        source: (u64, u64),
+    ) -> Result<()> {
+        ensure!(
+            self.source == Some(source),
+            "sidecars belong to another source revision"
+        );
+        self.ensure_ai(ctx, pool)?;
+        let old = self.gpu_bytes();
+        if let Some(custom) = &mut self.custom {
+            custom.ensure(ctx, pool, old, &self.ai, self.ai_revision)?;
+        }
+        pool.reserve_sidecars(self.gpu_bytes())?;
+        Ok(())
+    }
+    pub fn masks(&self) -> (PackedMask<'_>, Option<PackedMask<'_>>) {
+        (
+            self.ai.packed(),
+            self.custom.as_ref().map(CustomProducer::packed),
+        )
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/local_product/rollback.rs"]
+mod tests;

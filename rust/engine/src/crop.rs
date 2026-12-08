@@ -2,7 +2,7 @@
 //! Adapted geometry conventions from LightCraft geom/crop.rs and pipeline/geometry.rs,
 //! commit b70ae1741e8236757377ca85eecaafb8788a82ab (MIT).
 //! Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.
-//! See docs/third-party/lightcraft-LICENSE-MIT.txt.
+//! See docs/technical/licenses/algorithm-MIT.txt.
 use serde::{Deserialize, Serialize};
 
 pub const CROP_ACTIVE: usize = 1770;

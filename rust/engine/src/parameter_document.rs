@@ -41,7 +41,7 @@ pub(crate) fn typed_params(document: &Value) -> anyhow::Result<AdjustParams> {
     let params: AdjustParams = serde_json::from_value(known)?;
     params.crop.validate(crate::crop::SourceSize { width: 1, height: 1 })
         .map_err(anyhow::Error::msg)?;
-    crate::halide_params::validate_finite_params(&params)?;
+    crate::render_params::validate_finite_params(&params)?;
     Ok(params)
 }
 

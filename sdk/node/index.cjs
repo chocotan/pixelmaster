@@ -48,6 +48,27 @@ class Photo {
     this.closed = false;
   }
   assertOpen() { if (this.closed || this.owner.closed) throw new Error('SDK photo is closed'); }
+  async capabilities() {
+    this.assertOpen();
+    return JSON.parse(await this.bridge.capabilitiesJson());
+  }
+  async revisionSnapshot() {
+    this.assertOpen();
+    if (typeof this.bridge.revisionSnapshotJson !== 'function') throw new Error('Revision snapshots are unsupported by this native addon');
+    return JSON.parse(await this.bridge.revisionSnapshotJson());
+  }
+  cancellationState() {
+    this.assertOpen();
+    if (typeof this.bridge.cancellationState !== 'function') throw new Error('Cancellation state is unsupported by this native addon');
+    return this.bridge.cancellationState();
+  }
+  /** Error-first native callback; replacing/clearing it retains no wrapper listener. */
+  onProgress(callback) {
+    this.assertOpen();
+    if (callback !== null && typeof callback !== 'function') throw new TypeError('Progress callback must be a function or null');
+    if (typeof this.bridge.setProgressCallback !== 'function') throw new Error('Progress callbacks are unsupported by this native addon');
+    this.bridge.setProgressCallback(callback);
+  }
   async analyze(options = {}) {
     this.assertOpen();
     const result = await this.bridge.analyzeCurrentPhoto(Boolean(options.force));
@@ -75,8 +96,8 @@ class Photo {
   async export(options) {
     this.assertOpen();
     const ext = path.extname(options.path).slice(1).toLowerCase();
-    const format = options.format || ({jpg:'jpg',jpeg:'jpg',png:'png',tif:'tiff',tiff:'tiff'})[ext];
-    if (!format) throw new Error('Specify export format jpg, png or tiff');
+    const format = options.format || ({jpg:'jpg',jpeg:'jpg',png:'png',tif:'tiff',tiff:'tiff',exr:'exr'})[ext];
+    if (!format) throw new Error('Specify export format jpg, png, tiff or exr');
     return this.bridge.exportRecipe(JSON.stringify(this.recipe), JSON.stringify({path:path.resolve(options.path),format,quality:options.quality ?? 95}));
   }
   async applyCustomMasks(document, crop) {
@@ -92,8 +113,12 @@ class Photo {
   async close() {
     if (this.closed) return;
     this.closed = true;
-    try { await this.bridge.close(); }
-    finally { this.owner.photos.delete(this); }
+    try {
+      if (typeof this.bridge.setProgressCallback === 'function') this.bridge.setProgressCallback(null);
+    } finally {
+      try { await this.bridge.close(); }
+      finally { this.owner.photos.delete(this); }
+    }
   }
 }
 module.exports = { PixelMaster };

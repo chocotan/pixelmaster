@@ -101,7 +101,7 @@ export function useManualTools({
     (pushOverlay: boolean) => {
       const eng = localLiquifyRef.current;
       const base = liquifyBaseFrameRef.current;
-      const ui = editorStore.getState().turingUi;
+      const ui = editorStore.getState().editorUi;
       if (base && eng.width > 0 && eng.height > 0) {
         if (liquifyCompareHeldRef.current) {
           setLiveGpuPreview({ warpGrid: null, warpBase: base });
@@ -276,7 +276,7 @@ export function useManualTools({
             localLiquifyRef.current.syncFromBackend(
               grid,
               ov,
-              st.pinEdges ?? editorStore.getState().turingUi.liquifyPinEdges,
+              st.pinEdges ?? editorStore.getState().editorUi.liquifyPinEdges,
               { width: st.width, height: st.height },
             );
             clearRegionTiles();
@@ -544,7 +544,7 @@ export function useManualTools({
           localLiquifyRef.current.syncFromBackend(
             grid,
             ov,
-            st.pinEdges ?? editorStore.getState().turingUi.liquifyPinEdges,
+            st.pinEdges ?? editorStore.getState().editorUi.liquifyPinEdges,
             { width: st.width, height: st.height },
           );
           pushLocalLiquifyGpuFrame(true);
@@ -664,7 +664,7 @@ export function useManualTools({
         const op = {
           kind: 'spotHeal',
           source: [nx, ny],
-          radius: Math.max(0.005, s.turingUi.repairSize / 1400),
+          radius: Math.max(0.005, s.editorUi.repairSize / 1400),
         };
         await window.pixelmaster.applyRemove(JSON.stringify(op));
         if (epoch !== photoEpoch.current) return;

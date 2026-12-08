@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { SlidersHorizontal, Wand2 } from 'lucide-react';
 import type { AdjustParams, AiAnalysisSummary } from '../../types/editor';
-import { type TuringUiState } from '../../state/turingUiState';
+import { type EditorUiState } from '../../state/editorUiState';
 import {
   collectControlDefaults,
   collectSectionDefaults,
@@ -16,7 +16,7 @@ import {
   type PortraitSectionDef,
 } from '../../schema/portraitSchema';
 import { applyFacialPreset, FACIAL_PRESETS } from '../../schema/facialPresets';
-import { LinkedPairSlider, ResetSlider, TuringSwitch } from '../ResetSlider';
+import { LinkedPairSlider, ResetSlider, EditorSwitch } from '../ResetSlider';
 import { AccordionSection, ClearSectionIcon } from './InspectorCommon';
 
 interface PortraitTabProps {
@@ -24,8 +24,8 @@ interface PortraitTabProps {
   aiSummary: AiAnalysisSummary | null;
   aiBusy: boolean;
   hasPhoto: boolean;
-  turingUi: TuringUiState;
-  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
+  editorUi: EditorUiState;
+  onUpdateEditorUi: (patch: Partial<EditorUiState>) => void;
   onParamsChange: (next: AdjustParams, commit: boolean, field?: string) => void;
   onRunAiAnalysis: () => void;
 }
@@ -78,8 +78,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
     aiSummary,
     aiBusy,
     hasPhoto,
-    turingUi,
-    onUpdateTuringUi,
+    editorUi,
+    onUpdateEditorUi,
     onParamsChange,
     onRunAiAnalysis,
   }) => {
@@ -393,7 +393,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
 
       if (ctrl.kind === 'switch') {
         return (
-          <TuringSwitch
+          <EditorSwitch
             key={ctrl.key}
             label={ctrl.label}
             hint={ctrl.hint}
@@ -630,7 +630,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
           <div className="space-y-0.5">{activeFaceTab.controls.map(renderControl)}</div>
 
           <div className="pt-1.5 mt-1 border-t border-pm-border">
-            <TuringSwitch
+            <EditorSwitch
               label="对称液化"
               hint="自动对称修正左右脸颊与五官比例"
               checked={params.symLiquify > 0.5}

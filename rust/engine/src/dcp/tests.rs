@@ -125,12 +125,10 @@ use super::*;
     }
 
     #[test]
-    fn parses_real_rawtherapee_sony_dcp_if_present() {
-        let path = Path::new("/home/choco/Downloads/RawTherapee/rtdata/dcpprofiles/SONY ILCE-7M4.dcp");
-        if !path.is_file() {
-            return;
-        }
-        let prof = load_dcp(path).unwrap();
+    #[ignore = "requires PM_DCP_TEST_PROFILE external camera profile"]
+    fn parses_external_rawtherapee_sony_dcp() {
+        let path = std::env::var_os("PM_DCP_TEST_PROFILE").expect("set PM_DCP_TEST_PROFILE");
+        let prof = load_dcp(Path::new(&path)).unwrap();
         assert!(camera_model_matches(&prof.camera_model, "SONY", "ILCE-7M4"));
         assert!(prof.color_matrix[0].is_some());
     }

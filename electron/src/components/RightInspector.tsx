@@ -186,9 +186,9 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
   const dcpProfiles = useEditorStore((s) => s.dcpProfiles);
   const dcpDirs = useEditorStore((s) => s.dcpDirs);
   const dcpBusy = useEditorStore((s) => s.dcpBusy);
-  const turingUi = useEditorStore((s) => s.turingUi);
+  const editorUi = useEditorStore((s) => s.editorUi);
   const repairStatus = useEditorStore((s) => s.repairStatus);
-  const onUpdateTuringUi = editorActions.updateTuringUi;
+  const onUpdateEditorUi = editorActions.updateEditorUi;
   const onTogglePointPicking = () => editorActions.setPointPicking((p) => !p);
   const onActivateRepairTool = () => editorActions.setCanvasTool('remove');
   const [collapsed, setCollapsed] = React.useState(false);
@@ -218,7 +218,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                 dcpProfiles={dcpProfiles}
                 dcpDirs={dcpDirs}
                 dcpBusy={dcpBusy}
-                turingUi={turingUi}
+                editorUi={editorUi}
                 onSubModeChange={onAdjustSubModeChange}
                 onRunAiAnalysis={onRunAiAnalysis}
                 onPreviewAiMaskOverlay={onPreviewAiMaskOverlay}
@@ -235,7 +235,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                 onCommitDirectGeometry={onCommitDirectGeometry}
                 onLocalCurveRecordChange={onLocalCurveRecordChange}
                 onToggleMaskOverlay={onToggleMaskOverlay}
-                onUpdateTuringUi={onUpdateTuringUi}
+                onUpdateEditorUi={onUpdateEditorUi}
                 onTogglePointPicking={onTogglePointPicking}
                 onParamsChange={onParamsChange}
                 onCurvesChange={onCurvesChange}
@@ -254,8 +254,8 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                 aiSummary={aiSummary}
                 aiBusy={aiBusy}
                 hasPhoto={hasPhoto}
-                turingUi={turingUi}
-                onUpdateTuringUi={onUpdateTuringUi}
+                editorUi={editorUi}
+                onUpdateEditorUi={onUpdateEditorUi}
                 onParamsChange={onParamsChange}
                 onRunAiAnalysis={onRunAiAnalysis}
               />
@@ -270,8 +270,8 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
 
             {tab === 'background' && (
               <BackgroundTab
-                turingUi={turingUi}
-                onUpdateTuringUi={onUpdateTuringUi}
+                editorUi={editorUi}
+                onUpdateEditorUi={onUpdateEditorUi}
                 onOpenBgBrush={onActivateRepairTool}
               />
             )}
@@ -282,8 +282,8 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                   params={params}
                   activeMeta={activeMeta}
                   hasPhoto={hasPhoto}
-                  turingUi={turingUi}
-                  onUpdateTuringUi={onUpdateTuringUi}
+                  editorUi={editorUi}
+                  onUpdateEditorUi={onUpdateEditorUi}
                   onParamsChange={onParamsChange}
                   onAutoStraighten={onAutoStraighten}
                   onAutoPerspective={onAutoPerspective}
@@ -298,10 +298,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
               <Suspense fallback={<div className="p-4 text-xs text-pm-text-muted">加载 AI 创意...</div>}>
                 <AiCreativeTab
                   hasPhoto={hasPhoto}
-                  turingUi={turingUi}
+                  editorUi={editorUi}
                   aiState={aiCreativeState}
                   repairStatus={repairStatus}
-                  onUpdateTuringUi={onUpdateTuringUi}
+                  onUpdateEditorUi={onUpdateEditorUi}
                   onSelectMode={onAiCreativeSelectMode}
                   onEraseObject={onAiCreativeEraseObject}
                   onClearSelection={onAiCreativeClearSelection}

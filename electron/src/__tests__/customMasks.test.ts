@@ -7,8 +7,8 @@ import {
   readRecordValues,
   resolveActiveLocalRecord,
   serializeCustomMaskDocumentForCrop,
-  TURING_ALL_PEOPLE_SEMANTICS,
-  TURING_SINGLE_FACE_SEMANTICS,
+  EDITOR_ALL_PEOPLE_SEMANTICS,
+  EDITOR_SINGLE_FACE_SEMANTICS,
   writeRecordValue,
 } from '../state/customMasks';
 
@@ -41,12 +41,12 @@ function stubLocalParams(): AdjustParams {
   } as unknown as AdjustParams;
 }
 
-describe('customMasks Turing alignment & engine mapping', () => {
-  it('exposes Turing 13 all-people parts and 12 single-face parts', () => {
-    expect(TURING_ALL_PEOPLE_SEMANTICS).toHaveLength(13);
-    expect(TURING_SINGLE_FACE_SEMANTICS).toHaveLength(12);
-    expect(TURING_ALL_PEOPLE_SEMANTICS[0]).toEqual({ semantic: 0, label: '所有人' });
-    expect(TURING_SINGLE_FACE_SEMANTICS[0]).toEqual({ semantic: 0, label: '整个人' });
+describe('customMasks Reference alignment & engine mapping', () => {
+  it('exposes Reference 13 all-people parts and 12 single-face parts', () => {
+    expect(EDITOR_ALL_PEOPLE_SEMANTICS).toHaveLength(13);
+    expect(EDITOR_SINGLE_FACE_SEMANTICS).toHaveLength(12);
+    expect(EDITOR_ALL_PEOPLE_SEMANTICS[0]).toEqual({ semantic: 0, label: '所有人' });
+    expect(EDITOR_SINGLE_FACE_SEMANTICS[0]).toEqual({ semantic: 0, label: '整个人' });
   });
 
   it('maps main/other/custom selections to expected Halide record indices', () => {

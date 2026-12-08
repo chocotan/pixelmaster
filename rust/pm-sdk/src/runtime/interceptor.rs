@@ -57,10 +57,7 @@ impl RenderInterceptor for CancelGuardInterceptor {
         "cancel_guard"
     }
     fn before_render(&self, _ctx: &RenderContext) -> Result<()> {
-        if self.token.is_cancelled() {
-            anyhow::bail!("SDK operation cancelled");
-        }
-        Ok(())
+        self.token.check()
     }
 }
 

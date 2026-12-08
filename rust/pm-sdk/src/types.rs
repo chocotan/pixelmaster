@@ -6,6 +6,59 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub const SDK_ABI_VERSION: u32 = 1;
 pub const RECIPE_VERSION: u32 = 1;
+/// Backend-atomic accepted state plus fields actually owned by this exclusive Session.
+/// Payload keys are process-local content identities, not cross-domain revision numbers.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionRevisionSnapshot {
+    pub backend: Option<pm_engine::backend::snapshot::BackendRevisionSnapshot>,
+    pub sdk: SdkOwnedSnapshot,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SdkOwnedSnapshot {
+    pub scope: String,
+    pub source_path: Option<PathBuf>,
+    pub source_stamp: Option<(u64, std::time::SystemTime)>,
+    pub analysis_payload_key: Option<String>,
+    pub retouch_revision: u64,
+    pub manual_repair_revision: u64,
+    pub manual_liquify_revision: u64,
+    pub retouch: RetouchSnapshot,
+    /// None when the SDK-owned RAW AI path has no accepted publication.
+    pub raw: Option<OwnedRawSnapshot>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnedRawSnapshot {
+    pub scope: String,
+    pub transaction: pm_render_contract::AiTransaction,
+    pub raw: pm_render_contract::MappingDescriptor,
+    pub metadata: pm_render_contract::BayerMetadata,
+    pub model_identity: serde_json::Value,
+    pub model_session: u64,
+    pub weights_sha256: [u8; 32],
+    pub accepted_content: (u64, u64, u64),
+    pub accepted_auxiliary: u64,
+    pub amount: f32,
+    pub dcp_key: String,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetouchSnapshot {
+    pub cache_payload_key: String,
+    pub models: Vec<RetouchModelSnapshot>,
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetouchModelSnapshot {
+    pub id: String,
+    pub weights_sha256: String,
+    pub report_sha256: String,
+    pub provider: Option<String>,
+    pub session_loaded: bool,
+}
+
 pub const SDK_VERSION: &str = env!("CARGO_PKG_VERSION");
 fn identity_curves() -> CurveBank {
     std::array::from_fn(|_| vec![(0.0, 0.0), (1.0, 1.0)])
@@ -54,6 +107,7 @@ impl Recipe {
                 RECIPE_VERSION
             );
         }
+        crate::retouch::validate_strengths(&self.params)?;
         for degree in crate::retouch::degrees(&self.params) {
             if !degree.is_finite() || !(0.0..=100.0).contains(&degree) {
                 bail!("AI retouch strengths must be finite in [0,100]");
@@ -194,6 +248,26 @@ pub struct OverlayFrame {
     pub height: u32,
     pub rgba: Vec<u8>,
 }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HdrColorMetadata {
+    pub primaries: [[f32; 2]; 3],
+    pub white_xy: [f32; 2],
+    pub reference_white_nits: f32,
+    pub peak_linear: f32,
+    pub transfer: String,
+}
+impl From<pm_engine::hdr::HdrColorMetadata> for HdrColorMetadata {
+    fn from(color: pm_engine::hdr::HdrColorMetadata) -> Self {
+        Self {
+            primaries: color.primaries,
+            white_xy: color.white_xy,
+            reference_white_nits: color.reference_white_nits,
+            peak_linear: color.peak_linear,
+            transfer: color.transfer.into(),
+        }
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResult {
@@ -202,8 +276,31 @@ pub struct ExportResult {
     pub height: u32,
     pub ms: f64,
     pub bytes_written: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr_color_metadata: Option<HdrColorMetadata>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HdrExportCapabilities {
+    pub pixel_format: String,
+    pub color_space: String,
+    pub reference_white_nits: f32,
+    pub alpha_mode: String,
+    pub source_decode_pixel_format: String,
+    pub preview: bool,
+    pub supported_scopes: Vec<String>,
+    pub limitations: Vec<String>,
+}
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderBackendCapability {
+    pub backend: String,
+    /// Compile-time availability, not a device probe or a promise of readiness.
+    pub compiled: bool,
+    pub supported_scopes: Vec<String>,
+    pub limitations: Vec<String>,
+}
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Capabilities {
@@ -215,6 +312,11 @@ pub struct Capabilities {
     pub analysis_revision: String,
     pub pixel_format: String,
     pub color_space: String,
+    pub export_formats: Vec<String>,
+    pub hdr_export: HdrExportCapabilities,
+    /// Only the identity already observed by this session; None while lazy/closed.
+    pub renderer_identity: Option<pm_render_contract::GpuIdentity>,
+    pub render_backends: Vec<RenderBackendCapability>,
     pub models_configured: bool,
     pub cache_enabled: bool,
     pub missing_models: Vec<String>,

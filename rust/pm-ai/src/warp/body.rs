@@ -1,5 +1,5 @@
 use super::*;
-use super::face::encode_pixcake_ops_table;
+use super::face::encode_native_ops_table;
 
 pub fn build_body_geometry_tables(
     pose: &crate::pose::PoseInstance,
@@ -53,7 +53,7 @@ pub fn build_body_geometry_tables(
             let edge_pt = add2(center_mid, mul(right, side * half_span));
             let delta = mul(right, -side * push_frac * body_w * strength);
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: edge_pt,
                 rx,
                 ry,
@@ -96,7 +96,7 @@ pub fn build_body_geometry_tables(
                         let edge = add2(arm_mid, mul(arm_perp, side * half_a));
                         let delta = mul(arm_perp, -side * 0.038 * body_w * slim_s);
                         ops.push(WarpOp {
-                            kind: PIXCAKE_OP_PUSH,
+                            kind: NATIVE_OP_PUSH,
                             center: edge,
                             rx: (arm_len * 0.34).max(half_a * 1.15),
                             ry: (arm_len * 0.34).max(half_a * 1.15),
@@ -164,7 +164,7 @@ pub fn build_body_geometry_tables(
             let edge_pt = add2(mid_hip, mul(right, side * hip_w * 0.62));
             let delta = add2(mul(right, side * 0.085 * body_w * hip_s), mul(down, -0.025 * torso_h * hip_s));
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: edge_pt,
                 rx,
                 ry,
@@ -191,7 +191,7 @@ pub fn build_body_geometry_tables(
                     let edge = add2(mid, mul(leg_perp, side * half_t));
                     let delta = mul(leg_perp, -side * 0.065 * body_w * thigh_s);
                     ops.push(WarpOp {
-                        kind: PIXCAKE_OP_PUSH,
+                        kind: NATIVE_OP_PUSH,
                         center: edge,
                         rx: (half_t * 1.25).max(seg_len * 0.22),
                         ry: seg_len * 0.46,
@@ -216,7 +216,7 @@ pub fn build_body_geometry_tables(
                     let edge = add2(mid, mul(leg_perp, side * half_c));
                     let delta = mul(leg_perp, -side * 0.052 * body_w * calf_s);
                     ops.push(WarpOp {
-                        kind: PIXCAKE_OP_PUSH,
+                        kind: NATIVE_OP_PUSH,
                         center: edge,
                         rx: (half_c * 1.25).max(seg_len * 0.20),
                         ry: seg_len * 0.44,
@@ -242,7 +242,7 @@ pub fn build_body_geometry_tables(
                     let edge = add2(knee, mul(leg_perp, side * half_k));
                     let delta = mul(leg_perp, -side * 0.036 * body_w * bridge_s);
                     ops.push(WarpOp {
-                        kind: PIXCAKE_OP_PUSH,
+                        kind: NATIVE_OP_PUSH,
                         center: edge,
                         rx: half_k * 1.15,
                         ry: seg_len * 0.24,
@@ -271,7 +271,7 @@ pub fn build_body_geometry_tables(
                         let edge = add2(arm_mid, mul(arm_perp, side * half_a));
                         let delta = mul(arm_perp, -side * 0.048 * body_w * arm_s);
                         ops.push(WarpOp {
-                            kind: PIXCAKE_OP_PUSH,
+                            kind: NATIVE_OP_PUSH,
                             center: edge,
                             rx: (arm_len * 0.36).max(half_a * 1.2),
                             ry: (arm_len * 0.36).max(half_a * 1.2),
@@ -296,7 +296,7 @@ pub fn build_body_geometry_tables(
     if lh_s.abs() > 1e-4 {
         let head_r = (body_w * 0.42).max(neck_h * 0.72);
         ops.push(WarpOp {
-            kind: PIXCAKE_OP_SCALE,
+            kind: NATIVE_OP_SCALE,
             center: add2(head_center, mul(down, -0.06 * neck_h)),
             rx: head_r,
             ry: head_r * 1.12,
@@ -313,7 +313,7 @@ pub fn build_body_geometry_tables(
         let shift = nl_s * 0.032 * torso_h;
         let up_d = mul(down, -shift);
         ops.push(WarpOp {
-            kind: PIXCAKE_OP_PUSH,
+            kind: NATIVE_OP_PUSH,
             center: head_center,
             rx: body_w * 0.44,
             ry: neck_h * 0.78,
@@ -323,7 +323,7 @@ pub fn build_body_geometry_tables(
         });
         let dn_d = mul(down, shift * 0.55);
         ops.push(WarpOp {
-            kind: PIXCAKE_OP_PUSH,
+            kind: NATIVE_OP_PUSH,
             center: mid_sh,
             rx: sh_w * 0.58,
             ry: torso_h * 0.20,
@@ -346,7 +346,7 @@ pub fn build_body_geometry_tables(
         for sh_pt in [ls, rs] {
             let trap = add2(mid_sh, mul(sub(sh_pt, mid_sh), 0.55));
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: trap,
                 rx: sh_w * 0.28,
                 ry: torso_h * 0.18,
@@ -364,7 +364,7 @@ pub fn build_body_geometry_tables(
         for (sh_pt, sx) in [(ls, -1.0f32), (rs, 1.0f32)] {
             let trap = add2(mid_sh, mul(sub(sh_pt, mid_sh), 0.48));
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: trap,
                 rx: sh_w * 0.24,
                 ry: torso_h * 0.16,
@@ -374,7 +374,7 @@ pub fn build_body_geometry_tables(
             });
             let lift = add2(mul(down, -0.038 * torso_h * rs_s), mul(right, sx * 0.028 * sh_w * rs_s));
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: sh_pt,
                 rx: sh_w * 0.26,
                 ry: torso_h * 0.18,
@@ -406,7 +406,7 @@ pub fn build_body_geometry_tables(
             let chest_pt = add2(chest_mid, mul(right, side * sh_w * 0.24));
             if ce_s.abs() > 1e-4 {
                 ops.push(WarpOp {
-                    kind: PIXCAKE_OP_SCALE,
+                    kind: NATIVE_OP_SCALE,
                     center: chest_pt,
                     rx: (sh_w * 0.28).max(10.0),
                     ry: (torso_h * 0.22).max(10.0),
@@ -418,7 +418,7 @@ pub fn build_body_geometry_tables(
             if cl_s > 1e-4 {
                 let lift = mul(down, -0.042 * torso_h * cl_s);
                 ops.push(WarpOp {
-                    kind: PIXCAKE_OP_PUSH,
+                    kind: NATIVE_OP_PUSH,
                     center: chest_pt,
                     rx: (sh_w * 0.28).max(10.0),
                     ry: (torso_h * 0.20).max(10.0),
@@ -435,7 +435,7 @@ pub fn build_body_geometry_tables(
         for (sh_pt, sx) in [(ls, -1.0f32), (rs, 1.0f32)] {
             let delta = mul(right, sx * 0.068 * sh_w * sw_w_s);
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: sh_pt,
                 rx: (sh_w * 0.30).max(10.0),
                 ry: (torso_h * 0.22).max(10.0),
@@ -450,7 +450,7 @@ pub fn build_body_geometry_tables(
     if wl_s.abs() > 1e-4 {
         let delta = mul(down, 0.045 * torso_h * wl_s);
         ops.push(WarpOp {
-            kind: PIXCAKE_OP_PUSH,
+            kind: NATIVE_OP_PUSH,
             center: mid_hip,
             rx: (body_w * 0.78).max(16.0),
             ry: (torso_h * 0.36).max(16.0),
@@ -464,7 +464,7 @@ pub fn build_body_geometry_tables(
     if ubl_s.abs() > 1e-4 {
         let delta_up = mul(down, -0.040 * torso_h * ubl_s);
         ops.push(WarpOp {
-            kind: PIXCAKE_OP_PUSH,
+            kind: NATIVE_OP_PUSH,
             center: mid_sh,
             rx: (body_w * 0.78).max(16.0),
             ry: (torso_h * 0.34).max(16.0),
@@ -481,7 +481,7 @@ pub fn build_body_geometry_tables(
             let thigh_len = len(sub(knee_mid, mid_hip)).max(torso_h * 0.35);
             let delta = mul(down, 0.055 * thigh_len * llt_s);
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: knee_mid,
                 rx: (body_w * 0.85).max(18.0),
                 ry: (thigh_len * 0.55).max(16.0),
@@ -500,7 +500,7 @@ pub fn build_body_geometry_tables(
             let calf_len = len(sub(ankle_mid, knee_mid)).max(torso_h * 0.30);
             let delta = mul(down, 0.055 * calf_len * llc_s);
             ops.push(WarpOp {
-                kind: PIXCAKE_OP_PUSH,
+                kind: NATIVE_OP_PUSH,
                 center: ankle_mid,
                 rx: (body_w * 0.85).max(18.0),
                 ry: (calf_len * 0.55).max(16.0),
@@ -543,9 +543,9 @@ pub fn build_body_geometry_tables(
         .map(|w| [w[0], w[1], (body_w * 0.16).max(10.0), (body_w * 0.16).max(10.0)])
         .unwrap_or([0.0; 4]);
 
-    ops.chunks(PIXCAKE_MAX_OPS)
+    ops.chunks(NATIVE_MAX_OPS)
         .map(|chunk| {
-            encode_pixcake_ops_table(
+            encode_native_ops_table(
                 chunk,
                 right,
                 [head_zone, belly_zone, wrist_zone],

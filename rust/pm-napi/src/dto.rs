@@ -7,6 +7,13 @@ pub(crate) fn napi_err<E: std::fmt::Display>(err: E) -> Error {
     Error::from_reason(err.to_string())
 }
 
+pub(crate) fn sdk_err(err: anyhow::Error) -> Error {
+    Error::new(
+        if err.is::<pm_sdk::SdkCancellation>() { Status::Cancelled } else { Status::GenericFailure },
+        format!("{err:#}"),
+    )
+}
+
 pub(crate) fn dto<T: serde::de::DeserializeOwned>(v: impl serde::Serialize) -> anyhow::Result<T> {
     Ok(serde_json::from_value(serde_json::to_value(v)?)?)
 }
@@ -153,12 +160,24 @@ pub struct WarpGridOutput {
 #[napi(object)]
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HdrColorMetadata {
+    pub primaries: Vec<Vec<f64>>,
+    pub white_xy: Vec<f64>,
+    pub reference_white_nits: f64,
+    pub peak_linear: f64,
+    pub transfer: String,
+}
+
+#[napi(object)]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportResult {
     pub out_path: String,
     pub width: u32,
     pub height: u32,
     pub ms: f64,
     pub bytes_written: f64,
+    pub hdr_color_metadata: Option<HdrColorMetadata>,
 }
 
 #[napi(object)]

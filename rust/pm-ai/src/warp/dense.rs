@@ -21,8 +21,8 @@ use crate::analyzer::PhotoAnalysis;
 use crate::face_flow::FaceFlowField;
 use crate::warp::uv_mesh::{FaceUvAtlas, UvMeshField};
 use crate::warp::{
-    body, face, FaceFrame, LiquifyParams, PIXCAKE_HEADER_ROWS, PIXCAKE_MAX_OPS,
-    PIXCAKE_OP_ANISO_SCALE, PIXCAKE_OP_ROTATE, PIXCAKE_OP_SCALE, PROTECT_SEM_EYES,
+    body, face, FaceFrame, LiquifyParams, NATIVE_HEADER_ROWS, NATIVE_MAX_OPS,
+    NATIVE_OP_ANISO_SCALE, NATIVE_OP_ROTATE, NATIVE_OP_SCALE, PROTECT_SEM_EYES,
     PROTECT_SEM_HEAD, PROTECT_SEM_TEETH,
 };
 use crate::Face;
@@ -2129,7 +2129,7 @@ fn eval_mode_b_tables(
         if table[0][0] >= -5.0 {
             continue;
         }
-        let n_ops = (table[0][1].round() as usize).min(PIXCAKE_MAX_OPS);
+        let n_ops = (table[0][1].round() as usize).min(NATIVE_MAX_OPS);
         let raw_c = table[0][2];
         let raw_s = table[0][3];
         let rlen = raw_c.hypot(raw_s);
@@ -2178,8 +2178,8 @@ fn eval_mode_b_tables(
             keep
         };
         for op_idx in 0..n_ops {
-            let r0 = table[PIXCAKE_HEADER_ROWS + op_idx * 2];
-            let r1 = table[PIXCAKE_HEADER_ROWS + op_idx * 2 + 1];
+            let r0 = table[NATIVE_HEADER_ROWS + op_idx * 2];
+            let r1 = table[NATIVE_HEADER_ROWS + op_idx * 2 + 1];
             let kind = r0[0];
             if kind < 0.5 {
                 continue;
@@ -2200,18 +2200,18 @@ fn eval_mode_b_tables(
                 continue;
             }
             let edge = (1.0 - r2).max(0.0);
-            let (rdx, rdy) = if (kind - PIXCAKE_OP_SCALE).abs() < 0.5 {
+            let (rdx, rdy) = if (kind - NATIVE_OP_SCALE).abs() < 0.5 {
                 let s = r1[2].clamp(-0.25, 0.25);
                 let scale_delta = -s * edge * edge;
                 (dxp * scale_delta, dyp * scale_delta)
-            } else if (kind - PIXCAKE_OP_ROTATE).abs() < 0.5 {
+            } else if (kind - NATIVE_OP_ROTATE).abs() < 0.5 {
                 let theta = r1[2].clamp(-0.22, 0.22);
                 let ang = -theta * edge * edge;
                 let (sa, ca) = ang.sin_cos();
                 let rlx = lx * ca - ly * sa - lx;
                 let rly = lx * sa + ly * ca - ly;
                 (rlx * c_dir - rly * s_dir, rlx * s_dir + rly * c_dir)
-            } else if (kind - PIXCAKE_OP_ANISO_SCALE).abs() < 0.5 {
+            } else if (kind - NATIVE_OP_ANISO_SCALE).abs() < 0.5 {
                 let sx = r1[2].clamp(-0.32, 0.32);
                 let sy = r1[3].clamp(-0.32, 0.32);
                 let dlx = -lx * sx * edge * edge;

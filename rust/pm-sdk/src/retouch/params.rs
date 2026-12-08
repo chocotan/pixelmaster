@@ -434,7 +434,20 @@ pub(crate) fn l1_params(p: &AdjustParams) -> AdjustParams {
     }
 }
 
-pub(super) fn without_retouch_model_params(
+// Native queries/renders must not receive controls consumed by the SDK's ONNX stages.
+pub(crate) fn native_params(p: &AdjustParams, dir: Option<&Path>) -> AdjustParams {
+    let strengths = degrees_with_dir(p, dir);
+    without_retouch_model_params(
+        *p,
+        strengths[StageId::Hyq.index()] > 0.0,
+        strengths[StageId::Qyg.index()] > 0.0,
+        strengths[StageId::EyeWhiten.index()] > 0.0,
+        strengths[StageId::BodyHlSmooth.index()] > 0.0,
+        strengths[StageId::BodySkinUnify.index()] > 0.0,
+    )
+}
+
+pub(crate) fn without_retouch_model_params(
     mut p: AdjustParams,
     hyq_active: bool,
     qyg_active: bool,

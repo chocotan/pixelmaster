@@ -66,6 +66,7 @@ enum OptionalModel<T> {
 /// Lazily loaded native model set rooted at an explicit model directory.
 pub struct NativePhotoAnalyzer {
     models_dir: PathBuf,
+    cpu: bool,
     scrfd: Option<Scrfd>,
     landmark: OptionalModel<Landmark106>,
     pose: OptionalModel<PoseEstimator>,
@@ -81,6 +82,7 @@ impl NativePhotoAnalyzer {
     pub fn new(models_dir: impl Into<PathBuf>) -> Self {
         Self {
             models_dir: models_dir.into(),
+            cpu: false,
             scrfd: None,
             landmark: OptionalModel::Unloaded,
             pose: OptionalModel::Unloaded,
@@ -91,6 +93,11 @@ impl NativePhotoAnalyzer {
             face_smooth_flow: OptionalModel::Unloaded,
             body_slim_flow: OptionalModel::Unloaded,
         }
+    }
+
+    /// Keep every analysis model on the CPU, independently of GPU availability.
+    pub fn new_cpu(models_dir: impl Into<PathBuf>) -> Self {
+        Self { cpu: true, ..Self::new(models_dir) }
     }
 
     pub fn models_dir(&self) -> &Path {
@@ -253,7 +260,13 @@ impl NativePhotoAnalyzer {
             self.scrfd = Some(
                 crate::model_manifest::verify_model_path(SCRFD_MODEL, &path)
                     .with_context(|| format!("verify required SCRFD model {}", path.display()))
-                    .and_then(|_| Scrfd::new(&path.to_string_lossy()))
+                    .and_then(|_| {
+                        if self.cpu {
+                            Scrfd::new_cpu(&path.to_string_lossy())
+                        } else {
+                            Scrfd::new(&path.to_string_lossy())
+                        }
+                    })
                     .with_context(|| format!("load required SCRFD model {}", path.display()))?,
             );
         }
@@ -265,14 +278,17 @@ impl NativePhotoAnalyzer {
             &self.models_dir,
             LANDMARK_MODEL,
             &mut self.landmark,
-            |path| Landmark106::new(path),
+            if self.cpu { Landmark106::new_cpu } else { Landmark106::new },
         )
     }
 
     fn pose(&mut self) -> Option<&mut PoseEstimator> {
-        load_optional_model(&self.models_dir, POSE_MODEL, &mut self.pose, |path| {
-            PoseEstimator::new(path)
-        })
+        load_optional_model(
+            &self.models_dir,
+            POSE_MODEL,
+            &mut self.pose,
+            if self.cpu { PoseEstimator::new_cpu } else { PoseEstimator::new },
+        )
     }
 
     fn body_parser(&mut self) -> Option<&mut BodyParser> {
@@ -280,7 +296,7 @@ impl NativePhotoAnalyzer {
             &self.models_dir,
             BODY_PARSER_MODEL,
             &mut self.body_parser,
-            BodyParser::new,
+            if self.cpu { BodyParser::new_cpu } else { BodyParser::new },
         )
     }
 
@@ -289,7 +305,7 @@ impl NativePhotoAnalyzer {
             &self.models_dir,
             MATTING_MODEL,
             &mut self.matting,
-            BiRefNetMatting::new,
+            if self.cpu { BiRefNetMatting::new_cpu } else { BiRefNetMatting::new },
         )
     }
 
@@ -298,7 +314,7 @@ impl NativePhotoAnalyzer {
             &self.models_dir,
             FACE_PARSER_MODEL,
             &mut self.face_parser,
-            FaceParser::new,
+            if self.cpu { FaceParser::new_cpu } else { FaceParser::new },
         )
     }
 
@@ -307,7 +323,7 @@ impl NativePhotoAnalyzer {
             &self.models_dir,
             FACE_SLIM_FLOW_MODEL,
             &mut self.face_flow,
-            FaceSlimFlow::new,
+            if self.cpu { FaceSlimFlow::new_cpu } else { FaceSlimFlow::new },
         )
     }
 
@@ -316,7 +332,7 @@ impl NativePhotoAnalyzer {
             &self.models_dir,
             FACE_SMOOTH_FLOW_MODEL,
             &mut self.face_smooth_flow,
-            FaceSmoothFlow::new,
+            if self.cpu { FaceSmoothFlow::new_cpu } else { FaceSmoothFlow::new },
         )
     }
 
@@ -325,7 +341,7 @@ impl NativePhotoAnalyzer {
             &self.models_dir,
             BODY_SLIM_FLOW_MODEL,
             &mut self.body_slim_flow,
-            BodySlimFlow::new,
+            if self.cpu { BodySlimFlow::new_cpu } else { BodySlimFlow::new },
         )
     }
 

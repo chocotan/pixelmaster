@@ -83,6 +83,13 @@ impl BodyParser {
         })
     }
 
+    pub fn new_cpu(model_path: &str) -> Result<Self> {
+        Ok(Self {
+            session: crate::session::pm_session_cpu(model_path)?,
+            cached_frame: None,
+        })
+    }
+
     /// Parse one person crop. bbox in image pixels (expanded + aspect-padded).
     pub fn parse_crop(&mut self, img: &RgbImage, bbox: [f32; 4]) -> Result<PersonCrop> {
         let rect = person_rect(bbox, img.width(), img.height());
@@ -302,22 +309,7 @@ impl BodyParser {
     }
 }
 
-impl crate::tensor_boundary::PreparedModelExecutor for BodyParser {
-    fn model(&self) -> pm_render_contract::TensorModel {
-        pm_render_contract::TensorModel::BodyParser
-    }
-
-    fn execute_prepared(
-        &mut self,
-        prepared: pm_engine::PreparedAiInput,
-    ) -> Result<pm_render_contract::SealedTensorBundle> {
-        crate::tensor_boundary::execute_single_input_session(
-            &mut self.session,
-            pm_render_contract::TensorModel::BodyParser,
-            prepared,
-        )
-    }
-}
+mod executor;
 
 #[derive(Debug, Clone)]
 pub struct BodyInstances {

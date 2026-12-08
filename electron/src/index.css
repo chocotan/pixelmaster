@@ -90,7 +90,7 @@ body {
   background: #4b4b56;
 }
 
-/* Turing-style hairline slider with hollow ring thumb */
+/* Reference-style hairline slider with hollow ring thumb */
 input[type='range'].pm-range {
   -webkit-appearance: none;
   appearance: none;

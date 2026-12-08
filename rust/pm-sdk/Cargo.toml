@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2021"
 description = "Headless PixelMaster photo processing SDK"
 
+[features]
+default = ["wgpu-backend"]
+wgpu-backend = ["pm-engine/wgpu-backend", "pm-ai/wgpu-backend"]
+
 [dependencies]
 anyhow = "1"
 tempfile = "3"

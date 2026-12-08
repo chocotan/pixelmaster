@@ -10,16 +10,18 @@ path = "src/lib.rs"
 crate-type = ["rlib", "cdylib"]
 
 [[bin]]
-name = "tonecheck"
-path = "src/bin/tonecheck.rs"
-
-[[bin]]
-name = "halidecandidate"
-path = "src/bin/halidecandidate.rs"
-
-[[bin]]
 name = "visualcheck"
 path = "src/bin/visualcheck.rs"
+
+[[bin]]
+name = "wgpu_parity"
+path = "src/bin/wgpu_parity.rs"
+required-features = ["wgpu-backend"]
+
+[[bin]]
+name = "wgpu_bench"
+path = "src/bin/wgpu_bench.rs"
+required-features = ["wgpu-backend"]
 
 [build-dependencies]
 bindgen = "0.72"
@@ -34,12 +36,13 @@ serde_json = "1"
 sha2 = "0.10"
 toml = "0.9"
 pm-render-contract = { path = "../pm-render-contract" }
-libc = "0.2"
+pm-gpu-engine = { path = "../pm-gpu-engine", optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
 exr = "1.74"
 kamadak-exif = "0.6"
 
 [features]
-default = []
-native-capi = []
+default = ["wgpu-backend"]
+native-capi = ["wgpu-backend"]
+wgpu-backend = ["dep:pm-gpu-engine"]
 turbo = ["turbojpeg"]

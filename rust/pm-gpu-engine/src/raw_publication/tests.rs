@@ -1,0 +1,44 @@
+use super::*;
+use std::sync::atomic::{AtomicU64,Ordering};
+fn case_path()->PathBuf {
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    let dir=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ml/qa/wgpu-phase3/raw-publication/unit");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir.join(format!("parent-{}-{}",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)))
+}
+fn descriptor()->SourceDescriptor {SourceDescriptor{extent:RenderExtent{width:1,height:1},identity:(71,9),
+    encoding:pm_render_contract::SourceEncoding::LinearSrgb,element_type:ElementType::F32}}
+#[cfg(not(target_os="linux"))]
+#[test]
+fn parent_short_file_cleanup_uses_identity_and_reader_never_revives()->Result<()> {
+    let path=case_path();let q=RawDiskQuota::new(16);
+    let mut spool=spool::ParentSpool::new(q.reserve(&path,16)?,descriptor(),1)?;
+    let w=SourceWindow{origin:[0,0],extent:descriptor().extent};spool.write(w,&[0.,0.,0.,1.])?;spool.seal()?;
+    std::fs::OpenOptions::new().write(true).open(&path)?.set_len(0)?;
+    assert!(spool.read_window(w,&mut [0;16]).is_err());
+    std::fs::OpenOptions::new().write(true).open(&path)?.set_len(16)?;
+    assert!(spool.read_window(w,&mut [0;16]).is_err());
+    std::fs::OpenOptions::new().write(true).open(&path)?.set_len(3)?;
+    drop(spool);assert!(!path.exists());assert_eq!(q.used_bytes(),0);Ok(())
+}
+#[cfg(not(target_os="linux"))]
+#[test]
+fn parent_renamed_file_is_irreversibly_invalid_and_unknown_cleanup_keeps_debit()->Result<()> {
+    let path=case_path();let moved=path.with_extension("renamed");let q=RawDiskQuota::new(16);
+    let mut spool=spool::ParentSpool::new(q.reserve(&path,16)?,descriptor(),1)?;
+    let w=SourceWindow{origin:[0,0],extent:descriptor().extent};spool.write(w,&[0.,0.,0.,1.])?;spool.seal()?;
+    std::fs::rename(&path,&moved)?;assert!(spool.read_window(w,&mut[0;16]).is_err());
+    std::fs::rename(&moved,&path)?;assert!(spool.read_window(w,&mut[0;16]).is_err());
+    std::fs::rename(&path,&moved)?;drop(spool);assert_eq!(q.used_bytes(),16);
+    assert!(moved.exists());std::fs::remove_file(moved)?;Ok(())
+}
+#[test]
+fn host_handles_release_only_their_charge_and_keep_raw_session_residents() {
+    let budget=RawHostBudget::new(100);
+    let residents=budget.reserve(40).unwrap();let a=budget.reserve(30).unwrap();
+    let b=budget.reserve(20).unwrap();assert!(budget.reserve(11).is_err());
+    drop(a);assert_eq!(budget.used_bytes(),60);
+    let c=budget.reserve(40).unwrap();drop(b);assert_eq!(budget.used_bytes(),80);
+    drop(c);assert_eq!(budget.used_bytes(),40);drop(residents);assert_eq!(budget.used_bytes(),0);
+    assert_eq!(budget.peak_bytes(),100);
+}

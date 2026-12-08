@@ -1,0 +1,367 @@
+use super::{shader, SourceWindow};
+use crate::{
+    texture_pool::{PoolTexture, TextureKey, TexturePool},
+    GpuContext,
+};
+use anyhow::{ensure, Context, Result};
+use std::collections::HashMap;
+use wgpu::util::DeviceExt;
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub(super) struct Address {
+    pub tile: [u32; 4],
+    pub windows: [[i32; 4]; 16],
+}
+unsafe impl bytemuck::Zeroable for Address {}
+unsafe impl bytemuck::Pod for Address {}
+impl Address {
+    pub fn new(core: SourceWindow) -> Self {
+        Self {
+            tile: [
+                core.origin[0],
+                core.origin[1],
+                core.extent.width,
+                core.extent.height,
+            ],
+            windows: [[0, 0, 1, 1]; 16],
+        }
+    }
+    pub fn input(&mut self, binding: u32, origin: [u32; 2], full: [u32; 2]) {
+        self.windows[binding as usize] = [
+            origin[0] as i32,
+            origin[1] as i32,
+            full[0] as i32,
+            full[1] as i32,
+        ];
+    }
+}
+pub(super) struct Upload {
+    pub binding: u32,
+    pub extent: [u32; 2],
+    pub format: wgpu::TextureFormat,
+    pub bytes: Vec<u8>,
+}
+pub(super) struct WindowGpu {
+    pipelines: HashMap<(String, String), wgpu::ComputePipeline>,
+}
+impl WindowGpu {
+    pub fn new(ctx: &GpuContext) -> Result<Self> {
+        ctx.check()?;
+        ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let result = (|| {
+            let mut pipelines = HashMap::new();
+            for (name, source) in shader::actual_shader_sources()? {
+                let module = ctx
+                    .device
+                    .create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some(name),
+                        source: wgpu::ShaderSource::Wgsl(source.into()),
+                    });
+                let names = if name.ends_with("_gather") {
+                    &["gather"][..]
+                } else {
+                    shader::MODULES.iter().find(|(n, _)| *n == name).unwrap().1
+                };
+                for entry in names {
+                    pipelines.insert(
+                        (name.into(), (*entry).into()),
+                        ctx.device
+                            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                                label: Some(entry),
+                                layout: None,
+                                module: &module,
+                                entry_point: Some(entry),
+                                compilation_options: Default::default(),
+                                cache: None,
+                            }),
+                    );
+                }
+            }
+            Ok(Self { pipelines })
+        })();
+        let validation = pollster::block_on(ctx.device.pop_error_scope());
+        let oom = pollster::block_on(ctx.device.pop_error_scope());
+        ensure!(
+            validation.is_none() && oom.is_none(),
+            "stream pipeline error: {validation:?} {oom:?}"
+        );
+        ctx.check()?;
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn render(
+        &self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        module: &str,
+        entry: &str,
+        uniform_binding: u32,
+        uniform: &[u8],
+        address: &Address,
+        uploads: &[Upload],
+        aux: &[(u32, &[u8])],
+        outputs: &[(u32, wgpu::TextureFormat)],
+        check: &mut impl FnMut() -> Result<()>,
+    ) -> Result<Vec<Vec<u8>>> {
+        ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut textures = Vec::new();
+        let result = self.dispatch(
+            ctx,
+            pool,
+            module,
+            entry,
+            uniform_binding,
+            uniform,
+            address,
+            uploads,
+            aux,
+            outputs,
+            check,
+            &mut textures,
+        );
+        ctx.queue.submit([]);
+        ctx.device.poll(wgpu::Maintain::Wait);
+        let validation = pollster::block_on(ctx.device.pop_error_scope());
+        let oom = pollster::block_on(ctx.device.pop_error_scope());
+        for t in textures {
+            pool.discard(t);
+        }
+        ensure!(
+            validation.is_none() && oom.is_none(),
+            "stream dispatch {module}/{entry}: {validation:?} {oom:?}"
+        );
+        ctx.check()?;
+        result
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        module: &str,
+        entry: &str,
+        uniform_binding: u32,
+        uniform: &[u8],
+        address: &Address,
+        uploads: &[Upload],
+        aux: &[(u32, &[u8])],
+        outputs: &[(u32, wgpu::TextureFormat)],
+        check: &mut impl FnMut() -> Result<()>,
+        textures: &mut Vec<PoolTexture>,
+    ) -> Result<Vec<Vec<u8>>> {
+        check()?;
+        for u in uploads {
+            let bpp = if u.format == wgpu::TextureFormat::Rgba32Float {
+                16
+            } else if u.format == wgpu::TextureFormat::Rgba16Float {
+                8
+            } else {
+                4
+            };
+            ensure!(
+                u.bytes.len() == u.extent[0] as usize * u.extent[1] as usize * bpp,
+                "stream upload byte count"
+            );
+            textures.push(pool.acquire(
+                &ctx.device,
+                TextureKey {
+                    width: u.extent[0],
+                    height: u.extent[1],
+                    format: u.format,
+                },
+            )?);
+            let t = &textures.last().unwrap().texture;
+            ctx.queue.write_texture(
+                t.as_image_copy(),
+                &u.bytes,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(u.extent[0] * bpp as u32),
+                    rows_per_image: Some(u.extent[1]),
+                },
+                t.size(),
+            );
+            check()?;
+        }
+        for (_, format) in outputs {
+            textures.push(pool.acquire(
+                &ctx.device,
+                TextureKey {
+                    width: address.tile[2],
+                    height: address.tile[3],
+                    format: *format,
+                },
+            )?);
+        }
+        let views: Vec<_> = textures
+            .iter()
+            .map(|t| t.texture.create_view(&Default::default()))
+            .collect();
+        let mut entries: Vec<_> = uploads
+            .iter()
+            .map(|u| u.binding)
+            .chain(outputs.iter().map(|o| o.0))
+            .zip(&views)
+            .map(|(binding, view)| wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::TextureView(view),
+            })
+            .collect();
+        let params = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("original production stage uniform"),
+                contents: uniform,
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        let address_buffer = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("full coordinates and independent input windows"),
+                contents: bytemuck::bytes_of(address),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+        if !matches!(module, "prepare_gather" | "exit_gather") {
+            entries.push(wgpu::BindGroupEntry {
+                binding: uniform_binding,
+                resource: params.as_entire_binding(),
+            });
+        }
+        entries.push(wgpu::BindGroupEntry {
+            binding: 16,
+            resource: address_buffer.as_entire_binding(),
+        });
+        let buffers: Vec<_> = aux
+            .iter()
+            .map(|(binding, data)| {
+                (
+                    *binding,
+                    ctx.device
+                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("bounded stream auxiliary window"),
+                            contents: data,
+                            usage: wgpu::BufferUsages::STORAGE,
+                        }),
+                )
+            })
+            .collect();
+        for (binding, b) in &buffers {
+            entries.push(wgpu::BindGroupEntry {
+                binding: *binding,
+                resource: b.as_entire_binding(),
+            });
+        }
+        let gather = entry == "gather";
+        let requests = gather.then(|| {
+            ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("real source sampler integer requests"),
+                size: u64::from(address.tile[2]) * u64::from(address.tile[3]) * 40,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            })
+        });
+        if let Some(b) = &requests {
+            entries.push(wgpu::BindGroupEntry {
+                binding: 17,
+                resource: b.as_entire_binding(),
+            });
+        }
+        let pipeline = self
+            .pipelines
+            .get(&(module.into(), entry.into()))
+            .context("stream pipeline absent")?;
+        let bind = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(entry),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let widths: Vec<u32> = if gather {
+            vec![address.tile[2] * 40]
+        } else {
+            outputs
+                .iter()
+                .map(|(_, f)| {
+                    address.tile[2]
+                        * if *f == wgpu::TextureFormat::Rgba32Float {
+                            16
+                        } else {
+                            4
+                        }
+                })
+                .collect()
+        };
+        let strides: Vec<_> = widths
+            .iter()
+            .map(|w| if gather { *w } else { w.div_ceil(256) * 256 })
+            .collect();
+        let readbacks: Vec<_> = strides
+            .iter()
+            .map(|row| {
+                ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("bounded stage readback"),
+                    size: u64::from(*row) * u64::from(address.tile[3]),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.dispatch_workgroups(address.tile[2].div_ceil(8), address.tile[3].div_ceil(8), 1);
+        }
+        if let Some(b) = &requests {
+            encoder.copy_buffer_to_buffer(b, 0, &readbacks[0], 0, b.size());
+        } else {
+            for (i, b) in readbacks.iter().enumerate() {
+                let texture = &textures[uploads.len() + i].texture;
+                encoder.copy_texture_to_buffer(
+                    texture.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: b,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(strides[i]),
+                            rows_per_image: Some(address.tile[3]),
+                        },
+                    },
+                    texture.size(),
+                );
+            }
+        }
+        check()?;
+        ctx.queue.submit(Some(encoder.finish()));
+        check()?;
+        let mut result = Vec::new();
+        for ((buffer, row), width) in readbacks.iter().zip(&strides).zip(&widths) {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            ctx.device.poll(wgpu::Maintain::Wait);
+            rx.recv().context("stream map callback missing")??;
+            check()?;
+            let mapped = buffer.slice(..).get_mapped_range();
+            let mut bytes = Vec::with_capacity(*width as usize * address.tile[3] as usize);
+            for data in mapped.chunks_exact(*row as usize) {
+                bytes.extend_from_slice(&data[..*width as usize]);
+            }
+            drop(mapped);
+            buffer.unmap();
+            result.push(bytes);
+        }
+        check()?;
+        Ok(result)
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bounded_uniform() {
+        assert_eq!(std::mem::size_of::<super::Address>(), 272);
+    }
+}

@@ -35,18 +35,23 @@ Example explicit configuration (replace the absolute paths):
 
 ```json
 {
-  "workerPath": "/absolute/runtime/pm-halide-worker-cuda",
+  "renderBackend": "wgpu",
   "runtimeDir": null,
   "modelsDir": "/absolute/models",
   "cacheDir": "/absolute/cache",
   "ortLibrary": "/absolute/runtime/libonnxruntime.so",
-  "backend": "cuda"
+  "backend": "cpu"
 }
 ```
 
-Alternatively set `runtimeDir` to a compatible runtime directory and use
-`"backend":"auto"`. The core resolves workers from that explicit runtime; a
-binding does not search the repository or current directory for resources.
+The default build includes wgpu and renders in process without a worker.
+`renderBackend` defaults to `wgpu`; an explicit value overrides
+`PM_RENDER_BACKEND`. Explicit `halide` returns a retirement error.
+`runtimeDir` and `workerPath` are retained for JSON compatibility and ignored.
+`backend` defaults to `cpu` for analysis, retouch and RawNIND while rendering
+stays on wgpu. Explicit `auto` is preserved and can fail provider calibration
+or resource budgets; it is never silently rewritten to CPU. Legacy `cuda`,
+`metal` and `opencl` backend selections are rejected.
 Models and the ORT library are needed when running AI analysis, but a basic
 render/export workflow can operate without new model inference. `cacheDir:null`
 disables disk caching. Model redistribution remains subject to each model's
@@ -67,12 +72,13 @@ A non-UTF-8 input string is code 1; well-formed UTF-8 that is invalid JSON/schem
 is code 2. JSON floats must be finite and fit f32 before conversion into the SDK
 parameter block. The SDK's public recipe validator also checks semantic recipe
 constraints. Frame requests are bounded to 100 megapixels and signed 32-bit
-coordinates. These checks reject invalid requests before worker work is begun.
+coordinates. These checks reject invalid requests before GPU work is begun.
 
 Metadata JSON is returned directly from the shared SDK. Call
 `pm_sdk_v1_capabilities(session, &json)` to query SDK/ABI/recipe/render/AOT/analysis
 versions, pixel/color contracts, configured cache/models and missing model names.
-This query is valid on a default lazy session and starts no worker or inference.
+This query is valid on a default lazy session and starts no GPU or inference.
+Capabilities report wgpu's compiled scopes and Halide as retired with no scopes.
 `pm_sdk_v1_probe_backend` separately starts/probes the configured backend and
 reports actual device identity.
 

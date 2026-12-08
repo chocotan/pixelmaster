@@ -1,10 +1,8 @@
 //! Shared ONNX Runtime session construction: CUDA execution provider when
 //! available, transparent CPU fallback otherwise. Uses load-dynamic ort, so
 //! the dylib path is resolved once before the first session is created.
-
 use anyhow::{Context, Result};
 use ort::session::Session;
-
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -16,7 +14,6 @@ static ORT_STATE: Mutex<OrtState> = Mutex::new(OrtState {
     selected: None,
     loaded: None,
 });
-
 /// Configure the process-wide ORT library without mutating environment variables.
 /// ORT itself permits one library per process. Identical choices can be reused;
 /// changing it after initialization is rejected explicitly.
@@ -87,6 +84,32 @@ pub(crate) fn ensure_ort_dylib() -> Result<()> {
         .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
+/// Resolve the loaded runtime body for callers pinning an active neural job, without inference.
+/// A bare loader name is not a file identity; Linux verifies the actual mapped inode.
+pub fn ensure_ort_library_file() -> Result<PathBuf> {
+    ensure_ort_dylib()?;
+    let selected = ORT_STATE.lock().map_err(|_| anyhow::anyhow!("ORT initialization lock poisoned"))?
+        .selected.clone().context("loaded ORT has no selected library")?;
+    #[cfg(target_os = "linux")] {
+        use std::os::unix::fs::MetadataExt;
+        let selected = selected.canonicalize().ok();
+        let mut files = Vec::new();
+        for line in std::fs::read_to_string("/proc/self/maps")?.lines() {
+            let Some(start) = line.find('/') else { continue; };
+            let path = Path::new(&line[start..]);
+            if selected.as_deref() != Some(path) && !path.file_name().is_some_and(|name| name.to_string_lossy().starts_with("libonnxruntime.so")) { continue; }
+            let inode = line[..start].split_whitespace().nth(4).context("ORT mapped inode missing")?.parse::<u64>()?;
+            let file = path.canonicalize().context("loaded ORT backing path changed")?;
+            anyhow::ensure!(std::fs::metadata(&file)?.ino() == inode, "loaded ORT backing inode changed");
+            files.push(file);
+        }
+        files.sort(); files.dedup();
+        anyhow::ensure!(files.len() == 1, "cannot identify the one actual loaded ORT body");
+        Ok(files.remove(0))
+    }
+    #[cfg(not(target_os = "linux"))] { selected.canonicalize().context("loaded ORT body is not an explicit file") }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceleratedProvider {
     Cuda,
@@ -110,7 +133,10 @@ impl AcceleratedProvider {
 /// - Linux: CUDA
 pub(crate) fn accelerated_providers(
     strict_fp32: bool,
-) -> Vec<(AcceleratedProvider, ort::execution_providers::ExecutionProviderDispatch)> {
+) -> Vec<(
+    AcceleratedProvider,
+    ort::execution_providers::ExecutionProviderDispatch,
+)> {
     let mut eps = Vec::new();
     #[cfg(target_os = "macos")]
     {
@@ -147,6 +173,7 @@ pub(crate) fn accelerated_providers(
 fn build_session_with_provider(
     model_path: &str,
     ep: Option<ort::execution_providers::ExecutionProviderDispatch>,
+    verified_bytes: Option<&[u8]>,
 ) -> Result<Session> {
     let builder = Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let builder = if let Some(provider) = ep {
@@ -158,36 +185,102 @@ fn build_session_with_provider(
     } else {
         builder
     };
-    builder
+    let mut builder = builder
         .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)
         .map_err(|e| anyhow::anyhow!("{e:?}"))?
         .with_intra_threads(4)
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?
-        .commit_from_file(model_path)
-        .map_err(|e| anyhow::anyhow!("load model {model_path}: {e:?}"))
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    match verified_bytes {
+        Some(bytes) => builder
+            .with_config_entry("session.record_ep_graph_assignment_info", "1")
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .commit_from_memory(bytes),
+        None => builder.commit_from_file(model_path),
+    }
+    .map_err(|e| anyhow::anyhow!("load model {model_path}: {e:?}"))
 }
 
-/// Load only a project-registered model, preferring platform GPU acceleration unless PM_AI_CPU=1.
-pub fn pm_session(model_path: &str) -> Result<Session> {
-    let filename = std::path::Path::new(model_path)
+pub(crate) struct SessionSelection {
+    pub registered_accelerator: Option<AcceleratedProvider>,
+    pub accelerator_failures: Vec<String>,
+    pub acceleration_requested: bool,
+    pub runtime_library: PathBuf,
+}
+
+/// Optional immutable bytes are manifest-checked before ORT commit.
+pub(crate) fn pm_session_with_selection(
+    model_path: &str,
+    verified_bytes: Option<&[u8]>,
+    cpu: bool,
+) -> Result<(Session, SessionSelection)> {
+    use sha2::{Digest, Sha256};
+    let filename = Path::new(model_path)
         .file_name()
-        .and_then(|name| name.to_str())
+        .and_then(|s| s.to_str())
         .context("模型路径缺少有效文件名")?;
-    crate::model_manifest::verify_model_path(filename, model_path)?;
+    if let Some(bytes) = verified_bytes {
+        let model = crate::model_manifest::find_by_filename(filename)?;
+        anyhow::ensure!(
+            bytes.len() as u64 == model.artifact.bytes,
+            "模型 {} 大小不匹配",
+            model.id
+        );
+        anyhow::ensure!(
+            format!("{:x}", Sha256::digest(bytes)) == model.artifact.sha256,
+            "模型 {} SHA-256 不匹配",
+            model.id
+        );
+    } else {
+        crate::model_manifest::verify_model_path(filename, model_path)?;
+    }
     ensure_ort_dylib()?;
-    if std::env::var_os("PM_AI_CPU").is_none() {
+    let mut selection = SessionSelection {
+        registered_accelerator: None,
+        accelerator_failures: Vec::new(),
+        acceleration_requested: !cpu && std::env::var_os("PM_AI_CPU").is_none(),
+        runtime_library: ORT_STATE
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ORT initialization lock poisoned"))?
+            .selected
+            .clone()
+            .context("ORT library not selected")?,
+    };
+    if selection.acceleration_requested {
         for (kind, ep) in accelerated_providers(false) {
-            match build_session_with_provider(model_path, Some(ep)) {
-                Ok(session) => return Ok(session),
+            match build_session_with_provider(model_path, Some(ep), verified_bytes) {
+                Ok(session) => {
+                    selection.registered_accelerator = Some(kind);
+                    return Ok((session, selection));
+                }
                 Err(error) => {
                     eprintln!(
                         "[pm-ai] {} session failed for {filename}, trying next provider: {error:#}",
                         kind.label()
                     );
+                    selection
+                        .accelerator_failures
+                        .push(format!("{}: {error:#}", kind.label()));
                 }
             }
         }
     }
-    build_session_with_provider(model_path, None)
-        .with_context(|| format!("load model {model_path}"))
+    Ok((
+        build_session_with_provider(
+            model_path,
+            cpu.then(|| ort::ep::CPU::default().build().error_on_failure()),
+            verified_bytes,
+        )
+        .with_context(|| format!("load model {model_path}"))?,
+        selection,
+    ))
+}
+
+/// Load only a project-registered model, preferring platform GPU acceleration unless PM_AI_CPU=1.
+pub fn pm_session(model_path: &str) -> Result<Session> {
+    pm_session_with_selection(model_path, None, false).map(|(session, _)| session)
+}
+
+/// Load a project-registered model with only the CPU execution provider.
+pub fn pm_session_cpu(model_path: &str) -> Result<Session> {
+    pm_session_with_selection(model_path, None, true).map(|(session, _)| session)
 }

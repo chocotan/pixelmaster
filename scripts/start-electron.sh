@@ -2,7 +2,6 @@
 set -euo pipefail
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 export PM_RETOUCH_MODELS="${PM_RETOUCH_MODELS:-$repo_dir/ml/exports}"
-export PM_RUNTIME_DIR="${PM_RUNTIME_DIR:-$repo_dir/build/backend-workers-v50}"
 export PM_MODELS="${PM_MODELS:-$repo_dir/models}"
 export ORT_DYLIB_PATH="${ORT_DYLIB_PATH:-$repo_dir/build/onnxruntime-gpu/lib/libonnxruntime.so.1.29.0}"
 # CUDA and cuDNN must be visible before Electron starts; no runtime downloads.

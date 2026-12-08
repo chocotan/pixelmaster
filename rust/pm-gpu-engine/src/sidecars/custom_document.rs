@@ -1,0 +1,209 @@
+//! Source-owned custom producers. Documents retain host input, never a CPU bank.
+mod gpu;
+#[cfg(test)]
+mod tests;
+use super::{
+    masks::{upload_candidates, MaskSlot},
+    SidecarStore,
+};
+use crate::{
+    aux::{
+        custom_mask::{MaskKey, PreparedMask},
+        local_controls::PackedMask,
+    },
+    passes::s0_source_pyramid::SourcePyramid,
+    texture_pool::TexturePool,
+    GpuContext,
+};
+use anyhow::{ensure, Result};
+use pm_render_contract::{AiTransform, CustomMaskDocument, CustomMaskRequest, SourceEncoding};
+use std::sync::Arc;
+
+pub(super) enum CustomProducer {
+    Bank(MaskSlot),
+    Document(Document),
+}
+pub(super) struct Document {
+    request: CustomMaskRequest,
+    host: Arc<[u8]>,
+    reader: Option<crate::passes::s0_source_pyramid::SharedSourceReader>,
+    encoding: SourceEncoding,
+    pub(super) resident: Option<Resident>,
+}
+pub(super) struct Resident {
+    pub(super) key: MaskKey,
+    buffer: wgpu::Buffer,
+    metadata: crate::aux::local_controls::MaskMetadata,
+}
+impl Resident {
+    pub(super) fn bytes(&self) -> u64 { self.buffer.size() }
+}
+impl CustomProducer {
+    pub(super) fn take_document_cache(&mut self) -> Option<Resident> {
+        match self { Self::Document(doc) => doc.resident.take(), Self::Bank(_) => None }
+    }
+    pub(super) fn restore_document_cache(&mut self, saved: Option<Resident>) {
+        if let Self::Document(doc) = self { doc.resident = saved; }
+    }
+    pub(super) fn retained_host_bytes(&self,source:&Arc<[u8]>)->u64 {
+        let host=match self {Self::Bank(bank)=>&bank.host,Self::Document(doc)=>&doc.host};
+        if Arc::ptr_eq(source,host){0}else{host.len()as u64}
+    }
+    pub fn bytes(&self) -> u64 {
+        match self {
+            Self::Bank(bank) => bank.bytes(),
+            Self::Document(doc) => doc.resident.as_ref().map_or(0, |r| r.buffer.size()),
+        }
+    }
+    pub fn trim(&mut self) {
+        match self {
+            Self::Bank(bank) => bank.gpu = None,
+            Self::Document(doc) => doc.resident = None,
+        }
+    }
+    pub fn packed(&self) -> PackedMask<'_> {
+        match self {
+            Self::Bank(bank) => bank.packed(),
+            Self::Document(doc) => {
+                let resident = doc.resident.as_ref().expect("resident custom document");
+                PackedMask {
+                    buffer: &resident.buffer,
+                    metadata: resident.metadata,
+                    byte_len: resident
+                        .metadata
+                        .byte_len()
+                        .expect("validated document extent"),
+                }
+            }
+        }
+    }
+    pub fn ensure(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        old: u64,
+        ai: &MaskSlot,
+        ai_revision: u64,
+    ) -> Result<()> {
+        match self {
+            Self::Bank(bank) if bank.gpu.is_none() => {
+                bank.gpu = Some(upload_candidates(ctx, pool, old, &[bank])?.remove(0));
+            }
+            Self::Document(doc) => {
+                let prepared = doc.prepare(ai_revision)?;
+                if doc
+                    .resident
+                    .as_ref()
+                    .is_none_or(|r| r.key != prepared.key())
+                {
+                    let semantics = doc
+                        .request
+                        .document
+                        .requires_semantics()
+                        .then(|| ai.packed());
+                    let (resident, _) = gpu::generate(
+                        ctx,
+                        pool,
+                        old,
+                        &prepared,
+                        &doc.host,
+                        doc.encoding,
+                        doc.reader.as_ref(),
+                        semantics,
+                    )?;
+                    doc.resident = Some(resident);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+impl Document {
+    fn prepare(&self, ai_revision: u64) -> Result<PreparedMask> {
+        PreparedMask::new(
+            &self.request,
+            if self.request.document.requires_semantics() {
+                ai_revision
+            } else {
+                0
+            },
+        )
+    }
+}
+impl SidecarStore {
+    pub(crate) fn rebind_raw_document(&mut self,source:&SourcePyramid,pool:&mut TexturePool) {
+        if let Some(CustomProducer::Document(doc))=&mut self.custom {
+            doc.host=source.host.clone();doc.reader=source.reader_backing();doc.encoding=source.encoding;
+            doc.resident=None;
+            pool.reserve_sidecars(self.gpu_bytes()).expect("dropping old custom residency only reduces its charge");
+        }
+    }
+    pub fn replace_document(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        source: &SourcePyramid,
+        document: CustomMaskDocument,
+        diagnostic_slot: Option<u8>,
+        diagnostic_transform: Option<AiTransform>,
+    ) -> Result<Option<Vec<u8>>> {
+        ensure!(
+            self.source == Some(source.identity),
+            "custom document belongs to another source revision"
+        );
+        let revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("sidecar revision exhausted"))?;
+        let mut doc = Document {
+            request: CustomMaskRequest {
+                source_id: source.identity.0,
+                source_revision: source.identity.1,
+                mask_revision: revision,
+                source_width: source.width,
+                source_height: source.height,
+                document,
+                diagnostic_slot,
+                diagnostic_transform,
+            },
+            host: source.host.clone(),
+            reader: source.reader_backing(),
+            encoding: source.encoding,
+            resident: None,
+        };
+        let prepared = doc.prepare(self.ai_revision)?;
+        let needs_ai = doc.request.document.requires_semantics();
+        prepared.resource_plan(needs_ai.then_some(self.ai.metadata))?;
+        // Residency is not publication: failed candidates keep the accepted producer/revision.
+        if needs_ai {
+            self.ensure_ai(ctx, pool)?;
+        }
+        let semantics = needs_ai.then(|| self.ai.packed());
+        let (resident, overlay) = gpu::generate(
+            ctx,
+            pool,
+            self.gpu_bytes(),
+            &prepared,
+            &doc.host,
+            doc.encoding,
+            doc.reader.as_ref(),
+            semantics,
+        )?;
+        doc.resident = Some(resident);
+        // Diagnostics are ephemeral; trim rebuilds only the bank.
+        doc.request.diagnostic_slot = None;
+        doc.request.diagnostic_transform = None;
+        self.custom = Some(CustomProducer::Document(doc));
+        self.revision = revision;
+        pool.reserve_sidecars(self.gpu_bytes())?;
+        Ok(overlay)
+    }
+    pub(super) fn ensure_ai(&mut self, ctx: &GpuContext, pool: &mut TexturePool) -> Result<()> {
+        if self.ai.gpu.is_none() {
+            self.ai.gpu =
+                Some(upload_candidates(ctx, pool, self.gpu_bytes(), &[&self.ai])?.remove(0));
+        }
+        Ok(())
+    }
+}

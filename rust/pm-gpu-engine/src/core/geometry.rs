@@ -1,0 +1,273 @@
+use super::*;
+use crate::{
+    aux::repair::{
+        AcceptedRepairs, CompositionResources, PreparedComposition, RepairCompositionPass,
+        SourceGeometry,
+    },
+    sidecars::repair::RepairFrame,
+};
+pub(super) struct GeometryFrame {
+    pub core: wgpu::Texture,
+    pub fields: wgpu::Texture,
+    pub sampled: wgpu::Texture,
+    pub key: NodeKey,
+    pub coverage: Option<wgpu::Texture>,
+}
+impl CorePipeline {
+    pub(super) fn geometry_frame(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        graph: &mut RenderGraph,
+        batch: &mut Batch,
+        encoder: &mut wgpu::CommandEncoder,
+        pending: &mut Vec<Pending>,
+        stats: &mut GraphStats,
+        params: &RenderParams,
+        input: &wgpu::Texture,
+        source_key: NodeKey,
+        source: &SourcePyramid,
+        roi: NodeRoi,
+        halo: u32,
+        wide: bool,
+        warp: Option<crate::passes::s1_geometry::GeometryTexture<'_>>,
+        person: Option<crate::passes::s1_geometry::GeometryTexture<'_>>,
+        repair: Option<&RepairFrame>,
+        repair_revision: u64,
+    ) -> Result<GeometryFrame> {
+        let size = [roi.width, roi.height];
+        let expanded = size.map(|v| v + 2 * halo);
+        let key = NodeKey {
+            node: NodeId::GeomWarp,
+            upstream: source_key.fingerprint(),
+            parameters: fingerprint(&(
+                wide,
+                GeometryPass::cache_key_with_fields(
+                    &params.geometry,
+                    fingerprint(&source.identity),
+                    [input.width(), input.height()],
+                    expanded,
+                    warp,
+                    person,
+                    halo,
+                    true,
+                ),
+            )),
+            sidecars: fingerprint(&(repair_revision, repair.map(|r| r.strength.to_bits()))),
+            roi,
+        };
+        let cached = graph.cache.get(key);
+        let fields = graph.cache.auxiliary(key, 0);
+        let sampled = if halo > 0 {
+            graph.cache.auxiliary(key, 1)
+        } else {
+            cached.clone()
+        };
+        let coverage =
+            repair.and_then(|_| graph.cache.auxiliary(key, if halo > 0 { 2 } else { 1 }));
+        if let (Some(core), Some(fields), Some(sampled)) = (cached, fields, sampled) {
+            if repair.is_none() || coverage.is_some() {
+                stats.hits += 1;
+                return Ok(GeometryFrame {
+                    core,
+                    fields,
+                    sampled,
+                    key,
+                    coverage,
+                });
+            }
+        }
+        let format = if wide {
+            wgpu::TextureFormat::Rgba32Float
+        } else {
+            wgpu::TextureFormat::Rgba16Float
+        };
+        let pass = if wide {
+            if self.geometry_f32.is_none() {
+                let previous = pool.pipeline_asset_bytes();
+                pool.reserve_pipeline_assets(previous + 28)?;
+                let candidate = GeometryPass::new_for_format(&ctx.device, format);
+                if let Err(e) = ctx.check() {
+                    drop(candidate);
+                    pool.reserve_pipeline_assets(previous)?;
+                    return Err(e);
+                }
+                self.geometry_f32 = Some(candidate);
+            }
+            self.geometry_f32.as_ref().unwrap()
+        } else {
+            &self.geometry
+        };
+        let protected = [NodeId::SourcePyramid];
+        let scene = batch.acquire(ctx, pool, graph, expanded, format, &protected)?;
+        let fields_all = batch.acquire(
+            ctx,
+            pool,
+            graph,
+            if repair.is_some() { expanded } else { size },
+            wgpu::TextureFormat::Rgba32Float,
+            &protected,
+        )?;
+        batch.reserve_buffers(pool, 44 * 4 + if repair.is_some() {
+            std::mem::size_of::<crate::aux::repair::uniforms::CompositionParams>() as u64
+        } else { 0 })?;
+        if repair.is_some() {
+            pass.encode_with_halo_fields(
+                &ctx.device,
+                encoder,
+                input,
+                &scene,
+                &params.geometry,
+                warp,
+                person,
+                halo,
+                &fields_all,
+            )?;
+        } else {
+            pass.encode_with_fields(
+                &ctx.device,
+                encoder,
+                input,
+                &scene,
+                &params.geometry,
+                warp,
+                person,
+                halo,
+                Some(&fields_all),
+            )?;
+        }
+        let (sampled, coverage) = if let Some(repair) = repair {
+            let accepted = AcceptedRepairs::new(
+                repair.epoch,
+                repair
+                    .bundle
+                    .mapping_descriptor(repair.epoch.source_id, repair.epoch.inpaint_revision)?,
+                &repair.bundle.bytes,
+            )?;
+            let prepared =
+                PreparedComposition::with_rgba_coverage(&accepted, expanded, repair.strength)?;
+            if self.repair.is_none() {
+                let previous = pool.pipeline_asset_bytes();
+                pool.reserve_pipeline_assets(previous + 48)?;
+                let candidate = RepairCompositionPass::with_rgba_coverage(&ctx.device);
+                if let Err(error) = ctx.check() {
+                    drop(candidate);
+                    pool.reserve_pipeline_assets(previous)?;
+                    return Err(error);
+                }
+                self.repair = Some(candidate);
+            }
+            let output = batch.acquire(
+                ctx,
+                pool,
+                graph,
+                expanded,
+                wgpu::TextureFormat::Rgba32Float,
+                &protected,
+            )?;
+            let coverage = batch.acquire(
+                ctx,
+                pool,
+                graph,
+                expanded,
+                wgpu::TextureFormat::Rgba32Float,
+                &protected,
+            )?;
+            self.repair.as_ref().unwrap().encode(
+                &ctx.device,
+                encoder,
+                &prepared,
+                repair.epoch,
+                &CompositionResources {
+                    scene: &scene,
+                    geometry: SourceGeometry {
+                        epoch: repair.epoch,
+                        texture: &fields_all,
+                    },
+                    atlas: &repair.atlas,
+                    metadata: &repair.metadata,
+                    output: &output,
+                    coverage: &coverage,
+                },
+                prepared.resource_plan().total_bytes,
+            )?;
+            stats.dispatches += 1;
+            (
+                output,
+                Some(crop(
+                    ctx, pool, graph, batch, encoder, &coverage, size, halo,
+                )?),
+            )
+        } else {
+            (scene, None)
+        };
+        let core = crop(ctx, pool, graph, batch, encoder, &sampled, size, halo)?;
+        let fields = if repair.is_some() {
+            crop(ctx, pool, graph, batch, encoder, &fields_all, size, halo)?
+        } else {
+            fields_all
+        };
+        let mut auxiliary = vec![fields.clone()];
+        if halo > 0 {
+            auxiliary.push(sampled.clone());
+        }
+        if let Some(c) = &coverage {
+            auxiliary.push(c.clone());
+        }
+        pending.push(Pending {
+            key,
+            main: core.clone(),
+            auxiliary,
+        });
+        stats.dispatches += 1;
+        stats.dirty.insert(NodeId::GeomWarp);
+        Ok(GeometryFrame {
+            core,
+            fields,
+            sampled,
+            key,
+            coverage,
+        })
+    }
+}
+fn crop(
+    ctx: &GpuContext,
+    pool: &mut TexturePool,
+    graph: &mut RenderGraph,
+    batch: &mut Batch,
+    encoder: &mut wgpu::CommandEncoder,
+    input: &wgpu::Texture,
+    size: [u32; 2],
+    halo: u32,
+) -> Result<wgpu::Texture> {
+    if halo == 0 {
+        return Ok(input.clone());
+    }
+    let output = batch.acquire(
+        ctx,
+        pool,
+        graph,
+        size,
+        input.format(),
+        &[NodeId::SourcePyramid],
+    )?;
+    encoder.copy_texture_to_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: input,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: halo,
+                y: halo,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        output.as_image_copy(),
+        wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        },
+    );
+    Ok(output)
+}

@@ -1,6 +1,28 @@
 use super::*;
 
 
+    #[cfg(feature = "wgpu-backend")]
+    #[test]
+    fn bounded_export_resolves_automatic_source_globally_without_preview() {
+        let (w, h) = (1024, 512);
+        let mut source = [128, 128, 128, 255].repeat((w * h) as usize);
+        for y in 236..278 { for x in 334..376 { let i = ((y * w + x) * 4) as usize; source[i..i + 3].fill(0); } }
+        let stroke = RepairStroke { mode: RepairMode::Stamp, blend_mode: CloneBlendMode::Normal,
+            points: vec![[0.25, 0.5]], radius: 0.04, feather: 0., opacity: 1., source_offset: None };
+        let mut full_state = RepairState::default(); full_state.push_stroke(stroke.clone(), None);
+        let mut full = source.clone(); full_state.apply_full(&mut full, w, h);
+        let mut state = RepairState::default(); state.push_stroke(stroke, None);
+        let before = state.export_state_json();
+        let tools = crate::session_state::ManualToolsState { repair: state, ..Default::default() };
+        let mut raster = crate::bounded_export::manual::MemoryRaster { width: w, height: h, pixels: source };
+        let host = pm_engine::backend::raw_owned::RawHostBudget::new(64 << 20);
+        crate::bounded_export::manual::apply(&tools, &host, &mut raster).unwrap();
+        let expected = ((256 * w + 256) * 4) as usize;
+        assert_eq!(&raster.pixels[expected..expected + 4], &full[expected..expected + 4], "global source x301 must remain gray instead of tile fallback x354 black");
+        assert_eq!(tools.repair.export_state_json(), before, "job-local source resolution must preserve accepted tools");
+        assert_eq!(host.used_bytes(), 0);
+    }
+
     #[test]
     fn spot_auto_heal_removes_dark_blemish_on_gradient() {
         let (w, h) = (160u32, 160u32);

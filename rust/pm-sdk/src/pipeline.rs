@@ -1,40 +1,63 @@
 use super::*;
+#[cfg(feature = "wgpu-backend")]
+#[path = "raw_owned/mod.rs"]
+pub(crate) mod raw_owned;
+
+pub(crate) fn backend_params(session: &Session, params: &AdjustParams) -> AdjustParams {
+    #[cfg(feature = "wgpu-backend")]
+    if session.uses_bounded_export() { return crate::bounded_export::backend_params(params); }
+    let _ = session;
+    *params
+}
+
 pub(crate) fn ensure_denoise_prepared(
     guard: &mut Session,
     params: &AdjustParams,
 ) -> anyhow::Result<()> {
+    let _lease = guard.cancel.enter(None)?;
+    #[cfg(feature = "wgpu-backend")]
+    if guard
+        .engine
+        .as_ref()
+        .is_some_and(|engine| engine.backend_identity().backend.starts_with("wgpu-"))
+    {
+        return raw_owned::ensure(guard, params);
+    }
     if params.ai_denoise_amount <= 0.0 {
         return Ok(());
     }
     let decoded = guard
-        .doc.decoded
+        .doc
+        .decoded
         .as_ref()
         .ok_or_else(|| anyhow!("no photograph loaded for AI denoise"))?;
     if decoded.as_shot_wb.is_none() {
         return Err(anyhow!("AI 原生降噪仅支持相机 RAW 原片，非 RAW 图片不支持"));
     }
     let path = guard
-        .doc.path
+        .doc
+        .path
         .clone()
         .ok_or_else(|| anyhow!("AI denoise source path is unavailable"))?;
     let (id, revision, width, height) = {
         let engine = guard
             .engine
             .as_ref()
-            .ok_or_else(|| anyhow!("Halide engine missing"))?;
+            .ok_or_else(|| anyhow!("renderer missing"))?;
         let (id, revision) = engine
             .source_identity()
-            .ok_or_else(|| anyhow!("Halide source identity missing"))?;
+            .ok_or_else(|| anyhow!("renderer source identity missing"))?;
         let (width, height) = engine
             .source_size()
-            .ok_or_else(|| anyhow!("Halide source size missing"))?;
+            .ok_or_else(|| anyhow!("renderer source size missing"))?;
         (id, revision, width, height)
     };
     if guard.sync.denoise_ready == Some((id, revision)) {
         return Ok(());
     }
     guard.configure_ai_runtime()?;
-    let model = pm_ai::model_paths::resolve_model_file(guard.config.models()?, "rawnind_bayer.onnx");
+    let model =
+        pm_ai::model_paths::resolve_model_file(guard.config.models()?, "rawnind_bayer.onnx");
     if !model.is_file() {
         return Err(anyhow!("AI 降噪模型缺失: {}", model.display()));
     }
@@ -47,9 +70,19 @@ pub(crate) fn ensure_denoise_prepared(
         let engine = guard
             .engine
             .as_ref()
-            .ok_or_else(|| anyhow!("Halide engine missing"))?;
-        executor.run_bayer_job(engine, id, revision, &raw, crop, guard.cancel.0.as_ref())?;
+            .ok_or_else(|| anyhow!("renderer missing"))?;
+        let result = executor.run_bayer_job(
+            engine.as_ref(),
+            id,
+            revision,
+            &raw,
+            crop,
+            guard.cancel.operation_flag().as_ref(),
+        );
+        guard.cancel.check()?;
+        result?;
     }
+    guard.cancel.check()?;
     guard.sync.denoise_ready = Some((id, revision));
     Ok(())
 }
@@ -57,13 +90,14 @@ pub(crate) fn ensure_denoise_prepared(
 pub(crate) fn run_with_renderer_retry<T>(
     guard: &mut Session,
     params: &AdjustParams,
-    op: impl Fn(&ProductHalideEngine) -> anyhow::Result<T>,
+    op: impl Fn(&dyn RenderBackend) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
+    guard.cancel.check()?;
     let was_unavailable = {
         let engine = guard
             .engine
             .as_ref()
-            .ok_or_else(|| anyhow!("Halide engine missing"))?;
+            .ok_or_else(|| anyhow!("renderer missing"))?;
         if engine.renderer_state().ok() == Some(pm_render_contract::RendererState::Unavailable) {
             engine.explicit_retry_renderer()?;
             true
@@ -75,21 +109,24 @@ pub(crate) fn run_with_renderer_retry<T>(
         guard.sync.denoise_ready = None;
     }
     ensure_denoise_prepared(guard, params)?;
+    guard.cancel.check()?;
     let first_err = {
         let engine = guard
             .engine
             .as_ref()
-            .ok_or_else(|| anyhow!("Halide engine missing"))?;
-        match op(engine) {
-            Ok(val) => return Ok(val),
+            .ok_or_else(|| anyhow!("renderer missing"))?;
+        match op(engine.as_ref()) {
+            Ok(val) => { guard.cancel.check()?; return Ok(val); }
+            Err(err) if err.is::<SdkCancellation>() => return Err(err),
             Err(err) => err,
         }
     };
+    guard.cancel.check()?;
     {
         let engine = guard
             .engine
             .as_ref()
-            .ok_or_else(|| anyhow!("Halide engine missing"))?;
+            .ok_or_else(|| anyhow!("renderer missing"))?;
         engine
             .explicit_retry_renderer()
             .map_err(|retry_err| anyhow!("{first_err}; retry failed: {retry_err}"))?;
@@ -99,8 +136,8 @@ pub(crate) fn run_with_renderer_retry<T>(
     let engine = guard
         .engine
         .as_ref()
-        .ok_or_else(|| anyhow!("Halide engine missing"))?;
-    op(engine).map_err(|second| anyhow!("{first_err}; retry failed: {second}"))
+        .ok_or_else(|| anyhow!("renderer missing"))?;
+    op(engine.as_ref()).map_err(|second| anyhow!("{first_err}; retry failed: {second}"))
 }
 
 pub(crate) fn geometry_sig(params: &AdjustParams) -> Vec<f32> {
@@ -114,6 +151,11 @@ pub(crate) fn apply_curves_if_changed(
     curves: &CurveBank,
     local_curves: &HashMap<u8, CurveBank>,
 ) -> anyhow::Result<()> {
+    #[cfg(feature = "wgpu-backend")]
+    if state.sync.raw_owned.has_source() {
+        // A cached RGBA frame must not bypass input/device/auxiliary publication guards.
+        state.sync.base_preview_cache = None;
+    }
     let ordered: std::collections::BTreeMap<_, _> = local_curves.iter().collect();
     let sig = serde_json::to_string(&(curves, ordered))?;
     if sig == state.sync.last_curves_sig {
@@ -122,7 +164,7 @@ pub(crate) fn apply_curves_if_changed(
     let engine = state
         .engine
         .as_ref()
-        .ok_or_else(|| anyhow!("Halide engine missing"))?;
+        .ok_or_else(|| anyhow!("renderer missing"))?;
     for (channel, points) in curves.iter().enumerate() {
         engine.set_curve_points(channel as u8, points)?;
     }
@@ -144,7 +186,7 @@ pub(crate) fn apply_curves_if_changed(
 }
 
 pub(crate) fn upload_analysis_to_engine(
-    engine: &ProductHalideEngine,
+    engine: &dyn RenderBackend,
     analysis: &PhotoAnalysis,
     active_face: f32,
 ) -> anyhow::Result<()> {
@@ -158,7 +200,7 @@ pub(crate) fn upload_analysis_to_engine(
         }
     }
     if let Some((w, h, rgba)) = masks::build_portrait_mask_rgba(analysis, active_face) {
-        engine.set_face_mask_rgba(w, h, &rgba)?;
+        engine.set_selected_face_mask_rgba(w, h, &rgba, active_face)?;
     }
     if !analysis.retouch_patches.is_empty() {
         let patches: Vec<_> = analysis
@@ -193,8 +235,11 @@ pub(crate) fn install_analysis(
     guard: &mut Session,
     analysis: Arc<PhotoAnalysis>,
 ) -> anyhow::Result<()> {
+    guard.cancel.check()?;
+    let analysis_payload_key = crate::snapshot::analysis_payload_key(&analysis);
+    guard.cancel.check()?;
     if let Some(engine) = guard.engine.as_ref() {
-        upload_analysis_to_engine(engine, &analysis, -1.0)?;
+        upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0)?;
         guard.sync.last_active_face = -1.0;
     }
     guard.sync.last_geometry_sig.clear();
@@ -208,6 +253,8 @@ pub(crate) fn install_analysis(
         from_cache: false,
     });
     guard.doc.analysis = Some(analysis);
+    guard.doc.analysis_payload_key = Some(analysis_payload_key);
+    guard.sync.base_preview_cache = None;
     Ok(())
 }
 
@@ -219,28 +266,44 @@ pub(crate) fn apply_dcp_to_session(
     let amt_i = amount.round().clamp(0.0, 200.0) as i32;
     let cleaned = dcp_path.map(str::trim).filter(|s| !s.is_empty());
     let target_key = cleaned.map(|p| (p.to_string(), amt_i));
-    if guard.sync.active_dcp_key == target_key {
+    let target_stamp = cleaned.map(|p| source_stamp(Path::new(p))).transpose()?;
+    if guard.sync.active_dcp_key == target_key && guard.sync.active_dcp_stamp == target_stamp {
         return Ok(false);
     }
     let Some(base) = guard.doc.decoded.clone() else {
         guard.sync.active_dcp_key = target_key;
+        guard.sync.active_dcp_stamp = target_stamp;
         return Ok(false);
     };
 
     let profiled = match target_key.as_ref() {
         None => None,
         Some((path, amt)) => {
-            let prof = if let Some(cached) = guard.sync.dcp_cache.get(path) {
-                cached.clone()
-            } else {
-                let loaded = Arc::new(dcp::load_dcp(Path::new(path))?);
-                guard.sync.dcp_cache.insert(path.clone(), loaded.clone());
-                loaded
+            let cached = (guard.sync.active_dcp_stamp == target_stamp
+                && guard
+                    .sync
+                    .active_dcp_key
+                    .as_ref()
+                    .is_some_and(|(active, _)| active == path))
+            .then(|| guard.sync.dcp_cache.get(path).cloned())
+            .flatten();
+            let loaded = match cached {
+                Some(profile) => profile,
+                None => Arc::new(dcp::load_dcp(Path::new(path))?),
             };
-            Some(prof.apply_to_decoded(&base, guard.doc.raw_color_meta.as_ref(), *amt as f32))
+            guard.sync.dcp_cache.insert(path.clone(), loaded.clone());
+            Some(Arc::new(loaded.apply_to_decoded(
+                &base,
+                guard.doc.raw_color_meta.as_ref(),
+                *amt as f32,
+            )))
         }
     };
 
+    if cleaned.map(|p| source_stamp(Path::new(p))).transpose()? != target_stamp {
+        bail!("DCP profile changed while developing the source; retry");
+    }
+    guard.cancel.check()?;
     {
         let engine = guard.ensure_engine()?;
         if engine.renderer_state().ok() == Some(pm_render_contract::RendererState::Unavailable) {
@@ -253,12 +316,17 @@ pub(crate) fn apply_dcp_to_session(
         }
     }
 
+    #[cfg(feature = "wgpu-backend")]
+    guard.sync.raw_owned.source_loaded(profiled.unwrap_or(base));
+    guard.sync.active_dcp_key = target_key;
+    guard.sync.active_dcp_stamp = target_stamp;
+    guard.sync.denoise_ready = None;
+    guard.sync.base_preview_cache = None;
     if let Some(analysis) = guard.doc.analysis.clone() {
         if let Some(engine) = guard.engine.as_ref() {
-            upload_analysis_to_engine(engine, &analysis, -1.0)?;
+            upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0)?;
         }
     }
-    guard.sync.active_dcp_key = target_key;
     guard.retouch.clear();
     guard.events.emit(DomainEvent::RetouchInvalidated {
         reason: "dcp_profile_changed",

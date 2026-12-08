@@ -1,6 +1,6 @@
 import React from 'react';
 import type { CanvasToolMode, RenderFrame } from '../../types/editor';
-import type { TuringUiState } from '../../state/turingUiState';
+import type { EditorUiState } from '../../state/editorUiState';
 import type { CustomMaskUiState } from '../../state/customMasks';
 import type { LiveGpuWarpGrid } from './webglRenderer';
 import { LiveBrushPreviewCanvas } from './LiveBrushPreviewCanvas';
@@ -16,7 +16,7 @@ interface BrushAndMaskOverlayProps {
   frameWidth: number;
   frameHeight: number;
   canvasTool: CanvasToolMode;
-  turingUi: TuringUiState;
+  editorUi: EditorUiState;
   liquifyRadiusNorm: number;
   repairRadiusNorm: number;
   repairDrag: { points: Array<[number, number]>; offset?: [number, number] } | null;
@@ -36,7 +36,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
     frameWidth,
     frameHeight,
     canvasTool,
-    turingUi,
+    editorUi,
     liquifyRadiusNorm,
     repairRadiusNorm,
     repairDrag,
@@ -69,7 +69,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
     const activeRadius =
       (canvasTool === 'liquify' ? liquifyRadiusNorm : repairRadiusNorm) * minEdge;
     const liveSourcePt =
-      canvasTool === 'remove' && (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch')
+      canvasTool === 'remove' && (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch')
         ? activeRepairOffset && toolHover
           ? ([toolHover[0] + activeRepairOffset[0], toolHover[1] + activeRepairOffset[1]] as [number, number])
           : repairSource
@@ -83,7 +83,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
             frameWidth={svgW}
             frameHeight={svgH}
             canvasTool={canvasTool}
-            turingUi={turingUi}
+            editorUi={editorUi}
             repairRadiusNorm={repairRadiusNorm}
             repairDrag={repairDrag}
             activeRepairOffset={activeRepairOffset}
@@ -97,7 +97,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
             className="absolute inset-0 w-full h-full pointer-events-none"
           >
             {canvasTool === 'remove' &&
-              turingUi.repairMode === 'spot' &&
+              editorUi.repairMode === 'spot' &&
               repairDrag &&
               repairDrag.points.length > 0 && (
                 <path
@@ -111,7 +111,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                   strokeLinejoin="round"
                 />
               )}
-            {canvasTool === 'remove' && turingUi.repairShowGuides && liveSourcePt && (
+            {canvasTool === 'remove' && editorUi.repairShowGuides && liveSourcePt && (
               <g>
                 {toolHover && (
                   <line
@@ -157,28 +157,28 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                 const outerR = Math.max(4, activeRadius);
                 const isLiquify = canvasTool === 'liquify';
                 const strokeColor = isLiquify
-                  ? turingUi.liquifyTool === 'freeze'
+                  ? editorUi.liquifyTool === 'freeze'
                     ? '#EE2B5B'
-                    : turingUi.liquifyTool === 'thaw'
+                    : editorUi.liquifyTool === 'thaw'
                       ? '#22C55E'
-                      : turingUi.liquifyTool === 'reconstruct'
+                      : editorUi.liquifyTool === 'reconstruct'
                         ? '#38D9F5'
-                        : turingUi.liquifyTool === 'twirl'
+                        : editorUi.liquifyTool === 'twirl'
                           ? '#F59E0B'
                           : '#FFFFFF'
                   : '#FFFFFF';
                 const innerR = isLiquify
-                  ? Math.max(2, outerR * (0.22 + 0.68 * (turingUi.liquifyPressure / 100)))
+                  ? Math.max(2, outerR * (0.22 + 0.68 * (editorUi.liquifyPressure / 100)))
                   : 0;
                 const crossLen = Math.max(3, Math.min(outerR * 0.22, unitStroke * 4.5));
                 const modeGlyph = isLiquify
-                  ? turingUi.liquifyTool === 'bloat'
+                  ? editorUi.liquifyTool === 'bloat'
                     ? '+'
-                    : turingUi.liquifyTool === 'pucker'
+                    : editorUi.liquifyTool === 'pucker'
                       ? '−'
-                      : turingUi.liquifyTool === 'twirl'
+                      : editorUi.liquifyTool === 'twirl'
                         ? '↻'
-                        : turingUi.liquifyTool === 'pushLeft'
+                        : editorUi.liquifyTool === 'pushLeft'
                           ? '←'
                           : null
                   : null;

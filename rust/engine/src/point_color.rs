@@ -1,6 +1,6 @@
 //! LightCraft Point Color metadata/parameter resolution (colorops.rs, b70ae174, MIT).
 //! Copyright (c) 2026 ArtCraft Team and the LightCraft contributors.
-//! See docs/third-party/lightcraft-LICENSE-MIT.txt.
+//! See docs/technical/licenses/algorithm-MIT.txt.
 use serde::{Deserialize, Serialize};
 pub const MAX_POINTS: usize = 8;
 pub const POINT_COUNT: usize = 1634;

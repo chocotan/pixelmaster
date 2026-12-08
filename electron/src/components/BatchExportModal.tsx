@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Folder, FolderOpen, Layers, X } from 'lucide-react';
-import type { ExportTaskRecord } from '../types/editor';
+import type { ExportFormat, ExportTaskRecord } from '../types/editor';
+import { EXR_HDR_REQUIREMENT, isExportFormat } from '../../electron-src/exportTypes';
 import { pathDirname, pathJoin } from '../utils/platform';
 
 const EXPORT_PREFS_KEY = 'pm_export_prefs_v1';
@@ -11,7 +12,7 @@ export type ExportDirMode = 'photoSubdir' | 'custom';
 interface StoredExportPrefs {
   dirMode: ExportDirMode;
   customDir: string;
-  format: 'jpg' | 'png' | 'tiff';
+  format: ExportFormat;
   quality: number;
 }
 
@@ -23,10 +24,7 @@ function loadExportPrefs(): StoredExportPrefs {
       return {
         dirMode: parsed.dirMode === 'custom' ? 'custom' : 'photoSubdir',
         customDir: typeof parsed.customDir === 'string' ? parsed.customDir : '',
-        format:
-          parsed.format === 'png' || parsed.format === 'tiff' || parsed.format === 'jpg'
-            ? parsed.format
-            : 'jpg',
+        format: isExportFormat(parsed.format) ? parsed.format : 'jpg',
         quality:
           typeof parsed.quality === 'number' && parsed.quality >= 50 && parsed.quality <= 100
             ? parsed.quality
@@ -50,7 +48,7 @@ function saveExportPrefs(prefs: StoredExportPrefs) {
 export interface BatchExportRequest {
   dirMode: ExportDirMode;
   customDir: string;
-  format: 'jpg' | 'png' | 'tiff';
+  format: ExportFormat;
   quality: number;
   scope: ExportScope;
 }
@@ -60,6 +58,7 @@ interface BatchExportModalProps {
   activePhotoPath: string | null;
   photoCount: number;
   selectedCount: number;
+  hdrReady: Record<ExportScope, boolean>;
   exporting: boolean;
   progressText: string;
   tasks: ExportTaskRecord[];
@@ -72,6 +71,7 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
   activePhotoPath,
   photoCount,
   selectedCount,
+  hdrReady,
   exporting,
   progressText,
   tasks,
@@ -110,7 +110,8 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
   const activeTasks = tasks.filter((t) => t.status === 'running' || t.status === 'queued');
   const runningTask = tasks.find((t) => t.status === 'running');
   const displayDir = prefs.dirMode === 'custom' ? prefs.customDir : defaultPhotoSubdir;
-  const canSubmit = prefs.dirMode === 'photoSubdir' || prefs.customDir.trim().length > 0;
+  const hdrError = prefs.format === 'exr' && !hdrReady[scope] ? EXR_HDR_REQUIREMENT : null;
+  const canSubmit = !hdrError && (prefs.dirMode === 'photoSubdir' || prefs.customDir.trim().length > 0);
   const targetCount =
     scope === 'all' ? photoCount : scope === 'selected' ? Math.max(1, selectedCount) : 1;
 
@@ -121,10 +122,10 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="w-[480px] bg-pm-surface-2 border border-pm-border-strong rounded-xl shadow-2xl overflow-hidden">
+      <div role="dialog" aria-modal="true" aria-labelledby="export-title" className="w-[480px] bg-pm-surface-2 border border-pm-border-strong rounded-xl shadow-2xl overflow-hidden">
         <div className="px-4 py-3 border-b border-pm-border flex items-center justify-between">
           <div className="flex items-center gap-2">
-            <h2 className="text-sm font-semibold text-white">导出全分辨率成片</h2>
+            <h2 id="export-title" className="text-sm font-semibold text-white">导出全分辨率成片</h2>
             {exporting && (
               <span className="px-1.5 py-0.5 rounded bg-pm-accent/20 text-pm-accent text-[10px] font-medium">
                 后台队列运行中 ({activeTasks.length})
@@ -265,17 +266,21 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
           {/* Format & quality */}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-pm-text-2 mb-1">文件格式</label>
+              <label htmlFor="export-format" className="block text-pm-text-2 mb-1">文件格式</label>
               <select
+                id="export-format"
+                aria-describedby={prefs.format === 'exr' ? 'export-hdr-hint' : undefined}
+                aria-invalid={Boolean(hdrError)}
                 value={prefs.format}
-                onChange={(e) =>
-                  updatePrefs({ format: e.target.value as 'jpg' | 'png' | 'tiff' })
-                }
+                onChange={(e) => {
+                  if (isExportFormat(e.target.value)) updatePrefs({ format: e.target.value });
+                }}
                 className="w-full bg-pm-surface-0 border border-pm-border rounded px-2 py-1.5 text-pm-text-1"
               >
                 <option value="jpg">JPEG (.jpg)</option>
                 <option value="png">PNG 8-bit (.png)</option>
                 <option value="tiff">TIFF (.tiff)</option>
+                <option value="exr">OpenEXR HDR (.exr)</option>
               </select>
             </div>
             <div>
@@ -292,6 +297,12 @@ export const BatchExportModal: React.FC<BatchExportModalProps> = ({
               />
             </div>
           </div>
+
+          {prefs.format === 'exr' && (
+            <p id="export-hdr-hint" role={hdrError ? 'alert' : undefined} className="text-pm-text-1">
+              {hdrError ?? '按所选照片当前的 HDR 设置导出；不会修改调色参数。'}
+            </p>
+          )}
 
           {/* Live background status */}
           {(exporting || progressText) && (

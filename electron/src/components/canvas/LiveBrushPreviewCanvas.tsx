@@ -1,6 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import type { CanvasToolMode, RenderFrame } from '../../types/editor';
-import type { TuringUiState } from '../../state/turingUiState';
+import type { EditorUiState } from '../../state/editorUiState';
 import type { LiveGpuWarpGrid } from './webglRenderer';
 
 interface LiveBrushPreviewCanvasProps {
@@ -8,7 +8,7 @@ interface LiveBrushPreviewCanvasProps {
   frameWidth: number;
   frameHeight: number;
   canvasTool: CanvasToolMode;
-  turingUi: TuringUiState;
+  editorUi: EditorUiState;
   repairRadiusNorm: number;
   repairDrag: { points: Array<[number, number]>; offset?: [number, number] } | null;
   activeRepairOffset: [number, number] | null;
@@ -17,7 +17,7 @@ interface LiveBrushPreviewCanvasProps {
 }
 
 function mapBlendMode(
-  mode: TuringUiState['repairBlendMode'],
+  mode: EditorUiState['repairBlendMode'],
 ): GlobalCompositeOperation {
   switch (mode) {
     case 'multiply':
@@ -66,7 +66,7 @@ export const LiveBrushPreviewCanvas: React.FC<LiveBrushPreviewCanvasProps> = Rea
     frameWidth,
     frameHeight,
     canvasTool,
-    turingUi,
+    editorUi,
     repairRadiusNorm,
     repairDrag,
     activeRepairOffset,
@@ -87,11 +87,11 @@ export const LiveBrushPreviewCanvas: React.FC<LiveBrushPreviewCanvasProps> = Rea
       Boolean(
         repairDrag ||
           (toolHover &&
-            turingUi.repairShowOverlay &&
-            (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch') &&
+            editorUi.repairShowOverlay &&
+            (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch') &&
             activeRepairOffset),
       );
-    const needsLiquifyMesh = canvasTool === 'liquify' && turingUi.liquifyShowMesh;
+    const needsLiquifyMesh = canvasTool === 'liquify' && editorUi.liquifyShowMesh;
 
     useEffect(() => {
       const canvas = canvasRef.current;
@@ -187,8 +187,8 @@ export const LiveBrushPreviewCanvas: React.FC<LiveBrushPreviewCanvasProps> = Rea
 
       const minEdge = Math.min(cw, ch);
       const rPx = Math.max(3, repairRadiusNorm * minEdge);
-      const feather = Math.max(0.05, 1 - turingUi.repairDensity / 100);
-      const opacity = Math.max(0.05, turingUi.repairPressure / 100);
+      const feather = Math.max(0.05, 1 - editorUi.repairDensity / 100);
+      const opacity = Math.max(0.05, editorUi.repairPressure / 100);
       const sxScale = srcEntry.width / cw;
       const syScale = srcEntry.height / ch;
 
@@ -259,8 +259,8 @@ export const LiveBrushPreviewCanvas: React.FC<LiveBrushPreviewCanvasProps> = Rea
         })();
         const [offU, offV] = repairDrag.offset ?? fallbackSpotOffset;
         const blendOp =
-          turingUi.repairMode === 'stamp' ? mapBlendMode(turingUi.repairBlendMode) : 'source-over';
-        const liveAlpha = turingUi.repairMode === 'stamp' ? opacity : Math.min(0.92, opacity);
+          editorUi.repairMode === 'stamp' ? mapBlendMode(editorUi.repairBlendMode) : 'source-over';
+        const liveAlpha = editorUi.repairMode === 'stamp' ? opacity : Math.min(0.92, opacity);
         for (const pt of repairDrag.points) {
           drawSampledDab(pt[0] * cw, pt[1] * ch, offU, offV, liveAlpha, blendOp);
         }
@@ -270,11 +270,11 @@ export const LiveBrushPreviewCanvas: React.FC<LiveBrushPreviewCanvasProps> = Rea
       // 2b. Brush-interior Clone Overlay Ghost on hover (before clicking!)
       if (
         toolHover &&
-        turingUi.repairShowOverlay &&
-        (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch') &&
+        editorUi.repairShowOverlay &&
+        (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch') &&
         activeRepairOffset
       ) {
-        const ghostAlpha = Math.max(0.1, Math.min(0.95, turingUi.repairOverlayOpacity / 100));
+        const ghostAlpha = Math.max(0.1, Math.min(0.95, editorUi.repairOverlayOpacity / 100));
         drawSampledDab(
           toolHover[0] * cw,
           toolHover[1] * ch,
@@ -289,13 +289,13 @@ export const LiveBrushPreviewCanvas: React.FC<LiveBrushPreviewCanvasProps> = Rea
       frameWidth,
       frameHeight,
       canvasTool,
-      turingUi.repairMode,
-      turingUi.repairBlendMode,
-      turingUi.repairDensity,
-      turingUi.repairPressure,
-      turingUi.repairShowOverlay,
-      turingUi.repairOverlayOpacity,
-      turingUi.liquifyShowMesh,
+      editorUi.repairMode,
+      editorUi.repairBlendMode,
+      editorUi.repairDensity,
+      editorUi.repairPressure,
+      editorUi.repairShowOverlay,
+      editorUi.repairOverlayOpacity,
+      editorUi.liquifyShowMesh,
       repairRadiusNorm,
       repairDrag,
       activeRepairOffset,

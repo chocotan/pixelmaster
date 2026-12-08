@@ -58,11 +58,38 @@ fn capabilities_are_owned_json_without_a_runtime_and_clear_prior_errors() {
         assert_eq!(capabilities["colorSpace"], "srgb");
         assert_eq!(capabilities["modelsConfigured"], false);
         assert_eq!(capabilities["cacheEnabled"], false);
+        assert!(capabilities["rendererIdentity"].is_null());
+        let backends = capabilities["renderBackends"].as_array().unwrap();
+        let halide = backends.iter().find(|b| b["backend"] == "halide").unwrap();
+        assert_eq!(halide["compiled"], false);
+        assert_eq!(halide["supportedScopes"], serde_json::json!([]));
+        let wgpu = backends.iter().find(|b| b["backend"] == "wgpu").unwrap();
+        assert_eq!(wgpu["compiled"], true);
+        assert!(!wgpu["supportedScopes"].as_array().unwrap().is_empty());
         assert!(capabilities["missingModels"].as_array().unwrap().len() >= 3);
         // Returned JSON is independently owned, like frame storage.
         pm_sdk_v1_session_destroy(handle);
         assert_eq!(CStr::from_ptr(json).to_str().unwrap(), text);
         pm_sdk_v1_string_free(json);
+    }
+}
+
+#[test]
+fn retired_backend_errors_keep_constructor_outputs_owned_and_session_null() {
+    unsafe {
+        for json in [r#"{"renderBackend":"halide"}"#, r#"{"backend":"cuda"}"#] {
+            let config = text(json);
+            let mut handle = ptr::null_mut();
+            let mut error = ptr::null_mut();
+            assert_eq!(
+                pm_sdk_v1_session_create(config.as_ptr(), &mut handle, &mut error),
+                PM_SDK_ERROR
+            );
+            assert!(handle.is_null());
+            assert!(!error.is_null());
+            assert!(CStr::from_ptr(error).to_str().unwrap().contains("retired"));
+            pm_sdk_v1_string_free(error);
+        }
     }
 }
 

@@ -335,7 +335,7 @@ impl Context {
 
         // Front / 3/4 pose: emit tight left & right armpit ROIs centered on the armpit crease
         // (`0.34 * ref_scale` below each shoulder, `0.08 * sh_w` inward, `radius = 0.28 * ref_scale`)
-        // matching the 256x256 BreastRemoval teacher framing while staying clear of neck/collarbone.
+        // matching the 256x256 BreastRemoval reference framing while staying clear of neck/collarbone.
         if l_ok && r_ok && sh_w >= ref_scale * 0.42 {
             let in_x = sh_dx / sh_w;
             let in_y = sh_dy / sh_w;

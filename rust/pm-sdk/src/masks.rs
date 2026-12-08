@@ -1,7 +1,7 @@
 use anyhow::Result;
 use pm_ai::analyzer::PhotoAnalysis;
 use pm_ai::warp::{build_body_geometry_tables, LiquifyParams};
-use pm_engine::{AdjustParams, ProductHalideEngine};
+use pm_engine::{AdjustParams, RenderBackend};
 
 /// Person-major `local_tone_bank` layout: 4 person slots × 17 semantic channels = 68 bytes/pixel.
 const PERSON_SLOTS: usize = 4;
@@ -530,7 +530,7 @@ pub fn build_dense_warp_for_params(
 }
 
 pub fn upload_geometry_anchors(
-    engine: &ProductHalideEngine,
+    engine: &dyn RenderBackend,
     analysis: &PhotoAnalysis,
     params: &AdjustParams,
 ) -> Result<()> {
@@ -542,7 +542,7 @@ pub fn upload_geometry_anchors(
     }
 }
 
-/// Exact CPU mirror of Halide `warp_cache.cpp` Mode B (PixCake `OP_SCALE` + `OP_PUSH` with
+/// Exact CPU mirror of Halide `warp_cache.cpp` Mode B (Native `OP_SCALE` + `OP_PUSH` with
 /// two-sided organ protection) for generating real-time WebGL2 preview displacement grids.
 #[allow(dead_code)]
 fn eval_mode_b_inverse_warp(

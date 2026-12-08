@@ -186,7 +186,7 @@ fn resolve_reference_manifest(
 }
 
 /// Relocate legacy absolute paths saved inside immutable SHA-locked manifests/reports
-/// (e.g. `/home/choco/Downloads/pixelmaster2/evaluations/...` or `.../data/pairs-...`)
+/// (e.g. `/workspace/project/evaluations/...` or `.../data/pairs-...`)
 /// into the active repository/ML workspace without touching the hashed JSON bytes.
 pub fn relocate_legacy_ml_path(recorded: &str, hints: &[&Path]) -> PathBuf {
     let raw = Path::new(recorded);

@@ -367,100 +367,76 @@ export function useCameraProfilesAndExport({
 
   const handleExport = async (opts: BatchExportRequest) => {
     if (!activePhoto || !params) return;
-    const state = editorStore.getState();
-
-    // Snapshot latest live manual liquify / repair state of the active photo without blocking editing
-    let activeLiquify = activePhoto.manualLiquify ?? null;
-    let activeRepair = activePhoto.manualRepair ?? null;
+    const epoch = photoEpoch.current;
     try {
-      const liqRes = JSON.parse(
-        await window.pixelmaster.liquifyCommand(JSON.stringify({ action: 'exportState' })),
-      ) as { state?: string | null };
-      if (typeof liqRes.state === 'string' || liqRes.state === null) {
-        activeLiquify = liqRes.state ?? null;
-      }
-    } catch {
-      // ignore if session has no liquify state
-    }
-    try {
-      const repRes = JSON.parse(
-        await window.pixelmaster.repairCommand(JSON.stringify({ action: 'exportState' })),
-      ) as { state?: string | null };
-      if (typeof repRes.state === 'string' || repRes.state === null) {
-        activeRepair = repRes.state ?? null;
-      }
-    } catch {
-      // ignore if session has no repair state
-    }
-
-    const targets =
-      opts.scope === 'all'
+      const state = editorStore.getState();
+      const targets = opts.scope === 'all'
         ? state.photos
         : opts.scope === 'selected'
-          ? Array.from(state.selectedPhotoIndices)
-              .sort((a, b) => a - b)
-              .map((idx) => state.photos[idx])
-              .filter((p): p is NonNullable<typeof p> => Boolean(p))
+          ? [...state.selectedPhotoIndices].sort((a, b) => a - b)
+            .map((idx) => state.photos[idx]).filter((p): p is NonNullable<typeof p> => Boolean(p))
           : [activePhoto];
+      if (!targets.length) return;
 
-    if (targets.length === 0) return;
-
-    const jobs: ExportJobInput[] = targets.map((item) => {
-      const isCurrent = item.path === activePhoto.path;
-      const itemParams = isCurrent ? params : item.params;
-      const itemCurves = isCurrent ? curves : item.curves;
-      const itemLocalCurves = isCurrent ? localCurvesRef.current : (item.localCurves ?? {});
-      const itemDcp = isCurrent ? dcpProfilePathRef.current : (item.dcpProfilePath ?? null);
-      const itemMaskUi = isCurrent
-        ? customMaskUiRef.current
-        : ((item.customMasks as CustomMaskUiState | undefined) ?? createDefaultCustomMaskUiState());
-      const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
-        itemMaskUi.document,
-        itemParams.crop,
-      );
-      const outDir =
-        opts.dirMode === 'custom' && opts.customDir.trim().length > 0
-          ? opts.customDir.trim()
-          : pathJoin(pathDirname(item.path), 'pixelmaster_export');
-
-      return {
-        photoPath: item.path,
-        outDir,
-        format: opts.format,
-        quality: opts.quality,
-        paramsJson: JSON.stringify(itemParams),
-        curvesJson: JSON.stringify(itemCurves),
-        localCurvesJson:
-          Object.keys(itemLocalCurves).length > 0 ? JSON.stringify(itemLocalCurves) : null,
-        dcpProfilePath: itemDcp,
-        customMasksDocJson: docJson,
-        customMasksCropJson: cropJson,
-        manualLiquify: isCurrent ? activeLiquify : (item.manualLiquify ?? null),
-        manualRepair: isCurrent ? activeRepair : (item.manualRepair ?? null),
-      };
-    });
-
-    try {
+      // Serialize every recipe before awaiting native state so subsequent editing cannot change a queued snapshot.
+      const jobs: ExportJobInput[] = targets.map((item) => {
+        const isCurrent = item.path === activePhoto.path;
+        const itemParams = isCurrent ? params : item.params;
+        const itemLocalCurves = isCurrent ? localCurvesRef.current : (item.localCurves ?? {});
+        const maskUi = isCurrent ? customMaskUiRef.current
+          : ((item.customMasks as CustomMaskUiState | undefined) ?? createDefaultCustomMaskUiState());
+        const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(maskUi.document, itemParams.crop);
+        return {
+          photoPath: item.path,
+          outDir: opts.dirMode === 'custom' && opts.customDir.trim()
+            ? opts.customDir.trim() : pathJoin(pathDirname(item.path), 'pixelmaster_export'),
+          format: opts.format, quality: opts.quality,
+          paramsJson: JSON.stringify(itemParams), curvesJson: JSON.stringify(isCurrent ? curves : item.curves),
+          localCurvesJson: Object.keys(itemLocalCurves).length ? JSON.stringify(itemLocalCurves) : null,
+          dcpProfilePath: isCurrent ? dcpProfilePathRef.current : (item.dcpProfilePath ?? null),
+          customMasksDocJson: docJson, customMasksCropJson: cropJson,
+          manualLiquify: item.manualLiquify ?? null, manualRepair: item.manualRepair ?? null,
+        };
+      });
+      const currentJob = jobs.find((job) => job.photoPath === activePhoto.path);
+      if (currentJob) {
+        if (nativeReadyEpoch.current !== epoch) throw new Error('原图尚未加载完成，请等待预览就绪后导出。');
+        for (const [command, field] of [
+          [window.pixelmaster.liquifyCommand, 'manualLiquify'],
+          [window.pixelmaster.repairCommand, 'manualRepair'],
+        ] as const) {
+          const result = JSON.parse(await command(JSON.stringify({ action: 'exportState' }))) as { state?: unknown };
+          if (photoEpoch.current !== epoch || nativeReadyEpoch.current !== epoch) {
+            throw new Error('导出快照期间切换了原图，请重新提交导出。');
+          }
+          if (!result || !(result.state === null || typeof result.state === 'string')) {
+            throw new Error('无法读取完整的手工编辑快照，请重试导出。');
+          }
+          currentJob[field] = result.state;
+        }
+      }
       const snap = await window.pixelmaster.exportEnqueue(jobs);
       setTasks(snap.items);
       setExporting(snap.activeCount > 0);
       setExportProgress(`已加入后台导出队列 (${jobs.length} 张)`);
       showToast?.(`已加入后台导出队列 (${jobs.length} 张)，可继续修图`);
     } catch (err) {
-      setExportProgress(`提交导出任务失败: ${String(err)}`);
+      const message = `提交导出任务失败: ${String(err)}`;
+      setExportProgress(message);
+      setErrorMsg(message);
     }
   };
 
   const handleCancelExportTask = (id: string) => {
-    void window.pixelmaster.exportCancel(id).catch(() => {});
+    void window.pixelmaster.exportCancel(id).catch((err) => setErrorMsg(String(err)));
   };
 
   const handleCancelAllExports = () => {
-    void window.pixelmaster.exportCancelAll().catch(() => {});
+    void window.pixelmaster.exportCancelAll().catch((err) => setErrorMsg(String(err)));
   };
 
   const handleClearFinishedExports = () => {
-    void window.pixelmaster.exportClearFinished().catch(() => {});
+    void window.pixelmaster.exportClearFinished().catch((err) => setErrorMsg(String(err)));
   };
 
   return {

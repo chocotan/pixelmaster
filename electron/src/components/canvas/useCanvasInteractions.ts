@@ -5,7 +5,7 @@ import type {
   CropSettings,
   InspectorTab,
 } from '../../types/editor';
-import type { TuringUiState } from '../../state/turingUiState';
+import type { EditorUiState } from '../../state/editorUiState';
 import type { CustomMaskGeometry, CustomMaskUiState } from '../../state/customMasks';
 import {
   constrainCrop,
@@ -30,10 +30,10 @@ export interface UseCanvasInteractionsOptions {
   srcH: number;
   zoom: number;
   pan: { x: number; y: number };
-  turingUi: TuringUiState;
+  editorUi: EditorUiState;
   aiCreativeState?: AiCreativeRuntimeState;
   onCanvasToolChange: (tool: CanvasToolMode) => void;
-  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
+  onUpdateEditorUi: (patch: Partial<EditorUiState>) => void;
   onZoomChange: (nextZoom: number) => void;
   onPanChange: (nextPan: { x: number; y: number }) => void;
   onCropChange: (nextCrop: CropSettings, commit: boolean) => void;
@@ -89,10 +89,10 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     srcH,
     zoom,
     pan,
-    turingUi,
+    editorUi,
     aiCreativeState,
     onCanvasToolChange,
-    onUpdateTuringUi,
+    onUpdateEditorUi,
     onZoomChange,
     onPanChange,
     onCropChange,
@@ -152,18 +152,18 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
   const aiObjectBrushActive =
     activeTab === 'aiCreative' &&
     canvasTool === 'none' &&
-    turingUi.aiCreativeMode === 'object' &&
-    (turingUi.aiObjectTool === 'brush' || turingUi.aiObjectTool === 'eraser');
+    editorUi.aiCreativeMode === 'object' &&
+    (editorUi.aiObjectTool === 'brush' || editorUi.aiObjectTool === 'eraser');
   const aiPasserbyEditActive =
     activeTab === 'aiCreative' &&
     canvasTool === 'none' &&
-    turingUi.aiCreativeMode === 'passerby' &&
-    turingUi.aiPasserbyEditMask;
+    editorUi.aiCreativeMode === 'passerby' &&
+    editorUi.aiPasserbyEditMask;
   const aiPasserbyEraseBackActive =
     activeTab === 'aiCreative' &&
     canvasTool === 'none' &&
-    turingUi.aiCreativeMode === 'passerby' &&
-    turingUi.aiPasserbyEraseBack;
+    editorUi.aiCreativeMode === 'passerby' &&
+    editorUi.aiPasserbyEraseBack;
   const aiBrushActive = aiObjectBrushActive || aiPasserbyEditActive || aiPasserbyEraseBackActive;
   const aiBrushKind: 'mask' | 'eraseBack' = aiPasserbyEraseBackActive ? 'eraseBack' : 'mask';
   const aiBrushRadiusNorm = Math.max(
@@ -171,24 +171,24 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     Math.min(
       0.22,
       (aiPasserbyEraseBackActive
-        ? turingUi.aiPasserbyEraseBackSize
+        ? editorUi.aiPasserbyEraseBackSize
         : aiPasserbyEditActive
-          ? turingUi.aiPasserbyBrushSize
-          : turingUi.aiBrushSize) / 1000,
+          ? editorUi.aiPasserbyBrushSize
+          : editorUi.aiBrushSize) / 1000,
     ),
   );
   const aiBrushDefaultAdd = aiPasserbyEraseBackActive
-    ? turingUi.aiPasserbyEraseBackRestore
+    ? editorUi.aiPasserbyEraseBackRestore
     : aiPasserbyEditActive
-      ? turingUi.aiPasserbyBrushMode === 'add'
-      : turingUi.aiObjectTool === 'brush';
+      ? editorUi.aiPasserbyBrushMode === 'add'
+      : editorUi.aiObjectTool === 'brush';
 
   // Reset locked aligned offset whenever user switches aligned mode or exits remove tool
   useEffect(() => {
-    if (!turingUi.repairAligned || canvasTool !== 'remove') {
+    if (!editorUi.repairAligned || canvasTool !== 'remove') {
       setRepairAlignedOffset(null);
     }
-  }, [turingUi.repairAligned, canvasTool]);
+  }, [editorUi.repairAligned, canvasTool]);
   const [aiBoxDrag, setAiBoxDrag] = useState<{ start: [number, number]; end: [number, number] } | null>(null);
   const [maskDrag, setMaskDrag] = useState<MaskDragState>(null);
   const [spacePanning, setSpacePanning] = useState(false);
@@ -202,8 +202,8 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     lastTickMs: number;
   } | null>(null);
 
-  const liquifyRadiusNorm = Math.max(0.008, turingUi.liquifySize / 900);
-  const repairRadiusNorm = Math.max(0.005, turingUi.repairSize / 1000);
+  const liquifyRadiusNorm = Math.max(0.008, editorUi.liquifySize / 900);
+  const repairRadiusNorm = Math.max(0.005, editorUi.repairSize / 1000);
 
   // Clean up liquify hold rAF loop when tool closes or unmounts
   useEffect(() => {
@@ -243,27 +243,27 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         e.preventDefault();
         const delta = e.key === ']' ? 6 : -6;
         if (canvasTool === 'liquify') {
-          onUpdateTuringUi({
-            liquifySize: Math.max(5, Math.min(200, turingUi.liquifySize + delta)),
+          onUpdateEditorUi({
+            liquifySize: Math.max(5, Math.min(200, editorUi.liquifySize + delta)),
           });
         } else if (canvasTool === 'remove') {
-          onUpdateTuringUi({
-            repairSize: Math.max(5, Math.min(120, turingUi.repairSize + delta)),
+          onUpdateEditorUi({
+            repairSize: Math.max(5, Math.min(120, editorUi.repairSize + delta)),
           });
         } else if (aiPasserbyEraseBackActive) {
-          onUpdateTuringUi({
+          onUpdateEditorUi({
             aiPasserbyEraseBackSize: Math.max(
               8,
-              Math.min(140, turingUi.aiPasserbyEraseBackSize + delta),
+              Math.min(140, editorUi.aiPasserbyEraseBackSize + delta),
             ),
           });
         } else if (aiPasserbyEditActive) {
-          onUpdateTuringUi({
-            aiPasserbyBrushSize: Math.max(8, Math.min(140, turingUi.aiPasserbyBrushSize + delta)),
+          onUpdateEditorUi({
+            aiPasserbyBrushSize: Math.max(8, Math.min(140, editorUi.aiPasserbyBrushSize + delta)),
           });
         } else if (aiObjectBrushActive) {
-          onUpdateTuringUi({
-            aiBrushSize: Math.max(8, Math.min(140, turingUi.aiBrushSize + delta)),
+          onUpdateEditorUi({
+            aiBrushSize: Math.max(8, Math.min(140, editorUi.aiBrushSize + delta)),
           });
         }
         return;
@@ -273,8 +273,8 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         if (e.key === '{' || e.key === '}') {
           e.preventDefault();
           const delta = e.key === '}' ? 5 : -5;
-          onUpdateTuringUi({
-            liquifyPressure: Math.max(1, Math.min(100, turingUi.liquifyPressure + delta)),
+          onUpdateEditorUi({
+            liquifyPressure: Math.max(1, Math.min(100, editorUi.liquifyPressure + delta)),
           });
           return;
         }
@@ -344,13 +344,13 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     aiObjectBrushActive,
     aiPasserbyEditActive,
     aiPasserbyEraseBackActive,
-    turingUi.liquifySize,
-    turingUi.liquifyPressure,
-    turingUi.repairSize,
-    turingUi.aiBrushSize,
-    turingUi.aiPasserbyBrushSize,
-    turingUi.aiPasserbyEraseBackSize,
-    onUpdateTuringUi,
+    editorUi.liquifySize,
+    editorUi.liquifyPressure,
+    editorUi.repairSize,
+    editorUi.aiBrushSize,
+    editorUi.aiPasserbyBrushSize,
+    editorUi.aiPasserbyEraseBackSize,
+    onUpdateEditorUi,
     onLiquifyAction,
     onCanvasToolChange,
   ]);
@@ -433,13 +433,13 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
   };
 
   const onContextMenu = (e: React.MouseEvent) => {
-    if (activeTab === 'aiCreative' && turingUi.aiCreativeMode === 'object') {
+    if (activeTab === 'aiCreative' && editorUi.aiCreativeMode === 'object') {
       e.preventDefault();
     }
   };
 
   const onMouseDown = (e: React.MouseEvent) => {
-    if (activeTab === 'crop' && turingUi.cropStraightenTool && imageBoxRef.current && e.button === 0) {
+    if (activeTab === 'crop' && editorUi.cropStraightenTool && imageBoxRef.current && e.button === 0) {
       const box = imageBoxRef.current.getBoundingClientRect();
       if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
         const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
@@ -465,7 +465,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
           setAiBrushHover({ pos: [nx, ny], radiusNorm: aiBrushRadiusNorm, add, kind: aiBrushKind });
           return;
         }
-        if (turingUi.aiCreativeMode === 'object') {
+        if (editorUi.aiCreativeMode === 'object') {
           if (aiCreativeState?.busy) return;
           if (e.button === 0) {
             setAiBoxDrag({ start: [nx, ny], end: [nx, ny] });
@@ -477,7 +477,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
             return;
           }
         }
-        if (turingUi.aiCreativeMode === 'passerby' && e.button === 0) {
+        if (editorUi.aiCreativeMode === 'passerby' && e.button === 0) {
           if (aiCreativeState?.busy) return;
           const hit = aiCreativeState?.passerbyCandidates.find(
             (c) => nx >= c.bboxNorm[0] && nx <= c.bboxNorm[2] && ny >= c.bboxNorm[1] && ny <= c.bboxNorm[3],
@@ -514,13 +514,13 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
           | 'bloat'
           | 'freeze'
           | 'thaw' =
-          e.altKey && turingUi.liquifyTool === 'bloat'
+          e.altKey && editorUi.liquifyTool === 'bloat'
             ? 'pucker'
-            : e.altKey && turingUi.liquifyTool === 'pucker'
+            : e.altKey && editorUi.liquifyTool === 'pucker'
               ? 'bloat'
-              : turingUi.liquifyTool;
+              : editorUi.liquifyTool;
         const dir =
-          e.altKey && (turingUi.liquifyTool === 'twirl' || turingUi.liquifyTool === 'pushLeft')
+          e.altKey && (editorUi.liquifyTool === 'twirl' || editorUi.liquifyTool === 'pushLeft')
             ? -1
             : 1;
         const makeDab = (x: number, y: number, dx: number, dy: number) => ({
@@ -530,10 +530,10 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
           dx,
           dy,
           radius: liquifyRadiusNorm,
-          pressure: turingUi.liquifyPressure / 100,
-          rate: turingUi.liquifyRate / 100,
+          pressure: editorUi.liquifyPressure / 100,
+          rate: editorUi.liquifyRate / 100,
           direction: dir,
-          pinEdges: turingUi.liquifyPinEdges,
+          pinEdges: editorUi.liquifyPinEdges,
         });
         if (mode !== 'push' && mode !== 'pushLeft') onLiquifyDabs?.([makeDab(nx, ny, 0, 0)], true);
         const state: {
@@ -565,24 +565,24 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
         const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
         if (e.button !== 0) return;
-        if (e.altKey && (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch')) {
+        if (e.altKey && (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch')) {
           setRepairSource([nx, ny]);
           setRepairAlignedOffset(null);
           setRepairSourceHint(null);
           return;
         }
-        if (turingUi.repairMode === 'stamp' && !repairSource) {
+        if (editorUi.repairMode === 'stamp' && !repairSource) {
           setRepairSourceHint('请先按住 Alt + 左键点击画布，设置仿制图章的取样源点');
           return;
         }
         setRepairSourceHint(null);
         let offset: [number, number] | undefined = undefined;
-        if (repairSource && (turingUi.repairMode === 'stamp' || turingUi.repairMode === 'patch')) {
-          if (turingUi.repairAligned && repairAlignedOffset) {
+        if (repairSource && (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch')) {
+          if (editorUi.repairAligned && repairAlignedOffset) {
             offset = repairAlignedOffset;
           } else {
             offset = [repairSource[0] - nx, repairSource[1] - ny];
-            if (turingUi.repairAligned) {
+            if (editorUi.repairAligned) {
               setRepairAlignedOffset(offset);
             }
           }
@@ -689,13 +689,13 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
             const ddx = (nx - drag.lastX) / nSteps;
             const ddy = (ny - drag.lastY) / nSteps;
             const mode =
-              drag.altKey && turingUi.liquifyTool === 'bloat'
+              drag.altKey && editorUi.liquifyTool === 'bloat'
                 ? 'pucker'
-                : drag.altKey && turingUi.liquifyTool === 'pucker'
+                : drag.altKey && editorUi.liquifyTool === 'pucker'
                   ? 'bloat'
-                  : turingUi.liquifyTool;
+                  : editorUi.liquifyTool;
             const dir =
-              drag.altKey && (turingUi.liquifyTool === 'twirl' || turingUi.liquifyTool === 'pushLeft')
+              drag.altKey && (editorUi.liquifyTool === 'twirl' || editorUi.liquifyTool === 'pushLeft')
                 ? -1
                 : 1;
             const dabs = [];
@@ -707,10 +707,10 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
                 dx: ddx,
                 dy: ddy,
                 radius: liquifyRadiusNorm,
-                pressure: turingUi.liquifyPressure / 100,
-                rate: turingUi.liquifyRate / 100,
+                pressure: editorUi.liquifyPressure / 100,
+                rate: editorUi.liquifyRate / 100,
                 direction: dir,
-                pinEdges: turingUi.liquifyPinEdges,
+                pinEdges: editorUi.liquifyPinEdges,
               });
             }
             drag.lastX = nx;
@@ -770,7 +770,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         const delta = flipped ? deg : -deg;
         const nextAngle = Math.max(-45, Math.min(45, Math.round((crop.straighten + delta) * 10) / 10));
         onCropChange(constrainCrop({ ...crop, straighten: nextAngle }, srcW, srcH), true);
-        onUpdateTuringUi({ cropStraightenTool: false });
+        onUpdateEditorUi({ cropStraightenTool: false });
       }
       return;
     }
@@ -805,17 +805,17 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
       const committed = repairDrag;
       setRepairDrag(null);
       const manualMode: 'spot' | 'patch' | 'stamp' =
-        turingUi.repairMode === 'patch' || turingUi.repairMode === 'stamp'
-          ? turingUi.repairMode
+        editorUi.repairMode === 'patch' || editorUi.repairMode === 'stamp'
+          ? editorUi.repairMode
           : 'spot';
       if (onRepairStroke) {
         onRepairStroke({
           mode: manualMode,
-          blendMode: turingUi.repairBlendMode,
+          blendMode: editorUi.repairBlendMode,
           points: committed.points,
           radius: repairRadiusNorm,
-          feather: Math.max(0.05, 1 - turingUi.repairDensity / 100),
-          opacity: Math.max(0.05, turingUi.repairPressure / 100),
+          feather: Math.max(0.05, 1 - editorUi.repairDensity / 100),
+          opacity: Math.max(0.05, editorUi.repairPressure / 100),
           sourceOffset: committed.offset,
         });
       } else {
@@ -898,7 +898,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
 
   const activeRepairOffset: [number, number] | null =
     repairDrag?.offset ??
-    (turingUi.repairAligned && repairAlignedOffset
+    (editorUi.repairAligned && repairAlignedOffset
       ? repairAlignedOffset
       : repairSource && toolHover
         ? [repairSource[0] - toolHover[0], repairSource[1] - toolHover[1]]

@@ -285,7 +285,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
   );
 });
 
-interface TuringSwitchProps {
+interface EditorSwitchProps {
   label: string;
   checked: boolean;
   badge?: string;
@@ -296,7 +296,7 @@ interface TuringSwitchProps {
   onChange: (next: boolean) => void;
 }
 
-export const TuringSwitch: React.FC<TuringSwitchProps> = ({
+export const EditorSwitch: React.FC<EditorSwitchProps> = ({
   label,
   checked,
   badge,
@@ -331,6 +331,7 @@ export const TuringSwitch: React.FC<TuringSwitchProps> = ({
     <button
       type="button"
       role="switch"
+      aria-label={label}
       aria-checked={checked}
       onClick={() => onChange(!checked)}
       className={`relative w-7 h-3.5 rounded-full transition-colors shrink-0 border ${

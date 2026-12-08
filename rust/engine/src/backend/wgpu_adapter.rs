@@ -1,0 +1,198 @@
+use super::{
+    wgpu_params::{self, GpuSourceInfo},
+    RenderBackend,
+};
+use crate::{AdjustParams, DecodedImage, Frame};
+use anyhow::{anyhow, ensure, Context, Result};
+#[cfg(test)]
+use pm_gpu_engine::uniforms::RenderParams;
+use pm_gpu_engine::WgpuRenderEngine;
+use pm_render_contract::{GpuIdentity, RendererState};
+use std::sync::{Mutex, MutexGuard, TryLockError};
+#[path = "wgpu_backend/custom_document.rs"]
+mod custom_document;
+#[path = "wgpu_backend/geometry.rs"]
+mod geometry;
+#[path = "wgpu_backend/hdr.rs"]
+mod hdr;
+#[path = "wgpu_backend/bounded_export.rs"]
+pub mod bounded_export;
+#[path = "wgpu_backend/private_file_cache.rs"]
+mod private_file_cache;
+#[path = "wgpu_backend/lifecycle.rs"]
+mod lifecycle;
+#[path = "wgpu_backend/local_color.rs"]
+mod local_color;
+#[path = "wgpu_backend/repair.rs"]
+mod repair;
+#[path = "wgpu_backend/sidecars.rs"]
+mod sidecars;
+#[path = "wgpu_backend/raw_publication.rs"]
+mod raw_publication;
+#[path = "wgpu_backend/snapshot.rs"]
+mod snapshot;
+#[path = "wgpu_backend/state.rs"]
+mod state;
+#[cfg(test)]
+#[path = "wgpu_backend/tests.rs"]
+mod tests;
+#[cfg(test)]
+use lifecycle::validate_source;
+use state::BackendState;
+/// Product strategy; one transaction guard spans source resolution, GPU work and publication.
+pub struct WgpuBackend {
+    engine: WgpuRenderEngine,
+    state: Mutex<BackendState>,
+}
+impl RenderBackend for WgpuBackend {
+    fn begin_private_file_cache(&self) -> Result<()> { self.begin_native_private_file_cache() }
+    fn end_private_file_cache(&self) -> Result<()> { self.end_native_private_file_cache() }
+    fn export_file(&self, request: super::export_file::ExportFileRequest<'_>) -> Result<super::export_file::ExportFileResult> {
+        self.export_sdk_file(request)
+    }
+    fn revision_snapshot(&self) -> Result<Option<super::snapshot::BackendRevisionSnapshot>> {
+        self.read_revision_snapshot()
+    }
+    fn raw_source_stamp(&self)->Result<super::RawSourceStamp> {WgpuBackend::raw_source_stamp(self)}
+    fn reserve_raw_runtime(&self,plan:&super::RawImagePlan,host:&super::RawHostBudget)->Result<std::sync::Arc<super::RawSessionMemory>> {
+        WgpuBackend::reserve_raw_runtime(self,plan,host)
+    }
+    fn reserve_raw_for_runtime(&self,plan:&super::RawImagePlan,host:&super::RawHostBudget,runtime:std::sync::Arc<super::RawSessionMemory>)->Result<std::sync::Arc<super::RawResidentMemory>> {
+        WgpuBackend::reserve_raw_for_runtime(self,plan,host,runtime)
+    }
+    fn reserve_raw_residents(&self,plan:&super::RawImagePlan,host:&super::RawHostBudget)->Result<std::sync::Arc<super::RawResidentMemory>> {
+        WgpuBackend::reserve_raw_residents(self,plan,host)
+    }
+    fn reauthorize_raw_source(&self,r:super::RawReauthorizationRequest<'_>)->Result<super::SourceLineage> {
+        WgpuBackend::reauthorize_raw_source(self,r)
+    }
+    fn prepare_raw_publication(&self,r:super::RawPublicationRequest<'_>)->Result<super::PreparedRawSource<'_>> {
+        WgpuBackend::prepare_raw_publication(self,r)
+    }
+    fn prepare_raw_amount(&self,r:super::RawAmountRequest<'_>)->Result<super::PreparedRawSource<'_>> {
+        WgpuBackend::prepare_raw_amount(self,r)
+    }
+    fn publish_raw_source(&self,p:super::PreparedRawSource<'_>,bridge:&pm_gpu_engine::aux::ai_region::HostTensorBridge,guard:&mut dyn FnMut(&pm_gpu_engine::aux::raw_denoise::image::ImageEpoch)->Result<()>)->Result<super::SourceLineage> {
+        WgpuBackend::publish_raw_source(self,p,bridge,guard)
+    }
+
+    fn backend_identity(&self) -> &GpuIdentity {
+        self.engine.backend_identity()
+    }
+    fn renderer_state(&self) -> Result<RendererState> {
+        self.lifecycle_state()
+    }
+    fn trim_vram(&self, aggressive: bool) -> Result<()> {
+        let _state = self.state()?;
+        self.engine.trim_vram(aggressive)
+    }
+    fn load_source(&self, source: &DecodedImage) -> Result<()> {
+        self.load_original(source)
+    }
+    fn source_size(&self) -> Option<(u32, u32)> {
+        self.state.lock().ok()?.source.map(|s| (s.width, s.height))
+    }
+    fn source_identity(&self) -> Option<(u64, u64)> {
+        let _state = self.state.lock().ok()?;
+        self.engine.source_identity()
+    }
+    fn output_size(&self, params: &AdjustParams) -> Result<(u32, u32)> {
+        self.geometry_size(params)
+    }
+    fn set_face_mask_rgba(&self, w: u32, h: u32, rgba: &[u8]) -> Result<()> {
+        self.set_selected_face_mask_rgba(w, h, rgba, -1.)
+    }
+    fn set_selected_face_mask_rgba(
+        &self,
+        w: u32,
+        h: u32,
+        rgba: &[u8],
+        active_face: f32,
+    ) -> Result<()> {
+        WgpuBackend::set_selected_face_mask_rgba(self, w, h, rgba, active_face)
+    }
+    fn set_local_mask_bank(&self, w: u32, h: u32, c: u16, b: &[u8]) -> Result<()> {
+        self.publish_local_mask(w, h, c, b)
+    }
+    fn set_custom_mask_bank(&self, w: u32, h: u32, c: u16, b: &[u8]) -> Result<()> {
+        self.publish_custom_mask(w, h, c, b)
+    }
+    fn set_geometry_anchors(&self, faces: &[[[f32; 4]; 64]]) -> Result<()> {
+        self.publish_anchors(faces)
+    }
+    fn set_warp_field(&self, w: u32, h: u32, xy: &[f32]) -> Result<()> {
+        self.publish_warp(w, h, xy)
+    }
+    fn set_curve_points(&self, c: u8, points: &[(f32, f32)]) -> Result<()> {
+        self.publish_curve(c, points)
+    }
+    fn set_local_curve_points(&self, r: u8, c: u8, points: &[(f32, f32)]) -> Result<()> {
+        self.publish_local_curve(r, c, points)
+    }
+    fn set_custom_mask_document_for_crop(
+        &self,
+        d: pm_render_contract::CustomMaskDocument,
+        s: Option<u8>,
+        c: Option<crate::crop::CropSettings>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.publish_custom_document(d, s, c)
+    }
+    fn repair_state(&self) -> Result<(u64, u64, u64)> {
+        self.repair_call(|e| e.repair_state())
+    }
+    fn inpaint_patches_snapshot(&self) -> Result<Vec<([u32; 4], Vec<u8>, bool)>> {
+        self.repair_call(|e| e.inpaint_patches_snapshot())
+    }
+    fn automatic_inpaint_patches_snapshot(&self) -> Result<Vec<([u32; 4], Vec<u8>, bool)>> {
+        self.repair_call(|e| e.automatic_inpaint_patches_snapshot())
+    }
+    fn replace_inpaint_patches(&self, p: &[([u32; 4], Vec<u8>, bool)]) -> Result<()> {
+        self.repair_replace(p)
+    }
+    fn replace_automatic_inpaint_patches(&self, p: &[([u32; 4], &[u8])]) -> Result<()> {
+        self.repair_call(|e| e.replace_automatic_inpaint_patches(p))
+    }
+    fn remove_diagnostics(&self, w: u32, h: u32, s: u8, input: Option<&[u8]>) -> Result<Vec<u8>> {
+        self.repair_diagnostic(w, h, s, input)
+    }
+    fn repaired_source_preview(&self, rect: [u32; 4]) -> Result<Vec<u8>> {
+        self.repair_call(|e| e.repaired_source_preview(rect))
+    }
+    fn remove_patch(&self, op: &pm_render_contract::RemoveOperation) -> Result<Vec<u8>> {
+        self.repair_call(|e| e.remove_patch(op))
+    }
+    fn remove_scores(&self, op: &pm_render_contract::RemoveOperation) -> Result<[f32; 48]> {
+        self.repair_call(|e| e.remove_scores(op))
+    }
+    fn apply_remove_operation(&self, op: &pm_render_contract::RemoveOperation) -> Result<u64> {
+        self.repair_call(|e| e.apply_remove_operation(op))
+    }
+    fn export_rgba(&self, params: &AdjustParams) -> Result<Frame> {
+        self.render_geometry_export(params)
+    }
+    fn export_hdr_f32(&self, params: &AdjustParams) -> Result<crate::hdr::HdrFrame> {
+        self.export_native_hdr(params)
+    }
+    fn render_preview_rgba(&self, w: u32, h: u32, p: &AdjustParams) -> Result<Frame> {
+        self.render_geometry_region(None, w, h, p)
+    }
+    fn render_region_rgba(
+        &self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        p: &AdjustParams,
+    ) -> Result<Frame> {
+        self.render_geometry_region(Some([x, y, w, h]), w, h, p)
+    }
+}
+#[cfg(test)]
+fn parameters_for_render(
+    p: &AdjustParams,
+    s: GpuSourceInfo,
+    w: u32,
+    h: u32,
+) -> Result<RenderParams> {
+    wgpu_params::pack(p, s, w, h)
+}

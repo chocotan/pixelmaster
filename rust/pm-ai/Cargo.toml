@@ -9,6 +9,7 @@ crate-type = ["rlib", "cdylib"]
 [features]
 default = []
 native-capi = []
+wgpu-backend = ["dep:pm-gpu-engine", "pm-engine/wgpu-backend"]
 
 [dependencies]
 anyhow = "1"
@@ -20,8 +21,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 pm-engine = { path = "../engine" }
+pm-gpu-engine = { path = "../pm-gpu-engine", optional = true }
 pm-domain = { path = "../pm-domain" }
 pm-render-contract = { path = "../pm-render-contract" }
+
+[dev-dependencies]
+wgpu = "24"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ort = { version = "2.0.0-rc.13", features = ["load-dynamic", "ndarray", "coreml"] }

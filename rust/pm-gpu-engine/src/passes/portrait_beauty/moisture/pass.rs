@@ -1,0 +1,241 @@
+use super::{plan::Stage, MoistureInputs, MoistureParams, MoisturePlan, MoistureResources};
+use anyhow::{ensure, Result};
+use wgpu::util::DeviceExt;
+const NAMES: [&[&str]; 4] = [
+    &["build", "down"],
+    &["init", "refine", "clean"],
+    &["top", "direction", "majority", "directed"],
+    &["up", "finish"],
+];
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Uniform {
+    size: [u32; 4],
+    ab: [u32; 4],
+    cd: [u32; 4],
+    canvas: [u32; 4],
+    controls: [f32; 4],
+}
+unsafe impl bytemuck::Zeroable for Uniform {}
+unsafe impl bytemuck::Pod for Uniform {}
+pub struct MoisturePass {
+    pipelines: Vec<Vec<wgpu::ComputePipeline>>,
+    byte_pipelines: [wgpu::ComputePipeline;2],
+}
+impl MoisturePass {
+    pub fn new(device: &wgpu::Device) -> Result<Self> {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let up = crate::passes::precision::nearest_even_fp16(
+            include_str!("../../../shaders/s3_moisture_up.wgsl"),
+            "linear_out",
+        );
+        let sources = [
+            include_str!("../../../shaders/s3_moisture_pyramid.wgsl"),
+            include_str!("../../../shaders/s3_moisture_masks.wgsl"),
+            include_str!("../../../shaders/s3_moisture_filter.wgsl"),
+            up.as_str(),
+        ];
+        let pipelines = sources
+            .into_iter()
+            .enumerate()
+            .map(|(i, source)| {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("S3 fixed-point Portraiture"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                NAMES[i]
+                    .iter()
+                    .map(|name| {
+                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some(name),
+                            layout: None,
+                            module: &module,
+                            entry_point: Some(name),
+                            compilation_options: Default::default(),
+                            cache: None,
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+        let byte_sources=super::byte_shader_sources();
+        let byte_pipelines=std::array::from_fn(|i| {
+            let module=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("S3 moisture byte boundary"),source:wgpu::ShaderSource::Wgsl(byte_sources[i].as_str().into())});
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("S3 moisture byte boundary"),layout:None,module:&module,entry_point:Some(if i==0 {"build"} else {"finish"}),compilation_options:Default::default(),cache:None})
+        });
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
+            anyhow::bail!("S3 moisture pipeline validation failed: {error}");
+        }
+        Ok(Self { pipelines, byte_pipelines })
+    }
+    pub fn encode(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::Texture,
+        output: &wgpu::Texture,
+        p: &MoistureParams,
+        inputs: &MoistureInputs<'_>,
+        resources: Option<&MoistureResources<'_>>,
+    ) -> Result<()> {
+        let plan = MoisturePlan::new(input.width(), input.height(), p, inputs.beauty.coverage)?;
+        if plan.is_identity() {
+            return Ok(());
+        }
+        inputs.beauty.validate(input.width(), input.height())?;
+        ensure!(
+            input != output
+                && input.format() == inputs.source_precision.format()
+                && (
+                    input.width(),
+                    input.height(),
+                    wgpu::TextureFormat::Rgba16Float
+                ) == (output.width(), output.height(), output.format()),
+            "S3 moisture typed graph boundary mismatch"
+        );
+        ensure!(
+            input.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING)
+                && output
+                    .usage()
+                    .contains(wgpu::TextureUsages::STORAGE_BINDING),
+            "S3 moisture boundary usage mismatch"
+        );
+        let buffers = resources
+            .ok_or_else(|| anyhow::anyhow!("S3 moisture missing caller-budgeted packed buffers"))?;
+        buffers.validate(&plan)?;
+        ensure!(
+            plan.slots.iter().all(
+                |slot| slot.bytes <= u64::from(device.limits().max_storage_buffer_binding_size)
+            ),
+            "S3 moisture storage binding limit; native nonlocal pyramid guide requires full canvas or a future global-checkpoint/window scheduler"
+        );
+        for stage in &plan.stages {
+            self.stage(
+                device, encoder, input, output, p, inputs, &plan, buffers, stage, false,
+            )?;
+        }
+        Ok(())
+    }
+    /// Native byte input/output with source_bridge's original sidecar/canvas sampling.
+    /// Standalone linear IO retains source_fields projection; HDR/alpha restore belongs to the factory.
+    pub fn encode_byte(&self, device:&wgpu::Device, encoder:&mut wgpu::CommandEncoder, input:&wgpu::Texture, output:&wgpu::Texture, p:&MoistureParams, inputs:&MoistureInputs<'_>, resources:&MoistureResources<'_>)->Result<()> {
+        let plan=MoisturePlan::new(input.width(),input.height(),p,inputs.beauty.coverage)?;
+        if plan.is_identity() {return Ok(());}
+        inputs.beauty.validate(input.width(),input.height())?;
+        ensure!(input!=output && [input.width(),input.height()]==[output.width(),output.height()],"S3 moisture byte alias/extent mismatch");
+        for (t,usage) in [(input,wgpu::TextureUsages::TEXTURE_BINDING),(output,wgpu::TextureUsages::STORAGE_BINDING)] {
+            ensure!(t.format()==wgpu::TextureFormat::Rgba8Uint && t.usage().contains(usage) && t.dimension()==wgpu::TextureDimension::D2 && t.depth_or_array_layers()==1 && t.mip_level_count()==1 && t.sample_count()==1 && t.width().max(t.height())<=device.limits().max_texture_dimension_2d,"S3 moisture byte texture contract");
+        }
+        resources.validate(&plan)?;
+        ensure!(plan.slots.iter().all(|s|s.bytes<=u64::from(device.limits().max_storage_buffer_binding_size)),"S3 moisture full-canvas packed buffer exceeds device binding bound");
+        for stage in &plan.stages {self.stage(device,encoder,input,output,p,inputs,&plan,resources,stage,true)?;}
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn stage(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        input: &wgpu::Texture,
+        output: &wgpu::Texture,
+        p: &MoistureParams,
+        inputs: &MoistureInputs<'_>,
+        plan: &MoisturePlan,
+        r: &MoistureResources<'_>,
+        stage: &Stage,
+        byte: bool,
+    ) -> Result<()> {
+        let mut dimensions = [[1u32; 2]; 4];
+        for (i, dim) in dimensions.iter_mut().enumerate() {
+            if let Some(id) = stage.inputs[i] {
+                let image = &plan.images[id];
+                *dim = [image.width, image.height];
+            }
+        }
+        let u = Uniform {
+            size: [stage.width, stage.height, stage.level, stage.flags],
+            ab: [
+                dimensions[0][0],
+                dimensions[0][1],
+                dimensions[1][0],
+                dimensions[1][1],
+            ],
+            cd: [
+                dimensions[2][0],
+                dimensions[2][1],
+                dimensions[3][0],
+                dimensions[3][1],
+            ],
+            canvas: [plan.width, plan.height, plan.padded[0], plan.padded[1]],
+            controls: [p.face_amount / 100., p.body_amount / 100., if byte {1.} else {0.}, 0.],
+        };
+        let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("S3 fixed-point stage parameters"),
+            contents: bytemuck::bytes_of(&u),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let mut bindings = Vec::new();
+        for (binding, id) in stage.inputs.iter().enumerate() {
+            if let Some(id) = id {
+                bindings.push(wgpu::BindGroupEntry {
+                    binding: binding as u32,
+                    resource: r.buffers[plan.images[*id].slot].as_entire_binding(),
+                });
+            }
+        }
+        if let Some(id) = stage.output {
+            bindings.push(wgpu::BindGroupEntry {
+                binding: 6,
+                resource: r.buffers[plan.images[id].slot].as_entire_binding(),
+            });
+        }
+        bindings.push(wgpu::BindGroupEntry {
+            binding: 7,
+            resource: uniform.as_entire_binding(),
+        });
+        if matches!(stage.entry,"init"|"top"|"direction"|"directed"|"up"|"finish") {bindings.push(wgpu::BindGroupEntry {binding:12,resource:r.tables.as_entire_binding()});}
+        let textures: Vec<(u32, &wgpu::Texture)> = match stage.entry {
+            "build" => vec![(8, input)],
+            "finish" => vec![
+                (8, input),
+                (9, inputs.beauty.face_mask.unwrap()),
+                (10, inputs.beauty.source_fields.unwrap()),
+                (11, output),
+            ],
+            _ => vec![],
+        };
+        let views: Vec<_> = textures
+            .iter()
+            .map(|(i, t)| (*i, t.create_view(&Default::default())))
+            .collect();
+        bindings.extend(views.iter().map(|(i, v)| wgpu::BindGroupEntry {
+            binding: *i,
+            resource: wgpu::BindingResource::TextureView(v),
+        }));
+        let index = NAMES[stage.module]
+            .iter()
+            .position(|name| *name == stage.entry)
+            .unwrap();
+        let pipeline = if byte && stage.entry=="build" {&self.byte_pipelines[0]} else if byte && stage.entry=="finish" {&self.byte_pipelines[1]} else {&self.pipelines[stage.module][index]};
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(stage.entry),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &bindings,
+        });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some(stage.entry),
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(stage.width.div_ceil(8), stage.height.div_ceil(8), 1);
+        Ok(())
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn uniform_layout_matches() {
+        assert_eq!(std::mem::size_of::<super::Uniform>(), 80);
+    }
+}

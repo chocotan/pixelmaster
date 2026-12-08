@@ -13,8 +13,8 @@ import { defaultCurves } from '../../schema/controls';
 import {
   // FILTER_CATEGORIES,
   // FILTER_PRESETS,
-  type TuringUiState,
-} from '../../state/turingUiState';
+  type EditorUiState,
+} from '../../state/editorUiState';
 import {
   listActiveAiMaskRecords,
   type CustomMaskGeometry,
@@ -22,7 +22,7 @@ import {
   type CustomMaskUiState,
   LOCAL_FIELD_KEYS,
 } from '../../state/customMasks';
-import { ResetSlider, TuringSwitch } from '../ResetSlider';
+import { ResetSlider, EditorSwitch } from '../ResetSlider';
 import { HistogramPanel } from '../HistogramPanel';
 import { CameraProfilePanel } from '../CameraProfilePanel';
 import { CurveEditor } from '../CurveEditor';
@@ -51,7 +51,7 @@ interface AdjustTabProps {
   dcpProfiles: DcpProfileInfo[];
   dcpDirs: string[];
   dcpBusy: boolean;
-  turingUi: TuringUiState;
+  editorUi: EditorUiState;
   onSubModeChange: (mode: AdjustSubMode) => void;
   onRunAiAnalysis: () => void;
   onPreviewAiMaskOverlay: (
@@ -80,7 +80,7 @@ interface AdjustTabProps {
   onCommitDirectGeometry: (slot: number, geometry: CustomMaskGeometry) => void;
   onLocalCurveRecordChange: (record: number, nextBank: CurveBank, commit: boolean) => void;
   onToggleMaskOverlay: (show: boolean) => void;
-  onUpdateTuringUi: (patch: Partial<TuringUiState>) => void;
+  onUpdateEditorUi: (patch: Partial<EditorUiState>) => void;
   onTogglePointPicking: () => void;
   onParamsChange: (next: AdjustParams, commit: boolean, field?: string) => void;
   onCurvesChange: (next: CurveBank, commit: boolean) => void;
@@ -122,7 +122,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
   dcpProfiles,
   dcpDirs,
   dcpBusy,
-  turingUi,
+  editorUi,
   onSubModeChange,
   onRunAiAnalysis,
   onPreviewAiMaskOverlay,
@@ -139,7 +139,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
   onCommitDirectGeometry,
   onLocalCurveRecordChange,
   onToggleMaskOverlay,
-  onUpdateTuringUi,
+  onUpdateEditorUi,
   onTogglePointPicking,
   onParamsChange,
   onCurvesChange,
@@ -174,16 +174,16 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
   });
 
   const toggle = (k: string) => setOpen((p) => ({ ...p, [k]: !p[k] }));
-  /* const selectiveCur = turingUi.selectiveColorValues[turingUi.selectiveColorTarget] ?? [0, 0, 0, 0];
+  /* const selectiveCur = editorUi.selectiveColorValues[editorUi.selectiveColorTarget] ?? [0, 0, 0, 0];
 
   const updateSelective = (compIdx: 0 | 1 | 2 | 3, val: number) => {
-    const prev = turingUi.selectiveColorValues[turingUi.selectiveColorTarget] ?? [0, 0, 0, 0];
+    const prev = editorUi.selectiveColorValues[editorUi.selectiveColorTarget] ?? [0, 0, 0, 0];
     const nextRow: [number, number, number, number] = [...prev] as [number, number, number, number];
     nextRow[compIdx] = val;
-    onUpdateTuringUi({
+    onUpdateEditorUi({
       selectiveColorValues: {
-        ...turingUi.selectiveColorValues,
-        [turingUi.selectiveColorTarget]: nextRow,
+        ...editorUi.selectiveColorValues,
+        [editorUi.selectiveColorTarget]: nextRow,
       },
     });
   }; */
@@ -300,14 +300,14 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
               <span className="text-[11px] font-medium text-pm-text-1">AI 智能调整</span>
             </div>
 
-            <TuringSwitch
+            <EditorSwitch
               label="AI智能校色"
               hint="智能分析画面曝光与色温"
               expandable
               expanded={aiExpand}
               onToggleExpand={() => setAiExpand((v) => !v)}
-              checked={turingUi.aiColorEnabled}
-              onChange={(v) => onUpdateTuringUi({ aiColorEnabled: v })}
+              checked={editorUi.aiColorEnabled}
+              onChange={(v) => onUpdateEditorUi({ aiColorEnabled: v })}
             />
             {aiExpand && (
               <div className="pl-3 space-y-1.5 pb-1">
@@ -316,9 +316,9 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
                     <button
                       key={m}
                       type="button"
-                      onClick={() => onUpdateTuringUi({ aiColorMode: m })}
+                      onClick={() => onUpdateEditorUi({ aiColorMode: m })}
                       className={`py-1 rounded text-[11px] border ${
-                        turingUi.aiColorMode === m
+                        editorUi.aiColorMode === m
                           ? 'border-pm-accent bg-pm-accent-soft text-white'
                           : 'border-pm-border bg-pm-surface-1 text-pm-text-2'
                       }`}
@@ -329,12 +329,12 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
                 </div>
                 <ResetSlider
                   label="程度"
-                  value={turingUi.aiColorOpacity}
+                  value={editorUi.aiColorOpacity}
                   min={0}
                   max={100}
                   step={1}
                   defaultValue={75}
-                  onChange={(v) => onUpdateTuringUi({ aiColorOpacity: v })}
+                  onChange={(v) => onUpdateEditorUi({ aiColorOpacity: v })}
                 />
               </div>
             )}
@@ -388,12 +388,12 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
           </AccordionSection>
 
-          {/* 滤镜 (Turing UI，已暂时隐藏，详见根目录 ROADMAP.md)
+          {/* 滤镜 (Reference UI，已暂时隐藏，详见根目录 ROADMAP.md)
           <AccordionSection
             title="滤镜"
             open={open.filter}
             onToggle={() => toggle('filter')}
-            onReset={() => onUpdateTuringUi({ filterId: 'none', filterIntensity: 80 })}
+            onReset={() => onUpdateEditorUi({ filterId: 'none', filterIntensity: 80 })}
           >
             <div className="space-y-2 pt-1">
               <div className="grid grid-cols-2 bg-pm-stage border border-pm-border rounded p-0.5">
@@ -401,9 +401,9 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
                   <button
                     key={t}
                     type="button"
-                    onClick={() => onUpdateTuringUi({ filterTab: t })}
+                    onClick={() => onUpdateEditorUi({ filterTab: t })}
                     className={`py-1 rounded text-[11px] ${
-                      turingUi.filterTab === t ? 'bg-pm-hover text-white' : 'text-pm-text-3'
+                      editorUi.filterTab === t ? 'bg-pm-hover text-white' : 'text-pm-text-3'
                     }`}
                   >
                     {t === 'recommended' ? '推荐' : '最近使用'}
@@ -415,9 +415,9 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
                   <button
                     key={cat}
                     type="button"
-                    onClick={() => onUpdateTuringUi({ filterCategory: cat })}
+                    onClick={() => onUpdateEditorUi({ filterCategory: cat })}
                     className={`px-2 py-0.5 rounded text-[10px] border transition ${
-                      turingUi.filterCategory === cat
+                      editorUi.filterCategory === cat
                         ? 'border-pm-border-strong bg-pm-surface-3 text-white'
                         : 'border-pm-border bg-pm-surface-1 text-pm-text-3 hover:text-white'
                     }`}
@@ -429,9 +429,9 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
               <div className="grid grid-cols-4 gap-1.5 max-h-52 overflow-y-auto pr-0.5">
                 <button
                   type="button"
-                  onClick={() => onUpdateTuringUi({ filterId: 'none' })}
+                  onClick={() => onUpdateEditorUi({ filterId: 'none' })}
                   className={`rounded overflow-hidden border p-1 flex flex-col items-center gap-1 bg-pm-surface-1 ${
-                    turingUi.filterId === 'none' ? 'border-pm-accent' : 'border-pm-border'
+                    editorUi.filterId === 'none' ? 'border-pm-accent' : 'border-pm-border'
                   }`}
                 >
                   <div className="w-full aspect-square rounded bg-pm-surface-2 flex items-center justify-center text-pm-text-muted text-sm">
@@ -439,13 +439,13 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
                   </div>
                   <span className="text-[10px] text-pm-text-2">无</span>
                 </button>
-                {(FILTER_PRESETS[turingUi.filterCategory] ?? []).map((item) => (
+                {(FILTER_PRESETS[editorUi.filterCategory] ?? []).map((item) => (
                   <button
                     key={item.id}
                     type="button"
-                    onClick={() => onUpdateTuringUi({ filterId: item.id })}
+                    onClick={() => onUpdateEditorUi({ filterId: item.id })}
                     className={`rounded overflow-hidden border p-1 flex flex-col items-center gap-1 bg-pm-surface-1 ${
-                      turingUi.filterId === item.id ? 'border-pm-accent' : 'border-pm-border'
+                      editorUi.filterId === item.id ? 'border-pm-accent' : 'border-pm-border'
                     }`}
                   >
                     <div className="w-full aspect-square rounded" style={{ background: item.gradient }} />
@@ -455,15 +455,15 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
                   </button>
                 ))}
               </div>
-              {turingUi.filterId !== 'none' && (
+              {editorUi.filterId !== 'none' && (
                 <ResetSlider
                   label="滤镜强度"
-                  value={turingUi.filterIntensity}
+                  value={editorUi.filterIntensity}
                   min={0}
                   max={100}
                   step={1}
                   defaultValue={80}
-                  onChange={(v) => onUpdateTuringUi({ filterIntensity: v })}
+                  onChange={(v) => onUpdateEditorUi({ filterIntensity: v })}
                 />
               )}
             </div>
@@ -566,6 +566,24 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
               )
             }
           >
+            <EditorSwitch
+              label="HDR"
+              checked={params.hdrEnabled}
+              hint="保留高于 SDR 白色的亮部，用于 HDR 预览与 OpenEXR 导出"
+              onChange={(hdrEnabled) => onParamsChange({ ...params, hdrEnabled }, true, 'hdrEnabled')}
+            />
+            {params.hdrEnabled && (
+              <ResetSlider
+                label="最大曝光范围"
+                value={params.hdrMaxEv}
+                min={0}
+                max={5}
+                step={0.1}
+                defaultValue={3}
+                unit=" EV"
+                onChange={(hdrMaxEv, commit) => onParamsChange({ ...params, hdrMaxEv }, commit, 'hdrMaxEv')}
+              />
+            )}
             <ResetSlider
               label="曝光"
               value={params.exposure}

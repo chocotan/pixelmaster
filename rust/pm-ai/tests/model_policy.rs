@@ -50,12 +50,12 @@ fn rejection(path: &Path) -> String {
 }
 
 #[test]
-fn unregistered_pixcake_filenames_rejected_before_ort() {
+fn unregistered_native_filenames_rejected_before_ort() {
     let dir = TempDir::new();
     for name in [
-        "pixcake.onnx",
-        "pixcake.dunnite",
-        "PixCake_Model.dunnite",
+        "native.onnx",
+        "native.bin",
+        "Native_Model.bin",
         "unknown-model.onnx",
     ] {
         let path = dir.write(name, b"not a reviewed model");

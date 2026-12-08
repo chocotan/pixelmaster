@@ -1,22 +1,22 @@
 //! Landmark-derived facial reshape kernels for the GPU/CPU warp pipeline.
 //! Uses InsightFace 2D-106 topology and an eye-aligned face coordinate frame,
-//! porting PixCake's `EyeRefine_Liquid`, `Local_Warp` (Scale & Translate),
+//! porting Native's `EyeRefine_Liquid`, `Local_Warp` (Scale & Translate),
 //! and `USE_MASK_SRC_PROTECT` anatomical feature protection.
 
 use crate::Face;
 use anyhow::{bail, Result};
 use pm_render_contract::MAX_WARP_ANCHORS;
 
-/// Sentinel stored in `row[0]` of a 64-row face slot to select PixCake
+/// Sentinel stored in `row[0]` of a 64-row face slot to select Native
 /// analytic multi-stage deformation in `pm_u4_warp_build`. Any test passing
 /// raw `[dst_u, dst_v, src_u, src_v]` UV pairs (`>= 0.0`) keeps MLS mode.
-pub const PIXCAKE_MODE_SENTINEL: f32 = -10.0;
-pub const PIXCAKE_HEADER_ROWS: usize = 4;
-pub const PIXCAKE_MAX_OPS: usize = 28;
-pub const PIXCAKE_OP_SCALE: f32 = 1.0;
-pub const PIXCAKE_OP_PUSH: f32 = 2.0;
-pub const PIXCAKE_OP_ROTATE: f32 = 3.0;
-pub const PIXCAKE_OP_ANISO_SCALE: f32 = 4.0;
+pub const NATIVE_MODE_SENTINEL: f32 = -10.0;
+pub const NATIVE_HEADER_ROWS: usize = 4;
+pub const NATIVE_MAX_OPS: usize = 28;
+pub const NATIVE_OP_SCALE: f32 = 1.0;
+pub const NATIVE_OP_PUSH: f32 = 2.0;
+pub const NATIVE_OP_ROTATE: f32 = 3.0;
+pub const NATIVE_OP_ANISO_SCALE: f32 = 4.0;
 
 pub const PROTECT_NONE: u32 = 0;
 pub const PROTECT_EYES: u32 = 1 << 0;

@@ -11,13 +11,32 @@ fn temp(name: &str) -> PathBuf {
 }
 #[test]
 fn default_session_never_discovers_a_checkout_or_starts_a_worker() {
-    let mut session = Session::new(SdkConfig::default()).unwrap();
-    let error = session.probe_backend().unwrap_err().to_string();
-    assert!(error.contains("runtimeDir or workerPath"));
+    let session = Session::new(SdkConfig::default()).unwrap();
     let caps = session.capabilities();
     assert_eq!(caps.sdk_abi_version, 1);
     assert!(!caps.models_configured);
     assert!(!caps.cache_enabled);
+    assert!(caps.renderer_identity.is_none());
+    assert_eq!(caps.export_formats, ["jpg", "png", "tiff", "exr"]);
+    assert_eq!(caps.pixel_format, "rgba8");
+    assert_eq!(caps.color_space, "srgb");
+    assert_eq!(caps.hdr_export.pixel_format, "rgba-f32");
+    assert_eq!(caps.hdr_export.color_space, "linear-rec709-d65");
+    assert_eq!(caps.hdr_export.reference_white_nits, 100.0);
+    assert_eq!(caps.hdr_export.alpha_mode, "straight");
+    assert_eq!(caps.hdr_export.source_decode_pixel_format, "rgba-f16");
+    assert!(!caps.hdr_export.preview);
+    let halide = caps.render_backends.iter().find(|b| b.backend == "halide").unwrap();
+    assert!(!halide.compiled);
+    assert!(halide.supported_scopes.is_empty());
+    assert!(halide.limitations.iter().any(|limit| limit.contains("Retired")));
+    let wgpu = caps.render_backends.iter().find(|b| b.backend == "wgpu").unwrap();
+    assert_eq!(wgpu.compiled, cfg!(feature = "wgpu-backend"));
+    assert_eq!(wgpu.supported_scopes.is_empty(), !wgpu.compiled);
+    assert!(wgpu.limitations.iter().any(|limit| limit.contains("100MP")));
+    let json = serde_json::to_value(caps).unwrap();
+    assert!(json["rendererIdentity"].is_null());
+    assert_eq!(json["hdrExport"]["sourceDecodePixelFormat"], "rgba-f16");
 }
 #[test]
 fn cancellation_is_per_session_and_resettable() {
@@ -31,13 +50,13 @@ fn cancellation_is_per_session_and_resettable() {
         .to_string()
         .contains("cancelled"));
     assert!(!b
-        .probe_backend()
+        .render_preview(&Recipe::default(), PreviewOptions::default())
         .unwrap_err()
         .to_string()
         .contains("cancelled"));
     token.reset();
     assert!(!a
-        .probe_backend()
+        .render_preview(&Recipe::default(), PreviewOptions::default())
         .unwrap_err()
         .to_string()
         .contains("cancelled"));
@@ -135,13 +154,23 @@ fn retouch_controls_are_opt_in_persisted_and_validated() {
     }
 }
 #[test]
-fn invalid_runtime_manifest_is_rejected_before_execution() {
+fn retired_runtime_paths_and_manifest_do_not_gate_a_lazy_session() {
     let dir = temp("manifest");
     std::fs::write(dir.join("runtime.json"), r#"{"sdkAbiVersion":55}"#).unwrap();
-    assert!(Session::new(SdkConfig {
-        runtime_dir: Some(dir.clone()),
-        ..Default::default()
-    })
-    .is_err());
+    for runtime in [dir.clone(), dir.join("missing")] {
+        let session = Session::new(SdkConfig {
+            runtime_dir: Some(runtime),
+            worker_path: Some(dir.join("missing-worker")),
+            ..Default::default()
+        }).unwrap();
+        assert!(session.capabilities().renderer_identity.is_none());
+        assert!(session.revision_snapshot().unwrap().is_none());
+    }
     std::fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn explicit_halide_configuration_reports_retirement_before_startup() {
+    let config: SdkConfig = serde_json::from_str(r#"{"renderBackend":"halide","workerPath":"/missing","runtimeDir":"/missing"}"#).unwrap();
+    let error = Session::new(config).err().expect("Halide must fail explicitly");
+    assert!(error.to_string().contains("halide is retired"));
 }

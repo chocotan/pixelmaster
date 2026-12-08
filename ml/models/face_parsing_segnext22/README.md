@@ -1,41 +1,37 @@
-# `face_parsing_segnext22` — 22 类高精度面部语义解析模型训练指南
+# `face_parsing_segnext22` — 22 类面部语义解析
 
 | 属性 | 说明 |
 |---|---|
-| 模型标识 | `face_parsing_segnext22` |
-| 所属类别 | 语义解析（核心前置保护模型） |
-| 网络架构 | SegNeXt (MSCAN 多尺度大核条状卷积注意力编码器 + FPN 解码器) |
-| 输入张量 | `input`: `[1, 3, 512, 512]` `float32`（RGB `[0,1]` 经 ImageNet 均值 `[0.485,0.456,0.406]` / 方差 `[0.229,0.224,0.225]` 归一化） |
-| 输出张量 | `output`: `[1, 22, 512, 512]` `float32`（22 类像素级 logits） |
-| 导出路径 | `models/custom/face_parsing_segnext22.onnx` |
+| 公开训练实现 | MSCAN 风格多尺度卷积注意力编码器 + FPN 解码器，从随机参数开始监督训练 |
+| 输入 | `input`，`[1,3,512,512]` `float32`，RGB/255 后减均值 `[0.485,0.456,0.406]`，除标准差 `[0.229,0.224,0.225]` |
+| 输出 | `output`，`[1,22,512,512]` `float32` 类别 logits，类别取通道 argmax |
+| 本地准备集 | `ml/data/models/face_parsing/prepared/`，沿用现有入口默认目录 |
+| 新运行示例 | `ml/runs/face_parsing_segnext22/manual-v1/` |
+| 本地导出 | `ml/exports/custom/face_parsing_segnext22.onnx` |
 
-### 22 类语义索引契约（与 `rust/pm-ai/src/parser.rs` 严格一致）
+该实现提供通用训练方法与张量接口，不声明与任何现有权重的网络结构或效果相同。
 
-`0: background`, `1: skin`, `2: nose`, `3: eye_g (眼镜)`, `4: left_eye_white (左眼白)`, `5: right_eye_white (右眼白)`, `6: l_brow`, `7: r_brow`, `8: l_ear`, `9: r_ear`, `10: mouth (口腔)`, `11: u_lip`, `12: l_lip`, `13: hair`, `14: hat`, `15: ear_r`, `16: neck_l`, `17: neck`, `18: cloth`, `19: left_iris (左虹膜)`, `20: right_iris (右虹膜)`, `21: teeth (牙齿)`。
+## 1. 公共数据、官方获取方式与命名
 
----
+| 数据 | 官方入口 | 原始本地目录与命名 |
+|---|---|---|
+| CelebAMask-HQ | https://github.com/switchablenorms/CelebAMask-HQ | `ml/data/shared/celebamask-hq/CelebAMask-HQ/`；`CelebA-HQ-img/{0..29999}.jpg`，`CelebAMask-HQ-mask-anno/{0..14}/{00000..29999}_<part>.png` |
+| LaPa | https://github.com/JDAI-CV/lapa-dataset | `ml/data/shared/lapa/`；保留官方 train/val/test 结构，当前准备脚本不直接读取 |
+| Microsoft FaceSynthetics | https://github.com/microsoft/FaceSynthetics | `ml/data/shared/facesynthetics/`；保留官方图像、分割与关键点命名，需自行适配 |
 
-## 1. 训练集下载、存放位置与命名规范
-
-| 数据集 | 官方下载地址 | 推荐存放路径 | 文件命名规范 |
-|---|---|---|---|
-| **CelebAMask-HQ (核心)** | https://github.com/switchablenorms/CelebAMask-HQ | `ml/data/shared/celebamask-hq/CelebAMask-HQ/` | 原图 `CelebA-HQ-img/{0..29999}.jpg`；分部件掩码 `CelebAMask-HQ-mask-anno/{0..14}/{00000..29999}_<part>.png` |
-| **LaPa (大姿态增强，可选)** | https://github.com/JDAI-CV/lapa-dataset | `ml/data/shared/lapa/LaPa/` | `{train,val,test}/images/<id>.jpg` 与 `labels/<id>.png` |
-
-可通过统一工具核验下载状态：
+按官方项目申请访问并检查授权条款。只有 CelebAMask-HQ 的基础部件掩码可直接交给下述准备脚本；其他数据需要显式类别映射，不能只改文件名混用。
 
 ```bash
 python3 ml/scripts/download_datasets.py --dataset celebamask-hq
-python3 ml/scripts/download_datasets.py --verify
 ```
 
----
+该命令只打印获取说明，不联网下载，也不创建数据目录。
 
-## 2. 训练集预处理（裁剪、背景策略与 22 类标签合并）
+## 2. 预处理与基础标签合并
 
-- **是否需要去背景**：**不需要**。必须保留原始自然背景，让模型学会准确分离 `0: background` 与 `13: hair` / `18: cloth`。
-- **是否需要截取头部**：CelebAMask-HQ 原图本身已是标准对齐头部方图，统一缩放至 `512×512` 即可；若引入其他半身照片，可先按人脸检测框 1.35× 扩展裁成方形再缩放至 `512×512`。
-- **预处理脚本**：[`ml/scripts/prepare_face_parsing_22.py`](../../scripts/prepare_face_parsing_22.py)
+保留自然背景。CelebAMask-HQ 本身为对齐人脸方图，脚本将原图以面积插值缩放至 `512×512`，部件掩码用最近邻插值；训练增强的左右翻转会同步交换对称类别。
+
+在项目根目录执行准备命令：
 
 ```bash
 python3 ml/scripts/prepare_face_parsing_22.py \
@@ -44,50 +40,52 @@ python3 ml/scripts/prepare_face_parsing_22.py \
   --size 512
 ```
 
-输出目录结构与命名：
+这一步只读取官方图片与基础部件掩码，**不加载外部分割模型**。脚本随后固定使用眼部亮度分位数区分较暗的虹膜候选区域，并用口腔亮度/饱和度阈值标记牙齿候选区域。输出中的这些细分类别属于启发式标签，不能当作官方人工标注。训练前必须抽检、修正，或替换为用户自备的精确标签，尤其关注阴影、深色眼睛、眼镜、牙龈和反光。
+
+## 3. 输入与标签 schema
 
 ```text
 ml/data/models/face_parsing/prepared/
-├── images/         # 00000.png ~ 29999.png (512x512 RGB)
-├── labels/         # 00000.png ~ 29999.png (512x512 8-bit 灰度图, 像素值 0..21)
-└── manifest.json   # train_ids / val_ids 划分
+├── images/<id>.png   # 512×512，8-bit RGB
+├── labels/<id>.png   # 同名同尺寸，8-bit 单通道类别 ID
+└── manifest.json     # train_ids / val_ids；仅本地生成
 ```
 
----
+类别索引：
 
-## 3. 教师模型 / 标注真值生成说明（完全开源）
+| ID | 类别 | ID | 类别 |
+|---|---|---|---|
+| 0 | background | 11 | u_lip |
+| 1 | skin | 12 | l_lip |
+| 2 | nose | 13 | hair |
+| 3 | eye_g | 14 | hat |
+| 4 | left_eye_white | 15 | ear_r |
+| 5 | right_eye_white | 16 | neck_l |
+| 6 | l_brow | 17 | neck |
+| 7 | r_brow | 18 | cloth |
+| 8 | l_ear | 19 | left_iris |
+| 9 | r_ear | 20 | right_iris |
+| 10 | mouth | 21 | teeth |
 
-本模型采用**全开源监督标注体系**，无需闭源教师：
+CelebAMask-HQ 原始标注不直接提供完整 22 类扩展，脚本中的眼白/虹膜/牙齿细分须按上节复核。标签像素只允许 `0..21`；此训练器未实现 `255` ignore 标签。`manifest.json` 中 ID 不带扩展名，两个分区必须非空、互斥，关联人脸与同源变体不得跨分区。默认准备脚本使用固定随机种子按 ID 划分，不自动进行身份分组。
 
-1. **基础 19 类真值**：直接来自公开数据集 **CelebAMask-HQ** 官方手工标注（`skin`, `nose`, `l_brow`, `r_brow`, `l_eye`, `r_eye`, `u_lip`, `l_lip`, `mouth`, `hair`, `neck`, `cloth` 等）。
-2. **扩展 3 类（巩膜 / 虹膜 / 牙齿）**：`prepare_face_parsing_22.py` 自动将 `l_eye/r_eye` 拆分为 `left_eye_white (4)` / `right_eye_white (5)` 与 `left_iris (19)` / `right_iris (20)`，将 `mouth (10)` 拆分为口腔与 `teeth (21)`；如需更高精度的眼白与牙齿边缘，可配合开源 **Segment Anything (SAM / SAM-2)** 对眼部与口腔区域做二次精细分割并覆盖写入 `labels/<id>.png`。
-3. **可选开源框架复现**：除本仓内置的独立 PyTorch 脚本外，也可使用官方开源 [Visual-Attention-Network/SegNeXt](https://github.com/Visual-Attention-Network/SegNeXt) 加载同一份 `prepared/` 数据训练并导出 `opset=17` ONNX。
+## 4. 训练、输出与校验
 
----
+训练方法为交叉熵 + `0.5 × Dice`，AdamW、余弦学习率、同步亮度增强和带类别交换的水平翻转。脚本按验证集当前有并集的类别计算 mIoU，以最大值保存参数。
 
-## 4. 开始训练、导出 ONNX 与生成对比图
-
-### 4.1 启动训练与导出
-
-训练脚本：[`ml/train/train_face_parsing.py`](../../train/train_face_parsing.py)
+从项目根目录切入 `ml/` 后运行：
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python3 ml/train/train_face_parsing.py \
-  --data-dir ml/data/models/face_parsing/prepared \
-  --run-dir ml/runs/face_parsing_segnext22 \
-  --epochs 40 --batch 16 --lr 3e-4 \
-  --export-onnx models/custom/face_parsing_segnext22.onnx
+cd ml
+CUDA_VISIBLE_DEVICES=0 python3 train/train_face_parsing.py \
+  --data-dir data/models/face_parsing/prepared \
+  --run-dir runs/face_parsing_segnext22/manual-v1 \
+  --export-onnx exports/custom/face_parsing_segnext22.onnx \
+  --epochs 40 --batch 16 --lr 3e-4
 ```
 
-### 4.2 生成对比图与量化验收
+接口实际接受 `--data-dir`、`--run-dir`、`--export-onnx`、`--epochs`、`--batch`、`--lr`、`--workers`。每次选新的运行目录；导出使用显式提供的路径，默认也在 `ml/exports/custom/`，不会覆盖根目录部署文件。若 CUDA 不可用，训练入口回退到 CPU。
 
-对比评估脚本：[`ml/scripts/eval_compare_grid.py`](../../scripts/eval_compare_grid.py)（输出 4 列：`原图 | GT 标注叠加 | Student 预测叠加 | 红色误差高亮`，并打印 `fg_iou` 与像素差异占比）：
+输出为运行目录内的 `best.pt`、控制台验证 mIoU，以及指定位置的固定尺寸、opset 17 ONNX。该脚本不自动生成数值校验报告或对比图，发布前需另行检查 ONNX 结构、输入输出名、形状、有限数值及 PyTorch/ONNX 数值一致性。
 
-```bash
-python3 ml/scripts/eval_compare_grid.py \
-  --task face_parsing \
-  --onnx models/custom/face_parsing_segnext22.onnx \
-  --pair-dir ml/data/models/face_parsing/prepared \
-  --out ml/evaluations/face_parsing_compare.jpg \
-  --num 6
-```
+人工验收保留两张长图：原图 / 新模型类别叠加 / 自备标签叠加，以及两者逐像素类别差异。检查每类 IoU、眼白/虹膜/牙齿边界、背景和左右方向，不能用启发式标签上的总体 mIoU 代替真实标注质量。数据、标签、清单、权重、图像与报告仅留本地。

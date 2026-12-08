@@ -190,15 +190,16 @@ mod tests {
         assert!(preset.validate().is_err());
     }
 
+    #[cfg(feature = "wgpu-backend")]
     #[test]
-    #[ignore = "requires PM_HALIDE_WORKER production pixel execution"]
+    #[ignore = "requires explicit GPU production pixel execution"]
     fn installed_preset_changes_production_pixels_and_matches_export() {
-        let worker=std::env::var_os("PM_HALIDE_WORKER").expect("preset pixel test requires a production worker");
-        let engine=crate::ProductHalideEngine::spawn(PathBuf::from(worker)).unwrap();
+        use crate::RenderBackend;
+        let engine=crate::WgpuBackend::new().unwrap();
         let pixels=[0x3400u16,0x3600,0x3800,0x3c00].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>().repeat(64*48);
         engine.load_source(&crate::DecodedImage { width:64,height:48,pixels_f16:pixels,
             encoding:crate::SourceEncoding::LinearSrgb,as_shot_wb:None,format:"test".into(),exif:Default::default() }).unwrap();
-        let before=engine.render_rgba(64,48,&Default::default()).unwrap().rgba;
+        let before=engine.render_preview_rgba(64,48,&Default::default()).unwrap().rgba;
         let mut curves=identity();
         curves[0]=vec![(0.0,0.0),(0.5,0.65),(1.0,1.0)];
         let preset=EditPreset::capture("亮调".into(),AdjustParams { exposure:0.8,contrast:10.0,..Default::default() },curves).unwrap();
@@ -206,8 +207,8 @@ mod tests {
         preset.save(&path).unwrap();
         let (params,curves)=EditPreset::load(&path).unwrap().apply(Default::default()).unwrap();
         for (channel,points) in curves.iter().enumerate() { engine.set_curve_points(channel as u8,points).unwrap(); }
-        let after=engine.render_rgba(64,48,&params).unwrap().rgba;
-        assert_ne!(before,after,"preset must affect actual Halide production pixels");
+        let after=engine.render_preview_rgba(64,48,&params).unwrap().rgba;
+        assert_ne!(before,after,"preset must affect actual wgpu production pixels");
         assert_eq!(after,engine.export_rgba(&params).unwrap().rgba,"applied preset preview/export must match");
         for channel in 0..4 { engine.set_curve_points(channel,&identity()[channel as usize]).unwrap(); }
         assert_eq!(before,engine.export_rgba(&Default::default()).unwrap().rgba,"restoring the pre-preset edit restores source rendering");

@@ -96,10 +96,14 @@ typedef struct PmSdkFrame {
 PM_SDK_API uint32_t pm_sdk_v1_abi_version(void);
 
 /* config JSON uses camelCase keys. All path values are UTF-8 strings or null:
- * {"runtimeDir":"/runtime", "workerPath":null, "modelsDir":"/models",
+ * {"renderBackend":"wgpu", "modelsDir":"/models",
  *  "cacheDir":"/cache", "ortLibrary":"/runtime/libonnxruntime.so",
- *  "backend":"auto"}
- * backend: "auto", "cuda", "opencl", "cpu".
+ *  "backend":"cpu"}
+ * wgpu is built/selected by default; explicit halide returns a retirement error.
+ * backend defaults to cpu for AI analysis/retouch/RawNIND; rendering stays wgpu.
+ * Explicit auto is preserved and remains subject to provider/resource checks.
+ * Legacy cuda/metal/opencl selections are rejected. runtimeDir and workerPath
+ * retain their JSON shape but are ignored and never start a worker.
  * Session::new applies SDK configuration validation. Error output is optional.
  */
 PM_SDK_API PmSdkStatus pm_sdk_v1_session_create(
@@ -117,7 +121,7 @@ PM_SDK_API const char *pm_sdk_v1_last_error(const PmSdkSession *session);
 PM_SDK_API PmSdkStatus pm_sdk_v1_default_recipe(char **out_json, char **out_error);
 
 /* These metadata JSON values are produced directly by the public Rust SDK.
- * capabilities is a lazy query: it starts no worker and loads no models. It
+ * capabilities is a lazy query: it starts no GPU and loads no models. It
  * reports SDK/ABI/recipe/render/AOT/analysis versions, pixel/color contracts,
  * cache/model configuration and missing models. probe_backend starts/probes the
  * configured renderer and reports actual device identity.

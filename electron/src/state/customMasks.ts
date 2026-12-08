@@ -117,7 +117,7 @@ export function createDefaultCustomMaskUiState(): CustomMaskUiState {
   };
 }
 
-export const TURING_ALL_PEOPLE_SEMANTICS: ReadonlyArray<{ semantic: number; label: string }> = [
+export const EDITOR_ALL_PEOPLE_SEMANTICS: ReadonlyArray<{ semantic: number; label: string }> = [
   { semantic: 0, label: '所有人' },
   { semantic: 2, label: '所有皮肤' },
   { semantic: 12, label: '所有面部' },
@@ -133,7 +133,7 @@ export const TURING_ALL_PEOPLE_SEMANTICS: ReadonlyArray<{ semantic: number; labe
   { semantic: 1, label: '所有衣服' },
 ];
 
-export const TURING_SINGLE_FACE_SEMANTICS: ReadonlyArray<{ semantic: number; label: string }> = [
+export const EDITOR_SINGLE_FACE_SEMANTICS: ReadonlyArray<{ semantic: number; label: string }> = [
   { semantic: 0, label: '整个人' },
   { semantic: 12, label: '面部' },
   { semantic: 3, label: '面部皮肤' },
@@ -148,7 +148,7 @@ export const TURING_SINGLE_FACE_SEMANTICS: ReadonlyArray<{ semantic: number; lab
   { semantic: 1, label: '衣服' },
 ];
 
-export const TURING_OTHER_TARGETS: ReadonlyArray<{ id: OtherMaskTarget; label: string; lower?: number; upper?: number }> = [
+export const EDITOR_OTHER_TARGETS: ReadonlyArray<{ id: OtherMaskTarget; label: string; lower?: number; upper?: number }> = [
   { id: 'bg', label: '背景' },
   { id: 'shadows', label: '暗部区域', lower: 0.0, upper: 0.32 },
   { id: 'midtones', label: '中灰区域', lower: 0.25, upper: 0.72 },
@@ -324,7 +324,7 @@ export function describeRecordName(record: number): string {
   const semantic = record % 17;
   const who = mask === 1 ? '所有人' : `人物 ${mask - 2}`;
   const part =
-    (mask === 1 ? TURING_ALL_PEOPLE_SEMANTICS : TURING_SINGLE_FACE_SEMANTICS).find(
+    (mask === 1 ? EDITOR_ALL_PEOPLE_SEMANTICS : EDITOR_SINGLE_FACE_SEMANTICS).find(
       (s) => s.semantic === semantic,
     )?.label ?? `部位 ${semantic}`;
   return `${who} · ${part}`;
@@ -392,7 +392,7 @@ export function describeComponent(comp: CustomMaskComponent): string {
       const s = comp.geometry.semantic;
       const who = m === 0 ? '所有人' : m === 1 ? '背景' : `人物 ${m - 1}`;
       const part =
-        TURING_ALL_PEOPLE_SEMANTICS.find((x) => x.semantic === s)?.label ?? `部位 ${s}`;
+        EDITOR_ALL_PEOPLE_SEMANTICS.find((x) => x.semantic === s)?.label ?? `部位 ${s}`;
       return `${op} AI: ${who}·${part}`;
     }
     case 'invert-previous':

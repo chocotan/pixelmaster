@@ -22,6 +22,16 @@ pub(super) fn solve_harmonic_correction(
     sampled: &[[f32; 3]],
     brush_radius_px: f32,
 ) -> (usize, usize, usize, Vec<[f32; 3]>) {
+    solve_harmonic_correction_with(rw, rh, brush_radius_px, |x, y| {
+        let i = y * rw + x;
+        Ok((alpha[i], dest_orig[i], sampled[i]))
+    }).expect("validated in-memory Poisson samples")
+}
+
+pub(super) fn solve_harmonic_correction_with(
+    rw: usize, rh: usize, brush_radius_px: f32,
+    mut pixel: impl FnMut(usize, usize) -> anyhow::Result<(f32, [f32; 3], [f32; 3])>,
+) -> anyhow::Result<(usize, usize, usize, Vec<[f32; 3]>)> {
     // Downsample only when the brush patch is large (>96 px) so solving always finishes in ~1-4 ms.
     let max_dim = rw.max(rh);
     let ds = if max_dim > 320 {
@@ -46,13 +56,13 @@ pub(super) fn solve_harmonic_correction(
     for ly in 0..rh {
         let gy = (ly / ds).min(gh - 1);
         for lx in 0..rw {
-            let idx = ly * rw + lx;
             let gx = (lx / ds).min(gw - 1);
             let gidx = gy * gw + gx;
-            if alpha[idx] < 0.02 {
-                let dr = dest_orig[idx][0] - sampled[idx][0];
-                let dg = dest_orig[idx][1] - sampled[idx][1];
-                let db = dest_orig[idx][2] - sampled[idx][2];
+            let (alpha, dest, sampled) = pixel(lx, ly)?;
+            if alpha < 0.02 {
+                let dr = dest[0] - sampled[0];
+                let dg = dest[1] - sampled[1];
+                let db = dest[2] - sampled[2];
                 b_sum[gidx][0] += dr;
                 b_sum[gidx][1] += dg;
                 b_sum[gidx][2] += db;
@@ -98,7 +108,7 @@ pub(super) fn solve_harmonic_correction(
     }
 
     if !has_interior {
-        return (ds, gw, gh, c_field);
+        return Ok((ds, gw, gh, c_field));
     }
 
     // Coarse-to-fine warm start when grid is larger than 28px so SOR converges in far fewer steps.
@@ -139,7 +149,7 @@ pub(super) fn solve_harmonic_correction(
         }
     }
 
-    (ds, gw, gh, c_field)
+    Ok((ds, gw, gh, c_field))
 }
 
 fn warm_start_coarse(c_field: &mut [[f32; 3]], is_interior: &[bool], gw: usize, gh: usize) {

@@ -634,6 +634,12 @@ fn apply_ai_patch_region(
 
 /// 48-candidate deterministic ring-border MSE auto-source finder (ported from `remove.h::source_scores`).
 pub fn find_best_source_offset(rgba: &[u8], w: u32, h: u32, stroke: &RepairStroke) -> [f32; 2] {
+    find_best_source_offset_with(w, h, stroke, |x, y| Ok(sample_rgb_f32(rgba, w as usize, h as usize, x, y)))
+        .expect("validated in-memory repair samples")
+}
+
+pub(crate) fn find_best_source_offset_with(w: u32, h: u32, stroke: &RepairStroke,
+    mut sample: impl FnMut(f32, f32) -> anyhow::Result<[f32; 3]>) -> anyhow::Result<[f32; 2]> {
     let wf = w as f32;
     let hf = h as f32;
     let min_dim = wf.min(hf);
@@ -672,7 +678,7 @@ pub fn find_best_source_offset(rgba: &[u8], w: u32, h: u32, stroke: &RepairStrok
             let ang = (a as f32) * std::f32::consts::TAU / RING_ANGLES as f32;
             let ox = ang.cos() * rr;
             let oy = ang.sin() * rr;
-            let c = sample_rgb_f32(rgba, w as usize, h as usize, cx + ox, cy + oy);
+            let c = sample(cx + ox, cy + oy)?;
             target_luma_sum += c[1].sqrt();
             target_ring.push((ox, oy, [c[0].sqrt(), c[1].sqrt(), c[2].sqrt()]));
         }
@@ -712,7 +718,7 @@ pub fn find_best_source_offset(rgba: &[u8], w: u32, h: u32, stroke: &RepairStrok
             }
             let mut err = 0.0f32;
             for &(ox, oy, tc) in &target_ring {
-                let sc = sample_rgb_f32(rgba, w as usize, h as usize, sx + ox, sy + oy);
+                let sc = sample(sx + ox, sy + oy)?;
                 let d0 = tc[0] - sc[0].sqrt();
                 let d1 = tc[1] - sc[1].sqrt();
                 let d2 = tc[2] - sc[2].sqrt();
@@ -728,11 +734,11 @@ pub fn find_best_source_offset(rgba: &[u8], w: u32, h: u32, stroke: &RepairStrok
                     let bang = (b as f32) * std::f32::consts::TAU / 12.0;
                     let px = sx + bang.cos() * ir;
                     let py = sy + bang.sin() * ir;
-                    let sc = sample_rgb_f32(rgba, w as usize, h as usize, px, py);
+                    let sc = sample(px, py)?;
                     let dl = sc[1].sqrt() - target_mean;
                     inner_pen += dl * dl;
-                    let sc_x = sample_rgb_f32(rgba, w as usize, h as usize, px + g_step, py);
-                    let sc_y = sample_rgb_f32(rgba, w as usize, h as usize, px, py + g_step);
+                    let sc_x = sample(px + g_step, py)?;
+                    let sc_y = sample(px, py + g_step)?;
                     let gx = sc_x[1] - sc[1];
                     let gy = sc_y[1] - sc[1];
                     grad_pen += gx * gx + gy * gy;
@@ -752,7 +758,7 @@ pub fn find_best_source_offset(rgba: &[u8], w: u32, h: u32, stroke: &RepairStrok
         best_dx = if cx > wf * 0.5 { -2.2 * r } else { 2.2 * r };
         best_dy = if cy > hf * 0.5 { -1.2 * r } else { 1.2 * r };
     }
-    [best_dx / wf, best_dy / hf]
+    Ok([best_dx / wf, best_dy / hf])
 }
 
 fn apply_single_stroke(
@@ -984,6 +990,8 @@ fn sample_rgb_f32(rgba: &[u8], w: usize, h: usize, x: f32, y: f32) -> [f32; 3] {
 }
 
 mod codec;
+#[cfg(feature = "wgpu-backend")]
+pub(crate) mod bounded;
 mod poisson;
 use codec::{decode_rgba_png_b64, encode_rgba_png_b64};
 

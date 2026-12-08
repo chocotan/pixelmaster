@@ -6,6 +6,10 @@ edition = "2021"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["wgpu-backend"]
+wgpu-backend = ["pm-sdk/wgpu-backend", "pm-engine/wgpu-backend"]
+
 [dependencies]
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }
