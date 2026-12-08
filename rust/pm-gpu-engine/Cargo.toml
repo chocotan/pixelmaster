@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow = "1"
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive"] }
 half = "2"
 pm-render-contract = { path = "../pm-render-contract" }
 pollster = "0.4"

@@ -262,7 +262,10 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 13);
+        assert_eq!(manifest.models.len(), 15);
+        for id in ["pm-landmark-142", "pm-landmark-ext52"] {
+            assert!(manifest.models.iter().any(|model| model.id == id && !model.required));
+        }
         assert_eq!(
             manifest
                 .models

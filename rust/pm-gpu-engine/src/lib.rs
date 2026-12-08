@@ -1,3 +1,4 @@
+#[path = "auxiliary/mod.rs"]
 pub mod aux;
 mod context;
 mod core_nodes;
