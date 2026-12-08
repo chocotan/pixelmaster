@@ -113,7 +113,7 @@ fn owned_executor_actual_body1024_native_contract() -> Result<()> {
     old_descriptor.slots[0].length = (old_values.len() as u64) * 4;
     old_descriptor.byte_len = old_descriptor.slots[0].length;
     let mut executor =
-        crate::body_parser::BodyParser::new(&s::path("body_parsing_convnext29.onnx")?)?;
+        crate::body_parser::BodyParser::new(&s::path("body_parsing_v5_base.onnx")?)?;
     let prepared_rejection = s::legacy_output(&mut executor, &t, &old_descriptor, &old_values)
         .err()
         .context("old512 prepared input reached ORT")?;
@@ -123,24 +123,31 @@ fn owned_executor_actual_body1024_native_contract() -> Result<()> {
     );
     drop(executor);
     let output = s::compare(
-        "actual-BodyParser-native-v2",
-        "body_parsing_convnext29.onnx",
+        "actual-BodyParser-native-v5",
+        "body_parsing_v5_base.onnx",
         input,
         crate::body_parser::BodyParser::new,
     )?;
     ensure!(
-        output.nchw(0)?.0 == [1, 29, 256, 192],
-        "native body output differs"
+        output.descriptor().slots.len() == 2
+            && output.nchw(0)?.0 == [1, 29, 512, 384]
+            && output.nchw(1)?.0 == [1, 4, 512, 384],
+        "native body v5 semantic/task outputs differ"
     );
     s::write_json(
-        "body-old512-rejected-v2",
+        "body-old512-rejected-v5",
         &json!({
-            "model": "BodyParser", "filename": "body_parsing_convnext29.onnx",
-            "manifest_model_identity": "ConvNeXt29; not Sapiens",
+            "model": "BodyParser", "filename": "body_parsing_v5_base.onnx",
+            "manifest_model_identity": "body parsing v5 base",
             "old_input_shape": [1,3,512,512], "native_input_shape": [1,3,1024,768],
+            "native_outputs": [
+                {"slot": 0, "name": "semantic_logits", "shape": [1,29,512,384]},
+                {"slot": 1, "name": "task_logits", "shape": [1,4,512,384]}
+            ],
             "error": format!("{rejection:#}"), "prepared_error": format!("{prepared_rejection:#}"),
             "inference_ran_for_old512": false,
-            "transaction": t, "shape_fixed_without_reshape_or_resize": true
+            "transaction": t, "shape_fixed_without_reshape_or_resize": true,
+            "scope": "v5 tensor/session parity only; legacy GPU postprocessing v5 parity is not verified"
         }),
     )
 }

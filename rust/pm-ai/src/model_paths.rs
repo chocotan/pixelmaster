@@ -260,7 +260,7 @@ mod tests {
         assert_eq!(cfg.schema_version, 1);
         assert!(cfg.pretrained.contains_key("scrfd"));
         assert!(cfg.pretrained.contains_key("yolov8n_pose"));
-        assert!(cfg.custom.contains_key("body_parsing_convnext29"));
+        assert!(cfg.custom.contains_key("body_parsing_v5"));
         assert!(cfg.custom.contains_key("face_parsing_segnext22"));
         assert_eq!(cfg.retouch_models.len(), 58);
         for key in [

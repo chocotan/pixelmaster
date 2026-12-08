@@ -133,6 +133,7 @@ CUDA_VISIBLE_DEVICES=0 python3 train/train_retouch_v2.py \
 |---|---|---|
 | `face_parsing_segnext22` | 22 类面部解析 | [说明](models/face_parsing_segnext22/README.md) |
 | `body_parsing_convnext29` | 29 类人体解析接口；独立公共训练入口未提供 | [说明](models/body_parsing_convnext29/README.md) |
+| `body_parsing_v5` | DINOv2-B/DPT 29 类语义与四任务软蒙版；运行合同、下载和数据要求 | [说明](models/body_parsing_v5/README.md) |
 | `blemish` | 面部祛痘祛斑 | [说明](models/blemish/README.md) |
 | `textured` | 质感磨皮 | [说明](models/textured/README.md) |
 | `neutral_gray` | 中性灰磨皮 | [说明](models/neutral_gray/README.md) |

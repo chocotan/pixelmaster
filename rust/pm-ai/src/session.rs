@@ -213,6 +213,20 @@ pub(crate) fn pm_session_with_selection(
     verified_bytes: Option<&[u8]>,
     cpu: bool,
 ) -> Result<(Session, SessionSelection)> {
+    pm_session_with_precision(model_path, verified_bytes, cpu, false)
+}
+
+/// Model-scoped policy: CUDA TF32 is disabled and CPU fallback cannot inherit an EP.
+pub(crate) fn pm_session_strict_fp32(model_path: &str, cpu: bool) -> Result<Session> {
+    pm_session_with_precision(model_path, None, cpu, true).map(|(session, _)| session)
+}
+
+fn pm_session_with_precision(
+    model_path: &str,
+    verified_bytes: Option<&[u8]>,
+    cpu: bool,
+    strict_fp32: bool,
+) -> Result<(Session, SessionSelection)> {
     use sha2::{Digest, Sha256};
     let filename = Path::new(model_path)
         .file_name()
@@ -246,7 +260,7 @@ pub(crate) fn pm_session_with_selection(
             .context("ORT library not selected")?,
     };
     if selection.acceleration_requested {
-        for (kind, ep) in accelerated_providers(false) {
+        for (kind, ep) in accelerated_providers(strict_fp32) {
             match build_session_with_provider(model_path, Some(ep), verified_bytes) {
                 Ok(session) => {
                     selection.registered_accelerator = Some(kind);
@@ -267,7 +281,7 @@ pub(crate) fn pm_session_with_selection(
     Ok((
         build_session_with_provider(
             model_path,
-            cpu.then(|| ort::ep::CPU::default().build().error_on_failure()),
+            (cpu || strict_fp32).then(|| ort::ep::CPU::default().build().error_on_failure()),
             verified_bytes,
         )
         .with_context(|| format!("load model {model_path}"))?,

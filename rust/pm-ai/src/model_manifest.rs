@@ -117,6 +117,10 @@ pub fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
 }
 
 pub fn find_by_filename(filename: &str) -> Result<ModelRecord> {
+    anyhow::ensure!(
+        filename != "body_parsing_convnext29.onnx",
+        "旧人体模型已退休，请安装 body_parsing_v5_base.onnx；不支持静默重定向"
+    );
     manifest()?
         .models
         .into_iter()
@@ -293,7 +297,7 @@ mod tests {
         assert!(manifest
             .models
             .iter()
-            .any(|model| model.id == "body-parsing-convnext29" && model.required));
+            .any(|model| model.id == "body-parsing-v5-base" && model.required));
         assert!(manifest.models.iter().any(|model|
             model.id=="rawnind-utnet2-bayer" && !model.required
                 && model.compliance.approval=="development_only"));
@@ -337,7 +341,7 @@ mod tests {
         let manifest = manifest().unwrap();
         let original = artifact_dependency_digest_from_manifest(
             &manifest,
-            &["body_parsing_convnext29.onnx"],
+            &["body_parsing_v5_base.onnx"],
             "face-mask-v1",
             "schema-v1",
         )
@@ -346,13 +350,13 @@ mod tests {
         changed
             .models
             .iter_mut()
-            .find(|model| model.filename == "body_parsing_convnext29.onnx")
+            .find(|model| model.filename == "body_parsing_v5_base.onnx")
             .unwrap()
             .artifact
             .sha256 = "0".repeat(64);
         let changed = artifact_dependency_digest_from_manifest(
             &changed,
-            &["body_parsing_convnext29.onnx"],
+            &["body_parsing_v5_base.onnx"],
             "face-mask-v1",
             "schema-v1",
         )

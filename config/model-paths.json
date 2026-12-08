@@ -67,12 +67,12 @@
       "required": true,
       "manifestId": "face-parsing-segnext22-protected"
     },
-    "body_parsing_convnext29": {
+    "body_parsing_v5": {
       "category": "body_parsing",
-      "filename": "body_parsing_convnext29.onnx",
-      "path": "custom/body_parsing_convnext29.onnx",
+      "filename": "body_parsing_v5_base.onnx",
+      "path": "custom/body_parsing_v5_base.onnx",
       "required": true,
-      "manifestId": "body-parsing-convnext29"
+      "manifestId": "body-parsing-v5-base"
     },
     "face_slim_flow": {
       "category": "face_warp",

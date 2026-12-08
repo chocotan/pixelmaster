@@ -188,7 +188,7 @@ impl Session {
             "scrfd_2.5g_bnkps.onnx",
             "landmark_2d106.onnx",
             "yolov8n_pose.onnx",
-            "body_parsing_convnext29.onnx",
+            "body_parsing_v5_base.onnx",
             "face_parsing_segnext22.onnx",
         ];
         Capabilities {

@@ -19,13 +19,13 @@ const ANALYSIS_MAX_EDGE: u32 = 2048;
 const SCRFD_MODEL: &str = "scrfd_2.5g_bnkps.onnx";
 const LANDMARK_MODEL: &str = "landmark_2d106.onnx";
 const POSE_MODEL: &str = "yolov8n_pose.onnx";
-const BODY_PARSER_MODEL: &str = "body_parsing_convnext29.onnx";
+const BODY_PARSER_MODEL: &str = body_parser::MODEL_FILENAME;
 const FACE_PARSER_MODEL: &str = "face_parsing_segnext22.onnx";
 const FACE_SLIM_FLOW_MODEL: &str = "face_slim_flow.onnx";
 const FACE_SMOOTH_FLOW_MODEL: &str = "face_smooth_flow.onnx";
 const BODY_SLIM_FLOW_MODEL: &str = "body_slim_flow.onnx";
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+yolov8n-pose17+body-parsing-convnext29-v2+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v43";
+    "scrfd_2.5g+lm106+yolov8n-pose17+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v44";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]
@@ -124,26 +124,25 @@ impl NativePhotoAnalyzer {
 
         let mut slot_faces = [-1; 4];
         let mut instances = self
-            .body_parser()
-            .map(|model| model.parse_persons(&proxy, &poses, &faces));
+            .body_parser()?
+            .map(|model| model.parse_persons_soft(&proxy, &poses, &faces))
+            .transpose()?;
         if instances.is_none() && !faces.is_empty() {
-            let pixels = proxy_width as usize * proxy_height as usize;
-            instances = Some(body_parser::BodyInstances {
-                rgba: vec![0; pixels * 4], local_tone_bank: vec![0; pixels * body_parser::LOCAL_TONE_CHANNELS],
-                slot_face_indices: [-1; 4], legacy: true,
-            });
+            instances = Some(body_parser::ParsedPersons::empty(proxy_width, proxy_height));
         }
         // Each stage produces owned CPU metadata/tensors. Its CUDA session is
         // no longer needed by following stages; release the arena before loading
         // the next model instead of adding every model's peak working set.
         self.body_parser = OptionalModel::Unloaded;
         let (local_tone_bank, person_count) = instances
-            .map(|mut instances| {
-                self.apply_face_details(&proxy, &faces, &mut instances);
+            .map(|mut instances| -> Result<_> {
+                self.apply_face_details(&proxy, &faces, &mut instances)?;
+                let instances = instances.finish()?;
                 slot_faces = instances.slot_face_indices;
                 let person_count = slot_faces.iter().filter(|index| **index >= 0).count() as u32;
-                (Some(instances.local_tone_bank), person_count)
+                Ok((Some(instances.local_tone_bank), person_count))
             })
+            .transpose()?
             .unwrap_or((None, 0));
         self.face_parser = OptionalModel::Unloaded;
         // All skin & portrait retouching is performed by PixelMaster's 41 dedicated ONNX models.
@@ -279,13 +278,34 @@ impl NativePhotoAnalyzer {
         )
     }
 
-    fn body_parser(&mut self) -> Option<&mut BodyParser> {
-        load_optional_model(
-            &self.models_dir,
-            BODY_PARSER_MODEL,
-            &mut self.body_parser,
-            if self.cpu { BodyParser::new_cpu } else { BodyParser::new },
-        )
+    fn body_parser(&mut self) -> Result<Option<&mut BodyParser>> {
+        if matches!(self.body_parser, OptionalModel::Unloaded) {
+            let path = crate::model_paths::resolve_model_file(&self.models_dir, BODY_PARSER_MODEL);
+            match std::fs::metadata(&path) {
+                Ok(_) => {
+                    let model = if self.cpu {
+                        BodyParser::new_cpu(&path.to_string_lossy())
+                    } else {
+                        BodyParser::new(&path.to_string_lossy())
+                    }.with_context(|| format!("load body v5 model {}", path.display()))?;
+                    self.body_parser = OptionalModel::Ready(model);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    for retired in ["body_parsing_convnext29.onnx", "body_parsing_convnext29_fp16.onnx"] {
+                        // Do not resolve retired aliases through a custom paths config.
+                        if [self.models_dir.join("custom").join(retired), self.models_dir.join(retired)].iter().any(|p| p.exists()) {
+                            anyhow::bail!("人体模型 {retired} 已退休，请安装 {BODY_PARSER_MODEL}；旧模型不能冒名作为 v5 加载");
+                        }
+                    }
+                    self.body_parser = OptionalModel::Unavailable;
+                }
+                Err(error) => return Err(error).with_context(|| format!("read body v5 model {}", path.display())),
+            }
+        }
+        Ok(match &mut self.body_parser {
+            OptionalModel::Ready(model) => Some(model),
+            OptionalModel::Unloaded | OptionalModel::Unavailable => None,
+        })
     }
 
     fn face_parser(&mut self) -> Option<&mut FaceParser> {
@@ -328,12 +348,12 @@ impl NativePhotoAnalyzer {
         &mut self,
         image: &image::RgbImage,
         faces: &[Face],
-        instances: &mut body_parser::BodyInstances,
-    ) {
+        instances: &mut body_parser::ParsedPersons,
+    ) -> Result<()> {
         let Some(parser) = self.face_parser() else {
-            instances.slot_face_indices = [-1; 4];
-            return;
+            return Ok(());
         };
+        let body_slots = instances.slot_face_indices;
         fill_face_slots(&mut instances.slot_face_indices, faces.len());
         for (slot, face_index) in instances.slot_face_indices.into_iter().enumerate() {
             let Some(face) = usize::try_from(face_index)
@@ -346,14 +366,9 @@ impl NativePhotoAnalyzer {
                 instances.slot_face_indices[slot] = -1;
                 continue;
             };
-            body_parser::compose_face_details(
-                &mut instances.local_tone_bank,
-                slot,
-                image.width(),
-                image.height(),
-                &mask,
-            );
+            instances.set_face_mask(slot, mask, body_slots[slot] == face_index)?;
         }
+        Ok(())
     }
 }
 

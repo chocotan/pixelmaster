@@ -120,6 +120,8 @@ def collect_artifacts(paths_cfg: dict[str, Any], manifest_by_id: dict[str, dict[
             extra = EXTRA_SPECS.get(filename, {})
             url = extra.get("url") or (m_rec["source"]["url"] if m_rec else extra.get("upstream", ""))
             kind = "custom" if section == "custom" else extra.get("kind")
+            if key == "body_parsing_v5" and section == "custom" and "/resolve/" in url and url.endswith("/body_parsing_v5_base.onnx"):
+                kind = "direct"
             if kind is None:
                 if url.endswith(".dtmodel"):
                     kind = "dtmodel_bayer"
@@ -292,6 +294,9 @@ def main() -> int:
         items = [it for it in items if it["category"] in groups or it["section"] in groups]
     if args.models:
         wanted = set(args.models)
+        retired = wanted & {"body_parsing_convnext29", "body_parsing_convnext29.onnx", "body-parsing-convnext29"}
+        if retired:
+            parser.error(f"Retired body model {sorted(retired)}; use body_parsing_v5 (no legacy redirect)")
         items = [it for it in items if it["key"] in wanted or it["filename"] in wanted]
 
     if args.list:

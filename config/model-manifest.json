@@ -158,33 +158,36 @@
    }
   },
   {
-   "id": "body-parsing-convnext29",
-   "filename": "body_parsing_convnext29.onnx",
-   "task": "自研 29 类高分辨率人体语义解析（DINOv2-Base/16 全层全局自注意力 + 多层 DPT + Stride-2 512x384 Refine v4.1）",
+   "id": "body-parsing-v5-base",
+   "filename": "body_parsing_v5_base.onnx",
+   "task": "DINOv2-B/DPT v5 29类人体语义与4任务修图蒙版（FP32 letterbox）",
    "required": true,
    "source": {
-    "project": "PixelMaster body-parsing-v4.1 (基于开源 Apache-2.0 facebook/dinov2-base)",
-    "revision": "v4.1",
-    "url": "https://github.com/facebookresearch/dinov2",
-    "upstream": "https://huggingface.co/facebook/dinov2-base"
+    "project": "PixelMaster body-parsing-v5 D3 research candidate",
+    "revision": "5ec2f9c508ed427a9ef69ee054bff7b4467d8df0",
+    "url": "https://huggingface.co/chocotan2026/pixelmaster/resolve/5ec2f9c508ed427a9ef69ee054bff7b4467d8df0/models/custom/body_parsing_v5_base.onnx",
+    "upstream": "https://github.com/facebookresearch/dinov2"
    },
    "artifact": {
-    "bytes": 368595100,
-    "sha256": "37e59c5ce464b8d5cb243ae7398373404f763132d75c7528433bf6822e856475"
+    "bytes": 368700162,
+    "sha256": "120acd761243197122e0d6f5f6440fddd10420285843d48a27f018dd61b2cad9"
    },
    "compliance": {
-    "codeLicense": "Apache-2.0",
-    "modelLicense": "Apache-2.0",
-    "trainingData": "ATR + CIHP(<=2人) + LIP + PPR10K + EasyPortrait + FFHQ（19.0k 原生 512x384 全身/丝袜精选集）",
-    "trainingDataLicense": "遵循公开数据集各自条款",
-    "commercialUse": "approved",
-    "redistribution": "approved",
-    "approval": "approved",
+    "codeLicense": "GPL-3.0-or-later; DINOv2 backbone Apache-2.0",
+    "modelLicense": "Research candidate; underlying dataset and teacher terms apply",
+    "trainingData": "9471准备样本（9013训练）：PPR10K、CRHD-3K、EasyPortrait、ATR、CIHP、LIP、CelebAMask-HQ及少量FiveK/本地RAW",
+    "trainingDataLicense": "各发布方条款；未声明独立商用或数据再分发许可",
+    "commercialUse": "blocked",
+    "redistribution": "review_required",
+    "approval": "development_only",
     "evidenceUrls": [
      "https://github.com/facebookresearch/dinov2",
-     "https://huggingface.co/facebook/dinov2-base"
+     "https://github.com/csjliang/PPR10K",
+     "https://github.com/hukenovs/easyportrait",
+     "https://github.com/switchablenorms/CelebAMask-HQ",
+     "https://data.csail.mit.edu/graphics/fivek/"
     ],
-    "notes": "单文件 351.5 MB FP32 ONNX（另有 176.0 MB FP16 归档于 ml/exports/custom/body_parsing_convnext29_fp16.onnx，精度完全无损）；输入 768x1024，输出 [1,29,512,384] 高清 logits（DINOv2-B/16 全 12 层全局注意力 + 19.0k 热启微调；789 图验证集 mIoU29=75.65% (+2.46%), Legs29=69.02% (+1.98%), BodySkin=89.39% (+1.07%), FaceSkin=92.18% (+0.75%), Hair=91.58% (+0.91%), Clothes=93.41% (+0.58%), WholePerson=96.12% (+0.50%), HoleBG=88.67%，RTX 5090 39.0ms）。"
+    "notes": "研究接入。固定RGB NCHW [1,3,1024,768]等比letterbox，semantic_logits[1,29,512,384]与task_logits[1,4,512,384]，内嵌Platt与合同；CUDA禁用TF32。142整图锁定集对教师mIoU29为70.52%（旧68.54%），匹配率96.74%（旧96.92%）；Hair/Person有回退，不代表全面优于旧版或人工金标质量。未建立G2/G3/G4/G6/G8/G9发布验收，不声明性能或跨平台通过。"
    }
   },
   {

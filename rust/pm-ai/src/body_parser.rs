@@ -1,35 +1,26 @@
-//! Sapiens2 body-part segmentation (Goliath 29 classes, 768x1024 input).
-//! Per-person crop parsing: every detected person box is parsed on its own
-//! crop at 1K-class resolution, which yields instance separation and fine
-//! edges in a single step — no pose-ownership voting, no chroma skin growing.
+//! Body parsing v5: named semantic29/task4 logits, calibrated soft masks and
+//! exact letterbox inverse projection. The persisted 4 x 17 bank ABI is stable.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, path::Path};
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use image::RgbImage;
 use ndarray::Array4;
 use ort::session::Session;
 
 use crate::{pose::PoseInstance, Face};
 
+mod contract;
+mod executor;
+use contract::{bilinear, OUTPUT_HW, PAD_RGB};
+pub use contract::{Calibration, CropGeometry};
+
+pub const MODEL_FILENAME: &str = "body_parsing_v5_base.onnx";
 const INPUT_W: u32 = 768;
 const INPUT_H: u32 = 1024;
 const MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const STD: [f32; 3] = [0.229, 0.224, 0.225];
-
-// Sapiens2 Goliath-29 classes: 0 background, 1 apparel, 2 eyeglass,
-// 3 face_neck, 4 hair, 5..23 body/clothing, 24/25 lips, 26/27 teeth,
-// 28 tongue.
-const CLS_FACE_NECK: u8 = 3;
-const CLS_HAIR: u8 = 4;
-const TEETH_CLASSES: &[u8] = &[26, 27];
-const MOUTH_CLASSES: &[u8] = &[24, 25, 26, 27, 28];
 const BACKGROUND_CHANNEL: usize = 11;
-/// Skin = face_neck + torso + hands + arms + legs + feet.
-const SKIN_CLASSES: &[u8] = &[5, 6, 7, 8, 11, 12, 14, 15, 16, 17, 20, 21, 22];
-/// Clothes = apparel + upper/lower clothing + shoes + socks.
-const CLOTHES_CLASSES: &[u8] = &[1, 9, 10, 13, 18, 19, 23];
-
 pub const LOCAL_TONE_PERSON_SLOTS: usize = 4;
 pub const LOCAL_TONE_SEMANTICS: usize = 17;
 pub const LOCAL_TONE_CHANNELS: usize = LOCAL_TONE_PERSON_SLOTS * LOCAL_TONE_SEMANTICS;
@@ -57,126 +48,142 @@ pub enum LocalToneSemantic {
     Iris = 16,
 }
 
-/// One parsed person crop: class map at model output resolution plus the
-/// crop rect in source-image pixels.
 #[derive(Debug)]
 pub struct PersonCrop {
-    pub rect: [u32; 4], // x0, y0, x1, y1
+    pub rect: [u32; 4],
     pub classes: Vec<u8>,
-    /// Class-major logits at out_width x out_height. Semantic masks interpolate
-    /// these continuous values before argmax, matching the official pipeline.
+    /// Raw class-major semantic logits, including letterbox padding.
     pub logits: Vec<f32>,
+    pub task_logits: Vec<f32>,
     pub out_width: u32,
     pub out_height: u32,
+    pub geometry: CropGeometry,
+    pub calibration: Calibration,
 }
 
 pub struct BodyParser {
     session: Session,
+    calibration: Calibration,
     cached_frame: Option<PersonCrop>,
 }
 
 impl BodyParser {
     pub fn new(model_path: &str) -> Result<Self> {
-        Ok(Self {
-            session: crate::session::pm_session(model_path)?,
-            cached_frame: None,
-        })
+        Self::check_filename(model_path)?;
+        Self::from_session(crate::session::pm_session_strict_fp32(model_path, false)?)
     }
 
     pub fn new_cpu(model_path: &str) -> Result<Self> {
+        Self::check_filename(model_path)?;
+        Self::from_session(crate::session::pm_session_strict_fp32(model_path, true)?)
+    }
+
+    fn check_filename(path: &str) -> Result<()> {
+        ensure!(Path::new(path).file_name().and_then(|s| s.to_str()) == Some(MODEL_FILENAME),
+            "body parser requires {MODEL_FILENAME}; legacy body models are retired, not aliases for v5");
+        Ok(())
+    }
+
+    fn from_session(session: Session) -> Result<Self> {
+        let calibration = contract::read_contract(&session)?;
         Ok(Self {
-            session: crate::session::pm_session_cpu(model_path)?,
+            session,
+            calibration,
             cached_frame: None,
         })
     }
 
-    /// Parse one person crop. bbox in image pixels (expanded + aspect-padded).
+    /// Expand the person ROI by 8%, then letterbox without changing its aspect.
     pub fn parse_crop(&mut self, img: &RgbImage, bbox: [f32; 4]) -> Result<PersonCrop> {
-        let rect = person_rect(bbox, img.width(), img.height());
-        let (x0, y0, x1, y1) = (rect[0], rect[1], rect[2], rect[3]);
-        let crop = image::imageops::crop_imm(img, x0, y0, x1 - x0, y1 - y0).to_image();
-        let resized = image::imageops::resize(
-            &crop,
-            INPUT_W,
-            INPUT_H,
-            image::imageops::FilterType::Triangle,
+        ensure!(
+            img.width() > 0 && img.height() > 0,
+            "body v5 image must be nonempty"
         );
-        let mut input = Array4::<f32>::zeros((1, 3, INPUT_H as usize, INPUT_W as usize));
-        for y in 0..INPUT_H {
-            for x in 0..INPUT_W {
-                let p = resized.get_pixel(x, y).0;
-                for ch in 0..3 {
-                    input[[0, ch, y as usize, x as usize]] =
-                        (p[ch] as f32 / 255.0 - MEAN[ch]) / STD[ch];
-                }
-            }
-        }
-        let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let rect = person_rect(bbox, img.width(), img.height())?;
+        let geometry = CropGeometry::new(rect[2] - rect[0], rect[3] - rect[1])?;
+        let input = prepare_input(img, rect, geometry);
+        let value = ort::value::Value::from_array(input)
+            .map_err(|e| anyhow::anyhow!("body v5 input: {e:?}"))?;
         let outputs = self
             .session
-            .run(ort::inputs![value])
-            .map_err(|e| anyhow::anyhow!("sapiens seg run: {e:?}"))?;
-        let (_, value) = outputs.iter().next().context("sapiens seg has no output")?;
-        let (shape, data) = value
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
-        anyhow::ensure!(
-            dims.len() == 4 && dims[1] == 29,
-            "unexpected sapiens seg output {dims:?}"
+            .run(ort::inputs!["rgb" => value])
+            .map_err(|e| anyhow::anyhow!("body v5 run: {e:?}"))?;
+        ensure!(
+            outputs.len() == 2,
+            "body v5 requires both semantic_logits and task_logits"
         );
-        let (oh, ow) = (dims[2], dims[3]);
-        let mut classes = vec![0u8; oh * ow];
-        for i in 0..oh * ow {
-            let mut best = 0usize;
-            let mut best_v = f32::MIN;
-            for c in 0..29 {
-                let v = data[c * oh * ow + i];
-                if v > best_v {
-                    best_v = v;
-                    best = c;
-                }
-            }
-            classes[i] = best as u8;
-        }
-        if std::env::var("PM_AI_DEBUG").is_ok() {
-            let mut histogram = [0usize; 29];
-            for class in &classes {
-                histogram[*class as usize] += 1;
-            }
-            let present: Vec<_> = histogram
-                .iter()
-                .enumerate()
-                .filter(|(_, n)| **n > 0)
-                .map(|(c, n)| (c, *n))
-                .collect();
-            eprintln!("[sapiens] classes={present:?}");
-        }
+        let extract = |name: &str, channels: usize| -> Result<Vec<f32>> {
+            let value = outputs
+                .get(name)
+                .with_context(|| format!("body v5 missing {name}"))?;
+            let (shape, data) = value
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow::anyhow!("body v5 {name}: {e:?}"))?;
+            ensure!(
+                shape.iter().copied().eq([1, channels as i64, 512, 384]),
+                "body v5 {name} shape mismatch: {shape:?}"
+            );
+            ensure!(
+                data.iter().all(|v| v.is_finite()),
+                "body v5 {name} contains non-finite values"
+            );
+            Ok(data.to_vec())
+        };
+        let logits = extract("semantic_logits", 29)?;
+        let task_logits = extract("task_logits", 4)?;
+        let plane = (OUTPUT_HW[0] * OUTPUT_HW[1]) as usize;
+        let classes = (0..plane)
+            .map(|pixel| {
+                (0..29)
+                    .max_by(|a, b| logits[a * plane + pixel].total_cmp(&logits[b * plane + pixel]))
+                    .unwrap() as u8
+            })
+            .collect();
         Ok(PersonCrop {
             rect,
             classes,
-            logits: data.to_vec(),
-            out_width: ow as u32,
-            out_height: oh as u32,
+            logits,
+            task_logits,
+            out_width: OUTPUT_HW[1],
+            out_height: OUTPUT_HW[0],
+            geometry,
+            calibration: self.calibration,
         })
     }
 
-    /// Detect person boxes from the Sapiens2 foreground map for top-down pose.
+    /// Foreground components are derived from calibrated Person, never argmax29.
     pub fn person_boxes(&mut self, img: &RgbImage) -> Result<Vec<[f32; 4]>> {
         let crop = self.parse_frame(img)?;
-        let [x0, y0, x1, y1] = crop.rect;
         let (ow, oh) = (crop.out_width as usize, crop.out_height as usize);
-        let min_area = (ow * oh / 500).max(64);
-        let mut seen = vec![false; crop.classes.len()];
+        let plane = ow * oh;
+        let mut foreground = vec![false; plane];
+        for y in 0..oh {
+            for x in 0..ow {
+                let ix = (x as f32 + 0.5) * INPUT_W as f32 / ow as f32;
+                let iy = (y as f32 + 0.5) * INPUT_H as f32 / oh as f32;
+                let [pl, pt, _, _] = crop.geometry.pad_ltrb;
+                let [rh, rw] = crop.geometry.resized_hw;
+                foreground[y * ow + x] = ix >= pl as f32
+                    && ix < (pl + rw) as f32
+                    && iy >= pt as f32
+                    && iy < (pt + rh) as f32
+                    && crop
+                        .calibration
+                        .probability(3, crop.task_logits[3 * plane + y * ow + x])?
+                        >= 0.5;
+            }
+        }
+        let min_area = (plane / 500).max(64);
+        let mut seen = vec![false; plane];
         let mut boxes = Vec::new();
-        for start in 0..crop.classes.len() {
-            if seen[start] || crop.classes[start] == 0 {
+        for start in 0..plane {
+            if seen[start] || !foreground[start] {
                 continue;
             }
             seen[start] = true;
             let mut queue = VecDeque::from([start]);
             let (mut min_x, mut min_y, mut max_x, mut max_y, mut area) =
-                (start % ow, start / ow, start % ow, start / ow, 0usize);
+                (start % ow, start / ow, start % ow, start / ow, 0);
             while let Some(index) = queue.pop_front() {
                 area += 1;
                 let (x, y) = (index % ow, index / ow);
@@ -194,7 +201,7 @@ impl BodyParser {
                         continue;
                     }
                     let next = ny * ow + nx;
-                    if !seen[next] && crop.classes[next] != 0 {
+                    if !seen[next] && foreground[next] {
                         seen[next] = true;
                         queue.push_back(next);
                     }
@@ -203,238 +210,466 @@ impl BodyParser {
             if area < min_area {
                 continue;
             }
-            let sx = (x1 - x0) as f32 / ow as f32;
-            let sy = (y1 - y0) as f32 / oh as f32;
+            let [pl, pt, _, _] = crop.geometry.pad_ltrb;
+            let [rh, rw] = crop.geometry.resized_hw;
+            let sx = img.width() as f32 / rw as f32;
+            let sy = img.height() as f32 / rh as f32;
             boxes.push([
-                x0 as f32 + min_x as f32 * sx,
-                y0 as f32 + min_y as f32 * sy,
-                x0 as f32 + (max_x + 1) as f32 * sx,
-                y0 as f32 + (max_y + 1) as f32 * sy,
+                ((min_x as f32 * INPUT_W as f32 / ow as f32 - pl as f32) * sx)
+                    .clamp(0.0, img.width() as f32),
+                ((min_y as f32 * INPUT_H as f32 / oh as f32 - pt as f32) * sy)
+                    .clamp(0.0, img.height() as f32),
+                (((max_x + 1) as f32 * INPUT_W as f32 / ow as f32 - pl as f32) * sx)
+                    .clamp(0.0, img.width() as f32),
+                (((max_y + 1) as f32 * INPUT_H as f32 / oh as f32 - pt as f32) * sy)
+                    .clamp(0.0, img.height() as f32),
             ]);
         }
-        boxes.sort_by(|left, right| {
-            let la = (left[2] - left[0]) * (left[3] - left[1]);
-            let ra = (right[2] - right[0]) * (right[3] - right[1]);
-            ra.total_cmp(&la)
+        boxes.sort_by(|a, b| {
+            ((b[2] - b[0]) * (b[3] - b[1])).total_cmp(&((a[2] - a[0]) * (a[3] - a[1])))
         });
         boxes.truncate(LOCAL_TONE_PERSON_SLOTS);
         self.cached_frame = Some(crop);
         Ok(boxes)
     }
 
-    /// Whole-frame parse (debug tooling and the no-pose fallback).
     pub fn parse_frame(&mut self, img: &RgbImage) -> Result<PersonCrop> {
         self.parse_crop(img, [0.0, 0.0, img.width() as f32, img.height() as f32])
     }
 
-    /// Parse every face-associated pose on its own crop and compose the
-    /// person-major tone bank (4 slots x 5 semantics) plus the RGBA all-skin
-    /// compatibility view. With no usable poses, slot 0 holds the whole frame.
+    /// Standalone parsing; the analyzer defers quantization until face fusion.
     pub fn parse_persons(
         &mut self,
         img: &RgbImage,
         poses: &[PoseInstance],
         faces: &[Face],
-    ) -> BodyInstances {
-        let (iw, ih) = img.dimensions();
-        let pixel_count = iw as usize * ih as usize;
-        let mut bank = vec![0u8; pixel_count * LOCAL_TONE_CHANNELS];
-        let mut rgba = vec![0u8; pixel_count * LOCAL_TONE_PERSON_SLOTS];
-        let mut slot_face_indices = [-1; LOCAL_TONE_PERSON_SLOTS];
+    ) -> Result<BodyInstances> {
+        self.parse_persons_soft(img, poses, faces)?.finish()
+    }
 
-        let mut selected: Vec<&PoseInstance> = poses
+    pub(crate) fn parse_persons_soft(
+        &mut self,
+        img: &RgbImage,
+        poses: &[PoseInstance],
+        faces: &[Face],
+    ) -> Result<ParsedPersons> {
+        let (iw, ih) = img.dimensions();
+        let mut parsed = ParsedPersons::empty(iw, ih);
+        let mut selected: Vec<_> = poses
             .iter()
             .filter(|pose| {
-                pose.face_index.is_some_and(|index| {
-                    index < faces.len() && faces[index].person_id == Some(pose.person_id)
-                })
+                pose.face_index
+                    .is_some_and(|i| i < faces.len() && faces[i].person_id == Some(pose.person_id))
             })
             .collect();
         selected.sort_by_key(|pose| pose.person_id);
+        selected.dedup_by_key(|pose| pose.person_id);
         selected.truncate(LOCAL_TONE_PERSON_SLOTS);
-
-        if selected.is_empty() {
-            let crop = self
-                .cached_frame
-                .take()
-                .filter(|crop| crop.rect == [0, 0, iw, ih])
-                .map(Ok)
-                .unwrap_or_else(|| self.parse_frame(img));
-            if let Ok(crop) = crop {
-                compose_crop(&mut bank, &mut rgba, 0, iw, ih, &crop, Some(img));
+        parsed.legacy = selected.is_empty();
+        if selected.len() <= 1 {
+            parsed.crops[0] = Some(
+                self.cached_frame
+                    .take()
+                    .filter(|c| c.rect == [0, 0, iw, ih])
+                    .map(Ok)
+                    .unwrap_or_else(|| self.parse_frame(img))?,
+            );
+            if let Some(pose) = selected.first() {
+                parsed.slot_face_indices[0] = pose.face_index.unwrap() as i32;
+                parsed.neck_owned[0] = true;
+            } else if faces.len() == 1 {
+                parsed.slot_face_indices[0] = 0;
+                parsed.neck_owned[0] = true;
             }
-            finalize_background(&mut bank, iw, ih);
-            return BodyInstances {
-                rgba,
-                local_tone_bank: bank,
-                slot_face_indices,
-                legacy: true,
-            };
-        }
-
-        if selected.len() == 1 {
-            slot_face_indices[0] = selected[0].face_index.unwrap() as i32;
-            let crop = self
-                .cached_frame
-                .take()
-                .filter(|crop| crop.rect == [0, 0, iw, ih])
-                .map(Ok)
-                .unwrap_or_else(|| self.parse_frame(img));
-            if let Ok(crop) = crop {
-                compose_crop(&mut bank, &mut rgba, 0, iw, ih, &crop, Some(img));
-            }
-            finalize_background(&mut bank, iw, ih);
-            return BodyInstances {
-                rgba,
-                local_tone_bank: bank,
-                slot_face_indices,
-                legacy: false,
-            };
-        }
-
-        self.cached_frame.take();
-        for (slot, pose) in selected.iter().enumerate() {
-            slot_face_indices[slot] = pose.face_index.unwrap() as i32;
-            if let Ok(crop) = self.parse_crop(img, pose.bbox) {
-                compose_crop(&mut bank, &mut rgba, slot, iw, ih, &crop, Some(img));
+        } else {
+            self.cached_frame.take();
+            for (slot, pose) in selected.into_iter().enumerate() {
+                parsed.slot_face_indices[slot] = pose.face_index.unwrap() as i32;
+                parsed.neck_owned[slot] = true;
+                parsed.crops[slot] = Some(
+                    self.parse_crop(img, pose.bbox)
+                        .with_context(|| format!("parse body v5 person slot {slot}"))?,
+                );
             }
         }
-        finalize_background(&mut bank, iw, ih);
-        BodyInstances {
-            rgba,
-            local_tone_bank: bank,
-            slot_face_indices,
-            legacy: false,
-        }
+        Ok(parsed)
     }
 }
-
-mod executor;
 
 #[derive(Debug, Clone)]
 pub struct BodyInstances {
-    /// Interleaved RGBA all-skin mask; each channel is one person slot.
     pub rgba: Vec<u8>,
-    /// Interleaved person-major local-tone semantic bank (4 people x 5 semantics).
     pub local_tone_bank: Vec<u8>,
-    /// Face index associated with each channel, or -1 when unused.
     pub slot_face_indices: [i32; 4],
-    /// True when no pose association exists and slot 0 holds the whole frame.
     pub legacy: bool,
 }
 
-/// Expand a person bbox by an 8% margin and pad to the 3:4 model aspect,
-/// clamped to image bounds.
-fn person_rect(bbox: [f32; 4], iw: u32, ih: u32) -> [u32; 4] {
-    let (iw, ih) = (iw as f32, ih as f32);
-    let margin_x = (bbox[2] - bbox[0]) * 0.08;
-    let margin_y = (bbox[3] - bbox[1]) * 0.08;
-    let mut x0 = (bbox[0] - margin_x).max(0.0);
-    let mut y0 = (bbox[1] - margin_y).max(0.0);
-    let mut x1 = (bbox[2] + margin_x).min(iw);
-    let mut y1 = (bbox[3] + margin_y).min(ih);
-    // Pad to 3:4 (w:h) around the centre, staying inside the image.
-    let (w, h) = (x1 - x0, y1 - y0);
-    if w * 4.0 < h * 3.0 {
-        let target = (h * 0.75).min(iw);
-        let cx = (x0 + x1) * 0.5;
-        x0 = (cx - target * 0.5).max(0.0);
-        x1 = (x0 + target).min(iw);
-        x0 = (x1 - target).max(0.0);
-    } else {
-        let target = (w / 0.75).min(ih);
-        let cy = (y0 + y1) * 0.5;
-        y0 = (cy - target * 0.5).max(0.0);
-        y1 = (y0 + target).min(ih);
-        y0 = (y1 - target).max(0.0);
-    }
-    let rect = [x0.floor(), y0.floor(), x1.ceil(), y1.ceil()];
-    [
-        rect[0] as u32,
-        rect[1] as u32,
-        (rect[2] as u32).max(rect[0] as u32 + 8).min(iw as u32),
-        (rect[3] as u32).max(rect[1] as u32 + 8).min(ih as u32),
-    ]
+/// Retain only native logits and face outputs, not a full-resolution f32 bank.
+pub(crate) struct ParsedPersons {
+    width: u32,
+    height: u32,
+    crops: [Option<PersonCrop>; 4],
+    face_masks: [Option<crate::parser::FaceMask>; 4],
+    neck_owned: [bool; 4],
+    pub slot_face_indices: [i32; 4],
+    legacy: bool,
 }
 
-fn class_plane(classes: &[u8], keep: &[u8]) -> Vec<u8> {
-    classes
-        .iter()
-        .map(|class| u8::from(keep.contains(class)) * 255)
-        .collect()
-}
-
-/// Match the official Sapiens2 order: bilinearly sample all logits at the
-/// destination coordinate, then choose the winning class.
-
-fn semantic_probability_planes(crop: &PersonCrop, width: u32, height: u32) -> [Vec<u8>; 7] {
-    let source_width = crop.out_width as usize;
-    let source_height = crop.out_height as usize;
-    let source_plane = source_width * source_height;
-    let classes = [
-        (1..29).collect::<Vec<_>>(),
-        CLOTHES_CLASSES.to_vec(),
-        SKIN_CLASSES.to_vec(),
-        vec![CLS_FACE_NECK],
-        vec![CLS_HAIR],
-        TEETH_CLASSES.to_vec(),
-        MOUTH_CLASSES.to_vec(),
-    ];
-    if crop.logits.len() != 29 * source_plane {
-        return classes.map(|classes| {
-            upsample_mask_nearest(
-                &class_plane(&crop.classes, &classes),
-                source_width,
-                source_height,
-                width,
-                height,
-            )
-        });
+impl ParsedPersons {
+    pub(crate) fn empty(width: u32, height: u32) -> Self {
+        Self {
+            width,
+            height,
+            crops: std::array::from_fn(|_| None),
+            face_masks: std::array::from_fn(|_| None),
+            neck_owned: [false; 4],
+            slot_face_indices: [-1; 4],
+            legacy: true,
+        }
     }
 
-    // Match model-eval: interpolate continuous logits first, then choose the
-    // winning class. This gives a high-resolution boundary without adding any
-    // expansion, feathering, or inward shrink.
-    let mut output =
-        std::array::from_fn::<_, 7, _>(|_| vec![0u8; width as usize * height as usize]);
-    for y in 0..height as usize {
-        let sy = ((y as f32 + 1.5) * source_height as f32 / height as f32 - 0.5)
-            .clamp(0.0, source_height.saturating_sub(1) as f32);
-        let y0 = sy.floor() as usize;
-        let y1 = (y0 + 1).min(source_height - 1);
-        let ty = sy - y0 as f32;
-        for x in 0..width as usize {
-            let sx = ((x as f32 + 1.5) * source_width as f32 / width as f32 - 0.5)
-                .clamp(0.0, source_width.saturating_sub(1) as f32);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(source_width - 1);
-            let tx = sx - x0 as f32;
-            let sample = |class: usize| {
-                let base = class * source_plane;
-                let top = crop.logits[base + y0 * source_width + x0] * (1.0 - tx)
-                    + crop.logits[base + y0 * source_width + x1] * tx;
-                let bottom = crop.logits[base + y1 * source_width + x0] * (1.0 - tx)
-                    + crop.logits[base + y1 * source_width + x1] * tx;
-                top * (1.0 - ty) + bottom * ty
+    pub(crate) fn set_face_mask(
+        &mut self,
+        slot: usize,
+        mask: crate::parser::FaceMask,
+        same_body_owner: bool,
+    ) -> Result<()> {
+        ensure!(
+            slot < 4
+                && mask.width > 0
+                && mask.height > 0
+                && mask.rect[2] > 0
+                && mask.rect[0]
+                    .checked_add(mask.rect[2])
+                    .is_some_and(|x| x <= self.width)
+                && mask.rect[1]
+                    .checked_add(mask.rect[2])
+                    .is_some_and(|y| y <= self.height)
+                && mask.soft_parts.len() == mask.width as usize * mask.height as usize,
+            "invalid owned face mask for body v5 fusion"
+        );
+        self.neck_owned[slot] &= same_body_owner;
+        if self.crops.iter().all(Option::is_none) {
+            self.neck_owned[slot] = true;
+        }
+        self.face_masks[slot] = Some(mask);
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<BodyInstances> {
+        ensure!(
+            self.width > 0 && self.height > 0,
+            "body v5 output must be nonempty"
+        );
+        let pixels = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .context("body v5 bank size overflow")?;
+        let mut bank = vec![
+            0;
+            pixels
+                .checked_mul(LOCAL_TONE_CHANNELS)
+                .context("body v5 bank size overflow")?
+        ];
+        let mut rgba = vec![0; pixels * 4];
+        let mut background = vec![1.0f32; pixels];
+        for slot in 0..4 {
+            let crop = self.crops[slot].as_ref();
+            let face = self.face_masks[slot].as_ref();
+            let mut rect = crop.map(|c| c.rect).or_else(|| {
+                face.map(|f| {
+                    [
+                        f.rect[0],
+                        f.rect[1],
+                        f.rect[0] + f.rect[2],
+                        f.rect[1] + f.rect[2],
+                    ]
+                })
+            });
+            if let (Some(r), Some(f)) = (&mut rect, face) {
+                r[0] = r[0].min(f.rect[0]);
+                r[1] = r[1].min(f.rect[1]);
+                r[2] = r[2].max(f.rect[0] + f.rect[2]);
+                r[3] = r[3].max(f.rect[1] + f.rect[2]);
+            }
+            let Some([x0, y0, x1, y1]) = rect else {
+                continue;
             };
-            let mut winner = 0usize;
-            let mut maximum = f32::NEG_INFINITY;
-            for class in 0..29 {
-                let value = sample(class);
-                if value > maximum {
-                    maximum = value;
-                    winner = class;
+            let axes = crop
+                .map(|c| -> Result<_> {
+                    let xs = (0..c.rect[2] - c.rect[0])
+                        .map(|x| {
+                            c.geometry
+                                .output_axis(x, c.rect[2] - c.rect[0], c.out_width, false)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let ys = (0..c.rect[3] - c.rect[1])
+                        .map(|y| {
+                            c.geometry
+                                .output_axis(y, c.rect[3] - c.rect[1], c.out_height, true)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    Ok((xs, ys))
+                })
+                .transpose()?;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let mut values = [0.0; LOCAL_TONE_SEMANTICS];
+                    if let (Some(c), Some((xs, ys))) = (crop, axes.as_ref()) {
+                        if x >= c.rect[0] && x < c.rect[2] && y >= c.rect[1] && y < c.rect[3] {
+                            values = sample_crop(
+                                c,
+                                xs[(x - c.rect[0]) as usize],
+                                ys[(y - c.rect[1]) as usize],
+                            )?;
+                        }
+                    }
+                    if let Some(f) = face {
+                        if x >= f.rect[0]
+                            && x < f.rect[0] + f.rect[2]
+                            && y >= f.rect[1]
+                            && y < f.rect[1] + f.rect[2]
+                        {
+                            let parts = sample_face(f, x - f.rect[0], y - f.rect[1]);
+                            if crop.is_none() {
+                                values[LocalToneSemantic::WholePerson as usize] = parts
+                                    [crate::parser::SOFT_ALL_FACE]
+                                    .max(parts[crate::parser::SOFT_NECK]);
+                            }
+                            merge_face(&mut values, parts, self.neck_owned[slot]);
+                        }
+                    }
+                    finalize_pixel(&mut values)?;
+                    let pixel = (y * self.width + x) as usize;
+                    let base = pixel * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
+                    for (semantic, value) in values.into_iter().enumerate() {
+                        bank[base + semantic] = quantize(value);
+                    }
+                    rgba[pixel * 4 + slot] = bank[base + LocalToneSemantic::AllSkin as usize];
+                    background[pixel] = background[pixel]
+                        .min(1.0 - values[LocalToneSemantic::WholePerson as usize]);
                 }
             }
-            let pixel = y * width as usize + x;
-            for (part, classes) in classes.iter().enumerate() {
-                output[part][pixel] = u8::from(classes.contains(&(winner as u8))) * 255;
+        }
+        for (pixel, value) in background.into_iter().enumerate() {
+            bank[pixel * LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL] = quantize(value);
+        }
+        Ok(BodyInstances {
+            rgba,
+            local_tone_bank: bank,
+            slot_face_indices: self.slot_face_indices,
+            legacy: self.legacy,
+        })
+    }
+}
+
+fn person_rect(bbox: [f32; 4], iw: u32, ih: u32) -> Result<[u32; 4]> {
+    ensure!(
+        iw > 0
+            && ih > 0
+            && bbox.iter().all(|v| v.is_finite())
+            && bbox[2] > bbox[0]
+            && bbox[3] > bbox[1],
+        "invalid body v5 person ROI"
+    );
+    let mx = (bbox[2] as f64 - bbox[0] as f64) * 0.08;
+    let my = (bbox[3] as f64 - bbox[1] as f64) * 0.08;
+    let rect = [
+        (bbox[0] as f64 - mx).floor().clamp(0.0, iw as f64) as u32,
+        (bbox[1] as f64 - my).floor().clamp(0.0, ih as f64) as u32,
+        (bbox[2] as f64 + mx).ceil().clamp(0.0, iw as f64) as u32,
+        (bbox[3] as f64 + my).ceil().clamp(0.0, ih as f64) as u32,
+    ];
+    ensure!(
+        rect[0] < rect[2] && rect[1] < rect[3],
+        "body v5 person ROI is outside the image"
+    );
+    Ok(rect)
+}
+
+fn resize_axis(pixel: u32, source: u32, destination: u32) -> (usize, usize, f32) {
+    let q = (((pixel as f64 + 0.5) * source as f64 / destination as f64 - 0.5) as f32)
+        .clamp(0.0, (source - 1) as f32);
+    let first = q.floor() as usize;
+    (
+        first,
+        (first + 1).min(source as usize - 1),
+        q - first as f32,
+    )
+}
+
+fn prepare_input(img: &RgbImage, rect: [u32; 4], geometry: CropGeometry) -> Array4<f32> {
+    let mut input = Array4::from_shape_fn(
+        (1, 3, INPUT_H as usize, INPUT_W as usize),
+        |(_, c, _, _)| (PAD_RGB[c] as f32 / 255.0 - MEAN[c]) / STD[c],
+    );
+    let [rh, rw] = geometry.resized_hw;
+    let [pl, pt, _, _] = geometry.pad_ltrb;
+    let xs: Vec<_> = (0..rw)
+        .map(|x| resize_axis(x, rect[2] - rect[0], rw))
+        .collect();
+    for y in 0..rh {
+        let (y0, y1, ty) = resize_axis(y, rect[3] - rect[1], rh);
+        for x in 0..rw {
+            let (x0, x1, tx) = xs[x as usize];
+            for c in 0..3 {
+                let at =
+                    |xx, yy| img.get_pixel(rect[0] + xx as u32, rect[1] + yy as u32).0[c] as f32;
+                let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
+                let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
+                let rgb = (top + (bottom - top) * ty).round().clamp(0.0, 255.0);
+                input[[0, c, (pt + y) as usize, (pl + x) as usize]] =
+                    (rgb / 255.0 - MEAN[c]) / STD[c];
             }
         }
     }
-    output
+    input
 }
 
+fn sample_crop(
+    crop: &PersonCrop,
+    x: (usize, usize, f32),
+    y: (usize, usize, f32),
+) -> Result<[f32; LOCAL_TONE_SEMANTICS]> {
+    let plane = crop.out_width as usize * crop.out_height as usize;
+    ensure!(
+        crop.logits.len() == 29 * plane && crop.task_logits.len() == 4 * plane,
+        "body v5 crop is missing a logits head"
+    );
+    let sample = |data: &[f32], c| bilinear(data, crop.out_width as usize, plane, c, x, y);
+    let mut result = [0.0; LOCAL_TONE_SEMANTICS];
+    for (task, semantic) in [
+        LocalToneSemantic::BodySkin,
+        LocalToneSemantic::Clothes,
+        LocalToneSemantic::Hair,
+        LocalToneSemantic::WholePerson,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        result[semantic as usize] = crop
+            .calibration
+            .probability(task, sample(&crop.task_logits, task))?;
+    }
+    let logits = std::array::from_fn::<_, 29, _>(|c| sample(&crop.logits, c));
+    ensure!(
+        logits.iter().all(|v| v.is_finite()),
+        "body v5 inverse semantic logits are not finite"
+    );
+    let maximum = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let probs = logits.map(|v| (v - maximum).exp());
+    let total: f32 = probs.iter().sum();
+    // Class 3 mixes face and neck; only the owned face parser may split it.
+    result[LocalToneSemantic::Lips as usize] = (probs[24] + probs[25]) / total;
+    result[LocalToneSemantic::Teeth as usize] = (probs[26] + probs[27]) / total;
+    result[LocalToneSemantic::Mouth as usize] = probs[24..29].iter().sum::<f32>() / total;
+    result[LocalToneSemantic::OralCavity as usize] = probs[28] / total;
+    Ok(result)
+}
+
+fn sample_face(face: &crate::parser::FaceMask, x: u32, y: u32) -> [f32; crate::parser::SOFT_PARTS] {
+    let (x0, x1, tx) = resize_axis(x, face.width, face.rect[2]);
+    let (y0, y1, ty) = resize_axis(y, face.height, face.rect[2]);
+    std::array::from_fn(|part| {
+        let at = |xx: usize, yy: usize| face.soft_parts[yy * face.width as usize + xx][part] as f32 / 255.0;
+        let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
+        let bottom = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
+        top + (bottom - top) * ty
+    })
+}
+
+fn merge_face(
+    values: &mut [f32; LOCAL_TONE_SEMANTICS],
+    parts: [f32; crate::parser::SOFT_PARTS],
+    neck_owned: bool,
+) {
+    use crate::parser::*;
+    let neck = if neck_owned { parts[SOFT_NECK] } else { 0.0 };
+    values[LocalToneSemantic::BodySkin as usize] =
+        values[LocalToneSemantic::BodySkin as usize].max(neck);
+    for (semantic, value) in [
+        (LocalToneSemantic::FaceSkin, parts[SOFT_FACE_SKIN]),
+        (LocalToneSemantic::NeckSkin, neck),
+        (LocalToneSemantic::Brows, parts[SOFT_BROWS]),
+        (
+            LocalToneSemantic::Eyes,
+            parts[SOFT_EYE_WHITE].max(parts[SOFT_IRIS]),
+        ),
+        (LocalToneSemantic::EyeWhite, parts[SOFT_EYE_WHITE]),
+        (LocalToneSemantic::Iris, parts[SOFT_IRIS]),
+        (LocalToneSemantic::Lips, parts[SOFT_LIPS]),
+        (LocalToneSemantic::Teeth, parts[SOFT_TEETH]),
+        (
+            LocalToneSemantic::Mouth,
+            parts[SOFT_LIPS]
+                .max(parts[SOFT_MOUTH])
+                .max(parts[SOFT_TEETH]),
+        ),
+        (LocalToneSemantic::AllFace, parts[SOFT_ALL_FACE]),
+        (LocalToneSemantic::OralCavity, parts[SOFT_MOUTH]),
+    ] {
+        values[semantic as usize] = value;
+    }
+}
+
+fn finalize_pixel(values: &mut [f32; LOCAL_TONE_SEMANTICS]) -> Result<()> {
+    ensure!(
+        values.iter().all(|v| v.is_finite()),
+        "body v5 final mask contains non-finite coverage"
+    );
+    let person = values[LocalToneSemantic::WholePerson as usize].clamp(0.0, 1.0);
+    for value in values.iter_mut() {
+        *value = value.clamp(0.0, person);
+    }
+    values[LocalToneSemantic::AllSkin as usize] = values[LocalToneSemantic::BodySkin as usize]
+        .max(values[LocalToneSemantic::FaceSkin as usize])
+        .min(person);
+    Ok(())
+}
+
+fn quantize(value: f32) -> u8 {
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+/// Compatibility overlay for callers with an already-quantized bank. The v5
+/// analyzer uses ParsedPersons so it can fuse first and quantize only once.
+pub fn compose_face_details(
+    bank: &mut [u8],
+    slot: usize,
+    image_width: u32,
+    image_height: u32,
+    face: &crate::parser::FaceMask,
+) {
+    if slot >= 4
+        || face.width == 0
+        || face.height == 0
+        || face.rect[2] == 0
+        || bank.len() != image_width as usize * image_height as usize * LOCAL_TONE_CHANNELS
+        || face.soft_parts.len() != face.width as usize * face.height as usize
+    {
+        return;
+    }
+    for y in face.rect[1]..face.rect[1].saturating_add(face.rect[2]).min(image_height) {
+        for x in face.rect[0]..face.rect[0].saturating_add(face.rect[2]).min(image_width) {
+            let base =
+                (y * image_width + x) as usize * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
+            let mut values = std::array::from_fn(|s| bank[base + s] as f32 / 255.0);
+            merge_face(
+                &mut values,
+                sample_face(face, x - face.rect[0], y - face.rect[1]),
+                true,
+            );
+            if finalize_pixel(&mut values).is_ok() {
+                for (s, v) in values.into_iter().enumerate() {
+                    if s != BACKGROUND_CHANNEL {
+                        bank[base + s] = quantize(v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Kept for existing Rust callers; v5 task masks never pass through morphology.
 fn chamfer_distance(
     mask: &[u8],
     width: usize,
@@ -444,14 +679,7 @@ fn chamfer_distance(
 ) -> Vec<u16> {
     let mut distance = mask
         .iter()
-        .map(|value| {
-            let inside = *value >= 128;
-            if inside == seed_inside {
-                0
-            } else {
-                limit
-            }
-        })
+        .map(|v| if (*v >= 128) == seed_inside { 0 } else { limit })
         .collect::<Vec<_>>();
     for y in 0..height {
         for x in 0..width {
@@ -494,8 +722,6 @@ fn chamfer_distance(
     distance
 }
 
-/// Feather across the original boundary: `outward` pixels outside and
-/// `inward` pixels inside. No pixel farther than `outward` receives coverage.
 pub fn feather_mask(
     mask: &[u8],
     width: usize,
@@ -503,23 +729,20 @@ pub fn feather_mask(
     outward: usize,
     inward: usize,
 ) -> Vec<u8> {
-    if mask.len() != width * height || width == 0 || height == 0 {
+    if mask.len() != width * height || width == 0 || height == 0 || outward + inward == 0 {
         return mask.to_vec();
     }
     let total = outward + inward;
-    if total == 0 {
-        return mask.to_vec();
-    }
     let limit = ((total + 2) * 4).min(u16::MAX as usize) as u16;
-    let distance_to_inside = chamfer_distance(mask, width, height, true, limit);
-    let distance_to_outside = chamfer_distance(mask, width, height, false, limit);
+    let inside = chamfer_distance(mask, width, height, true, limit);
+    let outside = chamfer_distance(mask, width, height, false, limit);
     mask.iter()
         .enumerate()
-        .map(|(index, original)| {
+        .map(|(i, original)| {
             let level = if *original >= 128 {
-                outward as f32 * 3.0 + distance_to_outside[index] as f32
+                outward as f32 * 3.0 + outside[i] as f32
             } else {
-                outward as f32 * 3.0 - distance_to_inside[index] as f32 + 3.0
+                outward as f32 * 3.0 - inside[i] as f32 + 3.0
             };
             (level / (total as f32 * 3.0) * 255.0)
                 .round()
@@ -528,255 +751,14 @@ pub fn feather_mask(
         .collect()
 }
 
-/// Normalized Cb/Cr of an sRGB pixel.
-fn chroma(p: [u8; 3]) -> (f32, f32) {
-    let r = p[0] as f32 / 255.0;
-    let g = p[1] as f32 / 255.0;
-    let b = p[2] as f32 / 255.0;
-    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    ((b - y) * 0.5 + 0.5, (r - y) * 0.5 + 0.5)
-}
-
-/// Gaussian chroma distance to the face reference, 0..1.
-fn skin_score(p: [u8; 3], ref_cb: f32, ref_cr: f32) -> f32 {
-    let (cb, cr) = chroma(p);
-    let d2 = (cb - ref_cb).powi(2) + (cr - ref_cr).powi(2);
-    (-d2 / (2.0 * 0.09f32.powi(2))).exp()
-}
-
-/// Write one parsed crop into slot `slot` of the tone bank (max-composite so
-/// overlapping persons keep their strongest claim). When the source image is
-/// given, AllSkin is gated by chroma compatibility with the face_neck pixels
-/// of this crop — dark tights and skin-toned prints are not skin.
-fn compose_crop(
-    bank: &mut [u8],
-    rgba: &mut [u8],
-    slot: usize,
-    iw: u32,
-    ih: u32,
-    crop: &PersonCrop,
-    img: Option<&RgbImage>,
-) {
-    let [x0, y0, x1, y1] = crop.rect;
-    let (rw, rh) = (x1 - x0, y1 - y0);
-    if rw == 0 || rh == 0 {
-        return;
-    }
-    let (ow, oh) = (crop.out_width, crop.out_height);
-    // Face chroma reference for the skin gate, sampled at face_neck pixels.
-    let skin_ref = img.and_then(|img| {
-        let mut cb_sum = 0.0f32;
-        let mut cr_sum = 0.0f32;
-        let mut n = 0usize;
-        for (i, class) in crop.classes.iter().enumerate() {
-            if *class != CLS_FACE_NECK {
-                continue;
-            }
-            let mx = (i % ow as usize) as u32;
-            let my = (i / ow as usize) as u32;
-            let px = x0 + (mx * rw / ow).min(rw - 1);
-            let py = y0 + (my * rh / oh).min(rh - 1);
-            let (cb, cr) = chroma(img.get_pixel(px.min(iw - 1), py.min(ih - 1)).0);
-            cb_sum += cb;
-            cr_sum += cr;
-            n += 1;
-        }
-        (n > 8).then_some((cb_sum / n as f32, cr_sum / n as f32))
-    });
-    let base = semantic_probability_planes(crop, rw, rh);
-    // Interpret the requested 2px outward + 3px inward transition at the
-    // Sapiens 1024px reference resolution, then scale to this source crop.
-    // A 7008px source therefore uses roughly 14px outward and 21px inward.
-    let width = rw as usize;
-    let height = rh as usize;
-    let scale = width.max(height) as f32 / INPUT_H as f32;
-    let outward = (2.0 * scale).round().max(1.0) as usize;
-    let inward = (3.0 * scale).round().max(1.0) as usize;
-    let whole = feather_mask(&base[0], width, height, outward, inward);
-    let clothes = feather_mask(&base[1], width, height, outward, inward);
-    let body_skin = feather_mask(&base[2], width, height, outward, inward);
-    let all_skin = body_skin.clone();
-    let hair = feather_mask(&base[4], width, height, outward, inward);
-    let zero = vec![0u8; width * height];
-    let planes: [&[u8]; LOCAL_TONE_SEMANTICS] = [
-        &whole,     // 0 整个人
-        &clothes,   // 1 全部衣服
-        &all_skin,  // 2 全部皮肤
-        &zero,      // 3 面部皮肤：由 SegNeXt 写入
-        &body_skin, // 4 身体皮肤
-        &hair,      // 5 头发
-        &zero,      // 6 眉毛：由 SegNeXt 写入
-        &zero,      // 7 眼睛：由 SegNeXt 写入
-        &zero,      // 8 嘴唇：由 SegNeXt 写入
-        &zero,      // 9 牙齿：由 SegNeXt 写入
-        &zero,      // 10 全部嘴巴：由 SegNeXt 写入
-        &zero,      // 11 slot0 暂存人物并集，完成后替换为背景
-        &zero,      // 12 全部面部：由 SegNeXt 写入
-        &zero,      // 13 保留兼容槽；颈部由 SegNeXt 并入身体皮肤
-        &zero,      // 14 全部口腔：由 SegNeXt 写入
-        &zero,      // 15 眼白：由 SegNeXt 写入
-        &zero,      // 16 虹膜：由 SegNeXt 写入
-    ];
-    for yy in 0..rh {
-        for xx in 0..rw {
-            let source = (yy * rw + xx) as usize;
-            let pixel = ((y0 + yy) * iw + x0 + xx) as usize;
-            let bank_base = pixel * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
-            for semantic in 0..LOCAL_TONE_SEMANTICS {
-                let mut value = planes[semantic][source];
-                if (semantic == LocalToneSemantic::AllSkin as usize
-                    || semantic == LocalToneSemantic::BodySkin as usize)
-                    && value > 0
-                {
-                    if let Some((ref_cb, ref_cr)) = skin_ref {
-                        let score = skin_score(
-                            img.expect("skin gate requires image")
-                                .get_pixel(x0 + xx, y0 + yy)
-                                .0,
-                            ref_cb,
-                            ref_cr,
-                        );
-                        value = if score >= 0.5 { value } else { 0 };
-                    }
-                }
-                let channel = &mut bank[bank_base + semantic];
-                *channel = (*channel).max(value);
-                if semantic == LocalToneSemantic::AllSkin as usize {
-                    let skin = &mut rgba[pixel * LOCAL_TONE_PERSON_SLOTS + slot];
-                    *skin = (*skin).max(value);
-                }
-            }
-            let seed = pixel * LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL;
-            bank[seed] = bank[seed].max(base[0][source]);
-        }
-    }
-    let _ = ih;
-}
-
-/// Overlay self-trained 22-class SegNeXt semantics onto one Sapiens person slot.
-/// SegNeXt is authoritative for every face-domain class, including teeth.
-pub fn compose_face_details(
-    bank: &mut [u8],
-    slot: usize,
-    image_width: u32,
-    image_height: u32,
-    face: &crate::parser::FaceMask,
-) {
-    if slot >= LOCAL_TONE_PERSON_SLOTS
-        || bank.len() != image_width as usize * image_height as usize * LOCAL_TONE_CHANNELS
-        || face.soft_parts.len() != face.width as usize * face.height as usize
-    {
-        return;
-    }
-    let owned = [
-        LocalToneSemantic::FaceSkin,
-        LocalToneSemantic::Brows,
-        LocalToneSemantic::Eyes,
-        LocalToneSemantic::Lips,
-        LocalToneSemantic::Teeth,
-        LocalToneSemantic::Mouth,
-        LocalToneSemantic::AllFace,
-        LocalToneSemantic::NeckSkin,
-        LocalToneSemantic::OralCavity,
-        LocalToneSemantic::EyeWhite,
-        LocalToneSemantic::Iris,
-    ];
-    for pixel in bank.chunks_exact_mut(LOCAL_TONE_CHANNELS) {
-        let base = slot * LOCAL_TONE_SEMANTICS;
-        for semantic in owned {
-            pixel[base + semantic as usize] = 0;
-        }
-    }
-
-    let [x0, y0, side] = face.rect;
-    let width = side.min(image_width.saturating_sub(x0));
-    let height = side.min(image_height.saturating_sub(y0));
-    if width == 0 || height == 0 {
-        return;
-    }
-    let source_width = face.width as usize;
-    let source_height = face.height as usize;
-    let parts: [Vec<u8>; crate::parser::SOFT_PARTS] =
-        std::array::from_fn(|part| face.soft_parts.iter().map(|pixel| pixel[part]).collect());
-    let parts =
-        parts.map(|plane| upsample_mask(&plane, source_width, source_height, width, height));
-    for y in 0..height {
-        for x in 0..width {
-            let source = (y * width + x) as usize;
-            let pixel = ((y0 + y) * image_width + x0 + x) as usize;
-            let base = pixel * LOCAL_TONE_CHANNELS + slot * LOCAL_TONE_SEMANTICS;
-            let face_skin = parts[crate::parser::SOFT_FACE_SKIN][source];
-            let neck_skin = parts[crate::parser::SOFT_NECK][source];
-            let brows = parts[crate::parser::SOFT_BROWS][source];
-            let eye_white = parts[crate::parser::SOFT_EYE_WHITE][source];
-            let iris = parts[crate::parser::SOFT_IRIS][source];
-            let eyes = eye_white.max(iris);
-            let lips = parts[crate::parser::SOFT_LIPS][source];
-            let oral_cavity = parts[crate::parser::SOFT_MOUTH][source];
-            let all_face = parts[crate::parser::SOFT_ALL_FACE][source];
-            let teeth = parts[crate::parser::SOFT_TEETH][source];
-            let all_mouth = lips.max(oral_cavity).max(teeth);
-            let body_skin = bank[base + LocalToneSemantic::BodySkin as usize].max(neck_skin);
-            for (semantic, value) in [
-                (LocalToneSemantic::FaceSkin, face_skin),
-                (LocalToneSemantic::BodySkin, body_skin),
-                (LocalToneSemantic::NeckSkin, neck_skin),
-                (LocalToneSemantic::Brows, brows),
-                (LocalToneSemantic::Eyes, eyes),
-                (LocalToneSemantic::EyeWhite, eye_white),
-                (LocalToneSemantic::Iris, iris),
-                (LocalToneSemantic::Lips, lips),
-                (LocalToneSemantic::Teeth, teeth),
-                (LocalToneSemantic::Mouth, all_mouth),
-                (LocalToneSemantic::AllFace, all_face),
-                (LocalToneSemantic::OralCavity, oral_cavity),
-            ] {
-                bank[base + semantic as usize] = value;
-            }
-            bank[base + LocalToneSemantic::AllSkin as usize] = body_skin.max(face_skin);
-        }
-    }
-}
-
-fn finalize_background(bank: &mut [u8], width: u32, height: u32) {
-    let pixels = width as usize * height as usize;
-    if bank.len() != pixels * LOCAL_TONE_CHANNELS || pixels == 0 {
-        return;
-    }
-    let hard_background = (0..pixels)
-        .map(|pixel| 255 - bank[pixel * LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL])
-        .collect::<Vec<_>>();
-    let scale = width.max(height) as f32 / INPUT_H as f32;
-    let outward = (2.0 * scale).round().max(1.0) as usize;
-    let inward = (3.0 * scale).round().max(1.0) as usize;
-    let background = feather_mask(
-        &hard_background,
-        width as usize,
-        height as usize,
-        outward,
-        inward,
-    );
-    for (pixel, value) in background.into_iter().enumerate() {
-        bank[pixel * LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL] = value;
-    }
-}
-
-/// Nearest-neighbor upsample for hard class masks. It preserves the model's
-/// argmax boundary without adding coverage between neighboring labels.
+/// Nearest-neighbor resize for callers displaying hard class maps.
 pub fn upsample_mask_nearest(plane: &[u8], sw: usize, sh: usize, iw: u32, ih: u32) -> Vec<u8> {
-    if iw as usize == sw && ih as usize == sh {
-        return plane.to_vec();
-    }
     let image = image::GrayImage::from_raw(sw as u32, sh as u32, plane.to_vec())
         .expect("mask plane dimensions match");
     image::imageops::resize(&image, iw, ih, image::imageops::FilterType::Nearest).into_raw()
 }
 
-/// Bilinear upsample for continuous masks such as matting alpha.
 pub fn upsample_mask(plane: &[u8], sw: usize, sh: usize, iw: u32, ih: u32) -> Vec<u8> {
-    if iw as usize == sw && ih as usize == sh {
-        return plane.to_vec();
-    }
     let image = image::GrayImage::from_raw(sw as u32, sh as u32, plane.to_vec())
         .expect("mask plane dimensions match");
     image::imageops::resize(&image, iw, ih, image::imageops::FilterType::Triangle).into_raw()
@@ -786,153 +768,203 @@ pub fn upsample_mask(plane: &[u8], sw: usize, sh: usize, iw: u32, ih: u32) -> Ve
 mod tests {
     use super::*;
 
+    fn crop(rect: [u32; 4], task: [f32; 4], class: usize) -> PersonCrop {
+        let plane = 512 * 384;
+        let mut logits = vec![-20.0; 29 * plane];
+        logits[class * plane..(class + 1) * plane].fill(20.0);
+        PersonCrop {
+            rect,
+            classes: vec![class as u8; plane],
+            logits,
+            task_logits: task.into_iter().flat_map(|z| vec![z; plane]).collect(),
+            out_width: 384,
+            out_height: 512,
+            geometry: CropGeometry::new(rect[2] - rect[0], rect[3] - rect[1]).unwrap(),
+            calibration: Calibration {
+                a: [1.0; 4],
+                b: [0.0; 4],
+            },
+        }
+    }
+
     #[test]
-    fn person_rect_expands_to_model_aspect_within_bounds() {
-        // Tall thin person box in the middle of a wide image.
-        let rect = person_rect([400.0, 100.0, 500.0, 900.0], 1600, 1000);
-        let w = (rect[2] - rect[0]) as f32;
-        let h = (rect[3] - rect[1]) as f32;
-        assert!((w / h - 0.75).abs() < 0.02, "aspect {w}x{h}");
-        assert!(rect[2] <= 1600 && rect[3] <= 1000);
+    fn person_rect_expands_without_aspect_stretch() {
+        let rect = person_rect([400.0, 100.0, 500.0, 900.0], 1600, 1000).unwrap();
+        assert_eq!(rect, [392, 36, 508, 964]);
+        let geometry = CropGeometry::new(116, 928).unwrap();
+        assert_eq!(geometry.resized_hw, [1024, 128]);
+        assert_eq!(geometry.pad_ltrb, [320, 0, 320, 0]);
     }
 
     #[test]
     fn person_rect_clamps_at_image_edges() {
-        let rect = person_rect([0.0, 0.0, 100.0, 1000.0], 100, 1000);
-        assert_eq!(rect[0], 0);
-        assert!(rect[2] <= 100);
-        assert!(rect[2] > rect[0]);
+        assert_eq!(
+            person_rect([0.0, 0.0, 100.0, 1000.0], 100, 1000).unwrap(),
+            [0, 0, 100, 1000]
+        );
+        assert!(person_rect([f32::NAN, 0.0, 1.0, 1.0], 100, 100).is_err());
+        assert!(person_rect([200.0, 0.0, 300.0, 100.0], 100, 100).is_err());
+        let g = CropGeometry::new(5, 3).unwrap();
+        assert_eq!(g.resized_hw, [461, 768]);
+        assert_eq!(g.pad_ltrb, [0, 281, 0, 282]);
     }
 
     #[test]
-    fn feather_mask_uses_two_pixels_outward_and_three_inward() {
-        let mut plane = vec![0u8; 15 * 15];
-        for y in 4..11 {
-            for x in 4..11 {
-                plane[y * 15 + x] = 255;
-            }
+    fn inverse_geometry_uses_pixel_centers_and_valid_taps() {
+        // The v5 inverse clamps taps to valid centers, without a boundary shift.
+        let g = CropGeometry {
+            resized_hw: [1024, 768],
+            pad_ltrb: [0; 4],
+        };
+        assert_eq!(g.output_axis(0, 768, 384, false).unwrap(), (0, 1, 0.0));
+        assert_eq!(g.output_axis(1, 768, 384, false).unwrap(), (0, 1, 0.25));
+        let odd = CropGeometry::new(5, 3).unwrap();
+        let (first, _, _) = odd.output_axis(0, 3, 512, true).unwrap();
+        assert!(first >= 140);
+        assert!(CropGeometry::new(0, 1).is_err());
+        let invalid = CropGeometry {
+            resized_hw: [0, 768],
+            pad_ltrb: [0, 512, 0, 512],
+        };
+        assert!(invalid.output_axis(0, 1, 512, true).is_err());
+        let image = RgbImage::from_pixel(5, 3, image::Rgb([20, 80, 140]));
+        let input = prepare_input(&image, [0, 0, 5, 3], odd);
+        for channel in 0..3 {
+            assert_eq!(
+                input[[0, channel, 0, 0]],
+                (PAD_RGB[channel] as f32 / 255.0 - MEAN[channel]) / STD[channel]
+            );
+            assert_eq!(
+                input[[0, channel, 281, 0]],
+                ([20.0, 80.0, 140.0][channel] / 255.0 - MEAN[channel]) / STD[channel]
+            );
         }
-        let out = feather_mask(&plane, 15, 15, 2, 3);
-        let row = 7 * 15;
-        assert_eq!(out[row + 1], 0); // farther than two pixels outside
-        assert!(out[row + 2] > 0); // second outside pixel
-        assert!(out[row + 3] > out[row + 2]);
-        assert!(out[row + 4] > out[row + 3]); // original boundary, softened inward
-        assert!(out[row + 5] > out[row + 4]);
-        assert_eq!(out[row + 6], 255); // three pixels inside
     }
 
     #[test]
-    fn background_has_its_own_outward_and_inward_feather() {
-        let width = 1024usize;
-        let mut bank = vec![0u8; width * LOCAL_TONE_CHANNELS];
-        for x in 200..800 {
-            bank[x * LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL] = 255;
-        }
-        finalize_background(&mut bank, width as u32, 1);
-        let value = |x: usize| bank[x * LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL];
-        assert_eq!(value(196), 255);
-        assert!(value(197) > value(198));
-        assert!(value(198) > value(199));
-        assert!(value(199) > value(200));
-        assert!(value(200) > value(201));
-        assert_eq!(value(202), 0);
+    fn background_is_complement_of_final_person_without_feather() {
+        let mut parsed = ParsedPersons::empty(1, 1);
+        parsed.crops[0] = Some(crop([0, 0, 1, 1], [0.0, 0.0, 0.0, 0.0], 0));
+        let result = parsed.finish().unwrap();
+        assert_eq!(
+            result.local_tone_bank[LocalToneSemantic::WholePerson as usize],
+            128
+        );
+        assert_eq!(result.local_tone_bank[BACKGROUND_CHANNEL], 128);
     }
 
     #[test]
     fn removed_segface_channels_remain_zero() {
-        let mut bank = vec![0u8; 4 * LOCAL_TONE_CHANNELS];
-        let mut rgba = vec![0u8; 4 * LOCAL_TONE_PERSON_SLOTS];
-        let crop = PersonCrop {
-            rect: [0, 0, 2, 2],
-            classes: vec![CLS_FACE_NECK; 4],
-            logits: Vec::new(),
-            out_width: 2,
-            out_height: 2,
-        };
-        compose_crop(&mut bank, &mut rgba, 0, 2, 2, &crop, None);
-        for semantic in [
-            LocalToneSemantic::FaceSkin,
-            LocalToneSemantic::Brows,
-            LocalToneSemantic::Eyes,
-            LocalToneSemantic::Lips,
-        ] {
-            assert_eq!(bank[semantic as usize], 0);
-        }
-        assert_eq!(bank[LocalToneSemantic::AllSkin as usize], 0);
-        assert_eq!(bank[LocalToneSemantic::BodySkin as usize], 0);
+        let mut parsed = ParsedPersons::empty(1, 1);
+        parsed.crops[0] = Some(crop([0, 0, 1, 1], [-20.0, -20.0, -20.0, 20.0], 3));
+        let result = parsed.finish().unwrap();
+        assert_eq!(
+            result.local_tone_bank[LocalToneSemantic::FaceSkin as usize],
+            0
+        );
+        assert_eq!(
+            result.local_tone_bank[LocalToneSemantic::BodySkin as usize],
+            0
+        );
+        assert_eq!(
+            result.local_tone_bank[LocalToneSemantic::AllSkin as usize],
+            0
+        );
     }
 
     #[test]
     fn segnext_is_authoritative_for_face_parts() {
-        let mut bank = vec![0u8; LOCAL_TONE_CHANNELS];
-        bank[LocalToneSemantic::Teeth as usize] = 128;
-        let face = crate::parser::FaceMask {
-            rect: [0, 0, 1],
-            soft_parts: vec![[200, 180, 160, 140, 200, 220, 230, 240, 100, 80]],
-            width: 1,
-            height: 1,
-        };
-        compose_face_details(&mut bank, 0, 1, 1, &face);
-        assert_eq!(bank[LocalToneSemantic::AllFace as usize], 230);
-        assert_eq!(bank[LocalToneSemantic::FaceSkin as usize], 200);
-        assert_eq!(bank[LocalToneSemantic::NeckSkin as usize], 180);
-        assert_eq!(bank[LocalToneSemantic::BodySkin as usize], 180);
-        assert_eq!(bank[LocalToneSemantic::Brows as usize], 160);
-        assert_eq!(bank[LocalToneSemantic::Eyes as usize], 100);
-        assert_eq!(bank[LocalToneSemantic::EyeWhite as usize], 100);
-        assert_eq!(bank[LocalToneSemantic::Iris as usize], 80);
-        assert_eq!(bank[LocalToneSemantic::Lips as usize], 200);
-        assert_eq!(bank[LocalToneSemantic::Teeth as usize], 240);
-        assert_eq!(bank[LocalToneSemantic::Mouth as usize], 240);
-        assert_eq!(bank[LocalToneSemantic::OralCavity as usize], 220);
-        assert_eq!(bank[LocalToneSemantic::AllSkin as usize], 200);
-    }
-
-    #[test]
-    fn sapiens_face_parts_do_not_populate_local_face_channels() {
-        for class in [24, 25, 26, 27, 28] {
-            let mut bank = vec![0u8; 4 * LOCAL_TONE_CHANNELS];
-            let mut rgba = vec![0u8; 4 * LOCAL_TONE_PERSON_SLOTS];
-            let crop = PersonCrop {
-                rect: [0, 0, 2, 2],
-                classes: vec![class; 4],
-                logits: Vec::new(),
-                out_width: 2,
-                out_height: 2,
-            };
-            compose_crop(&mut bank, &mut rgba, 0, 2, 2, &crop, None);
-            assert_eq!(bank[LocalToneSemantic::Mouth as usize], 0);
-            assert_eq!(bank[LocalToneSemantic::Teeth as usize], 0);
+        let mut unowned = [0.0; LOCAL_TONE_SEMANTICS];
+        unowned[LocalToneSemantic::WholePerson as usize] = 1.0;
+        let mut face_parts = [0.0; crate::parser::SOFT_PARTS];
+        face_parts[crate::parser::SOFT_NECK] = 0.9;
+        merge_face(&mut unowned, face_parts, false);
+        assert_eq!(unowned[LocalToneSemantic::BodySkin as usize], 0.0);
+        assert_eq!(unowned[LocalToneSemantic::NeckSkin as usize], 0.0);
+        let mut parsed = ParsedPersons::empty(1, 1);
+        parsed.crops[0] = Some(crop([0, 0, 1, 1], [-20.0, 20.0, 20.0, 0.0], 26));
+        parsed.neck_owned[0] = true;
+        parsed
+            .set_face_mask(
+                0,
+                crate::parser::FaceMask {
+                    rect: [0, 0, 1],
+                    soft_parts: vec![[200, 180, 160, 140, 200, 220, 230, 240, 100, 80]],
+                    width: 1,
+                    height: 1,
+                },
+                true,
+            )
+            .unwrap();
+        let result = parsed.finish().unwrap();
+        for semantic in [
+            LocalToneSemantic::BodySkin,
+            LocalToneSemantic::FaceSkin,
+            LocalToneSemantic::AllSkin,
+            LocalToneSemantic::Clothes,
+            LocalToneSemantic::Hair,
+            LocalToneSemantic::Teeth,
+        ] {
+            assert_eq!(result.local_tone_bank[semantic as usize], 128);
         }
+        assert_eq!(result.rgba[0], 128);
+        assert_eq!(
+            result.local_tone_bank[LocalToneSemantic::EyeWhite as usize],
+            100
+        );
+        assert_eq!(result.local_tone_bank[LocalToneSemantic::Iris as usize], 80);
     }
 
     #[test]
-    fn compose_crop_max_composites_into_slot_channels() {
-        let (iw, ih) = (8, 8);
-        let pixel_count = 64;
-        let mut bank = vec![0u8; pixel_count * LOCAL_TONE_CHANNELS];
-        let mut rgba = vec![0u8; pixel_count * LOCAL_TONE_PERSON_SLOTS];
-        // Crop covering the left half; every pixel is hair.
-        let crop = PersonCrop {
-            rect: [0, 0, 4, 8],
-            classes: vec![CLS_HAIR; 4],
-            logits: Vec::new(),
-            out_width: 2,
-            out_height: 2,
-        };
-        compose_crop(&mut bank, &mut rgba, 1, iw, ih, &crop, None);
-        let pixel = 3 + 4 * iw as usize; // inside the crop, bottom row
-        let base = pixel * LOCAL_TONE_CHANNELS + LOCAL_TONE_SEMANTICS;
-        assert!(bank[base + LocalToneSemantic::WholePerson as usize] > 200);
-        assert!(bank[base + LocalToneSemantic::Hair as usize] > 200);
-        assert_eq!(bank[base + LocalToneSemantic::Clothes as usize], 0);
-        let outside = 6 + 4 * iw as usize;
+    fn semantic_head_supplies_auxiliary_mouth_parts_without_body_skin() {
+        let mut parsed = ParsedPersons::empty(1, 1);
+        parsed.crops[0] = Some(crop([0, 0, 1, 1], [-20.0, -20.0, -20.0, 20.0], 26));
+        let result = parsed.finish().unwrap();
         assert_eq!(
-            bank[outside * LOCAL_TONE_CHANNELS
-                + LOCAL_TONE_SEMANTICS
-                + LocalToneSemantic::Hair as usize],
+            result.local_tone_bank[LocalToneSemantic::Teeth as usize],
+            255
+        );
+        assert_eq!(
+            result.local_tone_bank[LocalToneSemantic::Mouth as usize],
+            255
+        );
+        assert_eq!(
+            result.local_tone_bank[LocalToneSemantic::BodySkin as usize],
             0
+        );
+    }
+
+    #[test]
+    fn calibrated_task_heads_preserve_slot_and_roi_boundaries() {
+        let mut parsed = ParsedPersons::empty(2, 1);
+        let mut c = crop([0, 0, 1, 1], [0.0, 20.0, -20.0, 20.0], 4);
+        c.calibration = Calibration {
+            a: [2.0; 4],
+            b: [-1.0; 4],
+        };
+        parsed.crops[1] = Some(c);
+        let result = parsed.finish().unwrap();
+        let base = LOCAL_TONE_SEMANTICS;
+        assert_eq!(
+            result.local_tone_bank[base + LocalToneSemantic::BodySkin as usize],
+            69
+        );
+        assert_eq!(
+            result.local_tone_bank[base + LocalToneSemantic::Hair as usize],
+            0
+        );
+        assert_eq!(
+            result.local_tone_bank[base + LocalToneSemantic::Clothes as usize],
+            255
+        );
+        assert_eq!(
+            result.local_tone_bank
+                [LOCAL_TONE_CHANNELS + base + LocalToneSemantic::Clothes as usize],
+            0
+        );
+        assert_eq!(
+            result.local_tone_bank[LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL],
+            255
         );
     }
 }
