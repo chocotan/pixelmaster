@@ -118,7 +118,9 @@ jobs:
           $binCache = Join-Path $env:GITHUB_WORKSPACE "build\.vcpkg-bincache"
           New-Item -ItemType Directory -Force -Path $binCache | Out-Null
           $env:VCPKG_DEFAULT_BINARY_CACHE = $binCache
-          & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install libraw:x64-windows libjpeg-turbo:x64-windows
+          & "$vcpkgRoot\vcpkg.exe" --vcpkg-root "$vcpkgRoot" install libraw:x64-windows 'libjpeg-turbo[turbojpeg]:x64-windows'
+          if (-not (Test-Path "$vcpkgRoot\installed\x64-windows\lib\turbojpeg.lib")) { throw "TurboJPEG import library is missing" }
+          if (-not (Test-Path "$vcpkgRoot\installed\x64-windows\bin\turbojpeg.dll")) { throw "TurboJPEG runtime DLL is missing" }
           "VCPKG_ROOT=$vcpkgRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "VCPKG_DEFAULT_TRIPLET=x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
           "LIBRAW_DIR=$vcpkgRoot\installed\x64-windows" | Out-File -FilePath $env:GITHUB_ENV -Append
