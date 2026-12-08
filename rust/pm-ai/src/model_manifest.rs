@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 15);
+        assert_eq!(manifest.models.len(), 14);
         for id in ["pm-landmark-142", "pm-landmark-ext52"] {
             assert!(manifest.models.iter().any(|model| model.id == id && !model.required));
         }
@@ -274,10 +274,6 @@ mod tests {
                 .count(),
             5
         );
-        assert!(manifest
-            .models
-            .iter()
-            .any(|model| model.id == "birefnet-portrait" && !model.required));
         assert!(manifest
             .models
             .iter()

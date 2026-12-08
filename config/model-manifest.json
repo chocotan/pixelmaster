@@ -188,36 +188,6 @@
    }
   },
   {
-   "id": "birefnet-portrait",
-   "filename": "birefnet_portrait.onnx",
-   "task": "可选高精度人像前景抠图门控（BiRefNet-Portrait，消除手臂/头部等封闭背景空洞误判）",
-   "required": false,
-   "source": {
-    "project": "ZhengPeng7/BiRefNet (Portrait Matting)",
-    "revision": "birefnet-portrait-v1",
-    "url": "https://github.com/ZhengPeng7/BiRefNet",
-    "upstream": "https://huggingface.co/ZhengPeng7/BiRefNet-portrait"
-   },
-   "artifact": {
-    "bytes": 972666916,
-    "sha256": "1ba1c8ff5a7bbfadc8d8d13fb11d7be793f91f23d9d466549e37a854f6668f99"
-   },
-   "compliance": {
-    "codeLicense": "MIT",
-    "modelLicense": "MIT",
-    "trainingData": "P3M-10k / Portrait Matting public benchmarks",
-    "trainingDataLicense": "遵循开源数据集协议",
-    "commercialUse": "approved",
-    "redistribution": "approved",
-    "approval": "approved",
-    "evidenceUrls": [
-     "https://github.com/ZhengPeng7/BiRefNet",
-     "https://huggingface.co/ZhengPeng7/BiRefNet-portrait"
-    ],
-    "notes": "可选模型：输入 [1,3,1024,1024] ImageNet 归一化 RGB，输出 [1,1,1024,1024] 前景 alpha。"
-   }
-  },
-  {
    "id": "lama-fp32-512",
    "filename": "lama_fp32_512.onnx",
    "task": "AI 去杂物 / 去路人局部背景重建（Big-LaMa 512x512 FP32）",

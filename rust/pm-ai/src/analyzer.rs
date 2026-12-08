@@ -8,7 +8,6 @@ use crate::{
     body_parser::{self, BodyParser},
     face_flow::{BodySlimFlow, FaceFlowField, FaceSlimFlow, FaceSmoothFlow},
     landmark::Landmark106,
-    matting::BiRefNetMatting,
     parser::FaceParser,
     pose::{self, PoseEstimator, PoseInstance},
     retouch::RetouchPatch,
@@ -21,13 +20,12 @@ const SCRFD_MODEL: &str = "scrfd_2.5g_bnkps.onnx";
 const LANDMARK_MODEL: &str = "landmark_2d106.onnx";
 const POSE_MODEL: &str = "yolov8n_pose.onnx";
 const BODY_PARSER_MODEL: &str = "body_parsing_convnext29.onnx";
-const MATTING_MODEL: &str = "birefnet_portrait.onnx";
 const FACE_PARSER_MODEL: &str = "face_parsing_segnext22.onnx";
 const FACE_SLIM_FLOW_MODEL: &str = "face_slim_flow.onnx";
 const FACE_SMOOTH_FLOW_MODEL: &str = "face_smooth_flow.onnx";
 const BODY_SLIM_FLOW_MODEL: &str = "body_slim_flow.onnx";
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+yolov8n-pose17+body-parsing-convnext29-v2+birefnet-gate-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v42";
+    "scrfd_2.5g+lm106+yolov8n-pose17+body-parsing-convnext29-v2+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v43";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]
@@ -71,7 +69,6 @@ pub struct NativePhotoAnalyzer {
     landmark: OptionalModel<Landmark106>,
     pose: OptionalModel<PoseEstimator>,
     body_parser: OptionalModel<BodyParser>,
-    matting: OptionalModel<BiRefNetMatting>,
     face_parser: OptionalModel<FaceParser>,
     face_flow: OptionalModel<FaceSlimFlow>,
     face_smooth_flow: OptionalModel<FaceSmoothFlow>,
@@ -87,7 +84,6 @@ impl NativePhotoAnalyzer {
             landmark: OptionalModel::Unloaded,
             pose: OptionalModel::Unloaded,
             body_parser: OptionalModel::Unloaded,
-            matting: OptionalModel::Unloaded,
             face_parser: OptionalModel::Unloaded,
             face_flow: OptionalModel::Unloaded,
             face_smooth_flow: OptionalModel::Unloaded,
@@ -141,14 +137,6 @@ impl NativePhotoAnalyzer {
         // no longer needed by following stages; release the arena before loading
         // the next model instead of adding every model's peak working set.
         self.body_parser = OptionalModel::Unloaded;
-        if let Some(inst) = instances.as_mut() {
-            if let Some(matting) = self.matting() {
-                if let Ok(envelope) = matting.matte_to_size(&proxy, proxy_width, proxy_height) {
-                    refine_tone_bank_safe(&mut inst.local_tone_bank, &envelope);
-                }
-            }
-            self.matting = OptionalModel::Unloaded;
-        }
         let (local_tone_bank, person_count) = instances
             .map(|mut instances| {
                 self.apply_face_details(&proxy, &faces, &mut instances);
@@ -297,15 +285,6 @@ impl NativePhotoAnalyzer {
             BODY_PARSER_MODEL,
             &mut self.body_parser,
             if self.cpu { BodyParser::new_cpu } else { BodyParser::new },
-        )
-    }
-
-    fn matting(&mut self) -> Option<&mut BiRefNetMatting> {
-        load_optional_model(
-            &self.models_dir,
-            MATTING_MODEL,
-            &mut self.matting,
-            if self.cpu { BiRefNetMatting::new_cpu } else { BiRefNetMatting::new },
         )
     }
 
@@ -507,86 +486,6 @@ fn native_retouch_patch(
     RetouchPatch {
         source_rect: rect,
         rgba,
-    }
-}
-
-/// Clip every foreground semantic to the matting-alpha person envelope and update
-/// `Background` (slot 0, channel 11) so newly carved-out enclosed holes become pure background.
-///
-/// Safety guard for multi-person scenes: each active person slot is only gated when the
-/// matting alpha covers at least 55% of that slot's foreground area, preventing a salient-
-/// subject matting model from erasing secondary background people in group photos.
-fn refine_tone_bank_safe(bank: &mut [u8], envelope: &[u8]) {
-    const CHANNELS: usize = body_parser::LOCAL_TONE_CHANNELS;
-    const SEMANTICS: usize = body_parser::LOCAL_TONE_SEMANTICS;
-    const BG_IDX: usize = body_parser::LocalToneSemantic::Background as usize;
-
-    let mut slot_total = [0u64; 4];
-    let mut slot_covered = [0u64; 4];
-    for (pixel, chunk) in bank.chunks_exact(CHANNELS).enumerate() {
-        let covered = envelope[pixel] >= 64;
-        for slot in 0..4 {
-            if chunk[slot * SEMANTICS] >= 128 {
-                slot_total[slot] += 1;
-                if covered {
-                    slot_covered[slot] += 1;
-                }
-            }
-        }
-    }
-    let gate_slot: [bool; 4] = std::array::from_fn(|slot| {
-        slot_total[slot] > 0 && slot_covered[slot] * 100 >= slot_total[slot] * 55
-    });
-    if !gate_slot.iter().any(|&g| g) {
-        return;
-    }
-
-    for (pixel, chunk) in bank.chunks_exact_mut(CHANNELS).enumerate() {
-        let boundary = envelope[pixel] as u16;
-        let mut union_fg = 0u8;
-        for slot in 0..4 {
-            let base = slot * SEMANTICS;
-            if gate_slot[slot] && chunk[base] > 0 {
-                chunk[base] = ((chunk[base] as u16 * boundary + 127) / 255) as u8;
-                for semantic in 1..SEMANTICS {
-                    if semantic == BG_IDX {
-                        continue;
-                    }
-                    chunk[base + semantic] =
-                        ((chunk[base + semantic] as u16 * boundary + 127) / 255) as u8;
-                }
-            }
-            union_fg = union_fg.max(chunk[base]);
-        }
-        // Keep slot 0 Background strictly complementary to the gated foreground union.
-        chunk[BG_IDX] = 255u8.saturating_sub(union_fg);
-    }
-}
-
-/// Legacy single-pixel helper retained for existing unit-test coverage.
-#[cfg(test)]
-fn refine_tone_bank(bank: &mut [u8], envelope: &[u8]) {
-    const CHANNELS: usize = body_parser::LOCAL_TONE_CHANNELS;
-    const SEMANTICS: usize = body_parser::LOCAL_TONE_SEMANTICS;
-    const BG_IDX: usize = body_parser::LocalToneSemantic::Background as usize;
-    for (pixel, chunk) in bank.chunks_exact_mut(CHANNELS).enumerate() {
-        let boundary = envelope[pixel] as u16;
-        let mut union_fg = 0u8;
-        for slot in 0..4 {
-            let base = slot * SEMANTICS;
-            if chunk[base] == 0 {
-                continue;
-            }
-            chunk[base] = envelope[pixel];
-            for semantic in 1..SEMANTICS {
-                if semantic == BG_IDX {
-                    continue;
-                }
-                chunk[base + semantic] = ((chunk[base + semantic] as u16 * boundary) / 255) as u8;
-            }
-            union_fg = union_fg.max(chunk[base]);
-        }
-        chunk[BG_IDX] = 255u8.saturating_sub(union_fg);
     }
 }
 
@@ -819,7 +718,7 @@ fn transform_bbox(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{body_parser::LocalToneSemantic, FaceRegions};
+    use crate::FaceRegions;
     use pm_engine::{DecodedImage, ExifInfo, SourceEncoding};
 
     #[test]
@@ -849,53 +748,6 @@ mod tests {
             fill_face_slots(&mut slots, count);
             assert_eq!(slots, expected);
         }
-    }
-
-    #[test]
-    fn person_envelope_clips_every_semantic_consistently() {
-        let mut bank = vec![0u8; body_parser::LOCAL_TONE_CHANNELS];
-        bank[LocalToneSemantic::WholePerson as usize] = 255;
-        bank[LocalToneSemantic::Clothes as usize] = 255;
-        bank[LocalToneSemantic::Hair as usize] = 255;
-        refine_tone_bank(&mut bank, &[64]);
-        assert_eq!(bank[LocalToneSemantic::WholePerson as usize], 64);
-        assert_eq!(bank[LocalToneSemantic::Clothes as usize], 64);
-        assert_eq!(bank[LocalToneSemantic::Hair as usize], 64);
-        assert_eq!(bank[LocalToneSemantic::Background as usize], 191);
-    }
-
-    #[test]
-    fn safe_matting_gate_carves_enclosed_holes_and_preserves_uncovered_slots() {
-        let ch = body_parser::LOCAL_TONE_CHANNELS;
-        let sem = body_parser::LOCAL_TONE_SEMANTICS;
-        // 10 pixels: slot 0 covers pixels 0..8 (with pixel 7 being an enclosed arm-head hole
-        // where envelope=0); slot 1 covers pixels 8..10 where envelope=0 (missed background person).
-        let mut bank = vec![0u8; 10 * ch];
-        for p in 0..8 {
-            bank[p * ch + LocalToneSemantic::WholePerson as usize] = 255;
-            bank[p * ch + LocalToneSemantic::Clothes as usize] = 255;
-        }
-        for p in 8..10 {
-            bank[p * ch + sem + LocalToneSemantic::WholePerson as usize] = 255;
-            bank[p * ch + sem + LocalToneSemantic::Clothes as usize] = 255;
-        }
-        let mut envelope = vec![255u8; 10];
-        envelope[7] = 0; // enclosed V-sign hole
-        envelope[8] = 0; // secondary person missed by salient matting
-        envelope[9] = 0;
-        refine_tone_bank_safe(&mut bank, &envelope);
-
-        // Slot 0 pixel 0 stays intact foreground
-        assert_eq!(bank[0 * ch + LocalToneSemantic::Clothes as usize], 255);
-        assert_eq!(bank[0 * ch + LocalToneSemantic::Background as usize], 0);
-        // Slot 0 pixel 7 (enclosed hole) is carved to pure background!
-        assert_eq!(bank[7 * ch + LocalToneSemantic::WholePerson as usize], 0);
-        assert_eq!(bank[7 * ch + LocalToneSemantic::Clothes as usize], 0);
-        assert_eq!(bank[7 * ch + LocalToneSemantic::Background as usize], 255);
-        // Slot 1 pixels 8..10 (0% overlap with envelope) are NOT erased!
-        assert_eq!(bank[8 * ch + sem + LocalToneSemantic::WholePerson as usize], 255);
-        assert_eq!(bank[8 * ch + sem + LocalToneSemantic::Clothes as usize], 255);
-        assert_eq!(bank[8 * ch + LocalToneSemantic::Background as usize], 0);
     }
 
     fn decoded(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [f32; 4]) -> DecodedImage {

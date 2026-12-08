@@ -6,20 +6,18 @@ config/model-manifest.json, placing weights into categorized directories:
 
   models/
     pretrained/
-      sapiens/       Sapiens 0.4B/1B pose/seg/matting (.onnx + .onnx.data) + 0.6B fp16
-      face/          SCRFD, 2D106 landmarks, BiSeNet, SegFace, XSeg, YOLOv8n-pose, ResNet18
-      matting/       BiRefNet Portrait
-      inpaint/       LaMa FP32 512
+      face/          SCRFD, 2D106 landmarks, YOLOv8n-pose
+      depth/         Depth Anything V2 Small
+      inpaint/       LaMa FP32 512, SAM 2 Hiera-Tiny
       raw/           RawNIND Bayer (.dtmodel -> model_bayer.onnx)
-      skin_retouch/  ModelScope skin detection / inpainting / ABPN
     custom/          First-party trained models (e.g. face_parsing_segnext22.onnx, body_parsing_convnext29.onnx)
 
 Examples:
   python3 scripts/download-models.py --list
   python3 scripts/download-models.py --verify
   python3 scripts/download-models.py --required-only
-  python3 scripts/download-models.py --group face matting inpaint raw
-  PM_MODEL_MIRROR=https://internal-mirror.example/models python3 scripts/download-models.py --group sapiens
+  python3 scripts/download-models.py --group face inpaint raw
+  PM_MODEL_MIRROR=https://internal-mirror.example/models python3 scripts/download-models.py --group face
 """
 from __future__ import annotations
 
@@ -44,12 +42,6 @@ MANIFEST_PATH = ROOT / "config/model-manifest.json"
 # Exact verified byte lengths & SHA-256 digests for companion `.onnx.data` shards and
 # optional pretrained models that supplement `config/model-manifest.json`.
 EXTRA_SPECS: dict[str, dict[str, Any]] = {
-    "birefnet_portrait.onnx": {
-        "bytes": 972666916,
-        "sha256": "1ba1c8ff5a7bbfadc8d8d13fb11d7be793f91f23d9d466549e37a854f6668f99",
-        "url": "https://huggingface.co/onnx-community/BiRefNet-portrait-ONNX/resolve/main/onnx/model.onnx",
-        "kind": "direct",
-    },
     "sapiens_seg_0.6b_fp16.onnx": {
         "bytes": 1342360990,
         "sha256": "cfdbe895c5c7fddc58c3125c6726a2229a1127345812c520cb39bf5982247895",
@@ -280,7 +272,7 @@ def fetch_item(item: dict[str, Any], models_dir: Path, mirror_base: str | None) 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Download and verify PixelMaster runtime models.")
     parser.add_argument("--models-dir", type=Path, default=None, help="Target models root directory (default from config/model-paths.json)")
-    parser.add_argument("--group", nargs="*", default=[], help="Filter categories (sapiens, face, matting, inpaint, raw, skin_retouch, face_parsing)")
+    parser.add_argument("--group", nargs="*", default=[], help="Filter categories or sections (face, depth, inpaint, raw, face_parsing, body_parsing, face_warp, body_warp, pretrained, custom)")
     parser.add_argument("--models", nargs="*", default=[], help="Filter model keys or filenames")
     parser.add_argument("--required-only", action="store_true", help="Only process models marked required=true")
     parser.add_argument("--list", action="store_true", help="List configured model paths and exit")

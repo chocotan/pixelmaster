@@ -30,13 +30,6 @@
       "required": false,
       "manifestId": "rawnind-utnet2-bayer"
     },
-    "birefnet_portrait": {
-      "category": "matting",
-      "filename": "birefnet_portrait.onnx",
-      "path": "pretrained/matting/birefnet_portrait.onnx",
-      "required": false,
-      "manifestId": "birefnet-portrait"
-    },
     "lama_inpaint": {
       "category": "inpaint",
       "filename": "lama_fp32_512.onnx",

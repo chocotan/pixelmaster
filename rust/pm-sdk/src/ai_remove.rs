@@ -768,8 +768,8 @@ impl AiRemoveRuntime {
     }
 }
 
-/// Derive a subject protection mask directly from the cached `PhotoAnalysis::local_tone_bank`
-/// (Sapiens2 + BiRefNet portrait matting — zero extra ONNX inference cost!).
+/// Derive a subject protection mask from cached body-parsing semantics in
+/// `PhotoAnalysis::local_tone_bank`, without additional ONNX inference.
 pub(crate) fn build_subject_protect_mask(
     analysis: Option<&PhotoAnalysis>,
     w: u32,
