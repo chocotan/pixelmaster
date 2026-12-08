@@ -165,9 +165,11 @@ def bundle_macos(binary: Path, out_dir: Path) -> None:
                 if name in copied:
                     run(["install_name_tool", "-change", dep, f"@loader_path/{name}", str(target)])
 
-    # Re-sign modified Mach-O binaries (mandatory on Apple Silicon).
+    # Replace upstream signatures after edits; ad-hoc signatures have no trusted timestamp.
     for target in all_targets:
-        run(["codesign", "--force", "--sign", "-", str(target)])
+        run(["codesign", "--remove-signature", str(target)])
+        run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(target)])
+        run(["codesign", "--verify", "--strict", str(target)])
 
     # Verify zero Homebrew / absolute non-system references remain.
     for target in all_targets:

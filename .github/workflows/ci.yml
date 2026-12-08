@@ -37,6 +37,7 @@ jobs:
         run: |
           node --test electron/scripts/native-entrypoints.node.cjs
           python3 -B scripts/test_package_sdk.py
+          python3 -B scripts/test_bundle_native_deps.py
       - name: Production Vite & Electron main build
         run: pnpm --dir electron run build
 
@@ -132,6 +133,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+          cache-on-failure: true
           shared-key: ci-native-${{ matrix.platform }}-${{ matrix.arch }}
       - uses: actions/setup-node@v4
         with:

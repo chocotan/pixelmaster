@@ -142,6 +142,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+          cache-on-failure: true
           shared-key: release-app-${{ matrix.platform }}-${{ matrix.arch }}
 
       - uses: pnpm/action-setup@v4
