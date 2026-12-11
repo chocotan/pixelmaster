@@ -35,34 +35,32 @@ pub struct Pipelines {
 }
 impl Pipelines {
     pub fn new(context: &GpuContext, boundary: MakeupBoundary) -> Result<Self> {
-        let device = &context.device;
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let source = production_shader_source(boundary);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("S6 native display portrait plugin"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let stages = [
-            "detect",
-            "feather_h",
-            "main",
-            "probe_before_red",
-            "probe_after_red",
-        ]
-        .map(|entry| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: None,
-                module: &module,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        });
-        if let Some(error) = pollster::block_on(device.pop_error_scope()) {
-            anyhow::bail!("S6 pipeline validation failed: {error}");
-        }
-        context.check()?;
+        let stages = context.with_validation_scope("S6", |device, _| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("S6 native display portrait plugin"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            let cache = context.pipeline_cache();
+            Ok([
+                "detect",
+                "feather_h",
+                "main",
+                "probe_before_red",
+                "probe_after_red",
+            ]
+            .map(|entry| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                    label: Some(entry),
+                    layout: None,
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache,
+                })
+            }))
+        })?;
+        context.mark_pipeline_cache_dirty();
         Ok(Self {
             stages,
             domain: boundary.domain(),

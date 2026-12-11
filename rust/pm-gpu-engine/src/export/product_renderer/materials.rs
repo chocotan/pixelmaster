@@ -2,25 +2,60 @@ use super::{ExportResourceBorrow, Reservation};
 use crate::{aux::local_controls::{upload_mask, MaskMetadata, PackedMask, UploadedMask},
     export::{moisture_consumer::VerifiedReader, portrait_checkpoint::CheckpointMemory,
         portrait_stream::{SemanticDescriptor, SemanticReader}, SourceDescriptor, SourceReader, SourceWindow},
-    texture_pool::ExternalReservation};
+    texture_pool::{ExternalReservation, TexturePool}, GpuContext};
 use anyhow::{ensure, Result};
 use pm_render_contract::{ElementType, RenderExtent, SourceEncoding};
 use std::sync::Arc;
 
+enum MaskGpu {
+    Uploaded {
+        mask: UploadedMask,
+        _charge: ExternalReservation,
+    },
+    Shared(wgpu::Buffer, MaskMetadata, u64),
+}
+
 pub(super) struct MaskBank {
     pub metadata: MaskMetadata, pub bytes: Arc<[u8]>, pub revision: u64,
-    gpu: UploadedMask, _gpu: ExternalReservation, _host: Reservation,
+    gpu: Option<MaskGpu>, _host: Reservation,
 }
 impl MaskBank {
-    pub fn new(r: &mut ExportResourceBorrow<'_>, metadata: MaskMetadata, bytes: Arc<[u8]>, revision: u64) -> Result<Self> {
+    pub fn new_host(r: &ExportResourceBorrow<'_>, metadata: MaskMetadata, bytes: Arc<[u8]>, revision: u64) -> Result<Self> {
         ensure!(metadata.byte_len()? == bytes.len() as u64 && revision > 0, "invalid actual export mask material");
-        let charge = r.pool.reserve_external(metadata.packed_byte_len()?)?;
         let host = Reservation::new(r.ledger.clone(), CheckpointMemory {buffer_bytes:metadata.packed_byte_len()?, ..Default::default()})?;
-        let gpu = upload_mask(&r.context.device, metadata, &bytes, metadata.packed_byte_len()?)?;
-        r.context.queue.submit([]);r.context.device.poll(wgpu::Maintain::Wait);r.context.check()?;
-        Ok(Self {metadata,bytes,revision,gpu,_gpu:charge,_host:host})
+        Ok(Self {metadata,bytes,revision,gpu:None,_host:host})
     }
-    pub fn packed(&self) -> PackedMask<'_> {self.gpu.as_mask()}
+    pub fn prepare_gpu(&mut self, ctx: &GpuContext, pool: &mut TexturePool, real_gpu: bool, shared: Option<PackedMask<'_>>) -> Result<()> {
+        if self.gpu.is_some() { return Ok(()); }
+        if real_gpu {
+            let expected = self.metadata.byte_len()?;
+            if let Some(s) = shared.filter(|s| s.metadata == self.metadata && s.byte_len == expected) {
+                self.gpu = Some(MaskGpu::Shared(s.buffer.clone(), s.metadata, s.byte_len));
+                return Ok(());
+            }
+            let packed = self.metadata.packed_byte_len()?;
+            let charge = pool.reserve_external(packed)?;
+            let gpu = upload_mask(&ctx.device, self.metadata, &self.bytes, packed)?;
+            ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait); ctx.check()?;
+            self.gpu = Some(MaskGpu::Uploaded { mask: gpu, _charge: charge });
+            return Ok(());
+        }
+        let ph_meta = MaskMetadata { width: 1, height: 1, channels: self.metadata.channels };
+        let ph_len = ph_meta.byte_len()? as usize;
+        let ph_packed = ph_meta.packed_byte_len()?;
+        let charge = pool.reserve_external(ph_packed)?;
+        let zeros = vec![0u8; ph_len];
+        let gpu = upload_mask(&ctx.device, ph_meta, &zeros, ph_packed)?;
+        ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait); ctx.check()?;
+        self.gpu = Some(MaskGpu::Uploaded { mask: gpu, _charge: charge });
+        Ok(())
+    }
+    pub fn packed(&self) -> PackedMask<'_> {
+        match self.gpu.as_ref().expect("export mask GPU residency prepared") {
+            MaskGpu::Uploaded { mask, .. } => mask.as_mask(),
+            MaskGpu::Shared(buffer, metadata, byte_len) => PackedMask { buffer, metadata: *metadata, byte_len: *byte_len },
+        }
+    }
     pub fn reader(&self, source_id:u64) -> BankReader {
         BankReader {metadata:self.metadata,bytes:self.bytes.clone(),source_id,revision:self.revision}
     }

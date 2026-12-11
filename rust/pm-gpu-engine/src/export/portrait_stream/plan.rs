@@ -66,17 +66,14 @@ impl PortraitStreamPlan {
         self.edge
     }
     pub fn windows(&self) -> impl Iterator<Item = SourceWindow> + '_ {
-        let [w, h] = self.native.size;
-        (0..h).step_by(self.edge as usize).flat_map(move |y| {
-            (0..w)
-                .step_by(self.edge as usize)
-                .map(move |x| SourceWindow {
-                    origin: [x, y],
-                    extent: RenderExtent {
-                        width: self.edge.min(w - x),
-                        height: self.edge.min(h - y),
-                    },
-                })
+        self.domain_windows(self.epoch.source.extent,self.edge)
+    }
+    pub(super) fn domain_windows(&self, extent: RenderExtent, edge: u32) -> impl Iterator<Item=SourceWindow> + '_ {
+        let (w,h)=(extent.width,extent.height);
+        (0..h).step_by(edge as usize).flat_map(move |y| {
+            (0..w).step_by(edge as usize).map(move |x|SourceWindow {
+                origin:[x,y],extent:RenderExtent {width:edge.min(w-x),height:edge.min(h-y)},
+            })
         })
     }
     pub(super) fn ranges(&self) -> Result<Vec<std::ops::Range<usize>>> {
@@ -247,6 +244,7 @@ impl PortraitStreamPlan {
             uniform_binding,
             uniform,
             table: false,
+            data: vec![],
             workgroups: self.native.size.map(|v| v.div_ceil(8)),
         }))
     }
@@ -264,6 +262,7 @@ impl PortraitStreamPlan {
         uniform: &[u8],
         core: SourceWindow,
     ) -> Result<SourceWindow> {
+        ensure!(module!="frequency","HLF windows require the typed input domain and exact resize coefficients");
         core.validate(self.epoch.source.extent)?;
         let halo = self.halo_values(module, entry, uniform)?;
         let origin = std::array::from_fn(|i| core.origin[i].saturating_sub(halo[i]));
@@ -290,6 +289,7 @@ impl PortraitStreamPlan {
                     .try_into()?,
             ))
         };
+        let integer = |offset:usize| -> Result<u32> {super::hlf::word(u,offset)};
         let min = self.native.size[0].min(self.native.size[1]) as f32;
         let axis = |r: u32, vertical: bool| if vertical { [0, r] } else { [r, 0] };
         Ok(match (module, entry) {
@@ -308,17 +308,8 @@ impl PortraitStreamPlan {
                 ((if float(16)? < 0. { 4. } else { 6. }) * float(20)?).ceil() as u32 + 1,
                 entry == "finish_byte",
             ),
-            ("frequency", "decompose_h" | "decompose_v") => axis(
-                (6. * (min / 1024.).clamp(0.75, 4.)).ceil() as u32 + 1,
-                entry.ends_with("_v"),
-            ),
-            ("frequency", "surface_h" | "surface_v") => {
-                let mut r = 0f32;
-                for i in (64..176).step_by(4) {
-                    r = r.max(float(i)?.abs());
-                }
-                axis(r.ceil() as u32 + 1, entry.ends_with("_v"))
-            }
+            ("frequency", "triangular") => axis(integer(20)?,integer(48)?!=0),
+            ("frequency", "surface") => [integer(24)?;2],
             ("clarity", "finish_byte") | ("runtime_clarity", "finish") => {
                 [float(20)?.abs().ceil() as u32 + 1; 2]
             }
@@ -327,11 +318,14 @@ impl PortraitStreamPlan {
             | ("surface", "finish_byte")
             | ("glow", "dominant_rows" | "dominant_finish")
             | ("unification", "unify" | "unify_face")
-            | ("frequency", "reconstruct")
+            | ("frequency", "resize_byte" | "mean_rows" | "mean_finish" | "reconstruct_byte" | "combine_byte")
             | ("exit", "finish")
             | ("copy", "copy") => [0; 2],
             _ => anyhow::bail!("unclassified production stream kernel footprint: {module}/{entry}"),
         })
+    }
+    pub(super) fn has_hlf(&self)->bool {
+        self.native.operations().iter().any(|o|matches!(o,Operation::Compute(c) if c.module=="frequency"))
     }
     pub fn memory_plan(&self) -> Result<CheckpointMemory> {
         let max_halo = self
@@ -346,10 +340,12 @@ impl PortraitStreamPlan {
         let core = u64::from(self.edge.min(w)) * u64::from(self.edge.min(h));
         // Real inputs, sparse 4x68B semantics, coordinate requests, padded readbacks,
         // queue staging, uniforms and LUTs all enter the caller's single ledger.
+        let (hlf_texture,hlf_buffer,hlf_host)=super::hlf::working_memory(&self.native,self.edge)?;
+        let lut=if self.has_hlf() {crate::passes::portrait_beauty::hlf_math::LUT_BYTES} else {0};
         Ok(CheckpointMemory {
-            texture_bytes: window * 8 * 16 + core * 32,
-            buffer_bytes: window * 8 * 16 + core * (272 + 80 + 32) + 131072,
-            host_bytes: window * 8 * 16 + core * (272 + 80 + 128) + 131072,
+            texture_bytes: (window * 8 * 16 + core * 32).max(hlf_texture),
+            buffer_bytes: (window * 8 * 16 + core * (272 + 80 + 32) + 131072).max(hlf_buffer)+lut,
+            host_bytes: (window * 8 * 16 + core * (272 + 80 + 128) + 131072).max(hlf_host)+lut,
             spool_bytes: 0,
         })
     }

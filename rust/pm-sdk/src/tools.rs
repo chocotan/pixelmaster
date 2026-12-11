@@ -1,20 +1,108 @@
 use super::*;
 
+fn project_liquify_freeze_mask(
+    analysis: &pm_ai::analyzer::PhotoAnalysis, params: &AdjustParams, liquify: &liquify::LiquifyState,
+    mask: &[u8], mw: u32, mh: u32,
+) -> Result<(u32, u32, Vec<u8>)> {
+    anyhow::ensure!(mw > 0 && mh > 0 && mask.len() == mw as usize * mh as usize, "invalid liquify analysis mask");
+    let mapper = masks::OutputToSourceMapper::new(analysis, params)?;
+    let max_edge = analysis.source_width.max(analysis.source_height).min(512).max(1);
+    let (width, height) = mapper.output_fit(max_edge, max_edge);
+    let mut projected = vec![0; width as usize * height as usize];
+    for y in 0..height {
+        for x in 0..width {
+            let (u, v) = liquify.map_output_norm((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32);
+            let (su, sv) = mapper.map_output_norm(u, v);
+            if !(0.0..=1.0).contains(&su) || !(0.0..=1.0).contains(&sv) { continue; }
+            let fx = (su * mw as f32 - 0.5).clamp(0.0, (mw - 1) as f32);
+            let fy = (sv * mh as f32 - 0.5).clamp(0.0, (mh - 1) as f32);
+            let (x0, y0) = (fx.floor() as u32, fy.floor() as u32);
+            let (x1, y1) = ((x0 + 1).min(mw - 1), (y0 + 1).min(mh - 1));
+            let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+            let read = |x, y| mask[(y * mw + x) as usize] as f32;
+            let top = read(x0, y0) * (1.0 - tx) + read(x1, y0) * tx;
+            let bot = read(x0, y1) * (1.0 - tx) + read(x1, y1) * tx;
+            projected[(y * width + x) as usize] = (top * (1.0 - ty) + bot * ty).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    Ok((width, height, projected))
+}
+
+#[cfg(test)]
+#[path = "tools_tests.rs"]
+mod liquify_contract_tests;
+
+#[cfg(test)]
+mod overlay_request_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_overlay_ignores_last_params_and_checks_source() {
+        let mut session = Session::new(SdkConfig::default()).unwrap();
+        let mut bank = vec![0; 8 * 12 * 4 * 17];
+        for y in 3..10 {
+            for x in 4..8 {
+                bank[(y * 8 + x) * 4 * 17] = 255;
+            }
+        }
+        let analysis = pm_ai::analyzer::PhotoAnalysis {
+            source_width: 64, source_height: 96, proxy_width: 8, proxy_height: 12,
+            context: pm_ai::AIContext::default(), local_tone_bank: Some(bank),
+            face_mask_rgba: None, slot_faces: [-1; 4], person_count: 1,
+            person_previews: [None, None, None, None], retouch_patches: Vec::new(),
+            face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
+            body_shaping_materials: Vec::new(),
+        };
+        session.doc.path = Some(PathBuf::from("source.jpg"));
+        session.doc.analysis = Some(Arc::new(analysis));
+        let mut requested = AdjustParams::default();
+        requested.crop.rect.x = 0.5;
+        requested.crop.rect.width = 0.5;
+        session.sync.last_params = Some(AdjustParams::default());
+        let frame = session.local_overlay_for_params(0, 0, &requested, Some(Path::new("source.jpg")))
+            .unwrap().unwrap();
+        let legacy = session.local_overlay(0, 0).unwrap().unwrap();
+        assert_ne!((frame.width, frame.height, &frame.rgba), (legacy.width, legacy.height, &legacy.rgba));
+        session.sync.last_params = Some(AdjustParams { distortion: 50.0, ..AdjustParams::default() });
+        let repeated = session.local_overlay_for_params(0, 0, &requested, Some(Path::new("source.jpg")))
+            .unwrap().unwrap();
+        assert_eq!((frame.width, frame.height, frame.rgba), (repeated.width, repeated.height, repeated.rgba));
+        assert!(session.local_overlay_for_params(0, 0, &requested, Some(Path::new("other.jpg"))).is_err());
+        assert!(session.local_overlay_for_params(6, 0, &requested, None).is_err());
+    }
+}
+
 impl Session {
     pub fn local_overlay(&self, mask: u32, semantic: u32) -> Result<Option<OverlayFrame>> {
+        self.local_overlay_impl(mask, semantic, self.sync.last_params.as_ref(), None)
+    }
+
+    /// Explicit requests never borrow the renderer's mutable last-params snapshot.
+    pub fn local_overlay_for_params(
+        &self, mask: u32, semantic: u32, params: &AdjustParams, source_path: Option<&Path>,
+    ) -> Result<Option<OverlayFrame>> {
+        self.local_overlay_impl(mask, semantic, Some(params), source_path)
+    }
+
+    fn local_overlay_impl(
+        &self, mask: u32, semantic: u32, params: Option<&AdjustParams>, source_path: Option<&Path>,
+    ) -> Result<Option<OverlayFrame>> {
         let _lease = self.cancel.enter(None)?;
         if mask >= 6 || semantic >= 17 {
             bail!("local mask or semantic index out of range");
         }
-        Ok(self
-            .doc.analysis
-            .as_ref()
-            .and_then(|a| masks::build_local_overlay_rgba(a, mask as u8, semantic as u8))
-            .map(|(width, height, rgba)| OverlayFrame {
-                width,
-                height,
-                rgba,
-            }))
+        if let Some(expected) = source_path {
+            if self.doc.path.as_deref() != Some(expected) {
+                bail!("local overlay source no longer matches the request");
+            }
+        }
+        let Some(analysis) = self.doc.analysis.as_ref() else { return Ok(None); };
+        let overlay = if let Some(params) = params {
+            masks::build_local_overlay_rgba_for_params(analysis, params, mask as u8, semantic as u8)?
+        } else {
+            masks::build_local_overlay_rgba(analysis, mask as u8, semantic as u8)
+        };
+        Ok(overlay.map(|(width, height, rgba)| OverlayFrame { width, height, rgba }))
     }
     pub fn apply_custom_masks(&self, document_json: &str, crop_json: Option<&str>) -> Result<bool> {
         let _lease = self.cancel.enter(None)?;
@@ -24,10 +112,21 @@ impl Session {
             .filter(|s| !s.trim().is_empty())
             .map(serde_json::from_str)
             .transpose()?;
+        let next_mask_digest = if doc.slots.iter().all(|s| s.components.is_empty()) {
+            [0u8; 32]
+        } else {
+            let encoded = serde_json::to_vec(&(&doc, &crop))?;
+            pm_cache::sha256_bytes(&encoded)
+        };
         self.engine
             .as_ref()
             .context("no photo loaded")?
             .set_custom_mask_document_for_crop(doc, None, crop)?;
+        *self
+            .doc
+            .custom_masks_digest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = next_mask_digest;
         self.retouch_revision.fetch_add(1, Ordering::AcqRel);
         Ok(true)
     }
@@ -51,11 +150,7 @@ impl Session {
             } else {
                 retouch::View::Preview
             };
-            let target_hint = if !full && interactive {
-                Some((target_w, target_h))
-            } else {
-                None
-            };
+            let target_hint = Some((target_w, target_h));
             let rendered = self.render_retouch_models_for_target(
                 recipe,
                 params,
@@ -99,6 +194,10 @@ impl Session {
                 .as_ref()
                 .context("no photo loaded")?
                 .apply_remove_operation(&op)?;
+            let mut fold = [0u8; 64];
+            fold[..32].copy_from_slice(&self.doc.remove_ops_digest);
+            fold[32..].copy_from_slice(&pm_cache::sha256_bytes(json.as_bytes()));
+            self.doc.remove_ops_digest = pm_cache::sha256_bytes(&fold);
             self.retouch_revision.fetch_add(1, Ordering::AcqRel);
             self.sync.base_preview_cache = None;
             return Ok(revision);
@@ -132,6 +231,10 @@ impl Session {
             .map(|(_, w, h, buf)| (buf.clone(), *w, *h));
         let ref_slice = ref_buf.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
         self.tools.repair.push_stroke(stroke, ref_slice);
+        let mut fold = [0u8; 64];
+        fold[..32].copy_from_slice(&self.doc.remove_ops_digest);
+        fold[32..].copy_from_slice(&pm_cache::sha256_bytes(json.as_bytes()));
+        self.doc.remove_ops_digest = pm_cache::sha256_bytes(&fold);
         Ok(self.tools.repair.revision())
     }
     pub fn liquify_command(&mut self, json: &str) -> Result<String> {
@@ -146,11 +249,12 @@ impl Session {
             BeginStroke,
             Dab { dab: liquify::LiquifyDab },
             Dabs { dabs: Vec<liquify::LiquifyDab> },
-            SetPinEdges { pin_edges: bool },
-            FreezeFace,
-            FreezeOrgans,
-            FreezeBackground,
-            FreezePerson,
+            SetPinEdges { #[serde(rename = "pinEdges")] pin_edges: bool },
+            SetCompare { held: bool },
+            FreezeFace { params: AdjustParams, #[serde(rename = "sourcePath")] source_path: PathBuf },
+            FreezeOrgans { params: AdjustParams, #[serde(rename = "sourcePath")] source_path: PathBuf },
+            FreezeBackground { params: AdjustParams, #[serde(rename = "sourcePath")] source_path: PathBuf },
+            FreezePerson { params: AdjustParams, #[serde(rename = "sourcePath")] source_path: PathBuf },
             InvertFreeze,
             ClearFreeze,
             ScaleWarp { factor: f32 },
@@ -180,63 +284,24 @@ impl Session {
                 }
             }
             Cmd::SetPinEdges { pin_edges } => self.tools.liquify.set_pin_edges(pin_edges),
-            Cmd::FreezeFace => {
-                if self.doc.analysis.is_none() {
-                    let _ = self.analyze(false);
-                }
-                if let Some((mw, mh, mask)) = self
-                    .doc.analysis
-                    .as_deref()
-                    .and_then(masks::build_face_freeze_mask)
-                {
-                    self.tools.liquify
-                        .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
-                } else {
+            Cmd::SetCompare { held } => self.tools.liquify.set_compare(held),
+            Cmd::FreezeFace { params, source_path } => {
+                if !self.freeze_liquify_analysis(&params, &source_path, masks::build_face_freeze_mask)? {
                     warning = Some("未检测到人脸区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
                 }
             }
-            Cmd::FreezeOrgans => {
-                if self.doc.analysis.is_none() {
-                    let _ = self.analyze(false);
-                }
-                if let Some((mw, mh, mask)) = self
-                    .doc.analysis
-                    .as_deref()
-                    .and_then(masks::build_organs_freeze_mask)
-                {
-                    self.tools.liquify
-                        .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
-                } else {
+            Cmd::FreezeOrgans { params, source_path } => {
+                if !self.freeze_liquify_analysis(&params, &source_path, masks::build_organs_freeze_mask)? {
                     warning = Some("未检测到五官区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
                 }
             }
-            Cmd::FreezeBackground => {
-                if self.doc.analysis.is_none() {
-                    let _ = self.analyze(false);
-                }
-                if let Some((mw, mh, mask)) = self
-                    .doc.analysis
-                    .as_deref()
-                    .and_then(masks::build_background_freeze_mask)
-                {
-                    self.tools.liquify
-                        .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
-                } else {
+            Cmd::FreezeBackground { params, source_path } => {
+                if !self.freeze_liquify_analysis(&params, &source_path, masks::build_background_freeze_mask)? {
                     warning = Some("未检测到背景分割区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
                 }
             }
-            Cmd::FreezePerson => {
-                if self.doc.analysis.is_none() {
-                    let _ = self.analyze(false);
-                }
-                if let Some((mw, mh, mask)) = self
-                    .doc.analysis
-                    .as_deref()
-                    .and_then(masks::build_person_freeze_mask)
-                {
-                    self.tools.liquify
-                        .freeze_from_mask(src_w, src_h, &mask, mw, mh, false);
-                } else {
+            Cmd::FreezePerson { params, source_path } => {
+                if !self.freeze_liquify_analysis(&params, &source_path, masks::build_person_freeze_mask)? {
                     warning = Some("未检测到人物主体区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
                 }
             }
@@ -279,8 +344,29 @@ impl Session {
         Ok(payload.to_string())
     }
 
-    pub fn liquify_freeze_overlay(&self) -> Result<Option<OverlayFrame>> {
+    fn freeze_liquify_analysis(
+        &mut self, params: &AdjustParams, source_path: &Path,
+        build_mask: fn(&pm_ai::analyzer::PhotoAnalysis) -> Option<(u32, u32, Vec<u8>)>,
+    ) -> Result<bool> {
+        if self.doc.path.as_deref() != Some(source_path) {
+            bail!("liquify freeze source no longer matches the request");
+        }
+        if self.doc.analysis.is_none() {
+            self.analyze(false)?;
+        }
+        let Some(analysis) = self.doc.analysis.as_deref() else { return Ok(false); };
+        let Some((mw, mh, mask)) = build_mask(analysis) else { return Ok(false); };
+        let (width, height, projected) = project_liquify_freeze_mask(analysis, params, &self.tools.liquify, &mask, mw, mh)?;
+        let (src_w, src_h) = self.doc.source_dimensions()?;
+        Ok(self.tools.liquify.freeze_from_mask(src_w, src_h, &projected, width, height, false))
+    }
+
+    pub fn liquify_freeze_overlay(&self, source_path: &Path) -> Result<Option<OverlayFrame>> {
         let _lease = self.cancel.enter(None)?;
+        if self.doc.path.as_deref() != Some(source_path) {
+            bail!("liquify overlay source no longer matches the request");
+        }
+        // The field is applied after recipe geometry; its mask is already in edited-output UV space.
         Ok(self
             .tools.liquify
             .freeze_overlay_rgba()
@@ -291,31 +377,12 @@ impl Session {
             }))
     }
 
-    /// Export compact interleaved `(du, dv)` RG32F warp grid of the manual Liquify field
-    /// for 120 FPS WebGL2 GPU preview and mesh visualization.
+    /// Export the backend displacement field for UI mesh lines only.
     pub fn liquify_warp_grid(&self, max_edge: u32) -> Result<Option<(u32, u32, Vec<f32>)>> {
         let _lease = self.cancel.enter(None)?;
         Ok(self.tools.liquify.export_warp_grid(max_edge))
     }
 
-    /// Return the pre-liquify preview RGBA frame (cached base + repair strokes, NO manual liquify)
-    /// so the WebGL2 renderer can warp it directly on the GPU at 120 FPS without double-warping.
-    pub fn liquify_base_frame(&mut self) -> Result<Option<OverlayFrame>> {
-        let _lease = self.cancel.enter(None)?;
-        let Some((_, w, h, buf)) = self.sync.base_preview_cache.as_ref() else {
-            return Ok(None);
-        };
-        let (width, height) = (*w, *h);
-        let mut rgba = buf.clone();
-        if self.tools.repair.is_active() {
-            self.tools.repair.apply_full(&mut rgba, width, height);
-        }
-        Ok(Some(OverlayFrame {
-            width,
-            height,
-            rgba,
-        }))
-    }
     pub fn repair_command(&mut self, json: &str) -> Result<String> {
         let _lease = self.cancel.enter(None)?;
         #[derive(serde::Deserialize)]
@@ -334,11 +401,30 @@ impl Session {
         match cmd {
             Cmd::AddStroke { stroke } => {
                 // Build a current-state reference buffer (base + existing strokes) so auto-spot
-                // source search sees prior repairs too!
+                // source search sees prior repairs and NEVER falls back to blind offset when cache is absent.
                 let mut ref_buf = self
                     .sync.base_preview_cache
                     .as_ref()
                     .map(|(_, w, h, buf)| (buf.clone(), *w, *h));
+                if ref_buf.is_none() && stroke.source_offset.is_none() {
+                    if let Some(decoded) = self.doc.decoded.as_ref() {
+                        let rgb = pm_ai::f16_to_rgb8(decoded.width, decoded.height, &decoded.pixels_f16);
+                        let (dw, dh) = rgb.dimensions();
+                        let scale = (1536.0 / dw.max(dh).max(1) as f64).min(1.0);
+                        let pw = ((dw as f64 * scale).round() as u32).max(16);
+                        let ph = ((dh as f64 * scale).round() as u32).max(16);
+                        let resized = if pw != dw || ph != dh {
+                            image::imageops::resize(&rgb, pw, ph, image::imageops::FilterType::Triangle)
+                        } else {
+                            rgb
+                        };
+                        let mut rgba = Vec::with_capacity((pw * ph * 4) as usize);
+                        for p in resized.pixels() {
+                            rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+                        }
+                        ref_buf = Some((rgba, pw, ph));
+                    }
+                }
                 if let Some((ref mut buf, w, h)) = ref_buf {
                     self.tools.repair.apply_full(buf, w, h);
                 }

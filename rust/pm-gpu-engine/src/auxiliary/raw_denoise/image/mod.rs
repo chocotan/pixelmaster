@@ -5,6 +5,7 @@ mod compute;
 mod dcp;
 mod plan;
 mod replay;
+pub(crate) use replay::ReplayWorkspace;
 mod spool;
 #[cfg(all(test, unix, not(target_os = "linux")))]
 mod tests;

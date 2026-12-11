@@ -190,8 +190,9 @@ fn neutral_gray(cur:vec3f,fine:vec3f,coarse:vec3f,regional:vec3f,wide:vec3f,mask
     let stereo=p.effects.z;if stereo<=0.||mask<=0. {return cur;}
     let fy=luma(fine);let cy=luma(coarse);let ry=luma(regional);let wy=luma(wide);
     let hollow=clamp((ry-fy)*0.55,0.,0.11);let even=clamp((wy-cy)*0.22,-0.05,0.08);let relief=clamp((ry-wy)*0.75,-0.11,0.12);
-    let guard=clamp(4.*fy*(1.-fy),0.22,1.);let micro=0.018*guard;
-    let delta=(hollow+even+relief*stereo+micro)*guard;let desired_luma=clamp(fy+delta,0.,1.);let ratio=desired_luma/max(fy,1e-3);
+    let guard=clamp(4.*fy*(1.-fy),0.22,1.);
+    // Neutral gray must preserve a constant field with no low-frequency structure to correct.
+    let delta=(hollow+even+relief*stereo)*guard;let desired_luma=clamp(fy+delta,0.,1.);let ratio=desired_luma/max(fy,1e-3);
     let soft_low=clamp(fine*mix(1.,ratio,0.86)+delta*0.14,vec3f(0.),vec3f(1.));
     let slider=clamp(stereo*0.78,0.,1.);let after=clamp((cur-fine)+weighted(fine,soft_low,slider*slider),vec3f(0.),vec3f(1.));
     return quant(mix(cur,after,mask));

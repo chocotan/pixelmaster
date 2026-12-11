@@ -21,7 +21,7 @@ impl WgpuBackend {
                 && [source.width,source.height]==[r.plan.epoch().metadata.crop[2],r.plan.epoch().metadata.crop[3]],
                 "RAW original crop/encoding differs from product source");
         }
-        self.engine.prepare_raw_publication(r.plan,r.bridge,r.executor,r.raw,r.original,r.paths,r.amount,r.budget,r.residents,r.guard)
+        self.engine.prepare_raw_publication(r.plan,r.bridge,r.executor,r.raw,r.original,r.paths,r.amount,r.budget,r.residents,r.pristine,r.guard)
     }
     pub fn reauthorize_raw_source(&self,r:RawReauthorizationRequest<'_>)->Result<SourceLineage> {
         let _parent=self.state()?;

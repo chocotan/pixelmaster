@@ -143,35 +143,96 @@ pub(crate) fn normalized_masked_blur_rgb(
     (out, den)
 }
 
-/// Separable morphological dilation followed by box feathering for single-channel ROI masks.
-pub(crate) fn dilate_blur_2d(src: &[f32], edge: usize, dilate_r: usize, blur_r: usize) -> Vec<f32> {
-    let mut tmp = vec![0.0f32; edge * edge];
-    let mut dst = src.to_vec();
-    if dilate_r > 0 {
-        for y in 0..edge {
-            let row = y * edge;
-            for x in 0..edge {
-                let x0 = x.saturating_sub(dilate_r);
-                let x1 = (x + dilate_r).min(edge - 1);
-                let mut mx = 0.0f32;
-                for nx in x0..=x1 {
-                    mx = mx.max(dst[row + nx]);
-                }
-                tmp[row + x] = mx;
-            }
-        }
-        for y in 0..edge {
-            let y0 = y.saturating_sub(dilate_r);
-            let y1 = (y + dilate_r).min(edge - 1);
-            for x in 0..edge {
-                let mut mx = 0.0f32;
-                for ny in y0..=y1 {
-                    mx = mx.max(tmp[ny * edge + x]);
-                }
-                dst[y * edge + x] = mx;
-            }
+#[inline]
+fn push_monotone_extrema(
+    deque: &mut Vec<(usize, f32)>,
+    head: usize,
+    idx: usize,
+    val: f32,
+    is_max: bool,
+) {
+    while deque.len() > head {
+        let tail = deque[deque.len() - 1].1;
+        let dominated = if is_max { val >= tail } else { val <= tail };
+        if dominated {
+            deque.pop();
+        } else {
+            break;
         }
     }
+    deque.push((idx, val));
+}
+
+#[inline]
+fn morph_pass_1d(
+    edge: usize,
+    radius: usize,
+    is_max: bool,
+    deque: &mut Vec<(usize, f32)>,
+    get: impl Fn(usize, usize) -> f32,
+    mut set: impl FnMut(usize, usize, f32),
+) {
+    let init_end = radius.min(edge - 1);
+    for outer in 0..edge {
+        deque.clear();
+        let mut head = 0usize;
+        for k in 0..=init_end {
+            let raw = get(outer, k);
+            let v = if is_max { 0.0f32.max(raw) } else { 1.0f32.min(raw) };
+            push_monotone_extrema(deque, head, k, v, is_max);
+        }
+        for inner in 0..edge {
+            let next_right = inner + radius;
+            if inner > 0 && next_right < edge {
+                let raw = get(outer, next_right);
+                let v = if is_max { 0.0f32.max(raw) } else { 1.0f32.min(raw) };
+                push_monotone_extrema(deque, head, next_right, v, is_max);
+            }
+            let min_idx = inner.saturating_sub(radius);
+            while deque[head].0 < min_idx {
+                head += 1;
+            }
+            set(outer, inner, deque[head].1);
+        }
+    }
+}
+
+/// Exact O(edge^2) separable 2D morphological dilation (`is_max = true`) or erosion (`is_max = false`).
+pub(crate) fn morph_extrema_2d(src: &[f32], edge: usize, radius: usize, is_max: bool) -> Vec<f32> {
+    if edge == 0 || radius == 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0.0f32; edge * edge];
+    let mut dst = vec![0.0f32; edge * edge];
+    let mut deque: Vec<(usize, f32)> = Vec::with_capacity((radius * 2 + 2).min(edge + 2));
+    morph_pass_1d(
+        edge,
+        radius,
+        is_max,
+        &mut deque,
+        |y, x| src[y * edge + x],
+        |y, x, v| tmp[y * edge + x] = v,
+    );
+    morph_pass_1d(
+        edge,
+        radius,
+        is_max,
+        &mut deque,
+        |x, y| tmp[y * edge + x],
+        |x, y, v| dst[y * edge + x] = v,
+    );
+    dst
+}
+
+/// Separable O(edge^2) morphological dilation followed by box feathering for single-channel ROI masks.
+pub(crate) fn dilate_blur_2d(src: &[f32], edge: usize, dilate_r: usize, blur_r: usize) -> Vec<f32> {
+    if edge == 0 {
+        return src.to_vec();
+    }
+    if (dilate_r > 0 || blur_r > 0) && src.iter().all(|&v| v <= 0.0) {
+        return vec![0.0f32; src.len()];
+    }
+    let mut dst = morph_extrema_2d(src, edge, dilate_r, true);
     if blur_r > 0 {
         let blurred = box_blur_gray_2d(&dst, edge, blur_r);
         for (o, &v) in dst.iter_mut().zip(blurred.iter()) {
@@ -180,4 +241,58 @@ pub(crate) fn dilate_blur_2d(src: &[f32], edge: usize, dilate_r: usize, blur_r: 
         }
     }
     dst
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_extrema_2d(src: &[f32], edge: usize, radius: usize, is_max: bool) -> Vec<f32> {
+        if edge == 0 || radius == 0 {
+            return src.to_vec();
+        }
+        let mut tmp = vec![0.0f32; edge * edge];
+        let mut dst = vec![0.0f32; edge * edge];
+        let init = if is_max { 0.0f32 } else { 1.0f32 };
+        for y in 0..edge {
+            let row = y * edge;
+            for x in 0..edge {
+                let x0 = x.saturating_sub(radius);
+                let x1 = (x + radius).min(edge - 1);
+                let mut acc = init;
+                for nx in x0..=x1 {
+                    acc = if is_max { acc.max(src[row + nx]) } else { acc.min(src[row + nx]) };
+                }
+                tmp[row + x] = acc;
+            }
+        }
+        for y in 0..edge {
+            let y0 = y.saturating_sub(radius);
+            let y1 = (y + radius).min(edge - 1);
+            for x in 0..edge {
+                let mut acc = init;
+                for ny in y0..=y1 {
+                    acc = if is_max { acc.max(tmp[ny * edge + x]) } else { acc.min(tmp[ny * edge + x]) };
+                }
+                dst[y * edge + x] = acc;
+            }
+        }
+        dst
+    }
+
+    #[test]
+    fn morph_extrema_2d_matches_naive_across_radii() {
+        for edge in [1usize, 7, 32, 65] {
+            let src: Vec<f32> = (0..edge * edge)
+                .map(|i| (((i * 37 + 13) % 101) as f32 - 5.0) / 90.0)
+                .collect();
+            for radius in [0usize, 1, 2, 5, 16, 40, 96] {
+                for is_max in [true, false] {
+                    let expected = naive_extrema_2d(&src, edge, radius, is_max);
+                    let actual = morph_extrema_2d(&src, edge, radius, is_max);
+                    assert_eq!(actual, expected, "mismatch edge={edge} radius={radius} is_max={is_max}");
+                }
+            }
+        }
+    }
 }

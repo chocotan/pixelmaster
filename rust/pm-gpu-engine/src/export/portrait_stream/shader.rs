@@ -64,12 +64,30 @@ pub fn shader_sources_from_components(
             *name,
             address(&if let Some(f) = sidecar {
                 sparse(base, f, false, *name == "prepare")?
+            } else if *name == "frequency" {
+                histogram_window(base)?
             } else {
                 base.to_owned()
             })?,
         ));
     }
     Ok(out)
+}
+
+/// Reinitialize the same integer histogram at the first global output x.
+/// Every bin, weight and floating accumulation stays the production expression.
+fn histogram_window(base: &str) -> Result<String> {
+    let range=function_range(base,"surface")?;
+    let mut source=base[range.clone()].to_owned();
+    for (old,new) in [
+        ("let segments=(p.size.x+31u)/32u;", "let segments=(stream.tile.z+31u)/32u;"),
+        ("let y=i32(id.x/segments);if u32(y)>=p.size.y {return;}", "let y=i32(stream.tile.y+id.x/segments);if u32(y)>=stream.tile.y+stream.tile.w {return;}"),
+        ("let first=i32((id.x%segments)*32u);let last=min(first+32,i32(p.size.x));", "let first=i32(stream.tile.x+(id.x%segments)*32u);let last=min(first+32,i32(stream.tile.x+stream.tile.z));"),
+    ] {
+        ensure!(source.matches(old).count()==1,"HLF histogram production loop drift: {old}");
+        source=source.replace(old,new);
+    }
+    let mut module=base.to_owned();module.replace_range(range,&source);Ok(module)
 }
 
 const COPY:&str="@group(0) @binding(0) var original:texture_2d<f32>;\n@group(0) @binding(1) var<uniform> p:vec4u;\n@group(0) @binding(2) var output_image:texture_storage_2d<rgba32float,write>;\n@compute @workgroup_size(8,8) fn copy(@builtin(global_invocation_id) id:vec3u) {if any(id.xy>=p.xy) {return;}textureStore(output_image,vec2i(id.xy),textureLoad(original,vec2i(id.xy),0));}";
@@ -85,13 +103,7 @@ pub const MODULES: &[(&str, &[&str])] = &[
     ("texture", &["horizontal", "finish_byte"]),
     (
         "frequency",
-        &[
-            "decompose_h",
-            "decompose_v",
-            "surface_h",
-            "surface_v",
-            "reconstruct",
-        ],
+        &["resize_byte", "triangular", "surface", "mean_rows", "mean_finish", "reconstruct_byte", "combine_byte"],
     ),
     ("clarity", &["finish_byte"]),
     ("runtime_clarity", &["finish"]),
@@ -251,6 +263,8 @@ fn address(base: &str) -> Result<String> {
     }
     let loads = calls(base, "textureLoad", |a| {
         ensure!(a.len() == 3, "unsupported production textureLoad");
+        // HLF rows/means are complete global tables, always uploaded at origin zero.
+        if a[0]=="statistics" {return Ok(format!("textureLoad({})",a.join(",")));}
         let b = bindings
             .get(a[0])
             .context("load texture declaration missing")?;
@@ -273,6 +287,8 @@ fn address(base: &str) -> Result<String> {
             .context("dimension texture declaration missing")?;
         Ok(format!("vec2u(stream.windows[{b}].zw)"))
     })?;
+    let surface_signature="fn surface(@builtin(global_invocation_id) id:vec3u) {";
+    let dimensions=dimensions.replace(surface_signature,"fn surface(@builtin(global_invocation_id) stream_id:vec3u) {let id=stream_id;");
     let signature = "@builtin(global_invocation_id) id:vec3u) {";
     ensure!(
         dimensions.contains(signature),
@@ -295,7 +311,12 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             if name == "frequency" {
-                assert!(source.contains("let reduced=hlf_sse41_reduce(center,values,weights);"));
+                assert!(source.contains("fn mean64("));
+                assert!(source.contains("return fma(a,b,p.controls.w);"));
+                assert!(source.contains("let segments=(stream.tile.z+31u)/32u;"));
+                assert!(source.contains("textureLoad(statistics,vec2i(1,y),0)"));
+                assert!(!source.contains("textureLoad(statistics,("));
+                assert!(!source.contains("hlf_sse41_accum"));
             }
         }
     }

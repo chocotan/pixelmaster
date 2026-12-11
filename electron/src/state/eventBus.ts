@@ -14,7 +14,8 @@ export type EditorDomainEvent =
       kind: 'preview_draft' | 'preview_settled' | 'region_draft';
       strategy: string;
       wallMs: number;
-      gpuMs: number;
+      backendWallMs: number;
+      nativeMs: number;
       ipcMs: number;
       size: string;
       retouch: boolean;
@@ -74,7 +75,8 @@ editorEventBus.subscribe((ev) => {
           strategy: ev.strategy,
           size: ev.size,
           wallMs: +ev.wallMs.toFixed(2),
-          gpuMs: +ev.gpuMs.toFixed(2),
+          backendWallMs: +ev.backendWallMs.toFixed(2),
+          nativeMs: +ev.nativeMs.toFixed(2),
           ipcMs: +ev.ipcMs.toFixed(2),
           retouch: ev.retouch,
         },

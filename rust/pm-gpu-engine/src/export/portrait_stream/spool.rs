@@ -16,7 +16,9 @@ pub enum PlaneKind {
     OriginalBytes,
     PreparedMasks,
     RgbBytes,
+    FloatRgba16,
     LinearRgba32,
+    IntegerRgba32,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PlaneDescriptor {
@@ -26,10 +28,10 @@ pub struct PlaneDescriptor {
 }
 impl PlaneDescriptor {
     pub fn bytes_per_pixel(&self) -> usize {
-        if self.kind == PlaneKind::LinearRgba32 {
-            16
-        } else {
-            4
+        match self.kind {
+            PlaneKind::LinearRgba32 | PlaneKind::IntegerRgba32 => 16,
+            PlaneKind::FloatRgba16 => 8,
+            _ => 4,
         }
     }
 }
@@ -96,7 +98,7 @@ impl Spool {
         );
         if !matches!(
             self.descriptor.kind,
-            PlaneKind::PreparedMasks | PlaneKind::LinearRgba32
+            PlaneKind::PreparedMasks | PlaneKind::FloatRgba16 | PlaneKind::LinearRgba32 | PlaneKind::IntegerRgba32
         ) {
             ensure!(
                 bytes.chunks_exact(4).all(|p| p[3] == 0),
@@ -139,7 +141,7 @@ impl Spool {
     }
     pub fn read(&mut self, w: SourceWindow, d: &mut [u8]) -> Result<()> {
         self.check()?;
-        w.validate(self.descriptor.extent)?;
+        w.validate_bounds(self.descriptor.extent)?;
         let bpp = self.descriptor.bytes_per_pixel();
         ensure!(
             d.len() == w.extent.pixels() as usize * bpp,

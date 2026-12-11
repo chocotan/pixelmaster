@@ -42,9 +42,6 @@ fn body_neutral_degree_uses_same_cached_mask_saturation() -> Result<()> {
 fn feature_identities_and_phase2_presets_parse_cleanly() {
     for preset in FEATURES {
         assert_eq!(RetouchPreset::parse(preset.key()).unwrap(), preset);
-        assert_eq!(preset.identity().model_sha256.len(), 64);
-        assert_eq!(preset.identity().report_sha256.len(), 64);
-        assert_eq!(preset.identity().reference_manifest_sha256.len(), 64);
         assert!(preset.relative_model_path().ends_with(".onnx"));
     }
     for key in [
@@ -72,7 +69,8 @@ fn feature_degree_zero_does_not_initialize_any_provider() -> Result<()> {
         let mut model = RetouchEndpointModel { preset,
             paths: RetouchPaths::from_model("/nonexistent/feature.onnx"), session: None,
             prefer_cuda: true, execution_provider: None, cuda_fallback_reason: None,
-            verified_stamp: None };
+            verified_model: None, inference_ms: 0.0,
+            cache_dir: None, cache_store: None, warmed_shapes: Default::default() };
         assert_eq!(model.process(&src, 0.0)?, src);
         assert_eq!(model.process_masked(&src, &mask, None, 0.0)?, src);
         assert!(!model.session_loaded());

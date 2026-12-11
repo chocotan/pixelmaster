@@ -9,13 +9,7 @@ pub(super) fn build(plan:&mut CompositionPlan,current:&mut usize)->Result<()> {
         plan.compute("texture","finish_byte",vec![(3,Image(horizontal)),(4,Image(*current)),(5,Image(masks)),(10,Write(out))],13,u,false,groups);*current=out;
     }
     if p.face_hl[0]>0. || p.body_hl[0]>0. {
-        let u=super::super::blur::FrequencyUniform::new(size[0],size[1],&p);let u=bytemuck::bytes_of(&u).to_vec();
-        let dh=plan.byte("frequency decomposition H");let dv=plan.byte("frequency decomposition V");let sh=plan.byte("frequency surface H");let sv=plan.byte("frequency surface V");let out=plan.byte("HLFreq u8");
-        for (entry,previous,dest) in [("decompose_h",*current,dh),("decompose_v",dh,dv),("surface_h",dv,sh),("surface_v",sh,sv)] {
-            let mut bindings=vec![(3,Image(previous)),(5,Image(masks)),(8,Write(dest))];if entry.starts_with("decompose") {bindings.push((4,Image(*current)));}
-            plan.compute("frequency",entry,bindings,11,u.clone(),false,groups);
-        }
-        plan.compute("frequency","reconstruct",vec![(4,Image(*current)),(5,Image(masks)),(6,Image(dv)),(7,Image(sv)),(8,Write(out))],11,u,false,groups);*current=out;
+        *current=super::hlf::append(plan,*current,masks)?;
     }
     let runtime_active=size.iter().all(|v|*v>=4) && p.moisturize[..2].iter().any(|v|v.abs()>0.00001);
     if runtime_active && !plan.moisture.is_identity() {

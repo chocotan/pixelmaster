@@ -99,3 +99,122 @@ pub fn borrow<'a>(
         .ok_or_else(|| anyhow::anyhow!("resident LUT sampler missing"))?;
     Ok(Some(SkinLutBindings { views, sampler }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graph::node::{fingerprint, NodeId, NodeKey, NodeRoi};
+
+    #[test]
+    fn signed_skin_luts_have_distinct_cache_keys_at_equal_strength() {
+        let key = |p: SkinToneParams| NodeKey {
+            node: NodeId::SkinToneLut,
+            upstream: 7,
+            parameters: fingerprint(&(bytemuck::bytes_of(&p.pack(None).unwrap()), "core-s4-f32")),
+            sidecars: 11,
+            roi: NodeRoi::default(),
+        };
+        for degree in [0.1001, 1.0, 50.0, 100.0] {
+            for (temperature, negative, positive, slot) in [
+                (true, LutId::SkinCold, LutId::SkinWarm, 2),
+                (false, LutId::SkinTintGreen, LutId::SkinTintMagenta, 3),
+            ] {
+                let params = |value| {
+                    if temperature {
+                        SkinToneParams {
+                            temperature: value,
+                            ..Default::default()
+                        }
+                    } else {
+                        SkinToneParams {
+                            tint: value,
+                            ..Default::default()
+                        }
+                    }
+                };
+                let (minus, plus) = (params(-degree), params(degree));
+                assert_eq!(selected_luts(&minus)[slot], Some(negative));
+                assert_eq!(selected_luts(&plus)[slot], Some(positive));
+                assert_eq!(
+                    minus.pack(None).unwrap().amounts,
+                    plus.pack(None).unwrap().amounts
+                );
+                assert_ne!(
+                    key(minus).fingerprint(),
+                    key(plus).fingerprint(),
+                    "equal strength must not reuse the opposite LUT's frame"
+                );
+                assert_ne!(
+                    fingerprint(&bytemuck::bytes_of(&minus.pack(None).unwrap())),
+                    fingerprint(&bytemuck::bytes_of(&plus.pack(None).unwrap())),
+                    "standalone node parameters must also retain direction"
+                );
+                let mut reset = minus;
+                reset.temperature = 0.;
+                reset.tint = 0.;
+                assert!(reset.is_identity());
+                assert_eq!(selected_luts(&reset), [None; 6]);
+                assert_eq!(
+                    key(reset),
+                    key(SkinToneParams::default()),
+                    "zero restores the original key"
+                );
+                assert_eq!(key(minus), key(params(-degree)), "repeat must be stable");
+            }
+        }
+        let keys: std::collections::HashSet<_> = [-50., 50.]
+            .into_iter()
+            .flat_map(|temperature| {
+                [-50., 50.].into_iter().map(move |tint| {
+                    key(SkinToneParams {
+                        temperature,
+                        tint,
+                        ..Default::default()
+                    })
+                    .fingerprint()
+                })
+            })
+            .collect();
+        assert_eq!(keys.len(), 4, "both direction bits must survive together");
+    }
+
+    #[test]
+    fn selected_skin_assets_shift_skin_and_neutral_colors_in_opposite_directions() {
+        // Exact LUT vertices need no test-side interpolation or copy of shader pixel math.
+        for [r, g, b] in [[40, 30, 20], [45, 35, 28], [32, 32, 32]] {
+            let at = (((b / 8) * 64 + g) * 512 + (b % 8) * 64 + r) * 3;
+            let color =
+                |id: LutId| -> [i32; 3] { std::array::from_fn(|c| i32::from(id.source()[at + c])) };
+            let cold = color(
+                selected_luts(&SkinToneParams {
+                    temperature: -100.,
+                    ..Default::default()
+                })[2]
+                    .unwrap(),
+            );
+            let warm = color(
+                selected_luts(&SkinToneParams {
+                    temperature: 100.,
+                    ..Default::default()
+                })[2]
+                    .unwrap(),
+            );
+            let green = color(
+                selected_luts(&SkinToneParams {
+                    tint: -100.,
+                    ..Default::default()
+                })[3]
+                    .unwrap(),
+            );
+            let magenta = color(
+                selected_luts(&SkinToneParams {
+                    tint: 100.,
+                    ..Default::default()
+                })[3]
+                    .unwrap(),
+            );
+            assert!(cold[0] - cold[2] < warm[0] - warm[2]);
+            assert!(green[1] * 2 - green[0] - green[2] > magenta[1] * 2 - magenta[0] - magenta[2]);
+        }
+    }
+}

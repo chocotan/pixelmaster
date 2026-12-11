@@ -72,6 +72,7 @@ export const CropOverlay: React.FC<CropOverlayProps> = React.memo(
         )}
 
         <div
+          data-testid="pm-crop-frame"
           onMouseDown={(e) => {
             if (straightenToolActive) return;
             onHandleDown(e, 'move');

@@ -1,117 +1,154 @@
-// Production portrait.h::build_hlfreq_stage, including every byte attachment.
-struct Params { size:vec4u, face:vec4f, body:vec4f, sampling:vec4f, offsets:array<vec4f,7> }
-@group(0) @binding(0) var original:texture_2d<f32>;
-@group(0) @binding(1) var face_mask:texture_2d<f32>;
-@group(0) @binding(2) var source_fields:texture_2d<f32>;
-@group(0) @binding(3) var previous:texture_2d<u32>;
-@group(0) @binding(4) var source_byte:texture_2d<u32>;
-@group(0) @binding(5) var masks:texture_2d<u32>;
-@group(0) @binding(6) var decomposed:texture_2d<u32>;
-@group(0) @binding(7) var surface:texture_2d<u32>;
+// Prepared RGB8 HLF. Project masks/ROI and /100 controls are integration contracts.
+// Integer images preserve every byte boundary; global spline math is a CPU-built LOW8 LUT.
+struct Params { size:vec4u, region:vec4u, controls:vec4f, flags:vec4u }
+@group(0) @binding(0) var source:texture_2d<u32>;
+@group(0) @binding(1) var masks:texture_2d<u32>;
+@group(0) @binding(2) var low_image:texture_2d<u32>;
+@group(0) @binding(3) var surface_image:texture_2d<u32>;
+@group(0) @binding(4) var statistics:texture_2d<u32>;
 @group(0) @binding(8) var byte_out:texture_storage_2d<rgba8uint,write>;
-@group(0) @binding(9) var mask_out:texture_storage_2d<rgba8uint,write>;
-@group(0) @binding(10) var linear_out:texture_storage_2d<rgba16float,write>;
+@group(0) @binding(9) var integer_out:texture_storage_2d<rgba32uint,write>;
 @group(0) @binding(11) var<uniform> p:Params;
-fn edge(v:vec2i)->vec2i {return clamp(v,vec2i(0),vec2i(p.size.xy)-1);}
-fn clean(v:vec3f)->vec3f {return select(vec3f(0.),v,abs(v)<=vec3f(65504.));}
-fn encode(v0:vec3f)->vec3f {
-    let v=max(clean(v0),vec3f(0.));return select(1.055*pow(v,vec3f(1./2.4))-0.055,v*12.92,v<=vec3f(0.0031308));
-}
-fn decode(v:vec3f)->vec3f {return select(pow((v+0.055)/1.055,vec3f(2.4)),v/12.92,v<=vec3f(0.04045));}
-fn byte(v:vec3f)->vec3u {return vec3u(round(clamp(v,vec3f(0.),vec3f(255.))));}
-fn mask_at(xy:vec2i)->vec2u {
-    let m=textureLoad(masks,edge(xy),0).rg;
-    return select(vec2u(0),m,vec2f(p.face.x,p.body.x)>vec2f(0.));
-}
-fn amount(m:vec2u)->vec3f {return select(p.body.xyz,p.face.xyz,m.x>=m.y);}
-fn mask_sample(xy:vec2i)->vec4f {
-    let normalized=textureLoad(source_fields,xy,0).rg;
-    let dims=vec2i(textureDimensions(face_mask));let pos=normalized*vec2f(dims)-0.5;
-    let base=vec2i(floor(pos));let t=fract(pos);
-    let a=textureLoad(face_mask,clamp(base,vec2i(0),dims-1),0);
-    let b=textureLoad(face_mask,clamp(base+vec2i(1,0),vec2i(0),dims-1),0);
-    let c=textureLoad(face_mask,clamp(base+vec2i(0,1),vec2i(0),dims-1),0);
-    let d=textureLoad(face_mask,clamp(base+vec2i(1),vec2i(0),dims-1),0);
-    return clamp(mix(mix(a,b,t.x),mix(c,d,t.x),t.y),vec4f(0.),vec4f(1.));
-}
+@group(0) @binding(13) var<storage,read> resize_axes:array<vec4i>;
+@group(0) @binding(14) var<storage,read> brightness:array<u32>;
+const INV255:f32=0x1.010102p-8f;
+// Runtime zero keeps the driver from folding the rounded multiply into a later add.
+fn mul(a:f32,b:f32)->f32 {return fma(a,b,p.controls.w);}
+fn add(a:f32,b:f32)->f32 {return fma(1.,a,b);}
+fn load(xy:vec2i)->vec3u {return textureLoad(source,clamp(xy,vec2i(0),vec2i(p.size.zw)-1),0).rgb;}
 @compute @workgroup_size(8,8)
-fn prepare(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);
-    let source=textureLoad(original,xy,0);let m=mask_sample(xy);
-    textureStore(byte_out,xy,vec4u(byte(encode(source.rgb)*255.),0u));
-    let coverage=vec2f(m.r,m.b)*(1.-m.g);
-    textureStore(mask_out,xy,vec4u(vec2u(floor(coverage*255.+0.5)),0u,0u));
-}
-fn decompose_pixel(xy:vec2i,axis:vec2i,is_vertical:bool)->vec3u {
-    let m=mask_at(xy);
-    if max(m.x,m.y)==0u {
-        if is_vertical {return textureLoad(source_byte,xy,0).rgb;}
-        return textureLoad(previous,xy,0).rgb;
+fn resize_byte(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}
+    let xy=vec2i(id.xy);
+    if all(p.size.zw==p.size.xy*2u) {
+        let q=xy*2;let sum=load(q)+load(q+vec2i(1,0))+load(q+vec2i(0,1))+load(q+vec2i(1));
+        textureStore(byte_out,xy,vec4u((sum+2u)>>vec3u(2u),0u));return;
     }
-    let scale=clamp(f32(min(p.size.x,p.size.y))/1024.,0.75,4.);
-    let step=clamp(scale,0.75,4.5);var sum=vec3f(0.);
-    for(var k=-6;k<=6;k++) {
-        let q=edge(vec2i(round(vec2f(xy)+vec2f(axis)*f32(k)*step)));
-        let weight=f32(7-abs(k))*(1./49.);
-        sum=sum+weight*vec3f(textureLoad(previous,q,0).rgb);
-    }return byte(sum);
+    let x=resize_axes[id.x];let y=resize_axes[p.size.x+id.y];
+    let left=clamp(x.x,0,i32(p.size.z)-1);
+    let h0=vec3i(load(vec2i(left,y.x)))*x.y+vec3i(load(vec2i(left+1,y.x)))*x.z;
+    let h1=vec3i(load(vec2i(left,y.x+1)))*x.y+vec3i(load(vec2i(left+1,y.x+1)))*x.z;
+    let v0=((h0>>vec3u(4u))*y.y)>>vec3u(16u);
+    let v1=((h1>>vec3u(4u))*y.z)>>vec3u(16u);
+    textureStore(byte_out,xy,vec4u(vec3u((v0+v1+2)>>vec3u(2u)),0u));
 }
 @compute @workgroup_size(8,8)
-fn decompose_h(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=p.size.xy) {return;}textureStore(byte_out,vec2i(id.xy),vec4u(decompose_pixel(vec2i(id.xy),vec2i(1,0),false),0u));
+fn triangular(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}
+    let xy=vec2i(id.xy);let r=i32(p.region.y);let axis=select(vec2i(1,0),vec2i(0,1),p.flags.x!=0u);
+    var sum=vec3u(0u);
+    for(var k=-r;k<=r;k++) {sum+=u32(r+1-abs(k))*load(xy+axis*k);}
+    textureStore(byte_out,xy,vec4u(sum/u32((r+1)*(r+1)),0u));
 }
-@compute @workgroup_size(8,8)
-fn decompose_v(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=p.size.xy) {return;}textureStore(byte_out,vec2i(id.xy),vec4u(decompose_pixel(vec2i(id.xy),vec2i(0,1),true),0u));
-}
-fn surface_pixel(xy:vec2i,axis:vec2i)->vec3u {
-    let m=mask_at(xy);let center=vec3f(textureLoad(previous,xy,0).rgb);
-    if max(m.x,m.y)==0u {return vec3u(center);}
-    let low=amount(m).z;
-    // production.s: SIMD 8+4 tap reductions, then the two innermost taps.
-    let cutoff=1./fma(low,37.5,37.5);
-    let order=array<i32,14>(-7,7,6,-6,5,-5,4,-4,3,-3,2,-2,1,-1);
-    var values:array<vec3f,14>;var weights:array<vec3f,14>;
-    for(var i=0u;i<14u;i++) {
-        let tap=order[i];let taps=select(p.offsets[u32(abs(tap))-1u].zw,p.offsets[u32(abs(tap))-1u].xy,m.x>=m.y);
-        let q=edge(vec2i(round(vec2f(xy)+vec2f(axis)*select(taps.x,taps.y,tap<0))));
-        let neighbor=vec3f(textureLoad(previous,q,0).rgb);let nm=mask_at(q);
-        let coverage=fma(f32(max(nm.x,nm.y)),0x1.ed7292p-9f,0.04);
-        let distance=min(fma(abs(center-neighbor),vec3f(cutoff),vec3f(0.)),vec3f(1.));
-        values[i]=neighbor;weights[i]=fma(-distance,vec3f(coverage),vec3f(coverage));
+// Each invocation owns an exact 32-pixel row segment; integer histogram restart is lossless.
+@compute @workgroup_size(32,1)
+fn surface(@builtin(global_invocation_id) id:vec3u) {
+    let segments=(p.size.x+31u)/32u;
+    let y=i32(id.x/segments);if u32(y)>=p.size.y {return;}
+    let first=i32((id.x%segments)*32u);let last=min(first+32,i32(p.size.x));
+    let r=i32(p.region.z);let range=f32(p.region.w);let scale=255./mul(range,2.5);
+    var histogram:array<vec3u,256>;
+    for(var dy=-r;dy<=r;dy++) {for(var dx=-r;dx<=r;dx++) {
+        let rgb=load(vec2i(first+dx,y+dy));histogram[rgb.r].r++;histogram[rgb.g].g++;histogram[rgb.b].b++;
+    }}
+    for(var x=first;x<last;x++) {
+        let center=load(vec2i(x,y));var numerator=vec3f(0.);var denominator=vec3f(0.);
+        let bound=i32(range*2.5);
+        for(var c=0u;c<3u;c++) {
+            let lo=max(0,i32(center[c])-bound);let hi=min(255,i32(center[c])+bound);
+            for(var bin=lo;bin<=hi;bin++) {
+                let count=histogram[bin][c];if count!=0u {
+                    let diff=f32(abs(bin-i32(center[c])));
+                    let weight=max(0.,add(mul(mul(diff,-INV255),scale),1.));
+                    let weighted=mul(f32(count),weight);
+                    numerator[c]=add(numerator[c],mul(f32(bin),weighted));denominator[c]=add(denominator[c],weighted);
+                }
+            }
+        }
+        var out=center;for(var c=0u;c<3u;c++) {if denominator[c]!=0. {out[c]=u32(clamp(numerator[c]/denominator[c],0.,255.));}}
+        textureStore(byte_out,vec2i(x,y),vec4u(out,0u));
+        if x+1<last {for(var dy=-r;dy<=r;dy++) {
+            let a=load(vec2i(x-r,y+dy));let b=load(vec2i(x+r+1,y+dy));
+            histogram[a.r].r--;histogram[a.g].g--;histogram[a.b].b--;
+            histogram[b.r].r++;histogram[b.g].g++;histogram[b.b].b++;
+        }}
     }
-    var nums:array<vec3f,4>;var dens:array<vec3f,4>;
-    for(var i=0u;i<4u;i++) {
-        nums[i]=fma(weights[i+8u],values[i+8u],fma(weights[i],values[i],vec3f(0.)))+fma(weights[i+4u],values[i+4u],vec3f(0.));
-        dens[i]=(weights[i]+weights[i+8u])+weights[i+4u];
+}
+@compute @workgroup_size(8,1)
+fn mean_rows(@builtin(global_invocation_id) id:vec3u) {
+    if id.x>=p.size.y {return;}let y=i32(id.x);var before=vec4u(0u);var after=vec4u(0u);
+    var bounds=vec4u(p.size.x,0u,p.size.y,0u);
+    for(var x=0;x<i32(p.size.x);x++) {
+        let xy=vec2i(x,y);let m=textureLoad(masks,xy,0);
+        if m[p.region.x]>=200u {before+=vec4u(textureLoad(source,xy,0).rgb,1u);after+=vec4u(textureLoad(low_image,xy,0).rgb,1u);}
+        // Project face-mask extent supplies area when original face-box metadata is unavailable.
+        if m.r>0u {bounds=vec4u(min(bounds.x,u32(x)),max(bounds.y,u32(x)+1u),id.x,id.x+1u);}
     }
-    let sum=fma(weights[12],values[12],(nums[0]+nums[2])+(nums[1]+nums[3]))+fma(weights[13],values[13],center);
-    let norm=((dens[0]+dens[2])+(dens[1]+dens[3])+(weights[12]+weights[13]))+1.;
-    let quotient=sum/norm;
-    return byte(quotient+fma(-quotient,norm,sum)/norm);
+    textureStore(integer_out,vec2i(0,y),before);textureStore(integer_out,vec2i(1,y),after);textureStore(integer_out,vec2i(2,y),bounds);
+}
+fn mean64(lo:u32,hi:u32,count:u32)->u32 {
+    if count==0u {return 0u;}var remainder=0u;var quotient=0u;
+    for(var i=63;i>=0;i--) {
+        let word=select(lo,hi,i>=32);let bit=(word>>u32(i&31))&1u;
+        remainder=remainder*2u+bit;quotient=quotient<<1u;
+        if remainder>=count {remainder-=count;quotient|=1u;}
+    }
+    return quotient;
+}
+@compute @workgroup_size(1,1)
+fn mean_finish(@builtin(global_invocation_id) id:vec3u) {
+    var lo0=vec3u(0u);var hi0=vec3u(0u);var lo1=vec3u(0u);var hi1=vec3u(0u);var count=0u;
+    var bounds=vec4u(p.size.x,0u,p.size.y,0u);
+    for(var y=0;y<i32(p.size.y);y++) {
+        let a=textureLoad(statistics,vec2i(0,y),0);let b=textureLoad(statistics,vec2i(1,y),0);let box=textureLoad(statistics,vec2i(2,y),0);
+        let next0=lo0+a.rgb;hi0+=select(vec3u(0u),vec3u(1u),next0<lo0);lo0=next0;
+        let next1=lo1+b.rgb;hi1+=select(vec3u(0u),vec3u(1u),next1<lo1);lo1=next1;count+=a.a;
+        if box.y>box.x {bounds=vec4u(min(bounds.x,box.x),max(bounds.y,box.y),min(bounds.z,box.z),max(bounds.w,box.w));}
+    }
+    var before=vec3u(0u);var after=vec3u(0u);
+    for(var c=0u;c<3u;c++) {before[c]=mean64(lo0[c],hi0[c],count);after[c]=mean64(lo1[c],hi1[c],count);}
+    var scale=1.;
+    if bounds.y>bounds.x && bounds.w>bounds.z {
+        let percent=mul(f32((bounds.y-bounds.x)*(bounds.w-bounds.z)),100.)/f32(p.size.x*p.size.y);
+        scale=add(0.3,mul(clamp((percent-1.)/4.,0.,1.),0.4));
+    }
+    textureStore(integer_out,vec2i(0,0),vec4u(before,count));textureStore(integer_out,vec2i(1,0),vec4u(after,u32(any(before!=after))));
+    textureStore(integer_out,vec2i(2,0),vec4u(bitcast<u32>(scale),0u,0u,0u));
+}
+fn lut(mean:u32,old:u32,index:u32)->u32 {
+    let address=(mean*256u+old)*256u+index;return (brightness[address/4u]>>((address%4u)*8u))&255u;
 }
 @compute @workgroup_size(8,8)
-fn surface_h(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=p.size.xy) {return;}textureStore(byte_out,vec2i(id.xy),vec4u(surface_pixel(vec2i(id.xy),vec2i(1,0)),0u));
+fn reconstruct_byte(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);let src=textureLoad(source,xy,0).rgb;
+    let low=textureLoad(low_image,xy,0).rgb;var filtered=textureLoad(surface_image,xy,0).rgb;
+    let before=textureLoad(statistics,vec2i(0,0),0).rgb;let after=textureLoad(statistics,vec2i(1,0),0);
+    if after.a!=0u && p.region.z>0u {for(var c=0u;c<3u;c++) {filtered[c]=lut(after[c],before[c],filtered[c]);}}
+    // No genuine state318 producer exists in this project; permission is omitted, never fabricated from skin.
+    let scale=bitcast<f32>(textureLoad(statistics,vec2i(2,0),0).r);
+    let gain=add(mul(add(add(p.controls.y,p.controls.y),-1.),scale),1.);
+    let amount=p.controls.x;var d=0.;
+    if amount<=0.3 {d=mul(amount/0.3,0.5);} else {d=add(0.5,mul((amount-0.3)/(1.-0.3),0.5));}
+    var out=src;
+    for(var c=0u;c<3u;c++) {
+        let high=u32(clamp(add(mul(f32(src[c])-f32(low[c]),0.5),128.),0.,255.));
+        let residual=f32(i32(high)-128);let reconstructed=trunc(clamp(add(mul(residual+residual,gain),f32(filtered[c])),0.,255.));
+        out[c]=u32(add(mul(f32(src[c]),1.-d),mul(reconstructed,d)));
+    }
+    textureStore(byte_out,xy,vec4u(out,0u));
 }
 @compute @workgroup_size(8,8)
-fn surface_v(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=p.size.xy) {return;}textureStore(byte_out,vec2i(id.xy),vec4u(surface_pixel(vec2i(id.xy),vec2i(0,1)),0u));
-}
-@compute @workgroup_size(8,8)
-fn reconstruct(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);let m=mask_at(xy);
-    let source=vec3f(textureLoad(source_byte,xy,0).rgb);let low=vec3f(textureLoad(surface,xy,0).rgb);
-    let base=vec3f(textureLoad(decomposed,xy,0).rgb);let a=amount(m);
-    let high=vec3f(byte(0.5*(source-base)+128.));
-    let gain=1.+(2.*a.y-1.);let recon=clamp(low+2.*(high-128.)*gain,vec3f(0.),vec3f(255.));
-    let blended=mix(source,recon,a.x);let coverage=f32(max(m.x,m.y))*(1./255.);
-    textureStore(byte_out,xy,vec4u(byte(mix(source,blended,coverage)),0u));
-}
-@compute @workgroup_size(8,8)
-fn finish(@builtin(global_invocation_id) id:vec3u) {
-    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);let source=textureLoad(original,xy,0);let m=mask_at(xy);
-    let processed=vec3f(textureLoad(previous,xy,0).rgb)*(1./255.);
-    let value=decode(processed)+max(source.rgb-1.,vec3f(0.));
-    textureStore(linear_out,xy,vec4f(select(source.rgb,value,max(m.x,m.y)>0u),source.a));
+fn combine_byte(@builtin(global_invocation_id) id:vec3u) {
+    if any(id.xy>=p.size.xy) {return;}let xy=vec2i(id.xy);let src=textureLoad(source,xy,0).rgb;
+    let raw=textureLoad(masks,xy,0).rg;let m=select(vec2u(0u),raw,p.flags.xy!=vec2u(0u));
+    if max(m.x,m.y)==0u {textureStore(byte_out,xy,vec4u(src,0u));return;}
+    let face=textureLoad(low_image,xy,0).rgb;let body=textureLoad(surface_image,xy,0).rgb;
+    var blended=face;
+    if m.x==0u {blended=body;} else if m.y>0u {
+        // Project overlap contract: normalize face/body once, then apply max coverage once.
+        blended=(face*m.x+body*m.y)/(m.x+m.y);
+    }
+    let permission=mul(f32(max(m.x,m.y)),INV255);var out=vec3u(0u);
+    for(var c=0u;c<3u;c++) {out[c]=u32(add(mul(f32(src[c]),1.-permission),mul(f32(blended[c]),permission)));}
+    textureStore(byte_out,xy,vec4u(out,0u));
 }

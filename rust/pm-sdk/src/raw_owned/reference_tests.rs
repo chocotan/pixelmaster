@@ -243,21 +243,18 @@ pub(super) fn compare(
         .iter()
         .find(|p| p.to_string_lossy().ends_with(".cleaned.f32"))
         .context("cleaned F32 spool")?;
-    let replay = files
-        .iter()
-        .find(|p| {
-            p.extension().is_some_and(|e| e == "f32")
-                && !p.to_string_lossy().ends_with(".cleaned.f32")
-        })
-        .context("published amount F32 spool")?;
+    let replay = suffix(&prefix, ".gpu-blended");
+    let extent = pm_render_contract::RenderExtent { width: meta.crop[2], height: meta.crop[3] };
+    let mut pixels = vec![0; extent.pixels() as usize * 16];
+    accepted.lineage.read_source_window(SourceWindow { origin: [0, 0], extent }, &mut pixels)?;
     fs::copy(cleaned, suffix(&prefix, ".gpu-cleaned"))?;
-    fs::copy(replay, suffix(&prefix, ".gpu-blended"))?;
+    fs::write(&replay, pixels)?;
     let cleaned_gate = float_gate(
         &values(cleaned)?,
         &values(&suffix(&prefix, &reference_fixture::name(".reference-cleaned")))?,
     )?;
     let blended_gate = float_gate(
-        &values(replay)?,
+        &values(&replay)?,
         &values(&suffix(&prefix, &reference_fixture::name(".reference-blended")))?,
     )?;
     let d = sdk.doc.decoded.as_ref().unwrap();

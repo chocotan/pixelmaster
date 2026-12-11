@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setPointerActive } from '../state/interactionTrace';
 import { createRenderScheduler } from '../state/renderScheduler';
-import { computeAdaptiveDraftEdge } from '../state/renderHelpers';
+import { renderIpcOverheadMs } from '../state/renderHelpers';
+import { computeScreenMatchedEdge } from '../viewport/viewMath';
+
+import type { RenderStageTimings } from '../types/editor';
 
 function deferred() {
   let resolve!: () => void;
@@ -19,9 +23,16 @@ async function flush() {
   await Promise.resolve();
 }
 
-afterEach(() => vi.useRealTimers());
+afterEach(() => { setPointerActive(false); vi.useRealTimers(); });
 
 describe('render scheduler', () => {
+  it('does not count ORT or native lock waits as IPC overhead', () => {
+    const frame={gpuMs:20,timings:{totalNativeMs:720,lockWaitMs:30} as RenderStageTimings};
+    expect(renderIpcOverheadMs(frame,760)).toBe(10);
+    expect(renderIpcOverheadMs({...frame,timings:{...frame.timings,schedulerWaitMs:8}},760)).toBe(2);
+    expect(renderIpcOverheadMs({gpuMs:20},25)).toBe(5);
+    expect(renderIpcOverheadMs(frame,749)).toBe(0);
+  });
   it('runs only one native request and retains only the newest pending region', async () => {
     const queue = createRenderScheduler(() => 0, vi.fn());
     const first = deferred();
@@ -162,11 +173,11 @@ describe('render scheduler', () => {
     const currentSettled = vi.fn();
     queue.settle(epoch, oldSettled);
     epoch += 1;
-    vi.advanceTimersByTime(140);
+    vi.advanceTimersByTime(550);
     expect(oldSettled).not.toHaveBeenCalled();
     queue.settle(epoch, currentSettled);
     queue.settle(epoch - 1, oldSettled);
-    vi.advanceTimersByTime(139);
+    vi.advanceTimersByTime(549);
     expect(currentSettled).not.toHaveBeenCalled();
     vi.advanceTimersByTime(1);
     expect(currentSettled).toHaveBeenCalledOnce();
@@ -180,7 +191,7 @@ describe('render scheduler', () => {
     queue.settle(0, first);
     vi.advanceTimersByTime(100);
     queue.settle(0, latest);
-    vi.advanceTimersByTime(140);
+    vi.advanceTimersByTime(550);
     expect(first).not.toHaveBeenCalled();
     expect(latest).toHaveBeenCalledOnce();
     queue.settle(0, first);
@@ -221,7 +232,7 @@ describe('render scheduler', () => {
     await flush();
   });
 
-  it('does not cancel an in-flight preview on the same photo, only on clear()', async () => {
+  it('does not cancel an in-flight preview on the same photo, only on clear() or preemptible heavy settle', async () => {
     const first = deferred();
     const cancelSpy = vi.fn();
     let epoch = 0;
@@ -229,23 +240,129 @@ describe('render scheduler', () => {
 
     queue.enqueue({ kind: 'preview', epoch, run: () => first.promise });
     queue.enqueue({ kind: 'preview', epoch, run: async () => {} });
-    // Same-photo coalescing must NOT cancel in-flight Halide work (avoids 0 FPS starvation)
+    // Same-photo coalescing must NOT cancel fast interactive Halide work
     expect(cancelSpy).not.toHaveBeenCalled();
 
-    queue.clear();
-    expect(cancelSpy).toHaveBeenCalledOnce();
+    const heavy = deferred();
+    first.resolve();
+    await flush();
 
+    // Heavy preemptible background settled work IS preempted when a new interactive drag arrives
+    queue.enqueue({ kind: 'preview', epoch, preemptible: true, run: () => heavy.promise });
+    queue.enqueue({ kind: 'preview', epoch, run: async () => {} });
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+
+    heavy.resolve();
+    await flush();
+
+    queue.enqueue({ kind: 'preview', epoch, preemptible: true, run: () => deferred().promise });
+    queue.clear();
+    expect(cancelSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('preempts an in-flight background region tile when a settled foreground preview arrives', async () => {
+    const cancelSpy = vi.fn();
+    const queue = createRenderScheduler(() => 0, vi.fn(), cancelSpy);
+    const tileJob = deferred();
+    let previewRan = false;
+    queue.enqueue({ kind: 'region', epoch: 0, preemptible: true, run: () => tileJob.promise });
+    queue.enqueue({
+      kind: 'preview',
+      epoch: 0,
+      preemptible: true,
+      run: async () => {
+        previewRan = true;
+      },
+    });
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
+    tileJob.reject(new Error('SDK operation cancelled'));
+    await flush();
+    expect(previewRan).toBe(true);
+  });
+
+  it('never settles while a pointer is held, even across a long pause', () => {
+    vi.useFakeTimers();
+    const queue=createRenderScheduler(()=>0,vi.fn());
+    const settle=vi.fn();
+    setPointerActive(true);queue.settle(0,settle);
+    vi.advanceTimersByTime(2000);expect(settle).not.toHaveBeenCalled();
+    setPointerActive(false);vi.advanceTimersByTime(80);expect(settle).toHaveBeenCalledOnce();
+  });
+
+  it('matches physical screen edge from viewport and DPR without CPU blur degradation', () => {
+    expect(computeScreenMatchedEdge({ width: 1200, height: 800 }, 2, false)).toBe(2560);
+    expect(computeScreenMatchedEdge({ width: 1200, height: 800 }, 2, true)).toBe(2048);
+    expect(computeScreenMatchedEdge({ width: 800, height: 600 }, 1, false)).toBe(1280);
+  });
+
+  it('cancels an in-flight preemptible render when preemptInFlight is explicitly set', async () => {
+    const first = deferred();
+    const cancelSpy = vi.fn();
+    const queue = createRenderScheduler(() => 0, vi.fn(), cancelSpy);
+
+    queue.enqueue({ kind: 'preview', epoch: 0, preemptible: true, run: () => first.promise });
+    queue.enqueue({ kind: 'preview', epoch: 0, preemptible: true, preemptInFlight: true, run: async () => {} });
+    expect(cancelSpy).toHaveBeenCalledTimes(1);
     first.resolve();
     await flush();
   });
 
-  it('adapts interactive draft maxEdge cleanly to end-to-end wall-clock latency', () => {
-    // Fast GPU (<= 28ms): 1024px draft edge for 60fps interactive drag
-    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 18)).toBe(1024);
-    expect(computeAdaptiveDraftEdge(1200, 800, 2, true, 18)).toBe(1024);
-    // Medium latency (28-60ms): drop to 768px
-    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 40)).toBe(768);
-    // Slow / CPU fallback (> 60ms): drop to 640px to keep drag responsive
-    expect(computeAdaptiveDraftEdge(1200, 800, 2, false, 85)).toBe(640);
+  it('retains an in-flight producer when a priority replacement explicitly disables preemption', async () => {
+    const first = deferred();
+    const cancelSpy = vi.fn();
+    const replaced = vi.fn();
+    const latest = vi.fn(async () => {});
+    const queue = createRenderScheduler(() => 0, vi.fn(), cancelSpy);
+    queue.enqueue({ kind: 'preview', epoch: 0, preemptible: true, run: () => first.promise });
+    queue.enqueue({ kind: 'compare', epoch: 0, preemptInFlight: false, run: replaced });
+    queue.enqueue({ kind: 'compare', epoch: 0, preemptInFlight: false, run: latest });
+    expect(cancelSpy).not.toHaveBeenCalled();
+    first.resolve();
+    await flush();
+    expect(replaced).not.toHaveBeenCalled();
+    expect(latest).toHaveBeenCalledOnce();
+  });
+
+  it('drops an obsolete pending compare before applying priority to the current preview', async () => {
+    const first = deferred();
+    const dropped = vi.fn();
+    const obsoleteRun = vi.fn(async () => {});
+    const latest = vi.fn(async () => {});
+    let compareCurrent = true;
+    const queue = createRenderScheduler(() => 0, vi.fn());
+    queue.enqueue({ kind: 'preview', epoch: 0, run: () => first.promise });
+    queue.enqueue({
+      kind: 'compare', epoch: 0, isCurrent: () => compareCurrent,
+      run: obsoleteRun, onDrop: dropped,
+    });
+    compareCurrent = false;
+    queue.enqueue({ kind: 'preview', epoch: 0, run: latest });
+    expect(dropped).toHaveBeenCalledOnce();
+    first.resolve();
+    await flush();
+    expect(obsoleteRun).not.toHaveBeenCalled();
+    expect(latest).toHaveBeenCalledOnce();
+  });
+
+  it('prevents previews and region tiles from displacing pending interactive compare requests', async () => {
+    const cancelSpy = vi.fn();
+    const queue = createRenderScheduler(() => 0, vi.fn(), cancelSpy);
+    const heavy = deferred();
+    const droppedPreview = vi.fn();
+    let compareRan = false;
+    queue.enqueue({ kind: 'preview', epoch: 0, preemptible: true, run: () => heavy.promise });
+    queue.enqueue({
+      kind: 'compare',
+      epoch: 0,
+      run: async () => {
+        compareRan = true;
+      },
+    });
+    queue.enqueue({ kind: 'preview', epoch: 0, run: async () => {}, onDrop: droppedPreview });
+    expect(cancelSpy).toHaveBeenCalledOnce();
+    expect(droppedPreview).toHaveBeenCalledOnce();
+    heavy.reject(new Error('SDK operation cancelled'));
+    await flush();
+    expect(compareRan).toBe(true);
   });
 });

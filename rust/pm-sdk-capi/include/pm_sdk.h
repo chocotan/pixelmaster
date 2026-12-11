@@ -102,8 +102,8 @@ PM_SDK_API uint32_t pm_sdk_v1_abi_version(void);
  * wgpu is built/selected by default; explicit halide returns a retirement error.
  * backend defaults to cpu for AI analysis/retouch/RawNIND; rendering stays wgpu.
  * Explicit auto is preserved and remains subject to provider/resource checks.
- * Legacy cuda/metal/opencl selections are rejected. runtimeDir and workerPath
- * retain their JSON shape but are ignored and never start a worker.
+ * Legacy cuda/metal/opencl selections are rejected. Removed runtimeDir and
+ * workerPath fields are rejected as unknown JSON fields, including null.
  * Session::new applies SDK configuration validation. Error output is optional.
  */
 PM_SDK_API PmSdkStatus pm_sdk_v1_session_create(

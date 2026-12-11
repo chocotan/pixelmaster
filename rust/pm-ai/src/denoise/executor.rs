@@ -1,6 +1,7 @@
 use super::RawNindDenoise;
 use anyhow::Result;
 use pm_render_contract::{SealedTensorBundle, TensorModel};
+use pm_render_contract::raw_timing::{RawPhase, RawTimer};
 impl crate::tensor_boundary::PreparedModelExecutor for RawNindDenoise {
     fn model(&self) -> TensorModel {
         TensorModel::RawNindBayer
@@ -9,6 +10,8 @@ impl crate::tensor_boundary::PreparedModelExecutor for RawNindDenoise {
         &mut self,
         prepared: pm_engine::PreparedAiInput,
     ) -> Result<SealedTensorBundle> {
+        let timing = RawTimer::start(RawPhase::Execution);
+        super::observation::provider(self);
         let input = &prepared.bundle.descriptor().slots;
         anyhow::ensure!(
             input.len() == 1
@@ -30,6 +33,7 @@ impl crate::tensor_boundary::PreparedModelExecutor for RawNindDenoise {
             "RawNIND output must be camera RGB f32 [1,3,1024,1024]"
         );
         self.stats.complete();
+        timing.finish(true);
         Ok(output)
     }
 }
@@ -42,6 +46,8 @@ impl crate::owned_executor::OwnedModelExecutor for RawNindDenoise {
         &mut self,
         prepared: crate::owned_executor::OwnedPreparedAiInput,
     ) -> Result<crate::owned_executor::OwnedTensorBundle> {
+        let timing = RawTimer::start(RawPhase::Execution);
+        super::observation::provider(self);
         prepared.validate()?;
         anyhow::ensure!(
             prepared.transaction.model == TensorModel::RawNindBayer,
@@ -59,6 +65,7 @@ impl crate::owned_executor::OwnedModelExecutor for RawNindDenoise {
             prepared,
         )?;
         self.stats.complete();
+        timing.finish(true);
         Ok(output)
     }
 }
@@ -71,5 +78,7 @@ fn owned_executor_toy() -> Result<()> {
         identity: None,
         stats: super::RawNindExecutionStats::default(),
         runtime_estimate: None,
+        #[cfg(target_os = "linux")]
+        load_memory: super::calibration::LoadMemory::default(),
     })
 }

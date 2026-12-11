@@ -150,10 +150,22 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
         );
     }
 
-    // 8. Eye distance (`eye_dist`): calibrated brow-cleared horizontal shift with yaw taper.
+    // 8. Eye distance (`eye_dist`): calibrated brow & nasal-radix cleared horizontal shift with yaw taper.
     let ed_t = (p.eye_dist / 100.0).clamp(-1.0, 1.0);
+    let gap_radix_l = dot(sub(lm[72], lm[39]), ex).max(0.08 * iod);
+    let gap_radix_r = dot(sub(lm[89], lm[72]), ex).max(0.08 * iod);
     if ed_t.abs() > 1e-4 {
-        let dl = mul(ex, -ed_t * 0.038 * iod * yaw_l);
+        let dl_amp = if ed_t < 0.0 {
+            (-ed_t * 0.038 * iod * yaw_l).min(0.65 * gap_radix_l)
+        } else {
+            -ed_t * 0.038 * iod * yaw_l
+        };
+        let dr_amp = if ed_t < 0.0 {
+            -((-ed_t * 0.038 * iod * yaw_r).min(0.65 * gap_radix_r))
+        } else {
+            ed_t * 0.038 * iod * yaw_r
+        };
+        let dl = mul(ex, dl_amp);
         push_op(
             &mut ops,
             WarpOp {
@@ -166,7 +178,7 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
                 protect_mask: PROTECT_NOSE | PROTECT_MOUTH | PROTECT_SEM_HEAD,
             },
         );
-        let dr = mul(ex, ed_t * 0.038 * iod * yaw_r);
+        let dr = mul(ex, dr_amp);
         push_op(
             &mut ops,
             WarpOp {
@@ -227,8 +239,6 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
     }
 
     // 10. Extended Eye Geometry: width, height (iris-preserving), rigid tilt, corners, lower lid (with L/R splits).
-    let gap_radix_l = dot(sub(lm[72], lm[39]), ex).max(0.08 * iod);
-    let gap_radix_r = dot(sub(lm[89], lm[72]), ex).max(0.08 * iod);
     let (ew_l, ew_r) = lr_signed(p.eye_width, p.eye_width_left, p.eye_width_right);
     if ew_l.abs() > 1e-4 || ew_r.abs() > 1e-4 {
         let sh_l_out = ew_l * 0.14 * l_hw * yaw_l;
@@ -339,16 +349,16 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
             );
         }
     }
-    let (eci_l, eci_r) = lr_pos(p.eye_corner_in, p.eye_corner_in_left, p.eye_corner_in_right);
-    if eci_l > 1e-4 || eci_r > 1e-4 {
+    let (eci_l, eci_r) = lr_signed(p.eye_corner_in, p.eye_corner_in_left, p.eye_corner_in_right);
+    if eci_l.abs() > 1e-4 || eci_r.abs() > 1e-4 {
         for (eci_t, pt, sx, gap, yaw) in [
             (eci_l, lm[39], 1.0f32, gap_radix_l, yaw_l),
             (eci_r, lm[89], -1.0f32, gap_radix_r, yaw_r),
         ] {
-            if eci_t <= 1e-4 {
+            if eci_t.abs() <= 1e-4 {
                 continue;
             }
-            let sh = (eci_t * 0.028 * iod * yaw).min(0.35 * gap);
+            let sh = eci_t.signum() * (eci_t.abs() * 0.028 * iod * yaw).min(0.35 * gap);
             let d = add2(mul(ex, sx * sh), mul(ey, 0.18 * sh));
             push_op(
                 &mut ops,
@@ -364,13 +374,13 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
             );
         }
     }
-    let (eco_l, eco_r) = lr_pos(p.eye_corner_out, p.eye_corner_out_left, p.eye_corner_out_right);
-    if eco_l > 1e-4 || eco_r > 1e-4 {
+    let (eco_l, eco_r) = lr_signed(p.eye_corner_out, p.eye_corner_out_left, p.eye_corner_out_right);
+    if eco_l.abs() > 1e-4 || eco_r.abs() > 1e-4 {
         for (eco_t, pt, sx, yaw) in [
             (eco_l, lm[35], -1.0f32, yaw_l),
             (eco_r, lm[93], 1.0f32, yaw_r),
         ] {
-            if eco_t <= 1e-4 {
+            if eco_t.abs() <= 1e-4 {
                 continue;
             }
             let sh = eco_t * 0.034 * iod * yaw;
@@ -389,12 +399,12 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
             );
         }
     }
-    let (eld_l, eld_r) = lr_pos(p.eye_lid_down, p.eye_lid_down_left, p.eye_lid_down_right);
-    if eld_l > 1e-4 || eld_r > 1e-4 {
+    let (eld_l, eld_r) = lr_signed(p.eye_lid_down, p.eye_lid_down_left, p.eye_lid_down_right);
+    if eld_l.abs() > 1e-4 || eld_r.abs() > 1e-4 {
         let l_out_lid = add2(mul(add2(lm[33], lm[35]), 0.5), mul(ey, 0.25 * l_eh));
         let r_out_lid = add2(mul(add2(lm[87], lm[93]), 0.5), mul(ey, 0.25 * r_eh));
         for (eld_t, pt, yaw) in [(eld_l, l_out_lid, yaw_l), (eld_r, r_out_lid, yaw_r)] {
-            if eld_t <= 1e-4 {
+            if eld_t.abs() <= 1e-4 {
                 continue;
             }
             let d = mul(ey, eld_t * 0.032 * iod * yaw);
@@ -1050,9 +1060,15 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
             }
         }
     }
+    let lm194 = face
+        .landmarks_194
+        .as_deref()
+        .filter(|pts| pts.len() == 194 && pts.iter().flatten().all(|v| v.is_finite()));
     let fhh_t = (p.forehead_height / 100.0).clamp(-1.0, 1.0);
     if fhh_t.abs() > 1e-4 {
-        let fh_center = add2(eye_mid, mul(ey, -0.58 * fh));
+        let fh_center = lm194
+            .map(|pts| pts[153])
+            .unwrap_or_else(|| add2(eye_mid, mul(ey, -0.58 * fh)));
         let d = mul(ey, -fhh_t * 0.085 * fh);
         push_op(
             &mut ops,
@@ -1069,8 +1085,12 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
     }
     let fhw_t = (p.forehead_width / 100.0).clamp(-1.0, 1.0);
     if fhw_t.abs() > 1e-4 {
-        let fh_l = add2(add2(eye_mid, mul(ey, -0.45 * fh)), mul(ex, -0.46 * bw));
-        let fh_r = add2(add2(eye_mid, mul(ey, -0.45 * fh)), mul(ex, 0.46 * bw));
+        let fh_l = lm194
+            .map(|pts| pts[158])
+            .unwrap_or_else(|| add2(add2(eye_mid, mul(ey, -0.45 * fh)), mul(ex, -0.46 * bw)));
+        let fh_r = lm194
+            .map(|pts| pts[148])
+            .unwrap_or_else(|| add2(add2(eye_mid, mul(ey, -0.45 * fh)), mul(ex, 0.46 * bw)));
         for (pt, sx, yaw) in [(fh_l, -1.0f32, yaw_l), (fh_r, 1.0f32, yaw_r)] {
             let sh = fhw_t * 0.048 * bw * yaw;
             let d = mul(ex, sx * sh);
@@ -1090,88 +1110,8 @@ fn collect_native_ops(face: &Face, frame: &FaceFrame, p: &LiquifyParams) -> Vec<
     }
 
     // ---- 18. #58c 3D Face Reshape (Pitch / Yaw / Roll) ----
-    // Uses perspective-foreshortening coupled warp ops anchored to head center with semantic head lock.
-    let f3_pitch = (p.face3d_pitch / 100.0).clamp(-1.0, 1.0);
-    if f3_pitch.abs() > 1e-4 {
-        // Positive pitch tilts chin slightly back/up & subtly enlarges upper face; negative tilts down
-        let dy_chin = mul(ey, -f3_pitch * 0.055 * fh);
-        let dy_fore = mul(ey, -f3_pitch * 0.032 * fh);
-        let chin_pt = add2(eye_mid, mul(ey, 0.72 * fh));
-        let fore_pt = add2(eye_mid, mul(ey, -0.32 * fh));
-        push_op(
-            &mut ops,
-            WarpOp {
-                kind: NATIVE_OP_PUSH,
-                center: chin_pt,
-                rx: 0.68 * bw,
-                ry: 0.42 * fh,
-                dx_or_strength: dy_chin[0],
-                dy: dy_chin[1],
-                protect_mask: PROTECT_SEM_HEAD,
-            },
-        );
-        push_op(
-            &mut ops,
-            WarpOp {
-                kind: NATIVE_OP_PUSH,
-                center: fore_pt,
-                rx: 0.72 * bw,
-                ry: 0.42 * fh,
-                dx_or_strength: dy_fore[0],
-                dy: dy_fore[1],
-                protect_mask: PROTECT_SEM_HEAD,
-            },
-        );
-    }
-    let f3_yaw = (p.face3d_yaw / 100.0).clamp(-1.0, 1.0);
-    if f3_yaw.abs() > 1e-4 {
-        // Horizontal 3D turn: shift facial core laterally while foreshortening the far cheek
-        let face_c = add2(eye_mid, mul(ey, 0.22 * fh));
-        let shift = mul(ex, f3_yaw * 0.052 * bw);
-        push_op(
-            &mut ops,
-            WarpOp {
-                kind: NATIVE_OP_PUSH,
-                center: face_c,
-                rx: 0.62 * bw,
-                ry: 0.65 * fh,
-                dx_or_strength: shift[0],
-                dy: shift[1],
-                protect_mask: PROTECT_SEM_HEAD,
-            },
-        );
-        let far_side = if f3_yaw > 0.0 { 1.0 } else { -1.0 };
-        let far_cheek = add2(face_c, mul(ex, far_side * 0.44 * bw));
-        let tuck = mul(ex, -far_side * f3_yaw.abs() * 0.042 * bw);
-        push_op(
-            &mut ops,
-            WarpOp {
-                kind: NATIVE_OP_PUSH,
-                center: far_cheek,
-                rx: 0.36 * bw,
-                ry: 0.50 * fh,
-                dx_or_strength: tuck[0],
-                dy: tuck[1],
-                protect_mask: PROTECT_EYES | PROTECT_SEM_HEAD,
-            },
-        );
-    }
-    let f3_roll = (p.face3d_roll / 100.0).clamp(-1.0, 1.0);
-    if f3_roll.abs() > 1e-4 {
-        let face_c = add2(eye_mid, mul(ey, 0.16 * fh));
-        push_op(
-            &mut ops,
-            WarpOp {
-                kind: NATIVE_OP_ROTATE,
-                center: face_c,
-                rx: 0.78 * bw,
-                ry: 0.85 * fh,
-                dx_or_strength: f3_roll * 0.105, // up to ~6 deg smooth head roll
-                dy: 0.0,
-                protect_mask: PROTECT_SEM_HEAD,
-            },
-        );
-    }
+    // Handled by true 3D perspective Euler projection on the 125-vertex Delaunay mesh (`SmallFaceField` in `dense.rs`).
+    let _ = (p.face3d_pitch, p.face3d_yaw, p.face3d_roll);
 
     // ---- 19. #62d 3D Smile (Volumetric commissure + apple-cheek lift, teeth strictly locked) ----
     let s3d = (p.smile_3d / 100.0).clamp(0.0, 1.0);

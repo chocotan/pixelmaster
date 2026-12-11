@@ -9,7 +9,7 @@ pub(crate) mod sampling;
 
 pub(crate) fn backend_params(params: &AdjustParams) -> AdjustParams {
     let d = AdjustParams::default();
-    let params = retouch::without_retouch_model_params(*params, false, false, false, false, false);
+    let params = retouch::without_retouch_model_params(*params, false, false, false, false);
     AdjustParams {
         hair_color_preset: d.hair_color_preset, hair_color_amount: d.hair_color_amount,
         eyelight_preset: d.eyelight_preset, eyelight_amount: d.eyelight_amount,
@@ -20,8 +20,15 @@ pub(crate) fn backend_params(params: &AdjustParams) -> AdjustParams {
         skin_picker_g: d.skin_picker_g, skin_picker_b: d.skin_picker_b,
         makeup_lip_color: d.makeup_lip_color, makeup_lip_amount: d.makeup_lip_amount,
         makeup_blush_color: d.makeup_blush_color, makeup_blush_amount: d.makeup_blush_amount,
+        makeup_contact_preset: d.makeup_contact_preset, makeup_contact_amount: d.makeup_contact_amount,
+        makeup_theme: d.makeup_theme, makeup_theme_amount: d.makeup_theme_amount,
         ..params
     }
+}
+
+fn retry_backend(error: &anyhow::Error) -> Option<&pm_engine::backend::snapshot::BackendRevisionSnapshot> {
+    if error.is::<SdkCancellation>() { return None; }
+    error.downcast_ref::<native::ExportRetryWitness>().map(|work| &work.backend)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -131,8 +138,11 @@ impl Session {
         let compose = format != native::ExportFileFormat::OpenExr
             && (retouch::enabled_with_dir(params, self.config.retouch_models_dir.as_deref())
                 || overlays::has_active_overlays(params) || self.tools.is_active());
+        // Unload any idle RawNIND ORT session before bounded export so its real CUDA VRAM and
+        // external reservation on the ONE 384 MiB pool are freed (export only reads sealed spools).
+        self.sync.raw_owned.unload_idle_model_for_export();
         let witness = self.capture_revision_witness()?.context("missing prepared export witness")?;
-        let backend = witness.snapshot.backend.clone().context("missing native export witness")?;
+        let mut backend = witness.snapshot.backend.clone().context("missing native export witness")?;
         let budget = self.sync.raw_owned.export_budget();
         let mut sources = self.decoded_cache.export_sources();
         sources.extend(self.doc.decoded.iter().cloned());
@@ -154,8 +164,12 @@ impl Session {
                 if *degree == 0.0 { continue; }
                 let paths = pm_ai::model_paths::resolve_retouch_paths(dir, retouch::STAGE_SPECS[i].preset.key());
                 files.push(FilePin::capture(&paths.model)?);
-                files.push(FilePin::capture(&paths.report)?);
-                if let Some(manifest) = paths.reference_manifest { files.push(FilePin::capture(&manifest)?); }
+                if paths.report.is_file() {
+                    files.push(FilePin::capture(&paths.report)?);
+                }
+                if let Some(manifest) = paths.reference_manifest.filter(|p| p.is_file()) {
+                    files.push(FilePin::capture(&manifest)?);
+                }
             }
         }
         let material = serde_json::to_vec(&(&witness.snapshot.sdk, recipe, &self.sync.active_dcp_key,
@@ -176,16 +190,51 @@ impl Session {
                 tiles.private_cache = true;
                 sdk.retouch.begin_private_file_cache()?;
             }
-            let request = ExportFileRequest {
-                params: &native_params, backend: &backend, sdk_material: &material,
-                cancellation_generation: current.operation.cancellation_generation(),
-                current: &current, budget: &budget, target: &options.path, format,
-                tile_edge: 512, sdr_tiles: if compose { Some(&mut tiles) } else { None },
-            };
             if compose {
+                let request = ExportFileRequest {
+                    params: &native_params, backend: &backend, sdk_material: &material,
+                    cancellation_generation: current.operation.cancellation_generation(),
+                    current: &current, budget: &budget, target: &options.path, format,
+                    tile_edge: 512, sdr_tiles: Some(&mut tiles),
+                };
                 native::export_sdr_file(request, &device, extent.0, extent.1)
             } else {
-                session.borrow().engine.as_ref().context("renderer unavailable")?.export_file(request)
+                let mut last_err = None;
+                let mut out = None;
+                for tile_edge in [256u32, 128, 64] {
+                    current.check()?;
+                    let request = ExportFileRequest {
+                        params: &native_params, backend: &backend, sdk_material: &material,
+                        cancellation_generation: current.operation.cancellation_generation(),
+                        current: &current, budget: &budget, target: &options.path, format,
+                        tile_edge, sdr_tiles: None,
+                    };
+                    match session.borrow().engine.as_ref().context("renderer unavailable")?.export_file(request) {
+                        Ok(res) => {
+                            out = Some(res);
+                            break;
+                        }
+                        Err(err) => {
+                            if let Some(work) = retry_backend(&err) {
+                                eprintln!("[pm-sdk] bounded export retry tile_edge={tile_edge}: {err:#}");
+                                // The next admission still compares every field against this locked publication.
+                                backend = work.clone();
+                                last_err = Some(if let Some(previous) = last_err.take() {
+                                    err.context(format!("previous bounded export attempt: {previous:#}"))
+                                } else { err });
+                                continue;
+                            }
+                            let error = if let Some(previous) = last_err.take() {
+                                err.context(format!("previous bounded export attempt: {previous:#}"))
+                            } else { err };
+                            return Err(error);
+                        }
+                    }
+                }
+                match out {
+                    Some(res) => Ok(res),
+                    None => Err(last_err.unwrap()),
+                }
             }
         })();
         let result = match (result, tiles.end_private_file_cache()) {
@@ -200,6 +249,10 @@ impl Session {
             bytes_written: result.bytes, hdr_color_metadata: result.hdr_color.map(Into::into) })
     }
 }
+
+#[cfg(test)]
+#[path = "bounded_export/witness_tests.rs"]
+mod witness_tests;
 
 #[cfg(test)]
 #[path = "bounded_export/transaction_tests.rs"]
@@ -291,6 +344,7 @@ mod tests {
             person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1], person_previews: std::array::from_fn(|_| None),
             face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
+            body_shaping_materials: Vec::new(),
         }))?;
         sdk.tools.repair.push_stroke(repair::RepairStroke {
             mode: repair::RepairMode::Stamp, blend_mode: repair::CloneBlendMode::Normal,

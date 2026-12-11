@@ -19,7 +19,7 @@ import type {
   LoadedPhotoInfo,
 } from '../../types/editor';
 import type { EditorUiState } from '../../state/editorUiState';
-import { constrainCrop, fitCropToAspect } from '../../state/cropMath';
+import { constrainCrop, fitCropToAspect, rotateCropQuarter, swapCropOrientation } from '../../state/cropMath';
 import { ResetSlider } from '../ResetSlider';
 import { AccordionSection, ClearSectionIcon } from './InspectorCommon';
 
@@ -142,33 +142,13 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
   };
 
   const swapOrientation = () => {
-    const curRatio = cropW / Math.max(1, cropH);
-    if (params.crop.aspect.kind === 'custom') {
-      applyAspect({
-        kind: 'custom',
-        width: params.crop.aspect.height,
-        height: params.crop.aspect.width,
-      });
-      return;
-    }
-    if (params.crop.aspect.kind === 'free') {
-      const next = constrainCrop(
-        {
-          ...params.crop,
-          rect: {
-            x: params.crop.rect.x,
-            y: params.crop.rect.y,
-            width: Math.min(1, params.crop.rect.height),
-            height: Math.min(1, params.crop.rect.width),
-          },
-        },
-        srcW,
-        srcH,
-      );
-      onParamsChange({ ...params, crop: next }, true, 'crop');
-      return;
-    }
-    applyAspect({ kind: 'custom', width: 1, height: curRatio });
+    const next = swapCropOrientation(params.crop, srcW, srcH);
+    onParamsChange({ ...params, crop: next }, true, 'crop');
+  };
+
+  const rotateQuarter = (clockwise: boolean) => {
+    const next = rotateCropQuarter(params.crop, clockwise, srcW, srcH);
+    onParamsChange({ ...params, crop: next }, true, 'crop');
   };
 
   return (
@@ -379,12 +359,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 type="button"
                 disabled={!hasPhoto}
                 title="逆时针旋转 90°"
-                onClick={() =>
-                  applyCropUpdate(
-                    { ...params.crop, quarterTurns: (params.crop.quarterTurns + 3) % 4 },
-                    true,
-                  )
-                }
+                onClick={() => rotateQuarter(false)}
                 className="h-8 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-1 flex items-center justify-center"
               >
                 <RotateCcw className="w-3.5 h-3.5" />
@@ -393,12 +368,7 @@ export const CompositionTab: React.FC<CompositionTabProps> = ({
                 type="button"
                 disabled={!hasPhoto}
                 title="顺时针旋转 90°"
-                onClick={() =>
-                  applyCropUpdate(
-                    { ...params.crop, quarterTurns: (params.crop.quarterTurns + 1) % 4 },
-                    true,
-                  )
-                }
+                onClick={() => rotateQuarter(true)}
                 className="h-8 rounded bg-pm-surface-3 hover:bg-pm-hover disabled:opacity-40 border border-pm-border text-pm-text-1 flex items-center justify-center"
               >
                 <RotateCw className="w-3.5 h-3.5" />

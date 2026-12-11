@@ -19,7 +19,8 @@ pub(crate) struct CoreResources {
     statistics: [f32; 3],
     alpha_wide: bool,
     guide: Option<PoolTexture>,
-    portrait_source: Option<(NodeKey, PoolTexture)>,
+    portrait_sources: Vec<(NodeKey, PoolTexture)>,
+    window_sources: Vec<PoolTexture>,
 }
 
 /// Every acquired texture remains tracked until committed, recycled or discarded.
@@ -28,6 +29,7 @@ pub(crate) struct Batch {
     owned: Vec<PoolTexture>,
     budget_buffers: bool,
     buffers: Vec<crate::texture_pool::ExternalReservation>,
+    compositions: Vec<crate::passes::portrait_beauty::composition::CompositionAllocation>,
 }
 impl Batch {
     pub fn with_buffer_budget(enabled: bool) -> Self {
@@ -87,7 +89,11 @@ impl Batch {
             .expect("core transaction must own every published texture");
         self.owned.swap_remove(index)
     }
-    pub fn finish(self, pool: &mut TexturePool, success: bool) {
+    pub fn retain_composition(&mut self, allocation: crate::passes::portrait_beauty::composition::CompositionAllocation) {
+        self.compositions.push(allocation);
+    }
+    pub fn finish(self, pool: &mut TexturePool, success: bool) -> Result<()> {
+        for allocation in self.compositions { allocation.release(pool)?; }
         for texture in self.owned {
             if success {
                 pool.recycle(texture)
@@ -95,6 +101,7 @@ impl Batch {
                 pool.discard(texture)
             }
         }
+        Ok(())
     }
 }
 
@@ -103,9 +110,10 @@ impl CoreResources {
         if let Some(guide) = self.guide.take() {
             pool.recycle(guide);
         }
-        if let Some((_, source)) = self.portrait_source.take() {
+        for (_, source) in self.portrait_sources.drain(..) {
             pool.recycle(source);
         }
+        for source in self.window_sources.drain(..) {pool.recycle(source);}
         self.identity = None;
     }
     pub fn alpha_wide(&self) -> bool { self.alpha_wide }
@@ -151,12 +159,29 @@ impl CoreResources {
     ) -> Result<(wgpu::Texture, NodeKey, bool)> {
         let wide = wide || source.is_f32();
         let mut key = Self::source_key(source, roi);
+        if wide {key.parameters = fingerprint(&(key.parameters, "portrait-source-f32"));}
+        if key.roi.mip == 0 && [roi.width,roi.height] != [roi.canvas_width,roi.canvas_height] {
+            // S1 gathers only mapped taps, with the SAME F16/F32 input boundary as full-frame S0.
+            let format=if wide {wgpu::TextureFormat::Rgba32Float} else {wgpu::TextureFormat::Rgba16Float};
+            if let Some(placeholder)=source.mips.iter().rev().chain(self.window_sources.iter()).find(|t|t.key.format==format) {
+                return Ok((placeholder.texture.clone(),key,true));
+            }
+            let placeholder=pool.acquire(&ctx.device,TextureKey {width:1,height:1,format})?;
+            let texture=placeholder.texture.clone();self.window_sources.push(placeholder);
+            return Ok((texture,key,true));
+        }
         if wide {
-            key.parameters = fingerprint(&(key.parameters, "portrait-source-f32"));
-            if let Some((cached_key, texture)) = &self.portrait_source {
-                if *cached_key == key {
-                    return Ok((texture.texture.clone(), key, true));
+            if let Some(pos) = self
+                .portrait_sources
+                .iter()
+                .position(|(cached_key, _)| *cached_key == key)
+            {
+                let texture = self.portrait_sources[pos].1.texture.clone();
+                if pos + 1 < self.portrait_sources.len() {
+                    let entry = self.portrait_sources.remove(pos);
+                    self.portrait_sources.push(entry);
                 }
+                return Ok((texture, key, true));
             }
         }
         let (width, height) = (key.roi.width, key.roi.height);
@@ -173,7 +198,19 @@ impl CoreResources {
         let format=if wide {wgpu::TextureFormat::Rgba32Float} else {wgpu::TextureFormat::Rgba16Float};
         let mut batch = Batch::default();
         let result = (|| {
-            let input = batch.acquire(ctx, pool, graph, [width, height], format, &[])?;
+            let input = loop {
+                match batch.acquire(ctx, pool, graph, [width, height], format, &[]) {
+                    Ok(tex) => break tex,
+                    Err(err) => {
+                        if !self.portrait_sources.is_empty() {
+                            let (_, old) = self.portrait_sources.remove(0);
+                            pool.discard(old);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                }
+            };
             let upload=source.working_source(ctx, pool, roi.canvas_width, roi.canvas_height, wide)?;
             write_f16(
                 &ctx.queue,
@@ -190,20 +227,21 @@ impl CoreResources {
         match result {
             Ok(input) => {
                 if wide {
-                    if let Some((_, old)) = self.portrait_source.replace((key, batch.take(&input)))
-                    {
+                    while self.portrait_sources.len() >= 3 {
+                        let (_, old) = self.portrait_sources.remove(0);
                         pool.recycle(old);
                     }
+                    self.portrait_sources.push((key, batch.take(&input)));
                 } else {
                     graph.cache.insert(key, batch.take(&input), pool);
                 }
-                batch.finish(pool, true);
+                batch.finish(pool, true)?;
                 Ok((input, key, false))
             }
             Err(error) => {
                 ctx.queue.submit([]);
                 ctx.device.poll(wgpu::Maintain::Wait);
-                batch.finish(pool, false);
+                batch.finish(pool, false)?;
                 Err(error)
             }
         }
@@ -261,18 +299,18 @@ impl CoreResources {
                 ctx.queue.submit(Some(encoder.finish()));
                 ctx.device.poll(wgpu::Maintain::Wait);
                 if let Err(error) = ctx.check() {
-                    batch.finish(pool, false);
+                    batch.finish(pool, false)?;
                     return Err(error);
                 }
                 self.guide = Some(batch.take(&output));
-                batch.finish(pool, true);
+                batch.finish(pool, true)?;
                 Ok(output)
             }
             Err(error) => {
                 drop(encoder);
                 ctx.queue.submit([]);
                 ctx.device.poll(wgpu::Maintain::Wait);
-                batch.finish(pool, false);
+                batch.finish(pool, false)?;
                 Err(error)
             }
         }

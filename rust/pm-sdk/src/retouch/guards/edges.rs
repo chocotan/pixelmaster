@@ -1,27 +1,5 @@
-use crate::retouch::dsp::{box_blur_gray_2d, dilate_blur_2d, smoothstep};
+use crate::retouch::dsp::dilate_blur_2d;
 use crate::retouch::features::{Context, Roi};
-
-/// Compute local skin-mask interior coverage (`r=3` box average of thresholded mask),
-/// used to attenuate U-Net boundary bleed near dress/background silhouettes.
-pub(crate) fn silhouette_interior_coverage(
-    mask_px: &[f32],
-    edge: usize,
-    threshold: f32,
-    radius: usize,
-) -> (Vec<f32>, Vec<f32>) {
-    let skin_w: Vec<f32> = mask_px
-        .iter()
-        .map(|&m| if m > threshold { m } else { 0.0 })
-        .collect();
-    let cov = box_blur_gray_2d(&skin_w, edge, radius);
-    (skin_w, cov)
-}
-
-/// Smooth silhouette-interior keep factor: 0.0 near silhouette edge (`cov <= low`), 1.0 inside (`cov >= high`).
-#[inline]
-pub(crate) fn smooth_edge_keep(cov: f32, low: f32, high: f32) -> f32 {
-    smoothstep(low, high, cov)
-}
 
 /// Gaussian edge-stop for steep sunlit-to-shadow luminance cliffs:
 /// returns 1.0 when `delta_y <= knee` and smoothly decays with width `sigma` above `knee`.

@@ -1,3 +1,7 @@
+#[cfg(test)]
+#[path = "resample_tests.rs"]
+mod tests;
+
 use anyhow::Result;
 use pm_ai::retouch_endpoint::SourceRgb;
 use pm_engine::Frame;
@@ -230,29 +234,30 @@ pub(crate) fn fit_frame_to(frame: Frame, target_w: u32, target_h: u32) -> Frame 
         xws.push(((fx - ix as f64) * 256.0).round() as u32);
     }
     let max_y = sh.saturating_sub(1);
-    for dy in 0..dh {
-        let fy = ((dy as f64 + 0.5) * sh as f64 / dh as f64 - 0.5).clamp(0.0, max_y as f64);
-        let iy = fy.floor() as usize;
-        let wy = ((fy - iy as f64) * 256.0).round() as u32;
-        let iwy = 256 - wy;
-        let row0 = iy * sw * 4;
-        let row1 = (iy + 1).min(max_y) * sw * 4;
-        let dst_row = dy * dw * 4;
-        for dx in 0..dw {
-            let wx = xws[dx];
-            let iwx = 256 - wx;
-            let p00 = row0 + x0s[dx];
-            let p10 = row0 + x1s[dx];
-            let p01 = row1 + x0s[dx];
-            let p11 = row1 + x1s[dx];
-            let d = dst_row + dx * 4;
-            for c in 0..4 {
-                let top = src[p00 + c] as u32 * iwx + src[p10 + c] as u32 * wx;
-                let bot = src[p01 + c] as u32 * iwx + src[p11 + c] as u32 * wx;
-                out[d + c] = ((top * iwy + bot * wy + 32768) >> 16) as u8;
+    out.par_chunks_exact_mut(dw * 4)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            let fy = ((dy as f64 + 0.5) * sh as f64 / dh as f64 - 0.5).clamp(0.0, max_y as f64);
+            let iy = fy.floor() as usize;
+            let wy = ((fy - iy as f64) * 256.0).round() as u32;
+            let iwy = 256 - wy;
+            let row0 = iy * sw * 4;
+            let row1 = (iy + 1).min(max_y) * sw * 4;
+            for dx in 0..dw {
+                let wx = xws[dx];
+                let iwx = 256 - wx;
+                let p00 = row0 + x0s[dx];
+                let p10 = row0 + x1s[dx];
+                let p01 = row1 + x0s[dx];
+                let p11 = row1 + x1s[dx];
+                let d = dx * 4;
+                for c in 0..4 {
+                    let top = src[p00 + c] as u32 * iwx + src[p10 + c] as u32 * wx;
+                    let bot = src[p01 + c] as u32 * iwx + src[p11 + c] as u32 * wx;
+                    dst_row[d + c] = ((top * iwy + bot * wy + 32768) >> 16) as u8;
+                }
             }
-        }
-    }
+        });
     Frame {
         width: w,
         height: h,

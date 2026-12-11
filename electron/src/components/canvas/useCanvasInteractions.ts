@@ -46,7 +46,7 @@ export interface UseCanvasInteractionsOptions {
   onLiquifyStrokeBegin?: () => void;
   onLiquifyDabs?: (
     dabs: Array<{
-      mode: 'push' | 'pushLeft' | 'reconstruct' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
+      mode: 'push' | 'pushLeft' | 'reconstruct' | 'smooth' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
       x: number;
       y: number;
       dx: number;
@@ -69,6 +69,7 @@ export interface UseCanvasInteractionsOptions {
     opacity: number;
     sourceOffset?: [number, number];
   }) => void;
+  onRepairAction?: (action: 'undo' | 'redo' | 'clear') => void;
   onPointColorPick: (nx: number, ny: number) => void;
   onCommitMaskGeometry: (geometry: CustomMaskGeometry) => void;
   onMaskColorPick: (nx: number, ny: number) => void;
@@ -106,6 +107,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     onLiquifyDabs,
     onLiquifyAction,
     onRepairStroke,
+    onRepairAction,
     onPointColorPick,
     onCommitMaskGeometry,
     onMaskColorPick,
@@ -137,6 +139,8 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
   const [repairSource, setRepairSource] = useState<[number, number] | null>(null);
   const [repairAlignedOffset, setRepairAlignedOffset] = useState<[number, number] | null>(null);
   const [repairSourceHint, setRepairSourceHint] = useState<string | null>(null);
+  const [pickingRepairSource, setPickingRepairSource] = useState(false);
+  const [altPressed, setAltPressed] = useState(false);
   const [repairDrag, setRepairDrag] = useState<{
     points: Array<[number, number]>;
     offset?: [number, number];
@@ -188,12 +192,21 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     if (!editorUi.repairAligned || canvasTool !== 'remove') {
       setRepairAlignedOffset(null);
     }
-  }, [editorUi.repairAligned, canvasTool]);
+    if (canvasTool !== 'remove' || editorUi.repairMode === 'spot') {
+      setPickingRepairSource(false);
+    }
+  }, [editorUi.repairAligned, editorUi.repairMode, canvasTool]);
   const [aiBoxDrag, setAiBoxDrag] = useState<{ start: [number, number]; end: [number, number] } | null>(null);
   const [maskDrag, setMaskDrag] = useState<MaskDragState>(null);
   const [spacePanning, setSpacePanning] = useState(false);
   const spacePanningRef = useRef(false);
   const liquifyCompareKeyHeldRef = useRef(false);
+  const onLiquifyActionRef = useRef(onLiquifyAction);
+  onLiquifyActionRef.current = onLiquifyAction;
+  const onRepairActionRef = useRef(onRepairAction);
+  onRepairActionRef.current = onRepairAction;
+  const onCanvasToolChangeRef = useRef(onCanvasToolChange);
+  onCanvasToolChangeRef.current = onCanvasToolChange;
   const liquifyDragRef = useRef<{
     lastX: number;
     lastY: number;
@@ -202,10 +215,10 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     lastTickMs: number;
   } | null>(null);
 
-  const liquifyRadiusNorm = Math.max(0.008, editorUi.liquifySize / 900);
-  const repairRadiusNorm = Math.max(0.005, editorUi.repairSize / 1000);
+  const liquifyRadiusNorm = Math.max(0.004, editorUi.liquifySize / 1000);
+  const repairRadiusNorm = Math.max(0.0012, editorUi.repairSize / 1600);
 
-  // Clean up liquify hold rAF loop when tool closes or unmounts
+  // Clean up liquify hold rAF loop when tool closes or unmounts (never depend on callback identity!)
   useEffect(() => {
     return () => {
       if (liquifyDragRef.current?.rafId != null) {
@@ -214,19 +227,24 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
       liquifyDragRef.current = null;
       spacePanningRef.current = false;
       setSpacePanning(false);
+      setAltPressed(false);
+      setPickingRepairSource(false);
       if (liquifyCompareKeyHeldRef.current) {
         liquifyCompareKeyHeldRef.current = false;
-        onLiquifyAction?.('compareEnd');
+        onLiquifyActionRef.current?.('compareEnd');
       }
     };
-  }, [canvasTool, onLiquifyAction]);
+  }, [canvasTool]);
 
-  // Tool hotkeys when Liquify or Remove tool is active:
-  // `[` / `]` brush size, `Shift+[` / `Shift+]` (`{`/`}`) pressure, `Space` temporary hand-pan,
-  // and Liquify-scoped `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`, `Ctrl+Y`, hold `\`, `Esc`, `Enter`.
+  // Tool hotkeys when Liquify, Remove, or AI brush is active:
+  // `[` / `]` brush size, `Shift+[` / `]` (`{`/`}`) pressure, `Space` temporary hand-pan,
+  // `Alt` live inverse/source-pick indicator, `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` / `Ctrl+Y`, `\`, `Esc`, `Enter`.
   useEffect(() => {
     if (canvasTool !== 'liquify' && canvasTool !== 'remove' && !aiBrushActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') {
+        setAltPressed(true);
+      }
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
 
@@ -241,14 +259,16 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
 
       if (e.key === '[' || e.key === ']') {
         e.preventDefault();
-        const delta = e.key === ']' ? 6 : -6;
+        const dir = e.key === ']' ? 1 : -1;
+        const delta = dir * 6;
         if (canvasTool === 'liquify') {
           onUpdateEditorUi({
-            liquifySize: Math.max(5, Math.min(200, editorUi.liquifySize + delta)),
+            liquifySize: Math.max(5, Math.min(240, editorUi.liquifySize + delta)),
           });
         } else if (canvasTool === 'remove') {
+          const step = editorUi.repairSize <= 20 ? dir * 2 : dir * 6;
           onUpdateEditorUi({
-            repairSize: Math.max(5, Math.min(120, editorUi.repairSize + delta)),
+            repairSize: Math.max(2, Math.min(150, editorUi.repairSize + step)),
           });
         } else if (aiPasserbyEraseBackActive) {
           onUpdateEditorUi({
@@ -269,6 +289,28 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         return;
       }
 
+      if (canvasTool === 'remove') {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+          e.preventDefault();
+          onRepairActionRef.current?.(e.shiftKey ? 'redo' : 'undo');
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
+          e.preventDefault();
+          onRepairActionRef.current?.('redo');
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          if (pickingRepairSource) {
+            setPickingRepairSource(false);
+          } else {
+            onCanvasToolChangeRef.current('none');
+          }
+          return;
+        }
+      }
+
       if (canvasTool === 'liquify') {
         if (e.key === '{' || e.key === '}') {
           e.preventDefault();
@@ -280,32 +322,32 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         }
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
           e.preventDefault();
-          onLiquifyAction?.(e.shiftKey ? 'redo' : 'undo');
+          onLiquifyActionRef.current?.(e.shiftKey ? 'redo' : 'undo');
           return;
         }
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'y') {
           e.preventDefault();
-          onLiquifyAction?.('redo');
+          onLiquifyActionRef.current?.('redo');
           return;
         }
         if (e.key === '\\' && !e.repeat) {
           e.preventDefault();
           if (!liquifyCompareKeyHeldRef.current) {
             liquifyCompareKeyHeldRef.current = true;
-            onLiquifyAction?.('compareStart');
+            onLiquifyActionRef.current?.('compareStart');
           }
           return;
         }
         if (e.key === 'Escape') {
           e.preventDefault();
-          onLiquifyAction?.('cancel');
-          onCanvasToolChange('none');
+          onLiquifyActionRef.current?.('cancel');
+          onCanvasToolChangeRef.current('none');
           return;
         }
         if (e.key === 'Enter') {
           e.preventDefault();
-          onLiquifyAction?.('commit');
-          onCanvasToolChange('none');
+          onLiquifyActionRef.current?.('commit');
+          onCanvasToolChangeRef.current('none');
           return;
         }
       }
@@ -319,14 +361,16 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     const releaseCompare = () => {
       if (liquifyCompareKeyHeldRef.current) {
         liquifyCompareKeyHeldRef.current = false;
-        onLiquifyAction?.('compareEnd');
+        onLiquifyActionRef.current?.('compareEnd');
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key === 'Alt') setAltPressed(false);
       if (e.code === 'Space') releaseSpace();
       if (e.key === '\\') releaseCompare();
     };
     const onBlur = () => {
+      setAltPressed(false);
       releaseSpace();
       releaseCompare();
     };
@@ -340,6 +384,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     };
   }, [
     canvasTool,
+    pickingRepairSource,
     aiBrushActive,
     aiObjectBrushActive,
     aiPasserbyEditActive,
@@ -351,8 +396,6 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     editorUi.aiPasserbyBrushSize,
     editorUi.aiPasserbyEraseBackSize,
     onUpdateEditorUi,
-    onLiquifyAction,
-    onCanvasToolChange,
   ]);
 
   const handleWheel = (e: React.WheelEvent) => {
@@ -433,12 +476,17 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
   };
 
   const onContextMenu = (e: React.MouseEvent) => {
-    if (activeTab === 'aiCreative' && editorUi.aiCreativeMode === 'object') {
+    if ((activeTab === 'aiCreative' && editorUi.aiCreativeMode === 'object') || pickingRepairSource) {
       e.preventDefault();
     }
   };
 
   const onMouseDown = (e: React.MouseEvent) => {
+    if (e.button === 1) {
+      e.preventDefault();
+      setPanDrag({ startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y });
+      return;
+    }
     if (activeTab === 'crop' && editorUi.cropStraightenTool && imageBoxRef.current && e.button === 0) {
       const box = imageBoxRef.current.getBoundingClientRect();
       if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
@@ -509,6 +557,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
           | 'push'
           | 'pushLeft'
           | 'reconstruct'
+          | 'smooth'
           | 'twirl'
           | 'pucker'
           | 'bloat'
@@ -518,7 +567,11 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
             ? 'pucker'
             : e.altKey && editorUi.liquifyTool === 'pucker'
               ? 'bloat'
-              : editorUi.liquifyTool;
+              : e.altKey && editorUi.liquifyTool === 'freeze'
+                ? 'thaw'
+                : e.altKey && editorUi.liquifyTool === 'thaw'
+                  ? 'freeze'
+                  : editorUi.liquifyTool;
         const dir =
           e.altKey && (editorUi.liquifyTool === 'twirl' || editorUi.liquifyTool === 'pushLeft')
             ? -1
@@ -564,20 +617,27 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
       if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
         const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
         const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
-        if (e.button !== 0) return;
-        if (e.altKey && (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch')) {
-          setRepairSource([nx, ny]);
-          setRepairAlignedOffset(null);
-          setRepairSourceHint(null);
+        if (e.button === 2 && pickingRepairSource) {
+          e.preventDefault();
+          setPickingRepairSource(false);
           return;
         }
-        if (editorUi.repairMode === 'stamp' && !repairSource) {
-          setRepairSourceHint('请先按住 Alt + 左键点击画布，设置仿制图章的取样源点');
+        if (e.button !== 0) return;
+        const canSetSource = editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch';
+        if (
+          canSetSource &&
+          (e.altKey || pickingRepairSource || (editorUi.repairMode === 'stamp' && !repairSource))
+        ) {
+          setRepairSource([nx, ny]);
+          setRepairAlignedOffset(null);
+          setPickingRepairSource(false);
+          setRepairSourceHint(null);
+          setToolHover([nx, ny]);
           return;
         }
         setRepairSourceHint(null);
         let offset: [number, number] | undefined = undefined;
-        if (repairSource && (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch')) {
+        if (repairSource && canSetSource) {
           if (editorUi.repairAligned && repairAlignedOffset) {
             offset = repairAlignedOffset;
           } else {
@@ -693,7 +753,11 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
                 ? 'pucker'
                 : drag.altKey && editorUi.liquifyTool === 'pucker'
                   ? 'bloat'
-                  : editorUi.liquifyTool;
+                  : drag.altKey && editorUi.liquifyTool === 'freeze'
+                    ? 'thaw'
+                    : drag.altKey && editorUi.liquifyTool === 'thaw'
+                      ? 'freeze'
+                      : editorUi.liquifyTool;
             const dir =
               drag.altKey && (editorUi.liquifyTool === 'twirl' || editorUi.liquifyTool === 'pushLeft')
                 ? -1
@@ -908,6 +972,11 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     splitPos,
     panDrag,
     spacePanning,
+    altPressed,
+    pickingRepairSource,
+    setPickingRepairSource,
+    hasAlignedOffset: Boolean(repairAlignedOffset),
+    resetRepairAlignedOffset: () => setRepairAlignedOffset(null),
     cropRotateDrag,
     straightenLine,
     maskHover,

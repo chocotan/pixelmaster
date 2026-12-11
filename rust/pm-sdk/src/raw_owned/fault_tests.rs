@@ -13,6 +13,8 @@ fn count(sdk: &Session) -> u64 {
         .model
         .lock()
         .unwrap()
+        .as_ref()
+        .unwrap()
         .execution_stats()
         .attempts()
 }
@@ -42,18 +44,28 @@ fn preview(sdk: &mut Session, params: &AdjustParams) -> Result<crate::RenderedFr
         },
     )
 }
+fn retained_pins(sdk: &Session) -> (Vec<(usize, u32, RawSourceStamp)>, u64, u64) {
+    let state = &sdk.sync.raw_owned;
+    let sources = state.accepted.iter().chain(state.replay.iter())
+        .map(|a| (Arc::as_ptr(&a.input) as usize, a.amount.to_bits(), a.lineage.accepted_stamp()))
+        .collect();
+    (sources, state.budget.host.used_bytes(), state.budget.disk.used_bytes())
+}
 pub(super) fn run(sdk: &mut Session, directory: &Path, photo: &Path) -> Result<Value> {
     let zero = accepted_frame(sdk, 0.)?;
+    let initial_pins = retained_pins(sdk);
     let initial_calls = count(sdk);
     let initial_stamp = sdk.engine.as_ref().unwrap().raw_source_stamp()?;
     let params = AdjustParams {
-        ai_denoise_amount: 100.,
+        // Exercise fresh replay allocation rather than a previously accepted amount's material.
+        ai_denoise_amount: 73.,
         ..Default::default()
     };
 
     sdk.cancel.cancel();
     assert!(preview(sdk, &params).is_err());
     sdk.cancel.reset();
+    ensure!(retained_pins(sdk) == initial_pins, "pre-cancel changed accepted/replay pins or leases");
     ensure!(
         sdk.engine.as_ref().unwrap().raw_source_stamp()? == initial_stamp
             && accepted_frame(sdk, 0.)? == zero,
@@ -72,6 +84,7 @@ pub(super) fn run(sdk: &mut Session, directory: &Path, photo: &Path) -> Result<V
         "expected real shared disk quota rejection: {disk_error}"
     );
     drop(disk);
+    ensure!(retained_pins(sdk) == initial_pins, "disk rejection changed accepted/replay pins or leases");
     ensure!(
         sdk.engine.as_ref().unwrap().raw_source_stamp()? == initial_stamp
             && accepted_frame(sdk, 0.)? == zero,
@@ -91,6 +104,7 @@ pub(super) fn run(sdk: &mut Session, directory: &Path, photo: &Path) -> Result<V
         "expected real shared host quota rejection: {host_error}"
     );
     drop(host);
+    ensure!(retained_pins(sdk) == initial_pins, "host rejection changed accepted/replay pins or leases");
     ensure!(
         sdk.engine.as_ref().unwrap().raw_source_stamp()? == initial_stamp
             && accepted_frame(sdk, 0.)? == zero,
@@ -125,6 +139,7 @@ pub(super) fn run(sdk: &mut Session, directory: &Path, photo: &Path) -> Result<V
             && accepted_frame(sdk, 0.)? == zero,
         "final publish reject changed old accepted frame"
     );
+    ensure!(retained_pins(sdk) == initial_pins, "final publish rejection changed accepted/replay pins or leases");
     let retry_error =
         crate::pipeline::run_with_renderer_retry(sdk, &Default::default(), |_| -> Result<()> {
             anyhow::bail!("injected renderer operation failure")
@@ -180,6 +195,7 @@ pub(super) fn run(sdk: &mut Session, directory: &Path, photo: &Path) -> Result<V
             face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
             body_slim_flows: Vec::new(),
+            body_shaping_materials: Vec::new(),
         });
         crate::pipeline::install_analysis(sdk, analysis.clone())?;
         preview(sdk, &Default::default())?;
@@ -230,7 +246,7 @@ pub(super) fn run(sdk: &mut Session, directory: &Path, photo: &Path) -> Result<V
                 + input.epoch.raw.byte_len
                 + u64::from(input.epoch.metadata.crop[2])
                     * u64::from(input.epoch.metadata.crop[3])
-                    * 8,
+                    * 16,
             u64::from(input.epoch.metadata.crop[2]) * u64::from(input.epoch.metadata.crop[3]) * 16,
         )
     };
@@ -268,6 +284,8 @@ pub(super) fn run(sdk: &mut Session, directory: &Path, photo: &Path) -> Result<V
         .owners
         .model
         .lock()
+        .unwrap()
+        .as_ref()
         .unwrap()
         .execution_stats()
         .attempts();

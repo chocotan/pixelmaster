@@ -19,7 +19,7 @@ import {
   stepUndo,
   type EditorHistoryState,
 } from '../state/history';
-import { defaultParamsForPhoto } from '../state/renderHelpers';
+import { defaultParamsForPhoto, hasAuxiliaryPhotoState } from '../state/renderHelpers';
 import {
   readActivePointColors,
   writeActivePointColors,
@@ -32,7 +32,6 @@ import { editorActions, editorStore, selectActivePhoto } from '../store/editorSt
 export interface UseHistoryAndSyncOptions {
   photoEpoch: React.MutableRefObject<number>;
   compareMode: 'none' | 'before' | 'split';
-  clearRegionTiles: () => void;
   setDcpProfilePath: (path: string | null) => void;
   commitState: (
     nextParams: AdjustParams,
@@ -55,7 +54,6 @@ export interface UseHistoryAndSyncOptions {
 export function useHistoryAndSync({
   photoEpoch,
   compareMode,
-  clearRegionTiles,
   setDcpProfilePath,
   commitState,
   scheduleRender,
@@ -101,7 +99,11 @@ export function useHistoryAndSync({
           }
           if (lastSt) editorActions.setLiquifyStatus(lastSt);
         }
-        clearRegionTiles();
+        const currentPhoto = selectActivePhoto(editorStore.getState());
+        if (currentPhoto) {
+          editorActions.bumpTargetEpochs([currentPhoto.path]);
+          void window.pixelmaster?.syncPrebakeInvalidate?.([currentPhoto.path]).catch(() => {});
+        }
         void scheduleRender(
           snapParams,
           snapCurves,
@@ -113,7 +115,7 @@ export function useHistoryAndSync({
         if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
       }
     },
-    [clearRegionTiles, compareMode, scheduleRender, photoEpoch],
+    [compareMode, scheduleRender, photoEpoch],
   );
 
   const applyHistoryTransition = useCallback(
@@ -274,6 +276,42 @@ export function useHistoryAndSync({
       return next;
     });
     editorActions.setSyncOpen(false);
+    const syncedPaths = targets
+      .map((idx) => s.photos[idx]?.path)
+      .filter((p): p is string => Boolean(p));
+    const nextEpochs = editorActions.bumpTargetEpochs(syncedPaths);
+    void window.pixelmaster?.syncPrebakeInvalidate?.(syncedPaths).catch(() => {});
+    const prebakeTargets = targets
+      .map((idx) => s.photos[idx])
+      .filter((p): p is PhotoRecord => Boolean(p))
+      .map((targetPhoto) => {
+        const synced = applySyncSettings(sourceRecord, targetPhoto, s.syncGroups);
+        return {
+          photoPath: synced.path,
+          targetEpoch: nextEpochs[synced.path] ?? 1,
+          paramsJson: JSON.stringify(synced.params),
+          curvesJson: JSON.stringify(synced.curves),
+          localCurvesJson: JSON.stringify(synced.localCurves ?? {}),
+          dcpProfilePath: synced.dcpProfilePath ?? null,
+          hasAuxiliaryState: hasAuxiliaryPhotoState(synced),
+        };
+      });
+    const hasCustomMasks = s.customMaskUi.active.some(Boolean);
+    const hasManualTools = Boolean(
+      s.liquifyStatus.active || s.repairStatus.active || (s.liquifyStatus.hasFreeze ?? false),
+    );
+    void window.pixelmaster
+      ?.syncPrebakeEnqueue?.({
+        projectEpoch: s.projectEpoch,
+        sourceParamsJson: JSON.stringify(sourceRecord.params),
+        sourceCurvesJson: JSON.stringify(sourceRecord.curves),
+        sourceLocalCurvesJson: JSON.stringify(sourceRecord.localCurves ?? {}),
+        sourceDcpProfilePath: sourceRecord.dcpProfilePath ?? null,
+        hasCustomMasks,
+        hasManualTools,
+        targets: prebakeTargets,
+      })
+      .catch(() => {});
     showToast(`已将修图配置同步至 ${targets.length} 张照片`);
   }, [showToast]);
 
@@ -321,8 +359,10 @@ export function useHistoryAndSync({
     const activePhoto = selectActivePhoto(s);
     const hadCustomMasks = s.customMaskUi.active.some(Boolean);
     const emptyUi = createDefaultCustomMaskUiState();
-    // Wipe any stale zoomed 100% tiles immediately so the reset preview displays with zero lag
-    clearRegionTiles();
+    if (activePhoto) {
+      editorActions.bumpTargetEpochs([activePhoto.path]);
+      void window.pixelmaster?.syncPrebakeInvalidate?.([activePhoto.path]).catch(() => {});
+    }
     editorActions.setCustomMaskUi(emptyUi);
     editorActions.setOverlayFrame(null);
     editorActions.setLocalCurves({});
@@ -364,7 +404,7 @@ export function useHistoryAndSync({
     } else {
       commitState(freshParams, defaultCurves(), true, '全部重置');
     }
-  }, [photoEpoch, clearRegionTiles, setDcpProfilePath, commitState]);
+  }, [photoEpoch, setDcpProfilePath, commitState]);
 
   // Global keyboard shortcuts (Undo / Redo / Sync / Hold \ Compare)
   const keyHoldPrevModeRef = useRef<'none' | 'split' | null>(null);

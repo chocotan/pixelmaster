@@ -80,15 +80,14 @@ pub(super) struct TextureUpload<'a> {
     pub format: wgpu::TextureFormat,
     pub bytes: &'a [u8],
 }
-pub(super) struct ConsumerGpu {
+pub(crate) struct ConsumerGpu {
     pipelines: Vec<(String, wgpu::ComputePipeline)>,
 }
 impl ConsumerGpu {
     pub fn new(ctx: &GpuContext) -> Result<Self> {
         ctx.check()?;
-        ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result = (|| {
+        let result = ctx.with_validation_and_oom_scope("consumer pipeline", |device, _| {
+            let cache = ctx.pipeline_cache();
             let mut pipelines = vec![];
             for (source, names) in super::actual_shader_sources()?.into_iter().zip([
                 &["init", "refine", "clean"][..],
@@ -96,40 +95,31 @@ impl ConsumerGpu {
                 &["up", "finish"][..],
                 &["mask_gather"][..],
             ]) {
-                let module = ctx
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some("bounded native moisture consumer"),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    });
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("bounded native moisture consumer"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
                 for entry in names {
                     pipelines.push((
                         entry.to_string(),
-                        ctx.device
-                            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                                label: Some(entry),
-                                layout: None,
-                                module: &module,
-                                entry_point: Some(entry),
-                                compilation_options: Default::default(),
-                                cache: None,
-                            }),
+                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some(entry),
+                            layout: None,
+                            module: &module,
+                            entry_point: Some(entry),
+                            compilation_options: Default::default(),
+                            cache,
+                        }),
                     ));
                 }
             }
             Ok(Self { pipelines })
-        })();
-        let validation = pollster::block_on(ctx.device.pop_error_scope());
-        let oom = pollster::block_on(ctx.device.pop_error_scope());
-        ensure!(
-            validation.is_none() && oom.is_none(),
-            "consumer pipeline error: {validation:?} {oom:?}"
-        );
-        ctx.check()?;
-        result
+        })?;
+        ctx.mark_pipeline_cache_dirty();
+        Ok(result)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    pub(super) fn render(
         &self,
         ctx: &GpuContext,
         pool: &mut TexturePool,

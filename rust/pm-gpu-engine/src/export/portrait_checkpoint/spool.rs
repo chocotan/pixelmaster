@@ -2,7 +2,6 @@ use super::input::byte_len;
 use crate::export::{SourceDescriptor, SourceReader, SourceWindow};
 use anyhow::{ensure, Result};
 use std::{
-    fs::File,
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
     time::SystemTime,
@@ -146,7 +145,7 @@ impl Drop for ByteSpool {
     }
 }
 #[cfg(test)]
-pub(super) fn unverified_cleanup(file: &File, path: &Path) -> bool {
+pub(super) fn unverified_cleanup(file: &std::fs::File, path: &Path) -> bool {
     let _ = (file, path);
     false
 }

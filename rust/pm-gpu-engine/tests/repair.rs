@@ -109,7 +109,7 @@ fn all_fixture_plans_fit_and_no_work_mutates_source_or_epoch() {
     );
 }
 #[test]
-fn maximum_plans_and_empty_clear_preserve_global_budget_and_epochs() {
+fn maximum_task_plans_and_composition_grants_preserve_epochs() {
     let diagnostic = pm_render_contract::RemoveDiagnostic {
         source_id: EPOCH.source_id,
         source_revision: EPOCH.source_revision,
@@ -141,7 +141,17 @@ fn maximum_plans_and_empty_clear_preserve_global_budget_and_epochs() {
     assert!(AcceptedRepairs::new(EPOCH, descriptor, &bundle.bytes).is_err());
     let composition = PreparedComposition::new(&accepted, [2048, 2048], 35.0).unwrap();
     assert_eq!(composition.resource_plan().total_bytes, 218104912);
-    assert!(PreparedComposition::new(&accepted, [3072, 3072], 35.0).is_err());
+    let larger = PreparedComposition::new(&accepted, [3072, 3072], 35.0).unwrap();
+    let required = larger.resource_plan().total_bytes;
+    assert!(required > MAX_TRACKED_BYTES);
+    let mut short = pm_gpu_engine::texture_pool::TexturePool::new(required - 1);
+    assert!(short.reserve_external(required).is_err());
+    assert_eq!(short.allocated_bytes(), 0);
+    let mut exact = pm_gpu_engine::texture_pool::TexturePool::new(required);
+    let charge = exact.reserve_external(required).unwrap();
+    assert_eq!(exact.allocated_bytes(), required);
+    drop(charge);
+    assert_eq!(exact.allocated_bytes(), 0);
     let rgba = vec![[0.25, 0.5, 0.75, 1.0]; 96 * 80];
     let source = LinearSource::new(cleared, 96, 80, &rgba).unwrap();
     let old = PreparedRepair::new(EPOCH, [96, 80], RepairTask::Preview([0, 0, 2, 2])).unwrap();

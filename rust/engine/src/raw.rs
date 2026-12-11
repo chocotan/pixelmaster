@@ -50,7 +50,7 @@ pub fn extract_thumb_jpeg(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AsShotWb {
     pub kelvin: f32,

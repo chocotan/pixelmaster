@@ -10,15 +10,26 @@ pub mod native_capi;
 
 pub mod analysis_cache;
 pub mod analyzer;
+pub mod analysis_models;
+pub mod body_condition_inputs;
+pub mod body_condition_v1;
 pub mod body_parser;
+pub mod body_shaping_local_v1;
+pub mod body_shaping_local_v1_inputs;
+pub mod body_shaping_materials;
+pub mod body_shaping_scene;
+pub mod body_shaping_v1;
+pub mod body_shaping_v1_inputs;
 pub mod depth;
 pub mod face_flow;
+pub mod inference_cancellation;
 pub mod inpaint;
 pub mod denoise;
 pub mod landmark;
 pub mod matting;
 pub mod model_manifest;
 pub mod model_paths;
+pub mod model_source;
 pub mod parser;
 pub mod passerby;
 pub mod pose;
@@ -45,6 +56,12 @@ pub struct Face {
     /// 106 dense landmarks (2d106det), same pixel space as bbox
     #[serde(default)]
     pub landmarks: Vec<[f32; 2]>,
+    /// Optional 194 dense cranial landmarks (142 primary + 52 forehead/temple extension).
+    #[serde(default)]
+    pub landmarks_194: Option<Vec<[f32; 2]>>,
+    /// Optional 3D head pose Euler angles `(pitch, yaw, roll)` in degrees from Stage-1 142 landmarks.
+    #[serde(default)]
+    pub pose_euler: Option<[f32; 3]>,
     /// robust per-face reference skin color in display RGB (0..1)
     #[serde(default)]
     pub skin_tone: [f32; 3],

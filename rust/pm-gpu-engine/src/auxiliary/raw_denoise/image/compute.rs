@@ -12,6 +12,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use pm_render_contract::{TensorDirection, TensorModel};
+use pm_render_contract::raw_timing::{measure, RawPhase, RawTimer};
 use std::path::Path;
 
 pub(super) fn scoped<T>(ctx: &GpuContext, compute: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -79,7 +80,8 @@ impl RawImagePlan {
         let result = (|| {
             guard(ctx, bridge, &job, &self.epoch, external)?;
             let memory = self.memory_plan()?;
-            let mut spool = F32Spool::create_with_disk(path, self.descriptor(), self.edge, disk)?;
+            let mut spool = measure(RawPhase::SpoolWrite, ||
+                F32Spool::create_with_disk(path, self.descriptor(), self.edge, disk))?;
             let mut cache = PredictionCache::new(executor, &self.epoch, self.cache_bytes);
             let mut stats = ImageStats {
                 gpu_peak_bytes: memory.gpu_bytes,
@@ -97,6 +99,7 @@ impl RawImagePlan {
             for window in self.windows() {
                 guard(ctx, bridge, &job, &self.epoch, external)?;
                 check_original(&self.epoch, original)?;
+                let prepare_timing = RawTimer::start(RawPhase::WindowPrepare);
                 let p = self.prepared(window)?;
                 let r = p.resource_plan();
                 let (mut resources, readback) = scoped(ctx, || {
@@ -105,6 +108,7 @@ impl RawImagePlan {
                     resources.begin(&ctx.device, &ctx.queue, key)?;
                     Ok((resources, readback))
                 })?;
+                prepare_timing.finish(true);
                 guard(ctx, bridge, &job, &self.epoch, external)?;
                 for tile in p.tile_indices() {
                     let t = self.transaction(&p, *tile, request)?;
@@ -114,9 +118,11 @@ impl RawImagePlan {
                     let ticket = bridge.begin_private_ticket(&job, t.clone())?;
                     scoped(ctx, || {
                         guard(ctx, bridge, &job, &self.epoch, external)?;
-                        pass.prepare(&ctx.device, &ctx.queue, &mut resources, key, *tile, raw)?;
+                        measure(RawPhase::WindowPrepare, ||
+                            pass.prepare(&ctx.device, &ctx.queue, &mut resources, key, *tile, raw))?;
                         let input = resources.model_input(key)?;
-                        let values = readback.read(ctx, input.buffer, input.byte_len)?;
+                        let values = measure(RawPhase::InputReadback, ||
+                            readback.read(ctx, input.buffer, input.byte_len))?;
                         guard(ctx, bridge, &job, &self.epoch, external)?;
                         let bundle = OwnedTensorBundle::pack(
                             &t,
@@ -141,27 +147,28 @@ impl RawImagePlan {
                             shape == [1, 3, 1024, 1024],
                             "RAW image prediction shape mismatch"
                         );
-                        pass.finish(&ctx.device, &ctx.queue, &mut resources, key, *tile, values)?;
+                        measure(RawPhase::OutputUpload, ||
+                            pass.finish(&ctx.device, &ctx.queue, &mut resources, key, *tile, values))?;
                         Ok(())
                     })?;
                     guard(ctx, bridge, &job, &self.epoch, external)?;
                     receipt = Some(bridge.checkpoint_private(&job, &[ticket])?);
                 }
-                let cleaned = scoped(ctx, || {
+                let cleaned = measure(RawPhase::Develop, || scoped(ctx, || {
                     guard(ctx, bridge, &job, &self.epoch, external)?;
                     pass.develop(&ctx.device, &ctx.queue, &mut resources, key)?;
                     let values = readback.read(ctx, resources.cleaned(key)?, r.cleaned_bytes)?;
                     guard(ctx, bridge, &job, &self.epoch, external)?;
                     Ok(values)
-                })?;
+                }))?;
                 guard(ctx, bridge, &job, &self.epoch, external)?;
-                spool.write_next(window, &cleaned)?;
+                measure(RawPhase::SpoolWrite, || spool.write_next(window, &cleaned))?;
                 guard(ctx, bridge, &job, &self.epoch, external)?;
                 stats.rois += 1;
                 stats.pixels_written += window.extent.pixels();
                 // GPU work is drained before this ROI's buffers/reservation are reused.
             }
-            spool.seal()?;
+            measure(RawPhase::SpoolWrite, || spool.seal())?;
             guard(ctx, bridge, &job, &self.epoch, external)?;
             let receipt = receipt.context("RAW image missing checkpoints")?;
             bridge.check_private_receipt(&job, &receipt)?;

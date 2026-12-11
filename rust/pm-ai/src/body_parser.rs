@@ -84,7 +84,7 @@ impl BodyParser {
         Ok(())
     }
 
-    fn from_session(session: Session) -> Result<Self> {
+    pub(crate) fn from_session(session: Session) -> Result<Self> {
         let calibration = contract::read_contract(&session)?;
         Ok(Self {
             session,
@@ -433,7 +433,12 @@ impl ParsedPersons {
                             if crop.is_none() {
                                 values[LocalToneSemantic::WholePerson as usize] = parts
                                     [crate::parser::SOFT_ALL_FACE]
-                                    .max(parts[crate::parser::SOFT_NECK]);
+                                    .max(parts[crate::parser::SOFT_NECK])
+                                    .max(parts[crate::parser::SOFT_HAIR]);
+                            } else {
+                                values[LocalToneSemantic::WholePerson as usize] =
+                                    values[LocalToneSemantic::WholePerson as usize]
+                                        .max(parts[crate::parser::SOFT_HAIR]);
                             }
                             merge_face(&mut values, parts, self.neck_owned[slot]);
                         }
@@ -609,6 +614,8 @@ fn merge_face(
     ] {
         values[semantic as usize] = value;
     }
+    values[LocalToneSemantic::Hair as usize] =
+        values[LocalToneSemantic::Hair as usize].max(parts[SOFT_HAIR]);
 }
 
 fn finalize_pixel(values: &mut [f32; LOCAL_TONE_SEMANTICS]) -> Result<()> {
@@ -889,7 +896,7 @@ mod tests {
                 0,
                 crate::parser::FaceMask {
                     rect: [0, 0, 1],
-                    soft_parts: vec![[200, 180, 160, 140, 200, 220, 230, 240, 100, 80]],
+                    soft_parts: vec![[200, 180, 160, 140, 200, 220, 230, 240, 100, 80, 0]],
                     width: 1,
                     height: 1,
                 },
@@ -962,9 +969,28 @@ mod tests {
                 [LOCAL_TONE_CHANNELS + base + LocalToneSemantic::Clothes as usize],
             0
         );
-        assert_eq!(
-            result.local_tone_bank[LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL],
-            255
-        );
+        assert_eq!(result.local_tone_bank[LOCAL_TONE_CHANNELS + BACKGROUND_CHANNEL], 255);
+    }
+
+    #[test]
+    fn segnext_hair_augments_body_parser_without_person_clamp() {
+        let mut parsed = ParsedPersons::empty(1, 1);
+        // BodyParser predicts faint hair & person (e.g. thin flyaway strand), while SegNeXt finds strong hair (220).
+        parsed.crops[0] = Some(crop([0, 0, 1, 1], [-20.0, -20.0, -2.0, -2.0], 26));
+        parsed
+            .set_face_mask(
+                0,
+                crate::parser::FaceMask {
+                    rect: [0, 0, 1],
+                    soft_parts: vec![[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 220]],
+                    width: 1,
+                    height: 1,
+                },
+                true,
+            )
+            .unwrap();
+        let result = parsed.finish().unwrap();
+        assert_eq!(result.local_tone_bank[LocalToneSemantic::Hair as usize], 220);
+        assert_eq!(result.local_tone_bank[LocalToneSemantic::WholePerson as usize], 220);
     }
 }

@@ -25,6 +25,43 @@ pub fn shader_from_components(base: &str, bounds: &str) -> String {
     source
 }
 
+#[derive(Clone)]
+pub(crate) struct SourceBoundsPipeline {
+    pipeline: wgpu::ComputePipeline,
+    zero_warp: wgpu::Texture,
+    zero_mask: wgpu::Texture,
+}
+impl SourceBoundsPipeline {
+    pub(crate) fn new(device: &wgpu::Device) -> Result<Self> {
+        Self::new_cached(device, None)
+    }
+    pub(crate) fn new_cached(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self> {
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("S1 all-tap bounds production composition"),
+            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("S1 integer bounds reduction"), layout: None, module: &module,
+            entry_point: Some("bounds_main"), compilation_options: Default::default(), cache,
+        });
+        if let Some(error) = pollster::block_on(device.pop_error_scope()) { anyhow::bail!("S1 bounds shader: {error}"); }
+        let zero = |format| device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("S1 bounds absent sidecar"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        });
+        Ok(Self {
+            pipeline,
+            zero_warp: zero(wgpu::TextureFormat::Rg32Float),
+            zero_mask: zero(wgpu::TextureFormat::Rgba8Unorm),
+        })
+    }
+}
+
 pub struct SourceBoundsGpu<'a> {
     device: &'a wgpu::Device,
     pipeline: wgpu::ComputePipeline,
@@ -33,31 +70,34 @@ pub struct SourceBoundsGpu<'a> {
 }
 impl<'a> SourceBoundsGpu<'a> {
     pub fn new(device: &'a wgpu::Device) -> Result<Self> {
-        device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("S1 all-tap bounds production composition"),
-            source: wgpu::ShaderSource::Wgsl(shader_source().into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("S1 integer bounds reduction"), layout: None, module: &module,
-            entry_point: Some("bounds_main"), compilation_options: Default::default(), cache: None,
-        });
-        if let Some(error) = pollster::block_on(device.pop_error_scope()) { anyhow::bail!("S1 bounds shader: {error}"); }
-        let zero = |format| device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("S1 bounds absent sidecar"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-            format, usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
-        });
-        Ok(Self { device, pipeline,
-            zero_warp: zero(wgpu::TextureFormat::Rg32Float), zero_mask: zero(wgpu::TextureFormat::Rgba8Unorm) })
+        Ok(Self::from_pipeline(device, &SourceBoundsPipeline::new(device)?))
+    }
+    pub(crate) fn from_pipeline(device: &'a wgpu::Device, cached: &SourceBoundsPipeline) -> Self {
+        Self {
+            device,
+            pipeline: cached.pipeline.clone(),
+            zero_warp: cached.zero_warp.clone(),
+            zero_mask: cached.zero_mask.clone(),
+        }
     }
     pub fn preflight(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
         source: SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
+        self.preflight_inner(ctx, pool, domain, source, warp, mask, budget, cancelled, true)
+    }
+    /// Variant for callers whose `warp` and `mask` sidecars already reside inside `pool`.
+    pub(crate) fn preflight_pooled(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
+        source: SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
+        self.preflight_inner(ctx, pool, domain, source, warp, mask, budget, cancelled, false)
+    }
+    fn preflight_inner(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
+        source: SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool, count_external_sidecars: bool) -> Result<SourceWindowBinding<'a>> {
         validate_owners(self.device, warp, mask)?;
         let warp = warp.map(|r| r.legacy()); let mask = mask.map(|r| r.legacy());
         domain.validate_source(source)?;
-        let words = self.reduce(ctx, pool, &domain, full_window(domain.mip)?, warp, mask, budget, cancelled)?;
+        let words = self.reduce(ctx, pool, &domain, full_window(domain.mip)?, warp, mask, budget, cancelled, count_external_sidecars)?;
         ensure!(words[4] > 0 && words[5] == 0, "S1 empty/invalid full-mip tap bounds");
         let lo = [words[0], words[1]];
         let hi = [words[2], words[3]];
@@ -77,11 +117,11 @@ impl<'a> SourceBoundsGpu<'a> {
         let warp = warp.map(|r| r.legacy()); let mask = mask.map(|r| r.legacy());
         binding.validate_resources(&ctx.device, warp, mask)?;
         window.validate(binding.descriptor.extent)?;
-        Ok(self.reduce(ctx, pool, &binding.domain, window, warp, mask, budget, cancelled)?[5])
+        Ok(self.reduce(ctx, pool, &binding.domain, window, warp, mask, budget, cancelled, true)?[5])
     }
     fn reduce(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: &GeometryWindowDomain,
         window: SourceWindow, warp: Option<GeometryTexture<'_>>, mask: Option<GeometryTexture<'_>>,
-        budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<[u32; 8]> {
+        budget: SourceWindowBudget, cancelled: &AtomicBool, count_external_sidecars: bool) -> Result<[u32; 8]> {
         ensure!(std::ptr::eq(&ctx.device, self.device), "S1 bounds factory belongs to a different device");
         ctx.check()?; check_cancel(cancelled)?; domain.validate()?;
         let limit = ctx.device.limits().max_compute_workgroups_per_dimension;
@@ -89,7 +129,8 @@ impl<'a> SourceBoundsGpu<'a> {
         // Counts must not wrap even on all-FX Catmull paths (at most 116 source_at calls/pixel).
         ensure!(u64::from(domain.render_extent[0]) * u64::from(domain.render_extent[1]) <= u64::from(u32::MAX) / 128,
             "S1 bounds tap counter would overflow; shrink render core");
-        let _reservation = Reservation::new(pool, BOUNDS_GPU_BYTES + sidecar_bytes(warp, mask), BOUNDS_HOST_BYTES, budget)?;
+        let external_sidecars = if count_external_sidecars { sidecar_bytes(warp, mask) } else { 0 };
+        let _reservation = Reservation::new(pool, BOUNDS_GPU_BYTES + external_sidecars, BOUNDS_HOST_BYTES, budget)?;
         let flow = warp.map_or(&self.zero_warp, |r| r.texture);
         let person = mask.map_or(&self.zero_mask, |r| r.texture);
         for (texture, format) in [(flow, wgpu::TextureFormat::Rg32Float), (person, wgpu::TextureFormat::Rgba8Unorm)] {

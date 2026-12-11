@@ -1,6 +1,13 @@
+import { isPointerActive } from './interactionTrace';
+
 type RenderRequest = {
-  kind: 'preview' | 'region';
+  kind: 'compare' | 'preview' | 'region';
   epoch: number;
+  isCurrent?: () => boolean;
+  /** True for long-running background settled renders that interactive edits may preempt. */
+  preemptible?: boolean;
+  /** True explicitly preempts; false retains the in-flight producer despite foreground priority. */
+  preemptInFlight?: boolean;
   run: () => Promise<void>;
   onError?: (error: unknown) => void;
   onDrop?: () => void;
@@ -12,6 +19,9 @@ export function createRenderScheduler(
   onCancelInFlight?: () => void,
 ) {
   let inFlight = false;
+  let inFlightKind: 'compare' | 'preview' | 'region' | null = null;
+  let inFlightPreemptible = false;
+  let inFlightCancelled = false;
   let pending: RenderRequest | null = null;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -22,10 +32,13 @@ export function createRenderScheduler(
       while (pending) {
         const request = pending;
         pending = null;
-        if (request.epoch !== getEpoch()) {
+        if (request.epoch !== getEpoch() || request.isCurrent?.() === false) {
           request.onDrop?.();
           continue;
         }
+        inFlightKind = request.kind;
+        inFlightPreemptible = Boolean(request.preemptible);
+        inFlightCancelled = false;
         try {
           await request.run();
         } catch (error) {
@@ -34,10 +47,17 @@ export function createRenderScheduler(
             continue;
           }
           if (request.epoch === getEpoch()) request.onError?.(error);
+        } finally {
+          inFlightKind = null;
+          inFlightPreemptible = false;
+          inFlightCancelled = false;
         }
       }
     } finally {
       inFlight = false;
+      inFlightKind = null;
+      inFlightPreemptible = false;
+      inFlightCancelled = false;
       onIdle();
     }
   }
@@ -47,14 +67,36 @@ export function createRenderScheduler(
     settleTimer = null;
   }
 
+  function preemptHeavy() {
+    cancelSettled();
+    if (inFlight && inFlightPreemptible && !inFlightCancelled) {
+      inFlightCancelled = true;
+      onCancelInFlight?.();
+    }
+  }
+
   return {
     enqueue(request: RenderRequest) {
-      if (request.epoch !== getEpoch()) {
+      if (request.epoch !== getEpoch() || request.isCurrent?.() === false) {
         request.onDrop?.();
         return;
       }
-      // A tile must never displace a pending preview of the current photo.
-      if (request.kind === 'region' && pending?.kind === 'preview' && pending.epoch === request.epoch) {
+      if (pending && (pending.epoch !== getEpoch() || pending.isCurrent?.() === false)) {
+        const obsolete = pending;
+        pending = null;
+        obsolete.onDrop?.();
+      }
+      // A tile must never displace a pending preview or compare of the current photo;
+      // a normal preview must never displace an interactive compare request.
+      if (
+        request.kind === 'region' &&
+        (pending?.kind === 'preview' || pending?.kind === 'compare') &&
+        pending.epoch === request.epoch
+      ) {
+        request.onDrop?.();
+        return;
+      }
+      if (request.kind === 'preview' && pending?.kind === 'compare' && pending.epoch === request.epoch) {
         request.onDrop?.();
         return;
       }
@@ -62,22 +104,33 @@ export function createRenderScheduler(
         pending.onDrop?.();
       }
       pending = request;
-      // NEVER cancel an in-flight preview render on the same photo: Halide cannot
-      // abort mid-kernel, so late cancellation only discards a completed frame and
-      // starves the viewport into a 0 FPS freeze during continuous slider dragging.
-      // Instead, let the in-flight frame paint and immediately drain `pending` next.
-      // `onCancelInFlight` is reserved for photo switches (`clear()`).
+      if (
+        inFlight &&
+        inFlightPreemptible &&
+        request.preemptInFlight !== false &&
+        (request.preemptInFlight ||
+          !request.preemptible ||
+          request.kind === 'compare' ||
+          (request.kind === 'preview' && inFlightKind === 'region')) &&
+        !inFlightCancelled
+      ) {
+        inFlightCancelled = true;
+        onCancelInFlight?.();
+      }
       void drain();
     },
     cancelSettled,
-    settle(epoch: number, render: () => void, delayMs = 140) {
+    preemptHeavy,
+    settle(epoch: number, render: () => void, delayMs = 550) {
       if (epoch !== getEpoch()) return;
       cancelSettled();
-      settleTimer = setTimeout(() => {
-        if (epoch !== getEpoch()) return;
+      const finish = () => {
+        if (epoch !== getEpoch()) { settleTimer = null; return; }
+        if (isPointerActive()) { settleTimer = setTimeout(finish, 80); return; }
         settleTimer = null;
         render();
-      }, delayMs);
+      };
+      settleTimer = setTimeout(finish, delayMs);
     },
     clear() {
       const prev = pending;

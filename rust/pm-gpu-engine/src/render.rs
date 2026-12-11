@@ -2,6 +2,7 @@ use super::*;
 use crate::graph::node::{NodeId, NodeRoi};
 mod source;
 pub(crate) mod hdr;
+pub(crate) mod retouch;
 use anyhow::ensure;
 
 impl WgpuRenderEngine {
@@ -66,25 +67,28 @@ impl WgpuRenderEngine {
         portrait.validate()?;
         crate::uniforms::local::validate_records(records)?;
         self.context.check()?;
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let mut inner = pm_render_contract::span_timing::measure("wgpu.innerLock", "backend.wgpu", || {
+            self.inner
+                .lock()
+                .map_err(|_| anyhow!("GPU renderer state poisoned"))
+        })?;
         if inner.source.is_none() {
             anyhow::bail!("no source loaded");
         }
         if inner.core.is_none() {
-            let previous = inner.pool.pipeline_asset_bytes();
-            let total = previous
-                .checked_add(crate::core_pipeline::CorePipeline::IMMUTABLE_ASSET_BYTES)
-                .ok_or_else(|| anyhow!("pipeline asset reservation overflow"))?;
-            inner.pool.reserve_pipeline_assets(total)?;
-            let candidate = crate::core_pipeline::CorePipeline::new(&self.context.device)
-                .and_then(|core| { self.context.check()?; Ok(core) });
+            let delta = crate::core_pipeline::CorePipeline::IMMUTABLE_ASSET_BYTES;
+            inner.pool.reserve_pipeline_asset_delta(delta)?;
+            let cache = self.context.pipeline_cache();
+            let candidate = self.context.with_validation_scope("CorePipeline", |device, _| {
+                crate::core_pipeline::CorePipeline::new_cached(device, cache)
+            });
             match candidate {
-                Ok(core) => inner.core = Some(core),
+                Ok(core) => {
+                    self.context.mark_pipeline_cache_dirty();
+                    inner.core = Some(core);
+                }
                 Err(error) => {
-                    inner.pool.reserve_pipeline_assets(previous)?;
+                    inner.pool.rollback_pipeline_asset_delta(delta);
                     return Err(error);
                 }
             }
@@ -107,8 +111,8 @@ impl WgpuRenderEngine {
             canvas_height: params.geometry.canvas_size[1],
             mip: 0,
         });
-        if let Some(roi) = roi {
-            return core.as_mut().unwrap().render_with_local_roi(
+        let frame_res = if let Some(roi) = roi {
+            core.as_mut().unwrap().render_with_local_roi(
                 &self.context,
                 pool,
                 graph,
@@ -121,31 +125,41 @@ impl WgpuRenderEngine {
                 local_color,
                 portrait,
                 roi,
-            );
+            )
+        } else {
+            core.as_mut().unwrap().render_with_local(
+                &self.context,
+                pool,
+                graph,
+                staging,
+                source.as_ref().unwrap(),
+                params,
+                curves,
+                sidecars,
+                records,
+                local_color,
+                portrait,
+            )
+        };
+        {
+            let _post_span = pm_render_contract::span_timing::SpanTimer::start("wgpu.postRender", "backend.wgpu");
+            graph.cache.submitted();
+            drop(inner);
+            self.sync_gpu_budget();
+            self.context.maybe_save_pipeline_cache();
         }
-        core.as_mut().unwrap().render_with_local(
-            &self.context,
-            pool,
-            graph,
-            staging,
-            source.as_ref().unwrap(),
-            params,
-            curves,
-            sidecars,
-            records,
-            local_color,
-            portrait,
-        )
+        frame_res
     }
 
     pub fn render_preview_rgba(&self, width: u32, height: u32) -> Result<GpuFrame> {
         RenderExtent::preview(width, height)?;
         self.context.check()?;
         let started = std::time::Instant::now();
-        let mut inner = self
-            .inner
-            .lock()
-            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let mut inner = pm_render_contract::span_timing::measure("wgpu.innerLock", "backend.wgpu", || {
+            self.inner
+                .lock()
+                .map_err(|_| anyhow!("GPU renderer state poisoned"))
+        })?;
         let (input, mip, encoding) = self.preview_texture(&mut inner, width, height)?;
         let output = inner.acquire(
             &self.context.device,
@@ -181,6 +195,7 @@ impl WgpuRenderEngine {
                 height,
             )
         })();
+        inner.graph.cache.submitted();
         inner.pool.recycle(output);
         let staging_bytes = inner.staging.allocated_bytes();
         inner.pool.reserve_staging(staging_bytes)?;

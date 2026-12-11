@@ -62,8 +62,16 @@ impl UnificationPass {
         output_format: wgpu::TextureFormat,
         arithmetic: NativeArithmetic,
     ) -> Result<Self> {
+        Self::with_output_format_and_arithmetic_cached(device, output_format, arithmetic, None)
+    }
+    pub fn with_output_format_and_arithmetic_cached(
+        device: &wgpu::Device,
+        output_format: wgpu::TextureFormat,
+        arithmetic: NativeArithmetic,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self> {
         let source = shader_source_with_arithmetic(output_format, arithmetic)?;
-        let surface = SurfacePass::with_arithmetic(device, arithmetic)?;
+        let surface = SurfacePass::with_arithmetic_cached(device, arithmetic, cache)?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("native S3 unification"),
@@ -83,7 +91,7 @@ impl UnificationPass {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             })
         });
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {

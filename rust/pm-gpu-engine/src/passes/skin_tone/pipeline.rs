@@ -1,6 +1,6 @@
 //! Format variants share one binding contract; only the storage boundary changes.
 use crate::GpuContext;
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, Result};
 
 pub(super) struct Variant {
     pub pipeline: wgpu::ComputePipeline,
@@ -27,49 +27,42 @@ impl Pipelines {
 }
 fn family(context: &GpuContext, format: wgpu::TextureFormat) -> Result<[Variant; 2]> {
     context.check()?;
-    let device = &context.device;
     let raw = include_str!("../../shaders/s4_skin_tone.wgsl");
     let source = if format == wgpu::TextureFormat::Rgba16Float {
         crate::passes::precision::nearest_even_fp16(raw, "output")
     } else {
         raw.replace("rgba16float,write", "rgba32float,write")
     };
-    device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-    device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("S4 native color / selected output precision"),
-        source: wgpu::ShaderSource::Wgsl(source.into()),
-    });
-    let build = |full| {
-        let entries = layout_entries(full, format);
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("S4 skin layout"),
-            entries: &entries,
+    let variants = context.with_validation_and_oom_scope(&format!("S4 {format:?}"), |device, _| {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("S4 native color / selected output precision"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("S4 skin pipeline layout"),
-            bind_group_layouts: &[&layout],
-            push_constant_ranges: &[],
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("S4 skin color"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some(if full { "main" } else { "curves_only" }),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        Variant { pipeline, layout }
-    };
-    let variants = [build(false), build(true)];
-    device.poll(wgpu::Maintain::Wait);
-    let validation = pollster::block_on(device.pop_error_scope());
-    let memory = pollster::block_on(device.pop_error_scope());
-    ensure!(
-        validation.is_none() && memory.is_none(),
-        "S4 {format:?} initialization failed: {validation:?} {memory:?}"
-    );
-    context.check()?;
+        let cache = context.pipeline_cache();
+        let build = |full| {
+            let entries = layout_entries(full, format);
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("S4 skin layout"),
+                entries: &entries,
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("S4 skin pipeline layout"),
+                bind_group_layouts: &[&layout],
+                push_constant_ranges: &[],
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("S4 skin color"),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(if full { "main" } else { "curves_only" }),
+                compilation_options: Default::default(),
+                cache,
+            });
+            Variant { pipeline, layout }
+        };
+        Ok([build(false), build(true)])
+    })?;
+    context.mark_pipeline_cache_dirty();
     Ok(variants)
 }
 fn layout_entries(full: bool, format: wgpu::TextureFormat) -> Vec<wgpu::BindGroupLayoutEntry> {

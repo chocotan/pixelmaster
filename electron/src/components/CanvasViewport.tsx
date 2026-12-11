@@ -1,18 +1,20 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { FolderOpen, ImagePlus, Sparkles } from 'lucide-react';
+import type { RenderVersion } from '../../electron-src/renderProtocol';
 import type {
   AiCreativeRuntimeState,
   CanvasToolMode,
   CropSettings,
-  RegionFrame,
   RenderFrame,
 } from '../types/editor';
 import type { CustomMaskGeometry } from '../state/customMasks';
-import { displayStraightenDeg, sourceRectToDisplayRect } from '../state/cropMath';
-import { isDefaultUncroppedRect } from '../state/renderHelpers';
 import { THEME_CHANGE_EVENT } from '../state/theme';
 import type { LiquifyAction } from '../hooks/useManualTools';
+import { beginInteraction, interactionPhotoEpoch, isTracePending, markInteraction, markTraceUiPaint, visualTraceId } from '../state/interactionTrace';
+import type { RepairStrokePayload } from '../services/nativeClient';
 import { editorActions, useEditorStore } from '../store/editorStore';
+import type { AtomicPresenter } from '../viewport/AtomicPresenter';
+import { croppedCanvasSize, uncroppedCanvasSize } from '../viewport/viewMath';
 import { CropOverlay } from './canvas/CropOverlay';
 import { AiCreativeOverlay } from './canvas/AiCreativeOverlay';
 import { MaskAndBrushOverlay } from './canvas/MaskAndBrushOverlay';
@@ -23,24 +25,21 @@ import {
   TopRightPresets,
 } from './canvas/FloatingToolbars';
 import { useCanvasInteractions } from './canvas/useCanvasInteractions';
+import { createPresentationAck } from './canvas/presentationAck';
 import {
-  drawViewportCanvas,
+  drawPresentedSnapshot,
+  disposeViewportGl,
   type GlState,
-  type LiveGpuBlend,
   type LiveGpuColorDelta,
-  type LiveGpuCropPreview,
-  type LiveGpuPreview,
   type LiveGpuWarpGrid,
 } from './canvas/webglRenderer';
-export type { LiveGpuBlend, LiveGpuColorDelta, LiveGpuPreview, LiveGpuWarpGrid };
+export type { LiveGpuColorDelta, LiveGpuWarpGrid };
 
 interface CanvasViewportProps {
+  presenter: AtomicPresenter;
   afterFrame: RenderFrame | null;
-  afterFrameCrop?: CropSettings | null;
   beforeFrame: RenderFrame | null;
-  regionTiles: RegionFrame[];
-  beforeRegionFrame: RegionFrame | null;
-  liveGpuPreview?: LiveGpuPreview | null;
+  targetVersion?: RenderVersion;
   compareMode: 'none' | 'before' | 'split';
   crop: CropSettings;
   photoExtent?: { width: number; height: number } | null;
@@ -63,7 +62,7 @@ interface CanvasViewportProps {
   onLiquifyStrokeBegin?: () => void;
   onLiquifyDabs?: (
     dabs: Array<{
-      mode: 'push' | 'pushLeft' | 'reconstruct' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
+      mode: 'push' | 'pushLeft' | 'reconstruct' | 'smooth' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
       x: number;
       y: number;
       dx: number;
@@ -87,6 +86,7 @@ interface CanvasViewportProps {
     sourceOffset?: [number, number];
   }) => void;
   onRepairAction?: (action: 'undo' | 'redo' | 'clear') => void;
+  pendingRepairStroke?: RepairStrokePayload | null;
   onPointColorPick: (nx: number, ny: number) => void;
   onCommitMaskGeometry: (geometry: CustomMaskGeometry) => void;
   onMaskColorPick: (nx: number, ny: number) => void;
@@ -99,12 +99,10 @@ interface CanvasViewportProps {
 }
 
 export const CanvasViewport: React.FC<CanvasViewportProps> = ({
+  presenter,
   afterFrame,
-  afterFrameCrop = null,
   beforeFrame,
-  regionTiles,
-  beforeRegionFrame,
-  liveGpuPreview = null,
+  targetVersion,
   compareMode,
   crop,
   photoExtent = null,
@@ -129,6 +127,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onLiquifyAction,
   onRepairStroke,
   onRepairAction,
+  pendingRepairStroke = null,
   onPointColorPick,
   onCommitMaskGeometry,
   onMaskColorPick,
@@ -148,11 +147,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const zoom = useEditorStore((s) => s.zoom);
   const pan = useEditorStore((s) => s.pan);
   const photoLoading = useEditorStore((s) => s.photoLoading);
-  const loadingThumbUrl = useEditorStore((s) => s.loadingThumbUrl);
+  const photoStage = useEditorStore((s) => s.photoStage);
   const presets = useEditorStore((s) => s.presets);
   const editorUi = useEditorStore((s) => s.editorUi);
   const liquifyStatus = useEditorStore((s) => s.liquifyStatus);
-  const liquifyMeshGrid = useEditorStore((s) => s.liquifyMeshGrid);
   const repairStatus = useEditorStore((s) => s.repairStatus);
   const { updateEditorUi: onUpdateEditorUi, setZoom: onZoomChange, setPan: onPanChange } =
     editorActions;
@@ -172,9 +170,70 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     canvasTool === 'none' &&
     activeTab !== 'crop';
 
-  const primaryFrame = compareMode === 'before' && beforeFrame ? beforeFrame : afterFrame;
-  const srcW = sourceDimensions?.width ?? primaryFrame?.width ?? 1000;
-  const srcH = sourceDimensions?.height ?? primaryFrame?.height ?? 1000;
+  const [presenterTick, setPresenterTick] = useState(0);
+  const paintCanvasRef = useRef<(committedAt: number) => void>(() => {});
+  const isPaintingRef = useRef(false);
+  const presented = presenter.getPresented();
+  const staged = presenter.getStaged();
+  const lastSlotRefs = useRef({
+    after: presented.afterViewport,
+    neutral: presented.neutralBefore,
+    uncropped: presented.uncroppedOverview,
+    overlay: presented.overlayMask,
+    stagedAfter: staged.after,
+    stagedNeutral: staged.neutral,
+    stagedUncropped: staged.uncropped,
+    stagedOverlay: staged.overlay,
+  });
+  lastSlotRefs.current = {
+    after: presented.afterViewport,
+    neutral: presented.neutralBefore,
+    uncropped: presented.uncroppedOverview,
+    overlay: presented.overlayMask,
+    stagedAfter: staged.after,
+    stagedNeutral: staged.neutral,
+    stagedUncropped: staged.uncropped,
+    stagedOverlay: staged.overlay,
+  };
+  useEffect(
+    () =>
+      presenter.subscribe(() => {
+        if (isPaintingRef.current) return;
+        const next = presenter.getPresented();
+        const nextStaged = presenter.getStaged();
+        const prev = lastSlotRefs.current;
+        const textureSlotsChanged =
+          next.afterViewport !== prev.after ||
+          next.neutralBefore !== prev.neutral ||
+          next.uncroppedOverview !== prev.uncropped ||
+          next.overlayMask !== prev.overlay ||
+          nextStaged.after !== prev.stagedAfter ||
+          nextStaged.neutral !== prev.stagedNeutral ||
+          nextStaged.uncropped !== prev.stagedUncropped ||
+          nextStaged.overlay !== prev.stagedOverlay;
+        if (!textureSlotsChanged) {
+          paintCanvasRef.current(performance.now());
+          return;
+        }
+        setPresenterTick((t) => t + 1);
+      }),
+    [presenter],
+  );
+  const displayCropEditing = presented.view?.cropEditing ?? activeTab === 'crop';
+  const displayCompare = presented.view?.compareMode ?? compareMode;
+  const afterDisplaySlot = presented.afterViewport;
+  const neutralDisplaySlot = presented.neutralBefore;
+  const primarySlot = displayCompare === 'before' ? neutralDisplaySlot
+    : displayCropEditing ? presented.uncroppedOverview : afterDisplaySlot;
+  const hasRenderablePhoto = Boolean(primarySlot || staged.after || staged.neutral || staged.uncropped);
+  const processing = useSyncExternalStore(presenter.subscribe, presenter.getProcessing);
+  const logicalSize = primarySlot?.fullSize ?? photoExtent ?? (sourceDimensions
+    ? (activeTab === 'crop' ? uncroppedCanvasSize : croppedCanvasSize)(sourceDimensions, crop)
+    : presenter.getTarget().canvasSize);
+  const frameW = logicalSize.width;
+  const frameH = logicalSize.height;
+  const srcW = sourceDimensions?.width ?? frameW;
+  const srcH = sourceDimensions?.height ?? frameH;
 
   useEffect(() => {
     const el = containerRef.current;
@@ -194,11 +253,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   }, [onViewportSize]);
 
   useEffect(() => {
-    if (!primaryFrame) {
+    if (!hasRenderablePhoto) {
+      lastPaintedRef.current.snapshot = null;
+      if (glStateRef.current) disposeViewportGl(glStateRef.current);
       glStateRef.current = null;
       glFailedRef.current = false;
     }
-  }, [primaryFrame]);
+  }, [hasRenderablePhoto]);
 
   const releaseHoldBefore = useRef<() => void>(() => {});
   releaseHoldBefore.current = () => {
@@ -223,7 +284,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const aspectSrc =
       photoExtent && photoExtent.width > 0 && photoExtent.height > 0
         ? photoExtent
-        : primaryFrame;
+        : hasRenderablePhoto
+          ? { width: frameW, height: frameH }
+          : null;
     if (!aspectSrc || !containerSize) return null;
     const availW = Math.max(1, containerSize.width - 24);
     const availH = Math.max(1, containerSize.height - 24);
@@ -236,7 +299,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       width: dispW,
       height: dispH,
     };
-  }, [photoExtent, primaryFrame, containerSize, zoom, pan.x, pan.y]);
+  }, [photoExtent, hasRenderablePhoto, frameW, frameH, containerSize, zoom, pan.x, pan.y]);
 
   const ix = useCanvasInteractions({
     containerRef,
@@ -269,72 +332,175 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     onLiquifyDabs,
     onLiquifyAction,
     onRepairStroke,
+    onRepairAction,
     onPointColorPick,
     onCommitMaskGeometry,
     onMaskColorPick,
   });
 
   const [themeTick, setThemeTick] = useState(0);
+  const presentations = useRef<ReturnType<typeof createPresentationAck> | null>(null);
+  useEffect(() => () => {
+    presentations.current?.dispose();
+    presentations.current = null;
+    if(glStateRef.current)disposeViewportGl(glStateRef.current);
+    glStateRef.current=null;
+  },[]);
+  const liquifyMeshGrid = useEditorStore((s) => s.liquifyMeshGrid);
   useEffect(() => {
     const onTheme = () => setThemeTick((t) => t + 1);
     window.addEventListener(THEME_CHANGE_EVENT, onTheme);
     return () => window.removeEventListener(THEME_CHANGE_EVENT, onTheme);
   }, []);
 
-  // Instant 0ms WebGL2 crop+straighten UV preview when exiting the Crop tab while the backend
-  // renders the crisp high-res cropped frame.
-  const liveCropPreview: LiveGpuCropPreview | null = useMemo(() => {
-    if (activeTab === 'crop' || !primaryFrame || !afterFrameCrop) return null;
-    if (!isDefaultUncroppedRect(afterFrameCrop) || isDefaultUncroppedRect(crop)) return null;
-    const sameOrientation =
-      ((afterFrameCrop.quarterTurns % 4) + 4) % 4 === ((crop.quarterTurns % 4) + 4) % 4 &&
-      afterFrameCrop.flipH === crop.flipH &&
-      afterFrameCrop.flipV === crop.flipV;
-    if (!sameOrientation) return null;
-    const dispRect = sourceRectToDisplayRect(
-      crop.rect,
-      crop.quarterTurns,
-      crop.flipH,
-      crop.flipV,
-    );
-    return {
-      rect: [dispRect.x, dispRect.y, dispRect.width, dispRect.height],
-      straightenRad: (displayStraightenDeg(crop) * Math.PI) / 180,
-      srcAspect: primaryFrame.width / Math.max(1, primaryFrame.height),
-    };
-  }, [activeTab, primaryFrame, afterFrameCrop, crop]);
+  const drawArgsRef = useRef({
+    hasRenderablePhoto,
+    crop,
+    activeTab,
+    compareMode,
+    splitPos: ix.splitPos,
+    containerSize,
+    computedImgRect,
+    zoom,
+  });
+  drawArgsRef.current = {
+    hasRenderablePhoto,
+    crop,
+    activeTab,
+    compareMode,
+    splitPos: ix.splitPos,
+    containerSize,
+    computedImgRect,
+    zoom,
+  };
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !primaryFrame) return;
-    drawViewportCanvas({
-      canvas,
-      glStateRef,
-      glFailedRef,
-      primaryFrame,
-      afterFrame,
-      beforeFrame,
-      regionTiles,
-      beforeRegionFrame,
-      overlayFrame,
-      liveGpuPreview,
-      cropPreview: liveCropPreview,
-      compareMode,
-      splitPos: ix.splitPos,
-      containerSize,
-      computedImgRect,
-      photoExtent,
-      zoom,
-    });
+  const lastPaintedRef = useRef<{
+    snapshot: ReturnType<AtomicPresenter['getPresented']> | null;
+    staged: ReturnType<AtomicPresenter['getStaged']> | null;
+    processing: boolean;
+    crop: CropSettings | null;
+    dpr: number;
+    cropEditing: boolean;
+    compareMode: CanvasViewportProps['compareMode'];
+    splitPos: number;
+    containerSize: { width: number; height: number } | null;
+    computedImgRect: { left: number; top: number; width: number; height: number } | null;
+    zoom: number;
+  }>({
+    snapshot: null,
+    staged: null,
+    processing: false,
+    crop: null,
+    dpr: 0,
+    cropEditing: false,
+    compareMode: 'none',
+    splitPos: 0.5,
+    containerSize: null,
+    computedImgRect: null,
+    zoom: 1,
+  });
+
+  const paintCanvasNow = useCallback(
+    (committedAt: number) => {
+      const canvas = canvasRef.current;
+      const args = drawArgsRef.current;
+      if (!canvas || !args.hasRenderablePhoto) return;
+      const snapshot = presenter.getPresented();
+      const currentStaged = presenter.getStaged();
+      const processing = presenter.getProcessing();
+      const cropEditing = args.activeTab === 'crop';
+      const dpr = window.devicePixelRatio || 1;
+      const last = lastPaintedRef.current;
+      if (
+        last.snapshot === snapshot &&
+        last.staged === currentStaged &&
+        last.processing === processing &&
+        last.crop === args.crop &&
+        last.dpr === dpr &&
+        last.cropEditing === cropEditing &&
+        last.compareMode === args.compareMode &&
+        last.splitPos === args.splitPos &&
+        last.containerSize === args.containerSize &&
+        last.computedImgRect === args.computedImgRect &&
+        last.zoom === args.zoom
+      ) {
+        return;
+      }
+      isPaintingRef.current = true;
+      let timings: ReturnType<typeof drawPresentedSnapshot>;
+      try {
+        timings = drawPresentedSnapshot({
+          canvas,
+          glStateRef,
+          glFailedRef,
+          snapshot,
+          staged: currentStaged,
+          markUploaded: (role, digest) => presenter.markUploadedToGl(role, digest),
+          commitReady: () => presenter.commitReady(),
+          getProcessing: presenter.getProcessing,
+          crop: args.crop,
+          cropEditing,
+          compareMode: args.compareMode,
+          splitPos: args.splitPos,
+          containerSize: args.containerSize,
+          computedImgRect: args.computedImgRect,
+          zoom: args.zoom,
+        });
+      } finally {
+        isPaintingRef.current = false;
+      }
+      if (timings) {
+        if (presenter.getPresented() !== snapshot) setPresenterTick((tick) => tick + 1);
+        lastPaintedRef.current = {
+          snapshot: presenter.getPresented(),
+          staged: presenter.getStaged(),
+          processing,
+          crop: args.crop,
+          dpr,
+          cropEditing,
+          compareMode: args.compareMode,
+          splitPos: args.splitPos,
+          containerSize: args.containerSize,
+          computedImgRect: args.computedImgRect,
+          zoom: args.zoom,
+        };
+        const traceIds = [...new Set(timings.sources.map(visualTraceId).filter(isTracePending))];
+        const gl = glStateRef.current?.gl;
+        for (const traceId of traceIds) {
+          if (gl && traceId !== undefined) {
+            const ack = presentations.current ??= createPresentationAck(isTracePending, markTraceUiPaint, () => {
+              // Retry only on the next valid notification, with another real draw and fence.
+              lastPaintedRef.current.snapshot = null;
+            });
+            if (ack.enqueue(traceId, gl, canvas)) {
+              markInteraction(traceId, {
+                texUploadMs: timings.texUploadMs,
+                glDrawMs: timings.glDrawMs,
+                tReactCommitMs: committedAt,
+                tGlDrawMs: performance.now(),
+              });
+            }
+          }
+        }
+      }
+    },
+    [presenter],
+  );
+  paintCanvasRef.current = paintCanvasNow;
+
+  useLayoutEffect(() => {
+    paintCanvasNow(performance.now());
   }, [
-    primaryFrame,
+    presenter,
+    presenterTick,
+    hasRenderablePhoto,
     afterFrame,
     beforeFrame,
-    regionTiles,
-    beforeRegionFrame,
     overlayFrame,
-    liveGpuPreview,
-    liveCropPreview,
+    processing,
+    targetVersion,
+    crop,
+    activeTab,
     compareMode,
     ix.splitPos,
     containerSize,
@@ -343,12 +509,32 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     zoom,
     pan,
     themeTick,
+    paintCanvasNow,
   ]);
 
   return (
     <main
       ref={containerRef}
-      onWheel={ix.handleWheel}
+      onWheel={(event) => {
+        if (hasRenderablePhoto) {
+          const id = beginInteraction('wheel', '缩放', 'zoom');
+          markInteraction(id, {
+            photoEpoch: interactionPhotoEpoch() ?? afterDisplaySlot?.version.photoEpoch ?? targetVersion?.photoEpoch,
+            recipeRevision:
+              afterDisplaySlot?.version.intentSeq ??
+              targetVersion?.recipeRevision,
+            geometryRevision:
+              afterDisplaySlot?.version.geometryRevision ??
+              targetVersion?.geometryRevision,
+            renderMode: 'viewport_pending',
+            cacheStatus: 'native_pending',
+            zoomed: true,
+            tInputMs: performance.now(),
+            tStrategyMs: performance.now(),
+          });
+        }
+        ix.handleWheel(event);
+      }}
       onContextMenu={ix.onContextMenu}
       onMouseDown={ix.onMouseDown}
       onMouseMove={ix.onMouseMove}
@@ -356,14 +542,19 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       onMouseLeave={ix.onMouseLeave}
       className="flex-1 relative pm-canvas-stage bg-pm-stage overflow-hidden flex items-center justify-center select-none"
     >
-      {primaryFrame && (
+      {hasRenderablePhoto && (
         <TopLeftToolbars
           canvasTool={canvasTool}
           editorUi={editorUi}
           liquifyStatus={liquifyStatus}
           repairStatus={repairStatus}
+          repairSource={ix.repairSource}
+          hasAlignedOffset={ix.hasAlignedOffset}
+          pickingRepairSource={ix.pickingRepairSource}
           repairSourceHint={ix.repairSourceHint}
           onClearRepairHint={() => ix.setRepairSourceHint(null)}
+          onTogglePickRepairSource={() => ix.setPickingRepairSource((v) => !v)}
+          onResetRepairAligned={ix.resetRepairAlignedOffset}
           onCanvasToolChange={onCanvasToolChange}
           onUpdateEditorUi={onUpdateEditorUi}
           onLiquifyAction={onLiquifyAction}
@@ -372,7 +563,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         />
       )}
 
-      {primaryFrame && (
+      {hasRenderablePhoto && (
         <TopRightPresets
           presets={presets}
           onApplyPreset={onApplyPreset}
@@ -381,7 +572,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         />
       )}
 
-      {primaryFrame &&
+      {hasRenderablePhoto &&
         activeTab === 'aiCreative' &&
         canvasTool === 'none' &&
         editorUi.aiCreativeMode === 'passerby' &&
@@ -542,17 +733,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         )}
 
       {/* Main Canvas or Loading / Empty Workspace */}
-      {!primaryFrame ? (
-        photoLoading ? (
+      {!hasRenderablePhoto ? (
+        photoLoading || photoStage === 'proxy_visible' ? (
           <div className="relative flex items-center justify-center w-full h-full">
-            {loadingThumbUrl && (
-              <img
-                src={loadingThumbUrl}
-                alt=""
-                className="max-w-[calc(100%-24px)] max-h-[calc(100%-24px)] object-contain opacity-85"
-              />
-            )}
-            <div className="absolute bottom-5 px-3 py-1.5 rounded-md bg-black/75 border border-white/15 text-xs text-white">
+            <div role="status" className="absolute bottom-5 px-3 py-1.5 rounded-md bg-black/75 border border-white/15 text-xs text-white">
               正在显影照片...
             </div>
           </div>
@@ -588,12 +772,12 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           </div>
         )
       ) : (() => {
-        const imgRect = computedImgRect ?? {
-          left: 0,
-          top: 0,
-          width: primaryFrame.width,
-          height: primaryFrame.height,
-        };
+        const physicalRatio = presented.view ? presented.view.dpr / (window.devicePixelRatio || 1) : 1;
+        const committedRect = presented.view?.imageRect ?? computedImgRect;
+        const imgRect = committedRect ? {
+          left: committedRect.left * physicalRatio, top: committedRect.top * physicalRatio,
+          width: committedRect.width * physicalRatio, height: committedRect.height * physicalRatio,
+        } : { left: 0, top: 0, width: frameW, height: frameH };
         return (
           <div
             className="absolute inset-0 overflow-hidden"
@@ -622,19 +806,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           >
             <canvas
               ref={canvasRef}
+              data-testid="pm-viewport-canvas"
               className="absolute inset-0 w-full h-full block"
-              style={
-                activeTab === 'crop' && Math.abs(crop.straighten) > 1e-4
-                  ? {
-                      transform: `rotate(${displayStraightenDeg(crop)}deg)`,
-                      transformOrigin: `${imgRect.left + imgRect.width * 0.5}px ${imgRect.top + imgRect.height * 0.5}px`,
-                    }
-                  : undefined
-              }
             />
 
             <div
               ref={imageBoxRef}
+              data-testid="pm-image-box"
               className="absolute pointer-events-none"
               style={{
                 left: `${imgRect.left}px`,
@@ -651,23 +829,25 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                   boxDrag={ix.aiBoxDrag}
                   brushDrag={ix.aiBrushDrag}
                   brushHover={ix.spacePanning ? null : ix.aiBrushHover}
-                  frameWidth={primaryFrame.width}
-                  frameHeight={primaryFrame.height}
+                  frameWidth={frameW}
+                  frameHeight={frameH}
                 />
               )}
 
               <MaskAndBrushOverlay
-                afterFrame={afterFrame}
-                frameWidth={primaryFrame.width}
-                frameHeight={primaryFrame.height}
+                frameWidth={frameW}
+                frameHeight={frameH}
                 canvasTool={canvasTool}
                 editorUi={editorUi}
                 liquifyRadiusNorm={ix.liquifyRadiusNorm}
                 repairRadiusNorm={ix.repairRadiusNorm}
                 repairDrag={ix.repairDrag}
+                pendingRepairStroke={pendingRepairStroke}
                 repairSource={ix.repairSource}
                 activeRepairOffset={ix.activeRepairOffset}
-                liquifyWarpGrid={liveGpuPreview?.warpGrid ?? liquifyMeshGrid}
+                pickingRepairSource={ix.pickingRepairSource}
+                altPressed={ix.altPressed}
+                liquifyWarpGrid={liquifyMeshGrid}
                 toolHover={ix.spacePanning ? null : ix.toolHover}
                 maskDrawArmed={maskDrawArmed}
                 customMaskUi={customMaskUi}
@@ -675,11 +855,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 maskHover={ix.maskHover}
               />
 
-              {activeTab === 'crop' && (
+              {activeTab === 'crop' && displayCropEditing && (
                 <CropOverlay
                   crop={crop}
-                  frameWidth={primaryFrame.width}
-                  frameHeight={primaryFrame.height}
+                  frameWidth={frameW}
+                  frameHeight={frameH}
                   guide={editorUi.cropGuide}
                   straightenToolActive={editorUi.cropStraightenTool}
                   rotating={Boolean(ix.cropRotateDrag)}
@@ -694,11 +874,17 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         );
       })()}
 
-      {primaryFrame && (
+      {hasRenderablePhoto && processing && (
+        <div role="status" className="absolute bottom-14 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-md bg-black/75 text-xs text-white pointer-events-none">
+          {primarySlot?.kind === 'original' ? '原图 · 正在处理完整效果…' : '正在更新视图…'}
+        </div>
+      )}
+
+      {hasRenderablePhoto && (
         <BottomZoomPill zoom={zoom} onZoomFit={onZoomFit} onZoomChange={onZoomChange} />
       )}
 
-      {primaryFrame && (
+      {hasRenderablePhoto && (
         <BottomCompareButton
           compareMode={compareMode}
           onHoldStart={() => {

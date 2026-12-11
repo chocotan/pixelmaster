@@ -1,12 +1,17 @@
-//! Bounded execution of the single production S3 byte DAG. CPU performs immutable window IO only.
+//! Bounded execution of the production S3 byte DAG, with immutable window IO
+//! and exact integer row accumulation at the HLF global reduction boundary.
 mod compute;
+mod hlf;
 mod globals;
-mod gpu;
+pub(crate) mod gpu;
 mod input;
 mod plan;
 mod shader;
 mod sparse;
 mod spool;
+#[cfg(test)]
+#[path="../../../tests/portrait_stream/hlf_bounded.rs"]
+mod hlf_bounded;
 use crate::{
     export::{
         portrait_checkpoint::{CheckpointLedger, CheckpointMemory},
@@ -176,6 +181,7 @@ impl PortraitStreamPlan {
                 ..Default::default()
             },
         )?;
+        pool.trim(true);
         ensure!(
             pool.allocated_bytes()
                 .checked_add(memory.texture_bytes + memory.buffer_bytes)
@@ -183,7 +189,7 @@ impl PortraitStreamPlan {
             "stream and caller residents exceed global 384MiB"
         );
         let _buffers = pool.reserve_external(memory.buffer_bytes)?;
-        let gpu = gpu::WindowGpu::new(ctx)?;
+        let gpu = gpu::WindowGpu::new(ctx, self.has_hlf())?;
         self.execute(ctx, pool, inputs, directory, ledger, host, &gpu, &mut guard)
     }
 }

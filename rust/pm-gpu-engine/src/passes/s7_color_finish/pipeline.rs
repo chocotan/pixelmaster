@@ -3,7 +3,23 @@ impl ColorPass {
     pub fn new(device: &wgpu::Device) -> Result<Self> {
         Self::build(device, false)
     }
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Result<Self> {
+        Self::build_cached(device, false, cache)
+    }
+    pub fn new_native_hdr_cached(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self> {
+        Self::build_cached(device, true, cache)
+    }
     pub(super) fn build(device: &wgpu::Device, native_hdr: bool) -> Result<Self> {
+        Self::build_cached(device, native_hdr, None)
+    }
+    pub(super) fn build_cached(
+        device: &wgpu::Device,
+        native_hdr: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self> {
         let limits = device.limits();
         ensure!(
             limits.max_storage_buffers_per_shader_stage >= 6
@@ -72,7 +88,7 @@ impl ColorPass {
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("S7 pipeline validation failed: {error}");

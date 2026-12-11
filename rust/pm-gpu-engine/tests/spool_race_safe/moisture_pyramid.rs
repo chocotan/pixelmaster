@@ -5,6 +5,7 @@ use crate::export::portrait_checkpoint::{CheckpointLedger,CheckpointMemory};
 use std::{fs,sync::{Arc,Barrier,atomic::Ordering}};
 #[test]
 fn actual_stage_partial_short_replacement_and_barrier_drop_are_safe() {
+ let _fork=crate::private_spool::test_fork::no_fork();
  let dir=directory("moisture_pyramid");let path=dir.join("private");let extent=pm_render_contract::RenderExtent{width:2,height:1};
  let ledger=Ledger::new();let memory=CheckpointMemory{spool_bytes:16,..Default::default()};ledger.reserve(&memory).unwrap();
  let lease=Arc::new(super::super::Reservation{ledger:ledger.clone(),memory,cleanup_failed:std::sync::atomic::AtomicBool::new(false)});

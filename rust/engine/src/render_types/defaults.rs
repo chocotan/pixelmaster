@@ -87,6 +87,7 @@ impl Default for AdjustParams {
             retouch_textured: 0.0,
             retouch_neutral_gray: 0.0,
             retouch_blemish: 0.0,
+            retouch_blemish_legacy: 0.0,
             retouch_acne: 100.0,
             retouch_spot: 100.0,
             retouch_blemish_texture: 0.0,

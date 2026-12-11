@@ -32,6 +32,7 @@ fn lin_to_srgb_u8(v: f32) -> u8 {
     LIN_TO_SRGB[idx.min(LIN_LUT_LEN)]
 }
 
+#[cfg(test)]
 pub(super) fn transfer_l3_after_l2(
     base_l1: &Frame,
     l2_rgba: &[u8],

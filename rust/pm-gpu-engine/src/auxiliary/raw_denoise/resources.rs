@@ -14,7 +14,7 @@ pub struct RawJobKey {
     pub source_revision: u64,
     pub ai_revision: u64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourcePlan {
     pub raw_bytes: u64,
     pub pattern_bytes: u64,
@@ -145,6 +145,9 @@ impl PreparedRaw {
             grid,
             plan,
         })
+    }
+    pub(crate) fn replay_compatible(&self, next: &Self) -> bool {
+        self.descriptor == next.descriptor && self.metadata == next.metadata && self.plan == next.plan
     }
     pub fn descriptor(&self) -> MappingDescriptor {
         self.descriptor
@@ -278,6 +281,12 @@ impl RawResources {
     }
     pub fn prepared(&self) -> &PreparedRaw {
         &self.prepared
+    }
+    pub(crate) fn retarget_replay(&mut self, prepared: PreparedRaw) -> Result<()> {
+        ensure!(self.pending.is_none() && self.prepared.replay_compatible(&prepared),
+            "RAW replay workspace mapping/metadata/buffer layout changed");
+        self.prepared = prepared;
+        Ok(())
     }
     pub(super) fn check_key(&self, key: RawJobKey) -> Result<()> {
         ensure!(self.key == Some(key), "stale RAW source/AI revision");

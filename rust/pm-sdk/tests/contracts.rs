@@ -79,14 +79,14 @@ fn recipes_reject_future_versions_and_invalid_curves() {
 #[test]
 fn config_and_recipe_paths_are_relative_to_their_files() {
     let dir = temp("relative");
-    std::fs::create_dir(dir.join("runtime")).unwrap();
     std::fs::write(
         dir.join("sdk.json"),
-        r#"{"runtimeDir":"runtime","modelsDir":"models","retouchModelsDir":"retouch","cacheDir":"cache","backend":"cpu"}"#,
+        r#"{"modelsDir":"models","retouchModelsDir":"retouch","cacheDir":"cache","ortLibrary":"ort/libonnxruntime.so","renderBackend":"wgpu","backend":"cpu"}"#,
     )
     .unwrap();
     let cfg = SdkConfig::from_file(dir.join("sdk.json")).unwrap();
-    assert_eq!(cfg.runtime_dir, Some(dir.join("runtime")));
+    assert_eq!(cfg.models_dir, Some(dir.join("models")));
+    assert_eq!(cfg.ort_library, Some(dir.join("ort/libonnxruntime.so")));
     assert_eq!(cfg.cache_dir, Some(dir.join("cache")));
     assert_eq!(cfg.retouch_models_dir, Some(dir.join("retouch")));
     assert_eq!(cfg.backend, Backend::Cpu);
@@ -101,8 +101,9 @@ fn config_and_recipe_paths_are_relative_to_their_files() {
 }
 #[test]
 fn retouch_controls_are_opt_in_persisted_and_validated() {
-    let controls: [(&str, fn(&mut Recipe) -> &mut f32); 8] = [
+    let controls: [(&str, fn(&mut Recipe) -> &mut f32); 9] = [
         ("retouchBlemish", |r| &mut r.params.retouch_blemish),
+        ("retouchBlemishLegacy", |r| &mut r.params.retouch_blemish_legacy),
         ("retouchTextured", |r| &mut r.params.retouch_textured),
         ("retouchNeutralGray", |r| &mut r.params.retouch_neutral_gray),
         ("retouchFlw", |r| &mut r.params.retouch_flw),
@@ -121,13 +122,13 @@ fn retouch_controls_are_opt_in_persisted_and_validated() {
     // Distinct values catch accidental aliases when all controls are saved together.
     let mut recipe = Recipe::default();
     for (index, (_, field)) in controls.iter().enumerate() {
-        *field(&mut recipe) = (index + 1) as f32 * 12.5;
+        *field(&mut recipe) = (index + 1) as f32 * 10.0;
     }
     recipe.validate().unwrap();
     let mut restored: Recipe = serde_json::from_str(&serde_json::to_string(&recipe).unwrap()).unwrap();
     restored.validate().unwrap();
     for (index, (key, field)) in controls.iter().enumerate() {
-        assert_eq!(*field(&mut restored), (index + 1) as f32 * 12.5, "{key}");
+        assert_eq!(*field(&mut restored), (index + 1) as f32 * 10.0, "{key}");
     }
     for (key, field) in controls {
         for degree in [0.0, 0.5, 50.0, 100.0] {
@@ -154,23 +155,29 @@ fn retouch_controls_are_opt_in_persisted_and_validated() {
     }
 }
 #[test]
-fn retired_runtime_paths_and_manifest_do_not_gate_a_lazy_session() {
-    let dir = temp("manifest");
-    std::fs::write(dir.join("runtime.json"), r#"{"sdkAbiVersion":55}"#).unwrap();
-    for runtime in [dir.clone(), dir.join("missing")] {
-        let session = Session::new(SdkConfig {
-            runtime_dir: Some(runtime),
-            worker_path: Some(dir.join("missing-worker")),
-            ..Default::default()
-        }).unwrap();
-        assert!(session.capabilities().renderer_identity.is_none());
-        assert!(session.revision_snapshot().unwrap().is_none());
+fn retired_runtime_fields_are_rejected_at_every_json_boundary() {
+    let dir = temp("retired-config");
+    let path = dir.join("sdk.json");
+    for field in ["runtimeDir", "workerPath", "runtime_dir", "worker_path"] {
+        for value in [serde_json::Value::Null, serde_json::json!("/missing")] {
+            let json = serde_json::json!({field: value}).to_string();
+            let error = serde_json::from_str::<SdkConfig>(&json).unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+            let error = SdkConfig::from_json_with_environment(&json).unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+            std::fs::write(&path, json).unwrap();
+            let error = SdkConfig::from_file(&path).unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+        }
     }
+    let json = serde_json::to_value(SdkConfig::default()).unwrap();
+    assert!(json.get("runtimeDir").is_none());
+    assert!(json.get("workerPath").is_none());
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[test]
 fn explicit_halide_configuration_reports_retirement_before_startup() {
-    let config: SdkConfig = serde_json::from_str(r#"{"renderBackend":"halide","workerPath":"/missing","runtimeDir":"/missing"}"#).unwrap();
+    let config: SdkConfig = serde_json::from_str(r#"{"renderBackend":"halide"}"#).unwrap();
     let error = Session::new(config).err().expect("Halide must fail explicitly");
     assert!(error.to_string().contains("halide is retired"));
 }

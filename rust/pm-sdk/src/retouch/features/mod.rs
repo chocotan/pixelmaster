@@ -5,11 +5,15 @@ use pm_engine::crop::{CropFrame, SourceSize};
 
 mod delta;
 mod mask_cache;
+pub(crate) mod preprocess;
 mod rois;
 #[cfg(test)]
 mod tests;
 
-pub(super) use delta::{sparse_deltas, sparse_deltas_from_cached, CachedFeatureDelta512};
+pub(super) use delta::{
+    can_use_gpu512_for_stage, gpu512_deltas, sparse_deltas, sparse_deltas_from_cached,
+    wrinkle_roi_key, wrinkle_stage_prefix_hash, CachedFeatureDelta512,
+};
 use crate::retouch::makeup_protect::build_makeup_protect_proxy;
 use crate::retouch::registry::{is_tiled_stage, StageId};
 
@@ -23,20 +27,41 @@ pub(super) fn shape_warp_active(p: &AdjustParams) -> bool {
     crate::masks::liquify_params_from_adjust(p).any_active()
         || p.long_legs != 0.0
         || p.body_height != 0.0
+        || p.distortion != 0.0
+        || p.keystone_v != 0.0
+        || p.keystone_h != 0.0
 }
 pub(crate) fn validate_feature_geometry(_p: &AdjustParams) -> Result<()> {
     Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum MaskMode {
+pub(in crate::retouch) enum MaskMode {
     Standard,
     StrictMole,
     IncludeLips,
     TeethDilated,
     HairDilated(usize),
     HairHalo,
+    HairPersonHalo,
     UpperEyelidOnly,
+    EyeSclera,
+}
+
+impl MaskMode {
+    pub(in crate::retouch) const fn encode_parts(self) -> (u8, u64) {
+        match self {
+            Self::Standard => (0, 0),
+            Self::StrictMole => (1, 0),
+            Self::IncludeLips => (2, 0),
+            Self::TeethDilated => (3, 0),
+            Self::HairDilated(r) => (4, r as u64),
+            Self::HairHalo => (5, 2),
+            Self::HairPersonHalo => (8, 1),
+            Self::UpperEyelidOnly => (6, 0),
+            Self::EyeSclera => (7, 1),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -55,6 +80,8 @@ pub(super) struct CachedRoiMask {
     any_nonzero: bool,
     /// Per-pixel allow gate (`1` = allowed, `0` = strictly protected) at exact ROI dimensions `(r-l)x(b-t)`.
     gate_roi: Vec<u8>,
+    /// Shared counter follows the prepared Arc into the actual foreground cache-hit path.
+    preprocess_hits: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -63,15 +90,17 @@ pub(crate) struct Roi {
     pub(crate) slot: usize,
     pub(crate) semantic: usize,
     pub(crate) iris: bool,
-    pub(super) mode: MaskMode,
+    pub(in crate::retouch) mode: MaskMode,
 }
 pub(crate) struct Context {
     pub(crate) analysis: Arc<PhotoAnalysis>,
     pub(crate) crop: CropFrame,
     pub(crate) canvas: (u32, u32),
     pub(crate) origin: [u32; 2],
-    warp_field: Option<pm_ai::warp::DenseWarpField>,
-    leg_k: f32,
+    prepare_access: Option<preprocess::PrepareAccess>,
+    prepare_geometry: [u8; 32],
+    pub(crate) geometry: crate::masks::OutputToSourceMapper,
+    projection_error: std::sync::Mutex<Option<String>>,
     makeup_protect: bool,
     makeup_proxy: Vec<f32>,
     heads: Vec<Roi>,
@@ -85,15 +114,26 @@ pub(crate) struct Context {
     sxb_heads: Vec<Roi>,
     clavicles: Vec<Roi>,
     bodies: Vec<Roi>,
-    body_blemish_rois: Vec<Roi>,
+    body_blemish_rois: std::sync::OnceLock<Vec<Roi>>,
     upper_bodies: Vec<Roi>,
     hands: Vec<Roi>,
     eyes: Vec<Roi>,
+    eye_hxs_rois: Vec<Roi>,
     hairs: Vec<Roi>,
     hair_parts: Vec<Roi>,
-    hair_strands: Vec<Roi>,
-    hair_halos: Vec<Roi>,
+    hair_halos: std::sync::OnceLock<(Vec<Roi>, Vec<Roi>)>,
+    raw_bounds: [[[usize; 4]; 4]; 4],
+    active_face: Option<i32>,
     clothes: Vec<Roi>,
+    /// Background-built preview skin masks; consumed once by the matching foreground request.
+    prebuilt_skin: std::sync::Mutex<Option<PrebuiltSkinMasks>>,
+}
+
+pub(super) struct PrebuiltSkinMasks {
+    width: u32,
+    height: u32,
+    active_face_bits: u32,
+    masks: [Option<Pixels>; 2],
 }
 impl Context {
     pub(super) fn new(
@@ -125,20 +165,17 @@ impl Context {
             Vec::new()
         };
         let warp_active = shape_warp_active(p);
-        let warp_field = if warp_active {
-            let wf = crate::masks::build_dense_warp_for_params(&analysis, p);
-            if wf.is_identity() { None } else { Some(wf) }
-        } else {
-            None
-        };
-        let leg_k = crate::masks::effective_leg_k_for_analysis(&analysis, p);
+        let geometry = crate::masks::OutputToSourceMapper::new(&analysis, p)?;
+        let prepare_geometry = preprocess::geometry_digest(&analysis, p)?;
         let mut context = Self {
             analysis,
             crop,
             canvas,
             origin: [0, 0],
-            warp_field,
-            leg_k,
+            prepare_access: None,
+            prepare_geometry,
+            geometry,
+            projection_error: std::sync::Mutex::new(None),
             makeup_protect,
             makeup_proxy,
             heads: vec![],
@@ -152,15 +189,18 @@ impl Context {
             sxb_heads: vec![],
             clavicles: vec![],
             bodies: vec![],
-            body_blemish_rois: vec![],
+            body_blemish_rois: std::sync::OnceLock::new(),
             upper_bodies: vec![],
             hands: vec![],
             eyes: vec![],
+            eye_hxs_rois: vec![],
             hairs: vec![],
             hair_parts: vec![],
-            hair_strands: vec![],
-            hair_halos: vec![],
+            hair_halos: std::sync::OnceLock::new(),
+            raw_bounds: [[[0; 4]; 4]; 4],
+            active_face: (p.active_face >= 0.0).then_some(p.active_face as i32),
             clothes: vec![],
+            prebuilt_skin: std::sync::Mutex::new(None),
         };
         let head_exp = if warp_active { 1.55 } else { 1.4 };
         let full_head_exp = if warp_active { 1.95 } else { 1.8 };
@@ -169,6 +209,7 @@ impl Context {
         // Single-pass scan over the semantic bank for all 4 slots and 4 needed classes (1,3,4,5),
         // replacing up to 28 redundant full-bank scans (~2.5 GB -> ~100 MB memory traffic).
         let raw_bounds = context.scan_semantic_bounds();
+        context.raw_bounds = raw_bounds;
         let project_raw = |ctx: &Context, slot: usize, cls_idx: usize, exp: f64| -> Option<[u32; 4]> {
             let [l, t, r, b] = raw_bounds[slot][cls_idx];
             if r <= l || b <= t {
@@ -309,20 +350,6 @@ impl Context {
                     iris: false,
                     mode: MaskMode::HairDilated(4),
                 });
-                context.hair_strands.push(Roi {
-                    rect,
-                    slot,
-                    semantic: 5,
-                    iris: false,
-                    mode: MaskMode::HairDilated(7),
-                });
-                context.hair_halos.push(Roi {
-                    rect,
-                    slot,
-                    semantic: 5,
-                    iris: false,
-                    mode: MaskMode::HairHalo,
-                });
             }
             if let Some(rect) = project_raw(&context, slot, 0, body_exp) {
                 context.clothes.push(Roi {
@@ -336,26 +363,6 @@ impl Context {
             let body_rect = project_raw(&context, slot, 2, body_exp);
             if let Some(rect) = body_rect {
                 context.bodies.push(Roi {
-                    rect,
-                    slot,
-                    semantic: 4,
-                    iris: false,
-                    mode: MaskMode::Standard,
-                });
-            }
-            let body_blemish_rects = context.body_blemish_rois_for_slot(slot);
-            if !body_blemish_rects.is_empty() {
-                for rect in body_blemish_rects {
-                    context.body_blemish_rois.push(Roi {
-                        rect,
-                        slot,
-                        semantic: 4,
-                        iris: false,
-                        mode: MaskMode::Standard,
-                    });
-                }
-            } else if let Some(rect) = body_rect {
-                context.body_blemish_rois.push(Roi {
                     rect,
                     slot,
                     semantic: 4,
@@ -435,9 +442,33 @@ impl Context {
                             mode: MaskMode::Standard,
                         });
                     }
+                    // `eye_hxs.onnx` was trained on a 2.6x eye_radius aligned single-eye box.
+                    let r_hxs = radius as f64 * 2.6;
+                    if let Some(rect) = context.project(
+                        [
+                            cx as f64 + 0.5 - r_hxs,
+                            cy as f64 + 0.5 - r_hxs,
+                            cx as f64 + 0.5 + r_hxs,
+                            cy as f64 + 0.5 + r_hxs,
+                        ],
+                        1.0,
+                    ) {
+                        context.eye_hxs_rois.push(Roi {
+                            rect,
+                            slot,
+                            semantic: 15,
+                            iris: true,
+                            mode: MaskMode::EyeSclera,
+                        });
+                    }
                 }
             }
         }
+        if warp_active {
+            context.rois(StageId::BodyBlemish.index());
+            context.rois(StageId::Qsf.index());
+        }
+        context.check_projection()?;
         Ok(context)
     }
 }

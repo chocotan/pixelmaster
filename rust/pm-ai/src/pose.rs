@@ -48,6 +48,8 @@ pub struct PoseEstimator {
 }
 
 impl PoseEstimator {
+    pub(crate) fn from_session(session: Session) -> Self { Self { session } }
+
     pub fn new(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session(model_path)?;
         Ok(Self { session })
@@ -429,6 +431,8 @@ mod tests {
             score: 0.95,
             kps: [[0.0; 2]; 5],
             landmarks: Vec::new(),
+            landmarks_194: None,
+            pose_euler: None,
             skin_tone: [0.7, 0.5, 0.4],
             regions: None,
             person_id: None,

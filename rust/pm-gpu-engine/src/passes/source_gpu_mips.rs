@@ -10,15 +10,16 @@ const WINDOW_EDGE: u32 = 1024;
 impl SourcePyramid {
     pub(crate) fn working_source(&self, ctx: &GpuContext, pool: &mut TexturePool,
         out_width: u32, out_height: u32, wide: bool) -> Result<SourceUpload> {
-        let (width, height, level) = self.preview_level(out_width, out_height);
+        let (_, _, level) = self.preview_level(out_width, out_height);
         if self.is_f32() || self.width.max(self.height) <= MAX_PROXY_DIMENSION
             || (!wide && level == 0 && self.encoding == SourceEncoding::LinearSrgb)
             || self.linear_mips.iter().any(|m| m.mip == level) {
             return if wide { self.linear_preview_source_f32(out_width, out_height) }
                 else { self.linear_preview_source(out_width, out_height) };
         }
-        ensure!(u64::from(width) * u64::from(height) * if wide { 16 } else { 8 }
-            <= crate::texture_pool::DEFAULT_TEXTURE_BUDGET, "working source exceeds the 384 MiB GPU pool");
+        if !self.is_f32() && !self.host.is_empty() {
+            return self.host_reduced_source(level, wide);
+        }
         SourceGpuMips::new(ctx)?.reduce(ctx, pool, &mut OriginalLinearReader::new(self), level, wide)
     }
     pub(crate) fn preview_source_gpu(&self, ctx: &GpuContext, pool: &mut TexturePool,
@@ -29,7 +30,7 @@ impl SourcePyramid {
         } else { self.working_source(ctx, pool, out_width, out_height, true) }
     }
     pub(crate) fn upload_source_proxies(&mut self, ctx: &GpuContext, pool: &mut TexturePool) -> Result<()> {
-        if self.is_f32() || self.width.max(self.height) <= MAX_PROXY_DIMENSION {
+        if self.is_f32() || !self.linear_mips.is_empty() || self.width.max(self.height) <= MAX_PROXY_DIMENSION {
             return self.upload_proxies(&ctx.device, &ctx.queue, pool);
         }
         ensure!(self.mips.is_empty() && self.linear_mips.is_empty(), "source proxies already uploaded");
@@ -40,7 +41,11 @@ impl SourcePyramid {
         let mut textures = Vec::new();
         let mut cache = Vec::new();
         let result = (|| {
-            let mut mip = reducer.reduce(ctx, pool, &mut OriginalLinearReader::new(self), level, true)?;
+            let mut mip = if !self.is_f32() && !self.host.is_empty() {
+                self.host_reduced_source(level, true)?
+            } else {
+                reducer.reduce(ctx, pool, &mut OriginalLinearReader::new(self), level, true)?
+            };
             loop {
                 textures.push(pool.acquire(&ctx.device, TextureKey { width: mip.width, height: mip.height,
                     format: wgpu::TextureFormat::Rgba16Float })?);
@@ -70,16 +75,22 @@ impl SourcePyramid {
 struct SourceGpuMips { pipeline: wgpu::ComputePipeline }
 impl SourceGpuMips {
     fn new(ctx: &GpuContext) -> Result<Self> {
-        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("S0 bounded SourceMip"), source: wgpu::ShaderSource::Wgsl(source_mip_shader_source().into()),
-        });
-        let pipeline = ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("S0 SourceMip"), layout: None, module: &module, entry_point: Some("main"),
-            compilation_options: Default::default(), cache: None,
-        });
-        if let Some(error) = pollster::block_on(ctx.device.pop_error_scope()) { anyhow::bail!("SourceMip shader: {error}"); }
-        ctx.check()?; Ok(Self { pipeline })
+        let pipeline = ctx.with_validation_scope("SourceMip", |device, _| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("S0 bounded SourceMip"),
+                source: wgpu::ShaderSource::Wgsl(source_mip_shader_source().into()),
+            });
+            Ok(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("S0 SourceMip"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: ctx.pipeline_cache(),
+            }))
+        })?;
+        ctx.mark_pipeline_cache_dirty();
+        Ok(Self { pipeline })
     }
     fn reduce(&self, ctx: &GpuContext, pool: &mut TexturePool, source: &mut dyn SourceReader, levels: u32, wide: bool) -> Result<SourceUpload> {
         let descriptor = source.descriptor(); descriptor.validate()?;

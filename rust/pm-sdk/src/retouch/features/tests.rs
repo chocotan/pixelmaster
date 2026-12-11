@@ -3,7 +3,114 @@ use crate::retouch::dsp::bilinear;
 use crate::retouch::guards::rasterize_strict_mole_landmark_protection;
 use crate::retouch::refiners::refine_stage_delta;
 use crate::retouch::registry::StageId;
-    fn analysis(w: u32, h: u32) -> Arc<PhotoAnalysis> {
+
+#[test]
+fn under_eye_refiner_preserves_signed_high_frequency_bits_and_never_invents_corrections() -> Result<()> {
+    let edge = 192;
+    let mut a = (*analysis(edge, edge)).clone();
+    let mut lm = vec![[96.0, 30.0]; 106];
+    for (left, low, right, up, x) in [(35, 33, 39, 40, 56.0), (89, 87, 93, 94, 120.0)] {
+        lm[left] = [x - 16.0, 40.0]; lm[right] = [x + 16.0, 40.0];
+        lm[low] = [x, 44.0]; lm[up] = [x, 36.0];
+    }
+    lm[72] = [88.0, 36.0]; lm[80] = [88.0, 70.0];
+    a.context.faces[0].landmarks = lm;
+    let c = Context::new(Arc::new(a), &AdjustParams::default(), (edge, edge))?;
+    let roi = Roi { rect: [0, 0, edge, edge], slot: 0, semantic: 3, iris: false, mode: MaskMode::Standard };
+    let edge = edge as usize;
+    let original: Vec<_> = (0..edge * edge * 3).map(|i|
+        [0.03125, -0.0625, -0.0, f32::from_bits(1), 0.1234567, -0.000001][i % 6]).collect();
+    let mut mask = vec![0.01; edge * edge];
+    let hole = 54 * edge + 56;
+    mask[hole] = 0.0;
+    for stage in [StageId::Hyq, StageId::Qyd] {
+        assert_eq!(stage.gain().to_bits(), 1.0f32.to_bits());
+        let mut previous = None;
+        for source in [0.0, 0.4] {
+            let input = vec![source; original.len()];
+            let mut delta = original.clone();
+            let aux = refine_stage_delta(stage, &c, roi, roi.rect, edge, &input, &mask, &mut delta).unwrap();
+            for x in [55, 56, 57, 119, 120, 121] {
+                for y in 53..58 {
+                    let i = y * edge + x;
+                    if i == hole { continue; }
+                    for channel in 0..3 {
+                        assert_eq!(delta[i * 3 + channel].to_bits(), original[i * 3 + channel].to_bits(),
+                            "{stage:?}: full safety gate must preserve signed/high-frequency bits at {x},{y}");
+                    }
+                }
+            }
+            assert_eq!(&delta[hole * 3..hole * 3 + 3], &[0.0; 3]);
+            for (x, y) in [(56, 30), (120, 36), (56, 40), (120, 44), (88, 54), (56, 90)] {
+                let p = (y * edge + x) * 3;
+                assert_eq!(&delta[p..p + 3], &[0.0; 3], "{stage:?}: anatomical safety");
+            }
+            assert_eq!(aux[48 * edge + 56], if stage == StageId::Hyq { 0.55 } else { 1.0 });
+            let bits: Vec<_> = delta.iter().map(|d| d.to_bits()).collect();
+            if let Some(previous) = previous { assert_eq!(bits, previous, "source RGB must not add a refiner correction"); }
+            previous = Some(bits);
+            let mut zero = vec![0.0; original.len()];
+            refine_stage_delta(stage, &c, roi, roi.rect, edge, &input, &mask, &mut zero);
+            assert!(zero.iter().all(|v| v.to_bits() == 0), "{stage:?}: zero model delta stays exact zero");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unrelated_roi_families_stay_unprepared_and_body_rois_keep_the_same_order() -> Result<()> {
+    let c = Context::new(analysis(96, 128), &AdjustParams::default(), (192, 256))?;
+    assert!(c.body_blemish_rois.get().is_none());
+    assert!(c.hair_halos.get().is_none());
+    assert!(!c.rois(StageId::Flw.index()).is_empty());
+    assert!(c.body_blemish_rois.get().is_none());
+    assert!(c.hair_halos.get().is_none());
+    let expected: Vec<_> = (0..4).flat_map(|slot| {
+        let rects = c.body_blemish_rois_for_slot(slot);
+        if rects.is_empty() {
+            c.bodies.iter().filter(|r| r.slot == slot).map(|r| (slot, r.rect)).collect()
+        } else { rects.into_iter().map(|rect| (slot, rect)).collect::<Vec<_>>() }
+    }).collect();
+    let actual: Vec<_> = c.rois(StageId::BodyBlemish.index()).iter().map(|r| (r.slot, r.rect)).collect();
+    assert_eq!(actual, expected);
+    assert!(c.body_blemish_rois.get().is_some());
+    assert!(c.hair_halos.get().is_none());
+    let ptr = c.rois(StageId::BodyBlemish.index()).as_ptr();
+    assert_eq!(ptr, c.rois(StageId::BodyNeutralGray.index()).as_ptr());
+    Ok(())
+}
+
+#[test]
+fn shared_semantic_stencil_matches_scalar_projection_and_protection_bit_for_bit() -> Result<()> {
+    let mut a = (*analysis(37, 53)).clone();
+    a.local_tone_bank = Some((0..37 * 53 * 68).map(|i| ((i * 47 + i / 68 * 11) % 256) as u8).collect());
+    for turn in 0..4 {
+        for flip in [false, true] {
+            for warp in [false, true] {
+                let mut p = AdjustParams { makeup_protect: 1.0, ..Default::default() };
+                p.crop.quarter_turns = turn;
+                p.crop.flip_h = flip;
+                p.distortion = if warp { 25.0 } else { 0.0 };
+                p.keystone_v = if warp { -17.0 } else { 0.0 };
+                let c = Context::new(Arc::new(a.clone()), &p, (83, 97))?;
+                for y in [-3.5, 0.0, 18.7, 55.125, 97.5] {
+                    for x in [-4.0, 0.0, 0.125, 29.333, 84.0] {
+                        let point = c.semantic_point(x, y);
+                        for slot in 0..4 {
+                            for semantic in 0..17 {
+                                assert_eq!(point.mask(slot, semantic).to_bits(), c.mask(x, y, slot, semantic).to_bits());
+                            }
+                            assert_eq!(point.protection(slot).to_bits(), c.protection(x, y, slot).to_bits());
+                        }
+                        assert_eq!(point.makeup_protection().to_bits(), c.makeup_protection(x, y).to_bits());
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+    pub(super) fn analysis(w: u32, h: u32) -> Arc<PhotoAnalysis> {
         let mut bank = vec![0; w as usize * h as usize * 68];
         for y in 0..h as usize {
             for x in 0..w as usize {
@@ -47,6 +154,8 @@ use crate::retouch::registry::StageId;
             score: 1.0,
             kps: [[0.0; 2]; 5],
             landmarks: vec![],
+            landmarks_194: None,
+            pose_euler: None,
             skin_tone: [0.5; 3],
             person_id: None,
             instance_id: None,
@@ -74,8 +183,106 @@ use crate::retouch::registry::StageId;
             face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
             body_slim_flows: Vec::new(),
+            body_shaping_materials: Vec::new(),
         })
     }
+    #[test]
+    fn lens_landmarks_and_masks_match_in_nonzero_origin_regions() -> Result<()> {
+        let mut a = (*analysis(96, 128)).clone();
+        a.context.faces[0].landmarks = vec![[36.0, 43.0]; 106];
+        let bank = a.local_tone_bank.clone();
+        let a = Arc::new(a);
+        let neutral = Context::new(a.clone(), &AdjustParams::default(), (192, 256))?;
+        let p = AdjustParams { distortion: 25.0, keystone_h: 15.0, ..Default::default() };
+        let mut c = Context::new(a.clone(), &p, (192, 256))?;
+        c.origin = [11, 17];
+        let uv = c.source_to_output([36.0, 43.0]).unwrap();
+        let gx = uv[0] * 192.0;
+        let gy = uv[1] * 256.0;
+        let rect = [2, 3, 90, 120];
+        let roi = Roi { rect, slot: 0, semantic: 15, iris: false, mode: MaskMode::Standard };
+        let lm = crate::retouch::guards::face_landmarks_in_roi(&c, roi, rect, 64).unwrap();
+        assert!((lm[0][0] as f64 - (gx-13.0)*64.0/88.0).abs() < 0.001);
+        assert!((lm[0][1] as f64 - (gy-20.0)*64.0/117.0).abs() < 0.001);
+        let expected = neutral.mask(36.5*2.0-0.5, 43.5*2.0-0.5, 0, 15);
+        assert!((c.mask(gx-0.5, gy-0.5, 0, 15)-expected).abs() < 0.001);
+        assert_eq!(a.local_tone_bank, bank, "source bank must remain immutable");
+        assert!(c.geometry.project_source_rect([0.0, 0.0, 96.0, 128.0])?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn lens_signs_and_folded_combinations_keep_source_masks_and_rois_aligned() -> Result<()> {
+        use super::mask_cache::build_roi_mask_with_gate;
+        let a = analysis(96,128);
+        let original_bank = a.local_tone_bank.clone();
+        for (kd,kv,kh) in [(-50.0,0.0,0.0), (50.0,0.0,0.0), (0.0,-50.0,0.0),
+            (0.0,50.0,0.0), (0.0,0.0,-50.0), (0.0,0.0,50.0), (50.0,50.0,50.0), (0.0,0.0,0.0)] {
+            let p = AdjustParams { distortion: kd, keystone_v: kv, keystone_h: kh, ..Default::default() };
+            let c = Context::new(a.clone(), &p, (192,256))?;
+            let rect = c.project([24.0,64.0,73.0,113.0],1.0).expect("body is visible");
+            for y in 0..256 {
+                for x in 0..192 {
+                    let source = c.output_to_warped_source(x as f64,y as f64);
+                    if source[0] >= 24.0 && source[0] <= 73.0 && source[1] >= 64.0 && source[1] <= 113.0 {
+                        assert!(x >= rect[0] && x < rect[2] && y >= rect[1] && y < rect[3],
+                            "{kd},{kv},{kh}: mapped pixel {x},{y} absent from ROI {rect:?}");
+                    }
+                }
+            }
+            let roi = Roi { rect: [0,0,192,256], slot: 0, semantic: 4, iris: false, mode: MaskMode::IncludeLips };
+            let cached = build_roi_mask_with_gate(&c,roi,roi.rect,32,true,&|| Ok(()))?;
+            for y in 0..32 {
+                for x in 0..32 {
+                    let px = (x as f64+0.5)*192.0/32.0-0.5;
+                    let py = (y as f64+0.5)*256.0/32.0-0.5;
+                    let source = c.geometry.output_to_source_boundary([(px+0.5)/192.0,(py+0.5)/256.0]);
+                    let expected = bilinear(source[0]-0.5,source[1]-0.5,96,128,|sx,sy| {
+                        a.local_tone_bank.as_ref().unwrap()[(sy*96+sx)*68+4] as f32/255.0
+                    });
+                    assert_eq!(cached.mask_512.pixels()[y*32+x].to_bits(),expected.to_bits(),
+                        "{kd},{kv},{kh}: SourceMask pixel {x},{y}");
+                }
+            }
+            assert_eq!(a.local_tone_bank,original_bank);
+            assert_eq!((p.distortion,p.keystone_v,p.keystone_h),(kd,kv,kh));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lens_full_signed_domain_keeps_unique_landmarks_and_anatomical_protection() -> Result<()> {
+        use super::mask_cache::build_roi_mask_with_gate;
+        let a = analysis(96,128);
+        for signed in -100..=100 {
+            let p = AdjustParams { distortion: signed as f32, keystone_v: 50.0, keystone_h: 50.0, ..Default::default() };
+            let geometry = crate::masks::OutputToSourceMapper::new(&a,&p)?;
+            for uv in [[0.0,0.0],[0.0,1.0],[0.5,0.5],[0.89,0.89],[1.0,0.0],[1.0,1.0]] {
+                let source = geometry.output_to_source_boundary(uv);
+                let (u,v) = geometry.source_to_output_norm(source[0] as f32,source[1] as f32)?;
+                assert!((u as f64-uv[0]).abs()*96.0 < 0.02,"{signed}: {uv:?}");
+                assert!((v as f64-uv[1]).abs()*128.0 < 0.02,"{signed}: {uv:?}");
+            }
+            if signed % 50 != 0 { continue; }
+            let point = geometry.output_to_source_boundary([0.89,0.89]);
+            let mut face = (*a).clone();
+            face.context.faces[0].landmarks = vec![[point[0] as f32-0.5,point[1] as f32-0.5];106];
+            let c = Context::new(Arc::new(face),&p,(192,256))?;
+            let roi = Roi { rect: [0,0,192,256], slot: 0, semantic: 3, iris: false, mode: MaskMode::Standard };
+            let semantic = build_roi_mask_with_gate(&c,roi,roi.rect,32,false,&|| Ok(()))?;
+            assert!(semantic.mask_512.pixels().iter().any(|v| *v > 0.0));
+            let protected = build_roi_mask_with_gate(&c,Roi { mode: MaskMode::StrictMole,..roi },roi.rect,32,false,&|| Ok(()))?;
+            let uv = c.source_to_output([point[0]-0.5,point[1]-0.5]).expect("landmark has one visible preimage");
+            assert!((uv[0]-0.89).abs()*192.0 < 0.02);
+            assert!((uv[1]-0.89).abs()*256.0 < 0.02);
+            let mapped = [uv[0]*192.0-0.5,uv[1]*256.0-0.5];
+            assert_eq!(c.allowed(mapped[0],mapped[1],Roi { mode: MaskMode::StrictMole,..roi }),0.0);
+            assert!(semantic.mask_512.pixels().iter().zip(protected.mask_512.pixels()).any(|(a,b)| a > b),
+                "{signed}: anatomical protection must remove mask coverage");
+        }
+        Ok(())
+    }
+
     #[test]
     fn masks_follow_crop_rotation_flip_and_preserve_iris() -> Result<()> {
         let a = analysis(96, 128);
@@ -103,6 +310,9 @@ use crate::retouch::registry::StageId;
         p.active_face = 1.0;
         let c = Context::new(a, &p, (384, 512))?;
         assert!(c.heads.is_empty() && c.eyes.is_empty() && c.bodies.is_empty());
+        for stage in [StageId::Hyq, StageId::Qyd] {
+            assert!(c.rois(stage.index()).is_empty(), "under-eye corrections cannot target another person");
+        }
         Ok(())
     }
     #[test]
@@ -119,7 +329,7 @@ use crate::retouch::registry::StageId;
         );
         let path = output.join("input.png");
         input.save(&path)?;
-        let mut config = SdkConfig::from_environment();
+        let mut config = SdkConfig::from_environment()?;
         config.backend = Backend::Cpu;
         config.cache_dir = None;
         let mut session = Session::new(config)?;
@@ -133,14 +343,14 @@ use crate::retouch::registry::StageId;
         };
         let base = session.render_preview(&Recipe::default(), full)?;
         let mut results = vec![];
-        for i in 3..COUNT {
+        for i in StageId::Flw.index()..=StageId::EyeHxs.index() {
             let mut recipe = Recipe::default();
-            match i {
-                3 => recipe.params.retouch_flw = 100.0,
-                4 => recipe.params.retouch_face_skin_unify = 100.0,
-                5 => recipe.params.retouch_body_hlsmooth = 100.0,
-                6 => recipe.params.retouch_body_neutral_gray = 100.0,
-                _ => recipe.params.retouch_eye_hxs = 100.0,
+            match StageId::from_index(i).unwrap() {
+                StageId::Flw => recipe.params.retouch_flw = 100.0,
+                StageId::FaceSkinUnify => recipe.params.retouch_face_skin_unify = 100.0,
+                StageId::BodyNeutralGray => recipe.params.retouch_body_neutral_gray = 100.0,
+                StageId::EyeHxs => recipe.params.retouch_eye_hxs = 100.0,
+                _ => unreachable!(),
             };
             let start = Instant::now();
             let frame = session.render_preview(&recipe, full)?;
@@ -169,12 +379,11 @@ use crate::retouch::registry::StageId;
                     }
                 }
             }
-            if i != 7 {
+            if i != StageId::EyeHxs.index() {
                 assert!(changed > 0, "model {} made no change", PRESETS[i].key());
             }
-            let model = session.retouch.models[i].as_ref().unwrap();
             assert_eq!(
-                model.execution_provider(),
+                session.retouch.models[i].lock().unwrap().as_ref().unwrap().execution_provider(),
                 Some(pm_ai::retouch_endpoint::RetouchExecutionProvider::Cuda)
             );
             let start = Instant::now();
@@ -293,27 +502,28 @@ use crate::retouch::registry::StageId;
     #[test]
     fn sdk_body_neutral_mix_uses_cached_condition_and_all_degrees() -> Result<()> {
         let masks = [0.0f32, 0.25, 0.75, 1.0];
-        let stages = [Some(Stage {
-            upstream: vec![],
-            data: StageData::Sparse(vec![SparseDeltaPatch {
-                rect: [0, 0, 4, 1],
-                delta: vec![0.6; 12],
-                body_mask: Some(masks.to_vec()),
-                wocan_mask: None,
-                multihead_masks: None,
-                high_freq_rgb: None,
-            }]),
-        })];
+        let patches = [SparseDeltaPatch {
+            rect: [0, 0, 4, 1],
+            delta: vec![0.6; 12],
+            body_mask: Some(masks.to_vec()),
+            wocan_mask: None,
+            multihead_masks: None,
+            high_freq_rgb: None,
+        }];
         for degree in 0..=100 {
             let mut source = vec![0.2; 12];
-            apply_sparse_stages(&mut source, 4, &stages, &[degree as f32], 0.0, &[], true)?;
+            apply_sparse_patches(
+                &mut source, 4, StageId::BodyNeutralGray.index(), &patches,
+                degree as f32, SparseSubParams::default(),
+            );
             for (i, m) in masks.iter().copied().enumerate() {
-                let ratio = if m == 0.0 {
-                    0.0
-                } else {
+                let ratio = if m == 0.0 { 0.0 } else {
                     (2.0 * m * degree as f32 / 100.0).min(1.0) / (2.0 * m).min(1.0)
                 };
-                assert!((source[i * 3] - (0.2 + 0.6 * ratio)).abs() < 1e-6);
+                assert!((source[i * 3] - (0.2 + 0.6 * ratio)).abs() < 1e-5);
+            }
+            if degree == 50 {
+                assert!((source[3 * 3] - 0.8).abs() < 1e-5, "degree=50 must match the cached endpoint saturation at mask=1");
             }
         }
         Ok(())
@@ -382,7 +592,7 @@ use crate::retouch::registry::StageId;
             reliability: 1.0,
         });
         let c = Context::new(Arc::new(a), &AdjustParams::default(), (200, 300))?;
-        let furu_rois = c.rois(23);
+        let furu_rois = c.rois(StageId::Furu.index());
         assert_eq!(furu_rois.len(), 2, "expected distinct left & right armpit ROIs");
         // Left armpit centered near (60 + 6.4 = 66.4, 120 + 27.2 = 147.2) with radius ~22.4
         let l = furu_rois[0].rect;
@@ -413,7 +623,7 @@ use crate::retouch::registry::StageId;
             reliability: 1.0,
         });
         let c_side = Context::new(Arc::new(a_side), &AdjustParams::default(), (200, 300))?;
-        let side_rois = c_side.rois(23);
+        let side_rois = c_side.rois(StageId::Furu.index());
         assert_eq!(side_rois.len(), 1, "side-profile pose should emit 1 merged armpit ROI");
         let sr = side_rois[0].rect;
         let scy = (sr[1] + sr[3]) as f32 * 0.5;
@@ -434,9 +644,9 @@ use crate::retouch::registry::StageId;
     #[test]
     fn wocan_keep_protects_pretarsal_pixels_while_removing_eyebag() -> Result<()> {
         // 2 pixels: pixel 0 is pretarsal 卧蚕 (wocan=1.0), pixel 1 is lower eye-bag (wocan=0.0)
-        let stages = [Some(Stage {
-            upstream: vec![],
-            data: StageData::Sparse(vec![SparseDeltaPatch {
+        let stages = [Some(Stage::new(
+            vec![],
+            StageData::Sparse(vec![SparseDeltaPatch {
                 rect: [0, 0, 2, 1],
                 delta: vec![0.30; 6],
                 body_mask: None,
@@ -444,7 +654,7 @@ use crate::retouch::registry::StageId;
                 multihead_masks: None,
                 high_freq_rgb: None,
             }]),
-        })];
+        ))];
         let mut src_no_keep = vec![0.40; 6];
         apply_sparse_stages(&mut src_no_keep, 2, &stages, &[100.0], 0.0, &[], true)?;
         assert!((src_no_keep[0] - 0.70).abs() < 1e-5);
@@ -473,7 +683,7 @@ use crate::retouch::registry::StageId;
         }
         a.local_tone_bank = Some(bank);
         let c = Context::new(Arc::new(a), &AdjustParams::default(), (w, h))?;
-        let rois = c.rois(8);
+        let rois = c.rois(StageId::BodyBlemish.index());
         assert!(rois.len() >= 2, "expected separate connected-component body blemish ROIs, got {}", rois.len());
         assert!(rois[0].rect[2] - rois[0].rect[0] < 120, "body blemish ROI should be tight local crop");
         Ok(())
@@ -543,7 +753,7 @@ use crate::retouch::registry::StageId;
     }
 
     #[test]
-    fn qyg_deoil_preserves_matte_fair_skin_and_attenuates_specular_glare() -> Result<()> {
+    fn qyg_deoil_passes_neural_delta_without_post_processing_attenuation() -> Result<()> {
         let c = Context::new(analysis(96, 128), &AdjustParams::default(), (96, 128))?;
         let roi = Roi {
             rect: [0, 0, 64, 64],
@@ -553,78 +763,25 @@ use crate::retouch::registry::StageId;
             mode: MaskMode::Standard,
         };
         let edge = 64usize;
-        let mut input = vec![0.0f32; edge * edge * 3];
+        let input = vec![0.78f32; edge * edge * 3];
         let mask = vec![1.0f32; edge * edge];
         let mut delta = vec![0.0f32; edge * edge * 3];
-        for y in 0..edge {
-            for x in 0..edge {
-                let p = (y * edge + x) * 3;
-                if x < 16 {
-                    // Normal matte skin with tiny sub-threshold neural float drift (-0.004)
-                    input[p] = 0.78;
-                    input[p + 1] = 0.66;
-                    input[p + 2] = 0.60;
-                    delta[p] = -0.004;
-                    delta[p + 1] = -0.004;
-                    delta[p + 2] = -0.004;
-                } else if x < 32 {
-                    // Genuine neural-predicted specular attenuation (-0.18) on nose/forehead shine
-                    input[p] = 0.94;
-                    input[p + 1] = 0.86;
-                    input[p + 2] = 0.84;
-                    delta[p] = -0.18;
-                    delta[p + 1] = -0.18;
-                    delta[p + 2] = -0.18;
-                } else if x < 48 {
-                    // Accidental brightening prediction (+0.08) -> must be strictly zeroed
-                    input[p] = 0.75;
-                    input[p + 1] = 0.62;
-                    input[p + 2] = 0.56;
-                    delta[p] = 0.08;
-                    delta[p + 1] = 0.08;
-                    delta[p + 2] = 0.08;
-                } else {
-                    // Vivid high-saturation pink cheek blush -> must be protected
-                    input[p] = 0.92;
-                    input[p + 1] = 0.42;
-                    input[p + 2] = 0.50;
-                    delta[p] = -0.15;
-                    delta[p + 1] = -0.15;
-                    delta[p + 2] = -0.15;
-                }
-            }
+        for p in delta.chunks_exact_mut(3) {
+            p[0] = -0.05;
+            p[1] = -0.05;
+            p[2] = -0.05;
         }
-        refine_stage_delta(StageId::Qyg, &c, roi, roi.rect, edge, &input, &mask, &mut delta);
-
-        let luma_at = |x: usize| {
-            let p = (32 * edge + x) * 3;
-            0.299 * delta[p] + 0.587 * delta[p + 1] + 0.114 * delta[p + 2]
-        };
-        assert!(
-            luma_at(8).abs() < 1e-6,
-            "sub-threshold neural drift must be zeroed by dead-zone: dy={}",
-            luma_at(8)
-        );
-        assert!(
-            luma_at(24) < -0.17,
-            "genuine neural specular attenuation must pass through unattenuated: dy={}",
-            luma_at(24)
-        );
-        assert!(
-            luma_at(40).abs() < 1e-6,
-            "brightening residual must be rejected by darkening-only guard: dy={}",
-            luma_at(40)
-        );
-        assert!(
-            luma_at(56).abs() < 0.01,
-            "high-saturation cheek blush must be protected: dy={}",
-            luma_at(56)
-        );
+        let aux = refine_stage_delta(StageId::Qyg, &c, roi, roi.rect, edge, &input, &mask, &mut delta);
+        assert!(aux.is_none());
+        let mid = 32 * edge * 3;
+        assert!((delta[mid] + 0.05).abs() < 1e-6);
+        assert!((delta[mid + 1] + 0.05).abs() < 1e-6);
+        assert!((delta[mid + 2] + 0.05).abs() < 1e-6);
         Ok(())
     }
 
     #[test]
-    fn body_hlsmooth_and_neutral_gray_use_exposed_body_rois_and_level_tone() -> Result<()> {
+    fn body_neutral_gray_uses_exposed_body_rois_and_preserves_identity() -> Result<()> {
         let (w, h) = (160u32, 200u32);
         let mut a = (*analysis(w, h)).clone();
         let mut bank = vec![0u8; w as usize * h as usize * 68];
@@ -638,10 +795,9 @@ use crate::retouch::registry::StageId;
         }
         a.local_tone_bank = Some(bank);
         let c = Context::new(Arc::new(a), &AdjustParams::default(), (w, h))?;
-        assert!(c.rois(5).len() >= 2, "stage 5 (body_hlsmooth) must use body_blemish_rois");
-        assert!(c.rois(6).len() >= 2, "stage 6 (body_neutral_gray) must use body_blemish_rois");
+        assert!(c.rois(StageId::BodyNeutralGray.index()).len() >= 2, "body_neutral_gray must use body_blemish_rois");
 
-        // Verify stage 6 tonal leveling softens a dark blotch on uniform body skin.
+        // A zero model delta is an identity endpoint, including on visibly uneven skin.
         let edge = 48usize;
         let mut input = vec![0.0f32; edge * edge * 3];
         let mask = vec![1.0f32; edge * edge];
@@ -655,14 +811,9 @@ use crate::retouch::registry::StageId;
                 input[p + 2] = if blotch { 0.32 } else { 0.56 };
             }
         }
-        let roi = c.rois(6)[0];
+        let roi = c.rois(StageId::BodyNeutralGray.index())[0];
         refine_stage_delta(StageId::BodyNeutralGray, &c, roi, roi.rect, edge, &input, &mask, &mut delta);
-        let center_p = (24 * edge + 24) * 3;
-        assert!(
-            delta[center_p] > 0.03,
-            "body_neutral_gray must visibly lift uneven dark skin blotch: {}",
-            delta[center_p]
-        );
+        assert!(delta.iter().all(|&d| d == 0.0), "identity endpoint must not synthesize tonal leveling");
         Ok(())
     }
 
@@ -782,6 +933,730 @@ use crate::retouch::registry::StageId;
             "warped L2 skin mask must shrink inward with face_slim: v0={} v1={}",
             v0[idx],
             v1[idx]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn body_refiners_preserve_neural_delta_without_washout_and_taper_seam() -> Result<()> {
+        let mut a = (*analysis(96, 128)).clone();
+        // Add an intermediate AllFace[12] transition band overlapping BodySkin[4] at y=65..70
+        let mut bank = a.local_tone_bank.clone().unwrap();
+        for y in 65..70usize {
+            for x in 30..65usize {
+                bank[(y * 96 + x) * 68 + 12] = 100; // ~0.39 soft AllFace seam
+                bank[(y * 96 + x) * 68 + 4] = 200;
+            }
+        }
+        a.local_tone_bank = Some(bank);
+        let c = Context::new(Arc::new(a), &AdjustParams::default(), (96, 128))?;
+
+        let mut roi = c.rois(StageId::BodyNeutralGray.index())[0];
+        let edge = 48usize;
+        let input = vec![0.5f32; edge * edge * 3];
+        let mut mask = vec![0.0f32; edge * edge];
+        let mut delta = vec![0.0f32; edge * edge * 3];
+        for y in 8..40 {
+            for x in 8..40 {
+                let i = y * edge + x;
+                mask[i] = 1.0;
+                // Distinct crisp positive pattern from ONNX (alternating texture that blur would wash out)
+                let v = if (x + y) % 2 == 0 { 0.08 } else { 0.02 };
+                delta[i * 3] = v;
+                delta[i * 3 + 1] = v;
+                delta[i * 3 + 2] = v;
+            }
+        }
+        let nn_orig = delta.clone();
+        refine_stage_delta(StageId::BodyNeutralGray, &c, roi, roi.rect, edge, &input, &mask, &mut delta);
+        let p_even = (20 * edge + 20) * 3;
+        let p_odd = (20 * edge + 21) * 3;
+        assert!(
+            (delta[p_even] - nn_orig[p_even]).abs() < 1e-4 && (delta[p_odd] - nn_orig[p_odd]).abs() < 1e-4,
+            "BodyNeutralGrayRefiner must preserve neural delta detail without r=16 washout: even={} odd={}",
+            delta[p_even],
+            delta[p_odd]
+        );
+        assert_eq!(delta[0], 0.0, "outside mask must remain zero");
+
+        // Verify soft AllFace[12] tapers BodySkin[4] smoothly instead of binary zero cliff
+        roi.semantic = 4;
+        let soft_seam = c.allowed(48.0, 67.0, roi);
+        let full_face = c.allowed(48.0, 30.0, roi);
+        assert!(
+            soft_seam > 0.10 && soft_seam < 0.70,
+            "BodySkin along soft AllFace boundary must taper smoothly, got {soft_seam}"
+        );
+        assert_eq!(full_face, 0.0, "solid face must exclude BodySkin");
+        Ok(())
+    }
+
+    #[test]
+    fn body_blemish_rois_retain_more_than_four_components() -> Result<()> {
+        let mut a = (*analysis(200, 200)).clone();
+        let mut bank = vec![0u8; 200 * 200 * 68];
+        // Place 6 disjoint body skin components (>= min_area = 26 px)
+        for comp in 0..6usize {
+            let x0 = 10 + (comp % 3) * 60;
+            let y0 = 15 + (comp / 3) * 90;
+            for y in y0..(y0 + 18) {
+                for x in x0..(x0 + 18) {
+                    let p = &mut bank[(y * 200 + x) * 68..][..68];
+                    p[0] = 255;
+                    p[4] = 240;
+                }
+            }
+        }
+        a.local_tone_bank = Some(bank);
+        let c = Context::new(Arc::new(a), &AdjustParams::default(), (200, 200))?;
+        let rois = c.rois(StageId::BodyNeutralGray.index());
+        assert!(
+            rois.len() >= 6,
+            "multi-limb portraits must retain 5+ body skin ROIs instead of truncating to 4, got {}",
+            rois.len()
+        );
+        Ok(())
+    }
+
+    pub(super) fn synthetic_cache(
+        w: u32,
+        h: u32,
+        context: Context,
+        rgba_pixel: [u8; 4],
+    ) -> crate::retouch::Cache {
+        crate::retouch::Cache {
+            key: "test".into(),
+            geom_key: "geom".into(),
+            mask_key: "mask".into(),
+            non_face_l1_key: "non-face".into(),
+            origin: [0, 0],
+            base: crate::Frame {
+                width: w,
+                height: h,
+                rgba: rgba_pixel
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(w as usize * h as usize * 4)
+                    .collect(),
+                gpu_ms: 0.0,
+                mip: 0,
+            },
+            stages: std::array::from_fn(|_| None),
+            features: Some(context),
+            skin_masks: [None, None],
+            composed_l2: None,
+            base_rgb_f32: None,
+            roi_inputs: std::collections::HashMap::new(),
+            roi_masks: std::collections::HashMap::new(),
+        }
+    }
+
+    #[test]
+    #[ignore = "manual synthetic CPU-only ROI preparation/projection probe; no image or ORT benchmark"]
+    fn hair_cpu_preparation_probe() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let mut records = Vec::new();
+        for (w, h) in [(1202u32, 794u32), (2404, 1588)] {
+            for stage in [StageId::Qsf, StageId::HairStrand] {
+                let mut a = (*analysis(120, 160)).clone();
+                let mut bank = vec![0u8; 120 * 160 * 68];
+                for y in 0..160usize {
+                    for x in 0..120usize {
+                        let p = &mut bank[(y * 120 + x) * 68..][..68];
+                        if (18..100).contains(&x) && (8..148).contains(&y) {
+                            p[0] = 255;
+                            p[5] = 210 + ((x + y) % 46) as u8;
+                        }
+                        if (40..80).contains(&x) && (22..65).contains(&y) {
+                            p[3] = 220;
+                            p[12] = 255;
+                            p[5] = 0;
+                        }
+                        if (30..78).contains(&x) && (100..145).contains(&y) { p[1] = 255; }
+                        if (86..105).contains(&x) && (85..135).contains(&y) { p[17] = 255; }
+                    }
+                }
+                a.source_width = 1200;
+                a.source_height = 1600;
+                a.context.faces[0].bbox = [400.0, 220.0, 800.0, 650.0];
+                a.local_tone_bank = Some(bank);
+                let context = Context::new(Arc::new(a), &AdjustParams::default(), (w, h))?;
+                let rois = context.rois(stage.index()).to_vec();
+                assert!(rois.len() > 1);
+                assert!(!super::delta::can_use_gpu512_for_stage(stage.index(), &rois, [0, 0], w, h, false));
+                let mut cache = synthetic_cache(w, h, context, [128, 128, 128, 255]);
+                cache.base_rgb_f32 = Some((0..w as usize * h as usize * 3)
+                    .map(|i| ((i * 13 + 29) % 251) as f32 / 255.0).collect());
+                let mut raw: HashMap<u64, Vec<f32>> = rois.iter().enumerate().map(|(i, _)| {
+                    (super::delta::wrinkle_roi_key(17, i), (0..512 * 512 * 3)
+                        .map(|p| ((p * 7 + i * 19) % 61) as f32 / 1024.0 - 0.03125).collect())
+                }).collect();
+                let cancel = crate::CancellationToken::default();
+                let mut completed = Vec::new();
+                let started = Instant::now();
+                let (patches, endpoints) = super::delta::sparse_deltas(None, None, &mut cache, stage.index(),
+                    &[0.0; COUNT], SparseSubParams::default(), None, &mut completed,
+                    Some((&mut raw, 17)), &cancel)?;
+                let miss_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let started = Instant::now();
+                let cached = super::delta::sparse_deltas_from_cached(&cache, stage.index(), &endpoints, &cancel)?;
+                let cached_ms = started.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(patches.len(), rois.len());
+                let mut digest = Sha256::new();
+                for (p, c) in patches.iter().zip(&cached) {
+                    assert_eq!(p.rect, c.rect);
+                    for (a, b) in p.delta.iter().zip(&c.delta) {
+                        assert_eq!(a.to_bits(), b.to_bits(), "miss/cached mismatch {:?}", p.rect);
+                        digest.update(a.to_bits().to_le_bytes());
+                    }
+                }
+                records.push(serde_json::json!({"stage": format!("{stage:?}"), "width": w, "height": h,
+                    "roi_count": rois.len(), "roi_pixels": rois.iter().map(|r|
+                        (r.rect[2] - r.rect[0]) as u64 * (r.rect[3] - r.rect[1]) as u64).sum::<u64>(),
+                    "prepare_and_project_ms": miss_ms, "cached_project_normalize_ms": cached_ms,
+                    "sha256": format!("{:x}", digest.finalize())}));
+            }
+        }
+        let result = serde_json::json!({"scope": "synthetic CPU only: mock deltas, no real image, GPU, ORT or model packing",
+            "profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+            "rayon_threads": rayon::current_num_threads(), "records": records});
+        println!("{}", serde_json::to_string_pretty(&result)?);
+        if let Some(path) = std::env::var_os("PM_QSF_CPU_PROBE_OUTPUT") {
+            fs::write(path, serde_json::to_vec_pretty(&result)?)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hair_halo_widens_beyond_twelve_and_qsf_preserves_neural_delta() -> Result<()> {
+        let mut a = (*analysis(200, 200)).clone();
+        let mut bank = vec![0u8; 200 * 200 * 68];
+        for y in 0..200usize {
+            for x in 0..200usize {
+                let in_corners = (x < 8 && y < 8) || (x >= 192 && y >= 192);
+                let in_center_strand = (95..105).contains(&x) && (95..105).contains(&y);
+                if in_corners || in_center_strand {
+                    let p = &mut bank[(y * 200 + x) * 68..][..68];
+                    p[0] = 255;
+                    p[5] = 255;
+                }
+            }
+        }
+        a.local_tone_bank = Some(bank);
+        let c = Context::new(Arc::new(a), &AdjustParams::default(), (200, 200))?;
+        let roi = c.rois(StageId::Qsf.index())[0];
+        let [rl, rt, rr, rb] = roi.rect;
+        let rw = (rr - rl) as usize;
+        let rh = (rb - rt) as usize;
+        assert!(
+            (rl..rr).contains(&100) && (rt..rb).contains(&100),
+            "hair_head ROI {:?} must contain center strand",
+            roi.rect
+        );
+        let mut cache = synthetic_cache(200, 200, c, [128, 128, 128, 255]);
+
+        let cached_mask = super::mask_cache::roi_mask_cached(&mut cache, roi, roi.rect, 512)?;
+        let gx_left = (((95.0 - rl as f64) + 0.5) * 512.0 / rw as f64 - 0.5).round() as usize;
+        let gx_center = (((100.0 - rl as f64) + 0.5) * 512.0 / rw as f64 - 0.5).round() as usize;
+        let gy_center = (((100.0 - rt as f64) + 0.5) * 512.0 / rh as f64 - 0.5).round() as usize;
+        // Outside hair seed (>=20px outside on 512 grid): widened halo must be active (> 0.05).
+        let wide_sample = cached_mask.mask_512.pixels()[gy_center * 512 + (gx_left - 20)];
+        assert!(
+            wide_sample > 0.05,
+            "widened HairHalo must cover outer flyaways >=20px from hair seed, got {wide_sample}"
+        );
+        // Inside hair mass: HairHalo keeps training-aligned solid mask (> 0.5) so qsf.onnx
+        // preserves its internal stray-hair context without severing root contours.
+        let core_sample = cached_mask.mask_512.pixels()[gy_center * 512 + gx_center];
+        assert!(
+            core_sample > 0.50,
+            "HairHalo must retain training-aligned solid hair+halo mask, got {core_sample}"
+        );
+
+        let entry = super::delta::CachedFeatureDelta512 {
+            roi_idx: 0,
+            edge: 4,
+            delta_512: vec![0.10; 4 * 4 * 3].into(),
+            mask_512: vec![0.25; 4 * 4].into(),
+            wocan_512: None,
+            multihead_masks_512: None,
+            high_freq_512: None,
+        };
+        let cancel = crate::CancellationToken::default();
+        let patches = super::delta::sparse_deltas_from_cached(
+            &cache,
+            StageId::Qsf.index(),
+            &[entry],
+            &cancel,
+        )?;
+        assert_eq!(patches.len(), 1);
+        let lx = 100 - rl as usize;
+        let ly = 100 - rt as usize;
+        let center_delta = patches[0].delta[(ly * rw + lx) * 3];
+        assert!(
+            center_delta > 0.09,
+            "Qsf must preserve internally neural-gated delta without double alpha attenuation, got {center_delta}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn eye_hxs_uses_aligned_26x_roi_and_protects_iris_core_while_exposing_sclera() -> Result<()> {
+        let a = analysis(400, 400);
+        let c = Context::new(a, &AdjustParams::default(), (400, 400))?;
+        assert_ne!(
+            MaskMode::Standard.encode_parts(),
+            MaskMode::EyeSclera.encode_parts(),
+            "EyeHxs MaskMode::EyeSclera must bump cache/signature parts beyond Standard"
+        );
+
+        let hxs_rois = c.rois(StageId::EyeHxs.index());
+        let whiten_rois = c.rois(StageId::EyeWhiten.index());
+        let eyelid_rois = c.rois(StageId::EyelidGen.index());
+        assert_eq!(hxs_rois.len(), 2);
+        assert_eq!(whiten_rois.len(), 2);
+        assert_eq!(eyelid_rois.len(), 2);
+        assert_eq!(
+            whiten_rois[0].rect, eyelid_rois[0].rect,
+            "EyeWhiten and EyelidGen must stay unchanged on 2.0x ROI"
+        );
+        assert_eq!(hxs_rois[0].mode, MaskMode::EyeSclera);
+        assert_eq!(whiten_rois[0].mode, MaskMode::Standard);
+
+        let hxs_w = (hxs_rois[0].rect[2] - hxs_rois[0].rect[0]) as f32;
+        let whiten_w = (whiten_rois[0].rect[2] - whiten_rois[0].rect[0]) as f32;
+        let ratio = hxs_w / whiten_w;
+        assert!(
+            (1.25..=1.35).contains(&ratio),
+            "EyeHxs ROI must match 2.6x eye_radius while EyeWhiten stays 2.0x (ratio={ratio:.3}, hxs={hxs_w}, whiten={whiten_w})"
+        );
+
+        let roi = hxs_rois[0];
+        let [rl, rt, rr, rb] = roi.rect;
+        let rw = (rr - rl) as f64;
+        let rh = (rb - rt) as f64;
+        let mut cache = synthetic_cache(400, 400, c, [128, 128, 128, 255]);
+        let cached = super::mask_cache::roi_mask_cached(&mut cache, roi, roi.rect, 256)?;
+        let pres = cached
+            .preserved_512
+            .as_ref()
+            .expect("EyeHxs must provide preserved iris core mask")
+            .pixels();
+        let mask = cached.mask_512.pixels();
+
+        let to_grid = |sx: f64, sy: f64| -> usize {
+            let gx = (((sx - rl as f64) + 0.5) * 256.0 / rw - 0.5)
+                .round()
+                .clamp(0.0, 255.0) as usize;
+            let gy = (((sy - rt as f64) + 0.5) * 256.0 / rh - 0.5)
+                .round()
+                .clamp(0.0, 255.0) as usize;
+            gy * 256 + gx
+        };
+
+        // `analysis(400, 400)` places left eye iris at (150, 133), sclera across +-20px horizontally.
+        let iris_idx = to_grid(150.0, 133.0);
+        let sclera_idx = to_grid(161.0, 133.0);
+        assert!(
+            (pres[iris_idx] - 1.0).abs() < 1e-4,
+            "inner iris core must stay strictly preserved (1.0), got {}",
+            pres[iris_idx]
+        );
+        assert_eq!(
+            mask[iris_idx], 0.0,
+            "iris core must be zeroed out of sclera mask"
+        );
+        assert_eq!(
+            pres[sclera_idx], 0.0,
+            "adjacent sclera outside iris margin must not be chopped by preserved mask, got {}",
+            pres[sclera_idx]
+        );
+        assert!(
+            mask[sclera_idx] > 0.5,
+            "adjacent visible sclera (SEM_EYE_WHITE=15) must stay well-covered, got {}",
+            mask[sclera_idx]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn qsf_builds_hair_head_and_bounded_perimeter_tiles_preserving_hair_gloss_and_blending_seams(
+    ) -> Result<()> {
+        // 1. Tall full-body portrait (`4688x6101`): verify Qsf tiles head + outer silhouette rather than 1 giant ROI.
+        let (pw, ph) = (468usize, 610usize);
+        let mut bank_tall = vec![0u8; pw * ph * 68];
+        for y in 20..570usize {
+            for x in 120..350usize {
+                let p = &mut bank_tall[(y * pw + x) * 68..][..68];
+                p[0] = 255;
+                p[5] = 255;
+                if (40..180).contains(&y) && (160..300).contains(&x) {
+                    p[3] = 220;
+                    p[12] = 255;
+                }
+            }
+        }
+        let mut a_tall = (*analysis(pw as u32, ph as u32)).clone();
+        a_tall.source_width = 4688;
+        a_tall.source_height = 6101;
+        a_tall.local_tone_bank = Some(bank_tall);
+        a_tall.context.faces[0].bbox = [1600.0, 400.0, 3000.0, 1800.0];
+        let c_tall = Context::new(Arc::new(a_tall), &AdjustParams::default(), (4688, 6101))?;
+
+        let qsf_rois = c_tall.rois(StageId::Qsf.index());
+        assert!(
+            qsf_rois.len() >= 4,
+            "tall full-body hair on 4688x6101 must split into hair_head + perimeter tiles, got {}",
+            qsf_rois.len()
+        );
+        let head = qsf_rois[0].rect;
+        let head_w = head[2] - head[0];
+        assert!(
+            (1950..=2100).contains(&head_w),
+            "Qsf primary ROI must be ~1.45x face bbox (~2030px), got {:?}",
+            head
+        );
+        for (i, roi) in qsf_rois.iter().enumerate().skip(1) {
+            let max_edge = (roi.rect[2] - roi.rect[0]).max(roi.rect[3] - roi.rect[1]);
+            assert!(
+                max_edge <= 1400,
+                "Qsf perimeter tile #{i} {:?} exceeds bounded downscale edge (max_edge={max_edge})",
+                roi.rect
+            );
+        }
+        let gloss_rois = c_tall.rois(StageId::HairGloss.index());
+        assert_eq!(gloss_rois.len(), 1);
+        let gloss_h = gloss_rois[0].rect[3] - gloss_rois[0].rect[1];
+        assert!(
+            gloss_h > 4500,
+            "HairGloss must retain its single full-hair ROI ({gloss_h}px)"
+        );
+
+        // 2. Verify HairHalo exclusions (`FaceSkin`, core hair, `Clothes`, non-active slot) + multi-tile blend.
+        let (sw, sh) = (2000u32, 2600u32);
+        let (spw, sph) = (200usize, 260usize);
+        let mut bank = vec![0u8; spw * sph * 68];
+        for y in 0..sph {
+            for x in 0..spw {
+                let p = &mut bank[(y * spw + x) * 68..];
+                // Hair column `x in 45..135, y in 15..220` (`450..1350 x 150..2200`).
+                if (15..220).contains(&y) && (45..135).contains(&x) {
+                    p[0] = 255;
+                    p[5] = 255;
+                }
+                // Active person FaceSkin (`x in 60..120, y in 25..85`) overrides hair inside face region.
+                if (25..85).contains(&y) && (60..120).contains(&x) {
+                    p[3] = 240;
+                    p[12] = 255;
+                    p[5] = 0;
+                }
+                // Clothes patch adjacent/inside lower hair (`x in 50..85, y in 150..185`).
+                if (150..185).contains(&y) && (50..85).contains(&x) {
+                    p[1] = 255;
+                    p[5] = 0;
+                }
+                // Non-active person slot 1 (`x in 115..145, y in 140..190`).
+                if (140..190).contains(&y) && (115..145).contains(&x) {
+                    p[17] = 255;
+                    p[17 + 5] = 255;
+                }
+            }
+        }
+        let mut a = (*analysis(spw as u32, sph as u32)).clone();
+        a.source_width = sw;
+        a.source_height = sh;
+        a.local_tone_bank = Some(bank);
+        a.context.faces[0].bbox = [600.0, 250.0, 1200.0, 850.0];
+        let c = Context::new(Arc::new(a), &AdjustParams::default(), (sw, sh))?;
+        let rois = c.rois(StageId::Qsf.index()).to_vec();
+        assert!(rois.len() >= 3, "expected multiple Qsf tiles on hanging hair, got {}", rois.len());
+        for stage in [StageId::Qsf, StageId::HairStrand] {
+            assert!(!super::delta::can_use_gpu512_for_stage(stage.index(), &rois, [0, 0], sw, sh, false),
+                "overlapping hair ROIs require the CPU partition-of-unity normalization");
+        }
+        let mut cache = synthetic_cache(sw, sh, c, [128, 128, 128, 255]);
+
+        let sample_halo = |cache: &mut crate::retouch::Cache, r_idx: usize, sx: u32, sy: u32| -> Result<f32> {
+            let r = rois[r_idx];
+            let m = super::mask_cache::roi_mask_cached(cache, r, r.rect, 512)?;
+            let rw = (r.rect[2] - r.rect[0]) as f64;
+            let rh = (r.rect[3] - r.rect[1]) as f64;
+            let gx = (((sx - r.rect[0]) as f64 + 0.5) * 512.0 / rw - 0.5)
+                .round()
+                .clamp(0.0, 511.0) as usize;
+            let gy = (((sy - r.rect[1]) as f64 + 0.5) * 512.0 / rh - 0.5)
+                .round()
+                .clamp(0.0, 511.0) as usize;
+            Ok(m.mask_512.pixels()[gy * 512 + gx])
+        };
+
+        // Check FaceSkin exclusion on `hair_head` (`rois[0]`).
+        assert_eq!(sample_halo(&mut cache, 0, 900, 550)?, 0.0, "HairHalo must zero FaceSkin");
+        // Find a lower perimeter tile covering `(900, 1200)` (solid core), `(675, 1675)` (clothes),
+        // `(1300, 1650)` (slot 1), and `(420, 1200)` (outer flyaway halo).
+        let find_tile = |px: u32, py: u32| -> usize {
+            rois.iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, r)| (r.rect[0]..r.rect[2]).contains(&px) && (r.rect[1]..r.rect[3]).contains(&py))
+                .map(|(i, _)| i)
+                .expect("expected Qsf perimeter tile covering lower silhouette point")
+        };
+        let t_core = find_tile(900, 1200);
+        let t_cloth = find_tile(675, 1675);
+        let t_other = find_tile(1300, 1650);
+        let t_outer = find_tile(425, 1200);
+        assert!(
+            sample_halo(&mut cache, t_core, 900, 1200)? > 0.50,
+            "HairHalo must keep training-aligned solid hair+halo mask"
+        );
+        assert_eq!(sample_halo(&mut cache, t_cloth, 675, 1675)?, 0.0, "Clothes must be 0.0");
+        assert_eq!(sample_halo(&mut cache, t_other, 1300, 1650)?, 0.0, "Non-active person slot must be 0.0");
+        assert!(sample_halo(&mut cache, t_outer, 425, 1200)? > 0.05, "outer hair halo must capture flyaways");
+
+        // Check seamless `Σ(w * delta) / Σw` blend across overlapping Qsf tiles without double-addition.
+        let mut pair_opt = None;
+        for i in 0..rois.len() {
+            for j in (i + 1)..rois.len() {
+                let a_r = rois[i].rect;
+                let b_r = rois[j].rect;
+                let ix0 = a_r[0].max(b_r[0]);
+                let iy0 = a_r[1].max(b_r[1]);
+                let ix1 = a_r[2].min(b_r[2]);
+                let iy1 = a_r[3].min(b_r[3]);
+                if ix1 > ix0 + 80 && iy1 > iy0 + 80 {
+                    pair_opt = Some((i, j, [ix0, iy0, ix1, iy1]));
+                    break;
+                }
+            }
+            if pair_opt.is_some() {
+                break;
+            }
+        }
+        let (i0, i1, ov) = pair_opt.expect("expected overlapping Qsf tiles");
+        let entries = vec![
+            super::delta::CachedFeatureDelta512 {
+                roi_idx: i0,
+                edge: 8,
+                delta_512: vec![0.20; 8 * 8 * 3].into(),
+                mask_512: vec![1.0; 8 * 8].into(),
+                wocan_512: None,
+                multihead_masks_512: None,
+                high_freq_512: None,
+            },
+            super::delta::CachedFeatureDelta512 {
+                roi_idx: i1,
+                edge: 8,
+                delta_512: vec![0.40; 8 * 8 * 3].into(),
+                mask_512: vec![1.0; 8 * 8].into(),
+                wocan_512: None,
+                multihead_masks_512: None,
+                high_freq_512: None,
+            },
+        ];
+        let cancel = crate::CancellationToken::default();
+        let patches = super::delta::sparse_deltas_from_cached(
+            &cache,
+            StageId::Qsf.index(),
+            &entries,
+            &cancel,
+        )?;
+        assert_eq!(patches.len(), 2);
+        let mid_x = (ov[0] + ov[2]) / 2;
+        let mut prev_val: Option<f32> = None;
+        for gy in (ov[1] + 20)..(ov[3] - 20) {
+            let mut sum = 0.0f32;
+            for p in &patches {
+                let [l, t, r, b] = p.rect;
+                if (l..r).contains(&mid_x) && (t..b).contains(&gy) {
+                    let pw_p = (r - l) as usize;
+                    sum += p.delta[((gy - t) as usize * pw_p + (mid_x - l) as usize) * 3];
+                }
+            }
+            assert!(
+                (0.199..=0.401).contains(&sum),
+                "multi-tile Qsf partition-of-unity blend at ({mid_x},{gy}) drifted out of [0.20, 0.40]: {sum}"
+            );
+            if let Some(prev) = prev_val {
+                assert!(
+                    (sum - prev).abs() < 0.02,
+                    "overlap blend must be seam-free (prev={prev}, cur={sum})"
+                );
+            }
+            prev_val = Some(sum);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sxb_clamps_white_collar_bleed_to_zero_and_lifts_submental_fold() -> Result<()> {
+        let (w, h) = (320u32, 320u32);
+        let mut bank = vec![0u8; w as usize * h as usize * 68];
+        let mut landmarks = vec![[160.0f32, 100.0f32]; 106];
+        // Eye points used by `HeadFrame::from_landmarks` (`inter_eye = 60`).
+        landmarks[35] = [125.0, 90.0];
+        landmarks[39] = [135.0, 90.0];
+        landmarks[89] = [185.0, 90.0];
+        landmarks[93] = [195.0, 90.0];
+        landmarks[80] = [160.0, 120.0];
+        landmarks[52] = [152.0, 140.0];
+        landmarks[61] = [168.0, 140.0];
+        // Smooth U-shaped 17-point mandible contour: left jaw (105,115) -> chin (160,158) -> right jaw (215,115).
+        const JAW: [usize; 17] = [16, 2, 3, 4, 5, 6, 7, 8, 0, 24, 23, 22, 21, 20, 19, 18, 32];
+        for (k, &idx) in JAW.iter().enumerate() {
+            let t = (k as f32 / 16.0) * 2.0 - 1.0;
+            landmarks[idx] = [160.0 + t * 55.0, 158.0 - 43.0 * t * t];
+        }
+
+        let mut base_rgb = vec![0.0f32; w as usize * h as usize * 3];
+        let mut base_rgba = vec![0u8; w as usize * h as usize * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let p = &mut bank[(y * w as usize + x) * 68..][..68];
+                let mut rgb = [0.5f32, 0.5f32, 0.5f32];
+                if (100..220).contains(&x) && (40..160).contains(&y) {
+                    p[0] = 255;
+                    p[2] = 255;
+                    p[3] = 220;
+                    p[12] = 255;
+                    rgb = [0.76, 0.62, 0.54];
+                }
+                if (115..205).contains(&x) && (158..182).contains(&y) {
+                    p[0] = 255;
+                    p[2] = 255;
+                    p[4] = 220;
+                    p[13] = 220;
+                    let in_fold = (138..182).contains(&x) && (164..172).contains(&y);
+                    rgb = if in_fold {
+                        [0.54, 0.42, 0.36]
+                    } else {
+                        [0.76, 0.62, 0.54]
+                    };
+                }
+                // White shirt collar right below the submental band (`y in 182..220`, overlapping `sxb_tight`).
+                if (90..230).contains(&x) && (182..220).contains(&y) {
+                    p[0] = 255;
+                    p[1] = 255;
+                    p[2] = 0;
+                    p[4] = 0;
+                    p[13] = 0;
+                    rgb = [0.96, 0.96, 0.96];
+                }
+                let q3 = (y * w as usize + x) * 3;
+                base_rgb[q3..q3 + 3].copy_from_slice(&rgb);
+                let q4 = (y * w as usize + x) * 4;
+                base_rgba[q4] = (rgb[0] * 255.0).round() as u8;
+                base_rgba[q4 + 1] = (rgb[1] * 255.0).round() as u8;
+                base_rgba[q4 + 2] = (rgb[2] * 255.0).round() as u8;
+                base_rgba[q4 + 3] = 255;
+            }
+        }
+
+        let mut a = (*analysis(w, h)).clone();
+        a.local_tone_bank = Some(bank.clone());
+        a.context.faces[0].bbox = [100.0, 40.0, 220.0, 160.0];
+        a.context.faces[0].landmarks = landmarks;
+        let c = Context::new(Arc::new(a), &AdjustParams::default(), (w, h))?;
+        let sxb_rois = c.rois(StageId::Sxb.index());
+        assert_eq!(sxb_rois.len(), 1);
+        let roi = sxb_rois[0];
+        let mut cache = synthetic_cache(w, h, c, [128, 128, 128, 255]);
+        cache.base.rgba = base_rgba;
+
+        let edge = 256usize;
+        let input_256 = crate::retouch::dsp::resize_roi_from_rgb(&base_rgb, w as usize, roi.rect, edge)?;
+        let cached_mask = super::mask_cache::roi_mask_cached(&mut cache, roi, roi.rect, edge)?;
+        let mask_px = cached_mask.mask_512.pixels();
+        // Inject raw weak neural output globally inside mask (including right up to collar edge)
+        // so both refiner post-blur clamping and target-res clamping are stressed.
+        let mut delta_256 = vec![0.02f32; edge * edge * 3];
+        let ref_ctx = cache.features.as_ref().unwrap();
+        let wocan_256 = refine_stage_delta(
+            StageId::Sxb,
+            ref_ctx,
+            roi,
+            roi.rect,
+            edge,
+            input_256.pixels(),
+            mask_px,
+            &mut delta_256,
+        );
+        assert!(wocan_256.is_some(), "Sxb refiner must emit blurred submental yy mask");
+
+        let entry = super::delta::CachedFeatureDelta512 {
+            roi_idx: 0,
+            edge,
+            delta_512: delta_256.into(),
+            mask_512: mask_px.into(),
+            wocan_512: wocan_256.map(Into::into),
+            multihead_masks_512: None,
+            high_freq_512: None,
+        };
+        let cancel = crate::CancellationToken::default();
+        let patches = super::delta::sparse_deltas_from_cached(
+            &cache,
+            StageId::Sxb.index(),
+            &[entry],
+            &cancel,
+        )?;
+        assert_eq!(patches.len(), 1);
+
+        let sub = SparseSubParams {
+            sxb_master: 1.0,
+            sxb_cd: 1.0,
+            sxb_yy: 1.0,
+            ..SparseSubParams::default()
+        };
+        // Active Sxb with full `sxb_cd + sxb_yy`: zero bleed on white shirt collar, positive fold lift!
+        let mut out_rgb = base_rgb.clone();
+        crate::retouch::stages::apply_sparse_patches(
+            &mut out_rgb,
+            w as usize,
+            StageId::Sxb.index(),
+            &patches,
+            100.0,
+            sub,
+        );
+        let mut collar_max_abs = 0.0f32;
+        for y in 182..220usize {
+            for x in 90..230usize {
+                let q3 = (y * w as usize + x) * 3;
+                for c_idx in 0..3 {
+                    collar_max_abs = collar_max_abs.max((out_rgb[q3 + c_idx] - base_rgb[q3 + c_idx]).abs());
+                }
+            }
+        }
+        assert_eq!(
+            collar_max_abs, 0.0,
+            "Sxb + sxb_yy must produce exact max_abs == 0.0 on white shirt collar, got {collar_max_abs}"
+        );
+
+        let crease_idx = (168 * w as usize + 160) * 3;
+        let fold_lift = out_rgb[crease_idx] - base_rgb[crease_idx];
+        assert!(
+            fold_lift > 0.015,
+            "Sxb fold luminance leveling must brighten dark submental crease inside safe band, got {fold_lift}"
+        );
+
+        // Master `degree == 0.0`: zero change everywhere even when `sxb_yy/cd == 1.0`.
+        let mut gated_rgb = base_rgb.clone();
+        crate::retouch::stages::apply_sparse_patches(
+            &mut gated_rgb,
+            w as usize,
+            StageId::Sxb.index(),
+            &patches,
+            0.0,
+            sub,
+        );
+        let gated_max_abs = gated_rgb
+            .iter()
+            .zip(base_rgb.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            gated_max_abs, 0.0,
+            "retouchSxb == 0 must block all Sxb/cd/yy edits, got {gated_max_abs}"
         );
         Ok(())
     }

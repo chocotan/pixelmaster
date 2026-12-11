@@ -81,6 +81,8 @@ pub struct LoadedPhotoInfo {
     pub focal: String,
     pub exposure_bias: f64,
     pub as_shot_wb: Option<Vec<f64>>,
+    pub raw_denoise_ready: bool,
+    pub raw_denoise_unavailable_reason: Option<String>,
     /// Analysis restored from the persistent cache for this photo, if any.
     pub ai_analysis: Option<AiAnalysisSummary>,
 }
@@ -117,6 +119,7 @@ pub struct AiAnalysisSummary {
 
 #[napi(object)]
 pub struct RenderOutput {
+    pub timings: serde_json::Value,
     pub width: u32,
     pub height: u32,
     pub rgba: Buffer,
@@ -133,14 +136,28 @@ pub struct RenderOutput {
 
 #[napi(object)]
 pub struct RegionOutput {
+    pub body_support: Option<BodySupportReport>,
+    pub timings: serde_json::Value,
     pub origin_x: u32,
     pub origin_y: u32,
     pub width: u32,
     pub height: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
     pub full_width: u32,
     pub full_height: u32,
     pub rgba: Buffer,
     pub gpu_ms: f64,
+}
+
+#[napi(object)]
+pub struct GlobalHistogramDto {
+    pub hist_r: Vec<u32>,
+    pub hist_g: Vec<u32>,
+    pub hist_b: Vec<u32>,
+    pub hist_luma: Vec<u32>,
+    pub gpu_ms: f64,
+    pub timings: serde_json::Value,
 }
 
 #[napi(object)]
@@ -151,10 +168,61 @@ pub struct OverlayOutput {
 }
 
 #[napi(object)]
+pub struct BodyFeatureSupport {
+    pub feature_key: String,
+    pub status: String,
+    pub applied: bool,
+    pub reason: String,
+    pub requested_value: f64,
+}
+
+#[napi(object)]
+pub struct BodySupportReport {
+    pub features: Vec<BodyFeatureSupport>,
+}
+
+impl From<pm_sdk::BodySupportReport> for BodySupportReport {
+    fn from(report: pm_sdk::BodySupportReport) -> Self {
+        Self {
+            features: report.features.into_iter().map(|feature| BodyFeatureSupport {
+                feature_key: feature.feature_key.to_owned(),
+                status: match feature.status {
+                    pm_sdk::BodySupportStatus::Inactive => "inactive",
+                    pm_sdk::BodySupportStatus::Applied => "applied",
+                    pm_sdk::BodySupportStatus::NotApplicable => "notApplicable",
+                }.to_owned(),
+                applied: feature.applied,
+                reason: feature.reason,
+                requested_value: f64::from(feature.raw_value),
+            }).collect(),
+        }
+    }
+}
+
+impl From<pm_render_contract::BodySupportReport> for BodySupportReport {
+    fn from(report: pm_render_contract::BodySupportReport) -> Self {
+        Self {
+            features: report.features.into_iter().map(|feature| BodyFeatureSupport {
+                feature_key: feature.feature_key,
+                status: match feature.status {
+                    pm_render_contract::BodySupportStatus::Inactive => "inactive",
+                    pm_render_contract::BodySupportStatus::Applied => "applied",
+                    pm_render_contract::BodySupportStatus::NotApplicable => "notApplicable",
+                }.to_owned(),
+                applied: feature.applied,
+                reason: feature.reason,
+                requested_value: f64::from(feature.requested_value),
+            }).collect(),
+        }
+    }
+}
+
+#[napi(object)]
 pub struct WarpGridOutput {
     pub width: u32,
     pub height: u32,
     pub data: Buffer,
+    pub body_support: Option<BodySupportReport>,
 }
 
 #[napi(object)]
@@ -198,6 +266,7 @@ pub struct PresetDto {
 
 pub(crate) fn render_output(f: pm_sdk::RenderedFrame) -> RenderOutput {
     RenderOutput {
+        timings: serde_json::to_value(f.timings).expect("finite render timings"),
         width: f.width,
         height: f.height,
         rgba: Buffer::from(f.rgba),
@@ -215,14 +284,82 @@ pub(crate) fn render_output(f: pm_sdk::RenderedFrame) -> RenderOutput {
 
 pub(crate) fn region_output(f: pm_sdk::RegionFrame) -> RegionOutput {
     RegionOutput {
+        body_support: None,
+        timings: serde_json::to_value(f.timings).expect("finite render timings"),
         origin_x: f.origin_x,
         origin_y: f.origin_y,
         width: f.width,
         height: f.height,
+        pixel_width: f.pixel_width.max(1),
+        pixel_height: f.pixel_height.max(1),
         full_width: f.full_width,
         full_height: f.full_height,
         rgba: Buffer::from(f.rgba),
         gpu_ms: f.gpu_ms,
+    }
+}
+
+fn viewport_render_timings(
+    vp: &pm_render_contract::ViewportResult,
+    legacy: &pm_sdk::RenderStageTimings,
+) -> serde_json::Value {
+    let mut timings = serde_json::to_value(&vp.timings).unwrap_or(serde_json::Value::Null);
+    if let serde_json::Value::Object(ref mut obj) = timings {
+        obj.insert("cacheStatus".into(), serde_json::Value::String(legacy.cache_status.clone()));
+        obj.insert("provider".into(), serde_json::to_value(&legacy.provider).unwrap_or(serde_json::Value::Null));
+        obj.insert("deviceName".into(), serde_json::to_value(&legacy.device_name).unwrap_or(serde_json::Value::Null));
+        obj.insert("backendWallMs".into(), serde_json::json!(legacy.backend_wall_ms));
+        obj.insert("cpuComposeMs".into(), serde_json::json!(vp.timings.l2_compose_ms));
+        obj.insert("ortMs".into(), serde_json::json!(vp.timings.ort_run_ms));
+        obj.insert(
+            "executionContract".into(),
+            serde_json::to_value(&vp.execution_contract).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    timings
+}
+
+pub(crate) fn viewport_region_output(
+    vp: pm_render_contract::ViewportResult,
+    legacy: &pm_sdk::RenderStageTimings,
+) -> RegionOutput {
+    let timings = viewport_render_timings(&vp, legacy);
+    RegionOutput {
+        body_support: vp.body_support.map(Into::into),
+        timings,
+        origin_x: vp.render_rect.x,
+        origin_y: vp.render_rect.y,
+        width: vp.render_rect.width,
+        height: vp.render_rect.height,
+        pixel_width: vp.width.max(1),
+        pixel_height: vp.height.max(1),
+        full_width: vp.canvas_size.width,
+        full_height: vp.canvas_size.height,
+        rgba: Buffer::from(vp.pixels),
+        gpu_ms: vp.timings.wgpu_ms,
+    }
+}
+
+#[cfg(test)]
+#[path = "dto_raw_timing_tests.rs"]
+mod raw_timing_tests;
+
+pub(crate) fn global_histogram_dto(h: pm_render_contract::GlobalHistogramResult) -> GlobalHistogramDto {
+    GlobalHistogramDto {
+        hist_r: h.bins_r,
+        hist_g: h.bins_g,
+        hist_b: h.bins_b,
+        hist_luma: h.bins_luma,
+        gpu_ms: h.histogram_ms,
+        timings: serde_json::json!({
+            "sourceDigest": h.source_digest,
+            "recipeDigest": h.recipe_digest,
+            "geometryDigest": h.geometry_digest,
+            "mipLevel": h.mip_level,
+            "sampleWidth": h.sample_width,
+            "sampleHeight": h.sample_height,
+            "histogramMs": h.histogram_ms,
+        }),
     }
 }
 
@@ -243,5 +380,6 @@ pub(crate) fn warp_grid_output((width, height, floats): (u32, u32, Vec<f32>)) ->
         width,
         height,
         data: Buffer::from(bytes),
+        body_support: None,
     }
 }

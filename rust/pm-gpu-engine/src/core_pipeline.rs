@@ -36,8 +36,9 @@ use output::CoreReadback;
 pub(crate) struct CorePipeline {
     geometry: GeometryPass,
     geometry_f32: Option<GeometryPass>,
+    window_bounds: Option<crate::passes::s1_geometry::source_bounds_gpu::SourceBoundsPipeline>,
     repair: Option<crate::aux::repair::RepairCompositionPass>,
-    denoise: DenoiseDehazePass,
+    pub(crate) denoise: DenoiseDehazePass,
     denoise_f32: Option<DenoiseDehazePass>,
     tone: TonePass,
     tone_f32: Option<TonePass>,
@@ -48,6 +49,12 @@ pub(crate) struct CorePipeline {
     resources: CoreResources,
     local: local::LocalStage,
     portrait: portrait::PortraitStage,
+    retouch_composite: Option<crate::passes::retouch_composite::RetouchCompositePass>,
+    retouch_composite_f32: Option<crate::passes::retouch_composite::RetouchCompositePass>,
+    retouch_keep_texture: Option<crate::passes::retouch_composite::RetouchKeepTexturePass>,
+    retouch_keep_texture_f32: Option<crate::passes::retouch_composite::RetouchKeepTexturePass>,
+    transfer_l3: Option<crate::passes::retouch_composite::TransferL3Pass>,
+    transfer_l3_f32: Option<crate::passes::retouch_composite::TransferL3Pass>,
 }
 pub(crate) struct DerivedCoreResources {
     resources: CoreResources,
@@ -69,21 +76,208 @@ impl CorePipeline {
     pub const IMMUTABLE_ASSET_BYTES: u64 = TonePass::IMMUTABLE_ASSET_BYTES + 28 + 64 + 16;
 
     pub fn new(device: &wgpu::Device) -> Result<Self> {
+        Self::new_cached(device, None)
+    }
+
+    pub fn new_cached(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self> {
         Ok(Self {
-            geometry: GeometryPass::new(device),
+            geometry: GeometryPass::new_for_format_cached(
+                device,
+                wgpu::TextureFormat::Rgba16Float,
+                cache,
+            ),
             geometry_f32: None,
+            window_bounds: None,
             repair: None,
-            denoise: DenoiseDehazePass::new(device),
+            denoise: DenoiseDehazePass::build(device, wgpu::TextureFormat::Rgba16Float, cache),
             denoise_f32: None,
-            tone: TonePass::new(device),
+            tone: TonePass::build_cached(device, wgpu::TextureFormat::Rgba16Float, false, cache),
             tone_f32: None,
             tone_native: None,
-            color: ColorPass::new(device)?,
+            color: ColorPass::new_cached(device, cache)?,
             color_native: None,
-            tone_fields: ToneFieldsPass::new(device),
+            tone_fields: ToneFieldsPass::new_cached(device, cache),
             resources: CoreResources::default(),
-            local: local::LocalStage::new(device),
+            local: local::LocalStage::new_cached(device, cache),
             portrait: portrait::PortraitStage::default(),
+            retouch_composite: None,
+            retouch_composite_f32: None,
+            retouch_keep_texture: None,
+            retouch_keep_texture_f32: None,
+            transfer_l3: None,
+            transfer_l3_f32: None,
+        })
+    }
+
+    pub(crate) fn prewarm_portrait_preparation(
+        &mut self, ctx: &GpuContext, pool: &mut TexturePool,
+    ) -> Result<bool> {
+        let mut built = self.portrait.prewarm_interactive(ctx, pool)?;
+        // First active portrait beauty/skin request promotes the core pipeline to Rgba32Float.
+        // Prewarm the F32 passes alongside S3 composition so the first slider drag never compiles them.
+        let cache = ctx.pipeline_cache();
+        let f32_built = ctx.with_validation_scope("CorePipeline F32 portrait prewarm", |device, _| {
+            let mut any = false;
+            if self.geometry_f32.is_none() {
+                pool.reserve_pipeline_asset_delta(28)?;
+                self.geometry_f32 = Some(GeometryPass::new_for_format_cached(
+                    device,
+                    wgpu::TextureFormat::Rgba32Float,
+                    cache,
+                ));
+                any = true;
+            }
+            if self.denoise_f32.is_none() {
+                self.denoise_f32 = Some(DenoiseDehazePass::build(
+                    device,
+                    wgpu::TextureFormat::Rgba32Float,
+                    cache,
+                ));
+                any = true;
+            }
+            if self.tone_f32.is_none() {
+                let delta = TonePass::IMMUTABLE_ASSET_BYTES + 64;
+                pool.reserve_pipeline_asset_delta(delta)?;
+                self.tone_f32 = Some(TonePass::new_for_format_cached(
+                    device,
+                    wgpu::TextureFormat::Rgba32Float,
+                    cache,
+                ));
+                any = true;
+            }
+            Ok(any)
+        })?;
+        if f32_built {
+            ctx.mark_pipeline_cache_dirty();
+            built = true;
+        }
+        Ok(built)
+    }
+
+    pub fn prewarm_all(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        include_export: bool,
+    ) -> Result<usize> {
+        ctx.with_validation_scope("CorePipeline::prewarm_all", |device, _| {
+            let mut warmed = 0usize;
+            let cache = ctx.pipeline_cache();
+
+            if self.geometry_f32.is_none() {
+                pool.reserve_pipeline_asset_delta(28)?;
+                self.geometry_f32 = Some(GeometryPass::new_for_format_cached(
+                    device,
+                    wgpu::TextureFormat::Rgba32Float,
+                    cache,
+                ));
+                warmed += 1;
+            }
+            if self.window_bounds.is_none() {
+                self.window_bounds = Some(
+                    crate::passes::s1_geometry::source_bounds_gpu::SourceBoundsPipeline::new_cached(
+                        device, cache,
+                    )?,
+                );
+                warmed += 1;
+            }
+            if self.repair.is_none() {
+                pool.reserve_pipeline_asset_delta(48)?;
+                self.repair = Some(
+                    crate::aux::repair::RepairCompositionPass::with_rgba_coverage_cached(
+                        device, cache,
+                    ),
+                );
+                warmed += 1;
+            }
+            if self.denoise_f32.is_none() {
+                self.denoise_f32 = Some(DenoiseDehazePass::build(
+                    device,
+                    wgpu::TextureFormat::Rgba32Float,
+                    cache,
+                ));
+                warmed += 1;
+            }
+            if self.tone_f32.is_none() {
+                let delta = TonePass::IMMUTABLE_ASSET_BYTES + 64;
+                pool.reserve_pipeline_asset_delta(delta)?;
+                self.tone_f32 = Some(TonePass::new_for_format_cached(
+                    device,
+                    wgpu::TextureFormat::Rgba32Float,
+                    cache,
+                ));
+                warmed += 1;
+            }
+            if self.tone_native.is_none() {
+                let delta = TonePass::IMMUTABLE_ASSET_BYTES + 64;
+                pool.reserve_pipeline_asset_delta(delta)?;
+                self.tone_native = Some(TonePass::new_native_hdr_cached(device, cache));
+                warmed += 1;
+            }
+            if self.color_native.is_none() {
+                self.color_native = Some(ColorPass::new_native_hdr_cached(device, cache)?);
+                warmed += 1;
+            }
+
+            let _warp_build = crate::passes::warp_build::WarpBuild::new_cached(device, cache);
+            warmed += 1;
+
+            warmed += self.portrait.prewarm_all(ctx, pool)?;
+            if self.retouch_composite.is_none() {
+                pool.reserve_pipeline_asset_delta(
+                    crate::passes::retouch_composite::RetouchCompositePass::IMMUTABLE_ASSET_BYTES,
+                )?;
+                self.retouch_composite = Some(
+                    crate::passes::retouch_composite::RetouchCompositePass::with_format_cached(
+                        device,
+                        wgpu::TextureFormat::Rgba16Float,
+                        cache,
+                    )?,
+                );
+                warmed += 1;
+            }
+            if self.transfer_l3.is_none() {
+                self.transfer_l3 = Some(
+                    crate::passes::retouch_composite::TransferL3Pass::with_format_cached(
+                        device,
+                        wgpu::TextureFormat::Rgba16Float,
+                        cache,
+                    )?,
+                );
+                warmed += 1;
+            }
+            if self.retouch_keep_texture.is_none() {
+                pool.reserve_pipeline_asset_delta(
+                    crate::passes::retouch_composite::RetouchKeepTexturePass::IMMUTABLE_ASSET_BYTES,
+                )?;
+                self.retouch_keep_texture = Some(
+                    crate::passes::retouch_composite::RetouchKeepTexturePass::with_format_cached(
+                        device,
+                        wgpu::TextureFormat::Rgba16Float,
+                        cache,
+                    )?,
+                );
+                warmed += 1;
+            }
+
+            if include_export {
+                let _stream = crate::export::portrait_stream::gpu::WindowGpu::new(ctx, false)?;
+                let _dom = crate::export::portrait_dominant::gpu::DominantGpu::with_arithmetic(
+                    ctx,
+                    crate::passes::portrait_beauty::NativeArithmetic::CanonicalSse41,
+                )?;
+                let _ckpt = crate::export::portrait_checkpoint::gpu::WindowGpu::new(ctx)?;
+                let _m_pyr = crate::export::moisture_pyramid::gpu::PyramidGpu::new(ctx)?;
+                let _m_con = crate::export::moisture_consumer::gpu::ConsumerGpu::new(ctx)?;
+                let _mips = crate::export::product_renderer::SourceMipFactory::new(ctx)?;
+                warmed += 6;
+            }
+
+            ctx.mark_pipeline_cache_dirty();
+            Ok(warmed)
         })
     }
     pub(crate) fn take_derived_cache(&mut self) -> DerivedCoreResources {
@@ -187,7 +381,65 @@ impl CorePipeline {
         portrait: &crate::uniforms::portrait::PortraitParams,
         roi: NodeRoi,
     ) -> Result<GpuFrame> {
-        self.run(
+        self.render_with_local_retouch_roi(
+            ctx, pool, graph, staging, source, params, curves, store, records, local_color,
+            portrait, roi, None,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_local_retouch_roi(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        graph: &mut RenderGraph,
+        staging: &mut StagingRing,
+        source: &SourcePyramid,
+        params: &RenderParams,
+        curves: &ColorSidecars,
+        store: &mut SidecarStore,
+        records: &[LocalControlRecord],
+        local_color: &crate::uniforms::local_color::LocalColorSidecars,
+        portrait: &crate::uniforms::portrait::PortraitParams,
+        roi: NodeRoi,
+        retouch: Option<&crate::passes::retouch_composite::RetouchPipelineStage<'_>>,
+    ) -> Result<GpuFrame> {
+        self.render_with_local_retouch_roi_and_keep_texture(
+            ctx,
+            pool,
+            graph,
+            staging,
+            source,
+            params,
+            curves,
+            store,
+            records,
+            local_color,
+            portrait,
+            roi,
+            retouch,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_local_retouch_roi_and_keep_texture(
+        &mut self,
+        ctx: &GpuContext,
+        pool: &mut TexturePool,
+        graph: &mut RenderGraph,
+        staging: &mut StagingRing,
+        source: &SourcePyramid,
+        params: &RenderParams,
+        curves: &ColorSidecars,
+        store: &mut SidecarStore,
+        records: &[LocalControlRecord],
+        local_color: &crate::uniforms::local_color::LocalColorSidecars,
+        portrait: &crate::uniforms::portrait::PortraitParams,
+        roi: NodeRoi,
+        retouch: Option<&crate::passes::retouch_composite::RetouchPipelineStage<'_>>,
+        keep_texture: Option<&crate::passes::retouch_composite::RetouchKeepTextureStage<'_>>,
+    ) -> Result<GpuFrame> {
+        self.run_with_retouch_and_keep_texture(
             ctx,
             pool,
             graph,
@@ -201,7 +453,10 @@ impl CorePipeline {
             portrait,
             roi,
             None,
-        )?.into_sdr()
+            retouch,
+            keep_texture,
+        )?
+        .into_sdr()
     }
     pub fn render_hdr_with_local_roi(
         &mut self, ctx: &GpuContext, pool: &mut TexturePool, graph: &mut RenderGraph,

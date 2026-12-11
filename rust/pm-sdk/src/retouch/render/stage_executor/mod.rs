@@ -1,0 +1,268 @@
+//! Ordered retouch lifecycle. Exchanges borrow request data; StageCache owns no pixels.
+use super::*;
+use crate::retouch::registry::{PostPolicy, PreparePolicy, StageCacheBoundary, StageSpec};
+use pm_render_contract::{StageCoverage, StageExecutionRecord, ViewportRect};
+
+mod cache;
+mod input;
+mod model;
+mod process;
+#[cfg(test)]
+mod tests;
+
+use cache::StageCache;
+use input::RunningInput;
+use model::ModelRuntime;
+
+/// The existing immutable request/geometry contract, shared by foreground and prebake callers.
+/// Material slots remain in RetouchRuntime: Cache, ROI masks/inputs, endpoints and shared deltas.
+pub(super) struct FrameExchange<'a> {
+    pub request: request_cache::PersistentStageCtx<'a>,
+    pub geom_key: &'a str,
+    pub cross_geom_key: Option<String>,
+    pub rect: ViewportRect,
+    pub halo: u32,
+    pub sub: SparseSubParams,
+    pub filter: Option<&'a [bool; COUNT]>,
+    pub completeness: Option<sync_prebake::ClosureCompleteness>,
+    wave_of_stage: [usize; COUNT],
+}
+
+impl<'a> FrameExchange<'a> {
+    pub(super) fn new(
+        request: request_cache::PersistentStageCtx<'a>,
+        geom_key: &'a str,
+        rect: ViewportRect,
+        sub: SparseSubParams,
+        filter: Option<&'a [bool; COUNT]>,
+        completeness: Option<sync_prebake::ClosureCompleteness>,
+    ) -> Self {
+        let active = std::array::from_fn(|i| request.strengths[i] != 0.0);
+        let mut wave_of_stage = [0; COUNT];
+        for (wave, stages) in consolidate_disjoint_domain_batches(&active)
+            .iter()
+            .enumerate()
+        {
+            for &stage in stages {
+                wave_of_stage[stage] = wave;
+            }
+        }
+        let halo = HALO
+            * (0..COUNT)
+                .filter(|&i| active[i] && is_tiled_stage(i))
+                .count() as u32;
+        Self {
+            request,
+            geom_key,
+            rect,
+            sub,
+            filter,
+            completeness,
+            halo,
+            wave_of_stage,
+            cross_geom_key: geom_key
+                .rsplit_once(':')
+                .map(|(head, _)| format!("{head}:cross_scale")),
+        }
+    }
+
+    fn stage(&self, exec_pos: usize, id: StageId) -> StageExchange {
+        let spec = id.spec();
+        debug_assert_eq!(
+            spec.prepare_cache_boundary(),
+            StageCacheBoundary::GeometryAndSemantics
+        );
+        debug_assert_eq!(
+            spec.process_cache_boundary(),
+            StageCacheBoundary::OrderedUpstreamPixels
+        );
+        StageExchange {
+            spec,
+            access: std::cell::Cell::new(None),
+            exec_pos,
+            wave: self.wave_of_stage[id.index()],
+            upstream: feature_upstream_for_view_mode(
+                self.request.strengths,
+                self.sub.wocan_keep,
+                id.index(),
+                self.request.view,
+                true,
+            ),
+            coverage: match self.request.view {
+                View::Region { .. }
+                    if self.completeness != Some(sync_prebake::ClosureCompleteness::Complete) =>
+                {
+                    StageCoverage::Partial {
+                        covered_rect: self.rect,
+                    }
+                }
+                _ => StageCoverage::Complete,
+            },
+        }
+    }
+}
+
+/// Per-stage dependencies and publication contract; no copies of image/mask arrays.
+struct StageExchange {
+    spec: &'static StageSpec,
+    access: std::cell::Cell<Option<crate::execution::CacheAccess>>,
+    exec_pos: usize,
+    wave: usize,
+    upstream: Vec<f32>,
+    coverage: StageCoverage,
+}
+
+impl StageExchange {
+    fn index(&self) -> usize {
+        self.spec.id.index()
+    }
+
+    fn record(
+        &self,
+        provider: &str,
+        outcome: &str,
+        reason: &str,
+        coverage: Option<StageCoverage>,
+        fallback: bool,
+    ) -> StageExecutionRecord {
+        StageExecutionRecord {
+            stage_id: self.spec.id.component_id().into(),
+            execution_provider: provider.into(),
+            cache_outcome: outcome.into(),
+            hit_miss_reason: format!("{reason}_wave_{}", self.wave),
+            coverage,
+            gpu_fallback: fallback,
+        }
+    }
+}
+
+/// Already postprocessed in forward order by the registered ROI/tiled adapter.
+/// Endpoint reuse never bypasses the current strength's downstream compose.
+struct ProcessedStage {
+    data: StageData,
+    feature_deltas: Option<Vec<features::CachedFeatureDelta512>>,
+    provider: String,
+    fallback: bool,
+    raw_hit: bool,
+    _model: Option<model::AcquiredModel>,
+}
+
+pub(super) fn execute(session: &mut Session, frame: &FrameExchange<'_>) -> Result<()> {
+    let mut input = RunningInput::default();
+    let runtime = ModelRuntime::new(session, frame);
+    execute_with(session, frame, |session, frame, stage| {
+        process::process_stage(session, frame, stage, &mut input, &runtime)
+    })
+}
+
+/// The provider seam replaces only computation in tests; lookup, cascade and commit stay real.
+fn execute_with(
+    session: &mut Session,
+    frame: &FrameExchange<'_>,
+    mut compute: impl FnMut(&mut Session, &FrameExchange<'_>, &StageExchange) -> Result<ProcessedStage>,
+) -> Result<()> {
+    let mut fallback_count = 0;
+    let mut primary_provider = None;
+    let registry = session.materials.registry.clone();
+    for ((exec_pos, &i), registered) in EXEC_ORDER.iter().enumerate().zip(registry.retouch_stages()) {
+        let stage = frame.stage(exec_pos, STAGE_SPECS[i].id);
+        debug_assert_eq!(registered.id, stage.spec.id.component_id());
+        let started = Instant::now();
+        let record_start = session.last_stage_records.len();
+        let observation = crate::execution::request_observation(session);
+        let inherited = observation.take();
+        let inherited_materials = observation.take_materials();
+        let mut result = (|| {
+            session.cancel.check()?;
+            if StageCache::new(session).enter(frame, &stage)? {
+                return Ok(());
+            }
+            StageCache::new(session).trace_inputs(frame, &stage);
+            if StageCache::new(session).lookup(frame, &stage)? {
+                return Ok(());
+            }
+            let output = compute(session, frame, &stage)?;
+            if output.provider == "Cpu"
+                && session.config.backend != crate::config::Backend::Cpu
+                && std::env::var_os("PM_AI_CPU").is_none()
+            {
+                fallback_count += 1;
+            } else if output.provider != "Cpu" && output.provider != "Cached" {
+                primary_provider.get_or_insert_with(|| output.provider.clone());
+            }
+            StageCache::new(session).commit(frame, &stage, output)?;
+            session.cancel.check()
+        })();
+        use crate::execution::{IdentityReason, MaterialError, StageState, StageTrace};
+        let state_result: Result<StageState> = (|| {
+            Ok(if let Err(error) = &result {
+                StageState::Failed(if error.is::<crate::SdkCancellation>() { MaterialError::Cancelled }
+                    else { MaterialError::ProducerFailed(format!("{error:#}")) })
+            } else {
+                let record = session.last_stage_records.get(record_start).context("retouch stage returned no execution record")?;
+                if record.execution_provider == "Identity" {
+                    StageState::Identity(if record.cache_outcome == "identity" { IdentityReason::ZeroStrength }
+                        else { IdentityReason::NotRequired })
+                } else {
+                    let material = StageCache::new(session).output(frame, &stage)
+                        .context("FalseHit: retouch reported ready without binding stage material")?;
+                    crate::execution::request_observation(session).output_identity(material.clone());
+                    StageState::Ready { access: stage.access.get().context("retouch binding has no access result")?,
+                        artifact: material.id().context("retouch output has no allocation identity")?, producer: stage.spec.id.component_id() }
+                }
+            })
+        })();
+        let state = state_result.unwrap_or_else(|error| {
+            let state = StageState::Failed(MaterialError::ProducerFailed(format!("{error:#}")));
+            result = Err(error);
+            state
+        });
+        let observation = crate::execution::request_observation(session);
+        let lookups = observation.take();
+        let materials = observation.take_materials();
+        observation.restore(inherited_materials);
+        for access in inherited { observation.record(access); }
+        crate::execution::record_request_stage(session, StageTrace {
+            stage_id: registered.id, elapsed: started.elapsed(), cache_lookups: lookups, state,
+            contract: stage.spec.materials(), materials,
+        });
+        if let Err(error) = result {
+            let cancelled = error.is::<crate::SdkCancellation>();
+            session.last_stage_records.push(stage.record(
+                "None",
+                if cancelled { "cancelled" } else { "failed" },
+                if cancelled {
+                    "request_cancelled"
+                } else {
+                    "stage_error"
+                },
+                None,
+                false,
+            ));
+            finish_records(session, primary_provider, fallback_count);
+            return Err(error);
+        }
+    }
+    finish_records(session, primary_provider, fallback_count);
+    Ok(())
+}
+
+fn finish_records(session: &mut Session, primary: Option<String>, fallbacks: u32) {
+    if let Some(provider) = primary {
+        session.render_timings.provider = Some(provider);
+    } else if session.render_timings.provider.is_none() {
+        if session.config.backend == crate::config::Backend::Cpu {
+            session.render_timings.provider = Some("Cpu".into());
+        } else if session
+            .last_stage_records
+            .iter()
+            .any(|r| !matches!(r.execution_provider.as_str(), "Identity" | "None"))
+        {
+            session.render_timings.provider = Some("Cuda".into());
+        }
+    }
+    session
+        .last_execution_contract
+        .transient_cpu_stage_fallbacks = fallbacks;
+    session.last_execution_contract.stage_providers = session.last_stage_records.clone();
+}

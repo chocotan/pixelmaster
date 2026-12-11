@@ -25,6 +25,11 @@ impl PixelMasterBridge {
     }
 
     #[napi]
+    pub fn cancel_model_work(&self) {
+        self.model_work_cancellation.cancel();
+    }
+
+    #[napi]
     pub fn reset_cancellation(&self) {
         self.cancel.reset();
     }
@@ -43,6 +48,7 @@ impl PixelMasterBridge {
 
     #[napi]
     pub async fn close(&self) -> Result<bool> {
+        self.model_work_cancellation.cancel();
         *self
             .progress_callback
             .lock()

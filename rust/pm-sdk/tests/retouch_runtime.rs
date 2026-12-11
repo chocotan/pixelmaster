@@ -4,7 +4,7 @@ use pm_sdk::{Backend, ExportOptions, PreviewOptions, Recipe, SdkConfig, Session}
 use std::{path::PathBuf, time::Instant};
 
 #[test]
-#[ignore = "requires PM_RETOUCH_MODELS, PM_HALIDE_WORKER, ORT_DYLIB_PATH and PM_RETOUCH_TEST_IMAGE"]
+#[ignore = "requires PM_RETOUCH_MODELS, ORT_DYLIB_PATH, PM_RETOUCH_TEST_IMAGE and a compatible wgpu device"]
 fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> anyhow::Result<()> {
     let exports = PathBuf::from(std::env::var("PM_RETOUCH_MODELS")?);
     let root = PathBuf::from(std::env::var("PM_RETOUCH_TEST_OUTPUT")?);
@@ -14,7 +14,7 @@ fn actual_retouch_models_share_preview_region_export_and_match_untiled_ort() -> 
     let input = image::imageops::resize(&image, 577, 529, image::imageops::FilterType::Triangle);
     let input_path = root.join("runtime-input.png");
     input.save(&input_path)?;
-    let mut config = SdkConfig::from_environment();
+    let mut config = SdkConfig::from_environment()?;
     config.backend = Backend::Cpu;
     config.cache_dir = None;
     let mut session = Session::new(config.clone())?;

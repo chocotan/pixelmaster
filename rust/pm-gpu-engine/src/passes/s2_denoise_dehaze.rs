@@ -55,15 +55,19 @@ impl DenoiseDehazePass {
 
     /// Legacy explicit-RNE RGBA16Float output.
     pub fn new(device: &wgpu::Device) -> Self {
-        Self::build(device, wgpu::TextureFormat::Rgba16Float)
+        Self::build(device, wgpu::TextureFormat::Rgba16Float, None)
     }
 
     /// Full-precision output for S3/HDR chains; guide and 48-byte uniform are unchanged.
     pub fn new_f32(device: &wgpu::Device) -> Self {
-        Self::build(device, wgpu::TextureFormat::Rgba32Float)
+        Self::build(device, wgpu::TextureFormat::Rgba32Float, None)
     }
 
-    fn build(device: &wgpu::Device, output_format: wgpu::TextureFormat) -> Self {
+    pub fn build(
+        device: &wgpu::Device,
+        output_format: wgpu::TextureFormat,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let guide_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("S2 guide layout"),
             entries: &[sampled(0), sampled(1), storage(2, wgpu::TextureFormat::Rgba32Float)],
@@ -73,7 +77,7 @@ impl DenoiseDehazePass {
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/s2_detail_guide.wgsl").into()),
         });
         let guide_pipelines = ["box_h", "coefficients", "coefficients_h", "guide"]
-            .map(|entry| pipeline(device, &guide_layout, &guide_shader, entry));
+            .map(|entry| pipeline(device, &guide_layout, &guide_shader, entry, cache));
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("S2 denoise/dehaze layout"),
             entries: &[
@@ -99,7 +103,7 @@ impl DenoiseDehazePass {
             source: wgpu::ShaderSource::Wgsl(Self::shader_source_for_format(output_format)
                 .expect("S2 constructors select a supported output format").into()),
         });
-        let pipeline = pipeline(device, &layout, &shader, "main");
+        let pipeline = pipeline(device, &layout, &shader, "main", cache);
         Self {
             guide_layout,
             guide_pipelines,
@@ -171,6 +175,7 @@ fn pipeline(
     layout: &wgpu::BindGroupLayout,
     shader: &wgpu::ShaderModule,
     entry: &str,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> wgpu::ComputePipeline {
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("S2 pipeline layout"),
@@ -183,7 +188,7 @@ fn pipeline(
         module: shader,
         entry_point: Some(entry),
         compilation_options: Default::default(),
-        cache: None,
+        cache,
     })
 }
 

@@ -29,18 +29,24 @@ pub const PROTECT_SEM_HEAD: u32 = 1 << 6;
 
 /// Fixed-layout metadata passed to the worker. `anchor_count` remains the actual
 /// number of rows; the native bridge pads this table to Halide's 4x512 input.
-mod body;
+pub mod body_shaping_controls;
+pub mod body_shaping_geometry;
+pub mod body_shaping_height;
+pub mod body_shaping_height_items;
+pub mod body_shaping_legs;
+pub mod body_shaping_mesh;
+pub mod body_shaping_program;
 pub mod dense;
 mod face;
 mod uv_mesh;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod routing_tests;
 
-pub use body::{
-    build_body_geometry_table, build_body_geometry_tables, compute_pose_vertical_stretch,
-    PoseVerticalStretch,
-};
-pub use dense::{build_dense_warp_field, build_dense_warp_field_with_max_edge, DenseWarpField};
+pub use dense::{prewarm_semantic_guard, build_dense_warp_field, build_dense_warp_field_with_max_edge,
+    build_dense_warp_with_report, DenseWarpBuild, DenseWarpField};
+pub use body_shaping_program::{BodyFeatureSupport, BodySupportReport, BodySupportStatus, PreparedBodyProgram};
 pub use face::{build_anchors, build_geometry_table, build_geometry_tables};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -360,9 +366,6 @@ impl LiquifyParams {
             self.gum_reduce_left,
             self.gum_reduce_right,
             self.eye_sym,
-            self.face3d_pitch,
-            self.face3d_yaw,
-            self.face3d_roll,
             self.smile_3d,
         ]
         .iter()

@@ -90,7 +90,7 @@ fn displacement(p: vec2<f32>) -> vec2<f32> {
     return finite4(vec4<f32>(v, 0.0, 0.0)).xy;
 }
 // xyz: full-source pixel indices + pre-stretch lens edge coverage.
-fn coordinates(pixel: vec2<u32>) -> vec3<f32> {
+fn coordinates(pixel: vec2<u32>) -> vec4<f32> {
     let full = params.full_canvas.xy;
     let global = vec2<f32>(pixel) + params.tile_scale.xy + 0.5;
     let uv = native_divide(global,params.full_canvas.zw);
@@ -112,9 +112,10 @@ fn coordinates(pixel: vec2<u32>) -> vec3<f32> {
         let a = pk * vec2<f32>(max(aspect, 1.0), max(1.0 / aspect, 1.0));
         let max_r2 = 1.0 + max(aspect * aspect, 1.0 / (aspect * aspect));
         let r2 = clamp(dot(a, a) / max(max_r2 * 0.5, 1.0), 0.0, 2.0);
-        let dist_scale = 1.0 / (1.0 + 0.25 * max(-kd, 0.0));
-        let radius = max(1.0 - 0.35 * kd * r2, 0.20) * dist_scale;
-        let warped = clamp((pk * radius + 1.0) * 0.5, vec2<f32>(-0.5), vec2<f32>(1.5));
+        // The division model keeps d(r * radius)/dr positive through signed +100.
+        let radius = (1.0 + 0.35 * max(-kd, 0.0) * r2)
+                   / ((1.0 + 0.35 * max(kd, 0.0) * r2) * (1.0 + 0.25 * max(-kd, 0.0)));
+        let warped = (pk * radius + 1.0) * 0.5;
         base = warped * full - 0.5;
         let feather = 1.5 / full;
         bounds = smooth_unit((warped.x + feather.x) / feather.x)
@@ -152,14 +153,18 @@ fn coordinates(pixel: vec2<u32>) -> vec3<f32> {
         base.y += (clamp(mapped, 0.0, 1.0) - v) * full.y;
     }
     let warp_p = native_divide(fma(base+0.5,vec2<f32>(textureDimensions(warp)),vec2<f32>(0.0)),full) - 0.5;
-    return vec3<f32>(base + displacement(warp_p), bounds);
+    let disp = displacement(warp_p);
+    return vec4<f32>(base + disp, bounds, length(disp));
 }
 
-fn sample_geometry(coord: vec3<f32>) -> vec4<f32> {
+fn sample_geometry(coord: vec4<f32>) -> vec4<f32> {
     let sample_p = native_divide(fma(coord.xy+0.5,params.mip_window.xy,vec2<f32>(0.0)),params.full_canvas.xy) - 0.5;
     var base = bilinear(sample_p);
-    // Even a zero grid selects Catmull when either warp dimension is >1.
-    if any(textureDimensions(warp) > vec2<u32>(1)) { base = catmull(sample_p); }
+    // Only apply Catmull-Rom where the dense warp actually displaces pixels; untouched regions
+    // remain identical to the identity bilinear path with a smooth transition across the boundary.
+    if coord.w > 1e-4 {
+        base = mix(base, catmull(sample_p), smoothstep(1e-4, 0.25, coord.w));
+    }
     base = finite4(base);
     if all(params.effects == vec4<f32>(0.0)) {
         return vec4<f32>(base.rgb * coord.z, base.a);

@@ -54,6 +54,9 @@ function makeBridge() {
     liquifyCommand: vi.fn<NativeBridge['liquifyCommand']>().mockResolvedValue('{}'),
     repairCommand: vi.fn<NativeBridge['repairCommand']>().mockResolvedValue('{}'),
     exportPhoto: vi.fn<NativeBridge['exportPhoto']>().mockImplementation(async (outPath) => ({ outPath, ...exportResult })),
+    trimIdleResources: vi.fn<NativeBridge['trimIdleResources']>().mockResolvedValue(true),
+    gpuBudgetSnapshotJson: vi.fn<NativeBridge['gpuBudgetSnapshotJson']>().mockResolvedValue('{"pressureTrimRequested":false}'),
+    scheduleRawWindow: vi.fn<NativeBridge['scheduleRawWindow']>().mockReturnValue(true),
   };
 }
 let queue: typeof import('../../electron-src/exportQueue').exportQueue;
@@ -74,17 +77,23 @@ beforeEach(async () => {
   mocks.createBridgeInstance.mockReturnValueOnce(bridge).mockReturnValueOnce(second);
   ({ exportQueue: queue } = await import('../../electron-src/exportQueue'));
 });
-afterEach(() => {
-  queue?.shutdown(); expect(vi.getTimerCount()).toBe(0); vi.useRealTimers();
-  if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
-  tempDir = undefined;
+afterEach(async () => {
+  try {
+    await queue?.shutdown();
+    expect(vi.getTimerCount()).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+    tempDir = undefined;
+  }
 });
 
 describe('background export snapshot replay (mock native, not GUI acceptance)', () => {
-  it('replays DCP, masks and manual state before exact recipe export and closes the Session', async () => {
+  it('replays DCP, masks and manual state on a single persistent worker Bridge until shutdown', async () => {
     const job = input(); const completed = nextBatch();
     expect(queue.enqueue([job]).items[0]).toMatchObject({ status: 'running', progress: 0.04 });
     const final = await completed; const item = final.items[0];
+    expect(mocks.createBridgeInstance).toHaveBeenCalledExactlyOnceWith({ pipelineCacheSlot: 'worker' });
     expect(bridge.loadPhoto).toHaveBeenCalledExactlyOnceWith(job.photoPath);
     expect(bridge.setDcpProfile).toHaveBeenCalledExactlyOnceWith(job.dcpProfilePath, 65);
     expect(bridge.applyCustomMasks).toHaveBeenCalledExactlyOnceWith(job.customMasksDocJson, job.customMasksCropJson);
@@ -92,15 +101,21 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     expect(bridge.repairCommand).toHaveBeenCalledExactlyOnceWith(JSON.stringify({ action: 'importState', state: job.manualRepair }));
     expect(bridge.exportPhoto).toHaveBeenCalledExactlyOnceWith(item.outPath, job.paramsJson, job.curvesJson,
       job.localCurvesJson, job.format, job.quality, job.dcpProfilePath);
-    const methods = ['resetCancellation', 'clearProgress', ...replayMethods, 'exportPhoto', 'close'] as const;
+    const methods = ['resetCancellation', 'clearProgress', ...replayMethods, 'exportPhoto'] as const;
     const order = methods.map((m) => bridge[m].mock.invocationCallOrder[0]);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     expect(item).toMatchObject({ status: 'done', progress: 1, stage: '已完成', ...exportResult });
     expect(final.batchCompleted).toEqual({ succeeded: 1, failed: 0, canceled: 0, lastOutDir: job.outDir });
     expect(queue.getSnapshot().batchCompleted).toBeNull();
+    expect(bridge.close).not.toHaveBeenCalled();
+    expect(queue.getWorkerState()).toBe('Ready');
+
+    await queue.shutdown();
+    expect(bridge.close).toHaveBeenCalledOnce();
+    expect(queue.getWorkerState()).toBe('Closed');
   });
 
-  it('isolates two simultaneously submitted snapshots, same source, FIFO order and EXR extension', async () => {
+  it('reuses the persistent worker Bridge in FIFO order and isolates two simultaneously submitted snapshots', async () => {
     const gate = deferred<unknown>(); bridge.loadPhoto.mockReturnValueOnce(gate.promise);
     const a = input(); const b = input({ format: 'exr', paramsJson: '{"hdrEnabled":true,"hdrMaxEv":3,"exposure":2}',
       curvesJson: '[[[0,0],[1,0.8]]]', localCurvesJson: null, dcpProfilePath: null,
@@ -110,19 +125,20 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     expect(bridge.loadPhoto).toHaveBeenCalledExactlyOnceWith(originalA.photoPath);
     expect(second.loadPhoto).not.toHaveBeenCalled(); gate.resolve(null);
     const final = await completed;
-    expect(mocks.createBridgeInstance).toHaveBeenCalledTimes(2);
-    expect(second.loadPhoto).toHaveBeenCalledExactlyOnceWith(originalB.photoPath);
-    expect(second.applyCustomMasks).not.toHaveBeenCalled();
-    expect(second.setDcpProfile).toHaveBeenCalledExactlyOnceWith(null, 100);
-    expect(second.liquifyCommand).toHaveBeenCalledExactlyOnceWith('{"action":"importState","state":null}');
-    expect(second.repairCommand).toHaveBeenCalledExactlyOnceWith('{"action":"importState","state":null}');
-    for (const [native, job] of [[bridge, originalA], [second, originalB]] as const) {
+    expect(mocks.createBridgeInstance).toHaveBeenCalledTimes(1);
+    expect(bridge.loadPhoto).toHaveBeenNthCalledWith(1, originalA.photoPath);
+    expect(bridge.loadPhoto).toHaveBeenNthCalledWith(2, originalB.photoPath);
+    expect(bridge.applyCustomMasks).toHaveBeenCalledTimes(1);
+    expect(bridge.setDcpProfile).toHaveBeenNthCalledWith(2, null, 100);
+    expect(bridge.liquifyCommand).toHaveBeenNthCalledWith(2, '{"action":"importState","state":null}');
+    expect(bridge.repairCommand).toHaveBeenNthCalledWith(2, '{"action":"importState","state":null}');
+    for (const job of [originalA, originalB]) {
       const item = final.items.find((i) => i.format === job.format)!;
       expect(item.status).toBe('done'); expect(path.extname(item.outPath)).toBe(`.${job.format}`);
-      expect(native.exportPhoto).toHaveBeenCalledExactlyOnceWith(item.outPath, job.paramsJson, job.curvesJson,
+      expect(bridge.exportPhoto).toHaveBeenCalledWith(item.outPath, job.paramsJson, job.curvesJson,
         job.localCurvesJson, job.format, job.quality, job.dcpProfilePath);
-      expect(native.close).toHaveBeenCalledOnce();
     }
+    expect(bridge.close).not.toHaveBeenCalled();
   });
 
   it.each([...replayMethods, 'exportPhoto'] as const)('%s rejection blocks that job and preserves unknown error and old target', async (method) => {
@@ -136,8 +152,13 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     expect(failed.outPath).toBe(path.join(tempDir, 'portrait_pm_2.exr'));
     expect(failed.bytesWritten).toBeUndefined(); expect(fs.readFileSync(sentinel, 'utf8')).toBe('old destination sentinel');
     expect(fs.existsSync(failed.outPath)).toBe(false);
-    if (method !== 'exportPhoto') expect(bridge.exportPhoto).not.toHaveBeenCalled();
-    expect(bridge.close).toHaveBeenCalledOnce(); expect(second.exportPhoto).toHaveBeenCalledOnce();
+    if (method === 'exportPhoto') {
+      expect(bridge.exportPhoto).toHaveBeenCalledTimes(2);
+    } else {
+      expect(bridge.exportPhoto).toHaveBeenCalledTimes(1);
+    }
+    expect(mocks.createBridgeInstance).toHaveBeenCalledTimes(1);
+    expect(bridge.close).not.toHaveBeenCalled();
     expect(final.batchCompleted).toMatchObject({ succeeded: 1, failed: 1, canceled: 0 });
   });
 
@@ -169,10 +190,10 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     expect(fs.readFileSync(final.items[0].outPath, 'utf8')).toBe('mock export');
     expect(bridge.exportPhoto).toHaveBeenCalledExactlyOnceWith(final.items[0].outPath, paramsJson, job.curvesJson,
       job.localCurvesJson, job.format, job.quality, job.dcpProfilePath);
-    expect(bridge.close).toHaveBeenCalledOnce();
+    expect(bridge.close).not.toHaveBeenCalled();
   });
 
-  it('reports directory creation failure, preserves the blocking file and closes the Session', async () => {
+  it('reports directory creation failure, preserves the blocking file and continues FIFO export', async () => {
     tempDir = fs.mkdtempSync(path.join(qaDir, 'blocked-output-'));
     const outDir = path.join(tempDir, 'pixelmaster_export');
     fs.writeFileSync(outDir, 'old destination sentinel');
@@ -181,8 +202,8 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     expect(failed.detail).toContain('EEXIST'); expect(failed.bytesWritten).toBeUndefined();
     expect(failed.detail).toContain(outDir);
     expect(fs.readFileSync(outDir, 'utf8')).toBe('old destination sentinel');
-    expect(bridge.exportPhoto).not.toHaveBeenCalled(); expect(bridge.close).toHaveBeenCalledOnce();
-    expect(second.exportPhoto).toHaveBeenCalledOnce();
+    expect(bridge.exportPhoto).toHaveBeenCalledTimes(1);
+    expect(mocks.createBridgeInstance).toHaveBeenCalledTimes(1);
     expect(final.batchCompleted).toMatchObject({ succeeded: 1, failed: 1, canceled: 0 });
   });
 
@@ -196,7 +217,8 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     const final = await completed;
     expect(final.items[0].status).toBe('canceled');
     expect(fs.existsSync(path.join(tempDir, 'pixelmaster_export'))).toBe(false);
-    expect(bridge.exportPhoto).not.toHaveBeenCalled(); expect(bridge.close).toHaveBeenCalledOnce();
+    expect(bridge.exportPhoto).not.toHaveBeenCalled();
+    expect(bridge.close).not.toHaveBeenCalled();
     expect(final.batchCompleted).toMatchObject({ succeeded: 0, failed: 0, canceled: 1 });
   });
 
@@ -222,7 +244,7 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     pending.reject(new Error('SDK operation cancelled'));
     const final = await completed;
     expect(final.items.every((i) => i.status === 'canceled')).toBe(true);
-    expect(second.loadPhoto).not.toHaveBeenCalled();
+    expect(bridge.loadPhoto).toHaveBeenCalledTimes(1);
     expect(final.batchCompleted).toMatchObject({ succeeded: 0, failed: 0, canceled: 2 });
   });
 
@@ -233,7 +255,7 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     bridge.exportPhoto.mockRejectedValueOnce(error);
     const completed = nextBatch(); queue.enqueue([input()]);
     expect((await completed).items[0]).toMatchObject({ status: 'canceled', detail: '已取消导出' });
-    expect(bridge.close).toHaveBeenCalledOnce();
+    expect(bridge.close).not.toHaveBeenCalled();
   });
 
   it('keeps codec errors containing SDK operation cancelled as errors with the original detail', async () => {
@@ -241,7 +263,7 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     bridge.exportPhoto.mockRejectedValueOnce(Object.assign(new Error(detail), { code: 'GenericFailure' }));
     const completed = nextBatch(); queue.enqueue([input()]);
     expect((await completed).items[0]).toMatchObject({ status: 'error', detail });
-    expect(bridge.close).toHaveBeenCalledOnce();
+    expect(bridge.close).not.toHaveBeenCalled();
   });
 
   it('reports committed native success even if cancellation arrived too late', async () => {
@@ -258,5 +280,96 @@ describe('background export snapshot replay (mock native, not GUI acceptance)', 
     const completed = nextBatch(); const id = queue.enqueue([input()]).items[0].id;
     await started.promise; queue.cancel(id); pending.reject(new Error('invalid saved repair state'));
     expect((await completed).items[0]).toMatchObject({ status: 'error', detail: 'invalid saved repair state' });
+  });
+
+  it('transitions Ready -> IdleTrimmed at 30s idle and immediately trims under GPU pressure', async () => {
+    const completed = nextBatch();
+    queue.enqueue([input()]);
+    await completed;
+    expect(queue.getWorkerState()).toBe('Ready');
+    expect(bridge.trimIdleResources).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(29_999);
+    await vi.runAllTicks();
+    expect(queue.getWorkerState()).toBe('Ready');
+
+    vi.advanceTimersByTime(1);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(bridge.trimIdleResources).toHaveBeenCalledExactlyOnceWith(true);
+    expect(queue.getWorkerState()).toBe('IdleTrimmed');
+
+    // Next batch with GPU pressure trims immediately without waiting 30s
+    bridge.gpuBudgetSnapshotJson.mockResolvedValueOnce('{"pressureTrimRequested":true}');
+    const secondDone = nextBatch();
+    queue.enqueue([input({ format: 'png' })]);
+    await secondDone;
+    expect(bridge.trimIdleResources).toHaveBeenCalledTimes(2);
+    expect(queue.getWorkerState()).toBe('IdleTrimmed');
+  });
+
+  it('prioritizes Export over SyncPrebake and prefetches at most 1 distinct next source', async () => {
+    const gate = deferred<unknown>();
+    const order: string[] = [];
+    bridge.exportPhoto.mockImplementationOnce(async () => {
+      await gate.promise;
+      order.push('export_p1');
+      return { outPath: 'p1.jpg', ...exportResult };
+    });
+
+    const firstDone = nextBatch();
+    queue.enqueue([
+      input({ photoPath: path.join(qaDir, 'fixtures/p1.raw') }),
+      input({ photoPath: path.join(qaDir, 'fixtures/p2.raw') }),
+    ]);
+
+    const bgPromise = queue.runBackgroundWorkerTask(async () => {
+      order.push('syncPrebake');
+      return true;
+    });
+    expect(bridge.scheduleRawWindow).toHaveBeenCalledExactlyOnceWith(
+      [path.join(qaDir, 'fixtures/p2.raw')],
+      0,
+    );
+
+    bridge.exportPhoto.mockImplementationOnce(async (outPath) => {
+      order.push('export_p2');
+      return { outPath, ...exportResult };
+    });
+    gate.resolve({ outPath: 'p1.jpg', ...exportResult });
+    await firstDone;
+    await bgPromise;
+    expect(order).toEqual(['export_p1', 'export_p2', 'syncPrebake']);
+  });
+
+  it('rebuilds worker Bridge at most once on pre-commit DeviceLost and never retries CUDA errors', async () => {
+    bridge.exportPhoto.mockRejectedValueOnce(new Error('GpuDeviceLost: surface lost'));
+    const done1 = nextBatch();
+    queue.enqueue([input()]);
+    const snap1 = await done1;
+    expect(snap1.items[0].status).toBe('done');
+    expect(bridge.close).toHaveBeenCalledOnce();
+    expect(mocks.createBridgeInstance).toHaveBeenCalledTimes(2);
+    expect(second.exportPhoto).toHaveBeenCalledOnce();
+
+    // Non-device-lost CUDA error is NOT retried
+    second.exportPhoto.mockRejectedValueOnce(new Error('Cuda execution provider OOM'));
+    const done2 = nextBatch();
+    queue.enqueue([input()]);
+    const snap2 = await done2;
+    expect(snap2.items[0]).toMatchObject({ status: 'error', detail: 'Cuda execution provider OOM' });
+    expect(mocks.createBridgeInstance).toHaveBeenCalledTimes(2);
+
+    // Exhausting max 1 DeviceLost retry transitions to Failed cleanly
+    const third = makeBridge();
+    mocks.createBridgeInstance.mockReturnValueOnce(third);
+    second.exportPhoto.mockRejectedValueOnce(new Error('GpuDeviceLost: device is lost'));
+    third.exportPhoto.mockRejectedValueOnce(new Error('GpuDeviceLost: device is lost'));
+    const done3 = nextBatch();
+    queue.enqueue([input()]);
+    const snap3 = await done3;
+    expect(snap3.items[0].status).toBe('error');
+    expect(queue.getWorkerState()).toBe('Failed');
+    expect(mocks.createBridgeInstance).toHaveBeenCalledTimes(3);
   });
 });

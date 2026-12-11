@@ -18,7 +18,7 @@ test('real submission generations, backend snapshot and cancel-reset', { skip: !
   for (const feature of ['default', 'wgpu']) {
     const addon = require(path.join(run, 'native', feature, 'pm_napi.node'));
     const bridge = new addon.PixelMasterBridge(JSON.stringify({ renderBackend: feature === 'wgpu' ? 'wgpu' : 'halide',
-      backend: 'cpu', workerPath: pins.worker.path, cacheDir: null }));
+      backend: 'cpu', cacheDir: null }));
     try {
       await t.test(`${feature}: lazy None and stable actual backend-scoped readout`, async () => {
         assert.equal(JSON.parse(await bridge.revisionSnapshotJson()), null);

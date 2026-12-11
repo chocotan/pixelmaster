@@ -7,48 +7,86 @@ pub struct CompositionPass {
     pipelines:HashMap<(&'static str,&'static str),wgpu::ComputePipeline>,
     correction:CorrectionPass,unification:UnificationPass,moisture:MoisturePass,
     format:wgpu::TextureFormat,
+    high_lut:wgpu::Buffer,
+    hlf_lut:wgpu::Buffer,
+    moisture_table:wgpu::Buffer,
     arithmetic:NativeArithmetic,
 }
 impl CompositionPass {
+    pub fn immutable_asset_bytes()->u64 {65536+super::super::moisture::table_bytes().len() as u64+super::super::hlf_math::LUT_BYTES}
     pub fn new(device:&wgpu::Device)->Result<Self> {Self::with_output_format(device,wgpu::TextureFormat::Rgba32Float)}
     pub fn with_output_format(device:&wgpu::Device,format:wgpu::TextureFormat)->Result<Self> {
         Self::with_output_format_and_arithmetic(device,format,NativeArithmetic::HostFma)
     }
     pub fn with_output_format_and_arithmetic(device:&wgpu::Device,format:wgpu::TextureFormat,arithmetic:NativeArithmetic)->Result<Self> {
-        let sources=super::shader_sources_with_arithmetic(format,arithmetic)?;let correction=CorrectionPass::with_arithmetic(device,arithmetic)?;let unification=UnificationPass::with_output_format_and_arithmetic(device,wgpu::TextureFormat::Rgba32Float,arithmetic)?;let moisture=MoisturePass::new(device)?;
+        Self::with_output_format_and_arithmetic_cached(device,format,arithmetic,None)
+    }
+    pub fn with_output_format_and_arithmetic_cached(device:&wgpu::Device,format:wgpu::TextureFormat,arithmetic:NativeArithmetic,cache:Option<&wgpu::PipelineCache>)->Result<Self> {
+        let sources=super::shader_sources_with_arithmetic(format,arithmetic)?;let correction=CorrectionPass::with_arithmetic_cached(device,arithmetic,cache)?;let unification=UnificationPass::with_output_format_and_arithmetic_cached(device,wgpu::TextureFormat::Rgba32Float,arithmetic,cache)?;let moisture=MoisturePass::new_cached(device,cache)?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);let mut pipelines=HashMap::new();
         for (name,source) in sources {
-            let names:&[&str]=match name {"prepare"=>&["prepare"],"surface"=>&["triangular","skin_reference","skin_wide","finish_byte"],"glow"=>&["dominant_rows","dominant_finish","luma_horizontal","water_byte"],"texture"=>&["horizontal","finish_byte"],"frequency"=>&["decompose_h","decompose_v","surface_h","surface_v","reconstruct"],"clarity"=>&["finish_byte"],_=>&["finish"]};
+            let names:&[&str]=match name {"prepare"=>&["prepare"],"surface"=>&["triangular","skin_reference","skin_wide","finish_byte"],"glow"=>&["dominant_rows","dominant_finish","luma_horizontal","water_byte"],"texture"=>&["horizontal","finish_byte"],"frequency"=>super::hlf::ENTRIES,"clarity"=>&["finish_byte"],_=>&["finish"]};
             let module=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some(name),source:wgpu::ShaderSource::Wgsl(source.into())});
-            for &entry in names {let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache:None});pipelines.insert((name,entry),pipeline);}
+            for &entry in names {let pipeline=device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache});pipelines.insert((name,entry),pipeline);}
         }
         if let Some(error)=pollster::block_on(device.pop_error_scope()) {anyhow::bail!("S3 composition pipeline validation: {error}");}
-        Ok(Self {pipelines,correction,unification,moisture,format,arithmetic})
+        let high_lut=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("S3 resident high-frequency LUT"),contents:super::super::surface_lut::high_frequency_codes(),usage:wgpu::BufferUsages::STORAGE});
+        let moisture_table=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("S3 resident moisture tables"),contents:&super::super::moisture::table_bytes(),usage:wgpu::BufferUsages::STORAGE});
+        let hlf_lut=device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("S3 exact HLF natural cubic LOW8 LUT"),contents:bytemuck::cast_slice(super::super::hlf_math::packed_brightness_lut()),usage:wgpu::BufferUsages::STORAGE});
+        Ok(Self {pipelines,correction,unification,moisture,format,arithmetic,high_lut,hlf_lut,moisture_table})
     }
     pub fn arithmetic(&self)->NativeArithmetic {self.arithmetic}
     pub fn output_format(&self)->wgpu::TextureFormat {self.format}
     /// Single graph boundary; every inner operation stays in native byte space.
     pub fn encode(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,plan:&CompositionPlan,inputs:&CompositionInputs<'_>,allocation:Option<&CompositionAllocation>)->Result<BeautyDispatch> {
+        self.encode_cached(device,encoder,input,output,plan,inputs,allocation,None,false)
+    }
+    /// Reference images are graph-owned and independent of beauty/makeup controls.
+    pub fn encode_cached(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,plan:&CompositionPlan,inputs:&CompositionInputs<'_>,allocation:Option<&CompositionAllocation>,references:Option<&[wgpu::Texture;8]>,references_ready:bool)->Result<BeautyDispatch> {
         if plan.is_identity() {return Ok(BeautyDispatch::Bypassed);}
         self.validate(device,input,output,plan,inputs,allocation)?;
-        let a=allocation.unwrap();let get=|id|a.image(plan,id);let [src,masks,_,_,fine,coarse,regional,wide]=plan.refs;
+        let a=allocation.unwrap();let [src,masks,_,_,fine,coarse,regional,wide]=plan.refs;
+        let reference_ids=[src,masks,fine,coarse,regional,wide];
+        let get=|id|references.and_then(|textures|reference_ids.iter().position(|i|*i==id).map(|index|&textures[index])).unwrap_or_else(||a.image(plan,id));
+        // Views represent the same live allocation; they are not a content cache.
+        let mut texture_views:Vec<(&wgpu::Texture,wgpu::TextureView)>=Vec::new();
+        for texture in a.textures.iter().chain([input,output,inputs.beauty.face_mask.unwrap(),inputs.beauty.source_fields.unwrap(),inputs.inpaint.unwrap().occupancy]).chain(references.into_iter().flatten()) {
+            if !texture_views.iter().any(|(existing,_)|*existing==texture) {texture_views.push((texture,texture.create_view(&Default::default())));}
+        }
+        let mut skipped=0;
+        let mut reference_dispatches=0;
+        let mut features_ready=references_ready;
         for operation in &plan.operations {
+            let reference_operation=matches!(operation,Operation::Compute(op) if op.module=="prepare" || (op.module=="surface" && matches!(op.entry,"triangular"|"skin_reference"|"skin_wide")));
+            if !reference_operation && !features_ready {
+                if let Some(references)=references {
+                    let state=CorrectionByteState {source:get(src),masks:get(masks),fine:get(fine),coarse:get(coarse),key:inputs.key};
+                    self.correction.encode_reference_features(device,encoder,&state,[&references[6],&references[7]])?;
+                    reference_dispatches=2;features_ready=true;
+                }
+            }
+            if references_ready && reference_operation {skipped+=1;continue;}
             match operation {
                 Operation::Compute(op)=> {
                     let pipeline=&self.pipelines[&(op.module,op.entry)];
                     let textures:Vec<_>=op.textures.iter().map(|(binding,r)|(*binding,match r {TextureRef::Original=>input,TextureRef::Output=>output,TextureRef::Mask=>inputs.beauty.face_mask.unwrap(),TextureRef::Fields=>inputs.beauty.source_fields.unwrap(),TextureRef::Occupancy=>inputs.inpaint.unwrap().occupancy,TextureRef::Image(i)|TextureRef::Write(i)=>get(*i)})).collect();
-                    let views:Vec<_>=textures.iter().map(|(b,t)|(*b,t.create_view(&Default::default()))).collect();
+                    let views:Vec<_>=textures.iter().map(|(b,t)|(*b,&texture_views.iter().find(|(existing,_)|*existing==*t).unwrap().1)).collect();
                     let mut entries:Vec<_>=views.iter().map(|(b,v)|wgpu::BindGroupEntry {binding:*b,resource:wgpu::BindingResource::TextureView(v)}).collect();
                     let uniform=(!op.uniform.is_empty()).then(||device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some(op.entry),contents:&op.uniform,usage:wgpu::BufferUsages::UNIFORM}));
                     if let Some(u)=&uniform {entries.push(wgpu::BindGroupEntry {binding:op.uniform_binding,resource:u.as_entire_binding()});}
-                    if op.table {entries.push(wgpu::BindGroupEntry {binding:14,resource:a.high_lut.as_ref().unwrap().as_entire_binding()});}
+                    let data=(!op.data.is_empty()).then(||device.create_buffer_init(&wgpu::util::BufferInitDescriptor {label:Some("HLF exact resize axes"),contents:&op.data,usage:wgpu::BufferUsages::STORAGE}));
+                    if let Some(data)=&data {entries.push(wgpu::BindGroupEntry {binding:13,resource:data.as_entire_binding()});}
+                    if op.table {entries.push(wgpu::BindGroupEntry {binding:14,resource:if op.module=="frequency" {self.hlf_lut.as_entire_binding()} else {self.high_lut.as_entire_binding()}});}
                     let bind=device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some(op.entry),layout:&pipeline.get_bind_group_layout(0),entries:&entries});
                     let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some(op.entry),timestamp_writes:None});pass.set_pipeline(pipeline);pass.set_bind_group(0,&bind,&[]);pass.dispatch_workgroups(op.workgroups[0],op.workgroups[1],1);
                 }
                 Operation::Correction {output,scratch}=> {
                     let state=CorrectionByteState {source:get(src),masks:get(masks),fine:get(fine),coarse:get(coarse),key:inputs.key};
                     let resources=CorrectionResources {images:scratch.iter().map(|i|get(*i)).collect(),key:inputs.key};
-                    self.correction.encode_byte(device,encoder,&state,inputs.key,get(*output),&super::correction_params(&plan.params),inputs.beauty.coverage,Some(&resources))?;
+                    let params=super::correction_params(&plan.params);
+                    let features=references.map(|r|[&r[6],&r[7]]);
+                    self.correction.encode_byte_cached(device,encoder,&state,inputs.key,get(*output),&params,inputs.beauty.coverage,Some(&resources),features)?;
+                    if features.is_some() {skipped+=usize::from(params.degrees[0]>0.)+usize::from(params.degrees[1]>0.);}
                 }
                 Operation::Unification {current,output,dominant}=> {
                     let state=UnificationByteState {water_rgb:get(*current),masks:get(masks),fine:get(fine),coarse:get(coarse),regional:get(regional),wide:get(wide),dominant:get(*dominant),key:inputs.statistics_key,geometry_revision:inputs.beauty.geometry_revision};
@@ -56,11 +94,11 @@ impl CompositionPass {
                 }
                 Operation::Moisture {current,output}=> {
                     let params=MoistureParams {face_amount:plan.params.moisturize[0].max(0.),body_amount:plan.params.moisturize[1].max(0.),reserved:[0.;2]};
-                    self.moisture.encode_byte(device,encoder,get(*current),get(*output),&params,&MoistureInputs {beauty:inputs.beauty,source_precision:inputs.source_precision},&MoistureResources {buffers:a.buffers.iter().collect(),tables:a.moisture_table.as_ref().unwrap(),table_revision:1})?;
+                    self.moisture.encode_byte(device,encoder,get(*current),get(*output),&params,&MoistureInputs {beauty:inputs.beauty,source_precision:inputs.source_precision},&MoistureResources {buffers:a.buffers.iter().collect(),tables:&self.moisture_table,table_revision:1})?;
                 }
             }
         }
-        Ok(BeautyDispatch::Encoded {dispatches:plan.dispatch_count().try_into()?})
+        Ok(BeautyDispatch::Encoded {dispatches:(plan.dispatch_count()-skipped+reference_dispatches).try_into()?})
     }
     pub fn validate(&self,device:&wgpu::Device,input:&wgpu::Texture,output:&wgpu::Texture,plan:&CompositionPlan,inputs:&CompositionInputs<'_>,allocation:Option<&CompositionAllocation>)->Result<()> {
         if plan.is_identity() {return Ok(());}

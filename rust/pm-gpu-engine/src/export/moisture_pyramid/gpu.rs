@@ -25,43 +25,36 @@ pub(super) enum Upload<'a> {
     Working(&'a [u8]),
     Packed(&'a [NativeYuv]),
 }
-pub(super) struct PyramidGpu {
+pub(crate) struct PyramidGpu {
     pipelines: [wgpu::ComputePipeline; 2],
 }
 impl PyramidGpu {
     pub fn new(ctx: &GpuContext) -> Result<Self> {
         ctx.check()?;
         let source = super::actual_shader_source()?;
-        ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
+        let res = ctx.with_validation_and_oom_scope("pyramid pipeline", |device, _| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("native Moisture pyramid window IO"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
-        let pipelines = ["build", "down"].map(|entry| {
-            ctx.device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let cache = ctx.pipeline_cache();
+            let pipelines = ["build", "down"].map(|entry| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: None,
                     module: &module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache,
                 })
-        });
-        let validation = pollster::block_on(ctx.device.pop_error_scope());
-        let oom = pollster::block_on(ctx.device.pop_error_scope());
-        ensure!(
-            validation.is_none() && oom.is_none(),
-            "pyramid pipeline error: {validation:?} {oom:?}"
-        );
-        ctx.check()?;
-        Ok(Self { pipelines })
+            });
+            Ok(Self { pipelines })
+        })?;
+        ctx.mark_pipeline_cache_dirty();
+        Ok(res)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    pub(super) fn render(
         &self,
         ctx: &GpuContext,
         pool: &mut TexturePool,

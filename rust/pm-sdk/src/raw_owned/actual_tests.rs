@@ -41,7 +41,8 @@ fn sdk_owned_actual_multi_amount() -> Result<()> {
     let mut attempts = None;
     let mut rows = Vec::new();
     let mut reference_rows = Vec::new();
-    for amount in [37., 100., 37., 0., 37., 0., 0.] {
+    let mut material_identities = std::collections::BTreeMap::new();
+    for amount in [50., 0., 100., 0., 50., 100., 0., 0.] {
         recipe.params.ai_denoise_amount = amount;
         let frame = sdk.render_preview(&recipe, options)?;
         let accepted = sdk
@@ -50,8 +51,13 @@ fn sdk_owned_actual_multi_amount() -> Result<()> {
             .accepted
             .as_ref()
             .context("owned accepted source")?;
+        let content = accepted.lineage.accepted_stamp().content;
+        if let Some(previous) = material_identities.insert(amount.to_bits(), content) {
+            ensure!(previous == content, "repeated amount {amount} rebuilt its accepted native material");
+        }
         let model = accepted.input.owners.model.lock().unwrap();
-        let stats = model.execution_stats();
+        let model_ref = model.as_ref().unwrap();
+        let stats = model_ref.execution_stats();
         if let Some(previous) = attempts {
             assert_eq!(
                 stats.attempts(),
@@ -94,30 +100,26 @@ fn sdk_owned_actual_multi_amount() -> Result<()> {
                 },
                 &mut expected,
             )?;
-            let replay = fs::read_dir(sdk.sync.raw_owned.directory.as_ref().unwrap().path())?
-                .filter_map(|entry| entry.ok())
-                .map(|entry| entry.path())
-                .find(|p| {
-                    p.extension().is_some_and(|e| e == "f32")
-                        && !p.to_string_lossy().contains("cleaned")
-                })
-                .context("zero source spool")?;
-            let restored = fs::read(replay)?;
+            drop(reader);
+            let mut restored = vec![0; expected.len()];
+            accepted.lineage.read_source_window(SourceWindow {
+                origin: [0, 0], extent: descriptor.extent,
+            }, &mut restored)?;
             ensure!(
                 restored == expected,
                 "zero replay did not restore exact original F32 source"
             );
-            ensure!(max <= 1, "zero frame differs from original by {max} LSB");
+            ensure!(max == 0, "zero frame differs from original by {max} LSB");
         }
         rows.push(json!({"amount":amount,"attempts":stats.attempts(),"completed":stats.completed(),
             "size":[frame.width,frame.height],"source_stamp":format!("{:?}",accepted.lineage.accepted_stamp())}));
         fs::write(
             directory.join("identity.json"),
-            serde_json::to_vec_pretty(model.identity())?,
+            serde_json::to_vec_pretty(model_ref.identity())?,
         )?;
         fs::write(
             directory.join("runtime-estimate.json"),
-            serde_json::to_vec_pretty(model.runtime_estimate().unwrap())?,
+            serde_json::to_vec_pretty(model_ref.runtime_estimate().unwrap())?,
         )?;
         drop(model);
         if !reference_rows

@@ -1,17 +1,36 @@
+use crate::pipeline_cache::{
+    default_gpu_cache_dir, ManagedPipelineCache, PipelineCacheSlot, ValidationScopeGuard,
+    ValidationToken,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use pm_render_contract::GpuIdentity;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static CONTEXT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Adapter indices are the unfiltered `Instance::enumerate_adapters` indices.
 pub struct GpuContext {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub identity: GpuIdentity,
+    context_id: u64,
     failure: Arc<Mutex<Option<String>>>,
+    cancellation: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    validation_guard: Mutex<()>,
+    pipeline_cache: Option<Arc<ManagedPipelineCache>>,
 }
 
 impl GpuContext {
     pub fn new() -> Result<Self> {
+        Self::new_with_cache_slot(PipelineCacheSlot::Ui, default_gpu_cache_dir())
+    }
+
+    pub fn new_with_cache_slot(
+        slot: PipelineCacheSlot,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self> {
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends: wgpu::Backends::VULKAN | wgpu::Backends::DX12 | wgpu::Backends::METAL,
             ..Default::default()
@@ -50,17 +69,20 @@ impl GpuContext {
             let supported = adapter.limits();
             let mut limits = wgpu::Limits::default().using_resolution(supported.clone());
             // A full analysis bank can exceed WebGPU's default 128 MiB binding limit.
-            let storage_cap = crate::texture_pool::DEFAULT_TEXTURE_BUDGET
-                .min(supported.max_buffer_size)
-                .min(u64::from(supported.max_storage_buffer_binding_size));
-            limits.max_storage_buffer_binding_size = storage_cap as u32;
-            limits.max_buffer_size = limits.max_buffer_size.min(supported.max_buffer_size).max(storage_cap);
+            limits.max_storage_buffer_binding_size = supported.max_storage_buffer_binding_size;
+            limits.max_buffer_size = supported.max_buffer_size;
+            let supports_pipeline_cache = adapter.features().contains(wgpu::Features::PIPELINE_CACHE);
+            let required_features = if supports_pipeline_cache {
+                wgpu::Features::PIPELINE_CACHE
+            } else {
+                wgpu::Features::empty()
+            };
             match pollster::block_on(adapter.request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("PixelMaster Phase 0"),
-                    required_features: wgpu::Features::empty(),
+                    required_features,
                     required_limits: limits,
-                    memory_hints: wgpu::MemoryHints::MemoryUsage,
+                    memory_hints: wgpu::MemoryHints::Performance,
                 },
                 None,
             )) {
@@ -78,6 +100,16 @@ impl GpuContext {
                             *failure = Some(format!("device lost: {reason:?}: {message}"));
                         }
                     });
+                    let pipeline_cache = if supports_pipeline_cache {
+                        Some(Arc::new(ManagedPipelineCache::load_or_create(
+                            &device,
+                            &info,
+                            slot,
+                            cache_dir.as_deref(),
+                        )))
+                    } else {
+                        None
+                    };
                     return Ok(Self {
                         device,
                         queue,
@@ -85,8 +117,7 @@ impl GpuContext {
                             backend: format!("wgpu-{:?}", info.backend).to_lowercase(),
                             device_index: index as i32,
                             name: info.name,
-                            // wgpu does not expose a portable device UUID.
-                            uuid: String::new(),
+                            uuid: crate::device_identity::adapter_uuid(&adapter).unwrap_or_default(),
                             compute_capability_major: 0,
                             compute_capability_minor: 0,
                             cuda_driver_api_version: 0,
@@ -98,7 +129,11 @@ impl GpuContext {
                             device_vendor: format!("0x{:04x}", info.vendor),
                             device_type: format!("{:?}", info.device_type),
                         },
+                        context_id: CONTEXT_SEQ.fetch_add(1, Ordering::Relaxed),
                         failure,
+                        cancellation: Mutex::new(None),
+                        validation_guard: Mutex::new(()),
+                        pipeline_cache,
                     });
                 }
                 Err(error) => errors.push(format!("{}: {error}", info.name)),
@@ -110,6 +145,88 @@ impl GpuContext {
         )
     }
 
+    pub fn pipeline_cache(&self) -> Option<&wgpu::PipelineCache> {
+        self.pipeline_cache.as_ref().map(|c| c.raw())
+    }
+
+    pub fn pipeline_cache_path(&self) -> Option<PathBuf> {
+        self.pipeline_cache
+            .as_ref()
+            .and_then(|c| c.path().map(PathBuf::from))
+    }
+
+    pub fn mark_pipeline_cache_dirty(&self) {
+        if let Some(cache) = &self.pipeline_cache {
+            cache.mark_dirty();
+        }
+    }
+
+    pub fn maybe_save_pipeline_cache(&self) {
+        if let Some(cache) = &self.pipeline_cache {
+            ManagedPipelineCache::maybe_save_throttled(cache);
+        }
+    }
+
+    pub fn flush_pipeline_cache(&self) -> Result<()> {
+        if let Some(cache) = &self.pipeline_cache {
+            cache.flush_now()?;
+        }
+        Ok(())
+    }
+
+    /// Execute `f` inside a single-device serialized error scope (`P0-3`).
+    /// Reentrant on the same thread+device so nested constructors never deadlock `validation_guard`.
+    pub fn with_validation_scope<F, R>(&self, label: &str, f: F) -> Result<R>
+    where
+        F: FnOnce(&wgpu::Device, &ValidationToken<'_>) -> Result<R>,
+    {
+        let guard = ValidationScopeGuard::acquire(self.context_id, &self.validation_guard);
+        let token = guard.token();
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let res = f(&self.device, &token);
+        let err = pollster::block_on(self.device.pop_error_scope());
+        drop(guard);
+        if let Some(err) = err {
+            bail!("{label} pipeline validation failed: {err}");
+        }
+        self.check()?;
+        res
+    }
+
+    /// Execute `f` inside serialized Validation + OutOfMemory scopes on this device.
+    pub fn with_validation_and_oom_scope<F, R>(&self, label: &str, f: F) -> Result<R>
+    where
+        F: FnOnce(&wgpu::Device, &ValidationToken<'_>) -> Result<R>,
+    {
+        let guard = ValidationScopeGuard::acquire(self.context_id, &self.validation_guard);
+        let token = guard.token();
+        self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let res = f(&self.device, &token);
+        self.device.poll(wgpu::Maintain::Wait);
+        let validation = pollster::block_on(self.device.pop_error_scope());
+        let oom = pollster::block_on(self.device.pop_error_scope());
+        drop(guard);
+        if let Some(err) = validation {
+            bail!("{label} validation failed: {err}");
+        }
+        if let Some(err) = oom {
+            bail!("{label} out-of-memory: {err}");
+        }
+        self.check()?;
+        res
+    }
+
+    pub fn set_cancellation_flag(&self,flag:Option<Arc<std::sync::atomic::AtomicBool>>) {
+        *self.cancellation.lock().unwrap_or_else(|p|p.into_inner())=flag;
+    }
+    pub(crate) fn cancellation_flag(&self)->Arc<std::sync::atomic::AtomicBool> {
+        self.cancellation.lock().unwrap_or_else(|p|p.into_inner()).clone().unwrap_or_default()
+    }
+    pub(crate) fn check_cancellation(&self)->Result<()> {
+        if self.cancellation_flag().load(std::sync::atomic::Ordering::Acquire) {bail!("GPU render cancelled before submission");}
+        Ok(())
+    }
     pub fn check(&self) -> Result<()> {
         let failure = self
             .failure

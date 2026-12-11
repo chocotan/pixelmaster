@@ -19,36 +19,33 @@ struct Uniform {
 }
 unsafe impl bytemuck::Zeroable for Uniform {}
 unsafe impl bytemuck::Pod for Uniform {}
-pub(super) struct WindowGpu {
+pub(crate) struct WindowGpu {
     pipelines: [wgpu::ComputePipeline; 3],
 }
 impl WindowGpu {
     pub fn new(ctx: &GpuContext) -> Result<Self> {
         ctx.check()?;
         let source = actual_shader_source()?;
-        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = ctx
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
+        let res = ctx.with_validation_scope("checkpoint shader", |device, _| {
+            let cache = ctx.pipeline_cache();
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("S3 original checkpoint window consumer"),
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
-        let pipelines = ["triangular", "skin_reference", "skin_wide"].map(|entry| {
-            ctx.device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let pipelines = ["triangular", "skin_reference", "skin_wide"].map(|entry| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: None,
                     module: &module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache,
                 })
-        });
-        if let Some(e) = pollster::block_on(ctx.device.pop_error_scope()) {
-            anyhow::bail!("checkpoint shader validation: {e}");
-        }
-        ctx.check()?;
-        Ok(Self { pipelines })
+            });
+            Ok(Self { pipelines })
+        })?;
+        ctx.mark_pipeline_cache_dirty();
+        Ok(res)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn render(

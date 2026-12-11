@@ -101,10 +101,10 @@ export function constrainCrop(
   const straighten = Math.max(-45, Math.min(45, Number.isFinite(input.straighten) ? input.straighten : 0));
 
   let rect: CropRect = {
-    x: Math.max(0, Math.min(1 - MIN_CROP_SPAN, input.rect.x)),
-    y: Math.max(0, Math.min(1 - MIN_CROP_SPAN, input.rect.y)),
-    width: Math.max(MIN_CROP_SPAN, Math.min(1, input.rect.width)),
-    height: Math.max(MIN_CROP_SPAN, Math.min(1, input.rect.height)),
+    x: Math.max(0, Math.min(1, input.rect.x)),
+    y: Math.max(0, Math.min(1, input.rect.y)),
+    width: Math.min(1, input.rect.width > EPS ? input.rect.width : MIN_CROP_SPAN),
+    height: Math.min(1, input.rect.height > EPS ? input.rect.height : MIN_CROP_SPAN),
   };
   if (rect.x + rect.width > 1) rect.x = Math.max(0, 1 - rect.width);
   if (rect.y + rect.height > 1) rect.y = Math.max(0, 1 - rect.height);
@@ -192,6 +192,55 @@ export function fitCropToAspect(
     sourceW,
     sourceH,
   );
+}
+
+/** Rotate the selected source region, inverting a fixed output ratio with it. */
+export function rotateCropQuarter(
+  current: CropSettings,
+  clockwise: boolean,
+  sourceW: number,
+  sourceH: number,
+): CropSettings {
+  const ratio = aspectRatioValue(current.aspect, sourceW, sourceH, current.quarterTurns);
+  const aspect: CropAspect =
+    ratio === null || current.aspect.kind === 'original' || current.aspect.kind === 'square'
+      ? current.aspect
+      : { kind: 'custom', width: 1, height: ratio };
+  return {
+    ...current,
+    quarterTurns: ((current.quarterTurns + (clockwise ? 1 : 3)) % 4 + 4) % 4,
+    aspect,
+  };
+}
+
+/** Swap output width/height in pixels, retaining the free selection's center. */
+export function swapCropOrientation(
+  current: CropSettings,
+  sourceW: number,
+  sourceH: number,
+): CropSettings {
+  const ratio = aspectRatioValue(current.aspect, sourceW, sourceH, current.quarterTurns);
+  if (ratio !== null) {
+    const aspect: CropAspect = current.aspect.kind === 'custom'
+      ? { kind: 'custom', width: current.aspect.height, height: current.aspect.width }
+      : { kind: 'custom', width: 1, height: ratio };
+    return fitCropToAspect(current, aspect, sourceW, sourceH);
+  }
+
+  const w = Math.max(1, sourceW);
+  const h = Math.max(1, sourceH);
+  const width = current.rect.height * h / w;
+  const height = current.rect.width * w / h;
+  const scale = Math.min(1, 1 / width, 1 / height);
+  return constrainCrop({
+    ...current,
+    rect: {
+      x: current.rect.x + (current.rect.width - width * scale) * 0.5,
+      y: current.rect.y + (current.rect.height - height * scale) * 0.5,
+      width: width * scale,
+      height: height * scale,
+    },
+  }, w, h);
 }
 
 /** Map a normalized point from display space (after quarterTurns & flip) to source-rect space. */

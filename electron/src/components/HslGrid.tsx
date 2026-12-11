@@ -76,7 +76,7 @@ export const HslGrid: React.FC<HslGridProps> = ({ params, hslRows, onChange, onH
   };
 
   return (
-    <div className="space-y-1.5">
+    <div data-feature-parent="hsl" className="space-y-1.5">
       <div className="grid grid-cols-3 gap-1 bg-pm-stage p-0.5 rounded border border-pm-border">
         {COMP_TABS.map((t) => {
           const active = compIdx === t.idx;
@@ -84,6 +84,8 @@ export const HslGrid: React.FC<HslGridProps> = ({ params, hslRows, onChange, onH
             <button
               key={t.idx}
               type="button"
+              data-acceptance-hsl-axis={t.idx}
+              aria-pressed={active}
               onClick={() => setCompIdx(t.idx)}
               className={`py-1 rounded text-[11px] transition ${
                 active
@@ -106,6 +108,7 @@ export const HslGrid: React.FC<HslGridProps> = ({ params, hslRows, onChange, onH
           return (
             <ResetSlider
               key={s.id}
+              field={`hsl.${s.id}.${compIdx}`}
               label={`${s.label}色`}
               value={val}
               min={-100}

@@ -1,3 +1,4 @@
+import { setPointerActive } from '../state/interactionTrace';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AdjustParams, ExportJobInput } from '../types/editor';
 import type { Store } from '../store/createStore';
@@ -16,8 +17,8 @@ function setup() {
   editorStore.setState({ params, photos: [{ path: '/photos/a.jpg', params, curves: editorStore.getState().curves }], activeIndex: 0 });
   const state = editorStore.getState();
   const options: UseCameraProfilesAndExportOptions = {
-    afterFrame: null, compareMode: 'none', compareModeRef: { current: 'none' },
-    photoEpoch: { current: 7 }, nativeReadyEpoch: { current: 7 }, wantedBeforeKey: { current: null },
+    afterFrame: null, paramsRef: {current:params}, invalidateRecipeCaches: vi.fn(), compareMode: 'none', compareModeRef: { current: 'none' },
+    photoEpoch: { current: 7 }, nativeReadyEpoch: { current: 7 },
     dcpProfilePathRef: { current: '/profiles/a.dcp' }, dcpAmountTimer: { current: null },
     localCurvesRef: { current: {} }, customMaskUiRef: { current: state.customMaskUi }, runAiRef: { current: null },
     renderQueue: { clear: vi.fn() }, comparisonFrames: { clear: vi.fn() }, setDcpProfilePath: vi.fn(),
@@ -31,8 +32,19 @@ function setup() {
 }
 const request = { format: 'exr', quality: 95, scope: 'current', dirMode: 'photoSubdir', customDir: '' } as const;
 beforeEach(() => editorStore.reset());
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {setPointerActive(false);vi.unstubAllGlobals();});
 describe('export caller snapshot boundary', () => {
+  it('analysis completion renders the latest drag without committing stale formal parameters', async () => {
+    const state=setup();const live={...state.params,exposure:1.7};
+    window.pixelmaster.analyzePhoto=vi.fn(async()=>{
+      state.options.paramsRef.current=live;
+      return {sourceWidth:32,sourceHeight:32,proxyWidth:32,proxyHeight:32,facesCount:0,posesCount:0,hasMasks:true,fromCache:false,warnings:[]};
+    });
+    setPointerActive(true);await state.hook.handleRunAiAnalysis();
+    expect(state.options.invalidateRecipeCaches).toHaveBeenCalledOnce();
+    expect(state.options.scheduleRender).toHaveBeenCalledWith(live,editorStore.getState().curves,'none',{},false);
+    expect(editorStore.getState().params).toBe(state.params);
+  });
   it.each(['liquifyCommand', 'repairCommand'] as const)('blocks enqueue when %s snapshot fails', async (method) => {
     const s = setup(); s[method].mockRejectedValueOnce(new Error('native state snapshot failed'));
     await s.hook.handleExport(request);

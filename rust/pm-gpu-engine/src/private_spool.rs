@@ -1,4 +1,7 @@
 //! Private spool backing. Linux never publishes or unlinks a backing pathname.
+#[cfg(all(test,target_os="linux"))]
+#[path="../tests/spool_race_safe/process_fork.rs"]
+pub(crate) mod test_fork;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../tests/spool_race_safe/private_backing.rs"]
 mod tests;

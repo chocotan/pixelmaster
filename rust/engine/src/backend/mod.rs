@@ -32,6 +32,8 @@ use pm_render_contract::{
 
 pub trait RenderBackend: RawDenoiseBackend {
     #[cfg(feature = "wgpu-backend")]
+    fn set_node_cache_coordinator(&self, _coordinator: Option<std::sync::Arc<dyn gpu_cache::NodeCacheCoordinator>>) -> Result<()> { Ok(()) }
+    #[cfg(feature = "wgpu-backend")]
     fn begin_private_file_cache(&self) -> Result<()> { unsupported("private file cache") }
     #[cfg(feature = "wgpu-backend")]
     fn end_private_file_cache(&self) -> Result<()> { unsupported("private file cache") }
@@ -73,6 +75,12 @@ pub trait RenderBackend: RawDenoiseBackend {
 
     /// Read accepted state only. Unsupported/custom backends may report no witness.
     fn revision_snapshot(&self) -> Result<Option<snapshot::BackendRevisionSnapshot>> { Ok(None) }
+    /// Bind only around one synchronous render call; cancellation never marks the device lost.
+    fn set_cancellation_flag(&self,_flag:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {}
+    /// Cumulative submission/wait/map/copy wall time; absent on backends without instrumentation.
+    fn readback_ms_total(&self) -> Option<f64> { None }
+    /// Last executed graph cache stats `(hits, dispatches, bypasses, dirty_mask)` if tracked.
+    fn graph_stats(&self) -> Option<(u32, u32, u32, u16)> { None }
     fn backend_identity(&self) -> &GpuIdentity;
     fn renderer_state(&self) -> Result<RendererState>;
     fn load_source(&self, decoded: &DecodedImage) -> Result<()>;
@@ -188,7 +196,72 @@ pub trait RenderBackend: RawDenoiseBackend {
     fn install_cleaned_base(&self, _width: u32, _height: u32, _rgba_f32: &[f32]) -> Result<()> {
         unsupported("cleaned base installation")
     }
+    #[cfg(feature = "wgpu-backend")]
+    fn supports_gpu_retouch_composite(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn has_retouch_atlases(&self, atlas_keys: &[u64]) -> Vec<bool> {
+        vec![false; atlas_keys.len()]
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn composite_retouch_sequence_rgba8(
+        &self,
+        _base_extent: [u32; 2],
+        _base_rgba8: &[u8],
+        _ops: &[pm_gpu_engine::GpuRetouchOp<'_>],
+        _color_space: pm_gpu_engine::RetouchColorSpace,
+        _l3_live: Option<(&[u8], [u32; 2], [u32; 2], bool)>,
+        _crop_rect_when_no_l3: [u32; 4],
+    ) -> Result<Vec<u8>> {
+        unsupported("GPU retouch delta compositing")
+    }
+    #[cfg(feature = "wgpu-backend")]
+    fn composite_retouch_sequence_rgba8_with_keep_texture(
+        &self,
+        _base_extent: [u32; 2],
+        _base_rgba8: &[u8],
+        _ops: &[pm_gpu_engine::GpuRetouchOp<'_>],
+        _keep_texture: Option<&pm_gpu_engine::GpuRetouchKeepTexture<'_>>,
+        _color_space: pm_gpu_engine::RetouchColorSpace,
+        _l3_live: Option<(&[u8], [u32; 2], [u32; 2], bool)>,
+        _crop_rect_when_no_l3: [u32; 4],
+    ) -> Result<Vec<u8>> {
+        unsupported("GPU retouch delta compositing with keep_texture")
+    }
+    /// Final byte-domain display resize; backends must honor the extent or fail explicitly.
+    #[cfg(feature = "wgpu-backend")]
+    fn composite_retouch_sequence_rgba8_for_display(
+        &self,
+        base_extent: [u32; 2],
+        base_rgba8: &[u8],
+        ops: &[pm_gpu_engine::GpuRetouchOp<'_>],
+        keep_texture: Option<&pm_gpu_engine::GpuRetouchKeepTexture<'_>>,
+        color_space: pm_gpu_engine::RetouchColorSpace,
+        l3_live: Option<(&[u8], [u32; 2], [u32; 2], bool)>,
+        crop_rect_when_no_l3: [u32; 4],
+        display_extent: Option<[u32; 2]>,
+    ) -> Result<Vec<u8>> {
+        let native = l3_live.map(|(_, extent, _, _)| extent)
+            .unwrap_or([crop_rect_when_no_l3[2], crop_rect_when_no_l3[3]]);
+        if display_extent.is_some_and(|extent| extent != native) {
+            return unsupported("GPU retouch final RGBA8 display resize");
+        }
+        self.composite_retouch_sequence_rgba8_with_keep_texture(
+            base_extent, base_rgba8, ops, keep_texture, color_space,
+            l3_live, crop_rect_when_no_l3,
+        )
+    }
 }
+
+#[cfg(feature = "wgpu-backend")]
+pub use pm_gpu_engine::{graph::cache as gpu_cache, graph::node as gpu_node, texture_pool::AllocationLedger as GpuAllocationLedger};
+
+#[cfg(feature = "wgpu-backend")]
+pub use pm_gpu_engine::{
+    GpuRetouchKeepTexture, GpuRetouchOp, RetouchAtlasCacheMissError, RetouchAtlasHostSlices,
+    RetouchBlendMode, RetouchColorSpace, RetouchPatchDesc,
+};
 
 fn validate_face_selection(value: f32) -> Result<()> {
     ensure!(

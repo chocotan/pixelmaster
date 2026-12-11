@@ -1,6 +1,6 @@
 use pm_ai::retouch_endpoint::RetouchPreset;
 
-pub(crate) const COUNT: usize = 58;
+pub(crate) const COUNT: usize = 57;
 
 /// Semantic pixel-domain bitmask. Stages sharing any domain bit can touch the same pixels
 /// and MUST execute sequentially in `EXEC_ORDER` (cascading live output pixels).
@@ -16,6 +16,33 @@ impl DomainMask {
     pub const TEETH: Self = Self(1 << 3);
     pub const HAIR: Self = Self(1 << 4);
     pub const CLOTHES: Self = Self(1 << 5);
+
+    #[inline]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+}
+
+/// Canonical anatomical warp-support zone bitmask used to decouple pre-warp AI stages across
+/// L1 shape-sculpting edits (`eyeSize`, `faceSlim`, `faceFluency`, body, hair, crop/frame).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WarpZoneMask(pub u8);
+
+impl WarpZoneMask {
+    pub const NONE: Self = Self(0);
+    pub const GLOBAL_FRAME: Self = Self(1 << 0);
+    pub const EYE: Self = Self(1 << 1);
+    pub const NOSE: Self = Self(1 << 2);
+    pub const MOUTH: Self = Self(1 << 3);
+    pub const LOWER_JAW_CHEEK: Self = Self(1 << 4);
+    pub const BODY: Self = Self(1 << 5);
+    pub const HAIR: Self = Self(1 << 6);
+    pub const ALL: Self = Self(0x7f);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -49,68 +76,77 @@ pub(crate) enum ExecKind {
     RoiPatch { edge: usize, normalize_multi_roi: bool },
 }
 
-/// Strongly typed identifier for all 41 retouch stages (eliminates raw magic integers).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum StageId {
+/// Component identity is distinct from the reusable model preset/producer identity.
+macro_rules! define_stage_ids {
+    ($($name:ident = $index:literal),* $(,)?) => {
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub(crate) enum StageId { $($name = $index),* }
+        impl StageId {
+            pub(crate) const fn component_id(self) -> &'static str {
+                match self { $(Self::$name => concat!("Retouch/", stringify!($name))),* }
+            }
+        }
+    };
+}
+define_stage_ids! {
     Blemish = 0,
     Textured = 1,
     NeutralGray = 2,
     Flw = 3,
     FaceSkinUnify = 4,
-    BodyHlSmooth = 5,
-    BodyNeutralGray = 6,
-    EyeHxs = 7,
-    BodyBlemish = 8,
-    BodyBlemishDeep = 9,
-    Quzhi = 10,
-    Ttw = 11,
-    Yzw = 12,
-    Hyq = 13,
-    Qyd = 14,
-    Qwc = 15,
-    Cw = 16,
-    Mow = 17,
-    Czw = 18,
-    Qhq = 19,
-    Qhz = 20,
-    Jw = 21,
-    Sxb = 22,
-    Furu = 23,
-    Wg = 24,
-    Lk = 25,
-    Ycxc = 26,
-    Ycby = 27,
-    Qsf = 28,
-    HairSmooth = 29,
-    HairGloss = 30,
-    HairGray = 31,
-    HairPart = 32,
-    HairStrand = 33,
-    HairColPos = 34,
-    HairColNeg = 35,
-    ClothesDetail = 36,
-    ClothesCoarse = 37,
-    Qyg = 38,
-    HandVeins = 39,
-    HandNeutral = 40,
-    Bbw = 41,
-    Ljw = 42,
-    Zzw = 43,
-    Yjfg = 44,
-    Sypt = 45,
-    BlemishMultiHead = 46,
-    EyeWhiten = 47,
-    BodySkinUnify = 48,
-    FootVeins = 49,
-    StretchMarks = 50,
-    ToothRepair = 51,
-    EyelidGen = 52,
-    MakeupRemoval = 53,
-    ClavicleEnhance = 54,
-    Plump = 55,
-    JawlineEnhance = 56,
-    TattooRemove = 57,
+    BodyNeutralGray = 5,
+    EyeHxs = 6,
+    BodyBlemish = 7,
+    BodyBlemishDeep = 8,
+    Quzhi = 9,
+    Ttw = 10,
+    Yzw = 11,
+    Hyq = 12,
+    Qyd = 13,
+    Qwc = 14,
+    Cw = 15,
+    Mow = 16,
+    Czw = 17,
+    Qhq = 18,
+    Qhz = 19,
+    Jw = 20,
+    Sxb = 21,
+    Furu = 22,
+    Wg = 23,
+    Lk = 24,
+    Ycxc = 25,
+    Ycby = 26,
+    Qsf = 27,
+    HairSmooth = 28,
+    HairGloss = 29,
+    HairGray = 30,
+    HairPart = 31,
+    HairStrand = 32,
+    HairColPos = 33,
+    HairColNeg = 34,
+    ClothesDetail = 35,
+    ClothesCoarse = 36,
+    Qyg = 37,
+    HandVeins = 38,
+    HandNeutral = 39,
+    Bbw = 40,
+    Ljw = 41,
+    Zzw = 42,
+    Yjfg = 43,
+    Sypt = 44,
+    BlemishMultiHead = 45,
+    EyeWhiten = 46,
+    BodySkinUnify = 47,
+    FootVeins = 48,
+    StretchMarks = 49,
+    ToothRepair = 50,
+    EyelidGen = 51,
+    MakeupRemoval = 52,
+    ClavicleEnhance = 53,
+    Plump = 54,
+    JawlineEnhance = 55,
+    TattooRemove = 56,
 }
 
 impl StageId {
@@ -149,6 +185,31 @@ impl StageId {
     }
 }
 
+/// Algorithm phases run forwards in `EXEC_ORDER`; middleware unwind order is independent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreparePolicy {
+    SkinMask(SkinMaskSlot),
+    RoiMask { edge: usize },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PostPolicy {
+    TiledDelta,
+    RoiDelta { normalize_multi_roi: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StageCacheBoundary {
+    GeometryAndSemantics,
+    OrderedUpstreamPixels,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct WarmupPolicy {
+    pub prepare_priority: Option<u8>,
+    pub model_priority: Option<u8>,
+}
+
 /// Declarative specification for a single retouch stage (Single Source of Truth).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct StageSpec {
@@ -159,6 +220,83 @@ pub(crate) struct StageSpec {
     pub gain: f32,
     /// True if stage output does NOT depend on face-local sculpting warps (faceSlim, eyeSize, etc.).
     pub non_face_geom: bool,
+}
+
+impl StageSpec {
+    pub const fn materials(self) -> crate::execution::StageMaterialContract {
+        crate::execution::StageMaterialContract {
+            dependencies: &["source", "parameters", "geometry", "analysis", "mask", "model", "upstream", "quality"],
+            consumes: match self.exec {
+                ExecKind::TiledFullFrame { .. } => &["orderedRgb", "skinMask", "model"],
+                ExecKind::RoiPatch { .. } => &["orderedRgb", "roiMask", "model"],
+            },
+            // Own strength is consumed by downstream composition, not this endpoint cache.
+            produces: &["protectedRetouchDelta"],
+        }
+    }
+
+    pub const fn prepare(self) -> PreparePolicy {
+        match self.exec {
+            ExecKind::TiledFullFrame { mask_slot } => PreparePolicy::SkinMask(mask_slot),
+            ExecKind::RoiPatch { edge, .. } => PreparePolicy::RoiMask { edge },
+        }
+    }
+
+    pub const fn post(self) -> PostPolicy {
+        match self.exec {
+            ExecKind::TiledFullFrame { .. } => PostPolicy::TiledDelta,
+            ExecKind::RoiPatch { normalize_multi_roi, .. } => PostPolicy::RoiDelta { normalize_multi_roi },
+        }
+    }
+
+    pub const fn prepare_cache_boundary(self) -> StageCacheBoundary {
+        StageCacheBoundary::GeometryAndSemantics
+    }
+
+    /// Inference/post/compose share the live upstream pixel dependency, never a reverse unwind.
+    pub const fn process_cache_boundary(self) -> StageCacheBoundary {
+        StageCacheBoundary::OrderedUpstreamPixels
+    }
+
+    pub const fn warmup(self) -> WarmupPolicy {
+        let prepare_priority = match self.id {
+            StageId::Qsf => Some(0),
+            StageId::HairStrand => Some(1),
+            _ => None,
+        };
+        let model_priority = match self.id {
+            StageId::NeutralGray => Some(0),
+            StageId::BlemishMultiHead => Some(1),
+            StageId::Blemish => Some(2),
+            StageId::Textured => Some(3),
+            StageId::Qyg => Some(4),
+            StageId::Flw => Some(5),
+            _ => None,
+        };
+        WarmupPolicy { prepare_priority, model_priority }
+    }
+
+    pub fn earlier_dependencies(self) -> impl Iterator<Item = StageId> {
+        EXEC_ORDER_IDS.into_iter().take_while(move |&id| id != self.id).filter(move |id| {
+            id.domains().intersects(self.domains)
+                && !(is_wrinkle_v2_stage(self.id.index()) && is_wrinkle_v2_stage(id.index()))
+        })
+    }
+}
+
+/// Warm preparation is pixel-independent, so it can prioritize hair without reordering effects.
+pub(crate) fn registered_prepare_stages() -> Vec<&'static StageSpec> {
+    let mut stages: Vec<_> = STAGE_SPECS.iter()
+        .filter(|s| s.warmup().prepare_priority.is_some()).collect();
+    stages.sort_by_key(|s| (s.warmup().prepare_priority, stage_exec_pos(s.id.index())));
+    stages
+}
+
+pub(crate) fn registered_model_warmup_stages() -> Vec<&'static StageSpec> {
+    let mut stages: Vec<_> = STAGE_SPECS.iter()
+        .filter(|s| s.warmup().model_priority.is_some()).collect();
+    stages.sort_by_key(|s| (s.warmup().model_priority, stage_exec_pos(s.id.index())));
+    stages
 }
 
 const fn tiled(
@@ -209,22 +347,21 @@ pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = [
     tiled(S::Blemish, P::Blemish, D::FACE_SKIN.union(D::BODY_SKIN), M::AllSkin),
     tiled(S::Textured, P::Textured, D::FACE_SKIN, M::FaceSkin),
     tiled(S::NeutralGray, P::NeutralGray, D::FACE_SKIN, M::FaceSkin),
-    roi_stage(S::Flw, P::Flw, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Flw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::FaceSkinUnify, P::FaceSkinUnify, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::BodyHlSmooth, P::BodyHLSmooth, D::BODY_SKIN, 512, 0.85, true, true),
-    roi_stage(S::BodyNeutralGray, P::BodyNeutralGray, D::BODY_SKIN, 512, 1.20, true, true),
+    roi_stage(S::BodyNeutralGray, P::BodyNeutralGray, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::EyeHxs, P::EyeHxs, D::EYE, 256, 1.00, false, false),
-    roi_stage(S::BodyBlemish, P::BodyBlemish, D::BODY_SKIN, 512, 1.45, true, true),
+    roi_stage(S::BodyBlemish, P::BodyBlemish, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::BodyBlemishDeep, P::BodyBlemishDeep, D::BODY_SKIN, 512, 1.55, true, true),
     roi_stage(S::Quzhi, P::Quzhi, D::FACE_SKIN, 512, 1.15, false, false),
-    roi_stage(S::Ttw, P::Ttw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Yzw, P::Yzw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Hyq, P::Hyq, D::FACE_SKIN, 512, 0.85, false, false),
-    roi_stage(S::Qyd, P::Qyd, D::FACE_SKIN, 512, 1.15, false, false),
+    roi_stage(S::Ttw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Yzw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Hyq, P::Hyq, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Qyd, P::Qyd, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Qwc, P::Qwc, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Cw, P::Cw, D::FACE_SKIN, 512, 1.30, false, false),
-    roi_stage(S::Mow, P::Mow, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Czw, P::Czw, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Cw, P::Cw, D::FACE_SKIN, 512, 1.50, false, false),
+    roi_stage(S::Mow, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Czw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Qhq, P::Qhq, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Qhz, P::Qhz, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Jw, P::Jw, D::BODY_SKIN, 512, 1.00, false, false),
@@ -239,7 +376,7 @@ pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = [
     roi_stage(S::HairGloss, P::HairGloss, D::HAIR, 512, 1.00, false, true),
     roi_stage(S::HairGray, P::HairGray, D::HAIR, 512, 1.00, false, true),
     roi_stage(S::HairPart, P::HairPart, D::HAIR, 512, 1.00, false, true),
-    roi_stage(S::HairStrand, P::HairStrand, D::HAIR, 512, 1.00, false, true),
+    roi_stage(S::HairStrand, P::Qsf, D::HAIR, 512, 1.00, false, true),
     roi_stage(S::HairColPos, P::HairColPos, D::HAIR, 512, 1.00, false, true),
     roi_stage(S::HairColNeg, P::HairColNeg, D::HAIR, 512, 1.00, false, true),
     roi_stage(S::ClothesDetail, P::ClothesDetail, D::CLOTHES, 512, 1.00, false, true),
@@ -247,9 +384,9 @@ pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = [
     roi_stage(S::Qyg, P::Qyg, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::HandVeins, P::HandVeins, D::BODY_SKIN, 512, 1.00, true, true),
     roi_stage(S::HandNeutral, P::HandNeutral, D::BODY_SKIN, 512, 1.00, true, true),
-    roi_stage(S::Bbw, P::Bbw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Ljw, P::Ljw, D::FACE_SKIN, 512, 1.00, false, false),
-    roi_stage(S::Zzw, P::Zzw, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Bbw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Ljw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
+    roi_stage(S::Zzw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),
     roi_stage(S::Yjfg, P::Yjfg, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false),
     roi_stage(S::Sypt, P::Sypt, D::FACE_SKIN.union(D::EYE), 512, 1.00, false, false),
     roi_stage(S::BlemishMultiHead, P::BlemishMultiHead, D::FACE_SKIN, 512, 1.00, false, false),
@@ -266,7 +403,7 @@ pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = [
     roi_stage(S::TattooRemove, P::TattooRemove, D::BODY_SKIN, 512, 1.00, true, true),
 ];
 
-/// Canonical anatomical execution order across all 41 stages:
+/// Canonical anatomical execution order across all registered stages:
 ///   1. Facial blemishes/spots -> beard -> under-eye -> wrinkles -> deoil (BEFORE smoothing!)
 ///   2. Facial skin smoothing (Textured -> NeutralGray) on clean, spot/crease/oil-free skin
 ///   3. Facial tone unification & 3D contour (FaceSkinUnify -> Wg -> Lk)
@@ -316,7 +453,6 @@ pub(crate) const EXEC_ORDER_IDS: [StageId; COUNT] = [
     S::Furu,
     S::HandVeins,
     S::FootVeins,
-    S::BodyHlSmooth,
     S::BodyNeutralGray,
     S::BodySkinUnify,
     S::HandNeutral,
@@ -358,8 +494,8 @@ pub(crate) const EXEC_ORDER: [usize; COUNT] = {
 };
 
 /// Return the 0-based execution rank of `id` in `EXEC_ORDER_IDS`.
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline]
-#[cfg(test)]
 pub(crate) fn stage_exec_pos(stage: usize) -> usize {
     EXEC_ORDER.iter().position(|&s| s == stage).unwrap_or(COUNT)
 }
@@ -372,6 +508,23 @@ pub(crate) fn stage_domains(stage: usize) -> DomainMask {
 }
 
 #[inline]
+pub(crate) const fn is_wrinkle_v2_stage(stage: usize) -> bool {
+    matches!(
+        StageId::from_index(stage),
+        Some(
+            StageId::Yzw
+                | StageId::Ttw
+                | StageId::Czw
+                | StageId::Bbw
+                | StageId::Ljw
+                | StageId::Zzw
+                | StageId::Flw
+                | StageId::Mow
+        )
+    )
+}
+
+#[inline]
 pub(crate) fn is_tiled_stage(stage: usize) -> bool {
     StageId::from_index(stage).is_some_and(StageId::is_tiled)
 }
@@ -381,16 +534,132 @@ pub(crate) fn is_non_face_feature_stage(stage: usize) -> bool {
     StageId::from_index(stage).is_some_and(|id| id.spec().non_face_geom)
 }
 
+/// Anatomical warp-zone footprint whose L1 pixels feed `stage`. Any L1 edit outside this mask
+/// keeps the stage's canonical input/ROI/mask pixels invariant so ORT does not need to re-run.
+pub(crate) fn stage_warp_footprint(stage: usize) -> WarpZoneMask {
+    let Some(id) = StageId::from_index(stage) else {
+        return WarpZoneMask::ALL;
+    };
+    if id.spec().non_face_geom {
+        return if id.domains().intersects(DomainMask::HAIR) {
+            WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::HAIR)
+        } else {
+            WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::BODY)
+        };
+    }
+    match id {
+        S::EyeHxs | S::EyeWhiten | S::EyelidGen => {
+            WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::EYE)
+        }
+        S::Yjfg | S::Sypt | S::Hyq | S::Qyd | S::Qwc | S::Yzw | S::Ljw | S::Zzw => {
+            WarpZoneMask::GLOBAL_FRAME
+                .union(WarpZoneMask::EYE)
+                .union(WarpZoneMask::LOWER_JAW_CHEEK)
+        }
+        S::ToothRepair | S::Ycxc | S::Ycby => WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::MOUTH),
+        S::Cw | S::Mow | S::Czw | S::Qhq | S::Qhz => WarpZoneMask::GLOBAL_FRAME
+            .union(WarpZoneMask::MOUTH)
+            .union(WarpZoneMask::LOWER_JAW_CHEEK),
+        S::Flw | S::Quzhi => WarpZoneMask::GLOBAL_FRAME
+            .union(WarpZoneMask::NOSE)
+            .union(WarpZoneMask::MOUTH)
+            .union(WarpZoneMask::LOWER_JAW_CHEEK),
+        S::ClavicleEnhance => WarpZoneMask::GLOBAL_FRAME.union(WarpZoneMask::BODY),
+        S::Jw | S::JawlineEnhance => WarpZoneMask::GLOBAL_FRAME
+            .union(WarpZoneMask::LOWER_JAW_CHEEK)
+            .union(WarpZoneMask::BODY),
+        // Skin, blemish, deoil, makeup, plump, contour stages keep eye/mouth inner cores protected;
+        // eye-only edits (`eyeSize`, `eyeWidth`, `eyeHeight`, `eyeTilt`, etc.) never perturb them.
+        _ => WarpZoneMask::GLOBAL_FRAME
+            .union(WarpZoneMask::LOWER_JAW_CHEEK)
+            .union(WarpZoneMask::NOSE)
+            .union(WarpZoneMask::MOUTH),
+    }
+}
+
+/// Consolidate active `EXEC_ORDER` stages into sequential waves whose members are mutually
+/// `DomainMask`-disjoint and have no unresolved earlier dependency in `EXEC_ORDER`.
+/// Disjoint stages within each wave touch disjoint pixel domains and are safe for parallel or
+/// batched dispatch while preserving exact anatomical order on every shared domain.
+pub(crate) fn consolidate_disjoint_domain_batches(active: &[bool; COUNT]) -> Vec<Vec<usize>> {
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    let mut remaining: Vec<usize> = EXEC_ORDER
+        .iter()
+        .copied()
+        .filter(|&s| active[s])
+        .collect();
+
+    while !remaining.is_empty() {
+        let mut blocked_domains = DomainMask::NONE;
+        let mut wave = Vec::new();
+        let mut next_remaining = Vec::new();
+
+        for &stage in &remaining {
+            let dom = stage_domains(stage);
+            if dom != DomainMask::NONE && !dom.intersects(blocked_domains) {
+                wave.push(stage);
+            } else {
+                next_remaining.push(stage);
+            }
+            blocked_domains = blocked_domains.union(dom);
+        }
+
+        if wave.is_empty() {
+            // Fallback single-step safety for DomainMask::NONE stages.
+            wave.push(next_remaining.remove(0));
+        }
+        batches.push(wave);
+        remaining = next_remaining;
+    }
+
+    batches
+}
+
 /// True when any earlier stage in `EXEC_ORDER` shares a semantic domain with `stage` and is active.
 pub(crate) fn has_active_earlier_dep(stage: usize, strengths: &[f32; COUNT]) -> bool {
-    let dom = stage_domains(stage);
-    for &earlier in &EXEC_ORDER {
-        if earlier == stage {
-            break;
+    StageId::from_index(stage).is_some_and(|id| {
+        id.spec().earlier_dependencies().any(|earlier| strengths[earlier.index()] != 0.0)
+    })
+}
+
+#[cfg(test)]
+mod registration_tests {
+    use super::*;
+
+    #[test]
+    fn registered_stages_are_dense_and_exclude_the_retired_body_hlf_model() {
+        assert!(!STAGE_SPECS.iter().any(|spec| spec.preset == P::BodyHLSmooth));
+        for (index, spec) in STAGE_SPECS.iter().enumerate() {
+            assert_eq!(spec.id.index(), index);
+            assert_eq!(StageId::from_index(index), Some(spec.id));
         }
-        if strengths[earlier] != 0.0 && stage_domains(earlier).intersects(dom) {
-            return true;
-        }
+        assert_eq!(StageId::from_index(COUNT), None);
     }
-    false
+
+    #[test]
+    fn phases_and_dependencies_follow_the_existing_execution_contract() {
+        for spec in STAGE_SPECS {
+            assert_eq!(spec.prepare_cache_boundary(), StageCacheBoundary::GeometryAndSemantics);
+            assert_eq!(spec.process_cache_boundary(), StageCacheBoundary::OrderedUpstreamPixels);
+            match spec.exec {
+                ExecKind::TiledFullFrame { mask_slot } => {
+                    assert_eq!(spec.prepare(), PreparePolicy::SkinMask(mask_slot));
+                    assert_eq!(spec.post(), PostPolicy::TiledDelta);
+                }
+                ExecKind::RoiPatch { edge, normalize_multi_roi } => {
+                    assert_eq!(spec.prepare(), PreparePolicy::RoiMask { edge });
+                    assert_eq!(spec.post(), PostPolicy::RoiDelta { normalize_multi_roi });
+                }
+            }
+            for earlier in spec.earlier_dependencies() {
+                assert!(stage_exec_pos(earlier.index()) < stage_exec_pos(spec.id.index()));
+                assert!(earlier.domains().intersects(spec.domains));
+            }
+        }
+        assert_eq!(registered_prepare_stages().iter().map(|s| s.id).collect::<Vec<_>>(),
+            [StageId::Qsf, StageId::HairStrand]);
+        let hair = StageId::HairStrand.spec();
+        assert!(hair.earlier_dependencies().any(|s| s == StageId::Qsf));
+        assert!(!hair.earlier_dependencies().any(|s| s == StageId::Blemish));
+    }
 }

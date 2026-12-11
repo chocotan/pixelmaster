@@ -11,6 +11,7 @@ pub struct GeometryTexture<'a> {
     pub revision: u64,
 }
 
+#[derive(Clone)]
 pub struct GeometryPass {
     pipeline: wgpu::ComputePipeline,
     layout: wgpu::BindGroupLayout,

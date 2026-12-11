@@ -56,6 +56,17 @@ impl SealedTensorBundle {
     pub fn into_fd(self) -> SharedHandle {
         self.handle
     }
+
+    pub fn map_read_only(&self) -> ProtocolResult<ReadOnlyTensorBundle> {
+        let dup = self.handle.duplicate()?;
+        validate_tensor_handle(&dup, &self.descriptor)?;
+        let mmap = unsafe { Mmap::map(dup.file())? };
+        Ok(ReadOnlyTensorBundle {
+            descriptor: self.descriptor.clone(),
+            mmap,
+            handle: dup,
+        })
+    }
 }
 
 #[derive(Debug)]

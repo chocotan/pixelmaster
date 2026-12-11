@@ -5,7 +5,7 @@ mod materials;
 mod product_job;
 mod raw_ledger;
 pub use raw_ledger::RawExportLedger;
-pub use export_resources::{ExportResourceBorrow, BoundedSourceOwner};
+pub use export_resources::{ExportResourceBorrow, BoundedSourceOwner, ExportWorkError};
 pub use product_job::with_product_renderer;
 mod transaction;
 mod snapshot;
@@ -35,6 +35,7 @@ pub use guide::{measure_tone_statistics, prepare_detail_guide, GlobalDetailGuide
 pub use prepare::{PreparedS2Canvas, RepairCanvas, S1S2Factory};
 
 pub use gpu::WindowBytes;
+pub(crate) use mips::OriginalLinear16Reader;
 pub use mips::{source_mip_shader_source, OriginalLinearReader, SourceMipFactory, SourceMipSet};
 
 pub use raster::{RasterReader, TypedRaster};

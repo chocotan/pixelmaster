@@ -6,6 +6,10 @@ use anyhow::{ensure, Result};
 use pm_render_contract::{AiTransaction, TensorDirection, TensorModel};
 use std::collections::{HashSet, VecDeque};
 
+#[cfg(test)]
+#[path = "cache_raw_timing_tests.rs"]
+mod raw_timing_tests;
+
 #[derive(Clone, Debug, Default)]
 pub struct PredictionStats {
     pub model_calls: u64,

@@ -1,5 +1,6 @@
 import React, { useId, useMemo, useRef, useState } from 'react';
 import type { CurveBank, CurvePoint } from '../types/editor';
+import { beginInteraction } from '../state/interactionTrace';
 
 export type CurveEditorTab = 'param' | number;
 
@@ -253,6 +254,18 @@ function buildParametricEnvelopePath(
   return `${upperPts.join(' ')} ${lowerPts.join(' ')} Z`;
 }
 
+export function moveCurvePoint(pts: CurvePoint[], idx: number, [x, y]: CurvePoint): CurvePoint[] {
+  if (!pts[idx] || !Number.isFinite(x) || !Number.isFinite(y)) return pts;
+  const left = idx === 0 ? 0 : pts[idx - 1][0];
+  const right = idx === pts.length - 1 ? 1 : pts[idx + 1][0];
+  // Imported curves can have neighbours closer than the usual drag spacing.
+  const gap = Math.min(0.01, (right - left) / 3);
+  const minX = idx === 0 ? 0 : left + gap;
+  const maxX = idx === pts.length - 1 ? 1 : right - gap;
+  const nextPoint: CurvePoint = [Math.min(maxX, Math.max(minX, x)), Math.min(1, Math.max(0, y))];
+  return pts.map((pt, i) => (i === idx ? nextPoint : pt));
+}
+
 export function removeInteriorCurvePoint(pts: CurvePoint[], idx: number): CurvePoint[] {
   if (idx <= 0 || idx >= pts.length - 1) return pts;
   return pts.filter((_, i) => i !== idx);
@@ -343,6 +356,7 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
   };
 
   const updateChannel = (nextPts: CurvePoint[], commit: boolean) => {
+    beginInteraction(commit ? 'pointer_up' : 'drag_input', '曲线', `curves.${channel}`);
     const nextBank = curves.map((c, idx) => (idx === channel ? nextPts : c)) as CurveBank;
     onChange(nextBank, commit);
   };
@@ -419,13 +433,7 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
       return;
     }
     if (dragIdx === null) return;
-    const nextPts = pts.map((pt, idx) => {
-      if (idx !== dragIdx) return pt;
-      const minX = idx === 0 ? 0 : idx === pts.length - 1 ? 1 : pts[idx - 1][0] + 0.01;
-      const maxX = idx === 0 ? 0 : idx === pts.length - 1 ? 1 : pts[idx + 1][0] - 0.01;
-      return [Math.min(maxX, Math.max(minX, nx)), ny] as CurvePoint;
-    });
-    updateChannel(nextPts, false);
+    updateChannel(moveCurvePoint(pts, dragIdx, [nx, ny]), false);
   };
 
   const handleMouseUp = (commitOrLeave?: boolean) => {
@@ -474,12 +482,13 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
       : null;
 
   return (
-    <div className="select-none space-y-2">
+    <div data-acceptance-curve data-feature-parent="curves" className="select-none space-y-2">
       <div className="flex items-center justify-between gap-1">
         <div className="flex items-center gap-0.5 bg-pm-stage p-0.5 rounded border border-pm-border">
           {parametric && (
             <button
               type="button"
+              data-acceptance-curve-channel="param"
               onClick={() => selectTab('param')}
               className={`px-1.5 py-0.5 text-[10px] rounded font-medium transition whitespace-nowrap ${
                 isParam ? 'bg-pm-hover text-white' : 'text-pm-text-muted hover:text-pm-text-1'
@@ -492,6 +501,7 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
             <button
               key={c.id}
               type="button"
+              data-acceptance-curve-channel={c.id}
               onClick={() => selectTab(c.id)}
               className={`px-1.5 py-0.5 text-[10px] rounded font-medium transition whitespace-nowrap ${
                 !isParam && channel === c.id
@@ -528,6 +538,10 @@ export const CurveEditor: React.FC<CurveEditorProps> = ({
       <div className="space-y-1">
         <svg
           ref={svgRef}
+          data-feature-key={isParam ? undefined : `curves.${channel}`}
+          data-feature-kind={isParam ? undefined : 'curve'}
+          data-feature-label={activeChannel.label}
+          data-curve-points={JSON.stringify(pts)}
           viewBox="0 0 256 256"
           className={`w-full aspect-square bg-pm-surface-2 rounded border border-pm-border block ${
             isParam ? 'cursor-ns-resize' : 'cursor-crosshair'

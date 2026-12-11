@@ -38,12 +38,33 @@ tests/visual-artifacts/
 !/ml/train/train_face_parsing.py
 !/ml/train/unet.py
 !/ml/train/masked_body_unet.py
+!/ml/train/body_shaping.py
+!/ml/train/body_shaping_sasa.py
+!/ml/train/test_body_shaping_sasa.py
+!/ml/train/train_body_shaping.py
+!/ml/train/test_body_shaping.py
+!/ml/train/body_shaping_inputs.py
+!/ml/train/test_body_shaping_inputs.py
+!/ml/train/body_shaping_local.py
+!/ml/train/body_shaping_local_hybrid.py
+!/ml/train/test_body_shaping_local_hybrid.py
+!/ml/train/train_body_shaping_local.py
+!/ml/train/test_body_shaping_local.py
+!/ml/train/body_shaping_local_inputs.py
+!/ml/train/test_body_shaping_local_inputs.py
+!/ml/train/body_condition.py
+!/ml/train/train_body_condition.py
+!/ml/train/test_body_condition.py
+!/ml/train/body_condition_inputs.py
+!/ml/train/test_body_condition_inputs.py
 
 !/ml/scripts/
 /ml/scripts/*
 !/ml/scripts/download_datasets.py
 !/ml/scripts/build_pair_manifest.py
 !/ml/scripts/prepare_face_parsing_22.py
+!/ml/scripts/prepare_body_shaping_sources.py
+!/ml/scripts/test_prepare_body_shaping_sources.py
 
 !/ml/config/
 /ml/config/*
@@ -51,6 +72,20 @@ tests/visual-artifacts/
 /ml/config/body_parsing/*
 !/ml/config/body_parsing/goliath29_v1.json
 !/ml/config/body_parsing/retouch_mask_v1.json
+!/ml/config/body_shaping_v1/
+/ml/config/body_shaping_v1/*
+!/ml/config/body_shaping_v1/train.json
+!/ml/config/body_shaping_v1/train-sasa-v2.json
+!/ml/config/body_shaping_v1/quality.json
+!/ml/config/body_shaping_local_v1/
+/ml/config/body_shaping_local_v1/*
+!/ml/config/body_shaping_local_v1/train.json
+!/ml/config/body_shaping_local_v1/train-hybrid-v2.json
+!/ml/config/body_condition_v1/
+/ml/config/body_condition_v1/*
+!/ml/config/body_condition_v1/train.json
+!/ml/config/body_condition_v1/train-shufflenet-spatial-v2.json
+!/ml/config/body_condition_v1/quality.json
 
 # Private research metadata and execution summaries stay local.
 **/source-manifest.json

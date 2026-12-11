@@ -208,6 +208,16 @@ impl SidecarStore {
         pool.reserve_sidecars(self.gpu_bytes())?;
         Ok(())
     }
+    pub(crate) fn release_mask_banks(&mut self, pool: &mut TexturePool) -> Result<()> {
+        self.ai.gpu = None;
+        if let Some(custom) = &mut self.custom {
+            custom.trim();
+        }
+        pool.reserve_sidecars(self.gpu_bytes())
+    }
+    pub(crate) fn resident_ai(&self) -> Option<PackedMask<'_>> {
+        self.ai.gpu.as_ref().map(|gpu| gpu.as_mask())
+    }
     pub fn masks(&self) -> (PackedMask<'_>, Option<PackedMask<'_>>) {
         (
             self.ai.packed(),

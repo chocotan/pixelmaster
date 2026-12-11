@@ -39,6 +39,7 @@ impl RenderGraph {
         roi: NodeRoi,
         nodes: &[&dyn RenderPassNode],
     ) -> Result<GraphOutput> {
+        self.cache.bind_device(device, queue, pool);
         pm_render_contract::RenderExtent::preview(roi.width, roi.height)?;
         ensure!(
             roi.origin_x
@@ -113,6 +114,7 @@ impl RenderGraph {
         match result {
             Ok((texture, key)) => {
                 queue.submit(Some(encoder.finish()));
+                self.cache.submitted();
                 for (key, texture) in pending {
                     self.cache.insert(key, texture, pool);
                 }
@@ -126,6 +128,7 @@ impl RenderGraph {
             Err(error) => {
                 // Never publish outputs whose encoder was abandoned partway through the graph.
                 drop(encoder);
+                self.cache.submitted();
                 for (_, texture) in pending {
                     pool.discard(texture);
                 }

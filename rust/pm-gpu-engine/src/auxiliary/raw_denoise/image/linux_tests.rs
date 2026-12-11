@@ -98,13 +98,14 @@ use crate::passes::raw_publication::RawDiskQuota;
 fn backing_metadata(s: &F32Spool) -> fs::Metadata { s.ownership.backing.file.metadata().unwrap() }
 fn fd_open(original: &fs::Metadata) -> bool {
     fs::read_dir("/proc/self/fd").unwrap().any(|e| e.ok().and_then(|e|fs::metadata(e.path()).ok())
-        .is_some_and(|m|m.dev()==original.dev() && m.ino()==original.ino()))
+        .is_some_and(|m|m.dev()==original.dev() && m.ino()==original.ino() && m.created().ok()==original.created().ok()))
 }
 fn read(s: &mut F32Spool) -> Vec<u8> {
     let mut b=vec![0;16];s.read_window(window(),&mut b).unwrap();b
 }
 #[test]
 fn name_cannot_be_reused_until_last_old_lease_drops() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let old=spool(&path);
     let (_,old_lease)=lease(&old);let old_inode=backing_metadata(&old);let descriptor=old.descriptor();drop(old);
     assert!(fd_open(&old_inode));
@@ -116,6 +117,7 @@ fn name_cannot_be_reused_until_last_old_lease_drops() {
 }
 #[test]
 fn replaced_reader_cannot_revive_even_when_guard_name_returns() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let moved=dir.0.join("moved-owned");
     let mut cleaned=spool(&path);let (_,lease)=lease(&cleaned);let inode=backing_metadata(&cleaned);
     assert_eq!(inode.nlink(),0);assert!(fs::rename(&path,&moved).is_err());
@@ -129,6 +131,7 @@ fn replaced_reader_cannot_revive_even_when_guard_name_returns() {
 }
 #[test]
 fn missing_guard_cannot_revive_a_discarded_reader() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let mut cleaned=spool(&path);
     assert!(!path.exists());assert_eq!(read(&mut cleaned).len(),16);
     let (_,lease)=lease(&cleaned);lease.discard();
@@ -138,6 +141,7 @@ fn missing_guard_cannot_revive_a_discarded_reader() {
 }
 #[test]
 fn symlinks_hardlinks_and_foreign_files_never_address_or_delete_backing() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let foreign=dir.0.join("external");fs::write(&foreign,b"external immutable").unwrap();
     let mut cleaned=spool(&path);let inode=backing_metadata(&cleaned);
     let proc=PathBuf::from(format!("/proc/self/fd/{}",cleaned.ownership.backing.file.as_raw_fd()));
@@ -153,6 +157,7 @@ fn symlinks_hardlinks_and_foreign_files_never_address_or_delete_backing() {
 }
 #[test]
 fn lease_pins_anonymous_fd_until_last_ownership_disappears() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let cleaned=spool(&path);let (_,lease)=lease(&cleaned);
     let lease=Arc::new(lease);let last=lease.clone();let original=backing_metadata(&cleaned);
     assert_eq!(original.nlink(),0);drop(cleaned);assert!(!path.exists()&&fd_open(&original));
@@ -163,6 +168,7 @@ fn lease_pins_anonymous_fd_until_last_ownership_disappears() {
 }
 #[test]
 fn failed_create_never_takes_existing_file_ownership() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let cleaned=spool(&path);let inode=backing_metadata(&cleaned);
     fs::write(&path,b"foreign sentinel").unwrap();
     assert!(F32Spool::create(&path,cleaned.descriptor(),1).is_err());
@@ -170,12 +176,14 @@ fn failed_create_never_takes_existing_file_ownership() {
 }
 #[test]
 fn cleaned_drop_then_path_reuse_then_lease_drop_keeps_sentinel() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let cleaned=spool(&path);let (_,lease)=lease(&cleaned);
     drop(cleaned);fs::write(&path,b"foreign sentinel").unwrap();drop(lease);
     assert_eq!(fs::read(&path).unwrap(),b"foreign sentinel");
 }
 #[test]
 fn concurrent_rename_swap_drop_preserves_foreign_and_last_fd_credit() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     use std::sync::Barrier;
     let dir=CaseDir::new();let path=dir.path();let moved=dir.0.join("moved");let other=dir.0.join("other");let extracted=dir.0.join("extracted");
     let descriptor=spool(&dir.0.join("descriptor")).descriptor();
@@ -202,6 +210,7 @@ fn concurrent_rename_swap_drop_preserves_foreign_and_last_fd_credit() {
 }
 #[test]
 fn disk_credit_waits_for_last_old_job_fd_and_counts_accepted_replay() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let d=spool(&dir.0.join("descriptor")).descriptor();let quota=RawDiskQuota::new(32);
     let disk=quota.reserve_spool(&path,16).unwrap();let mut old=F32Spool::create_with_disk(&path,d,1,Some(disk)).unwrap();
     old.write_next(window(),&[0.25,1.,4.,0.5]).unwrap();old.seal().unwrap();let inode=backing_metadata(&old);
@@ -214,6 +223,7 @@ fn disk_credit_waits_for_last_old_job_fd_and_counts_accepted_replay() {
 }
 #[test]
 fn unknown_named_file_is_never_refunded_as_backing_or_deleted() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let d=spool(&dir.0.join("descriptor")).descriptor();let q=RawDiskQuota::new(16);
     let disk=q.reserve_spool(&path,16).unwrap();let mut s=F32Spool::create_with_disk(&path,d,1,Some(disk)).unwrap();
     s.write_next(window(),&[0.,0.,0.,1.]).unwrap();s.seal().unwrap();let inode=backing_metadata(&s);let (_,lease)=lease(&s);
@@ -223,6 +233,7 @@ fn unknown_named_file_is_never_refunded_as_backing_or_deleted() {
 }
 #[test]
 fn partial_short_and_bind_failures_close_before_refund() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let d=spool(&dir.0.join("descriptor")).descriptor();let q=RawDiskQuota::new(16);
     let disk=q.reserve_spool(&path,16).unwrap();let mut s=F32Spool::create_with_disk(&path,d,1,Some(disk)).unwrap();
     assert!(s.seal().is_err());assert_eq!(q.used_bytes(),16);s.write_next(window(),&[0.;4]).unwrap();s.seal().unwrap();
@@ -241,7 +252,46 @@ fn partial_short_and_bind_failures_close_before_refund() {
     drop(F32Spool::create(&path,d,1).unwrap());
 }
 #[test]
+fn bounded_and_full_width_windows_preserve_all_native_f32_bits() -> anyhow::Result<()> {
+    let _fork=crate::private_spool::test_fork::no_fork();
+    for width in [3u32,13] {
+        let dir=CaseDir::new();let height=9;let edge=4;
+        let descriptor=SourceDescriptor{extent:RenderExtent{width,height},identity:(71,9),
+            encoding:SourceEncoding::LinearSrgb,element_type:ElementType::F32};
+        let samples=[-0.0f32,f32::from_bits(1),0.1234567,70000.,-8.,1.,0.375];
+        let value=|x:u32,y:u32,c:usize|samples[((y*width+x)as usize*4+c)%samples.len()];
+        let quota=RawDiskQuota::new(descriptor.extent.pixels()*16);
+        let disk=quota.reserve_spool(&dir.path(),descriptor.extent.pixels()*16)?;
+        let mut spool=F32Spool::create_with_disk(&dir.path(),descriptor,edge,Some(disk))?;
+        for y in (0..height).step_by(edge as usize) {
+            for x in (0..width).step_by(edge as usize) {
+                let w=SourceWindow{origin:[x,y],extent:RenderExtent{width:edge.min(width-x),height:edge.min(height-y)}};
+                let values:Vec<f32>=(0..w.extent.height).flat_map(|dy|(0..w.extent.width)
+                    .flat_map(move|dx|(0..4).map(move|c|value(x+dx,y+dy,c)))).collect();
+                spool.write_next(w,&values)?;
+            }
+        }
+        spool.seal()?;
+        for w in [
+            SourceWindow{origin:[0,0],extent:descriptor.extent},
+            SourceWindow{origin:[0,1],extent:RenderExtent{width,height:3}},
+            SourceWindow{origin:[1,2],extent:RenderExtent{width:width-2,height:3}},
+            SourceWindow{origin:[width-1,height-1],extent:RenderExtent{width:1,height:1}},
+        ] {
+            let mut bytes=vec![0;w.byte_len(descriptor)?];spool.read_window(w,&mut bytes)?;
+            let expected:Vec<u8>=(0..w.extent.height).flat_map(|dy|(0..w.extent.width)
+                .flat_map(move|dx|(0..4).flat_map(move|c|value(w.origin[0]+dx,w.origin[1]+dy,c).to_ne_bytes()))).collect();
+            assert_eq!(bytes,expected);
+        }
+        assert_eq!(quota.used_bytes(),descriptor.extent.pixels()*16);
+        drop(spool);assert_eq!(quota.used_bytes(),0);
+    }
+    Ok(())
+}
+
+#[test]
 fn cancelled_reader_stays_discarded_after_path_reuse() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir=CaseDir::new();let path=dir.path();let mut s=spool(&path);let (bridge,lease)=lease(&s);
     lease.discard();assert!(bridge.check_private_job(&lease.token).is_err());assert!(s.read_window(window(),&mut[0;16]).is_err());
     fs::write(&path,b"foreign sentinel").unwrap();assert!(s.read_window(window(),&mut[0;16]).is_err());

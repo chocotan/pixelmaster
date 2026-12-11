@@ -56,12 +56,12 @@ fn large_dcp_payload_uses_typed_storage_and_releases_its_real_one_pool_charge()-
 }
 #[test]
 #[ignore="actual GPU runtime rejection before any charge or work"]
-fn runtime_guard_rejects_uuid_overbudget_and_foreign_host_model_without_leaks()->Result<()> {
+fn runtime_guard_rejects_uuid_and_foreign_host_model_without_leaks()->Result<()> {
     let engine=WgpuRenderEngine::new()?;let host=RawHostBudget::new(1024);
     for gpu_bytes in [1,384*1024*1024+1] {
         let p=plan(71,9,ModelRuntimeMemory{host_bytes:400,gpu_bytes})?;
         let error=engine.reserve_raw_runtime(&p,&host).err().context("nonzero GPU runtime unexpectedly accepted")?;
-        assert!(error.to_string().contains(if gpu_bytes==1{"UUID"}else{"384 MiB"}));
+        assert!(error.to_string().contains("UUID"));
         assert_eq!(host.used_bytes(),0);assert_eq!(engine.resident_gpu_bytes()?,0);
     }
     let p=plan(71,9,ModelRuntimeMemory{host_bytes:400,gpu_bytes:0})?;

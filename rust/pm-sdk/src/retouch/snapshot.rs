@@ -5,8 +5,9 @@ impl RetouchRuntime {
         if let Some(accepted) = &self.export_accepted {
             let mut snapshot = accepted.published_snapshot();
             snapshot.models = (0..COUNT).filter_map(|i| {
-                if self.export_shared_models[i] { self.models[i].as_ref() } else { accepted.models[i].as_ref() }
-            }).map(model_snapshot).collect();
+                let slot=if self.export_shared_models[i] { &self.models[i] } else { &accepted.models[i] };
+                slot.lock().unwrap_or_else(|p|p.into_inner()).as_ref().map(model_snapshot)
+            }).collect();
             return snapshot;
         }
         let caches: Vec<_> = self
@@ -46,8 +47,7 @@ impl RetouchRuntime {
             models: self
                 .models
                 .iter()
-                .filter_map(Option::as_ref)
-                .map(model_snapshot)
+                .filter_map(|slot| slot.lock().unwrap_or_else(|p|p.into_inner()).as_ref().map(model_snapshot))
                 .collect(),
         }
     }

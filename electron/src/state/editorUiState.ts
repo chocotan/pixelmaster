@@ -58,7 +58,7 @@ export interface EditorUiState {
   bgSkyFgColor: number;
   bgSkySubjColor: number;
   // 液化与修补工具参数
-  liquifyTool: 'push' | 'pushLeft' | 'reconstruct' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
+  liquifyTool: 'push' | 'pushLeft' | 'reconstruct' | 'smooth' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
   liquifySize: number;
   liquifyPressure: number;
   liquifyRate: number;
@@ -164,7 +164,7 @@ export function createDefaultEditorUiState(): EditorUiState {
     bgSkyFgColor: 0,
     bgSkySubjColor: 0,
     liquifyTool: 'push',
-    liquifySize: 45,
+    liquifySize: 40,
     liquifyPressure: 50,
     liquifyRate: 60,
     liquifyPinEdges: false,
@@ -172,7 +172,7 @@ export function createDefaultEditorUiState(): EditorUiState {
     liquifyShowMask: true,
     repairMode: 'spot',
     repairBlendMode: 'normal',
-    repairSize: 28,
+    repairSize: 20,
     repairDensity: 65,
     repairPressure: 85,
     repairShowGuides: true,

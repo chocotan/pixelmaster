@@ -28,7 +28,7 @@ let hdr = pass.prepare_for_format(
 
 Inputs may independently be linear `Rgba16Float` or `Rgba32Float`. Outputs must match the selected format; other formats return an error. `RenderPassNode::output_format()` exposes it. The factory caches full-LUT and curves-only pipelines for both formats. F32 uses the original math with an F32 storage declaration and **no** fp16 rounding; F16 composes the shared `passes/precision.rs` nearest-even boundary. Coordinate images remain RGBA32Float throughout.
 
-`SkinToneUniform` is **224B**: seven parameter vectors plus eight preset HSL vectors. `curve_rows` contains brightness/contrast row indices and an output-precision discriminator, so graph parameter/cache fingerprints cannot alias F16 and F32 results. The node owns no per-photo cache. Identity nodes allocate/upload nothing and dispatch nothing; callers follow the graph's input-alias identity convention rather than expecting a format-conversion draw.
+`SkinToneUniform` is **224B**: seven parameter vectors plus eight preset HSL vectors. `curve_rows` contains brightness/contrast row indices, an output-precision discriminator, and cold/green LUT direction bits, so graph parameter/cache fingerprints cannot alias F16/F32 or equal-strength opposite-direction results. The node owns no per-photo cache. Identity nodes allocate/upload nothing and dispatch nothing; callers follow the graph's input-alias identity convention rather than expecting a format-conversion draw.
 
 ## Supported operation order and domains
 

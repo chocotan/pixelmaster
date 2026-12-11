@@ -15,7 +15,8 @@
     "dist": "pnpm run build && electron-builder --publish never",
     "start": "pnpm build && electron .",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:e2e:cdp": "node e2e/run_gui_e2e.mjs"
   },
   "build": {
     "appId": "studio.pixelmaster.app",

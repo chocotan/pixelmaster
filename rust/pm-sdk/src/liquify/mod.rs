@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 const MAX_FIELD_EDGE: u32 = 512;
 const DENSITY_LUT_LEN: usize = 256;
 const MAX_HISTORY: usize = 32;
-const MAX_RECORDED_DABS: usize = 24_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -20,6 +19,7 @@ pub enum LiquifyBrushMode {
     Push,
     PushLeft,
     Reconstruct,
+    Smooth,
     Twirl,
     Pucker,
     Bloat,
@@ -68,16 +68,13 @@ fn default_one() -> f32 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LiquifySavedState {
-    #[serde(default = "default_saved_version")]
     version: u32,
-    #[serde(default)]
+    width: u32,
+    height: u32,
     pin_edges: bool,
-    #[serde(default)]
-    dabs: Vec<LiquifyDab>,
-}
-
-fn default_saved_version() -> u32 {
-    1
+    dx: Vec<f32>,
+    dy: Vec<f32>,
+    freeze: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -85,7 +82,6 @@ struct FieldSnapshot {
     dx: Vec<f32>,
     dy: Vec<f32>,
     freeze: Vec<f32>,
-    applied_dabs: Vec<LiquifyDab>,
     pin_edges: bool,
     dirty: bool,
     has_freeze: bool,
@@ -101,8 +97,6 @@ pub struct LiquifyState {
     /// Freeze mask in `[0, 1]`: `1.0` = movable, `0.0` = frozen/protected.
     freeze: Vec<f32>,
     density_lut: Vec<f32>,
-    /// Compact replay log of all applied dabs matching the current warp/freeze field.
-    applied_dabs: Vec<LiquifyDab>,
     pin_edges: bool,
     dirty: bool,
     has_freeze: bool,
@@ -110,6 +104,7 @@ pub struct LiquifyState {
     undo_stack: Vec<FieldSnapshot>,
     redo_stack: Vec<FieldSnapshot>,
     session_snapshot: Option<FieldSnapshot>,
+    compare_held: bool,
 }
 
 impl LiquifyState {
@@ -122,7 +117,6 @@ impl LiquifyState {
         self.dy = vec![0.0; n];
         self.freeze = vec![1.0; n];
         self.density_lut = build_density_lut();
-        self.applied_dabs.clear();
         self.pin_edges = false;
         self.dirty = false;
         self.has_freeze = false;
@@ -130,6 +124,7 @@ impl LiquifyState {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.session_snapshot = None;
+        self.compare_held = false;
     }
 
     pub fn ensure_initialized(&mut self, source_w: u32, source_h: u32) {
@@ -140,7 +135,14 @@ impl LiquifyState {
     }
 
     pub fn is_active(&self) -> bool {
-        self.dirty && self.width > 0 && self.height > 0
+        !self.compare_held && self.dirty && self.width > 0 && self.height > 0
+    }
+
+    pub fn set_compare(&mut self, held: bool) {
+        if self.compare_held != held {
+            self.compare_held = held;
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub fn has_freeze_mask(&self) -> bool {
@@ -164,7 +166,6 @@ impl LiquifyState {
             dx: self.dx.clone(),
             dy: self.dy.clone(),
             freeze: self.freeze.clone(),
-            applied_dabs: self.applied_dabs.clone(),
             pin_edges: self.pin_edges,
             dirty: self.dirty,
             has_freeze: self.has_freeze,
@@ -175,7 +176,6 @@ impl LiquifyState {
         self.dx = snap.dx;
         self.dy = snap.dy;
         self.freeze = snap.freeze;
-        self.applied_dabs = snap.applied_dabs;
         self.pin_edges = snap.pin_edges;
         self.dirty = snap.dirty;
         self.has_freeze = snap.has_freeze;
@@ -183,6 +183,7 @@ impl LiquifyState {
     }
 
     pub fn begin_session(&mut self, source_w: u32, source_h: u32) {
+        self.set_compare(false);
         self.ensure_initialized(source_w, source_h);
         if self.session_snapshot.is_none() {
             self.session_snapshot = Some(self.snapshot());
@@ -190,10 +191,12 @@ impl LiquifyState {
     }
 
     pub fn commit_session(&mut self) {
+        self.set_compare(false);
         self.session_snapshot = None;
     }
 
     pub fn cancel_session(&mut self) -> bool {
+        self.set_compare(false);
         if let Some(snap) = self.session_snapshot.take() {
             self.restore(snap);
             self.undo_stack.clear();
@@ -248,7 +251,6 @@ impl LiquifyState {
         self.dx.fill(0.0);
         self.dy.fill(0.0);
         self.freeze.fill(1.0);
-        self.applied_dabs.clear();
         self.dirty = false;
         self.has_freeze = false;
         self.revision = self.revision.wrapping_add(1);
@@ -295,7 +297,7 @@ impl LiquifyState {
 
     /// Uniformly scale the accumulated manual liquify displacement (`0.0` = reset, `1.0` = unchanged).
     pub fn scale_warp(&mut self, factor: f32) {
-        if !self.is_active() {
+        if !self.dirty || self.width == 0 || self.height == 0 {
             return;
         }
         let k = factor.clamp(0.0, 2.0);
@@ -444,39 +446,59 @@ impl LiquifyState {
         (max_du, max_dv)
     }
 
-    /// Export compact JSON replay state for `.pmproj` persistence and cross-photo sync.
-    /// Returns `None` when there are no active liquify warps or freeze masks.
+    /// Save the actual output-space field, including automatic masks and edits without dabs.
     pub fn export_state_json(&self) -> Option<String> {
-        if (!self.dirty && !self.has_freeze) || self.applied_dabs.is_empty() {
+        if self.width == 0 || self.height == 0 || (!self.dirty && !self.has_freeze && !self.pin_edges) {
             return None;
         }
         let saved = LiquifySavedState {
-            version: 1,
+            version: 2,
+            width: self.width,
+            height: self.height,
             pin_edges: self.pin_edges,
-            dabs: self.applied_dabs.clone(),
+            dx: self.dx.clone(),
+            dy: self.dy.clone(),
+            freeze: self.freeze.clone(),
         };
         serde_json::to_string(&saved).ok()
     }
 
-    /// Restore liquify warp & freeze field from compact JSON (or clear when `None`/empty).
+    /// Restore normalized fields exactly, resampling only for cross-photo dimensions.
     pub fn import_state_json(
         &mut self,
         source_w: u32,
         source_h: u32,
         json: Option<&str>,
     ) -> anyhow::Result<()> {
-        self.reset_for_source(source_w, source_h);
         let Some(raw) = json.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.reset_for_source(source_w, source_h);
             return Ok(());
         };
-        let saved: LiquifySavedState = serde_json::from_str(raw)?;
-        for dab in &saved.dabs {
-            self.apply_dab(source_w, source_h, dab);
+        let value: serde_json::Value = serde_json::from_str(raw)?;
+        anyhow::ensure!(value.get("version").and_then(|v| v.as_u64()) == Some(2), "unsupported liquify saved-state version");
+        let saved: LiquifySavedState = serde_json::from_value(value)?;
+        anyhow::ensure!((1..=MAX_FIELD_EDGE).contains(&saved.width) && (1..=MAX_FIELD_EDGE).contains(&saved.height), "invalid liquify saved field dimensions");
+        let n = saved.width as usize * saved.height as usize;
+        anyhow::ensure!(saved.dx.len() == n && saved.dy.len() == n && saved.freeze.len() == n, "invalid liquify saved field length");
+        anyhow::ensure!(saved.dx.iter().chain(&saved.dy).all(|v| v.is_finite()) && saved.freeze.iter().all(|v| (0.0..=1.0).contains(v)), "invalid liquify saved field values");
+        self.reset_for_source(source_w, source_h);
+        if (self.width, self.height) == (saved.width, saved.height) {
+            self.dx = saved.dx;
+            self.dy = saved.dy;
+            self.freeze = saved.freeze;
+        } else {
+            for (src, dst) in [(&saved.dx, &mut self.dx), (&saved.dy, &mut self.dy), (&saved.freeze, &mut self.freeze)] {
+                for y in 0..self.height {
+                    for x in 0..self.width {
+                        dst[(y * self.width + x) as usize] = sample_channel_bilinear(src, saved.width, saved.height,
+                            (x as f32 + 0.5) / self.width as f32, (y as f32 + 0.5) / self.height as f32);
+                    }
+                }
+            }
         }
         self.pin_edges = saved.pin_edges;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
-        self.session_snapshot = None;
+        self.dirty = self.dx.iter().zip(&self.dy).any(|(&x, &y)| x.abs() > 1e-6 || y.abs() > 1e-6);
+        self.has_freeze = self.freeze.iter().any(|&v| v < 0.995);
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
@@ -528,9 +550,6 @@ impl LiquifyState {
                 }
             }
             self.has_freeze = self.freeze.iter().any(|&v| v < 0.995);
-            if self.applied_dabs.len() < MAX_RECORDED_DABS {
-                self.applied_dabs.push(dab.clone());
-            }
             self.revision = self.revision.wrapping_add(1);
             return true;
         }
@@ -550,11 +569,12 @@ impl LiquifyState {
 
         let point_diff_x = dab.dx * mesh_w;
         let point_diff_y = dab.dy * mesh_h;
-        // Scale pressure for responsive elastic 1:1 cursor tracking.
-        let eff_pressure_push = (0.35 + 0.90 * pressure).clamp(0.10, 1.25);
+        // Scale pressure for smooth 1:1 elastic cursor tracking without >1.0 mesh folding.
+        let eff_pressure_push = (0.18 + 0.68 * pressure).clamp(0.08, 0.86);
         let eff_pressure_radial = (0.04 + 0.20 * pressure * rate).clamp(0.01, 0.35);
         let eff_pressure_twirl = (0.03 + 0.16 * pressure * rate).clamp(0.01, 0.25);
         let eff_pressure_reconstruct = (0.12 + 0.55 * pressure).clamp(0.05, 0.75);
+        let eff_pressure_smooth = (0.14 + 0.50 * pressure).clamp(0.05, 0.65);
 
         let mut modified = false;
         for y in y0..=y1 {
@@ -596,6 +616,26 @@ impl LiquifyState {
                         let dst_v = src_v - (src_v - v) * scale3;
                         next_dx[out_idx] = dst_u - u;
                         next_dy[out_idx] = dst_v - v;
+                        modified = true;
+                        continue;
+                    }
+                    LiquifyBrushMode::Smooth => {
+                        // Smooth mode: Laplacian relaxation of warp vectors toward 4-neighbor mean
+                        let mut sum_dx = self.dx[idx];
+                        let mut sum_dy = self.dy[idx];
+                        let xm = x.saturating_sub(1);
+                        let xp = (x + 1).min(fw - 1);
+                        let ym = y.saturating_sub(1);
+                        let yp = (y + 1).min(fh - 1);
+                        for n_idx in [y * fw + xm, y * fw + xp, ym * fw + x, yp * fw + x] {
+                            sum_dx += self.dx[n_idx];
+                            sum_dy += self.dy[n_idx];
+                        }
+                        let avg_dx = sum_dx * 0.2;
+                        let avg_dy = sum_dy * 0.2;
+                        let scale4 = (density * eff_pressure_smooth * freeze_w * edge_w).clamp(0.0, 1.0);
+                        next_dx[out_idx] = self.dx[idx] + (avg_dx - self.dx[idx]) * scale4;
+                        next_dy[out_idx] = self.dy[idx] + (avg_dy - self.dy[idx]) * scale4;
                         modified = true;
                         continue;
                     }
@@ -695,9 +735,6 @@ impl LiquifyState {
                 .iter()
                 .zip(self.dy.iter())
                 .any(|(&a, &b)| a.abs() > 1e-6 || b.abs() > 1e-6);
-            if self.applied_dabs.len() < MAX_RECORDED_DABS {
-                self.applied_dabs.push(dab.clone());
-            }
             self.revision = self.revision.wrapping_add(1);
         }
         modified
@@ -729,28 +766,19 @@ impl LiquifyState {
         (res_u.clamp(-0.5, 1.5), res_v.clamp(-0.5, 1.5))
     }
 
+    /// Map the final output through the manual field once, after recipe geometry rendering.
+    pub(crate) fn map_output_norm(&self, u: f32, v: f32) -> (f32, f32) {
+        if !self.is_active() {
+            return (u, v);
+        }
+        let (du, dv) = self.sample_field_bilinear(u, v);
+        ((u + du).clamp(0.0, 1.0), (v + dv).clamp(0.0, 1.0))
+    }
+
     #[inline]
     fn sample_field_bilinear(&self, u: f32, v: f32) -> (f32, f32) {
-        let w = self.width as usize;
-        let h = self.height as usize;
-        let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
-        let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
-        let x0 = fx.floor() as usize;
-        let y0 = fy.floor() as usize;
-        let x1 = (x0 + 1).min(w - 1);
-        let y1 = (y0 + 1).min(h - 1);
-        let tx = fx - x0 as f32;
-        let ty = fy - y0 as f32;
-        let i00 = y0 * w + x0;
-        let i10 = y0 * w + x1;
-        let i01 = y1 * w + x0;
-        let i11 = y1 * w + x1;
-
-        let dx0 = self.dx[i00] + (self.dx[i10] - self.dx[i00]) * tx;
-        let dx1 = self.dx[i01] + (self.dx[i11] - self.dx[i01]) * tx;
-        let dy0 = self.dy[i00] + (self.dy[i10] - self.dy[i00]) * tx;
-        let dy1 = self.dy[i01] + (self.dy[i11] - self.dy[i01]) * tx;
-        (dx0 + (dx1 - dx0) * ty, dy0 + (dy1 - dy0) * ty)
+        (sample_channel_bilinear(&self.dx, self.width, self.height, u, v),
+         sample_channel_bilinear(&self.dy, self.width, self.height, u, v))
     }
 
     /// Render semi-transparent ruby overlay of frozen pixels (`1.0 - freeze`) for canvas preview.
@@ -860,6 +888,19 @@ impl LiquifyState {
             });
         out
     }
+}
+
+#[inline]
+fn sample_channel_bilinear(data: &[f32], width: u32, height: u32, u: f32, v: f32) -> f32 {
+    let (w, h) = (width as usize, height as usize);
+    let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
+    let top = data[y0 * w + x0] + (data[y0 * w + x1] - data[y0 * w + x0]) * tx;
+    let bot = data[y1 * w + x0] + (data[y1 * w + x1] - data[y1 * w + x0]) * tx;
+    top + (bot - top) * ty
 }
 
 fn compute_field_size(source_w: u32, source_h: u32) -> (u32, u32) {

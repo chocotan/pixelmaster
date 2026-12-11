@@ -8,6 +8,7 @@ pub(super) fn build_input(
     dcp: Option<(FilePin, i32)>,
     stamp: RawSourceStamp,
 ) -> Result<Arc<Input>> {
+    session.raw_denoise_readiness()?;
     session.configure_ai_runtime()?;
     if session.sync.raw_owned.directory.is_none() {
         let root = session
@@ -29,8 +30,13 @@ pub(super) fn build_input(
         .raw_owned
         .loaded_model
         .as_ref()
-        .filter(|loaded| loaded.weights == weights)
+        .filter(|loaded| loaded.weights == weights && loaded.executor.lock().unwrap_or_else(|p| p.into_inner()).is_some())
         .cloned();
+    let gpu_owner_before = if std::env::var_os("PM_RAW_GPU_OWNER_QA").is_some() {
+        let engine = session.engine.as_deref().context("owned RAW renderer missing")?;
+        Some(serde_json::json!({"source":format!("{:?}", engine.raw_source_stamp()?),
+            "renderer":engine.backend_identity(),"cached_session":cached.is_some()}))
+    } else { None };
     let loaded_model = if let Some(loaded) = &cached {
         loaded.runtime_file.check()?;
         loaded.executor.clone()
@@ -41,12 +47,15 @@ pub(super) fn build_input(
         } else {
             RawNindDenoise::new(model_path)?
         };
-        Arc::new(Mutex::new(model))
+        Arc::new(Mutex::new(Some(model)))
     };
     let (model_identity, runtime, model_key, runtime_file, producer) = {
-        let mut model = loaded_model
+        let mut guard_model = loaded_model
             .lock()
             .map_err(|_| anyhow!("RawNIND session poisoned"))?;
+        let model = guard_model
+            .as_mut()
+            .context("RawNIND session was unloaded")?;
         let id = model.identity();
         #[cfg(test)]
         tests::identity_observation(id)?;
@@ -93,26 +102,40 @@ pub(super) fn build_input(
             "owned RAW empirical memory belongs to another session"
         );
         eprintln!(
-            "[pm-sdk owned RAW] empirical runtime host={} gpu={} bytes; {}",
+            "[pm-sdk owned RAW] empirical runtime host={} gpu={} bytes; host baseline/load_peak/combined_peak/arena_floor/growth={:?}; GPU whole-process calibration_baseline/peak/selected_device_arena_floor/growth={:?}; {}",
             estimate.memory().host_bytes,
             estimate.memory().gpu_bytes,
+            estimate.host_accounting(),
+            estimate.gpu_accounting(),
             estimate.assurance()
         );
+        if let Some(before) = &gpu_owner_before {
+            eprintln!("[pm-sdk owned RAW GPU owner] {}", serde_json::to_string(&serde_json::json!({
+                "pid":std::process::id(),"before_load":before,
+                "estimate":estimate,
+                "scope":"diagnostic observations only; pool reservations are not NVML allocations; no owner subtraction"
+            }))?);
+        }
         producer.gpu_uuid = estimate.gpu_uuid().map(str::to_owned);
+        let runtime = estimate.memory();
+        eprintln!("[pm-sdk owned RAW] actual selected-device allocator observations: {}",
+            serde_json::to_string(&model.allocator_observations())?);
         (
             identity,
-            estimate.memory(),
+            runtime,
             model_key,
             runtime_file,
             producer,
         )
     };
     #[cfg(test)]
-    tests::runtime_observation(
-        &*loaded_model
-            .lock()
-            .map_err(|_| anyhow!("RawNIND session poisoned"))?,
-    )?;
+    if let Some(model) = loaded_model
+        .lock()
+        .map_err(|_| anyhow!("RawNIND session poisoned"))?
+        .as_ref()
+    {
+        tests::runtime_observation(model)?;
+    }
     session.cancel.check()?;
     let decoded = session
         .doc
@@ -156,6 +179,8 @@ pub(super) fn build_input(
         runtime: runtime_file.clone(),
         dcp,
         decoded: Arc::as_ptr(decoded) as usize,
+        original: Arc::as_ptr(session.sync.raw_owned.original.as_ref()
+            .context("owned RAW pristine source was not captured at source load")?) as usize,
         raw_meta: guard::raw_meta_key(session.doc.raw_color_meta.as_ref()),
     };
     pins.check()?;
@@ -224,7 +249,11 @@ pub(super) fn build_input(
         loaded
     } else {
         // The actual single engine pool owns this one reservation across all sources/readers.
-        let reservation = engine.reserve_raw_runtime(&plan, &session.sync.raw_owned.budget.host)?;
+        let reservation = engine.reserve_raw_runtime(&plan, &session.sync.raw_owned.budget.host)
+            .with_context(|| format!(
+                "owned RAW runtime reservation session={} requested_host_bytes={} host_used_bytes={} host_limit_bytes={}",
+                model_key.session, runtime.host_bytes,
+                session.sync.raw_owned.budget.host.used_bytes(), HOST_LIMIT_BYTES))?;
         Arc::new(LoadedModel {
             executor: loaded_model.clone(),
             weights,
@@ -240,15 +269,8 @@ pub(super) fn build_input(
         &session.sync.raw_owned.budget.host,
         loaded.reservation.clone(),
     )?;
-    let original = if let Some(original) = &session.sync.raw_owned.original {
-        original.clone()
-    } else {
-        ensure!(
-            session.sync.active_dcp_key.is_none(),
-            "owned RAW exact profiled original was not captured"
-        );
-        decoded.clone()
-    };
+    let original = session.sync.raw_owned.original.as_ref()
+        .context("owned RAW pristine source was not captured at source load")?.clone();
     let reader = session
         .sync
         .raw_owned

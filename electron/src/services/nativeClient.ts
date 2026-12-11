@@ -1,7 +1,9 @@
 import type { LiveGpuWarpGrid } from '../components/CanvasViewport';
+import type { RenderVersion } from '../../electron-src/renderProtocol';
+import type { AdjustParams, LocalOverlayFrame } from '../types/editor';
 
 export type LiquifyDabPayload = {
-  mode: 'push' | 'pushLeft' | 'reconstruct' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
+  mode: 'push' | 'pushLeft' | 'reconstruct' | 'smooth' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
   x: number;
   y: number;
   dx: number;
@@ -21,10 +23,8 @@ export type LiquifyCommand =
   | { action: 'dab'; dab: LiquifyDabPayload }
   | { action: 'dabs'; dabs: LiquifyDabPayload[] }
   | { action: 'setPinEdges'; pinEdges: boolean }
-  | { action: 'freezeFace' }
-  | { action: 'freezeOrgans' }
-  | { action: 'freezeBackground' }
-  | { action: 'freezePerson' }
+  | { action: 'setCompare'; held: boolean }
+  | { action: 'freezeFace' | 'freezeOrgans' | 'freezeBackground' | 'freezePerson'; params: AdjustParams; sourcePath: string }
   | { action: 'invertFreeze' }
   | { action: 'clearFreeze' }
   | { action: 'scaleWarp'; factor: number }
@@ -122,17 +122,33 @@ export function parseRepairResult(raw: string): RepairCommandResult {
  * Eliminates raw `JSON.stringify` / `JSON.parse` primitive obsession from React hooks.
  */
 export const nativeClient = {
+  async getLocalOverlay(
+    mask: number, semantic: number, params: AdjustParams, version: RenderVersion, sourcePath: string,
+  ): Promise<LocalOverlayFrame | null> {
+    const paramsJson = JSON.stringify(params);
+    const paramsGeometry: AdjustParams = JSON.parse(paramsJson);
+    const request = { ...version, paramsJson, sourcePath };
+    const frame = await window.pixelmaster.getLocalOverlay(mask, semantic, request);
+    if (!frame) return null;
+    if (frame.paramsJson !== paramsJson || frame.photoEpoch !== version.photoEpoch ||
+        frame.geometryRevision !== version.geometryRevision) {
+      throw new Error('Local overlay response does not match its projection request');
+    }
+    return { ...frame, paramsGeometry };
+  },
+
   async liquify(cmd: LiquifyCommand): Promise<LiquifyCommandResult> {
     const raw = await window.pixelmaster.liquifyCommand(JSON.stringify(cmd));
     return parseLiquifyResult(raw);
   },
 
-  async liquifyFreezeOverlay(): Promise<{ width: number; height: number; rgba: Uint8Array } | null> {
-    return window.pixelmaster.liquifyFreezeOverlay();
-  },
-
-  async liquifyBaseFrame(): Promise<{ width: number; height: number; rgba: Uint8Array } | null> {
-    return window.pixelmaster.liquifyBaseFrame();
+  async liquifyFreezeOverlay(params: AdjustParams, version: RenderVersion, sourcePath: string): Promise<LocalOverlayFrame | null> {
+    const paramsJson = JSON.stringify(params);
+    const frame = await window.pixelmaster.liquifyFreezeOverlay({ ...version, paramsJson, sourcePath });
+    if (!frame) return null;
+    if (frame.paramsJson !== paramsJson || frame.photoEpoch !== version.photoEpoch ||
+      frame.geometryRevision !== version.geometryRevision) throw new Error('Liquify overlay identity mismatch');
+    return { ...frame, paramsGeometry: JSON.parse(paramsJson) };
   },
 
   async liquifyWarpGrid(maxEdge = 128): Promise<LiveGpuWarpGrid | null> {

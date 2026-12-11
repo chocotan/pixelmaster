@@ -5,6 +5,7 @@ use crate::export::portrait_checkpoint::{CheckpointLedger,CheckpointMemory};
 use std::{fs,sync::{Arc,Barrier,atomic::Ordering}};
 #[test]
 fn actual_stage_partial_short_replacement_and_barrier_drop_are_safe() {
+ let _fork=crate::private_spool::test_fork::no_fork();
  let dir=directory("portrait_stream");let path=dir.join("private");let extent=pm_render_contract::RenderExtent{width:2,height:1};
  let ledger=Ledger::new();
  let mut spool=Spool::create(&path,PlaneDescriptor{image:0,extent,kind:PlaneKind::RgbBytes},1,ledger.clone()).unwrap();

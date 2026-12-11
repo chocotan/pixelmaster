@@ -148,7 +148,7 @@ export const FACE_RESHAPE_TABS: Array<{
     controls: [
       { kind: 'slider', key: 'faceFluency', label: 'AI 面部流畅', isAi: true, min: 0, max: 100 },
       { kind: 'slider', key: 'faceSmall', label: '小脸', isAi: true, min: -100, max: 100 },
-      { kind: 'slider', key: 'shortFace', label: '短脸', isAi: true, min: 0, max: 100 },
+      { kind: 'slider', key: 'shortFace', label: '短脸', isAi: true, min: -100, max: 100 },
       {
         kind: 'slider',
         key: 'faceSlim',
@@ -165,14 +165,14 @@ export const FACE_RESHAPE_TABS: Array<{
       {
         kind: 'slider',
         key: 'vFace',
-        label: '窄脸',
+        label: 'V 脸',
         isAi: true,
         min: -100,
         max: 100,
         subKey: 'vFaceSplit',
         children: [
-          { kind: 'slider', key: 'vFaceLeft', label: '窄脸-左', isAi: true, min: -100, max: 100 },
-          { kind: 'slider', key: 'vFaceRight', label: '窄脸-右', isAi: true, min: -100, max: 100 },
+          { kind: 'slider', key: 'vFaceLeft', label: 'V 脸-左', isAi: true, min: -100, max: 100 },
+          { kind: 'slider', key: 'vFaceRight', label: 'V 脸-右', isAi: true, min: -100, max: 100 },
         ],
       },
       {
@@ -227,8 +227,10 @@ export const FACE_RESHAPE_TABS: Array<{
           { kind: 'slider', key: 'heguRight', label: '下颌-右', isAi: true, min: -100, max: 100 },
         ],
       },
-      { kind: 'slider', key: 'chinTuck', label: '收下巴', isAi: true, min: 0, max: 100 },
+      { kind: 'slider', key: 'chinTuck', label: '收下巴', isAi: true, min: -100, max: 100 },
       { kind: 'slider', key: 'chinLen', label: '下巴长短', isAi: true, min: -100, max: 100 },
+      { kind: 'slider', key: 'dianxiaba', label: '垫下巴', isAi: true, min: -100, max: 100 },
+      { kind: 'slider', key: 'shouxiaba', label: '瘦下巴', isAi: true, min: -100, max: 100 },
       {
         kind: 'slider',
         key: 'chinSharp',
@@ -294,24 +296,24 @@ export const FACE_RESHAPE_TABS: Array<{
         ],
       },
       {
-        kind: 'slider', key: 'eyeCornerIn', label: '内眼角', isAi: true, min: 0, max: 100, subKey: 'eyeCornerInSplit',
+        kind: 'slider', key: 'eyeCornerIn', label: '内眼角', isAi: true, min: -100, max: 100, subKey: 'eyeCornerInSplit',
         children: [
-          { kind: 'slider', key: 'eyeCornerInLeft', label: '内眼角-左', isAi: true, min: 0, max: 100 },
-          { kind: 'slider', key: 'eyeCornerInRight', label: '内眼角-右', isAi: true, min: 0, max: 100 },
+          { kind: 'slider', key: 'eyeCornerInLeft', label: '内眼角-左', isAi: true, min: -100, max: 100 },
+          { kind: 'slider', key: 'eyeCornerInRight', label: '内眼角-右', isAi: true, min: -100, max: 100 },
         ],
       },
       {
-        kind: 'slider', key: 'eyeCornerOut', label: '外眼角', isAi: true, min: 0, max: 100, subKey: 'eyeCornerOutSplit',
+        kind: 'slider', key: 'eyeCornerOut', label: '外眼角', isAi: true, min: -100, max: 100, subKey: 'eyeCornerOutSplit',
         children: [
-          { kind: 'slider', key: 'eyeCornerOutLeft', label: '外眼角-左', isAi: true, min: 0, max: 100 },
-          { kind: 'slider', key: 'eyeCornerOutRight', label: '外眼角-右', isAi: true, min: 0, max: 100 },
+          { kind: 'slider', key: 'eyeCornerOutLeft', label: '外眼角-左', isAi: true, min: -100, max: 100 },
+          { kind: 'slider', key: 'eyeCornerOutRight', label: '外眼角-右', isAi: true, min: -100, max: 100 },
         ],
       },
       {
-        kind: 'slider', key: 'eyeLidDown', label: '眼睑下至', isAi: true, min: 0, max: 100, subKey: 'eyeLidDownSplit',
+        kind: 'slider', key: 'eyeLidDown', label: '眼睑下至', isAi: true, min: -100, max: 100, subKey: 'eyeLidDownSplit',
         children: [
-          { kind: 'slider', key: 'eyeLidDownLeft', label: '眼睑下至-左', isAi: true, min: 0, max: 100 },
-          { kind: 'slider', key: 'eyeLidDownRight', label: '眼睑下至-右', isAi: true, min: 0, max: 100 },
+          { kind: 'slider', key: 'eyeLidDownLeft', label: '眼睑下至-左', isAi: true, min: -100, max: 100 },
+          { kind: 'slider', key: 'eyeLidDownRight', label: '眼睑下至-右', isAi: true, min: -100, max: 100 },
         ],
       },
       {
@@ -331,6 +333,7 @@ export const FACE_RESHAPE_TABS: Array<{
       { kind: 'slider', key: 'noseLen', label: '鼻高', isAi: true, min: -100, max: 100 },
       { kind: 'slider', key: 'noseWing', label: '鼻翼', isAi: true, min: -100, max: 100 },
       { kind: 'slider', key: 'noseBridge', label: '鼻梁', isAi: true, min: -100, max: 100 },
+      { kind: 'slider', key: 'noseRoot', label: '瘦山根', isAi: true, min: -100, max: 100 },
       { kind: 'slider', key: 'noseTip', label: '鼻尖', isAi: true, min: -100, max: 100 },
       { kind: 'slider', key: 'noseShift', label: '鼻子偏移', isAi: true, min: -100, max: 100 },
     ],
@@ -345,7 +348,7 @@ export const FACE_RESHAPE_TABS: Array<{
       { kind: 'slider', key: 'mouthShift', label: '嘴部偏移', isAi: true, min: -100, max: 100 },
       { kind: 'slider', key: 'upperLip', label: '丰上唇', isAi: true, min: -100, max: 100 },
       { kind: 'slider', key: 'lowerLip', label: '丰下唇', isAi: true, min: -100, max: 100 },
-      { kind: 'slider', key: 'mouthM', label: 'M 唇', isAi: true, min: 0, max: 100 },
+      { kind: 'slider', key: 'mouthM', label: 'M 唇', isAi: true, min: -100, max: 100 },
       { kind: 'slider', key: 'mouthTilt', label: '嘴部倾斜', isAi: true, min: -100, max: 100 },
       {
         kind: 'slider',
@@ -434,11 +437,12 @@ export const PORTRAIT_SECTIONS_TOP: PortraitSectionDef[] = [
             isAi: true,
             subKey: 'blemish_sub',
             children: [
-              { kind: 'slider', key: 'retouchAcne', label: '祛痘', isAi: true },
-              { kind: 'slider', key: 'retouchSpot', label: '祛斑', isAi: true },
+              { kind: 'slider', key: 'retouchAcne', label: '祛痘', isAi: true, defaultValue: 100 },
+              { kind: 'slider', key: 'retouchSpot', label: '祛斑', isAi: true, defaultValue: 100 },
               { kind: 'slider', key: 'retouchBlemishTexture', label: '质感保留', isAi: true },
             ],
           },
+          { kind: 'slider', key: 'retouchBlemishLegacy', label: '祛斑祛痘(老)', isAi: true },
           { kind: 'slider', key: 'retouchBodyBlemish', label: '身体祛瑕疵', isAi: true },
           { kind: 'switch', key: 'retouchQuzhi', label: '祛痣' },
           { kind: 'slider', key: 'deoil', label: '祛油光（脸部）', isAi: true },
@@ -542,8 +546,8 @@ export const PORTRAIT_SECTIONS_TOP: PortraitSectionDef[] = [
     defaultOpen: true,
     extraResetKeys: [
       ['retouchTextured', 0],
-      ['keepTexture', 50],
       ['retouchBodyNeutralGray', 0],
+      ['keepTexture', 50],
       ['faceSkinUniform', 0],
     ],
     subGroups: [
@@ -856,8 +860,20 @@ export const PORTRAIT_SECTIONS_BOTTOM: PortraitSectionDef[] = [
               { kind: 'slider', key: 'hairVolumeRight', label: '发量-右', isAi: true, min: -100, max: 100 },
             ],
           },
-          { kind: 'slider', key: 'retouchHairStrand', label: '祛碎发-人物区域', isAi: true },
-          { kind: 'slider', key: 'retouchQsf', label: '祛碎发-背景区域', isAi: true },
+          {
+            kind: 'slider',
+            key: 'retouchHairStrand',
+            label: '祛碎发-人物区域',
+            hint: '祛除人物主体（面部、颈部及衣物前景）上的散落碎发',
+            isAi: true,
+          },
+          {
+            kind: 'slider',
+            key: 'retouchQsf',
+            label: '祛碎发-背景区域',
+            hint: '祛除人物轮廓外背景区域中的飞散碎发',
+            isAi: true,
+          },
         ],
       },
       {
@@ -892,7 +908,6 @@ export const PORTRAIT_SECTIONS_BOTTOM: PortraitSectionDef[] = [
     title: '全身美型',
     resetField: 'body',
     extraResetKeys: [
-      ['bodySlimInc', 0],
       ['pregnantProtect', 0],
     ],
     subGroups: [
@@ -900,6 +915,7 @@ export const PORTRAIT_SECTIONS_BOTTOM: PortraitSectionDef[] = [
         title: '全身比例',
         controls: [
           { kind: 'slider', key: 'bodySlim', label: 'AI 塑形', isAi: true, min: -100, max: 100 },
+          { kind: 'slider', key: 'bodySlimInc', label: '程度增强', isAi: true },
           { kind: 'slider', key: 'bodyFluency', label: '体态流畅', isAi: true },
           { kind: 'slider', key: 'bodyHeight', label: '增高' },
           { kind: 'slider', key: 'upperBodyLen', label: '上半身长', isAi: true, min: -100, max: 100 },

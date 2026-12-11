@@ -1,5 +1,5 @@
 import { hasActiveHdr } from '../electron-src/exportTypes';
-import React, { Suspense, useCallback, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AdjustParams,
   AdjustSubMode,
@@ -18,6 +18,8 @@ import type {
   WorkspaceMode,
 } from './types/editor';
 import { pathBasename } from './utils/platform';
+import { beginInteraction, currentInteractionTrigger, currentTraceId, markInteraction, observePointer } from './state/interactionTrace';
+import { PostFirstPaintScheduler } from './state/postFirstPaintScheduler';
 import { editorEventBus } from './state/eventBus';
 import { defaultCurves } from './schema/controls';
 import {
@@ -36,6 +38,7 @@ import { useRenderPipeline } from './hooks/useRenderPipeline';
 import { useManualTools } from './hooks/useManualTools';
 import { useAiCreative } from './hooks/useAiCreative';
 import { usePhotoSession } from './hooks/usePhotoSession';
+import { useViewportThumbnails } from './hooks/useViewportThumbnails';
 import { useLocalMasks } from './hooks/useLocalMasks';
 import { useCameraProfilesAndExport } from './hooks/useCameraProfilesAndExport';
 import { useProjectsAndPresets } from './hooks/useProjectsAndPresets';
@@ -124,6 +127,8 @@ export const App: React.FC = () => {
   const zoom = useEditorStore((s) => s.zoom);
   const pan = useEditorStore((s) => s.pan);
   const photoLoading = useEditorStore((s) => s.photoLoading);
+  const photoStage = useEditorStore((s) => s.photoStage);
+  const prepSnapshot = useEditorStore((s) => s.prepSnapshot);
   const loadingThumbUrl = useEditorStore((s) => s.loadingThumbUrl);
   const thumbnailsRef = useRef(thumbnails);
   thumbnailsRef.current = thumbnails;
@@ -192,44 +197,35 @@ export const App: React.FC = () => {
     [setToastMsg],
   );
 
-  // 1. Core Render Pipeline (WebGL2 live GPU preview + Halide preview + 100% tile pump)
+  // 1. Core Render Pipeline (AtomicPresenter + ViewportController + WebGL2)
   const {
+    presenter,
     afterFrame,
-    afterFrameCrop,
-    setAfterFrame,
     beforeFrame,
-    setBeforeFrame,
-    regionTiles,
-    beforeRegionFrame,
-    setBeforeRegionFrame,
-    regionLoading,
-    setRegionLoading,
-    liveGpuPreview,
-    setLiveGpuPreview,
-    invalidateRetouchBlendCache,
+    targetVersion,
+    getOverlayVersion,
+    invalidateRecipeCaches,
+    globalHist,
     originalHist,
     setOriginalHist,
     rendering,
+    basePaintEpoch,
     compareMode,
     compareModeRef,
     photoEpoch,
     nativeReadyEpoch,
-    beforeRegionKeyRef,
-    wantedBeforeKey,
+    recipeRevisionRef,
     paramsRef,
     curvesRef,
     activeMetaRef,
     photoExtent,
-    regionViewportInfo,
-    regionHighResReady,
     renderQueue,
     comparisonFrames,
-    clearRegionTiles,
+    markNativeReady,
     invalidateRenderPipeline,
     prepareBeforeFrame,
     scheduleRender,
     switchCompare,
-    getDraftMaxEdge,
   } = useRenderPipeline({
     activePhoto,
     activeMeta,
@@ -250,11 +246,10 @@ export const App: React.FC = () => {
   const setDcpProfilePath = useCallback(
     (path: string | null) => {
       dcpProfilePathRef.current = path;
-      beforeRegionKeyRef.current = null;
-      setBeforeRegionFrame(null);
+      invalidateRecipeCaches();
       editorActions.setDcpProfilePath(path);
     },
-    [beforeRegionKeyRef, setBeforeRegionFrame],
+    [invalidateRecipeCaches],
   );
 
   // 2. Manual Liquify, Repair/Clone & AI-Remove native bridge
@@ -262,7 +257,10 @@ export const App: React.FC = () => {
     liquifyStatus,
     liquifyMeshGrid,
     repairStatus,
+    pendingRepairStroke,
     resetManualToolsState,
+    flushManualTools,
+    resumeManualTools,
     runAiRemoveCmd,
     handleCanvasToolChange,
     handleLiquifyStrokeBegin,
@@ -274,11 +272,8 @@ export const App: React.FC = () => {
   } = useManualTools({
     photoEpoch,
     compareModeRef,
-    setAfterFrame,
-    setLiveGpuPreview,
-    invalidateRetouchBlendCache,
-    clearRegionTiles,
-    getDraftMaxEdge,
+    getOverlayVersion,
+    invalidateRecipeCaches,
     scheduleRender,
   });
 
@@ -306,10 +301,10 @@ export const App: React.FC = () => {
     runAiRemoveCmd,
   });
 
-  // 4. Photo Session Lifecycle (Bootstrap, Select, Import, Remove, Thumbnail Queue)
+  // 4. Photo Session Lifecycle (Bootstrap, Select, Import, Remove)
   const {
     invalidatePhoto,
-    loadThumbnailsQueue,
+    beginSourceChange,
     refreshDcpProfiles,
     selectPhoto,
     refreshProjects,
@@ -317,11 +312,13 @@ export const App: React.FC = () => {
     handleOpenFolder,
     handleRemovePhoto,
   } = usePhotoSession({
-    compareMode,
+    afterFrame,
+    paramsRef,
+    invalidateRecipeCaches,
+    rendering,
+    compareModeRef,
     photoEpoch,
     nativeReadyEpoch,
-    beforeRegionKeyRef,
-    wantedBeforeKey,
     dcpProfilePathRef,
     dcpAmountTimer,
     localCurvesRef,
@@ -329,19 +326,100 @@ export const App: React.FC = () => {
     hoverPreviewSeqRef,
     setDcpProfilePath,
     setCustomMaskUi,
-    setAfterFrame,
-    setBeforeFrame,
-    setBeforeRegionFrame,
-    setRegionLoading,
-    clearRegionTiles,
+    markNativeReady,
     invalidateRenderPipeline,
     resetManualToolsState,
+    flushManualTools,
+    resumeManualTools,
     prepareBeforeFrame,
     scheduleRender,
   });
 
+  const [postFirstPaintReady, setPostFirstPaintReady] = useState(false);
+  const [postFirstPaintScheduler] = useState(
+    () =>
+      new PostFirstPaintScheduler({
+        onWindowAndThumbsReady: () => {
+          setPostFirstPaintReady(true);
+          const s = editorStore.getState();
+          if (s.photos.length > 1 && s.activeIndex >= 0) {
+            void window.pixelmaster
+              ?.scheduleRawWindow?.(
+                s.photos.map((p) => p.path),
+                s.activeIndex,
+              )
+              ?.catch?.(() => {});
+          }
+        },
+        onStartupPrewarmIdle: () => {
+          void window.pixelmaster?.prewarmStartupModels?.().catch?.(() => {});
+        },
+      }),
+  );
+
+  useEffect(() => {
+    const unsubPrep = window.pixelmaster?.onPrepEvent?.((snap) => {
+      editorActions.setPrepSnapshot(snap);
+    });
+    const unsubSync = window.pixelmaster?.onSyncPrebakeEvent?.((snap) => {
+      editorActions.setSyncPrebakeSnapshot(snap);
+    });
+    const unsubPointer = observePointer((active) => {
+      postFirstPaintScheduler.setInteractivePaused(active);
+    });
+    return () => {
+      unsubPrep?.();
+      unsubSync?.();
+      unsubPointer();
+      postFirstPaintScheduler.dispose();
+    };
+  }, [postFirstPaintScheduler]);
+
+  useEffect(() => {
+    setPostFirstPaintReady(false);
+    postFirstPaintScheduler.onPhotoChanged(photoEpoch.current);
+  }, [activePhoto?.path, photoEpoch, postFirstPaintScheduler]);
+
+  useEffect(() => {
+    if (
+      activePhoto &&
+      (basePaintEpoch === photoEpoch.current ||
+        afterFrame !== null ||
+        photoStage === 'proxy_visible' ||
+        photoStage === 'exact_preview_ready')
+    ) {
+      setPostFirstPaintReady(true);
+    }
+    if (
+      activePhoto &&
+      (basePaintEpoch === photoEpoch.current || photoStage === 'exact_preview_ready')
+    ) {
+      postFirstPaintScheduler.onFirstPaintSettled(photoEpoch.current, activePhoto.path);
+    }
+  }, [activePhoto, afterFrame, basePaintEpoch, photoStage, photoEpoch, postFirstPaintScheduler]);
+
+  const { reportWindow: reportThumbnailWindow } = useViewportThumbnails({
+    epoch: photoEpoch.current,
+    activePhotoPath: activePhoto?.path ?? null,
+    paused: (photoLoading && !afterFrame) || (Boolean(activePhoto) && !postFirstPaintReady),
+    thumbnailsRef,
+  });
+  const handleFilmstripVisiblePaths = useCallback(
+    (win: Parameters<typeof reportThumbnailWindow>[1]) =>
+      reportThumbnailWindow('filmstrip', win),
+    [reportThumbnailWindow],
+  );
+  const handleLibraryVisiblePaths = useCallback(
+    (win: Parameters<typeof reportThumbnailWindow>[1]) =>
+      reportThumbnailWindow('library', win),
+    [reportThumbnailWindow],
+  );
+
+  const commitStateRevision=useRef(0);
   const commitState = useCallback(
     (nextParams: AdjustParams, nextCurves: CurveBank, commit: boolean, field?: string) => {
+      const commitRevision=++commitStateRevision.current;
+      const recipeRevision=recipeRevisionRef.current;
       const s = editorStore.getState();
       const prevParams = s.params;
       const cropChanged = prevParams ? nextParams.crop !== prevParams.crop : false;
@@ -355,8 +433,11 @@ export const App: React.FC = () => {
         prevParams!.keystoneV === nextParams.keystoneV &&
         prevParams!.keystoneH === nextParams.keystoneH &&
         prevParams!.distortion === nextParams.distortion;
-      setParams(nextParams);
-      setCurves(nextCurves);
+      if (currentTraceId() === undefined) beginInteraction('preset');
+      markInteraction(currentTraceId(), { field });
+      const settled=commit && currentInteractionTrigger()!=='drag_input';
+      if (commit || cropOverlayOnlyInCropTab) setParams(nextParams);
+      if (commit || nextCurves !== s.curves) setCurves(nextCurves);
       if (activePhoto) {
         if (commit) {
           const val = field ? (nextParams as unknown as Record<string, unknown>)[field] : undefined;
@@ -403,21 +484,21 @@ export const App: React.FC = () => {
           void window.pixelmaster
             .applyCustomMasks(docJson, cropJson)
             .then(() => {
-              if (epoch === photoEpoch.current) {
-                void scheduleRender(nextParams, nextCurves, compareMode, editorStore.getState().localCurves, commit);
+              if (epoch === photoEpoch.current && commitRevision===commitStateRevision.current && recipeRevision===recipeRevisionRef.current) {
+                void scheduleRender(nextParams, nextCurves, compareMode, editorStore.getState().localCurves, settled);
               }
             })
             .catch(() => {
-              if (epoch === photoEpoch.current) {
-                void scheduleRender(nextParams, nextCurves, compareMode, editorStore.getState().localCurves, commit);
+              if (epoch === photoEpoch.current && commitRevision===commitStateRevision.current && recipeRevision===recipeRevisionRef.current) {
+                void scheduleRender(nextParams, nextCurves, compareMode, editorStore.getState().localCurves, settled);
               }
             });
           return;
         }
-        void scheduleRender(nextParams, nextCurves, compareMode, s.localCurves, commit);
+        void scheduleRender(nextParams, nextCurves, compareMode, s.localCurves, settled);
       }
     },
-    [activePhoto, activeIndex, compareMode, scheduleRender, photoEpoch, setParams, setCurves, setPhotos, setHistoryByPhoto],
+    [activePhoto, activeIndex, compareMode, scheduleRender, photoEpoch, recipeRevisionRef, setParams, setCurves, setPhotos, setHistoryByPhoto],
   );
 
   // 4. Local Masks & Custom Mask Geometry
@@ -444,6 +525,7 @@ export const App: React.FC = () => {
     compareMode,
     compareModeRef,
     photoEpoch,
+    getOverlayVersion,
     localCurvesRef,
     customMaskUiRef,
     hoverPreviewSeqRef,
@@ -468,11 +550,12 @@ export const App: React.FC = () => {
     handleClearFinishedExports,
   } = useCameraProfilesAndExport({
     afterFrame,
+    paramsRef,
+    invalidateRecipeCaches,
     compareMode,
     compareModeRef,
     photoEpoch,
     nativeReadyEpoch,
-    wantedBeforeKey,
     dcpProfilePathRef,
     dcpAmountTimer,
     localCurvesRef,
@@ -503,11 +586,9 @@ export const App: React.FC = () => {
   } = useProjectsAndPresets({
     photoEpoch,
     localCurvesRef,
-    setAfterFrame,
-    setBeforeFrame,
     invalidatePhoto,
+    beginSourceChange,
     selectPhoto,
-    loadThumbnailsQueue,
     refreshProjects,
     commitState,
   });
@@ -523,7 +604,6 @@ export const App: React.FC = () => {
   } = useComposition({
     photoEpoch,
     compareModeRef,
-    clearRegionTiles,
     handleAiCreativeClearSelection,
     commitState,
     scheduleRender,
@@ -544,7 +624,6 @@ export const App: React.FC = () => {
   } = useHistoryAndSync({
     photoEpoch,
     compareMode,
-    clearRegionTiles,
     setDcpProfilePath,
     commitState,
     scheduleRender,
@@ -592,6 +671,23 @@ export const App: React.FC = () => {
         aiBusy={aiBusy}
         exporting={exporting}
         tasks={tasks}
+        photoCount={photos.length}
+        photoStage={photoStage}
+        prepSnapshot={prepSnapshot}
+        onPrepareProject={() => {
+          const s = editorStore.getState();
+          if (s.photos.length === 0) return;
+          void window.pixelmaster
+            ?.prepStartProject?.({
+              projectEpoch: s.projectEpoch,
+              photoPaths: s.photos.map((p) => p.path),
+              includeAnalysis: true,
+            })
+            ?.catch?.(() => {});
+        }}
+        onCancelPrepareProject={() => {
+          void window.pixelmaster?.prepCancelProject?.()?.catch?.(() => {});
+        }}
         onGoHome={() => void handleGoHome()}
         onToggleTheme={toggleTheme}
         onWorkspaceModeChange={setWorkspaceMode}
@@ -633,17 +729,16 @@ export const App: React.FC = () => {
             onAddFolder={() => void handleOpenFolder(true)}
             onRemovePhoto={(i) => void handleRemovePhoto(i)}
             onSetPhotoMeta={handleSetPhotoMeta}
+            onVisiblePathsChange={handleLibraryVisiblePaths}
           />
         </Suspense>
       ) : (
         <div className="flex-1 flex min-h-0">
           <CanvasViewport
+            presenter={presenter}
             afterFrame={afterFrame}
-            afterFrameCrop={afterFrameCrop}
             beforeFrame={beforeFrame}
-            regionTiles={regionViewportInfo ? regionTiles : []}
-            beforeRegionFrame={regionViewportInfo ? beforeRegionFrame : null}
-            liveGpuPreview={liveGpuPreview}
+            targetVersion={targetVersion}
             compareMode={compareMode}
             crop={
               params?.crop ?? {
@@ -662,6 +757,7 @@ export const App: React.FC = () => {
             onLiquifyAction={handleLiquifyAction}
             onRepairStroke={handleRepairStroke}
             onRepairAction={handleRepairAction}
+            pendingRepairStroke={pendingRepairStroke}
             onOpenAiCreativeTab={() => handleTabChange('aiCreative')}
             aiCreativeState={aiCreativeState}
             onAiObjectPoint={(nx, ny, pos) => void handleAiObjectPoint(nx, ny, pos)}
@@ -700,6 +796,7 @@ export const App: React.FC = () => {
             <RightInspector
               params={params}
               frame={afterFrame}
+              globalHist={globalHist}
               originalHist={originalHist}
               hasPhoto={Boolean(activePhoto)}
               history={activeHistory}
@@ -775,6 +872,7 @@ export const App: React.FC = () => {
         onAddFolder={() => void handleOpenFolder(true)}
         onRemovePhoto={(i) => void handleRemovePhoto(i)}
         onSetPhotoMeta={handleSetPhotoMeta}
+        onVisiblePathsChange={handleFilmstripVisiblePaths}
       />
 
       {syncOpen && (

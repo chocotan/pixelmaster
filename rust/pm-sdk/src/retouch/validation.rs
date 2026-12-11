@@ -6,6 +6,7 @@ pub(crate) fn validate_strengths(p: &AdjustParams) -> Result<()> {
         p.retouch_textured,
         p.retouch_neutral_gray,
         p.retouch_blemish,
+        p.retouch_blemish_legacy,
         p.retouch_acne,
         p.retouch_spot,
         p.retouch_blemish_texture,

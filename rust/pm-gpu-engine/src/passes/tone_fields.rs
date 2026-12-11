@@ -10,6 +10,10 @@ pub struct ToneFieldsPass {
 
 impl ToneFieldsPass {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::new_cached(device, None)
+    }
+
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let sampled = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -66,7 +70,7 @@ impl ToneFieldsPass {
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         let empty_support = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("unused tone support binding"),

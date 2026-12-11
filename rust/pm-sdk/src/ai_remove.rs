@@ -1148,6 +1148,8 @@ mod tests {
             score: 0.98,
             kps: [[2000.0, 2100.0]; 5],
             landmarks: Vec::new(),
+            landmarks_194: None,
+            pose_euler: None,
             skin_tone: [0.6, 0.5, 0.45],
             regions: None,
             person_id: None,

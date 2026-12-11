@@ -8,12 +8,18 @@ use std::sync::Arc;
 pub(super) fn with_textures<T>(ctx: &GpuContext, pool: &mut TexturePool, keys: &[TextureKey],
     run: impl FnOnce(&mut TexturePool, &[PoolTexture]) -> Result<T>) -> Result<T> {
     ctx.check()?;
+    pool.trim(true);
     let mut textures = Vec::with_capacity(keys.len());
     let result = (|| {
         for &key in keys {
             let bpp = match key.format { wgpu::TextureFormat::Rgba32Float => 16, wgpu::TextureFormat::Rgba16Float => 8, _ => 4 };
-            ensure!(pool.allocated_bytes().checked_add(u64::from(key.width)*u64::from(key.height)*bpp)
-                .is_some_and(|n| n <= DEFAULT_TEXTURE_BUDGET), "product window exceeds the ONE 384 MiB pool");
+            let req = u64::from(key.width) * u64::from(key.height) * bpp;
+            let alloc = pool.allocated_bytes();
+            ensure!(
+                alloc.checked_add(req).is_some_and(|n| n <= DEFAULT_TEXTURE_BUDGET),
+                "product window exceeds the ONE 384 MiB pool ({}, req={req}, tex={}x{}, keys={})",
+                pool.debug_stats(), key.width, key.height, keys.len()
+            );
             textures.push(pool.acquire(&ctx.device, key)?);
         }
         run(pool, &textures)

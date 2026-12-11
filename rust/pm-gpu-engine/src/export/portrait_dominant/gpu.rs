@@ -14,7 +14,7 @@ struct Uniform {
 }
 unsafe impl bytemuck::Pod for Uniform {}
 unsafe impl bytemuck::Zeroable for Uniform {}
-pub(super) struct DominantGpu {
+pub(crate) struct DominantGpu {
     coordinates: wgpu::ComputePipeline,
     rows: wgpu::ComputePipeline,
     finish: wgpu::ComputePipeline,
@@ -58,34 +58,31 @@ impl DominantGpu {
     pub fn with_arithmetic(ctx: &GpuContext, arithmetic: NativeArithmetic) -> Result<Self> {
         ctx.check()?;
         let sources = actual_shader_sources_with_arithmetic(arithmetic)?;
-        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let modules = sources.map(|source| {
-            ctx.device
-                .create_shader_module(wgpu::ShaderModuleDescriptor {
+        let result = ctx.with_validation_scope("dominant source", |device, _| {
+            let cache = ctx.pipeline_cache();
+            let modules = sources.map(|source| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("bounded dominant actual source"),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
                 })
-        });
-        let pipeline = |module: &wgpu::ShaderModule, entry| {
-            ctx.device
-                .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            });
+            let pipeline = |module: &wgpu::ShaderModule, entry| {
+                device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                     label: Some(entry),
                     layout: None,
                     module,
                     entry_point: Some(entry),
                     compilation_options: Default::default(),
-                    cache: None,
+                    cache,
                 })
-        };
-        let result = Self {
-            coordinates: pipeline(&modules[0], "coordinate_points"),
-            rows: pipeline(&modules[1], "dominant_rows"),
-            finish: pipeline(&modules[1], "dominant_finish"),
-        };
-        if let Some(e) = pollster::block_on(ctx.device.pop_error_scope()) {
-            anyhow::bail!("dominant source validation: {e}");
-        }
-        ctx.check()?;
+            };
+            Ok(Self {
+                coordinates: pipeline(&modules[0], "coordinate_points"),
+                rows: pipeline(&modules[1], "dominant_rows"),
+                finish: pipeline(&modules[1], "dominant_finish"),
+            })
+        })?;
+        ctx.mark_pipeline_cache_dirty();
         Ok(result)
     }
     pub fn coordinates(

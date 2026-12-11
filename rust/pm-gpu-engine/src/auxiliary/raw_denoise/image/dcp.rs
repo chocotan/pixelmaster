@@ -15,7 +15,8 @@ impl RawDenoisePass {
         queue.write_buffer(&r.cleaned,0,bytemuck::cast_slice(cleaned));
         r.developed=true;
         if let Some(profile)=profile {
-            profile.apply(device,queue,r.cleaned(key)?,u32::try_from(cleaned.len()/4)?)?;
+            pm_render_contract::raw_timing::measure(pm_render_contract::raw_timing::RawPhase::DcpEncode, ||
+                profile.apply(device,queue,r.cleaned(key)?,u32::try_from(cleaned.len()/4)?))?;
         }
         self.blend(device,queue,r,key,original,amount)
     }

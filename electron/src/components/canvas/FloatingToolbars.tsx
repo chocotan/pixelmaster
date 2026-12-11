@@ -3,12 +3,14 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Crosshair,
   Droplet,
   Eraser,
   Eye,
   Maximize2,
   MoreHorizontal,
   Plus,
+  RotateCcw,
   Sparkles,
   Square,
   Trash2,
@@ -25,8 +27,13 @@ interface TopLeftToolbarsProps {
   editorUi: EditorUiState;
   liquifyStatus?: { active: boolean; hasFreeze: boolean; canUndo: boolean; canRedo: boolean };
   repairStatus?: { active: boolean; count: number; canUndo: boolean; canRedo: boolean };
+  repairSource?: [number, number] | null;
+  hasAlignedOffset?: boolean;
+  pickingRepairSource?: boolean;
   repairSourceHint: string | null;
   onClearRepairHint: () => void;
+  onTogglePickRepairSource?: () => void;
+  onResetRepairAligned?: () => void;
   onCanvasToolChange: (tool: CanvasToolMode) => void;
   onUpdateEditorUi: (patch: Partial<EditorUiState>) => void;
   onLiquifyAction?: (action: LiquifyAction, arg?: boolean | number) => void;
@@ -40,8 +47,13 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
     editorUi,
     liquifyStatus,
     repairStatus,
+    repairSource = null,
+    hasAlignedOffset = false,
+    pickingRepairSource = false,
     repairSourceHint,
     onClearRepairHint,
+    onTogglePickRepairSource,
+    onResetRepairAligned,
     onCanvasToolChange,
     onUpdateEditorUi,
     onLiquifyAction,
@@ -49,41 +61,46 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
     onOpenAiCreativeTab,
   }) => (
     <div className="absolute top-3 left-3 z-20 flex flex-col items-start gap-2">
-      <div className="flex items-center bg-pm-surface-2/95 border border-pm-border rounded-lg p-1 gap-1 shadow-lg">
+      <div
+        onMouseDown={(e) => e.stopPropagation()}
+        className="flex items-center bg-pm-surface-2/95 border border-pm-border rounded-lg p-1 gap-1 shadow-lg backdrop-blur"
+      >
         <button
           type="button"
           onClick={() => onCanvasToolChange(canvasTool === 'liquify' ? 'none' : 'liquify')}
-          title="液化工具"
-          className={`w-7 h-7 rounded flex items-center justify-center transition ${
+          title="手动液化 (支持推拉 / 向左推 / 重建 / 平滑 / 冻结)"
+          className={`h-7 px-2.5 rounded flex items-center justify-center gap-1.5 text-[11px] font-medium transition ${
             canvasTool === 'liquify'
               ? 'bg-pm-accent text-white'
               : 'text-pm-text-2 hover:bg-pm-hover hover:text-pm-text-1'
           }`}
         >
           <Droplet className="w-3.5 h-3.5" />
+          <span>液化</span>
         </button>
         <div className="w-px h-4 bg-pm-hover" />
         <button
           type="button"
           onClick={() => onCanvasToolChange(canvasTool === 'remove' ? 'none' : 'remove')}
-          title="污点消除 / 修补画笔"
-          className={`w-7 h-7 rounded flex items-center justify-center transition ${
+          title="污点消除 / 修补画笔 / 仿制图章"
+          className={`h-7 px-2.5 rounded flex items-center justify-center gap-1.5 text-[11px] font-medium transition ${
             canvasTool === 'remove'
               ? 'bg-pm-accent text-white'
               : 'text-pm-text-2 hover:bg-pm-hover hover:text-pm-text-1'
           }`}
         >
           <Eraser className="w-3.5 h-3.5" />
+          <span>修补 / 图章</span>
         </button>
       </div>
 
       {canvasTool === 'liquify' && (
         <div
           onMouseDown={(e) => e.stopPropagation()}
-          className="w-64 rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-3 space-y-2.5 text-xs backdrop-blur"
+          className="w-[272px] rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-3 space-y-2.5 text-xs backdrop-blur"
         >
           <div className="flex items-center justify-between">
-            <span className="font-medium text-pm-text-1">液化</span>
+            <span className="font-medium text-pm-text-1">液化属性</span>
             <button
               type="button"
               onClick={() => onCanvasToolChange('none')}
@@ -92,7 +109,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
-          <div className="grid grid-cols-4 gap-1">
+          <div className="grid grid-cols-3 gap-1">
             {LIQUIFY_MODES.map((m) => (
               <button
                 key={m.id}
@@ -109,12 +126,12 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
             ))}
           </div>
           <ResetSlider
-            label="大小"
+            label="画笔大小"
             value={editorUi.liquifySize}
             min={5}
-            max={200}
+            max={240}
             step={1}
-            defaultValue={45}
+            defaultValue={40}
             onChange={(v) => onUpdateEditorUi({ liquifySize: v })}
           />
           <ResetSlider
@@ -290,11 +307,15 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
       {canvasTool === 'remove' && (
         <div
           onMouseDown={(e) => e.stopPropagation()}
-          className="w-60 rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-3 space-y-2 text-xs backdrop-blur"
+          className="w-[264px] rounded-lg bg-pm-surface-2/95 border border-pm-border shadow-2xl p-3 space-y-2.5 text-xs backdrop-blur"
         >
           <div className="flex items-center justify-between">
             <span className="font-medium text-pm-text-1">
-              修补 / 仿制图章
+              {editorUi.repairMode === 'stamp'
+                ? '仿制图章'
+                : editorUi.repairMode === 'patch'
+                  ? '修补画笔'
+                  : '污点修复'}
               {repairStatus && repairStatus.count > 0 && (
                 <span className="ml-1.5 text-[10px] text-pm-accent font-normal">
                   ({repairStatus.count})
@@ -312,7 +333,7 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
           <div className="grid grid-cols-3 gap-1">
             {(
               [
-                { id: 'spot', label: '智能消除' },
+                { id: 'spot', label: '污点修复' },
                 { id: 'patch', label: '修补' },
                 { id: 'stamp', label: '仿制图章' },
               ] as const
@@ -334,6 +355,39 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
               </button>
             ))}
           </div>
+          {(editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch') && (
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => onTogglePickRepairSource?.()}
+                className={`flex-1 py-1 px-2 rounded border text-[10px] flex items-center justify-center gap-1 transition ${
+                  pickingRepairSource || (editorUi.repairMode === 'stamp' && !repairSource)
+                    ? 'border-[#38D9F5] bg-[#38D9F5]/15 text-[#38D9F5] font-medium'
+                    : 'border-pm-border bg-pm-surface-3 hover:bg-pm-hover text-pm-text-1'
+                }`}
+              >
+                <Crosshair className="w-3 h-3" />
+                <span>
+                  {pickingRepairSource
+                    ? '请在画布点击源点...'
+                    : repairSource
+                      ? '重设取样源 (Alt)'
+                      : '吸取取样源 (Alt+点)'}
+                </span>
+              </button>
+              {editorUi.repairAligned && hasAlignedOffset && (
+                <button
+                  type="button"
+                  onClick={() => onResetRepairAligned?.()}
+                  title="重置已锁定的对齐偏移，下一次涂抹从当前源点重新对齐"
+                  className="py-1 px-1.5 rounded border border-pm-border bg-pm-surface-3 hover:bg-pm-hover text-pm-text-2 text-[10px] flex items-center gap-0.5 shrink-0"
+                >
+                  <RotateCcw className="w-2.5 h-2.5" />
+                  <span>重置对齐</span>
+                </button>
+              )}
+            </div>
+          )}
           {editorUi.repairMode === 'stamp' && (
             <div className="space-y-1">
               <div className="text-[10px] text-pm-text-3">混合模式</div>
@@ -364,16 +418,16 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
             </div>
           )}
           <ResetSlider
-            label="大小"
+            label="画笔大小"
             value={editorUi.repairSize}
-            min={5}
-            max={120}
+            min={2}
+            max={150}
             step={1}
-            defaultValue={28}
+            defaultValue={20}
             onChange={(v) => onUpdateEditorUi({ repairSize: v })}
           />
           <ResetSlider
-            label="硬度/密度"
+            label="硬度"
             value={editorUi.repairDensity}
             min={0}
             max={100}
@@ -464,8 +518,10 @@ export const TopLeftToolbars: React.FC<TopLeftToolbarsProps> = React.memo(
           ) : (
             <p className="text-[10px] text-pm-text-3 leading-snug">
               {editorUi.repairMode === 'spot'
-                ? '点按或涂抹瑕疵即可自动寻找最优纹理并无痕融合；[ / ] 调画笔大小。'
-                : '按住 Alt + 点击设置取样源点，再涂抹目标区域（修补自动匹配光影，图章直接复制纹理）。'}
+                ? '点按或涂抹瑕疵自动匹配邻域并无痕融合 · [ / ] 调大小 · Space 抓手 · Ctrl+Z 撤销'
+                : editorUi.repairMode === 'stamp'
+                  ? '首次点击或 Alt+点击吸取源点，再涂抹目标区域 · Ctrl+Z 撤销 · [ / ] 调大小'
+                  : 'Alt+点击自选源点（不选则自动匹配）并无痕融合 · Ctrl+Z 撤销 · Space 抓手'}
             </p>
           )}
         </div>

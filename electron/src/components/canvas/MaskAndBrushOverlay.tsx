@@ -1,9 +1,10 @@
 import React from 'react';
-import type { CanvasToolMode, RenderFrame } from '../../types/editor';
+import type { CanvasToolMode } from '../../types/editor';
 import type { EditorUiState } from '../../state/editorUiState';
 import type { CustomMaskUiState } from '../../state/customMasks';
+import type { RepairStrokePayload } from '../../services/nativeClient';
 import type { LiveGpuWarpGrid } from './webglRenderer';
-import { LiveBrushPreviewCanvas } from './LiveBrushPreviewCanvas';
+import { LiquifyMeshOverlay } from './LiquifyMeshOverlay';
 
 export type MaskDragState =
   | { kind: 'brush'; points: Array<[number, number]> }
@@ -12,7 +13,6 @@ export type MaskDragState =
   | null;
 
 interface BrushAndMaskOverlayProps {
-  afterFrame: RenderFrame | null;
   frameWidth: number;
   frameHeight: number;
   canvasTool: CanvasToolMode;
@@ -20,8 +20,11 @@ interface BrushAndMaskOverlayProps {
   liquifyRadiusNorm: number;
   repairRadiusNorm: number;
   repairDrag: { points: Array<[number, number]>; offset?: [number, number] } | null;
+  pendingRepairStroke?: RepairStrokePayload | null;
   repairSource: [number, number] | null;
   activeRepairOffset: [number, number] | null;
+  pickingRepairSource?: boolean;
+  altPressed?: boolean;
   liquifyWarpGrid: LiveGpuWarpGrid | null;
   toolHover: [number, number] | null;
   maskDrawArmed: boolean;
@@ -32,7 +35,6 @@ interface BrushAndMaskOverlayProps {
 
 export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.memo(
   ({
-    afterFrame,
     frameWidth,
     frameHeight,
     canvasTool,
@@ -40,8 +42,11 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
     liquifyRadiusNorm,
     repairRadiusNorm,
     repairDrag,
+    pendingRepairStroke = null,
     repairSource,
     activeRepairOffset,
+    pickingRepairSource = false,
+    altPressed = false,
     liquifyWarpGrid,
     toolHover,
     maskDrawArmed,
@@ -52,6 +57,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
     const svgW = frameWidth;
     const svgH = frameHeight;
     const minEdge = Math.min(svgW, svgH);
+    const repairPath = repairDrag ?? pendingRepairStroke;
 
     const showBrush = canvasTool === 'liquify' || canvasTool === 'remove';
     const showMask =
@@ -63,13 +69,21 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
 
     if (!showBrush && !showMask) return null;
 
-    const unitStroke = Math.max(1.5, minEdge * 0.0022);
+    const unitStroke = Math.max(1.2, minEdge * 0.0018);
     const maskUnitStroke = Math.max(1.5, minEdge * 0.0025);
     const ptR = Math.max(4, minEdge * 0.006);
     const activeRadius =
       (canvasTool === 'liquify' ? liquifyRadiusNorm : repairRadiusNorm) * minEdge;
+    const isSourcePickMode =
+      canvasTool === 'remove' &&
+      (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch') &&
+      (pickingRepairSource ||
+        altPressed ||
+        (editorUi.repairMode === 'stamp' && !repairSource));
     const liveSourcePt =
-      canvasTool === 'remove' && (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch')
+      canvasTool === 'remove' &&
+      !isSourcePickMode &&
+      (editorUi.repairMode === 'stamp' || editorUi.repairMode === 'patch')
         ? activeRepairOffset && toolHover
           ? ([toolHover[0] + activeRepairOffset[0], toolHover[1] + activeRepairOffset[1]] as [number, number])
           : repairSource
@@ -77,31 +91,17 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
 
     return (
       <>
-        {showBrush && (
-          <LiveBrushPreviewCanvas
-            afterFrame={afterFrame}
-            frameWidth={svgW}
-            frameHeight={svgH}
-            canvasTool={canvasTool}
-            editorUi={editorUi}
-            repairRadiusNorm={repairRadiusNorm}
-            repairDrag={repairDrag}
-            activeRepairOffset={activeRepairOffset}
-            toolHover={toolHover}
-            liquifyWarpGrid={liquifyWarpGrid}
-          />
+        {canvasTool === 'liquify' && editorUi.liquifyShowMesh && (
+          <LiquifyMeshOverlay frameWidth={svgW} frameHeight={svgH} grid={liquifyWarpGrid} />
         )}
         {showBrush && (
           <svg
             viewBox={`0 0 ${svgW} ${svgH}`}
             className="absolute inset-0 w-full h-full pointer-events-none"
           >
-            {canvasTool === 'remove' &&
-              editorUi.repairMode === 'spot' &&
-              repairDrag &&
-              repairDrag.points.length > 0 && (
+            {canvasTool === 'remove' && repairPath && repairPath.points.length > 0 && (
                 <path
-                  d={repairDrag.points
+                  d={repairPath.points
                     .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt[0] * svgW} ${pt[1] * svgH}`)
                     .join(' ')}
                   fill="none"
@@ -119,7 +119,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                     y1={liveSourcePt[1] * svgH}
                     x2={toolHover[0] * svgW}
                     y2={toolHover[1] * svgH}
-                    stroke="rgba(56, 217, 245, 0.75)"
+                    stroke="rgba(56, 217, 245, 0.72)"
                     strokeWidth={unitStroke}
                     strokeDasharray={`${unitStroke * 4} ${unitStroke * 3}`}
                   />
@@ -127,10 +127,19 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                 <circle
                   cx={liveSourcePt[0] * svgW}
                   cy={liveSourcePt[1] * svgH}
-                  r={Math.max(4, activeRadius * 0.4)}
+                  r={Math.max(4, activeRadius)}
+                  fill="none"
+                  stroke="rgba(0, 0, 0, 0.55)"
+                  strokeWidth={unitStroke * 1.6}
+                />
+                <circle
+                  cx={liveSourcePt[0] * svgW}
+                  cy={liveSourcePt[1] * svgH}
+                  r={Math.max(4, activeRadius)}
                   fill="none"
                   stroke="#38D9F5"
-                  strokeWidth={unitStroke * 1.1}
+                  strokeWidth={unitStroke * 1.05}
+                  strokeDasharray={`${unitStroke * 3} ${unitStroke * 2}`}
                 />
                 <line
                   x1={liveSourcePt[0] * svgW - unitStroke * 5}
@@ -138,7 +147,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                   x2={liveSourcePt[0] * svgW + unitStroke * 5}
                   y2={liveSourcePt[1] * svgH}
                   stroke="#38D9F5"
-                  strokeWidth={unitStroke * 1.1}
+                  strokeWidth={unitStroke * 1.15}
                 />
                 <line
                   x1={liveSourcePt[0] * svgW}
@@ -146,7 +155,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                   x2={liveSourcePt[0] * svgW}
                   y2={liveSourcePt[1] * svgH + unitStroke * 5}
                   stroke="#38D9F5"
-                  strokeWidth={unitStroke * 1.1}
+                  strokeWidth={unitStroke * 1.15}
                 />
               </g>
             )}
@@ -156,35 +165,58 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                 const cy = toolHover[1] * svgH;
                 const outerR = Math.max(4, activeRadius);
                 const isLiquify = canvasTool === 'liquify';
-                const strokeColor = isLiquify
-                  ? editorUi.liquifyTool === 'freeze'
-                    ? '#EE2B5B'
-                    : editorUi.liquifyTool === 'thaw'
-                      ? '#22C55E'
-                      : editorUi.liquifyTool === 'reconstruct'
-                        ? '#38D9F5'
-                        : editorUi.liquifyTool === 'twirl'
-                          ? '#F59E0B'
-                          : '#FFFFFF'
-                  : '#FFFFFF';
+                const effectiveLiquifyMode = isLiquify
+                  ? altPressed && editorUi.liquifyTool === 'bloat'
+                    ? 'pucker'
+                    : altPressed && editorUi.liquifyTool === 'pucker'
+                      ? 'bloat'
+                      : altPressed && editorUi.liquifyTool === 'freeze'
+                        ? 'thaw'
+                        : altPressed && editorUi.liquifyTool === 'thaw'
+                          ? 'freeze'
+                          : editorUi.liquifyTool
+                  : null;
+                const strokeColor = isSourcePickMode
+                  ? '#38D9F5'
+                  : isLiquify
+                    ? effectiveLiquifyMode === 'freeze'
+                      ? '#EE2B5B'
+                      : effectiveLiquifyMode === 'thaw'
+                        ? '#22C55E'
+                        : effectiveLiquifyMode === 'reconstruct' || effectiveLiquifyMode === 'smooth'
+                          ? '#38D9F5'
+                          : effectiveLiquifyMode === 'twirl'
+                            ? '#F59E0B'
+                            : '#FFFFFF'
+                    : '#FFFFFF';
                 const innerR = isLiquify
                   ? Math.max(2, outerR * (0.22 + 0.68 * (editorUi.liquifyPressure / 100)))
-                  : 0;
-                const crossLen = Math.max(3, Math.min(outerR * 0.22, unitStroke * 4.5));
-                const modeGlyph = isLiquify
-                  ? editorUi.liquifyTool === 'bloat'
-                    ? '+'
-                    : editorUi.liquifyTool === 'pucker'
-                      ? '−'
-                      : editorUi.liquifyTool === 'twirl'
-                        ? '↻'
-                        : editorUi.liquifyTool === 'pushLeft'
-                          ? '←'
-                          : null
-                  : null;
+                  : editorUi.repairDensity < 95
+                    ? Math.max(2, outerR * (0.25 + 0.72 * (editorUi.repairDensity / 100)))
+                    : 0;
+                const crossLen = Math.max(3, Math.min(outerR * 0.28, unitStroke * 4.5));
+                const modeGlyph = isSourcePickMode
+                  ? '⊕'
+                  : isLiquify
+                    ? effectiveLiquifyMode === 'bloat'
+                      ? '+'
+                      : effectiveLiquifyMode === 'pucker'
+                        ? '−'
+                        : effectiveLiquifyMode === 'twirl'
+                          ? altPressed ? '↺' : '↻'
+                          : effectiveLiquifyMode === 'pushLeft'
+                            ? altPressed ? '→' : '←'
+                            : effectiveLiquifyMode === 'smooth'
+                              ? '≈'
+                              : null
+                    : null;
+                const cursorTag = isSourcePickMode
+                  ? '点击吸取取样源点'
+                  : isLiquify && altPressed && (effectiveLiquifyMode === 'twirl' || effectiveLiquifyMode === 'pushLeft' || editorUi.liquifyTool === 'bloat' || editorUi.liquifyTool === 'pucker' || editorUi.liquifyTool === 'freeze' || editorUi.liquifyTool === 'thaw')
+                    ? 'Alt 反向'
+                    : null;
                 return (
                   <g>
-                    {/* Outer feather ring */}
                     <circle
                       cx={cx}
                       cy={cy}
@@ -201,8 +233,7 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                       stroke={strokeColor}
                       strokeWidth={unitStroke}
                     />
-                    {/* Inner pressure indicator ring (Liquify) */}
-                    {isLiquify && innerR >= 4 && innerR < outerR - unitStroke * 2 && (
+                    {innerR >= 4 && innerR < outerR - unitStroke * 2 && (
                       <circle
                         cx={cx}
                         cy={cy}
@@ -214,7 +245,6 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                         strokeDasharray={`${unitStroke * 3} ${unitStroke * 2.5}`}
                       />
                     )}
-                    {/* Center crosshair */}
                     <line
                       x1={cx - crossLen}
                       y1={cy}
@@ -247,10 +277,10 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                       stroke={strokeColor}
                       strokeWidth={unitStroke * 0.85}
                     />
-                    {modeGlyph && outerR >= unitStroke * 12 && (
+                    {modeGlyph && outerR >= unitStroke * 10 && (
                       <text
-                        x={cx + outerR * 0.68}
-                        y={cy - outerR * 0.68}
+                        x={cx + outerR * 0.7}
+                        y={cy - outerR * 0.7}
                         fill={strokeColor}
                         stroke="rgba(0, 0, 0, 0.75)"
                         strokeWidth={unitStroke * 0.8}
@@ -261,6 +291,21 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                         dominantBaseline="central"
                       >
                         {modeGlyph}
+                      </text>
+                    )}
+                    {cursorTag && (
+                      <text
+                        x={cx}
+                        y={cy + outerR + unitStroke * 9}
+                        fill={isSourcePickMode ? '#38D9F5' : '#FBBF24'}
+                        stroke="rgba(0, 0, 0, 0.85)"
+                        strokeWidth={unitStroke * 1.4}
+                        paintOrder="stroke"
+                        fontSize={Math.max(11, unitStroke * 6.5)}
+                        fontWeight={600}
+                        textAnchor="middle"
+                      >
+                        {cursorTag}
                       </text>
                     )}
                   </g>

@@ -106,6 +106,38 @@ fn render_keys(request: &ExportFileRequest<'_>, device: &pm_render_contract::Gpu
     snapshot.validate()?;
     Ok(snapshot)
 }
+#[derive(Debug)]
+pub struct ExportRetryWitness {
+    /// Exact post-work publication, issued only after full admission under native locks.
+    pub backend: BackendRevisionSnapshot,
+}
+impl std::fmt::Display for ExportRetryWitness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("bounded export admitted work witness") }
+}
+pub(super) fn bind_retry_witness(error: anyhow::Error, admitted: bool,
+    snapshot: impl FnOnce(&pm_gpu_engine::revision_snapshot::GpuRevisionWitness) -> BackendRevisionSnapshot) -> anyhow::Error {
+    if admitted && pm_gpu_engine::export::product_renderer::ExportWorkError::is_resource_failure(&error) {
+        if let Some(work) = error.downcast_ref::<pm_gpu_engine::export::product_renderer::ExportWorkError>() {
+            let backend = snapshot(&work.witness);
+            return error.context(ExportRetryWitness { backend });
+        }
+    }
+    error
+}
+fn changed_fields(expected: &BackendRevisionSnapshot, actual: &BackendRevisionSnapshot) -> Result<Vec<String>> {
+    fn walk(path: &str, a: &serde_json::Value, b: &serde_json::Value, fields: &mut Vec<String>) {
+        if a == b { return; }
+        if let (Some(a), Some(b)) = (a.as_object(), b.as_object()) {
+            for key in a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>() {
+                let path = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                walk(&path, &a.get(key).unwrap_or(&serde_json::Value::Null), &b.get(key).unwrap_or(&serde_json::Value::Null), fields);
+            }
+        } else { fields.push(path.into()); }
+    }
+    let mut fields = Vec::new();
+    walk("", &serde_json::to_value(expected)?, &serde_json::to_value(actual)?, &mut fields);
+    Ok(fields)
+}
 struct Guard<'a> {
     backend: &'a BackendRevisionSnapshot,
     current: &'a dyn ExportFileGuard,
@@ -114,7 +146,8 @@ struct Guard<'a> {
 }
 impl super::wgpu_adapter::bounded_export::BoundedExportGuard for Guard<'_> {
     fn validate_backend(&self, actual: &BackendRevisionSnapshot) -> Result<()> {
-        ensure!(actual == self.backend, "stale native bounded export witness");
+        ensure!(actual == self.backend, "stale native bounded export witness; changed fields: {}",
+            changed_fields(self.backend, actual)?.join(", "));
         self.current.check()
     }
     fn check(&self, expected: &JobSnapshot, _: pm_gpu_engine::export::product_renderer::ExportPoint) -> Result<()> {
@@ -166,6 +199,10 @@ impl WgpuBackend {
         })
     }
 }
+#[cfg(test)]
+#[path = "export_file/witness_tests.rs"]
+mod witness_tests;
+
 pub fn export_sdr_file(mut request: ExportFileRequest<'_>, device: &pm_render_contract::GpuIdentity,
     width: u32, height: u32) -> Result<ExportFileResult> {
     ensure!(request.format != ExportFileFormat::OpenExr, "SDR composition cannot produce Float HDR");

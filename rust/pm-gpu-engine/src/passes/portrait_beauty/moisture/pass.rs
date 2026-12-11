@@ -24,6 +24,9 @@ pub struct MoisturePass {
 }
 impl MoisturePass {
     pub fn new(device: &wgpu::Device) -> Result<Self> {
+        Self::new_cached(device, None)
+    }
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Result<Self> {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let up = crate::passes::precision::nearest_even_fp16(
             include_str!("../../../shaders/s3_moisture_up.wgsl"),
@@ -52,7 +55,7 @@ impl MoisturePass {
                             module: &module,
                             entry_point: Some(name),
                             compilation_options: Default::default(),
-                            cache: None,
+                            cache,
                         })
                     })
                     .collect()
@@ -61,7 +64,7 @@ impl MoisturePass {
         let byte_sources=super::byte_shader_sources();
         let byte_pipelines=std::array::from_fn(|i| {
             let module=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("S3 moisture byte boundary"),source:wgpu::ShaderSource::Wgsl(byte_sources[i].as_str().into())});
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("S3 moisture byte boundary"),layout:None,module:&module,entry_point:Some(if i==0 {"build"} else {"finish"}),compilation_options:Default::default(),cache:None})
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some("S3 moisture byte boundary"),layout:None,module:&module,entry_point:Some(if i==0 {"build"} else {"finish"}),compilation_options:Default::default(),cache})
         });
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {
             anyhow::bail!("S3 moisture pipeline validation failed: {error}");

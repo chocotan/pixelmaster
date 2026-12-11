@@ -21,6 +21,8 @@ mod tests;
 #[derive(Default)]
 pub(super) struct PortraitStore {
     face: Option<MaskSlot>,
+    has_skin: bool,
+    has_coverage: bool,
     pub(super) active_face: ActiveFace,
     pub(super) revision: u64,
     pub(super) analysis: Option<Analysis>,
@@ -112,15 +114,10 @@ impl SidecarStore {
         fingerprint(&(self.revision(),self.portrait.revision,self.warp.slot.revision(),
             self.repair.revision,self.repair.strength.to_bits()))
     }
-    pub(crate) fn prepare_raw_analysis(&mut self, source:&SourcePyramid)->Result<PreparedRawAnalysis> {
-        let old_analysis=self.portrait.analysis.take();
-        let old_mip=self.portrait.source_mip.take();
-        let result=if self.portrait.face.is_some() {
-            self.portrait.analyze(source,&self.ai,self.ai_revision,self.portrait.active_face).map(|_|())
-        } else { Ok(()) };
-        let candidate=PreparedRawAnalysis { analysis:self.portrait.analysis.take(),source_mip:self.portrait.source_mip.take() };
-        self.portrait.analysis=old_analysis; self.portrait.source_mip=old_mip;
-        result?; Ok(candidate)
+    pub(crate) fn prepare_raw_analysis(&mut self, _source:&SourcePyramid)->Result<PreparedRawAnalysis> {
+        // Defer portrait statistics/pose recomputation until a frame actually activates S3/S4/S6
+        // (`SidecarStore::portrait`), avoiding 13-29ms CPU stalls on pure RAW denoise/reset replays.
+        Ok(PreparedRawAnalysis { analysis: None, source_mip: None })
     }
     pub(crate) fn accept_raw_analysis(&mut self, candidate:PreparedRawAnalysis) {
         self.portrait.analysis=candidate.analysis;
@@ -162,8 +159,12 @@ impl SidecarStore {
         } else {
             ctx.check()?;
         }
+        let has_skin = face.host.chunks_exact(4).any(|p| p[0].max(p[2]) > 0 && p[1] < 255);
+        let has_coverage = face.host.iter().any(|v| *v > 0);
         self.portrait = PortraitStore {
             face: Some(face),
+            has_skin,
+            has_coverage,
             active_face,
             revision,
             analysis: None,
@@ -210,8 +211,8 @@ impl SidecarStore {
             pool.reserve_sidecars(self.gpu_bytes())?;
         }
         let face = self.portrait.face.as_ref().unwrap();
-        let has_skin = face.host.chunks_exact(4).any(|p| p[0].max(p[2]) > 0 && p[1] < 255);
-        let has_coverage = face.host.iter().any(|v| *v > 0);
+        let has_skin = self.portrait.has_skin;
+        let has_coverage = self.portrait.has_coverage;
         Ok(Some(PortraitFrame {
             face: face.packed().buffer.clone(),
             face_metadata: face.metadata,
@@ -246,7 +247,7 @@ impl WgpuRenderEngine {
             .inner
             .lock()
             .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
-        let Inner { sidecars, pool, graph, .. } = &mut *inner;
+        let Inner { sidecars, pool, graph, source, .. } = &mut *inner;
         sidecars.replace_face(
             &self.context,
             pool,
@@ -258,6 +259,16 @@ impl WgpuRenderEngine {
             },
             rgba,
             active_face,
-        )
+        )?;
+        // Precompute CPU portrait statistics/poses and GPU S3 beauty mask/occupancy textures now
+        // (analysis install time) so the first interactive beauty/skin/makeup slider drag does not
+        // pay shader compilation, upload, or mask analysis stalls.
+        if let Some(source) = source.as_ref() {
+            let _ = sidecars.portrait.analyze(source, &sidecars.ai, sidecars.ai_revision, active_face);
+            if sidecars.portrait.has_coverage {
+                let _ = sidecars.beauty_frame(&self.context, pool, source);
+            }
+        }
+        Ok(())
     }
 }

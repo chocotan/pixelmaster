@@ -36,6 +36,7 @@ impl CorePipeline {
         repair_revision: u64,
     ) -> Result<GeometryFrame> {
         let size = [roi.width, roi.height];
+        let windowed = source_key.roi.mip == 0 && size != [roi.canvas_width,roi.canvas_height];
         let expanded = size.map(|v| v + 2 * halo);
         let key = NodeKey {
             node: NodeId::GeomWarp,
@@ -84,14 +85,15 @@ impl CorePipeline {
         };
         let pass = if wide {
             if self.geometry_f32.is_none() {
-                let previous = pool.pipeline_asset_bytes();
-                pool.reserve_pipeline_assets(previous + 28)?;
-                let candidate = GeometryPass::new_for_format(&ctx.device, format);
+                pool.reserve_pipeline_asset_delta(28)?;
+                let cache = ctx.pipeline_cache();
+                let candidate = GeometryPass::new_for_format_cached(&ctx.device, format, cache);
                 if let Err(e) = ctx.check() {
                     drop(candidate);
-                    pool.reserve_pipeline_assets(previous)?;
+                    pool.rollback_pipeline_asset_delta(28);
                     return Err(e);
                 }
+                ctx.mark_pipeline_cache_dirty();
                 self.geometry_f32 = Some(candidate);
             }
             self.geometry_f32.as_ref().unwrap()
@@ -104,14 +106,65 @@ impl CorePipeline {
             ctx,
             pool,
             graph,
-            if repair.is_some() { expanded } else { size },
+            if repair.is_some() || windowed { expanded } else { size },
             wgpu::TextureFormat::Rgba32Float,
             &protected,
         )?;
         batch.reserve_buffers(pool, 44 * 4 + if repair.is_some() {
             std::mem::size_of::<crate::aux::repair::uniforms::CompositionParams>() as u64
         } else { 0 })?;
-        if repair.is_some() {
+        if windowed {
+            use crate::passes::s1_geometry::{source_bounds_gpu::{SourceBoundsGpu, SourceBoundsPipeline}, SourceWindowFactory, window::*};
+            use crate::export::{SourceReader,product_renderer::{OriginalLinearReader,OriginalLinear16Reader}};
+            let pass_owned = pass.clone();
+            if self.window_bounds.is_none() {
+                self.window_bounds = Some(ctx.with_validation_scope("S1 bounds", |device, _| {
+                    SourceBoundsPipeline::new_cached(device, ctx.pipeline_cache())
+                })?);
+                ctx.mark_pipeline_cache_dirty();
+            }
+            let bounds = SourceBoundsGpu::from_pipeline(&ctx.device, self.window_bounds.as_ref().unwrap());
+            let factory = SourceWindowFactory::from_cached(&ctx.device, pass_owned, bounds);
+            let mut narrow=OriginalLinear16Reader::new(source);
+            let mut wide=OriginalLinearReader::new(source);
+            let reader:&mut dyn SourceReader=if input.format()==wgpu::TextureFormat::Rgba32Float {&mut wide} else {&mut narrow};
+            let domain=GeometryWindowDomain { geometry:params.geometry,
+                render_origin:[roi.origin_x as i32-halo as i32,roi.origin_y as i32-halo as i32],
+                render_extent:expanded,mip:WholeSourceMip {extent:[source.width,source.height],level:0} };
+            let warp=warp.map(|r|GeometryWindowTexture::new(&ctx.device,r.texture,r.revision));
+            let person=person.map(|r|GeometryWindowTexture::new(&ctx.device,r.texture,r.revision));
+            let budget=SourceWindowBudget {resident_host_bytes:0,host_limit:u64::MAX};
+            let stop=ctx.cancellation_flag();
+            let mut trimmed = false;
+            let binding=loop {
+                match factory.preflight_pooled(ctx,pool,domain,reader.descriptor(),warp,person,budget,&stop) {
+                    Ok(binding)=>break binding,
+                    Err(error)=> {
+                        if !trimmed {
+                            trimmed = true;
+                            pool.trim(true);
+                            continue;
+                        }
+                        if !graph.cache.evict_oldest(&protected, pool) {return Err(error);}
+                    }
+                }
+            };
+            loop {
+                match factory.render_pooled(ctx,pool,&binding,reader,
+                    GeometryWindowTexture::new(&ctx.device,&scene,1),Some(GeometryWindowTexture::new(&ctx.device,&fields_all,1)),
+                    warp,person,budget,&stop) {
+                    Ok(())=>break,
+                    Err(error)=> {
+                        if !trimmed {
+                            trimmed = true;
+                            pool.trim(true);
+                            continue;
+                        }
+                        if !graph.cache.evict_oldest(&protected, pool) {return Err(error);}
+                    }
+                }
+            }
+        } else if repair.is_some() {
             pass.encode_with_halo_fields(
                 &ctx.device,
                 encoder,
@@ -147,14 +200,15 @@ impl CorePipeline {
             let prepared =
                 PreparedComposition::with_rgba_coverage(&accepted, expanded, repair.strength)?;
             if self.repair.is_none() {
-                let previous = pool.pipeline_asset_bytes();
-                pool.reserve_pipeline_assets(previous + 48)?;
-                let candidate = RepairCompositionPass::with_rgba_coverage(&ctx.device);
+                pool.reserve_pipeline_asset_delta(48)?;
+                let candidate =
+                    RepairCompositionPass::with_rgba_coverage_cached(&ctx.device, ctx.pipeline_cache());
                 if let Err(error) = ctx.check() {
                     drop(candidate);
-                    pool.reserve_pipeline_assets(previous)?;
+                    pool.rollback_pipeline_asset_delta(48);
                     return Err(error);
                 }
+                ctx.mark_pipeline_cache_dirty();
                 self.repair = Some(candidate);
             }
             let output = batch.acquire(
@@ -202,7 +256,7 @@ impl CorePipeline {
             (scene, None)
         };
         let core = crop(ctx, pool, graph, batch, encoder, &sampled, size, halo)?;
-        let fields = if repair.is_some() {
+        let fields = if repair.is_some() || windowed {
             crop(ctx, pool, graph, batch, encoder, &fields_all, size, halo)?
         } else {
             fields_all

@@ -1,6 +1,7 @@
 #[path = "auxiliary/mod.rs"]
 pub mod aux;
 mod context;
+pub mod device_identity;
 mod core_nodes;
 mod core_pipeline;
 mod core_resources;
@@ -10,6 +11,7 @@ pub mod graph;
 pub mod export;
 pub mod lut_registry;
 pub mod passes;
+pub mod pipeline_cache;
 pub(crate) mod private_spool;
 mod private_file_cache;
 mod render;
@@ -22,16 +24,24 @@ pub mod texture_pool;
 pub mod uniforms;
 
 pub use context::GpuContext;
+pub use passes::retouch_composite::{
+    GpuRetouchKeepTexture, GpuRetouchOp, RetouchAtlasCacheMissError, RetouchAtlasHostSlices,
+    RetouchBlendMode, RetouchColorSpace, RetouchKeepTextureInputs, RetouchKeepTexturePass,
+    RetouchKeepTextureStage, RetouchPatchDesc,
+};
+pub use pipeline_cache::{default_gpu_cache_dir, PipelineCacheSlot, PrewarmPipelineReport};
 pub use render::hdr::GpuFloatFrame;
 pub use passes::raw_publication;
 pub use pm_render_contract::SourceEncoding;
 
 use anyhow::{anyhow, Result};
 use passes::{s0_source_pyramid::SourcePyramid, s1_geom_warp::BasicSampler};
+use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
 use pm_render_contract::{GpuIdentity, RenderExtent, RendererState};
 use staging_ring::StagingRing;
-use std::sync::Mutex;
-use texture_pool::{PoolTexture, TextureKey, TexturePool, DEFAULT_TEXTURE_BUDGET};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use texture_pool::{PoolTexture, TextureKey, TexturePool, DEFAULT_TEXTURE_CACHE_BYTES};
 
 pub struct GpuFrame {
     pub rgba: Vec<u8>,
@@ -45,6 +55,7 @@ pub struct WgpuRenderEngine {
     context: GpuContext,
     sampler: BasicSampler,
     inner: Mutex<Inner>,
+    gpu_budget: Mutex<Option<Arc<dyn GpuBudgetCoordinator>>>,
 }
 
 struct Inner {
@@ -55,6 +66,8 @@ struct Inner {
     core: Option<core_pipeline::CorePipeline>,
     sidecars: sidecars::SidecarStore,
     private_file_cache: Option<private_file_cache::SavedPrivateFileCache>,
+    retouch_atlases: render::retouch::RetouchAtlasCache,
+    retouch_runtime: Option<render::retouch::RetouchSequenceRuntime>,
 }
 
 impl Inner {
@@ -86,24 +99,152 @@ impl Inner {
 
 impl WgpuRenderEngine {
     pub fn new() -> Result<Self> {
-        let context = GpuContext::new()?;
-        let sampler = BasicSampler::new(&context.device);
+        Self::new_with_cache_slot(
+            PipelineCacheSlot::Ui,
+            pipeline_cache::default_gpu_cache_dir(),
+        )
+    }
+
+    pub fn new_with_cache_slot(
+        slot: PipelineCacheSlot,
+        cache_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let context = GpuContext::new_with_cache_slot(slot, cache_dir)?;
+        let sampler = context.with_validation_scope("BasicSampler", |device, _| {
+            Ok(BasicSampler::new_cached(device, context.pipeline_cache()))
+        })?;
+        context.mark_pipeline_cache_dirty();
         context.check()?;
+        let mut pool = TexturePool::with_cache_budget(DEFAULT_TEXTURE_CACHE_BYTES);
+        let mut graph = graph::RenderGraph::default();
+        graph.cache.bind_device(&context.device, &context.queue, &mut pool);
         Ok(Self {
             context,
             sampler,
             inner: Mutex::new(Inner {
                 source: None,
-                pool: TexturePool::new(DEFAULT_TEXTURE_BUDGET),
+                pool,
                 staging: StagingRing::default(),
-                graph: graph::RenderGraph::default(),
+                graph,
                 core: None,
                 sidecars: sidecars::SidecarStore::default(),
                 private_file_cache: None,
+                retouch_atlases: render::retouch::RetouchAtlasCache::default(),
+                retouch_runtime: None,
             }),
+            gpu_budget: Mutex::new(None),
         })
     }
 
+    pub fn set_node_cache_coordinator(&self, coordinator: Option<Arc<dyn graph::cache::NodeCacheCoordinator>>) -> Result<()> {
+        self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?.graph.cache.set_coordinator(coordinator);
+        Ok(())
+    }
+
+    pub fn set_gpu_budget_coordinator(&self, budget: Option<Arc<dyn GpuBudgetCoordinator>>) {
+        *self.gpu_budget.lock().unwrap_or_else(|p| p.into_inner()) = budget;
+        self.sync_gpu_budget();
+    }
+
+    pub(crate) fn sync_gpu_budget(&self) {
+        let coord = self
+            .gpu_budget
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(coord) = coord else {
+            return;
+        };
+        if let Ok(inner) = self.inner.lock() {
+            coord.update_wgpu_footprint(
+                inner.pool.working_set_bytes(),
+                inner.pool.idle_cache_bytes(),
+                inner.pool.pipeline_asset_bytes(),
+            );
+        }
+    }
+
+    /// Prepare the same retained runtime used by foreground portrait/retouch rendering.
+    /// Every CPU build is reported, including startup; no image/model execution is performed.
+    pub fn prepare_portrait_pipelines(&self) -> Result<()> {
+        let started = std::time::Instant::now();
+        self.context.check()?;
+        let mut inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let core_started = std::time::Instant::now();
+        let core_built = inner.core.is_none();
+        if core_built {
+            let delta = core_pipeline::CorePipeline::IMMUTABLE_ASSET_BYTES;
+            inner.pool.reserve_pipeline_asset_delta(delta)?;
+            let core = self.context.with_validation_scope("CorePipeline", |device, _| {
+                core_pipeline::CorePipeline::new_cached(device, self.context.pipeline_cache())
+            });
+            match core {
+                Ok(core) => { inner.core = Some(core); self.context.mark_pipeline_cache_dirty(); }
+                Err(error) => { inner.pool.rollback_pipeline_asset_delta(delta); return Err(error); }
+            }
+        }
+        let core_ms = core_started.elapsed().as_secs_f64() * 1000.0;
+        let Inner { core, pool, retouch_runtime, .. } = &mut *inner;
+        let beauty_started = std::time::Instant::now();
+        let beauty_built = core.as_mut().unwrap().prewarm_portrait_preparation(&self.context, pool)?;
+        let beauty_ms = beauty_started.elapsed().as_secs_f64() * 1000.0;
+        let retouch_started = std::time::Instant::now();
+        let retouch_built = retouch_runtime.is_none();
+        render::retouch::RetouchSequenceRuntime::ensure_initialized(retouch_runtime, &self.context, pool)?;
+        let retouch_ms = retouch_started.elapsed().as_secs_f64() * 1000.0;
+        drop(inner);
+        self.sync_gpu_budget();
+        self.context.check()?;
+        eprintln!("[portrait_prepare] phase=startup core_built={core_built} core_ms={core_ms:.6} beauty_built={beauty_built} beauty_ms={beauty_ms:.6} retouch_built={retouch_built} retouch_ms={retouch_ms:.6} total_ms={:.6}",
+            started.elapsed().as_secs_f64() * 1000.0);
+        Ok(())
+    }
+
+    pub fn prewarm_pipelines(&self, include_export: bool) -> Result<PrewarmPipelineReport> {
+        self.context.check()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| anyhow!("GPU renderer state poisoned"))?;
+        let mut warmed_count = 0usize;
+        if inner.core.is_none() {
+            let delta = core_pipeline::CorePipeline::IMMUTABLE_ASSET_BYTES;
+            inner.pool.reserve_pipeline_asset_delta(delta)?;
+            let cache = self.context.pipeline_cache();
+            let candidate = self.context.with_validation_scope("CorePipeline", |device, _| {
+                core_pipeline::CorePipeline::new_cached(device, cache)
+            });
+            match candidate {
+                Ok(core) => {
+                    warmed_count += 1;
+                    inner.core = Some(core);
+                }
+                Err(error) => {
+                    inner.pool.rollback_pipeline_asset_delta(delta);
+                    return Err(error);
+                }
+            }
+        }
+        let Inner { core, pool, .. } = &mut *inner;
+        let core_ref = core.as_mut().unwrap();
+        warmed_count += core_ref.prewarm_all(&self.context, pool, include_export)?;
+        drop(inner);
+        self.sync_gpu_budget();
+        self.context.maybe_save_pipeline_cache();
+        Ok(PrewarmPipelineReport {
+            warmed_count,
+            used_pipeline_cache: self.context.pipeline_cache().is_some(),
+            included_export: include_export,
+        })
+    }
+
+    pub fn flush_pipeline_cache(&self) -> Result<()> {
+        self.context.flush_pipeline_cache()
+    }
+
+    pub fn set_cancellation_flag(&self,flag:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
+        self.context.set_cancellation_flag(flag);
+    }
     pub fn backend_identity(&self) -> &GpuIdentity {
         &self.context.identity
     }
@@ -138,7 +279,13 @@ impl WgpuRenderEngine {
         if let Some(mut previous) = inner.source.take() {
             previous.release_mips(&mut inner.pool);
         }
-        let Inner { sidecars, pool, .. } = &mut *inner;
+        let Inner {
+            sidecars,
+            pool,
+            retouch_atlases,
+            ..
+        } = &mut *inner;
+        retouch_atlases.clear();
         sidecars.reset(source.identity, pool)?;
         inner.source = Some(source);
         Ok(())
@@ -165,6 +312,9 @@ impl WgpuRenderEngine {
         Ok(inner.pool.allocated_bytes())
     }
 
+    pub fn readback_ms_total(&self)->Result<f64> {
+        Ok(self.inner.lock().map_err(|_|anyhow!("GPU renderer state poisoned"))?.staging.readback_ms_total())
+    }
     pub fn graph_stats(&self) -> Result<graph::GraphStats> {
         let inner = self.inner.lock().map_err(|_| anyhow!("GPU renderer state poisoned"))?;
         Ok(inner.graph.last_stats)
@@ -184,11 +334,35 @@ impl WgpuRenderEngine {
             }
             inner.staging.trim();
             inner.pool.reserve_staging(0)?;
-            let Inner { sidecars, pool, .. } = &mut *inner;
+            let Inner {
+                sidecars,
+                pool,
+                retouch_atlases,
+                ..
+            } = &mut *inner;
+            retouch_atlases.clear();
             sidecars.trim(pool)?;
         }
         inner.pool.trim(aggressive);
         self.context.device.poll(wgpu::Maintain::Wait);
+        let working = inner.pool.working_set_bytes();
+        let idle = inner.pool.idle_cache_bytes();
+        let pipes = inner.pool.pipeline_asset_bytes();
+        drop(inner);
+        if let Some(coord) = self
+            .gpu_budget
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            coord.update_wgpu_footprint(working, idle, pipes);
+        }
         self.context.check()
+    }
+}
+
+impl Drop for WgpuRenderEngine {
+    fn drop(&mut self) {
+        let _ = self.context.flush_pipeline_cache();
     }
 }

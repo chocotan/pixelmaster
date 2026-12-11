@@ -14,7 +14,7 @@ impl LutRegistry {
     }
 
     /// Immutable F32 storage: ei[257], ek[257], then 19x256 original U8 curve
-    /// samples represented exactly as F32. Bytes belong to reserve_assets, not masks.
+    /// samples represented exactly as F32. Bytes belong to this registry's lease, not masks.
     pub fn load_skin_curve_atlas(&mut self, context: &GpuContext, pool: &mut TexturePool,
         values: &[f32]) -> Result<()> {
         context.check()?;
@@ -45,7 +45,7 @@ impl LutRegistry {
             Ok(())
         });
         if let Err(error)=result {
-            buffer.destroy();pool.reserve_assets(self.bytes)?;return Err(error);
+            buffer.destroy();self.reserve_total(pool,self.bytes)?;return Err(error);
         }
         self.bytes+=buffer.size();
         self.skin_curves=Some(CurveBuffer {buffer,touched:self.clock,fingerprint});

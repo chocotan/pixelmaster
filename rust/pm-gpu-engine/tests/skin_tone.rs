@@ -17,19 +17,27 @@ fn root() -> PathBuf {
 }
 
 #[test]
-fn numeric_data_and_exact_reference_block_are_pinned_to_current_production() {
-    let output = Command::new("python3")
-        .arg(root().join("ml/tools/generate_wgpu_skin_tables.py"))
-        .arg("--check")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+fn skin_assets_and_uniform_layout_are_pinned_to_current_production() {
+    use sha2::{Digest, Sha256};
+    let mut count = 0;
+    for id in lut_registry::ALL_LUTS {
+        let meta = id.metadata();
+        if !meta.name.starts_with("skin-") {
+            continue;
+        }
+        assert_eq!(id.source().len(), meta.source_bytes);
+        assert_eq!(
+            format!("{:x}", Sha256::digest(id.source())),
+            meta.sha256,
+            "{}",
+            meta.name
+        );
+        count += 1;
+    }
+    assert_eq!(count, 15);
     assert_eq!(std::mem::size_of::<skin::SkinToneUniform>(), 224);
     assert_eq!(std::mem::align_of::<skin::SkinToneUniform>(), 4);
+    assert_eq!(std::mem::offset_of!(skin::SkinToneUniform, curve_rows), 208);
 }
 
 #[test]

@@ -2,6 +2,8 @@ use super::*;
 use pm_ai::owned_executor::{OwnedModelExecutor, OwnedPreparedAiInput, OwnedTensorBundle};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "memory_tests.rs"]
+mod memory;
 #[path = "cancel_reset_tests.rs"]
 mod cancel_reset;
 #[path = "actual_tests.rs"]
@@ -14,6 +16,8 @@ mod identities;
 mod profiles;
 #[path = "reference_tests.rs"]
 mod reference;
+#[path = "pristine_tests.rs"]
+mod pristine;
 
 static CANCEL_AFTER_NN: AtomicBool = AtomicBool::new(false);
 static RESET_AFTER_NN: AtomicBool = AtomicBool::new(false);
@@ -228,6 +232,7 @@ fn complete_parent_guard_rejects_each_transaction_and_raw_model_field() -> Resul
     session.doc.path = Some(path);
     session.doc.source_stamp = Some(source.stamp());
     session.doc.decoded = Some(decoded.clone());
+    session.sync.raw_owned.source_loaded(decoded.clone());
     let raw = MappingDescriptor::tight(MappingRole::Sidecar, ElementType::U16, 4, 4, 1, 1, 2)?;
     let epoch = ImageEpoch {
         raw,
@@ -272,6 +277,7 @@ fn complete_parent_guard_rejects_each_transaction_and_raw_model_field() -> Resul
         runtime: source,
         dcp: None,
         decoded: Arc::as_ptr(&decoded) as usize,
+        original: Arc::as_ptr(&decoded) as usize,
         raw_meta: guard::raw_meta_key(None),
     };
     let identity = serde_json::json!({"load_session_id":7,"weights_sha256":"11".repeat(32)});

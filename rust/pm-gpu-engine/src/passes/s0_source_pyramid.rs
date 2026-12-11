@@ -4,14 +4,18 @@ use half::f16;
 use pm_render_contract::{RenderExtent, SourceEncoding};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 
-const MAX_PROXY_DIMENSION: u32 = 2560;
+// A 2560px preview may select a source mip up to 5120px (the exact 2x sampler rule).
+pub(crate) const MAX_PROXY_DIMENSION: u32 = 5120;
 #[path = "s0_source_reader.rs"]
 mod reader;
 #[path = "source_gpu_mips.rs"]
 mod gpu_mips;
+#[path = "raw_owned_source.rs"]
+mod raw_owned_source;
+pub(crate) use raw_owned_source::RetainedSource;
 pub use reader::SharedSourceReader;
 static NEXT_SOURCE: AtomicU64 = AtomicU64::new(1);
 
@@ -27,6 +31,11 @@ pub struct SourcePyramid {
     generation: u64,
     linear_mips: Vec<SourceUpload>,
     alpha_wide: bool,
+    raw_host: Option<Arc<crate::raw_publication::RawHostReservation>>,
+    lazy_blend: Option<Arc<crate::raw_publication::LazyBlendProxy>>,
+    cached_tone_stats: Arc<std::sync::Mutex<Option<[f32; 3]>>>,
+    cached_alpha_wide: Arc<OnceLock<bool>>,
+    cached_reduced_sources: Arc<std::sync::Mutex<Vec<(u32, bool, SourceUpload)>>>,
 }
 
 #[derive(Clone)]
@@ -60,7 +69,7 @@ impl SourcePyramid {
         let reader:SharedSourceReader=Arc::new(std::sync::Mutex::new(Box::new(Original {reader,descriptor})));
         Ok(Self {host:Arc::from([]),width:descriptor.extent.width,height:descriptor.extent.height,encoding:descriptor.encoding,
             identity:descriptor.identity,mips:Vec::new(),reader:Some((reader,descriptor)),generation:NEXT_SOURCE.fetch_add(1,Ordering::Relaxed),
-            linear_mips:Vec::new(),alpha_wide:true})
+            linear_mips:Vec::new(),alpha_wide:true,raw_host:None,lazy_blend:None,cached_tone_stats:Arc::new(std::sync::Mutex::new(None)),cached_alpha_wide:Arc::new(OnceLock::new()),cached_reduced_sources:Arc::new(std::sync::Mutex::new(Vec::new()))})
     }
     pub(crate) fn retained_host_bytes(&self) -> u64 {
         self.host.len() as u64 + self.linear_mips.iter().map(|m| m.bytes.len() as u64).sum::<u64>()
@@ -72,10 +81,17 @@ impl SourcePyramid {
             "source must contain exactly width * height * 8 RGBA f16 little-endian bytes"
         );
         let mut sanitized = Vec::with_capacity(pixels.len());
+        let mut alpha_wide = false;
         for (channel, bytes) in pixels.chunks_exact(2).enumerate() {
             let value = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-            sanitized.extend_from_slice(&f16::from_f32(sanitize(value, channel % 4)).to_le_bytes());
+            let bits = f16::from_f32(sanitize(value, channel % 4)).to_le_bytes();
+            if channel % 4 == 3 && u16::from_le_bytes(bits) != 0x3c00 {
+                alpha_wide = true;
+            }
+            sanitized.extend_from_slice(&bits);
         }
+        let cached_alpha = OnceLock::new();
+        let _ = cached_alpha.set(alpha_wide);
         Ok(Self {
             host: sanitized.into(),
             width,
@@ -86,7 +102,12 @@ impl SourcePyramid {
             reader: None,
             generation: 0,
             linear_mips: Vec::new(),
-            alpha_wide: false,
+            alpha_wide,
+            raw_host: None,
+            lazy_blend: None,
+            cached_tone_stats: Arc::new(std::sync::Mutex::new(None)),
+            cached_alpha_wide: Arc::new(cached_alpha),
+            cached_reduced_sources: Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
 
@@ -96,12 +117,14 @@ impl SourcePyramid {
         queue: &wgpu::Queue,
         pool: &mut TexturePool,
     ) -> Result<()> {
-        if self.is_f32() {
+        if self.is_f32() || !self.linear_mips.is_empty() {
             let _staging=pool.reserve_external(self.linear_mips.iter().map(|m|m.bytes.len()as u64).sum())?;
             let result = (|| {
                 for mip in &self.linear_mips {
-                    let texture = pool.acquire(device, TextureKey { width:mip.width,height:mip.height,format:mip.format })?;
-                    write_f16(queue,&texture.texture,mip.width,mip.height,&mip.bytes,16);
+                    let upload = if self.is_f32() { mip.clone() } else { gpu_mips::narrow_upload(mip.clone()) };
+                    let texture = pool.acquire(device, TextureKey { width:upload.width,height:upload.height,format:upload.format })?;
+                    write_f16(queue,&texture.texture,upload.width,upload.height,&upload.bytes,
+                        if self.is_f32() { 16 } else { 8 });
                     self.mips.push(texture);
                 }
                 Ok(())
@@ -195,6 +218,9 @@ impl SourcePyramid {
             mip += 1;
         }
         if self.is_f32() || self.width.max(self.height) > MAX_PROXY_DIMENSION { return self.reader_level(mip); }
+        if !self.host.is_empty() && mip <= 10 {
+            return self.host_reduced_source(mip, true);
+        }
         let bytes: Vec<u8> = self
             .linear_level(mip)
             .iter()
@@ -217,6 +243,12 @@ impl SourcePyramid {
         if self.width.max(self.height) > MAX_PROXY_DIMENSION
             && !(mip == 0 && self.encoding == SourceEncoding::LinearSrgb) {
             return Ok(gpu_mips::narrow_upload(self.reader_level(mip)?));
+        }
+        if !(mip == 0 && self.encoding == SourceEncoding::LinearSrgb)
+            && !self.host.is_empty()
+            && mip <= 10
+        {
+            return self.host_reduced_source(mip, false);
         }
         let bytes = if mip == 0 && self.encoding == SourceEncoding::LinearSrgb {
             self.host.clone()
@@ -245,6 +277,9 @@ impl SourcePyramid {
     ) -> Result<SourceUpload> {
         let (width, height, mip) = self.preview_level(out_width, out_height);
         if self.is_f32() || self.width.max(self.height) > MAX_PROXY_DIMENSION { return self.reader_level(mip); }
+        if !self.host.is_empty() && mip <= 10 {
+            return self.host_reduced_source(mip, true);
+        }
         let bytes: Vec<u8> = self
             .linear_level(mip)
             .iter()
@@ -298,6 +333,126 @@ impl SourcePyramid {
             }
         }
         result
+    }
+
+    pub(crate) fn host_reduced_source(&self, level: u32, wide: bool) -> Result<SourceUpload> {
+        ensure!(
+            !self.is_f32() && !self.host.is_empty() && level <= 10,
+            "host reduced source requires resident f16 source and mip <= 10"
+        );
+        if level > 0 {
+            if let Some((_, _, cached)) = self
+                .cached_reduced_sources
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .find(|(l, w, _)| *l == level && *w == wide)
+            {
+                return Ok(cached.clone());
+            }
+        }
+        let scale = 1usize << level;
+        let out_w = self.width.div_ceil(scale as u32);
+        let out_h = self.height.div_ceil(scale as u32);
+        let bpp = if wide { 16usize } else { 8usize };
+        let rgb_lut = f16_to_f32_lut(self.encoding == SourceEncoding::GammaSrgb);
+        let alpha_lut = f16_to_f32_lut(false);
+        let mut bytes: Arc<[u8]> =
+            std::iter::repeat_n(0u8, out_w as usize * out_h as usize * bpp).collect();
+        let out = Arc::get_mut(&mut bytes).unwrap();
+        let w = self.width as usize;
+        let h = self.height as usize;
+
+        if level == 0 {
+            let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+            let pixels = w * h;
+            let chunk_px = pixels.div_ceil(workers).max(1);
+            std::thread::scope(|scope| {
+                for (src_chunk, dst_chunk) in self
+                    .host
+                    .chunks(chunk_px * 8)
+                    .zip(out.chunks_mut(chunk_px * bpp))
+                {
+                    scope.spawn(move || {
+                        for (src, dst) in src_chunk.chunks_exact(8).zip(dst_chunk.chunks_exact_mut(bpp)) {
+                            let px = [
+                                rgb_lut[u16::from_le_bytes([src[0], src[1]]) as usize],
+                                rgb_lut[u16::from_le_bytes([src[2], src[3]]) as usize],
+                                rgb_lut[u16::from_le_bytes([src[4], src[5]]) as usize],
+                                alpha_lut[u16::from_le_bytes([src[6], src[7]]) as usize],
+                            ];
+                            write_pixel_bytes(px, dst, wide);
+                        }
+                    });
+                }
+            });
+        } else {
+            const STRIP_OUT_ROWS: usize = 16;
+            let workers=std::thread::available_parallelism().map_or(1,usize::from).min(8);
+            let rows=(out_h as usize).div_ceil(workers).div_ceil(STRIP_OUT_ROWS)*STRIP_OUT_ROWS;
+            std::thread::scope(|scope| {
+            for (chunk_index,output) in out.chunks_mut(rows*out_w as usize*bpp).enumerate() {
+            scope.spawn(move || {
+            let start_row=chunk_index*rows;
+            let end_row=(start_row+rows).min(out_h as usize);
+            let mut y_out = start_row;
+            while y_out < end_row {
+                let y_out_end = (y_out + STRIP_OUT_ROWS).min(end_row);
+                let src_y0 = y_out * scale;
+                let src_y1 = (y_out_end * scale).min(h);
+                let src_rows = src_y1 - src_y0;
+                let row_slice = &self.host[src_y0 * w * 8..src_y1 * w * 8];
+                let mut cur: Vec<[f32; 4]> = Vec::with_capacity(w * src_rows);
+                for px_bytes in row_slice.chunks_exact(8) {
+                    cur.push([
+                        rgb_lut[u16::from_le_bytes([px_bytes[0], px_bytes[1]]) as usize],
+                        rgb_lut[u16::from_le_bytes([px_bytes[2], px_bytes[3]]) as usize],
+                        rgb_lut[u16::from_le_bytes([px_bytes[4], px_bytes[5]]) as usize],
+                        alpha_lut[u16::from_le_bytes([px_bytes[6], px_bytes[7]]) as usize],
+                    ]);
+                }
+                let (mut cw, mut ch) = (self.width, src_rows as u32);
+                for _ in 0..level {
+                    (cur, cw, ch) = downsample(&cur, cw, ch);
+                }
+                debug_assert_eq!(cw, out_w);
+                debug_assert_eq!(ch as usize, y_out_end - y_out);
+                let dst_start = (y_out-start_row) * out_w as usize * bpp;
+                let dst_end = (y_out_end-start_row) * out_w as usize * bpp;
+                for (px, dst) in cur
+                    .into_iter()
+                    .zip(output[dst_start..dst_end].chunks_exact_mut(bpp))
+                {
+                    write_pixel_bytes(px, dst, wide);
+                }
+                y_out = y_out_end;
+            }
+            });
+            }
+            });
+        }
+        let upload = SourceUpload {
+            bytes,
+            width: out_w,
+            height: out_h,
+            mip: level,
+            encoding: SourceEncoding::LinearSrgb,
+            format: if wide {
+                wgpu::TextureFormat::Rgba32Float
+            } else {
+                wgpu::TextureFormat::Rgba16Float
+            },
+        };
+        if level > 0 {
+            let mut cache = self.cached_reduced_sources.lock().unwrap_or_else(|p| p.into_inner());
+            if !cache.iter().any(|(l, w, _)| *l == level && *w == wide) {
+                if cache.len() >= 2 {
+                    cache.remove(0);
+                }
+                cache.push((level, wide, upload.clone()));
+            }
+        }
+        Ok(upload)
     }
 
     pub fn release_mips(&mut self, pool: &mut TexturePool) {
@@ -363,11 +518,38 @@ pub(crate) fn gamma_to_linear(value: f32) -> f32 {
     }
 }
 
-fn average(pixels: [[f32; 4]; 4]) -> [f32; 4] {
+fn f16_to_f32_lut(gamma: bool) -> &'static [f32; 65536] {
+    static LINEAR_LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    static GAMMA_LUT: OnceLock<Box<[f32; 65536]>> = OnceLock::new();
+    let cell = if gamma { &GAMMA_LUT } else { &LINEAR_LUT };
+    cell.get_or_init(|| {
+        let mut table = vec![0.0f32; 65536];
+        for (bits, slot) in table.iter_mut().enumerate() {
+            let v = f16::from_bits(bits as u16).to_f32();
+            *slot = if gamma { gamma_to_linear(v) } else { v };
+        }
+        table.into_boxed_slice().try_into().unwrap()
+    })
+}
+
+#[inline]
+fn write_pixel_bytes(px: [f32; 4], dst: &mut [u8], wide: bool) {
+    if wide {
+        for (value, out) in px.into_iter().zip(dst.chunks_exact_mut(4)) {
+            out.copy_from_slice(&value.to_le_bytes());
+        }
+    } else {
+        for (value, out) in px.into_iter().zip(dst.chunks_exact_mut(2)) {
+            out.copy_from_slice(&f16::from_f32(value.min(65504.0)).to_le_bytes());
+        }
+    }
+}
+
+pub(crate) fn average(pixels: [[f32; 4]; 4]) -> [f32; 4] {
     std::array::from_fn(|c| (pixels[0][c] + pixels[1][c] + pixels[2][c] + pixels[3][c]) * 0.25)
 }
 
-fn downsample(input: &[[f32; 4]], width: u32, height: u32) -> (Vec<[f32; 4]>, u32, u32) {
+pub(crate) fn downsample(input: &[[f32; 4]], width: u32, height: u32) -> (Vec<[f32; 4]>, u32, u32) {
     // SourceMip averages 2x2; source_bridge allocates ceil-half dimensions and repeats edges.
     let (out_w, out_h) = (width.div_ceil(2), height.div_ceil(2));
     let at = |x: u32, y: u32| input[(y.min(height - 1) * width + x.min(width - 1)) as usize];
@@ -473,5 +655,32 @@ mod tests {
             f32::from_le_bytes(upload.bytes[..4].try_into().unwrap()),
             0.5
         );
+    }
+
+    #[test]
+    fn host_reduced_source_matches_linear_level_bit_for_bit() {
+        let (w, h) = (7u32, 5u32);
+        let raw: Vec<u8> = (0..w * h)
+            .flat_map(|i| {
+                let f = (i as f32 + 0.5) / (w * h) as f32;
+                [f, (1.0 - f).max(0.0), (f * 0.7).clamp(0.0, 1.0), if i % 3 == 0 { 0.5 } else { 1.0 }]
+                    .into_iter()
+                    .flat_map(|v| f16::from_f32(v).to_le_bytes())
+            })
+            .collect();
+        let source = SourcePyramid::new(w, h, &raw, SourceEncoding::GammaSrgb).unwrap();
+        for level in 0..=2 {
+            let ref_px = source.linear_level(level);
+            let fast_f32 = source.host_reduced_source(level, true).unwrap();
+            let ref_f32: Vec<u8> = ref_px.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+            assert_eq!(&*fast_f32.bytes, &ref_f32, "f32 mismatch at level {level}");
+            let fast_f16 = source.host_reduced_source(level, false).unwrap();
+            let ref_f16: Vec<u8> = ref_px
+                .iter()
+                .flatten()
+                .flat_map(|v| f16::from_f32(v.min(65504.0)).to_le_bytes())
+                .collect();
+            assert_eq!(&*fast_f16.bytes, &ref_f16, "f16 mismatch at level {level}");
+        }
     }
 }

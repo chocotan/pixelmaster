@@ -27,7 +27,8 @@ impl WgpuRenderEngine {
             let d=candidate.cleaned().descriptor();
             let mut pixel=[0u8;16];
             candidate.cleaned().read_window(SourceWindow{origin:[d.extent.width-1,d.extent.height-1],extent:RenderExtent{width:1,height:1}},&mut pixel)?;
-            Ok(SourceLineage{evidence:r.lineage.evidence.clone(),accepted,epoch:r.epoch.clone()})
+            Ok(SourceLineage{evidence:r.lineage.evidence.clone(),accepted,epoch:r.epoch.clone(),
+                source:r.lineage.source.clone(),reusable:r.lineage.reusable.clone(),proxy_cache:Mutex::new(None)})
         })
     }
 }

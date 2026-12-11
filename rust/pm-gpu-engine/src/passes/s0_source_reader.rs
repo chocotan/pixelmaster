@@ -9,6 +9,7 @@ pub type SharedSourceReader = Arc<Mutex<Box<dyn SourceReader + Send>>>;
 
 impl SourcePyramid {
     pub fn from_f32_reader(reader: SharedSourceReader, identity: (u64, u64)) -> Result<Self> {
+        let timing = pm_render_contract::raw_timing::RawTimer::start(pm_render_contract::raw_timing::RawPhase::SourceBuild);
         let descriptor = reader.lock().map_err(|_| anyhow!("source reader poisoned"))?.descriptor();
         descriptor.validate()?;
         ensure!(descriptor.element_type == ElementType::F32 && descriptor.encoding == SourceEncoding::LinearSrgb,
@@ -18,7 +19,10 @@ impl SourcePyramid {
             host: Arc::from([]), width: descriptor.extent.width, height: descriptor.extent.height,
             encoding: descriptor.encoding, identity, mips: Vec::new(),
             reader: Some((reader, descriptor)), generation: NEXT_SOURCE.fetch_add(1, Ordering::Relaxed),
-            linear_mips: Vec::new(), alpha_wide: false,
+            linear_mips: Vec::new(), alpha_wide: false, raw_host: None, lazy_blend: None,
+            cached_tone_stats: Arc::new(std::sync::Mutex::new(None)),
+            cached_alpha_wide: Arc::new(OnceLock::new()),
+            cached_reduced_sources: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let (mut w, mut h, mut level) = (source.width, source.height, 0);
         while w.max(h) > MAX_PROXY_DIMENSION { w=w.div_ceil(2); h=h.div_ceil(2); level+=1; }
@@ -31,12 +35,41 @@ impl SourcePyramid {
             if w == 1 && h == 1 { break; }
             (pixels,w,h)=downsample(&pixels,w,h); level+=1;
         }
+        timing.finish(true);
         Ok(source)
     }
+    pub(crate) fn from_lazy_blended(
+        reader: SharedSourceReader,
+        identity: (u64, u64),
+        proxy: Arc<crate::raw_publication::LazyBlendProxy>,
+    ) -> Result<Self> {
+        let timing = pm_render_contract::raw_timing::RawTimer::start(pm_render_contract::raw_timing::RawPhase::SourceBuild);
+        let descriptor = reader.lock().map_err(|_| anyhow!("source reader poisoned"))?.descriptor();
+        descriptor.validate()?;
+        ensure!(descriptor.element_type == ElementType::F32 && descriptor.encoding == SourceEncoding::LinearSrgb,
+            "RAW publication requires native linear RGBA F32 reader");
+        ensure!(identity.0 > 0 && identity.1 > 0, "invalid parent source identity");
+        let alpha_wide = proxy.alpha_wide();
+        let source = Self {
+            host: Arc::from([]), width: descriptor.extent.width, height: descriptor.extent.height,
+            encoding: descriptor.encoding, identity, mips: Vec::new(),
+            reader: Some((reader, descriptor)), generation: NEXT_SOURCE.fetch_add(1, Ordering::Relaxed),
+            linear_mips: Vec::new(), alpha_wide, raw_host: None, lazy_blend: Some(proxy),
+            cached_tone_stats: Arc::new(std::sync::Mutex::new(None)),
+            cached_alpha_wide: Arc::new(OnceLock::new()),
+            cached_reduced_sources: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        timing.finish(true);
+        Ok(source)
+    }
+    pub(crate) fn is_lazy_blended(&self) -> bool { self.lazy_blend.is_some() }
     pub fn content_identity(&self) -> (u64,u64,u64) { (self.identity.0,self.identity.1,self.generation) }
     pub fn is_f32(&self) -> bool { self.reader.is_some() }
     pub(crate) fn alpha_is_wide(&self) -> bool {
-        self.alpha_wide || self.host.chunks_exact(8).any(|p|u16::from_le_bytes([p[6],p[7]])!=0x3c00)
+        self.alpha_wide
+            || *self.cached_alpha_wide.get_or_init(|| {
+                self.host.chunks_exact(8).any(|p| u16::from_le_bytes([p[6], p[7]]) != 0x3c00)
+            })
     }
     pub(crate) fn reader_backing(&self) -> Option<SharedSourceReader> { self.reader.as_ref().map(|r|r.0.clone()) }
     pub fn try_pixel(&self, x:u32, y:u32) -> Result<[f32;4]> {
@@ -54,6 +87,11 @@ impl SourcePyramid {
     }
     pub(crate) fn reader_level(&self, level:u32) -> Result<SourceUpload> {
         if let Some(mip)=self.linear_mips.iter().find(|m|m.mip==level) { return Ok(mip.clone()); }
+        if let Some(proxy) = &self.lazy_blend {
+            if let Some(upload) = proxy.blend_mip(level) {
+                return Ok(upload);
+            }
+        }
         ensure!(self.is_f32(), "source mip exceeds bounded GPU proxy; use a source window");
         let (pixels,_) = self.read_level(level)?;
         let width=self.width.div_ceil(1<<level); let height=self.height.div_ceil(1<<level);
@@ -88,13 +126,25 @@ impl SourcePyramid {
         Ok((output,alpha))
     }
     pub(crate) fn tone_statistics(&self) -> Result<[f32;3]> {
-        if self.is_f32() {
-            crate::source_statistics::source_tone_statistics_reader(self.width,self.height,|x,y|self.try_pixel(x,y))
-        } else { crate::source_statistics::source_tone_statistics(self.width,self.height,&self.host,self.encoding) }
+        if let Some(cached) = *self.cached_tone_stats.lock().unwrap_or_else(|p| p.into_inner()) {
+            return Ok(cached);
+        }
+        let stats = if let Some(proxy) = &self.lazy_blend {
+            proxy.tone_statistics()?
+        } else if self.is_f32() {
+            crate::source_statistics::source_tone_statistics_reader(self.width,self.height,|x,y|self.try_pixel(x,y))?
+        } else {
+            crate::source_statistics::source_tone_statistics(self.width,self.height,&self.host,self.encoding)?
+        };
+        *self.cached_tone_stats.lock().unwrap_or_else(|p| p.into_inner()) = Some(stats);
+        Ok(stats)
     }
 }
 
 struct Rows { pending:Option<Vec<[f32;4]>>, child:Option<Box<Rows>> }
+#[cfg(test)]
+#[path = "s0_source_reader_raw_timing_tests.rs"]
+mod raw_timing_tests;
 #[cfg(test)] mod tests {
     use super::*;
     use crate::export::SourceDescriptor;

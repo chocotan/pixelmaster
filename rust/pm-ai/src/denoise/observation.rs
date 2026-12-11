@@ -7,6 +7,19 @@ use ort::{
 use serde::Serialize;
 use std::{collections::BTreeMap, ffi::CStr, path::Path};
 
+pub(super) fn provider(model: &super::RawNindDenoise) {
+    let Some(identity) = &model.identity else { return; };
+    pm_render_contract::raw_timing::observe_provider(pm_render_contract::raw_timing::RawProviderTiming {
+        model: "rawnind_bayer.onnx".into(),
+        weights_sha256: identity.weights_sha256().into(),
+        load_session_id: identity.load_session_id(),
+        graph_providers: identity.graph_assignments().iter().map(|g| g.provider().to_owned()).collect(),
+        selected_cuda_device_id: identity.selected_cuda_device_id(),
+        gpu_uuid: identity.gpu_uuid().map(str::to_owned),
+    });
+}
+
+
 /// Per-allocator observations only. This excludes allocations bypassing this arena,
 /// library/context/thread heaps and caller buffers, and is never a total runtime bound.
 #[derive(Debug, Serialize)]
@@ -31,7 +44,7 @@ impl RawNindAllocatorObservation {
     }
 }
 
-pub(super) fn allocators(session: &Session, cuda: bool) -> Vec<RawNindAllocatorObservation> {
+pub(super) fn allocators(session: &Session, cuda: bool, cuda_device: Option<i32>) -> Vec<RawNindAllocatorObservation> {
     let mut result = vec![observe(
         "session default allocator (not the EP arena)",
         Ok(session.allocator()),
@@ -44,8 +57,11 @@ pub(super) fn allocators(session: &Session, cuda: bool) -> Vec<RawNindAllocatorO
         if device != AllocationDevice::CPU && !cuda {
             continue;
         }
-        let allocator = MemoryInfo::new(device, 0, AllocatorType::Arena, MemoryType::Default)
-            .and_then(|info| Allocator::new(session, info));
+        let allocator = (|| -> Result<Allocator> {
+            let ordinal = arena_ordinal(device, cuda_device)?;
+            let info = MemoryInfo::new(device, ordinal, AllocatorType::Arena, MemoryType::Default)?;
+            Ok(Allocator::new(session, info)?)
+        })();
         result.push(observe(
             scope,
             allocator.as_ref().map_err(|e| anyhow::anyhow!("{e}")),
@@ -53,6 +69,68 @@ pub(super) fn allocators(session: &Session, cuda: bool) -> Vec<RawNindAllocatorO
     }
     result
 }
+#[cfg(feature = "wgpu-backend")]
+pub(super) fn host_arena_bytes(session: &Session, cuda_device: Option<i32>) -> Result<u64> {
+    let mut bytes = 0u64;
+    for (device, ordinal) in std::iter::once((AllocationDevice::CPU, 0))
+        .chain(cuda_device.map(|id| (AllocationDevice::CUDA_PINNED, id)))
+    {
+        let info = MemoryInfo::new(device, ordinal, AllocatorType::Arena, MemoryType::Default)?;
+        let allocator = Allocator::new(session, info)?;
+        let stats = statistics(&allocator)?;
+        bytes = bytes.checked_add(arena_allocated_bytes(&stats)?)
+            .ok_or_else(|| anyhow::anyhow!("RAW host arena bytes overflow"))?;
+    }
+    Ok(bytes)
+}
+
+#[cfg(feature = "wgpu-backend")]
+pub(super) fn gpu_arena_bytes(session: &Session, cuda_device: i32) -> Result<u64> {
+    let ordinal = arena_ordinal(AllocationDevice::CUDA, Some(cuda_device))?;
+    let info = MemoryInfo::new(AllocationDevice::CUDA, ordinal, AllocatorType::Arena, MemoryType::Default)?;
+    let allocator = Allocator::new(session, info)?;
+    arena_allocated_bytes(&statistics(&allocator)?)
+}
+
+fn arena_ordinal(device: AllocationDevice, cuda_device: Option<i32>) -> Result<i32> {
+    if device == AllocationDevice::CPU { return Ok(0); }
+    let ordinal = cuda_device.ok_or_else(|| anyhow::anyhow!("RAW selected CUDA allocator device unavailable"))?;
+    anyhow::ensure!(ordinal >= 0, "RAW selected CUDA allocator device is negative");
+    Ok(ordinal)
+}
+
+#[cfg(feature = "wgpu-backend")]
+fn arena_allocated_bytes(stats: &BTreeMap<String, String>) -> Result<u64> {
+    Ok(stats.get("TotalAllocated")
+        .ok_or_else(|| anyhow::anyhow!("RAW arena TotalAllocated unavailable"))?
+        .parse::<u64>()?)
+}
+
+#[cfg(test)]
+#[test]
+fn cuda_and_pinned_observations_never_substitute_device_zero() {
+    assert_eq!(arena_ordinal(AllocationDevice::CPU, None).unwrap(), 0);
+    for device in [AllocationDevice::CUDA, AllocationDevice::CUDA_PINNED] {
+        assert_eq!(arena_ordinal(device, Some(1)).unwrap(), 1);
+        assert_eq!(arena_ordinal(device, Some(0)).unwrap(), 0);
+        assert!(arena_ordinal(device, None).is_err());
+        assert!(arena_ordinal(device, Some(-1)).is_err());
+    }
+}
+
+#[cfg(all(test, feature = "wgpu-backend"))]
+#[test]
+fn host_arena_floor_requires_actual_nonnegative_capacity_evidence() {
+    let mut stats = BTreeMap::new();
+    assert!(arena_allocated_bytes(&stats).is_err());
+    for invalid in ["-1", "unknown", "18446744073709551616"] {
+        stats.insert("TotalAllocated".into(), invalid.into());
+        assert!(arena_allocated_bytes(&stats).is_err());
+    }
+    stats.insert("TotalAllocated".into(), "541065280".into());
+    assert_eq!(arena_allocated_bytes(&stats).unwrap(), 541_065_280);
+}
+
 fn observe(scope: &str, allocator: Result<&Allocator>) -> RawNindAllocatorObservation {
     let mut o = RawNindAllocatorObservation {
         scope: scope.into(),

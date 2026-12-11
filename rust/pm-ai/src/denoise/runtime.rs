@@ -22,6 +22,8 @@ pub struct RawNindIdentity {
     runtime_version: Option<String>,
     runtime_build: String,
     registered_accelerator: Option<String>,
+    selected_cuda_device_id: Option<i32>,
+    gpu_uuid: Option<String>,
     acceleration_requested: bool,
     accelerator_failures: Vec<String>,
     graph_assignments: Vec<RawNindGraphAssignment>,
@@ -95,17 +97,24 @@ impl RawNindIdentity {
         let actual_library = super::observation::runtime_library();
         let runtime_library_verified = actual_library.is_some();
         let runtime_library = actual_library.unwrap_or(selection.runtime_library);
+        let selected_cuda_device_id = (selection.registered_accelerator == Some(crate::session::AcceleratedProvider::Cuda))
+            .then(crate::session::active_cuda_device_id).flatten();
+        #[cfg(all(feature = "wgpu-backend", target_os = "linux"))]
+        let gpu_uuid = selected_cuda_device_id.map(super::native_memory::cuda_uuid).transpose()?;
+        #[cfg(not(all(feature = "wgpu-backend", target_os = "linux")))]
+        let gpu_uuid = None;
         Ok(Self {
             load_session_id, process_id: std::process::id(), weights_sha256, artifact_dependency_digest,
             runtime_version: super::observation::runtime_version(&runtime_library),
             runtime_library, runtime_library_verified, runtime_build: ort::info().into(),
+            selected_cuda_device_id, gpu_uuid,
             registered_accelerator: selection.registered_accelerator.map(|p| p.label().into()),
             acceleration_requested: selection.acceleration_requested,
             accelerator_failures: selection.accelerator_failures,
             graph_assignments, graph_assignment_error, input_devices, input_device_error,
             input_shape: [1,4,512,512], output_shape: [1,3,1024,1024], element_type: "f32",
             declared_input: format!("{:?}", session.inputs()[0].dtype()),
-            configuration: "Level3; intra_threads=4; default CPU arena/memory-pattern; CUDA when registered: device_id=0, arena=SameAsRequested, conv_max_workspace=0, conv_search=Heuristic, TF32=ORT-default; no total allocation cap; graph-assignment recording=1",
+            configuration: "Level3; intra_threads=1 accelerated / cpu_intra_threads CPU; default CPU arena/memory-pattern; CUDA when registered: device_id=selected_cuda_device_id, arena=SameAsRequested, conv_max_workspace=0, conv_search=Default, TF32=ORT-default; no total allocation cap; graph-assignment recording=1",
         })
     }
     /// Unique within this process; use process_id as well when persisting QA records.
@@ -169,6 +178,12 @@ impl RawNindIdentity {
     }
     pub fn graph_assignment_error(&self) -> Option<&str> {
         self.graph_assignment_error.as_deref()
+    }
+    pub fn selected_cuda_device_id(&self) -> Option<i32> {
+        self.selected_cuda_device_id
+    }
+    pub fn gpu_uuid(&self) -> Option<&str> {
+        self.gpu_uuid.as_deref()
     }
     pub fn input_devices(&self) -> &[RawNindInputDevice] {
         &self.input_devices

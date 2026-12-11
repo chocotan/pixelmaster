@@ -1,153 +1,72 @@
+//! Caller-owned resources for the same prepared RGB8 DAG used by composition.
+use super::composition::CompositionPlan;
 use crate::{texture_pool::TextureKey, uniforms::beauty::BeautyParams};
 use anyhow::{ensure, Result};
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-#[repr(usize)]
-pub enum ImageId {
-    SourceBytes,
-    Masks,
-    DecomposeH,
-    DecomposeV,
-    SurfaceH,
-    SurfaceV,
-    Reconstructed,
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MaskCoverage {
-    Empty,
-    Present,
-}
+pub enum MaskCoverage { Empty, Present }
 #[derive(Clone, Copy, Debug)]
 pub struct TemporaryImage {
-    pub id: ImageId,
-    pub key: TextureKey,
-    pub first_dispatch: u8,
-    pub last_dispatch: u8,
-    /// Source dependency in pixels per side, before image-edge repetition.
+    pub id: usize, pub key: TextureKey, pub first_dispatch: u8, pub last_dispatch: u8,
     pub halo: u32,
 }
 #[derive(Clone, Debug)]
 pub struct BeautyResourcePlan {
-    pub width: u32,
-    pub height: u32,
-    pub images: Vec<TemporaryImage>,
-    pub dispatches: u8,
+    pub width: u32, pub height: u32, pub canvas: [u32; 2],
+    pub images: Vec<TemporaryImage>, pub dispatches: u8,
+    pub(super) dag: CompositionPlan,
 }
 impl BeautyResourcePlan {
-    /// This first S3 plugin requires a full canvas. Cropped tiles must be supplied
-    /// with complete halo evaluation by a later tiled scheduler, not edge repeated.
-    pub fn new(
-        width: u32,
-        height: u32,
-        params: &BeautyParams,
-        coverage: MaskCoverage,
-    ) -> Result<Self> {
-        params.validate()?;
-        ensure!(width > 0 && height > 0, "S3 empty canvas");
-        let mut plan = Self {
-            width,
-            height,
-            images: Vec::new(),
-            dispatches: 0,
-        };
-        if coverage == MaskCoverage::Empty || params.is_identity() {
-            return Ok(plan);
-        }
-        ensure!(
-            params.unsupported().is_empty(),
-            "S3 controls not yet migrated: {:?}",
-            params.unsupported()
-        );
-        ensure!(
-            u64::from(width) * u64::from(height) <= 100_000_000,
-            "S3 canvas exceeds shared source envelope"
-        );
-        let scale = (width.min(height) as f32 / 1024.).clamp(0.75, 4.);
-        let dec = (6. * scale.clamp(0.75, 4.5)).ceil() as u32;
-        let surface = super::blur::FrequencyUniform::new(width, height, params).surface_halo();
-        let key = TextureKey {
-            width,
-            height,
-            format: wgpu::TextureFormat::Rgba8Uint,
-        };
-        plan.images = [
-            (ImageId::SourceBytes, 0, 5, 0),
-            (ImageId::Masks, 0, 6, 0),
-            (ImageId::DecomposeH, 1, 2, dec),
-            (ImageId::DecomposeV, 2, 5, dec),
-            (ImageId::SurfaceH, 3, 4, dec + surface),
-            (ImageId::SurfaceV, 4, 5, dec + surface),
-            (ImageId::Reconstructed, 5, 6, dec + surface),
-        ]
-        .into_iter()
-        .map(|(id, first_dispatch, last_dispatch, halo)| TemporaryImage {
-            id,
-            key,
-            first_dispatch,
-            last_dispatch,
-            halo,
-        })
-        .collect();
-        plan.dispatches = 7;
-        Ok(plan)
+    pub fn new(width: u32, height: u32, params: &BeautyParams, coverage: MaskCoverage) -> Result<Self> {
+        Self::new_for_canvas(width, height, width, height, params, coverage)
     }
-    /// Three disjoint byte intermediates share slot 2. Inclusive lifetime ends
-    /// prohibit reusing a source as its own destination in the same dispatch.
-    pub fn allocation_slot(&self, id: ImageId) -> usize {
-        [0, 1, 2, 3, 2, 4, 2][id as usize]
+    pub fn new_for_canvas(width: u32, height: u32, canvas_width: u32, canvas_height: u32, params: &BeautyParams, coverage: MaskCoverage) -> Result<Self> {
+        params.validate()?;
+        if coverage != MaskCoverage::Empty && !params.is_identity() {
+            ensure!(params.unsupported().is_empty(), "standalone HLF does not consume other beauty controls: {:?}", params.unsupported());
+        }
+        let dag = CompositionPlan::new_for_canvas(width, height, canvas_width, canvas_height, params, coverage)?;
+        let dispatches = dag.dispatch_count().try_into()?;
+        let mut images: Vec<_> = dag.images.iter().enumerate().filter(|(_, i)| i.first_dispatch != usize::MAX).map(|(id, i)| TemporaryImage {
+            id, key: i.key, first_dispatch: i.first_dispatch as u8, last_dispatch: i.last_dispatch as u8,
+            halo: canvas_width.max(canvas_height),
+        }).collect();
+        if !dag.is_identity() {
+            // Explicit empty repair occupancy for the shared project's prepare kernel.
+            images.push(TemporaryImage { id: dag.images.len(), key: TextureKey {width: 1, height: 1, format: wgpu::TextureFormat::Rgba8Uint}, first_dispatch: 0, last_dispatch: 0, halo: 0 });
+        }
+        Ok(Self { width, height, canvas: [canvas_width, canvas_height], images, dispatches, dag })
+    }
+    pub fn is_identity(&self) -> bool { self.dispatches == 0 }
+    pub fn total_halo(&self) -> u32 { if self.is_identity() {0} else {self.canvas[0].max(self.canvas[1])} }
+    pub fn allocation_slot(&self, id: usize) -> usize {
+        if id == self.dag.images.len() { self.dag.allocation_keys.len() } else { self.dag.images[id].physical_slot }
     }
     pub fn allocation_keys(&self) -> Vec<TextureKey> {
-        if self.is_identity() {
-            Vec::new()
-        } else {
-            vec![self.images[0].key; 5]
-        }
+        let mut keys = self.dag.allocation_keys.clone();
+        if !self.is_identity() { keys.push(self.images.last().unwrap().key); }
+        keys
     }
-    pub fn temporary_bytes(&self) -> u64 {
-        self.allocation_keys()
-            .iter()
-            .map(|key| u64::from(key.width) * u64::from(key.height) * 4)
-            .sum()
-    }
-    pub fn is_identity(&self) -> bool {
-        self.dispatches == 0
-    }
+    pub fn temporary_bytes(&self) -> u64 { self.dag.temporary_bytes() + if self.is_identity() {0} else {4} }
+    pub fn reserved_bytes(&self) -> u64 { self.temporary_bytes() + self.dag.uniform_bytes() + self.dag.asset_bytes() }
 }
-/// Caller-owned pool leases; no texture creation occurs inside S3.
-pub struct BeautyResources<'a> {
-    pub images: [&'a wgpu::Texture; 7],
-}
+/// Ordered as `BeautyResourcePlan::images`; physical aliases follow its lifetime plan.
+pub struct BeautyResources<'a> { pub images: Vec<&'a wgpu::Texture> }
 impl BeautyResources<'_> {
-    pub fn get(&self, id: ImageId) -> &wgpu::Texture {
-        self.images[id as usize]
+    pub(super) fn get(&self, plan: &BeautyResourcePlan, id: usize) -> &wgpu::Texture {
+        self.images[plan.images.iter().position(|i| i.id == id).unwrap()]
     }
     pub fn validate(&self, plan: &BeautyResourcePlan) -> Result<()> {
-        for image in &plan.images {
-            let texture = self.get(image.id);
-            ensure!(
-                (texture.width(), texture.height(), texture.format())
-                    == (image.key.width, image.key.height, image.key.format),
-                "S3 {:?} extent/format mismatch",
-                image.id
-            );
-            ensure!(
-                texture.usage().contains(
-                    wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING
-                ),
-                "S3 scratch must be readable and writable"
-            );
+        ensure!(self.images.len() == plan.images.len(), "HLF scratch image count mismatch");
+        for (image, texture) in plan.images.iter().zip(&self.images) {
+            ensure!((texture.width(), texture.height(), texture.format()) == (image.key.width, image.key.height, image.key.format), "HLF scratch extent/format mismatch");
+            ensure!(texture.usage().contains(wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING), "HLF scratch must be readable and writable");
         }
-        for i in 0..7 {
-            for j in i + 1..7 {
-                let a = &plan.images[i];
-                let b = &plan.images[j];
-                if a.first_dispatch <= b.last_dispatch && b.first_dispatch <= a.last_dispatch {
-                    ensure!(
-                        self.images[i] != self.images[j],
-                        "S3 overlapping image lifetimes must not alias"
-                    );
-                }
+        for i in 0..plan.images.len() { for j in i+1..plan.images.len() {
+            let a = plan.images[i]; let b = plan.images[j];
+            if a.first_dispatch <= b.last_dispatch && b.first_dispatch <= a.last_dispatch {
+                ensure!(self.images[i] != self.images[j], "HLF overlapping scratch cannot alias");
             }
-        }
+        }}
         Ok(())
     }
 }

@@ -1,5 +1,9 @@
+#[cfg(test)]
+#[path = "face_undereye_tests.rs"]
+mod tests;
+
 use super::{DeltaRefiner, RefineCtx};
-use crate::retouch::dsp::{box_blur_rgb_2d, luma, smoothstep};
+use crate::retouch::dsp::smoothstep;
 use crate::retouch::features::{Context, Roi};
 use crate::retouch::guards::anatomy::BOTH_BROW_LANDMARKS;
 use crate::retouch::guards::face_landmarks_in_roi;
@@ -7,16 +11,11 @@ use crate::retouch::registry::StageId;
 
 struct UnderEyeZones {
     wocan: Vec<f32>,
-    eyebag: Vec<f32>,
-    dark_circle: Vec<f32>,
-    cheek_ref: Vec<f32>,
+    eyebag_gate: Vec<f32>,
+    dark_circle_gate: Vec<f32>,
 }
 
-/// Build anatomically separated under-eye masks in ROI `edge x edge` coordinates:
-/// - `wocan`: pretarsal roll directly beneath the lower lash line (`0.0..0.28 * eye_w`)
-/// - `eyebag`: structural eye-bag / tear-trough fold below the pretarsal roll
-/// - `dark_circle`: infraorbital vascular/pigment discoloration crescent
-/// - `cheek_ref`: clean adjacent upper-cheek skin reference band
+/// Existing below-lash safety corridors and independent pretarsal protection in ROI pixels.
 fn build_under_eye_zones(
     context: &Context,
     roi: Roi,
@@ -24,11 +23,25 @@ fn build_under_eye_zones(
     edge: usize,
 ) -> Option<UnderEyeZones> {
     let lm = face_landmarks_in_roi(context, roi, rect, edge)?;
+    Some(under_eye_zones(&lm, edge))
+}
+
+fn under_eye_zones(lm: &[[f32; 2]], edge: usize) -> UnderEyeZones {
     let n = edge * edge;
     let mut wocan = vec![0.0f32; n];
-    let mut eyebag = vec![0.0f32; n];
-    let mut dark_circle = vec![0.0f32; n];
-    let mut cheek_ref = vec![0.0f32; n];
+    let mut eyebag_gate = vec![0.0f32; n];
+    let mut dark_circle_gate = vec![0.0f32; n];
+
+    let radix = lm[72];
+    let bridge_end = lm[80];
+    let eye_l_mid = [(lm[35][0] + lm[39][0]) * 0.5, (lm[35][1] + lm[39][1]) * 0.5];
+    let eye_r_mid = [(lm[89][0] + lm[93][0]) * 0.5, (lm[89][1] + lm[93][1]) * 0.5];
+    let ie = (eye_r_mid[0] - eye_l_mid[0])
+        .hypot(eye_r_mid[1] - eye_l_mid[1])
+        .max(12.0);
+    let bdx = bridge_end[0] - radix[0];
+    let bdy = bridge_end[1] - radix[1];
+    let blen2 = (bdx * bdx + bdy * bdy).max(1.0);
 
     let eyes = [
         (lm[35], lm[33], lm[39], lm[40], true),
@@ -76,71 +89,66 @@ fn build_under_eye_zones(
                     continue;
                 }
                 let inner_side = if is_left { u } else { -u };
-                let u_env = |limit: f32| -> f32 {
-                    let t = (1.0 - (u / limit).powi(2)).clamp(0.0, 1.0);
-                    t * t * (3.0 - 2.0 * t)
-                };
 
                 if u.abs() < 1.02 && d_rel < 0.45 {
                     let v_keep = if d_rel <= 0.28 {
                         1.0
                     } else {
-                        smoothstep(0.44, 0.28, d_rel)
+                        1.0 - smoothstep(0.28, 0.44, d_rel)
                     };
                     let u_keep = if u.abs() <= 0.72 {
                         1.0
                     } else {
-                        smoothstep(1.02, 0.72, u.abs())
+                        1.0 - smoothstep(0.72, 1.02, u.abs())
                     };
                     let w = (v_keep * u_keep).clamp(0.0, 1.0);
                     if w > wocan[row + x] {
                         wocan[row + x] = w;
                     }
                 }
-                if u.abs() < 1.12 && d_rel > 0.24 && d_rel < 0.78 {
-                    let center_d = 0.46 - 0.04 * inner_side.clamp(-1.0, 1.0);
-                    let g = (-((d_rel - center_d) / 0.145).powi(2)).exp();
-                    let inner_boost = (1.0 + 0.15 * inner_side.clamp(-0.5, 1.0)).clamp(0.85, 1.15);
-                    let w = (g * u_env(1.12) * inner_boost).clamp(0.0, 1.0);
-                    if w > eyebag[row + x] {
-                        eyebag[row + x] = w;
+                let px = x as f32 + 0.5;
+                let py = y as f32 + 0.5;
+                let t_nose = (((px - radix[0]) * bdx + (py - radix[1]) * bdy) / blen2).clamp(0.0, 1.0);
+                let nose_dist = (px - (radix[0] + bdx * t_nose)).hypot(py - (radix[1] + bdy * t_nose));
+                let nose_guard = smoothstep(ie * 0.13, ie * 0.21, nose_dist);
+
+                let corridor_gate = |d0: f32, d1: f32, d2: f32, d3: f32, u_in: f32, u_out: f32| -> f32 {
+                    if u.abs() >= u_out.max(u_in) || d_rel <= d0 || d_rel >= d3 {
+                        return 0.0;
                     }
+                    let top_fade = smoothstep(d0, d1, d_rel);
+                    let bot_fade = 1.0 - smoothstep(d2, d3, d_rel);
+                    let lat_fade = if inner_side > 0.0 {
+                        1.0 - smoothstep(u_in - 0.30, u_in, inner_side)
+                    } else {
+                        1.0 - smoothstep(u_out - 0.31, u_out, -inner_side)
+                    };
+                    (top_fade * bot_fade * lat_fade * nose_guard).clamp(0.0, 1.0)
+                };
+                let eb_gw = corridor_gate(0.13, 0.24, 0.56, 0.78, 1.02, 1.15);
+                if eb_gw > eyebag_gate[row + x] {
+                    eyebag_gate[row + x] = eb_gw;
                 }
-                if u.abs() < 1.08 && d_rel > 0.03 && d_rel < 0.64 {
-                    let center_d = 0.28 - 0.05 * inner_side.clamp(-1.0, 1.0);
-                    let g = (-((d_rel - center_d) / 0.17).powi(2)).exp();
-                    let inner_boost = (1.0 + 0.20 * inner_side.clamp(-0.5, 1.0)).clamp(0.85, 1.2);
-                    let w = (g * u_env(1.08) * inner_boost).clamp(0.0, 1.0);
-                    if w > dark_circle[row + x] {
-                        dark_circle[row + x] = w;
-                    }
-                }
-                if u.abs() < 0.85 && d_rel > 0.66 && d_rel < 0.98 {
-                    let w = u_env(0.85);
-                    if w > cheek_ref[row + x] {
-                        cheek_ref[row + x] = w;
-                    }
+                let dc_gw = corridor_gate(0.09, 0.19, 0.52, 0.74, 1.00, 1.12);
+                if dc_gw > dark_circle_gate[row + x] {
+                    dark_circle_gate[row + x] = dc_gw;
                 }
             }
         }
     }
-    Some(UnderEyeZones {
+    UnderEyeZones {
         wocan,
-        eyebag,
-        dark_circle,
-        cheek_ref,
-    })
+        eyebag_gate,
+        dark_circle_gate,
+    }
 }
 
-/// Refiner for under-eye stages (`Hyq`, `Qyd`, `Qwc`): above-brow safety belt,
-/// cheek-matched vascular neutralization (`Hyq`) / tear-trough lift (`Qyd`), and `wocan` protection.
+/// Preserve trained RGB endpoint deltas, applying only anatomical safety and wocan protection.
 pub(super) struct UnderEyeRefiner;
 
 impl DeltaRefiner for UnderEyeRefiner {
     fn refine(&self, ctx: &RefineCtx<'_>, delta_512: &mut [f32]) -> Option<Vec<f32>> {
         let edge = ctx.edge;
-        let input_px = ctx.input_px;
-        let mask_px = ctx.mask_px;
 
         if let Some(lm) = face_landmarks_in_roi(ctx.context, ctx.roi, ctx.rect, edge) {
             let brow_y = BOTH_BROW_LANDMARKS
@@ -171,80 +179,19 @@ impl DeltaRefiner for UnderEyeRefiner {
         }
 
         let zones = build_under_eye_zones(ctx.context, ctx.roi, ctx.rect, edge)?;
-
-        if matches!(ctx.stage, StageId::Hyq | StageId::Qyd) {
-            let mut cur_rgb = vec![0.0f32; edge * edge * 3];
-            for i in 0..cur_rgb.len() {
-                cur_rgb[i] = (input_px[i] + delta_512[i]).clamp(0.0, 1.0);
-            }
-            let low_rgb = box_blur_rgb_2d(&cur_rgb, edge, 7);
-
-            let (mut sum_r, mut sum_g, mut sum_b, mut sum_w) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-            for i in 0..edge * edge {
-                let w = zones.cheek_ref[i] * mask_px[i];
-                if w > 0.25 {
-                    let wf = w as f64;
-                    sum_r += low_rgb[i * 3] as f64 * wf;
-                    sum_g += low_rgb[i * 3 + 1] as f64 * wf;
-                    sum_b += low_rgb[i * 3 + 2] as f64 * wf;
-                    sum_w += wf;
-                }
-            }
-            if sum_w > 20.0 {
-                let ref_r = (sum_r / sum_w) as f32;
-                let ref_g = (sum_g / sum_w) as f32;
-                let ref_b = (sum_b / sum_w) as f32;
-                let ref_y = luma(ref_r, ref_g, ref_b).max(0.08);
-                let (ref_rn, ref_gn, ref_bn) = (ref_r / ref_y, ref_g / ref_y, ref_b / ref_y);
-
-                if ctx.stage == StageId::Hyq {
-                    for i in 0..edge * edge {
-                        let w = zones.dark_circle[i] * mask_px[i];
-                        if w <= 1e-4 {
-                            continue;
-                        }
-                        let (lr, lg, lb) = (low_rgb[i * 3], low_rgb[i * 3 + 1], low_rgb[i * 3 + 2]);
-                        let ly = luma(lr, lg, lb).max(0.05);
-                        let target_y = ly + (ref_y - ly).clamp(0.0, 0.20) * 0.20;
-                        let blend = (w * 0.38).clamp(0.0, 0.45);
-                        let add_r = ((target_y * ref_rn).clamp(0.0, 1.0) - lr) * blend;
-                        let add_g = ((target_y * ref_gn).clamp(0.0, 1.0) - lg) * blend;
-                        let add_b = ((target_y * ref_bn).clamp(0.0, 1.0) - lb) * blend;
-                        let p = i * 3;
-                        delta_512[p] =
-                            (input_px[p] + delta_512[p] + add_r).clamp(0.0, 1.0) - input_px[p];
-                        delta_512[p + 1] = (input_px[p + 1] + delta_512[p + 1] + add_g)
-                            .clamp(0.0, 1.0)
-                            - input_px[p + 1];
-                        delta_512[p + 2] = (input_px[p + 2] + delta_512[p + 2] + add_b)
-                            .clamp(0.0, 1.0)
-                            - input_px[p + 2];
-                    }
-                } else {
-                    let wide_rgb = box_blur_rgb_2d(&cur_rgb, edge, 15);
-                    for i in 0..edge * edge {
-                        let w = zones.eyebag[i] * mask_px[i];
-                        if w <= 1e-4 {
-                            continue;
-                        }
-                        let (lr, lg, lb) = (low_rgb[i * 3], low_rgb[i * 3 + 1], low_rgb[i * 3 + 2]);
-                        let ly = luma(lr, lg, lb).max(0.05);
-                        let (wr, wg, wb) =
-                            (wide_rgb[i * 3], wide_rgb[i * 3 + 1], wide_rgb[i * 3 + 2]);
-                        let flat_w = (w * 0.35).clamp(0.0, 0.45);
-                        let shadow_lift = (ref_y - ly).clamp(0.0, 0.20) * 0.30 * w;
-                        let add_r = (wr - lr) * flat_w + shadow_lift * ref_rn;
-                        let add_g = (wg - lg) * flat_w + shadow_lift * ref_gn;
-                        let add_b = (wb - lb) * flat_w + shadow_lift * ref_bn;
-                        let p = i * 3;
-                        delta_512[p] =
-                            (input_px[p] + delta_512[p] + add_r).clamp(0.0, 1.0) - input_px[p];
-                        delta_512[p + 1] = (input_px[p + 1] + delta_512[p + 1] + add_g)
-                            .clamp(0.0, 1.0)
-                            - input_px[p + 1];
-                        delta_512[p + 2] = (input_px[p + 2] + delta_512[p + 2] + add_b)
-                            .clamp(0.0, 1.0)
-                            - input_px[p + 2];
+        let gate = match ctx.stage {
+            StageId::Hyq => Some(&zones.dark_circle_gate),
+            StageId::Qyd => Some(&zones.eyebag_gate),
+            _ => None,
+        };
+        if let Some(gate) = gate {
+            for (i, &g) in gate.iter().enumerate() {
+                let rgb = &mut delta_512[i * 3..i * 3 + 3];
+                if g == 0.0 || ctx.mask_px[i] == 0.0 {
+                    rgb.fill(0.0);
+                } else if g < 1.0 {
+                    for d in rgb {
+                        *d *= g;
                     }
                 }
             }

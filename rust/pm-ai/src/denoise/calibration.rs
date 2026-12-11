@@ -1,5 +1,8 @@
 //! Explicit empirical accounting for an already-loaded fixed RawNIND session.
 //! No calibration file, caller-supplied byte count, or hard-bound claim is accepted.
+#[cfg(test)]
+#[path = "calibration_tests.rs"]
+mod tests;
 use super::RawNindDenoise;
 use anyhow::{Context, Result};
 use pm_gpu_engine::aux::raw_denoise::job::ModelRuntimeMemory;
@@ -13,7 +16,8 @@ impl RawNindDenoise {
     /// an empirical estimate with explicit scope/limits, never a hard allocation cap.
     pub fn calibrate_runtime_estimate(&mut self) -> Result<&RawNindRuntimeEstimate> {
         if self.runtime_estimate.is_none() {
-            self.runtime_estimate = Some(measure(self)?);
+            self.runtime_estimate = Some(pm_render_contract::raw_timing::measure(
+                pm_render_contract::raw_timing::RawPhase::Calibration, || measure(self))?);
         }
         Ok(self.runtime_estimate.as_ref().expect("calibrated above"))
     }
@@ -29,7 +33,14 @@ pub struct RawNindRuntimeEstimate {
     gpu_uuid: Option<String>,
     prior_execution_attempts: u64,
     host_peak_bytes: u64,
+    host_baseline_rss_bytes: u64,
+    host_load_peak_rss_bytes: u64,
+    host_sampled_peak_rss_bytes: u64,
+    host_arena_allocated_bytes: u64,
     gpu_sampled_peak_bytes: u64,
+    gpu_calibration_baseline_bytes: u64,
+    gpu_load_observation: Option<GpuLoadObservation>,
+    gpu_arena_allocated_bytes: u64,
     host_observed_growth_bytes: u64,
     gpu_observed_growth_bytes: u64,
     estimated_host_bytes: u64,
@@ -40,7 +51,14 @@ pub struct RawNindRuntimeEstimate {
     assurance: &'static str,
     limitations: &'static str,
 }
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
+struct GpuLoadObservation {
+    uuid: String,
+    pid: u32,
+    scope: &'static str,
+    samples: Vec<RawNindMemorySample>,
+}
+#[derive(Clone, Debug, Serialize)]
 pub struct RawNindMemorySample {
     calibration_run: u32,
     elapsed_ms: f64,
@@ -81,6 +99,19 @@ impl RawNindRuntimeEstimate {
     }
     pub fn runs(&self) -> &[RawNindCalibrationRun] {
         &self.runs
+    }
+    /// Pre-load RSS, load peak RSS, combined peak RSS, arena floor, and growth margin.
+    /// Full-process lifetime HWM remains diagnostic and is not a per-session charge.
+    pub fn host_accounting(&self) -> (u64, u64, u64, u64, u64) {
+        (self.host_baseline_rss_bytes, self.host_load_peak_rss_bytes,
+         self.host_sampled_peak_rss_bytes, self.host_arena_allocated_bytes,
+         self.host_observed_growth_bytes)
+    }
+    /// Whole-process calibration start/peak, selected-session device arena floor, and growth.
+    /// Baseline is diagnostic only: it includes this already-loaded session and other owners.
+    pub fn gpu_accounting(&self) -> (u64, u64, u64, u64) {
+        (self.gpu_calibration_baseline_bytes, self.gpu_sampled_peak_bytes,
+         self.gpu_arena_allocated_bytes, self.gpu_observed_growth_bytes)
     }
     pub fn assurance(&self) -> &str {
         self.assurance
@@ -134,20 +165,21 @@ pub(super) fn measure(model: &mut RawNindDenoise) -> Result<RawNindRuntimeEstima
         "RawNIND CUDA device selection evidence missing"
     );
     let gpu_uuid = if cuda {
-        let ordinal = identity
-            .input_devices()
-            .iter()
-            .find(|d| d.allocator() == "Cuda")
-            .map(|d| d.device_id())
-            .unwrap_or(0);
-        // Default device 0 is the explicit unchanged CUDA construction option when
-        // all inputs happen to stay on CPU; its UUID is still queried from CUDA.
+        let ordinal = identity.selected_cuda_device_id()
+            .context("RawNIND selected CUDA device unavailable")?;
+        anyhow::ensure!(identity.input_devices().iter()
+            .filter(|d| d.allocator() == "Cuda").all(|d| d.device_id() == ordinal),
+            "RawNIND input device differs from selected CUDA physical device");
         Some(native::cuda_uuid(ordinal)?)
     } else if !identity.accelerator_failures().is_empty() {
         native::fallback_gpu_residency()?
     } else {
         None
     };
+    if let Some(load) = &model.load_memory.gpu {
+        anyhow::ensure!(gpu_uuid.as_deref() == Some(load.uuid.as_str()),
+            "RAW preload GPU observation differs from the actual loaded provider/device");
+    }
     let identity_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(identity)?));
     let load_session_id = identity.load_session_id();
     let machine_boot_sha256 = native::machine_digest()?;
@@ -250,11 +282,13 @@ pub(super) fn measure(model: &mut RawNindDenoise) -> Result<RawNindRuntimeEstima
         gpu_uuid.is_none() || gpu_sampled_peak_bytes > 0,
         "CUDA session has no usable NVML process accounting"
     );
-    let host_observed_growth_bytes = samples
+    let host_observed_growth_bytes = model.load_memory.growth_bytes.max(samples
         .windows(2)
         .map(|s| s[1].host_rss_bytes.saturating_sub(s[0].host_rss_bytes))
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0));
+    let host_sampled_peak_rss_bytes = model.load_memory.peak_rss_bytes.max(samples
+        .iter().map(|s| s.host_rss_bytes).max().context("no host RSS samples")?);
     let gpu_observed_growth_bytes = samples
         .windows(2)
         .map(|s| {
@@ -263,17 +297,76 @@ pub(super) fn measure(model: &mut RawNindDenoise) -> Result<RawNindRuntimeEstima
         })
         .max()
         .unwrap_or(0);
-    let estimated_host_bytes = host_peak_bytes
-        .checked_add(host_observed_growth_bytes)
-        .context("host estimate overflow")?;
-    let estimated_gpu_bytes = gpu_sampled_peak_bytes
-        .checked_add(gpu_observed_growth_bytes)
-        .context("GPU estimate overflow")?;
+    let host_arena_allocated_bytes = super::observation::host_arena_bytes(
+        &model.session, cuda.then(|| model.identity().selected_cuda_device_id())
+            .flatten())?;
+    let estimated_host_bytes = host_estimate(
+        model.load_memory.baseline_rss_bytes,
+        host_sampled_peak_rss_bytes,
+        host_observed_growth_bytes,
+        host_arena_allocated_bytes,
+    )?;
+    let gpu_calibration_baseline_bytes = samples.first()
+        .context("no GPU calibration baseline sample")?.gpu_process_bytes;
+    let gpu_arena_allocated_bytes = if cuda {
+        super::observation::gpu_arena_bytes(&model.session,
+            model.identity().selected_cuda_device_id().context("RawNIND selected CUDA device unavailable")?)?
+    } else { 0 };
+    let estimated_gpu_bytes = gpu_estimate(
+        gpu_sampled_peak_bytes, gpu_observed_growth_bytes, gpu_arena_allocated_bytes)?;
     Ok(RawNindRuntimeEstimate { load_session_id,identity_sha256,machine_boot_sha256,executable_sha256,input_sha256,
-        gpu_uuid,prior_execution_attempts,host_peak_bytes,gpu_sampled_peak_bytes,host_observed_growth_bytes,gpu_observed_growth_bytes,
+        gpu_uuid,prior_execution_attempts,host_peak_bytes,gpu_sampled_peak_bytes,
+        gpu_calibration_baseline_bytes,gpu_load_observation:model.load_memory.gpu.clone(),
+        gpu_arena_allocated_bytes,host_observed_growth_bytes,gpu_observed_growth_bytes,
+        host_baseline_rss_bytes:model.load_memory.baseline_rss_bytes,
+        host_load_peak_rss_bytes:model.load_memory.peak_rss_bytes,host_sampled_peak_rss_bytes,host_arena_allocated_bytes,
         estimated_host_bytes,estimated_gpu_bytes,sample_interval_ms:1,samples,runs,
-        assurance:"empirical fixed-input process-peak estimate plus largest observed positive warmup growth; NOT an enforced upper bound",
-        limitations:"Full-process host HWM (including init and unrelated allocations) and per-UUID whole-process NVML memory overcount session-only residency. GPU is sampled and may miss transients, including GPU initialization before calibration. Future inputs/content, allocator/library changes, concurrency and unobserved peaks can exceed the estimate. Same loaded session, runtime/config, machine boot and physical device only; no cross-session/file import. GPU reservation requires caller verification of this UUID against its actual wgpu device; CUDA ordinal is not a wgpu index." })
+        assurance:"empirical host max(pre-load-to-load/warmup RSS growth, session host arena allocation) plus largest observed positive growth; GPU max(whole-process per-UUID NVML calibration peak, selected-session device arena allocation) plus largest observed positive growth; NOT an enforced upper bound",
+        limitations:"Host scope starts before model verification/read/session creation and includes sampled initialization and warmup peaks, library/context/thread growth and tensor buffers. Existing process RSS is excluded from this incremental RAW runtime charge: decoded originals, Bayer U16, DCP and per-window working memory retain their separate caller leases; other application residency is not a RAW session. Full-process lifetime HWM is retained as diagnostic only. The actual session CPU arena plus selected-device CUDA pinned arena TotalAllocated is a floor, including retained arena capacity reused without new RSS; unavailable arena statistics reject calibration. Sampling and unrelated concurrent allocations/frees can distort attribution; future content, allocator/library changes and unobserved peaks can exceed this empirical estimate. GPU remains whole-process per-UUID NVML calibration peak plus growth, including unrelated GPU allocations and CUDA context/module/library residency; this is not a lifetime NVML high-water mark. The calibration-start baseline is after session load, is diagnostic only, and is never subtracted. Selected-device CUDA arena TotalAllocated is an additional floor, not a substitute for non-arena residency; unavailable arena statistics reject calibration. No other owner is released or reattributed. GPU sampling may miss transients. Same loaded session/runtime/config/machine/device only; no cross-session/file import. Caller must verify the UUID against its actual wgpu device; CUDA ordinal is not a wgpu index." })
+}
+
+fn host_estimate(baseline: u64, peak: u64, growth: u64, arena: u64) -> Result<u64> {
+    let observed = peak.checked_sub(baseline).context("RAW host peak precedes load baseline")?;
+    let estimate = observed.max(arena).checked_add(growth).context("host estimate overflow")?;
+    anyhow::ensure!(estimate > 0, "RAW session has no observed host allocation growth");
+    Ok(estimate)
+}
+
+fn gpu_estimate(peak: u64, growth: u64, arena: u64) -> Result<u64> {
+    peak.max(arena).checked_add(growth).context("GPU estimate overflow")
+}
+
+#[derive(Default)]
+pub(super) struct LoadMemory {
+    baseline_rss_bytes: u64,
+    peak_rss_bytes: u64,
+    growth_bytes: u64,
+    gpu: Option<GpuLoadObservation>,
+}
+#[cfg(target_os = "linux")]
+pub(super) struct LoadMeasurement(Collector, Option<String>);
+#[cfg(target_os = "linux")]
+impl LoadMeasurement {
+    pub(super) fn start(cpu: bool) -> Result<Self> {
+        // QA opt-in: UUID resolution initializes only the driver, before any RAW session/context.
+        let uuid = if !cpu && std::env::var_os("PM_AI_CPU").is_none()
+            && std::env::var_os("PM_RAW_GPU_OWNER_QA").is_some() {
+            Some(super::native_memory::cuda_uuid(crate::session::active_cuda_device_id()
+                .context("RAW GPU owner diagnostic requires a selected CUDA device")?)?)
+        } else { None };
+        Ok(Self(Collector::start(uuid.clone())?, uuid))
+    }
+    pub(super) fn finish(self) -> Result<LoadMemory> {
+        let samples = self.0.finish()?;
+        let baseline_rss_bytes = samples.first().context("no RAW load baseline")?.host_rss_bytes;
+        let peak_rss_bytes = samples.iter().map(|s| s.host_rss_bytes).max().context("no RAW load samples")?;
+        let growth_bytes = samples.windows(2)
+            .map(|s| s[1].host_rss_bytes.saturating_sub(s[0].host_rss_bytes)).max().unwrap_or(0);
+        let gpu = self.1.map(|uuid| GpuLoadObservation { uuid, pid: std::process::id(),
+            scope: "whole-process selected physical UUID before model verification/read/session creation through completed load; diagnostic only, no owner subtraction",
+            samples });
+        Ok(LoadMemory { baseline_rss_bytes, peak_rss_bytes, growth_bytes, gpu })
+    }
 }
 
 #[cfg(target_os = "linux")]

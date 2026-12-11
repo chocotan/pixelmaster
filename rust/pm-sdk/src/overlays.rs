@@ -239,25 +239,25 @@ pub fn apply_frame_overlays(
     full_h: u32,
     analysis: Option<&PhotoAnalysis>,
     params: &AdjustParams,
-) {
+) -> anyhow::Result<()> {
     if !has_active_overlays(params) {
-        return;
+        return Ok(());
     }
     let Some(analysis) = analysis else {
-        return;
+        return Ok(());
     };
     let Some(bank) = analysis.local_tone_bank.as_deref() else {
-        return;
+        return Ok(());
     };
     let pw = analysis.proxy_width as usize;
     let ph = analysis.proxy_height as usize;
     if pw == 0 || ph == 0 || bank.len() != pw * ph * BANK_STRIDE {
-        return;
+        return Ok(());
     }
     let fw = frame_w as usize;
     let fh = frame_h as usize;
     if fw == 0 || fh == 0 || rgba.len() < fw * fh * 4 {
-        return;
+        return Ok(());
     }
     let selected_slot = if params.active_face >= 0.0 {
         analysis
@@ -274,47 +274,62 @@ pub fn apply_frame_overlays(
     let reg_hf = region_h.max(1) as f32;
     let ox_f = origin_x as f32;
     let oy_f = origin_y as f32;
+    let mapper = crate::masks::OutputToSourceMapper::new(analysis, params)?;
+    let active_mapper = (!mapper.is_identity()).then_some(&mapper);
+    let map_uv = |u: f32, v: f32| -> (f32, f32) {
+        active_mapper.map_or((u, v), |m| m.map_output_norm(u, v))
+    };
 
     // 1. #76b Hair Color Selection (13 curated shades, luminance-preserving Lab/RGB chroma shift)
     let hair_id = params.hair_color_preset.round() as i32;
     let hair_amt = (params.hair_color_amount / 100.0).clamp(0.0, 1.0);
     if (1..=13).contains(&hair_id) && hair_amt > 1e-3 {
+        use rayon::prelude::*;
         let (target_rgb, luma_bias) = HAIR_COLOR_TARGETS[(hair_id - 1) as usize];
         let target_luma = rgb_to_luma(target_rgb[0], target_rgb[1], target_rgb[2]).max(0.06);
         let sem_hair = LocalToneSemantic::Hair as usize;
-        for y in 0..fh {
-            let v = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
-            for x in 0..fw {
-                let u = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
-                let m = sample_bank_bilinear(bank, pw, ph, u, v, sem_hair, selected_slot);
-                if m <= 0.01 {
-                    continue;
+        let row_bytes = fw * 4;
+        rgba[..fh * row_bytes]
+            .par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                for x in 0..fw {
+                    let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
+                    let (u, v) = map_uv(u_out, v_out);
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                        continue;
+                    }
+                    let m = sample_bank_bilinear(bank, pw, ph, u, v, sem_hair, selected_slot);
+                    if m <= 0.01 {
+                        continue;
+                    }
+                    let idx = x * 4;
+                    let sr = row[idx] as f32 / 255.0;
+                    let sg = row[idx + 1] as f32 / 255.0;
+                    let sb = row[idx + 2] as f32 / 255.0;
+                    let src_luma = rgb_to_luma(sr, sg, sb);
+                    // Quadratic mask feather + specular protection prevents glowing forehead hairline fringe
+                    let sheen_keep = 1.0 - 0.55 * smoothstep(0.45, 0.85, src_luma);
+                    let edge_m = m * m;
+                    let w = (edge_m * hair_amt * sheen_keep).clamp(0.0, 1.0);
+                    // Scale target shade to match source hair's local luminance + subtle tone bias
+                    let desired_luma = (src_luma * (1.0 + (luma_bias - 1.0) * 0.45)).clamp(0.02, 0.88);
+                    let ratio = (desired_luma / target_luma).clamp(0.18, 1.55);
+                    let nr = (target_rgb[0] * ratio).clamp(0.0, 1.0);
+                    let ng = (target_rgb[1] * ratio).clamp(0.0, 1.0);
+                    let nb = (target_rgb[2] * ratio).clamp(0.0, 1.0);
+                    row[idx] = ((sr * (1.0 - w) + nr * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row[idx + 1] = ((sg * (1.0 - w) + ng * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row[idx + 2] = ((sb * (1.0 - w) + nb * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
-                let idx = (y * fw + x) * 4;
-                let sr = rgba[idx] as f32 / 255.0;
-                let sg = rgba[idx + 1] as f32 / 255.0;
-                let sb = rgba[idx + 2] as f32 / 255.0;
-                let src_luma = rgb_to_luma(sr, sg, sb);
-                // Quadratic mask feather + specular protection prevents glowing forehead hairline fringe
-                let sheen_keep = 1.0 - 0.55 * smoothstep(0.45, 0.85, src_luma);
-                let edge_m = m * m;
-                let w = (edge_m * hair_amt * sheen_keep).clamp(0.0, 1.0);
-                // Scale target shade to match source hair's local luminance + subtle tone bias
-                let desired_luma = (src_luma * (1.0 + (luma_bias - 1.0) * 0.45)).clamp(0.02, 0.88);
-                let ratio = (desired_luma / target_luma).clamp(0.18, 1.55);
-                let nr = (target_rgb[0] * ratio).clamp(0.0, 1.0);
-                let ng = (target_rgb[1] * ratio).clamp(0.0, 1.0);
-                let nb = (target_rgb[2] * ratio).clamp(0.0, 1.0);
-                rgba[idx] = ((sr * (1.0 - w) + nr * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                rgba[idx + 1] = ((sg * (1.0 - w) + ng * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                rgba[idx + 2] = ((sb * (1.0 - w) + nb * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            }
-        }
+            });
     }
 
     // 2. #37c Skin Tone Eyedropper Target Color Match (strictly inside FaceSkin | BodySkin | NeckSkin)
     let picker_amt = (params.skin_picker_amount / 100.0).clamp(0.0, 1.0);
     if picker_amt > 1e-3 {
+        use rayon::prelude::*;
         let tr = (params.skin_picker_r / 255.0).clamp(0.05, 0.98);
         let tg = (params.skin_picker_g / 255.0).clamp(0.05, 0.98);
         let tb = (params.skin_picker_b / 255.0).clamp(0.05, 0.98);
@@ -324,36 +339,44 @@ pub fn apply_frame_overlays(
         let sem_face = LocalToneSemantic::FaceSkin as usize;
         let sem_body = LocalToneSemantic::BodySkin as usize;
         let sem_neck = LocalToneSemantic::NeckSkin as usize;
-        for y in 0..fh {
-            let v = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
-            for x in 0..fw {
-                let u = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
-                let m = sample_bank_bilinear(bank, pw, ph, u, v, sem_face, selected_slot)
-                    .max(sample_bank_bilinear(bank, pw, ph, u, v, sem_body, selected_slot))
-                    .max(sample_bank_bilinear(bank, pw, ph, u, v, sem_neck, selected_slot));
-                if m <= 0.01 {
-                    continue;
+        let row_bytes = fw * 4;
+        rgba[..fh * row_bytes]
+            .par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                for x in 0..fw {
+                    let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
+                    let (u, v) = map_uv(u_out, v_out);
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                        continue;
+                    }
+                    let m = sample_bank_bilinear(bank, pw, ph, u, v, sem_face, selected_slot)
+                        .max(sample_bank_bilinear(bank, pw, ph, u, v, sem_body, selected_slot))
+                        .max(sample_bank_bilinear(bank, pw, ph, u, v, sem_neck, selected_slot));
+                    if m <= 0.01 {
+                        continue;
+                    }
+                    let idx = x * 4;
+                    let sr = row[idx] as f32 / 255.0;
+                    let sg = row[idx + 1] as f32 / 255.0;
+                    let sb = row[idx + 2] as f32 / 255.0;
+                    let sl = rgb_to_luma(sr, sg, sb);
+                    // Keep 75% of source luminance micro-shading, pull chroma smoothly toward sampled skin tone
+                    let w = (m * picker_amt * 0.72).clamp(0.0, 0.85);
+                    let out_l = sl + (tl - sl) * (w * 0.35);
+                    let cur_cr = sr - sl;
+                    let cur_cb = sb - sl;
+                    let new_cr = cur_cr + (t_cr - cur_cr) * w;
+                    let new_cb = cur_cb + (t_cb - cur_cb) * w;
+                    let nr = (out_l + new_cr).clamp(0.0, 1.0);
+                    let nb = (out_l + new_cb).clamp(0.0, 1.0);
+                    let ng = ((out_l - 0.299 * nr - 0.114 * nb) / 0.587).clamp(0.0, 1.0);
+                    row[idx] = (nr * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row[idx + 1] = (ng * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                    row[idx + 2] = (nb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                 }
-                let idx = (y * fw + x) * 4;
-                let sr = rgba[idx] as f32 / 255.0;
-                let sg = rgba[idx + 1] as f32 / 255.0;
-                let sb = rgba[idx + 2] as f32 / 255.0;
-                let sl = rgb_to_luma(sr, sg, sb);
-                // Keep 75% of source luminance micro-shading, pull chroma smoothly toward sampled skin tone
-                let w = (m * picker_amt * 0.72).clamp(0.0, 0.85);
-                let out_l = sl + (tl - sl) * (w * 0.35);
-                let cur_cr = sr - sl;
-                let cur_cb = sb - sl;
-                let new_cr = cur_cr + (t_cr - cur_cr) * w;
-                let new_cb = cur_cb + (t_cb - cur_cb) * w;
-                let nr = (out_l + new_cr).clamp(0.0, 1.0);
-                let nb = (out_l + new_cb).clamp(0.0, 1.0);
-                let ng = ((out_l - 0.299 * nr - 0.114 * nb) / 0.587).clamp(0.0, 1.0);
-                rgba[idx] = (nr * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                rgba[idx + 1] = (ng * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                rgba[idx + 2] = (nb * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            }
-        }
+            });
     }
 
     // 3. #68d Eye Catchlight Overlay (12 patterns, Screen blend strictly clipped to LocalToneSemantic::Iris)
@@ -363,7 +386,7 @@ pub fn apply_frame_overlays(
         let deg_l = el_master * (params.eyelight_left / 100.0).clamp(0.0, 1.0);
         let deg_r = el_master * (params.eyelight_right / 100.0).clamp(0.0, 1.0);
         if deg_l <= 1e-3 && deg_r <= 1e-3 {
-            return;
+            return Ok(());
         }
         let rot_rad = params.eyelight_rotation.clamp(-90.0, 90.0).to_radians();
         let (sin_r, cos_r) = rot_rad.sin_cos();
@@ -386,30 +409,40 @@ pub fn apply_frame_overlays(
                 if deg <= 1e-3 || eye[2] <= 1.0 {
                     continue;
                 }
-                let cx_u = eye[0] / src_wf;
-                let cy_v = eye[1] / src_hf;
+                let cx_u = (eye[0] + 0.5) / src_wf;
+                let cy_v = (eye[1] + 0.5) / src_hf;
                 let iris_r_u = (eye[2] * 0.48) / src_wf;
                 let iris_r_v = (eye[2] * 0.48) / src_hf;
+                let (out_cx, out_cy, pad_u, pad_v) = if active_mapper.is_some() {
+                    // Scan every output branch; the source-space pattern and semantic gate stay exact.
+                    (0.5, 0.5, 0.5, 0.5)
+                } else {
+                    (cx_u, cy_v, iris_r_u * 1.6, iris_r_v * 1.6)
+                };
                 // Convert eye bounding box to current frame coordinates
-                let fx0 = (((cx_u - iris_r_u * 1.6) * full_wf - ox_f) * fw as f32 / reg_wf)
+                let fx0 = (((out_cx - pad_u) * full_wf - ox_f) * fw as f32 / reg_wf)
                     .floor()
                     .max(0.0) as usize;
-                let fx1 = (((cx_u + iris_r_u * 1.6) * full_wf - ox_f) * fw as f32 / reg_wf)
+                let fx1 = (((out_cx + pad_u) * full_wf - ox_f) * fw as f32 / reg_wf)
                     .ceil()
                     .min(fw as f32) as usize;
-                let fy0 = (((cy_v - iris_r_v * 1.6) * full_hf - oy_f) * fh as f32 / reg_hf)
+                let fy0 = (((out_cy - pad_v) * full_hf - oy_f) * fh as f32 / reg_hf)
                     .floor()
                     .max(0.0) as usize;
-                let fy1 = (((cy_v + iris_r_v * 1.6) * full_hf - oy_f) * fh as f32 / reg_hf)
+                let fy1 = (((out_cy + pad_v) * full_hf - oy_f) * fh as f32 / reg_hf)
                     .ceil()
                     .min(fh as f32) as usize;
                 if fx0 >= fx1 || fy0 >= fy1 {
                     continue;
                 }
                 for y in fy0..fy1 {
-                    let v = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                    let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
                     for x in fx0..fx1 {
-                        let u = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
+                        let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
+                        let (u, v) = map_uv(u_out, v_out);
+                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                            continue;
+                        }
                         let iris_m = sample_bank_bilinear(bank, pw, ph, u, v, sem_iris, selected_slot);
                         if iris_m <= 0.02 {
                             continue;
@@ -449,51 +482,108 @@ pub fn apply_frame_overlays(
         None
     };
 
+    // Theme is a base layer; individual colors customize it instead of suppressing it.
     // 4a. Lipstick (strictly inside LocalToneSemantic::Lips, excluding Teeth & OralCavity)
     let (lip_id, lip_amt) = if params.makeup_lip_color.round() >= 1.0 && params.makeup_lip_amount > 0.1 {
         (
             params.makeup_lip_color.round().clamp(1.0, 10.0) as usize,
             (params.makeup_lip_amount / 100.0).clamp(0.0, 1.0),
         )
-    } else if let Some((tid, tw, _, _, _, _)) = theme_cfg {
-        (tid, (theme_amt * tw).clamp(0.0, 1.0))
     } else {
         (0, 0.0)
     };
-    if (1..=10).contains(&lip_id) && lip_amt > 1e-3 {
+    let theme_lip = theme_cfg.map_or((0, 0.0), |(tid, tw, _, _, _, _)|
+        (tid, (theme_amt * tw).clamp(0.0, 1.0)));
+    let lip_layers = [theme_lip, (lip_id, lip_amt)];
+    let mut lip_coverage = lip_layers.iter().all(|&(id, amount)| (1..=10).contains(&id) && amount > 1e-3).then(Vec::new);
+    for (layer, (lip_id, lip_amt)) in lip_layers.into_iter().enumerate() {
+        if !(1..=10).contains(&lip_id) || lip_amt <= 1e-3 { continue; }
         let shade = LIPSTICK_SHADES[lip_id - 1];
+        if layer == 1 {
+            if let Some(samples) = &lip_coverage {
+                for &(idx, eff, _) in samples { blend_lip(rgba, idx, eff, lip_amt, shade); }
+                continue;
+            }
+        }
         let sem_lips = LocalToneSemantic::Lips as usize;
         let sem_teeth = LocalToneSemantic::Teeth as usize;
-        for y in 0..fh {
-            let v = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
-            for x in 0..fw {
-                let u = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
-                let lm = sample_bank_bilinear(bank, pw, ph, u, v, sem_lips, selected_slot);
-                if lm <= 0.02 {
-                    continue;
-                }
-                let tm = sample_bank_bilinear(bank, pw, ph, u, v, sem_teeth, selected_slot);
-                let eff = (lm * (1.0 - tm)).clamp(0.0, 1.0);
-                if eff <= 0.02 {
-                    continue;
-                }
-                let idx = (y * fw + x) * 4;
-                let sr = rgba[idx] as f32 / 255.0;
-                let sg = rgba[idx + 1] as f32 / 255.0;
-                let sb = rgba[idx + 2] as f32 / 255.0;
-                let sl = rgb_to_luma(sr, sg, sb);
-                // Preserve natural lip gloss highlights while tinting rich velvet pigment
-                let gloss_keep = 1.0 - 0.42 * smoothstep(0.62, 0.92, sl);
-                let w = (eff * lip_amt * 0.78 * gloss_keep).clamp(0.0, 0.85);
-                // SoftLight + Multiply blend preserves lip texture & creases
-                let blend = |s: f32, c: f32| -> f32 {
-                    let mul_v = s * (0.45 + 0.72 * c);
-                    let soft = (1.0 - 2.0 * c) * s * s + 2.0 * c * s;
-                    (0.55 * soft + 0.45 * mul_v).clamp(0.0, 1.0)
+        let src_wf = analysis.source_width.max(1) as f32;
+        let src_hf = analysis.source_height.max(1) as f32;
+        let mut selected_any_face = false;
+        let mut all_have_mouth = true;
+        let mut mouth_boxes: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (face_idx, face) in analysis.context.faces.iter().enumerate() {
+            if params.active_face >= 0.0 && params.active_face.round() as usize != face_idx {
+                continue;
+            }
+            selected_any_face = true;
+            if let Some(reg) = face.regions.filter(|r| r.mouth[2] > 1.0 && r.mouth[3] > 1.0) {
+                let cx_u = (reg.mouth[0] + 0.5) / src_wf;
+                let cy_v = (reg.mouth[1] + 0.5) / src_hf;
+                let rx_u = (reg.mouth[2] * 2.2) / src_wf;
+                let ry_v = (reg.mouth[3] * 2.4) / src_hf;
+                let (out_cx, out_cy, pad_u, pad_v) = if active_mapper.is_some() {
+                    (0.5, 0.5, 0.5, 0.5)
+                } else {
+                    (cx_u, cy_v, rx_u, ry_v)
                 };
-                rgba[idx] = ((sr * (1.0 - w) + blend(sr, shade[0]) * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                rgba[idx + 1] = ((sg * (1.0 - w) + blend(sg, shade[1]) * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                rgba[idx + 2] = ((sb * (1.0 - w) + blend(sb, shade[2]) * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                let fx0 = (((out_cx - pad_u) * full_wf - ox_f) * fw as f32 / reg_wf)
+                    .floor()
+                    .max(0.0) as usize;
+                let fx1 = (((out_cx + pad_u) * full_wf - ox_f) * fw as f32 / reg_wf)
+                    .ceil()
+                    .min(fw as f32) as usize;
+                let fy0 = (((out_cy - pad_v) * full_hf - oy_f) * fh as f32 / reg_hf)
+                    .floor()
+                    .max(0.0) as usize;
+                let fy1 = (((out_cy + pad_v) * full_hf - oy_f) * fh as f32 / reg_hf)
+                    .ceil()
+                    .min(fh as f32) as usize;
+                if fx0 < fx1 && fy0 < fy1 {
+                    mouth_boxes.push((fx0, fx1, fy0, fy1));
+                }
+            } else {
+                all_have_mouth = false;
+                break;
+            }
+        }
+        let scan_boxes: Vec<(usize, usize, usize, usize)> = if !selected_any_face || !all_have_mouth {
+            vec![(0, fw, 0, fh)]
+        } else if mouth_boxes.is_empty() {
+            Vec::new()
+        } else {
+            let uy0 = mouth_boxes.iter().map(|b| b.2).min().unwrap_or(0);
+            let uy1 = mouth_boxes.iter().map(|b| b.3).max().unwrap_or(0);
+            let ux0 = mouth_boxes.iter().map(|b| b.0).min().unwrap_or(0);
+            let ux1 = mouth_boxes.iter().map(|b| b.1).max().unwrap_or(0);
+            vec![(ux0, ux1, uy0, uy1)]
+        };
+        let multi_box = mouth_boxes.len() > 1 && selected_any_face && all_have_mouth;
+        for (bx0, bx1, by0, by1) in scan_boxes {
+            for y in by0..by1 {
+                let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                for x in bx0..bx1 {
+                    if multi_box && !mouth_boxes.iter().any(|&(fx0, fx1, fy0, fy1)| x >= fx0 && x < fx1 && y >= fy0 && y < fy1) {
+                        continue;
+                    }
+                    let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
+                    let (u, v) = map_uv(u_out, v_out);
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                        continue;
+                    }
+                    let lm = sample_bank_bilinear(bank, pw, ph, u, v, sem_lips, selected_slot);
+                    if lm <= 0.02 {
+                        continue;
+                    }
+                    let tm = sample_bank_bilinear(bank, pw, ph, u, v, sem_teeth, selected_slot);
+                    let eff = (lm * (1.0 - tm)).clamp(0.0, 1.0);
+                    if eff <= 0.02 {
+                        continue;
+                    }
+                    let idx = (y * fw + x) * 4;
+                    if layer == 0 { record_layer_coverage(&mut lip_coverage, (idx, eff, 0.0)); }
+                    blend_lip(rgba, idx, eff, lip_amt, shade);
+                }
             }
         }
     }
@@ -504,13 +594,22 @@ pub fn apply_frame_overlays(
             params.makeup_blush_color.round().clamp(1.0, 8.0) as usize,
             (params.makeup_blush_amount / 100.0).clamp(0.0, 1.0),
         )
-    } else if let Some((_, _, bid, bw, _, _)) = theme_cfg {
-        (bid, (theme_amt * bw).clamp(0.0, 1.0))
     } else {
         (0, 0.0)
     };
-    if (1..=8).contains(&blush_id) && blush_amt > 1e-3 {
+    let theme_blush = theme_cfg.map_or((0, 0.0), |(_, _, bid, bw, _, _)|
+        (bid, (theme_amt * bw).clamp(0.0, 1.0)));
+    let blush_layers = [theme_blush, (blush_id, blush_amt)];
+    let mut blush_coverage = blush_layers.iter().all(|&(id, amount)| (1..=8).contains(&id) && amount > 1e-3).then(Vec::new);
+    for (layer, (blush_id, blush_amt)) in blush_layers.into_iter().enumerate() {
+        if !(1..=8).contains(&blush_id) || blush_amt <= 1e-3 { continue; }
         let shade = BLUSH_SHADES[blush_id - 1];
+        if layer == 1 {
+            if let Some(samples) = &blush_coverage {
+                for &(idx, fm, g) in samples { blend_blush(rgba, idx, fm, g, blush_amt, shade); }
+                continue;
+            }
+        }
         let sem_face = LocalToneSemantic::FaceSkin as usize;
         let src_wf = analysis.source_width.max(1) as f32;
         let src_hf = analysis.source_height.max(1) as f32;
@@ -528,34 +627,43 @@ pub fn apply_frame_overlays(
             let ey = [-ex[1], ex[0]];
             let cheeks = [
                 [
-                    (reg.eye_l[0] - ex[0] * 0.18 * iod + ey[0] * 0.56 * iod) / src_wf,
-                    (reg.eye_l[1] - ex[1] * 0.18 * iod + ey[1] * 0.56 * iod) / src_hf,
+                    (reg.eye_l[0] + 0.5 - ex[0] * 0.18 * iod + ey[0] * 0.56 * iod) / src_wf,
+                    (reg.eye_l[1] + 0.5 - ex[1] * 0.18 * iod + ey[1] * 0.56 * iod) / src_hf,
                 ],
                 [
-                    (reg.eye_r[0] + ex[0] * 0.18 * iod + ey[0] * 0.56 * iod) / src_wf,
-                    (reg.eye_r[1] + ex[1] * 0.18 * iod + ey[1] * 0.56 * iod) / src_hf,
+                    (reg.eye_r[0] + 0.5 + ex[0] * 0.18 * iod + ey[0] * 0.56 * iod) / src_wf,
+                    (reg.eye_r[1] + 0.5 + ex[1] * 0.18 * iod + ey[1] * 0.56 * iod) / src_hf,
                 ],
             ];
             let rx_u = (0.36 * iod) / src_wf;
             let ry_v = (0.28 * iod) / src_hf;
             for c_uv in cheeks {
-                let fx0 = (((c_uv[0] - rx_u * 2.2) * full_wf - ox_f) * fw as f32 / reg_wf)
+                let (out_cx, out_cy, pad_u, pad_v) = if active_mapper.is_some() {
+                    (0.5, 0.5, 0.5, 0.5)
+                } else {
+                    (c_uv[0], c_uv[1], rx_u * 2.2, ry_v * 2.2)
+                };
+                let fx0 = (((out_cx - pad_u) * full_wf - ox_f) * fw as f32 / reg_wf)
                     .floor()
                     .max(0.0) as usize;
-                let fx1 = (((c_uv[0] + rx_u * 2.2) * full_wf - ox_f) * fw as f32 / reg_wf)
+                let fx1 = (((out_cx + pad_u) * full_wf - ox_f) * fw as f32 / reg_wf)
                     .ceil()
                     .min(fw as f32) as usize;
-                let fy0 = (((c_uv[1] - ry_v * 2.2) * full_hf - oy_f) * fh as f32 / reg_hf)
+                let fy0 = (((out_cy - pad_v) * full_hf - oy_f) * fh as f32 / reg_hf)
                     .floor()
                     .max(0.0) as usize;
-                let fy1 = (((c_uv[1] + ry_v * 2.2) * full_hf - oy_f) * fh as f32 / reg_hf)
+                let fy1 = (((out_cy + pad_v) * full_hf - oy_f) * fh as f32 / reg_hf)
                     .ceil()
                     .min(fh as f32) as usize;
                 for y in fy0..fy1 {
-                    let v = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
-                    let ny = (v - c_uv[1]) / ry_v.max(1e-5);
+                    let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
                     for x in fx0..fx1 {
-                        let u = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
+                        let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
+                        let (u, v) = map_uv(u_out, v_out);
+                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                            continue;
+                        }
+                        let ny = (v - c_uv[1]) / ry_v.max(1e-5);
                         let nx = (u - c_uv[0]) / rx_u.max(1e-5);
                         let d2 = nx * nx + ny * ny;
                         if d2 > 4.5 {
@@ -566,14 +674,9 @@ pub fn apply_frame_overlays(
                             continue;
                         }
                         let g = (-0.55 * d2).exp();
-                        let w = (fm * g * blush_amt * 0.42).clamp(0.0, 0.50);
                         let idx = (y * fw + x) * 4;
-                        for c in 0..3 {
-                            let s = rgba[idx + c] as f32 / 255.0;
-                            let mul_v = s * (0.65 + 0.55 * shade[c]);
-                            let out = (s * (1.0 - w) + mul_v * w).clamp(0.0, 1.0);
-                            rgba[idx + c] = (out * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-                        }
+                        if layer == 0 { record_layer_coverage(&mut blush_coverage, (idx, fm, g)); }
+                        blend_blush(rgba, idx, fm, g, blush_amt, shade);
                     }
                 }
             }
@@ -586,13 +689,22 @@ pub fn apply_frame_overlays(
             params.makeup_contact_preset.round().clamp(1.0, 8.0) as usize,
             (params.makeup_contact_amount / 100.0).clamp(0.0, 1.0),
         )
-    } else if let Some((_, _, _, _, cid, cw)) = theme_cfg {
-        (cid, (theme_amt * cw).clamp(0.0, 1.0))
     } else {
         (0, 0.0)
     };
-    if (1..=8).contains(&con_id) && con_amt > 1e-3 {
+    let theme_contact = theme_cfg.map_or((0, 0.0), |(_, _, _, _, cid, cw)|
+        (cid, (theme_amt * cw).clamp(0.0, 1.0)));
+    let contact_layers = [theme_contact, (con_id, con_amt)];
+    let mut contact_coverage = contact_layers.iter().all(|&(id, amount)| (1..=8).contains(&id) && amount > 1e-3).then(Vec::new);
+    for (layer, (con_id, con_amt)) in contact_layers.into_iter().enumerate() {
+        if !(1..=8).contains(&con_id) || con_amt <= 1e-3 { continue; }
         let shade = CONTACT_SHADES[con_id - 1];
+        if layer == 1 {
+            if let Some(samples) = &contact_coverage {
+                for &(idx, im, ring) in samples { blend_contact(rgba, idx, im, ring, con_amt, shade); }
+                continue;
+            }
+        }
         let sem_iris = LocalToneSemantic::Iris as usize;
         let src_wf = analysis.source_width.max(1) as f32;
         let src_hf = analysis.source_height.max(1) as f32;
@@ -607,26 +719,35 @@ pub fn apply_frame_overlays(
                 if eye[2] <= 1.0 {
                     continue;
                 }
-                let cx_u = eye[0] / src_wf;
-                let cy_v = eye[1] / src_hf;
+                let cx_u = (eye[0] + 0.5) / src_wf;
+                let cy_v = (eye[1] + 0.5) / src_hf;
                 let ir_u = (eye[2] * 0.48) / src_wf;
                 let ir_v = (eye[2] * 0.48) / src_hf;
-                let fx0 = (((cx_u - ir_u * 1.5) * full_wf - ox_f) * fw as f32 / reg_wf)
+                let (out_cx, out_cy, pad_u, pad_v) = if active_mapper.is_some() {
+                    (0.5, 0.5, 0.5, 0.5)
+                } else {
+                    (cx_u, cy_v, ir_u * 1.5, ir_v * 1.5)
+                };
+                let fx0 = (((out_cx - pad_u) * full_wf - ox_f) * fw as f32 / reg_wf)
                     .floor()
                     .max(0.0) as usize;
-                let fx1 = (((cx_u + ir_u * 1.5) * full_wf - ox_f) * fw as f32 / reg_wf)
+                let fx1 = (((out_cx + pad_u) * full_wf - ox_f) * fw as f32 / reg_wf)
                     .ceil()
                     .min(fw as f32) as usize;
-                let fy0 = (((cy_v - ir_v * 1.5) * full_hf - oy_f) * fh as f32 / reg_hf)
+                let fy0 = (((out_cy - pad_v) * full_hf - oy_f) * fh as f32 / reg_hf)
                     .floor()
                     .max(0.0) as usize;
-                let fy1 = (((cy_v + ir_v * 1.5) * full_hf - oy_f) * fh as f32 / reg_hf)
+                let fy1 = (((out_cy + pad_v) * full_hf - oy_f) * fh as f32 / reg_hf)
                     .ceil()
                     .min(fh as f32) as usize;
                 for y in fy0..fy1 {
-                    let v = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
+                    let v_out = (oy_f + (y as f32 + 0.5) * reg_hf / fh as f32) / full_hf;
                     for x in fx0..fx1 {
-                        let u = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
+                        let u_out = (ox_f + (x as f32 + 0.5) * reg_wf / fw as f32) / full_wf;
+                        let (u, v) = map_uv(u_out, v_out);
+                        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                            continue;
+                        }
                         let im = sample_bank_bilinear(bank, pw, ph, u, v, sem_iris, selected_slot);
                         if im <= 0.02 {
                             continue;
@@ -638,25 +759,70 @@ pub fn apply_frame_overlays(
                             continue;
                         }
                         let idx = (y * fw + x) * 4;
-                        let sr = rgba[idx] as f32 / 255.0;
-                        let sg = rgba[idx + 1] as f32 / 255.0;
-                        let sb = rgba[idx + 2] as f32 / 255.0;
-                        let sl = rgb_to_luma(sr, sg, sb);
-                        // Protect bright specular catchlights inside iris
-                        let spec_keep = 1.0 - smoothstep(0.68, 0.90, sl);
-                        let w = (im * ring * con_amt * 0.72 * spec_keep).clamp(0.0, 0.78);
-                        let boost = (0.35 + 1.45 * sl).clamp(0.25, 1.35);
-                        rgba[idx] = ((sr * (1.0 - w) + (shade[0] * boost).min(1.0) * w) * 255.0 + 0.5)
-                            .clamp(0.0, 255.0) as u8;
-                        rgba[idx + 1] = ((sg * (1.0 - w) + (shade[1] * boost).min(1.0) * w) * 255.0 + 0.5)
-                            .clamp(0.0, 255.0) as u8;
-                        rgba[idx + 2] = ((sb * (1.0 - w) + (shade[2] * boost).min(1.0) * w) * 255.0 + 0.5)
-                            .clamp(0.0, 255.0) as u8;
+                        if layer == 0 { record_layer_coverage(&mut contact_coverage, (idx, im, ring)); }
+                        blend_contact(rgba, idx, im, ring, con_amt, shade);
                     }
                 }
             }
         }
     }
+    Ok(())
+}
+
+fn record_layer_coverage(samples: &mut Option<Vec<(usize, f32, f32)>>, sample: (usize, f32, f32)) {
+    if let Some(records) = samples {
+        // Bound scratch to 1 MiB per effect; larger coverage replays the original scan.
+        if records.len() == 65_536 { *samples = None; } else { records.push(sample); }
+    }
+}
+
+#[inline]
+fn blend_lip(rgba: &mut [u8], idx: usize, eff: f32, lip_amt: f32, shade: [f32; 3]) {
+    let sr = rgba[idx] as f32 / 255.0;
+    let sg = rgba[idx + 1] as f32 / 255.0;
+    let sb = rgba[idx + 2] as f32 / 255.0;
+    let sl = rgb_to_luma(sr, sg, sb);
+    // Preserve natural lip gloss highlights while tinting rich velvet pigment
+    let gloss_keep = 1.0 - 0.42 * smoothstep(0.62, 0.92, sl);
+    let w = (eff * lip_amt * 0.78 * gloss_keep).clamp(0.0, 0.85);
+    // SoftLight + Multiply blend preserves lip texture & creases
+    let blend = |s: f32, c: f32| -> f32 {
+        let mul_v = s * (0.45 + 0.72 * c);
+        let soft = (1.0 - 2.0 * c) * s * s + 2.0 * c * s;
+        (0.55 * soft + 0.45 * mul_v).clamp(0.0, 1.0)
+    };
+    rgba[idx] = ((sr * (1.0 - w) + blend(sr, shade[0]) * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    rgba[idx + 1] = ((sg * (1.0 - w) + blend(sg, shade[1]) * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    rgba[idx + 2] = ((sb * (1.0 - w) + blend(sb, shade[2]) * w) * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+}
+
+#[inline]
+fn blend_blush(rgba: &mut [u8], idx: usize, fm: f32, g: f32, blush_amt: f32, shade: [f32; 3]) {
+    let w = (fm * g * blush_amt * 0.42).clamp(0.0, 0.50);
+    for c in 0..3 {
+        let s = rgba[idx + c] as f32 / 255.0;
+        let mul_v = s * (0.65 + 0.55 * shade[c]);
+        let out = (s * (1.0 - w) + mul_v * w).clamp(0.0, 1.0);
+        rgba[idx + c] = (out * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+#[inline]
+fn blend_contact(rgba: &mut [u8], idx: usize, im: f32, ring: f32, con_amt: f32, shade: [f32; 3]) {
+    let sr = rgba[idx] as f32 / 255.0;
+    let sg = rgba[idx + 1] as f32 / 255.0;
+    let sb = rgba[idx + 2] as f32 / 255.0;
+    let sl = rgb_to_luma(sr, sg, sb);
+    // Protect bright specular catchlights inside iris
+    let spec_keep = 1.0 - smoothstep(0.68, 0.90, sl);
+    let w = (im * ring * con_amt * 0.72 * spec_keep).clamp(0.0, 0.78);
+    let boost = (0.35 + 1.45 * sl).clamp(0.25, 1.35);
+    rgba[idx] = ((sr * (1.0 - w) + (shade[0] * boost).min(1.0) * w) * 255.0 + 0.5)
+        .clamp(0.0, 255.0) as u8;
+    rgba[idx + 1] = ((sg * (1.0 - w) + (shade[1] * boost).min(1.0) * w) * 255.0 + 0.5)
+        .clamp(0.0, 255.0) as u8;
+    rgba[idx + 2] = ((sb * (1.0 - w) + (shade[2] * boost).min(1.0) * w) * 255.0 + 0.5)
+        .clamp(0.0, 255.0) as u8;
 }
 
 /// `#37c` Exact 64×64 ROI `>0.3` nonzero skin-mask color sampler.
@@ -726,6 +892,11 @@ pub fn sample_skin_color_64_roi(
 }
 
 #[cfg(test)]
+mod theme_tests;
+#[cfg(test)]
+mod performance_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -743,5 +914,144 @@ mod tests {
             assert!(max_v > 0.4, "preset {id} had weak catchlight max={max_v}");
             assert_eq!(eval_catchlight_pattern(id, 0.99, 0.0), 0.0);
         }
+    }
+
+    #[test]
+    fn apply_frame_overlays_aligns_hair_tint_under_rotation() {
+        let mut bank = vec![0u8; 10 * 10 * BANK_STRIDE];
+        // Hair channel only present in top-left quadrant (x < 5, y < 5)
+        for y in 0..5 {
+            for x in 0..5 {
+                bank[(y * 10 + x) * BANK_STRIDE + LocalToneSemantic::Hair as usize] = 255;
+            }
+        }
+        let analysis = PhotoAnalysis {
+            source_width: 100,
+            source_height: 100,
+            proxy_width: 10,
+            proxy_height: 10,
+            context: pm_ai::AIContext::default(),
+            local_tone_bank: Some(bank),
+            face_mask_rgba: None,
+            slot_faces: [-1; 4],
+            person_count: 0,
+            person_previews: [None, None, None, None],
+            retouch_patches: Vec::new(),
+            face_flows: Vec::new(),
+            face_smooth_flows: Vec::new(),
+            body_slim_flows: Vec::new(),
+            body_shaping_materials: Vec::new(),
+        };
+        let mut params = AdjustParams::default();
+        params.hair_color_preset = 3.0;
+        params.hair_color_amount = 100.0;
+        params.crop.quarter_turns = 1; // 90 deg CW: source TL -> output TR
+
+        let mut rgba = vec![140u8; 10 * 10 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        apply_frame_overlays(
+            &mut rgba,
+            10,
+            10,
+            0,
+            0,
+            10,
+            10,
+            10,
+            10,
+            Some(&analysis),
+            &params,
+        ).unwrap();
+        let tl = &rgba[(1 * 10 + 1) * 4..(1 * 10 + 1) * 4 + 3];
+        let tr = &rgba[(1 * 10 + 8) * 4..(1 * 10 + 8) * 4 + 3];
+        assert_eq!(tl, &[140, 140, 140], "empty TL after 90 CW must remain neutral");
+        assert_ne!(tr, &[140, 140, 140], "source TL mapped to TR after 90 CW must be tinted");
+    }
+
+    #[test]
+    fn apply_frame_overlays_lipstick_bounded_matches_unbounded_and_respects_teeth() {
+        let pw = 20usize;
+        let ph = 20usize;
+        let mut bank = vec![0u8; pw * ph * BANK_STRIDE];
+        for y in 12..16 {
+            for x in 8..13 {
+                bank[(y * pw + x) * BANK_STRIDE + LocalToneSemantic::Lips as usize] = 255;
+            }
+        }
+        for y in 14..=15 {
+            for x in 10..=11 {
+                bank[(y * pw + x) * BANK_STRIDE + LocalToneSemantic::Teeth as usize] = 255;
+            }
+        }
+        let base_rgba = {
+            let mut v = vec![145u8; 40 * 40 * 4];
+            for px in v.chunks_exact_mut(4) {
+                px[0] = 180;
+                px[1] = 150;
+                px[2] = 140;
+                px[3] = 255;
+            }
+            v
+        };
+        let face = pm_ai::Face {
+            bbox: [10.0, 5.0, 30.0, 35.0],
+            score: 0.99,
+            kps: [[0.0; 2]; 5],
+            landmarks: Vec::new(),
+            landmarks_194: None,
+            pose_euler: None,
+            skin_tone: [0.7, 0.58, 0.54],
+            regions: Some(pm_ai::FaceRegions {
+                eye_l: [16.0, 14.0, 2.0],
+                eye_r: [24.0, 14.0, 2.0],
+                mouth: [21.0, 27.0, 5.0, 4.0],
+            }),
+            person_id: None,
+            instance_id: None,
+        };
+        let bounded_analysis = PhotoAnalysis {
+            source_width: 40,
+            source_height: 40,
+            proxy_width: pw as u32,
+            proxy_height: ph as u32,
+            context: pm_ai::AIContext {
+                faces: vec![face],
+                ..Default::default()
+            },
+            local_tone_bank: Some(bank.clone()),
+            face_mask_rgba: None,
+            slot_faces: [0, -1, -1, -1],
+            person_count: 1,
+            person_previews: [None, None, None, None],
+            retouch_patches: Vec::new(),
+            face_flows: Vec::new(),
+            face_smooth_flows: Vec::new(),
+            body_slim_flows: Vec::new(),
+            body_shaping_materials: Vec::new(),
+        };
+        let mut unbounded_analysis = bounded_analysis.clone();
+        unbounded_analysis.context.faces.clear();
+
+        let mut params = AdjustParams::default();
+        params.makeup_lip_color = 2.0;
+        params.makeup_lip_amount = 85.0;
+
+        let mut bounded_rgba = base_rgba.clone();
+        let mut unbounded_rgba = base_rgba;
+        apply_frame_overlays(
+            &mut bounded_rgba, 40, 40, 0, 0, 40, 40, 40, 40, Some(&bounded_analysis), &params,
+        ).unwrap();
+        apply_frame_overlays(
+            &mut unbounded_rgba, 40, 40, 0, 0, 40, 40, 40, 40, Some(&unbounded_analysis), &params,
+        ).unwrap();
+        assert_eq!(bounded_rgba, unbounded_rgba, "bounded mouth scan must match full scan");
+        let lip_px = (25 * 40 + 21) * 4;
+        assert_ne!(&bounded_rgba[lip_px..lip_px + 3], &[180, 150, 140]);
+        let teeth_px = (29 * 40 + 21) * 4;
+        assert_eq!(&bounded_rgba[teeth_px..teeth_px + 3], &[180, 150, 140]);
+        let bg_px = (2 * 40 + 2) * 4;
+        assert_eq!(&bounded_rgba[bg_px..bg_px + 3], &[180, 150, 140]);
     }
 }

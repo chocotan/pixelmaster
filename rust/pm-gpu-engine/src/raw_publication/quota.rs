@@ -4,11 +4,42 @@ use anyhow::{ensure,Result};
 use std::{fs::File,path::{Path,PathBuf},sync::{Arc,Mutex}};
 #[derive(Clone)]
 pub struct RawDiskQuota(Arc<Mutex<Usage>>);
-struct Usage {limit:u64,used:u64,peak:u64}
-pub(super) struct DiskReservation {quota:RawDiskQuota,bytes:u64,path:PathBuf,file:Mutex<Option<File>>,
-    #[cfg(target_os="linux")] name:Mutex<Option<Arc<dyn Send + Sync>>>}
+struct Usage {
+    limit: u64,
+    used: u64,
+    peak: u64,
+    external: Option<Arc<dyn pm_render_contract::gpu_budget::ExternalDiskBudget>>,
+}
+pub(super) struct DiskReservation {
+    quota: RawDiskQuota,
+    bytes: u64,
+    path: PathBuf,
+    file: Mutex<Option<File>>,
+    #[cfg(target_os = "linux")]
+    name: Mutex<Option<Arc<dyn Send + Sync>>>,
+    external_lease: Mutex<Option<Box<dyn Send + Sync>>>,
+}
 impl RawDiskQuota {
-    pub fn new(limit:u64)->Self {Self(Arc::new(Mutex::new(Usage{limit,used:0,peak:0})))}
+    pub fn new(limit: u64) -> Self {
+        Self::new_with_external(limit, None)
+    }
+    pub fn new_with_external(
+        limit: u64,
+        external: Option<Arc<dyn pm_render_contract::gpu_budget::ExternalDiskBudget>>,
+    ) -> Self {
+        Self(Arc::new(Mutex::new(Usage {
+            limit,
+            used: 0,
+            peak: 0,
+            external,
+        })))
+    }
+    pub fn attach_external(
+        &self,
+        external: Arc<dyn pm_render_contract::gpu_budget::ExternalDiskBudget>,
+    ) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).external = Some(external);
+    }
     pub fn used_bytes(&self)->u64 {self.0.lock().unwrap_or_else(|p|p.into_inner()).used}
     pub fn peak_bytes(&self)->u64 {self.0.lock().unwrap_or_else(|p|p.into_inner()).peak}
     pub fn reserve_spool(&self,path:&Path,bytes:u64)->Result<Arc<dyn RawDiskLease>> {
@@ -16,12 +47,30 @@ impl RawDiskQuota {
     }
     pub(super) fn reserve(&self,path:&Path,bytes:u64)->Result<Arc<DiskReservation>> {
         ensure!(cfg!(unix),"RAW disk quota requires verified Unix file identity");
+        let external = {
+            let u = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            ensure!(bytes <= u.limit.saturating_sub(u.used), "RAW retained disk quota exceeded");
+            u.external.clone()
+        };
+        let external_lease = if bytes > 0 {
+            if let Some(ext) = external {
+                Some(
+                    ext.try_reserve_spool(bytes, &path.display().to_string())
+                        .map_err(|reason| anyhow::anyhow!("RAW disk quota external global spool rejected: {reason}"))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let mut u=self.0.lock().unwrap_or_else(|p|p.into_inner());
         ensure!(bytes<=u.limit.saturating_sub(u.used),"RAW retained disk quota exceeded");
         ensure!(matches!(std::fs::symlink_metadata(path),Err(e) if e.kind()==std::io::ErrorKind::NotFound),"RAW spool path must be exclusive and unused");
         u.used+=bytes;u.peak=u.peak.max(u.used);
         Ok(Arc::new(DiskReservation{quota:self.clone(),bytes,path:path.to_owned(),file:Mutex::new(None),
-            #[cfg(target_os="linux")] name:Mutex::new(None)}))
+            #[cfg(target_os="linux")] name:Mutex::new(None),
+            external_lease: Mutex::new(external_lease)}))
     }
 }
 impl DiskReservation {pub(super) fn path(&self)->&Path {&self.path}}
@@ -66,7 +115,13 @@ impl Drop for DiskReservation {
         };
         #[cfg(not(unix))] let released=false;
         drop(file);
-        if released {self.quota.0.lock().unwrap_or_else(|p|p.into_inner()).used-=self.bytes;}
+        let ext_lease = self.external_lease.get_mut().unwrap_or_else(|p| p.into_inner()).take();
+        if released {
+            self.quota.0.lock().unwrap_or_else(|p| p.into_inner()).used -= self.bytes;
+            drop(ext_lease);
+        } else if let Some(leak) = ext_lease {
+            std::mem::forget(leak);
+        }
     }
 }
 #[cfg(test)] mod tests {

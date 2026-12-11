@@ -1,6 +1,6 @@
 //! Original S3 references from explicitly prepared canvas bytes, never a complete S3 pipeline.
 mod compute;
-mod gpu;
+pub(crate) mod gpu;
 #[cfg(test)]
 #[path = "../../../tests/portrait_checkpoint/gpu.rs"]
 mod gpu_tests;

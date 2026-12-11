@@ -210,13 +210,57 @@ pub struct LoadedPhotoInfo {
     pub focal: String,
     pub exposure_bias: f64,
     pub as_shot_wb: Option<Vec<f64>>,
+    #[serde(default)]
+    pub raw_denoise_ready: bool,
+    #[serde(default)]
+    pub raw_denoise_unavailable_reason: Option<String>,
     pub ai_analysis: Option<AnalysisSummary>,
 }
 
 /// Owned, tightly packed RGBA8 sRGB display pixels. Alpha is straight, stride
 /// is width*4 bytes. No pointer to worker-owned memory escapes the SDK.
+/// Host wall-clock stage measurements. L1 and backendWall are aggregates, not additive phases.
+/// wgpuMs measures host preparation/encoding; readbackMs includes submitted GPU wait/map/copy.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenderStageTimings {
+    #[serde(default)]
+    pub raw_prepare: Vec<pm_render_contract::raw_timing::RawProfileCounters>,
+    pub lock_wait_ms: f64,
+    pub prepare_ms: f64,
+    #[serde(default)]
+    pub cache_key_ms: f64,
+    #[serde(default)]
+    pub cache_restore_ms: f64,
+    #[serde(default)]
+    pub cache_persist_ms: f64,
+    pub l1_ms: f64,
+    pub ort_ms: f64,
+    pub cpu_compose_ms: f64,
+    /// Backend call wall time including submission/readback; not GPU device execution time.
+    pub backend_wall_ms: f64,
+    /// Host wgpu preparation/encoding excluding the measured submission/readback interval.
+    pub wgpu_ms: Option<f64>,
+    pub l3_transfer_ms: f64,
+    pub readback_ms: Option<f64>,
+    pub histogram_ms: f64,
+    pub total_native_ms: f64,
+    pub cache_status: String,
+    pub stage_hits: u32,
+    pub stage_misses: u32,
+    pub draft_evictions: u32,
+    pub gpu_hits: Option<u32>,
+    pub gpu_dispatches: Option<u32>,
+    pub gpu_dirty_mask: Option<u16>,
+    pub output_width: Option<u32>,
+    pub output_height: Option<u32>,
+    pub provider: Option<String>,
+    pub device_name: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct RenderedFrame {
+    pub timings: RenderStageTimings,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
@@ -233,10 +277,13 @@ impl RenderedFrame {
 }
 #[derive(Debug, Clone)]
 pub struct RegionFrame {
+    pub timings: RenderStageTimings,
     pub origin_x: u32,
     pub origin_y: u32,
     pub width: u32,
     pub height: u32,
+    pub pixel_width: u32,
+    pub pixel_height: u32,
     pub full_width: u32,
     pub full_height: u32,
     pub rgba: Vec<u8>,

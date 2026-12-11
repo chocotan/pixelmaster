@@ -150,6 +150,7 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
 
       <div className="space-y-1.5">
         <select
+          data-acceptance-profile-select
           value={selectValue}
           disabled={dcpBusy}
           onChange={(e) => {
@@ -259,6 +260,7 @@ export const CameraProfilePanel: React.FC<CameraProfilePanelProps> = ({
         {hasActiveProfile && (
           <div className="pt-0.5">
             <ResetSlider
+              field="profileAmount"
               label="配置数量"
               value={Math.round(profileAmount)}
               min={0}

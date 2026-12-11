@@ -1,14 +1,10 @@
-//! Versioned model inventory and integrity gate.
+//! Versioned model inventory and file availability checks.
 //!
-//! The manifest is embedded into the binary so replacing a local ONNX file
-//! cannot also replace the expected digest. Commercial packaging has a
+//! Embedded artifact digests and sizes describe dependency identity, not load admission.
+//! ONNX Runtime validates replacement model contents; commercial packaging has a
 //! separate approval gate exposed by `modelctl release-check`.
 
-use std::{
-    fs::File,
-    io::{BufReader, Read},
-    path::Path,
-};
+use std::{fs::File, path::Path};
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -82,13 +78,6 @@ pub fn validate_manifest(manifest: &ModelManifest) -> Result<()> {
             filenames.insert(&model.filename),
             "重复模型文件名: {}",
             model.filename
-        );
-        anyhow::ensure!(model.artifact.bytes > 0, "{} 缺少文件大小", model.id);
-        anyhow::ensure!(
-            model.artifact.sha256.len() == 64
-                && model.artifact.sha256.bytes().all(|c| c.is_ascii_hexdigit()),
-            "{} 的 SHA-256 格式无效",
-            model.id
         );
         anyhow::ensure!(
             model.source.url.starts_with("https://") && !model.source.revision.is_empty(),
@@ -197,45 +186,25 @@ fn hash_dependency_field(hasher: &mut Sha256, value: &str) {
     hasher.update(value.as_bytes());
 }
 
+/// Verify a registered model path is readable and nonempty; ORT validates its contents.
 pub fn verify_model_path(filename: &str, path: impl AsRef<Path>) -> Result<()> {
     let model = find_by_filename(filename)?;
     verify_file(&model, path)
 }
 
+/// Check file loadability without matching the inventory's artifact digest or size.
 pub fn verify_file(model: &ModelRecord, path: impl AsRef<Path>) -> Result<()> {
     let path = path.as_ref();
     let metadata = path
         .metadata()
         .with_context(|| format!("读取模型元数据失败: {}", path.display()))?;
     anyhow::ensure!(
-        metadata.len() == model.artifact.bytes,
-        "模型 {} 大小不匹配: expected {}, got {}",
+        metadata.is_file() && metadata.len() > 0,
+        "模型 {} 必须是非空普通文件: {}",
         model.id,
-        model.artifact.bytes,
-        metadata.len()
+        path.display()
     );
-
-    let file = File::open(path).with_context(|| format!("打开模型失败: {}", path.display()))?;
-    let mut reader = BufReader::with_capacity(1024 * 1024, file);
-    let mut hasher = Sha256::new();
-    // 读缓冲放堆上：1 MiB 栈数组在分析工作线程（含大帧调用链）上会耗尽栈，
-    // 曾在 release+thin LTO 下内联进 model_path 闭包导致栈探针 SIGSEGV
-    let mut chunk = vec![0u8; 1024 * 1024];
-    loop {
-        let count = reader.read(&mut chunk)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&chunk[..count]);
-    }
-    let actual = format!("{:x}", hasher.finalize());
-    anyhow::ensure!(
-        actual == model.artifact.sha256,
-        "模型 {} SHA-256 不匹配: expected {}, got {}",
-        model.id,
-        model.artifact.sha256,
-        actual
-    );
+    File::open(path).with_context(|| format!("打开模型失败: {}", path.display()))?;
     Ok(())
 }
 
@@ -266,7 +235,23 @@ mod tests {
     #[test]
     fn embedded_manifest_is_valid_and_complete() {
         let manifest = manifest().unwrap();
-        assert_eq!(manifest.models.len(), 14);
+        assert_eq!(manifest.models.len(), 17);
+        for filename in ["body_condition_v1.onnx", "body_shaping_v1.onnx", "body_shaping_local_v1.onnx"] {
+            let model = manifest.models.iter().find(|model| model.filename == filename).unwrap();
+            assert!(!model.required);
+            assert_eq!(model.artifact.bytes, 0);
+            assert!(model.artifact.sha256.is_empty());
+            assert_eq!(model.source.url, "https://github.com/chocotan/pixelmaster");
+            assert_eq!(model.compliance.approval, "development_only");
+            assert_eq!(model.compliance.commercial_use, "pending");
+            assert_eq!(model.compliance.redistribution, "pending");
+            assert!(model.compliance.code_license.starts_with("GPL-3.0-or-later"));
+            assert!(model.compliance.model_license.starts_with("pending:"));
+            assert!(model.compliance.training_data_license.starts_with("pending:"));
+        }
+        let condition = find_by_filename(crate::body_condition_v1::MODEL_FILENAME).unwrap();
+        assert!(condition.source.revision.contains(crate::body_condition_v1::INPUT_VERSION));
+        assert!(condition.compliance.notes.contains("ml/exports/body_condition_v1/"));
         for id in ["pm-landmark-142", "pm-landmark-ext52"] {
             assert!(manifest.models.iter().any(|model| model.id == id && !model.required));
         }

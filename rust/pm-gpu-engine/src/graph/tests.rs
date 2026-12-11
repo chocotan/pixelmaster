@@ -227,3 +227,57 @@ fn graph_cache_bypasses_identity_reuses_ancestors_and_rolls_back_failed_encoders
     context.check().unwrap();
     assert_eq!(pool.allocated_bytes(), 0);
 }
+
+#[test]
+#[ignore = "requires a selected GPU; checks multi-slot cache retention across preview and region"]
+fn multi_slot_cache_retains_preview_and_region_and_evicts_older_sibling_under_budget() {
+    let context = GpuContext::new().unwrap();
+    let mut pool = TexturePool::new(512);
+    let mut cache = NodeHashCache::default();
+    let mk_tex = |pool: &mut TexturePool| {
+        pool.acquire(
+            &context.device,
+            TextureKey {
+                width: 4,
+                height: 4,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+            },
+        )
+        .unwrap()
+    };
+    let preview_key = NodeKey {
+        node: NodeId::SourcePyramid,
+        upstream: 1,
+        parameters: 1,
+        sidecars: 0,
+        roi: NodeRoi {
+            width: 4,
+            height: 4,
+            canvas_width: 8,
+            canvas_height: 8,
+            mip: 1,
+            ..Default::default()
+        },
+    };
+    let region_key = NodeKey {
+        roi: NodeRoi {
+            mip: 0,
+            canvas_width: 16,
+            canvas_height: 16,
+            ..preview_key.roi
+        },
+        ..preview_key
+    };
+    cache.insert(preview_key, mk_tex(&mut pool), &mut pool);
+    cache.insert(region_key, mk_tex(&mut pool), &mut pool);
+    assert!(cache.get(preview_key).is_some());
+    assert!(cache.get(region_key).is_some());
+    assert_eq!(cache.snapshot(NodeId::SourcePyramid).unwrap().0, region_key);
+    assert!(cache.evict_oldest(&[NodeId::SourcePyramid], &mut pool));
+    assert!(cache.get(preview_key).is_none());
+    assert!(cache.get(region_key).is_some());
+    assert!(!cache.evict_oldest(&[NodeId::SourcePyramid], &mut pool));
+    cache.clear(&mut pool);
+    pool.trim(true);
+    assert_eq!(pool.allocated_bytes(), 0);
+}

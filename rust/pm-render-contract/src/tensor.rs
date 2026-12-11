@@ -394,6 +394,11 @@ impl SealedTensorBundle {
     pub fn into_fd(self) -> OwnedFd {
         self.fd
     }
+
+    pub fn map_read_only(&self) -> ProtocolResult<ReadOnlyTensorBundle> {
+        let dup = self.fd.try_clone()?;
+        ReadOnlyTensorBundle::from_received(dup, self.descriptor.clone())
+    }
 }
 
 #[cfg(target_os = "linux")]

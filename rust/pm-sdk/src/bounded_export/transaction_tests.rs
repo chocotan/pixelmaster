@@ -25,6 +25,7 @@ fn public_session_mid_job_failures_preserve_accepted_witness() -> Result<()> {
             person_count: 1, face_mask_rgba: None, local_tone_bank: Some(bank), retouch_patches: Vec::new(),
             slot_faces: [0, -1, -1, -1], person_previews: std::array::from_fn(|_| None),
             face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
+            body_shaping_materials: Vec::new(),
         }))?;
         sdk.tools.repair.push_stroke(repair::RepairStroke { mode: repair::RepairMode::Stamp,
             blend_mode: repair::CloneBlendMode::Normal, points: vec![[0.84, 0.5]], radius: 0.08,

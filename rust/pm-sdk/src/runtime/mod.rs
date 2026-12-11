@@ -2,16 +2,25 @@
 //! - Strategy (`VramBudgetStrategy`) for GPU VRAM & host-RAM LRU sizing
 //! - Interceptor (`RenderInterceptor` / `InterceptorChain`) for render lifecycle hooks
 //! - Observer (`EventBus` / `DomainEvent`) for decoupled domain notifications
+pub(crate) mod analysis_models;
 pub mod events;
+pub mod gpu_budget;
 pub mod interceptor;
+pub mod model_manager;
 pub mod vram_policy;
 
 pub use events::{DomainEvent, EventBus};
+pub use gpu_budget::{
+    global_gpu_coordinator, global_gpu_coordinator_count_for_test, CrossProcessGpuLock,
+    GlobalGpuBudgetCoordinator, NvmlPhysicalVramProbe, PhysicalVramProbe, PhysicalVramSample,
+};
 pub use interceptor::{
-    CancelGuardInterceptor, InterceptorChain, RenderContext, RenderInterceptor, RenderKind,
-    RenderMetricsSnapshot, RenderOutcome, SlowFrameMetricsInterceptor,
+    CancelGuardInterceptor, InterceptorChain, RenderContext, RenderInterceptor, RenderInvocation,
+    RenderKind, RenderMetricsSnapshot, RenderOutcome, SlowFrameMetricsInterceptor,
+};
+pub use model_manager::{
+    AcquireSlotOutcome, LoadingTicket, ManagedModel, ModelKey, ModelManager, PoolSlotLease,
 };
 pub use vram_policy::{
-    default_vram_strategy, HighVram24GB, LowVram6GB, StandardVram12GB, VramBudgetStrategy,
-    VramTier,
+    default_vram_strategy, HighVram24GB, LowVram6GB, StandardVram12GB, VramBudgetStrategy, VramTier,
 };

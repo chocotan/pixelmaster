@@ -84,6 +84,8 @@ fn main() -> Result<()> {
 }
 
 fn fetch_model(model: &ModelRecord, model_dir: &Path) -> Result<()> {
+    anyhow::ensure!(model.artifact.bytes > 0 && !model.artifact.sha256.is_empty(),
+        "{} 的 artifact 尚待实际 candidate；source URL 仅为源码，不能下载为模型", model.id);
     let destination = pm_ai::model_paths::target_model_file(model_dir, &model.filename);
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)
@@ -129,4 +131,18 @@ fn fetch_model(model: &ModelRecord, model_dir: &Path) -> Result<()> {
     let _ = std::fs::remove_file(&backup);
     println!("安装完成  {}  {}", model.id, destination.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_body_candidates_fail_before_filesystem_or_network_access() {
+        for filename in ["body_shaping_v1.onnx", "body_shaping_local_v1.onnx"] {
+            let model = model_manifest::find_by_filename(filename).unwrap();
+            let error = fetch_model(&model, Path::new("unused-pending-model-download")).unwrap_err();
+            assert!(error.to_string().contains("artifact 尚待实际 candidate"));
+        }
+    }
 }

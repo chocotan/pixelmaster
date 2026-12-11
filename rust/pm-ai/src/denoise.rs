@@ -14,6 +14,8 @@ pub struct RawNindDenoise {
     stats: RawNindExecutionStats,
     #[cfg(feature = "wgpu-backend")]
     runtime_estimate: Option<RawNindRuntimeEstimate>,
+    #[cfg(all(feature = "wgpu-backend", target_os = "linux"))]
+    load_memory: calibration::LoadMemory,
 }
 impl RawNindDenoise {
     pub fn new(model_path: &str) -> Result<Self> {
@@ -23,6 +25,16 @@ impl RawNindDenoise {
         Self::load(model_path, true)
     }
     fn load(model_path: &str, cpu: bool) -> Result<Self> {
+        let timing = pm_render_contract::raw_timing::RawTimer::start(
+            pm_render_contract::raw_timing::RawPhase::ModelLoad);
+        let model = Self::load_inner(model_path, cpu)?;
+        observation::provider(&model);
+        timing.finish(true);
+        Ok(model)
+    }
+    fn load_inner(model_path: &str, cpu: bool) -> Result<Self> {
+        #[cfg(all(feature = "wgpu-backend", target_os = "linux"))]
+        let memory = calibration::LoadMeasurement::start(cpu)?;
         crate::model_manifest::verify_model_path("rawnind_bayer.onnx", model_path)?;
         let bytes = std::fs::read(model_path)?;
         let (session, selection) =
@@ -41,6 +53,8 @@ impl RawNindDenoise {
             stats: RawNindExecutionStats::default(),
             #[cfg(feature = "wgpu-backend")]
             runtime_estimate: None,
+            #[cfg(all(feature = "wgpu-backend", target_os = "linux"))]
+            load_memory: memory.finish()?,
         })
     }
     /// Evidence for this exact loaded object; no public constructor/deserializer exists.
@@ -59,7 +73,7 @@ impl RawNindDenoise {
                 .graph_assignments()
                 .iter()
                 .any(|g| g.provider() == "CUDAExecutionProvider");
-        observation::allocators(&self.session, cuda)
+        observation::allocators(&self.session, cuda, self.identity().selected_cuda_device_id())
     }
     /// Hard-cap-only contract; existing sessions cannot enforce a total allocation cap.
     /// Callers that accept empirical accounting explicitly use calibrate_runtime_estimate instead.

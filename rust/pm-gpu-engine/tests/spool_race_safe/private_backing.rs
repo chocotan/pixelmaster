@@ -7,6 +7,7 @@ fn occupied(path: &Path) {
 }
 #[test]
 fn cross_process_barrier_keeps_alias_name_exclusive_until_last_owner() {
+    let _fork=crate::private_spool::test_fork::spawning();
     const CHILD: &str = "PM_PRIVATE_NAME_CHILD";
     if let Some(path) = std::env::var_os(CHILD) {
         let path = PathBuf::from(path);
@@ -39,7 +40,37 @@ fn cross_process_barrier_keeps_alias_name_exclusive_until_last_owner() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 #[test]
+fn fork_temporarily_inherits_name_lease_until_exec() {
+    use std::os::{fd::AsRawFd,unix::process::CommandExt};
+    let _fork=crate::private_spool::test_fork::spawning();
+    let dir=support::directory("kernel-cloexec-inheritance");let path=dir.join("shared");
+    let owner=Backing::create(&path).unwrap();
+    let (mut parent,child)=UnixStream::pair().unwrap();let child_fd=child.as_raw_fd();
+    parent.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    child.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+    std::thread::scope(|scope| {
+        let process=scope.spawn(move|| {
+            let mut command=std::process::Command::new("/bin/true");
+            unsafe {command.pre_exec(move|| {
+                let mut signal=0u8;
+                if libc::write(child_fd,c"1".as_ptr().cast(),1)!=1 || libc::read(child_fd,(&mut signal as *mut u8).cast(),1)!=1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if signal!=b'2' {return Err(io::Error::from_raw_os_error(libc::EINVAL));}
+                Ok(())
+            });}
+            assert!(command.status().unwrap().success());
+        });
+        let mut signal=[0];parent.read_exact(&mut signal).unwrap();assert_eq!(signal,*b"1");
+        drop(owner);occupied(&path);
+        parent.write_all(b"2").unwrap();process.join().unwrap();
+    });
+    drop(Backing::create(&path).unwrap());std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn occupied_objects_failed_create_and_observed_conflict_never_delete_or_revive() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir = support::directory("kernel-name-conflict"); let path = dir.join("guard");
     std::fs::write(&path, b"foreign").unwrap(); occupied(&path);
     std::fs::remove_file(&path).unwrap();
@@ -54,6 +85,7 @@ fn occupied_objects_failed_create_and_observed_conflict_never_delete_or_revive()
 }
 #[test]
 fn parent_rename_cannot_change_the_lease_key_or_revive_a_stale_backing() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     let dir = support::directory("kernel-parent-rename"); let original = dir.join("original");
     let renamed = dir.join("renamed"); std::fs::create_dir(&original).unwrap();
     let path = original.join("same"); let owner = Backing::create(&path).unwrap();
@@ -68,6 +100,7 @@ fn parent_rename_cannot_change_the_lease_key_or_revive_a_stale_backing() {
 }
 #[test]
 fn full_length_names_case_sensitive_policy_and_fixed_hash_are_checked() {
+    let _fork=crate::private_spool::test_fork::no_fork();
     use std::{hash::Hasher, os::fd::AsRawFd};
     #[allow(deprecated)] let hash = std::hash::SipHasher::new();
     assert_eq!(hash.finish(), 0x1e924b9d737700d7, "fixed SipHash-2-4 key algorithm changed");

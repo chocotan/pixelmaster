@@ -1,18 +1,17 @@
 import { useEffect } from 'react';
-import type { AdjustParams, CurveBank, PhotoRecord, RenderFrame } from '../types/editor';
+import type { AdjustParams, CurveBank, PhotoRecord } from '../types/editor';
 import { defaultCurves } from '../schema/controls';
 import { createDefaultCustomMaskUiState } from '../state/customMasks';
 import { defaultParamsForPhoto } from '../state/renderHelpers';
-import { editorActions, useEditorStore } from '../store/editorStore';
+import { editorActions, editorStore, useEditorStore } from '../store/editorStore';
+import type { SourceChange } from './usePhotoSession';
 
 export interface UseProjectsAndPresetsOptions {
   photoEpoch: React.MutableRefObject<number>;
   localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
-  setAfterFrame: React.Dispatch<React.SetStateAction<RenderFrame | null>>;
-  setBeforeFrame: React.Dispatch<React.SetStateAction<RenderFrame | null>>;
   invalidatePhoto: () => number;
-  selectPhoto: (idx: number, listOverride?: PhotoRecord[]) => Promise<void>;
-  loadThumbnailsQueue: (items: PhotoRecord[], maxEdge?: number) => void;
+  beginSourceChange: () => SourceChange;
+  selectPhoto: (idx: number, listOverride?: PhotoRecord[], projectPath?: string | null) => Promise<void>;
   refreshProjects: () => Promise<void>;
   commitState: (
     nextParams: AdjustParams,
@@ -25,11 +24,9 @@ export interface UseProjectsAndPresetsOptions {
 export function useProjectsAndPresets({
   photoEpoch,
   localCurvesRef,
-  setAfterFrame,
-  setBeforeFrame,
   invalidatePhoto,
+  beginSourceChange,
   selectPhoto,
-  loadThumbnailsQueue,
   refreshProjects,
   commitState,
 }: UseProjectsAndPresetsOptions) {
@@ -58,26 +55,23 @@ export function useProjectsAndPresets({
   useEffect(() => {
     if (!activeProjectPath) return;
     const timer = window.setTimeout(() => {
+      const current = editorStore.getState();
+      if (current.activeProjectPath !== activeProjectPath) return;
       void window.pixelmaster
         .saveProject(
           activeProjectPath,
-          JSON.stringify({
-            version: 2,
-            current: photos.length > 0 ? Math.max(0, activeIndex) : -1,
-            photos,
-          }),
+          JSON.stringify({ version: 2, current: current.activeIndex, photos: current.photos }),
         )
-        .catch(() => {});
+        .catch((err) => setErrorMsg(String(err)));
     }, 600);
     return () => window.clearTimeout(timer);
   }, [activeProjectPath, activeIndex, photos]);
 
   const resetEmptyWorkspace = () => {
     invalidatePhoto();
+    setPhotos([]);
     setActiveIndex(-1);
     setActiveMeta(null);
-    setAfterFrame(null);
-    setBeforeFrame(null);
     setOverlayFrame(null);
     setAiSummary(null);
     setFaceThumbnails({});
@@ -92,8 +86,12 @@ export function useProjectsAndPresets({
 
   const handleSelectProject = async (projPath: string) => {
     if (!defaultParams) return;
+    const change = beginSourceChange();
     try {
+      await change.ready;
+      if (!change.isCurrent()) return;
       const json = await window.pixelmaster.loadProject(projPath);
+      if (!change.isCurrent()) return;
       const parsed = JSON.parse(json) as {
         current?: number;
         photos?: Array<{
@@ -117,25 +115,27 @@ export function useProjectsAndPresets({
         manualLiquify: p.manualLiquify ?? null,
         manualRepair: p.manualRepair ?? null,
       }));
-      setActiveProjectPath(projPath);
-      setPhotos(loadedPhotos);
       setView('workspace');
       if (loadedPhotos.length > 0) {
         const idx = Math.max(0, Math.min(loadedPhotos.length - 1, parsed.current ?? 0));
-        await selectPhoto(idx, loadedPhotos);
-        loadThumbnailsQueue(loadedPhotos, 280);
+        await selectPhoto(idx, loadedPhotos, projPath);
       } else {
         resetEmptyWorkspace();
+        setActiveProjectPath(projPath);
       }
     } catch (err) {
-      setErrorMsg(String(err));
+      if (change.isCurrent()) { change.cancel(); setErrorMsg(String(err)); }
     }
   };
 
   const createProjectWithPhotos = async (projectName: string, chosen: string[]) => {
     if (!defaultParams || chosen.length === 0) return;
+    const change = beginSourceChange();
     try {
+      await change.ready;
+      if (!change.isCurrent()) return;
       const createdPath = await window.pixelmaster.createProject(projectName);
+      if (!change.isCurrent()) return;
       const uniquePaths = Array.from(new Set(chosen));
       const initialPhotos: PhotoRecord[] = uniquePaths.map((p) => ({
         path: p,
@@ -143,23 +143,13 @@ export function useProjectsAndPresets({
         curves: defaultCurves(),
         localCurves: {},
       }));
-      await window.pixelmaster
-        .saveProject(
-          createdPath,
-          JSON.stringify({ version: 2, current: 0, photos: initialPhotos }),
-        )
-        .catch(() => {});
-
-      resetEmptyWorkspace();
-      setActiveProjectPath(createdPath);
-      setPhotos(initialPhotos);
+      await window.pixelmaster.saveProject(createdPath, JSON.stringify({ version: 2, current: 0, photos: initialPhotos }));
+      if (!change.isCurrent()) return;
       setView('workspace');
-
-      await selectPhoto(0, initialPhotos);
-      loadThumbnailsQueue(initialPhotos, 280);
+      await selectPhoto(0, initialPhotos, createdPath);
       await refreshProjects();
     } catch (err) {
-      setErrorMsg(String(err));
+      if (change.isCurrent()) { change.cancel(); setErrorMsg(String(err)); }
     }
   };
 
@@ -192,16 +182,19 @@ export function useProjectsAndPresets({
 
   const handleCreateProject = async (rawName: string) => {
     if (!defaultParams) return;
+    const change = beginSourceChange();
     try {
+      await change.ready;
+      if (!change.isCurrent()) return;
       const name = rawName.trim() || `PixelMaster_${new Date().toISOString().slice(0, 10)}`;
       const createdPath = await window.pixelmaster.createProject(name);
+      if (!change.isCurrent()) return;
       resetEmptyWorkspace();
       setActiveProjectPath(createdPath);
-      setPhotos([]);
       setView('workspace');
       await refreshProjects();
     } catch (err) {
-      setErrorMsg(String(err));
+      if (change.isCurrent()) { change.cancel(); setErrorMsg(String(err)); }
     }
   };
 
@@ -219,37 +212,31 @@ export function useProjectsAndPresets({
   };
 
   const handleDeleteProject = async (projPath: string) => {
+    const change = editorStore.getState().activeProjectPath === projPath ? beginSourceChange() : null;
     try {
+      if (change) { await change.ready; if (!change.isCurrent()) return; }
       await window.pixelmaster.deleteProject(projPath);
-      if (activeProjectPath === projPath) {
-        invalidatePhoto();
+      if (change?.isCurrent() && editorStore.getState().activeProjectPath === projPath) {
+        resetEmptyWorkspace();
         setActiveProjectPath(null);
-        setPhotos([]);
-        setActiveIndex(-1);
-        setActiveMeta(null);
-        setAfterFrame(null);
       }
       await refreshProjects();
     } catch (err) {
-      setErrorMsg(String(err));
+      if (!change || change.isCurrent()) { change?.cancel(); setErrorMsg(String(err)); }
     }
   };
 
   const handleGoHome = async () => {
-    if (activeProjectPath) {
-      await window.pixelmaster
-        .saveProject(
-          activeProjectPath,
-          JSON.stringify({
-            version: 2,
-            current: photos.length > 0 ? Math.max(0, activeIndex) : -1,
-            photos,
-          }),
-        )
-        .catch(() => {});
+    const change = beginSourceChange();
+    try {
+      await change.ready;
+      if (!change.isCurrent()) return;
+      invalidatePhoto();
+      setView('home');
+      await refreshProjects();
+    } catch (err) {
+      if (change.isCurrent()) { change.cancel(); setErrorMsg(String(err)); }
     }
-    setView('home');
-    await refreshProjects();
   };
 
   const handleApplyPreset = async (presetPath: string) => {

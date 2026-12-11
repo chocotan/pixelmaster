@@ -43,6 +43,7 @@ struct ActiveOperation {
     stamp: OperationStamp,
     // Legacy NN/ROI APIs read this bool. Reset never clears an active request's flag.
     flag: Arc<AtomicBool>,
+    inference: pm_ai::inference_cancellation::InferenceCancellation,
 }
 #[derive(Clone, Default)]
 pub struct CancellationToken(
@@ -56,9 +57,10 @@ impl CancellationToken {
         self.0.store(true, Ordering::Release);
         let _ = self
             .1
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1));
         if let Some(active) = active.as_ref() {
             active.flag.store(true, Ordering::Release);
+            active.inference.cancel();
         }
     }
     pub fn reset(&self) {
@@ -146,23 +148,29 @@ impl CancellationToken {
             return Ok(OperationLease {
                 token: self.clone(),
                 outer: false,
+                _inference_scope: None,
             });
         }
         let stamp = submitted.unwrap_or_else(|| self.capture_locked());
         self.check_stamp_locked(&stamp)?;
+        let inference = pm_ai::inference_cancellation::InferenceCancellation::default();
+        let scope = inference.enter();
         *active = Some(ActiveOperation {
             stamp,
             flag: Arc::new(AtomicBool::new(false)),
+            inference,
         });
         Ok(OperationLease {
             token: self.clone(),
             outer: true,
+            _inference_scope: Some(scope),
         })
     }
 }
 pub(crate) struct OperationLease {
     token: CancellationToken,
     outer: bool,
+    _inference_scope: Option<pm_ai::inference_cancellation::InferenceScope>,
 }
 impl Drop for OperationLease {
     fn drop(&mut self) {

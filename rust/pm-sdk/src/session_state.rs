@@ -16,9 +16,15 @@ pub(crate) struct LoadedDocument {
     pub path: Option<PathBuf>,
     pub decoded: Option<Arc<pm_engine::DecodedImage>>,
     pub source_stamp: Option<(u64, std::time::SystemTime)>,
+    pub source_sha256: Option<[u8; 32]>,
+    pub custom_masks_digest: std::sync::Mutex<[u8; 32]>,
+    pub remove_ops_digest: [u8; 32],
+    pub has_unkeyed_auxiliary_state: bool,
+    pub dcp_content_sha256: Option<[u8; 32]>,
     pub raw_color_meta: Option<RawColorMeta>,
     pub analysis: Option<Arc<PhotoAnalysis>>,
     pub analysis_payload_key: Option<String>,
+    pub analysis_contract: Option<crate::execution::InstalledAnalysisContract>,
 }
 
 /// Capacity-bounded LRU cache for decoded photos so switching back and forth between
@@ -162,9 +168,18 @@ impl LoadedDocument {
         self.path = None;
         self.decoded = None;
         self.source_stamp = None;
+        self.source_sha256 = None;
+        *self
+            .custom_masks_digest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = [0; 32];
+        self.remove_ops_digest = [0; 32];
+        self.has_unkeyed_auxiliary_state = false;
+        self.dcp_content_sha256 = None;
         self.raw_color_meta = None;
         self.analysis = None;
         self.analysis_payload_key = None;
+        self.analysis_contract = None;
     }
 
     pub fn source_dimensions(&self) -> Result<(u32, u32)> {
@@ -185,10 +200,14 @@ pub(crate) struct RendererSyncState {
     pub dcp_cache: HashMap<String, Arc<DcpProfile>>,
     pub last_active_face: f32,
     pub last_geometry_sig: Vec<f32>,
+    pub geometry_body_support: Option<pm_ai::warp::BodySupportReport>,
     pub last_curves_sig: String,
-    pub last_local_curve_keys: Vec<u8>,
+    pub last_global_curves: Option<crate::types::CurveBank>,
+    pub last_local_curves: HashMap<u8, crate::types::CurveBank>,
     pub denoise_ready: Option<(u64, u64)>,
     pub base_preview_cache: Option<(String, u32, u32, Vec<u8>)>,
+    pub base_preview_artifact: Option<crate::execution::ArtifactId>,
+    pub last_params: Option<pm_engine::AdjustParams>,
 }
 
 impl Default for RendererSyncState {
@@ -201,10 +220,14 @@ impl Default for RendererSyncState {
             dcp_cache: HashMap::new(),
             last_active_face: -2.0,
             last_geometry_sig: Vec::new(),
+            geometry_body_support: None,
             last_curves_sig: String::new(),
-            last_local_curve_keys: Vec::new(),
+            last_global_curves: None,
+            last_local_curves: HashMap::new(),
             denoise_ready: None,
             base_preview_cache: None,
+            base_preview_artifact: None,
+            last_params: None,
         }
     }
 }
@@ -218,10 +241,13 @@ impl RendererSyncState {
         self.raw_owned.reset_for_photo();
         self.last_active_face = -2.0;
         self.last_geometry_sig.clear();
+        self.geometry_body_support = None;
         self.last_curves_sig.clear();
-        self.last_local_curve_keys.clear();
+        self.last_global_curves = None;
+        self.last_local_curves.clear();
         self.denoise_ready = None;
         self.base_preview_cache = None;
+        self.last_params = None;
     }
 
     /// Release all cached DCP profiles as well (used on `Session::close()`).
@@ -318,10 +344,10 @@ impl ManualToolsState {
         let (mut pad_l, mut pad_t, mut pad_r, mut pad_b) = (0u32, 0u32, 0u32, 0u32);
         if self.repair.is_active() {
             let (rl, rt, rr, rb) = self.repair.padding_for_region(ox, oy, w, h, full_w, full_h);
-            pad_l = pad_l.max(rl.min(384));
-            pad_t = pad_t.max(rt.min(384));
-            pad_r = pad_r.max(rr.min(384));
-            pad_b = pad_b.max(rb.min(384));
+            pad_l = pad_l.max(rl.min(896));
+            pad_t = pad_t.max(rt.min(896));
+            pad_r = pad_r.max(rr.min(896));
+            pad_b = pad_b.max(rb.min(896));
         }
         if self.liquify.is_active() {
             let (max_du, max_dv) = self.liquify.max_displacement_uv();

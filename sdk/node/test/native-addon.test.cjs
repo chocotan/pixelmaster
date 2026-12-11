@@ -33,9 +33,9 @@ test('real isolated default/wgpu NAPI closure (explicit local opt-in)', { skip: 
     for (const [suffix, frame] of [['native', a], ['wgpu', b]]) fs.writeFileSync(path.join(out, `${name}.${suffix}.rgba8`), frame.rgba);
     assert.ok(rgb <= 1 && alpha === 0 && psnr >= minimum, JSON.stringify(entry));
   }
-  const gpuConfig = { nativeAddonPath: addons.wgpu, renderBackend: 'wgpu', workerPath: path.join(run, 'worker-must-not-spawn'), cacheDir: null };
+  const gpuConfig = { nativeAddonPath: addons.wgpu, renderBackend: 'wgpu', cacheDir: null };
   await check('feature selection, explicit precedence and actual Vulkan identity', async () => {
-    const missing = new (require(addons.default).PixelMasterBridge)(JSON.stringify({ renderBackend: 'wgpu', workerPath: worker }));
+    const missing = new (require(addons.default).PixelMasterBridge)(JSON.stringify({ renderBackend: 'wgpu' }));
     try { await error('default-feature-wgpu', () => missing.probeBackend(), /wgpu-backend Cargo feature/); } finally { await missing.close(); }
     assert.throws(() => new native.PixelMasterBridge('{"renderBackend":"unknown"}'), /unknown variant/);
     const old = process.env.PM_RENDER_BACKEND;
@@ -48,10 +48,10 @@ test('real isolated default/wgpu NAPI closure (explicit local opt-in)', { skip: 
       process.env.PM_RENDER_BACKEND = 'wgpu';
       const environment = new native.PixelMasterBridge('{}');
       try { assert.match((await environment.probeBackend()).backend, /wgpu/); } finally { await environment.close(); }
-      const halide = new (require(addons.default).PixelMasterBridge)(JSON.stringify({ renderBackend: 'halide', backend: 'cpu', workerPath: worker }));
+      const halide = new (require(addons.default).PixelMasterBridge)(JSON.stringify({ renderBackend: 'halide', backend: 'cpu' }));
       try { report.defaultIdentity = await halide.probeBackend(); assert.equal(report.defaultIdentity.workerPath, worker); } finally { await halide.close(); }
       delete process.env.PM_RENDER_BACKEND;
-      const implicit = new (require(addons.default).PixelMasterBridge)(JSON.stringify({ backend: 'cpu', workerPath: worker }));
+      const implicit = new (require(addons.default).PixelMasterBridge)(JSON.stringify({ backend: 'cpu' }));
       try { report.implicitDefaultIdentity = await implicit.probeBackend(); assert.deepEqual(report.implicitDefaultIdentity, report.defaultIdentity); } finally { await implicit.close(); }
     } finally { if (old === undefined) delete process.env.PM_RENDER_BACKEND; else process.env.PM_RENDER_BACKEND = old; }
     const sdk = await PixelMaster.create(gpuConfig);
@@ -59,7 +59,7 @@ test('real isolated default/wgpu NAPI closure (explicit local opt-in)', { skip: 
   });
   for (const fixture of ['small-photo.jpg', 'raw-derived.png', 'transparent-photo.png']) {
     await check(`${fixture}: preview/region/crop/exposure/curves/custom mask/repair`, async () => {
-      const reference = await PixelMaster.create({ nativeAddonPath: addons.default, renderBackend: 'halide', backend: 'cpu', workerPath: worker, cacheDir: null });
+      const reference = await PixelMaster.create({ nativeAddonPath: addons.default, renderBackend: 'halide', backend: 'cpu', cacheDir: null });
       const candidate = await PixelMaster.create(gpuConfig);
       try {
         const file = path.join(run, 'fixtures', fixture), a = await reference.open(file);
@@ -136,7 +136,7 @@ test('real isolated default/wgpu NAPI closure (explicit local opt-in)', { skip: 
         photo.setAdjustments({ hdrEnabled: true, hdrMaxEv: 3, exposure: 2.25, sdrBrightness: 12, sdrContrast: 9 });
         const result = await photo.export({ path: path.join(out, `hdr-${name}.exr`) }); assert.ok(result.bytesWritten > 0);
         fs.writeFileSync(path.join(out, `hdr-${name}.recipe.json`), JSON.stringify(photo.getRecipe()));
-        const reference = await PixelMaster.create({ nativeAddonPath: addons.default, renderBackend: 'halide', backend: 'cpu', workerPath: worker, cacheDir: null });
+        const reference = await PixelMaster.create({ nativeAddonPath: addons.default, renderBackend: 'halide', backend: 'cpu', cacheDir: null });
         try { const source = await reference.open(photo.info.path); source.setRecipe(photo.getRecipe()); await source.export({ path: path.join(out, `hdr-${name}-native.exr`) }); }
         finally { await reference.close(); }
       }

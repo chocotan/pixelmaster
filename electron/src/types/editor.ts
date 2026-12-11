@@ -1,3 +1,30 @@
+import type {
+  GlobalHistogramRequest,
+  GlobalHistogramResult,
+  LocalOverlayRequest,
+  RenderVersion,
+  RenderViewportFrame,
+  RenderViewportRequest,
+  ViewportQuality,
+  ViewportRoi,
+  ViewportTextureRole,
+  ViewportVersion,
+  WarpGridOutput,
+} from '../../electron-src/renderProtocol';
+export type {
+  BodyFeatureSupport,
+  BodySupportReport,
+  LocalOverlayRequest,
+  GlobalHistogramRequest,
+  GlobalHistogramResult,
+  RenderViewportFrame,
+  RenderViewportRequest,
+  ViewportQuality,
+  ViewportRoi,
+  ViewportTextureRole,
+  ViewportVersion,
+  WarpGridOutput,
+} from '../../electron-src/renderProtocol';
 import type { ExportFormat, ExportJobInput } from '../../electron-src/exportTypes';
 export type { ExportFormat, ExportJobInput } from '../../electron-src/exportTypes';
 
@@ -126,6 +153,7 @@ export interface AdjustParams {
   retouchTextured: number;
   retouchNeutralGray: number;
   retouchBlemish: number;
+  retouchBlemishLegacy: number;
   retouchAcne: number;
   retouchSpot: number;
   retouchBlemishTexture: number;
@@ -454,6 +482,8 @@ export interface LoadedPhotoInfo {
   focal: string;
   exposureBias: number;
   asShotWb: number[] | null;
+  rawDenoiseReady?: boolean;
+  rawDenoiseUnavailableReason?: string | null;
   /** Analysis restored from the persistent cache for this photo, if any. */
   aiAnalysis?: AiAnalysisSummary | null;
 }
@@ -483,7 +513,46 @@ export interface AiAnalysisSummary {
   warnings: string[];
 }
 
-export interface RenderFrame {
+export interface RenderStageTimings extends Record<string, unknown> {
+  schedulerWaitMs?: number;
+  lockWaitMs: number;
+  prepareMs: number;
+  cacheKeyMs?: number;
+  cacheRestoreMs?: number;
+  cachePersistMs?: number;
+  l1Ms: number;
+  ortMs: number;
+  cpuComposeMs: number;
+  backendWallMs: number;
+  wgpuMs?: number | null;
+  l3TransferMs: number;
+  readbackMs?: number | null;
+  histogramMs: number;
+  totalNativeMs: number;
+  cacheStatus: string;
+  stageHits?: number;
+  stageMisses?: number;
+  draftEvictions?: number;
+  gpuHits?: number | null;
+  gpuDispatches?: number | null;
+  gpuDirtyMask?: number | null;
+  outputWidth?: number | null;
+  outputHeight?: number | null;
+  provider?: string | null;
+  deviceName?: string | null;
+}
+
+export interface LocalOverlayFrame extends RenderVersion {
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+  version?: number;
+  paramsJson?: string;
+  paramsGeometry?: AdjustParams;
+}
+
+export interface RenderFrame extends RenderVersion {
+  timings?: RenderStageTimings;
   width: number;
   height: number;
   rgba: Uint8Array;
@@ -494,11 +563,14 @@ export interface RenderFrame {
   histLuma: number[];
 }
 
-export interface RegionFrame {
+export interface RegionFrame extends RenderVersion {
+  timings?: RenderStageTimings;
   originX: number;
   originY: number;
   width: number;
   height: number;
+  pixelWidth?: number;
+  pixelHeight?: number;
   fullWidth: number;
   fullHeight: number;
   rgba: Uint8Array;
@@ -605,14 +677,51 @@ export interface ExportQueueSnapshot {
   } | null;
 }
 
+export type PhotoProgressStage =
+  | 'idle'
+  | 'proxy_visible'
+  | 'source_ready'
+  | 'analysis_ready'
+  | 'exact_preview_ready';
+
+export interface PrepProgressSnapshot {
+  projectEpoch: number;
+  running: boolean;
+  total: number;
+  completed: number;
+  skipped: number;
+  failed: number;
+  currentPhoto: string | null;
+}
+
+export interface SyncPrebakeSnapshot {
+  projectEpoch: number;
+  running: boolean;
+  mode: 'idle' | 'fastPalette' | 'fullPortrait';
+  total: number;
+  completed: number;
+}
+
+export interface EffectPyramidPreviewFrame {
+  maxEdge: number;
+  width: number;
+  height: number;
+  rgba: Uint8Array;
+}
+
 export interface PixelMasterElectronApi {
   getStartupPhoto(): Promise<string | null>;
+  getStartupPhotos?(): Promise<string[]>;
   probeBackend(): Promise<BackendInfo>;
   defaultParamsJson(): Promise<string>;
   loadPhoto(photoPath: string): Promise<LoadedPhotoInfo>;
   /** `force` re-runs the models and overwrites the cached analysis. */
   analyzePhoto(force?: boolean): Promise<AiAnalysisSummary>;
-  renderPreview(req: {
+  isViewportPortAttached?(): boolean;
+  requestViewportTransfer?(requestId: number, req: RenderViewportRequest): boolean;
+  renderViewport?(req: RenderViewportRequest): Promise<RenderViewportFrame>;
+  computeGlobalHistogram?(req: GlobalHistogramRequest): Promise<GlobalHistogramResult>;
+  renderPreview(req: RenderVersion & {
     paramsJson: string;
     curvesJson: string | null;
     localCurvesJson: string | null;
@@ -620,8 +729,9 @@ export interface PixelMasterElectronApi {
     maxHeight: number;
     neutralCompare: boolean;
     interactive?: boolean;
+    skipHistogram?: boolean;
   }): Promise<RenderFrame>;
-  renderRegion(req: {
+  renderRegion(req: RenderVersion & {
     paramsJson: string;
     curvesJson: string | null;
     localCurvesJson: string | null;
@@ -629,22 +739,23 @@ export interface PixelMasterElectronApi {
     originY: number;
     width: number;
     height: number;
+    outputWidth?: number;
+    outputHeight?: number;
     neutralCompare: boolean;
     interactive?: boolean;
   }): Promise<RegionFrame>;
-  getLocalOverlay(mask: number, semantic: number): Promise<{ width: number; height: number; rgba: Uint8Array } | null>;
+  getLocalOverlay(mask: number, semantic: number, request?: LocalOverlayRequest): Promise<LocalOverlayFrame | null>;
   applyCustomMasks(docJson: string, cropJson: string | null): Promise<boolean>;
   applyRemove(opJson: string): Promise<number>;
   liquifyCommand(cmdJson: string): Promise<string>;
-  liquifyFreezeOverlay(): Promise<{ width: number; height: number; rgba: Uint8Array } | null>;
+  liquifyFreezeOverlay(request: LocalOverlayRequest): Promise<LocalOverlayFrame | null>;
   liquifyWarpGrid(maxEdge?: number): Promise<{ width: number; height: number; data: Uint8Array } | null>;
-  liquifyBaseFrame(): Promise<{ width: number; height: number; rgba: Uint8Array } | null>;
   computeWarpGrid(req: {
     baseParamsJson: string;
     liveParamsJson: string;
     gridW?: number;
     gridH?: number;
-  }): Promise<{ width: number; height: number; data: Uint8Array } | null>;
+  }): Promise<WarpGridOutput | null>;
   repairCommand(cmdJson: string): Promise<string>;
   aiRemoveCommand(cmdJson: string): Promise<string>;
   autoStraighten(paramsJson: string): Promise<number>;
@@ -669,6 +780,51 @@ export interface PixelMasterElectronApi {
   importDcpProfileFiles(paths: string[]): Promise<DcpProfileInfo[]>;
   setDcpProfile(dcpPath: string | null, amount: number): Promise<boolean>;
   readThumbnail(photoPath: string, maxEdge?: number): Promise<string>;
+  prewarmStartupModels?(): Promise<boolean>;
+  scheduleRawWindow?(libraryPaths: string[], activeIndex: number): Promise<boolean>;
+  cancelRawWindow?(): Promise<boolean>;
+  loadEffectPyramidPreview?(req: {
+    photoPath: string;
+    paramsJson: string;
+    curvesJson: string | null;
+    localCurvesJson: string | null;
+    dcpProfilePath: string | null;
+    customMaskDigestHex?: string | null;
+    targetEpoch: number;
+    maxEdge: number;
+    hasAuxiliaryState?: boolean;
+  }): Promise<EffectPyramidPreviewFrame | null>;
+  syncPrebakeEnqueue?(req: {
+    projectEpoch: number;
+    sourceParamsJson: string;
+    sourceCurvesJson: string | null;
+    sourceLocalCurvesJson: string | null;
+    sourceDcpProfilePath: string | null;
+    hasCustomMasks: boolean;
+    hasManualTools: boolean;
+    targets: Array<{
+      photoPath: string;
+      targetEpoch: number;
+      paramsJson: string;
+      curvesJson: string | null;
+      localCurvesJson: string | null;
+      dcpProfilePath: string | null;
+      customMaskDigestHex?: string | null;
+      hasAuxiliaryState?: boolean;
+    }>;
+  }): Promise<SyncPrebakeSnapshot>;
+  syncPrebakeInvalidate?(photoPaths: string[]): Promise<number>;
+  syncPrebakeInvalidateProject?(): Promise<number>;
+  syncPrebakeGetState?(): Promise<SyncPrebakeSnapshot>;
+  prepStartProject?(req: {
+    projectEpoch: number;
+    photoPaths: string[];
+    includeAnalysis: boolean;
+  }): Promise<PrepProgressSnapshot>;
+  prepCancelProject?(): Promise<PrepProgressSnapshot>;
+  prepGetState?(): Promise<PrepProgressSnapshot>;
+  onPrepEvent?(cb: (snapshot: PrepProgressSnapshot) => void): () => void;
+  onSyncPrebakeEvent?(cb: (snapshot: SyncPrebakeSnapshot) => void): () => void;
   listProjects(): Promise<ProjectSummary[]>;
   createProject(name: string): Promise<string>;
   loadProject(projectPath: string): Promise<string>;

@@ -1,0 +1,185 @@
+//! Session construction, runtime hooks, cancellation and resource lifecycle.
+
+use crate::*;
+
+impl Session {
+    /// Construction is lazy. GPU creation/decoding happens on the first use.
+    pub fn new(config: SdkConfig) -> Result<Self> {
+        let config = config.normalize()?;
+        let cancel = CancellationToken::default();
+        let metrics_interceptor = Arc::new(SlowFrameMetricsInterceptor::default());
+        let mut interceptors = InterceptorChain::new();
+        interceptors.push(Arc::new(CancelGuardInterceptor::new(cancel.clone())));
+        interceptors.push(metrics_interceptor.clone());
+        let cache_hub = Arc::new(cache_hub::SessionCacheHub::new(config.cache_dir.as_deref()));
+        let materials = super::materials::MaterialServices::new(cache_hub.ram_budgets());
+        let retouch_pool = retouch::model_pool::RetouchModelPool::global();
+        retouch_pool.ensure_reclaim_hook(&cache_hub.gpu_coordinator());
+        let sync = RendererSyncState::default();
+        #[cfg(feature = "wgpu-backend")]
+        sync.raw_owned
+            .attach_external_disk_budget(cache_hub::spool_external_adapter(
+                cache_hub.spool_budget(),
+            ));
+        Ok(Self {
+            render_timings: RenderStageTimings::default(),
+            detailed_timings: DetailedRenderTimings::default(),
+            last_execution_contract: ExecutionContract::default(),
+            last_stage_records: Vec::new(),
+            lock_wait_ms: 0.0,
+            warmup: Default::default(),
+            config,
+            cache_hub,
+            materials,
+            retouch_pool,
+            last_pyramid_digest: None,
+            latest_recipe: None,
+            histogram_cache: None,
+            async_histogram: Arc::new(std::sync::Mutex::new(None)),
+            engine: None,
+            worker_path: String::new(),
+            doc: LoadedDocument::default(),
+            decoded_cache: DecodedLruCache::default(),
+            sync,
+            tools: ManualToolsState::default(),
+            cancel,
+            progress: None,
+            retouch: retouch::RetouchRuntime::default(),
+            retouch_revision: AtomicU64::new(0),
+            interceptors,
+            metrics_interceptor,
+            events: EventBus::new(),
+        })
+    }
+
+    pub fn add_interceptor(&mut self, interceptor: Arc<dyn RenderInterceptor>) {
+        self.interceptors.push(interceptor);
+    }
+
+    pub fn subscribe_events(&mut self, listener: runtime::events::EventListener) {
+        self.events.subscribe(listener);
+    }
+
+    pub fn set_vram_strategy(&mut self, strategy: Arc<dyn VramBudgetStrategy>) {
+        self.retouch.set_vram_strategy(strategy);
+    }
+
+    pub fn config(&self) -> &SdkConfig {
+        &self.config
+    }
+
+    pub fn cancellation_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+
+    /// Abort cache-owned model work before waiting for exclusive Session access.
+    pub fn model_work_cancellation_handle(&self) -> execution::ModelWorkCancellation {
+        self.materials.model_work_cancellation.clone()
+    }
+
+    /// Attach an optional GPU delta atlas bridge (e.g. `pm-gpu-engine::passes::RetouchCompositePass`)
+    /// so L2+L3 retouch compositing can stay on GPU without CPU roundtrips.
+    pub fn set_gpu_delta_atlas_bridge(&mut self, bridge: Option<Arc<dyn GpuDeltaAtlasBridge>>) {
+        self.retouch.set_gpu_bridge(bridge);
+    }
+
+    /// Execute a queued request using the stamp captured before waiting for this Session.
+    pub fn with_operation<T>(
+        &mut self,
+        stamp: OperationStamp,
+        op: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let _foreground = self.warmup.enter_with_gpu(self.cache_hub.gpu_coordinator());
+        let _lease = self.cancel.enter(Some(stamp))?;
+        op(self)
+    }
+
+    /// Supplied by the bridge after acquiring the Session lock.
+    pub fn set_lock_wait_ms(&mut self, ms: f64) {
+        self.lock_wait_ms = ms;
+    }
+
+    pub fn set_progress_handler(&mut self, handler: Option<ProgressHandler>) {
+        self.progress = handler;
+    }
+
+    pub(crate) fn notify(&self, operation: &str, stage: &str, fraction: f32) {
+        if let Some(handler) = &self.progress {
+            handler(Progress {
+                operation: operation.into(),
+                stage: stage.into(),
+                fraction,
+                cancellation_generation: Some(
+                    self.cancel.operation_stamp().cancellation_generation(),
+                ),
+            })
+        }
+    }
+
+    pub(crate) fn ensure_engine(&mut self) -> Result<&dyn RenderBackend> {
+        if self.engine.is_none() {
+            let (engine, path) = self.config.spawn()?;
+            #[cfg(feature = "wgpu-backend")]
+            engine.set_node_cache_coordinator(Some(self.materials.cache.clone()))?;
+            self.cache_hub
+                .update_gpu_device_identity(engine.backend_identity());
+            self.retouch_pool
+                .ensure_reclaim_hook(&self.cache_hub.gpu_coordinator());
+            self.engine = Some(engine);
+            self.worker_path = path;
+        }
+        self.engine.as_deref().context("SDK renderer unavailable")
+    }
+
+    pub fn probe_backend(&mut self) -> Result<BackendInfo> {
+        let _lease = self.cancel.enter(None)?;
+        let id = self.ensure_engine()?.backend_identity().clone();
+        Ok(BackendInfo {
+            backend: id.backend,
+            device_name: id.name,
+            worker_path: self.worker_path.clone(),
+            ptx_target: id.ptx_target,
+        })
+    }
+
+    /// Release native resources promptly; the session can subsequently open a photo again.
+    pub fn close(&mut self) {
+        self.warmup.invalidate();
+        self.cancel_retouch_preprocess();
+        self.engine = None;
+        self.doc.clear();
+        self.materials.close();
+        self.latest_recipe = None;
+        self.decoded_cache.clear();
+        self.sync.reset_all();
+        self.tools.reset_all();
+        self.retouch = retouch::RetouchRuntime::default();
+        self.histogram_cache = None;
+        *self
+            .async_histogram
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        self.last_stage_records.clear();
+        self.last_execution_contract = ExecutionContract::default();
+        self.detailed_timings = DetailedRenderTimings::default();
+    }
+
+    /// Reclaim idle retouch models and GPU staging/texture pools on 30s worker idle or VRAM pressure.
+    pub fn trim_idle_resources(&self, aggressive: bool) -> Result<bool> {
+        let gpu = self.cache_hub.gpu_coordinator();
+        let _unloaded = self.retouch_pool.unload_idle_models(gpu.as_ref());
+        if let Some(engine) = self.engine.as_ref() {
+            engine.trim_vram(aggressive)?;
+        }
+        Ok(true)
+    }
+
+    pub fn global_spool_budget(&self) -> Arc<pm_cache::SpoolBudget> {
+        Arc::clone(self.cache_hub.spool_budget())
+    }
+
+    pub fn gpu_budget_snapshot(&self) -> pm_render_contract::gpu_budget::GpuBudgetSnapshot {
+        use pm_render_contract::gpu_budget::GpuBudgetCoordinator;
+        self.cache_hub.gpu_coordinator().snapshot()
+    }
+}

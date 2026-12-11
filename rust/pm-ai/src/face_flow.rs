@@ -218,6 +218,173 @@ impl FaceFlowField {
         let r = &self.source_from_flow_rot;
         (r[0] * su + r[1] * sv, r[2] * su + r[3] * sv)
     }
+
+    /// Produce a median-despiked and Gaussian-smoothed copy of this flow field so
+    /// `face_smooth_flow` behaves strictly as a C² local detail residual without jagged islands.
+    pub fn smoothed_residual_field(&self) -> Self {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w < 3 || h < 3 || self.primary_xy.len() != w * h * 2 {
+            return self.clone();
+        }
+        // Cache by buffer identity + sample fingerprint so repeated `faceFluency` drags skip CPU blur.
+        let mut fp = (w as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (h as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (self.primary_xy.len() as u64);
+        let stride = (self.primary_xy.len() / 64).max(1);
+        let mut idx = 0usize;
+        while idx < self.primary_xy.len() {
+            fp = fp.rotate_left(7) ^ u64::from(self.primary_xy[idx].to_bits());
+            idx += stride;
+        }
+        let cache_key = (self.primary_xy.as_ptr() as usize, self.primary_xy.len(), fp);
+        static SMOOTH_CACHE: std::sync::OnceLock<std::sync::Mutex<Vec<((usize, usize, u64), Vec<f32>)>>> =
+            std::sync::OnceLock::new();
+        let cache = SMOOTH_CACHE.get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(4)));
+        if let Ok(guard) = cache.lock() {
+            if let Some((_, cached_xy)) = guard.iter().find(|(k, _)| *k == cache_key) {
+                return Self {
+                    width: self.width,
+                    height: self.height,
+                    flow_from_source: self.flow_from_source,
+                    source_from_flow_rot: self.source_from_flow_rot,
+                    primary_xy: cached_xy.clone(),
+                    subtle_xy: self.subtle_xy.clone(),
+                };
+            }
+        }
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4);
+        let rows_per = h.div_ceil(n_threads).max(1);
+
+        // 1. Parallel 3x3 median filter per component to suppress impulse spikes / isolated hot spots.
+        let mut median_xy = vec![0.0f32; w * h * 2];
+        let src_xy = &self.primary_xy;
+        std::thread::scope(|scope| {
+            for (chunk_idx, chunk) in median_xy.chunks_mut(rows_per * w * 2).enumerate() {
+                let y0 = chunk_idx * rows_per;
+                scope.spawn(move || {
+                    let mut win_u = [0.0f32; 9];
+                    let mut win_v = [0.0f32; 9];
+                    let chunk_rows = chunk.len() / (w * 2);
+                    for ly in 0..chunk_rows {
+                        let y = y0 + ly;
+                        let out_row = ly * w * 2;
+                        for x in 0..w {
+                            let mut k = 0usize;
+                            for dy in -1isize..=1 {
+                                let yy = (y as isize + dy).clamp(0, h as isize - 1) as usize;
+                                for dx in -1isize..=1 {
+                                    let xx = (x as isize + dx).clamp(0, w as isize - 1) as usize;
+                                    let idx = (yy * w + xx) * 2;
+                                    win_u[k] = src_xy[idx];
+                                    win_v[k] = src_xy[idx + 1];
+                                    k += 1;
+                                }
+                            }
+                            win_u.sort_by(f32::total_cmp);
+                            win_v.sort_by(f32::total_cmp);
+                            let out = out_row + x * 2;
+                            chunk[out] = win_u[4];
+                            chunk[out + 1] = win_v[4];
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Parallel separable Gaussian smoothing (radius = 6, sigma = 3.5 in 256x256 flow space).
+        const R: usize = 6;
+        const SIGMA: f32 = 3.5;
+        let mut kernel = [0.0f32; 2 * R + 1];
+        let mut ksum = 0.0f32;
+        for i in 0..=2 * R {
+            let d = i as f32 - R as f32;
+            let val = (-d * d / (2.0 * SIGMA * SIGMA)).exp();
+            kernel[i] = val;
+            ksum += val;
+        }
+        for v in &mut kernel {
+            *v /= ksum;
+        }
+
+        let mut tmp_xy = vec![0.0f32; w * h * 2];
+        std::thread::scope(|scope| {
+            let med_ref = &median_xy;
+            for (chunk_idx, chunk) in tmp_xy.chunks_mut(rows_per * w * 2).enumerate() {
+                let y0 = chunk_idx * rows_per;
+                scope.spawn(move || {
+                    let chunk_rows = chunk.len() / (w * 2);
+                    for ly in 0..chunk_rows {
+                        let y = y0 + ly;
+                        let in_row = y * w * 2;
+                        let out_row = ly * w * 2;
+                        for x in 0..w {
+                            let mut acc_u = 0.0f32;
+                            let mut acc_v = 0.0f32;
+                            for (ki, &kw) in kernel.iter().enumerate() {
+                                let xx = (x as isize + ki as isize - R as isize).clamp(0, w as isize - 1) as usize;
+                                let idx = in_row + xx * 2;
+                                acc_u += med_ref[idx] * kw;
+                                acc_v += med_ref[idx + 1] * kw;
+                            }
+                            let out = out_row + x * 2;
+                            chunk[out] = acc_u;
+                            chunk[out + 1] = acc_v;
+                        }
+                    }
+                });
+            }
+        });
+
+        let mut smooth_xy = vec![0.0f32; w * h * 2];
+        std::thread::scope(|scope| {
+            let tmp_ref = &tmp_xy;
+            for (chunk_idx, chunk) in smooth_xy.chunks_mut(rows_per * w * 2).enumerate() {
+                let y0 = chunk_idx * rows_per;
+                scope.spawn(move || {
+                    let chunk_rows = chunk.len() / (w * 2);
+                    for ly in 0..chunk_rows {
+                        let y = y0 + ly;
+                        let out_row = ly * w * 2;
+                        for x in 0..w {
+                            let mut acc_u = 0.0f32;
+                            let mut acc_v = 0.0f32;
+                            for (ki, &kw) in kernel.iter().enumerate() {
+                                let yy = (y as isize + ki as isize - R as isize).clamp(0, h as isize - 1) as usize;
+                                let idx = (yy * w + x) * 2;
+                                acc_u += tmp_ref[idx] * kw;
+                                acc_v += tmp_ref[idx + 1] * kw;
+                            }
+                            let out = out_row + x * 2;
+                            chunk[out] = acc_u;
+                            chunk[out + 1] = acc_v;
+                        }
+                    }
+                });
+            }
+        });
+
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == cache_key) {
+                guard.remove(pos);
+            } else if guard.len() >= 4 {
+                guard.remove(0);
+            }
+            guard.push((cache_key, smooth_xy.clone()));
+        }
+
+        Self {
+            width: self.width,
+            height: self.height,
+            flow_from_source: self.flow_from_source,
+            source_from_flow_rot: self.source_from_flow_rot,
+            primary_xy: smooth_xy,
+            subtle_xy: self.subtle_xy.clone(),
+        }
+    }
 }
 
 /// Closed-form 2D similarity fit (`dst = [a, -b; b, a] * src + [tx, ty]`).
@@ -307,6 +474,8 @@ pub struct FaceSlimFlow {
 }
 
 impl FaceSlimFlow {
+    pub(crate) fn from_session(session: Session) -> Self { Self { session } }
+
     pub fn new(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session(model_path)?;
         Ok(Self { session })
@@ -410,6 +579,8 @@ pub struct FaceSmoothFlow {
 }
 
 impl FaceSmoothFlow {
+    pub(crate) fn from_session(session: Session) -> Self { Self { session } }
+
     pub fn new(model_path: &str) -> Result<Self> {
         let session = crate::session::pm_session(model_path)?;
         Ok(Self { session })
@@ -528,6 +699,8 @@ pub struct BodySlimFlow {
 }
 
 impl BodySlimFlow {
+    pub(crate) fn from_session(session: Session) -> Self { Self { session } }
+
     pub fn new(model_path: &str) -> Result<Self> {
         Ok(Self {
             session: crate::session::pm_session(model_path)?,

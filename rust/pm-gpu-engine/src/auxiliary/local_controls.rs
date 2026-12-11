@@ -129,6 +129,10 @@ pub struct LocalControlsPass {
 }
 impl LocalControlsPass {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::new_cached(device, None)
+    }
+
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let buffer = |binding, uniform, size| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -183,7 +187,7 @@ impl LocalControlsPass {
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         Self { layout, pipeline }
     }

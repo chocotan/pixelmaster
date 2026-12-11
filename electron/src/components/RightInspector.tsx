@@ -41,6 +41,7 @@ const AiCreativeTab = React.lazy(() =>
 interface RightInspectorProps {
   params: AdjustParams;
   frame: RenderFrame | null;
+  globalHist?: { histR: number[]; histG: number[]; histB: number[]; histLuma: number[] } | null;
   originalHist?: { histR: number[]; histG: number[]; histB: number[]; histLuma: number[] } | null;
   hasPhoto: boolean;
   history?: EditorHistoryState;
@@ -122,6 +123,7 @@ const RAIL_ITEMS: Array<{
 export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
   params,
   frame,
+  globalHist = null,
   originalHist,
   hasPhoto,
   history,
@@ -209,6 +211,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                 curves={curves}
                 localCurves={localCurves}
                 frame={frame}
+                globalHist={globalHist}
                 originalHist={originalHist}
                 hasPhoto={hasPhoto}
                 pointPicking={pointPicking}

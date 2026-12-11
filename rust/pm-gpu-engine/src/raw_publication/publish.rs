@@ -41,7 +41,8 @@ impl PreparedRawSource<'_> {
         sidecars.accept_raw_analysis(self.portrait.take().unwrap());
         sidecars.rebind_raw_document(&source,pool);
         if let Some(mut old)=inner.source.replace(source) {old.release_mips(&mut inner.pool);}
-        SourceLineage{evidence:self.evidence.clone(),accepted:RawSourceStamp{content,auxiliary:self.expected.auxiliary},epoch:self.epoch.clone()}
+        SourceLineage{evidence:self.evidence.clone(),accepted:RawSourceStamp{content,auxiliary:self.expected.auxiliary},epoch:self.epoch.clone(),
+            source:self.material.clone(),reusable:None,proxy_cache:Mutex::new(self.proxy_cache.take())}
     }
 }
 impl Drop for PreparedRawSource<'_> {

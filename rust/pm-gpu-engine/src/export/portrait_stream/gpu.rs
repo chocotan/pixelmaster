@@ -41,23 +41,21 @@ pub(super) struct Upload {
     pub format: wgpu::TextureFormat,
     pub bytes: Vec<u8>,
 }
-pub(super) struct WindowGpu {
+pub(crate) struct WindowGpu {
     pipelines: HashMap<(String, String), wgpu::ComputePipeline>,
+    hlf_lut: Option<wgpu::Buffer>,
 }
 impl WindowGpu {
-    pub fn new(ctx: &GpuContext) -> Result<Self> {
+    pub fn new(ctx: &GpuContext, hlf: bool) -> Result<Self> {
         ctx.check()?;
-        ctx.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let result = (|| {
+        let result = ctx.with_validation_and_oom_scope("stream pipeline", |device, _| {
+            let cache = ctx.pipeline_cache();
             let mut pipelines = HashMap::new();
             for (name, source) in shader::actual_shader_sources()? {
-                let module = ctx
-                    .device
-                    .create_shader_module(wgpu::ShaderModuleDescriptor {
-                        label: Some(name),
-                        source: wgpu::ShaderSource::Wgsl(source.into()),
-                    });
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some(name),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
                 let names = if name.ends_with("_gather") {
                     &["gather"][..]
                 } else {
@@ -66,31 +64,29 @@ impl WindowGpu {
                 for entry in names {
                     pipelines.insert(
                         (name.into(), (*entry).into()),
-                        ctx.device
-                            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                                label: Some(entry),
-                                layout: None,
-                                module: &module,
-                                entry_point: Some(entry),
-                                compilation_options: Default::default(),
-                                cache: None,
-                            }),
+                        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                            label: Some(entry),
+                            layout: None,
+                            module: &module,
+                            entry_point: Some(entry),
+                            compilation_options: Default::default(),
+                            cache,
+                        }),
                     );
                 }
             }
-            Ok(Self { pipelines })
-        })();
-        let validation = pollster::block_on(ctx.device.pop_error_scope());
-        let oom = pollster::block_on(ctx.device.pop_error_scope());
-        ensure!(
-            validation.is_none() && oom.is_none(),
-            "stream pipeline error: {validation:?} {oom:?}"
-        );
-        ctx.check()?;
-        result
+            let hlf_lut=hlf.then(||device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label:Some("bounded stream exact HLF spline LUT"),
+                contents:bytemuck::cast_slice(crate::passes::portrait_beauty::hlf_math::packed_brightness_lut()),
+                usage:wgpu::BufferUsages::STORAGE,
+            }));
+            Ok(Self { pipelines, hlf_lut })
+        })?;
+        ctx.mark_pipeline_cache_dirty();
+        Ok(result)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn render(
+    pub(super) fn render(
         &self,
         ctx: &GpuContext,
         pool: &mut TexturePool,
@@ -152,8 +148,11 @@ impl WindowGpu {
         textures: &mut Vec<PoolTexture>,
     ) -> Result<Vec<Vec<u8>>> {
         check()?;
+        if module=="frequency" && matches!(entry,"mean_finish"|"reconstruct_byte") {
+            ensure!(address.windows[4][..2]==[0,0],"HLF global statistics table must retain origin zero");
+        }
         for u in uploads {
-            let bpp = if u.format == wgpu::TextureFormat::Rgba32Float {
+            let bpp = if matches!(u.format, wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba32Uint) {
                 16
             } else if u.format == wgpu::TextureFormat::Rgba16Float {
                 8
@@ -253,6 +252,10 @@ impl WindowGpu {
                 resource: b.as_entire_binding(),
             });
         }
+        if module=="frequency" && entry=="reconstruct_byte" {
+            let lut=self.hlf_lut.as_ref().context("HLF LUT was not admitted by stream budget")?;
+            entries.push(wgpu::BindGroupEntry {binding:14,resource:lut.as_entire_binding()});
+        }
         let gather = entry == "gather";
         let requests = gather.then(|| {
             ctx.device.create_buffer(&wgpu::BufferDescriptor {
@@ -284,10 +287,10 @@ impl WindowGpu {
                 .iter()
                 .map(|(_, f)| {
                     address.tile[2]
-                        * if *f == wgpu::TextureFormat::Rgba32Float {
-                            16
-                        } else {
-                            4
+                        * match *f {
+                            wgpu::TextureFormat::Rgba32Float | wgpu::TextureFormat::Rgba32Uint => 16,
+                            wgpu::TextureFormat::Rgba16Float => 8,
+                            _ => 4,
                         }
                 })
                 .collect()
@@ -312,7 +315,8 @@ impl WindowGpu {
             let mut pass = encoder.begin_compute_pass(&Default::default());
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, &bind, &[]);
-            pass.dispatch_workgroups(address.tile[2].div_ceil(8), address.tile[3].div_ceil(8), 1);
+            let groups=dispatch_grid(module,entry,[address.tile[2],address.tile[3]]);
+            pass.dispatch_workgroups(groups[0],groups[1],1);
         }
         if let Some(b) = &requests {
             encoder.copy_buffer_to_buffer(b, 0, &readbacks[0], 0, b.size());
@@ -356,6 +360,13 @@ impl WindowGpu {
         }
         check()?;
         Ok(result)
+    }
+}
+pub(super) fn dispatch_grid(module: &str, entry: &str, size: [u32;2]) -> [u32;2] {
+    match (module,entry) {
+        ("frequency","surface")=>[(size[0].div_ceil(32)*size[1]).div_ceil(32),1],
+        ("frequency","mean_finish")=>[1,1],
+        _=>size.map(|v|v.div_ceil(8)),
     }
 }
 #[cfg(test)]

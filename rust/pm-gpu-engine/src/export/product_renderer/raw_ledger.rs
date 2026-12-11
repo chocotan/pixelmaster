@@ -1,9 +1,9 @@
 //! Forward bounded export allocations to the existing RAW session's host AND disk owners.
-use super::{raster::private_path,Reservation};
+use super::raster::private_path;
 use crate::{export::portrait_checkpoint::{CheckpointLedger,CheckpointMemory},
     raw_publication::{RawHostBudget,RawHostReservation,RawPublicationBudget},
     aux::raw_denoise::image::RawDiskLease};
-use anyhow::{Context,Result};
+use anyhow::Result;
 use std::{path::{Path,PathBuf},sync::{Arc,Mutex}};
 struct DiskOwner {backing:Option<crate::private_spool::Backing>,lease:Option<Arc<dyn RawDiskLease>>}
 impl Drop for DiskOwner {
@@ -62,6 +62,7 @@ impl Drop for RawExportLedger {
 }
 #[cfg(test)]mod tests {
     use super::*;
+    use super::super::Reservation;
     #[test]fn unrelated_raw_runtime_and_export_use_one_actual_host_and_disk_budget()->Result<()> {
         let directory=std::env::current_dir()?.join(format!(".raw-export-ledger-{}",std::process::id()));std::fs::create_dir(&directory)?;
         let budget=RawPublicationBudget {host:RawHostBudget::new(65536+129),disk:crate::raw_publication::RawDiskQuota::new(128)};

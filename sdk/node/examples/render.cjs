@@ -5,7 +5,7 @@ const fs = require('node:fs');
   const [configFile, input, output] = process.argv.slice(2);
   if (!configFile || !input || !output) throw new Error('Usage: node render.cjs SDK_CONFIG.json INPUT OUTPUT.jpg');
   const config = JSON.parse(fs.readFileSync(configFile, 'utf8'));
-  for (const key of ['runtimeDir','workerPath','modelsDir','cacheDir','ortLibrary','nativeAddonPath']) {
+  for (const key of ['modelsDir','retouchModelsDir','cacheDir','ortLibrary','nativeAddonPath']) {
     if (config[key]) config[key] = path.resolve(path.dirname(configFile), config[key]);
   }
   const sdk = await PixelMaster.create(config);

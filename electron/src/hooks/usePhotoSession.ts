@@ -1,11 +1,11 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { isInteractionActive, observePointer } from '../state/interactionTrace';
 import type {
   AdjustParams,
   CurveBank,
   LoadedPhotoInfo,
   PhotoRecord,
-  RegionFrame,
-  RenderFrame,
+  RenderViewportFrame,
 } from '../types/editor';
 import { defaultCurves } from '../schema/controls';
 import {
@@ -14,22 +14,30 @@ import {
   type CustomMaskUiState,
 } from '../state/customMasks';
 import { createInitialHistory } from '../state/history';
-import { comparisonFrameKey } from '../state/comparisonFrame';
 import { photoPreviewCache } from '../state/photoPreviewCache';
 import { editorEventBus } from '../state/eventBus';
 import {
   defaultParamsForPhoto,
-  isRawPhotoPath,
+  hasAuxiliaryPhotoState,
+  isSdkCancellationError,
   putBoundedThumbnail,
 } from '../state/renderHelpers';
-import { editorActions, useEditorStore } from '../store/editorStore';
+import { editorActions, editorStore, useEditorStore } from '../store/editorStore';
+
+export interface SourceChange {
+  ready: Promise<void>;
+  isCurrent: () => boolean;
+  cancel: () => void;
+}
 
 export interface UsePhotoSessionOptions {
-  compareMode: 'none' | 'before' | 'split';
+  rendering: boolean;
+  afterFrame: import('../types/editor').RenderFrame | null;
+  paramsRef: React.MutableRefObject<AdjustParams | null>;
+  invalidateRecipeCaches: () => void;
+  compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
   photoEpoch: React.MutableRefObject<number>;
   nativeReadyEpoch: React.MutableRefObject<number>;
-  beforeRegionKeyRef: React.MutableRefObject<string | null>;
-  wantedBeforeKey: React.MutableRefObject<string | null>;
   dcpProfilePathRef: React.MutableRefObject<string | null>;
   dcpAmountTimer: React.MutableRefObject<number | null>;
   localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
@@ -39,33 +47,35 @@ export interface UsePhotoSessionOptions {
   setCustomMaskUi: (
     updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState),
   ) => void;
-  setAfterFrame: React.Dispatch<React.SetStateAction<RenderFrame | null>>;
-  setBeforeFrame: React.Dispatch<React.SetStateAction<RenderFrame | null>>;
-  setBeforeRegionFrame: React.Dispatch<React.SetStateAction<RegionFrame | null>>;
-  setRegionLoading: React.Dispatch<React.SetStateAction<boolean>>;
-  clearRegionTiles: () => void;
-  invalidateRenderPipeline: () => number;
+  markNativeReady?: (epoch: number, meta: LoadedPhotoInfo) => void;
+  invalidateRenderPipeline: (nextPhotoPath?: string | null, editedCacheEligible?: boolean) => number;
   resetManualToolsState: () => void;
+  flushManualTools: () => Promise<void>;
+  resumeManualTools: () => void;
   prepareBeforeFrame: (
     nextParams: AdjustParams,
     epoch: number,
     edge: number,
-  ) => Promise<RenderFrame>;
+    interactive?: boolean,
+  ) => Promise<RenderViewportFrame>;
   scheduleRender: (
     nextParams: AdjustParams,
     nextCurves: CurveBank,
     mode: 'none' | 'before' | 'split',
     nextLocalCurves?: Record<string, CurveBank>,
     settled?: boolean,
+    onSettled?: () => void,
   ) => void;
 }
 
 export function usePhotoSession({
-  compareMode,
+  rendering,
+  afterFrame,
+  paramsRef,
+  invalidateRecipeCaches,
+  compareModeRef,
   photoEpoch,
   nativeReadyEpoch,
-  beforeRegionKeyRef,
-  wantedBeforeKey,
   dcpProfilePathRef,
   dcpAmountTimer,
   localCurvesRef,
@@ -73,20 +83,51 @@ export function usePhotoSession({
   hoverPreviewSeqRef,
   setDcpProfilePath,
   setCustomMaskUi,
-  setAfterFrame,
-  setBeforeFrame,
-  setBeforeRegionFrame,
-  setRegionLoading,
-  clearRegionTiles,
+  markNativeReady,
   invalidateRenderPipeline,
   resetManualToolsState,
+  flushManualTools,
+  resumeManualTools,
   prepareBeforeFrame,
   scheduleRender,
 }: UsePhotoSessionOptions) {
   const defaultParams = useEditorStore((s) => s.defaultParams);
-  const photos = useEditorStore((s) => s.photos);
-  const activeIndex = useEditorStore((s) => s.activeIndex);
-  const activeProjectPath = useEditorStore((s) => s.activeProjectPath);
+  const activeMeta = useEditorStore((s) => s.activeMeta);
+  const photoLoading = useEditorStore((s) => s.photoLoading);
+  const autoAnalyzedEpochRef = useRef(-1);
+  const [autoAnalysisRetry,setAutoAnalysisRetry]=useState(0);
+  useEffect(()=>observePointer((active)=>{
+    if(!active && autoAnalyzedEpochRef.current!==photoEpoch.current)setAutoAnalysisRetry(value=>value+1);
+  }),[photoEpoch]);
+  const bootstrappedRef = useRef(false);
+  const sourceChangeSeqRef = useRef(0);
+  const sourceWorkRef = useRef<Promise<void>>(Promise.resolve());
+  const runSourceTask = useCallback(<T,>(run: () => Promise<T>): Promise<T> => {
+    const work = sourceWorkRef.current.then(run);
+    sourceWorkRef.current = work.then(() => {}, () => {});
+    return work;
+  }, []);
+  const beginSourceChange = useCallback((): SourceChange => {
+    const seq = ++sourceChangeSeqRef.current;
+    return {
+      isCurrent: () => seq === sourceChangeSeqRef.current,
+      cancel: () => {
+        if (seq === sourceChangeSeqRef.current && nativeReadyEpoch.current === photoEpoch.current) resumeManualTools();
+      },
+      ready: Promise.all([flushManualTools(), sourceWorkRef.current]).then(async () => {
+        if (seq !== sourceChangeSeqRef.current) return;
+        const current = editorStore.getState();
+        if (current.activeProjectPath) {
+          await window.pixelmaster.saveProject(current.activeProjectPath, JSON.stringify({
+            version: 2, current: current.activeIndex, photos: current.photos,
+          }));
+        }
+      }).catch((err) => {
+        if (seq === sourceChangeSeqRef.current && nativeReadyEpoch.current === photoEpoch.current) resumeManualTools();
+        throw err;
+      }),
+    };
+  }, [flushManualTools, resumeManualTools, nativeReadyEpoch, photoEpoch]);
   const {
     setView,
     setBackend,
@@ -107,14 +148,18 @@ export function usePhotoSession({
     setLoadingThumbUrl,
     setOverlayFrame,
     setAiSummary,
+    setAiBusy,
     setFaceThumbnails,
     setCanvasTool,
     setLiquifyStatus,
     setRepairStatus,
     setErrorMsg,
+    setPhotoStage,
+    setZoom,
+    setPan,
   } = editorActions;
-  const invalidatePhoto = useCallback(() => {
-    const epoch = invalidateRenderPipeline();
+  const invalidatePhoto = useCallback((nextPhotoPath?: string | null, editedCacheEligible = true) => {
+    const epoch = invalidateRenderPipeline(nextPhotoPath, editedCacheEligible);
     resetManualToolsState();
     setCanvasTool('none');
     setOverlayFrame(null);
@@ -125,28 +170,8 @@ export function usePhotoSession({
     return epoch;
   }, [invalidateRenderPipeline, resetManualToolsState, setCanvasTool, setOverlayFrame, dcpAmountTimer]);
 
-  const loadThumbnailsQueue = useCallback(
-    (items: PhotoRecord[], maxEdge = 280) => {
-      if (items.length === 0) return;
-      let cursor = 0;
-      const workers = Array.from({ length: Math.min(3, items.length) }, async () => {
-        while (cursor < items.length) {
-          const item = items[cursor++];
-          if (!item || thumbnailsRef.current[item.path]) continue;
-          try {
-            const url = await window.pixelmaster.readThumbnail(item.path, maxEdge);
-            setThumbnails((prev) => putBoundedThumbnail(prev, item.path, url));
-          } catch {
-            // ignore thumbnail failure
-          }
-        }
-      });
-      void Promise.all(workers);
-    },
-    [thumbnailsRef, setThumbnails],
-  );
-
   useEffect(() => () => {
+    sourceChangeSeqRef.current += 1;
     invalidatePhoto();
   }, [invalidatePhoto]);
 
@@ -168,19 +193,25 @@ export function usePhotoSession({
     [photoEpoch, setDcpDirs, setDcpProfiles],
   );
 
-  // Initial app bootstrap
+  const selectPhotoRef = useRef<(idx: number, listOverride?: PhotoRecord[], projectPath?: string | null) => Promise<void>>(async () => {});
+
+  // Initial app bootstrap (strictly one-shot; never re-run when state setters or scheduleRender update)
   useEffect(() => {
+    if (bootstrappedRef.current) return;
+    bootstrappedRef.current = true;
     const epoch = photoEpoch.current;
+    const sourceSeq = sourceChangeSeqRef.current;
     void (async () => {
       try {
-        const [defJson, info, presetList, projectList, startupPhoto] = await Promise.all([
+        const [defJson, info, presetList, projectList, startupPhoto, startupPhotos] = await Promise.all([
           window.pixelmaster.defaultParamsJson(),
           window.pixelmaster.probeBackend(),
           window.pixelmaster.listPresets(),
           window.pixelmaster.listProjects(),
           window.pixelmaster.getStartupPhoto(),
+          window.pixelmaster.getStartupPhotos?.() ?? Promise.resolve([]),
         ]);
-        if (epoch !== photoEpoch.current) return;
+        if (epoch !== photoEpoch.current || sourceSeq !== sourceChangeSeqRef.current) return;
         const parsed = JSON.parse(defJson) as AdjustParams;
         setDefaultParams(parsed);
         setParams(parsed);
@@ -199,37 +230,14 @@ export function usePhotoSession({
           }
         }
 
-        if (startupPhoto) {
+        const startupPaths = startupPhoto ? [startupPhoto] : startupPhotos;
+        if (startupPaths?.length) {
+          const initialPhotos: PhotoRecord[] = startupPaths.map((path) => ({
+            path, params: defaultParamsForPhoto(parsed, path), curves: defaultCurves(),
+            localCurves: {}, dcpProfilePath: null,
+          }));
           setView('workspace');
-          setPhotoLoading(true);
-          const initial: PhotoRecord = {
-            path: startupPhoto,
-            params: defaultParamsForPhoto(parsed, startupPhoto),
-            curves: defaultCurves(),
-            localCurves: {},
-            dcpProfilePath: null,
-          };
-          setPhotos([initial]);
-          setActiveIndex(0);
-          setDcpProfilePath(null);
-          if (isRawPhotoPath(startupPhoto)) {
-            void window.pixelmaster
-              .readThumbnail(startupPhoto, 1600)
-              .then((url) => {
-                if (epoch === photoEpoch.current) setLoadingThumbUrl(url);
-              })
-              .catch(() => {});
-          }
-          const meta = await window.pixelmaster.loadPhoto(startupPhoto);
-          if (epoch !== photoEpoch.current) return;
-          setActiveMeta(meta);
-          setAiSummary(meta.aiAnalysis ?? null);
-          void refreshDcpProfiles(meta);
-          setHistoryByPhoto({
-            [startupPhoto]: createInitialHistory(initial.params, initial.curves),
-          });
-          nativeReadyEpoch.current = epoch;
-          scheduleRender(initial.params, initial.curves, 'none', {});
+          await selectPhotoRef.current(0, initialPhotos);
         }
       } catch (err) {
         if (epoch === photoEpoch.current) setErrorMsg(String(err));
@@ -237,8 +245,10 @@ export function usePhotoSession({
     })();
   }, [
     scheduleRender,
+    prepareBeforeFrame,
     refreshDcpProfiles,
     setDcpProfilePath,
+    compareModeRef,
     photoEpoch,
     nativeReadyEpoch,
     setDefaultParams,
@@ -254,65 +264,80 @@ export function usePhotoSession({
     setLoadingThumbUrl,
     setActiveMeta,
     setAiSummary,
+    setPhotoStage,
+    setZoom,
+    setPan,
     setHistoryByPhoto,
     setErrorMsg,
   ]);
 
   const selectPhoto = useCallback(
-    async (idx: number, listOverride?: PhotoRecord[]) => {
-      const list = listOverride ?? photos;
-      const target = list[idx];
-      if (!target) return;
-      const epoch = invalidatePhoto();
-      const nextDcp = target.dcpProfilePath ?? null;
-      const restoredMaskUi: CustomMaskUiState = target.customMasks
-        ? {
-            ...(target.customMasks as CustomMaskUiState),
-            overlay: false,
-            layersViewOpen: false,
-            armedTool: 'none',
-          }
-        : createDefaultCustomMaskUiState();
-      const cachedPreview = photoPreviewCache.get(target.path);
-      editorEventBus.emit({
-        type: 'photo:selected',
-        photoPath: target.path,
-        cacheHit: Boolean(cachedPreview),
-      });
-      setActiveIndex(idx);
-      setActiveMeta(null);
-      setAfterFrame(cachedPreview ? cachedPreview.frame : null);
-      setPhotoLoading(!cachedPreview);
-      setLoadingThumbUrl(null);
-      if (!cachedPreview) {
-        void window.pixelmaster
-          .readThumbnail(target.path, 1600)
-          .then((url) => {
-            if (epoch === photoEpoch.current) setLoadingThumbUrl(url);
-          })
-          .catch(() => {});
-      }
-      setAiSummary(null);
-      setFaceThumbnails({});
-      hoverPreviewSeqRef.current += 1;
-      setOverlayFrame(null);
-      setBeforeFrame(null);
-      clearRegionTiles();
-      setBeforeRegionFrame(null);
-      setRegionLoading(false);
-      beforeRegionKeyRef.current = null;
-      setErrorMsg(null);
-      setParams(target.params);
-      setCurves(target.curves);
-      setLocalCurves(target.localCurves ?? {});
-      setCustomMaskUi(restoredMaskUi);
-      setDcpProfilePath(nextDcp);
-
+    async (idx: number, listOverride?: PhotoRecord[], projectPath?: string | null) => {
+      const beforeDrain = editorStore.getState().photos;
+      const targetPath = (listOverride ?? beforeDrain)[idx]?.path;
+      if (!targetPath) return;
+      const change = beginSourceChange();
+      let epoch = photoEpoch.current;
       try {
-        const meta = await window.pixelmaster.loadPhoto(target.path);
-        if (epoch !== photoEpoch.current) return;
+        await change.ready;
+        if (!change.isCurrent()) return;
+        const livePhotos = editorStore.getState().photos;
+        const list = listOverride ? listOverride.map(photo => {
+          const before = beforeDrain.find(item => item.path === photo.path);
+          const live = livePhotos.find(item => item.path === photo.path);
+          return before && live ? { ...photo,
+            ...(before.manualLiquify !== live.manualLiquify ? { manualLiquify: live.manualLiquify } : {}),
+            ...(before.manualRepair !== live.manualRepair ? { manualRepair: live.manualRepair } : {}),
+          } : photo;
+        }) : livePhotos;
+        const targetIndex = list.findIndex(photo => photo.path === targetPath);
+        const target = list[targetIndex];
+        if (!target) { resumeManualTools(); return; }
+        setPhotos(list);
+        if (projectPath !== undefined) editorActions.setActiveProjectPath(projectPath);
+        // Reset zoom/pan only after the old source has been saved.
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+        const nextDcp = target.dcpProfilePath ?? null;
+        const restoredMaskUi: CustomMaskUiState = target.customMasks
+          ? {
+              ...(target.customMasks as CustomMaskUiState),
+              overlay: false,
+              layersViewOpen: false,
+              armedTool: 'none',
+            }
+          : createDefaultCustomMaskUiState();
+        const hasCustomMasks = restoredMaskUi.active.some(Boolean) ||
+          restoredMaskUi.document.slots.some((slot) => slot.components.length > 0);
+        const editedCacheEligible = !hasAuxiliaryPhotoState(target);
+        epoch = invalidatePhoto(target.path, editedCacheEligible);
+        const cachedPreview = editedCacheEligible ? photoPreviewCache.get(target.path) : null;
+        editorEventBus.emit({
+          type: 'photo:selected',
+          photoPath: target.path,
+          cacheHit: Boolean(cachedPreview),
+        });
+        setActiveIndex(targetIndex);
+        setActiveMeta(null);
+        setPhotoLoading(true);
+        setPhotoStage('idle');
+        setLoadingThumbUrl(null);
+        setAiSummary(null);
+        setFaceThumbnails({});
+        hoverPreviewSeqRef.current += 1;
+        setOverlayFrame(null);
+        setErrorMsg(null);
+        setParams(target.params);
+        setCurves(target.curves);
+        setLocalCurves(target.localCurves ?? {});
+        setCustomMaskUi(restoredMaskUi);
+        setDcpProfilePath(nextDcp);
+
+        const meta = await runSourceTask(() => window.pixelmaster.loadPhoto(target.path));
+        if (epoch !== photoEpoch.current || !change.isCurrent()) return;
         setActiveMeta(meta);
         setAiSummary(meta.aiAnalysis ?? null);
+        setPhotoStage(meta.aiAnalysis ? 'analysis_ready' : 'source_ready');
         void refreshDcpProfiles(meta);
         setHistoryByPhoto((prev) =>
           prev[target.path]
@@ -320,24 +345,22 @@ export function usePhotoSession({
             : { ...prev, [target.path]: createInitialHistory(target.params, target.curves) },
         );
         if (nextDcp) {
-          await window.pixelmaster.setDcpProfile(nextDcp, target.params.profileAmount ?? 100);
-          if (epoch !== photoEpoch.current) return;
+          await runSourceTask(() => window.pixelmaster.setDcpProfile(nextDcp, target.params.profileAmount ?? 100));
+          if (epoch !== photoEpoch.current || !change.isCurrent()) return;
         }
-        const hasCustomMasks =
-          restoredMaskUi.active.some(Boolean) ||
-          restoredMaskUi.document.slots.some((s) => s.components.length > 0);
         if (hasCustomMasks) {
           const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
             restoredMaskUi.document,
             target.params.crop,
           );
-          await window.pixelmaster.applyCustomMasks(docJson, cropJson).catch(() => {});
+          await runSourceTask(() => window.pixelmaster.applyCustomMasks(docJson, cropJson));
+          if (epoch !== photoEpoch.current || !change.isCurrent()) return;
         }
         if (target.manualLiquify) {
-          const rawL = await window.pixelmaster
-            .liquifyCommand(JSON.stringify({ action: 'importState', state: target.manualLiquify }))
-            .catch(() => null);
-          if (rawL && epoch === photoEpoch.current) {
+          const rawL = await runSourceTask(() => window.pixelmaster
+            .liquifyCommand(JSON.stringify({ action: 'importState', state: target.manualLiquify })));
+          if (epoch !== photoEpoch.current || !change.isCurrent()) return;
+          if (rawL) {
             const st = JSON.parse(rawL);
             setLiquifyStatus({
               active: Boolean(st.active),
@@ -348,10 +371,10 @@ export function usePhotoSession({
           }
         }
         if (target.manualRepair) {
-          const rawR = await window.pixelmaster
-            .repairCommand(JSON.stringify({ action: 'importState', state: target.manualRepair }))
-            .catch(() => null);
-          if (rawR && epoch === photoEpoch.current) {
+          const rawR = await runSourceTask(() => window.pixelmaster
+            .repairCommand(JSON.stringify({ action: 'importState', state: target.manualRepair })));
+          if (epoch !== photoEpoch.current || !change.isCurrent()) return;
+          if (rawR) {
             const st = JSON.parse(rawR);
             setRepairStatus({
               active: Boolean(st.active),
@@ -361,64 +384,76 @@ export function usePhotoSession({
             });
           }
         }
-        if (epoch !== photoEpoch.current) return;
+        if (epoch !== photoEpoch.current || !change.isCurrent()) return;
+        markNativeReady?.(epoch, meta);
         nativeReadyEpoch.current = epoch;
-        if (compareMode !== 'none') {
-          const edge = 2560;
-          const key = comparisonFrameKey(epoch, target.params, edge, dcpProfilePathRef.current);
-          wantedBeforeKey.current = key;
-          void prepareBeforeFrame(target.params, epoch, edge).catch((err) => {
-            if (epoch === photoEpoch.current && wantedBeforeKey.current === key) {
-              setErrorMsg(String(err));
+        resumeManualTools();
+        const latestState = editorStore.getState();
+        const activeParams = latestState.params ?? target.params;
+        const activeCurves = latestState.curves ?? target.curves;
+        const activeLocalCurves = latestState.localCurves ?? target.localCurves ?? {};
+        // The controller owns startup cache/original/exact presentation as one versioned flow.
+        void scheduleRender(
+          activeParams,
+          activeCurves,
+          compareModeRef.current,
+          activeLocalCurves,
+          false,
+          () => {
+            if (epoch === photoEpoch.current && compareModeRef.current === 'none') {
+              const latest = editorStore.getState();
+              const latestParams = latest.params ?? activeParams;
+              void prepareBeforeFrame(latestParams, epoch, 2560, false).catch(() => {});
             }
-          });
-        }
-        // Render a fast draft first so photo switching clears `photoLoading` in ~150ms,
-        // then seamlessly settle full-resolution preview in the background.
-        void scheduleRender(target.params, target.curves, compareMode, target.localCurves ?? {}, false);
+          },
+        );
       } catch (err) {
-        if (epoch === photoEpoch.current) {
+        if (epoch === photoEpoch.current && change.isCurrent()) {
+          change.cancel();
           setPhotoLoading(false);
-          setErrorMsg(String(err));
+          if (!isSdkCancellationError(err)) setErrorMsg(String(err));
         }
       }
     },
     [
-      photos,
-      compareMode,
+      beginSourceChange,
+      runSourceTask,
+      resumeManualTools,
+      setPhotos,
+      compareModeRef,
       scheduleRender,
       prepareBeforeFrame,
+      markNativeReady,
       refreshDcpProfiles,
       invalidatePhoto,
       setCustomMaskUi,
       setDcpProfilePath,
       setActiveIndex,
       setActiveMeta,
-      setAfterFrame,
       setPhotoLoading,
+      setPhotoStage,
       setLoadingThumbUrl,
+      setThumbnails,
+      setZoom,
+      setPan,
       setAiSummary,
       setFaceThumbnails,
       setOverlayFrame,
-      setBeforeFrame,
-      setBeforeRegionFrame,
-      setRegionLoading,
       setErrorMsg,
       setParams,
       setCurves,
       setLocalCurves,
       setHistoryByPhoto,
-      clearRegionTiles,
       setLiquifyStatus,
       setRepairStatus,
       photoEpoch,
       nativeReadyEpoch,
-      beforeRegionKeyRef,
-      wantedBeforeKey,
       dcpProfilePathRef,
+      thumbnailsRef,
       hoverPreviewSeqRef,
     ],
   );
+  selectPhotoRef.current = selectPhoto;
 
   const refreshProjects = useCallback(async () => {
     try {
@@ -440,100 +475,149 @@ export function usePhotoSession({
   }, [setProjects, setThumbnails]);
 
   const importPhotoPaths = async (chosen: string[], enterWorkspace = true) => {
-    if (!defaultParams || !chosen.length) return;
+    const current = editorStore.getState();
+    if (!current.defaultParams || !chosen.length) return;
+    const existing = new Set(current.photos.map((p) => p.path));
+    const added: PhotoRecord[] = Array.from(new Set(chosen))
+      .filter((path) => !existing.has(path))
+      .map((path) => ({ path, params: defaultParamsForPhoto(current.defaultParams!, path),
+        curves: defaultCurves(), localCurves: {} }));
+    if (!added.length && current.activeIndex >= 0) return;
+    const nextPhotos = [...current.photos, ...added];
+    if (!nextPhotos.length) return;
     if (enterWorkspace) setView('workspace');
-    const existing = new Set(photos.map((p) => p.path));
-    const added: PhotoRecord[] = chosen
-      .filter((p) => !existing.has(p))
-      .map((p) => ({
-        path: p,
-        params: defaultParamsForPhoto(defaultParams, p),
-        curves: defaultCurves(),
-        localCurves: {},
+    await selectPhoto(current.activeIndex < 0 ? 0 : current.photos.length, nextPhotos);
+    const latest = editorStore.getState();
+    if (latest.activeProjectPath) {
+      await window.pixelmaster.saveProject(latest.activeProjectPath, JSON.stringify({
+        version: 2, current: latest.activeIndex, photos: latest.photos,
       }));
-    const nextPhotos = [...photos, ...added];
-    const nextIdx =
-      activeIndex < 0 && nextPhotos.length > 0
-        ? 0
-        : added.length > 0
-          ? photos.length
-          : activeIndex;
-    setPhotos(nextPhotos);
-
-    if (activeProjectPath) {
-      await window.pixelmaster
-        .saveProject(
-          activeProjectPath,
-          JSON.stringify({
-            version: 2,
-            current: nextPhotos.length > 0 ? Math.max(0, nextIdx) : -1,
-            photos: nextPhotos,
-          }),
-        )
-        .catch(() => {});
       void refreshProjects();
     }
-
-    if (activeIndex < 0 && nextPhotos.length > 0) {
-      await selectPhoto(0, nextPhotos);
-    } else if (added.length > 0) {
-      await selectPhoto(photos.length, nextPhotos);
-    }
-    loadThumbnailsQueue(added, 280);
   };
 
   const handleOpenPhotos = async (enterWorkspace = true) => {
-    const chosen = await window.pixelmaster.openPhotosDialog();
-    await importPhotoPaths(chosen, enterWorkspace);
+    try {
+      const chosen = await window.pixelmaster.openPhotosDialog();
+      await importPhotoPaths(chosen, enterWorkspace);
+    } catch (err) { setErrorMsg(String(err)); }
   };
 
   const handleOpenFolder = async (enterWorkspace = true) => {
-    const chosen = await window.pixelmaster.openPhotosFolderDialog();
-    await importPhotoPaths(chosen, enterWorkspace);
+    try {
+      const chosen = await window.pixelmaster.openPhotosFolderDialog();
+      await importPhotoPaths(chosen, enterWorkspace);
+    } catch (err) { setErrorMsg(String(err)); }
   };
 
   const handleRemovePhoto = async (idx: number) => {
-    const nextPhotos = photos.filter((_, i) => i !== idx);
-    let nextIdx = activeIndex;
-    if (nextPhotos.length === 0) nextIdx = -1;
-    else if (idx === activeIndex) nextIdx = Math.min(idx, nextPhotos.length - 1);
-    else if (idx < activeIndex) nextIdx = activeIndex - 1;
-
-    setPhotos(nextPhotos);
-    if (activeProjectPath) {
-      await window.pixelmaster
-        .saveProject(
-          activeProjectPath,
-          JSON.stringify({ version: 2, current: nextIdx, photos: nextPhotos }),
-        )
-        .catch(() => {});
-      void refreshProjects();
-    }
-
-    if (nextIdx >= 0) {
-      await selectPhoto(nextIdx, nextPhotos);
-    } else {
-      invalidatePhoto();
-      setActiveIndex(-1);
-      setActiveMeta(null);
-      setAfterFrame(null);
-      setBeforeFrame(null);
-      setOverlayFrame(null);
-      setAiSummary(null);
-      setFaceThumbnails({});
-      setCustomMaskUi(createDefaultCustomMaskUiState());
-      if (defaultParams) {
-        setParams(structuredClone(defaultParams));
-        setCurves(defaultCurves());
-        setLocalCurves({});
-        localCurvesRef.current = {};
+    const removedPath = editorStore.getState().photos[idx]?.path;
+    if (!removedPath) return;
+    const change = beginSourceChange();
+    try {
+      await change.ready;
+      if (!change.isCurrent()) return;
+      const current = editorStore.getState();
+      const removedIndex = current.photos.findIndex(photo => photo.path === removedPath);
+      if (removedIndex < 0) { resumeManualTools(); return; }
+      const activePath = current.photos[current.activeIndex]?.path;
+      const nextPhotos = current.photos.filter(photo => photo.path !== removedPath);
+      const nextIdx = activePath === removedPath
+        ? Math.min(removedIndex, nextPhotos.length - 1)
+        : nextPhotos.findIndex(photo => photo.path === activePath);
+      editorActions.bumpTargetEpochs([removedPath]);
+      void window.pixelmaster?.syncPrebakeInvalidate?.([removedPath]).catch(() => {});
+      if (nextIdx >= 0) {
+        await selectPhoto(nextIdx, nextPhotos);
+      } else {
+        invalidatePhoto();
+        setPhotos(nextPhotos);
+        setActiveIndex(-1);
+        setActiveMeta(null);
+        setOverlayFrame(null);
+        setAiSummary(null);
+        setFaceThumbnails({});
+        setCustomMaskUi(createDefaultCustomMaskUiState());
+        if (defaultParams) {
+          setParams(structuredClone(defaultParams));
+          setCurves(defaultCurves());
+          setLocalCurves({});
+          localCurvesRef.current = {};
+        }
       }
+      const latest = editorStore.getState();
+      if (latest.activeProjectPath) {
+        await window.pixelmaster.saveProject(latest.activeProjectPath, JSON.stringify({
+          version: 2, current: latest.activeIndex, photos: latest.photos,
+        }));
+        void refreshProjects();
+      }
+    } catch (err) {
+      if (change.isCurrent()) setErrorMsg(String(err));
     }
   };
 
+  const hasAfterFrame = afterFrame !== null;
+  useEffect(() => {
+    const epoch = photoEpoch.current;
+    if (
+      !activeMeta ||
+      photoLoading ||
+      rendering ||
+      isInteractionActive() ||
+      !hasAfterFrame ||
+      nativeReadyEpoch.current !== epoch ||
+      activeMeta.aiAnalysis?.hasMasks ||
+      autoAnalyzedEpochRef.current === epoch
+    ) {
+      return;
+    }
+    autoAnalyzedEpochRef.current = epoch;
+    setAiBusy(true);
+    void window.pixelmaster
+      .analyzePhoto(false)
+      .then((summary) => {
+        if (epoch !== photoEpoch.current) return;
+        setAiSummary(summary);
+        setPhotoStage('analysis_ready');
+        invalidateRecipeCaches();
+        const state = editorStore.getState();
+        const curParams = paramsRef.current ?? state.params;
+        // Native beauty, geometry and local masks all depend on the newly installed analysis.
+        if(curParams)scheduleRender(curParams,state.curves,compareModeRef.current,localCurvesRef.current,!isInteractionActive());
+      })
+      .catch((error) => {
+        if(epoch===photoEpoch.current && isSdkCancellationError(error)) {
+          autoAnalyzedEpochRef.current=-1;
+          setAutoAnalysisRetry(value=>value+1);
+        }
+        // Silent background auto-analysis; manual Analyze button surfaces explicit errors if needed.
+      })
+      .finally(() => {
+        if (epoch === photoEpoch.current) {
+          setAiBusy(false);
+        }
+      });
+  }, [
+    autoAnalysisRetry,
+    paramsRef,
+    invalidateRecipeCaches,
+    compareModeRef,
+    activeMeta,
+    photoLoading,
+    rendering,
+    hasAfterFrame,
+    nativeReadyEpoch,
+    photoEpoch,
+    setAiBusy,
+    setAiSummary,
+    localCurvesRef,
+    scheduleRender,
+  ]);
+
   return {
     invalidatePhoto,
-    loadThumbnailsQueue,
+    beginSourceChange,
     refreshDcpProfiles,
     selectPhoto,
     refreshProjects,

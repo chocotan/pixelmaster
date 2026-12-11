@@ -78,24 +78,30 @@ impl super::WgpuBackend {
         let portrait=super::wgpu_params::portrait::pack(&params)?;
         let native_hdr=hdr.then(||NativeHdrParams::new(params.hdr_enabled,params.hdr_max_ev,true,
             [params.sdr_brightness,params.sdr_contrast,params.sdr_highlights,params.sdr_shadows,params.sdr_whites,params.sdr_clarity])).transpose()?;
-        self.engine.with_export_resources(request.ledger,|resources| {
+        let admitted = std::cell::Cell::new(false);
+        let backend_snapshot = |n: &pm_gpu_engine::revision_snapshot::GpuRevisionWitness| {
             use crate::backend::snapshot::{BackendRevisionSnapshot,AcceptedGraphNode,WgpuSidecarSnapshot};
-            let n=&resources.witness;let s=&n.sidecars;
-            let points=state.curves.channels.iter().map(Vec::len).sum::<usize>()
-                +state.local_curves.banks.iter().flat_map(|b|b.channels.iter()).map(Vec::len).sum::<usize>();
-            let _snapshot_host=Reservation::new(resources.ledger.clone(),CheckpointMemory {
-                host_bytes:n.graph_keys.len()as u64*std::mem::size_of::<AcceptedGraphNode>()as u64
-                    +state.local_curves.banks.len()as u64*std::mem::size_of::<[Vec<(f32,f32)>;4]>()as u64+points as u64*8,
-                ..Default::default()})?;
-            let actual=BackendRevisionSnapshot::Wgpu {source_content:n.source_content,sidecars:WgpuSidecarSnapshot {
+            let s=&n.sidecars;
+            BackendRevisionSnapshot::Wgpu {source_content:n.source_content,sidecars:WgpuSidecarSnapshot {
                 source:s.source,mask_bank:s.mask_bank,ai_mask:s.ai_mask,portrait_mask:s.portrait_mask,active_face:s.active_face,
                 geometry:s.geometry,local_curve:s.local_curve,repair:s.repair,repair_strength_bits:s.repair_strength_bits,
                 analysis_key:s.analysis_key,statistics_key:s.statistics_key.map(|k|(k.source_id,k.source_revision,k.source_analysis_revision,k.mask_revision,k.semantic_revision,k.active_face,k.denoise_bits)),
                 custom_key:s.custom_key.map(|k|(k.source_id,k.source_revision,k.mask_revision,k.semantic_revision,k.controls_hash)),local_data_key:s.local_data_key},
                 accepted_graph:n.graph_keys.iter().map(|k|AcceptedGraphNode {node:k.node as u8,upstream:k.upstream,parameters:k.parameters,sidecars:k.sidecars,
                     roi:[k.roi.origin_x,k.roi.origin_y,k.roi.width,k.roi.height,k.roi.canvas_width,k.roi.canvas_height,k.roi.mip]}).collect(),
-                curves:state.curves.channels.clone(),local_curves:state.local_curves.banks.iter().map(|b|b.channels.clone()).collect(),raw_amount:state.raw_amount};
-            request.current.validate_backend(&actual)?;
+                curves:state.curves.channels.clone(),local_curves:state.local_curves.banks.iter().map(|b|b.channels.clone()).collect(),raw_amount:state.raw_amount}
+        };
+        self.engine.with_export_resources(request.ledger,|resources| {
+            use crate::backend::snapshot::AcceptedGraphNode;
+            let n=&resources.witness;
+            let points=state.curves.channels.iter().map(Vec::len).sum::<usize>()
+                +state.local_curves.banks.iter().flat_map(|b|b.channels.iter()).map(Vec::len).sum::<usize>();
+            let _snapshot_host=Reservation::new(resources.ledger.clone(),CheckpointMemory {
+                host_bytes:n.graph_keys.len()as u64*std::mem::size_of::<AcceptedGraphNode>()as u64
+                    +state.local_curves.banks.len()as u64*std::mem::size_of::<[Vec<(f32,f32)>;4]>()as u64+points as u64*8,
+                ..Default::default()})?;
+            request.current.validate_backend(&backend_snapshot(n))?;
+            admitted.set(true);
             if resources.source.is_f32() && state.raw_amount.is_none() {
                 request.source_owner.context("reader-backed source requires its actual sealed source owner")?.require(&resources.witness,&resources.ledger)?;
             }
@@ -110,7 +116,7 @@ impl super::WgpuBackend {
                     let revision=pm_gpu_engine::graph::node::fingerprint(&format!("{:?}{:?}{:?}",request.snapshot,params,request.format)).max(1);
                     render_bounded_export(&job,request.snapshot,&current,source,renderer,revision,request.target,request.format)
                 })
-        })
+        }).map_err(|error| crate::backend::export_file::bind_retry_witness(error, admitted.get(), backend_snapshot))
     }
 }
 impl TransactionalEncoder for BoundedFileEncoder {

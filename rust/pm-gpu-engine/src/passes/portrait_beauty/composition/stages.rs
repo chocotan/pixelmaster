@@ -7,6 +7,8 @@ pub enum TextureRef {Original,Mask,Fields,Occupancy,Output,Image(usize),Write(us
 pub struct Compute {
     pub module:&'static str,pub entry:&'static str,pub textures:Vec<(u32,TextureRef)>,
     pub uniform_binding:u32,pub uniform:Vec<u8>,pub table:bool,pub workgroups:[u32;2],
+    /// Exact binary64-derived resize coefficients, charged with the stage buffers.
+    pub data:Vec<u8>,
 }
 #[derive(Clone,Debug)]
 pub enum Operation {
@@ -18,14 +20,14 @@ pub enum Operation {
 pub(super) fn uniform(size:[u32;2],controls:[f32;4],extra:&[u8])->Vec<u8> {
     let mut bytes=bytemuck::cast_slice(&[size[0],size[1],0,0]).to_vec();bytes.extend_from_slice(bytemuck::cast_slice(&controls));bytes.extend_from_slice(extra);bytes
 }
-pub(super) fn build(plan:&mut CompositionPlan)->Result<()> {
+pub(super) fn build(plan:&mut CompositionPlan,force_references:bool)->Result<()> {
     use TextureRef::*;
     let p=plan.params;let size=plan.size;let groups=size.map(|v|v.div_ceil(8));
     let refs=std::array::from_fn(|i|plan.byte(["original bytes","native masks","reference horizontal","reference temporary","original fine","original coarse","original regional","original wide"][i]));plan.refs=refs;
     let [src,masks,_,_,fine,coarse,regional,wide]=refs;
     plan.compute("prepare","prepare",vec![(0,Original),(1,Mask),(2,Fields),(3,Occupancy),(11,Write(src)),(12,Write(masks))],15,uniform(size,[0.;4],&[0;16]),false,groups);
     let needs_refs=[p.smooth[0],p.smooth[2],p.smooth[3],p.repair[0],p.repair[1],p.repair[2],p.unify[0],p.unify[1]].iter().any(|v|*v>0.);
-    if needs_refs {
+    if needs_refs || force_references {
         let reference=SurfacePlan::references(size[0],size[1],super::super::resource_plan::MaskCoverage::Present)?;
         for stage in reference.stages.iter().skip(1) {
             let mut bindings=match stage.entry {

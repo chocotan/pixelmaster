@@ -1,7 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Info, RotateCcw } from 'lucide-react';
+import {
+  beginEdit,
+  beginInteraction,
+  cancelEdit,
+  commitEdit,
+  isPointerActive,
+  setPointerActive,
+  updateEdit,
+  type InteractionTrigger,
+} from '../state/interactionTrace';
 
 interface ResetSliderProps {
+  field?: string;
   label: string;
   value: number;
   min: number;
@@ -23,6 +34,7 @@ interface ResetSliderProps {
 }
 
 export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
+  field,
   label,
   value,
   min,
@@ -49,6 +61,12 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
   const lastResetAtRef = useRef(0);
   const rafIdRef = useRef<number | null>(null);
   const pendingValRef = useRef<number | null>(null);
+  const pendingInputAtRef = useRef<number | undefined>(undefined);
+  const dragValueRef = useRef<number | null>(null);
+  const activeTxIdRef = useRef<number | null>(null);
+  const pointerHeldRef = useRef(false);
+  const initialValRef = useRef<number>(value);
+  const hasChangedInTxRef = useRef(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -58,32 +76,104 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
         cancelAnimationFrame(rafIdRef.current);
         rafIdRef.current = null;
       }
+      if (activeTxIdRef.current !== null) {
+        cancelEdit(activeTxIdRef.current);
+        activeTxIdRef.current = null;
+      }
+      if (pointerHeldRef.current) {
+        pointerHeldRef.current = false;
+        setPointerActive(false);
+      }
     };
   }, []);
+
+  const ensureTx = (trigger: InteractionTrigger): number => {
+    if (activeTxIdRef.current === null) {
+      initialValRef.current = value;
+      hasChangedInTxRef.current = false;
+      activeTxIdRef.current = beginEdit(trigger, label, field, value);
+    } else if (trigger === 'pointer_down') {
+      setPointerActive(true);
+    }
+    return activeTxIdRef.current;
+  };
 
   const displayValue = dragValue ?? value;
   const span = Math.max(max - min, 1e-6);
   const pct = Math.min(100, Math.max(0, ((displayValue - min) / span) * 100));
-  const defPct = Math.min(100, Math.max(0, ((defaultValue - min) / span) * 100));
+  const originPct = Math.min(100, Math.max(0, (-min / span) * 100));
   const changed = isModified ?? Math.abs(displayValue - defaultValue) > Math.max(step * 0.25, 1e-4);
 
-  const flushDragCommit = (finalVal: number) => {
+  const flushDragCommit = (finalVal: number, keyboard = false) => {
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
     }
+    const txId = activeTxIdRef.current;
+    const wasPointerHeld = pointerHeldRef.current;
+    pointerHeldRef.current = false;
+    const hasDragChange = hasChangedInTxRef.current || pendingValRef.current !== null || dragValueRef.current !== null;
+    if (!hasDragChange) {
+      if (txId !== null) {
+        cancelEdit(txId);
+        activeTxIdRef.current = null;
+      } else if (wasPointerHeld) {
+        setPointerActive(false);
+      }
+      return;
+    }
+    activeTxIdRef.current = null;
+    hasChangedInTxRef.current = false;
     pendingValRef.current = null;
+    dragValueRef.current = null;
     setDragValue(null);
-    onChangeRef.current(finalVal, true);
+    const trigger: InteractionTrigger = keyboard ? 'drag_input' : 'pointer_up';
+    const commitTrace = txId !== null
+      ? commitEdit(txId, finalVal, trigger)
+      : beginInteraction(trigger, label, field);
+    if (txId === null && wasPointerHeld) setPointerActive(false);
+    if (commitTrace !== undefined) {
+      onChangeRef.current(finalVal, true);
+    }
+  };
+
+  const cancelDrag = () => {
+    if (rafIdRef.current !== null) {
+      cancelAnimationFrame(rafIdRef.current);
+      rafIdRef.current = null;
+    }
+    const txId = activeTxIdRef.current;
+    const wasPointerHeld = pointerHeldRef.current;
+    pointerHeldRef.current = false;
+    const hadChange = hasChangedInTxRef.current || dragValueRef.current !== null;
+    const revertVal = initialValRef.current;
+    activeTxIdRef.current = null;
+    hasChangedInTxRef.current = false;
+    pendingValRef.current = null;
+    dragValueRef.current = null;
+    setDragValue(null);
+    if (txId !== null) cancelEdit(txId);
+    else if (wasPointerHeld) setPointerActive(false);
+    if (hadChange) onChangeRef.current(revertVal, false);
   };
 
   const triggerReset = () => {
     if (disabled) return;
+    if (activeTxIdRef.current !== null) {
+      cancelEdit(activeTxIdRef.current);
+      activeTxIdRef.current = null;
+    }
+    const wasPointerHeld = pointerHeldRef.current;
+    pointerHeldRef.current = false;
+    hasChangedInTxRef.current = false;
+    beginInteraction('click_reset', label, field);
+    if (wasPointerHeld) setPointerActive(false);
     if (rafIdRef.current !== null) {
       cancelAnimationFrame(rafIdRef.current);
       rafIdRef.current = null;
     }
     pendingValRef.current = null;
+    dragValueRef.current = null;
     setDragValue(null);
     lastResetAtRef.current = Date.now();
     suppressNextChangeRef.current = false;
@@ -112,6 +202,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
     setEditing(false);
     const parsed = Number.parseFloat(draft.replace(/[^\d.+-]/g, ''));
     if (Number.isFinite(parsed)) {
+      beginInteraction('drag_input', label, field);
       onChange(Math.min(max, Math.max(min, parsed)), true);
     }
   };
@@ -121,7 +212,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
     : undefined;
 
   return (
-    <div className={`group py-1 select-none ${disabled ? 'opacity-50' : ''}`}>
+    <div data-feature-key={field} data-feature-kind="slider" data-feature-label={label} data-feature-default={defaultValue} className={`group py-1 select-none ${disabled ? 'opacity-50' : ''}`}>
       <div
         className="flex items-center justify-between text-[11px] leading-tight mb-1"
         onDoubleClick={handleDoubleClickReset}
@@ -227,8 +318,8 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
             <div
               className="absolute top-0 bottom-0 bg-pm-text-1/80"
               style={{
-                left: `${Math.min(pct, defPct)}%`,
-                width: `${Math.abs(pct - defPct)}%`,
+                left: `${Math.min(pct, originPct)}%`,
+                width: `${Math.abs(pct - originPct)}%`,
               }}
             />
           )}
@@ -240,6 +331,27 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
           step={step}
           value={displayValue}
           disabled={disabled}
+          aria-label={label}
+          onPointerDownCapture={(e) => {
+            if (disabled) return;
+            if (e.detail >= 2) {
+              suppressNextChangeRef.current = true;
+              return;
+            }
+            pointerHeldRef.current = true;
+            ensureTx('pointer_down');
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+          }}
+          onPointerUp={(e) => {
+            if (e.detail >= 2 || suppressNextChangeRef.current) return;
+            flushDragCommit(Number.parseFloat(e.currentTarget.value));
+          }}
+          onPointerCancel={(e) => flushDragCommit(Number.parseFloat(e.currentTarget.value))}
+          onLostPointerCapture={() => {
+            if (!pointerHeldRef.current) return;
+            pointerHeldRef.current = false;
+            if (activeTxIdRef.current === null) setPointerActive(false);
+          }}
           onMouseDown={(e) => {
             if (e.detail >= 2) {
               suppressNextChangeRef.current = true;
@@ -247,15 +359,20 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
           }}
           onChange={(e) => {
             if (!suppressNextChangeRef.current) {
+              ensureTx('drag_input');
+              hasChangedInTxRef.current = true;
               const nextVal = Number.parseFloat(e.target.value);
+              dragValueRef.current = nextVal;
               setDragValue(nextVal);
               pendingValRef.current = nextVal;
+              pendingInputAtRef.current = performance.now();
               if (rafIdRef.current === null) {
                 rafIdRef.current = requestAnimationFrame(() => {
                   rafIdRef.current = null;
                   if (pendingValRef.current !== null) {
                     const v = pendingValRef.current;
                     pendingValRef.current = null;
+                    updateEdit(activeTxIdRef.current ?? undefined, v, 'drag_input', pendingInputAtRef.current);
                     onChangeRef.current(v, false);
                   }
                 });
@@ -269,13 +386,30 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
             }
             flushDragCommit(Number.parseFloat((e.target as HTMLInputElement).value));
           }}
-          onKeyUp={(e) => flushDragCommit(Number.parseFloat((e.target as HTMLInputElement).value))}
-          onBlur={() => {
-            if (pendingValRef.current !== null) {
-              flushDragCommit(pendingValRef.current);
-            } else if (dragValue !== null) {
-              setDragValue(null);
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && (activeTxIdRef.current !== null || dragValueRef.current !== null)) {
+              e.preventDefault();
+              e.stopPropagation();
+              cancelDrag();
+              return;
             }
+            if (/^(Arrow|Home$|End$|Page)/.test(e.key)) {
+              ensureTx('drag_input');
+            }
+          }}
+          onKeyUp={(e) => {if(!isPointerActive() && /^(Arrow|Home$|End$|Page)/.test(e.key))flushDragCommit(Number.parseFloat((e.target as HTMLInputElement).value),true);}}
+          onBlur={() => {
+            const finalValue = pendingValRef.current ?? dragValueRef.current;
+            const hadOwnInteraction =
+              pointerHeldRef.current || activeTxIdRef.current !== null || finalValue !== null;
+            pointerHeldRef.current = false;
+            if (finalValue !== null) {
+              flushDragCommit(finalValue);
+            } else if (activeTxIdRef.current !== null) {
+              cancelEdit(activeTxIdRef.current);
+              activeTxIdRef.current = null;
+            }
+            if (hadOwnInteraction) setPointerActive(false);
           }}
           onDoubleClick={handleDoubleClickReset}
           className="pm-range absolute inset-0 w-full h-full"
@@ -286,6 +420,7 @@ export const ResetSlider: React.FC<ResetSliderProps> = React.memo(({
 });
 
 interface EditorSwitchProps {
+  field?: string;
   label: string;
   checked: boolean;
   badge?: string;
@@ -297,6 +432,7 @@ interface EditorSwitchProps {
 }
 
 export const EditorSwitch: React.FC<EditorSwitchProps> = ({
+  field,
   label,
   checked,
   badge,
@@ -306,7 +442,7 @@ export const EditorSwitch: React.FC<EditorSwitchProps> = ({
   onToggleExpand,
   onChange,
 }) => (
-  <div className="flex items-center justify-between py-1.5 select-none">
+  <div data-feature-key={field} data-feature-kind="switch" data-feature-label={label} className="flex items-center justify-between py-1.5 select-none">
     <div
       className="flex items-center gap-1 min-w-0 cursor-pointer"
       onClick={() => expandable && onToggleExpand?.()}
@@ -349,42 +485,8 @@ export const EditorSwitch: React.FC<EditorSwitchProps> = ({
   </div>
 );
 
-interface LinkedPairSliderProps {
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-  step: number;
-  defaultValue: number;
-  badge?: string;
-  isAi?: boolean;
-  onChange: (value: number, commit: boolean) => void;
-}
-
 /**
  * Symmetric facial-feature slider. Renders a single unified `ResetSlider` bound directly to the
  * native symmetric warp parameter (avoiding unbacked left/right unlink offsets).
  */
-export const LinkedPairSlider: React.FC<LinkedPairSliderProps> = ({
-  label,
-  value,
-  min,
-  max,
-  step,
-  defaultValue,
-  badge,
-  isAi,
-  onChange,
-}) => (
-  <ResetSlider
-    label={label}
-    value={value}
-    min={min}
-    max={max}
-    step={step}
-    defaultValue={defaultValue}
-    badge={badge}
-    isAi={isAi}
-    onChange={onChange}
-  />
-);
+export const LinkedPairSlider = ResetSlider;

@@ -22,8 +22,11 @@ pub(super) struct LocalStage {
 }
 impl LocalStage {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::new_cached(device, None)
+    }
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         Self {
-            pass: LocalControlsPass::new(device),
+            pass: LocalControlsPass::new_cached(device, cache),
             cache: None,
         }
     }
@@ -128,14 +131,14 @@ impl LocalStage {
                 ctx.queue.submit([encoder.finish()]);
                 ctx.device.poll(wgpu::Maintain::Wait);
                 if let Err(error) = ctx.check() {
-                    batch.finish(pool, false);
+                    batch.finish(pool, false)?;
                     return Err(error);
                 }
                 textures
             }
             Err(error) => {
                 drop(encoder);
-                batch.finish(pool, false);
+                batch.finish(pool, false)?;
                 return Err(error);
             }
         };
@@ -146,7 +149,7 @@ impl LocalStage {
         };
         self.clear(pool);
         self.cache = Some(cached);
-        batch.finish(pool, true);
+        batch.finish(pool, true)?;
         // Weight is retained alongside the source field; controls are already normalized.
         Ok(Some(LocalFrame {
             controls,

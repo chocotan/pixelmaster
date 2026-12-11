@@ -30,7 +30,7 @@ pub(crate) fn face_landmarks_in_roi(
         if !sx.is_finite() || !sy.is_finite() {
             return None;
         }
-        let out_uv = context.crop.source_to_output([sx as f64, sy as f64]);
+        let out_uv = context.source_to_output([sx as f64, sy as f64])?;
         let gx = out_uv[0] * context.canvas.0 as f64;
         let gy = out_uv[1] * context.canvas.1 as f64;
         let rx = ((gx - ox) * edge_f / rw) as f32;

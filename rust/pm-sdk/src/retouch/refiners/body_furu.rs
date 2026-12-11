@@ -29,7 +29,7 @@ impl DeltaRefiner for FuruRefiner {
             if kp[2] < thr || !kp[0].is_finite() || !kp[1].is_finite() {
                 return None;
             }
-            let uv = ctx.context.crop.source_to_output([kp[0] as f64, kp[1] as f64]);
+            let uv = ctx.context.source_to_output([kp[0] as f64, kp[1] as f64])?;
             let gx = uv[0] * ctx.context.canvas.0 as f64;
             let gy = uv[1] * ctx.context.canvas.1 as f64;
             Some([

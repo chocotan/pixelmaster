@@ -1,505 +1,123 @@
-import { dialog, ipcMain, shell } from 'electron';
-import fs from 'node:fs';
-import path from 'node:path';
-import { appLogger, traceOp, type LogLevel } from './appLogger';
+import * as electron from 'electron';
+import { appLogger, traceOp } from './appLogger';
+import type { PrepareProjectRequest, SyncPrebakeRequest } from './backgroundCoordinator';
 import { exportQueue, type ExportJobInput } from './exportQueue';
-import { bufferToUint8Array, ensureBridge } from './nativeBridge';
+import { ensureBridge } from './nativeBridge';
+import type { GlobalHistogramRequest, RenderViewportRequest } from './renderProtocol';
+import { AppController, type LogEventPayload } from './controllers/AppController';
+import { BackgroundController, type EffectPyramidRequest } from './controllers/BackgroundController';
+import type { NativeBridge } from './controllers/ControllerPorts';
+import { ExportController, type ExportPhotoRequest } from './controllers/ExportController';
+import { PhotoController, type WarpGridRequest } from './controllers/PhotoController';
+import { ProjectController } from './controllers/ProjectController';
+import { RenderController, type RenderPreviewRequest, type RenderRegionRequest } from './controllers/RenderController';
+import type { LocalOverlayRequest } from './renderProtocol';
+import { ToolsController } from './controllers/ToolsController';
+export { executeNativeViewportRender, executeNativeGlobalHistogram } from './controllers/renderAdapter';
 
-const PHOTO_EXTENSIONS = new Set([
-  '.arw', '.nef', '.cr2', '.cr3', '.dng', '.raf', '.orf', '.rw2',
-  '.jpg', '.jpeg', '.png', '.tif', '.tiff', '.webp',
-]);
+const { ipcMain, dialog, shell } = electron;
+const BrowserWindow = 'BrowserWindow' in electron
+  ? (electron as { BrowserWindow?: typeof Electron.BrowserWindow }).BrowserWindow : undefined;
+const MessageChannelMain = 'MessageChannelMain' in electron
+  ? (electron as { MessageChannelMain?: typeof Electron.MessageChannelMain }).MessageChannelMain : undefined;
 
-const PHOTO_FILTER_EXTENSIONS = [
-  'arw', 'nef', 'cr2', 'cr3', 'dng', 'raf', 'orf', 'rw2',
-  'jpg', 'jpeg', 'png', 'tif', 'tiff', 'webp',
-];
-
-function collectPhotoFiles(dir: string): string[] {
-  const results: string[] = [];
-  const stack = [dir];
-  while (stack.length > 0) {
-    const current = stack.pop()!;
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(current, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const entry of entries) {
-      if (entry.name.startsWith('.')) continue;
-      const fullPath = path.join(current, entry.name);
-      if (entry.isDirectory()) {
-        stack.push(fullPath);
-      } else if (entry.isFile() && PHOTO_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
-        results.push(fullPath);
-      }
-    }
-  }
-  return results.sort();
+/** All Session calls enter the native priority scheduler before cancellation is reset. */
+function withBridgeReset<T>(fn: (bridge: NativeBridge) => T): T {
+  return fn(ensureBridge().bridge);
 }
 
-function registerRenderIpc() {
-  ipcMain.handle('pm:getStartupPhoto', () => {
-    const arg = process.argv.find((a) => a.startsWith('--open='));
-    if (arg) return arg.slice('--open='.length);
-    const bare = process.argv.slice(1).find((a) => {
-      if (a.startsWith('-')) return false;
-      if (!PHOTO_EXTENSIONS.has(path.extname(a).toLowerCase())) return false;
-      try {
-        return fs.statSync(a).isFile();
-      } catch {
-        return false;
-      }
-    });
-    return bare ?? null;
-  });
-
-  ipcMain.handle('pm:probeBackend', () =>
-    traceOp(
-      'BACKEND',
-      'probe',
-      () => ensureBridge().bridge.probeBackend(),
-      (res) => {
-        const info = res as { backend?: string; deviceName?: string } | null;
-        if (info) {
-          appLogger.setBackendSummary(`${info.backend ?? 'unknown'} (${info.deviceName ?? 'unknown'})`);
-        }
-        return { backend: info?.backend, device: info?.deviceName };
-      },
-    ),
-  );
-  ipcMain.handle('pm:defaultParamsJson', () => ensureBridge().addon.defaultAdjustParamsJson());
-  ipcMain.handle('pm:loadPhoto', (_e, photoPath: string) =>
-    traceOp(
-      'PHOTO',
-      'load',
-      () => ensureBridge().bridge.loadPhoto(photoPath),
-      (res) => {
-        const m = res as { width?: number; height?: number; isRaw?: boolean; format?: string } | null;
-        return {
-          file: path.basename(photoPath),
-          size: m ? `${m.width}x${m.height}` : undefined,
-          isRaw: m?.isRaw,
-          format: m?.format,
-        };
-      },
-      2500,
-    ),
-  );
-  ipcMain.handle('pm:analyzePhoto', (_e, force?: boolean) =>
-    traceOp(
-      'AI',
-      'analyze_photo',
-      () => ensureBridge().bridge.analyzeCurrentPhoto(force ?? false),
-      (res) => {
-        const a = res as { faceCount?: number; poseCount?: number; fromCache?: boolean } | null;
-        return { force: Boolean(force), faces: a?.faceCount, poses: a?.poseCount, cached: a?.fromCache };
-      },
-    ),
-  );
-
-  ipcMain.handle('pm:cancelRender', () => {
-    appLogger.info('RENDER', 'cancel_requested');
-    ensureBridge().bridge.cancel();
-    return true;
-  });
-
-  ipcMain.handle(
-    'pm:renderPreview',
-    async (
-      _e,
-      req: {
-        paramsJson: string;
-        curvesJson: string | null;
-        localCurvesJson: string | null;
-        maxWidth: number;
-        maxHeight: number;
-        neutralCompare: boolean;
-        interactive?: boolean;
-      },
-    ) => {
-      const interactive = req.interactive ?? false;
-      return traceOp(
-        'RENDER',
-        interactive ? 'preview_draft' : 'preview_settled',
-        async () => {
-          const { bridge } = ensureBridge();
-          bridge.resetCancellation();
-          const out = await bridge.renderPreview(
-            req.paramsJson,
-            req.curvesJson,
-            req.localCurvesJson,
-            req.maxWidth,
-            req.maxHeight,
-            req.neutralCompare,
-            interactive,
-          );
-          return {
-            width: out.width,
-            height: out.height,
-            rgba: bufferToUint8Array(out.rgba),
-            gpuMs: out.gpuMs,
-            histR: out.histR,
-            histG: out.histG,
-            histB: out.histB,
-            histLuma: out.histLuma,
-          };
-        },
-        (out, durMs) => ({
-          req: `${req.maxWidth}x${req.maxHeight}`,
-          out: `${out.width}x${out.height}`,
-          gpuMs: +out.gpuMs.toFixed(2),
-          overheadMs: +(durMs - out.gpuMs).toFixed(2),
-          neutral: req.neutralCompare,
-        }),
-        interactive ? 35 : 150,
-      );
-    },
-  );
-
-  ipcMain.handle(
-    'pm:renderRegion',
-    async (
-      _e,
-      req: {
-        paramsJson: string;
-        curvesJson: string | null;
-        localCurvesJson: string | null;
-        originX: number;
-        originY: number;
-        width: number;
-        height: number;
-        neutralCompare: boolean;
-        interactive?: boolean;
-      },
-    ) => {
-      const interactive = req.interactive ?? false;
-      return traceOp(
-        'RENDER',
-        interactive ? 'region_draft' : 'region_settled',
-        async () => {
-          const { bridge } = ensureBridge();
-          bridge.resetCancellation();
-          const out = await bridge.renderRegion(
-            req.paramsJson,
-            req.curvesJson,
-            req.localCurvesJson,
-            req.originX,
-            req.originY,
-            req.width,
-            req.height,
-            req.neutralCompare,
-            interactive,
-          );
-          return {
-            originX: out.originX,
-            originY: out.originY,
-            width: out.width,
-            height: out.height,
-            fullWidth: out.fullWidth,
-            fullHeight: out.fullHeight,
-            rgba: bufferToUint8Array(out.rgba),
-            gpuMs: out.gpuMs,
-          };
-        },
-        (out, durMs) => ({
-          rect: `${out.originX},${out.originY},${out.width}x${out.height}`,
-          gpuMs: +out.gpuMs.toFixed(2),
-          overheadMs: +(durMs - out.gpuMs).toFixed(2),
-        }),
-        interactive ? 40 : 180,
-      );
-    },
-  );
-
-  ipcMain.handle('pm:getLocalOverlay', (_e, mask: number, semantic: number) =>
-    traceOp(
-      'MASK',
-      'get_local_overlay',
-      async () => {
-        const out = await ensureBridge().bridge.getLocalOverlay(mask, semantic);
-        return out ? { width: out.width, height: out.height, rgba: bufferToUint8Array(out.rgba) } : null;
-      },
-      () => ({ mask, semantic }),
-    ),
-  );
-
-  ipcMain.handle('pm:applyCustomMasks', (_e, docJson: string, cropJson: string | null) =>
-    traceOp('MASK', 'apply_custom_masks', () =>
-      ensureBridge().bridge.applyCustomMasks(docJson, cropJson),
-    ),
-  );
-
-  ipcMain.handle(
-    'pm:exportPhoto',
-    (
-      _e,
-      req: {
-        outPath: string;
-        paramsJson: string;
-        curvesJson: string | null;
-        localCurvesJson: string | null;
-        format: string;
-        quality: number;
-        dcpProfilePath?: string | null;
-      },
-    ) =>
-      traceOp(
-        'EXPORT',
-        'export_photo',
-        () =>
-          ensureBridge().bridge.exportPhoto(
-            req.outPath,
-            req.paramsJson,
-            req.curvesJson,
-            req.localCurvesJson,
-            req.format,
-            req.quality,
-            req.dcpProfilePath ?? null,
-          ),
-        () => ({ file: path.basename(req.outPath), format: req.format, quality: req.quality }),
-      ),
-  );
-
-  ipcMain.handle('pm:export:enqueue', (_e, jobs: ExportJobInput[]) => exportQueue.enqueue(jobs));
-  ipcMain.handle('pm:export:cancel', (_e, id: string) => exportQueue.cancel(id));
-  ipcMain.handle('pm:export:cancelAll', () => exportQueue.cancelAll());
-  ipcMain.handle('pm:export:clearFinished', () => exportQueue.clearFinished());
-  ipcMain.handle('pm:export:getState', () => exportQueue.getSnapshot());
-  ipcMain.handle('pm:shell:openPath', async (_e, targetPath: string) => {
-    if (!targetPath) return '';
-    return shell.openPath(targetPath);
-  });
-  ipcMain.handle('pm:shell:showItemInFolder', (_e, targetPath: string) => {
-    if (!targetPath) return false;
-    shell.showItemInFolder(targetPath);
-    return true;
-  });
-}
-
-function registerManualToolsIpc() {
-  ipcMain.handle('pm:applyRemove', (_e, opJson: string) =>
-    traceOp('TOOL', 'apply_remove', () => ensureBridge().bridge.applyRemoveOperation(opJson)),
-  );
-  ipcMain.handle('pm:liquifyCommand', (_e, cmdJson: string) =>
-    traceOp('TOOL', 'liquify_cmd', () => ensureBridge().bridge.liquifyCommand(cmdJson)),
-  );
-  ipcMain.handle('pm:liquifyFreezeOverlay', () =>
-    traceOp('TOOL', 'liquify_freeze_overlay', async () => {
-      const out = await ensureBridge().bridge.liquifyFreezeOverlay();
-      return out ? { width: out.width, height: out.height, rgba: bufferToUint8Array(out.rgba) } : null;
-    }),
-  );
-  ipcMain.handle('pm:liquifyWarpGrid', (_e, maxEdge?: number) =>
-    traceOp('TOOL', 'liquify_warp_grid', async () => {
-      const out = await ensureBridge().bridge.liquifyWarpGrid(maxEdge ?? 128);
-      return out ? { width: out.width, height: out.height, data: bufferToUint8Array(out.data) } : null;
-    }),
-  );
-  ipcMain.handle('pm:liquifyBaseFrame', () =>
-    traceOp('TOOL', 'liquify_base_frame', async () => {
-      const out = await ensureBridge().bridge.liquifyBaseFrame();
-      return out ? { width: out.width, height: out.height, rgba: bufferToUint8Array(out.rgba) } : null;
-    }),
-  );
-  ipcMain.handle(
-    'pm:computeWarpGrid',
-    (_e, req: { baseParamsJson: string; liveParamsJson: string; gridW?: number; gridH?: number }) =>
-      traceOp(
-        'WARP',
-        'compute_warp_grid',
-        async () => {
-          const out = await ensureBridge().bridge.computeWarpGrid(
-            req.baseParamsJson,
-            req.liveParamsJson,
-            req.gridW ?? 96,
-            req.gridH ?? 96,
-          );
-          return out ? { width: out.width, height: out.height, data: bufferToUint8Array(out.data) } : null;
-        },
-        () => ({ grid: `${req.gridW ?? 96}x${req.gridH ?? 96}` }),
-        25,
-      ),
-  );
-  ipcMain.handle('pm:repairCommand', (_e, cmdJson: string) =>
-    traceOp('TOOL', 'repair_cmd', () => ensureBridge().bridge.repairCommand(cmdJson)),
-  );
-  ipcMain.handle('pm:aiRemoveCommand', (_e, cmdJson: string) =>
-    traceOp('TOOL', 'ai_remove_cmd', () => ensureBridge().bridge.aiRemoveCommand(cmdJson)),
-  );
-  ipcMain.handle('pm:autoStraighten', (_e, paramsJson: string) =>
-    traceOp('TOOL', 'auto_straighten', () => ensureBridge().bridge.autoStraighten(paramsJson)),
-  );
-  ipcMain.handle('pm:autoPerspective', (_e, paramsJson: string, mode: string) =>
-    traceOp(
-      'TOOL',
-      'auto_perspective',
-      async () => {
-        const raw = await ensureBridge().bridge.autoPerspective(paramsJson, mode);
-        return JSON.parse(raw) as { straighten: number; keystoneV: number; keystoneH: number };
-      },
-      () => ({ mode }),
-    ),
-  );
-  ipcMain.handle('pm:pickPointColor', (_e, nx: number, ny: number, paramsJson: string) =>
-    traceOp('TOOL', 'pick_point_color', () =>
-      ensureBridge().bridge.pickPointColor(nx, ny, paramsJson),
-    ),
-  );
-}
-
-function registerProjectPresetIpc() {
-  ipcMain.handle('pm:profiles:list', (_e, cameraMake: string | null, cameraModel: string | null) =>
-    ensureBridge().addon.listDcpProfiles(cameraMake ?? null, cameraModel ?? null),
-  );
-  ipcMain.handle('pm:profiles:dirs', () => ensureBridge().addon.listDcpProfileDirs());
-  ipcMain.handle('pm:profiles:addDir', (_e, dir: string) => ensureBridge().addon.addDcpProfileDir(dir));
-  ipcMain.handle('pm:profiles:removeDir', (_e, dir: string) =>
-    ensureBridge().addon.removeDcpProfileDir(dir),
-  );
-  ipcMain.handle('pm:profiles:importFiles', (_e, paths: string[]) =>
-    ensureBridge().addon.importDcpProfileFiles(paths),
-  );
-  ipcMain.handle('pm:profiles:setDcp', (_e, dcpPath: string | null, amount: number) =>
-    ensureBridge().bridge.setDcpProfile(dcpPath ?? null, amount),
-  );
-
-  ipcMain.handle('pm:readThumbnail', async (_e, photoPath: string, maxEdge: number) => {
-    const buf = await ensureBridge().addon.readThumbnailJpeg(photoPath, maxEdge);
-    return `data:image/jpeg;base64,${buf.toString('base64')}`;
-  });
-
-  ipcMain.handle('pm:projects:list', () => ensureBridge().addon.listProjectsSummary());
-  ipcMain.handle('pm:projects:create', (_e, name: string) => ensureBridge().addon.createProjectFile(name));
-  ipcMain.handle('pm:projects:load', (_e, p: string) => ensureBridge().addon.loadProjectJson(p));
-  ipcMain.handle('pm:projects:save', (_e, p: string, json: string) => ensureBridge().addon.saveProjectJson(p, json));
-  ipcMain.handle('pm:projects:append', (_e, p: string, photos: string[]) =>
-    ensureBridge().addon.appendPhotosToProject(p, photos),
-  );
-  ipcMain.handle('pm:projects:rename', (_e, p: string, name: string) =>
-    ensureBridge().addon.renameProjectFile(p, name),
-  );
-  ipcMain.handle('pm:projects:delete', (_e, p: string) => ensureBridge().addon.deleteProjectFile(p));
-
-  ipcMain.handle('pm:presets:list', () => ensureBridge().addon.listPresetsAll());
-  ipcMain.handle('pm:presets:save', (_e, name: string, pJson: string, cJson: string | null) =>
-    ensureBridge().addon.savePresetFile(name, pJson, cJson),
-  );
-  ipcMain.handle('pm:presets:apply', (_e, presetPath: string, currentParamsJson: string) =>
-    ensureBridge().addon.applyPresetFile(presetPath, currentParamsJson),
-  );
-  ipcMain.handle('pm:presets:delete', (_e, presetPath: string) =>
-    ensureBridge().addon.deletePresetFile(presetPath),
-  );
-}
-
-function registerDialogIpc() {
-  ipcMain.handle('pm:dialog:openPhotos', async () => {
-    const res = await dialog.showOpenDialog({
-      title: '选择照片或 RAW 文件',
-      properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'Images & RAW', extensions: PHOTO_FILTER_EXTENSIONS }],
-    });
-    return res.canceled ? [] : res.filePaths;
-  });
-
-  ipcMain.handle('pm:dialog:openPhotosFolder', async () => {
-    const res = await dialog.showOpenDialog({
-      title: '选择图片文件夹',
-      properties: ['openDirectory'],
-    });
-    return res.canceled || !res.filePaths[0] ? [] : collectPhotoFiles(res.filePaths[0]);
-  });
-
-  ipcMain.handle('pm:dialog:pickFolderPhotos', async () => {
-    const res = await dialog.showOpenDialog({
-      title: '选择图片文件夹',
-      properties: ['openDirectory'],
-    });
-    if (res.canceled || !res.filePaths[0]) return null;
-    const dir = res.filePaths[0];
-    return {
-      folderName: path.basename(dir) || '未命名项目',
-      filePaths: collectPhotoFiles(dir),
-    };
-  });
-
-  ipcMain.handle('pm:dialog:openDcpFiles', async () => {
-    const res = await dialog.showOpenDialog({
-      title: '导入 DNG 相机配置文件 (.dcp)',
-      properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'DNG Camera Profiles', extensions: ['dcp'] }],
-    });
-    return res.canceled ? [] : res.filePaths;
-  });
-
-  ipcMain.handle('pm:dialog:pickFolder', async (_e, defaultPath?: string) => {
-    const res = await dialog.showOpenDialog({
-      title: '选择目录',
-      defaultPath: defaultPath && fs.existsSync(defaultPath) ? defaultPath : undefined,
-      properties: ['openDirectory', 'createDirectory'],
-    });
-    return res.canceled ? null : (res.filePaths[0] ?? null);
-  });
-}
-
-function registerLoggingIpc() {
-  ipcMain.on(
-    'pm:logEvent',
-    (
-      _e,
-      payload: {
-        level?: LogLevel;
-        category: string;
-        action: string;
-        detail?: Record<string, unknown> | string;
-        timestampMs?: number;
-      },
-    ) => {
-      if (!payload || !payload.category || !payload.action) return;
-      appLogger.write(
-        payload.level ?? 'INFO',
-        payload.category,
-        payload.action,
-        payload.detail,
-        payload.timestampMs,
-      );
-    },
-  );
-
-  ipcMain.handle('pm:logs:getInfo', () => ({
-    logsDir: appLogger.getLogsDir(),
-    currentLogFile: appLogger.getCurrentLogFile(),
-  }));
-
-  ipcMain.handle('pm:logs:openDir', async () => {
-    appLogger.flushSync();
-    const dir = appLogger.getLogsDir();
-    await shell.openPath(dir);
-    return dir;
-  });
-
-  ipcMain.handle('pm:logs:export', async () => {
-    appLogger.flushSync();
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const res = await dialog.showSaveDialog({
-      title: '导出诊断日志（用于性能分析与问题排查）',
-      defaultPath: `pixelmaster-diagnostic-${stamp}.log`,
-      filters: [{ name: 'Diagnostic Log', extensions: ['log', 'txt'] }],
-    });
-    if (res.canceled || !res.filePath) return null;
-    const exported = appLogger.exportBundleTo(res.filePath);
-    appLogger.info('LOGS', 'export_bundle', { path: exported.path, bytes: exported.bytes });
-    shell.showItemInFolder(exported.path);
-    return exported;
-  });
-}
+// Photo dedup and background coordinator retain their original application lifetime.
+const photo = new PhotoController({
+  withBridgeReset, getBridge: () => ensureBridge().bridge,
+  defaultParamsJson: () => ensureBridge().addon.defaultAdjustParamsJson(),
+  traceOp, logger: appLogger, argv: () => process.argv,
+  projectDirectory: () => process.env.PM_E2E_PROJECT_DIR,
+});
+const background = new BackgroundController({
+  getBridge: () => ensureBridge().bridge, queue: exportQueue,
+  windows: () => BrowserWindow?.getAllWindows() ?? [], traceOp,
+});
 
 export function registerIpc() {
-  registerLoggingIpc();
-  registerRenderIpc();
-  registerManualToolsIpc();
-  registerProjectPresetIpc();
-  registerDialogIpc();
+  const app = new AppController({ dialog, shell, logger: appLogger });
+  const tools = new ToolsController({ withBridgeReset, traceOp });
+  const project = new ProjectController({ getAddon: () => ensureBridge().addon, withBridgeReset });
+  const render = new RenderController({
+    withBridgeReset, traceOp, logger: appLogger,
+    createViewportChannel: typeof MessageChannelMain === 'function' ? () => new MessageChannelMain() : undefined,
+  });
+  const exports = new ExportController({ withBridgeReset, traceOp, queue: exportQueue });
+
+  ipcMain.on('pm:logEvent', (_e, payload: LogEventPayload) => app.logEvent(payload));
+  ipcMain.handle('pm:logs:getInfo', () => app.getLogInfo());
+  ipcMain.handle('pm:logs:openDir', () => app.openLogsDir());
+  ipcMain.handle('pm:logs:export', () => app.exportLogs());
+  ipcMain.handle('pm:getStartupPhoto', () => photo.getStartupPhoto());
+  ipcMain.handle('pm:getStartupPhotos', () => photo.getStartupPhotos());
+  ipcMain.handle('pm:probeBackend', () => photo.probeBackend());
+  ipcMain.handle('pm:defaultParamsJson', () => photo.defaultParamsJson());
+  ipcMain.handle('pm:loadPhoto', (_e, p: string) => photo.loadPhoto(p));
+  ipcMain.handle('pm:analyzePhoto', (_e, force?: boolean) => photo.analyzePhoto(force));
+  ipcMain.handle('pm:cancelRender', () => render.cancel());
+  ipcMain.handle('pm:renderViewport', (_e, req: RenderViewportRequest) => render.renderViewport(req));
+  ipcMain.handle('pm:computeGlobalHistogram', (_e, req: GlobalHistogramRequest) => render.computeGlobalHistogram(req));
+  if (typeof MessageChannelMain === 'function' && typeof ipcMain.on === 'function') {
+    ipcMain.on('pm:viewportPort:connect', (event) => render.connectViewportPort(event));
+  }
+  ipcMain.handle('pm:renderPreview', (_e, req: RenderPreviewRequest) => render.renderPreview(req));
+  ipcMain.handle('pm:renderRegion', (_e, req: RenderRegionRequest) => render.renderRegion(req));
+  ipcMain.handle('pm:getLocalOverlay', (_e, mask: number, semantic: number, request?: LocalOverlayRequest) => tools.getLocalOverlay(mask, semantic, request));
+  ipcMain.handle('pm:applyCustomMasks', (_e, docJson: string, cropJson: string | null) => tools.applyCustomMasks(docJson, cropJson));
+  ipcMain.handle('pm:exportPhoto', (_e, req: ExportPhotoRequest) => exports.exportPhoto(req));
+  ipcMain.handle('pm:export:enqueue', (_e, jobs: ExportJobInput[]) => exports.enqueue(jobs));
+  ipcMain.handle('pm:export:cancel', (_e, id: string) => exports.cancel(id));
+  ipcMain.handle('pm:export:cancelAll', () => exports.cancelAll());
+  ipcMain.handle('pm:export:clearFinished', () => exports.clearFinished());
+  ipcMain.handle('pm:export:getState', () => exports.getState());
+  ipcMain.handle('pm:shell:openPath', (_e, p: string) => app.openPath(p));
+  ipcMain.handle('pm:shell:showItemInFolder', (_e, p: string) => app.showItemInFolder(p));
+  ipcMain.handle('pm:applyRemove', (_e, opJson: string) => tools.applyRemove(opJson));
+  ipcMain.handle('pm:liquifyCommand', (_e, cmdJson: string) => tools.liquifyCommand(cmdJson));
+  ipcMain.handle('pm:liquifyFreezeOverlay', (_e, request: LocalOverlayRequest) => tools.liquifyFreezeOverlay(request));
+  ipcMain.handle('pm:liquifyWarpGrid', (_e, maxEdge?: number) => tools.liquifyWarpGrid(maxEdge));
+  ipcMain.handle('pm:computeWarpGrid', (_e, req: WarpGridRequest) => photo.computeWarpGrid(req));
+  ipcMain.handle('pm:repairCommand', (_e, cmdJson: string) => tools.repairCommand(cmdJson));
+  ipcMain.handle('pm:aiRemoveCommand', (_e, cmdJson: string) => tools.aiRemoveCommand(cmdJson));
+  ipcMain.handle('pm:autoStraighten', (_e, paramsJson: string) => tools.autoStraighten(paramsJson));
+  ipcMain.handle('pm:autoPerspective', (_e, paramsJson: string, mode: string) => tools.autoPerspective(paramsJson, mode));
+  ipcMain.handle('pm:pickPointColor', (_e, nx: number, ny: number, paramsJson: string) => tools.pickPointColor(nx, ny, paramsJson));
+  ipcMain.handle('pm:profiles:list', (_e, make: string | null, model: string | null) => project.listProfiles(make, model));
+  ipcMain.handle('pm:profiles:dirs', () => project.profileDirs());
+  ipcMain.handle('pm:profiles:addDir', (_e, dir: string) => project.addProfileDir(dir));
+  ipcMain.handle('pm:profiles:removeDir', (_e, dir: string) => project.removeProfileDir(dir));
+  ipcMain.handle('pm:profiles:importFiles', (_e, paths: string[]) => project.importProfileFiles(paths));
+  ipcMain.handle('pm:profiles:setDcp', (_e, p: string | null, amount: number) => project.setDcp(p, amount));
+  ipcMain.handle('pm:readThumbnail', (_e, p: string, maxEdge: number) => photo.readThumbnail(p, maxEdge));
+  ipcMain.handle('pm:projects:list', () => project.listProjects());
+  ipcMain.handle('pm:projects:create', (_e, name: string) => project.createProject(name));
+  ipcMain.handle('pm:projects:load', (_e, p: string) => project.loadProject(p));
+  ipcMain.handle('pm:projects:save', (_e, p: string, json: string) => project.saveProject(p, json));
+  ipcMain.handle('pm:projects:append', (_e, p: string, photos: string[]) => project.appendPhotos(p, photos));
+  ipcMain.handle('pm:projects:rename', (_e, p: string, name: string) => project.renameProject(p, name));
+  ipcMain.handle('pm:projects:delete', (_e, p: string) => project.deleteProject(p));
+  ipcMain.handle('pm:presets:list', () => project.listPresets());
+  ipcMain.handle('pm:presets:save', (_e, name: string, pJson: string, cJson: string | null) => project.savePreset(name, pJson, cJson));
+  ipcMain.handle('pm:presets:apply', (_e, p: string, currentParamsJson: string) => project.applyPreset(p, currentParamsJson));
+  ipcMain.handle('pm:presets:delete', (_e, p: string) => project.deletePreset(p));
+  ipcMain.handle('pm:prewarmStartupModels', () => background.prewarmStartupModels());
+  ipcMain.handle('pm:scheduleRawWindow', (_e, paths: string[], index: number) => background.scheduleRawWindow(paths, index));
+  ipcMain.handle('pm:cancelRawWindow', () => background.cancelRawWindow());
+  ipcMain.handle('pm:loadEffectPyramidPreview', (_e, req: EffectPyramidRequest) => background.loadEffectPyramidPreview(req));
+  ipcMain.handle('pm:syncPrebake:enqueue', (_e, req: SyncPrebakeRequest) => background.enqueueSyncPrebake(req));
+  ipcMain.handle('pm:syncPrebake:invalidate', (_e, paths: string[]) => background.invalidateTargets(paths));
+  ipcMain.handle('pm:syncPrebake:invalidateProject', () => background.invalidateProject());
+  ipcMain.handle('pm:syncPrebake:getState', () => background.getSyncSnapshot());
+  ipcMain.handle('pm:prep:startProject', (_e, req: PrepareProjectRequest) => background.startPrepareProject(req));
+  ipcMain.handle('pm:prep:cancelProject', () => background.cancelPrepareProject());
+  ipcMain.handle('pm:prep:getState', () => background.getPrepSnapshot());
+  ipcMain.handle('pm:dialog:openPhotos', () => app.openPhotos());
+  ipcMain.handle('pm:dialog:openPhotosFolder', () => app.openPhotosFolder());
+  ipcMain.handle('pm:dialog:pickFolderPhotos', () => app.pickFolderPhotos());
+  ipcMain.handle('pm:dialog:openDcpFiles', () => app.openDcpFiles());
+  ipcMain.handle('pm:dialog:pickFolder', (_e, defaultPath?: string) => app.pickFolder(defaultPath));
 }

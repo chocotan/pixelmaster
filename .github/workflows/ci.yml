@@ -38,6 +38,7 @@ jobs:
           node --test electron/scripts/native-entrypoints.node.cjs
           python3 -B scripts/test_package_sdk.py
           python3 -B scripts/test_bundle_native_deps.py
+          python3 -B scripts/test_start_electron.py
       - name: Production Vite & Electron main build
         run: pnpm --dir electron run build
 

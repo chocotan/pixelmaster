@@ -1,7 +1,5 @@
-use super::{
-    uniforms::CompositionParams as ComposeParams, AcceptedRepairs, RepairEpoch, MAX_TRACKED_BYTES,
-};
-use anyhow::{ensure, Result};
+use super::{uniforms::CompositionParams as ComposeParams, AcceptedRepairs, RepairEpoch};
+use anyhow::{ensure, Context, Result};
 use wgpu::util::DeviceExt;
 /// Live scene/geometry/output/coverage images + atlas/metadata/uniform. Readback
 /// is separate because production passes the linear output directly into S2.
@@ -82,26 +80,29 @@ impl PreparedComposition {
             metadata.push([0; 8]);
         }
         let image_bytes = u64::from(w)
-            * u64::from(h)
-            * (48
-                + if coverage_format == wgpu::TextureFormat::R32Float {
-                    4
+            .checked_mul(u64::from(h))
+            .and_then(|pixels| {
+                pixels.checked_mul(if coverage_format == wgpu::TextureFormat::R32Float {
+                    52
                 } else {
-                    16
-                });
+                    64
+                })
+            })
+            .context("repair composition image byte overflow")?;
+        let atlas_bytes = accepted.bytes.len() as u64;
+        let metadata_bytes = (metadata.len() as u64)
+            .checked_mul(32)
+            .context("repair composition metadata byte overflow")?;
         let plan = CompositionPlan {
-            atlas_bytes: accepted.bytes.len() as u64,
-            metadata_bytes: metadata.len() as u64 * 32,
+            atlas_bytes,
+            metadata_bytes,
             image_bytes,
             total_bytes: image_bytes
-                + accepted.bytes.len() as u64
-                + metadata.len() as u64 * 32
-                + 48,
+                .checked_add(atlas_bytes)
+                .and_then(|bytes| bytes.checked_add(metadata_bytes))
+                .and_then(|bytes| bytes.checked_add(48))
+                .context("repair composition total byte overflow")?,
         };
-        ensure!(
-            plan.total_bytes <= MAX_TRACKED_BYTES,
-            "repair composition exceeds global 384MiB envelope"
-        );
         let params = ComposeParams {
             source_atlas: [
                 accepted.header.source_width,
@@ -167,7 +168,7 @@ fn image(
 }
 fn buffers(p: &PreparedComposition, r: &CompositionResources<'_>, allowance: u64) -> Result<()> {
     ensure!(
-        p.plan.total_bytes <= allowance && allowance <= MAX_TRACKED_BYTES,
+        p.plan.total_bytes <= allowance,
         "repair composition caller budget exceeded"
     );
     for (b, size) in [
@@ -210,12 +211,22 @@ pub struct RepairCompositionPass {
 }
 impl RepairCompositionPass {
     pub fn new(device: &wgpu::Device) -> Self {
-        Self::for_coverage(device, wgpu::TextureFormat::R32Float)
+        Self::for_coverage(device, wgpu::TextureFormat::R32Float, None)
     }
     pub fn with_rgba_coverage(device: &wgpu::Device) -> Self {
-        Self::for_coverage(device, wgpu::TextureFormat::Rgba32Float)
+        Self::for_coverage(device, wgpu::TextureFormat::Rgba32Float, None)
     }
-    fn for_coverage(device: &wgpu::Device, coverage_format: wgpu::TextureFormat) -> Self {
+    pub fn with_rgba_coverage_cached(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        Self::for_coverage(device, wgpu::TextureFormat::Rgba32Float, cache)
+    }
+    fn for_coverage(
+        device: &wgpu::Device,
+        coverage_format: wgpu::TextureFormat,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let texture = |binding| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -288,7 +299,7 @@ impl RepairCompositionPass {
             module: &shader,
             entry_point: Some("compose"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         Self {
             layout,
@@ -342,9 +353,22 @@ impl RepairCompositionPass {
             r.scene != r.output && r.geometry.texture != r.output && r.scene != r.geometry.texture,
             "repair composition image alias"
         );
+        let limits = device.limits();
         ensure!(
-            p.plan.atlas_bytes <= u64::from(device.limits().max_storage_buffer_binding_size),
-            "repair atlas exceeds adapter binding limit"
+            p.extent.iter().all(|&size| {
+                size <= limits.max_texture_dimension_2d
+                    && size.div_ceil(8) <= limits.max_compute_workgroups_per_dimension
+            }),
+            "repair composition exceeds adapter texture/dispatch limits"
+        );
+        ensure!(
+            [p.plan.atlas_bytes, p.plan.metadata_bytes]
+                .into_iter()
+                .all(|bytes| {
+                    bytes <= u64::from(limits.max_storage_buffer_binding_size)
+                        && bytes <= limits.max_buffer_size
+                }),
+            "repair atlas/metadata exceeds adapter buffer limits"
         );
         let uniform = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("repair composition controls"),

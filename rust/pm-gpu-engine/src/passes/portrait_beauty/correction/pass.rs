@@ -42,6 +42,13 @@ impl CorrectionPass {
         ))
     }
     pub fn with_arithmetic(device: &wgpu::Device, arithmetic: NativeArithmetic) -> Result<Self> {
+        Self::with_arithmetic_cached(device, arithmetic, None)
+    }
+    pub fn with_arithmetic_cached(
+        device: &wgpu::Device,
+        arithmetic: NativeArithmetic,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Result<Self> {
         let code = Self::shader_source(arithmetic)?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -55,7 +62,7 @@ impl CorrectionPass {
                 module: &module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             })
         });
         if let Some(e) = pollster::block_on(device.pop_error_scope()) {
@@ -124,6 +131,7 @@ impl CorrectionPass {
                 &r.byte_state(&plan)?,
                 get(corrected),
                 r,
+                None,
             );
         }
         let index = if output.format() == wgpu::TextureFormat::Rgba16Float {
@@ -163,6 +171,14 @@ impl CorrectionPass {
         coverage: MaskCoverage,
         resources: Option<&CorrectionResources<'_>>,
     ) -> Result<BeautyDispatch> {
+        self.encode_byte_cached(device,encoder,state,current_key,output,params,coverage,resources,None)
+    }
+    /// Reuse pure source-dependent Hessian/pouch features while changing correction strengths.
+    pub fn encode_byte_cached(
+        &self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,state:&CorrectionByteState<'_>,
+        current_key:CorrectionKey,output:&wgpu::Texture,params:&CorrectionParams,coverage:MaskCoverage,
+        resources:Option<&CorrectionResources<'_>>,reference_features:Option<[&wgpu::Texture;2]>,
+    )->Result<BeautyDispatch> {
         let plan = CorrectionPlan::byte(
             current_key.canvas[0],
             current_key.canvas[1],
@@ -177,10 +193,18 @@ impl CorrectionPass {
             anyhow::anyhow!("S3 correction byte entry missing caller-reserved scratch")
         })?;
         r.validate(device, &plan, current_key, &external)?;
-        self.operators(device, encoder, params, &plan, state, output, r);
+        self.operators(device, encoder, params, &plan, state, output, r, reference_features);
         Ok(BeautyDispatch::Encoded {
             dispatches: plan.dispatch_count(),
         })
+    }
+    /// Encodes the two parameter-independent reference operators exactly once per source key.
+    pub fn encode_reference_features(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,state:&CorrectionByteState<'_>,targets:[&wgpu::Texture;2])->Result<()> {
+        let params=CorrectionParams {degrees:[100.,100.,0.,0.]};
+        let plan=CorrectionPlan::byte(state.key.canvas[0],state.key.canvas[1],&params,MaskCoverage::Present)?;
+        self.dispatch(device,encoder,2,&params,&plan,[0;4],&[(4,state.source),(11,targets[0])]);
+        self.dispatch(device,encoder,4,&params,&plan,[0;4],&[(7,state.coarse),(11,targets[1])]);
+        Ok(())
     }
     fn operators(
         &self,
@@ -191,12 +215,13 @@ impl CorrectionPass {
         state: &CorrectionByteState<'_>,
         output: &wgpu::Texture,
         r: &CorrectionResources<'_>,
+        reference_features: Option<[&wgpu::Texture;2]>,
     ) {
         let get = |id| r.get(plan, id);
         let current = if p.blemish() {
-            let h = get(I::Hessian);
+            let h = reference_features.map_or_else(||get(I::Hessian),|r|r[0]);
             let target = if p.pouch() { get(I::Blemish) } else { output };
-            self.dispatch(
+            if reference_features.is_none() { self.dispatch(
                 device,
                 encoder,
                 2,
@@ -204,7 +229,7 @@ impl CorrectionPass {
                 plan,
                 [0; 4],
                 &[(4, state.source), (11, h)],
-            );
+            ); }
             self.dispatch(
                 device,
                 encoder,
@@ -226,8 +251,8 @@ impl CorrectionPass {
             state.source
         };
         if p.pouch() {
-            let reference = get(I::PouchBox);
-            self.dispatch(
+            let reference = reference_features.map_or_else(||get(I::PouchBox),|r|r[1]);
+            if reference_features.is_none() { self.dispatch(
                 device,
                 encoder,
                 4,
@@ -235,7 +260,7 @@ impl CorrectionPass {
                 plan,
                 [0; 4],
                 &[(7, state.coarse), (11, reference)],
-            );
+            ); }
             self.dispatch(
                 device,
                 encoder,

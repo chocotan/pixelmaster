@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 pub use pm_render_contract::SourceEncoding;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Seek};
 use std::path::Path;
 
@@ -34,7 +34,7 @@ pub fn srgb_to_linear(value: f32) -> f32 {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExifInfo {
     pub camera: String,
@@ -49,6 +49,7 @@ pub struct ExifInfo {
     pub exposure_bias: f32,
 }
 
+#[derive(Clone, Debug)]
 pub struct DecodedImage {
     pub width: u32,
     pub height: u32,
@@ -143,6 +144,7 @@ fn thumbnail_cache_key(path: &Path, max_dim: u32) -> Option<String> {
             h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ (b as u64).wrapping_add(0x9e37);
         }
     };
+    feed(b"v2-exif-fit");
     feed(canonical.to_string_lossy().as_bytes());
     feed(&len.to_le_bytes());
     feed(&mtime.0.to_le_bytes());
@@ -151,8 +153,77 @@ fn thumbnail_cache_key(path: &Path, max_dim: u32) -> Option<String> {
     Some(format!("{h1:016x}{h2:016x}.jpg"))
 }
 
+struct ThumbGate {
+    active: std::sync::Mutex<usize>,
+    cv: std::sync::Condvar,
+}
+
+struct ThumbSlotGuard(&'static ThumbGate);
+
+impl Drop for ThumbSlotGuard {
+    fn drop(&mut self) {
+        let mut active = self.0.active.lock().unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
+        drop(active);
+        self.0.cv.notify_one();
+    }
+}
+
+fn acquire_thumb_slot() -> ThumbSlotGuard {
+    use std::sync::{Condvar, Mutex, OnceLock};
+    const MAX_CONCURRENT_THUMBS: usize = 2;
+    static GATE: OnceLock<ThumbGate> = OnceLock::new();
+    let gate = GATE.get_or_init(|| ThumbGate {
+        active: Mutex::new(0),
+        cv: Condvar::new(),
+    });
+    let mut active = gate.active.lock().unwrap_or_else(|e| e.into_inner());
+    while *active >= MAX_CONCURRENT_THUMBS {
+        active = gate.cv.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    *active += 1;
+    ThumbSlotGuard(gate)
+}
+
+fn apply_exif_orientation(
+    mut img: image::DynamicImage,
+    orientation: u16,
+) -> image::DynamicImage {
+    if orientation != 1 {
+        if let Some(ori) =
+            image::metadata::Orientation::from_exif(orientation.min(u8::MAX as u16) as u8)
+        {
+            img.apply_orientation(ori);
+        }
+    }
+    img
+}
+
+fn encode_oriented_jpeg_thumbnail(
+    img: image::DynamicImage,
+    orientation: u16,
+    max_dim: u32,
+) -> Result<Vec<u8>> {
+    let oriented = apply_exif_orientation(img, orientation);
+    let t = oriented.thumbnail(max_dim, max_dim).to_rgb8();
+    encode_jpeg(t.as_raw(), t.width(), t.height(), 82)
+}
+
+fn fit_embedded_jpeg_thumbnail(jpg: Vec<u8>, max_dim: u32) -> Result<Vec<u8>> {
+    let orientation = read_source_orientation(&mut std::io::Cursor::new(&jpg));
+    let dims = image::ImageReader::with_format(std::io::Cursor::new(&jpg), image::ImageFormat::Jpeg)
+        .into_dimensions()
+        .ok();
+    if orientation == 1 && dims.is_some_and(|(w, h)| w.max(h) <= max_dim) {
+        return Ok(jpg);
+    }
+    let img = image::ImageReader::with_format(std::io::Cursor::new(&jpg), image::ImageFormat::Jpeg)
+        .decode()?;
+    encode_oriented_jpeg_thumbnail(img, orientation, max_dim)
+}
+
 /// Small JPEG thumbnail for a photo path with persistent cross-platform disk caching.
-/// RAW: embedded preview first, full decode + nearest downscale as fallback.
+/// RAW: embedded preview first (resized to `max_dim`), full background decode as fallback.
 pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
     let cache_path = thumbnail_cache_dir()
         .zip(thumbnail_cache_key(path, max_dim))
@@ -164,17 +235,22 @@ pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
             }
         }
     }
-    let _permit = decode_permit();
+    let max_dim = max_dim.max(1);
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     let jpg = if RAW_EXTS.contains(&ext.as_str()) {
+        // Isolate fast camera-embedded JPEG extraction from the heavy full-RAW decode gate.
+        let slot = acquire_thumb_slot();
         if let Some(jpg) = crate::raw::extract_thumb_jpeg(path) {
-            jpg
+            let fitted = fit_embedded_jpeg_thumbnail(jpg, max_dim)?;
+            drop(slot);
+            fitted
         } else {
-            let d = decode_raw(path, ExifInfo::default())?;
+            drop(slot);
+            let (d, _) = pm_render_contract::memory::in_background(|| decode_file_with_meta(path))?;
             let scale = (d.width.max(d.height) + max_dim - 1) / max_dim;
             let (tw, th) = (d.width / scale, d.height / scale);
             let px = &d.pixels_f16;
@@ -195,9 +271,16 @@ pub fn thumbnail(path: &Path, max_dim: u32) -> Result<Vec<u8>> {
             encode_jpeg(&rgb, tw, th, 82)?
         }
     } else {
-        let img = image::ImageReader::open(path)?.decode()?;
-        let t = img.thumbnail(max_dim, max_dim).to_rgb8();
-        encode_jpeg(t.as_raw(), t.width(), t.height(), 82)?
+        let _slot = acquire_thumb_slot();
+        pm_render_contract::memory::in_background(|| -> Result<Vec<u8>> {
+            let _permit = decode_permit();
+            let bytes = std::fs::read(path)?;
+            let orientation = read_source_orientation(&mut std::io::Cursor::new(&bytes));
+            let img = image::ImageReader::new(std::io::Cursor::new(&bytes))
+                .with_guessed_format()?
+                .decode()?;
+            encode_oriented_jpeg_thumbnail(img, orientation, max_dim)
+        })?
     };
     if let Some(cp) = cache_path {
         if let Some(parent) = cp.parent() {
@@ -216,16 +299,25 @@ pub fn decode_file(path: &Path) -> Result<DecodedImage> {
     decode_file_with_route(path, path)
 }
 
-/// Decode `path` and also return RAW camera calibration metadata (`RawColorMeta`)
-/// when decoded via LibRaw so `.dcp` camera profiles can be evaluated without re-decoding.
-pub fn decode_file_with_meta(path: &Path) -> Result<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
-    let _permit = decode_permit();
+/// Decode `path` and return RAW camera calibration metadata without acquiring a nested decode permit.
+/// Callers (`RawDecodeCoordinator`, `decode_file_with_meta`) hold a single outer permit (`M2`).
+pub fn decode_file_with_meta_unlocked(
+    path: &Path,
+    route_hint: &Path,
+) -> Result<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
     let exif = read_exif(path);
-    if source_decoder_route(path) == "libraw" {
+    if source_decoder_route(route_hint) == "libraw" {
         decode_raw_with_meta(path, exif).context("RAW decode failed for pinned input")
     } else {
         Ok((decode_raster(path, exif)?, None))
     }
+}
+
+/// Decode `path` and also return RAW camera calibration metadata (`RawColorMeta`)
+/// when decoded via LibRaw so `.dcp` camera profiles can be evaluated without re-decoding.
+pub fn decode_file_with_meta(path: &Path) -> Result<(DecodedImage, Option<crate::dcp::RawColorMeta>)> {
+    let _permit = decode_permit();
+    decode_file_with_meta_unlocked(path, path)
 }
 
 /// Decode bytes exposed at `path` while selecting the decoder from `route_hint`.
@@ -233,12 +325,7 @@ pub fn decode_file_with_meta(path: &Path) -> Result<(DecodedImage, Option<crate:
 /// without losing the original filename's RAW/raster route.
 pub fn decode_file_with_route(path: &Path, route_hint: &Path) -> Result<DecodedImage> {
     let _permit = decode_permit();
-    let exif = read_exif(path);
-    if source_decoder_route(route_hint) == "libraw" {
-        decode_raw(path, exif).context("RAW decode failed for pinned input")
-    } else {
-        decode_raster(path, exif).context("image decode failed for pinned input")
-    }
+    decode_file_with_meta_unlocked(path, route_hint).map(|(img, _)| img)
 }
 
 fn decode_permit() -> pm_render_contract::memory::Permit<'static> {
@@ -472,9 +559,11 @@ fn parallel_encode_f16<S: Sync>(
 
 fn decode_raster(path: &Path, exif: ExifInfo) -> Result<DecodedImage> {
     let bytes = std::fs::read(path)?;
-    let img = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let orientation = read_source_orientation(&mut std::io::Cursor::new(&bytes));
+    let decoded = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()?
         .decode()?;
+    let img = apply_exif_orientation(decoded, orientation);
     let (w, h) = (img.width(), img.height());
     let total_px = w as usize * h as usize;
     let mut out = vec![0u8; total_px * 8];
@@ -816,5 +905,85 @@ mod tests {
             "maxClippedFraction": (clipped_fraction + 0.001).max(0.01),
         });
         println!("{}", serde_json::to_string_pretty(&case).unwrap());
+    }
+
+    fn jpeg_with_exif_orientation(width: u32, height: u32, orientation: u16) -> Vec<u8> {
+        let mut rgb = vec![0u8; (width * height * 3) as usize];
+        // Paint top-left pixel red, top-right green, bottom-left blue, bottom-right white.
+        for y in 0..height {
+            for x in 0..width {
+                let i = ((y * width + x) * 3) as usize;
+                let color = match (x < width / 2, y < height / 2) {
+                    (true, true) => [255, 0, 0],
+                    (false, true) => [0, 255, 0],
+                    (true, false) => [0, 0, 255],
+                    (false, false) => [255, 255, 255],
+                };
+                rgb[i..i + 3].copy_from_slice(&color);
+            }
+        }
+        let raw_jpg = encode_jpeg(&rgb, width, height, 100).expect("encode jpeg");
+        // Insert minimal TIFF/EXIF APP1 header right after SOI (FF D8).
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"Exif\0\0");
+        tiff.extend_from_slice(b"MM\x00\x2a\x00\x00\x00\x08");
+        tiff.extend_from_slice(&1u16.to_be_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_be_bytes());
+        tiff.extend_from_slice(&3u16.to_be_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_be_bytes());
+        tiff.extend_from_slice(&orientation.to_be_bytes());
+        tiff.extend_from_slice(&0u16.to_be_bytes());
+        tiff.extend_from_slice(&0u32.to_be_bytes());
+        let app1_len = (tiff.len() + 2) as u16;
+        let mut out = Vec::with_capacity(raw_jpg.len() + tiff.len() + 4);
+        out.extend_from_slice(&raw_jpg[..2]);
+        out.push(0xFF);
+        out.push(0xE1);
+        out.extend_from_slice(&app1_len.to_be_bytes());
+        out.extend_from_slice(&tiff);
+        out.extend_from_slice(&raw_jpg[2..]);
+        out
+    }
+
+    #[test]
+    fn decode_raster_applies_exif_orientation() {
+        let dir = tempfile_test_dir("pm_decode_exif");
+        let path = dir.join("orient6.jpg");
+        std::fs::write(&path, jpeg_with_exif_orientation(16, 8, 6)).unwrap();
+        let decoded = decode_file(&path).unwrap();
+        // 16x8 rotated 90 deg CW becomes 8x16, and original top-left (red) moves to top-right.
+        assert_eq!((decoded.width, decoded.height), (8, 16));
+        let top_right = ((0 * decoded.width + (decoded.width - 1)) * 8) as usize;
+        let r = half::f16::from_le_bytes([decoded.pixels_f16[top_right], decoded.pixels_f16[top_right + 1]]).to_f32();
+        let g = half::f16::from_le_bytes([decoded.pixels_f16[top_right + 2], decoded.pixels_f16[top_right + 3]]).to_f32();
+        assert!(r > 0.8 && g < 0.2, "expected rotated red at top-right, got r={r} g={g}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn thumbnail_caps_max_dim_and_applies_exif_orientation() {
+        let dir = tempfile_test_dir("pm_thumb_exif");
+        let path = dir.join("large_orient6.jpg");
+        std::fs::write(&path, jpeg_with_exif_orientation(600, 300, 6)).unwrap();
+        let thumb_bytes = thumbnail(&path, 160).unwrap();
+        let thumb_img = image::ImageReader::with_format(
+            std::io::Cursor::new(&thumb_bytes),
+            image::ImageFormat::Jpeg,
+        )
+        .decode()
+        .unwrap();
+        assert!(thumb_img.width().max(thumb_img.height()) <= 160);
+        assert!(thumb_img.height() > thumb_img.width(), "expected portrait after 90 CW rotation");
+        assert_eq!(
+            read_source_orientation(&mut std::io::Cursor::new(&thumb_bytes)),
+            1
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn tempfile_test_dir(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
     }
 }

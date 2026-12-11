@@ -1,3 +1,5 @@
+import { isInteractionActive } from '../state/interactionTrace';
+import { isSdkCancellationError } from '../state/renderHelpers';
 import { useEffect } from 'react';
 import type {
   AdjustParams,
@@ -19,11 +21,12 @@ import { editorActions, editorStore, selectActivePhoto, useEditorStore } from '.
 
 export interface UseCameraProfilesAndExportOptions {
   afterFrame: RenderFrame | null;
+  paramsRef: React.MutableRefObject<AdjustParams | null>;
+  invalidateRecipeCaches: () => void;
   compareMode: 'none' | 'before' | 'split';
   compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
   photoEpoch: React.MutableRefObject<number>;
   nativeReadyEpoch: React.MutableRefObject<number>;
-  wantedBeforeKey: React.MutableRefObject<string | null>;
   dcpProfilePathRef: React.MutableRefObject<string | null>;
   dcpAmountTimer: React.MutableRefObject<number | null>;
   localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
@@ -52,11 +55,12 @@ export interface UseCameraProfilesAndExportOptions {
 
 export function useCameraProfilesAndExport({
   afterFrame,
+  paramsRef,
+  invalidateRecipeCaches,
   compareMode,
   compareModeRef,
   photoEpoch,
   nativeReadyEpoch,
-  wantedBeforeKey,
   dcpProfilePathRef,
   dcpAmountTimer,
   localCurvesRef,
@@ -104,13 +108,16 @@ export function useCameraProfilesAndExport({
       const summary = await window.pixelmaster.analyzePhoto(aiSummary !== null);
       if (epoch !== photoEpoch.current) return;
       setAiSummary(summary);
-      if (params) {
-        void scheduleRender(params, curves, compareMode);
+      invalidateRecipeCaches();
+      const current=editorStore.getState();
+      const liveParams=paramsRef.current ?? current.params;
+      if (liveParams) {
+        void scheduleRender(liveParams,current.curves,compareModeRef.current,localCurvesRef.current,!isInteractionActive());
       }
     } catch (err) {
-      if (epoch === photoEpoch.current) setErrorMsg(String(err));
+      if (epoch === photoEpoch.current && !isSdkCancellationError(err)) setErrorMsg(String(err));
     } finally {
-      setAiBusy(false);
+      if (epoch === photoEpoch.current) setAiBusy(false);
     }
   };
   runAiRef.current = handleRunAiAnalysis;

@@ -1,0 +1,116 @@
+//! Typed native export components and atomic file publication.
+use crate::*;
+use execution::{command_completed, command_identity, CommandStage, StageState, TypedRenderCommand};
+
+pub(super) struct ExportHandler;
+impl ExportHandler {
+    pub(super) fn handle(session: &mut Session, recipe: &Recipe, options: ExportOptions) -> Result<ExportResult> {
+        let _foreground = session.warmup.enter();
+        let _lease = session.cancel.enter(None)?;
+        recipe.validate()?;
+        session.cancel.check()?;
+        let format = options.format.to_ascii_lowercase();
+        if !["jpg", "jpeg", "png", "tiff", "tif", "exr"].contains(&format.as_str()) {
+            bail!("unsupported export format: {format}");
+        }
+        if options.path.as_os_str().is_empty() { bail!("export path is empty"); }
+        if let (Some(source), Ok(destination)) = (&session.doc.path, fs::canonicalize(&options.path)) {
+            if *source == destination { bail!("export cannot overwrite the source photograph"); }
+        }
+        let started = Instant::now();
+        let (width, height) = session.doc.source_dimensions()?;
+        let context = RenderContext { kind: RenderKind::Export, requested_width: width, requested_height: height,
+            interactive: false, neutral: false,
+            retouch_active: retouch::enabled_with_dir(&recipe.params, session.config.retouch_models_dir.as_deref()) };
+        session.execute_render_request(recipe, context, ExportCommand {
+            options: Some(options), format, started, params: None, frame: None, result: None,
+        })
+    }
+}
+
+struct ExportCommand {
+    options: Option<ExportOptions>,
+    format: String,
+    started: Instant,
+    params: Option<AdjustParams>,
+    frame: Option<pm_engine::Frame>,
+    result: Option<ExportResult>,
+}
+impl TypedRenderCommand for ExportCommand {
+    type Output = ExportResult;
+    fn execute(&mut self, stage: CommandStage, session: &mut Session, recipe: &Recipe) -> Result<StageState> {
+        if self.result.is_some() { return Ok(command_identity()); }
+        match stage {
+            CommandStage::Prepare => {
+                if self.format == "exr" { return Ok(command_identity()); }
+                session.notify("export", "prepare", 0.05);
+                session.set_dcp_profile(recipe.dcp_profile_path.as_deref(), recipe.params.profile_amount)?;
+                self.params = Some(session.prepare_materialized_recipe(recipe, false)?);
+            }
+            CommandStage::Render => {
+                if self.format == "exr" {
+                    self.result = Some(session.export_hdr(recipe, self.options.take().unwrap())?);
+                    return Ok(command_completed("HDRExport"));
+                }
+                let params = self.params.as_ref().unwrap();
+                #[cfg(feature = "wgpu-backend")]
+                if session.uses_bounded_export() {
+                    let hp = masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), params);
+                    self.result = Some(session.export_bounded(recipe, &hp, self.options.take().unwrap(), self.started)?);
+                    return Ok(command_completed("BoundedExport"));
+                }
+                session.notify("export", "render", 0.3);
+                self.frame = Some(if retouch::enabled_with_dir(params, session.config.retouch_models_dir.as_deref()) {
+                    session.render_retouch_models(recipe, params, retouch::View::Full)?
+                } else {
+                    let native = retouch::native_params(params, session.config.retouch_models_dir.as_deref());
+                    let hp = backend_params(session, &masks::strip_halide_vertical_stretch_if_pose(session.doc.analysis.as_deref(), &native));
+                    run_with_renderer_retry(session, &hp, |engine| engine.export_rgba(&hp))?
+                });
+                session.cancel.check()?;
+                session.notify("export", "finish", 0.8);
+            }
+            CommandStage::Overlays => {
+                let f = self.frame.as_mut().unwrap();
+                overlays::apply_frame_overlays(&mut f.rgba, f.width, f.height, 0, 0, f.width, f.height,
+                    f.width, f.height, session.doc.analysis.as_deref(), self.params.as_ref().unwrap())?;
+            }
+            CommandStage::ManualTools => {
+                let f = self.frame.as_mut().unwrap();
+                session.tools.apply_full(&mut f.rgba, f.width, f.height, true);
+            }
+            CommandStage::Publish => {
+                session.notify("export", "encode", 0.9);
+                session.cancel.check()?;
+                let f = self.frame.take().unwrap();
+                let options = self.options.as_ref().unwrap();
+                let bytes = if self.format == "jpg" || self.format == "jpeg" {
+                    encode_jpeg_turbo(&f, options.quality.clamp(1, 100) as i32)?.0
+                } else {
+                    let image = image::RgbaImage::from_raw(f.width, f.height, f.rgba).context("export frame extent mismatch")?;
+                    let mut cursor = std::io::Cursor::new(Vec::new());
+                    image.write_to(&mut cursor, if self.format == "png" { image::ImageFormat::Png } else { image::ImageFormat::Tiff })?;
+                    cursor.into_inner()
+                };
+                session.cancel.check()?;
+                let operation = session.cancel.operation_stamp();
+                export_file::write(&options.path, &bytes, |temporary| {
+                    session.cancel.with_current_operation_commit(&operation, || export_file::persist(&options.path, temporary))
+                })?;
+                session.notify("export", "ready", 1.0);
+                self.result = Some(ExportResult { out_path: options.path.display().to_string(), width: f.width, height: f.height,
+                    ms: self.started.elapsed().as_secs_f64() * 1000.0, bytes_written: bytes.len() as u64, hdr_color_metadata: None });
+            }
+            _ => return Ok(command_identity()),
+        }
+        Ok(command_completed(stage.spec().id))
+    }
+    fn finish(self, _: &mut Session) -> Result<ExportResult> {
+        let mut result = self.result.context("export command produced no result")?;
+        result.ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        Ok(result)
+    }
+    fn outcome(r: &ExportResult) -> RenderOutcome {
+        RenderOutcome { width: r.width, height: r.height, gpu_ms: 0.0, total_ms: r.ms }
+    }
+}

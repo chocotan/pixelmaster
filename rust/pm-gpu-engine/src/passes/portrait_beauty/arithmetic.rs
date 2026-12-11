@@ -94,24 +94,14 @@ pub fn correction_shader_from_components(base: &str, arithmetic: NativeArithmeti
     Ok(source)
 }
 
-const HLF_HOST_REDUCTION: &str = "    var nums:array<vec3f,4>;var dens:array<vec3f,4>;\n    for(var i=0u;i<4u;i++) {\n        nums[i]=fma(weights[i+8u],values[i+8u],fma(weights[i],values[i],vec3f(0.)))+fma(weights[i+4u],values[i+4u],vec3f(0.));\n        dens[i]=(weights[i]+weights[i+8u])+weights[i+4u];\n    }\n    let sum=fma(weights[12],values[12],(nums[0]+nums[2])+(nums[1]+nums[3]))+fma(weights[13],values[13],center);\n    let norm=((dens[0]+dens[2])+(dens[1]+dens[3])+(weights[12]+weights[13]))+1.;\n";
-const HLF_SSE41_REDUCTION: &str = "    let reduced=hlf_sse41_reduce(center,values,weights);\n    let sum=reduced.sum;\n    let norm=reduced.norm;\n";
-
-const HLF_HOST_WEIGHTS: &str = "weights[i]=fma(-distance,vec3f(coverage),vec3f(coverage));";
-const HLF_SSE41_WEIGHTS: &str = "weights[i]=fma(vec3f(1.)-distance,vec3f(coverage),vec3f(0.));";
-const HLF_HOST_RECONSTRUCT: &str = "    let gain=1.+(2.*a.y-1.);let recon=clamp(low+2.*(high-128.)*gain,vec3f(0.),vec3f(255.));\n    let blended=mix(source,recon,a.x);let coverage=f32(max(m.x,m.y))*(1./255.);\n    textureStore(byte_out,xy,vec4u(byte(mix(source,blended,coverage)),0u));";
-const HLF_SSE41_RECONSTRUCT: &str = "    let gain=1.+(2.*a.y-1.);let recon=clamp(fma(vec3f(1.),fma(2.*(high-128.),vec3f(gain),vec3f(0.)),low),vec3f(0.),vec3f(255.));\n    let blended=fma(recon-source,vec3f(a.x),vec3f(0.));let coverage=f32(max(m.x,m.y))*(1./255.);\n    textureStore(byte_out,xy,vec4u(byte(fma(vec3f(1.),fma(blended,vec3f(coverage),vec3f(0.)),source)),0u));";
-
-/// Complete native HLF source; Host keeps the immutable original byte for byte.
-pub fn hlf_shader_from_components(base: &str, sse41: &str, arithmetic: NativeArithmetic) -> Result<String> {
-    if arithmetic == NativeArithmetic::HostFma {
-        return Ok(base.to_owned());
-    }
-    let mut source = base.to_owned();
-    replace(&mut source, HLF_HOST_REDUCTION, HLF_SSE41_REDUCTION)?;
-    replace(&mut source, HLF_HOST_RECONSTRUCT, HLF_SSE41_RECONSTRUCT)?;
-    replace(&mut source, HLF_HOST_WEIGHTS, HLF_SSE41_WEIGHTS)?;
-    Ok(format!("{sse41}\n{source}"))
+/// Prepared RGB8 HLF uses one explicit-rounding contract on both project profiles.
+/// The retired Gaussian reduction is not an oracle for the recovered operator.
+pub fn hlf_shader_from_components(base: &str, _sse41: &str, _arithmetic: NativeArithmetic) -> Result<String> {
+    ensure!(base.matches("fn mean64(").count() == 1
+        && base.matches("fn reconstruct_byte(").count() == 1
+        && base.matches("fn resize_byte(").count() == 1,
+        "prepared HLF shader source drift");
+    Ok(base.to_owned())
 }
 
 pub fn hlf_shader_source(arithmetic: NativeArithmetic) -> Result<String> {
@@ -126,30 +116,12 @@ pub fn hlf_shader_source(arithmetic: NativeArithmetic) -> Result<String> {
 mod tests {
     use super::*;
     #[test]
-    fn hlf_profile_keeps_legacy_and_all_other_math() {
+    fn hlf_profiles_share_the_prepared_byte_operator() {
         let base = include_str!("../../shaders/s3_hlfreq.wgsl");
-        let boundary = include_str!("../../shaders/s3_hlfreq_sse41.wgsl");
-        assert_eq!(hlf_shader_from_components(base, boundary, NativeArithmetic::HostFma).unwrap(), base);
-        let canonical = hlf_shader_source(NativeArithmetic::CanonicalSse41).unwrap();
-        let (prefix, suffix) = base.split_once(HLF_HOST_REDUCTION).unwrap();
-        assert_eq!(prefix.matches(HLF_HOST_WEIGHTS).count(), 1);
-        let prefix = prefix.replace(HLF_HOST_WEIGHTS, HLF_SSE41_WEIGHTS);
-        let (middle, suffix) = suffix.split_once(HLF_HOST_RECONSTRUCT).unwrap();
-        assert_eq!(canonical, format!("{boundary}\n{prefix}{HLF_SSE41_REDUCTION}{middle}{HLF_SSE41_RECONSTRUCT}{suffix}"));
-        assert_eq!(canonical.strip_prefix(&format!("{boundary}\n")).unwrap()
-            .replace(HLF_SSE41_REDUCTION, HLF_HOST_REDUCTION)
-            .replace(HLF_SSE41_WEIGHTS, HLF_HOST_WEIGHTS)
-            .replace(HLF_SSE41_RECONSTRUCT, HLF_HOST_RECONSTRUCT), base);
-        let module = naga::front::wgsl::parse_str(boundary).unwrap();
-        for (_, function) in module.functions.iter() {
-            assert!(function.expressions.iter().all(|(_, expression)|
-                !matches!(expression, naga::Expression::Access { .. })));
+        for profile in [NativeArithmetic::HostFma, NativeArithmetic::CanonicalSse41] {
+            assert_eq!(hlf_shader_source(profile).unwrap(), base);
+            assert!(hlf_shader_from_components("", "", profile).is_err());
         }
-        assert!(hlf_shader_from_components("", boundary, NativeArithmetic::CanonicalSse41).is_err());
-        assert!(hlf_shader_from_components(&base.replace(HLF_HOST_RECONSTRUCT, ""), boundary, NativeArithmetic::CanonicalSse41).is_err());
-        assert!(hlf_shader_from_components(&format!("{base}{HLF_HOST_RECONSTRUCT}"), boundary, NativeArithmetic::CanonicalSse41).is_err());
-        assert!(hlf_shader_from_components(&base.replace(HLF_HOST_WEIGHTS, ""), boundary, NativeArithmetic::CanonicalSse41).is_err());
-        assert!(hlf_shader_from_components(&format!("{base}{HLF_HOST_WEIGHTS}"), boundary, NativeArithmetic::CanonicalSse41).is_err());
     }
     #[test]
     fn unification_profile_changes_only_whitelisted_pow_nodes() {

@@ -94,6 +94,9 @@ pub struct ClarityPass {
 }
 impl ClarityPass {
     pub fn new(device: &wgpu::Device) -> Result<Self> {
+        Self::new_cached(device, None)
+    }
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Result<Self> {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let prep = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("S3 shared byte preparation"),
@@ -114,7 +117,7 @@ impl ClarityPass {
                 module,
                 entry_point: Some(entry),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             })
         };
         let this = Self {

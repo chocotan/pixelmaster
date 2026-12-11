@@ -10,10 +10,11 @@ unsafe impl bytemuck::Zeroable for Uniform {}
 unsafe impl bytemuck::Pod for Uniform {}
 pub struct GlowPass {surface:SurfacePass,pipelines:[wgpu::ComputePipeline;4]}
 impl GlowPass {
-    pub fn new(device:&wgpu::Device)->Result<Self> {
-        let surface=SurfacePass::new(device)?;device.push_error_scope(wgpu::ErrorFilter::Validation);
+    pub fn new(device:&wgpu::Device)->Result<Self> { Self::new_cached(device,None) }
+    pub fn new_cached(device:&wgpu::Device,cache:Option<&wgpu::PipelineCache>)->Result<Self> {
+        let surface=SurfacePass::with_arithmetic_cached(device,crate::passes::portrait_beauty::NativeArithmetic::HostFma,cache)?;device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("S3 water glow"),source:wgpu::ShaderSource::Wgsl(crate::passes::precision::nearest_even_fp16(include_str!("../../../shaders/s3_glow.wgsl"),"linear_out").into())});
-        let pipelines=NAMES.map(|name|device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(name),layout:None,module:&module,entry_point:Some(name),compilation_options:Default::default(),cache:None}));
+        let pipelines=NAMES.map(|name|device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(name),layout:None,module:&module,entry_point:Some(name),compilation_options:Default::default(),cache}));
         if let Some(error)=pollster::block_on(device.pop_error_scope()) {anyhow::bail!("S3 water glow pipeline validation failed: {error}");}Ok(Self {surface,pipelines})
     }
     pub fn encode(&self,device:&wgpu::Device,encoder:&mut wgpu::CommandEncoder,input:&wgpu::Texture,output:&wgpu::Texture,p:&GlowParams,inputs:&GlowInputs<'_>,resources:Option<&GlowResources<'_>>)->Result<BeautyDispatch> {

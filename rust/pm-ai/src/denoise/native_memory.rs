@@ -55,33 +55,9 @@ impl Drop for Library {
 }
 
 pub(super) fn cuda_uuid(ordinal: i32) -> Result<String> {
-    // A successfully constructed CUDA session already loaded this exact driver.
-    let lib = Library::open(c"libcuda.so.1", 2 | 4)?;
-    unsafe {
-        let get: unsafe extern "C" fn(*mut c_int, c_int) -> c_int =
-            std::mem::transmute(lib.symbol(c"cuDeviceGet")?);
-        let uuid: unsafe extern "C" fn(*mut [u8; 16], c_int) -> c_int =
-            std::mem::transmute(lib.symbol(c"cuDeviceGetUuid_v2")?);
-        let mut device = 0;
-        anyhow::ensure!(
-            get(&mut device, ordinal) == 0,
-            "CUDA accounting device ordinal unavailable"
-        );
-        let mut value = [0; 16];
-        anyhow::ensure!(
-            uuid(&mut value, device) == 0,
-            "CUDA physical UUID unavailable"
-        );
-        let hex = value.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        Ok(format!(
-            "GPU-{}-{}-{}-{}-{}",
-            &hex[..8],
-            &hex[8..12],
-            &hex[12..16],
-            &hex[16..20],
-            &hex[20..]
-        ))
-    }
+    pm_gpu_engine::device_identity::cuda_visible_uuids()?
+        .get(usize::try_from(ordinal).context("negative CUDA accounting ordinal")?)
+        .cloned().context("CUDA accounting device ordinal unavailable")
 }
 
 #[repr(C)]

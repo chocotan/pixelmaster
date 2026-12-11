@@ -16,6 +16,31 @@ impl BoundedSourceOwner {
             "bounded original allocation/ledger differs from its actual owner");self.reader.verify()
     }
 }
+#[derive(Debug)]
+pub struct ExportWorkError {
+    /// Post-work state captured before releasing Inner; never a fresh external snapshot.
+    pub witness: GpuRevisionWitness,
+}
+impl ExportWorkError {
+    pub fn is_resource_failure(error: &anyhow::Error) -> bool {
+        let root = error.root_cause().to_string();
+        ["RAW global host budget exceeded", "RAW retained disk quota exceeded",
+            "pyramid plus caller residents exceed 384MiB", "stream and caller residents exceed global 384MiB",
+            "dominant plus caller residents exceed global 384 MiB", "consumer plus caller residents exceed 384MiB",
+            "checkpoint + caller residents exceed global 384 MiB"].contains(&root.as_str())
+            || root.starts_with("texture budget exceeded:")
+            || root.starts_with("product window exceeds the ONE 384 MiB pool (")
+            || root.starts_with("export tile needs ") && root.contains(", budget is ")
+    }
+    /// Called before releasing Inner; rejected failures never capture a replacement witness.
+    pub fn capture(error: anyhow::Error, witness: impl FnOnce() -> GpuRevisionWitness) -> anyhow::Error {
+        if Self::is_resource_failure(&error) { error.context(Self { witness: witness() }) }
+        else { error }
+    }
+}
+impl std::fmt::Display for ExportWorkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("bounded export post-work witness") }
+}
 pub struct ExportResourceBorrow<'a> {
     pub context: &'a GpuContext,
     pub pool: &'a mut TexturePool,
@@ -61,11 +86,24 @@ impl WgpuRenderEngine {
         render: impl FnOnce(ExportResourceBorrow<'_>) -> Result<R>) -> Result<R> {
         self.context.check()?;
         let mut inner = self.inner.try_lock().map_err(|e| anyhow!("GPU export resources unavailable: {e}"))?;
-        let Inner { source, pool, core, sidecars, graph, .. } = &mut *inner;
-        let source = source.as_ref().context("bounded export requires a loaded source")?;
+        let Inner { source, pool, core, sidecars, graph, staging, retouch_atlases, .. } = &mut *inner;
+        let source = source.as_mut().context("bounded export requires a loaded source")?;
         let _witness_host=Reservation::new(ledger.clone(),CheckpointMemory {host_bytes:graph.cache.len()as u64*std::mem::size_of::<crate::graph::node::NodeKey>()as u64,..Default::default()})?;
         let witness = GpuRevisionWitness {source_content:source.content_identity(),
             sidecars:sidecars.revision_witness(), graph_keys:graph.cache.accepted_keys()};
+        graph.clear(pool);
+        if let Some(core) = core.as_mut() {
+            core.clear(pool);
+        }
+        // Preview-only source mips (84–168 MiB on 33MP RAW) and retouch atlases are unused by
+        // bounded export, which reads full-res windows directly; release them before the 384 MiB check.
+        source.release_mips(pool);
+        retouch_atlases.clear();
+        sidecars.trim(pool)?;
+        staging.trim();
+        pool.reserve_staging(0)?;
+        pool.trim(true);
+        let source: &SourcePyramid = &*source;
         if core.is_none() {
             let previous = pool.pipeline_asset_bytes();
             pool.reserve_pipeline_assets(previous + CorePipeline::IMMUTABLE_ASSET_BYTES)?;
@@ -90,6 +128,12 @@ impl WgpuRenderEngine {
         })?;
         let (registry, assets) = core.as_mut().unwrap().export_registry();
         // No fallible work follows this callback: it may have atomically committed a file.
-        render(ExportResourceBorrow {context:&self.context,pool,registry,source,assets,witness,ledger,sidecars})
+        match render(ExportResourceBorrow {context:&self.context,pool,registry,source,assets,witness,ledger,sidecars}) {
+            Ok(value) => Ok(value),
+            Err(error) => Err(ExportWorkError::capture(error, || GpuRevisionWitness {
+                source_content: source.content_identity(), sidecars: sidecars.revision_witness(),
+                graph_keys: graph.cache.accepted_keys(),
+            })),
+        }
     }
 }

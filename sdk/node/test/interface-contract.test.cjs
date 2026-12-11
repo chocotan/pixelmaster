@@ -11,13 +11,11 @@ test('real additive capabilities, actual HDR metadata and public Photo callbacks
   const host = process.versions.electron ? 'electron-node' : 'node';
   const out = path.join(run, host); fs.mkdirSync(out, { recursive: true });
   const { PixelMaster } = require(path.join(run, 'snapshot/sdk/node/index.cjs'));
-  const pins = JSON.parse(fs.readFileSync(path.join(run, 'fixed-inputs.json')));
   const image = path.join(run, 'fixtures/small-photo.jpg');
   const report = { host, checks: [], exports: [] };
   for (const feature of ['default', 'wgpu']) {
     const addon = require(path.join(run, 'native', feature, 'pm_napi.node'));
-    const config = { renderBackend: feature === 'wgpu' ? 'wgpu' : 'halide', backend: 'cpu',
-      workerPath: feature === 'wgpu' ? path.join(run, 'must-not-spawn') : pins.worker.path, cacheDir: null };
+    const config = { renderBackend: feature === 'wgpu' ? 'wgpu' : 'halide', backend: 'cpu', cacheDir: null };
     await t.test(`${feature}: lazy/observed identity and bounded capability scopes`, async () => {
       const bridge = new addon.PixelMasterBridge(JSON.stringify(config));
       try {

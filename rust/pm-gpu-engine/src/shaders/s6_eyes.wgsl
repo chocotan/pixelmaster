@@ -56,24 +56,40 @@ fn brighten(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
     if pupil<=0. || (p.eyes.w<=0. && p.eyes.z<=0.) {pupil_color=rgb;}
     return mix_rgb(rgb,mix_rgb(mix_rgb(rgb,white,p.eyes.y),pupil_color,pupil),p.eyes.x*eye);
 }
-fn red_metric(v:vec3f)->f32 {return max(max(v.r-0.5*(v.g+v.b),0.),max(v.r-v.g,0.)*0.9);}
+fn geometry_uv(xy:vec2i)->vec2f {return textureLoad(geometry,clamp(xy,vec2i(0),vec2i(textureDimensions(source))-1),0).xy;}
+fn sclera_prob(uv:vec2f)->f32 {
+    let iris=semantic(uv,16u);
+    if iris>=0.35 {return 0.;}
+    return clamp(semantic(uv,15u)*(1.-iris*(1./0.35))*mask(uv,1u,false),0.,1.);
+}
 fn remove_red(rgb:vec3f,xy:vec2i,uv:vec2f)->vec3f {
-    let sclera=clamp(semantic(uv,15u)*(1.-semantic(uv,16u))*mask(uv,1u,false),0.,1.);
-    if p.face.x<=0. || sclera<=0.001 {return rgb;}
-    let size=textureDimensions(source);let step=i32(clamp(round(f32(min(size.x,size.y))/240.),2.,12.));
-    let offsets=array<vec2i,8>(vec2i(-1,0),vec2i(1,0),vec2i(0,-1),vec2i(0,1),vec2i(-1,-1),vec2i(1,-1),vec2i(-1,1),vec2i(1,1));
-    var sum_y=0.;var sum_w=0.;
-    for(var i=0u;i<8u;i++) {let n=pixel(xy+offsets[i]*step);let red=red_metric(n)*20.;let w=1./(1.+red*red)*smooth_unit((max(n.g,n.b)-0.30)/0.35);sum_y+=dot(n,vec3f(0.299,0.587,0.114))*w;sum_w+=w;}
-    let conf=clamp(sum_w*0.65,0.,1.);let reference_y=select(dot(rgb,vec3f(0.299,0.587,0.114)),sum_y/max(sum_w,1e-4),sum_w>0.05);
-    let gb=max(rgb.g,rgb.b);let metric=red_metric(rgb);let healthy=max(gb,gb+(reference_y-gb)*(0.88*conf));let has=conf>0.15;
-    let t1=vec3f(select(min(rgb.r,0.5*(rgb.g+rgb.b)+0.005),rgb.r+(min(rgb.r,healthy)-rgb.r)*(0.92*conf),has),max(rgb.g,select(rgb.g+(gb-rgb.g)*0.55+metric*0.35,healthy,has)),max(rgb.b,select(rgb.b+(gb-rgb.b)*0.55+metric*0.40,healthy,has)));
-    let y=min(max(healthy,rgb.r)+0.055,1.);let t2=vec3f(select(rgb.r,y,has),max(rgb.g,y),max(rgb.b,y));
-    let m1=round(clamp((metric-0.006)*18.,0.,1.)*255.);let m2=round(sclera*0.58*255.);let gate=round(sclera*255.);
-    let a=min(m1,gate);let b=min(m2,gate);let orig=byte_color(rgb);
-    let v1=(byte_color(t1)*a+orig*(255.-a))*(1./255.);let intermediate=trunc(v1);
-    let v2=(byte_color(t2)*b+intermediate*(255.-b))*(1./255.);
-    let d1=(v1-orig)*p.face.x;let d2=(v2-intermediate)*(p.face.x*0.65);
-    let corrected=round(clamp((orig+d1)+d2,vec3f(0.),vec3f(255.)));
-    let field=exp(-((d1*d1)*(1./256.)));let residual=(orig-corrected)*field;
-    return round(clamp(corrected+residual*0.12,vec3f(0.),vec3f(255.)))*(1./255.);
+    let iris=semantic(uv,16u);
+    if p.face.x<=0. || iris>=0.35 {return rgb;}
+    let sclera=sclera_prob(uv);
+    if sclera<=0.001 {return rgb;}
+    let size=textureDimensions(source);let rad=i32(clamp(round(f32(min(size.x,size.y))/240.),2.,12.));
+    let r1=max(1,rad/2);
+    var offsets=array<vec2i,8>(vec2i(-1,0),vec2i(1,0),vec2i(0,-1),vec2i(0,1),vec2i(-1,-1),vec2i(1,-1),vec2i(-1,1),vec2i(1,1));
+    var clean_rgb=vec3f(0.);var clean_rg=0.;var clean_w=0.;
+    for(var ring=0;ring<2;ring++) {
+        let rr=select(rad,r1,ring==0);
+        for(var i=0u;i<8u;i++) {
+            let q=xy+offsets[i]*rr;let qs=sclera_prob(geometry_uv(q));
+            if qs<=0.02 {continue;}
+            let n=pixel(q);let nex=max((n.r-n.g)-0.48*max(n.g-n.b,0.),0.);
+            let w=qs/(1.+(nex*18.)*(nex*18.));clean_rgb+=n*w;clean_rg+=max(n.r-n.g,0.)*w;clean_w+=w;
+        }
+    }
+    let conf=clamp(clean_w*0.35,0.,1.);var c1=rgb;
+    if conf>0.01 {
+        let ref_rgb=clean_rgb/max(clean_w,1e-4);let ref_rg=max(ref_rgb.r-ref_rgb.g,0.);
+        let vein_red=max((rgb.r-rgb.g)-ref_rg-0.012,0.);
+        c1=clamp(rgb+vein_red*0.88*conf*vec3f(-0.701,0.299,0.299),vec3f(0.),vec3f(1.));
+        let heal=smooth_unit((vein_red-0.02)/0.06)*smooth_unit((dot(ref_rgb-c1,vec3f(0.299,0.587,0.114))-0.015)/0.06)*conf*0.55;
+        c1=mix_rgb(c1,ref_rgb,heal);
+    }
+    let warm_allow=clamp(0.45*max(c1.g-c1.b,0.),0.,0.032)+0.005;
+    let pink_ex=max((c1.r-c1.g)-warm_allow,0.);
+    let c2=clamp(c1+pink_ex*0.72*vec3f(-0.701,0.299,0.299),vec3f(0.),vec3f(1.));
+    return mix_rgb(rgb,c2,clamp(p.face.x*sclera,0.,1.));
 }

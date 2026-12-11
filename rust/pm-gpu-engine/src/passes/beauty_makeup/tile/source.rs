@@ -18,6 +18,10 @@ pub fn tile_shader_from_components(boundary: MakeupBoundary, components: &str) -
             "textureLoad(source,tile_source_xy(xy),0)",
         ),
         (
+            "textureLoad(geometry,clamp(xy,vec2i(0),vec2i(vec2u(tile.canvas.xy))-1),0)",
+            "textureLoad(geometry,tile_source_xy(xy),0)",
+        ),
+        (
             "textureLoad(geometry,xy,0)",
             "textureLoad(geometry,tile_source_xy(xy),0)",
         ),

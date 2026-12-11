@@ -281,10 +281,18 @@ export async function traceOp<T>(
     return result;
   } catch (err) {
     const durationMs = performance.now() - t0;
-    appLogger.error(category, `${action}_error`, {
-      durationMs: +durationMs.toFixed(2),
-      error: err instanceof Error ? err.message : String(err),
-    });
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/SDK operation cancelled/i.test(msg)) {
+      appLogger.info(category, `${action}_cancelled`, {
+        durationMs: +durationMs.toFixed(2),
+        reason: msg,
+      });
+    } else {
+      appLogger.error(category, `${action}_error`, {
+        durationMs: +durationMs.toFixed(2),
+        error: msg,
+      });
+    }
     throw err;
   }
 }

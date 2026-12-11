@@ -159,6 +159,8 @@ impl PortraitStreamPlan {
                                 ledger.clone(),
                                 guard,
                             )?;
+                        } else if op.module=="frequency" && op.entry=="mean_rows" {
+                            self.hlf_mean_rows(&op,ordinal,&mut state,inputs,directory,ledger.clone(),guard)?;
                         } else if op.module == "glow"
                             && matches!(op.entry, "dominant_rows" | "dominant_finish")
                         {
@@ -200,7 +202,7 @@ impl PortraitStreamPlan {
                             } else if op.entry == "dominant_finish" {
                                 2
                             } else {
-                                self.epoch.source.extent.pixels()
+                                self.operation_extent(&op)?.pixels()
                             },
                         ));
                         self.release(&mut state, ordinal);
@@ -241,7 +243,7 @@ impl PortraitStreamPlan {
             .textures
             .iter()
             .filter_map(|(b, r)| match r {
-                TextureRef::Write(id) => Some((*b, *id, wgpu::TextureFormat::Rgba8Uint)),
+                TextureRef::Write(id) => Some((*b, *id, self.native.images[*id].key.format)),
                 TextureRef::Output => Some((
                     *b,
                     self.native.images.len(),
@@ -250,11 +252,17 @@ impl PortraitStreamPlan {
                 _ => None,
             })
             .collect();
+        let output_extent=self.operation_extent(op)?;
+        let stage_edge=if op.module=="frequency" && op.entry=="mean_finish" {self.edge.max(3)} else {self.edge};
         let mut spools = Vec::new();
         for (_, id, format) in &outputs {
             let refs = self.native.references();
             let kind = if *format == wgpu::TextureFormat::Rgba32Float {
                 PlaneKind::LinearRgba32
+            } else if *format == wgpu::TextureFormat::Rgba32Uint {
+                PlaneKind::IntegerRgba32
+            } else if *format == wgpu::TextureFormat::Rgba16Float {
+                PlaneKind::FloatRgba16
             } else if *id == refs[0] {
                 PlaneKind::OriginalBytes
             } else if *id == refs[1] {
@@ -266,20 +274,20 @@ impl PortraitStreamPlan {
                 &directory.join(format!("s3-{ordinal:03}-{id:03}.stage")),
                 PlaneDescriptor {
                     image: *id,
-                    extent: self.epoch.source.extent,
+                    extent: output_extent,
                     kind,
                 },
-                self.edge,
+                stage_edge,
                 ledger.clone(),
             )?);
         }
-        for core in self.windows() {
+        for core in self.domain_windows(output_extent,stage_edge) {
             inputs.verify(&self.epoch)?;
             guard(
                 &self.epoch,
                 StreamEvent::at(ordinal, op.entry, StreamPoint::BeforeGather, Some(core)),
             )?;
-            let window = self.input_window(op.module, op.entry, &op.uniform, core)?;
+            let window = if op.module=="frequency" {core} else {self.input_window(op.module, op.entry, &op.uniform, core)?};
             let mut address = Address::new(core);
             let mut uploads = Vec::new();
             let mut check = || {
@@ -331,6 +339,7 @@ impl PortraitStreamPlan {
                         self.native.size,
                     ),
                     TextureRef::Image(id) => {
+                        let window=if op.module=="frequency" {self.hlf_window(op,*binding,*id,core)?} else {window};
                         if self.native.images[*id].name == "global dominant" {
                             (
                                 state
@@ -366,9 +375,9 @@ impl PortraitStreamPlan {
                             (
                                 bytes,
                                 [window.extent.width, window.extent.height],
-                                wgpu::TextureFormat::Rgba8Uint,
+                                self.native.images[*id].key.format,
                                 window.origin,
-                                self.native.size,
+                                [self.native.images[*id].key.width,self.native.images[*id].key.height],
                             )
                         }
                     }
@@ -388,9 +397,10 @@ impl PortraitStreamPlan {
             drop(check);
             inputs.verify(&self.epoch)?;
             let mut aux = Vec::new();
-            if op.table {
+            if op.table && op.module!="frequency" {
                 aux.push((14, high_frequency_codes()));
             }
+            if !op.data.is_empty() {aux.push((13,op.data.as_slice()));}
             if let Some(s) = &semantic {
                 aux.push((8, s.as_slice()));
             }

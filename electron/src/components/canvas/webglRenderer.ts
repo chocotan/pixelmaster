@@ -1,649 +1,232 @@
-// Pure WebGL2 preview renderer extracted from CanvasViewport.tsx
+import type { CropSettings } from '../../types/editor';
+import { textureMatchesCrop, type PresentedSnapshot, type TextureRole, type TextureSlotState } from '../../viewport/AtomicPresenter';
+import { rectCovers } from '../../viewport/viewMath';
 import { FRAG_SRC, VERT_SRC } from './webglShaders';
 
+export const LIQUIFY_MODES = [
+  { id: 'push', label: '推挤' }, { id: 'pushLeft', label: '左推' }, { id: 'reconstruct', label: '重建' },
+  { id: 'smooth', label: '平滑' }, { id: 'twirl', label: '旋转' }, { id: 'pucker', label: '收缩' },
+  { id: 'bloat', label: '膨胀' }, { id: 'freeze', label: '冻结' }, { id: 'thaw', label: '解冻' },
+] as const;
 export interface LiveGpuColorDelta {
-  baseExposure: number;
-  liveExposure: number;
-  brightness: number;
-  baseContrast: number;
-  liveContrast: number;
-  highlights: number;
-  shadows: number;
-  whites: number;
-  blacks: number;
-  wbGains: [number, number, number];
-  baseVibrance: number;
-  liveVibrance: number;
-  baseSaturation: number;
-  liveSaturation: number;
-  vignette: number;
+  baseExposure: number; liveExposure: number; brightness: number; baseContrast: number; liveContrast: number;
+  highlights: number; shadows: number; whites: number; blacks: number; wbGains: [number, number, number];
+  baseVibrance: number; liveVibrance: number; baseSaturation: number; liveSaturation: number; vignette: number;
 }
-
-export interface LiveGpuWarpGrid {
-  width: number;
-  height: number;
-  data: Float32Array;
-  /** Optional monotonic version so in-place Float32Array mutations trigger zero-GC GPU re-upload. */
-  version?: number;
+export interface LiveGpuWarpGrid { width: number; height: number; data: Float32Array; version?: number; }
+export interface GlTexBuffer {
+  tex: WebGLTexture; w: number; h: number; rgbaLength: number; lastRef: Uint8Array | null; lastDigest?: string;
 }
-
-export interface LiveGpuBlend {
-  frame0: { width: number; height: number; rgba: Uint8Array };
-  frame100: { width: number; height: number; rgba: Uint8Array };
-  t: number;
-}
-
-export interface LiveGpuCropPreview {
-  /** Normalized [x, y, width, height] in the uncropped display texture space. */
-  rect: [number, number, number, number];
-  /** Display-space clockwise straighten angle in radians. */
-  straightenRad: number;
-  /** Aspect ratio (width / height) of the uncropped display texture. */
-  srcAspect: number;
-}
-
-export interface LiveGpuPreview {
-  colorDelta?: LiveGpuColorDelta | null;
-  warpGrid?: LiveGpuWarpGrid | null;
-  /** Optional pre-warp RGBA base frame used by manual Liquify so multi-stroke GPU preview never double-warps. */
-  warpBase?: { width: number; height: number; rgba: Uint8Array } | null;
-  blend?: LiveGpuBlend | null;
-}
-
-
-export interface GlTexSlot {
-  tex: WebGLTexture;
-  w: number;
-  h: number;
-  lastRef: Uint8Array | null;
-  lastVersion?: number;
-}
-
-interface GlWarpSlot {
-  tex: WebGLTexture;
-  w: number;
-  h: number;
-  lastRef: Float32Array | null;
-  lastVersion?: number;
-}
-
+export interface DoubleBufferedGlSlot { front: GlTexBuffer; back: GlTexBuffer; }
 export interface GlState {
-  gl: WebGL2RenderingContext;
-  program: WebGLProgram;
-  vao: WebGLVertexArrayObject;
-  after: GlTexSlot;
-  before: GlTexSlot;
-  region: GlTexSlot;
-  tileSlots: Map<string, GlTexSlot>;
-  beforeRegion: GlTexSlot;
-  overlay: GlTexSlot;
-  warpGrid: GlWarpSlot;
-  blend0: GlTexSlot;
-  blend100: GlTexSlot;
-  uViewportCss: WebGLUniformLocation | null;
-  uImgRectCss: WebGLUniformLocation | null;
-  uBgColor: WebGLUniformLocation | null;
-  uCompareMode: WebGLUniformLocation | null;
-  uSplitPos: WebGLUniformLocation | null;
-  uHasBefore: WebGLUniformLocation | null;
-  uHasRegion: WebGLUniformLocation | null;
-  uRegionRect: WebGLUniformLocation | null;
-  uHasBeforeRegion: WebGLUniformLocation | null;
-  uBeforeRegionRect: WebGLUniformLocation | null;
-  uHasOverlay: WebGLUniformLocation | null;
-  uHasWarp: WebGLUniformLocation | null;
-  uWarpSize: WebGLUniformLocation | null;
-  uHasBlend: WebGLUniformLocation | null;
-  uBlendT: WebGLUniformLocation | null;
-  uHasColorDelta: WebGLUniformLocation | null;
-  uCd0: WebGLUniformLocation | null;
-  uCd1: WebGLUniformLocation | null;
-  uExpCon: WebGLUniformLocation | null;
-  uWbGains: WebGLUniformLocation | null;
-  uVibSat: WebGLUniformLocation | null;
-  uHasCropPreview: WebGLUniformLocation | null;
-  uCropPreviewRect: WebGLUniformLocation | null;
-  uCropPreviewRot: WebGLUniformLocation | null;
+  gl: WebGL2RenderingContext; program: WebGLProgram; vao: WebGLVertexArrayObject;
+  after: DoubleBufferedGlSlot; neutral: DoubleBufferedGlSlot; uncropped: DoubleBufferedGlSlot; overlay: DoubleBufferedGlSlot;
+  uniforms: Record<string, WebGLUniformLocation | null>;
 }
-
-function createGlWarpTex(gl: WebGL2RenderingContext, unit: number): GlWarpSlot {
+const ROLES = ['after', 'neutral', 'uncropped', 'overlay'] as const;
+const SCRATCH = 8;
+function texture(gl: WebGL2RenderingContext, unit: number): GlTexBuffer {
   const tex = gl.createTexture()!;
-  gl.activeTexture(gl.TEXTURE0 + unit);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  const zero = new Float32Array([0, 0]);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, 1, 1, 0, gl.RG, gl.FLOAT, zero);
-  return { tex, w: 1, h: 1, lastRef: null };
-}
-
-export function uploadWarpSlot(
-  gl: WebGL2RenderingContext,
-  unit: number,
-  slot: GlWarpSlot,
-  width: number,
-  height: number,
-  data: Float32Array,
-  version?: number,
-) {
-  gl.activeTexture(gl.TEXTURE0 + unit);
-  gl.bindTexture(gl.TEXTURE_2D, slot.tex);
-  if (
-    slot.lastRef === data &&
-    slot.w === width &&
-    slot.h === height &&
-    (version === undefined || slot.lastVersion === version)
-  ) {
-    return;
-  }
-  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-  if (slot.w === width && slot.h === height) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RG, gl.FLOAT, data);
-  } else {
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RG32F, width, height, 0, gl.RG, gl.FLOAT, data);
-    slot.w = width;
-    slot.h = height;
-  }
-  slot.lastRef = data;
-  slot.lastVersion = version;
-}
-
-export function createGlTex(gl: WebGL2RenderingContext, unit: number): GlTexSlot {
-  const tex = gl.createTexture()!;
-  gl.activeTexture(gl.TEXTURE0 + unit);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, tex);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  const black = new Uint8Array([0, 0, 0, 255]);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, black);
-  return { tex, w: 1, h: 1, lastRef: null };
+  return { tex, w: 0, h: 0, rgbaLength: 0, lastRef: null };
 }
-
-export function uploadSlot(
-  gl: WebGL2RenderingContext,
-  unit: number,
-  slot: GlTexSlot,
-  width: number,
-  height: number,
-  rgba: Uint8Array,
-  magFilter: number,
-  version?: number,
-) {
-  gl.activeTexture(gl.TEXTURE0 + unit);
-  gl.bindTexture(gl.TEXTURE_2D, slot.tex);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
-  if (
-    slot.lastRef === rgba &&
-    slot.w === width &&
-    slot.h === height &&
-    (version === undefined || slot.lastVersion === version)
-  ) {
-    return;
-  }
+function upload(gl: WebGL2RenderingContext, slot: GlTexBuffer, unit: number,
+  frame: { width: number; height: number; rgba: Uint8Array }, filter: number, digest?: string): number {
+  if (frame.width <= 0 || frame.height <= 0 || frame.rgba.byteLength !== frame.width * frame.height * 4) return 0;
+  const started = performance.now();
+  gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, slot.tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  if (slot.w === frame.width && slot.h === frame.height &&
+    (digest ? slot.lastDigest === digest : slot.lastRef === frame.rgba)) return 0;
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-  if (slot.w === width && slot.h === height) {
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-  } else {
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA,
-      width,
-      height,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      rgba,
-    );
-    slot.w = width;
-    slot.h = height;
-  }
-  slot.lastRef = rgba;
-  slot.lastVersion = version;
+  if (slot.w === frame.width && slot.h === frame.height)
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, frame.width, frame.height, gl.RGBA, gl.UNSIGNED_BYTE, frame.rgba);
+  else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, frame.width, frame.height, 0, gl.RGBA, gl.UNSIGNED_BYTE, frame.rgba);
+  slot.w = frame.width; slot.h = frame.height; slot.rgbaLength = frame.rgba.byteLength;
+  slot.lastRef = frame.rgba; slot.lastDigest = digest;
+  return performance.now() - started;
 }
-
+export function isGlSlotComplete(gl: WebGL2RenderingContext, slot: GlTexBuffer): boolean {
+  return slot.w > 0 && slot.h > 0 && slot.rgbaLength === slot.w * slot.h * 4 && gl.isTexture(slot.tex);
+}
 export function initWebGl2(canvas: HTMLCanvasElement): GlState | null {
-  const gl = canvas.getContext('webgl2', {
-    alpha: false,
-    antialias: false,
-    depth: false,
-    stencil: false,
-    preserveDrawingBuffer: false,
-    powerPreference: 'high-performance',
-  });
+  const gl = canvas.getContext('webgl2', { alpha: false, antialias: false, depth: false, stencil: false,
+    preserveDrawingBuffer: false, powerPreference: 'high-performance' });
   if (!gl) return null;
-
-  const compile = (type: number, src: string) => {
-    const sh = gl.createShader(type);
-    if (!sh) return null;
-    gl.shaderSource(sh, src);
-    gl.compileShader(sh);
-    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      gl.deleteShader(sh);
-      return null;
-    }
-    return sh;
+  const compile = (type: number, source: string) => {
+    const shader = gl.createShader(type); if (!shader) return null;
+    gl.shaderSource(shader, source); gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) { gl.deleteShader(shader); return null; }
+    return shader;
   };
-  const vs = compile(gl.VERTEX_SHADER, VERT_SRC);
-  const fs = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
-  if (!vs || !fs) return null;
-
+  const vertex = compile(gl.VERTEX_SHADER, VERT_SRC), fragment = compile(gl.FRAGMENT_SHADER, FRAG_SRC);
+  if (!vertex || !fragment) return null;
   const program = gl.createProgram()!;
-  gl.attachShader(program, vs);
-  gl.attachShader(program, fs);
-  gl.linkProgram(program);
-  gl.deleteShader(vs);
-  gl.deleteShader(fs);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    gl.deleteProgram(program);
-    return null;
-  }
-
+  gl.attachShader(program, vertex); gl.attachShader(program, fragment); gl.linkProgram(program);
+  gl.deleteShader(vertex); gl.deleteShader(fragment);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) { gl.deleteProgram(program); return null; }
   gl.useProgram(program);
-  const vao = gl.createVertexArray()!;
-  gl.bindVertexArray(vao);
-
-  const after = createGlTex(gl, 0);
-  const before = createGlTex(gl, 1);
-  const region = createGlTex(gl, 2);
-  const beforeRegion = createGlTex(gl, 4);
-  const overlay = createGlTex(gl, 3);
-  const warpGrid = createGlWarpTex(gl, 5);
-  const blend0 = createGlTex(gl, 6);
-  const blend100 = createGlTex(gl, 7);
-
-  gl.uniform1i(gl.getUniformLocation(program, 'u_after'), 0);
-  gl.uniform1i(gl.getUniformLocation(program, 'u_before'), 1);
-  gl.uniform1i(gl.getUniformLocation(program, 'u_region'), 2);
-  gl.uniform1i(gl.getUniformLocation(program, 'u_beforeRegion'), 4);
-  gl.uniform1i(gl.getUniformLocation(program, 'u_overlay'), 3);
-  gl.uniform1i(gl.getUniformLocation(program, 'u_warpGrid'), 5);
-  gl.uniform1i(gl.getUniformLocation(program, 'u_blend0'), 6);
-  gl.uniform1i(gl.getUniformLocation(program, 'u_blend100'), 7);
-
-  return {
-    gl,
-    program,
-    vao,
-    after,
-    before,
-    region,
-    tileSlots: new Map(),
-    beforeRegion,
-    overlay,
-    warpGrid,
-    blend0,
-    blend100,
-    uViewportCss: gl.getUniformLocation(program, 'u_viewportCss'),
-    uImgRectCss: gl.getUniformLocation(program, 'u_imgRectCss'),
-    uBgColor: gl.getUniformLocation(program, 'u_bgColor'),
-    uCompareMode: gl.getUniformLocation(program, 'u_compareMode'),
-    uSplitPos: gl.getUniformLocation(program, 'u_splitPos'),
-    uHasBefore: gl.getUniformLocation(program, 'u_hasBefore'),
-    uHasRegion: gl.getUniformLocation(program, 'u_hasRegion'),
-    uRegionRect: gl.getUniformLocation(program, 'u_regionRect'),
-    uHasBeforeRegion: gl.getUniformLocation(program, 'u_hasBeforeRegion'),
-    uBeforeRegionRect: gl.getUniformLocation(program, 'u_beforeRegionRect'),
-    uHasOverlay: gl.getUniformLocation(program, 'u_hasOverlay'),
-    uHasWarp: gl.getUniformLocation(program, 'u_hasWarp'),
-    uWarpSize: gl.getUniformLocation(program, 'u_warpSize'),
-    uHasBlend: gl.getUniformLocation(program, 'u_hasBlend'),
-    uBlendT: gl.getUniformLocation(program, 'u_blendT'),
-    uHasColorDelta: gl.getUniformLocation(program, 'u_hasColorDelta'),
-    uCd0: gl.getUniformLocation(program, 'u_cd0'),
-    uCd1: gl.getUniformLocation(program, 'u_cd1'),
-    uExpCon: gl.getUniformLocation(program, 'u_expCon'),
-    uWbGains: gl.getUniformLocation(program, 'u_wbGains'),
-    uVibSat: gl.getUniformLocation(program, 'u_vibSat'),
-    uHasCropPreview: gl.getUniformLocation(program, 'u_hasCropPreview'),
-    uCropPreviewRect: gl.getUniformLocation(program, 'u_cropPreviewRect'),
-    uCropPreviewRot: gl.getUniformLocation(program, 'u_cropPreviewRot'),
-  };
+  const vao = gl.createVertexArray()!; gl.bindVertexArray(vao);
+  const slots = Object.fromEntries(ROLES.map((role, unit) => [role, { front: texture(gl, unit), back: texture(gl, SCRATCH) }])) as Pick<GlState, TextureRole>;
+  const uniforms: GlState['uniforms'] = {};
+  for (const [unit, name] of ROLES.entries())
+    gl.uniform1i(gl.getUniformLocation(program, `u_${name}`), unit);
+  for (const name of ['viewportCss', 'imgRectCss', 'bgColor', 'compareMode', 'splitPos', 'hasAfter', 'afterRect',
+    'hasNeutral', 'neutralRect', 'hasUncropped', 'hasOverlay', 'cropEditing']) uniforms[name] = gl.getUniformLocation(program, `u_${name}`);
+  return { gl, program, vao, ...slots, uniforms };
 }
-
-export const LIQUIFY_MODES = [
-  { id: 'push', label: '推拉' },
-  { id: 'pushLeft', label: '向左推' },
-  { id: 'reconstruct', label: '重建' },
-  { id: 'twirl', label: '旋转' },
-  { id: 'pucker', label: '缩小' },
-  { id: 'bloat', label: '放大' },
-  { id: 'freeze', label: '冻结' },
-  { id: 'thaw', label: '解冻' },
-] as const;
-
-
-export interface DrawViewportOptions {
-  canvas: HTMLCanvasElement;
-  glStateRef: { current: GlState | null };
-  glFailedRef: { current: boolean };
-  primaryFrame: { width: number; height: number; rgba: Uint8Array };
-  afterFrame: { width: number; height: number; rgba: Uint8Array } | null;
-  beforeFrame: { width: number; height: number; rgba: Uint8Array } | null;
-  regionTiles: Array<{
-    originX: number;
-    originY: number;
-    width: number;
-    height: number;
-    fullWidth: number;
-    fullHeight: number;
-    rgba: Uint8Array;
-  }>;
-  beforeRegionFrame: {
-    originX: number;
-    originY: number;
-    width: number;
-    height: number;
-    fullWidth: number;
-    fullHeight: number;
-    rgba: Uint8Array;
-  } | null;
-  overlayFrame: { width: number; height: number; rgba: Uint8Array } | null;
-  liveGpuPreview?: LiveGpuPreview | null;
-  cropPreview?: LiveGpuCropPreview | null;
-  compareMode: 'none' | 'before' | 'split';
-  splitPos: number;
+export function disposeViewportGl(state: GlState): void {
+  for (const role of ROLES) { state.gl.deleteTexture(state[role].front.tex); state.gl.deleteTexture(state[role].back.tex); }
+  state.gl.bindVertexArray(null); state.gl.useProgram(null);
+  state.gl.deleteVertexArray(state.vao); state.gl.deleteProgram(state.program);
+}
+export function uploadStagedSlotsToGl(state: GlState, staged: Readonly<Record<TextureRole, TextureSlotState | null>>,
+  zoom: number, markUploaded: (role: TextureRole, digest: string) => void): number {
+  if (state.gl.isContextLost()) return 0;
+  let ms = 0;
+  for (const role of ROLES) {
+    const slot = staged[role]; if (!slot || slot.uploadedToGl) continue;
+    ms += upload(state.gl, state[role].back, SCRATCH, slot,
+      role === 'overlay' || zoom < 4 ? state.gl.LINEAR : state.gl.NEAREST, slot.contentDigest);
+    if (isGlSlotComplete(state.gl, state[role].back)) markUploaded(role, slot.contentDigest);
+  }
+  return ms;
+}
+export function swapPromotedGlSlots(state: GlState, roles: readonly TextureRole[]): void {
+  for (const role of roles) { const previous = state[role].front; state[role].front = state[role].back; state[role].back = previous; }
+}
+export interface DrawSnapshotOptions {
+  canvas: HTMLCanvasElement; glStateRef: { current: GlState | null }; glFailedRef: { current: boolean };
+  snapshot: PresentedSnapshot; staged: Readonly<Record<TextureRole, TextureSlotState | null>>;
+  markUploaded: (role: TextureRole, digest: string) => void;
+  commitReady: () => { promotedRoles: TextureRole[]; snapshot: PresentedSnapshot };
+  getProcessing: () => boolean;
+  crop?: CropSettings; cropEditing: boolean;
+  compareMode: 'none' | 'before' | 'split'; splitPos: number;
   containerSize: { width: number; height: number } | null;
-  computedImgRect: { left: number; top: number; width: number; height: number } | null;
-  photoExtent: { width: number; height: number } | null;
-  zoom: number;
+  computedImgRect: { left: number; top: number; width: number; height: number } | null; zoom: number;
 }
-
-export function drawViewportCanvas(opts: DrawViewportOptions): void {
-  const {
-    canvas,
-    glStateRef,
-    glFailedRef,
-    primaryFrame,
-    afterFrame,
-    beforeFrame,
-    regionTiles,
-    beforeRegionFrame,
-    overlayFrame,
-    liveGpuPreview,
-    cropPreview = null,
-    compareMode,
-    splitPos,
-    containerSize,
-    computedImgRect,
-    photoExtent,
-    zoom,
-  } = opts;
-  const { width, height, rgba } = primaryFrame;
-  if (rgba.length !== width * height * 4) return;
-
-  const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-  const viewW = containerSize ? containerSize.width : width;
-  const viewH = containerSize ? containerSize.height : height;
-  const targetW = Math.max(1, Math.round(viewW * dpr));
-  const targetH = Math.max(1, Math.round(viewH * dpr));
-  if (canvas.width !== targetW || canvas.height !== targetH) {
-    canvas.width = targetW;
-    canvas.height = targetH;
-  }
-
-  const imgRect = computedImgRect ?? { left: 0, top: 0, width: viewW, height: viewH };
-
-  if (!glStateRef.current && !glFailedRef.current) {
-    const init = initWebGl2(canvas);
-    if (init) {
-      glStateRef.current = init;
-    } else {
-      glFailedRef.current = true;
+export interface ViewportDrawTimings { texUploadMs: number; glDrawMs: number; sources: readonly object[]; }
+function normalizedRect(slot: TextureSlotState | null): [number, number, number, number] {
+  return slot ? [slot.validRect.x / slot.fullSize.width, slot.validRect.y / slot.fullSize.height,
+    slot.validRect.width / slot.fullSize.width, slot.validRect.height / slot.fullSize.height] : [0, 0, 1, 1];
+}
+export function drawPresentedSnapshot(opts: DrawSnapshotOptions): ViewportDrawTimings | undefined {
+  const { canvas, glStateRef, glFailedRef } = opts;
+  if (glStateRef.current && glStateRef.current.gl.canvas !== canvas) { disposeViewportGl(glStateRef.current); glStateRef.current = null; }
+  if (!glStateRef.current && !glFailedRef.current) { glStateRef.current = initWebGl2(canvas); glFailedRef.current = !glStateRef.current; }
+  const state = glStateRef.current;
+  if (state?.gl.isContextLost()) return;
+  let texUploadMs = state ? uploadStagedSlotsToGl(state, opts.staged, opts.snapshot.view?.zoom ?? opts.zoom, opts.markUploaded) : 0;
+  const cpu = new Map<string, HTMLCanvasElement>();
+  const prepareCpu = (slot: TextureSlotState) => {
+    const image = document.createElement('canvas'); image.width = slot.width; image.height = slot.height;
+    const context = image.getContext('2d'); if (!context) return null;
+    const rgba = slot.rgba.buffer instanceof ArrayBuffer
+      ? new Uint8ClampedArray(slot.rgba.buffer, slot.rgba.byteOffset, slot.rgba.byteLength) : new Uint8ClampedArray(slot.rgba);
+    context.putImageData(new ImageData(rgba, slot.width, slot.height), 0, 0); return image;
+  };
+  if (!state) {
+    for (const role of ROLES) {
+      const slot = opts.staged[role];
+      if (!slot || !slot.visibleRectCovered || !slot.targetDensityMet) continue;
+      const image = prepareCpu(slot); if (!image) continue;
+      cpu.set(slot.contentDigest, image); opts.markUploaded(role, slot.contentDigest);
     }
   }
-
-  const st = glStateRef.current;
-  if (st) {
-    const { gl } = st;
-    const magFilter = zoom >= 4 ? gl.NEAREST : gl.LINEAR;
-    gl.viewport(0, 0, targetW, targetH);
-    gl.useProgram(st.program);
-    gl.bindVertexArray(st.vao);
-
-    const warpBase = liveGpuPreview?.warpBase ?? null;
-    const useWarpBase = Boolean(
-      warpBase &&
-        liveGpuPreview?.warpGrid &&
-        warpBase.rgba.length === warpBase.width * warpBase.height * 4,
-    );
-    if (useWarpBase && warpBase) {
-      uploadSlot(gl, 0, st.after, warpBase.width, warpBase.height, warpBase.rgba, magFilter);
-    } else if (afterFrame && afterFrame.rgba.length === afterFrame.width * afterFrame.height * 4) {
-      uploadSlot(gl, 0, st.after, afterFrame.width, afterFrame.height, afterFrame.rgba, magFilter);
-    } else {
-      uploadSlot(gl, 0, st.after, width, height, rgba, magFilter);
-    }
-
-    const hasBefore = Boolean(
-      beforeFrame && beforeFrame.rgba.length === beforeFrame.width * beforeFrame.height * 4,
-    );
-    if (hasBefore && beforeFrame) {
-      uploadSlot(gl, 1, st.before, beforeFrame.width, beforeFrame.height, beforeFrame.rgba, magFilter);
-    }
-
-    const extentRef = photoExtent && photoExtent.width > 0 && photoExtent.height > 0 ? photoExtent : null;
-
-    const hasBeforeRegion = Boolean(
-      beforeRegionFrame &&
-        compareMode !== 'none' &&
-        beforeRegionFrame.fullWidth > 0 &&
-        beforeRegionFrame.fullHeight > 0 &&
-        (!extentRef ||
-          (beforeRegionFrame.fullWidth === extentRef.width &&
-            beforeRegionFrame.fullHeight === extentRef.height)) &&
-        beforeRegionFrame.rgba.length === beforeRegionFrame.width * beforeRegionFrame.height * 4,
-    );
-    if (hasBeforeRegion && beforeRegionFrame) {
-      uploadSlot(
-        gl,
-        4,
-        st.beforeRegion,
-        beforeRegionFrame.width,
-        beforeRegionFrame.height,
-        beforeRegionFrame.rgba,
-        magFilter,
-      );
-      gl.uniform4f(
-        st.uBeforeRegionRect,
-        beforeRegionFrame.originX / beforeRegionFrame.fullWidth,
-        beforeRegionFrame.originY / beforeRegionFrame.fullHeight,
-        beforeRegionFrame.width / beforeRegionFrame.fullWidth,
-        beforeRegionFrame.height / beforeRegionFrame.fullHeight,
-      );
-    }
-
-    const hasOverlay = Boolean(
-      overlayFrame && overlayFrame.rgba.length === overlayFrame.width * overlayFrame.height * 4,
-    );
-    if (hasOverlay && overlayFrame) {
-      uploadSlot(
-        gl,
-        3,
-        st.overlay,
-        overlayFrame.width,
-        overlayFrame.height,
-        overlayFrame.rgba,
-        gl.LINEAR,
-        (overlayFrame as { version?: number }).version,
-      );
-    }
-
-    const warp = liveGpuPreview?.warpGrid ?? null;
-    const hasWarp = Boolean(
-      warp && warp.width > 0 && warp.height > 0 && warp.data.length === warp.width * warp.height * 2,
-    );
-    if (hasWarp && warp) {
-      uploadWarpSlot(gl, 5, st.warpGrid, warp.width, warp.height, warp.data, warp.version);
-      gl.uniform2i(st.uWarpSize, warp.width, warp.height);
-    }
-    gl.uniform1i(st.uHasWarp, hasWarp ? 1 : 0);
-
-    const blend = liveGpuPreview?.blend ?? null;
-    const hasBlend = Boolean(
-      blend &&
-        blend.frame0.rgba.length === blend.frame0.width * blend.frame0.height * 4 &&
-        blend.frame100.rgba.length === blend.frame100.width * blend.frame100.height * 4,
-    );
-    if (hasBlend && blend) {
-      uploadSlot(gl, 6, st.blend0, blend.frame0.width, blend.frame0.height, blend.frame0.rgba, magFilter);
-      uploadSlot(gl, 7, st.blend100, blend.frame100.width, blend.frame100.height, blend.frame100.rgba, magFilter);
-      gl.uniform1f(st.uBlendT, blend.t);
-    }
-    gl.uniform1i(st.uHasBlend, hasBlend ? 1 : 0);
-
-    const cd = liveGpuPreview?.colorDelta ?? null;
-    const hasColorDelta = Boolean(
-      cd &&
-        (Math.abs(cd.liveExposure - cd.baseExposure) > 1e-4 ||
-          Math.abs(cd.brightness) > 1e-4 ||
-          Math.abs(cd.liveContrast - cd.baseContrast) > 1e-4 ||
-          Math.abs(cd.highlights) > 1e-4 ||
-          Math.abs(cd.shadows) > 1e-4 ||
-          Math.abs(cd.whites) > 1e-4 ||
-          Math.abs(cd.blacks) > 1e-4 ||
-          Math.abs(cd.wbGains[0] - 1) > 1e-4 ||
-          Math.abs(cd.wbGains[1] - 1) > 1e-4 ||
-          Math.abs(cd.wbGains[2] - 1) > 1e-4 ||
-          Math.abs(cd.liveVibrance - cd.baseVibrance) > 1e-4 ||
-          Math.abs(cd.liveSaturation - cd.baseSaturation) > 1e-4 ||
-          Math.abs(cd.vignette) > 1e-4),
-    );
-    if (hasColorDelta && cd) {
-      gl.uniform4f(st.uCd0, cd.baseExposure, cd.liveExposure, cd.highlights, cd.shadows);
-      gl.uniform4f(st.uCd1, cd.whites, cd.blacks, cd.vignette, cd.brightness);
-      gl.uniform4f(st.uExpCon, cd.baseContrast, cd.liveContrast, 0, 0);
-      gl.uniform3f(st.uWbGains, cd.wbGains[0], cd.wbGains[1], cd.wbGains[2]);
-      gl.uniform4f(
-        st.uVibSat,
-        cd.baseVibrance,
-        cd.liveVibrance,
-        cd.baseSaturation,
-        cd.liveSaturation,
-      );
-    }
-    gl.uniform1i(st.uHasColorDelta, hasColorDelta ? 1 : 0);
-
-    const hasCropPreview = Boolean(cropPreview);
-    if (hasCropPreview && cropPreview) {
-      gl.uniform4f(
-        st.uCropPreviewRect,
-        cropPreview.rect[0],
-        cropPreview.rect[1],
-        cropPreview.rect[2],
-        cropPreview.rect[3],
-      );
-      gl.uniform3f(
-        st.uCropPreviewRot,
-        Math.cos(cropPreview.straightenRad),
-        Math.sin(cropPreview.straightenRad),
-        cropPreview.srcAspect,
-      );
-    }
-    gl.uniform1i(st.uHasCropPreview, hasCropPreview ? 1 : 0);
-
-    gl.uniform2f(st.uViewportCss, viewW, viewH);
-    gl.uniform4f(st.uImgRectCss, imgRect.left, imgRect.top, imgRect.width, imgRect.height);
-    gl.uniform1i(
-      st.uCompareMode,
-      compareMode === 'before' ? 1 : compareMode === 'split' ? 2 : 0,
-    );
-    gl.uniform1f(st.uSplitPos, splitPos);
-    gl.uniform1i(st.uHasBefore, hasBefore ? 1 : 0);
-    const isLight = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
-    if (isLight) {
-      gl.uniform3f(st.uBgColor, 0.902, 0.902, 0.925); // #E6E6EC
-    } else {
-      gl.uniform3f(st.uBgColor, 0.0706, 0.0706, 0.0784); // #121214
-    }
-    gl.uniform1i(st.uHasRegion, 0);
-    gl.uniform1i(st.uHasBeforeRegion, hasBeforeRegion ? 1 : 0);
-    gl.uniform1i(st.uHasOverlay, hasOverlay ? 1 : 0);
-
-    gl.disable(gl.SCISSOR_TEST);
-    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-
-    if (compareMode !== 'before' && regionTiles.length > 0 && !hasBlend && !useWarpBase && !hasWarp && !hasCropPreview) {
-      const activeKeys = new Set<string>();
-      gl.enable(gl.SCISSOR_TEST);
-      gl.uniform1i(st.uHasRegion, 1);
-      for (const tile of regionTiles) {
-        if (
-          tile.fullWidth <= 0 ||
-          tile.fullHeight <= 0 ||
-          (extentRef && (tile.fullWidth !== extentRef.width || tile.fullHeight !== extentRef.height)) ||
-          tile.rgba.length !== tile.width * tile.height * 4
-        ) {
-          continue;
-        }
-        const sx0 = Math.max(0, Math.floor((imgRect.left + (tile.originX / tile.fullWidth) * imgRect.width) * dpr));
-        const sx1 = Math.min(targetW, Math.ceil((imgRect.left + ((tile.originX + tile.width) / tile.fullWidth) * imgRect.width) * dpr));
-        const topPx0 = Math.max(0, Math.floor((imgRect.top + (tile.originY / tile.fullHeight) * imgRect.height) * dpr));
-        const topPx1 = Math.min(targetH, Math.ceil((imgRect.top + ((tile.originY + tile.height) / tile.fullHeight) * imgRect.height) * dpr));
-        if (sx1 <= sx0 || topPx1 <= topPx0) continue;
-
-        const key = `${tile.originX},${tile.originY},${tile.width},${tile.height}`;
-        activeKeys.add(key);
-        let slot = st.tileSlots.get(key);
-        if (!slot) {
-          slot = createGlTex(gl, 2);
-          st.tileSlots.set(key, slot);
-        }
-        uploadSlot(gl, 2, slot, tile.width, tile.height, tile.rgba, magFilter);
-        gl.uniform4f(
-          st.uRegionRect,
-          tile.originX / tile.fullWidth,
-          tile.originY / tile.fullHeight,
-          tile.width / tile.fullWidth,
-          tile.height / tile.fullHeight,
-        );
-        gl.scissor(sx0, targetH - topPx1, sx1 - sx0, topPx1 - topPx0);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      }
-      gl.disable(gl.SCISSOR_TEST);
-      if (st.tileSlots.size > 64) {
-        for (const [key, slot] of st.tileSlots.entries()) {
-          if (!activeKeys.has(key) && st.tileSlots.size > 64) {
-            gl.deleteTexture(slot.tex);
-            st.tileSlots.delete(key);
-          }
-        }
-      }
-    }
-    return;
+  const { promotedRoles, snapshot } = opts.commitReady();
+  if (state) swapPromotedGlSlots(state, promotedRoles);
+  const view = snapshot.view;
+  const viewport = view?.viewportSize ?? opts.containerSize ?? { width: 1, height: 1 };
+  const dpr = view?.dpr ?? Math.min(2.5, Math.max(1, window.devicePixelRatio || 1));
+  const imageRect = view?.imageRect ?? opts.computedImgRect ?? { left: 0, top: 0, ...viewport };
+  const cropEditing = view?.cropEditing ?? opts.cropEditing;
+  const compare = view?.compareMode ?? opts.compareMode;
+  const crop = view?.crop ?? opts.crop;
+  const zoom = view?.zoom ?? opts.zoom;
+  const width = Math.max(1, Math.round(viewport.width * dpr)), height = Math.max(1, Math.round(viewport.height * dpr));
+  if (canvas.width !== width) canvas.width = width;
+  if (canvas.height !== height) canvas.height = height;
+  if (canvas.style) {
+    const physicalRatio = dpr / (window.devicePixelRatio || 1);
+    canvas.style.width = `${viewport.width * physicalRatio}px`; canvas.style.height = `${viewport.height * physicalRatio}px`;
   }
-
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  const isLight2d = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
-  ctx.fillStyle = isLight2d ? '#E6E6EC' : '#121214';
-  ctx.fillRect(0, 0, targetW, targetH);
-  const toClamped = (src: Uint8Array): Uint8ClampedArray<ArrayBuffer> =>
-    src.buffer instanceof ArrayBuffer
-      ? new Uint8ClampedArray(src.buffer, src.byteOffset, src.byteLength)
-      : new Uint8ClampedArray(src);
-
-  const tmp = document.createElement('canvas');
-  tmp.width = width;
-  tmp.height = height;
-  tmp.getContext('2d')?.putImageData(new ImageData(toClamped(rgba), width, height), 0, 0);
-  ctx.imageSmoothingEnabled = zoom < 4;
-  ctx.drawImage(tmp, imgRect.left * dpr, imgRect.top * dpr, imgRect.width * dpr, imgRect.height * dpr);
-
-  if (overlayFrame && overlayFrame.rgba.length === overlayFrame.width * overlayFrame.height * 4) {
-    const ovTmp = document.createElement('canvas');
-    ovTmp.width = overlayFrame.width;
-    ovTmp.height = overlayFrame.height;
-    ovTmp.getContext('2d')?.putImageData(
-      new ImageData(toClamped(overlayFrame.rgba), overlayFrame.width, overlayFrame.height),
-      0,
-      0,
-    );
-    ctx.drawImage(ovTmp, imgRect.left * dpr, imgRect.top * dpr, imgRect.width * dpr, imgRect.height * dpr);
+  const valid = (slot: TextureSlotState | null, uncropped: boolean) => {
+    if (!slot || slot.quality === 'proxy' || (crop && !textureMatchesCrop(slot, crop, uncropped))) return false;
+    const sx = imageRect.width / slot.fullSize.width, sy = imageRect.height / slot.fullSize.height;
+    const x = Math.max(0, Math.min(slot.fullSize.width, -imageRect.left / sx));
+    const y = Math.max(0, Math.min(slot.fullSize.height, -imageRect.top / sy));
+    const right = Math.max(x, Math.min(slot.fullSize.width, (viewport.width - imageRect.left) / sx));
+    const bottom = Math.max(y, Math.min(slot.fullSize.height, (viewport.height - imageRect.top) / sy));
+    return slot.width + 1 >= slot.validRect.width * Math.min(1, sx * dpr) &&
+      slot.height + 1 >= slot.validRect.height * Math.min(1, sy * dpr) &&
+      rectCovers(slot.validRect, { x, y, width: right - x, height: bottom - y }, 2);
+  };
+  const after = compare !== 'before' && !cropEditing && valid(snapshot.afterViewport, false) ? snapshot.afterViewport : null;
+  const uncropped = compare !== 'before' && cropEditing && valid(snapshot.uncroppedOverview, true) ? snapshot.uncroppedOverview : null;
+  const neutral = compare !== 'none' && valid(snapshot.neutralBefore, cropEditing) ? snapshot.neutralBefore : null;
+  const photo = cropEditing ? uncropped : after;
+  const overlay = !cropEditing && photo?.kind !== 'original' && snapshot.overlayMask &&
+    snapshot.overlayMask.version.photoEpoch === photo?.version.photoEpoch &&
+    snapshot.overlayMask.version.geometryRevision === photo?.version.geometryRevision &&
+    snapshot.overlayMask.fullSize.width === photo?.fullSize.width && snapshot.overlayMask.fullSize.height === photo?.fullSize.height
+    ? snapshot.overlayMask : null;
+  const sources: object[] = [];
+  if (compare !== 'before' && photo) {
+    sources.push(photo); if (overlay) sources.push(overlay);
   }
+  if (compare !== 'none' && neutral) sources.push(neutral);
+  if (canvas.dataset) {
+    const primary = compare === 'before' ? neutral : photo;
+    canvas.dataset.pmDisplayTarget = JSON.stringify({ version: snapshot.version,
+      kind: primary ? (compare === 'before' ? 'original' : primary.kind) : null,
+      processing: opts.getProcessing(), quality: primary?.quality ?? null,
+      camera: view ?? { viewportSize: viewport, dpr, imageRect, zoom, cropEditing, compareMode: compare },
+      pixelSize: primary ? { width: primary.width, height: primary.height } : null,
+      validRect: primary?.validRect, fullSize: primary?.fullSize });
+  }
+  if (state) {
+    const { gl, uniforms: u } = state;
+    const filter = zoom >= 4 ? gl.NEAREST : gl.LINEAR;
+    for (const [unit, role] of ROLES.entries()) {
+      const slot = role === 'after' ? after : role === 'uncropped' ? uncropped : role === 'neutral' ? neutral : overlay;
+      if (slot) texUploadMs += upload(gl, state[role].front, unit, slot, role === 'overlay' ? gl.LINEAR : filter, slot.contentDigest);
+    }
+    gl.viewport(0, 0, width, height); gl.useProgram(state.program); gl.bindVertexArray(state.vao);
+    for (const [unit, role] of ROLES.entries()) {
+      gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, state[role].front.tex);
+    }
+    gl.uniform2f(u.viewportCss, viewport.width, viewport.height);
+    gl.uniform4f(u.imgRectCss, imageRect.left, imageRect.top, imageRect.width, imageRect.height);
+    gl.uniform1i(u.compareMode, compare === 'before' ? 1 : compare === 'split' ? 2 : 0); gl.uniform1f(u.splitPos, opts.splitPos);
+    gl.uniform1i(u.hasAfter, after ? 1 : 0); gl.uniform4f(u.afterRect, ...normalizedRect(after));
+    gl.uniform1i(u.hasNeutral, neutral ? 1 : 0); gl.uniform4f(u.neutralRect, ...normalizedRect(neutral));
+    gl.uniform1i(u.hasUncropped, uncropped ? 1 : 0); gl.uniform1i(u.cropEditing, cropEditing ? 1 : 0);
+    gl.uniform1i(u.hasOverlay, overlay ? 1 : 0);
+    const light = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
+    gl.uniform3f(u.bgColor, ...(light ? [0.902, 0.902, 0.925] : [0.0706, 0.0706, 0.0784]) as [number, number, number]);
+    const started = performance.now(); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.BLEND); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    return sources.length ? { texUploadMs, glDrawMs: performance.now() - started, sources } : undefined;
+  }
+  const context = canvas.getContext('2d'); if (!context) return;
+  context.setTransform(1, 0, 0, 1, 0, 0); context.fillStyle = '#121214'; context.fillRect(0, 0, width, height);
+  const draw = (slot: TextureSlotState | null) => {
+    if (!slot) return;
+    const image = cpu.get(slot.contentDigest) ?? prepareCpu(slot); if (!image) return;
+    context.imageSmoothingEnabled = zoom < 4;
+    context.drawImage(image, (imageRect.left + imageRect.width * slot.validRect.x / slot.fullSize.width) * dpr,
+      (imageRect.top + imageRect.height * slot.validRect.y / slot.fullSize.height) * dpr,
+      imageRect.width * slot.validRect.width / slot.fullSize.width * dpr,
+      imageRect.height * slot.validRect.height / slot.fullSize.height * dpr);
+  };
+  if (compare === 'before') draw(neutral);
+  else if (compare === 'split') {
+    const split = (imageRect.left + opts.splitPos * imageRect.width) * dpr;
+    context.save(); context.beginPath(); context.rect(0, 0, split, height); context.clip(); draw(neutral); context.restore();
+    context.save(); context.beginPath(); context.rect(split, 0, width - split, height); context.clip(); draw(photo); context.restore();
+  } else draw(photo);
 }

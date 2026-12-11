@@ -38,6 +38,23 @@ impl SidecarStore {
         let need_face = self.portrait.beauty.face.as_ref().is_none_or(|(r, _)| *r != self.portrait.revision);
         let need_lookup = self.portrait.beauty.lookup.as_ref().is_none_or(|(r, _)| *r != epoch.inpaint_revision);
         if need_face || need_lookup {
+            if need_lookup && self.portrait.beauty.lookup_pass.is_none() {
+                self.portrait.beauty.lookup_pass = Some(ctx.with_validation_scope("S3 repair lookup", |device, _| {
+                    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("native source repair occupancy"),
+                        source: wgpu::ShaderSource::Wgsl(LOOKUP.into()),
+                    });
+                    Ok(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                        label: Some("S3 repair occupancy"),
+                        layout: None,
+                        module: &module,
+                        entry_point: Some("lookup"),
+                        compilation_options: Default::default(),
+                        cache: ctx.pipeline_cache(),
+                    }))
+                })?);
+                ctx.mark_pipeline_cache_dirty();
+            }
             let patches = self.repair.host.as_ref().map(|b| b.header.patches.as_slice()).unwrap_or(&[]);
             let lookup_size = if patches.is_empty() { [1, 1] } else { [source.width, source.height] };
             let face_size = [face.metadata.width, face.metadata.height];
@@ -64,10 +81,6 @@ impl SidecarStore {
             });
             let lookup = need_lookup.then(|| {
                 let t = create(lookup_size, wgpu::TextureFormat::Rgba8Uint);
-                if self.portrait.beauty.lookup_pass.is_none() {
-                    let module = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("native source repair occupancy"), source: wgpu::ShaderSource::Wgsl(LOOKUP.into()) });
-                    self.portrait.beauty.lookup_pass = Some(ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("S3 repair occupancy"), layout: None, module: &module, entry_point: Some("lookup"), compilation_options: Default::default(), cache: None }));
-                }
                 let mut words = [[0u32; 4]; 17];
                 words[0][0] = patches.len() as u32;
                 for (out, patch) in words[1..].iter_mut().zip(patches) { *out = patch.source_rect; }

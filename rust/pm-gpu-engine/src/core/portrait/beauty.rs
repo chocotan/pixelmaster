@@ -1,7 +1,7 @@
 //! One cached full-canvas boundary around the approved native byte DAG.
 use super::*;
 use crate::passes::portrait_beauty::{
-    composition::{sidecar_hash, CallerReservation, CompositionInputs, CompositionNode, CompositionPass, CompositionPlan},
+    composition::{sidecar_hash_with_canvas, CallerReservation, CompositionInputs, CompositionNode, CompositionPass, CompositionPlan},
     correction::{CorrectionKey, InpaintProtection}, moisture::SourcePrecision,
     resource_plan::MaskCoverage, unification::SemanticPackedMask, BeautyInputs, NativeArithmetic,
 };
@@ -10,6 +10,36 @@ use crate::uniforms::beauty::BeautyParams;
 #[derive(Default)]
 pub(in crate::core_pipeline) struct BeautyStage { pass: Option<CompositionPass> }
 impl BeautyStage {
+    pub(crate) fn prewarm(&mut self, ctx: &GpuContext, pool: &mut TexturePool) -> Result<bool> {
+        if self.pass.is_some() {
+            return Ok(false);
+        }
+        let started = std::time::Instant::now();
+        let delta = CompositionPass::immutable_asset_bytes();
+        pool.reserve_pipeline_asset_delta(delta)?;
+        let pass = ctx.with_validation_scope("S3 composition", |device, _| {
+            CompositionPass::with_output_format_and_arithmetic_cached(
+                device,
+                wgpu::TextureFormat::Rgba32Float,
+                NativeArithmetic::CanonicalSse41,
+                ctx.pipeline_cache(),
+            )
+        });
+        match pass {
+            Ok(pass) => {
+                ctx.mark_pipeline_cache_dirty();
+                self.pass = Some(pass);
+                eprintln!("[portrait_prepare] phase=beauty_pipeline built=true wall_ms={:.6} immutable_bytes={delta}",
+                    started.elapsed().as_secs_f64() * 1000.0);
+                Ok(true)
+            }
+            Err(error) => {
+                pool.rollback_pipeline_asset_delta(delta);
+                Err(error)
+            }
+        }
+    }
+
     pub fn frame(
         &mut self, ctx: &GpuContext, pool: &mut TexturePool, graph: &mut RenderGraph,
         batch: &mut Batch, encoder: &mut Option<wgpu::CommandEncoder>,
@@ -22,9 +52,21 @@ impl BeautyStage {
             stats.bypasses += 1;
             return Ok((input.clone(), upstream));
         };
-        let plan = CompositionPlan::new(roi.width, roi.height, params, MaskCoverage::Present)?;
+        let plan = CompositionPlan::with_cached_references_for_canvas(
+            roi.width,
+            roi.height,
+            roi.canvas_width,
+            roi.canvas_height,
+            params,
+            MaskCoverage::Present,
+        )?;
         if plan.is_identity() { stats.bypasses += 1; return Ok((input.clone(), upstream)); }
-        ensure!(roi.origin_x == 0 && roi.origin_y == 0 && [roi.width, roi.height] == [roi.canvas_width, roi.canvas_height], "S3 requires a full-canvas checkpoint; 100MP tiled S3 is not supported");
+        ensure!(
+            roi.origin_x.checked_add(roi.width).is_some_and(|x1| x1 <= roi.canvas_width)
+                && roi.origin_y.checked_add(roi.height).is_some_and(|y1| y1 <= roi.canvas_height)
+                && pm_render_contract::RenderExtent::preview(roi.width, roi.height).is_ok(),
+            "S3 requires a full-canvas checkpoint; 100MP tiled S3 is not supported"
+        );
         let sidecars = sidecars.ok_or_else(|| anyhow::anyhow!("S3 source mask/repair occupancy missing"))?;
         let precision = match input.format() {
             wgpu::TextureFormat::Rgba32Float => SourcePrecision::LinearRgba32,
@@ -53,15 +95,26 @@ impl BeautyStage {
         let key = NodeKey {
             node: NodeId::PortraitBeauty, upstream: upstream.fingerprint(),
             parameters: fingerprint(&bytemuck::bytes_of(params)),
-            sidecars: sidecar_hash(correction, sk, precision, NativeArithmetic::CanonicalSse41), roi,
+            sidecars: sidecar_hash_with_canvas(correction, sk, precision, NativeArithmetic::CanonicalSse41, [roi.canvas_width, roi.canvas_height]), roi,
         };
         if let Some(cached) = graph.cache.get(key) { stats.hits += 1; return Ok((cached, key)); }
         let output = batch.acquire(ctx, pool, graph, [roi.width, roi.height], wgpu::TextureFormat::Rgba32Float, PROTECTED)?;
-        if self.pass.is_none() { self.pass = Some(CompositionPass::with_output_format_and_arithmetic(&ctx.device, wgpu::TextureFormat::Rgba32Float, NativeArithmetic::CanonicalSse41)?); ctx.check()?; }
+        self.prewarm(ctx, pool)?;
         // Input/output/fields are live PoolTextures; mask/lookup/semantic buffers are
         // charged by SidecarStore. Staging is already reserved by Core before this call.
         let caller = CallerReservation::for_inputs(input, &output, &inputs, 0)?;
-        pool.trim(true);
+        let reference_key = NodeKey { node: NodeId::PortraitReferences, upstream: upstream.fingerprint(), parameters: 0,
+            sidecars: sidecar_hash_with_canvas(correction, sk, precision, NativeArithmetic::CanonicalSse41, [roi.canvas_width, roi.canvas_height]), roi };
+        let cached_references = graph.cache.get(reference_key).and_then(|source| {
+            let rest: Option<Vec<_>> = (0..7).map(|i| graph.cache.auxiliary(reference_key,i)).collect();
+            rest.map(|mut textures| {textures.insert(0,source);textures.try_into().unwrap()})
+        });
+        let references_ready = cached_references.is_some();
+        let references: [wgpu::Texture;8] = if let Some(textures)=cached_references {stats.hits+=1;textures} else {
+            let mut textures=Vec::new();
+            for _ in 0..8 {textures.push(batch.acquire(ctx,pool,graph,[roi.width,roi.height],wgpu::TextureFormat::Rgba8Uint,PROTECTED)?);}
+            textures.try_into().unwrap()
+        };
         let allocation = loop {
             match plan.allocate_borrowing(&ctx.device, pool, correction, caller, caller) {
                 Ok(allocation) => break allocation,
@@ -71,17 +124,16 @@ impl BeautyStage {
         let encoded = (|| {
             let node = CompositionNode::new(self.pass.as_ref().unwrap(), &plan, inputs, Some(&allocation))?;
             debug_assert_eq!(node_key(&node, upstream, roi), key);
-            node.encode(&ctx.device, encoder.as_mut().unwrap(), input, &output)
+            node.encode_cached(&ctx.device, encoder.as_mut().unwrap(), input, &output, &references, references_ready)
         })();
-        if encoded.is_ok() { ctx.queue.submit([encoder.take().unwrap().finish()]); }
-        else { drop(encoder.take()); ctx.queue.submit([]); }
-        ctx.device.poll(wgpu::Maintain::Wait);
-        let checked = ctx.check();
-        allocation.release(pool)?;
-        *encoder = Some(ctx.device.create_command_encoder(&Default::default()));
-        encoded?; checked?;
+        batch.retain_composition(allocation);
+        let dispatch = encoded?;
+        if !references_ready {
+            pending.push(Pending {key:reference_key,main:references[0].clone(),auxiliary:references[1..].to_vec()});
+            stats.dirty.insert(NodeId::PortraitReferences);
+        }
         pending.push(Pending { key, main: output.clone(), auxiliary: vec![] });
-        stats.dispatches += u32::try_from(plan.dispatch_count())?;
+        if let crate::passes::portrait_beauty::BeautyDispatch::Encoded {dispatches}=dispatch {stats.dispatches+=u32::from(dispatches);}
         stats.dirty.insert(key.node);
         Ok((output, key))
     }

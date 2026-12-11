@@ -1,5 +1,8 @@
-import { useCallback } from 'react';
+import { useCallback, useEffect } from 'react';
+import type { RenderVersion } from '../../electron-src/renderProtocol';
 import type { AdjustParams, AdjustSubMode, CurveBank, RenderFrame } from '../types/editor';
+import { nativeClient } from '../services/nativeClient';
+import { geometryChanged, warpParamsJson } from '../state/liveGpuPreview';
 import {
   clearRecord,
   createDefaultCustomMaskUiState,
@@ -25,6 +28,7 @@ export interface UseLocalMasksOptions {
   compareMode: 'none' | 'before' | 'split';
   compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
   photoEpoch: React.MutableRefObject<number>;
+  getOverlayVersion: () => RenderVersion;
   localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
   customMaskUiRef: React.MutableRefObject<CustomMaskUiState>;
   hoverPreviewSeqRef: React.MutableRefObject<number>;
@@ -52,6 +56,7 @@ export function useLocalMasks({
   compareMode,
   compareModeRef,
   photoEpoch,
+  getOverlayVersion,
   localCurvesRef,
   customMaskUiRef,
   hoverPreviewSeqRef,
@@ -163,62 +168,61 @@ export function useLocalMasks({
     ],
   );
 
+  const requestOverlay = useCallback(
+    async (mask: number, semantic: number) => {
+      const seq = ++hoverPreviewSeqRef.current;
+      const state = editorStore.getState();
+      const sourcePath = state.photos[state.activeIndex]?.path;
+      if (!state.params || !sourcePath) return;
+      const capturedParams = state.params;
+      const version = { ...getOverlayVersion(), photoEpoch: photoEpoch.current };
+      const isCurrent = () => {
+        const current = editorStore.getState();
+        const liveVersion = getOverlayVersion();
+        return seq === hoverPreviewSeqRef.current && version.photoEpoch === photoEpoch.current &&
+          version.geometryRevision === liveVersion.geometryRevision &&
+          current.photos[current.activeIndex]?.path === sourcePath && current.params !== null &&
+          !geometryChanged(capturedParams, current.params);
+      };
+      try {
+        const res = await nativeClient.getLocalOverlay(mask, semantic, capturedParams, version, sourcePath);
+        if (isCurrent()) setOverlayFrame(res);
+      } catch {
+        if (isCurrent()) setOverlayFrame(null);
+      }
+    },
+    [getOverlayVersion, photoEpoch, hoverPreviewSeqRef, setOverlayFrame],
+  );
+
   const refreshOverlayForUi = useCallback(
     async (ui: CustomMaskUiState) => {
-      if (!ui.overlay || !activePhoto) {
+      if (ui.overlay && ui.areaScope === 'main') {
+        await requestOverlay(ui.personSlot === 0 ? 0 : 1 + ui.personSlot, ui.semanticId);
+      } else if (ui.overlay && ui.areaScope === 'other' && ui.otherTarget === 'bg') {
+        await requestOverlay(1, 11);
+      } else {
+        hoverPreviewSeqRef.current += 1;
         setOverlayFrame(null);
-        return;
       }
-      if (ui.areaScope === 'main') {
-        const epoch = photoEpoch.current;
-        const maskZero = ui.personSlot === 0 ? 0 : 1 + ui.personSlot;
-        try {
-          const res = await window.pixelmaster.getLocalOverlay(maskZero, ui.semanticId);
-          if (epoch === photoEpoch.current) setOverlayFrame(res);
-        } catch {
-          if (epoch === photoEpoch.current) setOverlayFrame(null);
-        }
-        return;
-      }
-      if (ui.areaScope === 'other' && ui.otherTarget === 'bg') {
-        const epoch = photoEpoch.current;
-        try {
-          const res = await window.pixelmaster.getLocalOverlay(1, 11);
-          if (epoch === photoEpoch.current) setOverlayFrame(res);
-        } catch {
-          if (epoch === photoEpoch.current) setOverlayFrame(null);
-        }
-        return;
-      }
-      setOverlayFrame(null);
     },
-    [activePhoto, photoEpoch, setOverlayFrame],
+    [requestOverlay, hoverPreviewSeqRef, setOverlayFrame],
   );
+
+  const overlayGeometryKey = params ? warpParamsJson(params) : null;
+  useEffect(() => {
+    if (customMaskUiRef.current.overlay) void refreshOverlayForUi(customMaskUiRef.current);
+  }, [overlayGeometryKey, aiSummary, activePhoto?.path, customMaskUiRef, refreshOverlayForUi]);
 
   const handlePreviewAiMaskOverlay = useCallback(
     (target: { kind: 'ai'; personSlot: number; semanticId: number } | { kind: 'bg' } | null) => {
-      const seq = ++hoverPreviewSeqRef.current;
       if (!target || !activePhoto) {
         void refreshOverlayForUi(customMaskUiRef.current);
         return;
       }
-      const epoch = photoEpoch.current;
       const maskZero = target.kind === 'bg' ? 1 : target.personSlot === 0 ? 0 : 1 + target.personSlot;
-      const semantic = target.kind === 'bg' ? 11 : target.semanticId;
-      void window.pixelmaster
-        .getLocalOverlay(maskZero, semantic)
-        .then((res) => {
-          if (epoch === photoEpoch.current && seq === hoverPreviewSeqRef.current) {
-            setOverlayFrame(res);
-          }
-        })
-        .catch(() => {
-          if (epoch === photoEpoch.current && seq === hoverPreviewSeqRef.current) {
-            setOverlayFrame(null);
-          }
-        });
+      void requestOverlay(maskZero, target.kind === 'bg' ? 11 : target.semanticId);
     },
-    [activePhoto, refreshOverlayForUi, hoverPreviewSeqRef, customMaskUiRef, photoEpoch, setOverlayFrame],
+    [activePhoto, requestOverlay, refreshOverlayForUi, customMaskUiRef],
   );
 
   const handleToggleMaskOverlay = useCallback(

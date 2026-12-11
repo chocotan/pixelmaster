@@ -1,3 +1,5 @@
+import type { BodySupportReport } from './renderProtocol';
+import { createNativeRenderScheduler, nativeRequestPolicy } from './renderScheduler';
 import { app } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,6 +14,7 @@ export interface NativeProgressSnapshot {
 export interface NativeAddon {
   PixelMasterBridge: new (configJson?: string) => {
     cancel(): void;
+    cancelModelWork?(): void;
     resetCancellation(): void;
     getProgress(): NativeProgressSnapshot | null;
     clearProgress(): void;
@@ -27,12 +30,14 @@ export interface NativeAddon {
       maxHeight: number,
       neutralCompare: boolean | null,
       interactive?: boolean | null,
+      skipHistogram?: boolean | null,
     ): Promise<{
       width: number;
       height: number;
       rgba: Buffer;
       gpuMs: number;
       histR: number[];
+      timings?: Record<string, unknown>;
       histG: number[];
       histB: number[];
       histLuma: number[];
@@ -47,29 +52,73 @@ export interface NativeAddon {
       height: number,
       neutralCompare: boolean | null,
       interactive?: boolean | null,
+      outputWidth?: number | null,
+      outputHeight?: number | null,
     ): Promise<{
       originX: number;
       originY: number;
       width: number;
       height: number;
+      pixelWidth?: number;
+      pixelHeight?: number;
       fullWidth: number;
       fullHeight: number;
       rgba: Buffer;
       gpuMs: number;
+      timings?: Record<string, unknown>;
+      bodySupport?: BodySupportReport | null;
     }>;
-    getLocalOverlay(mask: number, semantic: number): Promise<{ width: number; height: number; rgba: Buffer } | null>;
+    renderViewport?(
+      paramsJson: string,
+      curvesJson: string | null,
+      localCurvesJson: string | null,
+      originX: number,
+      originY: number,
+      width: number,
+      height: number,
+      outputWidth: number,
+      outputHeight: number,
+      neutralCompare: boolean | null,
+      interactive?: boolean | null,
+    ): Promise<{
+      originX: number;
+      originY: number;
+      width: number;
+      height: number;
+      pixelWidth?: number;
+      pixelHeight?: number;
+      fullWidth: number;
+      fullHeight: number;
+      rgba: Buffer;
+      gpuMs: number;
+      timings?: Record<string, unknown>;
+      bodySupport?: BodySupportReport | null;
+    }>;
+    computeGlobalHistogram?(
+      paramsJson: string,
+      curvesJson: string | null,
+      localCurvesJson: string | null,
+      maxEdge?: number | null,
+    ): Promise<{
+      histR: number[];
+      histG: number[];
+      histB: number[];
+      histLuma: number[];
+      gpuMs?: number;
+      timings?: Record<string, unknown>;
+    }>;
+    getLocalOverlay(mask: number, semantic: number, paramsJson?: string, sourcePath?: string): Promise<{ width: number; height: number; rgba: Buffer; paramsJson?: string | null } | null>;
     applyCustomMasks(documentJson: string, cropJson: string | null): Promise<boolean>;
     applyRemoveOperation(operationJson: string): Promise<number>;
     liquifyCommand(commandJson: string): Promise<string>;
-    liquifyFreezeOverlay(): Promise<{ width: number; height: number; rgba: Buffer } | null>;
+    liquifyFreezeOverlay(paramsJson: string, sourcePath: string): Promise<{ width: number; height: number; rgba: Buffer; paramsJson?: string | null } | null>;
     liquifyWarpGrid(maxEdge?: number | null): Promise<{ width: number; height: number; data: Buffer } | null>;
-    liquifyBaseFrame(): Promise<{ width: number; height: number; rgba: Buffer } | null>;
     computeWarpGrid(
       baseParamsJson: string,
       liveParamsJson: string,
       gridW: number,
       gridH: number,
-    ): Promise<{ width: number; height: number; data: Buffer } | null>;
+    ): Promise<{ width: number; height: number; data: Buffer; bodySupport?: BodySupportReport | null } | null>;
     repairCommand(commandJson: string): Promise<string>;
     aiRemoveCommand(commandJson: string): Promise<string>;
     autoStraighten(paramsJson: string): Promise<number>;
@@ -85,6 +134,59 @@ export interface NativeAddon {
       dcpProfilePath?: string | null,
     ): Promise<unknown>;
     setDcpProfile(dcpPath: string | null, amount: number): Promise<boolean>;
+    readThumbnailCached(path: string, maxEdge: number): Promise<Buffer>;
+    prewarmStartupModels(): Promise<boolean>;
+    scheduleRawWindow(libraryPaths: string[], activeIndex: number): boolean;
+    cancelRawWindow(): boolean;
+    planSyncPrebake(
+      paramsJson: string,
+      curvesJson: string | null,
+      localCurvesJson: string | null,
+      dcpProfilePath: string | null,
+      hasCustomMasks: boolean,
+      hasManualTools: boolean,
+    ): Promise<{
+      kind: 'fastPalette' | 'fullPortrait';
+      needsAnalysis: boolean;
+      activeStageCount: number;
+      hasShapeWarp: boolean;
+      hasPersonOrLocalMask: boolean;
+      hasAiDenoise: boolean;
+      heavyGpuConcurrency: number;
+    }>;
+    loadEffectPyramidPreview(
+      photoPath: string,
+      paramsJson: string,
+      curvesJson: string | null,
+      localCurvesJson: string | null,
+      dcpProfilePath: string | null,
+      customMaskDigestHex: string | null,
+      targetEpoch: number,
+      maxEdge: number,
+      hasAuxiliaryState?: boolean,
+    ): Promise<{ maxEdge: number; width: number; height: number; rgba: Buffer } | null>;
+    prepareSinglePhoto(
+      photoPath: string,
+      includeAnalysis: boolean,
+      projectEpoch: number,
+      targetEpoch: number,
+    ): Promise<boolean>;
+    loadProjectPrepState(
+      projectEpoch: number,
+      photoPath: string,
+    ): Promise<{ targetEpoch: number; stateJson: string } | null>;
+    prebakeTargetPhoto(
+      photoPath: string,
+      paramsJson: string,
+      curvesJson: string | null,
+      localCurvesJson: string | null,
+      dcpProfilePath: string | null,
+      customMaskDigestHex: string | null,
+      targetEpoch: number,
+      hasAuxiliaryState?: boolean,
+    ): Promise<boolean>;
+    gpuBudgetSnapshotJson(): Promise<string>;
+    trimIdleResources(aggressive?: boolean): Promise<boolean>;
   };
   defaultAdjustParamsJson(): string;
   readThumbnailJpeg(photoPath: string, maxEdge: number): Promise<Buffer>;
@@ -108,6 +210,20 @@ export interface NativeAddon {
 
 export function bufferToUint8Array(buf: Buffer): Uint8Array {
   return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+}
+
+/** Extract an ArrayBuffer slice suitable for zero-copy transferable handoff without cloning a whole slab. */
+export function bufferToTransferableArrayBuffer(buf: Buffer | Uint8Array): ArrayBuffer {
+  if (
+    buf.buffer instanceof ArrayBuffer &&
+    buf.byteOffset === 0 &&
+    buf.byteLength === buf.buffer.byteLength
+  ) {
+    return buf.buffer;
+  }
+  const copy = new ArrayBuffer(buf.byteLength);
+  new Uint8Array(copy).set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  return copy;
 }
 
 export function resolveQaNativeAddon(override: string | undefined, packaged: boolean): string | null {
@@ -202,22 +318,89 @@ function configureRuntimeEnv() {
 let addon: NativeAddon | null = null;
 let bridge: InstanceType<NativeAddon['PixelMasterBridge']> | null = null;
 
+function defaultBridgeConfigJson(overrides?: { pipelineCacheSlot?: 'ui' | 'worker' }): string {
+  const cfg: Record<string, string> = {
+    backend: process.env.PM_AI_CPU === '1' ? 'cpu' : 'auto',
+    pipelineCacheSlot: overrides?.pipelineCacheSlot ?? 'ui',
+  };
+  if (process.env.PM_MODELS) cfg.modelsDir = process.env.PM_MODELS;
+  if (process.env.PM_RETOUCH_MODELS) cfg.retouchModelsDir = process.env.PM_RETOUCH_MODELS;
+  if (process.env.PM_AI_CACHE_DIR) cfg.cacheDir = process.env.PM_AI_CACHE_DIR;
+  if (process.env.ORT_DYLIB_PATH) cfg.ortLibrary = process.env.ORT_DYLIB_PATH;
+  return JSON.stringify(cfg);
+}
+
 export function ensureBridge() {
   configureRuntimeEnv();
   if (!addon) {
     addon = loadNativeAddon();
   }
   if (!bridge) {
-    bridge = new addon.PixelMasterBridge();
+    const native = new addon.PixelMasterBridge(defaultBridgeConfigJson({ pipelineCacheSlot: 'ui' }));
+    const scheduler = createNativeRenderScheduler(() => native.cancel());
+    const independent = new Set([
+      'cancel',
+      'cancelModelWork',
+      'resetCancellation',
+      'getProgress',
+      'clearProgress',
+      'cancellationState',
+      'setProgressCallback',
+      'capabilitiesJson',
+      'revisionSnapshotJson',
+      'computeWarpGrid',
+      // Rust already snapshots DecodedImage & drops the Session mutex during ONNX analysis;
+      // keeping it outside JS serial queue prevents blocking interactive sliders/renders for seconds.
+      'analyzeCurrentPhoto',
+      'readThumbnailCached',
+      'loadEffectPyramidPreview',
+      'prepareSinglePhoto',
+      'loadProjectPrepState',
+      'scheduleRawWindow',
+      'cancelRawWindow',
+      'gpuBudgetSnapshotJson',
+    ]);
+    bridge = new Proxy(native, {
+      get(target, property) {
+        const method = Reflect.get(target, property);
+        if (typeof method !== 'function') return method;
+        if (independent.has(String(property))) return method.bind(target);
+        return (...args: unknown[]) => {
+          if (property === 'close') native.cancelModelWork?.();
+          if(property==='loadPhoto' || property==='close')scheduler.invalidate();
+          const queuedAt=performance.now();
+          return scheduler.submit(nativeRequestPolicy(String(property), args), async () => {
+            const schedulerWaitMs=performance.now()-queuedAt;
+            target.resetCancellation();
+            const result=await Reflect.apply(method, target, args);
+            if (
+              (property === 'renderPreview' ||
+                property === 'renderRegion' ||
+                property === 'renderViewport' ||
+                property === 'computeGlobalHistogram') &&
+              result &&
+              typeof result === 'object' &&
+              'timings' in result
+            ) {
+              const timings = result.timings;
+              if (timings && typeof timings === 'object') Object.assign(timings, { schedulerWaitMs });
+            }
+            return result;
+          });
+        };
+      },
+    });
   }
   return { addon, bridge };
 }
 
-/** Spawn an isolated native Session (used by the background export queue). */
-export function createBridgeInstance() {
+/** Spawn an isolated native Session (used by the persistent background worker Bridge). */
+export function createBridgeInstance(options?: { pipelineCacheSlot?: 'ui' | 'worker' }) {
   configureRuntimeEnv();
   if (!addon) {
     addon = loadNativeAddon();
   }
-  return new addon.PixelMasterBridge();
+  return new addon.PixelMasterBridge(
+    defaultBridgeConfigJson({ pipelineCacheSlot: options?.pipelineCacheSlot ?? 'worker' }),
+  );
 }

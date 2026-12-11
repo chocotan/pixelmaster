@@ -6,10 +6,10 @@ The crate owns GPU context selection, the texture/staging/LUT budget, the S0–S
 
 - `context.rs`, `texture_pool.rs`, `staging_ring.rs`: device resources and reservations.
 - `graph/`, `passes/`, `shaders/`: node keys, transactional cache outputs and compute stages.
-- `sidecars/`, `aux/`: masks, curves, geometry, repair and owned regional tensor preparation.
+- `sidecars/`, `auxiliary/`: masks, curves, geometry, repair and owned regional tensor preparation.
 - `export/`: source windows, non-local checkpoints, tile coverage and owned temporary storage.
 
-GPU reservations share a 384MiB pool budget; host and disk leases have separate accounting. Driver allocations are outside that tracked budget. Float export uses actual RGBA32F readback; preview pixels remain straight-alpha encoded sRGB RGBA8. Unsupported compositions return errors instead of dropping effects.
+Interactive rendering tracks live GPU reservations without a fixed total allocation cap; reusable idle textures are evicted above a 384MiB cache watermark, and graph caches retain at most one entry per node. Actual adapter texture, dispatch and buffer limits still apply. Explicit bounded export and `TexturePool::new(limit)` retain their strict budgets; host and disk leases have separate accounting. Driver allocations are outside the tracked pool. Float export uses actual RGBA32F readback; preview pixels remain straight-alpha encoded sRGB RGBA8. Unsupported compositions return errors instead of dropping effects.
 
 CPU checks and shader layout validation can run without a device:
 

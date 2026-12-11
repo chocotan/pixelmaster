@@ -3,6 +3,8 @@ use pm_engine::backend::RawDenoiseBackend;
 use pm_render_contract::{GpuIdentity, RendererState};
 use std::sync::{atomic::AtomicBool, Mutex};
 
+mod request_execution;
+
 type Calls = Arc<Mutex<Vec<String>>>;
 struct Renderer {
     identity: GpuIdentity,
@@ -206,15 +208,24 @@ fn unsupported_raw_denoise_never_falls_back_to_a_worker() {
     assert!(calls.lock().unwrap().is_empty());
 }
 
+fn photo_fixture(sdk: &mut Session) -> Result<tempfile::TempDir> {
+    let qa = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../ml/qa/ui_preview_performance/20261210_slider_latency_v1/sdk_contracts");
+    fs::create_dir_all(&qa)?;
+    let directory = tempfile::tempdir_in(qa)?;
+    let path = directory.path().join("source.png");
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([120, 110, 100, 255])).save(&path)?;
+    sdk.open(path)?;
+    Ok(directory)
+}
+
 #[test]
 fn exr_export_uses_float_backend_and_preserves_target_on_unsupported_effects() -> Result<()> {
-    let directory = tempfile::tempdir()?;
-    let source = directory.path().join("source.jpg");
-    let target = directory.path().join("output.exr");
-    fs::write(&source, b"source")?;
-    fs::write(&target, b"previous output")?;
     let (mut sdk, calls, _) = session(0, false);
-    sdk.doc.path = Some(source);
+    let directory = photo_fixture(&mut sdk)?;
+    let target = directory.path().join("output.exr");
+    fs::write(&target, b"previous output")?;
+    calls.lock().unwrap().clear();
     let mut recipe = Recipe::default();
     recipe.params.hdr_enabled = true;
     recipe.params.hdr_max_ev = 3.;
@@ -277,6 +288,7 @@ fn analysis_with_bank(bank: Vec<u8>) -> Arc<PhotoAnalysis> {
         face_flows: Vec::new(),
         face_smooth_flows: Vec::new(),
         body_slim_flows: Vec::new(),
+        body_shaping_materials: Vec::new(),
     })
 }
 
@@ -317,7 +329,7 @@ fn render_count(calls: &Calls) -> usize {
 #[test]
 fn installed_analysis_replaces_settled_preview_once_for_the_same_recipe() {
     let (mut sdk, calls, _) = session(0, false);
-    sdk.doc.path = Some("analysis-cache-test.png".into());
+    let _photo = photo_fixture(&mut sdk).unwrap();
     let recipe = Recipe::default();
     let options = PreviewOptions::default();
     install_analysis(&mut sdk, masked_analysis(51)).unwrap();
@@ -368,7 +380,7 @@ fn installed_analysis_replaces_settled_preview_once_for_the_same_recipe() {
 #[test]
 fn failed_analysis_upload_preserves_the_accepted_settled_preview() {
     let (mut sdk, calls, fail_mask_upload) = session(0, false);
-    sdk.doc.path = Some("analysis-cache-test.png".into());
+    let _photo = photo_fixture(&mut sdk).unwrap();
     let recipe = Recipe::default();
     let options = PreviewOptions::default();
     let accepted = masked_analysis(51);

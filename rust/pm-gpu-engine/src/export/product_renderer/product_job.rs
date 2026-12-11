@@ -22,7 +22,7 @@ fn compiled_rules_pin()->[u8;32] {
 /// Inputs are the actual backend-packed controls, source sidecars and immutable job snapshot.
 /// `consume` must finish encoding/atomic publication while these exact resources remain lent.
 #[allow(clippy::too_many_arguments)]
-pub fn with_product_renderer<C:JobSnapshotCurrent,R>(mut resources:ExportResourceBorrow<'_>,job:&ExportJob,
+pub fn with_product_renderer<C:JobSnapshotCurrent,R>(resources:ExportResourceBorrow<'_>,job:&ExportJob,
     params:RenderParams,portrait:PortraitParams,hdr:Option<NativeHdrParams>,curves:&ColorSidecars,
     records:&[LocalControlRecord],local_color:&LocalColorSidecars,directory:&Path,snapshot:&JobSnapshot,current:&C,
     consume:impl FnOnce(&mut dyn SourceReader,&mut ExportProductRenderer<'_,'_,C>)->Result<R>)->Result<R> {
@@ -42,8 +42,8 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(mut resources:ExportResourc
     let (face_metadata,face_bytes)=face_material.unwrap_or((crate::aux::local_controls::MaskMetadata {width:1,height:1,channels:4},std::sync::Arc::from([0u8;4])));
     let face_revision=if has_face{native.portrait_mask}else{missing_revision};
     let semantic_revision=if semantic_metadata.channels==68{native.ai_mask}else{0};
-    let face=MaskBank::new(&mut resources,face_metadata,face_bytes,face_revision)?;
-    let semantics=if semantic_metadata.channels==68{Some(MaskBank::new(&mut resources,semantic_metadata,semantic_bytes,semantic_revision)?)}else{None};
+    let mut face=MaskBank::new_host(&resources,face_metadata,face_bytes,face_revision)?;
+    let mut semantics=if semantic_metadata.channels==68{Some(MaskBank::new_host(&resources,semantic_metadata,semantic_bytes,semantic_revision)?)}else{None};
     let has_coverage=has_face&&face.bytes.iter().any(|v|*v>0);
     let has_skin=has_face&&face.bytes.chunks_exact(4).any(|p|p[0].max(p[2])>0&&p[1]<255);
     let source_id=snapshot.revisions.source_id;
@@ -51,7 +51,8 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(mut resources:ExportResourc
     let ExportResourceBorrow {context:ctx,pool,registry,source,assets:old_assets,ledger,sidecars,..}=resources;
     let mut linear_original=OriginalLinearReader::new(source);
     let factory=SourceMipFactory::new(ctx)?;
-    let mut mips=factory.prepare(ctx,pool,&mut linear_original,0,directory,512,ledger.clone(),snapshot,current)?;
+    let mip_edge = job.plan().core_edge().min(512);
+    let mut mips=factory.prepare(ctx,pool,&mut linear_original,0,directory,mip_edge,ledger.clone(),snapshot,current)?;
     let guide=prepare_detail_guide(ctx,pool,&DenoiseDehazePass::new_f32(&ctx.device),&mut mips.guide,
         original_descriptor.extent,mips.guide_level,ledger.clone(),snapshot,current)?;
     let tone_statistics=measure_tone_statistics(&mut linear_original,snapshot,current)?;
@@ -65,7 +66,10 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(mut resources:ExportResourc
     let poses=semantics.as_ref().map(|s|measure_original_poses(s.metadata,&s.bytes,params.geometry.full_size,ledger.clone(),snapshot,current)).transpose()?;
     drop(mips);
     current.check(snapshot,ExportPoint::BeforeUpload)?;
-    sidecars.ensure_resident(ctx,pool,source.identity)?;
+    let active_local=records.iter().any(|r|r.values.iter().any(|v|*v!=0.));
+    if active_local {
+        sidecars.ensure_resident(ctx,pool,source.identity)?;
+    }
     sidecars.ensure_warp(ctx,pool,source.identity,params.geometry.full_size)?;
     let warp=sidecars.warp_texture().map(|t|(t.texture.clone(),t.revision));
     let _person_host=Reservation::new(ledger.clone(),crate::export::portrait_checkpoint::CheckpointMemory {
@@ -80,7 +84,6 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(mut resources:ExportResourc
     let repair_canvas=||repair.as_ref().zip(accepted.as_ref()).map(|(r,a)|RepairCanvas {accepted:a,atlas:&r.atlas,metadata:&r.metadata,strength:r.strength,epoch:r.epoch});
     let warp_window=warp.as_ref().map(|(t,v)|GeometryWindowTexture::new(&ctx.device,t,*v));
     let person_window=person.as_ref().map(|(t,v)|GeometryWindowTexture::new(&ctx.device,t,*v));
-    let active_local=records.iter().any(|r|r.values.iter().any(|v|*v!=0.));
     let mut temporary:Vec<PoolTexture>=vec![];
     let result=(|| {
         let local=if active_local {
@@ -94,6 +97,9 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(mut resources:ExportResourc
             LocalControlsPass::new(&ctx.device).encode(&ctx.device,&mut encoder,ai,custom,records,
                 (params.geometry.canvas_size[0],params.geometry.canvas_size[1]),RenderPurpose::Preview,&controls,weight)?;
             current.check(snapshot,ExportPoint::BeforeSubmit)?;ctx.check()?;ctx.queue.submit([encoder.finish()]);ctx.device.poll(wgpu::Maintain::Wait);ctx.check()?;
+            if color.is_none() {
+                sidecars.release_mask_banks(pool)?;
+            }
             Some(controls)
         }else{None};
         let mip=WholeSourceMip {extent:params.geometry.full_size,level:0};
@@ -145,6 +151,12 @@ pub fn with_product_renderer<C:JobSnapshotCurrent,R>(mut resources:ExportResourc
         temporary.push(pool.acquire(&ctx.device,assets_plan.keys[3])?);let horizontal=temporary.last().unwrap().texture.clone();
         let makeup_assets=MakeupResources {curves:&assets[0],contour:&assets[1],catchlight_raw:&raw,catchlight_horizontal:&horizontal};
         let _upload=pool.reserve_external(139264)?;makeup_assets.upload_assets(&ctx.queue)?;ctx.queue.submit([]);ctx.device.poll(wgpu::Maintain::Wait);ctx.check()?;drop(_upload);
+        let need_masks_gpu=has_face&&((!portrait.skin.is_identity()&&has_skin)||(!portrait.makeup.is_identity()&&has_coverage));
+        face.prepare_gpu(ctx,pool,need_masks_gpu,None)?;
+        if let Some(sem)=semantics.as_mut() {
+            let shared=sidecars.resident_ai().filter(|m|m.metadata==sem.metadata);
+            sem.prepare_gpu(ctx,pool,need_masks_gpu,shared)?;
+        }
         let producer=MakeupTileProducerKey {source_id,source_epoch:snapshot.revisions.source_revision,source_fields:source_fields_producer(snapshot,params.geometry,mip)?,
             semantics:semantic_revision,selected_face:face_revision,makeup_pose:fingerprint(&format!("{poses:?}")),input_domain:fingerprint(&format!("{snapshot:?}{params:?}{portrait:?}{hdr:?}"))};
         let boundary=if hdr.is_some(){MakeupBoundary::NativeDisplaySrgbF32}else if working_format==wgpu::TextureFormat::Rgba16Float {MakeupBoundary::LegacyLinearF16}else{MakeupBoundary::LegacyLinearF32};

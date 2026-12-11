@@ -177,8 +177,20 @@ pub(super) struct Reservation<'a> {
 impl<'a> Reservation<'a> {
     pub(super) fn new(pool: &'a mut crate::texture_pool::TexturePool, gpu: u64, host: u64, budget: SourceWindowBudget) -> Result<Self> {
         ensure!(budget.resident_host_bytes.checked_add(host).is_some_and(|v| v <= budget.host_limit), "S1 host source-window budget exceeded");
-        // Even a caller-created pool with a larger limit cannot bypass the global cap.
-        ensure!(pool.allocated_bytes().checked_add(gpu).is_some_and(|v| v <= crate::texture_pool::DEFAULT_TEXTURE_BUDGET), "S1 exceeds global 384 MiB GPU budget");
+        // Contract/export pools keep the global 384 MiB cap. The interactive engine pool is
+        // intentionally unbounded (limit == u64::MAX): real device allocation failure is the
+        // limit there, and the caller already trims caches and retries once on budget errors.
+        let cap = if pool.limit_bytes() == u64::MAX {
+            u64::MAX
+        } else {
+            crate::texture_pool::DEFAULT_TEXTURE_BUDGET
+        };
+        ensure!(
+            pool.allocated_bytes().checked_add(gpu).is_some_and(|v| v <= cap),
+            "S1 exceeds the {} MiB export/contract GPU budget (add={gpu}, {})",
+            cap >> 20,
+            pool.debug_stats()
+        );
         let previous = pool.pipeline_asset_bytes();
         pool.reserve_pipeline_assets(previous.checked_add(gpu).ok_or_else(|| anyhow::anyhow!("S1 reservation overflow"))?)?;
         Ok(Self { pool, previous })

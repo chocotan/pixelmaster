@@ -36,7 +36,6 @@ Example explicit configuration (replace the absolute paths):
 ```json
 {
   "renderBackend": "wgpu",
-  "runtimeDir": null,
   "modelsDir": "/absolute/models",
   "cacheDir": "/absolute/cache",
   "ortLibrary": "/absolute/runtime/libonnxruntime.so",
@@ -47,7 +46,8 @@ Example explicit configuration (replace the absolute paths):
 The default build includes wgpu and renders in process without a worker.
 `renderBackend` defaults to `wgpu`; an explicit value overrides
 `PM_RENDER_BACKEND`. Explicit `halide` returns a retirement error.
-`runtimeDir` and `workerPath` are retained for JSON compatibility and ignored.
+`runtimeDir` and `workerPath` are removed and rejected as unknown JSON fields,
+including `null`; there are no compatibility aliases.
 `backend` defaults to `cpu` for analysis, retouch and RawNIND while rendering
 stays on wgpu. Explicit `auto` is preserved and can fail provider calibration
 or resource budgets; it is never silently rewritten to CPU. Legacy `cuda`,

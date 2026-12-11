@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown,
   Check,
@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import type { LoadedPhotoInfo, PhotoMetaState, PhotoPickFlag, PhotoRecord } from '../types/editor';
+import { computeHorizontalStripWindow, type ThumbnailWindowRequest } from '../state/thumbnailViewport';
 import { MOD_KEY_LABEL, pathBasename } from '../utils/platform';
 
 interface BottomFilmstripProps {
@@ -30,6 +31,7 @@ interface BottomFilmstripProps {
   onAddFolder: () => void;
   onRemovePhoto: (idx: number) => void;
   onSetPhotoMeta: (photoPath: string, patch: Partial<PhotoMetaState>) => void;
+  onVisiblePathsChange?: (window: ThumbnailWindowRequest) => void;
 }
 
 const FLAG_LABELS: Record<PhotoPickFlag, { text: string; color: string }> = {
@@ -52,6 +54,7 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
   onAddFolder,
   onRemovePhoto,
   onSetPhotoMeta,
+  onVisiblePathsChange,
 }) => {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
@@ -87,6 +90,39 @@ export const BottomFilmstrip: React.FC<BottomFilmstripProps> = React.memo(({
   }, [photos, photoMetaMap, filterMode, sortMode]);
 
   const activeName = activePhoto ? pathBasename(activePhoto.path) : '';
+
+  useEffect(() => {
+    if (!onVisiblePathsChange) return;
+    if (collapsed) {
+      onVisiblePathsChange({ visiblePaths: [], neighborPaths: [] });
+      return;
+    }
+    const orderedPaths = visibleIndices.map((item) => item.photo.path);
+    const el = scrollRef.current;
+    const emit = () => {
+      const scrollLeft = el?.scrollLeft ?? 0;
+      const clientWidth = el?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1024);
+      onVisiblePathsChange(computeHorizontalStripWindow(orderedPaths, scrollLeft, clientWidth, 70, 4));
+    };
+    let raf = 0;
+    const scheduleEmit = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        emit();
+      });
+    };
+    emit();
+    if (!el) return;
+    el.addEventListener('scroll', scheduleEmit, { passive: true });
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleEmit) : null;
+    ro?.observe(el);
+    return () => {
+      el.removeEventListener('scroll', scheduleEmit);
+      ro?.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+    };
+  }, [collapsed, onVisiblePathsChange, visibleIndices]);
 
   return (
     <footer className="bg-pm-surface-2 border-t border-pm-border shrink-0 select-none flex flex-col relative z-20">

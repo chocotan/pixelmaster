@@ -9,7 +9,7 @@ test('headless SDK owns independent sessions, frames, cache and cancellation', {
 }, async () => {
   const file = path.resolve(process.env.PM_SDK_TEST_CONFIG);
   const config = JSON.parse(fs.readFileSync(file,'utf8'));
-  for (const field of ['runtimeDir','workerPath','modelsDir','cacheDir','ortLibrary','nativeAddonPath']) {
+  for (const field of ['modelsDir','retouchModelsDir','cacheDir','ortLibrary','nativeAddonPath']) {
     if (config[field]) config[field] = path.resolve(path.dirname(file),config[field]);
   }
   const sdk = await PixelMaster.create(config);

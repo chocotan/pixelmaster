@@ -1,5 +1,151 @@
 use super::*;
 
+#[test]
+fn liquify_set_compare_is_transient_and_releases_exactly() {
+    let (w, h) = (64, 48);
+    let mut st = LiquifyState::default();
+    st.begin_session(w, h);
+    st.begin_stroke(w, h);
+    st.apply_dab(w, h, &LiquifyDab {
+        mode: LiquifyBrushMode::Push, x: 0.5, y: 0.5, dx: 0.1, dy: -0.03,
+        radius: 0.3, pressure: 0.9, rate: 0.8, direction: 1.0, pin_edges: true,
+    });
+    let image = checkerboard(w, h);
+    let saved = st.export_state_json().unwrap();
+    let rendered = st.warp_rgba_full(&image, w, h, true);
+    let grid = st.export_warp_grid(512).unwrap();
+    let history = (st.undo_stack.len(), st.redo_stack.len());
+    let revision = st.revision();
+    st.set_compare(true);
+    assert!(!st.is_active());
+    assert_eq!(st.revision(), revision + 1);
+    assert_eq!(st.warp_rgba_full(&image, w, h, true), image);
+    assert!(st.export_warp_grid(512).unwrap().2.iter().all(|v| *v == 0.0));
+    assert_eq!(st.max_displacement_uv(), (0.0, 0.0));
+    assert_eq!(st.export_state_json().as_deref(), Some(saved.as_str()));
+    st.set_compare(true);
+    assert_eq!(st.revision(), revision + 1);
+    assert_eq!((st.undo_stack.len(), st.redo_stack.len()), history);
+    st.set_compare(false);
+    assert!(st.is_active());
+    assert_eq!(st.warp_rgba_full(&image, w, h, true), rendered);
+    assert_eq!(st.export_warp_grid(512).unwrap(), grid);
+    assert_eq!(st.export_state_json().as_deref(), Some(saved.as_str()));
+    assert!(st.undo());
+    assert!(!st.is_active());
+    assert!(st.redo());
+    assert_eq!(st.warp_rgba_full(&image, w, h, true), rendered);
+}
+
+#[test]
+fn liquify_compare_never_survives_commit_cancel_begin_or_import() {
+    let (w, h) = (32, 48);
+    let dab = LiquifyDab {
+        mode: LiquifyBrushMode::Push, x: 0.5, y: 0.5, dx: 0.08, dy: 0.0,
+        radius: 0.3, pressure: 1.0, rate: 1.0, direction: 1.0, pin_edges: false,
+    };
+    let mut st = LiquifyState::default();
+    st.begin_session(w, h);
+    st.apply_dab(w, h, &dab);
+    st.set_compare(true);
+    st.commit_session();
+    assert!(!st.compare_held);
+    assert!(st.is_active());
+    let saved = st.export_state_json().unwrap();
+    let grid = st.export_warp_grid(512).unwrap();
+    st.begin_session(w, h);
+    st.apply_dab(w, h, &dab);
+    st.set_compare(true);
+    assert!(st.cancel_session());
+    assert!(!st.compare_held);
+    assert_eq!(st.export_state_json().as_deref(), Some(saved.as_str()));
+    assert_eq!(st.export_warp_grid(512).unwrap(), grid);
+    st.set_compare(true);
+    assert!(!st.cancel_session());
+    assert!(!st.compare_held);
+    st.set_compare(true);
+    st.begin_session(w, h);
+    assert!(!st.compare_held);
+    st.set_compare(true);
+    st.import_state_json(w, h, Some(&saved)).unwrap();
+    assert!(!st.compare_held);
+    assert_eq!(st.export_warp_grid(512).unwrap(), grid);
+}
+
+#[test]
+fn liquify_saved_fields_preserve_mask_operations_scale_and_pin_edges() {
+    let (w, h) = (32, 48);
+    let mut st = LiquifyState::default();
+    st.begin_session(w, h);
+    st.apply_dab(w, h, &LiquifyDab {
+        mode: LiquifyBrushMode::Push, x: 0.5, y: 0.5, dx: 0.1, dy: 0.02,
+        radius: 0.4, pressure: 1.0, rate: 1.0, direction: 1.0, pin_edges: false,
+    });
+    st.freeze_from_mask(w, h, &[0, 255, 32, 180], 2, 2, false);
+    let before_scale = st.dx.clone();
+    st.set_compare(true);
+    st.scale_warp(0.5);
+    st.set_compare(false);
+    assert_eq!(st.dx, before_scale.iter().map(|v| v * 0.5).collect::<Vec<_>>());
+    st.invert_freeze(w, h);
+    st.set_pin_edges(true);
+    for clear_freeze in [false, true] {
+        if clear_freeze { st.clear_freeze(); }
+        let saved = st.export_state_json().unwrap();
+        let mut restored = LiquifyState::default();
+        restored.import_state_json(w, h, Some(&saved)).unwrap();
+        assert_eq!(restored.dx, st.dx);
+        assert_eq!(restored.dy, st.dy);
+        assert_eq!(restored.freeze, st.freeze);
+        assert_eq!(restored.pin_edges(), st.pin_edges());
+        assert_eq!(restored.export_state_json(), Some(saved));
+    }
+    st.clear(); st.set_pin_edges(true);
+    let saved = st.export_state_json().expect("pin-only state must persist");
+    let mut restored = LiquifyState::default();
+    restored.import_state_json(w, h, Some(&saved)).unwrap();
+    assert!(restored.pin_edges()); assert!(!restored.is_active()); assert!(!restored.has_freeze_mask());
+}
+
+#[test]
+fn liquify_cross_photo_fields_use_pixel_centers_and_invalid_import_is_atomic() {
+    let mut st = LiquifyState::default();
+    st.reset_for_source(8, 12);
+    for y in 0..12 {
+        for x in 0..8 {
+            let i = y * 8 + x;
+            let u = (x as f32 + 0.5) / 8.0; let v = (y as f32 + 0.5) / 12.0;
+            st.dx[i] = 0.03 * u; st.dy[i] = -0.02 * v; st.freeze[i] = 0.2 * u + 0.6 * v;
+        }
+    }
+    st.dirty = true; st.has_freeze = true;
+    let saved = st.export_state_json().unwrap();
+    let mut restored = LiquifyState::default();
+    restored.import_state_json(16, 6, Some(&saved)).unwrap();
+    for y in 0..6 {
+        for x in 0..16 {
+            let i = y * 16 + x;
+            let u = ((x as f32 + 0.5) / 16.0).clamp(0.5 / 8.0, 7.5 / 8.0);
+            let v = ((y as f32 + 0.5) / 6.0).clamp(0.5 / 12.0, 11.5 / 12.0);
+            assert!((restored.dx[i] - 0.03 * u).abs() < 1e-7);
+            assert!((restored.dy[i] + 0.02 * v).abs() < 1e-7);
+            assert!((restored.freeze[i] - (0.2 * u + 0.6 * v)).abs() < 1e-7);
+        }
+    }
+    let baseline = restored.export_state_json().unwrap();
+    let value: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    for (key, bad) in [("width", serde_json::json!(513)), ("height", serde_json::json!(0)),
+        ("dx", serde_json::json!([])), ("freeze", serde_json::json!(vec![1.01; 96]))] {
+        let mut invalid = value.clone(); invalid[key] = bad;
+        assert!(restored.import_state_json(16, 6, Some(&invalid.to_string())).is_err());
+        assert_eq!(restored.export_state_json().as_deref(), Some(baseline.as_str()));
+    }
+    assert!(restored.import_state_json(16, 6, Some(r#"{"version":1,"dabs":[]}"#))
+        .unwrap_err().to_string().contains("unsupported liquify saved-state version"));
+    assert!(restored.import_state_json(16, 6, Some("invalid json")).is_err());
+    assert_eq!(restored.export_state_json().as_deref(), Some(baseline.as_str()));
+}
+
     fn checkerboard(w: u32, h: u32) -> Vec<u8> {
         let mut rgba = vec![0u8; (w * h * 4) as usize];
         for y in 0..h {
@@ -70,6 +216,7 @@ use super::*;
             LiquifyBrushMode::Bloat,
             LiquifyBrushMode::Pucker,
             LiquifyBrushMode::Twirl,
+            LiquifyBrushMode::Smooth,
             LiquifyBrushMode::Reconstruct,
         ] {
             st.apply_dab(

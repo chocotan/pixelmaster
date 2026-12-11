@@ -13,6 +13,8 @@ use std::{
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
+pub use crate::retouch_endpoint::RetouchPaths;
+
 const DEFAULT_MODEL_PATHS_JSON: &str = include_str!("../../../config/model-paths.json");
 
 #[derive(Debug, Clone, Deserialize)]
@@ -100,11 +102,12 @@ pub fn resolve_model_file(models_dir: &Path, key_or_filename: &str) -> PathBuf {
     if let Ok(cfg) = load_config() {
         if let Some(entry) = find_runtime_entry(&cfg, key_or_filename) {
             let organized = models_dir.join(&entry.path);
-            if organized.is_file() {
+            // Preserve existing invalid entries too, so strict loaders surface their errors.
+            if !matches!(organized.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
                 return organized;
             }
             let flat = models_dir.join(&entry.filename);
-            if flat.is_file() {
+            if !matches!(flat.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
                 return flat;
             }
             return organized;
@@ -156,6 +159,12 @@ pub fn resolve_retouch_paths(
                 reference_manifest,
             };
         }
+    }
+    let organized_fallback = retouch_models_dir
+        .join("retouch")
+        .join(format!("{preset_key}.onnx"));
+    if organized_fallback.is_file() {
+        return crate::retouch_endpoint::RetouchPaths::from_model(organized_fallback);
     }
     crate::retouch_endpoint::RetouchPaths::from_model(
         retouch_models_dir.join(format!("{preset_key}.onnx")),
@@ -262,10 +271,25 @@ mod tests {
         assert!(cfg.pretrained.contains_key("yolov8n_pose"));
         assert!(cfg.custom.contains_key("body_parsing_v5"));
         assert!(cfg.custom.contains_key("face_parsing_segnext22"));
-        assert_eq!(cfg.retouch_models.len(), 58);
+        assert!(cfg.custom.contains_key("pm_landmark_142"));
+        assert!(cfg.custom.contains_key("pm_landmark_ext52"));
+        let condition = &cfg.custom["body_condition_v1"];
+        assert!(!condition.required);
+        assert_eq!(condition.filename, crate::body_condition_v1::MODEL_FILENAME);
+        assert_eq!(condition.path, "../ml/exports/body_condition_v1/body_condition_v1.onnx");
+        assert!(!Path::new(&condition.path).is_absolute());
+        assert_eq!(condition.manifest_id.as_deref(), Some("body-condition-v1"));
+        for key in ["body_shaping_v1", "body_shaping_local_v1"] {
+            let entry = &cfg.custom[key];
+            assert!(!entry.required);
+            assert_eq!(entry.filename, format!("{key}.onnx"));
+            assert_eq!(entry.path, format!("custom/{key}.onnx"));
+        }
+        assert_eq!(cfg.retouch_models.len(), 59);
         for key in [
             "blemish",
             "blemish_multihead",
+            "wrinkles_v2",
             "textured",
             "neutral_gray",
             "flw",
@@ -298,6 +322,28 @@ mod tests {
                 "missing retouch model entry {key}"
             );
         }
+    }
+
+    #[test]
+    fn existing_invalid_model_paths_are_preserved_for_strict_load_errors() {
+        let tmp = std::env::temp_dir().join(format!("pm-model-paths-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let filename = crate::body_shaping_v1::MODEL_FILENAME;
+        let organized = target_model_file(&tmp, filename);
+        let flat = tmp.join(filename);
+        std::fs::create_dir_all(&organized).unwrap();
+        std::fs::write(&flat, b"fallback must not hide invalid organized path").unwrap();
+        assert_eq!(resolve_model_file(&tmp, filename), organized);
+        std::fs::remove_dir(&organized).unwrap();
+        assert_eq!(resolve_model_file(&tmp, filename), flat);
+        std::fs::remove_file(&flat).unwrap();
+        std::fs::create_dir(&flat).unwrap();
+        assert_eq!(resolve_model_file(&tmp, filename), flat);
+        #[cfg(unix)] {
+            std::os::unix::fs::symlink("missing.onnx", &organized).unwrap();
+            assert_eq!(resolve_model_file(&tmp, filename), organized);
+        }
+        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

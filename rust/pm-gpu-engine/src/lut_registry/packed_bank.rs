@@ -46,7 +46,7 @@ impl LutRegistry {
         if let Some(old) = self.rgb_bank.take() {
             self.bytes -= old.buffer.size();
             old.buffer.destroy();
-            pool.reserve_assets(self.bytes)?;
+            self.reserve_total(pool,self.bytes)?;
         }
         self.reserve_new(pool, total)?;
         let bytes: Vec<u8> = ids
@@ -66,12 +66,12 @@ impl LutRegistry {
         let allocation = pollster::block_on(ctx.device.pop_error_scope());
         if let Some(error) = validation.or(allocation) {
             buffer.destroy();
-            pool.reserve_assets(self.bytes)?;
+            self.reserve_total(pool,self.bytes)?;
             anyhow::bail!("packed LUT upload failed: {error}");
         }
         if let Err(error) = ctx.check() {
             buffer.destroy();
-            pool.reserve_assets(self.bytes)?;
+            self.reserve_total(pool,self.bytes)?;
             return Err(error);
         }
         self.bytes += buffer.size();

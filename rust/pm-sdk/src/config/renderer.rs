@@ -46,7 +46,22 @@ impl SdkConfig {
         self.validate_renderer()?;
         #[cfg(feature = "wgpu-backend")]
         {
-            Ok((Box::new(pm_engine::WgpuBackend::new()?), String::new()))
+            let slot = match self.pipeline_cache_slot.unwrap_or_default() {
+                super::PipelineCacheSlotKind::Ui => pm_engine::PipelineCacheSlot::Ui,
+                super::PipelineCacheSlotKind::Worker => pm_engine::PipelineCacheSlot::Worker,
+            };
+            let gpu_cache_dir = self
+                .cache_dir
+                .as_deref()
+                .map(|d| d.join("pm-cache").join("gpu"))
+                .or_else(pm_engine::default_gpu_cache_dir);
+            Ok((
+                Box::new(pm_engine::WgpuBackend::new_with_cache_slot(
+                    slot,
+                    gpu_cache_dir,
+                )?),
+                String::new(),
+            ))
         }
         #[cfg(not(feature = "wgpu-backend"))]
         bail!("wgpu rendering requires the SDK wgpu-backend Cargo feature")

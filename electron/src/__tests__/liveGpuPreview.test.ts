@@ -1,9 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   classifyLiveDelta,
+  geometryChanged,
+  warpParamsJson,
   shouldUseLiveGpuColorShader,
   wbLinearGains,
 } from '../state/liveGpuPreview';
+import { isSdkCancellationError } from '../state/renderHelpers';
 import type { AdjustParams } from '../types/editor';
 
 function makeBase(): AdjustParams {
@@ -36,6 +39,50 @@ function makeBase(): AdjustParams {
     clarity: 0,
   } as unknown as AdjustParams;
 }
+
+describe('current backend capabilities', () => {
+  it('serializes only native warp dependencies, without traversing local banks', () => {
+    const bank=new Array(4070).fill(0);Object.assign(bank,{toJSON:()=>{throw new Error('large bank traversed');}});
+    const params={...makeBase(),activeFace:2,face3dPitch:11,localAdjustBank:bank} as AdjustParams;
+    const stringify=vi.spyOn(JSON,'stringify');
+    const json=warpParamsJson(params);
+    expect(warpParamsJson(params)).toBe(json);expect(stringify).toHaveBeenCalledTimes(1);stringify.mockRestore();
+    const geometry=JSON.parse(json);expect(geometry).toMatchObject({activeFace:2,face3dPitch:11,faceSlim:32,crop:params.crop});
+    expect(geometry.localAdjustBank).toBeUndefined();
+  });
+  it('always keeps WebGL2 live color shader active for wgpu and cpu backends even on fast cached base_hit', () => {
+    expect(shouldUseLiveGpuColorShader('wgpu-vulkan',true,700,'Cpu')).toBe(true);
+    expect(shouldUseLiveGpuColorShader('wgpu-dx12',false,20,'Cuda')).toBe(true);
+    expect(shouldUseLiveGpuColorShader('wgpu-vulkan',false,1.5,'Cuda')).toBe(true);
+    expect(shouldUseLiveGpuColorShader('wgpu-vulkan',false,90,'Cuda')).toBe(true);
+  });
+  it.each(['skinTexture', 'skinTemperature', 'retouchHairColorUnify'])(
+    'keeps both signed branches of %s native', (field) => {
+      const base = { ...makeBase(), [field]: 0 };
+      for (const value of [-100, -1, 1, 100]) {
+        expect(classifyLiveDelta(base, { ...base, [field]: value })).toEqual({ kind: 'other' });
+      }
+    },
+  );
+  it.each(['distortion', 'keystoneV', 'keystoneH', 'rotate', 'zoom'] as const)(
+    'tracks %s in geometry and relative-grid identity, while its edits remain native', (field) => {
+      const base = { ...makeBase(), rotate: 0, zoom: 1, distortion: 0, keystoneV: 0, keystoneH: 0 };
+      const next = { ...base, [field]: 0.5 };
+      expect(geometryChanged(base, next)).toBe(true);
+      expect(warpParamsJson(base)).not.toBe(warpParamsJson(next));
+      expect(JSON.parse(warpParamsJson(next))[field]).toBe(0.5);
+      expect(classifyLiveDelta(base, next)).toEqual({ kind: 'other' });
+    },
+  );
+
+  it('tracks 3D edits as geometry, while beauty changes leave geometry unchanged', () => {
+    const base={...makeBase(),face3dPitch:0,face3dYaw:0,face3dRoll:0,smile3d:0};
+    for(const field of ['face3dPitch','face3dYaw','face3dRoll','smile3d']) {
+      const next={...base,[field]:20};expect(classifyLiveDelta(base,next)).toEqual({kind:'warp'});expect(geometryChanged(base,next)).toBe(true);
+    }
+    expect(geometryChanged(base,{...base,skinSmooth:20})).toBe(false);
+  });
+});
 
 describe('classifyLiveDelta', () => {
   it('returns none when params are unchanged', () => {
@@ -91,14 +138,12 @@ describe('classifyLiveDelta', () => {
     expect(classifyLiveDelta(base, { ...base, faceSlim: 65, hegu: 20 })).toEqual({ kind: 'warp' });
   });
 
-  it('classifies single AI retouch strength drags for 2-endpoint GPU blend preview', () => {
-    const base = makeBase();
-    expect(classifyLiveDelta(base, { ...base, retouchTextured: 72 })).toEqual({
-      kind: 'retouchSingle',
-      field: 'retouchTextured',
-      value: 72,
-    });
-  });
+  it.each(['retouchTextured', 'retouchBlemish', 'retouchHairStrand', 'skinTonePresetAmount'])(
+    'leaves %s strength changes to the native recipe', (field) => {
+      const base = makeBase();
+      expect(classifyLiveDelta(base, { ...base, [field]: 72 })).toEqual({ kind: 'other' });
+    },
+  );
 
   it('falls back to other when non-GPU fields or mixed categories change', () => {
     const base = makeBase();
@@ -111,12 +156,32 @@ describe('classifyLiveDelta', () => {
     ).toEqual({ kind: 'other' });
   });
 
-  it('bypasses post-sRGB WebGL2 color shader on GPU backends and RAW photos', () => {
+  it('uses WebGL2 color shader on CPU for both RAW and raster while bypassing GPU backends', () => {
     expect(shouldUseLiveGpuColorShader('cuda', false)).toBe(false);
     expect(shouldUseLiveGpuColorShader('cuda', true)).toBe(false);
     expect(shouldUseLiveGpuColorShader('opencl', false)).toBe(false);
     expect(shouldUseLiveGpuColorShader(undefined, false)).toBe(false);
-    expect(shouldUseLiveGpuColorShader('cpu', true)).toBe(false);
+    expect(shouldUseLiveGpuColorShader('cpu', true)).toBe(true);
     expect(shouldUseLiveGpuColorShader('cpu', false)).toBe(true);
+  });
+});
+
+describe('isSdkCancellationError', () => {
+  it('matches wrapped IPC SDK cancellation errors while rejecting genuine codec errors', () => {
+    expect(
+      isSdkCancellationError(
+        "Error: Error invoking remote method 'pm:renderPreview': Error: SDK operation cancelled (generation 13 -> 14)",
+      ),
+    ).toBe(true);
+    expect(isSdkCancellationError(new Error('SDK operation cancelled (generation 0 -> 1)'))).toBe(
+      true,
+    );
+    expect(isSdkCancellationError(Object.assign(new Error('cancelled'), { code: 'Cancelled' }))).toBe(
+      true,
+    );
+    expect(
+      isSdkCancellationError('codec failed: SDK operation cancelled text inside image metadata'),
+    ).toBe(false);
+    expect(isSdkCancellationError('AI 精修模型未配置')).toBe(false);
   });
 });

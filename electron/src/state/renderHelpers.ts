@@ -1,8 +1,29 @@
 import type {
   AdjustParams,
   LoadedPhotoInfo,
+  PhotoRecord,
   RenderFrame,
 } from '../types/editor';
+
+/** Client/main queue, serialization and IPC overhead; native inference and lock waits stay native. */
+export function renderIpcOverheadMs(frame:Pick<RenderFrame,'gpuMs'|'timings'>,wallMs:number):number {
+  const native=frame.timings;
+  return Math.max(0,wallMs-(native?native.totalNativeMs+native.lockWaitMs+(native.schedulerWaitMs??0):frame.gpuMs));
+}
+
+export function hasAuxiliaryPhotoState(photo: Pick<PhotoRecord, 'manualLiquify' | 'manualRepair' | 'customMasks'>): boolean {
+  if (photo.manualLiquify || photo.manualRepair) return true;
+  const masks = photo.customMasks;
+  if (masks == null) return false;
+  if (typeof masks !== 'object' || Array.isArray(masks)) return true;
+  const state = masks as { active?: unknown; document?: { slots?: unknown } };
+  if (!Array.isArray(state.active) || !Array.isArray(state.document?.slots)) return true;
+  return state.active.some(Boolean) || state.document.slots.some((slot: unknown) => {
+    if (!slot || typeof slot !== 'object') return true;
+    const components = (slot as { components?: unknown }).components;
+    return !Array.isArray(components) || components.length > 0;
+  });
+}
 
 export const MAX_RENDERER_THUMBS = 160;
 
@@ -38,6 +59,7 @@ export const defaultParamsForPhoto = (base: AdjustParams, filePath: string): Adj
 
 export const hasAiRetouchParams = (p: AdjustParams): boolean =>
   p.retouchBlemish > 0 ||
+  p.retouchBlemishLegacy > 0 ||
   p.retouchTextured > 0 ||
   p.retouchNeutralGray > 0 ||
   p.retouchFlw > 0 ||
@@ -102,17 +124,259 @@ export const hasAiRetouchParams = (p: AdjustParams): boolean =>
   p.retouchJawline > 0 ||
   p.retouchTattooRemove > 0;
 
-export interface RegionViewportInfo {
-  estFullW: number;
-  estFullH: number;
-  afterTile: { x0: number; y0: number; w: number; h: number };
-  dragTile: { x0: number; y0: number; w: number; h: number };
-  visibleCells: Array<{ key: string; x0: number; y0: number; w: number; h: number }>;
-  beforeTileRect: { x0: number; y0: number; w: number; h: number };
-  visX0: number;
-  visY0: number;
-  visX1: number;
-  visY1: number;
+const AI_RETOUCH_STRIP_KEYS: ReadonlyArray<keyof AdjustParams> = [
+  'retouchBlemish',
+  'retouchBlemishLegacy',
+  'retouchBlemishTexture',
+  'retouchTextured',
+  'retouchNeutralGray',
+  'retouchFlw',
+  'retouchFaceSkinUnify',
+  'retouchBodyHLSmooth',
+  'retouchBodyNeutralGray',
+  'retouchEyeHxs',
+  'retouchBodyBlemish',
+  'retouchBodyBlemishDeep',
+  'retouchQuzhi',
+  'retouchTtw',
+  'retouchYzw',
+  'darkCircle',
+  'retouchQyd',
+  'retouchWocanKeep',
+  'retouchCw',
+  'retouchJw',
+  'retouchSxb',
+  'retouchSxbCd',
+  'retouchSxbYy',
+  'retouchHuxu',
+  'retouchHuxuProtect',
+  'retouchQhq',
+  'retouchQhz',
+  'retouchMow',
+  'retouchCzw',
+  'retouchFuru',
+  'retouchWg',
+  'retouchLk',
+  'retouchYcxc',
+  'retouchYcby',
+  'retouchQsf',
+  'retouchHairSmooth',
+  'retouchHairGloss',
+  'retouchHairGray',
+  'retouchHairPart',
+  'retouchHairStrand',
+  'retouchHairColorUnify',
+  'retouchClothesDetail',
+  'retouchClothesCoarse',
+  'deoil',
+  'retouchHandVeins',
+  'retouchHandNeutral',
+  'retouchBbw',
+  'retouchLjw',
+  'retouchZzw',
+  'retouchYjfg',
+  'retouchSypt',
+  'retouchFlwLeft',
+  'retouchFlwRight',
+  'retouchSyptLeft',
+  'retouchSyptRight',
+  'retouchClothesTopCoarse',
+  'retouchClothesTopDetail',
+  'retouchClothesBottomCoarse',
+  'retouchClothesBottomDetail',
+  'retouchFootVeins',
+  'retouchStretchMarks',
+  'retouchToothRepair',
+  'retouchEyelid',
+  'retouchMakeupRemoval',
+  'retouchClavicle',
+  'retouchPlump',
+  'retouchJawline',
+  'retouchTattooRemove',
+  'makeupProtect',
+  'bodySkinUniform',
+  'eyeRed',
+];
+
+/** Return a copy with heavy AI retouch models zeroed for fast progressive initial preview. */
+export function stripAiRetouchParams(p: AdjustParams): AdjustParams {
+  const next: AdjustParams = { ...p };
+  const record = next as unknown as Record<string, unknown>;
+  for (const key of AI_RETOUCH_STRIP_KEYS) {
+    record[key as string] = 0;
+  }
+  return next;
+}
+
+const AI_GEOMETRY_RESET_VALUES: Readonly<Partial<Record<keyof AdjustParams, number>>> = {
+  faceSlim: 0,
+  faceSlimLeft: 0,
+  faceSlimRight: 0,
+  faceFluency: 0,
+  faceSmall: 0,
+  vFace: 0,
+  vFaceLeft: 0,
+  vFaceRight: 0,
+  chinLen: 0,
+  chinSharp: 0,
+  chinSharpLeft: 0,
+  chinSharpRight: 0,
+  eyeSize: 0,
+  eyeSizeLeft: 0,
+  eyeSizeRight: 0,
+  eyeDist: 0,
+  noseSize: 0,
+  mouthSize: 0,
+  mouthWidth: 0,
+  bodySlim: 0,
+  quangu: 0,
+  quanguLeft: 0,
+  quanguRight: 0,
+  hegu: 0,
+  heguLeft: 0,
+  heguRight: 0,
+  faceWidth: 0,
+  faceWidthLeft: 0,
+  faceWidthRight: 0,
+  temple: 0,
+  templeLeft: 0,
+  templeRight: 0,
+  dianxiaba: 0,
+  shouxiaba: 0,
+  symLiquify: 0,
+  eyeWidth: 0,
+  eyeWidthLeft: 0,
+  eyeWidthRight: 0,
+  eyeHeight: 0,
+  eyeHeightLeft: 0,
+  eyeHeightRight: 0,
+  eyeTilt: 0,
+  eyeTiltLeft: 0,
+  eyeTiltRight: 0,
+  eyeCornerIn: 0,
+  eyeCornerInLeft: 0,
+  eyeCornerInRight: 0,
+  eyeCornerOut: 0,
+  eyeCornerOutLeft: 0,
+  eyeCornerOutRight: 0,
+  eyeLidDown: 0,
+  eyeLidDownLeft: 0,
+  eyeLidDownRight: 0,
+  pupilSize: 0,
+  pupilSizeLeft: 0,
+  pupilSizeRight: 0,
+  eyePos: 0,
+  eyePosLeft: 0,
+  eyePosRight: 0,
+  noseLen: 0,
+  noseTip: 0,
+  noseWing: 0,
+  noseBridge: 0,
+  noseRoot: 0,
+  noseShift: 0,
+  mouthPos: 0,
+  upperLip: 0,
+  lowerLip: 0,
+  smile: 0,
+  mouthShift: 0,
+  mouthM: 0,
+  mouthTilt: 0,
+  browHeight: 0,
+  browHeightLeft: 0,
+  browHeightRight: 0,
+  browThick: 0,
+  browThickLeft: 0,
+  browThickRight: 0,
+  browLen: 0,
+  browLenLeft: 0,
+  browLenRight: 0,
+  browTilt: 0,
+  browTiltLeft: 0,
+  browTiltRight: 0,
+  browTail: 0,
+  browTailLeft: 0,
+  browTailRight: 0,
+  browDist: 0,
+  browShape: 0,
+  browShapeLeft: 0,
+  browShapeRight: 0,
+  hairline: 0,
+  hairCrown: 0,
+  hairVolume: 0,
+  hairVolumeLeft: 0,
+  hairVolumeRight: 0,
+  bodySlimInc: 0,
+  bodyHeight: 0,
+  longLegs: 0,
+  littleHead: 0,
+  neckLen: 0,
+  slimNeck: 0,
+  swanNeck: 0,
+  rightShoulder: 0,
+  slimArm: 0,
+  slimWaist: 0,
+  hips: 0,
+  thigh: 0,
+  calf: 0,
+  pregnantProtect: 0,
+  shortFace: 0,
+  chinTuck: 0,
+  philtrum: 0,
+  midFace: 0,
+  lowerFace: 0,
+  foreheadWidth: 0,
+  foreheadHeight: 0,
+  bodyFluency: 0,
+  chestEnlarge: 0,
+  chestLift: 0,
+  shoulderWidth: 0,
+  waistLen: 0,
+  upperBodyLen: 0,
+  longLegsThigh: 0,
+  longLegsCalf: 0,
+  gumReduce: 0,
+  gumReduceLeft: 0,
+  gumReduceRight: 0,
+  eyeSym: 0,
+  eyeSymHori: 100,
+  eyeSymSize: 100,
+  eyeSymRef: 0,
+  face3dPitch: 0,
+  face3dYaw: 0,
+  face3dRoll: 0,
+  smile3d: 0,
+  activeFace: -1,
+};
+
+const AI_GEOMETRY_RESET_ENTRIES = Object.entries(AI_GEOMETRY_RESET_VALUES) as Array<
+  [keyof AdjustParams, number]
+>;
+
+export function hasAiGeometryParams(p: AdjustParams): boolean {
+  const record = p as unknown as Record<string, unknown>;
+  for (const [key, baseline] of AI_GEOMETRY_RESET_ENTRIES) {
+    const val = record[key as string];
+    if (typeof val === 'number' && val !== baseline) return true;
+  }
+  return false;
+}
+
+/**
+ * Strip AI retouch AND analysis-dependent geometry warps for an instant (~30ms) cold
+ * progressive base preview before AI analysis finishes.
+ */
+export function stripAiColdPreviewParams(p: AdjustParams): AdjustParams {
+  const next = stripAiRetouchParams(p);
+  const record = next as unknown as Record<string, unknown>;
+  for (const [key, baseline] of AI_GEOMETRY_RESET_ENTRIES) {
+    record[key as string] = baseline;
+  }
+  // Remaining controls that make the native planner demand semantic analysis
+  // (derive_sync_execution_plan: body warps and local-adjustment masks).
+  next.longLegs = 0;
+  next.bodyHeight = 0;
+  next.ltMask = 0;
+  return next;
 }
 
 export function retouchModelSig(
@@ -253,6 +517,7 @@ export function retouchModelSig(
     p.longLegsThigh,
     p.longLegsCalf,
     p.retouchBlemish,
+    p.retouchBlemishLegacy,
     p.retouchAcne,
     p.retouchSpot,
     p.retouchBlemishTexture,
@@ -398,140 +663,14 @@ export function computePhotoExtent(
   };
 }
 
-export function computeRegionViewport(
-  photoExtent: { width: number; height: number } | null,
-  refFrame: RenderFrame | null,
-  params: AdjustParams | null,
-  viewportSize: { width: number; height: number },
-  zoom: number,
-  pan: { x: number; y: number },
-  dpr: number,
-): RegionViewportInfo | null {
-  if (!photoExtent || !refFrame || !params) {
-    return null;
-  }
-  const { width: estFullW, height: estFullH } = photoExtent;
-  if (estFullW <= refFrame.width * 1.12 && estFullH <= refFrame.height * 1.12) {
-    return null;
-  }
-  const availW = Math.max(1, viewportSize.width - 24);
-  const availH = Math.max(1, viewportSize.height - 24);
-  const fitScale = Math.min(availW / estFullW, availH / estFullH);
-  const baseW = estFullW * fitScale;
-  const baseH = estFullH * fitScale;
-  const needHighRes =
-    zoom > 1.05 &&
-    (baseW * zoom * dpr > refFrame.width * 1.12 ||
-      baseH * zoom * dpr > refFrame.height * 1.12);
-  if (!needHighRes) return null;
+const SDK_CANCEL_PATTERN =
+  /^(?:Error:\s*)*(?:Error invoking remote method '[^']+':\s*)?(?:Error:\s*)*SDK operation cancelled(?:\s*\(generation \d+ -> \d+\))?\s*$/i;
 
-  const u0 = Math.max(0, Math.min(1, (-viewportSize.width / 2 - pan.x) / (baseW * zoom) + 0.5));
-  const u1 = Math.max(0, Math.min(1, (viewportSize.width / 2 - pan.x) / (baseW * zoom) + 0.5));
-  const v0 = Math.max(0, Math.min(1, (-viewportSize.height / 2 - pan.y) / (baseH * zoom) + 0.5));
-  const v1 = Math.max(0, Math.min(1, (viewportSize.height / 2 - pan.y) / (baseH * zoom) + 0.5));
-  if (u1 <= u0 || v1 <= v0) return null;
-
-  const visX0 = Math.floor(u0 * estFullW);
-  const visY0 = Math.floor(v0 * estFullH);
-  const visX1 = Math.ceil(u1 * estFullW);
-  const visY1 = Math.ceil(v1 * estFullH);
-
-  const computeTileRect = (maxEdge: number, maxPixels: number, margin: number, grid: number) => {
-    let x0 = Math.max(0, Math.floor((visX0 - margin) / grid) * grid);
-    let y0 = Math.max(0, Math.floor((visY0 - margin) / grid) * grid);
-    let x1 = Math.min(estFullW, Math.ceil((visX1 + margin) / grid) * grid);
-    let y1 = Math.min(estFullH, Math.ceil((visY1 + margin) / grid) * grid);
-    let capW = maxEdge;
-    let capH = maxEdge;
-    const rwClamped = Math.min(maxEdge, Math.max(64, x1 - x0));
-    const rhClamped = Math.min(maxEdge, Math.max(64, y1 - y0));
-    if (rwClamped * rhClamped > maxPixels) {
-      const s = Math.sqrt(maxPixels / (rwClamped * rhClamped));
-      capW = Math.min(maxEdge, Math.max(grid, Math.floor((rwClamped * s) / grid) * grid));
-      capH = Math.min(maxEdge, Math.max(grid, Math.floor((rhClamped * s) / grid) * grid));
-    }
-    if (x1 - x0 > capW) {
-      const cx = Math.round(((u0 + u1) * 0.5) * estFullW);
-      x0 = Math.max(0, Math.min(estFullW - capW, Math.floor((cx - capW / 2) / grid) * grid));
-      x1 = Math.min(estFullW, x0 + capW);
-    }
-    if (y1 - y0 > capH) {
-      const cy = Math.round(((v0 + v1) * 0.5) * estFullH);
-      y0 = Math.max(0, Math.min(estFullH - capH, Math.floor((cy - capH / 2) / grid) * grid));
-      y1 = Math.min(estFullH, y0 + capH);
-    }
-    return { x0, y0, w: Math.max(64, x1 - x0), h: Math.max(64, y1 - y0) };
-  };
-
-  const retouchActive = hasAiRetouchParams(params);
-  const gridStep = retouchActive ? 1024 : 1536;
-  const cx = ((u0 + u1) * 0.5) * estFullW;
-  const cy = ((v0 + v1) * 0.5) * estFullH;
-  const gx0 = Math.max(0, Math.floor(visX0 / gridStep));
-  const gy0 = Math.max(0, Math.floor(visY0 / gridStep));
-  const gx1 = Math.max(gx0, Math.floor(Math.max(visX0, visX1 - 1) / gridStep));
-  const gy1 = Math.max(gy0, Math.floor(Math.max(visY0, visY1 - 1) / gridStep));
-  const visibleCells: Array<{ key: string; x0: number; y0: number; w: number; h: number; dist: number }> = [];
-  for (let gy = gy0; gy <= gy1; gy++) {
-    const y0 = gy * gridStep;
-    const h = Math.min(gridStep, estFullH - y0);
-    if (h <= 0) continue;
-    for (let gx = gx0; gx <= gx1; gx++) {
-      const x0 = gx * gridStep;
-      const w = Math.min(gridStep, estFullW - x0);
-      if (w <= 0) continue;
-      const dx = x0 + w * 0.5 - cx;
-      const dy = y0 + h * 0.5 - cy;
-      visibleCells.push({
-        key: `${x0},${y0},${w},${h}`,
-        x0,
-        y0,
-        w,
-        h,
-        dist: dx * dx + dy * dy,
-      });
-    }
+/** True when `error` represents an expected SDK generation cancellation rather than a failure. */
+export function isSdkCancellationError(error: unknown): boolean {
+  if (error && typeof error === 'object' && 'code' in error && (error as { code?: unknown }).code === 'Cancelled') {
+    return true;
   }
-  visibleCells.sort((a, b) => a.dist - b.dist);
-
-  const dragTile = computeTileRect(1536, 1536 * 1536, 32, 32);
-  const afterTile = visibleCells[0]
-    ? { x0: visibleCells[0].x0, y0: visibleCells[0].y0, w: visibleCells[0].w, h: visibleCells[0].h }
-    : computeTileRect(gridStep, gridStep * gridStep, 128, 128);
-  return {
-    estFullW,
-    estFullH,
-    afterTile,
-    dragTile,
-    visibleCells: visibleCells.map(({ key, x0, y0, w, h }) => ({ key, x0, y0, w, h })),
-    beforeTileRect: computeTileRect(retouchActive ? 1536 : 2560, retouchActive ? 1536 * 1536 : 2560 * 2560, 192, 128),
-    visX0,
-    visY0,
-    visX1,
-    visY1,
-  };
-}
-
-export function computeAdaptiveDraftEdge(
-  viewportWidth: number,
-  viewportHeight: number,
-  dpr: number,
-  hasAiRetouch: boolean,
-  emaDraftWallMs: number,
-): number {
-  const safeDpr = Math.min(Math.max(dpr || 1, 1), 2);
-  const vpEdge = Math.max(viewportWidth, viewportHeight) * safeDpr;
-  // Target 60fps (<12ms) during active slider dragging: 1024px cuts GPU + IPC
-  // bandwidth 2.25x vs 1536px while settling cleanly to 2560px on mouse release.
-  const clampedEdge = Math.min(1024, Math.max(768, Math.ceil(vpEdge / 64) * 64));
-  if (emaDraftWallMs > 60) {
-    return 640;
-  }
-  if (emaDraftWallMs > 28) {
-    return 768;
-  }
-  if (hasAiRetouch) {
-    return Math.min(1024, clampedEdge);
-  }
-  return clampedEdge;
+  const msg = error instanceof Error ? error.message : String(error ?? '');
+  return SDK_CANCEL_PATTERN.test(msg.trim());
 }

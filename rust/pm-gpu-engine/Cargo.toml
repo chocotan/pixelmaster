@@ -7,11 +7,14 @@ edition = "2021"
 anyhow = "1"
 bytemuck = { version = "1", features = ["derive"] }
 half = "2"
+pm-cache = { path = "../pm-cache" }
 pm-render-contract = { path = "../pm-render-contract" }
 pollster = "0.4"
+sha2 = "0.10"
 wgpu = "24"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+ash = "0.38"
 libc = "0.2"
 
 [dev-dependencies]

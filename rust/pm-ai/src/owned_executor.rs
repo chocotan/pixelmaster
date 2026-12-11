@@ -3,6 +3,7 @@
 //! No preprocessing, model loading, registry lookup, IPC or artifact publication occurs here.
 use anyhow::{ensure, Context, Result};
 use ort::session::{Session, SessionOutputs};
+use pm_render_contract::raw_timing::{measure, RawPhase};
 pub use pm_gpu_engine::aux::ai_region::{
     OwnedModelExecutor, OwnedPreparedAiInput, OwnedTensorBundle, TensorValues,
 };
@@ -25,18 +26,26 @@ pub fn execute_session(
     );
     let transaction = prepared.transaction;
     let bundle = prepared.bundle;
-    let image = input_value(&bundle, 0)?;
+    let raw = expected_model == TensorModel::RawNindBayer;
+    let image = if raw { measure(RawPhase::InputCopy, || input_value(&bundle, 0))? } else { input_value(&bundle, 0)? };
     let outputs = if expected_model == TensorModel::Lama {
         let mask = input_value(&bundle, 1)?;
         session
             .run(ort::inputs!["image" => image, "mask" => mask])
             .map_err(|e| anyhow::anyhow!("owned LaMa run: {e:?}"))?
+    } else if raw {
+        measure(RawPhase::OrtRun, || session.run(ort::inputs![image]))
+            .map_err(|e| anyhow::anyhow!("owned model run: {e:?}"))?
     } else {
         session
             .run(ort::inputs![image])
             .map_err(|e| anyhow::anyhow!("owned model run: {e:?}"))?
     };
-    collect_outputs(&transaction, outputs)
+    if raw {
+        measure(RawPhase::OutputCopy, || collect_outputs(&transaction, outputs))
+    } else {
+        collect_outputs(&transaction, outputs)
+    }
 }
 fn input_value(bundle: &OwnedTensorBundle, slot: u16) -> Result<ort::value::Tensor<f32>> {
     let (shape, values) = bundle.nchw(slot)?;

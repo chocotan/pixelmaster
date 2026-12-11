@@ -103,6 +103,7 @@ const RETOUCH_KEYS: ReadonlyArray<keyof AdjustParams> = [
   'retouchTextured',
   'retouchNeutralGray',
   'retouchBlemish',
+  'retouchBlemishLegacy',
   'retouchAcne',
   'retouchSpot',
   'retouchBlemishTexture',

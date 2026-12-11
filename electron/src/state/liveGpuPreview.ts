@@ -16,7 +16,10 @@ const GPU_COLOR_FIELDS = new Set<string>([
   'vignette',
 ]);
 
+const COORDINATE_FIELDS = ['rotate', 'zoom', 'distortion', 'keystoneV', 'keystoneH'] as const;
+
 const GPU_WARP_FIELDS = new Set<string>([
+  'face3dPitch', 'face3dYaw', 'face3dRoll', 'smile3d',
   'faceSlim',
   'faceSlimLeft',
   'faceSlimRight',
@@ -151,102 +154,10 @@ const GPU_WARP_FIELDS = new Set<string>([
   'browTailRight',
 ]);
 
-const GPU_RETOUCH_BLEND_FIELDS = new Set<string>([
-  // Halide portrait beauty sliders (real Halide f0/f100 WebGL2 mix = <0.5ms 120fps, 0 snap-back)
-  'skinSmooth',
-  'faceHlSmooth',
-  'skinGlow',
-  'skinWhiten',
-  'skinRuddy',
-  'faceBright',
-  'faceSkinUniform',
-  'bodySkinUniform',
-  'teethBrightness',
-  'eyeBright',
-  'eyeBrightWhite',
-  'eyeBrightHighlight',
-  'eyeBrightPupil',
-  'skinTranslucency',
-  'faceMoisturize',
-  'bodyMoisturize',
-  'stereoHighlight',
-  'neutralGrayStereoscopic',
-  'retouchBlemish',
-  'retouchAcne',
-  'retouchSpot',
-  'retouchBlemishTexture',
-  'retouchTextured',
-  'retouchNeutralGray',
-  'retouchFlw',
-  'retouchFaceSkinUnify',
-  'retouchBodyHLSmooth',
-  'retouchBodyNeutralGray',
-  'retouchEyeHxs',
-  'retouchBodyBlemish',
-  'retouchBodyBlemishDeep',
-  'retouchQuzhi',
-  'retouchTtw',
-  'retouchYzw',
-  'darkCircle',
-  'retouchQyd',
-  'retouchWocanKeep',
-  'retouchCw',
-  'retouchJw',
-  'retouchSxb',
-  'retouchSxbCd',
-  'retouchSxbYy',
-  'retouchHuxu',
-  'retouchQhq',
-  'retouchQhz',
-  'retouchMow',
-  'retouchCzw',
-  'retouchFuru',
-  'retouchWg',
-  'retouchLk',
-  'retouchYcxc',
-  'retouchYcby',
-  'retouchQsf',
-  'retouchHairSmooth',
-  'retouchHairGloss',
-  'retouchHairGray',
-  'retouchHairPart',
-  'retouchHairStrand',
-  'retouchHairColorUnify',
-  'retouchClothesDetail',
-  'retouchClothesCoarse',
-  'deoil',
-  'retouchHandVeins',
-  'retouchHandNeutral',
-  'retouchBbw',
-  'retouchLjw',
-  'retouchZzw',
-  'retouchYjfg',
-  'retouchSypt',
-  'retouchFlwLeft',
-  'retouchFlwRight',
-  'retouchSyptLeft',
-  'retouchSyptRight',
-  'retouchHuxuProtect',
-  'retouchClothesTopCoarse',
-  'retouchClothesTopDetail',
-  'retouchClothesBottomCoarse',
-  'retouchClothesBottomDetail',
-  'retouchFootVeins',
-  'retouchStretchMarks',
-  'retouchToothRepair',
-  'retouchEyelid',
-  'retouchMakeupRemoval',
-  'retouchClavicle',
-  'retouchPlump',
-  'retouchJawline',
-  'retouchTattooRemove',
-]);
-
 export type LiveDeltaKind =
   | { kind: 'none' }
   | { kind: 'color'; delta: LiveGpuColorDelta }
   | { kind: 'warp' }
-  | { kind: 'retouchSingle'; field: keyof AdjustParams; value: number }
   | { kind: 'other' };
 
 function sameValue(a: unknown, b: unknown): boolean {
@@ -281,7 +192,7 @@ function sameValue(a: unknown, b: unknown): boolean {
  * Determines whether the WebGL2 interactive shader can display the drag at 120 FPS
  * without a full 11 MB RGBA IPC round-trip.
  */
-/** Exact JS mirror of Rust `pm_engine::halide_params::wb_linear_gains`. */
+/** Exact JS mirror of Rust `pm_render_contract::color::wb_linear_gains` (legacy parity). */
 export function wbLinearGains(temperature: number, tint: number): [number, number, number] {
   const t = Math.max(-1, Math.min(1, temperature / 100));
   const g = Math.max(-1, Math.min(1, tint / 100));
@@ -292,11 +203,26 @@ export function wbLinearGains(temperature: number, tint: number): [number, numbe
   return [rr * norm, gr * norm, br * norm];
 }
 
+const warpJsonCache=new WeakMap<AdjustParams,string>();
+/** Native relative-warp evaluation consumes geometry, active face and crop only. */
+export function warpParamsJson(params:AdjustParams):string {
+  const cached=warpJsonCache.get(params);if(cached)return cached;
+  const geometry:Record<string,unknown>={crop:params.crop,activeFace:params.activeFace};
+  for(const field of [...GPU_WARP_FIELDS, ...COORDINATE_FIELDS])geometry[field]=params[field as keyof AdjustParams];
+  const json=JSON.stringify(geometry);warpJsonCache.set(params,json);return json;
+}
+
+export function geometryChanged(base: AdjustParams, next: AdjustParams): boolean {
+  if (!sameValue(base.crop,next.crop) || base.activeFace!==next.activeFace) return true;
+  for (const field of [...GPU_WARP_FIELDS, ...COORDINATE_FIELDS]) {
+    if (!sameValue(base[field as keyof AdjustParams],next[field as keyof AdjustParams])) return true;
+  }
+  return false;
+}
+
 export function classifyLiveDelta(base: AdjustParams, live: AdjustParams): LiveDeltaKind {
   let hasColor = false;
   let hasWarp = false;
-  let retouchField: keyof AdjustParams | null = null;
-  let retouchCount = 0;
 
   const baseRec = base as unknown as Record<string, unknown>;
   const liveRec = live as unknown as Record<string, unknown>;
@@ -309,18 +235,15 @@ export function classifyLiveDelta(base: AdjustParams, live: AdjustParams): LiveD
       hasColor = true;
     } else if (GPU_WARP_FIELDS.has(k)) {
       hasWarp = true;
-    } else if (GPU_RETOUCH_BLEND_FIELDS.has(k)) {
-      retouchField = k as keyof AdjustParams;
-      retouchCount += 1;
     } else {
       return { kind: 'other' };
     }
   }
 
-  if (!hasColor && !hasWarp && retouchCount === 0) {
+  if (!hasColor && !hasWarp) {
     return { kind: 'none' };
   }
-  if (hasColor && !hasWarp && retouchCount === 0) {
+  if (hasColor && !hasWarp) {
     // If the settled frame is nearly grayscale (saturation <= -92), chroma was discarded in 8-bit;
     // fall back to Halide so raising saturation back up recovers exact colors cleanly.
     if (base.saturation <= -92 && live.saturation !== base.saturation) {
@@ -351,27 +274,19 @@ export function classifyLiveDelta(base: AdjustParams, live: AdjustParams): LiveD
       },
     };
   }
-  if (hasWarp && !hasColor && retouchCount === 0) {
+  if (hasWarp && !hasColor) {
     return { kind: 'warp' };
-  }
-  if (retouchCount === 1 && retouchField && !hasColor && !hasWarp) {
-    const val = liveRec[retouchField as string];
-    if (typeof val === 'number' && val >= 0 && val <= 100) {
-      return { kind: 'retouchSingle', field: retouchField, value: val };
-    }
   }
   return { kind: 'other' };
 }
 
-/**
- * Use the post-sRGB WebGL2 color-delta shader only for slow CPU-only non-RAW
- * previews. GPU backends (CUDA/OpenCL) render real Halide interactive frames in
- * 4-10 ms, avoiding drag-vs-release color/tone snap-back from RAW sigmoid,
- * out-of-order stage stacking, and 8-bit gamut clipping.
- */
+/** Keep interactive color drags on the local WebGL2 shader for GPU/CPU backends. */
 export function shouldUseLiveGpuColorShader(
   backendName: string | null | undefined,
-  isRaw: boolean | undefined,
+  _isRaw?: boolean,
+  _recentNativeMs?: number,
+  _inferenceProvider?: string,
 ): boolean {
-  return backendName === 'cpu' && !isRaw;
+  const renderGpu = Boolean(backendName?.startsWith('wgpu-'));
+  return renderGpu || backendName === 'cpu';
 }

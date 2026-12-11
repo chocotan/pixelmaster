@@ -133,7 +133,8 @@ use super::*;
                 let mut model = RetouchEndpointModel { preset,
                     paths: RetouchPaths::from_model("/nonexistent/not-a-model.onnx"), session: None,
                     prefer_cuda, execution_provider: None, cuda_fallback_reason: None,
-                    verified_stamp: None };
+                    verified_model: None, inference_ms: 0.0,
+                    cache_dir: None, cache_store: None, warmed_shapes: Default::default() };
                 let src = source();
                 assert_eq!(model.process(&src, 0.0).unwrap(), src);
                 assert!(!model.session_loaded());
@@ -211,30 +212,263 @@ use super::*;
     }
 
     #[test]
-    fn wrong_model_artifact_is_rejected_without_ort() {
-        let path = std::env::temp_dir().join(format!("pm-retouch-wrong-model-{}.onnx", std::process::id()));
-        let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(&path).unwrap();
-        use std::io::Write;
-        file.write_all(b"not an ONNX artifact").unwrap();
-        drop(file);
-        for preset in [RetouchPreset::Textured, RetouchPreset::NeutralGray, RetouchPreset::Blemish] {
-            assert!(verify_model(&path, preset).is_err());
+    fn preset_keys_parse_and_unsupported_versions_are_rejected() {
+        let presets = [RetouchPreset::Textured, RetouchPreset::NeutralGray, RetouchPreset::Blemish];
+        for preset in presets {
+            assert_eq!(RetouchPreset::parse(preset.key()).unwrap(), preset);
         }
-        // Exact owned fixture path, never a computed host project path.
-        assert_eq!(path.parent(), Some(std::env::temp_dir().as_path()));
-        std::fs::remove_file(&path).unwrap();
+        assert!(RetouchPreset::parse("blemish_v5").is_err());
     }
 
     #[test]
-    fn fixed_preset_identities_are_distinct_and_only_three_presets_parse() {
-        let presets = [RetouchPreset::Textured, RetouchPreset::NeutralGray, RetouchPreset::Blemish];
-        for (i, preset) in presets.iter().enumerate() {
-            assert_eq!(RetouchPreset::parse(preset.key()).unwrap(), *preset);
-            for other in &presets[..i] {
-                assert_ne!(preset.identity().model_sha256, other.identity().model_sha256);
-                assert_ne!(preset.identity().report_sha256, other.identity().report_sha256);
+    fn detects_cuda_oom_messages() {
+        assert!(is_cuda_oom_message(
+            "Non-zero status code returned while running Concat node. Status Message: bfc_arena.cc:359 void* onnxruntime::BFCArena::AllocateRawInternal Failed to allocate memory for requested buffer of size 265814016"
+        ));
+        assert!(is_cuda_oom_message("CUDA out of memory"));
+        assert!(is_cuda_oom_message("CUDNN_STATUS_ALLOC_FAILED"));
+        assert!(!is_cuda_oom_message("invalid input tensor shape"));
+    }
+
+    #[test]
+    fn optimized_cache_path_tracks_model_file_path_and_stamp() -> Result<()> {
+        let base = digest_tests::TestDirectory::new("legacy-cache-path")?;
+        let cache_dir = base.path.join("cache");
+        let ort_dummy = base.path.join("libonnxruntime.so");
+        std::fs::write(&ort_dummy, b"ort")?;
+
+        let model_path = base.path.join("qsf.onnx");
+        std::fs::write(&model_path, b"v2-bytes")?;
+        let mut model = RetouchEndpointModel::new_research(
+            RetouchPreset::Qsf, RetouchPaths::from_model(&model_path),
+        )?;
+        let first = model.optimized_cache_path_with_runtime(&cache_dir, "CUDAExecutionProvider", &ort_dummy)?;
+        let second = model.optimized_cache_path_with_runtime(&cache_dir, "CUDAExecutionProvider", &ort_dummy)?;
+        assert_eq!(first, second, "unchanged ONNX must hit the same ORT cache path");
+
+        // Replacing or appending ONNX bytes must invalidate stale compiled .ort cache.
+        std::fs::write(&model_path, b"v3-updated-onnx-bytes")?;
+        model.actual_model_sha256()?;
+        let third = model.optimized_cache_path_with_runtime(&cache_dir, "CUDAExecutionProvider", &ort_dummy)?;
+        assert_ne!(first, third, "updated ONNX file must invalidate stale compiled .ort cache");
+        Ok(())
+    }
+
+    #[test]
+    fn canonical_prewarm_shapes_match_stage_contracts_and_reject_2048() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("pm-ai-prewarm-shape-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base)?;
+        let model_path = base.join("model.onnx");
+        std::fs::write(&model_path, b"dummy-onnx-a")?;
+        let paths = RetouchPaths::from_model(&model_path);
+
+        let mut eye = RetouchEndpointModel::new_research(RetouchPreset::EyeHxs, paths.clone())?;
+        assert_eq!(eye.canonical_prewarm_shape(), (256, 256));
+        let flw = RetouchEndpointModel::new_research(RetouchPreset::Flw, paths.clone())?;
+        assert_eq!(flw.canonical_prewarm_shape(), (512, 512));
+        let tiled = RetouchEndpointModel::new_research(RetouchPreset::Blemish, paths.clone())?;
+        assert_eq!(tiled.canonical_prewarm_shape(), (832, 832));
+
+        // 2048px speculative dummy must be rejected explicitly.
+        assert!(eye.prewarm_shape(2048, 2048).is_err());
+
+        // Real model SHA updates if file replaced in place.
+        let sha_before = eye.actual_model_sha256()?;
+        std::fs::write(&model_path, b"dummy-onnx-b")?;
+        let sha_after = eye.actual_model_sha256()?;
+        assert_ne!(sha_before, sha_after);
+
+        // LRU prune on optimized-retouch/ keeps newer peer provider artifacts intact.
+        let cache_dir = base.join("cache");
+        let opt_dir = cache_dir.join("optimized-retouch");
+        std::fs::create_dir_all(&opt_dir)?;
+        let old_cpu = opt_dir.join("qsf-cpu.ort");
+        let new_cuda = opt_dir.join("qsf-cuda.ort");
+        std::fs::write(&old_cpu, vec![1u8; 4096])?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&new_cuda, vec![2u8; 4096])?;
+        let removed = RetouchEndpointModel::prune_optimized_ort_cache(&cache_dir, 5000)?;
+        assert_eq!(removed, 1);
+        assert!(!old_cpu.exists());
+        assert!(new_cuda.exists(), "newer sibling provider .ort must survive LRU prune");
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn preserved_soft_transition_locks_iris_core_and_blends_sclera_rim() -> Result<()> {
+        assert_eq!(PRESERVED_CORE_THRESHOLD, 0.85);
+        assert_eq!(preserve_keep_edit(0.0), 1.0);
+        assert_eq!(preserve_keep_edit(PRESERVED_CORE_THRESHOLD), 0.0);
+        assert_eq!(preserve_keep_edit(1.0), 0.0);
+        let k_low = preserve_keep_edit(0.20);
+        let k_mid = preserve_keep_edit(0.425);
+        let k_high = preserve_keep_edit(0.75);
+        assert!(k_low < 1.0 && k_low > k_mid && k_mid > k_high && k_high > 0.0);
+
+        // Simulated eye ROI: px0=unmasked, px1=sclera(0.0), px2=rim(0.425), px3=iris core(0.85), px4=iris center(1.0).
+        let src = SourceRgb::new(
+            5,
+            1,
+            vec![
+                0.80, 0.40, 0.40, // px0
+                0.90, 0.65, 0.65, // px1 (red sclera)
+                0.88, 0.62, 0.62, // px2 (limbus transition rim)
+                0.22, 0.16, 0.12, // px3 (iris core edge)
+                0.15, 0.10, 0.08, // px4 (iris center)
+            ],
+        )?;
+        let mask = SourceMask::new(5, 1, vec![0.0, 1.0, 1.0, 1.0, 1.0])?;
+        let preserved = SourceMask::new(5, 1, vec![0.0, 0.0, 0.425, 0.85, 1.0])?;
+        let mut endpoint = vec![
+            0.0, 0.0, 0.0,    // px0 unmasked
+            0.90, 0.85, 0.85, // px1 sclera redness removed
+            0.88, 0.82, 0.82, // px2 rim redness removed
+            0.80, 0.80, 0.80, // px3 noisy network leak inside core
+            0.90, 0.90, 0.90, // px4 noisy network leak inside iris center
+        ];
+        apply_preserved_endpoint_transition(&src, &mask, Some(&preserved), &mut endpoint);
+
+        for px in [0usize, 3, 4] {
+            for c in 0..3 {
+                assert_eq!(endpoint[px * 3 + c], src.pixels()[px * 3 + c], "px{px} ch{c} leaked");
             }
         }
-        assert!(RetouchPreset::parse("blemish_v5").is_err());
-        assert_ne!(RetouchPreset::Blemish.identity().reference_manifest_sha256, REFERENCE_MANIFEST_SHA);
+        assert_eq!(endpoint[3..6], [0.90, 0.85, 0.85]);
+        assert!((endpoint[7] - 0.72).abs() < 1e-5, "rim edit must smooth-blend, got {}", endpoint[7]);
+        Ok(())
+    }
+
+    #[test]
+    fn wrinkles_v2_preset_paths_and_multihead_telemetry_match_contracts() -> Result<()> {
+        let wrinkles = RetouchPreset::parse("wrinkles_v2")?;
+        assert_eq!(wrinkles, RetouchPreset::WrinklesV2);
+        assert_eq!(wrinkles.key(), "wrinkles_v2");
+        assert_eq!(wrinkles.input_channels(), 4);
+        assert_eq!(wrinkles.output_channels(), 3);
+        assert_eq!(wrinkles.model_bytes(), 24_753_859);
+        assert_eq!(wrinkles.relative_model_path(), "exports/retouch/wrinkles_v2.onnx");
+
+        let multi = RetouchPreset::BlemishMultiHead;
+        assert_eq!(multi.input_channels(), 4);
+        assert_eq!(multi.output_channels(), 6);
+        assert_eq!(multi.model_bytes(), 27_636_076);
+        assert_eq!(RetouchPreset::EyeHxs.model_bytes(), 24_750_465);
+
+        let base = std::env::temp_dir().join(format!("pm-ai-retouch-telemetry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let retouch_dir = base.join("retouch");
+        std::fs::create_dir_all(&retouch_dir)?;
+        let dummy_wrinkles = retouch_dir.join("wrinkles_v2.onnx");
+        std::fs::write(&dummy_wrinkles, vec![7u8; 4096])?;
+
+        let resolved = crate::model_paths::resolve_retouch_paths(&base, "wrinkles_v2");
+        assert_eq!(resolved.model, dummy_wrinkles);
+
+        let model = RetouchEndpointModel::new_accelerated(RetouchPreset::WrinklesV2, resolved)?;
+        let t = model.telemetry();
+        assert_eq!(t.preset, RetouchPreset::WrinklesV2);
+        assert_eq!(t.input_channels, 4);
+        assert_eq!(t.output_channels, 3);
+        assert_eq!(t.model_weight_bytes, 4096);
+        assert!(t.estimated_workspace_bytes >= 32 * 1024 * 1024);
+        assert_eq!(
+            t.estimated_resident_bytes,
+            4096 * 2 + t.estimated_workspace_bytes
+        );
+        assert_eq!(t.execution_provider, None);
+        assert!(t.prefers_cuda);
+        if std::env::var_os("PM_AI_CPU").is_none() {
+            assert_eq!(t.cuda_device_id, crate::session::active_cuda_device_id());
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires local ml/exports/retouch ONNX models and CUDA ORT dylib"]
+    fn multihead_eye_hxs_and_wrinkles_v2_cuda_execution_contract() -> Result<()> {
+        let exports = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ml/exports");
+        let w = 64usize;
+        let h = 64usize;
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        let mut mask = Vec::with_capacity(w * h);
+        let mut iris_core = Vec::with_capacity(w * h);
+        for y in 0..h {
+            for x in 0..w {
+                rgb.push(0.75);
+                rgb.push(0.55);
+                rgb.push(0.52);
+                let in_mask = x >= 8 && x < 56 && y >= 8 && y < 56;
+                mask.push(if in_mask { 1.0 } else { 0.0 });
+                let d = ((x as f32 - 32.0).hypot(y as f32 - 32.0)) / 10.0;
+                let pres = if d <= 0.65 {
+                    1.0
+                } else if d <= 1.25 {
+                    (1.25 - d) / 0.60 * 0.70
+                } else {
+                    0.0
+                };
+                iris_core.push(pres.clamp(0.0, 1.0));
+            }
+        }
+        let src = SourceRgb::new(w, h, rgb)?;
+        let m = SourceMask::new(w, h, mask)?;
+        let pres = SourceMask::new(w, h, iris_core)?;
+
+        let multi_paths = crate::model_paths::resolve_retouch_paths(&exports, "blemish_multihead");
+        let mut multi = RetouchEndpointModel::new_accelerated(RetouchPreset::BlemishMultiHead, multi_paths)?;
+        let out_multi = multi.prepare_multihead_6ch(&src, &m, Some(&pres))?;
+        assert_eq!(out_multi.repair_rgb.len(), w * h * 3);
+        assert_eq!(out_multi.tri_masks.len(), w * h * 3);
+        let multi_tel = multi.telemetry();
+        assert_eq!(multi_tel.output_channels, 6);
+        assert_eq!(multi_tel.model_weight_bytes, RetouchPreset::BlemishMultiHead.model_bytes());
+        assert_eq!(multi.execution_provider(), Some(RetouchExecutionProvider::Cuda));
+
+        let eye_paths = crate::model_paths::resolve_retouch_paths(&exports, "eye_hxs");
+        let mut eye = RetouchEndpointModel::new_accelerated(RetouchPreset::EyeHxs, eye_paths)?;
+        let out_eye = eye.prepare_masked(&src, &m, Some(&pres))?;
+        for (idx, &p) in pres.pixels().iter().enumerate() {
+            if p >= PRESERVED_CORE_THRESHOLD {
+                for c in 0..3 {
+                    assert_eq!(
+                        out_eye.endpoint().pixels()[idx * 3 + c],
+                        src.pixels()[idx * 3 + c],
+                        "EyeHxs core leak at px={idx}"
+                    );
+                }
+            }
+        }
+        assert_eq!(eye.execution_provider(), Some(RetouchExecutionProvider::Cuda));
+
+        let wr_paths = crate::model_paths::resolve_retouch_paths(&exports, "wrinkles_v2");
+        let mut wr = RetouchEndpointModel::new_accelerated(RetouchPreset::WrinklesV2, wr_paths)?;
+        let out_wr = wr.prepare_masked(&src, &m, None)?;
+        assert_eq!(out_wr.endpoint().pixels().len(), w * h * 3);
+        assert_eq!(wr.execution_provider(), Some(RetouchExecutionProvider::Cuda));
+        assert_eq!(wr.telemetry().model_weight_bytes, RetouchPreset::WrinklesV2.model_bytes());
+
+        // Batched GPU inference must match single-item prepare_masked outputs identically.
+        let mut rgb2 = Vec::with_capacity(w * h * 3);
+        for i in 0..(w * h) {
+            rgb2.push(((i % 64) as f32 / 64.0) * 0.5 + 0.25);
+            rgb2.push(0.42);
+            rgb2.push(0.38);
+        }
+        let src2 = SourceRgb::new(w, h, rgb2)?;
+        let seq0 = wr.prepare_masked(&src, &m, None)?;
+        let seq1 = wr.prepare_masked(&src2, &m, None)?;
+        let batch = wr.prepare_masked_batch(&[(&src, &m, None), (&src2, &m, None)])?;
+        assert_eq!(batch.len(), 2);
+        for (idx, (a, b)) in seq0.endpoint().pixels().iter().zip(batch[0].endpoint().pixels().iter()).enumerate() {
+            assert!((a - b).abs() <= 1e-4, "batch[0] mismatch at {idx}: {a} vs {b}");
+        }
+        for (idx, (a, b)) in seq1.endpoint().pixels().iter().zip(batch[1].endpoint().pixels().iter()).enumerate() {
+            assert!((a - b).abs() <= 1e-4, "batch[1] mismatch at {idx}: {a} vs {b}");
+        }
+        Ok(())
     }

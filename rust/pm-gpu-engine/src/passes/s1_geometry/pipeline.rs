@@ -20,6 +20,13 @@ impl GeometryPass {
         device: &wgpu::Device,
         output_format: wgpu::TextureFormat,
     ) -> Self {
+        Self::new_for_format_cached(device, output_format, None)
+    }
+    pub(crate) fn new_for_format_cached(
+        device: &wgpu::Device,
+        output_format: wgpu::TextureFormat,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("S1 complete geometry bindings"),
             entries: &[
@@ -77,7 +84,7 @@ impl GeometryPass {
             module: &shader,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         // WebGPU initializes unfilled resources to zero before their first read.
         let zero = |format, label| {

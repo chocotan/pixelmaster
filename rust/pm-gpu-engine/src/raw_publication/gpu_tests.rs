@@ -17,10 +17,15 @@ fn evidence(engine:&WgpuRenderEngine)->Result<Arc<LineageEvidence>> {
             source_analysis_revision:5,tensor_revision:7,ai_revision:11,auxiliary_revision:13,transform:AiTransform{identity:1,output_width:4,output_height:4,source_from_output:[1.,0.,0.,0.,1.,0.]}}};
     let plan=RawImagePlan::new(epoch,1,16*1024*1024,crate::aux::raw_denoise::job::ModelRuntimeMemory{host_bytes:1,gpu_bytes:0})?;
     let residents=engine.reserve_raw_residents(&plan,&RawHostBudget::new(1024*1024))?;
-    Ok(Arc::new(LineageEvidence{plan:Arc::new(plan),original:Arc::new(Mutex::new(Box::new(Pixel))),cleaned:Mutex::new(spool::CleanedEvidence{candidate:None,quota:None}),residents}))
+    let original_source = Arc::new(PublishedSource {
+        material: engine.inner.lock().unwrap().source.as_ref().unwrap().retain_material(),
+        key: plan.publication_key(0.)?,
+    });
+    Ok(Arc::new(LineageEvidence{plan:Arc::new(plan),original:Arc::new(Mutex::new(Box::new(Pixel))),original_source,cleaned:Mutex::new(spool::CleanedEvidence{candidate:None,quota:None}),residents,proxy_cache:std::sync::Weak::new()}))
 }
 fn engine()->Result<WgpuRenderEngine> {
     let engine=WgpuRenderEngine::new()?;
+    engine.inner.lock().unwrap().pool=crate::texture_pool::TexturePool::new(crate::texture_pool::DEFAULT_TEXTURE_BUDGET);
     let bytes:Vec<u8>=[0.25,0.5,0.75,1.].into_iter().flat_map(|v|half::f16::from_f32(v).to_le_bytes()).collect();
     engine.load_source(1,1,&bytes,pm_render_contract::SourceEncoding::LinearSrgb)?;Ok(engine)
 }

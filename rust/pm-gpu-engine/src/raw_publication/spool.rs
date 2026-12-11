@@ -1,9 +1,16 @@
 //! Parent replay writer; no RAW image-private IO is accessed or modified.
 #[cfg(all(test,target_os="linux"))]
+#[path="spool_cpu_tests.rs"]
+mod cpu_tests;
+#[cfg(all(test,target_os="linux"))]
 #[path="../../tests/spool_race_safe/raw_publication.rs"]
 mod race_tests;
 use super::{quota::DiskReservation,*};
-use std::{io::{Read,Seek,SeekFrom,Write},sync::atomic::{AtomicBool,Ordering}};
+use std::sync::atomic::{AtomicBool,Ordering};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(not(unix))]
+use std::io::{Read,Seek,SeekFrom,Write};
 use crate::aux::raw_denoise::image::RawDiskLease;
 
 pub(super) struct ParentSpool {
@@ -39,11 +46,16 @@ impl ParentSpool {
         ensure!(!self.sealed && y<e.height && w.origin==[x,y]
             && w.extent==RenderExtent{width:self.edge.min(e.width-x),height:self.edge.min(e.height-y)},"parent spool coverage skipped/overlapped");
         ensure!(pixels.len()*4==w.byte_len(self.descriptor)? && pixels.iter().all(|v|v.is_finite()),"invalid parent F32 payload");
-        let row=w.extent.width as usize*4;
-        let file=&mut self.backing.as_mut().unwrap().file;
-        for (dy,values) in pixels.chunks_exact(row).enumerate() {
-            file.seek(SeekFrom::Start(((u64::from(y)+dy as u64)*u64::from(e.width)+u64::from(x))*16))?;
-            file.write_all(bytemuck::cast_slice(values))?;
+        let bytes=bytemuck::cast_slice(pixels);
+        // Full-width windows have no inter-row gaps; other windows keep their original stride.
+        let row=if w.extent.width==e.width {bytes.len()}else{w.extent.width as usize*16};
+        let file=&self.backing.as_ref().unwrap().file;
+        for (dy,values) in bytes.chunks_exact(row).enumerate() {
+            let offset=((u64::from(y)+dy as u64)*u64::from(e.width)+u64::from(x))*16;
+            #[cfg(unix)]
+            file.write_all_at(values,offset)?;
+            #[cfg(not(unix))]
+            {let mut file=file;file.seek(SeekFrom::Start(offset))?;file.write_all(values)?;}
         }
         self.next+=1;self.check()
     }
@@ -59,10 +71,14 @@ impl SourceReader for ParentSpool {
     fn descriptor(&self)->SourceDescriptor {self.descriptor}
     fn read_window(&mut self,w:SourceWindow,dest:&mut[u8])->Result<()> {
         self.check()?;ensure!(self.sealed && dest.len()==w.byte_len(self.descriptor)?,"invalid parent spool read");
-        let row=w.extent.width as usize*16;let file=&mut self.backing.as_mut().unwrap().file;
+        let row=if w.extent.width==self.descriptor.extent.width {dest.len()}else{w.extent.width as usize*16};
+        let file=&self.backing.as_ref().unwrap().file;
         for (dy,out) in dest.chunks_exact_mut(row).enumerate() {
-            file.seek(SeekFrom::Start(((u64::from(w.origin[1])+dy as u64)*u64::from(self.descriptor.extent.width)+u64::from(w.origin[0]))*16))?;
-            file.read_exact(out)?;
+            let offset=((u64::from(w.origin[1])+dy as u64)*u64::from(self.descriptor.extent.width)+u64::from(w.origin[0]))*16;
+            #[cfg(unix)]
+            file.read_exact_at(out,offset)?;
+            #[cfg(not(unix))]
+            {let mut file=file;file.seek(SeekFrom::Start(offset))?;file.read_exact(out)?;}
         }
         self.check()
     }
@@ -86,8 +102,9 @@ pub(super) struct ReplayReader {
     pub published:Option<crate::aux::raw_denoise::image::F32Spool>,
     pub quota:Option<Arc<DiskReservation>>,
     pub descriptor:SourceDescriptor,
-    pub lineage:Arc<LineageEvidence>,
-    pub host:Option<budget::RawHostReservation>,
+    // Retain lineage and host accounting until the reader is dropped.
+    pub _lineage:Arc<LineageEvidence>,
+    pub _host:Option<budget::RawHostReservation>,
 }
 impl SourceReader for ReplayReader {
     fn descriptor(&self)->SourceDescriptor {self.descriptor}

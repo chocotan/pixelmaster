@@ -148,11 +148,6 @@ pub(crate) fn degrees(p: &AdjustParams) -> [f32; COUNT] {
 
 pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; COUNT] {
     let qyd = p.retouch_qyd;
-    let qwc = if qyd > 0.0 {
-        (qyd * 0.65 * (1.0 - (p.retouch_wocan_keep / 100.0).clamp(0.0, 1.0))).clamp(0.0, 100.0)
-    } else {
-        0.0
-    };
     let sxb = if p.retouch_sxb > 0.0 || p.retouch_sxb_cd > 0.0 || p.retouch_sxb_yy > 0.0 {
         p.retouch_sxb
             .max(p.retouch_sxb_cd)
@@ -180,13 +175,22 @@ pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
     };
     let use_multihead_blemish =
         dir.is_some() && batch_model_available(dir, RetouchPreset::BlemishMultiHead);
+    let legacy_model_present = dir.is_none_or(|d| cached_retouch_model_exists(d, "blemish"));
     let blemish_legacy = if use_multihead_blemish {
-        0.0
+        if p.retouch_blemish_legacy > 0.0 && legacy_model_present {
+            p.retouch_blemish_legacy
+        } else {
+            0.0
+        }
     } else {
-        p.retouch_blemish
+        screen_combine(p.retouch_blemish_legacy, p.retouch_blemish)
     };
     let blemish_mh = if use_multihead_blemish {
-        p.retouch_blemish
+        if p.retouch_blemish_legacy > 0.0 && !legacy_model_present {
+            screen_combine(p.retouch_blemish_legacy, p.retouch_blemish)
+        } else {
+            p.retouch_blemish
+        }
     } else {
         0.0
     };
@@ -199,7 +203,6 @@ pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
             .max(p.retouch_flw_right)
             .clamp(0.0, 100.0),
         p.retouch_face_skin_unify,
-        p.retouch_body_hlsmooth,
         p.retouch_body_neutral_gray,
         p.retouch_eye_hxs,
         p.retouch_body_blemish,
@@ -209,7 +212,7 @@ pub(crate) fn degrees_with_dir(p: &AdjustParams, dir: Option<&Path>) -> [f32; CO
         p.retouch_yzw,
         hyq,
         qyd,
-        qwc,
+        0.0, // Qwc has no public control; wocan_keep protects the Qyd delta instead.
         p.retouch_cw,
         p.retouch_mow,
         p.retouch_czw,
@@ -442,7 +445,6 @@ pub(crate) fn native_params(p: &AdjustParams, dir: Option<&Path>) -> AdjustParam
         strengths[StageId::Hyq.index()] > 0.0,
         strengths[StageId::Qyg.index()] > 0.0,
         strengths[StageId::EyeWhiten.index()] > 0.0,
-        strengths[StageId::BodyHlSmooth.index()] > 0.0,
         strengths[StageId::BodySkinUnify.index()] > 0.0,
     )
 }
@@ -452,12 +454,12 @@ pub(crate) fn without_retouch_model_params(
     hyq_active: bool,
     qyg_active: bool,
     eye_whiten_active: bool,
-    body_hl_active: bool,
     body_skin_unify_active: bool,
 ) -> AdjustParams {
     p.retouch_textured = 0.0;
     p.retouch_neutral_gray = 0.0;
     p.retouch_blemish = 0.0;
+    p.retouch_blemish_legacy = 0.0;
     p.retouch_acne = 100.0;
     p.retouch_spot = 100.0;
     p.retouch_blemish_texture = 0.0;
@@ -465,11 +467,6 @@ pub(crate) fn without_retouch_model_params(
     p.retouch_flw_left = 0.0;
     p.retouch_flw_right = 0.0;
     p.retouch_face_skin_unify = 0.0;
-    if body_hl_active {
-        p.retouch_body_hlsmooth = 0.0;
-        p.body_hl_high = 55.0;
-        p.body_hl_low = 50.0;
-    }
     p.retouch_body_neutral_gray = 0.0;
     p.retouch_eye_hxs = 0.0;
     p.retouch_body_blemish = 0.0;
@@ -542,128 +539,252 @@ pub(crate) fn without_retouch_model_params(
     p
 }
 
+pub(crate) fn l1_params_for_zones(p: &AdjustParams, zones: WarpZoneMask) -> AdjustParams {
+    let mut out = l1_params(p);
+    if !zones.intersects(WarpZoneMask::GLOBAL_FRAME) {
+        out.crop = crate::CropSettings::default();
+        out.rotate = 0.0;
+        out.zoom = 1.0;
+        out.pan_x = 0.0;
+        out.pan_y = 0.0;
+        out.distortion = 0.0;
+        out.chromatic_aberration = 0.0;
+        out.keystone_v = 0.0;
+        out.keystone_h = 0.0;
+        out.ai_denoise_amount = 0.0;
+        out.profile_amount = 0.0;
+    }
+    if !zones.intersects(WarpZoneMask::EYE) {
+        out.eye_size = 0.0;
+        out.eye_dist = 0.0;
+        out.eye_width = 0.0;
+        out.eye_height = 0.0;
+        out.eye_tilt = 0.0;
+        out.eye_corner_in = 0.0;
+        out.eye_corner_out = 0.0;
+        out.eye_lid_down = 0.0;
+        out.pupil_size = 0.0;
+        out.eye_pos = 0.0;
+        out.brow_height = 0.0;
+        out.brow_thick = 0.0;
+        out.brow_len = 0.0;
+        out.brow_tilt = 0.0;
+        out.brow_tail = 0.0;
+        out.brow_dist = 0.0;
+        out.brow_shape = 0.0;
+        out.eye_size_left = 0.0;
+        out.eye_size_right = 0.0;
+        out.pupil_size_left = 0.0;
+        out.pupil_size_right = 0.0;
+        out.eye_height_left = 0.0;
+        out.eye_height_right = 0.0;
+        out.eye_width_left = 0.0;
+        out.eye_width_right = 0.0;
+        out.eye_pos_left = 0.0;
+        out.eye_pos_right = 0.0;
+        out.eye_corner_in_left = 0.0;
+        out.eye_corner_in_right = 0.0;
+        out.eye_corner_out_left = 0.0;
+        out.eye_corner_out_right = 0.0;
+        out.eye_lid_down_left = 0.0;
+        out.eye_lid_down_right = 0.0;
+        out.eye_tilt_left = 0.0;
+        out.eye_tilt_right = 0.0;
+        out.brow_thick_left = 0.0;
+        out.brow_thick_right = 0.0;
+        out.brow_tilt_left = 0.0;
+        out.brow_tilt_right = 0.0;
+        out.brow_height_left = 0.0;
+        out.brow_height_right = 0.0;
+        out.brow_shape_left = 0.0;
+        out.brow_shape_right = 0.0;
+        out.brow_len_left = 0.0;
+        out.brow_len_right = 0.0;
+        out.brow_tail_left = 0.0;
+        out.brow_tail_right = 0.0;
+        out.eye_sym = 0.0;
+        out.eye_sym_hori = 100.0;
+        out.eye_sym_size = 100.0;
+        out.eye_sym_ref = 0.0;
+    }
+    if !zones.intersects(WarpZoneMask::NOSE) {
+        out.nose_size = 0.0;
+        out.nose_len = 0.0;
+        out.nose_tip = 0.0;
+        out.nose_wing = 0.0;
+        out.nose_bridge = 0.0;
+        out.nose_root = 0.0;
+        out.nose_shift = 0.0;
+    }
+    if !zones.intersects(WarpZoneMask::MOUTH) {
+        out.mouth_size = 0.0;
+        out.mouth_width = 0.0;
+        out.mouth_pos = 0.0;
+        out.upper_lip = 0.0;
+        out.lower_lip = 0.0;
+        out.smile = 0.0;
+        out.mouth_shift = 0.0;
+        out.mouth_m = 0.0;
+        out.mouth_tilt = 0.0;
+        out.philtrum = 0.0;
+        out.gum_reduce = 0.0;
+        out.gum_reduce_left = 0.0;
+        out.gum_reduce_right = 0.0;
+    }
+    if !zones.intersects(WarpZoneMask::LOWER_JAW_CHEEK) {
+        out.face_slim = 0.0;
+        out.face_slim_left = 0.0;
+        out.face_slim_right = 0.0;
+        out.face_fluency = 0.0;
+        out.face_small = 0.0;
+        out.v_face = 0.0;
+        out.chin_len = 0.0;
+        out.chin_sharp = 0.0;
+        out.quangu = 0.0;
+        out.hegu = 0.0;
+        out.face_width = 0.0;
+        out.temple = 0.0;
+        out.dianxiaba = 0.0;
+        out.shouxiaba = 0.0;
+        out.sym_liquify = 0.0;
+        out.v_face_left = 0.0;
+        out.v_face_right = 0.0;
+        out.temple_left = 0.0;
+        out.temple_right = 0.0;
+        out.face_width_left = 0.0;
+        out.face_width_right = 0.0;
+        out.quangu_left = 0.0;
+        out.quangu_right = 0.0;
+        out.hegu_left = 0.0;
+        out.hegu_right = 0.0;
+        out.chin_sharp_left = 0.0;
+        out.chin_sharp_right = 0.0;
+        out.short_face = 0.0;
+        out.chin_tuck = 0.0;
+        out.mid_face = 0.0;
+        out.lower_face = 0.0;
+        out.forehead_width = 0.0;
+        out.forehead_height = 0.0;
+        out.retouch_sxb = 0.0;
+        out.retouch_sxb_cd = 0.0;
+        out.face3d_pitch = 0.0;
+        out.face3d_yaw = 0.0;
+        out.face3d_roll = 0.0;
+        out.smile_3d = 0.0;
+    }
+    if !zones.intersects(WarpZoneMask::BODY) {
+        out.body_slim = 0.0;
+        out.body_slim_inc = 0.0;
+        out.body_height = 0.0;
+        out.little_head = 0.0;
+        out.neck_len = 0.0;
+        out.slim_neck = 0.0;
+        out.swan_neck = 0.0;
+        out.right_shoulder = 0.0;
+        out.slim_arm = 0.0;
+        out.slim_waist = 0.0;
+        out.hips = 0.0;
+        out.thigh = 0.0;
+        out.calf = 0.0;
+        out.pregnant_protect = 0.0;
+        out.long_legs = 0.0;
+        out.body_fluency = 0.0;
+        out.chest_enlarge = 0.0;
+        out.chest_lift = 0.0;
+        out.shoulder_width = 0.0;
+        out.waist_len = 0.0;
+        out.upper_body_len = 0.0;
+        out.long_legs_thigh = 0.0;
+        out.long_legs_calf = 0.0;
+    }
+    if !zones.intersects(WarpZoneMask::HAIR) {
+        out.hairline = 0.0;
+        out.hair_crown = 0.0;
+        out.hair_volume = 0.0;
+        out.hair_volume_left = 0.0;
+        out.hair_volume_right = 0.0;
+    }
+    out
+}
+
+/// Exact bitmask of which anatomical warp zones changed between `a` and `b`.
+pub(crate) fn warp_delta_mask(a: &AdjustParams, b: &AdjustParams) -> WarpZoneMask {
+    let mut delta = WarpZoneMask::NONE;
+    if (a.active_face - b.active_face).abs() > 1e-4 {
+        return WarpZoneMask::ALL;
+    }
+    for (zone, eq) in [
+        (
+            WarpZoneMask::GLOBAL_FRAME,
+            a.crop == b.crop
+                && a.rotate.to_bits() == b.rotate.to_bits()
+                && a.zoom.to_bits() == b.zoom.to_bits()
+                && a.pan_x.to_bits() == b.pan_x.to_bits()
+                && a.pan_y.to_bits() == b.pan_y.to_bits()
+                && a.distortion.to_bits() == b.distortion.to_bits()
+                && a.chromatic_aberration.to_bits() == b.chromatic_aberration.to_bits()
+                && a.keystone_v.to_bits() == b.keystone_v.to_bits()
+                && a.keystone_h.to_bits() == b.keystone_h.to_bits()
+                && a.ai_denoise_amount.to_bits() == b.ai_denoise_amount.to_bits()
+                && a.profile_amount.to_bits() == b.profile_amount.to_bits()
+                && a.body_height.to_bits() == b.body_height.to_bits()
+                && a.long_legs.to_bits() == b.long_legs.to_bits()
+                && a.long_legs_thigh.to_bits() == b.long_legs_thigh.to_bits()
+                && a.long_legs_calf.to_bits() == b.long_legs_calf.to_bits(),
+        ),
+        (
+            WarpZoneMask::EYE,
+            crate::structured_hash::structured_hash(&l1_params_for_zones(a, WarpZoneMask::EYE)).ok()
+                == crate::structured_hash::structured_hash(&l1_params_for_zones(b, WarpZoneMask::EYE)).ok(),
+        ),
+        (
+            WarpZoneMask::NOSE,
+            crate::structured_hash::structured_hash(&l1_params_for_zones(a, WarpZoneMask::NOSE)).ok()
+                == crate::structured_hash::structured_hash(&l1_params_for_zones(b, WarpZoneMask::NOSE)).ok(),
+        ),
+        (
+            WarpZoneMask::MOUTH,
+            crate::structured_hash::structured_hash(&l1_params_for_zones(a, WarpZoneMask::MOUTH)).ok()
+                == crate::structured_hash::structured_hash(&l1_params_for_zones(b, WarpZoneMask::MOUTH)).ok(),
+        ),
+        (
+            WarpZoneMask::LOWER_JAW_CHEEK,
+            crate::structured_hash::structured_hash(&l1_params_for_zones(a, WarpZoneMask::LOWER_JAW_CHEEK)).ok()
+                == crate::structured_hash::structured_hash(&l1_params_for_zones(b, WarpZoneMask::LOWER_JAW_CHEEK)).ok(),
+        ),
+        (
+            WarpZoneMask::BODY,
+            crate::structured_hash::structured_hash(&l1_params_for_zones(a, WarpZoneMask::BODY)).ok()
+                == crate::structured_hash::structured_hash(&l1_params_for_zones(b, WarpZoneMask::BODY)).ok(),
+        ),
+        (
+            WarpZoneMask::HAIR,
+            crate::structured_hash::structured_hash(&l1_params_for_zones(a, WarpZoneMask::HAIR)).ok()
+                == crate::structured_hash::structured_hash(&l1_params_for_zones(b, WarpZoneMask::HAIR)).ok(),
+        ),
+    ] {
+        if !eq {
+            delta = delta.union(zone);
+        }
+    }
+    delta
+}
+
 pub(super) fn non_face_l1_params(p: &AdjustParams) -> AdjustParams {
-    let mut nf = l1_params(p);
-    // Zero face-local contour/feature warp sliders so body/hand/hair/clothes stages can be
-    // carried over without re-running ONNX when only face sculpting sliders change.
-    nf.face_slim = 0.0;
-    nf.face_slim_left = 0.0;
-    nf.face_slim_right = 0.0;
-    nf.face_fluency = 0.0;
-    nf.face_small = 0.0;
-    nf.v_face = 0.0;
-    nf.chin_len = 0.0;
-    nf.chin_sharp = 0.0;
-    nf.eye_size = 0.0;
-    nf.eye_dist = 0.0;
-    nf.nose_size = 0.0;
-    nf.mouth_size = 0.0;
-    nf.mouth_width = 0.0;
-    nf.quangu = 0.0;
-    nf.hegu = 0.0;
-    nf.face_width = 0.0;
-    nf.temple = 0.0;
-    nf.dianxiaba = 0.0;
-    nf.shouxiaba = 0.0;
-    nf.eye_width = 0.0;
-    nf.eye_height = 0.0;
-    nf.eye_tilt = 0.0;
-    nf.eye_corner_in = 0.0;
-    nf.eye_corner_out = 0.0;
-    nf.eye_lid_down = 0.0;
-    nf.nose_len = 0.0;
-    nf.nose_tip = 0.0;
-    nf.nose_wing = 0.0;
-    nf.nose_bridge = 0.0;
-    nf.nose_root = 0.0;
-    nf.mouth_pos = 0.0;
-    nf.upper_lip = 0.0;
-    nf.lower_lip = 0.0;
-    nf.brow_height = 0.0;
-    nf.brow_thick = 0.0;
-    nf.brow_len = 0.0;
-    nf.brow_tilt = 0.0;
-    nf.brow_tail = 0.0;
-    nf.sym_liquify = 0.0;
-    nf.smile = 0.0;
-    nf.v_face_left = 0.0;
-    nf.v_face_right = 0.0;
-    nf.temple_left = 0.0;
-    nf.temple_right = 0.0;
-    nf.face_width_left = 0.0;
-    nf.face_width_right = 0.0;
-    nf.quangu_left = 0.0;
-    nf.quangu_right = 0.0;
-    nf.hegu_left = 0.0;
-    nf.hegu_right = 0.0;
-    nf.chin_sharp_left = 0.0;
-    nf.chin_sharp_right = 0.0;
-    nf.short_face = 0.0;
-    nf.chin_tuck = 0.0;
-    nf.philtrum = 0.0;
-    nf.mid_face = 0.0;
-    nf.lower_face = 0.0;
-    nf.forehead_width = 0.0;
-    nf.forehead_height = 0.0;
-    nf.pupil_size = 0.0;
-    nf.eye_pos = 0.0;
-    nf.nose_shift = 0.0;
-    nf.mouth_shift = 0.0;
-    nf.mouth_m = 0.0;
-    nf.mouth_tilt = 0.0;
-    nf.brow_dist = 0.0;
-    nf.brow_shape = 0.0;
-    nf.retouch_sxb = 0.0;
-    nf.retouch_sxb_cd = 0.0;
-    nf.eye_size_left = 0.0;
-    nf.eye_size_right = 0.0;
-    nf.pupil_size_left = 0.0;
-    nf.pupil_size_right = 0.0;
-    nf.eye_height_left = 0.0;
-    nf.eye_height_right = 0.0;
-    nf.eye_width_left = 0.0;
-    nf.eye_width_right = 0.0;
-    nf.eye_pos_left = 0.0;
-    nf.eye_pos_right = 0.0;
-    nf.eye_corner_in_left = 0.0;
-    nf.eye_corner_in_right = 0.0;
-    nf.eye_corner_out_left = 0.0;
-    nf.eye_corner_out_right = 0.0;
-    nf.eye_lid_down_left = 0.0;
-    nf.eye_lid_down_right = 0.0;
-    nf.eye_tilt_left = 0.0;
-    nf.eye_tilt_right = 0.0;
-    nf.brow_thick_left = 0.0;
-    nf.brow_thick_right = 0.0;
-    nf.brow_tilt_left = 0.0;
-    nf.brow_tilt_right = 0.0;
-    nf.brow_height_left = 0.0;
-    nf.brow_height_right = 0.0;
-    nf.brow_shape_left = 0.0;
-    nf.brow_shape_right = 0.0;
-    nf.brow_len_left = 0.0;
-    nf.brow_len_right = 0.0;
-    nf.brow_tail_left = 0.0;
-    nf.brow_tail_right = 0.0;
+    let mut nf = l1_params_for_zones(
+        p,
+        WarpZoneMask::GLOBAL_FRAME
+            .union(WarpZoneMask::BODY)
+            .union(WarpZoneMask::HAIR),
+    );
     nf.hair_volume = 0.0;
     nf.hair_volume_left = 0.0;
     nf.hair_volume_right = 0.0;
-    nf.gum_reduce = 0.0;
-    nf.gum_reduce_left = 0.0;
-    nf.gum_reduce_right = 0.0;
-    nf.eye_sym = 0.0;
-    nf.eye_sym_hori = 100.0;
-    nf.eye_sym_size = 100.0;
-    nf.eye_sym_ref = 0.0;
-    nf.face3d_pitch = 0.0;
-    nf.face3d_yaw = 0.0;
-    nf.face3d_roll = 0.0;
-    nf.smile_3d = 0.0;
     nf
 }
 
 pub(super) fn l1_cache_key(params: &AdjustParams, dcp_profile_path: Option<&Path>) -> Result<String> {
-    Ok(serde_json::to_string(&(l1_params(params), dcp_profile_path))?)
+    Ok(format!("{:016x}",crate::structured_hash::structured_hash(&(l1_params(params),dcp_profile_path))?))
 }
 
 pub(super) fn geometry_cache_key(
@@ -671,11 +792,9 @@ pub(super) fn geometry_cache_key(
     revision: u64,
     dcp_profile_path: Option<&Path>,
 ) -> Result<String> {
-    Ok(serde_json::to_string(&(
-        revision,
-        l1_params(params),
-        dcp_profile_path,
-    ))?)
+    Ok(format!("{:016x}",crate::structured_hash::structured_hash(&(
+        revision,l1_params(params),dcp_profile_path,
+    ))?))
 }
 
 pub(super) fn recipe_has_l3_grading(
@@ -684,7 +803,6 @@ pub(super) fn recipe_has_l3_grading(
     hyq_active: bool,
     qyg_active: bool,
     eye_whiten_active: bool,
-    body_hl_active: bool,
     body_skin_unify_active: bool,
 ) -> Result<bool> {
     if !recipe.local_curves.is_empty() || recipe.curves != Recipe::default().curves {
@@ -712,14 +830,73 @@ pub(super) fn recipe_has_l3_grading(
     {
         return Ok(true);
     }
-    let l1_json = serde_json::to_vec(&l1_params(params))?;
-    let l3_json = serde_json::to_vec(&without_retouch_model_params(
+    let l1_key = crate::structured_hash::structured_hash(&l1_params(params))?;
+    let l3_key = crate::structured_hash::structured_hash(&without_retouch_model_params(
         *params,
         hyq_active,
         qyg_active,
         eye_whiten_active,
-        body_hl_active,
         body_skin_unify_active,
     ))?;
-    Ok(l1_json != l3_json)
+    Ok(l1_key != l3_key)
+}
+
+#[cfg(test)]
+mod body_hlf_native_tests {
+    use super::*;
+
+    #[test]
+    fn body_hlf_native_keeps_all_six_controls_without_nn_stages() {
+        let p = AdjustParams {
+            face_hl_smooth: 37., face_hl_high: 63., face_hl_low: 81.,
+            retouch_body_hlsmooth: 49., body_hl_high: 22., body_hl_low: 94.,
+            ..AdjustParams::default()
+        };
+        let controls = |p: AdjustParams| [p.face_hl_smooth, p.face_hl_high, p.face_hl_low,
+            p.retouch_body_hlsmooth, p.body_hl_high, p.body_hl_low];
+        assert_eq!(controls(without_retouch_model_params(p, true, true, true, true)), controls(p));
+        assert!(recipe_has_l3_grading(&Recipe::default(), &p, false, false, false, false).unwrap());
+        for dir in [None, Some(Path::new("ml/data/hlf-no-model-fixture"))] {
+            assert!(degrees_with_dir(&p, dir).iter().all(|&d| d == 0.));
+            assert_eq!(controls(native_params(&p, dir)), [37., 63., 81., 49., 22., 94.]);
+        }
+    }
+
+    #[test]
+    fn retired_body_hlf_files_do_not_change_production_material_identity() -> Result<()> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ml/qa/retouch/body-hlf-retirement");
+        fs::create_dir_all(&root)?;
+        let directory = tempfile::tempdir_in(root)?;
+        let dir = directory.path();
+        let session = Session::new(crate::SdkConfig::default())?;
+        let identity = session.render_material_identity(&AdjustParams::default(), Some(dir))?;
+        let p = AdjustParams {retouch_body_hlsmooth: 75., ..AdjustParams::default()};
+        for model in [dir.join("body_hlsmooth.onnx"), dir.join("retouch/body_hlsmooth.onnx")] {
+            fs::create_dir_all(model.parent().unwrap())?;
+            for bytes in [b"invalid retired model".as_slice(), b"changed retired model contents".as_slice()] {
+                fs::write(&model, bytes)?;
+                assert_eq!(session.render_material_identity(&p, Some(dir))?, identity);
+                assert!(degrees_with_dir(&p, Some(dir)).iter().all(|&d| d == 0.));
+                assert_eq!(native_params(&p, Some(dir)).retouch_body_hlsmooth, 75.);
+            }
+        }
+        // An inactive registered producer is also outside this material scope.
+        let model = pm_ai::model_paths::resolve_retouch_paths(dir, RetouchPreset::Blemish.key()).model;
+        fs::create_dir_all(model.parent().unwrap())?;
+        fs::write(model, b"registered producer")?;
+        assert_eq!(session.render_material_identity(&p, Some(dir))?, identity);
+        Ok(())
+    }
+
+    #[test]
+    fn body_hlf_native_does_not_disable_unrelated_models() {
+        let p = AdjustParams {retouch_body_hlsmooth: 75., retouch_body_neutral_gray: 21., retouch_body_blemish: 34., ..AdjustParams::default()};
+        let d = degrees_with_dir(&p, None);
+        assert_eq!(d[StageId::BodyNeutralGray.index()], 21.);
+        assert_eq!(d[StageId::BodyBlemish.index()], 34.);
+        let native = without_retouch_model_params(p, false, false, false, false);
+        assert_eq!(native.retouch_body_hlsmooth, 75.);
+        assert_eq!(native.retouch_body_neutral_gray, 0.);
+        assert_eq!(native.retouch_body_blemish, 0.);
+    }
 }

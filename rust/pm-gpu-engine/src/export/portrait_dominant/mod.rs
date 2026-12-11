@@ -1,5 +1,5 @@
 //! Bounded Native 12x12 global target from ORIGINAL Regional and native masks only.
-mod gpu;
+pub(crate) mod gpu;
 mod input;
 mod plan;
 mod shader;

@@ -24,6 +24,8 @@ pub(super) fn run(sdk: &mut Session, directory: &Path) -> Result<Value> {
         .model
         .lock()
         .unwrap()
+        .as_ref()
+        .unwrap()
         .execution_stats()
         .attempts();
     let lineage = accepted.lineage.clone();
@@ -71,6 +73,8 @@ pub(super) fn run(sdk: &mut Session, directory: &Path) -> Result<Value> {
                 .model
                 .lock()
                 .unwrap()
+                .as_ref()
+                .unwrap()
                 .execution_stats()
                 .attempts()
                 == old_calls,
@@ -99,7 +103,7 @@ pub(super) fn run(sdk: &mut Session, directory: &Path) -> Result<Value> {
         current.input.epoch.model.session != old_session,
         "replaced model file revived old cleaned/session evidence"
     );
-    let stats = current.input.owners.model.lock().unwrap().execution_stats();
+    let stats = current.input.owners.model.lock().unwrap().as_ref().unwrap().execution_stats();
     ensure!(
         stats.attempts() == 4 && stats.completed() == 4,
         "replacement model needs three actual calibration calls and one actual photo NN"

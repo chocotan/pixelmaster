@@ -7,6 +7,10 @@ pub struct WarpBuild { pipeline: wgpu::ComputePipeline, layout: wgpu::BindGroupL
 
 impl WarpBuild {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::new_cached(device, None)
+    }
+
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let entry = |binding, ty| wgpu::BindGroupLayoutEntry { binding, visibility: wgpu::ShaderStages::COMPUTE, ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None }, count: None };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("WarpBuild bindings"),
@@ -19,7 +23,7 @@ impl WarpBuild {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("WarpBuild MLS + analytical"), source: wgpu::ShaderSource::Wgsl(shader_source().into()) });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("WarpBuild layout"), bind_group_layouts: &[&layout], push_constant_ranges: &[] });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("WarpBuild"), layout: Some(&pipeline_layout), module: &shader, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("WarpBuild"), layout: Some(&pipeline_layout), module: &shader, entry_point: Some("main"), compilation_options: Default::default(), cache });
         Self { pipeline, layout }
     }
 

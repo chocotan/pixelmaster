@@ -1,7 +1,18 @@
 /// Smooth Hermite interpolation between `edge0` and `edge1`.
+/// Returns `0.0` at `edge0` and `1.0` at `edge1` for both ascending (`edge0 < edge1`)
+/// and descending (`edge0 > edge1`) transitions.
 #[inline]
 pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-    let t = ((x - edge0) / (edge1 - edge0).max(1e-5)).clamp(0.0, 1.0);
+    let denom = edge1 - edge0;
+    let t = if denom.abs() <= 1e-6 {
+        if (denom >= 0.0 && x >= edge1) || (denom < 0.0 && x <= edge1) {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        ((x - edge0) / denom).clamp(0.0, 1.0)
+    };
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -55,5 +66,22 @@ pub(crate) fn fill_smooth_ellipse(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::smoothstep;
+
+    #[test]
+    fn smoothstep_handles_ascending_and_descending_edges() {
+        assert!((smoothstep(2.0, 10.0, 2.0) - 0.0).abs() < 1e-6);
+        assert!((smoothstep(2.0, 10.0, 6.0) - 0.5).abs() < 1e-6);
+        assert!((smoothstep(2.0, 10.0, 10.0) - 1.0).abs() < 1e-6);
+        assert!((smoothstep(10.0, 2.0, 10.0) - 0.0).abs() < 1e-6);
+        assert!((smoothstep(10.0, 2.0, 6.0) - 0.5).abs() < 1e-6);
+        assert!((smoothstep(10.0, 2.0, 2.0) - 1.0).abs() < 1e-6);
+        assert!((smoothstep(10.0, 2.0, 1.0) - 1.0).abs() < 1e-6);
+        assert!((smoothstep(10.0, 2.0, 11.0) - 0.0).abs() < 1e-6);
     }
 }

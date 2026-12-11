@@ -1,5 +1,13 @@
 use super::*;
 
+#[napi(object)]
+pub struct LocalOverlayOutput {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Buffer,
+    pub params_json: Option<String>,
+}
+
 #[napi]
 impl PixelMasterBridge {
     #[napi]
@@ -7,8 +15,20 @@ impl PixelMasterBridge {
         &self,
         mask: u32,
         semantic: u32,
-    ) -> AsyncTask<SessionTask<Option<OverlayOutput>>> {
-        self.with_session(move |s| Ok(s.local_overlay(mask, semantic)?.map(overlay_output)))
+        params_json: Option<String>,
+        source_path: Option<String>,
+    ) -> AsyncTask<SessionTask<Option<LocalOverlayOutput>>> {
+        self.with_session(move |s| {
+            let frame = if let Some(raw) = params_json.as_deref() {
+                let params = parse_params(raw)?;
+                s.local_overlay_for_params(mask, semantic, &params, source_path.as_deref().map(std::path::Path::new))?
+            } else {
+                s.local_overlay(mask, semantic)?
+            };
+            Ok(frame.map(|f| LocalOverlayOutput {
+                width: f.width, height: f.height, rgba: f.rgba.into(), params_json,
+            }))
+        })
     }
     #[napi]
     pub fn apply_custom_masks(
@@ -27,8 +47,14 @@ impl PixelMasterBridge {
         self.with_session(move |s| s.liquify_command(&json))
     }
     #[napi]
-    pub fn liquify_freeze_overlay(&self) -> AsyncTask<SessionTask<Option<OverlayOutput>>> {
-        self.with_session(move |s| Ok(s.liquify_freeze_overlay()?.map(overlay_output)))
+    pub fn liquify_freeze_overlay(&self, params_json: String, source_path: String) -> AsyncTask<SessionTask<Option<LocalOverlayOutput>>> {
+        self.with_session(move |s| {
+            // Freeze pixels are already in final output space; validate metadata without warping again.
+            parse_params(&params_json)?;
+            Ok(s.liquify_freeze_overlay(std::path::Path::new(&source_path))?.map(|f| LocalOverlayOutput {
+                width: f.width, height: f.height, rgba: f.rgba.into(), params_json: Some(params_json),
+            }))
+        })
     }
     #[napi]
     pub fn liquify_warp_grid(
@@ -39,10 +65,6 @@ impl PixelMasterBridge {
             Ok(s.liquify_warp_grid(max_edge.unwrap_or(128))?
                 .map(warp_grid_output))
         })
-    }
-    #[napi]
-    pub fn liquify_base_frame(&self) -> AsyncTask<SessionTask<Option<OverlayOutput>>> {
-        self.with_session(move |s| Ok(s.liquify_base_frame()?.map(overlay_output)))
     }
 
     #[napi]
@@ -64,8 +86,12 @@ impl PixelMasterBridge {
         tokio::task::spawn_blocking(move || {
             let base_p = parse_params(&base_params_json)?;
             let live_p = parse_params(&live_params_json)?;
-            let grid = compute_warp_grid_for_analysis(&analysis, &base_p, &live_p, grid_w, grid_h)?;
-            Ok::<_, anyhow::Error>(Some(warp_grid_output(grid)))
+            let (width, height, data, support) = compute_warp_grid_for_analysis_with_support(
+                &analysis, &base_p, &live_p, grid_w, grid_h,
+            )?;
+            let mut output = warp_grid_output((width, height, data));
+            output.body_support = Some(support.into());
+            Ok::<_, anyhow::Error>(Some(output))
         })
         .await
         .map_err(napi_err)?

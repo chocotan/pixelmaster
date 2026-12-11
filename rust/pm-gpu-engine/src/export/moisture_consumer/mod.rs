@@ -1,7 +1,7 @@
 //! Bounded complete native Moisture consumer, after the Task105 ORIGINAL pyramid.
 //! CPU performs immutable window IO; all image arithmetic stays in production WGSL.
 mod compute;
-mod gpu;
+pub(crate) mod gpu;
 mod input;
 mod plan;
 mod shader;

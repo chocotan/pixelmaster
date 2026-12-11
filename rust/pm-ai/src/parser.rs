@@ -15,7 +15,8 @@ pub const SOFT_ALL_FACE: usize = 6;
 pub const SOFT_TEETH: usize = 7;
 pub const SOFT_EYE_WHITE: usize = 8;
 pub const SOFT_IRIS: usize = 9;
-pub const SOFT_PARTS: usize = 10;
+pub const SOFT_HAIR: usize = 10;
+pub const SOFT_PARTS: usize = 11;
 
 const SIZE: u32 = 512;
 const MEAN: [f32; 3] = [123.675, 116.28, 103.53];
@@ -32,6 +33,7 @@ const CLS_EAR_R: usize = 9;
 const CLS_MOUTH: usize = 10;
 const CLS_LIP_U: usize = 11;
 const CLS_LIP_L: usize = 12;
+const CLS_HAIR: usize = 13;
 const CLS_NECK: usize = 17;
 const CLS_IRIS_L: usize = 19;
 const CLS_IRIS_R: usize = 20;
@@ -51,6 +53,8 @@ pub struct FaceMask {
 }
 
 impl FaceParser {
+    pub(crate) fn from_session(session: Session) -> Self { Self { session } }
+
     pub fn new(model_path: &str) -> Result<Self> {
         Ok(Self {
             session: crate::session::pm_session(model_path)?,
@@ -151,6 +155,7 @@ impl FaceParser {
                 sum(&[CLS_TEETH]),
                 sum(&[CLS_EYE_WHITE_L, CLS_EYE_WHITE_R]),
                 sum(&[CLS_IRIS_L, CLS_IRIS_R]),
+                sum(&[CLS_HAIR]),
             ];
             for (part, value) in values.into_iter().enumerate() {
                 soft_parts[pixel][part] = (value * 255.0).round() as u8;

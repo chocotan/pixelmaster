@@ -8,7 +8,6 @@ import { editorActions, editorStore, selectActivePhoto } from '../store/editorSt
 export interface UseCompositionOptions {
   photoEpoch: React.MutableRefObject<number>;
   compareModeRef: React.MutableRefObject<'none' | 'before' | 'split'>;
-  clearRegionTiles: () => void;
   handleAiCreativeClearSelection: () => void;
   commitState: (
     nextParams: AdjustParams,
@@ -29,7 +28,6 @@ export interface UseCompositionOptions {
 export function useComposition({
   photoEpoch,
   compareModeRef,
-  clearRegionTiles,
   handleAiCreativeClearSelection,
   commitState,
   scheduleRender,
@@ -88,7 +86,6 @@ export function useComposition({
           : curParams.crop;
         const finalParams = { ...curParams, crop: safeCrop };
         editorActions.setParams(finalParams);
-        clearRegionTiles();
         if (s.customMaskUi.active.some(Boolean)) {
           const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
             s.customMaskUi.document,
@@ -114,9 +111,6 @@ export function useComposition({
           );
         }
       } else if (nextTab === 'crop') {
-        clearRegionTiles();
-        // If the photo is already uncropped (rect={0,0,1,1} & straighten=0),
-        // the current `afterFrame` already matches the crop-editing view — skip redundant AI re-render!
         if (!isDefaultUncroppedRect(curParams.crop)) {
           void scheduleRender(
             curParams,
@@ -128,7 +122,7 @@ export function useComposition({
         }
       }
     },
-    [compareModeRef, clearRegionTiles, handleAiCreativeClearSelection, scheduleRender],
+    [compareModeRef, handleAiCreativeClearSelection, scheduleRender],
   );
 
   const handleResetComposition = useCallback(() => {
@@ -170,7 +164,6 @@ export function useComposition({
         distortion: snap.distortion,
       };
       editorActions.setParams(restored);
-      clearRegionTiles();
       void scheduleRender(
         restored,
         s.curves,
@@ -179,7 +172,7 @@ export function useComposition({
         true,
       );
     }
-  }, [compareModeRef, clearRegionTiles, scheduleRender]);
+  }, [compareModeRef, scheduleRender]);
 
   const handleConfirmComposition = useCallback(() => {
     const targetTab = prevNonCropTabRef.current === 'crop' ? 'adjust' : prevNonCropTabRef.current;

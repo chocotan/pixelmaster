@@ -4,7 +4,7 @@ use anyhow::{ensure,Result};
 /// Early S3 surface math; caller owns six physical Rgba8Uint image leases.
 pub struct SurfacePass {pipelines:[wgpu::ComputePipeline;6],arithmetic:NativeArithmetic}
 impl SurfacePass {
-    pub fn new(device:&wgpu::Device)->Result<Self> {Self::with_arithmetic(device,NativeArithmetic::HostFma)}
+    pub fn new(device:&wgpu::Device)->Result<Self> {Self::with_arithmetic_cached(device,NativeArithmetic::HostFma,None)}
     pub fn shader_source(arithmetic:NativeArithmetic)->Result<String> {
         Self::shader_source_from_components(include_str!("../../shaders/s3_surface.wgsl"),arithmetic)
     }
@@ -12,10 +12,13 @@ impl SurfacePass {
         Ok(crate::passes::precision::nearest_even_fp16(&surface_shader_from_components(base,arithmetic)?,"linear_out"))
     }
     pub fn with_arithmetic(device:&wgpu::Device,arithmetic:NativeArithmetic)->Result<Self> {
+        Self::with_arithmetic_cached(device,arithmetic,None)
+    }
+    pub fn with_arithmetic_cached(device:&wgpu::Device,arithmetic:NativeArithmetic,cache:Option<&wgpu::PipelineCache>)->Result<Self> {
         let source=Self::shader_source(arithmetic)?;
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let module=device.create_shader_module(wgpu::ShaderModuleDescriptor {label:Some("S3 early skin surface"),source:wgpu::ShaderSource::Wgsl(source.into())});
-        let pipelines=ENTRIES.map(|entry|device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache:None}));
+        let pipelines=ENTRIES.map(|entry|device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {label:Some(entry),layout:None,module:&module,entry_point:Some(entry),compilation_options:Default::default(),cache}));
         if let Some(error)=pollster::block_on(device.pop_error_scope()) {anyhow::bail!("S3 surface pipeline validation failed: {error}");}Ok(Self {pipelines,arithmetic})
     }
     pub fn arithmetic(&self)->NativeArithmetic {self.arithmetic}

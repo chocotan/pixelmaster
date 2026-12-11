@@ -9,9 +9,34 @@ impl TonePass {
         device: &wgpu::Device,
         output_format: wgpu::TextureFormat,
     ) -> Self {
-        Self::build(device, output_format, false)
+        Self::build_cached(device, output_format, false, None)
     }
-    pub(super) fn build(device: &wgpu::Device, output_format: wgpu::TextureFormat, native_hdr: bool) -> Self {
+    pub(crate) fn new_for_format_cached(
+        device: &wgpu::Device,
+        output_format: wgpu::TextureFormat,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        Self::build_cached(device, output_format, false, cache)
+    }
+    pub(crate) fn new_native_hdr_cached(
+        device: &wgpu::Device,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
+        Self::build_cached(device, wgpu::TextureFormat::Rgba32Float, true, cache)
+    }
+    pub(super) fn build(
+        device: &wgpu::Device,
+        output_format: wgpu::TextureFormat,
+        native_hdr: bool,
+    ) -> Self {
+        Self::build_cached(device, output_format, native_hdr, None)
+    }
+    pub(crate) fn build_cached(
+        device: &wgpu::Device,
+        output_format: wgpu::TextureFormat,
+        native_hdr: bool,
+        cache: Option<&wgpu::PipelineCache>,
+    ) -> Self {
         let sampled = |binding, view_dimension| wgpu::BindGroupLayoutEntry {
             binding,
             visibility: wgpu::ShaderStages::COMPUTE,
@@ -116,7 +141,7 @@ impl TonePass {
                     constants: &constants,
                     ..Default::default()
                 },
-                cache: None,
+                cache,
             })
         });
         let zero_texture = |layers| {

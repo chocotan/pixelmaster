@@ -91,6 +91,9 @@ pub struct TexturePass {
 }
 impl TexturePass {
     pub fn new(device: &wgpu::Device) -> Result<Self> {
+        Self::new_cached(device, None)
+    }
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Result<Self> {
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let prepare = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("S3 texture byte input"),
@@ -112,7 +115,7 @@ impl TexturePass {
                 module: if i == 0 { &prepare } else { &module },
                 entry_point: Some(entries[i]),
                 compilation_options: Default::default(),
-                cache: None,
+                cache,
             })
         });
         if let Some(error) = pollster::block_on(device.pop_error_scope()) {

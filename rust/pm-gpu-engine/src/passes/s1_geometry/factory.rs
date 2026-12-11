@@ -19,19 +19,40 @@ impl<'a> SourceWindowFactory<'a> {
         if let Some(error) = pollster::block_on(device.pop_error_scope()) { anyhow::bail!("S1 source-window geometry pipeline: {error}"); }
         Ok(Self { device, geometry, bounds })
     }
+    pub(crate) fn from_cached(device: &'a wgpu::Device, geometry: GeometryPass, bounds: SourceBoundsGpu<'a>) -> Self {
+        Self { device, geometry, bounds }
+    }
     pub fn bounds(&self) -> &SourceBoundsGpu<'a> { &self.bounds }
     pub fn preflight(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
         source: crate::export::SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
         self.bounds.preflight(ctx, pool, domain, source, warp, mask, budget, cancelled)
     }
+    pub(crate) fn preflight_pooled(&self, ctx: &GpuContext, pool: &mut TexturePool, domain: GeometryWindowDomain,
+        source: crate::export::SourceDescriptor, warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<SourceWindowBinding<'a>> {
+        self.bounds.preflight_pooled(ctx, pool, domain, source, warp, mask, budget, cancelled)
+    }
     /// Reserves before CPU original-byte gather / upload / S1 dispatch. Submits and waits before
     /// releasing window+staging. Caller retains and budgets outputs in its original pool.
     /// Fields cover the signed render rectangle and remain normalized FULL-source F32 coordinates.
     pub fn render(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
-        reader: &mut impl SourceReader, output: GeometryWindowTexture<'_>, fields: Option<GeometryWindowTexture<'_>>,
+        reader: &mut (impl SourceReader + ?Sized), output: GeometryWindowTexture<'_>, fields: Option<GeometryWindowTexture<'_>>,
         warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
         budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<()> {
+        self.render_inner(ctx, pool, binding, reader, output, fields, warp, mask, budget, cancelled, true)
+    }
+    /// Variant for callers whose `output`/`fields` textures were already acquired from `pool` (`batch.acquire`).
+    pub fn render_pooled(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
+        reader: &mut (impl SourceReader + ?Sized), output: GeometryWindowTexture<'_>, fields: Option<GeometryWindowTexture<'_>>,
+        warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool) -> Result<()> {
+        self.render_inner(ctx, pool, binding, reader, output, fields, warp, mask, budget, cancelled, false)
+    }
+    fn render_inner(&self, ctx: &GpuContext, pool: &mut TexturePool, binding: &SourceWindowBinding,
+        reader: &mut (impl SourceReader + ?Sized), output: GeometryWindowTexture<'_>, fields: Option<GeometryWindowTexture<'_>>,
+        warp: Option<GeometryWindowTexture<'_>>, mask: Option<GeometryWindowTexture<'_>>,
+        budget: SourceWindowBudget, cancelled: &AtomicBool, count_external_outputs: bool) -> Result<()> {
         ensure!(std::ptr::eq(&ctx.device, self.device), "S1 source-window factory belongs to a different device");
         output.validate_owner(self.device)?;
         if let Some(fields) = fields { fields.validate_owner(self.device)?; }
@@ -61,10 +82,16 @@ impl<'a> SourceWindowFactory<'a> {
         let tight_row = u64::from(binding.window.extent.width) * bpp;
         let pitch = tight_row.div_ceil(256) * 256;
         let staging_bytes = pitch * u64::from(binding.window.extent.height);
-        // Include both retained default sets, uniform, explicit upload staging and external outputs.
-        // Existing pool-accounted outputs/sidecars may be conservatively counted twice.
-        let external_output = texture_bytes(output)? + fields.map(texture_bytes).transpose()?.unwrap_or(0);
-        let nonpool = 56 + 176 + staging_bytes + sidecar_bytes(warp, mask) + external_output;
+        // Only charge outputs/sidecars as external when caller owns them outside `pool`.
+        let (external_output, external_sidecars) = if count_external_outputs {
+            (
+                texture_bytes(output)? + fields.map(texture_bytes).transpose()?.unwrap_or(0),
+                sidecar_bytes(warp, mask),
+            )
+        } else {
+            (0, 0)
+        };
+        let nonpool = 56 + 176 + staging_bytes + external_sidecars + external_output;
         let mut reservation = Reservation::new(pool, nonpool + bytes, bytes + staging_bytes + 176, budget)?;
         let format = if bpp == 8 { wgpu::TextureFormat::Rgba16Float } else { wgpu::TextureFormat::Rgba32Float };
         // Window texture is directly owned under this reservation, not an untracked pool lease.

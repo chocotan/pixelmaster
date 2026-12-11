@@ -96,6 +96,7 @@ function makeStubParams(): AdjustParams {
     retouchTextured: 0,
     retouchNeutralGray: 0,
     retouchBlemish: 0,
+    retouchBlemishLegacy: 0,
     retouchAcne: 100,
     retouchSpot: 100,
     retouchBlemishTexture: 0,
@@ -401,7 +402,7 @@ describe('Electron control catalog and history state', () => {
     ].map((c) => c.id);
 
     expect(new Set(allIds).size).toBe(allIds.length);
-    expect(PORTRAIT_GROUPS.flatMap((g) => g.controls)).toHaveLength(199);
+    expect(PORTRAIT_GROUPS.flatMap((g) => g.controls)).toHaveLength(200);
     const legacyControls = PORTRAIT_GROUPS.filter((g) => g.id !== 'retouchSkin').flatMap((g) => g.controls);
     expect(legacyControls).toHaveLength(124);
     const base = makeStubParams();
@@ -678,5 +679,50 @@ describe('Electron control catalog and history state', () => {
     const paddedOne = writeActivePointColors([picked]);
     expect(paddedOne).toHaveLength(8);
     expect(readActivePointColors({ pointCount: 1, pointColors: paddedOne })).toEqual([picked]);
+  });
+
+  it('restores V 脸 label, widened bidirectional ranges, hidden face sculpt controls, preset philtrum signs, and separate body smooth controls', async () => {
+    const { FACE_RESHAPE_TABS, PORTRAIT_SECTIONS_TOP } = await import('../schema/portraitSchema');
+    const { FACIAL_PRESET_KEYS, FACIAL_PRESETS, applyFacialPreset } = await import('../schema/facialPresets');
+
+    const faceTab = FACE_RESHAPE_TABS.find((t) => t.id === 'face')!;
+    const vFaceCtrl = faceTab.controls.find((c) => c.key === 'vFace')!;
+    expect(vFaceCtrl.label).toBe('V 脸');
+    expect(vFaceCtrl.children?.map((c) => c.label)).toEqual(['V 脸-左', 'V 脸-右']);
+    expect(faceTab.controls.find((c) => c.key === 'shortFace')).toMatchObject({ min: -100, max: 100 });
+    expect(faceTab.controls.find((c) => c.key === 'chinTuck')).toMatchObject({ min: -100, max: 100 });
+    expect(faceTab.controls.find((c) => c.key === 'dianxiaba')).toMatchObject({ min: -100, max: 100 });
+    expect(faceTab.controls.find((c) => c.key === 'shouxiaba')).toMatchObject({ min: -100, max: 100 });
+
+    const eyesTab = FACE_RESHAPE_TABS.find((t) => t.id === 'eyes')!;
+    for (const k of ['eyeCornerIn', 'eyeCornerOut', 'eyeLidDown'] as const) {
+      expect(eyesTab.controls.find((c) => c.key === k)).toMatchObject({ min: -100, max: 100 });
+    }
+    const noseTab = FACE_RESHAPE_TABS.find((t) => t.id === 'nose')!;
+    expect(noseTab.controls.find((c) => c.key === 'noseRoot')).toMatchObject({ min: -100, max: 100 });
+    const mouthTab = FACE_RESHAPE_TABS.find((t) => t.id === 'mouth')!;
+    expect(mouthTab.controls.find((c) => c.key === 'mouthM')).toMatchObject({ min: -100, max: 100 });
+
+    expect(FACIAL_PRESET_KEYS).toContain('vFace');
+    expect(FACIAL_PRESET_KEYS).toContain('dianxiaba');
+    expect(FACIAL_PRESET_KEYS).toContain('shouxiaba');
+    expect(FACIAL_PRESET_KEYS).toContain('noseRoot');
+    for (const label of ['幼态', '少年', '长脸适用']) {
+      const p = FACIAL_PRESETS.find((x) => x.label === label)!;
+      expect(p.values.philtrum).toBeGreaterThan(0);
+    }
+
+    const base = makeStubParams();
+    const withVFace = { ...base, vFace: 42, dianxiaba: 35, shouxiaba: 20, noseRoot: 15 };
+    const cleared = applyFacialPreset(withVFace, 0, 100);
+    expect(cleared.vFace).toBe(0);
+    expect(cleared.dianxiaba).toBe(0);
+    expect(cleared.shouxiaba).toBe(0);
+    expect(cleared.noseRoot).toBe(0);
+
+    const skinSection = PORTRAIT_SECTIONS_TOP.find((s) => s.id === 'skin')!;
+    const smoothGroup = skinSection.subGroups.find((g) => g.title === '磨皮')!;
+    expect(smoothGroup.controls.some((c) => c.key === 'retouchBodyHLSmooth')).toBe(true);
+    expect(smoothGroup.controls.some((c) => c.key === 'retouchBodyNeutralGray')).toBe(false);
   });
 });

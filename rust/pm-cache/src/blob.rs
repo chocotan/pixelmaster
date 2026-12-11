@@ -1,0 +1,526 @@
+//! `PMCBLOB1` immutable container format with 4 MiB independent Zstd level-1 chunks,
+//! per-chunk + full-payload SHA-256 verification, bounded header parsing, and atomic writes.
+
+use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const BLOB_MAGIC: [u8; 8] = *b"PMCBLOB1";
+pub const BLOB_VERSION: u32 = 1;
+pub const DEFAULT_CHUNK_BYTES: u32 = 4 * 1024 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+pub const MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+pub const ZSTD_LEVEL: i32 = 1;
+const FIXED_HEADER_BYTES: usize = 8 + 4 + 4 + 4 + 4 + 4 + 8 + 32; // 68 bytes
+const CHUNK_ENTRY_BYTES: usize = 4 + 4 + 32; // 40 bytes
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CanonicalF32Digest(pub [u8; 32]);
+
+/// Validate finiteness and normalize `-0.0` -> `+0.0` before hashing (`P0-2`).
+pub fn hash_canonical_f32_slice(values: &[f32]) -> Result<CanonicalF32Digest> {
+    let mut hasher = Sha256::new();
+    hasher.update((values.len() as u64).to_le_bytes());
+    for (idx, &v) in values.iter().enumerate() {
+        ensure!(
+            v.is_finite(),
+            "non-finite f32 at index {idx} cannot enter persistent identity"
+        );
+        let normalized = if v == 0.0 { 0.0f32 } else { v };
+        hasher.update(normalized.to_le_bytes());
+    }
+    Ok(CanonicalF32Digest(hasher.finalize().into()))
+}
+
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChunkMeta {
+    pub raw_len: u32,
+    pub compressed_len: u32,
+    pub raw_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BlobHeader {
+    pub version: u32,
+    pub chunk_size: u32,
+    pub chunk_count: u32,
+    pub manifest_len: u32,
+    pub logical_len: u64,
+    pub logical_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DecodedBlob {
+    pub manifest_bytes: Vec<u8>,
+    pub payload: Vec<u8>,
+    pub logical_sha256: [u8; 32],
+}
+
+#[derive(Clone, Debug)]
+pub struct WrittenBlobInfo {
+    pub final_path: PathBuf,
+    pub blob_bytes: u64,
+    pub logical_sha256: [u8; 32],
+}
+
+/// Write a `PMCBLOB1` file atomically using same-volume `.tmp.<pid>.<seq>` + fsync + rename + fsync(dir).
+pub fn write_blob_atomic(
+    final_path: &Path,
+    manifest_bytes: &[u8],
+    payload: &[u8],
+    chunk_size_override: Option<u32>,
+) -> Result<WrittenBlobInfo> {
+    write_blob_atomic_with_check(final_path, manifest_bytes, payload, chunk_size_override, &|| Ok(()))
+}
+
+/// Check between bounded hashing/compression/IO batches and before atomic publication.
+pub fn write_blob_atomic_with_check(
+    final_path: &Path,
+    manifest_bytes: &[u8],
+    payload: &[u8],
+    chunk_size_override: Option<u32>,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<WrittenBlobInfo> {
+    write_blob_atomic_stream_with_check(
+        final_path, manifest_bytes, payload.len(), chunk_size_override, check,
+        |out| { out.write_all(payload)?; Ok(()) },
+    )
+}
+
+// Level-1 single-threaded 4 MiB chunks use less than this; checked after each compression.
+const ZSTD_COMPRESSOR_RAM_BYTES: usize = 8 * 1024 * 1024;
+
+/// Encoder RAM, independent of total payload size; excludes the caller's retained input.
+pub fn estimate_streaming_ram_bytes(payload_len: usize) -> u64 {
+    let chunk = payload_len.min(MAX_CHUNK_BYTES);
+    (chunk + zstd::zstd_safe::compress_bound(chunk) + ZSTD_COMPRESSOR_RAM_BYTES) as u64
+}
+
+/// Encode directly into bounded chunks, backfilling the existing PMCBLOB1 directory on disk.
+pub fn write_blob_atomic_stream_with_check(
+    final_path: &Path,
+    manifest_bytes: &[u8],
+    payload_len: usize,
+    chunk_size_override: Option<u32>,
+    check: &dyn Fn() -> Result<()>,
+    encode: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<WrittenBlobInfo> {
+    stage_blob_with_check(final_path, manifest_bytes, payload_len, chunk_size_override, check, encode)?
+        .publish(check)
+}
+
+/// The temporary inode is private until the store has serialized quota checks and publication.
+pub(crate) struct StagedBlob {
+    temp_path: Option<PathBuf>,
+    pub(crate) info: WrittenBlobInfo,
+}
+
+impl StagedBlob {
+    pub(crate) fn publish(mut self, check: &dyn Fn() -> Result<()>) -> Result<WrittenBlobInfo> {
+        check()?;
+        fs::rename(self.temp_path.as_ref().context("blob already published")?, &self.info.final_path)?;
+        self.temp_path.take();
+        fsync_dir(self.info.final_path.parent().context("blob destination requires parent")?)?;
+        Ok(self.info.clone())
+    }
+}
+
+impl Drop for StagedBlob {
+    fn drop(&mut self) {
+        if let Some(path) = self.temp_path.take() { let _ = fs::remove_file(path); }
+    }
+}
+
+pub(crate) fn stage_blob_with_check(
+    final_path: &Path,
+    manifest_bytes: &[u8],
+    payload_len: usize,
+    chunk_size_override: Option<u32>,
+    check: &dyn Fn() -> Result<()>,
+    encode: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<StagedBlob> {
+    check()?;
+    ensure!(
+        manifest_bytes.len() <= MAX_MANIFEST_BYTES,
+        "blob manifest {} exceeds 1 MiB cap",
+        manifest_bytes.len()
+    );
+    let chunk_size = chunk_size_override.unwrap_or(DEFAULT_CHUNK_BYTES);
+    ensure!(
+        chunk_size > 0 && chunk_size as usize <= MAX_CHUNK_BYTES,
+        "invalid blob chunk size {chunk_size}"
+    );
+    let parent = final_path
+        .parent()
+        .context("blob destination path requires a parent directory")?;
+    fs::create_dir_all(parent)?;
+    let logical_len = u64::try_from(payload_len).context("payload length overflow")?;
+    let chunk_count = u32::try_from(logical_len.div_ceil(chunk_size as u64))
+        .context("chunk count overflow")?;
+    let table_offset = (FIXED_HEADER_BYTES + 32 + manifest_bytes.len()) as u64;
+    let payload_offset = table_offset + chunk_count as u64 * CHUNK_ENTRY_BYTES as u64;
+
+    let tmp_name = format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let file_stem = final_path.file_name().and_then(|s| s.to_str()).unwrap_or("blob");
+    let tmp_path = parent.join(format!("{file_stem}{tmp_name}"));
+    let write_res = (|| -> Result<(u64, [u8; 32])> {
+        check()?;
+        let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp_path)
+            .with_context(|| format!("create temp blob {}", tmp_path.display()))?;
+        file.write_all(&BLOB_MAGIC)?;
+        file.write_all(&BLOB_VERSION.to_le_bytes())?;
+        file.write_all(&1u32.to_le_bytes())?;
+        file.write_all(&chunk_size.to_le_bytes())?;
+        file.write_all(&chunk_count.to_le_bytes())?;
+        file.write_all(&(manifest_bytes.len() as u32).to_le_bytes())?;
+        file.write_all(&logical_len.to_le_bytes())?;
+        file.write_all(&[0; 32])?; // Full hash is backfilled after encoding.
+        file.write_all(&sha256_bytes(manifest_bytes))?;
+        file.write_all(manifest_bytes)?;
+        file.set_len(payload_offset)?;
+        file.seek(SeekFrom::Start(payload_offset))?;
+
+        let capacity = payload_len.min(chunk_size as usize);
+        let mut out = ChunkWriter {
+            file: &mut file, check, expected_len: payload_len, written_len: 0,
+            table_offset, payload_offset, chunks_written: 0,
+            raw: Vec::with_capacity(capacity),
+            compressed: Vec::with_capacity(zstd::zstd_safe::compress_bound(capacity)),
+            capacity,
+            compressor: zstd::bulk::Compressor::new(ZSTD_LEVEL)?,
+            digest: Sha256::new(), error: None,
+        };
+        let encoded = encode(&mut out);
+        // Preserve typed cancellation/errors across std::io::Write's error boundary.
+        if let Some(error) = out.error.take() { return Err(error); }
+        encoded?;
+        ensure!(out.written_len == payload_len, "encoded blob length differs from declared length");
+        out.finish_chunk()?;
+        ensure!(out.chunks_written == chunk_count, "encoded blob chunk count mismatch");
+        let logical_sha256: [u8; 32] = out.digest.finalize().into();
+        check()?;
+        file.seek(SeekFrom::Start(36))?;
+        file.write_all(&logical_sha256)?;
+        file.flush()?;
+        file.sync_all()?;
+        check()?;
+        Ok((file.metadata()?.len(), logical_sha256))
+    })();
+    let (blob_bytes, logical_sha256) = match write_res {
+        Ok(info) => info,
+        Err(error) => { let _ = fs::remove_file(&tmp_path); return Err(error); }
+    };
+    Ok(StagedBlob {
+        temp_path: Some(tmp_path),
+        info: WrittenBlobInfo { final_path: final_path.to_path_buf(), blob_bytes, logical_sha256 },
+    })
+}
+
+struct ChunkWriter<'a> {
+    file: &'a mut File,
+    check: &'a dyn Fn() -> Result<()>,
+    expected_len: usize,
+    written_len: usize,
+    table_offset: u64,
+    payload_offset: u64,
+    chunks_written: u32,
+    raw: Vec<u8>,
+    compressed: Vec<u8>,
+    capacity: usize,
+    compressor: zstd::bulk::Compressor<'static>,
+    digest: Sha256,
+    error: Option<anyhow::Error>,
+}
+
+impl ChunkWriter<'_> {
+    fn finish_chunk(&mut self) -> Result<()> {
+        if self.raw.is_empty() { return Ok(()); }
+        (self.check)()?;
+        self.compressed.clear();
+        self.compressor.compress_to_buffer(&self.raw, &mut self.compressed)?;
+        ensure!(self.compressor.context_mut().sizeof() <= ZSTD_COMPRESSOR_RAM_BYTES,
+            "zstd compressor exceeds reserved RAM");
+        (self.check)()?;
+        self.file.seek(SeekFrom::Start(self.payload_offset))?;
+        self.file.write_all(&self.compressed)?;
+        self.payload_offset += self.compressed.len() as u64;
+        self.file.seek(SeekFrom::Start(self.table_offset + self.chunks_written as u64 * CHUNK_ENTRY_BYTES as u64))?;
+        self.file.write_all(&(self.raw.len() as u32).to_le_bytes())?;
+        self.file.write_all(&(self.compressed.len() as u32).to_le_bytes())?;
+        self.file.write_all(&sha256_bytes(&self.raw))?;
+        self.chunks_written += 1;
+        self.raw.clear();
+        Ok(())
+    }
+}
+
+impl Write for ChunkWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let result = (|| -> Result<usize> {
+            (self.check)()?;
+            ensure!(bytes.len() <= self.expected_len - self.written_len,
+                "encoded blob exceeds declared length");
+            let count = bytes.len().min(self.capacity - self.raw.len());
+            self.raw.extend_from_slice(&bytes[..count]);
+            self.digest.update(&bytes[..count]);
+            self.written_len += count;
+            if self.raw.len() == self.capacity { self.finish_chunk()?; }
+            Ok(count)
+        })();
+        result.map_err(|error| {
+            self.error = Some(error);
+            std::io::Error::other("blob chunk encoding failed")
+        })
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> { self.file.flush() }
+}
+
+/// Estimate conservative staging size needed before writing a blob (`payload + manifest + overhead`).
+pub fn estimate_staging_bytes(manifest_len: usize, payload_len: usize) -> Result<u64> {
+    let chunk_bound = payload_len / MAX_CHUNK_BYTES + 1;
+    let header_and_table = FIXED_HEADER_BYTES
+        .checked_add(32)
+        .and_then(|v| v.checked_add(manifest_len))
+        .and_then(|v| v.checked_add(chunk_bound.saturating_mul(CHUNK_ENTRY_BYTES)))
+        .context("staging estimate header overflow")?;
+    // Zstd worst-case expansion guard (tiny margin for incompressible blocks)
+    let payload_bound = payload_len
+        .checked_add(payload_len / 128 + 4096)
+        .context("staging estimate payload overflow")?;
+    u64::try_from(header_and_table.saturating_add(payload_bound))
+        .context("staging estimate u64 overflow")
+}
+
+/// Read and strictly verify a `PMCBLOB1` blob from an already opened & shared-locked file handle.
+pub fn read_blob_from_locked_file(file: &mut File, max_logical_bytes: u64) -> Result<DecodedBlob> {
+    read_blob_from_locked_file_with_check(file, max_logical_bytes, &|| Ok(()))
+}
+
+pub fn read_blob_from_locked_file_with_check(
+    file: &mut File,
+    max_logical_bytes: u64,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<DecodedBlob> {
+    check()?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut fixed = [0u8; FIXED_HEADER_BYTES];
+    file.read_exact(&mut fixed)
+        .context("truncated PMCBLOB1 fixed header")?;
+    ensure!(fixed[0..8] == BLOB_MAGIC, "invalid blob magic");
+    let version = u32::from_le_bytes(fixed[8..12].try_into()?);
+    ensure!(version == BLOB_VERSION, "unsupported blob version {version}");
+    let compression = u32::from_le_bytes(fixed[12..16].try_into()?);
+    ensure!(compression == 1, "unsupported compression mode {compression}");
+    let chunk_size = u32::from_le_bytes(fixed[16..20].try_into()?);
+    let chunk_count = u32::from_le_bytes(fixed[20..24].try_into()?);
+    let manifest_len = u32::from_le_bytes(fixed[24..28].try_into()?);
+    let logical_len = u64::from_le_bytes(fixed[28..36].try_into()?);
+    let logical_sha256: [u8; 32] = fixed[36..68].try_into()?;
+
+    ensure!(
+        chunk_size > 0 && chunk_size as usize <= MAX_CHUNK_BYTES,
+        "corrupt blob chunk size {chunk_size}"
+    );
+    ensure!(
+        manifest_len as usize <= MAX_MANIFEST_BYTES,
+        "manifest length {manifest_len} exceeds 1 MiB limit"
+    );
+    ensure!(
+        logical_len <= max_logical_bytes,
+        "blob logical length {logical_len} exceeds cap {max_logical_bytes}"
+    );
+    let expected_chunks = if logical_len == 0 {
+        0u64
+    } else {
+        logical_len.div_ceil(chunk_size as u64)
+    };
+    ensure!(
+        chunk_count as u64 == expected_chunks,
+        "chunk_count {chunk_count} mismatches expected {expected_chunks}"
+    );
+
+    let mut manifest_sha = [0u8; 32];
+    file.read_exact(&mut manifest_sha)?;
+    let mut manifest_bytes = vec![0u8; manifest_len as usize];
+    file.read_exact(&mut manifest_bytes)?;
+    ensure!(
+        sha256_bytes(&manifest_bytes) == manifest_sha,
+        "manifest checksum mismatch"
+    );
+
+    let file_len = file.metadata()?.len();
+    let table_bytes = (chunk_count as u64)
+        .checked_mul(CHUNK_ENTRY_BYTES as u64)
+        .context("chunk table size overflow")?;
+    let header_end = (FIXED_HEADER_BYTES as u64)
+        .checked_add(32)
+        .and_then(|v| v.checked_add(manifest_len as u64))
+        .and_then(|v| v.checked_add(table_bytes))
+        .context("header bounds overflow")?;
+    ensure!(header_end <= file_len, "blob truncated before chunk payloads");
+
+    let mut raw_sum = 0u64;
+    let mut comp_sum = 0u64;
+    for _ in 0..chunk_count {
+        check()?;
+        let meta = read_chunk_meta(file, chunk_size)?;
+        raw_sum = raw_sum
+            .checked_add(meta.raw_len as u64)
+            .context("chunk raw sum overflow")?;
+        comp_sum = comp_sum
+            .checked_add(meta.compressed_len as u64)
+            .context("chunk compressed sum overflow")?;
+    }
+    ensure!(raw_sum == logical_len, "chunk raw sum != logical_len");
+    ensure!(
+        header_end.checked_add(comp_sum) == Some(file_len),
+        "blob compressed payload bounds mismatch"
+    );
+
+    let payload_cap = usize::try_from(logical_len).context("payload exceeds address space")?;
+    let mut payload = Vec::new();
+    payload.try_reserve_exact(payload_cap).context("allocate verified blob payload")?;
+    let mut decompressor = zstd::bulk::Decompressor::new()
+        .context("create zstd chunk decompressor")?;
+    let mut payload_offset = header_end;
+    for idx in 0..chunk_count {
+        check()?;
+        file.seek(SeekFrom::Start(FIXED_HEADER_BYTES as u64 + 32 + manifest_len as u64 + idx as u64 * CHUNK_ENTRY_BYTES as u64))?;
+        let meta = read_chunk_meta(file, chunk_size)?;
+        file.seek(SeekFrom::Start(payload_offset))?;
+        let mut comp = vec![0u8; meta.compressed_len as usize];
+        file.read_exact(&mut comp)
+            .with_context(|| format!("truncated compressed chunk {idx}"))?;
+        check()?;
+        let raw = decompressor.decompress(&comp, meta.raw_len as usize)
+            .with_context(|| format!("zstd decompress failed on chunk {idx}"))?;
+        ensure!(
+            raw.len() == meta.raw_len as usize,
+            "decompressed chunk {idx} length mismatch"
+        );
+        ensure!(
+            sha256_bytes(&raw) == meta.raw_sha256,
+            "chunk {idx} sha256 mismatch"
+        );
+        payload.extend_from_slice(&raw);
+        payload_offset += meta.compressed_len as u64;
+    }
+
+    if sha256_bytes_with_check(&payload, check)? != logical_sha256 {
+        bail!("blob full payload sha256 mismatch");
+    }
+
+    Ok(DecodedBlob {
+        manifest_bytes,
+        payload,
+        logical_sha256,
+    })
+}
+
+fn read_chunk_meta(file: &mut File, chunk_size: u32) -> Result<ChunkMeta> {
+    let mut entry = [0u8; CHUNK_ENTRY_BYTES];
+    file.read_exact(&mut entry)?;
+    let meta = ChunkMeta {
+        raw_len: u32::from_le_bytes(entry[0..4].try_into()?),
+        compressed_len: u32::from_le_bytes(entry[4..8].try_into()?),
+        raw_sha256: entry[8..40].try_into()?,
+    };
+    ensure!(meta.raw_len > 0 && meta.raw_len <= chunk_size, "invalid chunk raw_len {}", meta.raw_len);
+    ensure!(meta.compressed_len > 0
+        && meta.compressed_len as usize <= zstd::zstd_safe::compress_bound(meta.raw_len as usize),
+        "invalid chunk compressed_len {} for raw_len {}", meta.compressed_len, meta.raw_len);
+    Ok(meta)
+}
+
+fn sha256_bytes_with_check(data: &[u8], check: &dyn Fn() -> Result<()>) -> Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    for chunk in data.chunks(DEFAULT_CHUNK_BYTES as usize) {
+        check()?;
+        hasher.update(chunk);
+    }
+    check()?;
+    Ok(hasher.finalize().into())
+}
+
+pub fn fsync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        if let Ok(d) = File::open(dir) {
+            d.sync_all()?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+    }
+    Ok(())
+}
+
+/// Remove orphan `.tmp.<pid>.<seq>` files under `dir` whose owner PID matches dead processes
+/// (or unconditionally when `ignore_live_pids == true` during explicit maintenance tests).
+pub fn sweep_orphan_temps(root: &Path, ignore_live_pids: bool) -> Result<usize> {
+    if !root.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(pid) = parse_temp_pid(name) {
+                if ignore_live_pids || !process_alive(pid) {
+                    if fs::remove_file(&path).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(removed)
+}
+
+fn parse_temp_pid(name: &str) -> Option<u32> {
+    let idx = name.rfind(".tmp.")?;
+    let suffix = &name[idx + 5..];
+    let pid_part = suffix.split('.').next()?;
+    pid_part.parse::<u32>().ok()
+}
+
+fn process_alive(pid: u32) -> bool {
+    if pid == std::process::id() {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}

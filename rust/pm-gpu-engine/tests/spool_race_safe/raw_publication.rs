@@ -4,6 +4,7 @@ use support::*;
 use std::sync::{Arc,Barrier};
 #[test]
 fn parent_short_file_is_irreversible_and_dup_fd_holds_credit_through_swap_drop() {
+ let _fork=crate::private_spool::test_fork::no_fork();
  let dir=directory("raw-parent");let path=dir.join("parent");let moved=dir.join("moved");let other=dir.join("other");
  let descriptor=crate::export::SourceDescriptor {extent:RenderExtent{width:1,height:1},identity:(71,9),encoding:pm_render_contract::SourceEncoding::LinearSrgb,element_type:ElementType::F32};
  let q=RawDiskQuota::new(16);let disk=q.reserve(&path,16).unwrap();let last=disk.clone();
@@ -26,6 +27,7 @@ fn parent_short_file_is_irreversible_and_dup_fd_holds_credit_through_swap_drop()
 }
 #[test]
 fn parent_guard_replacement_is_irreversible_and_foreign_creation_never_owned() {
+ let _fork=crate::private_spool::test_fork::no_fork();
  let dir=directory("raw-parent-stale");let path=dir.join("parent");let moved=dir.join("returned");
  let d=SourceDescriptor {extent:RenderExtent{width:1,height:1},identity:(71,9),encoding:pm_render_contract::SourceEncoding::LinearSrgb,element_type:ElementType::F32};
  let q=RawDiskQuota::new(16);let mut s=ParentSpool::new(q.reserve(&path,16).unwrap(),d,1).unwrap();
@@ -38,6 +40,7 @@ fn parent_guard_replacement_is_irreversible_and_foreign_creation_never_owned() {
 
 #[test]
 fn same_quota_reuse_waits_for_the_last_duplicate_name_owner() {
+ let _fork=crate::private_spool::test_fork::no_fork();
  let dir=directory("raw-name-quota");let path=dir.join("shared");
  let d=SourceDescriptor{extent:RenderExtent{width:1,height:1},identity:(71,9),encoding:pm_render_contract::SourceEncoding::LinearSrgb,element_type:ElementType::F32};
  let quota=RawDiskQuota::new(32);let disk=quota.reserve(&path,16).unwrap();
@@ -53,6 +56,7 @@ fn same_quota_reuse_waits_for_the_last_duplicate_name_owner() {
 }
 #[test]
 fn actual_setlen_and_partial_write_errors_keep_last_duplicate_credit() {
+ let _fork=crate::private_spool::test_fork::spawning();
  const CHILD:&str="PM_SPOOL_RACE_FSIZE_CHILD";
  if std::env::var_os(CHILD).is_none() {
   let status=std::process::Command::new(std::env::current_exe().unwrap())
@@ -74,7 +78,7 @@ fn actual_setlen_and_partial_write_errors_keep_last_duplicate_credit() {
  let held=std::fs::read_dir("/proc/self/fd").unwrap().filter_map(|e|e.ok()).find_map(|e| {
   let target=std::fs::read_link(e.path()).ok()?;
   let m=std::fs::metadata(e.path()).ok()?;
-  (target.starts_with(dir.canonicalize().unwrap())&&m.is_file()&&m.nlink()==0).then_some((m.dev(),m.ino()))
+  (target.starts_with(dir.canonicalize().unwrap())&&m.is_file()&&m.nlink()==0).then_some((m.dev(),m.ino(),m.created().ok()))
  }).expect("failed set_len must still hold its real bound duplicate");
  assert_eq!(crate::private_spool::Backing::create(&path).err().unwrap().kind(),std::io::ErrorKind::AlreadyExists);
  drop(disk);assert!(!fd_open(held));assert_eq!(q.used_bytes(),0);

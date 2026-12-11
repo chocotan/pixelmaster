@@ -38,8 +38,13 @@ impl CorePipeline {
         let format = if wide { wgpu::TextureFormat::Rgba32Float } else { wgpu::TextureFormat::Rgba16Float };
         let pass = if wide {
             if self.denoise_f32.is_none() {
-                let pass = DenoiseDehazePass::new_f32(&ctx.device);
+                let pass = DenoiseDehazePass::build(
+                    &ctx.device,
+                    wgpu::TextureFormat::Rgba32Float,
+                    ctx.pipeline_cache(),
+                );
                 ctx.check()?;
+                ctx.mark_pipeline_cache_dirty();
                 self.denoise_f32 = Some(pass);
             }
             self.denoise_f32.as_ref().unwrap()
@@ -96,27 +101,30 @@ impl CorePipeline {
         let tone_pass = if native.is_some() {
             ensure!(format == wgpu::TextureFormat::Rgba32Float, "native S5 requires scene-linear F32");
             if self.tone_native.is_none() {
-                let previous = pool.pipeline_asset_bytes();
-                pool.reserve_pipeline_assets(previous + TonePass::IMMUTABLE_ASSET_BYTES + 64)?;
-                let candidate = TonePass::new_native_hdr(&ctx.device);
+                let delta = TonePass::IMMUTABLE_ASSET_BYTES + 64;
+                pool.reserve_pipeline_asset_delta(delta)?;
+                let candidate = TonePass::new_native_hdr_cached(&ctx.device, ctx.pipeline_cache());
                 if let Err(error) = ctx.check() {
                     drop(candidate);
-                    pool.reserve_pipeline_assets(previous)?;
+                    pool.rollback_pipeline_asset_delta(delta);
                     return Err(error);
                 }
+                ctx.mark_pipeline_cache_dirty();
                 self.tone_native = Some(candidate);
             }
             self.tone_native.as_ref().unwrap()
         } else if format == wgpu::TextureFormat::Rgba32Float {
             if self.tone_f32.is_none() {
-                let previous = pool.pipeline_asset_bytes();
-                pool.reserve_pipeline_assets(previous + TonePass::IMMUTABLE_ASSET_BYTES + 64)?;
-                let candidate = TonePass::new_for_format(&ctx.device, format);
+                let delta = TonePass::IMMUTABLE_ASSET_BYTES + 64;
+                pool.reserve_pipeline_asset_delta(delta)?;
+                let candidate =
+                    TonePass::new_for_format_cached(&ctx.device, format, ctx.pipeline_cache());
                 if let Err(error) = ctx.check() {
                     drop(candidate);
-                    pool.reserve_pipeline_assets(previous)?;
+                    pool.rollback_pipeline_asset_delta(delta);
                     return Err(error);
                 }
+                ctx.mark_pipeline_cache_dirty();
                 self.tone_f32 = Some(candidate);
             }
             self.tone_f32.as_ref().unwrap()
@@ -153,10 +161,21 @@ impl CorePipeline {
             NodeId::GeomWarp,
             NodeId::DenoiseDehaze,
             NodeId::PortraitBeauty,
+            NodeId::PortraitReferences,
+            NodeId::ToneFields,
             NodeId::SkinToneLut,
             if native.is_some() { NodeId::ToneExposureLocal } else { NodeId::SourcePyramid },
         ];
-        let (detail, support) = if need_tone {
+        let fields_key = NodeKey {
+            node: NodeId::ToneFields, upstream: frame.key.fingerprint(),
+            parameters: fingerprint(&(halo, params.source[3] > 0.5, params.sharpen[2] > 0. && params.detail[2] > 1e-4)),
+            sidecars: 0, roi,
+        };
+        let fields_hit = need_tone.then(|| graph.cache.get(fields_key)).flatten();
+        let (detail, support) = if let Some(detail) = fields_hit {
+            stats.hits += 1;
+            (Some(detail), graph.cache.auxiliary(fields_key, 0))
+        } else if need_tone {
             let detail = batch.acquire(
                 ctx,
                 pool,
@@ -191,6 +210,9 @@ impl CorePipeline {
                 [halo, halo],
                 frame.coverage.as_ref(),
             )?;
+            pending.push(Pending { key: fields_key, main: detail.clone(), auxiliary: support.iter().cloned().collect() });
+            stats.dispatches += 1;
+            stats.dirty.insert(NodeId::ToneFields);
             (Some(detail), support)
         } else {
             (None, None)

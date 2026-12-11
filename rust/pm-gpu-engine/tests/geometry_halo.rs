@@ -158,8 +158,10 @@ fn reference_uv(p: &GeometryParams, xy: [u32; 2], grid: &[[f32; 2]; 6]) -> [f64;
         let aspect = w / h;
         let r2 = ((pk[0] * aspect.max(1.)).powi(2) + (pk[1] * (1. / aspect).max(1.)).powi(2))
             / ((1. + (aspect * aspect).max(1. / (aspect * aspect))) * 0.5).max(1.);
-        let radius = (1. - 0.35 * kd * r2.clamp(0., 2.)).max(0.2) / (1. + 0.25 * (-kd).max(0.));
-        let uv = pk.map(|v| ((v * radius + 1.) * 0.5).clamp(-0.5, 1.5));
+        let r2 = r2.clamp(0., 2.);
+        let radius = (1. + 0.35 * (-kd).max(0.) * r2)
+            / ((1. + 0.35 * kd.max(0.) * r2) * (1. + 0.25 * (-kd).max(0.)));
+        let uv = pk.map(|v| (v * radius + 1.) * 0.5);
         let smooth = |x: f64| {
             let t = x.clamp(0., 1.);
             t * t * (3. - 2. * t)

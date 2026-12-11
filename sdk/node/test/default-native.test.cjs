@@ -2,13 +2,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const retiredEnvironment = ['PM_RUNTIME_DIR', 'PM_HALIDE_WORKER'];
 
 const addonPath = process.env.PM_SDK_NATIVE_ADDON;
 test('default native addon is lazy wgpu and rejects retired config without devices', {
   skip: !addonPath,
 }, async () => {
   const addon = require(path.resolve(addonPath));
-  const prior = process.env.PM_RENDER_BACKEND;
+  const prior = Object.fromEntries(['PM_RENDER_BACKEND', ...retiredEnvironment].map(name => [name, process.env[name]]));
   const bridges = [];
   const bridge = config => {
     const value = new addon.PixelMasterBridge(config === undefined ? undefined : JSON.stringify(config));
@@ -16,8 +17,10 @@ test('default native addon is lazy wgpu and rejects retired config without devic
     return value;
   };
   try {
-    delete process.env.PM_RENDER_BACKEND;
-    for (const config of [undefined, {}, { backend: 'cpu', runtimeDir: '/missing/retired-runtime', workerPath: '/missing/must-not-spawn' }]) {
+    for (const name of Object.keys(prior)) delete process.env[name];
+    for (const config of [undefined, {}, { backend: 'cpu' }, { backend: 'auto', renderBackend: 'wgpu' }, {
+      modelsDir: '/missing/models', retouchModelsDir: '/missing/retouch', ortLibrary: '/missing/libonnxruntime.so',
+    }]) {
       const session = bridge(config);
       const caps = JSON.parse(await session.capabilitiesJson());
       assert.equal(caps.sdkAbiVersion, 1);
@@ -34,6 +37,20 @@ test('default native addon is lazy wgpu and rejects retired config without devic
       session.resetCancellation();
       assert.equal(JSON.parse(await session.capabilitiesJson()).rendererIdentity, null);
     }
+    for (const field of ['runtimeDir', 'workerPath', 'runtime_dir', 'worker_path']) {
+      for (const value of [null, '/missing/retired-resource']) {
+        assert.throws(() => bridge({ [field]: value }), new RegExp(`unknown field .${field}.`));
+      }
+    }
+    for (const name of retiredEnvironment) {
+      for (const value of ['', '/missing/retired-resource']) {
+        process.env[name] = value;
+        for (const config of [undefined, {}, { renderBackend: 'wgpu' }]) {
+          assert.throws(() => bridge(config), new RegExp(`${name} is retired`));
+        }
+      }
+      delete process.env[name];
+    }
     for (const config of [
       { renderBackend: 'halide' },
       ...['cuda', 'metal', 'opencl'].map(backend => ({ backend })),
@@ -45,8 +62,10 @@ test('default native addon is lazy wgpu and rejects retired config without devic
     assert.throws(() => bridge({}), /PM_RENDER_BACKEND/);
     assert.equal(JSON.parse(await bridge({ renderBackend: 'wgpu' }).capabilitiesJson()).rendererIdentity, null);
   } finally {
-    if (prior === undefined) delete process.env.PM_RENDER_BACKEND;
-    else process.env.PM_RENDER_BACKEND = prior;
+    for (const [name, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
     await Promise.all(bridges.map(session => session.close()));
   }
 });

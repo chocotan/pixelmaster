@@ -5,11 +5,15 @@ mod custom_mask;
 mod handle;
 mod inpaint;
 pub mod inpaint_geometry;
+pub mod geometry;
 mod lifecycle;
 mod mapping;
 mod protocol;
 mod source;
 mod tensor;
+pub mod raw_timing;
+pub mod span_timing;
+pub use span_timing::PhaseSpan;
 
 pub use error::{ProtocolError, ProtocolResult};
 pub use custom_mask::*;
@@ -393,4 +397,8 @@ impl fmt::Display for ContractError {
 }
 
 impl std::error::Error for ContractError {}
+pub mod gpu_budget;
 pub mod memory;
+pub mod viewport;
+
+pub use viewport::*;

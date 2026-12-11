@@ -8,6 +8,10 @@ pub struct BasicSampler {
 
 impl BasicSampler {
     pub fn new(device: &wgpu::Device) -> Self {
+        Self::new_cached(device, None)
+    }
+
+    pub fn new_cached(device: &wgpu::Device, cache: Option<&wgpu::PipelineCache>) -> Self {
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("S1 basic sampler bindings"),
             entries: &[
@@ -60,7 +64,7 @@ impl BasicSampler {
             module: &module,
             entry_point: Some("main"),
             compilation_options: Default::default(),
-            cache: None,
+            cache,
         });
         Self { pipeline, layout }
     }

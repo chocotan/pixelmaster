@@ -1,6 +1,6 @@
-//! Source-independent, bounded LUT residency; one registry owns the pool's asset reservation.
+//! Source-independent, bounded LUT residency; each registry owns a charge in the same pool.
 //! Call `clear` before dropping a registry while retaining its TexturePool.
-use crate::{texture_pool::TexturePool, GpuContext};
+use crate::{texture_pool::{TexturePool,ExternalReservation}, GpuContext};
 use anyhow::{ensure, Result};
 use std::collections::HashMap;
 
@@ -62,6 +62,7 @@ pub struct LutRegistry {
     budget: u64,
     bytes: u64,
     clock: u64,
+    reservation: Option<ExternalReservation>,
 }
 
 impl Default for LutRegistry {
@@ -74,6 +75,7 @@ impl Default for LutRegistry {
             budget: DEFAULT_LUT_BUDGET,
             bytes: 0,
             clock: 0,
+            reservation: None,
         }
     }
 }
@@ -138,7 +140,7 @@ impl LutRegistry {
         let gpu = match uploaded {
             Ok(gpu) => gpu,
             Err(error) => {
-                pool.reserve_assets(self.bytes)?;
+                self.reserve_total(pool,self.bytes)?;
                 return Err(error);
             }
         };
@@ -156,7 +158,7 @@ impl LutRegistry {
         }
         if let Err(error) = context.check() {
             gpu.texture.destroy();
-            pool.reserve_assets(self.bytes)?;
+            self.reserve_total(pool,self.bytes)?;
             return Err(error);
         }
         self.bytes += bytes;
@@ -170,19 +172,23 @@ impl LutRegistry {
         Ok(&self.entries[&id].gpu)
     }
 
+    fn reserve_total(&mut self,pool:&mut TexturePool,bytes:u64)->Result<()> {
+        if let Some(reservation)=&mut self.reservation {pool.resize_external(reservation,bytes)}
+        else {self.reservation=Some(pool.reserve_external(bytes)?);Ok(())}
+    }
     fn reserve_new(&mut self, pool: &mut TexturePool, bytes: u64) -> Result<()> {
         ensure!(bytes <= self.budget, "asset exceeds registry budget");
         while self.bytes + bytes > self.budget {
             self.evict_oldest();
-            pool.reserve_assets(self.bytes)?;
+            self.reserve_total(pool,self.bytes)?;
         }
         loop {
-            match pool.reserve_assets(self.bytes + bytes) {
+            match self.reserve_total(pool,self.bytes + bytes) {
                 Ok(()) => return Ok(()),
                 Err(error) => {
                     if self.bytes == 0 { return Err(error); }
                     self.evict_oldest();
-                    pool.reserve_assets(self.bytes)?;
+                    self.reserve_total(pool,self.bytes)?;
                 }
             }
         }
@@ -211,13 +217,27 @@ impl LutRegistry {
         while self.bytes > target_bytes {
             self.evict_oldest();
         }
-        pool.reserve_assets(self.bytes)
+        self.reserve_total(pool,self.bytes)
     }
 
     pub fn clear(&mut self, pool: &mut TexturePool) -> Result<()> {
         self.trim(pool, 0)?;
         self.sampler = None;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod reservation_tests {
+    use super::*;
+    #[test]
+    fn independent_registries_never_overwrite_each_others_charge() {
+        let mut pool=TexturePool::new(100);let mut skin=LutRegistry::default();let mut makeup=LutRegistry::default();
+        skin.reserve_total(&mut pool,60).unwrap();makeup.reserve_total(&mut pool,40).unwrap();
+        assert_eq!(pool.allocated_bytes(),100);
+        assert!(skin.reserve_total(&mut pool,61).is_err());assert_eq!(pool.allocated_bytes(),100);
+        skin.reserve_total(&mut pool,20).unwrap();assert_eq!(pool.allocated_bytes(),60);
+        drop(skin);assert_eq!(pool.allocated_bytes(),40);drop(makeup);assert_eq!(pool.allocated_bytes(),0);
     }
 }
 

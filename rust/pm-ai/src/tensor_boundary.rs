@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use ndarray::{ArrayView4, ArrayViewD, Ix4, IxDyn};
 use ort::session::Session;
+use pm_render_contract::raw_timing::{measure, RawPhase, RawTimer};
 use pm_engine::PreparedAiInput;
 use pm_render_contract::{
     ElementType, ReadOnlyTensorBundle, SealedTensorBundle,
@@ -30,12 +31,21 @@ pub(crate) fn execute_single_input_session(
         transaction.request_id,
         0,
     )?;
+    let raw = expected_model == TensorModel::RawNindBayer;
+    let copy = raw.then(|| RawTimer::start(RawPhase::InputCopy));
     let value = ort::value::Value::from_array(input.to_owned())
         .map_err(|error| anyhow::anyhow!("prepared input value: {error:?}"))?;
-    let outputs = session
-        .run(ort::inputs![value])
-        .map_err(|error| anyhow::anyhow!("prepared model run: {error:?}"))?;
-    seal_session_outputs(transaction, outputs)
+    if let Some(copy) = copy { copy.finish(true); }
+    let outputs = if raw {
+        measure(RawPhase::OrtRun, || session.run(ort::inputs![value]))
+    } else {
+        session.run(ort::inputs![value])
+    }.map_err(|error| anyhow::anyhow!("prepared model run: {error:?}"))?;
+    if raw {
+        measure(RawPhase::OutputCopy, || seal_session_outputs(transaction, outputs))
+    } else {
+        seal_session_outputs(transaction, outputs)
+    }
 }
 
 pub(crate) fn execute_lama_session(

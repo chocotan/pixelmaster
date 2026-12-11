@@ -26,7 +26,7 @@ The executable is `rust/target/release/pixelmaster`. It builds the in-process wg
 }
 ```
 
-`renderBackend` defaults to `wgpu`; an explicit value overrides `PM_RENDER_BACKEND`. Explicit `halide` returns a retirement error. `runtimeDir` and `workerPath` retain their JSON shape but are ignored, including stale runtime manifests. `backend` defaults to `cpu` for analysis, retouch and RawNIND while rendering remains wgpu. Explicit `auto` is preserved and can fail provider calibration/resource budgets; it is not silently rewritten to CPU. Legacy `cuda`, `metal` and `opencl` backend selections return errors.
+`renderBackend` defaults to `wgpu`; an explicit value overrides `PM_RENDER_BACKEND`. Explicit `halide` returns a retirement error. `runtimeDir` and `workerPath` are removed and rejected as unknown JSON fields, including `null`. `backend` defaults to `cpu` for analysis, retouch and RawNIND while rendering remains wgpu. Explicit `auto` is preserved and can fail provider calibration/resource budgets; it is not silently rewritten to CPU. Legacy `cuda`, `metal` and `opencl` backend selections return errors.
 
 `--recipe` reads a versioned SDK recipe. Generate a complete default recipe instead of reproducing adjustment defaults in another application:
 
@@ -36,7 +36,7 @@ pixelmaster defaults > recipe.json
 
 The recipe has `version` (currently 1), `params`, `curves`, `localCurves`, and `dcpProfilePath`. JSON property names are camelCase. Edit the generated `params` to select desired effects. Omitting `--recipe` uses the default neutral recipe. The CLI never rewrites the supplied config or recipe.
 
-Input/output paths and the `--config`/`--recipe` filenames are relative to the process working directory. Paths **inside configuration JSON** (`runtimeDir`, `workerPath`, `modelsDir`, `cacheDir`, `ortLibrary`) are relative to the configuration file's directory. `dcpProfilePath` inside a recipe is relative to the recipe file's directory. The SDK's `SdkConfig::from_file` and `Recipe::from_file` implement those rules, so a configuration can be moved with its runtime assets and used from another working directory.
+Input/output paths and the `--config`/`--recipe` filenames are relative to the process working directory. Paths **inside configuration JSON** (`modelsDir`, `retouchModelsDir`, `cacheDir`, `ortLibrary`) are relative to the configuration file's directory. `dcpProfilePath` inside a recipe is relative to the recipe file's directory. The SDK's `SdkConfig::from_file` and `Recipe::from_file` implement those rules, so a configuration can be moved with its runtime assets and used from another working directory.
 
 ## Commands
 

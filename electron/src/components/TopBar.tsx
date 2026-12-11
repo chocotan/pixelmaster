@@ -20,6 +20,8 @@ import {
 import type {
   BackendInfo,
   ExportTaskRecord,
+  PhotoProgressStage,
+  PrepProgressSnapshot,
   ProjectSummary,
   WorkspaceMode,
 } from '../types/editor';
@@ -41,6 +43,11 @@ interface TopBarProps {
   aiBusy: boolean;
   exporting: boolean;
   tasks: ExportTaskRecord[];
+  photoCount?: number;
+  photoStage?: PhotoProgressStage;
+  prepSnapshot?: PrepProgressSnapshot | null;
+  onPrepareProject?: () => void;
+  onCancelPrepareProject?: () => void;
   onGoHome: () => void;
   onToggleTheme: () => void;
   onWorkspaceModeChange: (mode: WorkspaceMode) => void;
@@ -70,6 +77,11 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
   aiBusy,
   exporting,
   tasks,
+  photoCount = 0,
+  photoStage = 'idle',
+  prepSnapshot = null,
+  onPrepareProject,
+  onCancelPrepareProject,
   onGoHome,
   onToggleTheme,
   onWorkspaceModeChange,
@@ -451,6 +463,44 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           <span>{autoSync ? '自动同步' : '同步配置'}</span>
           {autoSync && <span className="w-1.5 h-1.5 rounded-full bg-pm-success" />}
         </button>
+
+        {photoCount > 0 && onPrepareProject && (
+          <button
+            type="button"
+            onClick={prepSnapshot?.running ? onCancelPrepareProject : onPrepareProject}
+            title={
+              prepSnapshot?.running
+                ? '点击取消全项目后台准备（支持断点续传）'
+                : '在后台准备整个项目的 RAW 解码、缩略图与人像分析缓存（可随时中断并续传）'
+            }
+            className={`h-7 px-2.5 rounded-md border text-xs flex items-center gap-1.5 transition ${
+              prepSnapshot?.running
+                ? 'bg-[#2C2415] hover:bg-[#3A2F1C] border-[#7A5E28] text-[#F4CA64]'
+                : 'bg-pm-surface-3 hover:bg-pm-hover border-pm-border text-pm-text-1'
+            }`}
+          >
+            {prepSnapshot?.running ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#F4CA64]" />
+                <span>
+                  准备 {prepSnapshot.completed}/{prepSnapshot.total} · 取消
+                </span>
+              </>
+            ) : (
+              <span>准备整个项目</span>
+            )}
+          </button>
+        )}
+
+        {hasPhoto && photoStage !== 'idle' && photoStage !== 'exact_preview_ready' && (
+          <span className="px-1.5 py-0.5 rounded bg-pm-surface-3 border border-pm-border text-[10px] text-pm-text-3">
+            {photoStage === 'proxy_visible'
+              ? '代理预览'
+              : photoStage === 'source_ready'
+                ? '原图就绪'
+                : '语义就绪'}
+          </span>
+        )}
 
         <button
           type="button"

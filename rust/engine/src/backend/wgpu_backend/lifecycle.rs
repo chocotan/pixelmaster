@@ -2,8 +2,21 @@
 use super::*;
 impl WgpuBackend {
     pub fn new() -> Result<Self> {
+        let engine = WgpuRenderEngine::new()?;
+        engine.prepare_portrait_pipelines()?;
         Ok(Self {
-            engine: WgpuRenderEngine::new()?,
+            engine,
+            state: Mutex::new(BackendState::default()),
+        })
+    }
+    pub fn new_with_cache_slot(
+        slot: pm_gpu_engine::PipelineCacheSlot,
+        cache_dir: Option<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let engine = WgpuRenderEngine::new_with_cache_slot(slot, cache_dir)?;
+        engine.prepare_portrait_pipelines()?;
+        Ok(Self {
+            engine,
             state: Mutex::new(BackendState::default()),
         })
     }

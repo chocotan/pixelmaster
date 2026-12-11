@@ -45,6 +45,9 @@ pub struct WgpuBackend {
     state: Mutex<BackendState>,
 }
 impl RenderBackend for WgpuBackend {
+    fn set_node_cache_coordinator(&self, coordinator: Option<std::sync::Arc<dyn super::gpu_cache::NodeCacheCoordinator>>) -> Result<()> {
+        self.engine.set_node_cache_coordinator(coordinator)
+    }
     fn begin_private_file_cache(&self) -> Result<()> { self.begin_native_private_file_cache() }
     fn end_private_file_cache(&self) -> Result<()> { self.end_native_private_file_cache() }
     fn export_file(&self, request: super::export_file::ExportFileRequest<'_>) -> Result<super::export_file::ExportFileResult> {
@@ -76,11 +79,23 @@ impl RenderBackend for WgpuBackend {
         WgpuBackend::publish_raw_source(self,p,bridge,guard)
     }
 
+    fn set_cancellation_flag(&self,flag:Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {self.engine.set_cancellation_flag(flag);}
+    fn readback_ms_total(&self)->Option<f64> { self.engine.readback_ms_total().ok() }
+    fn graph_stats(&self) -> Option<(u32, u32, u32, u16)> {
+        self.engine
+            .graph_stats()
+            .ok()
+            .map(|s| (s.hits, s.dispatches, s.bypasses, s.dirty.bits()))
+    }
     fn backend_identity(&self) -> &GpuIdentity {
         self.engine.backend_identity()
     }
     fn renderer_state(&self) -> Result<RendererState> {
         self.lifecycle_state()
+    }
+    fn explicit_retry_renderer(&self) -> Result<()> {
+        // Reclaim caches under the source transaction lock; trim still reports device loss.
+        self.trim_vram(true)
     }
     fn trim_vram(&self, aggressive: bool) -> Result<()> {
         let _state = self.state()?;
@@ -185,6 +200,67 @@ impl RenderBackend for WgpuBackend {
         p: &AdjustParams,
     ) -> Result<Frame> {
         self.render_geometry_region(Some([x, y, w, h]), w, h, p)
+    }
+    fn supports_gpu_retouch_composite(&self) -> bool {
+        true
+    }
+    fn has_retouch_atlases(&self, atlas_keys: &[u64]) -> Vec<bool> {
+        self.engine.has_retouch_atlases(atlas_keys)
+    }
+    fn composite_retouch_sequence_rgba8(
+        &self,
+        base_extent: [u32; 2],
+        base_rgba8: &[u8],
+        ops: &[super::GpuRetouchOp<'_>],
+        color_space: super::RetouchColorSpace,
+        l3_live: Option<(&[u8], [u32; 2], [u32; 2], bool)>,
+        crop_rect_when_no_l3: [u32; 4],
+    ) -> Result<Vec<u8>> {
+        self.engine.composite_retouch_sequence_rgba8(
+            base_extent,
+            base_rgba8,
+            ops,
+            color_space,
+            l3_live,
+            crop_rect_when_no_l3,
+        )
+    }
+    fn composite_retouch_sequence_rgba8_with_keep_texture(
+        &self,
+        base_extent: [u32; 2],
+        base_rgba8: &[u8],
+        ops: &[super::GpuRetouchOp<'_>],
+        keep_texture: Option<&super::GpuRetouchKeepTexture<'_>>,
+        color_space: super::RetouchColorSpace,
+        l3_live: Option<(&[u8], [u32; 2], [u32; 2], bool)>,
+        crop_rect_when_no_l3: [u32; 4],
+    ) -> Result<Vec<u8>> {
+        self.engine
+            .composite_retouch_sequence_rgba8_with_keep_texture(
+                base_extent,
+                base_rgba8,
+                ops,
+                color_space,
+                l3_live,
+                crop_rect_when_no_l3,
+                keep_texture,
+            )
+    }
+    fn composite_retouch_sequence_rgba8_for_display(
+        &self,
+        base_extent: [u32; 2],
+        base_rgba8: &[u8],
+        ops: &[super::GpuRetouchOp<'_>],
+        keep_texture: Option<&super::GpuRetouchKeepTexture<'_>>,
+        color_space: super::RetouchColorSpace,
+        l3_live: Option<(&[u8], [u32; 2], [u32; 2], bool)>,
+        crop_rect_when_no_l3: [u32; 4],
+        display_extent: Option<[u32; 2]>,
+    ) -> Result<Vec<u8>> {
+        self.engine.composite_retouch_sequence_rgba8_for_display(
+            base_extent, base_rgba8, ops, color_space, l3_live,
+            crop_rect_when_no_l3, keep_texture, display_extent,
+        )
     }
 }
 #[cfg(test)]

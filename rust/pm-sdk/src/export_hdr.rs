@@ -21,7 +21,7 @@ impl Session {
         );
         let started = Instant::now();
         self.notify("export", "prepare", 0.05);
-        let params = self.prepare_recipe(recipe, false)?;
+        let params = self.prepare_materialized_recipe(recipe, false)?;
         self.cancel.check()?;
         self.notify("export", "render", 0.3);
         let params =

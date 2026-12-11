@@ -18,6 +18,9 @@ export const FACIAL_PRESET_KEYS: readonly NumericParamKey[] = [
   'faceSlim',
   'faceSlimLeft',
   'faceSlimRight',
+  'vFace',
+  'vFaceLeft',
+  'vFaceRight',
   'temple',
   'templeLeft',
   'templeRight',
@@ -32,6 +35,8 @@ export const FACIAL_PRESET_KEYS: readonly NumericParamKey[] = [
   'heguRight',
   'chinLen',
   'chinTuck',
+  'dianxiaba',
+  'shouxiaba',
   'philtrum',
   'midFace',
   'lowerFace',
@@ -77,6 +82,7 @@ export const FACIAL_PRESET_KEYS: readonly NumericParamKey[] = [
   'noseSize',
   'noseLen',
   'noseBridge',
+  'noseRoot',
   'noseWing',
   'noseTip',
   'mouthSize',
@@ -129,7 +135,7 @@ export const FACIAL_PRESETS: readonly FacialPresetDef[] = [
       faceSmall: 30,
       shortFace: 38,
       faceWidth: -28,
-      philtrum: -8,
+      philtrum: 8,
       midFace: -19,
       lowerFace: -23,
       chinLen: -8,
@@ -195,7 +201,7 @@ export const FACIAL_PRESETS: readonly FacialPresetDef[] = [
       quangu: -20,
       hegu: 43,
       faceFluency: 70,
-      philtrum: -2,
+      philtrum: 2,
       midFace: -5,
       lowerFace: -11,
       chinLen: -10,
@@ -262,7 +268,7 @@ export const FACIAL_PRESETS: readonly FacialPresetDef[] = [
       faceSmall: 5,
       shortFace: 5,
       faceWidth: -21,
-      philtrum: -8,
+      philtrum: 8,
       midFace: -25,
       lowerFace: -18,
       chinTuck: 17,
@@ -325,7 +331,7 @@ export function applyFacialPreset(
     const key = rawKey as NumericParamKey;
     if (typeof baseVal !== 'number') continue;
     let scaled = Math.round(baseVal * k);
-    if (key === 'faceFluency' || key === 'shortFace' || key === 'chinTuck' || key === 'pupilSize' || key === 'mouthM') {
+    if (key === 'faceFluency' || key === 'pupilSize') {
       scaled = Math.max(0, Math.min(100, scaled));
     } else {
       scaled = Math.max(-100, Math.min(100, scaled));

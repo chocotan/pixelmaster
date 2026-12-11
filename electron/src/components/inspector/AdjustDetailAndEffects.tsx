@@ -48,6 +48,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
     >
       <ResetSlider
         label="锐化数量"
+        field="sharpen"
         value={params.sharpen}
         min={0}
         max={150}
@@ -57,6 +58,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="锐化半径"
+        field="sharpenRadius"
         value={params.sharpenRadius}
         min={0.5}
         max={3.0}
@@ -66,6 +68,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="锐化细节"
+        field="sharpenDetail"
         value={params.sharpenDetail}
         min={0}
         max={100}
@@ -75,6 +78,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="锐化蒙版"
+        field="sharpenMasking"
         value={params.sharpenMasking}
         min={0}
         max={100}
@@ -84,6 +88,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="纹理"
+        field="texture"
         value={params.texture}
         min={-100}
         max={100}
@@ -93,6 +98,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="祛颜色噪点"
+        field="colorNoise"
         value={params.colorNoise}
         min={0}
         max={100}
@@ -102,6 +108,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="祛亮度噪点"
+        field="noiseReduction"
         value={params.noiseReduction}
         min={0}
         max={100}
@@ -112,7 +119,11 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       {(activeMeta?.asShotWb != null || params.aiDenoiseAmount > 0) && (
         <ResetSlider
           label="AI 原生降噪"
+          disabled={activeMeta?.rawDenoiseReady !== true}
+          hint={activeMeta?.rawDenoiseReady === true ? undefined
+            : activeMeta?.rawDenoiseUnavailableReason ?? 'RAW 运行时物理 GPU 身份尚未验证'}
           isAi
+          field="aiDenoiseAmount"
           value={params.aiDenoiseAmount}
           min={0}
           max={100}
@@ -138,6 +149,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
     >
       <ResetSlider
         label="颗粒效果"
+        field="grainAmount"
         value={params.grainAmount}
         min={0}
         max={100}
@@ -147,6 +159,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="大小"
+        field="grainSize"
         value={Math.round((params.grainSize ?? 1.0) * 25)}
         min={0}
         max={100}
@@ -156,6 +169,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="粗糙度"
+        field="grainRoughness"
         value={params.grainRoughness}
         min={0}
         max={100}
@@ -202,6 +216,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       </div>
       <ResetSlider
         label="暗角大小"
+        field="vignette"
         value={params.vignette}
         min={-100}
         max={100}
@@ -211,6 +226,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="暗角圆度"
+        field="vignetteRoundness"
         value={params.vignetteRoundness}
         min={-100}
         max={100}
@@ -220,6 +236,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="暗角羽化"
+        field="vignetteFeather"
         value={params.vignetteFeather}
         min={0}
         max={100}
@@ -229,6 +246,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="暗角中点"
+        field="vignetteMid"
         value={params.vignetteMid}
         min={0}
         max={100}
@@ -238,6 +256,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="高光对比度"
+        field="vignetteHighlights"
         value={params.vignetteHighlights}
         min={0}
         max={100}
@@ -262,6 +281,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
     >
       <ResetSlider
         label="胶片褪色"
+        field="fade"
         value={params.fade}
         min={0}
         max={100}
@@ -271,6 +291,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="高光柔光"
+        field="softGlow"
         value={params.softGlow}
         min={0}
         max={100}
@@ -280,6 +301,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="光学色散"
+        field="colorDispersion"
         value={params.colorDispersion}
         min={0}
         max={100}
@@ -289,6 +311,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="径向模糊"
+        field="radialBlur"
         value={params.radialBlur}
         min={0}
         max={100}
@@ -313,6 +336,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
     >
       <ResetSlider
         label="镜头畸变"
+        field="distortion"
         value={params.distortion}
         min={-100}
         max={100}
@@ -322,6 +346,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="横向色差校正"
+        field="chromaticAberration"
         value={params.chromaticAberration}
         min={-100}
         max={100}
@@ -333,6 +358,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="垂直透视"
+        field="keystoneV"
         value={params.keystoneV}
         min={-100}
         max={100}
@@ -342,6 +368,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
       />
       <ResetSlider
         label="水平透视"
+        field="keystoneH"
         value={params.keystoneH}
         min={-100}
         max={100}
@@ -368,6 +395,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
         <div className="text-[11px] font-medium text-[#E06C6A] pt-1">红原色</div>
         <ResetSlider
           label="色相"
+          field="calibRh"
           value={params.calibRh}
           min={-100}
           max={100}
@@ -378,6 +406,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
         />
         <ResetSlider
           label="饱和度"
+          field="calibRs"
           value={params.calibRs}
           min={-100}
           max={100}
@@ -389,6 +418,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
         <div className="text-[11px] font-medium text-[#7BC48B] pt-1.5">绿原色</div>
         <ResetSlider
           label="色相"
+          field="calibGh"
           value={params.calibGh}
           min={-100}
           max={100}
@@ -399,6 +429,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
         />
         <ResetSlider
           label="饱和度"
+          field="calibGs"
           value={params.calibGs}
           min={-100}
           max={100}
@@ -410,6 +441,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
         <div className="text-[11px] font-medium text-[#74A2DE] pt-1.5">蓝原色</div>
         <ResetSlider
           label="色相"
+          field="calibBh"
           value={params.calibBh}
           min={-100}
           max={100}
@@ -420,6 +452,7 @@ export const AdjustDetailAndEffects: React.FC<AdjustDetailAndEffectsProps> = Rea
         />
         <ResetSlider
           label="饱和度"
+          field="calibBs"
           value={params.calibBs}
           min={-100}
           max={100}

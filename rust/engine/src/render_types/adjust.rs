@@ -96,6 +96,7 @@ pub struct AdjustParams {
     pub retouch_textured: f32,
     pub retouch_neutral_gray: f32,
     pub retouch_blemish: f32,
+    pub retouch_blemish_legacy: f32,  // 0..100 祛斑祛痘(老)（第一版图灵教师模型）
     pub retouch_acne: f32,            // 0..100 祛痘子项（默认100）
     pub retouch_spot: f32,            // 0..100 祛斑子项（默认100）
     pub retouch_blemish_texture: f32, // 0..100 祛斑祛痘质感保留（默认0）

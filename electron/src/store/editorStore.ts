@@ -3,27 +3,33 @@ import type {
   AdjustSubMode,
   AiAnalysisSummary,
   BackendInfo,
+  BodySupportReport,
   CanvasToolMode,
   CurveBank,
   DcpProfileInfo,
   ExportTaskRecord,
   InspectorTab,
+  LocalOverlayFrame,
   LoadedPhotoInfo,
   PhotoMetaState,
+  PhotoProgressStage,
   PhotoRecord,
+  PrepProgressSnapshot,
   PresetItem,
   ProjectSummary,
   RegionFrame,
   RenderFrame,
+  SyncPrebakeSnapshot,
   WorkspaceMode,
 } from '../types/editor';
 import { defaultCurves } from '../schema/controls';
 import { createDefaultCustomMaskUiState, type CustomMaskUiState } from '../state/customMasks';
 import type { EditorHistoryState } from '../state/history';
 import { createDefaultEditorUiState, type EditorUiState } from '../state/editorUiState';
+import { isSdkCancellationError } from '../state/renderHelpers';
 import { DEFAULT_SYNC_GROUPS, type SyncGroups, type SyncScope } from '../utils/syncSettings';
 import type { LiquifyStatus, RepairStatus } from '../hooks/useManualTools';
-import type { LiveGpuPreview, LiveGpuWarpGrid } from '../components/canvas/webglRenderer';
+import type { LiveGpuWarpGrid } from '../components/canvas/webglRenderer';
 import { createStore, makeFieldSetter, useStoreSelector } from './createStore';
 
 export interface EditorStoreState {
@@ -62,18 +68,18 @@ export interface EditorStoreState {
   syncOpen: boolean;
 
   // 3. Viewport & Render Slice
-  afterFrame: RenderFrame | null;
-  beforeFrame: RenderFrame | null;
-  regionTiles: RegionFrame[];
-  beforeRegionFrame: RegionFrame | null;
-  overlayFrame: { width: number; height: number; rgba: Uint8Array; version?: number } | null;
-  liveGpuPreview: LiveGpuPreview | null;
+  overlayFrame: LocalOverlayFrame | null;
+  bodySupport: BodySupportReport | null;
   originalHist: { r: number[]; g: number[]; b: number[]; luma: number[] } | null;
   compareMode: 'none' | 'before' | 'split';
   rendering: boolean;
   photoLoading: boolean;
+  photoStage: PhotoProgressStage;
   loadingThumbUrl: string | null;
-  regionLoading: boolean;
+  projectEpoch: number;
+  targetEpochByPhoto: Record<string, number>;
+  prepSnapshot: PrepProgressSnapshot | null;
+  syncPrebakeSnapshot: SyncPrebakeSnapshot | null;
   zoom: number;
   pan: { x: number; y: number };
 
@@ -127,18 +133,18 @@ export function createInitialEditorState(): EditorStoreState {
     syncGroups: { ...DEFAULT_SYNC_GROUPS },
     syncOpen: false,
 
-    afterFrame: null,
-    beforeFrame: null,
-    regionTiles: [],
-    beforeRegionFrame: null,
     overlayFrame: null,
-    liveGpuPreview: null,
+    bodySupport: null,
     originalHist: null,
     compareMode: 'none',
     rendering: false,
     photoLoading: false,
+    photoStage: 'idle',
     loadingThumbUrl: null,
-    regionLoading: false,
+    projectEpoch: 1,
+    targetEpochByPhoto: {},
+    prepSnapshot: null,
+    syncPrebakeSnapshot: null,
     zoom: 1,
     pan: { x: 0, y: 0 },
 
@@ -201,18 +207,36 @@ export const editorActions = {
   setSyncGroups: makeFieldSetter(editorStore, 'syncGroups'),
   setSyncOpen: makeFieldSetter(editorStore, 'syncOpen'),
 
-  setAfterFrame: makeFieldSetter(editorStore, 'afterFrame'),
-  setBeforeFrame: makeFieldSetter(editorStore, 'beforeFrame'),
-  setRegionTiles: makeFieldSetter(editorStore, 'regionTiles'),
-  setBeforeRegionFrame: makeFieldSetter(editorStore, 'beforeRegionFrame'),
   setOverlayFrame: makeFieldSetter(editorStore, 'overlayFrame'),
-  setLiveGpuPreview: makeFieldSetter(editorStore, 'liveGpuPreview'),
+  setBodySupport: makeFieldSetter(editorStore, 'bodySupport'),
   setOriginalHist: makeFieldSetter(editorStore, 'originalHist'),
   setCompareMode: makeFieldSetter(editorStore, 'compareMode'),
   setRendering: makeFieldSetter(editorStore, 'rendering'),
   setPhotoLoading: makeFieldSetter(editorStore, 'photoLoading'),
+  setPhotoStage: makeFieldSetter(editorStore, 'photoStage'),
   setLoadingThumbUrl: makeFieldSetter(editorStore, 'loadingThumbUrl'),
-  setRegionLoading: makeFieldSetter(editorStore, 'regionLoading'),
+  setPrepSnapshot: makeFieldSetter(editorStore, 'prepSnapshot'),
+  setSyncPrebakeSnapshot: makeFieldSetter(editorStore, 'syncPrebakeSnapshot'),
+  bumpTargetEpochs: (paths: string[]): Record<string, number> => {
+    let nextMap: Record<string, number> = {};
+    editorStore.setState((prev) => {
+      const updated = { ...prev.targetEpochByPhoto };
+      for (const p of paths) {
+        updated[p] = (updated[p] ?? 1) + 1;
+      }
+      nextMap = updated;
+      return { targetEpochByPhoto: updated };
+    });
+    return nextMap;
+  },
+  bumpProjectEpoch: (): number => {
+    let next = 1;
+    editorStore.setState((prev) => {
+      next = prev.projectEpoch + 1;
+      return { projectEpoch: next };
+    });
+    return next;
+  },
   setZoom: makeFieldSetter(editorStore, 'zoom'),
   setPan: makeFieldSetter(editorStore, 'pan'),
 
@@ -230,7 +254,18 @@ export const editorActions = {
   setExportProgress: makeFieldSetter(editorStore, 'exportProgress'),
   setTasks: makeFieldSetter(editorStore, 'tasks'),
   setToastMsg: makeFieldSetter(editorStore, 'toastMsg'),
-  setErrorMsg: makeFieldSetter(editorStore, 'errorMsg'),
+  setErrorMsg: (value: string | null | ((prev: string | null) => string | null)) => {
+    if (typeof value === 'string' && isSdkCancellationError(value)) {
+      return;
+    }
+    editorStore.setState((prev) => {
+      const next = typeof value === 'function' ? value(prev.errorMsg) : value;
+      if (typeof next === 'string' && isSdkCancellationError(next)) {
+        return prev;
+      }
+      return next === prev.errorMsg ? prev : { errorMsg: next };
+    });
+  },
 };
 
 /** Helper selector for the currently active PhotoRecord. */

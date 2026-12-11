@@ -21,7 +21,7 @@ export const AccordionSection: React.FC<AccordionSectionProps> = ({
   children,
 }) => {
   return (
-    <section className="border-b border-pm-border">
+    <section data-acceptance-section={title} data-acceptance-open={open} className="border-b border-pm-border">
       <div
         onClick={onToggle}
         className="flex items-center justify-between px-3 py-2.5 cursor-pointer hover:bg-pm-surface-3 select-none transition-colors"

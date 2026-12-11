@@ -31,6 +31,8 @@ const PROTECTED: &[NodeId] = &[
     NodeId::GeomWarp,
     NodeId::DenoiseDehaze,
     NodeId::PortraitBeauty,
+    NodeId::PortraitReferences,
+    NodeId::ToneFields,
     NodeId::SkinToneLut,
     NodeId::ToneExposureLocal,
     NodeId::BeautyMakeup,
@@ -41,9 +43,56 @@ pub(super) struct PortraitStage {
     skin: Option<SkinTonePass>,
     makeup: Option<MakeupPass>,
     registry: LutRegistry,
+    skin_registry: LutRegistry,
     assets: Option<[PoolTexture; 2]>,
 }
 impl PortraitStage {
+    pub(crate) fn prewarm_interactive(&mut self, ctx: &GpuContext, pool: &mut TexturePool) -> Result<bool> {
+        let mut built = self.beauty.prewarm(ctx, pool)?;
+        if self.skin.is_none() {
+            self.skin = Some(SkinTonePass::new(ctx)?);
+            built = true;
+        }
+        if self.makeup.is_none() {
+            self.makeup = Some(MakeupPass::new(ctx)?);
+            built = true;
+        }
+        Ok(built)
+    }
+
+    pub(crate) fn prewarm_all(&mut self, ctx: &GpuContext, pool: &mut TexturePool) -> Result<usize> {
+        let mut count = 0usize;
+        if self.beauty.prewarm(ctx, pool)? {
+            count += 1;
+        }
+        if self.skin.is_none() {
+            self.skin = Some(SkinTonePass::new(ctx)?);
+            count += 1;
+        }
+        if self.makeup.is_none() {
+            self.makeup = Some(MakeupPass::new(ctx)?);
+            count += 1;
+        }
+        let _native_makeup = MakeupPass::new_native_display_srgb_f32(ctx)?;
+        count += 1;
+        let cache = ctx.pipeline_cache();
+        ctx.with_validation_scope("S3 standalone passes", |device, _| {
+            let _surface = crate::passes::portrait_beauty::SurfacePass::with_arithmetic_cached(
+                device,
+                crate::passes::portrait_beauty::NativeArithmetic::HostFma,
+                cache,
+            )?;
+            let _glow = crate::passes::portrait_beauty::glow::GlowPass::new_cached(device, cache)?;
+            let _tex = crate::passes::portrait_beauty::texture::TexturePass::new_cached(device, cache)?;
+            let _freq = crate::passes::portrait_beauty::FrequencyPass::new_cached(device, cache)?;
+            let _clar = crate::passes::portrait_beauty::clarity::ClarityPass::new_cached(device, cache)?;
+            Ok(())
+        })?;
+        count += 5;
+        ctx.mark_pipeline_cache_dirty();
+        Ok(count)
+    }
+
     pub(crate) fn export_registry(&mut self) -> (&mut LutRegistry, Option<[wgpu::Texture; 2]>) {
         let assets = self.assets.as_ref().map(|a| std::array::from_fn(|i| a[i].texture.clone()));
         (&mut self.registry, assets)
@@ -54,6 +103,7 @@ impl PortraitStage {
                 pool.recycle(asset);
             }
         }
+        self.skin_registry.clear(pool).expect("shrinking skin LUT reservation cannot fail");
         self.registry
             .clear(pool)
             .expect("shrinking LUT reservation cannot fail");
@@ -140,7 +190,7 @@ impl PortraitStage {
         let node = self.skin.as_ref().unwrap().prepare_for_format(
             ctx,
             pool,
-            &mut self.registry,
+            &mut self.skin_registry,
             params,
             SkinToneInputs {
                 masks: Some(SkinMasks {
@@ -157,11 +207,9 @@ impl PortraitStage {
         )?;
         batch.reserve_buffers(pool, std::mem::size_of::<crate::uniforms::skin::SkinToneUniform>() as u64)?;
         node.encode(&ctx.device, encoder.as_mut().unwrap(), input, &output)?;
-        // S4 borrows the full LUT set until SUBMIT. Drop the node before S6 can evict any asset.
-        ctx.queue.submit([encoder.take().unwrap().finish()]);
+        // S4/S6 own separate charged registries; these bindings survive the final frame submit.
         drop(node);
         ctx.check()?;
-        *encoder = Some(ctx.device.create_command_encoder(&Default::default()));
         pending.push(Pending {
             key,
             main: output.clone(),
@@ -203,9 +251,7 @@ impl PortraitStage {
             catchlight_horizontal: &scratch[1],
         };
         resources.upload_assets(&ctx.queue)?;
-        // write_texture must be submitted before any failed transaction can discard these leases.
-        ctx.queue.submit([]);
-        ctx.device.poll(wgpu::Maintain::Wait);
+        // Assets stay owned here; Core flushes deferred uploads before releasing any failed batch.
         ctx.check()?;
         self.assets = Some([batch.take(&acquired[0]), batch.take(&acquired[1])]);
         Ok(())
@@ -305,11 +351,9 @@ impl PortraitStage {
         )?;
         batch.reserve_buffers(pool, std::mem::size_of::<crate::uniforms::makeup::MakeupUniform>() as u64)?;
         node.encode(&ctx.device, encoder.as_mut().unwrap(), input, &output)?;
-        // The next frame may prepare S4 and mutate this same 8 MiB registry.
-        ctx.queue.submit([encoder.take().unwrap().finish()]);
+        // The next frame starts after final readback, so this registry cannot change mid-submit.
         drop(node);
         ctx.check()?;
-        *encoder = Some(ctx.device.create_command_encoder(&Default::default()));
         pending.push(Pending {
             key,
             main: output.clone(),

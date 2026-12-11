@@ -98,6 +98,7 @@ pub(crate) const FIELDS: &[(&str, Disposition)] = &[
     ("retouchTextured", Disposition::DeferredPhase2or3),
     ("retouchNeutralGray", Disposition::DeferredPhase2or3),
     ("retouchBlemish", Disposition::DeferredPhase2or3),
+    ("retouchBlemishLegacy", Disposition::DeferredPhase2or3),
     ("retouchAcne", Disposition::DeferredPhase2or3),
     ("retouchSpot", Disposition::DeferredPhase2or3),
     ("retouchBlemishTexture", Disposition::DeferredPhase2or3),
@@ -401,6 +402,7 @@ pub(crate) fn disposition(name: &str) -> Option<Disposition> {
         _ => base,
     }
 }
+#[cfg(test)]
 pub(crate) fn disposition_path(path: &str) -> Option<Disposition> {
     if path.starts_with("/crop/aspect/") {
         return Some(Disposition::LegacyNoOp(

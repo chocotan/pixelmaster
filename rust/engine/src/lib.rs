@@ -25,6 +25,7 @@ pub mod project;
 pub mod presets;
 mod parameter_document;
 pub mod decode;
+pub mod raw_decode_cache;
 pub mod native_wb_tables;
 pub mod hdr;
 pub mod profiles;
@@ -43,6 +44,7 @@ pub use render_types::*;
 pub use backend::RenderBackend;
 #[cfg(feature = "wgpu-backend")]
 pub use backend::WgpuBackend;
+pub use pm_gpu_engine::{default_gpu_cache_dir, PipelineCacheSlot};
 mod color_math;
 pub(crate) use color_math::calibration_matrix;
 mod encode;

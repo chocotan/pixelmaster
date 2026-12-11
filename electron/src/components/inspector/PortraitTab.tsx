@@ -18,6 +18,8 @@ import {
 import { applyFacialPreset, FACIAL_PRESETS } from '../../schema/facialPresets';
 import { LinkedPairSlider, ResetSlider, EditorSwitch } from '../ResetSlider';
 import { AccordionSection, ClearSectionIcon } from './InspectorCommon';
+import { BodySupportHint } from './BodySupportHint';
+import { useEditorStore } from '../../store/editorStore';
 
 interface PortraitTabProps {
   params: AdjustParams;
@@ -83,6 +85,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
     onParamsChange,
     onRunAiAnalysis,
   }) => {
+    const bodySupport = useEditorStore((state) => state.bodySupport);
     const [open, setOpen] = useState<Record<string, boolean>>({
       blemish: true,
       skin: true,
@@ -115,7 +118,11 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       [faceSubTab],
     );
 
-    const renderControl = (ctrl: PortraitControlDef): React.ReactNode => {
+    const renderControl = (ctrl: PortraitControlDef, parent: string): React.ReactNode => (
+      <div key={ctrl.key} data-feature-parent={parent}>{renderControlContent(ctrl)}</div>
+    );
+
+    const renderControlContent = (ctrl: PortraitControlDef): React.ReactNode => {
       const value = params[ctrl.key];
       const def = ctrl.defaultValue ?? 0;
       const min = ctrl.min ?? 0;
@@ -127,7 +134,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       if (ctrl.kind === 'skinPreset') {
         const selectedId = Math.round(params.skinTonePreset);
         return (
-          <div key={ctrl.key} className="py-1 space-y-1.5">
+          <div key={ctrl.key} data-feature-key={ctrl.key} data-feature-kind="preset" data-feature-value={selectedId} data-feature-label={ctrl.label} className="py-1 space-y-1.5">
             <div className="flex items-center justify-between text-[11px] text-pm-text-2">
               <span>{ctrl.label}</span>
               <span className="text-[10px] text-pm-text-3">
@@ -182,7 +189,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       if (ctrl.kind === 'hairColorPreset') {
         const selectedId = Math.round(params.hairColorPreset);
         return (
-          <div key={ctrl.key} className="py-1 space-y-1.5">
+          <div key={ctrl.key} data-feature-key={ctrl.key} data-feature-kind="preset" data-feature-value={selectedId} data-feature-label={ctrl.label} className="py-1 space-y-1.5">
             <div className="flex items-center justify-between text-[11px] text-pm-text-2">
               <span>{ctrl.label}</span>
               <span className="text-[10px] text-pm-text-3">
@@ -236,7 +243,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       if (ctrl.kind === 'eyelightPreset') {
         const selectedId = Math.round(params.eyelightPreset);
         return (
-          <div key={ctrl.key} className="py-1 space-y-1.5">
+          <div key={ctrl.key} data-feature-key={ctrl.key} data-feature-kind="preset" data-feature-value={selectedId} data-feature-label={ctrl.label} className="py-1 space-y-1.5">
             <div className="flex items-center justify-between text-[11px] text-pm-text-2">
               <span>{ctrl.label}</span>
               <span className="text-[10px] text-pm-text-3">
@@ -279,7 +286,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             </div>
             {selectedId > 0 && ctrl.children && (
               <div className="pl-2.5 border-l border-pm-border space-y-0.5">
-                {ctrl.children.map((child) => renderControl(child))}
+                {ctrl.children.map((child) => renderControl(child, ctrl.key))}
               </div>
             )}
           </div>
@@ -321,6 +328,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
               </label>
             </div>
             <ResetSlider
+              field="skinPickerAmount"
               label="吸管肤色统一"
               isAi
               value={params.skinPickerAmount}
@@ -340,7 +348,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
         const selectedId = Math.round(params[ctrl.key]);
         const amountKey = ctrl.amountKey;
         return (
-          <div key={ctrl.key} className="py-1 space-y-1.5">
+          <div key={ctrl.key} data-feature-key={ctrl.key} data-feature-kind="preset" data-feature-value={selectedId} data-feature-label={ctrl.label} className="py-1 space-y-1.5">
             <div className="flex items-center justify-between text-[11px] text-pm-text-2">
               <span>{ctrl.label}</span>
               <span className="text-[10px] text-pm-text-3">
@@ -395,6 +403,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
         return (
           <EditorSwitch
             key={ctrl.key}
+            field={ctrl.key}
             label={ctrl.label}
             hint={ctrl.hint}
             checked={value > 0.5}
@@ -409,7 +418,9 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
       return (
         <React.Fragment key={ctrl.key}>
           <SliderComp
+            field={ctrl.key}
             label={ctrl.label}
+            hint={ctrl.hint}
             isAi={ctrl.isAi}
             value={value}
             min={min}
@@ -422,9 +433,10 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             onToggleSubPanel={ctrl.subKey ? () => toggleSub(ctrl.subKey!) : undefined}
             onChange={(v, c) => onParamsChange({ ...params, [ctrl.key]: v }, c, ctrl.key)}
           />
+          <BodySupportHint feature={hasPhoto ? bodySupport?.features.find((feature) => feature.featureKey === ctrl.key) : undefined} />
           {hasChildren && subOpen && (
             <div className="pl-3 border-l border-pm-border">
-              {ctrl.children!.map((child) => renderControl(child))}
+              {ctrl.children!.map((child) => renderControl(child, ctrl.key))}
             </div>
           )}
         </React.Fragment>
@@ -454,7 +466,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
           {section.subGroups.map((group, gIdx) => (
             <React.Fragment key={group.title ?? gIdx}>
               {group.title && <SubGroupLabel title={group.title} first={gIdx === 0} />}
-              {group.controls.map((ctrl) => renderControl(ctrl))}
+              {group.controls.map((ctrl) => renderControl(ctrl, section.id))}
             </React.Fragment>
           ))}
         </AccordionSection>
@@ -462,7 +474,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
     };
 
     return (
-      <div className="flex flex-col">
+      <div data-acceptance-tab="portrait" className="flex flex-col">
         {/* Header + Role Selector + AI Analysis */}
         <div className="p-3 space-y-2.5 border-b border-pm-border">
           <div className="flex items-center justify-between gap-2">
@@ -561,12 +573,12 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             </div>
           }
         >
-          <div className="pb-2 mb-1.5 border-b border-pm-border space-y-1.5">
+          <div data-feature-parent="reshape" className="pb-2 mb-1.5 border-b border-pm-border space-y-1.5">
             <div className="flex items-center justify-between text-[10px] text-pm-text-3">
               <span>脸型预设</span>
               <span>{FACIAL_PRESETS.find((p) => p.id === facePresetId)?.label ?? '无'}</span>
             </div>
-            <div className="grid grid-cols-4 gap-1">
+            <div data-feature-key="facialPreset" data-feature-kind="preset" data-feature-value={facePresetId} data-feature-label="脸型预设" className="grid grid-cols-4 gap-1">
               {FACIAL_PRESETS.map((preset) => {
                 const active = facePresetId === preset.id;
                 return (
@@ -596,6 +608,7 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             </div>
             {facePresetId > 0 && (
               <ResetSlider
+                field="facialPresetStrength"
                 label="预设程度"
                 value={facePresetStrength}
                 min={0}
@@ -615,6 +628,8 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
               <button
                 key={t.id}
                 type="button"
+                data-acceptance-face-tab={t.id}
+                aria-pressed={faceSubTab === t.id}
                 onClick={() => setFaceSubTab(t.id)}
                 className={`py-1 rounded text-[11px] border transition ${
                   faceSubTab === t.id
@@ -627,10 +642,11 @@ export const PortraitTab: React.FC<PortraitTabProps> = React.memo(
             ))}
           </div>
 
-          <div className="space-y-0.5">{activeFaceTab.controls.map(renderControl)}</div>
+          <div className="space-y-0.5">{activeFaceTab.controls.map((ctrl) => renderControl(ctrl, `reshape:${faceSubTab}`))}</div>
 
           <div className="pt-1.5 mt-1 border-t border-pm-border">
             <EditorSwitch
+              field="symLiquify"
               label="对称液化"
               hint="自动对称修正左右脸颊与五官比例"
               checked={params.symLiquify > 0.5}

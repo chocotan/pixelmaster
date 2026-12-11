@@ -23,6 +23,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+const HOST_LIMIT_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
 pub(crate) struct State {
     budget: RawPublicationBudget,
     directory: Option<Arc<tempfile::TempDir>>,
@@ -34,6 +36,8 @@ pub(crate) struct State {
     loaded_model: Option<Arc<LoadedModel>>,
     input: Option<Arc<Input>>,
     accepted: Option<Accepted>,
+    replay: Vec<Accepted>,
+    proxy_cache: Option<Box<dyn std::any::Any + Send + Sync>>,
     sequence: u64,
     next_request: u64,
 }
@@ -42,7 +46,7 @@ impl Default for State {
         Self {
             // Caller-wide limits, not invented model memory or another GPU pool.
             budget: RawPublicationBudget {
-                host: RawHostBudget::new(3 * 1024 * 1024 * 1024),
+                host: RawHostBudget::new(HOST_LIMIT_BYTES),
                 disk: RawDiskQuota::new(16 * 1024 * 1024 * 1024),
             },
             directory: None,
@@ -51,12 +55,41 @@ impl Default for State {
             loaded_model: None,
             input: None,
             accepted: None,
+            replay: Vec::new(),
+            proxy_cache: None,
             sequence: 0,
             next_request: 1,
         }
     }
 }
 impl State {
+    pub(crate) fn attach_external_disk_budget(
+        &self,
+        external: Arc<dyn pm_render_contract::gpu_budget::ExternalDiskBudget>,
+    ) {
+        self.budget.disk.attach_external(external);
+    }
+    /// Truly unload any idle CUDA/CPU RawNIND ORT session before bounded export.
+    /// Bounded export only reads sealed F32 spools and never runs NN; dropping the ORT session
+    /// frees its real VRAM and releases its `RawSessionMemory` external reservation on the 384 MiB pool.
+    pub(crate) fn unload_idle_model_for_export(&mut self) {
+        if let Some(loaded) = self.loaded_model.take() {
+            loaded.executor.lock().unwrap_or_else(|p| p.into_inner()).take();
+            loaded.reservation.release_after_model_unload();
+        }
+        if let Some(input) = &self.input {
+            input.owners.model.lock().unwrap_or_else(|p| p.into_inner()).take();
+            input.owners._session.reservation.release_after_model_unload();
+        }
+        if let Some(accepted) = &self.accepted {
+            accepted.input.owners.model.lock().unwrap_or_else(|p| p.into_inner()).take();
+            accepted.input.owners._session.reservation.release_after_model_unload();
+        }
+        for r in &self.replay {
+            r.input.owners.model.lock().unwrap_or_else(|p| p.into_inner()).take();
+            r.input.owners._session.reservation.release_after_model_unload();
+        }
+    }
     pub(crate) fn export_budget(&self) -> RawPublicationBudget {
         self.budget.clone()
     }
@@ -93,6 +126,8 @@ impl State {
     }
     pub(crate) fn reset_for_photo(&mut self) {
         self.accepted = None;
+        self.replay.clear();
+        self.proxy_cache = None;
         self.input = None;
         self.original = None;
         // Budgets outlive photo resets: old readers still own their actual leases.
@@ -181,7 +216,7 @@ impl SourceReader for OriginalView {
     }
 }
 struct LoadedModel {
-    executor: Arc<Mutex<RawNindDenoise>>,
+    executor: Arc<Mutex<Option<RawNindDenoise>>>,
     weights: FilePin,
     runtime_file: FilePin,
     identity: serde_json::Value,
@@ -191,7 +226,7 @@ struct LoadedModel {
 }
 struct Owners {
     raw: pm_engine::raw::BayerRaw,
-    model: Arc<Mutex<RawNindDenoise>>,
+    model: Arc<Mutex<Option<RawNindDenoise>>>,
     _session: Arc<LoadedModel>,
 }
 struct Input {

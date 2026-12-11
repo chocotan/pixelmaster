@@ -66,6 +66,7 @@ export const LocalMaskAdjustPanel: React.FC<LocalMaskAdjustPanelProps> = React.m
     return (
       <ResetSlider
         key={ctrl.id}
+        field={ctrl.id}
         label={ctrl.label}
         value={activeValues[key] ?? ctrl.defaultValue}
         min={ctrl.min}
@@ -81,7 +82,7 @@ export const LocalMaskAdjustPanel: React.FC<LocalMaskAdjustPanelProps> = React.m
   };
 
   return (
-    <div className="pt-2 border-t border-pm-border -mx-3">
+    <div data-acceptance-tab="local" data-local-record={record} className="pt-2 border-t border-pm-border -mx-3">
       <div className="flex items-center justify-between px-3 pb-2 border-b border-pm-border">
         <span className="text-[11px] font-medium text-pm-text-1 truncate">
           局部调节 · {describeRecordName(record)}

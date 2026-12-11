@@ -2,6 +2,7 @@ use super::*;
 use crate::{uniforms::{beauty::BeautyParams, color::ColorSidecars, denoise::DenoiseParams, geometry::GeometryParams, RenderParams}, SourceEncoding, WgpuRenderEngine};
 pub(super) fn setup() -> (WgpuRenderEngine, RenderParams, PortraitParams) {
     let engine = WgpuRenderEngine::new().unwrap();
+    engine.inner.lock().unwrap().pool = crate::texture_pool::TexturePool::new(crate::texture_pool::DEFAULT_TEXTURE_BUDGET);
     let pixels: Vec<_> = (0..127*97).flat_map(|i| {
         [0.15+(i%31) as f32/100.,0.08+(i%19) as f32/130.,0.04+(i%13) as f32/140.,[0.,0.5,1.][i%3]]
             .into_iter().flat_map(|v|half::f16::from_f32(v).to_le_bytes())
@@ -44,12 +45,43 @@ fn complete_s3_core_is_ordered_cached_and_roi_is_a_global_gpu_crop() {
     render(&engine,&p,&portrait,None).unwrap();
     assert!(engine.graph_stats().unwrap().dirty.contains(NodeId::PortraitBeauty));
     assert!(!engine.graph_stats().unwrap().dirty.contains(NodeId::DenoiseDehaze));
+    assert!(!engine.graph_stats().unwrap().dirty.contains(NodeId::PortraitReferences),"slider edits must not rebuild pyramid/Hessian/pouch references");
+    assert!(engine.inner.lock().unwrap().pool.reuse_count()>0,"S3 scratch must return to the pool");
     let before=render(&engine,&p,&portrait,None).unwrap().rgba;
     engine.trim_vram(true).unwrap();
     assert_eq!(render(&engine,&p,&portrait,None).unwrap().rgba,before);
     assert!(engine.peak_gpu_bytes().unwrap()<=crate::texture_pool::DEFAULT_TEXTURE_BUDGET);
     engine.context.check().unwrap();
 }
+#[test]
+#[ignore="GPU; exact SourceWindow/global sampling parity at narrow and wide S0 boundaries"]
+fn source_windows_preserve_full_canvas_sampling_in_f16_and_f32() {
+    for encoding in [SourceEncoding::LinearSrgb,SourceEncoding::GammaSrgb] {
+        let (engine,mut params,_)=setup();
+        if encoding==SourceEncoding::GammaSrgb {
+            let pixels:Vec<_>=(0..127*97).flat_map(|i|[0.15+(i%31) as f32/100.,0.08+(i%19) as f32/130.,0.04+(i%13) as f32/140.,1.]
+                .into_iter().flat_map(|v|half::f16::from_f32(v).to_le_bytes())).collect();
+            engine.load_source(127,97,&pixels,encoding).unwrap();
+            engine.set_face_mask_rgba(1,1,&[255,0,0,255]).unwrap();
+        }
+        params.denoise.luminance_amount=0.;params.denoise.chroma_amount=0.;params.denoise.dehaze=0.;
+        params.geometry.distortion=21.;params.geometry.keystone_vertical=-17.;
+        params.geometry.crop_affine=Some([110.,6.,4.,-5.,90.,7.]);
+        for whiten in [0.,17.] {
+            let mut portrait=PortraitParams::default();portrait.skin.whiten=whiten;
+            let full=render(&engine,&params,&portrait,None).unwrap().rgba;
+            params.geometry.tile_origin=[17,13];
+            let region=render(&engine,&params,&portrait,Some([17,13,83,61])).unwrap();
+            let mut expected=Vec::new();
+            for y in 13..74 {let start=(y*127+17)*4;expected.extend_from_slice(&full[start..start+83*4]);}
+            assert_eq!(region.rgba.len(),expected.len());
+            let mismatch=region.rgba.iter().zip(&expected).position(|(a,b)|a!=b);
+            assert!(mismatch.is_none(),"ROI changed global sampling for {encoding:?}, whiten={whiten}, first differing byte={mismatch:?}");
+            params.geometry.tile_origin=[0,0];
+        }
+    }
+}
+
 #[test]
 #[ignore="GPU; S3 body semantics and complete allocation failures publish no graph"]
 fn complete_s3_failure_preserves_the_last_graph_and_releases_reservations() {
@@ -70,5 +102,18 @@ fn complete_s3_failure_preserves_the_last_graph_and_releases_reservations() {
     assert_eq!(engine.graph_stats().unwrap().dispatches,0);
     engine.inner.lock().unwrap().pool.reserve_pipeline_assets(previous).unwrap();
     assert_eq!(render(&engine,&p,&portrait,None).unwrap().rgba,before);
+    engine.context.check().unwrap();
+}
+#[test]
+#[ignore="GPU; zoomed S3 ROI on >25MP source runs bounded local window without envelope rejection"]
+fn zoomed_s3_on_large_canvas_renders_bounded_local_window() {
+    let (engine, mut p, portrait) = setup();
+    // Simulate a 4688x3000 (>25MP / >4096w) photo rendering a zoomed 64x48 viewport ROI
+    // backed by the 127x97 test source (S1 normalizes coordinates via canvas_size/full_size).
+    p.geometry.canvas_size = [4688, 3000];
+    p.geometry.tile_origin = [1200, 900];
+    let frame = render(&engine, &p, &portrait, Some([1200, 900, 64, 48])).unwrap();
+    assert_eq!((frame.width, frame.height), (64, 48));
+    assert_eq!(frame.rgba.len(), 64 * 48 * 4);
     engine.context.check().unwrap();
 }

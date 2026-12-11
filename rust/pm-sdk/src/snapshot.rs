@@ -22,10 +22,185 @@ thread_local! { static ANALYSIS_PAYLOAD_WALKS: std::cell::Cell<usize> = const { 
 pub(crate) fn analysis_payload_walks() -> usize {
     ANALYSIS_PAYLOAD_WALKS.with(|count| count.get())
 }
+struct HashWriter<'a>(&'a mut DefaultHasher);
+impl std::fmt::Write for HashWriter<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn mix_bytes(hasher: &mut DefaultHasher, bytes: &[u8]) {
+    hasher.write_usize(bytes.len());
+    if bytes.len() <= 4096 {
+        hasher.write(bytes);
+        return;
+    }
+    // Fold large pixel/mask banks in 64-bit words so multi-hundred-MB analyses hash in ~10ms
+    // instead of multi-second SipHash/Debug formatting.
+    const K: u64 = 0x517cc1b727220a95;
+    let mut acc = bytes.len() as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_le_bytes(chunk.try_into().expect("8-byte chunk"));
+        acc = (acc.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    let mut tail = [0u8; 8];
+    let rem = chunks.remainder();
+    tail[..rem.len()].copy_from_slice(rem);
+    acc = (acc.rotate_left(5) ^ u64::from_le_bytes(tail)).wrapping_mul(K);
+    hasher.write_u64(acc);
+}
+
+fn hash_opt_bytes(hasher: &mut DefaultHasher, bytes: Option<&[u8]>) {
+    match bytes {
+        None => hasher.write_u8(0),
+        Some(slice) => {
+            hasher.write_u8(1);
+            mix_bytes(hasher, slice);
+        }
+    }
+}
+
+fn hash_f32_slice(hasher: &mut DefaultHasher, values: &[f32]) {
+    hasher.write_usize(values.len());
+    const K: u64 = 0x517cc1b727220a95;
+    let mut acc = values.len() as u64;
+    let mut chunks = values.chunks_exact(2);
+    for pair in &mut chunks {
+        let word = (pair[0].to_bits() as u64) | ((pair[1].to_bits() as u64) << 32);
+        acc = (acc.rotate_left(5) ^ word).wrapping_mul(K);
+    }
+    if let [last] = chunks.remainder() {
+        acc = (acc.rotate_left(5) ^ (last.to_bits() as u64)).wrapping_mul(K);
+    }
+    hasher.write_u64(acc);
+}
+
+fn hash_flow_vec(hasher: &mut DefaultHasher, flows: &[Option<pm_ai::face_flow::FaceFlowField>]) {
+    hasher.write_usize(flows.len());
+    for entry in flows {
+        match entry {
+            None => hasher.write_u8(0),
+            Some(f) => {
+                hasher.write_u8(1);
+                hasher.write_u32(f.width);
+                hasher.write_u32(f.height);
+                for v in f.flow_from_source {
+                    hasher.write_u32(v.to_bits());
+                }
+                for v in f.source_from_flow_rot {
+                    hasher.write_u32(v.to_bits());
+                }
+                hash_f32_slice(hasher, &f.primary_xy);
+                hash_f32_slice(hasher, &f.subtle_xy);
+            }
+        }
+    }
+}
+
+fn hash_body_field(hasher: &mut DefaultHasher, field: &pm_ai::body_shaping_v1::BodyShapingFlowField) {
+    hasher.write_u32(field.width);
+    hasher.write_u32(field.height);
+    hasher.write_i64(field.condition);
+    hash_f32_slice(hasher, &field.flow_from_source);
+    hash_f32_slice(hasher, &field.source_from_flow);
+    hash_f32_slice(hasher, &field.interleaved_xy);
+}
+
+type AnalysisPayloadKeys = Vec<(std::sync::Weak<PhotoAnalysis>, String)>;
+static ANALYSIS_PAYLOAD_KEYS: std::sync::OnceLock<std::sync::Mutex<AnalysisPayloadKeys>> =
+    std::sync::OnceLock::new();
+
+fn cached_analysis_payload_key(analysis: &PhotoAnalysis) -> Option<String> {
+    let mut keys = ANALYSIS_PAYLOAD_KEYS.get_or_init(Default::default)
+        .lock().unwrap_or_else(|p| p.into_inner());
+    keys.retain(|(owner, _)| owner.strong_count() > 0);
+    keys.iter().find_map(|(owner, key)| {
+        owner.upgrade().filter(|a| std::ptr::eq(a.as_ref(), analysis)).map(|_| key.clone())
+    })
+}
+
+/// Weak ownership prevents in-place Arc mutation and address reuse without retaining pixel banks.
+pub(crate) fn analysis_payload_key_for_handle(analysis: &Arc<PhotoAnalysis>) -> String {
+    if let Some(key) = cached_analysis_payload_key(analysis) {
+        return key;
+    }
+    let key = compute_analysis_payload_key(analysis);
+    let mut keys = ANALYSIS_PAYLOAD_KEYS.get_or_init(Default::default)
+        .lock().unwrap_or_else(|p| p.into_inner());
+    if keys.len() >= 16 { keys.remove(0); }
+    keys.push((Arc::downgrade(analysis), key.clone()));
+    key
+}
+
 pub(crate) fn analysis_payload_key(analysis: &PhotoAnalysis) -> String {
+    cached_analysis_payload_key(analysis).unwrap_or_else(|| compute_analysis_payload_key(analysis))
+}
+
+fn compute_analysis_payload_key(analysis: &PhotoAnalysis) -> String {
     #[cfg(test)]
     ANALYSIS_PAYLOAD_WALKS.with(|count| count.set(count.get() + 1));
-    content_key(analysis)
+    let mut hasher = DefaultHasher::new();
+    write!(&mut HashWriter(&mut hasher), "{:?}", analysis.context)
+        .expect("hash writer cannot fail");
+    hasher.write_u32(analysis.source_width);
+    hasher.write_u32(analysis.source_height);
+    hasher.write_u32(analysis.proxy_width);
+    hasher.write_u32(analysis.proxy_height);
+    hasher.write_u32(analysis.person_count);
+    for slot in analysis.slot_faces {
+        hasher.write_i32(slot);
+    }
+    hash_opt_bytes(&mut hasher, analysis.face_mask_rgba.as_deref());
+    hash_opt_bytes(&mut hasher, analysis.local_tone_bank.as_deref());
+    hasher.write_usize(analysis.retouch_patches.len());
+    for patch in &analysis.retouch_patches {
+        for coord in patch.source_rect {
+            hasher.write_u32(coord);
+        }
+        mix_bytes(&mut hasher, &patch.rgba);
+    }
+    for preview in &analysis.person_previews {
+        hash_opt_bytes(&mut hasher, preview.as_deref());
+    }
+    hash_flow_vec(&mut hasher, &analysis.face_flows);
+    hash_flow_vec(&mut hasher, &analysis.face_smooth_flows);
+    hash_flow_vec(&mut hasher, &analysis.body_slim_flows);
+    hasher.write_usize(analysis.body_shaping_materials.len());
+    for material in &analysis.body_shaping_materials {
+        hasher.write_usize(material.pose_index);
+        hash_f32_slice(&mut hasher, &material.source_bbox);
+        hash_f32_slice(&mut hasher, &material.proxy_bbox);
+        hasher.write_u8(u8::from(material.normal_condition.is_some()));
+        if let Some(condition) = material.normal_condition {
+            hasher.write_u8(condition);
+        }
+        hasher.write_u8(u8::from(material.base_fields.is_some()));
+        if let Some(fields) = &material.base_fields {
+            for field in fields { hash_body_field(&mut hasher, field); }
+        }
+        hasher.write_usize(material.feedback_scopes.len());
+        for feedback in &material.feedback_scopes {
+            hasher.write_usize(feedback.key.pose_indices.len());
+            for &index in &feedback.key.pose_indices { hasher.write_usize(index); }
+            mix_bytes(&mut hasher, &feedback.key.condition_codes);
+            mix_bytes(&mut hasher, feedback.key.source_rgb_sha256.as_bytes());
+            mix_bytes(&mut hasher, feedback.stage_rgb_sha256.as_bytes());
+            hash_body_field(&mut hasher, &feedback.field);
+        }
+        hasher.write_u8(u8::from(material.local_mask.is_some()));
+        if let Some(mask) = &material.local_mask {
+            hasher.write_u32(mask.width);
+            hasher.write_u32(mask.height);
+            hasher.write_u32(mask.source_width);
+            hasher.write_u32(mask.source_height);
+            hash_f32_slice(&mut hasher, &mask.roi_origin);
+            hash_f32_slice(&mut hasher, &mask.source_from_mask);
+            mix_bytes(&mut hasher, &mask.encoded_labels);
+        }
+    }
+    format!("{:016x}", hasher.finish())
 }
 
 /// Retains the exact immutable analysis handle as well as the public scoped readout.
@@ -95,5 +270,127 @@ impl Session {
             "stale SDK-owned revision witness"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "snapshot/warp_performance_tests.rs"]
+mod warp_performance_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_ai::{body_shaping_local_v1::LocalBodyShapingMask, body_shaping_materials::{BodyShapingPersonMaterial, ScopedBodyFeedback}, body_shaping_scene::SceneKey, body_shaping_v1::BodyShapingFlowField};
+
+    pub(super) fn analysis() -> PhotoAnalysis {
+        let fields = || std::array::from_fn(|condition| BodyShapingFlowField {
+            width: 256, height: 256, condition: condition as i64,
+            flow_from_source: [1.0, 0.0, 0.25, 0.0, 1.0, 0.25],
+            source_from_flow: [1.0, 0.0, 0.0, 1.0],
+            interleaved_xy: vec![0.12345679; 256 * 256 * 2],
+        });
+        PhotoAnalysis {
+            context: Default::default(), source_width: 640, source_height: 480,
+            proxy_width: 320, proxy_height: 240, person_count: 0,
+            face_mask_rgba: None, local_tone_bank: None, retouch_patches: Vec::new(),
+            slot_faces: [-1; 4], person_previews: std::array::from_fn(|_| None),
+            face_flows: Vec::new(), face_smooth_flows: Vec::new(), body_slim_flows: Vec::new(),
+            body_shaping_materials: vec![BodyShapingPersonMaterial {
+                pose_index: 0, source_bbox: [1.0, 2.0, 101.0, 202.0], proxy_bbox: [0.5, 1.0, 50.5, 101.0],
+                normal_condition: None,
+                base_fields: Some(fields()), feedback_scopes: vec![ScopedBodyFeedback {
+                    key: SceneKey { pose_indices: vec![0], condition_codes: vec![2], source_rgb_sha256: "a".repeat(64) },
+                    stage_rgb_sha256: "b".repeat(64), field: fields()[2].clone(),
+                }],
+                local_mask: Some(LocalBodyShapingMask {
+                    width: 2, height: 3, source_width: 640, source_height: 480,
+                    encoded_labels: vec![0, 10, 50, 60, 90, 100],
+                    roi_origin: [1.0, 2.0], source_from_mask: [50.0, 66.66667],
+                }),
+            }],
+        }
+    }
+
+    fn changed_key(original: &PhotoAnalysis, mutate: impl FnOnce(&mut PhotoAnalysis)) {
+        let mut changed = original.clone();
+        mutate(&mut changed);
+        assert_ne!(analysis_payload_key(original), analysis_payload_key(&changed));
+    }
+
+    #[test]
+    fn body_material_snapshot_hash_covers_all_conditions_components_and_matrices() {
+        let original = analysis();
+        assert_eq!(analysis_payload_key(&original), analysis_payload_key(&original.clone()));
+        for feedback in [false, true] {
+            for condition in 0..if feedback { 1 } else { 3 } {
+                let change_field = |mutate: &dyn Fn(&mut BodyShapingFlowField)| {
+                    changed_key(&original, |analysis| {
+                        let material = &mut analysis.body_shaping_materials[0];
+                        let field = if feedback { &mut material.feedback_scopes[0].field }
+                            else { &mut material.base_fields.as_mut().unwrap()[condition] };
+                        mutate(field);
+                    });
+                };
+                for index in [0, 1, 256 * 256 * 2 - 2, 256 * 256 * 2 - 1] {
+                    change_field(&|field| field.interleaved_xy[index] += 0.00001);
+                }
+                for index in 0..6 {
+                    change_field(&|field| field.flow_from_source[index] += 0.125);
+                }
+                for index in 0..4 {
+                    change_field(&|field| field.source_from_flow[index] += 0.125);
+                }
+                change_field(&|field| field.condition += 1);
+                change_field(&|field| field.width += 1);
+                change_field(&|field| field.height += 1);
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_body_condition_snapshot_hash_distinguishes_absent_zero_and_one() {
+        let mut original = analysis();
+        for condition in [None, Some(0), Some(1)] {
+            original.body_shaping_materials[0].normal_condition = condition;
+            for other in [None, Some(0), Some(1)] {
+                if other != condition {
+                    changed_key(&original, |a| a.body_shaping_materials[0].normal_condition = other);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn body_material_snapshot_hash_covers_source_geometry_labels_and_optional_states() {
+        let original = analysis();
+        changed_key(&original, |a| a.body_shaping_materials.clear());
+        changed_key(&original, |a| a.body_shaping_materials[0].pose_index += 1);
+        changed_key(&original, |a| a.body_shaping_materials[0].base_fields = None);
+        changed_key(&original, |a| a.body_shaping_materials[0].feedback_scopes.clear());
+        changed_key(&original, |a| a.body_shaping_materials[0].feedback_scopes[0].key.pose_indices[0] = 1);
+        changed_key(&original, |a| a.body_shaping_materials[0].feedback_scopes[0].key.pose_indices.push(1));
+        changed_key(&original, |a| a.body_shaping_materials[0].feedback_scopes[0].key.condition_codes[0] = 0);
+        changed_key(&original, |a| a.body_shaping_materials[0].feedback_scopes[0].key.condition_codes.clear());
+        changed_key(&original, |a| a.body_shaping_materials[0].feedback_scopes[0].key.source_rgb_sha256 = "c".repeat(64));
+        changed_key(&original, |a| a.body_shaping_materials[0].feedback_scopes[0].stage_rgb_sha256 = "c".repeat(64));
+        changed_key(&original, |a| a.body_shaping_materials[0].local_mask = None);
+        for index in 0..4 {
+            changed_key(&original, |a| a.body_shaping_materials[0].source_bbox[index] += 1.0);
+            changed_key(&original, |a| a.body_shaping_materials[0].proxy_bbox[index] += 1.0);
+        }
+        let change_mask = |mutate: &dyn Fn(&mut LocalBodyShapingMask)| {
+            changed_key(&original, |a| mutate(a.body_shaping_materials[0].local_mask.as_mut().unwrap()));
+        };
+        for index in 0..6 {
+            change_mask(&|mask| mask.encoded_labels[index] = (mask.encoded_labels[index] + 10) % 110);
+        }
+        for axis in 0..2 {
+            change_mask(&|mask| mask.roi_origin[axis] += 1.0);
+            change_mask(&|mask| mask.source_from_mask[axis] += 1.0);
+        }
+        change_mask(&|mask| mask.width += 1);
+        change_mask(&|mask| mask.height += 1);
+        change_mask(&|mask| mask.source_width += 1);
+        change_mask(&|mask| mask.source_height += 1);
     }
 }

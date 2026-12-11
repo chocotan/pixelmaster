@@ -59,8 +59,9 @@ fn actual_nn_postguard_rejects_cancel_reset_then_reuses_real_session() -> Result
         .context("retained actual NN input")?
         .clone();
     let model = pending.owners.model.lock().unwrap();
-    let attempts = model.execution_stats().attempts();
-    let session = model.identity().load_session_id();
+    let model_ref = model.as_ref().unwrap();
+    let attempts = model_ref.execution_stats().attempts();
+    let session = model_ref.identity().load_session_id();
     ensure!(
         attempts == 4,
         "expected three existing calibration calls and one actual inference"
@@ -88,11 +89,12 @@ fn actual_nn_postguard_rejects_cancel_reset_then_reuses_real_session() -> Result
         "public snapshot differs from exact accepted lineage/session"
     );
     let model = pending.owners.model.lock().unwrap();
+    let model_ref = model.as_ref().unwrap();
     ensure!(
-        model.execution_stats().attempts() == attempts + 1,
+        model_ref.execution_stats().attempts() == attempts + 1,
         "retry did not reuse the same loaded session"
     );
-    let final_attempts = model.execution_stats().attempts();
+    let final_attempts = model_ref.execution_stats().attempts();
     drop(model);
     // Actual sidecar publication changes aux/tensor; amount reuse runs no additional NN.
     sdk.engine
@@ -112,6 +114,8 @@ fn actual_nn_postguard_rejects_cancel_reset_then_reuses_real_session() -> Result
             .owners
             .model
             .lock()
+            .unwrap()
+            .as_ref()
             .unwrap()
             .execution_stats()
             .attempts()

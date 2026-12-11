@@ -1,0 +1,50 @@
+{
+  "schema": "pm_body_shaping_acceptance_v1",
+  "frozen_before_formal_training": true,
+  "source_counts": {
+    "minimum_train_sources": 10000,
+    "target_train_sources": 30000,
+    "minimum_val_sources": 1500,
+    "minimum_test_sources": 1500,
+    "variants_increase_source_count": false
+  },
+  "flow": {
+    "unit": "pixel256",
+    "all_conditions_must_pass": true,
+    "maximum_EPE": 0.015,
+    "active_threshold": 0.05,
+    "maximum_active_EPE": 0.05,
+    "minimum_active_improvement_over_identity": 0.7,
+    "maximum_pixel_P95_EPE": 0.08,
+    "condition_difference_active_threshold": 0.05,
+    "maximum_condition_difference_error_ratio": 0.3,
+    "nonfinite_values_allowed": 0
+  },
+  "photo": {
+    "metric_input": "original source pixels; float RGB01 before display resizing or uint8 output rounding",
+    "reference": "CPU teacher raw flow with native512 cubic projection; common bicubic photograph sampler",
+    "student": "own portable inputs and deployed flow projection; same common bicubic photograph sampler",
+    "maximum_mean_absolute_RGB255": 0.5,
+    "maximum_pixel_P99_absolute_RGB255": 4.0,
+    "original_native_special_sampler_equivalence_claimed": false
+  },
+  "local": {
+    "minimum_mIoU": 0.85,
+    "minimum_combined_class5_6_IoU": 0.85,
+    "minimum_class5_IoU": 0.8,
+    "minimum_class6_IoU": 0.8,
+    "class0_is_full_person_background": false
+  },
+  "onnx": {
+    "precision": "float32",
+    "reference": "same own trained PyTorch checkpoint on CPU",
+    "maximum_absolute_error": 0.0001,
+    "all_conditions_and_nontrivial_inputs_required": true
+  },
+  "release": {
+    "raw_flow_metrics_do_not_qualify_all_local_geometry": true,
+    "two_full_comparison_sheets_required": true,
+    "manual_geometry_and_mask_qualification_required": true,
+    "teacher_gpu_cpu_strict_equivalence_failure_must_remain_reported": true
+  }
+}

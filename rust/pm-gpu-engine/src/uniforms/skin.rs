@@ -149,7 +149,13 @@ impl SkinToneParams {
             local_mask: [0; 4],
             translucency_hsl: [tr.2[0], tr.2[1], tr.2[2], 0.0],
             preset_hsl: [[0.0; 4]; 8],
-            curve_rows: [tr.0 as u32, tr.1 as u32, 0, 0],
+            // Strength is unsigned; retain LUT direction in both core and standalone node keys.
+            curve_rows: [
+                tr.0 as u32,
+                tr.1 as u32,
+                0,
+                u32::from(self.temperature < 0.0) | (u32::from(self.tint < 0.0) << 1),
+            ],
         };
         const PRESETS: [[[f32; 3]; 3]; 8] = [
             [[5., 15., -3.], [1., -15., 13.], [0., -10., 8.]],
@@ -249,7 +255,7 @@ pub struct SkinToneUniform {
     pub local_mask: [u32; 4],
     pub translucency_hsl: [f32; 4],
     pub preset_hsl: [[f32; 4]; 8],
-    /// Brightness row, contrast row, output precision/cache discriminator (0=F16,1=F32), reserved.
+    /// Brightness row, contrast row, output precision (0=F16,1=F32), LUT direction bits (cold/green).
     pub curve_rows: [u32; 4],
 }
 unsafe impl bytemuck::Zeroable for SkinToneUniform {}

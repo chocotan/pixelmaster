@@ -9,6 +9,7 @@ struct Slot {
 pub struct StagingRing {
     slots: [Option<Slot>; 2],
     next: usize,
+    readback_ms_total: f64,
 }
 
 /// Four-byte compatibility wrapper; this does not infer an export format.
@@ -161,6 +162,7 @@ impl StagingRing {
                 depth_or_array_layers: 1,
             },
         );
+        let readback_started=std::time::Instant::now();
         queue.submit(Some(encoder.finish()));
         let slice = slot.buffer.slice(..size);
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -177,10 +179,13 @@ impl StagingRing {
         }
         drop(mapped);
         slot.buffer.unmap();
+        self.readback_ms_total += readback_started.elapsed().as_secs_f64()*1000.0;
         ensure!(bytes.len() == layout.output, "incomplete GPU readback");
         Ok(bytes)
     }
 
+    /// Includes waiting for submitted GPU execution, mapping and the bit-preserving host copy.
+    pub fn readback_ms_total(&self)->f64 {self.readback_ms_total}
     pub fn trim(&mut self) {
         self.slots = [None, None];
     }

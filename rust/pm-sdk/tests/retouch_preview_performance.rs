@@ -6,12 +6,12 @@ use std::{
 };
 
 #[test]
-#[ignore = "requires local retouch artifacts, worker, ORT and PM_RETOUCH_PERFORMANCE_OUTPUT"]
+#[ignore = "requires local retouch artifacts, a compatible wgpu device, ORT and PM_RETOUCH_PERFORMANCE_OUTPUT"]
 fn large_source_previews_reuse_small_endpoints_across_sliders_and_comparison() -> anyhow::Result<()>
 {
     let root = PathBuf::from(std::env::var("PM_RETOUCH_PERFORMANCE_OUTPUT")?);
     std::fs::create_dir_all(&root)?;
-    let mut config = SdkConfig::from_environment();
+    let mut config = SdkConfig::from_environment()?;
     config.backend = Backend::Cpu;
     config.cache_dir = None;
     let mut session = Session::new(config)?;

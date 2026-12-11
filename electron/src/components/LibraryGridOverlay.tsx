@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import { FolderOpen, Image as ImageIcon, ImagePlus, Star, Trash2 } from 'lucide-react';
 import type { PhotoMetaState, PhotoRecord } from '../types/editor';
+import { computeGridWindow, type ThumbnailWindowRequest } from '../state/thumbnailViewport';
 import { pathBasename } from '../utils/platform';
 
 interface LibraryGridOverlayProps {
@@ -14,6 +15,7 @@ interface LibraryGridOverlayProps {
   onAddFolder: () => void;
   onRemovePhoto: (idx: number) => void;
   onSetPhotoMeta: (photoPath: string, patch: Partial<PhotoMetaState>) => void;
+  onVisiblePathsChange?: (window: ThumbnailWindowRequest) => void;
 }
 
 export const LibraryGridOverlay: React.FC<LibraryGridOverlayProps> = ({
@@ -27,9 +29,43 @@ export const LibraryGridOverlay: React.FC<LibraryGridOverlayProps> = ({
   onAddFolder,
   onRemovePhoto,
   onSetPhotoMeta,
+  onVisiblePathsChange,
 }) => {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const orderedPaths = useMemo(() => photos.map((p) => p.path), [photos]);
+
+  useEffect(() => {
+    if (!onVisiblePathsChange) return;
+    const el = scrollRef.current;
+    const emit = () => {
+      const scrollTop = el?.scrollTop ?? 0;
+      const clientHeight = el?.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 800);
+      const clientWidth = el?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1200);
+      onVisiblePathsChange(computeGridWindow(orderedPaths, scrollTop, clientHeight, clientWidth - 48, 190, 200, 14, 1));
+    };
+    let raf = 0;
+    const scheduleEmit = () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        emit();
+      });
+    };
+    emit();
+    if (!el) return () => onVisiblePathsChange({ visiblePaths: [], neighborPaths: [] });
+    el.addEventListener('scroll', scheduleEmit, { passive: true });
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(scheduleEmit) : null;
+    ro?.observe(el);
+    return () => {
+      el.removeEventListener('scroll', scheduleEmit);
+      ro?.disconnect();
+      if (raf) cancelAnimationFrame(raf);
+      onVisiblePathsChange({ visiblePaths: [], neighborPaths: [] });
+    };
+  }, [onVisiblePathsChange, orderedPaths]);
+
   return (
-    <div className="flex-1 bg-pm-surface-0 overflow-y-auto p-6 select-none">
+    <div ref={scrollRef} className="flex-1 bg-pm-surface-0 overflow-y-auto p-6 select-none">
       <div className="max-w-7xl mx-auto space-y-5">
         <div className="flex items-center justify-between">
           <div>

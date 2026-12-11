@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) fn stage_matches(stage: &Option<Stage>, upstream: &[f32]) -> bool {
-    stage.as_ref().is_some_and(|s| s.upstream == upstream)
+    stage.as_ref().is_some_and(|s| s.quality == StageQuality::Exact && s.upstream == upstream)
 }
 
 /// Apply a single full-frame tiled stage onto `source` at pixel-channel `offset`,
@@ -120,9 +120,10 @@ pub(super) fn apply_single_stage_mem(
     }
     if strict_upstream {
         let st = stage.as_ref().context("missing retouch stage endpoint")?;
-        let expected = feature_upstream_for_view(strengths, sub.wocan_keep, stage_idx, view);
+        let expected =
+            feature_upstream_for_view_mode(strengths, sub.wocan_keep, stage_idx, view, true);
         anyhow::ensure!(
-            st.upstream == expected,
+            st.quality == StageQuality::Exact && st.upstream == expected,
             "stale downstream retouch endpoint"
         );
     }
@@ -136,6 +137,8 @@ pub(super) fn apply_single_stage_mem(
     {
         apply_sparse_patches(rgb, width, stage_idx, patches, degree, sub);
         Ok(())
+    } else if matches!(stage.as_ref().map(|s| &s.data), Some(StageData::Gpu512(_))) {
+        anyhow::bail!("unmaterialized Gpu512 retouch stage");
     } else {
         anyhow::bail!("missing retouch stage endpoint");
     }
@@ -173,7 +176,7 @@ pub(super) fn apply_full_stages_inner(
             let st = stages[i].as_ref().context("missing retouch stage endpoint")?;
             let expected = stage_upstream(strengths, i);
             anyhow::ensure!(
-                st.upstream.as_slice() == expected,
+                st.quality == StageQuality::Exact && st.upstream.as_slice() == expected,
                 "stale downstream retouch endpoint"
             );
         }
@@ -238,10 +241,16 @@ fn apply_sparse_patch_row(
     }
     if stage_idx == StageId::Sxb.index() {
         // Double-chin (`sxb`):
+        // - Master `deg == 0.0` strictly blocks any edit or shadow leak.
         // - `sxb_master` + `sxb_cd` (`祛除程度`): smoothly boosts crease/bulge removal up to 1.55x
         //   even when master `retouch_sxb == 100`, or drives removal standalone when master == 0.
         // - `sxb_yy` (`阴影程度`): sculpts a warm skin-preserving submental jawline shadow along
         //   the cached mandible contour (`patch.wocan_mask`), working both standalone and with removal.
+        // - Final safety gate (`patch.body_mask` = `(1 - clothes) * submental_skin_band * (1 - mouth_hand)`)
+        //   enforces exact `max_abs == 0` on white shirt collars, clothes, mouth, hands, and upper jawline.
+        if deg <= 0.0 {
+            return;
+        }
         let rem = if sub.sxb_master > 0.0 {
             sub.sxb_master * (1.0 + 0.55 * sub.sxb_cd)
         } else {
@@ -253,7 +262,12 @@ fn apply_sparse_patch_row(
         } else {
             None
         };
+        let smask = patch.body_mask.as_deref();
         for lx in lx_start..lx_end {
+            let gate = smask.map_or(1.0, |sm| sm[m_row + lx].clamp(0.0, 1.0));
+            if gate <= 1e-4 {
+                continue;
+            }
             let d = (dst_x0 + (lx - lx_start)) * 3;
             let s = src_row + lx * 3;
             let mut rr = rgb_row[d];
@@ -265,14 +279,15 @@ fn apply_sparse_patch_row(
                 let dg = patch.delta[s + 1];
                 let db = patch.delta[s + 2];
                 if dr != 0.0 || dg != 0.0 || db != 0.0 {
-                    rr = (rr + dr * rem).clamp(0.0, 1.0);
-                    gg = (gg + dg * rem).clamp(0.0, 1.0);
-                    bb = (bb + db * rem).clamp(0.0, 1.0);
+                    let rg = rem * gate;
+                    rr = (rr + dr * rg).clamp(0.0, 1.0);
+                    gg = (gg + dg * rg).clamp(0.0, 1.0);
+                    bb = (bb + db * rg).clamp(0.0, 1.0);
                     touched = true;
                 }
             }
             if let Some(jm) = jmask {
-                let sw = (yy * jm[m_row + lx]).clamp(0.0, 1.0);
+                let sw = (yy * jm[m_row + lx] * gate).clamp(0.0, 1.0);
                 if sw > 1e-4 {
                     rr = (rr * (1.0 - sw * 0.22)).clamp(0.0, 1.0);
                     gg = (gg * (1.0 - sw * 0.25)).clamp(0.0, 1.0);
@@ -369,12 +384,7 @@ fn apply_sparse_patch_row(
             }
             let ratio = if let Some(bm) = bmask {
                 let m = bm[m_row + lx];
-                let denom = (2.0 * m).clamp(0.0, 1.0);
-                if denom > 0.0 {
-                    (2.0 * m * eff_deg).clamp(0.0, 1.0) / denom
-                } else {
-                    0.0
-                }
+                (m / 0.80).clamp(0.0, 1.0) * eff_deg
             } else {
                 eff_deg
             };
@@ -389,9 +399,12 @@ fn apply_sparse_patch_row(
     } else if let Some(bmask) = &patch.body_mask {
         for lx in lx_start..lx_end {
             let m = bmask[m_row + lx];
-            let denom = (2.0 * m).clamp(0.0, 1.0);
-            if denom > 0.0 {
-                let ratio = (2.0 * m * deg).clamp(0.0, 1.0) / denom;
+            let ratio = if stage_idx == StageId::BodyNeutralGray.index() {
+                super::neutral_gray::degree_ratio(m, deg)
+            } else {
+                (m / 0.80).clamp(0.0, 1.0) * deg
+            };
+            if ratio > 1e-4 {
                 let d = (dst_x0 + (lx - lx_start)) * 3;
                 let s = src_row + lx * 3;
                 rgb_row[d] = (rgb_row[d] + patch.delta[s] * ratio).clamp(0.0, 1.0);
@@ -518,7 +531,7 @@ pub(super) fn apply_sparse_stages(
             .context("missing retouch stage endpoint")?;
         if strict_upstream {
             anyhow::ensure!(
-                stage.upstream.as_slice() == base_upstream,
+                stage.quality == StageQuality::Exact && stage.upstream.as_slice() == base_upstream,
                 "stale downstream retouch endpoint"
             );
         }
@@ -673,6 +686,15 @@ pub(super) fn block_has_active_mask(
     }
     false
 }
+pub(super) struct TiledBlockCtx<'a> {
+    pub(super) geom_key: &'a str,
+    pub(super) upstream_bits: &'a [u32],
+    pub(super) full_w: u32,
+    pub(super) full_h: u32,
+    pub(super) hits: &'a HashMap<TiledBlockKey, std::sync::Arc<Vec<f32>>>,
+    pub(super) new_blocks: Vec<(TiledBlockKey, std::sync::Arc<Vec<f32>>)>,
+}
+
 pub(super) fn tiled_endpoint(
     model: &mut RetouchEndpointModel,
     cache: &mut Cache,
@@ -683,6 +705,7 @@ pub(super) fn tiled_endpoint(
     need_rect: Option<[u32; 4]>,
     future_halo: u32,
     feature_rects: &[[u32; 4]],
+    mut block_ctx: Option<&mut TiledBlockCtx<'_>>,
     cancel: &CancellationToken,
 ) -> Result<Pixels> {
     let (width, height) = (cache.base.width, cache.base.height);
@@ -717,15 +740,26 @@ pub(super) fn tiled_endpoint(
         }
     };
 
-    // Single-pass fast path for bounded zoomed regions (<= 2048x2048 padded pixels):
-    // runs 1 seamless GPU inference pass instead of 9-16 overlapping 832x832 tiles.
+    // Single-pass fast path:
+    // - On CPU, stay within one standard tile (<= 832x832 = 0.69 MP) to bound host allocations.
+    // - On CUDA GPU, fit full screen-matched viewport portraits (e.g. 854x1280 / 939x1408, <= 1.35 MP)
+    //   in a single pass instead of overlapping 512x512 tiles, eliminating redundant halo sync overhead
+    //   while keeping peak /Concat_11 allocations (~120 MiB) safely bounded below VRAM pressure.
     let [nl, nt, nr, nb] = need_rect.unwrap_or([0, 0, width, height]);
     let pad_l = nl.saturating_sub(HALO);
     let pad_t = nt.saturating_sub(HALO);
     let pad_r = (nr + HALO).min(width);
     let pad_b = (nb + HALO).min(height);
-    let pad_area = (pad_r.saturating_sub(pad_l) as u64) * (pad_b.saturating_sub(pad_t) as u64);
-    if nr > nl && nb > nt && pad_area <= (PREVIEW_EDGE as u64) * (PREVIEW_EDGE as u64) {
+    let pad_w = pad_r.saturating_sub(pad_l);
+    let pad_h = pad_b.saturating_sub(pad_t);
+    let pad_area = u64::from(pad_w) * u64::from(pad_h);
+    let max_single_tile_edge = u64::from(CORE + 2 * HALO);
+    let fits_single_pass = if model.prefers_cuda() {
+        pad_w.max(pad_h) <= 1408 && pad_area <= 1_350_000
+    } else {
+        pad_area <= max_single_tile_edge * max_single_tile_edge
+    };
+    if nr > nl && nb > nt && fits_single_pass {
         cancel.check()?;
         let active = block_has_active_mask(
             &cache.skin_masks[mask_idx],
@@ -764,8 +798,172 @@ pub(super) fn tiled_endpoint(
                 &endpoint[from..from + len * 3],
             )?;
         }
+        if let Some(bctx) = block_ctx.as_deref_mut() {
+            let [cx, cy] = cache.origin;
+            let (g_pad_l, g_pad_t, g_pad_r, g_pad_b) =
+                (cx + pad_l, cy + pad_t, cx + pad_r, cy + pad_b);
+            let (g_nl, g_nt, g_nr, g_nb) = (cx + nl, cy + nt, cx + nr, cy + nb);
+            let mut gy = (g_nt / CORE) * CORE;
+            while gy < g_nb {
+                let gy_end = (gy + CORE).min(bctx.full_h);
+                let mut gx = (g_nl / CORE) * CORE;
+                while gx < g_nr {
+                    let gx_end = (gx + CORE).min(bctx.full_w);
+                    let req_l = gx.saturating_sub(HALO);
+                    let req_t = gy.saturating_sub(HALO);
+                    let req_r = (gx_end + HALO).min(bctx.full_w);
+                    let req_b = (gy_end + HALO).min(bctx.full_h);
+                    if gx >= g_nl
+                        && gx_end <= g_nr
+                        && gy >= g_nt
+                        && gy_end <= g_nb
+                        && g_pad_l <= req_l
+                        && g_pad_r >= req_r
+                        && g_pad_t <= req_t
+                        && g_pad_b >= req_b
+                    {
+                        let blk_w = (gx_end - gx) as usize;
+                        let blk_h = (gy_end - gy) as usize;
+                        let bkey = TiledBlockKey {
+                            geom_key: bctx.geom_key.to_string(),
+                            stage,
+                            upstream: bctx.upstream_bits.to_vec(),
+                            gx,
+                            gy,
+                        };
+                        if !bctx.hits.contains_key(&bkey) {
+                            let mut blk = vec![0.0f32; blk_w * blk_h * 3];
+                            let bx_off = (gx - g_pad_l) as usize;
+                            let by_off = (gy - g_pad_t) as usize;
+                            for row in 0..blk_h {
+                                let from = ((by_off + row) * tile_width + bx_off) * 3;
+                                let to = row * blk_w * 3;
+                                blk[to..to + blk_w * 3]
+                                    .copy_from_slice(&endpoint[from..from + blk_w * 3]);
+                            }
+                            bctx.new_blocks.push((bkey, std::sync::Arc::new(blk)));
+                        }
+                    }
+                    gx += CORE;
+                }
+                gy += CORE;
+            }
+        }
         return Ok(pixels);
     }
+
+    if let (Some([nl, nt, nr, nb]), Some(bctx)) = (need_rect, block_ctx.as_deref_mut()) {
+        if nr > nl && nb > nt {
+            let [cx, cy] = cache.origin;
+            let (g_nl, g_nt, g_nr, g_nb) = (cx + nl, cy + nt, cx + nr, cy + nb);
+            let mut gy = (g_nt / CORE) * CORE;
+            while gy < g_nb {
+                let gy_cell_end = (gy + CORE).min(bctx.full_h);
+                let iy0 = gy.max(g_nt) - cy;
+                let iy1 = gy_cell_end.min(g_nb) - cy;
+                let mut gx = (g_nl / CORE) * CORE;
+                while gx < g_nr {
+                    let gx_cell_end = (gx + CORE).min(bctx.full_w);
+                    let ix0 = gx.max(g_nl) - cx;
+                    let ix1 = gx_cell_end.min(g_nr) - cx;
+                    if ix1 > ix0 && iy1 > iy0 {
+                        cancel.check()?;
+                        let bkey = TiledBlockKey {
+                            geom_key: bctx.geom_key.to_string(),
+                            stage,
+                            upstream: bctx.upstream_bits.to_vec(),
+                            gx,
+                            gy,
+                        };
+                        let blk_w = (gx_cell_end - gx) as usize;
+                        let copy_w = (ix1 - ix0) as usize;
+                        if let Some(cached) = bctx.hits.get(&bkey) {
+                            let sx0 = (cx + ix0 - gx) as usize;
+                            let sy0 = (cy + iy0 - gy) as usize;
+                            for py in iy0..iy1 {
+                                let from = ((sy0 + (py - iy0) as usize) * blk_w + sx0) * 3;
+                                let to = (py as usize * width as usize + ix0 as usize) * 3;
+                                pixels.write(to, &cached[from..from + copy_w * 3])?;
+                            }
+                        } else {
+                            let active = block_has_active_mask(
+                                &cache.skin_masks[mask_idx],
+                                width as usize,
+                                height as usize,
+                                cache.origin,
+                                ix0,
+                                iy0,
+                                ix1,
+                                iy1,
+                                future_halo,
+                                feature_rects,
+                            );
+                            if !active {
+                                let passthrough = fetch_rect(cache, [ix0, iy0, ix1, iy1])?;
+                                let src = passthrough.pixels();
+                                for py in iy0..iy1 {
+                                    let from = (py - iy0) as usize * copy_w * 3;
+                                    pixels.write(
+                                        (py as usize * width as usize + ix0 as usize) * 3,
+                                        &src[from..from + copy_w * 3],
+                                    )?;
+                                }
+                            } else {
+                                let g_pad_l = gx.saturating_sub(HALO);
+                                let g_pad_t = gy.saturating_sub(HALO);
+                                let g_pad_r = (gx_cell_end + HALO).min(bctx.full_w);
+                                let g_pad_b = (gy_cell_end + HALO).min(bctx.full_h);
+                                let full_halo_fit = g_pad_l >= cx
+                                    && g_pad_r <= cx + width
+                                    && g_pad_t >= cy
+                                    && g_pad_b <= cy + height;
+                                let [pad_l, pad_t, pad_r, pad_b] = if full_halo_fit {
+                                    [g_pad_l - cx, g_pad_t - cy, g_pad_r - cx, g_pad_b - cy]
+                                } else {
+                                    [
+                                        ix0.saturating_sub(HALO),
+                                        iy0.saturating_sub(HALO),
+                                        (ix1 + HALO).min(width),
+                                        (iy1 + HALO).min(height),
+                                    ]
+                                };
+                                let source = fetch_rect(cache, [pad_l, pad_t, pad_r, pad_b])?;
+                                let prepared = model.prepare(&source)?;
+                                let endpoint = prepared.endpoint().pixels();
+                                let tile_width = (pad_r - pad_l) as usize;
+                                for py in iy0..iy1 {
+                                    let from = ((py - pad_t) as usize * tile_width
+                                        + (ix0 - pad_l) as usize)
+                                        * 3;
+                                    pixels.write(
+                                        (py as usize * width as usize + ix0 as usize) * 3,
+                                        &endpoint[from..from + copy_w * 3],
+                                    )?;
+                                }
+                                if full_halo_fit {
+                                    let blk_h = (gy_cell_end - gy) as usize;
+                                    let mut blk = vec![0.0f32; blk_w * blk_h * 3];
+                                    let bx_off = (gx - cx - pad_l) as usize;
+                                    let by_off = (gy - cy - pad_t) as usize;
+                                    for row in 0..blk_h {
+                                        let from = ((by_off + row) * tile_width + bx_off) * 3;
+                                        let to = row * blk_w * 3;
+                                        blk[to..to + blk_w * 3]
+                                            .copy_from_slice(&endpoint[from..from + blk_w * 3]);
+                                    }
+                                    bctx.new_blocks.push((bkey, std::sync::Arc::new(blk)));
+                                }
+                            }
+                        }
+                    }
+                    gx += CORE;
+                }
+                gy += CORE;
+            }
+            return Ok(pixels);
+        }
+    }
+
     for y in (0..height).step_by(CORE as usize) {
         let y_end = (y + CORE).min(height);
         if let Some([_, nt, _, nb]) = need_rect {
@@ -861,9 +1059,10 @@ pub(super) fn compose_sized_with_view(
             .as_ref()
             .context("missing retouch stage endpoint")?;
         if strict_upstream {
-            let expected = feature_upstream_for_view(&strengths, sub.wocan_keep, stage_idx, view);
+            let expected =
+                feature_upstream_for_view_mode(&strengths, sub.wocan_keep, stage_idx, view, true);
             anyhow::ensure!(
-                stage.upstream == expected,
+                stage.quality == StageQuality::Exact && stage.upstream == expected,
                 "stale downstream retouch endpoint"
             );
         }

@@ -1,7 +1,7 @@
 //! Bounded native ORIGINAL Moisture integer pyramid, levels 0..4 only.
 //! Input is the PRE-MOISTURE working-byte checkpoint, never ORIGINAL Regional.
 mod compute;
-mod gpu;
+pub(crate) mod gpu;
 mod input;
 mod plan;
 mod shader;

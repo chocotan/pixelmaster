@@ -36,10 +36,7 @@ impl crate::tensor_boundary::PreparedModelExecutor for BodyParser {
             prepared,
         )?;
         validate_outputs(output.descriptor())?;
-        let mapping = pm_render_contract::ReadOnlyTensorBundle::from_received(
-            output.as_fd().try_clone_to_owned()?,
-            output.descriptor().clone(),
-        )?;
+        let mapping = output.map_read_only()?;
         anyhow::ensure!(
             mapping
                 .as_slice()

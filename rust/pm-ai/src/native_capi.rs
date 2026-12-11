@@ -146,6 +146,7 @@ fn analysis_into_result(analysis: PhotoAnalysis, started: Instant) -> PmAnalysis
         face_flows: _,
         face_smooth_flows: _,
         body_slim_flows: _,
+        body_shaping_materials: _,
     } = analysis;
     let face_count = context.faces.len().min(u32::MAX as usize) as u32;
     let mut boxes = Vec::with_capacity(context.faces.len() * 4);
@@ -454,23 +455,8 @@ pub unsafe extern "C" fn pm_analyzer_build_geometry(
         }
     }
     if reshape.body_slim.abs() > 0.01 {
-        for pose in &context.poses {
-            if slot_tables.len() >= 8 {
-                break;
-            }
-            if active_face >= 0 && pose.face_index != Some(active_face as usize) {
-                continue;
-            }
-            let table = warp::build_body_geometry_table(
-                pose,
-                reshape.body_slim,
-                *source_width,
-                *source_height,
-            );
-            if table.iter().any(|row| row != &[0.0; 4]) {
-                slot_tables.push(table);
-            }
-        }
+        analyzer.last_error = Some(cstring("body anchor tables are retired; use the shared checked dense BodyProgram API"));
+        return std::ptr::null_mut();
     }
     let total_slots = slot_tables.len();
     let mut values = vec![0.0f32; total_slots * 64 * 4];
@@ -532,6 +518,7 @@ mod tests {
             face_flows: Vec::new(),
             face_smooth_flows: Vec::new(),
             body_slim_flows: Vec::new(),
+            body_shaping_materials: Vec::new(),
         });
         let file = key.path().unwrap();
         let cached = std::fs::read(&file).unwrap();
@@ -562,12 +549,16 @@ mod tests {
                 let theta = i as f32 * std::f32::consts::TAU / 106.0;
                 [50.0 + theta.cos() * 35.0, 50.0 + theta.sin() * 40.0]
             }).collect(),
-            skin_tone: [0.5; 3], regions: None, person_id: None, instance_id: None,
+            skin_tone: [0.5; 3],
+            landmarks_194: None,
+            pose_euler: None,
+            regions: None, person_id: None, instance_id: None,
         };
         let params = LiquifyParams {
             face_slim: 0.0, face_small: 80.0, v_face: 0.0, chin_len: 0.0,
             chin_sharp: 0.0, eye_size: 0.0, eye_dist: 0.0, nose_size: 0.0,
             mouth_size: 0.0, mouth_width: 0.0, body_slim: 0.0,
+            ..Default::default()
         };
         let anchors = warp::build_anchors(&face, &params);
         assert!(anchors.iter().any(|(origin, target)| origin != target));
@@ -587,6 +578,10 @@ mod tests {
             assert_eq!(&values[..4], &expected_table[0]);
             assert_eq!(&values[16..20], &expected_table[4]);
             pm_geometry_free(geometry);
+            reshape.body_slim = 50.0;
+            assert!(pm_analyzer_build_geometry(handle, -1, &reshape).is_null());
+            assert!(CStr::from_ptr(pm_analyzer_last_error(handle)).to_str().unwrap().contains("retired"));
+            reshape.body_slim = 0.0;
             assert!(pm_analyzer_build_geometry(handle, 7, &reshape).is_null());
             reshape.face_small = f32::NAN;
             assert!(pm_analyzer_build_geometry(handle, -1, &reshape).is_null());

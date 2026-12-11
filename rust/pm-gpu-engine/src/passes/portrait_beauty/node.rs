@@ -55,6 +55,7 @@ impl RenderPassNode for BeautyNode<'_> {
             self.inputs.canvas,
             self.inputs.tile_origin,
             self.inputs.coverage as u8,
+            b"hlf-prepared-rgb8-v3",
         ))
     }
     fn is_identity(&self) -> bool {

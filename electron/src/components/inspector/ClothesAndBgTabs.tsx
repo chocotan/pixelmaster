@@ -11,7 +11,7 @@ export const ClothesTab: React.FC<{
   params: AdjustParams;
   onParamsChange: (next: AdjustParams, commit: boolean, field?: string) => void;
 }> = ({ params, onParamsChange }) => (
-  <div className="p-3 space-y-2.5">
+  <div data-acceptance-tab="clothes" className="p-3 space-y-2.5">
     <div className="flex items-center justify-between pb-1">
       <h2 className="text-xs font-semibold text-pm-text-1">衣服调整</h2>
       <ClearSectionIcon
@@ -37,6 +37,7 @@ export const ClothesTab: React.FC<{
       <ResetSlider
         label="祛细褶皱"
         isAi
+        field="retouchClothesDetail"
         value={params.retouchClothesDetail}
         min={0}
         max={100}
@@ -49,6 +50,7 @@ export const ClothesTab: React.FC<{
       <ResetSlider
         label="祛粗褶皱"
         isAi
+        field="retouchClothesCoarse"
         value={params.retouchClothesCoarse}
         min={0}
         max={100}
@@ -64,6 +66,7 @@ export const ClothesTab: React.FC<{
       <ResetSlider
         label="上衣祛细褶皱"
         isAi
+        field="retouchClothesTopDetail"
         value={params.retouchClothesTopDetail}
         min={0}
         max={100}
@@ -76,6 +79,7 @@ export const ClothesTab: React.FC<{
       <ResetSlider
         label="上衣祛粗褶皱"
         isAi
+        field="retouchClothesTopCoarse"
         value={params.retouchClothesTopCoarse}
         min={0}
         max={100}
@@ -91,6 +95,7 @@ export const ClothesTab: React.FC<{
       <ResetSlider
         label="下装祛细褶皱"
         isAi
+        field="retouchClothesBottomDetail"
         value={params.retouchClothesBottomDetail}
         min={0}
         max={100}
@@ -107,6 +112,7 @@ export const ClothesTab: React.FC<{
       <ResetSlider
         label="下装祛粗褶皱"
         isAi
+        field="retouchClothesBottomCoarse"
         value={params.retouchClothesBottomCoarse}
         min={0}
         max={100}

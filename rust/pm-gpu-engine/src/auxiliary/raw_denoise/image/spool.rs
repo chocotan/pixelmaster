@@ -2,11 +2,15 @@ use crate::export::{SourceDescriptor, SourceReader, SourceWindow};
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::File,
-    io::{Read, Seek, SeekFrom, Write},
     path::Path,
     sync::Arc,
     time::SystemTime,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(not(unix))]
+use std::io::{Read, Seek, SeekFrom, Write};
 
 /// Parent pre-reserves disk before run/replay. The ownership retains this lease
 /// until its LAST real FD closes, including JobLease references after unlink.
@@ -41,6 +45,7 @@ pub struct F32Spool {
     modified: Option<SystemTime>,
 }
 impl F32Spool {
+    #[cfg(test)]
     pub(super) fn create(path: &Path, descriptor: SourceDescriptor, edge: u32) -> Result<Self> {
         Self::create_with_disk(path,descriptor,edge,None)
     }
@@ -91,7 +96,6 @@ impl F32Spool {
         self.descriptor.extent.pixels() * 16
     }
     fn check_complete(&self) -> Result<()> {
-        self.ownership.check()?;
         let valid = self.ownership.backing.file.metadata().is_ok_and(|m|
             m.len() == self.byte_len() && m.modified().ok() == self.modified);
         if !valid { self.ownership.discard(); }
@@ -118,13 +122,16 @@ impl F32Spool {
                 && values.iter().all(|v| v.is_finite()),
             "spool ROI invalid F32 payload"
         );
-        let row = window.extent.width as usize * 4;
-        let mut file = &self.ownership.backing.file;
-        for (dy, values) in values.chunks_exact(row).enumerate() {
-            file.seek(SeekFrom::Start(
-                ((u64::from(y) + dy as u64) * u64::from(w) + u64::from(x)) * 16,
-            ))?;
-            file.write_all(bytemuck::cast_slice(values))?;
+        let bytes = bytemuck::cast_slice(values);
+        // Only full-width windows are contiguous; narrow windows retain the source row stride.
+        let row = if window.extent.width == w { bytes.len() } else { window.extent.width as usize * 16 };
+        let file = &self.ownership.backing.file;
+        for (dy, values) in bytes.chunks_exact(row).enumerate() {
+            let offset = ((u64::from(y) + dy as u64) * u64::from(w) + u64::from(x)) * 16;
+            #[cfg(unix)]
+            file.write_all_at(values, offset)?;
+            #[cfg(not(unix))]
+            { let mut file = file; file.seek(SeekFrom::Start(offset))?; file.write_all(values)?; }
         }
         self.next += 1;
         self.ownership.check()
@@ -159,16 +166,21 @@ impl SourceReader for F32Spool {
             "incomplete/discarded spool or bad read length"
         );
         self.check_complete()?;
-        let row = window.extent.width as usize * 16;
-        let mut file = &self.ownership.backing.file;
+        let row = if window.extent.width == self.descriptor.extent.width {
+            destination.len()
+        } else { window.extent.width as usize * 16 };
+        let file = &self.ownership.backing.file;
         for (dy, output) in destination.chunks_exact_mut(row).enumerate() {
             let offset = ((u64::from(window.origin[1]) + dy as u64)
                 * u64::from(self.descriptor.extent.width)
                 + u64::from(window.origin[0]))
                 * 16;
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(output)?;
+            #[cfg(unix)]
+            file.read_exact_at(output, offset)?;
+            #[cfg(not(unix))]
+            { let mut file = file; file.seek(SeekFrom::Start(offset))?; file.read_exact(output)?; }
         }
+        self.ownership.check()?;
         self.check_complete()
     }
 }

@@ -7,8 +7,10 @@ pub enum NodeId {
     SourcePyramid,
     GeomWarp,
     DenoiseDehaze,
+    PortraitReferences,
     PortraitBeauty,
     SkinToneLut,
+    ToneFields,
     ToneExposureLocal,
     BeautyMakeup,
     ColorGradeFinish,
@@ -47,9 +49,12 @@ pub fn fingerprint(value: &impl Hash) -> u64 {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct DirtyMask(u8);
+pub struct DirtyMask(u16);
 
 impl DirtyMask {
+    pub fn bits(self) -> u16 {
+        self.0
+    }
     pub fn insert(&mut self, node: NodeId) {
         self.0 |= 1 << node as u8;
     }

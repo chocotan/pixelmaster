@@ -49,10 +49,16 @@ if (process.env.PM_ELECTRON_LIBRARY_ONLY !== '1') {
     });
   });
 
-  app.on('before-quit', () => {
+  let shuttingDownForQuit = false;
+  app.on('before-quit', (event) => {
+    if (shuttingDownForQuit) return;
+    event.preventDefault();
+    shuttingDownForQuit = true;
     appLogger.info('APP', 'session_quit');
     appLogger.flushSync();
-    exportQueue.shutdown();
+    void exportQueue.shutdown().finally(() => {
+      app.exit(0);
+    });
   });
 
   app.on('window-all-closed', () => {

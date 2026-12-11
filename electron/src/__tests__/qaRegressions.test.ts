@@ -10,27 +10,53 @@ import { PORTRAIT_GROUPS } from '../schema/controls';
 
 const srcDir = path.resolve(__dirname, '..');
 
-describe('QA regression contracts: tile consistency, warp parity, and UI cleanup', () => {
-  it('suppresses zoomed regionTiles in WebGL2 whenever live warpGrid is active (no 2x double-warp)', () => {
+describe('QA regression contracts: atomic presenter, warp parity, and UI cleanup', () => {
+  it('uses AtomicPresenter 4-slot off-draw GL swaps with neutral split isolation and half-texel alignment', () => {
     const glSrc = fs.readFileSync(path.join(srcDir, 'components/canvas/webglRenderer.ts'), 'utf8');
-    expect(glSrc).toMatch(/regionTiles\.length > 0 && !hasBlend && !useWarpBase && !hasWarp/);
+    const shaderSrc = fs.readFileSync(path.join(srcDir, 'components/canvas/webglShaders.ts'), 'utf8');
+    const presenterSrc = fs.readFileSync(path.join(srcDir, 'viewport/AtomicPresenter.ts'), 'utf8');
+    expect(glSrc).toContain('uploadStagedSlotsToGl');
+    expect(glSrc).toContain('swapPromotedGlSlots');
+    expect(glSrc).toContain('isGlSlotComplete');
+    expect(glSrc).not.toContain('regionTiles');
+    expect(shaderSrc).toContain('alignTexelUv');
+    expect(shaderSrc).not.toContain('sampleCatmullRom');
+    expect(shaderSrc).not.toContain('u_warpGrid');
+    expect(shaderSrc).toContain('u_after');
+    expect(shaderSrc).toContain('u_neutral');
+    expect(shaderSrc).toContain('u_uncropped');
+    expect(shaderSrc).toContain('u_overlay');
+    expect(shaderSrc).toContain('sampleOriginal');
+    expect(presenterSrc).toContain('uploadedToGl && slot.visibleRectCovered && slot.targetDensityMet');
   });
 
-  it('prevents zoomed tile retouch splits in useRenderPipeline and useRegionTilePump', () => {
+  it('removes CPU blur downgrades, automatic parameter prediction and legacy clearRegionTiles flashes', () => {
     const pipeSrc = fs.readFileSync(path.join(srcDir, 'hooks/useRenderPipeline.ts'), 'utf8');
-    const warpSrc = fs.readFileSync(path.join(srcDir, 'hooks/render/useLiveWarpGrid.ts'), 'utf8');
-    // Uses 192x192 warp grid for crisp facial accuracy
-    expect(warpSrc).toContain('gridW: 192');
-    expect(warpSrc).toContain('gridH: 192');
-    // Settled render displays full-frame preview first and clears stale zoomed tiles atomically
-    // so mixed gridStep / old-recipe tiles cannot coexist and Reset never blocks behind 12 tiles
-    expect(pipeSrc).toContain('if (!skipRegionBump && regionTilesRef.current.length > 0)');
-    expect(pipeSrc).toContain('clearRegionTiles()');
+    const ctrlSrc = fs.readFileSync(path.join(srcDir, 'viewport/ViewportController.ts'), 'utf8');
+    const viewMathSrc = fs.readFileSync(path.join(srcDir, 'viewport/viewMath.ts'), 'utf8');
 
-    // Background region tile pump always renders exact settled tiles (never interactive fast-drag)
-    const pumpSrc = fs.readFileSync(path.join(srcDir, 'hooks/useRegionTilePump.ts'), 'utf8');
-    expect(pumpSrc).toContain('interactive: false');
-    expect(pumpSrc).not.toContain('interactive: useInteractive');
+    expect(ctrlSrc).not.toContain('computeWarpGrid');
+    expect(ctrlSrc).not.toContain('LegacyDisplayPrediction');
+    expect(ctrlSrc).not.toContain('isCpuBackend');
+    expect(viewMathSrc).not.toContain('isCpuBackend');
+    expect(pipeSrc).not.toContain('clearRegionTiles');
+    expect(pipeSrc).not.toContain('useRegionTilePump');
+    expect(fs.existsSync(path.join(srcDir, 'hooks/useRegionTilePump.ts'))).toBe(false);
+    expect(fs.existsSync(path.join(srcDir, 'state/livePreviewStore.ts'))).toBe(false);
+    expect(fs.existsSync(path.join(srcDir, 'state/previewStrategies.ts'))).toBe(false);
+  });
+
+  it('keeps repair feedback geometric and leaves all photo framing to Native', () => {
+    const overlay = fs.readFileSync(path.join(srcDir, 'components/canvas/MaskAndBrushOverlay.tsx'), 'utf8');
+    const mesh = fs.readFileSync(path.join(srcDir, 'components/canvas/LiquifyMeshOverlay.tsx'), 'utf8');
+    const shader = fs.readFileSync(path.join(srcDir, 'components/canvas/webglShaders.ts'), 'utf8');
+    expect(fs.existsSync(path.join(srcDir, 'components/canvas/LiveBrushPreviewCanvas.tsx'))).toBe(false);
+    for (const source of [overlay, mesh]) {
+      expect(source).not.toMatch(/drawImage|putImageData|getImageData|globalCompositeOperation|afterFrame|afterViewport/);
+    }
+    expect(overlay).toContain('repairDrag ?? pendingRepairStroke');
+    expect(overlay).toContain('repairShowGuides');
+    expect(shader).not.toMatch(/cropEditorUv|cropPreview|straighten|sin\(|cos\(/);
   });
 
   it('eliminates unbacked UI stubs and fixes mislabeled controls', () => {
@@ -84,5 +110,23 @@ describe('QA regression contracts: tile consistency, warp parity, and UI cleanup
 
     const cropSrc = fs.readFileSync(path.join(srcDir, 'components/canvas/CropOverlay.tsx'), 'utf8');
     expect(cropSrc).toContain('onDoubleClick');
+  });
+
+  it('selects explicit original comparison before photo sampling, and coordinates stray-hair labels', () => {
+    const shaderSrc = fs.readFileSync(path.join(srcDir, 'components/canvas/webglShaders.ts'), 'utf8');
+    const main = shaderSrc.slice(shaderSrc.indexOf('void main()', shaderSrc.indexOf('export const FRAG_SRC')));
+    const compareIdx = main.indexOf('if (u_compareMode == 2)');
+    const photoIdx = main.indexOf('samplePhoto(imgUv');
+    expect(compareIdx).toBeGreaterThan(-1);
+    expect(photoIdx).toBeGreaterThan(compareIdx);
+    expect(shaderSrc).not.toContain('u_bgColor * 0.9 + vec3(0.03)');
+
+    const hairSection = PORTRAIT_SECTIONS_BOTTOM.find((s) => s.id === 'hair');
+    const hairControls = hairSection?.subGroups.flatMap((g) => g.controls) ?? [];
+    expect(hairControls.find((c) => c.key === 'retouchHairStrand')?.label).toBe('祛碎发-人物区域');
+    expect(hairControls.find((c) => c.key === 'retouchQsf')?.label).toBe('祛碎发-背景区域');
+    const portraitControls = PORTRAIT_GROUPS.find((g) => g.id === 'retouchSkin')?.controls ?? [];
+    expect(portraitControls.find((c) => c.id === 'retouchHairStrand')?.label).toBe('祛碎发-人物区域');
+    expect(portraitControls.find((c) => c.id === 'retouchQsf')?.label).toBe('祛碎发-背景区域');
   });
 });

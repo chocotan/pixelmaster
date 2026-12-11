@@ -54,8 +54,8 @@ fn build_head_side_mask(frame: &HeadFrame, edge: usize) -> Vec<f32> {
 
 /// Smooth anatomical zone gate for nasolabial folds (`Flw`):
 /// focuses strictly on the nose-alar to mouth-corner fold corridor while preventing
-/// cross-zone bleed onto forehead, crow's-feet, or chin. Returns a smooth L/R side mask
-/// (`0.0 = viewer-left`, `1.0 = viewer-right`) for independent left/right slider control.
+/// cross-zone bleed onto nose dorsum/tip/nostril rims, philtrum, forehead, or chin.
+/// Returns a smooth L/R side mask (`0.0 = viewer-left`, `1.0 = viewer-right`) for independent left/right control.
 pub(super) struct NasolabialZoneRefiner;
 
 impl DeltaRefiner for NasolabialZoneRefiner {
@@ -77,6 +77,93 @@ impl DeltaRefiner for NasolabialZoneRefiner {
             v_bot_zero: mouth_v + ie * 0.42,
         }
         .apply(&frame, ctx.edge, delta_512);
+
+        // Explicit anatomical protection over nose bridge (`lm[72]`), nose tip (`lm[80]`),
+        // nostril rims (`lm[78, 84]`), alar wings (`lm[77, 83]`), and central philtrum (`lm[52, 61]`)
+        // so smoothing/lifting nasolabial creases never fades or washes out nose contour lines.
+        let u_rad = frame.proj_u(lm[72]);
+        let v_rad = frame.proj_v(lm[72]);
+        let u_tip = frame.proj_u(lm[80]);
+        let v_tip = frame.proj_v(lm[80]);
+        let u_wl = frame.proj_u(lm[77]);
+        let v_wl = frame.proj_v(lm[77]);
+        let u_bl = frame.proj_u(lm[78]);
+        let u_wr = frame.proj_u(lm[83]);
+        let v_wr = frame.proj_v(lm[83]);
+        let u_br = frame.proj_u(lm[84]);
+        let u_ml = frame.proj_u(lm[52]);
+        let u_mr = frame.proj_u(lm[61]);
+        let u_mouth_mid = 0.5 * (u_ml + u_mr);
+
+        // Nose inner-protect and outer-full margins (all in HeadFrame `u`, left < 0, right > 0).
+        let top_in_l = u_rad - ie * 0.14;
+        let top_out_l = u_rad - ie * 0.24;
+        let top_in_r = u_rad + ie * 0.14;
+        let top_out_r = u_rad + ie * 0.24;
+
+        let wing_in_l = u_bl.min(u_tip - ie * 0.11);
+        let wing_out_l = (u_wl - ie * 0.01).min(wing_in_l - ie * 0.07);
+        let wing_in_r = u_br.max(u_tip + ie * 0.11);
+        let wing_out_r = (u_wr + ie * 0.01).max(wing_in_r + ie * 0.07);
+
+        let phil_in_l = (u_mouth_mid - ie * 0.16).max(u_ml + ie * 0.08);
+        let phil_out_l = (0.55 * u_ml + 0.45 * u_mouth_mid).min(phil_in_l - ie * 0.06);
+        let phil_in_r = (u_mouth_mid + ie * 0.16).min(u_mr - ie * 0.08);
+        let phil_out_r = (0.55 * u_mr + 0.45 * u_mouth_mid).max(phil_in_r + ie * 0.06);
+
+        let wall_bounds = |v: f32,
+                           v_wing: f32,
+                           top_in: f32,
+                           top_out: f32,
+                           wing_in: f32,
+                           wing_out: f32,
+                           phil_in: f32,
+                           phil_out: f32|
+         -> (f32, f32) {
+            if v <= v_wing {
+                let t = ((v - v_rad) / (v_wing - v_rad).max(1.0)).clamp(0.0, 1.0);
+                (top_in + (wing_in - top_in) * t, top_out + (wing_out - top_out) * t)
+            } else {
+                let t = ((v - v_wing) / (mouth_v - v_wing).max(1.0)).clamp(0.0, 1.0);
+                (wing_in + (phil_in - wing_in) * t, wing_out + (phil_out - wing_out) * t)
+            }
+        };
+
+        let edge = ctx.edge;
+        for y in 0..edge {
+            let py = y as f32 + 0.5;
+            let row = y * edge;
+            for x in 0..edge {
+                let pt = [x as f32 + 0.5, py];
+                let u = frame.proj_u(pt);
+                let v = frame.proj_v(pt);
+
+                let (in_l, out_l) =
+                    wall_bounds(v, v_wl, top_in_l, top_out_l, wing_in_l, wing_out_l, phil_in_l, phil_out_l);
+                let (in_r, out_r) =
+                    wall_bounds(v, v_wr, top_in_r, top_out_r, wing_in_r, wing_out_r, phil_in_r, phil_out_r);
+
+                // Below nose tip / nostril sills (`v <= v_tip + 0.12*ie`) suppress any central bridge bleed.
+                let tip_floor = smoothstep(v_tip + ie * 0.04, v_tip + ie * 0.15, v);
+                let keep_l = 1.0 - smoothstep(out_l, in_l, u);
+                let keep_r = smoothstep(in_r, out_r, u);
+                let side_keep = if u < u_tip { keep_l } else { keep_r };
+                // Near nose midline inside tip height, clamp strictly using both `side_keep` and `tip_floor`.
+                let center_protect = if u > in_l && u < in_r && v < v_tip + ie * 0.15 {
+                    let du_norm = ((u - u_tip).abs() / (ie * 0.10).max(1.0)).clamp(0.0, 1.0);
+                    tip_floor.min(du_norm * tip_floor)
+                } else {
+                    1.0
+                };
+                let keep = (side_keep * center_protect).clamp(0.0, 1.0);
+                if keep < 1.0 {
+                    let p = (row + x) * 3;
+                    delta_512[p] *= keep;
+                    delta_512[p + 1] *= keep;
+                    delta_512[p + 2] *= keep;
+                }
+            }
+        }
         suppress_hair_overlap(ctx, delta_512);
         Some(build_head_side_mask(&frame, ctx.edge))
     }
@@ -95,10 +182,10 @@ impl DeltaRefiner for BeardBelowNoseRefiner {
         let eye_mid = HeadFrame::eye_mid(&lm);
         let frame = HeadFrame::from_landmarks(&lm, eye_mid, lm[80])?;
         let ie = frame.inter_eye;
-        let nose_v = frame.proj_v(lm[80]);
+        let nose_v = 0.5 * (frame.proj_v(lm[80]) + frame.proj_v(lm[86]));
         HeadRollBelt::KeepBelow {
             v_zero: nose_v - ie * 0.12,
-            v_full: nose_v + ie * 0.08,
+            v_full: nose_v + ie * 0.04,
         }
         .apply(&frame, ctx.edge, delta_512);
 
@@ -127,7 +214,7 @@ impl DeltaRefiner for BeardBelowNoseRefiner {
         let skin_lum = if skin_cnt >= 16 { skin_sum / skin_cnt as f32 } else { 0.55 };
         let mut raw = vec![0.0f32; edge * edge];
         let chin_v = frame.proj_v(lm[0]);
-        let mouth_v = 0.5 * (frame.proj_v(lm[84]) + frame.proj_v(lm[90]));
+        let mouth_v = 0.5 * (frame.proj_v(lm[52]) + frame.proj_v(lm[61]));
         for y in 0..edge {
             let py = y as f32 + 0.5;
             let row = y * edge;
@@ -392,7 +479,7 @@ impl DeltaRefiner for PerioralZoneRefiner {
 }
 
 /// Strict lip-only semantic guard for lip wrinkle smoothing (`Cw`):
-/// gates output to `Lips(8)` minus `Teeth(9) | OralCavity(14)`.
+/// gates output to `Lips(8)` minus `Teeth(9)`, avoiding OralCavity erosion inside vermilion.
 pub(super) struct LipWrinkleRefiner;
 
 impl DeltaRefiner for LipWrinkleRefiner {
@@ -403,9 +490,9 @@ impl DeltaRefiner for LipWrinkleRefiner {
             ctx.rect,
             ctx.edge,
             8,
-            &[9, 14],
+            &[9],
             (3, 2),
-            (1, 1),
+            (0, 1),
             delta_512,
         );
         None

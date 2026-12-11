@@ -12,6 +12,8 @@ fn calls(sdk: &Session) -> u64 {
         .executor
         .lock()
         .unwrap()
+        .as_ref()
+        .unwrap()
         .execution_stats()
         .attempts()
 }
@@ -46,6 +48,8 @@ pub(super) fn run(sdk: &mut Session, directory: &Path) -> Result<Value> {
         .unwrap()
         .executor
         .lock()
+        .unwrap()
+        .as_ref()
         .unwrap()
         .identity()
         .load_session_id();
@@ -128,24 +132,25 @@ pub(super) fn run(sdk: &mut Session, directory: &Path) -> Result<Value> {
                 },
                 &mut expected,
             )?;
+            drop(reader);
+            let mut restored = vec![0; expected.len()];
+            accepted.lineage.read_source_window(SourceWindow {
+                origin: [0, 0], extent: descriptor.extent,
+            }, &mut restored)?;
             ensure!(
-                fs::read(current_spool(sdk, false)?)? == expected,
+                restored == expected,
                 "profiled zero did not restore the exact captured original F32"
             );
-            ensure!(
-                frame
-                    .rgba
-                    .iter()
-                    .zip(&profiled_original.rgba)
-                    .all(|(a, b)| a.abs_diff(*b) <= 1),
-                "profiled zero differs from original beyond Max1"
-            );
+            ensure!(frame.rgba == profiled_original.rgba,
+                "profiled zero differs from original at strict zero");
         }
         if amount == 100. {
-            fs::copy(
-                current_spool(sdk, false)?,
-                directory.join("profiled-cleaned.f32"),
-            )?;
+            let descriptor = accepted.input.original.lock().unwrap().descriptor();
+            let mut pixels = vec![0; descriptor.extent.pixels() as usize * 16];
+            accepted.lineage.read_source_window(SourceWindow {
+                origin: [0, 0], extent: descriptor.extent,
+            }, &mut pixels)?;
+            fs::write(directory.join("profiled-cleaned.f32"), pixels)?;
         }
         let native = super::reference::compare_profiled(sdk, amount, &frame.rgba, directory)?;
         ensure!(

@@ -1,7 +1,6 @@
 mod body_furu;
 mod body_skin;
-mod face_deoil;
-mod face_double_chin;
+pub(crate) mod face_double_chin;
 mod face_undereye;
 mod face_wrinkles;
 mod hair;
@@ -37,10 +36,8 @@ impl DeltaRefiner for NoopRefiner {
 
 static NOOP: NoopRefiner = NoopRefiner;
 static BODY_FURU: body_furu::FuruRefiner = body_furu::FuruRefiner;
-static BODY_HL: body_skin::BodyHlSmoothRefiner = body_skin::BodyHlSmoothRefiner;
 static BODY_NG: body_skin::BodyNeutralGrayRefiner = body_skin::BodyNeutralGrayRefiner;
 static CLOTHES_SPLIT: body_skin::ClothesSplitRefiner = body_skin::ClothesSplitRefiner;
-static FACE_DEOIL: face_deoil::FaceDeoilRefiner = face_deoil::FaceDeoilRefiner;
 static FACE_NASOLABIAL: face_wrinkles::NasolabialZoneRefiner = face_wrinkles::NasolabialZoneRefiner;
 static FACE_BEARD: face_wrinkles::BeardBelowNoseRefiner = face_wrinkles::BeardBelowNoseRefiner;
 static FACE_PERIORBITAL: face_wrinkles::PeriorbitalZoneRefiner = face_wrinkles::PeriorbitalZoneRefiner;
@@ -61,10 +58,8 @@ pub(crate) fn refiner_for(stage: StageId) -> &'static dyn DeltaRefiner {
     match stage {
         StageId::Furu => &BODY_FURU,
         StageId::HairGray => &HAIR_GRAY,
-        StageId::BodyHlSmooth => &BODY_HL,
         StageId::BodyNeutralGray => &BODY_NG,
         StageId::ClothesCoarse | StageId::ClothesDetail => &CLOTHES_SPLIT,
-        StageId::Qyg => &FACE_DEOIL,
         StageId::Flw => &FACE_NASOLABIAL,
         StageId::Qhq | StageId::Qhz => &FACE_BEARD,
         StageId::Yzw => &FACE_PERIORBITAL,

@@ -40,18 +40,25 @@ pub struct RawSessionMemory {
     runtime:crate::aux::raw_denoise::job::ModelRuntimeMemory,
     producer:Option<RawRuntimeProducer>,
     device:wgpu::Device,
-    _host:RawHostReservation,
-    _gpu:ExternalReservation,
+    host_budget:RawHostBudget,
+    host:Mutex<Option<RawHostReservation>>,
+    gpu:Mutex<Option<ExternalReservation>>,
 }
 impl RawSessionMemory {
     pub fn model(&self)->crate::aux::raw_denoise::image::ModelIdentity {self.model}
     pub fn memory(&self)->crate::aux::raw_denoise::job::ModelRuntimeMemory {self.runtime}
     pub fn producer(&self)->Option<&RawRuntimeProducer> {self.producer.as_ref()}
+    /// Caller MUST have already dropped the live ORT `RawNindDenoise` session before releasing its
+    /// host/GPU reservations (used before bounded export so the ONE 384 MiB pool reflects real VRAM).
+    pub fn release_after_model_unload(&self) {
+        self.gpu.lock().unwrap_or_else(|p| p.into_inner()).take();
+        self.host.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
     fn check(&self,plan:&RawImagePlan,host:&RawHostBudget,device:&wgpu::Device)->Result<()> {
         let m=plan.memory_plan()?;
         ensure!(self.model==plan.epoch().model && self.runtime.host_bytes==m.runtime.host_bytes && self.runtime.gpu_bytes==m.runtime.gpu_bytes
             && self.producer.as_ref()==plan.runtime_producer()
-            && self.device==*device && Arc::ptr_eq(&self._host.budget.0,&host.0),
+            && self.device==*device && Arc::ptr_eq(&self.host_budget.0,&host.0),
             "RAW runtime lease belongs to another session/weights/provider/runtime/pool/host budget");Ok(())
     }
 }
@@ -78,21 +85,31 @@ impl WgpuRenderEngine {
     pub fn reserve_raw_runtime(&self,plan:&RawImagePlan,host:&RawHostBudget)->Result<Arc<RawSessionMemory>> {
         self.context.check()?;
         let m=plan.memory_plan()?;
-        ensure!(m.runtime.gpu_bytes<=crate::texture_pool::DEFAULT_TEXTURE_BUDGET,
-            "RAW measured GPU runtime exceeds the one 384 MiB pool");
         if m.runtime.gpu_bytes==0 {
             ensure!(plan.runtime_producer().is_none_or(|p|p.provider=="CPUExecutionProvider" && p.gpu_uuid.is_none()),
                 "RAW zero GPU runtime must be the explicitly observed CPU provider");
         }
         if m.runtime.gpu_bytes>0 {
             let actual=&self.context.identity.uuid;
-            ensure!(!actual.is_empty() && plan.runtime_producer().and_then(|p|p.gpu_uuid.as_deref())==Some(actual.as_str()),
+            ensure!(plan.runtime_producer().and_then(|p|p.gpu_uuid.as_deref())
+                .is_some_and(|uuid|crate::device_identity::uuid_matches(actual,uuid)),
                 "RAW nonzero GPU runtime requires verified physical UUID matching; wgpu UUID unavailable or differs");
         }
         let charge=host.reserve(m.runtime.host_bytes)?;
-        let gpu=self.inner.lock().map_err(|_|anyhow!("GPU state poisoned"))?.pool.reserve_external(m.runtime.gpu_bytes)?;
+        let gpu={
+            let mut inner=self.inner.lock().map_err(|_|anyhow!("GPU state poisoned"))?;
+            if std::env::var_os("PM_RAW_GPU_OWNER_QA").is_some() {
+                eprintln!(concat!("[pm-gpu RAW GPU owner] {{\"pid\":{},\"model_session\":{},",
+                    "\"pool_reserved_bytes\":{},\"pool_peak_bytes\":{},\"pool_limit_bytes\":{},",
+                    "\"idle_bytes\":{},\"pipeline_asset_bytes\":{},\"runtime_requested_gpu_bytes\":{}}}"),
+                    std::process::id(),plan.epoch().model.session,inner.pool.allocated_bytes(),
+                    inner.pool.peak_allocated_bytes(),inner.pool.limit_bytes(),inner.pool.idle_cache_bytes(),
+                    inner.pool.pipeline_asset_bytes(),m.runtime.gpu_bytes);
+            }
+            inner.pool.reserve_external(m.runtime.gpu_bytes)?
+        };
         Ok(Arc::new(RawSessionMemory{model:plan.epoch().model,runtime:m.runtime,producer:plan.runtime_producer().cloned(),
-            device:self.context.device.clone(),_host:charge,_gpu:gpu}))
+            device:self.context.device.clone(),host_budget:host.clone(),host:Mutex::new(Some(charge)),gpu:Mutex::new(Some(gpu))}))
     }
     pub fn reserve_raw_for_runtime(&self,plan:&RawImagePlan,host:&RawHostBudget,runtime:Arc<RawSessionMemory>)->Result<Arc<RawResidentMemory>> {
         self.context.check()?;runtime.check(plan,host,&self.context.device)?;
@@ -122,7 +139,7 @@ impl ImageLedger for Ledger<'_> {
         ensure!(self.active.is_none(),"RAW reservation already active");
         let session=&self.residents.runtime;
         ensure!(m.runtime.host_bytes==session.runtime.host_bytes && m.runtime.gpu_bytes==session.runtime.gpu_bytes && session.device==self.engine.context.device
-            && Arc::ptr_eq(&self.host.0,&session._host.budget.0),"RAW reservation runtime/pool/host differs");
+            && Arc::ptr_eq(&self.host.0,&session.host_budget.0),"RAW reservation runtime/pool/host differs");
         ensure!(m.raw_host_bytes==self.residents.raw.raw.byte_len,"RAW residency size differs");
         let dcp_host=self.residents.raw.dcp.as_ref().map_or(0,|p|p.host_bytes());
         let host_bytes=m.host_bytes.checked_sub(m.raw_host_bytes).and_then(|n|n.checked_sub(session.runtime.host_bytes))

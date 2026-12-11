@@ -1,0 +1,207 @@
+//! Full-canvas preview components; the base cache skips only base/overlay computation.
+use crate::*;
+use execution::{command_cache, command_completed, command_identity, CacheAccess, CommandStage, StageState, TypedRenderCommand};
+
+impl Session {
+    pub(crate) fn base_cache_key(&self, recipe: &Recipe, out_w: u32, out_h: u32, options: PreviewOptions) -> Result<String> {
+        self.doc.source_sha256.context("base source identity unavailable")?;
+        let dir = self.config.retouch_models_dir.as_deref().filter(|_| retouch::enabled_with_dir(
+            &recipe.params, self.config.retouch_models_dir.as_deref()));
+        let uses_analysis = dir.is_some() || base_uses_analysis(recipe)
+            || self.doc.analysis.as_ref().is_some_and(|a| !a.retouch_patches.is_empty());
+        let provenance = self.render_preview_material_identity(&recipe.params, dir, uses_analysis)?;
+        let encoded = serde_json::to_vec(&(recipe, out_w, out_h, options.max_width, options.max_height,
+            options.neutral_compare))?;
+        let key = execution::ArtifactKey::new("render/base-preview", 2, &[&provenance.0, &encoded]);
+        Ok(key.0.iter().map(|v| format!("{v:02x}")).collect())
+    }
+}
+
+// S3/S4/S6 primary controls consume portrait sidecars; passive defaults do not enable them.
+fn base_uses_analysis(recipe: &Recipe) -> bool {
+    let p = &recipe.params;
+    pipeline::geometry_sidecar_required(p) || overlays::has_active_overlays(p)
+        || !recipe.local_curves.is_empty() || p.lt_mask > 0.0
+        || p.lt_adjustment_bank.iter().chain(p.lt_hsl_bank.iter()).any(|&v| v != 0.0)
+        || p.lt_curve_active.iter().any(|&v| v != 0)
+        || (p.skin_tone_preset != 0.0 && p.skin_tone_preset_amount != 0.0)
+        || (p.teeth_white > 0.0 && (p.teeth_desaturation > 0.0 || p.teeth_brightness > 0.0))
+        || [p.skin_smooth, p.neutral_gray_stereoscopic, p.skin_glow, p.blemish,
+            p.dark_circle, p.deoil, p.skin_texture, p.face_skin_uniform, p.body_skin_uniform,
+            p.skin_clarity, p.face_hl_smooth, p.retouch_body_hlsmooth, p.face_moisturize,
+            p.body_moisturize, p.skin_whiten, p.skin_ruddy, p.skin_temperature, p.skin_tint,
+            p.face_bright, p.skin_translucency, p.eye_bright, p.eye_red, p.silkworm,
+            p.stereo_highlight, p.stereo_shadow, p.brow_enhance, p.eye_makeup_enhance,
+            p.eye_makeup_sat, p.eye_makeup_luma, p.eye_makeup_stereo, p.lip_enhance,
+            p.lip_sat, p.lip_luma, p.lip_stereo].iter().any(|&v| v != 0.0)
+}
+
+pub(super) fn cached_base(session: &Session, key: Option<&str>, expected: (u32, u32)) -> Option<(pm_engine::Frame, execution::ArtifactId)> {
+    let id = session.sync.base_preview_artifact?;
+    let (stored, w, h, rgba) = session.sync.base_preview_cache.as_ref()?;
+    let length = (*w as usize).checked_mul(*h as usize)?.checked_mul(4)?;
+    (Some(stored.as_str()) == key && (*w, *h) == expected && *w > 0 && *h > 0 && rgba.len() == length)
+        .then(|| (pm_engine::Frame { width: *w, height: *h, rgba: rgba.clone(), gpu_ms: 0.0, mip: 0 }, id))
+}
+
+pub(super) fn base_lookup(session: &Session, key: Option<&str>, extent: (u32, u32), hit: bool) -> Option<usize> {
+    key.map(|key| command_cache(session, execution::MaterialLookup {
+        request: execution::LookupRequest::Native { store: "render/base-preview", key: serde_json::json!({
+            "key": key, "extent": [extent.0, extent.1], "format": "rgba8", "quality": "Exact"}) },
+        access: Some(if hit { CacheAccess::Hit } else { CacheAccess::Produced }), output: None,
+    }))
+}
+
+pub(super) fn base_ready(session: &Session, lookup: Option<usize>, key: Option<&str>, frame: &pm_engine::Frame,
+    id: execution::ArtifactId, hit: bool) -> StageState {
+    let observation = execution::request_observation(session);
+    let output = execution::MaterialIdentity::Native { artifact: Some(id), descriptor: serde_json::json!({
+        "key": key, "extent": [frame.width, frame.height], "format": "rgba8", "boundary": "baseAndOverlays"}) };
+    if let Some(index) = lookup { observation.bind_native(index, output); }
+    else { observation.output_identity(output); }
+    if let Some(exchange) = &session.materials.active_exchange {
+        if let Some(source) = &exchange.materials.source { observation.input(source); }
+        if let Some(analysis) = &exchange.materials.analysis { observation.input(analysis); }
+    }
+    StageState::Ready { access: if hit { CacheAccess::Hit } else { CacheAccess::Produced },
+        artifact: id, producer: "render/base-and-overlays" }
+}
+
+pub(super) struct PreviewCommand {
+    options: PreviewOptions,
+    interactive: bool,
+    skip_histogram: bool,
+    started: Instant,
+    params: Option<AdjustParams>,
+    full_extent: (u32, u32),
+    full: bool,
+    cache_key: Option<String>,
+    base_hit: bool,
+    frame_id: Option<execution::ArtifactId>,
+    pending_cache: Option<(String, u32, u32, Vec<u8>)>,
+    frame: Option<pm_engine::Frame>,
+    histogram: (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>),
+}
+impl PreviewCommand {
+    pub(super) fn new(options: PreviewOptions, interactive: bool, skip_histogram: bool, started: Instant) -> Self {
+        Self { options, interactive, skip_histogram, started, params: None, full_extent: (0, 0),
+            full: false, cache_key: None, base_hit: false, frame_id: None, pending_cache: None, frame: None,
+            histogram: (Vec::new(), Vec::new(), Vec::new(), Vec::new()) }
+    }
+}
+impl TypedRenderCommand for PreviewCommand {
+    type Output = RenderedFrame;
+    fn execute(&mut self, stage: CommandStage, session: &mut Session, recipe: &Recipe) -> Result<StageState> {
+        match stage {
+            CommandStage::Prepare => {
+                let started = Instant::now();
+                session.notify("render", "prepare", 0.0);
+                let params = session.prepare_materialized_recipe(recipe, self.options.neutral_compare)?;
+                let (w, h) = session.engine.as_ref().context("renderer unavailable")?.output_size(&backend_params(
+                    session, &retouch::native_params(&params, session.config.retouch_models_dir.as_deref())))?;
+                self.full_extent = (w, h);
+                self.full = retouch::full_preview(w, h, self.options);
+                let (tw, th) = retouch::preview_dimensions(w, h, self.options);
+                ViewportJob::for_full_canvas(pm_render_contract::RenderExtent::unchecked(w, h),
+                    pm_render_contract::RenderExtent::unchecked(tw, th), if self.interactive {
+                        RenderFidelity::InteractiveApprox
+                    } else { RenderFidelity::ExactSettled }).validate_and_plan()?;
+                session.render_timings.prepare_ms = started.elapsed().as_secs_f64() * 1000.0;
+                #[cfg(feature = "wgpu-backend")]
+                let can_cache = !session.sync.raw_owned.has_source();
+                #[cfg(not(feature = "wgpu-backend"))]
+                let can_cache = true;
+                if can_cache && !self.options.neutral_compare && !self.interactive {
+                    self.cache_key = Some(session.base_cache_key(recipe, w, h, self.options)?);
+                }
+                self.params = Some(params);
+            }
+            CommandStage::Render => {
+                let expected = retouch::preview_dimensions(self.full_extent.0, self.full_extent.1, self.options);
+                let hit = cached_base(session, self.cache_key.as_deref(), expected);
+                let lookup = base_lookup(session, self.cache_key.as_deref(), expected, hit.is_some());
+                let (frame, id) = if let Some((frame, id)) = hit {
+                    self.base_hit = true;
+                    session.render_timings.cache_status = "base_hit".into();
+                    (frame, id)
+                } else {
+                    let frame = session.render_base_preview_frame(recipe, self.params.as_ref().unwrap(), self.options,
+                        self.full_extent.0, self.full_extent.1, self.full, self.interactive)?;
+                    (frame, execution::next_artifact_id()?)
+                };
+                let state = base_ready(session, lookup, self.cache_key.as_deref(), &frame, id, self.base_hit);
+                self.frame_id = Some(id);
+                self.frame = Some(frame);
+                return Ok(state);
+            }
+            CommandStage::Overlays => {
+                let started = Instant::now();
+                let f = self.frame.as_mut().unwrap();
+                if !self.base_hit && !self.options.neutral_compare {
+                    overlays::apply_frame_overlays(&mut f.rgba, f.width, f.height, 0, 0,
+                        self.full_extent.0, self.full_extent.1, self.full_extent.0, self.full_extent.1,
+                        session.doc.analysis.as_deref(), self.params.as_ref().unwrap())?;
+                }
+                if !self.base_hit {
+                    if let Some(key) = self.cache_key.take() {
+                        self.pending_cache = Some((key, f.width, f.height, f.rgba.clone()));
+                    }
+                }
+                session.render_timings.cpu_compose_ms += started.elapsed().as_secs_f64() * 1000.0;
+                if self.base_hit || self.options.neutral_compare { return Ok(command_identity()); }
+            }
+            CommandStage::ManualTools => {
+                let started = Instant::now();
+                if self.options.neutral_compare || !session.tools.is_active() { return Ok(command_identity()); }
+                let f = self.frame.as_mut().unwrap();
+                session.tools.apply_full(&mut f.rgba, f.width, f.height, !self.interactive);
+                session.render_timings.cpu_compose_ms += started.elapsed().as_secs_f64() * 1000.0;
+            }
+            CommandStage::Resample => return Ok(command_identity()),
+            CommandStage::Histogram => {
+                let started = Instant::now();
+                let f = self.frame.as_ref().unwrap();
+                if !self.skip_histogram {
+                    self.histogram = masks::histogram_rgba_bins(&f.rgba, f.width, f.height);
+                    if !self.options.neutral_compare {
+                        if let Ok((source_digest, recipe_digest, geometry_digest)) = session.histogram_identity_digests(recipe) {
+                            let h = GlobalHistogramResult { bins_r: self.histogram.0.clone(), bins_g: self.histogram.1.clone(),
+                                bins_b: self.histogram.2.clone(), bins_luma: self.histogram.3.clone(), source_digest,
+                                recipe_digest, geometry_digest, mip_level: 0, sample_width: f.width, sample_height: f.height,
+                                histogram_ms: started.elapsed().as_secs_f64() * 1000.0 };
+                            if !self.interactive { session.histogram_cache = Some(h.clone()); }
+                            *session.async_histogram.lock().unwrap_or_else(|p| p.into_inner()) = Some(h);
+                        }
+                    }
+                }
+                session.render_timings.histogram_ms = started.elapsed().as_secs_f64() * 1000.0;
+                if self.skip_histogram { return Ok(command_identity()); }
+            }
+            CommandStage::Publish => {
+                if let Some(cache) = self.pending_cache.take() {
+                    session.sync.base_preview_cache = Some(cache);
+                    session.sync.base_preview_artifact = self.frame_id;
+                }
+                session.notify("render", "ready", 1.0);
+                session.record_request_cache_timings();
+                if session.render_timings.cache_status.is_empty() { session.render_timings.cache_status = "miss".into(); }
+                let f = self.frame.as_ref().unwrap();
+                if !self.interactive && !self.options.neutral_compare && f.width > 0 && f.height > 0 {
+                    session.publish_effect_pyramid_async(recipe, f.width, f.height, &f.rgba);
+                }
+            }
+        }
+        Ok(command_completed(stage.spec().id))
+    }
+    fn finish(mut self, session: &mut Session) -> Result<RenderedFrame> {
+        let f = self.frame.take().context("preview command produced no pixels")?;
+        let mut timings = session.render_timings.clone();
+        timings.total_native_ms = self.started.elapsed().as_secs_f64() * 1000.0;
+        Ok(RenderedFrame { width: f.width, height: f.height, rgba: f.rgba, gpu_ms: timings.backend_wall_ms,
+            timings, histogram_r: self.histogram.0, histogram_g: self.histogram.1,
+            histogram_b: self.histogram.2, histogram_luma: self.histogram.3 })
+    }
+    fn outcome(frame: &RenderedFrame) -> RenderOutcome {
+        RenderOutcome { width: frame.width, height: frame.height, gpu_ms: frame.gpu_ms, total_ms: frame.timings.total_native_ms }
+    }
+}

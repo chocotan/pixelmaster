@@ -1,14 +1,17 @@
 //! File jobs retain accepted caches by ownership; loaded sessions are reused without eviction.
 use super::*;
 impl RetouchRuntime {
+    pub(crate) fn is_private_export(&self) -> bool {
+        self.export_accepted.is_some()
+    }
     pub(crate) fn begin_private_file_cache(&mut self) -> Result<()> {
         anyhow::ensure!(self.export_accepted.is_none(), "retouch file cache scope already active");
         let private = Self::with_strategy(self.vram_strategy.clone());
-        let mut accepted = Box::new(std::mem::replace(self, private));
+        let accepted = Box::new(std::mem::replace(self, private));
         for i in 0..COUNT {
-            if accepted.models[i].as_ref().is_some_and(|m| m.session_loaded()) {
+            if accepted.models[i].lock().unwrap_or_else(|p|p.into_inner()).as_ref().is_some_and(|m| m.session_loaded()) {
                 self.export_shared_models[i] = true;
-                self.models[i] = accepted.models[i].take();
+                self.models[i] = accepted.models[i].clone();
             }
         }
         self.model_lru = accepted.model_lru.clone();
@@ -16,11 +19,9 @@ impl RetouchRuntime {
         Ok(())
     }
     pub(crate) fn end_private_file_cache(&mut self) {
-        if let Some(mut accepted) = self.export_accepted.take() {
-            for i in 0..COUNT {
-                if self.export_shared_models[i] { accepted.models[i] = self.models[i].take(); }
-            }
-            // Drops only the job's private frames/endpoints and newly initialized sessions.
+        if let Some(accepted) = self.export_accepted.take() {
+            // Rolls back only export frame/tile/delta caches and restores accepted witness/L2;
+            // shared ORT sessions loaded into `Session.retouch_pool` stay pooled across exports.
             *self = *accepted;
         }
     }

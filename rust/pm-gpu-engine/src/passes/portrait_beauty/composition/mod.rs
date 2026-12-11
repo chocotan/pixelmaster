@@ -1,5 +1,6 @@
 //! Complete ordered S3 byte factory. Core integration is deliberately separate.
 mod late;
+pub(super) mod hlf;
 mod node;
 mod pass;
 mod plan;
@@ -15,7 +16,7 @@ use super::{
 };
 use crate::uniforms::beauty::BeautyParams;
 use anyhow::{ensure, Result};
-pub use node::{sidecar_hash, CompositionNode};
+pub use node::{sidecar_hash, sidecar_hash_with_canvas, CompositionNode};
 pub use pass::CompositionPass;
 pub use plan::{CompositionPlan, ImageLifetime, InternalStage};
 pub use resources::{CallerReservation, CompositionAllocation};

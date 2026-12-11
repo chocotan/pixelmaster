@@ -42,6 +42,7 @@ interface AdjustTabProps {
   curves: CurveBank;
   localCurves: Record<string, CurveBank>;
   frame: RenderFrame | null;
+  globalHist?: { histR: number[]; histG: number[]; histB: number[]; histLuma: number[] } | null;
   originalHist?: { histR: number[]; histG: number[]; histB: number[]; histLuma: number[] } | null;
   hasPhoto: boolean;
   pointPicking: boolean;
@@ -113,6 +114,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
   curves,
   localCurves,
   frame,
+  globalHist = null,
   originalHist,
   hasPhoto,
   pointPicking,
@@ -189,21 +191,21 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
   }; */
 
   return (
-    <div className="flex flex-col">
+    <div data-acceptance-tab="adjust" className="flex flex-col">
       {/* Header + Histogram + Full/Local segmented switch */}
       <div className="p-3 space-y-2.5 border-b border-pm-border">
         <div className="flex items-center justify-between">
           <h2 className="text-xs font-semibold text-pm-text-1">图像调整</h2>
           {frame && (
-            <span className="text-[10px] font-mono text-pm-text-muted">{frame.gpuMs.toFixed(1)} ms</span>
+            <span className="text-[10px] font-mono text-pm-text-muted">{(frame.timings?.totalNativeMs ?? frame.gpuMs).toFixed(1)} ms</span>
           )}
         </div>
 
         <HistogramPanel
-          histR={frame?.histR ?? []}
-          histG={frame?.histG ?? []}
-          histB={frame?.histB ?? []}
-          histLuma={frame?.histLuma ?? []}
+          histR={globalHist?.histR ?? frame?.histR ?? []}
+          histG={globalHist?.histG ?? frame?.histG ?? []}
+          histB={globalHist?.histB ?? frame?.histB ?? []}
+          histLuma={globalHist?.histLuma ?? frame?.histLuma ?? []}
         />
 
         <div className="flex items-center gap-1.5">
@@ -485,6 +487,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
           >
             {(activeMeta?.asShotWb != null || params.kelvin > 0) && (
               <ResetSlider
+                field="kelvin"
                 label={params.kelvin > 0 ? '色温 (RAW)' : '色温 (按拍摄)'}
                 value={params.kelvin > 0 ? params.kelvin : Math.round(activeMeta?.asShotWb?.[0] ?? 6500)}
                 min={2000}
@@ -501,6 +504,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             {activeMeta?.asShotWb == null && params.kelvin === 0 && (
               <ResetSlider
                 label="色温"
+                field="temperature"
                 value={params.temperature}
                 min={-100}
                 max={100}
@@ -512,6 +516,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             )}
             <ResetSlider
               label="色调"
+              field="tint"
               value={params.tint}
               min={-100}
               max={100}
@@ -522,6 +527,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="自然饱和度"
+              field="vibrance"
               value={params.vibrance}
               min={-100}
               max={100}
@@ -532,6 +538,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="饱和度"
+              field="saturation"
               value={params.saturation}
               min={-100}
               max={100}
@@ -567,6 +574,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             }
           >
             <EditorSwitch
+              field="hdrEnabled"
               label="HDR"
               checked={params.hdrEnabled}
               hint="保留高于 SDR 白色的亮部，用于 HDR 预览与 OpenEXR 导出"
@@ -575,6 +583,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             {params.hdrEnabled && (
               <ResetSlider
                 label="最大曝光范围"
+                field="hdrMaxEv"
                 value={params.hdrMaxEv}
                 min={0}
                 max={5}
@@ -586,6 +595,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             )}
             <ResetSlider
               label="曝光"
+              field="exposure"
               value={params.exposure}
               min={-5}
               max={5}
@@ -596,6 +606,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="对比度"
+              field="contrast"
               value={params.contrast}
               min={-100}
               max={100}
@@ -605,6 +616,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="亮度"
+              field="brightness"
               value={params.brightness}
               min={-100}
               max={100}
@@ -614,6 +626,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="高光"
+              field="highlights"
               value={params.highlights}
               min={-100}
               max={100}
@@ -623,6 +636,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="阴影"
+              field="shadows"
               value={params.shadows}
               min={-100}
               max={100}
@@ -632,6 +646,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="白色"
+              field="whites"
               value={params.whites}
               min={-100}
               max={100}
@@ -641,6 +656,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="黑色"
+              field="blacks"
               value={params.blacks}
               min={-100}
               max={100}
@@ -650,6 +666,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="清晰度"
+              field="clarity"
               value={params.clarity}
               min={-100}
               max={100}
@@ -659,6 +676,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
             />
             <ResetSlider
               label="去雾"
+              field="dehaze"
               value={params.dehaze}
               min={-100}
               max={100}
@@ -684,10 +702,10 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
           >
             <CurveEditor
               curves={curves}
-              histR={originalHist?.histR ?? frame?.histR}
-              histG={originalHist?.histG ?? frame?.histG}
-              histB={originalHist?.histB ?? frame?.histB}
-              histLuma={originalHist?.histLuma ?? frame?.histLuma}
+              histR={originalHist?.histR ?? globalHist?.histR ?? frame?.histR}
+              histG={originalHist?.histG ?? globalHist?.histG ?? frame?.histG}
+              histB={originalHist?.histB ?? globalHist?.histB ?? frame?.histB}
+              histLuma={originalHist?.histLuma ?? globalHist?.histLuma ?? frame?.histLuma}
               onChange={onCurvesChange}
               tab={curveTab}
               onTabChange={setCurveTab}
@@ -722,6 +740,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
                     onMouseLeave={() => setHoverParamRegion((cur) => (cur === r.idx ? null : cur))}
                   >
                     <ResetSlider
+                      field={`parametricRegions.${r.idx}`}
                       label={r.label}
                       value={params.parametricRegions[r.idx] ?? 0}
                       min={-100}

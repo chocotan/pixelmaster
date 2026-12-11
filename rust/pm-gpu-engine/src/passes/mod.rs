@@ -1,5 +1,6 @@
 pub mod beauty_makeup;
 pub mod precision;
+pub mod retouch_composite;
 pub(crate) mod s0_source_pyramid;
 #[path = "../raw_publication/mod.rs"]
 pub mod raw_publication;

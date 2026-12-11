@@ -93,6 +93,41 @@
       "path": "custom/body_slim_flow.onnx",
       "required": false,
       "manifestId": "body-slim-flow"
+    },
+    "body_condition_v1": {
+      "category": "body_condition",
+      "filename": "body_condition_v1.onnx",
+      "path": "../ml/exports/body_condition_v1/body_condition_v1.onnx",
+      "required": false,
+      "manifestId": "body-condition-v1"
+    },
+    "body_shaping_v1": {
+      "category": "body_warp",
+      "filename": "body_shaping_v1.onnx",
+      "path": "custom/body_shaping_v1.onnx",
+      "required": false,
+      "manifestId": "body-shaping-v1"
+    },
+    "body_shaping_local_v1": {
+      "category": "body_warp",
+      "filename": "body_shaping_local_v1.onnx",
+      "path": "custom/body_shaping_local_v1.onnx",
+      "required": false,
+      "manifestId": "body-shaping-local-v1"
+    },
+    "pm_landmark_142": {
+      "category": "face_landmark",
+      "filename": "pm_landmark_142.onnx",
+      "path": "custom/pm_landmark_142.onnx",
+      "required": false,
+      "manifestId": "pm-landmark-142"
+    },
+    "pm_landmark_ext52": {
+      "category": "face_landmark",
+      "filename": "pm_landmark_ext52.onnx",
+      "path": "custom/pm_landmark_ext52.onnx",
+      "required": false,
+      "manifestId": "pm-landmark-ext52"
     }
   },
   "retouchModelsDir": "ml/exports",
@@ -125,6 +160,10 @@
       "report": "retouch/flw.onnx.export.json",
       "legacyModel": "../runs/v12-flw100-head-roi-mask4-5090/masked-flw.onnx",
       "referenceManifest": "../data/models/flw/pairs/v12-flw100-head-roi-mask4/manifest.json"
+    },
+    "wrinkles_v2": {
+      "model": "retouch/wrinkles_v2.onnx",
+      "report": "retouch/flw.onnx.export.json"
     },
     "face_skin_unify": {
       "model": "retouch/face_skin_unify.onnx",
@@ -305,10 +344,6 @@
     "sypt": {
       "model": "retouch/sypt.onnx",
       "report": "retouch/sypt.onnx.export.json"
-    },
-    "eye_whiten": {
-      "model": "retouch/eye_whiten.onnx",
-      "report": "retouch/eye_whiten.onnx.export.json"
     },
     "body_skin_unify": {
       "model": "retouch/body_skin_unify.onnx",

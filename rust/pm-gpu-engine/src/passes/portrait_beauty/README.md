@@ -1,7 +1,8 @@
 # S3 portrait operator plugins
 
-These modules translate the existing Halide `portrait.h` mathematics. They do
-not replace it with a generic beauty filter and do not run neural models.
+The legacy surface/moisture plugins translate the existing Halide `portrait.h`
+mathematics. HLF instead implements the independently recovered PixCake prepared
+RGB8 numeric contract; the old Halide beauty builder is not its reference.
 The graph/pool owns every temporary texture and immutable asset buffer.
 
 ## Implemented strategies and order
@@ -10,7 +11,7 @@ The graph/pool owns every temporary texture and immutable asset buffer.
 |---|---|---|---:|---:|
 | Early surface/reference chain | `SurfacePass` / `SurfaceNode` | `SurfaceParams`: skin_smooth, keep_texture, neutral-gray, deoil | 8, or 12 with dilated large-image references | six RGBA8Uint images, **24 B/pixel**, plus explicit 64 KiB high-frequency LUT |
 | Post-deoil signed texture | `texture::TexturePass` / `TextureNode` | signed skin_texture | 3 | three RGBA8Uint images, **12 B/pixel** |
-| Post-texture frequency separation | `FrequencyPass` / `BeautyNode` | face/body HL amount/high/low | 7 | five RGBA8Uint images for seven logical images, **20 B/pixel** |
+| Post-texture frequency separation | `FrequencyPass` / `BeautyNode` and composition | face/body HL amount/high/low | data-dependent resize DAG, global mean restoration and one mask mix | lifetime-planned RGBA8Uint/RGBA32Uint images, exact resize coefficient buffers and a **16 MiB** spline LOW8 LUT |
 | After HLFreq, before late detail | `moisture::MoisturePass` / `MoistureNode` | independent face/body moisturizing | 29–30 | lifetime-reused packed integer buffers; exact bytes from `MoisturePlan::temporary_bytes()` |
 | Late detail after moisturizing | `clarity::ClarityPass` / `ClarityNode` | signed skin_clarity | 2 | two RGBA8Uint images, **8 B/pixel** |
 
@@ -35,8 +36,9 @@ eyes, lips and makeup belong to S6.
 
 ## Boundaries and resources
 
-Graph input/output is **linear sRGB RGBA16Float, straight alpha**. Source values
-are quantized into gamma-sRGB byte attachments at the same boundaries as Halide.
+HLF accepts linear sRGB RGBA32Float or explicitly typed RGBA16Float boundaries,
+preserving F32 when provided. Source values
+are quantized into gamma-sRGB byte attachments at the project byte boundary.
 HDR excess `max(original - 1, 0)` and the original alpha are restored at output.
 Every final fp16 store composes the shared
 `passes::precision::nearest_even_fp16` implementation; integer attachments and
@@ -51,8 +53,18 @@ trusted `MaskCoverage::Empty` summary and default parameters produce **zero
 scratch allocations and zero dispatches**. Missing active masks/fields fail.
 
 Plans expose dimensions, format, physical slots, lifetimes and dependency halo.
-HLFreq reuses the same slot for decomposition-H, surface-H and reconstruction;
-surface references reuse expired horizontal buffers. Callers must allocate
+HLF computes separate face/body prepared results from one unchanged source,
+then blends project overlap coverage exactly once. Its resize stages include the
+9M work-area cap and even+2 decomposition dimensions, integer triangular axes,
+per-channel square-window histograms and full-frame integer skin means. Exact
+binary64 spline results are CPU-generated into a packed byte LUT, rather than
+approximated with F32 spline arithmetic. All scratch and resize coefficients are
+charged by the resource plan. HLF's global dependency cannot use a local halo.
+The bounded portrait-stream executor follows the same DAG using separate original,
+work and processing domains. Histogram windows retain global coordinates; exact
+integer row records are accumulated through bounded spool reads and reduced once
+by the production `mean_finish` kernel. See [HLF contract](hlf.md).
+Other surface references reuse expired horizontal buffers. Callers must allocate
 `allocation_keys()` through the shared pool and construct logical views with
 `allocation_slot()`. `SurfacePlan::asset_bytes()` additionally charges its 64 KiB
 packed-u8 operator LUT; upload `surface_lut::high_frequency_codes()` once and
@@ -78,7 +90,8 @@ be claimed. Whole-image allocation failures remain visible through the shared
 
 ## Native parity
 
-The reference is the actual production `portrait::build_native_beauty` compiled
+The following legacy comparisons exclude HLF. Their reference is the actual
+production `portrait::build_native_beauty` compiled
 with the existing Halide SDK, using runtime dimensions and all unrelated
 controls zero. Comparison providers and saved inputs are supplied explicitly
 through `PM_REFERENCE_FIXTURE_MAP`; private preparation tools are not included in
@@ -87,8 +100,8 @@ the release tree. See `docs/wgpu-rust-migration-plan.md` for the TSV contract.
 With the existing local fixtures and selected GPU configured, the comparison is:
 
 ```sh
-PM_GPU_INDEX=0 cargo test --manifest-path rust/Cargo.toml -p pm-gpu-engine \
-  --test portrait_hlf --test portrait_surface --test portrait_clarity \
+PM_GPU_INDEX=1 cargo test --manifest-path rust/Cargo.toml -p pm-gpu-engine \
+  --test portrait_surface --test portrait_clarity \
   --test portrait_texture --test portrait_moisture -- --ignored --nocapture --test-threads=1
 ```
 

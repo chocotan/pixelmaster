@@ -43,7 +43,7 @@ impl SourceReader for OriginalLinearReader<'_> {
     }
 }
 /// Core's narrow original producer: existing S0 linear decode and the original F16 storage boundary.
-pub(super) struct OriginalLinear16Reader<'a> {source:&'a SourcePyramid,identity:(u64,u64,u64)}
+pub(crate) struct OriginalLinear16Reader<'a> {source:&'a SourcePyramid,identity:(u64,u64,u64)}
 impl<'a> OriginalLinear16Reader<'a> {pub fn new(source:&'a SourcePyramid)->Self {Self {source,identity:source.content_identity()}}}
 impl SourceReader for OriginalLinear16Reader<'_> {
     fn descriptor(&self)->SourceDescriptor {SourceDescriptor {extent:RenderExtent {width:self.source.width,height:self.source.height},identity:self.source.identity,encoding:SourceEncoding::LinearSrgb,element_type:ElementType::F16}}
@@ -62,15 +62,22 @@ pub struct SourceMipFactory { pipeline: wgpu::ComputePipeline }
 impl SourceMipFactory {
     pub fn new(ctx: &GpuContext) -> Result<Self> {
         ctx.check()?;
-        ctx.device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let module = ctx.device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("product original SourceMip bounded addressing"), source: wgpu::ShaderSource::Wgsl(source_mip_shader_source().into()),
-        });
-        let pipeline = ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("product SourceMip"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None,
-        });
-        if let Some(error) = pollster::block_on(ctx.device.pop_error_scope()) { anyhow::bail!("SourceMip shader: {error}"); }
-        ctx.check()?; Ok(Self { pipeline })
+        let pipeline = ctx.with_validation_scope("SourceMip", |device, _| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("product original SourceMip bounded addressing"),
+                source: wgpu::ShaderSource::Wgsl(source_mip_shader_source().into()),
+            });
+            Ok(device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("product SourceMip"),
+                layout: None,
+                module: &module,
+                entry_point: Some("main"),
+                compilation_options: Default::default(),
+                cache: ctx.pipeline_cache(),
+            }))
+        })?;
+        ctx.mark_pipeline_cache_dirty();
+        Ok(Self { pipeline })
     }
     /// Real GPU 2x2 reduction of the immutable whole mip, each upload/readback bounded.
     /// Source0 never becomes a GPU whole-frame texture. Odd ceil-half taps use global clamp.

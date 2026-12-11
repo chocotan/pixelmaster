@@ -1,31 +1,23 @@
 //! Reusable native photo analysis over an engine-decoded image.
 
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
 use anyhow::{Context, Result};
 
 use crate::{
-    body_parser::{self, BodyParser},
-    face_flow::{BodySlimFlow, FaceFlowField, FaceSlimFlow, FaceSmoothFlow},
-    landmark::Landmark106,
-    parser::FaceParser,
-    pose::{self, PoseEstimator, PoseInstance},
+    analysis_models::{AnalysisModel, AnalysisModelKind, AnalysisModelProvider, DirectAnalysisModels},
+    body_condition_v1::BodyConditionPrediction,
+    body_parser,
+    body_shaping_materials::{self, BodyShapingPersonMaterial},
+    face_flow::FaceFlowField,
+    pose::{self, PoseInstance},
     retouch::RetouchPatch,
-    scrfd::Scrfd,
     AIContext, Face,
 };
 
 const ANALYSIS_MAX_EDGE: u32 = 2048;
-const SCRFD_MODEL: &str = "scrfd_2.5g_bnkps.onnx";
-const LANDMARK_MODEL: &str = "landmark_2d106.onnx";
-const POSE_MODEL: &str = "yolov8n_pose.onnx";
-const BODY_PARSER_MODEL: &str = body_parser::MODEL_FILENAME;
-const FACE_PARSER_MODEL: &str = "face_parsing_segnext22.onnx";
-const FACE_SLIM_FLOW_MODEL: &str = "face_slim_flow.onnx";
-const FACE_SMOOTH_FLOW_MODEL: &str = "face_smooth_flow.onnx";
-const BODY_SLIM_FLOW_MODEL: &str = "body_slim_flow.onnx";
 pub const MODEL_REVISION: &str =
-    "scrfd_2.5g+lm106+yolov8n-pose17+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v44";
+    "scrfd_2.5g+lm106+lm194-ext52-v1+yolov8n-pose17+body-parsing-v5-base-retouch-mask-v1+segnext22-protected+eye-white-iris-v1+face-slim-flow-v1+face-smooth-flow-v1+body-slim-flow-v1+body-shaping-v1-three-conditions+scoped-feedback-bilinear-rgb8-v1+body-shaping-local-v1+body-condition-v1+no-face-sdk-profile0+scrfd-grid0+lm106-bbox-rgb+lm106-topology+face-slot-fallback+pipeline-v49";
 
 /// Complete native analysis payload for one decoded photo.
 #[derive(Debug, Clone)]
@@ -53,47 +45,39 @@ pub struct PhotoAnalysis {
     pub face_smooth_flows: Vec<Option<FaceFlowField>>,
     /// Cached per-pose neural background-locked body slimming optical flow fields (`len() == context.poses.len()` or empty).
     pub body_slim_flows: Vec<Option<FaceFlowField>>,
+    /// Owned per-pose 0/1/2 raw fields, optional ordinary route and independent local masks.
+    pub body_shaping_materials: Vec<BodyShapingPersonMaterial>,
 }
 
-enum OptionalModel<T> {
-    Unloaded,
-    Ready(T),
-    Unavailable,
-}
-
-/// Lazily loaded native model set rooted at an explicit model directory.
+/// Analysis owns photo outputs; the injected provider owns model sessions.
 pub struct NativePhotoAnalyzer {
     models_dir: PathBuf,
-    cpu: bool,
-    scrfd: Option<Scrfd>,
-    landmark: OptionalModel<Landmark106>,
-    pose: OptionalModel<PoseEstimator>,
-    body_parser: OptionalModel<BodyParser>,
-    face_parser: OptionalModel<FaceParser>,
-    face_flow: OptionalModel<FaceSlimFlow>,
-    face_smooth_flow: OptionalModel<FaceSmoothFlow>,
-    body_slim_flow: OptionalModel<BodySlimFlow>,
+    provider: Arc<dyn AnalysisModelProvider>,
+}
+
+macro_rules! with_model {
+    ($analyzer:expr, $kind:ident, |$model:ident| $body:expr) => {
+        $analyzer.with_model(AnalysisModelKind::$kind, |model| match model {
+            AnalysisModel::$kind($model) => $body,
+            _ => anyhow::bail!("analysis provider returned the wrong model kind"),
+        })
+    };
 }
 
 impl NativePhotoAnalyzer {
     pub fn new(models_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            models_dir: models_dir.into(),
-            cpu: false,
-            scrfd: None,
-            landmark: OptionalModel::Unloaded,
-            pose: OptionalModel::Unloaded,
-            body_parser: OptionalModel::Unloaded,
-            face_parser: OptionalModel::Unloaded,
-            face_flow: OptionalModel::Unloaded,
-            face_smooth_flow: OptionalModel::Unloaded,
-            body_slim_flow: OptionalModel::Unloaded,
-        }
+        let directory = models_dir.into();
+        Self::with_provider(directory.clone(), Arc::new(DirectAnalysisModels { directory, cpu: false }))
     }
 
     /// Keep every analysis model on the CPU, independently of GPU availability.
     pub fn new_cpu(models_dir: impl Into<PathBuf>) -> Self {
-        Self { cpu: true, ..Self::new(models_dir) }
+        let directory = models_dir.into();
+        Self::with_provider(directory.clone(), Arc::new(DirectAnalysisModels { directory, cpu: true }))
+    }
+
+    pub fn with_provider(models_dir: impl Into<PathBuf>, provider: Arc<dyn AnalysisModelProvider>) -> Self {
+        Self { models_dir: models_dir.into(), provider }
     }
 
     pub fn models_dir(&self) -> &Path {
@@ -107,33 +91,23 @@ impl NativePhotoAnalyzer {
         let transform =
             ProxyTransform::new(decoded.width, decoded.height, proxy_width, proxy_height);
 
-        let mut faces = self.scrfd()?.detect(&proxy).context("run SCRFD")?;
-        self.scrfd = None;
-        // Single-pass YOLOv8n-Pose directly emits all COCO-17 person instances without
-        // requiring an extra body segmentation pre-pass.
-        let mut poses = self
-            .pose()
-            .and_then(|model| model.detect(&proxy).ok())
+        let mut faces = with_model!(self, Scrfd, |model| model.detect(&proxy))?
+            .context("required SCRFD model unavailable")?;
+        let face_conditions = self.infer_body_conditions(&proxy, &faces)?;
+        // YOLO directly emits COCO-17 instances without a body segmentation pre-pass.
+        let mut poses = with_model!(self, Pose, |model| Ok(model.detect(&proxy).unwrap_or_default()))?
             .unwrap_or_default();
         pose::associate_faces(&mut faces, &mut poses);
-        self.pose = OptionalModel::Unloaded;
 
         // The legacy RGBA face mask is intentionally absent. SegNeXt writes
         // authoritative face semantics directly into the persistent local bank.
         let face_mask_rgba = None;
 
         let mut slot_faces = [-1; 4];
-        let mut instances = self
-            .body_parser()?
-            .map(|model| model.parse_persons_soft(&proxy, &poses, &faces))
-            .transpose()?;
+        let mut instances = with_model!(self, BodyParser, |model| model.parse_persons_soft(&proxy, &poses, &faces))?;
         if instances.is_none() && !faces.is_empty() {
             instances = Some(body_parser::ParsedPersons::empty(proxy_width, proxy_height));
         }
-        // Each stage produces owned CPU metadata/tensors. Its CUDA session is
-        // no longer needed by following stages; release the arena before loading
-        // the next model instead of adding every model's peak working set.
-        self.body_parser = OptionalModel::Unloaded;
         let (local_tone_bank, person_count) = instances
             .map(|mut instances| -> Result<_> {
                 self.apply_face_details(&proxy, &faces, &mut instances)?;
@@ -144,32 +118,36 @@ impl NativePhotoAnalyzer {
             })
             .transpose()?
             .unwrap_or((None, 0));
-        self.face_parser = OptionalModel::Unloaded;
         // All skin & portrait retouching is performed by PixelMaster's 41 dedicated ONNX models.
         let retouch_patches: Vec<RetouchPatch> = Vec::new();
 
-        if let Some(model) = self.landmark() {
+        with_model!(self, Landmark, |model| {
             for face in &mut faces {
                 face.landmarks = model.infer(&proxy, &face.bbox).unwrap_or_default();
                 face.regions = crate::derive_regions(face);
             }
-        }
-        self.landmark = OptionalModel::Unloaded;
-        let mut face_flows: Vec<Option<FaceFlowField>> = if let Some(flow_model) = self.face_flow()
-        {
-            faces
-                .iter()
-                .map(|face| flow_model.infer(&proxy, face).ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        self.face_flow = OptionalModel::Unloaded;
+            Ok(())
+        })?;
+        with_model!(self, Landmark142, |stage1| {
+            with_model!(self, LandmarkExt52, |stage2| {
+                for face in &mut faces {
+                    if let Ok(out) = crate::landmark::Landmark194::infer_sessions(stage1, stage2, &proxy, &face.bbox) {
+                        face.landmarks_194 = Some(out.landmarks_194);
+                        face.pose_euler = Some(out.pose_euler);
+                    }
+                }
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+        let mut face_flows: Vec<Option<FaceFlowField>> = with_model!(self, FaceFlow, |flow_model| {
+            Ok(faces.iter().map(|face| flow_model.infer(&proxy, face).ok()).collect())
+        })?.unwrap_or_default();
         let mut face_smooth_flows: Vec<Option<FaceFlowField>> =
-            if let Some(smooth_model) = self.face_smooth_flow() {
+            with_model!(self, FaceSmoothFlow, |smooth_model| {
                 let bank_ref = local_tone_bank.as_deref();
                 let pixels = (proxy_width as usize) * (proxy_height as usize);
-                faces
+                Ok(faces
                     .iter()
                     .enumerate()
                     .map(|(face_idx, face)| {
@@ -178,16 +156,13 @@ impl NativePhotoAnalyzer {
                         });
                         smooth_model.infer(&proxy, face, mask.as_deref()).ok()
                     })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        self.face_smooth_flow = OptionalModel::Unloaded;
+                    .collect())
+            })?.unwrap_or_default();
         let mut body_slim_flows: Vec<Option<FaceFlowField>> =
-            if let Some(body_model) = self.body_slim_flow() {
+            with_model!(self, BodySlimFlow, |body_model| {
                 let bank_ref = local_tone_bank.as_deref();
                 let pixels = (proxy_width as usize) * (proxy_height as usize);
-                poses
+                Ok(poses
                     .iter()
                     .map(|pose| {
                         let mask = bank_ref.map(|bank| {
@@ -195,11 +170,9 @@ impl NativePhotoAnalyzer {
                         });
                         body_model.infer(&proxy, pose, mask.as_deref()).ok()
                     })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        self.body_slim_flow = OptionalModel::Unloaded;
+                    .collect())
+            })?.unwrap_or_default();
+        let mut body_shaping_materials = self.infer_body_shaping_materials(&proxy, &poses, &face_conditions)?;
         let person_previews = slot_previews(&proxy, &faces, slot_faces);
         for face in &mut faces {
             transform.face_to_source(face);
@@ -216,6 +189,21 @@ impl NativePhotoAnalyzer {
         for pose in &mut poses {
             transform.pose_to_source(pose);
         }
+        for (material, pose) in body_shaping_materials.iter_mut().zip(&poses) {
+            material.source_bbox = pose.bbox;
+            for field in material.base_fields.iter_mut().flatten()
+                .chain(material.feedback_scopes.iter_mut().map(|feedback| &mut feedback.field))
+            {
+                field.scale_to_source(transform.scale_x, transform.scale_y)?;
+            }
+            if let Some(mask) = &mut material.local_mask {
+                mask.scale_to_source(transform.scale_x, transform.scale_y)?;
+                // Endpoint proxy scaling does not round proxy dimensions to source dimensions.
+                mask.source_width = decoded.width;
+                mask.source_height = decoded.height;
+            }
+        }
+        body_shaping_materials::validate_materials(&body_shaping_materials, &poses, decoded.width, decoded.height, proxy_width, proxy_height)?;
 
         Ok(PhotoAnalysis {
             context: AIContext {
@@ -238,110 +226,80 @@ impl NativePhotoAnalyzer {
             face_flows,
             face_smooth_flows,
             body_slim_flows,
+            body_shaping_materials,
         })
     }
 
-    fn scrfd(&mut self) -> Result<&mut Scrfd> {
-        if self.scrfd.is_none() {
-            let path = crate::model_paths::resolve_model_file(&self.models_dir, SCRFD_MODEL);
-            self.scrfd = Some(
-                crate::model_manifest::verify_model_path(SCRFD_MODEL, &path)
-                    .with_context(|| format!("verify required SCRFD model {}", path.display()))
-                    .and_then(|_| {
-                        if self.cpu {
-                            Scrfd::new_cpu(&path.to_string_lossy())
-                        } else {
-                            Scrfd::new(&path.to_string_lossy())
-                        }
-                    })
-                    .with_context(|| format!("load required SCRFD model {}", path.display()))?,
-            );
+    fn with_model<T>(&self, kind: AnalysisModelKind, mut run: impl FnMut(&mut AnalysisModel) -> Result<T>) -> Result<Option<T>> {
+        let mut result = None;
+        self.provider.with_model(kind, &mut |model| {
+            result = Some(run(model)?);
+            Ok(())
+        })?;
+        Ok(result)
+    }
+
+    fn infer_body_conditions(
+        &mut self,
+        proxy: &image::RgbImage,
+        faces: &[Face],
+    ) -> Result<Vec<Option<BodyConditionPrediction>>> {
+        if faces.is_empty() { return Ok(Vec::new()); }
+        Ok(with_model!(self, BodyCondition, |model| {
+            faces.iter().enumerate().map(|(face_index, face)| {
+                model.infer(proxy, &face.kps).map(Some)
+                    .with_context(|| format!("body condition face {face_index}"))
+            }).collect()
+        })?.unwrap_or_else(|| vec![None; faces.len()]))
+    }
+
+    fn infer_body_shaping_materials(
+        &mut self,
+        proxy: &image::RgbImage,
+        poses: &[PoseInstance],
+        face_conditions: &[Option<BodyConditionPrediction>],
+    ) -> Result<Vec<BodyShapingPersonMaterial>> {
+        anyhow::ensure!(poses.len() <= body_shaping_materials::MAX_PERSON_MATERIALS, "too many body shaping poses");
+        let mut materials: Vec<_> = poses.iter().enumerate().map(|(pose_index, pose)| BodyShapingPersonMaterial {
+            pose_index,
+            source_bbox: pose.bbox,
+            proxy_bbox: pose.bbox,
+            // SDK's no-face pose producer uses type 0; this is a profile default, not an attribute prediction.
+            normal_condition: match pose.face_index {
+                None => Some(0),
+                Some(index) => face_conditions.get(index).copied().flatten()
+                    .map(BodyConditionPrediction::normal_condition),
+            },
+            base_fields: None,
+            feedback_scopes: Vec::new(),
+            local_mask: None,
+        }).collect();
+        body_shaping_materials::validate_materials(&materials, poses, proxy.width(), proxy.height(), proxy.width(), proxy.height())?;
+        if poses.is_empty() {
+            return Ok(materials);
         }
-        Ok(self.scrfd.as_mut().expect("SCRFD initialized above"))
-    }
-
-    fn landmark(&mut self) -> Option<&mut Landmark106> {
-        load_optional_model(
-            &self.models_dir,
-            LANDMARK_MODEL,
-            &mut self.landmark,
-            if self.cpu { Landmark106::new_cpu } else { Landmark106::new },
-        )
-    }
-
-    fn pose(&mut self) -> Option<&mut PoseEstimator> {
-        load_optional_model(
-            &self.models_dir,
-            POSE_MODEL,
-            &mut self.pose,
-            if self.cpu { PoseEstimator::new_cpu } else { PoseEstimator::new },
-        )
-    }
-
-    fn body_parser(&mut self) -> Result<Option<&mut BodyParser>> {
-        if matches!(self.body_parser, OptionalModel::Unloaded) {
-            let path = crate::model_paths::resolve_model_file(&self.models_dir, BODY_PARSER_MODEL);
-            match std::fs::metadata(&path) {
-                Ok(_) => {
-                    let model = if self.cpu {
-                        BodyParser::new_cpu(&path.to_string_lossy())
-                    } else {
-                        BodyParser::new(&path.to_string_lossy())
-                    }.with_context(|| format!("load body v5 model {}", path.display()))?;
-                    self.body_parser = OptionalModel::Ready(model);
+        with_model!(self, BodyShaping, |model| {
+                for (material, pose) in materials.iter_mut().zip(poses) {
+                    material.base_fields = Some([
+                        model.infer(proxy, pose, 0).with_context(|| format!("body shaping pose {} condition 0", material.pose_index))?,
+                        model.infer(proxy, pose, 1).with_context(|| format!("body shaping pose {} condition 1", material.pose_index))?,
+                        model.infer(proxy, pose, 2).with_context(|| format!("body shaping pose {} condition 2", material.pose_index))?,
+                    ]);
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    for retired in ["body_parsing_convnext29.onnx", "body_parsing_convnext29_fp16.onnx"] {
-                        // Do not resolve retired aliases through a custom paths config.
-                        if [self.models_dir.join("custom").join(retired), self.models_dir.join(retired)].iter().any(|p| p.exists()) {
-                            anyhow::bail!("人体模型 {retired} 已退休，请安装 {BODY_PARSER_MODEL}；旧模型不能冒名作为 v5 加载");
-                        }
-                    }
-                    self.body_parser = OptionalModel::Unavailable;
+                // Missing face-model routes remain unavailable; unassociated poses
+                // use the explicitly documented SDK profile default. No pose is re-estimated.
+                crate::body_shaping_scene::infer_feedback_scopes(proxy, poses, &mut materials,
+                    |stage, pose, condition| model.infer(stage, pose, condition))?;
+            Ok(())
+        })?;
+        with_model!(self, BodyShapingLocal, |model| {
+                for (material, pose) in materials.iter_mut().zip(poses) {
+                    material.local_mask = Some(model.infer(proxy, pose.bbox)
+                        .with_context(|| format!("body shaping local pose {}", material.pose_index))?);
                 }
-                Err(error) => return Err(error).with_context(|| format!("read body v5 model {}", path.display())),
-            }
-        }
-        Ok(match &mut self.body_parser {
-            OptionalModel::Ready(model) => Some(model),
-            OptionalModel::Unloaded | OptionalModel::Unavailable => None,
-        })
-    }
-
-    fn face_parser(&mut self) -> Option<&mut FaceParser> {
-        load_optional_model(
-            &self.models_dir,
-            FACE_PARSER_MODEL,
-            &mut self.face_parser,
-            if self.cpu { FaceParser::new_cpu } else { FaceParser::new },
-        )
-    }
-
-    fn face_flow(&mut self) -> Option<&mut FaceSlimFlow> {
-        load_optional_model(
-            &self.models_dir,
-            FACE_SLIM_FLOW_MODEL,
-            &mut self.face_flow,
-            if self.cpu { FaceSlimFlow::new_cpu } else { FaceSlimFlow::new },
-        )
-    }
-
-    fn face_smooth_flow(&mut self) -> Option<&mut FaceSmoothFlow> {
-        load_optional_model(
-            &self.models_dir,
-            FACE_SMOOTH_FLOW_MODEL,
-            &mut self.face_smooth_flow,
-            if self.cpu { FaceSmoothFlow::new_cpu } else { FaceSmoothFlow::new },
-        )
-    }
-
-    fn body_slim_flow(&mut self) -> Option<&mut BodySlimFlow> {
-        load_optional_model(
-            &self.models_dir,
-            BODY_SLIM_FLOW_MODEL,
-            &mut self.body_slim_flow,
-            if self.cpu { BodySlimFlow::new_cpu } else { BodySlimFlow::new },
-        )
+            Ok(())
+        })?;
+        Ok(materials)
     }
 
     fn apply_face_details(
@@ -350,9 +308,7 @@ impl NativePhotoAnalyzer {
         faces: &[Face],
         instances: &mut body_parser::ParsedPersons,
     ) -> Result<()> {
-        let Some(parser) = self.face_parser() else {
-            return Ok(());
-        };
+        with_model!(self, FaceParser, |parser| {
         let body_slots = instances.slot_face_indices;
         fill_face_slots(&mut instances.slot_face_indices, faces.len());
         for (slot, face_index) in instances.slot_face_indices.into_iter().enumerate() {
@@ -368,6 +324,8 @@ impl NativePhotoAnalyzer {
             };
             instances.set_face_mask(slot, mask, body_slots[slot] == face_index)?;
         }
+        Ok(())
+        })?;
         Ok(())
     }
 }
@@ -455,30 +413,6 @@ fn extract_person_plane(
         }
     }
     out
-}
-
-fn load_optional_model<'a, T>(
-    models_dir: &Path,
-    filename: &str,
-    slot: &'a mut OptionalModel<T>,
-    load: impl FnOnce(&str) -> Result<T>,
-) -> Option<&'a mut T> {
-    if matches!(slot, OptionalModel::Unloaded) {
-        let path = crate::model_paths::resolve_model_file(models_dir, filename);
-        *slot = if path.is_file()
-            && crate::model_manifest::verify_model_path(filename, &path).is_ok()
-        {
-            load(&path.to_string_lossy())
-                .map(OptionalModel::Ready)
-                .unwrap_or(OptionalModel::Unavailable)
-        } else {
-            OptionalModel::Unavailable
-        };
-    }
-    match slot {
-        OptionalModel::Ready(model) => Some(model),
-        OptionalModel::Unloaded | OptionalModel::Unavailable => None,
-    }
 }
 
 #[cfg(test)]
@@ -696,6 +630,12 @@ impl ProxyTransform {
             point[0] = self.source_x(point[0]);
             point[1] = self.source_y(point[1]);
         }
+        if let Some(pts194) = face.landmarks_194.as_mut() {
+            for point in pts194 {
+                point[0] = self.source_x(point[0]);
+                point[1] = self.source_y(point[1]);
+            }
+        }
         if let Some(regions) = face.regions.as_mut() {
             regions.eye_l[0] = self.source_x(regions.eye_l[0]);
             regions.eye_l[1] = self.source_y(regions.eye_l[1]);
@@ -735,6 +675,103 @@ mod tests {
     use super::*;
     use crate::FaceRegions;
     use pm_engine::{DecodedImage, ExifInfo, SourceEncoding};
+
+    #[test]
+    fn injected_provider_is_shared_across_photos_and_errors_are_not_optional_misses() {
+        struct FakeProvider(std::sync::Mutex<Vec<AnalysisModelKind>>);
+        impl AnalysisModelProvider for FakeProvider {
+            fn with_model(&self, kind: AnalysisModelKind, _: &mut dyn FnMut(&mut AnalysisModel) -> Result<()>) -> Result<()> {
+                self.0.lock().unwrap().push(kind);
+                anyhow::bail!("fake provider cancelled")
+            }
+        }
+        let provider = Arc::new(FakeProvider(std::sync::Mutex::new(Vec::new())));
+        let mut first = NativePhotoAnalyzer::with_provider("unused-models", provider.clone());
+        let mut second = NativePhotoAnalyzer::with_provider("unused-models", provider.clone());
+        assert!(Arc::ptr_eq(&first.provider, &second.provider));
+        let image = decoded(2, 2, |_, _| [0.0, 0.0, 0.0, 1.0]);
+        assert!(first.analyze(&image).unwrap_err().to_string().contains("fake provider cancelled"));
+        assert!(second.analyze(&image).unwrap_err().to_string().contains("fake provider cancelled"));
+        let error = first.with_model(AnalysisModelKind::Pose, |_| Ok(())).unwrap_err();
+        assert!(error.to_string().contains("fake provider cancelled"));
+        assert_eq!(*provider.0.lock().unwrap(), [AnalysisModelKind::Scrfd, AnalysisModelKind::Scrfd, AnalysisModelKind::Pose]);
+    }
+
+    #[test]
+    fn new_body_candidates_are_optional_only_when_absent_and_errors_stay_visible() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ml/build/body_shaping_v1")
+            .join(format!("pm-body-candidates-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for kind in [AnalysisModelKind::BodyCondition, AnalysisModelKind::BodyShaping, AnalysisModelKind::BodyShapingLocal] {
+            let filename = kind.filename();
+            assert!(kind.resolve(&dir).unwrap().is_none());
+            let path = dir.join(filename);
+            std::fs::write(&path, b"").unwrap();
+            assert!(kind.resolve(&dir).is_err());
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert!(kind.resolve(&dir).is_err());
+            std::fs::remove_dir(&path).unwrap();
+            #[cfg(unix)] {
+                std::os::unix::fs::symlink("missing-candidate.onnx", &path).unwrap();
+                assert!(kind.resolve(&dir).is_err());
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+        let mut analyzer = NativePhotoAnalyzer::new_cpu(&dir);
+        let proxy = image::RgbImage::new(10, 8);
+        assert!(analyzer.infer_body_conditions(&proxy, &[]).unwrap().is_empty());
+        assert!(analyzer.infer_body_shaping_materials(&proxy, &[], &[]).unwrap().is_empty());
+        let pose = PoseInstance {
+            person_id: 0, instance_id: None, bbox: [1.0, 1.0, 8.0, 7.0], score: 1.0,
+            keypoints: [[0.0; 3]; 17], face_index: None, reliability: 1.0,
+        };
+        let materials = analyzer.infer_body_shaping_materials(&proxy, &[pose.clone(), pose.clone()], &[]).unwrap();
+        assert_eq!(materials.len(), 2);
+        for (index, material) in materials.iter().enumerate() {
+            assert_eq!(material.pose_index, index);
+            assert_eq!(material.source_bbox, pose.bbox);
+            assert_eq!(material.normal_condition, Some(0));
+            assert!(material.base_fields.is_none() && material.feedback_scopes.is_empty() && material.local_mask.is_none());
+        }
+        let invalid = PoseInstance { bbox: [0.0; 4], ..pose };
+        assert!(analyzer.infer_body_shaping_materials(&proxy, &[invalid], &[]).unwrap_err().to_string().contains("nonempty source bbox"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ordinary_routes_follow_faces_and_explicit_sdk_no_face_profile() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ml/build/body_shaping_v1")
+            .join(format!("pm-body-route-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut analyzer = NativePhotoAnalyzer::new_cpu(&dir);
+        let proxy = image::RgbImage::new(10, 8);
+        let face = Face {
+            bbox: [1.0, 1.0, 8.0, 7.0], score: 1.0, kps: [[0.0; 2]; 5],
+            landmarks: Vec::new(), landmarks_194: None, pose_euler: None,
+            skin_tone: [0.0; 3], regions: None, person_id: None, instance_id: None,
+        };
+        assert_eq!(analyzer.infer_body_conditions(&proxy, &[face.clone(), face]).unwrap(), vec![None, None]);
+        let predictions = [
+            Some(BodyConditionPrediction::from_logits(&[1, 2], &[0.0, 1.0]).unwrap()),
+            Some(BodyConditionPrediction::from_logits(&[1, 2], &[1.0, 0.0]).unwrap()),
+            None,
+            Some(BodyConditionPrediction::from_logits(&[1, 2], &[0.0, 0.0]).unwrap()),
+        ];
+        let poses: Vec<_> = [Some(1), None, Some(0), Some(2), Some(3), Some(99)].into_iter()
+            .enumerate().map(|(index, face_index)| PoseInstance {
+                person_id: index as u8, instance_id: None, bbox: [1.0, 1.0, 8.0, 7.0], score: 1.0,
+                keypoints: [[0.0; 3]; 17], face_index, reliability: 1.0,
+            }).collect();
+        let materials = analyzer.infer_body_shaping_materials(&proxy, &poses, &predictions).unwrap();
+        assert_eq!(materials.iter().map(|material| material.normal_condition).collect::<Vec<_>>(),
+            vec![Some(1), Some(0), Some(0), None, Some(1), None]);
+        assert!(materials.iter().all(|material| material.base_fields.is_none()
+            && material.feedback_scopes.is_empty() && material.local_mask.is_none()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn native_patch_keeps_every_prediction_pixel_and_only_resizes_alpha() {
@@ -815,6 +852,8 @@ mod tests {
             score: 1.0,
             kps: [[250.0, 125.0]; 5],
             landmarks: vec![[750.0, 375.0]],
+            landmarks_194: None,
+            pose_euler: None,
             skin_tone: [0.0; 3],
             regions: Some(FaceRegions {
                 eye_l: [250.0, 125.0, 10.0],

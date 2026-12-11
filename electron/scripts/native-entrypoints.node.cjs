@@ -28,6 +28,12 @@ for (const backend of [undefined, 'cpu', 'auto', 'invalid']) test(`native bridge
       if (name === 'electron') return { app: { isPackaged: false } };
       if (name === 'node:path') return path;
       if (name === 'node:fs') return { existsSync: () => true };
+      if (name === './renderScheduler') {
+        return {
+          createNativeRenderScheduler: () => ({ invalidate() {}, submit: (_p, fn) => fn() }),
+          nativeRequestPolicy: () => ({ priority: 0 }),
+        };
+      }
       if (name.endsWith('pm_napi.node')) return addon;
       throw new Error(`unexpected import: ${name}`);
     },
@@ -35,7 +41,16 @@ for (const backend of [undefined, 'cpu', 'auto', 'invalid']) test(`native bridge
   const foreground = exports.ensureBridge().bridge;
   assert.equal(exports.ensureBridge().bridge, foreground);
   assert.notEqual(exports.createBridgeInstance(), foreground);
-  assert.deepEqual(calls, [[], []]);
+  assert.deepEqual(
+    calls.map((args) => JSON.parse(args[0])),
+    ['ui', 'worker'].map((pipelineCacheSlot) => ({
+      backend: 'auto',
+      pipelineCacheSlot,
+      modelsDir: '/local/models',
+      retouchModelsDir: '/local/retouch',
+      ortLibrary: '/local/ort',
+    })),
+  );
   assert.deepEqual(env, originalEnv);
 });
 

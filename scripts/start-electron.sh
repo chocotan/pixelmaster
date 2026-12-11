@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+for retired_var in PM_RUNTIME_DIR PM_HALIDE_WORKER; do
+  if [[ -v "$retired_var" ]]; then
+    printf '%s is retired; unset it (wgpu rendering uses no runtime directory or worker)\n' "$retired_var" >&2
+    exit 2
+  fi
+done
 export PM_RETOUCH_MODELS="${PM_RETOUCH_MODELS:-$repo_dir/ml/exports}"
 export PM_MODELS="${PM_MODELS:-$repo_dir/models}"
 export ORT_DYLIB_PATH="${ORT_DYLIB_PATH:-$repo_dir/build/onnxruntime-gpu/lib/libonnxruntime.so.1.29.0}"

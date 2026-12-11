@@ -7,7 +7,7 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
         params.ai_denoise_amount.is_finite() && (0.0..=100.0).contains(&params.ai_denoise_amount),
         "AI denoise amount must be finite and in 0..100"
     );
-    let amount = params.ai_denoise_amount / 100.;
+    let amount = if params.ai_denoise_amount == 0. { 0. } else { params.ai_denoise_amount / 100. };
     // Zero must replay a previously accepted source before the legacy early return.
     if amount == 0. && session.sync.raw_owned.accepted.is_none() {
         return Ok(());
@@ -55,6 +55,8 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
             && input.pins.weights == weights
             && input.pins.dcp == dcp
             && input.pins.decoded == decoded_key
+            && session.sync.raw_owned.original.as_ref().map(|d| Arc::as_ptr(d) as usize)
+                == Some(input.pins.original)
             && input.pins.raw_meta == raw_meta
     };
     let accepted = session
@@ -75,7 +77,11 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
         .raw_owned
         .input
         .as_ref()
-        .filter(|input| compatible(input) && input.stamp.content == stamp.content)
+        .filter(|input| {
+            compatible(input)
+                && input.stamp.content == stamp.content
+                && input.owners.model.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+        })
     {
         input.clone()
     } else {
@@ -139,6 +145,12 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
     let mut check = |candidate: &ImageEpoch| guard.check(candidate);
     check(&epoch)?;
     let mut lineage = accepted.as_ref().map(|a| a.lineage.clone());
+    if amount > 0. && accepted.as_ref().is_some_and(|a| a.amount != amount) {
+        if let (Some(current), Some(replay)) = (lineage.as_ref(), session.sync.raw_owned.replay.iter()
+            .find(|replay| replay.amount == amount && Arc::ptr_eq(&input, &replay.input))) {
+            lineage = Some(current.with_reusable_source(&replay.lineage)?);
+        }
+    }
     if let Some(previous) = lineage
         .as_ref()
         .filter(|l| l.accepted_stamp().auxiliary != stamp.auxiliary)
@@ -174,18 +186,21 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
                 cleaned: path.with_extension("cleaned.f32"),
                 replay: path.clone(),
             };
-            let mut model = input
+            let mut model_guard = input
                 .owners
                 .model
                 .lock()
                 .map_err(|_| anyhow!("RawNIND session poisoned"))?;
+            let model = model_guard
+                .as_mut()
+                .context("RawNIND session was unloaded; rebuild input before publication")?;
             ensure!(
                 serde_json::to_value(model.identity())? == input.model_identity,
                 "owned RAW model/runtime/session identity changed"
             );
             #[cfg(test)]
             let mut capture = tests::Capture::new(
-                &mut model,
+                &mut *model,
                 engine,
                 session.cancel.clone(),
                 session
@@ -200,6 +215,11 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
             let executor = &mut capture;
             #[cfg(not(test))]
             let executor = &mut *model;
+            let pristine = session.sync.raw_owned.accepted.as_ref().map(|old| -> Result<_> {
+                ensure!(old.input.pins.same_development(&input.pins),
+                    "owned RAW pristine development changed; reopen or redevelop the source");
+                Ok(&old.lineage)
+            }).transpose()?;
             // The engine releases both renderer locks before invoking OwnedModelExecutor.
             engine.prepare_raw_publication(RawPublicationRequest {
                 plan,
@@ -211,14 +231,22 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
                 amount,
                 budget: &budget,
                 residents: input.residents.clone(),
+                pristine,
                 guard: &mut check,
             })?
         };
         check(&epoch)?;
         // Callback only reads SDK keys/files; it never reenters engine/bridge/model locks.
-        lineage = Some(engine.publish_raw_source(prepared, &input.bridge, &mut check)?);
+        lineage = Some(pm_render_contract::raw_timing::measure(
+            pm_render_contract::raw_timing::RawPhase::Publication,
+            || engine.publish_raw_source(prepared, &input.bridge, &mut check))?);
     }
     let lineage = lineage.context("owned RAW publication produced no lineage")?;
+    if let Some(cache) = lineage.take_proxy_cache() {
+        session.sync.raw_owned.proxy_cache = Some(cache);
+    }
+    retain_replay(&mut session.sync.raw_owned.replay, accepted, amount,
+        |a| Arc::ptr_eq(&input, &a.input), |a| a.amount);
     session.sync.raw_owned.accepted = Some(Accepted {
         input,
         lineage,
@@ -226,3 +254,22 @@ pub(crate) fn ensure(session: &mut Session, params: &AdjustParams) -> Result<()>
     });
     Ok(())
 }
+
+fn retain_replay<T>(history: &mut Vec<T>, previous: Option<T>, requested: f32,
+    same_input: impl Fn(&T) -> bool, amount: impl Fn(&T) -> f32) {
+    if let Some(previous) = previous {
+        history.retain(|a| same_input(a) && amount(a) != requested);
+        if amount(&previous) > 0. && amount(&previous) != requested {
+            history.push(previous);
+        }
+        // Keep two nonzero native sources in total, including the active amount.
+        let limit = if requested == 0. { 2 } else { 1 };
+        if history.len() > limit { history.remove(0); }
+    } else {
+        history.clear();
+    }
+}
+
+#[cfg(test)]
+#[path = "replay_history_tests.rs"]
+mod replay_history_tests;

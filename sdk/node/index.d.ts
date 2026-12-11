@@ -1,8 +1,4 @@
 export interface SdkConfig {
-  /** Retired worker configuration, retained for JSON compatibility and ignored. */
-  runtimeDir?: string;
-  /** Retired worker configuration, retained for JSON compatibility and ignored. */
-  workerPath?: string;
   modelsDir?: string;
   retouchModelsDir?: string;
   /** Omit to disable persistent analysis caching. */
@@ -25,7 +21,7 @@ export type CurveBank = [Array<[number,number]>,Array<[number,number]>,Array<[nu
 export interface Adjustments {
   exposure?: number; contrast?: number; saturation?: number; kelvin?: number;
   blemish?: number; skinSmooth?: number; neutralGrayStereoscopic?: number;
-  retouchTextured?: number; retouchNeutralGray?: number; retouchBlemish?: number;
+  retouchTextured?: number; retouchNeutralGray?: number; retouchBlemish?: number; retouchBlemishLegacy?: number;
   retouchFlw?: number; retouchFaceSkinUnify?: number; retouchBodyHLSmooth?: number;
   retouchBodyNeutralGray?: number; retouchEyeHxs?: number;
   retouchBodyBlemish?: number; retouchBodyBlemishDeep?: number; retouchQuzhi?: number;
@@ -48,12 +44,44 @@ export interface Recipe {
   localCurves?: Record<string,CurveBank>; dcpProfilePath?: string | null;
 }
 export interface PreviewOptions { maxWidth?: number; maxHeight?: number; neutralCompare?: boolean; }
+/** Actual host measurements inside one RAW prepare. Child intervals are included in their parent wall time. */
+export interface RawModelTiming { attempts: number; completed: number; wallMs: number; }
+export interface RawRunStats extends RawModelTiming {
+  inputCopyMs: number; runMs: number; outputCopyMs: number;
+  runAttempts: number; runCompleted: number;
+}
+export interface RawProfileCounters {
+  wallMs: number; success: boolean;
+  modelLoad: RawModelTiming;
+  calibration: { measurement: RawModelTiming; runs: RawRunStats };
+  inference: RawRunStats;
+  windows: { prepareMs: number; inputReadbackMs: number; outputUploadMs: number; developMs: number; spoolWriteMs: number };
+  replay: { operation: RawModelTiming; sourceReadMs: number; dcpPrepareMs: number; dcpEncodeMs: number;
+    blendReadbackMs: number; spoolWriteMs: number };
+  sourceBuild: RawModelTiming; publication: RawModelTiming;
+  provider: { model: string; weightsSha256: string; loadSessionId: number; graphProviders: string[];
+    selectedCudaDeviceId: number | null; gpuUuid: string | null } | null;
+}
+export interface RenderStageTimings {
+  /** ORT totals include actual calibration + image runs; rawPrepare separates them. */
+  ortLoadMs?: number; ortRunMs?: number;
+  rawPrepare?: RawProfileCounters[];
+  lockWaitMs: number; prepareMs: number; l1Ms: number; ortMs: number;
+  cpuComposeMs: number; backendWallMs: number; l3TransferMs: number; histogramMs: number;
+  /** Host wgpu preparation/encoding; device execution wait belongs to readbackMs. */
+  wgpuMs?: number | null;
+  /** Submission, GPU wait, mapping and bit-preserving copy wall time. */
+  readbackMs?: number | null;
+  totalNativeMs: number; cacheStatus: string; provider?: string | null; deviceName?: string | null;
+}
 export interface Frame {
+  timings?: RenderStageTimings;
   width: number; height: number; rgba: Uint8Array; gpuMs: number;
   rowStride: number; pixelFormat: 'rgba8'; colorSpace: 'srgb'; alphaMode: 'straight';
   histR: number[]; histG: number[]; histB: number[]; histLuma: number[];
 }
 export interface RegionFrame {
+  timings?: RenderStageTimings;
   originX: number; originY: number; width: number; height: number;
   fullWidth: number; fullHeight: number; rgba: Uint8Array; gpuMs: number;
 }
@@ -67,7 +95,7 @@ export interface ExportResult {
   /** Actual encoded HDR frame metadata; absent for SDR exports and older addons. */
   hdrColorMetadata?: HdrColorMetadata | null;
 }
-export interface PhotoInfo { path: string; width: number; height: number; isRaw: boolean; format: string; aiAnalysis?: AnalysisSummary; [name: string]: unknown; }
+export interface PhotoInfo { path: string; width: number; height: number; isRaw: boolean; format: string; rawDenoiseReady?: boolean; rawDenoiseUnavailableReason?: string | null; aiAnalysis?: AnalysisSummary; [name: string]: unknown; }
 /** Native backend identity uses the render contract's existing snake_case keys. */
 export interface RendererIdentity {
   backend: string; device_index: number; name: string; uuid: string;

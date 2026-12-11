@@ -35,6 +35,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 toml = "0.9"
+zstd = "0.13"
+pm-cache = { path = "../pm-cache" }
 pm-render-contract = { path = "../pm-render-contract" }
 pm-gpu-engine = { path = "../pm-gpu-engine", optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "webp"] }

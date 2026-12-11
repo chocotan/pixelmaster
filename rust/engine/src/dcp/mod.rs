@@ -40,7 +40,7 @@ const TAG_PROFILE_LOOK_TABLE_ENCODING: u16 = 0xC7A4;
 const TAG_BASELINE_EXPOSURE_OFFSET: u16 = 0xC7A5;
 
 /// Raw color calibration metadata captured during LibRaw development.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct RawColorMeta {
     pub make: String,
     pub model: String,

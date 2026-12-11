@@ -48,9 +48,14 @@ pub(super) struct Inputs {
     pub runtime: FilePin,
     pub dcp: Option<(FilePin, i32)>,
     pub decoded: usize,
+    pub original: usize,
     pub raw_meta: String,
 }
 impl Inputs {
+    pub(super) fn same_development(&self, other: &Self) -> bool {
+        self.source == other.source && self.dcp == other.dcp && self.decoded == other.decoded
+            && self.original == other.original && self.raw_meta == other.raw_meta
+    }
     pub(super) fn check(&self) -> Result<()> {
         self.source.check()?;
         self.weights.check()?;
@@ -93,6 +98,8 @@ impl Guard<'_> {
                     .as_ref()
                     .map(|d| Arc::as_ptr(d) as usize)
                     == Some(self.inputs.decoded)
+                && self.session.sync.raw_owned.original.as_ref().map(|d| Arc::as_ptr(d) as usize)
+                    == Some(self.inputs.original)
                 && raw_meta_key(self.session.doc.raw_color_meta.as_ref()) == self.inputs.raw_meta,
             "owned RAW document/development identity changed"
         );
