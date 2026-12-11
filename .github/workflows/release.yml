@@ -22,6 +22,16 @@ on:
         description: "Bundle AI models from Hugging Face (chocotan2026/pixelmaster) into installers"
         type: boolean
         default: false
+      platforms:
+        description: "Target platforms to package (manual dispatch only)"
+        type: choice
+        default: all
+        options:
+          - all
+          - windows-macos
+          - windows
+          - macos
+          - linux
 
 permissions:
   contents: read
@@ -35,36 +45,73 @@ env:
   HF_MODEL_REPO: chocotan2026/pixelmaster
 
 jobs:
+  plan:
+    name: Select Release Platforms
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PLATFORMS_INPUT: ${{ inputs.platforms || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          targets = [
+              {
+                  "label": "Linux x64",
+                  "os": "ubuntu-latest",
+                  "platform": "linux",
+                  "arch": "x64",
+                  "rust_target": "x86_64-unknown-linux-gnu",
+                  "eb_flags": "--linux --x64",
+                  "shell": "bash",
+                  "turbojpeg_source": "vendor",
+              },
+              {
+                  "label": "macOS Apple Silicon (arm64)",
+                  "os": "macos-15",
+                  "platform": "macos",
+                  "arch": "arm64",
+                  "rust_target": "aarch64-apple-darwin",
+                  "eb_flags": "--mac --arm64",
+                  "shell": "bash",
+                  "turbojpeg_source": "pkg-config",
+              },
+              {
+                  "label": "Windows x64",
+                  "os": "windows-latest",
+                  "platform": "windows",
+                  "arch": "x64",
+                  "rust_target": "x86_64-pc-windows-msvc",
+                  "eb_flags": "--win --x64",
+                  "shell": "pwsh",
+                  "turbojpeg_source": "explicit",
+              },
+          ]
+
+          selection = "all" if os.environ["EVENT_NAME"] != "workflow_dispatch" else os.environ["PLATFORMS_INPUT"]
+          allowed = {
+              "all": {"linux", "macos", "windows"},
+              "windows-macos": {"macos", "windows"},
+              "windows": {"windows"},
+              "macos": {"macos"},
+              "linux": {"linux"},
+          }[selection]
+          matrix = {"include": [entry for entry in targets if entry["platform"] in allowed]}
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={json.dumps(matrix, separators=(',', ':'))}\n")
+          PY
+
   build:
     name: Build ${{ matrix.label }}
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - label: Linux x64
-            os: ubuntu-latest
-            platform: linux
-            arch: x64
-            rust_target: x86_64-unknown-linux-gnu
-            eb_flags: --linux --x64
-            shell: bash
-            turbojpeg_source: vendor
-          - label: macOS Apple Silicon (arm64)
-            os: macos-15
-            platform: macos
-            arch: arm64
-            rust_target: aarch64-apple-darwin
-            eb_flags: --mac --arm64
-            shell: bash
-            turbojpeg_source: pkg-config
-          - label: Windows x64
-            os: windows-latest
-            platform: windows
-            arch: x64
-            rust_target: x86_64-pc-windows-msvc
-            eb_flags: --win --x64
-            shell: pwsh
-            turbojpeg_source: explicit
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -158,146 +205,126 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Sync version from tag or input
-        env:
-          RAW_TAG: ${{ inputs.version || github.ref_name }}
-          PUBLISH_REQUESTED: ${{ github.event_name == 'push' || inputs.publish || false }}
-        run: |
-          node -e "
-            const fs = require('fs');
-            const version = process.env.RAW_TAG.replace(/^v/, '');
-            const valid = /^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$/.test(version);
-            if (!valid && process.env.PUBLISH_REQUESTED === 'true') throw new Error('Publishing requires a version tag such as v0.1.3');
-            if (valid) {
-              for (const p of ['package.json', 'electron/package.json']) {
-                const pkg = JSON.parse(fs.readFileSync(p, 'utf8'));
-                pkg.version = version;
-                fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + '\n');
-              }
-            }
-            fs.appendFileSync(process.env.GITHUB_ENV, 'RELEASE_VERSION=' + require('./electron/package.json').version + '\n');
-          "
-
       - name: Install optional model download client
         if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
         run: python -m pip install --quiet --upgrade "huggingface_hub>=0.26"
 
-      - name: Download runtime AI models from Hugging Face
-        if: github.event_name != 'workflow_dispatch' || inputs.bundle_models
+      - name: Package Windows desktop & CLI release
+        if: matrix.platform == 'windows'
         env:
+          RAW_TAG: ${{ inputs.version || github.ref_name }}
+          REQUIRE_VALID_VERSION: ${{ github.event_name == 'push' || inputs.publish || false }}
+          BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
-          python -c "
-          import json
-          import os
-          from pathlib import Path
-          from huggingface_hub import snapshot_download
+          $pkgArgs = @{
+            RustTarget = '${{ matrix.rust_target }}'
+            Arch = '${{ matrix.arch }}'
+            KeepManifestEdits = $true
+          }
+          if ($env:RAW_TAG) { $pkgArgs.Version = $env:RAW_TAG }
+          if ($env:REQUIRE_VALID_VERSION -eq 'true') { $pkgArgs.RequireValidVersion = $true }
+          if ($env:BUNDLE_MODELS -eq 'true') { $pkgArgs.BundleModels = $true }
+          & .\scripts\package-windows.ps1 @pkgArgs
 
-          repo_id = os.environ['HF_MODEL_REPO']
-          token = os.environ.get('HF_TOKEN') or None
-          allow_patterns = [
-              'models/custom/*.onnx',
-              'models/pretrained/face/scrfd_2.5g_bnkps.onnx',
-              'models/pretrained/face/landmark_2d106.onnx',
-              'models/pretrained/face/yolov8n_pose.onnx',
-              'models/pretrained/raw/rawnind_bayer.onnx',
-              'ml/exports/retouch/*.onnx',
-              'ml/exports/retouch/*.onnx.export.json',
-          ]
-          snapshot_download(
-              repo_id=repo_id,
-              local_dir='.',
-              allow_patterns=allow_patterns,
-              token=token,
+      - name: Package macOS desktop & CLI release
+        if: matrix.platform == 'macos'
+        env:
+          RAW_TAG: ${{ inputs.version || github.ref_name }}
+          REQUIRE_VALID_VERSION: ${{ github.event_name == 'push' || inputs.publish || false }}
+          BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
+          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          args=(
+            --arch "${{ matrix.arch }}"
+            --rust-target "${{ matrix.rust_target }}"
+            --keep-manifest-edits
           )
-          print('Downloaded active AI runtime models from', repo_id)
-          package_path = Path('electron/package.json')
-          package = json.loads(package_path.read_text(encoding='utf-8'))
-          package['build']['extraResources'].extend([
-              {'from': '../models', 'to': 'models', 'filter': ['**/*.onnx']},
-              {'from': '../ml/exports/retouch', 'to': 'ml/exports/retouch', 'filter': ['*.onnx', '*.onnx.export.json']},
-          ])
-          package_path.write_text(json.dumps(package, indent=2) + '\n', encoding='utf-8')
-          "
+          if [ -n "${RAW_TAG:-}" ]; then
+            args+=(--version "$RAW_TAG")
+          fi
+          if [ "${REQUIRE_VALID_VERSION:-false}" = "true" ]; then
+            args+=(--require-valid-version)
+          fi
+          if [ "${BUNDLE_MODELS:-false}" = "true" ]; then
+            args+=(--bundle-models)
+          fi
+          bash scripts/package-macos.sh "${args[@]}"
 
-      - name: Build Rust N-API addon, headless CLI and C API (default wgpu)
+      - name: Sync version and optional models (Linux)
+        if: matrix.platform == 'linux'
+        env:
+          RAW_TAG: ${{ inputs.version || github.ref_name }}
+          REQUIRE_VALID_VERSION: ${{ github.event_name == 'push' || inputs.publish || false }}
+          BUNDLE_MODELS: ${{ github.event_name != 'workflow_dispatch' || inputs.bundle_models }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          args=(--github-env "$GITHUB_ENV")
+          if [ -n "${RAW_TAG:-}" ]; then
+            args+=(--sync-version "$RAW_TAG")
+          fi
+          if [ "${REQUIRE_VALID_VERSION:-false}" = "true" ]; then
+            args+=(--require-valid-version)
+          fi
+          if [ "${BUNDLE_MODELS:-false}" = "true" ]; then
+            args+=(--bundle-models --model-repo "$HF_MODEL_REPO")
+          fi
+          python scripts/prepare_release_bundle.py "${args[@]}"
+
+      - name: Build Rust N-API addon, headless CLI and C API (Linux)
+        if: matrix.platform == 'linux'
         run: cargo build --locked --release --manifest-path rust/Cargo.toml --target ${{ matrix.rust_target }} -p pm-napi -p pm-sdk-cli -p pm-sdk-capi
 
-      - name: Copy native addon
+      - name: Copy native addon (Linux)
+        if: matrix.platform == 'linux'
         env:
           CARGO_BUILD_TARGET: ${{ matrix.rust_target }}
         run: node electron/scripts/copy-napi.cjs
 
-      - name: Bundle ONNX Runtime alongside native addon
+      - name: Bundle ONNX Runtime alongside native addon (Linux)
+        if: matrix.platform == 'linux'
         run: python scripts/fetch-ort-runtime.py --platform ${{ matrix.platform }} --out electron/native
 
-      - name: Bundle native shared libraries alongside native addon
+      - name: Bundle native shared libraries alongside native addon (Linux)
+        if: matrix.platform == 'linux'
         run: python scripts/bundle-native-deps.py --platform ${{ matrix.platform }} --binary electron/native/pm_napi.node --out electron/native
 
-      - name: Prepare ONNX Runtime install names (macOS)
-        if: matrix.platform == 'macos'
-        run: python scripts/bundle-native-deps.py --platform macos --binary electron/native/libonnxruntime.dylib --out electron/native
-
-      - name: Install Electron dependencies
+      - name: Install Electron dependencies (Linux)
+        if: matrix.platform == 'linux'
         run: pnpm --dir electron install --frozen-lockfile
 
-      - name: Typecheck Electron
+      - name: Typecheck Electron (Linux)
+        if: matrix.platform == 'linux'
         run: pnpm --dir electron run typecheck
 
-      - name: Test Electron
+      - name: Test Electron (Linux)
+        if: matrix.platform == 'linux'
         run: pnpm --dir electron run test
 
-      - name: Build Electron UI
+      - name: Build Electron UI (Linux)
+        if: matrix.platform == 'linux'
         run: pnpm --dir electron run build
 
-      - name: Package Electron desktop installer (${{ matrix.label }})
-        if: matrix.platform != 'macos'
+      - name: Package Electron desktop installer (Linux x64)
+        if: matrix.platform == 'linux'
         working-directory: electron
         run: npx --yes electron-builder@25 ${{ matrix.eb_flags }} --publish never
 
-      - name: Package macOS app and disk image
-        if: matrix.platform == 'macos'
-        working-directory: electron
-        env:
-          CSC_LINK: ${{ secrets.APPLE_CERTIFICATE }}
-          CSC_KEY_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-        run: |
-          if [ -n "$CSC_LINK" ] && [ -n "$CSC_KEY_PASSWORD" ]; then
-            CSC_IDENTITY_AUTO_DISCOVERY=true npx --yes electron-builder@25 ${{ matrix.eb_flags }} --publish never
-          else
-            unset CSC_LINK CSC_KEY_PASSWORD
-            echo "::notice::Building unsigned macOS app (no Developer ID credentials); native dylibs use local ad-hoc signatures only."
-            CSC_IDENTITY_AUTO_DISCOVERY=false npx --yes electron-builder@25 ${{ matrix.eb_flags }} --config.mac.identity=null --config.mac.notarize=false --publish never
-          fi
-
-      - name: Package headless CLI archive (Linux / macOS)
-        if: matrix.platform != 'windows'
+      - name: Package headless CLI archive (Linux)
+        if: matrix.platform == 'linux'
         run: |
           mkdir -p electron/release/cli
           BIN_DIR="rust/target/${{ matrix.rust_target }}/release"
           cp "$BIN_DIR/pixelmaster" electron/release/cli/
-          if [ "${{ matrix.platform }}" = "macos" ]; then
-            cp electron/native/*.dylib electron/release/cli/
-          else
-            cp electron/native/*.so* electron/release/cli/
-          fi
+          cp electron/native/*.so* electron/release/cli/
           python scripts/bundle-native-deps.py \
             --platform ${{ matrix.platform }} \
             --binary electron/release/cli/pixelmaster \
             --out electron/release/cli
           tar -czf "electron/release/PixelMaster-CLI-${RELEASE_VERSION}-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C electron/release/cli .
           rm -rf electron/release/cli
-
-      - name: Package headless CLI archive (Windows)
-        if: matrix.platform == 'windows'
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          New-Item -ItemType Directory -Force -Path electron/release/cli | Out-Null
-          Copy-Item "rust/target/${{ matrix.rust_target }}/release/pixelmaster.exe" electron/release/cli/
-          Copy-Item electron/native/*.dll electron/release/cli/
-          python scripts/bundle-native-deps.py --platform windows --binary electron/release/cli/pixelmaster.exe --out electron/release/cli
-          Compress-Archive -Path electron/release/cli/* -DestinationPath "electron/release/PixelMaster-CLI-$env:RELEASE_VERSION-windows-${{ matrix.arch }}.zip"
-          Remove-Item -Recurse -Force electron/release/cli
 
       - name: Upload platform release artifacts
         uses: actions/upload-artifact@v4
