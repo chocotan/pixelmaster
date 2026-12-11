@@ -1,5 +1,12 @@
 //! CPU checks for the shared dense dependency key; no device or model creation.
 use super::*;
+use std::sync::{Mutex, MutexGuard};
+
+static PAYLOAD_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_payload_cache() -> MutexGuard<'static, ()> {
+    PAYLOAD_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
 
 fn owned_analysis() -> Arc<PhotoAnalysis> {
     let mut analysis = super::tests::analysis();
@@ -39,6 +46,7 @@ fn owned_analysis() -> Arc<PhotoAnalysis> {
 
 #[test]
 fn immutable_payload_key_reuses_complete_walk_and_cow_invalidates() {
+    let _guard = lock_payload_cache();
     let mut analysis = Arc::new(super::tests::analysis());
     let before = analysis_payload_walks();
     let expected = compute_analysis_payload_key(&analysis);
@@ -64,6 +72,7 @@ fn immutable_payload_key_reuses_complete_walk_and_cow_invalidates() {
 
 #[test]
 fn immutable_payload_cache_does_not_retain_analysis_or_trust_mutable_borrows() {
+    let _guard = lock_payload_cache();
     let analysis = owned_analysis();
     let weak = Arc::downgrade(&analysis);
     let original = analysis_payload_key_for_handle(&analysis);
@@ -80,6 +89,7 @@ fn immutable_payload_cache_does_not_retain_analysis_or_trust_mutable_borrows() {
 
 #[test]
 fn immutable_payload_dense_face_and_body_are_bitexact_to_uncached_builder() -> Result<()> {
+    let _guard = lock_payload_cache();
     let analysis = owned_analysis();
     analysis_payload_key_for_handle(&analysis);
     let before = analysis_payload_walks();
@@ -111,6 +121,7 @@ fn immutable_payload_dense_face_and_body_are_bitexact_to_uncached_builder() -> R
 
 #[test]
 fn immutable_payload_concurrent_registration_preserves_exact_key() {
+    let _guard = lock_payload_cache();
     let analysis = owned_analysis();
     let expected = compute_analysis_payload_key(&analysis);
     let barrier = Arc::new(std::sync::Barrier::new(8));
@@ -133,6 +144,7 @@ fn immutable_payload_concurrent_registration_preserves_exact_key() {
 
 #[test]
 fn immutable_payload_eviction_recomputes_without_stale_pointer_hits() {
+    let _guard = lock_payload_cache();
     let owners: Vec<_> = (0..20).map(|index| {
         let mut analysis = owned_analysis();
         Arc::get_mut(&mut analysis).unwrap().source_width += index;
@@ -150,6 +162,7 @@ fn immutable_payload_eviction_recomputes_without_stale_pointer_hits() {
 
 #[test]
 fn immutable_payload_key_cpu_diagnostic() {
+    let _guard = lock_payload_cache();
     let mut analysis = owned_analysis();
     let value = Arc::get_mut(&mut analysis).unwrap();
     value.proxy_width = 1024;

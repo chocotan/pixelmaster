@@ -722,10 +722,10 @@ impl Session {
             None
         };
         // The display base is always sampled from source at the display size; only the correction field
-        // (canonical minus L1, exactly zero outside every ROI) is projected, up- or down-sampled.
+        // (canonical minus L1, exactly zero outside every ROI) is projected when enlarging beyond canonical.
         let source_display = target_extent
             .filter(|_| matches!(view, View::Preview | View::Comparison))
-            .filter(|&(w, h)| (w, h) != (base_w, base_h));
+            .filter(|&(w, h)| w > base_w || h > base_h);
         let display_params = if has_l3 { native_p } else { l1_p };
         let source_params = source_display.and_then(|_| canonical_region::display_source_params(display_params));
         let need_l3_ref_clone = source_display.is_some() && source_params.is_none() && live_l3.is_some();

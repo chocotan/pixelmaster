@@ -87,7 +87,7 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libraw-dev libclang-dev pkg-config cmake nasm
+          sudo apt-get install -y libraw-dev libclang-dev pkg-config cmake nasm mesa-vulkan-drivers
       - name: Install native dependencies (macOS)
         if: matrix.platform == 'macos'
         run: |
