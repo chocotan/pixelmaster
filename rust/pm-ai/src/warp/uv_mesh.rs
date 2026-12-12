@@ -823,7 +823,7 @@ fn compute_vertex_scales(atlas: &FaceUvAtlas, scale_526: &[[f32; 2]; NUM_VERTS])
     scales[102] = d1;
 
     for ring in 1..=5 {
-        let w = (1.0 - 0.800001 * ring as f32).max(0.0);
+        let w = (1.0 - 0.20 * ring as f32).max(0.0);
         let start = 246 + (ring - 1) * 56;
         for v in start..(start + 56) {
             scales[v][0] *= w;
@@ -1227,10 +1227,12 @@ impl UvMeshField {
                                         let allow = match mode {
                                             GuardMode::Contour => {
                                                 let k0 = g.contour_at(fx, fy)
-                                                    * (1.0 - g.organ_lock_at(fx, fy));
+                                                    * (1.0 - g.organ_lock_at(fx, fy))
+                                                    * (1.0 - g.solid_occ_at(fx, fy));
                                                 let sfx = fx + dx * k0 * fscale_x;
                                                 let sfy = fy + dy * k0 * fscale_y;
                                                 k0 * (1.0 - g.organ_lock_at(sfx, sfy))
+                                                    * (1.0 - g.solid_occ_at(sfx, sfy))
                                             }
                                             GuardMode::WholeFace => g.small_face_at(fx, fy),
                                             GuardMode::Mouth => {

@@ -159,10 +159,10 @@ impl FaceFlowField {
         let edge = (edge_u.min(edge_v) / 8.0).clamp(0.0, 1.0);
         let win = edge * edge * (3.0 - 2.0 * edge);
 
-        // Positive slimming receives calibrated boost for decisive reshaping; negative widening
-        // uses a softer gain to prevent outward boundary folding.
+        // Positive slimming receives balanced gain when stacked with structural contour sliders;
+        // negative widening uses a softer gain to prevent outward boundary folding.
         let gain = if strength >= 0.0 {
-            strength * 1.30
+            strength * 1.12
         } else {
             strength * 0.85
         } * win;

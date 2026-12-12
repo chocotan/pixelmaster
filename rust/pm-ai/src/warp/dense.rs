@@ -610,8 +610,7 @@ impl SemanticWarpGuard {
                 let bg_f = bilerp(&p_bg);
                 let idx = fy * field_w + fx;
 
-                let non_solid = (1.0 - clothes_f.max(body_f)).clamp(0.0, 1.0);
-                skin_map[idx] = (face_f.max(neck_f * 0.72) + 0.16 * hair_f * non_solid).min(1.0);
+                skin_map[idx] = face_f.max(neck_f * 0.72).clamp(0.0, 1.0);
                 face_skin_map[idx] = face_f;
                 face_core_map[idx] = face_f.max(feat_f);
                 hair_map[idx] = hair_f;
@@ -630,11 +629,11 @@ impl SemanticWarpGuard {
             return None;
         }
 
-        // Feather skin envelope smoothly outward (~1.4% of field edge) without retaining sharp
-        // raw segmentation teeth, then softly smooth `contour_allow` itself so outward contour
-        // fills (e.g. `face_fluency`, `temple`) NEVER stamp jagged mask burrs onto cheeks/chin.
+        // Smooth skin/face halo (~2.2% of field edge) and let cheek-adjacent hair + wisps glide
+        // continuously with the jawline while locking fingers/hands (`body_skin`), collars (`clothes`),
+        // and pure distant background cleanly.
         let max_dim = field_w.max(field_h) as f32;
-        let skin_r = ((max_dim * 0.014).round() as usize).clamp(2, 11);
+        let skin_r = ((max_dim * 0.022).round() as usize).clamp(3, 16);
         let mut skin_env = skin_map.clone();
         box_blur_f32(&mut skin_env, field_w, field_h, skin_r);
         box_blur_f32(&mut skin_env, field_w, field_h, skin_r);
@@ -644,24 +643,29 @@ impl SemanticWarpGuard {
         box_blur_f32(&mut solid_blur, field_w, field_h, solid_r);
         box_blur_f32(&mut solid_blur, field_w, field_h, solid_r);
 
+        let bg_r = ((max_dim * 0.007).round() as usize).clamp(1, 5);
+        box_blur_f32(&mut bg_smooth, field_w, field_h, bg_r);
+
         let mut contour_allow = vec![0.0f32; n];
         for i in 0..n {
-            // Pure smooth envelope (`skin_env * 2.2`, NOT unblurred `skin_map.max(...)`)
-            // guarantees a C¹ silhouette edge free of pixelated segmentation burrs.
-            let near_skin = (skin_env[i] * 2.25).clamp(0.0, 1.0);
-            let bg_damp = 1.0 - 0.92 * smoothstep(0.35, 0.85, bg_map[i]) * (1.0 - near_skin);
-            let base_allow = (near_skin * 0.85 + 0.15 * bg_damp).clamp(0.0, 1.0);
-            let shield = 1.0 - 0.88 * smoothstep(0.18, 0.78, solid_blur[i]) * (1.0 - face_core_map[i]);
+            let near_skin = (skin_env[i] * 2.4).clamp(0.0, 1.0);
+            let near_hair = hair_map[i]
+                * (1.0 - solid_blur[i]).clamp(0.0, 1.0)
+                * (skin_env[i] * 2.1).clamp(0.0, 1.0);
+            let carry = near_skin.max(near_hair * 0.88);
+            let bg_damp = 1.0 - 0.92 * smoothstep(0.35, 0.85, bg_smooth[i]) * (1.0 - near_skin);
+            let base_allow = (carry * 0.88 + 0.12 * bg_damp).clamp(0.0, 1.0);
+            let shield = 1.0 - 0.90 * smoothstep(0.16, 0.75, solid_blur[i]) * (1.0 - face_core_map[i]);
             contour_allow[i] = (base_allow * shield).clamp(0.0, 1.0);
         }
-        let ca_smooth_r = ((max_dim * 0.006).round() as usize).clamp(1, 5);
+        let ca_smooth_r = ((max_dim * 0.008).round() as usize).clamp(1, 6);
         box_blur_f32(&mut contour_allow, field_w, field_h, ca_smooth_r);
         box_blur_f32(&mut contour_allow, field_w, field_h, ca_smooth_r);
 
-        // Dedicated smooth allow mask for conformal `SmallFaceField`:
-        // 1.0 across face skin + eyes/brows/lips/teeth (NO organ lock!), smooth attachment on
-        // immediate hairline/temple hair, and strong protection on fingers/hands, collar, and bg.
-        let sf_r = ((max_dim * 0.020).round() as usize).clamp(3, 14);
+        // Dedicated smooth allow mask for conformal `SmallFaceField` and `UvMeshField::WholeFace`:
+        // monotonic rolloff across cheek-adjacent hair and backlit wisps (zero gap canyons),
+        // while strictly locking hands/fingers (`BodySkin`), collars (`Clothes`), and distant bg.
+        let sf_r = ((max_dim * 0.024).round() as usize).clamp(3, 18);
         let mut face_env = face_core_map.clone();
         box_blur_f32(&mut face_env, field_w, field_h, sf_r);
         box_blur_f32(&mut face_env, field_w, field_h, sf_r);
@@ -669,12 +673,14 @@ impl SemanticWarpGuard {
         let mut small_face_allow = vec![0.0f32; n];
         for i in 0..n {
             let core = face_core_map[i];
-            let hard_block = bg_map[i].max(solid_blur[i]);
-            let near_band = (face_env[i] * 1.9).clamp(0.0, 1.0);
-            // Allow immediate bangs/hairline near the forehead/temples to follow gently, while
-            // strictly damping hands/fingers (`BodySkin`), collars (`Clothes`), and background.
-            let fringe = near_band * (1.0 - 0.90 * smoothstep(0.15, 0.72, hard_block)) * (0.45 + 0.55 * hair_map[i]);
-            small_face_allow[i] = core.max(fringe).clamp(0.0, 1.0);
+            let near_face = (face_env[i] * 2.2).clamp(0.0, 1.0);
+            let near_hair = hair_map[i]
+                * (1.0 - solid_blur[i]).clamp(0.0, 1.0)
+                * (face_env[i] * 2.2).clamp(0.0, 1.0);
+            let allow_region = core.max(near_face).max(near_hair * 0.92);
+            let bg_damp = 1.0 - 0.90 * smoothstep(0.35, 0.85, bg_smooth[i]) * (1.0 - near_face);
+            let shield = 1.0 - 0.92 * smoothstep(0.14, 0.72, solid_blur[i]) * (1.0 - core);
+            small_face_allow[i] = (allow_region * bg_damp * shield).clamp(0.0, 1.0);
         }
         let sf_smooth_r = ((max_dim * 0.008).round() as usize).clamp(2, 6);
         box_blur_f32(&mut small_face_allow, field_w, field_h, sf_smooth_r);
@@ -759,7 +765,6 @@ impl SemanticWarpGuard {
 
         let face_skin_r = ((max_dim * 0.004).round() as usize).clamp(1, 3);
         box_blur_f32(&mut face_skin_map, field_w, field_h, face_skin_r);
-        box_blur_f32(&mut bg_smooth, field_w, field_h, solid_occ_blur_r);
 
         // Keep solid occluders (fingers/hands/clothes) strongly dilated while preserving the
         // outer cheek contour envelope so `face_smooth_flow` works on hair-framed portraits too.
@@ -1562,7 +1567,6 @@ impl CheekFluencySide {
             };
             for k in 0..FLUENCY_STATIONS {
                 let mut solid_occ_k = 0.0f32;
-                let mut hair_k = 0.0f32;
                 let mut org_k = 0.0f32;
                 for &d_in in &[0.0f32, 0.03 * bw, 0.065 * bw] {
                     let lx = pts[k][0] + n_in[k][0] * d_in;
@@ -1570,18 +1574,17 @@ impl CheekFluencySide {
                     let (fx, fy) = to_guard(lx, ly);
                     solid_occ_k = solid_occ_k.max(g.solid_occ_at(fx, fy));
                     if d_in > 0.01 * bw {
-                        hair_k = hair_k.max(g.hair_at(fx, fy));
                         org_k = org_k.max(g.organ_lock_at(fx, fy));
                     }
                 }
-                let occ = solid_occ_k.max(hair_k * 0.75).max(org_k);
+                let occ = solid_occ_k.max(org_k);
                 let (fx_in, fy_in) = to_guard(
                     pts[k][0] + n_in[k][0] * (0.04 * bw),
                     pts[k][1] + n_in[k][1] * (0.04 * bw),
                 );
-                let skin_in = g
-                    .face_skin_at(fx_in, fy_in)
-                    .max(g.contour_at(fx_in, fy_in) * (1.0 - occ));
+                let skin_in = (g.face_skin_at(fx_in, fy_in) * 1.4)
+                    .max(g.contour_at(fx_in, fy_in) * (1.0 - occ))
+                    .clamp(0.0, 1.0);
                 vis[k] = (1.0 - smoothstep(0.12, 0.48, occ)) * smoothstep(0.15, 0.45, skin_in);
             }
         }
@@ -2142,8 +2145,9 @@ impl CanonicalContourField {
         let quad_curve = |t: f32| t * (0.28 + 0.72 * t.abs());
         let qg_amp_l = quad_curve(qg_l_t) * 0.026 * bw;
         let qg_amp_r = quad_curve(qg_r_t) * 0.026 * bw;
-        let hg_amp_l = quad_curve(hg_l_t) * 0.050 * bw;
-        let hg_amp_r = quad_curve(hg_r_t) * 0.050 * bw;
+        let hg_scale = |t: f32| if t < 0.0 { 0.026 * bw } else { 0.048 * bw };
+        let hg_amp_l = quad_curve(hg_l_t) * hg_scale(hg_l_t);
+        let hg_amp_r = quad_curve(hg_r_t) * hg_scale(hg_r_t);
         let _ = (fw_l_t, fw_r_t);
         let tp_amp_l = -(quad_curve(tp_l_t) * 0.082 + fhw_t * 0.036) * bw; // +temple/+forehead_width fills outward
         let tp_amp_r = -(quad_curve(tp_r_t) * 0.082 + fhw_t * 0.036) * bw;
@@ -2169,7 +2173,7 @@ impl CanonicalContourField {
             let b_tp = raised_cosine(t, 0.06, 0.14);
             let b_qg = raised_cosine(t, 0.28, 0.27);
             let b_slim = raised_cosine(t, 0.64, 0.42) * smoothstep(0.10, 0.30, t) * smoothstep(1.0, 0.86, t);
-            let b_hg = raised_cosine(t, 0.63, 0.24);
+            let b_hg = raised_cosine(t, 0.62, 0.29);
             let b_v = raised_cosine(t, 0.72, 0.34) * smoothstep(0.28, 0.50, t) * chin_tip_fade;
             let b_cs = raised_cosine(t, 0.87, 0.17) * smoothstep(1.0, 0.94, t);
             let b_sxb = raised_cosine(t, 0.76, 0.30) * smoothstep(1.0, 0.86, t);
@@ -2419,7 +2423,8 @@ impl CanonicalContourField {
         if let Some(g) = guard {
             if f_local_x.abs() > 1e-4 || f_local_y.abs() > 1e-4 {
                 let solid_keep = 1.0 - g.solid_occ_at(fx, fy);
-                let hair_keep = 1.0 - smoothstep(0.25, 0.72, g.hair_at(fx, fy));
+                let pure_hair = g.hair_at(fx, fy) * (1.0 - (g.face_skin_at(fx, fy) * 1.8).clamp(0.0, 1.0));
+                let hair_keep = 1.0 - 0.85 * smoothstep(0.28, 0.76, pure_hair);
                 let fk = solid_keep * hair_keep;
                 f_local_x *= fk;
                 f_local_y *= fk;
@@ -3639,10 +3644,17 @@ fn build_face_only_dense(
                                         px, py, slim_l_t, slim_r_t, 0.0,
                                     );
                                     if (ndx != 0.0 || ndy != 0.0) && guard_ref.is_some() {
+                                        let g = guard_ref.unwrap();
                                         let g_fx = (px + 0.5) * fscale_x - 0.5;
                                         let g_fy = (py + 0.5) * fscale_y - 0.5;
-                                        let lock = guard_ref.unwrap().organ_lock_at(g_fx, g_fy);
-                                        let keep = 1.0 - 0.85 * lock;
+                                        let keep_dst = g.contour_at(g_fx, g_fy)
+                                            * (1.0 - 0.85 * g.organ_lock_at(g_fx, g_fy))
+                                            * (1.0 - g.solid_occ_at(g_fx, g_fy));
+                                        let sfx = (px + ndx * keep_dst + 0.5) * fscale_x - 0.5;
+                                        let sfy = (py + ndy * keep_dst + 0.5) * fscale_y - 0.5;
+                                        let keep = keep_dst
+                                            * (1.0 - 0.85 * g.organ_lock_at(sfx, sfy))
+                                            * (1.0 - g.solid_occ_at(sfx, sfy));
                                         ndx *= keep;
                                         ndy *= keep;
                                     }

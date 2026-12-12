@@ -268,11 +268,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const isOriginalProcessing = primarySlot?.kind === 'original';
   const [updatingOverlayVisible, setUpdatingOverlayVisible] = useState(false);
   useEffect(() => {
-    if (!hasRenderablePhoto || !processing || isOriginalProcessing) {
+    if (!hasRenderablePhoto || !processing) {
       setUpdatingOverlayVisible(false);
       return;
     }
-    const timer = window.setTimeout(() => setUpdatingOverlayVisible(true), 260);
+    const timer = window.setTimeout(
+      () => setUpdatingOverlayVisible(true),
+      isOriginalProcessing ? 450 : 260,
+    );
     return () => window.clearTimeout(timer);
   }, [hasRenderablePhoto, processing, isOriginalProcessing]);
   const logicalSize = primarySlot?.fullSize ?? photoExtent ?? (sourceDimensions
@@ -1011,9 +1014,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         );
       })()}
 
-      {hasRenderablePhoto && (isOriginalProcessing ? processing : updatingOverlayVisible) && (
+      {hasRenderablePhoto && updatingOverlayVisible && (
         <div role="status" className="absolute bottom-14 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-md bg-black/75 text-xs text-white pointer-events-none">
-          {isOriginalProcessing ? '原图 · 正在处理完整效果…' : '正在更新视图…'}
+          {isOriginalProcessing ? '正在处理完整效果…' : '正在更新视图…'}
         </div>
       )}
 
