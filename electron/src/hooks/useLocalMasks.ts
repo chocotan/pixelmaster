@@ -5,7 +5,9 @@ import { nativeClient } from '../services/nativeClient';
 import { geometryChanged, warpParamsJson } from '../state/liveGpuPreview';
 import {
   clearRecord,
+  convertAiRecordToCustomSlot,
   createDefaultCustomMaskUiState,
+  duplicateCustomSlot,
   emptySlot,
   ensureLocalCurveActive,
   LOCAL_FIELD_KEYS,
@@ -14,14 +16,25 @@ import {
   syncLegacyFieldsForRecord,
   EDITOR_OTHER_TARGETS,
   writeRecordValue,
+  type CustomMaskComponent,
   type CustomMaskDocument,
   type CustomMaskGeometry,
+  type CustomMaskOperation,
   type CustomMaskToolKind,
   type CustomMaskUiState,
   type OtherMaskTarget,
 } from '../state/customMasks';
+import { createInitialHistory, pushHistoryStep } from '../state/history';
 import { updateActivePhotoWithSync } from '../state/photoSyncMutation';
 import { editorActions, editorStore, selectActivePhoto, useEditorStore } from '../store/editorStore';
+
+export type PersistMaskOptions =
+  | boolean
+  | {
+      sync?: boolean;
+      historyLabel?: string;
+      mergeField?: string;
+    };
 
 export interface UseLocalMasksOptions {
   afterFrame: RenderFrame | null;
@@ -77,6 +90,7 @@ export function useLocalMasks({
   const commitLocalCurves = useCallback(
     (nextLocal: Record<string, CurveBank>, commit: boolean) => {
       setLocalCurves(nextLocal);
+      localCurvesRef.current = nextLocal;
       if (activePhoto && params) {
         if (commit) {
           const s = editorStore.getState();
@@ -105,30 +119,155 @@ export function useLocalMasks({
               },
             ),
           );
+          editorActions.setHistoryByPhoto((prev) => {
+            const cur =
+              prev[activePhoto.path] ??
+              createInitialHistory(params, curves, s.customMaskUi, nextLocal);
+            return {
+              ...prev,
+              [activePhoto.path]: pushHistoryStep(
+                cur,
+                {
+                  label: '局部曲线',
+                  field: 'localCurves',
+                  params,
+                  curves,
+                  customMasks: structuredClone(s.customMaskUi),
+                  localCurves: structuredClone(nextLocal),
+                },
+                true,
+              ),
+            };
+          });
         }
         void scheduleRender(params, curves, compareMode, nextLocal, commit);
       }
     },
-    [activePhoto, activeIndex, params, curves, compareMode, scheduleRender, setLocalCurves, setPhotos],
+    [
+      activePhoto,
+      activeIndex,
+      params,
+      curves,
+      compareMode,
+      scheduleRender,
+      setLocalCurves,
+      localCurvesRef,
+      setPhotos,
+    ],
   );
 
   const persistPhotoMaskState = useCallback(
-    (nextUi: CustomMaskUiState, nextParams?: AdjustParams, nextLocal?: Record<string, CurveBank>) => {
+    (
+      nextUi: CustomMaskUiState,
+      nextParams?: AdjustParams,
+      nextLocal?: Record<string, CurveBank>,
+      persistOpts?: PersistMaskOptions,
+    ) => {
       if (!activePhoto) return;
-      setPhotos((prev) =>
-        prev.map((item, i) =>
-          i === activeIndex
-            ? {
-                ...item,
-                customMasks: nextUi,
-                ...(nextParams ? { params: nextParams } : {}),
-                ...(nextLocal ? { localCurves: nextLocal } : {}),
-              }
-            : item,
-        ),
-      );
+      const opts =
+        typeof persistOpts === 'boolean'
+          ? { sync: persistOpts, historyLabel: persistOpts ? '编辑蒙版' : undefined }
+          : (persistOpts ?? {});
+      const s = editorStore.getState();
+      const targetParams = nextParams ?? s.params;
+      const targetLocal = nextLocal ?? localCurvesRef.current;
+      const patch = {
+        customMasks: nextUi,
+        ...(nextParams ? { params: nextParams } : {}),
+        ...(nextLocal ? { localCurves: nextLocal } : {}),
+      };
+      if (opts.sync) {
+        setPhotos((prev) =>
+          updateActivePhotoWithSync(
+            prev,
+            activeIndex,
+            patch,
+            {
+              autoSync: s.autoSync,
+              syncScope: s.syncScope,
+              syncGroups: s.syncGroups,
+              selectedIndices: s.selectedPhotoIndices,
+            },
+            {
+              requiredGroup: 'localMasks',
+              groupsOverride: {
+                ...s.syncGroups,
+                color: false,
+                retouch: false,
+                geometry: false,
+                crop: false,
+                manual: false,
+                localMasks: true,
+              },
+            },
+          ),
+        );
+      } else {
+        setPhotos((prev) =>
+          prev.map((item, i) => (i === activeIndex ? { ...item, ...patch } : item)),
+        );
+      }
+      if (opts.historyLabel && targetParams) {
+        editorActions.setHistoryByPhoto((prev) => {
+          const cur =
+            prev[activePhoto.path] ??
+            createInitialHistory(targetParams, s.curves, nextUi, targetLocal);
+          return {
+            ...prev,
+            [activePhoto.path]: pushHistoryStep(
+              cur,
+              {
+                label: opts.historyLabel!,
+                field: opts.mergeField,
+                params: targetParams,
+                curves: s.curves,
+                customMasks: structuredClone(nextUi),
+                localCurves: structuredClone(targetLocal),
+              },
+              Boolean(opts.mergeField),
+            ),
+          };
+        });
+      }
     },
-    [activePhoto, activeIndex, setPhotos],
+    [activePhoto, activeIndex, localCurvesRef, setPhotos],
+  );
+
+  const requestCustomOverlay = useCallback(
+    async (doc: CustomMaskDocument, slot: number, overrideParams?: AdjustParams) => {
+      const seq = ++hoverPreviewSeqRef.current;
+      const state = editorStore.getState();
+      const sourcePath = state.photos[state.activeIndex]?.path;
+      const capturedParams = overrideParams ?? state.params;
+      if (!capturedParams || !sourcePath) return;
+      const version = { ...getOverlayVersion(), photoEpoch: photoEpoch.current };
+      const isCurrent = () => {
+        const current = editorStore.getState();
+        const liveVersion = getOverlayVersion();
+        return (
+          seq === hoverPreviewSeqRef.current &&
+          version.photoEpoch === photoEpoch.current &&
+          version.geometryRevision === liveVersion.geometryRevision &&
+          current.photos[current.activeIndex]?.path === sourcePath &&
+          current.params !== null &&
+          !geometryChanged(capturedParams, current.params)
+        );
+      };
+      try {
+        const { docJson } = serializeCustomMaskDocumentForCrop(doc, capturedParams.crop);
+        const res = await nativeClient.getCustomMaskOverlay(
+          docJson,
+          slot,
+          capturedParams,
+          version,
+          sourcePath,
+        );
+        if (isCurrent()) setOverlayFrame(res);
+      } catch {
+        if (isCurrent()) setOverlayFrame(null);
+      }
+    },
+    [getOverlayVersion, photoEpoch, hoverPreviewSeqRef, setOverlayFrame],
   );
 
   const applyCustomDocAndRender = useCallback(
@@ -152,6 +291,14 @@ export function useLocalMasks({
           nextLocal ?? localCurvesRef.current,
           commit,
         );
+        const ui = customMaskUiRef.current;
+        if (
+          ui.overlay &&
+          ui.selectedSlot !== null &&
+          (ui.areaScope === 'custom' || (ui.areaScope === 'other' && ui.otherTarget !== 'bg'))
+        ) {
+          void requestCustomOverlay(doc, ui.selectedSlot, targetParams);
+        }
       } catch (err) {
         if (epoch === photoEpoch.current) setErrorMsg(String(err));
       }
@@ -164,6 +311,8 @@ export function useLocalMasks({
       photoEpoch,
       compareModeRef,
       localCurvesRef,
+      customMaskUiRef,
+      requestCustomOverlay,
       setErrorMsg,
     ],
   );
@@ -200,12 +349,18 @@ export function useLocalMasks({
         await requestOverlay(ui.personSlot === 0 ? 0 : 1 + ui.personSlot, ui.semanticId);
       } else if (ui.overlay && ui.areaScope === 'other' && ui.otherTarget === 'bg') {
         await requestOverlay(1, 11);
+      } else if (
+        ui.overlay &&
+        (ui.areaScope === 'custom' || (ui.areaScope === 'other' && ui.otherTarget !== 'bg')) &&
+        ui.selectedSlot !== null
+      ) {
+        await requestCustomOverlay(ui.document, ui.selectedSlot);
       } else {
         hoverPreviewSeqRef.current += 1;
         setOverlayFrame(null);
       }
     },
-    [requestOverlay, hoverPreviewSeqRef, setOverlayFrame],
+    [requestOverlay, requestCustomOverlay, hoverPreviewSeqRef, setOverlayFrame],
   );
 
   const overlayGeometryKey = params ? warpParamsJson(params) : null;
@@ -225,6 +380,17 @@ export function useLocalMasks({
     [activePhoto, requestOverlay, refreshOverlayForUi, customMaskUiRef],
   );
 
+  const handlePreviewCustomMaskOverlay = useCallback(
+    (slotIdx: number | null) => {
+      if (slotIdx === null || !activePhoto || !customMaskUiRef.current.active[slotIdx]) {
+        void refreshOverlayForUi(customMaskUiRef.current);
+        return;
+      }
+      void requestCustomOverlay(customMaskUiRef.current.document, slotIdx);
+    },
+    [activePhoto, requestCustomOverlay, refreshOverlayForUi, customMaskUiRef],
+  );
+
   const handleToggleMaskOverlay = useCallback(
     (show: boolean) => {
       hoverPreviewSeqRef.current += 1;
@@ -236,12 +402,17 @@ export function useLocalMasks({
   );
 
   const handleUpdateCustomMaskUi = useCallback(
-    (updater: (prev: CustomMaskUiState) => CustomMaskUiState, applyToEngine = false) => {
+    (
+      updater: (prev: CustomMaskUiState) => CustomMaskUiState,
+      applyToEngine = false,
+      persistOpts?: PersistMaskOptions,
+    ) => {
       const nextUi = updater(customMaskUiRef.current);
       setCustomMaskUi(nextUi);
-      persistPhotoMaskState(nextUi);
+      const persist = persistOpts !== undefined ? persistOpts : applyToEngine;
+      persistPhotoMaskState(nextUi, undefined, undefined, persist);
       if (applyToEngine) {
-        void applyCustomDocAndRender(nextUi.document, undefined, undefined, true);
+        void applyCustomDocAndRender(nextUi.document, undefined, undefined, persist !== false);
       }
       if (nextUi.overlay) {
         void refreshOverlayForUi(nextUi);
@@ -282,7 +453,14 @@ export function useLocalMasks({
       setCustomMaskUi(nextUi);
       const nextParams = syncLegacyFieldsForRecord(params, record, ltMask, ltSemantic);
       setParams(nextParams);
-      persistPhotoMaskState(nextUi, nextParams);
+      persistPhotoMaskState(
+        nextUi,
+        nextParams,
+        undefined,
+        record !== null && !prev.addedAiRecords.includes(record)
+          ? { sync: true, historyLabel: '添加 AI 蒙版' }
+          : undefined,
+      );
       void scheduleRender(nextParams, curves, compareModeRef.current, localCurvesRef.current, true);
       if (nextUi.overlay) void refreshOverlayForUi(nextUi);
     },
@@ -318,7 +496,14 @@ export function useLocalMasks({
         setCustomMaskUi(nextUi);
         const nextParams = syncLegacyFieldsForRecord(params, 17, 2, 0);
         setParams(nextParams);
-        persistPhotoMaskState(nextUi, nextParams);
+        persistPhotoMaskState(
+          nextUi,
+          nextParams,
+          undefined,
+          !prev.addedAiRecords.includes(17)
+            ? { sync: true, historyLabel: '添加背景蒙版' }
+            : undefined,
+        );
         void scheduleRender(nextParams, curves, compareModeRef.current, localCurvesRef.current, true);
         if (nextUi.overlay) void refreshOverlayForUi(nextUi);
         return;
@@ -331,7 +516,11 @@ export function useLocalMasks({
 
       const existingIdx = prev.active.findIndex((isActive, idx) => isActive && prev.names[idx] === targetLabel);
       const freeIdx = prev.active.findIndex((a) => !a);
-      const slotIdx: number = existingIdx >= 0 ? existingIdx : freeIdx >= 0 ? freeIdx : 7;
+      if (existingIdx < 0 && freeIdx < 0) {
+        setErrorMsg('最多支持 8 个自定义蒙版图层');
+        return;
+      }
+      const slotIdx: number = existingIdx >= 0 ? existingIdx : freeIdx;
 
       const nextSlots = [...prev.document.slots] as CustomMaskDocument['slots'];
       if (existingIdx < 0) {
@@ -370,7 +559,10 @@ export function useLocalMasks({
       const record = 102 + slotIdx;
       const nextParams = syncLegacyFieldsForRecord(params, record, 7 + slotIdx, 0);
       setParams(nextParams);
-      persistPhotoMaskState(nextUi, nextParams);
+      persistPhotoMaskState(nextUi, nextParams, undefined, {
+        sync: existingIdx < 0,
+        historyLabel: existingIdx < 0 ? `新建${targetLabel}蒙版` : undefined,
+      });
       if (existingIdx < 0) {
         void applyCustomDocAndRender(nextUi.document, nextParams, undefined, true);
       } else {
@@ -387,6 +579,7 @@ export function useLocalMasks({
       refreshOverlayForUi,
       setCustomMaskUi,
       customMaskUiRef,
+      setErrorMsg,
       setParams,
       compareModeRef,
       localCurvesRef,
@@ -428,7 +621,10 @@ export function useLocalMasks({
       setParams(syncedParams);
       localCurvesRef.current = nextLocal;
       setLocalCurves(nextLocal);
-      persistPhotoMaskState(nextUi, syncedParams, nextLocal);
+      persistPhotoMaskState(nextUi, syncedParams, nextLocal, {
+        sync: true,
+        historyLabel: `新建${nextNames[freeIdx]}`,
+      });
       void applyCustomDocAndRender(nextUi.document, syncedParams, nextLocal, true);
     },
     [
@@ -474,7 +670,10 @@ export function useLocalMasks({
       setParams(synced);
       localCurvesRef.current = nextLocal;
       setLocalCurves(nextLocal);
-      persistPhotoMaskState(nextUi, synced, nextLocal);
+      persistPhotoMaskState(nextUi, synced, nextLocal, {
+        sync: true,
+        historyLabel: `删除${prev.names[slotIdx]}`,
+      });
       void applyCustomDocAndRender(nextUi.document, synced, nextLocal, true);
     },
     [
@@ -504,55 +703,216 @@ export function useLocalMasks({
         document: { version: 1, slots: nextSlots },
       };
       setCustomMaskUi(nextUi);
-      persistPhotoMaskState(nextUi);
+      persistPhotoMaskState(nextUi, undefined, undefined, {
+        sync: true,
+        historyLabel: '移除蒙版组件',
+      });
       void applyCustomDocAndRender(nextUi.document, undefined, undefined, true);
     },
     [applyCustomDocAndRender, persistPhotoMaskState, setCustomMaskUi, customMaskUiRef],
   );
 
-  const appendGeometryToSlot = useCallback(
-    (slotIdx: number, geometry: CustomMaskGeometry, disarmTool = false) => {
+  const appendGeometriesToSlot = useCallback(
+    (
+      slotIdx: number,
+      geometries: CustomMaskGeometry[],
+      disarmTool = false,
+      operationOverride?: CustomMaskOperation,
+      extraUiPatch?: Partial<CustomMaskUiState>,
+      historyLabel = '绘制自定义蒙版',
+    ) => {
       const prev = customMaskUiRef.current;
-      if (slotIdx < 0 || slotIdx >= 8 || !prev.active[slotIdx]) return;
+      if (slotIdx < 0 || slotIdx >= 8 || !prev.active[slotIdx] || geometries.length === 0) return;
+      const op = operationOverride ?? prev.operation;
       const nextSlots = [...prev.document.slots] as CustomMaskDocument['slots'];
       nextSlots[slotIdx] = {
         ...nextSlots[slotIdx],
-        components: [...nextSlots[slotIdx].components, { operation: prev.operation, geometry }],
+        components: [
+          ...nextSlots[slotIdx].components,
+          ...geometries.map((geometry) => ({ operation: op, geometry })),
+        ],
       };
       const nextUi: CustomMaskUiState = {
         ...prev,
+        ...extraUiPatch,
         ...(disarmTool ? { armedTool: 'none' } : {}),
         document: { version: 1, slots: nextSlots },
       };
       setCustomMaskUi(nextUi);
-      persistPhotoMaskState(nextUi);
+      persistPhotoMaskState(nextUi, undefined, undefined, {
+        sync: true,
+        historyLabel,
+      });
       void applyCustomDocAndRender(nextUi.document, undefined, undefined, true);
     },
     [applyCustomDocAndRender, persistPhotoMaskState, setCustomMaskUi, customMaskUiRef],
   );
 
-  const handleCommitCanvasMaskGeometry = useCallback(
-    (geometry: CustomMaskGeometry) => {
+  const handleCommitCanvasMaskGeometries = useCallback(
+    (geometries: CustomMaskGeometry[], operationOverride?: CustomMaskOperation) => {
       const slotIdx = customMaskUiRef.current.selectedSlot;
-      if (slotIdx === null) return;
-      appendGeometryToSlot(slotIdx, geometry, false);
+      if (slotIdx === null || geometries.length === 0) return;
+      appendGeometriesToSlot(slotIdx, geometries, false, operationOverride);
     },
-    [appendGeometryToSlot, customMaskUiRef],
+    [appendGeometriesToSlot, customMaskUiRef],
+  );
+
+  const handleCommitCanvasMaskGeometry = useCallback(
+    (geometry: CustomMaskGeometry, operationOverride?: CustomMaskOperation) => {
+      handleCommitCanvasMaskGeometries([geometry], operationOverride);
+    },
+    [handleCommitCanvasMaskGeometries],
   );
 
   const handleCommitDirectGeometry = useCallback(
     (slotIdx: number, geometry: CustomMaskGeometry) => {
-      appendGeometryToSlot(slotIdx, geometry, false);
+      appendGeometriesToSlot(slotIdx, [geometry], false);
     },
-    [appendGeometryToSlot],
+    [appendGeometriesToSlot],
+  );
+
+  const handleUpdateCustomComponent = useCallback(
+    (
+      slotIdx: number,
+      compIdx: number,
+      updater: (comp: CustomMaskComponent) => CustomMaskComponent,
+      commit = true,
+    ) => {
+      const prev = customMaskUiRef.current;
+      if (slotIdx < 0 || slotIdx >= 8 || !prev.active[slotIdx]) return;
+      const slot = prev.document.slots[slotIdx];
+      if (!slot || compIdx < 0 || compIdx >= slot.components.length) return;
+      const nextComponents = slot.components.map((c, idx) => (idx === compIdx ? updater(c) : c));
+      const nextSlots = [...prev.document.slots] as CustomMaskDocument['slots'];
+      nextSlots[slotIdx] = { ...slot, components: nextComponents };
+      const nextUi: CustomMaskUiState = {
+        ...prev,
+        document: { version: 1, slots: nextSlots },
+      };
+      setCustomMaskUi(nextUi);
+      if (commit) {
+        persistPhotoMaskState(nextUi, undefined, undefined, {
+          sync: true,
+          historyLabel: '调整蒙版区域',
+          mergeField: 'customMaskComponent',
+        });
+      }
+      void applyCustomDocAndRender(nextUi.document, undefined, undefined, commit);
+    },
+    [applyCustomDocAndRender, persistPhotoMaskState, setCustomMaskUi, customMaskUiRef],
+  );
+
+  const handleDuplicateCustomSlot = useCallback(
+    (slotIdx: number, invertCopy = false) => {
+      if (!params) return;
+      const res = duplicateCustomSlot(
+        customMaskUiRef.current,
+        params,
+        localCurvesRef.current,
+        slotIdx,
+        invertCopy,
+      );
+      if (!res) {
+        setErrorMsg('最多支持 8 个自定义蒙版图层');
+        return;
+      }
+      setCustomMaskUi(res.ui);
+      setParams(res.params);
+      localCurvesRef.current = res.localCurves;
+      setLocalCurves(res.localCurves);
+      persistPhotoMaskState(res.ui, res.params, res.localCurves, {
+        sync: true,
+        historyLabel: invertCopy ? '复制并反转蒙版' : '复制蒙版图层',
+      });
+      void applyCustomDocAndRender(res.ui.document, res.params, res.localCurves, true);
+    },
+    [
+      params,
+      persistPhotoMaskState,
+      applyCustomDocAndRender,
+      setCustomMaskUi,
+      customMaskUiRef,
+      localCurvesRef,
+      setParams,
+      setLocalCurves,
+      setErrorMsg,
+    ],
+  );
+
+  const handleConvertAiToCustom = useCallback(
+    (aiRecord: number) => {
+      if (!params) return;
+      const res = convertAiRecordToCustomSlot(
+        customMaskUiRef.current,
+        params,
+        localCurvesRef.current,
+        aiRecord,
+      );
+      if (!res) {
+        setErrorMsg('最多支持 8 个自定义蒙版图层');
+        return;
+      }
+      setCustomMaskUi(res.ui);
+      setParams(res.params);
+      localCurvesRef.current = res.localCurves;
+      setLocalCurves(res.localCurves);
+      persistPhotoMaskState(res.ui, res.params, res.localCurves, {
+        sync: true,
+        historyLabel: '转为自定义蒙版',
+      });
+      void applyCustomDocAndRender(res.ui.document, res.params, res.localCurves, true);
+    },
+    [
+      params,
+      persistPhotoMaskState,
+      applyCustomDocAndRender,
+      setCustomMaskUi,
+      customMaskUiRef,
+      localCurvesRef,
+      setParams,
+      setLocalCurves,
+      setErrorMsg,
+    ],
+  );
+
+  const handleRenameCustomSlot = useCallback(
+    (slotIdx: number, rawName: string) => {
+      if (slotIdx < 0 || slotIdx >= 8) return;
+      const prev = customMaskUiRef.current;
+      if (!prev.active[slotIdx]) return;
+      const trimmed = rawName.trim() || `蒙版 ${slotIdx + 1}`;
+      if (trimmed === prev.names[slotIdx]) return;
+      const nextNames = [...prev.names] as CustomMaskUiState['names'];
+      nextNames[slotIdx] = trimmed;
+      const nextUi: CustomMaskUiState = { ...prev, names: nextNames };
+      setCustomMaskUi(nextUi);
+      persistPhotoMaskState(nextUi, undefined, undefined, {
+        sync: true,
+        historyLabel: '重命名蒙版',
+      });
+    },
+    [persistPhotoMaskState, setCustomMaskUi, customMaskUiRef],
   );
 
   const handleMaskColorPick = useCallback(
-    (nx: number, ny: number) => {
+    async (nx: number, ny: number) => {
+      const initUi = customMaskUiRef.current;
+      const targetParams = editorStore.getState().params ?? params;
+      if (initUi.selectedSlot === null || !targetParams) return;
+      const epoch = photoEpoch.current;
+      let sample: [number, number, number, number] | null = null;
+      try {
+        sample = await nativeClient.pickCustomMaskSample(nx, ny, targetParams);
+      } catch {
+        sample = null;
+      }
+      if (epoch !== photoEpoch.current) return;
       const ui = customMaskUiRef.current;
       if (ui.selectedSlot === null) return;
       let rgb: [number, number, number] = [0.5, 0.5, 0.5];
-      if (afterFrame && afterFrame.width > 0 && afterFrame.height > 0) {
+      if (sample) {
+        rgb = [sample[0], sample[1], sample[2]];
+      } else if (afterFrame && afterFrame.width > 0 && afterFrame.height > 0) {
         const px = Math.max(0, Math.min(afterFrame.width - 1, Math.round(nx * (afterFrame.width - 1))));
         const py = Math.max(0, Math.min(afterFrame.height - 1, Math.round(ny * (afterFrame.height - 1))));
         const off = (py * afterFrame.width + px) * 4;
@@ -563,20 +923,50 @@ export function useLocalMasks({
           srgbToLin(afterFrame.rgba[off + 2]),
         ];
       }
-      appendGeometryToSlot(
+      if (ui.armedTool === 'luminance-range') {
+        const luma = sample
+          ? sample[3]
+          : Math.max(0, Math.min(1, 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]));
+        const span = Math.max(0.08, ui.lumUpper - ui.lumLower || 0.25);
+        const lower = Math.max(0, Math.min(0.95, luma - span * 0.5));
+        const upper = Math.min(1, Math.max(lower + 0.04, luma + span * 0.5));
+        appendGeometriesToSlot(
+          ui.selectedSlot,
+          [
+            {
+              kind: 'luminance-range',
+              lower,
+              upper,
+              feather: ui.feather,
+              density: ui.density,
+            },
+          ],
+          false,
+          undefined,
+          { lumLower: lower, lumUpper: upper, pickedRgb: rgb },
+          '吸取亮度范围',
+        );
+        return;
+      }
+      appendGeometriesToSlot(
         ui.selectedSlot,
-        {
-          kind: 'color-range',
-          colorSpace: 'linear-srgb',
-          rgb,
-          tolerance: ui.colorTolerance,
-          feather: ui.feather,
-          density: ui.density,
-        },
-        true,
+        [
+          {
+            kind: 'color-range',
+            colorSpace: 'linear-srgb',
+            rgb,
+            tolerance: ui.colorTolerance,
+            feather: ui.feather,
+            density: ui.density,
+          },
+        ],
+        false,
+        undefined,
+        { pickedRgb: rgb },
+        '吸取颜色范围',
       );
     },
-    [afterFrame, appendGeometryToSlot, customMaskUiRef],
+    [afterFrame, appendGeometriesToSlot, customMaskUiRef, params, photoEpoch],
   );
 
   const handleLocalFieldChange = useCallback(
@@ -656,7 +1046,7 @@ export function useLocalMasks({
     setLocalCurves({});
     setOverlayFrame(null);
     setParams(nextParams);
-    persistPhotoMaskState(nextUi, nextParams, {});
+    persistPhotoMaskState(nextUi, nextParams, {}, { sync: true, historyLabel: '清空所有蒙版' });
     void applyCustomDocAndRender(nextUi.document, nextParams, {}, true);
   }, [
     params,
@@ -681,7 +1071,11 @@ export function useLocalMasks({
       localCurvesRef.current = nextLocal;
       setLocalCurves(nextLocal);
       if (commit) {
-        persistPhotoMaskState(customMaskUiRef.current, nextParams, nextLocal);
+        persistPhotoMaskState(customMaskUiRef.current, nextParams, nextLocal, {
+          sync: true,
+          historyLabel: '局部曲线',
+          mergeField: 'localCurves',
+        });
       }
       void scheduleRender(nextParams, curves, compareModeRef.current, nextLocal, commit);
     },
@@ -738,6 +1132,7 @@ export function useLocalMasks({
   return {
     commitLocalCurves,
     handlePreviewAiMaskOverlay,
+    handlePreviewCustomMaskOverlay,
     handleToggleMaskOverlay,
     handleUpdateCustomMaskUi,
     handleSelectAiScope,
@@ -745,7 +1140,12 @@ export function useLocalMasks({
     handleCreateCustomSlot,
     handleDeleteCustomSlot,
     handleDeleteCustomComponent,
+    handleUpdateCustomComponent,
+    handleDuplicateCustomSlot,
+    handleConvertAiToCustom,
+    handleRenameCustomSlot,
     handleCommitCanvasMaskGeometry,
+    handleCommitCanvasMaskGeometries,
     handleCommitDirectGeometry,
     handleMaskColorPick,
     handleLocalFieldChange,

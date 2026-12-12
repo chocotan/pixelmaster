@@ -444,7 +444,6 @@ pub(crate) fn apply_dcp_to_session(
             upload_analysis_to_engine(engine.as_ref(), &analysis, -1.0)?;
         }
     }
-    guard.retouch.invalidate_active_photo_preserving_l2();
     guard.events.emit(DomainEvent::RetouchInvalidated {
         reason: "dcp_profile_changed",
     });

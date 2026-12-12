@@ -82,6 +82,52 @@ export function composeAffine(outer: AffineMatrix2D, inner: AffineMatrix2D): Aff
   };
 }
 
+export function invertAffine(m: AffineMatrix2D): AffineMatrix2D {
+  const det = m.a * m.d - m.c * m.b;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) {
+    return { a: 1, c: 0, tx: 0, b: 0, d: 1, ty: 0 };
+  }
+  const inv = 1 / det;
+  return {
+    a: m.d * inv,
+    c: -m.c * inv,
+    tx: (m.c * m.ty - m.d * m.tx) * inv,
+    b: -m.b * inv,
+    d: m.a * inv,
+    ty: (m.b * m.tx - m.a * m.ty) * inv,
+  };
+}
+
+/** Map cropped/rotated canvas normalized `[0..1]` to uncropped source normalized `[0..1]`. */
+export function displayNormToSourceNorm(
+  nx: number,
+  ny: number,
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): [number, number] {
+  const sw = Math.max(1, sourceSize.width);
+  const sh = Math.max(1, sourceSize.height);
+  const cs = croppedCanvasSize(sourceSize, crop);
+  const m = canvasToSourceMatrix(sourceSize, crop, false);
+  const [sx, sy] = applyAffine(m, nx * cs.width, ny * cs.height);
+  return [Math.min(1, Math.max(0, sx / sw)), Math.min(1, Math.max(0, sy / sh))];
+}
+
+/** Map uncropped source normalized `[0..1]` to cropped/rotated canvas normalized `[0..1]` (unclamped). */
+export function sourceNormToDisplayNorm(
+  sxNorm: number,
+  syNorm: number,
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): [number, number] {
+  const sw = Math.max(1, sourceSize.width);
+  const sh = Math.max(1, sourceSize.height);
+  const cs = croppedCanvasSize(sourceSize, crop);
+  const inv = invertAffine(canvasToSourceMatrix(sourceSize, crop, false));
+  const [cx, cy] = applyAffine(inv, sxNorm * sw, syNorm * sh);
+  return [cx / Math.max(1, cs.width), cy / Math.max(1, cs.height)];
+}
+
 export function uncroppedCanvasSize(sourceSize: PixelSize, crop: CropSettings): PixelSize {
   const turns = ((crop.quarterTurns % 4) + 4) % 4;
   const width = turns % 2 === 1 ? sourceSize.height : sourceSize.width;

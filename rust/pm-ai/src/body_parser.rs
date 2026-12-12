@@ -104,33 +104,35 @@ impl BodyParser {
         let input = prepare_input(img, rect, geometry);
         let value = ort::value::Value::from_array(input)
             .map_err(|e| anyhow::anyhow!("body v5 input: {e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs!["rgb" => value])
-            .map_err(|e| anyhow::anyhow!("body v5 run: {e:?}"))?;
-        ensure!(
-            outputs.len() == 2,
-            "body v5 requires both semantic_logits and task_logits"
-        );
-        let extract = |name: &str, channels: usize| -> Result<Vec<f32>> {
-            let value = outputs
-                .get(name)
-                .with_context(|| format!("body v5 missing {name}"))?;
-            let (shape, data) = value
-                .try_extract_tensor::<f32>()
-                .map_err(|e| anyhow::anyhow!("body v5 {name}: {e:?}"))?;
-            ensure!(
-                shape.iter().copied().eq([1, channels as i64, 512, 384]),
-                "body v5 {name} shape mismatch: {shape:?}"
-            );
-            ensure!(
-                data.iter().all(|v| v.is_finite()),
-                "body v5 {name} contains non-finite values"
-            );
-            Ok(data.to_vec())
-        };
-        let logits = extract("semantic_logits", 29)?;
-        let task_logits = extract("task_logits", 4)?;
+        let (logits, task_logits) = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs!["rgb" => value],
+            |e| anyhow::anyhow!("body v5 run: {e:?}"),
+            |outputs| {
+                ensure!(
+                    outputs.len() == 2,
+                    "body v5 requires both semantic_logits and task_logits"
+                );
+                let extract = |name: &str, channels: usize| -> Result<Vec<f32>> {
+                    let value = outputs
+                        .get(name)
+                        .with_context(|| format!("body v5 missing {name}"))?;
+                    let (shape, data) = value
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| anyhow::anyhow!("body v5 {name}: {e:?}"))?;
+                    ensure!(
+                        shape.iter().copied().eq([1, channels as i64, 512, 384]),
+                        "body v5 {name} shape mismatch: {shape:?}"
+                    );
+                    ensure!(
+                        data.iter().all(|v| v.is_finite()),
+                        "body v5 {name} contains non-finite values"
+                    );
+                    Ok(data.to_vec())
+                };
+                Ok((extract("semantic_logits", 29)?, extract("task_logits", 4)?))
+            },
+        )?;
         let plane = (OUTPUT_HW[0] * OUTPUT_HW[1]) as usize;
         let classes = (0..plane)
             .map(|pixel| {

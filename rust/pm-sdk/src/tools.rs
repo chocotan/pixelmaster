@@ -225,30 +225,126 @@ impl Session {
                 source_offset: None,
             }
         };
-        let ref_buf = self
-            .sync.base_preview_cache
-            .as_ref()
-            .map(|(_, w, h, buf)| (buf.clone(), *w, *h));
+        let ref_buf = self.cropped_reference_rgba(1536, None)?;
         let ref_slice = ref_buf.as_ref().map(|(b, w, h)| (b.as_slice(), *w, *h));
         self.tools.repair.push_stroke(stroke, ref_slice);
-        let mut fold = [0u8; 64];
-        fold[..32].copy_from_slice(&self.doc.remove_ops_digest);
-        fold[32..].copy_from_slice(&pm_cache::sha256_bytes(json.as_bytes()));
-        self.doc.remove_ops_digest = pm_cache::sha256_bytes(&fold);
         Ok(self.tools.repair.revision())
     }
+
+    fn active_crop(&self, crop_override: Option<pm_engine::crop::CropSettings>) -> pm_engine::crop::CropSettings {
+        crop_override
+            .or(self.doc.last_crop)
+            .or_else(|| self.latest_recipe.as_ref().map(|r| r.params.crop))
+            .unwrap_or_default()
+    }
+
+    fn cropped_source_dimensions(
+        &self,
+        crop_override: Option<pm_engine::crop::CropSettings>,
+    ) -> Result<(u32, u32)> {
+        let (src_w, src_h) = self.doc.source_dimensions()?;
+        let crop = self.active_crop(crop_override);
+        if crop == pm_engine::crop::CropSettings::default() {
+            return Ok((src_w, src_h));
+        }
+        Ok(crop
+            .frame(pm_engine::crop::SourceSize {
+                width: src_w,
+                height: src_h,
+            })
+            .map(|f| f.native_size())
+            .unwrap_or((src_w, src_h)))
+    }
+
+    fn cropped_reference_rgba(
+        &mut self,
+        max_edge: u32,
+        crop_override: Option<pm_engine::crop::CropSettings>,
+    ) -> Result<Option<(Vec<u8>, u32, u32)>> {
+        if crop_override.is_none() || crop_override == self.doc.last_crop {
+            if let Some((_, w, h, buf)) = &self.sync.base_preview_cache {
+                return Ok(Some((buf.clone(), *w, *h)));
+            }
+        }
+        let crop = self.active_crop(crop_override);
+        let (cw, ch) = self.cropped_source_dimensions(Some(crop))?;
+        let scale = (max_edge.max(16) as f64 / cw.max(ch).max(1) as f64).min(1.0);
+        let pw = ((cw as f64 * scale).round() as u32).max(16);
+        let ph = ((ch as f64 * scale).round() as u32).max(16);
+        if self.engine.is_some() && self.doc.decoded.is_some() {
+            let mut recipe = self
+                .latest_recipe
+                .as_deref()
+                .cloned()
+                .unwrap_or_default();
+            recipe.params.crop = crop;
+            if let Ok(params) = self.prepare_materialized_recipe(&recipe, false) {
+                let native_p = retouch::native_params(&params, self.config.retouch_models_dir.as_deref());
+                let hp = backend_params(
+                    self,
+                    &crate::masks::strip_halide_vertical_stretch_if_pose(
+                        self.doc.analysis.as_deref(),
+                        &native_p,
+                    ),
+                );
+                if let Ok(frame) = run_with_renderer_retry(self, &hp, |engine| {
+                    engine.render_preview_rgba(pw, ph, &hp)
+                }) {
+                    return Ok(Some((frame.rgba, frame.width, frame.height)));
+                }
+            }
+        }
+        let Some(decoded) = self.doc.decoded.as_ref() else {
+            return Ok(None);
+        };
+        let rgb = pm_ai::f16_to_rgb8(decoded.width, decoded.height, &decoded.pixels_f16);
+        let (sw, sh) = rgb.dimensions();
+        if crop == pm_engine::crop::CropSettings::default() {
+            let resized = if pw != sw || ph != sh {
+                image::imageops::resize(&rgb, pw, ph, image::imageops::FilterType::Triangle)
+            } else {
+                rgb
+            };
+            let mut rgba = Vec::with_capacity((pw * ph * 4) as usize);
+            for p in resized.pixels() {
+                rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+            return Ok(Some((rgba, pw, ph)));
+        }
+        let frame = crop
+            .frame(pm_engine::crop::SourceSize {
+                width: sw.max(1),
+                height: sh.max(1),
+            })
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut rgba = vec![0u8; (pw * ph * 4) as usize];
+        for y in 0..ph {
+            for x in 0..pw {
+                let u = (x as f64 + 0.5) / pw as f64;
+                let v = (y as f64 + 0.5) / ph as f64;
+                let [sx, sy] = frame.output_to_source([u, v]);
+                let ix = (sx.floor() as i64).clamp(0, sw as i64 - 1) as u32;
+                let iy = (sy.floor() as i64).clamp(0, sh as i64 - 1) as u32;
+                let p = rgb.get_pixel(ix, iy).0;
+                let off = ((y * pw + x) * 4) as usize;
+                rgba[off..off + 4].copy_from_slice(&[p[0], p[1], p[2], 255]);
+            }
+        }
+        Ok(Some((rgba, pw, ph)))
+    }
+
     pub fn liquify_command(&mut self, json: &str) -> Result<String> {
         let _lease = self.cancel.enter(None)?;
-        let (src_w, src_h) = self.doc.source_dimensions()?;
+        self.doc.source_dimensions()?;
         #[derive(serde::Deserialize)]
         #[serde(tag = "action", rename_all = "camelCase")]
         enum Cmd {
-            BeginSession,
+            BeginSession { #[serde(default)] crop: Option<pm_engine::crop::CropSettings> },
             CommitSession,
             CancelSession,
-            BeginStroke,
-            Dab { dab: liquify::LiquifyDab },
-            Dabs { dabs: Vec<liquify::LiquifyDab> },
+            BeginStroke { #[serde(default)] crop: Option<pm_engine::crop::CropSettings> },
+            Dab { dab: liquify::LiquifyDab, #[serde(default)] crop: Option<pm_engine::crop::CropSettings> },
+            Dabs { dabs: Vec<liquify::LiquifyDab>, #[serde(default)] crop: Option<pm_engine::crop::CropSettings> },
             SetPinEdges { #[serde(rename = "pinEdges")] pin_edges: bool },
             SetCompare { held: bool },
             FreezeFace { params: AdjustParams, #[serde(rename = "sourcePath")] source_path: PathBuf },
@@ -262,25 +358,45 @@ impl Session {
             Redo,
             Reset,
             ExportState,
-            ImportState { state: Option<String> },
+            ImportState { state: Option<String>, #[serde(default)] crop: Option<pm_engine::crop::CropSettings> },
             Status,
         }
         let cmd: Cmd = serde_json::from_str(json).context("parse liquify command")?;
         let mut exported_state: Option<Option<String>> = None;
         let mut warning: Option<String> = None;
         match cmd {
-            Cmd::BeginSession => self.tools.liquify.begin_session(src_w, src_h),
+            Cmd::BeginSession { crop } => {
+                if let Some(c) = crop {
+                    self.doc.last_crop = Some(c);
+                }
+                let (cw, ch) = self.cropped_source_dimensions(crop)?;
+                self.tools.liquify.begin_session(cw, ch);
+            }
             Cmd::CommitSession => self.tools.liquify.commit_session(),
             Cmd::CancelSession => {
                 self.tools.liquify.cancel_session();
             }
-            Cmd::BeginStroke => self.tools.liquify.begin_stroke(src_w, src_h),
-            Cmd::Dab { dab } => {
-                self.tools.liquify.apply_dab(src_w, src_h, &dab);
+            Cmd::BeginStroke { crop } => {
+                if let Some(c) = crop {
+                    self.doc.last_crop = Some(c);
+                }
+                let (cw, ch) = self.cropped_source_dimensions(crop)?;
+                self.tools.liquify.begin_stroke(cw, ch);
             }
-            Cmd::Dabs { dabs } => {
+            Cmd::Dab { dab, crop } => {
+                if let Some(c) = crop {
+                    self.doc.last_crop = Some(c);
+                }
+                let (cw, ch) = self.cropped_source_dimensions(crop)?;
+                self.tools.liquify.apply_dab(cw, ch, &dab);
+            }
+            Cmd::Dabs { dabs, crop } => {
+                if let Some(c) = crop {
+                    self.doc.last_crop = Some(c);
+                }
+                let (cw, ch) = self.cropped_source_dimensions(crop)?;
                 for dab in &dabs {
-                    self.tools.liquify.apply_dab(src_w, src_h, dab);
+                    self.tools.liquify.apply_dab(cw, ch, dab);
                 }
             }
             Cmd::SetPinEdges { pin_edges } => self.tools.liquify.set_pin_edges(pin_edges),
@@ -305,7 +421,10 @@ impl Session {
                     warning = Some("未检测到人物主体区域，请先运行 AI 分析或使用冻结画笔手动涂抹".into());
                 }
             }
-            Cmd::InvertFreeze => self.tools.liquify.invert_freeze(src_w, src_h),
+            Cmd::InvertFreeze => {
+                let (cw, ch) = self.cropped_source_dimensions(None)?;
+                self.tools.liquify.invert_freeze(cw, ch);
+            }
             Cmd::ClearFreeze => self.tools.liquify.clear_freeze(),
             Cmd::ScaleWarp { factor } => self.tools.liquify.scale_warp(factor),
             Cmd::Undo => {
@@ -318,9 +437,13 @@ impl Session {
             Cmd::ExportState => {
                 exported_state = Some(self.tools.liquify.export_state_json());
             }
-            Cmd::ImportState { state } => {
+            Cmd::ImportState { state, crop } => {
+                if let Some(c) = crop {
+                    self.doc.last_crop = Some(c);
+                }
+                let (cw, ch) = self.cropped_source_dimensions(crop)?;
                 self.tools.liquify
-                    .import_state_json(src_w, src_h, state.as_deref())?;
+                    .import_state_json(cw, ch, state.as_deref())?;
             }
             Cmd::Status => {}
         }
@@ -356,9 +479,10 @@ impl Session {
         }
         let Some(analysis) = self.doc.analysis.as_deref() else { return Ok(false); };
         let Some((mw, mh, mask)) = build_mask(analysis) else { return Ok(false); };
+        self.doc.last_crop = Some(params.crop);
         let (width, height, projected) = project_liquify_freeze_mask(analysis, params, &self.tools.liquify, &mask, mw, mh)?;
-        let (src_w, src_h) = self.doc.source_dimensions()?;
-        Ok(self.tools.liquify.freeze_from_mask(src_w, src_h, &projected, width, height, false))
+        let (cw, ch) = self.cropped_source_dimensions(Some(params.crop))?;
+        Ok(self.tools.liquify.freeze_from_mask(cw, ch, &projected, width, height, false))
     }
 
     pub fn liquify_freeze_overlay(&self, source_path: &Path) -> Result<Option<OverlayFrame>> {
@@ -388,7 +512,11 @@ impl Session {
         #[derive(serde::Deserialize)]
         #[serde(tag = "action", rename_all = "camelCase")]
         enum Cmd {
-            AddStroke { stroke: repair::RepairStroke },
+            AddStroke {
+                stroke: repair::RepairStroke,
+                #[serde(default)]
+                crop: Option<pm_engine::crop::CropSettings>,
+            },
             Undo,
             Redo,
             Clear,
@@ -399,32 +527,15 @@ impl Session {
         let cmd: Cmd = serde_json::from_str(json).context("parse repair command")?;
         let mut exported_state: Option<Option<String>> = None;
         match cmd {
-            Cmd::AddStroke { stroke } => {
-                // Build a current-state reference buffer (base + existing strokes) so auto-spot
-                // source search sees prior repairs and NEVER falls back to blind offset when cache is absent.
-                let mut ref_buf = self
-                    .sync.base_preview_cache
-                    .as_ref()
-                    .map(|(_, w, h, buf)| (buf.clone(), *w, *h));
-                if ref_buf.is_none() && stroke.source_offset.is_none() {
-                    if let Some(decoded) = self.doc.decoded.as_ref() {
-                        let rgb = pm_ai::f16_to_rgb8(decoded.width, decoded.height, &decoded.pixels_f16);
-                        let (dw, dh) = rgb.dimensions();
-                        let scale = (1536.0 / dw.max(dh).max(1) as f64).min(1.0);
-                        let pw = ((dw as f64 * scale).round() as u32).max(16);
-                        let ph = ((dh as f64 * scale).round() as u32).max(16);
-                        let resized = if pw != dw || ph != dh {
-                            image::imageops::resize(&rgb, pw, ph, image::imageops::FilterType::Triangle)
-                        } else {
-                            rgb
-                        };
-                        let mut rgba = Vec::with_capacity((pw * ph * 4) as usize);
-                        for p in resized.pixels() {
-                            rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
-                        }
-                        ref_buf = Some((rgba, pw, ph));
-                    }
+            Cmd::AddStroke { stroke, crop } => {
+                if let Some(c) = crop {
+                    self.doc.last_crop = Some(c);
                 }
+                let mut ref_buf = if stroke.source_offset.is_none() {
+                    self.cropped_reference_rgba(1536, crop)?
+                } else {
+                    None
+                };
                 if let Some((ref mut buf, w, h)) = ref_buf {
                     self.tools.repair.apply_full(buf, w, h);
                 }
@@ -464,42 +575,17 @@ impl Session {
     /// Build a current-state sRGB image (including prior repair strokes & AI erasures)
     /// for AI Object Removal (SAM 2 + LaMa) and One-Click Passerby Removal (Depth V2 + SAM 2 + LaMa).
     fn current_rgb_for_ai_remove(&mut self) -> Result<image::RgbImage> {
-        if let Some((_, w, h, buf)) = &self.sync.base_preview_cache {
-            let (w, h) = (*w, *h);
-            let mut rgba = buf.clone();
-            self.tools.repair.apply_full(&mut rgba, w, h);
-            let mut rgb = image::RgbImage::new(w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    let i = ((y * w + x) * 4) as usize;
-                    rgb.put_pixel(x, y, image::Rgb([rgba[i], rgba[i + 1], rgba[i + 2]]));
-                }
-            }
-            return Ok(rgb);
-        }
-        let decoded = self
-            .doc.decoded
-            .as_ref()
+        let (mut rgba, w, h) = self
+            .cropped_reference_rgba(1536, None)?
             .context("no photo loaded")?;
-        let mut rgb = pm_ai::f16_to_rgb8(decoded.width, decoded.height, &decoded.pixels_f16);
         if self.tools.repair.is_active() {
-            let (w, h) = rgb.dimensions();
-            let mut rgba = vec![255u8; (w * h * 4) as usize];
-            for y in 0..h {
-                for x in 0..w {
-                    let p = rgb.get_pixel(x, y).0;
-                    let i = ((y * w + x) * 4) as usize;
-                    rgba[i] = p[0];
-                    rgba[i + 1] = p[1];
-                    rgba[i + 2] = p[2];
-                }
-            }
             self.tools.repair.apply_full(&mut rgba, w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    let i = ((y * w + x) * 4) as usize;
-                    rgb.put_pixel(x, y, image::Rgb([rgba[i], rgba[i + 1], rgba[i + 2]]));
-                }
+        }
+        let mut rgb = image::RgbImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                rgb.put_pixel(x, y, image::Rgb([rgba[i], rgba[i + 1], rgba[i + 2]]));
             }
         }
         Ok(rgb)

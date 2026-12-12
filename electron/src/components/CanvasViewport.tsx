@@ -7,7 +7,13 @@ import type {
   CropSettings,
   RenderFrame,
 } from '../types/editor';
-import type { CustomMaskGeometry } from '../state/customMasks';
+import type {
+  CustomMaskComponent,
+  CustomMaskGeometry,
+  CustomMaskOperation,
+  CustomMaskUiState,
+} from '../state/customMasks';
+import type { PersistMaskOptions } from '../hooks/useLocalMasks';
 import { THEME_CHANGE_EVENT } from '../state/theme';
 import type { LiquifyAction } from '../hooks/useManualTools';
 import { beginInteraction, interactionPhotoEpoch, isTracePending, markInteraction, markTraceUiPaint, visualTraceId } from '../state/interactionTrace';
@@ -17,6 +23,7 @@ import type { AtomicPresenter, TextureSlotState } from '../viewport/AtomicPresen
 import { croppedCanvasSize, uncroppedCanvasSize } from '../viewport/viewMath';
 import { CropOverlay } from './canvas/CropOverlay';
 import { AiCreativeOverlay } from './canvas/AiCreativeOverlay';
+import { LiveLiquifyCanvasOverlay } from './canvas/LiveLiquifyCanvasOverlay';
 import { MaskAndBrushOverlay } from './canvas/MaskAndBrushOverlay';
 import {
   BottomCompareButton,
@@ -29,6 +36,7 @@ import { createPresentationAck } from './canvas/presentationAck';
 import {
   drawPresentedSnapshot,
   disposeViewportGl,
+  type ClonePreviewParams,
   type GlState,
   type LiveGpuColorDelta,
   type LiveGpuWarpGrid,
@@ -87,8 +95,23 @@ interface CanvasViewportProps {
   }) => void;
   onRepairAction?: (action: 'undo' | 'redo' | 'clear') => void;
   pendingRepairStroke?: RepairStrokePayload | null;
+  liquifyDeltaGrid?: LiveGpuWarpGrid | null;
   onPointColorPick: (nx: number, ny: number) => void;
   onCommitMaskGeometry: (geometry: CustomMaskGeometry) => void;
+  onCommitMaskGeometries?: (geometries: CustomMaskGeometry[], operationOverride?: CustomMaskOperation) => void;
+  onUpdateCustomComponent?: (
+    slotIdx: number,
+    compIdx: number,
+    updater: (comp: CustomMaskComponent) => CustomMaskComponent,
+    commit?: boolean,
+  ) => void;
+  onUpdateCustomMaskUi?: (
+    updater: (prev: CustomMaskUiState) => CustomMaskUiState,
+    applyToEngine?: boolean,
+    persistOpts?: PersistMaskOptions,
+  ) => void;
+  onDeleteCustomComponent?: (slotIdx: number, compIdx: number) => void;
+  onToggleMaskOverlay?: (show: boolean) => void;
   onMaskColorPick: (nx: number, ny: number) => void;
   onApplyPreset: (presetPath: string) => void;
   onSavePreset: (name: string) => void;
@@ -128,8 +151,14 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onRepairStroke,
   onRepairAction,
   pendingRepairStroke = null,
+  liquifyDeltaGrid = null,
   onPointColorPick,
   onCommitMaskGeometry,
+  onCommitMaskGeometries,
+  onUpdateCustomComponent,
+  onUpdateCustomMaskUi,
+  onDeleteCustomComponent,
+  onToggleMaskOverlay,
   onMaskColorPick,
   onApplyPreset,
   onSavePreset,
@@ -148,6 +177,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const pan = useEditorStore((s) => s.pan);
   const photoLoading = useEditorStore((s) => s.photoLoading);
   const photoStage = useEditorStore((s) => s.photoStage);
+  const loadingThumbUrl = useEditorStore((s) => s.loadingThumbUrl);
   const presets = useEditorStore((s) => s.presets);
   const editorUi = useEditorStore((s) => s.editorUi);
   const liquifyStatus = useEditorStore((s) => s.liquifyStatus);
@@ -168,7 +198,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
   const maskDrawArmed =
     localModeActive &&
-    customMaskUi.areaScope === 'custom' &&
+    (customMaskUi.areaScope === 'custom' ||
+      (customMaskUi.areaScope === 'other' && customMaskUi.otherTarget !== 'bg')) &&
     customMaskUi.selectedSlot !== null &&
     customMaskUi.armedTool !== 'none' &&
     canvasTool === 'none' &&
@@ -325,6 +356,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     canvasTool,
     compareMode,
     pointPicking,
+    localModeActive,
     maskDrawArmed,
     customMaskUi,
     crop,
@@ -353,6 +385,11 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     onRepairAction,
     onPointColorPick,
     onCommitMaskGeometry,
+    onCommitMaskGeometries,
+    onUpdateCustomComponent,
+    onUpdateCustomMaskUi,
+    onDeleteCustomComponent,
+    onToggleMaskOverlay,
     onMaskColorPick,
   });
 
@@ -365,6 +402,41 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     glStateRef.current=null;
   },[]);
   const liquifyMeshGrid = useEditorStore((s) => s.liquifyMeshGrid);
+  const clonePreview: ClonePreviewParams | null = useMemo(() => {
+    if (
+      canvasTool !== 'remove' ||
+      (editorUi.repairMode !== 'stamp' && editorUi.repairMode !== 'patch') ||
+      !editorUi.repairShowOverlay ||
+      ix.spacePanning ||
+      !ix.toolHover ||
+      !ix.activeRepairOffset ||
+      ix.pickingRepairSource ||
+      ix.altPressed
+    ) {
+      return null;
+    }
+    const opacity = Math.max(0, Math.min(1, editorUi.repairOverlayOpacity / 100));
+    if (opacity <= 0.01) return null;
+    return {
+      hover: ix.toolHover,
+      offset: ix.activeRepairOffset,
+      radius: ix.repairRadiusNorm,
+      feather: Math.max(0.05, 1 - editorUi.repairDensity / 100),
+      opacity,
+    };
+  }, [
+    canvasTool,
+    editorUi.repairMode,
+    editorUi.repairShowOverlay,
+    editorUi.repairOverlayOpacity,
+    editorUi.repairDensity,
+    ix.spacePanning,
+    ix.toolHover,
+    ix.activeRepairOffset,
+    ix.pickingRepairSource,
+    ix.altPressed,
+    ix.repairRadiusNorm,
+  ]);
   useEffect(() => {
     const onTheme = () => setThemeTick((t) => t + 1);
     window.addEventListener(THEME_CHANGE_EVENT, onTheme);
@@ -380,6 +452,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     containerSize,
     computedImgRect,
     zoom,
+    clonePreview,
   });
   drawArgsRef.current = {
     hasRenderablePhoto,
@@ -390,6 +463,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     containerSize,
     computedImgRect,
     zoom,
+    clonePreview,
   };
 
   const lastPaintedRef = useRef<{
@@ -404,6 +478,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     containerSize: { width: number; height: number } | null;
     computedImgRect: { left: number; top: number; width: number; height: number } | null;
     zoom: number;
+    clonePreview: ClonePreviewParams | null;
   }>({
     snapshot: null,
     staged: null,
@@ -416,6 +491,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     containerSize: null,
     computedImgRect: null,
     zoom: 1,
+    clonePreview: null,
   });
 
   const paintCanvasNow = useCallback(
@@ -440,7 +516,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         last.splitPos === args.splitPos &&
         last.containerSize === args.containerSize &&
         last.computedImgRect === args.computedImgRect &&
-        last.zoom === args.zoom
+        last.zoom === args.zoom &&
+        last.clonePreview === args.clonePreview
       ) {
         return;
       }
@@ -482,6 +559,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           zoom: args.zoom,
           target: presenter.getTarget(),
           fallbackAfter: fullFallbackRef.current,
+          clonePreview: args.clonePreview,
         });
       } finally {
         isPaintingRef.current = false;
@@ -500,6 +578,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           containerSize: args.containerSize,
           computedImgRect: args.computedImgRect,
           zoom: args.zoom,
+          clonePreview: args.clonePreview,
         };
         const traceIds = [...new Set(timings.sources.map(visualTraceId).filter(isTracePending))];
         const gl = glStateRef.current?.gl;
@@ -545,6 +624,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     photoExtent,
     zoom,
     pan,
+    clonePreview,
     themeTick,
     paintCanvasNow,
   ]);
@@ -772,7 +852,15 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       {/* Main Canvas or Loading / Empty Workspace */}
       {!hasRenderablePhoto ? (
         photoLoading || photoStage === 'proxy_visible' ? (
-          <div className="relative flex items-center justify-center w-full h-full">
+          <div className="relative flex items-center justify-center w-full h-full p-6">
+            {loadingThumbUrl && (
+              <img
+                src={loadingThumbUrl}
+                alt=""
+                draggable={false}
+                className="max-w-full max-h-full object-contain pointer-events-none select-none shadow-lg"
+              />
+            )}
             <div role="status" className="absolute bottom-5 px-3 py-1.5 rounded-md bg-black/75 border border-white/15 text-xs text-white">
               正在显影照片...
             </div>
@@ -858,6 +946,13 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 height: `${imgRect.height}px`,
               }}
             >
+              {canvasTool === 'liquify' &&
+                compareMode !== 'before' &&
+                afterFrame &&
+                liquifyDeltaGrid && (
+                  <LiveLiquifyCanvasOverlay baseFrame={afterFrame} deltaGrid={liquifyDeltaGrid} />
+                )}
+
               {activeTab === 'aiCreative' && (
                 <AiCreativeOverlay
                   mode={editorUi.aiCreativeMode}
@@ -874,6 +969,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
               <MaskAndBrushOverlay
                 frameWidth={frameW}
                 frameHeight={frameH}
+                sourceSize={{ width: srcW, height: srcH }}
+                crop={crop}
+                localModeActive={localModeActive}
                 canvasTool={canvasTool}
                 editorUi={editorUi}
                 liquifyRadiusNorm={ix.liquifyRadiusNorm}
@@ -890,6 +988,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
                 customMaskUi={customMaskUi}
                 maskDrag={ix.maskDrag}
                 maskHover={ix.maskHover}
+                onStartMaskHandleDrag={ix.handleStartMaskHandleDrag}
+                onFlipLinearGradient={ix.handleFlipLinearGradient}
               />
 
               {activeTab === 'crop' && displayCropEditing && (

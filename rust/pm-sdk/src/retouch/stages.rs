@@ -463,12 +463,25 @@ pub(super) fn apply_sparse_patches(
             continue;
         }
         let l_off = l as usize;
-        for ly in 0..ph {
-            let row_start = (t as usize + ly) * row_stride;
-            let dst_row = &mut rgb[row_start..row_start + row_stride];
-            apply_sparse_patch_row(
-                dst_row, l_off, stage_idx, patch, ly, pw, 0, pw, deg, wk, sub,
-            );
+        if ph >= 32 && pw * ph >= 16_384 {
+            let y0 = t as usize * row_stride;
+            let y1 = b as usize * row_stride;
+            rgb[y0..y1]
+                .par_chunks_exact_mut(row_stride)
+                .enumerate()
+                .for_each(|(ly, dst_row)| {
+                    apply_sparse_patch_row(
+                        dst_row, l_off, stage_idx, patch, ly, pw, 0, pw, deg, wk, sub,
+                    );
+                });
+        } else {
+            for ly in 0..ph {
+                let row_start = (t as usize + ly) * row_stride;
+                let dst_row = &mut rgb[row_start..row_start + row_stride];
+                apply_sparse_patch_row(
+                    dst_row, l_off, stage_idx, patch, ly, pw, 0, pw, deg, wk, sub,
+                );
+            }
         }
     }
 }
@@ -755,7 +768,7 @@ pub(super) fn tiled_endpoint(
     let pad_area = u64::from(pad_w) * u64::from(pad_h);
     let max_single_tile_edge = u64::from(CORE + 2 * HALO);
     let fits_single_pass = if model.prefers_cuda() {
-        pad_w.max(pad_h) <= 1408 && pad_area <= 1_350_000
+        pad_w.max(pad_h) <= 2080 && pad_area <= 3_100_000
     } else {
         pad_area <= max_single_tile_edge * max_single_tile_edge
     };

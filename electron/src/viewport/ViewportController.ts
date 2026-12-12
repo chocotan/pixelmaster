@@ -184,11 +184,14 @@ export class ViewportController {
     editorEventBus.emit({ type: 'render:invalidated', epoch: this.photoEpoch });
     return this.photoEpoch;
   }
-  invalidateRecipeCaches(): void {
-    this.intentSeq++; this.geometryRevision++; this.afterDirty = true;
+  invalidateRecipeCaches(bumpGeometry = true): void {
+    this.intentSeq++;
+    if (bumpGeometry) this.geometryRevision++;
+    this.afterDirty = true;
     this.pendingOnSettled = undefined; this.paints.clear(); this.lastHistogramKey = null;
     if (this.activePhotoPath) photoPreviewCache.delete(this.activePhotoPath);
-    this.callbacks.onBodySupportChange?.(null); this.syncTarget();
+    if (bumpGeometry) this.callbacks.onBodySupportChange?.(null);
+    this.syncTarget();
   }
   markNativeReady(epoch: number, meta: LoadedPhotoInfo): void {
     if (epoch !== this.photoEpoch) return;

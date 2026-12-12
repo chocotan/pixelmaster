@@ -29,7 +29,7 @@ fn sample_semantic(q: vec2<f32>, channel: u32) -> f32 {
 }
 fn semantic(q: vec2<f32>, mask: u32, channel: u32) -> f32 {
     if mask == 1u {
-        if channel == 0u { return sample_semantic(q, 11u); }
+        if channel == 0u || channel == 11u { return sample_semantic(q, 11u); }
         return 0.0;
     }
     if mask == 0u {
@@ -54,8 +54,8 @@ fn primitive(r: Record, s: vec2<f32>, rgb: vec3<f32>, ai: vec2<f32>) -> f32 {
             let distance = sqrt(delta.x*delta.x+delta.y*delta.y)/radius;
             value = falloff(distance - (1.0-feather), feather);
         } else {
-            if feather == 0.0 { value = select(0.0, 1.0, projection >= 0.5); }
-            else { value = mask_smooth((projection-(0.5-feather*0.5))/max(feather,1e-12)); }
+            if feather == 0.0 { value = select(0.0, 1.0, projection <= 0.5); }
+            else { value = 1.0 - mask_smooth((projection-(0.5-feather*0.5))/max(feather,1e-12)); }
         }
     } else if kind == 2u {
         let delta = (s-a)/max(b, vec2<f32>(0.5));

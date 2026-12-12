@@ -745,7 +745,9 @@ export interface PixelMasterElectronApi {
     interactive?: boolean;
   }): Promise<RegionFrame>;
   getLocalOverlay(mask: number, semantic: number, request?: LocalOverlayRequest): Promise<LocalOverlayFrame | null>;
+  getCustomMaskOverlay?(docJson: string, slot: number, request: LocalOverlayRequest): Promise<LocalOverlayFrame | null>;
   applyCustomMasks(docJson: string, cropJson: string | null): Promise<boolean>;
+  pickCustomMaskSample?(nx: number, ny: number, paramsJson: string): Promise<number[]>;
   applyRemove(opJson: string): Promise<number>;
   liquifyCommand(cmdJson: string): Promise<string>;
   liquifyFreezeOverlay(request: LocalOverlayRequest): Promise<LocalOverlayFrame | null>;

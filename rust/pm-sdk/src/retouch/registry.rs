@@ -344,7 +344,7 @@ use StageId as S;
 
 /// Authoritative specification table indexed by `StageId as usize`.
 pub(crate) const STAGE_SPECS: [StageSpec; COUNT] = [
-    roi_stage(S::Blemish, P::Blemish, D::FACE_SKIN, 512, 1.00, false, false),
+    tiled(S::Blemish, P::Blemish, D::FACE_SKIN.union(D::BODY_SKIN), M::AllSkin),
     tiled(S::Textured, P::Textured, D::FACE_SKIN, M::FaceSkin),
     tiled(S::NeutralGray, P::NeutralGray, D::FACE_SKIN, M::FaceSkin),
     roi_stage(S::Flw, P::WrinklesV2, D::FACE_SKIN, 512, 1.00, false, false),

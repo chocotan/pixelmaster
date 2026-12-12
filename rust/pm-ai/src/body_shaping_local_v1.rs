@@ -259,20 +259,23 @@ impl BodyShapingLocalV1 {
         let image =
             TensorRef::from_array_view(([1usize, 3, HEIGHT, WIDTH], prepared.image.as_slice()))
                 .context("body_shaping_local_v1 image tensor")?;
-        let outputs = self
-            .session
-            .run(ort::inputs!["image" => image])
-            .context("body_shaping_local_v1 run")?;
-        ensure!(
-            outputs.len() == 1,
-            "body_shaping_local_v1 requires exactly one output"
-        );
-        let (shape, logits) = outputs
-            .get("logits")
-            .context("body_shaping_local_v1 missing logits")?
-            .try_extract_tensor::<f32>()
-            .context("body_shaping_local_v1 logits must be F32")?;
-        LocalBodyShapingMask::from_logits(&prepared, shape, logits)
+        crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs!["image" => image],
+            |e| anyhow::anyhow!("body_shaping_local_v1 run: {e:?}"),
+            |outputs| {
+                ensure!(
+                    outputs.len() == 1,
+                    "body_shaping_local_v1 requires exactly one output"
+                );
+                let (shape, logits) = outputs
+                    .get("logits")
+                    .context("body_shaping_local_v1 missing logits")?
+                    .try_extract_tensor::<f32>()
+                    .context("body_shaping_local_v1 logits must be F32")?;
+                LocalBodyShapingMask::from_logits(&prepared, shape, logits)
+            },
+        )
     }
 }
 

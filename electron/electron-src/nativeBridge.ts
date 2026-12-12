@@ -108,7 +108,9 @@ export interface NativeAddon {
       timings?: Record<string, unknown>;
     }>;
     getLocalOverlay(mask: number, semantic: number, paramsJson?: string, sourcePath?: string): Promise<{ width: number; height: number; rgba: Buffer; paramsJson?: string | null } | null>;
+    getCustomMaskOverlay?(documentJson: string, slot: number, paramsJson: string, sourcePath?: string): Promise<{ width: number; height: number; rgba: Buffer; paramsJson?: string | null } | null>;
     applyCustomMasks(documentJson: string, cropJson: string | null): Promise<boolean>;
+    pickCustomMaskSample?(nx: number, ny: number, paramsJson: string): Promise<number[]>;
     applyRemoveOperation(operationJson: string): Promise<number>;
     liquifyCommand(commandJson: string): Promise<string>;
     liquifyFreezeOverlay(paramsJson: string, sourcePath: string): Promise<{ width: number; height: number; rgba: Buffer; paramsJson?: string | null } | null>;

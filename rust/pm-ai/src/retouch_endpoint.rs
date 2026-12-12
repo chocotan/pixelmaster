@@ -15,6 +15,7 @@
 use anyhow::{ensure, Context, Result};
 use ndarray::Array4;
 use ort::session::Session;
+use rayon::prelude::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -583,20 +584,42 @@ fn fill_rgb_planes(source: &SourceRgb, h: usize, w: usize, item_slice: &mut [f32
     let sw = source.width;
     let sh = source.height;
     let pixels = &source.pixels;
-    for y in 0..sh {
-        let src_row = &pixels[y * sw * 3..(y + 1) * sw * 3];
-        let dst = y * w;
-        for (x, rgb) in src_row.chunks_exact(3).enumerate() {
-            r_plane[dst + x] = rgb[0];
-            g_plane[dst + x] = rgb[1];
-            b_plane[dst + x] = rgb[2];
-        }
-        if w > sw {
-            let last = dst + sw - 1;
-            let (er, eg, eb) = (r_plane[last], g_plane[last], b_plane[last]);
-            r_plane[dst + sw..dst + w].fill(er);
-            g_plane[dst + sw..dst + w].fill(eg);
-            b_plane[dst + sw..dst + w].fill(eb);
+    if sh * w >= 65_536 {
+        r_plane[..sh * w]
+            .par_chunks_exact_mut(w)
+            .zip(g_plane[..sh * w].par_chunks_exact_mut(w))
+            .zip(b_plane[..sh * w].par_chunks_exact_mut(w))
+            .enumerate()
+            .for_each(|(y, ((rr, gr), br))| {
+                let src_row = &pixels[y * sw * 3..(y + 1) * sw * 3];
+                for (x, rgb) in src_row.chunks_exact(3).enumerate() {
+                    rr[x] = rgb[0];
+                    gr[x] = rgb[1];
+                    br[x] = rgb[2];
+                }
+                if w > sw {
+                    let (er, eg, eb) = (rr[sw - 1], gr[sw - 1], br[sw - 1]);
+                    rr[sw..w].fill(er);
+                    gr[sw..w].fill(eg);
+                    br[sw..w].fill(eb);
+                }
+            });
+    } else {
+        for y in 0..sh {
+            let src_row = &pixels[y * sw * 3..(y + 1) * sw * 3];
+            let dst = y * w;
+            for (x, rgb) in src_row.chunks_exact(3).enumerate() {
+                r_plane[dst + x] = rgb[0];
+                g_plane[dst + x] = rgb[1];
+                b_plane[dst + x] = rgb[2];
+            }
+            if w > sw {
+                let last = dst + sw - 1;
+                let (er, eg, eb) = (r_plane[last], g_plane[last], b_plane[last]);
+                r_plane[dst + sw..dst + w].fill(er);
+                g_plane[dst + sw..dst + w].fill(eg);
+                b_plane[dst + sw..dst + w].fill(eb);
+            }
         }
     }
     if h > sh {
@@ -636,9 +659,18 @@ fn fill_masked_planes(
     let sh = source.height;
     let mask_pixels = &mask.pixels;
     // Mask padding is zero, unlike the edge-repeated RGB channels.
-    for y in 0..sh {
-        let dst = y * w;
-        m_plane[dst..dst + sw].copy_from_slice(&mask_pixels[y * sw..(y + 1) * sw]);
+    if sh * w >= 262_144 {
+        m_plane[..sh * w]
+            .par_chunks_exact_mut(w)
+            .enumerate()
+            .for_each(|(y, m_row)| {
+                m_row[..sw].copy_from_slice(&mask_pixels[y * sw..(y + 1) * sw]);
+            });
+    } else {
+        for y in 0..sh {
+            let dst = y * w;
+            m_plane[dst..dst + sw].copy_from_slice(&mask_pixels[y * sw..(y + 1) * sw]);
+        }
     }
     Ok(())
 }
@@ -682,16 +714,35 @@ fn verify_and_unpack_item(
 ) -> Result<Vec<f32>> {
     if let Some(m_plane) = mask_plane {
         // Check the exported exact-zero bypass before clipping/protection can hide a violation.
-        for y in 0..h {
-            for x in 0..w {
-                if m_plane[y * w + x] == 0.0 {
-                    let base =
-                        (y.min(source.height - 1) * source.width + x.min(source.width - 1)) * 3;
-                    for c in 0..3 {
-                        ensure!(
-                            data[c * h * w + y * w + x] == source.pixels[base + c],
-                            "masked retouch changed zero-mask RGB before clipping"
-                        );
+        let plane = h * w;
+        if plane >= 65_536 {
+            (0..h).into_par_iter().try_for_each(|y| -> Result<()> {
+                let sy = y.min(source.height - 1);
+                for x in 0..w {
+                    if m_plane[y * w + x] == 0.0 {
+                        let base = (sy * source.width + x.min(source.width - 1)) * 3;
+                        for c in 0..3 {
+                            ensure!(
+                                data[c * plane + y * w + x] == source.pixels[base + c],
+                                "masked retouch changed zero-mask RGB before clipping"
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        } else {
+            for y in 0..h {
+                let sy = y.min(source.height - 1);
+                for x in 0..w {
+                    if m_plane[y * w + x] == 0.0 {
+                        let base = (sy * source.width + x.min(source.width - 1)) * 3;
+                        for c in 0..3 {
+                            ensure!(
+                                data[c * plane + y * w + x] == source.pixels[base + c],
+                                "masked retouch changed zero-mask RGB before clipping"
+                            );
+                        }
                     }
                 }
             }
@@ -703,18 +754,37 @@ fn verify_and_unpack_item(
 fn unpack_endpoint(source: &SourceRgb, h: usize, w: usize, data: &[f32]) -> Result<Vec<f32>> {
     let plane = h.checked_mul(w).context("endpoint shape overflow")?;
     ensure!(data.len() == plane.checked_mul(3).context("endpoint length overflow")?, "retouch output length mismatch");
-    ensure!(data.iter().all(|x| x.is_finite()), "nonfinite padded retouch output");
+    let all_finite = if data.len() >= 65_536 {
+        data.par_iter().all(|x| x.is_finite())
+    } else {
+        data.iter().all(|x| x.is_finite())
+    };
+    ensure!(all_finite, "nonfinite padded retouch output");
     let (r_plane, rest) = data.split_at(plane);
     let (g_plane, b_plane) = rest.split_at(plane);
     let sw = source.width;
     let mut pixels = vec![0.0f32; source.pixels.len()];
-    for y in 0..source.height {
-        let src = y * w;
-        let dst_row = &mut pixels[y * sw * 3..(y + 1) * sw * 3];
-        for (x, out) in dst_row.chunks_exact_mut(3).enumerate() {
-            out[0] = r_plane[src + x];
-            out[1] = g_plane[src + x];
-            out[2] = b_plane[src + x];
+    if plane >= 65_536 {
+        pixels
+            .par_chunks_exact_mut(sw * 3)
+            .enumerate()
+            .for_each(|(y, dst_row)| {
+                let src = y * w;
+                for (x, out) in dst_row.chunks_exact_mut(3).enumerate() {
+                    out[0] = r_plane[src + x];
+                    out[1] = g_plane[src + x];
+                    out[2] = b_plane[src + x];
+                }
+            });
+    } else {
+        for y in 0..source.height {
+            let src = y * w;
+            let dst_row = &mut pixels[y * sw * 3..(y + 1) * sw * 3];
+            for (x, out) in dst_row.chunks_exact_mut(3).enumerate() {
+                out[0] = r_plane[src + x];
+                out[1] = g_plane[src + x];
+                out[2] = b_plane[src + x];
+            }
         }
     }
     Ok(pixels)
@@ -777,24 +847,51 @@ fn apply_preserved_endpoint_transition(
     preserved_mask: Option<&SourceMask>,
     endpoint: &mut [f32],
 ) {
-    for i in 0..mask.pixels.len() {
-        let keep = if mask.pixels[i] == 0.0 {
-            0.0
-        } else {
-            preserved_mask.map_or(1.0, |m| preserve_keep_edit(m.pixels[i]))
-        };
-        if keep >= 1.0 {
-            continue;
-        }
-        let p3 = 3 * i;
-        if keep <= 0.0 {
-            endpoint[p3..p3 + 3].copy_from_slice(&source.pixels[p3..p3 + 3]);
-        } else {
-            for c in 0..3 {
-                let s = source.pixels[p3 + c];
-                endpoint[p3 + c] = s + (endpoint[p3 + c] - s) * keep;
+    let apply_chunk = |base_i: usize, ep_chunk: &mut [f32], mask_chunk: &[f32], pm_chunk: Option<&[f32]>| {
+        let src_base = base_i * 3;
+        for (local_i, &m) in mask_chunk.iter().enumerate() {
+            let keep = if m == 0.0 {
+                0.0
+            } else {
+                pm_chunk.map_or(1.0, |pm| preserve_keep_edit(pm[local_i]))
+            };
+            if keep >= 1.0 {
+                continue;
+            }
+            let p3 = local_i * 3;
+            let sp3 = src_base + p3;
+            if keep <= 0.0 {
+                ep_chunk[p3..p3 + 3].copy_from_slice(&source.pixels[sp3..sp3 + 3]);
+            } else {
+                for c in 0..3 {
+                    let s = source.pixels[sp3 + c];
+                    ep_chunk[p3 + c] = s + (ep_chunk[p3 + c] - s) * keep;
+                }
             }
         }
+    };
+    if mask.pixels.len() >= 65_536 {
+        const CHUNK: usize = 8192;
+        if let Some(pm) = preserved_mask {
+            endpoint
+                .par_chunks_mut(CHUNK * 3)
+                .zip(mask.pixels.par_chunks(CHUNK))
+                .zip(pm.pixels.par_chunks(CHUNK))
+                .enumerate()
+                .for_each(|(ci, ((ep_chunk, mask_chunk), pm_chunk))| {
+                    apply_chunk(ci * CHUNK, ep_chunk, mask_chunk, Some(pm_chunk));
+                });
+        } else {
+            endpoint
+                .par_chunks_mut(CHUNK * 3)
+                .zip(mask.pixels.par_chunks(CHUNK))
+                .enumerate()
+                .for_each(|(ci, (ep_chunk, mask_chunk))| {
+                    apply_chunk(ci * CHUNK, ep_chunk, mask_chunk, None);
+                });
+        }
+    } else {
+        apply_chunk(0, endpoint, &mask.pixels, preserved_mask.map(|pm| pm.pixels.as_slice()));
     }
 }
 
@@ -803,7 +900,10 @@ fn retouch_session_builder_with_ep(
 ) -> Result<ort::session::builder::SessionBuilder> {
     let is_gpu = ep.is_some();
     let provider = ep.unwrap_or_else(|| ort::ep::CPU::default().build().error_on_failure());
-    let builder = Session::builder().map_err(|e| anyhow::anyhow!("ORT builder: {e:?}"))?
+    let builder = crate::session::apply_shared_session_options(
+        Session::builder().map_err(|e| anyhow::anyhow!("ORT builder: {e:?}"))?,
+        is_gpu,
+    )?
         .with_no_environment_execution_providers()
         .map_err(|e| anyhow::anyhow!("disable global GPU providers: {e:?}"))?
         .with_execution_providers([provider])
@@ -967,10 +1067,11 @@ impl RetouchEndpointModel {
             let dummy = Array4::<f32>::zeros((1, channels, height, width));
             let value = ort::value::Value::from_array(dummy)
                 .map_err(|e| anyhow::anyhow!("prewarm tensor: {e:?}"))?;
-            let run = crate::inference_cancellation::InferenceRun::new()
-                .map_err(|e| anyhow::anyhow!("prewarm run options: {e:?}"))?;
             let run_res = {
                 let session = self.session()?;
+                let shrink_dev = crate::session::session_cuda_shrink_device(session);
+                let run = crate::inference_cancellation::InferenceRun::new_with_cuda(shrink_dev)
+                    .map_err(|e| anyhow::anyhow!("prewarm run options: {e:?}"))?;
                 session
                     .run_with_options(ort::inputs![input_name => value.view()], &run.options)
                     .map(|_| ())
@@ -1212,6 +1313,13 @@ impl RetouchEndpointModel {
                             .and_then(|builder|self.load_optimized(builder,kind.label()));
                         match attempt {
                             Ok(session) => {
+                                let shrink_dev = if kind == crate::session::AcceleratedProvider::Cuda {
+                                    crate::session::active_cuda_device_id()
+                                        .filter(|&d| crate::session::ensure_shared_cuda_env_allocator(d))
+                                } else {
+                                    None
+                                };
+                                crate::session::record_session_cuda_shrink_device(&session, shrink_dev);
                                 self.session = Some(session);
                                 self.execution_provider = Some(match kind {
                                     crate::session::AcceleratedProvider::Cuda => RetouchExecutionProvider::Cuda,
@@ -1239,7 +1347,9 @@ impl RetouchEndpointModel {
                 }
             }
             if self.session.is_none() {
-                self.session = Some(self.load_optimized(retouch_session_builder_with_ep(None)?,"CPU")?);
+                let cpu_session = self.load_optimized(retouch_session_builder_with_ep(None)?, "CPU")?;
+                crate::session::record_session_cuda_shrink_device(&cpu_session, None);
+                self.session = Some(cpu_session);
                 self.execution_provider = Some(RetouchExecutionProvider::Cpu);
             }
             if let Err(error) = ensure_digest_current(
@@ -1434,11 +1544,12 @@ impl RetouchEndpointModel {
         self.session()?;
         let is_cuda = self.execution_provider == Some(RetouchExecutionProvider::Cuda);
         let ep_label = self.execution_provider.map(|ep| ep.label());
-        let run = crate::inference_cancellation::InferenceRun::new()
-            .map_err(|e| anyhow::anyhow!("retouch run options: {e:?}"))?;
         let run_started = std::time::Instant::now();
         let result = {
             let session = self.session()?;
+            let shrink_dev = crate::session::session_cuda_shrink_device(session);
+            let run = crate::inference_cancellation::InferenceRun::new_with_cuda(shrink_dev)
+                .map_err(|e| anyhow::anyhow!("retouch run options: {e:?}"))?;
             let res = session.run_with_options(ort::inputs![input_name => value.view()], &run.options);
             match res {
                 Ok(outputs) => extract(&outputs).map_err(|e| format!("{e:#}")),

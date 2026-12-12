@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
-import { ArrowLeft, Eye, EyeOff, MoreHorizontal, Trash2 } from 'lucide-react';
+import { ArrowLeft, Check, Eye, EyeOff, MoreHorizontal, Pencil, Trash2 } from 'lucide-react';
 import {
   describeRecordName,
   type CustomMaskUiState,
   type OtherMaskTarget,
 } from '../../state/customMasks';
+import type { PersistMaskOptions } from '../../hooks/useLocalMasks';
 
 interface LocalMaskLayersViewProps {
   record: number | null;
@@ -16,15 +17,21 @@ interface LocalMaskLayersViewProps {
   onPreviewAiMaskOverlay: (
     target: { kind: 'ai'; personSlot: number; semanticId: number } | { kind: 'bg' } | null,
   ) => void;
+  onPreviewCustomMaskOverlay: (slotIdx: number | null) => void;
   onUpdateCustomMaskUi: (
     updater: (prev: CustomMaskUiState) => CustomMaskUiState,
     applyToEngine?: boolean,
+    persistOpts?: PersistMaskOptions,
   ) => void;
+  onToggleOverlay: (show: boolean) => void;
   onResetRecord: (record: number) => void;
   onDeleteAllMasks: () => void;
   onSelectAiScope: (personSlot: number, semanticId: number) => void;
   onSelectOtherTarget: (target: OtherMaskTarget) => void;
   onDeleteCustomSlot: (slotIdx: number) => void;
+  onDuplicateCustomSlot: (slotIdx: number, invertCopy?: boolean) => void;
+  onConvertAiToCustom: (aiRecord: number) => void;
+  onRenameCustomSlot: (slotIdx: number, name: string) => void;
 }
 
 export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.memo(({
@@ -35,14 +42,34 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
   customMaskUi,
   onBackToFull,
   onPreviewAiMaskOverlay,
+  onPreviewCustomMaskOverlay,
   onUpdateCustomMaskUi,
+  onToggleOverlay,
   onResetRecord,
   onDeleteAllMasks,
   onSelectAiScope,
   onSelectOtherTarget,
   onDeleteCustomSlot,
+  onDuplicateCustomSlot,
+  onConvertAiToCustom,
+  onRenameCustomSlot,
 }) => {
-  const [deleteMenuOpen, setDeleteMenuOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState<string | null>(null);
+  const [editingSlot, setEditingSlot] = useState<number | null>(null);
+  const [draftName, setDraftName] = useState('');
+
+  const beginRename = (slotIdx: number) => {
+    setEditingSlot(slotIdx);
+    setDraftName(customMaskUi.names[slotIdx]);
+    setOpenMenu(null);
+  };
+
+  const commitRename = () => {
+    if (editingSlot !== null) {
+      onRenameCustomSlot(editingSlot, draftName);
+      setEditingSlot(null);
+    }
+  };
 
   return (
     <div className="p-3 space-y-2.5">
@@ -62,17 +89,27 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
         <div className="relative">
           <button
             type="button"
-            onClick={() => setDeleteMenuOpen((v) => !v)}
+            onClick={() => setOpenMenu((v) => (v === 'top' ? null : 'top'))}
             className="w-6 h-6 rounded hover:bg-pm-surface-3 text-pm-text-2 hover:text-white flex items-center justify-center"
             title="蒙版菜单"
           >
             <MoreHorizontal className="w-3.5 h-3.5" />
           </button>
-          {deleteMenuOpen && (
+          {openMenu === 'top' && (
             <div
-              className="absolute right-0 top-7 w-32 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]"
-              onMouseLeave={() => setDeleteMenuOpen(false)}
+              className="absolute right-0 top-7 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]"
+              onMouseLeave={() => setOpenMenu(null)}
             >
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleOverlay(!customMaskUi.overlay);
+                  setOpenMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+              >
+                {customMaskUi.overlay ? '隐藏红色叠加' : '显示红色叠加 (O)'}
+              </button>
               <button
                 type="button"
                 disabled={record === null}
@@ -84,7 +121,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                       onResetRecord(record);
                     }
                   }
-                  setDeleteMenuOpen(false);
+                  setOpenMenu(null);
                 }}
                 className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover disabled:opacity-40"
               >
@@ -94,7 +131,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
                 type="button"
                 onClick={() => {
                   onDeleteAllMasks();
-                  setDeleteMenuOpen(false);
+                  setOpenMenu(null);
                 }}
                 className="w-full px-3 py-1.5 text-left text-pm-accent hover:bg-pm-hover"
               >
@@ -122,6 +159,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
         {/* Active AI semantic layers */}
         {activeAiRecords.map((rec) => {
           const isSelected = record === rec;
+          const menuKey = `ai-${rec}`;
           const hoverTarget =
             rec === 17
               ? ({ kind: 'bg' } as const)
@@ -135,7 +173,7 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
               key={`ai-${rec}`}
               onMouseEnter={() => onPreviewAiMaskOverlay(hoverTarget)}
               onMouseLeave={() => onPreviewAiMaskOverlay(null)}
-              className={`px-2.5 py-2 rounded-md border flex items-center justify-between gap-2 text-xs ${
+              className={`relative px-2.5 py-2 rounded-md border flex items-center justify-between gap-1.5 text-xs ${
                 isSelected
                   ? 'border-pm-accent bg-pm-surface-2 text-white'
                   : 'border-pm-border bg-pm-surface-1 hover:bg-pm-surface-3 text-pm-text-1'
@@ -163,15 +201,41 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
               </button>
               <button
                 type="button"
-                onClick={() => {
-                  onPreviewAiMaskOverlay(null);
-                  onResetRecord(rec);
-                }}
-                title="删除此 AI 蒙版"
-                className="text-pm-text-muted hover:text-pm-accent p-0.5"
+                onClick={() => setOpenMenu((v) => (v === menuKey ? null : menuKey))}
+                title="AI 蒙版操作"
+                className="text-pm-text-2 hover:text-white p-0.5"
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                <MoreHorizontal className="w-3.5 h-3.5" />
               </button>
+              {openMenu === menuKey && (
+                <div
+                  className="absolute right-1 top-8 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]"
+                  onMouseLeave={() => setOpenMenu(null)}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onPreviewAiMaskOverlay(null);
+                      onConvertAiToCustom(rec);
+                      setOpenMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+                  >
+                    转为可编辑蒙版
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onPreviewAiMaskOverlay(null);
+                      onResetRecord(rec);
+                      setOpenMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-pm-accent hover:bg-pm-hover"
+                  >
+                    删除此 AI 蒙版
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}
@@ -180,44 +244,80 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
         {activeCustomSlots.map((slotIdx) => {
           const slot = customMaskUi.document.slots[slotIdx];
           const isSelected = customMaskUi.areaScope === 'custom' && selectedSlot === slotIdx;
+          const menuKey = `custom-${slotIdx}`;
+          const isEditing = editingSlot === slotIdx;
           return (
             <div
               key={`custom-${slotIdx}`}
-              className={`px-2.5 py-2 rounded-md border flex items-center justify-between gap-2 text-xs ${
+              onMouseEnter={() => onPreviewCustomMaskOverlay(slotIdx)}
+              onMouseLeave={() => onPreviewCustomMaskOverlay(null)}
+              className={`relative px-2.5 py-2 rounded-md border flex items-center justify-between gap-1.5 text-xs ${
                 isSelected
                   ? 'border-pm-accent bg-pm-surface-2 text-white'
                   : 'border-pm-border bg-pm-surface-1 hover:bg-pm-surface-3 text-pm-text-1'
               }`}
             >
+              {isEditing ? (
+                <div className="flex-1 flex items-center gap-1 min-w-0">
+                  <input
+                    type="text"
+                    value={draftName}
+                    autoFocus
+                    onChange={(e) => setDraftName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitRename();
+                      if (e.key === 'Escape') setEditingSlot(null);
+                    }}
+                    onBlur={commitRename}
+                    className="flex-1 min-w-0 h-5 px-1.5 rounded bg-pm-stage border border-pm-accent text-[11px] text-white outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={commitRename}
+                    className="text-pm-accent p-0.5"
+                    title="确认重命名"
+                  >
+                    <Check className="w-3 h-3" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onDoubleClick={() => beginRename(slotIdx)}
+                  onClick={() => {
+                    onPreviewCustomMaskOverlay(null);
+                    onUpdateCustomMaskUi(
+                      (p) => ({
+                        ...p,
+                        areaScope: 'custom',
+                        selectedSlot: slotIdx,
+                        layersViewOpen: false,
+                      }),
+                      false,
+                    );
+                  }}
+                  className="flex-1 text-left flex items-center gap-1.5 min-w-0"
+                >
+                  <span className="px-1 py-px text-[9px] rounded border border-pm-border-strong text-pm-text-2">
+                    自定义
+                  </span>
+                  <span className="truncate">{customMaskUi.names[slotIdx]}</span>
+                  <span className="text-[10px] text-pm-text-muted">({slot.components.length})</span>
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
                   onUpdateCustomMaskUi(
-                    (p) => ({
-                      ...p,
-                      areaScope: 'custom',
-                      selectedSlot: slotIdx,
-                      layersViewOpen: false,
-                    }),
-                    false,
+                    (p) => {
+                      const nextSlots = [...p.document.slots] as typeof p.document.slots;
+                      nextSlots[slotIdx] = { ...nextSlots[slotIdx], visible: !nextSlots[slotIdx].visible };
+                      return { ...p, document: { ...p.document, slots: nextSlots } };
+                    },
+                    true,
+                    { sync: true, historyLabel: slot.visible ? '隐藏蒙版' : '显示蒙版' },
                   );
-                }}
-                className="flex-1 text-left flex items-center gap-1.5 min-w-0"
-              >
-                <span className="px-1 py-px text-[9px] rounded border border-pm-border-strong text-pm-text-2">
-                  自定义
-                </span>
-                <span className="truncate">{customMaskUi.names[slotIdx]}</span>
-                <span className="text-[10px] text-pm-text-muted">({slot.components.length})</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onUpdateCustomMaskUi((p) => {
-                    const nextSlots = [...p.document.slots] as typeof p.document.slots;
-                    nextSlots[slotIdx] = { ...nextSlots[slotIdx], visible: !nextSlots[slotIdx].visible };
-                    return { ...p, document: { ...p.document, slots: nextSlots } };
-                  }, true);
                 }}
                 title={slot.visible ? '隐藏蒙版' : '显示蒙版'}
                 className="text-pm-text-2 hover:text-white p-0.5"
@@ -230,12 +330,95 @@ export const LocalMaskLayersView: React.FC<LocalMaskLayersViewProps> = React.mem
               </button>
               <button
                 type="button"
-                onClick={() => onDeleteCustomSlot(slotIdx)}
-                title="删除自定义蒙版"
-                className="text-pm-text-muted hover:text-pm-accent p-0.5"
+                onClick={() => beginRename(slotIdx)}
+                title="重命名蒙版"
+                className="text-pm-text-2 hover:text-white p-0.5"
               >
-                <Trash2 className="w-3.5 h-3.5" />
+                <Pencil className="w-3 h-3" />
               </button>
+              <button
+                type="button"
+                onClick={() => setOpenMenu((v) => (v === menuKey ? null : menuKey))}
+                title="图层操作菜单"
+                className="text-pm-text-2 hover:text-white p-0.5"
+              >
+                <MoreHorizontal className="w-3.5 h-3.5" />
+              </button>
+
+              {openMenu === menuKey && (
+                <div
+                  className="absolute right-1 top-8 w-36 rounded-lg bg-pm-surface-3 border border-pm-border-strong shadow-2xl py-1 z-50 text-[11px]"
+                  onMouseLeave={() => setOpenMenu(null)}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onToggleOverlay(!customMaskUi.overlay);
+                      setOpenMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+                  >
+                    {customMaskUi.overlay ? '隐藏红色叠加' : '显示红色叠加'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDuplicateCustomSlot(slotIdx, false);
+                      setOpenMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+                  >
+                    复制蒙版图层
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onDuplicateCustomSlot(slotIdx, true);
+                      setOpenMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+                  >
+                    复制并反相蒙版
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onUpdateCustomMaskUi(
+                        (p) => {
+                          const nextSlots = [...p.document.slots] as typeof p.document.slots;
+                          nextSlots[slotIdx] = { ...nextSlots[slotIdx], invert: !nextSlots[slotIdx].invert };
+                          return { ...p, document: { ...p.document, slots: nextSlots } };
+                        },
+                        true,
+                        { sync: true, historyLabel: '反相蒙版' },
+                      );
+                      setOpenMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+                  >
+                    {slot.invert ? '取消反相' : '反相蒙版'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => beginRename(slotIdx)}
+                    className="w-full px-3 py-1.5 text-left text-pm-text-1 hover:bg-pm-hover"
+                  >
+                    重命名
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onPreviewCustomMaskOverlay(null);
+                      onDeleteCustomSlot(slotIdx);
+                      setOpenMenu(null);
+                    }}
+                    className="w-full px-3 py-1.5 text-left text-pm-accent hover:bg-pm-hover flex items-center gap-1.5"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>删除此蒙版</span>
+                  </button>
+                </div>
+              )}
             </div>
           );
         })}

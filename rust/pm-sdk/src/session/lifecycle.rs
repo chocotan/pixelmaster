@@ -144,6 +144,9 @@ impl Session {
 
     /// Release native resources promptly; the session can subsequently open a photo again.
     pub fn close(&mut self) {
+        crate::runtime::analysis_models::unload_idle_analysis_models(&self.cache_hub.gpu_coordinator());
+        self.tools.ai_remove.unload_heavy_models();
+        self.retouch.trim_resident_sessions(4);
         self.warmup.invalidate();
         self.cancel_retouch_preprocess();
         self.engine = None;

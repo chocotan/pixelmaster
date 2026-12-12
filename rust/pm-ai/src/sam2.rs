@@ -83,32 +83,41 @@ impl Sam2Segmenter {
         }
         let val = ort::value::Value::from_array(input)
             .map_err(|e| anyhow::anyhow!("SAM2 encoder input: {e:?}"))?;
-        let outputs = self
-            .encoder
-            .run(ort::inputs!["pixel_values" => val])
-            .map_err(|e| anyhow::anyhow!("SAM2 encoder run: {e:?}"))?;
-
-        let extract4 = |name: &str| -> Result<Array4<f32>> {
-            let v = outputs
-                .get(name)
-                .with_context(|| format!("SAM2 encoder missing output {name}"))?;
-            let (shape, data) = v
-                .try_extract_tensor::<f32>()
-                .map_err(|e| anyhow::anyhow!("extract {name}: {e:?}"))?;
-            anyhow::ensure!(shape.len() == 4, "SAM2 {name} expected 4D, got {shape:?}");
-            Array4::from_shape_vec(
-                (shape[0] as usize, shape[1] as usize, shape[2] as usize, shape[3] as usize),
-                data.to_vec(),
-            )
-            .context("reshape SAM2 encoder feature")
-        };
+        let (hr0_dims, hr0_data, hr1_dims, hr1_data, emb_dims, emb_data) =
+            crate::session::SessionRunExt::run_shrunk(
+                &mut self.encoder,
+                ort::inputs!["pixel_values" => val],
+                |e| anyhow::anyhow!("SAM2 encoder run: {e:?}"),
+                |outputs| {
+                    let extract4 = |name: &str| -> Result<((usize, usize, usize, usize), Vec<f32>)> {
+                        let v = outputs
+                            .get(name)
+                            .with_context(|| format!("SAM2 encoder missing output {name}"))?;
+                        let (shape, data) = v
+                            .try_extract_tensor::<f32>()
+                            .map_err(|e| anyhow::anyhow!("extract {name}: {e:?}"))?;
+                        anyhow::ensure!(shape.len() == 4, "SAM2 {name} expected 4D, got {shape:?}");
+                        Ok((
+                            (shape[0] as usize, shape[1] as usize, shape[2] as usize, shape[3] as usize),
+                            data.to_vec(),
+                        ))
+                    };
+                    let (hr0_dims, hr0_data) = extract4("high_res_feats_0")?;
+                    let (hr1_dims, hr1_data) = extract4("high_res_feats_1")?;
+                    let (emb_dims, emb_data) = extract4("image_embeddings")?;
+                    Ok((hr0_dims, hr0_data, hr1_dims, hr1_data, emb_dims, emb_data))
+                },
+            )?;
 
         Ok(Sam2Embeddings {
             source_width: image.width(),
             source_height: image.height(),
-            high_res_feats_0: extract4("high_res_feats_0")?,
-            high_res_feats_1: extract4("high_res_feats_1")?,
-            image_embeddings: extract4("image_embeddings")?,
+            high_res_feats_0: Array4::from_shape_vec(hr0_dims, hr0_data)
+                .context("reshape SAM2 encoder feature")?,
+            high_res_feats_1: Array4::from_shape_vec(hr1_dims, hr1_data)
+                .context("reshape SAM2 encoder feature")?,
+            image_embeddings: Array4::from_shape_vec(emb_dims, emb_data)
+                .context("reshape SAM2 encoder feature")?,
         })
     }
 
@@ -164,9 +173,9 @@ impl Sam2Segmenter {
         let msk_v = ort::value::Value::from_array(masks_in).map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let has_v = ort::value::Value::from_array(has_mask).map_err(|e| anyhow::anyhow!("{e:?}"))?;
 
-        let outputs = self
-            .decoder
-            .run(ort::inputs![
+        let (m_shape, m_data, i_shape, i_data) = crate::session::SessionRunExt::run_shrunk(
+            &mut self.decoder,
+            ort::inputs![
                 "image_embeddings" => emb_v,
                 "high_res_feats_0" => hr0_v,
                 "high_res_feats_1" => hr1_v,
@@ -174,19 +183,27 @@ impl Sam2Segmenter {
                 "input_labels" => lbl_v,
                 "input_masks" => msk_v,
                 "has_input_masks" => has_v,
-            ])
-            .map_err(|e| anyhow::anyhow!("SAM2 decoder run: {e:?}"))?;
-
-        let (m_shape, m_data) = outputs
-            .get("pred_masks")
-            .context("SAM2 missing pred_masks")?
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let (i_shape, i_data) = outputs
-            .get("iou_scores")
-            .context("SAM2 missing iou_scores")?
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            ],
+            |e| anyhow::anyhow!("SAM2 decoder run: {e:?}"),
+            |outputs| {
+                let (m_shape, m_data) = outputs
+                    .get("pred_masks")
+                    .context("SAM2 missing pred_masks")?
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let (i_shape, i_data) = outputs
+                    .get("iou_scores")
+                    .context("SAM2 missing iou_scores")?
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                Ok((
+                    m_shape.iter().copied().collect::<Vec<_>>(),
+                    m_data.to_vec(),
+                    i_shape.iter().copied().collect::<Vec<_>>(),
+                    i_data.to_vec(),
+                ))
+            },
+        )?;
 
         let num_masks = i_shape.last().copied().unwrap_or(1) as usize;
         let mh = m_shape.get(2).copied().unwrap_or(MASK_SIZE as i64) as usize;

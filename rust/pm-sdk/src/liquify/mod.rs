@@ -104,6 +104,7 @@ pub struct LiquifyState {
     undo_stack: Vec<FieldSnapshot>,
     redo_stack: Vec<FieldSnapshot>,
     session_snapshot: Option<FieldSnapshot>,
+    session_undo_base: Option<usize>,
     compare_held: bool,
 }
 
@@ -124,6 +125,7 @@ impl LiquifyState {
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.session_snapshot = None;
+        self.session_undo_base = None;
         self.compare_held = false;
     }
 
@@ -151,6 +153,25 @@ impl LiquifyState {
 
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Canonical digest of active warp displacement, invariant across source resets and `importState`.
+    pub fn content_digest(&self) -> [u8; 32] {
+        use sha2::Digest;
+        if !self.is_active() {
+            return [0u8; 32];
+        }
+        let mut h = sha2::Sha256::new();
+        h.update(self.width.to_le_bytes());
+        h.update(self.height.to_le_bytes());
+        h.update([u8::from(self.pin_edges)]);
+        for slice in [&self.dx, &self.dy] {
+            h.update((slice.len() as u64).to_le_bytes());
+            for &v in slice {
+                h.update(v.to_bits().to_le_bytes());
+            }
+        }
+        h.finalize().into()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -187,19 +208,40 @@ impl LiquifyState {
         self.ensure_initialized(source_w, source_h);
         if self.session_snapshot.is_none() {
             self.session_snapshot = Some(self.snapshot());
+            self.session_undo_base = Some(self.undo_stack.len());
         }
     }
 
     pub fn commit_session(&mut self) {
         self.set_compare(false);
-        self.session_snapshot = None;
+        let base = self.session_undo_base.take().unwrap_or(self.undo_stack.len());
+        if let Some(snap) = self.session_snapshot.take() {
+            let changed = self.dirty != snap.dirty
+                || self.has_freeze != snap.has_freeze
+                || self.pin_edges != snap.pin_edges
+                || self.dx != snap.dx
+                || self.dy != snap.dy
+                || self.freeze != snap.freeze;
+            self.undo_stack.truncate(base.min(self.undo_stack.len()));
+            if changed {
+                if self.undo_stack.len() >= MAX_HISTORY {
+                    self.undo_stack.remove(0);
+                }
+                self.undo_stack.push(snap);
+                self.redo_stack.clear();
+            }
+        }
     }
 
     pub fn cancel_session(&mut self) -> bool {
         self.set_compare(false);
+        let base = self.session_undo_base.take();
         if let Some(snap) = self.session_snapshot.take() {
             self.restore(snap);
-            self.undo_stack.clear();
+            match base {
+                Some(b) => self.undo_stack.truncate(b.min(self.undo_stack.len())),
+                None => self.undo_stack.clear(),
+            }
             self.redo_stack.clear();
             return true;
         }
@@ -569,12 +611,59 @@ impl LiquifyState {
 
         let point_diff_x = dab.dx * mesh_w;
         let point_diff_y = dab.dy * mesh_h;
-        // Scale pressure for smooth 1:1 elastic cursor tracking without >1.0 mesh folding.
-        let eff_pressure_push = (0.18 + 0.68 * pressure).clamp(0.08, 0.86);
-        let eff_pressure_radial = (0.04 + 0.20 * pressure * rate).clamp(0.01, 0.35);
-        let eff_pressure_twirl = (0.03 + 0.16 * pressure * rate).clamp(0.01, 0.25);
-        let eff_pressure_reconstruct = (0.12 + 0.55 * pressure).clamp(0.05, 0.75);
-        let eff_pressure_smooth = (0.14 + 0.50 * pressure).clamp(0.05, 0.65);
+        // Scale pressure cleanly from subtle 2% without an 18% baseline jump.
+        let eff_pressure_push = (0.02 + 0.84 * pressure).clamp(0.02, 0.86);
+        let eff_pressure_radial = (0.01 + 0.23 * pressure * rate).clamp(0.01, 0.35);
+        let eff_pressure_twirl = (0.01 + 0.18 * pressure * rate).clamp(0.01, 0.25);
+        let eff_pressure_reconstruct = (0.03 + 0.64 * pressure).clamp(0.02, 0.75);
+        let eff_pressure_smooth = (0.03 + 0.58 * pressure).clamp(0.02, 0.65);
+
+        // Precompute PixCake `u_diffAVG` & `u_diffSD` statistics inside the Smooth circle.
+        let smooth_stats = if matches!(dab.mode, LiquifyBrushMode::Smooth) {
+            let mut sum_x = 0.0f64;
+            let mut sum_y = 0.0f64;
+            let mut count = 0.0f64;
+            for y in y0..=y1 {
+                let sy = y as f32 + 0.5;
+                for x in x0..=x1 {
+                    let sx = x as f32 + 0.5;
+                    if (sx - cx).hypot(sy - cy) <= radius {
+                        let idx = y * fw + x;
+                        sum_x += f64::from(self.dx[idx]);
+                        sum_y += f64::from(self.dy[idx]);
+                        count += 1.0;
+                    }
+                }
+            }
+            if count > 0.0 {
+                let avg_x = (sum_x / count) as f32;
+                let avg_y = (sum_y / count) as f32;
+                let mut var_x = 0.0f64;
+                let mut var_y = 0.0f64;
+                for y in y0..=y1 {
+                    let sy = y as f32 + 0.5;
+                    for x in x0..=x1 {
+                        let sx = x as f32 + 0.5;
+                        if (sx - cx).hypot(sy - cy) <= radius {
+                            let idx = y * fw + x;
+                            let vx = f64::from(self.dx[idx] - avg_x);
+                            let vy = f64::from(self.dy[idx] - avg_y);
+                            var_x += vx * vx;
+                            var_y += vy * vy;
+                        }
+                    }
+                }
+                let sd_px_x = ((var_x / count).sqrt() as f32 * mesh_w).min(6.0);
+                let sd_px_y = ((var_y / count).sqrt() as f32 * mesh_h).min(6.0);
+                let gain_x = (1.5_f32.powf(sd_px_x) - 0.9).clamp(0.05, 0.95);
+                let gain_y = (1.5_f32.powf(sd_px_y) - 0.9).clamp(0.05, 0.95);
+                (avg_x, avg_y, gain_x, gain_y)
+            } else {
+                (0.0, 0.0, 0.1, 0.1)
+            }
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
 
         let mut modified = false;
         for y in y0..=y1 {
@@ -620,22 +709,13 @@ impl LiquifyState {
                         continue;
                     }
                     LiquifyBrushMode::Smooth => {
-                        // Smooth mode: Laplacian relaxation of warp vectors toward 4-neighbor mean
-                        let mut sum_dx = self.dx[idx];
-                        let mut sum_dy = self.dy[idx];
-                        let xm = x.saturating_sub(1);
-                        let xp = (x + 1).min(fw - 1);
-                        let ym = y.saturating_sub(1);
-                        let yp = (y + 1).min(fh - 1);
-                        for n_idx in [y * fw + xm, y * fw + xp, ym * fw + x, yp * fw + x] {
-                            sum_dx += self.dx[n_idx];
-                            sum_dy += self.dy[n_idx];
-                        }
-                        let avg_dx = sum_dx * 0.2;
-                        let avg_dy = sum_dy * 0.2;
-                        let scale4 = (density * eff_pressure_smooth * freeze_w * edge_w).clamp(0.0, 1.0);
-                        next_dx[out_idx] = self.dx[idx] + (avg_dx - self.dx[idx]) * scale4;
-                        next_dy[out_idx] = self.dy[idx] + (avg_dy - self.dy[idx]) * scale4;
+                        // PixCake `LiquifyRunWarp.frag` Smooth: relax toward brush mean scaled by std dev.
+                        let density4 = density * (1.0 + d2_rate * d2_rate);
+                        let scale4 = (density4 * eff_pressure_smooth * freeze_w * edge_w).clamp(0.0, 1.0);
+                        next_dx[out_idx] =
+                            self.dx[idx] - (self.dx[idx] - smooth_stats.0) * scale4 * smooth_stats.2;
+                        next_dy[out_idx] =
+                            self.dy[idx] - (self.dy[idx] - smooth_stats.1) * scale4 * smooth_stats.3;
                         modified = true;
                         continue;
                     }

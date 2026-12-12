@@ -198,6 +198,204 @@ impl AcceleratedProvider {
     }
 }
 
+fn configured_cuda_device_id() -> Option<i32> {
+    if std::env::var_os("PM_AI_CPU").is_some() {
+        return None;
+    }
+    cuda_device_id()
+}
+
+fn configured_conv_algo_search() -> ort::ep::cuda::ConvAlgorithmSearch {
+    match std::env::var("PM_CUDA_CONV_ALGO")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("heuristic" | "HEURISTIC") => ort::ep::cuda::ConvAlgorithmSearch::Heuristic,
+        Some("exhaustive" | "EXHAUSTIVE") => ort::ep::cuda::ConvAlgorithmSearch::Exhaustive,
+        _ => ort::ep::cuda::ConvAlgorithmSearch::Default,
+    }
+}
+
+pub(crate) fn ensure_shared_cuda_env_allocator(device_id: i32) -> bool {
+    use ort::{
+        memory::{AllocationDevice, AllocatorType, MemoryInfo, MemoryType},
+        AsPointer,
+    };
+    if std::env::var_os("PM_DISABLE_SHARED_CUDA_ALLOC").is_some() {
+        return false;
+    }
+    static REGISTERED: std::sync::OnceLock<std::sync::Mutex<Vec<i32>>> = std::sync::OnceLock::new();
+    let lock = REGISTERED.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+    let mut registered = lock.lock().unwrap_or_else(|p| p.into_inner());
+    if registered.contains(&device_id) {
+        return true;
+    }
+    let env = match ort::environment::Environment::current() {
+        Ok(env) => env,
+        Err(err) => {
+            eprintln!("[pm-ai] CUDA env allocator skipped (no ORT Environment): {err:?}");
+            return false;
+        }
+    };
+    let mem_info = match MemoryInfo::new(
+        AllocationDevice::CUDA,
+        device_id,
+        AllocatorType::Arena,
+        MemoryType::Default,
+    ) {
+        Ok(info) => info,
+        Err(err) => {
+            eprintln!("[pm-ai] CUDA MemoryInfo creation failed: {err:?}");
+            return false;
+        }
+    };
+    let api = ort::api();
+    let mut arena_cfg: *mut ort::sys::OrtArenaCfg = std::ptr::null_mut();
+    let cfg_res = unsafe {
+        ort::Error::result_from_status((api.CreateArenaCfg)(0, 1, -1, -1, &mut arena_cfg))
+    };
+    if let Err(err) = cfg_res {
+        eprintln!("[pm-ai] CreateArenaCfg failed: {err}");
+        return false;
+    }
+    if arena_cfg.is_null() {
+        return false;
+    }
+    let ep_name = c"CUDAExecutionProvider";
+    let reg_res = unsafe {
+        ort::Error::result_from_status((api.CreateAndRegisterAllocatorV2)(
+            env.ptr().cast_mut(),
+            ep_name.as_ptr(),
+            mem_info.ptr(),
+            arena_cfg,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+        ))
+    }
+    .or_else(|_| unsafe {
+        ort::Error::result_from_status((api.CreateAndRegisterAllocator)(
+            env.ptr().cast_mut(),
+            mem_info.ptr(),
+            arena_cfg,
+        ))
+    });
+    unsafe { (api.ReleaseArenaCfg)(arena_cfg) };
+    match reg_res {
+        Ok(()) => {
+            registered.push(device_id);
+            true
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("already") || msg.contains("registered") || msg.contains("exist") {
+                registered.push(device_id);
+                true
+            } else {
+                eprintln!("[pm-ai] CreateAndRegisterAllocator failed for gpu:{device_id}: {msg}");
+                false
+            }
+        }
+    }
+}
+
+static CUDA_SHRINK_SESSIONS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, i32>>,
+> = std::sync::OnceLock::new();
+
+pub(crate) fn record_session_cuda_shrink_device(session: &Session, cuda_device: Option<i32>) {
+    use ort::AsPointer;
+    let map = CUDA_SHRINK_SESSIONS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    let key = session.ptr() as usize;
+    match cuda_device {
+        Some(dev) => {
+            guard.insert(key, dev);
+        }
+        None => {
+            guard.remove(&key);
+        }
+    }
+}
+
+pub(crate) fn session_cuda_shrink_device(session: &Session) -> Option<i32> {
+    use ort::AsPointer;
+    if std::env::var_os("PM_DISABLE_CUDA_SHRINK").is_some() {
+        return None;
+    }
+    let map = CUDA_SHRINK_SESSIONS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+    let guard = map.lock().unwrap_or_else(|p| p.into_inner());
+    guard.get(&(session.ptr() as usize)).copied()
+}
+
+pub(crate) fn apply_shared_session_options(
+    builder: ort::session::builder::SessionBuilder,
+    use_cuda: bool,
+) -> Result<ort::session::builder::SessionBuilder> {
+    if use_cuda {
+        if let Some(dev) = configured_cuda_device_id() {
+            if ensure_shared_cuda_env_allocator(dev) {
+                return builder
+                    .with_env_allocators()
+                    .map_err(|e| anyhow::anyhow!("ORT env allocators: {e:?}"));
+            }
+        }
+    }
+    Ok(builder)
+}
+
+pub(crate) fn cuda_shrink_run_options_for_device(
+    cuda_device: Option<i32>,
+) -> Result<Option<ort::session::RunOptions>> {
+    if std::env::var_os("PM_DISABLE_CUDA_SHRINK").is_some() {
+        return Ok(None);
+    }
+    let Some(dev) = cuda_device else {
+        return Ok(None);
+    };
+    let mut ro =
+        ort::session::RunOptions::new().map_err(|e| anyhow::anyhow!("ORT RunOptions: {e:?}"))?;
+    ro.set("memory.enable_memory_arena_shrinkage", &format!("gpu:{dev}"))
+        .map_err(|e| anyhow::anyhow!("ORT shrink config: {e:?}"))?;
+    Ok(Some(ro))
+}
+
+pub(crate) fn cuda_shrink_run_options() -> Result<Option<ort::session::RunOptions>> {
+    cuda_shrink_run_options_for_device(None)
+}
+
+pub(crate) fn cuda_shrink_run_options_for_session(
+    session: &Session,
+) -> Result<Option<ort::session::RunOptions>> {
+    cuda_shrink_run_options_for_device(session_cuda_shrink_device(session))
+}
+
+pub(crate) trait SessionRunExt {
+    fn run_shrunk<'i, 'v: 'i, T, const N: usize>(
+        &mut self,
+        inputs: impl Into<ort::session::SessionInputs<'i, 'v, N>>,
+        map_err: impl FnOnce(ort::Error) -> anyhow::Error,
+        extract: impl FnOnce(&ort::session::SessionOutputs<'_>) -> Result<T>,
+    ) -> Result<T>;
+}
+
+impl SessionRunExt for ort::session::Session {
+    fn run_shrunk<'i, 'v: 'i, T, const N: usize>(
+        &mut self,
+        inputs: impl Into<ort::session::SessionInputs<'i, 'v, N>>,
+        map_err: impl FnOnce(ort::Error) -> anyhow::Error,
+        extract: impl FnOnce(&ort::session::SessionOutputs<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let ro = cuda_shrink_run_options_for_session(self)?;
+        let outputs = match ro.as_ref() {
+            Some(ro) => self.run_with_options(inputs, ro).map_err(map_err)?,
+            None => self.run(inputs).map_err(map_err)?,
+        };
+        extract(&outputs)
+    }
+}
+
 /// Platform-ordered list of GPU execution providers to attempt before CPU fallback.
 /// - macOS: CoreML
 /// - Windows: CUDA (NVIDIA) -> DirectML (AMD/Intel/NVIDIA universal)
@@ -219,19 +417,16 @@ pub(crate) fn accelerated_providers(
     }
     #[cfg(not(target_os = "macos"))]
     {
-        // Use CUDA EP's default convolution algorithm (IMPLICIT_PRECOMP_GEMM) with exact-size
-        // arena growth; ORT 1.29 + cuDNN 9 Heuristic search triggers bogus ~34 GB workspace
-        // allocation requests on several opset-17 UNet decoder Conv nodes.
-        if let Some(device_id)=cuda_device_id() {
-        let mut cuda = ort::ep::CUDA::default()
-            .with_device_id(device_id)
-            .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
-            .with_conv_max_workspace(false)
-            .with_conv_algorithm_search(ort::ep::cuda::ConvAlgorithmSearch::Default);
-        if strict_fp32 {
-            cuda = cuda.with_tf32(false);
-        }
-        eps.push((AcceleratedProvider::Cuda, cuda.build().error_on_failure()));
+        if let Some(device_id) = configured_cuda_device_id() {
+            let mut cuda = ort::ep::CUDA::default()
+                .with_device_id(device_id)
+                .with_arena_extend_strategy(ort::ep::ArenaExtendStrategy::SameAsRequested)
+                .with_conv_max_workspace(false)
+                .with_conv_algorithm_search(configured_conv_algo_search());
+            if strict_fp32 {
+                cuda = cuda.with_tf32(false);
+            }
+            eps.push((AcceleratedProvider::Cuda, cuda.build().error_on_failure()));
         }
     }
     #[cfg(target_os = "windows")]
@@ -257,8 +452,11 @@ fn build_session_with_provider(
     ep: Option<ort::execution_providers::ExecutionProviderDispatch>,
     verified_bytes: Option<&[u8]>,
 ) -> Result<Session> {
-    let builder = Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let is_gpu = ep.is_some();
+    let builder = apply_shared_session_options(
+        Session::builder().map_err(|e| anyhow::anyhow!("{e:?}"))?,
+        is_gpu,
+    )?;
     let builder = if let Some(provider) = ep {
         builder
             .with_no_environment_execution_providers()
@@ -273,14 +471,16 @@ fn build_session_with_provider(
         .map_err(|e| anyhow::anyhow!("{e:?}"))?
         .with_intra_threads(if is_gpu { 1 } else { cpu_intra_threads() })
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    match verified_bytes {
+    let session = match verified_bytes {
         Some(bytes) => builder
             .with_config_entry("session.record_ep_graph_assignment_info", "1")
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
             .commit_from_memory(bytes),
         None => builder.commit_from_file(model_path),
     }
-    .map_err(|e| anyhow::anyhow!("load model {model_path}: {e:?}"))
+    .map_err(|e| anyhow::anyhow!("load model {model_path}: {e:?}"))?;
+    record_session_cuda_shrink_device(&session, None);
+    Ok(session)
 }
 
 pub(crate) struct SessionSelection {
@@ -336,6 +536,14 @@ fn pm_session_with_precision(
         for (kind, ep) in accelerated_providers(strict_fp32) {
             match build_session_with_provider(model_path, Some(ep), verified_bytes) {
                 Ok(session) => {
+                    record_session_cuda_shrink_device(
+                        &session,
+                        if kind == AcceleratedProvider::Cuda {
+                            configured_cuda_device_id().filter(|&d| ensure_shared_cuda_env_allocator(d))
+                        } else {
+                            None
+                        },
+                    );
                     selection.registered_accelerator = Some(kind);
                     return Ok((session, selection));
                 }

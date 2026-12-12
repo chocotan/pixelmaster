@@ -58,6 +58,16 @@ export function createNativeRenderScheduler(cancel: () => void) {
   };
 }
 
+function parseManualCommandAction(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    const parsed = JSON.parse(raw) as { action?: unknown };
+    return typeof parsed.action === 'string' ? parsed.action : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Native method routing describes lock ownership, not renderer backend names. */
 export function nativeRequestPolicy(
   method: string,
@@ -93,6 +103,15 @@ export function nativeRequestPolicy(
   }
   if (method === 'analyzeCurrentPhoto') return { key: 'analyze', priority: 60, preemptible: true };
   if (method === 'getLocalOverlay') return { key: 'local-overlay', priority: 35, preemptible: true };
+  if (method === 'liquifyFreezeOverlay' || method === 'liquifyWarpGrid') {
+    return { priority: 45, preemptible: true };
+  }
+  if (method === 'liquifyCommand' || method === 'repairCommand') {
+    const action = parseManualCommandAction(args[0]);
+    if (action === 'exportState' || action === 'status') {
+      return { priority: 50, preemptible: true };
+    }
+  }
   if (method === 'applyCustomMasks' || method === 'setDcpProfile') return { priority: 15 };
   if (method === 'planSyncPrebake') return { priority: 55, preemptible: true };
   if (method === 'prebakeTargetPhoto') return { key: 'prebake', priority: 75, preemptible: true };

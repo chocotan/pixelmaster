@@ -10,6 +10,8 @@ import { defaultCurves } from '../schema/controls';
 import {
   createDefaultCustomMaskUiState,
   serializeCustomMaskDocumentForCrop,
+  type CustomMaskDocument,
+  type CustomMaskUiState,
 } from '../state/customMasks';
 import {
   countNativeStepsCrossed,
@@ -67,13 +69,24 @@ export function useHistoryAndSync({
       liquifyDelta: number,
       snapParams: AdjustParams,
       snapCurves: CurveBank,
+      snapLocalCurves?: Record<string, CurveBank>,
+      customDocToApply?: CustomMaskDocument | null,
     ) => {
-      if (repairDelta === 0 && liquifyDelta === 0) {
-        void scheduleRender(snapParams, snapCurves, compareMode);
+      const targetLocal = snapLocalCurves ?? editorStore.getState().localCurves;
+      if (repairDelta === 0 && liquifyDelta === 0 && !customDocToApply) {
+        void scheduleRender(snapParams, snapCurves, compareMode, targetLocal, true);
         return;
       }
       const epoch = photoEpoch.current;
       try {
+        if (customDocToApply) {
+          const { docJson, cropJson } = serializeCustomMaskDocumentForCrop(
+            customDocToApply,
+            snapParams.crop,
+          );
+          await window.pixelmaster.applyCustomMasks(docJson, cropJson);
+          if (epoch !== photoEpoch.current) return;
+        }
         if (repairDelta !== 0) {
           const action = repairDelta > 0 ? 'redo' : 'undo';
           let lastSt: RepairStatus | null = null;
@@ -104,13 +117,7 @@ export function useHistoryAndSync({
           editorActions.bumpTargetEpochs([currentPhoto.path]);
           void window.pixelmaster?.syncPrebakeInvalidate?.([currentPhoto.path]).catch(() => {});
         }
-        void scheduleRender(
-          snapParams,
-          snapCurves,
-          compareMode,
-          editorStore.getState().localCurves,
-          true,
-        );
+        void scheduleRender(snapParams, snapCurves, compareMode, targetLocal, true);
       } catch (err) {
         if (epoch === photoEpoch.current) editorActions.setErrorMsg(String(err));
       }
@@ -137,15 +144,37 @@ export function useHistoryAndSync({
         'liquify',
       );
       const snap = next.steps[next.cursor];
+      const nextLocal = snap.localCurves ?? s.localCurves;
+      const nextCustomMasks = snap.customMasks ?? s.customMaskUi;
+      const customDocChanged =
+        JSON.stringify(nextCustomMasks.document) !== JSON.stringify(s.customMaskUi.document) ||
+        JSON.stringify(snap.params.crop) !== JSON.stringify(s.params?.crop ?? null);
       editorActions.setHistoryByPhoto((prev) => ({ ...prev, [activePhoto.path]: next }));
       editorActions.setParams(snap.params);
       editorActions.setCurves(snap.curves);
+      if (snap.localCurves) editorActions.setLocalCurves(snap.localCurves);
+      if (snap.customMasks) editorActions.setCustomMaskUi(snap.customMasks);
       editorActions.setPhotos((prev) =>
         prev.map((p, i) =>
-          i === s.activeIndex ? { ...p, params: snap.params, curves: snap.curves } : p,
+          i === s.activeIndex
+            ? {
+                ...p,
+                params: snap.params,
+                curves: snap.curves,
+                ...(snap.localCurves ? { localCurves: snap.localCurves } : {}),
+                ...(snap.customMasks ? { customMasks: snap.customMasks } : {}),
+              }
+            : p,
         ),
       );
-      void syncNativeManualDeltas(repairDelta, liquifyDelta, snap.params, snap.curves);
+      void syncNativeManualDeltas(
+        repairDelta,
+        liquifyDelta,
+        snap.params,
+        snap.curves,
+        nextLocal,
+        customDocChanged ? nextCustomMasks.document : null,
+      );
     },
     [syncNativeManualDeltas],
   );
@@ -266,10 +295,20 @@ export function useHistoryAndSync({
         const targetPhoto = s.photos[idx];
         if (!targetPhoto) continue;
         const synced = applySyncSettings(sourceRecord, targetPhoto, s.syncGroups);
-        const cur = next[targetPhoto.path] ?? createInitialHistory(synced.params, synced.curves);
+        const syncedCustomMasks = synced.customMasks as CustomMaskUiState | undefined;
+        const cur =
+          next[targetPhoto.path] ??
+          createInitialHistory(synced.params, synced.curves, syncedCustomMasks, synced.localCurves);
         next[targetPhoto.path] = pushHistoryStep(
           cur,
-          { label: '同步配置', field: 'syncSettings', params: synced.params, curves: synced.curves },
+          {
+            label: '同步配置',
+            field: 'syncSettings',
+            params: synced.params,
+            curves: synced.curves,
+            customMasks: syncedCustomMasks,
+            localCurves: synced.localCurves,
+          },
           true,
         );
       }

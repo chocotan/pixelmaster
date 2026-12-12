@@ -24,6 +24,7 @@ export function createRenderScheduler(
   let inFlightCancelled = false;
   let pending: RenderRequest | null = null;
   let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  const retriedRequests = new WeakSet<RenderRequest>();
 
   async function drain() {
     if (inFlight) return;
@@ -44,6 +45,15 @@ export function createRenderScheduler(
         } catch (error) {
           const msg = String(error).toLowerCase();
           if (msg.includes('cancelled') || msg.includes('canceled')) {
+            if (
+              !pending &&
+              request.epoch === getEpoch() &&
+              request.isCurrent?.() !== false &&
+              !retriedRequests.has(request)
+            ) {
+              retriedRequests.add(request);
+              pending = request;
+            }
             continue;
           }
           if (request.epoch === getEpoch()) request.onError?.(error);

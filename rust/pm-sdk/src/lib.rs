@@ -3,6 +3,7 @@
 //! independent photos. No GUI toolkit, Electron runtime, or project store needed.
 #![allow(clippy::too_many_arguments)]
 mod ai_remove;
+mod custom_mask_overlay;
 #[cfg(test)]
 mod backend_tests;
 #[cfg(test)]

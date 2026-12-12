@@ -17,11 +17,13 @@ import {
 } from '../../state/editorUiState';
 import {
   listActiveAiMaskRecords,
+  type CustomMaskComponent,
   type CustomMaskGeometry,
   type CustomMaskToolKind,
   type CustomMaskUiState,
   LOCAL_FIELD_KEYS,
 } from '../../state/customMasks';
+import type { PersistMaskOptions } from '../../hooks/useLocalMasks';
 import { ResetSlider, EditorSwitch } from '../ResetSlider';
 import { HistogramPanel } from '../HistogramPanel';
 import { CameraProfilePanel } from '../CameraProfilePanel';
@@ -58,9 +60,11 @@ interface AdjustTabProps {
   onPreviewAiMaskOverlay: (
     target: { kind: 'ai'; personSlot: number; semanticId: number } | { kind: 'bg' } | null,
   ) => void;
+  onPreviewCustomMaskOverlay: (slotIdx: number | null) => void;
   onUpdateCustomMaskUi: (
     updater: (prev: CustomMaskUiState) => CustomMaskUiState,
     applyToEngine?: boolean,
+    persistOpts?: PersistMaskOptions,
   ) => void;
   onLocalFieldChange: (
     record: number,
@@ -78,6 +82,15 @@ interface AdjustTabProps {
   onCreateCustomSlot: (initialTool: CustomMaskToolKind) => void;
   onDeleteCustomSlot: (slot: number) => void;
   onDeleteCustomComponent: (slot: number, compIdx: number) => void;
+  onUpdateCustomComponent: (
+    slot: number,
+    compIdx: number,
+    updater: (comp: CustomMaskComponent) => CustomMaskComponent,
+    commit?: boolean,
+  ) => void;
+  onDuplicateCustomSlot: (slot: number, invertCopy?: boolean) => void;
+  onConvertAiToCustom: (aiRecord: number) => void;
+  onRenameCustomSlot: (slot: number, name: string) => void;
   onCommitDirectGeometry: (slot: number, geometry: CustomMaskGeometry) => void;
   onLocalCurveRecordChange: (record: number, nextBank: CurveBank, commit: boolean) => void;
   onToggleMaskOverlay: (show: boolean) => void;
@@ -128,6 +141,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
   onSubModeChange,
   onRunAiAnalysis,
   onPreviewAiMaskOverlay,
+  onPreviewCustomMaskOverlay,
   onUpdateCustomMaskUi,
   onLocalFieldChange,
   onLocalHslChange,
@@ -138,6 +152,10 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
   onCreateCustomSlot,
   onDeleteCustomSlot,
   onDeleteCustomComponent,
+  onUpdateCustomComponent,
+  onDuplicateCustomSlot,
+  onConvertAiToCustom,
+  onRenameCustomSlot,
   onCommitDirectGeometry,
   onLocalCurveRecordChange,
   onToggleMaskOverlay,
@@ -280,6 +298,7 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
           onBackToFull={() => onSubModeChange('full')}
           onRunAiAnalysis={onRunAiAnalysis}
           onPreviewAiMaskOverlay={onPreviewAiMaskOverlay}
+          onPreviewCustomMaskOverlay={onPreviewCustomMaskOverlay}
           onUpdateCustomMaskUi={onUpdateCustomMaskUi}
           onLocalFieldChange={onLocalFieldChange}
           onLocalHslChange={onLocalHslChange}
@@ -290,6 +309,10 @@ export const AdjustTab: React.FC<AdjustTabProps> = React.memo(({
           onCreateCustomSlot={onCreateCustomSlot}
           onDeleteCustomSlot={onDeleteCustomSlot}
           onDeleteCustomComponent={onDeleteCustomComponent}
+          onUpdateCustomComponent={onUpdateCustomComponent}
+          onDuplicateCustomSlot={onDuplicateCustomSlot}
+          onConvertAiToCustom={onConvertAiToCustom}
+          onRenameCustomSlot={onRenameCustomSlot}
           onCommitDirectGeometry={onCommitDirectGeometry}
           onLocalCurveChange={onLocalCurveRecordChange}
           onToggleOverlay={onToggleMaskOverlay}

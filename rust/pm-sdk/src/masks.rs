@@ -281,8 +281,20 @@ impl OutputToSourceMapper {
     /// None means no intersection with the visible image; inversion failures remain errors.
     pub(crate) fn project_source_rect(&self, rect: [f64; 4]) -> Result<Option<[f64; 4]>> {
         let [l, t, r, b] = rect;
-        let nx = (((r-l).abs() * self.field.field.width as f64 / self.sw as f64 * 2.0).ceil() as usize).clamp(16, 1536);
-        let ny = (((b-t).abs() * self.field.field.height as f64 / self.sh as f64 * 2.0).ceil() as usize).clamp(16, 1536);
+        if self.geometry_is_identity() {
+            let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for p in [[l, t], [r, t], [l, b], [r, b]] {
+                for uv in self.source_preimages(p[0] as f32, p[1] as f32)? {
+                    bounds[0] = bounds[0].min(uv[0]);
+                    bounds[1] = bounds[1].min(uv[1]);
+                    bounds[2] = bounds[2].max(uv[0]);
+                    bounds[3] = bounds[3].max(uv[1]);
+                }
+            }
+            return Ok(bounds.iter().all(|v| v.is_finite()).then_some(bounds));
+        }
+        let nx = (((r-l).abs() * self.field.field.width as f64 / self.sw as f64 * 0.5).ceil() as usize).clamp(12, 48);
+        let ny = (((b-t).abs() * self.field.field.height as f64 / self.sh as f64 * 0.5).ceil() as usize).clamp(12, 48);
         let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         for (count, horizontal) in [(nx, true), (ny, false)] {
             for i in 0..=count {
@@ -301,8 +313,8 @@ impl OutputToSourceMapper {
         if !self.geometry_is_identity() {
             // A source ROI can cross/enclose the visible image without any visible source corner.
             for side in 0..4 {
-                for i in 0..=256 {
-                    let s = i as f64 / 256.0;
+                for i in 0..=48 {
+                    let s = i as f64 / 48.0;
                     let uv = match side { 0 => [s, 0.0], 1 => [1.0, s], 2 => [1.0-s, 1.0], _ => [0.0, 1.0-s] };
                     let p = self.output_to_source_boundary(uv);
                     if p[0] >= l && p[0] <= r && p[1] >= t && p[1] <= b {

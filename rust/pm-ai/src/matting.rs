@@ -35,30 +35,34 @@ impl Matting {
             }
         }
         let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![value])
-            .map_err(|e| anyhow::anyhow!("sapiens2 matting run: {e:?}"))?;
-        let (_, value) = outputs
-            .iter()
-            .next()
-            .context("sapiens2 matting has no output")?;
-        let (shape, data) = value
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
-        anyhow::ensure!(
-            dims.len() == 4
-                && dims[1] >= 4
-                && dims[2] == HEIGHT as usize
-                && dims[3] == WIDTH as usize,
-            "unexpected sapiens2 matting output {dims:?}"
-        );
-        anyhow::ensure!(
-            data.len() == 4 * WIDTH as usize * HEIGHT as usize,
-            "unexpected sapiens2 matting output length {}",
-            data.len()
-        );
+        let data: Vec<f32> = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs![value],
+            |e| anyhow::anyhow!("sapiens2 matting run: {e:?}"),
+            |outputs| {
+                let (_, value) = outputs
+                    .iter()
+                    .next()
+                    .context("sapiens2 matting has no output")?;
+                let (shape, data) = value
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let dims: Vec<usize> = shape.iter().map(|d| *d as usize).collect();
+                anyhow::ensure!(
+                    dims.len() == 4
+                        && dims[1] >= 4
+                        && dims[2] == HEIGHT as usize
+                        && dims[3] == WIDTH as usize,
+                    "unexpected sapiens2 matting output {dims:?}"
+                );
+                anyhow::ensure!(
+                    data.len() == 4 * WIDTH as usize * HEIGHT as usize,
+                    "unexpected sapiens2 matting output length {}",
+                    data.len()
+                );
+                Ok(data.to_vec())
+            },
+        )?;
         let plane = WIDTH as usize * HEIGHT as usize;
         let alpha = data[3 * plane..4 * plane]
             .iter()

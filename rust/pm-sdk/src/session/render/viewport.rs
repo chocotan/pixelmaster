@@ -46,6 +46,19 @@ impl TypedRenderCommand for ViewportCommand {
                     self.started.elapsed().as_secs_f64() * 1000.0);
                 session.last_execution_contract = execution_contract(session, &self.job, self.plan.as_ref().unwrap(),
                     self.job.output_extent.width, self.job.output_extent.height, self.retouch_active);
+                let full_canvas = self.plan.as_ref().is_some_and(|p| {
+                    p.render_rect == ViewportRect::new(0, 0, self.job.canvas_size.width, self.job.canvas_size.height)
+                });
+                let (out_w, out_h) = (self.job.output_extent.width, self.job.output_extent.height);
+                if !self.job.fidelity.is_interactive()
+                    && !self.job.neutral_compare
+                    && full_canvas
+                    && out_w > 0
+                    && out_h > 0
+                    && self.pixels.len() == (out_w as usize) * (out_h as usize) * 4
+                {
+                    session.publish_effect_pyramid_async(recipe, out_w, out_h, &self.pixels);
+                }
             }
             _ => return Ok(command_identity()), // Raster fragments already execute their own compose/resample.
         }

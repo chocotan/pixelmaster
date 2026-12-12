@@ -43,7 +43,7 @@ export interface UsePhotoSessionOptions {
   localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
   thumbnailsRef: React.MutableRefObject<Record<string, string>>;
   hoverPreviewSeqRef: React.MutableRefObject<number>;
-  setDcpProfilePath: (path: string | null) => void;
+  setDcpProfilePath: (path: string | null, invalidate?: boolean) => void;
   setCustomMaskUi: (
     updater: CustomMaskUiState | ((prev: CustomMaskUiState) => CustomMaskUiState),
   ) => void;
@@ -320,8 +320,9 @@ export function usePhotoSession({
         setActiveIndex(targetIndex);
         setActiveMeta(null);
         setPhotoLoading(true);
-        setPhotoStage('idle');
-        setLoadingThumbUrl(null);
+        const quickThumb = thumbnailsRef.current[target.path] ?? null;
+        setLoadingThumbUrl(quickThumb);
+        setPhotoStage(quickThumb ? 'proxy_visible' : 'idle');
         setAiSummary(null);
         setFaceThumbnails({});
         hoverPreviewSeqRef.current += 1;
@@ -331,7 +332,14 @@ export function usePhotoSession({
         setCurves(target.curves);
         setLocalCurves(target.localCurves ?? {});
         setCustomMaskUi(restoredMaskUi);
-        setDcpProfilePath(nextDcp);
+        setDcpProfilePath(nextDcp, false);
+
+        void window.pixelmaster.readThumbnail?.(target.path, 1600)?.then((url) => {
+          if (epoch === photoEpoch.current && editorStore.getState().photoLoading && url) {
+            setLoadingThumbUrl(url);
+            setPhotoStage('proxy_visible');
+          }
+        }).catch(() => {});
 
         const meta = await runSourceTask(() => window.pixelmaster.loadPhoto(target.path));
         if (epoch !== photoEpoch.current || !change.isCurrent()) return;
@@ -342,7 +350,15 @@ export function usePhotoSession({
         setHistoryByPhoto((prev) =>
           prev[target.path]
             ? prev
-            : { ...prev, [target.path]: createInitialHistory(target.params, target.curves) },
+            : {
+                ...prev,
+                [target.path]: createInitialHistory(
+                  target.params,
+                  target.curves,
+                  restoredMaskUi,
+                  target.localCurves,
+                ),
+              },
         );
         if (nextDcp) {
           await runSourceTask(() => window.pixelmaster.setDcpProfile(nextDcp, target.params.profileAmount ?? 100));

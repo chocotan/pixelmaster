@@ -6,13 +6,27 @@ import type {
   InspectorTab,
 } from '../../types/editor';
 import type { EditorUiState } from '../../state/editorUiState';
-import type { CustomMaskGeometry, CustomMaskUiState } from '../../state/customMasks';
+import {
+  displayBrushRadiusToSource,
+  displayLinearToSource,
+  displayRadialToSource,
+  displayStrokePointsToSource,
+  sourceLinearToDisplay,
+  sourceRadialToDisplay,
+  splitBrushGeometryChunks,
+  type CustomMaskComponent,
+  type CustomMaskGeometry,
+  type CustomMaskOperation,
+  type CustomMaskUiState,
+} from '../../state/customMasks';
+import type { PersistMaskOptions } from '../../hooks/useLocalMasks';
+import { displayNormToSourceNorm, sourceNormToDisplayNorm } from '../../viewport/viewMath';
 import {
   constrainCrop,
   dragCropInDisplaySpace,
   type CropDragHandle,
 } from '../../state/cropMath';
-import type { MaskDragState } from './MaskAndBrushOverlay';
+import type { MaskDragState, MaskHandleKind } from './MaskAndBrushOverlay';
 import type { AiBrushStrokePreview } from './AiCreativeOverlay';
 import type { LiquifyAction } from '../../hooks/useManualTools';
 
@@ -23,6 +37,7 @@ export interface UseCanvasInteractionsOptions {
   canvasTool: CanvasToolMode;
   compareMode: 'none' | 'before' | 'split';
   pointPicking: boolean;
+  localModeActive: boolean;
   maskDrawArmed: boolean;
   customMaskUi: CustomMaskUiState;
   crop: CropSettings;
@@ -73,6 +88,20 @@ export interface UseCanvasInteractionsOptions {
   onRepairAction?: (action: 'undo' | 'redo' | 'clear') => void;
   onPointColorPick: (nx: number, ny: number) => void;
   onCommitMaskGeometry: (geometry: CustomMaskGeometry) => void;
+  onCommitMaskGeometries?: (geometries: CustomMaskGeometry[], operationOverride?: CustomMaskOperation) => void;
+  onUpdateCustomComponent?: (
+    slotIdx: number,
+    compIdx: number,
+    updater: (comp: CustomMaskComponent) => CustomMaskComponent,
+    commit?: boolean,
+  ) => void;
+  onUpdateCustomMaskUi?: (
+    updater: (prev: CustomMaskUiState) => CustomMaskUiState,
+    applyToEngine?: boolean,
+    persistOpts?: PersistMaskOptions,
+  ) => void;
+  onDeleteCustomComponent?: (slotIdx: number, compIdx: number) => void;
+  onToggleMaskOverlay?: (show: boolean) => void;
   onMaskColorPick: (nx: number, ny: number) => void;
 }
 
@@ -84,6 +113,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     canvasTool,
     compareMode,
     pointPicking,
+    localModeActive,
     maskDrawArmed,
     customMaskUi,
     crop,
@@ -112,6 +142,11 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     onRepairAction,
     onPointColorPick,
     onCommitMaskGeometry,
+    onCommitMaskGeometries,
+    onUpdateCustomComponent,
+    onUpdateCustomMaskUi,
+    onDeleteCustomComponent,
+    onToggleMaskOverlay,
     onMaskColorPick,
   } = opts;
 
@@ -200,6 +235,14 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
   }, [editorUi.repairAligned, editorUi.repairMode, canvasTool]);
   const [aiBoxDrag, setAiBoxDrag] = useState<{ start: [number, number]; end: [number, number] } | null>(null);
   const [maskDrag, setMaskDrag] = useState<MaskDragState>(null);
+  const [maskHandleDrag, setMaskHandleDrag] = useState<{
+    slotIdx: number;
+    compIdx: number;
+    handle: MaskHandleKind;
+    midStartDisp?: [number, number];
+    midEndDisp?: [number, number];
+    midOriginDisp?: [number, number];
+  } | null>(null);
   const [spacePanning, setSpacePanning] = useState(false);
   const spacePanningRef = useRef(false);
   const liquifyCompareKeyHeldRef = useRef(false);
@@ -238,17 +281,39 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     };
   }, [canvasTool]);
 
-  // Tool hotkeys when Liquify, Remove, or AI brush is active:
-  // `[` / `]` brush size, `Shift+[` / `]` (`{`/`}`) pressure, `Space` temporary hand-pan,
-  // `Alt` live inverse/source-pick indicator, `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` / `Ctrl+Y`, `\`, `Esc`, `Enter`.
+  // Tool hotkeys when Liquify, Remove, AI brush, or Local Mask is active:
+  // `[` / `]` brush size, `Shift+[` / `]` (`{`/`}`) pressure/feather, `Space` temporary hand-pan,
+  // `Alt` live inverse/source-pick indicator, `O` mask overlay, `Backspace`/`Delete` undo mask component,
+  // `Ctrl/Cmd+Z` / `Ctrl/Cmd+Shift+Z` / `Ctrl+Y`, `\`, `Esc`, `Enter`.
+  const localMaskHotkeysActive =
+    localModeActive &&
+    canvasTool === 'none' &&
+    activeTab !== 'crop' &&
+    (customMaskUi.areaScope === 'custom' ||
+      (customMaskUi.areaScope === 'other' && customMaskUi.otherTarget !== 'bg')) &&
+    customMaskUi.selectedSlot !== null;
+
   useEffect(() => {
-    if (canvasTool !== 'liquify' && canvasTool !== 'remove' && !aiBrushActive) return;
+    if (
+      canvasTool !== 'liquify' &&
+      canvasTool !== 'remove' &&
+      !aiBrushActive &&
+      !localMaskHotkeysActive &&
+      !maskDrawArmed
+    ) {
+      return;
+    }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Alt') {
         setAltPressed(true);
       }
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      ) {
+        return;
+      }
 
       if (e.code === 'Space') {
         e.preventDefault();
@@ -272,6 +337,14 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
           onUpdateEditorUi({
             repairSize: Math.max(2, Math.min(150, editorUi.repairSize + step)),
           });
+        } else if (localMaskHotkeysActive && onUpdateCustomMaskUi) {
+          onUpdateCustomMaskUi(
+            (p) => ({
+              ...p,
+              brushRadius: Math.max(0.005, Math.min(0.15, p.brushRadius + dir * 0.005)),
+            }),
+            false,
+          );
         } else if (aiPasserbyEraseBackActive) {
           onUpdateEditorUi({
             aiPasserbyEraseBackSize: Math.max(
@@ -289,6 +362,45 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
           });
         }
         return;
+      }
+
+      if (localMaskHotkeysActive) {
+        if ((e.key === '{' || e.key === '}') && onUpdateCustomMaskUi) {
+          e.preventDefault();
+          const dir = e.key === '}' ? 1 : -1;
+          onUpdateCustomMaskUi(
+            (p) => ({
+              ...p,
+              feather: Math.max(0, Math.min(1, Number((p.feather + dir * 0.05).toFixed(2)))),
+            }),
+            false,
+          );
+          return;
+        }
+        if (e.key.toLowerCase() === 'o' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+          e.preventDefault();
+          onToggleMaskOverlay?.(!customMaskUi.overlay);
+          return;
+        }
+        if ((e.key === 'Backspace' || e.key === 'Delete') && customMaskUi.selectedSlot !== null) {
+          const slot = customMaskUi.document.slots[customMaskUi.selectedSlot];
+          if (slot && slot.components.length > 0 && onDeleteCustomComponent) {
+            e.preventDefault();
+            onDeleteCustomComponent(customMaskUi.selectedSlot, slot.components.length - 1);
+            return;
+          }
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          if (maskHandleDrag) {
+            setMaskHandleDrag(null);
+          } else if (maskDrag) {
+            setMaskDrag(null);
+          } else if (customMaskUi.armedTool !== 'none' && onUpdateCustomMaskUi) {
+            onUpdateCustomMaskUi((p) => ({ ...p, armedTool: 'none' }), false);
+          }
+          return;
+        }
       }
 
       if (canvasTool === 'remove') {
@@ -391,6 +503,14 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     aiObjectBrushActive,
     aiPasserbyEditActive,
     aiPasserbyEraseBackActive,
+    localMaskHotkeysActive,
+    maskDrawArmed,
+    customMaskUi.overlay,
+    customMaskUi.selectedSlot,
+    customMaskUi.armedTool,
+    customMaskUi.document,
+    maskDrag,
+    maskHandleDrag,
     editorUi.liquifySize,
     editorUi.liquifyPressure,
     editorUi.repairSize,
@@ -398,6 +518,9 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     editorUi.aiPasserbyBrushSize,
     editorUi.aiPasserbyEraseBackSize,
     onUpdateEditorUi,
+    onUpdateCustomMaskUi,
+    onDeleteCustomComponent,
+    onToggleMaskOverlay,
   ]);
 
   const handleWheel = (e: React.WheelEvent) => {
@@ -542,15 +665,20 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         }
       }
     }
-    if (maskDrawArmed && imageBoxRef.current && e.button === 0) {
+    if (maskDrawArmed && !spacePanningRef.current && imageBoxRef.current && e.button === 0) {
       const box = imageBoxRef.current.getBoundingClientRect();
       if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
         const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
         const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
-        if (customMaskUi.armedTool === 'color-range') onMaskColorPick(nx, ny);
-        else if (customMaskUi.armedTool === 'brush') setMaskDrag({ kind: 'brush', points: [[nx, ny]] });
-        else if (customMaskUi.armedTool === 'linear') setMaskDrag({ kind: 'linear', start: [nx, ny], end: [nx, ny] });
-        else if (customMaskUi.armedTool === 'radial') setMaskDrag({ kind: 'radial', center: [nx, ny], edge: [nx, ny] });
+        if (customMaskUi.armedTool === 'color-range' || customMaskUi.armedTool === 'luminance-range') {
+          onMaskColorPick(nx, ny);
+        } else if (customMaskUi.armedTool === 'brush') {
+          setMaskDrag({ kind: 'brush', points: [[nx, ny]], altKey: e.altKey });
+        } else if (customMaskUi.armedTool === 'linear') {
+          setMaskDrag({ kind: 'linear', start: [nx, ny], end: [nx, ny], altKey: e.altKey });
+        } else if (customMaskUi.armedTool === 'radial') {
+          setMaskDrag({ kind: 'radial', center: [nx, ny], edge: [nx, ny], altKey: e.altKey });
+        }
         return;
       }
     }
@@ -560,42 +688,49 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
         const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
         onLiquifyStrokeBegin?.();
-        const mode:
-          | 'push'
-          | 'pushLeft'
-          | 'reconstruct'
-          | 'smooth'
-          | 'twirl'
-          | 'pucker'
-          | 'bloat'
-          | 'freeze'
-          | 'thaw' =
-          e.altKey && editorUi.liquifyTool === 'bloat'
-            ? 'pucker'
-            : e.altKey && editorUi.liquifyTool === 'pucker'
-              ? 'bloat'
-              : e.altKey && editorUi.liquifyTool === 'freeze'
-                ? 'thaw'
-                : e.altKey && editorUi.liquifyTool === 'thaw'
-                  ? 'freeze'
-                  : editorUi.liquifyTool;
-        const dir =
-          e.altKey && (editorUi.liquifyTool === 'twirl' || editorUi.liquifyTool === 'pushLeft')
-            ? -1
-            : 1;
-        const makeDab = (x: number, y: number, dx: number, dy: number) => ({
-          mode,
-          x,
-          y,
-          dx,
-          dy,
-          radius: liquifyRadiusNorm,
-          pressure: editorUi.liquifyPressure / 100,
-          rate: editorUi.liquifyRate / 100,
-          direction: dir,
-          pinEdges: editorUi.liquifyPinEdges,
-        });
-        if (mode !== 'push' && mode !== 'pushLeft') onLiquifyDabs?.([makeDab(nx, ny, 0, 0)], true);
+        const resolveLiquifyModeAndDir = (alt: boolean) => {
+          const mode:
+            | 'push'
+            | 'pushLeft'
+            | 'reconstruct'
+            | 'smooth'
+            | 'twirl'
+            | 'pucker'
+            | 'bloat'
+            | 'freeze'
+            | 'thaw' =
+            alt && editorUi.liquifyTool === 'bloat'
+              ? 'pucker'
+              : alt && editorUi.liquifyTool === 'pucker'
+                ? 'bloat'
+                : alt && editorUi.liquifyTool === 'freeze'
+                  ? 'thaw'
+                  : alt && editorUi.liquifyTool === 'thaw'
+                    ? 'freeze'
+                    : editorUi.liquifyTool;
+          const dir =
+            alt && (editorUi.liquifyTool === 'twirl' || editorUi.liquifyTool === 'pushLeft') ? -1 : 1;
+          return { mode, dir };
+        };
+        const makeDab = (x: number, y: number, dx: number, dy: number, alt: boolean) => {
+          const { mode, dir } = resolveLiquifyModeAndDir(alt);
+          return {
+            mode,
+            x,
+            y,
+            dx,
+            dy,
+            radius: liquifyRadiusNorm,
+            pressure: editorUi.liquifyPressure / 100,
+            rate: editorUi.liquifyRate / 100,
+            direction: dir,
+            pinEdges: editorUi.liquifyPinEdges,
+          };
+        };
+        const initialMode = resolveLiquifyModeAndDir(e.altKey).mode;
+        if (initialMode !== 'push' && initialMode !== 'pushLeft') {
+          onLiquifyDabs?.([makeDab(nx, ny, 0, 0, e.altKey)], true);
+        }
         const state: {
           lastX: number;
           lastY: number;
@@ -603,12 +738,18 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
           rafId: number | null;
           lastTickMs: number;
         } = { lastX: nx, lastY: ny, altKey: e.altKey, rafId: null, lastTickMs: performance.now() };
-        if (mode === 'twirl' || mode === 'pucker' || mode === 'bloat') {
+        if (
+          initialMode === 'reconstruct' ||
+          initialMode === 'smooth' ||
+          initialMode === 'twirl' ||
+          initialMode === 'pucker' ||
+          initialMode === 'bloat'
+        ) {
           const tickHold = (now: number) => {
             if (liquifyDragRef.current !== state) return;
             if (now - state.lastTickMs >= 30) {
               state.lastTickMs = now;
-              onLiquifyDabs?.([makeDab(state.lastX, state.lastY, 0, 0)], true);
+              onLiquifyDabs?.([makeDab(state.lastX, state.lastY, 0, 0, state.altKey)], true);
             }
             state.rafId = window.requestAnimationFrame(tickHold);
           };
@@ -676,6 +817,60 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     setPanDrag({ startX: e.clientX, startY: e.clientY, origX: pan.x, origY: pan.y });
   };
 
+  const applyMaskHandleDragUpdate = (nx: number, ny: number, commit: boolean) => {
+    if (!maskHandleDrag || !onUpdateCustomComponent) return;
+    const sourceSize = { width: Math.max(1, srcW), height: Math.max(1, srcH) };
+    onUpdateCustomComponent(
+      maskHandleDrag.slotIdx,
+      maskHandleDrag.compIdx,
+      (comp) => {
+        const g = comp.geometry;
+        if (g.kind === 'linear') {
+          if (maskHandleDrag.handle === 'linear-start') {
+            return { ...comp, geometry: { ...g, start: displayNormToSourceNorm(nx, ny, sourceSize, crop) } };
+          }
+          if (maskHandleDrag.handle === 'linear-end') {
+            return { ...comp, geometry: { ...g, end: displayNormToSourceNorm(nx, ny, sourceSize, crop) } };
+          }
+          if (
+            maskHandleDrag.handle === 'linear-mid' &&
+            maskHandleDrag.midStartDisp &&
+            maskHandleDrag.midEndDisp &&
+            maskHandleDrag.midOriginDisp
+          ) {
+            const dx = nx - maskHandleDrag.midOriginDisp[0];
+            const dy = ny - maskHandleDrag.midOriginDisp[1];
+            const nextLin = displayLinearToSource(
+              [maskHandleDrag.midStartDisp[0] + dx, maskHandleDrag.midStartDisp[1] + dy],
+              [maskHandleDrag.midEndDisp[0] + dx, maskHandleDrag.midEndDisp[1] + dy],
+              sourceSize,
+              crop,
+            );
+            return { ...comp, geometry: { ...g, start: nextLin.start, end: nextLin.end } };
+          }
+        }
+        if (g.kind === 'radial') {
+          const disp = sourceRadialToDisplay(g.center, g.radii, sourceSize, crop);
+          if (maskHandleDrag.handle === 'radial-center') {
+            return { ...comp, geometry: { ...g, center: displayNormToSourceNorm(nx, ny, sourceSize, crop) } };
+          }
+          const nextRx =
+            maskHandleDrag.handle === 'radial-left' || maskHandleDrag.handle === 'radial-right'
+              ? Math.max(0.02, Math.min(1, Math.abs(nx - disp.center[0])))
+              : disp.radii[0];
+          const nextRy =
+            maskHandleDrag.handle === 'radial-top' || maskHandleDrag.handle === 'radial-bottom'
+              ? Math.max(0.02, Math.min(1, Math.abs(ny - disp.center[1])))
+              : disp.radii[1];
+          const nextRad = displayRadialToSource(disp.center, nextRx, nextRy, sourceSize, crop);
+          return { ...comp, geometry: { ...g, radii: nextRad.radii } };
+        }
+        return comp;
+      },
+      commit,
+    );
+  };
+
   const onMouseMove = (e: React.MouseEvent) => {
     if (straightenLine && imageBoxRef.current) {
       const box = imageBoxRef.current.getBoundingClientRect();
@@ -720,6 +915,14 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
       });
       return;
     }
+    if (maskHandleDrag && imageBoxRef.current) {
+      const box = imageBoxRef.current.getBoundingClientRect();
+      const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
+      const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
+      applyMaskHandleDragUpdate(nx, ny, false);
+      return;
+    }
+
     if (maskDrawArmed && imageBoxRef.current) {
       const box = imageBoxRef.current.getBoundingClientRect();
       const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
@@ -728,8 +931,9 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
       if (maskDrag) {
         if (maskDrag.kind === 'brush') {
           const last = maskDrag.points[maskDrag.points.length - 1];
-          if ((!last || Math.hypot(nx - last[0], ny - last[1]) >= 0.008) && maskDrag.points.length < 120) {
-            setMaskDrag({ kind: 'brush', points: [...maskDrag.points, [nx, ny]] });
+          const step = Math.max(0.0025, customMaskUi.brushRadius * 0.25);
+          if (!last || Math.hypot(nx - last[0], ny - last[1]) >= step) {
+            setMaskDrag({ ...maskDrag, points: [...maskDrag.points, [nx, ny]] });
           }
         } else if (maskDrag.kind === 'linear') {
           setMaskDrag({ ...maskDrag, end: [nx, ny] });
@@ -742,6 +946,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
       setMaskHover(null);
     }
     if ((canvasTool === 'liquify' || canvasTool === 'remove') && imageBoxRef.current) {
+      setAltPressed(e.altKey);
       const box = imageBoxRef.current.getBoundingClientRect();
       if (e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom) {
         const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
@@ -749,24 +954,25 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         setToolHover([nx, ny]);
         if (canvasTool === 'liquify' && liquifyDragRef.current) {
           const drag = liquifyDragRef.current;
+          drag.altKey = e.altKey;
           const dist = Math.hypot(nx - drag.lastX, ny - drag.lastY);
-          const step = Math.max(0.0022, liquifyRadiusNorm * 0.14);
+          const step = Math.max(0.001, liquifyRadiusNorm * 0.04);
           if (dist >= step) {
             const nSteps = Math.min(32, Math.max(1, Math.ceil(dist / step)));
             const ddx = (nx - drag.lastX) / nSteps;
             const ddy = (ny - drag.lastY) / nSteps;
             const mode =
-              drag.altKey && editorUi.liquifyTool === 'bloat'
+              e.altKey && editorUi.liquifyTool === 'bloat'
                 ? 'pucker'
-                : drag.altKey && editorUi.liquifyTool === 'pucker'
+                : e.altKey && editorUi.liquifyTool === 'pucker'
                   ? 'bloat'
-                  : drag.altKey && editorUi.liquifyTool === 'freeze'
+                  : e.altKey && editorUi.liquifyTool === 'freeze'
                     ? 'thaw'
-                    : drag.altKey && editorUi.liquifyTool === 'thaw'
+                    : e.altKey && editorUi.liquifyTool === 'thaw'
                       ? 'freeze'
                       : editorUi.liquifyTool;
             const dir =
-              drag.altKey && (editorUi.liquifyTool === 'twirl' || editorUi.liquifyTool === 'pushLeft')
+              e.altKey && (editorUi.liquifyTool === 'twirl' || editorUi.liquifyTool === 'pushLeft')
                 ? -1
                 : 1;
             const dabs = [];
@@ -792,8 +998,8 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         }
         if (canvasTool === 'remove' && repairDrag) {
           const last = repairDrag.points[repairDrag.points.length - 1];
-          const step = Math.max(0.004, repairRadiusNorm * 0.35);
-          if ((!last || Math.hypot(nx - last[0], ny - last[1]) >= step) && repairDrag.points.length < 240) {
+          const step = Math.max(0.0025, repairRadiusNorm * 0.25);
+          if (!last || Math.hypot(nx - last[0], ny - last[1]) >= step) {
             setRepairDrag({ ...repairDrag, points: [...repairDrag.points, [nx, ny]] });
           }
           return;
@@ -817,6 +1023,84 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
         y: panDrag.origY + (e.clientY - panDrag.startY),
       });
     }
+  };
+
+  const commitActiveRepairDrag = () => {
+    if (!repairDrag || repairDrag.points.length === 0) return;
+    const committed = repairDrag;
+    setRepairDrag(null);
+    const manualMode: 'spot' | 'patch' | 'stamp' =
+      editorUi.repairMode === 'patch' || editorUi.repairMode === 'stamp'
+        ? editorUi.repairMode
+        : 'spot';
+    if (onRepairStroke) {
+      onRepairStroke({
+        mode: manualMode,
+        blendMode: editorUi.repairBlendMode,
+        points: committed.points,
+        radius: repairRadiusNorm,
+        feather: Math.max(0.05, 1 - editorUi.repairDensity / 100),
+        opacity: Math.max(0.05, editorUi.repairPressure / 100),
+        sourceOffset: committed.offset,
+      });
+    } else {
+      onRemoveClick(committed.points[0][0], committed.points[0][1]);
+    }
+  };
+
+  const commitMaskDragState = (drag: MaskDragState, altHeldNow: boolean) => {
+    if (!drag) return;
+    const sourceSize = { width: Math.max(1, srcW), height: Math.max(1, srcH) };
+    const invertOp = Boolean(drag.altKey || altHeldNow);
+    const opOverride: CustomMaskOperation | undefined = invertOp
+      ? customMaskUi.operation === 'subtract'
+        ? 'add'
+        : 'subtract'
+      : undefined;
+    if (drag.kind === 'brush' && drag.points.length > 0) {
+      const srcPts = displayStrokePointsToSource(drag.points, sourceSize, crop);
+      const srcRadius = displayBrushRadiusToSource(customMaskUi.brushRadius, sourceSize, crop);
+      const chunks = splitBrushGeometryChunks(
+        srcPts,
+        srcRadius,
+        customMaskUi.feather,
+        customMaskUi.density,
+        220,
+      );
+      if (onCommitMaskGeometries) {
+        onCommitMaskGeometries(chunks, opOverride);
+      } else if (chunks[0]) {
+        onCommitMaskGeometry(chunks[0]);
+      }
+    } else if (
+      drag.kind === 'linear' &&
+      Math.hypot(drag.end[0] - drag.start[0], drag.end[1] - drag.start[1]) > 0.01
+    ) {
+      const srcLin = displayLinearToSource(drag.start, drag.end, sourceSize, crop);
+      const geo: CustomMaskGeometry = {
+        kind: 'linear',
+        start: srcLin.start,
+        end: srcLin.end,
+        feather: customMaskUi.feather,
+        density: customMaskUi.density,
+      };
+      if (onCommitMaskGeometries) onCommitMaskGeometries([geo], opOverride);
+      else onCommitMaskGeometry(geo);
+    } else if (drag.kind === 'radial') {
+      const rx = Math.max(0.03, Math.abs(drag.edge[0] - drag.center[0]));
+      const ry = Math.max(0.03, Math.abs(drag.edge[1] - drag.center[1]));
+      const srcRad = displayRadialToSource(drag.center, rx, ry, sourceSize, crop);
+      const geo: CustomMaskGeometry = {
+        kind: 'radial',
+        center: srcRad.center,
+        radii: srcRad.radii,
+        feather: customMaskUi.feather,
+        density: customMaskUi.density,
+      };
+      if (onCommitMaskGeometries) onCommitMaskGeometries([geo], opOverride);
+      else onCommitMaskGeometry(geo);
+    }
+    setMaskDrag(null);
   };
 
   const onMouseUp = (e: React.MouseEvent) => {
@@ -872,60 +1156,17 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
       }
       return;
     }
-    if (repairDrag && repairDrag.points.length > 0) {
-      const committed = repairDrag;
-      setRepairDrag(null);
-      const manualMode: 'spot' | 'patch' | 'stamp' =
-        editorUi.repairMode === 'patch' || editorUi.repairMode === 'stamp'
-          ? editorUi.repairMode
-          : 'spot';
-      if (onRepairStroke) {
-        onRepairStroke({
-          mode: manualMode,
-          blendMode: editorUi.repairBlendMode,
-          points: committed.points,
-          radius: repairRadiusNorm,
-          feather: Math.max(0.05, 1 - editorUi.repairDensity / 100),
-          opacity: Math.max(0.05, editorUi.repairPressure / 100),
-          sourceOffset: committed.offset,
-        });
-      } else {
-        onRemoveClick(committed.points[0][0], committed.points[0][1]);
+    commitActiveRepairDrag();
+    if (maskHandleDrag) {
+      if (imageBoxRef.current) {
+        const box = imageBoxRef.current.getBoundingClientRect();
+        const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
+        const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
+        applyMaskHandleDragUpdate(nx, ny, true);
       }
+      setMaskHandleDrag(null);
     }
-    if (maskDrag) {
-      if (maskDrag.kind === 'brush' && maskDrag.points.length > 0) {
-        onCommitMaskGeometry({
-          kind: 'brush',
-          points: maskDrag.points,
-          radius: customMaskUi.brushRadius,
-          feather: customMaskUi.feather,
-          density: customMaskUi.density,
-        });
-      } else if (
-        maskDrag.kind === 'linear' &&
-        Math.hypot(maskDrag.end[0] - maskDrag.start[0], maskDrag.end[1] - maskDrag.start[1]) > 0.01
-      ) {
-        onCommitMaskGeometry({
-          kind: 'linear',
-          start: maskDrag.start,
-          end: maskDrag.end,
-          feather: customMaskUi.feather,
-          density: customMaskUi.density,
-        });
-      } else if (maskDrag.kind === 'radial') {
-        const rx = Math.max(0.03, Math.abs(maskDrag.edge[0] - maskDrag.center[0]));
-        const ry = Math.max(0.03, Math.abs(maskDrag.edge[1] - maskDrag.center[1]));
-        onCommitMaskGeometry({
-          kind: 'radial',
-          center: maskDrag.center,
-          radii: [Math.min(1, rx), Math.min(1, ry)],
-          feather: customMaskUi.feather,
-          density: customMaskUi.density,
-        });
-      }
-      setMaskDrag(null);
-    }
+    commitMaskDragState(maskDrag, e.altKey);
     if (cropRotateDrag) {
       const curAngleDeg =
         (Math.atan2(e.clientY - cropRotateDrag.centerY, e.clientX - cropRotateDrag.centerX) * 180) /
@@ -946,6 +1187,55 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     setCropRotateDrag(null);
   };
 
+  const handleStartMaskHandleDrag = (
+    compIdx: number,
+    handle: MaskHandleKind,
+    e: React.MouseEvent,
+  ) => {
+    const slotIdx = customMaskUi.selectedSlot;
+    if (slotIdx === null || !imageBoxRef.current) return;
+    const comp = customMaskUi.document.slots[slotIdx]?.components[compIdx];
+    if (!comp) return;
+    const box = imageBoxRef.current.getBoundingClientRect();
+    const nx = Math.min(1, Math.max(0, (e.clientX - box.left) / box.width));
+    const ny = Math.min(1, Math.max(0, (e.clientY - box.top) / box.height));
+    const sourceSize = { width: Math.max(1, srcW), height: Math.max(1, srcH) };
+    if (handle === 'linear-mid' && comp.geometry.kind === 'linear') {
+      const disp = sourceLinearToDisplay(comp.geometry.start, comp.geometry.end, sourceSize, crop);
+      setMaskHandleDrag({
+        slotIdx,
+        compIdx,
+        handle,
+        midStartDisp: disp.start,
+        midEndDisp: disp.end,
+        midOriginDisp: [nx, ny],
+      });
+    } else {
+      setMaskHandleDrag({ slotIdx, compIdx, handle });
+    }
+  };
+
+  const handleFlipLinearGradient = (compIdx: number) => {
+    const slotIdx = customMaskUi.selectedSlot;
+    if (slotIdx === null || !onUpdateCustomComponent) return;
+    onUpdateCustomComponent(
+      slotIdx,
+      compIdx,
+      (comp) =>
+        comp.geometry.kind === 'linear'
+          ? {
+              ...comp,
+              geometry: {
+                ...comp.geometry,
+                start: comp.geometry.end,
+                end: comp.geometry.start,
+              },
+            }
+          : comp,
+      true,
+    );
+  };
+
   const onMouseLeave = () => {
     if (liquifyDragRef.current) {
       if (liquifyDragRef.current.rafId !== null) {
@@ -954,12 +1244,17 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
       liquifyDragRef.current = null;
       onLiquifyDabs?.([], false);
     }
+    if (maskHandleDrag && onUpdateCustomComponent) {
+      const { slotIdx, compIdx } = maskHandleDrag;
+      setMaskHandleDrag(null);
+      onUpdateCustomComponent(slotIdx, compIdx, (c) => c, true);
+    }
+    commitMaskDragState(maskDrag, false);
+    commitActiveRepairDrag();
     setToolHover(null);
     setAiBrushHover(null);
     setAiBrushDrag(null);
-    setRepairDrag(null);
     setMaskHover(null);
-    setMaskDrag(null);
     setDraggingSplit(false);
     setPanDrag(null);
     setCropDrag(null);
@@ -1003,6 +1298,8 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     handleWheel,
     handleCropPointerDown,
     handleCropRotateDown,
+    handleStartMaskHandleDrag,
+    handleFlipLinearGradient,
     onContextMenu,
     onMouseDown,
     onMouseMove,

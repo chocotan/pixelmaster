@@ -1962,6 +1962,7 @@ impl CanonicalContourField {
         frame: &FaceFrame,
         p: &LiquifyParams,
         use_neural_slim: bool,
+        has_smooth_flow: bool,
         guard: Option<&SemanticWarpGuard>,
         fscale_x: f32,
         fscale_y: f32,
@@ -2057,10 +2058,14 @@ impl CanonicalContourField {
         let yaw_r = smoothstep(0.32, 0.78, w_r_max / half_bw);
 
         // Curvature-regularized arc-length Facial Fluency (`face_fluency`, 0..100):
-        // Never zeroed simply because `face_smooth_flow` exists — traces unoccluded cheek contour
-        // segments in head-frame arc-length `s`, anchors smoothly before fingers/hair/organs, and
-        // solves a smooth 1D curve `d(s)` propagated along local inward normals.
+        // Attenuate analytic CheekFluencySide when neural `face_smooth_flow` is active so real
+        // portraits avoid double-stacking along occluded cheek/jaw boundaries.
         let fluency_t = (p.face_fluency / 100.0).clamp(0.0, 1.0);
+        let contour_fluency_t = if has_smooth_flow {
+            fluency_t * 0.35
+        } else {
+            fluency_t
+        };
         let fluency_left = CheekFluencySide::build(
             &pts_l,
             origin,
@@ -2068,7 +2073,7 @@ impl CanonicalContourField {
             ey,
             bw,
             -1.0,
-            fluency_t,
+            contour_fluency_t,
             yaw_l,
             guard,
             fscale_x,
@@ -2081,7 +2086,7 @@ impl CanonicalContourField {
             ey,
             bw,
             1.0,
-            fluency_t,
+            contour_fluency_t,
             yaw_r,
             guard,
             fscale_x,
@@ -2134,17 +2139,18 @@ impl CanonicalContourField {
         let _ = (v_l_t, v_r_t, v_t, sf_t, ct_t);
         let v_amp_l = 0.0f32;
         let v_amp_r = 0.0f32;
-        let qg_amp_l = qg_l_t * 0.026 * bw;
-        let qg_amp_r = qg_r_t * 0.026 * bw;
-        let hg_amp_l = hg_l_t * 0.050 * bw;
-        let hg_amp_r = hg_r_t * 0.050 * bw;
+        let quad_curve = |t: f32| t * (0.28 + 0.72 * t.abs());
+        let qg_amp_l = quad_curve(qg_l_t) * 0.026 * bw;
+        let qg_amp_r = quad_curve(qg_r_t) * 0.026 * bw;
+        let hg_amp_l = quad_curve(hg_l_t) * 0.050 * bw;
+        let hg_amp_r = quad_curve(hg_r_t) * 0.050 * bw;
         let _ = (fw_l_t, fw_r_t);
-        let tp_amp_l = -(tp_l_t * 0.082 + fhw_t * 0.036) * bw; // +temple/+forehead_width fills outward
-        let tp_amp_r = -(tp_r_t * 0.082 + fhw_t * 0.036) * bw;
+        let tp_amp_l = -(quad_curve(tp_l_t) * 0.082 + fhw_t * 0.036) * bw; // +temple/+forehead_width fills outward
+        let tp_amp_r = -(quad_curve(tp_r_t) * 0.082 + fhw_t * 0.036) * bw;
         let cs_amp_l = cs_l_t * 0.032 * bw;
         let cs_amp_r = cs_r_t * 0.032 * bw;
         let sxb_amp = sxb_t * 0.032 * bw;
-        let cl_amp = cl_t * 0.034 * fh;
+        let cl_amp = quad_curve(cl_t) * 0.034 * fh;
         let dxb_amp = dxb_t * 0.032 * fh;
 
         let mut inward_left = [0.0f32; CONTOUR_KNOTS];
@@ -3534,6 +3540,7 @@ fn build_face_only_dense(
                 fr,
                 liquify,
                 slim_handled,
+                smooth_flow.is_some(),
                 guard.as_deref(),
                 fscale_x,
                 fscale_y,

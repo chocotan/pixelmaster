@@ -288,8 +288,8 @@ pub struct AdjustParams {
     pub hegu_right: f32,
     pub chin_sharp_left: f32,
     pub chin_sharp_right: f32,
-    pub short_face: f32,             // 0..100 短脸
-    pub chin_tuck: f32,              // 0..100 收下巴
+    pub short_face: f32,             // -100..100 短脸
+    pub chin_tuck: f32,              // -100..100 收下巴
     pub philtrum: f32,               // -100..100 人中
     pub mid_face: f32,               // -100..100 中庭
     pub lower_face: f32,             // -100..100 下庭

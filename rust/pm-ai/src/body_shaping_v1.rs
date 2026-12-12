@@ -257,22 +257,25 @@ impl BodyShapingV1 {
         let condition_values = [condition];
         let category = TensorRef::from_array_view(([1usize], condition_values.as_slice()))
             .context("body_shaping_v1 condition tensor")?;
-        let outputs = self
-            .session
-            .run(ort::inputs![
+        crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs![
                 "image" => image, "skeleton" => skeleton, "condition" => category,
-            ])
-            .context("body_shaping_v1 run")?;
-        ensure!(
-            outputs.len() == 1,
-            "body_shaping_v1 requires exactly one output"
-        );
-        let (shape, data) = outputs
-            .get("flow")
-            .context("body_shaping_v1 missing flow")?
-            .try_extract_tensor::<f32>()
-            .context("body_shaping_v1 flow must be F32")?;
-        BodyShapingFlowField::from_planar_output(&prepared, shape, data, condition)
+            ],
+            |e| anyhow::anyhow!("body_shaping_v1 run: {e:?}"),
+            |outputs| {
+                ensure!(
+                    outputs.len() == 1,
+                    "body_shaping_v1 requires exactly one output"
+                );
+                let (shape, data) = outputs
+                    .get("flow")
+                    .context("body_shaping_v1 missing flow")?
+                    .try_extract_tensor::<f32>()
+                    .context("body_shaping_v1 flow must be F32")?;
+                BodyShapingFlowField::from_planar_output(&prepared, shape, data, condition)
+            },
+        )
     }
 }
 

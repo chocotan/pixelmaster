@@ -409,6 +409,9 @@ impl SessionCacheHub {
                 return Some(*digest);
             }
         }
+        if let Some(digest) = self.modelset_digest_verified(&key_path) {
+            return Some(digest);
+        }
         let digest = pm_ai::analysis_cache::modelset_key(&key_path)?;
         if pm_ai::analysis_cache::modelset_file_stamps(&key_path)? != stamps {
             return None;
@@ -699,7 +702,7 @@ impl BackgroundCacheHandle {
                 pm_engine::raw_decode_cache::DecodePriority::WindowNeighbor,
                 true,
             )?;
-            Arc::new(entry.image.clone())
+            Arc::clone(&entry.image)
         } else {
             let (img, _) = pm_engine::decode::decode_file_with_meta(path)?;
             Arc::new(img)
@@ -731,8 +734,12 @@ impl BackgroundCacheHandle {
                             models.clone(), self.config.backend == crate::Backend::Cpu,
                             self.hub.clone(), pm_render_contract::gpu_budget::GpuPriority::BackgroundPrep, None,
                         );
-                        let fresh = pm_ai::analyzer::NativePhotoAnalyzer::with_provider(models, provider)
-                            .analyze(&decoded)?;
+                        let fresh_res = pm_ai::analyzer::NativePhotoAnalyzer::with_provider(models, provider)
+                            .analyze(&decoded);
+                        let _ = crate::runtime::analysis_models::unload_idle_analysis_models(
+                            &self.hub.gpu_coordinator(),
+                        );
+                        let fresh = fresh_res?;
                         if let Some(store) = self.hub.store() {
                             let _ = pm_ai::analysis_cache::write_to_store(
                                 store,

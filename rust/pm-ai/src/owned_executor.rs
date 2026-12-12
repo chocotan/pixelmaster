@@ -28,18 +28,29 @@ pub fn execute_session(
     let bundle = prepared.bundle;
     let raw = expected_model == TensorModel::RawNindBayer;
     let image = if raw { measure(RawPhase::InputCopy, || input_value(&bundle, 0))? } else { input_value(&bundle, 0)? };
+    let shrink_ro = crate::session::cuda_shrink_run_options()?;
     let outputs = if expected_model == TensorModel::Lama {
         let mask = input_value(&bundle, 1)?;
-        session
-            .run(ort::inputs!["image" => image, "mask" => mask])
-            .map_err(|e| anyhow::anyhow!("owned LaMa run: {e:?}"))?
+        let inputs = ort::inputs!["image" => image, "mask" => mask];
+        match shrink_ro.as_ref() {
+            Some(ro) => session.run_with_options(inputs, ro),
+            None => session.run(inputs),
+        }
+        .map_err(|e| anyhow::anyhow!("owned LaMa run: {e:?}"))?
     } else if raw {
-        measure(RawPhase::OrtRun, || session.run(ort::inputs![image]))
-            .map_err(|e| anyhow::anyhow!("owned model run: {e:?}"))?
+        let inputs = ort::inputs![image];
+        measure(RawPhase::OrtRun, || match shrink_ro.as_ref() {
+            Some(ro) => session.run_with_options(inputs, ro),
+            None => session.run(inputs),
+        })
+        .map_err(|e| anyhow::anyhow!("owned model run: {e:?}"))?
     } else {
-        session
-            .run(ort::inputs![image])
-            .map_err(|e| anyhow::anyhow!("owned model run: {e:?}"))?
+        let inputs = ort::inputs![image];
+        match shrink_ro.as_ref() {
+            Some(ro) => session.run_with_options(inputs, ro),
+            None => session.run(inputs),
+        }
+        .map_err(|e| anyhow::anyhow!("owned model run: {e:?}"))?
     };
     if raw {
         measure(RawPhase::OutputCopy, || collect_outputs(&transaction, outputs))

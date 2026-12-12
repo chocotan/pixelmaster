@@ -49,7 +49,17 @@ pub struct InferenceRun {
 }
 impl InferenceRun {
     pub fn new() -> ort::Result<Self> {
-        let options = Arc::new(RunOptions::new()?);
+        Self::new_with_cuda(None)
+    }
+
+    pub fn new_with_cuda(cuda_device_id: Option<i32>) -> ort::Result<Self> {
+        let mut options = RunOptions::new()?;
+        if std::env::var_os("PM_DISABLE_CUDA_SHRINK").is_none() {
+            if let Some(dev) = cuda_device_id {
+                let _ = options.set("memory.enable_memory_arena_shrinkage", &format!("gpu:{dev}"));
+            }
+        }
+        let options = Arc::new(options);
         let owner = CURRENT.with(|current| current.borrow().clone());
         if let Some(token) = &owner {
             let mut active = token.0.active.lock().unwrap_or_else(|p| p.into_inner());

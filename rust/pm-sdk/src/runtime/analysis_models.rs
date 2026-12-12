@@ -39,6 +39,10 @@ fn global_manager() -> Arc<ModelManager<AnalysisSession>> {
         .clone()
 }
 
+pub(crate) fn unload_idle_analysis_models(gpu: &GlobalGpuBudgetCoordinator) -> usize {
+    global_manager().unload_idle_models(gpu)
+}
+
 pub(crate) struct SharedAnalysisModels {
     directory: PathBuf,
     cpu: bool,

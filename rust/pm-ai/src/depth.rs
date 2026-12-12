@@ -92,14 +92,18 @@ impl DepthEstimator {
         }
         let val = ort::value::Value::from_array(input)
             .map_err(|e| anyhow::anyhow!("depth input: {e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs!["pixel_values" => val])
-            .map_err(|e| anyhow::anyhow!("depth run: {e:?}"))?;
-        let (_, out_val) = outputs.iter().next().context("depth model produced no output")?;
-        let (shape, data) = out_val
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("depth output: {e:?}"))?;
+        let (shape, data) = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs!["pixel_values" => val],
+            |e| anyhow::anyhow!("depth run: {e:?}"),
+            |outputs| {
+                let (_, out_val) = outputs.iter().next().context("depth model produced no output")?;
+                let (shape, data) = out_val
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("depth output: {e:?}"))?;
+                Ok((shape.iter().copied().collect::<Vec<_>>(), data.to_vec()))
+            },
+        )?;
         anyhow::ensure!(shape.len() == 3, "unexpected depth shape {shape:?}");
         let h = shape[1] as u32;
         let w = shape[2] as u32;

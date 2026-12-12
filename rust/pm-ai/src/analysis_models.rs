@@ -179,7 +179,10 @@ impl AnalysisModelKind {
                 .context("analysis execution provider unavailable")?
                 .1
         };
-        let builder = Session::builder()?
+        let builder = crate::session::apply_shared_session_options(
+            Session::builder()?,
+            ep != "cpu",
+        )?
             .with_no_environment_execution_providers()
             .map_err(|e| anyhow::anyhow!("{e:?}"))?
             .with_execution_providers([provider])
@@ -201,6 +204,13 @@ impl AnalysisModelKind {
             });
         }
         let session = ModelLoader::new(source)?.load(builder)?;
+        let shrink_dev = if ep.eq_ignore_ascii_case("cuda") {
+            crate::session::active_cuda_device_id()
+                .filter(|&d| crate::session::ensure_shared_cuda_env_allocator(d))
+        } else {
+            None
+        };
+        crate::session::record_session_cuda_shrink_device(&session, shrink_dev);
         Ok(match self {
             Self::Scrfd => AnalysisModel::Scrfd(Scrfd::from_session(session)),
             Self::Landmark => AnalysisModel::Landmark(Landmark106::from_session(session)),

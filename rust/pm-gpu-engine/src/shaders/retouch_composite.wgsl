@@ -209,7 +209,7 @@ fn composite_patch(@builtin(global_invocation_id) id: vec3u) {
     } else if mode == MODE_BODY_NEUTRAL_GRAY_SAT {
         let bm = select(mask_val, bilerp_s(body_mask_tex, i0, i1, t), (flags & FLAG_HAS_BODY_MASK) != 0u) * feather;
         let twice_m = 2.0 * bm;
-        if twice_m > 0. && deg > 0. {
+        if twice_m > 1e-6 && deg > 0. {
             let ratio = clamp(twice_m * deg, 0., 1.) / clamp(twice_m, 0., 1.);
             out_canon = clamp(canon + (delta_raw * feather) * ratio, vec3f(0.), vec3f(1.));
         }

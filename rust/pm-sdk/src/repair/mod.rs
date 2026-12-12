@@ -102,6 +102,41 @@ impl RepairState {
         self.revision
     }
 
+    /// Canonical digest of active repair ops, invariant across source resets and `importState`.
+    pub fn content_digest(&self) -> [u8; 32] {
+        use sha2::Digest;
+        if self.ops.is_empty() {
+            return [0u8; 32];
+        }
+        let mut h = sha2::Sha256::new();
+        h.update((self.ops.len() as u64).to_le_bytes());
+        for op in &self.ops {
+            match op {
+                RepairOp::Stroke(s) => {
+                    h.update([1u8]);
+                    if let Ok(bytes) = serde_json::to_vec(s) {
+                        h.update((bytes.len() as u64).to_le_bytes());
+                        h.update(&bytes);
+                    }
+                }
+                RepairOp::AiPatches(patches) => {
+                    h.update([2u8]);
+                    h.update((patches.len() as u64).to_le_bytes());
+                    for p in patches {
+                        for c in p.rect_norm {
+                            h.update(c.to_bits().to_le_bytes());
+                        }
+                        h.update(p.width.to_le_bytes());
+                        h.update(p.height.to_le_bytes());
+                        h.update((p.rgba.len() as u64).to_le_bytes());
+                        h.update(&p.rgba);
+                    }
+                }
+            }
+        }
+        h.finalize().into()
+    }
+
     pub fn count(&self) -> usize {
         self.ops.len()
     }
@@ -665,32 +700,58 @@ pub(crate) fn find_best_source_offset_with(w: u32, h: u32, stroke: &RepairStroke
     }
     let search_r = max_span.min(min_dim * 0.22);
 
-    // Precompute ring border samples around target center
-    const ANGLES: usize = 16;
-    const RING_ANGLES: usize = 20;
-    let ring_radii = [1.08 * search_r, 1.38 * search_r];
-    let inner_radii = [0.25 * r, 0.65 * r];
-
-    let mut target_ring = Vec::with_capacity(RING_ANGLES * 2);
-    let mut target_luma_sum = 0.0f32;
-    for &rr in &ring_radii {
-        for a in 0..RING_ANGLES {
-            let ang = (a as f32) * std::f32::consts::TAU / RING_ANGLES as f32;
-            let ox = ang.cos() * rr;
-            let oy = ang.sin() * rr;
-            let c = sample(cx + ox, cy + oy)?;
-            target_luma_sum += c[1].sqrt();
-            target_ring.push((ox, oy, [c[0].sqrt(), c[1].sqrt(), c[2].sqrt()]));
-        }
-    }
-    let target_mean = target_luma_sum / target_ring.len().max(1) as f32;
-
-    // Precompute polyline points in pixel space for self-overlap rejection
+    // Precompute polyline points in pixel space first for contour ring sampling + overlap rejection.
     let stroke_px: Vec<[f32; 2]> = stroke
         .points
         .iter()
         .map(|p| [p[0] * wf, p[1] * hf])
         .collect();
+
+    // Sample border pixels along the dilated polyline contour (falls back cleanly to radial rings for spots).
+    const ANGLES: usize = 16;
+    const RING_ANGLES: usize = 20;
+    let inner_radii = [0.25 * r, 0.65 * r];
+
+    let mut target_ring = Vec::with_capacity(RING_ANGLES * 3);
+    let mut target_luma_sum = 0.0f32;
+    let linear_luma = |c: [f32; 3]| -> f32 { 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] };
+    if stroke_px.len() > 1 {
+        let anchors = 8usize.min(stroke_px.len());
+        let contour_radii = [1.18 * r, 1.48 * r];
+        for i in 0..anchors {
+            let idx = (i * (stroke_px.len() - 1)) / (anchors - 1).max(1);
+            let [ax, ay] = stroke_px[idx];
+            for &rr in &contour_radii {
+                for a in 0..8 {
+                    let ang = (a as f32) * std::f32::consts::TAU / 8.0;
+                    let sx = ax + ang.cos() * rr;
+                    let sy = ay + ang.sin() * rr;
+                    if dist_to_polyline(sx, sy, &stroke_px) < r * 1.06 {
+                        continue;
+                    }
+                    let ox = sx - cx;
+                    let oy = sy - cy;
+                    let c = sample(cx + ox, cy + oy)?;
+                    target_luma_sum += linear_luma(c);
+                    target_ring.push((ox, oy, c));
+                }
+            }
+        }
+    }
+    if target_ring.is_empty() {
+        let ring_radii = [1.08 * search_r, 1.38 * search_r];
+        for &rr in &ring_radii {
+            for a in 0..RING_ANGLES {
+                let ang = (a as f32) * std::f32::consts::TAU / RING_ANGLES as f32;
+                let ox = ang.cos() * rr;
+                let oy = ang.sin() * rr;
+                let c = sample(cx + ox, cy + oy)?;
+                target_luma_sum += linear_luma(c);
+                target_ring.push((ox, oy, c));
+            }
+        }
+    }
+    let target_mean = target_luma_sum / target_ring.len().max(1) as f32;
 
     let mut best_score = f32::INFINITY;
     let mut best_dx = (2.4 * search_r).min(wf * 0.25);
@@ -719,9 +780,9 @@ pub(crate) fn find_best_source_offset_with(w: u32, h: u32, stroke: &RepairStroke
             let mut err = 0.0f32;
             for &(ox, oy, tc) in &target_ring {
                 let sc = sample(sx + ox, sy + oy)?;
-                let d0 = tc[0] - sc[0].sqrt();
-                let d1 = tc[1] - sc[1].sqrt();
-                let d2 = tc[2] - sc[2].sqrt();
+                let d0 = tc[0] - sc[0];
+                let d1 = tc[1] - sc[1];
+                let d2 = tc[2] - sc[2];
                 err += d0 * d0 + d1 * d1 + d2 * d2;
             }
             // Prefer smooth interiors that match target border luminance AND penalize strong
@@ -735,12 +796,12 @@ pub(crate) fn find_best_source_offset_with(w: u32, h: u32, stroke: &RepairStroke
                     let px = sx + bang.cos() * ir;
                     let py = sy + bang.sin() * ir;
                     let sc = sample(px, py)?;
-                    let dl = sc[1].sqrt() - target_mean;
+                    let dl = linear_luma(sc) - target_mean;
                     inner_pen += dl * dl;
                     let sc_x = sample(px + g_step, py)?;
                     let sc_y = sample(px, py + g_step)?;
-                    let gx = sc_x[1] - sc[1];
-                    let gy = sc_y[1] - sc[1];
+                    let gx = linear_luma(sc_x) - linear_luma(sc);
+                    let gy = linear_luma(sc_y) - linear_luma(sc);
                     grad_pen += gx * gx + gy * gy;
                 }
             }

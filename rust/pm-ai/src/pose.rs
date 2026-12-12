@@ -73,19 +73,22 @@ impl PoseEstimator {
         let (input, letterbox) = prepare_input(image);
         let value =
             ort::value::Value::from_array(input).map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![value])
-            .map_err(|error| anyhow::anyhow!("yolov8n pose run: {error:?}"))?;
-        let (_, output) = outputs
-            .iter()
-            .next()
-            .context("yolov8n pose has no output")?;
-        let (shape, data) = output
-            .try_extract_tensor::<f32>()
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let dimensions: Vec<usize> = shape.iter().map(|value| *value as usize).collect();
-        decode_output_with_limit(&dimensions, data, letterbox, max_persons, conf_threshold)
+        crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs![value],
+            |error| anyhow::anyhow!("yolov8n pose run: {error:?}"),
+            |outputs| {
+                let (_, output) = outputs
+                    .iter()
+                    .next()
+                    .context("yolov8n pose has no output")?;
+                let (shape, data) = output
+                    .try_extract_tensor::<f32>()
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                let dimensions: Vec<usize> = shape.iter().map(|value| *value as usize).collect();
+                decode_output_with_limit(&dimensions, data, letterbox, max_persons, conf_threshold)
+            },
+        )
     }
 
     /// Detect COCO-17 poses across the image using lightweight single-pass YOLOv8n-Pose.

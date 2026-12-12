@@ -167,22 +167,25 @@ impl Scrfd {
         }
 
         let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![value])
-            .map_err(|e| anyhow::anyhow!("run: {e:?}"))?;
-        let tensors = outputs
-            .iter()
-            .map(|(_, value)| {
-                let (shape, data) = value
-                    .try_extract_tensor::<f32>()
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-                Ok(ScrfdTensor {
-                    shape: shape.iter().map(|dimension| *dimension as usize).collect(),
-                    values: data.to_vec(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let tensors = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs![value],
+            |e| anyhow::anyhow!("run: {e:?}"),
+            |outputs| {
+                outputs
+                    .iter()
+                    .map(|(_, value)| {
+                        let (shape, data) = value
+                            .try_extract_tensor::<f32>()
+                            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                        Ok(ScrfdTensor {
+                            shape: shape.iter().map(|dimension| *dimension as usize).collect(),
+                            values: data.to_vec(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()
+            },
+        )?;
         let inverse_ratio = 1.0 / ratio;
         decode_scrfd_outputs_with_thresh(
             &tensors,

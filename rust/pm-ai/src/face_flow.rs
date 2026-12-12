@@ -524,18 +524,23 @@ impl FaceSlimFlow {
 
         let value =
             ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs!["image" => value])
-            .map_err(|e| anyhow::anyhow!("face_slim_flow infer failed: {e:?}"))?;
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let channels = shape.get(1).copied().unwrap_or(0) as usize;
+        let (channels, data) = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs!["image" => value],
+            |e| anyhow::anyhow!("face_slim_flow infer failed: {e:?}"),
+            |outputs| {
+                let (shape, data) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let channels = shape.get(1).copied().unwrap_or(0) as usize;
+                let plane = sz * sz;
+                if (channels != 2 && channels != 4) || data.len() < channels * plane {
+                    anyhow::bail!("unexpected face_slim_flow output shape: {shape:?}");
+                }
+                Ok((channels, data.to_vec()))
+            },
+        )?;
         let plane = sz * sz;
-        if (channels != 2 && channels != 4) || data.len() < channels * plane {
-            anyhow::bail!("unexpected face_slim_flow output shape: {shape:?}");
-        }
 
         let mut primary_xy = vec![0.0f32; plane * 2];
         for i in 0..plane {
@@ -655,18 +660,23 @@ impl FaceSmoothFlow {
 
         let value =
             ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs!["rgb_mask" => value])
-            .map_err(|e| anyhow::anyhow!("face_smooth_flow infer failed: {e:?}"))?;
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let channels = shape.get(1).copied().unwrap_or(0) as usize;
+        let data = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs!["rgb_mask" => value],
+            |e| anyhow::anyhow!("face_smooth_flow infer failed: {e:?}"),
+            |outputs| {
+                let (shape, data) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let channels = shape.get(1).copied().unwrap_or(0) as usize;
+                let plane = sz * sz;
+                if channels != 2 || data.len() < 2 * plane {
+                    anyhow::bail!("unexpected face_smooth_flow output shape: {shape:?}");
+                }
+                Ok(data.to_vec())
+            },
+        )?;
         let plane = sz * sz;
-        if channels != 2 || data.len() < 2 * plane {
-            anyhow::bail!("unexpected face_smooth_flow output shape: {shape:?}");
-        }
 
         // Convert normalized image-size displacement units -> 256×256 pixel displacement units.
         let scale = FLOW_SIZE as f32;
@@ -881,18 +891,23 @@ impl BodySlimFlow {
 
         let value =
             ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs!["rgb_mask_skel" => value])
-            .map_err(|e| anyhow::anyhow!("body_slim_flow infer failed: {e:?}"))?;
-        let (shape, data) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let channels = shape.get(1).copied().unwrap_or(0) as usize;
+        let data = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs!["rgb_mask_skel" => value],
+            |e| anyhow::anyhow!("body_slim_flow infer failed: {e:?}"),
+            |outputs| {
+                let (shape, data) = outputs[0]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let channels = shape.get(1).copied().unwrap_or(0) as usize;
+                let plane = sz * sz;
+                if channels != 2 || data.len() < 2 * plane {
+                    anyhow::bail!("unexpected body_slim_flow output shape: {shape:?}");
+                }
+                Ok(data.to_vec())
+            },
+        )?;
         let plane = sz * sz;
-        if channels != 2 || data.len() < 2 * plane {
-            anyhow::bail!("unexpected body_slim_flow output shape: {shape:?}");
-        }
 
         let mut primary_xy = vec![0.0f32; plane * 2];
         for i in 0..plane {

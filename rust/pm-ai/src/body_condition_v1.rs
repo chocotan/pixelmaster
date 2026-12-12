@@ -101,20 +101,23 @@ impl BodyConditionV1 {
         let image =
             TensorRef::from_array_view(([1usize, 3, SIZE, SIZE], prepared.image.as_slice()))
                 .context("body_condition_v1 image tensor")?;
-        let outputs = self
-            .session
-            .run(ort::inputs!["image" => image])
-            .context("body_condition_v1 run")?;
-        ensure!(
-            outputs.len() == 1,
-            "body_condition_v1 requires exactly one output"
-        );
-        let (shape, data) = outputs
-            .get("logits")
-            .context("body_condition_v1 missing logits")?
-            .try_extract_tensor::<f32>()
-            .context("body_condition_v1 logits must be F32")?;
-        BodyConditionPrediction::from_logits(shape, data)
+        crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs!["image" => image],
+            |e| anyhow::anyhow!("body_condition_v1 run: {e:?}"),
+            |outputs| {
+                ensure!(
+                    outputs.len() == 1,
+                    "body_condition_v1 requires exactly one output"
+                );
+                let (shape, data) = outputs
+                    .get("logits")
+                    .context("body_condition_v1 missing logits")?
+                    .try_extract_tensor::<f32>()
+                    .context("body_condition_v1 logits must be F32")?;
+                BodyConditionPrediction::from_logits(shape, data)
+            },
+        )
     }
 }
 

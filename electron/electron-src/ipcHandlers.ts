@@ -67,7 +67,9 @@ export function registerIpc() {
   ipcMain.handle('pm:renderPreview', (_e, req: RenderPreviewRequest) => render.renderPreview(req));
   ipcMain.handle('pm:renderRegion', (_e, req: RenderRegionRequest) => render.renderRegion(req));
   ipcMain.handle('pm:getLocalOverlay', (_e, mask: number, semantic: number, request?: LocalOverlayRequest) => tools.getLocalOverlay(mask, semantic, request));
+  ipcMain.handle('pm:getCustomMaskOverlay', (_e, docJson: string, slot: number, request: LocalOverlayRequest) => tools.getCustomMaskOverlay(docJson, slot, request));
   ipcMain.handle('pm:applyCustomMasks', (_e, docJson: string, cropJson: string | null) => tools.applyCustomMasks(docJson, cropJson));
+  ipcMain.handle('pm:pickCustomMaskSample', (_e, nx: number, ny: number, paramsJson: string) => tools.pickCustomMaskSample(nx, ny, paramsJson));
   ipcMain.handle('pm:exportPhoto', (_e, req: ExportPhotoRequest) => exports.exportPhoto(req));
   ipcMain.handle('pm:export:enqueue', (_e, jobs: ExportJobInput[]) => exports.enqueue(jobs));
   ipcMain.handle('pm:export:cancel', (_e, id: string) => exports.cancel(id));

@@ -93,26 +93,29 @@ impl Landmark106 {
     pub fn infer(&mut self, img: &image::RgbImage, bbox: &[f32; 4]) -> Result<Vec<[f32; 2]>> {
         let (input, m) = prepare_input(img, bbox)?;
         let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![value])
-            .map_err(|e| anyhow::anyhow!("landmark run: {e:?}"))?;
-        let (_, value) = outputs.iter().next().context("no output")?;
-        let (_, data) = value
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        anyhow::ensure!(
-            data.len() == 212 && data.iter().all(|value| value.is_finite()),
-            "unexpected landmark output {}",
-            data.len()
-        );
-        let mut out = Vec::with_capacity(106);
-        for i in 0..106 {
-            let lx = (data[i * 2] + 1.0) * (SIZE as f32 / 2.0);
-            let ly = (data[i * 2 + 1] + 1.0) * (SIZE as f32 / 2.0);
-            out.push(m.inv([lx, ly]));
-        }
-        Ok(out)
+        crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs![value],
+            |e| anyhow::anyhow!("landmark run: {e:?}"),
+            |outputs| {
+                let (_, value) = outputs.iter().next().context("no output")?;
+                let (_, data) = value
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                anyhow::ensure!(
+                    data.len() == 212 && data.iter().all(|value| value.is_finite()),
+                    "unexpected landmark output {}",
+                    data.len()
+                );
+                let mut out = Vec::with_capacity(106);
+                for i in 0..106 {
+                    let lx = (data[i * 2] + 1.0) * (SIZE as f32 / 2.0);
+                    let ly = (data[i * 2 + 1] + 1.0) * (SIZE as f32 / 2.0);
+                    out.push(m.inv([lx, ly]));
+                }
+                Ok(out)
+            },
+        )
     }
 }
 
@@ -150,30 +153,34 @@ impl Landmark194 {
     pub(crate) fn infer_sessions(stage1: &mut Session, stage2: &mut Session, img: &image::RgbImage, bbox: &[f32; 4]) -> Result<Landmark194Output> {
         let (x1, sim1) = prepare_stage1_input(img, bbox)?;
         let val1 = ort::value::Value::from_array(x1).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let out1 = stage1
-            .run(ort::inputs![val1])
-            .map_err(|e| anyhow::anyhow!("landmark142 run: {e:?}"))?;
+        let (coords142, vis_raw, pose_raw) = crate::session::SessionRunExt::run_shrunk(
+            stage1,
+            ort::inputs![val1],
+            |e| anyhow::anyhow!("landmark142 run: {e:?}"),
+            |out1| {
+                let coords142 = extract_f32_vec(out1, "landmarks_142", 0)?;
+                anyhow::ensure!(
+                    coords142.len() == 284 && coords142.iter().all(|v| v.is_finite()),
+                    "unexpected landmarks_142 len {}",
+                    coords142.len()
+                );
 
-        let coords142 = extract_f32_vec(&out1, "landmarks_142", 0)?;
-        anyhow::ensure!(
-            coords142.len() == 284 && coords142.iter().all(|v| v.is_finite()),
-            "unexpected landmarks_142 len {}",
-            coords142.len()
-        );
+                let vis_raw = extract_f32_vec(out1, "visibility_142", 1)?;
+                anyhow::ensure!(
+                    vis_raw.len() == 142 && vis_raw.iter().all(|v| v.is_finite()),
+                    "unexpected visibility_142 len {}",
+                    vis_raw.len()
+                );
 
-        let vis_raw = extract_f32_vec(&out1, "visibility_142", 1)?;
-        anyhow::ensure!(
-            vis_raw.len() == 142 && vis_raw.iter().all(|v| v.is_finite()),
-            "unexpected visibility_142 len {}",
-            vis_raw.len()
-        );
-
-        let pose_raw = extract_f32_vec(&out1, "pose_euler", 2)?;
-        anyhow::ensure!(
-            pose_raw.len() == 3 && pose_raw.iter().all(|v| v.is_finite()),
-            "unexpected pose_euler len {}",
-            pose_raw.len()
-        );
+                let pose_raw = extract_f32_vec(out1, "pose_euler", 2)?;
+                anyhow::ensure!(
+                    pose_raw.len() == 3 && pose_raw.iter().all(|v| v.is_finite()),
+                    "unexpected pose_euler len {}",
+                    pose_raw.len()
+                );
+                Ok((coords142, vis_raw, pose_raw))
+            },
+        )?;
 
         let mut pts142 = Vec::with_capacity(142);
         for i in 0..142 {
@@ -192,15 +199,20 @@ impl Landmark194 {
             .context("degenerate 33-point contour for Umeyama ext52 stage")?;
         let x2 = sample_bilinear_rgb(img, EXT52_SIZE, |ox, oy| sim2.inv([ox, oy]), true);
         let val2 = ort::value::Value::from_array(x2).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let out2 = stage2
-            .run(ort::inputs![val2])
-            .map_err(|e| anyhow::anyhow!("landmark_ext52 run: {e:?}"))?;
-        let ext_raw = extract_f32_vec(&out2, "landmarks_ext52", 0)?;
-        anyhow::ensure!(
-            ext_raw.len() == 104 && ext_raw.iter().all(|v| v.is_finite()),
-            "unexpected landmarks_ext52 len {}",
-            ext_raw.len()
-        );
+        let ext_raw = crate::session::SessionRunExt::run_shrunk(
+            stage2,
+            ort::inputs![val2],
+            |e| anyhow::anyhow!("landmark_ext52 run: {e:?}"),
+            |out2| {
+                let ext_raw = extract_f32_vec(out2, "landmarks_ext52", 0)?;
+                anyhow::ensure!(
+                    ext_raw.len() == 104 && ext_raw.iter().all(|v| v.is_finite()),
+                    "unexpected landmarks_ext52 len {}",
+                    ext_raw.len()
+                );
+                Ok(ext_raw)
+            },
+        )?;
 
         let mut landmarks_194 = Vec::with_capacity(194);
         landmarks_194.extend_from_slice(&pts142);

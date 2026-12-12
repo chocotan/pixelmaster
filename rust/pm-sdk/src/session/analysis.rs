@@ -215,8 +215,12 @@ impl Session {
                 pm_render_contract::gpu_budget::GpuPriority::Foreground,
                 Some((job.cancel.clone(), job.stamp_token.clone())),
             );
-            let fresh = NativePhotoAnalyzer::with_provider(&job.models, provider)
-                .analyze(&job.decoded)?;
+            let fresh_res = NativePhotoAnalyzer::with_provider(&job.models, provider)
+                .analyze(&job.decoded);
+            let _ = crate::runtime::analysis_models::unload_idle_analysis_models(
+                &job.cache_hub.gpu_coordinator(),
+            );
+            let fresh = fresh_res?;
             job.cancel.check_stamp(&job.stamp_token)?;
             fresh
         };

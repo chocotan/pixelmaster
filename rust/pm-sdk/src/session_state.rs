@@ -25,6 +25,7 @@ pub(crate) struct LoadedDocument {
     pub analysis: Option<Arc<PhotoAnalysis>>,
     pub analysis_payload_key: Option<String>,
     pub analysis_contract: Option<crate::execution::InstalledAnalysisContract>,
+    pub last_crop: Option<pm_engine::crop::CropSettings>,
 }
 
 /// Capacity-bounded LRU cache for decoded photos so switching back and forth between
@@ -180,6 +181,7 @@ impl LoadedDocument {
         self.analysis = None;
         self.analysis_payload_key = None;
         self.analysis_contract = None;
+        self.last_crop = None;
     }
 
     pub fn source_dimensions(&self) -> Result<(u32, u32)> {
@@ -344,10 +346,10 @@ impl ManualToolsState {
         let (mut pad_l, mut pad_t, mut pad_r, mut pad_b) = (0u32, 0u32, 0u32, 0u32);
         if self.repair.is_active() {
             let (rl, rt, rr, rb) = self.repair.padding_for_region(ox, oy, w, h, full_w, full_h);
-            pad_l = pad_l.max(rl.min(896));
-            pad_t = pad_t.max(rt.min(896));
-            pad_r = pad_r.max(rr.min(896));
-            pad_b = pad_b.max(rb.min(896));
+            pad_l = pad_l.max(rl.min(2048));
+            pad_t = pad_t.max(rt.min(2048));
+            pad_r = pad_r.max(rr.min(2048));
+            pad_b = pad_b.max(rb.min(2048));
         }
         if self.liquify.is_active() {
             let (max_du, max_dv) = self.liquify.max_displacement_uv();

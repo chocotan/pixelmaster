@@ -225,8 +225,8 @@ export function useRenderPipeline({
 
   useEffect(() => () => ctrl.dispose(), [ctrl]);
 
-  const invalidateRecipeCaches = useCallback(() => {
-    ctrl.invalidateRecipeCaches();
+  const invalidateRecipeCaches = useCallback((bumpGeometry = true) => {
+    ctrl.invalidateRecipeCaches(bumpGeometry);
   }, [ctrl]);
 
   const invalidateRenderPipeline = useCallback((nextPhotoPath?: string | null, editedCacheEligible = true) => {

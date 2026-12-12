@@ -170,8 +170,12 @@ export const api = {
   }) => ipcRenderer.invoke('pm:renderRegion', req),
   getLocalOverlay: (mask: number, semantic: number, request?: LocalOverlayRequest) =>
     ipcRenderer.invoke('pm:getLocalOverlay', mask, semantic, request),
+  getCustomMaskOverlay: (docJson: string, slot: number, request: LocalOverlayRequest) =>
+    ipcRenderer.invoke('pm:getCustomMaskOverlay', docJson, slot, request),
   applyCustomMasks: (docJson: string, cropJson: string | null) =>
     ipcRenderer.invoke('pm:applyCustomMasks', docJson, cropJson),
+  pickCustomMaskSample: (nx: number, ny: number, paramsJson: string) =>
+    ipcRenderer.invoke('pm:pickCustomMaskSample', nx, ny, paramsJson),
   applyRemove: (opJson: string) => ipcRenderer.invoke('pm:applyRemove', opJson),
   liquifyCommand: (cmdJson: string) => ipcRenderer.invoke('pm:liquifyCommand', cmdJson),
   liquifyFreezeOverlay: (request: LocalOverlayRequest) => ipcRenderer.invoke('pm:liquifyFreezeOverlay', request),

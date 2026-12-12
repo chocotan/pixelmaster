@@ -82,20 +82,25 @@ impl LamaInpaint {
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
         let mask_value = ort::value::Value::from_array(mask_input)
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs!["image" => image_value, "mask" => mask_value])
-            .map_err(|error| anyhow::anyhow!("LaMa run: {error:?}"))?;
-        let (_, output) = outputs.iter().next().context("LaMa model has no output")?;
-        let (shape, data) = output
-            .try_extract_tensor::<f32>()
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let dimensions: Vec<usize> = shape.iter().map(|value| *value as usize).collect();
-        anyhow::ensure!(
-            dimensions == [1, 3, SIZE as usize, SIZE as usize],
-            "unexpected LaMa output {dimensions:?}"
-        );
-        let prediction_512 = output_to_rgb(data);
+        let (dimensions, data) = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs!["image" => image_value, "mask" => mask_value],
+            |error| anyhow::anyhow!("LaMa run: {error:?}"),
+            |outputs| {
+                let (_, output) = outputs.iter().next().context("LaMa model has no output")?;
+                let (shape, data) = output
+                    .try_extract_tensor::<f32>()
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                let dimensions: Vec<usize> = shape.iter().map(|value| *value as usize).collect();
+                anyhow::ensure!(
+                    dimensions == [1, 3, SIZE as usize, SIZE as usize],
+                    "unexpected LaMa output {dimensions:?}"
+                );
+                Ok((dimensions, data.to_vec()))
+            },
+        )?;
+        let _ = dimensions;
+        let prediction_512 = output_to_rgb(&data);
         let prediction =
             restore_prediction(&prediction_512, image.width(), image.height(), transform);
         Ok(compose_patch_outward(

@@ -22,8 +22,7 @@ impl Session {
         let backend = self.engine.as_ref().map(|e| e.backend_identity().backend.as_str());
         let encoding = self.doc.decoded.as_ref().map(|d| (&d.format, d.as_shot_wb.as_ref()));
         let fields = serde_json::to_vec(&(source, analysis, masks, self.doc.dcp_content_sha256,
-            &self.doc.raw_color_meta, encoding, self.doc.remove_ops_digest, device, backend,
-            self.tools.liquify.revision(), self.tools.repair.revision()))?;
+            &self.doc.raw_color_meta, encoding, self.doc.remove_ops_digest, device, backend))?;
         Ok(execution::ArtifactKey::new("render/l1-material-scope", 1, &[&fields]))
     }
 
@@ -41,7 +40,7 @@ impl Session {
         let encoding = self.doc.decoded.as_ref().map(|d| (&d.format, d.as_shot_wb.as_ref()));
         let fields = serde_json::to_vec(&(source, analysis, masks, self.doc.dcp_content_sha256,
             &self.doc.raw_color_meta, encoding, self.doc.remove_ops_digest, models, device, backend,
-            self.tools.liquify.revision(), self.tools.repair.revision()))?;
+            self.tools.liquify.content_digest(), self.tools.repair.content_digest()))?;
         Ok(execution::ArtifactKey::new("render/material-scope", 1, &[&fields]))
     }
 
@@ -58,8 +57,7 @@ impl Session {
         let backend = self.engine.as_ref().map(|e| e.backend_identity().backend.as_str());
         let encoding = self.doc.decoded.as_ref().map(|d| (&d.format, d.as_shot_wb.as_ref()));
         let fields = serde_json::to_vec(&(source, analysis, masks, self.doc.dcp_content_sha256,
-            &self.doc.raw_color_meta, encoding, self.doc.remove_ops_digest, models, device, backend,
-            self.tools.liquify.revision(), self.tools.repair.revision()))?;
+            &self.doc.raw_color_meta, encoding, self.doc.remove_ops_digest, models, device, backend))?;
         Ok(execution::ArtifactKey::new("render/preview-material-scope", 1, &[&fields]))
     }
 

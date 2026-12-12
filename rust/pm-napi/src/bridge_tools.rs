@@ -145,4 +145,43 @@ impl PixelMasterBridge {
             )
         })
     }
+
+    #[napi]
+    pub fn get_custom_mask_overlay(
+        &self,
+        document_json: String,
+        slot: u32,
+        params_json: String,
+        source_path: Option<String>,
+    ) -> AsyncTask<SessionTask<Option<LocalOverlayOutput>>> {
+        self.with_session(move |s| {
+            let params = parse_params(&params_json)?;
+            let frame = s.custom_mask_overlay_for_params(
+                &document_json,
+                slot.min(7) as u8,
+                &params,
+                source_path.as_deref().map(std::path::Path::new),
+            )?;
+            Ok(frame.map(|f| LocalOverlayOutput {
+                width: f.width,
+                height: f.height,
+                rgba: f.rgba.into(),
+                params_json: Some(params_json),
+            }))
+        })
+    }
+
+    #[napi]
+    pub fn pick_custom_mask_sample(
+        &self,
+        nx: f64,
+        ny: f64,
+        params_json: String,
+    ) -> AsyncTask<SessionTask<Vec<f64>>> {
+        self.with_session(move |s| {
+            let params = parse_params(&params_json)?;
+            let sample = s.pick_custom_mask_sample(nx, ny, &params)?;
+            Ok(sample.into_iter().map(f64::from).collect())
+        })
+    }
 }

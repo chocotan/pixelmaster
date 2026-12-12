@@ -95,19 +95,23 @@ impl FaceParser {
             }
         }
         let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![value])
-            .map_err(|e| anyhow::anyhow!("segnext22 run: {e:?}"))?;
-        let (_, value) = outputs.iter().next().context("segnext22 has no output")?;
-        let (shape, data) = value
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let dims: Vec<usize> = shape.iter().map(|dim| *dim as usize).collect();
-        anyhow::ensure!(
-            dims.len() == 4 && dims[0] == 1 && dims[1] == CLASSES,
-            "unexpected segnext22 output {dims:?}"
-        );
+        let (dims, data) = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs![value],
+            |e| anyhow::anyhow!("segnext22 run: {e:?}"),
+            |outputs| {
+                let (_, value) = outputs.iter().next().context("segnext22 has no output")?;
+                let (shape, data) = value
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let dims: Vec<usize> = shape.iter().map(|dim| *dim as usize).collect();
+                anyhow::ensure!(
+                    dims.len() == 4 && dims[0] == 1 && dims[1] == CLASSES,
+                    "unexpected segnext22 output {dims:?}"
+                );
+                Ok((dims, data.to_vec()))
+            },
+        )?;
         let (height, width) = (dims[2], dims[3]);
         let plane = width * height;
         let mut soft_parts = vec![[0u8; SOFT_PARTS]; plane];

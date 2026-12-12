@@ -3,9 +3,9 @@ import type { LocalOverlayRequest } from '../renderProtocol';
 import type { NativeBridge, TraceOperation, WithBridgeReset } from './ControllerPorts';
 
 type ToolsBridge = Pick<NativeBridge,
-  'getLocalOverlay' | 'applyCustomMasks' | 'applyRemoveOperation' | 'liquifyCommand' |
+  'getLocalOverlay' | 'getCustomMaskOverlay' | 'applyCustomMasks' | 'applyRemoveOperation' | 'liquifyCommand' |
   'liquifyFreezeOverlay' | 'liquifyWarpGrid' | 'repairCommand' |
-  'aiRemoveCommand' | 'autoStraighten' | 'autoPerspective' | 'pickPointColor'>;
+  'aiRemoveCommand' | 'autoStraighten' | 'autoPerspective' | 'pickPointColor' | 'pickCustomMaskSample'>;
 export interface ToolsControllerPorts {
   withBridgeReset: WithBridgeReset<ToolsBridge>;
   traceOp: TraceOperation;
@@ -31,6 +31,37 @@ export class ToolsController {
         };
       },
       () => ({ mask, semantic }),
+    );
+  }
+
+  getCustomMaskOverlay(docJson: string, slot: number, request: LocalOverlayRequest) {
+    return this.ports.traceOp(
+      'MASK', 'get_custom_mask_overlay',
+      async () => {
+        const out = await this.ports.withBridgeReset((b) =>
+          b.getCustomMaskOverlay?.(docJson, slot, request.paramsJson, request.sourcePath),
+        );
+        if (!out) return null;
+        if (out.paramsJson !== request.paramsJson) {
+          throw new Error('Native custom overlay did not confirm the requested projection parameters');
+        }
+        return {
+          width: out.width,
+          height: out.height,
+          rgba: bufferToUint8Array(out.rgba),
+          photoEpoch: request.photoEpoch,
+          recipeRevision: request.recipeRevision,
+          geometryRevision: request.geometryRevision,
+          paramsJson: out.paramsJson,
+        };
+      },
+      () => ({ slot }),
+    );
+  }
+
+  pickCustomMaskSample(nx: number, ny: number, paramsJson: string) {
+    return this.ports.traceOp('MASK', 'pick_custom_mask_sample', () =>
+      this.ports.withBridgeReset((b) => b.pickCustomMaskSample?.(nx, ny, paramsJson) ?? Promise.resolve([0.5, 0.5, 0.5, 0.5])),
     );
   }
 

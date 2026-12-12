@@ -14,7 +14,7 @@ use pm_cache::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -107,7 +107,7 @@ impl RawDecodeManifest {
 
 #[derive(Clone, Debug)]
 pub struct DecodedWithMeta {
-    pub image: DecodedImage,
+    pub image: Arc<DecodedImage>,
     pub raw_meta: Option<RawColorMeta>,
     pub source_sha256: [u8; 32],
 }
@@ -283,9 +283,10 @@ pub struct RawDecodeCoordinator {
     spool_dir: PathBuf,
     token_cache: VerifiedSourceTokenCache,
     flights: SingleFlight<RawDecodeKey, DecodedWithMeta>,
+    pending_persists: Arc<Mutex<HashMap<RawDecodeKey, Arc<DecodedWithMeta>>>>,
     bg_raw_gate: ConcurrencySlot,
     bg_sha_gate: ConcurrencySlot,
-    compress_gate: ConcurrencySlot,
+    compress_gate: Arc<ConcurrencySlot>,
     active_window_keys: Mutex<HashSet<RawDecodeKey>>,
 }
 
@@ -297,9 +298,10 @@ impl RawDecodeCoordinator {
             spool_dir,
             token_cache: VerifiedSourceTokenCache::default(),
             flights: SingleFlight::new(),
+            pending_persists: Arc::new(Mutex::new(HashMap::new())),
             bg_raw_gate: ConcurrencySlot::new(1),
             bg_sha_gate: ConcurrencySlot::new(1),
-            compress_gate: ConcurrencySlot::new(2),
+            compress_gate: Arc::new(ConcurrencySlot::new(2)),
             active_window_keys: Mutex::new(HashSet::new()),
         }
     }
@@ -356,6 +358,17 @@ impl RawDecodeCoordinator {
         key: &RawDecodeKey,
         require_raw_color_meta: bool,
     ) -> Result<Option<DecodedWithMeta>> {
+        if let Some(pending) = self
+            .pending_persists
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(key)
+            .cloned()
+        {
+            if !require_raw_color_meta || pending.raw_meta.is_some() {
+                return Ok(Some((*pending).clone()));
+            }
+        }
         let Some(blob) = self.store.get_blob(&key.blob_key(), MAX_DECODED_RAW_BYTES)? else {
             return Ok(None);
         };
@@ -390,7 +403,7 @@ impl RawDecodeCoordinator {
         };
 
         Ok(Some(DecodedWithMeta {
-            image: DecodedImage {
+            image: Arc::new(DecodedImage {
                 width: manifest.width,
                 height: manifest.height,
                 pixels_f16,
@@ -398,7 +411,7 @@ impl RawDecodeCoordinator {
                 as_shot_wb: manifest.as_shot_wb,
                 format: manifest.format,
                 exif: manifest.exif,
-            },
+            }),
             raw_meta: manifest.raw_color_meta,
             source_sha256: manifest.source_sha256,
         }))
@@ -489,14 +502,49 @@ impl RawDecodeCoordinator {
                     }
 
                     let val = Arc::new(DecodedWithMeta {
-                        image: decoded,
+                        image: Arc::new(decoded),
                         raw_meta: meta.clone(),
                         source_sha256: token_before.source_sha256,
                     });
 
                     if persist_to_disk && route == "libraw" {
-                        self.persist_raw_and_pyramid(&key, &val, held_by_export)?;
-                        prod.mark_durable_ready();
+                        if priority == DecodePriority::Foreground && !held_by_export {
+                            self.pending_persists
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(key.clone(), Arc::clone(&val));
+                            let store = Arc::clone(&self.store);
+                            let compress_gate = Arc::clone(&self.compress_gate);
+                            let pending_persists = Arc::clone(&self.pending_persists);
+                            let key_bg = key.clone();
+                            let val_bg = Arc::clone(&val);
+                            let spawned = std::thread::Builder::new()
+                                .name("pm-raw-persist".into())
+                                .spawn(move || {
+                                    let _ = Self::persist_raw_and_pyramid_with(
+                                        &store,
+                                        &compress_gate,
+                                        &key_bg,
+                                        &val_bg,
+                                        false,
+                                    );
+                                    pending_persists
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .remove(&key_bg);
+                                });
+                            if spawned.is_err() {
+                                self.persist_raw_and_pyramid(&key, &val, held_by_export)?;
+                                self.pending_persists
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .remove(&key);
+                                prod.mark_durable_ready();
+                            }
+                        } else {
+                            self.persist_raw_and_pyramid(&key, &val, held_by_export)?;
+                            prod.mark_durable_ready();
+                        }
                     }
                     Ok(val)
                 })();
@@ -533,6 +581,16 @@ impl RawDecodeCoordinator {
         val: &DecodedWithMeta,
         held_by_export: bool,
     ) -> Result<()> {
+        Self::persist_raw_and_pyramid_with(&self.store, &self.compress_gate, key, val, held_by_export)
+    }
+
+    fn persist_raw_and_pyramid_with(
+        store: &CacheStore,
+        compress_gate: &ConcurrencySlot,
+        key: &RawDecodeKey,
+        val: &DecodedWithMeta,
+        held_by_export: bool,
+    ) -> Result<()> {
         let Some(meta) = &val.raw_meta else {
             return Ok(());
         };
@@ -540,7 +598,7 @@ impl RawDecodeCoordinator {
             .ok()
             .map(|_| 1u32)
             .unwrap_or(1);
-        let _c = self.compress_gate.acquire();
+        let _c = compress_gate.acquire();
         let stripped = strip_constant_libraw_alpha_f16(&val.image.pixels_f16);
         let alpha_stripped = stripped.is_some();
         let payload = stripped.as_deref().unwrap_or(&val.image.pixels_f16);
@@ -573,7 +631,7 @@ impl RawDecodeCoordinator {
             PinLevel::SoftProject
         };
         let blob_key = key.blob_key();
-        let _ = self.store.put_blob(PutBlobRequest {
+        let _ = store.put_blob(PutBlobRequest {
             blob_key: &blob_key,
             partition: CachePartition::RawFixedDecode,
             manifest_bytes: &manifest_bytes,
@@ -597,7 +655,7 @@ impl RawDecodeCoordinator {
                 };
                 let key_hex: String = val.source_sha256.iter().map(|b| format!("{b:02x}")).collect();
                 let p_key = format!("origpyr-{key_hex}-{edge}");
-                let _ = self.store.put_blob(PutBlobRequest {
+                let _ = store.put_blob(PutBlobRequest {
                     blob_key: &p_key,
                     partition: CachePartition::OriginalPyramidAndThumbs,
                     manifest_bytes: &serde_json::to_vec(&p_manifest)?,

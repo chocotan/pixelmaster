@@ -51,27 +51,29 @@ impl SkinRetoucher {
         let detection_input = aligned_input(roi, DETECTION_SIZE, true);
         let detection_value = ort::value::Value::from_array(detection_input)
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let outputs = self
-            .detection
-            .run(ort::inputs!["image" => detection_value])
-            .map_err(|error| anyhow::anyhow!("retouch detection: {error:?}"))?;
-        let (_, output) = outputs
-            .iter()
-            .next()
-            .context("retouch detection has no output")?;
-        let (shape, logits) = output
-            .try_extract_tensor::<f32>()
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        anyhow::ensure!(
-            shape
-                .iter()
-                .map(|value| *value as usize)
-                .collect::<Vec<_>>()
-                == [1, 1, DETECTION_SIZE, DETECTION_SIZE],
-            "unexpected retouch detection output"
-        );
-        let keep = detection_keep_mask(logits, width, height);
-        drop(outputs);
+        let keep = crate::session::SessionRunExt::run_shrunk(
+            &mut self.detection,
+            ort::inputs!["image" => detection_value],
+            |error| anyhow::anyhow!("retouch detection: {error:?}"),
+            |outputs| {
+                let (_, output) = outputs
+                    .iter()
+                    .next()
+                    .context("retouch detection has no output")?;
+                let (shape, logits) = output
+                    .try_extract_tensor::<f32>()
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                anyhow::ensure!(
+                    shape
+                        .iter()
+                        .map(|value| *value as usize)
+                        .collect::<Vec<_>>()
+                        == [1, 1, DETECTION_SIZE, DETECTION_SIZE],
+                    "unexpected retouch detection output"
+                );
+                Ok(detection_keep_mask(logits, width, height))
+            },
+        )?;
 
         let mut local = vec![0.0f32; width * height * 3];
         let rows = height.div_ceil(PATCH_CORE);
@@ -104,25 +106,29 @@ impl SkinRetoucher {
                     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
                 let keep_value = ort::value::Value::from_array(keep_input)
                     .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-                let outputs = self
-                    .inpainting
-                    .run(ort::inputs!["retained" => retained_value, "keep_mask" => keep_value])
-                    .map_err(|error| anyhow::anyhow!("retouch inpainting: {error:?}"))?;
-                let (_, output) = outputs
-                    .iter()
-                    .next()
-                    .context("retouch inpainting has no output")?;
-                let (shape, repair) = output
-                    .try_extract_tensor::<f32>()
-                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-                anyhow::ensure!(
-                    shape
-                        .iter()
-                        .map(|value| *value as usize)
-                        .collect::<Vec<_>>()
-                        == [1, 3, PATCH_SIZE, PATCH_SIZE],
-                    "unexpected retouch inpainting output"
-                );
+                let repair = crate::session::SessionRunExt::run_shrunk(
+                    &mut self.inpainting,
+                    ort::inputs!["retained" => retained_value, "keep_mask" => keep_value],
+                    |error| anyhow::anyhow!("retouch inpainting: {error:?}"),
+                    |outputs| {
+                        let (_, output) = outputs
+                            .iter()
+                            .next()
+                            .context("retouch inpainting has no output")?;
+                        let (shape, repair) = output
+                            .try_extract_tensor::<f32>()
+                            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                        anyhow::ensure!(
+                            shape
+                                .iter()
+                                .map(|value| *value as usize)
+                                .collect::<Vec<_>>()
+                                == [1, 3, PATCH_SIZE, PATCH_SIZE],
+                            "unexpected retouch inpainting output"
+                        );
+                        Ok(repair.to_vec())
+                    },
+                )?;
                 let repair_plane = PATCH_SIZE * PATCH_SIZE;
                 for y in 0..PATCH_CORE.min(height - row * PATCH_CORE) {
                     for x in 0..PATCH_CORE.min(width - column * PATCH_CORE) {
@@ -152,22 +158,25 @@ impl SkinRetoucher {
         });
         let abpn_value = ort::value::Value::from_array(abpn_input)
             .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        let outputs = self
-            .abpn
-            .run(ort::inputs!["image" => abpn_value])
-            .map_err(|error| anyhow::anyhow!("retouch ABPN: {error:?}"))?;
-        let (_, output) = outputs
-            .iter()
-            .next()
-            .context("retouch ABPN has no output")?;
-        let (shape, mg) = output
-            .try_extract_tensor::<f32>()
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        anyhow::ensure!(
-            shape.iter().map(|v| *v as usize).collect::<Vec<_>>() == [1, 3, ABPN_SIZE, ABPN_SIZE],
-            "unexpected retouch ABPN output"
-        );
-        Ok(apply_curve_map(&local, width, height, mg))
+        crate::session::SessionRunExt::run_shrunk(
+            &mut self.abpn,
+            ort::inputs!["image" => abpn_value],
+            |error| anyhow::anyhow!("retouch ABPN: {error:?}"),
+            |outputs| {
+                let (_, output) = outputs
+                    .iter()
+                    .next()
+                    .context("retouch ABPN has no output")?;
+                let (shape, mg) = output
+                    .try_extract_tensor::<f32>()
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                anyhow::ensure!(
+                    shape.iter().map(|v| *v as usize).collect::<Vec<_>>() == [1, 3, ABPN_SIZE, ABPN_SIZE],
+                    "unexpected retouch ABPN output"
+                );
+                Ok(apply_curve_map(&local, width, height, mg))
+            },
+        )
     }
 }
 

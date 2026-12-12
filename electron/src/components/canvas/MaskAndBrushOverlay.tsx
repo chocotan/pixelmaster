@@ -1,20 +1,39 @@
 import React from 'react';
-import type { CanvasToolMode } from '../../types/editor';
+import type { CanvasToolMode, CropSettings } from '../../types/editor';
 import type { EditorUiState } from '../../state/editorUiState';
-import type { CustomMaskUiState } from '../../state/customMasks';
+import {
+  sourceBrushRadiusToDisplay,
+  sourceLinearToDisplay,
+  sourceRadialToDisplay,
+  sourceStrokePointsToDisplay,
+  type CustomMaskUiState,
+} from '../../state/customMasks';
 import type { RepairStrokePayload } from '../../services/nativeClient';
 import type { LiveGpuWarpGrid } from './webglRenderer';
 import { LiquifyMeshOverlay } from './LiquifyMeshOverlay';
 
+export type MaskHandleKind =
+  | 'linear-start'
+  | 'linear-end'
+  | 'linear-mid'
+  | 'radial-center'
+  | 'radial-right'
+  | 'radial-left'
+  | 'radial-top'
+  | 'radial-bottom';
+
 export type MaskDragState =
-  | { kind: 'brush'; points: Array<[number, number]> }
-  | { kind: 'linear'; start: [number, number]; end: [number, number] }
-  | { kind: 'radial'; center: [number, number]; edge: [number, number] }
+  | { kind: 'brush'; points: Array<[number, number]>; altKey?: boolean }
+  | { kind: 'linear'; start: [number, number]; end: [number, number]; altKey?: boolean }
+  | { kind: 'radial'; center: [number, number]; edge: [number, number]; altKey?: boolean }
   | null;
 
 interface BrushAndMaskOverlayProps {
   frameWidth: number;
   frameHeight: number;
+  sourceSize: { width: number; height: number };
+  crop: CropSettings;
+  localModeActive?: boolean;
   canvasTool: CanvasToolMode;
   editorUi: EditorUiState;
   liquifyRadiusNorm: number;
@@ -31,12 +50,17 @@ interface BrushAndMaskOverlayProps {
   customMaskUi: CustomMaskUiState;
   maskDrag: MaskDragState;
   maskHover: [number, number] | null;
+  onStartMaskHandleDrag?: (compIdx: number, handle: MaskHandleKind, e: React.MouseEvent) => void;
+  onFlipLinearGradient?: (compIdx: number) => void;
 }
 
 export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.memo(
   ({
     frameWidth,
     frameHeight,
+    sourceSize,
+    crop,
+    localModeActive = false,
     canvasTool,
     editorUi,
     liquifyRadiusNorm,
@@ -53,6 +77,8 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
     customMaskUi,
     maskDrag,
     maskHover,
+    onStartMaskHandleDrag,
+    onFlipLinearGradient,
   }) => {
     const svgW = frameWidth;
     const svgH = frameHeight;
@@ -60,12 +86,13 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
     const repairPath = repairDrag ?? pendingRepairStroke;
 
     const showBrush = canvasTool === 'liquify' || canvasTool === 'remove';
-    const showMask =
-      maskDrawArmed ||
-      (customMaskUi.overlay &&
-        (customMaskUi.areaScope === 'custom' ||
-          (customMaskUi.areaScope === 'other' && customMaskUi.otherTarget !== 'bg')) &&
-        customMaskUi.selectedSlot !== null);
+    const hasActiveCustomSlot =
+      (customMaskUi.areaScope === 'custom' ||
+        (customMaskUi.areaScope === 'other' && customMaskUi.otherTarget !== 'bg')) &&
+      customMaskUi.selectedSlot !== null &&
+      customMaskUi.active[customMaskUi.selectedSlot];
+    const showHandles = localModeActive && canvasTool === 'none' && hasActiveCustomSlot;
+    const showMask = maskDrawArmed || showHandles || (customMaskUi.overlay && hasActiveCustomSlot);
 
     if (!showBrush && !showMask) return null;
 
@@ -99,18 +126,41 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
             viewBox={`0 0 ${svgW} ${svgH}`}
             className="absolute inset-0 w-full h-full pointer-events-none"
           >
-            {canvasTool === 'remove' && repairPath && repairPath.points.length > 0 && (
-                <path
-                  d={repairPath.points
-                    .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt[0] * svgW} ${pt[1] * svgH}`)
-                    .join(' ')}
-                  fill="none"
-                  stroke="rgba(238, 43, 91, 0.28)"
-                  strokeWidth={Math.max(2, repairRadiusNorm * 2 * minEdge)}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                />
-              )}
+            {canvasTool === 'remove' && repairPath && repairPath.points.length > 0 && (() => {
+              const strokeOffset =
+                'offset' in repairPath
+                  ? repairPath.offset
+                  : 'sourceOffset' in repairPath
+                    ? repairPath.sourceOffset
+                    : undefined;
+              return (
+                <g>
+                  {strokeOffset && (
+                    <path
+                      d={repairPath.points
+                        .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${(pt[0] + strokeOffset[0]) * svgW} ${(pt[1] + strokeOffset[1]) * svgH}`)
+                        .join(' ')}
+                      fill="none"
+                      stroke="rgba(56, 217, 245, 0.32)"
+                      strokeWidth={Math.max(2, repairRadiusNorm * 2 * minEdge)}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      strokeDasharray={`${unitStroke * 4} ${unitStroke * 3}`}
+                    />
+                  )}
+                  <path
+                    d={repairPath.points
+                      .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt[0] * svgW} ${pt[1] * svgH}`)
+                      .join(' ')}
+                    fill="none"
+                    stroke="rgba(238, 43, 91, 0.34)"
+                    strokeWidth={Math.max(2, repairRadiusNorm * 2 * minEdge)}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </g>
+              );
+            })()}
             {canvasTool === 'remove' && editorUi.repairShowGuides && liveSourcePt && (
               <g>
                 {toolHover && (
@@ -191,9 +241,12 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                     : '#FFFFFF';
                 const innerR = isLiquify
                   ? Math.max(2, outerR * (0.22 + 0.68 * (editorUi.liquifyPressure / 100)))
-                  : editorUi.repairDensity < 95
-                    ? Math.max(2, outerR * (0.25 + 0.72 * (editorUi.repairDensity / 100)))
-                    : 0;
+                  : (() => {
+                      const repairFeather = Math.max(0.05, 1 - editorUi.repairDensity / 100);
+                      return editorUi.repairDensity < 95
+                        ? Math.max(2, outerR * (1 - repairFeather * 0.85))
+                        : 0;
+                    })();
                 const crossLen = Math.max(3, Math.min(outerR * 0.28, unitStroke * 4.5));
                 const modeGlyph = isSourcePickMode
                   ? '⊕'
@@ -319,14 +372,16 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
             viewBox={`0 0 ${svgW} ${svgH}`}
             className="absolute inset-0 w-full h-full pointer-events-none"
           >
-            {customMaskUi.overlay &&
+            {hasActiveCustomSlot &&
               customMaskUi.selectedSlot !== null &&
               customMaskUi.document.slots[customMaskUi.selectedSlot]?.components.map((comp, idx) => {
                 const g = comp.geometry;
                 const fill =
-                  comp.operation === 'subtract' ? 'rgba(40, 120, 255, 0.25)' : 'rgba(255, 64, 96, 0.35)';
-                if (g.kind === 'brush') {
-                  const d = g.points
+                  comp.operation === 'subtract' ? 'rgba(40, 120, 255, 0.25)' : 'rgba(255, 64, 96, 0.28)';
+                if (g.kind === 'brush' && customMaskUi.overlay) {
+                  const pts = sourceStrokePointsToDisplay(g.points, sourceSize, crop);
+                  const strokeR = sourceBrushRadiusToDisplay(g.radius, sourceSize, crop);
+                  const d = pts
                     .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt[0] * svgW} ${pt[1] * svgH}`)
                     .join(' ');
                   return (
@@ -334,50 +389,232 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                       key={idx}
                       d={d}
                       fill="none"
-                      stroke={fill}
-                      strokeWidth={Math.max(4, g.radius * 2 * minEdge)}
+                      stroke="rgba(255, 255, 255, 0.22)"
+                      strokeWidth={Math.max(4, strokeR * 2 * minEdge)}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
                   );
                 }
-                if (g.kind === 'radial') {
+                if (g.kind === 'radial' && showHandles) {
+                  const rad = sourceRadialToDisplay(g.center, g.radii, sourceSize, crop);
+                  const cx = rad.center[0] * svgW;
+                  const cy = rad.center[1] * svgH;
+                  const rx = Math.max(ptR * 2, rad.radii[0] * svgW);
+                  const ry = Math.max(ptR * 2, rad.radii[1] * svgH);
+                  const innerFactor = Math.max(0.05, 1 - g.feather);
+                  const handleR = Math.max(ptR * 1.1, 5);
                   return (
                     <g key={idx}>
                       <ellipse
-                        cx={g.center[0] * svgW}
-                        cy={g.center[1] * svgH}
-                        rx={g.radii[0] * svgW}
-                        ry={g.radii[1] * svgH}
+                        cx={cx}
+                        cy={cy}
+                        rx={rx}
+                        ry={ry}
                         fill="none"
                         stroke="rgba(0, 0, 0, 0.55)"
                         strokeWidth={maskUnitStroke * 2.1}
                       />
                       <ellipse
-                        cx={g.center[0] * svgW}
-                        cy={g.center[1] * svgH}
-                        rx={g.radii[0] * svgW}
-                        ry={g.radii[1] * svgH}
-                        fill={fill}
-                        stroke="rgba(255, 255, 255, 0.9)"
+                        cx={cx}
+                        cy={cy}
+                        rx={rx}
+                        ry={ry}
+                        fill={customMaskUi.overlay ? fill : 'none'}
+                        stroke="rgba(255, 255, 255, 0.92)"
                         strokeWidth={maskUnitStroke}
                       />
+                      {g.feather > 0.04 && (
+                        <ellipse
+                          cx={cx}
+                          cy={cy}
+                          rx={rx * innerFactor}
+                          ry={ry * innerFactor}
+                          fill="none"
+                          stroke="rgba(255, 255, 255, 0.55)"
+                          strokeWidth={maskUnitStroke * 0.75}
+                          strokeDasharray={`${ptR} ${ptR * 0.8}`}
+                        />
+                      )}
+                      {onStartMaskHandleDrag && (
+                        <>
+                          <circle
+                            cx={cx}
+                            cy={cy}
+                            r={handleR * 1.15}
+                            fill="#EE2B5B"
+                            stroke="#FFFFFF"
+                            strokeWidth={maskUnitStroke}
+                            className="pointer-events-auto cursor-move"
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              onStartMaskHandleDrag(idx, 'radial-center', e);
+                            }}
+                          />
+                          {(
+                            [
+                              ['radial-left', cx - rx, cy],
+                              ['radial-right', cx + rx, cy],
+                              ['radial-top', cx, cy - ry],
+                              ['radial-bottom', cx, cy + ry],
+                            ] as const
+                          ).map(([kind, hx, hy]) => (
+                            <circle
+                              key={kind}
+                              cx={hx}
+                              cy={hy}
+                              r={handleR}
+                              fill="#FFFFFF"
+                              stroke="#EE2B5B"
+                              strokeWidth={maskUnitStroke}
+                              className="pointer-events-auto cursor-grab"
+                              onMouseDown={(e) => {
+                                e.stopPropagation();
+                                onStartMaskHandleDrag(idx, kind, e);
+                              }}
+                            />
+                          ))}
+                        </>
+                      )}
                     </g>
                   );
                 }
-                if (g.kind === 'linear') {
+                if (g.kind === 'linear' && showHandles) {
+                  const lin = sourceLinearToDisplay(g.start, g.end, sourceSize, crop);
+                  const x1 = lin.start[0] * svgW;
+                  const y1 = lin.start[1] * svgH;
+                  const x2 = lin.end[0] * svgW;
+                  const y2 = lin.end[1] * svgH;
+                  const mx = (x1 + x2) * 0.5;
+                  const my = (y1 + y2) * 0.5;
+                  const dx = x2 - x1;
+                  const dy = y2 - y1;
+                  const len = Math.max(1, Math.hypot(dx, dy));
+                  const nxPerp = (-dy / len) * Math.max(minEdge * 0.14, 48);
+                  const nyPerp = (dx / len) * Math.max(minEdge * 0.14, 48);
+                  const halfFeather = g.feather * 0.5;
+                  const f1x = mx - dx * halfFeather;
+                  const f1y = my - dy * halfFeather;
+                  const f2x = mx + dx * halfFeather;
+                  const f2y = my + dy * halfFeather;
+                  const handleR = Math.max(ptR * 1.15, 5);
                   return (
                     <g key={idx}>
+                      {g.feather > 0.02 && (
+                        <>
+                          <line
+                            x1={f1x - nxPerp}
+                            y1={f1y - nyPerp}
+                            x2={f1x + nxPerp}
+                            y2={f1y + nyPerp}
+                            stroke="rgba(255,255,255,0.55)"
+                            strokeWidth={maskUnitStroke * 0.85}
+                            strokeDasharray={`${ptR * 0.9} ${ptR * 0.7}`}
+                          />
+                          <line
+                            x1={f2x - nxPerp}
+                            y1={f2y - nyPerp}
+                            x2={f2x + nxPerp}
+                            y2={f2y + nyPerp}
+                            stroke="rgba(255,255,255,0.55)"
+                            strokeWidth={maskUnitStroke * 0.85}
+                            strokeDasharray={`${ptR * 0.9} ${ptR * 0.7}`}
+                          />
+                        </>
+                      )}
                       <line
-                        x1={g.start[0] * svgW}
-                        y1={g.start[1] * svgH}
-                        x2={g.end[0] * svgW}
-                        y2={g.end[1] * svgH}
-                        stroke="#EE2B5B"
-                        strokeWidth={maskUnitStroke * 1.3}
+                        x1={x1}
+                        y1={y1}
+                        x2={x2}
+                        y2={y2}
+                        stroke="rgba(0,0,0,0.55)"
+                        strokeWidth={maskUnitStroke * 2.2}
                       />
-                      <circle cx={g.start[0] * svgW} cy={g.start[1] * svgH} r={ptR} fill="#FFFFFF" stroke="#EE2B5B" strokeWidth={maskUnitStroke} />
-                      <circle cx={g.end[0] * svgW} cy={g.end[1] * svgH} r={ptR} fill="#EE2B5B" stroke="#FFFFFF" strokeWidth={maskUnitStroke} />
+                      <line
+                        x1={x1}
+                        y1={y1}
+                        x2={x2}
+                        y2={y2}
+                        stroke="#EE2B5B"
+                        strokeWidth={maskUnitStroke * 1.25}
+                      />
+                      {onStartMaskHandleDrag ? (
+                        <>
+                          <circle
+                            cx={x1}
+                            cy={y1}
+                            r={handleR}
+                            fill="#EE2B5B"
+                            stroke="#FFFFFF"
+                            strokeWidth={maskUnitStroke}
+                            className="pointer-events-auto cursor-grab"
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              onStartMaskHandleDrag(idx, 'linear-start', e);
+                            }}
+                          />
+                          <circle
+                            cx={mx}
+                            cy={my}
+                            r={handleR * 1.15}
+                            fill="rgba(24,24,27,0.9)"
+                            stroke="#FFFFFF"
+                            strokeWidth={maskUnitStroke}
+                            className="pointer-events-auto cursor-move"
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              onStartMaskHandleDrag(idx, 'linear-mid', e);
+                            }}
+                          />
+                          <circle
+                            cx={x2}
+                            cy={y2}
+                            r={handleR}
+                            fill="#FFFFFF"
+                            stroke="#EE2B5B"
+                            strokeWidth={maskUnitStroke}
+                            className="pointer-events-auto cursor-grab"
+                            onMouseDown={(e) => {
+                              e.stopPropagation();
+                              onStartMaskHandleDrag(idx, 'linear-end', e);
+                            }}
+                          />
+                          {onFlipLinearGradient && (
+                            <g
+                              className="pointer-events-auto cursor-pointer"
+                              onMouseDown={(e) => {
+                                e.stopPropagation();
+                                onFlipLinearGradient(idx);
+                              }}
+                            >
+                              <circle
+                                cx={mx + maskUnitStroke * 12}
+                                cy={my - maskUnitStroke * 12}
+                                r={handleR * 1.1}
+                                fill="rgba(18, 18, 22, 0.85)"
+                                stroke="rgba(255,255,255,0.8)"
+                                strokeWidth={maskUnitStroke * 0.75}
+                              />
+                              <text
+                                x={mx + maskUnitStroke * 12}
+                                y={my - maskUnitStroke * 12}
+                                fill="#FFFFFF"
+                                fontSize={Math.max(10, handleR * 1.5)}
+                                fontWeight={700}
+                                textAnchor="middle"
+                                dominantBaseline="central"
+                              >
+                                ⇄
+                              </text>
+                            </g>
+                          )}
+                        </>
+                      ) : (
+                        <>
+                          <circle cx={x1} cy={y1} r={ptR} fill="#FFFFFF" stroke="#EE2B5B" strokeWidth={maskUnitStroke} />
+                          <circle cx={x2} cy={y2} r={ptR} fill="#EE2B5B" stroke="#FFFFFF" strokeWidth={maskUnitStroke} />
+                        </>
+                      )}
                     </g>
                   );
                 }
@@ -390,7 +627,11 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
                   .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt[0] * svgW} ${pt[1] * svgH}`)
                   .join(' ')}
                 fill="none"
-                stroke="rgba(238, 43, 91, 0.55)"
+                stroke={
+                  (maskDrag.altKey ? customMaskUi.operation !== 'subtract' : customMaskUi.operation === 'subtract')
+                    ? 'rgba(56, 148, 255, 0.5)'
+                    : 'rgba(238, 43, 91, 0.55)'
+                }
                 strokeWidth={Math.max(4, customMaskUi.brushRadius * 2 * minEdge)}
                 strokeLinecap="round"
                 strokeLinejoin="round"
@@ -445,26 +686,62 @@ export const MaskAndBrushOverlay: React.FC<BrushAndMaskOverlayProps> = React.mem
               </g>
             )}
 
-            {maskDrawArmed && customMaskUi.armedTool === 'brush' && maskHover && (
-              <g>
-                <circle
-                  cx={maskHover[0] * svgW}
-                  cy={maskHover[1] * svgH}
-                  r={Math.max(4, customMaskUi.brushRadius * minEdge)}
-                  fill="none"
-                  stroke="rgba(0, 0, 0, 0.55)"
-                  strokeWidth={maskUnitStroke * 2.1}
-                />
-                <circle
-                  cx={maskHover[0] * svgW}
-                  cy={maskHover[1] * svgH}
-                  r={Math.max(4, customMaskUi.brushRadius * minEdge)}
-                  fill="none"
-                  stroke="#FFFFFF"
-                  strokeWidth={maskUnitStroke}
-                />
-              </g>
-            )}
+            {maskDrawArmed && customMaskUi.armedTool === 'brush' && maskHover && (() => {
+              const cx = maskHover[0] * svgW;
+              const cy = maskHover[1] * svgH;
+              const outerR = Math.max(4, customMaskUi.brushRadius * minEdge);
+              const innerR = outerR * Math.max(0.08, 1 - customMaskUi.feather * 0.85);
+              const isSub = altPressed
+                ? customMaskUi.operation !== 'subtract'
+                : customMaskUi.operation === 'subtract';
+              const strokeCol = isSub ? '#38BDF8' : '#FFFFFF';
+              return (
+                <g>
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={outerR}
+                    fill="none"
+                    stroke="rgba(0, 0, 0, 0.55)"
+                    strokeWidth={maskUnitStroke * 2.1}
+                  />
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={outerR}
+                    fill="none"
+                    stroke={strokeCol}
+                    strokeWidth={maskUnitStroke}
+                  />
+                  {innerR >= 4 && innerR < outerR - maskUnitStroke * 2 && (
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={innerR}
+                      fill="none"
+                      stroke={strokeCol}
+                      strokeOpacity={0.55}
+                      strokeWidth={maskUnitStroke * 0.75}
+                      strokeDasharray={`${maskUnitStroke * 3} ${maskUnitStroke * 2.5}`}
+                    />
+                  )}
+                  <text
+                    x={cx}
+                    y={cy}
+                    fill={strokeCol}
+                    stroke="rgba(0,0,0,0.75)"
+                    strokeWidth={maskUnitStroke * 0.9}
+                    paintOrder="stroke"
+                    fontSize={Math.max(11, maskUnitStroke * 5.5)}
+                    fontWeight={700}
+                    textAnchor="middle"
+                    dominantBaseline="central"
+                  >
+                    {isSub ? '−' : '+'}
+                  </text>
+                </g>
+              );
+            })()}
           </svg>
         )}
       </>

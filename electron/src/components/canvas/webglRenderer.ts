@@ -14,6 +14,13 @@ export interface LiveGpuColorDelta {
   baseVibrance: number; liveVibrance: number; baseSaturation: number; liveSaturation: number; vignette: number;
 }
 export interface LiveGpuWarpGrid { width: number; height: number; data: Float32Array; version?: number; }
+export interface ClonePreviewParams {
+  hover: [number, number];
+  offset: [number, number];
+  radius: number;
+  feather: number;
+  opacity: number;
+}
 export interface GlTexBuffer {
   tex: WebGLTexture; w: number; h: number; rgbaLength: number; lastRef: Uint8Array | null; lastDigest?: string;
 }
@@ -77,7 +84,7 @@ export function initWebGl2(canvas: HTMLCanvasElement): GlState | null {
   for (const [unit, name] of ROLES.entries())
     gl.uniform1i(gl.getUniformLocation(program, `u_${name}`), unit);
   for (const name of ['viewportCss', 'imgRectCss', 'bgColor', 'compareMode', 'splitPos', 'hasAfter', 'afterRect',
-    'hasNeutral', 'neutralRect', 'hasUncropped', 'hasOverlay', 'cropEditing']) uniforms[name] = gl.getUniformLocation(program, `u_${name}`);
+    'hasNeutral', 'neutralRect', 'hasUncropped', 'hasOverlay', 'cropEditing', 'clonePreview', 'cloneSource']) uniforms[name] = gl.getUniformLocation(program, `u_${name}`);
   return { gl, program, vao, ...slots, afterFallback: null, uniforms };
 }
 export function disposeViewportGl(state: GlState): void {
@@ -113,6 +120,7 @@ export interface DrawSnapshotOptions {
   computedImgRect: { left: number; top: number; width: number; height: number } | null; zoom: number;
   target?: { version: { photoEpoch: number; geometryRevision: number; viewportSeq?: number }; targetDensity: number };
   fallbackAfter?: TextureSlotState | null;
+  clonePreview?: ClonePreviewParams | null;
 }
 export interface ViewportDrawTimings { texUploadMs: number; glDrawMs: number; sources: readonly object[]; }
 function normalizedRect(slot: TextureSlotState | null): [number, number, number, number] {
@@ -261,6 +269,14 @@ export function drawPresentedSnapshot(opts: DrawSnapshotOptions): ViewportDrawTi
     gl.uniform1i(u.hasNeutral, neutral ? 1 : 0); gl.uniform4f(u.neutralRect, ...normalizedRect(neutral));
     gl.uniform1i(u.hasUncropped, uncropped ? 1 : 0); gl.uniform1i(u.cropEditing, cropEditing ? 1 : 0);
     gl.uniform1i(u.hasOverlay, overlay ? 1 : 0);
+    if (!cropEditing && compare !== 'before' && opts.clonePreview && opts.clonePreview.radius > 0 && opts.clonePreview.opacity > 0) {
+      const cp = opts.clonePreview;
+      gl.uniform4f(u.clonePreview, cp.hover[0], cp.hover[1], cp.radius, cp.opacity);
+      gl.uniform3f(u.cloneSource, cp.offset[0], cp.offset[1], cp.feather);
+    } else {
+      gl.uniform4f(u.clonePreview, 0, 0, 0, 0);
+      gl.uniform3f(u.cloneSource, 0, 0, 0);
+    }
     const light = typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light';
     gl.uniform3f(u.bgColor, ...(light ? [0.902, 0.902, 0.925] : [0.0706, 0.0706, 0.0784]) as [number, number, number]);
     const started = performance.now(); gl.disable(gl.SCISSOR_TEST); gl.disable(gl.BLEND); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);

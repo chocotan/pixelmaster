@@ -29,6 +29,8 @@ uniform vec4 u_neutralRect;
 uniform int u_hasUncropped;
 uniform int u_hasOverlay;
 uniform int u_cropEditing;
+uniform vec4 u_clonePreview;
+uniform vec3 u_cloneSource;
 
 bool insideUv(vec2 uv) {
   return all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0)));
@@ -76,6 +78,21 @@ void main() {
   bool available;
   vec2 baseUv;
   vec4 color = samplePhoto(imgUv, available, baseUv);
+  if (available && u_cropEditing == 0 && u_clonePreview.z > 0.0 && u_clonePreview.w > 0.0 && u_hasAfter == 1) {
+    vec2 dCss = (imgUv - u_clonePreview.xy) * u_imgRectCss.zw;
+    float rPx = u_clonePreview.z * max(min(u_imgRectCss.z, u_imgRectCss.w), 1.0);
+    float distNorm = length(dCss) / max(rPx, 1e-3);
+    if (distNorm <= 1.0) {
+      vec2 srcImgUv = imgUv + u_cloneSource.xy;
+      vec2 srcTexUv = (srcImgUv - u_afterRect.xy) / max(u_afterRect.zw, vec2(1e-6));
+      if (insideUv(srcTexUv)) {
+        vec4 srcCol = sampleBilinearAligned(u_after, srcTexUv);
+        float innerEdge = max(0.0, 1.0 - clamp(u_cloneSource.z, 0.0, 0.98));
+        float radial = 1.0 - smoothstep(innerEdge, 1.0, distNorm);
+        color.rgb = mix(color.rgb, srcCol.rgb, clamp(radial * u_clonePreview.w, 0.0, 1.0));
+      }
+    }
+  }
   if (available && u_hasOverlay == 1 && u_cropEditing == 0) {
     vec2 uv = imgUv;
     if (insideUv(uv)) {

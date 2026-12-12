@@ -1,11 +1,15 @@
 import React, { useState } from 'react';
 import {
+  ArrowLeftRight,
   Brush,
+  Check,
   Circle,
+  Copy,
   Eye,
   EyeOff,
   Layers,
   Minus,
+  Pencil,
   Pipette,
   Plus,
   Sliders,
@@ -17,12 +21,14 @@ import {
 } from 'lucide-react';
 import type { AdjustParams, AiAnalysisSummary, CurveBank } from '../../types/editor';
 import {
+  type CustomMaskComponent,
   type CustomMaskGeometry,
   type CustomMaskOperation,
   type CustomMaskToolKind,
   type CustomMaskUiState,
   describeComponent,
   describeRecordName,
+  linearRgbToCss,
   listActiveAiMaskRecords,
   LOCAL_FIELD_KEYS,
   readRecordValues,
@@ -31,6 +37,7 @@ import {
   EDITOR_OTHER_TARGETS,
   EDITOR_SINGLE_FACE_SEMANTICS,
 } from '../../state/customMasks';
+import type { PersistMaskOptions } from '../../hooks/useLocalMasks';
 import { ResetSlider, EditorSwitch } from '../ResetSlider';
 import { LocalMaskLayersView } from './LocalMaskLayersView';
 import { LocalMaskAdjustPanel } from './LocalMaskAdjustPanel';
@@ -49,7 +56,12 @@ interface LocalMaskSectionProps {
   onPreviewAiMaskOverlay: (
     target: { kind: 'ai'; personSlot: number; semanticId: number } | { kind: 'bg' } | null,
   ) => void;
-  onUpdateCustomMaskUi: (updater: (prev: CustomMaskUiState) => CustomMaskUiState, applyToEngine?: boolean) => void;
+  onPreviewCustomMaskOverlay: (slotIdx: number | null) => void;
+  onUpdateCustomMaskUi: (
+    updater: (prev: CustomMaskUiState) => CustomMaskUiState,
+    applyToEngine?: boolean,
+    persistOpts?: PersistMaskOptions,
+  ) => void;
   onLocalFieldChange: (
     record: number,
     key: (typeof LOCAL_FIELD_KEYS)[number],
@@ -66,6 +78,15 @@ interface LocalMaskSectionProps {
   onCreateCustomSlot: (initialTool: CustomMaskToolKind) => void;
   onDeleteCustomSlot: (slot: number) => void;
   onDeleteCustomComponent: (slot: number, compIdx: number) => void;
+  onUpdateCustomComponent: (
+    slot: number,
+    compIdx: number,
+    updater: (comp: CustomMaskComponent) => CustomMaskComponent,
+    commit?: boolean,
+  ) => void;
+  onDuplicateCustomSlot: (slot: number, invertCopy?: boolean) => void;
+  onConvertAiToCustom: (aiRecord: number) => void;
+  onRenameCustomSlot: (slot: number, name: string) => void;
   onCommitDirectGeometry: (slot: number, geometry: CustomMaskGeometry) => void;
   onLocalCurveChange: (record: number, nextBank: CurveBank, commit: boolean) => void;
   onToggleOverlay: (show: boolean) => void;
@@ -92,6 +113,7 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
   onBackToFull,
   onRunAiAnalysis,
   onPreviewAiMaskOverlay,
+  onPreviewCustomMaskOverlay,
   onUpdateCustomMaskUi,
   onLocalFieldChange,
   onLocalHslChange,
@@ -102,12 +124,18 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
   onCreateCustomSlot,
   onDeleteCustomSlot,
   onDeleteCustomComponent,
+  onUpdateCustomComponent,
+  onDuplicateCustomSlot,
+  onConvertAiToCustom,
+  onRenameCustomSlot,
   onCommitDirectGeometry,
   onLocalCurveChange,
   onToggleOverlay,
 }) => {
   const [semanticAddPerson, setSemanticAddPerson] = useState(0);
   const [semanticAddPart, setSemanticAddPart] = useState(3);
+  const [editingSlotName, setEditingSlotName] = useState(false);
+  const [draftSlotName, setDraftSlotName] = useState('');
 
   const { record, ltMask, ltSemantic } = resolveActiveLocalRecord(customMaskUi);
   const activeValues = record !== null ? readRecordValues(params, record) : null;
@@ -135,12 +163,17 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
         customMaskUi={customMaskUi}
         onBackToFull={onBackToFull}
         onPreviewAiMaskOverlay={onPreviewAiMaskOverlay}
+        onPreviewCustomMaskOverlay={onPreviewCustomMaskOverlay}
         onUpdateCustomMaskUi={onUpdateCustomMaskUi}
+        onToggleOverlay={onToggleOverlay}
         onResetRecord={onResetRecord}
         onDeleteAllMasks={onDeleteAllMasks}
         onSelectAiScope={onSelectAiScope}
         onSelectOtherTarget={onSelectOtherTarget}
         onDeleteCustomSlot={onDeleteCustomSlot}
+        onDuplicateCustomSlot={onDuplicateCustomSlot}
+        onConvertAiToCustom={onConvertAiToCustom}
+        onRenameCustomSlot={onRenameCustomSlot}
       />
     );
   }
@@ -454,9 +487,63 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
               {currentSlot && selectedSlot !== null && (
                 <div className="rounded-lg bg-pm-surface-1 border border-pm-border p-2.5 space-y-2">
                   {/* Slot Header Controls */}
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="font-medium text-white">{customMaskUi.names[selectedSlot]}</span>
-                    <div className="flex items-center gap-2">
+                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                    {editingSlotName ? (
+                      <div className="flex-1 flex items-center gap-1 min-w-0">
+                        <input
+                          type="text"
+                          value={draftSlotName}
+                          autoFocus
+                          onChange={(e) => setDraftSlotName(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              onRenameCustomSlot(selectedSlot, draftSlotName);
+                              setEditingSlotName(false);
+                            } else if (e.key === 'Escape') {
+                              setEditingSlotName(false);
+                            }
+                          }}
+                          onBlur={() => {
+                            onRenameCustomSlot(selectedSlot, draftSlotName);
+                            setEditingSlotName(false);
+                          }}
+                          className="flex-1 min-w-0 h-5 px-1.5 rounded bg-pm-stage border border-pm-accent text-[11px] text-white outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onRenameCustomSlot(selectedSlot, draftSlotName);
+                            setEditingSlotName(false);
+                          }}
+                          className="text-pm-accent"
+                          title="保存名称"
+                        >
+                          <Check className="w-3 h-3" />
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onDoubleClick={() => {
+                          setDraftSlotName(customMaskUi.names[selectedSlot]);
+                          setEditingSlotName(true);
+                        }}
+                        className="flex items-center gap-1 font-medium text-white truncate hover:text-pm-accent"
+                        title="双击重命名"
+                      >
+                        <span className="truncate">{customMaskUi.names[selectedSlot]}</span>
+                        <Pencil className="w-2.5 h-2.5 text-pm-text-3 shrink-0" />
+                      </button>
+                    )}
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => onDuplicateCustomSlot(selectedSlot, false)}
+                        className="text-pm-text-2 hover:text-white"
+                        title="复制蒙版图层"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                      </button>
                       <button
                         type="button"
                         onClick={() =>
@@ -506,11 +593,17 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                     defaultValue={100}
                     unit="%"
                     onChange={(v, commit) =>
-                      onUpdateCustomMaskUi((p) => {
-                        const nextSlots = [...p.document.slots] as typeof p.document.slots;
-                        nextSlots[selectedSlot] = { ...nextSlots[selectedSlot], amount: v / 100 };
-                        return { ...p, document: { ...p.document, slots: nextSlots } };
-                      }, commit)
+                      onUpdateCustomMaskUi(
+                        (p) => {
+                          const nextSlots = [...p.document.slots] as typeof p.document.slots;
+                          nextSlots[selectedSlot] = { ...nextSlots[selectedSlot], amount: v / 100 };
+                          return { ...p, document: { ...p.document, slots: nextSlots } };
+                        },
+                        true,
+                        commit
+                          ? { sync: true, historyLabel: '调整蒙版不透明度', mergeField: 'customMaskAmount' }
+                          : false,
+                      )
                     }
                   />
 
@@ -668,6 +761,9 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                         defaultValue={50}
                         onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, feather: v / 100 }), false)}
                       />
+                      <div className="text-[10px] text-pm-accent">
+                        点击左侧照片吸取目标亮度范围，或滑块微调后添加
+                      </div>
                       <button
                         type="button"
                         onClick={() =>
@@ -686,29 +782,53 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                     </div>
                   )}
 
-                  {customMaskUi.armedTool === 'color-range' && (
-                    <div className="pt-1 border-t border-pm-border space-y-0.5">
-                      <ResetSlider
-                        label="颜色容差"
-                        value={Math.round(customMaskUi.colorTolerance * 100)}
-                        min={1}
-                        max={100}
-                        step={1}
-                        defaultValue={25}
-                        onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, colorTolerance: v / 100 }), false)}
-                      />
-                      <ResetSlider
-                        label="羽化"
-                        value={Math.round(customMaskUi.feather * 100)}
-                        min={0}
-                        max={100}
-                        step={1}
-                        defaultValue={50}
-                        onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, feather: v / 100 }), false)}
-                      />
-                      <div className="text-[10px] text-pm-accent">点击左侧照片画布直接吸取目标颜色范围</div>
-                    </div>
-                  )}
+                  {customMaskUi.armedTool === 'color-range' && (() => {
+                    const latestColorComp = [...currentSlot.components]
+                      .reverse()
+                      .find((c) => c.geometry.kind === 'color-range');
+                    const swatchRgb =
+                      customMaskUi.pickedRgb ??
+                      (latestColorComp?.geometry.kind === 'color-range'
+                        ? latestColorComp.geometry.rgb
+                        : null);
+                    return (
+                      <div className="pt-1 border-t border-pm-border space-y-1">
+                        {swatchRgb && (
+                          <div className="flex items-center justify-between text-[10px] text-pm-text-2 px-1 py-0.5 rounded bg-pm-surface-2 border border-pm-border">
+                            <span>已取样目标色</span>
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className="inline-block w-5 h-3.5 rounded border border-white/40"
+                                style={{ backgroundColor: linearRgbToCss(swatchRgb) }}
+                              />
+                              <span className="tabular-nums text-[9px] text-pm-text-muted">
+                                {swatchRgb.map((c) => c.toFixed(2)).join(', ')}
+                              </span>
+                            </div>
+                          </div>
+                        )}
+                        <ResetSlider
+                          label="颜色容差"
+                          value={Math.round(customMaskUi.colorTolerance * 100)}
+                          min={1}
+                          max={100}
+                          step={1}
+                          defaultValue={25}
+                          onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, colorTolerance: v / 100 }), false)}
+                        />
+                        <ResetSlider
+                          label="羽化"
+                          value={Math.round(customMaskUi.feather * 100)}
+                          min={0}
+                          max={100}
+                          step={1}
+                          defaultValue={50}
+                          onChange={(v) => onUpdateCustomMaskUi((p) => ({ ...p, feather: v / 100 }), false)}
+                        />
+                        <div className="text-[10px] text-pm-accent">点击左侧照片画布吸取线性目标颜色范围</div>
+                      </div>
+                    );
+                  })()}
 
                   {customMaskUi.armedTool === 'semantic' && (
                     <div className="pt-1 border-t border-pm-border space-y-1.5">
@@ -768,15 +888,44 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
                           key={idx}
                           className="flex items-center justify-between px-2 py-1 rounded bg-pm-surface-2 border border-pm-border text-[10px] text-pm-text-1"
                         >
-                          <span className="truncate">{describeComponent(comp)}</span>
-                          <button
-                            type="button"
-                            onClick={() => onDeleteCustomComponent(selectedSlot, idx)}
-                            className="text-pm-text-muted hover:text-pm-accent ml-1 shrink-0"
-                            title="移除组件"
-                          >
-                            <Minus className="w-3 h-3" />
-                          </button>
+                          <span className="truncate flex-1">{describeComponent(comp)}</span>
+                          <div className="flex items-center gap-1 ml-1 shrink-0">
+                            {comp.geometry.kind === 'linear' && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateCustomComponent(
+                                    selectedSlot,
+                                    idx,
+                                    (c) =>
+                                      c.geometry.kind === 'linear'
+                                        ? {
+                                            ...c,
+                                            geometry: {
+                                              ...c.geometry,
+                                              start: c.geometry.end,
+                                              end: c.geometry.start,
+                                            },
+                                          }
+                                        : c,
+                                    true,
+                                  )
+                                }
+                                className="text-pm-text-muted hover:text-white"
+                                title="反转渐变方向"
+                              >
+                                <ArrowLeftRight className="w-3 h-3" />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => onDeleteCustomComponent(selectedSlot, idx)}
+                              className="text-pm-text-muted hover:text-pm-accent"
+                              title="移除组件"
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -859,6 +1008,8 @@ export const LocalMaskSection: React.FC<LocalMaskSectionProps> = ({
               return (
                 <div
                   key={`chip-custom-${slotIdx}`}
+                  onMouseEnter={() => onPreviewCustomMaskOverlay(slotIdx)}
+                  onMouseLeave={() => onPreviewCustomMaskOverlay(null)}
                   className={`flex items-center rounded border text-[10px] ${
                     sel
                       ? 'border-pm-accent bg-pm-accent-soft text-white'

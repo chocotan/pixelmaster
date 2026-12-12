@@ -77,6 +77,7 @@ const L2_COMPOSED_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const REGION_CACHE_LIMIT: usize = 16;
 const FEATURE_DELTA_CACHE_LIMIT: usize = 64;
 const TILED_BLOCK_CACHE_LIMIT: usize = 64;
+const RAM_TILED_STAGE_MAX_BYTES: usize = 224 * 1024 * 1024;
 const DELTA_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 #[cfg(test)]
@@ -168,6 +169,18 @@ pub(super) struct TiledBlockKey {
     pub(super) upstream: Vec<u32>,
     pub(super) gx: u32,
     pub(super) gy: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RamTiledStageKey {
+    pub(super) geom_key: String,
+    pub(super) slot: usize,
+    pub(super) stage: usize,
+    pub(super) upstream: Vec<u32>,
+    pub(super) x: u32,
+    pub(super) y: u32,
+    pub(super) width: u32,
+    pub(super) height: u32,
 }
 
 /// Approximate endpoints must never be promoted to settled/exact materials.
@@ -325,6 +338,9 @@ pub(crate) struct RetouchRuntime {
     pub(super) raw_wrinkles_512: HashMap<u64, Vec<f32>>,
     pub(super) tiled_block_cache: HashMap<TiledBlockKey, std::sync::Arc<Vec<f32>>>,
     pub(super) tiled_block_order: std::collections::VecDeque<TiledBlockKey>,
+    pub(super) ram_tiled_stage_cache: HashMap<RamTiledStageKey, std::sync::Arc<Vec<f32>>>,
+    pub(super) ram_tiled_stage_order: std::collections::VecDeque<RamTiledStageKey>,
+    pub(super) ram_tiled_stage_bytes: usize,
     pub(super) draft_l1_l2_cache: Option<DraftL1L2Cache>,
     stage_coverages: HashMap<String, [Option<pm_render_contract::StageCoverage>; COUNT]>,
     l1_snapshots: HashMap<String, AdjustParams>,
@@ -357,6 +373,9 @@ impl RetouchRuntime {
             raw_wrinkles_512: HashMap::new(),
             tiled_block_cache: HashMap::new(),
             tiled_block_order: std::collections::VecDeque::new(),
+            ram_tiled_stage_cache: HashMap::new(),
+            ram_tiled_stage_order: std::collections::VecDeque::new(),
+            ram_tiled_stage_bytes: 0,
             draft_l1_l2_cache: None,
             stage_coverages: HashMap::new(),
             l1_snapshots: HashMap::new(),
@@ -512,6 +531,15 @@ impl RetouchRuntime {
         self.partial_feature_deltas.retain(|k, _| !affected[k.stage]);
         self.tiled_block_cache.retain(|k, _| !affected[k.stage]);
         self.tiled_block_order.retain(|k| !affected[k.stage]);
+        self.ram_tiled_stage_cache.retain(|k, v| {
+            let keep = !affected[k.stage];
+            if !keep {
+                self.ram_tiled_stage_bytes =
+                    self.ram_tiled_stage_bytes.saturating_sub(v.len().saturating_mul(4));
+            }
+            keep
+        });
+        self.ram_tiled_stage_order.retain(|k| !affected[k.stage]);
         if registry::is_wrinkle_v2_stage(stage) {
             self.raw_wrinkles_512.clear();
         }
@@ -540,6 +568,9 @@ impl RetouchRuntime {
         self.feature_delta_order.clear();
         self.tiled_block_cache.clear();
         self.tiled_block_order.clear();
+        self.ram_tiled_stage_cache.clear();
+        self.ram_tiled_stage_order.clear();
+        self.ram_tiled_stage_bytes = 0;
         self.draft_l1_l2_cache = None;
         self.stage_coverages.clear();
         self.l1_snapshots.clear();
@@ -765,6 +796,40 @@ impl RetouchRuntime {
         while self.tiled_block_cache.len() > TILED_BLOCK_CACHE_LIMIT {
             if let Some(evict) = self.tiled_block_order.pop_front() {
                 self.tiled_block_cache.remove(&evict);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn get_ram_tiled_stage(&mut self, key: &RamTiledStageKey) -> Option<std::sync::Arc<Vec<f32>>> {
+        let hit = self.ram_tiled_stage_cache.get(key).cloned()?;
+        if let Some(pos) = self.ram_tiled_stage_order.iter().position(|k| k == key) {
+            self.ram_tiled_stage_order.remove(pos);
+            self.ram_tiled_stage_order.push_back(key.clone());
+        }
+        Some(hit)
+    }
+
+    pub(super) fn insert_ram_tiled_stage(&mut self, key: RamTiledStageKey, data: std::sync::Arc<Vec<f32>>) {
+        let bytes = data.len().saturating_mul(4);
+        if bytes == 0 || bytes > RAM_TILED_STAGE_MAX_BYTES {
+            return;
+        }
+        if let Some(prev) = self.ram_tiled_stage_cache.remove(&key) {
+            self.ram_tiled_stage_bytes =
+                self.ram_tiled_stage_bytes.saturating_sub(prev.len().saturating_mul(4));
+            self.ram_tiled_stage_order.retain(|k| k != &key);
+        }
+        self.ram_tiled_stage_order.push_back(key.clone());
+        self.ram_tiled_stage_cache.insert(key, data);
+        self.ram_tiled_stage_bytes = self.ram_tiled_stage_bytes.saturating_add(bytes);
+        while self.ram_tiled_stage_bytes > RAM_TILED_STAGE_MAX_BYTES {
+            if let Some(evict) = self.ram_tiled_stage_order.pop_front() {
+                if let Some(removed) = self.ram_tiled_stage_cache.remove(&evict) {
+                    self.ram_tiled_stage_bytes =
+                        self.ram_tiled_stage_bytes.saturating_sub(removed.len().saturating_mul(4));
+                }
             } else {
                 break;
             }

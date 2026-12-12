@@ -20,11 +20,13 @@ import type {
 } from '../types/editor';
 import type { EditorHistoryState } from '../state/history';
 import type {
+  CustomMaskComponent,
   CustomMaskGeometry,
   CustomMaskToolKind,
   CustomMaskUiState,
   LOCAL_FIELD_KEYS,
 } from '../state/customMasks';
+import type { PersistMaskOptions } from '../hooks/useLocalMasks';
 import { editorActions, useEditorStore } from '../store/editorStore';
 import { AdjustTab } from './inspector/AdjustTab';
 import { PortraitTab } from './inspector/PortraitTab';
@@ -49,9 +51,11 @@ interface RightInspectorProps {
   onPreviewAiMaskOverlay: (
     target: { kind: 'ai'; personSlot: number; semanticId: number } | { kind: 'bg' } | null,
   ) => void;
+  onPreviewCustomMaskOverlay: (slotIdx: number | null) => void;
   onUpdateCustomMaskUi: (
     updater: (prev: CustomMaskUiState) => CustomMaskUiState,
     applyToEngine?: boolean,
+    persistOpts?: PersistMaskOptions,
   ) => void;
   onLocalFieldChange: (
     record: number,
@@ -69,6 +73,15 @@ interface RightInspectorProps {
   onCreateCustomSlot: (initialTool: CustomMaskToolKind) => void;
   onDeleteCustomSlot: (slot: number) => void;
   onDeleteCustomComponent: (slot: number, compIdx: number) => void;
+  onUpdateCustomComponent: (
+    slot: number,
+    compIdx: number,
+    updater: (comp: CustomMaskComponent) => CustomMaskComponent,
+    commit?: boolean,
+  ) => void;
+  onDuplicateCustomSlot: (slot: number, invertCopy?: boolean) => void;
+  onConvertAiToCustom: (aiRecord: number) => void;
+  onRenameCustomSlot: (slot: number, name: string) => void;
   onCommitDirectGeometry: (slot: number, geometry: CustomMaskGeometry) => void;
   onLocalCurveRecordChange: (record: number, nextBank: CurveBank, commit: boolean) => void;
   onToggleMaskOverlay: (show: boolean) => void;
@@ -129,6 +142,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
   history,
   onAdjustSubModeChange,
   onPreviewAiMaskOverlay,
+  onPreviewCustomMaskOverlay,
   onUpdateCustomMaskUi,
   onLocalFieldChange,
   onLocalHslChange,
@@ -139,6 +153,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
   onCreateCustomSlot,
   onDeleteCustomSlot,
   onDeleteCustomComponent,
+  onUpdateCustomComponent,
+  onDuplicateCustomSlot,
+  onConvertAiToCustom,
+  onRenameCustomSlot,
   onCommitDirectGeometry,
   onLocalCurveRecordChange,
   onToggleMaskOverlay,
@@ -225,6 +243,7 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                 onSubModeChange={onAdjustSubModeChange}
                 onRunAiAnalysis={onRunAiAnalysis}
                 onPreviewAiMaskOverlay={onPreviewAiMaskOverlay}
+                onPreviewCustomMaskOverlay={onPreviewCustomMaskOverlay}
                 onUpdateCustomMaskUi={onUpdateCustomMaskUi}
                 onLocalFieldChange={onLocalFieldChange}
                 onLocalHslChange={onLocalHslChange}
@@ -235,6 +254,10 @@ export const RightInspector: React.FC<RightInspectorProps> = React.memo(({
                 onCreateCustomSlot={onCreateCustomSlot}
                 onDeleteCustomSlot={onDeleteCustomSlot}
                 onDeleteCustomComponent={onDeleteCustomComponent}
+                onUpdateCustomComponent={onUpdateCustomComponent}
+                onDuplicateCustomSlot={onDuplicateCustomSlot}
+                onConvertAiToCustom={onConvertAiToCustom}
+                onRenameCustomSlot={onRenameCustomSlot}
                 onCommitDirectGeometry={onCommitDirectGeometry}
                 onLocalCurveRecordChange={onLocalCurveRecordChange}
                 onToggleMaskOverlay={onToggleMaskOverlay}

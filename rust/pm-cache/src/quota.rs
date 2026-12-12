@@ -16,6 +16,8 @@ pub const GLOBAL_CACHE_CAP_BYTES: u64 = 48 * GIB;
 pub const GLOBAL_SPOOL_CAP_BYTES: u64 = 24 * GIB;
 /// Minimum absolute free bytes kept on the target filesystem after any cache reservation.
 pub const MIN_VOLUME_FREE_FLOOR_BYTES: u64 = 8 * GIB;
+/// Maximum absolute free-space floor derived from 5% of huge volumes (prevents multi-TB drives from demanding >64 GiB idle free space).
+pub const MAX_VOLUME_FREE_FLOOR_BYTES: u64 = 64 * GIB;
 /// Maximum size per single-slot wgpu PipelineCache artifact (UI or worker).
 pub const MAX_PIPELINE_CACHE_SLOT_BYTES: u64 = 128 * MIB;
 /// Pending async compression buffer memory cap.
@@ -161,10 +163,15 @@ pub struct VolumeSpace {
 impl VolumeSpace {
     pub const fn min_free_floor_bytes(self) -> u64 {
         let five_pct = self.total_bytes / 20;
-        if MIN_VOLUME_FREE_FLOOR_BYTES > five_pct {
-            MIN_VOLUME_FREE_FLOOR_BYTES
+        let capped = if five_pct > MAX_VOLUME_FREE_FLOOR_BYTES {
+            MAX_VOLUME_FREE_FLOOR_BYTES
         } else {
             five_pct
+        };
+        if MIN_VOLUME_FREE_FLOOR_BYTES > capped {
+            MIN_VOLUME_FREE_FLOOR_BYTES
+        } else {
+            capped
         }
     }
 

@@ -44,19 +44,23 @@ impl XSeg {
             }
         }
         let value = ort::value::Value::from_array(input).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let outputs = self
-            .session
-            .run(ort::inputs![value])
-            .map_err(|e| anyhow::anyhow!("xseg run: {e:?}"))?;
-        let (_, value) = outputs.iter().next().context("xseg has no output")?;
-        let (shape, data) = value
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let dims: Vec<usize> = shape.iter().map(|dim| *dim as usize).collect();
-        anyhow::ensure!(
-            dims.len() == 4 && dims[1] == SIZE as usize && dims[2] == SIZE as usize,
-            "unexpected xseg output {dims:?}"
-        );
+        let data = crate::session::SessionRunExt::run_shrunk(
+            &mut self.session,
+            ort::inputs![value],
+            |e| anyhow::anyhow!("xseg run: {e:?}"),
+            |outputs| {
+                let (_, value) = outputs.iter().next().context("xseg has no output")?;
+                let (shape, data) = value
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                let dims: Vec<usize> = shape.iter().map(|dim| *dim as usize).collect();
+                anyhow::ensure!(
+                    dims.len() == 4 && dims[1] == SIZE as usize && dims[2] == SIZE as usize,
+                    "unexpected xseg output {dims:?}"
+                );
+                Ok(data.to_vec())
+            },
+        )?;
         let sample = |x: f32, y: f32| {
             if x < 0.0 || y < 0.0 || x > (SIZE - 1) as f32 || y > (SIZE - 1) as f32 {
                 return 0.0;

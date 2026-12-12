@@ -169,16 +169,27 @@ impl SparseDeltaPersistence {
     pub(crate) fn new(store: Arc<CacheStore>) -> Result<Self> {
         static BUDGET: OnceLock<Arc<PendingCompressBudget>> = OnceLock::new();
         let budget = BUDGET.get_or_init(|| {
+            let cap = (crate::cache_hub::system_total_ram_bytes() / 32)
+                .clamp(pm_cache::PENDING_COMPRESS_RAM_CAP_BYTES, 512 * 1024 * 1024);
             Arc::new(PendingCompressBudget {
                 used: AtomicU64::new(0),
-                cap: pm_cache::PENDING_COMPRESS_RAM_CAP_BYTES,
+                cap,
             })
         });
-        Self::with_budget(store, Arc::clone(budget))
+        Self::with_budget_and_depth(store, Arc::clone(budget), 16)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn with_budget(store: Arc<CacheStore>, budget: Arc<PendingCompressBudget>) -> Result<Self> {
-        let (sender, receiver) = mpsc::sync_channel(4);
+        Self::with_budget_and_depth(store, budget, 4)
+    }
+
+    fn with_budget_and_depth(
+        store: Arc<CacheStore>,
+        budget: Arc<PendingCompressBudget>,
+        queue_depth: usize,
+    ) -> Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(queue_depth);
         let stats = Arc::new(Mutex::new(RequestCacheWriteStats::default()));
         let worker_stats = Arc::clone(&stats);
         let worker_store = Arc::clone(&store);
@@ -1082,8 +1093,6 @@ impl Session {
         buf.extend_from_slice(&params.active_face.to_bits().to_le_bytes());
         buf.extend_from_slice(&params.ai_denoise_amount.to_bits().to_le_bytes());
         buf.extend_from_slice(&self.doc.remove_ops_digest);
-        buf.extend_from_slice(&self.tools.liquify.revision().to_le_bytes());
-        buf.extend_from_slice(&self.tools.repair.revision().to_le_bytes());
         sha256_bytes(&buf)
     }
 

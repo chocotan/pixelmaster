@@ -17,8 +17,7 @@ impl Context {
         use StageId as S;
         match StageId::from_index(stage) {
             Some(
-                S::Blemish
-                | S::BlemishMultiHead
+                S::BlemishMultiHead
                 | S::Flw
                 | S::FaceSkinUnify
                 | S::Ttw
@@ -39,14 +38,14 @@ impl Context {
                 | S::MakeupRemoval
                 | S::Plump,
             ) => &self.heads,
-            Some(S::Yjfg) => &self.eye_face_heads,
-            Some(S::Sypt) => &self.sypt_heads,
-            Some(S::Quzhi) => &self.quzhi_heads,
-            Some(S::Cw) => &self.lip_heads,
-            Some(S::ToothRepair | S::Ycxc | S::Ycby) => &self.teeth_heads,
-            Some(S::Jw) => &self.neck_heads,
-            Some(S::ClavicleEnhance) => &self.clavicles,
-            Some(S::Sxb | S::JawlineEnhance) => &self.sxb_heads,
+            Some(S::Yjfg) => Self::derive_from_slice(&self.eye_face_heads, &self.heads, 12, MaskMode::Standard),
+            Some(S::Sypt) => Self::derive_from_slice(&self.sypt_heads, &self.heads, 3, MaskMode::UpperEyelidOnly),
+            Some(S::Quzhi) => Self::derive_from_slice(&self.quzhi_heads, &self.heads, 3, MaskMode::StrictMole),
+            Some(S::Cw) => Self::derive_from_slice(&self.lip_heads, &self.heads, 3, MaskMode::IncludeLips),
+            Some(S::ToothRepair | S::Ycxc | S::Ycby) => Self::derive_from_slice(&self.teeth_heads, &self.heads, 9, MaskMode::TeethDilated),
+            Some(S::Jw) => Self::derive_from_slice(&self.neck_heads, &self.full_heads, 13, MaskMode::Standard),
+            Some(S::ClavicleEnhance) => self.clavicle_rois(),
+            Some(S::Sxb | S::JawlineEnhance) => self.sxb_rois(),
             Some(
                 S::BodyNeutralGray
                 | S::BodySkinUnify
@@ -58,9 +57,9 @@ impl Context {
             ) => {
                 self.body_blemish_rois()
             }
-            Some(S::Furu) => &self.upper_bodies,
-            Some(S::HandVeins | S::HandNeutral) => &self.hands,
-            Some(S::EyeHxs) => &self.eye_hxs_rois,
+            Some(S::Furu) => self.upper_body_rois(),
+            Some(S::HandVeins | S::HandNeutral) => self.hand_rois(),
+            Some(S::EyeHxs) => self.eye_hxs_rois(),
             Some(S::EyeWhiten | S::EyelidGen) => &self.eyes,
             Some(S::Qsf) => &self.hair_halo_rois().1,
             Some(
@@ -70,11 +69,249 @@ impl Context {
                 | S::HairColPos
                 | S::HairColNeg,
             ) => &self.hairs,
-            Some(S::HairPart) => &self.hair_parts,
+            Some(S::HairPart) => Self::derive_from_slice(&self.hair_parts, &self.hairs, 5, MaskMode::HairDilated(4)),
             Some(S::HairStrand) => &self.hair_halo_rois().0,
-            Some(S::ClothesDetail | S::ClothesCoarse) => &self.clothes,
+            Some(S::ClothesDetail | S::ClothesCoarse) => self.clothes_rois(),
             _ => &[],
         }
+    }
+
+    pub(super) fn project_raw_bound(&self, slot: usize, cls_idx: usize, exp: f64) -> Option<[u32; 4]> {
+        let [l, t, r, b] = self.raw_bounds[slot][cls_idx];
+        if r <= l || b <= t {
+            return None;
+        }
+        let a = &self.analysis;
+        let (w, h) = (a.proxy_width as f64, a.proxy_height as f64);
+        self.project(
+            [
+                l as f64 * a.source_width as f64 / w,
+                t as f64 * a.source_height as f64 / h,
+                r as f64 * a.source_width as f64 / w,
+                b as f64 * a.source_height as f64 / h,
+            ],
+            exp,
+        )
+    }
+
+    fn derive_from_slice<'a>(
+        cell: &'a std::sync::OnceLock<Vec<Roi>>,
+        base: &[Roi],
+        semantic: usize,
+        mode: MaskMode,
+    ) -> &'a [Roi] {
+        cell.get_or_init(|| {
+            base.iter()
+                .map(|r| Roi {
+                    semantic,
+                    mode,
+                    ..*r
+                })
+                .collect()
+        })
+    }
+
+    fn sxb_rois(&self) -> &[Roi] {
+        self.sxb_heads.get_or_init(|| {
+            let mut rois = Vec::new();
+            let sxb_exp = if self.warp_active { 1.52 } else { 1.42 };
+            for slot in 0..4 {
+                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                let [l, t, r, b] = self.raw_bounds[slot][1];
+                if r > l && b > t {
+                    let a = &self.analysis;
+                    let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
+                    let sl = l as f64 * a.source_width as f64 / pw;
+                    let st = t as f64 * a.source_height as f64 / ph;
+                    let sr = r as f64 * a.source_width as f64 / pw;
+                    let sb = b as f64 * a.source_height as f64 / ph;
+                    let shift_y = (sb - st) * 0.12;
+                    if let Some(rect) = self.project([sl, st + shift_y, sr, sb + shift_y], sxb_exp) {
+                        rois.push(Roi {
+                            rect,
+                            slot,
+                            semantic: 2,
+                            iris: false,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                }
+            }
+            rois
+        })
+    }
+
+    fn clavicle_rois(&self) -> &[Roi] {
+        self.clavicles.get_or_init(|| {
+            let mut rois = Vec::new();
+            for slot in 0..4 {
+                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                let [l, t, r, b] = self.raw_bounds[slot][1];
+                if r > l && b > t {
+                    let a = &self.analysis;
+                    let (pw, ph) = (a.proxy_width as f64, a.proxy_height as f64);
+                    let sl = l as f64 * a.source_width as f64 / pw;
+                    let st = t as f64 * a.source_height as f64 / ph;
+                    let sr = r as f64 * a.source_width as f64 / pw;
+                    let sb = b as f64 * a.source_height as f64 / ph;
+                    let fw = (sr - sl).max(1.0);
+                    let fh = (sb - st).max(1.0);
+                    let cx = (sl + sr) * 0.5;
+                    let side = fw.max(fh) * 2.2;
+                    let cy0 = (sb - fh * 0.15).max(0.0);
+                    if let Some(rect) = self.project([cx - side * 0.5, cy0, cx + side * 0.5, cy0 + side], 1.0) {
+                        rois.push(Roi {
+                            rect,
+                            slot,
+                            semantic: 4,
+                            iris: false,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                }
+            }
+            rois
+        })
+    }
+
+    fn clothes_rois(&self) -> &[Roi] {
+        self.clothes.get_or_init(|| {
+            let body_exp = if self.warp_active { 1.2 } else { 1.1 };
+            let mut rois = Vec::new();
+            for slot in 0..4 {
+                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                if let Some(rect) = self.project_raw_bound(slot, 0, body_exp) {
+                    rois.push(Roi {
+                        rect,
+                        slot,
+                        semantic: 1,
+                        iris: false,
+                        mode: MaskMode::Standard,
+                    });
+                }
+            }
+            rois
+        })
+    }
+
+    fn upper_body_rois(&self) -> &[Roi] {
+        self.upper_bodies.get_or_init(|| {
+            let mut rois = Vec::new();
+            for slot in 0..4 {
+                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                let armpit_rects = self.armpit_rois_for_slot(slot, face_id);
+                if !armpit_rects.is_empty() {
+                    for rect in armpit_rects {
+                        rois.push(Roi {
+                            rect,
+                            slot,
+                            semantic: 4,
+                            iris: false,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                } else if let Some(body) = self.bodies.iter().find(|r| r.slot == slot) {
+                    let bh = body.rect[3].saturating_sub(body.rect[1]);
+                    let upper_bottom = (body.rect[1] + ((bh as f64 * 0.55).ceil() as u32).max(64))
+                        .min(body.rect[3]);
+                    rois.push(Roi {
+                        rect: [body.rect[0], body.rect[1], body.rect[2], upper_bottom],
+                        slot,
+                        semantic: 4,
+                        iris: false,
+                        mode: MaskMode::Standard,
+                    });
+                }
+            }
+            rois
+        })
+    }
+
+    fn hand_rois(&self) -> &[Roi] {
+        self.hands.get_or_init(|| {
+            let mut rois = Vec::new();
+            for slot in 0..4 {
+                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                let hand_rects = self.hand_rois_for_slot(slot, face_id);
+                if !hand_rects.is_empty() {
+                    for rect in hand_rects {
+                        rois.push(Roi {
+                            rect,
+                            slot,
+                            semantic: 4,
+                            iris: false,
+                            mode: MaskMode::Standard,
+                        });
+                    }
+                } else if let Some(body) = self.bodies.iter().find(|r| r.slot == slot) {
+                    rois.push(Roi {
+                        rect: body.rect,
+                        slot,
+                        semantic: 4,
+                        iris: false,
+                        mode: MaskMode::Standard,
+                    });
+                }
+            }
+            rois
+        })
+    }
+
+    fn eye_hxs_rois(&self) -> &[Roi] {
+        self.eye_hxs_rois.get_or_init(|| {
+            let mut rois = Vec::new();
+            for slot in 0..4 {
+                let face_id = self.analysis.slot_faces.get(slot).copied().unwrap_or(-1);
+                if self.active_face.is_some_and(|id| id != face_id) {
+                    continue;
+                }
+                if let Some(regions) = usize::try_from(face_id)
+                    .ok()
+                    .and_then(|id| self.analysis.context.faces.get(id))
+                    .and_then(|f| f.regions)
+                {
+                    for [cx, cy, radius] in [regions.eye_l, regions.eye_r] {
+                        if radius <= 0.0 {
+                            continue;
+                        }
+                        let r_hxs = radius as f64 * 2.6;
+                        if let Some(rect) = self.project(
+                            [
+                                cx as f64 + 0.5 - r_hxs,
+                                cy as f64 + 0.5 - r_hxs,
+                                cx as f64 + 0.5 + r_hxs,
+                                cy as f64 + 0.5 + r_hxs,
+                            ],
+                            1.0,
+                        ) {
+                            rois.push(Roi {
+                                rect,
+                                slot,
+                                semantic: 15,
+                                iris: true,
+                                mode: MaskMode::EyeSclera,
+                            });
+                        }
+                    }
+                }
+            }
+            rois
+        })
     }
     fn body_blemish_rois(&self) -> &[Roi] {
         self.body_blemish_rois.get_or_init(|| {

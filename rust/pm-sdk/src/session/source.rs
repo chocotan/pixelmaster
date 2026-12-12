@@ -61,6 +61,7 @@ impl Session {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = None;
         self.tools.reset_for_source(src_w, src_h);
+        self.tools.ai_remove.unload_heavy_models();
         self.sync.reset_for_photo();
         #[cfg(feature = "wgpu-backend")]
         self.sync.raw_owned.source_loaded(decoded);
@@ -182,7 +183,7 @@ fn read_source(
         }
         cancel.check()?;
         (
-            Arc::new(entry.image.clone()),
+            Arc::clone(&entry.image),
             entry.raw_meta.clone(),
             entry.source_sha256,
         )

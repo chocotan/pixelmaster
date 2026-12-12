@@ -504,8 +504,13 @@ impl Session {
         self.bind_retouch_preprocess(view, params, canvas)?;
         {
             let cache = self.retouch.cache_mut(view).unwrap();
-            let need_all = strengths[StageId::Blemish.index()] != 0.0
-                && cache.skin_masks[SkinMaskSlot::AllSkin.index()].is_none();
+            let need_all = (0..COUNT).any(|i| {
+                strengths[i] != 0.0
+                    && matches!(
+                        StageId::from_index(i).map(|s| s.spec().exec),
+                        Some(ExecKind::TiledFullFrame { mask_slot: SkinMaskSlot::AllSkin })
+                    )
+            }) && cache.skin_masks[SkinMaskSlot::AllSkin.index()].is_none();
             let need_face = (strengths[StageId::Textured.index()] != 0.0
                 || strengths[StageId::NeutralGray.index()] != 0.0)
                 && cache.skin_masks[SkinMaskSlot::FaceSkin.index()].is_none();

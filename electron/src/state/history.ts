@@ -1,4 +1,5 @@
 import type { AdjustParams, CurveBank } from '../types/editor';
+import type { CustomMaskUiState } from './customMasks';
 import { defaultCurves } from '../schema/controls';
 
 export type HistoryStepKind = 'params' | 'repair' | 'liquify';
@@ -9,6 +10,8 @@ export interface HistorySnapshot {
   kind?: HistoryStepKind;
   params: AdjustParams;
   curves: CurveBank;
+  customMasks?: CustomMaskUiState;
+  localCurves?: Record<string, CurveBank>;
 }
 
 export interface EditorHistoryState {
@@ -21,9 +24,11 @@ export const MAX_HISTORY_STEPS = 80;
 export function createInitialHistory(
   params: AdjustParams,
   curves: CurveBank = defaultCurves(),
+  customMasks?: CustomMaskUiState,
+  localCurves?: Record<string, CurveBank>,
 ): EditorHistoryState {
   return {
-    steps: [{ label: '原始状态', kind: 'params', params, curves }],
+    steps: [{ label: '原始状态', kind: 'params', params, curves, customMasks, localCurves }],
     cursor: 0,
   };
 }
@@ -43,7 +48,9 @@ export function pushHistoryStep(
     current &&
     (current.kind ?? 'params') === 'params' &&
     JSON.stringify(current.params) === JSON.stringify(snapshot.params) &&
-    JSON.stringify(current.curves) === JSON.stringify(snapshot.curves)
+    JSON.stringify(current.curves) === JSON.stringify(snapshot.curves) &&
+    JSON.stringify(current.customMasks ?? null) === JSON.stringify(snapshot.customMasks ?? null) &&
+    JSON.stringify(current.localCurves ?? {}) === JSON.stringify(snapshot.localCurves ?? {})
   ) {
     return history;
   }

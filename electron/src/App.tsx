@@ -240,18 +240,21 @@ export const App: React.FC = () => {
   });
 
   const setDcpProfilePath = useCallback(
-    (path: string | null) => {
+    (path: string | null, invalidate = true) => {
       dcpProfilePathRef.current = path;
-      invalidateRecipeCaches();
+      if (invalidate) invalidateRecipeCaches();
       editorActions.setDcpProfilePath(path);
     },
     [invalidateRecipeCaches],
   );
 
   // 2. Manual Liquify, Repair/Clone & AI-Remove native bridge
+  const stepRepairHistoryRef = useRef<((dir: 'undo' | 'redo') => void) | null>(null);
   const {
     liquifyStatus,
     liquifyMeshGrid,
+    liquifyDeltaGrid,
+    confirmLiquifyFrameSettled,
     repairStatus,
     pendingRepairStroke,
     resetManualToolsState,
@@ -270,6 +273,7 @@ export const App: React.FC = () => {
     compareModeRef,
     getOverlayVersion,
     invalidateRecipeCaches,
+    stepRepairHistoryRef,
     scheduleRender,
   });
 
@@ -446,7 +450,12 @@ export const App: React.FC = () => {
             updateActivePhotoWithSync(
               prev,
               activeIndex,
-              { params: nextParams, curves: nextCurves },
+              {
+                params: nextParams,
+                curves: nextCurves,
+                customMasks: s.customMaskUi,
+                localCurves: s.localCurves,
+              },
               {
                 autoSync: s.autoSync,
                 syncScope: s.syncScope,
@@ -456,12 +465,21 @@ export const App: React.FC = () => {
             ),
           );
           setHistoryByPhoto((prev) => {
-            const cur = prev[activePhoto.path] ?? createInitialHistory(nextParams, nextCurves);
+            const cur =
+              prev[activePhoto.path] ??
+              createInitialHistory(nextParams, nextCurves, s.customMaskUi, s.localCurves);
             return {
               ...prev,
               [activePhoto.path]: pushHistoryStep(
                 cur,
-                { label: field ?? '调整', field, params: nextParams, curves: nextCurves },
+                {
+                  label: field ?? '调整',
+                  field,
+                  params: nextParams,
+                  curves: nextCurves,
+                  customMasks: structuredClone(s.customMaskUi),
+                  localCurves: structuredClone(s.localCurves),
+                },
                 true,
               ),
             };
@@ -497,6 +515,7 @@ export const App: React.FC = () => {
   // 4. Local Masks & Custom Mask Geometry
   const {
     handlePreviewAiMaskOverlay,
+    handlePreviewCustomMaskOverlay,
     handleToggleMaskOverlay,
     handleUpdateCustomMaskUi,
     handleSelectAiScope,
@@ -504,7 +523,12 @@ export const App: React.FC = () => {
     handleCreateCustomSlot,
     handleDeleteCustomSlot,
     handleDeleteCustomComponent,
+    handleUpdateCustomComponent,
+    handleDuplicateCustomSlot,
+    handleConvertAiToCustom,
+    handleRenameCustomSlot,
     handleCommitCanvasMaskGeometry,
+    handleCommitCanvasMaskGeometries,
     handleCommitDirectGeometry,
     handleMaskColorPick,
     handleLocalFieldChange,
@@ -624,6 +648,16 @@ export const App: React.FC = () => {
     selectPhoto,
     showToast,
   });
+  stepRepairHistoryRef.current = (dir) => {
+    if (dir === 'undo') handleUndo();
+    else handleRedo();
+  };
+
+  useEffect(() => {
+    if (!rendering && afterFrame && afterFrame.width > 0) {
+      confirmLiquifyFrameSettled();
+    }
+  }, [rendering, afterFrame, confirmLiquifyFrameSettled]);
 
   if (view === 'home') {
     return (
@@ -751,6 +785,7 @@ export const App: React.FC = () => {
             onRepairStroke={handleRepairStroke}
             onRepairAction={handleRepairAction}
             pendingRepairStroke={pendingRepairStroke}
+            liquifyDeltaGrid={liquifyDeltaGrid}
             onOpenAiCreativeTab={() => handleTabChange('aiCreative')}
             aiCreativeState={aiCreativeState}
             onAiObjectPoint={(nx, ny, pos) => void handleAiObjectPoint(nx, ny, pos)}
@@ -776,6 +811,11 @@ export const App: React.FC = () => {
             onRemoveClick={handleRemoveClick}
             onPointColorPick={(nx, ny) => void handlePointColorPick(nx, ny)}
             onCommitMaskGeometry={handleCommitCanvasMaskGeometry}
+            onCommitMaskGeometries={handleCommitCanvasMaskGeometries}
+            onUpdateCustomComponent={handleUpdateCustomComponent}
+            onUpdateCustomMaskUi={handleUpdateCustomMaskUi}
+            onDeleteCustomComponent={handleDeleteCustomComponent}
+            onToggleMaskOverlay={handleToggleMaskOverlay}
             onMaskColorPick={handleMaskColorPick}
             onApplyPreset={(presetPath) => void handleApplyPreset(presetPath)}
             onSavePreset={(name) => void handleSavePreset(name)}
@@ -795,6 +835,7 @@ export const App: React.FC = () => {
               history={activeHistory}
               onAdjustSubModeChange={handleAdjustSubModeChange}
               onPreviewAiMaskOverlay={handlePreviewAiMaskOverlay}
+              onPreviewCustomMaskOverlay={handlePreviewCustomMaskOverlay}
               onUpdateCustomMaskUi={handleUpdateCustomMaskUi}
               onLocalFieldChange={handleLocalFieldChange}
               onLocalHslChange={handleLocalHslChange}
@@ -805,6 +846,10 @@ export const App: React.FC = () => {
               onCreateCustomSlot={handleCreateCustomSlot}
               onDeleteCustomSlot={handleDeleteCustomSlot}
               onDeleteCustomComponent={handleDeleteCustomComponent}
+              onUpdateCustomComponent={handleUpdateCustomComponent}
+              onDuplicateCustomSlot={handleDuplicateCustomSlot}
+              onConvertAiToCustom={handleConvertAiToCustom}
+              onRenameCustomSlot={handleRenameCustomSlot}
               onCommitDirectGeometry={handleCommitDirectGeometry}
               onLocalCurveRecordChange={handleLocalCurveRecordChange}
               onToggleMaskOverlay={handleToggleMaskOverlay}

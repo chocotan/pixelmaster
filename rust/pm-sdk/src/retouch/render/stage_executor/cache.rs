@@ -234,6 +234,38 @@ impl<'a> StageCache<'a> {
             return self.restore_feature(frame, stage);
         }
         if !request.interactive {
+            let ram_key = RamTiledStageKey {
+                geom_key: frame.geom_key.to_string(),
+                slot: request.view.slot(),
+                stage: i,
+                upstream: dependency_bits(&stage.upstream),
+                x: frame.rect.x,
+                y: frame.rect.y,
+                width: frame.rect.width,
+                height: frame.rect.height,
+            };
+            if let Some(buf) = self.session.retouch.get_ram_tiled_stage(&ram_key) {
+                self.hit();
+                self.invalidate(frame, stage);
+                self.publish(
+                    request.view,
+                    stage,
+                    stage.upstream.clone(),
+                    StageData::Full(Pixels::Memory(buf)),
+                    stage.coverage,
+                    StageQuality::Exact,
+                )?;
+                stage.access.set(Some(CacheAccess::Hit));
+                self.session.retouch.touch_model(i);
+                self.session.last_stage_records.push(stage.record(
+                    "Cached",
+                    "ram_tiled_hit",
+                    "ram_stage_lru",
+                    Some(stage.coverage),
+                    false,
+                ));
+                return Ok(true);
+            }
             if let Some(pixels) = self.session.try_load_persistent_tiled_stage(
                 request,
                 i,
@@ -243,6 +275,9 @@ impl<'a> StageCache<'a> {
                 frame.geom_key,
                 &stage.upstream,
             )? {
+                if let Pixels::Memory(buf) = &pixels {
+                    self.session.retouch.insert_ram_tiled_stage(ram_key, std::sync::Arc::clone(buf));
+                }
                 self.hit();
                 self.invalidate(frame, stage);
                 self.publish(
@@ -610,6 +645,23 @@ impl<'a> StageCache<'a> {
         blocks: Vec<(TiledBlockKey, Arc<Vec<f32>>)>,
     ) -> Result<()> {
         if !frame.request.interactive {
+            if let Pixels::Memory(buf) = pixels {
+                if need_rect.is_none() {
+                    self.session.retouch.insert_ram_tiled_stage(
+                        RamTiledStageKey {
+                            geom_key: frame.geom_key.to_string(),
+                            slot: frame.request.view.slot(),
+                            stage: stage.index(),
+                            upstream: dependency_bits(&stage.upstream),
+                            x: frame.rect.x,
+                            y: frame.rect.y,
+                            width: frame.rect.width,
+                            height: frame.rect.height,
+                        },
+                        std::sync::Arc::clone(buf),
+                    );
+                }
+            }
             self.session.persist_tiled_stage_if_settled(
                 &frame.request,
                 stage.index(),

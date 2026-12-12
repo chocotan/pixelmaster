@@ -1,6 +1,6 @@
 import type { LiveGpuWarpGrid } from '../components/CanvasViewport';
 import type { RenderVersion } from '../../electron-src/renderProtocol';
-import type { AdjustParams, LocalOverlayFrame } from '../types/editor';
+import type { AdjustParams, CropSettings, LocalOverlayFrame } from '../types/editor';
 
 export type LiquifyDabPayload = {
   mode: 'push' | 'pushLeft' | 'reconstruct' | 'smooth' | 'twirl' | 'pucker' | 'bloat' | 'freeze' | 'thaw';
@@ -16,12 +16,12 @@ export type LiquifyDabPayload = {
 };
 
 export type LiquifyCommand =
-  | { action: 'beginSession' }
+  | { action: 'beginSession'; crop?: CropSettings }
   | { action: 'commitSession' }
   | { action: 'cancelSession' }
-  | { action: 'beginStroke' }
-  | { action: 'dab'; dab: LiquifyDabPayload }
-  | { action: 'dabs'; dabs: LiquifyDabPayload[] }
+  | { action: 'beginStroke'; crop?: CropSettings }
+  | { action: 'dab'; dab: LiquifyDabPayload; crop?: CropSettings }
+  | { action: 'dabs'; dabs: LiquifyDabPayload[]; crop?: CropSettings }
   | { action: 'setPinEdges'; pinEdges: boolean }
   | { action: 'setCompare'; held: boolean }
   | { action: 'freezeFace' | 'freezeOrgans' | 'freezeBackground' | 'freezePerson'; params: AdjustParams; sourcePath: string }
@@ -32,7 +32,7 @@ export type LiquifyCommand =
   | { action: 'redo' }
   | { action: 'reset' }
   | { action: 'exportState' }
-  | { action: 'importState'; state: string | null }
+  | { action: 'importState'; state: string | null; crop?: CropSettings }
   | { action: 'status' };
 
 export interface LiquifyCommandResult {
@@ -59,7 +59,7 @@ export interface RepairStrokePayload {
 }
 
 export type RepairCommand =
-  | { action: 'addStroke'; stroke: RepairStrokePayload }
+  | { action: 'addStroke'; stroke: RepairStrokePayload; crop?: CropSettings }
   | { action: 'undo' }
   | { action: 'redo' }
   | { action: 'clear' }
@@ -135,6 +135,29 @@ export const nativeClient = {
       throw new Error('Local overlay response does not match its projection request');
     }
     return { ...frame, paramsGeometry };
+  },
+
+  async getCustomMaskOverlay(
+    docJson: string, slot: number, params: AdjustParams, version: RenderVersion, sourcePath: string,
+  ): Promise<LocalOverlayFrame | null> {
+    if (!window.pixelmaster.getCustomMaskOverlay) return null;
+    const paramsJson = JSON.stringify(params);
+    const paramsGeometry: AdjustParams = JSON.parse(paramsJson);
+    const request = { ...version, paramsJson, sourcePath };
+    const frame = await window.pixelmaster.getCustomMaskOverlay(docJson, slot, request);
+    if (!frame) return null;
+    if (frame.paramsJson !== paramsJson || frame.photoEpoch !== version.photoEpoch ||
+        frame.geometryRevision !== version.geometryRevision) {
+      throw new Error('Custom mask overlay response does not match its projection request');
+    }
+    return { ...frame, paramsGeometry };
+  },
+
+  async pickCustomMaskSample(nx: number, ny: number, params: AdjustParams): Promise<[number, number, number, number] | null> {
+    if (!window.pixelmaster.pickCustomMaskSample) return null;
+    const res = await window.pixelmaster.pickCustomMaskSample(nx, ny, JSON.stringify(params));
+    if (!Array.isArray(res) || res.length < 4) return null;
+    return [res[0], res[1], res[2], res[3]];
   },
 
   async liquify(cmd: LiquifyCommand): Promise<LiquifyCommandResult> {

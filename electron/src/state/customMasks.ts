@@ -1,4 +1,10 @@
 import type { AdjustParams, CropSettings, CurveBank } from '../types/editor';
+import {
+  croppedCanvasSize,
+  displayNormToSourceNorm,
+  sourceNormToDisplayNorm,
+  type PixelSize,
+} from '../viewport/viewMath';
 
 export type CustomMaskOperation = 'add' | 'subtract' | 'intersect';
 
@@ -68,6 +74,7 @@ export interface CustomMaskUiState {
   colorTolerance: number;
   layersViewOpen: boolean;
   overlay: boolean;
+  pickedRgb?: [number, number, number] | null;
 }
 
 export const LOCAL_RECORDS_COUNT = 110;
@@ -114,6 +121,7 @@ export function createDefaultCustomMaskUiState(): CustomMaskUiState {
     colorTolerance: 0.25,
     layersViewOpen: false,
     overlay: false,
+    pickedRgb: null,
   };
 }
 
@@ -432,4 +440,259 @@ export function serializeCustomMaskDocumentForCrop(
     docJson: JSON.stringify(wireDoc),
     cropJson: crop ? JSON.stringify(crop) : null,
   };
+}
+
+export function cloneRecordAdjustments(
+  params: AdjustParams,
+  srcRecord: number,
+  dstRecord: number,
+  dstLtMask: number,
+  dstLtSemantic: number,
+  clearSource = false,
+): AdjustParams {
+  const bank = ensureLocalAdjustmentBank(params.ltAdjustmentBank ?? []);
+  const srcBase = srcRecord * LOCAL_VALUE_COUNT;
+  const dstBase = dstRecord * LOCAL_VALUE_COUNT;
+  for (let i = 0; i < LOCAL_VALUE_COUNT; i += 1) {
+    bank[dstBase + i] = Number.isFinite(bank[srcBase + i]) ? bank[srcBase + i] : 0;
+  }
+  const hslBank = ensureLocalHslBank(params.ltHslBank ?? []);
+  const srcHsl = srcRecord * LOCAL_HSL_STRIDE;
+  const dstHsl = dstRecord * LOCAL_HSL_STRIDE;
+  for (let i = 0; i < LOCAL_HSL_STRIDE; i += 1) {
+    hslBank[dstHsl + i] = Number.isFinite(hslBank[srcHsl + i]) ? hslBank[srcHsl + i] : 0;
+  }
+  const curveActive = ensureLocalCurveActive(params.ltCurveActive ?? []);
+  curveActive[dstRecord] = curveActive[srcRecord] ?? 0;
+  let next: AdjustParams = {
+    ...params,
+    ltAdjustmentBank: bank,
+    ltHslBank: hslBank,
+    ltCurveActive: curveActive,
+  };
+  if (clearSource) {
+    next = clearRecord(next, srcRecord);
+  }
+  return syncLegacyFieldsForRecord(next, dstRecord, dstLtMask, dstLtSemantic);
+}
+
+export function duplicateCustomSlot(
+  ui: CustomMaskUiState,
+  params: AdjustParams,
+  localCurves: Record<string, CurveBank>,
+  srcSlot: number,
+  invertCopy = false,
+): { ui: CustomMaskUiState; params: AdjustParams; localCurves: Record<string, CurveBank> } | null {
+  if (srcSlot < 0 || srcSlot >= 8 || !ui.active[srcSlot]) return null;
+  const freeIdx = ui.active.findIndex((a) => !a);
+  if (freeIdx < 0) return null;
+  const srcComp = ui.document.slots[srcSlot];
+  const nextSlots = [...ui.document.slots] as CustomMaskDocument['slots'];
+  nextSlots[freeIdx] = {
+    ...structuredClone(srcComp),
+    invert: invertCopy ? !srcComp.invert : srcComp.invert,
+  };
+  const nextActive = [...ui.active] as CustomMaskUiState['active'];
+  nextActive[freeIdx] = true;
+  const nextNames = [...ui.names] as CustomMaskUiState['names'];
+  nextNames[freeIdx] = `${ui.names[srcSlot]}${invertCopy ? ' (反相)' : ' 副本'}`;
+  const nextUi: CustomMaskUiState = {
+    ...ui,
+    areaScope: 'custom',
+    selectedSlot: freeIdx,
+    active: nextActive,
+    names: nextNames,
+    armedTool: 'none',
+    document: { version: 1, slots: nextSlots },
+  };
+  const srcRecord = 102 + srcSlot;
+  const dstRecord = 102 + freeIdx;
+  const nextParams = cloneRecordAdjustments(params, srcRecord, dstRecord, 7 + freeIdx, 0, false);
+  const nextLocalCurves = { ...localCurves };
+  if (localCurves[String(srcRecord)]) {
+    nextLocalCurves[String(dstRecord)] = structuredClone(localCurves[String(srcRecord)]);
+  } else {
+    delete nextLocalCurves[String(dstRecord)];
+  }
+  return { ui: nextUi, params: nextParams, localCurves: nextLocalCurves };
+}
+
+export function convertAiRecordToCustomSlot(
+  ui: CustomMaskUiState,
+  params: AdjustParams,
+  localCurves: Record<string, CurveBank>,
+  aiRecord: number,
+): { ui: CustomMaskUiState; params: AdjustParams; localCurves: Record<string, CurveBank> } | null {
+  if (aiRecord < 0 || aiRecord >= 102) return null;
+  const freeIdx = ui.active.findIndex((a) => !a);
+  if (freeIdx < 0) return null;
+  const isBg = aiRecord === 17;
+  const mask = isBg ? 1 : Math.floor(aiRecord / 17) === 0 ? 0 : Math.floor(aiRecord / 17) + 1;
+  const semantic = isBg ? 11 : aiRecord % 17;
+  const nextSlots = [...ui.document.slots] as CustomMaskDocument['slots'];
+  nextSlots[freeIdx] = {
+    visible: true,
+    invert: false,
+    amount: 1.0,
+    components: [
+      {
+        operation: 'add',
+        geometry: { kind: 'semantic', mask, semantic },
+      },
+    ],
+  };
+  const nextActive = [...ui.active] as CustomMaskUiState['active'];
+  nextActive[freeIdx] = true;
+  const nextNames = [...ui.names] as CustomMaskUiState['names'];
+  nextNames[freeIdx] = describeRecordName(aiRecord);
+  const nextUi: CustomMaskUiState = {
+    ...ui,
+    areaScope: 'custom',
+    selectedSlot: freeIdx,
+    active: nextActive,
+    names: nextNames,
+    addedAiRecords: ui.addedAiRecords.filter((r) => r !== aiRecord),
+    armedTool: 'none',
+    document: { version: 1, slots: nextSlots },
+  };
+  const dstRecord = 102 + freeIdx;
+  const nextParams = cloneRecordAdjustments(params, aiRecord, dstRecord, 7 + freeIdx, 0, true);
+  const nextLocalCurves = { ...localCurves };
+  if (localCurves[String(aiRecord)]) {
+    nextLocalCurves[String(dstRecord)] = structuredClone(localCurves[String(aiRecord)]);
+    delete nextLocalCurves[String(aiRecord)];
+  }
+  return { ui: nextUi, params: nextParams, localCurves: nextLocalCurves };
+}
+
+export function displayStrokePointsToSource(
+  points: ReadonlyArray<[number, number]>,
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): Array<[number, number]> {
+  return points.map(([x, y]) => displayNormToSourceNorm(x, y, sourceSize, crop));
+}
+
+export function sourceStrokePointsToDisplay(
+  points: ReadonlyArray<[number, number]>,
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): Array<[number, number]> {
+  return points.map(([x, y]) => sourceNormToDisplayNorm(x, y, sourceSize, crop));
+}
+
+export function displayBrushRadiusToSource(
+  radiusDisp: number,
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): number {
+  const sw = Math.max(1, sourceSize.width);
+  const sh = Math.max(1, sourceSize.height);
+  const cs = croppedCanvasSize(sourceSize, crop);
+  const cw = Math.max(1, cs.width);
+  const ch = Math.max(1, cs.height);
+  const dispPx = radiusDisp * Math.min(cw, ch);
+  const cSrc = displayNormToSourceNorm(0.5, 0.5, sourceSize, crop);
+  const xSrc = displayNormToSourceNorm(0.5 + dispPx / cw, 0.5, sourceSize, crop);
+  const srcPx = Math.hypot((xSrc[0] - cSrc[0]) * sw, (xSrc[1] - cSrc[1]) * sh);
+  return Math.max(0.002, srcPx / Math.min(sw, sh));
+}
+
+export function sourceBrushRadiusToDisplay(
+  radiusSrc: number,
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): number {
+  const sw = Math.max(1, sourceSize.width);
+  const sh = Math.max(1, sourceSize.height);
+  const cs = croppedCanvasSize(sourceSize, crop);
+  const cw = Math.max(1, cs.width);
+  const ch = Math.max(1, cs.height);
+  const srcPx = radiusSrc * Math.min(sw, sh);
+  const cDisp = sourceNormToDisplayNorm(0.5, 0.5, sourceSize, crop);
+  const xDisp = sourceNormToDisplayNorm(0.5 + srcPx / sw, 0.5, sourceSize, crop);
+  const dispPx = Math.hypot((xDisp[0] - cDisp[0]) * cw, (xDisp[1] - cDisp[1]) * ch);
+  return Math.max(0.002, dispPx / Math.min(cw, ch));
+}
+
+export function displayLinearToSource(
+  start: [number, number],
+  end: [number, number],
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): { start: [number, number]; end: [number, number] } {
+  return {
+    start: displayNormToSourceNorm(start[0], start[1], sourceSize, crop),
+    end: displayNormToSourceNorm(end[0], end[1], sourceSize, crop),
+  };
+}
+
+export function sourceLinearToDisplay(
+  start: [number, number],
+  end: [number, number],
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): { start: [number, number]; end: [number, number] } {
+  return {
+    start: sourceNormToDisplayNorm(start[0], start[1], sourceSize, crop),
+    end: sourceNormToDisplayNorm(end[0], end[1], sourceSize, crop),
+  };
+}
+
+export function displayRadialToSource(
+  centerDisp: [number, number],
+  rxDisp: number,
+  ryDisp: number,
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): { center: [number, number]; radii: [number, number] } {
+  const center = displayNormToSourceNorm(centerDisp[0], centerDisp[1], sourceSize, crop);
+  const edgeX = displayNormToSourceNorm(centerDisp[0] + rxDisp, centerDisp[1], sourceSize, crop);
+  const edgeY = displayNormToSourceNorm(centerDisp[0], centerDisp[1] + ryDisp, sourceSize, crop);
+  const rx = Math.max(0.01, Math.min(1, Math.hypot(edgeX[0] - center[0], edgeY[0] - center[0])));
+  const ry = Math.max(0.01, Math.min(1, Math.hypot(edgeX[1] - center[1], edgeY[1] - center[1])));
+  return { center, radii: [rx, ry] };
+}
+
+export function sourceRadialToDisplay(
+  centerSrc: [number, number],
+  radiiSrc: [number, number],
+  sourceSize: PixelSize,
+  crop: CropSettings,
+): { center: [number, number]; radii: [number, number] } {
+  const center = sourceNormToDisplayNorm(centerSrc[0], centerSrc[1], sourceSize, crop);
+  const edgeX = sourceNormToDisplayNorm(centerSrc[0] + radiiSrc[0], centerSrc[1], sourceSize, crop);
+  const edgeY = sourceNormToDisplayNorm(centerSrc[0], centerSrc[1] + radiiSrc[1], sourceSize, crop);
+  const rx = Math.max(0.01, Math.hypot(edgeX[0] - center[0], edgeY[0] - center[0]));
+  const ry = Math.max(0.01, Math.hypot(edgeX[1] - center[1], edgeY[1] - center[1]));
+  return { center, radii: [rx, ry] };
+}
+
+export function splitBrushGeometryChunks(
+  pointsSrc: ReadonlyArray<[number, number]>,
+  radiusSrc: number,
+  feather: number,
+  density: number,
+  maxPoints = 220,
+): CustomMaskGeometry[] {
+  if (pointsSrc.length === 0) return [];
+  const stepLimit = Math.max(2, maxPoints);
+  if (pointsSrc.length <= stepLimit) {
+    return [{ kind: 'brush', points: pointsSrc.map((p) => [p[0], p[1]]), radius: radiusSrc, feather, density }];
+  }
+  const chunks: CustomMaskGeometry[] = [];
+  const stride = stepLimit - 1;
+  for (let i = 0; i < pointsSrc.length; i += stride) {
+    const slice = pointsSrc.slice(i, i + stepLimit).map((p): [number, number] => [p[0], p[1]]);
+    if (slice.length > 0) {
+      chunks.push({ kind: 'brush', points: slice, radius: radiusSrc, feather, density });
+    }
+    if (i + stepLimit >= pointsSrc.length) break;
+  }
+  return chunks;
+}
+
+export function linearRgbToCss(rgb: readonly [number, number, number]): string {
+  const ch = (v: number) => Math.round(Math.pow(Math.max(0, Math.min(1, v)), 1 / 2.2) * 255);
+  return `rgb(${ch(rgb[0])}, ${ch(rgb[1])}, ${ch(rgb[2])})`;
 }
