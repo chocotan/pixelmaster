@@ -361,30 +361,33 @@ pub fn build_local_overlay_rgba_for_params(
         };
         cov as f32
     };
-    for y in 0..oh {
-        let v = (y as f32 + 0.5) / oh as f32;
-        for x in 0..ow {
-            let u = (x as f32 + 0.5) / ow as f32;
-            let (su, sv) = mapper.map_output_norm(u, v);
-            let idx = (y * ow + x) * 4;
-            if su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0 {
-                rgba[idx..idx + 4].copy_from_slice(&[255, 64, 96, 0]);
-                continue;
+    {
+        use rayon::prelude::*;
+        rgba.par_chunks_exact_mut(ow * 4).enumerate().for_each(|(y, row)| {
+            let v = (y as f32 + 0.5) / oh as f32;
+            for x in 0..ow {
+                let u = (x as f32 + 0.5) / ow as f32;
+                let (su, sv) = mapper.map_output_norm(u, v);
+                let idx = x * 4;
+                if su < 0.0 || su > 1.0 || sv < 0.0 || sv > 1.0 {
+                    row[idx..idx + 4].copy_from_slice(&[255, 64, 96, 0]);
+                    continue;
+                }
+                let fx = (su * pw as f32 - 0.5).clamp(0.0, (pw - 1) as f32);
+                let fy = (sv * ph as f32 - 0.5).clamp(0.0, (ph - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(pw - 1);
+                let y1 = (y0 + 1).min(ph - 1);
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let top = read_cov(x0, y0) * (1.0 - tx) + read_cov(x1, y0) * tx;
+                let bot = read_cov(x0, y1) * (1.0 - tx) + read_cov(x1, y1) * tx;
+                let cov = top * (1.0 - ty) + bot * ty;
+                let alpha = ((cov * 140.0) / 255.0).round().clamp(0.0, 255.0) as u8;
+                row[idx..idx + 4].copy_from_slice(&[255, 64, 96, alpha]);
             }
-            let fx = (su * pw as f32 - 0.5).clamp(0.0, (pw - 1) as f32);
-            let fy = (sv * ph as f32 - 0.5).clamp(0.0, (ph - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let y0 = fy.floor() as usize;
-            let x1 = (x0 + 1).min(pw - 1);
-            let y1 = (y0 + 1).min(ph - 1);
-            let tx = fx - x0 as f32;
-            let ty = fy - y0 as f32;
-            let top = read_cov(x0, y0) * (1.0 - tx) + read_cov(x1, y0) * tx;
-            let bot = read_cov(x0, y1) * (1.0 - tx) + read_cov(x1, y1) * tx;
-            let cov = top * (1.0 - ty) + bot * ty;
-            let alpha = ((cov * 140.0) / 255.0).round().clamp(0.0, 255.0) as u8;
-            rgba[idx..idx + 4].copy_from_slice(&[255, 64, 96, alpha]);
-        }
+        });
     }
     Ok(Some((out_w, out_h, rgba)))
 }

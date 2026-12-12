@@ -49,10 +49,41 @@ impl SourceReader for OriginalLinear16Reader<'_> {
     fn descriptor(&self)->SourceDescriptor {SourceDescriptor {extent:RenderExtent {width:self.source.width,height:self.source.height},identity:self.source.identity,encoding:SourceEncoding::LinearSrgb,element_type:ElementType::F16}}
     fn read_window(&mut self,w:SourceWindow,out:&mut[u8])->Result<()> {
         ensure!(!self.source.is_f32()&&self.source.content_identity()==self.identity&&out.len()==w.byte_len(self.descriptor())?,"narrow original source identity/layout differs");
-        for (y,row) in out.chunks_exact_mut(w.extent.width as usize*8).enumerate(){for (x,pixel) in row.chunks_exact_mut(8).enumerate(){
-            let rgba=self.source.try_pixel(w.origin[0]+x as u32,w.origin[1]+y as u32)?;
-            for (value,bytes) in rgba.into_iter().zip(pixel.chunks_exact_mut(2)){bytes.copy_from_slice(&half::f16::from_f32(value.min(65504.)).to_le_bytes());}
-        }}Ok(())
+        let expected_host_bytes = self.source.width as usize * self.source.height as usize * 8;
+        ensure!(self.source.host.len() == expected_host_bytes, "narrow original source backing mismatch");
+        let src_stride = self.source.width as usize * 8;
+        let dst_stride = w.extent.width as usize * 8;
+        let ox_bytes = w.origin[0] as usize * 8;
+        let rgb_lut = crate::passes::s0_source_pyramid::f16_linear_u16_lut(self.source.encoding == SourceEncoding::GammaSrgb);
+        let alpha_lut = crate::passes::s0_source_pyramid::f16_linear_u16_lut(false);
+        let convert_rows = |y0: usize, dst: &mut [u8]| {
+            for (dy, row) in dst.chunks_exact_mut(dst_stride).enumerate() {
+                let src_start = (w.origin[1] as usize + y0 + dy) * src_stride + ox_bytes;
+                let src_row = &self.source.host[src_start..src_start + dst_stride];
+                for (src_px, dst_px) in src_row.chunks_exact(8).zip(row.chunks_exact_mut(8)) {
+                    for c in 0..3 {
+                        let i = c * 2;
+                        let bits = rgb_lut[u16::from_le_bytes([src_px[i], src_px[i + 1]]) as usize];
+                        dst_px[i..i + 2].copy_from_slice(&bits.to_le_bytes());
+                    }
+                    let a_bits = alpha_lut[u16::from_le_bytes([src_px[6], src_px[7]]) as usize];
+                    dst_px[6..8].copy_from_slice(&a_bits.to_le_bytes());
+                }
+            }
+        };
+        if w.extent.pixels() >= 131_072 && w.extent.height >= 8 {
+            let workers = std::thread::available_parallelism().map_or(1, usize::from).min(8);
+            let rows_per_chunk = (w.extent.height as usize).div_ceil(workers).max(1);
+            std::thread::scope(|scope| {
+                for (ci, chunk) in out.chunks_mut(rows_per_chunk * dst_stride).enumerate() {
+                    let y0 = ci * rows_per_chunk;
+                    scope.spawn(move || convert_rows(y0, chunk));
+                }
+            });
+        } else {
+            convert_rows(0, out);
+        }
+        Ok(())
     }
 }
 /// Selected original-density mip and global guide mip. Level zero stays in the source reader.

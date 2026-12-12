@@ -17,7 +17,8 @@ impl Context {
         use StageId as S;
         match StageId::from_index(stage) {
             Some(
-                S::BlemishMultiHead
+                S::Blemish
+                | S::BlemishMultiHead
                 | S::Flw
                 | S::FaceSkinUnify
                 | S::Ttw

@@ -109,6 +109,7 @@ export interface DrawSnapshotOptions {
   compareMode: 'none' | 'before' | 'split'; splitPos: number;
   containerSize: { width: number; height: number } | null;
   computedImgRect: { left: number; top: number; width: number; height: number } | null; zoom: number;
+  target?: { version: { photoEpoch: number; geometryRevision: number }; targetDensity: number };
 }
 export interface ViewportDrawTimings { texUploadMs: number; glDrawMs: number; sources: readonly object[]; }
 function normalizedRect(slot: TextureSlotState | null): [number, number, number, number] {
@@ -162,8 +163,15 @@ export function drawPresentedSnapshot(opts: DrawSnapshotOptions): ViewportDrawTi
     const y = Math.max(0, Math.min(slot.fullSize.height, -imageRect.top / sy));
     const right = Math.max(x, Math.min(slot.fullSize.width, (viewport.width - imageRect.left) / sx));
     const bottom = Math.max(y, Math.min(slot.fullSize.height, (viewport.height - imageRect.top) / sy));
-    return slot.width + 1 >= slot.validRect.width * Math.min(1, sx * dpr) &&
-      slot.height + 1 >= slot.validRect.height * Math.min(1, sy * dpr) &&
+    const targetDensity =
+      opts.target &&
+      opts.target.targetDensity > 0 &&
+      slot.version.photoEpoch === opts.target.version.photoEpoch &&
+      slot.version.geometryRevision === opts.target.version.geometryRevision
+        ? opts.target.targetDensity
+        : 1;
+    return slot.width + 1 >= slot.validRect.width * Math.min(targetDensity, sx * dpr) &&
+      slot.height + 1 >= slot.validRect.height * Math.min(targetDensity, sy * dpr) &&
       rectCovers(slot.validRect, { x, y, width: right - x, height: bottom - y }, 2);
   };
   const after = compare !== 'before' && !cropEditing && valid(snapshot.afterViewport, false) ? snapshot.afterViewport : null;

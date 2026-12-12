@@ -35,17 +35,77 @@ impl SourcePyramid {
         }
         ensure!(self.mips.is_empty() && self.linear_mips.is_empty(), "source proxies already uploaded");
         ctx.check()?;
-        let reducer = SourceGpuMips::new(ctx)?;
         let mut level = 0;
         while self.width.div_ceil(1 << level).max(self.height.div_ceil(1 << level)) > MAX_PROXY_DIMENSION { level += 1; }
         let mut textures = Vec::new();
         let mut cache = Vec::new();
+        if !self.is_f32() && !self.host.is_empty() {
+            // Compute mips 1..N once on CPU (~15ms) and batch-upload all textures with a single poll.
+            let first = self.host_reduced_source(level, true)?;
+            let mut cur_w = first.width;
+            let mut cur_h = first.height;
+            let mut cur_mip = first.mip;
+            let mut cur_px: Vec<[f32; 4]> = first
+                .bytes
+                .chunks_exact(16)
+                .map(|c| [
+                    f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                    f32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+                    f32::from_le_bytes([c[12], c[13], c[14], c[15]]),
+                ])
+                .collect();
+            let result = (|| {
+                let first_f16: Vec<u8> = cur_px
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| f16::from_f32(v.min(65504.0)).to_le_bytes())
+                    .collect();
+                let tex = pool.acquire(&ctx.device, TextureKey {
+                    width: cur_w, height: cur_h, format: wgpu::TextureFormat::Rgba16Float,
+                })?;
+                write_f16(&ctx.queue, &tex.texture, cur_w, cur_h, &first_f16, 8);
+                textures.push(tex);
+                cache.push(first);
+                while !(cur_w == 1 && cur_h == 1) {
+                    (cur_px, cur_w, cur_h) = downsample(&cur_px, cur_w, cur_h);
+                    cur_mip += 1;
+                    let tex = pool.acquire(&ctx.device, TextureKey {
+                        width: cur_w, height: cur_h, format: wgpu::TextureFormat::Rgba16Float,
+                    })?;
+                    let mut f16_bytes = Vec::with_capacity(cur_px.len() * 8);
+                    let mut f32_bytes = Vec::with_capacity(cur_px.len() * 16);
+                    for px in &cur_px {
+                        for &v in px {
+                            f16_bytes.extend_from_slice(&f16::from_f32(v.min(65504.0)).to_le_bytes());
+                            f32_bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                    write_f16(&ctx.queue, &tex.texture, cur_w, cur_h, &f16_bytes, 8);
+                    textures.push(tex);
+                    cache.push(SourceUpload {
+                        bytes: f32_bytes.into(),
+                        width: cur_w,
+                        height: cur_h,
+                        mip: cur_mip,
+                        encoding: SourceEncoding::LinearSrgb,
+                        format: wgpu::TextureFormat::Rgba32Float,
+                    });
+                }
+                ctx.check()
+            })();
+            ctx.queue.submit([]); ctx.device.poll(wgpu::Maintain::Wait);
+            if let Err(error) = result.and_then(|_| ctx.check()) {
+                for texture in textures { pool.discard(texture); }
+                return Err(error);
+            }
+            self.mips = textures;
+            self.linear_mips = cache;
+            return Ok(());
+        }
+        let reducer = SourceGpuMips::new(ctx)?;
         let result = (|| {
-            let mut mip = if !self.is_f32() && !self.host.is_empty() {
-                self.host_reduced_source(level, true)?
-            } else {
-                reducer.reduce(ctx, pool, &mut OriginalLinearReader::new(self), level, true)?
-            };
+            let mut mip = reducer.reduce(ctx, pool, &mut OriginalLinearReader::new(self), level, true)?;
             loop {
                 textures.push(pool.acquire(&ctx.device, TextureKey { width: mip.width, height: mip.height,
                     format: wgpu::TextureFormat::Rgba16Float })?);

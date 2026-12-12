@@ -125,14 +125,9 @@ export class ViewportController {
   getSettledMaxEdge(params: AdjustParams | null = this.params): number { return this.getDraftMaxEdge(params); }
   private geometry(params: AdjustParams, cropEditing = this.camera.cropEditing): ViewportGeometry {
     const size = this.activeMeta ?? computePhotoExtent(this.activeMeta, params) ?? { width: 1920, height: 1280 };
-    const geom = computeViewportGeometry({ sourceSize: size, crop: params.crop, viewportCss: this.camera.viewportSize,
+    return computeViewportGeometry({ sourceSize: size, crop: params.crop, viewportCss: this.camera.viewportSize,
       dpr: this.camera.dpr, zoom: this.camera.zoom, pan: this.camera.pan,
       hasAiRetouch: hasAiRetouchParams(params), cropEditing });
-    const targetDensity = Math.min(1, geom.physicalScale);
-    const outputSize = { width: Math.max(1, Math.ceil(geom.renderRect.width * targetDensity)),
-      height: Math.max(1, Math.ceil(geom.renderRect.height * targetDensity)) };
-    return { ...geom, targetDensity, outputSize,
-      matrices: { ...geom.matrices, canvasToTexel: canvasToTexelMatrix(geom.renderRect, outputSize) } };
   }
   private syncTarget(): ViewportGeometry | null {
     if (!this.params) return null;
@@ -200,10 +195,10 @@ export class ViewportController {
     this.intentSeq++; this.afterDirty = true; this.pendingOnSettled = onSettled;
     if (this.cameraTimer !== null) clearTimeout(this.cameraTimer);
     this.cameraTimer = null; this.renderQueue.cancelSettled(); this.syncTarget();
-    this.enqueue(params, curves, localCurves, sameRecipe ? false : settled ? true : undefined);
+    this.enqueue(params, curves, localCurves, sameRecipe ? false : settled ? true : undefined, !settled);
   }
   private enqueue(params: AdjustParams, curves: CurveBank, localCurves: Record<string, CurveBank>,
-    preemptInFlight: boolean | undefined): void {
+    preemptInFlight: boolean | undefined, interactiveRender = false): void {
     const version = this.version();
     const geom = this.syncTarget()!;
     const effectiveCrop = viewportCrop(params, this.camera.cropEditing);
@@ -234,25 +229,29 @@ export class ViewportController {
             recipeRevision: version.intentSeq, intentSeq: version.intentSeq, geometryRevision: version.geometryRevision,
             viewportSeq: version.viewportSeq, paramsJson: JSON.stringify(params), curvesJson: JSON.stringify(curves),
             localCurvesJson: Object.keys(localCurves).length ? JSON.stringify(localCurves) : null,
-            role, neutralCompare: false, uncropped: role === 'uncropped', interactive: false,
-            quality: 'exact', roi: this.roi(geom),
+            role, neutralCompare: false, uncropped: role === 'uncropped', interactive: interactiveRender && role === 'after',
+            quality: interactiveRender && role === 'after' ? 'interactive' : 'exact', roi: this.roi(geom),
             outputWidth: geom.outputSize.width, outputHeight: geom.outputSize.height,
             fullWidth: geom.canvasSize.width, fullHeight: geom.canvasSize.height }));
           if (!this.current(version)) { finishTraceOutcome(traceId, 'stale_discarded', 'superseded during ipc'); return; }
-          const slot = this.accept(frame, version, effectiveCrop, role);
-          editorEventBus.emit({ type: 'render:completed', kind: slot && frame.quality === 'exact' ? 'preview_settled' : 'preview_draft',
+          const slot = this.accept(frame, version, effectiveCrop, role, interactiveRender);
+          const isExact = frame.quality === 'exact';
+          editorEventBus.emit({ type: 'render:completed', kind: slot && isExact ? 'preview_settled' : 'preview_draft',
             strategy: slot ? 'viewport_native' : 'viewport_unpresentable', size: `${frame.pixelWidth}x${frame.pixelHeight}`,
             wallMs: performance.now() - started, backendWallMs: Number(frame.timings?.backendWallMs ?? frame.gpuMs),
             nativeMs: Number(frame.timings?.totalNativeMs ?? frame.gpuMs),
             ipcMs: renderIpcOverheadMs({ gpuMs: frame.gpuMs, timings: frame.timings as RenderStageTimings }, performance.now() - started),
             retouch: hasAiRetouchParams(params) });
           if (!slot) { finishTraceOutcome(traceId, 'stale_discarded', 'version or coverage rejected by presenter'); return; }
-          if (role === 'after') this.callbacks.onBodySupportChange?.(frame.bodySupport ?? null);
+          if (role === 'after' && isExact) this.callbacks.onBodySupportChange?.(frame.bodySupport ?? null);
           this.callbacks.onRenderFrameChange?.(renderFrame(slot, this.globalHist), effectiveCrop);
-          this.afterDirty = false;
-          const onSettled = this.pendingOnSettled;
-          this.pendingOnSettled = undefined; this.renderQueue.cancelSettled();
+          this.afterDirty = !isExact;
+          const onSettled = isExact ? this.pendingOnSettled : undefined;
+          if (isExact) {
+            this.pendingOnSettled = undefined; this.renderQueue.cancelSettled();
+          }
           this.whenPainted(slot, () => {
+            if (!isExact) return;
             this.editedPainted(slot.version);
             markViewportExact(traceId); onSettled?.();
             if (role === 'after' && geom.mode === 'full' && this.activePhotoPath && this.editedCacheEligible) this.cache(slot, params, curves, localCurves);
@@ -269,8 +268,9 @@ export class ViewportController {
       width: geom.renderRect.width, height: geom.renderRect.height } : null;
   }
   private accept(frame: RenderViewportFrame, version: VersionBarrier, crop: CropSettings,
-    role: 'after' | 'neutral' | 'uncropped'): TextureSlotState | null {
-    if (frame.quality !== 'exact' || frame.role !== role || frame.photoEpoch !== version.photoEpoch || frame.intentSeq !== version.intentSeq ||
+    role: 'after' | 'neutral' | 'uncropped', allowInteractive = false): TextureSlotState | null {
+    const qualityOk = frame.quality === 'exact' || (allowInteractive && frame.quality === 'interactive');
+    if (!qualityOk || frame.role !== role || frame.photoEpoch !== version.photoEpoch || frame.intentSeq !== version.intentSeq ||
       frame.recipeRevision !== version.intentSeq || frame.geometryRevision !== version.geometryRevision || frame.viewportSeq !== version.viewportSeq) return null;
     const decision = this.presenter.stageTexture(slotInput(frame, version, crop));
     return decision.accept && decision.slot.visibleRectCovered && decision.slot.targetDensityMet ? decision.slot : null;

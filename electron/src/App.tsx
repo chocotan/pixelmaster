@@ -390,10 +390,7 @@ export const App: React.FC = () => {
     ) {
       setPostFirstPaintReady(true);
     }
-    if (
-      activePhoto &&
-      (basePaintEpoch === photoEpoch.current || photoStage === 'exact_preview_ready')
-    ) {
+    if (activePhoto && photoStage === 'exact_preview_ready') {
       postFirstPaintScheduler.onFirstPaintSettled(photoEpoch.current, activePhoto.path);
     }
   }, [activePhoto, afterFrame, basePaintEpoch, photoStage, photoEpoch, postFirstPaintScheduler]);

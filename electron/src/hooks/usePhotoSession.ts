@@ -398,7 +398,7 @@ export function usePhotoSession({
           activeCurves,
           compareModeRef.current,
           activeLocalCurves,
-          false,
+          true,
           () => {
             if (epoch === photoEpoch.current && compareModeRef.current === 'none') {
               const latest = editorStore.getState();

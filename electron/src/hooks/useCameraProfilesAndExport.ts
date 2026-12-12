@@ -1,6 +1,8 @@
 import { isInteractionActive } from '../state/interactionTrace';
 import { isSdkCancellationError } from '../state/renderHelpers';
 import { useEffect } from 'react';
+
+const startedFaceThumbKeys = new WeakMap<object, string>();
 import type {
   AdjustParams,
   CurveBank,
@@ -84,6 +86,8 @@ export function useCameraProfilesAndExport({
   const localCurves = useEditorStore((s) => s.localCurves);
   const aiSummary = useEditorStore((s) => s.aiSummary);
   const aiBusy = useEditorStore((s) => s.aiBusy);
+  const photoLoading = useEditorStore((s) => s.photoLoading);
+  const rendering = useEditorStore((s) => s.rendering);
   const faceThumbnails = useEditorStore((s) => s.faceThumbnails);
   const dcpProfilePath = useEditorStore((s) => s.dcpProfilePath);
   const {
@@ -122,86 +126,100 @@ export function useCameraProfilesAndExport({
   };
   runAiRef.current = handleRunAiAnalysis;
 
-  // Build cropped face thumbnails for detected person slots in local mask selector
+  // Build cropped face thumbnails after the settled edited frame paints so photo open never contends on Session lock
   useEffect(() => {
-    if (!activePhoto || !aiSummary?.hasMasks || aiSummary.facesCount <= 0 || !afterFrame) return;
+    if (!activePhoto || !aiSummary?.hasMasks || aiSummary.facesCount <= 0 || !afterFrame || photoLoading || rendering) return;
     if (Object.keys(faceThumbnails).length > 0) return;
     const epoch = photoEpoch.current;
+    const reqKey = `${epoch}:${activePhoto.path}:${aiSummary.facesCount}`;
+    if (startedFaceThumbKeys.get(photoEpoch) === reqKey) return;
     let cancelled = false;
-    void (async () => {
-      const count = Math.min(4, aiSummary.facesCount);
-      const srcCanvas = document.createElement('canvas');
-      srcCanvas.width = afterFrame.width;
-      srcCanvas.height = afterFrame.height;
-      const srcCtx = srcCanvas.getContext('2d');
-      if (!srcCtx) return;
-      const clamped = new Uint8ClampedArray(afterFrame.rgba);
-      srcCtx.putImageData(new ImageData(clamped, afterFrame.width, afterFrame.height), 0, 0);
-
-      const dstCanvas = document.createElement('canvas');
-      dstCanvas.width = 56;
-      dstCanvas.height = 56;
-      const dstCtx = dstCanvas.getContext('2d');
-      if (!dstCtx) return;
-
-      const nextThumbs: Record<number, string> = {};
-      for (let slot = 1; slot <= count; slot += 1) {
+    const timer = window.setTimeout(() => {
+      void (async () => {
         if (cancelled || epoch !== photoEpoch.current) return;
-        const maskZero = 1 + slot;
-        let overlay = await window.pixelmaster.getLocalOverlay(maskZero, 12).catch(() => null);
-        if (!overlay || overlay.rgba.length === 0) {
-          overlay = await window.pixelmaster.getLocalOverlay(maskZero, 0).catch(() => null);
-        }
-        if (!overlay || overlay.width <= 0 || overlay.height <= 0) continue;
-        let minX = overlay.width;
-        let minY = overlay.height;
-        let maxX = -1;
-        let maxY = -1;
-        for (let y = 0; y < overlay.height; y += 2) {
-          for (let x = 0; x < overlay.width; x += 2) {
-            if (overlay.rgba[(y * overlay.width + x) * 4 + 3] > 20) {
-              if (x < minX) minX = x;
-              if (x > maxX) maxX = x;
-              if (y < minY) minY = y;
-              if (y > maxY) maxY = y;
+        startedFaceThumbKeys.set(photoEpoch, reqKey);
+        try {
+        const count = Math.min(4, aiSummary.facesCount);
+        const srcCanvas = document.createElement('canvas');
+        srcCanvas.width = afterFrame.width;
+        srcCanvas.height = afterFrame.height;
+        const srcCtx = srcCanvas.getContext('2d');
+        if (!srcCtx) return;
+        const clamped = new Uint8ClampedArray(afterFrame.rgba);
+        srcCtx.putImageData(new ImageData(clamped, afterFrame.width, afterFrame.height), 0, 0);
+
+        const dstCanvas = document.createElement('canvas');
+        dstCanvas.width = 56;
+        dstCanvas.height = 56;
+        const dstCtx = dstCanvas.getContext('2d');
+        if (!dstCtx) return;
+
+        const nextThumbs: Record<number, string> = {};
+        for (let slot = 1; slot <= count; slot += 1) {
+          if (cancelled || epoch !== photoEpoch.current) return;
+          const maskZero = 1 + slot;
+          let overlay = await window.pixelmaster.getLocalOverlay(maskZero, 12).catch(() => null);
+          if (!overlay || overlay.rgba.length === 0) {
+            overlay = await window.pixelmaster.getLocalOverlay(maskZero, 0).catch(() => null);
+          }
+          if (!overlay || overlay.width <= 0 || overlay.height <= 0) continue;
+          let minX = overlay.width;
+          let minY = overlay.height;
+          let maxX = -1;
+          let maxY = -1;
+          for (let y = 0; y < overlay.height; y += 2) {
+            for (let x = 0; x < overlay.width; x += 2) {
+              if (overlay.rgba[(y * overlay.width + x) * 4 + 3] > 20) {
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
+              }
             }
           }
+          if (maxX <= minX || maxY <= minY) continue;
+          const nx0 = minX / overlay.width;
+          const ny0 = minY / overlay.height;
+          const nx1 = maxX / overlay.width;
+          const ny1 = maxY / overlay.height;
+          const cx = ((nx0 + nx1) * 0.5) * afterFrame.width;
+          const cy = ((ny0 + ny1) * 0.5) * afterFrame.height;
+          const side = Math.max(
+            24,
+            Math.max((nx1 - nx0) * afterFrame.width, (ny1 - ny0) * afterFrame.height) * 1.45,
+          );
+          const sx = Math.max(0, Math.min(afterFrame.width - side, cx - side * 0.5));
+          const sy = Math.max(0, Math.min(afterFrame.height - side, cy - side * 0.5));
+          dstCtx.clearRect(0, 0, 56, 56);
+          dstCtx.drawImage(
+            srcCanvas,
+            sx,
+            sy,
+            Math.min(side, afterFrame.width - sx),
+            Math.min(side, afterFrame.height - sy),
+            0,
+            0,
+            56,
+            56,
+          );
+          nextThumbs[slot] = dstCanvas.toDataURL('image/jpeg', 0.88);
         }
-        if (maxX <= minX || maxY <= minY) continue;
-        const nx0 = minX / overlay.width;
-        const ny0 = minY / overlay.height;
-        const nx1 = maxX / overlay.width;
-        const ny1 = maxY / overlay.height;
-        const cx = ((nx0 + nx1) * 0.5) * afterFrame.width;
-        const cy = ((ny0 + ny1) * 0.5) * afterFrame.height;
-        const side = Math.max(
-          24,
-          Math.max((nx1 - nx0) * afterFrame.width, (ny1 - ny0) * afterFrame.height) * 1.45,
-        );
-        const sx = Math.max(0, Math.min(afterFrame.width - side, cx - side * 0.5));
-        const sy = Math.max(0, Math.min(afterFrame.height - side, cy - side * 0.5));
-        dstCtx.clearRect(0, 0, 56, 56);
-        dstCtx.drawImage(
-          srcCanvas,
-          sx,
-          sy,
-          Math.min(side, afterFrame.width - sx),
-          Math.min(side, afterFrame.height - sy),
-          0,
-          0,
-          56,
-          56,
-        );
-        nextThumbs[slot] = dstCanvas.toDataURL('image/jpeg', 0.88);
-      }
-      if (!cancelled && epoch === photoEpoch.current && Object.keys(nextThumbs).length > 0) {
-        setFaceThumbnails(nextThumbs);
-      }
-    })();
+        if (!cancelled && epoch === photoEpoch.current && Object.keys(nextThumbs).length > 0) {
+          setFaceThumbnails(nextThumbs);
+        } else if (startedFaceThumbKeys.get(photoEpoch) === reqKey) {
+          startedFaceThumbKeys.delete(photoEpoch);
+        }
+        } catch {
+          if (startedFaceThumbKeys.get(photoEpoch) === reqKey) startedFaceThumbKeys.delete(photoEpoch);
+        }
+      })();
+    }, 220);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
+      if (startedFaceThumbKeys.get(photoEpoch) === reqKey) startedFaceThumbKeys.delete(photoEpoch);
     };
-  }, [activePhoto, aiSummary, afterFrame, faceThumbnails, photoEpoch, setFaceThumbnails]);
+  }, [activePhoto, aiSummary, afterFrame, photoLoading, rendering, faceThumbnails, photoEpoch, setFaceThumbnails]);
 
   const handleSelectBuiltinProfile = async (profileId: number) => {
     if (!params) return;

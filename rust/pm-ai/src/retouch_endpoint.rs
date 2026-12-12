@@ -1282,7 +1282,8 @@ impl RetouchEndpointModel {
         ensure!(
             matches!(
                 self.preset,
-                RetouchPreset::FaceSkinUnify
+                RetouchPreset::Blemish
+                    | RetouchPreset::FaceSkinUnify
                     | RetouchPreset::EyeHxs
                     | RetouchPreset::EyeWhiten
                     | RetouchPreset::BodyNeutralGray

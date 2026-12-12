@@ -1454,7 +1454,7 @@ mod support_tests {
         }));
         session.config.retouch_models_dir = Some(directory.path().to_path_buf());
         let mut recipe = Recipe::default();
-        recipe.params.retouch_blemish = 100.0;
+        recipe.params.retouch_textured = 100.0;
         seed_test_endpoint_base(&mut session, &recipe, full, directory.path())?;
         let strengths = degrees_with_dir(&recipe.params, session.config.retouch_models_dir.as_deref());
         let cache = session.retouch.caches[0].as_mut().unwrap();
@@ -1464,11 +1464,11 @@ mod support_tests {
             [px[0], px[1], px[2]].map(|v| (v as f32 + delta) / 255.0)
         }).collect();
         let stage = Stage::new(
-            feature_upstream_for_view_mode(&strengths, 0.0, StageId::Blemish.index(), View::Preview, true),
+            feature_upstream_for_view_mode(&strengths, 0.0, StageId::Textured.index(), View::Preview, true),
             StageData::Full(Pixels::Memory(Arc::new(endpoint))),
         );
         let tag = stage.gpu_tag;
-        cache.stages[StageId::Blemish.index()] = Some(stage);
+        cache.stages[StageId::Textured.index()] = Some(stage);
         cache.composed_l2 = None;
         let canonical = session.render_retouch_models_for_target(
             &recipe, &recipe.params, View::Preview, false, Some((cw, ch)),
@@ -1485,7 +1485,7 @@ mod support_tests {
             }
             let cache = session.retouch.caches[0].as_ref().unwrap();
             assert_eq!((cache.base.width, cache.base.height), (cw, ch));
-            assert_eq!(cache.stages[StageId::Blemish.index()].as_ref().unwrap().gpu_tag, tag);
+            assert_eq!(cache.stages[StageId::Textured.index()].as_ref().unwrap().gpu_tag, tag);
         }
         let after = session.render_retouch_models_for_target(
             &recipe, &recipe.params, View::Preview, false, Some((cw, ch)),

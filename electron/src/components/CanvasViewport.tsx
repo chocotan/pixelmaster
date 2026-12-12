@@ -227,6 +227,16 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     : displayCropEditing ? presented.uncroppedOverview : afterDisplaySlot;
   const hasRenderablePhoto = Boolean(primarySlot || staged.after || staged.neutral || staged.uncropped);
   const processing = useSyncExternalStore(presenter.subscribe, presenter.getProcessing);
+  const isOriginalProcessing = primarySlot?.kind === 'original';
+  const [updatingOverlayVisible, setUpdatingOverlayVisible] = useState(false);
+  useEffect(() => {
+    if (!hasRenderablePhoto || !processing || isOriginalProcessing) {
+      setUpdatingOverlayVisible(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setUpdatingOverlayVisible(true), 160);
+    return () => window.clearTimeout(timer);
+  }, [hasRenderablePhoto, processing, isOriginalProcessing]);
   const logicalSize = primarySlot?.fullSize ?? photoExtent ?? (sourceDimensions
     ? (activeTab === 'crop' ? uncroppedCanvasSize : croppedCanvasSize)(sourceDimensions, crop)
     : presenter.getTarget().canvasSize);
@@ -445,6 +455,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           containerSize: args.containerSize,
           computedImgRect: args.computedImgRect,
           zoom: args.zoom,
+          target: presenter.getTarget(),
         });
       } finally {
         isPaintingRef.current = false;
@@ -874,9 +885,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         );
       })()}
 
-      {hasRenderablePhoto && processing && (
+      {hasRenderablePhoto && (isOriginalProcessing ? processing : updatingOverlayVisible) && (
         <div role="status" className="absolute bottom-14 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-md bg-black/75 text-xs text-white pointer-events-none">
-          {primarySlot?.kind === 'original' ? '原图 · 正在处理完整效果…' : '正在更新视图…'}
+          {isOriginalProcessing ? '原图 · 正在处理完整效果…' : '正在更新视图…'}
         </div>
       )}
 

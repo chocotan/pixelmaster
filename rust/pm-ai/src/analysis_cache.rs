@@ -894,9 +894,14 @@ fn read_presence(reader: &mut impl Read) -> Option<bool> {
 }
 
 fn read_f32_array<const N: usize>(reader: &mut impl Read) -> Option<[f32; N]> {
+    let raw = read_bytes(reader, N * 4)?;
     let mut values = [0.0; N];
-    for value in &mut values {
-        *value = read_f32(reader)?;
+    for (slot, chunk) in values.iter_mut().zip(raw.chunks_exact(4)) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !v.is_finite() {
+            return None;
+        }
+        *slot = v;
     }
     Some(values)
 }
@@ -915,10 +920,15 @@ fn read_body_field(reader: &mut impl Read, expected_condition: i64) -> Option<Bo
     if read_u64(reader)? != BODY_FLOW_VALUES as u64 {
         return None;
     }
+    let raw = read_bytes(reader, BODY_FLOW_VALUES * 4)?;
     let mut interleaved_xy = Vec::new();
     interleaved_xy.try_reserve_exact(BODY_FLOW_VALUES).ok()?;
-    for _ in 0..BODY_FLOW_VALUES {
-        interleaved_xy.push(read_f32(reader)?);
+    for chunk in raw.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !v.is_finite() {
+            return None;
+        }
+        interleaved_xy.push(v);
     }
     let field = BodyShapingFlowField { width, height, condition, flow_from_source, source_from_flow, interleaved_xy };
     field.validate().ok()?;

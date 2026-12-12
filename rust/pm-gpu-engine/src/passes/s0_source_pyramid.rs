@@ -80,16 +80,46 @@ impl SourcePyramid {
             pixels.len() as u64 == u64::from(width) * u64::from(height) * 8,
             "source must contain exactly width * height * 8 RGBA f16 little-endian bytes"
         );
-        let mut sanitized = Vec::with_capacity(pixels.len());
-        let mut alpha_wide = false;
-        for (channel, bytes) in pixels.chunks_exact(2).enumerate() {
-            let value = f16::from_le_bytes([bytes[0], bytes[1]]).to_f32();
-            let bits = f16::from_f32(sanitize(value, channel % 4)).to_le_bytes();
-            if channel % 4 == 3 && u16::from_le_bytes(bits) != 0x3c00 {
-                alpha_wide = true;
+        let rgb_lut = f16_sanitize_u16_lut(false);
+        let alpha_lut = f16_sanitize_u16_lut(true);
+        let mut sanitized = vec![0u8; pixels.len()];
+        let workers = if pixels.len() >= 262_144 {
+            std::thread::available_parallelism().map_or(1, usize::from).min(8)
+        } else {
+            1
+        };
+        let chunk_px = (pixels.len() / 8).div_ceil(workers).max(1);
+        let alpha_wide = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let alpha_ref = &alpha_wide;
+            for (src_chunk, dst_chunk) in pixels
+                .chunks(chunk_px * 8)
+                .zip(sanitized.chunks_mut(chunk_px * 8))
+            {
+                scope.spawn(move || {
+                    let mut local_alpha_wide = false;
+                    for (src_px, dst_px) in src_chunk
+                        .chunks_exact(8)
+                        .zip(dst_chunk.chunks_exact_mut(8))
+                    {
+                        for c in 0..3 {
+                            let idx = c * 2;
+                            let bits = rgb_lut[u16::from_le_bytes([src_px[idx], src_px[idx + 1]]) as usize];
+                            dst_px[idx..idx + 2].copy_from_slice(&bits.to_le_bytes());
+                        }
+                        let a_bits = alpha_lut[u16::from_le_bytes([src_px[6], src_px[7]]) as usize];
+                        if a_bits != 0x3c00 {
+                            local_alpha_wide = true;
+                        }
+                        dst_px[6..8].copy_from_slice(&a_bits.to_le_bytes());
+                    }
+                    if local_alpha_wide {
+                        alpha_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
             }
-            sanitized.extend_from_slice(&bits);
-        }
+        });
+        let alpha_wide = alpha_wide.load(std::sync::atomic::Ordering::Relaxed);
         let cached_alpha = OnceLock::new();
         let _ = cached_alpha.set(alpha_wide);
         Ok(Self {
@@ -516,6 +546,35 @@ pub(crate) fn gamma_to_linear(value: f32) -> f32 {
     } else {
         ((value + 0.055) / 1.055).powf(2.4)
     }
+}
+
+fn f16_sanitize_u16_lut(alpha: bool) -> &'static [u16; 65536] {
+    static RGB_SANITIZE: OnceLock<Box<[u16; 65536]>> = OnceLock::new();
+    static ALPHA_SANITIZE: OnceLock<Box<[u16; 65536]>> = OnceLock::new();
+    let cell = if alpha { &ALPHA_SANITIZE } else { &RGB_SANITIZE };
+    cell.get_or_init(|| {
+        let mut table = vec![0u16; 65536];
+        let channel = if alpha { 3 } else { 0 };
+        for (bits, slot) in table.iter_mut().enumerate() {
+            let v = f16::from_bits(bits as u16).to_f32();
+            *slot = f16::from_f32(sanitize(v, channel)).to_bits();
+        }
+        table.into_boxed_slice().try_into().unwrap()
+    })
+}
+
+pub(crate) fn f16_linear_u16_lut(gamma: bool) -> &'static [u16; 65536] {
+    static LINEAR_LUT: OnceLock<Box<[u16; 65536]>> = OnceLock::new();
+    static GAMMA_LUT: OnceLock<Box<[u16; 65536]>> = OnceLock::new();
+    let cell = if gamma { &GAMMA_LUT } else { &LINEAR_LUT };
+    cell.get_or_init(|| {
+        let f32_lut = f16_to_f32_lut(gamma);
+        let mut table = vec![0u16; 65536];
+        for (bits, slot) in table.iter_mut().enumerate() {
+            *slot = f16::from_f32(f32_lut[bits].min(65504.0)).to_bits();
+        }
+        table.into_boxed_slice().try_into().unwrap()
+    })
 }
 
 fn f16_to_f32_lut(gamma: bool) -> &'static [f32; 65536] {
