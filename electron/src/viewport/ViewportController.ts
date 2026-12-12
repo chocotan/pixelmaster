@@ -9,7 +9,7 @@ import { editorEventBus } from '../state/eventBus';
 import { photoPreviewCache } from '../state/photoPreviewCache';
 import { finishTraceOutcome, forkRenderTrace, invalidateTraceEpoch, isInteractionActive, markInteraction,
   markViewportExact, traceIpc } from '../state/interactionTrace';
-import { AtomicPresenter, type TextureSlotState, type VersionBarrier } from './AtomicPresenter';
+import { AtomicPresenter, type PresenterTarget, type TextureSlotState, type VersionBarrier } from './AtomicPresenter';
 import { canvasToTexelMatrix, clampDpr, computeScreenMatchedEdge, computeViewportGeometry,
   type PixelRect, type PixelSize, type ViewportGeometry } from './viewMath';
 import { requestGlobalHistogram, requestViewportRender } from './viewportTransport';
@@ -129,16 +129,41 @@ export class ViewportController {
       dpr: this.camera.dpr, zoom: this.camera.zoom, pan: this.camera.pan,
       hasAiRetouch: hasAiRetouchParams(params), cropEditing });
   }
-  private syncTarget(): ViewportGeometry | null {
+  private buildTarget(): { geom: ViewportGeometry; target: PresenterTarget } | null {
     if (!this.params) return null;
     const geom = this.geometry(this.params);
-    this.presenter.setTarget({ version: this.version(), canvasSize: geom.canvasSize,
-      visibleRect: geom.visibleRect, targetDensity: geom.targetDensity,
-      cropEditing: this.camera.cropEditing, crop: this.params.crop, needsNeutral: this.compareMode !== 'none',
-      view: { viewportSize: { ...this.camera.viewportSize }, dpr: this.camera.dpr,
-        imageRect: { left: geom.imgRect.left, top: geom.imgRect.top, width: geom.imgRect.width, height: geom.imgRect.height },
-        zoom: this.camera.zoom, cropEditing: this.camera.cropEditing, compareMode: this.compareMode, crop: this.params.crop } });
-    return geom;
+    return {
+      geom,
+      target: {
+        version: this.version(),
+        canvasSize: geom.canvasSize,
+        visibleRect: geom.visibleRect,
+        targetDensity: geom.targetDensity,
+        cropEditing: this.camera.cropEditing,
+        crop: this.params.crop,
+        needsNeutral: this.compareMode !== 'none',
+        view: {
+          viewportSize: { ...this.camera.viewportSize },
+          dpr: this.camera.dpr,
+          imageRect: {
+            left: geom.imgRect.left,
+            top: geom.imgRect.top,
+            width: geom.imgRect.width,
+            height: geom.imgRect.height,
+          },
+          zoom: this.camera.zoom,
+          cropEditing: this.camera.cropEditing,
+          compareMode: this.compareMode,
+          crop: this.params.crop,
+        },
+      },
+    };
+  }
+  private syncTarget(): ViewportGeometry | null {
+    const built = this.buildTarget();
+    if (!built) return null;
+    this.presenter.setTarget(built.target);
+    return built.geom;
   }
   invalidatePhoto(path: string | null = null, editedCacheEligible = true): number {
     this.editedCacheEligible = editedCacheEligible;
@@ -173,15 +198,28 @@ export class ViewportController {
     const camera = { ...this.camera, ...next, dpr: clampDpr(next.dpr ?? this.camera.dpr) };
     if (JSON.stringify(camera) === JSON.stringify(this.camera)) return;
     this.camera = camera; this.viewportSeq++;
-    this.syncTarget();
-    if (this.cameraTimer !== null) clearTimeout(this.cameraTimer);
+    if (this.cameraTimer !== null) {
+      clearTimeout(this.cameraTimer);
+      this.cameraTimer = null;
+    }
+    const built = this.buildTarget();
+    if (
+      !this.afterDirty &&
+      this.params &&
+      this.nativeReadyEpoch === this.photoEpoch &&
+      built &&
+      this.presenter.syncCameraIfCovered(built.target)
+    ) {
+      return;
+    }
+    if (built) this.presenter.setTarget(built.target);
     if (!this.params || this.nativeReadyEpoch !== this.photoEpoch) return;
     const version = this.version();
     const refresh = () => {
       this.cameraTimer = null;
       if (!this.current(version) || !this.params || !this.curves) return;
       if (isInteractionActive()) { this.cameraTimer = setTimeout(refresh, 75); return; }
-      this.enqueue(this.params, this.curves, this.localCurves, false);
+      this.enqueue(this.params, this.curves, this.localCurves, true);
     };
     this.cameraTimer = setTimeout(refresh, 75);
   }
@@ -373,7 +411,15 @@ export class ViewportController {
       this.photoEpoch, geom, this.viewportSeq, true).catch((error) => {
       if (!isSdkCancellationError(error)) this.callbacks.onError?.(String(error));
     });
-    if (mode !== 'before' && this.afterDirty && this.curves) this.enqueue(this.params, this.curves, this.localCurves, false);
+    const presentedAfter = this.presenter.getPresented().afterViewport;
+    const afterStaleForCamera =
+      !presentedAfter ||
+      !presentedAfter.visibleRectCovered ||
+      !presentedAfter.targetDensityMet ||
+      presentedAfter.version.viewportSeq !== this.viewportSeq;
+    if (mode !== 'before' && this.curves && (this.afterDirty || afterStaleForCamera)) {
+      this.enqueue(this.params, this.curves, this.localCurves, false);
+    }
   }
   private neutralKey(epoch: number, params: AdjustParams, geom: ViewportGeometry): string {
     return `${comparisonFrameKey(epoch, params, Math.max(geom.outputSize.width, geom.outputSize.height), this.callbacks.getDcpProfilePath?.() ?? null)}:${JSON.stringify(geom.renderRect)}`;

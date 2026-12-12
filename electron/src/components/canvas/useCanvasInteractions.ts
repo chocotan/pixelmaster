@@ -36,6 +36,7 @@ export interface UseCanvasInteractionsOptions {
   onUpdateEditorUi: (patch: Partial<EditorUiState>) => void;
   onZoomChange: (nextZoom: number) => void;
   onPanChange: (nextPan: { x: number; y: number }) => void;
+  onCameraChange?: (nextZoom: number, nextPan: { x: number; y: number }) => void;
   onCropChange: (nextCrop: CropSettings, commit: boolean) => void;
   onAiObjectPoint?: (nx: number, ny: number, positive: boolean) => void;
   onAiObjectBox?: (box: [number, number, number, number]) => void;
@@ -96,6 +97,7 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     onUpdateEditorUi,
     onZoomChange,
     onPanChange,
+    onCameraChange,
     onCropChange,
     onAiObjectPoint,
     onAiObjectBox,
@@ -406,20 +408,25 @@ export function useCanvasInteractions(opts: UseCanvasInteractionsOptions) {
     const nextZoom = Math.min(16, Math.max(0.1, curZoom * factor));
     if (nextZoom === curZoom) return;
     zoomLiveRef.current = nextZoom;
+    let nextPan = curPan;
     const container = containerRef.current;
     if (container) {
       const rect = container.getBoundingClientRect();
       const mx = e.clientX - (rect.left + rect.width / 2);
       const my = e.clientY - (rect.top + rect.height / 2);
       const ratio = nextZoom / curZoom;
-      const nextPan = {
+      nextPan = {
         x: mx - (mx - curPan.x) * ratio,
         y: my - (my - curPan.y) * ratio,
       };
       panLiveRef.current = nextPan;
-      onPanChange(nextPan);
     }
-    onZoomChange(nextZoom);
+    if (onCameraChange) {
+      onCameraChange(nextZoom, nextPan);
+    } else {
+      if (container) onPanChange(nextPan);
+      onZoomChange(nextZoom);
+    }
   };
 
   const handleCropPointerDown = (e: React.MouseEvent, mode: CropDragHandle) => {

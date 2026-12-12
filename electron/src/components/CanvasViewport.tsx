@@ -13,7 +13,7 @@ import type { LiquifyAction } from '../hooks/useManualTools';
 import { beginInteraction, interactionPhotoEpoch, isTracePending, markInteraction, markTraceUiPaint, visualTraceId } from '../state/interactionTrace';
 import type { RepairStrokePayload } from '../services/nativeClient';
 import { editorActions, useEditorStore } from '../store/editorStore';
-import type { AtomicPresenter } from '../viewport/AtomicPresenter';
+import type { AtomicPresenter, TextureSlotState } from '../viewport/AtomicPresenter';
 import { croppedCanvasSize, uncroppedCanvasSize } from '../viewport/viewMath';
 import { CropOverlay } from './canvas/CropOverlay';
 import { AiCreativeOverlay } from './canvas/AiCreativeOverlay';
@@ -152,8 +152,12 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const editorUi = useEditorStore((s) => s.editorUi);
   const liquifyStatus = useEditorStore((s) => s.liquifyStatus);
   const repairStatus = useEditorStore((s) => s.repairStatus);
-  const { updateEditorUi: onUpdateEditorUi, setZoom: onZoomChange, setPan: onPanChange } =
-    editorActions;
+  const {
+    updateEditorUi: onUpdateEditorUi,
+    setZoom: onZoomChange,
+    setPan: onPanChange,
+    setCamera: onCameraChange,
+  } = editorActions;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const imageBoxRef = useRef<HTMLDivElement | null>(null);
@@ -173,6 +177,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const [presenterTick, setPresenterTick] = useState(0);
   const paintCanvasRef = useRef<(committedAt: number) => void>(() => {});
   const isPaintingRef = useRef(false);
+  const fullFallbackRef = useRef<TextureSlotState | null>(null);
   const presented = presenter.getPresented();
   const staged = presenter.getStaged();
   const lastSlotRefs = useRef({
@@ -225,7 +230,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   const neutralDisplaySlot = presented.neutralBefore;
   const primarySlot = displayCompare === 'before' ? neutralDisplaySlot
     : displayCropEditing ? presented.uncroppedOverview : afterDisplaySlot;
-  const hasRenderablePhoto = Boolean(primarySlot || staged.after || staged.neutral || staged.uncropped);
+  const hasRenderablePhoto = Boolean(
+    primarySlot || afterDisplaySlot || presented.uncroppedOverview || staged.after || staged.neutral || staged.uncropped,
+  );
   const processing = useSyncExternalStore(presenter.subscribe, presenter.getProcessing);
   const isOriginalProcessing = primarySlot?.kind === 'original';
   const [updatingOverlayVisible, setUpdatingOverlayVisible] = useState(false);
@@ -234,7 +241,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       setUpdatingOverlayVisible(false);
       return;
     }
-    const timer = window.setTimeout(() => setUpdatingOverlayVisible(true), 160);
+    const timer = window.setTimeout(() => setUpdatingOverlayVisible(true), 260);
     return () => window.clearTimeout(timer);
   }, [hasRenderablePhoto, processing, isOriginalProcessing]);
   const logicalSize = primarySlot?.fullSize ?? photoExtent ?? (sourceDimensions
@@ -331,6 +338,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     onUpdateEditorUi,
     onZoomChange,
     onPanChange,
+    onCameraChange,
     onCropChange,
     onAiObjectPoint,
     onAiObjectBox,
@@ -436,6 +444,23 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ) {
         return;
       }
+      if (
+        fullFallbackRef.current &&
+        (fullFallbackRef.current.version.photoEpoch !== snapshot.version.photoEpoch ||
+          fullFallbackRef.current.version.geometryRevision !== snapshot.version.geometryRevision)
+      ) {
+        fullFallbackRef.current = null;
+      }
+      if (
+        snapshot.afterViewport &&
+        snapshot.afterViewport.quality === 'exact' &&
+        snapshot.afterViewport.validRect.x === 0 &&
+        snapshot.afterViewport.validRect.y === 0 &&
+        snapshot.afterViewport.validRect.width === snapshot.afterViewport.fullSize.width &&
+        snapshot.afterViewport.validRect.height === snapshot.afterViewport.fullSize.height
+      ) {
+        fullFallbackRef.current = snapshot.afterViewport;
+      }
       isPaintingRef.current = true;
       let timings: ReturnType<typeof drawPresentedSnapshot>;
       try {
@@ -456,6 +481,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
           computedImgRect: args.computedImgRect,
           zoom: args.zoom,
           target: presenter.getTarget(),
+          fallbackAfter: fullFallbackRef.current,
         });
       } finally {
         isPaintingRef.current = false;

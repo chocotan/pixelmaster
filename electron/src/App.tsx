@@ -124,8 +124,6 @@ export const App: React.FC = () => {
     [],
   );
 
-  const zoom = useEditorStore((s) => s.zoom);
-  const pan = useEditorStore((s) => s.pan);
   const photoLoading = useEditorStore((s) => s.photoLoading);
   const photoStage = useEditorStore((s) => s.photoStage);
   const prepSnapshot = useEditorStore((s) => s.prepSnapshot);
@@ -234,8 +232,6 @@ export const App: React.FC = () => {
     localCurves,
     backend,
     tab,
-    zoom,
-    pan,
     viewportSize,
     dcpProfilePathRef,
     localCurvesRef,

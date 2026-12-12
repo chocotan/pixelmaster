@@ -296,6 +296,65 @@ export class AtomicPresenter {
     this.notify();
   }
 
+  /**
+   * Synchronizes the active camera transform immediately without re-rendering when
+   * currently presented GL textures already cover the new visible region and density.
+   */
+  syncCameraIfCovered(next: PresenterTarget): boolean {
+    if (
+      !next.view ||
+      next.version.photoEpoch !== this.target.version.photoEpoch ||
+      next.version.intentSeq !== this.target.version.intentSeq ||
+      next.version.geometryRevision !== this.target.version.geometryRevision ||
+      next.cropEditing !== this.target.cropEditing ||
+      next.needsNeutral !== this.target.needsNeutral
+    ) {
+      return false;
+    }
+    const primaryRole: TextureRole = next.cropEditing ? 'uncropped' : 'after';
+    const requiredRoles: TextureRole[] = next.needsNeutral ? [primaryRole, 'neutral'] : [primaryRole];
+    const isCoveredAtTarget = (slot: TextureSlotState | null, role: TextureRole): boolean => {
+      if (!slot || !slot.uploadedToGl || slot.quality === 'proxy') return false;
+      if (
+        slot.version.photoEpoch !== next.version.photoEpoch ||
+        slot.version.geometryRevision !== next.version.geometryRevision
+      ) {
+        return false;
+      }
+      if (role !== 'neutral' && slot.version.intentSeq !== next.version.intentSeq) return false;
+      if (!sameSizeWithTolerance(slot.fullSize, next.canvasSize)) return false;
+      if (next.cropEditing && next.crop && !textureMatchesCrop(slot, next.crop, true)) return false;
+      if (!rectCovers(slot.validRect, next.visibleRect, 2)) return false;
+      return (
+        slot.width + 1 >= slot.validRect.width * next.targetDensity &&
+        slot.height + 1 >= slot.validRect.height * next.targetDensity
+      );
+    };
+    for (const role of requiredRoles) {
+      if (this.staged[role]) return false;
+      if (!isCoveredAtTarget(this.getPresentedSlot(role), role)) return false;
+    }
+    const bumpSlot = (slot: TextureSlotState | null): TextureSlotState | null =>
+      slot ? { ...slot, version: { ...slot.version, viewportSeq: next.version.viewportSeq } } : null;
+    this.target = next;
+    this.presented = {
+      view: next.view,
+      version: { ...next.version },
+      afterViewport: primaryRole === 'after' ? bumpSlot(this.presented.afterViewport) : this.presented.afterViewport,
+      neutralBefore: next.needsNeutral ? bumpSlot(this.presented.neutralBefore) : this.presented.neutralBefore,
+      uncroppedOverview:
+        primaryRole === 'uncropped' ? bumpSlot(this.presented.uncroppedOverview) : this.presented.uncroppedOverview,
+      overlayMask:
+        this.presented.overlayMask &&
+        this.presented.overlayMask.version.photoEpoch === next.version.photoEpoch &&
+        this.presented.overlayMask.version.geometryRevision === next.version.geometryRevision
+          ? bumpSlot(this.presented.overlayMask)
+          : this.presented.overlayMask,
+    };
+    this.notify();
+    return true;
+  }
+
   private evaluateReadinessFlags(
     role: TextureRole,
     pixelWidth: number,
@@ -361,7 +420,9 @@ export class AtomicPresenter {
       if (version.viewportSeq < baseline.version.viewportSeq) return 'stale_viewport';
       if (QUALITY_RANK[candidate.quality] < QUALITY_RANK[baseline.quality]) return 'quality_downgrade';
       if (
-        role !== 'overlay' && sameSizeWithTolerance(baseline.fullSize, this.target.canvasSize) &&
+        role !== 'overlay' &&
+        version.viewportSeq === baseline.version.viewportSeq &&
+        sameSizeWithTolerance(baseline.fullSize, this.target.canvasSize) &&
         rectCovers(baseline.validRect, this.target.visibleRect, 2) &&
         (candidate.width + 1 < candidate.validRect.width * baseline.width / baseline.validRect.width ||
           candidate.height + 1 < candidate.validRect.height * baseline.height / baseline.validRect.height)

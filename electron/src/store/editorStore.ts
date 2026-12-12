@@ -239,6 +239,7 @@ export const editorActions = {
   },
   setZoom: makeFieldSetter(editorStore, 'zoom'),
   setPan: makeFieldSetter(editorStore, 'pan'),
+  setCamera: (zoom: number, pan: { x: number; y: number }) => editorStore.setState({ zoom, pan }),
 
   setTab: makeFieldSetter(editorStore, 'tab'),
   setCanvasTool: makeFieldSetter(editorStore, 'canvasTool'),

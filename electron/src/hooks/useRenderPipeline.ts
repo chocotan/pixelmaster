@@ -32,8 +32,6 @@ export interface UseRenderPipelineOptions {
   localCurves: Record<string, CurveBank>;
   backend: BackendInfo | null;
   tab: InspectorTab;
-  zoom: number;
-  pan: { x: number; y: number };
   viewportSize: { width: number; height: number };
   dcpProfilePathRef: React.MutableRefObject<string | null>;
   localCurvesRef: React.MutableRefObject<Record<string, CurveBank>>;
@@ -64,8 +62,6 @@ export function useRenderPipeline({
   localCurves,
   backend,
   tab,
-  zoom,
-  pan,
   viewportSize,
   dcpProfilePathRef,
   localCurvesRef,
@@ -192,7 +188,11 @@ export function useRenderPipeline({
     };
   }, [dpr]);
 
+  const cameraInputsRef = useRef({ viewportSize, dpr, cropEditing: tab === 'crop' });
+  cameraInputsRef.current = { viewportSize, dpr, cropEditing: tab === 'crop' };
+
   useEffect(() => {
+    const { zoom, pan } = editorStore.getState();
     ctrl.updateCamera({
       viewportSize,
       dpr,
@@ -200,7 +200,24 @@ export function useRenderPipeline({
       pan,
       cropEditing: tab === 'crop',
     });
-  }, [ctrl, viewportSize, dpr, zoom, pan, tab]);
+  }, [ctrl, viewportSize, dpr, tab]);
+
+  useEffect(() => {
+    let prevZoom = editorStore.getState().zoom;
+    let prevPan = editorStore.getState().pan;
+    return editorStore.subscribe(() => {
+      const { zoom, pan } = editorStore.getState();
+      if (zoom !== prevZoom || pan !== prevPan) {
+        prevZoom = zoom;
+        prevPan = pan;
+        ctrl.updateCamera({
+          ...cameraInputsRef.current,
+          zoom,
+          pan,
+        });
+      }
+    });
+  }, [ctrl]);
 
   useEffect(() => {
     ctrl.setOverlayMask(overlayFrame, overlayFrame?.photoEpoch ?? ctrl.photoEpoch);

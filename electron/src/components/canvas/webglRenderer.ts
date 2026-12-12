@@ -21,6 +21,7 @@ export interface DoubleBufferedGlSlot { front: GlTexBuffer; back: GlTexBuffer; }
 export interface GlState {
   gl: WebGL2RenderingContext; program: WebGLProgram; vao: WebGLVertexArrayObject;
   after: DoubleBufferedGlSlot; neutral: DoubleBufferedGlSlot; uncropped: DoubleBufferedGlSlot; overlay: DoubleBufferedGlSlot;
+  afterFallback: GlTexBuffer | null;
   uniforms: Record<string, WebGLUniformLocation | null>;
 }
 const ROLES = ['after', 'neutral', 'uncropped', 'overlay'] as const;
@@ -77,10 +78,11 @@ export function initWebGl2(canvas: HTMLCanvasElement): GlState | null {
     gl.uniform1i(gl.getUniformLocation(program, `u_${name}`), unit);
   for (const name of ['viewportCss', 'imgRectCss', 'bgColor', 'compareMode', 'splitPos', 'hasAfter', 'afterRect',
     'hasNeutral', 'neutralRect', 'hasUncropped', 'hasOverlay', 'cropEditing']) uniforms[name] = gl.getUniformLocation(program, `u_${name}`);
-  return { gl, program, vao, ...slots, uniforms };
+  return { gl, program, vao, ...slots, afterFallback: null, uniforms };
 }
 export function disposeViewportGl(state: GlState): void {
   for (const role of ROLES) { state.gl.deleteTexture(state[role].front.tex); state.gl.deleteTexture(state[role].back.tex); }
+  if (state.afterFallback) state.gl.deleteTexture(state.afterFallback.tex);
   state.gl.bindVertexArray(null); state.gl.useProgram(null);
   state.gl.deleteVertexArray(state.vao); state.gl.deleteProgram(state.program);
 }
@@ -109,7 +111,8 @@ export interface DrawSnapshotOptions {
   compareMode: 'none' | 'before' | 'split'; splitPos: number;
   containerSize: { width: number; height: number } | null;
   computedImgRect: { left: number; top: number; width: number; height: number } | null; zoom: number;
-  target?: { version: { photoEpoch: number; geometryRevision: number }; targetDensity: number };
+  target?: { version: { photoEpoch: number; geometryRevision: number; viewportSeq?: number }; targetDensity: number };
+  fallbackAfter?: TextureSlotState | null;
 }
 export interface ViewportDrawTimings { texUploadMs: number; glDrawMs: number; sources: readonly object[]; }
 function normalizedRect(slot: TextureSlotState | null): [number, number, number, number] {
@@ -142,13 +145,22 @@ export function drawPresentedSnapshot(opts: DrawSnapshotOptions): ViewportDrawTi
   const { promotedRoles, snapshot } = opts.commitReady();
   if (state) swapPromotedGlSlots(state, promotedRoles);
   const view = snapshot.view;
-  const viewport = view?.viewportSize ?? opts.containerSize ?? { width: 1, height: 1 };
+  const liveCameraTransition = Boolean(
+    opts.target &&
+    opts.target.version.viewportSeq !== undefined &&
+    opts.computedImgRect &&
+    opts.containerSize &&
+    snapshot.version.photoEpoch === opts.target.version.photoEpoch &&
+    snapshot.version.geometryRevision === opts.target.version.geometryRevision &&
+    snapshot.version.viewportSeq !== opts.target.version.viewportSeq
+  );
+  const viewport = liveCameraTransition ? opts.containerSize! : (view?.viewportSize ?? opts.containerSize ?? { width: 1, height: 1 });
   const dpr = view?.dpr ?? Math.min(2.5, Math.max(1, window.devicePixelRatio || 1));
-  const imageRect = view?.imageRect ?? opts.computedImgRect ?? { left: 0, top: 0, ...viewport };
+  const imageRect = liveCameraTransition ? opts.computedImgRect! : (view?.imageRect ?? opts.computedImgRect ?? { left: 0, top: 0, ...viewport });
   const cropEditing = view?.cropEditing ?? opts.cropEditing;
   const compare = view?.compareMode ?? opts.compareMode;
   const crop = view?.crop ?? opts.crop;
-  const zoom = view?.zoom ?? opts.zoom;
+  const zoom = liveCameraTransition ? opts.zoom : (view?.zoom ?? opts.zoom);
   const width = Math.max(1, Math.round(viewport.width * dpr)), height = Math.max(1, Math.round(viewport.height * dpr));
   if (canvas.width !== width) canvas.width = width;
   if (canvas.height !== height) canvas.height = height;
@@ -156,13 +168,29 @@ export function drawPresentedSnapshot(opts: DrawSnapshotOptions): ViewportDrawTi
     const physicalRatio = dpr / (window.devicePixelRatio || 1);
     canvas.style.width = `${viewport.width * physicalRatio}px`; canvas.style.height = `${viewport.height * physicalRatio}px`;
   }
+  const visibleBounds = (fullSize: { width: number; height: number }) => {
+    const sx = imageRect.width / fullSize.width, sy = imageRect.height / fullSize.height;
+    const x = Math.max(0, Math.min(fullSize.width, -imageRect.left / sx));
+    const y = Math.max(0, Math.min(fullSize.height, -imageRect.top / sy));
+    const right = Math.max(x, Math.min(fullSize.width, (viewport.width - imageRect.left) / sx));
+    const bottom = Math.max(y, Math.min(fullSize.height, (viewport.height - imageRect.top) / sy));
+    return { sx, sy, rect: { x, y, width: right - x, height: bottom - y } };
+  };
+  const coversVisible = (slot: TextureSlotState) =>
+    rectCovers(slot.validRect, visibleBounds(slot.fullSize).rect, 2);
+  const sameEpochGeom = (slot: TextureSlotState | null | undefined, uncropped: boolean): slot is TextureSlotState =>
+    Boolean(
+      slot &&
+      slot.quality !== 'proxy' &&
+      (!crop || textureMatchesCrop(slot, crop, uncropped)) &&
+      slot.version.photoEpoch === snapshot.version.photoEpoch &&
+      slot.version.geometryRevision === snapshot.version.geometryRevision,
+    );
   const valid = (slot: TextureSlotState | null, uncropped: boolean) => {
     if (!slot || slot.quality === 'proxy' || (crop && !textureMatchesCrop(slot, crop, uncropped))) return false;
-    const sx = imageRect.width / slot.fullSize.width, sy = imageRect.height / slot.fullSize.height;
-    const x = Math.max(0, Math.min(slot.fullSize.width, -imageRect.left / sx));
-    const y = Math.max(0, Math.min(slot.fullSize.height, -imageRect.top / sy));
-    const right = Math.max(x, Math.min(slot.fullSize.width, (viewport.width - imageRect.left) / sx));
-    const bottom = Math.max(y, Math.min(slot.fullSize.height, (viewport.height - imageRect.top) / sy));
+    const { sx, sy, rect } = visibleBounds(slot.fullSize);
+    if (!rectCovers(slot.validRect, rect, 2)) return false;
+    if (liveCameraTransition) return true;
     const targetDensity =
       opts.target &&
       opts.target.targetDensity > 0 &&
@@ -171,10 +199,23 @@ export function drawPresentedSnapshot(opts: DrawSnapshotOptions): ViewportDrawTi
         ? opts.target.targetDensity
         : 1;
     return slot.width + 1 >= slot.validRect.width * Math.min(targetDensity, sx * dpr) &&
-      slot.height + 1 >= slot.validRect.height * Math.min(targetDensity, sy * dpr) &&
-      rectCovers(slot.validRect, { x, y, width: right - x, height: bottom - y }, 2);
+      slot.height + 1 >= slot.validRect.height * Math.min(targetDensity, sy * dpr);
   };
-  const after = compare !== 'before' && !cropEditing && valid(snapshot.afterViewport, false) ? snapshot.afterViewport : null;
+  let after = compare !== 'before' && !cropEditing && valid(snapshot.afterViewport, false) ? snapshot.afterViewport : null;
+  let usingFallbackAfter = false;
+  if (!after && opts.target && compare !== 'before' && !cropEditing) {
+    const fallbackCandidates = [snapshot.afterViewport, opts.fallbackAfter].filter((s): s is TextureSlotState =>
+      sameEpochGeom(s, false),
+    );
+    const coveredFallback = fallbackCandidates.find((s) => coversVisible(s));
+    if (coveredFallback) {
+      after = coveredFallback;
+      usingFallbackAfter = true;
+    } else if (fallbackCandidates.length > 0) {
+      after = fallbackCandidates[0];
+      usingFallbackAfter = true;
+    }
+  }
   const uncropped = compare !== 'before' && cropEditing && valid(snapshot.uncroppedOverview, true) ? snapshot.uncroppedOverview : null;
   const neutral = compare !== 'none' && valid(snapshot.neutralBefore, cropEditing) ? snapshot.neutralBefore : null;
   const photo = cropEditing ? uncropped : after;
@@ -184,7 +225,7 @@ export function drawPresentedSnapshot(opts: DrawSnapshotOptions): ViewportDrawTi
     snapshot.overlayMask.fullSize.width === photo?.fullSize.width && snapshot.overlayMask.fullSize.height === photo?.fullSize.height
     ? snapshot.overlayMask : null;
   const sources: object[] = [];
-  if (compare !== 'before' && photo) {
+  if (compare !== 'before' && photo && !usingFallbackAfter) {
     sources.push(photo); if (overlay) sources.push(overlay);
   }
   if (compare !== 'none' && neutral) sources.push(neutral);
@@ -202,11 +243,16 @@ export function drawPresentedSnapshot(opts: DrawSnapshotOptions): ViewportDrawTi
     const filter = zoom >= 4 ? gl.NEAREST : gl.LINEAR;
     for (const [unit, role] of ROLES.entries()) {
       const slot = role === 'after' ? after : role === 'uncropped' ? uncropped : role === 'neutral' ? neutral : overlay;
-      if (slot) texUploadMs += upload(gl, state[role].front, unit, slot, role === 'overlay' ? gl.LINEAR : filter, slot.contentDigest);
+      if (slot) {
+        const useFallback = role === 'after' && usingFallbackAfter;
+        const texBuf = useFallback ? (state.afterFallback ??= texture(gl, SCRATCH)) : state[role].front;
+        texUploadMs += upload(gl, texBuf, useFallback ? SCRATCH : unit, slot, role === 'overlay' ? gl.LINEAR : filter, slot.contentDigest);
+      }
     }
     gl.viewport(0, 0, width, height); gl.useProgram(state.program); gl.bindVertexArray(state.vao);
     for (const [unit, role] of ROLES.entries()) {
-      gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, state[role].front.tex);
+      const texBuf = role === 'after' && usingFallbackAfter && state.afterFallback ? state.afterFallback : state[role].front;
+      gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, texBuf.tex);
     }
     gl.uniform2f(u.viewportCss, viewport.width, viewport.height);
     gl.uniform4f(u.imgRectCss, imageRect.left, imageRect.top, imageRect.width, imageRect.height);
