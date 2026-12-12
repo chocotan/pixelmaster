@@ -797,6 +797,25 @@ fn compute_vertex_scales(atlas: &FaceUvAtlas, scale_526: &[[f32; 2]; NUM_VERTS])
             scales[v][1] = dist2(p55, scale_526[v]) * atlas.ref_inv_dist_v55[v];
         }
     }
+    // Avoid zero-scale pinch singularity at nose-tip vertex 55 (`dist2(p55, p55) == 0`).
+    let mut sum55 = 0.0f32;
+    let mut cnt55 = 0u32;
+    for &[a, b, c] in &atlas.tris {
+        let tri = [a as usize, b as usize, c as usize];
+        if tri.contains(&55) {
+            for &nv in &tri {
+                if nv != 55 && cnt_area[nv] > 0 && scales[nv][1] > 0.0 {
+                    sum55 += scales[nv][1];
+                    cnt55 += 1;
+                }
+            }
+        }
+    }
+    if cnt55 > 0 {
+        scales[55][1] = sum55 / cnt55 as f32;
+    } else if cnt_area[55] > 0 {
+        scales[55][1] = scales[55][0];
+    }
 
     // Inner-lip symmetrization prevents closed-mouth collapse.
     let avg = |a: [f32; 2], b: [f32; 2]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])];
@@ -942,27 +961,28 @@ impl UvMeshField {
             contour_slots.push((AtlasSlot::VFaceRightNeg, -v_r, PartMode::Full));
         }
         let mut has_face_lift = false;
-        if !use_neural_slim {
-            if slim_l.abs() > 1e-4 {
-                contour_slots.push((AtlasSlot::FaceLift, slim_l, PartMode::LeftHalf));
-                has_face_lift = true;
-            }
-            if slim_r.abs() > 1e-4 {
-                contour_slots.push((AtlasSlot::FaceLift, slim_r, PartMode::RightHalf));
-                has_face_lift = true;
-            }
+        let face_lift_w = if use_neural_slim { 0.78 } else { 1.0 };
+        if slim_l.abs() > 1e-4 {
+            contour_slots.push((AtlasSlot::FaceLift, slim_l * face_lift_w, PartMode::LeftHalf));
+            has_face_lift = true;
         }
-        if ct > 1e-4 {
-            contour_slots.push((AtlasSlot::ChinTuckPos, ct, PartMode::Full));
-        } else if ct < -1e-4 {
-            contour_slots.push((AtlasSlot::ChinTuckNeg, -ct, PartMode::Full));
+        if slim_r.abs() > 1e-4 {
+            contour_slots.push((AtlasSlot::FaceLift, slim_r * face_lift_w, PartMode::RightHalf));
+            has_face_lift = true;
+        }
+        let ct_w = ct * 0.68;
+        if ct_w > 1e-4 {
+            contour_slots.push((AtlasSlot::ChinTuckPos, ct_w, PartMode::Full));
+        } else if ct_w < -1e-4 {
+            contour_slots.push((AtlasSlot::ChinTuckNeg, -ct_w, PartMode::Full));
         }
 
         let mut whole_slots: Vec<(AtlasSlot, f32, PartMode)> = Vec::with_capacity(4);
-        if sf > 1e-4 {
-            whole_slots.push((AtlasSlot::ShortFacePos, sf, PartMode::Full));
-        } else if sf < -1e-4 {
-            whole_slots.push((AtlasSlot::ShortFaceNeg, -sf, PartMode::Full));
+        let sf_w = sf * 0.62;
+        if sf_w > 1e-4 {
+            whole_slots.push((AtlasSlot::ShortFacePos, sf_w, PartMode::Full));
+        } else if sf_w < -1e-4 {
+            whole_slots.push((AtlasSlot::ShortFaceNeg, -sf_w, PartMode::Full));
         }
         // Polarity verified against UI & legacy face.rs:
         //   +philtrum shortens philtrum; +mid_face/+lower_face lengthen mid/lower thirds.
@@ -971,15 +991,17 @@ impl UvMeshField {
         } else if ph < -1e-4 {
             whole_slots.push((AtlasSlot::PhiltrumNeg, -ph, PartMode::Full));
         }
-        if mf < -1e-4 {
-            whole_slots.push((AtlasSlot::MidFacePos, -mf, PartMode::Full));
-        } else if mf > 1e-4 {
-            whole_slots.push((AtlasSlot::MidFaceNeg, mf, PartMode::Full));
+        let mf_w = mf * 0.78;
+        if mf_w < -1e-4 {
+            whole_slots.push((AtlasSlot::MidFacePos, -mf_w, PartMode::Full));
+        } else if mf_w > 1e-4 {
+            whole_slots.push((AtlasSlot::MidFaceNeg, mf_w, PartMode::Full));
         }
-        if lf < -1e-4 {
-            whole_slots.push((AtlasSlot::LowerFacePos, -lf, PartMode::Full));
-        } else if lf > 1e-4 {
-            whole_slots.push((AtlasSlot::LowerFaceNeg, lf, PartMode::Full));
+        let lf_w = lf * 0.68;
+        if lf_w < -1e-4 {
+            whole_slots.push((AtlasSlot::LowerFacePos, -lf_w, PartMode::Full));
+        } else if lf_w > 1e-4 {
+            whole_slots.push((AtlasSlot::LowerFaceNeg, lf_w, PartMode::Full));
         }
 
         let mut mouth_slots: Vec<(AtlasSlot, f32, PartMode)> = Vec::with_capacity(1);

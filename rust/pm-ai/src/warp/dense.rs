@@ -1161,7 +1161,7 @@ impl SmallFaceField {
 
         // 3. Deform inner vertices 0..101 (`face_small`, split `face_width`, and `FaceWarp3D`).
         let mut dst = src;
-        let small_strength = small_t * 0.092 * (0.50 * (s_pt[1] / sh_safe) + 0.80).clamp(0.0, 1.0);
+        let small_strength = small_t * 0.064 * (0.50 * (s_pt[1] / sh_safe) + 0.80).clamp(0.0, 1.0);
         let half_bw = (0.5 * bw).max(1.0);
         let max_l = (77..=85)
             .map(|k| -((src[k][0] - s_pt[0]) * ex[0] + (src[k][1] - s_pt[1]) * ex[1]))
@@ -1199,14 +1199,16 @@ impl SmallFaceField {
                 let s_lr = smoothstep(-0.08 * bw, 0.08 * bw, lx);
                 let fw_t = fw_l_t * (1.0 - s_lr) + fw_r_t * s_lr;
                 let yaw_lr = yaw_l * (1.0 - s_lr) + yaw_r * s_lr;
-                let fw_amp = (fw_t * 0.064 * yaw_lr).clamp(-0.082, 0.088);
-                // Forehead & jawline scale smoothly outward/inward; inner eyes/nose/mouth core stays rigid
-                let w_core = if i >= 77 {
+                let fw_amp = (fw_t * 0.036 * yaw_lr).clamp(-0.048, 0.052);
+                // Keep interior organs and central bangs rigid while narrowing outer cheek/jaw/temple
+                let w_core = if i >= 77 && i < 94 {
                     1.0
+                } else if i >= 94 {
+                    0.65 * smoothstep(0.24 * bw, 0.44 * bw, lx.abs())
                 } else if i < 18 {
-                    0.45 + 0.55 * smoothstep(0.16 * bw, 0.36 * bw, lx.abs())
+                    0.22 * smoothstep(0.28 * bw, 0.46 * bw, lx.abs())
                 } else {
-                    smoothstep(0.18 * bw, 0.44 * bw, lx.abs())
+                    smoothstep(0.32 * bw, 0.50 * bw, lx.abs())
                 };
                 let d_lx = lx * fw_amp * w_core;
                 p_v[0] += ex[0] * d_lx;
@@ -2143,14 +2145,14 @@ impl CanonicalContourField {
         let v_amp_l = 0.0f32;
         let v_amp_r = 0.0f32;
         let quad_curve = |t: f32| t * (0.28 + 0.72 * t.abs());
-        let qg_amp_l = quad_curve(qg_l_t) * 0.026 * bw;
-        let qg_amp_r = quad_curve(qg_r_t) * 0.026 * bw;
-        let hg_scale = |t: f32| if t < 0.0 { 0.026 * bw } else { 0.048 * bw };
+        let qg_amp_l = quad_curve(qg_l_t) * 0.014 * bw;
+        let qg_amp_r = quad_curve(qg_r_t) * 0.014 * bw;
+        let hg_scale = |t: f32| if t < 0.0 { 0.018 * bw } else { 0.030 * bw };
         let hg_amp_l = quad_curve(hg_l_t) * hg_scale(hg_l_t);
         let hg_amp_r = quad_curve(hg_r_t) * hg_scale(hg_r_t);
         let _ = (fw_l_t, fw_r_t);
-        let tp_amp_l = -(quad_curve(tp_l_t) * 0.082 + fhw_t * 0.036) * bw; // +temple/+forehead_width fills outward
-        let tp_amp_r = -(quad_curve(tp_r_t) * 0.082 + fhw_t * 0.036) * bw;
+        let tp_amp_l = -(quad_curve(tp_l_t) * 0.042 + fhw_t * 0.030) * bw; // +temple/+forehead_width fills outward
+        let tp_amp_r = -(quad_curve(tp_r_t) * 0.042 + fhw_t * 0.030) * bw;
         let cs_amp_l = cs_l_t * 0.032 * bw;
         let cs_amp_r = cs_r_t * 0.032 * bw;
         let sxb_amp = sxb_t * 0.032 * bw;
@@ -3640,8 +3642,10 @@ fn build_face_only_dense(
                             if let Some(flow) = fe.flow {
                                 let b = fe.flow_bounds;
                                 if px >= b[0] && px <= b[2] && py >= b[1] && py <= b[3] {
+                                    // Combine tempered neural slimming with canonical `Grid_2005` (`AtlasSlot::FaceLift`)
+                                    // so lower-jaw and chin transitions remain smooth without mid-cheek hollowing.
                                     let (mut ndx, mut ndy) = flow.sample_source_displacement(
-                                        px, py, slim_l_t, slim_r_t, 0.0,
+                                        px, py, slim_l_t * 0.35, slim_r_t * 0.35, 0.0,
                                     );
                                     if (ndx != 0.0 || ndy != 0.0) && guard_ref.is_some() {
                                         let g = guard_ref.unwrap();
