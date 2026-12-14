@@ -20,17 +20,20 @@ MODEL_ALLOW_PATTERNS = [
     "models/pretrained/face/landmark_2d106.onnx",
     "models/pretrained/face/yolov8n_pose.onnx",
     "models/pretrained/raw/rawnind_bayer.onnx",
-    "ml/exports/body_condition_v1/*.onnx",
     "ml/exports/retouch/*.onnx",
     "ml/exports/retouch/*.onnx.export.json",
 ]
 
 # Retired models must never be pulled or shipped into release bundles.
+# Large optional body-shaping & AI Creative models are shipped in PixelMaster-Extended-Models-*.zip
+# so every desktop installer stays comfortably under the 2.00 GiB NSIS & GitHub Release limit.
 MODEL_IGNORE_PATTERNS = [
     "models/custom/body_parsing_convnext29.onnx",
     "models/custom/body_parsing_v5_base.onnx",
     "models/custom/hand_slim_flow.onnx",
     "models/custom/teeth_align_flow.onnx",
+    "models/custom/body_shaping_v1.onnx",
+    "models/custom/body_shaping_local_v1.onnx",
     "ml/exports/retouch/body_hlsmooth.onnx",
     "ml/exports/retouch/body_hlsmooth.onnx.export.json",
     "ml/exports/retouch/wrinkles_v2.onnx",
@@ -38,11 +41,6 @@ MODEL_IGNORE_PATTERNS = [
 
 MODEL_EXTRA_RESOURCES = [
     {"from": "../models", "to": "models", "filter": ["**/*.onnx"]},
-    {
-        "from": "../ml/exports/body_condition_v1",
-        "to": "ml/exports/body_condition_v1",
-        "filter": ["*.onnx"],
-    },
     {
         "from": "../ml/exports/retouch",
         "to": "ml/exports/retouch",
